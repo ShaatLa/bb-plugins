@@ -1202,8 +1202,8 @@ export function registerHandlers(
         return hold ? { held: hold, ended: 0 } : { held: null, ended: endPauses(db, taskId, "resume", actor) };
       })();
       if (held) {
-        recordAudit(db, { projectId: task.projectId, taskId, taskKey: task.key, path: "resume", actor, outcome: "refused", occupancy: held.occupied, limit: held.limit, cause: `${holdText(held.occupied, held.limit)}; the card stays paused` });
-        throw new ProjectLimitRefusal(task.key, held.occupied, held.limit, "resume");
+        recordAudit(db, { projectId: task.projectId, taskId, taskKey: task.key, path: "resume", actor, outcome: "refused", occupancy: held.occupied, limit: held.limit, cause: `${holdText(held.occupied, held.limit, held.unproven)}; the card stays paused` });
+        throw new ProjectLimitRefusal(task.key, held.occupied, held.limit, "resume", held.unproven === true);
       }
       if (ended) { publishTasksChanged(bb, taskId, task.projectId); publishCommentsChanged(bb, taskId); }
       return { ended };

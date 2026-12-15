@@ -9,6 +9,7 @@ import { OVER_LIMIT_ACTOR } from "../shared/active-limit";
 import { readWorkFacts } from "./occupancy";
 import { getLimit, listAudit, OVER_LIMIT_PATH_HOLDER, OVER_LIMIT_PATH_NO_SLOT, OVER_LIMIT_PATH_UNVERIFIED } from "./store";
 import { sweepActiveLimits } from "./index";
+import { stubTurns } from "./focus-fixture";
 
 afterEach(async () => { vi.restoreAllMocks(); await Promise.all(fixtures.splice(0).map((f) => f.dispose())); });
 
@@ -147,7 +148,7 @@ describe("an owner-app role assigned above a full active-card limit", () => {
     await setLimit(f, 1);
     const working = async ({ threadIds }: { threadIds?: string[] }) => (threadIds ?? []).map((id) => makeThreadResponse({ id, status: id === "thr_target" ? "active" : "idle", ...(id === "thr_target" ? { runtime: { displayStatus: "active" } } : {}) } as never));
     f.harness.sdk.stub("threads.list", working as never);
-    f.harness.sdk.stub("threads.events.list", async () => [] as never);
+    stubTurns(f.harness, { thr_target: { card: target.id } });
     f.harness.sdk.stub("threads.interactions.list", async () => [] as never);
     f.harness.sdk.stub("threads.queuedMessages.list", async () => [] as never);
     expect((await readWorkFacts(f.bb, f.store, f.tracker.id)).verified).toBe(true);
@@ -309,10 +310,10 @@ describe("an owner-app role assigned above a full active-card limit", () => {
       expect(exceptions(f)[0]).toMatchObject({ outcome: "admitted", path: OVER_LIMIT_PATH_HOLDER });
       return { f, target };
     };
-    const working = (f: F) => {
+    const working = (f: F, card: string) => {
       f.db.prepare("UPDATE task_threads SET live_status='working' WHERE thread_id='thr_target'").run();
       f.harness.sdk.stub("threads.list", (async ({ threadIds }: { threadIds?: string[] }) => (threadIds ?? []).map((id) => makeThreadResponse(id === "thr_target" ? { id, status: "active", runtime: { displayStatus: "active" } } : { id, status: "idle" } as never))) as never);
-      f.harness.sdk.stub("threads.events.list", async () => [] as never);
+      stubTurns(f.harness, { thr_target: { card } });
       f.harness.sdk.stub("threads.interactions.list", async () => [] as never);
       f.harness.sdk.stub("threads.queuedMessages.list", async () => [] as never);
     };
@@ -320,7 +321,7 @@ describe("an owner-app role assigned above a full active-card limit", () => {
     it("is not shown as the origin of a hold that work took after a pause released the lead's slot between two reads", async () => {
       const { f, target } = await setup();
       await f.call("pauseTask", { taskId: target.id, reason: "example", durationMs: 3_600_000, actor: "owner" });
-      working(f);
+      working(f, target.id);
       await hostRefresh();
       const entry = await holder(f, target.id);
       expect(entry).toMatchObject({ reasons: ["work"], origin: null });

@@ -5,9 +5,12 @@ import { registerDelegation } from "../delegate";
 import { fixture as baseFixture, fixtures, rpcError } from "../schedule/fixture";
 import { insertAttempt, listUnresolvedGateAttempts } from "./gate-store";
 import { registerActiveCardGate } from "./gate-rpc";
-import { computeOccupancy } from "./occupancy";
+import { computeOccupancy, readWorkFacts } from "./occupancy";
+import { admit, automatedHold, inspectAdmission, LIMIT_CODE, OccupancyProofRefusal, precheckGateStart, projectHold } from "./admission";
 import { getLimit, listAudit } from "./store";
 import { sweepActiveLimits } from "./index";
+import { activeThread, stubTurns, type FixtureTurn } from "./focus-fixture";
+import { OCCUPANCY_PROOF_HOLD_MESSAGE } from "../shared/active-gate";
 
 afterEach(async () => { await Promise.all(fixtures.splice(0).map((f) => f.dispose())); });
 
@@ -271,6 +274,31 @@ describe("reserve", () => {
 });
 
 describe("settle", () => {
+  it.each(["spawn", "rejected"] as const)("attributes the verified child's current %s turn to its actual request", async (kind) => {
+    const f = fixture();
+    await f.limit(1);
+    const card = f.card("Worker", "todo");
+    const receipt = await f.reserve(card.id) as any;
+    expect(await f.settle(receipt.attemptId, receipt.reservationId, "child_confirmed", CHILD)).toMatchObject({ status: "attached" });
+    f.harness.sdk.stub("threads.list", async ({ threadIds }: { threadIds?: string[] }) => (threadIds ?? []).map(id => makeThreadResponse({ id, projectId: BB_PROJECT, parentThreadId: PARENT, status: "active", runtime: { displayStatus: "active" } } as never)));
+    const events = [
+      { type: "client/turn/requested", seq: 1, scope: { kind: "thread" }, data: { requestId: "spawn-request", target: { kind: "thread-start" }, input: [{ type: "text", text: "Start" }] } },
+      ...(kind === "rejected" ? [
+        { type: "client/turn/rejected", seq: 2, scope: { kind: "thread" }, data: { requestId: "spawn-request" } },
+        { type: "client/turn/requested", seq: 3, scope: { kind: "thread" }, data: { requestId: "ordinary-request", target: { kind: "new-turn" }, input: [{ type: "text", text: "Unrelated work" }] } },
+      ] : []),
+      { type: "turn/input/accepted", seq: 4, scope: { kind: "turn", turnId: "turn-current" }, data: { clientRequestId: kind === "spawn" ? "spawn-request" : "ordinary-request" } },
+    ];
+    f.harness.sdk.stub("threads.events.list", async ({ types, order, beforeSeq, limit }: { types?: readonly string[]; order?: string; beforeSeq?: string; limit?: string }) => {
+      const selected = events.filter(event => (!types || types.includes(event.type)) && (!beforeSeq || event.seq < Number(beforeSeq)));
+      return (order === "desc" ? selected.reverse() : selected).slice(0, Number(limit ?? 50)) as never;
+    });
+    const active = await f.call("getActiveCardLimit", { projectId: f.tracker.id }, null);
+    expect(active.holders.map((holder: any) => [holder.key, holder.reasons])).toEqual(kind === "spawn" ? [[card.key, ["work"]]] : []);
+    const next = f.card("Next", "todo");
+    expect(await f.reserve(next.id)).toMatchObject(kind === "spawn" ? { status: "held", reasonCode: "project_active_card_limit" } : { status: "reserved", slot: "new" });
+  });
+
   it("releases an exact definite no-start, and refuses a no-start after a child is bound", async () => {
     const f = fixture();
     await f.limit(2);
@@ -332,7 +360,8 @@ describe("settle", () => {
     expect(done).toMatchObject({ status: "attached", threadId: CHILD, slot: "new" });
     expect(f.links(card.id)).toEqual([{ threadId: CHILD, role: "executor" }]);
     expect(f.origins(card.id)).toEqual(["manual"]);
-    expect(f.keys()).toEqual([card.key]);
+    // The attached child is not work by being attached: only its accepted spawn input on this card is (see the attribution tests).
+    expect(f.keys()).toEqual([]);
     const before = { comments: f.comments(card.id), audit: f.audit().length };
     f.reads.length = 0;
     expect(await f.settle(receipt.attemptId, receipt.reservationId, "child_confirmed", CHILD)).toEqual(done);
@@ -400,7 +429,8 @@ describe("settle", () => {
     expect(await f.settle(receipt.attemptId, receipt.reservationId, "child_confirmed", CHILD)).toMatchObject({ status: "attached" });
     expect(f.links(card.id)).toEqual([{ threadId: CHILD, role: "executor" }]);
     expect(f.origins(card.id)).toEqual(["manual"]);
-    expect(f.keys()).toEqual([card.key]);
+    // The attached child is not work by being attached: only its accepted spawn input on this card is (see the attribution tests).
+    expect(f.keys()).toEqual([]);
     expect(listUnresolvedGateAttempts(f.db, f.tracker.id)).toEqual([]);
     const written = f.comments(card.id);
     await f.settle(receipt.attemptId, receipt.reservationId, "child_confirmed", CHILD);
@@ -508,6 +538,101 @@ describe("Schedule/Start routed through Spawn Gate", () => {
     expect((await f.call("getActiveCardLimit", { projectId: f.tracker.id }, null)).holders.filter((entry: { reasons: string[] }) => entry.reasons.includes("reservation"))).toEqual([]);
   });
 
+  const refusedFor = (message: string, reasonCode = "scope_mismatch") => ({ outcome: "refused" as const, reasonCode, retryable: true, message });
+
+  /** One real scheduled launch: Spawn Gate's start.v2 reserves through the public reserve for the stored launch id, then settles the real child. */
+  const routeThroughPublicReserve = (f: ReturnType<typeof fixture>, cardId: string, onFirst?: () => void, refuse: (held: any) => ReturnType<typeof refusedFor> = (held) => refusedFor(held.message, held.reasonCode)) => {
+    const answers: any[] = [];
+    f.world.startV2 = async (input) => {
+      if (answers.length === 0) onFirst?.();
+      const reserved = await f.reserve(cardId, { attemptId: "att_sched", workBoardLaunchId: input.workBoardLaunchId, parentThreadId: input.parentThreadId }) as any;
+      answers.push(reserved);
+      if (reserved.status === "held") return refuse(reserved);
+      answers.push(await f.settle(reserved.attemptId, reserved.reservationId, "child_confirmed", CHILD));
+      return { outcome: "success", result: { dryRun: false, threadId: CHILD } };
+    };
+    return answers;
+  };
+
+  it("keeps a due automatic start waiting, without reserving or charging a retry, while Work Board's own precheck cannot prove attribution, and launches it once after recovery", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const f = fixture();
+    await f.limit(2);
+    f.world.capability = "present";
+    const { next, turns } = sharedOn(f, { fail: "events" });
+    f.hosts.set(PARENT, { parent: null });
+    await f.schedule("+10m", f.gate, "thr_setter", next.id);
+    f.due(undefined, next.id);
+    const answers = routeThroughPublicReserve(f, next.id);
+    for (let sweep = 0; sweep < 2; sweep++) {
+      await f.sweep();
+      // Incomplete proof: Spawn Gate is never called and no reserve is made; the start stays scheduled with its retries intact.
+      expect(f.start(next.id)).toMatchObject({ state: "scheduled" });
+      expect(f.world.starts.filter((call) => !call.dryRun)).toHaveLength(0);
+      expect(answers).toEqual([]);
+      vi.setSystemTime(Date.now() + 2_000);
+    }
+    expect(f.db.prepare("SELECT count(*) AS n FROM active_card_gate_attempts").get()).toEqual({ n: 0 });
+    // The host recovers (verified off-card): the same start reserves, settles the real child and launches once.
+    turns.thr_shared = { card: null };
+    vi.setSystemTime(Date.now() + 2_000);
+    await f.sweep();
+    expect(answers[0]).toMatchObject({ status: "reserved", slot: "new" });
+    expect(answers[1]).toMatchObject({ status: "attached", threadId: CHILD });
+    expect(f.start(next.id)).toMatchObject({ state: "launched", threadId: CHILD });
+    expect(f.world.starts.filter((call) => !call.dryRun)).toHaveLength(1);
+    expect(f.db.prepare("SELECT count(*) AS n FROM active_card_gate_attempts").get()).toEqual({ n: 1 });
+    expect(f.audit().filter((row) => row.outcome === "refused")).toEqual([]);
+  });
+
+  it.each(["the dedicated hold passed through", "Spawn Gate's generic unavailable refusal"] as const)("keeps Spawn Gate's existing refusal handling when proof degrades after a complete precheck (%s): the actual public reserve books nothing", async (mode) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const f = fixture();
+    await f.limit(2);
+    f.world.capability = "present";
+    // The precheck sees a complete, verified off-card state; the host becomes unreadable before the reserve.
+    const { next, turns } = sharedOn(f, { card: null });
+    f.hosts.set(PARENT, { parent: null });
+    await f.schedule("+10m", f.gate, "thr_setter", next.id);
+    f.due(undefined, next.id);
+    const answers = routeThroughPublicReserve(f, next.id, () => { turns.thr_shared = { fail: "events" }; vi.setSystemTime(Date.now() + 2_000); },
+      (held) => mode === "the dedicated hold passed through" ? refusedFor(held.message, held.reasonCode) : refusedFor("Work Board could not verify active-card admission. Retry the same start later.", "project_active_card_admission_unavailable"));
+    await f.sweep();
+    expect(answers[0]).toMatchObject({ status: "held", reasonCode: "scope_mismatch", retryable: true, message: OCCUPANCY_PROOF_HOLD_MESSAGE });
+    // Nothing was reserved or booked, and the refusal is handled as any other Spawn Gate refusal of an automatic start.
+    expect(f.db.prepare("SELECT count(*) AS n FROM active_card_gate_attempts").get()).toEqual({ n: 0 });
+    expect(f.start(next.id)).toMatchObject({ state: "refused" });
+    expect(f.world.starts.filter((call) => !call.dryRun)).toHaveLength(1);
+  });
+
+  it("keeps the handling of every other scope mismatch: a due start is refused, not waited out", async () => {
+    const f = fixture();
+    await f.limit(2);
+    f.world.capability = "present";
+    const card = f.card("Mismatch", "todo");
+    await f.schedule("+10m", f.gate, "thr_setter", card.id);
+    f.due(undefined, card.id);
+    f.world.startV2 = async () => refusedFor("The card's tracker is not linked to that bb project.");
+    await f.sweep();
+    expect(f.start(card.id)).toMatchObject({ state: "refused" });
+  });
+
+  it("ends a manual start that Spawn Gate holds for occupancy proof as not now, after a complete precheck, and starts it once the proof is back", async () => {
+    const f = fixture();
+    await f.limit(2);
+    f.world.capability = "present";
+    const card = f.card("Manual proof", "todo");
+    let held = true;
+    f.world.startV2 = async () => (held ? refusedFor(OCCUPANCY_PROOF_HOLD_MESSAGE) : { outcome: "success", result: { dryRun: false, threadId: "thr_launched" } });
+    f.hosts.set(PARENT, { parent: null });
+    await f.call("startNow", { taskId: card.id, launch: f.gate, actor: "thr_setter" }, null);
+    expect(f.start(card.id)).toMatchObject({ state: "refused", error: expect.stringContaining("not now") });
+    expect(f.world.starts.filter((call) => !call.dryRun)).toHaveLength(1);
+    held = false;
+    await f.call("startNow", { taskId: card.id, launch: f.gate, actor: "thr_setter" }, null);
+    expect(f.start(card.id)).toMatchObject({ state: "launched", threadId: "thr_launched" });
+  });
+
   it("lets Spawn Gate reserve for the stored launching row and refuses an external launch borrowing it", async () => {
     const f = fixture();
     await f.limit(2);
@@ -612,5 +737,257 @@ describe("enablement and reconciliation", () => {
     // The owner's release of a local launch never frees a gate attempt.
     await expect(f.call("releaseActiveCardReservation", { projectId: f.tracker.id, taskId: card.id, reservationId: receipt.reservationId }, null)).rejects.toThrow();
     expect((await f.rows())[0]!.state).toBe("reserved");
+  });
+});
+
+
+/** Limit-independent setup: the card Holder leads (idle: a durable holder); Left and Right share one roleless working session; Next wants a new slot. The host serves the session's turn from `turn`. */
+function sharedOn(f: ReturnType<typeof fixture>, turn: FixtureTurn) {
+  const holder = f.card("Holder", "in_progress");
+  f.store.tasks.upsertTaskThread({ taskId: holder.id, threadId: "thr_holder", presetName: "Attached", title: "Holder", liveStatus: "idle", linkOrigin: "manual" });
+  f.db.prepare("UPDATE task_threads SET role='lead' WHERE task_id=?").run(holder.id);
+  const left = f.card("Left", "in_progress");
+  const right = f.card("Right", "in_progress");
+  for (const card of [left, right]) f.store.tasks.upsertTaskThread({ taskId: card.id, threadId: "thr_shared", presetName: "Attached", title: "Shared", liveStatus: "working", linkOrigin: "manual" });
+  const next = f.card("Next", "todo");
+  f.harness.sdk.stub("threads.list", (async ({ threadIds }: { threadIds?: string[] }) => (threadIds ?? []).map((id) => id === "thr_shared" ? activeThread(id) : makeThreadResponse({ id, status: "idle" } as never))) as never);
+  f.harness.sdk.stub("threads.interactions.list", (async () => []) as never);
+  f.harness.sdk.stub("threads.queuedMessages.list", (async () => []) as never);
+  const turns: Record<string, FixtureTurn> = { thr_shared: turn };
+  stubTurns(f.harness, turns);
+  const inspect = (taskId: string) => f.call("activeCards.inspect.v1", { taskId, bbProjectId: BB_PROJECT });
+  return { holder, left, right, next, turns, inspect };
+}
+
+/** The proof a new slot needs while the host cannot show which cards a running session works on. */
+describe("occupancy proof", () => {
+  const settleOk = (f: ReturnType<typeof fixture>) => { vi.setSystemTime(Date.now() + 2_000); void f; };
+  const shared = async (limit: number, turn: FixtureTurn) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const f = fixture();
+    await f.limit(limit);
+    return { f, ...sharedOn(f, turn) };
+  };
+  const proofHold = { status: "held", reasonCode: "scope_mismatch", retryable: true, message: OCCUPANCY_PROOF_HOLD_MESSAGE };
+  afterEach(() => { vi.useRealTimers(); });
+
+  it("books a new slot at the cap when the shared session's turn is verified to belong to no card of ours", async () => {
+    const { f, next, inspect } = await shared(2, { card: null });
+    expect(await inspect(next.id)).toMatchObject({ status: "ok", occupied: 1, admission: "available", verified: true });
+    expect(await f.reserve(next.id)).toMatchObject({ status: "reserved", slot: "new" });
+    expect((await f.call("getActiveCardLimit", { projectId: f.tracker.id }, null)).count).toBe(2);
+  });
+
+  it("holds a new slot, with nothing booked, while the shared session's focus cannot be read, and books it once it can", async () => {
+    const { f, next, turns, inspect } = await shared(2, { fail: "events" });
+    expect(await inspect(next.id)).toEqual(proofHold);
+    expect(await f.reserve(next.id)).toEqual(proofHold);
+    // Nothing was inserted or booked, and the public count shows only what is verified, as unverified.
+    expect(await f.rows()).toHaveLength(0);
+    expect(f.db.prepare("SELECT 1 FROM active_card_gate_attempts").get()).toBeUndefined();
+    expect(await f.call("getActiveCardLimit", { projectId: f.tracker.id }, null)).toMatchObject({ count: 1, verified: false });
+    expect(f.audit().filter((row) => row.outcome === "admitted" && row.path === "spawn gate")).toEqual([]);
+    // The host recovers: the same request is admitted.
+    turns.thr_shared = { card: null };
+    settleOk(f);
+    expect(await inspect(next.id)).toMatchObject({ status: "ok", admission: "available", verified: true });
+    expect(await f.reserve(next.id)).toMatchObject({ status: "reserved", slot: "new" });
+  });
+
+  it("holds a new slot while any session could not be attributed, however much room seems left", async () => {
+    for (const limit of [3, 4, 9]) {
+      const w = await shared(limit, { fail: "events" });
+      expect(await w.inspect(w.next.id)).toEqual(proofHold);
+      expect(await w.f.reserve(w.next.id)).toEqual(proofHold);
+      await w.f.harness.dispose();
+    }
+  });
+
+  it("keeps uncertainty when an active sample fails final validation although the stored link says idle", async () => {
+    const { f, left, next } = await shared(2, { card: null });
+    const host = await readWorkFacts(f.bb, f.store, f.tracker.id);
+    expect(host.facts.get(left.id)).toMatchObject({ working: false });
+    // Valid and verified off-card: the slot may be booked.
+    expect(inspectAdmission(f.db, next.id, host.facts, host.verified).kind).toBe("admitted");
+    // After the sample, the stored link changes (to idle, as a lifecycle event or a focused turn would leave it): the facts are no longer valid, whatever the stored status says.
+    f.db.prepare("UPDATE task_threads SET live_status='idle' WHERE thread_id='thr_shared'").run();
+    expect(host.facts.get(left.id)!.valid!()).toBe(false);
+    expect(inspectAdmission(f.db, next.id, host.facts, host.verified).kind).toBe("unproven");
+    expect(() => admit(f.db, { taskId: next.id, path: "manual start", actor: "owner", reserve: true, ...host })).toThrow(OccupancyProofRefusal);
+  });
+
+  it("gives every ordinary fresh-slot path the same retryable refusal, with nothing stored", async () => {
+    const { f, next } = await shared(2, { fail: "events" });
+    const host = await readWorkFacts(f.bb, f.store, f.tracker.id);
+    const rows = () => f.db.prepare("SELECT (SELECT count(*) FROM active_card_reservations) + (SELECT count(*) FROM scheduled_starts) + (SELECT count(*) FROM queue_starts) AS n").get();
+    const before = rows();
+    expect(() => admit(f.db, { taskId: next.id, path: "manual start", actor: "owner", ...host })).toThrow(OccupancyProofRefusal);
+    expect(() => admit(f.db, { taskId: next.id, path: "delegate", actor: "owner", reserve: true, ...host })).toThrow(expect.objectContaining({ code: LIMIT_CODE }));
+    expect(() => precheckGateStart(f.db, { taskId: next.id, ...host })).toThrow(OccupancyProofRefusal);
+    expect(automatedHold(f.db, { taskId: next.id, path: "scheduled start", actor: "owner", ...host })).toMatch(new RegExp(`^${LIMIT_CODE}: .*not all sessions could be attributed`));
+    expect(projectHold(f.db, next.id, host.facts, host.verified)).toMatchObject({ unproven: true, limit: 2 });
+    expect(rows()).toEqual(before);
+    // A session that already exists is attached, never refused.
+    expect(admit(f.db, { taskId: next.id, path: "attach", actor: "Spawn Gate", tolerate: true, ...host }).kind).toBe("admitted");
+  });
+
+  it("passes the final verified flag to the holder-origin observation in Active cards and in the sweep", async () => {
+    const { f, turns } = await shared(2, { card: null });
+    const readAt = () => (f.db.prepare("SELECT holds_read_at AS at FROM project_active_card_limits WHERE project_id=?").get(f.tracker.id) as { at: string | null }).at;
+    await f.call("getActiveCardLimit", { projectId: f.tracker.id }, null);
+    const first = readAt();
+    expect(first).not.toBeNull();
+    // The shared session's focus becomes unreadable: the read is incomplete, so neither entry point may observe holders from it.
+    turns.thr_shared = { fail: "events" };
+    vi.setSystemTime(Date.now() + 2_000);
+    f.db.prepare("UPDATE tasks SET status='done' WHERE title='Holder'").run();
+    expect(await f.call("getActiveCardLimit", { projectId: f.tracker.id }, null)).toMatchObject({ verified: false });
+    await sweepActiveLimits(f.bb, f.store);
+    expect(readAt()).toBe(first);
+    expect(f.db.prepare("SELECT count(*) AS n FROM active_card_holds").get()).toEqual({ n: 1 });
+    // With attribution verified again, the observation runs and moves on.
+    turns.thr_shared = { card: null };
+    vi.setSystemTime(Date.now() + 2_000);
+    await f.call("getActiveCardLimit", { projectId: f.tracker.id }, null);
+    expect(readAt()).not.toBe(first);
+    expect(f.db.prepare("SELECT count(*) AS n FROM active_card_holds").get()).toEqual({ n: 0 });
+  });
+
+  it("never takes a bare count as proof of a free slot when a paused card is resumed without any host read", async () => {
+    const { f, left } = await shared(2, { card: null });
+    const paused = f.card("Paused", "in_progress");
+    f.store.tasks.upsertTaskThread({ taskId: paused.id, threadId: "thr_paused", presetName: "Attached", title: "Paused", liveStatus: "idle", linkOrigin: "manual" });
+    f.db.prepare("UPDATE task_threads SET role='lead' WHERE task_id=?").run(paused.id);
+    await f.call("pauseTask", { taskId: paused.id, reason: "example", durationMs: 3_600_000, actor: "owner" });
+    // One durable holder (1 of 2); the shared session is, by the records, working on two cards, with nothing here to attribute it.
+    expect(computeOccupancy(f.db, f.tracker.id).count).toBe(1);
+    await expect(f.call("resumeTask", { taskId: paused.id, actor: "owner" }, null)).rejects.toThrow(/project_active_card_limit:.*not proven/);
+    expect(f.db.prepare("SELECT count(*) AS n FROM task_pauses WHERE task_id=?").get(paused.id)).toEqual({ n: 1 });
+    // Once the records no longer say a worker is working, the same count is enough for a resume that adds only this card.
+    f.db.prepare("UPDATE task_threads SET live_status='idle' WHERE thread_id='thr_shared'").run();
+    await f.call("resumeTask", { taskId: paused.id, actor: "owner" }, null);
+    expect(f.db.prepare("SELECT count(*) AS n FROM task_pauses WHERE task_id=?").get(paused.id)).toEqual({ n: 0 });
+    void left;
+  });
+});
+
+/** A Spawn Gate child's first turn: only its own spawn input, corroborated by its attempt, puts it on the card. */
+describe("spawn input attribution", () => {
+  const INPUT = (requestId: string) => ({ type: "client/turn/requested", seq: 1, data: { requestId, threadId: CHILD, target: { kind: "thread-start" }, input: [{ type: "text", text: "Work" }] } });
+  const ACCEPTED = (requestId: string, turnId: string, seq: number) => ({ type: "turn/input/accepted", seq, scope: { kind: "turn", turnId }, data: { clientRequestId: requestId } });
+
+  /** Limit 1; one worker-only card is reserved, its child confirmed through the public settle, and Other wants a new slot. */
+  async function started(turn: FixtureTurn | null, state: "active" | "idle" = "active") {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const f = fixture();
+    await f.limit(1);
+    const card = f.card("Worker only", "todo");
+    const other = f.card("Other", "todo");
+    const receipt = await f.reserve(card.id) as any;
+    const turns: Record<string, FixtureTurn> = turn ? { [CHILD]: turn } : {};
+    f.harness.sdk.stub("threads.list", (async ({ threadIds }: { threadIds?: string[] }) => (threadIds ?? []).map((id) => id === CHILD ? (state === "active" ? activeThread(id, { projectId: BB_PROJECT, parentThreadId: PARENT }) : makeThreadResponse({ id, status: "idle", projectId: BB_PROJECT, parentThreadId: PARENT, queuedWork: "waiting" } as never)) : makeThreadResponse({ id, status: "idle" } as never))) as never);
+    f.harness.sdk.stub("threads.interactions.list", (async () => []) as never);
+    f.harness.sdk.stub("threads.queuedMessages.list", (async () => []) as never);
+    stubTurns(f.harness, turns);
+    const done = await f.settle(receipt.attemptId, receipt.reservationId, "child_confirmed", CHILD);
+    expect(done).toMatchObject({ status: "attached", threadId: CHILD, slot: "new" });
+    vi.setSystemTime(Date.now() + 2_000);
+    const count = async () => (await f.call("getActiveCardLimit", { projectId: f.tracker.id }, null)) as { count: number; verified: boolean; holders: { key: string; reasons: string[] }[] };
+    return { f, card, other, turns, count };
+  }
+  afterEach(() => { vi.useRealTimers(); });
+
+  it("counts the child's accepted spawn input as work on the card, in the public count and for a competing reserve", async () => {
+    const { f, card, other, count } = await started({ turnId: "t0", requestId: "r0", card: null, history: [INPUT("r0"), ACCEPTED("r0", "t0", 2)] });
+    const seen = await count();
+    expect(seen).toMatchObject({ count: 1, verified: true, holders: [{ key: card.key, reasons: ["work"] }] });
+    expect(await f.reserve(other.id)).toMatchObject({ status: "held", reasonCode: "project_active_card_limit" });
+    expect(await f.call("activeCards.inspect.v1", { taskId: other.id, bbProjectId: BB_PROJECT })).toMatchObject({ status: "ok", admission: "full", occupied: 1 });
+  });
+
+  it("holds a competing slot as unproven while the child's first input is not accepted yet", async () => {
+    const { f, other, count } = await started(null);
+    expect(await count()).toMatchObject({ count: 0, verified: false });
+    expect(await f.reserve(other.id)).toMatchObject({ status: "held", reasonCode: "scope_mismatch", retryable: true, message: OCCUPANCY_PROOF_HOLD_MESSAGE });
+    expect(f.db.prepare("SELECT 1 FROM active_card_gate_attempts WHERE task_id=?").get(other.id)).toBeUndefined();
+  });
+
+  it.each([
+    ["a refused initial request, then an ordinary accepted turn", [INPUT("r0"), { type: "client/turn/rejected", seq: 2, data: { requestId: "r0", threadId: CHILD, reason: "refused", message: "refused" } }, ACCEPTED("r1", "t1", 4)]],
+    ["no initial request in complete history, then an ordinary accepted turn", [ACCEPTED("r1", "t1", 4)]],
+    ["an initial request accepted into an earlier turn, then a later ordinary one", [INPUT("r0"), ACCEPTED("r0", "t0", 2), ACCEPTED("r1", "t1", 4)]],
+  ] as const)("gives an ordinary accepted turn after %s no work on the card and no initialization hold", async (_name, history) => {
+    const { f, other, count } = await started({ turnId: "t1", requestId: "r1", card: null, history: [...history] });
+    expect(await count()).toMatchObject({ count: 0, verified: true, holders: [] });
+    expect(await f.reserve(other.id)).toMatchObject({ status: "reserved", slot: "new" });
+  });
+
+  it("keeps the attached child protected while its authenticated initial request is pending, before any accepted turn, and frees it once the request is terminal", async () => {
+    // The child is idle (queued): nothing has been accepted yet, but its exact thread-start request is still outstanding.
+    const pending = await started({ history: [INPUT("r0")] }, "idle");
+    expect(await pending.count()).toMatchObject({ count: 0, verified: false });
+    expect(await pending.f.reserve(pending.other.id)).toMatchObject({ status: "held", reasonCode: "scope_mismatch", retryable: true, message: OCCUPANCY_PROOF_HOLD_MESSAGE });
+    expect(pending.f.db.prepare("SELECT 1 FROM active_card_gate_attempts WHERE task_id=?").get(pending.other.id)).toBeUndefined();
+    // The request is refused: no initialization wait remains after a terminal result.
+    pending.turns[CHILD] = { history: [INPUT("r0"), { type: "client/turn/rejected", seq: 2, data: { requestId: "r0", threadId: CHILD, reason: "refused", message: "refused" } }] };
+    vi.setSystemTime(Date.now() + 2_000);
+    expect(await pending.f.reserve(pending.other.id)).toMatchObject({ status: "reserved", slot: "new" });
+    await pending.f.harness.dispose();
+    // An unreadable early history is incomplete, not terminal.
+    const unreadable = await started({ fail: "events" }, "idle");
+    expect(await unreadable.f.reserve(unreadable.other.id)).toMatchObject({ status: "held", message: OCCUPANCY_PROOF_HOLD_MESSAGE });
+  });
+
+  it("keeps a just-settled idle child protected while its initial history is empty, and frees it only once an ordinary accepted request is shown", async () => {
+    // Public child_confirmed settlement done; the original thread-start request is not visible yet (an empty, successful read).
+    const w = await started({ history: [] }, "idle");
+    expect(await w.count()).toMatchObject({ count: 0, verified: false });
+    expect(await w.f.reserve(w.other.id)).toMatchObject({ status: "held", reasonCode: "scope_mismatch", retryable: true, message: OCCUPANCY_PROOF_HOLD_MESSAGE });
+    expect(w.f.db.prepare("SELECT 1 FROM active_card_gate_attempts WHERE task_id=?").get(w.other.id)).toBeUndefined();
+    // Complete history now shows a subsequent ordinary accepted request and no initial request: the absence is corroborated and the wait ends.
+    w.turns[CHILD] = { history: [ACCEPTED("r1", "t1", 4)] };
+    vi.setSystemTime(Date.now() + 2_000);
+    expect(await w.f.reserve(w.other.id)).toMatchObject({ status: "reserved", slot: "new" });
+    await w.f.harness.dispose();
+    // The same gap for an executing child whose current accepted turn is ordinary: recovery needs that accepted request in the history.
+    const executing = await started({ turnId: "t1", requestId: "r1", card: null, history: [] });
+    expect(await executing.f.reserve(executing.other.id)).toMatchObject({ status: "held", message: OCCUPANCY_PROOF_HOLD_MESSAGE });
+    executing.turns[CHILD] = { turnId: "t1", requestId: "r1", card: null, history: [ACCEPTED("r1", "t1", 4)] };
+    vi.setSystemTime(Date.now() + 2_000);
+    expect(await executing.f.reserve(executing.other.id)).toMatchObject({ status: "reserved", slot: "new" });
+  });
+
+  it("ignores a spawn request that names another child, and a child whose parent is not the attempt's", async () => {
+    const wrongChild = { ...INPUT("r0"), data: { ...INPUT("r0").data, threadId: "thr_other" } };
+    const named = await started({ turnId: "t0", requestId: "r0", card: null, history: [wrongChild, ACCEPTED("r0", "t0", 2)] });
+    expect(await named.count()).toMatchObject({ count: 0, verified: true, holders: [] });
+    expect(await named.f.reserve(named.other.id)).toMatchObject({ status: "reserved", slot: "new" });
+    await named.f.harness.dispose();
+    const foreign = await started({ turnId: "t0", requestId: "r0", card: null, history: [INPUT("r0"), ACCEPTED("r0", "t0", 2)] });
+    foreign.f.harness.sdk.stub("threads.list", (async ({ threadIds }: { threadIds?: string[] }) => (threadIds ?? []).map((id) => id === CHILD ? activeThread(id, { projectId: BB_PROJECT, parentThreadId: "thr_someone_else" }) : makeThreadResponse({ id, status: "idle" } as never))) as never);
+    vi.setSystemTime(Date.now() + 2_000);
+    expect(await foreign.count()).toMatchObject({ count: 0, holders: [] });
+  });
+
+  it("moves an idle or queued child from protected to counted when its spawn input is accepted", async () => {
+    const { f, card, other, turns, count } = await started({ history: [INPUT("r0")] }, "idle");
+    expect(await f.reserve(other.id)).toMatchObject({ status: "held", message: OCCUPANCY_PROOF_HOLD_MESSAGE });
+    // The host starts the child's turn: the original request is now the accepted one.
+    turns[CHILD] = { turnId: "t0", requestId: "r0", card: null, history: [INPUT("r0"), ACCEPTED("r0", "t0", 2)] };
+    f.harness.sdk.stub("threads.list", (async ({ threadIds }: { threadIds?: string[] }) => (threadIds ?? []).map((id) => id === CHILD ? activeThread(id, { projectId: BB_PROJECT, parentThreadId: PARENT }) : makeThreadResponse({ id, status: "idle" } as never))) as never);
+    vi.setSystemTime(Date.now() + 2_000);
+    expect(await count()).toMatchObject({ count: 1, verified: true, holders: [{ key: card.key, reasons: ["work"] }] });
+    expect(await f.reserve(other.id)).toMatchObject({ status: "held", reasonCode: "project_active_card_limit" });
+  });
+
+  it("holds as unproven while the original request is still pending, or the history may be incomplete", async () => {
+    const pending = await started({ turnId: "t1", requestId: "r1", card: null, history: [INPUT("r0"), ACCEPTED("r1", "t1", 4)] });
+    expect(await pending.f.reserve(pending.other.id)).toMatchObject({ status: "held", reasonCode: "scope_mismatch", message: OCCUPANCY_PROOF_HOLD_MESSAGE });
+    await pending.f.harness.dispose();
+    const truncated = await started({ turnId: "t1", requestId: "r1", card: null, history: Array.from({ length: 40 }, (_, i) => ACCEPTED(`x${i}`, `tx${i}`, 10 + i)) });
+    expect(await truncated.f.reserve(truncated.other.id)).toMatchObject({ status: "held", reasonCode: "scope_mismatch", message: OCCUPANCY_PROOF_HOLD_MESSAGE });
+    await truncated.f.harness.dispose();
+    const unreadable = await started({ turnId: "t1", requestId: "r1", card: null, fail: "events" });
+    expect(await unreadable.f.reserve(unreadable.other.id)).toMatchObject({ status: "held", reasonCode: "scope_mismatch", message: OCCUPANCY_PROOF_HOLD_MESSAGE });
   });
 });

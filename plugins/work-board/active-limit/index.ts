@@ -49,7 +49,7 @@ export function activeLimitHandlers(bb: BbPluginApi, store: TasksApiStore) {
       const { facts, verified } = await readWorkFacts(bb, store, projectId);
       const occupancy = computeOccupancy(db, projectId, facts, verified);
       const reservations = new Map(db.prepare<[string], { id: string; task_id: string; state: "reserved" | "unknown" }>("SELECT id, task_id, state FROM active_card_reservations WHERE project_id=? AND state IN ('reserved','unknown')").all(projectId).map((row) => [row.task_id, row] as const));
-      const origins = observeHolds(db, projectId, occupancy.holders, verified);
+      const origins = observeHolds(db, projectId, occupancy.holders, occupancy.verified);
       // History only: when a role was last assigned to the card above the limit in this tracker. It never gives a card a slot.
       const assigned = lastOverLimitAssignments(db, projectId, occupancy.holders.map((holder) => holder.taskId));
       const turnClaims = new Map(db.prepare<[string], { task_id: string; dispatch_key: string; claimed_at: string }>("SELECT task_id, dispatch_key, claimed_at FROM active_card_turn_claims WHERE project_id=?").all(projectId).map((row) => [row.task_id, { dispatchKey: row.dispatch_key, claimedAt: row.claimed_at }] as const));
@@ -293,8 +293,9 @@ export function sweepActiveLimits(bb: BbPluginApi, store: TasksApiStore): Promis
         await settleTurnClaims(bb, db, projectId, async () => ({ facts, verified }));
         if (verified) {
           const occupancy = computeOccupancy(db, projectId, facts, verified);
-          observeHolds(db, projectId, occupancy.holders, verified);
-          trackOverage(db, projectId, occupancy.count);
+          // A count that leaves out a session nobody could attribute is not one an overage may be recorded or cleared from.
+          observeHolds(db, projectId, occupancy.holders, occupancy.verified);
+          if (occupancy.verified) trackOverage(db, projectId, occupancy.count);
         }
       } catch (error) { bb.log.warn(`Active-card limit of ${projectId} could not be checked: ${errorMessage(error)}`); }
     }

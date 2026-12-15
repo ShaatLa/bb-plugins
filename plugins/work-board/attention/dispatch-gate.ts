@@ -1,6 +1,7 @@
 import type { BbPluginApi, MessageDispatchHookContext, MessageDispatchHookDecision } from "@get-bb/plugin-sdk";
 import { randomUUID } from "node:crypto";
 import type { TasksApiStore } from "../api";
+import { consumeHandoff } from "../active-limit/background-episodes";
 import { cardWorkLinkSql, claimTurnCards, isOwnerInput, markedCards, TURN_EVENTS, readFactsIfLimited, turnHoldText, turnProjects, turnStartCheck, type TurnHold } from "../active-limit/admission";
 import { recordAudit } from "../active-limit/store";
 import { errorMessage } from "../shared/errors";
@@ -354,7 +355,9 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
       const hosts = new Map<string, Awaited<ReturnType<typeof readFactsIfLimited>>>();
       // Cards whose settled claim these very rows carried (the host hid the rows during a pass and restored them on wait): judged again like a return from a pause.
       const marked = markedCards(db, ctx.thread.id, ctx.queuedMessages.map((row) => ({ id: row.id, createdAt: row.createdAt })));
-      const projects = turnProjects(db, ctx.thread.id, marked);
+      // The sessions the dispatch actually comes from: only a report from the session that ran a finished background command can take that command's handoff.
+      const reporters = [...new Set((ctx.queuedMessages.length ? ctx.queuedMessages.map((row) => row.senderThreadId) : [ctx.senderThreadId]).filter((id): id is string => typeof id === "string"))];
+      const projects = turnProjects(db, ctx.thread.id, marked, reporters);
       if (!owner && hostStore) for (const projectId of projects) hosts.set(projectId, await readFactsIfLimited(bb, hostStore, projectId));
       // A claim of this thread whose own dispatch is still being held (another hook keeps its rows queued) is refreshed by identity on every pass: the newest turn event is read before the
       // hook answers, so an unrelated turn that ran while the rows waited can never settle the claim. A queued claim matches its row ids; an inline claim that was deferred became a row created
@@ -374,18 +377,21 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
       // An inline dispatch has no id and is never replayed by the core, so each one is its own dispatch: it replaces an older claim of the card and brings its own baseline.
       const dispatchKey = ctx.queuedMessages.length ? `queued:${ctx.queuedMessages.map((row) => row.id).sort().join(",")}` : `inline:${ctx.thread.id}:${randomUUID()}`;
       let hold: TurnHold | null = null;
+      let claimedCards: string[] = [];
       db.transaction(() => {
         // Marks and claims are read again here: a sweep may have released a claim while the events were being read, and a replay must not pass unchecked.
         const markedNow = markedCards(db, ctx.thread.id, ctx.queuedMessages.map((row) => ({ id: row.id, createdAt: row.createdAt })));
-        if (!owner && (hold = turnStartCheck(db, ctx.thread.id, (projectId) => hosts.get(projectId) ?? {}, markedNow))) return;
+        if (!owner && (hold = turnStartCheck(db, ctx.thread.id, (projectId) => hosts.get(projectId) ?? {}, markedNow, reporters))) return;
         for (const claim of claimsSeenAgain()) db.prepare<[number, string, string, string]>("UPDATE active_card_turn_claims SET baseline_seq=MAX(baseline_seq, ?), quiet_since=NULL WHERE task_id=? AND dispatch_key=? AND claimed_at=?").run(baseline, claim.task_id, claim.dispatch_key, claim.claimed_at);
-        claimTurnCards(db, ctx.thread.id, dispatchKey, baseline, markedNow);
+        claimedCards = claimTurnCards(db, ctx.thread.id, dispatchKey, baseline, markedNow, Date.now(), reporters);
         // The same links the check judged: in a project with a limit only a current lead or a worker takes its card back, never a manager, an inherited parent link or a retired lead.
         for (const { task_id } of db.prepare<[string], { task_id: string }>(
           `SELECT DISTINCT x.task_id FROM task_threads x JOIN tasks t ON t.id=x.task_id LEFT JOIN project_active_card_limits l ON l.project_id=t.project_id
            WHERE x.thread_id=? AND (l.card_limit IS NULL OR ${cardWorkLinkSql("x")})`).all(ctx.thread.id))
           endPauses(db, task_id, "turn_started", ctx.thread.id, undefined, owner ? "the owner's own input" : "input from another session");
       })();
+      // The claims are committed: the background handoffs they took over are spent. A write that failed leaves the handoff intact for the retry.
+      for (const taskId of claimedCards) consumeHandoff(db, taskId, reporters);
       const held = hold as TurnHold | null;
       if (held) {
         recordAudit(db, { projectId: held.projectId, taskKey: held.keys.join(", "), path: "turn start", actor: ctx.thread.id, outcome: "held", occupancy: held.occupied, limit: held.limit,
@@ -415,7 +421,7 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
       if (reminder) return { action: "wait", reason: "Work Board cannot check a reminder", sendAt: Date.now() + 30_000 };
       // A start-turn that could take a paused card back into a project with a limit is not let through unchecked: the capacity could not be read, so it waits like any other held turn.
       let limited = false;
-      try { limited = ctx.attempt === "start-turn" && turnProjects(db, ctx.thread.id, markedCards(db, ctx.thread.id, ctx.queuedMessages.map((row) => ({ id: row.id, createdAt: row.createdAt })))).length > 0; } catch { /* the database is unreadable: nothing says the thread is limited */ }
+      try { limited = ctx.attempt === "start-turn" && turnProjects(db, ctx.thread.id, markedCards(db, ctx.thread.id, ctx.queuedMessages.map((row) => ({ id: row.id, createdAt: row.createdAt }))), (ctx.queuedMessages.length ? ctx.queuedMessages.map((row) => row.senderThreadId) : [ctx.senderThreadId]).filter((id): id is string => typeof id === "string")).length > 0; } catch { /* the database is unreadable: nothing says the thread is limited */ }
       return limited ? { action: "wait", reason: "Work Board cannot check the project's active-card capacity", sendAt: Date.now() + 30_000 } : { action: "proceed" };
     }
   }

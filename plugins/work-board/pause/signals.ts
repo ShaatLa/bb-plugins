@@ -4,6 +4,7 @@ import { endPauses, expireDuePauses, pauseMode, startSignalPause, type PauseRow 
 import { UNANSWERED_QUESTION } from "../db/waiting-on-owner";
 import { doneSql } from "../db/status-sql";
 import { drainPauseExpiryNotices } from "./expiry";
+import { beginHandoff } from "../active-limit/background-episodes";
 
 /** Reconcile a single snapshot in one transaction; a failed SDK read leaves signal state untouched. */
 export async function sweepPauseSignals(bb: BbPluginApi): Promise<void> {
@@ -53,7 +54,8 @@ export async function sweepPauseSignals(bb: BbPluginApi): Promise<void> {
         const existing = db.prepare<[string, string], PauseRow>("SELECT * FROM task_pauses WHERE task_id=? AND signal='background' AND thread_id=?").get(card.id, link.thread_id);
         if (!running) {
           db.prepare<[string, string]>("DELETE FROM pause_latches WHERE task_id=? AND thread_id=? AND release_on='cleared'").run(card.id, link.thread_id);
-          if (existing) endPauses(db, card.id, "signal_cleared", link.thread_id, { signal: "background", threadId: link.thread_id });
+          // The command is gone: an admitted episode ends here and keeps its handoff window for the report that follows, whatever happens to the pause row.
+          if (existing) { beginHandoff(db, existing.id); endPauses(db, card.id, "signal_cleared", link.thread_id, { signal: "background", threadId: link.thread_id }); }
         } else if (thread?.status === "idle" && !existing && db.prepare<[string, string]>("SELECT 1 FROM task_threads WHERE task_id=? AND thread_id=? AND live_status='idle'").get(card.id, link.thread_id) && !db.prepare<[string, string]>("SELECT 1 FROM pause_latches WHERE task_id=? AND thread_id=?").get(card.id, link.thread_id)) {
           startSignalPause(db, card.id, "background", link.thread_id, `background work in @thread:${link.thread_id}`, applied);
         }

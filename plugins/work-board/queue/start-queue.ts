@@ -113,7 +113,7 @@ export async function startQueueWaiting(bb: BbPluginApi, projectId: string, stor
   const hostFacts = row ? {} : await hostOf(bb, store, projectId);
   const projectLimit = row ? null : projectHold(db, head.taskId, hostFacts.facts, hostFacts.verified);
   if (projectLimit) {
-    if (proof.current() && stillQueued()) result.set(head.taskId, { reason: "project_limit", detail: holdText(projectLimit.occupied, projectLimit.limit), readAt: new Date().toISOString() });
+    if (proof.current() && stillQueued()) result.set(head.taskId, { reason: "project_limit", detail: holdText(projectLimit.occupied, projectLimit.limit, projectLimit.unproven), readAt: new Date().toISOString() });
     return result;
   }
   const capacity = await hostCapacity(bb, projectId);
@@ -182,7 +182,7 @@ export async function executorQueueWaiting(bb: BbPluginApi, projectId: string, s
     const row = reminderOf(db, head.taskId, head.stayId);
     if (row) { result.set(head.taskId, reminderLine(row)); continue; }
     const projectLimit = projectHold(db, head.taskId, host.facts, host.verified);
-    if (projectLimit) { result.set(head.taskId, { reason: "project_limit", detail: holdText(projectLimit.occupied, projectLimit.limit) }); continue; }
+    if (projectLimit) { result.set(head.taskId, { reason: "project_limit", detail: holdText(projectLimit.occupied, projectLimit.limit, projectLimit.unproven) }); continue; }
     const manager = await liveManager(bb, db, projectId).catch(() => ({ state: "live" as const }));
     result.set(head.taskId, manager.state === "none" ? { reason: "no_manager", detail: "No manager to remind" }
       : manager.state === "gone" ? { reason: "no_live_manager", detail: "ready — no live manager: the reminder will be written on the card" }
@@ -299,8 +299,8 @@ function claimReminder(db: Database, projectId: string, card: StartQueueCard, ki
 }
 
 /** An automated hold at the project's limit is written once while its cause stays the same. */
-function recordHeld(db: Database, projectId: string, card: StartQueueCard, hold: { occupied: number; limit: number }): void {
-  recordAudit(db, { projectId, taskId: card.taskId, taskKey: card.key, path: "start queue", actor: "Work Board", outcome: "held", occupancy: hold.occupied, limit: hold.limit, cause: `${holdText(hold.occupied, hold.limit)}; the reminder waits for a free slot`, dedupe: `${hold.limit}` });
+function recordHeld(db: Database, projectId: string, card: StartQueueCard, hold: { occupied: number; limit: number; unproven?: true | undefined }): void {
+  recordAudit(db, { projectId, taskId: card.taskId, taskKey: card.key, path: "start queue", actor: "Work Board", outcome: "held", occupancy: hold.occupied, limit: hold.limit, cause: `${holdText(hold.occupied, hold.limit, hold.unproven)}; the reminder waits for a free slot`, dedupe: hold.unproven ? `proof:${hold.limit}:${hold.occupied}` : `${hold.limit}` });
 }
 /** The first reminder after a hold is the automatic resume. */
 function recordResumed(db: Database, projectId: string, card: StartQueueCard): void {

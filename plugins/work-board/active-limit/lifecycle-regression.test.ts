@@ -62,6 +62,8 @@ it("invalidates an idle sample on a same-status active event before a complete f
     harness.sdk.stub("threads.list", async () => { throw new Error("offline"); });
     const failed = await readWorkFacts(bb, store, project.id);
     expect(failed.verified).toBe(false);
-    expect(computeOccupancy(bb.storage.database(), project.id, failed.facts, failed.verified).holders.map(holder => holder.key)).toEqual([task.key]);
+    const result = computeOccupancy(bb.storage.database(), project.id, failed.facts, failed.verified);
+    expect(result.holders).toEqual([]);
+    expect(result.unresolvedTaskIds).toEqual([task.id]);
   } finally { await harness.dispose(); }
 });

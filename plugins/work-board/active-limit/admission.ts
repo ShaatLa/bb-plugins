@@ -3,8 +3,9 @@ import { clampWaitReason, WAIT_REASON_MAX_LENGTH } from "../shared/wait-reason";
 import type { TasksApiStore } from "../api";
 import { executorHolderRoles } from "../config/executor-holder-roles";
 import { workerAttachmentSql } from "../activity/qualification";
-import { computeOccupancy, factsCover, readWorkFacts, type Occupancy, type OccupancyOptions, type WorkFacts } from "./occupancy";
+import { computeOccupancy, factsCover, linkSignature, readWorkFacts, type Occupancy, type OccupancyOptions, type WorkFacts } from "./occupancy";
 import { openGateAttemptOf } from "./gate-store";
+import { dropEpisode, openHandoffs } from "./background-episodes";
 import { ACTIVE_CARD_LIMIT_CODE, OVER_LIMIT_ACTOR } from "../shared/active-limit";
 import { getLimit, insertReservation, openReservationOf, OVER_LIMIT_OVERAGE_CAUSE, OVER_LIMIT_PATH_HOLDER, OVER_LIMIT_PATH_NO_SLOT, OVER_LIMIT_PATH_UNVERIFIED, recordAudit, setOverage, settleAttempt, type Reservation } from "./store";
 
@@ -16,10 +17,17 @@ export const LIMIT_CODE = ACTIVE_CARD_LIMIT_CODE;
 export type AdmissionPath = "manual start" | "scheduled start" | "queue start" | "delegate" | "existing thread" | "attach" | "role change";
 
 export class ProjectLimitRefusal extends PluginCliError {
-  constructor(readonly key: string, readonly occupied: number, readonly limit: number, readonly what: "start" | "resume" = "start") {
+  constructor(readonly key: string, readonly occupied: number, readonly limit: number, readonly what: "start" | "resume" = "start", readonly unproven = false) {
     super(what === "resume"
-      ? `${LIMIT_CODE}: ${key} stays paused: resuming it needs a new active-card slot and ${occupied} of ${limit} are in use in this project. Resume it again when a slot frees; nothing was changed`
+      ? `${LIMIT_CODE}: ${key} stays paused: resuming it needs a new active-card slot and ${occupied} of ${limit} are in use in this project${unproven ? ", and a running session could not be attributed yet, so a free slot is not proven" : ""}. Resume it again when a slot frees; nothing was changed`
       : `${LIMIT_CODE}: ${key} cannot take a new active-card slot: ${occupied} of ${limit} are in use in this project. Put it in the start queue and it starts or reminds when a slot frees: bb work-board queue add ${key} --start`, { code: LIMIT_CODE });
+  }
+}
+
+/** A new slot while the host cannot yet show which cards a running session works on: nothing was reserved or started, and the same request can be sent again. */
+export class OccupancyProofRefusal extends PluginCliError {
+  constructor(readonly key: string, readonly occupied: number, readonly limit: number) {
+    super(`${LIMIT_CODE}: ${key} was not given a new active-card slot: the host could not yet show which cards a running session works on (${occupied} of ${limit} slots in use are verified). Nothing was started or reserved; try again shortly`, { code: LIMIT_CODE });
   }
 }
 
@@ -34,7 +42,7 @@ export class LaunchUnresolvedRefusal extends PluginCliError {
 export const SPAWN_GATE_HOLD = `${LIMIT_CODE}: this project has an active-card limit, and Spawn Gate does not currently advertise slot reservation, so starts through it are held. Update Spawn Gate, turn the limit off in the project settings, or use a start Work Board can admit`;
 
 /** The text a held start or queue head shows; the machine's thread capacity is a different limit and has its own line. */
-export const holdText = (occupied: number, limit: number) => `project active-card limit: ${occupied} of ${limit} slots in use`;
+export const holdText = (occupied: number, limit: number, unproven = false) => `project active-card limit: ${occupied} of ${limit} slots in use${unproven ? " (not all sessions could be attributed yet)" : ""}`;
 
 interface CardRow { project_id: string; key: string; type: string; archived: number }
 const cardOf = (db: Database, taskId: string) => db.prepare<[string], CardRow>("SELECT t.project_id, p.prefix || '-' || t.number AS key, t.type, t.archived_at IS NOT NULL AS archived FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=?").get(taskId);
@@ -44,7 +52,9 @@ export type Admission =
   | { kind: "exempt" }
   | { kind: "holds"; occupancy: Occupancy }
   | { kind: "admitted"; occupancy: Occupancy; reservation: Reservation | null }
-  | { kind: "full"; occupancy: Occupancy; limit: number };
+  | { kind: "full"; occupancy: Occupancy; limit: number }
+  /** A new slot cannot be proven free: the verified count leaves room, but sessions whose work could not be attributed might fill it. Retryable; nothing is reserved. */
+  | { kind: "unproven"; occupancy: Occupancy; limit: number };
 
 /**
  * Whether `taskId` may take a slot now, read from Work Board's records and the host facts read before. It never writes, so display and sweeps can ask.
@@ -59,6 +69,8 @@ export function inspectAdmission(db: Database, taskId: string, facts?: WorkFacts
   const occupancy = computeOccupancy(db, card.project_id, facts, verified, nowMs, options);
   if (occupancy.holders.some((holder) => holder.taskId === taskId)) return { kind: "holds", occupancy };
   if (occupancy.count >= limit) return { kind: "full", occupancy, limit };
+  // A new slot needs complete attribution for every relevant session: any card whose possibly running session could not be attributed leaves the count unproven, whatever room seems left.
+  if (occupancy.unresolvedTaskIds.length) return { kind: "unproven", occupancy, limit };
   return { kind: "admitted", occupancy, reservation: null };
 }
 
@@ -90,6 +102,13 @@ export function admit(db: Database, input: { taskId: string; path: AdmissionPath
     const { occupancy, limit } = result;
     queueMicrotask(() => { try { recordAudit(db, { projectId: card.project_id, taskId: input.taskId, taskKey: card.key, path: input.path, actor: input.actor, outcome: "refused", occupancy: occupancy.count, limit, cause: holdText(occupancy.count, limit) }); } catch { /* the database may be closed */ } });
     throw new ProjectLimitRefusal(card.key, occupancy.count, limit);
+  }
+  if (result.kind === "unproven") {
+    // A session that already exists cannot be refused; the sweep records any overage.
+    if (input.tolerate) return { kind: "admitted", occupancy: result.occupancy, reservation: null };
+    const { occupancy, limit } = result;
+    queueMicrotask(() => { try { recordAudit(db, { projectId: card.project_id, taskId: input.taskId, taskKey: card.key, path: input.path, actor: input.actor, outcome: "held", occupancy: occupancy.count, limit, cause: `${holdText(occupancy.count, limit, true)}; the new slot waits for the host to show which cards running sessions work on`, dedupe: `proof:${limit}:${occupancy.count}` }); } catch { /* the database may be closed */ } });
+    throw new OccupancyProofRefusal(card.key, occupancy.count, limit);
   }
   if (result.kind !== "admitted") return result;
   const reservation = input.reserve ? insertReservation(db, { projectId: card.project_id, taskId: input.taskId, path: input.path, actor: input.actor, threadId: input.threadId }) : null;
@@ -126,9 +145,9 @@ export async function readFactsIfLimited(bb: BbPluginApi, store: TasksApiStore, 
 }
 
 /** Display only (the queue's waiting line, the reminder gate): the card needs a new slot and none is free, read from Work Board's own records. It reserves nothing; the start's own admission checks again. */
-export function projectHold(db: Database, taskId: string, facts?: WorkFacts, verified?: boolean): { occupied: number; limit: number } | null {
+export function projectHold(db: Database, taskId: string, facts?: WorkFacts, verified?: boolean): { occupied: number; limit: number; unproven?: true } | null {
   const result = inspectAdmission(db, taskId, facts, verified);
-  return result.kind === "full" ? { occupied: result.occupancy.count, limit: result.limit } : null;
+  return result.kind === "full" ? { occupied: result.occupancy.count, limit: result.limit } : result.kind === "unproven" ? { occupied: result.occupancy.count, limit: result.limit, unproven: true } : null;
 }
 
 /**
@@ -146,9 +165,9 @@ export function automatedHold(db: Database, input: { taskId: string; path: Admis
   if (result.kind === "off" || result.kind === "exempt" || result.kind === "holds") return null;
   const card = cardOf(db, input.taskId)!;
   const base = { projectId: card.project_id, taskId: input.taskId, taskKey: card.key, path: input.path, actor: input.actor };
-  if (result.kind === "full") {
-    const text = holdText(result.occupancy.count, result.limit);
-    recordAudit(db, { ...base, outcome: "held", occupancy: result.occupancy.count, limit: result.limit, cause: `${text}; waits without spending an attempt`, dedupe: `${result.limit}` });
+  if (result.kind === "full" || result.kind === "unproven") {
+    const text = holdText(result.occupancy.count, result.limit, result.kind === "unproven");
+    recordAudit(db, { ...base, outcome: "held", occupancy: result.occupancy.count, limit: result.limit, cause: `${text}; waits without spending an attempt`, dedupe: result.kind === "full" ? `${result.limit}` : `proof:${result.limit}:${result.occupancy.count}` });
     return `${LIMIT_CODE}: ${text}`;
   }
   const last = db.prepare<[string], { outcome: string }>("SELECT outcome FROM active_card_audit WHERE task_id=? ORDER BY id DESC LIMIT 1").get(input.taskId);
@@ -234,7 +253,7 @@ const RESUME_REASONS = new Set(["resume", "expired", "signal_cleared", "mode_cha
  * A paused card that would resume without a slot stays paused until ordinary admission, unless it still holds a confirmed delivery slot. `ending` are the pauses about
  * to end; another applied pause keeps the card paused, so nothing is taken. Read from Work Board's own records; the card is evaluated as paused even when its deadline has passed.
  */
-export function resumeHold(db: Database, taskId: string, ending: readonly string[], reason: string): { occupied: number; limit: number } | null {
+export function resumeHold(db: Database, taskId: string, ending: readonly string[], reason: string): { occupied: number; limit: number; unproven?: true } | null {
   if (!RESUME_REASONS.has(reason)) return null;
   const now = new Date().toISOString();
   const others = db.prepare<[string, string], { id: string; signal: string }>("SELECT id, signal FROM task_pauses WHERE task_id=? AND applied=1 AND (until IS NULL OR until>?) AND signal<>'held'").all(taskId, now).filter((row) => !ending.includes(row.id));
@@ -244,16 +263,19 @@ export function resumeHold(db: Database, taskId: string, ending: readonly string
     const card = cardOf(db, taskId);
     if (!card || !computeOccupancy(db, card.project_id, undefined, true, Date.now(), { paused: new Set([taskId]), ignorePauses: new Set(ending) }).holders.some((holder) => holder.taskId === taskId)) return null;
   }
-  const result = inspectAdmission(db, taskId, undefined, true, { paused: new Set([taskId]) });
-  return result.kind === "full" ? { occupied: result.occupancy.count, limit: result.limit } : null;
+  // This entry point reads no host: a count alone is never proof that a slot is free. A worker the records say is starting or working on another card, with nothing to attribute it, keeps the
+  // return unproven (the card stays paused and the same resume is judged again); the card's own session is not counted against it, since the return adds at most this card.
+  const result = inspectAdmission(db, taskId, undefined, true, { paused: new Set([taskId]), hintsUnresolved: true });
+  if (result.kind === "full") return { occupied: result.occupancy.count, limit: result.limit };
+  return result.kind === "unproven" && result.occupancy.unresolvedTaskIds.some((id) => id !== taskId) ? { occupied: result.occupancy.count, limit: result.limit, unproven: true } : null;
 }
 
 /** An automatic resume held for want of a slot is written once; the pass that finally lets it through is the automatic resume. */
-export function noteResume(db: Database, taskId: string, hold: { occupied: number; limit: number } | null): void {
+export function noteResume(db: Database, taskId: string, hold: { occupied: number; limit: number; unproven?: true } | null): void {
   const card = cardOf(db, taskId);
   if (!card) return;
   const base = { projectId: card.project_id, taskId, taskKey: card.key, path: "resume", actor: "Work Board" };
-  if (hold) { recordAudit(db, { ...base, outcome: "held", occupancy: hold.occupied, limit: hold.limit, cause: `${holdText(hold.occupied, hold.limit)}; the card stays paused until a slot frees`, dedupe: `resume:${hold.limit}` }); return; }
+  if (hold) { recordAudit(db, { ...base, outcome: "held", occupancy: hold.occupied, limit: hold.limit, cause: `${holdText(hold.occupied, hold.limit, hold.unproven)}; the card stays paused until a slot frees`, dedupe: hold.unproven ? `resume-proof:${hold.limit}:${hold.occupied}` : `resume:${hold.limit}` }); return; }
   const last = db.prepare<[string], { outcome: string; path: string }>("SELECT outcome, path FROM active_card_audit WHERE task_id=? ORDER BY id DESC LIMIT 1").get(taskId);
   if (last?.outcome === "held" && last.path === "resume") recordAudit(db, { ...base, outcome: "resumed", occupancy: null, limit: getLimit(db, card.project_id).limit, cause: "a slot freed: the paused card resumed" });
 }
@@ -269,6 +291,7 @@ export function precheckGateStart(db: Database, input: { taskId: string; facts?:
   if (unresolved) throw new LaunchUnresolvedRefusal(card.key, unresolved.state as "reserved" | "unknown" | "attachment_pending");
   const result = inspectAdmission(db, input.taskId, input.facts, input.verified);
   if (result.kind === "full") throw new ProjectLimitRefusal(card.key, result.occupancy.count, result.limit);
+  if (result.kind === "unproven") throw new OccupancyProofRefusal(card.key, result.occupancy.count, result.limit);
 }
 
 /** The input of a dispatch is the owner's own only when the host says a user wrote it and no thread sent it. Text, actor names and plugin origin prove nothing. */
@@ -284,8 +307,17 @@ interface TurnCard { taskId: string; projectId: string; key: string; worker: boo
  * qualify (`cardWorkLinkSql`: a current lead or a worker, never a manager, a bare inherited parent link or a retired lead); the dispatch gate's pause-ending loop uses the same qualification.
  * A card another applied pause keeps paused is not one; a card that only has an unapplied pause gives nothing back.
  */
-function turnCards(db: Database, threadId: string, marked: readonly string[] = []): TurnCard[] {
+function turnCards(db: Database, threadId: string, markedIn: readonly string[] = [], reporters: readonly string[] = []): TurnCard[] {
   const now = new Date().toISOString();
+  // A card whose background handoff window is open is judged like a marked one even when the sweep already removed its pause: the report takes its normal durable claim.
+  // Only an actual report from the session that ran the command, reaching the card's own current lead, takes the handoff over, and only while the origin link is still the one it was admitted under.
+  const handoffs: string[] = [];
+  for (const handoff of openHandoffs(db)) {
+    if (linkSignature(db, handoff.taskId, handoff.threadId) !== handoff.link) { dropEpisode(db, handoff.pauseId); continue; }
+    if (reporters.includes(handoff.threadId)) handoffs.push(handoff.taskId);
+  }
+  const leading = handoffs.length ? db.prepare<[string, string], { task_id: string }>("SELECT task_id FROM task_threads WHERE thread_id=? AND role='lead' AND historical_lead=0 AND task_id IN (SELECT value FROM json_each(?))").all(threadId, JSON.stringify(handoffs)).map((row) => row.task_id) : [];
+  const marked = [...new Set([...markedIn, ...leading])];
   const paused = db.prepare<[string, string], { task_id: string; project_id: string; key: string; worker: number }>(
     `SELECT DISTINCT x.task_id, t.project_id, p.prefix || '-' || t.number AS key, ${workerAttachmentSql("x")} AS worker
      FROM task_threads x JOIN tasks t ON t.id=x.task_id JOIN projects p ON p.id=t.project_id JOIN project_active_card_limits l ON l.project_id=t.project_id AND l.card_limit IS NOT NULL
@@ -323,21 +355,21 @@ export function markedCards(db: Database, threadId: string, rows: readonly { id:
 }
 
 /** The projects a turn on `threadId` could return cards to: the host facts are read for them before the transaction. */
-export const turnProjects = (db: Database, threadId: string, marked: readonly string[] = []): string[] => [...new Set(turnCards(db, threadId, marked).map((card) => card.projectId))];
+export const turnProjects = (db: Database, threadId: string, marked: readonly string[] = [], reporters: readonly string[] = []): string[] => [...new Set(turnCards(db, threadId, marked, reporters).map((card) => card.projectId))];
 
 /** The thread events that mark a turn as started or accepted: the baseline of a claim and the evidence that settles it. */
 export const TURN_EVENTS = ["turn/input/accepted", "turn/started"] as const;
 
-export interface TurnHold { projectId: string; occupied: number; limit: number; keys: string[] }
+export interface TurnHold { projectId: string; occupied: number; limit: number; keys: string[]; /** The hold is for unattributed sessions, not for a full count. */ proof?: true }
 
 /**
  * Whether a new turn on `threadId` may return its paused cards to the count now. Read inside the transaction that would end the pauses, so a second turn for the last slot sees
  * the first one's cards. The card that already holds a slot (a working session, a reservation) is not new; the turn is held when the cards it newly returns would put the project over
  * its limit. Nothing is written.
  */
-export function turnStartCheck(db: Database, threadId: string, host: (projectId: string) => { facts?: WorkFacts | undefined; verified?: boolean | undefined } = () => ({}), marked: readonly string[] = []): TurnHold | null {
+export function turnStartCheck(db: Database, threadId: string, host: (projectId: string) => { facts?: WorkFacts | undefined; verified?: boolean | undefined } = () => ({}), marked: readonly string[] = [], reporters: readonly string[] = []): TurnHold | null {
   const byProject = new Map<string, TurnCard[]>();
-  for (const card of turnCards(db, threadId, marked)) byProject.set(card.projectId, [...(byProject.get(card.projectId) ?? []), card]);
+  for (const card of turnCards(db, threadId, marked, reporters)) byProject.set(card.projectId, [...(byProject.get(card.projectId) ?? []), card]);
   for (const [projectId, cards] of byProject) {
     const { facts, verified } = host(projectId);
     const resumed = new Set(cards.map((card) => card.taskId));
@@ -346,6 +378,8 @@ export function turnStartCheck(db: Database, threadId: string, host: (projectId:
     const held = new Set(before.holders.map((holder) => holder.taskId));
     const gained = after.holders.filter((holder) => !held.has(holder.taskId) && resumed.has(holder.taskId));
     if (gained.length && after.limit !== null && after.count > after.limit) return { projectId, occupied: before.count, limit: after.limit, keys: gained.map((holder) => holder.key) };
+    // A real gain of a new slot needs the same complete proof as a fresh start: with a session nobody could attribute, the room that seems left may be taken.
+    if (gained.length && after.limit !== null && after.unresolvedTaskIds.length) return { projectId, occupied: before.count, limit: after.limit, keys: gained.map((holder) => holder.key), proof: true };
   }
   return null;
 }
@@ -356,13 +390,17 @@ export function turnStartCheck(db: Database, threadId: string, host: (projectId:
  * before the dispatch. A second dispatch or a Spawn Gate reserve counts a claimed card even when the host snapshot does not show it (an inactive lead, a worker that is not the lead, a session
  * not started yet). Only `settleTurnClaims` removes it, on evidence.
  */
-export function claimTurnCards(db: Database, threadId: string, dispatchKey: string, baselineSeq: number, marked: readonly string[] = [], nowMs = Date.now()): void {
+export function claimTurnCards(db: Database, threadId: string, dispatchKey: string, baselineSeq: number, marked: readonly string[] = [], nowMs = Date.now(), reporters: readonly string[] = []): string[] {
   const at = new Date(nowMs).toISOString();
-  for (const card of turnCards(db, threadId, marked)) {
+  const claimed: string[] = [];
+  for (const card of turnCards(db, threadId, marked, reporters)) {
     db.prepare<[string]>("DELETE FROM active_card_turn_marks WHERE task_id=?").run(card.taskId);
     db.prepare<[string, string, string, string, number, string]>("INSERT INTO active_card_turn_claims(task_id, project_id, thread_id, dispatch_key, baseline_seq, claimed_at) VALUES (?,?,?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET thread_id=excluded.thread_id, dispatch_key=excluded.dispatch_key, baseline_seq=excluded.baseline_seq, claimed_at=excluded.claimed_at, quiet_since=NULL WHERE active_card_turn_claims.dispatch_key<>excluded.dispatch_key OR active_card_turn_claims.thread_id<>excluded.thread_id")
       .run(card.taskId, card.projectId, threadId, dispatchKey, baselineSeq, at);
+    claimed.push(card.taskId);
   }
+  // The caller spends the handoff of these cards only once the transaction has committed.
+  return claimed;
 }
 
 /**
@@ -374,7 +412,7 @@ export function claimTurnCards(db: Database, threadId: string, dispatchKey: stri
 export const turnHoldText = (hold: TurnHold) => {
   const total = hold.keys.length;
   const countOf = (n: number) => `${n} card${n === 1 ? "" : "s"}`;
-  const sentence = (cards: string) => `${LIMIT_CODE}: ${cards} would take a new slot; ${hold.occupied} of ${hold.limit} in use. The message stays queued, the card stays paused`;
+  const sentence = (cards: string) => `${LIMIT_CODE}: ${cards} would take a new slot; ${hold.occupied} of ${hold.limit} in use${hold.proof ? " and some running sessions could not be attributed yet" : ""}. The message stays queued, the card stays paused`;
   const budget = WAIT_REASON_MAX_LENGTH - sentence("").length;
   // The most keys whose list, with the " +N" that counts the rest, fits the budget (the suffix grows or shrinks with N, so each prefix is judged with its own).
   let used = 0;

@@ -7,9 +7,9 @@ import { isActiveRole, sessionRoleCatalog } from "../session-roles/catalog";
 import { noticeFormerLead } from "../session-roles/notice";
 import type { LeadTransfer } from "../session-roles/service";
 import { errorMessage } from "../shared/errors";
-import { gateCapabilitySchema, GATE_PLUGIN, type GateHeld, type GateHoldCode, type GateOff, type GateReceipt } from "../shared/active-gate";
+import { gateCapabilitySchema, GATE_PLUGIN, OCCUPANCY_PROOF_HOLD_MESSAGE, type GateHeld, type GateHoldCode, type GateOff, type GateReceipt } from "../shared/active-gate";
 import { isClosedStatus } from "../shared/workflow-policy";
-import { inspectAdmission, readFactsIfLimited } from "./admission";
+import { holdText, inspectAdmission, readFactsIfLimited } from "./admission";
 import { computeOccupancy } from "./occupancy";
 import { getAttempt, getAttemptByLaunch, insertAttempt, isUnresolved, localLaunchBlocking, openGateAttemptOf, sameBinding, transition, type GateAttempt } from "./gate-store";
 import { getLimit, recordAudit } from "./store";
@@ -117,6 +117,8 @@ export function gateService(bb: BbPluginApi, store: TasksApiStore) {
       const again = scopeOf(input.taskId, input.bbProjectId);
       if ("held" in again || again.task.projectId !== projectId) return held("scope_mismatch", "The card changed while it was read.", true);
       const admission = inspectAdmission(db, input.taskId, host.facts, host.verified);
+      // The same typed retryable hold reserve would give: a count that leaves room only if sessions nobody could attribute are idle is not an available slot.
+      if (admission.kind === "unproven") return held("scope_mismatch", OCCUPANCY_PROOF_HOLD_MESSAGE, true);
       const { limit, revision } = getLimit(db, projectId);
       const occupancy = computeOccupancy(db, projectId, host.facts, host.verified ?? true);
       return {
@@ -139,7 +141,7 @@ export function gateService(bb: BbPluginApi, store: TasksApiStore) {
       if (!parent || parent.id !== input.parentThreadId || parent.projectId !== input.bbProjectId) return held("scope_mismatch", "The parent session is not in that bb project.", false);
       const host = await readFactsIfLimited(bb, store, projectId);
 
-      const outcome = store.transaction((): { answer: GateOff | GateReceipt | GateHeld; refusedAt?: { occupied: number; limit: number; key: string } } => {
+      const outcome = store.transaction((): { answer: GateOff | GateReceipt | GateHeld; refusedAt?: { occupied: number; limit: number; key: string }; proofHeldAt?: { occupied: number; limit: number; key: string } } => {
         const raced = getAttempt(db, input.attemptId);
         if (raced) return { answer: replay(raced, input) };
         if (input.workBoardLaunchId !== undefined && getAttemptByLaunch(db, input.workBoardLaunchId)) return { answer: held("attempt_conflict", "That launch id belongs to another attempt.", false) };
@@ -156,6 +158,8 @@ export function gateService(bb: BbPluginApi, store: TasksApiStore) {
         if (limit === null) return { answer: { status: "off", attemptId: input.attemptId, taskId: input.taskId, workBoardProjectId: projectId, bbProjectId: input.bbProjectId, revision } };
         const admission = inspectAdmission(db, input.taskId, host.facts, host.verified, input.workBoardLaunchId === undefined ? {} : { ignoreLaunchId: input.workBoardLaunchId });
         if (admission.kind === "full") return { answer: held("project_active_card_limit", `project active-card limit: ${admission.occupancy.count} of ${admission.limit} slots in use`, true, { occupied: admission.occupancy.count, limit: admission.limit }), refusedAt: { occupied: admission.occupancy.count, limit: admission.limit, key: now.task.key } };
+        // Nothing is inserted or booked while the host cannot show which cards running sessions work on: the same request can be sent again.
+        if (admission.kind === "unproven") return { answer: held("scope_mismatch", OCCUPANCY_PROOF_HOLD_MESSAGE, true), proofHeldAt: { occupied: admission.occupancy.count, limit: admission.limit, key: now.task.key } };
         // Decided at card level: a card that already holds its slot still gets an attempt of its own, and an epic gets the fence without a slot. The role does not change it.
         const slot = admission.kind === "exempt" ? "exempt" as const : admission.kind === "holds" ? "existing" as const : "new" as const;
         const attempt = insertAttempt(db, { attemptId: input.attemptId, taskId: input.taskId, taskKey: now.task.key, projectId, bbProjectId: input.bbProjectId, parentThreadId: input.parentThreadId, role: input.role, launchId: input.workBoardLaunchId ?? null, slot });
@@ -166,6 +170,10 @@ export function gateService(bb: BbPluginApi, store: TasksApiStore) {
       if (outcome.refusedAt) {
         const { occupied, limit, key } = outcome.refusedAt;
         recordAudit(db, { projectId, taskId: input.taskId, taskKey: key, path: PATH, actor: ACTOR, outcome: "refused", occupancy: occupied, limit, cause: `project active-card limit: ${occupied} of ${limit} slots in use`, dedupe: `${limit}:${occupied}` });
+      }
+      if (outcome.proofHeldAt) {
+        const { occupied, limit, key } = outcome.proofHeldAt;
+        recordAudit(db, { projectId, taskId: input.taskId, taskKey: key, path: PATH, actor: ACTOR, outcome: "held", occupancy: occupied, limit, cause: `${holdText(occupied, limit, true)}; the launch waits for the host to show which cards running sessions work on`, dedupe: `proof:${limit}:${occupied}` });
       }
       if ("reservationId" in outcome.answer) tell(input.taskId, projectId);
       return outcome.answer;

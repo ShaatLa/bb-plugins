@@ -6,9 +6,11 @@ import { MAX_PAUSE_MS } from "../shared/pause";
 import { sweepPauseSignals } from "../pause/signals";
 import { setPauseMode, startManualPause, startSignalPause } from "../pause/store";
 import { fixture as baseFixture, fixtures } from "../schedule/fixture";
-import { inspectAdmission, reserveSlot, ProjectLimitRefusal } from "./admission";
+import { inspectAdmission, reserveSlot, OccupancyProofRefusal, ProjectLimitRefusal } from "./admission";
 import { computeOccupancy, readWorkFacts, type CardWork, type WorkFacts } from "./occupancy";
 import { getLimit, listAudit } from "./store";
+import { stubTurns, type FixtureTurn } from "./focus-fixture";
+import { handoffTaskIds } from "./background-episodes";
 
 afterEach(async () => { vi.useRealTimers(); await Promise.all(fixtures.splice(0).map((f) => f.dispose())); });
 
@@ -23,7 +25,18 @@ function setup() {
   const running = new Map<string, number>();
   /** Threads the host reports archived; `readFails` makes the whole read fail (the host cannot be read). */
   const archived = new Set<string>();
-  const host = { readFails: false };
+  const host = { readFails: false, timelineFails: false, bounded: false };
+  /** The typed background rows the host lists per thread, and the turns (with their dispatch focus) the rows originate from. */
+  const rows = new Map<string, { id: string; turnId: string | null; kind?: "command" | "workflow"; ended?: boolean }[]>();
+  const turns: Record<string, FixtureTurn> = {};
+  f.harness.sdk.stub("threads.timeline", async ({ threadId }: { threadId: string }) => {
+    if (host.timelineFails) throw new Error("timeline unavailable");
+    const mine = rows.get(threadId) ?? [];
+    const row = (entry: (typeof mine)[number]) => ({ id: entry.id, itemId: `item_${entry.id}`, turnId: entry.turnId, completedAt: entry.ended ? 1 : null, taskStatus: entry.ended ? "completed" : "running" });
+    // `bounded`: older segments exist, so a row that is not listed may only be outside the returned window.
+    return { activeBackgroundCommands: mine.filter((entry) => entry.kind !== "workflow").map(row), activeWorkflows: mine.filter((entry) => entry.kind === "workflow").map(row), timelinePage: { olderCursor: host.bounded ? { anchorId: "a", anchorSeq: 1 } : null } } as never;
+  });
+  stubTurns(f.harness, turns);
   f.harness.sdk.stub("threads.list", async ({ threadIds }: { threadIds?: string[] }) => {
     if (host.readFails) throw new Error("host unavailable");
     return (threadIds ?? []).map((id) => {
@@ -33,8 +46,14 @@ function setup() {
   registerDispatchGate(f.bb, f.store);
   setPauseMode(f.db, f.tracker.id, "on");
   const hook = f.harness.registrations.hooks["message.dispatch"]!;
-  return { f, hook, running, archived, host };
+  return { f, hook, running, archived, host, rows, turns };
 }
+/** The executor's background command began in a turn whose dispatch named this card: the row is attributed to it. */
+const backgroundOn = (s: Pick<ReturnType<typeof setup>, "turns" | "rows" | "running">, threadId: string, card: string | null, id = "bg1") => {
+  s.turns[threadId] = { turnId: "t_now", requestId: "r_now", card: null, accepted: [{ turnId: "t_origin", requestId: "r_origin", card }] };
+  s.rows.set(threadId, [{ id, turnId: "t_origin" }]);
+  s.running.set(threadId, 1);
+};
 const leadOf = (f: F, title: string, threadId = `thr_lead_${title.toLowerCase()}`) => {
   const task = f.card(title, "in_progress");
   f.store.tasks.upsertTaskThread({ taskId: task.id, threadId, presetName: "Attached", title: threadId, liveStatus: "idle", linkOrigin: "manual" });
@@ -75,9 +94,11 @@ async function incident(prepare?: (s: ReturnType<typeof setup>, a: ReturnType<ty
   const b = leadOf(f, "B");
   const d = f.card("D", "todo");
   await setLimit(f, 2);
-  running.set("thr_exec_a", 1);
+  backgroundOn(s, "thr_exec_a", a.task.id);
   prepare?.(s, a);
   await sweepPauseSignals(f.bb);
+  // The host read that admits the episode: it is attributed to card A by its origin turn.
+  await readWorkFacts(f.bb, f.store, f.tracker.id);
   if (!prepare) expect(pauses(f, a.task.id)).toEqual([{ signal: "background", thread_id: "thr_exec_a", applied: 1 }]);
   return { ...s, a, b, d };
 }
@@ -184,11 +205,14 @@ describe("a background auto-pause keeps the card's slot", () => {
   });
 
   it("counts a card once even with two background episodes and other work", async () => {
-    const { f, a } = await incident();
+    const s = await incident();
+    const { f, a } = s;
     attach(f, a.task.id, "thr_exec_a2");
+    backgroundOn(s, "thr_exec_a2", a.task.id, "bg2");
     // Attaching another session is a takeover that ends the first episode; both are then running again.
     f.db.prepare("DELETE FROM task_pauses WHERE task_id=?").run(a.task.id);
     for (const thread of ["thr_exec_a", "thr_exec_a2"]) startSignalPause(f.db, a.task.id, "background", thread, "background work", true);
+    await readWorkFacts(f.bb, f.store, f.tracker.id);
     expect(pauses(f, a.task.id)).toHaveLength(2);
     expect(occupancy(f).holders.filter((holder) => holder.taskId === a.task.id)).toHaveLength(1);
     expect(holds(f, a.task.id)?.reasons).toEqual(["work"]);
@@ -263,6 +287,7 @@ describe("a background row that does not qualify, and a manual pause that overla
     expect(pauses(f, a.task.id)).toEqual([{ signal: "background", thread_id: "thr_mgr_link", applied: 1 }]);
     expect(holds(f, a.task.id)).toBeUndefined();
     startSignalPause(f.db, a.task.id, "background", "thr_exec_a", "background work", true);
+    await readWorkFacts(f.bb, f.store, f.tracker.id);
     expect(holds(f, a.task.id)?.reasons).toEqual(["work"]);
     startSignalPause(f.db, a.task.id, "owner_question", "system", "waiting on owner question q", true);
     expect(holds(f, a.task.id)).toBeUndefined();
@@ -282,8 +307,9 @@ describe("a background row that does not qualify, and a manual pause that overla
     if (manager) { attach(f, a.task.id, "thr_mgr_link", "manager"); running.set("thr_mgr_link", 1); }
     startManualPause(f.db, a.task.id, "free a slot", 5 * 60_000, "thr_manager");
     expect(count(f)).toBe(1);
-    running.set("thr_exec_a", 1);
+    backgroundOn(s, "thr_exec_a", a.task.id);
     await sweepPauseSignals(f.bb);
+    await readWorkFacts(f.bb, f.store, f.tracker.id);
     expect(pauses(f, a.task.id).map((row) => row.signal)).toEqual(["background", ...(manager ? ["background"] : []), "manual"]);
     // A background pause observed during the manual pause owns no slot: the opening the manual pause released is free for another start.
     expect(holds(f, a.task.id)).toBeUndefined();
@@ -359,9 +385,9 @@ describe("a background episode whose originating thread the host confirms inacti
 
   it("keeps the hold while another qualifying origin of the card is live", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
-    const { f, hook, running, archived, a, d } = await incident(({ f: fx, running: runs }, lead) => {
-      attach(fx, lead.task.id, "thr_exec_a2");
-      runs.set("thr_exec_a2", 1);
+    const { f, hook, running, archived, a, d } = await incident((s, lead) => {
+      attach(s.f, lead.task.id, "thr_exec_a2");
+      backgroundOn(s, "thr_exec_a2", lead.task.id, "bg2");
     });
     expect(pauses(f, a.task.id).map((row) => row.thread_id)).toEqual(["thr_exec_a", "thr_exec_a2"]);
     reserve(f, d.id);
@@ -485,5 +511,395 @@ describe("only the slot the pause itself would take away is kept", () => {
     f.db.prepare("DELETE FROM task_pauses WHERE task_id=?").run(c.task.id);
     startSignalPause(f.db, c.task.id, "background", "thr_lead_c", "a background command", false);
     expect(holds(f, c.task.id)?.reasons).toEqual(["lead"]);
+  });
+});
+
+describe("which background episodes keep a slot: only those the host attributes to the card", () => {
+  const read = async (f: F) => { const { facts, verified } = await readWorkFacts(f.bb, f.store, f.tracker.id); return computeOccupancy(f.db, f.tracker.id, facts, verified); };
+  const lapse = () => vi.setSystemTime(Date.now() + 2_000);
+
+  it("keeps the slot of the card the shared session's background command was started for, and of no other card it is attached to", async () => {
+    const s = setup();
+    const { f } = s;
+    const a = leadOf(f, "A");
+    const b = leadOf(f, "B");
+    attach(f, a.task.id, "thr_shared", "executor");
+    attach(f, b.task.id, "thr_shared", "executor");
+    await setLimit(f, 2);
+    backgroundOn(s, "thr_shared", b.task.id);
+    await sweepPauseSignals(f.bb);
+    // Both cards are paused by the same background command, but it was started for card B.
+    expect(pauses(f, a.task.id)).toEqual([{ signal: "background", thread_id: "thr_shared", applied: 1 }]);
+    expect(pauses(f, b.task.id)).toEqual([{ signal: "background", thread_id: "thr_shared", applied: 1 }]);
+    const result = await read(f);
+    expect(result.holders.map((holder) => [holder.key, holder.reasons])).toEqual([[b.task.key, ["work"]]]);
+    expect(result.unresolvedTaskIds).toEqual([]);
+  });
+
+  it("keeps no slot for a command whose origin turn names no card, and ignores rows without an origin turn and counts without rows", async () => {
+    const s = setup();
+    const { f, rows, running } = s;
+    const a = leadOf(f, "A");
+    attach(f, a.task.id, "thr_exec_a");
+    await setLimit(f, 2);
+    backgroundOn(s, "thr_exec_a", null);
+    await sweepPauseSignals(f.bb);
+    expect(pauses(f, a.task.id)).toHaveLength(1);
+    expect((await read(f)).holders).toEqual([]);
+    // A row with no origin turn proves nothing.
+    rows.set("thr_exec_a", [{ id: "bg1", turnId: null }]);
+    lapse();
+    expect((await read(f)).holders).toEqual([]);
+    // Neither does a bare count of background work with no typed row.
+    rows.set("thr_exec_a", []);
+    running.set("thr_exec_a", 3);
+    lapse();
+    expect((await read(f)).holders).toEqual([]);
+  });
+
+  it("does not let a replacement row inherit the binding of the one it replaced, even when the counts are equal", async () => {
+    const s = await incident();
+    const { f, a, rows, turns, running } = s;
+    expect(holds(f, a.task.id)?.reasons).toEqual(["work"]);
+    // The same count of commands, but another row that was started elsewhere.
+    turns.thr_exec_a = { turnId: "t_now", requestId: "r_now", card: null, accepted: [{ turnId: "t_other", requestId: "r_other", card: null }] };
+    rows.set("thr_exec_a", [{ id: "bg2", turnId: "t_other" }]);
+    expect(running.get("thr_exec_a")).toBe(1);
+    lapse();
+    const result = await read(f);
+    expect(result.holders.some((holder) => holder.taskId === a.task.id)).toBe(false);
+    expect(holds(f, a.task.id)).toBeUndefined();
+  });
+
+  it("keeps the slot through a timeline that cannot be read once an episode was admitted, and reports an unadmitted one unresolved", async () => {
+    const admitted = await incident();
+    admitted.host.timelineFails = true;
+    lapse();
+    expect((await read(admitted.f)).holders.find((holder) => holder.taskId === admitted.a.task.id)?.reasons).toEqual(["work"]);
+    const fresh = setup();
+    const a = leadOf(fresh.f, "A");
+    attach(fresh.f, a.task.id, "thr_exec_a");
+    await setLimit(fresh.f, 2);
+    backgroundOn(fresh, "thr_exec_a", a.task.id);
+    await sweepPauseSignals(fresh.f.bb);
+    fresh.host.timelineFails = true;
+    const result = await read(fresh.f);
+    expect(result.holders).toEqual([]);
+    expect(result.unresolvedTaskIds).toEqual([a.task.id]);
+    expect(result.verified).toBe(false);
+  });
+
+  describe("the retained row is keyed by kind, id and origin turn", () => {
+    const claimFor = (f: F, task: string, turn: string, request: string, stopped = false) =>
+      f.db.prepare("INSERT INTO task_activity_claims(thread_id, task_id, turn_id) VALUES ('thr_exec_a', ?, ?) ON CONFLICT(thread_id) DO UPDATE SET task_id=excluded.task_id, turn_id=excluded.turn_id").run(task, `${stopped ? "stopped:" : ""}${JSON.stringify([turn, request])}`);
+
+    it("does not let a row with the same kind and id but another, off-card origin match the old hold", async () => {
+      const s = await incident();
+      expect(holds(s.f, s.a.task.id)?.reasons).toEqual(["work"]);
+      // The new origin's focus cannot be read either, so only the row's own identity can tell it from the admitted one.
+      s.turns.thr_exec_a = { turnId: "t_now", requestId: "r_now", card: null, fail: "dispatch", accepted: [{ turnId: "t_reused", requestId: "r_reused", card: null }] };
+      s.rows.set("thr_exec_a", [{ id: "bg1", turnId: "t_reused" }]);
+      lapse();
+      await read(s.f);
+      expect(holds(s.f, s.a.task.id)).toBeUndefined();
+    });
+
+    it("retires a binding that a same-turn explicit claim for another card or a stop contradicts, but keeps it while the proof is only unavailable", async () => {
+      for (const contradiction of ["claim", "stop"] as const) {
+        const s = await incident();
+        const other = s.b.task.id;
+        if (contradiction === "claim") claimFor(s.f, other, "t_origin", "r_origin");
+        else claimFor(s.f, s.a.task.id, "t_origin", "r_origin", true);
+        lapse();
+        await read(s.f);
+        expect(holds(s.f, s.a.task.id), contradiction).toBeUndefined();
+        await s.f.dispose();
+      }
+      const unavailable = await incident();
+      unavailable.turns.thr_exec_a = { ...unavailable.turns.thr_exec_a!, fail: "dispatch" };
+      lapse();
+      const result = await read(unavailable.f);
+      expect(result.holders.find((holder) => holder.taskId === unavailable.a.task.id)?.reasons).toEqual(["work"]);
+    });
+  });
+
+  describe("completion needs exact terminal evidence or complete coverage", () => {
+    it("keeps the hold for an admitted row that falls out of a bounded timeline while its command still runs, however long", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const s = await incident();
+      expect(holds(s.f, s.a.task.id)?.reasons).toEqual(["work"]);
+      // Older segments exist: the row is no longer in the returned window, but the host's own count still says the command runs.
+      s.host.bounded = true;
+      s.rows.set("thr_exec_a", []);
+      for (const lap of [2_000, 61_000, 600_000]) {
+        vi.setSystemTime(Date.now() + lap);
+        const result = await read(s.f);
+        expect(result.holders.find((holder) => holder.taskId === s.a.task.id)?.reasons, `after ${lap}`).toEqual(["work"]);
+        await expect(competingStart(s.f, s.d.id)).rejects.toBeInstanceOf(ProjectLimitRefusal);
+      }
+      expect(handoffTaskIds(s.f.db)).toEqual([]);
+    });
+
+    it("treats a truncated timeline with a still-active typed row beyond the bound as incomplete: no hold is inferred, a new slot books nothing, and recovery needs a complete window", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const s = setup();
+      const { f } = s;
+      const a = leadOf(f, "A");
+      attach(f, a.task.id, "thr_exec_a");
+      leadOf(f, "B");
+      const d = f.card("D", "todo");
+      await setLimit(f, 3);
+      // The command began before the returned window: the host's count says it runs, the bounded timeline lists nothing.
+      s.host.bounded = true;
+      backgroundOn(s, "thr_exec_a", a.task.id);
+      s.rows.set("thr_exec_a", []);
+      await sweepPauseSignals(f.bb);
+      expect(pauses(f, a.task.id)).toHaveLength(1);
+      const unproven = await read(f);
+      expect(unproven.holders.some((holder) => holder.taskId === a.task.id)).toBe(false);
+      expect(unproven).toMatchObject({ unresolvedTaskIds: [a.task.id], verified: false });
+      // Room seems left (1 of 3), but the card may hold a slot beyond the bound: nothing is booked and the existing retryable hold is returned.
+      expect(inspectAdmission(f.db, d.id, (await readWorkFacts(f.bb, f.store, f.tracker.id)).facts, false).kind).toBe("unproven");
+      await expect(competingStart(f, d.id)).rejects.toBeInstanceOf(OccupancyProofRefusal);
+      expect(f.db.prepare("SELECT 1 FROM active_card_reservations WHERE task_id=?").get(d.id)).toBeUndefined();
+      // A window that covers the thread settles it: the row is not there, so the card holds nothing, and the slot books.
+      s.host.bounded = false;
+      lapse();
+      expect((await read(f)).unresolvedTaskIds).toEqual([]);
+      await expect(competingStart(f, d.id)).resolves.toMatchObject({ taskId: d.id });
+    });
+
+    it("starts the grace for exact terminal evidence of the row, and for a window that covers the thread", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const terminal = await incident();
+      terminal.host.bounded = true;
+      terminal.rows.set("thr_exec_a", []);
+      terminal.turns.thr_exec_a = { ...terminal.turns.thr_exec_a!, terminal: ["item_bg1"] };
+      lapse();
+      await read(terminal.f);
+      expect(handoffTaskIds(terminal.f.db)).toEqual([terminal.a.task.id]);
+      await terminal.f.dispose();
+      const covered = await incident();
+      covered.rows.set("thr_exec_a", []);
+      lapse();
+      await read(covered.f);
+      expect(handoffTaskIds(covered.f.db)).toEqual([covered.a.task.id]);
+    });
+  });
+
+  describe("attribution carried for the exact origin and row", () => {
+    const claim = (f: F, task: string, turn: string, request: string, stopped = false) =>
+      f.db.prepare("INSERT INTO task_activity_claims(thread_id, task_id, turn_id) VALUES ('thr_exec_a', ?, ?) ON CONFLICT(thread_id) DO UPDATE SET task_id=excluded.task_id, turn_id=excluded.turn_id").run(task, `${stopped ? "stopped:" : ""}${JSON.stringify([turn, request])}`);
+
+    it("keeps a hold admitted from an explicit claim for a markerless origin after a newer turn claims, while the same row stays active", async () => {
+      const s = await incident((setup, lead) => { backgroundOn(setup, "thr_exec_a", null); claim(setup.f, lead.task.id, "t_origin", "r_origin"); });
+      expect(holds(s.f, s.a.task.id)?.reasons).toEqual(["work"]);
+      // A newer turn claims work: the thread's single claim no longer names the origin, and the origin has no marker.
+      claim(s.f, s.a.task.id, "t_now", "r_now");
+      lapse();
+      expect((await read(s.f)).holders.find((holder) => holder.taskId === s.a.task.id)?.reasons).toEqual(["work"]);
+      // The newer claim names another card instead: still no contradiction for the origin, whose own claim is carried.
+      claim(s.f, s.b.task.id, "t_now", "r_now");
+      lapse();
+      expect((await read(s.f)).holders.find((holder) => holder.taskId === s.a.task.id)?.reasons).toEqual(["work"]);
+      // A stop written for that very origin does retire it.
+      claim(s.f, s.a.task.id, "t_origin", "r_origin", true);
+      lapse();
+      expect((await read(s.f)).holders.some((holder) => holder.taskId === s.a.task.id)).toBe(false);
+    });
+
+    it("lets a stop of the origin turn supersede its earlier marker for a background row: marker A, claim B, stop B", async () => {
+      const fresh = await incident((setup, lead) => {
+        const other = (setup.f.db.prepare("SELECT id FROM tasks WHERE title='B'").get() as { id: string }).id;
+        backgroundOn(setup, "thr_exec_a", lead.task.id);
+        claim(setup.f, other, "t_origin", "r_origin");
+        claim(setup.f, other, "t_origin", "r_origin", true);
+      });
+      // The marker names A, but the origin was claimed for B and then stopped: nothing of the marker survives.
+      expect(holds(fresh.f, fresh.a.task.id)).toBeUndefined();
+      await fresh.f.dispose();
+      const admitted = await incident();
+      expect(holds(admitted.f, admitted.a.task.id)?.reasons).toEqual(["work"]);
+      claim(admitted.f, admitted.b.task.id, "t_origin", "r_origin");
+      claim(admitted.f, admitted.b.task.id, "t_origin", "r_origin", true);
+      lapse();
+      await read(admitted.f);
+      expect(holds(admitted.f, admitted.a.task.id)).toBeUndefined();
+    });
+  });
+
+  describe("the exact handoff is confirmed again when occupancy is computed", () => {
+    it("does not honor a sample taken inside the grace window after it expired, or after another observation retired it, with no resample", async () => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const expired = await incident();
+      expired.rows.set("thr_exec_a", []);
+      lapse();
+      const sampled = await readWorkFacts(expired.f.bb, expired.f.store, expired.f.tracker.id);
+      expect(computeOccupancy(expired.f.db, expired.f.tracker.id, sampled.facts, sampled.verified).holders.find((holder) => holder.taskId === expired.a.task.id)?.reasons).toEqual(["work"]);
+      vi.setSystemTime(Date.now() + 61_000);
+      expect(computeOccupancy(expired.f.db, expired.f.tracker.id, sampled.facts, sampled.verified).holders.some((holder) => holder.taskId === expired.a.task.id)).toBe(false);
+      await expired.f.dispose();
+      const retired = await incident();
+      retired.rows.set("thr_exec_a", []);
+      lapse();
+      const early = await readWorkFacts(retired.f.bb, retired.f.store, retired.f.tracker.id);
+      // A later observation sees a new, unrelated row and retires the handoff.
+      retired.turns.thr_exec_a = { turnId: "t_now", requestId: "r_now", card: null, accepted: [{ turnId: "t_new", requestId: "r_new", card: null }] };
+      retired.rows.set("thr_exec_a", [{ id: "bg9", turnId: "t_new" }]);
+      lapse();
+      await readWorkFacts(retired.f.bb, retired.f.store, retired.f.tracker.id);
+      expect(computeOccupancy(retired.f.db, retired.f.tracker.id, early.facts, early.verified).holders.some((holder) => holder.taskId === retired.a.task.id)).toBe(false);
+    });
+  });
+
+  describe("when the attributed row has ended before the executor's report arrives", () => {
+    /** The command finished and the host no longer lists it; the pause row is still there (no sweep has cleared it). */
+    async function ended(listed: "gone" | "completed") {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      const s = await incident();
+      s.rows.set("thr_exec_a", listed === "gone" ? [] : [{ id: "bg1", turnId: "t_origin", ended: true }]);
+      lapse();
+      const result = await read(s.f);
+      return { ...s, result };
+    }
+
+    it.each(["gone", "completed"] as const)("keeps the card's slot against a competing reservation, then lets the report's own turn claim take it over (%s)", async (listed) => {
+      const { f, hook, a, d, result } = await ended(listed);
+      expect(result.holders.find((holder) => holder.taskId === a.task.id)?.reasons).toEqual(["work"]);
+      expect(result.count).toBe(2);
+      await expect(competingStart(f, d.id)).rejects.toBeInstanceOf(ProjectLimitRefusal);
+      expect(await send(hook, a.threadId, [report("thr_exec_a")])).toEqual({ action: "proceed" });
+      expect(claims(f)).toEqual([{ task_id: a.task.id, thread_id: a.threadId }]);
+      expect(pauses(f, a.task.id)).toEqual([]);
+      expect(holds(f, a.task.id)?.reasons).toContain("turn");
+      expect(count(f)).toBe(2);
+      // The handoff was spent by the claim: it cannot be reused for a later pause.
+      startSignalPause(f.db, a.task.id, "background", "thr_exec_a", "background work", true);
+      f.db.prepare("DELETE FROM active_card_turn_claims").run();
+      expect(holds(f, a.task.id)).toBeUndefined();
+    });
+
+    it.each(["observed", "unobserved"] as const)("lets the real pause-signal sweep end the pause between completion and the report without freeing the slot (%s end)", async (seen) => {
+      const { f, hook, a, d, running, rows } = await incident();
+      vi.useFakeTimers({ toFake: ["Date"] });
+      running.set("thr_exec_a", 0);
+      rows.set("thr_exec_a", []);
+      lapse();
+      if (seen === "observed") await read(f);
+      // The sweep sees the command gone and ends the background pause; the card must keep its slot through the resume admission at the full cap.
+      await sweepPauseSignals(f.bb);
+      expect(pauses(f, a.task.id)).toEqual([]);
+      expect(holds(f, a.task.id)?.reasons).toEqual(["lead"]);
+      expect(count(f)).toBe(2);
+      await expect(competingStart(f, d.id)).rejects.toBeInstanceOf(ProjectLimitRefusal);
+      expect(await send(hook, a.threadId, [report("thr_exec_a")])).toEqual({ action: "proceed" });
+      expect(count(f)).toBe(2);
+      expect(audit(f).filter((row) => row.path === "resume" && row.outcome === "held")).toEqual([]);
+    });
+
+    it("carries the exact handoff through the real sweep with no pause row, and the report takes the durable claim atomically and spends the handoff only after commit", async () => {
+      const { f, hook, a, d, running, rows } = await incident();
+      vi.useFakeTimers({ toFake: ["Date"] });
+      running.set("thr_exec_a", 0);
+      rows.set("thr_exec_a", []);
+      lapse();
+      // No host read in between: the sweep itself sees the command gone, ends the pause and opens the handoff window.
+      await sweepPauseSignals(f.bb);
+      expect(pauses(f, a.task.id)).toEqual([]);
+      expect(handoffTaskIds(f.db)).toEqual([a.task.id]);
+      expect(count(f)).toBe(2);
+      await expect(competingStart(f, d.id)).rejects.toBeInstanceOf(ProjectLimitRefusal);
+      // A failed claim write leaves the message waiting and the handoff intact.
+      f.db.exec("CREATE TRIGGER fail_claim BEFORE INSERT ON active_card_turn_claims BEGIN SELECT RAISE(ABORT, 'claim write failed'); END");
+      const failed = await send(hook, a.threadId, [report("thr_exec_a")]);
+      expect(failed.action).toBe("wait");
+      expect(claims(f)).toEqual([]);
+      expect(handoffTaskIds(f.db)).toEqual([a.task.id]);
+      f.db.exec("DROP TRIGGER fail_claim");
+      // The retry takes the normal durable claim in its own transaction, and only then is the handoff spent.
+      expect(await send(hook, a.threadId, [report("thr_exec_a")])).toEqual({ action: "proceed" });
+      expect(claims(f)).toEqual([{ task_id: a.task.id, thread_id: a.threadId }]);
+      expect(handoffTaskIds(f.db)).toEqual([]);
+      expect(holds(f, a.task.id)?.reasons).toContain("turn");
+      expect(count(f)).toBe(2);
+      await expect(competingStart(f, d.id)).rejects.toBeInstanceOf(ProjectLimitRefusal);
+    });
+
+    it("does not let an unrelated input to the same lead take the handoff, and drops it once the origin link is invalidated", async () => {
+      const unrelated = await incident();
+      vi.useFakeTimers({ toFake: ["Date"] });
+      unrelated.running.set("thr_exec_a", 0);
+      unrelated.rows.set("thr_exec_a", []);
+      lapse();
+      await sweepPauseSignals(unrelated.f.bb);
+      expect(handoffTaskIds(unrelated.f.db)).toEqual([unrelated.a.task.id]);
+      // An input from someone else reaches the same lead: it is not the report, so the handoff and the claim stay untouched.
+      expect(await send(unrelated.hook, unrelated.a.threadId, [{ id: "q_other", initiator: "agent", senderThreadId: "thr_someone_else" }])).toEqual({ action: "proceed" });
+      expect(claims(unrelated.f)).toEqual([]);
+      expect(handoffTaskIds(unrelated.f.db)).toEqual([unrelated.a.task.id]);
+      await unrelated.f.dispose();
+      for (const change of ["re-roled", "detached"] as const) {
+        const invalid = await incident();
+        invalid.running.set("thr_exec_a", 0);
+        invalid.rows.set("thr_exec_a", []);
+        lapse();
+        await sweepPauseSignals(invalid.f.bb);
+        expect(handoffTaskIds(invalid.f.db)).toEqual([invalid.a.task.id]);
+        if (change === "re-roled") invalid.f.db.prepare("UPDATE task_threads SET role='qa' WHERE thread_id='thr_exec_a'").run();
+        else invalid.f.db.prepare("DELETE FROM task_threads WHERE thread_id='thr_exec_a'").run();
+        expect(await send(invalid.hook, invalid.a.threadId, [report("thr_exec_a")]), change).toEqual({ action: "proceed" });
+        expect(claims(invalid.f), change).toEqual([]);
+        expect(handoffTaskIds(invalid.f.db), change).toEqual([]);
+        await invalid.f.dispose();
+      }
+    });
+
+    it("does not let a report to another session of the card, or one past the deadline, take the handoff", async () => {
+      const { f, hook, a, running, rows } = await incident((s, lead) => attach(s.f, lead.task.id, "thr_other_worker", "executor"));
+      vi.useFakeTimers({ toFake: ["Date"] });
+      running.set("thr_exec_a", 0);
+      rows.set("thr_exec_a", []);
+      lapse();
+      await sweepPauseSignals(f.bb);
+      expect(handoffTaskIds(f.db)).toEqual([a.task.id]);
+      expect(await send(hook, "thr_other_worker", [report("thr_exec_a")])).toEqual({ action: "proceed" });
+      expect(claims(f)).toEqual([]);
+      expect(handoffTaskIds(f.db)).toEqual([a.task.id]);
+      vi.setSystemTime(Date.now() + 61_000);
+      expect(handoffTaskIds(f.db)).toEqual([]);
+      expect(await send(hook, a.threadId, [report("thr_exec_a")])).toEqual({ action: "proceed" });
+      expect(claims(f)).toEqual([]);
+    });
+
+    it("releases the slot when the handoff window expires, and the competing start is then admitted", async () => {
+      const { f, a, d } = await ended("gone");
+      expect(holds(f, a.task.id)?.reasons).toEqual(["work"]);
+      vi.setSystemTime(Date.now() + 61_000);
+      expect(holds(f, a.task.id)).toBeUndefined();
+      await expect(competingStart(f, d.id)).resolves.toMatchObject({ taskId: d.id });
+    });
+
+    it("releases the slot when another row starts that the card cannot claim, or the link it was admitted under changes", async () => {
+      const unrelated = await ended("gone");
+      unrelated.turns.thr_exec_a = { turnId: "t_now", requestId: "r_now", card: null, accepted: [{ turnId: "t_new", requestId: "r_new", card: null }] };
+      unrelated.rows.set("thr_exec_a", [{ id: "bg9", turnId: "t_new" }]);
+      lapse();
+      await read(unrelated.f);
+      expect(holds(unrelated.f, unrelated.a.task.id)).toBeUndefined();
+      const changed = await ended("gone");
+      changed.f.db.prepare("UPDATE task_threads SET role='qa' WHERE thread_id='thr_exec_a'").run();
+      lapse();
+      await read(changed.f);
+      expect(holds(changed.f, changed.a.task.id)).toBeUndefined();
+    });
+
+    it("does not rebuild an expired or unproved handoff on another host read", async () => {
+      const { f, a } = await ended("gone");
+      vi.setSystemTime(Date.now() + 61_000);
+      await read(f);
+      expect(holds(f, a.task.id)).toBeUndefined();
+      lapse();
+      expect((await read(f)).holders.some((holder) => holder.taskId === a.task.id)).toBe(false);
+    });
   });
 });

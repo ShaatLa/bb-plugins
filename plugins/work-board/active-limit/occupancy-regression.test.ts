@@ -1,14 +1,15 @@
-import { expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { createStore } from "../api";
 import { activityService } from "../activity";
 import { computeOccupancy, readWorkFacts } from "./occupancy";
 import { registerLifecycle } from "../lifecycle";
-import { inspectAdmission, turnStartCheck } from "./admission";
+import { inspectAdmission, turnHoldText, turnStartCheck } from "./admission";
 import { writeLimit } from "./store";
 import { dispatchMarker } from "../activity/dispatch";
+import { activeThread, stubTurns } from "./focus-fixture";
 
-it("does not count a known idle worker when a queue read fails, but retains an unknown worker", async () => {
+it("does not count a known idle worker when a queue read fails, and reports an unknown worker as unresolved, not as work", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {
     const store = createStore(bb);
@@ -23,11 +24,14 @@ it("does not count a known idle worker when a queue read fails, but retains an u
     const { facts, verified } = await readWorkFacts(bb, store, project.id);
     expect(verified).toBe(false);
     const result = computeOccupancy(bb.storage.database(), project.id, facts, verified);
-    expect(result.holders.map((holder) => holder.key)).toEqual([unknown.key]);
+    // The unknown worker is never credited: it is only reported as unresolved. The known idle one is dropped.
+    expect(result.holders).toEqual([]);
+    expect(result.unresolvedTaskIds).toEqual([unknown.id]);
   } finally { await harness.dispose(); }
 });
 
-it("keeps a working link if an active event arrives while its idle sample is in flight", async () => {
+it("credits no work from an idle sample that an active event overtook, and counts the next fresh read", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {
     const store = createStore(bb);
@@ -46,12 +50,20 @@ it("keeps a working link if an active event arrives while its idle sample is in 
     release();
     const { facts, verified } = await pending;
     expect(store.tasks.getTaskThread(link.id)?.liveStatus).toBe("working");
-    expect(computeOccupancy(bb.storage.database(), project.id, facts, verified).holders.map(holder => holder.key)).toEqual([task.key]);
-    expect(computeOccupancy(bb.storage.database(), project.id, undefined, false).holders.map(holder => holder.key)).toEqual([task.key]);
-  } finally { await harness.dispose(); }
+    // The overtaken idle answer proves nothing, and a link state alone is no work: the card is unresolved, never a holder.
+    const raced = computeOccupancy(bb.storage.database(), project.id, facts, verified);
+    expect(raced.holders).toEqual([]);
+    expect(raced.unresolvedTaskIds).toEqual([task.id]);
+    expect(computeOccupancy(bb.storage.database(), project.id, undefined, false).holders).toEqual([]);
+    harness.sdk.stub("threads.list", async () => [activeThread("thr_worker")] as never);
+    stubTurns(harness, { thr_worker: { card: task.id } });
+    vi.setSystemTime(Date.now() + 1_100);
+    const fresh = await readWorkFacts(bb, store, project.id);
+    expect(computeOccupancy(bb.storage.database(), project.id, fresh.facts, fresh.verified).holders).toMatchObject([{ key: task.key, reasons: ["work"] }]);
+  } finally { vi.useRealTimers(); await harness.dispose(); }
 });
 
-it("retains an unknown starting link after a complete host failure", async () => {
+it("credits no work to an unknown starting link after a complete host failure, and reports it unresolved", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {
     const store = createStore(bb);
@@ -61,11 +73,14 @@ it("retains an unknown starting link after a complete host failure", async () =>
     harness.sdk.stub("threads.list", async () => { throw new Error("offline"); });
     const { facts, verified } = await readWorkFacts(bb, store, project.id);
     expect(verified).toBe(false);
-    expect(computeOccupancy(bb.storage.database(), project.id, facts, verified).holders.map(holder => holder.key)).toEqual([task.key]);
+    const result = computeOccupancy(bb.storage.database(), project.id, facts, verified);
+    expect(result.holders).toEqual([]);
+    expect(result.unresolvedTaskIds).toEqual([task.id]);
+    expect(result.verified).toBe(false);
   } finally { await harness.dispose(); }
 });
 
-it.each(["idle", "capacity", "archived", "deleted"] as const)("corrects a known %s link beside an unknown link and keeps the card once", async (kind) => {
+it.each(["idle", "capacity", "archived", "deleted"] as const)("corrects a known %s link beside an unknown link and reports the card once, unresolved", async (kind) => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {
     const store = createStore(bb);
@@ -79,12 +94,13 @@ it.each(["idle", "capacity", "archived", "deleted"] as const)("corrects a known 
     expect(verified).toBe(false);
     expect(store.tasks.getTaskThread(stale.id)?.liveStatus).toBe(kind === "capacity" ? "starting" : "working");
     const result = computeOccupancy(bb.storage.database(), project.id, facts, verified);
-    expect(result.count).toBe(1);
-    expect(result.holders).toMatchObject([{ key: task.key, reasons: ["work"] }]);
+    expect(result.count).toBe(0);
+    expect(result.holders).toEqual([]);
+    expect(result.unresolvedTaskIds).toEqual([task.id]);
   } finally { await harness.dispose(); }
 });
 
-it.each(["idle", "archived", "deleted"] as const)("keeps omitted unknown work beside a known %s link", async (kind) => {
+it.each(["idle", "archived", "deleted"] as const)("reports omitted unknown work beside a known %s link as unresolved", async (kind) => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {
     const store = createStore(bb);
@@ -93,7 +109,9 @@ it.each(["idle", "archived", "deleted"] as const)("keeps omitted unknown work be
     for (const id of ["thr_known", "thr_unknown"]) store.tasks.upsertTaskThread({ taskId: task.id, threadId: id, title: id, presetName: "Attached", liveStatus: "working" });
     harness.sdk.stub("threads.list", async () => [makeThreadResponse({ id: "thr_known", status: "idle", ...(kind === "archived" ? { archivedAt: 1 } : {}), ...(kind === "deleted" ? { deletedAt: 1 } : {}) } as never)] as never);
     const { facts, verified } = await readWorkFacts(bb, store, project.id);
-    expect(computeOccupancy(bb.storage.database(), project.id, facts, verified).holders.map(holder => holder.key)).toEqual([task.key]);
+    const result = computeOccupancy(bb.storage.database(), project.id, facts, verified);
+    expect(result.holders).toEqual([]);
+    expect(result.unresolvedTaskIds).toEqual([task.id]);
     expect(verified).toBe(false);
   } finally { await harness.dispose(); }
 });
@@ -149,7 +167,10 @@ it("stops using negative evidence after its bounded lifetime", async () => {
     harness.sdk.stub("threads.list", async () => { throw new Error("offline"); });
     const failed = await readWorkFacts(bb, store, project.id);
     expect(failed.verified).toBe(false);
-    expect(computeOccupancy(bb.storage.database(), project.id, failed.facts, failed.verified).holders.map(holder => holder.key)).toEqual([task.key]);
+    // The expired disproof no longer shields the link, but the link is still no work: it is unresolved.
+    const after = computeOccupancy(bb.storage.database(), project.id, failed.facts, failed.verified);
+    expect(after.holders).toEqual([]);
+    expect(after.unresolvedTaskIds).toEqual([task.id]);
   } finally { vi.useRealTimers(); await harness.dispose(); }
 });
 
@@ -161,6 +182,7 @@ it("does not reuse positive work facts after the working attachment is removed",
     const task = store.tasks.createTask({ projectId: project.id, title: "Worker", status: "in_progress" });
     const link = store.tasks.upsertTaskThread({ taskId: task.id, threadId: "thr_worker", title: "Worker", presetName: "Attached", liveStatus: "working" });
     harness.sdk.stub("threads.list", async () => [makeThreadResponse({ id: "thr_worker", status: "active", runtime: { displayStatus: "active" } })] as never);
+    stubTurns(harness, { thr_worker: { card: task.id } });
     const { facts, verified } = await readWorkFacts(bb, store, project.id);
     expect(computeOccupancy(bb.storage.database(), project.id, facts, verified).holders.map(holder => holder.key)).toEqual([task.key]);
     store.tasks.deleteTaskThread(link.id);
@@ -170,7 +192,7 @@ it("does not reuse positive work facts after the working attachment is removed",
   } finally { await harness.dispose(); }
 });
 
-it("admits a new card when stale work is corrected, and refuses it when an unknown worker holds the limit", async () => {
+it("admits a new card when stale work is corrected, and holds it as unproven while an unknown worker might fill the limit", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {
     const store = createStore(bb);
@@ -187,12 +209,13 @@ it("admits a new card when stale work is corrected, and refuses it when an unkno
     expect(inspectAdmission(db, next.id, first.facts, first.verified).kind).toBe("admitted");
     store.tasks.upsertTaskThread({ taskId: stale.id, threadId: "thr_unknown", title: "Unknown", presetName: "Attached", liveStatus: "working" });
     const second = await readWorkFacts(bb, store, project.id);
-    expect(inspectAdmission(db, next.id, second.facts, second.verified).kind).toBe("full");
-    expect(inspectAdmission(db, stale.id, second.facts, second.verified).kind).toBe("holds");
+    expect(inspectAdmission(db, next.id, second.facts, second.verified).kind).toBe("unproven");
+    // Its own unresolved session leaves the card's own admission unproven too: complete attribution is needed for any new slot.
+    expect(inspectAdmission(db, stale.id, second.facts, second.verified).kind).toBe("unproven");
   } finally { await harness.dispose(); }
 });
 
-it("keeps an active worker with unknown focus on every linked card while dropping a known idle worker", async () => {
+it("credits no card for an active worker whose focus cannot be read, reports every linked card unresolved and drops a known idle worker", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {
     const store = createStore(bb);
@@ -209,8 +232,9 @@ it("keeps an active worker with unknown focus on every linked card while droppin
     harness.sdk.stub("threads.queuedMessages.list", async () => { throw new Error("queue unavailable"); });
     const { facts, verified } = await readWorkFacts(bb, store, project.id);
     const result = computeOccupancy(bb.storage.database(), project.id, facts, verified);
-    expect(result.holders.map(holder => holder.key)).toEqual([a.key, b.key]);
-    expect(result.holders.map(holder => holder.reasons)).toEqual([["work"], ["work"]]);
+    expect(result.holders).toEqual([]);
+    expect(result.unresolvedTaskIds).toEqual([a.id, b.id]);
+    expect(result.verified).toBe(false);
   } finally { await harness.dispose(); }
 });
 
@@ -231,7 +255,7 @@ it("keeps only the focused card when interaction reads fail", async () => {
   } finally { await harness.dispose(); }
 });
 
-it.each(["status", "replacement"] as const)("keeps current work when the %s changes during an idle read", async (kind) => {
+it.each(["status", "replacement"] as const)("reports the card unresolved when the %s changes during an idle read", async (kind) => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {
     const store = createStore(bb);
@@ -254,11 +278,13 @@ it.each(["status", "replacement"] as const)("keeps current work when the %s chan
     }
     release();
     const { facts, verified } = await pending;
-    expect(computeOccupancy(bb.storage.database(), project.id, facts, verified).holders.map(holder => holder.key)).toEqual([task.key]);
+    const result = computeOccupancy(bb.storage.database(), project.id, facts, verified);
+    expect(result.holders).toEqual([]);
+    expect(result.unresolvedTaskIds).toEqual([task.id]);
   } finally { await harness.dispose(); }
 });
 
-it("lets a paused card receive a turn after stale work clears and holds it for a real unknown worker", async () => {
+it("lets a paused card receive a turn after stale work clears and holds it for a real worker on the card", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {
     const store = createStore(bb);
@@ -271,12 +297,95 @@ it("lets a paused card receive a turn after stale work clears and holds it for a
     store.tasks.upsertTaskThread({ taskId: paused.id, threadId: "thr_paused", title: "Paused", presetName: "Attached", liveStatus: "idle" });
     db.prepare("INSERT INTO task_pauses(id,task_id,source,signal,thread_id,reason,started_at,applied) VALUES (?,?, 'manual','manual','owner','test',?,1)").run("pause", paused.id, new Date().toISOString());
     activityService(bb, store).queued(stale.id, "thr_idle", "q1");
-    harness.sdk.stub("threads.list", async ({ threadIds }: { threadIds?: string[] }) => (threadIds ?? []).filter(id => id !== "thr_unknown").map(id => makeThreadResponse({ id, status: "idle" })) as never);
+    harness.sdk.stub("threads.list", async ({ threadIds }: { threadIds?: string[] }) => (threadIds ?? []).map(id => id === "thr_real" ? activeThread(id) : makeThreadResponse({ id, status: "idle" })) as never);
+    stubTurns(harness, { thr_real: { card: stale.id } });
     harness.sdk.stub("threads.queuedMessages.list", async () => { throw new Error("offline"); });
     const first = await readWorkFacts(bb, store, project.id);
     expect(turnStartCheck(db, "thr_paused", () => first)).toBeNull();
-    store.tasks.upsertTaskThread({ taskId: stale.id, threadId: "thr_unknown", title: "Unknown", presetName: "Attached", liveStatus: "working" });
+    store.tasks.upsertTaskThread({ taskId: stale.id, threadId: "thr_real", title: "Real", presetName: "Attached", liveStatus: "working" });
     const second = await readWorkFacts(bb, store, project.id);
     expect(turnStartCheck(db, "thr_paused", () => second)).toMatchObject({ occupied: 1, limit: 1, keys: [paused.key] });
   } finally { await harness.dispose(); }
+});
+
+it("holds a non-owner turn that would return a paused card while an unattributed session could take the room, and lets it through once attribution is verified", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+  try {
+    const store = createStore(bb);
+    const db = bb.storage.database();
+    const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
+    writeLimit(db, project.id, 2, 0);
+    const holder = store.tasks.createTask({ projectId: project.id, title: "Holder", status: "in_progress" });
+    const paused = store.tasks.createTask({ projectId: project.id, title: "Paused", status: "in_progress" });
+    const other = store.tasks.createTask({ projectId: project.id, title: "Other", status: "in_progress" });
+    store.tasks.upsertTaskThread({ taskId: holder.id, threadId: "thr_holder", title: "Holder", presetName: "Attached", liveStatus: "idle" });
+    db.prepare("UPDATE task_threads SET role='lead' WHERE task_id=?").run(holder.id);
+    store.tasks.upsertTaskThread({ taskId: paused.id, threadId: "thr_paused", title: "Paused", presetName: "Attached", liveStatus: "idle" });
+    db.prepare("UPDATE task_threads SET role='lead' WHERE task_id=?").run(paused.id);
+    db.prepare("INSERT INTO task_pauses(id,task_id,source,signal,thread_id,reason,started_at,applied) VALUES (?,?, 'manual','manual','owner','test',?,1)").run("pause", paused.id, new Date().toISOString());
+    store.tasks.upsertTaskThread({ taskId: other.id, threadId: "thr_unknown", title: "Unknown", presetName: "Attached", liveStatus: "working" });
+    harness.sdk.stub("threads.list", (async ({ threadIds }: { threadIds?: string[] }) => (threadIds ?? []).map((id) => id === "thr_unknown" ? activeThread(id) : makeThreadResponse({ id, status: "idle" }))) as never);
+    harness.sdk.stub("threads.interactions.list", (async () => []) as never);
+    harness.sdk.stub("threads.queuedMessages.list", (async () => []) as never);
+    const turns = { thr_unknown: { fail: "events" as const } };
+    stubTurns(harness, turns);
+    const unreadable = await readWorkFacts(bb, store, project.id);
+    // One durable holder, one paused card, one session nobody could attribute: the count (1 of 2) seems to leave room.
+    expect(computeOccupancy(db, project.id, unreadable.facts, unreadable.verified)).toMatchObject({ count: 1, unresolvedTaskIds: [other.id] });
+    const hold = turnStartCheck(db, "thr_paused", () => unreadable);
+    expect(hold).toMatchObject({ limit: 2, occupied: 1, keys: [paused.key], proof: true });
+    expect(turnHoldText(hold!)).toMatch(/could not be attributed/);
+    // Verified off-card attribution: the turn may take the slot.
+    turns.thr_unknown = { card: null } as never;
+    vi.setSystemTime(Date.now() + 2_000);
+    const verifiedHost = await readWorkFacts(bb, store, project.id);
+    expect(turnStartCheck(db, "thr_paused", () => verifiedHost)).toBeNull();
+  } finally { vi.useRealTimers(); await harness.dispose(); }
+});
+
+describe("a fresh slot after an invalidated or unreadable view of a qualifying link", () => {
+  async function world() {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const host = createFakePluginHost({ pluginId: "work-board" });
+    const { bb, harness } = host;
+    await registerLifecycle(bb, createStore(bb));
+    const store = createStore(bb);
+    const db = bb.storage.database();
+    const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
+    writeLimit(db, project.id, 1, 0);
+    const card = store.tasks.createTask({ projectId: project.id, title: "Roleless", status: "in_progress" });
+    const next = store.tasks.createTask({ projectId: project.id, title: "Next", status: "todo" });
+    store.tasks.upsertTaskThread({ taskId: card.id, threadId: "thr_idle", title: "Idle", presetName: "Attached", liveStatus: "idle" });
+    harness.sdk.stub("threads.interactions.list", (async () => []) as never);
+    harness.sdk.stub("threads.queuedMessages.list", (async () => []) as never);
+    return { host, bb, harness, store, db, project, card, next };
+  }
+
+  it("books the slot from a valid idle sample, and holds it once a focused turn overtakes that sample", async () => {
+    const w = await world();
+    try {
+      w.harness.sdk.stub("threads.list", (async () => [makeThreadResponse({ id: "thr_idle", status: "idle" })]) as never);
+      const sampled = await readWorkFacts(w.bb, w.store, w.project.id);
+      expect(inspectAdmission(w.db, w.next.id, sampled.facts, sampled.verified).kind).toBe("admitted");
+      // A turn starts on the idle worker before the competing reserve commits (the sampled link row itself changes with it).
+      await w.harness.emitThreadEvent("thread.active", { thread: makeThreadResponse({ id: "thr_idle", status: "active" }) });
+      expect(sampled.facts.get(w.card.id)!.valid!()).toBe(false);
+      expect(inspectAdmission(w.db, w.next.id, sampled.facts, sampled.verified).kind).toBe("unproven");
+    } finally { vi.useRealTimers(); await w.host.harness.dispose(); }
+  });
+
+  it("holds the slot when a qualifying idle-hint worker cannot be read, and books it once it can", async () => {
+    const w = await world();
+    try {
+      w.harness.sdk.stub("threads.list", (async () => []) as never);
+      const unreadable = await readWorkFacts(w.bb, w.store, w.project.id);
+      expect(computeOccupancy(w.db, w.project.id, unreadable.facts, unreadable.verified)).toMatchObject({ unresolvedTaskIds: [w.card.id], verified: false });
+      expect(inspectAdmission(w.db, w.next.id, unreadable.facts, unreadable.verified).kind).toBe("unproven");
+      w.harness.sdk.stub("threads.list", (async () => [makeThreadResponse({ id: "thr_idle", status: "idle" })]) as never);
+      vi.setSystemTime(Date.now() + 2_000);
+      const readable = await readWorkFacts(w.bb, w.store, w.project.id);
+      expect(inspectAdmission(w.db, w.next.id, readable.facts, readable.verified).kind).toBe("admitted");
+    } finally { vi.useRealTimers(); await w.host.harness.dispose(); }
+  });
 });

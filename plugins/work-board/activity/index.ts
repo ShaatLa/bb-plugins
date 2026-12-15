@@ -3,21 +3,48 @@ import { z } from "zod";
 import { dispatchedTask } from "./dispatch.js";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
-import { createActivityReads, MAX_SDK_READS, type AcceptedTurn, type ActivityReads, type ThreadObservation } from "./shared-reads.js";
+import { createActivityReads, MAX_SDK_READS, type AcceptedRecord, type AcceptedTurn, type ActivityReads, type BackgroundRow, type BackgroundRows, type SpawnInput, type ThreadObservation } from "./shared-reads.js";
 import { epicTasksInWork } from "../attention/observe";
 import { isDoneIn } from "../db/status-sql";
 import { isClosed } from "../shared/status-roles";
 import { evaluateTaskActivity, type TaskActivity, type TaskActivitySession } from "../shared/task-activity";
 import { capacityWait } from "../attention/capacity-wait";
-import { lifecycleRevision } from "./lifecycle-revision";
+import { advanceFocusRevision, focusRevision, lifecycleRevision } from "./lifecycle-revision";
 import type { TaskThread } from "../db";
 
 type Thread = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["list"]>>[number];
-type Snapshot = { thread: Thread | null; known: boolean; turnId: string | null; claimKey: string | null; requestId: string | null; dispatchTaskId: string | null; interactionIds: string[]; dispatchUnavailable: boolean; pending: boolean; queue: Set<string>; capacity: string | null; complete: boolean };
-export type OccupancySample = { link: TaskThread; thread: Thread | null; revision: number };
+type Snapshot = { thread: Thread | null; known: boolean; turnId: string | null; claimKey: string | null; requestId: string | null; dispatchTaskId: string | null; interactionIds: string[]; dispatchUnavailable: boolean; dispatchMissing: boolean; pending: boolean; queue: Set<string>; capacity: string | null; complete: boolean };
+/**
+ * Whether a link's session is positively doing this card's work in its current accepted turn, for the active-card count only:
+ * `attributed` (a matching claim, the accepted request's dispatch marker or the child's own spawn input names this card), `elsewhere` (another card), `none` (the turn is verified to carry no
+ * identity of this card), `idle` (not executing), `pending` (an attached child that is not executing but whose authenticated original spawn request is still outstanding or unreadable: it may be about to work on this card) or `unknown` (an unreadable or raced view of a session that may be executing).
+ */
+export type LinkAttribution = "attributed" | "elsewhere" | "none" | "idle" | "unknown" | "pending";
+export type OccupancySample = { link: TaskThread; thread: Thread | null; revision: number; focusRevision: number; attribution: LinkAttribution };
+/**
+ * What the host's typed background rows say about one thread: the active commands and workflows, each joined to its origin turn's card focus. `focus` is the card the origin turn was positively
+ * on (an exact explicit claim for that turn, or the accepted request's dispatch marker), `null` when the turn is verified to name no card, `"unknown"` when that could not be read.
+ */
+export type BackgroundView = {
+  readable: boolean; revision: number; focusRevision: number;
+  /** The returned window covers the whole thread: a row that is not listed has ended. Otherwise a missing row proves nothing. */
+  complete: boolean;
+  /** Source items the host reports as terminal (exact evidence that a row ended), read only when the window does not cover the thread. */
+  terminal: ReadonlySet<string>;
+  /**
+   * `explicit`: the focus comes from a claim written for that very origin turn; `stopped`: that turn was explicitly stopped (a stop supersedes every earlier automatic attribution of the turn);
+   * otherwise the focus is the request's dispatch marker, or `null` when the request carries none.
+   */
+  rows: { kind: BackgroundRow["kind"]; id: string; turnId: string; itemId: string; focus: string | null | "unknown"; explicit: boolean; stopped: boolean }[];
+};
+/** The child's spawn evidence: the attached attempts of a thread and what its original request says about the turn now running. */
+type SpawnEvidence = { tasks: Set<string>; input: SpawnInput | null };
 
 // Services are created per call, so sampling state lives per plugin host and is shared by all of them.
 const readsByHost = new WeakMap<object, ActivityReads<Thread>>();
+
+/** The accepted request is not among the request events read: its marker is unknown, which is not the same as absent. */
+class MissingRequest extends Error { constructor() { super("The accepted request was not found in the request history"); } }
 
 export function activityService(bb: BbPluginApi, store: TasksApiStore) {
   const db = bb.storage.database();
@@ -37,11 +64,128 @@ export function activityService(bb: BbPluginApi, store: TasksApiStore) {
     const requests = await bb.sdk.threads.events.list({ threadId, types: ["client/turn/requested"], order: "desc", beforeSeq: String(accepted.seq), limit: "50" });
     const matching = requests.find((request) => z.object({ requestId: z.literal(accepted.requestId) }).safeParse(request.data).success);
     // The up-to-50 large request events die here; callers cache only this task id or null.
-    return matching ? dispatchedTask(matching.data, accepted.requestId) : null;
+    // A request that is not in the window proves nothing about markers: that is a retryable miss, never cached as a markerless one.
+    if (!matching) throw new MissingRequest();
+    return dispatchedTask(matching.data, accepted.requestId);
   };
-  const invalidate = (threadId: string) => { for (const cache of [reads.threads, reads.occupancyThreads, reads.accepted, reads.interactions, reads.queues, reads.capacity]) cache.delete(threadId); };
+  // A shared accepted-turn read belongs to the lifecycle generation it began under: an event after it makes it unreachable, even while it is still in flight.
+  const acceptedKey = (threadId: string) => JSON.stringify([threadId, lifecycleRevision(bb, threadId)]);
+  const invalidate = (threadId: string) => { for (const cache of [reads.threads, reads.occupancyThreads, reads.interactions, reads.queues, reads.capacity]) cache.delete(threadId); reads.accepted.delete(acceptedKey(threadId)); };
+  const ACCEPTED_WINDOW = 50;
+  const readAcceptedHistory = async (threadId: string): Promise<AcceptedRecord[]> => {
+    const events = await bb.sdk.threads.events.list({ threadId, types: ["turn/input/accepted"], order: "desc", limit: String(ACCEPTED_WINDOW) });
+    const records: AcceptedRecord[] = [];
+    for (const event of events) {
+      if (event.type !== "turn/input/accepted" || event.scope.kind !== "turn") continue;
+      const data = z.object({ clientRequestId: z.string() }).safeParse(event.data);
+      records.push({ seq: event.seq, turnId: event.scope.turnId, requestId: data.success ? data.data.clientRequestId : null });
+    }
+    return records;
+  };
+  const rowSchema = z.object({ id: z.string().min(1), itemId: z.string().min(1), turnId: z.string().min(1).nullable(), completedAt: z.number().nullable(), taskStatus: z.string() });
+  const TERMINAL_STATES = ["completed", "failed", "killed", "stopped"];
+  const readTerminalItems = async (threadId: string): Promise<string[]> => {
+    const events = await bb.sdk.threads.events.list({ threadId, types: ["item/backgroundTask/completed"], order: "desc", limit: String(ACCEPTED_WINDOW) });
+    const ids: string[] = [];
+    for (const event of events) {
+      const parsed = z.object({ item: z.object({ id: z.string().min(1), taskStatus: z.string() }) }).safeParse(event.data);
+      if (parsed.success && TERMINAL_STATES.includes(parsed.data.item.taskStatus)) ids.push(parsed.data.item.id);
+    }
+    return ids;
+  };
+  const readBackgroundRows = async (threadId: string): Promise<BackgroundRows> => {
+    // The host derives the active rows from the events of the returned window (20 logical segments by default), so no smaller window is requested: a row whose start lies before the window is not listed.
+    const timeline = await bb.sdk.threads.timeline({ threadId });
+    const rows: BackgroundRow[] = [];
+    for (const [kind, list] of [["command", timeline.activeBackgroundCommands ?? []], ["workflow", timeline.activeWorkflows ?? []]] as const)
+      for (const row of list) {
+        const parsed = rowSchema.safeParse(row);
+        // A row with no stable id or no origin turn proves nothing, and neither does one that already ended.
+        if (!parsed.success || parsed.data.turnId === null || parsed.data.completedAt !== null || !["pending", "running", "paused"].includes(parsed.data.taskStatus)) continue;
+        rows.push({ kind, id: parsed.data.id, turnId: parsed.data.turnId, itemId: parsed.data.itemId });
+      }
+    // Only a window with no older segment covers the whole thread.
+    return { rows, complete: timeline.timelinePage?.olderCursor === null };
+  };
+  const SPAWN_WINDOW = 40;
+  /**
+   * What the child's original request says about the turn that is running. Only the request whose target is `thread-start` on this exact child (the events are read from the child; a payload that names another thread is refused) is the spawn input; a first accepted input proves nothing. Bounded, and
+   * a window that may have missed events is `incomplete`.
+   */
+  const readSpawnInput = async (threadId: string, accepted: { requestId: string } | null): Promise<SpawnInput> => {
+    const events = await bb.sdk.threads.events.list({ threadId, types: ["client/turn/requested", "client/turn/rejected", "turn/input/accepted"], order: "asc", limit: String(SPAWN_WINDOW) });
+    const whole = events.length < SPAWN_WINDOW;
+    const start = events.find((event) => event.type === "client/turn/requested" && z.object({ target: z.object({ kind: z.literal("thread-start") }), threadId: z.literal(threadId).optional(), requestId: z.string() }).safeParse(event.data).success);
+    if (!start) {
+      // The request may simply not be visible yet: its absence clears the wait only when complete history shows an ordinary accepted request after it.
+      const ordinary = events.some((event) => event.type === "turn/input/accepted");
+      return whole ? (ordinary ? "terminal" : "pending") : "incomplete";
+    }
+    const requestId = (start.data as { requestId: string }).requestId;
+    if (accepted && requestId === accepted.requestId) return "match";
+    const refused = events.some((event) => event.type === "client/turn/rejected" && z.object({ requestId: z.literal(requestId) }).safeParse(event.data).success);
+    const taken = events.some((event) => event.type === "turn/input/accepted" && z.object({ clientRequestId: z.literal(requestId) }).safeParse(event.data).success);
+    if (refused || taken) return "terminal";
+    return whole ? "pending" : "incomplete";
+  };
   const active = (thread: Pick<Thread, "status" | "runtime" | "archivedAt" | "deletedAt">) => thread.status === "active" && thread.runtime.displayStatus === "active" && thread.archivedAt == null && thread.deletedAt == null;
+  const attributionOf = (taskId: string, snapshot: Snapshot, claim: { task_id: string; turn_id: string } | undefined, spawn: SpawnEvidence | undefined, worker: boolean): LinkAttribution => {
+    const thread = snapshot.thread;
+    if (!snapshot.known) return "unknown";
+    if (!thread || thread.archivedAt != null || thread.deletedAt != null) return "idle";
+    // An attached child that is not executing yet is protected while its own original request is still pending, before any accepted turn.
+    if (!active(thread)) return worker && spawn?.tasks.has(taskId) && (spawn.input === "pending" || spawn.input === "incomplete") ? "pending" : "idle";
+    if (snapshot.turnId === null) return "unknown";
+    if (snapshot.claimKey === null) return "none";
+    if (claim?.turn_id === snapshot.claimKey) return claim.task_id === taskId ? "attributed" : "elsewhere";
+    // A stop written for this very turn supersedes every earlier automatic attribution of it (a marker, a spawn input), whichever card it names.
+    if (claim?.turn_id === `stopped:${snapshot.claimKey}`) return "none";
+    if (snapshot.dispatchUnavailable || snapshot.dispatchMissing) return "unknown";
+    if (snapshot.dispatchTaskId !== null) return snapshot.dispatchTaskId === taskId ? "attributed" : "elsewhere";
+    if (!spawn || !worker) return "none";
+    if (spawn.tasks.has(taskId)) return spawn.input === "match" ? "attributed" : spawn.input === "terminal" ? "none" : "unknown";
+    return spawn.input === "match" ? "elsewhere" : "none";
+  };
   return {
+    /**
+     * The typed active background rows of these threads, each joined to the card its origin turn was positively on. A thread whose timeline cannot be read is `readable: false`: it is incomplete
+     * evidence, never an empty list. Occupancy only; nothing here changes the activity state.
+     */
+    async background(threadIds: readonly string[]): Promise<Map<string, BackgroundView>> {
+      const views = new Map<string, BackgroundView>();
+      await Promise.all([...new Set(threadIds)].map(async (id) => {
+        const revision = lifecycleRevision(bb, id);
+        const focus = focusRevision(bb, id);
+        try {
+          const { rows, complete } = await reads.backgroundRows.get(JSON.stringify([id, revision]), () => reads.limit(() => readBackgroundRows(id)));
+          const resolved: BackgroundView["rows"] = [];
+          if (rows.length) {
+            let history: AcceptedRecord[] | undefined;
+            try { history = await reads.acceptedHistory.get(JSON.stringify([id, revision]), () => reads.limit(() => readAcceptedHistory(id))); } catch { history = undefined; }
+            const claim = db.prepare<[string], { task_id: string; turn_id: string }>("SELECT task_id, turn_id FROM task_activity_claims WHERE thread_id=?").get(id);
+            for (const row of rows) {
+              const accepted = history?.find((record) => record.turnId === row.turnId);
+              if (!accepted) { resolved.push({ ...row, focus: "unknown", explicit: false, stopped: false }); continue; }
+              if (accepted.requestId === null) { resolved.push({ ...row, focus: null, explicit: false, stopped: false }); continue; }
+              const key = JSON.stringify([accepted.turnId, accepted.requestId]);
+              // Only a claim or stop written for this very turn speaks for it; the current foreground claim is never proof for an older turn.
+              if (claim?.turn_id === key) { resolved.push({ ...row, focus: claim.task_id, explicit: true, stopped: false }); continue; }
+              // A stop of that turn supersedes every earlier automatic attribution of it.
+              if (claim?.turn_id === `stopped:${key}`) { resolved.push({ ...row, focus: null, explicit: false, stopped: true }); continue; }
+              try {
+                const dispatched = await reads.dispatches.get(JSON.stringify([id, accepted.seq, accepted.turnId, accepted.requestId]), () => reads.limit(() => readDispatch(id, { seq: accepted.seq, turnId: accepted.turnId, claimKey: key, requestId: accepted.requestId! })));
+                resolved.push({ ...row, focus: dispatched, explicit: false, stopped: false });
+              } catch { resolved.push({ ...row, focus: "unknown", explicit: false, stopped: false }); }
+            }
+          }
+          // Exact terminal evidence is read only when the window does not cover the thread: a row that dropped out of a bounded window is not thereby ended.
+          let terminal: string[] = [];
+          if (!complete) { try { terminal = await reads.backgroundTerminal.get(JSON.stringify([id, revision]), () => reads.limit(() => readTerminalItems(id))); } catch { terminal = []; } }
+          views.set(id, { readable: true, revision, focusRevision: focus, complete, terminal: new Set(terminal), rows: resolved });
+        } catch { views.set(id, { readable: false, revision, focusRevision: focus, complete: false, terminal: new Set(), rows: [] }); }
+      }));
+      return views;
+    },
     async start(taskId: string, threadId: string): Promise<void> {
       const workerLink = () => db.prepare<[string, string], { id: string }>(
         `SELECT id FROM task_threads WHERE task_id=? AND thread_id=? AND ${workerAttachmentSql("task_threads")}`,
@@ -61,6 +205,7 @@ export function activityService(bb: BbPluginApi, store: TasksApiStore) {
         db.prepare("INSERT INTO task_activity_claims(thread_id, task_id, turn_id) VALUES (?, ?, ?) ON CONFLICT(thread_id) DO UPDATE SET task_id=excluded.task_id, turn_id=excluded.turn_id").run(threadId, taskId, turnId);
         db.prepare("INSERT OR IGNORE INTO task_activity_history(task_id) VALUES (?)").run(taskId);
       });
+      advanceFocusRevision(bb, threadId);
       invalidate(threadId);
     },
     async stop(taskId: string, threadId: string): Promise<void> {
@@ -72,6 +217,7 @@ export function activityService(bb: BbPluginApi, store: TasksApiStore) {
       if (current?.task_id !== previous?.task_id || current?.turn_id !== previous?.turn_id) return;
       if (turnId) db.prepare("INSERT INTO task_activity_claims(thread_id, task_id, turn_id) VALUES (?, ?, ?) ON CONFLICT(thread_id) DO UPDATE SET task_id=excluded.task_id, turn_id=excluded.turn_id").run(threadId, taskId, `stopped:${turnId}`);
       else db.prepare("DELETE FROM task_activity_claims WHERE task_id=? AND thread_id=?").run(taskId, threadId);
+      advanceFocusRevision(bb, threadId);
       invalidate(threadId);
     },
     queued(taskId: string, threadId: string, queueId: string): void {
@@ -104,6 +250,8 @@ export function activityService(bb: BbPluginApi, store: TasksApiStore) {
       }
       const threadIds = [...new Set(links.map((link) => link.threadId))];
       const revisions = new Map(threadIds.map(id => [id, lifecycleRevision(bb, id)]));
+      // The explicit-focus generation each thread had before any read began: a claim or stop written after this makes the attribution stale.
+      const focusRevisions = new Map(threadIds.map(id => [id, focusRevision(bb, id)]));
       // An older shared DTO can only settle a link that existed unchanged when that read was registered.
       const bindings = new Map<string, Map<string, string>>();
       const origins = new Map(links.length ? db.prepare<string[], { id: string; link_origin: string | null }>(`SELECT id, link_origin FROM task_threads WHERE task_id IN (${placeholders})`).all(...ids).map(row => [row.id, row.link_origin] as const) : []);
@@ -142,13 +290,23 @@ export function activityService(bb: BbPluginApi, store: TasksApiStore) {
           revisions.set(id, samples && (revisions.get(id) !== result.value.revision || !matchingLinks) ? -1 : result.value.revision);
         }
         // Snapshots are built per call from the shared thread DTO; they are never shared between consumers.
-        snapshots.set(id, { thread: result.status === "fulfilled" ? result.value.thread : null, known: result.status === "fulfilled", turnId: null, claimKey: null, requestId: null, dispatchTaskId: null, interactionIds: [], dispatchUnavailable: false, pending: false, queue: new Set(), capacity: null, complete: result.status === "fulfilled" });
+        snapshots.set(id, { thread: result.status === "fulfilled" ? result.value.thread : null, known: result.status === "fulfilled", turnId: null, claimKey: null, requestId: null, dispatchTaskId: null, interactionIds: [], dispatchUnavailable: false, dispatchMissing: false, pending: false, queue: new Set(), capacity: null, complete: result.status === "fulfilled" });
       });
       if (samples) for (const link of links) {
         const snapshot = snapshots.get(link.threadId)!;
-        samples.push({ link, thread: snapshot.thread, revision: revisions.get(link.threadId)! });
+        samples.push({ link, thread: snapshot.thread, revision: revisions.get(link.threadId)!, focusRevision: focusRevisions.get(link.threadId)!, attribution: "unknown" });
         // A list can be partial; an omitted ID does not prove a session absent.
         if (!snapshot.thread) { snapshot.known = false; snapshot.complete = false; }
+      }
+      const claims = new Map(threadIds.length ? db.prepare<string[], { thread_id: string; task_id: string; turn_id: string }>(`SELECT thread_id, task_id, turn_id FROM task_activity_claims WHERE thread_id IN (${threadIds.map(() => "?").join(",")})`).all(...threadIds).map((row) => [row.thread_id, row] as const) : []);
+      // Attached Spawn Gate attempts name the card a child was started for; only their original spawn request can attribute the child's first turn without a dispatch marker.
+      const spawns = new Map<string, SpawnEvidence>();
+      if (samples && threadIds.length) for (const row of db.prepare<string[], { task_id: string; thread_id: string; parent_thread_id: string; bb_project_id: string }>(`SELECT task_id, thread_id, parent_thread_id, bb_project_id FROM active_card_gate_attempts WHERE state='attached' AND thread_id IN (${threadIds.map(() => "?").join(",")})`).all(...threadIds)) {
+        const thread = snapshots.get(row.thread_id)?.thread;
+        if (!thread || thread.parentThreadId !== row.parent_thread_id || thread.projectId !== row.bb_project_id) continue;
+        const evidence = spawns.get(row.thread_id) ?? { tasks: new Set<string>(), input: null };
+        evidence.tasks.add(row.task_id);
+        spawns.set(row.thread_id, evidence);
       }
       const work = [...snapshots.entries()].filter(([, snapshot]) => snapshot.thread && snapshot.thread.archivedAt == null && snapshot.thread.deletedAt == null);
       const worker = async () => {
@@ -157,7 +315,7 @@ export function activityService(bb: BbPluginApi, store: TasksApiStore) {
           const executing = active(snapshot.thread!);
           // Each read is shared (in flight and for a short TTL) and goes through the global read limiter; one failure never discards the others.
           const [accepted, pending, queue, capacity] = await Promise.allSettled([
-            executing ? reads.accepted.get(id, () => reads.limit(() => readAccepted(id))) : null,
+            executing ? reads.accepted.get(acceptedKey(id), () => reads.limit(() => readAccepted(id))) : null,
             executing ? reads.interactions.get(id, () => reads.limit(async () => (await bb.sdk.threads.interactions.list({ threadId: id })).filter((interaction) => interaction.status === "pending").map((interaction) => ({ id: interaction.id, turnId: interaction.turnId ?? null })))) : [],
             queuesByThread.has(id) ? reads.queues.get(id, () => reads.limit(async () => (await bb.sdk.threads.queuedMessages.list({ threadId: id })).map((row) => row.id))) : [],
             !executing && snapshot.thread!.queuedWork === "waiting" ? reads.capacity.get(id, () => reads.limit(async () => (await capacityWait(bb, [id])).get(id) ?? null)) : null,
@@ -178,7 +336,23 @@ export function activityService(bb: BbPluginApi, store: TasksApiStore) {
             const request = { ...turn, requestId: turn.requestId };
             // Keyed by the immutable accepted request, so repeated polls do not re-read the large request history.
             try { snapshot.dispatchTaskId = await reads.dispatches.get(JSON.stringify([id, turn.seq, turn.turnId, turn.requestId]), () => reads.limit(() => readDispatch(id, request))); }
-            catch { snapshot.dispatchUnavailable = true; }
+            catch (error) {
+              // For the general badge a request not found stays the markerless reading it always was; occupancy treats it as incomplete evidence.
+              if (error instanceof MissingRequest) snapshot.dispatchMissing = true; else snapshot.dispatchUnavailable = true;
+            }
+            const evidence = spawns.get(id);
+            const explicit = claims.get(id)?.turn_id === turn.claimKey;
+            if (evidence && !explicit && snapshot.dispatchTaskId === null && !snapshot.dispatchUnavailable && !snapshot.dispatchMissing) {
+              try { evidence.input = await reads.spawnInputs.get(JSON.stringify([id, lifecycleRevision(bb, id), turn.seq, turn.requestId]), () => reads.limit(() => readSpawnInput(id, request))); }
+              catch { evidence.input = "incomplete"; }
+            }
+          } else {
+            // No accepted turn to compare with (the child is idle or queued, or its first turn is not accepted yet): the original request's own state is read on its own.
+            const evidence = spawns.get(id);
+            if (evidence) {
+              try { evidence.input = await reads.spawnInputs.get(JSON.stringify([id, lifecycleRevision(bb, id), "initial"]), () => reads.limit(() => readSpawnInput(id, null))); }
+              catch { evidence.input = "incomplete"; }
+            }
           }
         }
       };
@@ -188,7 +362,6 @@ export function activityService(bb: BbPluginApi, store: TasksApiStore) {
         if (snapshot?.complete && snapshot.thread && !snapshot.queue.has(row.queue_id))
           db.prepare("DELETE FROM task_activity_queue WHERE thread_id=? AND queue_id=?").run(row.thread_id, row.queue_id);
       }
-      const claims = new Map(threadIds.length ? db.prepare<string[], { thread_id: string; task_id: string; turn_id: string }>(`SELECT thread_id, task_id, turn_id FROM task_activity_claims WHERE thread_id IN (${threadIds.map(() => "?").join(",")})`).all(...threadIds).map((row) => [row.thread_id, row] as const) : []);
       // Agent comments are work evidence, not assignment; only a confirmed lost link permits Abandoned.
       const lost = new Set(db.prepare<string[], { task_id: string }>(`SELECT DISTINCT task_id FROM comments WHERE task_id IN (${placeholders}) AND kind='system' AND (body LIKE 'Thread detached (archived):%' OR body LIKE 'Thread detached (deleted):%' OR body LIKE 'Thread detached (missing):%' OR body LIKE 'Thread detached (manual):%' OR body LIKE 'Thread detached (private):%')`).all(...ids).map(row => row.task_id));
       // Roles can change while a host read is pending. Qualify against the current saved link.
@@ -196,6 +369,12 @@ export function activityService(bb: BbPluginApi, store: TasksApiStore) {
         `SELECT id, ${workerAttachmentSql("task_threads")} AS worker, ${parentAttachmentSql("task_threads")} AS parent
          FROM task_threads WHERE task_id IN (${placeholders})`,
       ).all(...ids).map(row => [row.id, row]));
+      // Occupancy only: which links are positively on this card's work in the turn now running. The general activity state below keeps its own, wider rule.
+      if (samples) for (const sample of samples) {
+        const snapshot = snapshots.get(sample.link.threadId)!;
+        const worker = Boolean(assignments.get(sample.link.id)?.worker);
+        sample.attribution = attributionOf(sample.link.taskId, snapshot, claims.get(sample.link.threadId), spawns.get(sample.link.threadId), worker);
+      }
       const capacityThreads = threadIds.filter(threadId => snapshots.get(threadId)?.capacity != null);
       const attachmentsPerThread = new Map(capacityThreads.length ? db.prepare<string[], { thread_id: string; links: number }>(
         `SELECT thread_id, count(*) AS links FROM task_threads WHERE thread_id IN (${capacityThreads.map(() => "?").join(",")}) GROUP BY thread_id`,

@@ -89,7 +89,7 @@ export function ActiveLimitMenu({ projectId, labelClassName }: { projectId: stri
       </span>
       <PopoverContent align="start" className="w-96 space-y-2 p-3 text-xs">
         <p className="text-sm font-medium">Active cards</p>
-        <p className="text-muted-foreground">{summary(data)}{data.limit === null ? ": no limit is set." : data.overLimit ? ": above the limit, nothing is stopped; new starts wait." : "."}{data.verified ? "" : " The host could not be read for some cards; the count keeps what it cannot disprove."}</p>
+        <p className="text-muted-foreground">{summary(data)}{data.limit === null ? ": no limit is set." : data.overLimit ? ": above the limit, nothing is stopped; new starts wait." : "."}{data.verified ? "" : " The host could not be read for some cards, or could not show which card a running session works on; the count is unverified and may be short, so a new slot is not proof that one is free."}</p>
         <Holders data={data} onOpenCard={(taskKey) => {
           setOpen(false);
           navigation.go({ kind: "task", taskKey });

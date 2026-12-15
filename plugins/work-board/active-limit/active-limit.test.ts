@@ -11,6 +11,7 @@ import { inspectAdmission } from "./admission";
 import { computeOccupancy, type CardWork } from "./occupancy";
 import { getLimit, listAudit } from "./store";
 import { sweepActiveLimits } from "./index";
+import { activeThread, stubTurns } from "./focus-fixture";
 import { WAITING_ON_OWNER } from "../db/waiting-on-owner";
 
 afterEach(async () => { vi.useRealTimers(); await Promise.all(fixtures.splice(0).map((f) => f.dispose())); });
@@ -78,16 +79,22 @@ describe("what holds a slot", () => {
     f.db.prepare("INSERT INTO task_plans(task_id, version, body, state, updated_at, author_kind, author_name, approved_version, recap_body, recap_revision) VALUES (?, 1, 'Plan', 'approved', ?, 'agent', 'Agent', 1, 'Overview', 1)").run(task.id, new Date().toISOString());
     f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: 'thr_worker', presetName: 'Attached', title: 'Worker', liveStatus: 'working', linkOrigin: 'manual' });
     const reasons = (facts?: Map<string, CardWork>) => computeOccupancy(f.db, f.tracker.id, facts).holders.map(h => h.reasons);
-    expect(reasons()).toEqual([['work']]);
-    expect(reasons(new Map([[task.id, { ...idle(), complete: false }]]))).toEqual([['work']]);
-    expect(reasons(new Map([[task.id, { ...idle(), valid: () => false }]]))).toEqual([['work']]);
+    // A link state alone is never work; only a session positively on the card is.
+    expect(reasons()).toEqual([]);
+    expect(reasons(new Map([[task.id, { ...idle(), complete: false }]]))).toEqual([]);
+    expect(reasons(new Map([[task.id, { ...idle(), working: true, complete: false }]]))).toEqual([['work']]);
+    expect(reasons(new Map([[task.id, { ...idle(), working: true, valid: () => false }]]))).toEqual([]);
     f.harness.sdk.stub('threads.list', async ({ threadIds }: { threadIds?: string[] }) => (threadIds ?? []).map(id => makeThreadResponse({ id, status: 'active', runtime: { displayStatus: 'active' } })) as never);
     f.harness.sdk.stub('threads.events.list', async () => [] as never);
     f.harness.sdk.stub('threads.interactions.list', async () => [] as never);
     f.harness.sdk.stub('threads.queuedMessages.list', async () => [] as never);
     const { activityService } = await import('../activity');
     const activity = (await activityService(f.bb, f.store).metadata([task.id], true)).get(task.id);
+    // The general activity badge keeps its own, wider rule.
     expect(activity).toMatchObject({ sessions: [{ state: 'working', diagnostics: { focusedTaskId: null } }] });
+    stubTurns(f.harness, { thr_worker: { card: task.id } });
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.now() + 2_000);
     const { readWorkFacts } = await import('./occupancy');
     const host = await readWorkFacts(f.bb, f.store, f.tracker.id);
     expect(host.verified).toBe(true);
@@ -181,13 +188,14 @@ describe("what holds a slot", () => {
     expect(keys(f).sort()).toEqual([open.task.key, unknown.task.key].sort());
   });
 
-  it("keeps a working session whose host read is incomplete, and drops one the host proves idle", () => {
+  it("gives a working link no slot without an attributed session, whatever the host read says", () => {
     const f = fixture();
     const task = f.card("Legacy worker");
     f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: "thr_worker", presetName: "Attached", title: "w", liveStatus: "working", linkOrigin: "manual" });
-    expect(keys(f, new Map([[task.id, { ...idle(), complete: false }]]), false)).toEqual([task.key]);
-    expect(keys(f)).toEqual([task.key]);
+    expect(keys(f, new Map([[task.id, { ...idle(), complete: false }]]), false)).toEqual([]);
+    expect(keys(f)).toEqual([]);
     expect(keys(f, new Map([[task.id, idle()]]))).toEqual([]);
+    expect(keys(f, new Map([[task.id, { ...idle(), working: true, complete: false }]]), false)).toEqual([task.key]);
   });
 
   it("counts split siblings separately: nothing but verified provenance could share a slot, and none is recorded", () => {
@@ -449,9 +457,16 @@ describe("starts at the limit", () => {
     f.world.spawnFail = undefined;
     await f.call("delegate", { taskId: other.id, presetId: f.preset.id });
     expect(await reservation(f, other)).toBeNull();
-    // The session now exists: its working link, not the reservation, is the hold, so the slot is never counted twice.
+    // The session now exists: its working turn on this card, not the reservation, is the hold, so the slot is never counted twice.
     f.db.prepare("UPDATE task_threads SET live_status='working' WHERE task_id=?").run(other.id);
-    expect(computeOccupancy(f.db, f.tracker.id).holders).toMatchObject([{ key: other.key, reasons: ["work"] }]);
+    const threadId = f.db.prepare<[string], { thread_id: string }>("SELECT thread_id FROM task_threads WHERE task_id=?").get(other.id)!.thread_id;
+    f.harness.sdk.stub("threads.list", async ({ threadIds }: { threadIds?: string[] }) => (threadIds ?? []).map((id) => activeThread(id)) as never);
+    stubTurns(f.harness, { [threadId]: { card: other.id } });
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.now() + 2_000);
+    const { readWorkFacts } = await import("./occupancy");
+    const host = await readWorkFacts(f.bb, f.store, f.tracker.id);
+    expect(computeOccupancy(f.db, f.tracker.id, host.facts, host.verified).holders).toMatchObject([{ key: other.key, reasons: ["work"] }]);
   });
 
   it("refuses a fresh launch of a card whose earlier launch is unknown, before any side effect, and leaves the earlier reservation as it was", async () => {

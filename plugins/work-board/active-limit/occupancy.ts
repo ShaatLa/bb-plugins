@@ -1,12 +1,14 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
-import { activityService, type OccupancySample } from "../activity";
-import { lifecycleRevision } from "../activity/lifecycle-revision";
+import { activityService, type BackgroundView, type LinkAttribution, type OccupancySample } from "../activity";
+import { focusRevision, lifecycleRevision } from "../activity/lifecycle-revision";
 import { workerAttachmentSql } from "../activity/qualification";
 import { RECAP_WAITING, UNANSWERED_QUESTION } from "../db/waiting-on-owner";
 import { isClosedIn, isDoneIn } from "../db/status-sql";
 import { errorMessage } from "../shared/errors";
+import { ROLE_DEFAULTS } from "../shared/status-roles";
 import { closeIncompleteAttempts } from "./gate-store";
+import { episodeHeld, episodeToken, forgetEpisodesExcept, observeEpisode } from "./background-episodes";
 import { getLimit } from "./store";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
@@ -36,10 +38,13 @@ function hasNegative(db: Database, id: string): boolean {
   return true;
 }
 
+/** The built-in first status, named only through the workflow roles' own defaults: an idle lead there is parked work and holds no slot. The ID is meant, so a renamed label changes nothing. */
+const BACKLOG: string = ROLE_DEFAULTS.newCardStatus;
+
 /**
  * Why a card holds one of the project's slots:
- * - `lead`: an available current lead, even idle in Planning, In Review or In Testing;
- * - `work`: a qualifying working or starting session (verified focus), a legacy worker doing card work, or a lead's slot kept through a background auto-pause (see `backgroundRetained`);
+ * - `lead`: an available current lead, even idle in Planning, In Review or In Testing (not in Backlog, where an idle lead is parked work);
+ * - `work`: a qualifying session executing and positively on this card's work in its current accepted turn (a matching claim, the accepted request's dispatch marker, or the child's own spawn input), or a lead's slot kept through a background auto-pause (see `backgroundRetained`);
  * - `reservation`: an admitted launch whose session does not exist yet;
  * - `delivery`: a start in flight or unconfirmed (queue start, scheduled or manual start);
  * - `open_pr`: a paused card whose lead's delivery PR is still open (or its state is unknown);
@@ -52,7 +57,15 @@ export type SlotReason = "lead" | "work" | "reservation" | "delivery" | "open_pr
 export interface SlotHolder { taskId: string; key: string; title: string; status: string; reasons: SlotReason[] }
 
 /** What the host says about the sessions of one card. Absent for a card means the host was not read: Work Board's own link state stands in, never an empty answer. */
-export interface CardWork { working: boolean; interaction: boolean; inactive: ReadonlySet<string>; complete: boolean; focusedElsewhere?: ReadonlySet<string>; valid?: () => boolean }
+export interface CardWork {
+  /** A qualifying session that is executing and is positively on this card's work in its current accepted turn. An attachment, an old `live_status` or a single link is never enough. */
+  working: boolean; interaction: boolean; inactive: ReadonlySet<string>; complete: boolean;
+  /** The applied automatic background pauses (by row) whose episode keeps this card's slot: an attributed typed row is active, or its handoff window after the end is open. */
+  backgroundHeld?: ReadonlyMap<string, string>;
+  /** Attribution is not settled for a session that may be executing (an unreadable or raced view): the card may hold a slot this read cannot show. */
+  unresolved?: boolean;
+  valid?: () => boolean;
+}
 export type WorkFacts = ReadonlyMap<string, CardWork>;
 
 export interface Occupancy {
@@ -60,8 +73,10 @@ export interface Occupancy {
   /** Holders whose session is not there yet: a reservation or a start in flight. */
   pending: number;
   overLimit: boolean;
-  /** False when the host could not be read for some card: the count then keeps what it cannot disprove. */
+  /** False when the host could not be read for some card, or could not show which card a possibly running session works on: the count may be short and is not proof that a slot is free. */
   verified: boolean;
+  /** Cards that hold nothing now but might hold a slot through a session whose work this read could not attribute. A count with any such card is not proof that a slot is free. */
+  unresolvedTaskIds: string[];
   readAt: string;
 }
 
@@ -78,24 +93,41 @@ export async function readWorkFacts(bb: BbPluginApi, store: TasksApiStore, proje
     const initial = new Map(links.map(link => [link.id, currentLink(db, link.id)]));
     const samples: OccupancySample[] = [];
     const metadata = await activityService(bb, store).metadata(ids, true, links, samples);
-    const checked = new Map<string, { row: LinkRow; revision: number }[]>();
+    const checked = new Map<string, { row: LinkRow; revision: number; focus: number }[]>();
     const raced = new Set<string>();
+    const unresolvedTasks = new Set<string>();
+    const attributions = new Map<string, LinkAttribution>();
+    // A current qualifying link (not a finished one): whatever its stored status says, evidence about it that is unreadable or invalidated leaves its card unresolved, unless current evidence shows it inactive.
+    const worker = db.prepare<[string], { q: number }>(`SELECT (${workerAttachmentSql("x")} AND x.live_status NOT IN ('completed','failed')) AS q FROM task_threads x WHERE x.id=?`);
+    // An unreadable view of a qualifying link: its work cannot be attributed, and no card is credited with it. A readable one that shows the thread executing is `unknown` only when attribution failed.
+    const mayExecute = (sample: OccupancySample, row: LinkRow | undefined) => sample.thread ? sample.thread.status === "active" || sample.thread.runtime.displayStatus === "active" : Boolean(row && !hasNegative(db, row.id));
     const updates: { id: string; evidence: NegativeEvidence | null }[] = [];
     store.transaction(() => {
       for (const sample of samples) {
         const { link, thread, revision } = sample;
         const previous = initial.get(link.id);
         const row = currentLink(db, link.id);
-        if (!previous || !row || JSON.stringify(previous) !== JSON.stringify(row) || lifecycleRevision(bb, link.threadId) !== revision) { raced.add(link.taskId); continue; }
+        if (!previous || !row || JSON.stringify(previous) !== JSON.stringify(row) || lifecycleRevision(bb, link.threadId) !== revision || focusRevision(bb, link.threadId) !== sample.focusRevision) {
+          raced.add(link.taskId);
+          // A view that was overtaken may have missed an execution that began meanwhile, whatever the older answer or the stored status said: a qualifying link is unresolved.
+          if (worker.get(link.id)?.q) unresolvedTasks.add(link.taskId);
+          continue;
+        }
+        attributions.set(`${link.taskId}:${link.threadId}`, sample.attribution);
+        if (worker.get(link.id)?.q && (sample.attribution === "pending" || (sample.attribution === "unknown" && mayExecute(sample, row)))) unresolvedTasks.add(link.taskId);
         if (thread) {
           const executing = thread.status === "active" && thread.runtime.displayStatus === "active" && thread.archivedAt == null && thread.deletedAt == null;
           updates.push({ id: link.id, evidence: executing ? null : { row, revision, host: bb, at: Date.now() } });
         }
         const group = checked.get(link.taskId) ?? [];
-        group.push({ row, revision });
+        group.push({ row, revision, focus: sample.focusRevision });
         checked.set(link.taskId, group);
       }
     });
+    // A card whose links changed under the read (an attachment that appeared, a role or status that moved) may now have a worker the sample never saw.
+    for (const taskId of raced)
+      for (const row of db.prepare<[string], { id: string }>(`SELECT id FROM task_threads WHERE task_id=? AND live_status NOT IN ('completed','failed') AND ${workerAttachmentSql("task_threads")}`).all(taskId))
+        if (!hasNegative(db, row.id)) unresolvedTasks.add(taskId);
     const entries = negativeMap(db);
     for (const update of updates) {
       entries.delete(update.id);
@@ -104,18 +136,36 @@ export async function readWorkFacts(bb: BbPluginApi, store: TasksApiStore, proje
         entries.set(update.id, update.evidence);
       }
     }
+    // Background episodes: each applied automatic pause is read against the host's typed rows. The memory it updates is the handoff's only source.
+    const heldEpisodes = new Map<string, Map<string, string>>();
+    const evidence = backgroundEvidence(db, projectId, new Date().toISOString());
+    forgetEpisodesExcept(db, projectId, new Set(evidence.map((row) => row.id)));
+    if (evidence.length) {
+      const views = await activityService(bb, store).background(evidence.map((row) => row.thread_id)).catch(() => new Map<string, BackgroundView>());
+      for (const row of evidence) {
+        const linkId = db.prepare<[string, string], { id: string }>("SELECT id FROM task_threads WHERE task_id=? AND thread_id=?").get(row.task_id, row.thread_id)?.id;
+        let view = views.get(row.thread_id);
+        // A view the host's lifecycle or the explicit focus has moved past since it began is not current evidence.
+        if (view && (lifecycleRevision(bb, row.thread_id) !== view.revision || focusRevision(bb, row.thread_id) !== view.focusRevision)) view = undefined;
+        const reading = observeEpisode(db, { pauseId: row.id, projectId, taskId: row.task_id, threadId: row.thread_id, link: JSON.stringify(linkId ? currentLink(db, linkId) : null), view });
+        if (reading.held && reading.token) heldEpisodes.set(row.task_id, (heldEpisodes.get(row.task_id) ?? new Map<string, string>()).set(row.id, reading.token));
+        if (reading.unresolved) unresolvedTasks.add(row.task_id);
+      }
+    }
     const facts = new Map<string, CardWork>();
+    // Unresolved attribution is judged where it matters, per card, by `computeOccupancy` (a card that holds a slot anyway loses nothing to it): it is not folded into this flag.
     let verified = raced.size === 0;
     for (const [taskId, activity] of metadata) {
       const complete = activity.diagnostics?.complete === true;
       if (!complete) verified = false;
       facts.set(taskId, {
-        working: activity.sessions.some((session) => session.role === "worker" && session.state === "working"),
-        interaction: activity.sessions.some((session) => session.role === "worker" && session.state === "waiting-owner"),
+        working: activity.sessions.some((session) => session.role === "worker" && session.state === "working" && attributions.get(`${taskId}:${session.threadId}`) === "attributed"),
+        interaction: activity.sessions.some((session) => session.role === "worker" && session.state === "waiting-owner" && attributions.get(`${taskId}:${session.threadId}`) === "attributed"),
         inactive: new Set((activity.diagnostics?.inactiveSessions ?? []).map((session) => session.threadId)),
-        focusedElsewhere: new Set(activity.sessions.filter(session => session.role === "worker" && session.state === "attached" && session.diagnostics?.threadStatus === "active" && session.diagnostics?.runtimeStatus === "active" && session.diagnostics?.focusedTaskId != null && session.diagnostics.focusedTaskId !== taskId).map(session => session.threadId)),
+        unresolved: unresolvedTasks.has(taskId),
+        backgroundHeld: heldEpisodes.get(taskId) ?? new Map<string, string>(),
         complete: complete && !raced.has(taskId),
-        valid: () => (checked.get(taskId) ?? []).every(({ row, revision }) => lifecycleRevision(bb, row.thread_id) === revision && JSON.stringify(currentLink(db, row.id)) === JSON.stringify(row)) && (checked.get(taskId)?.length ?? 0) === (db.prepare<[string], { n: number }>("SELECT count(*) AS n FROM task_threads WHERE task_id=?").get(taskId)?.n ?? 0),
+        valid: () => (checked.get(taskId) ?? []).every(({ row, revision, focus }) => lifecycleRevision(bb, row.thread_id) === revision && focusRevision(bb, row.thread_id) === focus && JSON.stringify(currentLink(db, row.id)) === JSON.stringify(row)) && (checked.get(taskId)?.length ?? 0) === (db.prepare<[string], { n: number }>("SELECT count(*) AS n FROM task_threads WHERE task_id=?").get(taskId)?.n ?? 0),
       });
     }
     return { facts, verified };
@@ -135,13 +185,30 @@ export function factsCover(db: Database, projectId: string, facts: WorkFacts): b
      WHERE t.project_id=? AND t.archived_at IS NULL AND t.type<>'epic' AND NOT ${isClosedIn("t")}`).all(projectId).every((row) => facts.has(row.id));
 }
 
+/** The exact signature of one link row, as the background episodes record it: an episode is valid only while its origin link is unchanged. */
+export const linkSignature = (db: Database, taskId: string, threadId: string): string => {
+  const id = db.prepare<[string, string], { id: string }>("SELECT id FROM task_threads WHERE task_id=? AND thread_id=?").get(taskId, threadId)?.id;
+  return JSON.stringify(id ? currentLink(db, id) : null);
+};
+
 /**
  * What-if inputs: `paused` counts a card as paused, `resumed` counts it as not paused (its pauses are about to end), `working` counts it as doing card work
  * (a turn is about to start on a session of it). `ignorePauses` are pause rows about to end, counted as already gone. `ignoreLaunchId` is the start row a Spawn Gate attempt is being admitted for.
  */
-export interface OccupancyOptions { paused?: ReadonlySet<string>; resumed?: ReadonlySet<string>; working?: ReadonlySet<string>; ignoreLaunchId?: string; ignoreClaims?: boolean; ignorePauses?: ReadonlySet<string> }
+export interface OccupancyOptions { /** Facts-less callers that need proof: a card whose own records say a worker is starting or working, with no host read to attribute it, is unresolved. */ hintsUnresolved?: boolean; paused?: ReadonlySet<string>; resumed?: ReadonlySet<string>; working?: ReadonlySet<string>; ignoreLaunchId?: string; ignoreClaims?: boolean; ignorePauses?: ReadonlySet<string> }
 
 const idSet = <T>(rows: T[], pick: (row: T) => string) => new Set(rows.map(pick));
+
+/**
+ * The applied automatic background pauses that can be evidence: not past their deadline, on a current nonterminal lead or worker link of the same card (never a manager, an inherited reference,
+ * a retired lead or a detached or finished link).
+ */
+function backgroundEvidence(db: Database, projectId: string, now: string): { id: string; task_id: string; thread_id: string }[] {
+  return db.prepare<[string, string], { id: string; task_id: string; thread_id: string }>(
+    `SELECT p.id, p.task_id, p.thread_id FROM task_pauses p JOIN task_threads x ON x.task_id=p.task_id AND x.thread_id=p.thread_id
+     WHERE p.source='auto' AND p.signal='background' AND p.applied=1 AND (p.until IS NULL OR p.until>?) AND x.live_status NOT IN ('completed','failed')
+       AND ((x.role='lead' AND x.historical_lead=0) OR ${workerAttachmentSql("x")}) AND p.task_id IN (SELECT id FROM tasks WHERE project_id=?)`).all(now, projectId);
+}
 
 /**
  * The project's slot holders from Work Board's own records plus the host facts read before (never inside a transaction). Synchronous, so a start can
@@ -155,8 +222,9 @@ export function computeOccupancy(db: Database, projectId: string, facts?: WorkFa
      WHERE t.project_id=? AND t.archived_at IS NULL AND t.type<>'epic' AND NOT ${isClosedIn("t")} ORDER BY t.number`).all(projectId);
   const inProject = "task_id IN (SELECT id FROM tasks WHERE project_id=?)";
   const leads = new Map(db.prepare<[string], { task_id: string; thread_id: string }>(`SELECT task_id, thread_id FROM task_threads WHERE role='lead' AND historical_lead=0 AND ${inProject}`).all(projectId).map((row) => [row.task_id, row.thread_id]));
-  const localWork = new Map<string, { id: string; thread_id: string }[]>();
-  for (const row of db.prepare<[string], { id: string; task_id: string; thread_id: string }>(`SELECT id, task_id, thread_id FROM task_threads WHERE live_status IN ('starting','working') AND ${workerAttachmentSql("task_threads")} AND ${inProject}`).all(projectId)) {
+  // The current qualifying links of each card, whatever their stored status says: that status is a hint, never evidence of inactivity.
+  const localWork = new Map<string, { id: string; thread_id: string; live_status: string }[]>();
+  for (const row of db.prepare<[string], { id: string; task_id: string; thread_id: string; live_status: string }>(`SELECT id, task_id, thread_id, live_status FROM task_threads WHERE live_status NOT IN ('completed','failed') AND ${workerAttachmentSql("task_threads")} AND ${inProject}`).all(projectId)) {
     const threads = localWork.get(row.task_id) ?? [];
     threads.push(row);
     localWork.set(row.task_id, threads);
@@ -180,17 +248,14 @@ export function computeOccupancy(db: Database, projectId: string, facts?: WorkFa
   // on a current nonterminal lead or worker link of the same card (never a manager, an inherited reference, a retired lead or a detached or finished link). A background row that is not evidence
   // (a manager's, say) gives no hold of its own and does not take one away. The card keeps the slot only when no other kind of pause is on it: a manual or owner-question pause keeps its ordinary
   // effect, and a manual pause past its deadline that is still there (its end waits for the resume admission) is still that pause, so a background row seen beside it never owns the slot it released.
-  const evidenceRows = new Map(db.prepare<[string, string], { id: string; thread_id: string }>(
-    `SELECT p.id, p.thread_id FROM task_pauses p JOIN task_threads x ON x.task_id=p.task_id AND x.thread_id=p.thread_id
-     WHERE p.source='auto' AND p.signal='background' AND p.applied=1 AND (p.until IS NULL OR p.until>?) AND x.live_status NOT IN ('completed','failed')
-       AND ((x.role='lead' AND x.historical_lead=0) OR ${workerAttachmentSql("x")}) AND p.${inProject}`).all(now, projectId).map((row) => [row.id, row.thread_id] as const));
+  const evidenceRows = new Map(backgroundEvidence(db, projectId, now).map((row) => [row.id, row.thread_id] as const));
   // The threads whose qualifying episodes keep each card's slot (the originating identity, so the host's facts can rule one out).
-  const backgroundRetained = new Map<string, string[]>();
+  const backgroundRetained = new Map<string, { rowId: string; origin: string }[]>();
   if (evidenceRows.size) {
     const vetoed = idSet(pauseRows.filter((row) => row.signal !== "background"), (row) => row.task_id);
     for (const row of pauseRows) {
       const origin = evidenceRows.get(row.id);
-      if (origin !== undefined && !vetoed.has(row.task_id)) backgroundRetained.set(row.task_id, [...(backgroundRetained.get(row.task_id) ?? []), origin]);
+      if (origin !== undefined && !vetoed.has(row.task_id)) backgroundRetained.set(row.task_id, [...(backgroundRetained.get(row.task_id) ?? []), { rowId: row.id, origin }]);
     }
   }
   const blocked = idSet(db.prepare<[string], { task_id: string }>(`SELECT DISTINCT d.task_id FROM task_dependencies d JOIN tasks t ON t.id=d.task_id JOIN tasks b ON b.id=d.blocking_task_id WHERE t.project_id=? AND NOT ${isDoneIn("b")}`).all(projectId), (row) => row.task_id);
@@ -206,6 +271,7 @@ export function computeOccupancy(db: Database, projectId: string, facts?: WorkFa
   const claimed = options.ignoreClaims ? new Set<string>() : idSet(db.prepare<[string], { task_id: string }>("SELECT task_id FROM active_card_turn_claims WHERE project_id=?").all(projectId), (row) => row.task_id);
 
   const holders: SlotHolder[] = [];
+  const unresolvedTaskIds: string[] = [];
   for (const card of cards) {
     const reasons: SlotReason[] = [];
     if (reserved.has(card.id) || gateHeld.has(card.id)) reasons.push("reservation");
@@ -214,13 +280,19 @@ export function computeOccupancy(db: Database, projectId: string, facts?: WorkFa
     // Unknown never silently releases: without a complete host answer, the link's own working/starting state still counts.
     const valid = seen?.valid?.() ?? true;
     if (!valid) verified = false;
-    if ((valid && seen?.working) || ((!seen || !seen.complete || !valid) && (localWork.get(card.id) ?? []).some(link => !hasNegative(db, link.id) && (!valid || !seen?.focusedElsewhere?.has(link.thread_id))))) reasons.push("work");
+    // Only a session positively on this card's work counts. An attachment, an old link state or a session working elsewhere never does; a view that could not attribute a possibly executing session is
+    // reported as unresolved (below) and credits no card.
+    if (valid && seen?.working) reasons.push("work");
+    // A card the read did not cover (the host read failed, or it joined the tracker meanwhile), or whose facts failed final validation, may have a qualifying session nobody could check: possible, not counted.
+    // With no host facts at all (a facts-less caller that asked for proof) only a link the records say is starting or working counts; with facts, any qualifying link of an invalid or unreadable view does.
+    const hinted = (localWork.get(card.id) ?? []).some((link) => !hasNegative(db, link.id) && (facts !== undefined || link.live_status === "starting" || link.live_status === "working"));
+    const maybe = (facts !== undefined || options.hintsUnresolved === true) && (seen === undefined ? hinted : seen.unresolved === true || (!valid && hinted));
     const lead = leads.get(card.id);
     const isPaused = (paused.has(card.id) || Boolean(options.paused?.has(card.id))) && !options.resumed?.has(card.id);
     if (options.working?.has(card.id) && !reasons.includes("work")) reasons.push("work");
     if (!isPaused && claimed.has(card.id)) reasons.push("turn");
     if (isPaused) { if (openPr.has(card.id)) reasons.push("open_pr"); }
-    else if (lead && (!valid || !seen?.inactive.has(lead))) reasons.push("lead");
+    else if (lead && card.status !== BACKLOG && (!valid || !seen?.inactive.has(lead))) reasons.push("lead");
     // Owner input as the only thing outstanding releases an idle lead. The interaction signal counts only when the host read was complete.
     const ownerWait = waitingOwner.has(card.id) || Boolean(valid && seen?.complete && seen.interaction && !seen.working);
     // An open delivery is outstanding work beside the owner's input: it keeps the slot.
@@ -232,9 +304,11 @@ export function computeOccupancy(db: Database, projectId: string, facts?: WorkFa
     // The pause alone took the lead's slot: it stays, once, under the existing `work` reason. The hypothetical resumed view drops it (the pauses it would end no longer hold the slot),
     // and a lead that the ordinary rules would not count (unavailable, or released while only the owner is awaited) gives nothing.
     // An origin the host confirms inactive (archived, deleted or gone: valid facts only) is an obsolete episode, not work; another live origin may still keep the hold. Without valid facts the local row stands.
-    if (isPaused && !reasons.includes("work") && lead && (!valid || !seen?.inactive.has(lead)) && !ownerReleases && (backgroundRetained.get(card.id) ?? []).some((origin) => !valid || !seen?.inactive.has(origin))) reasons.push("work");
+    if (isPaused && !reasons.includes("work") && lead && card.status !== BACKLOG && (!valid || !seen?.inactive.has(lead)) && !ownerReleases && (backgroundRetained.get(card.id) ?? []).some(({ rowId, origin }) => valid && seen ? episodeToken(db, rowId, nowMs) !== null && seen.backgroundHeld?.get(rowId) === episodeToken(db, rowId, nowMs) && !seen.inactive.has(origin) : episodeHeld(db, rowId, nowMs))) reasons.push("work");
     if (reasons.length) holders.push({ taskId: card.id, key: card.key, title: card.title, status: card.status, reasons });
+    else if (maybe && !ownerReleases) unresolvedTaskIds.push(card.id);
   }
+  if (unresolvedTaskIds.length) verified = false;
   // A card that closed, moved, was archived or deleted keeps its attempt's slot (an epic is exempt and holds none).
   const listed = new Set(cards.map((card) => card.id));
   for (const [taskId, key] of gateHeld) {
@@ -247,6 +321,6 @@ export function computeOccupancy(db: Database, projectId: string, facts?: WorkFa
   return {
     limit, revision, count: holders.length, holders,
     pending: holders.filter((holder) => holder.reasons.some((reason) => reason === "reservation" || reason === "delivery")).length,
-    overLimit: limit !== null && holders.length > limit, verified, readAt: now,
+    overLimit: limit !== null && holders.length > limit, verified, unresolvedTaskIds, readAt: now,
   };
 }

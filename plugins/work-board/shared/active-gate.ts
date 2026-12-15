@@ -16,6 +16,13 @@ const activeCardLimitSchema = z.number().int().min(1).max(100).nullable();
 export const GATE_HOLD_CODES = ["project_active_card_limit", "project_active_card_launch_unresolved", "scope_mismatch", "card_ineligible", "attempt_conflict", "unsupported"] as const;
 export type GateHoldCode = (typeof GATE_HOLD_CODES)[number];
 
+/**
+ * The retryable hold Work Board gives a new slot while the host cannot yet show which cards a possibly executing session works on. It keeps the existing wire shape (`scope_mismatch`, `retryable: true`)
+ * and is told apart from every other `scope_mismatch` by its fixed leading text.
+ */
+export const OCCUPANCY_PROOF_HOLD_PREFIX = "Active-card occupancy is not yet verified";
+export const OCCUPANCY_PROOF_HOLD_MESSAGE = `${OCCUPANCY_PROOF_HOLD_PREFIX}: the host could not yet show which cards a running session works on, so no new slot was reserved. Nothing was started; the same request can be sent again.`;
+
 const heldFields = { status: z.literal("held"), message: z.string().max(600), retryable: z.boolean(), occupied: z.number().int().min(0).optional(), limit: z.number().int().min(1).optional() };
 export const gateHeldSchema = z.object({ ...heldFields, reasonCode: z.enum(GATE_HOLD_CODES) }).strict();
 export type GateHeld = z.infer<typeof gateHeldSchema>;

@@ -31,9 +31,12 @@ it.each(["in flight", "cached"] as const)("does not relabel an older %s shared D
     const pending = readWorkFacts(bb, store, project.id);
     gate.release();
     const { facts, verified } = await pending;
-    expect(computeOccupancy(bb.storage.database(), project.id, facts, verified).holders.map(holder => holder.key)).toEqual([task.key]);
+    // The older idle answer is not relabeled as current, and no work is credited from it: the card is unresolved.
+    const result = computeOccupancy(bb.storage.database(), project.id, facts, verified);
+    expect(result.holders).toEqual([]);
+    expect(result.unresolvedTaskIds).toEqual([task.id]);
     expect(harness.sdk.callsTo("threads.list")).toHaveLength(1);
-    expect(computeOccupancy(bb.storage.database(), project.id, undefined, false).holders.map(holder => holder.key)).toEqual([task.key]);
+    expect(computeOccupancy(bb.storage.database(), project.id, undefined, false).holders).toEqual([]);
   } finally { gate.release(); await board; await harness.dispose(); }
 });
 
@@ -49,7 +52,10 @@ it("does not use a cached DTO sampled before a new attachment existed", async ()
     await readWorkFacts(bb, store, project.id);
     store.tasks.upsertTaskThread({ taskId: current.id, threadId: "thr_worker", title: "Worker", presetName: "Attached", liveStatus: "working" });
     const { facts, verified } = await readWorkFacts(bb, store, project.id);
-    expect(computeOccupancy(bb.storage.database(), project.id, facts, verified).holders.map(holder => holder.key)).toEqual([current.key]);
+    const result = computeOccupancy(bb.storage.database(), project.id, facts, verified);
+    expect(result.holders).toEqual([]);
+    // Both links of the shared session are current qualifying ones whose evidence was invalidated, whatever their stored status says.
+    expect([...result.unresolvedTaskIds].sort()).toEqual([old.id, current.id].sort());
     expect(harness.sdk.callsTo("threads.list")).toHaveLength(1);
   } finally { await harness.dispose(); }
 });
@@ -164,6 +170,8 @@ it("keeps disproved work through an outage until bounded evidence is evicted", a
     harness.sdk.stub("threads.list", async () => { throw new Error("offline"); });
     const afterEviction = await readWorkFacts(bb, store, project.id);
     expect(afterEviction.verified).toBe(false);
-    expect(computeOccupancy(bb.storage.database(), project.id, afterEviction.facts, afterEviction.verified).holders.map(holder => holder.key)).toEqual([task.key]);
+    const after = computeOccupancy(bb.storage.database(), project.id, afterEviction.facts, afterEviction.verified);
+    expect(after.holders).toEqual([]);
+    expect(after.unresolvedTaskIds).toEqual([task.id]);
   } finally { vi.useRealTimers(); await harness.dispose(); }
 }, 60_000);
