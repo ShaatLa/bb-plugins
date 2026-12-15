@@ -1,15 +1,27 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { TasksRefreshProvider } from "../../shell/refresh";
 import { makeTask } from "../../test-fixtures";
-import { DefinitionOfDone } from "./dod";
+import { DefinitionOfDone, DodColumns } from "./dod";
 import { useState } from "react";
 
 afterEach(cleanup);
 const task = makeTask();
 const view = { frozen: true, items: [{ id: "item_example", text: "Review", checked: false }] };
+for (const gutter of [false, true]) it(`uses the same checkbox column for rows and Add ${gutter ? "with" : "without"} a gutter`, () => {
+  const { getByRole } = render(<>
+    <DodColumns gutter={gutter ? <span>Handle</span> : null} control={<input type="checkbox" aria-label="Item" />} />
+    <DodColumns gutter={gutter ? <span /> : null} control={<button type="button">Add item</button>} />
+  </>);
+  const checkboxColumn = getByRole("checkbox").parentElement!;
+  const addColumn = getByRole("button").parentElement!;
+  expect(checkboxColumn.className).toBe(addColumn.className);
+  expect(checkboxColumn.previousElementSibling === null).toBe(!gutter);
+  expect(addColumn.previousElementSibling === null).toBe(!gutter);
+  if (gutter) expect(checkboxColumn.previousElementSibling!.className).toBe(addColumn.previousElementSibling!.className);
+});
 for (const session of [false, true]) it(`shows a ${session ? "session" : "read-only"} checklist without mutation controls`, async () => {
   const writes = vi.fn();
   const registration = { component: () => <TasksRefreshProvider><DefinitionOfDone task={task} editable={false} session={session} /></TasksRefreshProvider> };
