@@ -1,7 +1,7 @@
 import { experimental_PluginRpcRefusal, type BbPluginApi, type JsonValue, type PluginBbSdk, type PluginRpcHandlers } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import type { Database } from 'better-sqlite3';
-import { rpcContract, type limitsGetInput } from './contract.js';
+import { rpcContract, type limitsGetInput, type roomV2Input } from './contract.js';
 import { parseOverrides, type Overrides } from './pricing/price.js';
 import * as read from './store/read.js';
 import { watchlist, wakeCost } from './store/context';
@@ -9,8 +9,9 @@ import { prune } from './store/prune.js';
 import { REFERENCE_MODELS, SETTINGS, type SettingKey } from './settings.js';
 import { resolveModel } from './pricing/price.js';
 import { blendedPace, DEFAULT_HEAVY_MODELS, exactSpend, historyComplete, parseHeavy, previousPace, RECENT, recentRate, track, windowLength, windowPace, windowUsage, type Tracked } from './store/limits.js';
-import { createLimitCollector, sameSources, windowKey, withReading, type CollectorState, type LimitAccount } from './ingest/usage-limits.js';
-import { readPool, scoreRoom } from './ingest/quota-room.js';
+import { createLimitCollector, readingOf, sameSource, reconcileReading, sameSources, windowKey, withNewerReadings, withReading, type CollectorState, type LimitAccount, type Source } from './ingest/usage-limits.js';
+import { readPool, scoreRoom, type Need } from './ingest/quota-room.js';
+import { readPoolView, scoreRoomV2 } from './ingest/room-v2.js';
 import { createForcedReads } from './ingest/room-refresh.js';
 
 export type Settings = { rawRetentionDays: number; rollupRetentionDays: number; referenceModel: string; includeOutsideBb: boolean; priceOverrides: string; contextWatchTokens?:number; heavyModels?: string; heavyTargetPercent?: number; language?: string };
@@ -80,7 +81,7 @@ export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHan
     const had = limitCache !== undefined;
     // A collection that started before a targeted read can finish after it: the newer reading stays, on the collection's own route data.
     const held = new Map((limitCache?.accounts ?? []).map(a => [a.accountId, a]));
-    limitCache = { at: Date.now(), accounts: accounts.map(a => { const h = held.get(a.accountId); return h && !h.stale && h.observedAt !== null && h.observedAt > (a.observedAt ?? -Infinity) && h.source?.pluginId === a.source?.pluginId && h.source?.resourceId === a.source?.resourceId ? withReading(a, h) : a; }) };
+    limitCache = { at: Date.now(), accounts: accounts.map(a => { const h = held.get(a.accountId); const base = h && !h.stale && h.observedAt !== null && h.observedAt > (a.observedAt ?? -Infinity) && h.source?.pluginId === a.source?.pluginId && h.source?.resourceId === a.source?.resourceId ? withReading(a, h, (a.source && readingOf(a, a.source)) || undefined) : a; return h && sameSources(h, a) ? withNewerReadings(base, h) : base; }) };
     trackReadings(limitCache.accounts, limitCache.at);
     if (accounts.length) save(LAST_LIMITS, { ...limitCache, ...collectLimitsNow.state() });
     if (had) bb.rpc.experimental_invalidate(['usage']);
@@ -124,21 +125,26 @@ export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHan
   };
   // A newer reading of one account enters the cache as a new snapshot, onto the account as the cache holds it now:
   // an older or equal reading never replaces it, and neither does one read from sources the account no longer has.
-  const applyReading = (asked: LimitAccount, fresh: LimitAccount) => {
+  const applyReading = (asked: LimitAccount, fresh: LimitAccount, source: Source) => {
     if (!db.open || !limitCache) return;
     const held = limitCache.accounts.find(a => a.accountId === fresh.accountId);
-    if (!held || !sameSources(held, asked) || held.observedAt !== null && held.observedAt >= (fresh.observedAt ?? -Infinity) && !held.stale) return;
-    const merged = withReading(held, fresh);
+    if (!held || !sameSources(held, asked)) return;
+    const merged = reconcileReading(held, fresh, source);
+    if (merged === held) return;
     limitCache = { at: limitCache.at, accounts: limitCache.accounts.map(a => a === held ? merged : a) };
     trackReadings([merged], Date.now());
     save(LAST_LIMITS, { ...limitCache, ...collectLimitsNow.state() });
     bb.rpc.experimental_invalidate(['usage']);
   };
-  const forcedRead = createForcedReads(async account => {
-    const fresh = await collectLimitsNow.refresh(account, AbortSignal.timeout(READ_TIMEOUT_MS));
-    if (fresh) applyReading(account, fresh);
+  const forcedRead = createForcedReads(async (account, source) => {
+    const fresh = await collectLimitsNow.refresh(account, AbortSignal.timeout(READ_TIMEOUT_MS), source);
+    if (fresh) applyReading(account, fresh, source);
   });
-  const roomSnapshot = async (hostId: string, queries: NonNullable<z.infer<typeof limitsGetInput>['roomFor']>, start: number) => {
+  /**
+   * The cache for a room question, after one bounded chance to replace readings that are only stale or just reset.
+   * `read` fetches the route evidence once; `needsOf` says what a newer observation would settle, at a given moment.
+   */
+  const roomSnapshot = async <P>(start: number, read: (timeoutMs: number) => Promise<P>, needsOf: (pool: P, now: number, accounts: LimitAccount[]) => { account: LimitAccount; need: Need; source?: Source }[]) => {
     const deadline = start + ROOM_BUDGET_MS;
     await until(machinesKnown ??= refreshMachines(), deadline - Date.now());
     // As for any reader, a snapshot a minute old starts the ordinary collection; it is not started more often.
@@ -147,12 +153,12 @@ export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHan
     else if (Date.now()-limitCache.at>=60_000) void refreshLimits();
     // Out of budget already: pooled routes stay unverified rather than read the pool with no time to do it.
     const left = deadline - Date.now();
-    const pool = left > 0 ? await readPool(sdk, hostId, selfHost, queries, Math.min(5_000, left)) : null;
+    const pool = await read(Math.max(0, Math.min(5_000, left)));
     for (;;) {
-      const now = Date.now(), { needs } = scoreRoom(pool, hostId, queries, limitCache?.accounts ?? [], now);
+      const now = Date.now(), needs = needsOf(pool, now, limitCache?.accounts ?? []);
       if (!needs.length || now >= deadline) break;
       // A collection already running may bring the reading; a stale mark alone is no reason to force one.
-      const waits = needs.flatMap(({ account, need }) => forcedRead(account, need, now) ?? []);
+      const waits = needs.flatMap(({ account, need, source }) => forcedRead(account, need, now, source) ?? []);
       if (limitPending) waits.push(limitPending);
       if (!waits.length) break;
       await until(Promise.race(waits), deadline - now);
@@ -161,6 +167,12 @@ export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHan
     // budget (a cold start) that is an empty snapshot: no accounts, and every score unknown.
     return { pool, all: limitCache?.accounts ?? [], now: Date.now() };
   };
+  const roomSnapshotV1 = (hostId: string, queries: NonNullable<z.infer<typeof limitsGetInput>['roomFor']>, start: number) =>
+    roomSnapshot(start, ms => ms > 0 ? readPool(sdk, hostId, selfHost, queries, ms) : Promise.resolve(null),
+      (pool, now, accounts) => scoreRoom(pool, hostId, queries, accounts, now).needs);
+  const roomSnapshotV2 = (hostId: string, candidates: z.infer<typeof roomV2Input>['candidates'], start: number) =>
+    roomSnapshot(start, ms => ms > 0 ? readPoolView(sdk, hostId, selfHost, candidates, ms) : Promise.resolve(null),
+      (pool, now, accounts) => scoreRoomV2(pool, hostId === selfHost, hostId, candidates, accounts, now).needs);
   /**
    * Limit windows with pace and forecast, everything derived as of `asOf`, when the percent was measured. A long window
    * with its previous window's reading projects that pace blended with the burn since the reset. Without one, the last
@@ -212,12 +224,12 @@ export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHan
       const { o, heavy, accounts } = await computeLimits();
       const target = o.heavyTargetPercent ?? 50;
       return { heavyModels: heavy, heavyTarget: target > 0 ? target / 100 : null,
-        accounts: accounts.map(({ host: _h, accountId: _i, source: _s, sources: _ss, sourceScopes: _scopes, ...a }) => ({ ...a,
+        accounts: accounts.map(({ host: _h, accountId: _i, source: _s, sources: _ss, sourceScopes: _scopes, readings: _r, ...a }) => ({ ...a,
           windows: a.windows.map(({ asOf: _a, lengthMs: _l, method: _m, reason: _r, spend: _sp, ...w }) => w) })) };
     },
     'limits.get': async i => {
       const start = Date.now(), { hostId, roomFor } = i;
-      const room = hostId && roomFor ? await roomSnapshot(hostId, roomFor, start) : undefined;
+      const room = hostId && roomFor ? await roomSnapshotV1(hostId, roomFor, start) : undefined;
       const { o, accounts } = await computeLimits(hostId, room);
       const roomScores = room && hostId && roomFor ? scoreRoom(room.pool, hostId, roomFor, room.all, room.now).scores : undefined;
       return { version: 1 as const, now: o.now, ...(roomScores ? { roomScores } : {}), accounts: accounts.map(a => ({
@@ -232,6 +244,10 @@ export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHan
             forecast: { method: w.method, reason: w.reason, usdPerHour: w.spend?.usdPerHour ?? null, usdPerPercent: w.spend?.usdPerPercent ?? null },
             asOf: w.asOf, stale: !!w.stale, seenAt: w.seenAt ?? null };
         }) })) };
+    },
+    'limits.room.v2': async i => {
+      const room = await roomSnapshotV2(i.hostId, i.candidates, Date.now());
+      return { version: 2 as const, hostId: i.hostId, results: scoreRoomV2(room.pool, i.hostId === selfHost, i.hostId, i.candidates, room.all, room.now).results };
     },
     wakeCost: async i => {const o=await options();return wakeCost(db,i.threadId,o.now,o.overrides);},
     'costs.threads': async i => read.threadCosts(db,i.threadIds,i.includeDescendants,(await options()).overrides),
@@ -272,7 +288,7 @@ export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHan
 }
 
 /** The only methods other plugins may call; the rest belong to the Tokenomos page and CLI and may change at any time. */
-export const PUBLIC_METHODS = new Set(['costs.sum', 'costs.threads', 'limits.get']);
+export const PUBLIC_METHODS = new Set(['costs.sum', 'costs.threads', 'limits.get', 'limits.room.v2']);
 /** Refuses other plugins on internal methods, naming the public method to use instead. The page and the CLI call as clients. */
 function guardPublic<H extends Record<string, (input: never, ctx: { experimental_caller: { kind: string } }) => unknown>>(handlers: H): H {
   return Object.fromEntries(Object.entries(handlers).map(([method, handler]) => [method, PUBLIC_METHODS.has(method) ? handler

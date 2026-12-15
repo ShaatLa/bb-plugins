@@ -1,5 +1,6 @@
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { effectiveFamily } from "./ingest/family.js";
 
 // ---- Internal types (PLAN §3.1) ----
 
@@ -191,9 +192,36 @@ export const limitsGetSchema = z.object({
   })),
 });
 
+/** `limits.room.v2`: exact candidates in, a route-aware state per candidate out. Times are epoch milliseconds (UTC). */
+export const roomCandidateSchema = z.strictObject({
+  providerId: z.string().min(1), modelId: z.string().min(1), familyKey: z.string().min(1).optional(),
+});
+export const roomCandidateKey = ({ providerId, modelId, familyKey }: z.infer<typeof roomCandidateSchema>) =>
+  JSON.stringify([providerId, modelId, familyKey ?? null]);
+export const roomV2Input = z.strictObject({
+  hostId: z.string().min(1),
+  candidates: z.array(roomCandidateSchema).min(1).max(32)
+    .refine(rows => new Set(rows.map(roomCandidateKey)).size === rows.length, 'Duplicate candidate')
+    // A model that names its own family cannot be measured by another one.
+    .refine(rows => rows.every(row => !effectiveFamily(row.providerId, row.modelId, row.familyKey).conflict), 'familyKey contradicts the family the model names'),
+});
+export const roomV2UnknownReasons = ['route_unverified', 'account_unverified', 'incomplete_windows', 'paid_keys_only', 'no_usable_accounts', 'source_unavailable'] as const;
+const roomV2Identity = roomCandidateSchema.extend({ route: z.enum(['direct', 'pooled', 'unknown']) });
+/** Ready and exhausted stand only for a route that was confirmed. */
+const roomV2Confirmed = roomCandidateSchema.extend({ route: z.enum(['direct', 'pooled']) });
+export const roomV2ResultSchema = z.discriminatedUnion('state', [
+  roomV2Confirmed.extend({ state: z.literal('ready'), score: z.number().finite().positive(), observedAt: num, validUntil: num }),
+  roomV2Confirmed.extend({ state: z.literal('exhausted'), observedAt: num, validUntil: num, retryAt: nullableNum }),
+  roomV2Identity.extend({ state: z.literal('unknown'), reasonCode: z.enum(roomV2UnknownReasons) }),
+]);
+export const roomV2Schema = z.strictObject({
+  version: z.literal(2), hostId: z.string().min(1), results: z.array(roomV2ResultSchema).max(32),
+});
+
 export const rpcContract = defineRpcContract({
   limits:{tags,input:z.object({}),output:limitsSchema},
   'limits.get': { tags, input: limitsGetInput, output: limitsGetSchema },
+  'limits.room.v2': { tags, input: roomV2Input, output: roomV2Schema },
   // One global setting at a time; the value is validated by that setting's own schema on the server.
   'config.get': { input: z.object({}), output: z.object({ values: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])) }) },
   'config.options': { input: z.object({}), output: z.object({ referenceModels: z.array(z.object({ model: z.string(), label: z.string(), provider: z.string().nullable() })) }) },

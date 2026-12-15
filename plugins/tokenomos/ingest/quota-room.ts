@@ -4,17 +4,19 @@ import { z } from 'zod';
 import type { roomQuerySchema, roomScoreSchema } from '../contract.js';
 import { resolveModel } from '../pricing/price.js';
 import { windowLength } from '../store/limits.js';
+import { providerScopes } from './family.js';
 import { windowKey, type LimitAccount, type LimitWindow } from './usage-limits.js';
 
 type Query = z.infer<typeof roomQuerySchema>;
+export type Measured = Pick<Query, 'providerId' | 'modelId' | 'familyKey'>;
 type Score = z.infer<typeof roomScoreSchema>;
 type Coverage = Score['coverage'];
-type PoolProvider = 'claude' | 'codex';
+export type PoolProvider = 'claude' | 'codex';
 
-const POOL = 'account-pool';
-const MAX_AGE = 30 * 60_000;
+export const POOL = 'account-pool';
+export const MAX_AGE = 30 * 60_000;
 const unverifiedCoverage = { usable: null, measured: null, paidKeys: null };
-const poolProvider = (provider: string): PoolProvider | undefined =>
+export const poolProvider = (provider: string): PoolProvider | undefined =>
   provider === 'claude-code' ? 'claude' : provider === 'codex' ? 'codex' : undefined;
 const routing = z.object({ claude: z.boolean(), codex: z.boolean() });
 const statusSchema = z.object({
@@ -72,14 +74,7 @@ function routableAccounts(value: Pool, provider: PoolProvider, now: number): Poo
   return rows;
 }
 
-// These are provider usage-window scope values, independent of the strength table.
-const providerScopes = new Map([
-  ['claude-code', ['haiku', 'sonnet', 'opus', 'fable']],
-  ['codex', ['luna', 'terra', 'sol', 'astra']],
-  ['antigravity', ['carbon', 'hydrogen', 'neon', 'argon']],
-]);
-
-function applies(query: Query, window: LimitWindow): boolean | null {
+function applies(query: Measured, window: LimitWindow): boolean | null {
   const scope = window.model?.toLowerCase();
   if (window.model === null) return true;
   if (scope === query.modelId.toLowerCase() || scope === query.familyKey?.toLowerCase()) return true;
@@ -96,9 +91,9 @@ function applies(query: Query, window: LimitWindow): boolean | null {
 
 /** Why a measurement is missing for a reason only a newer observation can cure. */
 export type Need = { kind: 'stale' } | { kind: 'age' } | { kind: 'reset'; windows: { resetsAt: number; lengthMs: number }[] };
-type Row = { score: number; windows: Score['windows'][number][]; observedAt: number; validUntil: number };
+export type Row = { score: number; windows: Score['windows'][number][]; observedAt: number; validUntil: number };
 
-function measure(account: LimitAccount, query: Query, now: number): Row | { need: Need } | null {
+export function measure(account: LimitAccount, query: Measured, now: number): Row | { need: Need } | null {
   const observedAt = account.observedAt;
   if (!account.accountId || account.status !== 'ok' || observedAt === null || !Number.isFinite(observedAt) || observedAt > now) return null;
   const accountId = createHash('sha256').update(account.accountId).digest('hex');
@@ -112,6 +107,12 @@ function measure(account: LimitAccount, query: Query, now: number): Row | { need
     const { resetsAt, usedPercent } = window;
     const key = windowKey(window);
     const lengthMs = windowLength(window.kind, window.label);
+    // A window the account reported and left out after its reset: no measurement, only a reason to ask for a newer reading.
+    if (applicable === true && window.resetsAt === null && window.resetWas !== undefined && lengthMs && !seen.has(key)) {
+      seen.add(key);
+      over.push({ resetsAt: window.resetWas, lengthMs });
+      continue;
+    }
     if (applicable === null || window.stale || seen.has(key) || !lengthMs || !Number.isFinite(lengthMs) ||
         resetsAt === null || !Number.isFinite(resetsAt) || resetsAt - lengthMs > observedAt ||
         !Number.isFinite(usedPercent) || usedPercent < 0 || usedPercent > 100) return null;
@@ -133,7 +134,7 @@ function measure(account: LimitAccount, query: Query, now: number): Row | { need
   return { score, windows: windows.filter(w => w.score === score).map(w => w.evidence), observedAt, validUntil };
 }
 
-function directAccounts(accounts: LimitAccount[], hostId: string) {
+export function directAccounts(accounts: LimitAccount[], hostId: string) {
   const candidates = accounts.filter(account => account.sourceScopes?.some(source => source.pluginId !== POOL &&
     (source.scope?.kind === 'shared' || source.scope?.kind === 'host' && source.scope.hostId === hostId)));
   // A second direct source with unknown scope may also be the placement's login.

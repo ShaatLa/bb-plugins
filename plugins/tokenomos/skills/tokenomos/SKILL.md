@@ -1,6 +1,6 @@
 ---
 name: tokenomos
-description: Read token usage and API-equivalent cost of BB threads (spend by provider and model, savings estimates, provider limit pace and heavy-model share) with the tokenomos CLI, and call the costs.sum, costs.threads and limits.get RPCs from other plugins.
+description: Read token usage and API-equivalent cost of BB threads (spend by provider and model, savings estimates, provider limit pace and heavy-model share) with the tokenomos CLI, and call the costs.sum, costs.threads, limits.get and limits.room.v2 RPCs from other plugins.
 ---
 
 # Tokenomos
@@ -50,10 +50,11 @@ Cost shape everywhere: `{ usd: number | null, tokens: { freshIn, cacheRead, cach
 
 ## Public RPCs (plugin id `tokenomos`)
 
-Other plugins must use only these three: Tokenomos refuses a plugin caller on any other method with code `forbidden`, and the refusal names them.
+Other plugins must use only these four: Tokenomos refuses a plugin caller on any other method with code `forbidden`, and the refusal names them.
 
 - `limits.get` input `{ hostId?: string }` → `{ version: 1, now, accounts: [{ accountId, providerId, label, plan, host, source, sources, status, message, observedAt, stale, windows: [{ key, id, label, kind, model, usedPercent, resetsAt, startsAt, lengthMs, elapsedShare, forecastPercent, pace, runsOutAt, room, forecast: { method, reason, usdPerHour, usdPerPercent }, asOf, stale, seenAt }] }] }`: provider limit windows with pace (`forecastPercent / 100`) and forecast for routing work. `room` is null when the pace is unknown or the reading is stale, never true without evidence; `forecast.reason` says why a forecast is missing. Field semantics are in the plugin README.
 - For quota-aware selection, add explicit `hostId` and `roomFor: [{providerId, modelId, familyKey?, route: "direct" | "pooled"}]`. Read the exact echoed query from `roomScores`, use a known score only before `validUntil`, and treat unknown as missing evidence. The score compares remaining quota to remaining window time. Account Pooler still picks pooled accounts. See the quota room contract in the README.
+- `limits.room.v2` input `{ hostId, candidates: [{ providerId, modelId, familyKey? }] }` (1 to 32 distinct) → `{ version: 2, hostId, results }`, one per candidate in order: `{ providerId, modelId, familyKey?, route: "direct"|"pooled"|"unknown", state: "ready" (score, observedAt, validUntil) | "exhausted" (observedAt, validUntil, retryAt) | "unknown" (reasonCode) }`. Prefer it for choosing among exact models: `ready` is room on a confirmed route, `exhausted` is every ready or computed-exhausted subscription confirmed used up (`retryAt` is null when the earliest recovery cannot be verified), `unknown` is missing evidence (never treat it as exhausted). Times are epoch ms; use a result only before `validUntil`. A `familyKey` that contradicts the family the model id names is rejected. Account Pooler still picks the account. See the README section `limits.room.v2`.
 
 The two cost RPCs are tagged `usage` and accept 1 to 2000 thread IDs (2000 spans in the time-window form); one call dedupes shared threads and descendants, so send a whole set (an epic) in one call rather than summing per-item results.
 

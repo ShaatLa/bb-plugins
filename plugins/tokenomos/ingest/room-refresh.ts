@@ -1,5 +1,5 @@
 import type { Need } from './quota-room.js';
-import type { LimitAccount } from './usage-limits.js';
+import type { LimitAccount, Source } from './usage-limits.js';
 
 /** Least time between two out-of-turn reads of one resource, and between two for a reading that is merely too old. */
 const MIN_GAP = 60_000, AGE_GAP = 5 * 60_000;
@@ -10,10 +10,11 @@ const MIN_GAP = 60_000, AGE_GAP = 5 * 60_000;
  * retried after five minutes; at most one read a minute per resource. A read already running is joined, not repeated.
  * shortcut: two resets of one resource under a minute apart leave the second waiting for the next turn.
  */
-export function createForcedReads(read: (account: LimitAccount) => Promise<void>) {
+export function createForcedReads(read: (account: LimitAccount, source: Source) => Promise<void>) {
   const flying = new Map<string, Promise<void>>(), marks = new Map<string, number>(), last = new Map<string, number>();
-  return (account: LimitAccount, need: Need, now: number): Promise<void> | undefined => {
-    const { source } = account;
+  /** `from` is the exact resource whose reading is wanted; the account's selected source when it is left out. */
+  return (account: LimitAccount, need: Need, now: number, from?: Source): Promise<void> | undefined => {
+    const source = from ?? account.source;
     if (need.kind === 'stale' || !source) return undefined;
     const resource = `${source.pluginId}\0${source.resourceId}`;
     const running = flying.get(resource);
@@ -25,7 +26,7 @@ export function createForcedReads(read: (account: LimitAccount) => Promise<void>
     if (keys.every(([key]) => marks.has(key)) || last.has(resource)) return undefined;
     for (const [key, until] of keys) marks.set(key, Math.max(until, now + AGE_GAP));
     last.set(resource, now);
-    const started = read(account).catch(() => undefined).finally(() => flying.delete(resource));
+    const started = read(account, source).catch(() => undefined).finally(() => flying.delete(resource));
     flying.set(resource, started);
     return started;
   };

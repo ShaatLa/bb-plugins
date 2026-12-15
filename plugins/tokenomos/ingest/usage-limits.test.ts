@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { collectLimits, createLimitCollector, poolPlanName } from './usage-limits.js';
+import { collectLimits, createLimitCollector, poolPlanName, postdates, reconcileReading, withNewerReadings, type LimitAccount, type SourceReading } from './usage-limits.js';
 
 const week = (usedPercent: number) => ({ kind: 'weekly', id: '0:Weekly', label: 'Weekly limit', usedPercent, resetsAt: '2026-11-25T01:00:00.000Z', model: null });
 const usage = (accountKey: string | null, windows: unknown[]) => ({ accountKey, observedAt: 5, usage: { status: 'ok', planLabel: 'Max', windows } });
@@ -97,7 +97,8 @@ describe('collectLimits', () => {
     )).map(r => r.account);
     const source = { pluginId: 'provider-a', resourceId: 'x' };
     expect(accounts).toEqual([{ providerId: 'a', label: 'A', host: null, plan: null, status: 'error', message: 'offline', observedAt: null, windows: [],
-      accountId: 'a\0provider-a\0x', source, sources: [source], sourceScopes: [{ ...source, scope: null }] }]);
+      accountId: 'a\0provider-a\0x', source, sources: [source], sourceScopes: [{ ...source, scope: null }],
+      readings: [{ source, status: 'error', observedAt: null, windows: [], requested: expect.any(Array), received: expect.any(Array) }] }]);
   });
 
   it('takes a failed provider plugin\'s account from an aggregator, and shows the last good numbers when both fail', async () => {
@@ -165,7 +166,56 @@ describe('collectLimits', () => {
     windows = [week(11)];
     const reset = Date.parse('2026-11-25T02:00:00.000Z');
     expect((await collect(reset))[0]!.windows.map(w => [w.label, w.usedPercent, w.resetsAt, w.stale])).toEqual([['Weekly limit', 11, Date.UTC(2026, 10, 25, 1), undefined], ['Weekly · Fable', 0, null, undefined]]);
-    // A day without it in any report drops it.
-    expect((await collect(reset + 25 * 3_600_000))[0]!.windows.map(w => w.label)).toEqual(['Weekly limit']);
+    // A day without it in any report drops it from the account; the resource's own history keeps it until its window length after the reset.
+    const late = (await collect(reset + 25 * 3_600_000))[0]!;
+    expect(late.windows.map(w => w.label)).toEqual(['Weekly limit']);
+    expect(late.readings![0]!.windows.map(w => [w.label, w.resetsAt])).toEqual([['Weekly limit', Date.UTC(2026, 10, 25, 1)], ['Weekly · Fable', null]]);
+    expect((await collect(reset + 8 * 24 * 3_600_000))[0]!.readings![0]!.windows.map(w => w.label)).toEqual(['Weekly limit']);
+  });
+});
+
+describe('per-source readings and their order', () => {
+  const source = { pluginId: 'account-pool', resourceId: 'pool-1' };
+  const reading = (status: string, requested: [number, number], received: [number, number], observedAt: number | null = 1): SourceReading =>
+    ({ source, status, observedAt, windows: [], requested, received });
+  const account = (...readings: SourceReading[]): LimitAccount => ({ providerId: 'p', label: 'P', plan: null, status: 'ok', message: null, observedAt: 1, windows: [], readings });
+
+  it('proves a later reading only from its own request coming after the other result', () => {
+    const snapshot = reading('ok', [1, 1], [1, 4]);
+    expect(postdates(reading('ok', [1, 5], [1, 6]), snapshot)).toBe(true);
+    expect(postdates(reading('ok', [1, 3], [1, 6]), snapshot)).toBe(false); // overlapped the snapshot's read
+    expect(postdates(reading('ok', [2, 1], [2, 2]), snapshot)).toBe(true);  // a later process
+    expect(postdates({ ...reading('ok', [1, 5], [1, 6]), requested: undefined }, snapshot)).toBe(false);
+    expect(postdates(reading('ok', [1, 5], [1, 6]), null)).toBe(false);
+  });
+
+  it('keeps a current failure over an older good reading, and takes a good one requested after it', () => {
+    const failed = account(reading('error', [1, 7], [1, 8], null)), earlier = account(reading('ok', [1, 2], [1, 3], 5));
+    expect(withNewerReadings(failed, earlier).readings![0]!.status).toBe('error');
+    const later = account(reading('ok', [1, 9], [1, 10], 9));
+    expect(withNewerReadings(failed, later).readings![0]).toMatchObject({ status: 'ok', observedAt: 9 });
+    // A source the snapshot does not report is not brought back.
+    expect(withNewerReadings(account(), later).readings).toEqual([]);
+  });
+
+  it('reconciles a targeted reading into the held account by order, and the selected one by observation time', () => {
+    const other = { pluginId: 'provider-p', resourceId: 'direct' };
+    const direct = (observedAt: number): SourceReading => ({ source: other, status: 'ok', observedAt, windows: [], requested: [1, 1], received: [1, 2] });
+    const held = { ...account(reading('ok', [1, 3], [1, 8], 5), direct(5)), source: other, observedAt: 5 };
+    // Requested while the held entry was still being read and no later by the source's own clock: ordering is not proven.
+    expect(reconcileReading(held, account(reading('ok', [1, 6], [1, 9], 5)), source)).toBe(held);
+    // Both good, and the source dates the new one later: it is newer data, whatever the order of the requests.
+    expect(reconcileReading(held, account(reading('ok', [1, 6], [1, 9], 9)), source).readings!.find(r => r.source === source)).toMatchObject({ observedAt: 9 });
+    // A held failure is replaced only by a request made after it.
+    const failed = { ...held, readings: [reading('error', [1, 3], [1, 8], null), direct(5)] };
+    expect(reconcileReading(failed, account(reading('ok', [1, 6], [1, 9], 9)), source)).toBe(failed);
+    const merged = reconcileReading(held, account(reading('ok', [1, 9], [1, 10], 9)), source);
+    expect(merged.readings!.find(r => r.source === source)).toMatchObject({ observedAt: 9 });
+    expect(merged.observedAt).toBe(5); // another source's reading never becomes the account's own
+    // The selected source follows observation time for the account; its evidence entry follows the same rule as any other.
+    const selected = { ...account(direct(9)), source: other, observedAt: 9 };
+    const next = reconcileReading(held, { ...selected, readings: [{ ...direct(9), requested: [1, 2], received: [1, 5] }] }, other);
+    expect(next.observedAt).toBe(9);
+    expect(next.readings!.find(r => r.source === other)).toMatchObject({ observedAt: 9 });
   });
 });

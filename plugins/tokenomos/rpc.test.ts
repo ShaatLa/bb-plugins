@@ -4,7 +4,7 @@ import { registerRpc } from './rpc.js';
 import { registerCli } from './cli.js';
 import { MIGRATIONS } from './store/schema.js';
 import type { z } from 'zod';
-import type { limitsGetSchema } from './contract.js';
+import { roomV2ResultSchema, roomV2Schema, type limitsGetSchema } from './contract.js';
 
 function setup() {
     const { bb,harness }=createFakePluginHost({ pluginId:'tokenomos',sdk:{ projects:{ list: async () => [] } } });
@@ -210,10 +210,13 @@ describe('public limits.get', () => {
   });
   const routable = { accepting:true, routing:{ claude:true, codex:true }, parent:null };
   type Opts={ windows?:(call:number) => Win[]; claudeAccounts?:number; codex?:boolean; observedAt?:number; outside?:boolean;
-    routing?:unknown; poolRows?:unknown; twoPoolAccounts?:boolean; alias?:boolean; foreignDirect?:boolean; secondObservedAt?:number };
+    routing?:unknown; poolRows?:unknown; twoPoolAccounts?:boolean; alias?:boolean; foreignDirect?:boolean; secondObservedAt?:number;
+    secondWindows?:Win[]; directProvider?:string; none?:boolean;
+    poolWindows?:Win[] | ((reads:number) => Win[]); poolFailAfter?:number; poolListKey?:() => string | null; poolReadKey?:() => string; seedLast?:unknown; aliasWindows?:Win[]; poolFresh?:{ observedAt:number;windows:Win[] } };
   async function open(o:Opts={}) {
     vi.useFakeTimers({ toFake:['Date'] }); vi.setSystemTime(NOW);
-    let calls=0;
+    let calls=0, poolReads=0;
+    const readKey = () => o.poolReadKey?.() ?? 'acct-example';
     const methods: string[] = [];
     const rpc=async ({ pluginId,method,input }: { pluginId:string;method:string;input:{ resourceId?:string } }) => {
       methods.push(method);
@@ -223,26 +226,36 @@ describe('public limits.get', () => {
       }
       if (method==='account.list') return o.poolRows ?? [];
       if (method.endsWith('listResources')) return pluginId==='provider-claude-code'
-        ? { resources:Array.from({ length:o.claudeAccounts ?? 1 },(_,i) => ({ id:i ? `res-${i}` : 'res-example',providerId:'claude-code',label:'Claude Code',accountKey:i ? `acct-${i}` : 'acct-example',
+        ? { resources:Array.from({ length:o.claudeAccounts ?? 1 },(_,i) => ({ id:i ? `res-${i}` : 'res-example',providerId:o.directProvider ?? 'claude-code',label:'Claude Code',accountKey:i ? `acct-${i}` : 'acct-example',
           scope:o.foreignDirect ? {kind:'host',hostId:'host_other'} : {kind:'shared'} })) }
-        : { resources:[{ id:'pool-acct-example',providerId:'claude-code',label:'Claude Code',accountKey:'acct-example' },
+        : { resources:[{ id:'pool-acct-example',providerId:'claude-code',label:'Claude Code',accountKey:o.poolListKey ? o.poolListKey() : 'acct-example' },
           ...(o.twoPoolAccounts ? [{ id:'pool-secondary',providerId:'claude-code',label:'Second',accountKey:'pool-secondary' }] : []),
           ...(o.alias ? [{ id:'pool-alias',providerId:'claude-code',label:'Alias',accountKey:'acct-example' }] : []),
           ...(o.codex ? [{ id:'pool-acct-example-2',providerId:'codex',label:'Codex',accountKey:'acct-example',scope:{ kind:'host',hostId:'host_example',hostName:'Example Mac' } }] : [])] };
       if (input.resourceId==='pool-acct-example-2') return { accountKey:'acct-example',observedAt:null,usage:{ status:'unauthenticated',message:'sign in again' } };
       if (input.resourceId==='pool-secondary') return { accountKey:'pool-secondary',observedAt:o.secondObservedAt ?? NOW-3*M,
-        usage:{ status:'ok',windows:[weekly(85,NOW+L/2)] } };
+        usage:{ status:'ok',windows:o.secondWindows ?? [weekly(85,NOW+L/2)] } };
       if (input.resourceId==='res-example') calls++;
-      const key=input.resourceId==='res-example' || input.resourceId==='pool-acct-example' || input.resourceId==='pool-alias' ? 'acct-example' : `acct-${input.resourceId!.slice(4)}`;
+      if (pluginId==='account-pool' && (input as { refresh?:boolean }).refresh && input.resourceId==='pool-acct-example' && o.poolFresh)
+        return { accountKey:readKey(),observedAt:o.poolFresh.observedAt,usage:{ status:'ok',windows:o.poolFresh.windows } };
+      if (pluginId==='account-pool' && input.resourceId==='pool-acct-example' && (o.poolWindows || o.poolFailAfter !== undefined)) {
+        poolReads++;
+        if (o.poolFailAfter !== undefined && poolReads > o.poolFailAfter) throw new Error('pool report failed');
+        if (o.poolWindows) return { accountKey:readKey(),observedAt:o.observedAt ?? NOW-M,usage:{ status:'ok',windows:typeof o.poolWindows === 'function' ? o.poolWindows(poolReads) : o.poolWindows } };
+      }
+      if (pluginId==='account-pool' && input.resourceId==='pool-alias' && o.aliasWindows) return { accountKey:'acct-example',observedAt:o.observedAt ?? NOW-M,usage:{ status:'ok',windows:o.aliasWindows } };
+      const key=input.resourceId==='pool-acct-example' ? readKey() : input.resourceId==='res-example' || input.resourceId==='pool-alias' ? 'acct-example' : `acct-${input.resourceId!.slice(4)}`;
       return { accountKey:key,observedAt:o.observedAt ?? NOW-M,usage:{ status:'ok',planLabel:'Max 5x',windows:o.windows?.(calls) ?? [weekly(1)] } };
     };
     const { bb,harness }=createFakePluginHost({ pluginId:'tokenomos',sdk:{ projects:{ list: async () => [] },system:{ config: async () => ({ primaryHostId:'host_example' }) },
-      plugins:{ experimental_discoverRpc: async () => [{ pluginId:'account-pool' },{ pluginId:'provider-claude-code' }],callRpc: rpc } } as never });
+      plugins:{ experimental_discoverRpc: async () => o.none ? [] : [{ pluginId:'account-pool' },{ pluginId:'provider-claude-code' }],callRpc: rpc } } as never });
     const db=bb.storage.database(); bb.storage.migrate(db,MIGRATIONS);
+    if (o.seedLast) db.prepare("INSERT INTO cursor(name,value) VALUES ('limits-last',?)").run(JSON.stringify(o.seedLast));
     const settings=bb.settings.define({ rawRetentionDays:{ type:'number',default:30,label:'Raw' },rollupRetentionDays:{ type:'number',default:200,label:'Rollups' },referenceModel:{ type:'string',default:'claude-sonnet-5-5',label:'Reference' },includeOutsideBb:{ type:'boolean',default:o.outside ?? false,label:'Outside' },priceOverrides:{ type:'string',default:'{}',label:'Overrides' } });
     registerRpc(bb,db,settings);
     const get=async (input:{ hostId?:string; roomFor?: (typeof direct | typeof pooled)[] }={}) => await harness.behavior.callRpc('limits.get',input,asPlugin) as z.infer<typeof limitsGetSchema>;
-    return { db,harness,get,methods,settings,close: async () => { await harness.lifecycle.dispose(); vi.useRealTimers(); } };
+    const room=async (candidates:unknown[],host=hostId) => await harness.behavior.callRpc('limits.room.v2',{ hostId:host,candidates },asPlugin) as z.infer<typeof roomV2Schema>;
+    return { db,harness,get,room,methods,settings,reads:() => poolReads,close: async () => { await harness.lifecycle.dispose(); vi.useRealTimers(); } };
   }
   const seedPrevious=(db:{ prepare(sql:string):{ run(...a:unknown[]):unknown } }) => db.prepare("INSERT INTO cursor(name,value) VALUES ('limits-windows',?)")
     .run(JSON.stringify({ 'claude-code\u0000acct-example\u0000Weekly limit':{ last:{ startsAt:START-L,resetsAt:START,observedAt:START-H,usedPercent:40 } } }));
@@ -348,6 +361,403 @@ describe('public limits.get', () => {
       vi.setSystemTime(NOW+6*M);
       expect((await t.get({ hostId,roomFor:[pooled] })).roomScores?.[0]).toMatchObject({reasonCode:'incomplete_windows'});
     } finally { await t.close(); }
+  });
+
+  describe('limits.room.v2', () => {
+    const claude = { providerId:'claude-code',modelId:'claude-sonnet-5-5',familyKey:'sonnet' };
+    const agy = { providerId:'antigravity',modelId:'gemini-4-hydrogen',familyKey:'hydrogen' };
+    const full = (id:string) => weekly(100,NOW+L/2,id);
+    const ready = { status:'ready' as const };
+    const resultOf = async (o:Opts,candidate:object=claude) => { const t=await open(o); try { return (await t.room([candidate])).results[0]!; } finally { await t.close(); } };
+
+    it('keeps a spend-controlled subscription with room when the other one is at 100%, and takes the best, not the mean', async () => {
+      // Pro is used up and not ready; Business is ready under spend_control_reached because its window still has room.
+      const result = await resultOf({ windows:() => [full('Weekly limit')],secondWindows:[weekly(40,NOW+L/2)],twoPoolAccounts:true,
+        poolRows:[poolRow(pool.resourceId,{status:'exhausted',usageRestriction:{reason:'usage_limit',resetAt:NOW+L/2}}),
+          poolRow('pool-secondary',{usageRestriction:{reason:'spend_control_reached',resetAt:NOW+2*H}})] });
+      expect(result).toEqual({ ...claude,route:'pooled',state:'ready',score:expect.closeTo(1.2),observedAt:NOW-3*M,validUntil:NOW+27*M });
+      // The same pool with both rows ready: the weaker subscription does not drag the answer down, and order does not matter.
+      for (const rows of [[poolRow(),poolRow('pool-secondary')],[poolRow('pool-secondary'),poolRow()]]) {
+        const both = await resultOf({ windows:() => [weekly(95,NOW+L/2)],secondWindows:[weekly(40,NOW+L/2)],twoPoolAccounts:true,poolRows:rows });
+        expect(both).toMatchObject({ state:'ready',route:'pooled' });
+        expect((both as { score:number }).score).toBeCloseTo(1.2);
+      }
+    });
+
+    it('is exhausted only when every usable subscription is confirmed used up, with when it can clear', async () => {
+      const rows = [poolRow(),poolRow('pool-secondary')];
+      expect(await resultOf({ windows:() => [full('Weekly limit')],secondWindows:[full('Weekly limit')],twoPoolAccounts:true,poolRows:rows }))
+        .toEqual({ ...claude,route:'pooled',state:'exhausted',observedAt:NOW-3*M,validUntil:NOW+27*M,retryAt:NOW+L/2 });
+      // An unmatched usable row, a stale second reading, a paid key or a row whose restriction may just have ended: no verdict.
+      expect(await resultOf({ windows:() => [full('Weekly limit')],poolRows:[poolRow(),poolRow('unmatched')] })).toMatchObject({ state:'unknown',reasonCode:'account_unverified' });
+      expect(await resultOf({ windows:() => [full('Weekly limit')],secondWindows:[full('Weekly limit')],secondObservedAt:NOW-31*M,twoPoolAccounts:true,poolRows:rows }))
+        .toMatchObject({ state:'unknown',reasonCode:'incomplete_windows' });
+      expect(await resultOf({ windows:() => [full('Weekly limit')],poolRows:[poolRow(),poolRow('paid',{kind:'api-key'})] })).toMatchObject({ state:'unknown',reasonCode:'paid_keys_only' });
+      expect(await resultOf({ windows:() => [full('Weekly limit')],secondWindows:[full('Weekly limit')],twoPoolAccounts:true,
+        poolRows:[poolRow(),poolRow('pool-secondary',{status:'exhausted',usageRestriction:{reason:'spend_control_reached',resetAt:NOW-M}})] }))
+        .toMatchObject({ state:'unknown',reasonCode:'incomplete_windows' });
+    });
+
+    const limited = (resetAt:number|null = NOW+2*H,reason = 'usage_limit') => ({ status:'exhausted' as const,usageRestriction:resetAt === null ? null : { reason,resetAt } });
+    const two = { twoPoolAccounts:true as const };
+
+    it('counts a computed-exhausted account in the proof, but never as room', async () => {
+      // Both subscriptions are exhausted as Account Pooler computes them, and their windows say so.
+      const both = { windows:() => [full('Weekly limit')],secondWindows:[full('Weekly limit')],...two,
+        poolRows:[poolRow(pool.resourceId,limited()),poolRow('pool-secondary',limited())] };
+      expect(await resultOf(both)).toEqual({ ...claude,route:'pooled',state:'exhausted',observedAt:NOW-3*M,validUntil:NOW+27*M,retryAt:NOW+L/2 });
+      // One ready subscription out of room and one computed-exhausted: still exhausted, bounded by the restriction end.
+      expect(await resultOf({ ...both,poolRows:[poolRow(),poolRow('pool-secondary',limited(NOW+10*M))] }))
+        .toMatchObject({ state:'exhausted',validUntil:NOW+10*M,retryAt:NOW+L/2 });
+      // A computed-exhausted account whose windows show room is no proof of exhaustion, and no room either.
+      expect(await resultOf({ ...both,secondWindows:[weekly(40,NOW+L/2)] })).toMatchObject({ state:'unknown',reasonCode:'incomplete_windows' });
+      expect(await resultOf({ windows:() => [full('Weekly limit')],secondWindows:[weekly(40,NOW+L/2)],...two,
+        poolRows:[poolRow(),poolRow('pool-secondary',limited())] })).toMatchObject({ state:'unknown',reasonCode:'incomplete_windows' });
+      // Room on a ready subscription still wins over a computed-exhausted one.
+      expect(await resultOf({ windows:() => [weekly(40,NOW+L/2)],secondWindows:[full('Weekly limit')],...two,
+        poolRows:[poolRow(),poolRow('pool-secondary',limited())] })).toMatchObject({ state:'ready' });
+      // An unmatched computed-exhausted account and no reading at all are not proof either.
+      expect(await resultOf({ windows:() => [full('Weekly limit')],poolRows:[poolRow(),poolRow('ghost',limited())] })).toMatchObject({ state:'unknown',reasonCode:'account_unverified' });
+      expect(await resultOf({ windows:() => [full('Weekly limit')],poolRows:[poolRow(pool.resourceId,limited())],observedAt:NOW-31*M })).toMatchObject({ state:'unknown',reasonCode:'incomplete_windows' });
+    });
+
+    it('treats a computed-exhausted account on both sides of its reset', async () => {
+      const short = { ...weekly(100,NOW+5*M,'5h'),kind:'five-hour' };
+      const t=await open({ windows:() => [short],poolRows:[poolRow(pool.resourceId,limited(NOW+5*M))] });
+      try {
+        expect((await t.room([claude])).results[0]).toMatchObject({ state:'exhausted',validUntil:NOW+5*M,retryAt:NOW+5*M });
+        vi.setSystemTime(NOW+6*M);
+        expect((await t.room([claude])).results[0]).toMatchObject({ state:'unknown',reasonCode:'incomplete_windows' });
+      } finally { await t.close(); }
+      // The restriction ended while the pool still reports the account exhausted and its model window has not: no verdict.
+      expect(await resultOf({ windows:() => [full('Weekly limit')],poolRows:[poolRow(pool.resourceId,limited(NOW-M))] })).toMatchObject({ state:'unknown',reasonCode:'incomplete_windows' });
+    });
+
+    it('bounds an exhaustion by the accounts that can become eligible, and leaves retryAt unknown when it cannot verify', async () => {
+      const base = { windows:() => [full('Weekly limit')],...two };
+      // A held sibling with room becomes eligible first.
+      expect(await resultOf({ ...base,secondWindows:[weekly(40,NOW+L/2)],poolRows:[poolRow(),poolRow('pool-secondary',{heldUntil:NOW+5*M})] }))
+        .toMatchObject({ state:'exhausted',validUntil:NOW+5*M,retryAt:NOW+5*M });
+      // A held sibling that is also out of room clears no earlier than its own window.
+      expect(await resultOf({ ...base,secondWindows:[full('Weekly limit')],poolRows:[poolRow(),poolRow('pool-secondary',{heldUntil:NOW+5*M})] }))
+        .toMatchObject({ state:'exhausted',validUntil:NOW+5*M,retryAt:NOW+L/2 });
+      // Its reading is too old to say what it brings: the exhaustion still holds until it is released, retryAt unknown.
+      expect(await resultOf({ ...base,secondObservedAt:NOW-31*M,poolRows:[poolRow(),poolRow('pool-secondary',{heldUntil:NOW+5*M})] }))
+        .toMatchObject({ state:'exhausted',validUntil:NOW+5*M,retryAt:null });
+      // A sibling that is out with no known end, and one that cannot be matched.
+      expect(await resultOf({ ...base,poolRows:[poolRow(),poolRow('sick',{status:'error'})] })).toMatchObject({ state:'exhausted',validUntil:NOW+29*M,retryAt:null });
+      expect(await resultOf({ ...base,poolRows:[poolRow(),poolRow('ghost',{heldUntil:NOW+5*M})] })).toMatchObject({ state:'exhausted',validUntil:NOW+5*M,retryAt:null });
+      // A held paid key serves again when it is released.
+      expect(await resultOf({ windows:() => [full('Weekly limit')],poolRows:[poolRow(),poolRow('paid',{kind:'api-key',heldUntil:NOW+4*M})] }))
+        .toMatchObject({ state:'exhausted',validUntil:NOW+4*M,retryAt:NOW+4*M });
+    });
+
+    it('does not mistake a short restriction for the end of a long model window', async () => {
+      const result = await resultOf({ windows:() => [full('Weekly limit')],secondWindows:[full('Weekly limit')],...two,
+        poolRows:[poolRow(),poolRow('pool-secondary',limited(NOW+2*M,'spend_control_reached'))] });
+      // The restriction ends first and bounds how long the answer holds, but the account has no room until its window resets.
+      expect(result).toMatchObject({ state:'exhausted',validUntil:NOW+2*M,retryAt:NOW+L/2 });
+    });
+
+    it('measures a model by the family it names, and refuses a contradicting familyKey', async () => {
+      const opusFull = { ...weekly(100,NOW+L/2,'Opus'),model:'opus' }, sonnetFull = { ...weekly(100,NOW+L/2,'Sonnet'),model:'sonnet' };
+      const sonnet = { providerId:'claude-code',modelId:'claude-sonnet-5-5' };
+      // Another family's window does not limit it, with the family left out or given right.
+      for (const candidate of [sonnet,{ ...sonnet,familyKey:'sonnet' },{ ...sonnet,familyKey:'SONNET' }])
+        expect(await resultOf({ windows:() => [weekly(40,NOW+L/2),opusFull],poolRows:[poolRow()] },candidate)).toMatchObject({ state:'ready' });
+      expect(await resultOf({ windows:() => [weekly(40,NOW+L/2),sonnetFull],poolRows:[poolRow()] },sonnet)).toMatchObject({ state:'exhausted' });
+      // The actual RPC refuses Sonnet with an explicit Opus family, for the whole call.
+      const t=await open({ windows:() => [weekly(40,NOW+L/2),opusFull],poolRows:[poolRow()] });
+      try {
+        const call=(candidates:unknown[]) => t.harness.behavior.callRpc('limits.room.v2',{ hostId,candidates } as never,asPlugin);
+        await expect(call([{ ...sonnet,familyKey:'opus' }])).rejects.toThrow();
+        await expect(call([sonnet,{ ...sonnet,modelId:'claude-sonnet-next',familyKey:'opus' }])).rejects.toThrow();
+        await expect(call([{ providerId:'codex',modelId:'gpt-6.2-sol',familyKey:'terra' }])).rejects.toThrow();
+        // A model that names no family keeps the caller's.
+        await expect(call([{ providerId:'claude-code',modelId:'claude-custom',familyKey:'opus' }])).resolves.toBeDefined();
+      } finally { await t.close(); }
+    });
+
+    it('lets a ready resource with room of its own stand against an exhausted alias of the same account, and not the other way round', async () => {
+      const alias = { alias:true,windows:() => [weekly(40,NOW+L/2)] };
+      expect(await resultOf({ ...alias,aliasWindows:[full('Weekly limit')],poolRows:[poolRow(),poolRow('pool-alias',limited())] })).toMatchObject({ state:'ready',route:'pooled' });
+      expect(await resultOf({ ...alias,aliasWindows:[full('Weekly limit')],poolRows:[poolRow(pool.resourceId,limited()),poolRow('pool-alias')] })).toMatchObject({ state:'unknown',reasonCode:'incomplete_windows' });
+      // Exhausted evidence never makes room, even where it shows some.
+      expect(await resultOf({ ...alias,poolRows:[poolRow(),poolRow('pool-alias',limited())] })).toMatchObject({ state:'ready' });
+      expect(await resultOf({ windows:() => [full('Weekly limit')],alias:true,aliasWindows:[weekly(40,NOW+L/2)],poolRows:[poolRow(),poolRow('pool-alias',limited())] }))
+        .toMatchObject({ state:'unknown',reasonCode:'incomplete_windows' });
+      // A window that resets before the pool's restriction ends does not bring the account back sooner.
+      const short = { ...weekly(100,NOW+5*M,'5h'),kind:'five-hour' };
+      expect(await resultOf({ windows:() => [short],poolRows:[poolRow(pool.resourceId,limited(NOW+2*H))] })).toMatchObject({ state:'exhausted',validUntil:NOW+5*M,retryAt:NOW+2*H });
+    });
+
+    it('measures the exact Pooler resource, not the report selected for the account', async () => {
+      // The provider's own report (selected, shared) says 40% with no model window; the pool's report of the same identity has Sonnet at 100%.
+      const sonnetFull = { ...weekly(100,NOW+L/2,'Sonnet'),model:'sonnet' };
+      const options = { windows:() => [weekly(40,NOW+L/2)],poolWindows:[weekly(40,NOW+L/2),sonnetFull],poolRows:[poolRow()] };
+      expect(await resultOf(options)).toMatchObject({ state:'exhausted',route:'pooled',retryAt:NOW+L/2 });
+      // The other family on the same identity has room in the pool's own report.
+      expect(await resultOf(options,{ providerId:'claude-code',modelId:'claude-opus-5-5' })).toMatchObject({ state:'ready' });
+      // v1 keeps preferring the selected report and answers as before.
+      const t=await open(options);
+      try { expect((await t.get({ hostId,roomFor:[pooled] })).roomScores?.[0]).toMatchObject({ state:'known',score:expect.closeTo(1.2) }); }
+      finally { await t.close(); }
+    });
+
+    it('asks the exact pool resource for a newer reading when its own window has just reset', async () => {
+      const over = { ...weekly(100,NOW+5*M,'5h'),kind:'five-hour' };
+      const t=await open({ windows:() => [weekly(40,NOW+L/2)],poolWindows:[over],poolRows:[poolRow()],poolFresh:{ observedAt:NOW+5.5*M,windows:[{ ...weekly(20,NOW+5.5*M+5*H,'5h'),kind:'five-hour' }] } });
+      try {
+        expect((await t.room([claude])).results[0]).toMatchObject({ state:'exhausted' });
+        vi.setSystemTime(NOW+6*M);
+        expect((await t.room([claude])).results[0]).toMatchObject({ state:'ready',observedAt:NOW+5.5*M });
+      } finally { await t.close(); }
+    });
+
+    it('does not read a window the exact resource used to report and now leaves out as room, before or after its reset', async () => {
+      const sonnetFull = (resetsAt:number) => ({ ...weekly(100,resetsAt,'Sonnet'),model:'sonnet' });
+      // Before the reset: a later bulk collection of the pool resource omits the Sonnet window the direct report never had.
+      const bulk=await open({ windows:() => [weekly(40,NOW+L/2)],poolWindows:reads => reads === 1 ? [weekly(40,NOW+L/2),sonnetFull(NOW+L/2)] : [weekly(40,NOW+L/2)],poolRows:[poolRow()] });
+      try {
+        expect((await bulk.room([claude])).results[0]).toMatchObject({ state:'exhausted' });
+        vi.setSystemTime(NOW+2*M);
+        await bulk.room([claude]); // starts the next collection
+        await vi.waitFor(async () => expect((await bulk.room([claude])).results[0]).toMatchObject({ state:'unknown',reasonCode:'incomplete_windows' }));
+      } finally { await bulk.close(); }
+      // After the reset: a targeted newer reading without that window is no evidence of room either.
+      const targeted=await open({ windows:() => [weekly(40,NOW+L/2)],poolWindows:[weekly(40,NOW+L/2),sonnetFull(NOW+5*M)],poolRows:[poolRow()],
+        poolFresh:{ observedAt:NOW+5.5*M,windows:[weekly(40,NOW+L/2)] } });
+      try {
+        expect((await targeted.room([claude])).results[0]).toMatchObject({ state:'exhausted' });
+        vi.setSystemTime(NOW+6*M);
+        expect((await targeted.room([claude])).results[0]).toMatchObject({ state:'unknown',reasonCode:'incomplete_windows' });
+      } finally { await targeted.close(); }
+      // An actual new Sonnet window after the reset is evidence again.
+      const renewed=await open({ windows:() => [weekly(40,NOW+L/2)],poolWindows:[weekly(40,NOW+L/2),sonnetFull(NOW+5*M)],poolRows:[poolRow()],
+        poolFresh:{ observedAt:NOW+5.5*M,windows:[weekly(40,NOW+L/2),{ ...weekly(10,NOW+5.5*M+L,'Sonnet'),model:'sonnet' }] } });
+      try {
+        await renewed.room([claude]);
+        vi.setSystemTime(NOW+6*M);
+        expect((await renewed.room([claude])).results[0]).toMatchObject({ state:'ready',observedAt:NOW+5.5*M });
+      } finally { await renewed.close(); }
+    });
+
+    it('does not let an older good reading of a resource stand over its current failure', async () => {
+      const t=await open({ windows:() => [weekly(40,NOW+L/2)],poolWindows:[weekly(40,NOW+L/2)],poolFailAfter:1,poolRows:[poolRow()] });
+      try {
+        expect((await t.room([claude])).results[0]).toMatchObject({ state:'ready' });
+        vi.setSystemTime(NOW+2*M);
+        await t.room([claude]); // starts the next collection, in which the pool resource fails while the provider is healthy
+        await vi.waitFor(async () => expect((await t.room([claude])).results[0]).toMatchObject({ state:'unknown',reasonCode:'incomplete_windows' }));
+        vi.setSystemTime(NOW+4*M);
+        await t.room([claude]);
+        expect((await t.room([claude])).results[0]).toMatchObject({ state:'unknown' });
+        // The healthy provider keeps v1 on its own report.
+        expect((await t.get({ hostId,roomFor:[pooled] })).roomScores?.[0]).toMatchObject({ state:'known' });
+      } finally { await t.close(); }
+    });
+
+    it.each([
+      { name:'an unknown status beside an exhausted row',rows:[poolRow(pool.resourceId,limited()),poolRow('odd',{status:'throttled'})] },
+      { name:'a row without its hold field',rows:[poolRow(),{ id:'bare',provider:'claude',kind:'oauth',enabled:true,status:'ready',usageRestriction:null }] },
+      { name:'a row without its restriction field',rows:[poolRow(),{ id:'bare',provider:'claude',kind:'oauth',enabled:true,status:'ready',heldUntil:null }] },
+    ])('leaves the route unverified for $name', async ({ rows }) => {
+      expect(await resultOf({ windows:() => [full('Weekly limit')],poolRows:rows })).toEqual({ ...claude,route:'unknown',state:'unknown',reasonCode:'route_unverified' });
+    });
+
+    it('reads a held account as Account Pooler reports it, beside the others', async () => {
+      const held = (heldUntil:number|null) => poolRow('pool-secondary',{ status:'held',heldUntil });
+      const base = { windows:() => [weekly(40,NOW+L/2)],secondWindows:[weekly(40,NOW+L/2)],...two };
+      // A normal hold does not hide the ready sibling.
+      expect(await resultOf({ ...base,poolRows:[poolRow(),held(NOW+5*M)] })).toMatchObject({ state:'ready',route:'pooled' });
+      expect(await resultOf({ ...base,poolRows:[held(NOW+5*M),poolRow()] })).toMatchObject({ state:'ready',route:'pooled' });
+      // With the ready sibling out of room, the exhaustion holds only until the hold ends.
+      expect(await resultOf({ ...base,windows:() => [full('Weekly limit')],poolRows:[poolRow(),held(NOW+5*M)] }))
+        .toMatchObject({ state:'exhausted',validUntil:NOW+5*M,retryAt:NOW+5*M });
+      // Held alone gives no room and no verdict.
+      expect(await resultOf({ ...base,poolRows:[poolRow(pool.resourceId,{ status:'held',heldUntil:NOW+5*M })] })).toMatchObject({ state:'unknown',reasonCode:'no_usable_accounts' });
+      // A held status with no hold to wait for (missing or expired) is no room and cannot certify exhaustion.
+      for (const until of [null,NOW-M]) {
+        expect(await resultOf({ ...base,poolRows:[poolRow(),held(until)] })).toMatchObject({ state:'ready' });
+        expect(await resultOf({ ...base,windows:() => [full('Weekly limit')],poolRows:[poolRow(),held(until)] })).toMatchObject({ state:'unknown',reasonCode:'incomplete_windows' });
+        expect(await resultOf({ ...base,poolRows:[poolRow(pool.resourceId,{ status:'held',heldUntil:until })] })).toMatchObject({ state:'unknown',reasonCode:'incomplete_windows' });
+      }
+    });
+
+    it('scores a pooled resource only for the identity its inventory names now, with no history of a former account', async () => {
+      const sonnetFull = { ...weekly(100,NOW+L/2,'Sonnet'),model:'sonnet' };
+      let listed = 'acct-example', read = 'acct-example';
+      const t=await open({ windows:() => [weekly(40,NOW+L/2)],poolListKey:() => listed,poolReadKey:() => read,poolRows:[poolRow()],
+        poolWindows:() => read === 'acct-example' ? [weekly(40,NOW+L/2),sonnetFull] : [weekly(40,NOW+L/2)] });
+      try {
+        expect((await t.room([claude])).results[0]).toMatchObject({ state:'exhausted' });
+        // The resource id is reused by another account while a collection still reads the former one: nothing is scored.
+        listed = 'acct-reauth';
+        vi.setSystemTime(NOW+2*M);
+        expect((await t.room([claude])).results[0]).toMatchObject({ state:'unknown',reasonCode:'account_unverified',route:'pooled' });
+        // Once the collection reads the new account, its own fresh reading counts and the former account's Sonnet history does not.
+        read = 'acct-reauth';
+        // Each pass lets a minute go by, so a collection that is due starts, until the new account's reading is in.
+        await vi.waitFor(async () => { vi.setSystemTime(Date.now()+61_000); expect((await t.room([claude])).results[0]).toMatchObject({ state:'ready',route:'pooled' }); });
+      } finally { await t.close(); }
+      // A current identity that cannot be read verifies nothing.
+      expect(await resultOf({ windows:() => [weekly(40,NOW+L/2)],poolListKey:() => null,poolRows:[poolRow()] })).toMatchObject({ state:'unknown',reasonCode:'account_unverified' });
+    });
+
+    it('asks for a newer reading by the boundary of a window a bulk collection left out after its reset, and never scores before it', async () => {
+      const sonnet = (resetsAt:number,used:number) => ({ ...weekly(used,resetsAt,'Sonnet'),model:'sonnet' });
+      const options = { windows:() => [weekly(40,NOW+L/2)],poolRows:[poolRow()],
+        poolWindows:(reads:number) => reads === 1 ? [weekly(40,NOW+L/2),sonnet(NOW+5*M,100)] : [weekly(40,NOW+L/2)] };
+      const t=await open({ ...options,poolFresh:{ observedAt:NOW+5.5*M,windows:[weekly(40,NOW+L/2),sonnet(NOW+5.5*M+L,10)] } });
+      try {
+        expect((await t.room([claude])).results[0]).toMatchObject({ state:'exhausted' });
+        vi.setSystemTime(NOW+6*M);
+        await t.get(); // the next collection, run after the reset, leaves the window out
+        await vi.waitFor(() => expect(t.reads()).toBeGreaterThan(1));
+        // The restored reading arrives through the targeted read the omitted window's old boundary asks for.
+        await vi.waitFor(async () => expect((await t.room([claude])).results[0]).toMatchObject({ state:'ready',observedAt:NOW+5.5*M }));
+      } finally { await t.close(); }
+      // Without a restored reading it stays unknown.
+      const none=await open(options);
+      try {
+        expect((await none.room([claude])).results[0]).toMatchObject({ state:'exhausted' });
+        vi.setSystemTime(NOW+6*M);
+        await none.get();
+        await vi.waitFor(() => expect(none.reads()).toBeGreaterThan(1));
+        expect((await none.room([claude])).results[0]).toMatchObject({ state:'unknown',reasonCode:'incomplete_windows' });
+      } finally { await none.close(); }
+    });
+
+    it('measures the exact direct resource with the history it kept before a restart', async () => {
+      const hydrogen = { ...weekly(100,NOW+L/2,'Hydrogen'),model:'hydrogen' };
+      const key = 'provider-claude-code\u0000res-example\u0000antigravity\u0000acct-example';
+      const seen = [[key,[['weekly:hydrogen',{ at:NOW-2*M,w:{ ...hydrogen,id:'h',label:'Weekly · Hydrogen' } }]]]];
+      // The report now omits the family window the resource reported before the restart.
+      const agyHydrogen = { providerId:'antigravity',modelId:'gemini-4-hydrogen',familyKey:'hydrogen' };
+      const settled = async (o:Opts) => {
+        const t=await open({ directProvider:'antigravity',windows:() => [weekly(40,NOW+L/2)],...o });
+        try {
+          let result = (await t.room([agyHydrogen])).results[0]!;
+          await vi.waitFor(async () => { result = (await t.room([agyHydrogen])).results[0]!; expect(result).not.toMatchObject({ reasonCode:'source_unavailable' }); });
+          return result;
+        } finally { await t.close(); }
+      };
+      expect(await settled({ seedLast:{ at:1,accounts:[],good:[],keys:[],seen } })).toMatchObject({ state:'unknown',reasonCode:'incomplete_windows',route:'direct' });
+      expect(await settled({})).toMatchObject({ state:'ready',route:'direct' });
+    });
+
+    it('claims a pooled route only for an explicit isolated pool and readable rows, even with nothing collected', async () => {
+      const noParent = { accepting:true,routing:{ claude:true,codex:true } };
+      expect(await resultOf({ windows:() => [weekly(10,NOW+L/2)],poolRows:[poolRow()],routing:noParent })).toEqual({ ...claude,route:'unknown',state:'unknown',reasonCode:'route_unverified' });
+      expect(await resultOf({ windows:() => [weekly(10,NOW+L/2)],poolRows:[poolRow()],routing:{ ...routable,parent:{ mode:'isolate' } } })).toMatchObject({ state:'ready',route:'pooled' });
+      // Nothing collected yet: readable rows give a pooled route with no source; unreadable ones none.
+      expect(await resultOf({ none:true,poolRows:[poolRow()] })).toEqual({ ...claude,route:'pooled',state:'unknown',reasonCode:'source_unavailable' });
+      expect(await resultOf({ none:true,poolRows:[poolRow('bad',{ kind:null })] })).toEqual({ ...claude,route:'unknown',state:'unknown',reasonCode:'route_unverified' });
+      expect(await resultOf({ none:true,poolRows:[poolRow(),poolRow('odd',{ status:'throttled' })] })).toEqual({ ...claude,route:'unknown',state:'unknown',reasonCode:'route_unverified' });
+    });
+
+    it('does not turn a restriction with no known end into a finite retryAt', async () => {
+      const both = { windows:() => [full('Weekly limit')],secondWindows:[full('Weekly limit')],...two };
+      const open_ = { reason:'usage_limit',resetAt:null };
+      expect(await resultOf({ ...both,poolRows:[poolRow(),poolRow('pool-secondary',{ status:'exhausted',usageRestriction:open_ })] })).toMatchObject({ state:'exhausted',retryAt:null,validUntil:NOW+27*M });
+      expect(await resultOf({ ...both,poolRows:[poolRow(),poolRow('pool-secondary',limited(null))] })).toMatchObject({ state:'exhausted',retryAt:NOW+L/2 });
+      expect(await resultOf({ ...both,secondWindows:[weekly(40,NOW+L/2)],poolRows:[poolRow(),poolRow('pool-secondary',{ heldUntil:NOW+5*M,usageRestriction:open_ })] }))
+        .toMatchObject({ state:'exhausted',validUntil:NOW+5*M,retryAt:null });
+      expect(await resultOf({ ...both,secondWindows:[weekly(40,NOW+L/2)],poolRows:[poolRow(),poolRow('pool-secondary',{ heldUntil:NOW+5*M })] }))
+        .toMatchObject({ state:'exhausted',validUntil:NOW+5*M,retryAt:NOW+5*M });
+    });
+
+    it('rejects a ready or exhausted result for an unconfirmed route in the output schema', () => {
+      const id = { providerId:'claude-code',modelId:'claude-sonnet-5-5' };
+      const ready = { ...id,state:'ready',score:1,observedAt:NOW,validUntil:NOW+M }, spent = { ...id,state:'exhausted',observedAt:NOW,validUntil:NOW+M,retryAt:null };
+      for (const route of ['direct','pooled'] as const) {
+        expect(roomV2ResultSchema.safeParse({ ...ready,route }).success).toBe(true);
+        expect(roomV2ResultSchema.safeParse({ ...spent,route }).success).toBe(true);
+      }
+      expect(roomV2ResultSchema.safeParse({ ...ready,route:'unknown' }).success).toBe(false);
+      expect(roomV2ResultSchema.safeParse({ ...spent,route:'unknown' }).success).toBe(false);
+      expect(roomV2ResultSchema.safeParse({ ...id,route:'unknown',state:'unknown',reasonCode:'route_unverified' }).success).toBe(true);
+      expect(roomV2ResultSchema.safeParse({ ...ready,route:'pooled',score:0 }).success).toBe(false);
+      expect(roomV2Schema.safeParse({ version:2,hostId,results:[{ ...ready,route:'pooled' }],extra:1 }).success).toBe(false);
+    });
+
+    it('does not carry a passed reset forward, and takes the new observation after it', async () => {
+      const over = { ...weekly(100,NOW+5*M,'5h'),kind:'five-hour' };
+      const t=await open({ windows:() => [over],poolRows:[poolRow()] });
+      try {
+        expect((await t.room([claude])).results[0]).toMatchObject({ state:'exhausted',validUntil:NOW+5*M,retryAt:NOW+5*M });
+        // Past the reset with no newer reading, the old 100% is neither still true nor free quota.
+        vi.setSystemTime(NOW+6*M);
+        expect((await t.room([claude])).results[0]).toMatchObject({ state:'unknown',reasonCode:'incomplete_windows' });
+      } finally { await t.close(); }
+      // A subscription whose reading is fresh keeps the pool ready while the other waits for its new reading.
+      const mixed=await open({ windows:() => [over],secondWindows:[weekly(40,NOW+L/2)],twoPoolAccounts:true,poolRows:[poolRow(),poolRow('pool-secondary')] });
+      try {
+        vi.setSystemTime(NOW+6*M);
+        expect((await mixed.room([claude])).results[0]).toMatchObject({ state:'ready',route:'pooled' });
+      } finally { await mixed.close(); }
+      // The observation made after the reset is used as it stands.
+      const after=await open({ observedAt:NOW+8*M,windows:() => [weekly(0,NOW+L)],poolRows:[poolRow()] });
+      try {
+        vi.setSystemTime(NOW+10*M);
+        expect((await after.room([claude])).results[0]).toMatchObject({ state:'ready',observedAt:NOW+8*M });
+      } finally { await after.close(); }
+    });
+
+    it('trusts neither coverage gaps nor a partial pool for a verdict, but a positive subscription is enough for ready', async () => {
+      expect(await resultOf({ windows:() => [weekly(60,NOW+L/2)],poolRows:[poolRow(),poolRow('unmatched')] })).toMatchObject({ state:'ready',route:'pooled' });
+      expect(await resultOf({ windows:() => [weekly(60,NOW+L/2)],secondObservedAt:NOW-31*M,twoPoolAccounts:true,poolRows:[poolRow(),poolRow('pool-secondary')] })).toMatchObject({ state:'ready' });
+      expect(await resultOf({ windows:() => [weekly(60,NOW+L/2)],poolRows:[poolRow('paid',{kind:'api-key'})] })).toMatchObject({ state:'unknown',reasonCode:'paid_keys_only',route:'pooled' });
+      expect(await resultOf({ poolRows:[poolRow('off',{enabled:false}),poolRow('held',{heldUntil:NOW+M}),poolRow('err',{status:'error'})] })).toMatchObject({ state:'unknown',reasonCode:'no_usable_accounts' });
+    });
+
+    it('scores a direct provider by its one exact observation and leaves Claude and Codex to the pool', async () => {
+      expect(await resultOf({ directProvider:'antigravity',windows:() => [weekly(75,NOW+L/2)] },agy)).toEqual({ ...agy,route:'direct',state:'ready',score:0.5,observedAt:NOW-M,validUntil:NOW+29*M });
+      expect(await resultOf({ directProvider:'antigravity',windows:() => [full('Weekly limit')] },agy)).toEqual({ ...agy,route:'direct',state:'exhausted',observedAt:NOW-M,validUntil:NOW+29*M,retryAt:NOW+L/2 });
+      expect(await resultOf({ directProvider:'antigravity',foreignDirect:true,windows:() => [weekly(75,NOW+L/2)] },agy)).toMatchObject({ state:'unknown',reasonCode:'account_unverified',route:'direct' });
+      expect(await resultOf({ directProvider:'antigravity',observedAt:NOW-31*M,windows:() => [weekly(75,NOW+L/2)] },agy)).toMatchObject({ state:'unknown',reasonCode:'incomplete_windows' });
+      expect(await resultOf({ none:true },agy)).toMatchObject({ state:'unknown',reasonCode:'source_unavailable' });
+    });
+
+    it.each([
+      { name:'a proxy route',options:{ routing:{...routable,parent:{mode:'proxy'}} } },
+      { name:'a pool that is not accepting',options:{ routing:{...routable,accepting:false} } },
+      { name:'a provider the pool does not route',options:{ routing:{...routable,routing:{claude:false,codex:true}} } },
+      { name:'an unreachable pool',options:{ routing:new Error('timeout') } },
+      { name:'a malformed account list',options:{ poolRows:[poolRow('bad',{kind:null})] } },
+      { name:'a duplicate pool account id',options:{ poolRows:[poolRow(),poolRow()] } },
+    ])('leaves the route unverified for $name', async ({ options }) => {
+      expect(await resultOf({ windows:() => [weekly(10,NOW+L/2)],poolRows:[poolRow()],...options })).toEqual({ ...claude,route:'unknown',state:'unknown',reasonCode:'route_unverified' });
+    });
+
+    it('does not verify the pool of another machine, and reads the pool once for all candidates', async () => {
+      const t=await open({ windows:() => [weekly(10,NOW+L/2)],poolRows:[poolRow()] });
+      try {
+        expect((await t.room([claude],'host_other')).results[0]).toMatchObject({ route:'unknown',reasonCode:'route_unverified' });
+        expect(t.methods).not.toContain('status.get');
+        const both = await t.room([claude,{ providerId:'codex',modelId:'gpt-6.2-sol',familyKey:'sol' },{ ...claude,modelId:'claude-sonnet-next',familyKey:undefined }]);
+        expect(both.results.map(r => r.state)).toEqual(['ready','unknown','ready']);
+        expect(both.results[1]).toMatchObject({ providerId:'codex',route:'pooled',reasonCode:'no_usable_accounts' });
+        expect(both.results[2]).not.toHaveProperty('familyKey');
+        expect(t.methods.filter(m => m === 'status.get')).toHaveLength(1);
+        expect(JSON.stringify(both)).not.toMatch(/accountId|acct-example|pool-acct/);
+      } finally { await t.close(); }
+    });
+
+    it('is strict about its input and public to other plugins, and leaves limits.get as it was', async () => {
+      const t=await open({ windows:() => [weekly(75,NOW+L/2)],poolRows:[poolRow()] });
+      try {
+        const call=(input:unknown) => t.harness.behavior.callRpc('limits.room.v2',input as never,asPlugin);
+        await expect(call({ hostId,candidates:[] })).rejects.toThrow();
+        await expect(call({ candidates:[claude] })).rejects.toThrow();
+        await expect(call({ hostId,candidates:[claude,claude] })).rejects.toThrow();
+        await expect(call({ hostId,candidates:[{ ...claude,route:'pooled' }] })).rejects.toThrow();
+        await expect(call({ hostId,candidates:[claude],extra:1 })).rejects.toThrow();
+        await expect(call({ hostId,candidates:Array.from({ length:33 },(_,i) => ({ ...claude,modelId:`m${i}` })) })).rejects.toThrow();
+        expect((await t.get({ hostId,roomFor:[pooled] })).roomScores?.[0]).toMatchObject({ state:'known',score:0.5 });
+        expect((await t.room([claude])).results[0]).toMatchObject({ state:'ready',score:0.5 });
+      } finally { await t.close(); }
+    });
   });
 
   describe('weighs a fresh burst against the previous window\'s pace (10% a day)', () => {
