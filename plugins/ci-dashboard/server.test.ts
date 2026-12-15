@@ -6,7 +6,8 @@ import { createFakePluginHost, experimental_scanPublicSdkOnly, makePluginAgentCo
 import plugin from "./server";
 import { compress } from "./cache-cleanup";
 import { ciReportSchema } from "./agent-ci";
-import { loadMetrics, type HistoricalRecords, type Metrics } from "./metrics";
+import { loadMetrics, type HistoricalRecords, type LoadOptions, type Metrics } from "./metrics";
+import { createSegmentStore, segmentMigrations, type SegmentStore } from "./ci-history-segments";
 import { resolveGithubToken } from "./auth";
 import { githubRepository, repositoriesSettingSchema } from "./repositories";
 import { resolveRange } from "./date-range";
@@ -39,9 +40,12 @@ beforeEach(() => {
     if (url.pathname === "/search/issues") return url.searchParams.get("q")?.includes("review:none")
       ? Response.json({ total_count: 1, incomplete_results: false, items: [{ number: 17, title: "Needs review", created_at: "2026-10-17T06:00:00Z" }] })
       : Response.json({ total_count: 42, incomplete_results: false });
-    return Response.json({ total_count: url.searchParams.get("status") === "success" ? 8 : ["cancelled", "skipped"].includes(url.searchParams.get("status")!) ? 0 : 10,
-      workflow_runs: Array.from({ length: 10 }, (_, index) => ({ id: index + 1, created_at: recent, conclusion: index < 8 ? "success" : "failure" })),
-    });
+    // The listing honours the created range and the observation time, like GitHub: every cell of the history grid is asked on its own.
+    const [since, until] = url.searchParams.get("created")?.split("..").map(Date.parse) ?? [-Infinity, Infinity];
+    const listed = Array.from({ length: 10 }, (_, index) => ({ id: index + 1, created_at: recent, conclusion: index < 8 ? "success" : "failure" }))
+      .filter((run) => Date.parse(run.created_at) >= since && Date.parse(run.created_at) <= until && Date.parse(run.created_at) <= Date.now());
+    const status = url.searchParams.get("status");
+    return Response.json({ total_count: status === "success" ? listed.filter((run) => run.conclusion === "success").length : ["cancelled", "skipped"].includes(status!) ? 0 : listed.length, workflow_runs: listed });
   });
   vi.stubGlobal("fetch", fetchMock);
   vi.mocked(resolveGithubToken).mockImplementation(async (token) => ({ token: token || "system-token", source: token ? "plugin" : "gh" }));
@@ -700,7 +704,10 @@ test("coalesces simultaneous refreshes of the same range", async () => {
       harness.behavior.callRpc("metrics", null), harness.behavior.callRpc("metrics", { days: 7 }),
     ]);
     expect(first).toEqual(second);
-    expect(fetchMock.mock.calls.filter(([url]) => url.includes("actions/runs"))).toHaveLength(1);
+    // One collection: every cell of the history grid is asked once (a second collection would repeat them).
+    const listed = fetchMock.mock.calls.filter(([url]) => url.includes("actions/runs")).map(([url]) => url);
+    expect(listed.length).toBeGreaterThan(0);
+    expect(new Set(listed).size).toBe(listed.length);
   } finally { await harness.lifecycle.dispose(); }
 });
 
@@ -757,7 +764,8 @@ test("repository history survives range-snapshot eviction and is shared by concu
     bb.storage.database().prepare("DELETE FROM repository_history WHERE repository = ?").run("acme/other");
     bb.storage.database().prepare("DELETE FROM dashboard_snapshots").run();
     fetchMock.mockClear();
-    expect(await harness.behavior.callRpc("snapshot", { days: 30 })).toBeNull();
+    // The repository whose history is gone shows as a placeholder; the other one is still read from its own history, without GitHub.
+    expect(await harness.behavior.callRpc("snapshot", { days: 30 })).toMatchObject({ repositories: [{ repository: "acme/widgets", ci: { value: 80 } }, { repository: "acme/other", ci: { value: null }, refresh: { state: "catching-up" } }] });
     expect(fetchMock).not.toHaveBeenCalled();
   } finally { await harness.lifecycle.dispose(); }
 });
@@ -876,7 +884,8 @@ test("derives narrower and custom ranges from persisted raw history without down
     fetchMock.mockClear();
     const narrower = await harness.behavior.callRpc("snapshot", { days: 30 });
     expect(narrower).toMatchObject({ repositories: [{
-      range: { label: "last 30 days", since: "2026-09-20T12:00:00.000Z", until: "2026-10-20T12:00:00.000Z" },
+      // A view derived from the stored history ends where that history's attested coverage ends: a minute behind the attempt that wrote it.
+      range: { label: "last 30 days", since: "2026-09-20T11:59:00.000Z", until: "2026-10-20T11:59:00.000Z" },
       deployments: { value: 1 / 30 }, commitActivity: { commits: 2, additions: 120, deletions: 15 },
       ci: { value: 80 }, ciOutcomes: { success: 8, failure: 2 },
     }] });
@@ -884,15 +893,16 @@ test("derives narrower and custom ranges from persisted raw history without down
     expect(narrower).toMatchObject({ repositories: [{ pending: ["pullRequestsCreated"], pullRequestsCreated: { value: null, error: null } }] });
     expect(await harness.behavior.callRpc("metrics", { days: 30 })).toMatchObject({ repositories: [{ pullRequestsCreated: { value: 9 }, pending: [] }] });
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(new URL(fetchMock.mock.calls[0][0]).searchParams.get("q")).toContain("created:2026-09-20T12:00:00.000Z..2026-10-20T12:00:00.000Z");
+    expect(new URL(fetchMock.mock.calls[0][0]).searchParams.get("q")).toContain("created:2026-09-20T11:59:00.000Z..2026-10-20T11:59:00.000Z");
     fetchMock.mockClear();
     expect(await harness.behavior.callRpc("snapshot", { days: 30 })).toMatchObject({ repositories: [{ pullRequestsCreated: { value: 9 } }] });
     expect(fetchMock).not.toHaveBeenCalled();
     const threeDays = await harness.behavior.callRpc("snapshot", { days: 3 });
     expect(threeDays).toMatchObject({ repositories: [{
-      range: { bucketMs: 43_200_000, since: "2026-10-17T12:00:00.000Z", until: "2026-10-20T12:00:00.000Z" },
-      deployments: { value: 1 / 3, series: [0, 0, 0, 0, 1, 0].map((value) => ({ value })) },
-      ci: { value: 80, series: [null, null, null, null, 80, null].map((value) => ({ value })) },
+      range: { bucketMs: 43_200_000, since: "2026-10-17T11:59:00.000Z", until: "2026-10-20T11:59:00.000Z" },
+      // The view ends a minute before the half-day boundary (the stored history's coverage), so the last bucket is a partial one.
+      deployments: { value: 1 / 3, series: [0, 0, 0, 0, 0, 1, 0].map((value) => ({ value })) },
+      ci: { value: 80, series: [null, null, null, null, null, 80, null].map((value) => ({ value })) },
     }] });
     const custom = await harness.behavior.callRpc("snapshot", { start: "2026-10-19", end: "2026-10-19" });
     expect(custom).toMatchObject({ repositories: [{ deployments: { value: expect.closeTo(1) }, commitActivity: { commits: 2 }, ci: { value: 80 } }] });
@@ -929,6 +939,8 @@ test("custom draft recognition settings replace defaults and invalidate old coun
   const original = fetchMock.getMockImplementation()!;
   fetchMock.mockImplementation(async (input, options) => {
     const url = new URL(input);
+    const [since = -Infinity, until = Infinity] = url.searchParams.get("created")?.split("..").map(Date.parse) ?? [];
+    if (url.pathname.endsWith("/actions/runs") && !(Date.parse(recent) >= since && Date.parse(recent) <= until)) return Response.json({ total_count: 0, workflow_runs: [] });
     if (url.pathname.endsWith("/actions/runs")) return Response.json({ total_count: 1, workflow_runs: [{
       id: 77, created_at: recent, conclusion: "failure", name: "Verification", event: "pull_request", workflow_id: 1, head_branch: "feature", run_attempt: 1,
     }] });
@@ -1145,63 +1157,90 @@ const historyHost = (from = "2026-10-01T00:00:00.000Z") => {
   });
   return { runs, from };
 };
-async function historyCycle(from: string, state: { records?: HistoricalRecords; checked: Map<string, number>; until?: string }) {
-  const until = new Date().toISOString();
+// A real segment store over the fake host database, standing in for the repository's stored progress; `publish` plays the server's publication.
+function segmentFixture() {
+  const { bb, harness } = createFakePluginHost();
+  const database = bb.storage.database();
+  bb.storage.migrate(database, segmentMigrations);
+  return { database, harness, store: createSegmentStore(database, "acme/widgets", "config") };
+}
+type CycleState = { records?: HistoricalRecords; store: SegmentStore; coverage?: { since: number; until: number } };
+async function historyCycle(from: string, state: CycleState, extra: Partial<LoadOptions> = {}) {
+  // The snapshot claims the history a settle lag behind the start of the attempt, as the service does.
+  const until = new Date(Date.now() - 60_000).toISOString();
   let records: HistoricalRecords | undefined;
   fetchMock.mockClear();
   await loadMetrics("acme/widgets", "token", new AbortController().signal, resolveRange(null), undefined, (value) => { records = value; }, {
     partitionCi: true, previous: state.records, historyRange: { since: from, until, label: "repository history", bucketMs: DAY },
-    reuse: { coverage: { since: from, until: state.until ?? until }, checked: state.checked },
+    segments: { store: state.store, coverage: state.coverage }, ...extra,
   });
   const urls = fetchMock.mock.calls.map(([url]) => new URL(url)).filter((url) => url.pathname.endsWith("/actions/runs"));
-  Object.assign(state, { records: records!, until });
+  Object.assign(state, { records: records!, coverage: { since: Date.parse(from), until: Date.parse(until) } });
+  state.store.published(Date.parse(from), Date.parse(until));
   return { records: records!, until, urls, keys: new Set(urls.map((url) => url.search)), ends: urls.map((url) => url.searchParams.get("created")!.split("..")[1]) };
 }
 
-test("only windows ending at now change cache keys between cycles, so closed history revalidates with 304s", async () => {
+test("a cycle asks only for the cells that changed: the open and the closing hour, whose bounds are the calendar's and never move with now", async () => {
   const { runs, from } = historyHost();
-  const state = { checked: new Map<string, number>() };
-  const first = await historyCycle(from, state);
-  expect(first.records.runs).toHaveLength(runs.length);
-  vi.setSystemTime(Date.now() + 300_000);
-  const second = await historyCycle(from, state);
-  expect(second.records.runs).toHaveLength(runs.length);
-  const fresh = second.urls.filter((url) => !first.keys.has(url.search));
-  // Weekly windows used to end at `now` for the open week, so every split point and page moved each cycle.
-  expect(fresh.every((url) => url.searchParams.get("created")!.endsWith(`..${second.until}`))).toBe(true);
-  expect(fresh.length).toBeLessThanOrEqual(5);
-  expect(first.ends).toContain("2026-10-20T05:59:59.999Z");
-  expect(first.ends).toContain("2026-10-20T11:59:59.999Z");
+  const fixture = segmentFixture();
+  try {
+    const state: CycleState = { store: fixture.store };
+    const first = await historyCycle(from, state);
+    expect(first.records.runs).toHaveLength(runs.filter((run) => Date.parse(run.created_at) <= Date.parse(first.until)).length);
+    vi.setSystemTime(Date.now() + 300_000);
+    const second = await historyCycle(from, state);
+    expect(second.records.runs.length).toBeGreaterThanOrEqual(first.records.runs.length);
+    // Every bound a cycle asks for is a bound of the grid (an hour, a day or a week boundary, or a split of one), so the next cycle asks the same.
+    const wholeSeconds = [...first.urls, ...second.urls].flatMap((url) => url.searchParams.get("created")!.split("..").map(Date.parse));
+    expect(wholeSeconds.every((time) => time % 1000 === 0 || time % 1000 === 999)).toBe(true);
+    const openHour = Date.parse("2026-10-20T12:00:00.000Z");
+    // Only the open and the closing hour were read again: nothing that ended before them.
+    expect(second.urls.length).toBeGreaterThan(0);
+    expect(second.urls.every((url) => Date.parse(url.searchParams.get("created")!.split("..")[0]!) >= openHour - 3_600_000)).toBe(true);
+    // The hour that starts after the cutoff is not read yet; the one that ended just before it is.
+    expect(first.ends).not.toContain("2026-10-20T12:59:59.999Z");
+    expect(first.ends).toContain("2026-10-20T11:59:59.999Z");
+    expect(second.urls.some((url) => url.searchParams.get("created")!.endsWith("..2026-10-20T12:59:59.999Z"))).toBe(true);
+  } finally { await fixture.harness.lifecycle.dispose(); }
 });
 
-test("windows older than 48 h are revalidated hourly and recent ones every cycle, without losing runs", async () => {
+test("closed windows stay fresh for an hour or more by age, are published as they are while usable, and are read again past their mandatory bound; recent ones are read every cycle, without losing runs", async () => {
   const { runs, from } = historyHost();
-  const state = { checked: new Map<string, number>() };
-  await historyCycle(from, state);
-  const old = (cycle: { ends: string[]; until: string }) => cycle.ends.filter((end) => Date.parse(end) < Date.parse(cycle.until) - 2 * DAY);
-  vi.setSystemTime(Date.now() + 300_000);
-  const second = await historyCycle(from, state);
-  expect(old(second)).toHaveLength(0);
-  expect(second.ends.length).toBeGreaterThan(0);
-  expect(second.records.runs).toHaveLength(runs.length);
-  const oldChecks = new Map([...state.checked].filter(([key]) => Number(key.split("-")[1]) < Date.now() - 8 * DAY));
-  vi.setSystemTime(Date.now() + 3_600_000);
-  const third = await historyCycle(from, state);
-  expect(old(third).length).toBeGreaterThan(0);
-  expect(oldChecks.size).toBeGreaterThan(0);
-  for (const [key, checked] of oldChecks) expect(state.checked.get(key)).toBe(checked);
-  expect(third.records.runs).toHaveLength(runs.length);
+  const fixture = segmentFixture();
+  try {
+    const state: CycleState = { store: fixture.store };
+    await historyCycle(from, state);
+    const old = (cycle: { urls: URL[]; until: string }) => cycle.urls.filter((url) => Date.parse(url.searchParams.get("created")!.split("..")[1]!) < Date.parse(cycle.until) - 2 * DAY);
+    vi.setSystemTime(Date.now() + 300_000);
+    const second = await historyCycle(from, state);
+    expect(old(second)).toHaveLength(0);
+    expect(second.ends.length).toBeGreaterThan(0);
+    const count = (until: string) => runs.filter((run) => Date.parse(run.created_at) <= Date.parse(until)).length;
+    expect(second.records.runs).toHaveLength(count(second.until));
+    // Past their recheck bound closed windows are stale-ok: published as they are (and reported), read again only by the optional revalidation; past the mandatory bound they must be read.
+    vi.setSystemTime(Date.now() + 3_600_000);
+    const third = await historyCycle(from, state);
+    expect(old(third)).toHaveLength(0);
+    expect(third.records.runs).toHaveLength(count(third.until));
+    vi.setSystemTime(Date.now() + 40 * 3_600_000);
+    const fourth = await historyCycle(from, state);
+    expect(old(fourth).length).toBeGreaterThan(0);
+    expect(fourth.records.runs).toHaveLength(count(fourth.until));
+  } finally { await fixture.harness.lifecycle.dispose(); }
 });
 
-test("once history is known to be large, the total_count probe is skipped", async () => {
+test("the history is never read as one unit: no request spans it, every request is a cell of the grid or a split of one", async () => {
   const { from } = historyHost();
-  const state = { checked: new Map<string, number>() };
-  const range = (cycle: Awaited<ReturnType<typeof historyCycle>>) => cycle.urls.filter((url) => url.searchParams.get("created") === `${from}..${cycle.until}`);
-  const cold = await historyCycle(from, state);
-  expect(range(cold).map((url) => url.searchParams.get("per_page"))).toContain("100");
-  vi.setSystemTime(Date.now() + 300_000);
-  const warm = await historyCycle(from, state);
-  expect(range(warm)).toEqual([]);
+  const fixture = segmentFixture();
+  try {
+    const state: CycleState = { store: fixture.store };
+    const cold = await historyCycle(from, state);
+    expect(cold.urls.length).toBeGreaterThan(0);
+    for (const url of cold.urls) { const [since, until] = url.searchParams.get("created")!.split("..").map(Date.parse) as [number, number]; expect(until - since).toBeLessThanOrEqual(7 * DAY); }
+    vi.setSystemTime(Date.now() + 300_000);
+    const warm = await historyCycle(from, state);
+    expect(warm.urls.filter((url) => url.searchParams.get("created") === `${from}..${warm.until}`)).toEqual([]);
+  } finally { await fixture.harness.lifecycle.dispose(); }
 });
 
 test("history rows are stored compressed, legacy JSON text stays readable, and repeated cycles write far fewer bytes", async () => {
@@ -1209,6 +1248,8 @@ test("history rows are stored compressed, legacy JSON text stays readable, and r
   fetchMock.mockImplementation(async (input: string, options?: RequestInit) => {
     if (!new URL(input).pathname.endsWith("/actions/runs")) return normal(input, options);
     const page = Number(new URL(input).searchParams.get("page"));
+    const [since, until] = new URL(input).searchParams.get("created")!.split("..").map(Date.parse);
+    if (Date.parse(recent) < since! || Date.parse(recent) > until!) return Response.json({ total_count: 0, workflow_runs: [] });
     return Response.json({ total_count: 800, workflow_runs: Array.from({ length: 100 }, (_, index) => {
       const id = (page - 1) * 100 + index + 1;
       return { id, created_at: recent, conclusion: id % 9 ? "success" : "failure", workflow_id: 42, name: "CI", head_branch: "main", event: "push", run_started_at: recent, updated_at: recent, run_attempt: 1, head_sha: `sha${id}`, pull_requests: [] };
@@ -1808,9 +1849,12 @@ test("hourly retention deletes jobs and kv state of repositories that are no lon
 test("metrics progress reports CI listing progress while ci is pending and drops it once ci settles", async () => {
   const { runs, from } = historyHost();
   const events: Metrics[] = [];
+  const fixture = segmentFixture();
   const final = await loadMetrics("acme/widgets", "token", new AbortController().signal, resolveRange(null), undefined, undefined, {
-    partitionCi: true, historyRange: { since: from, until: new Date().toISOString(), label: "repository history", bucketMs: DAY }, onProgress: (metrics) => events.push(structuredClone(metrics)),
+    partitionCi: true, historyRange: { since: from, until: new Date(Date.now() - 60_000).toISOString(), label: "repository history", bucketMs: DAY }, onProgress: (metrics) => events.push(structuredClone(metrics)),
+    segments: { store: fixture.store },
   });
+  await fixture.harness.lifecycle.dispose();
   const loading = events.filter((metrics) => metrics.loading);
   expect(loading.length).toBeGreaterThan(2);
   expect(loading.every((metrics) => metrics.pending?.includes("ci"))).toBe(true);
@@ -2340,8 +2384,10 @@ test("a custom range outside the stored coverage does not replace the stored rep
   fetchMock.mockImplementation(async (input: string, options?: RequestInit) => {
     const url = new URL(input), created = url.searchParams.get("created");
     if (url.pathname.endsWith("/actions/runs") && created) {
-      const at = new Date(Date.parse(created.split("..")[0]!) + 3_600_000).toISOString();
-      return Response.json({ total_count: 10, workflow_runs: Array.from({ length: 10 }, (_, index) => ({ id: index + 1, created_at: at, conclusion: index < 8 ? "success" : "failure" })) });
+      const from = Date.parse(created.split("..")[0]!), to = Date.parse(created.split("..")[1]!);
+      // Ten runs a cell, inside it and with ids of their own, whatever the cell is (the history is read in the cells of its grid).
+      const at = new Date(Math.min(from + 3_600_000, Math.floor((from + to) / 2))).toISOString();
+      return Response.json({ total_count: 10, workflow_runs: Array.from({ length: 10 }, (_, index) => ({ id: Math.floor(from / 1000) * 10 + index, created_at: at, conclusion: index < 8 ? "success" : "failure" })) });
     }
     if (url.pathname === "/graphql" && typeof options?.body === "string" && JSON.parse(options.body).variables?.since) {
       const committedDate = new Date(Date.parse(JSON.parse(options.body).variables.since) + 3_600_000).toISOString();
@@ -2533,5 +2579,81 @@ test("the summary reports the shared reserve and an explicit refresh still sends
     expect(await read(true)).toMatchObject({ repositories: [{ passRate: { value: 80 } }], githubUsage: { lowestCoreRemaining: 1000 } });
     expect(fetchMock.mock.calls.length).toBeGreaterThan(before);
     expect(await harness.behavior.callRpc("githubUsage", null)).toMatchObject({ requestsLastHour: fetchMock.mock.calls.length });
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+// --- observer catch-up guard: the recovered history carries a marker; events of the runs before it are not announced one by one ---
+const MARKER = Date.parse("2026-10-20T12:30:00Z");
+async function setCatchUp(bb: ReturnType<typeof observerHost>["bb"], marker: number, from = Date.parse("2026-10-11T12:00:00Z")) {
+  const database = bb.storage.database();
+  const row = database.prepare("SELECT data FROM repository_history").get() as { data: string | Uint8Array };
+  database.prepare("UPDATE repository_history SET data = ?").run(compress(JSON.stringify({ ...unpack(row.data), catchUpBefore: marker, catchUpFrom: from })));
+}
+const resumeLine = (day: string, days = 9) => `CI history resumed after ${days} days; events for runs before ${day} are not sent individually`;
+const observedState = async (bb: ReturnType<typeof observerHost>["bb"]) => await bb.storage.kv.get("observer:acme/widgets") as { sent: Record<string, number>; resumed?: number };
+
+test("observer catch-up: runs before the marker send no red, loss or queue lines and write no sent keys; one resume line per marker across passes and a restart", async () => {
+  const scenario = ciScenario();
+  let { bb, harness, send } = observerHost();
+  try {
+    await plugin(bb);
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    await setCatchUp(bb, MARKER);
+    await signalsPass(harness, 0);
+    scenario.running = [];
+    scenario.lookups.length = 0;
+    await signalsPass(harness);
+    // The three runs finished at 12:00:40, before the marker: the removals, the runner loss and the red run are history, not news.
+    expect(sentTo(send)).toEqual([expect.stringMatching(/^Subscribed to CI events/), resumeLine("2026-10-20")]);
+    const state = await observedState(bb);
+    expect(state.sent).toEqual({});
+    expect(state.resumed).toBe(MARKER);
+    // Not even looked up in the merge queue: an unconfirmed removal never becomes a "confirmed" key.
+    expect(scenario.lookups).toEqual([]);
+    // Pure comparison: it repeats harmlessly on every loop, and the line is not sent again, not after a restart either.
+    await signalsPass(harness);
+    await signalsPass(harness, 301_000);
+    ({ bb, harness } = await harness.lifecycle.reload(plugin));
+    await signalsPass(harness, 301_000);
+    expect(sentTo(send)).toHaveLength(2);
+    expect((await observedState(bb)).sent).toEqual({});
+    // A second long gap sets a new marker: one more line, and the guard now covers the later runs too.
+    await setCatchUp(bb, MARKER + 900_000, Date.parse("2026-10-18T12:00:00Z"));
+    await signalsPass(harness, 301_000);
+    expect(sentTo(send)).toEqual([expect.stringMatching(/^Subscribed/), resumeLine("2026-10-20"), resumeLine("2026-10-20", 2)]);
+    for (const line of sentTo(send)) expect(line).not.toMatch(/\d+ (events|runs) /);
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("observer catch-up: events at or after the marker flow as they do without one, and a thread that subscribed after the marker gets no resume line", async () => {
+  const scenario = ciScenario();
+  const { bb, harness, send } = observerHost();
+  try {
+    await plugin(bb);
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    // The marker lies before the runs' completion (12:00:40): they are new.
+    await setCatchUp(bb, Date.parse("2026-10-20T12:00:30Z"));
+    await signalsPass(harness, 0);
+    scenario.running = [];
+    await signalsPass(harness);
+    expect(sentTo(send).slice(2).sort()).toEqual([
+      `PR #7 removed from merge queue · Unit tests: real · inspect \`queue:901:1\` · [run 901](${RUNS}/901)`,
+      `PR #8 removed from merge queue · Integration: runner_loss (1 on this head) · inspect \`queue:902:1\` · [run 902](${RUNS}/902)`,
+    ].sort());
+    expect(sentTo(send)[1]).toBe(resumeLine("2026-10-20"));
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("observer catch-up: a pool stall is live data and still reaches the observer while the marker is ahead of it", async () => {
+  live([queuedJob]);
+  const { bb, harness, send } = claimsHost();
+  try {
+    await plugin(bb);
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    await setCatchUp(bb as never, Date.now() + 3_600_000);
+    await stalledPass(harness);
+    const lines = observerLines(send);
+    expect(lines[0]).toMatch(/^Subscribed/);
+    expect(lines.some((line) => /^Pool self-hosted stalled/.test(line))).toBe(true);
   } finally { await harness.lifecycle.dispose(); }
 });

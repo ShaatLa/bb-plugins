@@ -1788,3 +1788,25 @@ test("the running interval's label reads \"so far\" under its date, survives thi
     expect(labels.map((label) => label.textContent)).toEqual(["00:00", "04:00", "08:00so far", "12:00", "16:00", "20:00"]);
   } finally { day.lifecycle.unmount(); }
 });
+
+test("the snapshot age is followed by one line that says why the numbers may be old: a wait for the GitHub budget, the catch-up progress or what is carried", async () => {
+  const until = "2026-10-20T14:20:00.000Z";
+  const show = async (refresh?: object) => {
+    const slot = renderSlot(app.navPanels[0], { subPath: "" }, { rpc: { snapshot: () => null, metrics: () => ({ ...data, repositories: [{ ...repo, ...(refresh ? { refresh } : {}) }] }) }, settings: {} });
+    await act(async () => {});
+    return slot;
+  };
+  const line = (slot: Awaited<ReturnType<typeof show>>) => slot.container.querySelector("p[role=status]")?.textContent ?? null;
+  let slot = await show();
+  try { expect(line(slot)).toBeNull(); } finally { slot.lifecycle.unmount(); }
+  slot = await show({ state: "ok", reason: null, until: null, windows: null });
+  try { expect(line(slot)).toBeNull(); } finally { slot.lifecycle.unmount(); }
+  slot = await show({ state: "waiting", reason: "live-headroom", until, windows: { stored: 41, total: 90 } });
+  try { expect(line(slot)).toMatch(/^Waiting for GitHub budget until \d{2}:\d{2}( [AP]M)? · 41 of 90 windows$/); expect(slot.getByText(/^Last checked /)).toBeTruthy(); } finally { slot.lifecycle.unmount(); }
+  slot = await show({ state: "catching-up", reason: null, until: null, windows: { stored: 41, total: 90 } });
+  try { expect(line(slot)).toBe("Catching up: 41 of 90 windows"); } finally { slot.lifecycle.unmount(); }
+  slot = await show({ state: "waiting", reason: "github", until: null, windows: null });
+  try { expect(line(slot)).toBe("Waiting for the GitHub rate limit"); } finally { slot.lifecycle.unmount(); }
+  slot = await show({ state: "degraded", reason: "deployments carried from 2026-10-11", until: null, windows: { stored: 7, total: 7 } });
+  try { expect(line(slot)).toBe("Degraded: deployments carried from 2026-10-11"); } finally { slot.lifecycle.unmount(); }
+});

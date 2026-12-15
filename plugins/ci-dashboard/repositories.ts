@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { repositorySchema } from "./metrics";
+import { repositorySchema } from "./metrics-contract";
 
 export function splitRepositories(value: string): string[] {
   return value.split(/[\s,]+/).filter(Boolean);

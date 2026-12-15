@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { repositorySchema } from "./metrics";
+import { repositorySchema } from "./metrics-contract";
 
 // RPC contract shared by server.ts (producer) and the app Signals panel (consumer).
 const timestamp = z.iso.datetime({ offset: true });

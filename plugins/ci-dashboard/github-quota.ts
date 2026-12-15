@@ -61,7 +61,7 @@ export function createGitHubQuota(db: ReturnType<BbPluginApi["storage"]["databas
     return pauses.reduce<Pause | null>((latest, item) => !latest || item.until > latest.until ? item : latest, null);
   }
 
-  async function request(path: string, token: string | undefined, traffic: Traffic, signal: AbortSignal, fetchResponse: () => Promise<Response>) {
+  async function request(path: string, token: string | undefined, traffic: Traffic, signal: AbortSignal, fetchResponse: () => Promise<Response>, check?: () => void) {
     const key = credentialKey(token), resource = resourceFor(path);
     const quotaKey = `${key}:${resource}`;
     for (;;) {
@@ -86,6 +86,7 @@ export function createGitHubQuota(db: ReturnType<BbPluginApi["storage"]["databas
         continue;
       }
 
+      check?.();
       prune.run(at - hour, at - hour);
       const id = send.run(at, key, traffic).lastInsertRowid;
       if (resource === "core") inflight.set(key, (inflight.get(key) ?? 0) + 1);
@@ -133,7 +134,33 @@ export function createGitHubQuota(db: ReturnType<BbPluginApi["storage"]["databas
       reserveUntil: reserve === null ? null : new Date(reserve).toISOString(),
     };
   }
-  return { request, usage };
+  /**
+   * When `n` sends in a row (a unit of work) can be admitted for this class of traffic, read from the actual send times of the rolling hour.
+   * Returns `at` when they fit now and Infinity when the unit is larger than the class could ever hold.
+   */
+  function slotsFreeAt(n: number, traffic: Exclude<Traffic, "foreground"> = "background", token?: string): number {
+    const at = now();
+    const key = token !== undefined ? credentialKey(token) : (latest.get() as { credential: string } | undefined)?.credential ?? credentialKey(token);
+    const rows = recent.all(at - hour) as { sent: number; credential: string; traffic: Traffic }[];
+    const cap = share(Math.min(...Array.from(new Set([key, ...rows.map((row) => row.credential)]), limitFor)));
+    // R rows must shrink to capacity - n so that the n-th send still sees fewer than the capacity; row i leaves the window at sent + hour.
+    const room = (list: { sent: number }[], capacity: number) => {
+      if (capacity - n < 0) return Infinity;
+      const excess = list.length - (capacity - n);
+      return excess <= 0 ? at : list[excess - 1]!.sent + hour;
+    };
+    const waits = [at, reserveUntil(key, at) ?? at, Math.max(throttles.get(key) ?? 0, throttles.get(`${key}:core`) ?? 0), room(rows, cap)];
+    if (traffic === "background") waits.push(room(rows.filter((row) => row.traffic === "background"), Math.floor(cap * 0.6)));
+    return Math.max(...waits);
+  }
+  /** The largest unit (in sends) background traffic can ever admit, so a unit above it can never be scheduled. */
+  function backgroundCapacity(token?: string): number {
+    const at = now();
+    const key = token !== undefined ? credentialKey(token) : (latest.get() as { credential: string } | undefined)?.credential ?? credentialKey(token);
+    const rows = recent.all(at - hour) as { credential: string }[];
+    return Math.floor(share(Math.min(...Array.from(new Set([key, ...rows.map((row) => row.credential)]), limitFor))) * 0.6);
+  }
+  return { request, usage, slotsFreeAt, backgroundCapacity };
 }
 
 export type GitHubQuota = ReturnType<typeof createGitHubQuota>;

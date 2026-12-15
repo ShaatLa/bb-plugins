@@ -15,7 +15,7 @@ import { CiTiming, when } from "./ci-cards";
 import { useCiFilter } from "./ci-filter";
 import { RepositoryActivity, RepositoryDetails, CiOutcomes } from "./repository-details";
 import { Tabs, TabsList, TabsTrigger } from "./components/ui/tabs";
-import { metricsProgressSchema } from "./metrics";
+import { metricsProgressSchema } from "./metrics-contract";
 import { useSignalsBadge } from "./signals-panel";
 
 type DashboardSnapshot = { configuration: string; selection: string; result: DashboardData };
@@ -120,6 +120,7 @@ export function Dashboard() {
       if (retained.length) merged.trends = { ...Object.fromEntries(retained), ...metrics.trends };
       // Retained values still describe the previous collection until this refresh completes.
       if (metrics.pending?.length) merged.updatedAt = cached.updatedAt;
+      if (cached.refresh) merged.refresh = cached.refresh;
       repositories[index] = merged;
     }
     else repositories.push(metrics);
@@ -274,6 +275,16 @@ export function Dashboard() {
 }
 
 type Repo = DashboardData["repositories"][number];
+const waitReasons: Record<string, string> = { "live-headroom": "GitHub budget", "hourly-cap": "GitHub budget", reserve: "GitHub budget", "budget-too-small": "a larger GitHub budget", github: "the GitHub rate limit" };
+/** One line saying why the numbers may be old: the wait for the GitHub budget, the catch-up progress, or what the snapshot carries. */
+function refreshLine(refresh: Repo["refresh"]): string | null {
+  if (!refresh || refresh.state === "ok") return null;
+  const windows = refresh.windows && refresh.windows.total > 0 ? `${refresh.windows.stored} of ${refresh.windows.total} windows` : null;
+  const until = refresh.until ? ` until ${new Date(refresh.until).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}` : "";
+  if (refresh.state === "catching-up") return `Catching up${windows ? `: ${windows}` : ""}${refresh.reason ? ` · waiting for ${waitReasons[refresh.reason] ?? refresh.reason}${until}` : ""}`;
+  if (refresh.state === "waiting") return `Waiting for ${waitReasons[refresh.reason ?? ""] ?? refresh.reason ?? "GitHub"}${until}${windows ? ` · ${windows}` : ""}`;
+  return `Degraded: ${refresh.reason ?? "some data is older than usual"}`;
+}
 function RepositorySection({ repo, onSelect }: { repo: Repo; onSelect: (since: string, until: string) => void }) {
   // One Workflow/Event choice for the whole repository: both charts and the CI run timings read it.
   const filter = useCiFilter(repo.repository, repo.trends?.workflows ?? []);
@@ -318,6 +329,7 @@ function RepositorySection({ repo, onSelect }: { repo: Repo; onSelect: (since: s
     <HistoryCharts repo={repo} filter={filter} onSelect={onSelect} />
     <RepositoryDetails repo={repo} />
     <p className="text-xs text-muted-foreground" title={new Date(repo.updatedAt).toLocaleString()}>Last checked {when(repo.updatedAt, Date.now())}</p>
+    {refreshLine(repo.refresh) ? <p role="status" className="text-xs text-muted-foreground">{refreshLine(repo.refresh)}</p> : null}
   </section>;
 }
 

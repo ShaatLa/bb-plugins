@@ -111,3 +111,40 @@ test("counts retries and download entry points but excludes signed storage hops"
     expect(quota.usage().requestsLastHour).toBe(4);
   } finally { vi.unstubAllGlobals(); vi.useRealTimers(); await f.harness.lifecycle.dispose(); }
 });
+
+test("slotsFreeAt reads the actual send times: n slots in a row free when enough of the oldest sends have left the hour, whatever their spacing", async () => {
+  const f = fixture();
+  try {
+    // limit 100: a shared ceiling of 20 sends an hour, 12 of them for background work.
+    const quota = f.quota(), signal = new AbortController().signal;
+    const send = (traffic: GitHubTraffic) => quota.request("/repos/acme/widgets", "token", traffic, signal, async () => f.headers(90, 100, start + hour));
+    await send("background");
+    expect(quota.backgroundCapacity("token")).toBe(12);
+    // Uneven release: one send at +0, five at +10 min, six at +40 min.
+    const first = start;
+    f.advance(10 * 60_000); for (let index = 0; index < 5; index++) await send("background");
+    f.advance(30 * 60_000); for (let index = 0; index < 6; index++) await send("background");
+    expect(quota.usage().backgroundPause).toMatchObject({ reason: "live-headroom" });
+    // Twelve rows: one slot frees when the first leaves, four when the first and four of the second batch have, and so on.
+    expect(quota.slotsFreeAt(1, "background", "token")).toBe(first + hour);
+    expect(quota.slotsFreeAt(2, "background", "token")).toBe(first + 10 * 60_000 + hour);
+    expect(quota.slotsFreeAt(4, "background", "token")).toBe(first + 10 * 60_000 + hour);
+    expect(quota.slotsFreeAt(7, "background", "token")).toBe(first + 40 * 60_000 + hour);
+    expect(quota.slotsFreeAt(13, "background", "token")).toBe(Infinity);
+    // A unit that fits right now is free now; live traffic is limited by the whole ceiling only.
+    f.advance(hour);
+    expect(quota.slotsFreeAt(4, "background", "token")).toBe(start + 40 * 60_000 + hour);
+    expect(quota.slotsFreeAt(2, "live", "token")).toBe(start + 40 * 60_000 + hour);
+    f.advance(hour);
+    expect(quota.slotsFreeAt(4, "background", "token")).toBe(start + 2 * hour + 40 * 60_000);
+  } finally { await f.harness.lifecycle.dispose(); }
+});
+
+test("slotsFreeAt waits for a GitHub throttle and for the reserve as well", async () => {
+  const f = fixture();
+  try {
+    const quota = f.quota(), signal = new AbortController().signal;
+    await expect(quota.request("/repos/acme/widgets", "token", "background", signal, async () => new Response(null, { status: 429, headers: { "retry-after": "600", "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "4000", "x-ratelimit-reset": String((start + hour) / 1000) } }))).resolves.toBeInstanceOf(Response);
+    expect(quota.slotsFreeAt(4, "background", "token")).toBe(start + 600_000);
+  } finally { await f.harness.lifecycle.dispose(); }
+});

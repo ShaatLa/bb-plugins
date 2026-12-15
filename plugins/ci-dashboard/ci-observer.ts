@@ -37,7 +37,9 @@ export type ObserverGlobal = { threads: Record<string, number>; types: Partial<R
 const renderedSchema = z.object({ key: z.string(), type: z.enum(OBSERVER_TYPES), at: z.number(), text: z.string(), to: z.array(z.string()).optional() });
 export type Rendered = z.infer<typeof renderedSchema>;
 /** Per repository: keys already announced (with the time), events waiting for the next digest, deployments already seen in a final state. */
-export const repoStateSchema = z.object({ sent: z.record(z.string(), z.number()), pending: z.array(renderedSchema), pendingSince: z.number().nullable(), deploys: z.record(z.string(), z.number()) });
+export const repoStateSchema = z.object({ sent: z.record(z.string(), z.number()), pending: z.array(renderedSchema), pendingSince: z.number().nullable(), deploys: z.record(z.string(), z.number()),
+  /** The catch-up marker of the history whose resume line was already announced. */
+  resumed: z.number().optional() });
 export type ObserverRepoState = z.infer<typeof repoStateSchema>;
 export const emptyGlobal = (): ObserverGlobal => ({ threads: {}, types: {} });
 export const emptyRepoState = (): ObserverRepoState => ({ sent: {}, pending: [], pendingSince: null, deploys: {} });

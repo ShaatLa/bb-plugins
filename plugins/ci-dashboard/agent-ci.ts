@@ -39,8 +39,10 @@ const failureRows = (row: SignalsRow) => row.failures.map((f) => ({ ref: jobRef(
 const rerunRows = (row: SignalsRow) => row.reruns.map((r) => ({ ref: runRef(r.runId), ...(r.event === "merge_group" ? { queue: queueRef(r.runId, r.attempts) } : {}), workflow: clip(r.workflowName, 80), event: r.event,
   ...(r.queuePullRequest === null ? {} : { queuePullRequest: r.queuePullRequest }), attempts: r.attempts, outcomes: r.outcomes, final: r.finalConclusion, repeatedRunnerMs: r.repeatedRunnerMs }));
 const massCancelRows = (row: SignalsRow) => row.massCancels.map((m) => ({ ref: `mass_cancel:${m.since}`, since: m.since, until: m.until, jobs: m.jobs, runners: m.runners.length, runs: [...m.runIds].sort((a, b) => b - a).slice(0, 3).map((id) => runRef(id)) }));
-const summaryRow = metricsSchema.pick({ repository: true, updatedAt: true, range: true, ciOutcomes: true, ciInsights: true }).extend({
+const summaryRow = metricsSchema.pick({ repository: true, updatedAt: true, range: true, ciOutcomes: true, ciInsights: true, quality: true, refresh: true }).extend({
   projectName: z.string().nullable(), ageSeconds: z.number().nonnegative(), stale: z.boolean(), pending: z.array(z.string()),
+  /** Why `stale` is set when the age alone does not explain it: data past its fresh bound, a carried source, or a wait for the GitHub budget. */
+  staleReason: z.string().optional(),
   passRate: metricsSchema.shape.ci.omit({ series: true, seriesError: true }).extend({ historyError: z.string().nullable() }),
   signals: z.object({ open: z.array(openSignalSchema), pools: z.array(poolStateSchema), backfill: repositorySignalsSchema.shape.backfill,
     /** Open problems with their handled state: dismissed, investigating in a BB thread, or fix_pending (a fix PR/card ref). */
@@ -93,11 +95,14 @@ export function ciReport(data: DashboardData, query: CiQuery, refreshSeconds: nu
     source: fromCache ? "cache" : "collection", discoveryError: data.discoveryError, githubUsage,
     repositories: repositories.map((row) => {
       const age = (Date.now() - Date.parse(row.updatedAt)) / 1000;
+      const snapshotAge = age < 3600 ? `${Math.max(0, Math.round(age / 60))} min` : `${Math.round(age / 3600)} h`;
+      const staleReason = row.refresh && row.refresh.state !== "ok" ? `${[row.refresh.state === "catching-up" ? "catching up" : row.refresh.state, row.refresh.reason, row.refresh.until ? `retry at ${row.refresh.until}` : null].filter(Boolean).join(": ")}; snapshot ${snapshotAge} old` : undefined;
       return { repository: row.repository, projectName: row.projectName, updatedAt: row.updatedAt, range: row.range,
-        ageSeconds: Math.max(0, Math.floor(age)), stale: age < 0 || age >= refreshSeconds,
+        ageSeconds: Math.max(0, Math.floor(age)), stale: age < 0 || age >= refreshSeconds || row.quality?.state === "degraded" || row.refresh?.state === "waiting" || row.refresh?.state === "catching-up",
+        ...(row.quality?.state === "degraded" ? { quality: row.quality } : {}), ...(row.refresh && row.refresh.state !== "ok" ? { refresh: row.refresh } : {}), ...(staleReason ? { staleReason } : row.quality?.state === "degraded" ? { staleReason: `degraded: ${[...row.quality.staleSources.map((item) => `${item.source} as of ${item.asOf.slice(0, 10)}`), ...(row.quality.staleWindows ? [`${row.quality.staleWindows} history windows past their fresh bound`] : [])].join(", ") || "data past its fresh bound"}` } : {}),
         pending: row.pending?.filter((key) => key === "ci" || key === "commitActivity") ?? [],
         passRate: { value: row.ci.value, detail: row.ci.detail, error: row.ci.error, historyError: row.ci.seriesError },
-        ciOutcomes: row.ciOutcomes, ciInsights: row.ciInsights,
+        ciOutcomes: row.ciOutcomes, ...(row.ciInsights ? { ciInsights: row.ciInsights } : {}),
         signals: (() => {
           const found = signals.repositories.find((item) => item.repository.toLowerCase() === row.repository.toLowerCase());
           return { open: (found?.signals ?? []).filter((signal) => signal.open).slice(0, 50).map(({ id, kind, severity, title, since, actor }) => ({ id, kind, severity, title, since, actor })),

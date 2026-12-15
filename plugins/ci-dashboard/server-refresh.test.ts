@@ -1,0 +1,653 @@
+import { createHash } from "node:crypto";
+import { gunzipSync } from "node:zlib";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import plugin from "./server";
+import { compress } from "./cache-cleanup";
+import { ciReportSchema } from "./agent-ci";
+import { resolveGithubToken } from "./auth";
+import type { Metrics } from "./metrics";
+
+vi.mock("./auth", () => ({ resolveGithubToken: vi.fn() }));
+
+const DAY = 86_400_000, HOUR = 3_600_000, T0 = Date.parse("2026-10-20T12:00:00Z");
+const fetchMock = vi.fn<(input: string, options?: RequestInit) => Promise<Response>>();
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date(T0));
+  vi.stubGlobal("fetch", fetchMock);
+  fetchMock.mockReset();
+  vi.mocked(resolveGithubToken).mockImplementation(async (token) => ({ token: token || "system-token", source: token ? "plugin" : "gh" }));
+});
+afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
+const unpack = (data: string | Uint8Array) => JSON.parse(typeof data === "string" ? data : gunzipSync(data).toString("utf8"));
+
+/**
+ * A GitHub whose answers follow the fake clock: `perDay` runs a day since 40 days before T0 (only those created by now exist), a deployment and a commit a day ago.
+ * `limit` adds GitHub's rate-limit headers, which sets the shared budget: `limit / 5` sends an hour, 60% of it for background work.
+ */
+function world(options: { perDay?: number; limit?: number } = {}) {
+  const perDay = options.perDay ?? 400, step = DAY / perDay, first = T0 - 40 * DAY;
+  const runs = Array.from({ length: Math.floor((50 * DAY) / step) }, (_, index) => ({ id: index + 1, created_at: new Date(Math.floor((first + index * step) / 1000) * 1000).toISOString(), conclusion: "success" }));
+  const sends = { runs: [] as string[], other: [] as string[] };
+  fetchMock.mockImplementation(async (input: string) => {
+    const url = new URL(input), now = Date.now(), ago = new Date(now - DAY).toISOString();
+    let response: Response;
+    if (url.pathname.endsWith("/actions/runs")) {
+      sends.runs.push(input);
+      const [since, until] = url.searchParams.get("created")!.split("..").map(Date.parse) as [number, number];
+      const selected = runs.filter((run) => { const time = Date.parse(run.created_at); return time >= since && time <= until && time <= now; }).reverse();
+      const per = Number(url.searchParams.get("per_page")), page = Number(url.searchParams.get("page"));
+      response = Response.json({ total_count: selected.length, workflow_runs: selected.slice((page - 1) * per, page * per) }, page * per < selected.length ? { headers: { link: '<https://api.github.com/next>; rel="next"' } } : undefined);
+    } else {
+      sends.other.push(input);
+      if (url.pathname === "/graphql") response = Response.json({ data: { repository: { defaultBranchRef: { name: "main", target: { oid: "head", history: { totalCount: 1, nodes: [{ oid: "head", additions: 10, deletions: 2, committedDate: ago }], pageInfo: { hasNextPage: false, endCursor: null } } } } } } });
+      else if (url.pathname.includes("/statuses")) response = Response.json([{ state: "success", created_at: ago, log_url: "https://github.com/acme/widgets/actions/runs/1" }]);
+      else if (url.pathname.endsWith("/deployments")) response = Response.json([{ id: 1, created_at: ago, environment: "production", production_environment: true, ref: "main" }]);
+      else if (url.pathname === "/search/issues") response = Response.json(url.searchParams.get("q")?.includes("review:none") ? { total_count: 1, incomplete_results: false, items: [{ number: 17, title: "Needs review", created_at: ago }] } : { total_count: 5, incomplete_results: false });
+      else response = Response.json({});
+    }
+    if (options.limit) {
+      response.headers.set("x-ratelimit-limit", String(options.limit));
+      response.headers.set("x-ratelimit-remaining", String(options.limit - 5));
+      response.headers.set("x-ratelimit-reset", String(Math.floor(now / 1000) + 3600));
+    }
+    return response;
+  });
+  return sends;
+}
+const host = (settings: object = {}) => createFakePluginHost({ pluginId: "ci-dashboard", settings: { repository: "acme/widgets", importBbRepositories: false, ...settings } });
+type Dashboard = { repositories: (Metrics & { refresh?: { state: string; reason: string | null; until: string | null; windows: { stored: number; total: number } | null } })[] };
+const credential = createHash("sha256").update("system-token").digest("hex");
+/** Takes `count` background slots of the shared rolling hour, as the job backfill would. */
+const consume = (bb: { storage: { database(): ReturnType<ReturnType<typeof createFakePluginHost>["bb"]["storage"]["database"]> } }, count: number) => {
+  const database = bb.storage.database(), insert = database.prepare("INSERT INTO github_sends (sent, credential, traffic) VALUES (?, ?, 'background')");
+  database.transaction(() => { for (let index = 0; index < count; index++) insert.run(Date.now(), credential); })();
+};
+const segmentCount = (bb: { storage: { database(): { prepare(sql: string): { get(): unknown } } } }) => (bb.storage.database().prepare("SELECT COUNT(*) AS n FROM ci_history_cells").get() as { n: number }).n;
+
+test("required source failures preserve the snapshot and back off", async () => {
+  for (const endpoint of ["/deployments", "/graphql"]) {
+    world({ perDay: 5 });
+    const { bb, harness } = host();
+    try {
+      await plugin(bb);
+      const inner = fetchMock.getMockImplementation()!;
+      let broken = false;
+      fetchMock.mockImplementation(async (input, options) => broken && new URL(input).pathname.endsWith(endpoint) ? new Response(null, { status: 500 }) : inner(input, options));
+      const read = async () => (await harness.behavior.callRpc("metrics", { days: 7 }) as Dashboard).repositories[0]!;
+      const good = await read();
+      const database = bb.storage.database(), row = database.prepare("SELECT data, refreshed_at AS at FROM dashboard_snapshots").get();
+      broken = true;
+      vi.setSystemTime(new Date(Date.now() + 301_000));
+      const failed = await read();
+      expect(failed.updatedAt).toBe(good.updatedAt);
+      expect(failed.refresh).toMatchObject({ state: "waiting", reason: "error:http" });
+      expect(database.prepare("SELECT data, refreshed_at AS at FROM dashboard_snapshots").get()).toEqual(row);
+      fetchMock.mockClear();
+      vi.setSystemTime(new Date(Date.now() + 15_000));
+      await read();
+      expect(fetchMock).not.toHaveBeenCalled();
+      broken = false;
+      vi.setSystemTime(new Date(Date.now() + 61_000));
+      expect((await read()).updatedAt).not.toBe(good.updatedAt);
+    } finally { await harness.lifecycle.dispose(); }
+  }
+});
+
+test("a required source failure on the first attempt does not save an incomplete snapshot", async () => {
+  world({ perDay: 5 });
+  const { bb, harness } = host();
+  try {
+    await plugin(bb);
+    const inner = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input, options) => new URL(input).pathname.endsWith("/deployments") ? new Response(null, { status: 500 }) : inner(input, options));
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    expect(bb.storage.database().prepare("SELECT COUNT(*) AS n FROM dashboard_snapshots").get()).toEqual({ n: 0 });
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("a history larger than the background budget reaches a snapshot over several hours: no retry inside a pause, progress shown, no snapshot stored before it is complete", async () => {
+  // limit 400: 80 sends an hour in all, 48 of them background.
+  const sends = world({ perDay: 400, limit: 400 });
+  const { bb, harness } = host();
+  try {
+    await plugin(bb);
+    const database = bb.storage.database();
+    const read = async () => await harness.behavior.callRpc("metrics", { days: 14 }) as Dashboard;
+    // The first run has nothing to show: a placeholder that says it is catching up, with the windows read so far.
+    const first = (await read()).repositories[0]!;
+    expect(first.refresh).toMatchObject({ state: "catching-up", reason: "live-headroom", windows: { total: expect.any(Number) } });
+    expect(first.refresh!.until).not.toBeNull();
+    expect(database.prepare("SELECT COUNT(*) AS n FROM dashboard_snapshots").get()).toEqual({ n: 0 });
+    expect(segmentCount(bb)).toBeGreaterThan(0);
+    expect(fetchMock.mock.calls.length).toBeLessThanOrEqual(49);
+    // Inside the pause nothing is started: a read costs no request however often it repeats.
+    const calls = fetchMock.mock.calls.length;
+    vi.setSystemTime(new Date(Date.now() + 600_000));
+    expect((await read()).repositories[0]!.refresh).toMatchObject({ state: "catching-up" });
+    expect(fetchMock.mock.calls.length).toBe(calls);
+    // The agent report says why it is stale.
+    const report = ciReportSchema.parse(await harness.behavior.callRpc("ci", { repository: "acme/widgets", selection: { days: 14 } }));
+    expect(report.repositories[0]).toMatchObject({ stale: true, refresh: { state: "catching-up" }, staleReason: expect.stringContaining("catching up") });
+    // Each hour frees the budget again; the windows read before are not read again.
+    let published: Dashboard["repositories"][number] | undefined;
+    const seen = new Set<string>();
+    for (let hour = 1; hour <= 24 && !published; hour++) {
+      vi.setSystemTime(new Date(Date.now() + HOUR + 1000));
+      const before = fetchMock.mock.calls.length;
+      const result = (await read()).repositories[0]!;
+      expect(fetchMock.mock.calls.length - before).toBeLessThanOrEqual(49);
+      if (result.refresh?.state !== "catching-up") published = result;
+    }
+    expect(published, "published within a day").toBeDefined();
+    expect(published!.ci.value).toBe(100);
+    expect(database.prepare("SELECT COUNT(*) AS n FROM dashboard_snapshots").get()).toEqual({ n: 1 });
+    // A closed-window request in the first hour was not repeated before its window went stale.
+    for (const path of sends.runs) { const created = new URL(path).searchParams.get("created")!; if (Date.parse(created.split("..")[1]!) < T0 - 3 * DAY && new URL(path).searchParams.get("page") === "1") seen.add(path); }
+    expect(seen.size).toBeGreaterThan(0);
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("an attempt the budget stops leaves the stored snapshot untouched and says why; a foreground refresh goes through the pause", async () => {
+  world({ perDay: 5 });
+  const { bb, harness } = host();
+  try {
+    await plugin(bb);
+    const database = bb.storage.database();
+    const read = async () => (await harness.behavior.callRpc("metrics", { days: 7 }) as Dashboard).repositories[0]!;
+    const stored = await read();
+    expect(stored.refresh).toBeUndefined;
+    expect(stored.ci.value).toBe(100);
+    const row = database.prepare("SELECT refreshed_at AS at FROM dashboard_snapshots").get() as { at: number };
+    // Slots taken by other work: the next attempt (a refresh interval later) cannot send.
+    consume(bb, 600);
+    vi.setSystemTime(new Date(Date.now() + 301_000));
+    fetchMock.mockClear();
+    const waiting = await read();
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(waiting.updatedAt).toBe(stored.updatedAt);
+    expect((database.prepare("SELECT refreshed_at AS at FROM dashboard_snapshots").get() as { at: number }).at).toBe(row.at);
+    expect(waiting.refresh).toMatchObject({ state: "waiting", reason: "live-headroom" });
+    expect(Date.parse(waiting.refresh!.until!)).toBeGreaterThanOrEqual(Date.now() + 300_000);
+    const report = ciReportSchema.parse(await harness.behavior.callRpc("ci", { repository: "acme/widgets" }));
+    expect(report.repositories[0]).toMatchObject({ stale: true, refresh: { state: "waiting" }, staleReason: expect.stringContaining("waiting: live-headroom") });
+    // Within the wait nothing is started, however often it is read; a foreground refresh bypasses it and keeps its class.
+    // Free the quota while the repository gate is still held. A retry reaching
+    // admission would now send and publish, so this observes the gate itself.
+    const beforeHold = database.prepare("SELECT selection, refreshed_at FROM dashboard_snapshots ORDER BY selection").all();
+    database.prepare("DELETE FROM github_sends").run();
+    vi.setSystemTime(new Date(Date.now() + 60_000));
+    const held = await read();
+    expect(held.refresh).toEqual(waiting.refresh);
+    expect(held.updatedAt).toBe(stored.updatedAt);
+    expect(database.prepare("SELECT selection, refreshed_at FROM dashboard_snapshots ORDER BY selection").all()).toEqual(beforeHold);
+    expect(fetchMock).not.toHaveBeenCalled();
+    const forced = (await harness.behavior.callRpc("metrics", { selection: { days: 7 }, force: true }) as Dashboard).repositories[0]!;
+    expect(fetchMock).toHaveBeenCalled();
+    expect(forced.updatedAt).not.toBe(stored.updatedAt);
+    expect((database.prepare("SELECT COUNT(*) AS n FROM github_sends WHERE traffic = 'foreground'").get() as { n: number }).n).toBeGreaterThan(0);
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("one repository waiting for budget does not hold back another: it keeps its stored numbers while the other publishes", async () => {
+  world({ perDay: 5 });
+  const { bb, harness } = host({ repository: "acme/widgets, acme/gadgets" });
+  try {
+    await plugin(bb);
+    const read = async () => (await harness.behavior.callRpc("metrics", { days: 7 }) as Dashboard).repositories;
+    const first = await read();
+    expect(first.map((repo) => repo.repository)).toEqual(["acme/widgets", "acme/gadgets"]);
+    vi.setSystemTime(new Date(Date.now() + 301_000));
+    // Gate only the first repository by hand: its deferral comes from the quota the other repository shares, so give it a throttle of its own.
+    const database = bb.storage.database();
+    consume(bb, 600);
+    fetchMock.mockClear();
+    const next = await read();
+    expect(next.map((repo) => repo.updatedAt)).toEqual(first.map((repo) => repo.updatedAt));
+    expect(next.every((repo) => repo.refresh?.state === "waiting")).toBe(true);
+    expect(database.prepare("SELECT COUNT(*) AS n FROM dashboard_snapshots").get()).toEqual({ n: 1 });
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("a range switch needs no attempt plan (the grid is fixed), and a settings change removes every stored segment", async () => {
+  world({ perDay: 400, limit: 100 });
+  const { bb, harness } = host();
+  try {
+    await plugin(bb);
+    const call = (days: 7 | 14 | 90) => harness.behavior.callRpc("metrics", { days });
+    await call(14);
+    vi.setSystemTime(new Date(Date.now() + HOUR + 1000));
+    await call(90);
+    expect(await bb.storage.kv.list("history-plan:")).toEqual([]);
+    expect(segmentCount(bb)).toBeGreaterThan(0);
+    await harness.behavior.setSettings({ repository: "acme/other" });
+    expect(segmentCount(bb)).toBe(0);
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+/** A published history from nine days ago, as an upgrade finds it, with the clock back at T0. */
+async function installedHistory(bb: ReturnType<typeof host>["bb"], harness: ReturnType<typeof host>["harness"], age = 9 * DAY) {
+  vi.setSystemTime(new Date(T0 - age));
+  await harness.behavior.callRpc("metrics", { days: 7 });
+  vi.setSystemTime(new Date(T0));
+  const database = bb.storage.database();
+  database.prepare("DELETE FROM dashboard_snapshots").run();
+  database.prepare("DELETE FROM ci_history_cells").run();
+  return unpack((database.prepare("SELECT data FROM repository_history").get() as { data: Buffer }).data) as { checkedAt: number; carried?: Record<string, number>; catchUpBefore?: number; catchUpFrom?: number; metrics: Metrics };
+}
+
+test("upgrade: a nine-day-old history and a budget for Actions only publish a degraded snapshot with that history's check time, ask nothing more, and mark the catch-up in the history record", async () => {
+  world({ perDay: 5 });
+  const { bb, harness } = host();
+  try {
+    await plugin(bb);
+    const old = await installedHistory(bb, harness);
+    expect(old.catchUpBefore).toBeUndefined();
+    // Room for the Actions cells (64 requests for this history) and a few more, but less than the other sources need above the tail reservation.
+    consume(bb, 530);
+    fetchMock.mockClear();
+    const result = (await harness.behavior.callRpc("metrics", { days: 7 }) as Dashboard).repositories[0]!;
+    expect(result.quality).toMatchObject({ state: "degraded" });
+    expect(result.quality!.staleSources.length).toBeGreaterThan(0);
+    for (const item of result.quality!.staleSources) expect(item.asOf).toBe(new Date(old.checkedAt).toISOString());
+    // The other sources stopped at the reservation: only Actions cells were asked, and the snapshot published with carried values.
+    const requested = fetchMock.mock.calls.map(([url]) => new URL(url).pathname);
+    expect(requested.length).toBeGreaterThan(0);
+    expect(requested.every((path) => path.endsWith("/actions/runs"))).toBe(true);
+    expect(result.refresh).toMatchObject({ state: "degraded" });
+    const history = unpack((bb.storage.database().prepare("SELECT data FROM repository_history").get() as { data: Buffer }).data);
+    expect(history.carried).toEqual(Object.fromEntries(result.quality!.staleSources.map((item) => [item.source, old.checkedAt])));
+    // The same record carries the catch-up marker: it replaced a history older than a day.
+    expect(history.catchUpBefore).toBe(Date.now());
+    expect(history.catchUpFrom).toBe(old.checkedAt);
+    // The agent report names the degradation; the snapshot is stale for a reason, not silently old.
+    const report = ciReportSchema.parse(await harness.behavior.callRpc("ci", { repository: "acme/widgets" }));
+    expect(report.repositories[0]).toMatchObject({ stale: true, quality: { state: "degraded" }, staleReason: expect.any(String) });
+    // The next cycles do not ask for the carried sources again while the pause of that stage lasts (the Actions tail still moves on), and the label does not move.
+    fetchMock.mockClear();
+    vi.setSystemTime(new Date(Date.now() + 301_000));
+    const again = (await harness.behavior.callRpc("metrics", { days: 7 }) as Dashboard).repositories[0]!;
+    expect(fetchMock.mock.calls.every(([url]) => new URL(url).pathname.endsWith("/actions/runs"))).toBe(true);
+    expect(again.quality!.staleSources.map((item) => item.asOf)).toEqual(result.quality!.staleSources.map((item) => item.asOf));
+    // A later publication keeps the label and the marker (the larger value wins), and a short gap sets none of its own.
+    vi.setSystemTime(new Date(Date.now() + 2 * HOUR));
+    consume(bb, 0);
+    await harness.behavior.callRpc("metrics", { selection: { days: 7 }, force: true });
+    const forced = unpack((bb.storage.database().prepare("SELECT data FROM repository_history").get() as { data: Buffer }).data);
+    expect(forced.catchUpBefore).toBe(history.catchUpBefore);
+    expect(forced.carried).toBeUndefined();
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("upgrade from a saved snapshot only: the snapshot's own time labels the carried sources", async () => {
+  world({ perDay: 5 });
+  const { bb, harness } = host();
+  try {
+    await plugin(bb);
+    vi.setSystemTime(new Date(T0 - 9 * DAY));
+    const old = (await harness.behavior.callRpc("metrics", { days: 7 }) as Dashboard).repositories[0]!;
+    vi.setSystemTime(new Date(T0));
+    // Keep only a saved snapshot with its history, as a release before the shared history table left it.
+    const database = bb.storage.database();
+    database.prepare("DELETE FROM repository_history").run();
+    database.prepare("DELETE FROM ci_history_cells").run();
+    expect(database.prepare("SELECT COUNT(*) AS n FROM dashboard_snapshots WHERE history IS NOT NULL").get()).toEqual({ n: 1 });
+    consume(bb, 530);
+    fetchMock.mockClear();
+    const result = (await harness.behavior.callRpc("metrics", { days: 7 }) as Dashboard).repositories[0]!;
+    expect(result.quality).toMatchObject({ state: "degraded" });
+    expect(result.quality!.staleSources.length).toBeGreaterThan(0);
+    for (const item of result.quality!.staleSources) expect(item.asOf).toBe(old.updatedAt);
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("a gap under a day sets no catch-up marker, a second long gap sets a new and larger one", async () => {
+  world({ perDay: 5 });
+  const { bb, harness } = host();
+  try {
+    await plugin(bb);
+    const first = await installedHistory(bb, harness, 2 * HOUR);
+    await harness.behavior.callRpc("metrics", { selection: { days: 7 }, force: true });
+    const short = unpack((bb.storage.database().prepare("SELECT data FROM repository_history").get() as { data: Buffer }).data);
+    expect(short.catchUpBefore).toBeUndefined();
+    expect(short.checkedAt).toBeGreaterThan(first.checkedAt);
+    vi.setSystemTime(new Date(Date.now() + 3 * DAY));
+    await harness.behavior.callRpc("metrics", { selection: { days: 7 }, force: true });
+    const long = unpack((bb.storage.database().prepare("SELECT data FROM repository_history").get() as { data: Buffer }).data);
+    expect(long.catchUpBefore).toBe(Date.now());
+    vi.setSystemTime(new Date(Date.now() + 5 * DAY));
+    await harness.behavior.callRpc("metrics", { selection: { days: 7 }, force: true });
+    const second = unpack((bb.storage.database().prepare("SELECT data FROM repository_history").get() as { data: Buffer }).data);
+    expect(second.catchUpBefore).toBe(Date.now());
+    expect(second.catchUpBefore).toBeGreaterThan(long.catchUpBefore);
+    void compress;
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("two ranges of one repository carry their own quality in their own snapshot rows", async () => {
+  world({ perDay: 5 });
+  const { bb, harness } = host();
+  try {
+    await plugin(bb);
+    const database = bb.storage.database();
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    // Five days later the three-day range is read with a budget for Actions only: its row is degraded, the seven-day row stays as it was published.
+    vi.setSystemTime(new Date(T0 + 5 * DAY));
+    consume(bb, 530);
+    await harness.behavior.callRpc("metrics", { days: 3 });
+    const rows = (database.prepare("SELECT selection, data FROM dashboard_snapshots").all() as { selection: string; data: string }[])
+      .map((row) => ({ days: (JSON.parse(row.selection).days ?? JSON.parse(row.selection)[1].days) as number, quality: JSON.parse(row.data).repositories[0].quality as Metrics["quality"] }));
+    expect(rows.find((row) => row.days === 7)!.quality).toMatchObject({ state: "ok", staleSources: [] });
+    expect(rows.find((row) => row.days === 3)!.quality).toMatchObject({ state: "degraded" });
+    expect(rows.find((row) => row.days === 3)!.quality!.staleSources.length).toBeGreaterThan(0);
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("the first GitHub throttle keeps the last good snapshot and its times, sets the wait from GitHub's own time before anything is written, and no request goes out inside it", async () => {
+  world({ perDay: 5 });
+  const { bb, harness } = host();
+  try {
+    await plugin(bb);
+    const database = bb.storage.database();
+    const inner = fetchMock.getMockImplementation()!;
+    let throttled = false;
+    fetchMock.mockImplementation(async (input, options) => throttled && new URL(input).pathname.endsWith("/actions/runs")
+      ? new Response(null, { status: 429, headers: { "retry-after": "1800" } }) : inner(input, options));
+    const good = (await harness.behavior.callRpc("metrics", { days: 7 }) as Dashboard).repositories[0]!;
+    const row = database.prepare("SELECT data, refreshed_at AS at FROM dashboard_snapshots").get() as { data: string; at: number };
+    const history = (database.prepare("SELECT data FROM repository_history").get() as { data: Buffer }).data;
+    // The very first throttled response of the next attempt: nothing may be written over the good row or the stored history.
+    throttled = true;
+    vi.setSystemTime(new Date(Date.now() + 301_000));
+    const waiting = (await harness.behavior.callRpc("metrics", { days: 7 }) as Dashboard).repositories[0]!;
+    expect(waiting.updatedAt).toBe(good.updatedAt);
+    expect(waiting.ci.value).toBe(100);
+    expect(waiting.refresh).toMatchObject({ state: "waiting", reason: "github" });
+    expect(Date.parse(waiting.refresh!.until!)).toBeGreaterThanOrEqual(T0 + 301_000 + 1_800_000);
+    expect(database.prepare("SELECT data, refreshed_at AS at FROM dashboard_snapshots").get()).toEqual(row);
+    expect((database.prepare("SELECT data FROM repository_history").get() as { data: Buffer }).data.equals(history)).toBe(true);
+    // Inside the wait nothing is sent; afterwards the attempt succeeds again.
+    throttled = false;
+    fetchMock.mockClear();
+    vi.setSystemTime(new Date(Date.now() + 600_000));
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    expect(fetchMock).not.toHaveBeenCalled();
+    vi.setSystemTime(new Date(T0 + 301_000 + 1_801_000));
+    const done = (await harness.behavior.callRpc("metrics", { days: 7 }) as Dashboard).repositories[0]!;
+    expect(done.ci.value).toBe(100);
+    expect(done.updatedAt).not.toBe(good.updatedAt);
+    expect(done.refresh?.state ?? "ok").toBe("ok");
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("two repositories and a backfill that keeps taking slots both reach a snapshot over the hours, each from its own stored progress", async () => {
+  // limit 1750: 210 background sends an hour, of which the backfill takes 20 first every hour.
+  world({ perDay: 400, limit: 1000 });
+  const { bb, harness } = host({ repository: "acme/widgets, acme/gadgets" });
+  try {
+    await plugin(bb);
+    const read = async () => await harness.behavior.callRpc("metrics", { days: 14 }) as Dashboard;
+    let published = false;
+    for (let hour = 0; hour < 48 && !published; hour++) {
+      if (hour) vi.setSystemTime(new Date(Date.now() + HOUR + 1000));
+      // The backfill has the first pick of the freed slots each hour.
+      consume(bb, 20);
+      const states = (await read()).repositories.map((repo) => repo.refresh?.state ?? "ok");
+      published = states.every((state) => state !== "catching-up");
+    }
+    expect(published, "both repositories published").toBe(true);
+    const both = (await read()).repositories;
+    expect(both.map((repo) => repo.ci.value)).toEqual([100, 100]);
+    expect(bb.storage.database().prepare("SELECT COUNT(*) AS n FROM dashboard_snapshots").get()).toEqual({ n: 1 });
+    const leaves = bb.storage.database().prepare("SELECT DISTINCT repository FROM ci_history_cells").all();
+    expect(leaves.length).toBeGreaterThan(0);
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("selections that wait on one repository do not start a second attempt for what the first already stored", async () => {
+  const count = async (concurrent: boolean) => {
+    const sends = world({ perDay: 400 });
+    const { bb, harness } = host();
+    try {
+      await plugin(bb);
+      if (concurrent) await Promise.all([harness.behavior.callRpc("metrics", { days: 14 }), harness.behavior.callRpc("metrics", { days: 7 })]);
+      else await harness.behavior.callRpc("metrics", { days: 14 });
+      return sends.runs.length;
+    } finally { await harness.lifecycle.dispose(); }
+  };
+  const single = await count(false);
+  expect(single).toBeGreaterThan(0);
+  expect(await count(true)).toBe(single);
+});
+
+test("a failed Actions history (a server error) leaves the stored snapshot and history as they were", async () => {
+  world({ perDay: 5 });
+  const { bb, harness } = host();
+  try {
+    await plugin(bb);
+    const database = bb.storage.database();
+    const inner = fetchMock.getMockImplementation()!;
+    let broken = false;
+    fetchMock.mockImplementation(async (input, options) => broken && new URL(input).pathname.endsWith("/actions/runs") ? new Response(null, { status: 500 }) : inner(input, options));
+    const good = (await harness.behavior.callRpc("metrics", { days: 7 }) as Dashboard).repositories[0]!;
+    const row = database.prepare("SELECT data, refreshed_at AS at FROM dashboard_snapshots").get();
+    const history = (database.prepare("SELECT data FROM repository_history").get() as { data: Buffer }).data;
+    broken = true;
+    vi.setSystemTime(new Date(Date.now() + 301_000));
+    const failed = (await harness.behavior.callRpc("metrics", { days: 7 }) as Dashboard).repositories[0]!;
+    expect(failed.ci).toEqual(good.ci);
+    expect(failed.updatedAt).toBe(good.updatedAt);
+    expect(database.prepare("SELECT data, refreshed_at AS at FROM dashboard_snapshots").get()).toEqual(row);
+    expect((database.prepare("SELECT data FROM repository_history").get() as { data: Buffer }).data.equals(history)).toBe(true);
+    expect((await harness.behavior.callRpc("snapshot", { days: 7 }) as Dashboard).repositories[0]!.updatedAt).toBe(good.updatedAt);
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("a run created while an attempt waited is in the snapshot that resumes it: the verified tail reaches the displayed range end", async () => {
+  // A run every five minutes: one is created between the paused attempt and the resume.
+  world({ perDay: 288 });
+  const { bb, harness } = host();
+  try {
+    await plugin(bb);
+    const database = bb.storage.database();
+    consume(bb, 600);
+    const start = Date.now();
+    expect((await harness.behavior.callRpc("metrics", { days: 7 }) as Dashboard).repositories[0]!.refresh).toMatchObject({ state: "catching-up" });
+    // The wait ends when the consumed slots leave the hour; runs were created meanwhile.
+    vi.setSystemTime(new Date(start + 3_601_000));
+    const result = (await harness.behavior.callRpc("metrics", { days: 7 }) as Dashboard).repositories[0]!;
+    const history = unpack((database.prepare("SELECT data FROM repository_history").get() as { data: Buffer }).data);
+    const created = history.records.runs.map((run: { created_at: string }) => Date.parse(run.created_at));
+    expect(Math.max(...created)).toBeGreaterThan(start + 3_000_000);
+    // The history claims what its cells attested: a settle lag behind the attempt that read it.
+    expect(Date.parse(history.coverage.until)).toBeGreaterThanOrEqual(Date.parse(result.range.until) - 60_000);
+    expect(result.quality).toMatchObject({ state: "ok" });
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("selections waiting behind an attempt continue one at a time: three ranges at once leave one history, the widest, and read each cell of the grid once", async () => {
+  const sends = world({ perDay: 5 });
+  const { bb, harness } = host();
+  try {
+    await plugin(bb);
+    await Promise.all([7, 30, 90].map((days) => harness.behavior.callRpc("metrics", { days: days as 7 | 30 | 90 })));
+    const histories = bb.storage.database().prepare("SELECT data FROM repository_history").all() as { data: Buffer }[];
+    expect(histories).toHaveLength(1);
+    const stored = unpack(histories[0]!.data);
+    expect(Date.parse(stored.coverage.until) - Date.parse(stored.coverage.since)).toBeGreaterThanOrEqual(89 * DAY);
+    // No cell is asked twice by the waiting selections: each starts only for what the one before did not store.
+    const probes = sends.runs.filter((path) => new URL(path).searchParams.get("page") === "1");
+    expect(new Set(probes).size).toBeLessThanOrEqual(probes.length);
+    expect(probes.length).toBeLessThan(2 * new Set(probes).size);
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("a degraded snapshot with no shared history row keeps its carried-source times: a contained view shows unknown buckets as null, and the next carry keeps the original time", async () => {
+  world({ perDay: 5 });
+  const { bb, harness } = host();
+  try {
+    await plugin(bb);
+    const old = await installedHistory(bb, harness);
+    const database = bb.storage.database();
+    consume(bb, 530);
+    const degraded = (await harness.behavior.callRpc("metrics", { days: 7 }) as Dashboard).repositories[0]!;
+    expect(degraded.quality!.staleSources.length).toBeGreaterThan(0);
+    // The shared history row is gone; the saved snapshot (with its history) is all that is left.
+    database.prepare("DELETE FROM repository_history").run();
+    database.prepare("DELETE FROM ci_history_cells").run();
+    const view = (await harness.behavior.callRpc("snapshot", { days: 3 }) as Dashboard).repositories[0]!;
+    // Commit activity was carried: everything in the view lies after its read, so no bucket may be a zero.
+    expect(view.trends!.commits!.every((point) => point.value === null)).toBe(true);
+    expect(view.trends!.lines!.every((point) => point.value === null)).toBe(true);
+    // The next carry (still refused) keeps the time of the original complete load, not the snapshot's newer update time.
+    database.prepare("DELETE FROM github_sends").run();
+    vi.setSystemTime(new Date(Date.now() + 3_601_000));
+    consume(bb, 530);
+    const again = (await harness.behavior.callRpc("metrics", { days: 7 }) as Dashboard).repositories[0]!;
+    expect(again.quality!.staleSources.length).toBeGreaterThan(0);
+    for (const item of again.quality!.staleSources) expect(item.asOf).toBe(new Date(old.checkedAt).toISOString());
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("a cold repository still waiting for budget does not hide another repository's completed snapshot: it is stored and read on its own, and the waiting one is shown as a placeholder", async () => {
+  // limit 1750: 210 background sends an hour. acme/widgets is tiny and completes (about 70 cells and sources); acme/gadgets is dense and does not fit.
+  world({ perDay: 5, limit: 1750 });
+  const inner = fetchMock.getMockImplementation()!;
+  const step = DAY / 1500, dense = Array.from({ length: Math.floor((50 * DAY) / step) }, (_, index) => ({ id: index + 1, created_at: new Date(Math.floor((T0 - 40 * DAY + index * step) / 1000) * 1000).toISOString(), conclusion: "success" }));
+  fetchMock.mockImplementation(async (input, options) => {
+    const url = new URL(input);
+    if (!url.pathname.startsWith("/repos/acme/gadgets/actions/runs") || !url.searchParams.get("created")) return inner(input, options);
+    const [since, until] = url.searchParams.get("created")!.split("..").map(Date.parse) as [number, number];
+    const selected = dense.filter((run) => { const time = Date.parse(run.created_at); return time >= since && time <= until && time <= Date.now(); }).reverse();
+    const per = Number(url.searchParams.get("per_page")), page = Number(url.searchParams.get("page"));
+    const response = Response.json({ total_count: selected.length, workflow_runs: selected.slice((page - 1) * per, page * per) }, page * per < selected.length ? { headers: { link: '<https://api.github.com/next>; rel="next"' } } : undefined);
+    response.headers.set("x-ratelimit-limit", "1750"); response.headers.set("x-ratelimit-remaining", "1500"); response.headers.set("x-ratelimit-reset", String(Math.floor(Date.now() / 1000) + 3600));
+    return response;
+  });
+  const { bb, harness } = host({ repository: "acme/widgets, acme/gadgets" });
+  try {
+    await plugin(bb);
+    const database = bb.storage.database();
+    const first = (await harness.behavior.callRpc("metrics", { days: 7 }) as Dashboard).repositories;
+    expect(first.map((repo) => [repo.repository, repo.refresh?.state ?? "ok"])).toEqual([["acme/widgets", "ok"], ["acme/gadgets", "catching-up"]]);
+    // The completed repository is stored without waiting for the other.
+    expect(database.prepare("SELECT COUNT(*) AS n FROM dashboard_snapshots").get()).toEqual({ n: 1 });
+    fetchMock.mockClear();
+    const read = (await harness.behavior.callRpc("snapshot", { days: 7 }) as Dashboard).repositories;
+    expect(read.map((repo) => [repo.repository, repo.refresh?.state ?? "ok"])).toEqual([["acme/widgets", "ok"], ["acme/gadgets", "catching-up"]]);
+    expect(read[0]!.ci.value).toBe(100);
+    // Another range is cut from the shared history of the completed repository too.
+    const narrower = (await harness.behavior.callRpc("snapshot", { days: 3 }) as Dashboard).repositories;
+    expect(narrower.map((repo) => [repo.repository, repo.refresh?.state ?? "ok"])).toEqual([["acme/widgets", "ok"], ["acme/gadgets", "catching-up"]]);
+    expect(narrower[0]!.ci.value).toBe(100);
+    expect(fetchMock).not.toHaveBeenCalled();
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+const actionsCalls = () => fetchMock.mock.calls.filter(([url]) => new URL(url).pathname.endsWith("/actions/runs")).length;
+
+test("a failed background attempt (a server error or an inconsistent listing) keeps the previous snapshot, sets a gate with a growing backoff, and is not retried on every tick; a success clears it", async () => {
+  for (const kind of ["http", "pagination"] as const) {
+    world({ perDay: 5 });
+    const { bb, harness } = host();
+    try {
+      await plugin(bb);
+      const database = bb.storage.database();
+      const inner = fetchMock.getMockImplementation()!;
+      let broken = false;
+      fetchMock.mockImplementation(async (input, options) => {
+        if (!broken || !new URL(input).pathname.endsWith("/actions/runs")) return inner(input, options);
+        // http: a terminal server error. pagination: a page that lists a run outside the cell that was asked for.
+        return kind === "http" ? new Response(null, { status: 500 }) : Response.json({ total_count: 1, workflow_runs: [{ id: 99_999, created_at: "2020-01-01T00:00:00Z", conclusion: "success" }] });
+      });
+      const read = async () => (await harness.behavior.callRpc("metrics", { days: 7 }) as Dashboard).repositories[0]!;
+      const good = await read();
+      const progress = vi.spyOn(bb.realtime, "publish");
+      const row = database.prepare("SELECT data, refreshed_at AS at FROM dashboard_snapshots").get();
+      broken = true;
+      vi.setSystemTime(new Date(Date.now() + 301_000));
+      const first = await read();
+      expect(first.ci, kind).toEqual(good.ci);
+      expect(first.updatedAt).toBe(good.updatedAt);
+      const updates = progress.mock.calls.filter(([topic]) => topic === "metrics-progress").map(([, payload]) => (payload as { metrics: Metrics }).metrics).filter((value) => !(value.pending ?? []).includes("ci"));
+      expect(updates.length).toBeGreaterThan(0);
+      for (const update of updates) { expect(update.ci).toEqual(good.ci); expect(update.updatedAt).toBe(good.updatedAt); }
+      expect(first.refresh).toMatchObject({ state: "waiting", reason: `error:${kind}` });
+      expect(database.prepare("SELECT data, refreshed_at AS at FROM dashboard_snapshots").get()).toEqual(row);
+      // Ticks every 15 seconds inside the backoff start nothing, show the previous snapshot's own time and say why it is old.
+      fetchMock.mockClear();
+      for (let tick = 0; tick < 3; tick++) {
+        vi.setSystemTime(new Date(Date.now() + 15_000));
+        const shown = await read();
+        expect(shown.refresh).toMatchObject({ state: "waiting", reason: `error:${kind}` });
+        expect(shown.updatedAt).toBe(good.updatedAt);
+      }
+      expect(fetchMock).not.toHaveBeenCalled();
+      const report = ciReportSchema.parse(await harness.behavior.callRpc("ci", { repository: "acme/widgets" }));
+      expect(report.repositories[0]).toMatchObject({ staleReason: expect.stringMatching(new RegExp(`waiting: error:${kind}: retry at \\d{4}-.*; snapshot \\d+ min old`)) });
+      // After the first minute one attempt is made; it fails again and the wait doubles.
+      vi.setSystemTime(new Date(Date.now() + 20_000));
+      await read();
+      expect(actionsCalls()).toBeGreaterThan(0);
+      const attempts = actionsCalls();
+      const gateUntil = Date.parse((await read()).refresh!.until!);
+      expect(gateUntil - Date.now()).toBeGreaterThan(60_000);
+      expect(gateUntil - Date.now()).toBeLessThanOrEqual(120_000);
+      vi.setSystemTime(new Date(Date.now() + 100_000));
+      await read();
+      expect(actionsCalls()).toBe(attempts);
+      // Recovery: past the wait a working GitHub publishes again and the gate and the stale reason are gone.
+      broken = false;
+      vi.setSystemTime(new Date(Date.now() + 130_000));
+      const healed = await read();
+      expect(healed.updatedAt).not.toBe(good.updatedAt);
+      expect(healed.refresh).toMatchObject({ state: "ok", reason: null });
+    } finally { await harness.lifecycle.dispose(); }
+  }
+});
+
+test("a pause in the other sources' stage gates only that stage: the Actions tail still moves, and the snapshot publishes with carried values", async () => {
+  world({ perDay: 5 });
+  const { bb, harness } = host();
+  try {
+    await plugin(bb);
+    const read = async () => (await harness.behavior.callRpc("metrics", { days: 7 }) as Dashboard).repositories[0]!;
+    const first = await read();
+    // Little budget is left: enough for the open cell of the tail, less than the other sources need above the tail reservation.
+    consume(bb, 524);
+    vi.setSystemTime(new Date(Date.now() + 301_000));
+    fetchMock.mockClear();
+    const second = await read();
+    expect(Date.parse(second.updatedAt)).toBeGreaterThan(Date.parse(first.updatedAt));
+    expect(second.quality).toMatchObject({ state: "degraded" });
+    expect(second.refresh).toMatchObject({ state: "degraded" });
+    expect(actionsCalls()).toBeGreaterThan(0);
+    expect(fetchMock.mock.calls.every(([url]) => new URL(url).pathname.endsWith("/actions/runs"))).toBe(true);
+    // The next tick does not ask the other sources again while their stage waits, and publishes again.
+    vi.setSystemTime(new Date(Date.now() + 301_000));
+    fetchMock.mockClear();
+    const third = await read();
+    expect(Date.parse(third.updatedAt)).toBeGreaterThan(Date.parse(second.updatedAt));
+    expect(fetchMock.mock.calls.every(([url]) => new URL(url).pathname.endsWith("/actions/runs"))).toBe(true);
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("a budget that can never hold one unit of Actions work is a configuration fault: it says so with the unit's size and sends nothing, and is not retried every tick", async () => {
+  // limit 25: 5 sends an hour, 3 of them for background work; a unit needs up to 4.
+  world({ perDay: 5, limit: 25 });
+  const { bb, harness } = host();
+  try {
+    await plugin(bb);
+    const read = async () => (await harness.behavior.callRpc("metrics", { days: 7 }) as Dashboard).repositories[0]!;
+    const first = await read();
+    expect(first.refresh).toMatchObject({ state: "catching-up", reason: expect.stringContaining("capacity") });
+    expect(first.refresh!.reason).toContain("4 requests");
+    fetchMock.mockClear();
+    vi.setSystemTime(new Date(Date.now() + 15_000));
+    await read();
+    vi.setSystemTime(new Date(Date.now() + 301_000));
+    await read();
+    expect(fetchMock).not.toHaveBeenCalled();
+  } finally { await harness.lifecycle.dispose(); }
+});

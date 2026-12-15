@@ -2,73 +2,18 @@ import type { GitHubQuota, GitHubTraffic } from "./github-quota";
 import { QuotaDeferred } from "./github-usage";
 import { classifyDraft, draftCandidate, type DraftRules } from "./draft-deferrals";
 import { z } from "zod";
-import { ciInsightsSchema, ciRunSchema, summarizeCi, summarizeTrends } from "./ci-insights";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { ciRunSchema, summarizeCi, summarizeTrends } from "./ci-insights";
 import { rangeSchema, resolveRange, type DateRange } from "./date-range";
-import { commitActivitySchema, commitRowSchema, loadCommitActivity, summarizeCommitActivity } from "./commit-activity";
+import { commitRowSchema, loadCommitActivity, summarizeCommitActivity } from "./commit-activity";
+import { createHistoryLoader, type HistoryBudget } from "./ci-history-loader";
+import type { SegmentStore } from "./ci-history-segments";
 
-export const repositorySchema = z.string().max(200).regex(
-  /^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_.-]+$/,
-  "Use a GitHub repository in owner/repo format",
-);
-const seriesSchema = z.array(z.object({ date: z.iso.datetime(), value: z.number().nonnegative().nullable() }));
-/** A history chart series; `parts` splits `value` into components charted side by side (e.g. additions and deletions). */
-const trendSeriesSchema = z.array(z.object({ date: z.iso.datetime(), value: z.number().nonnegative().nullable(), parts: z.array(z.object({ key: z.string(), value: z.number().nonnegative() })).optional(), count: z.number().int().nonnegative().optional() }));
-const metricSchema = z.object({
-  value: z.number().nonnegative().nullable(),
-  detail: z.string(),
-  error: z.string().nullable(),
-  series: seriesSchema.nullable(),
-  seriesError: z.string().nullable(),
-});
+import { repositorySchema, secureUrlSchema, metricsSchema } from "./metrics-contract";
+export { repositorySchema, secureUrlSchema, qualitySchema, refreshSchema, metricsSchema, metricsProgressSchema } from "./metrics-contract";
+export type { Quality, Refresh, Metrics } from "./metrics-contract";
+import type { Quality, Refresh, Metrics } from "./metrics-contract";
 const timestampSchema = z.iso.datetime({ offset: true });
-export const secureUrlSchema = z.url().refine((value) => {
-  const url = new URL(value);
-  return url.protocol === "https:" && !url.username && !url.password;
-}, "Expected an HTTPS link without embedded credentials");
-export const metricsSchema = z.object({
-  repository: z.string(),
-  updatedAt: z.string(),
-  range: rangeSchema,
-  pending: z.array(z.string()).optional(),
-  /** CI run-history listing progress while `ci` is pending; absent otherwise (older snapshots omit it). */
-  loading: z.object({ runs: z.number().int().nonnegative(), done: z.number().int().nonnegative(), total: z.number().int().nonnegative() }).nullable().optional(),
-  deployments: metricSchema,
-  pullRequests: metricSchema,
-  pullRequestsCreated: metricSchema,
-  commitActivity: commitActivitySchema,
-  ci: metricSchema,
-  ciInsights: ciInsightsSchema.nullable().optional(),
-  /** Extra history charts; optional so stored snapshots still parse, and each series appears once its source (CI runs or commits) has loaded. */
-  trends: z.object({
-    durationMedian: trendSeriesSchema, durationP90: trendSeriesSchema, runs: trendSeriesSchema, failedRuns: trendSeriesSchema,
-    startDelay: trendSeriesSchema, commits: trendSeriesSchema, lines: trendSeriesSchema,
-    /** The run-based series again per workflow (only workflows with runs in range), so one busy workflow cannot swamp the rest. */
-    workflows: z.array(z.object({
-      id: z.number().int().positive(), name: z.string(), total: z.number().int().nonnegative(), successMs: z.number().nonnegative(),
-      durationMedian: trendSeriesSchema, durationP90: trendSeriesSchema, runs: trendSeriesSchema, failedRuns: trendSeriesSchema, startDelay: trendSeriesSchema,
-      /** The same series per event (main event first); optional so stored snapshots still parse. */
-      events: z.array(z.object({
-        event: z.string(), total: z.number().int().nonnegative(), successMs: z.number().nonnegative(),
-        durationMedian: trendSeriesSchema, durationP90: trendSeriesSchema, runs: trendSeriesSchema, failedRuns: trendSeriesSchema, startDelay: trendSeriesSchema,
-      })).optional(),
-    })),
-  }).partial().optional(),
-  ciOutcomes: z.record(z.string(), z.number().int().nonnegative()).nullable(),
-  reviewQueue: z.object({
-    total: z.number().int().nonnegative().nullable(),
-    items: z.array(z.object({ number: z.number().int().positive(), title: z.string(), createdAt: timestampSchema, url: secureUrlSchema })).max(5),
-    error: z.string().nullable(),
-  }),
-  production: z.object({
-    deployment: z.object({ environment: z.string(), ref: z.string(), state: z.string(), createdAt: timestampSchema, updatedAt: timestampSchema, url: secureUrlSchema }).nullable(),
-    error: z.string().nullable(),
-  }),
-});
-export type Metrics = z.infer<typeof metricsSchema>;
-export const metricsProgressSchema = z.object({
-  // order: the collection's configured repositories in display order, so streamed results keep their place.
-  selection: z.string(), startedAt: z.number(), order: z.array(z.string()).optional(), metrics: metricsSchema.extend({ projectName: z.string().nullable() }),
-});
 
 const countSchema = z.object({ total_count: z.number().int().nonnegative() });
 const searchSchema = countSchema.extend({ incomplete_results: z.boolean() });
@@ -140,7 +85,7 @@ export async function githubRequest(path: string, token: string | undefined, sig
           },
           signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]), redirect: "error",
         });
-        const response = options?.quota ? await options.quota.request(path, token, options.traffic ?? "background", signal, send) : await send();
+        const response = options?.quota ? await options.quota.request(path, token, options.traffic ?? "background", signal, send, options.check) : await send();
         if (response.status === 304 && previous?.etag) return { ...previous, ...(response.headers.has("link") ? { hasNext: /rel="next"/.test(response.headers.get("link")!) } : {}) };
         if (!response.ok) {
           const retry = response.headers.get("retry-after");
@@ -151,6 +96,8 @@ export async function githubRequest(path: string, token: string | undefined, sig
             const until = Math.max(Date.now() + 60_000, Date.now() + retryAfter(retry), exhausted ? (Number(reset) || 0) * 1000 : 0);
             if (!options?.quota) blockedUntil = Math.max(blockedUntil, until);
             await response.body?.cancel();
+            // Background and live traffic that meets a throttle waits for GitHub's own time from the very first response: a deferral, not a failure to publish.
+            if (options?.quota && (options.traffic ?? "background") !== "foreground") throw new QuotaDeferred({ reason: "github", until });
             throw new Error(`GitHub rate limit reached; requests resume at ${new Date(until).toISOString().slice(11, 16)} UTC.`);
           }
           delay = Math.min(10_000, retryAfter(retry));
@@ -183,11 +130,33 @@ export type LoadOptions = {
   draftRules?: DraftRules; request?: GitHubRequest; historyRange?: DateRange; previous?: HistoricalRecords;
   localOnly?: boolean; partitionCi?: boolean; onProgress?: (metrics: Metrics) => void;
   onWarning?: (message: string) => void;
-  /** Previous complete coverage plus per-window verification times, so old windows can skip the network. */
-  reuse?: { coverage: Pick<DateRange, "since" | "until">; checked: Map<string, number> };
+  /**
+   * Reads the Actions history from stored verified segments (see ci-history-segments.ts) instead of all-or-nothing, and loads the other sources after it.
+   * `coverage` is the interval of `previous` (leaves whose rows were published are read from it); the history is complete when its cells attest every instant through `historyRange.until`.
+   * `budget` and `reservation` admit units of work against the background budget; `onStats` reports the sends of the tail stage for the next reservation.
+   */
+  segments?: { store: SegmentStore; coverage?: { since: number; until: number }; budget?: HistoryBudget; reservation?: number; forceRecent?: boolean; onStats?: (stats: { sends: number; tailSends: number }) => void; onWindows?: (state: { stored: number; total: number; runs: number }) => void };
+  /** While the history of a repository is stored, the other sources stop at the reservation (and at a gate of their own) and are carried: this asks the budget. */
+  otherStage?: { fits(sends: number): boolean; reservation: number; held(): QuotaDeferred | null; pause(): QuotaDeferred };
+  /** The failure that made the Actions history unavailable (anything but a budget pause), before it becomes a message. */
+  onFailure?: (error: unknown) => void;
+  /** The last published history: a source the budget cannot reload is carried from it (up to 30 days after `asOf`) instead of blocking the snapshot. `carried` keeps the original `asOf` of sources carried before. */
+  carry?: { records: HistoricalRecords; metrics: Metrics; asOf: number; carried: Record<string, number>; coverage: { since: number; until: number } };
+  /** A contained view of a history that carries sources: their series after `asOf` are null, never zero. */
+  carriedSources?: Record<string, number>;
+  /** A request was deferred by the quota but the snapshot was still published with carried sources. */
+  onDeferred?: (error: QuotaDeferred, stage: "actions" | "other") => void;
 };
 const day = 86_400_000;
-export async function loadMetrics(repository: string, token: string | undefined, signal: AbortSignal, range: DateRange = resolveRange(null), cached?: { metrics: Metrics; records: HistoricalRecords }, onHistory?: (records: HistoricalRecords) => void, options: LoadOptions = {}): Promise<Metrics> {
+/** A carried source stays usable this long after the complete load it came from (a temporary measure until sources get their own progress). */
+export const carryMaxAge = 30 * day;
+export type CarriedSource = "deployments" | "pullRequests" | "reviewQueue" | "production" | "pullRequestsCreated" | "commitActivity";
+/** Revalidates stale-ok windows after a publication; a budget pause is absorbed because nothing depends on it. */
+export async function revalidateHistory(options: { repository: string; request: GitHubRequest; store: SegmentStore; start: number; end: number; coverage?: { since: number; until: number }; budget?: HistoryBudget; reservation?: number }) {
+  try { await createHistoryLoader(options).revalidate(); }
+  catch (error) { if (!(error instanceof QuotaDeferred)) throw error; }
+}
+export async function loadMetrics(repository: string, token: string | undefined, signal: AbortSignal, range: DateRange = resolveRange(null), cached?: { metrics: Metrics; records: HistoricalRecords }, onHistory?: (records: HistoricalRecords, info: { carried: Record<string, number> }) => void, options: LoadOptions = {}): Promise<Metrics> {
   repositorySchema.parse(repository);
   const now = new Date();
   const historyData: Partial<HistoricalRecords> = {};
@@ -211,20 +180,32 @@ export async function loadMetrics(repository: string, token: string | undefined,
   };
   let failure: unknown;
   let deferred: QuotaDeferred | undefined;
-  const check = () => { if (failure) throw failure; };
-  const baseRequest: GitHubRequest = options.request ?? ((path, init) => githubRequest(path, token, signal, init, undefined, { check }));
+  const discretionary = new AsyncLocalStorage<boolean>();
+  // One controller per attempt: the first deferral or hard failure ends every sibling request instead of leaving it to find out at its next call.
+  const attempt = new AbortController();
+  const attemptSignal = AbortSignal.any([signal, attempt.signal]);
+  const check = () => {
+    if (failure) throw failure;
+    const stage = options.otherStage;
+    if (discretionary.getStore() && stage) {
+      const held = stage.held();
+      if (held || !stage.fits(1 + stage.reservation)) throw held ?? stage.pause();
+    }
+  };
+  const baseRequest: GitHubRequest = options.request ?? ((path, init) => githubRequest(path, token, attemptSignal, init, undefined, { check }));
   const request: GitHubRequest = async (path, init, options) => {
-    check();
-    try { return await baseRequest(path, init, { ...options, check }); }
+    try { check(); return await baseRequest(path, init, { ...options, check }); }
     catch (error) {
       if (error instanceof QuotaDeferred) deferred ??= error;
-      if (hardFailure(error) || deferred) failure ??= error;
+      if (hardFailure(error) || (error instanceof QuotaDeferred && !discretionary.getStore())) { failure ??= error; attempt.abort(failure); }
       throw error;
     }
   };
   const deploymentPages = new Map<number, ReturnType<typeof request>>();
+  const optionalDeploymentPages = new Set<number>();
   const deploymentFingerprints = new Set<string>();
-  function deploymentPage(page: number) {
+  async function deploymentPage(page: number): ReturnType<typeof request> {
+    if (!deploymentPages.has(page) && discretionary.getStore()) optionalDeploymentPages.add(page);
     if (!deploymentPages.has(page)) deploymentPages.set(page, request(`/repos/${repository}/deployments?per_page=100&page=${page}`).then((result) => {
       const fingerprint = JSON.stringify(result.body);
       if (deploymentFingerprints.has(fingerprint) || (result.hasNext && deploymentsSchema.parse(result.body).length === 0)) {
@@ -235,14 +216,24 @@ export async function loadMetrics(repository: string, token: string | undefined,
       if (!result.hasNext && Array.isArray(result.body) && result.body.length === 100) return { ...result, hasNext: true };
       return result;
     }));
-    return deploymentPages.get(page)!;
+    const pendingPage = deploymentPages.get(page)!;
+    try { return await pendingPage; }
+    catch (error) {
+      // A mandatory consumer may have joined a discretionary request that hit
+      // the reservation. Retry under the mandatory consumer's budget policy.
+      if (error instanceof QuotaDeferred && !discretionary.getStore() && optionalDeploymentPages.has(page)) {
+        if (deploymentPages.get(page) === pendingPage) { deploymentPages.delete(page); optionalDeploymentPages.delete(page); }
+        return deploymentPage(page);
+      }
+      throw error;
+    }
   }
-  async function deployments() {
+  async function deployments(stored?: HistoricalRecords["deployments"]) {
     let count = 0;
     const series = emptySeries();
     const selected: HistoricalRecords["deployments"] = [];
     for (let page = 1; ; page++) {
-      const { body, hasNext } = cached ? { body: cached.records.deployments, hasNext: false } : await deploymentPage(page);
+      const { body, hasNext } = stored ?? cached ? { body: stored ?? cached!.records.deployments, hasNext: false } : await deploymentPage(page);
       const rows = deploymentsSchema.parse(body);
       for (const row of rows) {
         const index = bucket(row.created_at);
@@ -298,14 +289,21 @@ export async function loadMetrics(repository: string, token: string | undefined,
       if (!hasNext) return { deployment: null, error: null };
     }
   }
+  let historyQuality: { staleWindows: number; oldestDataAt: number | null; windows: { stored: number; total: number } } | undefined;
+  let uncheckedDrafts = 0;
+  // A budget pause while classifying drafts must not discard the history that was just read: those runs stay counted as failures until the next attempt.
+  const draftRequest: GitHubRequest = !options.segments ? request : async (path, init, opts) => {
+    check();
+    try { return await baseRequest(path, init, { ...opts, check }); }
+    catch (error) { if (!(error instanceof QuotaDeferred) && hardFailure(error)) { failure ??= error; attempt.abort(failure); } throw error; }
+  };
   async function ci() {
     const path = `/repos/${repository}/actions/runs?created=${encodeURIComponent(`${historyRange.since}..${historyRange.until}`)}`;
     const completedPath = `${path}&status=completed&per_page=100`;
-    // Partitioned loads read pages per window, so page 1 here only supplies total_count: ask for one row once history is known to be large.
-    const canPartition = Boolean(options.partitionCi) && historyEnd - historyStart > day;
-    const probe = canPartition && (options.previous?.runs.length ?? 0) > 1000;
-    const first = cached || probe ? null : await request(`${completedPath}&page=1`, undefined, { volatile: historyEnd >= now.getTime() - 60_000 });
-    const completed = cached ? cached.records.runs.length : probe ? options.previous!.runs.length : countSchema.parse(first!.body).total_count;
+    // A segmented load reads verified pieces of the history itself and needs no whole-range probe; otherwise page 1 supplies total_count.
+    const segmented = !cached && Boolean(options.partitionCi && options.segments);
+    const first = cached || segmented ? null : await request(`${completedPath}&page=1`, undefined, { volatile: historyEnd >= now.getTime() - 60_000 });
+    const completed = cached ? cached.records.runs.length : segmented ? 0 : countSchema.parse(first!.body).total_count;
     function summary(total: number, successful: number) {
       if (total < 0 || successful > total) throw new Error("GitHub run counts changed during refresh; try again.");
       return {
@@ -363,46 +361,22 @@ export async function loadMetrics(repository: string, token: string | undefined,
     }
     try {
       async function completeHistory() {
-        if (!canPartition || completed <= 1000) return history(historyStart, historyEnd, probe ? undefined : first!);
-        const windows: [number, number][] = [];
-        for (let start = historyStart; start <= historyEnd;) {
-          const weekEnd = (Math.floor(start / (7 * day)) + 1) * 7 * day - 1;
-          // Only the open week is cut into days: closed windows keep stable cache keys and only today's window ends at `now`.
-          const openDay = Math.floor(historyEnd / day) * day;
-          const unit = start >= openDay ? 6 * 3_600_000 : day;
-          const finish = Math.min(historyEnd, weekEnd > historyEnd ? (Math.floor(start / unit) + 1) * unit - 1 : weekEnd);
-          windows.push([start, finish]);
-          start = finish + 1;
-        }
-        const reuse = options.reuse, stored = options.previous?.runs, current = now.getTime();
-        // Accepted staleness: runs older than 48 h can still change (reruns) but are revalidated only hourly.
-        const reusable = ([start, finish]: [number, number]) => Boolean(reuse && stored && finish < current - 2 * day && Date.parse(reuse.coverage.since) <= start && finish <= Date.parse(reuse.coverage.until) && current - (reuse.checked.get(`${start}-${finish}`) ?? -Infinity) < (finish < current - 7 * day ? 6 : 1) * 3_600_000);
-        // Progress counts only windows that hit the network, so routine refreshes that reuse stored history report little.
-        const progress = { runs: 0, done: 0, total: windows.filter((window) => !reusable(window)).length };
-        const report = () => { if (progress.total) { result.loading = { ...progress }; options.onProgress?.({ ...result }); } };
-        const load = async (window: [number, number]) => {
-          const [start, finish] = window;
-          if (reusable(window)) {
-            return new Map(stored!.filter((row) => { const time = Date.parse(row.created_at); return time >= start && time <= finish; }).map((row) => [row.id, row]));
-          }
-          const rows = await history(start, finish);
-          reuse?.checked.set(`${start}-${finish}`, current);
-          progress.runs += rows.size;
-          progress.done++;
-          report();
-          return rows;
-        };
-        report();
-        // Read the active tail after closed windows so its pages cannot queue behind old history.
-        const results = await Promise.all(windows.slice(0, -1).map(load));
-        results.push(await load(windows[windows.length - 1]));
-        const combined = new Map<number, z.infer<typeof runSchema>>();
-        for (const result of results) for (const [id, row] of result) {
-          if (combined.has(id)) throw new Error("GitHub returned overlapping CI search results.");
-          combined.set(id, row);
-        }
-        if (completed <= 1000 && combined.size !== completed) throw new Error("GitHub run counts changed during refresh.");
-        return combined;
+        if (!segmented) return history(historyStart, historyEnd, first!);
+        const { segments } = options;
+        const loader = createHistoryLoader({
+          repository, request, store: segments!.store, start: historyStart, end: historyEnd, previous: options.previous?.runs, coverage: segments!.coverage,
+          budget: segments!.budget, reservation: segments!.reservation, forceRecent: segments!.forceRecent,
+          onProgress: (state) => {
+            segments!.onWindows?.(state);
+            result.loading = { runs: state.runs, done: state.stored, total: state.total };
+            options.onProgress?.({ ...result });
+          },
+        });
+        try { await loader.run(); }
+        finally { segments!.onStats?.(loader.stats()); }
+        const assembled = loader.assemble();
+        historyQuality = { staleWindows: assembled.staleWindows, oldestDataAt: assembled.oldestDataAt, windows: loader.summary() };
+        return assembled.rows;
       }
       const rows = cached
         ? new Map(cached.records.runs.filter((row) => bucket(row.created_at) >= 0).map((row) => [row.id, row]))
@@ -415,7 +389,7 @@ export async function loadMetrics(repository: string, token: string | undefined,
         if (run.draftDeferred !== undefined) return;
         if (options.localOnly || scheduled >= 60) { unchecked++; return; }
         scheduled++;
-        try { run.draftDeferred = await classifyDraft(run, repository, request, options.draftRules); }
+        try { run.draftDeferred = await classifyDraft(run, repository, draftRequest, options.draftRules); }
         catch { signal.throwIfAborted(); unchecked++; }
       }));
       historyData.runs = [...rows.values()];
@@ -431,15 +405,17 @@ export async function loadMetrics(repository: string, token: string | undefined,
         totals[index].value++;
         if (state === "success") passed[index]++;
       }
+      uncheckedDrafts = unchecked;
       if (unchecked) options.onWarning?.(`${unchecked} draft-rejection candidates could not be verified; retained as failures.`);
       return { metric: { ...summary(Object.values(outcomes).reduce((sum, count) => sum + count, 0) - (outcomes.cancelled ?? 0) - (outcomes.skipped ?? 0) - (outcomes.deferred_draft ?? 0), outcomes.success ?? 0), series: totals.map((point, index) => ({
         date: point.date, value: point.value === 0 ? null : passed[index] / point.value * 100,
       })), seriesError: null, ...(unchecked ? { detail: `${summary(totals.reduce((sum, point) => sum + point.value, 0), outcomes.success ?? 0).detail} · ${unchecked} draft candidates unverified (counted as failures)` } : {}) }, outcomes };
     } catch (error) {
       signal.throwIfAborted();
-      options.onWarning?.(error instanceof Error && error.name !== "ZodError" ? error.message : "Invalid GitHub CI response");
+      // A budget pause is not a failure: the caller keeps what was stored and waits, and reports it once.
+      if (!(error instanceof QuotaDeferred)) { options.onFailure?.(error); options.onWarning?.(error instanceof Error && error.name !== "ZodError" ? error.message : "Invalid GitHub CI response"); }
       // Large fallback counts can be truncated; never turn them into a precise pass rate.
-      if (completed > 1000 || historyRange.since !== since || historyRange.until !== range.until) throw new Error("GitHub complete CI history could not be loaded. Retry on the next refresh.");
+      if (segmented || completed > 1000 || historyRange.since !== since || historyRange.until !== range.until) throw error instanceof QuotaDeferred || (segmented && error instanceof Error && error.name !== "ZodError" && error.message.startsWith("GitHub")) ? error : new Error("GitHub complete CI history could not be loaded. Retry on the next refresh.");
       return incomplete("Unable to load complete CI history and outcome breakdown. Retry on the next refresh.");
     }
   }
@@ -464,9 +440,9 @@ export async function loadMetrics(repository: string, token: string | undefined,
     commitActivity: { commits: null, additions: null, deletions: null, branch: null, error: null },
     reviewQueue: { total: null, items: [], error: null }, production: { deployment: null, error: null }, pending: [...pending],
   };
-  async function settle(key: string, operation: Promise<Partial<Metrics>>, failure: (reason: unknown) => Partial<Metrics>) {
+  async function settle(key: string, operation: Promise<Partial<Metrics>>, failure: (reason: unknown) => Partial<Metrics> | Promise<Partial<Metrics>>) {
     try { Object.assign(result, await operation); }
-    catch (reason) { Object.assign(result, failure(reason)); }
+    catch (reason) { Object.assign(result, await failure(reason)); }
     pending.splice(pending.indexOf(key), 1);
     result.pending = [...pending];
     if (!pending.includes("ci")) delete result.loading;
@@ -481,7 +457,7 @@ export async function loadMetrics(repository: string, token: string | undefined,
     if (!deferred) options.onProgress?.({ ...result });
   }
   let commitsComplete = false;
-  const commits = cached ? Promise.resolve(summarizeCommitActivity(cached.records.commits.filter((row) => {
+  const startCommits = () => cached ? Promise.resolve(summarizeCommitActivity(cached.records.commits.filter((row) => {
     const time = Date.parse(row.committedDate);
     return time >= cutoff && time <= end;
   }), cached.records.branch)) : loadCommitActivity(repository, token, historyRange.since, historyRange.until, request, (rows, branch, head) => {
@@ -489,19 +465,83 @@ export async function loadMetrics(repository: string, token: string | undefined,
     historyData.branch = branch;
     historyData.head = head;
   }, options.previous).then(() => summarizeCommitActivity(historyData.commits!.filter((row) => Date.parse(row.committedDate) >= cutoff && Date.parse(row.committedDate) <= end), historyData.branch!));
-  await Promise.all([
-    settle("deployments", deployments().then((deployments) => ({ deployments })), (reason) => ({ deployments: failedMetric("deployments", reason) })),
-    settle("pullRequests", pullRequests().then((pullRequests) => ({ pullRequests })), (reason) => ({ pullRequests: failedMetric("pullRequests", reason) })),
-    settle("ci", ci().then(({ metric: ci, outcomes: ciOutcomes }) => ({ ci, ciOutcomes })), (reason) => ({ ci: failedMetric("ci", reason), ciOutcomes: null })),
-    settle("reviewQueue", reviews().then((reviewQueue) => ({ reviewQueue })), (reason) => ({ reviewQueue: { total: null, items: [], error: errorMessage(reason) } })),
-    settle("production", production().then((production) => ({ production })), (reason) => ({ production: { deployment: null, error: errorMessage(reason) } })),
-    settle("pullRequestsCreated", pullRequests(true).then((pullRequestsCreated) => ({ pullRequestsCreated })), (reason) => ({ pullRequestsCreated: failedMetric("pullRequestsCreated", reason) })),
-    settle("commitActivity", commits.then((commitActivity) => { commitsComplete = true; return { commitActivity }; }), (reason) => ({ commitActivity: { commits: null, additions: null, deletions: null, branch: null, error: errorMessage(reason) } })),
-  ]);
-  if (deferred) throw deferred;
+  // Sources the budget cannot reload are carried from the last published history, labelled with the time of the complete load they came from.
+  const carry = options.carry;
+  const carriedNow: Record<string, number> = {};
+  let blocked = false;
+  const carryAsOf = (source: CarriedSource) => {
+    // The stored history must reach back to the start of this history (a day of slack: histories rebuilt from a saved snapshot start mid-day).
+    if (!carry || carry.coverage.since - historyStart >= day) return null;
+    const asOf = carry.carried[source] ?? carry.asOf;
+    return now.getTime() - asOf <= carryMaxAge ? asOf : null;
+  };
+  const dateText = (time: number) => new Date(time).toISOString().slice(0, 10);
+  const bucketStart = (index: number) => (calendarDay ? cutoff : anchor) + index * range.bucketMs;
+  /** Buckets that start after `asOf` hold no data of that source: null, never zero. */
+  const nullAfter = <T extends { date: string; value: number | null }>(series: T[] | null | undefined, asOf: number) => series?.map((point, index) => bucketStart(index) >= asOf ? { date: point.date, value: null } : point) ?? null;
+  const carriedMetric = <T extends { detail: string; series: { date: string; value: number | null }[] | null }>(metric: T, asOf: number): T => ({ ...metric, detail: `${metric.detail} · carried from ${dateText(asOf)}`, series: nullAfter(metric.series, asOf) });
+  /** The failure handler of one source: carried from the last published history when the quota deferred it and the carry is allowed, otherwise `fallback`. */
+  function carrying(source: CarriedSource, build: (asOf: number) => Partial<Metrics> | Promise<Partial<Metrics>>, fallback: (reason: unknown) => Partial<Metrics>) {
+    return async (reason: unknown) => {
+      const asOf = reason instanceof QuotaDeferred ? carryAsOf(source) : null;
+      if (asOf === null) {
+        if (reason instanceof QuotaDeferred) blocked = true;
+        else if (options.segments && !cached && (source === "deployments" || source === "commitActivity")) options.onFailure?.(reason);
+        return fallback(reason);
+      }
+      carriedNow[source] = asOf;
+      return build(asOf);
+    };
+  }
+  const unavailableCreated = { value: null, detail: "Created PR count unavailable until the GitHub budget allows a reload", error: null, series: null, seriesError: null };
+  /** The other sources spend only what the tail reservation leaves (and nothing inside a gate of their own) while a carried value exists; the Actions history never waits for them. */
+  const guarded = <T,>(source: CarriedSource, work: () => Promise<T>): Promise<T> => {
+    const stage = options.otherStage;
+    if (stage && carryAsOf(source) !== null) {
+      const held = stage.held();
+      if (held || !stage.fits(1 + stage.reservation)) { const error = held ?? stage.pause(); deferred ??= error; return Promise.reject(error); }
+    }
+    return discretionary.run(!!stage && carryAsOf(source) !== null, work);
+  };
+  const others = () => [
+    settle("deployments", guarded("deployments", () => deployments()).then((deployments) => ({ deployments })), carrying("deployments", async (asOf) => ({ deployments: carriedMetric(await deployments(carry!.records.deployments), asOf) }), (reason) => ({ deployments: failedMetric("deployments", reason) }))),
+    settle("pullRequests", guarded("pullRequests", () => pullRequests()).then((pullRequests) => ({ pullRequests })), carrying("pullRequests", (asOf) => ({ pullRequests: carriedMetric(carry!.metrics.pullRequests, asOf) }), (reason) => ({ pullRequests: failedMetric("pullRequests", reason) }))),
+    settle("reviewQueue", guarded("reviewQueue", () => reviews()).then((reviewQueue) => ({ reviewQueue })), carrying("reviewQueue", () => ({ reviewQueue: carry!.metrics.reviewQueue }), (reason) => ({ reviewQueue: { total: null, items: [], error: errorMessage(reason) } }))),
+    settle("production", guarded("production", () => production()).then((production) => ({ production })), carrying("production", () => ({ production: carry!.metrics.production }), (reason) => ({ production: { deployment: null, error: errorMessage(reason) } }))),
+    settle("pullRequestsCreated", guarded("pullRequestsCreated", () => pullRequests(true)).then((pullRequestsCreated) => ({ pullRequestsCreated })), carrying("pullRequestsCreated", () => ({
+      pullRequestsCreated: carry!.metrics.range.since === range.since && carry!.metrics.range.until === range.until ? carry!.metrics.pullRequestsCreated : unavailableCreated,
+    }), (reason) => ({ pullRequestsCreated: failedMetric("pullRequestsCreated", reason) }))),
+    settle("commitActivity", guarded("commitActivity", () => startCommits()).then((commitActivity) => { commitsComplete = true; return { commitActivity }; }), carrying("commitActivity", () => {
+      const records = carry!.records;
+      Object.assign(historyData, { commits: records.commits, branch: records.branch, head: records.head });
+      commitsComplete = true;
+      return { commitActivity: summarizeCommitActivity(records.commits.filter((row) => Date.parse(row.committedDate) >= cutoff && Date.parse(row.committedDate) <= end), records.branch) };
+    }, (reason) => ({ commitActivity: { commits: null, additions: null, deletions: null, branch: null, error: errorMessage(reason) } }))),
+  ];
+  const ciStage = () => settle("ci", ci().then(({ metric: ci, outcomes: ciOutcomes }) => ({ ci, ciOutcomes })), (reason) => { if (reason instanceof QuotaDeferred) { blocked = true; deferred ??= reason; } return { ci: failedMetric("ci", reason), ciOutcomes: null }; });
+  if (options.segments && !cached) {
+    // Actions history first, so the other sources can never spend the requests it needs; a deferral there publishes nothing.
+    await ciStage();
+    if (deferred) throw deferred;
+    await Promise.all(others());
+  } else await Promise.all([...others(), ciStage()]);
+  if (deferred && (blocked || !carry)) throw deferred;
+  if (deferred) options.onDeferred?.(deferred, "other");
+  const nullSources = (sources: Record<string, number>) => {
+    if (sources.deployments !== undefined) result.deployments = { ...result.deployments, series: nullAfter(result.deployments.series, sources.deployments) };
+    if (sources.commitActivity !== undefined && result.trends) result.trends = { ...result.trends, commits: nullAfter(result.trends.commits, sources.commitActivity) ?? undefined, lines: nullAfter(result.trends.lines, sources.commitActivity) ?? undefined };
+  };
+  if (cached) { if (options.carriedSources) nullSources(options.carriedSources); if (cached.metrics.quality) result.quality = cached.metrics.quality; }
+  else nullSources(carriedNow);
   if (options.localOnly && cached?.records.runs.some((run) => draftCandidate(run, options.draftRules) && run.draftDeferred === undefined)) result.pending = [...(result.pending ?? []), "ci"];
   if (options.localOnly && result.pullRequestsCreated.value === null && !result.pullRequestsCreated.error) result.pending = [...(result.pending ?? []), "pullRequestsCreated"];
-  // Only a complete load is stored: a stored coverage claims deployments and commits for its whole span.
-  if (!cached && result.deployments.error === null && result.ciOutcomes !== null && commitsComplete) onHistory?.(historicalRecordsSchema.parse(historyData));
+  if (options.segments && !cached && historyQuality) {
+    const staleSources = Object.entries(carriedNow).map(([source, asOf]) => ({ source, asOf: new Date(asOf).toISOString() }));
+    const degraded = historyQuality.staleWindows > 0 || staleSources.length > 0 || uncheckedDrafts > 0;
+    result.quality = { state: degraded ? "degraded" : "ok", staleWindows: historyQuality.staleWindows, staleSources, oldestDataAt: historyQuality.oldestDataAt === null ? null : new Date(historyQuality.oldestDataAt).toISOString(),
+      windows: { stored: historyQuality.windows.stored, total: historyQuality.windows.total }, ...(uncheckedDrafts ? { uncheckedDrafts } : {}) };
+  }
+  // Only a complete load (or one whose missing sources are carried from a complete one) is stored: a stored coverage claims deployments and commits for its whole span.
+  if (!cached && result.deployments.error === null && result.ciOutcomes !== null && commitsComplete) onHistory?.(historicalRecordsSchema.parse(historyData), { carried: carriedNow });
   return result;
 }

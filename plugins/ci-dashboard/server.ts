@@ -8,7 +8,10 @@ import { setTimeout as delay } from "node:timers/promises";
 import { defineRpcContract, type BbPluginApi, type PluginRpcHandlers, type PluginSettingDescriptors } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { minimumDate, rangeInputSchema, rangeSchema, resolveRange, type RangeInput, type DateRange } from "./date-range";
-import { githubRequest, historicalRecordsSchema, loadMetrics, metricsSchema, repositorySchema, type GitHubRequest, type GitHubResponse, type HistoricalRecords, type Metrics } from "./metrics";
+import { githubRequest, historicalRecordsSchema, loadMetrics, metricsSchema, repositorySchema, revalidateHistory, type GitHubRequest, type GitHubResponse, type HistoricalRecords, type Metrics, type Quality, type Refresh } from "./metrics";
+import { clearSegments, createSegmentStore, pruneSegments, segmentMigrations, SETTLE, UNIT_SENDS } from "./ci-history-segments";
+import type { HistoryBudget } from "./ci-history-loader";
+import type { GitHubPause } from "./github-usage";
 import { resolveGithubToken } from "./auth";
 import { dispatchProduction, productionTargetFrom } from "./production";
 import { githubRepository, repositoriesSettingSchema, splitRepositories, uniqueRepositories } from "./repositories";
@@ -139,6 +142,7 @@ export default async function plugin(bb: BbPluginApi) {
       "ALTER TABLE repository_history ADD COLUMN last_used_at INTEGER NOT NULL DEFAULT 0",
       ...jobMigrations,
       ...quotaMigrations,
+      ...segmentMigrations,
     ]);
     database.prepare("UPDATE github_responses SET last_used_at = checked_at WHERE last_used_at = 0").run();
     database.prepare("UPDATE repository_history SET last_used_at = ? WHERE last_used_at = 0").run(Date.now());
@@ -152,7 +156,13 @@ export default async function plugin(bb: BbPluginApi) {
     clean(true);
   }
   const repositoryPending = new Map<string, Promise<Metrics>>();
-  const historySchema = z.object({ metrics: metricsSchema, records: historicalRecordsSchema, coverage: rangeSchema, checkedAt: z.number(), authSource: dashboardSchema.shape.authSource.optional(), projectName: z.string().nullable().optional() });
+  const historySchema = z.object({
+    metrics: metricsSchema, records: historicalRecordsSchema, coverage: rangeSchema, checkedAt: z.number(), authSource: dashboardSchema.shape.authSource.optional(), projectName: z.string().nullable().optional(),
+    /** Sources carried from an earlier complete load, with the time of that load; cleared by a real load of the source. */
+    carried: z.record(z.string(), z.number()).optional(),
+    /** Set when this history replaced one older than a day: observers do not announce events of runs before it individually. `catchUpFrom` is the check time of the replaced history. */
+    catchUpBefore: z.number().optional(), catchUpFrom: z.number().optional(),
+  });
   type RepositoryHistory = z.infer<typeof historySchema>;
   let lastStarted = 0;
   let repositoryList: { configuration: string; names: string[] } | null = null;
@@ -160,8 +170,16 @@ export default async function plugin(bb: BbPluginApi) {
   const pending = new Map<string, Promise<DashboardData>>();
   // Finished full collections, so a forced refresh right after one returns it instead of repeating ~150 requests.
   const recentFull = new Map<string, { at: number; result: DashboardData }>();
-  // Per repository window verification times: old windows are revalidated hourly, not every cycle.
-  const windowChecks = new Map<string, Map<string, number>>();
+  // Per repository wait after a budget pause: background callers return the stored snapshot until it passes; progress of the running attempt for the status line.
+  type Gate = { pause: GitHubPause; reason: string; until: number };
+  const gates = new Map<string, Gate>();
+  const attemptProgress = new Map<string, { stored: number; total: number }>();
+  /** Wait state is kept per repository and stage: a pause of the other sources never stops the Actions tail, and only an Actions pause (or a failure) holds back the repository's snapshot. */
+  const gateKey = (config: string, repository: string, stage: "actions" | "other" = "actions") => JSON.stringify(stage === "actions" ? [config, repository] : [config, repository, stage]);
+  /** Sends of the tail stage in the last attempt per repository: the next attempt keeps that many free for its tail reads. */
+  const lastTail = new Map<string, number>();
+  /** Backoff after a failed background attempt: one minute, doubling to half an hour, reset by a success. */
+  const failures = new Map<string, number>();
   let nextCleanup = 0;
   // When a range older than the 90-day preset was last requested; stored history deeper than that is trimmed after a week without one.
   // Persisted so a restart does not reset the clock; the first run grants a full grace period.
@@ -182,14 +200,16 @@ export default async function plugin(bb: BbPluginApi) {
     lastClean = Date.now();
     if (compact) nextCleanup = Date.now() + 3_600_000;
     try {
-      cleanupCache(database, repositoryList?.names, compact && pending.size === 0 && repositoryPending.size === 0, Date.now() - lastDeepAt >= deepIdleMs ? shallowFloor() : undefined);
+      const floor = Date.now() - lastDeepAt >= deepIdleMs ? shallowFloor() : undefined;
+      cleanupCache(database, repositoryList?.names, compact && pending.size === 0 && repositoryPending.size === 0, floor);
+      pruneSegments(database, { active: repositoryList?.names, floor: floor ? Date.parse(floor) : undefined });
     } catch { bb.log.warn("Cache maintenance failed; a later cleanup will retry without interrupting metrics."); }
   }
   function currentTimings(result: DashboardData) {
     return result.repositories.every((repo) => !repo.ciInsights || (repo.trends?.workflows?.every((workflow) => workflow.events) && repo.ciInsights.workflows.every((workflow) => workflow.events) && repo.ciInsights.timing.basis === "success" && repo.ciInsights.draftPolicy === "job-evidence-v1"));
   }
-  function touchSnapshot(result: DashboardData, selection: string, config: string) {
-    database.prepare("UPDATE dashboard_snapshots SET refreshed_at = ? WHERE selection = ? AND configuration = ?").run(Date.now(), selection, config);
+  function touchSnapshot(result: DashboardData, selection: string, config: string, touch = true) {
+    if (touch) database.prepare("UPDATE dashboard_snapshots SET refreshed_at = ? WHERE selection = ? AND configuration = ?").run(Date.now(), selection, config);
     for (const repo of result.repositories) database.prepare("UPDATE repository_history SET last_used_at = ? WHERE repository = ? AND configuration = ?").run(Date.now(), repo.repository, config);
     return result;
   }
@@ -223,12 +243,43 @@ export default async function plugin(bb: BbPluginApi) {
     generation++;
     repositoryList = null;
     recentFull.clear();
-    windowChecks.clear();
+    gates.clear();
+    lastTail.clear();
+    failures.clear();
+    attemptProgress.clear();
+    clearSegments(database);
     database.prepare("DELETE FROM dashboard_snapshots").run();
     database.prepare("DELETE FROM repository_history").run();
     database.prepare("DELETE FROM github_responses").run();
     bb.realtime.publish("configuration-changed", {});
   });
+  type CollectOutcome = { deferred: Set<string>; placeholders: Set<string> };
+  const describeQuality = (quality: Quality) => [
+    ...quality.staleSources.map((item) => `${item.source} carried from ${item.asOf.slice(0, 10)}`),
+    ...(quality.staleWindows ? [`${quality.staleWindows} of ${quality.windows.total} history windows older than their fresh bound`] : []),
+    ...(quality.uncheckedDrafts ? [`${quality.uncheckedDrafts} draft candidates unverified`] : []),
+  ].join("; ") || "data older than its fresh bound";
+  /** Wait information for one repository: the gate while a pause lasts, else the quality of the snapshot being shown. */
+  function refreshOf(config: string, repo: Metrics, placeholder: boolean): Refresh {
+    const id = gateKey(config, repo.repository), gate = gates.get(id), waiting = !!gate && gate.until > Date.now();
+    const windows = attemptProgress.get(id) ?? repo.quality?.windows ?? null;
+    const until = waiting ? new Date(gate!.until).toISOString() : null;
+    if (placeholder) return { state: "catching-up", reason: waiting ? gate!.reason : null, until, windows };
+    if (waiting) return { state: "waiting", reason: gate!.reason, until, windows };
+    if (repo.quality?.state === "degraded") return { state: "degraded", reason: describeQuality(repo.quality), until: null, windows: repo.quality.windows };
+    return { state: "ok", reason: null, until: null, windows: null };
+  }
+  async function joinRefresh(data: DashboardData, placeholders?: ReadonlySet<string>): Promise<DashboardData> {
+    const config = configuration(await settings.get());
+    const known = repositoryList?.configuration === config ? repositoryList.names : null;
+    // A configured repository with nothing stored is shown as a placeholder next to the completed ones, in configured order.
+    const missing = known ? known.filter((name) => !data.repositories.some((repo) => repo.repository === name)) : [];
+    const range = data.repositories[0]?.range ?? resolveRange(null);
+    const all = [...data.repositories, ...missing.map((name) => ({ ...placeholderMetrics(name, range), projectName: null }))];
+    if (known) all.sort((a, b) => known.indexOf(a.repository) - known.indexOf(b.repository));
+    const empty = (repo: Metrics) => repo.ciOutcomes === null && repo.ci.detail === "No data yet";
+    return { ...data, repositories: all.map((repo) => ({ ...repo, refresh: refreshOf(config, repo, (placeholders?.has(repo.repository) ?? false) || empty(repo)) })) };
+  }
   async function metrics(input: RangeInput, force = false): Promise<DashboardData> {
     const version = generation;
     const values = await settings.get();
@@ -237,14 +288,21 @@ export default async function plugin(bb: BbPluginApi) {
     const key = `${version}:${config}:${selection}`;
     const pendingKey = JSON.stringify([key, force]);
     const existing = pending.get(pendingKey);
-    if (existing) return existing;
+    if (existing) return joinRefresh(await existing);
     const recent = force ? recentFull.get(key) : undefined;
-    if (recent && Date.now() - recent.at < 60_000 && !quota.usage().backgroundPause) return recent.result;
+    if (recent && Date.now() - recent.at < 60_000 && !quota.usage().backgroundPause) return joinRefresh(recent.result);
     const histories: Record<string, HistoricalRecords> = {};
-    const request = collect(input, values, histories, force, version).then((result) => {
-      if (!controller.signal.aborted && version === generation) {
+    const outcome: CollectOutcome = { deferred: new Set(), placeholders: new Set() };
+    const request = collect(input, values, histories, force, version, outcome).then(async (result) => {
+      // An attempt that published nothing leaves the stored snapshot (updatedAt and refreshed_at included) as it is; placeholders are never stored.
+      // A failed Actions history (no outcomes) never replaces a stored good row either: the reader keeps the last good numbers and their times.
+      const failedRequired = result.repositories.some((repo) => !outcome.deferred.has(repo.repository) && ((repo.ciOutcomes === null && repo.ci.error !== null) || repo.deployments.error !== null || repo.commitActivity.error !== null));
+      const keepStored = failedRequired && !!database.prepare("SELECT 1 FROM dashboard_snapshots WHERE selection = ? AND configuration = ?").get(selection, config);
+      // A repository that has nothing yet is not stored (its placeholder is made on read): the completed ones are, whatever another one still waits for.
+      const completed: DashboardData = { ...result, repositories: result.repositories.filter((repo) => !outcome.placeholders.has(repo.repository)) };
+      if (!controller.signal.aborted && version === generation && !failedRequired && completed.repositories.length && result.repositories.some((repo) => !outcome.deferred.has(repo.repository))) {
         database.prepare("INSERT INTO dashboard_snapshots (selection, configuration, data, refreshed_at, history) VALUES (?, ?, ?, ?, ?) ON CONFLICT(selection) DO UPDATE SET configuration = excluded.configuration, data = excluded.data, refreshed_at = excluded.refreshed_at, history = excluded.history")
-          .run(selection, config, JSON.stringify(result), Date.now(), compress(JSON.stringify(histories)));
+          .run(selection, config, JSON.stringify(completed), Date.now(), compress(JSON.stringify(histories)));
         // A history is reported only by a repository that completed a full collection.
         if (result.repositories.length && Object.keys(histories).length === result.repositories.length) {
           for (const [stale, entry] of recentFull) if (Date.now() - entry.at >= 60_000) recentFull.delete(stale);
@@ -253,10 +311,11 @@ export default async function plugin(bb: BbPluginApi) {
         // shortcut: retain eight recent ranges; increase if revisiting more ranges becomes common.
         clean();
       }
+      if (keepStored && !force) return (await snapshotRead(input, false)) ?? result;
       return result;
     });
     pending.set(pendingKey, request);
-    try { return await request; }
+    try { return await joinRefresh(await request, outcome.placeholders); }
     catch (error) {
       if (!(error instanceof QuotaDeferred)) throw error;
       const snapshot = await handlers.snapshot(input);
@@ -289,7 +348,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (!discoveryError) projectIds = linked;
     return { names: uniqueRepositories(repositories), projectNames, discoveryError };
   }
-  async function collect(input: RangeInput, values: Awaited<ReturnType<typeof settings.get>>, histories: Record<string, HistoricalRecords>, force: boolean, version: number): Promise<DashboardData> {
+  async function collect(input: RangeInput, values: Awaited<ReturnType<typeof settings.get>>, histories: Record<string, HistoricalRecords>, force: boolean, version: number, outcome: CollectOutcome): Promise<DashboardData> {
     const range = resolveRange(input);
     markDeep(range);
     const { names, projectNames, discoveryError } = await discover(values);
@@ -299,13 +358,34 @@ export default async function plugin(bb: BbPluginApi) {
       clean();
     }
     return {
-      repositories: await Promise.all(names.map(async (repo) => ({
-        ...await collectRepository(repo, input, range, values, token, force, version, projectNames.get(repo.toLowerCase()) ?? null, source, (records) => { histories[repo] = records; }, names),
-        projectName: projectNames.get(repo.toLowerCase()) ?? null,
-      }))),
+      repositories: await Promise.all(names.map(async (repo) => {
+        const projectName = projectNames.get(repo.toLowerCase()) ?? null;
+        try {
+          return { ...await collectRepository(repo, input, range, values, token, force, version, projectName, source, (records) => { histories[repo] = records; }, names), projectName };
+        } catch (error) {
+          // One repository waiting for budget must not hold back the others: it keeps its stored numbers (or, on a first run, a placeholder).
+          if (!(error instanceof QuotaDeferred)) throw error;
+          outcome.deferred.add(repo);
+          const stored = (await snapshotRead(input, false))?.repositories.find((item) => item.repository === repo);
+          if (stored) return stored;
+          outcome.placeholders.add(repo);
+          return { ...placeholderMetrics(repo, range), projectName };
+        }
+      })),
       authSource: source,
       discoveryError,
     };
+  }
+  /** What a repository shows before its first snapshot exists; never stored. */
+  function placeholderMetrics(repository: string, range: DateRange): Metrics {
+    const empty = { value: null, detail: "No data yet", error: null, series: null, seriesError: null };
+    return { repository, updatedAt: new Date().toISOString(), range, deployments: empty, pullRequests: empty, ci: empty, pullRequestsCreated: empty, ciOutcomes: null,
+      commitActivity: { commits: null, additions: null, deletions: null, branch: null, error: null }, reviewQueue: { total: null, items: [], error: null }, production: { deployment: null, error: null } };
+  }
+  /** The sources a stored snapshot carried and the time each was read (its quality says so), so a history rebuilt from it keeps the original times. */
+  function carriedOf(metrics: Metrics): Record<string, number> | undefined {
+    const sources = metrics.quality?.staleSources ?? [];
+    return sources.length ? Object.fromEntries(sources.map((item) => [item.source, Date.parse(item.asOf)])) : undefined;
   }
   function readHistory(repository: string, config: string): RepositoryHistory | undefined {
     const row = database.prepare("SELECT data FROM repository_history WHERE repository = ? AND configuration = ?").get(repository, config) as { data: string | Uint8Array } | undefined;
@@ -322,20 +402,70 @@ export default async function plugin(bb: BbPluginApi) {
         const metrics = dashboard.repositories.find((repo) => repo.repository === repository);
         const records = z.record(repositorySchema, historicalRecordsSchema).parse(JSON.parse(decompress(snapshot.history)))[repository];
         if (metrics && records && (!best || Date.parse(metrics.range.until) - Date.parse(metrics.range.since) > Date.parse(best.coverage.until) - Date.parse(best.coverage.since))) {
-          best = { metrics, records, coverage: metrics.range, checkedAt: Date.parse(metrics.updatedAt), authSource: dashboard.authSource };
+          const carried = carriedOf(metrics);
+          best = { metrics, records, coverage: metrics.range, checkedAt: Date.parse(metrics.updatedAt), authSource: dashboard.authSource, ...(carried ? { carried } : {}) };
         }
       } catch { /* Ignore incomplete legacy history. */ }
     }
     if (best && !controller.signal.aborted) database.prepare("INSERT INTO repository_history (repository, configuration, data, last_used_at) VALUES (?, ?, ?, ?) ON CONFLICT(repository, configuration) DO NOTHING").run(repository, config, compress(JSON.stringify(best)), Date.now());
     return best;
   }
+  /** Sets the wait of a repository from a budget pause: the time the next unit of work fits the rolling hour (read from the actual send times), and never less than one refresh interval. A unit larger than the budget can ever hold is a configuration fault: it is checked again after an hour, not retried. */
+  function setGate(id: string, repository: string, error: QuotaDeferred, token: string | undefined, ttl: number, stage: "actions" | "other" = "actions") {
+    const at = Date.now(), pause = error.pause;
+    const capacity = quota.backgroundCapacity(token);
+    const free = pause.reason === "live-headroom" || pause.reason === "hourly-cap" ? quota.slotsFreeAt(UNIT_SENDS, "background", token) : pause.until;
+    const never = stage === "actions" && (UNIT_SENDS > capacity || free === Infinity);
+    const gate: Gate = { pause, reason: never ? `capacity (a unit of ${UNIT_SENDS} requests, background budget ${capacity} an hour)` : pause.reason, until: never ? at + 3_600_000 : Math.max(at + ttl, Number.isFinite(free) ? free : at + 3_600_000) };
+    gates.set(id, gate);
+    // One line per wait, not one per retry: nothing is started again before `until`.
+    bb.log.info(`CI ${stage === "other" ? "sources" : "history"} for ${repository} waits for the GitHub budget (${gate.reason}) until ${new Date(gate.until).toISOString()}.`);
+  }
+  /** The class of a failure, for the gate reason: the log line keeps the message. */
+  function errorKind(error: unknown) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (error instanceof Error && error.name === "ZodError") return "parse";
+    if (/Run counts changed|Incomplete run history|outside the time window|overlapping|more than 1,000|run history is (incomplete|too old)/i.test(message)) return "pagination";
+    if (/^GitHub (returned|rate limit)/.test(message)) return "http";
+    if (error instanceof Error && (error.name === "TimeoutError" || /fetch failed|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket/i.test(`${message} ${String(error.cause ?? "")}`))) return "network";
+    return "unknown";
+  }
+  /** A failed background attempt waits out a backoff of its own (and keeps the previous snapshot): no repository retries every tick. */
+  function setErrorGate(id: string, repository: string, error: unknown) {
+    const at = Date.now(), delay = Math.min(30 * 60_000, (failures.get(id) ?? 30_000) * 2);
+    failures.set(id, delay);
+    const gate: Gate = { pause: { reason: "github", until: at + delay }, reason: `error:${errorKind(error)}`, until: at + delay };
+    gates.set(id, gate);
+    bb.log.warn(`CI history for ${repository} failed (${gate.reason}); the next attempt is not before ${new Date(gate.until).toISOString()}. ${error instanceof Error ? error.message : String(error)}`.slice(0, 400));
+  }
+  /**
+   * One attempt per repository, cache path included: a selection that arrives while another runs waits for it and looks again when it settles, and only the one that
+   * finds no flight registers its own, synchronously, before anything else awaits. Everything after (gate, stored state, plan, requests) runs under that flight.
+   */
   async function collectRepository(repository: string, input: RangeInput, range: DateRange, values: Awaited<ReturnType<typeof settings.get>>, token: string | undefined, force: boolean, version: number, projectName: string | null, authSource: DashboardData["authSource"], onHistory: (records: HistoricalRecords) => void, order: string[]): Promise<Metrics> {
+    const key = JSON.stringify([version, configuration(values), repository]);
+    for (let running = repositoryPending.get(key); running; running = repositoryPending.get(key)) await running.catch((error) => { if (!(error instanceof QuotaDeferred)) throw error; });
+    let settleFlight!: { resolve: (metrics: Metrics) => void; reject: (error: unknown) => void };
+    const flight = new Promise<Metrics>((resolve, reject) => { settleFlight = { resolve, reject }; });
+    flight.catch(() => { /* Waiting selections read the outcome themselves. */ });
+    repositoryPending.set(key, flight);
+    try {
+      const metrics = await collectRepositoryLocked(repository, input, range, values, token, force, version, projectName, authSource, onHistory, order);
+      settleFlight.resolve(metrics);
+      return metrics;
+    } catch (error) {
+      settleFlight.reject(error);
+      throw error;
+    } finally { if (repositoryPending.get(key) === flight) repositoryPending.delete(key); }
+  }
+  async function collectRepositoryLocked(repository: string, input: RangeInput, range: DateRange, values: Awaited<ReturnType<typeof settings.get>>, token: string | undefined, force: boolean, version: number, projectName: string | null, authSource: DashboardData["authSource"], onHistory: (records: HistoricalRecords) => void, order: string[]): Promise<Metrics> {
     const config = configuration(values);
-    const key = JSON.stringify([version, config, repository]);
-    const running = repositoryPending.get(key);
-    if (running) await running.catch((error) => { if (!(error instanceof QuotaDeferred)) throw error; });
-    const source = readHistory(repository, config);
+    const gateId = gateKey(config, repository);
     const ttl = values.refreshSeconds * 1000;
+    // Background callers wait out a budget pause: nothing is started until it has passed. A foreground refresh bypasses it.
+    const gate = force ? undefined : gates.get(gateId);
+    if (gate && gate.until > Date.now()) throw new QuotaDeferred(gate.pause);
+    const source = readHistory(repository, config);
     const canWrite = () => version === generation && !controller.signal.aborted;
     const request = cachedRequest(JSON.stringify([config, createHash("sha256").update(token ?? "").digest("hex")]), token, controller.signal, ttl, force, canWrite);
     const startedAt = lastStarted = Math.max(Date.now(), lastStarted + 1);
@@ -346,7 +476,8 @@ export default async function plugin(bb: BbPluginApi) {
       if (metrics.loading && pendingKey === lastPending && Date.now() - lastPublished < 2000) return;
       lastPending = pendingKey;
       lastPublished = Date.now();
-      if (canWrite()) bb.realtime.publish("metrics-progress", { selection: JSON.stringify(input ?? { days: 7 }), startedAt, order, metrics: { ...metrics, projectName } });
+      const visible = !force && source && metrics.ci.error ? { ...metrics, ci: source.metrics.ci, ciOutcomes: source.metrics.ciOutcomes, updatedAt: source.metrics.updatedAt } : metrics;
+      if (canWrite()) bb.realtime.publish("metrics-progress", { selection: JSON.stringify(input ?? { days: 7 }), startedAt, order, metrics: { ...visible, projectName } });
     };
     let asOf = range;
     if (source) { try { asOf = resolveRange(input, new Date(source.coverage.until)); } catch { /* A newer calendar selection requires fresh coverage. */ } }
@@ -355,35 +486,81 @@ export default async function plugin(bb: BbPluginApi) {
       // One repository history serves every contained view; PR creation counts remain range-specific.
       // Cached loads only ever add draft classifications to the stored runs; rewrite the row only when one was added.
       const classified = () => source.records.runs.reduce((count, run) => count + (run.draftDeferred === undefined ? 0 : 1), 0), before = classified();
-      const metrics = await loadMetrics(repository, token, controller.signal, asOf, { metrics: source.metrics, records: source.records }, undefined, { request, draftRules: draftRules(values), onProgress: progress, onWarning: (message) => { if (canWrite()) bb.log.warn(`Dashboard metrics for ${repository}: ${message}`); } });
+      const metrics = await loadMetrics(repository, token, controller.signal, asOf, { metrics: source.metrics, records: source.records }, undefined, { request, draftRules: draftRules(values), carriedSources: source.carried, onProgress: progress, onWarning: (message) => { if (canWrite()) bb.log.warn(`Dashboard metrics for ${repository}: ${message}`); } });
       if (canWrite() && classified() !== before) database.prepare("UPDATE repository_history SET data = ? WHERE repository = ? AND configuration = ?").run(compress(JSON.stringify(source)), repository, config);
       return metrics;
     }
     let start = Date.parse(range.since), finish = Date.parse(range.until);
-    const overlaps = !!source && start <= Date.parse(source.coverage.until) && finish >= Date.parse(source.coverage.since);
+    // A range after the stored coverage extends it (the span between is loaded with it): otherwise a history left behind by a failed stretch could never advance again.
+    // Only a range wholly older than the stored coverage (a custom past range) is served from its own snapshot row.
+    const overlaps = !!source && finish >= Date.parse(source.coverage.since);
     if (source && overlaps) {
       start = Math.min(start, Date.parse(source.coverage.since));
       finish = Math.max(finish, Date.parse(source.coverage.until));
       if (Date.parse(range.since) >= Date.now() - 90 * 86_400_000) start = Math.max(start, Date.now() - 90 * 86_400_000);
     }
     start = Math.max(start, Date.parse(minimumDate()));
-    const coverage: DateRange = { since: new Date(Math.floor(start / 86_400_000) * 86_400_000).toISOString(), until: new Date(finish).toISOString(), label: "repository history", bucketMs: 86_400_000 };
-    let records: HistoricalRecords | undefined;
-    const checks = windowChecks.get(key) ?? new Map<string, number>();
-    windowChecks.set(key, checks);
-    const operation = loadMetrics(repository, token, controller.signal, range, undefined, (value) => { records = value; }, { request, draftRules: draftRules(values), historyRange: coverage, previous: source?.records, partitionCi: true, reuse: source ? { coverage: source.coverage, checked: checks } : undefined, onProgress: progress, onWarning: (message) => { if (canWrite()) bb.log.warn(`Dashboard metrics for ${repository}: ${message}`); } }).then((metrics) => {
-      if (records && canWrite()) {
-        const result: RepositoryHistory = { metrics, records, coverage, checkedAt: Date.now(), projectName, authSource };
-        // A range that does not touch the stored coverage is served from its own snapshot row; it must not replace the shared history.
-        if (!source || overlaps) database.prepare("INSERT INTO repository_history (repository, configuration, data, last_used_at) VALUES (?, ?, ?, ?) ON CONFLICT(repository, configuration) DO UPDATE SET data = excluded.data, last_used_at = excluded.last_used_at").run(repository, config, compress(JSON.stringify(result)), Date.now());
-        // Range snapshots store only records covered by their own captions.
-        onHistory({ ...records, deployments: records.deployments.filter((row) => Date.parse(row.created_at) >= Date.parse(range.since) && Date.parse(row.created_at) <= Date.parse(range.until)), runs: records.runs.filter((row) => Date.parse(row.created_at) >= Date.parse(range.since) && Date.parse(row.created_at) <= Date.parse(range.until)), commits: records.commits.filter((row) => Date.parse(row.committedDate) >= Date.parse(range.since) && Date.parse(row.committedDate) <= Date.parse(range.until)) });
+    return await fullLoad();
+    async function fullLoad(): Promise<Metrics> {
+      // The snapshot claims the history through the cutoff, a settle lag behind the start of this attempt: the cells of the fixed grid attest it, so nothing here depends on how long the attempt lasts.
+      const attemptAt = Date.now(), cutoff = Math.min(finish, attemptAt - SETTLE);
+      const coverage: DateRange = { since: new Date(Math.floor(start / 86_400_000) * 86_400_000).toISOString(), until: new Date(cutoff).toISOString(), label: "repository history", bucketMs: 86_400_000 };
+      let records: HistoricalRecords | undefined, carried: Record<string, number> = {}, failure: unknown;
+      const segments = createSegmentStore(database, repository, config);
+      segments.dropUncovered(source ? { since: Date.parse(source.coverage.since), until: Date.parse(source.coverage.until) } : null);
+      const historyBounds = { start: Date.parse(coverage.since), end: cutoff };
+      // Background work spends what the non-live budget has free; a foreground refresh goes through the quota as foreground traffic and is not metered here.
+      const fits = (sends: number) => quota.slotsFreeAt(sends, "background", token) <= Date.now();
+      const budget: HistoryBudget | undefined = force ? undefined : { fits, freeAt: (sends) => quota.slotsFreeAt(sends, "background", token) };
+      // The tail of the next attempt needs what this one's tail needed: deferrable work leaves it free (never more than half of what background traffic may ever send).
+      const reservation = Math.min(Math.max(lastTail.get(gateId) ?? 0, 12), Math.floor(quota.backgroundCapacity(token) / 2));
+      const otherId = gateKey(config, repository, "other");
+      const operation = loadMetrics(repository, token, controller.signal, range, undefined, (value, info) => { records = value; carried = info.carried; }, {
+        request, draftRules: draftRules(values), historyRange: coverage, previous: source?.records, partitionCi: true,
+        segments: { store: segments, coverage: source ? { since: Date.parse(source.coverage.since), until: Date.parse(source.coverage.until) } : undefined, budget, reservation, forceRecent: force, onStats: (stats) => lastTail.set(gateId, stats.tailSends), onWindows: (state) => attemptProgress.set(gateId, { stored: state.stored, total: state.total }) },
+        otherStage: force ? undefined : { fits, reservation, held: () => { const held = gates.get(otherId); return held && held.until > Date.now() ? new QuotaDeferred(held.pause) : null; },
+          pause: () => { const free = quota.slotsFreeAt(1 + reservation, "background", token); return new QuotaDeferred({ reason: "live-headroom", until: Number.isFinite(free) ? free : Date.now() + 3_600_000 }); } },
+        carry: source ? { records: source.records, metrics: source.metrics, asOf: source.checkedAt, carried: source.carried ?? {}, coverage: { since: Date.parse(source.coverage.since), until: Date.parse(source.coverage.until) } } : undefined,
+        onDeferred: (error, stage) => { if (stage === "actions") setGate(gateId, repository, error, token, ttl); else if (!((gates.get(otherId)?.until ?? 0) > Date.now())) setGate(otherId, repository, error, token, ttl, "other"); },
+        onFailure: (error) => { failure ??= error; },
+        onProgress: progress, onWarning: (message) => { if (canWrite()) bb.log.warn(`Dashboard metrics for ${repository}: ${message}`); },
+      }).then(async (metrics) => {
+        if (failure && !force && canWrite()) setErrorGate(gateId, repository, failure);
+        if (records && canWrite()) {
+          const checkedAt = Date.now();
+          // A history that replaces one older than a day marks the catch-up: observers do not announce the events of the runs it brings in one by one.
+          const gap = source && checkedAt - source.checkedAt > 86_400_000;
+          const catchUpBefore = Math.max(source?.catchUpBefore ?? 0, gap ? checkedAt : 0);
+          const catchUpFrom = gap ? source!.checkedAt : source?.catchUpFrom;
+          const result: RepositoryHistory = { metrics, records, coverage, checkedAt, projectName, authSource, ...(Object.keys(carried).length ? { carried } : {}), ...(catchUpBefore ? { catchUpBefore, ...(catchUpFrom ? { catchUpFrom } : {}) } : {}) };
+          // A range that does not touch the stored coverage is served from its own snapshot row; it must not replace the shared history.
+          if (!source || overlaps) {
+            database.transaction(() => {
+              database.prepare("INSERT INTO repository_history (repository, configuration, data, last_used_at) VALUES (?, ?, ?, ?) ON CONFLICT(repository, configuration) DO UPDATE SET data = excluded.data, last_used_at = excluded.last_used_at").run(repository, config, compress(JSON.stringify(result)), Date.now());
+              // The published history now holds the runs of the leaves it covers; other ranges' leaves are left alone.
+              segments.published(historyBounds.start, historyBounds.end);
+            })();
+          }
+          // Range snapshots store only records covered by their own captions.
+          onHistory({ ...records, deployments: records.deployments.filter((row) => Date.parse(row.created_at) >= Date.parse(range.since) && Date.parse(row.created_at) <= Date.parse(range.until)), runs: records.runs.filter((row) => Date.parse(row.created_at) >= Date.parse(range.since) && Date.parse(row.created_at) <= Date.parse(range.until)), commits: records.commits.filter((row) => Date.parse(row.committedDate) >= Date.parse(range.since) && Date.parse(row.committedDate) <= Date.parse(range.until)) });
+          attemptProgress.delete(gateId);
+          gates.delete(gateId);
+          failures.delete(gateId);
+          // Pieces past their recheck bound are read again with requests to spare (oldest first, a few per cycle, the tail reservation stays free); a pause here costs nothing.
+          if (!force) {
+            try { await revalidateHistory({ repository, request, store: segments, start: historyBounds.start, end: historyBounds.end, coverage: { since: historyBounds.start, until: historyBounds.end }, budget, reservation }); }
+            catch (error) { if (canWrite()) logOnce(`Dashboard history revalidation for ${repository} failed: ${describe(error)}`); }
+          }
+        }
+        return metrics;
+      });
+      try { return await operation; }
+      catch (error) {
+        if (error instanceof QuotaDeferred && canWrite()) setGate(gateId, repository, error, token, ttl);
+        else if (!(error instanceof QuotaDeferred) && !force && canWrite()) setErrorGate(gateId, repository, error);
+        throw error;
       }
-      return metrics;
-    });
-    repositoryPending.set(key, operation);
-    try { return await operation; }
-    finally { if (repositoryPending.get(key) === operation) repositoryPending.delete(key); }
+    }
   }
   bb.background.service("snapshot-refresh", {
     async start(signal) {
@@ -414,6 +591,8 @@ export default async function plugin(bb: BbPluginApi) {
     removalChecked?: Map<string, number>;
     signal: AbortSignal; etags: Map<string, GitHubResponse>; liveKnown: boolean; pools: PoolQueueState[]; liveJobs?: JobRecord[]; truncated: boolean; polledAt: string | null; stalls: Signal[];
     defaultBranch: string | null; historyReadAt: number; alerts?: CiInsights["alerts"]; handled?: Record<string, Handled>;
+    /** From the history read with `alerts`: events of runs before it are not announced one by one (catch-up after a long gap). */
+    catchUpBefore?: number; catchUpFrom?: number;
     /** Runs of the previous live poll, and those that left it since (fast path: fetched ahead of the history refresh). Run ids of each alert's failure streak, for observer verdicts. */
     liveRunIds?: Set<number>; finished: Set<number>; alertStreaks: Map<number, number[]>;
     backfill?: { key: string; enqueued: string; run: ReturnType<typeof createBackfill>; status: { processed: number; remaining: number; pausedUntil: number | null; failed: number } };
@@ -549,6 +728,10 @@ export default async function plugin(bb: BbPluginApi) {
     const config = { enabled, quietMs: values.observerQuietMinutes * 60_000, batchMs: values.observerBatchMinutes * 60_000, historyMs: (days + 1) * 86_400_000, now };
     const stored = repoStateSchema.safeParse(await bb.storage.kv.get(`observer:${repo}`));
     const state = stored.success ? stored.data : emptyRepoState(), before = JSON.stringify(state);
+    // After a long gap the recovered history brings in the runs of that gap: their red, runner-loss, queue-removal and mass-cancel events are not sent one by one.
+    // A pure comparison against the marker stored with the history: nothing is written for filtered events, and it repeats harmlessly every cycle.
+    const catchUp = rt.catchUpBefore ?? 0;
+    const flood = (event: ObserverEvent) => catchUp > 0 && event.at < catchUp && (event.type === "red" || event.type === "loss" || event.type === "queue" || event.type === "mass");
     const events: ObserverEvent[] = [];
     if (rt.analysis) {
       const { classified, massCancels } = rt.analysis;
@@ -568,7 +751,7 @@ export default async function plugin(bb: BbPluginApi) {
       catch (error) { signal.throwIfAborted(); if (!/Budget exhausted/.test(describe(error))) logOnce(`CI observer deployments for ${repo}: ${describe(error)}`); }
     }
     // Only group runs whose PR really left the queue are removals; a group cancelled because the one ahead left is not.
-    const confirmed = await confirmRemovals(events, state, async (number) => {
+    const confirmed = await confirmRemovals(events.filter((event) => !flood(event)), state, async (number) => {
       if (!token || !rt.backfill) throw new Error("No token for the merge queue timeline. Configure the secret token in plugin settings or sign in with gh on the BB server.");
       const [owner, name] = repo.split("/");
       const { body } = await rt.backfill.run.spend(signal, () => githubRequest("/graphql", token, signal, { method: "POST", body: JSON.stringify({ query: REMOVED_FROM_QUEUE, variables: { owner, name, number } }) }, undefined, { quota }));
@@ -579,7 +762,7 @@ export default async function plugin(bb: BbPluginApi) {
       return (pr?.timelineItems.nodes ?? []).filter((node) => !/merged/i.test(node.reason ?? "") && (node.beforeCommit?.oid || pr?.state !== "MERGED"))
         .map((node) => ({ at: Date.parse(node.createdAt), sha: node.beforeCommit?.oid ?? null }));
     }, now, rt.removalChecked ??= new Map());
-    if (enabled.loss && rt.analysis) confirmed.push(...runnerLossEvents(repo, rt.analysis.classified, rt.defaultBranch, values.runnerLossLimit));
+    if (enabled.loss && rt.analysis) confirmed.push(...runnerLossEvents(repo, rt.analysis.classified, rt.defaultBranch, values.runnerLossLimit).filter((event) => !flood(event)));
     const accepted = acceptEvents(state, global, confirmed.filter((event) => !event.deploy || (deploymentMode(values.observeDeployments) !== "off" && (deploymentMode(values.observeDeployments) === "all" || event.deploy.state !== "success"))), config);
     // Lines about a problem that is open name its id, so an agent can claim it with ci_dashboard_manage.
     const openProblems = new Set(problems.map((problem) => problem.id));
@@ -593,9 +776,17 @@ export default async function plugin(bb: BbPluginApi) {
     }
     if (deploymentMode(values.observeDeployments) !== "all") state.pending = state.pending.filter((event) => event.type !== "deploy" || (deploymentMode(values.observeDeployments) === "failures" && !event.key.endsWith(":success")));
     const messages = dispatch(state, rendered, global, config);
+    // One line per marker (the announced marker is kept in the observer state, so it survives restarts): no counts, because late backfill batches would make a number wrong.
+    const resume: { threadId: string; text: string }[] = [];
+    if (catchUp > 0 && state.resumed !== catchUp) {
+      state.resumed = catchUp;
+      const gapDays = rt.catchUpFrom ? Math.max(1, Math.round((catchUp - rt.catchUpFrom) / 86_400_000)) : null;
+      const text = `CI history resumed${gapDays ? ` after ${gapDays} day${gapDays === 1 ? "" : "s"}` : ""}; events for runs before ${new Date(catchUp).toISOString().slice(0, 10)} are not sent individually`;
+      for (const [threadId, scope] of scopes) if (scope === repo.toLowerCase() && (global.threads[threadId] ?? Infinity) <= catchUp) resume.push({ threadId, text });
+    }
     // State first: a crash while sending loses a message instead of repeating it.
     if (JSON.stringify(state) !== before) await bb.storage.kv.set(`observer:${repo}`, state);
-    for (const message of messages) if (scopes.get(message.threadId) === repo.toLowerCase()) await notify(message.threadId, message.text);
+    for (const message of [...resume, ...messages]) if (scopes.get(message.threadId) === repo.toLowerCase()) await notify(message.threadId, message.text);
   }
   const REMOVED_FROM_QUEUE = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){state timelineItems(itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT],last:20){nodes{... on RemovedFromMergeQueueEvent{createdAt reason beforeCommit{oid}}}}}}}";
   const removedFromQueueSchema = z.object({ data: z.object({ repository: z.object({ pullRequest: z.object({ state: z.string().optional(), timelineItems: z.object({ nodes: z.array(z.object({ createdAt: z.string(), reason: z.string().nullable().optional(), beforeCommit: z.object({ oid: z.string() }).nullable().optional() })) }) }).nullable() }).nullable() }) });
@@ -643,6 +834,7 @@ export default async function plugin(bb: BbPluginApi) {
         if (history) {
           rt.historyReadAt = now;
           rt.defaultBranch = history.records.branch ?? history.metrics.ciInsights?.defaultBranch ?? null;
+          rt.catchUpBefore = history.catchUpBefore; rt.catchUpFrom = history.catchUpFrom;
           if (history.metrics.ciInsights) {
             rt.alerts = history.metrics.ciInsights.alerts;
             rt.alertStreaks = new Map(rt.alerts.map((alert) => [alert.runId, alertStreak(history.records.runs, alert).map((run) => run.id)]));
@@ -743,6 +935,8 @@ export default async function plugin(bb: BbPluginApi) {
       jobStore.pruneRepositories([...active]);
       for (const prefix of ["result:", "incidents:", "handled:", "observer:"]) for (const key of await bb.storage.kv.list(prefix)) if (!active.has(key.slice(prefix.length).toLowerCase())) await bb.storage.kv.delete(key);
       for (const repo of runtimes.keys()) if (!active.has(repo.toLowerCase())) runtimes.delete(repo);
+      // Attempt plans of an earlier layout are gone: the fixed grid needs none.
+      for (const key of await bb.storage.kv.list("history-plan:")) await bb.storage.kv.delete(key);
       const capped = jobStore.capBytes(jobMaxBytes);
       if (capped.removedDays) logOnce(`CI job data exceeded ${mb(jobMaxBytes)} MB; dropped its ${capped.removedDays} oldest day(s).`);
     } catch (error) { logOnce(`CI retention failed: ${describe(error)}`); }
@@ -814,6 +1008,59 @@ export default async function plugin(bb: BbPluginApi) {
     const reruns = rt.analysis.reruns.filter((run) => runs.has(run.runId));
     const samples = rt.analysis.samples.filter((sample) => { const at = Date.parse(sample.completedAt); return at >= from && at <= to; });
     return { ...view, ...summarizeAnalysis({ classified, reruns, massCancels: detectMassCancel(classified), losses: runnerLosses(classified), repository: view.repository, queueOnly: rt.analysis.queueOnly, samples }), coverage };
+  }
+  /** The stored snapshot for a selection, rebuilt from the shared history when its own row is missing; `touch` false leaves refreshed_at of an existing row alone. */
+  async function snapshotRead(input: RangeInput, touch: boolean): Promise<DashboardData | null> {
+    resolveRange(input);
+    const version = generation;
+    const values = await settings.get();
+    if (version !== generation) return null;
+    const config = configuration(values);
+    const row = database.prepare("SELECT data FROM dashboard_snapshots WHERE selection = ? AND configuration = ?")
+      .get(selectionKey(input), config) as { data: string } | undefined;
+    if (row) {
+      const cached = dashboardSchema.parse(JSON.parse(row.data));
+      if (currentTimings(cached)) return touchSnapshot(cached, selectionKey(input), config, touch);
+    }
+    const candidates = database.prepare("SELECT selection, data, history FROM dashboard_snapshots WHERE configuration = ? AND history IS NOT NULL ORDER BY refreshed_at DESC LIMIT 8")
+      .all(config) as { selection: string; data: string; history: string | Uint8Array }[];
+    const common = database.prepare("SELECT data FROM repository_history WHERE configuration = ?").all(config) as { data: string | Uint8Array }[];
+    const known = repositoryList?.configuration === config ? repositoryList.names : null;
+    const shared = common.flatMap((row) => { try { return [historySchema.parse(JSON.parse(decompress(row.data)))]; } catch { return []; } }).filter((row) => !known || known.includes(row.metrics.repository));
+    if (shared.length) candidates.unshift({ selection: "", data: JSON.stringify({ repositories: shared.map((row) => ({ ...row.metrics, range: row.coverage, projectName: row.projectName ?? null })), authSource: shared[0].authSource ?? "anonymous", discoveryError: null }), history: JSON.stringify(Object.fromEntries(shared.map((row) => [row.metrics.repository, row.records]))) });
+    const carriedBy = new Map(shared.map((row) => [row.metrics.repository, row.carried]));
+    for (const candidate of candidates) {
+      const source = dashboardSchema.parse(JSON.parse(candidate.data));
+      const histories = z.record(repositorySchema, historicalRecordsSchema).parse(JSON.parse(decompress(candidate.history)));
+      const ranges = source.repositories.map((repo) => {
+        try { return resolveRange(input, new Date(repo.range.until)); } catch { return null; }
+      });
+      if (source.repositories.length === 0 || source.repositories.some((repo, index) => {
+        const range = ranges[index];
+        return !histories[repo.repository] || !range || Date.parse(range.since) < Date.parse(repo.range.since) || Date.parse(range.until) > Date.parse(repo.range.until);
+      })) continue;
+      const result: DashboardData = {
+        ...source,
+        repositories: await Promise.all(source.repositories.map(async (repo, index) => ({
+          ...await loadMetrics(repo.repository, undefined, controller.signal, ranges[index]!, { metrics: repo, records: histories[repo.repository] }, undefined, { localOnly: true, draftRules: draftRules(values), carriedSources: candidate.selection === "" ? carriedBy.get(repo.repository) : carriedOf(repo) }),
+          projectName: repo.projectName,
+        }))),
+      };
+      if (version !== generation || controller.signal.aborted) return null;
+      const latest = database.prepare("SELECT data FROM dashboard_snapshots WHERE selection = ? AND configuration = ?")
+        .get(selectionKey(input), config) as { data: string } | undefined;
+      if (latest) {
+        const cached = dashboardSchema.parse(JSON.parse(latest.data));
+        if (currentTimings(cached)) return touchSnapshot(cached, selectionKey(input), config, touch);
+      }
+      database.prepare("UPDATE dashboard_snapshots SET refreshed_at = ? WHERE selection = ?").run(Date.now(), candidate.selection);
+      database.prepare("INSERT INTO dashboard_snapshots (selection, configuration, data, refreshed_at) VALUES (?, ?, ?, ?) ON CONFLICT(selection) DO UPDATE SET configuration = excluded.configuration, data = excluded.data, refreshed_at = excluded.refreshed_at, history = NULL")
+        .run(selectionKey(input), config, JSON.stringify(result), Date.now());
+      touchSnapshot(result, selectionKey(input), config, touch);
+      clean();
+      return result;
+    }
+    return null;
   }
   const handlers: PluginRpcHandlers<typeof rpcContract> = {
     async signals(input) {
@@ -906,57 +1153,7 @@ export default async function plugin(bb: BbPluginApi) {
     },
     metrics: (input) => input && "selection" in input ? metrics(input.selection, input.force) : metrics(input),
     githubUsage: () => quota.usage(),
-    async snapshot(input) {
-      resolveRange(input);
-      const version = generation;
-      const values = await settings.get();
-      if (version !== generation) return null;
-      const config = configuration(values);
-      const row = database.prepare("SELECT data FROM dashboard_snapshots WHERE selection = ? AND configuration = ?")
-        .get(selectionKey(input), config) as { data: string } | undefined;
-      if (row) {
-        const cached = dashboardSchema.parse(JSON.parse(row.data));
-        if (currentTimings(cached)) return touchSnapshot(cached, selectionKey(input), config);
-      }
-      const candidates = database.prepare("SELECT selection, data, history FROM dashboard_snapshots WHERE configuration = ? AND history IS NOT NULL ORDER BY refreshed_at DESC LIMIT 8")
-        .all(config) as { selection: string; data: string; history: string | Uint8Array }[];
-      const common = database.prepare("SELECT data FROM repository_history WHERE configuration = ?").all(config) as { data: string | Uint8Array }[];
-      const known = repositoryList?.configuration === config ? repositoryList.names : null;
-      const shared = common.flatMap((row) => { try { return [historySchema.parse(JSON.parse(decompress(row.data)))]; } catch { return []; } }).filter((row) => !known || known.includes(row.metrics.repository));
-      if (shared.length && (!known || known.every((name) => shared.some((row) => row.metrics.repository === name)))) candidates.unshift({ selection: "", data: JSON.stringify({ repositories: shared.map((row) => ({ ...row.metrics, range: row.coverage, projectName: row.projectName ?? null })), authSource: shared[0].authSource ?? "anonymous", discoveryError: null }), history: JSON.stringify(Object.fromEntries(shared.map((row) => [row.metrics.repository, row.records]))) });
-      for (const candidate of candidates) {
-        const source = dashboardSchema.parse(JSON.parse(candidate.data));
-        const histories = z.record(repositorySchema, historicalRecordsSchema).parse(JSON.parse(decompress(candidate.history)));
-        const ranges = source.repositories.map((repo) => {
-          try { return resolveRange(input, new Date(repo.range.until)); } catch { return null; }
-        });
-        if (source.repositories.length === 0 || source.repositories.some((repo, index) => {
-          const range = ranges[index];
-          return !histories[repo.repository] || !range || Date.parse(range.since) < Date.parse(repo.range.since) || Date.parse(range.until) > Date.parse(repo.range.until);
-        })) continue;
-        const result: DashboardData = {
-          ...source,
-          repositories: await Promise.all(source.repositories.map(async (repo, index) => ({
-            ...await loadMetrics(repo.repository, undefined, controller.signal, ranges[index]!, { metrics: repo, records: histories[repo.repository] }, undefined, { localOnly: true, draftRules: draftRules(values) }),
-            projectName: repo.projectName,
-          }))),
-        };
-        if (version !== generation || controller.signal.aborted) return null;
-        const latest = database.prepare("SELECT data FROM dashboard_snapshots WHERE selection = ? AND configuration = ?")
-          .get(selectionKey(input), config) as { data: string } | undefined;
-        if (latest) {
-          const cached = dashboardSchema.parse(JSON.parse(latest.data));
-          if (currentTimings(cached)) return touchSnapshot(cached, selectionKey(input), config);
-        }
-        database.prepare("UPDATE dashboard_snapshots SET refreshed_at = ? WHERE selection = ?").run(Date.now(), candidate.selection);
-        database.prepare("INSERT INTO dashboard_snapshots (selection, configuration, data, refreshed_at) VALUES (?, ?, ?, ?) ON CONFLICT(selection) DO UPDATE SET configuration = excluded.configuration, data = excluded.data, refreshed_at = excluded.refreshed_at, history = NULL")
-          .run(selectionKey(input), config, JSON.stringify(result), Date.now());
-        touchSnapshot(result, selectionKey(input), config);
-        clean();
-        return result;
-      }
-      return null;
-    },
+    snapshot: async (input) => { const data = await snapshotRead(input, true); return data && joinRefresh(data); },
   };
   bb.rpc.register(rpcContract, Object.fromEntries(Object.entries(handlers).map(([key, handler]) => [key, (input: never) => { requireReady(); return handler(input); }])) as PluginRpcHandlers<typeof rpcContract>);
   /** ref=...: one small inspection from memory and the local store (no GitHub requests). */
