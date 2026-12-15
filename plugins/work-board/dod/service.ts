@@ -113,10 +113,29 @@ export function registerDodTool(bb: BbPluginApi, store: TasksApiStore): void {
     z.object({ kind: z.literal("override"), key: z.string(), target: z.string(), reason: z.string() }).strict(),
     z.object({ kind: z.literal("setting"), projectId: z.string(), enabled: z.boolean() }).strict(),
   ]);
+  // The SDK publishes object schemas; keep the discriminated union for strict
+  // validation after parsing the public, transport-friendly object shape.
+  const publishedParams = z.object({
+    kind: z.enum(["change", "check", "override", "setting"]),
+    key: z.string().optional().describe("Required for change, check and override"),
+    change: z.object({
+      operation: z.enum(["add", "edit", "remove", "reorder"]),
+      text: z.string().optional().describe("Required for add and edit"),
+      id: z.string().optional().describe("Required for edit and remove"),
+      ids: z.array(z.string()).optional().describe("Required for reorder"),
+    }).strict().optional().describe("Required for change"),
+    id: z.string().optional().describe("Required for check"),
+    checked: z.boolean().optional().describe("Required for check"),
+    detail: z.string().optional().describe("Required for check"),
+    target: z.string().optional().describe("Required for override"),
+    reason: z.string().optional().describe("Required for override"),
+    projectId: z.string().optional().describe("Required for setting"),
+    enabled: z.boolean().optional().describe("Required for setting"),
+  }).strict();
   bb.agents.registerTool({
     name: "work_board_authorize_dod",
     description: "Prepare a one-use authorization for a Definition of done edit, check, override, or project setting change. For override provide key, target and reason. Pass the reference to the matching command.",
-    parameters: params,
+    parameters: publishedParams,
     async execute(input, ctx) {
       try {
         const caller = ctx?.threadId;

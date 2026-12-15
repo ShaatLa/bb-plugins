@@ -108,6 +108,48 @@ it("uses full guidance for retired roles and full staffing details for active pl
   } finally { await harness.dispose(); }
 });
 
+it("publishes and executes typed DoD authorizations through the resolved catalog", async () => {
+  const { harness, catalog, trackerId, db } = await fixture();
+  try {
+    await harness.callRpc("updateProject", { projectId: trackerId, dodEnabled: "on" });
+    const created = await harness.runCli(["create", "--project", "EXA", "--title", "Enrolled", "--dod-item", "First", "--json"]);
+    expect(created.exitCode).toBe(0);
+    const task = JSON.parse(created.stdout).task;
+    const read = async () => (await harness.callRpc("dodShow", { key: task.key }) as any).dod.items;
+    const id = (await read())[0].id;
+    const registered = harness.registrations.agentTools.find(t => t.name === "work_board_authorize_dod")!;
+    const resolved = (await catalog("thr_manager")).find(t => t.name === registered.name)!;
+    for (const tool of [registered, resolved]) expect(tool.inputSchema).toMatchObject({ properties: {
+      kind: { enum: ["change", "check", "override", "setting"] }, key: { type: "string" },
+      id: { type: "string" }, checked: { type: "boolean" }, detail: { type: "string" },
+      target: { type: "string" }, reason: { type: "string" }, projectId: { type: "string" }, enabled: { type: "boolean" },
+      change: { properties: { operation: { enum: ["add", "edit", "remove", "reorder"] }, text: { type: "string" }, id: { type: "string" }, ids: { type: "array", items: { type: "string" } } } },
+    } });
+    const invoke = async (input: unknown) => {
+      const parsed = resolved.parse(input);
+      if (!parsed.ok) throw new Error(parsed.error);
+      return resolved.execute(parsed.value, { threadId: "thr_manager", projectId, signal: new AbortController().signal });
+    };
+    const count = () => (db.prepare("SELECT count(*) n FROM session_role_grants").get() as { n: number }).n;
+    const before = count();
+    expect(resolved.parse({ kind: "check", key: task.key, id, checked: "true", detail: "https://example.com" }).ok).toBe(false);
+    expect(resolved.parse({ kind: "change", key: task.key, change: '{"operation":"add","text":"Second"}' }).ok).toBe(false);
+    expect(await invoke({ kind: "check", key: task.key, id, checked: true, detail: "https://example.com", reason: "wrong kind" })).toMatchObject({ isError: true });
+    expect(count()).toBe(before);
+    const grant = (result: unknown) => {
+      const ref = /wbsr_[\w-]+/.exec(String(result))?.[0];
+      expect(ref).toBeTruthy();
+      return ref!;
+    };
+    const check = grant(await invoke({ kind: "check", key: task.key, id, checked: true, detail: "https://example.com" }));
+    expect((await harness.runCli(["dod", "check", task.key, "--id", id, "--evidence", "https://example.com", "--authorization", check])).exitCode).toBe(0);
+    expect((await read())[0].checked).toBe(true);
+    const add = grant(await invoke({ kind: "change", key: task.key, change: { operation: "add", text: "Second" } }));
+    expect((await harness.runCli(["dod", "add", task.key, "--text", "Second", "--authorization", add])).exitCode).toBe(0);
+    expect((await read()).map((item: any) => item.text)).toEqual(["First", "Second"]);
+  } finally { await harness.dispose(); }
+});
+
 it("keeps required workflows and reachable topic references in the entry skill", () => {
   const read = (file: string) => readFileSync(new URL("./skills/work-board/" + file, import.meta.url), "utf8");
   const entry = read("SKILL.md");
