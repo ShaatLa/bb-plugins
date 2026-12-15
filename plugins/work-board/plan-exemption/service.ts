@@ -5,6 +5,7 @@ import { managerOf } from "../queue/store";
 import { consumeGrant, type GrantRequest } from "../session-roles/grants";
 import { isClosedStatus } from "../shared/workflow-policy";
 import { hasPlan, normalizeExemptionReason, readExemption, removeExemption, writeExemption } from "./record";
+import { syncPlanDebt } from "../plan-debt/store";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
@@ -86,5 +87,6 @@ export function setPlanExemption(db: Database, input: SetExemptionInput): { hold
     removeExemption(db, task.id);
     input.store.createComment({ taskId: task.id, kind: "system", authorName: "Work Board", body: `Plan exemption cleared on ${task.key} by @thread:${holder} (${authority}): ${reason}` });
   }
+  syncPlanDebt(db, task.id);
   return { holder, authority };
 }

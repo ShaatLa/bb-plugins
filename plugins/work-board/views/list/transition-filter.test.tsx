@@ -516,3 +516,35 @@ it("anchors a drop between visible cards on the real RPC when an unmatched top-l
   expect(shown.indexOf(a.key)).toBeLessThan(shown.indexOf(dragged.key));
   expect(shown.indexOf(dragged.key)).toBeLessThan(shown.indexOf(b.key));
 });
+
+it("keeps metadata scoped during a held dataset reload with moved-on filtering", async () => {
+  const w = world();
+  const one = w.card("Scoped", "todo");
+  const two = w.card("Other scoped", "todo", {}, w.other.id);
+  w.move(one.id, "in_progress", TODAY_MORNING);
+  w.move(two.id, "in_progress", TODAY_MORNING);
+  prefer("all", { transitionDay: "today" });
+  const reads: string[][] = [];
+  const readMeta = w.rpc.listTaskCardMeta!;
+  w.rpc.listTaskCardMeta = (input) => { reads.push((input as { taskIds: string[] }).taskIds); return readMeta(input); };
+  const readTasks = w.rpc.listTasks!;
+  let hold = false;
+  let entered = false;
+  let completed = false;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  w.rpc.listTasks = async (input) => { if (hold) { entered = true; await gate; } const result = await readTasks(input); completed = true; return result; };
+  const slot = listOf(w, "all");
+  await settle(slot, [one.key, two.key]);
+  await waitFor(() => expect(reads.length).toBeGreaterThan(0));
+  reads.length = 0;
+  hold = true;
+  completed = false;
+  await slot.behavior.emitRealtime("projects:changed", { projectId: w.project.id });
+  await waitFor(() => expect(entered).toBe(true));
+  await waitFor(() => expect(reads.some(ids => ids.includes(one.id))).toBe(true));
+  release();
+  await waitFor(() => expect(completed).toBe(true));
+  await settle(slot, [one.key, two.key]);
+  expect(reads).toEqual([[one.id]]);
+});

@@ -192,6 +192,7 @@ interface TasksQuery<T> {
   /** Resolves once this read settles; a read started earlier can no longer replace its result. */
   refresh: () => Promise<void>;
   patch: (update: (rpc: TasksRpc, current: T) => Promise<T>) => Promise<void>;
+  invalidateTasks: (taskIds: readonly string[]) => void;
 }
 
 interface TasksQuerySnapshot<T> {
@@ -216,6 +217,7 @@ export function useTasksQuery<T>(
     dataScope?: string;
     snapshot?: TasksQuerySnapshot<T>;
     applySignals?: ApplySignals<T>;
+    emptyForSignals?: () => T;
     relevantTaskIds?: readonly string[];
     signalDelayMs?: (channel: InvalidationChannel) => number;
   } = {},
@@ -230,6 +232,8 @@ export function useTasksQuery<T>(
   fetcherRef.current = fetcher;
   const snapshotRef = useRef(options.snapshot);
   snapshotRef.current = options.snapshot;
+  const emptyForSignalsRef = useRef(options.emptyForSignals);
+  emptyForSignalsRef.current = options.emptyForSignals;
   const applySignalsRef = useRef(options.applySignals);
   applySignalsRef.current = options.applySignals;
   const [state, setState] = useState<{
@@ -371,7 +375,7 @@ export function useTasksQuery<T>(
     if (apply === undefined) return null;
     const seq = seqRef.current;
     return async () => {
-      const current = dataRef.current;
+      const current = dataRef.current ?? emptyForSignalsRef.current?.();
       if (seq !== seqRef.current || current === undefined) return;
       let next: T | null;
       try {
@@ -423,7 +427,10 @@ export function useTasksQuery<T>(
   useRealtime("locks:changed", (payload) => { forgetReads(); scheduler.push("locks:changed", payload); });
   useRealtime("badge:changed", (payload) => { forgetReads(); scheduler.push("badge:changed", payload); });
   const sameScope = dataDepsKeyRef.current === dataScopeKey;
-  return { ...state, data: sameScope ? state.data : undefined, isLoading: enabled && (!sameScope || state.isLoading), isFetching: enabled && state.isFetching, refresh, patch };
+  const invalidateTasks = useCallback((taskIds: readonly string[]) => {
+    for (const taskId of taskIds) scheduler.push("tasks:changed", { taskId });
+  }, [scheduler]);
+  return { ...state, data: sameScope ? state.data : undefined, isLoading: enabled && (!sameScope || state.isLoading), isFetching: enabled && state.isFetching, refresh, patch, invalidateTasks };
 }
 
 const foldersSnapshot = {

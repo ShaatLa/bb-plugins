@@ -1,8 +1,9 @@
 import type { CardPause } from "../../shared/pause.js";
 import type { TaskAdvisory } from "../../shared/task-advisories";
-import { samePolledMetadata, useActivityPoll, useAdvisoryRecheck } from "../../shell/activity-poll";
+import { useActivityPoll, useAdvisoryRecheck } from "../../shell/activity-poll";
 import { tasksRpcContract, type CardQueue, type CardScheduledStart } from "../../shared/contract";
 import { useEffect, useMemo, useRef } from "react";
+import { useRealtime } from "@get-bb/plugin-sdk/app";
 import { loadTaskDataset, taskDatasetSnapshot } from "../../shell/task-dataset";
 import { taskBatches } from "../../shell/task-batches";
 import {
@@ -145,42 +146,31 @@ async function patchListMeta(rpc: TasksRpc, current: ReadonlyMap<string, TaskRow
 export function useTaskListMeta(projectId: string | null, tasks: readonly Task[]) {
   const ids = tasks.map((task) => task.id).sort();
   const idsKey = ids.join();
-  const previousIds = useRef<{ projectId: string | null; ids: string[] } | null>(null);
   const query = useTasksQuery<Map<string, TaskRowMeta>>(
-    async (rpc) => {
-      const rows = await readListMeta(rpc, ids);
-      previousIds.current = { projectId, ids };
-      return rows;
-    },
+    async (rpc) => readListMeta(rpc, ids),
     ["threads:changed", "tasks:changed", "prs:changed"],
     [projectId],
-    { dataScope: projectId ?? "all", relevantTaskIds: ids, applySignals: patchListMeta },
+    { enabled: ids.length > 0, dataScope: projectId ?? "all", relevantTaskIds: ids, applySignals: patchListMeta, emptyForSignals: () => new Map() },
   );
+  const previousIds = useRef<string[]>([]);
   useEffect(() => {
-    if (query.isFetching || !query.data) return;
-    const previous = previousIds.current;
-    previousIds.current = { projectId, ids };
-    if (!previous || previous.projectId !== projectId) return;
-    const added = ids.filter((id) => !previous.ids.includes(id));
-    if (!added.length && previous.ids.length === ids.length) return;
-    void query.patch(async (rpc, current) => {
-      const next = new Map([...current].filter(([id]) => ids.includes(id)));
-      for (const [id, meta] of await readListMeta(rpc, added)) next.set(id, meta);
-      return next;
-    }).catch(() => query.refresh());
-  }, [projectId, idsKey, query.isFetching, query.data, query.patch]);
+    const added = ids.filter((id) => !previousIds.current.includes(id));
+    const initialFetch = previousIds.current.length === 0 && query.data === undefined;
+    previousIds.current = ids;
+    if (added.length && !initialFetch) query.invalidateTasks(added);
+  }, [projectId, idsKey, query.invalidateTasks]);
   const activeIds = [...(query.data ?? new Map()).entries()]
-    .filter(([, meta]) => (meta.activity?.attachedCount ?? 0) > 0 || meta.activeThreads.length > 0)
+    .filter(([id, meta]) => ids.includes(id) && ((meta.activity?.attachedCount ?? 0) > 0 || meta.activeThreads.length > 0))
     .map(([id]) => id);
   const refreshRows = (taskIds: string[]) => {
-    void query.patch(async (rpc, current) => {
-      const next = new Map(current);
-      for (const id of taskIds) next.delete(id);
-      for (const [id, meta] of await readListMeta(rpc, taskIds)) next.set(id, meta);
-      return samePolledMetadata([...next], [...current]) ? current : next;
-    }).catch(() => query.refresh());
+    query.invalidateTasks(taskIds);
   };
+  useRealtime("projects:changed", (payload) => {
+    const id = typeof payload === "object" && payload !== null ? Reflect.get(payload, "projectId") : undefined;
+    const affected = tasks.filter((task) => typeof id !== "string" || task.projectId === id).map((task) => task.id);
+    if (affected.length) refreshRows(affected);
+  });
   useActivityPoll(() => refreshRows(activeIds), query.isFetching, activeIds.length > 0);
-  useAdvisoryRecheck([...(query.data ?? new Map()).entries()].map(([taskId, meta]) => ({ taskId, advisories: meta.advisories })), refreshRows);
+  useAdvisoryRecheck([...(query.data ?? new Map()).entries()].filter(([id]) => ids.includes(id)).map(([taskId, meta]) => ({ taskId, advisories: meta.advisories })), refreshRows);
   return query;
 }

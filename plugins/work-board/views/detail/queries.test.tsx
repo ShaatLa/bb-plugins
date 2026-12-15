@@ -35,7 +35,7 @@ const waitUntil = async <T,>(check: () => T, maxMs = 8_000): Promise<T> => {
   throw lastError;
 };
 
-function render(epics: () => ReturnType<typeof epic>[] = () => []) {
+function render(epics: () => ReturnType<typeof epic>[] = () => [], metadata: () => unknown[] = () => []) {
   return renderSlot(app.navPanels[0]!, { subPath: "task/TSK-5" }, { rpc: {
     listTaskDependencies: () => ({ blockedBy: [], blocks: [] }),
     listProjects: () => ({ projects: [{ id: PROJECT_ID, name: "Tasks", prefix: "TSK", nextTaskNumber: 10, color: "blue", folderId: null, linkedBbProjectId: null, createdAt: "2026-07-15T00:00:00.000Z" }] }),
@@ -56,11 +56,30 @@ function render(epics: () => ReturnType<typeof epic>[] = () => []) {
     listQuestions: () => ({ questions: [] }),
     listComments: () => ({ comments: [] }),
     listBbProjects: () => ({ bbProjects: [] }),
-    listTaskCardMeta: () => ({ metadata: [] }),
+    listTaskCardMeta: () => ({ metadata: metadata() }),
   } });
 }
 
 describe("task detail realtime cost", () => {
+  it("refreshes the unattached card advisory on its project's policy signal only", async () => {
+    let debt = false;
+    const meta = () => [{ taskId: task.id, attachmentCount: 0, taskThreads: [], threadHealth: { failed: [], idle: null }, advisories: debt ? [{ kind: "plan-debt", taskKey: task.key, since: "2026-01-01T00:00:00.000Z", checkedAt: "2026-01-01T00:00:00.000Z", validUntil: "2099-01-01T00:00:00.000Z", planVersion: null, planState: null }] : [] }];
+    const slot = render(() => [], meta);
+    await waitUntil(() => slot.getByRole("textbox", { name: "Task title" }));
+    await settle();
+    const count = () => slot.rpcCalls.filter(({ method }) => method === "listTaskCardMeta").length;
+    const before = count();
+    await slot.behavior.emitRealtime("projects:changed", { projectId: "another" });
+    await settle();
+    expect(count()).toBe(before);
+    debt = true;
+    await slot.behavior.emitRealtime("projects:changed", { projectId: PROJECT_ID });
+    await waitUntil(() => expect(count()).toBe(before + 1));
+    await waitUntil(() => expect(slot.container.textContent).toContain("Plan debt"));
+    debt = false;
+    await slot.behavior.emitRealtime("projects:changed", { projectId: PROJECT_ID });
+    await waitUntil(() => expect(slot.container.textContent).not.toContain("Plan debt"));
+  });
   it("makes no list/read RPCs for a tasks:changed event on an unrelated task", async () => {
     const slot = render();
     await waitUntil(() => slot.getByRole("textbox", { name: "Task title" }));

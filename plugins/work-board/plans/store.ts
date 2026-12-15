@@ -805,10 +805,10 @@ export function createPlanStore(db: Database, tasks: TasksStore, recapNotes?: Re
   }
 
   /** Replaces a task's plan and history with an imported one (or removes it). */
-  function restore(taskId: string, plan: CapturedPlanRecord | null): void {
+  function restore(taskId: string, plan: CapturedPlanRecord | null, deferDebtSync = false): void {
     db.prepare("DELETE FROM task_plan_versions WHERE task_id = ?").run(taskId);
     db.prepare("DELETE FROM task_plans WHERE task_id = ?").run(taskId);
-    if (!plan) { syncPlanDebt(db, taskId); return; }
+    if (!plan) { if (!deferDebtSync) syncPlanDebt(db, taskId); return; }
     const insertVersion = db.prepare(
       `INSERT INTO task_plan_versions (task_id, version, body, base_version, op, target, summary, author_kind, author_thread, author_name, added, removed, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -819,7 +819,7 @@ export function createPlanStore(db: Database, tasks: TasksStore, recapNotes?: Re
       `INSERT INTO task_plans (task_id, format, version, body, state, updated_at, author_kind, author_thread, author_name, reviewer_kind, reviewer_thread, review_version, approved_version, approved_at, first_approved_version, scope_changed_at, recap_body, recap_revision, recap_updated_at, recap_updated_by, recap_ack_revision, recap_ack_body, recap_ack_at, recap_ack_by, recap_first_ack_at, recap_gate_approved_revision, recap_gate_approved_at, recap_gate_approved_by, recap_refresh_required, recap_changes_revision, recap_changes_comment, recap_changes_at, recap_changes_by)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(taskId, plan.format, plan.version, plan.body, plan.state, plan.updatedAt, plan.updatedBy.kind, plan.updatedBy.threadId, plan.updatedBy.name, plan.reviewer.kind, plan.reviewer.threadId, plan.reviewVersion, plan.approvedVersion, plan.approvedAt, plan.firstApprovedVersion, plan.scopeChangedAt, plan.recapBody, plan.recapRevision, plan.recapUpdatedAt, plan.recapUpdatedBy, plan.recapAckRevision, plan.recapAckRevision === null ? null : plan.recapBaselineBody ?? null, plan.recapAckAt, plan.recapAckBy, plan.recapFirstAckAt, plan.recapGateApprovedRevision ?? null, plan.recapGateApprovedAt ?? null, plan.recapGateApprovedBy ?? null, plan.recapRefreshRequired ? 1 : 0, plan.recapChangesRevision ?? null, plan.recapChangesComment ?? null, plan.recapChangesAt ?? null, plan.recapChangesBy ?? null);
-    syncPlanDebt(db, taskId);
+    if (!deferDebtSync) syncPlanDebt(db, taskId);
   }
 
   /** Every review attempt of a project in one statement, for export. */

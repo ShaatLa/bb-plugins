@@ -984,7 +984,7 @@ export function restoreProject(
       if (planKey(local && archivePlanSchema.parse(local)) !== planKey(imported)) {
         // An older-format import of the same text and version keeps the review binding of its pending attempt.
         const bound = manifest.version < 20 && local && imported && plans.captureReviews(record.task.id).some((review) => review.outcome === "pending");
-        if (!imported) { plans.restore(record.task.id, null); continue; }
+        if (!imported) { plans.restore(record.task.id, null, true); continue; }
         const keptReview = bound && local ? { state: local.state, reviewer: local.reviewer, reviewVersion: local.reviewVersion } : {};
         // A snapshot before v28 has no approved versions: they are derived from its plan and the review history that stays after the import.
         // A v28 one marks a pending scope change by its confirming question, which becomes the time of the approval; its recap is unconfirmed.
@@ -999,7 +999,7 @@ export function restoreProject(
           : manifest.version === 28
             ? { approvedVersion: imported.approvedVersion ?? null, approvedAt: imported.approvedAt ?? null, firstApprovedVersion: imported.firstApprovedVersion ?? null, scopeChangedAt: imported.scopeQuestionId ? (imported.approvedAt ?? new Date().toISOString()) : null, ...noRecap }
             : { ...deriveApprovedVersions({ state: keptReview.state ?? imported.state, version: imported.version, updatedAt: imported.updatedAt }, reviewsOf(record) ?? plans.captureReviews(record.task.id)), scopeChangedAt: null, ...noRecap };
-        plans.restore(record.task.id, { ...imported, ...keptReview, ...approved });
+        plans.restore(record.task.id, { ...imported, ...keptReview, ...approved }, true);
         if (localTaskIds.has(record.task.id) && approved.approvedVersion != null &&
             (local?.approvedVersion !== approved.approvedVersion || local.approvedAt !== approved.approvedAt)) newApprovals.add(record.task.id);
       }

@@ -28,6 +28,7 @@ import { registerPlanExemptionAuthorizeTool } from "./plan-exemption/tool";
 import { TASK_LINK_INSTRUCTIONS } from "./shared/task-link";
 import { registerMentions } from "./mentions";
 import { planDebtService } from "./plan-debt/service";
+import { repairExemptPlanDebt } from "./plan-debt/store";
 import { checkOutbox } from "./structured/check-outbox";
 import { autoArchiveTasks } from "./lifecycle/task-archive";
 import { sweepPauseSignals } from "./pause/signals";
@@ -59,6 +60,7 @@ export default async function plugin(bb: BbPluginApi) {
   bb.log.info(`${WORK_BOARD_PLUGIN_NAME} ${WORK_BOARD_PLUGIN_VERSION} loaded`);
 
   const store = createStore(bb);
+  repairExemptPlanDebt(bb.storage.database());
   await migrateSettings(bb);
   await registerGlobalSettings(bb, () => {
     bb.realtime.publish("badge:changed", {});

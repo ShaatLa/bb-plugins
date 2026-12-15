@@ -3305,6 +3305,23 @@ describe("plan debt and imports", () => {
     return { ...f, project, task, db, episodes, exported };
   };
 
+  it("does not create even a closed debt episode when an exempt snapshot overwrites an approved plan", async () => {
+    const f = await debtor();
+    f.store.tasks.updateProject(f.project.id, { planExemptionPolicy: "manager" });
+    f.db.prepare("INSERT INTO task_plan_exemptions(task_id, reason, by_thread_id, at) VALUES (?, ?, ?, ?)").run(f.task.id, "small change", "thr_manager", new Date().toISOString());
+    const snapshot = await f.exported("exempt");
+    const plans = createPlanStore(f.db, f.store.tasks);
+    plans.save({ taskId: f.task.id, op: "replace", baseVersion: 0, body: "# Plan\n", summary: "Plan", author: { kind: "person", threadId: null, name: "Owner" } });
+    plans.setState(f.task.id, "approved", { kind: "person", threadId: null, name: "Owner" });
+    f.store.tasks.updateProject(f.project.id, { planning: "required" });
+    const episodes = f.episodes();
+    const events = f.db.prepare("SELECT * FROM plan_debt_events").all();
+    await importProject(f.bb, f.store, snapshot, true);
+    expect(f.episodes()).toEqual(episodes);
+    expect(f.db.prepare("SELECT * FROM plan_debt_events").all()).toEqual(events);
+    expect(f.store.tasks.planExemptions([f.store.tasks.getTask(f.task.id)!]).get(f.task.id)?.active).toBe(true);
+  });
+
   it("settles episodes inside the import, so moving a debtor to Done and back keeps no stale deadline", async () => {
     const f = await debtor();
     const inWork = await f.exported("in-work");

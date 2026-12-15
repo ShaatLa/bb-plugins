@@ -141,7 +141,6 @@ export function ListView({ projectId, activeOnly = false }: ListViewProps) {
     labelIds,
     subtasks: filters.unansweredOnly || filters.transitionDay !== undefined,
   });
-  const meta = useTaskListMeta(projectId, tasksQuery.data ?? []);
   const questionCounts = useQuestionCounts(tasksQuery.data ?? []);
   const iterations = usePlanIterationHolds((projects.data ?? []).filter(project => (projectId === null || projectId === project.id) && project.planning !== "off" && project.planFreeze === "on" && project.maxPlanIterations != null).map(project => project.id).sort());
   const prSummaries = usePrSummaries(tasksQuery.data ?? []);
@@ -213,6 +212,11 @@ export function ListView({ projectId, activeOnly = false }: ListViewProps) {
     filters.unansweredOnly,
     questionCounts.data,
   ]);
+  const metaScope = JSON.stringify([projectId, activeOnly, filters]);
+  const settledMetaRows = useRef<{ scope: string; tasks: readonly Task[] }>({ scope: metaScope, tasks: [] });
+  if (displayTasks !== undefined) settledMetaRows.current = { scope: metaScope, tasks: displayTasks };
+  const metaRows = displayTasks ?? (settledMetaRows.current.scope === metaScope ? settledMetaRows.current.tasks : []);
+  const meta = useTaskListMeta(projectId, metaRows);
   const groups = useMemo(
     () => groupTasksByStatus(filters.unansweredOnly && sort === "manual" ? [...(displayTasks ?? [])].sort((a, b) => waitingOrder(a, b, questionCounts.details)) : sortTasks(displayTasks ?? [], sort), statusIds),
     [displayTasks, sort, statusIds, filters.unansweredOnly, questionCounts.details],

@@ -1,10 +1,13 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import plugin from "../server";
 import { PLAN_EXEMPTION_AUTHORIZE_TOOL } from "./service";
 import { SESSION_ROLE_AUTHORIZE_TOOL } from "../session-roles/tool";
 import { planExemptionActive } from "./record";
 import { createTasksStore } from "../db";
+import { createPlanStore } from "../plans/store";
+
+afterEach(() => vi.useRealTimers());
 
 const MANAGER = "thr_manager";
 const LEAD = "thr_lead";
@@ -76,6 +79,80 @@ async function setup(policy: "off" | "manager" | "lead_or_manager" = "lead_or_ma
 }
 
 describe("plan exemption", () => {
+  it("repairs an old open episode on startup before serving a list or owner check", async () => {
+    const f = await setup("manager");
+    const key = await f.card("Small change");
+    const control = await f.card("Control");
+    await f.call("updateProject", { projectId: f.projectId, planning: "optional" });
+    await f.ok("update", key, "--status", "in_progress");
+    await f.ok("update", control, "--status", "in_progress");
+    await f.call("updateProject", { projectId: f.projectId, planning: "required" });
+    await f.exempt(key);
+    const episode = f.row("SELECT id FROM plan_debt_episodes WHERE task_id=?", f.taskId(key))[0].id;
+    f.db.prepare("UPDATE plan_debt_episodes SET ended_at=NULL WHERE id=?").run(episode);
+    f.db.prepare("INSERT INTO plan_debt_events(episode_id, trigger, created_at) VALUES (?, '24h', ?)").run(episode, new Date().toISOString());
+    const restarted = createFakePluginHost({ pluginId: "work-board" });
+    const bb = { ...restarted.bb, storage: { ...restarted.bb.storage, database: () => f.db } };
+    await plugin(bb);
+    const result = await restarted.harness.runCli(["list", "--plan-debt", "--json"]);
+    expect(result.exitCode).toBe(0);
+    const listed = JSON.parse(result.stdout);
+    expect(listed.tasks.map((item: { key: string }) => item.key)).toEqual([control]);
+    expect(f.row("SELECT * FROM plan_debt_events WHERE episode_id=?", episode)).toHaveLength(1);
+    const check = await restarted.harness.callRpc("createQuestion", { taskId: f.taskId(key), kind: "check", prompt: "Verified?", options: [], mode: "single" }) as any;
+    expect(check.question.kind).toBe("check");
+  });
+  it("closes debt on exemption and reopens a fresh episode when the policy is disabled or the exemption cleared", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const f = await setup("manager");
+    const key = await f.card("Small change");
+    await f.call("updateProject", { projectId: f.projectId, planning: "optional" });
+    await f.ok("update", key, "--status", "in_progress");
+    await f.call("updateProject", { projectId: f.projectId, planning: "required" });
+    const episodes = () => f.row("SELECT id, since, ended_at FROM plan_debt_episodes WHERE task_id=? ORDER BY id", f.taskId(key));
+    expect(episodes()).toHaveLength(1);
+    expect(await f.ok("show", key)).toMatch(/Plan debt/);
+    await f.exempt(key);
+    expect(episodes()[0].ended_at).not.toBeNull();
+    expect(await f.ok("show", key)).not.toMatch(/Plan debt/);
+    expect(await f.ok("list", "--plan-debt")).not.toContain(key);
+    const meta = await f.call("listTaskCardMeta", { taskIds: [f.taskId(key)] });
+    expect(JSON.stringify(meta)).not.toContain("plan-debt");
+    const check = await f.call("createQuestion", { taskId: f.taskId(key), kind: "check", prompt: "Verified?", options: [], mode: "single" });
+    expect(check.question.kind).toBe("check");
+    vi.setSystemTime(Date.now() + 60_000);
+    const policySince = new Date().toISOString();
+    await f.setPolicy("off");
+    expect(episodes()).toHaveLength(2);
+    expect(episodes()[1].ended_at).toBeNull();
+    expect(episodes()[1].since).toBe(policySince);
+    await f.setPolicy("manager");
+    expect(episodes()[1].ended_at).not.toBeNull();
+    const { reference } = await f.authorize({ key, enabled: false, reason: "plan written elsewhere" });
+    vi.setSystemTime(Date.now() + 60_000);
+    const clearSince = new Date().toISOString();
+    expect((await f.clearCmd(key, reference)).exitCode).toBe(0);
+    expect(episodes()).toHaveLength(3);
+    expect(episodes()[2].ended_at).toBeNull();
+    expect(episodes()[2].since).toBe(clearSince);
+  });
+  it("opens debt when the first draft is saved on an exempt in-work card and closes it on approval", async () => {
+    const f = await setup("manager");
+    const key = await f.card("Small change");
+    await f.exempt(key);
+    await f.ok("update", key, "--status", "in_progress");
+    const taskId = f.taskId(key);
+    const plans = createPlanStore(f.db, createTasksStore(f.db));
+    const owner = { kind: "person" as const, threadId: null, name: "Owner" };
+    plans.save({ taskId, op: "replace", baseVersion: 0, body: PLAN, summary: "Plan", author: owner });
+    expect(f.status(key)).toBe("in_progress");
+    expect(f.stored(key)).toEqual([]);
+    const episodes = () => f.row("SELECT since, ended_at FROM plan_debt_episodes WHERE task_id=?", taskId);
+    expect(episodes()).toHaveLength(1);
+    expect(episodes()[0].ended_at).toBeNull();
+    plans.setState(taskId, "approved", owner);
+    expect(episodes()[0].ended_at).not.toBeNull();
+  });
   it("keeps today's refusal with the policy off, and a card without a record is refused as before", async () => {
     const f = await setup("off");
     const key = await f.card("Quick fix");

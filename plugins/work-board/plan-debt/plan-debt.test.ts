@@ -9,7 +9,8 @@ import { deliverWithReceipt, historyLimits, receiptPolling } from "../steer";
 import { createGitSyncStore } from "../git-sync/store";
 import { prLinkSchema, prSnapshotSchema } from "../shared/git-sync";
 import { planDebtService } from "./service";
-import { dropManagerCopies, openPlanDebt } from "./store";
+import { dropManagerCopies, openPlanDebt, repairExemptPlanDebt, syncPlanDebt } from "./store";
+import { writeExemption } from "../plan-exemption/record";
 
 const owner: PlanAuthor = { kind: "person", threadId: null, name: "Owner" };
 const author: PlanAuthor = { kind: "agent", threadId: "thr_author", name: "agent (thr_author)" };
@@ -75,6 +76,45 @@ function setupDebt() {
 }
 
 describe("episodes", () => {
+  it("repairs an old open episode with an active exemption while preserving its history and nonexempt debt", () => {
+    const f = setupDebt();
+    const exempt = f.card("Exempt"), control = f.card("Control");
+    f.store.tasks.updateProject(f.tracker.id, { planExemptionPolicy: "manager" });
+    f.require();
+    const episode = f.episodes(exempt.id)[0]!;
+    f.db.prepare("INSERT INTO plan_debt_events (episode_id, trigger, created_at) VALUES (?, '24h', ?)").run(episode.id, new Date().toISOString());
+    writeExemption(f.db, exempt.id, { reason: "small change", byThreadId: "thr_manager", at: new Date().toISOString() });
+    repairExemptPlanDebt(f.db);
+    repairExemptPlanDebt(f.db);
+    expect(f.open(exempt.id)).toBeNull();
+    expect(f.open(control.id)).not.toBeNull();
+    expect(f.episodes(exempt.id)).toHaveLength(1);
+    expect(f.db.prepare("SELECT * FROM plan_debt_events WHERE episode_id=?").all(episode.id)).toHaveLength(1);
+  });
+  it("does not expand a retired episode after the executor lookup returns", async () => {
+    const f = setupDebt();
+    const task = f.card("Small change");
+    f.executor(task.id);
+    f.store.tasks.updateProject(f.tracker.id, { planExemptionPolicy: "manager" });
+    f.require();
+    f.age(25);
+    let release!: () => void;
+    let entered!: () => void;
+    const waiting = new Promise<void>((resolve) => { release = resolve; });
+    const started = new Promise<void>((resolve) => { entered = resolve; });
+    const get = f.threads.sdk.threads.get;
+    f.harness.sdk.stub("threads.get", async (args: { threadId: string }) => { entered(); await waiting; return get(args as never); });
+    const scan = f.service.scan();
+    await started;
+    const before = f.db.prepare("SELECT * FROM plan_debt_events").all();
+    writeExemption(f.db, task.id, { reason: "small change", byThreadId: "thr_manager", at: new Date().toISOString() });
+    syncPlanDebt(f.db, task.id);
+    release();
+    await scan;
+    expect(f.db.prepare("SELECT * FROM plan_debt_events").all()).toEqual(before);
+    expect(f.db.prepare("SELECT * FROM plan_debt_notices").all()).toEqual([]);
+    expect(f.reminders("thr_worker")).toEqual([]);
+  });
   it("opens when planning becomes required and closes when the plan is approved", () => {
     const f = setupDebt();
     const task = f.card("Debt");
@@ -409,6 +449,26 @@ describe("a decision answered", () => {
 });
 
 describe("a PR link", () => {
+  it("creates no reminder events or delivery for an actively exempt card", async () => {
+    const f = setupDebt();
+    const task = f.card("Small change");
+    f.executor(task.id);
+    f.store.tasks.updateProject(f.tracker.id, { planExemptionPolicy: "manager" });
+    f.require();
+    writeExemption(f.db, task.id, { reason: "small change", byThreadId: "thr_manager", at: new Date().toISOString() });
+    syncPlanDebt(f.db, task.id);
+    f.age(25);
+    await f.service.scan();
+    const { question } = await f.ask(task.id);
+    await f.answer(question);
+    await f.allowRepository();
+    await f.call("linkPr", { taskId: task.id, url: PR, role: "delivers" });
+    await f.service.drain();
+    expect(f.db.prepare("SELECT * FROM plan_debt_events").all()).toEqual([]);
+    expect(f.db.prepare("SELECT * FROM plan_debt_notices").all()).toEqual([]);
+    expect(f.reminders("thr_worker")).toEqual([]);
+    expect(f.reminders(MANAGER)).toEqual([]);
+  });
   it("tells the executor when another caller confirms a link, once", async () => {
     const f = setupDebt();
     const task = f.card("Debt");
@@ -463,6 +523,30 @@ describe("surfaces", () => {
 });
 
 describe("reminder delivery", () => {
+  it("does not write a notice when an exemption closes its episode during the host read", async () => {
+    const f = setupDebt();
+    const task = f.card("Small change");
+    f.executor(task.id);
+    f.store.tasks.updateProject(f.tracker.id, { planExemptionPolicy: "manager" });
+    f.require();
+    f.age(25);
+    let release!: () => void;
+    const waiting = new Promise<void>((resolve) => { release = resolve; });
+    const get = f.threads.sdk.threads.get;
+    let held = false;
+    f.harness.sdk.stub("threads.get", async (args: { threadId: string }) => {
+      if (f.db.prepare("SELECT 1 FROM plan_debt_notices LIMIT 1").get()) { held = true; await waiting; }
+      return get(args as never);
+    });
+    const scan = f.service.scan();
+    await vi.waitFor(() => expect(held).toBe(true));
+    writeExemption(f.db, task.id, { reason: "small change", byThreadId: "thr_manager", at: new Date().toISOString() });
+    syncPlanDebt(f.db, task.id);
+    release();
+    await scan;
+    expect(f.threads.sends).toBe(0);
+    expect(f.reminders("thr_worker")).toEqual([]);
+  });
   it("never lends a closed episode's reminder to a later episode of the same card", async () => {
     const f = setupDebt();
     const task = f.card("Debt");

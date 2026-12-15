@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { PlanState } from "../shared/plan";
 import { hasPlanDebt, PLAN_DEBT_REMINDER_MS, type PlanDebtInfo } from "../shared/plan-debt";
+import { planExemptionActive } from "../plan-exemption/record";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
@@ -18,9 +19,9 @@ export function dropUnsentNotice(db: Database, notice: NoticeRow): void {
     .run(notice.episodeId, notice.trigger, notice.destination);
 }
 
-const CARD = `SELECT t.id, t.project_id, t.type, t.status, t.archived_at, p.planning, p.statuses, p.workflow_policy, pl.state AS plan_state
+const CARD = `SELECT t.id, t.project_id, t.type, t.status, t.archived_at, p.planning, p.statuses, p.workflow_policy, p.plan_exemption_policy, pl.state AS plan_state
   FROM tasks t JOIN projects p ON p.id = t.project_id LEFT JOIN task_plans pl ON pl.task_id = t.id`;
-type CardRow = { id: string; project_id: string; type: string; status: string; archived_at: string | null; planning: string | null; statuses: string | null; workflow_policy: string | null; plan_state: PlanState | null };
+type CardRow = { id: string; project_id: string; type: string; status: string; archived_at: string | null; planning: string | null; statuses: string | null; workflow_policy: string | null; plan_exemption_policy: string; plan_state: PlanState | null };
 
 /**
  * Applies the plan-debt definition to one card and opens or closes its episode. It is called inside the transaction of every
@@ -29,10 +30,18 @@ type CardRow = { id: string; project_id: string; type: string; status: string; a
 export function syncPlanDebt(db: Database, taskId: string): void {
   const card = db.prepare<[string], CardRow>(`${CARD} WHERE t.id = ?`).get(taskId);
   if (!card) return;
-  const debt = hasPlanDebt({ planning: card.planning, workflowPolicy: card.workflow_policy ? JSON.parse(card.workflow_policy) : null, statuses: card.statuses ? JSON.parse(card.statuses) : null }, { type: card.type, status: card.status, archivedAt: card.archived_at }, card.plan_state);
+  const project = { planning: card.planning, workflowPolicy: card.workflow_policy ? JSON.parse(card.workflow_policy) : null, statuses: card.statuses ? JSON.parse(card.statuses) : null, planExemptionPolicy: card.plan_exemption_policy };
+  const task = { id: card.id, type: card.type, status: card.status, archivedAt: card.archived_at };
+  const debt = hasPlanDebt(project, task, card.plan_state) && !planExemptionActive(db, task, project);
   const open = db.prepare<[string], { id: number }>("SELECT id FROM plan_debt_episodes WHERE task_id = ? AND ended_at IS NULL").get(taskId);
   if (debt && !open) db.prepare("INSERT INTO plan_debt_episodes (task_id, since) VALUES (?, ?)").run(taskId, new Date().toISOString());
   else if (!debt && open) db.prepare("UPDATE plan_debt_episodes SET ended_at = ? WHERE id = ?").run(new Date().toISOString(), open.id);
+}
+
+/** Close stale episodes created before exemptions were included in the debt predicate. */
+export function repairExemptPlanDebt(db: Database): void {
+  const rows = db.prepare<[], { task_id: string }>("SELECT e.task_id FROM plan_debt_episodes e JOIN task_plan_exemptions x ON x.task_id = e.task_id WHERE e.ended_at IS NULL").all();
+  for (const row of rows) syncPlanDebt(db, row.task_id);
 }
 
 /** One pass over a project's cards, for a change of its planning, status flags or workflow policy. */
@@ -112,6 +121,7 @@ export const pendingLookupsOf = (db: Database, taskId: string): { trigger: strin
  */
 export function expandEvent(db: Database, episodeId: number, trigger: string, destinations: readonly string[], pending: readonly string[] = []): void {
   db.transaction(() => {
+    if (!db.prepare("SELECT 1 FROM plan_debt_events ev JOIN plan_debt_episodes e ON e.id = ev.episode_id WHERE ev.episode_id = ? AND ev.trigger = ? AND e.ended_at IS NULL").get(episodeId, trigger)) return;
     const insert = db.prepare("INSERT OR IGNORE INTO plan_debt_notices (episode_id, trigger, destination, marker, state, updated_at) VALUES (?, ?, ?, ?, 'pending', ?)");
     for (const destination of destinations) insert.run(episodeId, trigger, destination, `<!-- work-board-plan-debt:${randomUUID()} -->`, new Date().toISOString());
     db.prepare("UPDATE plan_debt_events SET candidates = ?, expanded = ? WHERE episode_id = ? AND trigger = ?").run(JSON.stringify(pending), pending.length ? 0 : 1, episodeId, trigger);

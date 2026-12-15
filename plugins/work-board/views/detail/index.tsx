@@ -465,6 +465,10 @@ function TaskDetail({
     [task.id],
     { relevantTaskIds: [task.id] },
   );
+  useRealtime("projects:changed", (payload) => {
+    const id = typeof payload === "object" && payload !== null ? Reflect.get(payload, "projectId") : undefined;
+    if (typeof id !== "string" || id === task.projectId) activity.refresh();
+  });
   const [pauseGeneration, setPauseGeneration] = useState(0);
   useRealtime("tasks:changed", (payload) => {
     const id = typeof payload === "object" && payload !== null ? Reflect.get(payload, "taskId") : undefined;
