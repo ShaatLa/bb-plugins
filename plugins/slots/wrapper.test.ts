@@ -715,7 +715,7 @@ case "$1 $2" in
         echo "target-order heartbeat-before-grant" >> "$LOG"; exit 99
       fi
     fi ;;
-  "slots config") case "$*" in *" show --json"*) printf '%s\\n' "$INPUT_CONFIG" ;; *dockerClockResync*) printf '%s\\n' "$RESYNC_CONFIG" ;; *) printf '%s\\n' "$CLOCK_CONFIG" ;; esac ;;
+  "slots config") case "$*" in *" show --json"*) printf '%s\\n' "$INPUT_CONFIG" ;; *dockerClockResync*) printf '%s\\n' "$RESYNC_CONFIG" ;; *diskFreeMinGb*) printf '%s\\n' "$DISK_CONFIG" ;; *) printf '%s\\n' "$CLOCK_CONFIG" ;; esac ;;
   "slots clock")
     case $3 in
       begin) n=$(cat "$LOG.begins" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$LOG.begins"
@@ -1171,7 +1171,10 @@ it.each([
   expect(result.status, result.stderr).toBe(0);
   expect(result.stdout).toBe(args.length ? "local\n" : "remote\n");
   expect(result.stderr).not.toContain("placement=local");
-  expect(await w.log()).not.toMatch(/slots config|--timeout 30s/);
+  const log = await w.log();
+  // No Docker-clock setting is read and no clock probe runs; the only setting a remote run reads is the disk minimum for its runner, and a local run reads none.
+  expect(log).not.toMatch(/slots config (?!get diskFreeMinGb --json)|--timeout 30s/);
+  expect(log.split("\n").filter(line => line.startsWith("slots config "))).toEqual(args.length ? [] : ["slots config get diskFreeMinGb --json"]);
 });
 
 it.each(["unknown", "local-dependency"])("runs remotely when acquire ignores the %s local override", async reason => {
@@ -3205,6 +3208,20 @@ describe.each<[string, string[]]>([["plain", []], ["Git", ["--git"]]])("a %s run
 const DAY = 86400;
 const agedBy = async (p: string, days: number) => { const t = Date.now() / 1000 - days * DAY; await utimes(p, t, t); };
 const OLD = "0123456789abcdef", OLD2 = "fedcba9876543210", OWN = "aaaaaaaaaaaaaaaa";
+/** `df` shim: `seq` reports the successive words of DF_SEQ call after call; `badexit` prints a valid row for DF_KB free and exits 1; `fixed` reports DF_KB free; `count` reports DF_BASE_KB plus DF_STEP_KB for every mirror folder (a name without a dot) gone since DF_TOTAL were there; `fail` and `garbage` give no reading. */
+const DF_SHIM = `#!/bin/sh
+case "$DF_MODE" in fail) exit 1 ;; badexit) echo "Filesystem 1024-blocks Used Available Capacity Mounted on"; echo "/dev/disk9s1 1000000000 1 $DF_KB 1% /"; exit 1 ;; garbage) echo "df: no table here"; exit 0 ;; esac
+if [ "$DF_MODE" = seq ]; then
+  # the nth call (counted in DF_COUNT) reports the nth word of DF_SEQ in KB, the last word once they run out
+  n=$(cat "$DF_COUNT" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$DF_COUNT"
+  i=0; free=; for w in $DF_SEQ; do i=$((i + 1)); free=$w; [ "$i" -lt "$n" ] || break; done
+elif [ "$DF_MODE" = count ]; then
+  n=0; for d in "$DF_WORK"/*; do if [ -d "$d" ]; then case \${d##*/} in *.*) ;; *) n=$((n + 1)) ;; esac; fi; done
+  free=$((DF_BASE_KB + (DF_TOTAL - n) * DF_STEP_KB))
+else free=$DF_KB; fi
+echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
+echo "/dev/disk9s1 1000000000 1 $free 1% /"
+`;
 async function plHelper() {
   const pl = await SUPERVISOR(), root = await realpath(await mkdtemp(join(tmpdir(), "slots-reap-"))); dirs.push(root);
   const base = join(root, "work"); await mkdir(base);
@@ -3215,7 +3232,11 @@ async function plHelper() {
     await agedBy(join(base, key), days);
   };
   const side = async (key: string, ext: string, days: number) => { await writeFile(join(base, `${key}.${ext}`), "m"); await agedBy(join(base, `${key}.${ext}`), days); };
-  return { root, base, perl, mirror, side, has: (n: string) => exists(join(base, n)) };
+  const shim = join(root, "df-shim"); await mkdir(shim);
+  await writeFile(join(shim, "df"), DF_SHIM); await chmod(join(shim, "df"), 0o755);
+  /** Runs the helper with the df shim first on PATH; `env` carries the shim's settings and any test hook. */
+  const perlEnv = (env: Record<string, string>, ...args: string[]) => spawnSync("perl", ["-e", pl, ...args], { encoding: "utf8", env: { ...process.env, PATH: `${shim}:${process.env.PATH}`, DF_WORK: base, ...env } });
+  return { root, base, perl, perlEnv, shim, mirror, side, has: (n: string) => exists(join(base, n)) };
 }
 it("reaps an old inactive mirror with its metadata, and leaves the own key, fresh mirrors, other names and links alone", async () => {
   const h = await plHelper();
@@ -3342,6 +3363,151 @@ it("--no-sweep leaves other sessions' leftovers alone while the default run remo
     expect((await readdir(w.dir)).filter(f => f.startsWith("bb-slots-u-term_") && f !== "bb-slots-u-term_zzzzzzzzzz")).toEqual([]); // its own parts always go
   }
 }, 60000);
+
+// --- Low disk: early removal of old mirrors (reap with a minimum of free bytes, and --reclaim-disk) ---
+const GB = 1_000_000_000;
+const K3 = "1111aaaa2222bbbb", K4 = "3333cccc4444dddd", K5 = "5555eeee6666ffff", K6 = "7777000088889999";
+const ROOMY = { DF_MODE: "fixed", DF_KB: String(500 * 1_000_000) }; // about 500 GB free
+/** Free space that grows by 30 GB for every mirror folder removed, starting near zero with `total` folders there. */
+const shortOfSpace = (total: number, step = 30_000_000) => ({ DF_MODE: "count", DF_BASE_KB: "1000", DF_STEP_KB: String(step), DF_TOTAL: String(total) });
+it("low space keeps a marked mirror, a mirror holding another mount and the current key, whatever their age, and removes only what is safe", async () => {
+  const h = await plHelper();
+  const nest = async (key: string, days: number) => { await mkdir(join(h.base, key, "mnt")); await agedBy(join(h.base, key), days); };
+  await h.mirror(OLD, 12); await nest(OLD, 12);        // old, unmarked, with a nested mount (stubbed device change)
+  await h.mirror(OLD2, 1); await nest(OLD2, 1);        // young, with a nested mount
+  await h.mirror(K3, 9); await h.side(K3, "unreturned.abc", 9); // mirror and marker both over 8 days
+  await h.mirror(K4, 2); await h.side(K4, "unreturned.def", 0);
+  await h.mirror(K5, 9);                               // old, unmarked, plain: the only one that may go
+  await h.mirror(OWN, 30);
+  const env = { ...shortOfSpace(6), SLOTS_RUN_TEST_FOREIGN_DEV: "mnt" };
+  expect(h.perlEnv(env, "reap", h.base, OWN, "1", String(20 * GB)).status).toBe(0);
+  expect(await h.has(K5)).toBe(false);
+  for (const n of [OLD, OLD2, K3, `${K3}.unreturned.abc`, K4, `${K4}.unreturned.def`, OWN]) expect(await h.has(n), n).toBe(true);
+  // Never enough: the pressure pass walks every remaining candidate and still touches none of them.
+  expect(h.perlEnv({ ...env, DF_TOTAL: "6" }, "reap", h.base, OWN, "1", String(500 * GB)).status).toBe(0);
+  for (const n of [OLD, OLD2, K3, `${K3}.unreturned.abc`, K4, `${K4}.unreturned.def`, OWN]) expect(await h.has(n), n).toBe(true);
+});
+it("with healthy free space a minimum changes nothing: the same mirrors go by age as released", async () => {
+  const h = await plHelper();
+  await h.mirror(OLD, 9); await mkdir(join(h.base, OLD, "mnt")); await agedBy(join(h.base, OLD), 9);
+  await h.mirror(OLD2, 1);
+  await h.mirror(K3, 9); await h.side(K3, "unreturned.abc", 9);
+  const r = h.perlEnv({ ...ROOMY, SLOTS_RUN_TEST_FOREIGN_DEV: "mnt" }, "reap", h.base, OWN, "1", String(20 * GB));
+  expect(r.status).toBe(0); expect(r.stdout).toBe(""); // nothing is printed unless a reclaim is asked for
+  expect(await h.has(OLD)).toBe(false); expect(await h.has(OLD2)).toBe(true);
+  expect(await h.has(K3)).toBe(false); expect(await h.has(`${K3}.unreturned.abc`)).toBe(false); // an expired marker no longer protects, as released
+  // A reclaim on the same healthy disk reports it: nothing to do, and it keeps even the expired-marker family whole
+  await h.mirror(K4, 9); await h.side(K4, "unreturned.abc", 9);
+  const reclaim = h.perlEnv(ROOMY, "reap", h.base, "", "1", String(20 * GB), "reclaim");
+  expect(reclaim.stdout).toBe("nothing 0 0\n"); expect(await h.has(K4)).toBe(true);
+});
+it("under pressure the least recently used mirrors go first, one at a time, until df shows enough, and the current key stays", async () => {
+  const h = await plHelper();
+  await h.mirror(K3, 4); await h.mirror(K4, 3); await h.mirror(K5, 2); await h.mirror(K6, 1); await h.mirror(OWN, 7);
+  await h.side(OWN, "unreturned.old", 20); // an expired marker of the current key: its protection stays while space is short
+  // 6 GB freed per mirror, 10 GB wanted: two removals.
+  expect(h.perlEnv(shortOfSpace(5, 6_000_000), "reap", h.base, OWN, "1", String(10 * GB)).status).toBe(0);
+  expect(await h.has(K3)).toBe(false); expect(await h.has(K4)).toBe(false);
+  for (const n of [K5, K6, OWN, `${OWN}.unreturned.old`]) expect(await h.has(n), n).toBe(true);
+});
+it("two overlapping pressure passes on one work folder: the second leaves the work to the first, so one removal that is enough is the only removal", async () => {
+  const h = await plHelper(); await h.mirror(K3, 5); await h.mirror(K4, 4); await h.mirror(K5, 3);
+  const slow = join(h.root, "slow-rm"), started = join(h.root, "rm-started"), go = join(h.root, "rm-go"); await mkdir(slow);
+  await writeFile(join(slow, "rm"), `#!/bin/sh\n: > "${started}"\n${boundedWait(go, { predicate: "-e" })}\nexec /bin/rm "$@"\n`); await chmod(join(slow, "rm"), 0o755);
+  // each removal frees 30 GB, 20 GB are wanted: the oldest mirror alone is enough
+  const first = spawn("perl", ["-e", await SUPERVISOR(), "reap", h.base, OWN, "1", String(20 * GB)], { env: { ...process.env, PATH: `${slow}:${h.shim}:${process.env.PATH}`, DF_WORK: h.base, ...shortOfSpace(3) }, stdio: "ignore" });
+  try {
+    await waitFor(started); // the first pass holds the oldest mirror and the pressure lock, and is inside its removal
+    const second = h.perlEnv(shortOfSpace(3), "reap", h.base, OWN, "1", String(20 * GB));
+    expect(second.status).toBe(0);
+    expect(await h.has(K4)).toBe(true); expect(await h.has(K5)).toBe(true); // it did not go on to the next mirrors on its old reading
+    await writeFile(go, ""); await exited(first);
+  } finally { first.kill("SIGKILL"); await writeFile(go, "").catch(() => {}); }
+  expect(await h.has(K3)).toBe(false); expect(await h.has(K4)).toBe(true); expect(await h.has(K5)).toBe(true);
+  // the lock is free again: a later pass can run
+  expect(h.perlEnv(shortOfSpace(2), "reap", h.base, OWN, "1", String(40 * GB)).status).toBe(0); expect(await h.has(K4)).toBe(false);
+});
+it("a pressure removal reads the free space again under the locks, and keeps the mirror when enough was freed meanwhile", async () => {
+  const h = await plHelper(); await h.mirror(K3, 5);
+  const count = join(h.root, "df-count");
+  // call 1: the start reading, 2: the check before the removal, 3: under the locks, after the walk: another pass freed space in between
+  const env = { DF_MODE: "seq", DF_SEQ: `1000 1000 ${80 * 1_000_000}`, DF_COUNT: count };
+  expect(h.perlEnv(env, "reap", h.base, OWN, "1", String(20 * GB)).status).toBe(0);
+  expect(await h.has(K3)).toBe(true); expect(await readFile(count, "utf8")).toBe("3\n");
+});
+it("a mirror that cannot be removed is not counted: the reclaim says failed, and an ordinary pass leaves what it could not remove", async () => {
+  const h = await plHelper(); await h.mirror(OLD, 9); await h.mirror(K3, 4);
+  const stuck = join(h.root, "stuck"); await mkdir(stuck);
+  await writeFile(join(stuck, "rm"), "#!/bin/sh\nexit 1\n"); await chmod(join(stuck, "rm"), 0o755);
+  const r = h.perlEnv({ ...shortOfSpace(2), PATH: `${stuck}:${h.shim}:${process.env.PATH}` }, "reap", h.base, "", "1", String(20 * GB), "reclaim");
+  expect(r.status).toBe(0); expect(r.stdout).toBe("failed 0 0\n");
+  expect(await h.has(OLD)).toBe(true); expect(await h.has(K3)).toBe(true);
+  // a removal that works, after one that did not, is counted alone
+  const ok = h.perlEnv(shortOfSpace(2), "reap", h.base, "", "1", String(20 * GB), "reclaim");
+  expect(ok.stdout).toMatch(/^ok [12] \d+\n$/);
+});
+it("under pressure a held flock, a legacy lock directory and any unreturned marker, old or fresh, keep their mirror", async () => {
+  const h = await plHelper();
+  await h.mirror(OLD, 7); await h.mirror(OLD2, 6); await h.mirror(K3, 5); await h.side(K3, "unreturned.old", 20);
+  await h.mirror(K4, 4); await h.side(K4, "unreturned.new", 0); await h.mirror(K5, 1);
+  await mkdir(join(h.base, `${OLD2}.lock`));      // a legacy runner may be active: no marker, never touched
+  const holder = spawn("perl", ["-e", 'use Fcntl ":flock"; $| = 1; open(F, ">>", $ARGV[0]) or die; flock(F, LOCK_EX) or die; print "locked\n"; <STDIN>;', join(h.base, `${OLD}.flock`)], { stdio: ["pipe", "pipe", "inherit"] });
+  try {
+    await new Promise<void>(resolve => holder.stdout.once("data", () => resolve()));
+    expect(h.perlEnv(shortOfSpace(5), "reap", h.base, OWN, "1", String(20 * GB)).status).toBe(0);
+    expect(await h.has(K5)).toBe(false);          // the one free to go, and enough once it has
+    for (const n of [OLD, OLD2, `${OLD2}.lock`, K3, `${K3}.unreturned.old`, K4, `${K4}.unreturned.new`]) expect(await h.has(n), n).toBe(true);
+  } finally { holder.stdin.end(); await exited(holder); holder.kill("SIGKILL"); }
+});
+it("without a usable df, or with an empty or zero minimum, nothing goes early while the ordinary age pass still runs", async () => {
+  const cases: [string, Record<string, string>, string | undefined][] = [["failing df", { DF_MODE: "fail" }, String(20 * GB)], ["unparsable df", { DF_MODE: "garbage" }, String(20 * GB)],
+    ["a plausible row from a df that exits 1", { DF_MODE: "badexit", DF_KB: "1000" }, String(20 * GB)],
+    ["empty minimum", shortOfSpace(2), ""], ["zero minimum", shortOfSpace(2), "0"], ["no minimum", shortOfSpace(2), undefined]];
+  for (const [name, env, min] of cases) {
+    const h = await plHelper(); await h.mirror(OLD, 9); await h.mirror(OLD2, 2);
+    const r = h.perlEnv(env, "reap", h.base, OWN, "1", ...(min === undefined ? [] : [min]), ...(min === undefined ? [] : ["reclaim"]));
+    expect(r.status, name).toBe(0);
+    expect(await h.has(OLD), `${name}: nine-day mirror`).toBe(false); expect(await h.has(OLD2), `${name}: young mirror`).toBe(true);
+    if (min === String(20 * GB)) expect(r.stdout, `${name}: the reclaim says it could not read df`).toBe("skipped-df 1 0\n");
+  }
+});
+it("--reclaim-disk frees space with no grant, upload, bb call or temporary folder, and prints exactly one line", async () => {
+  const h = await plHelper();
+  const home = join(h.root, "home"), work = join(home, ".bb-slots", "work"), tmp = join(h.root, "tmp"); await mkdir(work, { recursive: true }); await mkdir(tmp);
+  const age = async (key: string, days: number) => { await mkdir(join(work, key)); await writeFile(join(work, key, "f"), "x"); await agedBy(join(work, key), days); };
+  await age(OLD, 5); await age(OLD2, 3); await age(K3, 1);
+  const run = (...args: string[]) => spawnSync("sh", [join(import.meta.dirname, "slots-run.sh"), ...args], { encoding: "utf8", env: { HOME: home, TMPDIR: tmp, PATH: `${h.shim}:/usr/bin:/bin`, DF_WORK: work, ...shortOfSpace(3, 6_000_000) } });
+  const r = run("--reclaim-disk", String(10 * GB));
+  expect(r.status, r.stderr).toBe(0); expect(r.stdout).toBe(`reclaim ok 2 ${2 * 6_000_000}\n`);
+  expect(await exists(join(work, OLD))).toBe(false); expect(await exists(join(work, OLD2))).toBe(false); expect(await exists(join(work, K3))).toBe(true);
+  expect(await readdir(tmp)).toEqual([]); // no temporary folder was made
+  expect(run("--reclaim-disk", String(10 * GB)).stdout).toBe("reclaim nothing 0 0\n"); // free space is back above the minimum, so there is nothing left to do
+  for (const args of [["--reclaim-disk"], ["--reclaim-disk", "0"], ["--reclaim-disk", "12x"], ["--reclaim-disk", "5", "6"]]) {
+    const bad = run(...args); expect(bad.status, args.join(" ")).toBe(64); expect(bad.stdout).toBe("reclaim failed 0 0\n");
+  }
+  const unreadable = spawnSync("sh", [join(import.meta.dirname, "slots-run.sh"), "--reclaim-disk", String(10 * GB)], { encoding: "utf8", env: { HOME: home, TMPDIR: tmp, PATH: `${h.shim}:/usr/bin:/bin`, DF_WORK: work, DF_MODE: "fail" } });
+  expect(unreadable.stdout).toBe("reclaim skipped-df 0 0\n");
+});
+it("the runner reads the minimum before the command words, passes it on, and skips the pressure pass with --no-sweep or without a setting", async () => {
+  const config = JSON.stringify({ ok: true, data: { key: "diskFreeMinGb", value: 20, default: 20, set: true } });
+  for (const [name, flag, disk] of [["setting on", false, config], ["--no-sweep", true, config], ["setting unreadable", false, ""]] as const) {
+    const w = await world(), work = join(w.home, ".bb-slots", "work");
+    await writeFile(join(w.bin, "df"), DF_SHIM); await chmod(join(w.bin, "df"), 0o755);
+    for (const [key, days] of [[OLD, 3], [OLD2, 2]] as const) { await mkdir(join(work, key), { recursive: true }); await agedBy(join(work, key), days); }
+    const r = await runSh(w.args("echo hi", flag ? ["--no-sweep"] : []), { cwd: w.repo, encoding: "utf8", timeout: 60000, env: w.env({ DISK_CONFIG: disk, DF_WORK: work, ...shortOfSpace(3) }) });
+    expect(r.status, `${name}: ${r.stderr}`).toBe(0);
+    const early = name === "setting on";
+    expect(await exists(join(work, OLD)), `${name}: least recently used mirror`).toBe(!early); expect(await exists(join(work, OLD2)), `${name}: the next one`).toBe(true);
+    expect(await exists(w.mirror), `${name}: own mirror`).toBe(true);
+  }
+}, 60000);
+it("a command whose first words look like numbers or runner flags reaches it intact", async () => {
+  const w = await world();
+  const args = [join(import.meta.dirname, "slots-run.sh"), "--anywhere", "--est", "1m", "--job", "t", "--", "sh", "-c", 'printf "%s|" "$@"', "sh", "7", "--no-sweep", "", "12", "1000000000"];
+  const r = await runSh(args, { cwd: w.repo, encoding: "utf8", timeout: 60000, env: w.env({ DISK_CONFIG: JSON.stringify({ ok: true, data: { key: "diskFreeMinGb", value: 20 } }) }) });
+  expect(r.status, r.stderr).toBe(0); expect(r.stdout).toBe("7|--no-sweep||12|1000000000|\n");
+  expect(await w.log()).toContain("slots config get diskFreeMinGb --json"); // the setting was read, and the command words still arrived in order
+});
 
 // --- Review findings: lock holding, historical names, links, absolute deadlines, the marker, interrupted returns ---
 it("holds the mirror lock until the removal ends even when the reaper is killed during it", async () => {

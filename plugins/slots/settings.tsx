@@ -16,7 +16,7 @@ export const EVENTS = [
   ["expire", "Lease expired", "A lease expired and its slot was freed."],
   ["revoke", "Lease revoked", "A manager revoked a lease."],
   ["queue-wait", "Request waiting too long", "Queued work has exceeded the wait threshold."],
-  ["gate-hold", "Machine busy too long", "The machine check has failed for too long."],
+  ["gate-hold", "Machine busy too long", "The machine check has failed for too long. Also: a machine's free disk fell below the minimum, and when it recovered."],
   ["grant", "Slot granted", "A thread received a slot."],
   ["release", "Slot released", "A thread freed its slot."],
   ["transfer", "Slot transferred", "A lease changed holders."],
@@ -127,6 +127,7 @@ export function SlotsSettings() {
   const shown = observerInfo && observerInfo.id === observer ? observerInfo : null;
   const observerTitle = shown?.title ?? "Observer thread", observerProject = shown?.project ?? null;
   const latest = view?.gates[view.localHostId]?.latest;
+  const disk = view?.disk?.[view.localHostId];
   const field = (fieldId: string) => ({ error: fieldErrors[fieldId] ?? null, onEdit: forget(fieldId) });
   const number = (key: SettingKey, label: string, min: number, max: number, hint?: string, step = 1) =>
     <NumberRow key={key} settingKey={key} label={label} description={[key === "heavyCapacityWithModel" ? "Default: heavy jobs capacity" : `Default ${defaults[key]}`, hint].filter(Boolean).join(" · ")}
@@ -218,6 +219,7 @@ export function SlotsSettings() {
       <SettingsSection title="Shared limits" description="Apply to every machine, whichever one is shown above."><SettingsRowList>
         {number("modelHoldMinutes", "Model hold (minutes)", 1, 10080, "Applies to every machine. After this time heavy capacity returns to its high value")}
         {number("memFreeMinPct", "Memory free minimum (%)", 0, 100, `Applies to every machine. ${latest ? `This Mac now ${Math.round(latest.memFreePct)}% free` : "Waiting for a machine reading"}`, 0.1)}
+        {number("diskFreeMinGb", "Disk free minimum (GB)", 0, 10000, `Applies to every machine, measured where \`~/.bb-slots/work\` is; below it new heavy work skips the machine and old work mirrors are removed early. 0 turns it off. ${disk?.freeBytes != null ? `This Mac now ${(disk.freeBytes / 1e9).toFixed(1)} GB free${disk.hold ? " (holding new heavy work)" : ""}` : "Waiting for a machine reading"}`)}
       </SettingsRowList></SettingsSection>
       {/* Open by default: per-event recipients are planned for this section. */}
       <Collapsible title="Observer and notifications" summary={observerSummary} open>

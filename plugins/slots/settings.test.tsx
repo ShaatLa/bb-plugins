@@ -17,7 +17,7 @@ const at = Date.parse("2026-11-07T12:00:00Z");
 const status: StatusView = { at, localHostId: "laptop", hostSettings: { laptop: DEFAULT_SETTINGS }, titles: {}, pools: [], ports: [], audit: [],
   gates: { laptop: { latest: { at, memFreePct: 40, load1: 2, passed: true }, streak: 1, awayStreak: 1, lastCountedAt: at } } };
 const defaults: Record<SettingKey, number | string> = {
-  heavyCapacity: 4, heavyCapacityWithModel: 4, remoteHostsWithModel: "", deviceHosts: "", modelHoldMinutes: 60, localModelCapacity: 1, serviceCapacity: 8, memFreeMinPct: 20, loadMax: 18,
+  heavyCapacity: 4, heavyCapacityWithModel: 4, remoteHostsWithModel: "", deviceHosts: "", modelHoldMinutes: 60, localModelCapacity: 1, serviceCapacity: 8, memFreeMinPct: 20, diskFreeMinGb: 20, loadMax: 18,
   gateSamples: 2, gateIntervalSeconds: 15, leaseTtlMinutes: 30, maxEstimateMinutes: 720, heartbeatIntervalMinutes: 10, observerThreadId: "", observerEventThreads: "", observerEvents: "warn,expire",
   observerQueueWaitMinutes: 20, observerGateHoldMinutes: 15, portFrom: 41000, portTo: 41099, grantMode: "auto", watchPolicy: "warn", watchCores: 3, watchWindowSeconds: 120,
   idleLeaseMinutes: 30, remoteHosts: "", machineTools: "", heavyCapacityAway: 4, loadMaxAway: 18, remoteHostsAway: "", remoteLoadMax: 18, remoteLoadMaxAway: 18, awayMinutes: 10,
@@ -323,6 +323,26 @@ test("a reset lost to the connection keeps the local error, its aria state and t
   expect(slot.getByText("Connection lost")).toBeTruthy();
 });
 
+test("the disk minimum is one autosaved row: one field per change, no Save button, a bad value is refused in place, and the live reading shows", async () => {
+  const write = vi.fn(async (_input: unknown) => ({ ok: true, data: form() }));
+  const slot = renderSlot(app.settingsSections[0], {}, { rpc: {
+    settingsRead: () => ({ ok: true, data: form() }), settingsWrite: write, status: () => ({ ok: true, data: { ...status, disk: { laptop: { freeBytes: 12_300_000_000, at, minBytes: 20_000_000_000, hold: { since: at } } } } }) } });
+  const input = (await slot.findByLabelText("Disk free minimum (GB)")) as HTMLInputElement;
+  expect(slot.getAllByLabelText("Disk free minimum (GB)")).toHaveLength(1);
+  expect(await slot.findByText(/This Mac now 12\.3 GB free \(holding new heavy work\)/)).toBeTruthy();
+  expect(slot.queryByRole("button", { name: /^save/i })).toBeNull();
+  expect(input.value).toBe("20");
+  typed(input, "50"); await enter(input);
+  expect(write).toHaveBeenLastCalledWith({ values: { diskFreeMinGb: 50 } });
+  typed(input, "0"); await blur(input);
+  expect(write).toHaveBeenLastCalledWith({ values: { diskFreeMinGb: 0 } });
+  const calls = write.mock.calls.length;
+  typed(input, "10001"); await blur(input);
+  expect(write.mock.calls).toHaveLength(calls);
+  expect(slot.getAllByRole("alert").length).toBeGreaterThan(0);
+  expect(slot.getByText(/a machine's free disk fell below the minimum/)).toBeTruthy();
+});
+
 test("a lost connection while saving shows a page-level error and keeps the draft", async () => {
   const slot = renderSlot(app.settingsSections[0], {}, { rpc: { settingsRead: () => ({ ok: true, data: form() }), settingsWrite: () => { throw new Error("Connection lost"); }, status: () => ({ ok: true, data: status }) } });
   const from = (await slot.findByRole("textbox", { name: "From port" })) as HTMLInputElement;
@@ -334,7 +354,7 @@ test("a lost connection while saving shows a page-level error and keeps the draf
 // Which controls each setting has, per machine on show. A new control for any setting makes this test fail until it is listed here on purpose.
 const eventCount = EVENTS.length;
 const common: Record<string, number> = {
-  modelHoldMinutes: 1, memFreeMinPct: 1,
+  modelHoldMinutes: 1, memFreeMinPct: 1, diskFreeMinGb: 1,
   observerThreadId: 1, observerEvents: eventCount, observerQueueWaitMinutes: 1, observerGateHoldMinutes: 1,
   leaseTtlMinutes: 1, heartbeatIntervalMinutes: 1, maxEstimateMinutes: 1, grantMode: 1,
   watchPolicy: 1, watchCores: 1, watchWindowSeconds: 1, idleLeaseMinutes: 1,
@@ -353,7 +373,7 @@ function bound(slot: ReturnType<typeof page>["slot"]) {
 }
 
 test("every setting has exactly its listed number of controls in each selection state, and the settings left off the page are listed", async () => {
-  expect(Object.keys(common).length + Object.keys(thisMacGroup).length + Object.keys(otherMachineGroup).length).toBe(31);
+  expect(Object.keys(common).length + Object.keys(thisMacGroup).length + Object.keys(otherMachineGroup).length).toBe(32);
   expect([...Object.keys(common), ...Object.keys(thisMacGroup), ...Object.keys(otherMachineGroup), ...offPage].sort()).toEqual([...SETTING_KEYS].sort());
   expect(offPage).toHaveLength(7);
   const { slot } = page(machines);

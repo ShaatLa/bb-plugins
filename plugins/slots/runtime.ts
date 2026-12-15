@@ -1,10 +1,10 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { readFile, mkdir, writeFile, rename, appendFile, readdir, unlink } from "node:fs/promises";
+import { readFile, mkdir, writeFile, rename, appendFile, readdir, unlink, statfs } from "node:fs/promises";
 import { createReadStream } from "node:fs";
 import { createInterface } from "node:readline";
 import { join } from "node:path";
-import { loadavg, platform } from "node:os";
+import { homedir, loadavg, platform } from "node:os";
 import { createServer } from "node:net";
 import type { AuditEvent } from "./contract.js";
 
@@ -19,14 +19,27 @@ export function parseMeminfo(text: string): number {
   if (!total || !available || +total[1] <= 0 || +available[1] > +total[1]) throw new Error("Invalid meminfo");
   return +available[1] / +total[1] * 100;
 }
-export async function metrics(): Promise<{ memFreePct: number; load1: number }> {
+/** Read the volume used by the mirror store, falling back only when a parent is absent. */
+export async function diskFreeBytes(home = homedir(), read: (path: string) => Promise<{ bavail: number; bsize: number }> = statfs): Promise<number | null> {
+  for (const path of [join(home, ".bb-slots", "work"), join(home, ".bb-slots"), home]) {
+    try {
+      const { bavail, bsize } = await read(path);
+      const bytes = bavail * bsize;
+      return Number.isSafeInteger(bytes) && bytes >= 0 ? bytes : null;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return null;
+    }
+  }
+  return null;
+}
+export async function metrics(): Promise<{ memFreePct: number; load1: number; diskFreeBytes?: number | null }> {
   let memFreePct: number;
   if (platform() === "darwin") {
     const { stdout } = await promisify(execFile)("/usr/bin/memory_pressure", [], { timeout: 2000, maxBuffer: 65536 });
     memFreePct = parseMemoryPressure(stdout);
   } else if (platform() === "linux") memFreePct = parseMeminfo(await readFile("/proc/meminfo", "utf8"));
   else throw new Error("Unsupported metrics platform");
-  return { memFreePct, load1: loadavg()[0] };
+  return { memFreePct, load1: loadavg()[0], diskFreeBytes: await diskFreeBytes() };
 }
 export async function probePort(port: number): Promise<boolean> {
   const servers: ReturnType<typeof createServer>[] = [];

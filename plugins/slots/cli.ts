@@ -19,6 +19,13 @@ function dockerHealthLine(health: import("./docker-health.js").DockerHealth) {
 }
 
 
+/** One machine's free disk against its minimum; a hold says what it does. Nothing until the machine reported a reading or holds. */
+function diskLines(view: StatusView, hostId: string) {
+  const d = view.disk?.[hostId];
+  if (!d) return [];
+  const gb = (bytes: number) => `${(bytes / 1e9).toFixed(1)} GB`;
+  return [`  Disk${d.hold ? " space low · holding new heavy work" : ""} · ${d.freeBytes === null ? "free space unknown" : `${gb(d.freeBytes)} free`}${d.minBytes > 0 ? ` · minimum ${gb(d.minBytes)}` : " · check off"}`];
+}
 /** A docker-health audit event: whether a probe answer arrived, and each signal known or unknown with its code. */
 function dockerAuditParts(d: NonNullable<AuditEvent["dockerHealth"]>) {
   return [
@@ -108,6 +115,7 @@ function humanOutput(method: string, data: unknown): string {
         ...(p.mode ? [`  ${p.mode.reason === "model-queued" ? "No new heavy jobs: local model queued" : p.mode.reason === "model-running" ? `Local model running · with model ${p.mode.withModel} · high ${p.mode.high}` : `Model hold over · heavy back to ${p.mode.high}`}`] : []),
         ...(p.presence ? [`  ${presenceText(p.presence)}`] : []),
         ...(p.pool === "heavy" ? dockerLines(view, p.hostId) : []),
+        ...(p.pool === "heavy" ? diskLines(view, p.hostId) : []),
         ...p.leases.map(l => `  ${leaseLine(l)} · ${line(view.titles[l.holderThreadId] ?? l.holderThreadId)}`),
         ...p.queue.map(r => `  queued ${r.id}${p.pool === "local-model" && r.device === undefined ? " (any device)" : ""} · ${r.priority} · ${line(view.titles[r.threadId] ?? r.threadId)} · ${line(r.job)}`),
       ]), ...(view.orphans ? orphanLines(view.orphans) : []), ...(view.placementDay ? [placementLine(view.placementDay, host => host === view.localHostId ? "This Mac" : view.leaseHosts?.[host]?.name ?? host)] : []), ...inputStagingLines(view)].join("\n");

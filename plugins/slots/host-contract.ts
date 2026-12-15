@@ -2,7 +2,7 @@ import { z } from "zod";
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { dockerUnknownCodes } from "./docker-health.js";
 import { presenceHostContract } from "./presence.js";
-import { INPUT_CLEANUP_RESULTS } from "./contract.js";
+import { INPUT_CLEANUP_RESULTS, DISK_RECLAIM_RESULTS } from "./contract.js";
 import { REG_ID } from "./orphans.js";
 
 const code = z.enum(dockerUnknownCodes);
@@ -36,6 +36,11 @@ export const slotsHostContract = defineRpcContract({
   inputCleanup: {
     input: z.object({ useId: z.string().regex(/^use-\d{1,18}$/) }).strict(),
     output: z.object({ result: z.enum(INPUT_CLEANUP_RESULTS) }).strict(),
+  },
+  /** Removes this machine's old work mirrors until its free disk reaches `minFreeBytes`, under the wrapper's own rules (never an active run's, never one with files not yet returned). The cleanup is fixed text bundled in the host entry; the call carries only the number. A host with an older entry answers "unknown method". */
+  reclaimDisk: {
+    input: z.object({ minFreeBytes: z.number().int().positive().max(Number.MAX_SAFE_INTEGER) }).strict(),
+    output: z.object({ result: z.enum(DISK_RECLAIM_RESULTS), removed: int, freedBytes: int }).strict(),
   },
   /** Whole-system CPU counters; no input, no process data. A host with an older entry answers "unknown method", which the series records as `no-host-sampler`. */
   cpuSample: { input: z.object({}).strict(), output: cpuSampleSchema },

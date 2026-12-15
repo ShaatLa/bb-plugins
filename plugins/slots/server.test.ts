@@ -1,7 +1,8 @@
 import { slotsVersion } from "./wrapper-version.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFakePluginHost, makeHostResponse, makeThreadResponse, makePluginAgentConfigurationContext, makeMessageDispatchHookContext, makeQueueEntry, experimental_scanPublicSdkOnly } from "@get-bb/plugin-sdk/testing";
-import { mkdtemp, rm, readFile, writeFile, mkdir, readdir, realpath } from "node:fs/promises";
+import { mkdtemp, rm, readFile, writeFile, mkdir, readdir, realpath, chmod, utimes } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createServer } from "node:net";
@@ -19,14 +20,14 @@ import { ProbeLock } from "./orphan-manager.js";
 
 const cleanups: (() => Promise<unknown>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
-async function setup(dir?: string, machine = { cores: 18, totalMemory: 64 * 1024 ** 3 }, storedConfig?: Record<string, number | string>, watchCollector?: NonNullable<Parameters<typeof register>[1]>["watchCollector"], extra: { settings?: Record<string, number | string>; runtime?: NonNullable<Parameters<typeof register>[1]>; dataDir?: string } = {}) {
+async function setup(dir?: string, machine = { cores: 18, totalMemory: 64 * 1024 ** 3 }, storedConfig?: Record<string, number | string>, watchCollector?: NonNullable<Parameters<typeof register>[1]>["watchCollector"], extra: { settings?: Record<string, number | string>; runtime?: NonNullable<Parameters<typeof register>[1]>; dataDir?: string; callHostRpc?: (call: { method: string; input: unknown; hostId: string }) => Promise<unknown> } = {}) {
   const path = dir ?? await mkdtemp(join(tmpdir(), "slots-test-"));
   if (!dir) cleanups.push(() => rm(path, { recursive: true, force: true }));
   if (storedConfig) await new DiskStore(path).saveConfig(storedConfig);
   let now = Date.parse("2026-11-07T12:00:00Z");
   const threads = new Map(["a", "b", "child", "far"].map(id => [id, makeThreadResponse({ id, title: `Title ${id}`, environmentId: id === "far" ? "env-far" : "env", ...(id === "child" ? { parentThreadId: "a" } : {}) })]));
   const send = vi.fn(async () => ({ threadId: "a" }));
-  const host = createFakePluginHost({ pluginId: "slots", agentSkillIds: ["slots"], ...(extra.settings ? { settings: extra.settings } : {}), sdk: {
+  const host = createFakePluginHost({ pluginId: "slots", agentSkillIds: ["slots"], ...(extra.settings ? { settings: extra.settings } : {}), ...(extra.callHostRpc ? { experimental_callHostRpc: extra.callHostRpc as never } : {}), sdk: {
     hosts: { get: async () => ({ ...makeHostResponse({ id: "local", name: "Work laptop" }), connectMachineId: null, threadStorageRootPath: null }) },
     system: { config: async () => ({ primaryHostId: "local", ...(extra.dataDir ? { dataDir: extra.dataDir } : {}) }) },
     environments: { get: async ({ environmentId }: { environmentId: string }) => ({ hostId: environmentId === "env-far" ? "host_example" : "local" }) },
@@ -34,10 +35,10 @@ async function setup(dir?: string, machine = { cores: 18, totalMemory: 64 * 1024
       const t = threads.get(threadId); if (!t) throw Object.assign(new Error("missing"), { status: 404 }); return t;
     }, send },
   } });
-  const metrics = vi.fn(async () => ({ memFreePct: 75, load1: 1 }));
+  const metrics = vi.fn(async (): Promise<{ memFreePct: number; load1: number; diskFreeBytes?: number | null }> => ({ memFreePct: 75, load1: 1 }));
   let mono = 0;
   const presence = vi.fn(async (_hostId: string): Promise<RawPresence> => ({ idleSeconds: 0, displayAsleep: false, media: [], memFreePct: 75, load1: 1, cores: 8 }));
-  const runtime = { cores: () => machine.cores, totalMemory: () => machine.totalMemory, store: new DiskStore(path), now: () => now, metrics, presence, monotonic: () => mono, watchCollector, ...extra.runtime };
+  const runtime = { cores: () => machine.cores, totalMemory: () => machine.totalMemory, store: new DiskStore(path), now: () => now, metrics, diskFree: async () => null, presence, monotonic: () => mono, watchCollector, ...extra.runtime };
   const { invoke, orphans } = await register(host.bb, runtime);
   cleanups.push(() => host.harness.lifecycle.dispose());
   async function configure(values: Record<string, number | string>) {
@@ -3119,5 +3120,395 @@ describe("CPU series", () => {
       expect((await h.harness.behavior.runCli(["cpu", "--cursor", "2026-11-07#1", "--summary"], { threadId: "a" })).exitCode).toBe(1);
       expect((await h.harness.behavior.runCli(["cpu", "--cursor", "2026-11-07#1"], { threadId: "a" })).exitCode).toBe(1);
     });
+  });
+});
+
+// --- Disk hold: readings from every probe path, notices, reclaim outside the queue, the setting ---
+describe("disk space of a machine", () => {
+  const GB = 1e9;
+  const healthy = (over: Partial<RawPresence> = {}): RawPresence => ({ idleSeconds: 0, displayAsleep: false, media: [], memFreePct: 75, load1: 1, cores: 8, ...over });
+  async function machines(extra: Parameters<typeof setup>[4] = {}) {
+    const h = await setup(undefined, undefined, undefined, undefined, extra);
+    h.threads.set("remote-a", makeThreadResponse({ id: "remote-a", title: "Remote", environmentId: "env-r" }));
+    h.harness.sdk.stub("environments.get", async ({ environmentId }: { environmentId: string }) => ({ hostId: environmentId === "env-r" ? "host_example" : "local" }));
+    h.harness.sdk.stub("hosts.list", async () => [makeHostResponse({ id: "local" }), makeHostResponse({ id: "host_example", name: "Mac Example", status: "connected" })] as never);
+    h.harness.sdk.stub("hosts.get", async ({ hostId }: { hostId: string }) => ({ ...makeHostResponse({ id: hostId, name: "Mac Example", status: "connected" }), connectMachineId: null, threadStorageRootPath: null }) as never);
+    await h.configure({ remoteHosts: "host_example=2", gateSamples: 1, observerThreadId: "b" });
+    const free = { local: 80 * GB, host_example: 80 * GB } as Record<string, number | null | undefined>;
+    h.presence.mockImplementation(async hostId => healthy({ ...(free[hostId] === undefined ? {} : { diskFreeBytes: free[hostId] }) }));
+    h.metrics.mockImplementation(async () => ({ memFreePct: 75, load1: 1, diskFreeBytes: free.local ?? null }));
+    /** One sampler pass after the clocks moved on, until `done`. */
+    const pass = async (done: () => Promise<boolean>) => { h.advance(20_000); h.advanceMono(20_000); await h.samplerPass(done); };
+    const disk = async () => (await h.view()).disk ?? {};
+    const texts = () => (h.send.mock.calls as unknown as { input: { text: string }[] }[][]).flatMap(call => call.flatMap(c => c.input.map(i => i.text)));
+    return { h, free, pass, disk, texts, pinned: (threadId: string) => h.invoke("acquire", { threadId, pool: "heavy", job: "suite", estMs: 60000, targetHostId: "host_example" }, true) };
+  }
+  it("holds another machine from its probe reading, queues pinned work behind it, notifies once and lifts after the readings recover", async () => {
+    const { h, free, pass, disk, texts, pinned } = await machines();
+    await pass(async () => (await h.view()).gates.host_example?.latest?.passed === true);
+    expect((await disk()).host_example).toMatchObject({ freeBytes: 80 * GB, minBytes: 20 * GB }); expect((await disk()).host_example.hold).toBeUndefined();
+    free.host_example = 4.5 * GB;
+    await pass(async () => (await disk()).host_example?.hold !== undefined);
+    expect(await pinned("remote-a")).toMatchObject({ ok: true, data: { kind: "queued" } });
+    await vi.waitFor(() => expect(texts().filter(t => t.includes("Disk space low"))).toHaveLength(1));
+    expect(texts().find(t => t.includes("Disk space low"))).toContain("Mac Example (`host_example`) has 4.5 GB free, minimum 20.0 GB");
+    await pass(async () => (await disk()).host_example?.freeBytes === 4.5 * GB && (await h.view()).gates.host_example!.latest!.at > 0);
+    expect(texts().filter(t => t.includes("Disk space low"))).toHaveLength(1); // a repeat reading says nothing more
+    expect((await h.view()).pools.find(p => p.hostId === "host_example")?.leases).toHaveLength(0);
+    free.host_example = 60 * GB;
+    await pass(async () => (await disk()).host_example?.hold === undefined);
+    await vi.waitFor(async () => expect((await h.view()).pools.find(p => p.hostId === "host_example")?.leases).toHaveLength(1));
+    expect(texts().filter(t => t.includes("Disk space recovered"))).toHaveLength(1);
+    const events = ((await h.invoke("log", { limit: 100 })) as { data: { events: { type: string }[] } }).data.events.map(e => e.type);
+    expect(events).toContain("disk-hold"); expect(events).toContain("disk-clear");
+  });
+  it("counts the reading of a probe that has no memory or load, on an away machine and on a present one", async () => {
+    for (const idleSeconds of [0, 700]) {
+      const { h, free, pass, disk } = await machines();
+      h.presence.mockImplementation(async hostId => hostId === "local" ? healthy({ idleSeconds: 0 }) : healthy({ idleSeconds, memFreePct: null, load1: null, diskFreeBytes: free.host_example }));
+      free.host_example = 3 * GB;
+      await pass(async () => (await disk()).host_example?.hold !== undefined);
+      free.host_example = 90 * GB;
+      await pass(async () => (await disk()).host_example?.hold === undefined);
+      expect((await disk()).host_example.freeBytes).toBe(90 * GB);
+    }
+  });
+  it("holds this Mac from its own reading, and an unreadable disk changes nothing", async () => {
+    const { h, free, pass, disk } = await machines();
+    free.local = 2 * GB;
+    await pass(async () => (await disk()).local?.hold !== undefined);
+    expect(await h.request("a")).toMatchObject({ ok: true, data: { kind: "queued" } });
+    expect((await h.harness.behavior.runCli(["status"], { threadId: "a" })).stdout).toContain("Disk space low · holding new heavy work · 2.0 GB free · minimum 20.0 GB");
+    free.local = undefined; // the reading is gone: the hold stays, nothing is lifted
+    await pass(async () => (await h.view()).gates.local?.latest?.at === Date.parse("2026-11-07T12:00:00Z") + 40_000);
+    expect((await disk()).local.hold).toBeDefined();
+    free.local = 50 * GB;
+    await pass(async () => (await disk()).local?.hold === undefined);
+    expect((await h.view()).pools[0].leases).toHaveLength(1);
+  });
+  it("turning the setting to 0 lifts every hold at once, with no notice, even when the probe fails", async () => {
+    const { h, free, pass, disk, texts } = await machines();
+    free.host_example = 2 * GB;
+    await pass(async () => (await disk()).host_example?.hold !== undefined);
+    await vi.waitFor(() => expect(texts().filter(t => t.includes("Disk space low"))).toHaveLength(1));
+    h.presence.mockRejectedValue(new Error("probe failed"));
+    await h.configure({ diskFreeMinGb: 0 });
+    expect((await disk()).host_example?.hold).toBeUndefined();
+    expect(texts().filter(t => t.includes("Disk space recovered"))).toHaveLength(0);
+    expect((await disk()).host_example.minBytes).toBe(0);
+  });
+  it("persists a hold across a restart and sends no second notice", async () => {
+    const { h, free, pass, disk, texts } = await machines();
+    free.host_example = 2 * GB;
+    await pass(async () => (await disk()).host_example?.hold !== undefined);
+    await vi.waitFor(() => expect(texts().filter(t => t.includes("Disk space low"))).toHaveLength(1));
+    const stored = stateSchema.parse(JSON.parse(await readFile(join(h.path, "state.json"), "utf8")));
+    expect(stored.hosts.host_example.diskHold).toMatchObject({ freeBytes: 2 * GB });
+    const calls = h.send.mock.calls.length;
+    const again = await setup(h.path);
+    again.harness.sdk.stub("hosts.list", async () => [makeHostResponse({ id: "local" }), makeHostResponse({ id: "host_example", status: "connected" })] as never);
+    await again.configure({ remoteHosts: "host_example=2", gateSamples: 1 });
+    expect((await again.view()).disk?.host_example?.hold).toBeDefined();
+    expect(h.send.mock.calls.length).toBe(calls); expect(again.send.mock.calls).toHaveLength(0);
+  });
+  it("shows and validates the setting like the other thresholds", async () => {
+    const h = await setup();
+    expect(await h.invoke("config", { operation: "get", key: "diskFreeMinGb" })).toMatchObject({ ok: true, data: { value: 20, default: 20, max: 10000, set: false } });
+    expect(await h.invoke("config", { operation: "set", key: "diskFreeMinGb", value: 50 })).toMatchObject({ ok: true, data: { value: 50, set: true } });
+    expect(await h.invoke("config", { operation: "set", key: "diskFreeMinGb", value: 0 })).toMatchObject({ ok: true, data: { value: 0 } });
+    for (const bad of [-1, 10001, 2.5]) expect(await h.invoke("config", { operation: "set", key: "diskFreeMinGb", value: bad })).toMatchObject({ ok: false });
+    expect(await h.invoke("settingsRead", {})).toMatchObject({ ok: true, data: { values: { diskFreeMinGb: 0 }, defaults: { diskFreeMinGb: 20 }, maxima: { diskFreeMinGb: 10000 } } });
+    const cli = await h.harness.behavior.runCli(["config", "set", "diskFreeMinGb", "30", "--json"], { threadId: "a" });
+    expect(JSON.parse(cli.stdout!)).toMatchObject({ ok: true, data: { value: 30 } });
+  });
+});
+
+describe("the disk minimum as a native setting", () => {
+  const key = "diskFreeMinGb";
+  const read = async (h: Awaited<ReturnType<typeof setup>>) => JSON.parse((await h.harness.behavior.runCli(["config", "get", key, "--json"])).stdout ?? "");
+  it("is a bb setting: `bb plugin config` writes reach the CLI and the page, the CLI and the page write the same value, and the config file never carries it", async () => {
+    const h = await setup();
+    expect(await read(h)).toEqual({ ok: true, data: { key, value: 20, default: 20, max: 10000, set: false } });
+    await h.harness.behavior.setSettings({ [key]: 40 });
+    expect(await read(h)).toEqual({ ok: true, data: { key, value: 40, default: 20, max: 10000, set: true } });
+    expect(await h.invoke("settingsRead", {})).toMatchObject({ ok: true, data: { values: { [key]: 40 }, setKeys: [key] } });
+    expect((await h.harness.behavior.runCli(["config", "set", key, "30"])).exitCode).toBe(0);
+    expect(await h.invoke("settingsWrite", { values: { loadMax: 7 } })).toMatchObject({ ok: true }); // another key's write leaves it alone
+    expect(await read(h)).toMatchObject({ data: { value: 30, set: true } });
+    expect(JSON.parse(await readFile(join(h.path, "config.json"), "utf8")).values).not.toHaveProperty(key); // an older build parses that file strictly
+    expect((await h.harness.behavior.runCli(["config", "unset", key])).exitCode).toBe(0);
+    expect(await read(h)).toMatchObject({ data: { value: 20, set: false } });
+    await expect(h.harness.behavior.setSettings({ [key]: 10001 })).rejects.toThrow();
+  });
+  it("turning it off through the bb setting lifts a hold at once, like a write through the CLI", async () => {
+    const h = await setup(undefined, undefined, undefined, undefined, { runtime: { reclaimDisk: async () => ({ result: "nothing", removed: 0, freedBytes: 0 }) } });
+    h.metrics.mockResolvedValue({ memFreePct: 75, load1: 1, diskFreeBytes: 2e9 });
+    await h.samplerPass(async () => (await h.view()).disk?.local?.hold !== undefined);
+    await h.harness.behavior.setSettings({ [key]: 0 });
+    await vi.waitFor(async () => expect((await h.view()).disk?.local?.hold).toBeUndefined());
+  });
+  it("still reads a value an earlier config file carried, and does not reject that file", async () => {
+    const h = await setup(undefined, undefined, { [key]: 35 });
+    expect(await read(h)).toMatchObject({ ok: true, data: { value: 35, set: true } });
+    await h.harness.behavior.setSettings({ [key]: 45 });
+    expect(await read(h)).toMatchObject({ data: { value: 45 } }); // the bb setting wins
+  });
+});
+
+describe("a full disk and a failing memory probe", () => {
+  const GB = 1e9;
+  it("starts the reclaim from a fresh low reading although the state and audit writes fail with ENOSPC until space is freed", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "slots-full-")); cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    class FullStore extends DiskStore {
+      full = false;
+      private check() { if (this.full) throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" }); }
+      override async save(text: string) { this.check(); return super.save(text); }
+      override async audit(event: Parameters<DiskStore["audit"]>[0]) { this.check(); return super.audit(event); }
+    }
+    const store = new FullStore(dir);
+    const reclaimDisk = vi.fn(async () => { store.full = false; return { result: "ok" as const, removed: 3, freedBytes: 9 * GB }; });
+    const h = await setup(dir, undefined, undefined, undefined, { runtime: { store, reclaimDisk } });
+    await h.request("a"); // the first use of the store: it works
+    store.full = true;
+    h.metrics.mockResolvedValue({ memFreePct: 75, load1: 1, diskFreeBytes: 2 * GB });
+    h.advance(20_000); h.advanceMono(20_000);
+    const service = h.harness.behavior.runService("sampler");
+    try { await vi.waitFor(() => expect(reclaimDisk).toHaveBeenCalledWith("local", { minFreeBytes: 20 * GB }, expect.anything())); }
+    finally { service.controller.abort(); await service.done; }
+    expect(reclaimDisk).toHaveBeenCalledTimes(1);
+    // space is back: the next pass stores the hold and the result of the reclaim, and the sampler never stopped
+    h.advance(20_000); h.advanceMono(20_000);
+    await h.samplerPass(async () => (await h.view()).disk?.local?.hold !== undefined);
+    const events = ((await h.invoke("log", { limit: 100 })) as { data: { events: { type: string; outcome?: string }[] } }).data.events;
+    expect(events.filter(e => e.type === "disk-reclaim").map(e => e.outcome)).toEqual(["ok"]);
+    expect(reclaimDisk).toHaveBeenCalledTimes(1); // one per ten minutes
+  });
+  it("sends the low-space and the recovery notice once each although the audit append fails with ENOSPC after the state was saved", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "slots-audit-")); cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    class AuditFullStore extends DiskStore {
+      auditFull = false;
+      override async audit(event: Parameters<DiskStore["audit"]>[0]) { if (this.auditFull) throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" }); return super.audit(event); }
+    }
+    const store = new AuditFullStore(dir);
+    const h = await setup(dir, undefined, undefined, undefined, { runtime: { store, reclaimDisk: async () => ({ result: "nothing", removed: 0, freedBytes: 0 }) } });
+    await h.configure({ observerThreadId: "b", gateSamples: 1 });
+    const texts = () => (h.send.mock.calls as unknown as { input: { text: string }[] }[][]).flatMap(call => call.flatMap(c => c.input.map(i => i.text)));
+    const count = (needle: string) => texts().filter(t => t.includes(needle)).length;
+    const pass = async (done: () => Promise<boolean>) => { h.advance(20_000); h.advanceMono(20_000); await h.samplerPass(done); };
+    store.auditFull = true;
+    h.metrics.mockResolvedValue({ memFreePct: 75, load1: 1, diskFreeBytes: 2 * GB });
+    await pass(async () => JSON.parse(await readFile(join(dir, "state.json"), "utf8")).hosts?.local?.diskHold !== undefined); // the state was saved
+    await vi.waitFor(() => expect(count("Disk space low")).toBe(1));
+    await pass(async () => true); expect(count("Disk space low")).toBe(1); // a later sample sees the committed hold and sends nothing more
+    h.metrics.mockResolvedValue({ memFreePct: 75, load1: 1, diskFreeBytes: 60 * GB });
+    await pass(async () => JSON.parse(await readFile(join(dir, "state.json"), "utf8")).hosts?.local?.diskHold === undefined);
+    await vi.waitFor(() => expect(count("Disk space recovered")).toBe(1));
+    await pass(async () => true); expect(count("Disk space recovered")).toBe(1);
+  });
+  it("keeps the disk hold, the notice and the reclaim when the memory reading fails", async () => {
+    let free: number | null = 2 * GB;
+    const reclaimDisk = vi.fn(async () => ({ result: "nothing" as const, removed: 0, freedBytes: 0 }));
+    const h = await setup(undefined, undefined, undefined, undefined, { runtime: { diskFree: async () => free, reclaimDisk } });
+    await h.configure({ observerThreadId: "b" });
+    h.metrics.mockRejectedValue(new Error("memory_pressure failed"));
+    await h.samplerPass(async () => (await h.view()).disk?.local?.hold !== undefined);
+    expect((await h.view()).disk!.local).toMatchObject({ freeBytes: 2 * GB, hold: expect.anything() });
+    await vi.waitFor(() => expect(reclaimDisk).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(h.send).toHaveBeenCalledWith(expect.objectContaining({ threadId: "b", input: [expect.objectContaining({ text: expect.stringContaining("Disk space low") })] })));
+    // an unreadable disk on top of a failing memory probe changes nothing
+    free = null; h.advance(20_000); h.advanceMono(20_000);
+    await h.samplerPass(async () => (await h.view()).gates.local!.latest!.at === Date.parse("2026-11-07T12:00:00Z") + 20_000);
+    expect((await h.view()).disk!.local.hold).toBeDefined();
+  });
+});
+
+describe("the order of one sampler pass", () => {
+  const GB = 1e9;
+  type Probe = { disk?: number; load?: number; away?: boolean; gate?: Promise<void> };
+  async function pair(capacities = "host_example=2,host_second=2") {
+    const h = await setup();
+    for (const [id, env] of [["remote-a", "env-r"], ["remote-b", "env-s"], ["remote-c", "env-s"]]) h.threads.set(id, makeThreadResponse({ id, title: id, environmentId: env }));
+    h.harness.sdk.stub("environments.get", async ({ environmentId }: { environmentId: string }) => ({ hostId: environmentId === "env-r" ? "host_example" : environmentId === "env-s" ? "host_second" : "local" }));
+    h.harness.sdk.stub("hosts.list", async () => [makeHostResponse({ id: "local" }), makeHostResponse({ id: "host_example", status: "connected" }), makeHostResponse({ id: "host_second", status: "connected" })] as never);
+    await h.configure({ remoteHosts: capacities, gateSamples: 1, heartbeatIntervalMinutes: 1, leaseTtlMinutes: 2 });
+    const probes: Record<string, Probe> = { local: { disk: 80 * GB }, host_example: { disk: 80 * GB }, host_second: { disk: 80 * GB } };
+    h.presence.mockImplementation(async hostId => {
+      const p = probes[hostId]; await p.gate;
+      return { idleSeconds: p.away ? 700 : 0, displayAsleep: false, media: [], memFreePct: 75, load1: p.load ?? 1, cores: 8, ...(p.disk === undefined ? {} : { diskFreeBytes: p.disk }) };
+    });
+    const pass = async (done: () => Promise<boolean>, ms = 20_000) => { h.advance(ms); h.advanceMono(ms); await h.samplerPass(done); };
+    const second = async () => (await h.view()).pools.find(p => p.hostId === "host_second" && p.pool === "heavy")!;
+    const pinned = (threadId: string) => h.invoke("acquire", { threadId, pool: "heavy", job: "suite", estMs: 60000, targetHostId: "host_second" }, true);
+    return { h, probes, pass, second, pinned };
+  }
+  it("a machine whose disk recovers in a probe that reports high load gets nothing, although an earlier machine of the pass was sampled first", async () => {
+    const { h, probes, pass, second, pinned } = await pair();
+    probes.host_second.disk = 3 * GB;
+    await pass(async () => (await h.view()).disk?.host_second?.hold !== undefined);
+    expect(await pinned("remote-b")).toMatchObject({ ok: true, data: { kind: "queued" } });
+    // the disk is fine again but the probe reports a load far over the limit: the old healthy load reading must not admit the request
+    Object.assign(probes.host_second, { disk: 60 * GB, load: 100 });
+    await pass(async () => (await h.view()).disk?.host_second?.hold === undefined && (await h.view()).gates.host_second!.latest!.load1 === 100);
+    expect((await second()).leases).toHaveLength(0); expect((await second()).queue).toHaveLength(1);
+    probes.host_second.load = 1;
+    await pass(async () => (await second()).leases.length === 1);
+    expect((await second()).queue).toHaveLength(0);
+  });
+  it("a low disk reading is applied the moment its probe answers: while a peer is still pending, a new lease and a new use on an existing lease are both refused on that machine", async () => {
+    const { h, probes, pass } = await pair();
+    await pass(async () => (await h.view()).gates.host_second?.latest != null);
+    const pinnedTo = (threadId: string) => h.invoke("acquire", { threadId, pool: "heavy", job: "suite", estMs: 60000, targetHostId: "host_example" }, true);
+    expect(await pinnedTo("remote-a")).toMatchObject({ ok: true, data: { kind: "leased", lease: { hostId: "host_example" } } }); // an existing lease there
+    let release!: () => void; probes.host_second.gate = new Promise<void>(resolve => { release = resolve; });
+    probes.host_example.disk = 2 * GB;
+    h.advance(20_000); h.advanceMono(20_000);
+    const service = h.harness.behavior.runService("sampler");
+    try {
+      // host_example answered with a low disk; host_second has not: nothing waits for the common pass
+      await vi.waitFor(async () => expect((await h.view()).disk?.host_example?.hold).toBeDefined());
+      expect(await pinnedTo("remote-a")).toMatchObject({ ok: true, data: { kind: "busy" } });   // a new use of the existing lease
+      expect(await pinnedTo("remote-c")).toMatchObject({ ok: true, data: { kind: "queued" } }); // a new lease
+      expect((await h.view()).pools.find(p => p.hostId === "host_example" && p.pool === "heavy")!.leases).toHaveLength(1);
+    } finally { release(); service.controller.abort(); await service.done; }
+  });
+  it("a request queued only because the slot is busy until this pass is not granted when the peer reports its first low disk reading in that pass, and starts once the disk recovers", async () => {
+    const { h, probes, pass, second, pinned } = await pair("host_example=2,host_second=1");
+    await pass(async () => (await h.view()).gates.host_second?.latest?.passed === true); // a passing gate on the second machine
+    const first = await pinned("remote-b"); expect(first).toMatchObject({ ok: true, data: { kind: "leased" } });
+    const waiting = await pinned("remote-c"); expect(waiting).toMatchObject({ ok: true, data: { kind: "queued" } });
+    h.advance(30_000); h.advanceMono(30_000);
+    expect(await h.invoke("heartbeatUse", { threadId: "remote-c", useId: (waiting as { data: { useId: string } }).data.useId })).toMatchObject({ ok: true });
+    // the first use expires at the tick of the next pass, which frees the slot; the same probe reports the first low reading of the second machine, after the first machine's
+    probes.host_second.disk = 2 * GB;
+    await pass(async () => (await h.view()).disk?.host_second?.hold !== undefined, 30_000);
+    expect((await second()).leases).toHaveLength(0); expect((await second()).queue.map(r => r.threadId)).toEqual(["remote-c"]);
+    probes.host_second.disk = 60 * GB;
+    await pass(async () => (await second()).leases.length === 1);
+    expect((await second()).leases[0].holderThreadId).toBe("remote-c");
+  });
+  it("an early pass of an away machine grants nothing on a peer whose probe has not answered, and the peer's first low disk reading then holds it", async () => {
+    const { h, probes, pass, second, pinned } = await pair("host_example=2,host_second=1");
+    await pass(async () => (await h.view()).gates.host_second?.latest != null);
+    expect(await pinned("remote-b")).toMatchObject({ ok: true, data: { kind: "leased" } });  // fills the single slot
+    const waiting = await pinned("remote-c"); expect(waiting).toMatchObject({ ok: true, data: { kind: "queued" } });
+    // half a minute on, the waiting caller renews its use (as slots-run does while it waits); the first use is not renewed and expires at the next tick
+    h.advance(30_000); h.advanceMono(30_000);
+    expect(await h.invoke("heartbeatUse", { threadId: "remote-c", useId: (waiting as { data: { useId: string } }).data.useId })).toMatchObject({ ok: true });
+    // another half minute on: the first use has expired by the next tick and the reading of the peer is at the edge of its minute
+    probes.host_example.away = true;
+    let answer!: () => void; probes.host_second.gate = new Promise<void>(resolve => { answer = resolve; });
+    probes.host_second.disk = 2 * GB;
+    h.advance(30_000); h.advanceMono(30_000);
+    const before = (await h.view()).gates.host_example!.latest!.at;
+    const service = h.harness.behavior.runService("sampler");
+    try {
+      await vi.waitFor(async () => expect((await h.view()).gates.host_example!.latest!.at).toBeGreaterThan(before)); // the early pass of host_example is done; host_second has not answered
+      expect((await second()).leases.map(l => l.holderThreadId)).toEqual([]);
+      expect((await second()).queue.map(r => r.threadId)).toEqual(["remote-c"]);
+      answer();
+      await vi.waitFor(async () => expect((await h.view()).disk?.host_second?.hold).toBeDefined());
+      expect((await second()).leases).toHaveLength(0); expect((await second()).queue).toHaveLength(1);
+    } finally { answer(); service.controller.abort(); await service.done; }
+  });
+});
+
+describe("reclaiming disk space on a held machine", () => {
+  const GB = 1e9;
+  async function held(reclaimDisk: NonNullable<NonNullable<Parameters<typeof register>[1]>["reclaimDisk"]>) {
+    const h = await setup(undefined, undefined, undefined, undefined, { runtime: { reclaimDisk } });
+    h.metrics.mockResolvedValue({ memFreePct: 75, load1: 1, diskFreeBytes: 3 * GB });
+    h.harness.sdk.stub("hosts.list", async () => [makeHostResponse({ id: "local" }), makeHostResponse({ id: "host_example", status: "connected" })] as never);
+    await h.configure({ remoteHosts: "host_example=2" });
+    h.presence.mockImplementation(async hostId => ({ idleSeconds: 0, displayAsleep: false, media: [], memFreePct: 75, load1: 1, cores: 8, ...(hostId === "host_example" ? { diskFreeBytes: 90 * GB } : { diskFreeBytes: 3 * GB }) }));
+    const pass = async () => { h.advance(20_000); h.advanceMono(20_000); await h.samplerPass(async () => true); };
+    const events = async () => ((await h.invoke("log", { limit: 100 })) as { data: { events: { type: string; outcome?: string; files?: number; bytes?: number; hostId?: string }[] } }).data.events.filter(e => e.type === "disk-reclaim");
+    return { h, pass, events };
+  }
+  it("asks a held machine once per ten minutes, records a validated result, and never blocks other work while it waits", async () => {
+    let release!: (value: { result: "ok"; removed: number; freedBytes: number }) => void;
+    const reclaimDisk = vi.fn(() => new Promise<{ result: "ok"; removed: number; freedBytes: number }>(resolve => { release = resolve; }));
+    const { h, pass, events } = await held(reclaimDisk);
+    await pass();
+    await vi.waitFor(() => expect(reclaimDisk).toHaveBeenCalledTimes(1));
+    expect(reclaimDisk).toHaveBeenCalledWith("local", { minFreeBytes: 20 * GB }, expect.anything());
+    // the call is pending: the queue still serves everything, and another machine's probe is applied meanwhile
+    await pass(); await h.request("a"); expect((await h.view()).disk?.host_example?.freeBytes).toBe(90 * GB);
+    expect(reclaimDisk).toHaveBeenCalledTimes(1);
+    release({ result: "ok", removed: 2, freedBytes: 5 * GB });
+    await vi.waitFor(async () => expect(await events()).toMatchObject([{ outcome: "ok", files: 2, bytes: 5 * GB, hostId: "local" }]));
+    await pass(); expect(reclaimDisk).toHaveBeenCalledTimes(1); // under ten minutes since the attempt
+    h.advance(10 * 60_000); await pass();
+    await vi.waitFor(() => expect(reclaimDisk).toHaveBeenCalledTimes(2));
+  });
+  it("after a successful reclaim the readings recover: the hold persists for the required good readings, then the queued heavy request starts", async () => {
+    let free = 3 * GB;
+    const reclaimDisk = vi.fn(async () => { free = 60 * GB; return { result: "ok" as const, removed: 4, freedBytes: 57 * GB }; });
+    const h = await setup(undefined, undefined, undefined, undefined, { runtime: { reclaimDisk } });
+    h.metrics.mockImplementation(async () => ({ memFreePct: 75, load1: 1, diskFreeBytes: free }));
+    const pass = async (done: () => Promise<boolean>) => { h.advance(20_000); h.advanceMono(20_000); await h.samplerPass(done); };
+    await h.request("a");
+    await pass(async () => (await h.view()).disk?.local?.hold !== undefined);
+    await vi.waitFor(() => expect(reclaimDisk).toHaveBeenCalledTimes(1));
+    const hold = async () => (await h.view()).disk!.local;
+    // gateSamples is 2: one good reading leaves the hold in place and the request waiting
+    await pass(async () => (await hold()).freeBytes === 60 * GB);
+    expect((await hold()).hold).toBeDefined(); expect((await h.view()).pools[0].leases).toHaveLength(0); expect((await h.view()).pools[0].queue).toHaveLength(1);
+    await pass(async () => (await hold()).hold === undefined);
+    await vi.waitFor(async () => expect((await h.view()).pools[0].leases.map(l => l.holderThreadId)).toEqual(["a"]));
+    expect(reclaimDisk).toHaveBeenCalledTimes(1); // no second attempt for a recovered machine
+  });
+  it("calls the production path: the host method with only the number, the fixed bundled cleaner on the real work folder, and the machine recovers", async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "slots-prod-"))); cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const work = join(dir, ".bb-slots", "work"), shim = join(dir, "shim"), old = join(work, "0123456789abcdef");
+    await mkdir(old, { recursive: true }); await mkdir(shim);
+    const t = Date.now() / 1000 - 9 * 86400; await utimes(old, t, t);
+    // df reports 1 MB free while the old mirror is there and 80 GB once it is gone
+    await writeFile(join(shim, "df"), `#!/bin/sh\nif [ -d "${old}" ]; then free=1000; else free=80000000; fi\necho "Filesystem 1024-blocks Used Available Capacity Mounted on"\necho "/dev/x 1000000000 1 $free 1% /"\n`); await chmod(join(shim, "df"), 0o755);
+    const saved = { HOME: process.env.HOME, PATH: process.env.PATH };
+    Object.assign(process.env, { HOME: dir, PATH: `${shim}:${process.env.PATH}` });
+    cleanups.push(async () => { for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; } });
+    const hostEntry = (await import("./host.js")).default as unknown as { handlers: Record<string, (input: unknown) => Promise<unknown>> };
+    const calls: { method: string; input: unknown; hostId: string }[] = [];
+    const callHostRpc = vi.fn(async (call: { method: string; input: unknown; hostId: string }) => { calls.push(call); return hostEntry.handlers[call.method](call.input); });
+    const h = await setup(undefined, undefined, undefined, undefined, { callHostRpc });
+    h.metrics.mockImplementation(async () => ({ memFreePct: 75, load1: 1, diskFreeBytes: existsSync(old) ? 1_000_000 : 80 * GB }));
+    const pass = async (done: () => Promise<boolean>) => { h.advance(20_000); h.advanceMono(20_000); await h.samplerPass(done); };
+    await h.request("a");
+    await pass(async () => (await h.view()).disk?.local?.hold !== undefined);
+    await vi.waitFor(() => expect(calls.filter(c => c.method === "reclaimDisk")).toHaveLength(1));
+    const { method, input, hostId } = calls.find(c => c.method === "reclaimDisk")!; expect({ method, input, hostId }).toEqual({ method: "reclaimDisk", input: { minFreeBytes: 20 * GB }, hostId: "local" }); // nothing but the number
+    await vi.waitFor(() => expect(existsSync(old)).toBe(false)); // the bundled cleaner removed the old mirror
+    const events = async () => ((await h.invoke("log", { limit: 100 })) as { data: { events: { type: string; outcome?: string; files?: number }[] } }).data.events.filter(e => e.type === "disk-reclaim");
+    await vi.waitFor(async () => expect(await events()).toMatchObject([{ outcome: "ok", files: 1 }]));
+    await pass(async () => (await h.view()).disk?.local?.freeBytes === 80 * GB);
+    await pass(async () => (await h.view()).disk?.local?.hold === undefined);
+    await vi.waitFor(async () => expect((await h.view()).pools[0].leases.map(l => l.holderThreadId)).toEqual(["a"]));
+  });
+  it("stops reclaiming on a machine that was removed from remoteHosts, although its stored hold remains", async () => {
+    const reclaimDisk = vi.fn(async () => ({ result: "nothing" as const, removed: 0, freedBytes: 0 }));
+    const h = await setup(undefined, undefined, undefined, undefined, { runtime: { reclaimDisk } });
+    h.harness.sdk.stub("hosts.list", async () => [makeHostResponse({ id: "local" }), makeHostResponse({ id: "host_example", status: "connected" })] as never);
+    await h.configure({ remoteHosts: "host_example=2" });
+    h.presence.mockImplementation(async hostId => ({ idleSeconds: 0, displayAsleep: false, media: [], memFreePct: 75, load1: 1, cores: 8, diskFreeBytes: hostId === "host_example" ? 3 * GB : 80 * GB }));
+    const pass = async (done: () => Promise<boolean>) => { h.advance(20_000); h.advanceMono(20_000); await h.samplerPass(done); };
+    await pass(async () => (await h.view()).disk?.host_example?.hold !== undefined);
+    await vi.waitFor(() => expect(reclaimDisk).toHaveBeenCalledTimes(1));
+    await h.configure({ remoteHosts: "" });
+    expect(JSON.parse(await readFile(join(h.path, "state.json"), "utf8")).hosts.host_example.diskHold).toBeDefined(); // the hold is still stored
+    for (let i = 0; i < 3; i++) { h.advance(11 * 60_000); h.advanceMono(11 * 60_000); await h.samplerPass(async () => true); await h.request("a"); }
+    expect(reclaimDisk).toHaveBeenCalledTimes(1);
+  });
+  it("validates what the machine answers and records an older entry once per hold", async () => {
+    const answers: unknown[] = [{ result: "ok", removed: -3, freedBytes: 1 }, { result: "deleted-everything", removed: 1, freedBytes: 1 }, "nonsense", Object.assign(new Error("no method"), { code: "unknown_method" }), Object.assign(new Error("no method"), { code: "unknown_method" })];
+    const reclaimDisk = vi.fn(async () => { const next = answers.shift(); if (next instanceof Error) throw next; return next as never; });
+    const { h, pass, events } = await held(reclaimDisk);
+    for (let i = 0; i < 5; i++) { await pass(); await vi.waitFor(() => expect(reclaimDisk).toHaveBeenCalledTimes(i + 1)); await vi.waitFor(async () => expect((await events()).length).toBe(Math.min(i + 1, 4))); h.advance(10 * 60_000); }
+    expect((await events()).map(e => e.outcome)).toEqual(["failed", "failed", "failed", "unavailable"]);
+  });
+  it("runs no reclaim while the threshold is off or no machine is held", async () => {
+    const reclaimDisk = vi.fn(async () => ({ result: "nothing" as const, removed: 0, freedBytes: 0 }));
+    const { h, pass } = await held(reclaimDisk);
+    await h.configure({ diskFreeMinGb: 0 }); await pass(); await pass();
+    expect(reclaimDisk).not.toHaveBeenCalled();
   });
 });

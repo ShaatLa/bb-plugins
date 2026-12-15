@@ -2,7 +2,6 @@
 # Run a foreground command under a renewable Machine Slots use.
 wrapper_version='@SLOTS_WRAPPER_VERSION@'
 interval=${SLOTS_RUN_TEST_STEP:-1}
-dir=$(mktemp -d "${TMPDIR:-/tmp}/slots-run.XXXXXX") || exit 70
 use= loop= cleaned= acquire_pid= acquire_signalled=
 cleanup() {
   [ -n "$cleaned" ] && return
@@ -223,29 +222,105 @@ if ($mode eq "takeover") {
   exit take_lock($ARGV[0]);
 }
 if ($mode eq "reap") {
-  # reap <work folder> <own key> <1 to reap other keys too>: drops the expired unreturned markers of this key and, for every other checkout key
-  # whose mirror (or the metadata left from a cut-short removal) is 8 days old, removes it. A key is touched only under the same
-  # non-blocking flock as the runner and its legacy directory lock, held until the end of the removal; an active, ambiguous or
-  # unreturned key is skipped without waiting.
-  my ($base, $own, $others) = @ARGV;
+  # reap <work folder> <own key> <1 to reap other keys too> [<minimum free bytes> [reclaim]]: drops the expired unreturned markers of this key and, for
+  # every other checkout key whose mirror (or the metadata left from a cut-short removal) is 8 days old, removes it. A key is touched only under the
+  # same non-blocking flock as the runner and its legacy directory lock, held until the end of the removal; an active, ambiguous or unreturned key is
+  # skipped without waiting. With a positive minimum, and only when `df` shows less free space than that on the volume of the work folder, a second pass
+  # removes the remaining mirrors without the 8-day age, least recently used first (the mtime every run refreshes), re-reading `df` before each removal
+  # and stopping once enough is free; every other guard above still holds, and a key with any unreturned marker, old or not, is kept whole. In that low-space
+  # state (or whenever `reclaim` is given) the age pass keeps marked keys whole too, and every removal stays on the volume of the work folder (a mirror holding another
+  # mount is skipped). Without `df` readings nothing is removed early. With `reclaim` it prints `<result> <removed> <freed-kb>`.
+  my ($base, $own, $others, $minfree, $reclaim) = @ARGV;
+  $own = "" unless defined $own;
+  my $min = (defined $minfree && $minfree =~ /\A[0-9]{1,15}\z/) ? 0 + $minfree : 0;
+  my ($removed, $failed, $free0) = (0, 0, undef);
+  my $report = sub {
+    return unless $reclaim;
+    my ($freed) = (0);
+    my $after = $min ? $_[0]->() : undef;
+    $freed = int(($after - $free0) / 1024) if defined $after && defined $free0 && $after > $free0;
+    my $res = $min && !defined $free0 ? "skipped-df" : $removed ? "ok" : $failed ? "failed" : "nothing";
+    print "$res $removed $freed\n";
+  };
   # The work folder must be a real directory; a link there means nothing here is ours to remove.
-  $base = managed_root($base, 0); exit 0 unless defined $base;
+  $base = managed_root($base, 0);
+  unless (defined $base) { print "nothing 0 0\n" if $reclaim; exit 0 }
+  # Free bytes of the volume of the work folder from `df -Pk`, or undef when it cannot be read.
+  my $free = sub {
+    my $pid = open(my $p, "-|", "df", "-Pk", $base) or return undef;
+    my @lines = <$p>;
+    # A df that failed may still have printed a plausible row: only a clean exit is believed.
+    return undef unless close($p);
+    for my $l (reverse @lines) { return $1 * 1024 if $l =~ /\A.*?\s+\d+\s+\d+\s+(\d+)\s+\d+%\s+\S/ }
+    return undef;
+  };
+  $free0 = $min ? $free->() : undef;
+  my $guard = $min && ($reclaim || (defined $free0 && $free0 < $min)) ? 1 : 0;
   my $now = time; my $age = 8 * 86400;
   my $old = sub { my @s = lstat($_[0]); return (@s && $now - $s[9] >= $age) ? 1 : 0 };
   my $isdir = sub { return (-d $_[0] && !-l $_[0]) ? 1 : 0 };
   my $names = sub { return list_dir($base) };
   my $marks = sub { my $k = $_[0]; return grep { /\A\Q$k\E\.unreturned\.[a-z0-9]+\z/ } $names->() };
-  for my $mk ($marks->($own)) { unlink "$base/$mk" if $old->("$base/$mk") }
-  exit 0 unless $others;
+  # The markers of the current key expire as released, except while space is short: then they stay for the next low-space pass, like every other marker.
+  for my $mk (length $own && !$guard ? $marks->($own) : ()) { unlink "$base/$mk" if $old->("$base/$mk") }
+  unless ($others) { $report->($free); exit 0 }
   my @art = qw(hash manifest snap tgz new new.raw);
+  my $bdev = (stat $base)[0];
+  my $foreign = $ENV{SLOTS_RUN_TEST_FOREIGN_DEV};
+  # Whether the whole tree lives on the volume of the work folder: walked without following links, any directory on another device (a nested mount) says no.
+  my $one_volume; $one_volume = sub {
+    my @s = lstat($_[0]); return 0 unless @s;
+    return 0 if defined $bdev && $s[0] != $bdev;
+    if (-d _ && !-l _) {
+      return 0 if defined $foreign && length $foreign && $_[0] =~ m{/\Q$foreign\E\z};
+      opendir(my $d, $_[0]) or return 0;
+      my @e = grep { $_ ne "." && $_ ne ".." } readdir $d; closedir $d;
+      for my $e (@e) { return 0 unless $one_volume->("$_[0]/$e") }
+    }
+    return 1;
+  };
   my %keys;
   for my $n ($names->()) { $keys{$1} = 1 if $n =~ /\A([0-9a-f]{16}(?:-git)?)(?:\.(?:hash|manifest|snap|tgz|new|new\.raw|unreturned\.[a-z0-9]+))?\z/ }
+  # take <key> <plan>: under the flock and legacy lock of the key, removes what the plan names, planned again under the locks. Returns 1 when its mirror went.
+  my $take = sub {
+    my ($key, $plan, $enough) = @_;
+    my $dir = "$base/$key";
+    my @first = $plan->(); return 0 unless @first;
+    # The lock file is opened without following a link and must be the very file at its path; the lock stays on the open file, which the
+    # removal below inherits (close-on-exec off), so it is held until the removal ends even if this process is killed first.
+    # O_NONBLOCK: a pipe or device put at the path must never hold this scan; it is refused after the open, by what the open file is.
+    sysopen(my $f, "$dir.flock", O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK) or return 0;
+    my @fs = stat($f); return 0 unless @fs && -f _;
+    my @fl = lstat("$dir.flock");
+    return 0 unless @fl && -f _ && !-l _ && $fs[0] == $fl[0] && $fs[1] == $fl[1];
+    fcntl($f, F_SETFD, 0);
+    flock($f, LOCK_EX | LOCK_NB) or return 0;
+    my $lk = "$dir.lock";
+    unless (mkdir $lk) {
+      # Only the lock directory of a dead runner of this version (a real directory with just the marker) is taken over.
+      return 0 unless take_lock($lk) == 0;
+      mkdir $lk or return 0;
+    }
+    if (sysopen(my $o, "$lk/flock-owner", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW)) { close $o }
+    my $gone = 0;
+    my @go = $plan->();
+    # Low on space: a mirror that holds another mount goes whole or not at all, decided before any of its metadata is touched.
+    @go = () if $guard && (grep { $_ eq $dir } @go) && !$one_volume->($dir);
+    # A pressure removal reads the free space once more under the locks, after the walk and right before the deletion: space freed meanwhile by another pass means this mirror stays.
+    @go = () if $enough && (grep { $_ eq $dir } @go) && $enough->();
+    for my $p (@go) {
+      # A mirror counts as removed only when rm succeeded and nothing of it is left; a failed or partial removal is counted as a failure.
+      if ($p eq $dir) { my $rc = system("rm", "-rf", "--", $dir); if ($rc == 0 && !-e $dir && !-l $dir) { $gone = 1 } else { $failed++; last } } else { unlink $p }
+    }
+    unlink "$lk/flock-owner"; rmdir $lk;
+    return $gone;
+  };
   for my $key (sort keys %keys) {
     next if $key eq $own;
     my $dir = "$base/$key";
     # What may go now, in removal order; empty when the key is active-looking, unreturned or not old enough.
     my $plan = sub {
-      return () if grep { !$old->("$base/$_") } $marks->($key);
+      return () if $guard ? scalar($marks->($key)) : grep { !$old->("$base/$_") } $marks->($key);
       my @dead = map { "$base/$_" } $marks->($key);
       my @side = map { "$dir.$_" } grep { -e "$dir.$_" || -l "$dir.$_" } @art;
       if ($isdir->($dir)) {
@@ -255,26 +330,35 @@ if ($mode eq "reap") {
       return () if -e $dir || -l $dir;
       return ((grep { $old->($_) } @side), @dead);
     };
-    my @first = $plan->(); next unless @first;
-    # The lock file is opened without following a link and must be the very file at its path; the lock stays on the open file, which the
-    # removal below inherits (close-on-exec off), so it is held until the removal ends even if this process is killed first.
-    # O_NONBLOCK: a pipe or device put at the path must never hold this scan; it is refused after the open, by what the open file is.
-    sysopen(my $f, "$dir.flock", O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK) or next;
-    my @fs = stat($f); next unless @fs && -f _;
-    my @fl = lstat("$dir.flock");
-    next unless @fl && -f _ && !-l _ && $fs[0] == $fl[0] && $fs[1] == $fl[1];
-    fcntl($f, F_SETFD, 0);
-    flock($f, LOCK_EX | LOCK_NB) or next;
-    my $lk = "$dir.lock";
-    unless (mkdir $lk) {
-      # Only the lock directory of a dead runner of this version (a real directory with just the marker) is taken over.
-      next unless take_lock($lk) == 0;
-      mkdir $lk or next;
-    }
-    if (sysopen(my $o, "$lk/flock-owner", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW)) { close $o }
-    for my $p ($plan->()) { if ($p eq $dir) { system("rm", "-rf", "--", $dir) } else { unlink $p } }
-    unlink "$lk/flock-owner"; rmdir $lk;
+    $removed += $take->($key, $plan);
   }
+  # Pressure pass: still short of free space, so mirrors go oldest-used first whatever their age, until enough is free.
+  # One pressure pass per work folder at a time: a second one (the reclaim of the host entry next to the sweep of a runner) leaves the work to the first, which is already
+  # freeing space, instead of deleting the next mirror on a reading taken before the first removal. The lock is held to the end, also by the removal child if this process is killed.
+  my $pressure;
+  if ($min && defined $free0 && $free0 < $min) {
+    my $pf;
+    if (sysopen($pf, "$base/.pressure.flock", O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK)) {
+      my @a = stat($pf); my @b = lstat("$base/.pressure.flock");
+      if (@a && @b && -f _ && !-l _ && $a[0] == $b[0] && $a[1] == $b[1]) { fcntl($pf, F_SETFD, 0); $pressure = $pf if flock($pf, LOCK_EX | LOCK_NB) }
+    }
+  }
+  if ($pressure) {
+    my @left = sort { $a->[1] <=> $b->[1] || $a->[0] cmp $b->[0] }
+      map { my @s = lstat("$base/$_"); [$_, $s[9]] } grep { $_ ne $own && $isdir->("$base/$_") && !$marks->($_) } sort keys %keys;
+    for my $c (@left) {
+      my $key = $c->[0];
+      my $now_free = $free->(); last if !defined $now_free || $now_free >= $min;
+      my $dir = "$base/$key";
+      my $plan = sub {
+        return () if $marks->($key) || !$isdir->($dir);
+        my @side = map { "$dir.$_" } grep { -e "$dir.$_" || -l "$dir.$_" } @art;
+        return ((grep { /\.(?:hash|manifest)$/ } @side), $dir, (grep { !/\.(?:hash|manifest)$/ } @side));
+      };
+      $removed += $take->($key, $plan, sub { my $f = $free->(); return (!defined $f || $f >= $min) ? 1 : 0 });
+    }
+  }
+  $report->($free);
   exit 0;
 }
 if ($mode eq "sweep") {
@@ -522,9 +606,10 @@ RUNNER='
 key=$1 rel=$2 hash=$3 upload=$4 nonce=$5 retmax=$6 pl=$7 gitmode=$8 upload_parts=$9 reg=${10}; shift 10
 # A carried input copy: the use it belongs to, its lease, the placeholder the arguments use for its folder, and its uploaded archive. All empty without --input.
 iuse=$1 ilease=$2 itoken=$3 ifile=$4; shift 4
-# The id of this attempt, 1 to skip the sweeps of leftovers from other sessions, the upload age limit in minutes, and the absolute time
-# (seconds since the epoch) after which this attempt may not start any more.
-attempt=$1 nosweep=$2 upmin=$3 updead=$4; shift 4
+# The id of this attempt, 1 to skip the sweeps of leftovers from other sessions, the upload age limit in minutes, the absolute time
+# (seconds since the epoch) after which this attempt may not start any more, and the minimum free disk in bytes for the early removal of
+# old mirrors (empty: none). All five come before the arguments of the command itself, so they are read before the shift.
+attempt=$1 nosweep=$2 upmin=$3 updead=$4 diskmin=$5; shift 5
 base=$HOME/.bb-slots/work m=$HOME/.bb-slots/work/$key updir=${upload%/*}
 # The result files of this attempt live in their own folder, kept 8 days; the wrapper removes it once everything is applied.
 retdir=$HOME/.bb-slots/returns/$attempt ret=$HOME/.bb-slots/returns/$attempt/ret
@@ -727,7 +812,8 @@ if [ -z "$gitmode" ]; then remove_upload; fi
 touch "$m"
 # Sweeps of leftovers from other sessions; --no-sweep skips them (the parts and results of this attempt are removed regardless).
 others=1; [ -z "$nosweep" ] || others=
-"$perl" -e "$pl" reap "$base" "$key" "$others" >/dev/null 2>&1
+case ${diskmin:-x} in ""|*[!0-9]*) diskmin= ;; esac
+"$perl" -e "$pl" reap "$base" "$key" "$others" "$diskmin" >/dev/null 2>&1
 [ -n "$nosweep" ] || "$perl" -e "$pl" sweep "${updir%/*}" "$HOME/.bb-slots/returns" "$attempt" >/dev/null 2>&1
 # Preserve dependency paths at the run directory and its parents.
 active_deps=
@@ -2076,7 +2162,7 @@ CLOCK_PROBE
 # 17 fixed runner arguments and the command, which stays within 256 elements of at most 10000 characters. Sizes are counted in bytes, never less than characters.
 terminal_command_fits() {
   chunk_total=$1; shift
-  elements=$((4 + 4 + chunk_total + 17 + $#))
+  elements=$((4 + 4 + chunk_total + 18 + $#))
   if [ "$elements" -gt "$TERMINAL_ARGS_MAX" ]; then
     echo "slots-run: the command has $# arguments; with the runner it would be $elements elements, over the $TERMINAL_ARGS_MAX the terminal on $host accepts" >&2
     return 1
@@ -2227,6 +2313,11 @@ remote_prepare() {
   done
   if ! node -e "$ARCHIVE_JS" "$dir/upload.tar"; then rm -f "$dir/upload.tar"; input_carry=; setup_step=archive; retry=1; return 69; fi
 }
+# disk_min_bytes: the Slots setting diskFreeMinGb in bytes for the runner's early removal of old mirrors; empty when it is off or cannot be read.
+disk_min_bytes() {
+  bb slots config get diskFreeMinGb --json 2>/dev/null | node -e 'let s = ""; process.stdin.on("data", x => s += x).on("end", () => { try { const r = JSON.parse(s); const v = r.ok === true && r.data?.key === "diskFreeMinGb" ? r.data.value : undefined; if (Number.isInteger(v) && v > 0 && v <= 10000) console.log(String(v * 1e9)); } catch {} });' 2>/dev/null
+  return 0
+}
 remote_exec() {
   # The transfer budget starts when the transfer does, after the archive was built and checked.
   up_limit=${SLOTS_RUN_TEST_UPLOAD_LIMIT:-7200} up_deadline=$(($(now) + ${SLOTS_RUN_TEST_UPLOAD_LIMIT:-7200}))
@@ -2275,7 +2366,8 @@ remote_exec() {
     setup_error=transfer-timeout
     echo "slots-run: could not start on $host: the transfer took longer than $((up_limit / 60)) minutes" >&2; setup_step=upload; retry=1; return 69
   fi
-  bb terminal run --machine "$host" --id "$term" --timeout 12h --max-output-bytes 1048576 -- sh -c "$LOADER" sh "$runner_count" "$pl_count" "$runner_sum" "$pl_sum" $runner_chunks $pl_chunks "$key" "$rel" "$hash" "$upload" "$nonce" "${SLOTS_RUN_RETURN_MAX:-1073741824}" "$gitmode" "$upload_parts" "$reg" "$iuse" "$ilease" "$input_token" "$input_file" "$term" "$nosweep" "$up_min" "$up_deadline" "$@" >"$dir/out" 2>&1
+  disk_min=$(disk_min_bytes)
+  bb terminal run --machine "$host" --id "$term" --timeout 12h --max-output-bytes 1048576 -- sh -c "$LOADER" sh "$runner_count" "$pl_count" "$runner_sum" "$pl_sum" $runner_chunks $pl_chunks "$key" "$rel" "$hash" "$upload" "$nonce" "${SLOTS_RUN_RETURN_MAX:-1073741824}" "$gitmode" "$upload_parts" "$reg" "$iuse" "$ilease" "$input_token" "$input_file" "$term" "$nosweep" "$up_min" "$up_deadline" "$disk_min" "$@" >"$dir/out" 2>&1
   code=$?
   # The return window of 30 minutes starts when the runner answers, not when this wrapper gets to read it.
   ret_start=$(now)
@@ -2339,6 +2431,23 @@ remote_run() {
   fi
   return "$rcode"
 }
+# Internal: `slots-run --reclaim-disk <minimum free bytes>`, run by Slots' host entry on an idle machine whose free disk is low. It needs no grant, upload or
+# Slots call and makes no temporary folder: it removes old work mirrors (see the Perl `reap` mode) until the work folder's volume has that much free, and prints
+# exactly one line, `reclaim <ok|nothing|skipped-df|failed> <mirrors removed> <freed kilobytes>`.
+if [ "${1:-}" = --reclaim-disk ]; then
+  case ${2:-x} in ""|*[!0-9]*) echo "reclaim failed 0 0"; exit 64 ;; esac
+  [ "$#" -eq 2 ] && [ "${#2}" -le 15 ] && [ "$2" -gt 0 ] || { echo "reclaim failed 0 0"; exit 64; }
+  perl=/usr/bin/perl; [ -x "$perl" ] || perl=$(command -v perl) || perl=
+  [ -n "$perl" ] && [ -n "${HOME:-}" ] || { echo "reclaim failed 0 0"; exit 69; }
+  reclaim_out=$("$perl" -e "$PL" reap "$HOME/.bb-slots/work" "" 1 "$2" reclaim </dev/null 2>/dev/null) || reclaim_out=
+  case $reclaim_out in
+    *"
+"*) reclaim_out= ;;
+  esac
+  if printf '%s\n' "$reclaim_out" | grep -Eq '^(ok|nothing|skipped-df|failed) [0-9]{1,9} [0-9]{1,12}$'; then echo "reclaim $reclaim_out"; else echo "reclaim failed 0 0"; fi
+  exit 0
+fi
+dir=$(mktemp -d "${TMPDIR:-/tmp}/slots-run.XXXXXX") || exit 70
 trap 'cleanup "$?"' EXIT
 interrupt() {
   interrupted=1

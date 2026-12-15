@@ -466,7 +466,7 @@ and never touches anything a live run or an unfinished transfer holds:
   version, with the kernel lock held and nothing else in it. A lock file that is a pipe or another
   non-regular file is passed by without waiting on it, and the runner refuses it. If the takeover
   cannot finish, the marker is put back. A run creates its mirror only after it holds the locks.
-  Metadata left by a cut-short removal is removed under the same locks, by age.
+  Metadata left by a cut-short removal is removed under the same locks, by age. When the disk is short, mirrors also go before they are 8 days old, see "Free disk space".
 - *Unreturned marker.* Before the command starts the runner writes `<key>.unreturned.<nonce>` beside
   the mirror and stamps it again when the run ends. It means the result has not been confirmed returned. Do not interrupt a remote run while its result returns. The wrapper removes its own marker only when
   every returned upload and deletion was applied, or nothing changed: a kept local version, a
@@ -631,7 +631,7 @@ listed machine, with Add machine and Remove machine). Only the settings of the m
 in the page: for This Mac the heavy, local model and server capacities, Load limit and the machine
 check's Advanced checks; for another machine its heavy capacity, with-model capacity (with Use
 heavy capacity), model device, installed tools and Load limit. The choice is page state and is not
-stored. Below it, always visible: Shared limits (Model hold and Memory free minimum, which apply to
+stored. Below it, always visible: Shared limits (Model hold, Memory free minimum and Disk free minimum, which apply to
 every machine), Observer and notifications, Leases and a collapsed Advanced section (Load watch,
 Docker and remote jobs, Dev-server ports). Layout follows the width of the panel, not of the window. Load watch policy is off or warn; threshold is 1–CPU cores, window 60–900 seconds, and idle lease notice 10–240 minutes. Defaults are machine-derived for cores, 120 seconds for the window and 30 minutes for idle notice. Observer events include Unleased load and Idle heavy lease. Changes apply immediately, on blur or Enter; an invalid value stays in its field with an error under it and is not saved, and a server refusal shows at the field that wrote. Reset
 to default unsets the key so machine defaults follow the next start. The observer
@@ -642,7 +642,7 @@ thread id is looked up directly. The server rejects sessions on other hosts. Cle
 Only the grouped editor is shown: Machine Slots no longer defines host-rendered
 settings descriptors. Configuration lives in atomic `config.json` beside `state.json`,
 with only explicitly set keys. Defaults and maxima continue to follow the machine.
-`bb plugin config slots` no longer applies to settings Slots manages itself; use `bb slots config` or `slots_config` for those. The native Docker health fields (`dockerHealth*`, including `dockerHealthRemote`) and `cpuSampling` are the exception: read them with `bb plugin config slots` and write them with `bb plugin config slots set <key> <value>`.
+`bb plugin config slots` no longer applies to settings Slots manages itself; use `bb slots config` or `slots_config` for those. The native Docker health fields (`dockerHealth*`, including `dockerHealthRemote`), `cpuSampling` and `diskFreeMinGb` are the exception: read them with `bb plugin config slots` and write them with `bb plugin config slots set <key> <value>`.
 
 The frontend RPCs `settingsRead` and `settingsWrite` return values, defaults,
 maxima and explicitly set keys. Writes accept a partial `values` object and/or
@@ -677,6 +677,7 @@ remain policy choices rather than machine-derived limits.
 | localModelCapacity | 1 | 0–16 |
 | serviceCapacity | 8 | 0–64; 0 turns the `service` pool off and drops its queue |
 | memFreeMinPct | 20 | 0–100% |
+| diskFreeMinGb | 20 | 0–10000 whole GB (1 GB = 10^9 bytes); 0 turns the disk check off. See "Free disk space" |
 | loadMax | CPU cores | >0, at most CPU cores |
 | gateSamples | 2 | 1–100 |
 | gateIntervalSeconds | 15 | 1–3600 seconds |
@@ -790,6 +791,17 @@ A heavy lease also covers the holder’s child threads; open browser-automation 
 
 Status views return the newest 15 non-gate audit events, ordered by time and sequence descending. Disk logs and the 50-event state ring are unchanged.
 
+
+### Free disk space
+
+A machine whose disk is nearly full makes runs fail (no space left, unpacking and uploads fail, databases refuse writes). Slots checks free space on every machine in the same reading as memory and load, and keeps heavy work off a machine that has too little.
+
+- *What is measured.* Free bytes (`bavail * bsize`) of the volume that holds `~/.bb-slots/work`, the same place the mirror cleaner works in; when that folder does not exist yet, `~/.bb-slots`, then the home folder. Other volumes are not looked at. The machine sends the reading with its presence probe (this Mac reads its own). A machine whose host entry is older than this release sends none; that machine is never held and is not asked to free space (a reading that is missing or unreadable counts as unknown and never sets or lifts a hold).
+- *Threshold.* `diskFreeMinGb` (default 20, whole GB, 0 = off) applies to every machine; there is no per-machine value. `bb slots config set diskFreeMinGb 30`, `bb plugin config slots set diskFreeMinGb 30` or the Disk free minimum row in the settings page, which also shows the current reading of this Mac: it is a native bb setting (like the Docker clock fields) that all three read and write, and it is never written to `config.json`, so an older build can still read that file.
+- *The hold.* A fresh reading below the threshold puts the machine on hold; `gateSamples` fresh readings in a row at or above it lift the hold (a repeated, older or missing reading counts for nothing). While a machine is on hold it takes no new heavy runs: unpinned work goes to another machine or this Mac, a request pinned to it with `--target-host` waits in the queue (no fallback, and it is granted in queue order once the hold is lifted), a new run on a heavy lease already held there waits as it does for a Docker health hold (the wrapper polls up to its deadline, then exits 75), and requests wait with reason `capacity`. Runs already going, the `local-model` and `service` pools and every other machine are not touched. A hold on this Mac stops new local heavy grants the same way. `bb slots status` shows the reading, the threshold and the hold; `bb slots log` the `disk-hold`, `disk-clear` and `disk-reclaim` records (they are kept out of the state ring, so an older release can still read the state). Setting `diskFreeMinGb` to 0 lifts every hold at once, without a notice.
+- *Events.* The observer receives two notices of the existing `gate-hold` kind (no new event kind, so stored `observerEvents` lists keep working): Disk space low, once when a machine goes on hold, and Disk space recovered, once when the hold is lifted, even if load or memory still keep the machine closed. Each names the machine (its display name and id, the id alone when it has no name), free GB with one decimal and the threshold. A restart repeats neither.
+- *Getting space back.* A held machine that is this Mac or listed in `remoteHosts` (a machine removed from the list is never asked, although its stored hold remains) is asked, from the server and at most once per 10 minutes, to remove old work mirrors on its own, without any run and without waiting in the queue (host method `reclaimDisk`: the call carries only the minimum in bytes; the host entry itself holds the fixed cleanup, the same Perl `reap` mode the runner ships, so no script or command comes from a caller and no copy of the wrapper is needed on the machine; it prints exactly one line, anything else counts as failed; a machine with an older entry answers "unknown method", recorded once per hold). The same pass can be run by hand: `slots-run --reclaim-disk <bytes>`. The server also starts the reclaim straight from a fresh low reading, before any state or audit file is written, so it still runs when the volume of those files is the full one. A reading counts only after its `df` exited cleanly, a removal counts only when the mirror is gone (a failed one is reported as failed), and the markers of the current key are kept while the disk is short. A runner that starts also does it after it prepared its mirror, with the threshold the wrapper read from `diskFreeMinGb`; `--no-sweep` skips that.
+- *Which mirrors go early.* The ordinary 8-day rule runs first, exactly as before. Then, only when `df` shows less free space than the threshold on the volume of `~/.bb-slots/work`, the remaining mirrors are removed least recently used first (by the modification time every run refreshes), `df` is read again before each removal and the pass stops as soon as enough is free. Every guard of the ordinary removal still holds: a mirror that an active run or a legacy lock holds, the mirror of the current run, and any mirror with an unreturned marker (old or fresh: the files in it may exist nowhere else) are never removed. While the disk is short, a marked mirror is also kept when its age would let it go. Only one such pass runs per work folder at a time (a second one, for example the sweep of a runner during the reclaim of the host entry, leaves the work to the first), and the free space is read once more under the locks of a mirror right before it is deleted. Each removal stays on that volume: a mirror that holds another mounted volume is left whole. When `df` fails or cannot be read, nothing is removed early; the 8-day rule is unaffected. Not covered: shared caches (Go, npm, Playwright), temporary folders of runs, other volumes.
 
 ### Local models and heavy capacity
 

@@ -23,6 +23,7 @@ export function validateSettings(settings: Settings): string | null {
     (s.heavyAway === undefined || (Number.isSafeInteger(s.heavyAway) && s.heavyAway >= 0)) &&
     (s.loadMaxAway === undefined || (Number.isFinite(s.loadMaxAway) && s.loadMaxAway > 0)) &&
     Number.isFinite(s.memFreeMinPct) && s.memFreeMinPct >= 0 && s.memFreeMinPct <= 100 &&
+    (s.diskFreeMinGb === undefined || (Number.isSafeInteger(s.diskFreeMinGb) && s.diskFreeMinGb >= 0 && s.diskFreeMinGb <= 10000)) &&
     Number.isFinite(s.loadMax) && s.loadMax > 0 &&
     Number.isSafeInteger(s.gateSamples) && s.gateSamples > 0 &&
     Number.isSafeInteger(s.gateIntervalMs) && s.gateIntervalMs > 0 &&
@@ -44,6 +45,9 @@ export function validateSettings(settings: Settings): string | null {
   return settings && settings.hosts && (settings.modelHoldMinutes === undefined || (Number.isSafeInteger(settings.modelHoldMinutes) && settings.modelHoldMinutes > 0)) && validHost(settings) && Object.values(settings.hosts).every(validHost)
     ? null : "Invalid settings (capacities, gate thresholds, TTL/heartbeat interval or port range)";
 }
+/** Bytes of free disk a machine needs (1 GB = 1e9 bytes); 0 = no check. */
+export const diskMinBytes = (settings: HostSettings): number => (settings.diskFreeMinGb ?? 0) * 1e9;
+const gb = (bytes: number) => (bytes / 1e9).toFixed(1);
 const text = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0;
 /**
  * Who gets the observer copy of an event, and why: the kind's own recipient, else the general observer.
@@ -252,6 +256,10 @@ export function statusSnapshot(state: State, ctx: Context, hostId?: string | str
       leases: state.leases.filter(l => same(l, host, pool, device)),
       queue: queue.filter(r => same(r, host, pool, device)),
     })))),
+    ...(hosts.some(host => state.hosts[host]?.diskFreeBytes !== undefined || state.hosts[host]?.diskHold) ? { disk: Object.fromEntries(hosts.flatMap(host => {
+      const h = state.hosts[host];
+      return h && (h.diskFreeBytes !== undefined || h.diskHold) ? [[host, { freeBytes: h.diskFreeBytes ?? h.diskHold?.freeBytes ?? null, at: h.diskAt ?? h.diskHold?.at ?? null, minBytes: diskMinBytes(settingsFor(ctx.settings, host)), ...(h.diskHold ? { hold: { since: h.diskHold.since } } : {}) }]] : [];
+    })) } : {}),
     ...(hosts.some(host => state.hosts[host]?.dockerHealth) ? { dockerHealth: Object.fromEntries(hosts.flatMap(host => state.hosts[host]?.dockerHealth ? [[host, state.hosts[host].dockerHealth]] : [])) } : {}),
     gates: Object.fromEntries(hosts.map(host => [host, Object.hasOwn(state.hosts, host) ? state.hosts[host].gate : emptyGate()])),
     ports: state.ports.filter(p => hosts.includes(p.hostId)),
@@ -284,6 +292,8 @@ const optedIn = (lease: Lease) => lease.explicitHost || lease.uses?.some(use => 
 function dockerHeld(host?: HostState) {
   return host?.dockerHealth?.mode === "hold" && dockerHealthReasons(host.dockerHealth).length > 0;
 }
+/** Free disk below the threshold: no new heavy work on the machine until readings recover. */
+const diskHeld = (host?: HostState) => host?.diskHold !== undefined;
 
 /** Pure transaction: failed operations return the original state and no effects. */
 export function apply(original: State, input: Input, ctx: Context): Transition {
@@ -307,7 +317,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
   const audit = (type: AuditType, fields: Omit<AuditEvent, "type" | "seq" | "at"> = {}) => {
     const event: AuditEvent = { seq: state.nextAuditSeq++, at: ctx.now, type, ...fields };
     // Keep the new diagnostic out of the state ring so older releases can still load it.
-    if (type !== "gate" && type !== "place-end" && type !== "local-override-ignored" && type !== "docker-health" && type !== "wrapper-refused" && type !== "input") state.audit.push(event);
+    if (type !== "gate" && type !== "place-end" && type !== "local-override-ignored" && type !== "docker-health" && type !== "wrapper-refused" && type !== "input" && type !== "disk-hold" && type !== "disk-clear" && type !== "disk-reclaim") state.audit.push(event);
     state.audit = state.audit.slice(-50);
     effects.push({ type: "audit", event: structuredClone(event) });
     return event;
@@ -331,8 +341,8 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
   /** Why the preferred host cannot take auto heavy work with these tools, or null when it is a candidate. */
   const supportsTools = (hostId: string, tools: string[] = []) =>
     tools.every(tool => (ctx.settings.hosts[hostId]?.tools ?? ctx.settings.machineTools?.[hostId] ?? []).includes(tool));
-  const targetAvailable = (hostId: string) => hostId === ctx.settings.primaryHostId
-    || Object.hasOwn(ctx.settings.hosts, hostId) && ctx.settings.hosts[hostId].connected !== false;
+  const targetAvailable = (hostId: string) => !diskHeld(state.hosts[hostId]) && (hostId === ctx.settings.primaryHostId
+    || Object.hasOwn(ctx.settings.hosts, hostId) && ctx.settings.hosts[hostId].connected !== false);
   const preferBlock = (needs: string[] = []): PlaceReason | null =>
     !prefer || !(prefer === ctx.settings.primaryHostId || ctx.settings.hosts[prefer]) ? "no-prefer"
       : prefer !== ctx.settings.primaryHostId && ctx.settings.hosts[prefer].connected === false ? "prefer-offline"
@@ -369,12 +379,14 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
   };
   /** Machines that already got their one slot above the base value in this pass. */
   const extra = new Set<string>();
+  /** Set by a scoped tick: only these machines may take a grant in this pass. */
+  let scope: Set<string> | undefined;
   const freshAway = (hostId: string) => ctx.away !== undefined && Object.hasOwn(ctx.away.samples, hostId) && ctx.away.clock() - ctx.away.samples[hostId] <= AWAY_SAMPLE_MS;
   /** Free heavy slots on the preferred host now, by the same checks as grant(); 0 when it could not take the job. */
   const room = (needs: string[] = []) => {
     if (preferBlock(needs) !== null) return 0;
     const h = prefer!;
-    if (state.hosts[h]?.clockHold || dockerHeld(state.hosts[h]) || blockedDevice(state, h, ctx.settings) || !poolGateOpen(state.hosts[h]?.gate ?? emptyGate(), settingsFor(ctx.settings, h), "heavy", false, ctx.now, freshAway(h))) return 0;
+    if (state.hosts[h]?.clockHold || dockerHeld(state.hosts[h]) || diskHeld(state.hosts[h]) || blockedDevice(state, h, ctx.settings) || !poolGateOpen(state.hosts[h]?.gate ?? emptyGate(), settingsFor(ctx.settings, h), "heavy", false, ctx.now, freshAway(h))) return 0;
     return Math.max(0, capacityFor(state, h, "heavy", ctx.settings, undefined, ctx.now) - state.leases.filter(l => same(l, h, "heavy", undefined)).length);
   };
   /** One `place` event per heavy run; an avoidable one while the preferred host had room also goes to the observer. */
@@ -432,6 +444,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
     let hostId = request.hostId, device: string | undefined, index = 0;
     // An unpinned local-model request takes the first free registered device, then this Mac; a spilled heavy one its own host, then other machines.
     for ({ hostId, device } of candidates(request)) {
+      if (request.targetOriginHostId && pool === "heavy" && diskHeld(state.hosts[hostId])) { deny("capacity", "capacity", "Disk space low on host"); continue; }
       if (request.targetOriginHostId && (!targetAvailable(hostId) || !supportsTools(hostId, request.needs))) {
         deny("capacity", "capacity", "Selected host is unavailable or lacks the required tools");
         continue;
@@ -441,10 +454,12 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
         deny("capacity", "capacity", "Thread already has a heavy slot on this host");
         continue;
       }
+      if (scope && !scope.has(hostId)) { deny("gate_closed", "gate-closed", "Waiting for the machine check of that machine"); continue; }
       const machine = pool === "local-model" ? modelHost(hostId, device, ctx.settings) : hostId;
       if (pool === "heavy" && blockedDevice(state, hostId, ctx.settings)) { deny("capacity", "capacity", "Local model queued on this machine"); continue; }
       if (pool === "local-model" && machine && state.leases.filter(l => l.pool === "heavy" && l.hostId === machine).length > (settingsFor(ctx.settings, machine).withModel ?? settingsFor(ctx.settings, machine).capacities.heavy)) { deny("heavy_drain", "capacity", "Waiting for heavy jobs to finish"); continue; }
       if (pool === "heavy" && dockerHeld(state.hosts[hostId])) { deny("capacity", "capacity", "Docker health hold"); continue; }
+      if (pool === "heavy" && diskHeld(state.hosts[hostId])) { deny("capacity", "capacity", "Disk space low on host"); continue; }
       const hold = pool === "heavy" ? state.hosts[hostId]?.clockHold : undefined;
       // A caller targeting its own host skips the remote probe and cannot clear an unconfirmed hold.
       const checksRemoteClock = request.clockCheck && request.targetOriginHostId !== hostId;
@@ -502,6 +517,37 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
     for (const request of sorted(state).sort((a, b) => Number(a.pool === "heavy") - Number(b.pool === "heavy"))) {
       if (settingsFor(ctx.settings, request.hostId).grantMode === "auto") grant(request.id, false);
     }
+  };
+  /** `name (id)` when the machine has a display name, else the id; the label both disk notices use. */
+  const diskLabel = (hostId: string) => { const name = ctx.hostNames?.[hostId]; return name ? `${name} (\`${hostId}\`)` : `\`${hostId}\``; };
+  /**
+   * One machine's disk reading, counted once: only a reading strictly newer than the last accepted one, not in the future and (for another
+   * machine) no older than a probe reading stays valid, changes anything. A missing reading never sets or lifts a hold. Schedules nothing:
+   * the caller schedules once after every change of the same probe.
+   */
+  const applyDisk = (hostId: string, bytes: number | null | undefined, at: number) => {
+    if (bytes === null || bytes === undefined || !Number.isSafeInteger(bytes) || bytes < 0 || !Number.isSafeInteger(at) || at < 0 || at > ctx.now) return;
+    if (hostId !== ctx.settings.primaryHostId && ctx.now - at > REMOTE_READING_MS) return;
+    const h = host(hostId);
+    if (h.diskAt !== undefined && at <= h.diskAt) return;
+    h.diskAt = at; h.diskFreeBytes = bytes;
+    const settings = settingsFor(ctx.settings, hostId), limit = diskMinBytes(settings);
+    if (limit <= 0) return;
+    const label = diskLabel(hostId), numbers = `${gb(bytes)} GB free, minimum ${gb(limit)} GB`;
+    if (bytes < limit) {
+      const first = !h.diskHold;
+      h.diskHold = { since: h.diskHold?.since ?? at, freeBytes: bytes, at, okSamples: 0 };
+      if (!first) return;
+      audit("disk-hold", { hostId, reason: `disk ${numbers}`, bytes });
+      observer(hostId, "gate-hold", { title: "Disk space low", lines: [{ value: `${label} has ${numbers}. New heavy work skips it until space is freed.` }, { label: "Host", value: label }, { label: "Free", value: `${gb(bytes)} GB` }, { label: "Minimum", value: `${gb(limit)} GB` }] });
+      return;
+    }
+    if (!h.diskHold) return;
+    h.diskHold.freeBytes = bytes; h.diskHold.at = at; h.diskHold.okSamples++;
+    if (h.diskHold.okSamples < settings.gateSamples) return;
+    delete h.diskHold;
+    audit("disk-clear", { hostId, reason: `disk ${numbers}`, bytes });
+    observer(hostId, "gate-hold", { title: "Disk space recovered", lines: [{ value: `${label} has ${numbers}. Only the disk condition ended; load and memory still decide whether the machine takes work.` }, { label: "Host", value: label }, { label: "Free", value: `${gb(bytes)} GB` }, { label: "Minimum", value: `${gb(limit)} GB` }] });
   };
   const release = (threadId: string, leaseId?: string, reason = "released", ended = false, quiet = false) => {
     const result = { released: [] as string[], returned: [] as string[], canceled: [] as string[] };
@@ -600,7 +646,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
       const lease = state.leases.find(l => (target ? same(l, target, input.pool, undefined) : serves(l, input.hostId, input.pool, input.device)) && ownedOrHeld(l, input.threadId));
       if (lease && lease.holderThreadId !== input.threadId) return fail("transferred", "Lease is held by another thread");
       const place = input.place === "auto" || input.spill ? "auto" : "local";
-      if (lease && input.pool === "heavy" && (state.hosts[lease.hostId]?.clockHold || dockerHeld(state.hosts[lease.hostId]))) { data = { kind: "busy" }; break; }
+      if (lease && input.pool === "heavy" && (state.hosts[lease.hostId]?.clockHold || dockerHeld(state.hosts[lease.hostId]) || diskHeld(state.hosts[lease.hostId]))) { data = { kind: "busy" }; break; }
       if (lease && (target ? !targetAvailable(target) || !supportsTools(target, input.needs) : lease.hostId !== input.hostId && (place === "local" || !supportsTools(lease.hostId, input.needs)))) { data = { kind: "busy" }; break; }
       let request = state.requests.find(r => r.hostId === requestedHost && r.pool === input.pool && r.device === input.device && r.threadId === input.threadId && Boolean(r.targetOriginHostId) === Boolean(target));
       if (request && input.pool === "heavy") {
@@ -672,6 +718,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
           !Number.isFinite(input.load1) || input.load1 < 0 || !Number.isSafeInteger(input.at) || input.at < 0 ||
           input.at > ctx.now || (gate.latest && input.at < gate.latest.at)) return fail("invalid-input", "Invalid or out-of-order gate readings");
       const settings = settingsFor(ctx.settings, input.hostId);
+      applyDisk(input.hostId, input.diskFreeBytes, input.diskAt ?? input.at); // first, so this sample's grants see the hold it sets or lifts
       const readings = { memFreePct: input.memFreePct, load1: input.load1, at: input.at };
       // The away load limit applies only with this tick's away reading for the machine.
       const passed = input.memFreePct >= settings.memFreeMinPct && input.load1 < (ctx.away && Object.hasOwn(ctx.away.samples, input.hostId) ? settings.loadMaxAway ?? settings.loadMax : settings.loadMax);
@@ -688,8 +735,24 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
         if (input.memFreePct >= settings.memFreeMinPct && input.load1 < settings.loadMax) gate.streak = Math.min(gate.streak + 1, settings.gateSamples);
         gate.lastCountedAt = input.at;
       }
-      schedule(); // a local-model request needs only memory, so try even when the full gate failed
+      if (!input.defer) schedule(); // a local-model request needs only memory, so try even when the full gate failed
       data = { passed, open: gateOpen(gate, settings), gate }; break;
+    }
+    case "diskSample": {
+      if (!Number.isSafeInteger(input.diskFreeBytes) || input.diskFreeBytes < 0 || !Number.isSafeInteger(input.at) || input.at < 0 || input.at > ctx.now) return fail("invalid-input", "Invalid disk reading");
+      applyDisk(input.hostId, input.diskFreeBytes, input.at);
+      if (!input.defer) schedule();
+      break;
+    }
+    case "diskClear": {
+      const h = state.hosts[input.hostId];
+      if (h?.diskHold) { delete h.diskHold; audit("disk-clear", { hostId: input.hostId, reason: "disk threshold is off" }); schedule(); }
+      break;
+    }
+    case "diskReclaim": {
+      if (!Number.isSafeInteger(input.removed) || input.removed < 0 || !Number.isSafeInteger(input.freedBytes) || input.freedBytes < 0) return fail("invalid-input", "Invalid reclaim result");
+      audit("disk-reclaim", { hostId: input.hostId, outcome: input.result, files: input.removed, bytes: input.freedBytes, reason: `reclaim ${input.result}: ${input.removed} mirror(s) removed, ${gb(input.freedBytes)} GB freed` });
+      break;
     }
     case "gate": {
       heartbeat(input.threadId);
@@ -882,6 +945,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
       break;
     }
     case "tick": {
+      if (input.hosts) scope = new Set(input.hosts);
       for (const target of [...state.requests, ...state.leases]) {
         const expired = (target.uses ?? []).filter(u => ctx.now >= u.expiresAt);
         for (const use of expired) audit("use-expired", { hostId: target.hostId, pool: target.pool, threadId: use.threadId, reason: use.id });
@@ -923,6 +987,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
         if (group(request) !== undefined && !registered(request.hostId).includes(request.device!)) reasons.push("device not registered");
         else if (devices.every(c => state.leases.filter(l => same(l, c.hostId, request.pool, c.device)).length >= capacityFor(state, c.hostId, request.pool, ctx.settings, c.device))) reasons.push("no free slot");
         if (devices.some(c => c.hostId === request.hostId && c.device === undefined) && !poolGateOpen(host(request.hostId).gate, settings, request.pool, false, ctx.now)) reasons.push("gate not open");
+        if (request.pool === "heavy" && devices.some(c => diskHeld(state.hosts[c.hostId]))) reasons.push("disk space low");
         if (settings.grantMode === "manual") reasons.push("manual grant mode");
         const position = sorted(state).filter(r => same(r, request.hostId, request.pool, group(request))).findIndex(r => r.id === request.id) + 1;
         const message = `Request ${request.id} by ${request.threadId} on ${request.hostId}, ${request.pool}: ${request.job}; estimate ${minutes(request.estMs)}, waiting ${minutes(ctx.now - request.createdAt)}, position ${position}: ${reasons.join(" / ")}.`;

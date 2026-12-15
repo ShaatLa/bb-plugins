@@ -10,10 +10,10 @@ import { registerRecoveryWait } from "./recovery-wait";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
-import { DEFAULT_SETTINGS, LOCAL_OVERRIDE_REASONS, SETUP_STEPS, isSetupError, INPUT_CLEANUP_RETRY_MS, type InputRecord, type InputCleanupResult, type InputPendingCode, visiblePlaceEvent, LOCAL_MODEL_MAX, SERVICE_MAX, POOLS, SLOTS_CHANGED, type AuditEvent, type ObserverDelivery, type ObserverEvent, OBSERVER_EVENTS, type Effect, type Settings, type State, type Input, type Result, type RpcMethods, type HostSettings, SETTING_KEYS, type SettingKey, type SettingValues, type SettingsFormView, type SettingView } from "./contract.js";
-import { apply, inputTransportSummary, capacityFor, deviceList, localModelReadiness, initialState, placementSummary, portCandidates, statusSnapshot, validateSettings, settingsFor, observerRecipient, voidedRuns, REMOTE_READING_MS } from "./core/index.js";
+import { DISK_RECLAIM_RESULTS, DEFAULT_SETTINGS, LOCAL_OVERRIDE_REASONS, SETUP_STEPS, isSetupError, INPUT_CLEANUP_RETRY_MS, type InputRecord, type InputCleanupResult, type InputPendingCode, type DiskReclaimResult, visiblePlaceEvent, LOCAL_MODEL_MAX, SERVICE_MAX, POOLS, SLOTS_CHANGED, type AuditEvent, type ObserverDelivery, type ObserverEvent, OBSERVER_EVENTS, type Effect, type Settings, type State, type Input, type Result, type RpcMethods, type HostSettings, SETTING_KEYS, type SettingKey, type SettingValues, type SettingsFormView, type SettingView } from "./contract.js";
+import { apply, inputTransportSummary, capacityFor, deviceList, localModelReadiness, initialState, placementSummary, portCandidates, statusSnapshot, validateSettings, settingsFor, observerRecipient, voidedRuns, diskMinBytes, REMOTE_READING_MS } from "./core/index.js";
 import { decidePresence, presenceHostContract, type Presence, type RawPresence } from "./presence.js";
-import { placeKey, DiskStore, metrics, probePort } from "./runtime.js";
+import { placeKey, DiskStore, metrics, diskFreeBytes, probePort } from "./runtime.js";
 import { inputs, inputRecordSchema, inputRootsSchema, parseObserverEvents, parseObserverEventThreads, formatObserverEventThreads, observerEventThreadsSchema, parseRemoteHosts, parseDockerRemote, dockerRemoteSchema, remoteLoadSchema, parseDeviceHosts, deviceHostsSchema, observerEventsSchema, remoteHostsSchema, machineToolsSchema, parseMachineTools, rpcContract, stateSchema } from "./schemas.js";
 import { createWatcher } from "./watcher.js";
 import { createOrphanManager, type HostApi, type ProbeLock } from "./orphan-manager.js";
@@ -35,6 +35,8 @@ export interface Runtime {
   cores: () => number;
   totalMemory: () => number;
   metrics: typeof metrics;
+  /** Free bytes where the work mirrors live; read on its own when the memory probe fails. */
+  diskFree?: () => Promise<number | null>;
   probePort: typeof probePort;
   store?: DiskStore;
   dockerSample?: typeof dockerSample;
@@ -58,6 +60,8 @@ export interface Runtime {
   cpuSleep?: (ms: number, signal: AbortSignal) => Promise<void>;
   /** One machine's removal of a use's carried input copy; defaults to this plugin's host entry on that machine. */
   inputCleanup?: (hostId: string, input: { useId: string }, signal: AbortSignal) => Promise<{ result: InputCleanupResult }>;
+  /** One machine's removal of old work mirrors for free disk; defaults to this plugin's host entry on that machine. */
+  reclaimDisk?: (hostId: string, input: { minFreeBytes: number }, signal: AbortSignal) => Promise<{ result: DiskReclaimResult; removed: number; freedBytes: number }>;
 }
 export type Invoke = (method: keyof RpcMethods, params: unknown, defaultHost?: boolean, client?: AcquireClient, signal?: AbortSignal, caller?: string) => Promise<Result<unknown>>;
 export const accountingInventory = (source: State, hostId: string) => source.leases.filter(l => l.hostId === hostId).map(l => ({ id: l.id, pool: l.pool, holderThreadId: l.holderThreadId, uses: (l.uses ?? []).map(u => ({ id: u.id, threadId: u.threadId })).sort((a, b) => a.id.localeCompare(b.id)) })).sort((a, b) => a.id.localeCompare(b.id));
@@ -89,6 +93,8 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     experimental_schema: z.number().int().min(1),
   } satisfies PluginSettingDescriptor;
   const dockerClockResync = { type: "select", label: "Docker clock resync", description: "When the remote Docker clock is out of range, step that machine's Colima VM clock once and check again before running there.", options: ["on", "off"] } satisfies PluginSettingDescriptor;
+  /** Native (bb) setting like the Docker clock fields, so `bb plugin config slots` lists it and the config file never carries it: an older build parses that file strictly. */
+  const diskFreeMinGbField = { type: "number", label: "Disk free minimum", description: `Minimum free disk, in GB, a machine needs to take new heavy work: the volume holding \`~/.bb-slots/work\` is measured on every machine. Below it the machine gets no new heavy runs until readings recover, and old work mirrors are removed early. Zero turns the check off.`, experimental_schema: z.number().int().min(0).max(10000) } satisfies PluginSettingDescriptor;
   const descriptors = {
     dockerClockSkewLimitMs: { ...dockerClockSkewLimit, default: dockerClockSkewLimitDefault },
     dockerClockResync: { ...dockerClockResync, default: "on" },
@@ -104,6 +110,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     localModelCapacity: { type: "number", label: "Local model", description: `Default 1 · max ${LOCAL_MODEL_MAX}. Zero disables the pool.`, default: 1, experimental_schema: z.number().int().min(0).max(LOCAL_MODEL_MAX, `Local model capacity cannot exceed ${LOCAL_MODEL_MAX}`) },
     serviceCapacity: { type: "number", label: "Servers", description: `Long-lived servers with a port on this Mac (\`--pool service\`), outside the heavy capacity and without the machine check. Default 8 · max ${SERVICE_MAX}. Zero turns the pool off and drops its queue.`, default: 8, experimental_schema: z.number().int().min(0).max(SERVICE_MAX, `Service capacity cannot exceed ${SERVICE_MAX}`) },
     memFreeMinPct: { type: "number", label: "Memory free minimum", description: `Minimum percentage of free memory required to start work.`, default: 20, experimental_schema: z.number().min(0).max(100) },
+    diskFreeMinGb: { ...diskFreeMinGbField, default: 20 },
     loadMax: { type: "number", label: "Load limit", description: `Default and max ${cores} (CPU cores). Lower this to reserve machine capacity.`, default: cores, experimental_schema: z.number().positive().max(cores, `Load limit cannot exceed ${cores} CPU cores`) },
     gateSamples: { type: "number", label: "Checks in a row", description: `Consecutive passing readings required before automatic grants.`, default: 2, experimental_schema: z.number().int().min(1).max(100) },
     gateIntervalSeconds: { type: "number", label: "Seconds between checks", description: `Time between machine readings while work is waiting.`, default: 15, experimental_schema: z.number().int().min(1).max(3600) },
@@ -144,18 +151,24 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
   const cpuSettings = {
     cpuSampling: { type: "select", label: "CPU series", description: "on (default): record each machine's whole-system CPU use once a minute (this Mac and the machines in remoteHosts), read with `bb slots cpu`; off: stop sampling. Records already stored stay until they are seven days old.", options: ["on", "off"], default: "on" },
   } satisfies Record<string, PluginSettingDescriptor>;
-  const nativeSettings = bb.settings.define({ ...dockerSettings, ...orphanSettings, ...cpuSettings, machineTools: descriptors.machineTools, dockerClockSkewLimitMs: dockerClockSkewLimit, dockerClockResync, preferHost: { type: "string", label: "Preferred heavy host", description: "Configured host ID to try first for portable heavy work; empty keeps the default order.", default: "" } });
+  const nativeSettings = bb.settings.define({ ...dockerSettings, ...orphanSettings, ...cpuSettings, machineTools: descriptors.machineTools, dockerClockSkewLimitMs: dockerClockSkewLimit, dockerClockResync, diskFreeMinGb: diskFreeMinGbField, preferHost: { type: "string", label: "Preferred heavy host", description: "Configured host ID to try first for portable heavy work; empty keeps the default order.", default: "" } });
   let native = await nativeSettings.get();
-  nativeSettings.onChange(next => { native = next; bb.realtime.publish(SLOTS_CHANGED, { at: runtime.now() }); });
+  nativeSettings.onChange(next => {
+    const diskChanged = next.diskFreeMinGb !== native.diskFreeMinGb;
+    native = next;
+    // `bb plugin config slots set diskFreeMinGb` reaches the engine like a write through `bb slots config`: the next pass reads it, and turning the check off lifts every hold now.
+    if (diskChanged && initialized) void serial(async () => { settings = await getSettings(); await clearDiskHolds(); }).catch(error => { if (!disposed) bb.log.warn(`Slots disk setting change failed: ${String(error)}`); });
+    bb.realtime.publish(SLOTS_CHANGED, { at: runtime.now() });
+  });
   const defaults = Object.fromEntries(SETTING_KEYS.map(key => [key, descriptors[key].default])) as SettingValues;
   const store = runtime.store ?? new DiskStore(dirname(bb.storage.database().name));
   const rawConfig = await store.loadConfig();
   const configSchema = z.object({ version: z.literal(1), values: z.partialRecord(z.enum(SETTING_KEYS), z.union([z.number(), z.string()])) }).strict();
   let explicit = rawConfig === undefined ? {} : configSchema.parse(rawConfig).values;
-  const readValues = () => ({ ...defaults, ...explicit, machineTools: native.machineTools, dockerClockSkewLimitMs: native.dockerClockSkewLimitMs ?? dockerClockSkewLimitDefault, dockerClockResync: native.dockerClockResync ?? "on" }) as Awaited<ReturnType<typeof effectiveValues>>;
+  const readValues = () => ({ ...defaults, ...explicit, machineTools: native.machineTools, dockerClockSkewLimitMs: native.dockerClockSkewLimitMs ?? dockerClockSkewLimitDefault, dockerClockResync: native.dockerClockResync ?? "on", diskFreeMinGb: native.diskFreeMinGb ?? (explicit.diskFreeMinGb as number | undefined) ?? defaults.diskFreeMinGb }) as Awaited<ReturnType<typeof effectiveValues>>;
   function effectiveValues() { return Object.fromEntries(SETTING_KEYS.map(key => [key, descriptors[key].default])) as {
     watchPolicy: "off" | "warn"; watchCores: number; watchWindowSeconds: number; idleLeaseMinutes: number;
-    heavyCapacity: number; heavyCapacityWithModel: number; serviceCapacity: number; remoteHostsWithModel: string; deviceHosts: string; modelHoldMinutes: number; localModelCapacity: number; memFreeMinPct: number; loadMax: number; gateSamples: number;
+    heavyCapacity: number; heavyCapacityWithModel: number; serviceCapacity: number; remoteHostsWithModel: string; deviceHosts: string; modelHoldMinutes: number; localModelCapacity: number; memFreeMinPct: number; diskFreeMinGb: number; loadMax: number; gateSamples: number;
     gateIntervalSeconds: number; leaseTtlMinutes: number; maxEstimateMinutes: number; heartbeatIntervalMinutes: number; observerThreadId: string; observerEventThreads: string;
     observerEvents: string; observerQueueWaitMinutes: number; observerGateHoldMinutes: number; portFrom: number; portTo: number; grantMode: string; remoteHosts: string; machineTools: string;
     heavyCapacityAway: number; loadMaxAway: number; remoteHostsAway: string; remoteLoadMax: string; remoteLoadMaxAway: string; awayMinutes: number; dockerClockSkewLimitMs: number; dockerClockResync: string;
@@ -176,9 +189,9 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     for (const key of unset) delete next[key];
     resolveSettings({ ...readValues(), ...next, ...Object.fromEntries(unset.map(key => [key, defaults[key]])) } as ReturnType<typeof readValues>);
     // Native fields live in bb settings, not config.json; the clock fields matter only to the wrapper, so changing just them skips the engine.
-    const nativeKeys = (["machineTools", "dockerClockSkewLimitMs", "dockerClockResync"] as const).filter(key => patch[key] !== undefined || unset.includes(key));
-    const nativePatch = Object.fromEntries(nativeKeys.map(key => [key, unset.includes(key) ? null : key === "dockerClockSkewLimitMs" ? Number(patch[key]) : String(patch[key])]));
-    if (nativeKeys.length && !nativeKeys.includes("machineTools") && Object.keys(patch).length + unset.length === nativeKeys.length) {
+    const nativeKeys = (["machineTools", "dockerClockSkewLimitMs", "dockerClockResync", "diskFreeMinGb"] as const).filter(key => patch[key] !== undefined || unset.includes(key));
+    const nativePatch = Object.fromEntries(nativeKeys.map(key => [key, unset.includes(key) ? null : key === "dockerClockSkewLimitMs" || key === "diskFreeMinGb" ? Number(patch[key]) : String(patch[key])]));
+    if (nativeKeys.length && !nativeKeys.includes("machineTools") && !nativeKeys.includes("diskFreeMinGb") && Object.keys(patch).length + unset.length === nativeKeys.length) {
       native = await nativeSettings.experimental_set(nativePatch);
       return;
     }
@@ -197,7 +210,12 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     // Who is told about an event changes no measurement: a gate streak, a watcher episode or an idle timer must survive such a write.
     const touched = [...Object.keys(patch), ...unset];
     if (initialized && !touched.every(key => NOTICE_ONLY_KEYS.has(key))) await transition({ type: "restored" });
+    if (initialized && touched.includes("diskFreeMinGb")) await clearDiskHolds();
     bb.realtime.publish(SLOTS_CHANGED, { at: runtime.now() });
+  }
+  /** Turning the disk threshold off lifts every hold at once, with no notice and without a probe. */
+  async function clearDiskHolds() {
+    for (const [hostId, h] of Object.entries(state.hosts)) if (h.diskHold && diskMinBytes(settingsFor(settings, hostId)) <= 0) await transition({ type: "diskClear", hostId });
   }
   function settingView(key: SettingKey): SettingView {
     const view = formView();
@@ -205,7 +223,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
   }
   function formView(): SettingsFormView {
     return { values: { ...readValues(), heavyCapacity: settings.capacities.heavy, heavyCapacityWithModel: settings.withModel ?? settings.capacities.heavy, heavyCapacityAway: settings.heavyAway ?? settings.capacities.heavy, loadMax: settings.loadMax, loadMaxAway: settings.loadMaxAway ?? settings.loadMax, watchCores: settings.watchCores }, defaults: { ...defaults, heavyCapacityWithModel: settings.capacities.heavy, heavyCapacityAway: settings.capacities.heavy, loadMaxAway: settings.loadMax },
-      maxima: { watchCores: cores, heavyCapacityAway: cores, loadMaxAway: cores, awayMinutes: 1440, watchWindowSeconds: 900, idleLeaseMinutes: 240, heavyCapacity: cores, heavyCapacityWithModel: cores, modelHoldMinutes: 10080, loadMax: cores, localModelCapacity: LOCAL_MODEL_MAX, memFreeMinPct: 100, gateSamples: 100, gateIntervalSeconds: 3600, leaseTtlMinutes: 10080, maxEstimateMinutes: 10080, heartbeatIntervalMinutes: 10079, observerQueueWaitMinutes: 10080, observerGateHoldMinutes: 10080, portFrom: 65535, portTo: 65535, serviceCapacity: SERVICE_MAX }, setKeys: [...Object.keys(explicit), ...(native.dockerClockSkewLimitMs === undefined ? [] : ["dockerClockSkewLimitMs"]), ...(native.dockerClockResync === undefined ? [] : ["dockerClockResync"])] as SettingKey[], cores, heavyDefault, hosts: knownHosts };
+      maxima: { watchCores: cores, heavyCapacityAway: cores, loadMaxAway: cores, awayMinutes: 1440, watchWindowSeconds: 900, idleLeaseMinutes: 240, heavyCapacity: cores, heavyCapacityWithModel: cores, modelHoldMinutes: 10080, loadMax: cores, localModelCapacity: LOCAL_MODEL_MAX, memFreeMinPct: 100, diskFreeMinGb: 10000, gateSamples: 100, gateIntervalSeconds: 3600, leaseTtlMinutes: 10080, maxEstimateMinutes: 10080, heartbeatIntervalMinutes: 10079, observerQueueWaitMinutes: 10080, observerGateHoldMinutes: 10080, portFrom: 65535, portTo: 65535, serviceCapacity: SERVICE_MAX }, setKeys: [...Object.keys(explicit), ...(native.dockerClockSkewLimitMs === undefined ? [] : ["dockerClockSkewLimitMs"]), ...(native.dockerClockResync === undefined ? [] : ["dockerClockResync"]), ...(native.diskFreeMinGb === undefined ? [] : ["diskFreeMinGb"])] as SettingKey[], cores, heavyDefault, hosts: knownHosts };
   }
   const getSettings = async (): Promise<Settings> => {
     const current = readValues();
@@ -222,7 +240,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     const settings: Settings = {
       watchPolicy: values.watchPolicy, watchCores: Math.min(values.watchCores, cores), watchWindowSeconds: values.watchWindowSeconds, idleLeaseMinutes: values.idleLeaseMinutes,
       capacities: { heavy: Math.min(values.heavyCapacity, cores), "local-model": Math.min(values.localModelCapacity, LOCAL_MODEL_MAX), service: values.serviceCapacity },
-      memFreeMinPct: values.memFreeMinPct, loadMax: Math.min(values.loadMax, cores), gateSamples: values.gateSamples,
+      memFreeMinPct: values.memFreeMinPct, diskFreeMinGb: values.diskFreeMinGb, loadMax: Math.min(values.loadMax, cores), gateSamples: values.gateSamples,
       gateIntervalMs: values.gateIntervalSeconds * 1000, leaseTtlMs: values.leaseTtlMinutes * 60000, maxEstimateMs: values.maxEstimateMinutes * 60000,
       heartbeatIntervalMs: values.heartbeatIntervalMinutes * 60000, observerThreadId: values.observerThreadId.trim() || null,
       observerEventThreads: parseObserverEventThreads(values.observerEventThreads),
@@ -314,7 +332,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
   }
   async function transition(input: Input, manualSample = false, verified = new Set<string>(), pending: Extract<Effect, { type: "notify" }>[] = [], away?: Record<string, number>) {
     if (input.type === "threadEnded") titles.delete(input.threadId);
-    const change = apply(state, input, { now: runtime.now(), settings: manualSample ? { ...settings, grantMode: "manual" } : settings, ...(away ? { away: { samples: away, clock: runtime.monotonic } } : {}) });
+    const change = apply(state, input, { now: runtime.now(), settings: manualSample ? { ...settings, grantMode: "manual" } : settings, hostNames: Object.fromEntries([...hostInfo].map(([id, info]) => [id, info.name])), ...(away ? { away: { samples: away, clock: runtime.monotonic } } : {}) });
     if (!change.result.ok) return change.result;
     const serialized = JSON.stringify(change.state);
     const changed = serialized !== store.lastSaved;
@@ -322,10 +340,16 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     const changedHosts = changedAccountingHosts(state, change.state, change.effects);
     state = change.state;
     for (const host of changedHosts) acctRev.set(host, (acctRev.get(host) ?? 0) + 1);
+    // The state is committed: a failing audit append (a full disk) must not keep a notice from going out, or the next sample and a restart would see the
+    // committed hold and never send it. Every effect and every follow-up step runs, and the first failure is raised at the end, as before.
+    let failure: unknown;
+    const attempt = async (step: () => Promise<unknown>) => { try { await step(); } catch (error) { failure ??= error; bb.log.warn(`Slots transition step failed: ${String(error)}`); } };
     for (const effect of change.effects) {
       if (effect.type === "audit") {
-        await store.audit(effect.event);
-        if (effect.event.type === "place" || effect.event.type === "place-end") persisted.add(placeKey(effect.event));
+        await attempt(async () => {
+          await store.audit(effect.event);
+          if (effect.event.type === "place" || effect.event.type === "place-end") persisted.add(placeKey(effect.event));
+        });
       }
       else {
         if (effect.watch) {
@@ -333,11 +357,13 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
         } else await sendNotification(effect);
       }
     }
-    await flushPlaces();
-    await markEndedInputs(runtime.now());
+    await attempt(flushPlaces);
+    await attempt(() => markEndedInputs(runtime.now()));
     kickInputs();
-    await orphans.sync();
+    kickReclaims();
+    await attempt(() => orphans.sync());
     if (changed) bb.realtime.publish(SLOTS_CHANGED, { at: runtime.now() });
+    if (failure !== undefined) throw failure;
     return change.result;
   }
   /** Input copies carried to other machines (`slots-run --input`): recorded before the first remote write, removed once the machine confirms the copy is gone. */
@@ -395,6 +421,51 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     await saveInputs();
     if (r.status === "cleanup") await inputEvent(r, "cleanup-retry", { reason: code });
     else if (!wasPending || !sameCode) await inputEvent(r, "cleanup-pending", { reason: code });
+  }
+  /** Free space on a machine whose disk hold is set, without any run: one reclaim per machine at a time and at most one per 10 minutes, awaited outside the queue. */
+  const reclaimInFlight = new Set<string>(), reclaimLast = new Map<string, number>(), reclaimUnavailable = new Map<string, number>();
+  const RECLAIM_INTERVAL_MS = 600_000, RECLAIM_DEADLINE_MS = 70_000;
+  function kickReclaims() {
+    const now = runtime.now();
+    for (const [hostId, h] of Object.entries(state.hosts)) {
+      if (!h.diskHold) { reclaimUnavailable.delete(hostId); continue; }
+      // Only this Mac and the machines Slots is configured for: a machine removed from remoteHosts keeps its stored hold, but nothing of it is deleted any more.
+      if (hostId !== localHostId && !Object.hasOwn(settings.hosts, hostId)) continue;
+      const minFreeBytes = diskMinBytes(settingsFor(settings, hostId));
+      if (minFreeBytes <= 0) continue;
+      startReclaim(hostId, minFreeBytes, h.diskHold.since);
+    }
+  }
+  /** At most one reclaim per machine at a time and one per 10 minutes; the call is awaited outside the queue. */
+  function startReclaim(hostId: string, minFreeBytes: number, holdSince: number) {
+    const now = runtime.now();
+    if (disposed || reclaimInFlight.has(hostId) || now - (reclaimLast.get(hostId) ?? -Infinity) < RECLAIM_INTERVAL_MS) return;
+    reclaimInFlight.add(hostId); reclaimLast.set(hostId, now);
+    void runReclaim(hostId, minFreeBytes, holdSince).catch(error => { if (!disposed) bb.log.warn(`Slots disk reclaim ${hostId}: ${String(error)}`); }).finally(() => reclaimInFlight.delete(hostId));
+  }
+  /**
+   * A fresh low reading starts the reclaim itself, before anything is written: when the volume that holds the state and audit files is the one that is full,
+   * those writes fail with ENOSPC, the hold would never be stored and the machine would stay stuck. A reading below the minimum is all it needs.
+   */
+  function reclaimFromReading(hostId: string, bytes: number | null | undefined) {
+    if (bytes === null || bytes === undefined || !initialized) return;
+    const minFreeBytes = diskMinBytes(settingsFor(settings, hostId));
+    if (minFreeBytes > 0 && bytes < minFreeBytes) startReclaim(hostId, minFreeBytes, 0);
+  }
+  async function runReclaim(hostId: string, minFreeBytes: number, holdSince: number) {
+    const controller = new AbortController();
+    let outcome: { result: DiskReclaimResult | "unavailable"; removed: number; freedBytes: number } = { result: "failed", removed: 0, freedBytes: 0 };
+    try {
+      const answer = await deadline(reclaimCall(hostId, { minFreeBytes }, controller.signal), RECLAIM_DEADLINE_MS);
+      const int = (n: unknown) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? n : undefined;
+      if ((DISK_RECLAIM_RESULTS as readonly string[]).includes(answer?.result) && int(answer.removed) !== undefined && int(answer.freedBytes) !== undefined) outcome = { result: answer.result, removed: answer.removed, freedBytes: answer.freedBytes };
+    } catch (error) { if (classifyProbeError(error, controller.signal) === "unsupported-entry") outcome = { result: "unavailable", removed: 0, freedBytes: 0 }; }
+    finally { controller.abort(); }
+    await serial(async () => {
+      // An older entry is recorded once per hold; the 10-minute retries stay silent.
+      if (outcome.result === "unavailable") { if (reclaimUnavailable.get(hostId) === holdSince) return; reclaimUnavailable.set(hostId, holdSince); }
+      await transition({ type: "diskReclaim", hostId, ...outcome });
+    });
   }
   /** Place events leave the saved outbox only after the audit file holds them; a replayed copy is read once (placeKey). */
   async function flushPlaces() {
@@ -483,18 +554,21 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     // Phase 2: clear every invalid route in one write, then restore with the cleaned map, then end the dead participants.
     await clearRecipients(new Set(ended.keys()));
     await transition({ type: "restored" }); // also writes any place event a crash left in the outbox
+    await clearDiskHolds(); // a hold stored while the check was on, with the check now off
     for (const [threadId, reason] of ended) await transition({ type: "threadEnded", threadId, reason });
     initialized = true;
     markReady();
   }
-  async function sample(manual = false, away?: Record<string, number>) {
-    let readings;
+  async function sample(manual = false, away?: Record<string, number>, defer = false) {
+    let readings: Awaited<ReturnType<typeof runtime.metrics>>;
     try { readings = await runtime.metrics(); }
     catch (error) {
       bb.log.warn(`Slots metrics failed: ${String(error)}`);
-      readings = { memFreePct: 0, load1: settings.loadMax };
+      // Free disk space does not depend on the memory probe: it is read on its own, so a failing memory reading cannot hide a full disk.
+      readings = { memFreePct: 0, load1: settings.loadMax, diskFreeBytes: await (runtime.diskFree ?? diskFreeBytes)().catch(() => null) };
     }
-    return transition({ type: "gateSample", hostId: localHostId, ...readings, at: runtime.now() }, manual, undefined, undefined, away);
+    reclaimFromReading(localHostId, readings.diskFreeBytes);
+    return transition({ type: "gateSample", hostId: localHostId, ...readings, ...(defer ? { defer: true } : {}), at: runtime.now() }, manual, undefined, undefined, away);
   }
   let presenceClient: ReturnType<typeof bb.hosts.experimental_client<typeof presenceHostContract>> | undefined;
   const probe = runtime.presence ?? (hostId => (presenceClient ??= bb.hosts.experimental_client({ contract: presenceHostContract })).call("presence", {}, { hostId, timeoutMs: 5000 }));
@@ -506,7 +580,9 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
       const at = runtime.monotonic();
       const raw = await deadline(probe(hostId), 5000).catch(error => { bb.log.warn(`Slots presence ${hostId} failed: ${String(error)}`); return null; });
       presence.set(hostId, { ...decidePresence(raw, awayMinutes), at, ...(raw ? { cores: raw.cores } : {}) });
-      return { hostId, raw, at };
+      if (hostId === localHostId || Object.hasOwn(settings.hosts, hostId)) reclaimFromReading(hostId, raw?.diskFreeBytes);
+      // `readAt` stamps this probe's disk reading wherever it is applied, so it counts once.
+      return { hostId, raw, at, readAt: runtime.now() };
     });
   }
   const invalid = (message: string): Result<never> => ({ ok: false, error: { code: "invalid-input", message } });
@@ -769,6 +845,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
         const now = runtime.now();
         placeEvents = placeEvents.filter(event => event.at >= now - DAY);
         // A machine that left remoteHosts drops out at once, before the docker-health cycle clears its state.
+        if (snapshot.disk) snapshot.disk = Object.fromEntries(Object.entries(snapshot.disk).filter(([id]) => id === localHostId || Object.hasOwn(settings.hosts, id)));
         if (snapshot.dockerHealth) snapshot.dockerHealth = Object.fromEntries(Object.entries(snapshot.dockerHealth).filter(([id]) => id === localHostId || Object.hasOwn(settings.hosts, id)));
         const dockerTargetList = dockerTargets(native);
         const dockerHosts = [localHostId, ...Object.keys(settings.hosts)].filter(id => typeof p.hostId !== "string" || id === p.hostId)
@@ -1051,6 +1128,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
   }
   let dockerClient: ReturnType<typeof bb.hosts.experimental_client<typeof slotsHostContract>> | undefined;
   const dockerProbeCall = runtime.dockerProbe ?? ((hostId, input, signal) => (dockerClient ??= bb.hosts.experimental_client({ contract: slotsHostContract })).call("dockerHealth", input, { hostId, timeoutMs: 5000, signal }));
+  const reclaimCall = runtime.reclaimDisk ?? ((hostId, input, signal) => (dockerClient ??= bb.hosts.experimental_client({ contract: slotsHostContract })).call("reclaimDisk", input, { hostId, timeoutMs: 65_000, signal }));
   const inputCleanupCall = runtime.inputCleanup ?? ((hostId, input, signal) => (dockerClient ??= bb.hosts.experimental_client({ contract: slotsHostContract })).call("inputCleanup", input, { hostId, timeoutMs: 15000, signal }));
   /** The SDK reports a host-call timeout as a failed call (an unrecognized server code arrives as `unknown_error` with `serverCode`, or as an abort), so a timeout is told by its code, status or name; every other transport failure is unreachable. */
   function classifyProbeError(error: unknown, signal: AbortSignal): DockerUnknownCode {
@@ -1213,25 +1291,39 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     while (!signal.aborted) {
       // Outside the queue: an unreachable machine must not hold every call for the 5 s probe timeout.
       const probes = initialized && runtime.now() - lastTick >= 15000 ? probePresence() : undefined;
-      /** Machines already scheduled on their own fresh probe; the common pass leaves them out. */
-      const early = new Set<string>();
-      // An away machine is scheduled as soon as its own probe answers, so a slow peer's 5 s timeout never ages its sample.
+      /** Machines whose probe sample was already applied (without scheduling) the moment it arrived; the common pass leaves them out. */
+      const applied = new Set<string>();
+      // Every probe is applied under the queue as soon as it answers, scheduling deferred: a machine that reports low disk, or a failing load, is held back at once even while a
+      // slow peer's 5 s timeout is still running, so no request can be admitted on the state from before that reading. An away machine also gets its own pass at once,
+      // scoped to itself: the peers whose probes are pending are never granted on a stale reading.
       const probed = probes && await Promise.all(probes.map(async probe => {
         const result = await probe;
-        if (presence.get(result.hostId)?.away) await serial(async () => {
+        await serial(async () => {
           await initialize(); settings = await getSettings();
-          const raw = result.raw;
-          // Another machine is gated only by its own reading: without both metrics it gets no early pass and no extra slot (the common pass treats it as present).
-          if (result.hostId !== localHostId && !(Object.hasOwn(settings.hosts, result.hostId) && raw?.memFreePct != null && raw.load1 != null)) return;
-          await renewActive();
-          const away = { [result.hostId]: result.at };
-          if (result.hostId === localHostId) { await sample(false, away); lastSample = runtime.now(); }
-          else await transition({ type: "gateSample", hostId: result.hostId, memFreePct: raw!.memFreePct!, load1: raw!.load1!, at: runtime.now() }, false, undefined, undefined, away);
-          await transition({ type: "tick" }, false, undefined, undefined, away);
-          early.add(result.hostId);
-        }).catch(error => bb.log.warn(`Slots away pass ${result.hostId} failed: ${String(error)}`));
+          const raw = result.raw, id = result.hostId, away = presence.get(id)?.away === true;
+          if (id === localHostId) {
+            // This Mac is sampled by `sample()`, in its own pass; only an away reading is applied early.
+            if (!away) return;
+            await renewActive();
+            await sample(false, { [id]: result.at }, true); lastSample = runtime.now();
+            await transition({ type: "tick", hosts: [id] }, false, undefined, undefined, { [id]: result.at });
+            applied.add(id);
+            return;
+          }
+          if (!Object.hasOwn(settings.hosts, id)) return;
+          const hasGate = raw?.memFreePct != null && raw.load1 != null;
+          // Another machine is gated only by its own reading: without both metrics it gets no extra slot; its disk reading still counts, once, on its own.
+          if (hasGate) {
+            if (away) await renewActive();
+            await transition({ type: "gateSample", hostId: id, memFreePct: raw!.memFreePct!, load1: raw!.load1!, ...(raw!.diskFreeBytes != null ? { diskFreeBytes: raw!.diskFreeBytes, diskAt: result.readAt } : {}), defer: true, at: runtime.now() }, false, undefined, undefined, away ? { [id]: result.at } : undefined);
+          } else if (raw?.diskFreeBytes != null) await transition({ type: "diskSample", hostId: id, diskFreeBytes: raw.diskFreeBytes, at: result.readAt, defer: true });
+          else return;
+          applied.add(id);
+          if (away) await transition({ type: "tick", hosts: [id] }, false, undefined, undefined, hasGate ? { [id]: result.at } : undefined);
+        }).catch(error => bb.log.warn(`Slots probe pass ${result.hostId} failed: ${String(error)}`));
         return result;
       }));
+      // A failing write (a full disk is the case that matters) must not end the sampler: the next pass tries again.
       await serial(async () => {
         await initialize(); settings = await getSettings();
         const now = runtime.now();
@@ -1243,9 +1335,13 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
           }
           await refreshHosts();
           settings = await getSettings();
-          // Other machines' check is their probe reading; without a fresh reading no check applies.
-          for (const { hostId, raw } of probed ?? []) if (!early.has(hostId) && hostId !== localHostId && Object.hasOwn(settings.hosts, hostId) && raw?.memFreePct != null && raw.load1 != null)
-            await transition({ type: "gateSample", hostId, memFreePct: raw.memFreePct, load1: raw.load1, at: now });
+          // Other machines' check is their probe reading, applied above as each probe answered (deferred, so nothing was granted on a half-applied pass); a probe whose early
+          // application failed is applied here. The local sample and the tick that follow schedule once, seeing every machine's new state.
+          for (const { hostId, raw, readAt } of probed ?? []) {
+            if (applied.has(hostId) || hostId === localHostId || !Object.hasOwn(settings.hosts, hostId)) continue;
+            if (raw?.memFreePct != null && raw.load1 != null) await transition({ type: "gateSample", hostId, memFreePct: raw.memFreePct, load1: raw.load1, ...(raw.diskFreeBytes != null ? { diskFreeBytes: raw.diskFreeBytes, diskAt: readAt } : {}), defer: true, at: now });
+            else if (raw?.diskFreeBytes != null) await transition({ type: "diskSample", hostId, diskFreeBytes: raw.diskFreeBytes, at: readAt, defer: true });
+          }
         }
         if (now - lastSample >= (state.requests.length ? settings.gateIntervalMs : 60000)) { await sample(false); lastSample = now; }
         if (now - lastTick >= 15000) {
@@ -1258,7 +1354,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
           }
           await store.prune(now);
         }
-      });
+      }).catch(error => { if (!disposed && !signal.aborted) bb.log.warn(`Slots sampler pass failed: ${String(error)}`); });
       const untilSample = lastSample + (state.requests.length ? settings.gateIntervalMs : 60000);
       await sleep(Math.max(1, Math.min(lastTick + 15000, untilSample) - runtime.now()), undefined, { signal }).catch(error => { if (!signal.aborted) throw error; });
     }

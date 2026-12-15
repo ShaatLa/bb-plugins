@@ -22,6 +22,8 @@ export interface HostSettings {
   /** Load limit while the owner is away; absent = loadMax. */
   loadMaxAway?: number;
   memFreeMinPct: number;
+  /** Free disk (GB, 1e9 bytes) a machine needs to take new heavy work; 0 = off, absent = off. */
+  diskFreeMinGb?: number;
   loadMax: number;
   gateSamples: number;
   gateIntervalMs: number;
@@ -52,7 +54,7 @@ export interface Settings extends HostSettings {
 export const DEFAULT_SETTINGS: Settings = {
   watchPolicy: "warn", watchCores: 3, watchWindowSeconds: 120, idleLeaseMinutes: 30,
   capacities: { heavy: 4, "local-model": 1, service: 8 },
-  memFreeMinPct: 20, loadMax: 18, gateSamples: 2, gateIntervalMs: 15_000,
+  memFreeMinPct: 20, diskFreeMinGb: 20, loadMax: 18, gateSamples: 2, gateIntervalMs: 15_000,
   leaseTtlMs: 1_800_000, maxEstimateMs: 43_200_000, heartbeatIntervalMs: 600_000,
   observerEvents: ["warn", "expire", "revoke", "queue-wait", "gate-hold", "unleased-load", "idle-lease", "clock-resync", "placement-digest"],
   observerEventThreads: {},
@@ -181,7 +183,7 @@ export interface GateState {
 }
 export interface PortLease { hostId: string; threadId: string; port: number; createdAt: number }
 export type AuditType = "request" | "grant" | "release" | "expire" | "warn" | "revoke" |
-  "use-expired" | "use-dropped" | "unclaimed" | "transfer" | "gate" | "prioritize" | "capacity" | "port" | "port-release" | "queue-wait" | "gate-hold" | "observer" | "unleased-load" | "idle-lease" | "place" | "place-end" | "avoidable-local" | "clock-resync" | "placement-digest" | "local-override-ignored" | "docker-health" | "wrapper-refused" | "input" | "orphan" | "observer-delivery";
+  "use-expired" | "use-dropped" | "unclaimed" | "transfer" | "gate" | "prioritize" | "capacity" | "port" | "port-release" | "queue-wait" | "gate-hold" | "observer" | "unleased-load" | "idle-lease" | "place" | "place-end" | "avoidable-local" | "clock-resync" | "placement-digest" | "local-override-ignored" | "docker-health" | "wrapper-refused" | "input" | "orphan" | "observer-delivery" | "disk-hold" | "disk-clear" | "disk-reclaim";
 export interface AuditEvent extends PlacementEvidence {
   seq: number; at: number; type: AuditType; hostId?: string; pool?: PoolName; device?: string;
   threadId?: string; requestId?: string; leaseId?: string; port?: number;
@@ -284,7 +286,12 @@ export interface HostState {
   clockHold?: ClockHold;
   dockerHealth?: DockerHealth;
   lastDockerLeaseGrant?: number;
+  /** Newest accepted disk reading (time and free bytes of the volume holding the work mirrors); absent until the machine reports one. */
+  diskAt?: number; diskFreeBytes?: number;
+  /** New heavy work skips this machine while set: free disk fell below `diskFreeMinGb`; lifted after `gateSamples` good readings in a row. */
+  diskHold?: DiskHold;
 }
+export interface DiskHold { since: number; freeBytes: number; at: number; okSamples: number }
 export interface State {
   version: 1; nextId: number; nextAuditSeq: number;
   hosts: Record<string, HostState>;
@@ -323,8 +330,12 @@ export const dockerHostLine = (view: Pick<StatusView, "dockerHosts">, hostId: st
   view.dockerHosts?.some(h => h.requested !== "off" || h.holding) ? view.dockerHosts.filter(h => h.hostId === hostId).map(dockerHostText)[0] : undefined;
 /** Runs a later local retry replaced; they are left out of every count and of the page. */
 export const voidedRuns = (events: AuditEvent[]) => new Set(events.flatMap(e => e.type === "place" && e.retryOf ? [e.retryOf] : []));
+/** One machine's last disk reading and its hold; `minBytes` is the threshold in force, 0 when off. */
+export interface DiskView { freeBytes: number | null; at: number | null; minBytes: number; hold?: { since: number } }
 export interface StatusSnapshot {
   at: number; pools: PoolSnapshot[];
+  /** Machines that reported disk space or hold new heavy work for lack of it. */
+  disk?: Record<string, DiskView>;
   dockerHealth?: Record<string, DockerHealth>;
   gates: Record<string, GateState>; ports: PortLease[]; audit: AuditEvent[];
 }
@@ -402,7 +413,7 @@ export interface ObserverView { threadId: string | null; title: string | null; e
 export type ObserverVia = "event-setting" | "general-observer";
 /** One copy sent to an observer recipient and how it ended; recorded where the message is sent. */
 export interface ObserverDelivery { event: ObserverEvent; recipient: string; via: ObserverVia; result: "sent" | "failed"; error?: string }
-export const SETTING_KEYS = ["heavyCapacity", "heavyCapacityWithModel", "remoteHostsWithModel", "deviceHosts", "modelHoldMinutes", "localModelCapacity", "memFreeMinPct", "loadMax", "gateSamples", "gateIntervalSeconds", "leaseTtlMinutes", "maxEstimateMinutes", "heartbeatIntervalMinutes", "observerThreadId", "observerEventThreads", "observerEvents", "observerQueueWaitMinutes", "observerGateHoldMinutes", "portFrom", "portTo", "grantMode", "watchPolicy", "watchCores", "watchWindowSeconds", "idleLeaseMinutes", "remoteHosts", "machineTools", "heavyCapacityAway", "loadMaxAway", "remoteHostsAway", "remoteLoadMax", "remoteLoadMaxAway", "awayMinutes", "dockerClockSkewLimitMs", "dockerClockResync", "serviceCapacity", "inputTransport", "inputRoots"] as const;
+export const SETTING_KEYS = ["heavyCapacity", "heavyCapacityWithModel", "remoteHostsWithModel", "deviceHosts", "modelHoldMinutes", "localModelCapacity", "memFreeMinPct", "diskFreeMinGb", "loadMax", "gateSamples", "gateIntervalSeconds", "leaseTtlMinutes", "maxEstimateMinutes", "heartbeatIntervalMinutes", "observerThreadId", "observerEventThreads", "observerEvents", "observerQueueWaitMinutes", "observerGateHoldMinutes", "portFrom", "portTo", "grantMode", "watchPolicy", "watchCores", "watchWindowSeconds", "idleLeaseMinutes", "remoteHosts", "machineTools", "heavyCapacityAway", "loadMaxAway", "remoteHostsAway", "remoteLoadMax", "remoteLoadMaxAway", "awayMinutes", "dockerClockSkewLimitMs", "dockerClockResync", "serviceCapacity", "inputTransport", "inputRoots"] as const;
 export type SettingKey = (typeof SETTING_KEYS)[number];
 export type SettingValues = Record<SettingKey, number | string>;
 export interface SettingsFormView { /** With `callerThreadId` from a thread on the BB server host: where BB keeps that thread storage (data folder, thread-storage, thread), for the wrapper to bind its export folder to. */ threadStorage?: string; values: SettingValues; defaults: SettingValues; maxima: Partial<Record<SettingKey, number>>; setKeys: SettingKey[]; cores: number; heavyDefault: number; hosts?: { id: string; name: string | null; connected: boolean }[] }
@@ -472,7 +483,14 @@ export type Input =
   | ({ type: "release" } & ReleaseParams)
   | ({ type: "heartbeat" } & HeartbeatParams)
   | ({ type: "gate" } & GateParams)
-  | ({ type: "gateSample"; hostId: string } & GateReadings)
+  /** `diskFreeBytes` was read at `diskAt` (default `at`): the time of the probe it came from, the same in every transition that carries it, so one probe counts once. */
+  | ({ type: "gateSample"; hostId: string; diskFreeBytes?: number | null; diskAt?: number; defer?: boolean } & GateReadings)
+  /** A disk reading (alone when its probe had no memory or load); `defer` applies it without scheduling, ahead of the pass's other machines' samples. */
+  | { type: "diskSample"; hostId: string; diskFreeBytes: number; at: number; defer?: boolean }
+  /** The threshold is off: lift the machine's hold at once, with no notice. */
+  | { type: "diskClear"; hostId: string }
+  /** One result of the idle-machine reclaim; recorded in the audit only. */
+  | { type: "diskReclaim"; hostId: string; result: DiskReclaimResult | "unavailable"; removed: number; freedBytes: number }
   | ({ type: "transfer"; isChild: boolean } & TransferParams)
   | { type: "portLease"; hostId: string; threadId: string; port: number }
   | ({ type: "prioritize" } & PrioritizeParams)
@@ -491,7 +509,8 @@ export type Input =
   | { type: "inputEvent"; hostId: string; event: Pick<AuditEvent, "threadId" | "useId" | "projectId" | "outcome" | "reason" | "files" | "bytes"> }
   | { type: "digest"; hostId: string; events: AuditEvent[] }
   | { type: "localModelProbe"; hostId: string; device: string }
-  | { type: "tick" } | { type: "restored" };
+  /** `hosts`: grant only onto these machines in this pass (an early pass of one machine, whose peers may have a probe still pending). */
+  | { type: "tick"; hosts?: string[] } | { type: "restored" };
 export type NotificationMessage = { title: string; lines: { label?: string; value: string }[]; hint?: string };
 export type Effect = ({ type: "notify"; threadId: string; reason: AuditType; watch?: { hostId: string; subject: UsageSubject; holderThreadId?: string }; observer?: { event: ObserverEvent; via: ObserverVia; hostId: string } } & NotificationMessage) |
   { type: "audit"; event: AuditEvent };
@@ -501,5 +520,8 @@ export type EngineOutput = UseOutcome | { kind: "queued"; position: number } | R
  * `away`: machines whose presence probe in this sampler tick read away, with the probe's start on `clock`
  * (monotonic). Only a `tick` grants above the base heavy capacity, one slot per machine, on a sample at most 5 s old.
  */
-export interface Context { now: number; settings: Settings; away?: { samples: Record<string, number>; clock: () => number } }
+export const DISK_RECLAIM_RESULTS = ["ok", "nothing", "skipped-df", "failed"] as const;
+export type DiskReclaimResult = (typeof DISK_RECLAIM_RESULTS)[number];
+/** `hostNames`: display names of other machines (for notices); an id without a name shows as its id. */
+export interface Context { now: number; settings: Settings; hostNames?: Record<string, string | null>; away?: { samples: Record<string, number>; clock: () => number } }
 export interface Transition { state: State; effects: Effect[]; result: Result<EngineOutput> }

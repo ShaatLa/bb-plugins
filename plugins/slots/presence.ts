@@ -9,6 +9,7 @@ export const rawPresenceSchema = z.object({
   media: z.array(z.string()).nullable(),
   memFreePct: z.number().min(0).max(100).nullable(),
   load1: z.number().nonnegative().nullable(),
+  diskFreeBytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).nullable().optional(),
   cores: z.number().int().positive(),
 });
 export type RawPresence = z.infer<typeof rawPresenceSchema>;

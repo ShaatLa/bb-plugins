@@ -3,11 +3,12 @@ import { promisify } from "node:util";
 import { availableParallelism, cpus, homedir } from "node:os";
 import { join } from "node:path";
 import { experimental_defineHostEntry } from "@get-bb/plugin-sdk/host";
-import { metrics } from "./runtime.js";
+import { diskFreeBytes, metrics } from "./runtime.js";
 import { parseAssertions, parseDisplay, parseIdle } from "./presence.js";
 import { dockerSample, REMOTE_DOCKER_CLI } from "./docker-health.js";
 import { slotsHostContract } from "./host-contract.js";
 import { cleanInput } from "./input-cleaner.js";
+import { reclaimDisk } from "./disk-reclaim.js";
 import { realDeps, snapshot } from "./orphans-host.js";
 import { readCpuSample } from "./cpu-sample.js";
 
@@ -21,13 +22,14 @@ export default experimental_defineHostEntry({
   contract: slotsHostContract,
   handlers: {
     async presence() {
-      const [idleSeconds, displayAsleep, media, readings] = await Promise.all([
+      const [idleSeconds, displayAsleep, media, readings, disk] = await Promise.all([
         run("/usr/sbin/ioreg", ["-c", "IOHIDSystem", "-d", "4", "-r", "-k", "HIDIdleTime"]).then(parseIdle, () => null),
         run("/usr/bin/osascript", ["-l", "JavaScript", "-e", DISPLAY]).then(parseDisplay, () => null),
         run("/usr/bin/pmset", ["-g", "assertions"]).then(parseAssertions, () => null),
         metrics().catch(() => null),
+        diskFreeBytes(),
       ]);
-      return { idleSeconds, displayAsleep, media, memFreePct: readings?.memFreePct ?? null, load1: readings?.load1 ?? null, cores: Math.max(1, availableParallelism?.() ?? cpus().length) };
+      return { idleSeconds, displayAsleep, media, memFreePct: readings?.memFreePct ?? null, load1: readings?.load1 ?? null, diskFreeBytes: disk, cores: Math.max(1, availableParallelism?.() ?? cpus().length) };
     },
     procSnapshot: input => snapshot(orphanDeps, input),
     cpuSample: () => readCpuSample(),
@@ -39,5 +41,6 @@ export default experimental_defineHostEntry({
       };
     },
     async inputCleanup({ useId }) { return { result: await cleanInput(useId, homedir()) }; },
+    reclaimDisk: ({ minFreeBytes }) => reclaimDisk(minFreeBytes),
   },
 });
