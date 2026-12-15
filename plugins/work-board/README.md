@@ -1222,3 +1222,7 @@ To mark an item, an available card lead, executor (including `impl`), QA or proj
 
 
 The owner app can edit without a grant using the existing convention of a client call with no thread identity and no plugin caller. The host SDK identifies plugin callers, but treats the owner app, CLI, and agents as generic clients and does not provide an owner-app identity; in a personal BB, its user ID is the same for all of them. Thus this convention cannot distinguish an ordinary client that omits a thread identity from the owner app. Identified CLI threads need a grant and plugin callers cannot edit the item list or its setting. Approval of a plan freezes the list for everyone, as does entering work or a later status. A move to a configured not-started status unfreezes it; the next entry into work freezes it again. Each effective change is recorded in the card history. A Done gate, the interface, and archive projection are separate work.
+
+### Session chat notifications
+
+Project Settings → Notifications controls READY, QUESTION and BLOCKER reports individually; all default on. Disabling a report sends it nowhere. These settings are local and excluded from project archives; disabled helper reports do not become card comments. See the [complete session chat inventory](skills/work-board/references/thread-message-inventory.md) for recipients, existing controls, consequences and planned switches.

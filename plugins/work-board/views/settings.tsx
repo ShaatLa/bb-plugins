@@ -806,6 +806,27 @@ function ReviewSection({ project, onSaved }: SectionProps) {
   );
 }
 
+function NotificationsSection({ project }: SectionProps) {
+  const save = useSaveStatus();
+  const rows = [
+    ["notifyReadyReports", "READY reports", "Off: the parent will not receive the ready handoff."],
+    ["notifyQuestionReports", "QUESTION reports", "Off: the parent will not receive the question."],
+    ["notifyBlockerReports", "BLOCKER reports", "Off: the parent will not receive the blocker or request for help."],
+  ] as const;
+  return <SettingsCard title="Notifications" description="Reports sent to session chats." details="Eligible reviewer verdicts steer only when their report is enabled." save={save.status}>
+    <div className="space-y-4">{rows.map(([key, label, hint]) => <NotificationRow key={key} projectId={project.id} settingKey={key} label={label} hint={hint} save={save} />)}</div>
+  </SettingsCard>;
+}
+
+function NotificationRow({ projectId, settingKey, label, hint, save }: { projectId: string; settingKey: "notifyReadyReports" | "notifyQuestionReports" | "notifyBlockerReports"; label: string; hint: string; save: ReturnType<typeof useSaveStatus> }) {
+  const rpc = useTasksRpc();
+  const query = useTasksQuery(client => client.call("config.get", { projectId, key: settingKey }), ["projects:changed"], [projectId, settingKey]);
+  const value = query.data?.values[settingKey];
+  return <><SwitchRow label={label} hint={hint} checked={value === "on"} disabled={value === undefined} onChange={checked => {
+    void save.track(async () => { try { await rpc.call("config.set", { projectId, key: settingKey, value: checked ? "on" : "off" }); } finally { await query.refresh(); } }, undefined, settingKey);
+  }} />{query.error && <p role="alert">{query.error}</p>}</>;
+}
+
 export function DodSection({ project, onSaved, surfaceMode = "readonly" }: SectionProps) {
   const query = useTasksQuery(client => client.call("config.get", { projectId: project.id, key: "dodEnabled" }), ["projects:changed"], [project.id]);
   const { busy, status, run, rpc } = useProjectUpdate(project, onSaved);
@@ -829,6 +850,7 @@ const PROJECT_SECTIONS: { id: string; Section: ComponentType<SectionProps> }[] =
   { id: "checks", Section: ({ project }) => <ChecksSettings projectId={project.id} /> },
   { id: "git", Section: ({ project }) => <GitSyncSettings projectId={project.id} /> },
   { id: "manager", Section: ({ project }) => <AttentionSettings projectId={project.id} /> },
+  { id: "notifications", Section: NotificationsSection },
   { id: "session-roles", Section: ({ project, onSaved }) => <SessionRolesSettings projectId={project.id} instructions={project.sessionRoleInstructions ?? ""} onSaved={onSaved} /> },
   { id: "staffing", Section: ({ project, onSaved }) => <StaffingSettings projectId={project.id} onSaved={onSaved} /> },
   { id: "active-cards", Section: ({ project }) => <ActiveLimitSettings projectId={project.id} /> },

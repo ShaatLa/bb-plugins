@@ -29,6 +29,7 @@ import { SESSION_ROLES_KEY } from "../shared/session-roles";
 import { sessionRoleCatalog } from "../session-roles/catalog";
 import { replaceCatalog } from "../session-roles/service";
 import { PR_EVENT_KEYS, prEventSettings, setPrEventSetting } from "../git-sync/events";
+import { REPORT_KEYS, reportEnabled, setReportEnabled, type ReportSettingKey } from "./report-notifications";
 import { archiveSettingSchema, maxPlanIterationsSchema, ownerLanguageSchema, autoArchiveAfterDaysSchema, doneFromStatusesSchema, READINESS_OWNER_ONLY, DONE_REVIEW_OWNER_ONLY, PLANNING_OWNER_ONLY, PLAN_EXEMPTION_POLICY_OWNER_ONLY, RECAP_APPROVAL_OWNER_ONLY, STRICT_PLANNING_OWNER_ONLY, planExemptionPolicySchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema } from "../shared/project-settings";
 
 // Per-project settings addressable one key at a time; Git settings carry a "git." prefix.
@@ -61,7 +62,7 @@ const ATTENTION_KEYS = ["attentionMode", "manager", "autoPause", "queueMode"];
 const START_ARGS_KEY = "scheduledStartArgs";
 // The project's limit on active cards (null is Off) and the revision the owner's write is checked against; the owner changes it in the settings or the top bar.
 const ACTIVE_LIMIT_KEY = "activeCardLimit";
-export const PROJECT_CONFIG_KEYS = [...Object.keys(PROJECT_KEYS), "dodEnabled", ...ATTENTION_KEYS, "sessionRoleInstructions", START_ARGS_KEY, ...REMINDER_KEYS, WNS_MODE_KEY, EXECUTOR_HOLDER_ROLES, ...Object.keys(PR_EVENT_KEYS), SESSION_ROLES_KEY, `${SESSION_ROLES_KEY}Revision`, ACTIVE_LIMIT_KEY, `${ACTIVE_LIMIT_KEY}Revision`, ...GIT_KEYS.map((key) => `git.${key}`), ...CHECKS_CONFIG_KEYS];
+export const PROJECT_CONFIG_KEYS = [...Object.keys(PROJECT_KEYS), ...Object.keys(REPORT_KEYS), "dodEnabled", ...ATTENTION_KEYS, "sessionRoleInstructions", START_ARGS_KEY, ...REMINDER_KEYS, WNS_MODE_KEY, EXECUTOR_HOLDER_ROLES, ...Object.keys(PR_EVENT_KEYS), SESSION_ROLES_KEY, `${SESSION_ROLES_KEY}Revision`, ACTIVE_LIMIT_KEY, `${ACTIVE_LIMIT_KEY}Revision`, ...GIT_KEYS.map((key) => `git.${key}`), ...CHECKS_CONFIG_KEYS];
 
 /** JSON with object keys sorted, so two values compare equal regardless of key order; array order is kept. */
 const structural = (value: unknown) => JSON.stringify(value, (_key, entry: unknown) =>
@@ -82,6 +83,7 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
     const git = createGitSyncStore(bb.storage.database()).config(projectId);
     return {
       ...Object.fromEntries((Object.keys(PROJECT_KEYS) as ProjectKey[]).map((key) => [key, project[key]])),
+      ...Object.fromEntries(Object.entries(REPORT_KEYS).map(([key, kind]) => [key, reportEnabled(bb.storage.database(), projectId, kind) ? "on" : "off"])),
       dodEnabled: dodEnabled(bb.storage.database(), projectId) ? "on" : "off",
       ...Object.fromEntries(GIT_KEYS.map((key) => [`git.${key}`, git[key] ?? null])),
       "git.overlapEnabled": overlapEnabled(git),
@@ -105,6 +107,10 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
   };
   return {
     "config.get"({ projectId, key }: { projectId: string; key?: string }) {
+      if (key !== undefined && Object.hasOwn(REPORT_KEYS, key)) {
+        requireProject(projectId);
+        return { projectId, values: { [key]: reportEnabled(bb.storage.database(), projectId, REPORT_KEYS[key as ReportSettingKey]) ? "on" : "off" } };
+      }
       const all = values(projectId);
       const project = requireProject(projectId);
       // Planning shows when it last changed and what it was before.
@@ -177,6 +183,11 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       if (key === "queueMode") throw new Error("the work queue mode (off, on) is changed by the owner in the project settings");
       if (ATTENTION_KEYS.includes(key)) throw new Error(ATTENTION_OWNER_ONLY);
       requireProject(projectId);
+      if (key in REPORT_KEYS) {
+        const stored = setReportEnabled(bb.storage.database(), projectId, key as ReportSettingKey, value);
+        publishProjectsChanged(bb, projectId);
+        return { projectId, key, value: stored };
+      }
       if (key === EXECUTOR_HOLDER_ROLES) {
         const roles = setExecutorHolderRoles(bb.storage.database(), projectId, value);
         publishProjectsChanged(bb, projectId);

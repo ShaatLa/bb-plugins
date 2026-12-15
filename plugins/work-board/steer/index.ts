@@ -177,6 +177,43 @@ export function steerThread(bb: BbPluginApi, threadId: string, text: string | ((
   return appendOrSend(bb, threadId, text, "steer-if-active", wanted, false);
 }
 
+/** Reports preserve the original payload, but never retry an ambiguous write. */
+export function deliverReport(bb: BbPluginApi, threadId: string, text: string, steer: boolean, wanted: () => boolean): Promise<"sent" | "skipped" | "failed" | "unknown"> {
+  return serialPerThread(threadId, async () => {
+    if (!wanted()) return "skipped";
+    try { await assertSessionDeliverable(bb, threadId); } catch { return wanted() ? "failed" : "skipped"; }
+    if (!wanted()) return "skipped";
+    let appendRejected = false;
+    const disabled = () => appendRejected ? "failed" as const : "skipped" as const;
+    if (!steer) {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        let last: Awaited<ReturnType<typeof bb.sdk.threads.queuedMessages.list>>[number] | undefined;
+        try { last = (await bb.sdk.threads.queuedMessages.list({ threadId })).at(-1); }
+        catch { if (!wanted()) return disabled(); continue; }
+        if (!wanted()) return disabled();
+        const part = last?.content.length === 1 ? last.content[0] : undefined;
+        if (!last || !part || part.type !== "text" || isExecutorReminderText(part.text) || part.text.includes(WORKING_NOT_STARTED_MARKER_PREFIX) || part.text.includes("<!-- work-board-pause-expiry:") || last.originPluginId !== bb.pluginId || (last.state !== "queued" && last.state !== "waiting") || !last.editable) break;
+        try {
+          await bb.sdk.threads.queuedMessages.update({ threadId, queuedMessageId: last.id, expectedUpdatedAt: last.updatedAt, input: [{ ...part, text: part.text + QUEUED_NOTICE_SEPARATOR + text }] });
+          return "sent";
+        } catch (error) {
+          if (isPreconditionRejection(error)) { if (!wanted()) return disabled(); continue; }
+          if (!isDefiniteSendFailure(error)) return "unknown";
+          // An explicit client rejection proves this append was not written. Keep its failure if policy switches off.
+          appendRejected = true;
+          if (!wanted()) return "failed";
+          continue;
+        }
+      }
+    }
+    if (!wanted()) return disabled();
+    try {
+      await bb.sdk.threads.send({ threadId, originPluginId: bb.pluginId, input: [{ type: "text", text: withPluginHeader(bb.pluginId, text), mentions: [] }], mode: steer ? "steer-if-active" : "queue-if-active" });
+      return "sent";
+    } catch (error) { return isDefiniteSendFailure(error) ? "failed" : "unknown"; }
+  });
+}
+
 export async function deliverCommentToLatestAgent(
   bb: BbPluginApi,
   store: TasksStore,

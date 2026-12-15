@@ -16,6 +16,56 @@ Element.prototype.setPointerCapture ??= () => {};
 const app = await loadPluginApp(() => import("../app"));
 afterEach(cleanup);
 
+it("autosaves each report notification switch for the selected project", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+  try {
+    const store = createStore(bb);
+    registerTasksApi(bb, store);
+    registerAttention(bb);
+    const project = store.tasks.createProject({ name: "Alpha", prefix: "ALP", color: "blue" });
+    const settings = renderSlot(app.settingsSections[0]!, {}, {
+      rpc: Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)])),
+      sdk: { threads: { list: async () => [] } },
+    });
+    for (const [label, key] of [["READY reports", "notifyReadyReports"], ["QUESTION reports", "notifyQuestionReports"], ["BLOCKER reports", "notifyBlockerReports"]] as const) {
+      const control = await settings.findByRole("switch", { name: label });
+      await waitFor(() => expect(control).toHaveProperty("disabled", false));
+      expect(settings.rpcCalls).toContainEqual({ method: "config.get", input: { projectId: project.id, key } });
+      expect(control.getAttribute("aria-checked")).toBe("true");
+      fireEvent.click(control);
+      await waitFor(() => expect(settings.rpcCalls).toContainEqual({ method: "config.set", input: { projectId: project.id, key, value: "off" } }));
+      await waitFor(() => expect(control.getAttribute("aria-checked")).toBe("false"));
+      await waitFor(() => expect(settings.rpcCalls.filter(call => call.method === "config.get" && (call.input as { key?: string }).key === key).length).toBeGreaterThanOrEqual(2));
+    }
+  } finally { await harness.dispose(); }
+});
+
+it("keeps other report settings intact and retries a failed notification save", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+  try {
+    const store = createStore(bb);
+    registerTasksApi(bb, store);
+    registerAttention(bb);
+    const project = store.tasks.createProject({ name: "Alpha", prefix: "ALP", color: "blue" });
+    let fail = true;
+    const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => {
+      const request = input as { key?: string };
+      if (method === "config.set" && request.key === "notifyReadyReports" && fail) { fail = false; throw new Error("save unavailable"); }
+      return harness.callRpc(method, input);
+    }]));
+    const settings = renderSlot(app.settingsSections[0]!, {}, { rpc, sdk: { threads: { list: async () => [] } } });
+    const ready = await settings.findByRole("switch", { name: "READY reports" });
+    await waitFor(() => expect(ready).toHaveProperty("disabled", false));
+    fireEvent.click(ready);
+    await settings.findByText(/Failed: save unavailable/);
+    expect(ready.getAttribute("aria-checked")).toBe("true");
+    expect(settings.getByRole("switch", { name: "QUESTION reports" }).getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(settings.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(ready.getAttribute("aria-checked")).toBe("false"));
+    expect(await harness.callRpc("config.get", { projectId: project.id, key: "notifyQuestionReports" })).toEqual({ projectId: project.id, values: { notifyQuestionReports: "on" } });
+  } finally { await harness.dispose(); }
+});
+
 it("shows the work queue mode next to the automatic pause control and switches it through the RPC", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {

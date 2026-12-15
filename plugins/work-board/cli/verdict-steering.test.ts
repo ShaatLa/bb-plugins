@@ -121,7 +121,7 @@ describe("steering reviewer verdicts to the lead", () => {
     const { harness, child, run, setting } = await reports();
     await setting("on");
     const reader = child("thr_reader", "card=EXA-1 role=reader");
-    harness.sdk.stub("threads.send", async () => { throw new Error("offline"); });
+    harness.sdk.stub("threads.send", async () => { throw Object.assign(new Error("offline"), { status: 400 }); });
     const failed = await run(reader, "--kind", "ready", "--body", "Approved");
     expect(failed.exitCode).toBe(1);
     expect(failed.stderr).toContain("could not wake parent thr_lead");

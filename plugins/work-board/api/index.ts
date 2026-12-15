@@ -69,7 +69,8 @@ import {
   deleteAttachmentById,
   removeAttachmentBlobs,
 } from "../attachments";
-import { deliverCommentToLatestAgent, notifyThread, steerThread } from "../steer";
+import { deliverCommentToLatestAgent, notifyThread, steerThread, deliverReport } from "../steer";
+import { reportEnabled } from "../config/report-notifications";
 import { initialBriefRole } from "../notices/card-executor";
 import { getTaskCostSpans } from "../costs";
 import { reconcileTaskThreads, reconcileTaskThreadsWithAvailability, threadLiveStatus } from "../lifecycle/thread-links";
@@ -811,7 +812,7 @@ export async function reportToParent(
   bb: BbPluginApi,
   store: TasksApiStore,
   input: { taskId: string; threadId: string; kind: ReportKind; body: string; need?: string },
-): Promise<{ parentThreadId: string | null; notified: boolean; stateUpdated: boolean; accepted?: boolean; delivery?: "suppressed_by_policy" }> {
+): Promise<{ parentThreadId: string | null; notified: boolean; stateUpdated: boolean; accepted?: boolean; delivery?: "suppressed_by_policy" | "unknown" | "failed_no_hint" }> {
   const need = reportNeed(input.kind, input.need);
   if (input.kind === "info") {
     if (!input.body.trim()) throw new Error("Report body must not be blank");
@@ -825,32 +826,49 @@ export async function reportToParent(
     throw new Error(ownQuestionRefusal(input.kind, store.tasks.getTask(input.taskId)!.key));
   const role = await cardRole(bb, store, input.taskId, input.threadId);
   const parentThreadId = role.parentThreadId;
-  if (!parentThreadId) throw new Error(`Thread ${input.threadId} has no parent thread to report to`);
-  const parent = await bb.sdk.threads.get({ threadId: parentThreadId });
-  if (parent.archivedAt != null || parent.deletedAt != null)
-    throw new Error(`Parent thread ${parentThreadId} is archived or deleted`);
   const label = input.kind.toUpperCase();
   const task = store.tasks.getTask(input.taskId)!;
+  const wanted = () => {
+    const current = store.tasks.getTask(input.taskId);
+    return !!current && reportEnabled(bb.storage.database(), current.projectId, input.kind as "ready" | "question" | "blocker");
+  };
+  if (wanted()) {
+    try {
+      if (!parentThreadId) throw new Error(`Thread ${input.threadId} has no parent thread to report to`);
+      const parent = await bb.sdk.threads.get({ threadId: parentThreadId });
+      if (parent.archivedAt != null || parent.deletedAt != null) throw new Error(`Parent thread ${parentThreadId} is archived or deleted`);
+    } catch (error) { if (wanted()) throw error; }
+  }
   const stateUpdated = !role.helper;
+  let writtenState: ReturnType<typeof store.tasks.getTask>;
+  let stateText = "";
+  const saveState = (delivered: boolean) => {
+    const updated = store.transaction(() => {
+      const current = store.tasks.getTask(task.id);
+      if (!current) return null;
+      if (delivered) {
+        if (!writtenState || current.progressNote !== writtenState.progressNote || current.progressUpdatedAt !== writtenState.progressUpdatedAt || current.progressUpdatedBy !== writtenState.progressUpdatedBy) return null;
+      } else {
+        const handoff = (current.progressNote ?? "").split("\n").filter((line) => line.startsWith("Handoff:"));
+        stateText = [...handoff, `**${label}**\n\n${body}`].join("\n\n");
+      }
+      const progressNote = fitState(stateText, delivered ? `\n\n… (cut; the full report went to @thread:${parentThreadId})` : "\n\n… (cut)");
+      return store.tasks.updateTask(task.id, { progressNote, authorName: input.threadId });
+    });
+    if (updated) { writtenState = updated; publishTasksChanged(bb, task.id, updated.projectId); }
+  };
   if (stateUpdated) {
     // A "Handoff:" line points a compacted or successor session at its notes; a report must not drop it.
-    const handoff = (task.progressNote ?? "").split("\n").filter((line) => line.startsWith("Handoff:"));
-    const progressNote = fitState([...handoff, `**${label}**\n\n${body}`].join("\n\n"), `\n\n… (cut; the full report went to @thread:${parentThreadId})`);
-    store.transaction(() => store.tasks.updateTask(task.id, { progressNote, authorName: input.threadId }));
-    publishTasksChanged(bb, task.id, task.projectId);
+    saveState(false);
   }
-  let notified = false;
-  try {
-    await ((await steersReport(bb, store, task, input, role.helper)) ? steerThread : notifyThread)(
-      bb,
-      parentThreadId,
-      `**${task.key} · ${label}** from @thread:${input.threadId}\n\n${body}\n\n[Open ${task.key}](/plugins/work-board/work-board/task/${task.key})`,
-    );
-    notified = true;
-  } catch (error) {
-    bb.log.warn(`failed to deliver ${label} report on ${task.key} to ${parentThreadId}: ${errorMessage(error)}`);
-  }
-  return { parentThreadId, notified, stateUpdated };
+  if (!wanted() || !parentThreadId) return { parentThreadId, accepted: true, delivery: "suppressed_by_policy", notified: false, stateUpdated };
+  const steer = await steersReport(bb, store, task, input, role.helper);
+  const outcome = await deliverReport(bb, parentThreadId, `**${task.key} · ${label}** from @thread:${input.threadId}\n\n${body}\n\n[Open ${task.key}](/plugins/work-board/work-board/task/${task.key})`, steer, wanted);
+  if (outcome === "skipped") return { parentThreadId, accepted: true, delivery: "suppressed_by_policy", notified: false, stateUpdated };
+  if (outcome === "sent" && stateUpdated && Buffer.byteLength(stateText, "utf8") > STATE_LIMIT) saveState(true);
+  if (outcome === "unknown") return { parentThreadId, notified: false, stateUpdated, delivery: "unknown" };
+  if (outcome === "failed" && !wanted()) return { parentThreadId, notified: false, stateUpdated, delivery: "failed_no_hint" };
+  return { parentThreadId, notified: outcome === "sent", stateUpdated };
 }
 
 // shortcut: one page of 200 children, page with offset if a parent ever has more.

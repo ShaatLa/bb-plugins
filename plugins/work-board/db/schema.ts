@@ -2087,6 +2087,11 @@ export const MIGRATIONS = [
      observed_at TEXT NOT NULL,
      PRIMARY KEY (project_id, recipient, queue, task_id, stay_id)
    );`,
+  `CREATE TABLE report_notification_overrides (
+     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+     kind TEXT NOT NULL CHECK (kind IN ('ready','question','blocker')),
+     PRIMARY KEY (project_id, kind)
+   );`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

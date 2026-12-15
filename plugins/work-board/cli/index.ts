@@ -1,4 +1,5 @@
 import { dodService } from "../dod/service";
+import { reportEnabled } from "../config/report-notifications";
 import { readDod } from "../dod/store";
 import { isActiveRole, sessionRoleCatalog } from "../session-roles/catalog";
 import { RECEIPT_PROJECT_UPDATE_REFUSAL, RECEIPT_LIMIT } from "../shared/check-receipt";
@@ -4043,13 +4044,18 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
               if (result.delivery === "suppressed_by_policy")
                 return input.options.json
                   ? JSON.stringify({ ...result, ...attach })
-                  : { exitCode: 0, stdout: "INFO accepted; not delivered by policy. Use update --progress for routine progress.", stderr: "" };
-              if (!result.notified)
+                  : { exitCode: 0, stdout: kind === "info" ? "INFO accepted; not delivered by policy. Use update --progress for routine progress." : `${kind.toUpperCase()} accepted; not delivered by policy.`, stderr: "" };
+              if (!result.notified && input.options.json)
+                return { exitCode: 1, stdout: JSON.stringify({ ...result, ...attach }), stderr: "" };
+              if (result.delivery === "unknown") throw new CliError(`Delivery of the ${kind} report to ${result.parentThreadId} cannot be confirmed`);
+              if (!result.notified) {
+                const current = store.tasks.getTask(task.id);
                 throw new CliError(
                   `${result.stateUpdated ? `Saved the ${input.options.kind} report as Current state of ${task.key}` : `Did not save the ${input.options.kind} report`}, but could not wake parent ${result.parentThreadId}`,
-                  { hint: kind === "info" ? "Retry the same info report when delivery is available."
+                  { hint: result.delivery === "failed_no_hint" || (kind !== "info" && (!current || !reportEnabled(bb.storage.database(), current.projectId, kind))) ? undefined : kind === "info" ? "Retry the same info report when delivery is available."
                     : `Queue it yourself with bb thread tell ${result.parentThreadId} --mode queue` },
                 );
+              }
               return input.options.json
                 ? JSON.stringify({ ...result, ...attach })
                 : { exitCode: 0, stdout: `Reported ${input.options.kind} on ${task.key} to @thread:${result.parentThreadId}${result.stateUpdated ? "; Current state replaced" : ""}`, stderr: attach.warnings.join("\n") };

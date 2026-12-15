@@ -44,3 +44,7 @@ In replies to the person, link every mentioned task like [EXA-1](/plugins/work-b
 - [Project](references/project.md) covers workflow, manager attention and checks.
 - [Attachments](references/attachments.md) covers files, machines and removal.
 - [Storage](references/storage.md) covers export, import, archives and maintenance.
+
+## Session chat notifications
+
+See the [session chat inventory](references/thread-message-inventory.md) for triggers, recipients, controls and consequences. The project settings `notifyReadyReports`, `notifyQuestionReports` and `notifyBlockerReports` default on; off sends nowhere. These local settings are excluded from archives, and disabled helper reports do not become card comments.

@@ -311,6 +311,11 @@ describe("bb work-board CLI", () => {
       // The report itself never reaches the card log.
       expect(await comments()).toEqual([]);
 
+      // Pin the successful receipt as well as the existing human and transport fixtures above.
+      expect(JSON.parse(stdout(await report("thr_child", "--kind", "ready", "--body", "Merged as abc", "--json")))).toEqual({
+        parentThreadId: "thr_parent", notified: true, stateUpdated: true, attached: false, warnings: [],
+      });
+
       // A helper of the attached session only wakes that session.
       expect(stdout(await report("thr_helper", "--kind", "blocker", "--need", "Rerun CI.", "--body", "Flaky test"))).toBe("Reported blocker on REP-1 to @thread:thr_child");
       expect((await card()).progressNote).toBe("**READY**\n\nMerged as abc");
@@ -351,7 +356,7 @@ describe("bb work-board CLI", () => {
       expect(Buffer.byteLength(note)).toBeLessThanOrEqual(4096);
       expect(note).toMatch(/^\*\*QUESTION\*\*\n\nNeeded: Decide\.\n\né+\n\n… \(cut; the full report went to @thread:thr_parent\)$/);
 
-      harness.sdk.stub("threads.send", async () => { throw new Error("offline"); });
+      harness.sdk.stub("threads.send", async () => { throw Object.assign(new Error("offline"), { status: 400 }); });
       const unsent = await report("thr_child", "--kind", "blocker", "--need", "Fix the runner.", "--body", "CI is red");
       expect(unsent.exitCode).toBe(1);
       expect(unsent.stderr).toContain("Saved the blocker report as Current state of REP-1, but could not wake parent thr_parent");
@@ -362,6 +367,66 @@ describe("bb work-board CLI", () => {
       await report("thr_child", "--kind", "ready", "--body", "Done");
       expect((await card()).progressNote).toBe("Handoff: /notes/example.md\n\n**READY**\n\nDone");
     } finally { vi.unstubAllEnvs(); await harness.dispose(); }
+  });
+
+  it("switches action reports independently per project", async () => {
+    const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+    try {
+      await plugin(bb);
+      for (const prefix of ["ONE", "TWO"]) {
+        await harness.runCli(["project", "create", "--name", prefix, "--prefix", prefix]);
+        await harness.runCli(["create", "--project", prefix, "--title", "Report"]);
+      }
+      harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => ({ id: threadId, title: threadId, status: "active", parentThreadId: threadId === "thr_child" ? "thr_parent" : null, archivedAt: null, deletedAt: null }) as never);
+      harness.sdk.stub("threads.queuedMessages.list", async () => []);
+      harness.sdk.stub("threads.send", async () => ({}) as never);
+      for (const [kind, key] of [["ready", "notifyReadyReports"], ["question", "notifyQuestionReports"], ["blocker", "notifyBlockerReports"]] as const) {
+        const get = async (project: string) => JSON.parse(stdout(await harness.runCli(["config", "get", key, "--project", project, "--json"]))).values[key];
+        expect(await get("ONE")).toBe("on");
+        expect((await harness.runCli(["config", "set", key, "off", "--project", "ONE"])).exitCode).toBe(0);
+        expect(await get("ONE")).toBe("off");
+        expect(await get("TWO")).toBe("on");
+        const args = ["report", "ONE-1", "--kind", kind, "--body", "Details", ...(kind === "ready" ? [] : ["--need", "Please decide."]), "--json"];
+        const before = harness.sdk.callsTo("threads.send").length;
+        const off = JSON.parse(stdout(await harness.runCli(args, { threadId: "thr_child" })));
+        expect(off).toMatchObject({ accepted: true, delivery: "suppressed_by_policy", notified: false });
+        expect(harness.sdk.callsTo("threads.send")).toHaveLength(before);
+        expect((await harness.runCli(["config", "set", key, "on", "--project", "ONE"])).exitCode).toBe(0);
+        expect(JSON.parse(stdout(await harness.runCli(args, { threadId: "thr_child" })))).toMatchObject({ notified: true });
+        expect(harness.sdk.callsTo("threads.send")).toHaveLength(before + 1);
+      }
+    } finally { await harness.dispose(); }
+  });
+
+  it("rechecks report policy after a queue read and never retries a lost write response", async () => {
+    const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+    try {
+      await plugin(bb);
+      await harness.runCli(["project", "create", "--name", "Example", "--prefix", "EXA"]);
+      await harness.runCli(["create", "--project", "EXA", "--title", "Report"]);
+      harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => ({ id: threadId, title: threadId, status: "active", parentThreadId: threadId === "thr_child" ? "thr_parent" : null, archivedAt: null, deletedAt: null }) as never);
+      const set = (value: string) => harness.runCli(["config", "set", "notifyReadyReports", value, "--project", "EXA"]);
+      const report = () => harness.runCli(["report", "EXA-1", "--kind", "ready", "--body", "Done"], { threadId: "thr_child" });
+      harness.sdk.stub("threads.queuedMessages.list", async () => { await set("off"); return []; });
+      const skipped = await report();
+      expect(skipped.stdout).toContain("READY accepted; not delivered by policy");
+      expect(harness.sdk.callsTo("threads.send")).toHaveLength(0);
+      await set("on");
+      harness.sdk.stub("threads.queuedMessages.list", async () => []);
+      harness.sdk.stub("threads.send", async () => { throw new Error("lost response"); });
+      const unknown = await report();
+      expect(unknown.exitCode).toBe(1);
+      expect(unknown.stderr).toContain("cannot be confirmed");
+      expect(unknown.stderr).not.toContain("Queue it yourself");
+      expect(harness.sdk.callsTo("threads.send")).toHaveLength(1);
+      harness.sdk.stub("threads.queuedMessages.list", async () => [{ id: "queued_example", originPluginId: "work-board", state: "waiting", editable: true, updatedAt: 1, content: [{ type: "text", text: "Previous", mentions: [] }] }] as never);
+      harness.sdk.stub("threads.queuedMessages.update", async () => { await set("off"); throw new Error("lost append response"); });
+      const appendUnknown = await harness.runCli(["report", "EXA-1", "--kind", "ready", "--body", "Done", "--json"], { threadId: "thr_child" });
+      expect(appendUnknown.exitCode).toBe(1);
+      expect(JSON.parse(appendUnknown.stdout)).toMatchObject({ delivery: "unknown", notified: false });
+      expect(harness.sdk.callsTo("threads.queuedMessages.update")).toHaveLength(1);
+      expect(harness.sdk.callsTo("threads.send")).toHaveLength(1);
+    } finally { await harness.dispose(); }
   });
 
   it("accepts info without delivery or card writes", async () => {
