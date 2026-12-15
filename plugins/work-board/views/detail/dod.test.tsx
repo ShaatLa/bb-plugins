@@ -155,6 +155,7 @@ it("aligns add and edit forms with the item text column", async () => {
   const current = { frozen: false, items: [{ id: "a", text, checked: false }] };
   const slot = renderSlot({ component: () => <TasksRefreshProvider><DefinitionOfDone task={task} editable session={false} /></TasksRefreshProvider> }, {}, { rpc: { dodShow: () => ({ dod: current }) } });
   const checkbox = await slot.findByRole("checkbox", { name: text });
+  expect(checkbox.classList.contains("mt-1")).toBe(false);
   const row = checkbox.parentElement!.parentElement!;
   fireEvent.click(slot.getByRole("button", { name: "Add item" }));
   const form = slot.getByLabelText("New item").parentElement!;
@@ -167,6 +168,9 @@ it("aligns add and edit forms with the item text column", async () => {
   fireEvent.pointerDown(slot.getByRole("button", { name: `Actions for ${text}` }), { button: 0, ctrlKey: false });
   fireEvent.click(await slot.findByRole("menuitem", { name: "Edit" }));
   expect(slot.getByLabelText("Edit item").parentElement!.previousElementSibling!.className).toBe(checkbox.parentElement!.className);
+  expect(checkbox.classList.contains("mt-1")).toBe(true);
+  fireEvent.click(slot.getByRole("button", { name: "Cancel" }));
+  expect(checkbox.classList.contains("mt-1")).toBe(false);
 });
 
 it.each(["Save", "Cancel"])("keeps spacing on the add row after %s", async action => {
@@ -180,10 +184,30 @@ it.each(["Save", "Cancel"])("keeps spacing on the add row after %s", async actio
   expect(row.className).toContain("pt-3");
   fireEvent.click(add);
   expect(slot.getByLabelText("New item").closest("[data-dod-add-row]")).toBe(row);
+  expect(slot.getByRole("button", { name: "Save" }).parentElement!.className).toBe("pt-4");
   if (action === "Save") fireEvent.change(slot.getByLabelText("New item"), { target: { value: "Added item" } });
   fireEvent.click(slot.getByRole("button", { name: action }));
   await waitFor(() => expect(slot.getByRole("button", { name: "Add item" }).closest("[data-dod-add-row]")).toBe(row));
   if (action === "Save") expect(await slot.findByRole("checkbox", { name: "Added item" })).toBeTruthy();
+});
+
+it.each(["Save", "Cancel"])("keeps edit action spacing and restores the normal row after %s", async action => {
+  let items = [{ id: "a", text: "Original item", checked: false }];
+  const slot = renderSlot({ component: () => <TasksRefreshProvider><DefinitionOfDone task={task} editable session={false} /></TasksRefreshProvider> }, {}, { rpc: {
+    dodShow: () => ({ dod: { frozen: false, items } }),
+    dodChange: () => { items = [{ id: "a", text: "Changed item", checked: false }]; return {}; },
+  } });
+  fireEvent.pointerDown(await slot.findByRole("button", { name: "Actions for Original item" }), { button: 0, ctrlKey: false });
+  fireEvent.click(await slot.findByRole("menuitem", { name: "Edit" }));
+  const input = slot.getByLabelText("Edit item");
+  expect(slot.getByRole("button", { name: "Save" }).parentElement!.className).toBe("pt-4");
+  if (action === "Save") fireEvent.change(input, { target: { value: "Changed item" } });
+  fireEvent.click(slot.getByRole("button", { name: action }));
+  const text = action === "Save" ? "Changed item" : "Original item";
+  const checkbox = await slot.findByRole("checkbox", { name: text });
+  await waitFor(() => expect(slot.queryByLabelText("Edit item")).toBeNull());
+  expect(checkbox.classList.contains("mt-1")).toBe(false);
+  expect(slot.getByRole("button", { name: `Actions for ${text}` })).toBeTruthy();
 });
 
 it("shows reorder failure and restores the server order", async () => {
