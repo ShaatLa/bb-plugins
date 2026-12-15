@@ -7,6 +7,7 @@ import type { dodContract } from "../../dod/rpc";
 import { validDodItems } from "./dod-input";
 import type { DodView } from "../../dod/store";
 import { Button } from "@/components/ui/button";
+import { Icon } from "@/components/ui/icon";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 
@@ -219,7 +220,7 @@ export function DefinitionOfDone({ task, editable, session, closed = false }: { 
       </div>
       {mark?.id === item.id && canMark && <div className={`${canEdit ? "ml-14" : "ml-6"} flex flex-wrap items-end gap-2`}><label className="min-w-0 max-w-full basis-full">{mark.checked ? "Evidence" : "Reason"}<input className="box-border w-full max-w-full" style={{ boxSizing: "border-box" }} value={mark.detail} onChange={event => setMark({ ...mark, detail: event.target.value })} /></label><button disabled={pending || !mark.detail.trim()} onClick={() => void saveMark()}>Save</button><button onClick={() => setMark(null)}>Cancel</button></div>}
     </li>)}</ol>
-    {canEdit && items.length < 10 && editing === null && (adding ? <div data-dod-form><input autoFocus className="w-full" aria-label="New item" value={draft} onChange={event => setDraft(event.target.value)} /><div><button disabled={pending || !validDodItems([draft])} onClick={() => void change({ operation: "add", text: draft })}>Save</button><button onClick={() => { returnFocus.current = { kind: "add" }; setAdding(false); setDraft(""); }}>Cancel</button></div></div> : <button ref={addTrigger} onClick={() => { setDraft(""); setAdding(true); }}>Add item</button>)}
+    {canEdit && items.length < 10 && editing === null && (adding ? <div data-dod-form><input autoFocus className="w-full" aria-label="New item" value={draft} onChange={event => setDraft(event.target.value)} /><div><button disabled={pending || !validDodItems([draft])} onClick={() => void change({ operation: "add", text: draft })}>Save</button><button onClick={() => { returnFocus.current = { kind: "add" }; setAdding(false); setDraft(""); }}>Cancel</button></div></div> : <Button asChild size="icon" variant="ghost" className="size-6 shrink-0 text-muted-foreground"><button ref={addTrigger} type="button" aria-label="Add item" title="Add item" onClick={() => { setDraft(""); setAdding(true); }}><Icon name="Plus" className="size-3.5" /></button></Button>)}
     {error && <p role="alert">{error}</p>}
   </section>;
 }

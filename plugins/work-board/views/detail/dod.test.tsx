@@ -119,7 +119,10 @@ it("validates contextual add and edit actions", async () => {
   const current = { frozen: false, items: [{ id: "a", text: "First", checked: false }, { id: "b", text: "Second", checked: false }] };
   const writes = vi.fn(() => ({ dod: current }));
   const slot = renderSlot({ component: () => <TasksRefreshProvider><DefinitionOfDone task={task} editable session={false} /></TasksRefreshProvider> }, {}, { rpc: { dodShow: () => ({ dod: current }), dodChange: writes } });
-  fireEvent.click(await slot.findByRole("button", { name: "Add item" }));
+  const add = await slot.findByRole("button", { name: "Add item" });
+  expect(add.textContent).toBe("");
+  expect(add.getAttribute("title")).toBe("Add item");
+  fireEvent.click(add);
   expect(slot.getByRole("button", { name: "Save" })).toHaveProperty("disabled", true);
   fireEvent.change(slot.getByLabelText("New item"), { target: { value: "Third" } });
   fireEvent.click(slot.getByRole("button", { name: "Save" }));
