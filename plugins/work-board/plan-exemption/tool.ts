@@ -22,7 +22,7 @@ export function registerPlanExemptionAuthorizeTool(bb: BbPluginApi, store: Tasks
   const db = bb.storage.database();
   bb.agents.registerTool({
     name: PLAN_EXEMPTION_AUTHORIZE_TOOL,
-    description: "Prepare a one-use authorization (valid 5 minutes) to record or clear a plan exemption on one Work Board card that has no plan: the card may then enter In Progress and In Review without an approved plan. Allowed for the project's manager, and for the card's active lead when the owner's project setting planExemptionPolicy is lead_or_manager. Pass the returned reference as --authorization to bb work-board plan exemption.",
+    description: "Prepare a one-use authorization (valid 5 minutes) to record or clear a plan exemption on one Work Board card that has no plan: the card may then enter any open status requiring an approved plan without one; closed statuses are excluded. Allowed for the project's manager, and for the card's active lead when the owner's project setting planExemptionPolicy is lead_or_manager. Pass the returned reference as --authorization to bb work-board plan exemption.",
     parameters,
     async execute(input, ctx) {
       const caller = typeof ctx?.threadId === "string" ? ctx.threadId : "";

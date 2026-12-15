@@ -23,7 +23,7 @@ import { copyPrEvidence } from "../review-gate/authors";
 import { evaluateReviewGate, evaluateStatusGate, recordReviewGateDecision, ReviewGateRefused, type GateDecision, type GateResult } from "../review-gate/gate";
 import { assertLinkChangeAllowed } from "../attention/modes";
 import { assertChecksDeleteAllowed } from "../checks/ownership";
-import { exemptionViews, exemptStatuses, planExemptionActive, removeExemption, type PlanExemptionView } from "../plan-exemption/record.js";
+import { exemptionViews, planExemptionActive, removeExemption, type PlanExemptionView } from "../plan-exemption/record.js";
 import { sessionRoleInstructionsSchema, archiveSettingSchema, maxPlanIterationsSchema, ownerLanguageSchema, autoArchiveAfterDaysSchema, doneFromStatusesSchema, planExemptionPolicySchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema } from "../shared/project-settings";
 import { taskDateFiltersSchema } from "../shared/task-dates.js";
 import {
@@ -1723,8 +1723,8 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
   function gateRefusal(task: Task, status: string, source: Project, destination: Project): string | null {
     if (destination.planning !== "required" || task.type === "epic" || inWorkZone(source, task.status) || !inWorkZone(destination, status)) return null;
     const project = destination;
-    // A recorded exemption admits a card of the same project to In progress or In review only; a card moving between projects never brings it along.
-    if (source.id === destination.id && exemptStatuses(destination).includes(status) && planExemptionActive(db, task, destination)) return null;
+    // An active exemption admits same-project entries to open plan-gated statuses.
+    if (source.id === destination.id && !isClosedStatus(destination, status) && inWorkZone(destination, status) && planExemptionActive(db, task, destination)) return null;
     const target = statusLabel(status, project.statuses);
     const plan = db.prepare<[string], { version: number; state: PlanState }>("SELECT version, state FROM task_plans WHERE task_id = ?").get(task.id);
     return plan ? planGateRefusal(task.key, plan, target) : noPlanGateRefusal(task.key, target);

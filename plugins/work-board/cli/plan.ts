@@ -341,7 +341,7 @@ export function planCommands(deps: PlanCliDeps) {
       },
     }),
     "plan exemption": cliCommand({
-      summary: "Fast path: record (--set) or clear (--clear) that a card without a plan may enter In Progress and In Review; with neither, print its record",
+      summary: "Fast path: record (--set) or clear (--clear) that a card without a plan may enter any open status requiring an approved plan (closed statuses excluded); with neither, print its record",
       description: "Needs a one-use authorization prepared with the work_board_authorize_plan_exemption tool by the project's manager (or the card's active lead, when the owner's planExemptionPolicy allows it). The first plan saved on the card clears the exemption. Done keeps its approval or QA evidence rule.",
       positionals: [deps.keyPositional],
       options: {

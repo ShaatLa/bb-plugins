@@ -1190,7 +1190,7 @@ With the owner's project setting **Work waits for my Approve on the Overview** (
 
 ## Plan exemption (fast path)
 
-A card with no plan can use the **fast path** in a project that requires planning: a lead or manager records, with a reason, that the card may enter the project's In Progress and In Review statuses without an approved plan. Without a record every card keeps today's behavior.
+A card with no plan can use the **fast path** in a project that requires planning: a lead or manager records, with a reason, that the card may enter any open project status requiring an approved plan without one; closed statuses are excluded. Without a record every card keeps today's behavior.
 
 An active exemption also removes plan debt and its reminders. Clearing it or disabling the policy opens debt again while the card remains in the work zone without an approved plan.
 

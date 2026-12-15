@@ -719,7 +719,7 @@ function PlanningBlock({ project, updater }: { project: Project; updater: Projec
           options={[["off", "Nobody"], ["manager", "Manager"], ["lead_or_manager", "Lead or manager"]]}
           hint="Who may let a card without a plan start work."
           details={<>
-            <p>A card with an exemption can enter In Progress and In Review without an approved plan; Done still needs an approving review or passing QA. The first plan saved on the card ends its exemption.</p>
+            <p>A card with an exemption can enter any open status requiring an approved plan without one; closed statuses are excluded, and Done still needs an approving review or passing QA. The first plan saved on the card ends its exemption.</p>
             <p>The manager (or the card's active lead) records it with a reason, and it shows on the card and in its history. Nobody keeps every card on the plan requirement. Only you change this setting.</p>
           </>} />
       ) : null}

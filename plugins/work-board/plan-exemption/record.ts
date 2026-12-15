@@ -60,12 +60,6 @@ export function planExemptionActive(db: Database, task: TaskLike, project: Proje
   return readExemption(db, task.id) !== null && !hasPlan(db, task.id);
 }
 
-/** The statuses a recorded exemption may admit a card to: the effective In progress status and the configured review status, never a closed one. */
-export function exemptStatuses(project: ProjectLike): string[] {
-  const roles = resolveRoles(project);
-  return [roles.inProgress, roles.review].filter((id): id is string => typeof id === "string" && !isClosedStatus(project, id));
-}
-
 /** The views of the cards that have a record, in one read. */
 export function exemptionViews(db: Database, tasks: readonly (TaskLike & { id: string; projectId: string })[], projectOf: (projectId: string) => ProjectLike | undefined): Map<string, PlanExemptionView> {
   const views = new Map<string, PlanExemptionView>();

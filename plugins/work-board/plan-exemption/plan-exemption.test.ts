@@ -170,7 +170,7 @@ describe("plan exemption", () => {
     expect(await f.fails("update", key, "--status", "in_review")).toMatch(/only after its plan is approved/);
   });
 
-  it("lets an exempt card enter In Progress and In Review, shows and records it, and keeps every other marked status and Done on their rules", async () => {
+  it("lets an exempt card enter marked open statuses while closed statuses keep their rules", async () => {
     const f = await setup("manager");
     const listed = JSON.parse((f.row("SELECT statuses FROM projects WHERE id=?", f.projectId)[0] as { statuses: string }).statuses) as { id: string }[];
     await f.call("updateProject", { projectId: f.projectId, statuses: [...listed.slice(0, listed.findIndex((entry) => entry.id === "done")), { id: "in_testing", name: "Testing", requiresApprovedPlan: true }, ...listed.slice(listed.findIndex((entry) => entry.id === "done"))] });
@@ -184,24 +184,56 @@ describe("plan exemption", () => {
     // The app's move goes through the same shared check as the CLI and the automated movers.
     await f.call("updateTask", { taskId: f.taskId(key), status: "in_progress", authorName: "You" });
     await f.ok("update", key, "--status", "in_review");
-    // Marked statuses other than the two roles and a closed status are never admitted.
+    // A marked open status is admitted; a closed status retains its gate.
     const other = await f.card("Another fix");
     await f.exempt(other);
-    expect(await f.fails("update", other, "--status", "in_testing")).toMatch(/enters Testing only after its plan is approved/);
-    expect(await f.fails("update", other, "--status", "done")).toMatch(/enters Done only after its plan is approved/);
-    expect(f.status(other)).toBe("todo");
+    const closed = await f.card("Closed target");
+    await f.exempt(closed);
+    expect(await f.fails("update", closed, "--status", "done")).toMatch(/enters Done only after its plan is approved/);
+    await f.ok("update", other, "--status", "in_testing");
+    expect(f.status(other)).toBe("in_testing");
   });
 
-  it("keeps the Done evidence rule for an exempt card", async () => {
+  it("gates marked open destinations for ordinary, approved, exempt and inactive cards", async () => {
     const f = await setup("manager");
-    await f.call("updateProject", { projectId: f.projectId, doneRequiresReview: "on" });
-    const key = await f.card("Quick fix");
+    const listed = JSON.parse(f.row("SELECT statuses FROM projects WHERE id=?", f.projectId)[0].statuses) as { id: string }[];
+    const at = listed.findIndex((entry) => entry.id === "done");
+    const statuses = [...listed.slice(0, at), { id: "in_testing", name: "Testing", requiresApprovedPlan: true }, { id: "custom", name: "Custom", requiresApprovedPlan: true }, ...listed.slice(at)];
+    await f.call("updateProject", { projectId: f.projectId, statuses });
+    const before = f.row("SELECT statuses FROM projects WHERE id=?", f.projectId)[0].statuses;
+    for (const target of ["in_testing", "custom"]) {
+      const ordinary = await f.card(`Ordinary ${target}`);
+      expect(await f.fails("update", ordinary, "--status", target)).toMatch(/only after its plan is approved/);
+      const plans = createPlanStore(f.db, createTasksStore(f.db));
+      const owner = { kind: "person" as const, threadId: null, name: "Owner" };
+      plans.save({ taskId: f.taskId(ordinary), op: "replace", baseVersion: 0, body: PLAN, summary: "Plan", author: owner });
+      plans.setState(f.taskId(ordinary), "approved", owner);
+      await f.ok("update", ordinary, "--status", target);
+      const exempt = await f.card(`Exempt ${target}`);
+      await f.exempt(exempt);
+      await f.call("updateTask", { taskId: f.taskId(exempt), status: target, authorName: "You" });
+      expect(f.status(exempt)).toBe(target);
+      const inactive = await f.card(`Inactive ${target}`);
+      await f.exempt(inactive);
+      await f.setPolicy("off");
+      expect(await f.fails("update", inactive, "--status", target)).toMatch(/only after its plan is approved/);
+      await f.setPolicy("manager");
+    }
+    expect(f.row("SELECT statuses FROM projects WHERE id=?", f.projectId)[0].statuses).toBe(before);
+  });
+
+  it("keeps the agent Done review gate after an exempt entry to Testing", async () => {
+    const f = await setup("manager");
+    const listed = JSON.parse(f.row("SELECT statuses FROM projects WHERE id=?", f.projectId)[0].statuses) as { id: string }[];
+    const at = listed.findIndex((entry) => entry.id === "done");
+    await f.call("updateProject", { projectId: f.projectId, statuses: [...listed.slice(0, at), { id: "in_testing", name: "Testing", requiresApprovedPlan: true }, ...listed.slice(at)], doneRequiresReview: "on", doneFromStatuses: ["in_testing"], dodEnabled: "on" });
+    const key = JSON.parse(await f.ok("create", "--project", "EXA", "--title", "Quick fix", "--status", "todo", "--dod-item", "Finished", "--json")).task.key as string;
+    const item = (await f.call("dodShow", { key })).dod.items[0];
+    await f.call("dodSetChecked", { key, id: item.id, checked: true, detail: "https://example.com/evidence" });
     await f.exempt(key);
-    await f.ok("update", key, "--status", "in_progress");
-    await f.ok("update", key, "--status", "in_review");
-    // The agent's Done move is judged by the review gate, which an exemption does not touch: no approving review, no Done.
-    const tasks = createTasksStore(f.db);
-    expect(tasks.reviewGateRefusal(tasks.getTask(f.taskId(key))!, "done")).toMatch(/review|QA|evidence|approv/i);
+    await f.ok("update", key, "--status", "in_testing");
+    await expect(f.call("updateTask", { taskId: f.taskId(key), status: "done", agentThreadId: "thr_agent" })).rejects.toThrow(/no approving review/);
+    expect(f.status(key)).toBe("in_testing");
   });
 
   it("makes the record inactive with the policy off, reactivates it only while the card has no plan, and refuses a set under a disabled policy", async () => {
