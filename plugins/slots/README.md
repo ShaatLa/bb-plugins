@@ -1329,3 +1329,11 @@ thread and its host.
 
 - Put a long script in a file in the worktree and pass its path, or use `sh -c '<script>'`.
 - Slots-generated runner errors show only short plain command names or paths; long or unusual command words are omitted. Shell or C library diagnostics for a local command, whether the file exists or is missing, are not redacted by Slots and may show the command word.
+
+## Temporary folders of a run
+
+Each command gets a private `TMPDIR` under `~/.bb-slots/tmp` on the machine where it runs. The wrapper keeps its own scratch in the caller's temporary directory. A command may override `TMPDIR`; Slots leaves `GOTMPDIR`, `TMP` and `TEMP` unchanged. Go uses `TMPDIR` when `GOTMPDIR` is unset. Shared Go, npm and Playwright caches are not affected.
+
+The command inherits file descriptor 7 holding the folder lock. A detached child that retains it keeps the folder until it exits; a daemon that closes inherited descriptors can lose sockets in the folder when the run ends. Completed folders are removed when the lock becomes free. A sweep on later runs removes abandoned folders older than 24 hours, but skips active locks, mounted directories and unmarked roots, and never follows links. On another machine inspect `~/.bb-slots/tmp` there. `--no-sweep` disables the age sweep.
+
+If setup fails, the command runs with its original environment and reports `slots-run: per-run temp folder unavailable (setup failed); using the machine temp folder`.

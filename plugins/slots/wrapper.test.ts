@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { mkdtemp, writeFile, chmod, readFile, readdir, rm, mkdir, stat, utimes, symlink, realpath, truncate, readlink } from "node:fs/promises";
+import { mkdtemp, writeFile, chmod, readFile, readdir, rm, mkdir, stat, utimes, lutimes, symlink, realpath, truncate, readlink } from "node:fs/promises";
 import { openSync, closeSync } from "node:fs";
 import { gzipSync, gunzipSync } from "node:zlib";
 import { createHash, randomBytes } from "node:crypto";
@@ -554,8 +554,8 @@ it("creates and removes its run directory inside TMPDIR", async () => {
   const bb = join(dir, "bb"), marker = join(dir, "marker");
   await writeFile(bb, '#!/bin/sh\ncase $2 in acquire) echo "use use-1 lease lease-2 renew 30 local-host host_local" ;; esac\n');
   await chmod(bb, 0o755);
-  const result = await runSh(["./slots-run.sh", "--est", "1m", "--job", "test", "--", "sh", "-c", 'find "$TMPDIR" -maxdepth 1 -type d -name "slots-run.*" > "$MARKER"'], {
-    cwd: import.meta.dirname, encoding: "utf8", env: { ...process.env, TMPDIR: dir, PATH: `${dir}:${process.env.PATH}`, MARKER: marker, SLOTS_RUN_TEST_STEP: "0.01" }, timeout: 5000,
+  const result = await runSh(["./slots-run.sh", "--est", "1m", "--job", "test", "--", "sh", "-c", 'find "$SLOTS_TEST_SCRATCH" -maxdepth 1 -type d -name "slots-run.*" > "$MARKER"'], {
+    cwd: import.meta.dirname, encoding: "utf8", env: { ...process.env, TMPDIR: dir, SLOTS_TEST_SCRATCH: dir, PATH: `${dir}:${process.env.PATH}`, MARKER: marker, SLOTS_RUN_TEST_STEP: "0.01" }, timeout: 5000,
   });
   expect(result.status).toBe(0);
   const runDir = (await readFile(marker, "utf8")).trim();
@@ -3161,8 +3161,8 @@ describe.each<[string, string[]]>([["plain", []], ["Git", ["--git"]]])("a %s arc
 it.each(["gzip", "split"])("removes archive scratch after a failing %s before the local retry", async tool => {
   const w = await world(); const tmp = join(w.dir, "tmp"); await mkdir(tmp);
   await writeFile(join(w.bin, tool), tool === "split" ? '#!/bin/sh\nprintf partial > "$4aa"\nexit 3\n' : "#!/bin/sh\necho partial\nexit 3\n", { mode: 0o755 });
-  const command = 'for f in "$TMPDIR"/slots-run.*/upload.tar "$TMPDIR"/slots-run.*/upload.gz "$TMPDIR"/slots-run.*/upload.part.* "$TMPDIR"/slots-run.*/encoded; do if [ -e "$f" ]; then echo scratch-left; exit 5; fi; done; echo scratch-gone; exit 5';
-  const result = await runSh(w.args(command), { cwd: w.repo, env: w.env({ TMPDIR: tmp }), encoding: "utf8" });
+  const command = 'test -n "$(find "$SLOTS_TEST_SCRATCH" -maxdepth 1 -type d -name "slots-run.*" -print -quit)" || exit 99; for f in "$SLOTS_TEST_SCRATCH"/slots-run.*/upload.tar "$SLOTS_TEST_SCRATCH"/slots-run.*/upload.gz "$SLOTS_TEST_SCRATCH"/slots-run.*/upload.part.* "$SLOTS_TEST_SCRATCH"/slots-run.*/encoded; do if [ -e "$f" ]; then echo scratch-left; exit 5; fi; done; echo scratch-gone; exit 5';
+  const result = await runSh(w.args(command), { cwd: w.repo, env: w.env({ TMPDIR: tmp, SLOTS_TEST_SCRATCH: tmp }), encoding: "utf8" });
   expect(result.status, result.stderr).toBe(5); expect(result.stdout).toBe("scratch-gone\n");
   expect(result.stderr).toContain("retrying locally");
   expect(doneLines(await w.log())[0]).toContain("--setup-step archive --setup-error archive-failed");
@@ -3192,7 +3192,7 @@ describe.each<[string, string[]]>([["plain", []], ["Git", ["--git"]]])("a %s run
   it("removes the partial archive before the local retry starts", async () => {
     const w = await world(); await failingTar(w);
     const tmp = join(w.dir, "tmp"); await mkdir(tmp);
-    const r = await runSh(w.args('if ls "$TMPDIR"/slots-run.*/upload.tar >/dev/null 2>&1; then echo archive-left; else echo archive-gone; fi; exit 5', mode), { cwd: w.repo, encoding: "utf8", env: w.env({ TMPDIR: tmp }) });
+    const r = await runSh(w.args('test -n "$(find "$SLOTS_TEST_SCRATCH" -maxdepth 1 -type d -name "slots-run.*" -print -quit)" || exit 99; if ls "$SLOTS_TEST_SCRATCH"/slots-run.*/upload.tar >/dev/null 2>&1; then echo archive-left; else echo archive-gone; fi; exit 5', mode), { cwd: w.repo, encoding: "utf8", env: w.env({ TMPDIR: tmp, SLOTS_TEST_SCRATCH: tmp }) });
     expect(r.status, r.stderr).toBe(5); expect(r.stdout).toBe("archive-gone\n"); expect(r.stderr).toContain("retrying locally");
   });
   it("stops a targeted run with exit 69", async () => {
@@ -4426,4 +4426,464 @@ it("omits an unsafe executable's safe-looking suffix from audit", async () => {
   const audit = await readFile(log, "utf8");
   expect(audit).not.toContain("markersuffix");
   expect(audit).not.toContain("--command-name");
+});
+
+describe("per-run temporary folders", () => {
+  it("sets a private local TMPDIR and preserves GOTMPDIR", async () => {
+    const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
+    const r = await run('case $2 in acquire) echo "use use-1 lease lease-2 renew 30 local-host host_local" ;; esac',
+      'test -d "$TMPDIR" || exit 9; echo "$TMPDIR"; echo "$GOTMPDIR"; echo data > "$TMPDIR/file"', "", [], { HOME: home, GOTMPDIR: "/custom-go" });
+    expect(r.result.status, r.result.stderr).toBe(0);
+    const [folder, go] = r.result.stdout.trim().split("\n");
+    expect(folder).toMatch(/\/\.bb-slots\/tmp\/local-[2-9a-kmnp-z]{24}$/);
+    expect(go).toBe("/custom-go");
+    expect(await readFile(join(home, ".bb-slots/tmp/.slots-tmp"), "utf8")).toBe("slots-tmp 1\n");
+    expect(await stat(folder!).then(() => true, () => false)).toBe(false);
+    expect(await stat(`${folder}.flock`).then(() => true, () => false)).toBe(false);
+  });
+  it("keeps the path short for a 30-byte home", async () => {
+    const base = await mkdtemp("/tmp/slots-"); dirs.push(base);
+    const home = join(base, "h".repeat(29 - base.length)); await mkdir(home);
+    expect(Buffer.byteLength(home)).toBe(30);
+    const r = await run('case $2 in acquire) echo "use use-1 lease lease-2 renew 30 local-host host_local" ;; esac', 'echo "$TMPDIR"', "", [], { HOME: home });
+    expect(r.result.status, r.result.stderr).toBe(0); expect(Buffer.byteLength(r.result.stdout.trim())).toBeLessThan(80);
+  });
+  it.each([false, true])("command holds the lock on the local path (registered=%s)", async registered => {
+    const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
+    const bb = `case "$2" in acquire) echo "use use-1 lease lease-2 renew 30 local-host host_local" ;; run) ${registered ? 'echo "reg-aaaaaaaaaaaaaaaaaaaaaaaa"' : ':'} ;; esac`;
+    const command = `perl -MFcntl=:flock -e 'open my $f, ">>", "$ENV{TMPDIR}.flock" or die; exit(flock($f, LOCK_EX|LOCK_NB) ? 4 : 0)'`;
+    const r = await run(bb, command, "", [], { HOME: home });
+    expect(r.result.status, r.result.stderr).toBe(0);
+  });
+  it("creates and removes a folder on the remote runner", async () => {
+    const w = await world();
+    const r = await w.sh(`test -d "$TMPDIR" || exit 9; perl -MFcntl=:flock -e 'open my $f, ">>", "$ENV{TMPDIR}.flock" or die; exit(flock($f, LOCK_EX|LOCK_NB) ? 4 : 0)' || exit $?; echo "TEMP=$TMPDIR"; echo data > "$TMPDIR/file"`);
+    expect(r.status, r.stderr).toBe(0);
+    const folder = r.stdout.match(/TEMP=(.*)/)?.[1];
+    expect(folder).toMatch(/\/\.bb-slots\/tmp\/term_[2-9a-kmnp-z]{10}$/);
+    expect(await stat(folder!).then(() => true, () => false)).toBe(false);
+  });
+  it("refuses pre-existing lock links and directories", async () => {
+    const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
+    const root = join(home, ".bb-slots/tmp"), name = "term_aaaaaaaaaa", lock = join(root, `${name}.flock`), target = join(home, "target");
+    const pl = await SUPERVISOR(), call = (mode: string) => spawnSync("perl", ["-e", pl, mode, root, name], { env: { ...process.env, HOME: home } });
+    expect(call("tmpinit").status).toBe(0); await writeFile(target, "safe"); await symlink(target, lock);
+    expect(call("tmpcreate").status).toBe(1); expect(await readFile(target, "utf8")).toBe("safe");
+    await rm(lock); await mkdir(lock); expect(call("tmpcreate").status).toBe(1);
+    expect(await exists(lock)).toBe(true);
+  });
+  it("keeps the folder while a detached child retains the descriptor", async () => {
+    const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
+    const r = await run('case $2 in acquire) echo "use use-1 lease lease-2 renew 30 local-host host_local" ;; esac', '(exec >/dev/null 2>&1; sleep 2) & echo "$TMPDIR"', "", [], { HOME: home });
+    expect(r.result.status, r.result.stderr).toBe(0);
+    const folder = r.result.stdout.trim(), root = join(home, ".bb-slots/tmp"), pl = await SUPERVISOR();
+    expect(await exists(folder)).toBe(true);
+    await agedBy(folder, 2); await agedBy(`${folder}.flock`, 2);
+    const sweep = () => spawnSync("perl", ["-e", pl, "tmpsweep", root, ""], { env: { ...process.env, HOME: home } });
+    expect(sweep().status).toBe(0); expect(await exists(folder)).toBe(true);
+    await sleep(2200); expect(sweep().status).toBe(0); expect(await exists(folder)).toBe(false);
+  });
+  it("removes the folder when a detached child closes the descriptor", async () => {
+    const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
+    const r = await run('case $2 in acquire) echo "use use-1 lease lease-2 renew 30 local-host host_local" ;; esac', '(exec 7>&- >/dev/null 2>&1; sleep 2) & echo "$TMPDIR"', "", [], { HOME: home });
+    expect(r.result.status, r.result.stderr).toBe(0); expect(await exists(r.result.stdout.trim())).toBe(false);
+  });
+  it("does not remove a lock created just before a sweep", async () => {
+    const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
+    const root = join(home, ".bb-slots/tmp"), name = "local-aaaaaaaaaaaaaaaaaaaaaaaa", pl = await SUPERVISOR();
+    const call = (mode: string, value: string) => spawnSync("perl", ["-e", pl, mode, root, value], { env: { ...process.env, HOME: home } });
+    expect(call("tmpcreate", name).status).toBe(0); expect(call("tmpsweep", "").status).toBe(0);
+    expect(await exists(join(root, `${name}.flock`))).toBe(true); await mkdir(join(root, name));
+    expect(await exists(join(root, name))).toBe(true);
+  });
+  it("keeps a remote command locked after the runner is killed", async () => {
+    const w = await world(), ready = join(w.home, "ready");
+    const child = w.start('echo x > "$TMPDIR/file"; echo "$TMPDIR $$ $PPID" > "$HOME/ready"; exec sleep 30');
+    await waitFor(ready);
+    const [folder, , parent] = (await readFile(ready, "utf8")).trim().split(" ");
+    await agedBy(join(folder!, "file"), 2); await agedBy(folder!, 2); await agedBy(`${folder}.flock`, 2);
+    process.kill(Number(parent), "SIGKILL");
+    const pl = await SUPERVISOR(), root = join(w.home, ".bb-slots/tmp");
+    const sweep = () => spawnSync("perl", ["-e", pl, "tmpsweep", root, ""], { env: { ...process.env, HOME: w.home } });
+    expect(sweep().status).toBe(0); expect(await readFile(join(folder!, "file"), "utf8")).toBe("x\n");
+    await reap([child]);
+    expect(sweep().status).toBe(0); expect(await stat(folder!).then(() => true, () => false)).toBe(false);
+  });
+  it("fails open when the managed parent is a symlink", async () => {
+    const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
+    const target = join(home, "target"), callerTmp = join(home, "caller");
+    await mkdir(target); await mkdir(callerTmp); await symlink(target, join(home, ".bb-slots"));
+    const r = await run('case $2 in acquire) echo "use use-1 lease lease-2 renew 30 local-host host_local" ;; esac', 'echo "$TMPDIR"; exit 5', "", [], { HOME: home, TMPDIR: callerTmp });
+    expect(r.result.status).toBe(5); expect(r.result.stdout.trim()).toBe(callerTmp);
+    expect(r.result.stderr).toContain("per-run temp folder unavailable");
+    expect(await readdir(target)).toEqual([]);
+  });
+  it("lets the command override TMPDIR", async () => {
+    const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
+    const r = await run('case $2 in acquire) echo "use use-1 lease lease-2 renew 30 local-host host_local" ;; esac', 'TMPDIR=/example; export TMPDIR; echo "$TMPDIR"; echo "${GOTMPDIR-unset}"', "", [], { HOME: home, GOTMPDIR: undefined });
+    expect(r.result.status, r.result.stderr).toBe(0); expect(r.result.stdout).toBe("/example\nunset\n");
+  });
+  it("keeps a directory on a different device for both cleanup paths", async () => {
+    const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
+    const root = join(home, ".bb-slots/tmp"), name = "local-aaaaaaaaaaaaaaaaaaaaaaaa", folder = join(root, name);
+    await mkdir(join(folder, "foreign"), { recursive: true }); await writeFile(join(root, ".slots-tmp"), "slots-tmp 1\n");
+    await writeFile(`${folder}.flock`, ""); await agedBy(join(folder, "foreign"), 2); await agedBy(folder, 2); await agedBy(`${folder}.flock`, 2);
+    const pl = await SUPERVISOR(), env = { ...process.env, HOME: home, SLOTS_RUN_TEST_FOREIGN_DEV: "foreign" };
+    for (const mode of ["tmprm", "tmpsweep"]) expect(spawnSync("perl", ["-e", pl, mode, root, mode === "tmprm" ? name : ""], { env }).status).toBe(0);
+    expect(await stat(folder).then(() => true, () => false)).toBe(true);
+    expect(await stat(`${folder}.flock`).then(() => true, () => false)).toBe(true);
+  });
+  it("keeps a live command locked after the wrapper is killed", async () => {
+    const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
+    const bin = join(home, "bin"), ready = join(home, "ready"); await mkdir(bin);
+    await writeFile(join(bin, "bb"), '#!/bin/sh\ncase $2 in acquire) echo "use use-1 lease lease-2 renew 30 local-host host_local" ;; esac\n', { mode: 0o755 });
+    const child = launch([join(import.meta.dirname, "slots-run.sh"), "--est", "1m", "--job", "test", "--", "sh", "-c", 'echo x > "$TMPDIR/file"; echo "$TMPDIR" > "$READY"; exec sleep 30'],
+      { env: { ...process.env, HOME: home, READY: ready, PATH: `${bin}:${process.env.PATH}`, SLOTS_RUN_TEST_STEP: "0.01" }, stdio: "ignore" });
+    for (let n = 0; n < 300 && !(await stat(ready).then(() => true, () => false)); n++) await sleep(10);
+    const folder = (await readFile(ready, "utf8")).trim(), root = join(home, ".bb-slots/tmp"), name = folder.split("/").at(-1)!;
+    await agedBy(join(folder, "file"), 2); await agedBy(folder, 2); await agedBy(`${folder}.flock`, 2);
+    child.kill("SIGKILL"); await new Promise(resolve => child.once("exit", resolve));
+    const sweep = () => spawnSync("perl", ["-e", "" + pl, "tmpsweep", root, ""], { env: { ...process.env, HOME: home } });
+    const pl = await SUPERVISOR(); sweep();
+    expect(await readFile(join(folder, "file"), "utf8")).toBe("x\n");
+    await reap([child]);
+    sweep();
+    expect(await stat(folder).then(() => true, () => false)).toBe(false);
+    expect(name).toMatch(/^local-/);
+  });
+  it("does not wait for another sweeper", async () => {
+    const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
+    const root = join(home, ".bb-slots/tmp"), folder = join(root, "local-aaaaaaaaaaaaaaaaaaaaaaaa"), ready = join(home, "ready");
+    await mkdir(folder, { recursive: true }); await writeFile(join(root, ".slots-tmp"), "slots-tmp 1\n"); await agedBy(folder, 2);
+    const holder = launch(["-c", `perl -MFcntl=:flock -e 'open my $f, ">>", $ARGV[0] or die; flock($f, LOCK_EX) or die; open my $o, ">", $ARGV[1] or die; close $o; sleep 30' "$1" "$2"`, "sh", join(root, ".sweep.flock"), ready], { stdio: "ignore" });
+    for (let n = 0; n < 300 && !(await stat(ready).then(() => true, () => false)); n++) await sleep(10);
+    expect(await stat(ready).then(() => true, () => false)).toBe(true);
+    const pl = await SUPERVISOR(), sweep = () => spawnSync("perl", ["-e", pl, "tmpsweep", root, ""], { env: { ...process.env, HOME: home }, timeout: 2000 });
+    expect(sweep().status).toBe(0); expect(await stat(folder).then(() => true, () => false)).toBe(true);
+    await reap([holder]); expect(sweep().status).toBe(0);
+    expect(await stat(folder).then(() => true, () => false)).toBe(false);
+  });
+  it("sweeps old readonly trees and orphan locks without following links", async () => {
+    const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
+    const root = join(home, ".bb-slots/tmp"), folder = join(root, "local-aaaaaaaaaaaaaaaaaaaaaaaa"), sub = join(folder, "readonly");
+    const outside = join(home, "outside"), link = join(sub, "link"), lock = join(root, "local-bbbbbbbbbbbbbbbbbbbbbbbb.flock");
+    await mkdir(sub, { recursive: true }); await mkdir(outside); await writeFile(join(outside, "keep"), "safe");
+    await symlink(outside, link); await writeFile(join(root, ".slots-tmp"), "slots-tmp 1\n"); await writeFile(lock, "");
+    const old = Date.now() / 1000 - 2 * DAY; await lutimes(link, old, old); await chmod(sub, 0o500);
+    for (const p of [sub, folder, lock]) await utimes(p, old, old);
+    try {
+      const result = spawnSync("perl", ["-e", await SUPERVISOR(), "tmpsweep", root, ""], { env: { ...process.env, HOME: home } });
+      expect(result.status).toBe(0); expect(await exists(folder)).toBe(false); expect(await exists(lock)).toBe(false);
+      expect(await readFile(join(outside, "keep"), "utf8")).toBe("safe");
+    } finally { await chmod(sub, 0o700).catch(() => {}); }
+  });
+  it("never cleans an unmarked root or an entry that is a link", async () => {
+    const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
+    const root = join(home, ".bb-slots/tmp"), outside = join(home, "outside"), name = "local-aaaaaaaaaaaaaaaaaaaaaaaa";
+    await mkdir(root, { recursive: true }); await mkdir(outside); await writeFile(join(outside, "keep"), "safe");
+    await symlink(outside, join(root, name));
+    const pl = await SUPERVISOR(), sweep = () => spawnSync("perl", ["-e", pl, "tmpsweep", root, ""], { env: { ...process.env, HOME: home } });
+    expect(sweep().status).toBe(0); expect(await exists(join(root, name))).toBe(true);
+    await writeFile(join(root, ".slots-tmp"), "slots-tmp 1\n");
+    expect(sweep().status).toBe(0); expect(await exists(join(root, name))).toBe(true);
+    expect(await readFile(join(outside, "keep"), "utf8")).toBe("safe");
+  });
+  it("leaves folders whose newest entry is less than a day old", async () => {
+    const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
+    const root = join(home, ".bb-slots/tmp"), folder = join(root, "local-aaaaaaaaaaaaaaaaaaaaaaaa");
+    await mkdir(folder, { recursive: true }); await writeFile(join(root, ".slots-tmp"), "slots-tmp 1\n");
+    await writeFile(`${folder}.flock`, ""); await writeFile(join(folder, "entry"), "young");
+    const almost = Date.now() / 1000 - 86340; for (const p of [folder, `${folder}.flock`, join(folder, "entry")]) await utimes(p, almost, almost);
+    const result = spawnSync("perl", ["-e", await SUPERVISOR(), "tmpsweep", root, ""], { env: { ...process.env, HOME: home } });
+    expect(result.status).toBe(0); expect(await exists(folder)).toBe(true);
+  });
+  it("stops the age walk at a young subtree", async () => {
+    const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
+    const root = join(home, ".bb-slots/tmp"), folder = join(root, "local-aaaaaaaaaaaaaaaaaaaaaaaa"), young = join(folder, "young"), log = join(home, "walk");
+    await mkdir(young, { recursive: true }); await writeFile(join(root, ".slots-tmp"), "slots-tmp 1\n");
+    for (let n = 0; n < 5000; n++) await writeFile(join(young, `item-${n}`), "");
+    await agedBy(folder, 2);
+    const result = spawnSync("perl", ["-e", await SUPERVISOR(), "tmpsweep", root, ""], { env: { ...process.env, HOME: home, SLOTS_RUN_TEST_TMP_WALK_LOG: log } });
+    expect(result.status).toBe(0); expect((await readFile(log, "utf8")).trim().split("\n").length).toBeLessThanOrEqual(3);
+    expect(await exists(folder)).toBe(true);
+  });
+  it("sweeps only old folders", async () => {
+    const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
+    const root = join(home, ".bb-slots/tmp"); await mkdir(root, { recursive: true });
+    await writeFile(join(root, ".slots-tmp"), "slots-tmp 1\n");
+    const old = "local-aaaaaaaaaaaaaaaaaaaaaaaa", young = "local-bbbbbbbbbbbbbbbbbbbbbbbb";
+    await mkdir(join(root, old)); await mkdir(join(root, young));
+    await writeFile(join(root, `${old}.flock`), "");
+    await agedBy(join(root, old), 2); await agedBy(join(root, `${old}.flock`), 2);
+    const result = spawnSync("perl", ["-e", await SUPERVISOR(), "tmpsweep", root, ""], { env: { ...process.env, HOME: home }, encoding: "utf8" });
+    expect(result.status, result.stderr).toBe(0);
+    expect(await stat(join(root, old)).then(() => true, () => false)).toBe(false);
+    expect(await stat(join(root, young)).then(() => true, () => false)).toBe(true);
+  });
+});
+
+describe("temp cleanup review regressions", () => {
+  it.each(["tmprm", "tmpsweep"])("removes mode-000 subdirectories in %s", async mode => {
+    const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
+    const root = join(home, ".bb-slots/tmp"), name = "local-aaaaaaaaaaaaaaaaaaaaaaaa", folder = join(root, name), locked = join(folder, "locked");
+    await mkdir(locked, { recursive: true }); await writeFile(join(root, ".slots-tmp"), "slots-tmp 1\n");
+    await writeFile(`${folder}.flock`, ""); await writeFile(join(locked, "file"), "x");
+    for (const p of [join(locked, "file"), locked, folder, `${folder}.flock`]) await agedBy(p, 2);
+    await chmod(locked, 0);
+    try {
+      const r = spawnSync("perl", ["-e", await SUPERVISOR(), mode, root, mode === "tmprm" ? name : ""], { env: { ...process.env, HOME: home }, encoding: "utf8" });
+      expect(r.status, r.stderr).toBe(0); expect(await exists(folder)).toBe(false);
+    } finally { await chmod(locked, 0o700).catch(() => {}); }
+  });
+  it.each(["TERM", "INT", "HUP"])("does not start a remote command after %s during the temp sweep", async signal => {
+    const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
+    const script = await readFile(join(import.meta.dirname, "slots-run.sh"), "utf8");
+    const start = script.indexOf("cmdpid= cancel_sig=\nfwd()"), end = script.indexOf('wait "$cmdpid"; rc=$?', start);
+    expect(start).toBeGreaterThan(0); expect(end).toBeGreaterThan(start);
+    const fake = join(home, "perl"), marker = join(home, "started"), unreturned = join(home, "unreturned");
+    await writeFile(unreturned, "attempt=term_aaaaaaaaaa\n");
+    await mkdir(join(home, ".bb-slots/tmp"), { recursive: true });
+    await writeFile(fake, '#!/bin/sh\ncase "$3" in tmpcreate) : > "$4/$5.flock" ;; tmpsweep) kill -"$SIGNAL" "$PPID" ;; tmprm) rm -rf "$4/$5"; rm -f "$4/$5.flock" ;; exec) shift 3; exec "$@" ;; esac\n', { mode: 0o755 });
+    const shell = `expired() { return 1; }; mark="$UNRETURNED"; perl="$FAKE"; pl=x; attempt=term_aaaaaaaaaa; nosweep=; reg=; set -- sh -c 'echo started > "$MARKER"';\n${script.slice(start, end)}\nwait "$cmdpid" 2>/dev/null || :\n`;
+    const r = spawnSync("sh", ["-c", shell], { env: { ...process.env, HOME: home, FAKE: fake, MARKER: marker, UNRETURNED: unreturned, SIGNAL: signal }, encoding: "utf8", timeout: 5000 });
+    expect(r.error).toBeUndefined(); expect(await exists(marker)).toBe(false); expect(await exists(unreturned)).toBe(false);
+    expect(await exists(join(home, ".bb-slots/tmp/term_aaaaaaaaaa"))).toBe(false);
+  });
+});
+
+describe("temp setup review regressions", () => {
+  it.each([false, true])("runs unchanged if the local final lock open fails (registered=%s)", async registered => {
+    const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
+    const hook = join(home, "hook"), callerTmp = join(home, "caller"); await mkdir(callerTmp);
+    await writeFile(hook, '#!/bin/sh\nrm -f "$1"; mkdir "$1"\n', { mode: 0o755 });
+    const bb = `case "$2" in acquire) echo "use use-1 lease lease-2 renew 30 local-host host_local" ;; run) ${registered ? 'echo "reg-aaaaaaaaaaaaaaaaaaaaaaaa"' : ':'} ;; esac`;
+    const r = await run(bb, 'echo "$TMPDIR"; exit 5', "", [], { HOME: home, TMPDIR: callerTmp, SLOTS_RUN_TEST_TMP_BEFORE_OPEN: hook });
+    expect(r.result.status, r.result.stderr).toBe(5); expect(r.result.stdout.trim()).toBe(callerTmp);
+    expect(r.result.stderr.match(/per-run temp folder unavailable/g)).toHaveLength(1);
+  });
+  it("runs unchanged if the remote final lock open fails", async () => {
+    const w = await world(), hook = join(w.dir, "hook"), callerTmp = join(w.dir, "caller"), planted = join(w.dir, "planted"); await mkdir(callerTmp);
+    await writeFile(hook, '#!/bin/sh\nrm -f "$1"; mkdir "$1"; echo safe > "$1/keep"; echo "$1" > "$PLANTED"\n', { mode: 0o755 });
+    const r = await w.sh('echo "HOME=$HOME"; echo "TEMP=$TMPDIR"; exit 5', { TMPDIR: callerTmp, SLOTS_RUN_TEST_TMP_BEFORE_OPEN: hook, PLANTED: planted });
+    expect(r.status, r.stderr + r.stdout).toBe(5); expect(r.stdout).toContain(`HOME=${w.home}`); expect(r.stdout).toContain(`TEMP=${callerTmp}`);
+    expect((r.stderr + r.stdout).match(/per-run temp folder unavailable/g)).toHaveLength(1);
+    const lock = (await readFile(planted, "utf8")).trim();
+    expect(lock.startsWith(join(w.home, ".bb-slots/tmp/term_"))).toBe(true);
+    expect((await stat(lock)).isDirectory()).toBe(true); expect(await readFile(join(lock, "keep"), "utf8")).toBe("safe\n");
+  });
+  it.each(["SLOTS_RUN_TEST_TMP_INIT_FAIL", "SLOTS_RUN_TEST_TMP_INIT_CRASH"])("recovers initialization after %s", async failure => {
+    const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
+    const root = join(home, ".bb-slots/tmp"), pl = await SUPERVISOR();
+    const call = (extra: NodeJS.ProcessEnv) => spawnSync("perl", ["-e", pl, "tmpinit", root], { env: { ...process.env, HOME: home, ...extra } });
+    const first = call({ [failure]: "1" }); expect(first.status === 1 || first.signal === "SIGKILL").toBe(true);
+    expect(await exists(root)).toBe(false); expect(call({}).status).toBe(0);
+    expect(await readFile(join(root, ".slots-tmp"), "utf8")).toBe("slots-tmp 1\n");
+  });
+  it("publishes one complete root under concurrent first initialization", async () => {
+    const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
+    const root = join(home, ".bb-slots/tmp"), pl = await SUPERVISOR();
+    const calls = Array.from({ length: 8 }, () => new Promise<number | null>((resolve, reject) => {
+      const p = spawn("perl", ["-e", pl, "tmpinit", root], { env: { ...process.env, HOME: home }, stdio: "ignore" });
+      p.once("error", reject); p.once("exit", resolve);
+    }));
+    expect(await Promise.all(calls)).toEqual(Array(8).fill(0));
+    expect(await readFile(join(root, ".slots-tmp"), "utf8")).toBe("slots-tmp 1\n");
+  });
+  it("never adopts a pre-existing unmarked root", async () => {
+    const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
+    const root = join(home, ".bb-slots/tmp"); await mkdir(root, { recursive: true });
+    const r = spawnSync("perl", ["-e", await SUPERVISOR(), "tmpinit", root], { env: { ...process.env, HOME: home } });
+    expect(r.status).toBe(1); expect(await readdir(root)).toEqual([]);
+  });
+});
+
+describe("additional temp review checks", () => {
+  it("fails open on the remote runner when the temp root is a symlink", async () => {
+    const w = await world(), target = join(w.dir, "target"), callerTmp = join(w.dir, "caller");
+    await mkdir(target); await mkdir(callerTmp); await writeFile(join(target, "keep"), "safe");
+    await mkdir(join(w.home, ".bb-slots")); await symlink(target, join(w.home, ".bb-slots/tmp"));
+    const r = await w.sh('echo "TEMP=$TMPDIR"; exit 5', { TMPDIR: callerTmp });
+    expect(r.status, r.stderr + r.stdout).toBe(5); expect(r.stdout).toContain(`TEMP=${callerTmp}`);
+    expect((r.stderr + r.stdout).match(/per-run temp folder unavailable/g)).toHaveLength(1);
+    expect(await readdir(target)).toEqual(["keep"]); expect(await readFile(join(target, "keep"), "utf8")).toBe("safe");
+  });
+  it.each([[false, "create"], [true, "create"], [false, "open"], [true, "open"], [false, "mkdir"], [true, "mkdir"]] as const)("sweeps on local %s/%s failure", async (registered, failure) => {
+    const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
+    const root = join(home, ".bb-slots/tmp"), old = join(root, "local-aaaaaaaaaaaaaaaaaaaaaaaa"), hook = join(home, "hook");
+    await mkdir(old, { recursive: true }); await writeFile(join(root, ".slots-tmp"), "slots-tmp 1\n"); await agedBy(old, 2);
+    const action = failure === "create" ? 'mkdir "$1"' : failure === "open" ? 'rm -f "$1"; mkdir "$1"' : 'mkdir "${1%.flock}"';
+    await writeFile(hook, `#!/bin/sh\n${action}\n`, { mode: 0o755 });
+    const bb = `case "$2" in acquire) echo "use use-1 lease lease-2 renew 30 local-host host_local" ;; run) ${registered ? 'echo "reg-aaaaaaaaaaaaaaaaaaaaaaaa"' : ':'} ;; esac`;
+    const env = failure === "create" ? { SLOTS_RUN_TEST_TMP_BEFORE_CREATE: hook } : { SLOTS_RUN_TEST_TMP_BEFORE_OPEN: hook };
+    const result = await run(bb, 'exit 5', "", [], { HOME: home, ...env });
+    expect(result.result.status, result.result.stderr).toBe(5); expect(await exists(old)).toBe(false);
+    expect(result.result.stderr.match(/per-run temp folder unavailable/g)).toHaveLength(1);
+  });
+  it.each([false, true])("respects --no-sweep on local final-open failure (registered=%s)", async registered => {
+    const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
+    const root = join(home, ".bb-slots/tmp"), old = join(root, "local-aaaaaaaaaaaaaaaaaaaaaaaa"), hook = join(home, "hook");
+    await mkdir(old, { recursive: true }); await writeFile(join(root, ".slots-tmp"), "slots-tmp 1\n"); await agedBy(old, 2);
+    await writeFile(hook, '#!/bin/sh\nrm -f "$1"; mkdir "$1"\n', { mode: 0o755 });
+    const bb = `case "$2" in acquire) echo "use use-1 lease lease-2 renew 30 local-host host_local" ;; run) ${registered ? 'echo "reg-aaaaaaaaaaaaaaaaaaaaaaaa"' : ':'} ;; esac`;
+    const result = await run(bb, 'exit 5', "", ["--no-sweep"], { HOME: home, SLOTS_RUN_TEST_TMP_BEFORE_OPEN: hook });
+    expect(result.result.status, result.result.stderr).toBe(5); expect(await exists(old)).toBe(true);
+    expect(result.result.stderr.match(/per-run temp folder unavailable/g)).toHaveLength(1);
+  });
+  it("keeps the grouped command lock after both launcher and supervisor release their descriptors", async () => {
+    const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
+    const bin = join(home, "bin"), ready = join(home, "ready"), closed = join(home, "closed"); await mkdir(bin);
+    await writeFile(join(bin, "bb"), '#!/bin/sh\ncase $2 in acquire) echo "use use-1 lease lease-2 renew 30 local-host host_local" ;; run) echo "reg-aaaaaaaaaaaaaaaaaaaaaaaa" ;; esac\n', { mode: 0o755 });
+    const command = 'echo "$PPID $PPID" >> "$SLOTS_TEST_REG"; echo "$TMPDIR $PPID" > "$READY"; exec sleep 30';
+    const wrapper = launch([join(import.meta.dirname, "slots-run.sh"), "--est", "1m", "--job", "test", "--", "sh", "-c", command],
+      { env: { ...process.env, HOME: home, READY: ready, SLOTS_RUN_TEST_TMP_LAUNCHER_CLOSED: closed, PATH: `${bin}:${process.env.PATH}`, SLOTS_RUN_TEST_STEP: "0.01" }, stdio: "ignore" });
+    await waitFor(ready); await waitFor(closed);
+    const [folder, supervisor] = (await readFile(ready, "utf8")).trim().split(" ");
+    process.kill(Number(supervisor), "SIGKILL");
+    const probe = spawnSync("perl", ["-MFcntl=:flock", "-e", 'open my $f, ">>", $ARGV[0] or die; exit(flock($f, LOCK_EX|LOCK_NB) ? 0 : 1)', `${folder}.flock`]);
+    expect(probe.status).toBe(1);
+    await reap([wrapper]);
+    const removed = spawnSync("perl", ["-e", await SUPERVISOR(), "tmprm", join(home, ".bb-slots/tmp"), folder!.split("/").at(-1)!], { env: { ...process.env, HOME: home } });
+    expect(removed.status).toBe(0); expect(await exists(folder!)).toBe(false);
+  });
+  it("sweeps the aged grouped folder after the supervisor ends the group", async () => {
+    const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
+    const bin = join(home, "bin"), ready = join(home, "ready"), closed = join(home, "closed"); await mkdir(bin);
+    await writeFile(join(bin, "bb"), '#!/bin/sh\ncase $2 in acquire) echo "use use-1 lease lease-2 renew 30 local-host host_local" ;; run) echo "reg-aaaaaaaaaaaaaaaaaaaaaaaa" ;; esac\n', { mode: 0o755 });
+    const command = 'echo "$PPID $PPID" >> "$SLOTS_TEST_REG"; echo data > "$TMPDIR/file"; echo "$TMPDIR $PPID" > "$READY"; exec sleep 30';
+    const wrapper = launch([join(import.meta.dirname, "slots-run.sh"), "--est", "1m", "--job", "test", "--", "sh", "-c", command],
+      { env: { ...process.env, HOME: home, READY: ready, SLOTS_RUN_TEST_TMP_LAUNCHER_CLOSED: closed, PATH: `${bin}:${process.env.PATH}`, SLOTS_RUN_TEST_STEP: "0.01" }, stdio: "ignore" });
+    await waitFor(ready); await waitFor(closed);
+    const [folder, supervisor] = (await readFile(ready, "utf8")).trim().split(" ");
+    for (const p of [join(folder!, "file"), folder!, `${folder}.flock`]) await agedBy(p, 2);
+    wrapper.kill("SIGKILL"); await exited(wrapper);
+    expect(await vanished(-Number(supervisor))).toBe(true);
+    const swept = spawnSync("perl", ["-e", await SUPERVISOR(), "tmpsweep", join(home, ".bb-slots/tmp"), ""], { env: { ...process.env, HOME: home } });
+    expect(swept.status).toBe(0); expect(await exists(folder!)).toBe(false);
+  });
+});
+
+describe("second review repros", () => {
+  const descriptorShells = dashPath ? ["sh", dashPath] : ["sh"];
+  it.each(["TERM", "INT", "HUP", "cleanup", "none"])("handles expired deadline with cancellation=%s", async signal => {
+    const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
+    const script = await readFile(join(import.meta.dirname, "slots-run.sh"), "utf8");
+    const start = script.indexOf("cmdpid= cancel_sig=\nfwd()"), end = script.indexOf('wait "$cmdpid"; rc=$?', start);
+    expect(start).toBeGreaterThan(0); expect(end).toBeGreaterThan(start);
+    const fake = join(home, "perl"), marker = join(home, "started"), unreturned = join(home, "unreturned");
+    await writeFile(unreturned, "attempt=term_aaaaaaaaaa\n"); await mkdir(join(home, ".bb-slots/tmp"), { recursive: true });
+    await writeFile(fake, '#!/bin/sh\ncase "$3" in tmpcreate) : > "$4/$5.flock" ;; tmprm) if [ "$SIGNAL" = cleanup ]; then kill -TERM "$PPID"; fi; rm -rf "$4/$5"; rm -f "$4/$5.flock" ;; exec) shift 3; exec "$@" ;; esac\n', { mode: 0o755 });
+    const shell = `expired() { if [ "$SIGNAL" != none ] && [ "$SIGNAL" != cleanup ]; then kill -"$SIGNAL" $$; fi; return 0; }; fail() { echo "slots-run setup-failed nonce"; exit 69; }; mark="$UNRETURNED"; perl="$FAKE"; pl=x; attempt=term_aaaaaaaaaa; nosweep=1; reg=; set -- sh -c 'echo started > "$MARKER"';\n${script.slice(start, end)}\nwait "$cmdpid" 2>/dev/null || :\n`;
+    const r = spawnSync("sh", ["-c", shell], { env: { ...process.env, HOME: home, FAKE: fake, MARKER: marker, UNRETURNED: unreturned, SIGNAL: signal }, encoding: "utf8", timeout: 5000 });
+    expect(r.status, r.stderr + r.stdout).toBe(signal !== "none" ? 130 : 69);
+    if (signal !== "none") expect(r.stdout).not.toContain("setup-failed"); else expect(r.stdout).toContain("setup-failed");
+    expect(await exists(marker)).toBe(false); expect(await exists(unreturned)).toBe(false);
+  });
+  it("does not reach launch when cancellation arrives after the deadline check", async () => {
+    const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
+    const script = await readFile(join(import.meta.dirname, "slots-run.sh"), "utf8");
+    const start = script.indexOf("cmdpid= cancel_sig=\nfwd()"), end = script.indexOf('wait "$cmdpid"; rc=$?', start);
+    expect(start).toBeGreaterThan(0); expect(end).toBeGreaterThan(start);
+    const fake = join(home, "perl"), hook = join(home, "hook"), reached = join(home, "reached"), unreturned = join(home, "unreturned");
+    await writeFile(unreturned, "attempt=term_aaaaaaaaaa\n"); await mkdir(join(home, ".bb-slots/tmp"), { recursive: true });
+    await writeFile(fake, '#!/bin/sh\ncase "$3" in tmpcreate) : > "$4/$5.flock" ;; tmprm) rm -rf "$4/$5"; rm -f "$4/$5.flock" ;; exec) shift 3; exec "$@" ;; esac\n', { mode: 0o755 });
+    await writeFile(hook, '#!/bin/sh\nkill -TERM "$PPID"\n', { mode: 0o755 });
+    const launch = 'tmp_launch "$@" </dev/null 9>&- &';
+    const block = script.slice(start, end).replace(launch, '"$HOOK"; : > "$REACHED"; ' + launch);
+    expect(block).not.toBe(script.slice(start, end));
+    const shell = `expired() { return 1; }; mark="$UNRETURNED"; perl="$FAKE"; pl=x; attempt=term_aaaaaaaaaa; nosweep=1; reg=; set -- sh -c 'exit 0';\n${block}\nwait "$cmdpid" 2>/dev/null || :\n`;
+    const r = spawnSync("sh", ["-c", shell], { env: { ...process.env, HOME: home, FAKE: fake, HOOK: hook, REACHED: reached, UNRETURNED: unreturned }, encoding: "utf8", timeout: 5000 });
+    expect(r.status, r.stderr + r.stdout).toBe(130); expect(await exists(reached)).toBe(false); expect(await exists(unreturned)).toBe(false);
+  });
+  it("forwards cancellation arriving after launch and before pid assignment", async () => {
+    const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
+    const script = await readFile(join(import.meta.dirname, "slots-run.sh"), "utf8");
+    const start = script.indexOf("cmdpid= cancel_sig=\nfwd()"), end = script.indexOf('wait "$cmdpid"; rc=$?', start);
+    expect(start).toBeGreaterThan(0); expect(end).toBeGreaterThan(start);
+    const fake = join(home, "perl"), hook = join(home, "hook"), started = join(home, "started"), retry = join(home, "retry"), unreturned = join(home, "unreturned");
+    await writeFile(unreturned, "attempt=term_aaaaaaaaaa\n"); await mkdir(join(home, ".bb-slots/tmp"), { recursive: true });
+    await writeFile(fake, '#!/bin/sh\ncase "$3" in tmpcreate) : > "$4/$5.flock" ;; tmprm) rm -rf "$4/$5"; rm -f "$4/$5.flock" ;; exec) shift 3; exec "$@" ;; esac\n', { mode: 0o755 });
+    await writeFile(hook, `#!/bin/sh\n${boundedWait("$STARTED", { predicate: "-e", maxMs: 5000 })}\nkill -TERM "$PPID"\n`, { mode: 0o755 });
+    const launchLine = 'tmp_launch "$@" </dev/null 9>&- &';
+    const block = script.slice(start, end).replace(launchLine, launchLine + '\n  "$HOOK"');
+    expect(block).not.toBe(script.slice(start, end));
+    const shell = `expired() { return 1; }; fail() { : > "$RETRY"; exit 69; }; mark="$UNRETURNED"; perl="$FAKE"; pl=x; attempt=term_aaaaaaaaaa; nosweep=1; reg=; set -- sh -c 'echo started > "$STARTED"; exec sleep 30';\n${block}\nwait "$cmdpid"; exit $?\n`;
+    const child = launch(["-c", shell], { env: { ...process.env, HOME: home, FAKE: fake, HOOK: hook, STARTED: started, RETRY: retry, UNRETURNED: unreturned }, stdio: "ignore" });
+    try {
+      const rc = await within(exited(child), 7000);
+      expect(rc).not.toBeUndefined(); expect([130, 143]).toContain(rc);
+      expect(await exists(started)).toBe(true); expect(await exists(retry)).toBe(false);
+    } finally { await reap([child]); }
+  });
+  it.each(descriptorShells.flatMap(shell => [[shell, false, false], [shell, true, false], [shell, false, true], [shell, true, true]] as [string, boolean, boolean][]))("preserves caller fd 6 with %s (registered=%s, open failure=%s)", async (shell, registered, failure) => {
+    const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
+    const bin = join(home, "bin"), out = join(home, "fd6"), callerTmp = join(home, "caller"), hook = join(home, "hook"); await mkdir(bin); await mkdir(callerTmp);
+    const bb = `#!/bin/sh\ncase $2 in acquire) echo "use use-1 lease lease-2 renew 30 local-host host_local" ;; run) ${registered ? 'echo "reg-aaaaaaaaaaaaaaaaaaaaaaaa"' : ':'} ;; esac\n`;
+    await writeFile(join(bin, "bb"), bb, { mode: 0o755 });
+    await writeFile(hook, '#!/bin/sh\nrm -f "$1"; mkdir "$1"\n', { mode: 0o755 });
+    const cmd = `exec 6>"$FD_OUT"; exec "$WRAPPER_SHELL" "$SCRIPT" --est 1m --job test -- sh -c 'echo kept >&6; echo "$TMPDIR"; exit 5'`;
+    const r = await runSh(["-c", cmd], { env: { ...process.env, HOME: home, TMPDIR: callerTmp, FD_OUT: out, WRAPPER_SHELL: shell, SCRIPT: join(import.meta.dirname, "slots-run.sh"), PATH: `${bin}:${process.env.PATH}`, SLOTS_RUN_TEST_STEP: "0.01", ...(failure ? { SLOTS_RUN_TEST_TMP_BEFORE_OPEN: hook } : {}) }, encoding: "utf8" });
+    expect(r.status, r.stderr).toBe(5); expect(await readFile(out, "utf8")).toBe("kept\n");
+    if (failure) { expect(r.stdout.trim()).toBe(callerTmp); expect(r.stderr.match(/per-run temp folder unavailable/g)).toHaveLength(1); }
+    else { expect(r.stdout.trim()).toMatch(/\/\.bb-slots\/tmp\/local-/); expect(r.stderr).not.toContain("per-run temp folder unavailable"); }
+  });
+  it.each(descriptorShells.flatMap(shell => [3, 4, 5, 6, 8].flatMap(n => [[shell, n, false], [shell, n, true]] as [string, number, boolean][])))("uses free fd with %s/%s (registered=%s)", async (shell, spare, registered) => {
+    const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
+    const bin = join(home, "bin"), out = join(home, "fds"); await mkdir(bin);
+    const bb = `#!/bin/sh\ncase $2 in acquire) echo "use use-1 lease lease-2 renew 30 local-host host_local" ;; run) ${registered ? 'echo "reg-aaaaaaaaaaaaaaaaaaaaaaaa"' : ':'} ;; esac\n`;
+    await writeFile(join(bin, "bb"), bb, { mode: 0o755 });
+    const used = [3, 4, 5, 6, 8].filter(n => n !== spare), opens = used.map(n => `${n}>"$FD_OUT.${n}"`).join(" ");
+    const writes = used.map(n => `echo kept >&${n}`).join("; ");
+    const cmd = `exec ${opens}; exec "$WRAPPER_SHELL" "$SCRIPT" --est 1m --job test -- sh -c '${writes}; echo "$TMPDIR"; exit 5'`;
+    const r = await runSh(["-c", cmd], { env: { ...process.env, HOME: home, FD_OUT: out, WRAPPER_SHELL: shell, SCRIPT: join(import.meta.dirname, "slots-run.sh"), PATH: `${bin}:${process.env.PATH}`, SLOTS_RUN_TEST_STEP: "0.01" }, encoding: "utf8" });
+    expect(r.status, r.stderr).toBe(5); expect(r.stdout.trim()).toMatch(/\/\.bb-slots\/tmp\/local-/);
+    expect(r.stderr).not.toContain("per-run temp folder unavailable");
+    for (const n of used) expect(await readFile(`${out}.${n}`, "utf8")).toBe("kept\n");
+  });
+  it("preserves caller fd 6 on the remote runner", async () => {
+    const w = await world(), out = join(w.dir, "fd6");
+    const cmd = `exec 6>"$FD_OUT"; exec sh "$SCRIPT" --anywhere --est 1m --job test -- sh -c 'echo kept >&6; echo "HOME=$HOME"; exit 5'`;
+    const r = await runSh(["-c", cmd], { cwd: w.repo, env: w.env({ FD_OUT: out, SCRIPT: join(import.meta.dirname, "slots-run.sh") }), encoding: "utf8" });
+    expect(r.status, r.stderr + r.stdout).toBe(5); expect(r.stdout, r.stderr).toContain(`HOME=${w.home}`); expect(await readFile(out, "utf8")).toBe("kept\n");
+  });
+  it.each([false, true])("preserves occupied caller descriptors when no save fd is available (registered=%s)", async registered => {
+    const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
+    const bin = join(home, "bin"), out = join(home, "fds"); await mkdir(bin);
+    const bb = `#!/bin/sh\ncase $2 in acquire) echo "use use-1 lease lease-2 renew 30 local-host host_local" ;; run) ${registered ? 'echo "reg-aaaaaaaaaaaaaaaaaaaaaaaa"' : ':'} ;; esac\n`;
+    await writeFile(join(bin, "bb"), bb, { mode: 0o755 });
+    const cmd = 'exec 3>"$FD_OUT.3" 4>"$FD_OUT.4" 5>"$FD_OUT.5" 6>"$FD_OUT.6" 8>"$FD_OUT.8"; exec sh "$SCRIPT" --est 1m --job test -- sh -c "echo kept >&3; echo kept >&4; echo kept >&5; echo kept >&6; echo kept >&8; exit 5"';
+    const r = await runSh(["-c", cmd], { env: { ...process.env, HOME: home, FD_OUT: out, SCRIPT: join(import.meta.dirname, "slots-run.sh"), PATH: `${bin}:${process.env.PATH}`, SLOTS_RUN_TEST_STEP: "0.01" }, encoding: "utf8" });
+    expect(r.status, r.stderr).toBe(5); expect(r.stderr.match(/per-run temp folder unavailable/g)).toHaveLength(1);
+    for (const n of [3, 4, 5, 6, 8]) expect(await readFile(`${out}.${n}`, "utf8")).toBe("kept\n");
+  });
+  it("runs the grouped command directly when Perl is absent", async () => {
+    const script = await readFile(join(import.meta.dirname, "slots-run.sh"), "utf8");
+    const start = script.indexOf("run_grouped() {"), end = script.indexOf("run_local() {", start);
+    expect(start).toBeGreaterThan(0); expect(end).toBeGreaterThan(start);
+    const shell = `tmp_prepare() { perl=; return 1; }; tmp_sweep() { :; }; tmp_warn() { echo warning >&2; };\n${script.slice(start, end)}\nrun_grouped sh -c 'echo "$TMPDIR"; exit 5'\n`;
+    const r = spawnSync("sh", ["-c", shell], { encoding: "utf8", env: { ...process.env, TMPDIR: "/caller" } });
+    expect(r.status, r.stderr).toBe(5); expect(r.stdout).toBe("/caller\n"); expect(r.stderr).toBe("warning\n");
+  });
+  it.each(["young", "foreign"])("restores restrictive modes when a %s descendant prevents sweeping", async reason => {
+    const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
+    const root = join(home, ".bb-slots/tmp"), folder = join(root, "local-aaaaaaaaaaaaaaaaaaaaaaaa"), locked = join(folder, "locked"), item = join(locked, reason === "foreign" ? "foreign" : "young");
+    await mkdir(locked, { recursive: true }); await writeFile(join(root, ".slots-tmp"), "slots-tmp 1\n"); await writeFile(`${folder}.flock`, "");
+    if (reason === "foreign") { await mkdir(item); await agedBy(item, 2); } else await writeFile(item, "young");
+    for (const p of [locked, folder, `${folder}.flock`]) await agedBy(p, 2); await chmod(locked, 0); await chmod(folder, 0o500);
+    try {
+      const r = spawnSync("perl", ["-e", await SUPERVISOR(), "tmpsweep", root, ""], { env: { ...process.env, HOME: home, SLOTS_RUN_TEST_FOREIGN_DEV: "foreign" } });
+      expect(r.status).toBe(0); expect(await exists(folder)).toBe(true); expect((await stat(locked)).mode & 0o777).toBe(0); expect((await stat(folder)).mode & 0o777).toBe(0o500);
+    } finally { await chmod(folder, 0o700).catch(() => {}); await chmod(locked, 0o700).catch(() => {}); }
+  });
+  it("restores restrictive modes if removal fails", async () => {
+    const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
+    const root = join(home, ".bb-slots/tmp"), folder = join(root, "local-aaaaaaaaaaaaaaaaaaaaaaaa"), locked = join(folder, "locked"), bin = join(home, "bin");
+    await mkdir(locked, { recursive: true }); await mkdir(bin); await writeFile(join(root, ".slots-tmp"), "slots-tmp 1\n");
+    await writeFile(`${folder}.flock`, ""); await writeFile(join(locked, "file"), "x"); await writeFile(join(bin, "rm"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    await chmod(locked, 0);
+    try {
+      const r = spawnSync("perl", ["-e", await SUPERVISOR(), "tmprm", root, "local-aaaaaaaaaaaaaaaaaaaaaaaa"], { env: { ...process.env, HOME: home, PATH: `${bin}:${process.env.PATH}` } });
+      expect(r.status).toBe(0); expect(await exists(folder)).toBe(true); expect((await stat(locked)).mode & 0o777).toBe(0);
+    } finally { await chmod(locked, 0o700).catch(() => {}); }
+  });
+
 });

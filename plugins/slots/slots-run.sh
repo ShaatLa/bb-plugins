@@ -23,6 +23,7 @@ cleanup() {
     [ "$outcome" != setup-failed ] || done_step=$setup_step
     finish_use "$outcome" "$done_step" 10
   fi
+  if [ -n "${tmp_name:-}" ] && [ -n "${perl:-}" ]; then "$perl" -e "$PL" tmprm "$HOME/.bb-slots/tmp" "$tmp_name" >/dev/null 2>&1 || :; fi
   rm -rf "$dir"
 }
 # finish_use <outcome> <setup step or empty> [max waits of $interval]: one `done` for the use. If the call that names a setup step
@@ -200,6 +201,169 @@ sub list_dir {
   my @n = grep { $_ ne "." && $_ ne ".." } readdir $d; closedir $d; return @n;
 }
 my $mode = shift @ARGV;
+# The temp root is only trusted when every component and its marker are owned and real.
+sub tmp_root {
+  my ($root) = @_;
+  return undef unless defined $ENV{HOME} && $root eq "$ENV{HOME}/.bb-slots/tmp";
+  my $base = "$ENV{HOME}/.bb-slots";
+  my $home = managed_root($ENV{HOME}, 0); return undef unless defined $home;
+  mkdir $base, 0700 unless lstat($base);
+  return undef unless defined managed_root($base, 0);
+  my @b = lstat($base); return undef unless @b && $b[4] == $<;
+  # Publish a fully marked directory with a no-replace rename. A killed initializer
+  # can leave its private staging directory but cannot poison the managed root.
+  unless (lstat($root)) {
+    require File::Temp; require Config;
+    my $stage = eval { File::Temp::tempdir(".tmp-init-XXXXXXXX", DIR => $base, CLEANUP => 0) };
+    return undef unless defined $stage;
+    my $marker = "$stage/.slots-tmp";
+    my $ok = 0;
+    if (sysopen(my $o, $marker, O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW, 0600)) {
+      $ok = (print {$o} "slots-tmp 1\n") && close($o);
+    }
+    $ok = 0 if $ENV{SLOTS_RUN_TEST_TMP_INIT_FAIL};
+    kill "KILL", $$ if $ok && $ENV{SLOTS_RUN_TEST_TMP_INIT_CRASH};
+    if ($ok) {
+      my ($src, $dst) = ($stage, $root);
+      my $rc = -1;
+      if ($^O eq "darwin") { $rc = syscall(488, -2, $src, -2, $dst, 4) }
+      elsif ($^O eq "linux") {
+        my $arch = $Config::Config{archname};
+        my $nr = $arch =~ /^x86_64/ ? 316 : $arch =~ /^(?:aarch64|arm64)/ ? 276 : undef;
+        $rc = syscall($nr, -100, $src, -100, $dst, 1) if defined $nr;
+      }
+      $ok = $rc == 0;
+    }
+    unless ($ok) { unlink $marker; rmdir $stage }
+  }
+  my $r = managed_root($root, 0); return undef unless defined $r;
+  my @s = lstat($r); return undef unless @s && $s[4] == $<;
+  my $marker = "$r/.slots-tmp";
+  my @m = lstat($marker); return undef unless @m && -f _ && !-l _ && $m[4] == $<;
+  sysopen(my $i, $marker, O_RDONLY|O_NOFOLLOW) or return undef;
+  my @is = stat($i); return undef unless @is && $is[0] == $m[0] && $is[1] == $m[1];
+  local $/; my $v = <$i>; close $i;
+  return undef unless defined($v) && $v eq "slots-tmp 1\n";
+  sysopen(my $rd, $r, O_RDONLY|O_NOFOLLOW|O_NONBLOCK) or return undef;
+  my @rd = stat($rd); return undef unless @rd && $rd[0] == $s[0] && $rd[1] == $s[1];
+  return undef unless chmod 0700, $rd;
+  return $r;
+}
+sub tmp_name { defined($_[0]) && $_[0] =~ /\A(?:local-[2-9a-kmnp-z]{24}|term_[2-9a-kmnp-z]{10})\z/ }
+sub tmp_lock {
+  my ($p, $create) = @_;
+  my $flags = O_RDWR|O_NOFOLLOW|O_NONBLOCK | ($create ? O_CREAT : 0);
+  sysopen(my $f, $p, $flags, 0600) or return undef;
+  my @a = stat($f); my @b = lstat($p);
+  return undef unless @a && @b && -f _ && !-l _ && $a[0] == $b[0] && $a[1] == $b[1] && $a[4] == $<;
+  return undef unless flock($f, LOCK_EX|LOCK_NB);
+  return undef unless fcntl($f, F_SETFD, 0);
+  return $f;
+}
+# Walk without following links; stop on a young entry or a different device.
+sub tmp_walk {
+  my ($p, $dev, $cut, $dirs, $repairs) = @_;
+  if (defined $ENV{SLOTS_RUN_TEST_TMP_WALK_LOG} && length $ENV{SLOTS_RUN_TEST_TMP_WALK_LOG}) {
+    if (open(my $log, ">>", $ENV{SLOTS_RUN_TEST_TMP_WALK_LOG})) { print {$log} "x\n"; close $log }
+  }
+  my @s = lstat($p); return 0 unless @s;
+  return 0 if defined($cut) && $s[9] > $cut;
+  return 1 unless -d _ && !-l _;
+  return 0 if $s[0] != $dev;
+  return 0 if defined($ENV{SLOTS_RUN_TEST_FOREIGN_DEV}) && length($ENV{SLOTS_RUN_TEST_FOREIGN_DEV}) && $p =~ m{/\Q$ENV{SLOTS_RUN_TEST_FOREIGN_DEV}\E\z};
+  # Repair owned restrictive directories before trying to traverse them.
+  if (($s[2] & 0700) != 0700) {
+    return 0 unless $s[4] == $<;
+    my @before = lstat($p); return 0 unless @before && -d _ && !-l _ && $before[0] == $s[0] && $before[1] == $s[1];
+    my $mode = ($s[2] & 07777)|0700;
+    my $changed = $^O eq "darwin" ? system("/bin/chmod", "-h", sprintf("%04o", $mode), $p) == 0
+      : $^O eq "linux" ? syscall(452, -100, $p, $mode, 0x100) == 0 : 0;
+    if (!$changed && $^O eq "linux") {
+      # An O_PATH descriptor pins the checked directory even on kernels without fchmodat2.
+      if (sysopen(my $dh, $p, 0x200000|O_NOFOLLOW)) {
+        my @v = stat($dh);
+        $changed = chmod($mode, "/proc/self/fd/" . fileno($dh)) if @v && -d _ && $v[0] == $s[0] && $v[1] == $s[1];
+      }
+    }
+    return 0 unless $changed;
+    push @$repairs, [$p, $s[0], $s[1], $s[2] & 07777];
+    my @after = lstat($p); return 0 unless @after && -d _ && !-l _ && $after[0] == $s[0] && $after[1] == $s[1];
+  }
+  opendir(my $d, $p) or return 0;
+  my @ds = stat($d); unless (@ds && $ds[0] == $s[0] && $ds[1] == $s[1]) { closedir $d; return 0 }
+  while (defined(my $e = readdir($d))) {
+    next if $e eq "." || $e eq "..";
+    unless (tmp_walk("$p/$e", $dev, $cut, $dirs, $repairs)) { closedir $d; return 0 }
+  }
+  closedir $d; push @$dirs, $p; return 1;
+}
+sub tmp_drop {
+  my ($r, $name, $age) = @_;
+  return unless tmp_name($name);
+  my $p = "$r/$name"; my $lock = "$p.flock";
+  my @f = lstat($lock); my $held;
+  if (@f) { return unless -f _ && !-l _; $held = tmp_lock($lock, 0); return unless $held }
+  my @s = lstat($p);
+  return if @s && (!-d _ || -l _);
+  return unless @s || @f;
+  my @root = lstat($r); return unless @root;
+  my $cut = time - 86400;
+  return if $age && @f && $f[9] > $cut;
+  my (@dirs, @repairs);
+  if (@s) {
+    my $removed = eval {
+      tmp_walk($p, $root[0], $age ? $cut : undef, \@dirs, \@repairs) or die "walk\n";
+      @dirs = ();
+      tmp_walk($p, $root[0], $age ? $cut : undef, \@dirs, \@repairs) or die "walk\n";
+      if (@f) { my @again = lstat($lock); die "lock\n" unless @again && -f _ && !-l _ && $again[0] == $f[0] && $again[1] == $f[1]; die "young\n" if $age && $again[9] > $cut }
+      for my $d (@dirs) {
+        my @v = lstat($d); die "path\n" unless @v && -d _ && !-l _;
+        sysopen(my $dh, $d, O_RDONLY|O_NOFOLLOW|O_NONBLOCK) or die "open\n";
+        my @a = stat($dh); die "identity\n" unless @a && $a[0] == $v[0] && $a[1] == $v[1];
+        my $mode = $v[2] & 07777;
+        if (($mode & 0700) != 0700) {
+          chmod($mode|0700, $dh) or die "chmod\n";
+          push @repairs, [$d, $v[0], $v[1], $mode];
+        }
+      }
+      system("rm", "-rf", "--", $p) == 0 or die "remove\n";
+      1;
+    };
+    unless ($removed) {
+      # Descendants first, so restored parents never prevent access to children.
+      for my $repair (reverse @repairs) {
+        my ($d, $dev, $ino, $mode) = @$repair;
+        my @v = lstat($d); next unless @v && -d _ && !-l _ && $v[0] == $dev && $v[1] == $ino;
+        next unless sysopen(my $dh, $d, O_RDONLY|O_NOFOLLOW|O_NONBLOCK);
+        my @a = stat($dh); next unless @a && $a[0] == $dev && $a[1] == $ino;
+        chmod($mode, $dh);
+      }
+      return;
+    }
+  }
+  unlink $lock if @f;
+}
+if ($mode eq "tmpinit") { exit(defined(tmp_root($ARGV[0])) ? 0 : 1) }
+if ($mode eq "tmpcreate") {
+  my ($root, $name) = @ARGV; my $r = tmp_root($root); exit 1 unless defined($r) && tmp_name($name);
+  sysopen(my $f, "$r/$name.flock", O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW, 0600) or exit 1;
+  exit(close($f) ? 0 : 1);
+}
+if ($mode eq "tmpcancel") {
+  my $r = tmp_root($ARGV[0]); my $n = $ARGV[1];
+  if (defined($r) && tmp_name($n)) { my $p = "$r/$n.flock"; my $f = tmp_lock($p, 0); unlink $p if $f }
+  exit 0;
+}
+if ($mode eq "tmprm") { my $r = tmp_root($ARGV[0]); tmp_drop($r, $ARGV[1], 0) if defined $r; exit 0 }
+if ($mode eq "tmpsweep") {
+  my $r = tmp_root($ARGV[0]); exit 0 unless defined $r;
+  my $s = tmp_lock("$r/.sweep.flock", 1); exit 0 unless $s;
+  my %names;
+  for my $e (list_dir($r)) { $e =~ s/\.flock\z//; $names{$e} = 1 if tmp_name($e) && $e ne ($ARGV[1] // "") }
+  tmp_drop($r, $_, 1) for keys %names;
+  exit 0;
+}
+
 if ($mode eq "lock") {
   my $n = @ARGV ? $ARGV[0] : 9;
   open(my $f, ">&=", $n) or do { print STDERR "fd $n: $!\n"; exit 1 };
@@ -893,16 +1057,123 @@ setup_step=mirror-init
 setup_step=
 # The mirror may stop matching its hash while the command runs; the hash comes back only if no uploaded file changed.
 rm -f "$m.hash"
-cmdpid=
-fwd() { kill -s "$1" -- "-$cmdpid" 2>/dev/null || kill -s "$1" "$cmdpid" 2>/dev/null; }
+tmp_ready= tmp_created= tmp_launching=
+cmdpid= cancel_sig=
+fwd() {
+  if [ -z "$cmdpid" ]; then
+    cancel_sig=$1
+    # The only background job in the runner is the command below. If a trap
+    # lands after its launch but before assignment, $! is already its pid.
+    if [ -n "${tmp_launching:-}" ] && [ -n "$!" ]; then cmdpid=$!; else tmp_abort_setup; fi
+  fi
+  kill -s "$1" -- "-$cmdpid" 2>/dev/null || kill -s "$1" "$cmdpid" 2>/dev/null || :
+}
+tmp_abort_setup() {
+  trap "" HUP INT TERM
+  exec 7>&-
+  if [ -n "${tmp_ready:-}" ]; then "$perl" -e "$pl" tmprm "$tmp_root" "$tmp_name" >/dev/null 2>&1 || :
+  elif [ -n "${tmp_created:-}" ]; then "$perl" -e "$pl" tmpcancel "$tmp_root" "$tmp_name" >/dev/null 2>&1 || :; fi
+  [ -z "${mark:-}" ] || rm -f "$mark"
+  exit 130
+}
 trap "fwd HUP" HUP; trap "fwd INT" INT; trap "fwd TERM" TERM
-if [ -n "$reg" ]; then "$perl" -e "$pl" execreg "$reg" "$@" </dev/null 9>&- &
-else "$perl" -e "$pl" exec "$@" </dev/null 9>&- &
+tmp_root=$HOME/.bb-slots/tmp tmp_name=$attempt tmp_folder=$HOME/.bb-slots/tmp/$attempt tmp_lockfile=$HOME/.bb-slots/tmp/$attempt.flock tmp_ready=
+tmp_created=
+if "$perl" -e "$pl" tmpcreate "$tmp_root" "$tmp_name" >/dev/null 2>&1; then tmp_created=1; fi
+# Reserve only a currently closed descriptor. If all candidates are occupied,
+# the caller uses the fail-open path rather than consuming a descriptor.
+tmp_choose_savefd() {
+  tmp_savefd=
+  for tmp_candidate in 3 4 5 6; do
+    if ! (: <&"$tmp_candidate") 2>/dev/null && ! (: >&"$tmp_candidate") 2>/dev/null; then tmp_savefd=$tmp_candidate; return 0; fi
+  done
+  return 1
+}
+tmp_with_saved_stderr() {
+  case $tmp_savefd in
+    3) "$@" 3>&2 2>/dev/null 7>>"$tmp_lockfile" ;;
+    4) "$@" 4>&2 2>/dev/null 7>>"$tmp_lockfile" ;;
+    5) "$@" 5>&2 2>/dev/null 7>>"$tmp_lockfile" ;;
+    6) "$@" 6>&2 2>/dev/null 7>>"$tmp_lockfile" ;;
+  esac
+}
+tmp_restore_stderr() {
+  exec 2>&"$tmp_savefd"
+  # The value comes only from the fixed numeric candidate list above.
+  eval "exec ${tmp_savefd}>&-"
+}
+tmp_launch() {
+  if [ -n "$tmp_ready" ]; then
+    if [ -n "$reg" ]; then TMPDIR=$tmp_folder exec "$perl" -e "$pl" execreg "$reg" "$@"
+    else TMPDIR=$tmp_folder exec "$perl" -e "$pl" exec "$@"; fi
+  else
+    if [ -n "$reg" ]; then exec "$perl" -e "$pl" execreg "$reg" "$@"
+    else exec "$perl" -e "$pl" exec "$@"; fi
+  fi
+}
+tmp_start() {
+  if [ -n "$cancel_sig" ]; then
+    [ -z "$tmp_ready" ] || exec 7>&-
+    [ -z "$tmp_ready" ] || "$perl" -e "$pl" tmprm "$tmp_root" "$tmp_name" >/dev/null 2>&1 || :
+    [ -z "${mark:-}" ] || rm -f "$mark"
+    exit 130
+  fi
+  [ -n "$nosweep" ] || "$perl" -e "$pl" tmpsweep "$tmp_root" "$tmp_name" 7>&- >/dev/null 2>&1 || :
+  if [ -n "$cancel_sig" ]; then
+    [ -z "$tmp_ready" ] || exec 7>&-
+    [ -z "$tmp_ready" ] || "$perl" -e "$pl" tmprm "$tmp_root" "$tmp_name" >/dev/null 2>&1 || :
+    [ -z "${mark:-}" ] || rm -f "$mark"
+    exit 130
+  fi
+  deadline_expired=
+  if expired; then deadline_expired=1; fi
+  if [ -n "$cancel_sig" ]; then
+    [ -z "$tmp_ready" ] || exec 7>&-
+    [ -z "$tmp_ready" ] || "$perl" -e "$pl" tmprm "$tmp_root" "$tmp_name" >/dev/null 2>&1 || :
+    [ -z "${mark:-}" ] || rm -f "$mark"
+    exit 130
+  fi
+  if [ -n "$deadline_expired" ]; then
+    [ -z "$tmp_ready" ] || exec 7>&-
+    [ -z "$tmp_ready" ] || "$perl" -e "$pl" tmprm "$tmp_root" "$tmp_name" >/dev/null 2>&1 || :
+    [ -z "${mark:-}" ] || rm -f "$mark"
+    # Once cleanup is complete, a late signal must still beat a retryable failure.
+    trap "exit 130" HUP INT TERM
+    [ -z "$cancel_sig" ] || exit 130
+    setup_step=remote-cwd; fail "the transfer budget of this attempt ended before the command could start"
+  fi
+  tmp_launching=1
+  tmp_launch "$@" </dev/null 9>&- &
+  cmdpid=$!
+  tmp_launching=
+  [ -z "$tmp_ready" ] || exec 7>&-
+  [ -z "$cancel_sig" ] || fwd "$cancel_sig"
+}
+tmp_opened=
+if [ -n "$tmp_created" ] && [ ! -L "$tmp_lockfile" ] && ( : >>"$tmp_lockfile" ) 2>/dev/null; then
+  [ -z "${SLOTS_RUN_TEST_TMP_BEFORE_OPEN:-}" ] || "$SLOTS_RUN_TEST_TMP_BEFORE_OPEN" "$tmp_lockfile"
+  tmp_remote_opened() {
+    tmp_restore_stderr
+    tmp_opened=1
+    if "$perl" -e "$pl" lock 7 "$tmp_lockfile" plain >/dev/null 2>&1 && mkdir -m 700 "$tmp_folder" 2>/dev/null; then tmp_ready=1
+    else exec 7>&-; fi
+    if [ -z "$tmp_ready" ]; then
+      "$perl" -e "$pl" tmpcancel "$tmp_root" "$tmp_name" >/dev/null 2>&1 || :
+      echo "slots-run: per-run temp folder unavailable (setup failed); using the machine temp folder" >&2
+    fi
+    tmp_start "$@"
+  }
+  if tmp_choose_savefd && tmp_with_saved_stderr tmp_remote_opened "$@"; then :; fi
 fi
-cmdpid=$!
+if [ -z "$tmp_opened" ]; then
+  [ -z "$tmp_created" ] || "$perl" -e "$pl" tmpcancel "$tmp_root" "$tmp_name" >/dev/null 2>&1 || :
+  echo "slots-run: per-run temp folder unavailable (setup failed); using the machine temp folder" >&2
+  tmp_start "$@"
+fi
 wait "$cmdpid"; rc=$?
 while kill -0 "$cmdpid" 2>/dev/null; do wait "$cmdpid"; rc=$?; done
 trap - HUP INT TERM
+[ -z "$tmp_ready" ] || "$perl" -e "$pl" tmprm "$tmp_root" "$tmp_name" >/dev/null 2>&1 || :
 # Before anything is cleaned: did the command change the input copy? Still under its lock.
 input=none
 if [ -n "$iuse" ]; then
@@ -2858,11 +3129,71 @@ EOF_REG
   case $first in reg-????????????????????????) case ${first#reg-} in *[!a-z0-9]*) ;; *) reg=$first ;; esac ;; esac
   return 0
 }
+# Prepare a unique lock without changing the environment of the wrapper.
+tmp_prepare() {
+  tmp_name= tmp_folder= tmp_lockfile= tmp_name_to_cancel= tmp_root=$HOME/.bb-slots/tmp
+  perl=/usr/bin/perl; [ -x "$perl" ] || perl=$(command -v perl) || return 1
+  tmp_token=$(random_token 23456789abcdefghijkmnpqrstuvwxyz 24) || return 1
+  tmp_name=local-$tmp_token
+  tmp_lockfile=$tmp_root/$tmp_name.flock tmp_folder=$tmp_root/$tmp_name
+  [ -z "${SLOTS_RUN_TEST_TMP_BEFORE_CREATE:-}" ] || "$SLOTS_RUN_TEST_TMP_BEFORE_CREATE" "$tmp_lockfile"
+  "$perl" -e "$PL" tmpcreate "$tmp_root" "$tmp_name" >/dev/null 2>&1 || { tmp_name=; return 1; }
+  if [ -L "$tmp_lockfile" ] || ! ( : >>"$tmp_lockfile" ) 2>/dev/null; then
+    "$perl" -e "$PL" tmpcancel "$tmp_root" "$tmp_name" >/dev/null 2>&1 || :; tmp_name=; return 1
+  fi
+  return 0
+}
+tmp_warn() { echo "slots-run: per-run temp folder unavailable (setup failed); using the machine temp folder" >&2; }
+tmp_sweep() { [ -n "$nosweep" ] || [ -z "${perl:-}" ] || "$perl" -e "$PL" tmpsweep "$tmp_root" "$tmp_name" 7>&- >/dev/null 2>&1 || :; }
+# Reserve only a currently closed descriptor. If all candidates are occupied,
+# the caller uses the fail-open path rather than consuming a descriptor.
+tmp_choose_savefd() {
+  tmp_savefd=
+  for tmp_candidate in 3 4 5 6 8; do
+    if ! (: <&"$tmp_candidate") 2>/dev/null && ! (: >&"$tmp_candidate") 2>/dev/null; then tmp_savefd=$tmp_candidate; return 0; fi
+  done
+  return 1
+}
+tmp_with_saved_stderr() {
+  case $tmp_savefd in
+    3) "$@" 3>&2 2>/dev/null 7>>"$tmp_lockfile" ;;
+    4) "$@" 4>&2 2>/dev/null 7>>"$tmp_lockfile" ;;
+    5) "$@" 5>&2 2>/dev/null 7>>"$tmp_lockfile" ;;
+    6) "$@" 6>&2 2>/dev/null 7>>"$tmp_lockfile" ;;
+    8) "$@" 8>&2 2>/dev/null 7>>"$tmp_lockfile" ;;
+  esac
+}
+tmp_restore_stderr() {
+  exec 2>&"$tmp_savefd"
+  # The value comes only from the fixed numeric candidate list above.
+  eval "exec ${tmp_savefd}>&-"
+}
 # A registered local command runs under a small supervisor (perl, mode execsup) that leads a process group of its own, so the
 # whole run can be told apart later. Signals sent to this wrapper are forwarded to that group; if this wrapper is killed
 # outright, the supervisor notices and ends the group. A terminal on stdin keeps the plain run: a background group could not read it.
 run_grouped() {
-  perl=/usr/bin/perl; [ -x "$perl" ] || perl=$(command -v perl) || { "$@"; return; }
+  tmp_ready= tmp_opened= tmp_rc=
+  if tmp_prepare; then
+    [ -z "${SLOTS_RUN_TEST_TMP_BEFORE_OPEN:-}" ] || "$SLOTS_RUN_TEST_TMP_BEFORE_OPEN" "$tmp_lockfile"
+    tmp_grouped_opened() {
+      tmp_restore_stderr
+      tmp_opened=1
+      if "$perl" -e "$PL" lock 7 "$tmp_lockfile" plain >/dev/null 2>&1 && mkdir -m 700 "$tmp_folder" 2>/dev/null; then
+        tmp_ready=1; tmp_sweep
+      else
+        exec 7>&-; "$perl" -e "$PL" tmpcancel "$tmp_root" "$tmp_name" >/dev/null 2>&1 || :; tmp_name=; tmp_sweep; tmp_warn
+      fi
+      run_grouped_launch "$@"; tmp_rc=$?
+    }
+    if tmp_choose_savefd && tmp_with_saved_stderr tmp_grouped_opened "$@"; then :; fi
+    if [ -z "$tmp_opened" ]; then
+      "$perl" -e "$PL" tmpcancel "$tmp_root" "$tmp_name" >/dev/null 2>&1 || :; tmp_name=; tmp_sweep; tmp_warn
+      run_grouped_launch "$@"; tmp_rc=$?
+    fi
+  else tmp_sweep; tmp_warn; if [ -n "${perl:-}" ]; then run_grouped_launch "$@"; else "$@"; fi; tmp_rc=$?; fi
+  return "$tmp_rc"
+}
+run_grouped_launch() {
   gpid= gsig=
   fwd_group() { interrupted=1; [ -n "$gpid" ] || gsig=$1; [ -z "$gpid" ] || kill -s "$1" -- "-$gpid" 2>/dev/null || kill -s "$1" "$gpid" 2>/dev/null; }
   trap "fwd_group HUP" HUP; trap "fwd_group INT" INT; trap "fwd_group TERM" TERM
@@ -2871,11 +3202,19 @@ run_grouped() {
   # the redirection of the group is undone right after the PID is known, which also restores the caller's own fd 9. The cost: in this
   # registered path an fd 9 passed in by the caller is not visible to the command. A closed stdin keeps the earlier launch, no copy;
   # the probe copies to fd 9 because `<&0` onto fd 0 itself is never checked by a shell.
+  tmp_execsup() {
+    if [ -n "$tmp_ready" ]; then TMPDIR=$tmp_folder exec "$perl" -e "$PL" execsup "$reg" "$$" "$@"
+    else exec "$perl" -e "$PL" execsup "$reg" "$$" "$@"; fi
+  }
   if (: 9<&0) 2>/dev/null; then
-    { "$perl" -e "$PL" execsup "$reg" "$$" "$@" <&9 9<&- & gpid=$!; } 9<&0
+    { tmp_execsup "$@" <&9 9<&- & gpid=$!; } 9<&0
   else
-    "$perl" -e "$PL" execsup "$reg" "$$" "$@" <&0 &
+    tmp_execsup "$@" <&0 &
     gpid=$!
+  fi
+  if [ -n "$tmp_ready" ]; then
+    exec 7>&-
+    [ -z "${SLOTS_RUN_TEST_TMP_LAUNCHER_CLOSED:-}" ] || : > "$SLOTS_RUN_TEST_TMP_LAUNCHER_CLOSED"
   fi
   # A signal that came before the supervisor was known is passed on now.
   [ -z "$gsig" ] || { sig=$gsig; gsig=; fwd_group "$sig"; }
@@ -2888,7 +3227,30 @@ run_grouped() {
 run_local() {
   if [ -n "$gitmode" ] || [ -n "$clock_fallback" ]; then echo "slots-run: placement=local" >&2; fi
   if [ -n "$reg" ] && [ ! -t 0 ]; then run_grouped "$@"; return; fi
-  "$@"
+  if ! tmp_prepare; then tmp_sweep; tmp_warn; "$@"; return; fi
+  tmp_opened=
+  [ -z "${SLOTS_RUN_TEST_TMP_BEFORE_OPEN:-}" ] || "$SLOTS_RUN_TEST_TMP_BEFORE_OPEN" "$tmp_lockfile"
+  tmp_local_opened() {
+    tmp_restore_stderr
+    tmp_opened=1
+    if "$perl" -e "$PL" lock 7 "$tmp_lockfile" plain >/dev/null 2>&1 && mkdir -m 700 "$tmp_folder" 2>/dev/null; then
+      tmp_sweep
+      TMPDIR=$tmp_folder "$@"; tmp_rc=$?
+    else
+      tmp_name_to_cancel=$tmp_name; tmp_name=
+      exec 7>&-
+      tmp_sweep; tmp_warn; "$@"; tmp_rc=$?
+    fi
+  }
+  if tmp_choose_savefd && tmp_with_saved_stderr tmp_local_opened "$@"; then :; fi
+  if [ -z "$tmp_opened" ]; then
+    tmp_name_to_cancel=$tmp_name; tmp_name=
+    tmp_sweep; tmp_warn; "$@"; tmp_rc=$?
+  fi
+  if [ -n "${tmp_name_to_cancel:-}" ]; then "$perl" -e "$PL" tmpcancel "$tmp_root" "$tmp_name_to_cancel" >/dev/null 2>&1 || :; fi
+  "$perl" -e "$PL" tmprm "$tmp_root" "$tmp_name" >/dev/null 2>&1 || :
+  tmp_name=
+  return "$tmp_rc"
 }
 if [ -n "$target_host" ] && [ -n "$interrupted" ]; then exit 130; fi
 if [ -n "$target_host" ] && [ -n "$host" ] && [ -n "$why" ]; then
