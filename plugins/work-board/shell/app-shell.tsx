@@ -21,6 +21,7 @@ import { ListView } from "../views/list/index.js";
 import { BoardView } from "../views/board/index.js";
 import { DetailView } from "../views/detail/index.js";
 import { PlanView } from "../views/plan/plan-view.js";
+import { retainPlanEditRequest } from "../views/plan/open.js";
 import { useTaskScrollResume } from "../views/detail/scroll-resume.js";
 import { NewTaskDialog } from "../views/manage/new-task-dialog.js";
 import { NewProjectDialog } from "../views/manage/new-project-dialog.js";
@@ -129,6 +130,7 @@ function TasksAppShellContent({ subPath }: PluginNavPanelProps) {
   useEffect(() => {
     if (!isRoot) storeLastRoute(subPath);
   }, [isRoot, subPath]);
+  useEffect(() => { if (!opening) retainPlanEditRequest("central", route.kind === "plan" ? route.taskKey : null); }, [subPath]);
   const contentRef = useRef<HTMLDivElement>(null);
   useTaskScrollResume(contentRef, route.kind === "task" && !opening ? route.taskKey : null);
   const tasksNavigation = useTasksNavigation();

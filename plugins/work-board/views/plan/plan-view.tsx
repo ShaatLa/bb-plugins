@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { experimental_copyToClipboard, experimental_useAppPanel, useBbNavigate } from "@get-bb/plugin-sdk/app";
+import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { experimental_copyToClipboard, experimental_useAppPanel, experimental_useTabVisible, useBbNavigate } from "@get-bb/plugin-sdk/app";
 import type { Task } from "../../shared/contract.js";
 import { parseHeadings } from "../../shared/plan.js";
 import { taskPlanMarkdownLink } from "../../shared/task-link.js";
@@ -7,7 +7,6 @@ import { useTasksQuery } from "../../shell/data.js";
 import { useTasksNavigation } from "../../shell/routes.js";
 import { TasksEditor } from "../../editor/tasks-editor.js";
 import { useOpenThread } from "../../components/open-thread.js";
-import { TASK_TAB } from "../embed/index.js";
 import { formatRelativeTime } from "../activity/time.js";
 import { ACTIVE_NOTE_HIGHLIGHT, NOTE_HIGHLIGHT, NOTE_HIGHLIGHT_CSS, paintHighlight, rangeOfSpan, useBodyText } from "./anchors.js";
 import { ActorLabel, ThreadChip } from "../../components/thread-chip.js";
@@ -18,7 +17,8 @@ import { useActiveHeading, useRenderedHeadings } from "./headings.js";
 import { PlanHistory } from "./history.js";
 import { deliveryNotice, usePlacements, usePlanNotes, usePlanReviewActions } from "./notes-data.js";
 import { PlanNotesList } from "./notes-panel.js";
-import { subscribePlanEditRequests, takePlanEditRequest } from "./open.js";
+import { HostedPlanScope, ThreadPlanScope, threadPlanScope, openPlanTab, subscribePlanEditRequests, takePlanEditRequest, registerThreadPlanView, showThreadPlanView, clearPlanEditRequest, hostedReadEpoch } from "./open.js";
+import { openTaskTab } from "../embed/task-tab.js";
 import { PlanRail, type RailTab } from "./rail.js";
 import { ApproveButton, GeneralNoteButton, SendFeedbackButton } from "./review-actions.js";
 import { CommentPopover, SelectionToolbar, useBodySelection, type Selected } from "./selection-toolbar.js";
@@ -107,6 +107,23 @@ function PlanSkeleton() {
  * It is the content of the Plan side panel tab (`panel`) and of the plan route in the main area (`page`).
  */
 export function PlanView({ taskKey, surface }: { taskKey: string; surface: "panel" | "page" }) {
+  const threadId = useContext(ThreadPlanScope);
+  const visible = experimental_useTabVisible();
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
+  const [threadEditSerial, setThreadEditSerial] = useState(0);
+  const scope = threadId ? threadPlanScope(threadId, taskKey) : null;
+  useLayoutEffect(() => {
+    if (!scope) return;
+    return registerThreadPlanView(scope, { visible: () => visibleRef.current, deliver: () => setThreadEditSerial(n => Math.abs(n) + 1), cancel: () => setThreadEditSerial(n => -Math.abs(n)) });
+  }, [scope]);
+  const wasVisible = useRef(false);
+  useLayoutEffect(() => {
+    if (!scope) return;
+    if (wasVisible.current && !visible) clearPlanEditRequest(scope);
+    wasVisible.current = visible;
+    if (visible) showThreadPlanView(scope);
+  }, [scope, visible]);
   // Every way into the plan (a persisted tab, an old link, a setting changed while it is open) passes this check.
   // One read serves both this gate and the body; once the task id is known, only its own changes refetch.
   const [loaded, setLoaded] = useState<{ key: string; id: string } | undefined>();
@@ -123,15 +140,17 @@ export function PlanView({ taskKey, surface }: { taskKey: string; surface: "pane
   // The body mounts once, after the setting is known, so a pending "Write plan" request is not lost to a remount.
   if (task.data === undefined || (task.data !== null && planning === undefined)) return <PlanSkeleton />;
   if (planning === "off") return <p role="status" className="p-4 text-sm text-muted-foreground">Planning is off for this project</p>;
-  return <PlanViewBody taskKey={taskKey} surface={surface} task={task} />;
+  return <PlanViewBody taskKey={taskKey} surface={surface} task={task} threadEditSerial={threadEditSerial} onThreadEditHandled={() => setThreadEditSerial(n => -Math.abs(n))} />;
 }
 
 function PlanError({ message, onRetry }: { message: string; onRetry: () => void }) {
   return <div role="alert" className="space-y-3 p-4 text-sm"><p className="text-destructive">{message}</p><Button variant="outline" size="sm" onClick={onRetry}>Retry</Button></div>;
 }
 
-function PlanViewBody({ taskKey, surface, task }: { taskKey: string; surface: "panel" | "page"; task: ReturnType<typeof useTasksQuery<Task | null>> }) {
+function PlanViewBody({ taskKey, surface, task, threadEditSerial, onThreadEditHandled }: { taskKey: string; surface: "panel" | "page"; task: ReturnType<typeof useTasksQuery<Task | null>>; threadEditSerial: number; onThreadEditHandled: () => void }) {
   const navigate = useBbNavigate();
+  const hostedScope = useContext(HostedPlanScope);
+  const threadId = useContext(ThreadPlanScope);
   const navigation = useTasksNavigation();
   const panel = experimental_useAppPanel();
   const openThread = useOpenThread();
@@ -303,18 +322,24 @@ function PlanViewBody({ taskKey, surface, task }: { taskKey: string; surface: "p
     setViewing(null);
   };
   // Edit, and "Write plan" elsewhere, ask for editing; it starts as soon as there is a text to edit.
-  const [wantsEdit, setWantsEdit] = useState(() => takePlanEditRequest(taskKey));
-  useEffect(() => subscribePlanEditRequests(() => { if (takePlanEditRequest(taskKey)) setWantsEdit(true); }), [taskKey]);
+  const editScope = hostedScope ?? (threadId ? threadPlanScope(threadId, taskKey) : surface === "page" ? "central" : "page-tab");
+  const claimedHostedEpoch = useRef(hostedScope ? hostedReadEpoch(hostedScope) : 0);
+  const [wantsEdit, setWantsEdit] = useState(() => threadId ? threadEditSerial > 0 : takePlanEditRequest(taskKey, editScope));
+  const priorThreadEdit = useRef(threadEditSerial);
+  useEffect(() => { if (threadEditSerial !== priorThreadEdit.current) { priorThreadEdit.current = threadEditSerial; setWantsEdit(threadEditSerial > 0); } }, [threadEditSerial]);
+  useEffect(() => threadId ? undefined : subscribePlanEditRequests(() => { if (takePlanEditRequest(taskKey, editScope)) { if (hostedScope) claimedHostedEpoch.current = hostedReadEpoch(hostedScope); setWantsEdit(true); } }), [taskKey, editScope, threadId]);
   const editReady = taskId !== null && overview.data !== undefined && (head === null || headBody.body !== undefined);
   useEffect(() => {
     if (!wantsEdit || !editReady) return;
     setWantsEdit(false);
-    if (!archived) startEdit();
+    if (threadId) onThreadEditHandled();
+    if (!archived && (!hostedScope || claimedHostedEpoch.current === hostedReadEpoch(hostedScope))) startEdit();
   }, [wantsEdit, editReady, archived]);
 
   const openTask = () => {
-    if (surface === "panel" && panel.openTab({ tab: TASK_TAB, target: { taskKey } })) return;
-    navigation.go({ kind: "task", taskKey });
+    if (hostedScope) navigation.go({ kind: "task", taskKey });
+    else if (threadId) openTaskTab(panel, taskKey, threadId);
+    else navigate.toPluginPanel("work-board", { subPath: `task/${taskKey}` });
   };
   const showVersion = (version: number) => {
     setMode("read");
@@ -346,6 +371,7 @@ function PlanViewBody({ taskKey, surface, task }: { taskKey: string; surface: "p
         <DropdownMenuItem disabled={display === null} onSelect={() => display && void copy(display.body, "Markdown copied")}>Copy Markdown</DropdownMenuItem>
         <DropdownMenuItem onSelect={() => void copy(taskPlanMarkdownLink(task.data?.key ?? taskKey), "Link copied")}>Copy link</DropdownMenuItem>
         <DropdownMenuItem onSelect={openTask}>Open task</DropdownMenuItem>
+        {surface === "page" ? <DropdownMenuItem onSelect={() => openPlanTab(panel, taskKey)}>Open in Plan tab</DropdownMenuItem> : null}
       </DropdownMenuContent>
     </DropdownMenu>
   );

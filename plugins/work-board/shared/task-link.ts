@@ -24,7 +24,7 @@ export function taskPlanMarkdownLink(key: string): string {
 /** Standing guidance for agents in bb projects linked to Work Board. */
 export const TASK_LINK_INSTRUCTIONS = `# Work Board task links
 
-When a reply to the person mentions a Work Board task, write its key as an inline Markdown link: [EXA-12](/plugins/work-board/work-board/task/EXA-12) (replace both EXA-12 with the real key). Clicking it opens the task in the thread side panel. Plain keys and these links are for bb chat only; GitHub, Slack and task comments use plain keys.
+When a reply to the person mentions a Work Board task, write its key as an inline Markdown link: [EXA-12](/plugins/work-board/work-board/task/EXA-12) (replace both EXA-12 with the real key). In a thread, clicking it opens a task tab in that thread’s right panel. A plan link opens a separate Plan tab. Plain keys and these links are for bb chat only; GitHub, Slack and task comments use plain keys.
 
 Before starting a task, read its dependencies with \`bb work-board dependency list KEY --json\`. Only Done satisfies a predecessor; canceled or reopened tasks remain blockers. Links warn without disabling commands: respect the ordering and report blockers.
 

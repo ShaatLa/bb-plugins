@@ -22,7 +22,7 @@ afterEach(async () => {
 });
 
 const planTab = () =>
-  app.tabs.find((candidate) => candidate.id === "plan" && candidate.context.kind === "thread") as unknown as { component: ComponentType<{ threadId: string; environment: null; params: unknown }> };
+  app.tabs.find((candidate) => candidate.id === "plan" && candidate.context.kind === "nav-panel") as unknown as { component: ComponentType<{ threadId: string; environment: null; params: unknown }> };
 const OWNER = { kind: "person", threadId: null, name: "You" };
 
 async function open(versions: string[] = [BODY]) {

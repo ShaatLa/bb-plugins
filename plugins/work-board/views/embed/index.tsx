@@ -1,12 +1,10 @@
 import { TaskStatusesProvider, useTaskStatuses } from "../../shell/task-statuses.js";
 import { statusLabel } from "../../shared/statuses.js";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { PluginMessageDirectiveProps } from "@get-bb/plugin-sdk";
 import {
-  experimental_useAppPanel,
-  experimental_useFixedTabTarget,
-  type ExperimentalThreadTabProps,
   useBbNavigate,
+  experimental_useAppPanel,
   useRealtime,
   useRpc,
   useSdk,
@@ -35,16 +33,18 @@ import { BoardView } from "../board/index.js";
 import { OpenInTasksButton } from "../../components/open-in-tasks-button.js";
 import { DetailView } from "../detail/index.js";
 import { PlanView } from "../plan/plan-view.js";
+import { HostedPlanScope, retainPlanEditRequest, invalidateHostedPlanIntent, releaseHostedPlanScope } from "../plan/open.js";
 import { PRIORITY_LABELS } from "../list/lib.js";
 import { StatusIcon } from "../list/icons.js";
+import { openTaskTab } from "./task-tab.js";
 
-const TASK_KEY_PATTERN = /^[A-Za-z][A-Za-z0-9]{0,9}-\d+$/;
+export const TASK_KEY_PATTERN = /^[A-Za-z][A-Za-z0-9]{0,9}-\d+$/;
 
 type TaskTabTarget = { taskKey: string };
 
 const PANEL_ROUTE_KEY = (threadId: string) => `work-board:thread-panel-route:${threadId}`;
 
-/** What the thread's Work Board tab last showed in this app session. */
+/** The route last shown by a hosted board in this app session. */
 function loadPanelRoute(threadId: string): TasksRoute | null {
   try {
     const value: unknown = JSON.parse(sessionStorage.getItem(PANEL_ROUTE_KEY(threadId)) ?? "null");
@@ -63,17 +63,6 @@ function savePanelRoute(threadId: string, route: TasksRoute) {
     sessionStorage.setItem(PANEL_ROUTE_KEY(threadId), JSON.stringify(route));
   } catch {}
 }
-/** The fixed Work Board tab of the thread side panel; a target opens one task in it. */
-export const TASK_TAB = {
-  id: "task",
-  context: { kind: "thread" },
-  availability: "fixed",
-  experimental_target: {
-    validate: (value: unknown): value is TaskTabTarget =>
-      isRecord(value) && typeof value.taskKey === "string" && TASK_KEY_PATTERN.test(value.taskKey),
-  },
-} as const;
-
 type TaskEmbedState =
   | { kind: "loading" }
   | { kind: "found"; task: Task }
@@ -167,13 +156,13 @@ function embedAriaLabel(task: Task, label = statusLabel(task.status)): string {
   if (task.priority !== "none") {
     parts.push(`${PRIORITY_LABELS[task.priority].toLowerCase()} priority`);
   }
-  return `${parts.join(", ")} — open in side panel`;
+  return `${parts.join(", ")} — open task tab`;
 }
 
 function TaskDirectiveCardContent({ attributes }: PluginMessageDirectiveProps) {
   const { label: taskStatusLabel } = useTaskStatuses();
+  const panel = experimental_useAppPanel();
   const navigate = useBbNavigate();
-  const appPanel = experimental_useAppPanel();
   const taskKey = attributes.key?.trim() ?? "";
   const fallbackTitle = attributes.title?.trim() || null;
   const validKey = TASK_KEY_PATTERN.test(taskKey);
@@ -253,13 +242,8 @@ function TaskDirectiveCardContent({ attributes }: PluginMessageDirectiveProps) {
   }
 
   const { task } = state;
-  const openInSidePanel = () => {
-    const opened = appPanel.openTab({ tab: TASK_TAB, target: { taskKey: task.key } });
-    if (!opened) {
-      navigate.toPluginPanel(PANEL_PATH, {
-        subPath: taskDetailSubPath(task.key),
-      });
-    }
+  const openInWorkBoard = () => {
+    if (!openTaskTab(panel, task.key)) navigate.toPluginPanel(PANEL_PATH, { subPath: taskDetailSubPath(task.key) });
   };
 
   return (
@@ -269,7 +253,7 @@ function TaskDirectiveCardContent({ attributes }: PluginMessageDirectiveProps) {
         className="flex min-w-0 flex-1 items-center gap-1.5 rounded-sm px-1 text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
         title={`${task.key} · ${task.title}`}
         aria-label={embedAriaLabel(task, taskStatusLabel(task.status, task.projectId))}
-        onClick={openInSidePanel}
+        onClick={openInWorkBoard}
       >
         <span aria-hidden>
           <StatusIcon projectId={task.projectId} status={task.status} />
@@ -287,10 +271,7 @@ function TaskDirectiveCardContent({ attributes }: PluginMessageDirectiveProps) {
           {task.title}
         </span>
       </button>
-      <OpenInTasksButton
-        label={`Open ${task.key} in Tasks`}
-        subPath={taskDetailSubPath(task.key)}
-      />
+      <Button variant="ghost" size="sm" aria-label={`Open ${task.key} task tab`} onClick={openInWorkBoard}>Open task</Button>
     </CardShell>
   );
 }
@@ -302,6 +283,7 @@ const requestedRoute = (request: NonNullable<OpenTaskRequest>): TasksRoute =>
 
 function ThreadBoardContent({ threadId, target = null }: { threadId: string; target?: OpenTaskRequest }) {
   const sdk = useSdk();
+  const hostedScope = useContext(HostedPlanScope);
   const navigate = useBbNavigate();
   const publicRpc = useRpc<typeof publicRpcContract>();
   const ownKeys = useTasksQuery(
@@ -314,12 +296,19 @@ function ThreadBoardContent({ threadId, target = null }: { threadId: string; tar
   );
   // A target is a one-shot "open this task" request: bb keeps it for the whole session until cleared,
   // so consume it, or every remount of the panel would reopen that task.
+  // Invalidate before any Plan body passive effect can start editing for a superseded request.
+  useLayoutEffect(() => {
+    if (target && hostedScope) invalidateHostedPlanIntent(hostedScope);
+  }, [target?.sequence, hostedScope]);
   useEffect(() => {
     if (!target) return;
     setRoute(requestedRoute(target));
     target.clear();
   }, [target?.sequence]);
-  useEffect(() => savePanelRoute(threadId, route), [threadId, route]);
+  useEffect(() => {
+    savePanelRoute(threadId, route);
+    if (hostedScope) retainPlanEditRequest(hostedScope, route.kind === "plan" ? route.taskKey : null);
+  }, [threadId, route, hostedScope]);
   const projects = useProjects();
   const threadProject = useTasksQuery(
     async () => (await sdk.threads.get({ threadId })).projectId,
@@ -333,7 +322,7 @@ function ThreadBoardContent({ threadId, target = null }: { threadId: string; tar
   );
   const navigation = useMemo<TasksNavigation>(() => ({
     go: (next, options) => {
-      // A plan reaches here only where the Plan tab cannot open, so it is shown in place.
+      // Hosted task and plan routes stay inside their host.
       if (next.kind === "task" || next.kind === "project" || next.kind === "plan") setRoute(next);
       else navigate.toPluginPanel(PANEL_PATH, {
         subPath: tasksRouteToSubPath(next),
@@ -423,19 +412,17 @@ function ThreadBoardContent({ threadId, target = null }: { threadId: string; tar
   );
 }
 
-/** The thread's board and task detail, shared by the thread side panel tab and host nodes in other plugins' UI. */
+/** A thread's board and task detail inside a host node in another plugin. */
 export function ThreadBoard({ threadId, target = null }: { threadId: string; target?: OpenTaskRequest }) {
+  const scope = useId();
+  useEffect(() => () => releaseHostedPlanScope(scope), [scope]);
   return (
-    <DialogScope className="relative h-full min-h-0">
+    <HostedPlanScope.Provider value={scope}><DialogScope className="relative h-full min-h-0">
       <TasksRefreshProvider>
         <TaskStatusesProvider><ThreadBoardContent key={threadId} threadId={threadId} target={target} /></TaskStatusesProvider>
       </TasksRefreshProvider>
-    </DialogScope>
+    </DialogScope></HostedPlanScope.Provider>
   );
-}
-
-export function TaskEmbedPanel(props: ExperimentalThreadTabProps) {
-  return <ThreadBoard threadId={props.threadId} target={experimental_useFixedTabTarget(TASK_TAB)} />;
 }
 
 export function TaskDirectiveCard(props: PluginMessageDirectiveProps) {

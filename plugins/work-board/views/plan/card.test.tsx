@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
+import type { ComponentType } from "react";
 import { cleanup, fireEvent, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { FakePluginHarness } from "@get-bb/plugin-sdk/testing";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
-import { requestPlanEdit, takePlanEditRequest } from "./open";
+import { requestPlanEdit, takePlanEditRequest, threadPlanScope } from "./open";
 import { createPlanStore } from "../../plans/store";
 import { BODY, setupPlanHost } from "./test-setup";
 
@@ -103,36 +104,61 @@ describe("Plan card in the task detail", () => {
     expect(plan.getByText("Approved")).toBeTruthy();
   });
 
-  it("opens the plan tab with the task key as params and a title", async () => {
+  it("opens the plan in the Work Board page", async () => {
     const openTab = vi.fn(() => true);
     const host = openDetail(openTab);
     await host.save({ baseVersion: 0, body: BODY });
     fireEvent.click(await (await card(host.slot)).findByRole("button", { name: "Open plan for EXA-1" }));
-    expect(openTab).toHaveBeenCalledTimes(1);
-    expect(openTab).toHaveBeenCalledWith({
-      tab: expect.objectContaining({ id: "plan", availability: "action" }),
-      params: { taskKey: "EXA-1" },
-      title: "Plan · EXA-1",
-    });
-    expect(host.slot.navigateCalls).toEqual([]);
-  });
-
-  it("tries the Work Board page's tab when the thread tab is declined, then the plan route", async () => {
-    const openTab = vi.fn((options: { tab: { context: { kind: string } } }) => options.tab.context.kind === "nav-panel");
-    const host = openDetail(openTab as never);
-    await host.save({ baseVersion: 0, body: BODY });
-    fireEvent.click(await (await card(host.slot)).findByRole("button", { name: "Open plan for EXA-1" }));
-    expect(openTab.mock.calls.map(([options]) => options.tab.context)).toEqual([{ kind: "thread" }, { kind: "nav-panel", panelId: "work-board" }]);
-    expect(host.slot.navigateCalls).toEqual([]);
-  });
-
-  it("navigates to the plan route when there is no side panel", async () => {
-    const openTab = vi.fn(() => false);
-    const host = openDetail(openTab);
-    await host.save({ baseVersion: 0, body: BODY });
-    fireEvent.click(await (await card(host.slot)).findByRole("button", { name: "Open plan for EXA-1" }));
-    expect(openTab).toHaveBeenCalledTimes(2);
+    expect(openTab).not.toHaveBeenCalled();
     expect(host.slot.navigateCalls).toContainEqual({ method: "toPluginPanel", path: "work-board", options: { subPath: "task/EXA-1/plan" } });
+  });
+
+  it("opens a saved plan through the registered thread task tab", async () => {
+    const host = setupPlanHost(harnesses);
+    await host.save({ baseVersion: 0, body: BODY });
+    const openTab = vi.fn(() => true);
+    const tab = app.tabs.find(candidate => candidate.id === "task-detail" && candidate.context.kind === "thread") as unknown as { component: ComponentType<{ threadId: string; environment: null; params: { taskKey: string } }> };
+    const slot = renderSlot(tab, { threadId: "thr_a", environment: null, params: { taskKey: "EXA-1" } }, { rpc: host.rpc, experimental_panel: { openTab } });
+    fireEvent.click(await slot.findByRole("button", { name: "Open plan for EXA-1" }));
+    expect(openTab).toHaveBeenCalledWith({ tab: expect.objectContaining({ id: "plan", context: { kind: "thread" } }), params: { taskKey: "EXA-1" }, title: "Plan · EXA-1" });
+  });
+
+  it("scopes Write plan intent to the initiating thread and task", async () => {
+    const host = setupPlanHost(harnesses);
+    const openTab = vi.fn(() => true);
+    const tab = app.tabs.find(candidate => candidate.id === "task-detail" && candidate.context.kind === "thread") as unknown as { component: ComponentType<{ threadId: string; environment: null; params: { taskKey: string } }> };
+    const slot = renderSlot(tab, { threadId: "thr_a", environment: null, params: { taskKey: "EXA-1" } }, { rpc: host.rpc, experimental_panel: { openTab } });
+    fireEvent.click(await slot.findByRole("button", { name: "Write plan" }));
+    expect(openTab).toHaveBeenCalledWith(expect.objectContaining({ tab: expect.objectContaining({ id: "plan" }), params: { taskKey: "EXA-1" } }));
+    expect(takePlanEditRequest("EXA-1", threadPlanScope("thr_b", "EXA-1"))).toBe(false);
+    expect(takePlanEditRequest("EXA-1")).toBe(false);
+    expect(takePlanEditRequest("EXA-1", threadPlanScope("thr_a", "EXA-1"))).toBe(true);
+    expect(takePlanEditRequest("EXA-1", threadPlanScope("thr_a", "EXA-1"))).toBe(false);
+  });
+
+  it("falls back only to the uniquely mounted native controller for the originating thread", async () => {
+    const host = setupPlanHost(harnesses);
+    const segment = app.threadContextSegments.find(item => item.id === "thread-panel-controller")!;
+    function Registration({ threadId }: { threadId: string }) {
+      segment.useVisible!({ threadId, projectId: "proj_1", environment: null });
+      return null;
+    }
+    const a = vi.fn(() => true), b = vi.fn(() => true), local = vi.fn(() => false);
+    const regA = renderSlot({ component: Registration }, { threadId: "thr_a" }, { experimental_panel: { openTab: a } });
+    const regB = renderSlot({ component: Registration }, { threadId: "thr_b" }, { experimental_panel: { openTab: b } });
+    const tab = app.tabs.find(candidate => candidate.id === "task-detail" && candidate.context.kind === "thread") as unknown as { component: ComponentType<{ threadId: string; environment: null; params: { taskKey: string } }> };
+    const slot = renderSlot(tab, { threadId: "thr_a", environment: null, params: { taskKey: "EXA-1" } }, { rpc: host.rpc, experimental_panel: { openTab: local } });
+    fireEvent.click(await slot.findByRole("button", { name: "Write plan" }));
+    expect(local).toHaveBeenCalledOnce(); expect(a).toHaveBeenCalledOnce(); expect(b).not.toHaveBeenCalled();
+    expect(takePlanEditRequest("EXA-1", threadPlanScope("thr_a", "EXA-1"))).toBe(true);
+    const duplicate = renderSlot({ component: Registration }, { threadId: "thr_a" }, { experimental_panel: { openTab: vi.fn(() => true) } });
+    fireEvent.click(slot.getByRole("button", { name: "Write plan" }));
+    expect(a).toHaveBeenCalledOnce();
+    expect(takePlanEditRequest("EXA-1", threadPlanScope("thr_a", "EXA-1"))).toBe(false);
+    duplicate.unmount(); regA.unmount(); regB.unmount();
+    fireEvent.click(slot.getByRole("button", { name: "Write plan" }));
+    expect(a).toHaveBeenCalledOnce(); expect(b).not.toHaveBeenCalled();
+    expect(takePlanEditRequest("EXA-1", threadPlanScope("thr_a", "EXA-1"))).toBe(false);
   });
 
   it("copies the plan link as Markdown from the icon button without opening the plan", async () => {
@@ -148,7 +174,8 @@ describe("Plan card in the task detail", () => {
     const openTab = vi.fn(() => true);
     const host = openDetail(openTab);
     fireEvent.click(await (await card(host.slot)).findByRole("button", { name: "Write plan" }));
-    expect(openTab).toHaveBeenCalledWith(expect.objectContaining({ params: { taskKey: "EXA-1" } }));
+    expect(openTab).not.toHaveBeenCalled();
+    expect(host.slot.navigateCalls).toContainEqual({ method: "toPluginPanel", path: "work-board", options: { subPath: "task/EXA-1/plan" } });
     expect(takePlanEditRequest("EXA-1")).toBe(true);
     requestPlanEdit("EXA-1");
   });

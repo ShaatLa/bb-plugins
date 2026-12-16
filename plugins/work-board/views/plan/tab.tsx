@@ -2,6 +2,7 @@ import { DialogScope } from "@/components/ui/dialog";
 import { TasksRefreshProvider } from "../../shell/refresh.js";
 import { TaskStatusesProvider } from "../../shell/task-statuses.js";
 import { PlanView } from "./plan-view.js";
+import { ThreadPlanScope } from "./open.js";
 
 function isTaskKeyParam(params: unknown): params is { taskKey: string } {
   return typeof params === "object" && params !== null && typeof (params as { taskKey?: unknown }).taskKey === "string" && (params as { taskKey: string }).taskKey !== "";
@@ -21,4 +22,8 @@ export function PlanTabPanel({ params }: { params: unknown }) {
       </TasksRefreshProvider>
     </DialogScope>
   );
+}
+
+export function ThreadPlanTabPanel({ threadId, params }: { threadId: string; params: unknown }) {
+  return <ThreadPlanScope.Provider value={threadId}><PlanTabPanel params={params} /></ThreadPlanScope.Provider>;
 }

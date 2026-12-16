@@ -1,4 +1,6 @@
-import type { ComponentType } from "react";
+import { createElement, type ComponentType } from "react";
+import { experimental_useFixedTabTarget } from "@get-bb/plugin-sdk/app";
+import { ThreadBoard } from "./views/embed/index.js";
 import type { ExperimentalThreadTabProps, PluginNavPanelProps } from "@get-bb/plugin-sdk/app";
 import type { Task } from "./shared/contract.js";
 
@@ -59,12 +61,10 @@ export function createMemoryStorage(
   };
 }
 
-/** The fixed Work Board tab of the thread side panel. */
-export function taskTab(app: { tabs: readonly { id: string; context: { kind: string } }[] }) {
-  const tab = app.tabs.find((candidate) => candidate.id === "task" && candidate.context.kind === "thread");
-  if (!tab) throw new Error("Work Board thread tab is not registered");
-  // The collector types tabs as a union of contexts; this one is the thread tab.
-  return tab as unknown as { component: ComponentType<ExperimentalThreadTabProps>; layout?: "flush" | "padded" };
+/** Render the retained hosted board with a test-only request adapter. */
+export function taskTab(_app: unknown) {
+  const descriptor = { id: "task", context: { kind: "thread" }, availability: "fixed", experimental_target: { validate: (v: unknown): v is { taskKey: string } => typeof v === "object" && v !== null && typeof (v as { taskKey?: unknown }).taskKey === "string" } } as const;
+  return { layout: "flush" as const, component: (props: ExperimentalThreadTabProps) => createElement(ThreadBoard, { threadId: props.threadId, target: experimental_useFixedTabTarget(descriptor) }) };
 }
 
 /** Fakes the GitHub PR Status keyed `pullRequests` read from a per-environment lookup. */

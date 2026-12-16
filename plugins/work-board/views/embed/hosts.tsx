@@ -1,8 +1,8 @@
 import { openSeparateLink, separateLinkUrl } from "../../components/markdown-links";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { TASK_TAB, ThreadBoard, type OpenTaskRequest } from "./index.js";
-import { TASK_LINK } from "../../components/task-link-interceptor.js";
+import { TASK_KEY_PATTERN, ThreadBoard, type OpenTaskRequest } from "./index.js";
+const TASK_LINK = /^\/plugins\/work-board\/work-board\/task\/([^/?#]+)(\/plan(?![^/?#]))?/;
 
 /**
  * Another plugin's UI asks for Work Board's board by rendering an empty
@@ -30,7 +30,7 @@ type Host = { element: HTMLElement; threadId: string; request: HostRequest | nul
 
 function readRequest(element: HTMLElement): HostRequest | null {
   const taskKey = element.getAttribute(HOST_TASK_ATTRIBUTE) ?? "";
-  if (!TASK_TAB.experimental_target.validate({ taskKey })) return null;
+  if (!TASK_KEY_PATTERN.test(taskKey)) return null;
   return { taskKey, request: element.getAttribute(HOST_REQUEST_ATTRIBUTE) ?? "", view: element.getAttribute(HOST_VIEW_ATTRIBUTE) === "plan" ? "plan" : undefined };
 }
 
@@ -102,7 +102,7 @@ function taskLink(href: string): { taskKey: string; view: "plan" | undefined } |
   if (!match) return null;
   let taskKey: string;
   try { taskKey = decodeURIComponent(match[1]!); } catch { return null; }
-  return TASK_TAB.experimental_target.validate({ taskKey }) ? { taskKey, view: match[2] ? "plan" : undefined } : null;
+  return TASK_KEY_PATTERN.test(taskKey) ? { taskKey, view: match[2] ? "plan" : undefined } : null;
 }
 
 let nextHostKey = 0;

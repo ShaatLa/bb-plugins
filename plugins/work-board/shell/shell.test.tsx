@@ -465,13 +465,23 @@ describe("kanban side panel", () => {
     await slot.findByText("Updated on the board");
   });
 
+  it("opens the recap request from Kanban in the central plan route", async () => {
+    const task = makeTask({ title: "Awaiting overview" });
+    const slot = renderSlot({ component: kanbanTab.component }, { subPath: PROJECT_ID }, { rpc: seededRpc({
+      listTasks: () => ({ tasks: [task] }),
+      questionCounts: () => ({ counts: [{ taskId: task.id, unanswered: 0, decisions: 0, checks: 0, waitingOnOwner: true, recapWaiting: true, newestUnansweredAt: null }] }),
+    }) });
+    fireEvent.click(await slot.findByTestId("recap-request"));
+    expect(slot.navigateCalls).toContainEqual({ method: "toPluginPanel", path: "work-board", options: { subPath: "task/TSK-1/plan" } });
+  });
+
   describe("project picker", () => {
     const other = { ...project, id: OTHER_PROJECT_ID, name: "Other Board", prefix: "OTH", color: "red" };
     const twoProjects = () => seededRpc({ listProjects: () => ({ projects: [project, other] }) });
     const openPanel = (subPath: string, rpc = twoProjects()) => renderSlot({ component: kanbanTab.component }, { subPath }, { rpc });
     const rerenderPanel = (slot: ReturnType<typeof openPanel>, subPath: string) => slot.lifecycle.rerender(<kanbanTab.component subPath={subPath} />);
     const picker = (slot: ReturnType<typeof openPanel>) => slot.findByRole("button", { name: "Board project" });
-    const shown = async (slot: ReturnType<typeof openPanel>, name: string) => { await waitFor(() => expect(within(slot.getByRole("region", { name: "Project kanban" })).getByRole("button", { name: "Board project" }).textContent).toContain(name)); };
+    const shown = async (slot: ReturnType<typeof openPanel>, name: string) => { await waitFor(() => expect(within(within(slot.container).getByRole("region", { name: "Project kanban" })).getByRole("button", { name: "Board project" }).textContent).toContain(name)); };
     const choose = async (slot: ReturnType<typeof openPanel>, name: string) => {
       fireEvent.keyDown(await picker(slot), { key: "ArrowDown" });
       fireEvent.click(await slot.findByRole("menuitem", { name }));
@@ -549,7 +559,7 @@ describe("kanban side panel", () => {
     const openPanel = (subPath: string) => renderSlot({ component: kanbanTab.component }, { subPath }, { rpc: rpc() });
     const rerender = (slot: ReturnType<typeof openPanel>, subPath: string) => slot.lifecycle.rerender(<kanbanTab.component subPath={subPath} />);
     const region = (slot: ReturnType<typeof openPanel>) => slot.findByRole("region", { name: "Project kanban" });
-    const shown = async (slot: ReturnType<typeof openPanel>, name: string) => { await waitFor(() => expect(within(slot.getByRole("region", { name: "Project kanban" })).getByRole("button", { name: "Board project" }).textContent).toContain(name)); };
+    const shown = async (slot: ReturnType<typeof openPanel>, name: string) => { await waitFor(() => expect(within(within(slot.container).getByRole("region", { name: "Project kanban" })).getByRole("button", { name: "Board project" }).textContent).toContain(name)); };
     const openFirst = async (slot: ReturnType<typeof openPanel>) => {
       fireEvent.click(await within(await region(slot)).findByText("First card"));
       return slot.findByRole("textbox", { name: "Task title" });
@@ -634,20 +644,21 @@ describe("kanban side panel", () => {
       expect(stored()).toMatchObject({ open: { kind: "task", taskKey: "TSK-1" } });
     });
 
-    it("shows a plan in the panel, and Back from it stores its task, so a remount shows the task and Back from that shows the board", async () => {
+    it("returns from a saved plan to its task and then to the board after remount", async () => {
       storeKanbanChoice({ projectId: PROJECT_ID, followed: PROJECT_ID, open: { kind: "plan", taskKey: "TSK-1" } });
       const slot = openPanel(PROJECT_ID);
-      fireEvent.click(await slot.findByRole("button", { name: "Back to TSK-1" }));
-      await waitFor(() => expect(stored()).toMatchObject({ open: { kind: "task", taskKey: "TSK-1" } }));
-      slot.lifecycle.unmount();
+      await within(slot.container).findByRole("button", { name: "Back to TSK-1" });
+      slot.unmount();
       const again = openPanel(PROJECT_ID);
-      expect(await again.findByRole("textbox", { name: "Task title" })).toBeTruthy();
-      fireEvent.click(await again.findByRole("button", { name: "Back to board" }));
+      fireEvent.click(await within(again.container).findByRole("button", { name: "Back to TSK-1" }));
+      await within(again.container).findByRole("button", { name: "Back to board" });
+      expect(stored()).toMatchObject({ open: { kind: "task", taskKey: "TSK-1" } });
+      fireEvent.click(within(again.container).getByRole("button", { name: "Back to board" }));
       await shown(again, "Tasks Plugin");
-      again.lifecycle.unmount();
+      expect(stored()?.open).toBeUndefined();
+      again.unmount();
       const board = openPanel(PROJECT_ID);
       await shown(board, "Tasks Plugin");
-      expect(stored()?.open).toBeUndefined();
     });
 
     it("ignores a malformed open value and shows the board", async () => {

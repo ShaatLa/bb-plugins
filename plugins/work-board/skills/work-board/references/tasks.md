@@ -149,7 +149,7 @@ Fixed in [ABC-12](/plugins/work-board/work-board/task/ABC-12).
 ```
 
 `bb work-board show KEY` and `create` print this link (`link` in `--json`).
-In a thread, clicking it opens the task in the side panel's Work Board tab. Use it only in bb chat; GitHub, Slack and task
+In a thread, clicking it opens a task tab in that thread’s right panel. A plan link opens a separate Plan tab. Use it only in bb chat; GitHub, Slack and task
 comments take plain keys.
 
 When the person needs the live status card, emit this leaf directive on its
@@ -161,8 +161,7 @@ own line instead:
 
 `key` is required. Optionally add `title="…"` as a display fallback shown
 while the card loads and when the key no longer resolves. The card shows the
-live status, title, and priority, opens the task in the thread side panel's
-Work Board tab, and links to the full Work Board page. Emit one directive per
+live status, title, and priority, opens a task tab in that thread’s right panel. A plan link opens a separate Plan tab. Emit one directive per
 line; each renders its own card.
 
 `bb work-board show KEY` and `create` print this link ready to copy. Use `::task{key="EXA-12"}` on its own line only when the person needs the live status card.

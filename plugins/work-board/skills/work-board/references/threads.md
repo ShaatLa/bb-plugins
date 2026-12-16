@@ -14,9 +14,9 @@ Use `bb work-board dispatch ABC-12 --thread thr_existing` to send task context w
 
 Settings → Work Board → General exposes the shared `defaultScreen`: `last-project-board` (default), `last-project-list`, `all`, or `active`. Change it through General, or with `bb plugin config work-board set startScreen <value>` (the `getBoardPreferences` / `setBoardPreferences` RPCs still work). The last selected project is remembered in this device's browser storage. The default applies when opening Tasks at its root; explicit project and task links keep their targets.
 
-## Kanban in the side panel
+## Kanban on the Work Board page
 
-On the Tasks page the project (and task) header's `Board | List` toggle switches the main area between the full-width board (the default) and the list. The native `Kanban` tab beside Browser and Terminal is independent and opens from the panel's tab strip. The tab follows the current project, including when viewing one of its tasks; all-tasks screens use the last selected or first available project. Board edits and task changes refresh both views through realtime.
+On the Tasks page the project (and task) header's `Board | List` toggle switches the main area between the full-width board (the default) and the list. The Work Board page `Kanban` tab is independent and opens from the panel's tab strip. The tab follows the current project, including when viewing one of its tasks; all-tasks screens use the last selected or first available project. Board edits and task changes refresh both views through realtime.
 
 ## Default existing thread
 

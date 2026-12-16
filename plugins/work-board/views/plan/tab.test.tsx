@@ -16,7 +16,7 @@ afterEach(async () => {
   await Promise.all(harnesses.splice(0).map((harness) => harness.dispose()));
 });
 
-const planTab = (context: "thread" | "nav-panel" = "thread") => {
+const planTab = (context: "thread" | "nav-panel" = "nav-panel") => {
   const tab = app.tabs.find((candidate) => candidate.id === "plan" && candidate.context.kind === context);
   // The collector types tabs as a union of contexts; the plan tab's props are the same in both.
   return tab as unknown as { component: ComponentType<{ threadId: string; environment: null; params: unknown }>; availability: string };
@@ -40,9 +40,21 @@ async function pickVersion(slot: Awaited<ReturnType<typeof open>>["slot"], label
 }
 
 describe("Plan tab", () => {
-  it("is an action tab in both contexts", () => {
+  it("registers the thread and page Plan tabs", () => {
     expect(planTab("thread").availability).toBe("action");
     expect(planTab("nav-panel").availability).toBe("action");
+  });
+
+  it("opens a page Plan tab from the central plan with the task params", async () => {
+    const host = setupPlanHost(harnesses);
+    await host.save({ baseVersion: 0, body: BODY });
+    const openTab = vi.fn(() => true);
+    const main = renderSlot(app.navPanels[0]!, { subPath: "task/EXA-1/plan" }, { rpc: host.rpc, experimental_panel: { openTab } });
+    fireEvent.keyDown(await main.findByRole("button", { name: "Plan actions" }), { key: "Enter" });
+    fireEvent.click(await main.findByText("Open in Plan tab"));
+    expect(openTab).toHaveBeenCalledWith({ tab: expect.objectContaining({ id: "plan", context: { kind: "nav-panel", panelId: "work-board" } }), params: { taskKey: "EXA-1" }, title: "Plan · EXA-1" });
+    const tab = renderSlot(planTab(), { threadId: "thr_1", environment: null, params: { taskKey: "EXA-1" } }, { rpc: host.rpc });
+    await waitFor(() => expect(rendered(tab)).toContain("Release plan"));
   });
 
   it("renders the plan read-only with the task, state and version", async () => {

@@ -5,10 +5,12 @@ import { useOpenTasksBadge } from "./shell/open-tasks-badge.js";
 import { TasksNavigationPanel } from "./shell/navigation-panel.js";
 import { KanbanGlyph, KanbanPanel, KANBAN_ICON, KANBAN_TAB } from "./shell/kanban-panel.js";
 import { PLAN_NAV_TAB, PLAN_THREAD_TAB } from "./views/plan/open.js";
-import { PlanTabPanel } from "./views/plan/tab.js";
-import { TASK_TAB, TaskDirectiveCard, TaskEmbedPanel } from "./views/embed/index.js";
+import { PlanTabPanel, ThreadPlanTabPanel } from "./views/plan/tab.js";
+import { TASK_DETAIL_TAB, TaskDetailTab } from "./views/embed/task-tab.js";
+import { useThreadPanelRegistration } from "./components/thread-panel-controller.js";
+import { TaskLinkMarker } from "./components/task-link-interceptor.js";
+import { TaskDirectiveCard } from "./views/embed/index.js";
 import { WorkBoardHosts } from "./views/embed/hosts.js";
-import { useTaskLinkInterception } from "./components/task-link-interceptor.js";
 import { StatusGlyph } from "./components/status-icon.js";
 import { STATUS_ICONS, STATUS_ICON_NAME_PREFIX } from "./shared/statuses.js";
 
@@ -31,7 +33,7 @@ export default definePluginApp((app) => {
     component: TasksAppShell,
     experimental_useBadge: useOpenTasksBadge,
   });
-  // Tab ids stay "navigation", "kanban" and "task" so saved panel layouts survive.
+  // Page tab ids stay stable so saved page layouts survive.
   app.slots.experimental_tab({
     context: { kind: "nav-panel", panelId: "work-board" },
     availability: "fixed",
@@ -48,24 +50,11 @@ export default definePluginApp((app) => {
     component: KanbanPanel,
     layout: "flush",
   });
-  app.slots.experimental_tab({
-    ...TASK_TAB,
-    title: "Work Board",
-    icon: KANBAN_ICON,
-    component: TaskEmbedPanel,
-    layout: "flush",
-  });
-  // One Plan tab per task (params.taskKey), in a thread's side panel and in the Work Board page's.
-  for (const tab of [PLAN_THREAD_TAB, PLAN_NAV_TAB])
-    app.slots.experimental_tab({ ...tab, title: "Plan", icon: "FileText", component: PlanTabPanel, layout: "flush" });
-  // Never shown: its useVisible hook hosts the chat task-link click handler inside each thread.
-  app.slots.experimental_threadContextSegment({
-    id: "task-links",
-    title: "Work Board task links",
-    group: "9_work-board",
-    summary: () => null,
-    useVisible: useTaskLinkInterception,
-  });
+  app.slots.experimental_tab({ ...PLAN_NAV_TAB, title: "Plan", icon: "FileText", component: PlanTabPanel, layout: "flush" });
+  app.slots.experimental_tab({ ...PLAN_THREAD_TAB, title: "Plan", icon: "FileText", component: ThreadPlanTabPanel, layout: "flush" });
+  app.slots.experimental_tab({ ...TASK_DETAIL_TAB, title: "Task", icon: "ListTodo", component: TaskDetailTab, layout: "flush" });
+  app.slots.experimental_threadContextSegment({ id: "thread-panel-controller", title: "Work Board", group: "9_work-board", summary: () => null, useVisible: useThreadPanelRegistration });
+  app.slots.experimental_messageMetadata({ id: "task-links", component: TaskLinkMarker });
   app.slots.messageDirective({ id: "task", component: TaskDirectiveCard });
   app.slots.experimental_appOverlay({ id: "board-hosts", component: WorkBoardHosts });
 });

@@ -6,6 +6,8 @@ import { makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { makeTask, rpcInput, taskTab } from "../../test-fixtures.js";
 import { resetTaskDatasetCachesForTest, taskDatasetSnapshot } from "../../shell/task-dataset";
 import { claimQuerySnapshotRevision, writeQuerySnapshot } from "../../shell/query-snapshot";
+import * as planOpen from "../plan/open";
+import { setupPlanHost } from "../plan/test-setup.js";
 import { loadListPreference, storeListPreference } from "../list/list-preference.js";
 
 if (!globalThis.ResizeObserver) {
@@ -81,7 +83,7 @@ describe("Task directive card", () => {
     );
 
     const main = await slot.findByRole("button", {
-      name: "TSK-4 — Ship task embeds, in progress, high priority — open in side panel",
+      name: "TSK-4 — Ship task embeds, in progress, high priority — open task tab",
     });
     expect(main).toBeTruthy();
     expect(slot.rpcCalls).toContainEqual({
@@ -100,31 +102,16 @@ describe("Task directive card", () => {
       },
     );
     const main = await slot.findByRole("button", {
-      name: "TSK-4 — Ship task embeds, in progress — open in side panel",
+      name: "TSK-4 — Ship task embeds, in progress — open task tab",
     });
     expect(main.querySelectorAll("svg")).toHaveLength(1);
   });
 
-  it("opens the side panel on primary click and the Tasks app from the arrow", async () => {
+  it("opens the thread task tab on primary click", async () => {
     const openTab = vi.fn(() => true);
-    const slot = renderSlot(
-      app.messageDirectives[0]!,
-      directiveProps({ key: "TSK-4" }),
-      { experimental_panel: { openTab }, rpc: { getTaskByKey: () => ({ task }) } },
-    );
-
+    const slot = renderSlot(app.messageDirectives[0]!, directiveProps({ key: "TSK-4" }), { experimental_panel: { openTab }, rpc: { getTaskByKey: () => ({ task }) } });
     fireEvent.click(await slot.findByText("Ship task embeds"));
-    expect(openTab).toHaveBeenCalledWith({
-      tab: expect.objectContaining({ id: "task", context: { kind: "thread" }, availability: "fixed" }),
-      target: { taskKey: "TSK-4" },
-    });
-
-    fireEvent.click(slot.getByRole("button", { name: "Open TSK-4 in Tasks" }));
-    expect(slot.navigateCalls).toContainEqual({
-      method: "toPluginPanel",
-      path: "work-board",
-      options: { subPath: "task/TSK-4" },
-    });
+    expect(openTab).toHaveBeenCalledWith({ tab: expect.objectContaining({ id: "task-detail" }), params: { taskKey: "TSK-4" }, title: "TSK-4" });
   });
 
   it("falls back to the Tasks app when no side panel is available", async () => {
@@ -1205,6 +1192,85 @@ describe("Task requests from a board host", () => {
   const showsTask = (host: HTMLElement) => !!host.querySelector('[aria-label="Back to project board"]');
   const showsPlan = (host: HTMLElement) => [...host.querySelectorAll("button")].some((button) => button.textContent === `Back to ${task.key}`);
   const showsBoard = (host: HTMLElement) => !showsTask(host) && !showsPlan(host) && host.textContent!.includes("Linked project board");
+
+  it("isolates Write plan between two actual hosted boards for the same task", async () => {
+    const harnesses: import("@get-bb/plugin-sdk/testing").FakePluginHarness[] = [];
+    const fixture = setupPlanHost(harnesses);
+    const hosts = ["task", "plan"].map((view, index) => {
+      const node = document.createElement("div");
+      node.setAttribute("data-work-board-host", "board");
+      node.setAttribute("data-thread-id", `thr_host_${index}`);
+      node.setAttribute("data-task-key", fixture.task.key);
+      node.setAttribute("data-task-request", "1");
+      if (view === "plan") node.setAttribute("data-task-view", "plan");
+      document.body.appendChild(node);
+      return node;
+    });
+    const view = renderSlot(overlay(), {}, {
+      sdk: { threads: { get: async () => makeThreadResponse({ id: "thr_host_0", projectId: "proj_thread" }) } },
+      rpc: { ...fixture.rpc, threadTasks: () => ({ tasks: [] }) },
+    });
+    try {
+      const first = within(hosts[0]!);
+      const second = within(hosts[1]!);
+      await second.findByText("No plan yet");
+      fireEvent.click(await first.findByRole("button", { name: "Write plan" }));
+      await first.findByRole("textbox", { name: "Plan Markdown" });
+      expect(second.queryByRole("textbox", { name: "Plan Markdown" })).toBeNull();
+    } finally {
+      view.unmount();
+      hosts.forEach(host => host.remove());
+      await Promise.all(harnesses.map(harness => harness.dispose()));
+    }
+  });
+
+  it.each(["task", "overview"] as const)("discards hosted Write intent after a same-key read during delayed %s lookup", async delayed => {
+    const harnesses: import("@get-bb/plugin-sdk/testing").FakePluginHarness[] = [];
+    const invalidate = vi.spyOn(planOpen, "invalidateHostedPlanIntent");
+    const fixture = setupPlanHost(harnesses);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let delay = false, blocked = 0;
+    const rpc = { ...fixture.rpc, threadTasks: () => ({ tasks: [] }), listTaskPlanVersions: async (input: unknown) => {
+      if (delay && delayed === "overview") { blocked++; await gate; }
+      return fixture.rpc.listTaskPlanVersions!(input);
+    }, getTaskByKey: async (input: unknown) => {
+      if (delay && delayed === "task") { blocked++; await gate; }
+      return fixture.rpc.getTaskByKey!(input);
+    } };
+    const { host, set, cleanup } = mount({ "data-thread-id": "thr_1", "data-task-key": fixture.task.key, "data-task-request": "1" }, rpc);
+    try {
+      const inside = within(host);
+      await inside.findByText("No plan yet");
+      await waitFor(() => expect(invalidate).toHaveBeenCalledTimes(1));
+      delay = true;
+      fireEvent.click(await inside.findByRole("button", { name: "Write plan" }));
+      await waitFor(() => expect(blocked).toBeGreaterThan(0));
+      set({ "data-task-request": "2", "data-task-view": "plan" });
+      await inside.findByRole("button", { name: `Back to ${fixture.task.key}` });
+      await waitFor(() => expect(invalidate).toHaveBeenCalledTimes(2));
+      release();
+      await inside.findByText("No plan yet");
+      expect(inside.queryByRole("textbox", { name: "Plan Markdown" })).toBeNull();
+    } finally { release(); cleanup(); invalidate.mockRestore(); await Promise.all(harnesses.map(harness => harness.dispose())); }
+  });
+
+  it("preserves text already being edited when a host reopens the same plan", async () => {
+    const harnesses: import("@get-bb/plugin-sdk/testing").FakePluginHarness[] = [];
+    const invalidate = vi.spyOn(planOpen, "invalidateHostedPlanIntent");
+    const fixture = setupPlanHost(harnesses);
+    const { host, set, cleanup } = mount({ "data-thread-id": "thr_1", "data-task-key": fixture.task.key, "data-task-request": "1" }, { ...fixture.rpc, threadTasks: () => ({ tasks: [] }) });
+    try {
+      const inside = within(host);
+      fireEvent.click(await inside.findByRole("button", { name: "Write plan" }));
+      const editor = await inside.findByRole("textbox", { name: "Plan Markdown" }) as HTMLTextAreaElement;
+      fireEvent.change(editor, { target: { value: "A draft worth keeping" } });
+      await waitFor(() => expect(invalidate).toHaveBeenCalledTimes(1));
+      set({ "data-task-request": "2", "data-task-view": "plan" });
+      await waitFor(() => expect(invalidate).toHaveBeenCalledTimes(2));
+      expect((inside.getByRole("textbox", { name: "Plan Markdown" }) as HTMLTextAreaElement).value).toBe("A draft worth keeping");
+    } finally { cleanup(); invalidate.mockRestore(); await Promise.all(harnesses.map(harness => harness.dispose())); }
+  });
 
   it("opens a requested task or plan at mount and on every changed request, and ignores removal and thread changes", async () => {
     const { host, set, cleanup } = mount({ "data-thread-id": "thr_1", "data-task-key": task.key, "data-task-request": "1" });

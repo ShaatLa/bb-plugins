@@ -1,63 +1,66 @@
 import { useEffect, useRef } from "react";
-import {
-  type ExperimentalThreadContextSegmentInput,
-  experimental_useAppPanel,
-} from "@get-bb/plugin-sdk/app";
-import { TASK_TAB } from "../views/embed/index.js";
-import { openPlanTab } from "../views/plan/open.js";
+import { experimental_useAppPanel, type ExperimentalMessageMetadataProps } from "@get-bb/plugin-sdk/app";
+import { TASK_KEY_PATTERN } from "../views/embed/index.js";
+import { openTaskTab } from "../views/embed/task-tab.js";
+import { PLAN_THREAD_TAB, planTabTitle, clearPlanEditRequest, threadPlanScope } from "../views/plan/open.js";
 
-export const TASK_LINK = /^\/plugins\/work-board\/work-board\/task\/([^/?#]+)(\/plan(?![^/?#]))?/;
+const TASK_LINK = /^\/plugins\/work-board\/work-board\/task\/([^/?#]+)(\/plan)?\/?$/;
 
-/**
- * Opens chat links to Work Board tasks (and their plans) in the thread's side-panel tabs
- * instead of the main area. Modified clicks and declined opens keep bb's navigation.
- *
- * It is the `useVisible` hook of a never-shown thread context segment: bb runs it for
- * every open thread inside the thread screen, where the side-panel controller exists.
- * App overlays only get bb's default controller, whose openTab always declines.
- */
-export function useTaskLinkInterception(_input: ExperimentalThreadContextSegmentInput): boolean {
+// Private bb renderer details: these attributes are not SDK contracts. Fail closed
+// if the renderer changes, or if nested windows/rows make the surface ambiguous.
+const WINDOW = "[data-thread-window]";
+const ROW = "[data-timeline-row-id]";
+const LIST = "[data-timeline-row-list]";
+const PLUGIN_ROOT = "[data-bb-plugin-root]";
+const MARKER = "[data-work-board-message-marker]";
+
+function ancestors(element: Element, selector: string): Element[] {
+  const result: Element[] = [];
+  for (let node: Element | null = element; node; node = node.parentElement) {
+    if (node.matches(selector)) result.push(node);
+  }
+  return result;
+}
+
+export function TaskLinkMarker({ message }: ExperimentalMessageMetadataProps) {
+  const ref = useRef<HTMLSpanElement>(null);
   const panel = experimental_useAppPanel();
   const current = useRef(panel);
   current.current = panel;
-
   useEffect(() => {
+    const marker = ref.current;
+    if (!marker) return;
     const onClick = (event: MouseEvent) => {
-      if (event.defaultPrevented || event.button !== 0) return;
-      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
       const anchor = event.target instanceof Element ? event.target.closest("a[href]") : null;
-      const href = anchor?.getAttribute("href");
-      if (!href) return;
+      if (!anchor || anchor.hasAttribute("download") || (anchor.getAttribute("target") && anchor.getAttribute("target") !== "_self")) return;
+      const rows = ancestors(anchor, ROW);
+      const windows = ancestors(anchor, WINDOW);
+      const lists = ancestors(anchor, LIST);
+      if (lists.length !== 1 || lists[0]!.getAttribute("data-timeline-row-list") !== "top-level") return;
+      if (ancestors(marker, LIST).length !== 1 || marker.closest(LIST) !== lists[0]) return;
+      if (anchor.closest(PLUGIN_ROOT) || windows[0]?.closest(PLUGIN_ROOT)) return;
+      if (rows.length !== 1 || windows.length !== 1 || ancestors(marker, ROW).length !== 1 || ancestors(marker, WINDOW).length !== 1) return;
+      if (marker.closest(ROW) !== rows[0] || marker.closest(WINDOW) !== windows[0]) return;
+      const markers = rows[0]!.querySelectorAll(MARKER);
+      if (markers.length !== 1 || markers[0] !== marker) return;
       let url: URL;
-      try {
-        url = new URL(href, document.baseURI);
-      } catch {
-        return;
-      }
-      // Only this app's own task routes; an external page with the same path stays a web link.
+      try { url = new URL(anchor.getAttribute("href")!, document.baseURI); } catch { return; }
       if (url.origin !== new URL(document.baseURI).origin) return;
       const match = url.pathname.match(TASK_LINK);
       if (!match) return;
-      let taskKey: string;
-      try {
-        taskKey = decodeURIComponent(match[1]!);
-      } catch {
-        return;
-      }
-      if (!TASK_TAB.experimental_target.validate({ taskKey })) return;
-      // Only swallow the click when the host actually opened the tab.
+      let key: string;
+      try { key = decodeURIComponent(match[1]!); } catch { return; }
+      if (!TASK_KEY_PATTERN.test(key)) return;
+      key = key.toUpperCase();
+      if (match[2]) clearPlanEditRequest(threadPlanScope(message.threadId, key));
       const opened = match[2]
-        ? openPlanTab(current.current, taskKey)
-        : current.current.openTab({ tab: TASK_TAB, target: { taskKey } });
-      if (opened) {
-        event.preventDefault();
-        event.stopPropagation();
-      }
+        ? current.current.openTab({ tab: PLAN_THREAD_TAB, params: { taskKey: key }, title: planTabTitle(key) })
+        : openTaskTab(current.current, key);
+      if (opened) { event.preventDefault(); event.stopPropagation(); }
     };
-    // Capture phase runs before bb's own link handling in the message renderer.
     document.addEventListener("click", onClick, true);
     return () => document.removeEventListener("click", onClick, true);
-  }, []);
-
-  return false;
+  }, [message.threadId, message.id]);
+  return <span hidden ref={ref} data-work-board-message-marker={message.threadId} />;
 }

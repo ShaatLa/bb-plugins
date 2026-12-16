@@ -1,11 +1,14 @@
 // @vitest-environment jsdom
 import type { ComponentType } from "react";
-import { cleanup, fireEvent, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { act, cleanup, fireEvent, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { FakePluginHarness } from "@get-bb/plugin-sdk/testing";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { planDrafts } from "./data";
-import { requestPlanEdit } from "./open";
+import { clearPlanEditRequest, HostedPlanScope, requestPlanEdit, takePlanEditRequest, threadPlanScope, useOpenPlan } from "./open";
+import { TasksRefreshProvider } from "../../shell/refresh";
+import { TaskStatusesProvider } from "../../shell/task-statuses";
+import { PlanView } from "./plan-view";
 import { BODY, setupPlanHost } from "./test-setup";
 
 window.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} };
@@ -14,10 +17,11 @@ const harnesses: FakePluginHarness[] = [];
 afterEach(async () => {
   cleanup();
   planDrafts.clear();
+  clearPlanEditRequest("central");
   await Promise.all(harnesses.splice(0).map((harness) => harness.dispose()));
 });
 
-const tab = app.tabs.find((candidate) => candidate.id === "plan" && candidate.context.kind === "thread") as unknown as { component: ComponentType<{ threadId: string; environment: null; params: unknown }> };
+const tab = app.tabs.find((candidate) => candidate.id === "plan" && candidate.context.kind === "nav-panel") as unknown as { component: ComponentType<{ threadId: string; environment: null; params: unknown }> };
 
 async function open(bodies: string[] = [BODY]) {
   const host = setupPlanHost(harnesses);
@@ -176,10 +180,109 @@ describe("Plan editor", () => {
     await waitFor(() => expect(slot.getByRole("heading", { level: 1, name: "First plan" })).toBeTruthy());
   });
 
-  it("opens straight in the editor when Write plan asked for it", async () => {
+  it("applies a central edit request only to the central view, not a mounted Plan tab", async () => {
     const host = setupPlanHost(harnesses);
+    const side = renderSlot(tab, { threadId: "thr_1", environment: null, params: { taskKey: "EXA-1" } }, { rpc: host.rpc });
+    await side.findByText("No plan yet");
     requestPlanEdit("EXA-1");
-    const slot = renderSlot(tab, { threadId: "thr_1", environment: null, params: { taskKey: "EXA-1" } }, { rpc: host.rpc });
-    expect((await editor(slot)).value).toBe("");
+    const main = renderSlot(app.navPanels[0]!, { subPath: "task/EXA-1/plan" }, { rpc: host.rpc });
+    expect((await editor(main)).value).toBe("");
+    expect(within(side.container).queryByRole("textbox", { name: "Plan Markdown" })).toBeNull();
   });
+  it("discards a thread edit request when two same-task views are mounted, even after one closes", async () => {
+    const host = setupPlanHost(harnesses);
+    const threadTab = app.tabs.find(candidate => candidate.id === "plan" && candidate.context.kind === "thread") as unknown as typeof tab;
+    const first = renderSlot(threadTab, { threadId: "thr_same", environment: null, params: { taskKey: "EXA-1" } }, { rpc: host.rpc, tabVisible: false });
+    const second = renderSlot(threadTab, { threadId: "thr_same", environment: null, params: { taskKey: "EXA-1" } }, { rpc: host.rpc, tabVisible: true });
+    await within(first.container).findByText("No plan yet"); await within(second.container).findByText("No plan yet");
+    await act(async () => { requestPlanEdit("EXA-1", threadPlanScope("thr_same", "EXA-1")); await Promise.resolve(); });
+    expect(within(first.container).queryByRole("textbox", { name: "Plan Markdown" })).toBeNull();
+    expect(within(second.container).queryByRole("textbox", { name: "Plan Markdown" })).toBeNull();
+    first.unmount();
+    await act(async () => { await Promise.resolve(); });
+    expect(within(second.container).queryByRole("textbox", { name: "Plan Markdown" })).toBeNull();
+    expect(within(second.container).getByRole("button", { name: "Write plan" })).toBeTruthy();
+  });
+  it("does not give a new request to an already visible sibling before its destination mounts", async () => {
+    const host = setupPlanHost(harnesses);
+    const threadTab = app.tabs.find(candidate => candidate.id === "plan" && candidate.context.kind === "thread") as unknown as typeof tab;
+    const first = renderSlot(threadTab, { threadId: "thr_other", environment: null, params: { taskKey: "EXA-1" } }, { rpc: host.rpc });
+    await within(first.container).findByText("No plan yet");
+    await act(async () => { requestPlanEdit("EXA-1", threadPlanScope("thr_other", "EXA-1")); await Promise.resolve(); });
+    expect(within(first.container).queryByRole("textbox", { name: "Plan Markdown" })).toBeNull();
+    const destination = renderSlot(threadTab, { threadId: "thr_other", environment: null, params: { taskKey: "EXA-1" } }, { rpc: host.rpc });
+    await within(destination.container).findByText("No plan yet");
+    expect(within(first.container).queryByRole("textbox", { name: "Plan Markdown" })).toBeNull();
+    expect(within(destination.container).queryByRole("textbox", { name: "Plan Markdown" })).toBeNull();
+  });
+  it("counts not-yet-loaded sibling views before delivering a thread request", async () => {
+    const host = setupPlanHost(harnesses);
+    const threadTab = app.tabs.find(candidate => candidate.id === "plan" && candidate.context.kind === "thread") as unknown as typeof tab;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const rpc = { ...host.rpc, getTaskByKey: vi.fn(async (...args: Parameters<typeof host.rpc.getTaskByKey>) => { await gate; return host.rpc.getTaskByKey(...args); }) };
+    const a = renderSlot(threadTab, { threadId: "thr_loading", environment: null, params: { taskKey: "EXA-1" } }, { rpc });
+    const b = renderSlot(threadTab, { threadId: "thr_loading", environment: null, params: { taskKey: "EXA-1" } }, { rpc });
+    await act(async () => { requestPlanEdit("EXA-1", threadPlanScope("thr_loading", "EXA-1")); await Promise.resolve(); release(); });
+    await within(a.container).findByText("No plan yet"); await within(b.container).findByText("No plan yet");
+    expect(within(a.container).queryByRole("textbox", { name: "Plan Markdown" })).toBeNull();
+    expect(within(b.container).queryByRole("textbox", { name: "Plan Markdown" })).toBeNull();
+  });
+  it("enters edit once on the unique thread destination after delayed task loading", async () => {
+    const host = setupPlanHost(harnesses);
+    const threadTab = app.tabs.find(candidate => candidate.id === "plan" && candidate.context.kind === "thread") as unknown as typeof tab;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const rpc = { ...host.rpc, getTaskByKey: vi.fn(async (...args: Parameters<typeof host.rpc.getTaskByKey>) => { await gate; return host.rpc.getTaskByKey(...args); }) };
+    requestPlanEdit("EXA-1", threadPlanScope("thr_delay", "EXA-1"));
+    const slot = renderSlot(threadTab, { threadId: "thr_delay", environment: null, params: { taskKey: "EXA-1" } }, { rpc });
+    await act(async () => { await Promise.resolve(); release(); });
+    expect(await within(slot.container).findByRole("textbox", { name: "Plan Markdown" })).toBeTruthy();
+    expect(takePlanEditRequest("EXA-1", threadPlanScope("thr_delay", "EXA-1"))).toBe(false);
+  });
+  it("cancels a delayed thread request when the destination closes before loading", async () => {
+    const host = setupPlanHost(harnesses);
+    const threadTab = app.tabs.find(candidate => candidate.id === "plan" && candidate.context.kind === "thread") as unknown as typeof tab;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const rpc = { ...host.rpc, getTaskByKey: vi.fn(async (...args: Parameters<typeof host.rpc.getTaskByKey>) => { await gate; return host.rpc.getTaskByKey(...args); }) };
+    requestPlanEdit("EXA-1", threadPlanScope("thr_closed", "EXA-1"));
+    const slot = renderSlot(threadTab, { threadId: "thr_closed", environment: null, params: { taskKey: "EXA-1" } }, { rpc });
+    await act(async () => { await Promise.resolve(); });
+    slot.unmount(); release();
+    const reopened = renderSlot(threadTab, { threadId: "thr_closed", environment: null, params: { taskKey: "EXA-1" } }, { rpc: host.rpc });
+    await within(reopened.container).findByText("No plan yet");
+    expect(within(reopened.container).queryByRole("textbox", { name: "Plan Markdown" })).toBeNull();
+  });
+  it("cancels a delivered edit intent on a read reopen while task loading is delayed", async () => {
+    const host = setupPlanHost(harnesses);
+    const threadTab = app.tabs.find(candidate => candidate.id === "plan" && candidate.context.kind === "thread") as unknown as typeof tab;
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const rpc = { ...host.rpc, getTaskByKey: vi.fn(async (...args: Parameters<typeof host.rpc.getTaskByKey>) => { await gate; return host.rpc.getTaskByKey(...args); }) };
+    requestPlanEdit("EXA-1", threadPlanScope("thr_reopen", "EXA-1"));
+    const slot = renderSlot(threadTab, { threadId: "thr_reopen", environment: null, params: { taskKey: "EXA-1" } }, { rpc });
+    await act(async () => { await Promise.resolve(); });
+    await act(async () => { clearPlanEditRequest(threadPlanScope("thr_reopen", "EXA-1")); release(); });
+    await within(slot.container).findByText("No plan yet");
+    expect(within(slot.container).queryByRole("textbox", { name: "Plan Markdown" })).toBeNull();
+  });
+  it("keeps hosted edit requests in the initiating host", async () => {
+    const host = setupPlanHost(harnesses);
+    function Host({ id }: { id: string }) {
+      return <HostedPlanScope.Provider value={id}><TasksRefreshProvider><TaskStatusesProvider><HostContents /></TaskStatusesProvider></TasksRefreshProvider></HostedPlanScope.Provider>;
+    }
+    function HostContents() {
+      const open = useOpenPlan();
+      return <><button onClick={() => open("EXA-1", { edit: true })}>Write from host</button><PlanView taskKey="EXA-1" surface="panel" /></>;
+    }
+    const a = renderSlot({ component: Host }, { id: "host-a" }, { rpc: host.rpc });
+    const b = renderSlot({ component: Host }, { id: "host-b" }, { rpc: host.rpc });
+    await waitFor(() => expect(within(a.container).getByText("No plan yet")).toBeTruthy());
+    await waitFor(() => expect(within(b.container).getByText("No plan yet")).toBeTruthy());
+    fireEvent.click(within(a.container).getByText("Write from host"));
+    await waitFor(() => expect(within(a.container).getByRole("textbox", { name: "Plan Markdown" })).toBeTruthy());
+    expect(within(b.container).queryByRole("textbox", { name: "Plan Markdown" })).toBeNull();
+  });
+
 });
