@@ -3,22 +3,26 @@ import type { TasksStore } from "../db";
 import { iterationDecisionCopy, iterationQuestionCopy } from "./iteration-question-copy";
 import { createUlid } from "../db/store";
 import { createOnceNotices, type NoticeRow } from "../notices/once";
+import { drainIterationNotices, expectCloseNotice } from "./iteration-routing";
 import { questionSchema, type TaskQuestion } from "../shared/contract";
 import { questionSnapshot } from "../shared/questions";
 import { resolveRoles } from "../shared/status-roles";
 import { isClosedStatus, planningStatusOf } from "../shared/workflow-policy";
-import { managerOf } from "../queue/store";
 import { taskPlanMarkdownLink } from "../shared/task-link";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 type Task = NonNullable<ReturnType<TasksStore["getTask"]>>;
 type Plan = { version: number; first_approved_version: number | null };
-type Hold = {
+export type Hold = {
   id: string; project_id: string; task_id: string; first_approved_version: number; blocked_version: number;
   plan_limit: number; question_id: string; cut_option_id: string; split_option_id: string;
   retired: number; origin_version: number; reduce_option_id: string | null; cancel_option_id: string | null; terminal_outcome: string | null; reset_version: number | null;
   choice: "cut" | "split" | "grant" | "withdrawn" | null; allowance: number | null;
+  /** The latest identified session whose plan save this hold refused. It is told when its retry is allowed; it grants no access. */
+  blocked_saver: string | null;
 };
+
+export { drainIterationNotices };
 
 export const PLAN_MECHANICAL_HINT = "Record rebases and migration renumbering in a card or PR comment. They do not need a new plan version.";
 
@@ -82,8 +86,11 @@ function writeQuestion(db: Database, question: TaskQuestion) {
   db.prepare("UPDATE task_questions SET payload=? WHERE id=?").run(JSON.stringify(question), question.id);
 }
 
-/** Called inside the plan write. Returning the refusal lets the question and notice commit. */
-export function refusePlanIteration(db: Database, tasks: TasksStore, task: Task, plan: Plan): string | null {
+/**
+ * Called inside the plan write. Returning the refusal lets the question and notice commit. `saverThread` is the agent thread whose save is
+ * refused; the hold keeps the latest one while it is unanswered or answered Split, so an Allow can tell that session to retry.
+ */
+export function refusePlanIteration(db: Database, tasks: TasksStore, task: Task, plan: Plan, saverThread: string | null = null): string | null {
   const current = budget(db, tasks, task, plan);
   if (!current || current.used < current.limit) return null;
   const earlier = current.hold;
@@ -109,10 +116,12 @@ export function refusePlanIteration(db: Database, tasks: TasksStore, task: Task,
     });
     db.prepare("INSERT INTO task_questions (id,task_id,payload) VALUES (?,?,?)").run(questionId, task.id, JSON.stringify(question));
     db.prepare(`INSERT INTO plan_iteration_holds
-      (id,task_id,project_id,first_approved_version,blocked_version,plan_limit,question_id,cut_option_id,split_option_id,created_at,origin_version,reduce_option_id,cancel_option_id)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, task.id, task.projectId, plan.first_approved_version ?? 0, plan.version, current.limit, questionId, cut, split, now, current.origin, reduce, cancel);
+      (id,task_id,project_id,first_approved_version,blocked_version,plan_limit,question_id,cut_option_id,split_option_id,created_at,origin_version,reduce_option_id,cancel_option_id,blocked_saver)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, task.id, task.projectId, plan.first_approved_version ?? 0, plan.version, current.limit, questionId, cut, split, now, current.origin, reduce, cancel, saverThread || null);
     db.prepare(`INSERT INTO plan_iteration_notices (notice_id,hold_id,project_id,task_id,task_key,next_at,created_at)
       VALUES (?,?,?,?,?,?,?)`).run(id, id, task.projectId, task.id, task.key, "9999-12-31T00:00:00.000Z", now);
+  } else if (saverThread && !earlier.terminal_outcome && (earlier.choice === null || earlier.choice === "split") && earlier.blocked_saver !== saverThread) {
+    db.prepare("UPDATE plan_iteration_holds SET blocked_saver=? WHERE id=?").run(saverThread, earlier.id);
   }
   return `${task.key}: plan iteration limit reached (${current.used}/${current.limit} versions since ${current.origin === 0 ? "the first version" : `v${current.origin}`}). The owner decides how to proceed. ${PLAN_MECHANICAL_HINT}`;
 }
@@ -154,15 +163,13 @@ export function answerIterationQuestion(db: Database, tasks: TasksStore, hold: H
     db.prepare("UPDATE plan_iteration_holds SET terminal_outcome=?, reset_version=? WHERE id=?").run(terminal, terminal === "reduce" ? plan.version : null, hold.id);
     writeQuestion(db, next);
     if (status && status !== task.status) tasks.updateTask(task.id, { status, authorName: "Owner app", statusLog: { by: "Owner app", cause: terminal === "reduce" ? "reduce the plan" : "do not do the card" } });
+    if (terminal === "cancel") expectCloseNotice(task.id);
+    // The decision event is routed to the sessions that act on it when the notices are drained; Reduce has no separate notice.
     if (hold.choice === null) {
-      db.prepare("UPDATE plan_iteration_notices SET next_at=NULL, decision=?, question_revision=? WHERE notice_id=?").run(terminal, next.revision, hold.id);
+      db.prepare("UPDATE plan_iteration_notices SET state='routed', next_at=NULL, decision=?, question_revision=? WHERE notice_id=?").run(terminal, next.revision, hold.id);
     } else {
-      db.prepare(`INSERT INTO plan_iteration_notices (notice_id,hold_id,project_id,task_id,task_key,decision,question_revision,changed_answer,created_at)
-        VALUES (?,?,?,?,?,?,?,1,?)`).run(`${question.id}:${next.revision}`, hold.id, hold.project_id, hold.task_id, task.key, terminal, next.revision, now);
-    }
-    if (terminal === "reduce") {
-      const lead = db.prepare<[string], { thread_id: string }>("SELECT thread_id FROM task_threads WHERE task_id=? AND role='lead' AND historical_lead=0 ORDER BY attached_at DESC, id DESC LIMIT 1").get(task.id);
-      db.prepare("INSERT INTO plan_reduction_notices (notice_id,project_id,task_id,task_key,recipient,created_at) VALUES (?,?,?,?,?,?)").run(hold.id, task.projectId, task.id, task.key, lead?.thread_id ?? null, now);
+      db.prepare(`INSERT INTO plan_iteration_notices (notice_id,hold_id,project_id,task_id,task_key,state,decision,question_revision,changed_answer,created_at)
+        VALUES (?,?,?,?,?,'routed',?,?,1,?)`).run(`${question.id}:${next.revision}`, hold.id, hold.project_id, hold.task_id, task.key, terminal, next.revision, now);
     }
     const comment = tasks.createComment({ taskId: task.id, kind: "system", authorName: "Owner app", body: terminal === "reduce" ? "Plan iteration limit: cut the plan to the minimum and revise it." : "Plan iteration limit: do not do the card; canceled." });
     return { question: next, commentId: comment.id, terminal };
@@ -170,15 +177,17 @@ export function answerIterationQuestion(db: Database, tasks: TasksStore, hold: H
   const choice = option === hold.cut_option_id ? "cut" : "split";
   const allowance = choice === "cut" ? current.used + current.ceiling : null;
   db.prepare("UPDATE plan_iteration_holds SET choice=?, allowance=? WHERE id=?").run(choice, allowance, hold.id);
+  // An Allow keeps the session whose save the hold refused last, so a later refusal cannot change who this decision tells to retry.
+  const saver = choice === "cut" ? current.hold.blocked_saver : null;
   if (current.hold.choice === null) {
-    // Reuse the initial row so pending pre-upgrade questions keep their original delivery identity.
-    db.prepare("UPDATE plan_iteration_notices SET next_at=NULL, decision=?, question_revision=?, additional_versions=? WHERE notice_id=?")
-      .run(choice, next.revision, choice === "cut" ? current.ceiling : null, hold.id);
+    // Reuse the initial row: a pending pre-upgrade question keeps its delivery identity, and the answer uses the routed delivery.
+    db.prepare("UPDATE plan_iteration_notices SET state='routed', next_at=NULL, decision=?, question_revision=?, additional_versions=?, saver_thread=? WHERE notice_id=?")
+      .run(choice, next.revision, choice === "cut" ? current.ceiling : null, saver, hold.id);
   } else {
     db.prepare(`INSERT INTO plan_iteration_notices
-      (notice_id,hold_id,project_id,task_id,task_key,decision,question_revision,changed_answer,additional_versions,created_at)
-      VALUES (?,?,?,?,?,?,?,1,?,?)`).run(`${question.id}:${next.revision}`, hold.id, hold.project_id, hold.task_id,
-        current.taskKey, choice, next.revision, choice === "cut" ? current.ceiling : null, now);
+      (notice_id,hold_id,project_id,task_id,task_key,state,decision,question_revision,changed_answer,additional_versions,saver_thread,created_at)
+      VALUES (?,?,?,?,?,'routed',?,?,1,?,?,?)`).run(`${question.id}:${next.revision}`, hold.id, hold.project_id, hold.task_id,
+        current.taskKey, choice, next.revision, choice === "cut" ? current.ceiling : null, saver, now);
   }
   writeQuestion(db, next);
   const comment = tasks.createComment({
@@ -188,34 +197,7 @@ export function answerIterationQuestion(db: Database, tasks: TasksStore, hold: H
   return { question: next, commentId: comment.id };
 }
 
-type IterationNotice = NoticeRow & {
-  notice_id: string; hold_id: string; decision: "cut" | "split" | "grant" | "reduce" | "cancel";
-  question_revision: number | null; changed_answer: number; additional_versions: number | null;
-};
-
-export const drainIterationNotices = createOnceNotices<IterationNotice>({
-  table: "plan_iteration_notices", key: "notice_id", order: "created_at", label: "Plan iteration decision", managerOnly: true,
-  marker: (row) => `<!-- work-board-plan-iteration:${row.notice_id} -->`,
-  stale: (db, row) => db.prepare<[string], { project_id: string }>("SELECT project_id FROM tasks WHERE id=? AND archived_at IS NULL").get(row.task_id)?.project_id !== row.project_id,
-  async ready(bb, row, recipient) {
-    const db = bb.storage.database();
-    // An earlier decision can still retry after a transient failure. Do not let a later one overtake it.
-    if (row.changed_answer && db.prepare(`SELECT 1 FROM plan_iteration_notices
-        WHERE hold_id=? AND COALESCE(question_revision,0)<? AND state IN ('pending','failed_on_card','sending','unknown') LIMIT 1`)
-      .get(row.hold_id, row.question_revision)) return undefined;
-    return recipient ? () => managerOf(db, row.project_id) === recipient : null;
-  },
-  text(_db, row) {
-    const grant = row.additional_versions === null ? "more plan versions" :
-      `${row.additional_versions} more plan ${row.additional_versions === 1 ? "version" : "versions"}`;
-    const split = "Split the card and close the original after linking the smaller cards.";
-    const decision = row.decision === "reduce" ? "The owner asked the lead to reduce the plan to the minimum." : row.decision === "cancel" ? "The owner canceled the card without execution." : row.decision === "split" ? (row.changed_answer ? `${split} The grant from the previous answer was withdrawn.` : split) :
-      `The owner allowed ${grant}.`;
-    return `${row.task_key} · plan iteration decision${row.changed_answer ? " changed" : ""}\n\n${decision}\n\nPlan: ${taskPlanMarkdownLink(row.task_key)}`;
-  },
-});
-
-/** The reduced-plan handoff is independent of the manager decision notice. */
+/** The reduced-plan handoff of an answer given before Reduce was routed with the decision; settled as before. New answers add none. */
 export const drainPlanReductionNotices = createOnceNotices<NoticeRow & { notice_id: string }>({
   table: "plan_reduction_notices", key: "notice_id", order: "created_at", label: "Plan reduction", direct: true,
   marker: row => `<!-- work-board-plan-reduction:${row.notice_id} -->`,

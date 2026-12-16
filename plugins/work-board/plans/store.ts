@@ -386,7 +386,7 @@ export function createPlanStore(db: Database, tasks: TasksStore, recapNotes?: Re
     if (current && body === current.body) throw new PlanError("plan_no_change", "No change: the plan already has exactly this content");
 
     if (by.kind === "agent" && current) {
-      const iterationError = refusePlanIteration(db, tasks, task, current);
+      const iterationError = refusePlanIteration(db, tasks, task, current, by.threadId);
       if (iterationError) return { iterationError, taskId: task.id };
     }
     const summary = input.summary.trim();

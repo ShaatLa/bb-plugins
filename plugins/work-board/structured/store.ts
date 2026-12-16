@@ -1,5 +1,5 @@
 import { checkOwnerRequest } from "./owner-answer";
-import { answerIterationQuestion, drainIterationNotices, drainPlanReductionNotices, iterationQuestion } from "../plans/iteration-limit";
+import { answerIterationQuestion, drainIterationNotices, iterationQuestion } from "../plans/iteration-limit";
 import { configuredManager } from "../attention/modes";
 import { delegatedAnswerThread } from "../shared/thread-ref";
 import { receiptGate } from "./check-receipt";
@@ -377,7 +377,6 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
         changed(result.question.taskId);
         bb.realtime.publish("comments:changed", { taskId: result.question.taskId });
         void drainIterationNotices(bb);
-        if (result.terminal === "reduce") void drainPlanReductionNotices(bb);
         const closureAfter = store.tasks.closures.currentId(iteration.task_id);
         if (closureAfter && closureAfter !== closureBefore) await store.closures.onClosed(closureAfter);
       }

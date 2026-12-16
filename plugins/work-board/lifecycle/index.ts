@@ -211,7 +211,8 @@ export async function registerLifecycle(
   bb.events.on("thread.active", async ({ thread }) => {
     advanceLifecycleRevision(bb, thread.id);
     // Before any await: a new turn ends every turn-bound archive intent of this thread, and reserves its comparison.
-    const kept = store.tasks.closures.markActive(thread.id);
+    store.closures.noteLifecycle(thread.id, "active");
+    const kept = store.closures.markActive(thread.id);
     const started = store.closures.turnStarted(thread, kept).catch((error) => bb.log.warn(`Could not sample ${thread.id} at its turn start: ${errorMessage(error)}`));
     attachNamedTaskThread(bb, store, thread);
     transitionTrackedThread(bb, store, thread.id, "working", "active");
@@ -220,11 +221,13 @@ export async function registerLifecycle(
   bb.events.on("thread.idle", async ({ thread }) => {
     advanceLifecycleRevision(bb, thread.id);
     // Claimed synchronously, so the release below keeps the link of a session whose archive is being decided.
+    store.closures.noteLifecycle(thread.id, "idle");
     const claimed = store.closures.claimIdle(thread.id);
     // Taken synchronously too; the Git reads and notices run beside the archive decisions, which never wait on them.
     const ended = store.closures.turnEnded(thread).catch((error) => bb.log.warn(`Could not compare ${thread.id} at its turn end: ${errorMessage(error)}`));
     transitionTrackedThread(bb, store, thread.id, "idle", "idle");
     await store.closures.settleIdle(claimed);
+    await store.closures.parkedIdle(thread.id);
     await store.closures.reviewerIdle(thread.id);
     await ended;
   });

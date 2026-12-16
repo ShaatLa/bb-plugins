@@ -2092,6 +2092,23 @@ export const MIGRATIONS = [
      kind TEXT NOT NULL CHECK (kind IN ('ready','question','blocker')),
      PRIMARY KEY (project_id, kind)
    );`,
+  // Plan iteration decisions go to the sessions that act on them. `blocked_saver` is the latest identified session whose plan save the hold
+  // refused; an Allow decision row snapshots it in `saver_thread`. One delivery row per destination (a thread or the card) keeps its own receipt;
+  // the notice row stays the ordered decision event (`routed`/`planned` once it uses this route, so the legacy drain never sees it). Local only.
+  `ALTER TABLE plan_iteration_holds ADD COLUMN blocked_saver TEXT;
+   ALTER TABLE plan_iteration_notices ADD COLUMN saver_thread TEXT;
+   CREATE TABLE plan_iteration_deliveries (
+     delivery_id TEXT PRIMARY KEY,
+     notice_id TEXT NOT NULL REFERENCES plan_iteration_notices(notice_id) ON DELETE CASCADE,
+     hold_id TEXT NOT NULL, project_id TEXT NOT NULL, task_id TEXT NOT NULL, task_key TEXT NOT NULL,
+     revision INTEGER NOT NULL, destination TEXT NOT NULL, payload TEXT NOT NULL,
+     setter TEXT NOT NULL DEFAULT 'owner', state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, recipient TEXT,
+     attempted_at TEXT, next_at TEXT, cursor TEXT, last_error TEXT, created_at TEXT NOT NULL,
+     variant INTEGER NOT NULL DEFAULT 0,
+     card_published INTEGER NOT NULL DEFAULT 0,
+     UNIQUE (notice_id, destination, variant)
+   );
+   CREATE INDEX idx_plan_iteration_deliveries_hold ON plan_iteration_deliveries(hold_id, revision);`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

@@ -1,7 +1,9 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksStore } from "../db";
 import type { ClosedThread } from "../shared/contract";
+import { deliveredTexts } from "../shared/delivered-texts";
 import { errorMessage } from "../shared/errors";
+import type { CloseNoticeHooks, CloseReservation } from "../plans/iteration-routing";
 import { statusLabel } from "../shared/statuses";
 import { isClosedStatus } from "../shared/workflow-policy";
 import { notifyThread } from "../steer";
@@ -16,6 +18,27 @@ export const CLOSED_CARD_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 type TurnThread = { id: string; parentThreadId: string | null; environmentId: string | null };
 
+/** The time the first attempt to tell the lead of a canceled card may take before its session is archived as usual. */
+export const CLOSE_NOTICE_FIRST_ATTEMPT_MS = 5000;
+/** How long a lead that was told waits for the turn the notice starts; after it the row is kept. */
+export const CLOSE_NOTICE_TURN_MS = 10 * 60_000;
+export const closeNoticeTimings = { firstAttemptMs: CLOSE_NOTICE_FIRST_ATTEMPT_MS, turnMs: CLOSE_NOTICE_TURN_MS };
+
+/**
+ * An eligible idle lead whose card the owner canceled is told before its session is archived. Its closure row is held back from the
+ * normal paths while the notice is sent, then waits for the turn that notice starts; the turn is checked at its idle, and the row
+ * then goes through the same archive decision as any other.
+ */
+interface Park {
+  closureId: string; threadId: string; linkId: string | null;
+  /** Lifecycle events of the thread since the park, taken before the notice was sent so none arriving ahead of the result is lost. */
+  events: Array<"active" | "idle">;
+  phase: "delivering" | "awaiting" | "verifying" | "ended";
+  marker: string | null;
+  baselineSeq: number;
+  timer?: ReturnType<typeof setTimeout>;
+}
+
 const claimable = (state: NoticeState, attempts: number) => (state === "none" || state === "failed") && attempts < NOTICE_ATTEMPT_CAP;
 /** A row is sampled only while one of its recipients can still get the notice. */
 const owesNotice = (entry: ClosureThread, hasParent: boolean) =>
@@ -25,8 +48,17 @@ const owesNotice = (entry: ClosureThread, hasParent: boolean) =>
  * Everything that happens to the sessions of a closed card after the status write committed: the archive decision with
  * its re-checks, the turn-bound intents, and the notices to a session that works inside the closed card.
  */
-export function createClosureService(bb: BbPluginApi, tasks: TasksStore) {
+export function createClosureService(bb: BbPluginApi, tasks: TasksStore, closeNotices?: CloseNoticeHooks) {
   const closures = tasks.closures;
+  const parks = new Map<string, Park[]>();
+  const parkOf = (closureId: string, threadId: string) => parks.get(threadId)?.find((park) => park.closureId === closureId && park.phase !== "ended");
+  const unpark = (park: Park) => {
+    park.phase = "ended";
+    clearTimeout(park.timer);
+    const rest = (parks.get(park.threadId) ?? []).filter((other) => other !== park);
+    if (rest.length) parks.set(park.threadId, rest); else parks.delete(park.threadId);
+  };
+  const parkedIds = (threadId: string) => (parks.get(threadId) ?? []).filter((park) => park.phase !== "ended").map((park) => park.closureId);
   const evaluations = new Map<string, Promise<ClosedThread[]>>();
   // Archive decisions in flight, by closure and thread: the close evaluation joins one an idle started meanwhile.
   const decisions = new Map<string, Promise<void>>();
@@ -163,7 +195,7 @@ export function createClosureService(bb: BbPluginApi, tasks: TasksStore) {
   /** One candidate row at its close (or late link): an idle session is checked at once, a working one waits for its idle. */
   async function settle(closureId: string, threadId: string): Promise<void> {
     const entry = closures.row(closureId, threadId);
-    if (!entry || entry.action !== "candidate") return;
+    if (!entry || entry.action !== "candidate" || parkOf(closureId, threadId)) return;
     const closer = closures.closedBy(closureId);
     if (closer === threadId || entry.liveStatus === "working" || entry.liveStatus === "starting") {
       // What is known now (other work, a pin) is said now, not after the agent was told to start fresh.
@@ -190,13 +222,128 @@ export function createClosureService(bb: BbPluginApi, tasks: TasksStore) {
     });
   }
 
+  /** The highest event sequence of a thread: the point after which its next turn is the one the notice starts. */
+  async function newestSeq(threadId: string): Promise<number> {
+    const [latest] = await bb.sdk.threads.events.list({ threadId, order: "desc", limit: "1", signal: AbortSignal.timeout(closeNoticeTimings.firstAttemptMs) });
+    return latest?.seq ?? 0;
+  }
+
+  /** Whether everything the thread was asked since `baselineSeq` is the one marked Work Board request, and it was accepted. */
+  async function onlyNoticeTurn(park: Park): Promise<boolean> {
+    if (!park.marker) return false;
+    const events = await bb.sdk.threads.events.list({ threadId: park.threadId, types: ["client/turn/requested", "turn/input/accepted"], order: "asc", limit: "100", afterSeq: String(park.baselineSeq), signal: AbortSignal.timeout(closeNoticeTimings.firstAttemptMs) });
+    if (events.length >= 100) return false;
+    const requests = events.filter((event) => event.type === "client/turn/requested");
+    const accepted = events.filter((event) => event.type === "turn/input/accepted");
+    const ours = requests.filter((event) => deliveredTexts(event.data).some((text) => text.includes(park.marker!)));
+    const ids = new Set(ours.map((event) => (event.data as { requestId?: string }).requestId).filter((id): id is string => typeof id === "string"));
+    return ids.size === 1 && ours.length === requests.length && accepted.length > 0 && accepted.every((event) => ids.has((event.data as { clientRequestId?: string }).clientRequestId ?? ""));
+  }
+
+  /** The row keeps its place in the closure but is no longer parked: it is kept, with the reason. */
+  function keepParked(park: Park, reason: string): void {
+    unpark(park);
+    closures.claim(park.closureId, park.threadId, ["candidate", "on_idle"], "kept", { reason });
+  }
+
+  /** The lead's idle after the notice: when the turn was the notice's alone, the row goes through the ordinary archive decision. */
+  async function finishPark(park: Park): Promise<void> {
+    if (park.phase !== "awaiting") return;
+    const first = park.events.indexOf("active");
+    // An idle ahead of the turn is not the turn's; a turn still running is waited for.
+    if (first < 0 || !park.events.slice(first).includes("idle")) return;
+    if (park.events.slice(first).join() !== "active,idle") return keepParked(park, REASON.newTurn);
+    // Taken once. Events that arrive while the history is read still count: they are compared again afterwards.
+    park.phase = "verifying";
+    clearTimeout(park.timer);
+    let verified = false;
+    try { verified = await onlyNoticeTurn(park); } catch (error) { bb.log.warn(`Could not read the turn of ${park.threadId} after the close notice: ${errorMessage(error)}`); }
+    const entry = closures.row(park.closureId, park.threadId);
+    const generation = park.events.slice(first).join() === "active,idle";
+    unpark(park);
+    if (verified && generation && entry && entry.action === "on_idle" && entry.linkId === park.linkId && !entry.seenActive && closures.isCurrent(park.closureId)) {
+      if (closures.claim(park.closureId, park.threadId, ["on_idle"], "evaluating")) await decide({ ...entry, action: "evaluating" }, true);
+      return;
+    }
+    closures.claim(park.closureId, park.threadId, ["on_idle"], "kept", { reason: REASON.newTurn });
+  }
+
+  /**
+   * The row leaves its park without a notice having been written. A turn that started and ended meanwhile is kept like any new turn after the
+   * close; with none the row goes the ordinary way and the notice is routed again with whoever is reachable then.
+   */
+  function releaseUnwritten(park: Park): Promise<void> | void {
+    const turn = park.events.includes("active");
+    unpark(park);
+    if (turn) { closures.claim(park.closureId, park.threadId, ["candidate"], "kept", { reason: REASON.newTurn }); return; }
+    return settle(park.closureId, park.threadId);
+  }
+
+  /** The first attempt to tell the lead, then the wait for its turn. Resolves when the first attempt is over, never later than its deadline. */
+  async function runPark(park: Park, reservation: CloseReservation): Promise<void> {
+    try {
+      // The deadline started at the reservation: the read of the history shares it.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        park.baselineSeq = await Promise.race([newestSeq(park.threadId), new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("no answer before the deadline")), reservation.remainingMs()); })]);
+      } finally { clearTimeout(timer); }
+    } catch (error) {
+      bb.log.warn(`Could not read ${park.threadId} before the close notice: ${errorMessage(error)}`);
+      reservation.cancel();
+      return releaseUnwritten(park);
+    }
+    const result = await reservation.run().catch((error) => {
+      bb.log.warn(`Could not tell the lead ${park.threadId} that its card was canceled: ${errorMessage(error)}`);
+      return { outcome: "uncertain" as const, marker: undefined };
+    });
+    if (park.phase === "ended") return;
+    if (result.outcome === "accepted" && closures.claim(park.closureId, park.threadId, ["candidate"], "on_idle")) {
+      park.phase = "awaiting";
+      park.marker = result.marker ?? null;
+      park.timer = setTimeout(() => { if (park.phase === "awaiting") keepParked(park, "close notice not followed by a turn"); }, closeNoticeTimings.turnMs);
+      park.timer.unref?.();
+      // The turn may have started and ended while the result was on its way.
+      await finishPark(park);
+      return;
+    }
+    if (result.outcome === "uncertain" || result.outcome === "accepted") return keepParked(park, REASON.unknownOutcome);
+    return releaseUnwritten(park);
+  }
+
+  /** Parks the lead's row of a canceled card when the lead is an eligible idle session that still owes a notice; synchronous until the first read. */
+  function parkLead(closureId: string, rows: readonly ClosureThread[]): Promise<void> | null {
+    if (!closeNotices) return null;
+    const taskId = rows[0]?.taskId;
+    const notice = taskId ? closeNotices.pending(taskId) : null;
+    const entry = notice && rows.find((row) => row.threadId === notice.lead);
+    if (!notice || !entry || entry.action !== "candidate" || entry.liveStatus !== "idle" || closures.closedBy(closureId) === entry.threadId || eligibility(entry) !== null || parkOf(closureId, entry.threadId)) return null;
+    const park: Park = { closureId, threadId: entry.threadId, linkId: entry.linkId, events: [], phase: "delivering", marker: null, baselineSeq: 0 };
+    parks.set(park.threadId, [...(parks.get(park.threadId) ?? []), park]);
+    // Reserved before any read: no other path may write to the lead until the deadline that starts here.
+    const reservation = closeNotices.reserve(notice, closeNoticeTimings.firstAttemptMs, { closureId, linkId: entry.linkId });
+    return runPark(park, reservation).catch((error) => { bb.log.warn(`Close notice of ${park.threadId} failed: ${errorMessage(error)}`); reservation.cancel(); keepParked(park, REASON.unknownOutcome); });
+  }
+
+  /** A lifecycle event of a thread, recorded before anything awaits; the turn the notice starts is checked at its idle. */
+  function noteLifecycle(threadId: string, event: "active" | "idle"): void {
+    for (const park of parks.get(threadId) ?? []) if (park.phase !== "ended") park.events.push(event);
+  }
+
+  async function parkedIdle(threadId: string): Promise<void> {
+    await Promise.all((parks.get(threadId) ?? []).map((park) => finishPark(park).catch((error) => bb.log.warn(`Could not finish the close notice of ${threadId}: ${errorMessage(error)}`))));
+  }
+
   /** The evaluation of one closure, made once however many paths ask (the post-commit hook, the CLI, the RPC). */
   function onClosed(closureId: string): Promise<ClosedThread[]> {
     let evaluation = evaluations.get(closureId);
     if (!evaluation) {
       evaluation = (async () => {
         try {
-          for (const entry of closures.rows(closureId)) await settle(closureId, entry.threadId);
+          // Before any other row is settled: the lead's row must not be claimed while the notice is being sent.
+          const entries = closures.rows(closureId);
+          const parked = parkLead(closureId, entries);
+          for (const entry of entries) await settle(closureId, entry.threadId);
+          if (parked) await parked;
           // A decision an idle started meanwhile is part of this result.
           await Promise.all([...decisions].filter(([key]) => key.startsWith(`${closureId}/`)).map(([, running]) => running.catch(() => undefined)));
         } catch (error) {
@@ -217,7 +364,12 @@ export function createClosureService(bb: BbPluginApi, tasks: TasksStore) {
 
   /** The first live idle of a thread: the closure rows bound to its turn are claimed now, synchronously. */
   function claimIdle(threadId: string): ClosureThread[] {
-    return closures.claimIdle(threadId).map((closureId) => closures.row(closureId, threadId)!);
+    return closures.claimIdle(threadId, parkedIds(threadId)).map((closureId) => closures.row(closureId, threadId)!);
+  }
+
+  /** A live `thread.active`; the rows waiting for a close notice's turn are left as they are. */
+  function markActive(threadId: string): ClosureThread[] {
+    return closures.markActive(threadId, parkedIds(threadId));
   }
 
   /** Decides the rows `claimIdle` returned. */
@@ -360,6 +512,7 @@ export function createClosureService(bb: BbPluginApi, tasks: TasksStore) {
 
   /** A failed, deleted or archived thread: its turn is not compared, and reads still in flight cannot record or store. */
   function turnAbandoned(threadId: string): void {
+    for (const park of [...(parks.get(threadId) ?? [])]) keepParked(park, "thread ended before the close notice turn");
     closures.abandonTurn(threadId);
     comparisons.delete(threadId);
   }
@@ -446,7 +599,7 @@ export function createClosureService(bb: BbPluginApi, tasks: TasksStore) {
     if (thread.parentThreadId) await deliver(thread, "parent", rows);
   }
 
-  return { onClosed, lateLink, claimIdle, settleIdle, reviewerIdle, turnStarted, turnEnded, turnAbandoned, liveComparisons: () => comparisons.size };
+  return { onClosed, lateLink, claimIdle, markActive, noteLifecycle, parkedIdle, settleIdle, reviewerIdle, turnStarted, turnEnded, turnAbandoned, liveComparisons: () => comparisons.size };
 }
 
 export type ClosureService = ReturnType<typeof createClosureService>;

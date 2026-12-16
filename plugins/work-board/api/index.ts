@@ -91,6 +91,7 @@ import { SecretDetectedError } from "../shared/secret-guard.js";
 import { createStructuredStore } from "../structured/store";
 import type { Evidence, PlanAuthor, PlanNote, RecapNote } from "../shared/contract";
 import { isSideChatShapedThread } from "../shared/side-chat";
+import { closeNoticeHooks } from "../plans/iteration-routing";
 import {
   tasksRpcContract,
   type Attachment as AttachmentMetadata,
@@ -142,7 +143,7 @@ export function createStore(bb: BbPluginApi): TasksApiStore {
   const database = bb.storage.database();
   const tasks = createTasksStore(database, (message) => bb.log.info(message));
   observeStatusNotifications(bb, tasks);
-  const closures = createClosureService(bb, tasks);
+  const closures = createClosureService(bb, tasks, closeNoticeHooks(bb));
   // A closure is evaluated once, after the commit that wrote it; the RPC and CLI paths ask the same evaluation.
   tasks.onClosure((closureId) => void closures.onClosed(closureId));
   // An epic the store moved automatically is published after the commit, whichever path wrote the child.

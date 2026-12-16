@@ -57,6 +57,17 @@ export interface OnceNotices<Row extends NoticeRow> {
    * and one still unconfirmed after an hour is canceled. Nothing is written on the card.
    */
   cardless?: boolean;
+  /**
+   * Asked when the row's recipient was definitively not reachable (not a failed read), before anything is written on the card. True means the
+   * caller dealt with the row, for example by choosing another destination, and nothing more is done with it in this pass.
+   */
+  unreachable?(db: Database, row: Row): boolean;
+  /** Called in the same transaction as a card comment that publishes the row's text while the row itself stays open (a surfaced failure or an unconfirmed send). */
+  onCard?(db: Database, row: Row): void;
+  /** Called right before the transport write of a row. */
+  onWrite?(row: Row): void;
+  /** Which rows this drain owns; the others are left to another drain of the same table. */
+  select?(row: Row): boolean;
   /** Called once a row is confirmed `sent`, or ends `canceled` (stale, withheld, or unconfirmed after an hour). */
   settled?(bb: BbPluginApi, db: Database, row: Row, outcome: "sent" | "canceled" | "unconfirmed", receipt?: Receipt): void;
 }
@@ -109,6 +120,7 @@ export function createOnceNotices<Row extends NoticeRow>(config: OnceNotices<Row
     }
     if (config.superseded?.(db, row)) { discard("'pending','failed_on_card'"); return; }
     if (config.stale?.(db, row)) { update(db, row, { state: "canceled", next_at: null, last_error: null }); config.settled?.(bb, db, row, "canceled"); return; }
+    if (!recipient && config.unreachable?.(db, row)) return;
     const ready = config.ready ? await config.ready(bb, row, recipient?.threadId) : null;
     if (ready !== null && config.stale?.(db, row)) { update(db, row, { state: "canceled", next_at: null, last_error: null }); config.settled?.(bb, db, row, "canceled"); return; }
     const retryAt = () => new Date(Date.now() + BACKOFF_START_MS).toISOString();
@@ -125,14 +137,19 @@ export function createOnceNotices<Row extends NoticeRow>(config: OnceNotices<Row
     const text = config.text(db, row, recipient.why), before = row.state, at = new Date().toISOString();
     const previousAttempt = { attempts: row.attempts, recipient: row.recipient, attempted_at: row.attempted_at, cursor: row.cursor, last_error: row.last_error };
     // Claimed before the write: from here a row that may have been written is never sent again.
-    update(db, row, { state: "sending", attempts: row.attempts + 1, recipient: recipient.threadId, attempted_at: at, next_at: null, last_error: null, cursor: null });
+    // The claim is one conditional write: a drain that selected the same row meanwhile loses it instead of sending the message twice.
+    const claim = { state: "sending", attempts: row.attempts + 1, recipient: recipient.threadId, attempted_at: at, next_at: null, last_error: null, cursor: null } as const;
+    const won = db.prepare<(string | number)[]>(`UPDATE ${table} SET state=?, attempts=?, recipient=?, attempted_at=?, next_at=NULL, last_error=NULL, cursor=NULL WHERE ${key}=? AND state=? AND attempts=?`)
+      .run(claim.state, claim.attempts, claim.recipient, claim.attempted_at, row[key] as string, before, row.attempts).changes;
+    if (!won) return;
+    Object.assign(row, claim);
     let withheld = false;
     const guard = ready || config.superseded ? () => {
       withheld = Boolean(config.stale?.(db, row)) || Boolean(config.superseded?.(db, row)) || (ready != null && !ready());
       return !withheld;
     } : undefined;
     let receipt: Receipt;
-    try { receipt = await deliverWithReceipt(bb, recipient.threadId, text, config.marker(row), { fresh: true, guard }); } catch (error) {
+    try { receipt = await deliverWithReceipt(bb, recipient.threadId, text, config.marker(row), { fresh: true, guard, ...(config.onWrite ? { onWrite: () => config.onWrite!(row) } : {}) }); } catch (error) {
       receipt = { outcome: "unknown", error: errorMessage(error) };
     }
     if (withheld) {
@@ -159,6 +176,7 @@ export function createOnceNotices<Row extends NoticeRow>(config: OnceNotices<Row
       if (surface) {
         bb.log.warn(`${label} for ${row.task_key} failed ${row.attempts} times: ${receipt.error}`);
         cardComment(db, row.task_id, `${text} Delivery to ${recipient.threadId} failed ${row.attempts} times (${receipt.error}); it is still being retried.`, new Date().toISOString());
+        config.onCard?.(db, row);
       }
       update(db, row, { state: surface || (!config.cardless && before === "failed_on_card") ? "failed_on_card" : "pending", last_error: receipt.error, next_at: new Date(Date.now() + wait).toISOString() });
     })();
@@ -183,6 +201,7 @@ export function createOnceNotices<Row extends NoticeRow>(config: OnceNotices<Row
       }
       db.transaction(() => {
         cardComment(db, row.task_id, `${config.text(db, row, "")} Sent to ${row.recipient}. Delivery could not be confirmed; check that thread.`, new Date().toISOString());
+        config.onCard?.(db, row);
         update(db, row, { state: "unknown_on_card" });
       })();
     }
@@ -195,6 +214,7 @@ export function createOnceNotices<Row extends NoticeRow>(config: OnceNotices<Row
     const run = (queues.get(bb) ?? Promise.resolve()).then(async () => {
       const rows = db.prepare<[], Row>(`SELECT * FROM ${table} WHERE state IN ('pending','failed_on_card','sending','unknown','unknown_on_card') ORDER BY ${order}, ${key}`).all();
       for (const row of rows) {
+        if (config.select && !config.select(row)) continue;
         try {
           // Nothing runs concurrently, so a `sending` row is one a restart interrupted.
           if (row.state === "pending" || row.state === "failed_on_card") { if (config.superseded?.(db, row) || !row.next_at || row.next_at <= new Date().toISOString()) await send(bb, db, row); }

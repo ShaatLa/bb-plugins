@@ -4,7 +4,7 @@ import { createStore, registerTasksApi } from "../api";
 import { registerTasksCli } from "../cli";
 import { captureProject, restoreProject } from "../archive/storage";
 import { archiveTaskSchema } from "../archive/contract";
-import { initializeTasksSchema, MIGRATIONS } from "../db/schema";
+import { initializeTasksSchema } from "../db/schema";
 import { iterationDecisionCopy, iterationQuestionCopy } from "./iteration-question-copy";
 import { assertNotPlanApproval } from "../shared/questions";
 import { drainIterationNotices } from "./iteration-limit";
@@ -38,7 +38,9 @@ function setup() {
   const holds = () => call("getPlanIterationHolds", { projectId: project.id });
   const questions = async () => ((await call("listQuestions", { taskId: task.id })) as { questions: TaskQuestion[] }).questions;
   const noticeRows = () => db.prepare<[], { decision: string | null; state: string }>("SELECT decision,state FROM plan_iteration_notices ORDER BY rowid").all();
-  return { bb, harness, store, db, project, task, call, write, approve, holds, questions, noticeRows };
+  const deliveryRows = () => db.prepare<[], { decision: string | null; destination: string; state: string }>(
+    "SELECT n.decision,d.destination,d.state FROM plan_iteration_deliveries d JOIN plan_iteration_notices n ON n.notice_id=d.notice_id ORDER BY d.rowid").all();
+  return { bb, harness, store, db, project, task, call, write, approve, holds, questions, noticeRows, deliveryRows };
 }
 
 async function exhaust(f: ReturnType<typeof setup>) {
@@ -76,11 +78,14 @@ it("holds an agent save with one durable decision and grants three more versions
   expect(f.store.tasks.listComments(f.task.id).filter(comment => comment.body.includes("allowed 3 more"))).toHaveLength(1);
   expect(f.noticeRows()).toHaveLength(1);
   expect(f.noticeRows()[0]!.decision).toBe("cut");
-  await vi.waitFor(() => expect(f.noticeRows()[0]!.state).toBe("sent"));
+  // No lead is attached, so the lead's instruction goes to the manager; the planner whose save was refused hears about the retry apart from it.
+  await vi.waitFor(() => expect(f.deliveryRows()).toEqual([
+    { decision: "cut", destination: "thr_manager", state: "sent" }, { decision: "cut", destination: "thr_example", state: "sent" },
+  ]));
   await drainIterationNotices(f.bb);
   const sends = f.harness.sdk.callsTo("threads.send") as Array<[{ threadId: string; input: Array<{ text: string }> }]>;
   expect(sends.filter(([request]) => request.input.some(block => block.text.includes("work-board-plan-iteration:"))))
-    .toMatchObject([[{ threadId: "thr_manager" }]]);
+    .toMatchObject([[{ threadId: "thr_manager" }], [{ threadId: "thr_example" }]]);
   for (const version of [3, 4, 5]) expect(await f.write(version, `Narrowed edit ${version}`)).toMatchObject({ ok: true });
   expect(await f.write(6, "Beyond the grant")).toMatchObject({ error: { code: "plan_iteration_limit" } });
   expect(await f.questions()).toHaveLength(2);
@@ -118,14 +123,19 @@ it("preserves the sweep-facing CLI fields and sends each change to the current m
   const instant = Date.parse(original.updatedAt);
   const clock = vi.spyOn(Date, "now").mockReturnValue(instant);
   const first = (await answer(cut, 1)).question as TaskQuestion;
+  await drainIterationNotices(f.bb);
   expect(await f.write(3, "Use one granted version")).toMatchObject({ ok: true });
   const second = (await answer(split, 2)).question as TaskQuestion;
+  await drainIterationNotices(f.bb);
   expect(await f.holds()).toEqual({ holds: [{ taskId: f.task.id, used: 4, limit: 3 }] });
   expect(await f.write(4, "Refused while splitting")).toMatchObject({ error: { code: "plan_iteration_limit" } });
   await expect(answer(cut, 2)).rejects.toThrow(/changed; reload/);
   expect((await answer(split, 2)).commentId).toBeNull();
   clock.mockRestore();
-  await vi.waitFor(() => expect(f.noticeRows()).toEqual([{ decision: "cut", state: "sent" }, { decision: "split", state: "sent" }]));
+  expect(f.deliveryRows()).toEqual([
+    { decision: "cut", destination: "thr_manager", state: "sent" }, { decision: "cut", destination: "thr_example", state: "sent" },
+    { decision: "split", destination: "thr_manager", state: "sent" }, { decision: "split", destination: "thr_example", state: "sent" },
+  ]);
   await f.call("updateAttentionManager", { projectId: f.project.id, manager: "thr_successor" });
   const third = (await answer(cut, 3)).question as TaskQuestion;
   expect((await answer(cut, 3)).commentId).toBeNull();
@@ -146,15 +156,27 @@ it("preserves the sweep-facing CLI fields and sends each change to the current m
   expect(await list()).not.toHaveProperty("supersededBy");
   expect(await list()).not.toHaveProperty("withdrawnAt");
   expect(third.history.map(({ selectedOptionIds }) => selectedOptionIds)).toEqual([[], [cut], [split]]);
-  await vi.waitFor(() => expect(f.noticeRows()).toEqual([
-    { decision: "cut", state: "sent" }, { decision: "split", state: "sent" }, { decision: "cut", state: "sent" },
-  ]));
+  await drainIterationNotices(f.bb);
+  expect(f.noticeRows()).toEqual([{ decision: "cut", state: "superseded" }, { decision: "split", state: "superseded" }, { decision: "cut", state: "planned" }]);
+  // The new manager and the planner hear the grant; the previous manager, which was told to split, hears that this was withdrawn.
+  expect(f.deliveryRows().slice(4)).toEqual([
+    { decision: "cut", destination: "thr_successor", state: "sent" }, { decision: "cut", destination: "thr_example", state: "sent" },
+    { decision: "cut", destination: "thr_manager", state: "sent" },
+  ]);
   await drainIterationNotices(f.bb);
   const sends = f.harness.sdk.callsTo("threads.send") as Array<[{ threadId: string; input: Array<{ text: string }> }]>;
   const notices = sends.flatMap(([request]) => request.input.filter(block => block.text.includes("work-board-plan-iteration:"))
     .map(block => [request.threadId, block.text.match(/work-board-plan-iteration:([^ ]+)/)?.[1]]));
-  expect(notices.map(([recipient]) => recipient)).toEqual(["thr_manager", "thr_manager", "thr_successor"]);
-  expect(new Set(notices.map(([, marker]) => marker)).size).toBe(3);
+  expect(notices.map(([recipient]) => recipient)).toEqual([
+    "thr_manager", "thr_example", "thr_manager", "thr_example", "thr_successor", "thr_example", "thr_manager"]);
+  expect(new Set(notices.map(([, marker]) => marker)).size).toBe(7);
+  const decisions = sends.filter(([request]) => request.input.some(block => block.text.includes("work-board-plan-iteration:")));
+  const text = (index: number) => decisions[index]![0].input.map(block => block.text).join("\n");
+  expect(text(2)).toMatch(/permission to add plan versions no longer applies/);
+  expect(text(3)).toMatch(/permission to add plan versions no longer applies/);
+  expect(text(3)).not.toMatch(/Split the card/);
+  expect(text(4)).not.toMatch(/no longer applies/);
+  expect(text(6)).toMatch(/instruction to split the card no longer applies/);
   expect(f.store.tasks.listComments(f.task.id).filter(comment => comment.authorName === "Owner app")).toHaveLength(3);
   for (const version of [4, 5, 6]) expect(await f.write(version, `Edit ${version}`)).toMatchObject({ ok: true });
   expect(await f.write(7, "Beyond the renewed grant")).toMatchObject({ error: { code: "plan_iteration_limit" } });
@@ -162,14 +184,14 @@ it("preserves the sweep-facing CLI fields and sends each change to the current m
   await expect(answer(split, third.revision)).rejects.toThrow(/changed; reload/);
 });
 
-it("does not deliver a changed decision ahead of an earlier notice waiting to retry", async () => {
+it("retires an earlier decision that was never written and sends only the changed one, without a withdrawal", async () => {
   const f = setup();
   await f.call("updateAttentionManager", { projectId: f.project.id, manager: "thr_manager" });
   await exhaust(f);
   const old = (await f.questions())[0]!;
   let unreadable = true;
   f.harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => {
-    if (threadId === "thr_manager" && unreadable) throw new Error("Temporary manager lookup failure");
+    if ((threadId === "thr_manager" || threadId === "thr_example") && unreadable) throw new Error("Temporary lookup failure");
     return makeThreadResponse({ id: threadId, status: "idle" });
   });
   const reply = (revision: number, option: number) => f.call("answerQuestion", {
@@ -177,21 +199,17 @@ it("does not deliver a changed decision ahead of an earlier notice waiting to re
   });
   await reply(1, 0);
   await drainIterationNotices(f.bb);
+  // The sessions could not be read, which proves nothing: the decision waits and no row exists yet.
+  expect(f.noticeRows()).toEqual([{ decision: "cut", state: "routed" }]);
+  expect(f.deliveryRows()).toEqual([]);
   unreadable = false;
   await reply(2, 1);
   await drainIterationNotices(f.bb);
-  expect(f.noticeRows()).toEqual([{ decision: "cut", state: "pending" }, { decision: "split", state: "pending" }]);
+  expect(f.noticeRows()).toEqual([{ decision: "cut", state: "superseded" }, { decision: "split", state: "planned" }]);
   const sendTexts = () => (f.harness.sdk.callsTo("threads.send") as Array<[{ input: Array<{ text: string }> }]>)
     .flatMap(([request]) => request.input.map(item => item.text)).filter(text => text.includes("work-board-plan-iteration:"));
-  expect(sendTexts()).toEqual([]);
-  f.db.prepare("UPDATE plan_iteration_notices SET next_at=NULL").run();
-  await drainIterationNotices(f.bb);
-  await drainIterationNotices(f.bb);
-  expect(sendTexts()).toEqual([
-    expect.stringMatching(/\n\nThe owner allowed 3 more plan versions\.\n\nPlan: /),
-    expect.stringContaining("Split the card and close the original after linking the smaller cards. The grant from the previous answer was withdrawn."),
-  ]);
-  expect(sendTexts().join("\n")).not.toMatch(/cut the scope/i);
+  expect(sendTexts()).toEqual([expect.stringContaining("Split the card and close the original after linking the smaller cards.")]);
+  expect(sendTexts().join("\n")).not.toMatch(/no longer applies|cut the scope|allowed/i);
 });
 
 it("grants the current project limit after Split while keeping the published option labels", async () => {
@@ -261,30 +279,37 @@ it.each(["close", "archive", "move", "disable limit"] as const)("keeps past deci
     .rejects.toThrow(/changed; reload/);
 });
 
-it("migrates the legacy delivery row with its receipt fields and lets the same question send again", async () => {
+it("settles a decision answered before the routed delivery on its legacy route, then withdraws it from the thread it reached", async () => {
   const f = setup();
+  await f.call("updateAttentionManager", { projectId: f.project.id, manager: "thr_manager" });
   await exhaust(f);
   const question = (await f.questions())[0]!;
   await f.call("answerQuestion", { questionId: question.id, revision: 1, selectedOptionIds: [question.options[0]!.id] });
-  await vi.waitFor(() => expect(f.noticeRows()).toEqual([{ decision: "cut", state: "on_card" }]));
-  const columns = "notice_id,project_id,task_id,task_key,setter,state,attempts,recipient,attempted_at,next_at,cursor,last_error,decision,created_at";
-  const oldMigration = MIGRATIONS[114] as string;
-  f.db.exec(`
-    ALTER TABLE plan_iteration_notices RENAME TO plan_iteration_notices_test;
-    ${oldMigration.slice(oldMigration.indexOf("CREATE TABLE plan_iteration_notices ("))}
-    INSERT INTO plan_iteration_notices (${columns}) SELECT ${columns} FROM plan_iteration_notices_test;
-    DROP TABLE plan_iteration_notices_test;
-  `);
+  await vi.waitFor(() => expect(f.deliveryRows().map(row => row.state)).toEqual(["sent", "sent"]));
+  // What an upgraded database holds: a decided row of the old table whose outcome is still unknown and went to another manager.
+  f.db.exec("DELETE FROM plan_iteration_deliveries");
   f.db.prepare(`UPDATE plan_iteration_notices SET state='unknown', attempts=1, recipient='thr_previous',
-    attempted_at='2026-01-01T10:00:00.000Z', next_at='9999-12-31T00:00:00.000Z', cursor='{}', last_error='unconfirmed'`).run();
-  const saved = () => f.db.prepare(`SELECT ${columns} FROM plan_iteration_notices ORDER BY rowid`).all();
-  const before = saved();
-  f.db.prepare("DELETE FROM schema_version WHERE version=?").run(118);
-  initializeTasksSchema(f.db);
-  expect(saved()).toEqual(before);
+    attempted_at=?, next_at='9999-12-31T00:00:00.000Z', cursor='{}', last_error='unconfirmed'`).run(new Date().toISOString());
+  const legacy = f.db.prepare("SELECT * FROM plan_iteration_notices").all();
+  const sent = () => (f.harness.sdk.callsTo("threads.send") as Array<[{ threadId: string; input: Array<{ text: string }> }]>)
+    .flatMap(([request]) => request.input.filter(block => block.text.includes("work-board-plan-iteration:")).map(block => [request.threadId, block.text] as const));
+  const before = sent().length;
   await f.call("answerQuestion", { questionId: question.id, revision: 2, selectedOptionIds: [question.options[1]!.id] });
-  expect(f.noticeRows().map(({ decision }) => decision)).toEqual(["cut", "split"]);
-  expect(saved()[0]).toEqual(before[0]);
+  await drainIterationNotices(f.bb);
+  // The new answer waits for the old row to settle: it keeps its identity, state and recipient.
+  expect(f.db.prepare<[], { state: string; recipient: string }>("SELECT state,recipient FROM plan_iteration_notices ORDER BY rowid").all()[0]).toEqual({ state: "unknown", recipient: "thr_previous" });
+  expect(legacy).toHaveLength(1);
+  expect(f.noticeRows().map(({ state }) => state)).toEqual(["unknown", "routed"]);
+  expect(sent()).toHaveLength(before);
+  f.db.prepare("UPDATE plan_iteration_notices SET state='sent' WHERE decision='cut'").run();
+  await drainIterationNotices(f.bb);
+  expect(f.deliveryRows()).toEqual([
+    { decision: "split", destination: "thr_manager", state: "sent" }, { decision: "split", destination: "thr_previous", state: "sent" },
+  ]);
+  const texts = Object.fromEntries(sent().slice(before));
+  expect(texts.thr_manager).toMatch(/Split the card and close the original/);
+  expect(texts.thr_previous).toMatch(/permission to add plan versions no longer applies/);
+  expect(texts.thr_previous).not.toMatch(/Split the card/);
 });
 
 it("migrates freeze-on projects without a cap and freeze-off projects with a stored three", () => {
@@ -452,7 +477,7 @@ it("reduces once after a grant, tells the lead, and opens a fresh limit without 
   await f.call("answerQuestion", answer);
   expect((await f.call("answerQuestion", answer)).commentId).toBeNull();
   await expect(f.call("answerQuestion", { ...answer, revision: grant.revision + 1, selectedOptionIds: [q.options[1]!.id] })).rejects.toThrow(/already been applied/);
-  await vi.waitFor(() => expect(f.harness.sdk.callsTo("threads.send").some(([arg]: any) => arg.threadId === "thr_lead" && JSON.stringify(arg.input).includes("reduced plan"))).toBe(true));
+  await vi.waitFor(() => expect(f.harness.sdk.callsTo("threads.send").some(([arg]: any) => arg.threadId === "thr_lead" && JSON.stringify(arg.input).includes("reduce the plan to the minimum"))).toBe(true));
   for (const version of [4, 5, 6]) expect(await f.write(version, `New ${version}`)).toMatchObject({ ok: true });
   expect(await f.write(7, "Held again")).toMatchObject({ error: { code: "plan_iteration_limit" } });
   const next = (await f.questions())[1]!;

@@ -196,17 +196,18 @@ export function createClosureStore(db: Database) {
    * A live `thread.active`: every row of a current closure learns the thread started a turn after the snapshot, a turn
    * bound to `on_idle` is retired, and the rows that may still notify the thread are returned.
    */
-  function markActive(threadId: string): ClosureThread[] {
+  function markActive(threadId: string, preserve: readonly string[] = []): ClosureThread[] {
     if (reviewers.has(threadId)) db.prepare("UPDATE task_plan_reviews SET archive_seen_active = 1 WHERE reviewer_thread = ? AND archive_state IN ('pending', 'archiving')").run(threadId);
     if (!watching(threadId)) return [];
-    const found = db.prepare<[string], ClosureThreadRow>(
+    // A closure whose row waits for the notice it was told about keeps it through the notice's own turn; the idle checks that turn.
+    const found = db.prepare<(string)[], ClosureThreadRow>(
       `UPDATE closure_threads SET seen_active = 1, turn_generation = turn_generation + 1, turn_baseline = NULL, turn_baseline_at = NULL,
          reason = CASE WHEN action IN ('on_idle', 'candidate', 'evaluating') THEN '${REASON.newTurn}' ELSE reason END,
          action = CASE WHEN action IN ('on_idle', 'candidate', 'evaluating') THEN 'kept' ELSE action END
-       WHERE thread_id = ? AND action NOT IN ('archiving', 'archived')
+       WHERE thread_id = ? AND action NOT IN ('archiving', 'archived')${preserve.length ? ` AND closure_id NOT IN (${preserve.map(() => "?").join(",")})` : ""}
          AND closure_id IN (SELECT c.id FROM task_closures c WHERE ${CURRENT_CLOSURE})
        RETURNING *, (SELECT task_id FROM task_closures WHERE id = closure_id) AS task_id, (SELECT closed_at FROM task_closures WHERE id = closure_id) AS closed_at`,
-    ).all(threadId);
+    ).all(threadId, ...preserve);
     return found.map(fromRow).filter((entry) => entry.action === "kept");
   }
 
@@ -284,16 +285,16 @@ export function createClosureStore(db: Database) {
   }
 
   /** A live `thread.idle`: claims the turn-bound rows whose turn was not followed by a new one. */
-  function claimIdle(threadId: string): string[] {
+  function claimIdle(threadId: string, preserve: readonly string[] = []): string[] {
     if (!watching(threadId)) return [];
-    return db.prepare<[string], { closure_id: string }>(
+    return db.prepare<string[], { closure_id: string }>(
       `UPDATE closure_threads SET action = 'evaluating'
        WHERE thread_id = ? AND seen_active = 0
          AND (action = 'on_idle' OR (action = 'candidate' AND (live_status IN ('working', 'starting')
            OR closure_id IN (SELECT id FROM task_closures WHERE closed_by_thread = closure_threads.thread_id))))
-         AND closure_id IN (SELECT c.id FROM task_closures c WHERE ${CURRENT_CLOSURE})
+         AND closure_id IN (SELECT c.id FROM task_closures c WHERE ${CURRENT_CLOSURE})${preserve.length ? ` AND closure_id NOT IN (${preserve.map(() => "?").join(",")})` : ""}
        RETURNING closure_id`,
-    ).all(threadId).map((entry) => entry.closure_id);
+    ).all(threadId, ...preserve).map((entry) => entry.closure_id);
   }
 
   /** The row that still holds the card's link back from the 0.59.3 release: its decision is not made yet. */
