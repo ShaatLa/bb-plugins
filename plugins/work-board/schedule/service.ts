@@ -5,7 +5,7 @@ import { getLimit, recordAudit } from "../active-limit/store";
 import { PluginCliError, type BbPluginApi, type PluginRpcHandlers } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
 import { publishCommentsChanged, publishTasksChanged } from "../api";
-import { DelegationError, agentTarget, dispatchToTarget, handlers as delegationHandlers, presetSpawnEnvironment, presetTarget, publishThreadsChanged, type DispatchTarget } from "../delegate";
+import { DelegationError, agentTarget, dispatchToTarget, attachThread, presetSpawnEnvironment, presetTarget, publishThreadsChanged, type DispatchTarget } from "../delegate";
 import { cardComment, createOnceNotices, type NoticeRow, type Why } from "../notices/once";
 import { startQueuedCard, resolveQueueStart } from "../queue/executor-start";
 import { RecapGateRefusal, recapGateHold } from "../plans/recap-gate";
@@ -19,7 +19,7 @@ import { StartRefusal, checkAgent } from "./agent";
 import { PolicyReadError, callStart, callStartV2, isDefiniteRefusal, isRetryableRefusal, reasonCodeOf, resolveMode } from "./policy";
 import {
   activeStart, assertMayEdit, cancelStart, cardFacts, changeStart, claimDue, claimManualStart, currentStart, getStart, insertStart, listLog, markAttached, markerOf, pruneLog, recordOutcome,
-  releaseClaim, resolveStart, setLaunchParent, toStart, unfinishedPredecessors, type Launch, type ScheduledStart,
+  queueStayMoved, releaseClaim, resolveStart, setLaunchParent, toStart, unfinishedPredecessors, type Launch, type ScheduledStart,
 } from "./store";
 import { parseStartTime, splitArgs, withoutFinalPeriod } from "./when";
 
@@ -149,12 +149,15 @@ export function scheduleHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<Pl
       return { scheduledStart: toInfo(db, start) };
     },
     async startNow({ taskId, launch: input, actor }) {
+      // The row the person chose decides the route: a card queued for a lead goes to that lead's session, any other card is launched by the builder or an agent.
+      // The destination and stay are captured here, before anything is awaited, and carried to the write of the matching path.
       const queued = rowOf(db, taskId);
       const startQueueStay = queued?.thread_id === START_QUEUE ? currentStay(db, taskId) : undefined;
       const executor = queued && queued.thread_id !== START_QUEUE ? queued.thread_id : undefined;
-      // The first card of an executor queue goes to that session: no launch, no arguments, no scheduled-start row. A plain `gate` start
-      // (what the CLI sends for `start KEY`) means the same for a card in an executor queue.
-      if (input.kind === "thread" || (executor && input.kind === "gate" && !input.args?.length)) return { queueStart: await startQueuedCard(bb, store, { taskId, actor }) };
+      const executorStay = executor ? currentStay(db, taskId)?.stay ?? null : null;
+      // A card queued for a lead goes to that session: no launch, no arguments, no scheduled-start row. A plain `gate` start
+      // (what the CLI sends for `start KEY`) means the same for a card queued for a lead.
+      if (input.kind === "thread" || (executor && input.kind === "gate" && !input.args?.length)) return { queueStart: await startQueuedCard(bb, store, { taskId, actor, ...(executor ? { expect: { threadId: executor, stay: executorStay } } : {}) }) };
       if (executor) throw new Error(`${cardFacts(db, taskId)?.key ?? taskId} is queued for ${executor}: the session already exists, so no builder arguments or agent apply. Start it with bb work-board start ${cardFacts(db, taskId)?.key ?? taskId}, or take it out of the queue first`);
       const ctx = await context(taskId);
       const { card } = ctx;
@@ -176,7 +179,9 @@ export function scheduleHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<Pl
       const start = db.transaction(() => {
         const stay = currentStay(db, taskId);
         if (startQueueStay && (stay?.stay !== startQueueStay.stay || stay.threadId !== START_QUEUE || !current?.()))
-          throw new Error(`${card.key} changed while checking the start queue; try again`);
+          throw new Error(`${card.key} changed while checking the queue; try again`);
+        // A card that was in no queue when the start was chosen is not started on that choice once it has been queued for a lead.
+        if (!queued && rowOf(db, taskId)) throw new Error(`${card.key} was queued while the start was prepared; try again`);
         // The reads above took time: the Overview gate is read again here, in the transaction that claims the start.
         const stillHeld = recapHoldOf(db, store.tasks, { mode: launchSpec.mode, builderArgs: launchSpec.mode === "spawn_gate" ? launchSpec.args : null, taskId });
         if (stillHeld) throw new Error(stillHeld);
@@ -291,6 +296,13 @@ async function launch(bb: BbPluginApi, store: TasksApiStore, db: Database, start
   // The parent may differ from the one stored when the start was set (the setter was archived since): reconcile and the log read this one.
   setLaunchParent(db, start.id, parent);
 
+  // The card may have been queued, or removed and added again, while the reads above ran: a start chosen for one stay never launches into another.
+  const moved = () => {
+    if (!queueStayMoved(db, start)) return false;
+    const reason = `${card.key} changed in the queue while the start was prepared; nothing was started`;
+    if (start.manual) notNow(reason); else refuse(reason);
+    return true;
+  };
   // The reads above took time: the Recap gate is read again before anything launches. A held start waits for the owner (no attempt is used up, nothing starts).
   const wait = (reason: string) => { if (start.manual) notNow(reason); else releaseClaim(db, start.id, reason); };
   const held = recapHoldOf(db, store.tasks, start);
@@ -303,6 +315,8 @@ async function launch(bb: BbPluginApi, store: TasksApiStore, db: Database, start
       // Fails closed before any start call: without its launch id Spawn Gate cannot map the start to one attempt, and there is no plain-start fallback.
       if (capped && !start.launchId) { refuse("a start of a project with an active-card limit has no launch id, so it was not started"); return; }
       if (capped && !(await readGateCapability(bb)).ok) { wait(SPAWN_GATE_HOLD); return; }
+      // Right before the call, with nothing awaited in between.
+      if (moved()) return;
       const args = { projectId: bbProjectId, parentThreadId: parent, args: start.builderArgs ?? [], dryRun: false as const };
       let result: { threadId?: string | undefined };
       if (capped) {
@@ -335,11 +349,16 @@ async function launch(bb: BbPluginApi, store: TasksApiStore, db: Database, start
     if (!preset) { refuse("the preset no longer exists"); return; }
     try { await presetSpawnEnvironment(bb, preset); target = presetTarget(bb, preset); } catch (error) { refuse(errorMessage(error)); return; }
   }
+  if (moved()) return;
   try {
     const result = await dispatchToTarget(bb, store, {
       taskId: start.taskId, parentThreadId: parent,
       extraInstructions: [start.extraInstructions, markerOf(start.launchId!)].filter(Boolean).join("\n\n"),
       statusCause: start.manual ? undefined : "scheduled",
+      // The environment and slot reads inside the dispatch take time: the claimed stay is checked again right before the spawn, and again where the session is linked.
+      beforeSpawn: () => { if (queueStayMoved(db, start)) throw new DelegationError("spawn_target_invalid", `${card.key} changed in the queue while the start was prepared; nothing was started`); },
+      mayAttach: () => !queueStayMoved(db, start),
+      onStale: () => `A session {thread} was launched for this card, but the card changed in the queue meanwhile, so it was not attached or moved; check that session.`,
     }, target);
     recordOutcome(db, start.id, "launching", { state: "launched", threadId: result.threadId });
     markAttached(db, start.id);
@@ -372,12 +391,25 @@ async function reconcile(bb: BbPluginApi, db: Database, start: ScheduledStart): 
 
 /** A launched session joins the card (a Spawn Gate one is not attached by the launch itself); retried on every sweep until it does. */
 async function attachLaunched(bb: BbPluginApi, store: TasksApiStore, db: Database): Promise<void> {
-  const delegation = delegationHandlers(bb, store);
   for (const row of db.prepare<[], Parameters<typeof toStart>[0]>("SELECT * FROM scheduled_starts WHERE state='launched' AND attached=0 AND thread_id IS NOT NULL").all()) {
     const start = toStart(row);
+    // A session launched for a stay the card has left is not attached, moved or allowed to end the card's new stay: a comment says where it is, and the start is settled.
+    if (queueStayMoved(db, start)) {
+      db.transaction(() => {
+        markAttached(db, start.id);
+        cardComment(db, start.taskId, `A session ${start.threadId} was launched for this card, but the card changed in the queue meanwhile, so it was not attached or moved; check that session.`, new Date().toISOString());
+      })();
+      publishCommentsChanged(bb, start.taskId);
+      continue;
+    }
     const stay = currentStay(db, start.taskId);
     try {
-      await delegation.taskThreadsAttach({ taskId: start.taskId, threadId: start.threadId! });
+      // The host read behind the attach takes time: the stay is compared again in the transaction that creates the link, and a start whose stay is gone is settled there.
+      const attached = await attachThread(bb, store, { taskId: start.taskId, threadId: start.threadId! }, undefined, {
+        mayAttach: () => !queueStayMoved(db, start),
+        onStale: () => { markAttached(db, start.id); cardComment(db, start.taskId, `A session ${start.threadId} was launched for this card, but the card changed in the queue meanwhile, so it was not attached or moved; check that session.`, new Date().toISOString()); },
+      });
+      if (!attached.attached) { publishTasksChanged(bb, start.taskId, start.projectId); continue; }
       markAttached(db, start.id);
       if (stay?.threadId === START_QUEUE)
         removeStartedStartQueueCard(db, start.taskId, stay.stay, await inspectStartEligibility(bb, start.taskId));

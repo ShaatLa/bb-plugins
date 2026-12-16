@@ -419,7 +419,7 @@ interface BoardViewProps {
 
 export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
   const waitingOnOwner = useWaitingOnOwner();
-  const queues = useTasksQuery(async (client) => (await client.call("queueList", { projectId })).queues, ["tasks:changed"], [projectId]);
+  const queue = useTasksQuery(async (client) => (await client.call("projectQueueList", { projectId })).entries, ["tasks:changed"], [projectId]);
   const { ids: statusIds, label: statusLabel, roles: projectRoles } = useTaskStatuses(projectId);
   const rpc = useTasksRpc();
   const { toasts, push, dismiss } = useDetailToasts();
@@ -903,7 +903,7 @@ export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
         <TaskCard
           key={task.id}
           task={task}
-          queueTotal={queues.data?.find((q) => q.threadId === metaByTaskId.get(task.id)?.queue?.threadId)?.entries.length}
+          queueTotal={queue.data?.length}
           highlighted={highlightKeys?.has(task.key) ?? false}
           expanded={expandedCards.has(task.id)}
           onExpandedChange={setExpanded}
@@ -1027,7 +1027,7 @@ export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
           >
             <TaskCard
               task={ghostTask}
-              queueTotal={queues.data?.find((q) => q.threadId === metaByTaskId.get(ghostTask.id)?.queue?.threadId)?.entries.length}
+              queueTotal={queue.data?.length}
               labelsById={labelsById}
               meta={metaByTaskId.get(ghostTask.id) ?? EMPTY_META}
               unansweredQuestions={questionTotals.get(ghostTask.id)}

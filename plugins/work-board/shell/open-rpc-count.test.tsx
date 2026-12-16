@@ -67,7 +67,7 @@ it.each([
   ["task panel", (_projectId: string, taskKey: string) => `task/${taskKey}`, 0],
 ])("opening the %s asks for each read once", async (_name, subPath, queueReads) => {
   const calls = await openAndCount(subPath);
-  expect(calls.filter((call) => call.method === "queueList").length).toBe(queueReads);
+  expect(calls.filter((call) => call.method === "projectQueueList").length).toBe(queueReads);
   // A task list is read once per query.
-  expect(sameReads(calls.filter((call) => call.method === "queueList" || call.method === "listTasks"))).toEqual([]);
+  expect(sameReads(calls.filter((call) => call.method === "projectQueueList" || call.method === "listTasks"))).toEqual([]);
 });

@@ -57,16 +57,18 @@ bb work-board create --project EXA --title "Nightly run" --start-at +6h --start-
 - `schedule log [KEY] [--project P] [--json]` lists every schedule, change, cancel, launch,
   refusal and resolution. The card's comments carry the same events.
 
-## Start queue and Start now
+## Project queue and Start now
 
-A project has one start queue: cards waiting to be started, in order. Nothing in it launches by
-itself. The project's manager (and the owner) order it; when its first card can start (every
-predecessor Done, no scheduled start) and the project's machine has room, the manager is
-reminded once.
+A project has one ordered queue of cards, numbered by project-wide rank. A card may name the lead
+it is queued for (`--thread`) or have none (`--start`). Nothing in the queue launches by itself.
+The project's manager (and the owner) order it. When a card with no lead is the first one that can
+start (every predecessor Done, no scheduled start) and the project's machine has room, the manager
+is reminded once.
 
 ```sh
-bb work-board queue add EXA-1 --start [--position N]   # manager or owner only
-bb work-board queue list --start --project EXA          # each card with why it waits
+bb work-board queue add EXA-1 --start [--position N]   # no lead: manager or owner only
+bb work-board queue list --all --project EXA            # the whole queue in one list, a lead on each card
+bb work-board queue list --start --project EXA          # only the cards with no lead, each with why it waits
 # Start a card at once (a Spawn Gate project: builder arguments after `--`)
 bb work-board start EXA-1
 bb work-board start EXA-1 -- --card EXA-1 --role impl
@@ -80,25 +82,32 @@ bb work-board start EXA-1 --agent codex/gpt-5 --reasoning high   # a project wit
   `unknown` (a session may exist: check the project's threads, then `schedule resolve`).
 - A "not now" refusal (provider pace, provider or parent not ready) is never retried by itself:
   run `start` again when it is ready.
-- A card that enters work leaves the start queue on its own.
+- A card that enters work leaves the queue on its own.
 
-## Executor queues: the manager starts the next card
+## Cards queued for a lead: the manager starts the next card
 
-An executor session's queue is ordered by the executor, the manager or the owner; the first card is
-current. Nothing in it starts by itself and the session is never told its next card: when the
-current card reaches review or closes, the next one is promoted and the project's manager is
-reminded once (when it can start: not started, every predecessor Done, no scheduled start). If you
-are the manager, start it:
+A card queued for a lead session (`queue add KEY --thread thr_…`) belongs to that lead's cards in the
+project's order; the first of them is current, whatever its project-wide rank. The manager or the
+owner place any card at any rank. The lead can remove its own cards, append a card for itself and
+reorder its own cards among the ranks they already hold: it cannot put a card ahead of others or
+into a rank held by another lead or by a card with no lead (`queue move KEY --position N`). Nothing
+in the queue starts by itself and the session is never told its next card: when the lead's current
+card reaches review or closes, its next card is promoted and the project's manager is reminded
+once (when it can start: not started, every predecessor Done, no scheduled start). If you are the
+manager, start it:
 
 ```sh
 bb work-board start EXA-2                  # sends the card to that session; it moves to In Progress once the send is confirmed
 bb work-board start EXA-2 --resolve sent   # or not-sent: answer a start whose outcome is unknown
 ```
 
-- `start` on a card that is first in an executor queue takes no builder arguments and no `--agent`:
-  the session exists. It refuses a card that is not first, blocked, closed, in work or scheduled.
+- `start` on a card queued for a lead takes no builder arguments and no `--agent`: the session
+  exists. It refuses a card that is not its lead's current one (the answer names that card and its
+  rank), blocked, closed, in work or scheduled. A card with no lead is launched in a new session
+  as above; the other cards' ranks never block either.
 - If the outcome is unknown (a send whose delivery could not be seen, or a restart), nothing is sent
   again by itself: look in the session, then `--resolve sent|not-sent`.
 - Only the manager or the owner can schedule a card that is queued; a scheduled start launches a new
   session at its time and the card leaves the queue with cause `scheduled`.
-- As an executor you are not messaged about the next card: look at `queue list` or ask the manager.
+- As a lead you are not messaged about the next card: look at `queue list` (your cards) or
+  `queue list --all --project P` (the whole queue), or ask the manager.

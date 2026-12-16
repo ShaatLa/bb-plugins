@@ -2,7 +2,7 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { executorHolderRoles } from "../config/executor-holder-roles";
 import type { LinkOrigin, TaskThreadLiveStatus } from "../db/types";
 import { threadUnavailable } from "../lifecycle/thread-links";
-import { rowOf, START_QUEUE } from "../queue/store";
+import { lanePosition, rowOf, START_QUEUE } from "../queue/store";
 import { deliveredTexts } from "../shared/delivered-texts";
 import { cardTitleRole, REVIEW_ROLES, reviewRoleOf } from "../shared/thread-role";
 
@@ -46,7 +46,7 @@ function assignment(db: Database, taskId: string) {
     "SELECT thread_id FROM scheduled_starts WHERE task_id=? AND state='launched' AND thread_id IS NOT NULL ORDER BY id DESC LIMIT 1",
   ).get(taskId)?.thread_id;
   const queue = rowOf(db, taskId);
-  const queued = queue?.position === 1 && queue.thread_id !== START_QUEUE ? queue.thread_id : undefined;
+  const queued = queue && queue.thread_id !== START_QUEUE && lanePosition(db, queue) === 1 ? queue.thread_id : undefined;
   const roles = card ? executorHolderRoles(db, card.project_id) : [];
   return { card, links, priorHolders, reviewers, launch, queued, roles };
 }

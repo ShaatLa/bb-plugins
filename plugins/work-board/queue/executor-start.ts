@@ -12,19 +12,22 @@ import type { QueueStartInfo } from "../shared/contract";
 import { errorMessage } from "../shared/errors";
 import { isDefiniteSendFailure, searchAttentionMarker } from "../steer";
 import { inFlightQueueStart, queueStartMarker, type QueueStartRow } from "./queue-starts";
-import { currentStay, managerOf, queuePhase, rowOf, START_QUEUE, zoneOf } from "./store";
+import { currentStay, laneFront, managerOf, queuePhase, rowOf, START_QUEUE, zoneOf } from "./store";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
-// The manual start of the first card of an executor queue: the card is sent to that session through the existing-thread path. It is claimed before the send,
+// The manual start of a card queued for a lead, when it is that lead's first card: the card is sent to that session through the existing-thread path. It is claimed before the send,
 // so one card is sent once per stay and never twice while a send is in flight or unconfirmed; an uncertain send is never repeated without a person.
 
 const infoOf = (row: QueueStartRow): QueueStartInfo => ({ id: row.id, taskId: row.task_id, threadId: row.thread_id, state: row.state, ...(row.error ? { error: row.error } : {}) });
 const getRow = (db: Database, id: string) => db.prepare<[string], QueueStartRow>("SELECT * FROM queue_starts WHERE id=?").get(id)!;
 const resolveHint = (key: string) => `check that session, then run bb work-board start ${key} --resolve sent|not-sent`;
 
+/** The lead and stay the start was chosen for, captured before anything was awaited: a card removed and added again is another stay, and is never started on the old choice. */
+export interface StartExpectation { threadId: string; stay: string | null }
+
 /** The claim, in one transaction: the refusals are read again and the row is inserted `sending`; the indexes make a second claim fail whoever it comes from. */
-function claim(db: Database, tasks: TasksApiStore["tasks"], input: { taskId: string; actor: string }, limited: { facts?: WorkFacts; verified?: boolean } = {}): QueueStartRow {
+function claim(db: Database, tasks: TasksApiStore["tasks"], input: { taskId: string; actor: string; expect?: StartExpectation | undefined }, limited: { facts?: WorkFacts; verified?: boolean } = {}): QueueStartRow {
   return db.transaction(() => {
     const card = cardFacts(db, input.taskId);
     if (!card) throw new Error("Task not found");
@@ -32,8 +35,10 @@ function claim(db: Database, tasks: TasksApiStore["tasks"], input: { taskId: str
     // Nothing is claimed for a card the owner's Recap approval still holds back: no row, no attempt.
     assertRecapGateOpen(db, tasks, card.id);
     const place = rowOf(db, card.id);
-    if (!place || place.thread_id === START_QUEUE) throw new Error(`${card.key} is not first in an executor queue`);
-    if (place.position !== 1) throw new Error(`${card.key} is queued #${place.position} for ${place.thread_id}; bring it to the front first (bb work-board queue move ${card.key} --position 1)`);
+    if (!place || place.thread_id === START_QUEUE) throw new Error(`${card.key} is not queued for a lead`);
+    if (input.expect && (place.thread_id !== input.expect.threadId || (currentStay(db, card.id)?.stay ?? null) !== input.expect.stay)) throw new Error(`${card.key} changed in the queue while the start was prepared; nothing was sent, try again`);
+    const front = laneFront(db, card.projectId, place.thread_id)!;
+    if (front.task_id !== card.id) throw new Error(`${card.key} is queued behind ${cardFacts(db, front.task_id)?.key ?? front.task_id} for ${place.thread_id}; bring it to the front of that lead's cards first (bb work-board queue move ${card.key} --position ${front.position})`);
     const status = db.prepare<[string], { status: string }>("SELECT status FROM tasks WHERE id=?").get(card.id)!.status;
     if (queuePhase(zoneOf(db, card.projectId), status) !== "pre") throw new Error(`${card.key} is already in ${status}; there is nothing to start`);
     const blockers = unfinishedPredecessors(db, card.id);
@@ -61,21 +66,24 @@ function claim(db: Database, tasks: TasksApiStore["tasks"], input: { taskId: str
 const finish = (db: Database, id: string, from: readonly string[], state: "sent" | "failed" | "unknown", error: string | null) =>
   db.prepare<(string | null)[]>(`UPDATE queue_starts SET state=?, error=?, updated_at=? WHERE id=? AND state IN (${from.map((value) => `'${value}'`).join(",")})`).run(state, error, new Date().toISOString(), id).changes > 0;
 
-/** Sends the card to the executor of the queue it is first in. `failed` is a definite failure (a new start may try again); `unknown` is never resent by itself. */
-export async function startQueuedCard(bb: BbPluginApi, store: TasksApiStore, input: { taskId: string; actor: string }): Promise<QueueStartInfo> {
+/** Sends the card to the lead it is queued for, when it is that lead's first card. `failed` is a definite failure (a new start may try again); `unknown` is never resent by itself. */
+export async function startQueuedCard(bb: BbPluginApi, store: TasksApiStore, input: { taskId: string; actor: string; expect?: StartExpectation | undefined }): Promise<QueueStartInfo> {
   const db = bb.storage.database();
   const place = rowOf(db, input.taskId);
+  // The destination and stay chosen now travel with the start to the claim, so a removal and a new add during the awaits below cannot redirect it.
+  const expect = input.expect ?? (place && place.thread_id !== START_QUEUE ? { threadId: place.thread_id, stay: currentStay(db, input.taskId)?.stay ?? null } : undefined);
   if (place && place.thread_id !== START_QUEUE) {
     // A session that is gone is refused before anything is claimed, with the delegation path's own message.
     const thread = await bb.sdk.threads.get({ threadId: place.thread_id }).catch((error: unknown) => { throw new Error(`The executor ${place.thread_id} cannot be read (${errorMessage(error)}); nothing was sent`); });
     if (thread.deletedAt != null || thread.archivedAt != null || thread.status === "stopping") throw new Error(`The executor ${place.thread_id} is archived, deleted or stopping; nothing was sent. Queue the card for a live session first`);
   }
-  const row = claim(db, store.tasks, input, await readFactsIfLimited(bb, store, cardFacts(db, input.taskId)?.projectId ?? ""));
+  const row = claim(db, store.tasks, { ...input, expect }, await readFactsIfLimited(bb, store, cardFacts(db, input.taskId)?.projectId ?? ""));
   publishTasksChanged(bb, row.task_id, row.project_id);
   const progress = { stage: "before" as "before" | "sending" | "sent" };
   try {
     await delegateToExistingThread(bb, store, { taskId: row.task_id, threadId: row.thread_id, extraInstructions: row.marker }, {
-      beforeSend: () => { progress.stage = "sending"; },
+      // The last point before the transport, with nothing awaited between this check and the send: the claimed destination and stay must still stand.
+      beforeSend: () => { if (!stillCurrent(db, row)) throw new Error(STALE_BEFORE_SEND(row.thread_id)); progress.stage = "sending"; },
       afterSend: () => { progress.stage = "sent"; },
       // The row is marked and the card moves in one transaction: neither can happen without the other.
       inTransaction: () => { if (!finish(db, row.id, ["sending"], "sent", null)) throw new Error("the start is no longer waiting for its outcome"); },
@@ -99,15 +107,17 @@ export async function startQueuedCard(bb: BbPluginApi, store: TasksApiStore, inp
 }
 
 /**
- * The start still belongs to the card as it is now, read inside the bookkeeping transaction: the same project, still first in the same
- * executor's queue in the same stay, not closed or archived and not started. Anything else is a card that moved on while the send was in flight or unknown.
+ * The start still belongs to the card as it is now, read inside the bookkeeping transaction: the same project, still queued for the same
+ * lead in the same stay and still that lead's first card, not closed or archived and not started. A project-wide rank change alone is a reorder and changes nothing here.
+ * Anything else is a card that moved on while the send was in flight or unknown.
  */
 function stillCurrent(db: Database, row: QueueStartRow): boolean {
   const task = db.prepare<[string], { project_id: string; status: string; archived_at: string | null }>("SELECT project_id, status, archived_at FROM tasks WHERE id=?").get(row.task_id);
   if (!task || task.archived_at || task.project_id !== row.project_id || queuePhase(zoneOf(db, task.project_id), task.status) !== "pre") return false;
   const place = rowOf(db, row.task_id);
-  return place?.thread_id === row.thread_id && place.position === 1 && currentStay(db, row.task_id)?.stay === row.stay;
+  return place?.thread_id === row.thread_id && laneFront(db, task.project_id, row.thread_id)?.task_id === row.task_id && currentStay(db, row.task_id)?.stay === row.stay;
 }
+const STALE_BEFORE_SEND = (thread: string) => `the card changed in the queue (moved, requeued, started or closed) before it was sent to ${thread}`;
 const STALE = (thread: string) => `The start to ${thread} was sent, but the card changed meanwhile (moved, requeued, started or closed), so it was not moved; check that session.`;
 const LATE = (thread: string) => `The earlier start to ${thread} was confirmed late; check that session.`;
 

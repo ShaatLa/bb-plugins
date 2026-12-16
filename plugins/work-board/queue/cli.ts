@@ -1,7 +1,7 @@
 import { cliCommand, type PluginCliContext, type PluginCliResult, type PluginRpcHandlers } from "@get-bb/plugin-sdk";
 import type { tasksRpcContract } from "../shared/contract";
 
-type Domain = Pick<PluginRpcHandlers<typeof tasksRpcContract>, "queueList" | "queueAdd" | "queueMove" | "queueRemove" | "queueIdleReport" | "workingNotStartedReport">;
+type Domain = Pick<PluginRpcHandlers<typeof tasksRpcContract>, "queueList" | "projectQueueList" | "queueAdd" | "queueMove" | "queueRemove" | "queueIdleReport" | "workingNotStartedReport">;
 
 /** Helpers owned by cli/index.ts (addressing, error mapping), injected so this module never imports the big CLI file. */
 export interface QueueCliHost {
@@ -15,13 +15,14 @@ export interface QueueCliHost {
 
 const JSON_OPTION = { type: "boolean", description: "Emit machine-readable JSON" } as const;
 const PROJECT_OPTION = { type: "string", placeholder: "prefix-or-id", description: "Tracker project prefix or id such as ABC, never a bb project id (proj_...)" } as const;
-const THREAD_OPTION = { type: "string", placeholder: "thr_...", description: "Executor thread whose queue it is" } as const;
-const START_OPTION = { type: "boolean", description: "The project's start queue instead of an executor thread's: cards that wait to be started, in order; the manager is reminded once when the first can start" } as const;
+const THREAD_OPTION = { type: "string", placeholder: "thr_...", description: "The lead the card is queued for (add), or whose cards to show (list)" } as const;
+const START_OPTION = { type: "boolean", description: "No lead: the card waits in the project's queue to be started by a new session, and the manager is reminded once when it can start" } as const;
+const ALL_OPTION = { type: "boolean", description: "The whole project queue in one list with the lead of each card (needs --project); positions are project-wide ranks" } as const;
 const KEY = { name: "key-or-id", description: "Task key such as ABC-12 or its ULID", required: true } as const;
-const POSITION = { type: "integer", min: 1, max: 1000, description: "Place in the queue; 1 is the current card" } as const;
-/** Where a card stands after an add or a move; the start queue has no current card and no thread. */
+const POSITION = { type: "integer", min: 1, max: 1000, description: "Project-wide rank in the queue; 1 is the first card of the whole project queue" } as const;
+/** Where a card stands after an add or a move: its project-wide rank and the lead it is queued for. */
 const placeText = (key: string, result: { kind: "executor" | "start"; threadId: string | null; position: number }) =>
-  result.kind === "start" ? `${key} is #${result.position} in the start queue` : `${key} is ${result.position === 1 ? "current" : `queued #${result.position}`} for ${result.threadId}`;
+  result.kind === "start" ? `${key} is #${result.position} in the project queue, no lead` : `${key} is #${result.position} in the project queue for ${result.threadId}`;
 const actorOf = (ctx: PluginCliContext) => ctx.threadId ?? process.env.BB_THREAD_ID ?? "owner";
 
 export function queueCliCommands(host: QueueCliHost) {
@@ -36,28 +37,36 @@ export function queueCliCommands(host: QueueCliHost) {
     if (address && (await host.project(address)).id !== task.projectId) throw host.fail(`${task.key} is not in project ${address}; a card joins only the queue of its own project`);
   };
   return {
-    queue: host.group("queue", "The manual work queue of an executor thread: the first card is current, the rest wait; nothing starts by itself, the manager is reminded and starts the next card", [
-      ["list", "Show a thread's queue, or with --start the project's start queue, per project"],
-      ["add", "Put a card into a thread's queue, or with --start the project's start queue (appends unless --position)"],
-      ["move", "Move a queued card to another place"],
-      ["remove", "Take a card out of its queue"],
+    queue: host.group("queue", "The project's one ordered queue of cards; each card may name the lead it is queued for. A lead's first card is its current one. Nothing starts by itself: the manager is reminded and starts the next card", [
+      ["list", "Show the cards of a lead (--thread), the cards with no lead (--start), or the whole project queue in one list (--all --project)"],
+      ["add", "Put a card into the project queue for a lead (--thread), or with no lead (--start); appends unless --position"],
+      ["move", "Move a queued card to another project-wide rank"],
+      ["remove", "Take a card out of the queue"],
       ["idle-hours", "Per day: hours a ready queue head waited with no work going on, and the repeating reminders sent"],
     ]),
     "queue list": cliCommand({
-      summary: "Show an executor thread's queue in order, or with --start the project's start queue and why each card waits",
-      options: { thread: THREAD_OPTION, project: PROJECT_OPTION, start: START_OPTION, json: JSON_OPTION },
-      constraints: [{ kind: "at-most-one", options: ["thread", "start"] }],
+      summary: "Show a lead's cards in queue order, with --start the cards with no lead, or with --all --project the whole project queue in one list with each card's lead and why it waits",
+      options: { thread: THREAD_OPTION, project: PROJECT_OPTION, start: START_OPTION, all: ALL_OPTION, json: JSON_OPTION },
+      constraints: [{ kind: "at-most-one", options: ["thread", "start", "all"] }],
       run: (input, ctx) => guard(async () => {
         const project = input.options.project ? await host.project(input.options.project) : undefined;
-        if (input.options.start && !project) throw host.fail("--start needs --project: the start queue belongs to a project");
+        if (input.options.all) {
+          if (!project) throw host.fail("--all needs --project: the queue belongs to a project");
+          const { entries } = await domain.projectQueueList({ projectId: project.id });
+          if (input.options.json) return JSON.stringify({ entries });
+          if (!entries.length) return "The project queue is empty.";
+          return entries.map((entry) => `#${entry.position}  ${entry.key} · ${entry.title} (${entry.status})  ${entry.threadId ? `lead ${entry.threadId}` : "no lead"}${entry.waiting ? ` — ${entry.waiting.detail}` : ""}`).join("\n");
+        }
+        if (input.options.start && !project) throw host.fail("--start needs --project: the cards with no lead belong to a project");
         const { queues } = input.options.start ? await domain.queueList({ projectId: project!.id, start: true }) : await domain.queueList({ threadId: threadOf(ctx, input.options.thread), ...(project ? { projectId: project.id } : {}) });
         if (input.options.json) return JSON.stringify({ queues });
-        if (!queues.length) return input.options.start ? "The start queue is empty." : "The queue is empty.";
-        return queues.map((queue) => [queue.kind === "start" ? `Project ${queue.projectId} · start queue` : `Project ${queue.projectId} · thread ${queue.threadId}`, ...queue.entries.map((entry) => `${queue.kind === "start" ? `#${entry.position}` : entry.position === 1 ? "Current" : `#${entry.position}`}  ${entry.key} · ${entry.title} (${entry.status})${entry.waiting ? ` — ${entry.waiting.detail}` : ""}`)].join("\n")).join("\n\n");
+        if (!queues.length) return input.options.start ? "No card is queued without a lead." : "No card is queued for this lead.";
+        // Positions are project-wide ranks; a lead's first card is its current one, whatever its rank.
+        return queues.map((queue) => [queue.kind === "start" ? `Project ${queue.projectId} · no lead` : `Project ${queue.projectId} · lead ${queue.threadId}`, ...queue.entries.map((entry, index) => `${queue.kind !== "start" && index === 0 ? `Current #${entry.position}` : `#${entry.position}`}  ${entry.key} · ${entry.title} (${entry.status})${entry.waiting ? ` — ${entry.waiting.detail}` : ""}`)].join("\n")).join("\n\n");
       }),
     }),
     "queue add": cliCommand({
-      summary: "Put a card into an executor thread's queue, or with --start the project's start queue; the order is yours, nothing starts by itself",
+      summary: "Put a card into the project queue for a lead (--thread), or with --start for no lead; a lead appends only, the manager or the owner can place it at any rank",
       positionals: [KEY],
       options: { thread: THREAD_OPTION, start: START_OPTION, position: POSITION, project: PROJECT_OPTION, json: JSON_OPTION },
       constraints: [{ kind: "exactly-one", options: ["thread", "start"] }],
@@ -69,7 +78,7 @@ export function queueCliCommands(host: QueueCliHost) {
       }),
     }),
     "queue move": cliCommand({
-      summary: "Move a queued card to another place in its queue",
+      summary: "Move a queued card to another project-wide rank (a lead only among the ranks of its own cards)",
       positionals: [KEY],
       options: { position: { ...POSITION, required: true }, project: PROJECT_OPTION, json: JSON_OPTION },
       run: (input, ctx) => guard(async () => {
@@ -112,14 +121,14 @@ export function queueCliCommands(host: QueueCliHost) {
       }),
     }),
     "queue remove": cliCommand({
-      summary: "Take a card out of its queue",
+      summary: "Take a card out of the project queue",
       positionals: [KEY],
       options: { project: PROJECT_OPTION, json: JSON_OPTION },
       run: (input, ctx) => guard(async () => {
         const task = await host.task(input.positionals["key-or-id"]);
         await checkProject(input.options.project, task);
         const result = await domain.queueRemove({ taskId: task.id, actor: actorOf(ctx) });
-        return input.options.json ? JSON.stringify(result) : `${task.key} left ${result.threadId ? `the queue of ${result.threadId}` : "the start queue"}`;
+        return input.options.json ? JSON.stringify(result) : `${task.key} left the project queue${result.threadId ? ` (it was queued for ${result.threadId})` : ""}`;
       }),
     }),
   };

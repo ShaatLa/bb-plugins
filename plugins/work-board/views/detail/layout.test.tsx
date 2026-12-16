@@ -49,7 +49,7 @@ function render(surface: "main" | "side" = "main", withThread = false, queued = 
       listBbProjects: () => ({ bbProjects: [] }),
       listTaskCardMeta: () => ({ metadata: queued || pauses.length ? [{ taskId: task.id, taskThreads: [], ...(queued ? { queue: { threadId: "thr_example", position: 2 } } : {}), ...(pauses.length ? { pauses } : {}) }] : [] }),
       queueRemove: () => ({}),
-      queueList: () => (queuesPending ? new Promise(() => {}) : { queues: [{ projectId: PROJECT_ID, threadId: "thr_example", entries: [1, 2, 3, 4].map((position) => ({ position })) }] }),
+      projectQueueList: () => (queuesPending ? new Promise(() => {}) : { entries: [1, 2, 3, 4].map((position) => ({ position, threadId: "thr_example" })) }),
     },
   };
   return surface === "main"
@@ -129,7 +129,7 @@ describe("task view layout", () => {
     const slot = render("main", false, true, true);
     const queue = await slot.findByRole("region", { name: "Queue" });
     await waitFor(() => expect(queue.textContent).toContain("#2 · Example worker"));
-    expect(callCount(slot, "queueList")).toBeGreaterThan(0);
+    expect(callCount(slot, "projectQueueList")).toBeGreaterThan(0);
   });
   it.each([480, 640])("shows the queue position on one truncated line in the Queue section at %ipx", async (width) => {
     setWidth(width);

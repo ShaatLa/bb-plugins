@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { queueStartBlocksSchedule, inFlightQueueStart } from "../queue/queue-starts";
-import { leaveQueue, managerOf, notifyQueueChanged, rowOf, START_QUEUE, zoneOf } from "../queue/store";
+import { currentStay, leaveQueue, managerOf, notifyQueueChanged, rowOf, START_QUEUE, zoneOf } from "../queue/store";
 import type { StartAgent } from "../shared/contract";
 import { isDoneIn } from "../db/status-sql";
 import { isClosedStatus } from "../shared/workflow-policy";
@@ -21,12 +21,14 @@ export interface ScheduledStart {
   threadId: string | null; parentThreadId: string | null; attached: boolean; error: string | null; reasonCode: string | null;
   /** A start now: it never runs again by itself, only a new start by someone who decides to. */
   manual: boolean;
+  /** The queue stay the start was chosen for, read in the claim: the stay id, empty for none, null for a start claimed before this was recorded. */
+  queueStay: string | null;
   createdAt: string; updatedAt: string;
 }
 interface Row {
   id: string; task_id: string; project_id: string; start_at: string; mode: StartMode; builder_args: string | null; preset_id: string | null; agent: string | null; extra_instructions: string | null;
   setter: string; state: StartState; launch_id: string | null; policy_error: string | null; attempted_at: string | null; thread_id: string | null; parent_thread_id: string | null;
-  attached: number; error: string | null; reason_code: string | null; manual: number; created_at: string; updated_at: string;
+  attached: number; error: string | null; reason_code: string | null; manual: number; queue_stay: string | null; created_at: string; updated_at: string;
 }
 export const ACTIVE_STATES = ["scheduled", "launching", "unknown"] as const;
 /** A refusal that leaves the card carrying its reason until the next schedule: these are the states the chips show. */
@@ -37,7 +39,7 @@ export const toStart = (row: Row): ScheduledStart => ({
   id: row.id, taskId: row.task_id, projectId: row.project_id, startAt: row.start_at, mode: row.mode,
   builderArgs: row.builder_args ? (JSON.parse(row.builder_args) as string[]) : null, presetId: row.preset_id, agent: row.agent ? (JSON.parse(row.agent) as StartAgent) : null, extraInstructions: row.extra_instructions,
   setter: row.setter, state: row.state, launchId: row.launch_id, policyError: row.policy_error, attemptedAt: row.attempted_at,
-  threadId: row.thread_id, parentThreadId: row.parent_thread_id, attached: row.attached === 1, error: row.error, reasonCode: row.reason_code, manual: row.manual === 1,
+  threadId: row.thread_id, parentThreadId: row.parent_thread_id, attached: row.attached === 1, error: row.error, reasonCode: row.reason_code, manual: row.manual === 1, queueStay: row.queue_stay,
   createdAt: row.created_at, updatedAt: row.updated_at,
 });
 
@@ -142,8 +144,8 @@ export function claimManualStart(db: Database, input: NewStart): ScheduledStart 
     if (sending) throw new Error(`a start for ${card.key} to ${sending.thread_id} is ${sending.state === "sending" ? "in progress" : "unconfirmed"}; wait for it or resolve it first (bb work-board start ${card.key} --resolve sent|not-sent)`);
     const at = new Date().toISOString(), id = randomUUID();
     try {
-      db.prepare<(string | null)[]>("INSERT INTO scheduled_starts(id,task_id,project_id,start_at,mode,builder_args,preset_id,agent,extra_instructions,setter,state,launch_id,attempted_at,parent_thread_id,manual,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,'launching',?,?,?,1,?,?)")
-        .run(id, input.taskId, card.projectId, at, ...launchColumns(assertTarget(input.launch)), input.setter, randomUUID(), at, input.parentThreadId, at, at);
+      db.prepare<(string | null)[]>("INSERT INTO scheduled_starts(id,task_id,project_id,start_at,mode,builder_args,preset_id,agent,extra_instructions,setter,state,launch_id,attempted_at,parent_thread_id,manual,queue_stay,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,'launching',?,?,?,1,?,?,?)")
+        .run(id, input.taskId, card.projectId, at, ...launchColumns(assertTarget(input.launch)), input.setter, randomUUID(), at, input.parentThreadId, currentStay(db, input.taskId)?.stay ?? "", at, at);
     } catch (error) {
       if (/UNIQUE/.test(String(error))) throw new Error(`a start for ${card.key} is already in progress or unresolved`);
       throw error;
@@ -211,7 +213,7 @@ export function claimDue(db: Database, now: string, skip: ReadonlySet<string> = 
       if (row.policy_error !== hold) db.prepare<[string, string]>("UPDATE scheduled_starts SET policy_error=? WHERE id=?").run(hold, row.id);
     }
     if (!due) return undefined;
-    const claimed = db.prepare<[string, string, string, string]>("UPDATE scheduled_starts SET state='launching', attempted_at=?, launch_id=?, updated_at=? WHERE id=? AND state='scheduled'").run(now, randomUUID(), now, due.id);
+    const claimed = db.prepare<[string, string, string, string, string]>("UPDATE scheduled_starts SET state='launching', attempted_at=?, launch_id=?, updated_at=?, queue_stay=? WHERE id=? AND state='scheduled'").run(now, randomUUID(), now, currentStay(db, due.task_id)?.stay ?? "", due.id);
     if (!claimed.changes) return undefined;
     const start = getStart(db, due.id)!;
     const card = cardFacts(db, start.taskId);
@@ -230,10 +232,21 @@ export function releaseClaim(db: Database, id: string, policyError: string): voi
   db.prepare<[string, string, string]>("UPDATE scheduled_starts SET state='scheduled', policy_error=?, updated_at=? WHERE id=? AND state='launching'").run(policyError, new Date().toISOString(), id);
 }
 
-/** A launch ends an executor-queue stay. The project start queue waits for verified attachment. */
-function leaveStartedQueue(db: Database, taskId: string): void {
+/**
+ * Whether the card's queue stay is no longer the one the start was claimed in: it was queued, or removed and added again, while the start was prepared.
+ * A start claimed before the stay was recorded, and a card that left the queue meanwhile, are not "moved".
+ */
+export function queueStayMoved(db: Database, start: Pick<ScheduledStart, "taskId" | "queueStay">): boolean {
+  if (start.queueStay === null) return false;
+  const now = currentStay(db, start.taskId)?.stay;
+  return now !== undefined && now !== start.queueStay;
+}
+
+/** A launch ends an executor-queue stay. The project start queue waits for verified attachment. Only the stay the start was claimed in is affected: a replacement row stays. */
+function leaveStartedQueue(db: Database, start: Pick<ScheduledStart, "taskId" | "queueStay">): void {
+  const taskId = start.taskId;
   const place = rowOf(db, taskId);
-  if (!place) return;
+  if (!place || queueStayMoved(db, start)) return;
   if (place.thread_id === START_QUEUE) notifyQueueChanged(place.project_id);
   else leaveQueue(db, taskId, { cause: "scheduled", actor: "Work Board" });
 }
@@ -262,7 +275,7 @@ export function recordOutcome(db: Database, id: string, from: "launching" | "unk
     const key = cardFacts(db, start.taskId)?.key ?? start.taskId;
     const event: StartEvent = outcome.state === "launched" ? outcome.event ?? "launched" : outcome.state === "canceled" ? "canceled" : outcome.state;
     recordEvent(db, start, key, event, actor, { ...launchDetail(start), ...(outcome.state === "launched" ? { threadId: outcome.threadId } : { error: outcome.error }), ...(failed && outcome.reasonCode ? { reasonCode: outcome.reasonCode } : {}) }, options.quiet ? null : OUTCOME_COMMENT(key, outcome), at);
-    if (outcome.state === "launched") leaveStartedQueue(db, start.taskId);
+    if (outcome.state === "launched") leaveStartedQueue(db, start);
     else notifyQueueChanged(start.projectId);
     if (NOTICE_KINDS.has(outcome.state) && !options.quiet) {
       db.prepare<string[]>("INSERT INTO scheduled_start_notices(notice_id,start_id,project_id,task_id,task_key,setter,kind,detail,created_at,state) VALUES (?,?,?,?,?,?,?,?,?,'pending')")
@@ -284,7 +297,7 @@ export function resolveStart(db: Database, id: string, actor: string, result: { 
     db.prepare<(string | null)[]>("UPDATE scheduled_starts SET state=?, thread_id=?, error=?, updated_at=? WHERE id=?").run(launched ? "launched" : "canceled", launched ? result.launched : null, launched ? null : "Marked as not launched", at, id);
     const start = getStart(db, id)!;
     const key = cardFacts(db, start.taskId)?.key ?? start.taskId;
-    if (launched) leaveStartedQueue(db, start.taskId);
+    if (launched) leaveStartedQueue(db, start);
     else notifyQueueChanged(start.projectId);
     recordEvent(db, start, key, "resolved", actor, launched ? { threadId: result.launched } : { launched: false }, launched ? `Scheduled start resolved by ${actor}: launched ${result.launched}` : `Scheduled start resolved by ${actor}: nothing was launched`, at);
     return start;

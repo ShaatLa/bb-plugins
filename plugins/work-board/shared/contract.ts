@@ -1169,7 +1169,7 @@ const planReviewResultSchema = z.discriminatedUnion("ok", [
   z.object({ ok: z.literal(false), error: planNoteErrorSchema }).strict(),
 ]);
 
-/** Why a card of the project's start queue is not started yet; computed when read, never stored. `readAt` is when the capacity behind it was read. */
+/** Why a queued card is not started yet; computed when read, never stored. `readAt` is when the capacity behind it was read. */
 export const queueWaitingSchema = z.object({
   reason: z.enum(["blocked", "recap_approval", "scheduled", "behind_head", "project_limit", "capacity_full", "capacity_unknown", "no_manager", "no_live_manager", "ready", "reminding", "reminder_failed", "reminded", "reminder_unconfirmed", "reminder_on_card"]),
   detail: z.string(), readAt: z.string().optional(),
@@ -1177,11 +1177,13 @@ export const queueWaitingSchema = z.object({
 }).strict();
 const queueKindSchema = z.enum(["executor", "start"]);
 const queueEntrySchema = z.object({ taskId: idSchema, key: z.string(), title: z.string(), status: z.string(), position: z.number().int().positive(), addedBy: z.string(), addedAt: z.string(), waiting: queueWaitingSchema.optional() }).strict();
-/** `threadId` is the executor thread; the project's start queue has none (null). */
+/** One card of the project's single queue; `threadId` is the lead it is queued for (null: no lead). */
+const projectQueueEntrySchema = queueEntrySchema.extend({ threadId: z.string().nullable() }).strict();
+/** A read-only group of the cards queued for one lead (`threadId`), or for none (null); positions are the project-wide ranks. */
 const queueSchema = z.object({ projectId: idSchema, kind: queueKindSchema, threadId: z.string().nullable(), entries: z.array(queueEntrySchema) }).strict();
 const queueResultSchema = z.object({ changeId: z.string(), taskId: idSchema, kind: queueKindSchema, threadId: z.string().nullable(), projectId: idSchema, position: z.number().int().positive() }).strict();
-/** Where a card stands in a work queue: an executor's (1 is the current card) or the project's start queue (`threadId` null, `waiting` says why). */
-export const cardQueueSchema = z.object({ kind: queueKindSchema, threadId: z.string().nullable(), position: z.number().int().positive(), waiting: queueWaitingSchema.optional() }).strict();
+/** Where a card stands in the project's queue: `position` is its project-wide rank, `lanePosition` its place among the cards queued for the same lead (1 is the lead's current card), `threadId` the lead (null: none), `waiting` says why it is not started. */
+export const cardQueueSchema = z.object({ kind: queueKindSchema, threadId: z.string().nullable(), position: z.number().int().positive(), lanePosition: z.number().int().positive().optional(), waiting: queueWaitingSchema.optional() }).strict();
 
 /** The provider, model and options of an agent start (no preset); `permissionMode` is `auto` when not given. */
 export const startAgentSchema = z.object({
@@ -1224,15 +1226,20 @@ export const tasksRpcContract = {
     input: z.object({ projectId: idSchema, mode: z.enum(["off", "on"], { error: (issue) => (issue.input === "ab" ? "the A/B trial was ended; choose on or off" : undefined) }) }).strict(),
     output: z.object({ mode: z.enum(["off", "on"]) }).strict(),
   },
-  // The manual work queue of an executor thread: an ordered list of cards; the first is current.
+  // The project's one ordered queue of cards: each card names the lead it is queued for, or none. `queueList` is its read-only projection by lead.
+  projectQueueList: {
+    input: z.object({ projectId: idSchema }).strict(),
+    output: z.object({ entries: z.array(projectQueueEntrySchema) }).strict(),
+  },
+  // The cards grouped by the lead they are queued for (or the ones with no lead); positions are the project-wide ranks.
   queueList: {
     input: z.object({ threadId: z.string().startsWith("thr_").optional(), projectId: idSchema.optional(), start: z.boolean().optional() }).strict()
-      .refine((value) => value.threadId || value.projectId, "threadId or projectId is required").refine((value) => !value.start || (value.projectId && !value.threadId), "the start queue is asked for by projectId alone"),
+      .refine((value) => value.threadId || value.projectId, "threadId or projectId is required").refine((value) => !value.start || (value.projectId && !value.threadId), "the cards with no lead are asked for by projectId alone"),
     output: z.object({ queues: z.array(queueSchema) }).strict(),
   },
   queueAdd: {
     input: z.object({ taskId: idSchema, threadId: z.string().startsWith("thr_").optional(), start: z.boolean().optional(), position: z.number().int().min(1).optional(), actor: z.string().min(1) }).strict()
-      .refine((value) => Boolean(value.threadId) !== Boolean(value.start), "name an executor thread or the start queue, exactly one"),
+      .refine((value) => Boolean(value.threadId) !== Boolean(value.start), "name a lead thread or no lead (start), exactly one"),
     output: queueResultSchema,
   },
   queueMove: {

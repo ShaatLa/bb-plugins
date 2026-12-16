@@ -41,7 +41,7 @@ const readMethods = new Set<string>([
   "listBbProjects", "getTaskPlan", "listTaskPlanVersions", "listPlanNotes", "getNavigationBadgeCriteria", "navigationBadge",
   "sidebarOpenTaskCount", "sidebarSummary", "prSummaries", "dodShow",
   // Also pure reads: left out, they ran as writes, which cleared every shared read twice and split the reads of one open.
-  "queueList", "listLocks", "listPauses", "listPrLinks", "getScheduledStart", "getTaskCostSpans",
+  "queueList", "projectQueueList", "listLocks", "listPauses", "listPrLinks", "getScheduledStart", "getTaskCostSpans",
 ]);
 
 // Pure reads of the settings views: never shared between callers (a refresh after an event must not join a read that started
@@ -81,7 +81,7 @@ export function useTasksRpc() {
         const drop = () => { if (flights.get(key) === read) flights.delete(key); };
         // The board, then its header menu, read the same queue a beat apart on open: a settled queue read is still handed on for a moment.
         // An event or a write clears it at once (`forgetReads`), and a failed read is not kept.
-        if (method === "queueList") read.then(() => { setTimeout(drop, SETTLED_QUEUE_SHARE_MS); }, drop);
+        if (method === "queueList" || method === "projectQueueList") read.then(() => { setTimeout(drop, SETTLED_QUEUE_SHARE_MS); }, drop);
         else void read.finally(drop).catch(() => undefined);
         return read;
       }) as typeof rpc.call,

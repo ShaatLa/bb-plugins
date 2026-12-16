@@ -1374,7 +1374,7 @@ function boardRpc() {
 it("places the queue after the manager in the embedded board header", async () => {
   const slot = renderSlot(taskTab(app), { threadId: "thr_example", environment: null }, {
     sdk: { threads: { get: async () => makeThreadResponse({ id: "thr_example", projectId: "proj_thread" }), list: async () => [] } },
-    rpc: { ...boardRpc(), getAttentionSettings: () => ({ manager: null, linkedBbProjectId: null }), queueList: () => ({ queues: [{ projectId: PROJECT_ID, threadId: "thr_example", entries: [{ taskId: "task_example", key: "EXA-1", title: "Example", status: "todo", position: 1 }] }] }) },
+    rpc: { ...boardRpc(), getAttentionSettings: () => ({ manager: null, linkedBbProjectId: null }), projectQueueList: () => ({ entries: [{ taskId: "task_example", key: "EXA-1", title: "Example", status: "todo", position: 1, threadId: "thr_example" }] }) },
   });
   const queue = await slot.findByRole("button", { name: "Queue: current EXA-1 Example" });
   const header = queue.closest("header")!;

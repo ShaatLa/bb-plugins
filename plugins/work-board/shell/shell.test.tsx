@@ -1419,8 +1419,8 @@ describe("resuming the panel", () => {
   });
 });
 it.each([false, true])("places the queue after the manager in the board header (has entries: %s)", async (hasEntries) => {
-  const queues = hasEntries ? [{ projectId: PROJECT_ID, threadId: "thr_example", entries: [{ taskId: "task_example", key: "EXA-1", title: "Example", status: "todo", position: 1 }] }] : [];
-  const rpc = seededRpc({ getAttentionSettings: () => ({ manager: null, linkedBbProjectId: null }), queueList: () => ({ queues }) });
+  const entries = hasEntries ? [{ taskId: "task_example", key: "EXA-1", title: "Example", status: "todo", position: 1, threadId: "thr_example" }] : [];
+  const rpc = seededRpc({ getAttentionSettings: () => ({ manager: null, linkedBbProjectId: null }), projectQueueList: () => ({ entries }) });
   for (const registration of [tasksRegistration]) {
     const slot = renderSlot(registration, { subPath: PROJECT_ID }, { rpc, sdk: { threads: { list: async () => [] } } });
     const queue = await slot.findByRole("button", { name: hasEntries ? "Queue: current EXA-1 Example" : "Queue: empty" });

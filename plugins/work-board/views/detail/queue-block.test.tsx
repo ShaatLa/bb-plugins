@@ -8,7 +8,7 @@ let handlers: Record<string, (input: any) => unknown> = {};
 const rpc = { call: async (method: string, input: unknown) => { calls.push([method, input]); const handler = handlers[method]; if (!handler) throw new Error(`no handler ${method}`); return handler(input); } };
 vi.mock("@get-bb/plugin-sdk/app", async (importOriginal) => ({ ...(await importOriginal<typeof import("@get-bb/plugin-sdk/app")>()), experimental_Icon: () => null }));
 vi.mock("../../components/open-thread", () => ({ useOpenThread: () => () => {} }));
-vi.mock("../../components/queue-chip", () => ({ useThreadName: (id: string) => `Name of ${id}` }));
+vi.mock("../../components/queue-chip", () => ({ useThreadName: (id: string) => `Name of ${id}`, isCurrent: (queue: { position: number; lanePosition?: number }) => (queue.lanePosition ?? queue.position) === 1 }));
 vi.mock("./thread-chooser-dialog", () => ({ ThreadChooserDialog: () => <div>chooser</div> }));
 vi.mock("../../shell/data", async () => {
   const React = await import("react");
@@ -22,50 +22,50 @@ vi.mock("../../shell/data", async () => {
     },
   };
 });
-const entry = (taskId: string, position: number, extra: Record<string, unknown> = {}) => ({ taskId, key: `EXA-${position}`, title: "Card", status: "todo", position, addedBy: "owner", addedAt: "2026-11-29T00:00:00Z", ...extra });
+const entry = (taskId: string, position: number, extra: Record<string, unknown> = {}) => ({ taskId, key: `EXA-${position}`, title: "Card", status: "todo", position, threadId: null, addedBy: "owner", addedAt: "2026-11-29T00:00:00Z", ...extra });
 beforeEach(() => {
   calls.length = 0;
   handlers = {
-    queueList: () => ({ queues: [{ projectId: "proj_t", kind: "start", threadId: null, entries: [entry("t0", 1), entry("t1", 2, { waiting: { reason: "behind_head", detail: "waiting behind EXA-1" } })] }] }),
+    projectQueueList: () => ({ entries: [entry("t0", 1), entry("t1", 2, { waiting: { reason: "behind_head", detail: "waiting behind EXA-1" } })] }),
     queueMove: () => ({}), queueRemove: () => ({}), queueAdd: () => ({}),
   };
 });
 afterEach(cleanup);
 const waitingHead = { reason: "capacity_full", detail: "machine capacity full on Example Mac (8 of 8 active threads)", readAt: "2026-11-29T10:00:00.000Z" } as const;
 
-it("shows the start-queue place and why the card waits, with the time the capacity was read", async () => {
+it("shows the place of a card with no lead and why it waits, with the time the capacity was read", async () => {
   render(<QueueBlock taskId="t0" projectId="proj_t" queue={{ kind: "start", threadId: null, position: 1, waiting: waitingHead }} />);
   const section = await screen.findByRole("region", { name: "Queue" });
-  await waitFor(() => expect(section.textContent).toContain("Start queue · 1 of 2"));
+  await waitFor(() => expect(section.textContent).toContain("Queue · 1 of 2 · No lead"));
   expect(section.textContent).toMatch(/capacity full.*Example Mac \(8 of 8 active threads\).*read /i);
   expect(section.textContent).not.toMatch(/thr_|Name of/);
 });
 
-it("moves and removes a start-queue card as the owner and joins the start queue from None", async () => {
+it("moves and removes a card with no lead as the owner and joins the queue with no lead from None", async () => {
   render(<QueueBlock taskId="t1" projectId="proj_t" queue={{ kind: "start", threadId: null, position: 2 }} />);
   expect((await screen.findByRole("region", { name: "Queue" })).textContent).toContain("waiting behind EXA-1");
-  fireEvent.click(screen.getByRole("button", { name: "Move up in the start queue" }));
+  fireEvent.click(screen.getByRole("button", { name: "Move up in the queue" }));
   await waitFor(() => expect(calls).toContainEqual(["queueMove", { taskId: "t1", position: 1, actor: "owner" }]));
-  expect((screen.getByRole("button", { name: "Move down in the start queue" }) as HTMLButtonElement).disabled).toBe(true);
+  expect((screen.getByRole("button", { name: "Move down in the queue" }) as HTMLButtonElement).disabled).toBe(true);
   // The buttons stay disabled while the move and the refresh after it are in flight.
   await waitFor(() => expect((screen.getByRole("button", { name: "Remove from queue" }) as HTMLButtonElement).disabled).toBe(false));
   fireEvent.click(screen.getByRole("button", { name: "Remove from queue" }));
   await waitFor(() => expect(calls).toContainEqual(["queueRemove", { taskId: "t1", actor: "owner" }]));
   cleanup();
   render(<QueueBlock taskId="t9" projectId="proj_t" />);
-  fireEvent.click(await screen.findByRole("button", { name: "Add to the start queue" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Add to the queue with no lead" }));
   await waitFor(() => expect(calls).toContainEqual(["queueAdd", { taskId: "t9", start: true, actor: "owner" }]));
 });
 
-it("shows a refusal of the start queue inline", async () => {
+it("shows a refusal of the add inline", async () => {
   handlers.queueAdd = () => { throw new Error("t9 is in in_progress: only a card that has not started can wait in the start queue"); };
   render(<QueueBlock taskId="t9" projectId="proj_t" />);
-  fireEvent.click(await screen.findByRole("button", { name: "Add to the start queue" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Add to the queue with no lead" }));
   expect((await screen.findByRole("alert")).textContent).toMatch(/not started/i);
 });
 
-it("offers Start now for the first card of an executor's queue that can start, and sends it to the session as the owner", async () => {
-  handlers.queueList = () => ({ queues: [{ projectId: "proj_t", kind: "executor", threadId: "thr_exec", entries: [entry("t0", 1, { waiting: { reason: "ready", detail: "ready — start it with bb work-board start EXA-1" } }), entry("t1", 2, { waiting: { reason: "behind_head", detail: "waiting behind EXA-1" } })] }] });
+it("offers Start now for a lead's current card that can start, and sends it to the session as the owner", async () => {
+  handlers.projectQueueList = () => ({ entries: [entry("t0", 1, { threadId: "thr_exec", waiting: { reason: "ready", detail: "ready — start it with bb work-board start EXA-1" } }), entry("t1", 2, { threadId: "thr_exec", waiting: { reason: "behind_head", detail: "waiting behind EXA-1" } })] });
   handlers.startNow = () => ({ queueStart: { id: "qs", taskId: "t0", threadId: "thr_exec", state: "sent" } });
   render(<QueueBlock taskId="t0" projectId="proj_t" queue={{ kind: "executor", threadId: "thr_exec", position: 1, waiting: { reason: "ready", detail: "ready — start it with bb work-board start EXA-1" } }} />);
   await waitFor(() => expect(screen.getByRole("region", { name: "Queue" }).textContent).toMatch(/ready.*bb work-board start EXA-1/i));
@@ -73,11 +73,27 @@ it("offers Start now for the first card of an executor's queue that can start, a
   await waitFor(() => expect(calls).toContainEqual(["startNow", { taskId: "t0", launch: { kind: "thread" }, actor: "owner" }]));
 });
 
-it("has no Start now for the current card, a blocked card or a card behind the first", async () => {
-  for (const [position, waiting] of [[1, undefined], [1, { reason: "blocked", detail: "blocked by EXA-9 (in_progress)" }], [2, { reason: "behind_head", detail: "waiting behind EXA-1" }]] as const) {
-    const view = render(<QueueBlock taskId="t0" projectId="proj_t" queue={{ kind: "executor", threadId: "thr_exec", position, ...(waiting ? { waiting } : {}) }} />);
+it("offers Start now to a lead's current card at a high project rank, and none to a card behind it", async () => {
+  handlers.startNow = () => ({ queueStart: { id: "qs", taskId: "t0", threadId: "thr_exec", state: "sent" } });
+  const waiting = { reason: "ready", detail: "ready — start it with bb work-board start EXA-5" } as const;
+  render(<QueueBlock taskId="t0" projectId="proj_t" queue={{ kind: "executor", threadId: "thr_exec", position: 5, lanePosition: 1, waiting }} />);
+  await waitFor(() => expect(screen.getByRole("button", { name: "Start now" })).toBeTruthy());
+  cleanup();
+  for (const [position, lanePosition, waiting] of [[1, 1, undefined], [1, 1, { reason: "blocked", detail: "blocked by EXA-9 (in_progress)" }], [2, 2, { reason: "behind_head", detail: "waiting behind EXA-1" }], [5, 2, { reason: "behind_head", detail: "waiting behind EXA-1" }]] as const) {
+    const view = render(<QueueBlock taskId="t0" projectId="proj_t" queue={{ kind: "executor", threadId: "thr_exec", position, lanePosition, ...(waiting ? { waiting } : {}) }} />);
     await waitFor(() => expect(view.container.textContent).toContain("Name of thr_exec"));
     expect(screen.queryByRole("button", { name: "Start now" })).toBeNull();
     cleanup();
   }
+});
+
+it("moves by the rank in the card's current metadata after other cards left the queue", async () => {
+  handlers.projectQueueList = () => ({ entries: [entry("t0", 1, { threadId: "thr_a" }), entry("t1", 2, { threadId: "thr_exec" }), entry("t2", 3, { threadId: "thr_exec" })] });
+  const view = render(<QueueBlock taskId="t2" projectId="proj_t" queue={{ kind: "executor", threadId: "thr_exec", position: 3, lanePosition: 2 }} />);
+  await waitFor(() => expect(view.container.textContent).toContain("3 of 3"));
+  // A removal elsewhere moved the card up; the refreshed metadata names the new rank, and Move up asks for the rank above it.
+  handlers.projectQueueList = () => ({ entries: [entry("t1", 1, { threadId: "thr_exec" }), entry("t2", 2, { threadId: "thr_exec" })] });
+  view.rerender(<QueueBlock taskId="t2" projectId="proj_t" queue={{ kind: "executor", threadId: "thr_exec", position: 2, lanePosition: 2 }} />);
+  fireEvent.click(screen.getByRole("button", { name: "Move up in the queue" }));
+  await waitFor(() => expect(calls).toContainEqual(["queueMove", { taskId: "t2", position: 1, actor: "owner" }]));
 });

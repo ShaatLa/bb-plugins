@@ -75,8 +75,8 @@ describe("queue store", () => {
     expect(f.positions(EXEC, other.id)).toEqual([{ key: "OTH-1", position: 1 }]);
     f.manager(MANAGER, f.project.id);
     expect(() => queueMove(f.db, { taskId: a2.id, position: 1, actor: MANAGER })).not.toThrow();
-    expect(() => queueMove(f.db, { taskId: b.id, position: 1, actor: MANAGER })).toThrow(/Only the executor/);
-    expect(() => queueMove(f.db, { taskId: a.id, position: 1, actor: OTHER })).toThrow(/Only the executor/);
+    expect(() => queueMove(f.db, { taskId: b.id, position: 1, actor: MANAGER })).toThrow(/Only the lead/);
+    expect(() => queueMove(f.db, { taskId: a.id, position: 1, actor: OTHER })).toThrow(/Only the lead/);
     expect(() => queueMove(f.db, { taskId: a.id, position: 1, actor: "owner" })).not.toThrow();
   });
 
@@ -85,14 +85,14 @@ describe("queue store", () => {
     const done = f.card("done"), working = f.card("in_progress"), todo = f.card(), todo2 = f.card();
     expect(() => add(f, done)).toThrow(/closed/);
     add(f, working);
-    expect(() => add(f, todo, { position: 1 })).toThrow(/behind another card|in_progress/);
+    expect(() => add(f, todo, { position: 1, actor: "owner" })).toThrow(/behind another card|in_progress/);
     add(f, todo);
     expect(() => queueMove(f.db, { taskId: todo.id, position: 1, actor: EXEC })).toThrow(/behind another card/);
     const second = f.card("in_progress");
     expect(() => add(f, second)).toThrow(/only the first card/);
     // A pre-work card may go first when the current card is also pre-work.
     f.store.tasks.updateTask(working.id, { status: "todo" });
-    expect(() => add(f, todo2, { position: 1 })).not.toThrow();
+    expect(() => add(f, todo2, { position: 1, actor: "owner" })).not.toThrow();
     f.store.tasks.updateTask(done.id, { status: "done" });
     f.store.tasks.setTaskArchived(done.id, true);
     expect(() => add(f, done)).toThrow(/archived/);
@@ -102,7 +102,7 @@ describe("queue store", () => {
     const f = setup();
     const a = f.card(), b = f.card(), c = f.card();
     add(f, a); add(f, b); add(f, c);
-    expect(() => f.store.tasks.updateTask(b.id, { status: "in_progress", statusLog: { by: "Owner" } })).toThrow(/queued #2/);
+    expect(() => f.store.tasks.updateTask(b.id, { status: "in_progress", statusLog: { by: "Owner" } })).toThrow(/queued behind EXA-1 for thr_exec[\s\S]*queue move EXA-2 --position 1/);
     f.store.tasks.updateTask(b.id, { status: "in_progress", statusLog: { by: "Work Board", cause: "PR opened" } });
     expect(f.positions().map((row) => row.key)).toEqual(["EXA-1", "EXA-3"]);
     expect(f.db.prepare("SELECT action, cause, actor FROM task_queue_log WHERE task_id=? ORDER BY id DESC LIMIT 1").get(b.id)).toEqual({ action: "remove", cause: "PR opened", actor: "Work Board" });
@@ -230,7 +230,7 @@ describe("queue calls and CLI", () => {
     const added = await f.call("queueAdd", { taskId: task.id, threadId: EXEC, actor: EXEC });
     expect(added.position).toBe(1);
     const meta = await f.call("listTaskCardMeta", { taskIds: [task.id] });
-    expect(meta.metadata[0].queue).toEqual({ kind: "executor", threadId: EXEC, position: 1, waiting: { reason: "no_manager", detail: "No manager to remind" } });
+    expect(meta.metadata[0].queue).toEqual({ kind: "executor", threadId: EXEC, position: 1, lanePosition: 1, waiting: { reason: "no_manager", detail: "No manager to remind" } });
   });
 
   it("lists, adds, moves and removes through the CLI and shows the queue in show --json", async () => {
@@ -242,12 +242,12 @@ describe("queue calls and CLI", () => {
     expect((await run(["queue", "add", b.key, "--thread", EXEC, "--project", "OTH"])).exitCode).not.toBe(0);
     const listed = JSON.parse((await run(["queue", "list", "--json"])).stdout);
     expect(listed.queues[0].entries.map((entry: { key: string; position: number }) => [entry.key, entry.position])).toEqual([["EXA-1", 1], ["EXA-2", 2]]);
-    expect((await run(["queue", "list"])).stdout).toContain("Current  EXA-1");
+    expect((await run(["queue", "list"])).stdout).toContain("Current #1  EXA-1");
     expect((await run(["queue", "move", b.key, "--position", "1"])).exitCode).toBe(0);
-    expect(JSON.parse((await run(["show", a.key, "--json"])).stdout).queue).toEqual({ kind: "executor", threadId: EXEC, position: 2, waiting: { reason: "behind_head", detail: "waiting behind EXA-2" } });
+    expect(JSON.parse((await run(["show", a.key, "--json"])).stdout).queue).toEqual({ kind: "executor", threadId: EXEC, position: 2, lanePosition: 2, waiting: { reason: "behind_head", detail: "waiting behind EXA-2" } });
     const refused = await run(["queue", "move", a.key, "--position", "1"], { BB_THREAD_ID: OTHER });
     expect(refused.exitCode).not.toBe(0);
-    expect((await run(["queue", "remove", a.key])).stdout).toContain("left the queue");
+    expect((await run(["queue", "remove", a.key])).stdout).toContain("left the project queue");
     expect(JSON.parse((await run(["show", a.key, "--json"])).stdout).queue).toBeUndefined();
     delete process.env.BB_THREAD_ID;
   });

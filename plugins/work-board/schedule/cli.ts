@@ -114,10 +114,10 @@ export function scheduleCliCommands(host: ScheduleCliHost) {
       description: [
         "The launch is validated first (Spawn Gate's dry run, or the agent catalog); nothing is stored if it is refused. Then the same launch path as a scheduled start runs it, so the admission, pace and provider rules apply and the outcome is launched, refused or unknown.",
         "It never retries by itself: a refusal that only says \"not now\" (pace, provider or parent not ready) is returned to you, and you decide when to run it again. A card with an unfinished predecessor, a scheduled start or a closed status is refused.",
-        "The usual way to use it is after the manager's reminder that the head of the start queue can start. Start does not check capacity: bb holds the turn when the host is full.",
-        "A card that is first in an executor session's queue is not launched: start EXA-2 sends it to that session (nothing else is sent), and moves it to In Progress once the send is confirmed. It takes no builder arguments and no --agent. A send whose outcome is unknown is never repeated by itself: after checking the session, answer it with --resolve sent|not-sent.",
+        "The usual way to use it is after the manager's reminder that the first card with no lead in the project queue can start. Start does not check capacity: bb holds the turn when the host is full.",
+        "A card queued for a lead session (it is that lead's current card) is not launched, whatever its rank in the project queue: start EXA-2 sends it to that session (nothing else is sent), and moves it to In Progress once the send is confirmed. It takes no builder arguments and no --agent. A send whose outcome is unknown is never repeated by itself: after checking the session, answer it with --resolve sent|not-sent.",
         "Example: bb work-board start EXA-1                       (the project's builder arguments)",
-        "         bb work-board start EXA-2                       (first in an executor's queue: sent to that session)",
+        "         bb work-board start EXA-2                       (queued for a lead: sent to that session)",
         "         bb work-board start EXA-2 --resolve sent        (answer an unknown start to a session)",
         "         bb work-board start EXA-1 -- --card EXA-1 --role impl --machine m1",
         "         bb work-board start EXA-1 --agent codex/gpt-5 --reasoning high   (a project without Spawn Gate's Script or Card mode)",

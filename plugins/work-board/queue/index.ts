@@ -6,10 +6,10 @@ import { drainQueueNotices, recoverQueueNotices, retireQueueNotices } from "./no
 import { sweepIdleReminders } from "./idle-reminder";
 import { recoverQueueStarts } from "./queue-starts";
 import { sweepStartQueues } from "./start-queue";
-import { dropThreadQueues, onQueueChanged, onStartQueueAttachmentChanged, START_QUEUE } from "./store";
+import { dropThreadQueues, onQueueChanged, onQueueShifted, onStartQueueAttachmentChanged, START_QUEUE } from "./store";
 
 /** Starts the queue's delivery; the queue itself is written by the store and the queue calls. */
-export function registerQueue(bb: BbPluginApi, store: TasksApiStore): void {
+export function registerQueue(bb: BbPluginApi, store: TasksApiStore): () => void {
   const db = bb.storage.database();
   const drain = () => { void drainQueueNotices(bb).catch((error: unknown) => bb.log.warn(`next-card notices failed: ${String(error)}`)); };
   const interrupted = recoverQueueNotices(db);
@@ -25,7 +25,11 @@ export function registerQueue(bb: BbPluginApi, store: TasksApiStore): void {
   });
   // The queues: each head is looked at again on every change and every minute (capacity has no events); a reminder is written at most once per stay.
   const sweepStart = async () => { await sweepStartQueues(bb, (projectId, taskId) => publishTasksChanged(bb, taskId, projectId), Date.now, store); await sweepQueueStarts(bb, store); await sweepIdleReminders(bb, store); };
-  bb.onDispose(onQueueChanged(() => { void sweepStart(); }));
+  const stopChanged = onQueueChanged(() => { void sweepStart(); });
+  bb.onDispose(stopChanged);
+  // A removal for any reason (closed, review, archived or deleted card or session, a launch) shifts the ranks of cards behind it, in every destination: they all refresh.
+  const stopShifted = onQueueShifted((projectId, taskIds) => { for (const taskId of taskIds) publishTasksChanged(bb, taskId, projectId); });
+  bb.onDispose(stopShifted);
   // Keep the lifecycle's per-link writes free of additional queries. Look up affected
   // start queue cards once per batch after the link transaction has settled.
   const changedAttachments = new Set<string>();
@@ -59,4 +63,6 @@ export function registerQueue(bb: BbPluginApi, store: TasksApiStore): void {
       for (const card of cards) publishTasksChanged(bb, card.task_id, card.project_id);
     });
   }
+  // The listeners this call added, for a caller that outlives them (a test).
+  return () => { stopChanged(); stopShifted(); };
 }

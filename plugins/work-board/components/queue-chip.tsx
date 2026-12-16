@@ -22,13 +22,15 @@ export function useThreadName(threadId: string): string {
   return titles.get(threadId) ?? (resolved?.id === threadId ? resolved.name : threadId);
 }
 
-export const queueLabel = (queue: CardQueue, thread: string, total?: number) => `Queue of ${thread} · ${queue.position === 1 ? "current" : total === undefined ? `#${queue.position}` : `${queue.position} of ${total}`}`;
+/** A lead's first card is its current one; the numbers are project-wide ranks, so a card may be current at any rank. */
+export const isCurrent = (queue: CardQueue) => (queue.lanePosition ?? queue.position) === 1;
+export const queueLabel = (queue: CardQueue, thread: string, total?: number) => `Queue of ${thread} · ${isCurrent(queue) ? "current" : total === undefined ? `#${queue.position}` : `${queue.position} of ${total}`}`;
 
 const CHIP = "inline-flex max-w-full items-center rounded-full border border-border px-1.5 py-0.5 text-2xs text-muted-foreground";
-/** "Start #N" on a card of the project's start queue (its tooltip says why it waits); "Queue of thread" on a card of an executor's queue. */
+/** "Queue #N" on a card queued with no lead (its tooltip says why it waits); "Queue of thread" on a card queued for a lead. */
 export function QueueChip({ queue, total, compactOpen }: { queue?: CardQueue; total?: number; compactOpen?: () => void }) {
   if (!queue) return null;
-  if (queue.kind === "start") return <span className={CHIP} title={queue.waiting?.detail}><span className="truncate">Start #{queue.position}</span></span>;
+  if (queue.kind === "start") return <span className={CHIP} title={queue.waiting?.detail}><span className="truncate">Queue #{queue.position}</span></span>;
   return <QueueChipText queue={queue} threadId={queue.threadId!} total={total} compactOpen={compactOpen} />;
 }
 function QueueChipText({ queue, threadId, total, compactOpen }: { queue: CardQueue; threadId: string; total?: number; compactOpen?: () => void }) {
@@ -38,7 +40,7 @@ function QueueChipText({ queue, threadId, total, compactOpen }: { queue: CardQue
     return (
       <button type="button" className={`${CHIP} relative shrink-0 gap-1 tabular-nums`} title={label} aria-label={label} onClick={compactOpen}>
         <Icon name="ListTodo" className="size-3 shrink-0" aria-hidden />
-        {queue.position > 1 ? `#${queue.position}` : null}
+        {isCurrent(queue) ? null : `#${queue.position}`}
       </button>
     );
   }

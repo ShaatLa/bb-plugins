@@ -17,16 +17,19 @@ export interface QueueEntry {
   addedAt: string;
 }
 export type QueueKind = "executor" | "start";
-/** `threadId` is the executor thread, and null for the project's start queue. */
+/** The read-only projection of one destination's cards (`threadId` is the queued lead, null for the leadless ones); positions are the project-wide ranks. */
 export interface ProjectQueue { projectId: string; kind: QueueKind; threadId: string | null; entries: QueueEntry[] }
+/** One card of the project's single queue, in order; `threadId` is the queued lead, null when no lead is named. */
+export interface ProjectQueueEntry extends QueueEntry { threadId: string | null }
 
 /**
- * The start queue of a project lives in `task_queue` under this reserved `thread_id` (real ids begin with `thr_`). It never
- * leaves the store: every output maps a stored row through `publicOwner`, and every text names "the start queue".
+ * A project has one ordered queue in `task_queue`; `position` is the project-wide rank and `thread_id` names the queued lead. A card with no lead
+ * carries this reserved `thread_id` (real ids begin with `thr_`). It never leaves the store: every output maps a stored row through `publicOwner`,
+ * and every text says "no lead". A lead's "lane" is its cards in the project's order; the lane's first card is the lead's current one.
  */
 export const START_QUEUE = "start";
 export const publicOwner = (threadId: string): { kind: QueueKind; threadId: string | null } => (threadId === START_QUEUE ? { kind: "start", threadId: null } : { kind: "executor", threadId });
-const ownerName = (threadId: string) => (threadId === START_QUEUE ? "the start queue" : threadId);
+const ownerName = (threadId: string) => (threadId === START_QUEUE ? "no lead" : threadId);
 
 interface TaskFacts { id: string; project_id: string; status: string; archived_at: string | null; key: string; title: string }
 interface QueueRow { task_id: string; project_id: string; thread_id: string; position: number; added_by: string; added_at: string }
@@ -40,6 +43,13 @@ export function onQueueChanged(listener: (projectId: string) => void): () => voi
   queueListeners.add(listener);
   return () => { queueListeners.delete(listener); };
 }
+/** Cards whose rank changed in one write (any destination), told after it: their metadata and the controls built on it refresh by card id. */
+const shiftListeners = new Set<(projectId: string, taskIds: readonly string[]) => void>();
+export function onQueueShifted(listener: (projectId: string, taskIds: readonly string[]) => void): () => void {
+  shiftListeners.add(listener);
+  return () => { shiftListeners.delete(listener); };
+}
+const notifyQueueShifted = (projectId: string, taskIds: readonly string[]) => { setTimeout(() => { for (const listener of shiftListeners) listener(projectId, taskIds); }, 0); };
 export const notifyQueueChanged = (projectId: string) => { setTimeout(() => { for (const listener of queueListeners) listener(projectId); }, 0); };
 
 /** `on` unless the owner turned it off; a project with no row (or a stored `trial` from before it was removed) is on. */
@@ -86,8 +96,19 @@ function taskFacts(db: Database, taskId: string): TaskFacts {
   return row;
 }
 
+/** Every card of the project in its single order. */
+const projectRows = (db: Database, projectId: string) =>
+  db.prepare<[string], QueueRow>("SELECT * FROM task_queue WHERE project_id=? ORDER BY position, added_at, task_id").all(projectId);
+/** The cards of one destination (a lead, or the leadless ones) in the project's order. */
 const queueRows = (db: Database, projectId: string, threadId: string) =>
   db.prepare<[string, string], QueueRow>("SELECT * FROM task_queue WHERE project_id=? AND thread_id=? ORDER BY position").all(projectId, threadId);
+/** The lead's first card in the project's order: its current one, whatever its project-wide rank. */
+export const laneFront = (db: Database, projectId: string, threadId: string): QueueRow | undefined => queueRows(db, projectId, threadId)[0];
+/** The 1-based place of the card among its destination's cards (1 is the lead's current card); the project-wide rank is `position`. */
+export const lanePosition = (db: Database, row: QueueRow): number =>
+  db.prepare<[string, string, number], { n: number }>("SELECT COUNT(*) AS n FROM task_queue WHERE project_id=? AND thread_id=? AND position<=?").get(row.project_id, row.thread_id, row.position)!.n;
+/** SQL for the same place; `alias` is the task_queue alias in the surrounding query. */
+export const lanePositionSql = (alias: string) => `(SELECT COUNT(*) FROM task_queue lq WHERE lq.project_id=${alias}.project_id AND lq.thread_id=${alias}.thread_id AND lq.position<=${alias}.position)`;
 export const rowOf = (db: Database, taskId: string) => db.prepare<[string], QueueRow>("SELECT * FROM task_queue WHERE task_id=?").get(taskId);
 
 /** The change that put the card into the queue it is in now: a reorder keeps it, leaving and coming back makes a new one. */
@@ -102,65 +123,81 @@ export function managerOf(db: Database, projectId: string): string | null {
   return db.prepare<[string], { manager: string | null }>("SELECT manager FROM attention_manager WHERE tracker_id=?").get(projectId)?.manager ?? null;
 }
 
-/** The executor edits its own queue, the project's manager any queue of that project (the start queue: only it), the owner (the UI) any queue. */
+/** The queued lead edits its own cards, the project's manager any card of that project (a card with no lead: only it), the owner (the UI) any card. */
 export function assertMayEdit(db: Database, projectId: string, threadId: string, actor: string): void {
   if (actor === "owner" || actor === threadId) return;
   const manager = managerOf(db, projectId);
   if (manager && actor === manager) return;
-  if (threadId === START_QUEUE) throw new Error(`Only the project's manager${manager ? ` ${manager}` : ""} or the owner can change the start queue`);
-  throw new Error(`Only the executor ${threadId}${manager ? `, the project's manager ${manager}` : ""} or the owner can change this queue`);
+  if (threadId === START_QUEUE) throw new Error(`Only the project's manager${manager ? ` ${manager}` : ""} or the owner can change a card that has no lead`);
+  throw new Error(`Only the lead ${threadId}${manager ? `, the project's manager ${manager}` : ""} or the owner can change this card`);
 }
 
 function assertQueueOn(db: Database, projectId: string): void {
   if (queueMode(db, projectId) === "off") throw new Error("the queue is off in this project");
 }
 
-interface Change { changeId: string; at: string; projectId: string; threadId: string; actor: string }
-const logRow = (db: Database, change: Change, taskId: string, action: string, cause: string | null, oldPosition: number | null, newPosition: number | null) =>
-  db.prepare<(string | number | null)[]>("INSERT INTO task_queue_log(change_id, at, project_id, thread_id, task_id, action, actor, cause, old_position, new_position) VALUES (?,?,?,?,?,?,?,?,?,?)")
-    .run(change.changeId, change.at, change.projectId, change.threadId, taskId, action, change.actor, cause, oldPosition, newPosition);
+interface Change { changeId: string; at: string; projectId: string; actor: string }
+const logRow = (db: Database, change: Change, threadId: string, taskId: string, action: string, cause: string | null, oldPosition: number | null, newPosition: number | null, laneHead: boolean | null = null) =>
+  db.prepare<(string | number | null)[]>("INSERT INTO task_queue_log(change_id, at, project_id, thread_id, task_id, action, actor, cause, old_position, new_position, lane_head_departure) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
+    .run(change.changeId, change.at, change.projectId, threadId, taskId, action, change.actor, cause, oldPosition, newPosition, laneHead === null ? null : laneHead ? 1 : 0);
 
 /**
- * Makes `order` the queue: inserts the new card, removes the dropped ones, renumbers densely, and logs one row per
- * affected card. `primary` is the card the change is about; every other card whose position moved is a shift.
+ * Makes `order` the project's queue: inserts the new card, removes the dropped one, renumbers densely, and logs one row per affected card
+ * with the card's own destination and its project-wide ranks. `primary` is the card the change is about; every other card whose rank moved is a shift.
+ * A removal says whether the card was the first of its destination before the write (`lane_head_departure`).
  */
-function applyOrder(db: Database, change: Change, order: string[], primary: { taskId: string; action: "add" | "move" | "remove"; cause: string | null }): void {
-  const before = new Map(queueRows(db, change.projectId, change.threadId).map((row) => [row.task_id, row.position]));
+function applyOrder(db: Database, change: Change, order: string[], owners: ReadonlyMap<string, string>, primary: { taskId: string; action: "add" | "move" | "remove"; cause: string | null }): void {
+  const rows = projectRows(db, change.projectId);
+  const before = new Map(rows.map((row) => [row.task_id, row.position]));
+  const firstOf = new Map<string, string>();
+  for (const row of rows) if (!firstOf.has(row.thread_id)) firstOf.set(row.thread_id, row.task_id);
   const shiftAction = primary.action === "remove" ? "advance" : "move";
+  const primaryOwner = owners.get(primary.taskId)!;
   if (primary.action === "remove") db.prepare<[string]>("DELETE FROM task_queue WHERE task_id=?").run(primary.taskId);
   order.forEach((taskId, index) => {
     const position = index + 1;
     const old = before.get(taskId) ?? null;
+    const owner = owners.get(taskId)!;
     if (taskId === primary.taskId && primary.action === "add")
-      db.prepare<(string | number)[]>("INSERT INTO task_queue(task_id, project_id, thread_id, position, added_by, added_at) VALUES (?,?,?,?,?,?)").run(taskId, change.projectId, change.threadId, position, change.actor, change.at);
+      db.prepare<(string | number)[]>("INSERT INTO task_queue(task_id, project_id, thread_id, position, added_by, added_at) VALUES (?,?,?,?,?,?)").run(taskId, change.projectId, owner, position, change.actor, change.at);
     else if (old !== position) db.prepare<[number, string]>("UPDATE task_queue SET position=? WHERE task_id=?").run(position, taskId);
-    if (taskId === primary.taskId) logRow(db, change, taskId, primary.action, primary.cause, old, position);
-    else if (old !== position) logRow(db, change, taskId, shiftAction, "shift", old, position);
+    if (taskId === primary.taskId) logRow(db, change, owner, taskId, primary.action, primary.cause, old, position);
+    else if (old !== position) logRow(db, change, owner, taskId, shiftAction, "shift", old, position);
   });
-  if (primary.action === "remove") logRow(db, change, primary.taskId, "remove", primary.cause, before.get(primary.taskId) ?? null, null);
+  if (primary.action === "remove") logRow(db, change, primaryOwner, primary.taskId, "remove", primary.cause, before.get(primary.taskId) ?? null, null, firstOf.get(primaryOwner) === primary.taskId);
   notifyQueueChanged(change.projectId);
+  notifyQueueShifted(change.projectId, [primary.taskId, ...order.filter((taskId, index) => taskId !== primary.taskId && before.get(taskId) !== index + 1)]);
 }
 
-/** Waiting cards (positions 2 and up) stay in a pre-work status; only the first card may be in work. */
-function assertOrder(db: Database, zone: Zone, order: string[], moved: string): void {
-  order.forEach((taskId, index) => {
+/** Within one lead's cards only the first may be in work; the other cards wait in a pre-work status. A card with no lead has no such rule. */
+function assertOrder(db: Database, zone: Zone, order: readonly string[], owners: ReadonlyMap<string, string>, owner: string, moved: string): void {
+  if (owner === START_QUEUE) return;
+  order.filter((taskId) => owners.get(taskId) === owner).forEach((taskId, index) => {
     if (index === 0) return;
     const facts = taskFacts(db, taskId);
     if (queuePhase(zone, facts.status) === "pre") return;
-    if (taskId === moved) throw new Error(`${facts.key} is in ${facts.status}: only the first card of a queue may be in work. Move it back to Todo first, or put it first.`);
-    throw new Error(`This would put ${facts.key} (in ${facts.status}) behind another card. Move ${facts.key} back to Todo, or out of the queue, first.`);
+    if (taskId === moved) throw new Error(`${facts.key} is in ${facts.status}: only the first card of a lead may be in work. Move it back to Todo first, or put it first.`);
+    throw new Error(`This would put ${facts.key} (in ${facts.status}) behind another card of the same lead. Move ${facts.key} back to Todo, or out of the queue, first.`);
   });
 }
 
 const clamp = (value: number, low: number, high: number) => Math.min(high, Math.max(low, value));
 
 export interface QueueResult { changeId: string; taskId: string; kind: QueueKind; threadId: string | null; projectId: string; position: number }
-const resultOf = (change: Change, taskId: string, position: number): QueueResult => ({ changeId: change.changeId, taskId, ...publicOwner(change.threadId), projectId: change.projectId, position });
+const resultOf = (change: Change, taskId: string, owner: string, position: number): QueueResult => ({ changeId: change.changeId, taskId, ...publicOwner(owner), projectId: change.projectId, position });
 
-/** Appends the card to the executor's queue, or to the project's start queue with `start`; with `position`, inserts it there. Thread existence is checked by the caller. */
+const ownersOf = (rows: readonly QueueRow[]) => new Map(rows.map((row) => [row.task_id, row.thread_id]));
+/** The owner and the project's manager may place a card at any rank; the queued lead only among its own cards. */
+const isLeadOnly = (db: Database, projectId: string, owner: string, actor: string): boolean => {
+  if (owner === START_QUEUE || actor === "owner") return false;
+  const manager = managerOf(db, projectId);
+  return actor === owner && actor !== manager;
+};
+
+/** Appends the card for the queued lead, or with `start` for no lead; with `position`, inserts it at that project-wide rank. Thread existence is checked by the caller. */
 export function queueAdd(db: Database, input: { taskId: string; threadId?: string | undefined; start?: boolean | undefined; position?: number | undefined; actor: string }): QueueResult {
   return db.transaction((): QueueResult => {
-    if (Boolean(input.start) === Boolean(input.threadId)) throw new Error("Name an executor thread or the start queue, exactly one");
+    if (Boolean(input.start) === Boolean(input.threadId)) throw new Error("Name a lead thread or no lead (start), exactly one");
     const owner = input.start ? START_QUEUE : input.threadId!;
     const task = taskFacts(db, input.taskId);
     const zone = zoneOf(db, task.project_id);
@@ -169,17 +206,25 @@ export function queueAdd(db: Database, input: { taskId: string; threadId?: strin
     assertMayEdit(db, task.project_id, owner, input.actor);
     assertQueueOn(db, task.project_id);
     const existing = rowOf(db, task.id);
-    if (existing) throw new Error(`${task.key} is already queued #${existing.position} ${existing.thread_id === START_QUEUE ? "in" : "for"} ${ownerName(existing.thread_id)}; move or remove it first`);
-    const order = queueRows(db, task.project_id, owner).map((row) => row.task_id);
+    if (existing) throw new Error(`${task.key} is already queued #${existing.position} ${existing.thread_id === START_QUEUE ? "with" : "for"} ${ownerName(existing.thread_id)}; move or remove it first`);
+    const rows = projectRows(db, task.project_id);
+    const order = rows.map((row) => row.task_id);
     const position = clamp(input.position ?? order.length + 1, 1, order.length + 1);
+    if (position <= order.length && isLeadOnly(db, task.project_id, owner, input.actor))
+      throw new Error(`Only the project's manager or the owner can put a card ahead of others (rank ${position}). Add ${task.key} at the end, then reorder your own cards with bb work-board queue move`);
     order.splice(position - 1, 0, task.id);
-    if (owner !== START_QUEUE) assertOrder(db, zone, order, task.id);
-    const change: Change = { changeId: randomUUID(), at: nowIso(), projectId: task.project_id, threadId: owner, actor: input.actor };
-    applyOrder(db, change, order, { taskId: task.id, action: "add", cause: null });
-    return resultOf(change, task.id, position);
+    const owners = ownersOf(rows).set(task.id, owner);
+    assertOrder(db, zone, order, owners, owner, task.id);
+    const change: Change = { changeId: randomUUID(), at: nowIso(), projectId: task.project_id, actor: input.actor };
+    applyOrder(db, change, order, owners, { taskId: task.id, action: "add", cause: null });
+    return resultOf(change, task.id, owner, position);
   })();
 }
 
+/**
+ * Places a queued card at a project-wide rank. The owner and the manager move any card anywhere. A queued lead reorders only its own cards among the ranks
+ * they already hold (a rank held by another destination is refused); every other card keeps its rank.
+ */
 export function queueMove(db: Database, input: { taskId: string; position: number; actor: string }): QueueResult {
   return db.transaction((): QueueResult => {
     const task = taskFacts(db, input.taskId);
@@ -187,15 +232,27 @@ export function queueMove(db: Database, input: { taskId: string; position: numbe
     if (!row) throw new Error(`${task.key} is not in a queue`);
     assertMayEdit(db, row.project_id, row.thread_id, input.actor);
     const zone = zoneOf(db, row.project_id);
-    const order = queueRows(db, row.project_id, row.thread_id).map((entry) => entry.task_id).filter((id) => id !== task.id);
+    const rows = projectRows(db, row.project_id);
+    const owners = ownersOf(rows);
     // A stale position is clamped to what the queue holds now; the log shows the result.
-    const position = clamp(input.position, 1, order.length + 1);
-    order.splice(position - 1, 0, task.id);
-    const change: Change = { changeId: randomUUID(), at: nowIso(), projectId: row.project_id, threadId: row.thread_id, actor: input.actor };
-    if (position === row.position) return resultOf(change, task.id, position);
-    if (row.thread_id !== START_QUEUE) assertOrder(db, zone, order, task.id);
-    applyOrder(db, change, order, { taskId: task.id, action: "move", cause: null });
-    return resultOf(change, task.id, position);
+    const position = clamp(input.position, 1, rows.length);
+    const change: Change = { changeId: randomUUID(), at: nowIso(), projectId: row.project_id, actor: input.actor };
+    if (position === row.position) return resultOf(change, task.id, row.thread_id, position);
+    let order: string[];
+    if (isLeadOnly(db, row.project_id, row.thread_id, input.actor)) {
+      if (rows[position - 1]!.thread_id !== row.thread_id) throw new Error(`Rank ${position} is held by ${ownerName(rows[position - 1]!.thread_id)}. You can move ${task.key} only among your own cards' ranks; the manager or the owner can place it elsewhere`);
+      const slots = rows.map((entry, index) => (entry.thread_id === row.thread_id ? index : -1)).filter((index) => index >= 0);
+      const lane = rows.filter((entry) => entry.thread_id === row.thread_id && entry.task_id !== task.id).map((entry) => entry.task_id);
+      lane.splice(slots.indexOf(position - 1), 0, task.id);
+      order = rows.map((entry) => entry.task_id);
+      slots.forEach((slot, index) => { order[slot] = lane[index]!; });
+    } else {
+      order = rows.map((entry) => entry.task_id).filter((id) => id !== task.id);
+      order.splice(position - 1, 0, task.id);
+    }
+    assertOrder(db, zone, order, owners, row.thread_id, task.id);
+    applyOrder(db, change, order, owners, { taskId: task.id, action: "move", cause: null });
+    return resultOf(change, task.id, row.thread_id, position);
   })();
 }
 
@@ -205,28 +262,28 @@ export function queueRemove(db: Database, input: { taskId: string; actor: string
     const row = rowOf(db, task.id);
     if (!row) throw new Error(`${task.key} is not in a queue`);
     assertMayEdit(db, row.project_id, row.thread_id, input.actor);
-    const change: Change = { changeId: randomUUID(), at: nowIso(), projectId: row.project_id, threadId: row.thread_id, actor: input.actor };
-    const order = queueRows(db, row.project_id, row.thread_id).map((entry) => entry.task_id).filter((id) => id !== task.id);
-    applyOrder(db, change, order, { taskId: task.id, action: "remove", cause: null });
-    return resultOf(change, task.id, row.position);
+    const change: Change = { changeId: randomUUID(), at: nowIso(), projectId: row.project_id, actor: input.actor };
+    const rows = projectRows(db, row.project_id);
+    applyOrder(db, change, rows.map((entry) => entry.task_id).filter((id) => id !== task.id), ownersOf(rows), { taskId: task.id, action: "remove", cause: null });
+    return resultOf(change, task.id, row.thread_id, row.position);
   })();
 }
 
 /**
  * The card leaves its queue because of what happened to it (closed, review, archived, deleted, moved, scheduled, or an automatic
- * status change) and the next card moves up. Nobody is messaged: the manager is reminded when the new first card can start (start-queue.ts).
+ * status change) and the cards behind it move up. Nobody is messaged: the manager is reminded when a lead's new first card can start (start-queue.ts).
  */
 export function leaveQueue(db: Database, taskId: string, input: { cause: string; actor: string }): void {
   db.transaction(() => {
     const row = rowOf(db, taskId);
     if (!row) return;
-    const change: Change = { changeId: randomUUID(), at: nowIso(), projectId: row.project_id, threadId: row.thread_id, actor: input.actor };
-    const order = queueRows(db, row.project_id, row.thread_id).map((entry) => entry.task_id).filter((id) => id !== taskId);
-    applyOrder(db, change, order, { taskId, action: "remove", cause: input.cause });
+    const change: Change = { changeId: randomUUID(), at: nowIso(), projectId: row.project_id, actor: input.actor };
+    const rows = projectRows(db, row.project_id);
+    applyOrder(db, change, rows.map((entry) => entry.task_id).filter((id) => id !== taskId), ownersOf(rows), { taskId, action: "remove", cause: input.cause });
   })();
 }
 
-/** Every queue of an executor thread that is archived or deleted goes away; nobody is left to tell. */
+/** Every card queued for an executor thread that is archived or deleted goes away; nobody is left to tell. */
 export function dropThreadQueues(db: Database, threadId: string, cause: string): number {
   if (threadId === START_QUEUE) return 0;
   return db.transaction(() => {
@@ -237,14 +294,14 @@ export function dropThreadQueues(db: Database, threadId: string, cause: string):
 }
 
 /**
- * A status change of a queued card, inside the write's own transaction. Closing, or the current card reaching the review
- * status, ends its place and promotes the next card; a waiting card cannot enter work: a user path is refused, an
+ * A status change of a queued card, inside the write's own transaction. Closing, or a lead's current card reaching the review
+ * status, ends its place and promotes the lead's next card; a waiting card cannot enter work: a user path is refused, an
  * automatic path takes the card out of the queue with its cause.
  */
 export function onStatusChange(db: Database, taskId: string, to: string, how: { automatic: boolean; by: string; cause?: string }): void {
   const row = rowOf(db, taskId);
   const projectId = row?.project_id ?? db.prepare<[string], { project_id: string }>("SELECT project_id FROM tasks WHERE id=?").get(taskId)?.project_id;
-  // Any status change may unblock a queue's head (a predecessor reaching Done): look again.
+  // Any status change may unblock a lead's current card (a predecessor reaching Done): look again.
   if (projectId && db.prepare<[string], { one: number }>("SELECT 1 AS one FROM task_queue WHERE project_id=? LIMIT 1").get(projectId)) notifyQueueChanged(projectId);
   if (!row) return;
   const task = taskFacts(db, taskId);
@@ -256,19 +313,27 @@ export function onStatusChange(db: Database, taskId: string, to: string, how: { 
     return;
   }
   const review = to === getWorkflowPolicy(zone).reviewStatus;
+  const place = lanePosition(db, row);
   if (phase === "closed") leaveQueue(db, taskId, { cause: "closed", actor: how.by });
-  else if (row.position === 1 && review) leaveQueue(db, taskId, { cause: "review", actor: how.by });
-  else if (phase === "work" && row.position >= 2) {
-    if (!how.automatic)
-      throw new Error(`${task.key} is queued #${row.position} for ${ownerName(row.thread_id)} and cannot start yet. Bring it to the front with bb work-board queue move ${task.key} --position 1 (the card now first must leave work), or take it out with bb work-board queue remove ${task.key}.`);
+  else if (place === 1 && review) leaveQueue(db, taskId, { cause: "review", actor: how.by });
+  else if (phase === "work" && place >= 2) {
+    if (!how.automatic) {
+      const front = laneFront(db, row.project_id, row.thread_id)!;
+      const frontKey = taskFacts(db, front.task_id).key;
+      throw new Error(`${task.key} is queued behind ${frontKey} for ${ownerName(row.thread_id)} and cannot start yet. Bring it to the front of that lead's cards with bb work-board queue move ${task.key} --position ${front.position} (the card now first must leave work), or take it out with bb work-board queue remove ${task.key}.`);
+    }
     leaveQueue(db, taskId, { cause: how.cause ?? "automatic", actor: how.by });
   }
 }
 
+const entryOf = (row: QueueRow & { key: string; title: string; status: string }): QueueEntry =>
+  ({ taskId: row.task_id, key: row.key, title: row.title, status: row.status, position: row.position, addedBy: row.added_by, addedAt: row.added_at });
+
+/** The legacy read: the cards grouped by destination (one group per lead, one for the leadless cards), each in the project's order with project-wide ranks. */
 export function listQueue(db: Database, input: { threadId?: string | undefined; projectId?: string | undefined; start?: boolean | undefined }): ProjectQueue[] {
   if (!input.threadId && !input.projectId) throw new Error("threadId or projectId is required");
-  if (input.threadId === START_QUEUE) throw new Error("threadId must be an executor thread; ask for the start queue with start");
-  if (input.start && !input.projectId) throw new Error("the start queue belongs to a project: give projectId");
+  if (input.threadId === START_QUEUE) throw new Error("threadId must be a lead thread; ask for the cards with no lead with start");
+  if (input.start && !input.projectId) throw new Error("the cards with no lead belong to a project: give projectId");
   const rows = db.prepare<(string | null)[], QueueRow & { key: string; title: string; status: string }>(
     `SELECT q.*, p.prefix || '-' || t.number AS key, t.title, t.status FROM task_queue q JOIN tasks t ON t.id=q.task_id JOIN projects p ON p.id=t.project_id
      WHERE (? IS NULL OR q.thread_id=?) AND (? IS NULL OR q.project_id=?) AND (${input.start ? "q.thread_id=?" : "? IS NULL"}) ORDER BY q.project_id, q.thread_id, q.position`).all(input.threadId ?? null, input.threadId ?? null, input.projectId ?? null, input.projectId ?? null, input.start ? START_QUEUE : null);
@@ -276,14 +341,23 @@ export function listQueue(db: Database, input: { threadId?: string | undefined; 
   for (const row of rows) {
     const groupKey = JSON.stringify([row.project_id, row.thread_id]);
     const queue = grouped.get(groupKey) ?? { projectId: row.project_id, ...publicOwner(row.thread_id), entries: [] };
-    queue.entries.push({ taskId: row.task_id, key: row.key, title: row.title, status: row.status, position: row.position, addedBy: row.added_by, addedAt: row.added_at });
+    queue.entries.push(entryOf(row));
     grouped.set(groupKey, queue);
   }
   return [...grouped.values()];
 }
 
-/** The queue place of each card, for the card metadata and `show --json`. */
-export function queuePlaces(db: Database, taskIds: readonly string[]): Map<string, { kind: QueueKind; threadId: string | null; position: number }> {
-  const rows = db.prepare<[string], { task_id: string; thread_id: string; position: number }>("SELECT task_id, thread_id, position FROM task_queue WHERE task_id IN (SELECT value FROM json_each(?))").all(JSON.stringify(taskIds));
-  return new Map(rows.map((row) => [row.task_id, { ...publicOwner(row.thread_id), position: row.position }]));
+/** The project's one queue: every card in order with the lead it is queued for (null: none). */
+export function listProjectQueue(db: Database, projectId: string): ProjectQueueEntry[] {
+  const rows = db.prepare<[string], QueueRow & { key: string; title: string; status: string }>(
+    `SELECT q.*, p.prefix || '-' || t.number AS key, t.title, t.status FROM task_queue q JOIN tasks t ON t.id=q.task_id JOIN projects p ON p.id=t.project_id
+     WHERE q.project_id=? ORDER BY q.position, q.added_at, q.task_id`).all(projectId);
+  return rows.map((row) => ({ ...entryOf(row), threadId: publicOwner(row.thread_id).threadId }));
+}
+
+/** The queue place of each card, for the card metadata and `show --json`: the project-wide rank, and the place among the same lead's cards (1 is the lead's current card). */
+export function queuePlaces(db: Database, taskIds: readonly string[]): Map<string, { kind: QueueKind; threadId: string | null; position: number; lanePosition: number }> {
+  const rows = db.prepare<[string], { task_id: string; thread_id: string; position: number; lane: number }>(
+    `SELECT q.task_id, q.thread_id, q.position, ${lanePositionSql("q")} AS lane FROM task_queue q WHERE q.task_id IN (SELECT value FROM json_each(?))`).all(JSON.stringify(taskIds));
+  return new Map(rows.map((row) => [row.task_id, { ...publicOwner(row.thread_id), position: row.position, lanePosition: row.lane }]));
 }

@@ -101,7 +101,7 @@ export function staleRows(db: Database, taskIds?: readonly string[], projectId?:
         , (SELECT e.started_at FROM pr_read_episodes e WHERE e.task_id=t.id) AS episode_started_at
         , EXISTS(SELECT 1 FROM pr_read_episodes e WHERE e.task_id=t.id AND e.flagged_at IS NOT NULL) AS episode_flagged
         , EXISTS(SELECT 1 FROM manager_attention o WHERE o.task_id=t.id AND o.kind='${ATTENTION_KIND}' AND o.signal='pr_state_unavailable' AND o.cleared_at IS NULL) AS pr_flag_open
-        , (SELECT q.position FROM task_queue q WHERE q.task_id=t.id) AS queue_position
+        , (SELECT (SELECT COUNT(*) FROM task_queue lq WHERE lq.project_id=q.project_id AND lq.thread_id=q.thread_id AND lq.position<=q.position) FROM task_queue q WHERE q.task_id=t.id) AS queue_position
         , (SELECT json_group_array(json_extract(s.payload,'$.mergedAt')) FROM task_pr_links l JOIN git_pr_snapshots s ON s.project_id=t.project_id AND s.identity=l.identity
           WHERE l.task_id=t.id AND COALESCE(json_extract(l.payload,'$.excluded'),0)=0 AND json_extract(s.payload,'$.state')='merged') AS merged_at
       FROM tasks t JOIN projects p ON p.id=t.project_id
@@ -142,7 +142,7 @@ export function projectPolicies(db: Database): Map<string, WorkflowPolicy> {
 }
 
 /**
- * The cards waiting their turn in an executor's work queue: position 2 or later and still in a pre-work status, so the
+ * The cards waiting their turn behind a lead's current card (or behind another card with no lead): second or later among that destination's cards and still in a pre-work status, so the
  * stale flags leave them out. A waiting card already in work (data that breaks the queue's rule) is flagged as usual.
  */
 export function queuedWaiting(db: Database, rows: readonly StaleRow[]): Set<string> {

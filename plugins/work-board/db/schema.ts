@@ -2109,6 +2109,25 @@ export const MIGRATIONS = [
      UNIQUE (notice_id, destination, variant)
    );
    CREATE INDEX idx_plan_iteration_deliveries_hold ON plan_iteration_deliveries(hold_id, revision);`,
+  // One ordered queue per project: `task_queue.position` becomes the project-wide rank and `thread_id` stays the queued lead (or the leadless sentinel). Every
+  // existing row is renumbered by its old position first, so each former queue keeps its internal order (the old heads come before the old tails); ties break by
+  // added time, destination and task id. Nothing else is rewritten: stays, logs, receipts and starts keep their identities. New log rows say whether a removal left
+  // the first place of its destination (`lane_head_departure`); old rows stay null and keep their per-queue ranks. A start claimed from now on remembers the
+  // queue stay it was chosen for (`scheduled_starts.queue_stay`: the stay id, or empty for none; null for a start claimed earlier), so a late outcome never ends another stay.
+  (db: PluginDatabase) => {
+    db.exec(`ALTER TABLE task_queue_log ADD COLUMN lane_head_departure INTEGER;
+      ALTER TABLE scheduled_starts ADD COLUMN queue_stay TEXT;
+      CREATE INDEX idx_task_queue_project_order ON task_queue(project_id, position);`);
+    const rows = db.prepare<[], { task_id: string; project_id: string; position: number }>(
+      "SELECT task_id, project_id, position FROM task_queue ORDER BY project_id, position, added_at, thread_id, task_id").all();
+    const set = db.prepare<[number, string]>("UPDATE task_queue SET position=? WHERE task_id=?");
+    let project = "", rank = 0;
+    for (const row of rows) {
+      if (row.project_id !== project) { project = row.project_id; rank = 0; }
+      rank += 1;
+      if (row.position !== rank) set.run(rank, row.task_id);
+    }
+  },
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

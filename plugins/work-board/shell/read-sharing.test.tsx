@@ -30,7 +30,7 @@ async function overlappingReads(between: (slot: ReturnType<typeof renderSlot>) =
     rpc: {
       listTaskCardMeta: async () => { calls++; await gate; return { metadata: [] }; },
       getChecksStatus: async () => ({}),
-      queueList: async () => ({ queues: [] }),
+      queueList: async () => ({ queues: [] }), projectQueueList: async () => ({ entries: [] }),
       listLocks: async () => ({ locks: [] }),
     } as never,
   });
@@ -52,6 +52,7 @@ describe("shared reads", () => {
 
   it("is not split by a queue or lock read, which are pure reads", async () => {
     expect(await overlappingReads(() => rpc.call("queueList", { projectId: "p" }))).toBe(1);
+    expect(await overlappingReads(() => rpc.call("projectQueueList", { projectId: "p" }))).toBe(1);
     expect(await overlappingReads(() => rpc.call("listLocks", { projectId: "p" }))).toBe(1);
   });
 

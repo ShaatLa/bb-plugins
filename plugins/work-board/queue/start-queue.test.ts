@@ -52,8 +52,8 @@ describe("start queue store", () => {
     await startAdd(f, c, MANAGER, 1);
     expect(keys(f)).toEqual([c.key, a.key, b.key]);
     expect(await f.call("queueMove", { taskId: b.id, position: 1, actor: MANAGER })).toMatchObject({ kind: "start", threadId: null, position: 1 });
-    await expect(startAdd(f, f.card("D", "todo"), "thr_other")).rejects.toThrow(/Only the project's manager thr_manager or the owner can change the start queue/);
-    await expect(f.call("queueRemove", { taskId: a.id, actor: "thr_other" })).rejects.toThrow(/start queue/);
+    await expect(startAdd(f, f.card("D", "todo"), "thr_other")).rejects.toThrow(/Only the project's manager thr_manager or the owner can change a card that has no lead/);
+    await expect(f.call("queueRemove", { taskId: a.id, actor: "thr_other" })).rejects.toThrow(/Only the project's manager/);
     const removed = await f.call("queueRemove", { taskId: a.id, actor: "owner" });
     expect(removed).toMatchObject({ kind: "start", threadId: null });
     const everything = JSON.stringify([first, removed, await f.call("queueList", { projectId: f.tracker.id }), (await f.call("listTaskCardMeta", { taskIds: [b.id] })).metadata[0].queue]);
@@ -67,7 +67,7 @@ describe("start queue store", () => {
     await expect(startAdd(f, working)).resolves.toMatchObject({ kind: "start" });
     await f.call("queueRemove", { taskId: working.id, actor: MANAGER });
     await startAdd(f, waitingCard);
-    await expect(f.call("queueAdd", { taskId: waitingCard.id, threadId: "thr_exec", actor: "owner" })).rejects.toThrow(/already queued #1 in the start queue; move or remove it first/);
+    await expect(f.call("queueAdd", { taskId: waitingCard.id, threadId: "thr_exec", actor: "owner" })).rejects.toThrow(/already queued #1 with no lead; move or remove it first/);
     await f.call("queueRemove", { taskId: waitingCard.id, actor: "owner" });
     await f.call("queueAdd", { taskId: waitingCard.id, threadId: "thr_exec", actor: "owner" });
     await expect(startAdd(f, waitingCard)).rejects.toThrow(/already queued #1 for thr_exec/);
@@ -734,7 +734,7 @@ describe("CLI and JSON", () => {
     const [a, b] = [f.card("A", "todo"), f.card("B", "todo")];
     const outputs: string[] = [];
     const ok = async (args: string[], env: Record<string, string> = { BB_THREAD_ID: MANAGER }) => { const result = await f.run(args, env); outputs.push(result.stdout, result.stderr ?? ""); return result; };
-    expect((await ok(["queue", "add", a.key, "--start"])).stdout).toContain(`${a.key} is #1 in the start queue`);
+    expect((await ok(["queue", "add", a.key, "--start"])).stdout).toContain(`${a.key} is #1 in the project queue, no lead`);
     await ok(["queue", "add", b.key, "--start", "--position", "1", "--json"]);
     const listed = JSON.parse((await ok(["queue", "list", "--start", "--project", f.tracker.prefix, "--json"])).stdout).queues[0];
     expect(listed).toMatchObject({ kind: "start", threadId: null });
@@ -742,15 +742,15 @@ describe("CLI and JSON", () => {
     const text = (await ok(["queue", "list", "--start", "--project", f.tracker.prefix])).stdout;
     expect(text).toContain(`#1  ${b.key}`);
     expect(text).toContain(`waiting behind ${b.key}`);
-    expect((await ok(["queue", "move", a.key, "--position", "1"])).stdout).toContain(`${a.key} is #1 in the start queue`);
+    expect((await ok(["queue", "move", a.key, "--position", "1"])).stdout).toContain(`${a.key} is #1 in the project queue, no lead`);
     const shown = JSON.parse((await ok(["show", a.key, "--json"])).stdout).queue;
     expect(shown).toMatchObject({ kind: "start", threadId: null, position: 1 });
-    expect((await ok(["show", a.key])).stdout).toMatch(/Start queue #1/);
+    expect((await ok(["show", a.key])).stdout).toMatch(/Project queue #1, no lead/);
     const refused = await f.run(["queue", "add", f.card("C", "todo").key, "--start"], { BB_THREAD_ID: "thr_other" });
     outputs.push(refused.stdout, refused.stderr ?? "");
     expect(refused.exitCode).not.toBe(0);
     expect(`${refused.stdout}${refused.stderr}`).toMatch(/Only the project's manager/);
-    expect((await ok(["queue", "remove", a.key])).stdout).toBe(`${a.key} left the start queue`);
+    expect((await ok(["queue", "remove", a.key])).stdout).toBe(`${a.key} left the project queue`);
     await expect(f.call("queueList", { projectId: f.tracker.id, start: true, threadId: "thr_x" })).rejects.toThrow();
     for (const output of outputs) { expect(output).not.toMatch(/"threadId":"start"|thread start|for start\b|queue of start|"thread_id"/i); }
   });

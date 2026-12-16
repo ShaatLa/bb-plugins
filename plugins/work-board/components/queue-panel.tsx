@@ -6,8 +6,8 @@ import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
 /**
- * The executor thread's work queue above its board: the cards in order, the first one current. A card is dragged to a new
- * place or removed; the owner may do both for any queue, so the calls are made as the owner.
+ * The lead thread's cards above its board, filtered from the project's queue: in order, the first one current. A card is dragged onto
+ * another card (the move goes to that card's project-wide rank) or removed; the owner may do both, so the calls are made as the owner.
  */
 export function QueuePanel({ threadId }: { threadId: string }) {
   const rpc = useTasksRpc();
@@ -29,11 +29,11 @@ export function QueuePanel({ threadId }: { threadId: string }) {
       {error ? <p role="alert" className="mb-1 text-destructive">{error}</p> : null}
       {list.map((queue) => (
       <ol key={queue.projectId} aria-label={list.length > 1 ? `${queue.entries[0]!.key.split("-")[0]} queue` : undefined} className="mb-1 space-y-1">
-        {queue.entries.map((entry) => (
+        {queue.entries.map((entry, index) => (
           <li
             key={entry.taskId}
             draggable
-            aria-label={`${entry.key}, ${entry.position === 1 ? "current" : `queued number ${entry.position}`}`}
+            aria-label={`${entry.key}, ${index === 0 ? "current" : `queued number ${entry.position}`}`}
             className={cn("flex items-center gap-2 rounded-md border border-border px-2 py-1", over === entry.taskId && "bg-muted")}
             onDragStart={(event) => { dragged.current = { taskId: entry.taskId, projectId: queue.projectId }; event.dataTransfer.effectAllowed = "move"; }}
             onDragOver={(event) => { if (dragged.current && dragged.current.projectId === queue.projectId && dragged.current.taskId !== entry.taskId) { event.preventDefault(); setOver(entry.taskId); } }}
@@ -48,7 +48,7 @@ export function QueuePanel({ threadId }: { threadId: string }) {
               if (taskId && taskId !== entry.taskId) void act(() => rpc.call("queueMove", { taskId, position: entry.position, actor: "owner" }));
             }}
           >
-            <span className="w-14 shrink-0 text-muted-foreground tabular-nums">{entry.position === 1 ? "Current" : `#${entry.position}`}</span>
+            <span className="w-14 shrink-0 text-muted-foreground tabular-nums">{index === 0 ? "Current" : `#${entry.position}`}</span>
             <button type="button" className="min-w-0 flex-1 truncate text-left hover:underline" onClick={() => navigation.go({ kind: "task", taskKey: entry.key })}>{entry.key} · {entry.title}</button>
             <span className="shrink-0 text-muted-foreground">{entry.status}</span>
             <Button size="sm" variant="ghost" className="h-6 px-1" aria-label={`Remove ${entry.key} from the queue`} onClick={() => void act(() => rpc.call("queueRemove", { taskId: entry.taskId, actor: "owner" }))}>Remove</Button>

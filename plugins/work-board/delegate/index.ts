@@ -430,7 +430,14 @@ export function agentTarget(agent: { providerId: string; model: string; reasonin
 export async function dispatchToTarget(
   bb: BbPluginApi,
   store: TasksApiStore,
-  input: { taskId: string; extraInstructions?: string | undefined; parentThreadId?: string | undefined; parentNotifications?: "auto" | "stuck" | "off" | undefined; statusCause?: string | undefined },
+  input: {
+    taskId: string; extraInstructions?: string | undefined; parentThreadId?: string | undefined; parentNotifications?: "auto" | "stuck" | "off" | undefined; statusCause?: string | undefined;
+    /** Throws a `DelegationError` to refuse the spawn; read synchronously right before `threads.spawn`, after every await that precedes it. */
+    beforeSpawn?: (() => void) | undefined;
+    /** Read inside the transaction that links the new session: false leaves the card alone (no link, no move), because the spawn belongs to a stay the card has left. */
+    mayAttach?: (() => boolean) | undefined;
+    onStale?: (() => string) | undefined;
+  },
   target: DispatchTarget,
 ): Promise<{ threadId: string }> {
   const task = requireTask(store.tasks, input.taskId);
@@ -477,6 +484,8 @@ export async function dispatchToTarget(
   const reservation = await reserveSlot(bb, store, { taskId: task.id, path: "delegate", actor: input.parentThreadId ?? "rpc" });
   // The host read behind the reservation took time: the approval gate is read once more, and a refusal here leaves no reservation behind.
   try { assertRecapGateOpen(bb.storage.database(), store.tasks, task.id); } catch (error) { settle(bb.storage.database(), reservation, "released"); throw error; }
+  // The last check: nothing is awaited between it and the spawn call. A refusal frees the reservation and creates nothing.
+  try { input.beforeSpawn?.(); } catch (error) { settle(bb.storage.database(), reservation, "released"); throw error; }
   const thread = await bb.sdk.threads
     .spawn({
       projectId: linkedBbProjectId,
@@ -500,8 +509,15 @@ export async function dispatchToTarget(
   let skippedMove = false;
   let skippedDod: string | null = null;
   let lateClosure: string | null = null;
+  let stale: string | null = null;
   const taskThread = store.transaction(() => {
     settle(bb.storage.database(), reservation, "attached", thread.id);
+    // The session exists, but the card has left the stay it was started for: it is not linked or moved, and a comment says where the session is.
+    if (input.mayAttach && !input.mayAttach()) {
+      stale = input.onStale?.() ?? `A session ${thread.id} was started for this card, but the card changed in the queue meanwhile, so it was not attached or moved; check that session.`;
+      store.tasks.createComment({ taskId: task.id, kind: "system", authorName: "Work Board", body: stale.replace("{thread}", thread.id) });
+      return null;
+    }
     const attached = store.tasks.upsertTaskThread({
       taskId: task.id,
       threadId: thread.id,
@@ -537,6 +553,10 @@ export async function dispatchToTarget(
     lateClosure = snapshotLateLink(store.tasks, task.id, attached, true, "delegate_spawn");
     return attached;
   });
+  if (!taskThread) {
+    publishCommentsChanged(bb, task.id);
+    return { threadId: thread.id };
+  }
   await store.closures.lateLink(lateClosure, thread.id);
 
   if (skippedMove && (!planWarning || skippedDod)) await noticeSkippedMove(bb, store.tasks, store.tasks.getTask(task.id) ?? task, thread.id, skippedDod);
@@ -636,7 +656,8 @@ export async function delegateToExistingThread(
   const reservation = await reserveSlot(bb, store, { taskId: task.id, path: "existing thread", actor: "rpc", threadId: thread.id });
   // The host read behind the reservation took time: the approval gate is read once more, and a refusal here leaves no reservation behind.
   try { assertRecapGateOpen(bb.storage.database(), store.tasks, task.id); } catch (error) { settle(bb.storage.database(), reservation, "released"); throw error; }
-  hooks.beforeSend?.();
+  // A refusal here (the caller's last check) leaves nothing sent and no reservation behind.
+  try { hooks.beforeSend?.(); } catch (error) { settle(bb.storage.database(), reservation, "released"); throw error; }
   const delivery = await bb.sdk.threads.send({
     threadId: thread.id,
     mode: "queue-if-active",
@@ -712,6 +733,50 @@ export async function recordExistingDispatch(
 /** The caller the host names, and the path the card history records for a manager write (the CLI says so; an RPC client is the manager RPC). */
 type Context = Pick<ExperimentalPluginRpcHandlerContext, "experimental_caller"> & { path?: "manager CLI" };
 
+/** Read inside the attach transaction, after the host read: false leaves the card alone and only `onStale` runs (in that same transaction). */
+export interface AttachGuard { mayAttach(): boolean; onStale(): void }
+
+/**
+ * The one path of `taskThreadsAttach`. A caller that attaches a session on behalf of a claimed start passes a guard: the thread read
+ * below takes time, so the stay the start was chosen for is compared again in the transaction that would create the link.
+ */
+export async function attachThread(
+  bb: BbPluginApi,
+  store: TasksApiStore,
+  input: z.infer<typeof delegationRpcContract.taskThreadsAttach.input>,
+  context?: Context,
+  guard?: AttachGuard,
+): Promise<{ threadId: string; attached: boolean }> {
+  const task = requireTask(store.tasks, input.taskId);
+  if (task.archivedAt) throw new Error("Restore the task before dispatching or changing worker links");
+  const thread = await bb.sdk.threads.get({ threadId: input.threadId });
+  if (
+    thread.archivedAt != null ||
+    thread.deletedAt != null ||
+    thread.status === "stopping"
+  )
+    throw new Error(
+      "Choose a thread that is not archived, deleted, or stopping",
+    );
+  let transfer: LeadTransfer | null = null;
+  let existing = false;
+  let stale = false;
+  const host = input.role !== undefined ? await readFactsIfLimited(bb, store, task.projectId) : undefined;
+  store.transaction(() => {
+    if (guard && !guard.mayAttach()) { stale = true; guard.onStale(); return; }
+    ({ transfer, existing } = writeAttach(bb, store, { task, thread, role: input.role, authorization: input.authorization, caller: context?.experimental_caller, path: context?.path, host }));
+  });
+  if (stale) {
+    publishCommentsChanged(bb, task.id);
+    return { threadId: thread.id, attached: false };
+  }
+  if (!existing || transfer) publishCommentsChanged(bb, task.id);
+  publishThreadsChanged(bb, task.id);
+  publishTasksChanged(bb, task.id, task.projectId);
+  if (transfer) await noticeFormerLead(bb, store.tasks, transfer);
+  return { threadId: thread.id, attached: true };
+}
+
 export function handlers(
   bb: BbPluginApi,
   store: TasksApiStore,
@@ -760,28 +825,8 @@ export function handlers(
     },
 
     async taskThreadsAttach(input: z.infer<typeof delegationRpcContract.taskThreadsAttach.input>, context?: Context) {
-      const task = requireTask(store.tasks, input.taskId);
-      if (task.archivedAt) throw new Error("Restore the task before dispatching or changing worker links");
-      const thread = await bb.sdk.threads.get({ threadId: input.threadId });
-      if (
-        thread.archivedAt != null ||
-        thread.deletedAt != null ||
-        thread.status === "stopping"
-      )
-        throw new Error(
-          "Choose a thread that is not archived, deleted, or stopping",
-        );
-      let transfer: LeadTransfer | null = null;
-      let existing = false;
-      const host = input.role !== undefined ? await readFactsIfLimited(bb, store, task.projectId) : undefined;
-      store.transaction(() => {
-        ({ transfer, existing } = writeAttach(bb, store, { task, thread, role: input.role, authorization: input.authorization, caller: context?.experimental_caller, path: context?.path, host }));
-      });
-      if (!existing || transfer) publishCommentsChanged(bb, task.id);
-      publishThreadsChanged(bb, task.id);
-      publishTasksChanged(bb, task.id, task.projectId);
-      if (transfer) await noticeFormerLead(bb, store.tasks, transfer);
-      return { threadId: thread.id };
+      const { threadId } = await attachThread(bb, store, input, context);
+      return { threadId };
     },
 
     setTaskThreadRole(input: z.infer<typeof delegationRpcContract.setTaskThreadRole.input>, context?: Context) {

@@ -40,7 +40,7 @@ export function candidatesOf(db: Database, projectId: string, taskId?: string): 
 
 /** Whether the card was explicitly given to the thread: its queue head, or the session a recorded start launched. */
 const assignedTo = (db: Database, taskId: string, threadId: string) => Boolean(db.prepare<[string, string, string, string], { found: number }>(
-  `SELECT 1 AS found WHERE EXISTS (SELECT 1 FROM task_queue q WHERE q.task_id=? AND q.thread_id=? AND q.position=1)
+  `SELECT 1 AS found WHERE EXISTS (SELECT 1 FROM task_queue q WHERE q.task_id=? AND q.thread_id=? AND NOT EXISTS (SELECT 1 FROM task_queue e WHERE e.project_id=q.project_id AND e.thread_id=q.thread_id AND e.position<q.position))
      OR EXISTS (SELECT 1 FROM scheduled_starts s WHERE s.task_id=? AND s.thread_id=? AND s.state='launched')`).get(taskId, threadId, taskId, threadId));
 
 const hasProvenance = (db: Database, taskId: string, link: LinkRow) =>
