@@ -460,6 +460,24 @@ fi
     "wrong_project",
   ]);
 
+  task.description = "Scope: plugins/example/";
+  const optionalCard = card as { plan: typeof plan | null };
+  const exemptTask = task as typeof task & { planExemption?: { active: boolean } };
+  optionalCard.plan = null;
+  await writeFile(configPath, JSON.stringify(config));
+  for (const exemption of [undefined, { active: false }]) {
+    exemptTask.planExemption = exemption; await saveCard();
+    for (const role of ["impl", "review"]) {
+      await expect(launch(role)).rejects.toThrow('{"reasonCode": "no_approved_plan"}');
+    }
+  }
+  exemptTask.planExemption = { active: true }; await saveCard();
+  for (const role of ["impl", "review"]) {
+    expect(await launch(role)).toMatchObject({ build: { brief: expect.stringContaining("no plan: plan exemption active") } });
+  }
+  delete exemptTask.planExemption;
+  optionalCard.plan = plan;
+
   task.description = "Scope: plugins/example/\nFix the test."; await saveCard();
   await writeFile(configPath, JSON.stringify(config));
   const pinOptions = ["--provider", "claude-code", "--model", "claude-model", "--reason", "  Exact model required.  "];

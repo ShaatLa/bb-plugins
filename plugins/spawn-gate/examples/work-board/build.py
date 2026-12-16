@@ -146,6 +146,8 @@ def quote(text):
 
 def assemble(card, config, request, role, provider, model, reason, scope, contact):
     task, plan = card["task"], card.get("plan")
+    exemption = task.get("planExemption")
+    exempt = isinstance(exemption, dict) and exemption.get("active") is True
     parent = request["parentThreadId"]
     if card["project"]["linkedBbProjectId"] != request["projectId"]:
         raise Refusal("wrong_project", "Use a task linked to the launch project's BB project.")
@@ -158,7 +160,7 @@ def assemble(card, config, request, role, provider, model, reason, scope, contac
         raise Refusal("open_dependency", "Wait until all blocking Work Board tasks are Done.")
     if role == "plan-review" and (not plan or not plan.get("body")):
         raise Refusal("missing_plan", "Save the plan before launching its reviewer.")
-    if role != "plan-review" and (not plan or plan["state"] != "approved"):
+    if role != "plan-review" and not exempt and (not plan or plan["state"] != "approved"):
         raise Refusal("no_approved_plan", "Get the current plan version approved before launching this role.")
     excluded, review = None, ""
     if role == "review":
@@ -189,14 +191,19 @@ def assemble(card, config, request, role, provider, model, reason, scope, contac
         raise Refusal("missing_parent_environment", "Launch from a parent thread with an attached BB environment.")
     execution, policy = role_route(config, role, excluded, provider, model, reason)
     key, title = task["key"], " ".join(task["title"].split())
+    plan_section = (f"## Plan v{plan['version']} ({plan['state']})\n{quote(plan['body'])}\n"
+                    if plan else "## Plan\nno plan: plan exemption active\n")
+    role_rule = ROLE_RULES[role]
+    if not plan and exempt:
+        role_rule = role_rule.replace("the approved plan", "the card instructions")
     brief = (
         f"{key} · {role} · {title}\n\n"
-        f"{ROLE_RULES[role]}\n"
+        f"{role_rule}\n"
         f"Keep work within `{scope}`. {contact}\n"
         f"When done or blocked, notify @thread:{parent} with `bb thread tell {parent} '<result or blocker>'`.\n"
         "Send this message even if your final reply already contains the result.\n"
         f"{review}\n## Card ({task['status']})\n{quote(task.get('description') or '')}\n\n"
-        f"## Plan v{plan['version']} ({plan['state']})\n{quote(plan['body'])}\n"
+        f"{plan_section}"
     )
     spawn = {
         **execution, "parentThreadId": parent, "title": f"{key} {role}: {title}"[:120],

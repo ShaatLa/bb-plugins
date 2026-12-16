@@ -92,6 +92,9 @@ a plugin owner mapped to exactly one directory, an omitted scope uses that
 directory. Only the mapped owner or manager can launch for that scope. An open
 epic returns `unsupported_card_type`; use a task key from the epic.
 
+An active Work Board plan exemption stands in for an approved plan for
+`impl`, `review`, and `check`. A `plan-review` still requires a saved plan.
+
 - `impl` implements the approved plan.
 - `review` reviews code. The implementation agent must begin its comment with
   `Review range: <full BASE SHA>..<full HEAD SHA>`. Optional notes can follow
