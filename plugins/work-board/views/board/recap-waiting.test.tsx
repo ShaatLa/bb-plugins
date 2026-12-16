@@ -6,7 +6,6 @@ import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { createStore, registerTasksApi } from "../../api";
 import { createPlanStore } from "../../plans/store";
 import { tasksRpcContract } from "../../shared/contract";
-import { navTab } from "../../test-fixtures.js";
 
 window.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} };
 window.matchMedia ??= (media: string) => ({ matches: false, media, onchange: null, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent: () => false });
@@ -46,10 +45,10 @@ async function setup(options: { withChild?: boolean } = {}) {
   return { project, task, quiet, parent, child, rpc, sdk, harness };
 }
 
-it.each(["kanban", "list"])("shows the reason and a link to the Plan card for an unread Overview on the %s, and the card is in Waiting on me", async (surface) => {
+it.each(["board", "list"])("shows the reason and a link to the Plan card for an unread Overview on the %s, and the card is in Waiting on me", async (surface) => {
   const { project, task, quiet, rpc, sdk } = await setup({ withChild: false });
-  const slot = surface === "kanban"
-    ? renderSlot({ component: navTab(app, "kanban").component }, { subPath: project.id }, { rpc, sdk })
+  const slot = surface === "board"
+    ? renderSlot(app.navPanels[0]!, { subPath: project.id }, { rpc, sdk })
     : renderSlot(app.navPanels[0]!, { subPath: `${project.id}?view=list` }, { rpc, sdk });
   const link = await slot.findByTestId("recap-request");
   expect(link.textContent).toBe("Read the Overview");
@@ -66,7 +65,7 @@ it.each(["kanban", "list"])("shows the reason and a link to the Plan card for an
 it("keeps the recap link out of every button: the sub-question toggle on the board card and the epic's task rows", async () => {
   const { project, parent, child, rpc, sdk } = await setup();
   // The board card of the parent has a button for the questions of its sub-tasks, and the child's link must be a sibling of it.
-  const board = renderSlot({ component: navTab(app, "kanban").component }, { subPath: project.id }, { rpc, sdk });
+  const board = renderSlot(app.navPanels[0]!, { subPath: project.id }, { rpc, sdk });
   await board.findByTestId("recap-request");
   const toggle = await board.findByRole("button", { name: `Show sub-task questions for ${parent.key}` });
   expect(toggle.querySelector("a")).toBeNull();

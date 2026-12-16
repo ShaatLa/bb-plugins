@@ -160,7 +160,7 @@ function TasksAppShellContent({ subPath }: PluginNavPanelProps) {
   const [newTaskOpen, setNewTaskOpen] = useState(false);
   const [newProjectOpen, setNewProjectOpen] = useState(false);
 
-  // The List/Board toggle switches the main area; the native Kanban tab in the side panel is independent.
+  // The List/Board toggle switches the main area.
   const viewProjectId = projectForRoute(route, projects.data)?.id ?? null;
   const view: TaskViewMode = route.kind === "project" ? route.view : viewProjectId === null ? "list" : loadViewMode(viewProjectId);
   const changeView = (next: TaskViewMode) => {

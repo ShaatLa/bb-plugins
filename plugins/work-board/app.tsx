@@ -3,7 +3,7 @@ import { TasksSettings } from "./views/settings.js";
 import { TasksAppShell } from "./shell/app-shell.js";
 import { useOpenTasksBadge } from "./shell/open-tasks-badge.js";
 import { TasksNavigationPanel } from "./shell/navigation-panel.js";
-import { KanbanGlyph, KanbanPanel, KANBAN_ICON, KANBAN_TAB } from "./shell/kanban-panel.js";
+import { KanbanGlyph, KANBAN_ICON } from "./shell/kanban-icon.js";
 import { PLAN_NAV_TAB, PLAN_THREAD_TAB } from "./views/plan/open.js";
 import { PlanTabPanel, ThreadPlanTabPanel } from "./views/plan/tab.js";
 import { TASK_DETAIL_TAB, TaskDetailTab } from "./views/embed/task-tab.js";
@@ -41,13 +41,6 @@ export default definePluginApp((app) => {
     title: "Navigation",
     icon: "ListTodo",
     component: TasksNavigationPanel,
-    layout: "flush",
-  });
-  app.slots.experimental_tab({
-    ...KANBAN_TAB,
-    title: "Kanban",
-    icon: KANBAN_ICON,
-    component: KanbanPanel,
     layout: "flush",
   });
   app.slots.experimental_tab({ ...PLAN_NAV_TAB, title: "Plan", icon: "FileText", component: PlanTabPanel, layout: "flush" });

@@ -7,8 +7,6 @@ import {
   storeViewMode,
   loadLastProjectId,
   storeLastProjectId,
-  loadKanbanChoice,
-  storeKanbanChoice,
 } from "./view-preference.js";
 
 const PROJECT_A = "01HZZZZZZZZZZZZZZZZZZZZZP1";
@@ -70,42 +68,5 @@ describe("view preference storage", () => {
     expect(loadViewMode(PROJECT_A)).toBe("board");
     storeViewMode(PROJECT_A, "list");
     expect(storage.getItem(VIEW_PREFERENCE_STORAGE_KEY)).toBe(future);
-  });
-});
-
-describe("kanban panel choice", () => {
-  const KEY = "bb-work-board:kanban-project";
-  it("round-trips in session storage only", () => {
-    expect(loadKanbanChoice()).toBeNull();
-    storeKanbanChoice({ projectId: PROJECT_A, followed: null });
-    expect(loadKanbanChoice()).toEqual({ projectId: PROJECT_A, followed: null });
-    expect(storage.getItem(KEY)).toBeNull();
-  });
-  it.each(["{not json", "[]", "null", "\"text\"", "{}", JSON.stringify({ projectId: 1, followed: null }), JSON.stringify({ projectId: null })])("reads %s as nothing stored", (raw) => {
-    session.setItem(KEY, raw);
-    expect(loadKanbanChoice()).toBeNull();
-  });
-  it("tolerates storage that throws", () => {
-    const broken = { getItem: () => { throw new Error("denied"); }, setItem: () => { throw new Error("denied"); } };
-    vi.stubGlobal("window", { localStorage: storage, sessionStorage: broken });
-    expect(loadKanbanChoice()).toBeNull();
-    expect(() => storeKanbanChoice({ projectId: PROJECT_A, followed: PROJECT_A })).not.toThrow();
-  });
-  it("round-trips an open task or plan, and every write merges into what is stored", () => {
-    storeKanbanChoice({ projectId: PROJECT_A, followed: PROJECT_A });
-    storeKanbanChoice({ open: { kind: "task", taskKey: "EXA-1" } });
-    expect(loadKanbanChoice()).toEqual({ projectId: PROJECT_A, followed: PROJECT_A, open: { kind: "task", taskKey: "EXA-1" } });
-    storeKanbanChoice({ projectId: "proj_other", followed: "proj_other" });
-    expect(loadKanbanChoice()).toEqual({ projectId: "proj_other", followed: "proj_other", open: { kind: "task", taskKey: "EXA-1" } });
-    storeKanbanChoice({ open: { kind: "plan", taskKey: "EXA-1" } });
-    expect(loadKanbanChoice()?.open).toEqual({ kind: "plan", taskKey: "EXA-1" });
-    storeKanbanChoice({ open: null });
-    expect(loadKanbanChoice()).toEqual({ projectId: "proj_other", followed: "proj_other" });
-  });
-  it.each([
-    [{ kind: "board", taskKey: "EXA-1" }], [{ kind: "task" }], [{ kind: "task", taskKey: "no key" }], [{ kind: "task", taskKey: 5 }], ["EXA-1"], [null], [[]],
-  ])("ignores a malformed open %j and keeps the rest", (open) => {
-    session.setItem(KEY, JSON.stringify({ projectId: PROJECT_A, followed: null, open }));
-    expect(loadKanbanChoice()).toEqual({ projectId: PROJECT_A, followed: null });
   });
 });

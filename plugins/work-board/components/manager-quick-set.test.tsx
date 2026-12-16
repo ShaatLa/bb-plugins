@@ -6,7 +6,6 @@ import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/tes
 import { createStore, registerTasksApi } from "../api";
 import { registerAttention } from "../attention/rpc";
 import { tasksRpcContract } from "../shared/contract";
-import { navTab } from "../test-fixtures.js";
 
 window.matchMedia ??= (media: string) => ({ matches: false, media, onchange: null, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent: () => false });
 globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} };
@@ -36,7 +35,7 @@ async function setup(options: { manager?: string; linked?: boolean; extraThreads
   const listed = [thread({ id: "thr_example_2", title: "Second coordinator" }), thread({ id: "thr_example", title: "Release coordinator" }), thread({ id: "thr_hidden", title: "Archived coordinator", archivedAt: 1 })];
   const all = [...listed, ...(options.extraThreads ?? [])];
   const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map((method) => [method, (input: unknown) => harness.callRpc(method, input)]));
-  const slot = renderSlot({ component: navTab(app, "kanban").component }, { subPath: project.id }, {
+  const slot = renderSlot(app.navPanels[0]!, { subPath: project.id }, {
     rpc,
     sdk: { threads: { list: async (input) => input?.threadIds ? all.filter((item) => input.threadIds!.includes(item.id)) : input?.projectId === "proj_example" ? listed : [] } },
   });

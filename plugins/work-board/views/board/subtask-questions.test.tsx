@@ -11,7 +11,7 @@ import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { createStore, registerTasksApi } from "../../api";
 import { tasksRpcContract } from "../../shared/contract";
 import { createStructuredStore } from "../../structured/store";
-import { taskTab, navTab } from "../../test-fixtures.js";
+import { taskTab } from "../../test-fixtures.js";
 
 window.ResizeObserver ??= class {
   observe() {}
@@ -101,7 +101,7 @@ async function setup() {
   };
 }
 
-it.each(["side", "kanban"])(
+it.each(["side", "board"])(
   "finds sub-task questions from the parent on the %s board and opens the child",
   async (surface) => {
     const {
@@ -120,7 +120,7 @@ it.each(["side", "kanban"])(
         ? renderSlot(taskTab(app), { threadId: "thr_subtasks", environment: null }, { rpc, sdk })
         : renderSlot(
             {
-              component: navTab(app, "kanban").component,
+              component: app.navPanels[0]!.component,
             },
             { subPath: project.id },
             { rpc, sdk },
@@ -153,7 +153,10 @@ it.each(["side", "kanban"])(
         name: `Open sub-task ${child.key}: ${child.title}`,
       }),
     );
-    // Both side boards open the child in their own tab, with no main-area navigation.
+    if (surface === "board") {
+      expect(slot.navigateCalls).toContainEqual(expect.objectContaining({ method: "toPluginPanel", path: "work-board", options: expect.objectContaining({ subPath: `task/${child.key}` }) }));
+      return;
+    }
     await slot.findByRole("group", { name: question.prompt });
     expect(slot.navigateCalls).toEqual([]);
     fireEvent.click(
@@ -184,7 +187,7 @@ it("adds own and child question counts, prioritizes children needing answers and
     options: ["Yes", "No"],
   });
   const slot = renderSlot(
-    { component: navTab(app, "kanban").component },
+    app.navPanels[0]!,
     { subPath: project.id },
     { rpc },
   );
@@ -306,7 +309,7 @@ it.each(["main", "side"])(
   },
 );
 
-it.each([{ count: 250, surface: "kanban" }, { count: 250, surface: "side" }, { count: 2500, surface: "kanban" }, { count: 2500, surface: "side" }])("shows $count cards before metadata, bounds DOM, scrolls and reopens ($surface)", async ({ count, surface }) => {
+it.each([{ count: 250, surface: "board" }, { count: 250, surface: "side" }, { count: 2500, surface: "board" }, { count: 2500, surface: "side" }])("shows $count cards before metadata, bounds DOM, scrolls and reopens ($surface)", async ({ count, surface }) => {
   const f = await setup();
   const statuses = ["backlog", "todo", "in_progress", "in_review", "done"] as const;
   let lastBacklog = f.unrelated;
@@ -326,8 +329,8 @@ it.each([{ count: 250, surface: "kanban" }, { count: 250, surface: "side" }, { c
   };
   for (const method of ["listTaskCardMeta", "listLabels", "questionCounts", "prSummaries"]) f.rpc[method] = () => pending;
   const options = { rpc: f.rpc, sdk: f.sdk };
-  const mount = () => surface === "kanban"
-    ? renderSlot({ component: navTab(app, "kanban").component }, { subPath: f.project.id }, options)
+  const mount = () => surface === "board"
+    ? renderSlot(app.navPanels[0]!, { subPath: f.project.id }, options)
     : renderSlot(taskTab(app), { threadId: "thr_subtasks", environment: null }, options);
   // A loose wall-clock budget: the suite runs files in parallel workers sharing the CPU; the blocked RPCs prove nothing waits on them.
   const started = performance.now();
@@ -344,7 +347,7 @@ it.each([{ count: 250, surface: "kanban" }, { count: 250, surface: "side" }, { c
   fireEvent.scroll(backlog, { target: { scrollTop: 1_000_000 } });
   await waitFor(() => expect(slot.container.querySelector(`[data-task-key="${lastBacklog.key}"]`)).not.toBeNull());
   expect(slot.container.querySelectorAll("[data-task-key]").length).toBeLessThan(120);
-  if (count === 250 && surface === "kanban") {
+  if (count === 250 && surface === "board") {
     f.store.tasks.updateTask(lastBacklog.id, { title: "Changed while metadata is blocked" });
     await slot.behavior.emitRealtime("tasks:changed", { taskId: lastBacklog.id, projectId: f.project.id });
     await slot.findByText("Changed while metadata is blocked", {}, { timeout: 2000 });
@@ -369,7 +372,7 @@ it.each([{ count: 250, surface: "kanban" }, { count: 250, surface: "side" }, { c
   expect(reopened.container.querySelectorAll("[data-task-key]").length).toBeLessThan(120);
 });
 
-it.each([["kanban", "manual"], ["list", "manual"], ["kanban", "priority"], ["list", "priority"]])("marks typed questions and orders waiting tasks on %s (%s), preserving the legacy filter", async (view, sort) => {
+it.each([["board", "manual"], ["list", "manual"], ["board", "priority"], ["list", "priority"]])("marks typed questions and orders waiting tasks on %s (%s), preserving the legacy filter", async (view, sort) => {
   const f = await setup();
   const owner = f.store.tasks.createTask({ projectId: f.project.id, title: "Owner action", status: "todo", priority: "urgent", });
   await f.structured.handlers.createQuestion({ kind: "check", askedByThread: null, taskId: owner.id, prompt: "Validate?", options: [], mode: "single" });
@@ -382,7 +385,7 @@ it.each([["kanban", "manual"], ["list", "manual"], ["kanban", "priority"], ["lis
   expect((await slot.findByRole("button", { name: "Waiting on me" })).getAttribute("aria-pressed")).toBe("true");
   await waitFor(() => {
     const row = slot.container.querySelector(`[data-task-key="${owner.key}"]`);
-    expect(({ list: row?.querySelector(`button[aria-label^="Open ${owner.key}"]`), kanban: row })[view as "list" | "kanban"]?.matches('[data-state~="warning"]')).toBe(true);
+    expect(({ list: row?.querySelector(`button[aria-label^="Open ${owner.key}"]`), board: row })[view as "list" | "board"]?.matches('[data-state~="warning"]')).toBe(true);
     if (view === "list") expect(row?.getAttribute("data-state")).toBe("closed");
     expect(row?.textContent).not.toContain("Waiting on you");
     const keys = [...slot.container.querySelectorAll("[data-task-key]")].map(el => el.getAttribute("data-task-key"));
@@ -394,7 +397,7 @@ it.each([["kanban", "manual"], ["list", "manual"], ["kanban", "priority"], ["lis
       expect(keys.indexOf(owner.key)).toBeLessThan(keys.indexOf(older.key));
     }
     const newerRow = slot.container.querySelector(`[data-task-key="${newer.key}"]`);
-    expect(({ list: newerRow?.querySelector(`button[aria-label^="Open ${newer.key}"]`), kanban: newerRow })[view as "list" | "kanban"]?.matches('[data-state~="warning"]')).toBe(true);
+    expect(({ list: newerRow?.querySelector(`button[aria-label^="Open ${newer.key}"]`), board: newerRow })[view as "list" | "board"]?.matches('[data-state~="warning"]')).toBe(true);
   });
 });
 

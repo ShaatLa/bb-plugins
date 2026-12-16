@@ -6,7 +6,6 @@ import { createFakePluginHost, type FakePluginHarness } from "@get-bb/plugin-sdk
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { createStore, registerTasksApi } from "../../api";
 import { tasksRpcContract } from "../../shared/contract";
-import { navTab } from "../../test-fixtures.js";
 import { LIST_PREFERENCE_STORAGE_KEY } from "./list-preference.js";
 
 window.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} };
@@ -55,7 +54,7 @@ const options = (w: World) => ({ rpc: w.rpc });
 const listOf = (w: World, subPath: string) => renderSlot(app.navPanels[0]!, { subPath }, options(w));
 const boardOf = (w: World, surface: "main" | "side") => surface === "main"
   ? renderSlot(app.navPanels[0]!, { subPath: `${w.project.id}?view=board` }, options(w))
-  : renderSlot({ component: navTab(app, "kanban").component }, { subPath: w.project.id }, options(w));
+  : renderSlot(app.navPanels[0]!, { subPath: w.project.id }, options(w));
 const settle = (slot: ReturnType<typeof renderSlot>, expected: string[]) => waitFor(() => expect(keys(slot)).toEqual([...expected].sort()), { timeout: 3000 });
 
 function cards(w: World) {

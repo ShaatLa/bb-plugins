@@ -176,7 +176,7 @@ interface TasksTopbarProps {
   route: ResolvedTasksRoute;
   projects: Project[] | undefined;
   pagerScope: { projectId: string | null } | null;
-  /** "board" exactly while the native right panel shows the Kanban tab. */
+  /** The current main-area view. */
   view: TaskViewMode;
   onViewChange: (view: TaskViewMode) => void;
   onNavigate: (route: TasksRoute) => void;

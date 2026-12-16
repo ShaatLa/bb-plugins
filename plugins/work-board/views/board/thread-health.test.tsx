@@ -5,7 +5,7 @@ import { createFakePluginHost, makeThreadResponse, type FakePluginHarness } from
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { createStore, registerTasksApi } from "../../api";
 import { tasksRpcContract } from "../../shared/contract";
-import { taskTab, navTab } from "../../test-fixtures.js";
+import { taskTab } from "../../test-fixtures.js";
 
 window.ResizeObserver ??= class {
   observe() {}
@@ -53,15 +53,13 @@ function setup() {
   return { project, failedTask, idleTask, reviewTask, rpc, sdk };
 }
 
-it.each(["main", "side", "kanban"])("marks failed and stale-idle threads on the %s board", async (surface) => {
+it.each(["main", "side"])("marks failed and stale-idle threads on the %s board", async (surface) => {
   const { project, failedTask, idleTask, reviewTask, rpc, sdk } = setup();
   const options = { rpc, sdk };
   const slot =
     surface === "side"
       ? renderSlot(taskTab(app), { threadId: "thr_health", environment: null }, options)
-      : surface === "kanban"
-        ? renderSlot({ component: navTab(app, "kanban").component }, { subPath: project.id }, options)
-        : renderSlot(app.navPanels[0]!, { subPath: `${project.id}?view=board` }, options);
+      : renderSlot(app.navPanels[0]!, { subPath: `${project.id}?view=board` }, options);
   const card = (key: string) => slot.container.querySelector(`[data-task-key="${key}"]`)!;
   const failed = await slot.findByRole("img", { name: /^Thread Broken worker failed/ });
   expect(card(failedTask.key).contains(failed)).toBe(true);

@@ -2,7 +2,6 @@
 import { act, cleanup, fireEvent, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { toast } from "sonner";
-import { CompactViewportOverrideProvider } from "@/components/ui/hooks/use-compact-viewport";
 import type { ExperimentalPanelTabs } from "@get-bb/plugin-sdk/app";
 import { z } from "zod";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
@@ -13,11 +12,9 @@ const app = await loadPluginApp(() => import("../app"));
 const { parseTasksRoute, tasksRouteToSubPath } = await import("./routes.js");
 const { pagerPosition } = await import("./topbar.js");
 const {
-  loadKanbanChoice,
   loadLastProjectId,
   loadLastRoute,
   loadViewMode,
-  storeKanbanChoice,
   storeLastProjectId,
   storeLastRoute,
 } = await import("./view-preference.js");
@@ -55,7 +52,7 @@ function nativePanel(selectedKey: string | null, open = true, withNavigation = t
   const state = {
     open,
     selectedKey,
-    tabs: [...(withNavigation ? [ownTab("navigation")] : []), ownTab("kanban"), browserTab],
+    tabs: [...(withNavigation ? [ownTab("navigation")] : []), browserTab],
   };
   return state as ExperimentalPanelTabs & { open: boolean; selectedKey: string | null };
 }
@@ -140,6 +137,33 @@ describe("tasks route grammar", () => {
       projectId: PROJECT_ID,
       view: null,
     });
+  });
+});
+
+describe("main area with panel tabs", () => {
+  const openMain = (subPath: string, panel: ExperimentalPanelTabs) =>
+    renderSlot(tasksRegistration, { subPath }, { rpc: seededRpc(), ...panelOptions(panel) });
+
+  it("renders with a remembered selected removed tab", async () => {
+    const existing = nativePanel("tab-kanban");
+    const panel = { ...existing, tabs: [...existing.tabs, ownTab("kanban")] };
+    const slot = openMain(`${PROJECT_ID}?view=list`, panel);
+    expect(await pressed(slot, "List")).toBe("true");
+    expect(await pressed(slot, "Board")).toBe("false");
+    expect(slot.inspection.experimental_panelCalls).toEqual([]);
+  });
+
+  it("opens a task's project as a board without replacing history", async () => {
+    const slot = openMain("task/TSK-4", nativePanel("tab-navigation"));
+    fireEvent.click(await slot.findByRole("button", { name: "Board" }));
+    expect(slot.navigateCalls).toContainEqual({ method: "toPluginPanel", path: "work-board", options: { subPath: `${PROJECT_ID}?view=board` } });
+    expect(slot.inspection.experimental_panelCalls).toEqual([]);
+  });
+
+  it.each(["scheduled", "scheduled?tab=history"])("opens All for the retired %s link", path => {
+    expect(parseTasksRoute(path)).toEqual({ kind: "all" });
+    const slot = openMain(path, nativePanel("tab-navigation"));
+    expect(slot.queryByRole("button", { name: "Scheduled" })).toBeNull();
   });
 });
 
@@ -327,7 +351,6 @@ describe("startup screen", () => {
 });
 
 describe("resource lock chips", () => {
-  const kanbanTab = navTab(app, "kanban");
   const lock = {
     name: "dev",
     holderThreadId: "thr_holder",
@@ -347,8 +370,6 @@ describe("resource lock chips", () => {
     expect(chip.querySelector('[data-state="warning"]')).toBeNull();
     main.lifecycle.unmount();
 
-    const panel = renderSlot({ component: kanbanTab.component }, { subPath: PROJECT_ID }, { rpc });
-    await panel.findByRole("button", { name: /dev · Dev QA run/ });
   });
 
   it("renders nothing without locks and flags a stale lock", async () => {
@@ -386,291 +407,6 @@ describe("resource lock chips", () => {
       force: true,
       reason: "holder is gone",
     }));
-  });
-});
-
-describe("kanban side panel", () => {
-  const kanbanTab = navTab(app, "kanban");
-
-  const openMain = (subPath: string, panel: ExperimentalPanelTabs, overrides: Record<string, unknown> = {}, rpc = seededRpc()) =>
-    renderSlot(tasksRegistration, { subPath }, { rpc, ...panelOptions(panel, overrides) });
-  const rerenderMain = (slot: ReturnType<typeof openMain>, subPath: string) =>
-    slot.lifecycle.rerender(<tasksRegistration.component subPath={subPath} />);
-  const panelCalls = (slot: ReturnType<typeof openMain>) => slot.inspection.experimental_panelCalls;
-
-  it("Board and List switch the main area between board and list without touching the side panel", async () => {
-    const slot = openMain(`${PROJECT_ID}?view=list`, nativePanel("tab-navigation"));
-    expect(await pressed(slot, "List")).toBe("true");
-    fireEvent.click(await slot.findByRole("button", { name: "Board" }));
-    expect(slot.navigateCalls).toContainEqual({ method: "toPluginPanel", path: "work-board", options: { subPath: `${PROJECT_ID}?view=board`, replace: true } });
-    expect(loadViewMode(PROJECT_ID)).toBe("board");
-    rerenderMain(slot, `${PROJECT_ID}?view=board`);
-    expect(await pressed(slot, "Board")).toBe("true");
-    await slot.findByRole("button", { name: "New Todo task" });
-    fireEvent.click(slot.getByRole("button", { name: "List" }));
-    expect(slot.navigateCalls).toContainEqual({ method: "toPluginPanel", path: "work-board", options: { subPath: `${PROJECT_ID}?view=list`, replace: true } });
-    expect(panelCalls(slot)).toEqual([]);
-  });
-
-  it("keeps the toggle on the main area while the side panel shows the kanban tab", async () => {
-    const slot = openMain(`${PROJECT_ID}?view=list`, nativePanel("tab-kanban"));
-    expect(await pressed(slot, "List")).toBe("true");
-    expect(await pressed(slot, "Board")).toBe("false");
-    expect(panelCalls(slot)).toEqual([]);
-  });
-
-  it("a task route opens its project in the chosen view", async () => {
-    const slot = openMain("task/TSK-4", nativePanel("tab-navigation"));
-    fireEvent.click(await slot.findByRole("button", { name: "Board" }));
-    expect(slot.navigateCalls).toContainEqual({ method: "toPluginPanel", path: "work-board", options: { subPath: `${PROJECT_ID}?view=board` } });
-    expect(panelCalls(slot)).toEqual([]);
-  });
-
-  it.each(["scheduled", "scheduled?tab=history"])("opens All for the retired %s link", path => {
-    expect(parseTasksRoute(path)).toEqual({ kind: "all" });
-    const slot = openMain(path, nativePanel("tab-navigation"));
-    expect(slot.queryByRole("button", { name: "Scheduled" })).toBeNull();
-  });
-
-  it("keeps the right-board creation dialog in its pane", async () => {
-    const slot = renderSlot({ component: kanbanTab.component }, { subPath: PROJECT_ID }, { rpc: seededRpc() });
-    fireEvent.click(await slot.findByRole("button", { name: "New Todo task" }));
-    const dialog = await slot.findByRole("dialog");
-    expect(dialog.closest("[data-dialog-scope]")).toBeTruthy();
-  });
-
-  it("omits the Scheduled action on the right board", async () => {
-    const slot = renderSlot({ component: kanbanTab.component }, { subPath: PROJECT_ID }, { rpc: seededRpc(), ...panelOptions(nativePanel("tab-kanban")) });
-    const region = await slot.findByRole("region", { name: "Project kanban" });
-    expect(await within(region).findByText("In Review")).toBeTruthy();
-    expect(within(region).queryByRole("button", { name: "Scheduled" })).toBeNull();
-  });
-
-  it("renders a live board and follows the project while the main page shows a task", async () => {
-    const task = makeTask({ title: "Visible on both views" });
-    const slot = renderSlot({ component: kanbanTab.component }, { subPath: "task/TSK-1" }, {
-      rpc: seededRpc({
-        listTasks: () => ({ tasks: [task] }),
-        getTask: () => ({ task }),
-        listLabels: () => ({ labels: [] }),
-        listAttachments: () => ({ attachments: [] }),
-        listTaskThreads: () => ({ taskThreads: [] }),
-      }),
-    });
-    const region = await slot.findByRole("region", { name: "Project kanban" });
-    expect(within(region).getByText(project.name)).toBeTruthy();
-    await slot.findByText("Visible on both views");
-    task.title = "Updated on the board";
-    await slot.behavior.emitRealtime("tasks:changed", { taskId: task.id, projectId: PROJECT_ID });
-    await slot.findByText("Updated on the board");
-  });
-
-  it("opens the recap request from Kanban in the central plan route", async () => {
-    const task = makeTask({ title: "Awaiting overview" });
-    const slot = renderSlot({ component: kanbanTab.component }, { subPath: PROJECT_ID }, { rpc: seededRpc({
-      listTasks: () => ({ tasks: [task] }),
-      questionCounts: () => ({ counts: [{ taskId: task.id, unanswered: 0, decisions: 0, checks: 0, waitingOnOwner: true, recapWaiting: true, newestUnansweredAt: null }] }),
-    }) });
-    fireEvent.click(await slot.findByTestId("recap-request"));
-    expect(slot.navigateCalls).toContainEqual({ method: "toPluginPanel", path: "work-board", options: { subPath: "task/TSK-1/plan" } });
-  });
-
-  describe("project picker", () => {
-    const other = { ...project, id: OTHER_PROJECT_ID, name: "Other Board", prefix: "OTH", color: "red" };
-    const twoProjects = () => seededRpc({ listProjects: () => ({ projects: [project, other] }) });
-    const openPanel = (subPath: string, rpc = twoProjects()) => renderSlot({ component: kanbanTab.component }, { subPath }, { rpc });
-    const rerenderPanel = (slot: ReturnType<typeof openPanel>, subPath: string) => slot.lifecycle.rerender(<kanbanTab.component subPath={subPath} />);
-    const picker = (slot: ReturnType<typeof openPanel>) => slot.findByRole("button", { name: "Board project" });
-    const shown = async (slot: ReturnType<typeof openPanel>, name: string) => { await waitFor(() => expect(within(within(slot.container).getByRole("region", { name: "Project kanban" })).getByRole("button", { name: "Board project" }).textContent).toContain(name)); };
-    const choose = async (slot: ReturnType<typeof openPanel>, name: string) => {
-      fireEvent.keyDown(await picker(slot), { key: "ArrowDown" });
-      fireEvent.click(await slot.findByRole("menuitem", { name }));
-    };
-
-    it("shows the last project on All tasks and switches only the panel when another is chosen", async () => {
-      storeLastProjectId(PROJECT_ID);
-      const slot = openPanel("all");
-      await shown(slot, "Tasks Plugin");
-      fireEvent.keyDown(await picker(slot), { key: "ArrowDown" });
-      expect((await slot.findByRole("menuitem", { name: "Tasks Plugin" })).getAttribute("aria-disabled")).toBe("true");
-      expect(slot.queryByRole("menuitem", { name: "All tasks" })).toBeNull();
-      fireEvent.click(slot.getByRole("menuitem", { name: "Other Board" }));
-      await shown(slot, "Other Board");
-      expect(slot.navigateCalls).toEqual([]);
-      expect(loadLastProjectId()).toBe(PROJECT_ID);
-    });
-
-    it("follows the main area to another project or task", async () => {
-      const slot = openPanel(PROJECT_ID);
-      await shown(slot, "Tasks Plugin");
-      rerenderPanel(slot, OTHER_PROJECT_ID);
-      await shown(slot, "Other Board");
-      rerenderPanel(slot, "task/TSK-1");
-      await shown(slot, "Tasks Plugin");
-    });
-
-    it("keeps a pick on cross-project views and restores the followed project when the main area returns", async () => {
-      const slot = openPanel(PROJECT_ID);
-      await shown(slot, "Tasks Plugin");
-      await choose(slot, "Other Board");
-      await shown(slot, "Other Board");
-      rerenderPanel(slot, PROJECT_ID);
-      await shown(slot, "Other Board");
-      rerenderPanel(slot, "all");
-      await shown(slot, "Other Board");
-      rerenderPanel(slot, PROJECT_ID);
-      await shown(slot, "Tasks Plugin");
-    });
-
-    it("follows a route change made while the panel was unmounted", async () => {
-      const first = openPanel(PROJECT_ID);
-      await shown(first, "Tasks Plugin");
-      first.lifecycle.unmount();
-      const second = openPanel(OTHER_PROJECT_ID);
-      await shown(second, "Other Board");
-    });
-  });
-
-  describe("tasks open in the panel", () => {
-    const other = { ...project, id: OTHER_PROJECT_ID, name: "Other Board", prefix: "OTH", color: "red" };
-    const first = makeTask({ id: "01HZZZZZZZZZZZZZZZZZZZZZT1", title: "First card" });
-    const parent = makeTask({ id: "01HZZZZZZZZZZZZZZZZZZZZZT2", key: "TSK-2", number: 2, title: "Parent card", position: 1 });
-    const child = makeTask({ id: "01HZZZZZZZZZZZZZZZZZZZZZT3", key: "TSK-3", number: 3, title: "Child card", parentTaskId: parent.id, position: 2 });
-    const foreign = makeTask({ id: "01HZZZZZZZZZZZZZZZZZZZZZO1", projectId: OTHER_PROJECT_ID, key: "OTH-1", number: 1, title: "Foreign card" });
-    const everyTask = [first, parent, child, foreign];
-    const rpc = () => seededRpc({
-      listProjects: () => ({ projects: [project, other] }),
-      listTasks: (input: { projectId?: string; parentTaskId?: string } | null) => ({ tasks: everyTask.filter((task) => (input?.projectId ? task.projectId === input.projectId : true) && (input?.parentTaskId ? task.parentTaskId === input.parentTaskId : true)) }),
-      getTaskByKey: (input: { taskKey: string }) => ({ task: everyTask.find((task) => task.key === input.taskKey) ?? null }),
-      getActiveCardLimit: () => ({
-        count: 1, limit: 5, pending: 0, overLimit: false, verified: true, revision: 1, enablement: { allowed: true },
-        holders: [{ taskId: first.id, key: first.key, title: first.title, reasons: ["lead"] }],
-      }),
-      listTaskDependencies: () => ({ blockedBy: [], blocks: [] }),
-      listLabels: () => ({ labels: [] }),
-      listAttachments: () => ({ attachments: [] }),
-      listTaskThreads: () => ({ taskThreads: [] }),
-      listTaskPullRequests: () => ({ pullRequests: [], unavailableThreadIds: [] }),
-      listQuestions: () => ({ questions: [] }),
-      listComments: () => ({ comments: [] }),
-      listBbProjects: () => ({ bbProjects: [] }),
-      listTaskCardMeta: () => ({ metadata: [] }),
-    });
-    const openPanel = (subPath: string) => renderSlot({ component: kanbanTab.component }, { subPath }, { rpc: rpc() });
-    const rerender = (slot: ReturnType<typeof openPanel>, subPath: string) => slot.lifecycle.rerender(<kanbanTab.component subPath={subPath} />);
-    const region = (slot: ReturnType<typeof openPanel>) => slot.findByRole("region", { name: "Project kanban" });
-    const shown = async (slot: ReturnType<typeof openPanel>, name: string) => { await waitFor(() => expect(within(within(slot.container).getByRole("region", { name: "Project kanban" })).getByRole("button", { name: "Board project" }).textContent).toContain(name)); };
-    const openFirst = async (slot: ReturnType<typeof openPanel>) => {
-      fireEvent.click(await within(await region(slot)).findByText("First card"));
-      return slot.findByRole("textbox", { name: "Task title" });
-    };
-    const stored = () => loadKanbanChoice();
-
-    it.each([false, true])("opens a holder from Active cards inside the Kanban panel (compact: %s)", async (compact) => {
-      const component = ({ subPath }: { subPath: string }) => (
-        <CompactViewportOverrideProvider isCompactViewport={compact}>
-          <kanbanTab.component subPath={subPath} />
-        </CompactViewportOverrideProvider>
-      );
-      const slot = renderSlot({ component }, { subPath: PROJECT_ID }, { rpc: rpc() });
-      const trigger = await within(await region(slot)).findByRole("button", { name: "Active cards: 1 of 5 active" });
-      expect(trigger.textContent).toBe("1 of 5");
-      fireEvent.click(trigger);
-      const popover = await slot.findByRole("dialog");
-      fireEvent.click(await within(popover).findByRole("button", { name: /TSK-1 First card/ }));
-      expect(await within(await region(slot)).findByRole("textbox", { name: "Task title" })).toBeTruthy();
-      expect(stored()).toMatchObject({ open: { kind: "task", taskKey: "TSK-1" } });
-      expect(slot.navigateCalls).toEqual([]);
-    });
-
-    it("opens a clicked card in the tab, with no main-area navigation, and Back returns to the board of the same project", async () => {
-      const slot = openPanel(PROJECT_ID);
-      await openFirst(slot);
-      expect(slot.navigateCalls).toEqual([]);
-      expect(within(await region(slot)).queryByRole("button", { name: "Board project" })).toBeNull();
-      expect(stored()).toMatchObject({ open: { kind: "task", taskKey: "TSK-1" } });
-      fireEvent.click(await slot.findByRole("button", { name: "Back to board" }));
-      await shown(slot, "Tasks Plugin");
-      expect(await slot.findByText("First card")).toBeTruthy();
-      expect(stored()?.open).toBeUndefined();
-      expect(slot.navigateCalls).toEqual([]);
-    });
-
-    it("opens the task in the main area from the arrow beside the task", async () => {
-      const slot = openPanel(PROJECT_ID);
-      await openFirst(slot);
-      fireEvent.click(await slot.findByRole("button", { name: "Open TSK-1 in Tasks" }));
-      expect(slot.navigateCalls).toContainEqual({ method: "toPluginPanel", path: "work-board", options: { subPath: "task/TSK-1" } });
-    });
-
-    it("keeps an open task when the main area changes project, and Back shows the followed project's board", async () => {
-      const slot = openPanel(PROJECT_ID);
-      await openFirst(slot);
-      rerender(slot, OTHER_PROJECT_ID);
-      await waitFor(() => expect(stored()).toMatchObject({ projectId: OTHER_PROJECT_ID, followed: OTHER_PROJECT_ID, open: { kind: "task", taskKey: "TSK-1" } }));
-      expect(slot.getByRole("textbox", { name: "Task title" })).toBeTruthy();
-      fireEvent.click(await slot.findByRole("button", { name: "Back to board" }));
-      await shown(slot, "Other Board");
-      expect(await slot.findByText("Foreign card")).toBeTruthy();
-    });
-
-    it("restores an open task after a remount, also when the main area changed project meanwhile", async () => {
-      const slot = openPanel(PROJECT_ID);
-      await openFirst(slot);
-      slot.lifecycle.unmount();
-      const again = openPanel(PROJECT_ID);
-      expect(await again.findByRole("textbox", { name: "Task title" })).toBeTruthy();
-      again.lifecycle.unmount();
-      // The route changed while the tab was away: the task stays open, and Back shows the followed project.
-      const moved = openPanel(OTHER_PROJECT_ID);
-      expect(await moved.findByRole("textbox", { name: "Task title" })).toBeTruthy();
-      fireEvent.click(await moved.findByRole("button", { name: "Back to board" }));
-      await shown(moved, "Other Board");
-    });
-
-    it("opens a sub-task clicked on a board card in the tab", async () => {
-      const slot = openPanel(PROJECT_ID);
-      fireEvent.click(await within(await region(slot)).findByRole("button", { name: /Sub-tasks/ }));
-      fireEvent.click(await slot.findByRole("button", { name: "Open sub-task TSK-3: Child card" }));
-      await waitFor(() => expect(stored()).toMatchObject({ open: { kind: "task", taskKey: "TSK-3" } }));
-      expect(slot.navigateCalls).toEqual([]);
-      expect(await slot.findByRole("button", { name: "Back to board" })).toBeTruthy();
-    });
-
-    it("keeps a stored open task when mounted on the project the panel already follows", async () => {
-      storeKanbanChoice({ projectId: PROJECT_ID, followed: PROJECT_ID, open: { kind: "task", taskKey: "TSK-1" } });
-      const slot = openPanel(PROJECT_ID);
-      await slot.findByRole("textbox", { name: "Task title" });
-      expect(stored()).toMatchObject({ open: { kind: "task", taskKey: "TSK-1" } });
-    });
-
-    it("returns from a saved plan to its task and then to the board after remount", async () => {
-      storeKanbanChoice({ projectId: PROJECT_ID, followed: PROJECT_ID, open: { kind: "plan", taskKey: "TSK-1" } });
-      const slot = openPanel(PROJECT_ID);
-      await within(slot.container).findByRole("button", { name: "Back to TSK-1" });
-      slot.unmount();
-      const again = openPanel(PROJECT_ID);
-      fireEvent.click(await within(again.container).findByRole("button", { name: "Back to TSK-1" }));
-      await within(again.container).findByRole("button", { name: "Back to board" });
-      expect(stored()).toMatchObject({ open: { kind: "task", taskKey: "TSK-1" } });
-      fireEvent.click(within(again.container).getByRole("button", { name: "Back to board" }));
-      await shown(again, "Tasks Plugin");
-      expect(stored()?.open).toBeUndefined();
-      again.unmount();
-      const board = openPanel(PROJECT_ID);
-      await shown(board, "Tasks Plugin");
-    });
-
-    it("ignores a malformed open value and shows the board", async () => {
-      window.sessionStorage.setItem("bb-work-board:kanban-project", JSON.stringify({ projectId: PROJECT_ID, followed: PROJECT_ID, open: { kind: "task", taskKey: "not a key" } }));
-      const slot = openPanel(PROJECT_ID);
-      await shown(slot, "Tasks Plugin");
-    });
-  });
-
-  it("shows a useful empty state without projects", async () => {
-    const slot = renderSlot({ component: kanbanTab.component }, { subPath: "all" }, { rpc: emptyRpc });
-    await slot.findByText(/create a project/i);
   });
 });
 
@@ -1422,7 +1158,7 @@ describe("tasks app shell", () => {
     const boardSlot = renderSlot(
       app.navPanels[0]!,
       { subPath: `${PROJECT_ID}?view=board` },
-      { rpc: seededRpc(), ...panelOptions(nativePanel("tab-kanban")) },
+      { rpc: seededRpc(), ...panelOptions(nativePanel("tab-navigation")) },
     );
     await boardSlot.findByRole("button", { name: "New Todo task" });
     expect(boardSlot.getByText("Tasks Plugin")).toBeDefined();
@@ -1682,10 +1418,10 @@ describe("resuming the panel", () => {
     expect(slot.navigateCalls).not.toContainEqual(expect.objectContaining({ options: expect.objectContaining({ subPath: expect.stringContaining("GONE") }) }));
   });
 });
-it.each([false, true])("places the queue after the manager in both board headers (has entries: %s)", async (hasEntries) => {
+it.each([false, true])("places the queue after the manager in the board header (has entries: %s)", async (hasEntries) => {
   const queues = hasEntries ? [{ projectId: PROJECT_ID, threadId: "thr_example", entries: [{ taskId: "task_example", key: "EXA-1", title: "Example", status: "todo", position: 1 }] }] : [];
   const rpc = seededRpc({ getAttentionSettings: () => ({ manager: null, linkedBbProjectId: null }), queueList: () => ({ queues }) });
-  for (const registration of [tasksRegistration, { component: navTab(app, "kanban").component }]) {
+  for (const registration of [tasksRegistration]) {
     const slot = renderSlot(registration, { subPath: PROJECT_ID }, { rpc, sdk: { threads: { list: async () => [] } } });
     const queue = await slot.findByRole("button", { name: hasEntries ? "Queue: current EXA-1 Example" : "Queue: empty" });
     const header = queue.closest("header")!;

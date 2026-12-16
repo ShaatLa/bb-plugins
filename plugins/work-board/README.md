@@ -255,7 +255,7 @@ Source: [ShaatLa/bb-plugins](https://github.com/ShaatLa/bb-plugins/tree/main/plu
 
 Project tracker for collaborative work between humans and AI agents inside BB. Based on the built-in BB Tasks from BB 0.46.1, it retains its projects, comments, attachments, presets, and thread links.
 
-- Lists and Kanban boards in the main and right panels, epics and subtasks, search, filters, and custom statuses for each project.
+- Lists and Kanban boards in the main area, epics and subtasks, search, filters, and custom statuses for each project.
 - Delegate tasks to existing threads; collect owner decisions and validation through typed questions.
 - Questions with single or multiple selection, suggested options, and answer saving directly within the task.
 - GitHub PR linking, CI and push-workflow monitoring after merge, structured review and QA evidence, and description templates.
@@ -273,7 +273,7 @@ In **Settings → Work Board → General → Start and links → Start screen** 
 
 Click the project name (or **All tasks**) in the header to switch to another project or to All tasks.
 
-The **Board / List** toggle in the project (or task) header switches the main area between the full-width board and the task list, and is remembered per project (0.54.0). A project opens as a board until you pick the list (0.55.0). The right-side **Kanban** tab is independent: open it from the panel's tab strip to keep a board beside the list or a task. The board has its own project picker, follows the main area when it opens another project or task, and keeps its project on cross-project views (All tasks, Active, Archive, Manage). Board cards open in the tab: the task replaces the board, **Back to board** returns to it, and the arrow beside the task key opens it in the main area; the Plan card opens the plan in the main area; an open task stays open when the main area changes project and survives switching tabs of the right panel. It preserves card dragging, and updates in sync with the task list.
+The **Board / List** toggle in the project (or task) header switches the main area between the full-width board and the task list, and is remembered per project (0.54.0). A project opens as a board until you pick the list (0.55.0).
 
 
 Both the main screen and right panel board share the **Type**, **Status**, **Priority**, and **Label** filters, plus a **Clear** button. Filter selections are saved per project alongside the task list filters. Manual card ordering and dragging actions are preserved.
@@ -488,7 +488,7 @@ bb work-board lock acquire dev --project EXA --reason "..." --takeover   # STALE
 
 A repeated `acquire` by the same holder updates the reason and TTL. Only the holder can release a lock; `--force` allows anyone, and the reason is logged to the history. A lock is considered STALE if the TTL has expired or the holder's thread has terminated with an error, been archived, or deleted (a thread read error is "unknown", not STALE); STALE locks can be claimed via `--takeover` without `--force`. Acquisition and release are atomic (one SQLite transaction). The current state and the last 50 events per lock are stored (acquired/released/taken_over/expired).
 
-In the project header (main view, side board, and kanban panel), each occupied lock displays a chip "dev · holder · reason · duration" (amber if STALE). Clicking it opens a card with details, a link to the holder's thread, and a Release (force) button with a reason field. No empty chips are shown, and there is no dedicated settings page. RPCs: `listLocks`, `lockHistory`, `acquireLock`, `releaseLock`.
+In the project header (main view and side board), each occupied lock displays a chip "dev · holder · reason · duration" (amber if STALE). Clicking it opens a card with details, a link to the holder's thread, and a Release (force) button with a reason field. No empty chips are shown, and there is no dedicated settings page. RPCs: `listLocks`, `lockHistory`, `acquireLock`, `releaseLock`.
 
 Locks are runtime state: **excluded from export and import** (the export format remains unchanged).
 
@@ -811,7 +811,7 @@ The flag can be repeated. Exclusions are subtracted from `--status`, or from all
 The copy button next to the card key copies both the key and the current title as `ABC-12 · Task Title`. It works on the main screen and the side panel; a checkmark indicates a successful copy, while an error shows a message.
 
 
-Sub-task questions are visible on both boards and in the Kanban tab via the parent card. The top counter sums questions from the parent and its sub-tasks; the tooltip shows the breakdown. Click the counter to expand sub-tasks, or use **Sub-tasks · completed/total**. The expanded list shows the key, title, status, and question count; tasks with questions appear first. Clicking an item opens the sub-task in the current panel. The **Waiting on me** filter keeps the parent visible when questions exist within sub-tasks, and automatically expands only sub-tasks waiting for a response, excluding completed and canceled ones. The counter and filter update after a response is submitted. Sub-tasks do not become independent cards/columns and are not involved in board drag-and-drop. In the list, **Waiting on me** shows a waiting sub-task as its own row, since the list has no parent cards to expand (0.55.1).
+Sub-task questions are visible on both boards via the parent card. The top counter sums questions from the parent and its sub-tasks; the tooltip shows the breakdown. Click the counter to expand sub-tasks, or use **Sub-tasks · completed/total**. The expanded list shows the key, title, status, and question count; tasks with questions appear first. Clicking an item opens the sub-task in the current panel. The **Waiting on me** filter keeps the parent visible when questions exist within sub-tasks, and automatically expands only sub-tasks waiting for a response, excluding completed and canceled ones. The counter and filter update after a response is submitted. Sub-tasks do not become independent cards/columns and are not involved in board drag-and-drop. In the list, **Waiting on me** shows a waiting sub-task as its own row, since the list has no parent cards to expand (0.55.1).
 
 
 ### Archived worker threads (0.7.2)
@@ -938,7 +938,7 @@ Create a project sequence with `bb work-board seq create registry_version --proj
 
 ## Right Panel Tab and Task Links (0.14.0)
 
-A task link or `::task` card in thread chat opens a task-only tab titled with its key in that thread's right panel. A plan link opens a separate `Plan · KEY` tab. Repeating an open selects the existing tab. The Work Board page retains its Navigation, Kanban and Plan tabs.
+A task link or `::task` card in thread chat opens a task-only tab titled with its key in that thread's right panel. A plan link opens a separate `Plan · KEY` tab. Repeating an open selects the existing tab. The Work Board page retains its Navigation and Plan tabs.
 
 In bb chat responses, task links use standard Markdown syntax `[EXA-12](/plugins/work-board/work-board/task/EXA-12)`. Modified clicks and links outside a thread retain normal navigation. The `bb work-board show` and `create` commands output the link, and mentioning a task via `@` passes it to the agent. The plugin adds guidance about task and plan links to agent instructions for connected bb projects.
 

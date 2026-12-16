@@ -79,7 +79,7 @@ export function prStatusPlugin(lookup: (args: { environmentId: string }) => unkn
   } as never;
 }
 
-/** A fixed tab of the Work Board page side panel ("navigation" or "kanban"). */
+/** A fixed tab of the Work Board page side panel. */
 export function navTab(app: { tabs: readonly { id: string; context: { kind: string } }[] }, id: string) {
   const tab = app.tabs.find((candidate) => candidate.id === id && candidate.context.kind === "nav-panel");
   if (!tab) throw new Error(`Work Board page tab ${id} is not registered`);

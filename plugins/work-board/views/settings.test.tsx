@@ -9,7 +9,6 @@ import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { createStore, registerTasksApi } from "../api";
 import { registerAttention } from "../attention/rpc";
 import { registerChecks } from "../checks/rpc";
-import { navTab } from "../test-fixtures";
 import { tasksRpcContract } from "../shared/contract";
 
 window.matchMedia ??= (media: string) => ({
@@ -341,9 +340,9 @@ it("saves a project workflow in compact settings and uses it in the list, board 
     expect(list.container.querySelector('[data-status-icon="in_testing"][data-status-glyph="testing"]')).toBeTruthy();
     expect((list.container.querySelector('[data-status-icon="in_testing"]') as SVGElement).style.color).toBe("indianred");
     list.lifecycle.unmount();
-    // The board lives only in the native right-panel Kanban tab.
+    // The board is available in the main area.
     const board = renderSlot(
-      { component: navTab(app, "kanban").component },
+      app.navPanels[0]!,
       { subPath: project.id },
       { rpc },
     );
@@ -365,10 +364,9 @@ it("saves a project workflow in compact settings and uses it in the list, board 
       "New In Review task",
       "New Done task",
     ]);
-    // A card in the right Kanban tab opens in the tab, not in the main area.
+    // A board card opens its task in the main area.
     fireEvent.click(board.getByText(task.title));
-    await board.findByRole("button", { name: "Back to board" });
-    expect(board.navigateCalls).toEqual([]);
+    expect(board.navigateCalls).toContainEqual(expect.objectContaining({ method: "toPluginPanel", path: "work-board", options: expect.objectContaining({ subPath: `task/${task.key}` }) }));
     board.lifecycle.unmount();
     const detail = renderSlot(
       app.navPanels[0]!,
