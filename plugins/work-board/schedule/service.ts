@@ -393,24 +393,23 @@ async function reconcile(bb: BbPluginApi, db: Database, start: ScheduledStart): 
 async function attachLaunched(bb: BbPluginApi, store: TasksApiStore, db: Database): Promise<void> {
   for (const row of db.prepare<[], Parameters<typeof toStart>[0]>("SELECT * FROM scheduled_starts WHERE state='launched' AND attached=0 AND thread_id IS NOT NULL").all()) {
     const start = toStart(row);
+    const claim = () => db.prepare<[string, string, string]>("UPDATE scheduled_starts SET attached=1 WHERE id=? AND task_id=? AND thread_id=? AND state='launched' AND attached=0").run(start.id, start.taskId, start.threadId!).changes === 1;
+    const comment = () => cardComment(db, start.taskId, `A session ${start.threadId} was launched for this card, but the card changed in the queue meanwhile, so it was not attached or moved; check that session.`, new Date().toISOString());
     // A session launched for a stay the card has left is not attached, moved or allowed to end the card's new stay: a comment says where it is, and the start is settled.
     if (queueStayMoved(db, start)) {
-      db.transaction(() => {
-        markAttached(db, start.id);
-        cardComment(db, start.taskId, `A session ${start.threadId} was launched for this card, but the card changed in the queue meanwhile, so it was not attached or moved; check that session.`, new Date().toISOString());
-      })();
-      publishCommentsChanged(bb, start.taskId);
+      const won = db.transaction(() => { if (!claim()) return false; comment(); return true; })();
+      if (won) publishCommentsChanged(bb, start.taskId);
       continue;
     }
     const stay = currentStay(db, start.taskId);
     try {
       // The host read behind the attach takes time: the stay is compared again in the transaction that creates the link, and a start whose stay is gone is settled there.
+      let won = false;
       const attached = await attachThread(bb, store, { taskId: start.taskId, threadId: start.threadId! }, undefined, {
-        mayAttach: () => !queueStayMoved(db, start),
-        onStale: () => { markAttached(db, start.id); cardComment(db, start.taskId, `A session ${start.threadId} was launched for this card, but the card changed in the queue meanwhile, so it was not attached or moved; check that session.`, new Date().toISOString()); },
+        mayAttach: () => { won = claim(); return won && !queueStayMoved(db, start); },
+        onStale: () => { if (won) comment(); },
       });
-      if (!attached.attached) { publishTasksChanged(bb, start.taskId, start.projectId); continue; }
-      markAttached(db, start.id);
+      if (!attached.attached) { if (won) publishTasksChanged(bb, start.taskId, start.projectId); continue; }
       if (stay?.threadId === START_QUEUE)
         removeStartedStartQueueCard(db, start.taskId, stay.stay, await inspectStartEligibility(bb, start.taskId));
       publishThreadsChanged(bb, start.taskId);

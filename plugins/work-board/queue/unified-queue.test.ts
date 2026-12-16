@@ -620,6 +620,28 @@ describe("a launched session whose attachment read is held while the card change
   const linkCount = (f: F, taskId: string) => f.db.prepare<[string], { n: number }>("SELECT COUNT(*) AS n FROM task_threads WHERE task_id=?").get(taskId)!.n;
   const startedHere = (f: F, taskId: string) => f.db.prepare<[string], { n: number }>("SELECT COUNT(*) AS n FROM scheduled_starts WHERE task_id=? AND state IN ('launched','unknown')").get(taskId)!.n === 1;
 
+  it.each([true, false])("does not settle twice when a sweep wins (remove replacement: %s)", async (removeReplacement) => {
+    const f = fixture();
+    const s = f.card("S", "todo");
+    await addLeadless(f, s);
+    f.world.start = async (input) => input.dryRun ? { dryRun: true } : { dryRun: false, threadId: "thr_launched" };
+    const pause = pauseRead(f, (threadId) => threadId === "thr_launched" && startedHere(f, s.id));
+    const racing = f.call("startNow", { taskId: s.id, launch: f.gate, actor: "thr_setter" });
+    await vi.waitFor(() => expect(pause.reached()).toBe(true));
+    await f.call("queueRemove", { taskId: s.id, actor: MANAGER });
+    await addLead(f, s, LEAD_B);
+    const replacement = currentStay(f.db, s.id);
+    await f.sweep();
+    expect(attachedFlag(f, s.id)).toBe(1);
+    if (removeReplacement) await f.call("queueRemove", { taskId: s.id, actor: MANAGER });
+    pause.release();
+    await racing;
+    expect(linkCount(f, s.id)).toBe(0);
+    expect(f.store.tasks.getTask(s.id)!.status).toBe("todo");
+    expect(currentStay(f.db, s.id)).toEqual(removeReplacement ? undefined : replacement);
+    expect(f.store.tasks.listComments(s.id).filter((comment) => comment.body.includes("thr_launched") && comment.body.includes("not attached or moved"))).toHaveLength(1);
+  });
+
   it.each([["another lead", LEAD_B], ["no lead", null]] as const)("settles a Spawn Gate success without linking the session or removing the replacement row (card queued for %s)", async (_name, destination) => {
     const f = fixture();
     const s = f.card("S", "todo");
