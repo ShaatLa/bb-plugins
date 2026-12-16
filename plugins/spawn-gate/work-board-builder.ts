@@ -6,7 +6,7 @@ import { readWorkBoardBuilderConfig } from "./work-board-owners";
 import type { BuilderOwnerNotices, UnavailableOwner } from "./work-board-owner-notices";
 
 const scopeLine = /^Scope: plugins\/([a-z0-9][a-z0-9_-]*)\/?$/;
-const selectorRole = z.enum(["impl", "review", "check", "plan-review"]);
+const selectorRole = z.enum(["impl", "docs", "review", "check", "plan-review"]);
 
 function registeredOwner(projectId: string, plugin: string) {
   const { owners } = readWorkBoardBuilderConfig(projectId);
@@ -54,7 +54,7 @@ export async function readBuilderAuthority(
     throw new StartRefusal("invalid_arguments", "Pass --card KEY and --role ROLE for the Work Board builder.");
   }
   if (!selectorRole.safeParse(selectors.role).success) {
-    throw new StartRefusal("builder:unknown_role", "Choose impl, review, check or plan-review.");
+    throw new StartRefusal("builder:unknown_role", "Choose impl, docs, review, check or plan-review.");
   }
   const manager = await readLinkedProjectManager(bb.sdk, projectId, signal, "builder").catch(error => {
     signal.throwIfAborted();

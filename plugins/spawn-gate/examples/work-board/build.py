@@ -12,6 +12,7 @@ import sys
 
 ROLE_RULES = {
     "impl": "Implement the approved plan. Hand over one commit on fresh origin/main without a version bump.",
+    "docs": "Edit only documentation, following the card instructions. Hand over one commit on fresh origin/main without a version bump.",
     "review": "Review the exact range below and report actionable findings. Leave the implementation unchanged.",
     "check": "Run the checks or captures in the approved plan. Record the result and supporting evidence on the card.",
     "plan-review": "Wait for the Work Board review assignment, then review the submitted plan version and record your decision on the card.",
@@ -211,7 +212,7 @@ def assemble(card, config, request, role, provider, model, reason, scope, contac
     }
     if reuse_parent:
         spawn["environment"] = {"type": "reuse", "environmentId": parent_thread["environmentId"]}
-    elif role in {"impl", "review"}:
+    elif role in {"impl", "docs", "review"}:
         spawn["environment"] = {"type": "host", "workspace": {"type": "managed-worktree", "baseBranch": {"kind": "default"}}}
     return {"version": 1, "brief": brief, "spawn": spawn, "providerPolicy": policy}
 
@@ -240,7 +241,7 @@ def main():
         parser.error(None)
     role = args.role[0]
     if role not in ROLE_RULES:
-        raise Refusal("unknown_role", "Choose impl, review, check or plan-review.")
+        raise Refusal("unknown_role", "Choose impl, docs, review, check or plan-review.")
     try:
         request = json.load(sys.stdin)
     except ValueError:

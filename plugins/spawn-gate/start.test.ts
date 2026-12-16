@@ -322,9 +322,10 @@ it("runs the Work Board builder and counts successes and fixed refusals through 
   const previousHead = "c".repeat(40);
   const parent = f.request.parentThreadId;
   const models = [{ providerId: "codex", model: "codex-model" }, { providerId: "claude-code", model: "claude-model" }];
+  const docsModels = [{ providerId: "codex", model: "docs-codex-model" }, { providerId: "claude-code", model: "docs-claude-model" }];
   const config = {
     managerThreadId: "thr_manager", owners: { example: parent, other: "thr_other" },
-    roles: { impl: models, review: models, check: models, "plan-review": models },
+    roles: { impl: models, docs: docsModels, review: models, check: models, "plan-review": models },
   };
   await writeFile(configPath, JSON.stringify({ ...config, owners: { other: "thr_other" } }));
   vi.stubEnv("BB_SPAWN_GATE_WORK_BOARD_CONFIG", configPath);
@@ -353,7 +354,7 @@ fi
     providers: models.map(({ providerId }) => ({ providerId, status: "ready" })),
   }));
   f.harness.sdk.stub("providers.models", async ({ providerId }: { providerId: string }) => ({
-    models: [{ id: models.find(model => model.providerId === providerId)?.model }],
+    models: [...models, ...docsModels].filter(model => model.providerId === providerId).map(({ model }) => ({ id: model })),
   }));
   f.harness.sdk.stub("plugins.callRpc", async ({ pluginId, method, input }: { pluginId: string; method: string; input: { key?: string } }) => {
     if (pluginId === "tokenomos" && "roomFor" in input && Array.isArray(input.roomFor)) {
@@ -400,6 +401,12 @@ fi
     providerPolicy: { eligible: models, orderedFallback: true },
     spawn: { providerId: "codex", environment: { type: "host", workspace: { type: "managed-worktree" } } },
   } });
+  const docs = await launch("docs");
+  expect(docs).toMatchObject({ build: {
+    brief: expect.stringContaining("Edit only documentation, following the card instructions. Hand over one commit on fresh origin/main without a version bump."),
+    providerPolicy: { eligible: docsModels, orderedFallback: true },
+    spawn: { ...docsModels[0], environment: { type: "host", workspace: { type: "managed-worktree" } } },
+  } });
   const review = await launch("review");
   expect(review).toMatchObject({ build: {
     brief: expect.stringContaining(
@@ -416,7 +423,8 @@ fi
   plan.state = "draft"; await saveCard();
   expect(await launch("plan-review")).toMatchObject({ build: { spawn: { providerId: "claude-code" } } });
   await expect(launch("impl")).rejects.toThrow('{"reasonCode": "no_approved_plan"}');
-  await expect(launch("unrecognized")).rejects.toThrow('Choose impl, review, check or plan-review.');
+  await expect(launch("docs")).rejects.toThrow('{"reasonCode": "no_approved_plan"}');
+  await expect(launch("unrecognized")).rejects.toThrow('Choose impl, docs, review, check or plan-review.');
   task.status = "done"; await saveCard();
   await expect(launch("check")).rejects.toThrow('{"reasonCode": "card_closed"}');
   task.status = "in_progress"; task.type = "epic"; await saveCard();
@@ -428,7 +436,7 @@ fi
     { key: "EXA-4", title: "Finished predecessor", status: "done" },
   );
   await saveCard();
-  for (const role of ["impl", "check", "review"]) {
+  for (const role of ["impl", "docs", "check", "review"]) {
     await expect(launch(role)).rejects.toThrow('{"reasonCode": "open_dependency"}');
   }
   expect(await launch("plan-review", false)).toMatchObject({ dryRun: false, threadId: "thr_child" });
@@ -452,10 +460,10 @@ fi
   await expect(launch("impl")).rejects.toThrow(/Register the owner|Have the live plugin owner/);
   expect(f.spawn).toHaveBeenCalledTimes(2);
   const report = await f.report({ events: true });
-  expect(report.projects[0]).toMatchObject({ starts: 2, dryRuns: 4, blockedStarts: 0 });
+  expect(report.projects[0]).toMatchObject({ starts: 2, dryRuns: 5, blockedStarts: 0 });
   expect(report.events?.map(event => event.reason).sort()).toEqual([
-    "builder:card_closed", "builder:missing_review_range", "builder:no_approved_plan",
-    "builder:open_dependency", "builder:open_dependency", "builder:open_dependency",
+    "builder:card_closed", "builder:missing_review_range", "builder:no_approved_plan", "builder:no_approved_plan",
+    "builder:open_dependency", "builder:open_dependency", "builder:open_dependency", "builder:open_dependency",
     "builder:scope_not_allowed", "builder:scope_not_allowed", "builder:unknown_role", "builder:unsupported_card_type",
     "wrong_project",
   ]);
@@ -467,12 +475,12 @@ fi
   await writeFile(configPath, JSON.stringify(config));
   for (const exemption of [undefined, { active: false }]) {
     exemptTask.planExemption = exemption; await saveCard();
-    for (const role of ["impl", "review"]) {
+    for (const role of ["impl", "docs", "review"]) {
       await expect(launch(role)).rejects.toThrow('{"reasonCode": "no_approved_plan"}');
     }
   }
   exemptTask.planExemption = { active: true }; await saveCard();
-  for (const role of ["impl", "review"]) {
+  for (const role of ["impl", "docs", "review"]) {
     expect(await launch(role)).toMatchObject({ build: { brief: expect.stringContaining("no plan: plan exemption active") } });
   }
   delete exemptTask.planExemption;
@@ -492,6 +500,13 @@ fi
   for (const options of [["--provider", "unknown"], ["--provider", "claude-code", "--model", "codex-model"]]) {
     await expect(launch("impl", true, ...options)).rejects.toThrow("Choose an eligible provider and model for impl: codex (codex-model), claude-code (claude-model).");
   }
+  const docsPin = await launch("docs", true, "--provider", "claude-code", "--model", "docs-claude-model");
+  expect(docsPin).toMatchObject({ build: { spawn: docsModels[1], providerPolicy: { eligible: docsModels, pinned: true } } });
+  for (const options of [["--provider", "unknown"], ["--provider", "claude-code", "--model", "claude-model"]]) {
+    await expect(launch("docs", true, ...options)).rejects.toThrow(
+      "Choose an eligible provider and model for docs: codex (docs-codex-model), claude-code (docs-claude-model).");
+    await expect(launch("docs", true, ...options)).rejects.toThrow('{"reasonCode": "provider_not_allowed"}');
+  }
   await expect(launch("review", true, "--provider", "codex")).rejects.toThrow('Give a reason for selecting');
   const authorPin = await launch("review", true, "--provider", "codex", "--reason", "Requested review");
   expect(authorPin).toMatchObject({ build: { spawn: { providerId: "codex" }, brief: expect.stringContaining("Requested review") } });
@@ -499,7 +514,7 @@ fi
 
   const reused = { type: "reuse", environmentId: "env_example" };
   await writeFile(configPath, JSON.stringify({ ...config, environment: "reuse-parent" }));
-  for (const role of ["impl", "review", "check", "plan-review"]) {
+  for (const role of ["impl", "docs", "review", "check", "plan-review"]) {
     expect(await launch(role)).toMatchObject({ build: {
       brief: expect.stringContaining(`When done or blocked, notify @thread:${parent} with \`bb thread tell ${parent} '<result or blocker>'\`.`),
       spawn: { environment: reused, parentNotifications: "stuck" },

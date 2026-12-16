@@ -22,6 +22,10 @@ builder tests, set `BB_SPAWN_GATE_WORK_BOARD_CONFIG` to a private fixture path.
       { "providerId": "codex", "model": "codex-model" },
       { "providerId": "claude-code", "model": "claude-model" }
     ],
+    "docs": [
+      { "providerId": "codex", "model": "docs-codex-model", "reasoningLevel": "medium" },
+      { "providerId": "claude-code", "model": "docs-claude-model", "reasoningLevel": "medium" }
+    ],
     "review": [
       { "providerId": "claude-code", "model": "claude-model" },
       { "providerId": "codex", "model": "codex-model" }
@@ -85,7 +89,7 @@ approve the override for that request. Keep credentials out of the reason.
 It appears in the admitted brief and, for real starts, in `report --events`.
 
 The task must be open and its Work Board project must be linked to the
-launch project. The `impl`, `check`, and `review` roles require all
+launch project. The `impl`, `docs`, `check`, and `review` roles require all
 predecessors to be Done. A `plan-review` brief lists any open predecessors. Add one line to the description such as
 `Scope: plugins/example/`. Trailing whitespace on that line is allowed. For
 a plugin owner mapped to exactly one directory, an omitted scope uses that
@@ -93,9 +97,15 @@ directory. Only the mapped owner or manager can launch for that scope. An open
 epic returns `unsupported_card_type`; use a task key from the epic.
 
 An active Work Board plan exemption stands in for an approved plan for
-`impl`, `review`, and `check`. A `plan-review` still requires a saved plan.
+`impl`, `docs`, `review`, and `check`. A `plan-review` still requires a saved plan.
 
 - `impl` implements the approved plan.
+- `docs` edits documentation only, following the card instructions, and hands
+  over one commit on fresh `origin/main` without a version bump. It checks the
+  plan the way `impl` does and runs in its own worktree. Its models come only
+  from the `docs` route in the local config, so a model that is configured only
+  for `impl` is refused with `provider_not_allowed`. Configure the route with the
+  models your rules allow for documentation work.
 - `review` reviews code. The implementation agent must begin its comment with
   `Review range: <full BASE SHA>..<full HEAD SHA>`. Optional notes can follow
   after whitespace. The newest matching agent comment by creation time
@@ -108,7 +118,7 @@ Every role must message its parent when done or blocked, even if the result
 also appears in the final reply. For example,
 `bb thread tell thr_parent 'Reviewed the change. No blocking findings.'`.
 
-The default `environment`, `managed-worktree`, gives `impl` and `review` a
+The default `environment`, `managed-worktree`, gives `impl`, `docs` and `review` a
 fresh worktree. The BB project source on the execution machine must point at
 the Git checkout for BB to provision it.
 
