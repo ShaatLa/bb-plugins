@@ -48,13 +48,13 @@ export interface PlanDeliveryResult {
  */
 export async function deliverPlanReview(
   bb: BbPluginApi,
-  input: { taskId: string; recipients: { actor: string | null; copy: string | null }; text: string; copyText: (actor: string | null) => string; steerActor?: boolean },
+  input: { taskId: string; recipients: { actor: string | null; copy: string | null }; text: string | (() => string); copyText: (actor: string | null) => string; steerActor?: boolean },
 ): Promise<PlanDeliveryResult> {
   const actor = await planReviewThread(bb, input.recipients.actor);
   const copy = await planReviewThread(bb, input.recipients.copy);
   // An intended recipient that cannot be reached keeps its own outcome and its original id.
   const unreachableCopy = input.recipients.copy !== null && copy === null;
-  const targets: Array<{ role: "actor" | "copy"; threadId: string | null; original: string | null; text: string }> = [{ role: "actor", threadId: actor, original: input.recipients.actor, text: input.text }];
+  const targets: Array<{ role: "actor" | "copy"; threadId: string | null; original: string | null; text: string | (() => string) }> = [{ role: "actor", threadId: actor, original: input.recipients.actor, text: input.text }];
   if ((copy && copy !== actor) || unreachableCopy) targets.push({ role: "copy", threadId: copy, original: input.recipients.copy, text: input.copyText(actor ?? input.recipients.actor) });
   const deliveries: PlanDeliveryEntry[] = [];
   for (const target of targets) {

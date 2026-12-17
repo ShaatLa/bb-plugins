@@ -50,7 +50,7 @@ async function exhaust(f: ReturnType<typeof setup>) {
   for (const version of [2]) expect(await f.write(version, `Edit ${version}`)).toMatchObject({ ok: true, plan: { version: version + 1 } });
   const result = await f.write(3, "Refused");
   expect(result).toMatchObject({ ok: false, error: { code: "plan_iteration_limit" } });
-  expect(result.error.message).toMatch(/3\/3.*owner.*proceed/i);
+  expect(result.error.message).toMatch(/3\/3.*wait for the owner/i);
 }
 
 it("holds an agent save with one durable decision and grants three more versions on Allow", async () => {
@@ -629,4 +629,61 @@ it.each(["pending", "inactive", "split", "grant"] as const)("retires legacy %s w
   const questions = await f.questions();
   expect(questions).toHaveLength(2);
   expect(questions[1]!.options).toHaveLength(4);
+});
+
+it.each(["feedback", "state"] as const)("opens a hold through owner %s and waits until Allow", async (path) => {
+  const f = setup();
+  f.store.tasks.updateProject(f.project.id, { maxPlanIterations: 1 });
+  expect(await f.write(0, "First version")).toMatchObject({ ok: true });
+  expect(await f.questions()).toHaveLength(0);
+  if (path === "feedback") {
+    await f.call("createPlanNote", { taskId: f.task.id, kind: "general", body: "Clarify." });
+    expect(await f.call("sendPlanFeedback", { taskId: f.task.id, author: owner })).toMatchObject({ ok: true });
+  } else {
+    expect(await f.call("setTaskPlanState", { taskId: f.task.id, state: "changes_requested", author: owner })).toMatchObject({ ok: true });
+  }
+  const question = (await f.questions())[0]!;
+  expect(question).toBeDefined();
+  const messages = f.harness.sdk.callsTo("threads.send") as Array<[{ input: Array<{ text: string }> }]>;
+  expect(messages.flatMap(([request]) => request.input.map(item => item.text)).join("\n")).toContain("Wait for the owner's decision");
+  expect(await f.write(1, "Blocked")).toMatchObject({ error: { code: "plan_iteration_limit", message: expect.stringContaining("Wait for the owner's decision") } });
+  expect((await f.questions()).map(q => q.id)).toEqual([question.id]);
+  await f.call("answerQuestion", { questionId: question.id, revision: question.revision, selectedOptionIds: [question.options[0]!.id] });
+  if (path === "feedback") {
+    const notes = await f.harness.runCli(["plan", "notes", f.task.key]);
+    expect(notes.stdout).toContain("plan edit");
+    expect(notes.stdout).toContain("plan submit");
+  }
+  expect(await f.write(1, "Second version")).toMatchObject({ ok: true });
+  expect(await f.call("setTaskPlanState", { taskId: f.task.id, state: "changes_requested", author: owner })).toMatchObject({ ok: true });
+  expect(await f.questions()).toHaveLength(2);
+});
+
+it("uses the reset origin after Reduce and restores notes guidance", async () => {
+  const f = setup();
+  f.store.tasks.updateProject(f.project.id, { maxPlanIterations: 1 });
+  await f.write(0, "First version");
+  await f.call("createPlanNote", { taskId: f.task.id, kind: "general", body: "Narrow scope." });
+  await f.call("sendPlanFeedback", { taskId: f.task.id, author: owner });
+  const first = (await f.questions())[0]!;
+  const hold = f.db.prepare<[string], { reduce_option_id: string }>("SELECT reduce_option_id FROM plan_iteration_holds WHERE question_id=?").get(first.id)!;
+  await f.call("answerQuestion", { questionId: first.id, revision: first.revision, selectedOptionIds: [hold.reduce_option_id] });
+  const notes = await f.harness.runCli(["plan", "notes", f.task.key]);
+  expect(notes.stdout).toContain("plan edit");
+  expect(notes.stdout).toContain("plan submit");
+  expect(await f.write(1, "Reduced version")).toMatchObject({ ok: true });
+  await f.call("setTaskPlanState", { taskId: f.task.id, state: "changes_requested", author: owner });
+  expect(await f.questions()).toHaveLength(2);
+});
+
+it.each(["unanswered", "split"] as const)("shows the %s instruction in default notes with no notes", async (state) => {
+  const f = setup();
+  f.store.tasks.updateProject(f.project.id, { maxPlanIterations: 1 });
+  await f.write(0, "First version");
+  await f.call("setTaskPlanState", { taskId: f.task.id, state: "changes_requested", author: owner });
+  const question = (await f.questions())[0]!;
+  if (state === "split") await f.call("answerQuestion", { questionId: question.id, revision: question.revision, selectedOptionIds: [question.options[1]!.id] });
+  const result = await f.harness.runCli(["plan", "notes", f.task.key]);
+  expect(result.stdout).toContain(state === "split" ? "paused for splitting" : "Wait for the owner's decision");
+  expect(result.stdout).toContain("/plugins/work-board/work-board/task/EXA-1/plan");
 });

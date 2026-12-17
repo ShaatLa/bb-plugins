@@ -11,7 +11,7 @@ import { statusLabel } from "../shared/statuses.js";
 import { planningOffMessage, planningOn, planningRequired } from "../shared/project-settings";
 import { isPaused, submitRefusal } from "./pause";
 import { refreshIterationQuestionCopy } from "./iteration-question-copy";
-import { PLAN_MECHANICAL_HINT, refusePlanIteration } from "./iteration-limit";
+import { PLAN_MECHANICAL_HINT, refusePlanIteration, ensurePlanIterationHold } from "./iteration-limit";
 import { syncPlanDebt } from "../plan-debt/store";
 import { supersedeForScope } from "../staffing/store";
 import { countPlanChanges, diffPlanBodies, type PlanDiff } from "../shared/plan-diff";
@@ -566,6 +566,7 @@ export function createPlanStore(db: Database, tasks: TasksStore, recapNotes?: Re
     else closePendingReview(db, taskId, state, by.name);
     if (state === "approved") db.prepare("UPDATE task_dod SET frozen=1 WHERE task_id=?").run(taskId);
     if (state === "approved") db.prepare("UPDATE task_plans SET approved_version = ?, approved_at = ?, scope_changed_at = NULL, first_approved_version = COALESCE(first_approved_version, ?) WHERE task_id = ?").run(row.version, new Date().toISOString(), row.version, taskId);
+    if (state === "changes_requested") ensurePlanIterationHold(db, tasks, taskId);
     // `scopeChanged`: this approval closes a scope change, so its message also asks the lead to update the Recap.
     return { ...changeState(taskId, state, by, text), changed: true, scopeChanged: state === "approved" && row.scope_changed_at !== null };
   });

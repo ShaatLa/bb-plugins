@@ -34,7 +34,7 @@ import { buildRecapNotesBlock, orderRecapNotes, recapNotesHandoffLines } from ".
 import { deliverPlanReview, reviewerProblem, wakeReviewer } from "../plans/delivery";
 import { cardInWork, noticeLeftApproved } from "../plans/notice";
 import { noticeScopeChange } from "../plans/scope-notice";
-import { actorLabel, buildApprovalMessage, buildFeedbackMessage, buildResultCopyMessage, buildStateChangeMessage, buildReviewRequestMessage, orderNotes, type PlanNoteKind } from "../shared/plan-notes";
+import { iterationHoldInstruction, actorLabel, buildApprovalMessage, buildFeedbackMessage, buildResultCopyMessage, buildStateChangeMessage, buildReviewRequestMessage, orderNotes, type PlanNoteKind } from "../shared/plan-notes";
 import { storageService } from "../storage";
 import { gitSyncService } from "../git-sync/service";
 import { projectConfigHandlers } from "../config";
@@ -1039,13 +1039,13 @@ export function createPlanReviewFlow(bb: BbPluginApi, store: TasksApiStore) {
       // Eligibility for the executor notice is read at the commit, before the delivery below can take any time.
       const inWork = before === "approved" && cardInWork(store.tasks, taskId);
       // The feedback is saved above; delivery only wakes the author, and its failure is reported, not undone.
-      const text = buildFeedbackMessage({ taskKey, version, notes: orderNotes(sent, body), by: reviewerVersion === undefined ? "the owner" : actorLabel(by), reviewer });
+      const text = () => buildFeedbackMessage({ taskKey, version, notes: orderNotes(sent, body), by: reviewerVersion === undefined ? "the owner" : actorLabel(by), reviewer, holdInstruction: iterationHoldInstruction(planIterationDecision(bb.storage.database(), store.tasks, taskId).decision) });
       const recipients = plans.resultRecipients(taskId, version);
       const delivery = await deliverPlanReview(bb, {
         taskId,
         recipients,
         text,
-        copyText: (actor) => buildResultCopyMessage({ taskKey, headline: text.split("\n")[0]!, actor }),
+        copyText: (actor) => buildResultCopyMessage({ taskKey, headline: text().split("\n")[0]!, actor }),
         steerActor: steersPlanVerdict(taskId, reviewerVersion),
       });
       if (before === "approved")
@@ -1393,9 +1393,9 @@ export function registerHandlers(
         const { version } = result.plan;
         const text = state === "approved"
           ? buildApprovalMessage({ taskKey: task.key, version, by: "the owner", ...recapAsk(store, taskId, result.scopeChanged) })
-          : buildStateChangeMessage({ taskKey: task.key, version, reviewer: result.plan.reviewer.kind === "thread" && result.plan.reviewer.threadId ? result.plan.reviewer.threadId : "owner" });
+          : () => buildStateChangeMessage({ taskKey: task.key, version, holdInstruction: iterationHoldInstruction(planIterationDecision(bb.storage.database(), store.tasks, taskId).decision), reviewer: result.plan.reviewer.kind === "thread" && result.plan.reviewer.threadId ? result.plan.reviewer.threadId : "owner" });
         const recipients = plans.resultRecipients(taskId, version);
-        deliveries = (await deliverPlanReview(bb, { taskId, recipients, text, copyText: (actor) => buildResultCopyMessage({ taskKey: task.key, headline: text.split("\n")[0]!, actor }) })).deliveries;
+        deliveries = (await deliverPlanReview(bb, { taskId, recipients, text, copyText: (actor) => buildResultCopyMessage({ taskKey: task.key, headline: (typeof text === "string" ? text : text()).split("\n")[0]!, actor }) })).deliveries;
       }
       if (before === "approved" && state !== "approved")
         await noticeLeftApproved(bb, store.tasks, { taskId, version: result.plan.version, state, reason: "the owner changed its state", changedBy: author.threadId, inWork, exclude: deliveries.map((entry) => entry.threadId) });

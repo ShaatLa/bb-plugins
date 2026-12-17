@@ -34,6 +34,53 @@ async function setup() {
 }
 
 describe("bb work-board plan: reviewer commands", () => {
+  it("opens the iteration decision as soon as the last version receives feedback", async () => {
+    const { bb, ok, run, sentTo, harness } = await setup();
+    bb.storage.database().prepare("UPDATE projects SET strict_planning='on', max_plan_iterations=1").run();
+    await ok(["plan", "submit", "EXA-1", "--reviewer", REVIEWER], AUTHOR);
+    await ok(["plan", "note", "EXA-1", "--version", "1", "--body", "Clarify the steps."], REVIEWER);
+    await ok(["plan", "feedback", "EXA-1", "--version", "1"], REVIEWER);
+    const questions = JSON.parse(await ok(["question", "list", "EXA-1", "--json"]));
+    expect(questions.questions).toHaveLength(1);
+    const question = questions.questions[0];
+    expect(sentTo(AUTHOR).at(-1)).toMatch(/Do not prepare the next plan version.*Wait for the owner's decision/s);
+    const notes = await ok(["plan", "notes", "EXA-1"]);
+    expect(notes).toContain("Clarify the steps.");
+    expect(notes).toContain("/plugins/work-board/work-board/task/EXA-1/plan");
+    expect(notes).toContain("Wait for the owner's decision");
+    expect(notes).not.toContain("plan edit");
+    expect(notes).not.toContain("plan submit");
+    const refused = await run(["plan", "set", "EXA-1", "--body", "Another version", "--base-version", "1", "--summary", "Edit"], AUTHOR);
+    expect(refused.stderr).toContain("Wait for the owner's decision");
+    expect(JSON.parse(await ok(["question", "list", "EXA-1", "--json"])).questions.map((q: { id: string }) => q.id)).toEqual([question.id]);
+    const hold = bb.storage.database().prepare("SELECT blocked_saver FROM plan_iteration_holds WHERE question_id=?").get(question.id);
+    expect(hold).toEqual({ blocked_saver: AUTHOR });
+    await harness.callRpc("answerQuestion", { questionId: question.id, revision: question.revision, selectedOptionIds: [question.options[1].id] });
+    const taskId = bb.storage.database().prepare("SELECT id FROM tasks LIMIT 1").get() as { id: string };
+    await harness.callRpc("createPlanNote", { taskId: taskId.id, kind: "general", body: "Another note." });
+    await harness.callRpc("sendPlanFeedback", { taskId: taskId.id, author: { kind: "person", name: "Owner", threadId: null } });
+    expect(sentTo(AUTHOR).at(-1)).toContain("paused for splitting");
+    expect(await ok(["plan", "notes", "EXA-1"])).toContain("paused for splitting");
+    expect(JSON.parse(await ok(["question", "list", "EXA-1", "--json"])).questions.map((q: { id: string }) => q.id)).toEqual([question.id]);
+    expect(await ok(["plan", "show", "EXA-1"])).toContain("Plan v1 · changes_requested");
+  });
+  it.each(["stale feedback", "approval", "feedback below limit"] as const)("opens no question on %s", async (scenario) => {
+    const { bb, ok, run } = await setup();
+    bb.storage.database().prepare("UPDATE projects SET strict_planning='on', max_plan_iterations=?").run(scenario === "feedback below limit" ? 2 : 1);
+    await ok(["plan", "submit", "EXA-1", "--reviewer", REVIEWER], AUTHOR);
+    if (scenario === "approval") {
+      await ok(["plan", "approve", "EXA-1", "--version", "1"], REVIEWER);
+    } else if (scenario === "stale feedback") {
+      const result = await run(["plan", "feedback", "EXA-1", "--version", "2"], REVIEWER);
+      expect(result.exitCode).not.toBe(0);
+      expect(result.stderr).toContain("You reviewed v2");
+    } else {
+      await ok(["plan", "note", "EXA-1", "--version", "1", "--body", "Clarify."], REVIEWER);
+      await ok(["plan", "feedback", "EXA-1", "--version", "1"], REVIEWER);
+    }
+    expect(JSON.parse(await ok(["question", "list", "EXA-1", "--json"])).questions).toHaveLength(0);
+  });
+
   it("runs a whole review from the reviewer thread: note, feedback, resolve and approve, each with --version", async () => {
     const { ok, run, sentTo } = await setup();
     const submitted = await ok(["plan", "submit", "EXA-1", "--reviewer", REVIEWER], AUTHOR);

@@ -662,3 +662,41 @@ it("retires a Close instruction that was never written when the card is reopened
   expect(f.deliveries().filter(row => row.state === "pending")).toEqual([]);
   expect(f.notices()[0]!.state).toBe("canceled");
 });
+
+it.each(["feedback", "state"] as const)("renders %s guidance after an Allow delivered during recipient lookup", async (path) => {
+  const f = setup();
+  f.store.tasks.updateProject(f.project.id, { maxPlanIterations: 1 });
+  f.attachLead("thr_planner");
+  await f.write(0, "First version");
+  if (path === "feedback") await f.call("createPlanNote", { taskId: f.task.id, kind: "general", body: "Clarify the steps." });
+  let release!: () => void;
+  let entered!: () => void;
+  const waiting = new Promise<void>(resolve => { release = resolve; });
+  const reached = new Promise<void>(resolve => { entered = resolve; });
+  let pause = true;
+  f.harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => {
+    if (threadId === "thr_planner" && pause) {
+      pause = false;
+      entered();
+      await waiting;
+    }
+    return makeThreadResponse({ id: threadId, status: "idle" });
+  });
+  const feedback = path === "feedback"
+    ? f.call("sendPlanFeedback", { taskId: f.task.id, author: person })
+    : f.call("setTaskPlanState", { taskId: f.task.id, state: "changes_requested", author: person });
+  await reached;
+  try {
+    const question = (await f.questions())[0]!;
+    await f.answer(question, f.OPTION.allow);
+    await f.drain();
+    expect(f.to("thr_planner")).toHaveLength(1);
+    expect(f.to("thr_planner")[0]!.text).toContain("Resume revising the plan");
+  } finally { release(); }
+  expect(await feedback).toMatchObject({ ok: true });
+  const review = f.world.sent.find(entry => entry.threadId === "thr_planner" && entry.text.includes("changes requested"))!.text;
+  expect(review).not.toContain("Wait for the owner's decision");
+  expect(review).not.toContain("Do not prepare the next plan version");
+  expect(review).toContain("/plugins/work-board/work-board/task/EXA-1/plan");
+  if (path === "feedback") expect(review).toContain("Clarify the steps.");
+});

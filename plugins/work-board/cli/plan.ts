@@ -5,7 +5,8 @@ import { getSection, recapAdvisory } from "../shared/plan";
 import { noticeSentence } from "../plans/scope-notice";
 import { PLAN_MECHANICAL_HINT } from "../plans/iteration-limit";
 import { buildRecapNotesBlock, orderRecapNotes, parseRecapNoteNumber, recapNoteLabel, recapNotesHandoffLines } from "../shared/recap-notes";
-import { buildFeedbackBody, noteLabel, orderNotes, parseNoteNumber, PLAN_NOTE_KINDS, renderNote } from "../shared/plan-notes";
+import { iterationHoldInstruction, buildFeedbackBody, noteLabel, orderNotes, parseNoteNumber, PLAN_NOTE_KINDS, renderNote } from "../shared/plan-notes";
+import { taskPlanMarkdownLink } from "../shared/task-link";
 import { oneLine, table } from "./format";
 
 type Domain = ReturnType<typeof registerHandlers>;
@@ -464,10 +465,16 @@ export function planCommands(deps: PlanCliDeps) {
           const { notes } = tasksRpcContract.listPlanNotes.output.parse(await domain.listPlanNotes({ taskId: task.id }));
           const ordered = orderNotes(input.options.all ? notes : notes.filter((note) => note.state === "sent"), plan.requested.body);
           if (input.options.json) return JSON.stringify({ taskKey: task.key, version: plan.version, noteCounts: plan.noteCounts, notes: ordered.map(({ note, placement }) => ({ ...note, placement })) });
-          if (ordered.length === 0) return input.options.all ? `${task.key} plan has no notes` : `${task.key} plan has no open notes`;
+          if (ordered.length === 0) {
+            if (input.options.all) return `${task.key} plan has no notes`;
+            const { decision } = await domain.getPlanIterationDecision({ taskId: task.id });
+            const instruction = iterationHoldInstruction(decision);
+            return `${task.key} plan has no open notes${instruction ? `\n\n${instruction}\nPlan: ${taskPlanMarkdownLink(task.key)}` : ""}`;
+          }
           if (input.options.all)
             return [`Notes on ${task.key} plan v${plan.version} (${ordered.length}), in plan order:`, "", ordered.map(({ note, placement }) => renderNote(note, placement, { detail: true })).join("\n\n")].join("\n");
-          return buildFeedbackBody({ taskKey: task.key, version: plan.version, notes: ordered, reviewer: plan.reviewer.kind === "thread" && plan.reviewer.threadId ? plan.reviewer.threadId : "owner" });
+          const { decision } = await domain.getPlanIterationDecision({ taskId: task.id });
+          return buildFeedbackBody({ taskKey: task.key, version: plan.version, notes: ordered, holdInstruction: iterationHoldInstruction(decision), reviewer: plan.reviewer.kind === "thread" && plan.reviewer.threadId ? plan.reviewer.threadId : "owner" });
         });
       },
     }),

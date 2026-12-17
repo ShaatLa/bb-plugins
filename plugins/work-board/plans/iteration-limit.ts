@@ -8,6 +8,7 @@ import { questionSchema, type TaskQuestion } from "../shared/contract";
 import { questionSnapshot } from "../shared/questions";
 import { resolveRoles } from "../shared/status-roles";
 import { isClosedStatus, planningStatusOf } from "../shared/workflow-policy";
+import { iterationHoldInstruction } from "../shared/plan-notes";
 import { taskPlanMarkdownLink } from "../shared/task-link";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
@@ -123,7 +124,13 @@ export function refusePlanIteration(db: Database, tasks: TasksStore, task: Task,
   } else if (saverThread && !earlier.terminal_outcome && (earlier.choice === null || earlier.choice === "split") && earlier.blocked_saver !== saverThread) {
     db.prepare("UPDATE plan_iteration_holds SET blocked_saver=? WHERE id=?").run(saverThread, earlier.id);
   }
-  return `${task.key}: plan iteration limit reached (${current.used}/${current.limit} versions since ${current.origin === 0 ? "the first version" : `v${current.origin}`}). The owner decides how to proceed. ${PLAN_MECHANICAL_HINT}`;
+  return `${task.key}: plan iteration limit reached (${current.used}/${current.limit} versions since ${current.origin === 0 ? "the first version" : `v${current.origin}`}). ${iterationHoldInstruction(planIterationDecision(db, tasks, task.id).decision) ?? "The owner decides how to proceed."} ${PLAN_MECHANICAL_HINT}`;
+}
+
+/** Materialize the same hold on a successful changes-requested transition. */
+export function ensurePlanIterationHold(db: Database, tasks: TasksStore, taskId: string): void {
+  const task = tasks.getTask(taskId), plan = readPlan(db, taskId);
+  if (task && plan) refusePlanIteration(db, tasks, task, plan);
 }
 
 export function projectIterationHolds(db: Database, tasks: TasksStore, projectId: string) {

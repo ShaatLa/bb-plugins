@@ -104,25 +104,36 @@ export function actorLabel(by: { kind: "agent" | "person"; threadId: string | nu
 /** The command that sends the revised plan back to the reviewer it was reviewed by. */
 export const resubmitCommand = (taskKey: string, reviewer: string) => `bb work-board plan submit ${taskKey} --reviewer ${reviewer}`;
 
+/** Instruction for a plan whose iteration decision currently blocks further versions. */
+export function iterationHoldInstruction(decision: { choice: string | null; held: boolean } | null): string | null {
+  if (!decision?.held) return null;
+  if (decision.choice === "split") return "The card is paused for splitting. Do not prepare the next plan version.";
+  if (decision.choice === null) return "Do not prepare the next plan version. Wait for the owner's decision.";
+  return null;
+}
+
 /** The rules header and the numbered notes: the body of the feedback message, and the output of `plan notes`. */
 export function buildFeedbackBody(input: {
   taskKey: string;
   version: number;
   notes: ReadonlyArray<{ note: NoteLike; placement: NotePlacement }>;
   detail?: boolean;
+  holdInstruction?: string | null;
   /** `owner` or the reviewer's thread id: who the revised plan goes back to. */
   reviewer: string;
 }): string {
   const { taskKey: key, version } = input;
   return [
-    "YOUR PLAN WAS NOT APPROVED. Revise it to address every note below, then submit it again.",
+    input.holdInstruction ? `YOUR PLAN WAS NOT APPROVED. ${input.holdInstruction}` : "YOUR PLAN WAS NOT APPROVED. Revise it to address every note below, then submit it again.",
     "",
+    ...(input.holdInstruction ? [] : [
     "Rules:",
     `- Edit the plan, never comments. Re-read it first: bb work-board plan show ${key}`,
     `  Then: bb work-board plan edit ${key} --section "<heading>" --file part.md --base-version ${version} --summary "…"`,
     "  (or --find-file / --replace-file for a single passage)",
     `- Answer every note: bb work-board plan reply ${key} N1 --body "what changed, or why not" --addressed`,
     `- Do not resubmit the plan unchanged. A resubmit needs a new version. When every note is answered: ${resubmitCommand(key, input.reviewer)}`,
+    ]),
     `- Plan: ${taskPlanMarkdownLink(key)}`,
     "",
     `Notes on v${version} (${input.notes.length}), in plan order:`,
@@ -139,6 +150,7 @@ export function buildFeedbackMessage(input: {
   /** Who sent the feedback: "the owner", or the reviewer's name with its thread id. */
   by: string;
   reviewer: string;
+  holdInstruction?: string | null;
 }): string {
   return `${input.taskKey} · plan v${input.version}: changes requested by ${input.by}\n\n${buildFeedbackBody(input)}`;
 }
@@ -180,11 +192,11 @@ export function buildPlanAdvisoryNotice(taskKey: string, advisory: string): stri
 }
 
 /** The message for an owner's request for changes that came without notes (a state change, not a feedback batch). */
-export function buildStateChangeMessage(input: { taskKey: string; version: number; reviewer: string }): string {
+export function buildStateChangeMessage(input: { taskKey: string; version: number; reviewer: string; holdInstruction?: string | null }): string {
   return [
     `${input.taskKey} · plan v${input.version}: changes requested by the owner`,
     "",
-    `No notes were attached. Ask the owner what to change, revise the plan, then: ${resubmitCommand(input.taskKey, input.reviewer)}`,
+    input.holdInstruction ?? `No notes were attached. Ask the owner what to change, revise the plan, then: ${resubmitCommand(input.taskKey, input.reviewer)}`,
     `Plan: ${taskPlanMarkdownLink(input.taskKey)}`,
   ].join("\n");
 }
