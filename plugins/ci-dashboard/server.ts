@@ -253,7 +253,7 @@ export default async function plugin(bb: BbPluginApi) {
     database.prepare("DELETE FROM github_responses").run();
     bb.realtime.publish("configuration-changed", {});
   });
-  type CollectOutcome = { deferred: Set<string>; placeholders: Set<string> };
+  type CollectOutcome = { deferred: Set<string>; placeholders: Set<string>; published: Set<string> };
   const describeQuality = (quality: Quality) => [
     ...quality.staleSources.map((item) => `${item.source} carried from ${item.asOf.slice(0, 10)}`),
     ...(quality.staleWindows ? [`${quality.staleWindows} of ${quality.windows.total} history windows older than their fresh bound`] : []),
@@ -292,7 +292,7 @@ export default async function plugin(bb: BbPluginApi) {
     const recent = force ? recentFull.get(key) : undefined;
     if (recent && Date.now() - recent.at < 60_000 && !quota.usage().backgroundPause) return joinRefresh(recent.result);
     const histories: Record<string, HistoricalRecords> = {};
-    const outcome: CollectOutcome = { deferred: new Set(), placeholders: new Set() };
+    const outcome: CollectOutcome = { deferred: new Set(), placeholders: new Set(), published: new Set() };
     const request = collect(input, values, histories, force, version, outcome).then(async (result) => {
       // An attempt that published nothing leaves the stored snapshot (updatedAt and refreshed_at included) as it is; placeholders are never stored.
       // A failed Actions history (no outcomes) never replaces a stored good row either: the reader keeps the last good numbers and their times.
@@ -301,8 +301,18 @@ export default async function plugin(bb: BbPluginApi) {
       // A repository that has nothing yet is not stored (its placeholder is made on read): the completed ones are, whatever another one still waits for.
       const completed: DashboardData = { ...result, repositories: result.repositories.filter((repo) => !outcome.placeholders.has(repo.repository)) };
       if (!controller.signal.aborted && version === generation && !failedRequired && completed.repositories.length && result.repositories.some((repo) => !outcome.deferred.has(repo.repository))) {
+        const previousRow = database.prepare("SELECT data FROM dashboard_snapshots WHERE selection = ? AND configuration = ?").get(selection, config) as { data: string } | undefined;
+        const previous = previousRow ? dashboardSchema.parse(JSON.parse(previousRow.data)) : null;
+        const at = Date.now(), publishedAt = new Date(at).toISOString();
+        for (const repo of completed.repositories) {
+          repo.publishedAt = outcome.published.has(repo.repository) ? publishedAt : previous?.repositories.find((row) => row.repository === repo.repository)?.publishedAt ?? null;
+        }
         database.prepare("INSERT INTO dashboard_snapshots (selection, configuration, data, refreshed_at, history) VALUES (?, ?, ?, ?, ?) ON CONFLICT(selection) DO UPDATE SET configuration = excluded.configuration, data = excluded.data, refreshed_at = excluded.refreshed_at, history = excluded.history")
           .run(selection, config, JSON.stringify(completed), Date.now(), compress(JSON.stringify(histories)));
+        for (const repo of completed.repositories.filter((row) => outcome.published.has(row.repository))) {
+          const windows = repo.quality?.windows, backfill = runtimeFor(repo.repository).backfill;
+          bb.log.info(`published ${repo.repository} at ${publishedAt}: windows ${windows?.stored ?? 0}/${windows?.total ?? 0}, stale ${repo.quality?.staleWindows ?? 0}, backfill remaining ${backfill?.observed ? backfill.status.remaining : "unknown"}`);
+        }
         // A history is reported only by a repository that completed a full collection.
         if (result.repositories.length && Object.keys(histories).length === result.repositories.length) {
           for (const [stale, entry] of recentFull) if (Date.now() - entry.at >= 60_000) recentFull.delete(stale);
@@ -361,7 +371,7 @@ export default async function plugin(bb: BbPluginApi) {
       repositories: await Promise.all(names.map(async (repo) => {
         const projectName = projectNames.get(repo.toLowerCase()) ?? null;
         try {
-          return { ...await collectRepository(repo, input, range, values, token, force, version, projectName, source, (records) => { histories[repo] = records; }, names), projectName };
+          return { ...await collectRepository(repo, input, range, values, token, force, version, projectName, source, (records) => { histories[repo] = records; outcome.published.add(repo); }, names), projectName };
         } catch (error) {
           // One repository waiting for budget must not hold back the others: it keeps its stored numbers (or, on a first run, a placeholder).
           if (!(error instanceof QuotaDeferred)) throw error;
@@ -595,7 +605,7 @@ export default async function plugin(bb: BbPluginApi) {
     catchUpBefore?: number; catchUpFrom?: number;
     /** Runs of the previous live poll, and those that left it since (fast path: fetched ahead of the history refresh). Run ids of each alert's failure streak, for observer verdicts. */
     liveRunIds?: Set<number>; finished: Set<number>; alertStreaks: Map<number, number[]>;
-    backfill?: { key: string; enqueued: string; run: ReturnType<typeof createBackfill>; status: { processed: number; remaining: number; pausedUntil: number | null; failed: number } };
+    backfill?: { key: string; enqueued: string; run: ReturnType<typeof createBackfill>; observed?: true; status: { processed: number; remaining: number; pausedUntil: number | null; failed: number } };
     analysis?: { key: string; at: number; classified: ClassifiedJob[]; reruns: RerunSummary[]; massCancels: MassCancel[]; queueOnly: Set<number>; samples: TimingSample[]; laneTimings: ReturnType<typeof laneTimings>; summary: ReturnType<typeof summarizeAnalysis> };
     incidents?: Incidents; persisted?: string; resultIds?: string; tracker: ReturnType<typeof createIncidentTracker>; view?: View; signature?: string;
   };
@@ -851,6 +861,7 @@ export default async function plugin(bb: BbPluginApi) {
         await rt.backfill.run.resolveFinished(repo, rt.finished, signal);
         const stepped = await rt.backfill.run.step(signal, flakeConfig);
         rt.backfill.status = stepped;
+        rt.backfill.observed = true;
         dirty = stepped.storedFailures > 0 || stepped.signaturesUpdated > 0;
       } catch (error) { fail("backfill", error); }
     }
@@ -1043,7 +1054,7 @@ export default async function plugin(bb: BbPluginApi) {
         ...source,
         repositories: await Promise.all(source.repositories.map(async (repo, index) => ({
           ...await loadMetrics(repo.repository, undefined, controller.signal, ranges[index]!, { metrics: repo, records: histories[repo.repository] }, undefined, { localOnly: true, draftRules: draftRules(values), carriedSources: candidate.selection === "" ? carriedBy.get(repo.repository) : carriedOf(repo) }),
-          projectName: repo.projectName,
+          projectName: repo.projectName, publishedAt: row ? dashboardSchema.parse(JSON.parse(row.data)).repositories.find((item) => item.repository === repo.repository)?.publishedAt ?? null : null,
         }))),
       };
       if (version !== generation || controller.signal.aborted) return null;
@@ -1070,7 +1081,14 @@ export default async function plugin(bb: BbPluginApi) {
       if (input?.repository && !wanted.length) throw new Error("Repository is not configured in CI Dashboard or could not be discovered. Pass a configured owner/repo such as acme/app, or add it in plugin settings and retry.");
       return { actors: actorNames(values), repositories: await Promise.all(wanted.map(async (repo) => {
         const rt = runtimeFor(repo), incidents = await loadIncidents(repo, rt);
-        const row = { ...rangedView(rt, await readView(repo, rt, values.jobHistoryDays), input), signals: sortSignals([...(incidents?.open ?? []), ...(incidents?.recent ?? [])]),
+        const view = rangedView(rt, await readView(repo, rt, values.jobHistoryDays), input);
+        const { observed: _observed, ...unobservedBackfill } = view.backfill;
+        const storedHistory = database.prepare("SELECT data FROM repository_history WHERE repository = ? AND configuration = ?").get(repo, configuration(values)) as { data: string | Uint8Array } | undefined;
+        let history: RepositoryHistory | undefined;
+        try { if (storedHistory) history = historySchema.parse(JSON.parse(decompress(storedHistory.data))); } catch { /* Invalid history is unavailable. */ }
+        const historyAgeSeconds = history ? Math.floor((Date.now() - history.checkedAt) / 1000) : null;
+        const historyState = !history ? "none" as const : historyAgeSeconds! >= values.refreshSeconds || (history.metrics.quality?.staleWindows ?? 0) > 0 ? "stale" as const : "fresh" as const;
+        const row = { ...view, backfill: { ...unobservedBackfill, ...(rt.backfill?.observed ? { observed: true as const, remaining: rt.backfill.status.remaining } : {}) }, historyAgeSeconds, historyState, signals: sortSignals([...(incidents?.open ?? []), ...(incidents?.recent ?? [])]),
           problems: await problemsOf(repo, rt), projectId: projectIds.get(repo.toLowerCase()) ?? null };
         // Only the UI asks for compact rows; agent views and inspect keep the full ones.
         return input?.compact ? compactSignalsRow(row, Date.now()) as typeof row : row;

@@ -991,6 +991,9 @@ test("a stalled pool opens one critical signal, pushes once and is readable thro
     await vi.waitFor(async () => expect(await updatedAt(harness)).not.toBeNull());
     service.controller.abort(); await service.done;
     const result = await harness.behavior.callRpc("signals", null) as SignalsResult;
+    expect(result.repositories[0].backfill).toMatchObject({ observed: true, remaining: 0 });
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    expect(harness.inspection.logEntries).toEqual(expect.arrayContaining([expect.objectContaining({ message: expect.stringMatching(/^published acme\/widgets .*backfill remaining 0$/) })]));
     expect(result.actors).toEqual({ owner_sre: "Runner owner / SRE", pr_author: "PR author", lead: "Lead", manager: "Manager" });
     expect(result.repositories[0]).toMatchObject({ error: null, live: { pools: [{ pool: "self-hosted", queued: 1 }] },
       signals: [{ id: "pool_stall:self-hosted", severity: "critical", open: true, kind: "pool_stall", actor: "owner_sre", since: "2026-10-20T11:40:00.000Z" }], failures: [] });
@@ -1020,6 +1023,7 @@ test("a stalled pool opens one critical signal, pushes once and is readable thro
     // Open incidents survive a reload because they live in kv.
     const reloaded = (await harness.lifecycle.reload(plugin)).harness;
     expect((await reloaded.behavior.callRpc("signals", null) as SignalsResult).repositories[0].signals).toMatchObject([{ id: "pool_stall:self-hosted", open: true }]);
+    expect(await reloaded.behavior.callRpc("ci", { repository: "acme/widgets" })).toMatchObject({ repositories: [{ backfillRemaining: null }] });
   } finally { await harness.lifecycle.dispose(); }
 });
 
@@ -1104,6 +1108,7 @@ test("the budgeted backfill stores job rows from run metadata and classifies the
     expect(problems.map((problem) => problem.id)).toEqual([expect.stringMatching(/^run:main:\d+$/)]);
     expect(problems[0]).toMatchObject({ severity: "critical", title: "CI · main: latest run failed", handled: null });
     const summary = await harness.behavior.callRpc("ci", { repository: "acme/widgets" }) as { repositories: { signals: { open: { id: string }[]; pools: unknown[]; backfill: { remaining: number } } }[] };
+    expect(summary.repositories[0]).toMatchObject({ backfillRemaining: 0 });
     expect(summary.repositories[0]).toMatchObject({ ciInsights: expect.anything(), signals: { open: expect.arrayContaining([expect.objectContaining({ id: "runner_loss:90" })]), pools: [], backfill: { remaining: 0 } } });
     expect(ciReportSchema.safeParse(summary).success).toBe(true);
     // Run-level alerts are problems too, and the summary view shows who handles each one.

@@ -16,8 +16,32 @@ function fixture() {
   const headers = (remaining: number, limit = 5000, reset = start + 60_000) => new Response(null, { status: 304, headers: {
     "x-ratelimit-limit": String(limit), "x-ratelimit-remaining": String(remaining), "x-ratelimit-reset": String(reset / 1000),
   } });
-  return { harness, quota, headers, advance: (ms: number) => { now += ms; } };
+  return { harness, db, quota, headers, advance: (ms: number) => { now += ms; } };
 }
+
+test("usage counts the rolling classes without writing and follows the effective capacity", async () => {
+  const f = fixture();
+  try {
+    const quota = f.quota(), signal = new AbortController().signal;
+    const send = (traffic: GitHubTraffic, limit: number) => quota.request("/repos/example/repo", "token", traffic, signal, async () => f.headers(limit - 1, limit, start + 2 * hour));
+    await send("background", 5000);
+    await send("live", 5000);
+    await send("foreground", 5000);
+    expect(quota.usage()).toMatchObject({ requestsLastHour: 3, byKind: { background: 1, live: 1, foreground: 1 }, backgroundCap: 600 });
+    const before = f.db.prepare("SELECT COUNT(*) AS n FROM github_sends").get();
+    expect(quota.usage().backgroundCap).toBe(quota.backgroundCapacity());
+    expect(f.db.prepare("SELECT COUNT(*) AS n FROM github_sends").get()).toEqual(before);
+    await send("foreground", 60);
+    expect(quota.usage()).toMatchObject({ requestsLastHour: 4, backgroundCap: 7 });
+    expect(quota.usage().backgroundCap).toBe(quota.backgroundCapacity());
+    f.advance(hour);
+    await send("foreground", 20);
+    const usage = quota.usage();
+    expect(usage).toMatchObject({ requestsLastHour: 1, byKind: { background: 0, live: 0, foreground: 1 }, backgroundCap: 2 });
+    expect(usage.backgroundCap).toBe(quota.backgroundCapacity());
+    expect(Object.values(usage.byKind!).reduce((sum, n) => sum + n, 0)).toBe(usage.requestsLastHour);
+  } finally { await f.harness.lifecycle.dispose(); }
+});
 
 test("shares the rolling ceiling across repositories and credentials, retaining live headroom and history on reload", async () => {
   const f = fixture();
@@ -33,9 +57,9 @@ test("shares the rolling ceiling across repositories and credentials, retaining 
     await send("live", "token-b", "/repos/acme/gadgets");
     await expect(send("live")).rejects.toMatchObject({ pause: { reason: "hourly-cap", until: start + hour } });
     await send("foreground");
-    expect(quota.usage()).toMatchObject({ requestsLastHour: 5, lowestCoreRemaining: 19 });
+    expect(quota.usage()).toMatchObject({ requestsLastHour: 5, lowestCoreRemaining: 19, byKind: { background: 2, live: 2, foreground: 1 }, backgroundCap: quota.backgroundCapacity() });
     f.advance(hour);
-    expect(quota.usage()).toMatchObject({ requestsLastHour: 0, lowestCoreRemaining: null, backgroundPause: null });
+    expect(quota.usage()).toMatchObject({ requestsLastHour: 0, lowestCoreRemaining: null, backgroundPause: null, byKind: { background: 0, live: 0, foreground: 0 } });
     await send("background");
   } finally { await f.harness.lifecycle.dispose(); }
 });

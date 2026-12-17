@@ -40,7 +40,7 @@ const rerunRows = (row: SignalsRow) => row.reruns.map((r) => ({ ref: runRef(r.ru
   ...(r.queuePullRequest === null ? {} : { queuePullRequest: r.queuePullRequest }), attempts: r.attempts, outcomes: r.outcomes, final: r.finalConclusion, repeatedRunnerMs: r.repeatedRunnerMs }));
 const massCancelRows = (row: SignalsRow) => row.massCancels.map((m) => ({ ref: `mass_cancel:${m.since}`, since: m.since, until: m.until, jobs: m.jobs, runners: m.runners.length, runs: [...m.runIds].sort((a, b) => b - a).slice(0, 3).map((id) => runRef(id)) }));
 const summaryRow = metricsSchema.pick({ repository: true, updatedAt: true, range: true, ciOutcomes: true, ciInsights: true, quality: true, refresh: true }).extend({
-  projectName: z.string().nullable(), ageSeconds: z.number().nonnegative(), stale: z.boolean(), pending: z.array(z.string()),
+  projectName: z.string().nullable(), publishedAt: z.string().nullable(), staleWindows: z.number().nullable(), backfillRemaining: z.number().nullable(), ageSeconds: z.number().nonnegative(), stale: z.boolean(), pending: z.array(z.string()),
   /** Why `stale` is set when the age alone does not explain it: data past its fresh bound, a carried source, or a wait for the GitHub budget. */
   staleReason: z.string().optional(),
   passRate: metricsSchema.shape.ci.omit({ series: true, seriesError: true }).extend({ historyError: z.string().nullable() }),
@@ -50,7 +50,7 @@ const summaryRow = metricsSchema.pick({ repository: true, updatedAt: true, range
 });
 // Non-summary views carry exactly one slice of the signals RPC data next to these identity fields.
 // Problems come first: a long signals list must never push them past an agent's tool-output cap.
-const sliceRow = repositorySignalsSchema.pick({ repository: true, updatedAt: true, error: true, window: true, backfill: true })
+const sliceRow = repositorySignalsSchema.pick({ repository: true, updatedAt: true, error: true, window: true, backfill: true, historyAgeSeconds: true, historyState: true })
   .extend({ problems: z.array(agentProblemSchema).optional(), signals: z.array(compactSignalSchema).optional(), massCancels: z.array(agentMassCancel).optional(), recentLosses: z.array(z.string()).optional(),
     failures: z.array(agentFailureRow).optional(), reruns: z.array(agentRerunRow).optional(),
     pipeline: laneTimingsSchema.shape.pipelines.element.pick({ workflow: true, event: true, runs: true }).nullable().optional(), wall: laneTimingsSchema.shape.pipelines.element.shape.wall.nullable().optional(), lanes: laneTimingsSchema.shape.pipelines.element.shape.lanes.optional(), otherPipelines: z.array(laneTimingsSchema.shape.pipelines.element.pick({ workflow: true, event: true, runs: true })).optional(), moreLanes: z.number().optional(),
@@ -78,7 +78,7 @@ export function ciSliceReport(signals: SignalsOutput, view: Exclude<CiQuery["vie
     stall: (r) => ({ live: r.live, signals: r.signals.filter((s) => s.kind === "pool_stall").map(compact), poolTimings: r.poolTimings, poolTimingsByEvent: r.poolTimingsByEvent }),
     problems: (r) => bounded("problems", r.problems.map((p) => agentProblem(p, r)), 7000),
     // Bounded: open signals only, one compact row each; resolved history is in losses/failures.
-    signals: (r) => ({ ...bounded("problems", r.problems.map((p) => agentProblem(p, r)), 2800), ...bounded("signals", r.signals.filter((s) => s.open).slice(0, 50).map(compact), 4000) }),
+    signals: (r) => ({ ...(r.historyAgeSeconds !== undefined ? { historyAgeSeconds: r.historyAgeSeconds } : {}), ...(r.historyState !== undefined ? { historyState: r.historyState } : {}), ...bounded("problems", r.problems.map((p) => agentProblem(p, r)), 2800), ...bounded("signals", r.signals.filter((s) => s.open).slice(0, 50).map(compact), 4000) }),
     losses: (r) => ({ runnerLosses: r.runnerLosses, massCancels: massCancelRows(r), recentLosses: r.failures.filter((f) => f.class === "runner_loss").slice(0, 10).map((f) => jobRef(f.jobId)) }),
     failures: (r) => ({ failureCounts: r.failureCounts, failureCountsByEvent: r.failureCountsByEvent, ...bounded("failures", failureRows(r), 6500) }),
     reruns: (r) => bounded("reruns", rerunRows(r), 7000),
@@ -97,7 +97,8 @@ export function ciReport(data: DashboardData, query: CiQuery, refreshSeconds: nu
       const age = (Date.now() - Date.parse(row.updatedAt)) / 1000;
       const snapshotAge = age < 3600 ? `${Math.max(0, Math.round(age / 60))} min` : `${Math.round(age / 3600)} h`;
       const staleReason = row.refresh && row.refresh.state !== "ok" ? `${[row.refresh.state === "catching-up" ? "catching up" : row.refresh.state, row.refresh.reason, row.refresh.until ? `retry at ${row.refresh.until}` : null].filter(Boolean).join(": ")}; snapshot ${snapshotAge} old` : undefined;
-      return { repository: row.repository, projectName: row.projectName, updatedAt: row.updatedAt, range: row.range,
+      const observed = signals.repositories.find((item) => item.repository.toLowerCase() === row.repository.toLowerCase())?.backfill;
+      return { repository: row.repository, projectName: row.projectName, updatedAt: row.updatedAt, range: row.range, publishedAt: row.publishedAt ?? null, staleWindows: row.quality?.staleWindows ?? null, backfillRemaining: observed?.observed ? observed.remaining : null,
         ageSeconds: Math.max(0, Math.floor(age)), stale: age < 0 || age >= refreshSeconds || row.quality?.state === "degraded" || row.refresh?.state === "waiting" || row.refresh?.state === "catching-up",
         ...(row.quality?.state === "degraded" ? { quality: row.quality } : {}), ...(row.refresh && row.refresh.state !== "ok" ? { refresh: row.refresh } : {}), ...(staleReason ? { staleReason } : row.quality?.state === "degraded" ? { staleReason: `degraded: ${[...row.quality.staleSources.map((item) => `${item.source} as of ${item.asOf.slice(0, 10)}`), ...(row.quality.staleWindows ? [`${row.quality.staleWindows} history windows past their fresh bound`] : [])].join(", ") || "data past its fresh bound"}` } : {}),
         pending: row.pending?.filter((key) => key === "ci" || key === "commitActivity") ?? [],

@@ -66,6 +66,8 @@ export const laneTimingsSchema = z.object({ pipelines: z.array(z.object({ workfl
 export const repositorySignalsSchema = z.object({
   repository: repositorySchema,
   updatedAt: timestamp.nullable(),
+  historyAgeSeconds: z.number().nullable().optional(),
+  historyState: z.enum(["none", "stale", "fresh"]).optional(),
   /** Error of the last live poll or backfill step; null when healthy. */
   error: z.string().nullable(),
   live: z.object({ pools: z.array(poolStateSchema), truncated: z.boolean(), polledAt: timestamp.nullable() }),
@@ -90,7 +92,7 @@ export const repositorySignalsSchema = z.object({
   failures: z.array(failureRowSchema),
   /** Newest first, at most 20. */
   reruns: z.array(rerunRowSchema),
-  backfill: z.object({ remaining: z.number(), failed: z.number(), pausedUntil: timestamp.nullable(), coveredSince: timestamp.nullable() }),
+  backfill: z.object({ remaining: z.number(), failed: z.number(), pausedUntil: timestamp.nullable(), coveredSince: timestamp.nullable(), observed: z.literal(true).optional() }),
   /** Oldest stored job time; only returned for a range request, whose aggregates are cut to that range (open signals are not). */
   coverage: timestamp.nullable().optional(),
 });

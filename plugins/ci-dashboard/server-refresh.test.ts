@@ -66,6 +66,52 @@ const consume = (bb: { storage: { database(): ReturnType<ReturnType<typeof creat
 };
 const segmentCount = (bb: { storage: { database(): { prepare(sql: string): { get(): unknown } } } }) => (bb.storage.database().prepare("SELECT COUNT(*) AS n FROM ci_history_cells").get() as { n: number }).n;
 
+test("publication and history diagnostics retain their distinct clocks", async () => {
+  world({ perDay: 5 });
+  const { bb, harness } = host();
+  try {
+    await plugin(bb);
+    const none = await harness.behavior.callRpc("signals", null);
+    expect(none).toMatchObject({ repositories: [{ historyAgeSeconds: null, historyState: "none" }] });
+    const result = await harness.behavior.callRpc("metrics", { days: 7 }) as Dashboard;
+    const repo = result.repositories[0]!;
+    expect(repo.publishedAt).toBe(new Date(T0).toISOString());
+    expect(harness.inspection.logEntries).toEqual(expect.arrayContaining([expect.objectContaining({ message: expect.stringContaining("backfill remaining unknown") })]));
+    const lines = () => harness.inspection.logEntries.filter((entry) => entry.message.startsWith("published "));
+    expect(lines()).toHaveLength(1);
+    expect(lines()[0]!.message).toContain(`windows ${repo.quality!.windows.stored}/${repo.quality!.windows.total}, stale ${repo.quality!.staleWindows}`);
+    const cached = await harness.behavior.callRpc("metrics", { days: 7 }) as Dashboard;
+    expect(cached.repositories[0]!.publishedAt).toBe(repo.publishedAt);
+    expect(lines()).toHaveLength(1);
+    const database = bb.storage.database();
+    const snapshotRow = database.prepare("SELECT data FROM dashboard_snapshots").get() as { data: string };
+    const legacy = JSON.parse(snapshotRow.data);
+    delete legacy.repositories[0].ciInsights.timing.basis;
+    database.prepare("UPDATE dashboard_snapshots SET data = ?").run(JSON.stringify(legacy));
+    fetchMock.mockClear();
+    const rebuilt = await harness.behavior.callRpc("snapshot", { days: 7 }) as Dashboard;
+    expect(rebuilt.repositories[0]!.publishedAt).toBe(repo.publishedAt);
+    expect(rebuilt.repositories[0]!.ciInsights!.timing.basis).toBe("success");
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(lines()).toHaveLength(1);
+    const report = await harness.behavior.callRpc("ci", { repository: "acme/widgets" });
+    expect(report).toMatchObject({ repositories: [{ publishedAt: repo.publishedAt, staleWindows: repo.quality?.staleWindows, backfillRemaining: null }] });
+    const before = database.prepare("SELECT data, last_used_at FROM repository_history").get();
+    const signals = await harness.behavior.callRpc("ci", { view: "signals" });
+    expect(signals).toMatchObject({ repositories: [{ historyAgeSeconds: 0, historyState: expect.any(String) }] });
+    expect(database.prepare("SELECT data, last_used_at FROM repository_history").get()).toEqual(before);
+    const historyRow = database.prepare("SELECT data FROM repository_history").get() as { data: Buffer };
+    const history = unpack(historyRow.data);
+    history.metrics.quality.staleWindows = 1;
+    database.prepare("UPDATE repository_history SET data = ?").run(compress(JSON.stringify(history)));
+    expect(await harness.behavior.callRpc("signals", null)).toMatchObject({ repositories: [{ historyAgeSeconds: 0, historyState: "stale" }] });
+    vi.setSystemTime(T0 + HOUR);
+    expect(await harness.behavior.callRpc("signals", null)).toMatchObject({ repositories: [{ historyAgeSeconds: 3600, historyState: "stale" }] });
+    const reloaded = (await harness.lifecycle.reload(plugin)).harness;
+    expect(await reloaded.behavior.callRpc("snapshot", { days: 7 })).toMatchObject({ repositories: [{ publishedAt: repo.publishedAt }] });
+  } finally { await harness.lifecycle.dispose(); }
+});
+
 test("required source failures preserve the snapshot and back off", async () => {
   for (const endpoint of ["/deployments", "/graphql"]) {
     world({ perDay: 5 });
@@ -404,6 +450,49 @@ test("two repositories and a backfill that keeps taking slots both reach a snaps
     expect(leaves.length).toBeGreaterThan(0);
   } finally { await harness.lifecycle.dispose(); }
 });
+
+test("a mixed write publishes only the completed repository and preserves the deferred row", async () => {
+  world({ perDay: 5, limit: 5000 });
+  const normal = fetchMock.getMockImplementation()!;
+  fetchMock.mockImplementation(async (input, options) => {
+    const response = await normal(input, options);
+    response.headers.set("x-ratelimit-reset", String((T0 + 2 * HOUR) / 1000));
+    return response;
+  });
+  const { bb, harness } = host({ repository: "example/first, example/second" });
+  try {
+    await plugin(bb);
+    const read = async () => await harness.behavior.callRpc("metrics", { days: 7 }) as Dashboard;
+    const initial = await read();
+    const old = initial.repositories.map((repo) => repo.publishedAt);
+    expect(old.every(Boolean)).toBe(true);
+    vi.setSystemTime(T0 + HOUR + 1000);
+    const inner = fetchMock.getMockImplementation()!;
+    let release!: () => void, held = false;
+    const wait = new Promise<void>((resolve) => { release = resolve; });
+    fetchMock.mockImplementation(async (input, options) => {
+      if (!held && new URL(input).pathname.includes("/example/second/") && new URL(input).pathname.endsWith("/actions/runs")) { held = true; await wait; }
+      return inner(input, options);
+    });
+    const pending = read();
+    const db = bb.storage.database();
+    await vi.waitFor(() => {
+      const row = db.prepare("SELECT data FROM repository_history WHERE repository = ?").get("example/first") as { data: Buffer };
+      expect(unpack(row.data).checkedAt).toBeGreaterThan(T0);
+      expect(held).toBe(true);
+    }, { timeout: 10_000 });
+    consume(bb, 600);
+    release();
+    const result = await pending;
+    expect(result.repositories[0]!.publishedAt).not.toBe(old[0]);
+    expect(result.repositories[1]!.publishedAt).toBe(old[1]);
+    const lines = harness.inspection.logEntries.filter((entry) => entry.message.startsWith("published "));
+    expect(lines).toHaveLength(3);
+    expect(lines[2]!.message).toContain("published example/first ");
+    const stored = JSON.parse((db.prepare("SELECT data FROM dashboard_snapshots").get() as { data: string }).data) as Dashboard;
+    expect(stored.repositories.map((repo) => repo.publishedAt)).toEqual(result.repositories.map((repo) => repo.publishedAt));
+  } finally { await harness.lifecycle.dispose(); }
+}, 15_000);
 
 test("selections that wait on one repository do not start a second attempt for what the first already stored", async () => {
   const count = async (concurrent: boolean) => {

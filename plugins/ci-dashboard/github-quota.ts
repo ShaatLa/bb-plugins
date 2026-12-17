@@ -29,6 +29,7 @@ export function createGitHubQuota(db: ReturnType<BbPluginApi["storage"]["databas
   const recent = db.prepare("SELECT sent, credential, traffic FROM github_sends WHERE sent > ? AND traffic <> 'foreground' ORDER BY sent");
   const latest = db.prepare("SELECT credential FROM github_sends ORDER BY id DESC LIMIT 1");
   const totals = db.prepare("SELECT (SELECT COUNT(*) FROM github_sends WHERE sent > ?) AS requests, MIN(remaining) AS lowest FROM github_sends WHERE observed > ?");
+  const kinds = db.prepare("SELECT traffic, COUNT(*) AS count FROM github_sends WHERE sent > ? GROUP BY traffic");
   const sample = db.prepare("UPDATE github_sends SET remaining = ?, observed = ? WHERE id = ?");
   const readCore = db.prepare("SELECT quota_limit AS 'limit', remaining, reset FROM github_core_quota WHERE credential = ?");
   const saveCore = db.prepare(`INSERT INTO github_core_quota VALUES (?, ?, ?, ?) ON CONFLICT(credential) DO UPDATE SET
@@ -124,12 +125,14 @@ export function createGitHubQuota(db: ReturnType<BbPluginApi["storage"]["databas
   function usage(): z.infer<typeof githubUsageSchema> {
     const at = now(), key = (latest.get() as { credential: string } | undefined)?.credential;
     const { requests, lowest } = totals.get(at - hour, at - hour) as { requests: number; lowest: number | null };
+    const byKind = { background: 0, live: 0, foreground: 0 };
+    for (const row of kinds.all(at - hour) as { traffic: Traffic; count: number }[]) byKind[row.traffic] = row.count;
     const reserve = key ? reserveUntil(key, at) : null;
     const throttled = Math.max((key && throttles.get(key)) || 0, throttles.get(`${key}:core`) ?? 0);
     const paused = key ? pause(key, "background", at) : null;
     const effective: Pause | null = throttled > Math.max(at, paused?.until ?? 0) ? { reason: "github", until: throttled } : paused;
     return {
-      requestsLastHour: requests, lowestCoreRemaining: lowest,
+      requestsLastHour: requests, lowestCoreRemaining: lowest, byKind, backgroundCap: backgroundCapacity(),
       backgroundPause: effective && { reason: effective.reason, until: new Date(effective.until).toISOString() },
       reserveUntil: reserve === null ? null : new Date(reserve).toISOString(),
     };

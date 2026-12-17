@@ -19,6 +19,8 @@ The agent tools `ci_dashboard_metrics` and `ci_dashboard_manage` are offered onl
 
 No custom CLI is needed: native ci_dashboard_metrics and the discoverable read-only ci RPC provide agent access. Use `bb plugin config ci-dashboard` for non-secret settings, and the settings UI for credentials. Build with `bb plugin build <plugin-path>` before install or release.
 
+`githubUsage.byKind` splits the last hour into background (including non-forced screen reads), live (interactive polling), and foreground (forced reads, including `refresh:true`). A screen is not a traffic class. Only background sends count against `backgroundCap`; background and live share the hourly cap, and foreground does not pause. Summary rows show the selection's `publishedAt`, `staleWindows`, and measured `backfillRemaining` (null means unknown); signals show `historyAgeSeconds` and `historyState`. To assess backlog growth, compare the same repository at least an hour apart while background work is not paused.
+
 ## References
 
 - [references/dashboard.md](references/dashboard.md): Read when you explain or change the dashboard page, its cards, ranges, caching and storage, or draft deferrals.

@@ -40,6 +40,7 @@ export type Refresh = z.infer<typeof refreshSchema>;
 export const metricsSchema = z.object({
   repository: z.string(),
   updatedAt: z.string(),
+  publishedAt: z.string().nullable().optional(),
   quality: qualitySchema.optional(),
   refresh: refreshSchema.optional(),
   range: rangeSchema,
