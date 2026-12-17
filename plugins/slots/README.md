@@ -1337,3 +1337,5 @@ Each command gets a private `TMPDIR` under `~/.bb-slots/tmp` on the machine wher
 The command inherits file descriptor 7 holding the folder lock. A detached child that retains it keeps the folder until it exits; a daemon that closes inherited descriptors can lose sockets in the folder when the run ends. Completed folders are removed when the lock becomes free. A sweep on later runs removes abandoned folders older than 24 hours, but skips active locks, mounted directories and unmarked roots, and never follows links. On another machine inspect `~/.bb-slots/tmp` there. `--no-sweep` disables the age sweep.
 
 If setup fails, the command runs with its original environment and reports `slots-run: per-run temp folder unavailable (setup failed); using the machine temp folder`.
+
+If a local launcher cannot record its process proof, Slots asks the host to bind the group. If the host call cannot be reached, the warning appears on stderr only; the registration cannot show the reason.

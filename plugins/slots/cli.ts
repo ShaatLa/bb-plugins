@@ -138,6 +138,7 @@ function humanOutput(method: string, data: unknown): string {
     case "port": return `Port ${(data as { port: number }).port}`;
     case "prioritize": return `${(data as SlotRequest).id} priority ${(data as SlotRequest).priority}`;
     case "setCapacity": return `Capacity ${plural((data as { capacity: number }).capacity, "slot")}`;
+    case "runBind": return (data as { bound: boolean; reason?: string }).bound ? "bound" : `refused ${(data as { reason?: string }).reason ?? "unknown"}`;
     case "runRegister": {
       const r = data as { regId: string | null; hostId?: string; reason?: string };
       return r.regId ? `${r.regId} ${r.hostId ?? ""}`.trim() : `none ${r.reason ?? "unknown"}`;
@@ -523,9 +524,16 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
         return renderResult("clock", await call("clockEnd", { ...base, result: o.result, stepState: o["step-state"], ...(before ? { beforeUs: before } : {}), ...(after ? { afterUs: after } : {}),
           ...(o.offset !== undefined ? { offsetUs: Number(o.offset) } : {}), ...(o.detail ? { detail: o.detail.slice(0, 200) } : {}) }, c), json);
       } }),
-    run: cliCommand({ summary: "slots-run internals: `register --use <id>` prints a one-time registration id for the launcher, or `none <reason>`", options: { json, thread, use: { type: "string", description: "Use ID" }, host: { type: "string", description: "Machine the command runs on (remote runs); must be the lease's machine" } },
+    run: cliCommand({ summary: "slots-run internals: `register --use <id>` prints a registration id or `none <reason>`; `bind` records a local process proof", options: { json, thread, use: { type: "string", description: "Use ID" }, host: { type: "string", description: "Machine the command runs on (remote runs); must be the lease's machine" }, reg: { type: "string", description: "Registration ID" }, pid: { type: "integer", min: 2, max: 2147483647, description: "Group leader PID" }, launcher: { type: "integer", min: 2, max: 2147483647, description: "Launcher PID" }, why: { type: "enum", values: ["ps", "runs-dir", "write", "other"], description: "Proof failure" } },
       positionals: [{ name: "operation", description: "register", required: true }],
       async run(i, c) {
+        if (i.positionals.operation === "bind") {
+          const o = i.options;
+          if (!o.use || !o.reg || !/^reg-[a-z0-9]{24}$/.test(o.reg) || !o.pid || !o.launcher) return { exitCode: 1, stdout: "invalid bind arguments" };
+          const result = await call("runBind", { threadId: o.thread, useId: o.use, regId: o.reg, pid: o.pid, launcherPid: o.launcher, ...(o.why ? { why: o.why } : {}) }, c);
+          const rendered = renderResult("runBind", result, !!o.json);
+          return result.ok && !(result.data as { bound: boolean }).bound ? { ...rendered, exitCode: 1 } : rendered;
+        }
         if (i.positionals.operation !== "register" || !i.options.use) return renderResult("runRegister", { ok: false, error: { code: "invalid-input", message: "usage: run register --use <id>" } }, !!i.options.json);
         return renderResult("runRegister", await call("runRegister", { threadId: i.options.thread, useId: i.options.use, ...(i.options.host ? { hostId: i.options.host } : {}) }, c), !!i.options.json);
       } }),

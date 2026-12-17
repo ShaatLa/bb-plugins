@@ -6,6 +6,9 @@ use= loop= cleaned= acquire_pid= acquire_signalled=
 cleanup() {
   [ -n "$cleaned" ] && return
   cleaned=1
+  if [ -n "${hp:-}" ]; then
+    pkill -P "$hp" 2>/dev/null || :; kill "$hp" 2>/dev/null || :; wait "$hp" 2>/dev/null || :; hp=
+  fi
   if [ -n "$loop" ]; then
     : > "$dir/stop"
     n=0
@@ -564,11 +567,11 @@ if ($mode eq "ilist") {
   exit 0;
 }
 if ($mode eq "execsup") {
-  # execsup <registration id> <wrapper pid> <command>: a registered local run. This process leads a group of its own and writes
+  # execsup <registration id> <wrapper pid> <status file> <command>: a registered local run. This process leads a group of its own and writes
   # the proof of that group; then it runs the command as its child and stays beside it. It relays the status of the command (or the
   # signal that ended it), and if the wrapper disappears it ends this group, for a SIGKILL of the own group of the wrapper reaches
   # neither this group nor the command. It only ever signals the group it leads.
-  my ($reg, $wrapper) = (shift @ARGV, shift @ARGV);
+  my ($reg, $wrapper, $status) = (shift @ARGV, shift @ARGV, shift @ARGV);
   my %num = (HUP => 1, INT => 2, QUIT => 3, TERM => 15);
   my $got = "";
   $SIG{$_} = sub { $got ||= $_[0] } for keys %num;
@@ -576,16 +579,28 @@ if ($mode eq "execsup") {
   exit 1 unless defined $wrapper && $wrapper =~ /^[0-9]+$/ && getppid() == $wrapper;
   setpgrp(0, 0);
   exit 1 unless getpgrp(0) == $$;
+  my $failure = "";
   if ($reg =~ /^reg-[a-z0-9]{24}$/) { eval {
     local $ENV{LC_ALL} = "C"; local $ENV{TZ} = "UTC"; # the host reads these start times as UTC
-    my $lstart = sub { my $s = `ps -o lstart= -p $_[0] 2>/dev/null`; $s =~ s/^\s+|\s+$//g; $s =~ s/\s+/ /g; die "no start\n" unless length $s; $s };
+    my $lstart = sub { my $s = `ps -o lstart= -p $_[0] 2>/dev/null`; $s =~ s/^\s+|\s+$//g; $s =~ s/\s+/ /g; die "ps\n" unless length $s; $s };
     my $base = "$ENV{HOME}/.bb-slots"; my $runs = "$base/runs";
-    mkdir $base, 0700; mkdir $runs, 0700;
+    mkdir $base, 0700; mkdir $runs, 0700; die "runs-dir\n" unless -d $runs;
     my $json = sprintf("{\"regId\":\"%s\",\"uid\":%d,\"leaderPid\":%d,\"leaderStart\":\"%s\",\"pgid\":%d,\"launcherPid\":%d,\"launcherStart\":\"%s\",\"createdAt\":%d}", $reg, $<, $$, $lstart->($$), $$, $wrapper, $lstart->($wrapper), time() * 1000);
-    open(my $o, ">", "$runs/$reg.json.tmp") or die "proof\n"; print {$o} $json; close $o or die "proof\n";
-    rename "$runs/$reg.json.tmp", "$runs/$reg.json" or die "proof\n";
-  }; }
-  exit(128 + $num{$got}) if $got;
+    open(my $o, ">", "$runs/$reg.json.tmp") or die "write\n"; print {$o} $json or die "write\n"; close $o or die "write\n";
+    rename "$runs/$reg.json.tmp", "$runs/$reg.json" or die "write\n";
+  }; if ($@) { $failure = $@ =~ /^(ps|runs-dir|write)\n/ ? $1 : "other"; } }
+  if (defined $status && open(my $sf, ">", "$status.tmp")) {
+    my $status_ok = print {$sf} ($failure || "ok"), "\n";
+    my $status_closed = close $sf;
+    my $published = $status_ok && $status_closed && rename("$status.tmp", $status);
+    if ($failure && $published) {
+      require Time::HiRes;
+      my $end = Time::HiRes::time() + 8;
+      while (!-e "$status.done" && Time::HiRes::time() < $end && !$got && getppid() == $wrapper) { Time::HiRes::sleep(0.05); }
+      exit 1 if getppid() != $wrapper;
+    }
+  }
+  exit 130 if $got; # interrupted before the command started
   my $pid = fork();
   if (!defined $pid) { print STDERR "slots-run: cannot run ", safe_command($ARGV[0]), ": $!\n"; exit 127; }
   if (!$pid) {
@@ -3195,7 +3210,8 @@ run_grouped() {
 }
 run_grouped_launch() {
   gpid= gsig=
-  fwd_group() { interrupted=1; [ -n "$gpid" ] || gsig=$1; [ -z "$gpid" ] || kill -s "$1" -- "-$gpid" 2>/dev/null || kill -s "$1" "$gpid" 2>/dev/null; }
+  proof_status=${SLOTS_RUN_TEST_PROOF_STATUS:-$dir/proof-status}
+  fwd_group() { [ -z "${hp:-}" ] || { pkill -P "$hp" 2>/dev/null || :; kill "$hp" 2>/dev/null || :; }; interrupted=1; [ -n "$gpid" ] || gsig=$1; [ -z "$gpid" ] || kill -s "$1" -- "-$gpid" 2>/dev/null || kill -s "$1" "$gpid" 2>/dev/null; }
   trap "fwd_group HUP" HUP; trap "fwd_group INT" INT; trap "fwd_group TERM" TERM
   # A background command in some shells (dash) gets its fd 0 replaced before `<&0` is read, so the supervisor would see EOF. With an
   # open stdin it is copied to fd 9 first and the supervisor reads the copy, closed again in the child. Only this group holds the copy:
@@ -3203,8 +3219,8 @@ run_grouped_launch() {
   # registered path an fd 9 passed in by the caller is not visible to the command. A closed stdin keeps the earlier launch, no copy;
   # the probe copies to fd 9 because `<&0` onto fd 0 itself is never checked by a shell.
   tmp_execsup() {
-    if [ -n "$tmp_ready" ]; then TMPDIR=$tmp_folder exec "$perl" -e "$PL" execsup "$reg" "$$" "$@"
-    else exec "$perl" -e "$PL" execsup "$reg" "$$" "$@"; fi
+    if [ -n "$tmp_ready" ]; then TMPDIR=$tmp_folder exec "$perl" -e "$PL" execsup "$reg" "$$" "$proof_status" "$@"
+    else exec "$perl" -e "$PL" execsup "$reg" "$$" "$proof_status" "$@"; fi
   }
   if (: 9<&0) 2>/dev/null; then
     { tmp_execsup "$@" <&9 9<&- & gpid=$!; } 9<&0
@@ -3216,10 +3232,31 @@ run_grouped_launch() {
     exec 7>&-
     [ -z "${SLOTS_RUN_TEST_TMP_LAUNCHER_CLOSED:-}" ] || : > "$SLOTS_RUN_TEST_TMP_LAUNCHER_CLOSED"
   fi
+  (
+    b_pid=
+    trap '[ -z "${b_pid:-}" ] || { kill -KILL "$b_pid" 2>/dev/null; wait "$b_pid" 2>/dev/null; }; exit 130' HUP INT TERM
+    n=0
+    while [ ! -s "$proof_status" ] && [ "$n" -lt 100 ]; do sleep 0.05; n=$((n + 1)); done
+    if [ -s "$proof_status" ]; then
+      IFS= read -r code < "$proof_status"
+      case "$code" in ps|runs-dir|write|other)
+        bounded_for 6 bb slots run bind --use "$use" --reg "$reg" --pid "$gpid" --launcher "$$" --why "$code" >/dev/null 2>&1 && echo bound > "$proof_status.result" || echo failed > "$proof_status.result"
+        : > "$proof_status.done" ;;
+      esac
+    fi
+  ) & hp=$!
   # A signal that came before the supervisor was known is passed on now.
   [ -z "$gsig" ] || { sig=$gsig; gsig=; fwd_group "$sig"; }
   wait "$gpid"; grc=$?
   while kill -0 "$gpid" 2>/dev/null; do wait "$gpid"; grc=$?; done
+  n=0
+  while kill -0 "$hp" 2>/dev/null && [ "$n" -lt 200 ]; do sleep 0.05; n=$((n + 1)); done
+  if kill -0 "$hp" 2>/dev/null; then pkill -P "$hp" 2>/dev/null || :; kill "$hp" 2>/dev/null || :; fi
+  wait "$hp" 2>/dev/null || :; hp=
+  code=unknown; [ ! -s "$proof_status" ] || IFS= read -r code < "$proof_status"
+  if [ "$code" != ok ] && [ ! -f "$HOME/.bb-slots/runs/$reg.json" ] && ! grep -qx bound "$proof_status.result" 2>/dev/null; then
+    echo "slots-run: process proof not recorded ($code); an abandoned process of this run will not be found" >&2
+  fi
   gpid=
   trap interrupt INT TERM HUP
   return "$grc"

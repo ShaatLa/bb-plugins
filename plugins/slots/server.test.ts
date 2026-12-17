@@ -1451,6 +1451,7 @@ describe("admin tools only for the observer", () => {
     const h = await setup();
     const names = await tools(h, "a");
     for (const name of ADMIN) expect(names).not.toContain(name);
+    expect(names).not.toContain("slots_runBind");
     expect(names).toEqual(expect.arrayContaining(["slots_request", "slots_release", "slots_status", "slots_heartbeat", "slots_configGet"]));
   });
   it("gives the observer every tool once, including after a cold start", async () => {
@@ -2342,6 +2343,14 @@ describe("orphan sweep", () => {
     expect(status.orphans).toMatchObject({ mode: "report", hosts: { local: { registered: 1, candidates: [expect.objectContaining({ verdict: "pending" })] } } });
     expect((await h.harness.behavior.runCli(["orphans"], { threadId: "a" })).stdout).toContain("local · orphan sweep report · never probed · registered 1");
     expect((await h.harness.behavior.runCli(["run", "register"], { threadId: "a" })).exitCode).toBe(1);
+  });
+  it("validates internal bind arguments and refuses malformed CLI calls", async () => {
+    const h = await orphanSetup(); const useId = await use(h);
+    const base = { threadId: "a", useId, regId: `reg-${"q".repeat(24)}`, pid: 100, launcherPid: 50, why: "ps" };
+    for (const bad of [{ regId: "reg-short" }, { pid: 1.5 }, { launcherPid: 0 }, { why: "unexpected" }]) {
+      expect(await h.invoke("runBind", { ...base, ...bad })).toMatchObject({ ok: false, error: { code: "invalid-input" } });
+    }
+    expect((await h.harness.behavior.runCli(["run", "bind", "--use", useId, "--reg", "bad", "--pid", "100", "--launcher", "50"], { threadId: "a" })).exitCode).toBe(1);
   });
   it("returns populated multi-host timeout reports without collecting or sorting after cutoff", async () => {
     const path = await mkdtemp(join(tmpdir(), "slots-multi-")); cleanups.push(() => rm(path, { recursive: true, force: true }));

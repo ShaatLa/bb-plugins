@@ -853,6 +853,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
         const spentInputs = inputRecords.filter(r => r.status !== "staged");
         return { ok: true, data: { ...snapshot, ...(spentInputs.length ? { inputStaging: structuredClone(spentInputs) } : {}), ...(deliveries.length ? { deliveries: structuredClone(deliveries) } : {}), dockerHosts, hostSettings, localHostId, deviceHosts: settings.deviceHosts, modelHoldMinutes: settings.modelHoldMinutes, settingsWarnings, watcher: watcher.diagnostics(), orphans: orphans.report([localHostId, ...Object.keys(settings.hosts)]), placementDay: placementSummary(placeEvents, now - DAY, now + 1, voided) } };
       }
+      if (method === "runBind") return { ok: true, data: await orphans.bind({ threadId: p.threadId, useId: p.useId, regId: p.regId, pid: p.pid, launcherPid: p.launcherPid, why: p.why }) };
       if (method === "runRegister") return { ok: true, data: await orphans.register(p.threadId, p.useId, p.hostId) };
       if (method === "orphans") return { ok: true, data: orphans.report([localHostId, ...Object.keys(settings.hosts)]) };
       // Device registration belongs to local-models; it is an RPC only, not an agent tool or CLI command.
@@ -995,7 +996,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     config: "Read or change one setting: {operation:\"get\", key:\"loadMax\"} or {operation:\"set\", key:\"loadMax\", value:12}; unset resets to the machine default. Returns only that key. operation \"show\" without key lists all.",
     observer: "Show or change the manager (observer) thread and its event filter. Only the manager or owner changes it.",
   };
-  const agentMethods = (Object.keys(inputs) as (keyof RpcMethods)[]).filter(method => !["settingsRead", "settingsWrite", "devices", "clockBegin", "clockStep", "clockEnd", "clockConfirm", "localModelReadiness", "input", "runRegister", "cpu"].includes(method));
+  const agentMethods = (Object.keys(inputs) as (keyof RpcMethods)[]).filter(method => !["settingsRead", "settingsWrite", "devices", "clockBegin", "clockStep", "clockEnd", "clockConfirm", "localModelReadiness", "input", "runRegister", "runBind", "cpu"].includes(method));
   for (const method of agentMethods) {
     bb.agents.registerTool({ name: `slots_${method}`, description: TOOL_DESCRIPTIONS[method] ?? `Slots ${method}. Returns immediately.`,
       parameters: method === "windowCheck" ? inputs.windowCheck : z.object(Object.fromEntries(Object.entries(inputs[method].shape).filter(([key]) => key !== "threadId").map(([key, schema]) => [key, key === "hostId" ? schema.optional() : schema]))),

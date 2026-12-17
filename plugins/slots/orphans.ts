@@ -43,7 +43,7 @@ export type RunPhase = "issued" | "bound" | "clean" | "unbound" | "expired";
 export interface RunEntry {
   regId: string; hostId: string; threadId: string; useId: string; leaseId: string;
   issuedAt: number; expiresAt: number; phase: RunPhase;
-  proof?: Proof; groups: RunGroup[];
+  proof?: Proof; proofNote?: "ps" | "runs-dir" | "write" | "other" | "bind-refused" | "ended-before-bind" | "use-ended"; groups: RunGroup[];
   endedAt?: number; endReason?: "release" | "expiry"; etaAt?: number; etaChecked?: boolean;
   /** The use is gone but its lease was still held when the end was seen: the lease's own end is the later one. */
   leaseHeld?: boolean;
@@ -184,7 +184,7 @@ export function useActive(entry: Pick<RunEntry, "useId" | "leaseId">, state: { l
 }
 
 export interface ReportRow {
-  regId: string; threadId: string; useId: string; leaseId?: string; phase: RunPhase; verdict: string; reason: string;
+  regId: string; threadId: string; useId: string; leaseId?: string; phase: RunPhase; verdict: string; reason: string; proofNote?: RunEntry["proofNote"];
   issuedAt?: number; groups: number; members: number; unconfirmed?: number; groupViews?: GroupView[]; confidence: "confirmed" | "candidate"; since?: number; nextCheckAt: number | null; lastAt?: number;
   source?: "fresh" | "stored"; evidence?: "cached-proof"; storedReason?: string; state?: "present" | "gone" | "unknown"; verdictReason?: string; launcherGone?: boolean;
 }
@@ -197,7 +197,7 @@ export interface HostReport {
   /** The host clock against this one at the last probe: the estimate, the worst case it could be, and whether checks are trusted (beyond CLOCK_BOUND_MS they fail closed). */
   clock?: { skewMs: number; worstMs: number; trusted: boolean };
   lastRefresh?: LastRefresh;
-  pending?: Array<{ regId: string; useId: string; leaseId: string; thread: string; phase: RunPhase; issuedAt: number; reason: string }>;
+  pending?: Array<{ regId: string; useId: string; leaseId: string; thread: string; phase: RunPhase; issuedAt: number; reason: string; proofNote?: RunEntry["proofNote"] }>;
   candidates: ReportRow[]; skipped: number;
 }
 export interface OrphanReport { mode: OrphanMode; hosts: Record<string, HostReport> }

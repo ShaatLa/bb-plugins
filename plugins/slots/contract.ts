@@ -207,7 +207,7 @@ export interface AuditEvent extends PlacementEvidence {
   /** `received` is true when a probe answer arrived (its unknown signals are then that host's own), false when none did; absent on mode events. `containers` is the old-container count: 0 is a clean inventory, null unknown. */
   dockerHealth?: { mode: "off" | "observe" | "hold"; files?: DockerHealth["files"]; reasons?: string[]; received?: boolean; containers?: number | null; filesUnknown?: DockerUnknownCode; containersUnknown?: DockerUnknownCode };
   /** `orphan`: one decision of the orphan sweep; `reason` and `outcome` repeat result and stage. No cwd, env or argv. */
-  orphan?: { regId: string; stage: string; result: string; pgid?: number; members?: number };
+  orphan?: { regId: string; stage: string; result: string; pgid?: number; members?: number; proofNote?: string };
   /** `place` of an avoidable run: its job and the preferred host's free heavy slots then (for the daily digest). */
   job?: string; preferFree?: number;
 }
@@ -432,6 +432,7 @@ export interface RpcMethods {
   /** Read-only: the per-minute whole-machine CPU series (this Mac and the machines in remoteHosts); any thread may read it. */
   cpu: { input: { hostId?: string; since?: number; until?: number; limit?: number; cursor?: string }; output: Result<CpuView> };
   /** slots-run only: a one-time registration id for the granted use; the launcher proves it on its host. `regId` is null when no cleanup right is given. */
+  runBind: { input: { threadId: string; useId: string; regId: string; pid: number; launcherPid: number; why?: "ps" | "runs-dir" | "write" | "other" }; output: Result<{ bound: boolean; reason?: string }> };
   runRegister: { input: { threadId: string; useId: string; hostId?: string }; output: Result<{ regId: string | null; hostId?: string; reason?: string }> };
   orphans: { input: Record<string, never>; output: Result<OrphanReport> };
   orphansRefresh: { input: { hostId?: string }; output: Result<OrphanReport> };

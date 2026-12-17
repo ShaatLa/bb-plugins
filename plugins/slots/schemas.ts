@@ -83,6 +83,7 @@ export const inputs = {
     .refine(p => p.event === undefined || (!p.self && !p.toThreadId && !p.clear && p.events === undefined), "A per-event recipient is changed alone; pass event and eventThread without the other options"),
   request: z.object({ ...thread, ...host, pool, job: z.string().trim().min(1).max(2000), estMs: time.positive(), priority: priority.optional(), device: device.optional(), wait: z.literal(false).optional(), timeoutMs: time.optional() }).strict(),
   acquire: z.object({ ...thread, ...host, targetHostId: id.optional(), pool, job: z.string().trim().min(1).max(2000), estMs: time.positive(), priority: priority.optional(), device: device.optional(), spill: z.boolean().optional(), place: z.enum(["auto", "local", "project"]).optional(), needs: needs.optional(), why: z.enum(WRAPPER_REASONS).optional(), localReason: z.string().optional(), retryOf: id.optional(), clockCheck: z.boolean().optional() }).strict(),
+  runBind: z.object({ ...thread, useId: id, regId: z.string().regex(/^reg-[a-z0-9]{24}$/), pid: z.number().int().min(2), launcherPid: z.number().int().min(2), why: z.enum(["ps", "runs-dir", "write", "other"]).optional() }).strict(),
   runRegister: z.object({ ...thread, useId: id, hostId: id.optional() }).strict(),
   orphans: z.object({}).strict(),
   orphansRefresh: z.object({ hostId: id.optional() }).strict(),
@@ -124,7 +125,7 @@ export const rpcContract = defineRpcContract({
   observer: method("observer"), request: method("request"), acquire: method("acquire"), done: method("done"), detach: method("detach"), heartbeatUse: method("heartbeatUse"), release: method("release"), heartbeat: method("heartbeat"),
   gate: method("gate"), status: method("status"), localModelReadiness: method("localModelReadiness"), transfer: method("transfer"), port: method("port"),
   prioritize: method("prioritize"), revoke: method("revoke"), grant: method("grant"), setCapacity: method("setCapacity"), log: method("log"), devices: method("devices"), placement: method("placement"), cpu: method("cpu"),
-  clockBegin: method("clockBegin"), clockStep: method("clockStep"), clockEnd: method("clockEnd"), clockConfirm: method("clockConfirm"), clockRelease: method("clockRelease"), input: method("input"), runRegister: method("runRegister"), orphans: method("orphans"), orphansRefresh: method("orphansRefresh"), windowCheck: method("windowCheck"),
+  clockBegin: method("clockBegin"), clockStep: method("clockStep"), clockEnd: method("clockEnd"), clockConfirm: method("clockConfirm"), clockRelease: method("clockRelease"), input: method("input"), runRegister: method("runRegister"), runBind: method("runBind"), orphans: method("orphans"), orphansRefresh: method("orphansRefresh"), windowCheck: method("windowCheck"),
 });
 const placementMetadata = { projectId: id.optional(), trigger: z.enum(PATH_TRIGGERS).optional(), pathClass: z.enum(PATH_CLASSES).optional(), gitRootLookup: z.literal("failed").optional(), localReasonStatus: z.enum(LOCAL_REASON_STATUSES).optional(), localReason: z.string().optional(), commandName: z.string().optional() };
 const use = z.object({ id, ...placementMetadata, job: z.string().optional(), threadId: id, startedAt: time, expiresAt: time, why: z.enum([...WRAPPER_REASONS, "project", "direct"]).optional(), retryOf: id.optional(), placeReason: placeReason.optional(), clock: z.enum(["pending", "done"]).optional() });

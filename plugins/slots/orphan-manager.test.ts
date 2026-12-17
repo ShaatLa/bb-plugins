@@ -19,7 +19,7 @@ afterEach(async () => { for (const d of dirs.splice(0)) await rm(d, { recursive:
 
 /** A fake machine: a process table, the launcher proofs, and what was signalled. */
 function fakeHost() {
-  const h = { rows: [] as ProcRow[], proofs: [] as Proof[], snapshots: 0, down: false, now: () => T0, requests: [] as { regIds: string[]; peerRegIds: string[]; pgids: number[]; launcherPids: number[] }[], hold: undefined as Promise<void> | undefined, unreadable: new Set<string>(), clockOffset: 0 };
+  const h = { rows: [] as ProcRow[], proofs: [] as Proof[], snapshots: 0, down: false, filter: false, now: () => T0, requests: [] as { regIds: string[]; peerRegIds: string[]; pgids: number[]; launcherPids: number[] }[], hold: undefined as Promise<void> | undefined, unreadable: new Set<string>(), clockOffset: 0 };
   const api: HostApi = {
     async snapshot(_host, input) {
       h.snapshots++; h.requests.push(input);
@@ -27,7 +27,7 @@ function fakeHost() {
       if (h.down) throw Object.assign(new Error("unreachable"), { code: "unreachable" });
       // Like the real host: only the proofs asked for, and the launchers asked for are always present.
       const proofStates = input.regIds.map(regId => ({ regId, state: h.unreadable.has(regId) ? "unreadable" as const : h.proofs.some(p => p.regId === regId) ? "ok" as const : "missing" as const }));
-      return { at: h.now() + h.clockOffset, uid: 501, complete: true, selfChain: [9000], rows: [...h.rows], proofStates,
+      return { at: h.now() + h.clockOffset, uid: 501, complete: true, selfChain: [9000], rows: h.filter ? h.rows.filter(r => input.pgids.includes(r.pgid) || input.launcherPids.includes(r.pid) || h.proofs.some(p => p.pgid === r.pgid)) : [...h.rows], proofStates,
         proofs: h.proofs.filter(p => !h.unreadable.has(p.regId) && (input.regIds.includes(p.regId) || input.peerRegIds.includes(p.regId))) };
     },
   };
@@ -73,6 +73,91 @@ async function harness(options: { mode?: OrphanMode; hosts?: string[]; probeLock
   return { t, status, hosts, state, events, notices, manager, start, end, advance, lookupCalls, dir, reload: async () => { const next = createOrphanManager(deps()); await next.load(); return next; } };
 }
 const stages = (h: Awaited<ReturnType<typeof harness>>) => h.events.filter(e => e.type === "orphan").map(e => `${e.orphan!.stage}:${e.orphan!.result}`);
+
+it("binds a missing proof from a verified live group and reports its launcher failure", async () => {
+  const h = await harness(), run = await h.start(); run.host.proofs = []; run.host.filter = true;
+  const result = await h.manager.bind({ threadId: "thr_a", useId: run.useId, regId: run.regId, pid: 100, launcherPid: 50, why: "ps" });
+  expect(result).toEqual({ bound: true });
+  expect(run.entry()).toMatchObject({ phase: "bound", proofNote: "ps", proof: { leaderPid: 100, launcherPid: 50 }, groups: [{ pgid: 100, origin: "launcher" }] });
+  expect(stages(h)).toContain("bind:bound");
+  expect(h.manager.report(["host_a"]).hosts.host_a.candidates[0].proofNote).toBe("ps");
+  await h.end(run); h.t.now += MIN; await h.manager.check(run.entry());
+  expect(run.host.requests.at(-1)?.pgids).toContain(100);
+  expect(run.entry().lastVerdict).toBe("live-thread");
+});
+
+it("records refusal for a missing group but not for a different thread", async () => {
+  const h = await harness(), run = await h.start(); run.host.proofs = []; run.host.rows = [];
+  expect(await h.manager.bind({ threadId: "thr_b", useId: run.useId, regId: run.regId, pid: 100, launcherPid: 50 })).toMatchObject({ bound: false });
+  expect(run.entry().proofNote).toBeUndefined();
+  expect(await h.manager.bind({ threadId: "thr_a", useId: run.useId, regId: run.regId, pid: 100, launcherPid: 50 })).toEqual({ bound: false, reason: "ended-before-bind" });
+  expect(run.entry().proofNote).toBe("ended-before-bind"); expect(stages(h)).toContain("bind:ended-before-bind");
+});
+it("does not alter another use or an already bound registration", async () => {
+  const h = await harness(), run = await h.start(); run.host.proofs = [];
+  const request = { threadId: "thr_a", useId: run.useId, regId: run.regId, pid: 100, launcherPid: 50 };
+  const before = JSON.stringify(run.entry());
+  expect(await h.manager.bind({ ...request, useId: "use-other" })).toMatchObject({ bound: false });
+  expect(JSON.stringify(run.entry())).toBe(before);
+  expect(await h.manager.bind(request)).toEqual({ bound: true });
+  const bound = JSON.stringify(run.entry()), events = h.events.length;
+  expect(await h.manager.bind(request)).toMatchObject({ bound: false });
+  expect(JSON.stringify(run.entry())).toBe(bound); expect(h.events.length).toBe(events);
+});
+
+it.each(["group", "parent", "window", "ended", "unavailable"] as const)("records a bind refusal for %s", async failure => {
+  const h = await harness(), run = await h.start(); run.host.proofs = [];
+  if (failure === "group") run.host.rows[1].pgid = 101;
+  if (failure === "parent") run.host.rows[1].ppid = 42;
+  if (failure === "window") run.host.rows[1].startedAt -= 10000;
+  if (failure === "ended") await h.end(run);
+  if (failure === "unavailable") run.host.down = true;
+  const reason = failure === "ended" ? "use-ended" : "bind-refused";
+  expect(await h.manager.bind({ threadId: "thr_a", useId: run.useId, regId: run.regId, pid: 100, launcherPid: 50, why: "ps" })).toEqual({ bound: false, reason });
+  expect(run.entry().proofNote).toBe(reason); expect(stages(h)).toContain(`bind:${reason}`);
+});
+
+it.each(["proof", "groups"] as const)("refuses a pgid held by another live registration's %s", async held => {
+  const h = await harness(), first = await h.start(), second = await h.start(); first.host.proofs = [];
+  const request = (run: typeof first) => ({ threadId: "thr_a", useId: run.useId, regId: run.regId, pid: 100, launcherPid: 50 });
+  expect(await h.manager.bind(request(first))).toEqual({ bound: true });
+  if (held === "proof") first.entry().groups = [];
+  else first.entry().proof = undefined;
+  expect(await h.manager.bind(request(second))).toEqual({ bound: false, reason: "bind-refused" });
+  expect(second.entry().proofNote).toBe("bind-refused");
+  expect(stages(h)).toContain("bind:bind-refused");
+});
+it("binds without waiting for the host probe lock", async () => {
+  const lock = new ProbeLock(), h = await harness({ probeLock: lock }), run = await h.start(); run.host.proofs = [];
+  const release = await lock.acquire("host_a", 1000);
+  expect(release).toBeTruthy();
+  try {
+    const result = await Promise.race([h.manager.bind({ threadId: "thr_a", useId: run.useId, regId: run.regId, pid: 100, launcherPid: 50 }), new Promise<"timed-out">(resolve => setTimeout(() => resolve("timed-out"), 500))]);
+    expect(result).toEqual({ bound: true });
+  } finally { release!(); }
+});
+it("keeps a bind that arrives while a check awaits thread lookup", async () => {
+  const h = await harness(), run = await h.start();
+  const held = gate(); let entered = false;
+  for (const r of run.host.rows) r.cwd = "/example";
+  h.t.cwdHook = async () => { entered = true; await held.wait; return {}; };
+  const checking = h.manager.check(run.entry()); await settle(() => entered);
+  run.host.proofs = [];
+  expect(await h.manager.bind({ threadId: "thr_a", useId: run.useId, regId: run.regId, pid: 100, launcherPid: 50, why: "ps" })).toEqual({ bound: true });
+  held.open(); await checking;
+  expect(run.entry()).toMatchObject({ phase: "bound", proofNote: "ps", proof: { pgid: 100 }, groups: [{ pgid: 100 }] });
+});
+it("keeps a bind made while a refresh awaits publication", async () => {
+  const h = await harness(), run = await h.start(); run.host.proofs = [];
+  const held = gate(); let queued = false;
+  const refreshing = h.manager.refresh("host_a", performance.now(), async fn => { queued = true; await held.wait; fn(); });
+  await settle(() => queued);
+  expect(await h.manager.bind({ threadId: "thr_a", useId: run.useId, regId: run.regId, pid: 100, launcherPid: 50, why: "ps" })).toEqual({ bound: true });
+  held.open(); const result = await refreshing;
+  expect(run.entry()).toMatchObject({ phase: "bound", proofNote: "ps", proof: { pgid: 100 }, groups: [{ pgid: 100 }] });
+  expect(result.entries.find(e => e.regId === run.regId)?.proof?.pgid).toBe(100);
+  expect(result.observations.has(run.regId)).toBe(false);
+});
 
 describe("probe lock integration", () => {
   it("freezes accounting facts on a shared published result", async () => {

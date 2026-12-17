@@ -5,8 +5,8 @@ import { join } from "node:path";
 import { randomInt } from "node:crypto";
 import type { AuditEvent, State } from "./contract.js";
 import {
-  CLOCK_BOUND_MS, GRACE_MS, PROOF_MISSING_MAX, REPORT_ROWS, RUN_MAX, RUN_TTL_MS, decide, emptyRegistry, evaluate, nextDelay, prune, reclaim, useActive, useLive,
-  type FreshObservation, type LastRefresh, type GroupView, type HostReport, type OrphanMode, type OrphanReport, type ProcSnapshot, type Registry, type ReportRow, type RunEntry, type ThreadStatus, type Verdict,
+  CLOCK_BOUND_MS, WINDOW_TOL_MS, GRACE_MS, PROOF_MISSING_MAX, REPORT_ROWS, RUN_MAX, RUN_TTL_MS, decide, emptyRegistry, evaluate, nextDelay, prune, reclaim, useActive, useLive,
+  parseStart, type FreshObservation, type LastRefresh, type GroupView, type HostReport, type OrphanMode, type OrphanReport, type ProcSnapshot, type Registry, type ReportRow, type RunEntry, type ThreadStatus, type Verdict,
 } from "./orphans.js";
 
 /** A FIFO, in-memory mutex per host. Timed-out and canceled waiters leave the queue. */
@@ -167,7 +167,7 @@ export function createOrphanManager(deps: ManagerDeps) {
 
   async function audit(entry: RunEntry, stage: string, result: string, extra: { pgid?: number; members?: number } = {}) {
     await deps.audit({ seq: 0, at: deps.now(), type: "orphan", hostId: entry.hostId, threadId: entry.threadId, useId: entry.useId, outcome: stage, reason: result,
-      orphan: { regId: entry.regId, stage, result, ...extra } }).catch(error => deps.warn(`Slots orphan audit failed: ${String(error)}`));
+      orphan: { regId: entry.regId, stage, result, ...(stage === "bind" && entry.proofNote ? { proofNote: entry.proofNote } : {}), ...extra } }).catch(error => deps.warn(`Slots orphan audit failed: ${String(error)}`));
   }
 
   /** Issues a one-time registration for a granted use; the launcher then writes its proof on the host. */
@@ -198,6 +198,29 @@ export function createOrphanManager(deps: ManagerDeps) {
     refreshFallbacks.get(entry.hostId)?.();
     await save();
     return { regId: entry.regId, hostId: entry.hostId };
+  }
+
+  async function bind(input: { threadId: string; useId: string; regId: string; pid: number; launcherPid: number; why?: "ps" | "runs-dir" | "write" | "other" }): Promise<{ bound: boolean; reason?: string }> {
+    const e = find(input.regId);
+    if (!e || e.threadId !== input.threadId || e.useId !== input.useId || e.proof) return { bound: false, reason: "identity-mismatch" };
+    const refuse = async (reason: "bind-refused" | "ended-before-bind" | "use-ended") => {
+      if (!registry.entries.includes(e) || e.proof) return { bound: false, reason: "identity-mismatch" };
+      e.proofNote = reason; refreshFallbacks.get(e.hostId)?.(); await audit(e, "bind", reason); await save(); return { bound: false, reason };
+    };
+    if (e.endedAt !== undefined || !useLive(e, deps.state())) return refuse("use-ended");
+    let snap: ProcSnapshot; const probeStart = deps.now();
+    try { snap = await within(signal => deps.host.snapshot(e.hostId, { regIds: [e.regId], peerRegIds: [], pgids: [input.pid], launcherPids: [input.launcherPid] }, signal), 5000); }
+    catch { return refuse("bind-refused"); }
+    if (!registry.entries.includes(e) || e.proof) return { bound: false, reason: "identity-mismatch" };
+    if (e.endedAt !== undefined || !useLive(e, deps.state())) return refuse("use-ended");
+    if (registry.entries.some(peer => peer !== e && relevant(peer, e.hostId) && (peer.proof?.pgid === input.pid || peer.groups.some(group => group.pgid === input.pid)))) return refuse("bind-refused");
+    const leader = snap.rows.find(r => r.pid === input.pid), launcher = snap.rows.find(r => r.pid === input.launcherPid);
+    if (!leader) return refuse("ended-before-bind");
+    if (!snap.complete || Math.max(Math.abs(snap.at - probeStart), Math.abs(snap.at - deps.now())) > CLOCK_BOUND_MS || snap.proofStates?.find(p => p.regId === e.regId)?.state !== "missing" || !launcher || !Number.isFinite(leader.startedAt) || !Number.isFinite(parseStart(leader.start)) || !Number.isFinite(parseStart(launcher.start)) || leader.pgid !== input.pid || leader.ppid !== input.launcherPid || leader.startedAt < e.issuedAt - WINDOW_TOL_MS || leader.startedAt > snap.at + WINDOW_TOL_MS) return refuse("bind-refused");
+    e.proof = { regId: e.regId, uid: snap.uid, leaderPid: input.pid, pgid: input.pid, leaderStart: leader.start, launcherPid: input.launcherPid, launcherStart: launcher.start, createdAt: deps.now() };
+    e.phase = "bound"; e.groups.unshift({ pgid: input.pid, origin: "launcher", leaderStart: leader.start, startedAt: leader.startedAt, members: [] });
+    if (input.why) e.proofNote = input.why;
+    refreshFallbacks.get(e.hostId)?.(); await audit(e, "bind", "bound"); await save(); return { bound: true };
   }
 
   /** Moves one registration along the accounting: an ended use starts its first check one minute later; an ETA reached while it runs is a probe-only signal. */
@@ -272,6 +295,7 @@ export function createOrphanManager(deps: ManagerDeps) {
       const scheduling = ["endedAt", "endReason", "leaseHeld", "quietUntil", "nextCheckAt", "reason", "useExpiresAt", "etaChecked"] as const;
       const preserved: Partial<RunEntry> = {};
       for (const key of scheduling) if (!Object.is(liveEntry[key], original[key])) Object.assign(preserved, { [key]: liveEntry[key] });
+      if ((!original.proof && liveEntry.proof) || original.proofNote !== liveEntry.proofNote) Object.assign(preserved, { proof: liveEntry.proof, phase: liveEntry.phase, groups: liveEntry.groups, proofNote: liveEntry.proofNote });
       Object.assign(liveEntry, entry, preserved);
       if (stamp) commitStamp(liveEntry.hostId, stamp, order);
       return true;
@@ -525,7 +549,8 @@ export function createOrphanManager(deps: ManagerDeps) {
       const reconcile = () => {
         const currentIds = new Set(registry.entries.filter(entry => relevant(entry, hostId)).map(entry => entry.regId));
         for (const [id] of known) {
-          if (!currentIds.has(id)) {
+          const live = find(id), old = observations.get(id)?.entry ?? known.get(id);
+          if (!currentIds.has(id) || (live && old && ((!old.proof && live.proof && observations.get(id)?.proofState !== "ok") || old.proofNote !== live.proofNote))) {
             observations.delete(id); unchecked.add(id); uncheckedReasons[id] = "registration-changed";
           }
         }
@@ -590,7 +615,7 @@ export function createOrphanManager(deps: ManagerDeps) {
       const issuedAt = new Map(reportEntries.map(e => [e.regId, e.issuedAt]));
       const m = result ? result.stamp : meta.get(hostId), refreshStatus = result ? result.lastRefresh : lastRefresh.get(hostId);
       const rows: ReportRow[] = reportEntries.filter(e => overlay.has(e.regId) || e.phase === "expired" || (e.phase !== "clean" && ((e.phase === "issued" || e.phase === "bound") && (!e.lastVerdict || e.lastVerdict === "active") || !!e.lastVerdict && (SHOWN as string[]).includes(e.lastVerdict))))
-        .map(e => ({ regId: e.regId, threadId: e.threadId, useId: e.useId, leaseId: e.leaseId, issuedAt: e.issuedAt, phase: e.phase, verdict: e.phase === "expired" ? "expired-evidence" : !e.lastVerdict || e.lastVerdict === "active" ? "pending" : e.lastVerdict, reason: e.reason, groups: e.groupsLeft ?? 0, members: e.membersLeft ?? 0,
+        .map(e => ({ regId: e.regId, threadId: e.threadId, useId: e.useId, leaseId: e.leaseId, issuedAt: e.issuedAt, phase: e.phase, ...(e.proofNote ? { proofNote: e.proofNote } : {}), verdict: e.phase === "expired" ? "expired-evidence" : !e.lastVerdict || e.lastVerdict === "active" ? "pending" : e.lastVerdict, reason: e.reason, groups: e.groupsLeft ?? 0, members: e.membersLeft ?? 0,
           confidence: e.cwdClass === "thread-storage" ? "confirmed" as const : "candidate" as const, ...(e.confirmedSince !== undefined ? { since: e.confirmedSince } : {}), nextCheckAt: e.nextCheckAt, ...(e.lastAt !== undefined ? { lastAt: e.lastAt } : {}), source: "stored" as const }))
         .map(row => { const fresh = overlay.get(row.regId); return fresh ? { ...row, source: "fresh" as const, state: fresh.state, verdict: fresh.verdict, verdictReason: fresh.verdictReason, groups: fresh.groups, members: fresh.members, unconfirmed: fresh.unconfirmed, groupViews: fresh.groupViews, launcherGone: fresh.launcherGone, storedReason: row.reason, ...(fresh.evidence ? { evidence: fresh.evidence } : {}), reason: fresh.state === "present" && row.verdict === "pending" ? "observed-now" : fresh.reason ?? fresh.verdictReason, lastAt: fresh.at } : row; })
         .sort((a, b) => { const rank = (r: ReportRow) => ({ "live-thread": 0, "would-stop": 1, "wait-launcher": 2, "status-unknown": 3, pending: 4, active: 4 } as Record<string, number>)[r.verdict] ?? (r.state === "present" && (r.members > 0 || (r.unconfirmed ?? 0) > 0) ? 5 : 6); return rank(a) - rank(b) || (b.lastAt ?? issuedAt.get(b.regId) ?? 0) - (a.lastAt ?? issuedAt.get(a.regId) ?? 0); });
@@ -598,11 +623,11 @@ export function createOrphanManager(deps: ManagerDeps) {
       const count = (k: string) => entries.filter(e => kind(e) === k).length;
       out[hostId] = { at: m?.at ?? 0, ageMs: m?.at ? Math.max(0, deps.now() - m.at) : null, probeMs: m?.probeMs ?? 0, ...(m?.clock ? { clock: m.clock } : {}), ...(refreshStatus ? { lastRefresh: { ...refreshStatus, ...(refreshStatus.stampRev !== undefined ? { current: result ? refreshStatus.current : refreshStatus.stampRev === (stampRevisions.get(hostId) ?? 0) } : {}) } } : {}), registered: entries.length, overflow: registry.overflow[hostId] ?? 0,
         counters: { checked: entries.filter(e => e.checks > 0).length, clean: count("clean"), unknown: count("unknown"), live: count("live"), waitLauncher: count("waitLauncher"), wouldStop: count("wouldStop"), expired: count("expired"), pending: count("pending") },
-        pending: entries.filter(e => (e.phase === "issued" || e.phase === "bound") && (!e.lastVerdict || e.lastVerdict === "active")).map(e => ({ regId: e.regId, useId: e.useId, leaseId: e.leaseId, thread: e.threadId, phase: e.phase, issuedAt: e.issuedAt, reason: e.reason })),
+        pending: entries.filter(e => (e.phase === "issued" || e.phase === "bound") && (!e.lastVerdict || e.lastVerdict === "active")).map(e => ({ regId: e.regId, useId: e.useId, leaseId: e.leaseId, thread: e.threadId, phase: e.phase, issuedAt: e.issuedAt, reason: e.reason, ...(e.proofNote ? { proofNote: e.proofNote } : {}) })),
         candidates: rows.slice(0, REPORT_ROWS), skipped: Math.max(0, rows.length - REPORT_ROWS) };
     }
     return { mode: deps.mode(), hosts: out };
   }
-  return { load, register, sync, threadEnded, runDue, report, refresh, relevant, check, find, get entries() { return registry.entries; }, GRACE_MS };
+  return { load, register, bind, sync, threadEnded, runDue, report, refresh, relevant, check, find, get entries() { return registry.entries; }, GRACE_MS };
 }
 export type OrphanManager = ReturnType<typeof createOrphanManager>;

@@ -143,7 +143,7 @@ async function run(body: string, command: string, input = "", args: string[] = [
   const bb = join(dir, "bb"), log = join(dir, "log");
   await writeFile(bb, `#!/bin/sh\nprintf '%s\\n' "$*" >> "$LOG"\n${body}\n`); await chmod(bb, 0o755);
   const result = await runSh(["./slots-run.sh", ...args, "--est", "1m", "--job", "test", "--", "sh", "-c", command], {
-    cwd: import.meta.dirname, input, encoding: "utf8", env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, LOG: log, SLOTS_RUN_TEST_STEP: "0.01", ...extraEnv }, timeout: 30000,
+    cwd: import.meta.dirname, input, encoding: "utf8", env: { ...process.env, LOG: log, SLOTS_RUN_TEST_STEP: "0.01", ...extraEnv, PATH: `${dir}:${extraEnv.PATH ?? process.env.PATH}` }, timeout: 30000,
   });
   return { result, log: await readFile(log, "utf8") };
 }
@@ -154,9 +154,99 @@ it("passes stdin and command status and cleans up once", async () => {
 });
 const REG_ID = "reg-" + "q".repeat(24);
 const registering = (reply: string) => `case $2 in acquire) echo "use use-1 lease lease-2 renew 30 local-host host_local" ;; run) echo "${reply}" ;; esac`;
+it("asks the host to bind when ps cannot record a local process proof", async () => {
+  const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
+  const bin = await mkdtemp(join(tmpdir(), "slots-ps-")); dirs.push(bin);
+  await writeFile(join(bin, "ps"), "#!/bin/sh\nexit 1\n"); await chmod(join(bin, "ps"), 0o755);
+  const body = `case "$2" in acquire) echo "use use-1 lease lease-2 renew 30 local-host host_local" ;; run) case "$3" in register) echo "${REG_ID} host_local" ;; bind) exit 0 ;; esac ;; esac`;
+  const { result, log } = await run(body, "echo ran; exit 3", "", [], { HOME: home, PATH: `${bin}:${process.env.PATH}` });
+  expect(result.status).toBe(3); expect(result.stdout).toBe("ran\n");
+  expect(log).toMatch(/slots run bind --use use-1 --reg reg-q{24} --pid [0-9]+ --launcher [0-9]+ --why ps/);
+  expect(result.stderr).not.toContain("process proof not recorded");
+});
+it("warns once when the host refuses the missing proof while preserving command output and status", async () => {
+  const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
+  const bin = await mkdtemp(join(tmpdir(), "slots-ps-")); dirs.push(bin);
+  await writeFile(join(bin, "ps"), "#!/bin/sh\nexit 1\n"); await chmod(join(bin, "ps"), 0o755);
+  const body = `case "$2" in acquire) echo "use use-1 lease lease-2 renew 30 local-host host_local" ;; run) case "$3" in register) echo "${REG_ID} host_local" ;; bind) exit 1 ;; esac ;; esac`;
+  const { result } = await run(body, "echo ran; exit 7", "", [], { HOME: home, PATH: `${bin}:${process.env.PATH}` });
+  expect(result.status).toBe(7); expect(result.stdout).toBe("ran\n");
+  expect(result.stderr.match(/slots-run: process proof not recorded \(ps\); an abandoned process of this run will not be found/g)).toHaveLength(1);
+});
+it("times out a host bind and still starts the command", async () => {
+  const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
+  const bin = await mkdtemp(join(tmpdir(), "slots-ps-")); dirs.push(bin);
+  await writeFile(join(bin, "ps"), "#!/bin/sh\nexit 1\n"); await chmod(join(bin, "ps"), 0o755);
+  const body = `case "$2" in acquire) echo "use use-1 lease lease-2 renew 30 local-host host_local" ;; run) case "$3" in register) echo "${REG_ID} host_local" ;; bind) exec sleep 30 ;; esac ;; esac`;
+  const { result } = await run(body, "echo ran; exit 4", "", [], { HOME: home, PATH: `${bin}:${process.env.PATH}` });
+  expect(result.status).toBe(4); expect(result.stdout).toBe("ran\n");
+  expect(result.stderr.match(/process proof not recorded \(ps\)/g)).toHaveLength(1);
+});
+it("warns with unknown when the status file cannot be written", async () => {
+  const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
+  const bin = await mkdtemp(join(tmpdir(), "slots-ps-")); dirs.push(bin);
+  await writeFile(join(bin, "ps"), "#!/bin/sh\nexit 1\n"); await chmod(join(bin, "ps"), 0o755);
+  const { result } = await run(registering(`${REG_ID} host_local`), "echo ran; exit 4", "", [], { HOME: home, PATH: `${bin}:${process.env.PATH}`, SLOTS_RUN_TEST_PROOF_STATUS: join(home, "absent", "status") });
+  expect(result.status).toBe(4); expect(result.stdout).toBe("ran\n");
+  expect(result.stderr.match(/process proof not recorded \(unknown\)/g)).toHaveLength(1);
+});
+it("preserves a running command's successful SIGTERM status after host binding", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "slots-signal-")); dirs.push(dir);
+  const bb = join(dir, "bb"), log = join(dir, "log"), ready = join(dir, "ready");
+  await writeFile(join(dir, "ps"), "#!/bin/sh\nexit 1\n"); await chmod(join(dir, "ps"), 0o755);
+  await writeFile(bb, `#!/bin/sh\nprintf '%s\\n' "$*" >> "$LOG"\ncase "$2" in acquire) echo "use use-1 lease lease-2 renew 30 local-host host_local" ;; run) case "$3" in register) echo "${REG_ID} host_local" ;; bind) exit 0 ;; esac ;; esac\n`); await chmod(bb, 0o755);
+  const child = launch(["./slots-run.sh", "--est", "1m", "--job", "test", "--", "sh", "-c", 'trap "exit 0" TERM; : > "$READY"; while :; do sleep 0.1; done'], { cwd: import.meta.dirname, stdio: "ignore", env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, HOME: dir, LOG: log, READY: ready, SLOTS_RUN_TEST_STEP: "0.01" } });
+  const exited = new Promise<number | null>(resolve => child.once("exit", code => resolve(code)));
+  try { await waitFor(ready); process.kill(child.pid!, "SIGTERM"); expect(await within(exited, 10000)).toBe(0); }
+  finally { await reap([child]); }
+});
+it("stops the helper and bind call when interrupted during the handshake", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "slots-signal-")); dirs.push(dir);
+  const bb = join(dir, "bb"), log = join(dir, "log"), pidfile = join(dir, "bindpid");
+  await writeFile(join(dir, "ps"), "#!/bin/sh\nexit 1\n"); await chmod(join(dir, "ps"), 0o755);
+  await writeFile(bb, `#!/bin/sh\nprintf '%s\\n' "$*" >> "$LOG"\ncase "$2" in acquire) echo "use use-1 lease lease-2 renew 30 local-host host_local" ;; run) case "$3" in register) echo "${REG_ID} host_local" ;; bind) echo $$ > "$BINDPID"; exec sleep 30 ;; esac ;; esac\n`); await chmod(bb, 0o755);
+  const child = launch(["./slots-run.sh", "--est", "1m", "--job", "test", "--", "sh", "-c", "exit 0"], { cwd: import.meta.dirname, stdio: "ignore", env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, HOME: dir, LOG: log, BINDPID: pidfile, SLOTS_RUN_TEST_STEP: "0.01" } });
+  const exited = new Promise<number | null>(resolve => child.once("exit", code => resolve(code)));
+  let pid = 0;
+  for (let i = 0; i < 500 && !pid; i++) { pid = Number(await readFile(pidfile, "utf8").catch(() => "")) || 0; if (!pid) await sleep(20); }
+  try {
+    expect(pid).toBeGreaterThan(1); process.kill(child.pid!, "SIGTERM");
+    expect(await within(exited, 10000)).toBe(130); expect(await esrch(pid)).toBe("ESRCH");
+  } finally { if (pid > 1) try { process.kill(pid, "SIGKILL"); } catch { /* already ended */ } }
+});
+it("asks the host to bind when the runs directory cannot be created", async () => {
+  const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
+  await mkdir(join(home, ".bb-slots")); await writeFile(join(home, ".bb-slots", "runs"), "blocked");
+  const body = `case "$2" in acquire) echo "use use-1 lease lease-2 renew 30 local-host host_local" ;; run) case "$3" in register) echo "${REG_ID} host_local" ;; bind) exit 0 ;; esac ;; esac`;
+  const { result, log } = await run(body, "echo ran", "", [], { HOME: home });
+  expect(result.status).toBe(0); expect(result.stdout).toBe("ran\n");
+  expect(log).toMatch(/slots run bind .*--why runs-dir/);
+  expect(result.stderr).not.toContain("process proof not recorded");
+});
+it("asks the host to bind when the runs directory is read-only", async () => {
+  const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
+  const runs = join(home, ".bb-slots", "runs"); await mkdir(runs, { recursive: true }); await chmod(runs, 0o500);
+  const body = `case "$2" in acquire) echo "use use-1 lease lease-2 renew 30 local-host host_local" ;; run) case "$3" in register) echo "${REG_ID} host_local" ;; bind) exit 0 ;; esac ;; esac`;
+  try {
+    const { result, log } = await run(body, "echo ran", "", [], { HOME: home });
+    expect(result.status).toBe(0); expect(result.stdout).toBe("ran\n");
+    expect(log).toMatch(/slots run bind .*--why write/); expect(result.stderr).not.toContain("process proof not recorded");
+  } finally { await chmod(runs, 0o700); }
+});
+it("binds while the leader is alive before a command leaves a background child", async () => {
+  const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
+  const bin = await mkdtemp(join(tmpdir(), "slots-ps-")); dirs.push(bin);
+  await writeFile(join(bin, "ps"), "#!/bin/sh\nexit 1\n"); await chmod(join(bin, "ps"), 0o755);
+  const body = `case "$2" in acquire) echo "use use-1 lease lease-2 renew 30 local-host host_local" ;; run) case "$3" in register) echo "${REG_ID} host_local" ;; bind) kill -0 "$9" || exit 1 ;; esac ;; esac`;
+  const { result, log } = await run(body, "sleep 30 >/dev/null 2>&1 &", "", [], { HOME: home, PATH: `${bin}:${process.env.PATH}` });
+  const pid = Number(log.match(/slots run bind .*--pid (\d+)/)?.[1]);
+  try { expect(pid).toBeGreaterThan(1); expect(result.status).toBe(0); expect(result.stderr).not.toContain("process proof not recorded"); }
+  finally { if (pid > 1) { try { process.kill(-pid, "SIGKILL"); } catch { /* already ended */ } expect(await esrch(-pid)).toBe("ESRCH"); } }
+});
 it("runs a registered local command under a supervisor that leads its own process group, passes its status and stdin, and writes the launcher proof first", async () => {
   const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
   const { result, log } = await run(registering(`${REG_ID} host_local`), 'cat; ps -o pgid= -p $$; echo $$; exit 3', 'hi\n', [], { HOME: home, TZ: "Asia/Kolkata" });
+  expect(log).not.toContain("slots run bind");
   const [echoed, pgid, pid] = result.stdout.trim().split(/\s+/);
   expect(result.status).toBe(3); expect(echoed).toBe("hi"); expect(pid).not.toBe(pgid);
   expect(log).toContain("slots run register --use use-1");
@@ -328,16 +418,16 @@ it("the supervisor starts nothing for a wrapper that is already gone, and relays
   const pl = await SUPERVISOR(), home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
   const mark = join(home, "ran"), env = { ...process.env, HOME: home };
   // A pid that is not this process's: the caller was never the parent, as if the wrapper had died before the supervisor began.
-  const gone = spawnSync("perl", ["-e", pl, "execsup", REG_ID, "999999", "sh", "-c", `echo ran > ${mark}`], { env, encoding: "utf8" });
+  const gone = spawnSync("perl", ["-e", pl, "execsup", REG_ID, "999999", join(home, "status"), "sh", "-c", `echo ran > ${mark}`], { env, encoding: "utf8" });
   expect(gone.status).toBe(1);
   await expect(readFile(mark, "utf8")).rejects.toThrow(); await expect(readdir(join(home, ".bb-slots", "runs"))).rejects.toThrow();
-  const run = (command: string) => spawnSync("perl", ["-e", pl, "execsup", REG_ID, String(process.pid), "sh", "-c", command], { env, encoding: "utf8" });
+  const run = (command: string) => spawnSync("perl", ["-e", pl, "execsup", REG_ID, String(process.pid), join(home, "status"), "sh", "-c", command], { env, encoding: "utf8" });
   expect(run("exit 6").status).toBe(6);
   expect(run("kill -TERM $$").signal).toBe("SIGTERM");
   expect(run("kill -KILL $$").signal).toBe("SIGKILL");
   expect(run("echo $0 x; exit 0").stdout).toBe("sh x\n");
   expect(JSON.parse(await readFile(join(home, ".bb-slots", "runs", `${REG_ID}.json`), "utf8")).launcherPid).toBe(process.pid);
-  const missing = spawnSync("perl", ["-e", pl, "execsup", "reg-" + "z".repeat(24), String(process.pid), "/nonexistent/command"], { env, encoding: "utf8" });
+  const missing = spawnSync("perl", ["-e", pl, "execsup", "reg-" + "z".repeat(24), String(process.pid), join(home, "status"), "/nonexistent/command"], { env, encoding: "utf8" });
   expect(missing.status).toBe(127); expect(missing.stderr).toContain("cannot run /nonexistent/command");
 });
 /** The remote scenario of the spill test with a fake `slots run register`: the fake machine runs the runner locally under its own HOME. */
@@ -390,7 +480,7 @@ it("registers a remote run for its lease's machine and starts the command as the
   const [pid, pgid] = result.stdout.trim().split(/\s+/);
   expect(result.status).toBe(7); expect(pgid).toBe(pid);
   const log = await w.log();
-  expect(log).toContain("slots run register --use use-1 --host host_example"); expect(log).toMatch(/slots acquire .*--place auto/);
+  expect(log).toContain("slots run register --use use-1 --host host_example"); expect(log).not.toContain("slots run bind"); expect(log).toMatch(/slots acquire .*--place auto/);
   expect(result.stderr).toContain("running on");
   const proof = JSON.parse(await readFile(join(w.home, ".bb-slots", "runs", `${REG_ID}.json`), "utf8"));
   expect(proof).toMatchObject({ regId: REG_ID, uid: process.getuid!(), leaderPid: Number(pid), pgid: Number(pid) });
@@ -4375,7 +4465,7 @@ it("redacts existing unsafe names when Perl cannot execute them", async () => {
   const pl = await SUPERVISOR();
   for (const [name, content, mode] of [["not executable", "x", 0o644], ["missing interpreter", "#!/missing/interpreter\n", 0o755]] as const) {
     const path = join(dir, name); await writeFile(path, content); await chmod(path, mode);
-    for (const args of [["exec", path], ["execsup", "none", String(process.pid), path]]) {
+    for (const args of [["exec", path], ["execsup", "none", String(process.pid), join(dir, "status"), path]]) {
       const result = spawnSync("perl", ["-e", pl, ...args], { encoding: "utf8", timeout: 5000 });
       expect(result.status).toBe(127);
       expect(result.stderr).toContain("cannot run the command:");
