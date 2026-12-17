@@ -6,6 +6,7 @@ import { dispatchProject } from "./auto-dispatch";
 import { LEAD_A, LEAD_B, MANAGER, autoFixture, resetAuto, restoreAuto } from "./auto-fixture";
 import { recoverQueueStarts } from "./queue-starts";
 import { currentStay } from "./store";
+import { executorQueueWaiting } from "./start-queue";
 
 beforeEach(() => resetAuto());
 afterEach(async () => { restoreAuto(); await Promise.all(fixtures.splice(0).map((f) => f.dispose())); });
@@ -13,6 +14,33 @@ afterEach(async () => { restoreAuto(); await Promise.all(fixtures.splice(0).map(
 const startThread = (f: ReturnType<typeof autoFixture>, task: { id: string }, actor = MANAGER) => f.call("startNow", { taskId: task.id, launch: { kind: "thread" }, actor });
 
 describe("the dispatcher with leads", () => {
+  it("sends a planless backlog card and keeps its status when planning is required", async () => {
+    const f = autoFixture();
+    f.store.tasks.updateProject(f.tracker.id, { planning: "required" });
+    f.limit(null);
+    const card = f.card("Example", "todo");
+    f.db.prepare("UPDATE tasks SET status='backlog' WHERE id=?").run(card.id);
+    await f.addLead(card, LEAD_A);
+    f.auto(true);
+    await f.dispatch();
+    expect(f.sentTo(LEAD_A)).toBe(1);
+    expect(f.status(card)).toBe("backlog");
+  });
+
+  it("shows automatic start ahead of a reminder, but not for a paused card", async () => {
+    const f = autoFixture();
+    f.limit(null);
+    const card = f.card("Example", "todo");
+    f.db.prepare("UPDATE tasks SET status='backlog' WHERE id=?").run(card.id);
+    await f.addLead(card, LEAD_A);
+    await f.sweep();
+    expect(f.db.prepare("SELECT 1 FROM task_start_reminders WHERE task_id=?").get(card.id)).toBeDefined();
+    f.auto(true);
+    expect((await executorQueueWaiting(f.bb, f.tracker.id, f.store)).get(card.id)?.reason).toBe("auto_start");
+    f.db.prepare("INSERT INTO task_pauses(id, task_id, source, signal, thread_id, reason, started_at, applied) VALUES ('p1', ?, 'manual', 'manual', 'owner', 'pause', ?, 1)").run(card.id, new Date().toISOString());
+    expect((await executorQueueWaiting(f.bb, f.tracker.id, f.store)).get(card.id)?.reason).not.toBe("auto_start");
+  });
+
   it("does nothing while the switch is off, and starts the first eligible card as soon as it is turned on with a slot already free", async () => {
     const f = autoFixture();
     f.limit(2);

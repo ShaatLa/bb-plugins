@@ -19,6 +19,7 @@ import { inspectStartEligibility, removeStartedStartQueueCard } from "./start-el
 import { currentStay, managerOf, queuePhase, START_QUEUE, zoneOf } from "./store";
 import { inFlightQueueStart, unsettledQueueDelivery, unsettledText } from "./queue-starts";
 import { autoDispatchEnabled } from "./auto-settings";
+import { autoCardBlock } from "./auto-eligibility";
 import { repeatOn } from "./reminder-settings";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
@@ -183,9 +184,14 @@ export async function executorQueueWaiting(bb: BbPluginApi, projectId: string, s
     if (held) { const card = cards.find((entry) => entry.taskId === held.task_id); if (card) result.set(card.taskId, { reason: "delivery_held", detail: unsettledText(held, card.key) }); }
     const head = executorHead(db, projectId, threadId);
     if (!head) continue;
+    if (autoDispatchEnabled(db, projectId) && store) {
+      const block = autoCardBlock(db, store.tasks, head.taskId);
+      if (!block) result.set(head.taskId, { reason: "auto_start", detail: "starts automatically when a slot is free and the lead has no other active card" });
+      else result.set(head.taskId, { reason: "ready", detail: block });
+      continue;
+    }
     const row = reminderOf(db, head.taskId, head.stayId);
     if (row) { result.set(head.taskId, reminderLine(row)); continue; }
-    if (autoDispatchEnabled(db, projectId)) { result.set(head.taskId, { reason: "auto_start", detail: "starts automatically when a slot is free and the lead has no other active card" }); continue; }
     const projectLimit = projectHold(db, head.taskId, host.facts, host.verified);
     if (projectLimit) { result.set(head.taskId, { reason: "project_limit", detail: holdText(projectLimit.occupied, projectLimit.limit, projectLimit.unproven) }); continue; }
     const manager = await liveManager(bb, db, projectId).catch(() => ({ state: "live" as const }));

@@ -18,8 +18,8 @@ export type DeliveryProof =
   | { kind: "pending"; reason: string; requestId: string | null; turnId: string | null; queuedMessageId: string | null };
 
 /** One page of the history, and how many pages one check reads at most (a thread with more events than that keeps its hold, and says so, instead of guessing). */
-const PAGE = 200;
-const MAX_PAGES = 50;
+const PAGE = 100;
+const MAX_PAGES = 100;
 const pending = (reason: string, bound: { requestId?: string | null; turnId?: string | null; queuedMessageId?: string | null } = {}): DeliveryProof =>
   ({ kind: "pending", reason, requestId: bound.requestId ?? null, turnId: bound.turnId ?? null, queuedMessageId: bound.queuedMessageId ?? null });
 

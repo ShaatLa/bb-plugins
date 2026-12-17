@@ -3,7 +3,6 @@ import type { TasksApiStore } from "../api";
 import { RECAP_WAITING, UNANSWERED_QUESTION } from "../db/waiting-on-owner";
 import { recapGateHold } from "../plans/recap-gate";
 import { activeStart, cardFacts, unfinishedPredecessors } from "../schedule/store";
-import { effectiveInProgressStatus } from "../shared/workflow-policy";
 import { unsettledQueueDelivery } from "./queue-starts";
 import { currentStay, queuePhase, zoneOf } from "./store";
 
@@ -35,7 +34,5 @@ export function autoCardBlock(db: Database, tasks: TasksApiStore["tasks"], taskI
   if (stay && db.prepare<[string, string], { one: number }>("SELECT 1 AS one FROM queue_starts WHERE task_id=? AND stay=? AND state='sent'").get(taskId, stay)) return "the card was already started in this stay";
   if (db.prepare<[string, string], { one: number }>("SELECT 1 AS one FROM task_pauses WHERE task_id=? AND applied=1 AND signal<>'held' AND (until IS NULL OR until>?) LIMIT 1").get(taskId, new Date(nowMs).toISOString())) return "the card is paused";
   if (db.prepare<[string], { one: number }>(`SELECT 1 AS one FROM tasks t WHERE t.id=? AND (EXISTS (SELECT 1 FROM task_questions q WHERE q.task_id=t.id AND ${UNANSWERED_QUESTION}) OR ${RECAP_WAITING})`).get(taskId)) return "the card waits for an owner decision";
-  const task = tasks.getTask(taskId), project = task && tasks.getProject(task.projectId), target = project && effectiveInProgressStatus(project);
-  if (task && target && tasks.planGate(task, target)) return "the card's plan is not approved";
   return null;
 }

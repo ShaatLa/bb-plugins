@@ -129,6 +129,7 @@ export function createFakeThreads() {
         // Honors the paging the real list has: type filter, order, limit and the seq bounds. Both arrays grow in seq order.
         list: async ({ threadId, types, order = "desc", limit = "50", beforeSeq, afterSeq }: { threadId: string; types: string[]; order?: string; limit?: string; beforeSeq?: string; afterSeq?: string }) => {
           state.listCalls++;
+          if (Number(limit) > 100) throw new Error("HTTP 400: limit cannot exceed 100 events per request: read further pages with afterSeq or beforeSeq");
           state.eventReads.push(threadId);
           if (types.includes("turn/input/accepted")) state.acceptedCalls++;
           if (state.eventsGateOnce) { const gate = state.eventsGateOnce; state.eventsGateOnce = undefined; await gate; throw fault("history unavailable"); }

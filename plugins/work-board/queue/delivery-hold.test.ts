@@ -201,8 +201,8 @@ describe("the exact completion of a send in a busy thread", () => {
     await startThread(f, a);
     await f.sweep(); // binds the request and turn
     complete(f, LEAD_A);
-    // 50 pages of 200 newer completions of other turns: the exact one is beyond what a single check reads.
-    for (let index = 0; index < 50 * 200 + 5; index++) f.threads.hostEvents.push({ threadId: LEAD_A, seq: 100_000 + index, type: "turn/completed", data: {}, turnId: `turn_other_${index}` });
+    // 100 pages of 100 newer completions of other turns: the exact one is beyond what a single check reads.
+    for (let index = 0; index < 100 * 100 + 5; index++) f.threads.hostEvents.push({ threadId: LEAD_A, seq: 100_000 + index, type: "turn/completed", data: {}, turnId: `turn_other_${index}` });
     await expect(resolve(f, a)).rejects.toThrow(/longer than one check reads/);
     expect(hold(f)).toEqual(["open"]);
   });
