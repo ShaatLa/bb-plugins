@@ -208,6 +208,56 @@ export default async function plugin(bb: BbPluginApi) {
   function currentTimings(result: DashboardData) {
     return result.repositories.every((repo) => !repo.ciInsights || (repo.trends?.workflows?.every((workflow) => workflow.events) && repo.ciInsights.workflows.every((workflow) => workflow.events) && repo.ciInsights.timing.basis === "success" && repo.ciInsights.draftPolicy === "job-evidence-v1"));
   }
+  function parseStoredDashboard(data: string): DashboardData {
+    const parsed: unknown = JSON.parse(data);
+    const header = dashboardSchema.omit({ repositories: true }).parse(parsed);
+    const entries = z.object({ repositories: z.array(z.unknown()) }).parse(parsed).repositories;
+    const repositories = entries.flatMap((entry) => {
+      const row = dashboardSchema.shape.repositories.element.safeParse(entry);
+      return row.success ? [row.data] : [];
+    });
+    return { ...header, repositories };
+  }
+  function parseStoredHistories(data: string | Uint8Array): Record<string, HistoricalRecords> {
+    const entries = z.record(z.string(), z.unknown()).parse(JSON.parse(decompress(data)));
+    const histories: Record<string, HistoricalRecords> = {};
+    for (const [name, value] of Object.entries(entries)) {
+      const repo = repositorySchema.safeParse(name), records = historicalRecordsSchema.safeParse(value);
+      if (repo.success && records.success) histories[name] = records.data;
+    }
+    return histories;
+  }
+  function usable(repo: Metrics) {
+    return currentTimings({ repositories: [{ ...repo, projectName: null }], authSource: "anonymous", discoveryError: null });
+  }
+  function failedRequired(repo: Metrics) {
+    return (repo.ciOutcomes === null && repo.ci.error !== null) || repo.deployments.error !== null || repo.commitActivity.error !== null;
+  }
+  function rangeRecords(records: HistoricalRecords, range: DateRange): HistoricalRecords {
+    const contains = (date: string) => Date.parse(date) >= Date.parse(range.since) && Date.parse(date) <= Date.parse(range.until);
+    return { ...records, deployments: records.deployments.filter((row) => contains(row.created_at)), runs: records.runs.filter((row) => contains(row.created_at)), commits: records.commits.filter((row) => contains(row.committedDate)) };
+  }
+  function storeRows(selection: string, config: string, data: DashboardData, histories: Record<string, HistoricalRecords>, version: number, onlyMissing = false, allowed?: string[]): DashboardData | null {
+    if (version !== generation || controller.signal.aborted) return null;
+    const row = database.prepare("SELECT data, history FROM dashboard_snapshots WHERE selection = ? AND configuration = ?").get(selection, config) as { data: string; history: string | Uint8Array | null } | undefined;
+    let previous: DashboardData | null = null, stored: Record<string, HistoricalRecords> = {};
+    try { if (row) previous = parseStoredDashboard(row.data); } catch { /* Invalid older row. */ }
+    try { if (row?.history) stored = parseStoredHistories(row.history); } catch { /* Invalid older history. */ }
+    const repositories = (previous?.repositories ?? []).filter((item) => !allowed || allowed.includes(item.repository));
+    if (allowed) for (const name of Object.keys(stored)) if (!allowed.includes(name)) delete stored[name];
+    for (const item of data.repositories) {
+      const index = repositories.findIndex((entry) => entry.repository === item.repository);
+      if (onlyMissing && index >= 0 && usable(repositories[index])) continue;
+      if (index >= 0) repositories[index] = item; else repositories.push(item);
+      if (histories[item.repository]) stored[item.repository] = histories[item.repository];
+      else delete stored[item.repository];
+    }
+    const result = { ...data, repositories };
+    if (version !== generation || controller.signal.aborted) return null;
+    database.prepare("INSERT INTO dashboard_snapshots (selection, configuration, data, refreshed_at, history) VALUES (?, ?, ?, ?, ?) ON CONFLICT(selection) DO UPDATE SET configuration = excluded.configuration, data = excluded.data, refreshed_at = excluded.refreshed_at, history = excluded.history")
+      .run(selection, config, JSON.stringify(result), Date.now(), compress(JSON.stringify(stored)));
+    return result;
+  }
   function touchSnapshot(result: DashboardData, selection: string, config: string, touch = true) {
     if (touch) database.prepare("UPDATE dashboard_snapshots SET refreshed_at = ? WHERE selection = ? AND configuration = ?").run(Date.now(), selection, config);
     for (const repo of result.repositories) database.prepare("UPDATE repository_history SET last_used_at = ? WHERE repository = ? AND configuration = ?").run(Date.now(), repo.repository, config);
@@ -269,14 +319,25 @@ export default async function plugin(bb: BbPluginApi) {
     if (repo.quality?.state === "degraded") return { state: "degraded", reason: describeQuality(repo.quality), until: null, windows: repo.quality.windows };
     return { state: "ok", reason: null, until: null, windows: null };
   }
+  function repositorySet(values: Awaited<ReturnType<typeof settings.get>>): string[] {
+    const config = configuration(values);
+    if (repositoryList?.configuration === config) return repositoryList.names;
+    const names = splitRepositories(values.repository);
+    const shared = database.prepare("SELECT repository FROM repository_history WHERE configuration = ?").all(config) as { repository: string }[];
+    for (const row of shared) if (repositorySchema.safeParse(row.repository).success) names.push(row.repository);
+    const snapshots = database.prepare("SELECT data FROM dashboard_snapshots WHERE configuration = ? ORDER BY refreshed_at DESC LIMIT 8").all(config) as { data: string }[];
+    for (const row of snapshots) try { names.push(...parseStoredDashboard(row.data).repositories.map((repo) => repo.repository)); } catch { /* Invalid snapshot. */ }
+    return uniqueRepositories(names);
+  }
   async function joinRefresh(data: DashboardData, placeholders?: ReadonlySet<string>): Promise<DashboardData> {
-    const config = configuration(await settings.get());
-    const known = repositoryList?.configuration === config ? repositoryList.names : null;
+    const values = await settings.get();
+    const config = configuration(values);
+    const known = repositoryList?.configuration === config ? repositoryList.names : uniqueRepositories(splitRepositories(values.repository));
     // A configured repository with nothing stored is shown as a placeholder next to the completed ones, in configured order.
     const missing = known ? known.filter((name) => !data.repositories.some((repo) => repo.repository === name)) : [];
     const range = data.repositories[0]?.range ?? resolveRange(null);
     const all = [...data.repositories, ...missing.map((name) => ({ ...placeholderMetrics(name, range), projectName: null }))];
-    if (known) all.sort((a, b) => known.indexOf(a.repository) - known.indexOf(b.repository));
+    all.sort((a, b) => (known.indexOf(a.repository) < 0 ? Infinity : known.indexOf(a.repository)) - (known.indexOf(b.repository) < 0 ? Infinity : known.indexOf(b.repository)));
     const empty = (repo: Metrics) => repo.ciOutcomes === null && repo.ci.detail === "No data yet";
     return { ...data, repositories: all.map((repo) => ({ ...repo, refresh: refreshOf(config, repo, (placeholders?.has(repo.repository) ?? false) || empty(repo)) })) };
   }
@@ -293,35 +354,32 @@ export default async function plugin(bb: BbPluginApi) {
     if (recent && Date.now() - recent.at < 60_000 && !quota.usage().backgroundPause) return joinRefresh(recent.result);
     const histories: Record<string, HistoricalRecords> = {};
     const outcome: CollectOutcome = { deferred: new Set(), placeholders: new Set(), published: new Set() };
-    const request = collect(input, values, histories, force, version, outcome).then(async (result) => {
-      // An attempt that published nothing leaves the stored snapshot (updatedAt and refreshed_at included) as it is; placeholders are never stored.
-      // A failed Actions history (no outcomes) never replaces a stored good row either: the reader keeps the last good numbers and their times.
-      const failedRequired = result.repositories.some((repo) => !outcome.deferred.has(repo.repository) && ((repo.ciOutcomes === null && repo.ci.error !== null) || repo.deployments.error !== null || repo.commitActivity.error !== null));
-      const keepStored = failedRequired && !!database.prepare("SELECT 1 FROM dashboard_snapshots WHERE selection = ? AND configuration = ?").get(selection, config);
-      // A repository that has nothing yet is not stored (its placeholder is made on read): the completed ones are, whatever another one still waits for.
-      const completed: DashboardData = { ...result, repositories: result.repositories.filter((repo) => !outcome.placeholders.has(repo.repository)) };
-      if (!controller.signal.aborted && version === generation && !failedRequired && completed.repositories.length && result.repositories.some((repo) => !outcome.deferred.has(repo.repository))) {
-        const previousRow = database.prepare("SELECT data FROM dashboard_snapshots WHERE selection = ? AND configuration = ?").get(selection, config) as { data: string } | undefined;
-        const previous = previousRow ? dashboardSchema.parse(JSON.parse(previousRow.data)) : null;
-        const at = Date.now(), publishedAt = new Date(at).toISOString();
-        for (const repo of completed.repositories) {
-          repo.publishedAt = outcome.published.has(repo.repository) ? publishedAt : previous?.repositories.find((row) => row.repository === repo.repository)?.publishedAt ?? null;
-        }
-        database.prepare("INSERT INTO dashboard_snapshots (selection, configuration, data, refreshed_at, history) VALUES (?, ?, ?, ?, ?) ON CONFLICT(selection) DO UPDATE SET configuration = excluded.configuration, data = excluded.data, refreshed_at = excluded.refreshed_at, history = excluded.history")
-          .run(selection, config, JSON.stringify(completed), Date.now(), compress(JSON.stringify(histories)));
-        for (const repo of completed.repositories.filter((row) => outcome.published.has(row.repository))) {
-          const windows = repo.quality?.windows, backfill = runtimeFor(repo.repository).backfill;
-          bb.log.info(`published ${repo.repository} at ${publishedAt}: windows ${windows?.stored ?? 0}/${windows?.total ?? 0}, stale ${repo.quality?.staleWindows ?? 0}, backfill remaining ${backfill?.observed ? backfill.status.remaining : "unknown"}`);
-        }
-        // A history is reported only by a repository that completed a full collection.
-        if (result.repositories.length && Object.keys(histories).length === result.repositories.length) {
+    const commit = (repo: Metrics, records: HistoricalRecords, published: boolean, projectName: string | null, authSource: DashboardData["authSource"], discoveryError: string | null) => {
+      if (failedRequired(repo) || version !== generation || controller.signal.aborted) return;
+      const previous = database.prepare("SELECT data FROM dashboard_snapshots WHERE selection = ? AND configuration = ?").get(selection, config) as { data: string } | undefined;
+      let previousPublished: string | null = null;
+      try { if (previous) previousPublished = parseStoredDashboard(previous.data).repositories.find((item) => item.repository === repo.repository)?.publishedAt ?? null; } catch { /* Invalid older row. */ }
+      const publishedAt = published ? new Date().toISOString() : previousPublished;
+      repo.publishedAt = publishedAt;
+      const entry = { ...repo, projectName, publishedAt };
+      if (!storeRows(selection, config, { repositories: [entry], authSource, discoveryError }, { [repo.repository]: records }, version)) return;
+      if (published) {
+        const windows = repo.quality?.windows, backfill = runtimeFor(repo.repository).backfill;
+        bb.log.info(`published ${repo.repository} at ${publishedAt}: windows ${windows?.stored ?? 0}/${windows?.total ?? 0}, stale ${repo.quality?.staleWindows ?? 0}, backfill remaining ${backfill?.observed ? backfill.status.remaining : "unknown"}`);
+      }
+    };
+    const request = collect(input, values, histories, force, version, outcome, commit).then(async (result) => {
+      if (version === generation && !controller.signal.aborted) {
+        if (result.repositories.length && !result.repositories.some(failedRequired) && Object.keys(histories).length === result.repositories.length) {
           for (const [stale, entry] of recentFull) if (Date.now() - entry.at >= 60_000) recentFull.delete(stale);
           recentFull.set(key, { at: Date.now(), result });
         }
-        // shortcut: retain eight recent ranges; increase if revisiting more ranges becomes common.
         clean();
       }
-      if (keepStored && !force) return (await snapshotRead(input, false)) ?? result;
+      if (!force && result.repositories.some(failedRequired)) {
+        const saved = await snapshotRead(input, false);
+        if (saved) return { ...result, repositories: result.repositories.map((repo) => failedRequired(repo) ? saved.repositories.find((item) => item.repository === repo.repository) ?? repo : repo) };
+      }
       return result;
     });
     pending.set(pendingKey, request);
@@ -358,7 +416,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (!discoveryError) projectIds = linked;
     return { names: uniqueRepositories(repositories), projectNames, discoveryError };
   }
-  async function collect(input: RangeInput, values: Awaited<ReturnType<typeof settings.get>>, histories: Record<string, HistoricalRecords>, force: boolean, version: number, outcome: CollectOutcome): Promise<DashboardData> {
+  async function collect(input: RangeInput, values: Awaited<ReturnType<typeof settings.get>>, histories: Record<string, HistoricalRecords>, force: boolean, version: number, outcome: CollectOutcome, commit: (repo: Metrics, records: HistoricalRecords, published: boolean, projectName: string | null, authSource: DashboardData["authSource"], discoveryError: string | null) => void): Promise<DashboardData> {
     const range = resolveRange(input);
     markDeep(range);
     const { names, projectNames, discoveryError } = await discover(values);
@@ -371,7 +429,7 @@ export default async function plugin(bb: BbPluginApi) {
       repositories: await Promise.all(names.map(async (repo) => {
         const projectName = projectNames.get(repo.toLowerCase()) ?? null;
         try {
-          return { ...await collectRepository(repo, input, range, values, token, force, version, projectName, source, (records) => { histories[repo] = records; outcome.published.add(repo); }, names), projectName };
+          return { ...await collectRepository(repo, input, range, values, token, force, version, projectName, source, (records) => { histories[repo] = records; outcome.published.add(repo); }, (metrics, records, published) => commit(metrics, records, published, projectName, source, discoveryError), names), projectName };
         } catch (error) {
           // One repository waiting for budget must not hold back the others: it keeps its stored numbers (or, on a first run, a placeholder).
           if (!(error instanceof QuotaDeferred)) throw error;
@@ -452,7 +510,7 @@ export default async function plugin(bb: BbPluginApi) {
    * One attempt per repository, cache path included: a selection that arrives while another runs waits for it and looks again when it settles, and only the one that
    * finds no flight registers its own, synchronously, before anything else awaits. Everything after (gate, stored state, plan, requests) runs under that flight.
    */
-  async function collectRepository(repository: string, input: RangeInput, range: DateRange, values: Awaited<ReturnType<typeof settings.get>>, token: string | undefined, force: boolean, version: number, projectName: string | null, authSource: DashboardData["authSource"], onHistory: (records: HistoricalRecords) => void, order: string[]): Promise<Metrics> {
+  async function collectRepository(repository: string, input: RangeInput, range: DateRange, values: Awaited<ReturnType<typeof settings.get>>, token: string | undefined, force: boolean, version: number, projectName: string | null, authSource: DashboardData["authSource"], onHistory: (records: HistoricalRecords) => void, onComplete: (metrics: Metrics, records: HistoricalRecords, published: boolean) => void, order: string[]): Promise<Metrics> {
     const key = JSON.stringify([version, configuration(values), repository]);
     for (let running = repositoryPending.get(key); running; running = repositoryPending.get(key)) await running.catch((error) => { if (!(error instanceof QuotaDeferred)) throw error; });
     let settleFlight!: { resolve: (metrics: Metrics) => void; reject: (error: unknown) => void };
@@ -460,7 +518,7 @@ export default async function plugin(bb: BbPluginApi) {
     flight.catch(() => { /* Waiting selections read the outcome themselves. */ });
     repositoryPending.set(key, flight);
     try {
-      const metrics = await collectRepositoryLocked(repository, input, range, values, token, force, version, projectName, authSource, onHistory, order);
+      const metrics = await collectRepositoryLocked(repository, input, range, values, token, force, version, projectName, authSource, onHistory, onComplete, order);
       settleFlight.resolve(metrics);
       return metrics;
     } catch (error) {
@@ -468,7 +526,7 @@ export default async function plugin(bb: BbPluginApi) {
       throw error;
     } finally { if (repositoryPending.get(key) === flight) repositoryPending.delete(key); }
   }
-  async function collectRepositoryLocked(repository: string, input: RangeInput, range: DateRange, values: Awaited<ReturnType<typeof settings.get>>, token: string | undefined, force: boolean, version: number, projectName: string | null, authSource: DashboardData["authSource"], onHistory: (records: HistoricalRecords) => void, order: string[]): Promise<Metrics> {
+  async function collectRepositoryLocked(repository: string, input: RangeInput, range: DateRange, values: Awaited<ReturnType<typeof settings.get>>, token: string | undefined, force: boolean, version: number, projectName: string | null, authSource: DashboardData["authSource"], onHistory: (records: HistoricalRecords) => void, onComplete: (metrics: Metrics, records: HistoricalRecords, published: boolean) => void, order: string[]): Promise<Metrics> {
     const config = configuration(values);
     const gateId = gateKey(config, repository);
     const ttl = values.refreshSeconds * 1000;
@@ -498,6 +556,7 @@ export default async function plugin(bb: BbPluginApi) {
       const classified = () => source.records.runs.reduce((count, run) => count + (run.draftDeferred === undefined ? 0 : 1), 0), before = classified();
       const metrics = await loadMetrics(repository, token, controller.signal, asOf, { metrics: source.metrics, records: source.records }, undefined, { request, draftRules: draftRules(values), carriedSources: source.carried, onProgress: progress, onWarning: (message) => { if (canWrite()) bb.log.warn(`Dashboard metrics for ${repository}: ${message}`); } });
       if (canWrite() && classified() !== before) database.prepare("UPDATE repository_history SET data = ? WHERE repository = ? AND configuration = ?").run(compress(JSON.stringify(source)), repository, config);
+      onComplete(metrics, rangeRecords(source.records, asOf), false);
       return metrics;
     }
     let start = Date.parse(range.since), finish = Date.parse(range.until);
@@ -552,7 +611,9 @@ export default async function plugin(bb: BbPluginApi) {
             })();
           }
           // Range snapshots store only records covered by their own captions.
-          onHistory({ ...records, deployments: records.deployments.filter((row) => Date.parse(row.created_at) >= Date.parse(range.since) && Date.parse(row.created_at) <= Date.parse(range.until)), runs: records.runs.filter((row) => Date.parse(row.created_at) >= Date.parse(range.since) && Date.parse(row.created_at) <= Date.parse(range.until)), commits: records.commits.filter((row) => Date.parse(row.committedDate) >= Date.parse(range.since) && Date.parse(row.committedDate) <= Date.parse(range.until)) });
+          const selectedRecords = rangeRecords(records, range);
+          onHistory(selectedRecords);
+          onComplete(metrics, selectedRecords, true);
           attemptProgress.delete(gateId);
           gates.delete(gateId);
           failures.delete(gateId);
@@ -1023,55 +1084,55 @@ export default async function plugin(bb: BbPluginApi) {
   /** The stored snapshot for a selection, rebuilt from the shared history when its own row is missing; `touch` false leaves refreshed_at of an existing row alone. */
   async function snapshotRead(input: RangeInput, touch: boolean): Promise<DashboardData | null> {
     resolveRange(input);
-    const version = generation;
-    const values = await settings.get();
+    const version = generation, values = await settings.get();
     if (version !== generation) return null;
-    const config = configuration(values);
-    const row = database.prepare("SELECT data FROM dashboard_snapshots WHERE selection = ? AND configuration = ?")
-      .get(selectionKey(input), config) as { data: string } | undefined;
-    if (row) {
-      const cached = dashboardSchema.parse(JSON.parse(row.data));
-      if (currentTimings(cached)) return touchSnapshot(cached, selectionKey(input), config, touch);
-    }
-    const candidates = database.prepare("SELECT selection, data, history FROM dashboard_snapshots WHERE configuration = ? AND history IS NOT NULL ORDER BY refreshed_at DESC LIMIT 8")
-      .all(config) as { selection: string; data: string; history: string | Uint8Array }[];
-    const common = database.prepare("SELECT data FROM repository_history WHERE configuration = ?").all(config) as { data: string | Uint8Array }[];
-    const known = repositoryList?.configuration === config ? repositoryList.names : null;
-    const shared = common.flatMap((row) => { try { return [historySchema.parse(JSON.parse(decompress(row.data)))]; } catch { return []; } }).filter((row) => !known || known.includes(row.metrics.repository));
-    if (shared.length) candidates.unshift({ selection: "", data: JSON.stringify({ repositories: shared.map((row) => ({ ...row.metrics, range: row.coverage, projectName: row.projectName ?? null })), authSource: shared[0].authSource ?? "anonymous", discoveryError: null }), history: JSON.stringify(Object.fromEntries(shared.map((row) => [row.metrics.repository, row.records]))) });
-    const carriedBy = new Map(shared.map((row) => [row.metrics.repository, row.carried]));
-    for (const candidate of candidates) {
-      const source = dashboardSchema.parse(JSON.parse(candidate.data));
-      const histories = z.record(repositorySchema, historicalRecordsSchema).parse(JSON.parse(decompress(candidate.history)));
-      const ranges = source.repositories.map((repo) => {
-        try { return resolveRange(input, new Date(repo.range.until)); } catch { return null; }
-      });
-      if (source.repositories.length === 0 || source.repositories.some((repo, index) => {
-        const range = ranges[index];
-        return !histories[repo.repository] || !range || Date.parse(range.since) < Date.parse(repo.range.since) || Date.parse(range.until) > Date.parse(repo.range.until);
-      })) continue;
-      const result: DashboardData = {
-        ...source,
-        repositories: await Promise.all(source.repositories.map(async (repo, index) => ({
-          ...await loadMetrics(repo.repository, undefined, controller.signal, ranges[index]!, { metrics: repo, records: histories[repo.repository] }, undefined, { localOnly: true, draftRules: draftRules(values), carriedSources: candidate.selection === "" ? carriedBy.get(repo.repository) : carriedOf(repo) }),
-          projectName: repo.projectName, publishedAt: row ? dashboardSchema.parse(JSON.parse(row.data)).repositories.find((item) => item.repository === repo.repository)?.publishedAt ?? null : null,
-        }))),
-      };
-      if (version !== generation || controller.signal.aborted) return null;
-      const latest = database.prepare("SELECT data FROM dashboard_snapshots WHERE selection = ? AND configuration = ?")
-        .get(selectionKey(input), config) as { data: string } | undefined;
-      if (latest) {
-        const cached = dashboardSchema.parse(JSON.parse(latest.data));
-        if (currentTimings(cached)) return touchSnapshot(cached, selectionKey(input), config, touch);
+    const config = configuration(values), selection = selectionKey(input), names = repositorySet(values);
+    const authoritative = repositoryList?.configuration === config;
+    const row = database.prepare("SELECT data FROM dashboard_snapshots WHERE selection = ? AND configuration = ?").get(selection, config) as { data: string } | undefined;
+    let exact: DashboardData | null = null;
+    try { if (row) exact = parseStoredDashboard(row.data); } catch { /* Invalid snapshot. */ }
+    const seed = exact?.repositories.filter((repo) => usable(repo) && (!authoritative || names.includes(repo.repository))) ?? [];
+    if (exact && names.every((name) => seed.some((repo) => repo.repository === name)) && seed.length === exact.repositories.length) return touchSnapshot(exact, selection, config, touch);
+    const candidates = database.prepare("SELECT selection, data, history FROM dashboard_snapshots WHERE configuration = ? AND history IS NOT NULL ORDER BY refreshed_at DESC LIMIT 8").all(config) as { selection: string; data: string; history: string | Uint8Array }[];
+    const missing = names.filter((name) => !seed.some((repo) => repo.repository === name));
+    const common = (database.prepare("SELECT repository, data FROM repository_history WHERE configuration = ?").all(config) as { repository: string; data: string | Uint8Array }[]).filter((entry) => missing.includes(entry.repository));
+    const shared = common.flatMap((entry) => { try { return [historySchema.parse(JSON.parse(decompress(entry.data)))]; } catch { return []; } });
+    if (shared.length) candidates.unshift({ selection: "", data: JSON.stringify({ repositories: shared.map((entry) => ({ ...entry.metrics, range: entry.coverage, projectName: entry.projectName ?? null })), authSource: shared[0].authSource ?? "anonymous", discoveryError: null }), history: JSON.stringify(Object.fromEntries(shared.map((entry) => [entry.metrics.repository, entry.records]))) });
+    const carriedBy = new Map(shared.map((entry) => [entry.metrics.repository, entry.carried]));
+    const parsedCandidates = candidates.flatMap((candidate) => {
+      try { return [{ ...candidate, source: parseStoredDashboard(candidate.data), records: undefined as ReturnType<typeof parseStoredHistories> | undefined, invalid: false }]; }
+      catch { return []; }
+    });
+    const rebuilt: DashboardData["repositories"] = [], histories: Record<string, HistoricalRecords> = {};
+    let base = exact;
+    for (const name of missing) {
+      for (const candidate of parsedCandidates) {
+        const { source } = candidate;
+        const repo = source.repositories.find((item) => item.repository === name);
+        if (!repo || candidate.invalid) continue;
+        if (!candidate.records) {
+          try { candidate.records = parseStoredHistories(candidate.history); }
+          catch { candidate.invalid = true; continue; }
+        }
+        const records = candidate.records;
+        if (!records[name]) continue;
+        let range: DateRange;
+        try { range = resolveRange(input, new Date(repo.range.until)); } catch { continue; }
+        if (Date.parse(range.since) < Date.parse(repo.range.since) || Date.parse(range.until) > Date.parse(repo.range.until)) continue;
+        const metrics = await loadMetrics(name, undefined, controller.signal, range, { metrics: repo, records: records[name] }, undefined, { localOnly: true, draftRules: draftRules(values), carriedSources: candidate.selection === "" ? carriedBy.get(name) : carriedOf(repo) });
+        rebuilt.push({ ...metrics, projectName: repo.projectName, publishedAt: exact?.repositories.find((item) => item.repository === name)?.publishedAt ?? null });
+        histories[name] = rangeRecords(records[name], range);
+        base ??= source;
+        break;
       }
-      database.prepare("UPDATE dashboard_snapshots SET refreshed_at = ? WHERE selection = ?").run(Date.now(), candidate.selection);
-      database.prepare("INSERT INTO dashboard_snapshots (selection, configuration, data, refreshed_at) VALUES (?, ?, ?, ?) ON CONFLICT(selection) DO UPDATE SET configuration = excluded.configuration, data = excluded.data, refreshed_at = excluded.refreshed_at, history = NULL")
-        .run(selectionKey(input), config, JSON.stringify(result), Date.now());
-      touchSnapshot(result, selectionKey(input), config, touch);
-      clean();
-      return result;
     }
-    return null;
+    if (version !== generation || controller.signal.aborted || !base) return null;
+    const obsolete = authoritative && exact?.repositories.some((repo) => !names.includes(repo.repository));
+    if (!rebuilt.length && !obsolete) return seed.length && exact ? touchSnapshot({ ...exact, repositories: seed }, selection, config, false) : null;
+    const result = storeRows(selection, config, { ...base, repositories: rebuilt }, histories, version, true, authoritative ? names : undefined);
+    if (!result) return null;
+    clean();
+    return touchSnapshot({ ...result, repositories: result.repositories.filter(usable) }, selection, config, touch);
   }
   const handlers: PluginRpcHandlers<typeof rpcContract> = {
     async signals(input) {

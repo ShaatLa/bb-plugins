@@ -76,7 +76,8 @@ test("removes repositories no longer configured from raw history, range snapshot
         database.prepare("INSERT INTO github_responses VALUES (?, ?, ?, ?)").run(JSON.stringify(["config", path]), "{}", Date.now(), Date.now());
       }
     }
-    cleanupCache(database, ["ACME/WIDGETS"]);
+    database.prepare("INSERT INTO dashboard_snapshots (selection, configuration, data, refreshed_at) VALUES (?, ?, ?, ?)").run("empty", "config", JSON.stringify({ repositories: [] }), Date.now());
+    cleanupCache(database, ["ACME/WIDGETS", "acme/other"]);
     expect(database.prepare("SELECT repository FROM repository_history").all()).toEqual([{ repository: "acme/widgets" }]);
     expect(database.prepare("SELECT selection FROM dashboard_snapshots").all()).toEqual([{ selection: "acme/widgets" }]);
     expect(database.prepare("SELECT COUNT(*) AS count FROM github_responses").get()).toEqual({ count: 2 });

@@ -109,7 +109,7 @@ export function cleanupCache(database: Database, activeRepositories?: string[], 
       for (const row of database.prepare("SELECT rowid, data FROM dashboard_snapshots").all() as { rowid: number; data: string }[]) {
         try {
           const names = (JSON.parse(row.data).repositories as { repository: string }[]).map((repo) => repo.repository.toLowerCase());
-          if (names.length !== active.size || names.some((name) => !active.has(name))) removed += database.prepare("DELETE FROM dashboard_snapshots WHERE rowid = ?").run(row.rowid).changes;
+          if (!names.length || names.some((name) => !active.has(name))) removed += database.prepare("DELETE FROM dashboard_snapshots WHERE rowid = ?").run(row.rowid).changes;
         } catch { removed += database.prepare("DELETE FROM dashboard_snapshots WHERE rowid = ?").run(row.rowid).changes; }
       }
       for (const row of database.prepare("SELECT rowid, cache_key FROM github_responses").all() as { rowid: number; cache_key: string }[]) {
