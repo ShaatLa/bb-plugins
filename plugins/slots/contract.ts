@@ -366,7 +366,9 @@ export interface StatusView extends StatusSnapshot {
   orphans?: OrphanReport;
 }
 export interface SlotsError {
-  code: "invalid-input" | "not-found" | "forbidden" | "capacity" | "gate-closed" | "port-in-use" | "transferred" | "in-use";
+  code: "invalid-input" | "not-found" | "forbidden" | "capacity" | "gate-closed" | "port-in-use" | "transferred" | "in-use"
+    /** `bb slots mirror recover` only: the machine runs an older Slots, did not answer in time, or could not be reached. */
+    | "unknown_method" | "timeout" | "unreachable";
   message: string; readings?: GateReadings;
 }
 export type Result<T> = { ok: true; data: T; warning?: string } | { ok: false; error: SlotsError };
@@ -436,6 +438,8 @@ export interface RpcMethods {
   runRegister: { input: { threadId: string; useId: string; hostId?: string }; output: Result<{ regId: string | null; hostId?: string; reason?: string }> };
   orphans: { input: Record<string, never>; output: Result<OrphanReport> };
   orphansRefresh: { input: { hostId?: string }; output: Result<OrphanReport> };
+  /** CLI only (`bb slots mirror recover`), not an agent tool: lists the unreturned markers of a machine, plans (read only) or recovers one mirror key into a verified backup. */
+  mirrorRecover: { input: { hostId: string; mode: "list" | "plan" | "apply"; key?: string }; output: Result<import("./mirror-recover-schema.js").MirrorRecoverOutput> };
   windowCheck: { input: { hostId: string; leaseId?: string }; output: Result<import("./window-check.js").WindowResult> };
   localModelReadiness: { input: { hostId: string; device: string }; output: Result<LocalModelReadiness> };
   settingsRead: { input: Record<string, never>; output: Result<SettingsFormView> };

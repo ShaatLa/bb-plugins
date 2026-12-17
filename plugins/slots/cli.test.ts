@@ -2,6 +2,11 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { orphanLines, renderResult, registerCli } from "./cli.js";
 import type { Invoke } from "./server.js";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { worktreeHash } from "./mirror-recover-render.js";
 
 // Virtual clock: sleeping advances Date.now() instead of waiting.
 vi.mock("node:timers/promises", () => ({
@@ -213,4 +218,135 @@ it("renders the fresh source and observation state", () => {
   const row = { regId: "reg-example", threadId: "thr_example", useId: "use-example", phase: "issued" as const, verdict: "active", reason: "use-active", groups: 0, members: 0, confidence: "candidate" as const, nextCheckAt: null, source: "fresh" as const, state: "gone" as const };
   const report = { mode: "report" as const, hosts: { host_example: { at: 1000, ageMs: 0, probeMs: 0, registered: 1, overflow: 0, counters: { checked: 0, clean: 0, unknown: 0, live: 0, waitLauncher: 0, wouldStop: 0, expired: 0, pending: 1 }, candidates: [row], skipped: 0 } } };
   expect(orphanLines(report).join("\n")).toContain("(fresh gone)");
+});
+
+// --- bb slots mirror recover ---
+
+const RKEY = (h: string, git = false) => `${h}${git ? "-git" : ""}`;
+const marker = (key: string, nonce: string, over: Record<string, unknown> = {}) => ({ key, nonce, ageSeconds: 90_000, attempt: "term_abcdefghij", state: "skipped", expired: false, blocksRuns: true, ...over });
+const plan = (key: string, over: Record<string, unknown> = {}) => ({ result: "plan", key, markerCount: 1, markers: [marker(key, "abc")], ignored: [], changed: { count: 1, bytes: 5 }, deleted: { count: 0 }, paths: [{ path: "new.txt", type: "f", size: 5 }], pathsTruncated: false,
+  deletedPaths: [], deletedTruncated: false, resultFolders: 1, resultBytes: 3, plannedBytes: 70_000, freeBytes: 5e9, backupFolder: `/home/x/.bb-slots/recovery/${key}-<yyyymmdd-hhmmss>-<random>`, checks: [{ code: "busy", ok: true, detail: "no runner holds the mirror" }], ready: true, ...over });
+const applied = (key: string) => ({ result: "applied", key, backup: `/home/x/.bb-slots/recovery/${key}-20260101-000000-abcdef`, changed: { count: 1, bytes: 5 }, deleted: { count: 0 }, copied: { files: 3, bytes: 8 }, markersRemoved: ["abc"], markersKept: [], residual: "RESIDUAL" });
+const refusal = (code: string) => ({ result: "refused", code, detail: "why not", backup: null });
+async function recoverRun(argv: string[], answers: Record<string, (p: any) => unknown>, cwd?: string) {
+  const host = createFakePluginHost({ pluginId: "slots", sdk: { system: { config: async () => ({ primaryHostId: "local" }) } } });
+  const calls: any[] = [];
+  const invoke = vi.fn(async (method: string, params: any) => {
+    calls.push({ method, ...params });
+    const answer = answers[`${params.mode}`] ?? (() => ({ ok: false, error: { code: "invalid-input", message: "unexpected" } }));
+    return answer(params);
+  });
+  registerCli(host.bb, invoke as Invoke);
+  const out = await host.harness.behavior.runCli(["mirror", "recover", ...argv], { threadId: "a", ...(cwd ? { cwd } : {}) });
+  await host.harness.lifecycle.dispose();
+  return { out, calls };
+}
+const ok = (data: unknown) => ({ ok: true, data });
+function gitWorktree() {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "slots-cli-wt-")));
+  execFileSync("git", ["init", "-q", root]); mkdirSync(join(root, "pkg", "deep"), { recursive: true });
+  return { root, sub: join(root, "pkg", "deep"), h: worktreeHash(root), done: () => rmSync(root, { recursive: true, force: true }) };
+}
+const H = "host_example";
+it("refuses without a key or worktree unless --dry-run, and never asks the machine", async () => {
+  const { out, calls } = await recoverRun(["--host", H], {});
+  expect(out.exitCode).toBe(1); expect(out.stdout).toContain("only --dry-run"); expect(calls).toEqual([]);
+});
+it.each([
+  [["--host", H, "--key", "xyz"], "--key is 16 hexadecimal digits"],
+  [["--host", H, "--key", "0123456789abcdef", "--worktree"], "choose --key or --worktree"],
+  [["--host", H, "--key", "0123456789abcdef", "/some/path"], "a path goes with --worktree"],
+  [["--host", H, "--dry-run", "/some/path"], "a path goes with --worktree"],
+])("validates the arguments: %j", async (argv, message) => {
+  const { out, calls } = await recoverRun(argv, {}); expect(out.exitCode).toBe(1); expect(out.stdout).toContain(message); expect(calls).toEqual([]);
+});
+it("lists the old markers of a machine for --dry-run alone, and says which block runs", async () => {
+  const list = { result: "list", total: 2, markers: [marker("0123456789abcdef", "abc"), marker("fedcba9876543210-git", "def", { blocksRuns: false, expired: true, ageSeconds: 9 * 86400, state: "packed" })] };
+  const { out, calls } = await recoverRun(["--host", H, "--dry-run"], { list: () => ok(list) });
+  expect(calls).toEqual([{ method: "mirrorRecover", hostId: H, mode: "list" }]);
+  expect(out.exitCode).toBe(0); expect(out.stdout).toContain("2 unreturned markers"); expect(out.stdout).toContain("1 blocks runs");
+  expect(out.stdout).toMatch(/0123456789abcdef\.unreturned\.abc .*BLOCKS runs from this worktree/); expect(out.stdout).toMatch(/fedcba9876543210-git\.unreturned\.def .*does not block runs \(expired/);
+  const json = await recoverRun(["--host", H, "--dry-run", "--json"], { list: () => ok(list) });
+  expect(JSON.parse(json.out.stdout)).toEqual({ ok: true, data: [list] });
+});
+it("plans with --dry-run and applies without it, for one key", async () => {
+  const k = "0123456789abcdef";
+  const dry = await recoverRun(["--host", H, "--key", k, "--dry-run"], { plan: p => ok(plan(p.key)), apply: () => { throw new Error("must not apply"); } });
+  expect(dry.calls).toEqual([{ method: "mirrorRecover", hostId: H, mode: "plan", key: k }]); expect(dry.out.exitCode).toBe(0);
+  expect(dry.out.stdout).toContain("nothing was changed"); expect(dry.out.stdout).toContain("new.txt"); expect(dry.out.stdout).toContain("all pass now");
+  const real = await recoverRun(["--host", H, "--key", k], { apply: p => ok(applied(p.key)) });
+  expect(real.calls).toEqual([{ method: "mirrorRecover", hostId: H, mode: "apply", key: k }]);
+  expect(real.out.stdout).toContain(`Backup: /home/x/.bb-slots/recovery/${k}-20260101-000000-abcdef`); expect(real.out.stdout).toContain("RESIDUAL"); expect(real.out.exitCode).toBe(0);
+});
+it("resolves the top-level folder of a subdirectory and recovers both keys of the worktree, each reported on its own", async () => {
+  const wt = gitWorktree();
+  try {
+    const keys = [RKEY(wt.h), RKEY(wt.h, true)];
+    const answers = { list: () => ok({ result: "list", total: 3, markers: [marker(keys[0]!, "abc"), marker(keys[1]!, "def"), marker("ffffffffffffffff", "zzz")] }), apply: (p: any) => ok(applied(p.key)), plan: (p: any) => ok(plan(p.key)) };
+    const real = await recoverRun(["--host", H, "--worktree", wt.sub], answers);
+    expect(real.calls.map(c => `${c.mode}${c.key ? ` ${c.key}` : ""}`)).toEqual(["list", `apply ${keys[0]}`, `apply ${keys[1]}`]);
+    expect(real.out.stdout.match(/Backup: /g)).toHaveLength(2);
+    const cwd = await recoverRun(["--host", H, "--worktree", "--dry-run"], answers, wt.sub);   // the current directory is the default
+    expect(cwd.calls.map(c => `${c.mode}${c.key ? ` ${c.key}` : ""}`)).toEqual(["list", `plan ${keys[0]}`, `plan ${keys[1]}`]);
+    const one = await recoverRun(["--host", H, "--worktree", wt.root], { ...answers, list: () => ok({ result: "list", total: 1, markers: [marker(keys[1]!, "def")] }) });
+    expect(one.calls.map(c => c.key)).toEqual([undefined, keys[1]]);
+    const none = await recoverRun(["--host", H, "--worktree", wt.root], { list: () => ok({ result: "list", total: 1, markers: [marker("ffffffffffffffff", "zzz")] }) });
+    expect(none.out).toMatchObject({ exitCode: 0 }); expect(none.out.stdout).toContain("No unreturned marker for this worktree"); expect(none.calls).toHaveLength(1);
+    // more markers than the list shows: both keys are asked about directly, and an answer of "no marker" is not an error
+    const many = await recoverRun(["--host", H, "--worktree", wt.root], { list: () => ok({ result: "list", total: 500, markers: [marker("ffffffffffffffff", "zzz")] }), apply: (p: any) => ok(p.key === keys[0] ? applied(p.key) : refusal("no-marker")) });
+    expect(many.calls.map(c => c.key)).toEqual([undefined, keys[0], keys[1]]); expect(many.out.stdout.match(/Backup: /g)).toHaveLength(1); expect(many.out.exitCode).toBe(0);
+  } finally { wt.done(); }
+});
+it("resolves an explicit relative worktree path from the caller's directory, not the plugin process's", async () => {
+  const wt = gitWorktree();
+  try {
+    expect(process.cwd()).not.toBe(wt.root);
+    const keys = [RKEY(wt.h), RKEY(wt.h, true)];
+    const answers = { list: () => ok({ result: "list", total: 1, markers: [marker(keys[0]!, "abc")] }), plan: (p: any) => ok(plan(p.key)) };
+    const rel = await recoverRun(["--host", H, "--worktree", "pkg/deep", "--dry-run"], answers, wt.root);
+    expect(rel.calls.map(c => c.key)).toEqual([undefined, keys[0]]); expect(rel.out.exitCode).toBe(0);
+    const up = await recoverRun(["--host", H, "--worktree", "../..", "--dry-run"], answers, wt.sub);
+    expect(up.calls.map(c => c.key)).toEqual([undefined, keys[0]]);
+    const abs = await recoverRun(["--host", H, "--worktree", wt.sub, "--dry-run"], answers, tmpdir());
+    expect(abs.calls.map(c => c.key)).toEqual([undefined, keys[0]]);
+    const outside = await recoverRun(["--host", H, "--worktree", "pkg/deep", "--dry-run"], answers, tmpdir());   // the same relative path from another directory is not this worktree
+    expect(outside.out.exitCode).toBe(1); expect(outside.calls).toEqual([]);
+  } finally { wt.done(); }
+});
+it("keeps what an earlier key did when a later host call fails, in text and in JSON", async () => {
+  const wt = gitWorktree();
+  try {
+    const keys = [RKEY(wt.h), RKEY(wt.h, true)];
+    const answers = {
+      list: () => ok({ result: "list", total: 2, markers: [marker(keys[0]!, "abc"), marker(keys[1]!, "def")] }),
+      apply: (p: any) => p.key === keys[0] ? ok(applied(p.key)) : ({ ok: false, error: { code: "unreachable", message: "outcome unconfirmed: the answer of that machine was lost, so markers may be partly or fully removed" } }),
+    };
+    const text = await recoverRun(["--host", H, "--worktree", wt.root], answers);
+    expect(text.out.exitCode).toBe(1);
+    expect(text.out.stdout).toContain(`Backup: /home/x/.bb-slots/recovery/${keys[0]}-20260101-000000-abcdef`);
+    expect(text.out.stdout).toContain(`Stopped at ${keys[1]}: outcome unconfirmed`); expect(text.out.stdout).toContain("partly or fully removed");
+    const json = JSON.parse((await recoverRun(["--host", H, "--worktree", wt.root, "--json"], answers)).out.stdout);
+    expect(json).toMatchObject({ ok: false, error: { code: "unreachable" }, key: keys[1], completed: [{ result: "applied", key: keys[0], backup: `/home/x/.bb-slots/recovery/${keys[0]}-20260101-000000-abcdef` }] });
+    // a first-key failure has nothing to keep and prints the message alone
+    const first = await recoverRun(["--host", H, "--key", keys[0]!], { apply: () => ({ ok: false, error: { code: "timeout", message: "timed out" } }) });
+    expect(first.out).toMatchObject({ exitCode: 1, stdout: "timed out" });
+  } finally { wt.done(); }
+});
+it("says that a path outside a git worktree is a usage error", async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "slots-cli-nogit-")));
+  try { const { out, calls } = await recoverRun(["--host", H, "--worktree", dir], {}); expect(out.exitCode).toBe(1); expect(out.stdout).toContain("not in a git worktree"); expect(calls).toEqual([]); }
+  finally { rmSync(dir, { recursive: true, force: true }); }
+});
+it("exits 1 and says nothing was removed when the recovery is refused; a dry run that only shows a failing check exits 0", async () => {
+  const k = "0123456789abcdef";
+  const refused = await recoverRun(["--host", H, "--key", k], { apply: () => ok(refusal("writer-possible")) });
+  expect(refused.out.exitCode).toBe(1); expect(refused.out.stdout).toContain("Refused (writer-possible)"); expect(refused.out.stdout).toContain("Nothing was removed.");
+  const dry = await recoverRun(["--host", H, "--key", k, "--dry-run"], { plan: p => ok(plan(p.key, { ready: false, checks: [{ code: "writer-possible", ok: false, detail: "something changed 3 s ago" }] })) });
+  expect(dry.out.exitCode).toBe(0); expect(dry.out.stdout).toContain("REFUSES writer-possible"); expect(dry.out.stdout).toContain("not all pass now");
+});
+it("prints one line for a machine with an older Slots and for an unknown machine, and changes nothing", async () => {
+  const old = await recoverRun(["--host", H, "--dry-run"], { list: () => ({ ok: false, error: { code: "unknown_method", message: "that machine runs an older Slots without this command; update Slots there. Nothing was changed" } }) });
+  expect(old.out.exitCode).toBe(1); expect(old.out.stdout).toBe("that machine runs an older Slots without this command; update Slots there. Nothing was changed");
+  const unknown = await recoverRun(["--host", "nope", "--dry-run"], { list: () => ({ ok: false, error: { code: "invalid-input", message: "unknown-host" } }) });
+  expect(unknown.out).toMatchObject({ exitCode: 1, stdout: "unknown-host" });
 });

@@ -776,6 +776,554 @@ if ($mode eq "icheck") {
   $res = 0 if !defined $res && ($@ // "") eq "over\n";
   print !defined $res ? "unknown" : $res ? "same" : "changed", "\n"; exit 0;
 }
+# recover list | plan <key> | apply <key>: the explicit recovery of an unreturned mirror (README, "Recovering an unreturned mirror"). It works only under
+# $HOME/.bb-slots and prints one JSON line. list and plan are read only: they take no lock and create nothing. apply takes the locks of the runner,
+# saves what exists only in the mirror (and the result folders of the markers) into a new folder under ~/.bb-slots/recovery, verifies that folder, and
+# only then removes the markers of the key; no file of the mirror or of a result folder is ever removed. The SLOTS_RUN_TEST_RECOVER_* variables
+# are test hooks; the host entry starts this helper with HOME and PATH alone, so they cannot be set through it.
+my $RC_QUIET = (defined $ENV{SLOTS_RUN_TEST_RECOVER_QUIET} && $ENV{SLOTS_RUN_TEST_RECOVER_QUIET} =~ /\A[0-9]{1,4}\z/) ? 0 + $ENV{SLOTS_RUN_TEST_RECOVER_QUIET} : 120;
+my $RC_GAP = (defined $ENV{SLOTS_RUN_TEST_RECOVER_GAP} && $ENV{SLOTS_RUN_TEST_RECOVER_GAP} =~ /\A[0-9]{1,3}\z/) ? 0 + $ENV{SLOTS_RUN_TEST_RECOVER_GAP} : 5;
+my $RC_MAX_BYTES = (defined $ENV{SLOTS_RUN_TEST_RECOVER_MAX} && $ENV{SLOTS_RUN_TEST_RECOVER_MAX} =~ /\A[0-9]{1,10}\z/) ? 0 + $ENV{SLOTS_RUN_TEST_RECOVER_MAX} : 2 * 1024 * 1024 * 1024;
+my $RC_SPACE_MARGIN = 1024 * 1024 * 1024;
+# The helper must end by itself before the host kills it at its bound; the removal phase starts only with this much of the bound left.
+my $RC_BOUND = (defined $ENV{SLOTS_RUN_TEST_RECOVER_BOUND} && $ENV{SLOTS_RUN_TEST_RECOVER_BOUND} =~ /\A[0-9]{1,4}\z/) ? 0 + $ENV{SLOTS_RUN_TEST_RECOVER_BOUND} : 600;
+my $RC_REMOVE_MARGIN = 30;
+my $RC_MARKERS_MAX = 50;
+my $RC_BACKUP;
+sub rc_num { my ($v) = @_; my $x = 0 + $v; return bless \$x, "RcNum" }
+sub rc_bool { my ($v) = @_; my $x = $v ? 1 : 0; return bless \$x, "RcBool" }
+# Every string that leaves this helper holds printable ASCII only, so the output is bounded and never carries a control character.
+sub rc_str { my ($s) = @_; $s = "" unless defined $s; $s =~ s/[^\x20-\x7e]/?/g; return $s }
+sub rc_clip { my ($s, $n) = @_; $s = rc_str($s); return length($s) > $n ? substr($s, 0, $n) : $s }
+# A lossless form for the lists written into the backup: a backslash is doubled and every byte outside printable ASCII is \xNN.
+sub rc_q { my ($s) = @_; $s =~ s/\\/\\\\/g; $s =~ s/([^\x20-\x7e])/sprintf("\\x%02x", ord($1))/ge; return $s }
+sub rc_js_s { my ($s) = @_; $s = rc_str($s); $s =~ s/([\\"])/\\$1/g; return "\"$s\"" }
+sub rc_js {
+  my ($v) = @_;
+  return "null" unless defined $v;
+  my $r = ref $v;
+  return "[" . join(",", map { rc_js($_) } @$v) . "]" if $r eq "ARRAY";
+  return "{" . join(",", map { rc_js_s($_) . ":" . rc_js($v->{$_}) } sort keys %$v) . "}" if $r eq "HASH";
+  return $$v if $r eq "RcNum";
+  return ($$v ? "true" : "false") if $r eq "RcBool";
+  return rc_js_s($v);
+}
+sub rc_refuse { my ($code, $detail) = @_; return { result => "refused", code => $code, detail => rc_clip($detail, 300), backup => defined $RC_BACKUP ? rc_clip($RC_BACKUP, 300) : undef } }
+sub rc_paths {
+  my $h = $ENV{HOME};
+  return { work => undef, ret => undef, rec => undef, home => undef } unless defined $h && length $h;
+  my $hn = norm_path($h);
+  return { work => undef, ret => undef, rec => undef, home => undef } unless defined $hn;
+  return { home => $hn, work => managed_root("$hn/.bb-slots/work", 0), ret => managed_root("$hn/.bb-slots/returns", 0), rec => "$hn/.bb-slots/recovery" };
+}
+# The attempt a marker names: exactly one attempt= line of the shape the runner writes (the same rule as the marker mode), or undef.
+sub rc_attempt {
+  my ($p) = @_;
+  open(my $fh, "<", $p) or return undef;
+  binmode $fh;
+  my ($bytes, $chunk) = ("", "");
+  while (1) {
+    my $n = sysread($fh, $chunk, 8192);
+    return undef unless defined $n;
+    last if $n == 0;
+    $bytes .= $chunk;
+    return undef if length($bytes) > 65536;
+  }
+  close $fh;
+  my @a = grep { /^attempt=/ } split /\n/, $bytes, -1;
+  return (@a == 1 && $a[0] =~ /\Aattempt=(term_[a-z0-9]{10})\z/) ? $1 : undef;
+}
+# The state of the result folder of an attempt, read the way the runner reads it before it refuses a run: none and packed (with every part) let a run
+# through, everything else keeps the mirror. Returns the state and the lines of the summary.
+sub rc_state {
+  my ($w, $att) = @_;
+  return ("missing", {}) unless defined $att && defined $w->{ret};
+  my $ur = "$w->{ret}/$att/ret";
+  my %m;
+  if (open(my $f, "<", "$ur.meta")) {
+    binmode $f;
+    my $t = do { local $/; <$f> };
+    close $f;
+    $t = "" unless defined $t;
+    for my $l (split /\n/, $t, -1) { push @{$m{$1}}, $2 if $l =~ /\A(status|parts|del|ended)=(.*)\z/ }
+  }
+  my $st = $m{status} // [];
+  return ("missing", \%m) unless @$st;
+  return ("unknown", \%m) if @$st > 1;
+  my $s = $st->[0];
+  return ("none", \%m) if $s eq "none";
+  if ($s eq "packed") {
+    my $pt = $m{parts} // [];
+    return ("unreadable", \%m) unless @$pt == 1 && $pt->[0] =~ /\A[0-9]+\z/;
+    for (my $i = 1; $i <= $pt->[0]; $i++) { return ("incomplete", \%m) unless -f "$ur.$i" }
+    my $d = $m{del} // [];
+    return ("incomplete", \%m) if @$d == 1 && $d->[0] eq "1" && !-f "$ur.del";
+    return ("packed", \%m);
+  }
+  return ($s eq "skipped" || $s eq "failed") ? ($s, \%m) : ("unknown", \%m);
+}
+sub rc_marker {
+  my ($w, $name, $now) = @_;
+  my ($key, $nonce) = $name =~ /\A([0-9a-f]{16}(?:-git)?)\.unreturned\.([a-z0-9]+)\z/;
+  my $p = "$w->{work}/$name";
+  my %i = (name => $name, key => $key, nonce => $nonce, path => $p, state => "ignored", attempt => undef, expired => 0, regular => 0, link => 0, blocks => 0, age => 0, ended => undef, rdir => undef);
+  my @l = lstat($p);
+  return { %i, gone => 1 } unless @l;
+  $i{link} = (-l _) ? 1 : 0;
+  @i{qw(dev ino size mtime)} = @l[0, 1, 7, 9];
+  $i{age} = $now - $l[9]; $i{age} = 0 if $i{age} < 0;
+  $i{expired} = $i{age} >= 8 * 86400 ? 1 : 0;
+  my @s = stat($p);
+  $i{regular} = (@s && -f _) ? 1 : 0;
+  return \%i unless $i{regular};
+  $i{attempt} = rc_attempt($p);
+  my ($state, $meta) = rc_state($w, $i{attempt});
+  $i{state} = $state;
+  if (defined $meta->{ended} && @{$meta->{ended}} == 1 && $meta->{ended}[0] =~ /\A[0-9]{1,12}\z/) { $i{ended} = 0 + $meta->{ended}[0] }
+  $i{blocks} = (!$i{expired} && $state ne "none" && $state ne "packed") ? 1 : 0;
+  if (defined $i{attempt} && defined $w->{ret}) { my $d = "$w->{ret}/$i{attempt}"; my @d = lstat($d); $i{rdir} = $d if @d && -d _ && !-l _ }
+  return \%i;
+}
+sub rc_markers {
+  my ($w, $key) = @_;
+  return () unless defined $w->{work};
+  my $now = time;
+  my @names = sort grep { defined $key ? /\A\Q$key\E\.unreturned\.[a-z0-9]+\z/ : /\A[0-9a-f]{16}(?:-git)?\.unreturned\.[a-z0-9]+\z/ } list_dir($w->{work});
+  return grep { !$_->{gone} } map { rc_marker($w, $_, $now) } @names;
+}
+sub rc_marker_view {
+  my ($m) = @_;
+  return { key => $m->{key}, nonce => rc_clip($m->{nonce}, 32), ageSeconds => rc_num($m->{age}), attempt => $m->{attempt}, state => $m->{state}, expired => rc_bool($m->{expired}), blocksRuns => rc_bool($m->{blocks}) };
+}
+# The scan of a mirror against its baseline (<key>.snap, written before the command ran) with the rules of the diff mode, but read only.
+sub rc_load_snap {
+  my ($p) = @_;
+  my @l = lstat($p);
+  return undef unless @l && -f _ && !-l _;
+  open(my $i, "<", $p) or return undef;
+  binmode $i;
+  my %old; my $ok = 1;
+  { local $/ = "\0";
+    while (defined(my $ty = <$i>)) {
+      my $h = <$i>; my $r = <$i>;
+      unless (defined $r && $ty =~ /\0\z/ && $h =~ /\0\z/ && $r =~ /\0\z/) { $ok = 0; last }
+      chomp $ty; chomp $h; chomp $r;
+      unless (($ty eq "f" || $ty eq "l") && length $r) { $ok = 0; last }
+      $old{$r} = [$ty, $h];
+    }
+  }
+  close $i;
+  return $ok ? \%old : undef;
+}
+sub rc_scan {
+  my ($mirror, $old) = @_;
+  my (@chg, %seen);
+  walk($mirror, sub {
+    my ($r, $t) = @_;
+    return if $t eq "d";
+    $seen{$r} = 1;
+    my ($ty, $h) = ent("$mirror/$r", $t);
+    my $o = $old->{$r};
+    if (!$o || $o->[0] ne $ty || $o->[1] ne $h) { my @s = lstat("$mirror/$r"); push @chg, { path => $r, type => $ty, hash => $h, size => (@s && -f _ ? $s[7] : 0) } }
+  });
+  my @del = sort grep { !$seen{$_} } keys %$old;
+  @chg = sort { $a->{path} cmp $b->{path} } @chg;
+  return (\@chg, \@del);
+}
+# Bytes and files of a folder, links not followed; the last value is 1 when something could not be read.
+sub rc_tree_size {
+  my ($p) = @_;
+  my ($bytes, $files, $bad) = (0, 0, 0);
+  my $rec; $rec = sub {
+    my ($d) = @_;
+    opendir(my $h, $d) or do { $bad = 1; return };
+    my @e = grep { $_ ne "." && $_ ne ".." } readdir $h; closedir $h;
+    for my $e (@e) {
+      my @s = lstat("$d/$e") or do { $bad = 1; next };
+      if (-d _ && !-l _) { $rec->("$d/$e") } else { $bytes += $s[7] if -f _; $files++ }
+    }
+  };
+  $rec->($p);
+  return ($bytes, $files, $bad);
+}
+# The newest st_ctime (a user cannot set it back, mtime can be) over the mirror by the walk rules plus its directories, the result folders and the markers.
+sub rc_newest_ctime {
+  my ($mirror, $rdirs, $markers) = @_;
+  my ($n, $bad) = (0, 0);
+  # Fractional seconds: a write in the same second as an earlier newest change must still show as a different value.
+  require Time::HiRes;
+  my $see = sub { my @s = Time::HiRes::lstat($_[0]); if (@s) { $n = $s[10] if $s[10] > $n } else { $bad = 1 } };
+  $see->($mirror);
+  my $rec; $rec = sub {
+    my ($dir, $all) = @_;
+    opendir(my $h, $dir) or do { $bad = 1; return };
+    my @e = grep { $_ ne "." && $_ ne ".." && ($all || ($_ ne ".git" && $_ ne "node_modules")) } readdir $h;
+    closedir $h;
+    for my $e (@e) {
+      my @s = Time::HiRes::lstat("$dir/$e") or do { $bad = 1; next };
+      $n = $s[10] if $s[10] > $n;
+      $rec->("$dir/$e", $all) if -d _ && !-l _;
+    }
+  };
+  $rec->($mirror, 0);
+  for my $d (@$rdirs) { $see->($d); $rec->($d, 1) }
+  $see->($_) for @$markers;
+  return ($n, $bad);
+}
+# One listing of this users processes: any open file or working directory under one of the prefixes is a writer that may still be there.
+# The listing is read as a stream, line by line, and never kept: on a busy desktop it is several MB, and only the helper bound limits it.
+# Returns "clear", "hit" or "unknown" and a detail. An empty answer or a status other than 0 or 1 is "unknown"; status 1 with a listing is a normal answer.
+sub rc_lsof {
+  my (@prefix) = @_;
+  my $pid = open(my $p, "-|", "lsof", "-n", "-P", "-w", "-u", $<, "-Fpfn");
+  return ("unknown", "lsof could not be started") unless $pid;
+  my ($cur, $hit, $lines, $bad, $procs, $files, $names, $open) = (0, undef, 0, 0, 0, 0, 0, 0);
+  while (defined(my $l = <$p>)) {
+    $lines++;
+    chomp $l;
+    # Only the three requested field kinds are valid: a process record, then its file records, each with a name.
+    if ($l =~ /\Ap([0-9]+)\z/) { $cur = $1; $procs++; $open = 1; next }
+    if ($l =~ /\Af.+\z/s) { if ($open) { $files++ } else { $bad = 1 } next }
+    unless ($l =~ /\An(.*)\z/s && $open) { $bad = 1; next }
+    $names++;
+    next if $cur == $$;
+    my $name = $1;
+    for my $x (@prefix) { if ($name eq $x || index($name, "$x/") == 0) { $hit = "process $cur holds " . rc_clip($name, 120) unless defined $hit } }
+  }
+  close $p;
+  my $code = $? >> 8; my $sig = $? & 127;
+  return ("unknown", "lsof ended abnormally") if $sig || $code > 1;
+  return ("unknown", "lsof gave no answer") unless $lines;
+  return ("unknown", "the lsof answer is not a listing of processes with files and names") if $bad || !$procs || !$files || !$names;
+  return defined $hit ? ("hit", $hit) : ("clear", "no process of this user has an open file or working directory there");
+}
+# Evidence, not proof, that no writer is left: stamps of the runs, a quiet period of the whole tree, and no process holding it. Returns 1 or 0, a detail, and the newest ctime seen.
+sub rc_writer {
+  my ($c) = @_;
+  for my $m (@{$c->{regular}}) {
+    next if defined $m->{ended};
+    return (0, "the run of marker $m->{nonce} never stamped an end and its marker is younger than 2 hours", undef) if $m->{age} < 7200;
+  }
+  my @rd = map { $_->{dir} } @{$c->{rfolders}};
+  my @mk = map { $_->{path} } @{$c->{regular}};
+  return (0, "something there changed while the files were being listed and read, so what was saved could miss it", undef) if $c->{scanMoved};
+  my ($n1, $b1) = rc_newest_ctime($c->{mirror}, \@rd, \@mk);
+  return (0, "part of the mirror could not be read, so quiet cannot be shown", undef) if $b1;
+  return (0, "something there changed after the files were listed and read, so what was saved could miss it", undef) if $n1 != $c->{ctime0};
+  my $age = int(time - $n1);
+  return (0, "something there changed $age s ago; it must be quiet for $RC_QUIET s", undef) if $age < $RC_QUIET;
+  my @pre = map { Cwd::abs_path($_) } grep { defined } ($c->{mirror}, @rd);
+  my ($st, $why) = rc_lsof(grep { defined } @pre);
+  return (0, $why, undef) unless $st eq "clear";
+  sleep $RC_GAP if $RC_GAP;
+  my ($n2, $b2) = rc_newest_ctime($c->{mirror}, \@rd, \@mk);
+  return (0, "the mirror changed while it was checked", undef) if $b2 || $n2 != $n1;
+  return (1, "quiet for $age s and no process holds it", $n1);
+}
+sub rc_free_bytes {
+  my ($path) = @_;
+  while (length $path && !-d $path) { $path =~ s{/[^/]*\z}{}; }
+  return undef unless length $path;
+  my $pid = open(my $p, "-|", "df", "-Pk", $path) or return undef;
+  my @lines = <$p>;
+  return undef unless close($p);
+  for my $l (reverse @lines) { return $1 * 1024 if $l =~ /\A.*?\s+\d+\s+\d+\s+(\d+)\s+\d+%\s+\S/ }
+  return undef;
+}
+# What a recovery of this key would do now, from the files only; or a refusal.
+sub rc_compute {
+  my ($w, $key) = @_;
+  return { refuse => ["unsafe", "the work folder ~/.bb-slots/work is missing or goes through a link"] } unless defined $w->{work};
+  my @all = rc_markers($w, $key);
+  my @reg = grep { $_->{regular} } @all;
+  my @ign = grep { !$_->{regular} } @all;
+  return { refuse => ["no-marker", "this key has no unreturned marker on this machine"] } unless @reg;
+  return { refuse => ["too-many-markers", scalar(@reg) . " markers of this key are more than the $RC_MARKERS_MAX one recovery handles; recover by hand (README, Recovering an unreturned mirror)"] } if @reg > $RC_MARKERS_MAX;
+  return { refuse => ["marker-link", "a marker of this key is a link; remove it by hand if it is yours"] } if grep { $_->{link} } @reg;
+  my $mirror = "$w->{work}/$key";
+  my @ms = lstat($mirror);
+  return { refuse => ["no-mirror", "the mirror of this key is missing"] } unless @ms && -d _ && !-l _;
+  my $old = rc_load_snap("$w->{work}/$key.snap");
+  return { refuse => ["no-baseline", "the baseline of the mirror (<key>.snap) is missing or unreadable, so the files only in the mirror cannot be told"] } unless $old;
+  # The inventory and the hashing can take long, so they are bracketed: the newest change time of the whole set is read before them and again after, and a
+  # write to any file in between (even one already read) shows as a different value. rc_writer then requires the first quiet-period sample to be that same value.
+  my (%rseen, @rdirs);
+  for my $m (@reg) { push @rdirs, $m->{rdir} if defined $m->{rdir} && !$rseen{$m->{rdir}}++ }
+  my @mpaths = map { $_->{path} } @reg;
+  my ($ctime0, $bad0) = rc_newest_ctime($mirror, \@rdirs, \@mpaths);
+  my ($chg, $del) = rc_scan($mirror, $old);
+  rc_hook("AFTER_SCAN");
+  my (%seen, @rf);
+  for my $m (@reg) {
+    next unless defined $m->{rdir} && !$seen{$m->{rdir}}++;
+    my ($b, $f, $bad) = rc_tree_size($m->{rdir});
+    push @rf, { dir => $m->{rdir}, attempt => $m->{attempt}, bytes => $b, files => $f, bad => $bad };
+  }
+  my ($cb, $rb, $db) = (0, 0, 0);
+  $cb += $_->{size} for @$chg;
+  $rb += $_->{bytes} for @rf;
+  $db += length(rc_q($_)) + 1 for @$del;
+  my $listing = 0; $listing += length(rc_q($_->{path})) + 40 for @$chg;
+  my $mb = 0; $mb += $_->{size} for @reg;
+  my ($ctime1, $bad1) = rc_newest_ctime($mirror, \@rdirs, \@mpaths);
+  return { mirror => $mirror, ctime0 => $ctime0, scanMoved => ($bad0 || $bad1 || $ctime1 != $ctime0) ? 1 : 0, markers => \@all, regular => \@reg, ignored => \@ign, changed => $chg, deleted => $del, rfolders => \@rf, changedBytes => $cb, resultBytes => $rb,
+    planned => $cb + $rb + $db + $listing + $mb + 65536, old => $old };
+}
+sub rc_plan_view {
+  my ($w, $key, $c, $checks) = @_;
+  my @paths = map { { path => rc_clip($_->{path}, 80), type => $_->{type}, size => rc_num($_->{size}) } } @{$c->{changed}}[0 .. (@{$c->{changed}} > 200 ? 199 : $#{$c->{changed}})];
+  my @dp = map { rc_clip($_, 80) } @{$c->{deleted}}[0 .. (@{$c->{deleted}} > 20 ? 19 : $#{$c->{deleted}})];
+  my @mk = map { rc_marker_view($_) } @{$c->{regular}}[0 .. (@{$c->{regular}} > 20 ? 19 : $#{$c->{regular}})];
+  my @ig = map { rc_clip($_->{nonce}, 32) } @{$c->{ignored}}[0 .. (@{$c->{ignored}} > 20 ? 19 : $#{$c->{ignored}})];
+  my $free = rc_free_bytes($w->{rec});
+  my $ready = !grep { !$_->{ok} } @$checks;
+  return { result => "plan", key => $key, markers => \@mk, markerCount => rc_num(scalar @{$c->{regular}}), ignored => \@ig,
+    changed => { count => rc_num(scalar @{$c->{changed}}), bytes => rc_num($c->{changedBytes}) }, deleted => { count => rc_num(scalar @{$c->{deleted}}) },
+    paths => \@paths, pathsTruncated => rc_bool(@{$c->{changed}} > 200), deletedPaths => \@dp, deletedTruncated => rc_bool(@{$c->{deleted}} > 20),
+    resultFolders => rc_num(scalar @{$c->{rfolders}}), resultBytes => rc_num($c->{resultBytes}), plannedBytes => rc_num($c->{planned}), freeBytes => defined $free ? rc_num($free) : undef,
+    backupFolder => rc_clip("$w->{rec}/$key-<yyyymmdd-hhmmss>-<random>", 300),
+    checks => [ map { { code => $_->{code}, ok => rc_bool($_->{ok}), detail => rc_clip($_->{detail}, 300) } } @$checks ], ready => rc_bool($ready) };
+}
+# Without a lock: is a runner holding the mirror? The kernel lock is tried and let go at once; a legacy lock directory counts as a runner unless it is the plain
+# leftover of a dead runner of this version (a real directory with nothing but the marker), which apply takes over under the kernel lock.
+sub rc_busy_probe {
+  my ($base, $key) = @_;
+  my $fp = "$base/$key.flock";
+  my @l = lstat($fp);
+  if (@l) {
+    return (1, "the lock file is a link or not a regular file") unless -f _ && !-l _;
+    sysopen(my $f, $fp, O_RDONLY | O_NOFOLLOW | O_NONBLOCK) or return (1, "the lock file cannot be opened");
+    my @a = stat($f); my @b = lstat($fp);
+    return (1, "the lock file was replaced") unless @a && @b && $a[0] == $b[0] && $a[1] == $b[1];
+    return (1, "a runner holds the mirror lock") unless flock($f, LOCK_EX | LOCK_NB);
+  }
+  my $lk = "$base/$key.lock";
+  my @d = lstat($lk);
+  if (@d) {
+    return (1, "the legacy lock is not a plain directory") unless -d _ && !-l _;
+    my @e = list_dir($lk);
+    return (1, "a runner holds the legacy lock") unless @e == 1 && $e[0] eq "flock-owner" && -f "$lk/flock-owner" && !-l "$lk/flock-owner";
+  }
+  return (0, "no runner holds the mirror");
+}
+sub rc_checks {
+  my ($w, $key, $c, $busy) = @_;
+  my @r;
+  push @r, { code => "busy", ok => !$busy->[0], detail => $busy->[1] };
+  push @r, { code => "no-baseline", ok => 1, detail => "the baseline of the mirror is readable" };
+  my ($ok, $why, $ctime) = rc_writer($c);
+  push @r, { code => "writer-possible", ok => $ok, detail => $why };
+  my $free = rc_free_bytes($w->{rec});
+  my $need = $c->{planned} + $RC_SPACE_MARGIN;
+  push @r, { code => "no-space", ok => (defined $free && $free >= $need), detail => defined $free ? "$free bytes free, $need needed" : "the free space of the recovery volume cannot be read" };
+  push @r, { code => "too-large", ok => ($c->{planned} <= $RC_MAX_BYTES), detail => "$c->{planned} bytes to save, at most $RC_MAX_BYTES" };
+  return (\@r, $ctime);
+}
+sub rc_plan {
+  my ($w, $key) = @_;
+  my $c = rc_compute($w, $key);
+  return rc_refuse(@{$c->{refuse}}) if $c->{refuse};
+  my $busy = [rc_busy_probe($w->{work}, $key)];
+  my ($checks) = rc_checks($w, $key, $c, $busy);
+  return rc_plan_view($w, $key, $c, $checks);
+}
+sub rc_list {
+  my ($w) = @_;
+  my @m = rc_markers($w, undef);
+  my $total = @m;
+  my @shown = map { rc_marker_view($_) } @m[0 .. ($total > 200 ? 199 : $total - 1)];
+  return { result => "list", total => rc_num($total), markers => \@shown };
+}
+sub rc_hook { my ($n) = @_; my $c = $ENV{"SLOTS_RUN_TEST_RECOVER_$n"}; system("sh", "-c", $c) if defined $c && length $c }
+sub rc_sha {
+  my ($p) = @_;
+  sysopen(my $f, $p, O_RDONLY | O_NOFOLLOW) or die "cannot read $p: $!\n";
+  binmode $f;
+  my $d = Digest::SHA->new(256); my ($n, $buf) = (0, "");
+  while (1) { my $r = sysread($f, $buf, 1 << 20); die "read $p: $!\n" unless defined $r; last unless $r; $d->add($buf); $n += $r }
+  close $f;
+  return ($d->hexdigest, $n);
+}
+# rc_copy <source> <destination>: a file is copied by its bytes (the mode kept), a link as a link; returns what to verify later.
+sub rc_copy {
+  my ($src, $dst) = @_;
+  my @l = lstat($src) or die "cannot stat $src: $!\n";
+  if (-l _) {
+    my $t = readlink($src); die "cannot read the link $src\n" unless defined $t;
+    symlink($t, $dst) or die "cannot create the link $dst: $!\n";
+    my $c = readlink($dst); die "the link $dst differs\n" unless defined $c && $c eq $t;
+    return { src => $src, dst => $dst, type => "l", hash => $t, size => 0 };
+  }
+  die "$src is not a regular file or a link\n" unless -f _;
+  sysopen(my $in, $src, O_RDONLY | O_NOFOLLOW) or die "cannot read $src: $!\n";
+  binmode $in;
+  my @is = stat($in); die "$src changed while it was opened\n" unless @is && $is[0] == $l[0] && $is[1] == $l[1];
+  sysopen(my $out, $dst, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600) or die "cannot create $dst: $!\n";
+  binmode $out;
+  my $d = Digest::SHA->new(256); my ($n, $buf) = (0, "");
+  while (1) {
+    my $r = sysread($in, $buf, 1 << 20); die "read $src: $!\n" unless defined $r; last unless $r;
+    $d->add($buf); $n += $r;
+    my $o = 0;
+    while ($o < length $buf) { my $x = syswrite($out, $buf, length($buf) - $o, $o); die "write $dst: $!\n" unless defined $x; $o += $x }
+  }
+  close $in;
+  close($out) or die "close $dst: $!\n";
+  chmod($l[2] & 07777, $dst) or die "chmod $dst: $!\n";
+  return { src => $src, dst => $dst, type => "f", hash => $d->hexdigest, size => $n };
+}
+sub rc_mkdirs {
+  my ($root, $rel) = @_;
+  my $cur = $root;
+  for my $part (grep { length } split m{/}, $rel) { $cur .= "/$part"; unless (-d $cur) { mkdir $cur, 0700 or die "cannot create $cur: $!\n" } }
+}
+sub rc_copy_tree {
+  my ($src, $dst, $out) = @_;
+  my @l = lstat($src) or die "cannot stat $src: $!\n";
+  if (-d _ && !-l _) {
+    mkdir $dst, 0700 or die "cannot create $dst: $!\n";
+    opendir(my $h, $src) or die "cannot read $src: $!\n";
+    my @e = sort grep { $_ ne "." && $_ ne ".." } readdir $h; closedir $h;
+    rc_copy_tree("$src/$_", "$dst/$_", $out) for @e;
+    chmod(($l[2] & 07777) | 0700, $dst);
+    return;
+  }
+  push @$out, rc_copy($src, $dst);
+}
+sub rc_write {
+  my ($p, $text) = @_;
+  sysopen(my $f, $p, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600) or die "cannot create $p: $!\n";
+  binmode $f;
+  my $o = 0;
+  while ($o < length $text) { my $x = syswrite($f, $text, length($text) - $o, $o); die "write $p: $!\n" unless defined $x; $o += $x }
+  close($f) or die "close $p: $!\n";
+}
+sub rc_lock {
+  my ($base, $key) = @_;
+  my $fp = "$base/$key.flock";
+  sysopen(my $f, $fp, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK) or return (undef, "the lock file cannot be opened");
+  my @a = stat($f); return (undef, "the lock file is not a regular file") unless @a && -f _;
+  my @b = lstat($fp);
+  return (undef, "the lock file was replaced") unless @b && -f _ && !-l _ && $a[0] == $b[0] && $a[1] == $b[1];
+  return (undef, "a runner holds the mirror lock") unless flock($f, LOCK_EX | LOCK_NB);
+  my $lk = "$base/$key.lock";
+  unless (mkdir $lk) {
+    return (undef, "a runner holds the legacy lock") unless take_lock($lk) == 0;
+    return (undef, "a runner holds the legacy lock") unless mkdir $lk;
+  }
+  if (sysopen(my $o, "$lk/flock-owner", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW)) { close $o }
+  return ($f, undef);
+}
+sub rc_apply_locked {
+  my ($w, $key) = @_;
+  my $c = rc_compute($w, $key);
+  return rc_refuse(@{$c->{refuse}}) if $c->{refuse};
+  return rc_refuse("too-large", "$c->{planned} bytes would be saved, over the limit of $RC_MAX_BYTES; recover by hand (README, Recovering an unreturned mirror)") if $c->{planned} > $RC_MAX_BYTES;
+  my $free = rc_free_bytes($w->{rec});
+  return rc_refuse("no-space", "the free space of the recovery volume cannot be read") unless defined $free;
+  my $need = $c->{planned} + $RC_SPACE_MARGIN;
+  return rc_refuse("no-space", "$free bytes are free where the backup goes, $need are needed") if $free < $need;
+  my ($ok, $why, $ctime) = rc_writer($c);
+  return rc_refuse("writer-possible", $why) unless $ok;
+  rc_hook("AFTER_PLAN");
+  my $rec = $w->{rec};
+  unless (lstat($rec)) { mkdir $rec, 0700 or return rc_refuse("backup-failed", "cannot create the recovery folder: $!") }
+  my $rr = managed_root($rec, 0);
+  return rc_refuse("backup-failed", "the recovery folder is a link or not a folder") unless defined $rr;
+  my @rs = lstat($rr);
+  return rc_refuse("backup-failed", "the recovery folder is not owned by this user") unless @rs && $rs[4] == $<;
+  chmod 0700, $rr;
+  my $bk;
+  for (1 .. 8) {
+    my @t = gmtime;
+    my $stamp = sprintf("%04d%02d%02d-%02d%02d%02d", $t[5] + 1900, $t[4] + 1, $t[3], $t[2], $t[1], $t[0]);
+    my $rnd = join "", map { ("a" .. "z", "0" .. "9")[int rand 36] } 1 .. 6;
+    if (mkdir "$rr/$key-$stamp-$rnd", 0700) { $bk = "$rr/$key-$stamp-$rnd"; last }
+  }
+  return rc_refuse("backup-failed", "cannot create a backup folder in $rr") unless defined $bk;
+  $RC_BACKUP = $bk;
+  rc_write("$bk/PARTIAL", "this backup is not complete or not verified yet; do not rely on it\n");
+  my @done;
+  for my $d (qw(mirror returns markers)) { mkdir "$bk/$d", 0700 or die "cannot create $bk/$d: $!\n" }
+  for my $f (@{$c->{changed}}) {
+    my $rel = $f->{path};
+    (my $dir = $rel) =~ s{/?[^/]*\z}{};
+    rc_mkdirs("$bk/mirror", $dir);
+    my $r = rc_copy("$c->{mirror}/$rel", "$bk/mirror/$rel");
+    die { code => "writer-possible", detail => "a file of the mirror changed after it was planned: " . rc_clip($rel, 120) } unless $r->{hash} eq $f->{hash};
+    $r->{plan} = $f->{hash};
+    push @done, $r;
+  }
+  for my $rf (@{$c->{rfolders}}) { rc_copy_tree($rf->{dir}, "$bk/returns/$rf->{attempt}", \@done) }
+  for my $m (@{$c->{regular}}) { push @done, rc_copy($m->{path}, "$bk/markers/$m->{name}") }
+  my @files = grep { $_->{type} eq "f" } @done;
+  my $lines = join("", map { "$_->{size}\t$_->{type}\t" . rc_q($_->{path}) . "\n" } @{$c->{changed}});
+  rc_write("$bk/FILES.txt", $lines);
+  rc_write("$bk/DELETED.txt", join("", map { rc_q($_) . "\n" } @{$c->{deleted}}));
+  my $host = `hostname 2>/dev/null`; $host = "unknown" unless defined $host && length $host; chomp $host;
+  my @t = gmtime;
+  rc_write("$bk/RECOVERY.txt", "key: $key\nhost: " . rc_str($host) . "\ntime: " . sprintf("%04d-%02d-%02dT%02d:%02d:%02dZ", $t[5] + 1900, $t[4] + 1, $t[3], $t[2], $t[1], $t[0]) . "\n"
+    . "markers: " . join(" ", map { $_->{name} } @{$c->{regular}}) . "\nfiles only in the mirror: " . scalar(@{$c->{changed}}) . " (" . $c->{changedBytes} . " bytes), see FILES.txt; copied under mirror/\n"
+    . "deleted since the baseline: " . scalar(@{$c->{deleted}}) . ", see DELETED.txt (they cannot be copied)\nresult folders: " . scalar(@{$c->{rfolders}}) . " (" . $c->{resultBytes} . " bytes), copied under returns/\n"
+    . "paths in the lists are written with a backslash doubled and every byte outside printable ASCII as \\xNN\n");
+  rc_hook("AFTER_COPY");
+  # Verification: every copy is read back and compared, and every source is read once more; a source that changed is a writer, not a copy error.
+  for my $r (@done) {
+    if ($r->{type} eq "l") {
+      my $a = readlink($r->{src}); my $b = readlink($r->{dst});
+      die { code => "writer-possible", detail => "a link changed while it was copied" } unless defined $a && $a eq $r->{hash};
+      die "the copy of a link differs: $r->{dst}\n" unless defined $b && $b eq $r->{hash};
+      next;
+    }
+    my ($h2, $n2) = rc_sha($r->{dst});
+    die "the copy differs from its source: $r->{dst}\n" unless $h2 eq $r->{hash} && $n2 == $r->{size};
+    my ($h3, $n3) = rc_sha($r->{src});
+    die { code => "writer-possible", detail => "a source changed while it was copied: " . rc_clip($r->{src}, 120) } unless $h3 eq $r->{hash} && $n3 == $r->{size};
+  }
+  my @rd = map { $_->{dir} } @{$c->{rfolders}};
+  my ($n3, $b3) = rc_newest_ctime($c->{mirror}, \@rd, [map { $_->{path} } @{$c->{regular}}]);
+  die { code => "writer-possible", detail => "the mirror or a result folder changed while it was copied" } if $b3 || $n3 != $ctime;
+  unlink "$bk/PARTIAL" or die "cannot remove $bk/PARTIAL: $!\n";
+  rc_hook("BEFORE_UNLINK");
+  # The backup is verified. A removal that the host could kill half way would leave some markers gone, each with a verified backup, but the run would not
+  # say so: it starts only with time to finish.
+  my $left = $RC_BOUND - (time - $^T);
+  return rc_refuse("timeout-risk", "the backup in $bk is complete and verified, but only $left s of the $RC_BOUND s limit are left to remove the markers; nothing was removed; run the command again") if $left < $RC_REMOVE_MARGIN;
+  my (@removed, @kept);
+  for my $m (@{$c->{regular}}) {
+    my @n = lstat($m->{path});
+    if (@n && -f _ && !-l _ && $n[0] == $m->{dev} && $n[1] == $m->{ino} && $n[7] == $m->{size} && $n[9] == $m->{mtime} && unlink($m->{path})) { push @removed, rc_clip($m->{nonce}, 32) } else { push @kept, rc_clip($m->{nonce}, 32) }
+  }
+  return { result => "applied", key => $key, backup => rc_clip($bk, 300), changed => { count => rc_num(scalar @{$c->{changed}}), bytes => rc_num($c->{changedBytes}) },
+    deleted => { count => rc_num(scalar @{$c->{deleted}}) }, copied => { files => rc_num(scalar @files), bytes => rc_num($c->{changedBytes} + $c->{resultBytes}) },
+    markersRemoved => [@removed[0 .. ($#removed > 49 ? 49 : $#removed)]], markersKept => [@kept[0 .. ($#kept > 49 ? 49 : $#kept)]],
+    residual => "A descendant of the interrupted run that left the mirror as its working directory and keeps no file open between writes is caught only by the quiet period." };
+}
+sub rc_apply {
+  my ($w, $key) = @_;
+  return rc_refuse("unsafe", "the work folder ~/.bb-slots/work is missing or goes through a link") unless defined $w->{work};
+  my @pre = grep { $_->{regular} } rc_markers($w, $key);
+  return rc_refuse("no-marker", "this key has no unreturned marker on this machine") unless @pre;
+  my ($lock, $why) = rc_lock($w->{work}, $key);
+  return rc_refuse("busy", $why) unless $lock;
+  my $res = eval { rc_apply_locked($w, $key) };
+  if (!$res) {
+    my $e = $@;
+    $res = (ref $e eq "HASH" && defined $e->{code}) ? rc_refuse($e->{code}, $e->{detail}) : rc_refuse("backup-failed", ref $e ? "failed" : "$e");
+  }
+  unlink "$w->{work}/$key.lock/flock-owner"; rmdir "$w->{work}/$key.lock";
+  return $res;
+}
+if ($mode eq "recover") {
+  my ($sub, $key) = ($m, $a2);
+  die "usage: recover list | plan <key> | apply <key>\n" unless defined $sub && $sub =~ /\A(?:list|plan|apply)\z/;
+  die "usage: recover plan|apply <key>\n" if $sub ne "list" && !(defined $key && $key =~ /\A[0-9a-f]{16}(?:-git)?\z/);
+  die "usage: recover list\n" if $sub eq "list" && defined $key;
+  my $w = rc_paths();
+  my $out = $sub eq "list" ? rc_list($w) : $sub eq "plan" ? (defined $w->{work} ? rc_plan($w, $key) : rc_refuse("unsafe", "the work folder ~/.bb-slots/work is missing or goes through a link")) : rc_apply($w, $key);
+  print rc_js($out), "\n";
+  exit 0;
+}
 die "unknown mode $mode\n";
 '
 # Runs on the other machine: lock the mirror for the whole run, refresh it, install dependencies when a lockfile changed,
@@ -3321,7 +3869,7 @@ fi
 if [ -n "$target_host" ] && [ -n "$host" ] && [ -n "$interrupted" ]; then exit 130; fi
 if [ -n "$retry" ] && [ -z "$interrupted" ]; then
   if [ "$setup_error" = mirror-unreturned ]; then
-    echo "slots-run: on $host: an earlier run left files only in the mirror on that machine; do not interrupt a remote run while its result returns; ask the Slots operator to recover them and remove the marker (the marker also expires 8 days after its last stamp); this run does not refresh that mirror" >&2
+    echo "slots-run: on $host: an earlier run left files only in the mirror on that machine; do not interrupt a remote run while its result returns; save them with: bb slots mirror recover --host $host --worktree '${root:-.}' --dry-run, then the same without --dry-run (it saves the files into a verified backup on that machine and removes the marker; the marker also expires 8 days after its last stamp); this run does not refresh that mirror" >&2
   fi
   if [ -n "$target_host" ]; then
     echo "slots-run: remote setup failed; stopping on target $target_host" >&2

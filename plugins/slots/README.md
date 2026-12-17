@@ -98,6 +98,8 @@ bb slots capacity --pool heavy 4
 bb slots log --since 2h --limit 100 --json
 bb slots placement --since 2026-12-01T09:00:00Z --until 2026-12-01T21:00:00Z [--project proj_example] [--json]
 bb slots cpu [--host host_example] [--since 1h] [--until <iso>] [--summary] [--json]   # per-minute whole-machine CPU, see "CPU series of each machine"
+bb slots mirror recover --host host_example (--key <key> | --worktree [<path>]) [--dry-run] [--json]   # save files left only in a work mirror, see "Recovering an unreturned mirror"
+bb slots mirror recover --host host_example --dry-run   # list the old unreturned markers on that machine and which block runs
 bb slots clock release --host <host-id> --reason "VM checked by hand"
 ```
 
@@ -449,7 +451,7 @@ into this worktree, git submodules, paths with newlines, ports and dev servers
 are not supported, and the job runs as your user on that machine. A lease is
 never transferred to a child on another machine; that child leases its own.
 
-**Cleanup on the other machine.** Do not interrupt a remote run while its result returns: an interruption can leave an unreturned marker and files only in the mirror. Ask the Slots operator to recover them by hand on the remote machine, first confirming every writer on the remote machine has stopped (an interrupted run may still write), then copying needed files, and only then removing the marker. An explicit recovery command is planned.
+**Cleanup on the other machine.** Do not interrupt a remote run while its result returns: an interruption can leave an unreturned marker and files only in the mirror. Recover them with `bb slots mirror recover --host <machine> --worktree <path> --dry-run` (it shows what would happen and changes nothing), then the same command without `--dry-run` (see *Recovering an unreturned mirror* below). Nothing under `~/.bb-slots/recovery` is ever cleaned by Slots: the Slots operator deletes a backup folder once the files are safe.
 
 A remote run removes only what nobody can still be using,
 and never touches anything a live run or an unfinished transfer holds:
@@ -476,7 +478,7 @@ and never touches anything a live run or an unfinished transfer holds:
   packed result, with every part), it prints a warning with the result folder and the marker and
   refreshes the mirror. When the files exist only in the mirror (a result over the limit, a failed
   pack, a run that never wrote its summary), it does not refresh the mirror: the run is refused
-  before anything is changed. Automatic placement runs the command locally; an explicit target stops with exit 69. The Slots operator recovers the files by hand on the remote machine, first confirming every writer on the remote machine has stopped (an interrupted run may still write), then copying the needed files, and only then removing the marker. An explicit recovery command is planned. A marker that cannot be written fails the setup before the command starts, with the
+  before anything is changed. Automatic placement runs the command locally; an explicit target stops with exit 69. The refusal names the command that recovers them: `bb slots mirror recover --host <machine> --worktree <path> --dry-run`, then without `--dry-run`. A marker that cannot be written fails the setup before the command starts, with the
   usual local retry. The mirror is a cache, not storage: recover what you need from the result
   folder, or from the mirror (see "Results"). A run that ends before it began changing the mirror
   (for example when its transfer budget ends while it waits for the lock) leaves the mirror and its
@@ -791,6 +793,21 @@ A heavy lease also covers the holder’s child threads; open browser-automation 
 
 Status views return the newest 15 non-gate audit events, ordered by time and sequence descending. Disk logs and the 50-event state ring are unchanged.
 
+
+### Recovering an unreturned mirror
+
+`bb slots mirror recover --host <machine> (--key <key> | --worktree [<path>]) [--dry-run] [--json]` saves the files that exist only in a work mirror on another machine, and then removes the unreturned marker. `--host` is a machine id as in `bb slots orphans --host`. With `--worktree` the command finds the keys itself: it runs `git rev-parse --show-toplevel` in the path (default the current directory; a subdirectory works; a relative path is taken from the directory the command was typed in), hashes the top-level folder like the runner does, and recovers whichever of `<key>` and `<key>-git` (a `--git` run) have a marker, each as its own recovery with its own backup folder. `--key` takes one key (16 hexadecimal digits, `-git` after them for a Git snapshot run).
+
+- `--dry-run` with a key or a worktree changes nothing and creates nothing, not even a lock file: it prints the markers, the files only in the mirror (first 200 paths, cut to 80 characters, with counts and bytes; the backup lists them all in full), the files deleted since the baseline, the free space of the backup volume, every check below with its current answer, and the folder it would use.
+- `--dry-run` without a key lists every unreturned marker on the machine (at most 200, with the total): its key, age, result folder state (`none`, `packed`, `missing`, `incomplete`, `skipped`, `failed`, `unreadable`) and whether it **blocks runs** from that worktree. A marker blocks runs exactly when the runner would refuse: it is a regular file, it is younger than 8 full days, and its result is not `none` or `packed` with every part present. Without `--dry-run` and without a key or worktree the command refuses.
+- Without `--dry-run` the command recomputes everything under the lock of the mirror (it never trusts an earlier dry run) and refuses, changing nothing, unless all of this holds: no run holds the mirror (`busy`, the same kernel and legacy locks the runner takes); nothing indicates that the interrupted run can still write (`writer-possible`); the baseline `<key>.snap` that was written before the command ran exists and is readable (`no-baseline`); there is room for the backup plus 1 GiB (`no-space`); and at most 2 GiB would be saved (`too-large`: recover by hand, below).
+- It then saves the files only in the mirror, a copy of every marker of the key and the whole result folder of each marker (`~/.bb-slots/returns/<term>`) into a new private folder `~/.bb-slots/recovery/<key>-<date>-<time>-<random>` (mode 700) on that machine, with `FILES.txt` (every path and size), `DELETED.txt` (files that were in the baseline and are gone; they cannot be copied), and `RECOVERY.txt`. Links are copied as links, modes are kept, and every file is read back and compared by SHA-256 and length, and its source is hashed again, before anything is removed. A `PARTIAL` file stays in the folder until the check ends, so a folder left by a failure or a timeout is recognisable. Only then are the markers of the key removed, each only if it is still the file that was saved. The command prints the backup folder. When it recovers both keys of a worktree and a later step fails, the folder of the earlier key stays in the output; a recovery whose answer was lost says "outcome unconfirmed" and the dry run tells what is left. The mirror, the result folders and every other key are never touched: files never go away, only markers do.
+- The copy has a bound of 10 minutes. The markers are removed only when at least 30 seconds of it are left, otherwise the command refuses with `timeout-risk` (the backup is complete; run it again). More than 50 markers of one key are refused before any copy (`too-many-markers`; recover by hand). If the command still times out, or is killed between two removals, it says that the backup folder may be partial (a folder holding a `PARTIAL` file is not complete) and that markers may be partly removed: every marker that is gone has a verified backup. Run the dry run again to see what is left, then the command.
+- A machine whose Slots is older than this command answers that it runs an older Slots, and nothing is changed.
+
+*What "no writer is left" means.* The runner starts the command with the mirror lock closed, so a held lock proves only that a runner is alive, not that the command has stopped, and an interrupted run can leave a process that still writes. The check is evidence, not proof: the newest change time (`ctime`, which a user cannot set back, unlike the modification time) of the mirror, its folders, the result folders and the markers is read before the files are listed and hashed, after that, and again 5 seconds later (to the fraction of a second), must be the same every time, and must be at least 120 seconds old, so a write to a file that was already read cannot slip past a long scan; a listing of the processes of this user (`lsof`) must show no open file or working directory in the mirror or a result folder, and a missing, empty, header-only or unparsable answer, or an exit status other than 0 or 1, counts as "cannot tell" and refuses (the listing is read as a stream, so its size is no limit); a run that never stamped its end must have a marker older than 2 hours. **Residual risk:** a descendant of the interrupted run that has left the mirror as its working directory and keeps no file open between writes is caught only by the quiet period. When in doubt, stop the run's processes on that machine first.
+
+*By hand.* When the command refuses with `too-large` or `no-baseline`, on the other machine: confirm that every writer has stopped, copy what you need from `~/.bb-slots/work/<key>` and from `~/.bb-slots/returns/<term>` (the marker's `attempt=` line names the term) into a private folder, compare, and only then remove `~/.bb-slots/work/<key>.unreturned.<nonce>`.
 
 ### Free disk space
 

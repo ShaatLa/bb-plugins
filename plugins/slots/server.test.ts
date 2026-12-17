@@ -3521,3 +3521,72 @@ describe("reclaiming disk space on a held machine", () => {
     expect(reclaimDisk).not.toHaveBeenCalled();
   });
 });
+
+describe("mirrorRecover (bb slots mirror recover)", () => {
+  const HOST = "host_example", KEY = "0123456789abcdef";
+  const listed = { result: "list" as const, total: 0, markers: [] };
+  async function withRemote(runtime: NonNullable<Parameters<typeof register>[1]>, extra: Parameters<typeof setup>[4] = {}) {
+    const h = await setup(undefined, undefined, undefined, undefined, { runtime, ...extra });
+    h.harness.sdk.stub("hosts.list", async () => [makeHostResponse({ id: "local" }), makeHostResponse({ id: HOST, status: "connected" })] as never);
+    await h.configure({ remoteHosts: `${HOST}=2` });
+    return h;
+  }
+  it("passes only the mode and a validated key to the machine asked for, this one or one of remoteHosts", async () => {
+    const mirrorRecover = vi.fn<NonNullable<import("./server.js").Runtime["mirrorRecover"]>>(async () => listed);
+    const h = await withRemote({ mirrorRecover });
+    for (const hostId of ["local", HOST]) expect(await h.invoke("mirrorRecover", { hostId, mode: "list" })).toEqual({ ok: true, data: listed });
+    await h.invoke("mirrorRecover", { hostId: HOST, mode: "plan", key: KEY }); await h.invoke("mirrorRecover", { hostId: HOST, mode: "apply", key: `${KEY}-git` });
+    expect(mirrorRecover.mock.calls.map(c => [c[0], c[1]])).toEqual([["local", { mode: "list" }], [HOST, { mode: "list" }], [HOST, { mode: "plan", key: KEY }], [HOST, { mode: "apply", key: `${KEY}-git` }]]);
+  });
+  it.each([
+    [{ hostId: HOST, mode: "plan" }], [{ hostId: HOST, mode: "apply" }], [{ hostId: HOST, mode: "list", key: KEY }], [{ hostId: HOST, mode: "apply", key: "../etc" }],
+    [{ hostId: HOST, mode: "apply", key: `${KEY}0` }], [{ hostId: HOST, mode: "apply", key: KEY.toUpperCase() }], [{ hostId: HOST, mode: "wipe", key: KEY }], [{ mode: "list" }], [{ hostId: HOST, mode: "list", extra: 1 }],
+  ])("refuses the request %j before any machine is asked", async raw => {
+    const mirrorRecover = vi.fn(async () => listed); const h = await withRemote({ mirrorRecover });
+    expect(await h.invoke("mirrorRecover", raw)).toMatchObject({ ok: false, error: { code: "invalid-input" } }); expect(mirrorRecover).not.toHaveBeenCalled();
+  });
+  it("refuses a machine that is neither this one nor in remoteHosts, as orphans --host does", async () => {
+    const mirrorRecover = vi.fn(async () => listed); const h = await withRemote({ mirrorRecover });
+    expect(await h.invoke("mirrorRecover", { hostId: "host_other", mode: "list" })).toEqual({ ok: false, error: { code: "invalid-input", message: "unknown-host" } });
+    expect(await h.invoke("orphansRefresh", { hostId: "host_other" })).toEqual({ ok: false, error: { code: "invalid-input", message: "unknown-host" } });
+    expect(mirrorRecover).not.toHaveBeenCalled();
+  });
+  it("answers one line for a machine with an older Slots, a timeout (with the partial-folder words for apply) and an unreachable machine", async () => {
+    const fail = (error: unknown) => withRemote({ mirrorRecover: async () => { throw error; } });
+    const old = await (await fail(RpcCallError.from({ code: "unknown_method", message: "Unknown method mirrorRecover" }))).invoke("mirrorRecover", { hostId: HOST, mode: "list" });
+    expect(old).toMatchObject({ ok: false, error: { code: "unknown_method" } }); expect((old as { error: { message: string } }).error.message).toContain("older Slots");
+    const slow = Object.assign(new Error("the call timed out"), { code: "timeout" });
+    const apply = await (await fail(slow)).invoke("mirrorRecover", { hostId: HOST, mode: "apply", key: KEY });
+    expect(apply).toMatchObject({ ok: false, error: { code: "timeout" } }); expect((apply as { error: { message: string } }).error.message).toContain("`PARTIAL`"); expect((apply as { error: { message: string } }).error.message).toContain("markers may be partly removed");
+    const plan = await (await fail(slow)).invoke("mirrorRecover", { hostId: HOST, mode: "plan", key: KEY });
+    expect((plan as { error: { message: string } }).error.message).toBe("timed out; nothing was changed; run again");
+    expect(await (await fail(new Error("socket closed"))).invoke("mirrorRecover", { hostId: HOST, mode: "list" })).toMatchObject({ ok: false, error: { code: "unreachable" } });
+    const lost = await (await fail(new Error("socket closed"))).invoke("mirrorRecover", { hostId: HOST, mode: "apply", key: KEY }) as { ok: false; error: { code: string; message: string } };
+    expect(lost.error.code).toBe("unreachable"); expect(lost.error.message).toContain("outcome unconfirmed"); expect(lost.error.message).toContain("partly or fully removed"); expect(lost.error.message).toContain("(plan)"); expect(lost.error.message).not.toContain("nothing was changed");
+    const planLost = await (await fail(new Error("socket closed"))).invoke("mirrorRecover", { hostId: HOST, mode: "plan", key: KEY }) as { error: { message: string } };
+    expect(planLost.error.message).toContain("nothing was changed");
+  });
+  it("is not an agent tool, for an ordinary thread or for the observer", async () => {
+    for (const settings of [undefined, { observerThreadId: "a" }]) {
+      const h = await setup(undefined, undefined, settings as never);
+      const names = (await h.harness.behavior.resolveAgentConfiguration(makePluginAgentConfigurationContext({ project: { id: "proj_example" }, thread: { id: "a" } }))).tools.map(t => t.name);
+      expect(names).not.toContain("slots_mirrorRecover"); expect(names).toContain("slots_status");
+      await expect(h.harness.behavior.callAgentTool("slots_mirrorRecover", { hostId: "local", mode: "list" })).rejects.toThrow();
+    }
+  });
+  it("goes through the host entry of the machine with the fixed method and the real helper (a list and a refused apply on a fake home)", async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "slots-recover-e2e-"))); cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const work = join(dir, ".bb-slots", "work"); await mkdir(join(work, KEY), { recursive: true }); await writeFile(join(work, `${KEY}.unreturned.abc`), "attempt=term_abcdefghij\n");
+    const saved = { HOME: process.env.HOME }; process.env.HOME = dir;
+    cleanups.push(async () => { process.env.HOME = saved.HOME; });
+    const hostEntry = (await import("./host.js")).default as unknown as { handlers: Record<string, (input: unknown) => Promise<unknown>> };
+    const calls: { method: string; input: unknown; hostId: string }[] = [];
+    const callHostRpc = vi.fn(async (call: { method: string; input: unknown; hostId: string }) => { calls.push(call); return hostEntry.handlers[call.method]!(call.input); });
+    const h = await setup(undefined, undefined, undefined, undefined, { callHostRpc });
+    const list = await h.invoke("mirrorRecover", { hostId: "local", mode: "list" });
+    expect(list).toMatchObject({ ok: true, data: { result: "list", total: 1, markers: [{ key: KEY, nonce: "abc", state: "missing", blocksRuns: true }] } });
+    const plan = await h.invoke("mirrorRecover", { hostId: "local", mode: "plan", key: KEY });
+    expect(plan).toMatchObject({ ok: true, data: { result: "refused", code: "no-baseline" } });
+    expect(calls.map(c => [c.method, c.input, c.hostId])).toEqual([["mirrorRecover", { mode: "list" }, "local"], ["mirrorRecover", { mode: "plan", key: KEY }, "local"]]);
+  });
+});

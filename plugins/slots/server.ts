@@ -25,6 +25,7 @@ import { readCpuSample, type CpuReading } from "./cpu-sample.js";
 import { createCpuSampler } from "./cpu-sampler.js";
 import { CPU_HOST_ID } from "./cpu-series.js";
 import { CpuStore } from "./cpu-store.js";
+import { RECOVER_TIMEOUT_TEXT, recoverHostCallMs, recoverServerMs, type MirrorRecoverInput, type MirrorRecoverOutput } from "./mirror-recover-schema.js";
 
 export function formatNotification(message: import("./contract.js").NotificationMessage): string {
   return [`\`${message.title}\``, ...message.lines.map(line => line.label ? `- ${line.label}: ${line.value}` : line.value), ...(message.hint ? [message.hint] : [])].join("\n");
@@ -62,6 +63,8 @@ export interface Runtime {
   inputCleanup?: (hostId: string, input: { useId: string }, signal: AbortSignal) => Promise<{ result: InputCleanupResult }>;
   /** One machine's removal of old work mirrors for free disk; defaults to this plugin's host entry on that machine. */
   reclaimDisk?: (hostId: string, input: { minFreeBytes: number }, signal: AbortSignal) => Promise<{ result: DiskReclaimResult; removed: number; freedBytes: number }>;
+  /** One machine's recovery step for an unreturned work mirror; defaults to this plugin's host entry on that machine. */
+  mirrorRecover?: (hostId: string, input: MirrorRecoverInput, signal: AbortSignal) => Promise<MirrorRecoverOutput>;
 }
 export type Invoke = (method: keyof RpcMethods, params: unknown, defaultHost?: boolean, client?: AcquireClient, signal?: AbortSignal, caller?: string) => Promise<Result<unknown>>;
 export const accountingInventory = (source: State, hostId: string) => source.leases.filter(l => l.hostId === hostId).map(l => ({ id: l.id, pool: l.pool, holderThreadId: l.holderThreadId, uses: (l.uses ?? []).map(u => ({ id: u.id, threadId: u.threadId })).sort((a, b) => a.id.localeCompare(b.id)) })).sort((a, b) => a.id.localeCompare(b.id));
@@ -693,9 +696,30 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     const report: OrphanReport = { mode: (native.orphanMode ?? "report") as OrphanMode, hosts: Object.fromEntries(ids.map((id, i) => [id, results[i]!.preparedReport!])) };
     return { ok: true, data: report };
   }
+  /** `bb slots mirror recover`: one machine's list, plan or apply. It touches no Slots state, so it runs outside the queue; the machine must be this one or one of remoteHosts. */
+  async function mirrorRecoverRequest(raw: unknown, signal?: AbortSignal): Promise<Result<unknown>> {
+    const parsed = inputs.mirrorRecover.safeParse(raw);
+    if (!parsed.success) return invalid(parsed.error.message);
+    const { hostId, mode, key } = parsed.data;
+    try { await serial(async () => { await initialize(); settings = await getSettings(); }); } catch (error) { return { ok: false, error: { code: "unreachable", message: String(error) } }; }
+    if (![localHostId, ...Object.keys(settings.hosts)].includes(hostId)) return invalid("unknown-host");
+    const controller = new AbortController();
+    const stop = () => controller.abort();
+    signal?.addEventListener("abort", stop, { once: true });
+    try { return { ok: true, data: await deadline(recoverCall(hostId, key === undefined ? { mode } : { mode, key }, controller.signal), recoverServerMs(mode)) }; }
+    catch (error) {
+      const e = (error ?? {}) as { code?: unknown };
+      if (e.code === "unknown_method") return { ok: false, error: { code: "unknown_method", message: "that machine runs an older Slots without this command; update Slots there. Nothing was changed" } };
+      if (error instanceof DeadlineError || classifyProbeError(error, controller.signal) === "timeout") return { ok: false, error: { code: "timeout", message: mode === "apply" ? RECOVER_TIMEOUT_TEXT : "timed out; nothing was changed; run again" } };
+      // A dispatched apply whose answer was lost may have run to the end: only the dry run can tell.
+      if (mode === "apply") return { ok: false, error: { code: "unreachable", message: "outcome unconfirmed: the answer of that machine was lost, so markers may be partly or fully removed (each only after a verified backup); run the dry run (plan) and then the command again" } };
+      return { ok: false, error: { code: "unreachable", message: "could not reach that machine; nothing was changed" } };
+    } finally { controller.abort(); signal?.removeEventListener("abort", stop); }
+  }
   const invoke: Invoke = async (method, raw, defaultHost = false, client, signal, caller) => {
     if (method === "cpu") return cpuView(raw);
     if (method === "orphansRefresh" || method === "windowCheck") return refreshRequest(method, raw, signal, caller);
+    if (method === "mirrorRecover") return mirrorRecoverRequest(raw, signal);
     const result = await serial<Result<unknown>>(async () => {
     await initialize(); settings = await getSettings();
     const parsed = inputs[method].safeParse(defaultHost ? { ...(raw as object), hostId: (raw as Record<string, unknown>).hostId || localHostId } : raw);
@@ -996,7 +1020,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     config: "Read or change one setting: {operation:\"get\", key:\"loadMax\"} or {operation:\"set\", key:\"loadMax\", value:12}; unset resets to the machine default. Returns only that key. operation \"show\" without key lists all.",
     observer: "Show or change the manager (observer) thread and its event filter. Only the manager or owner changes it.",
   };
-  const agentMethods = (Object.keys(inputs) as (keyof RpcMethods)[]).filter(method => !["settingsRead", "settingsWrite", "devices", "clockBegin", "clockStep", "clockEnd", "clockConfirm", "localModelReadiness", "input", "runRegister", "runBind", "cpu"].includes(method));
+  const agentMethods = (Object.keys(inputs) as (keyof RpcMethods)[]).filter(method => !["settingsRead", "settingsWrite", "devices", "clockBegin", "clockStep", "clockEnd", "clockConfirm", "localModelReadiness", "input", "runRegister", "runBind", "cpu", "mirrorRecover"].includes(method));
   for (const method of agentMethods) {
     bb.agents.registerTool({ name: `slots_${method}`, description: TOOL_DESCRIPTIONS[method] ?? `Slots ${method}. Returns immediately.`,
       parameters: method === "windowCheck" ? inputs.windowCheck : z.object(Object.fromEntries(Object.entries(inputs[method].shape).filter(([key]) => key !== "threadId").map(([key, schema]) => [key, key === "hostId" ? schema.optional() : schema]))),
@@ -1130,6 +1154,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
   let dockerClient: ReturnType<typeof bb.hosts.experimental_client<typeof slotsHostContract>> | undefined;
   const dockerProbeCall = runtime.dockerProbe ?? ((hostId, input, signal) => (dockerClient ??= bb.hosts.experimental_client({ contract: slotsHostContract })).call("dockerHealth", input, { hostId, timeoutMs: 5000, signal }));
   const reclaimCall = runtime.reclaimDisk ?? ((hostId, input, signal) => (dockerClient ??= bb.hosts.experimental_client({ contract: slotsHostContract })).call("reclaimDisk", input, { hostId, timeoutMs: 65_000, signal }));
+  const recoverCall = runtime.mirrorRecover ?? ((hostId, input, signal) => (dockerClient ??= bb.hosts.experimental_client({ contract: slotsHostContract })).call("mirrorRecover", input, { hostId, timeoutMs: recoverHostCallMs(input.mode), signal }));
   const inputCleanupCall = runtime.inputCleanup ?? ((hostId, input, signal) => (dockerClient ??= bb.hosts.experimental_client({ contract: slotsHostContract })).call("inputCleanup", input, { hostId, timeoutMs: 15000, signal }));
   /** The SDK reports a host-call timeout as a failed call (an unrecognized server code arrives as `unknown_error` with `serverCode`, or as an abort), so a timeout is told by its code, status or name; every other transport failure is unreachable. */
   function classifyProbeError(error: unknown, signal: AbortSignal): DockerUnknownCode {

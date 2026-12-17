@@ -3,6 +3,7 @@ import { slotsVersion, type AcquireClient } from "./wrapper-version.js";
 import { dockerHealthReasons } from "./docker-health.js";
 import { cliCommand, defineCli, type BbPluginApi, type PluginCliContext, type PluginCliResult } from "@get-bb/plugin-sdk";
 import { readFile } from "node:fs/promises";
+import { resolve as resolvePath } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Invoke } from "./server.js";
 import type { OrphanReport } from "./orphans.js";
@@ -12,6 +13,8 @@ import type { CpuView, LocalModelReadiness, PlacementSummary, Result, SettingsFo
 import { dockerHostLine, LOCAL_OVERRIDE_REASONS, presenceText, SETUP_STEPS, isSetupError, WRAPPER_REASONS } from "./contract.js";
 import { plural } from "./lib/plural.js";
 import { parseSince } from "./runtime.js";
+import { MIRROR_KEY, type MirrorRecoverOutput } from "./mirror-recover-schema.js";
+import { gitToplevel, recoverLines, worktreeKeys } from "./mirror-recover-render.js";
 function dockerHealthLine(health: import("./docker-health.js").DockerHealth) {
   const reasons = dockerHealthReasons(health);
   const files = health.files ? `${health.files.used}/${health.files.limit} open files` : "file count unknown";
@@ -144,6 +147,7 @@ function humanOutput(method: string, data: unknown): string {
       return r.regId ? `${r.regId} ${r.hostId ?? ""}`.trim() : `none ${r.reason ?? "unknown"}`;
     }
     case "orphans": case "orphansRefresh": return orphanLines(data as OrphanReport).join("\n");
+    case "mirrorRecover": return (Array.isArray(data) ? data as MirrorRecoverOutput[] : [data as MirrorRecoverOutput]).map(out => recoverLines(out).join("\n")).join("\n\n");
     case "windowCheck": {
       const w = data as WindowResult;
       const age = w.ageMs === null ? "unknown" : `${Math.floor(w.ageMs / 60000)} min`;
@@ -536,6 +540,55 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
         }
         if (i.positionals.operation !== "register" || !i.options.use) return renderResult("runRegister", { ok: false, error: { code: "invalid-input", message: "usage: run register --use <id>" } }, !!i.options.json);
         return renderResult("runRegister", await call("runRegister", { threadId: i.options.thread, useId: i.options.use, ...(i.options.host ? { hostId: i.options.host } : {}) }, c), !!i.options.json);
+      } }),
+    mirror: cliCommand({ summary: "Recover files left only in a work mirror on another machine: `recover --host <machine> (--key <key> | --worktree [<path>]) [--dry-run]` saves them into a verified backup and removes the marker; `recover --host <machine> --dry-run` alone lists the old markers",
+      options: { json, host: { type: "string", required: true, description: "Machine that holds the mirror" }, key: { type: "string", description: "Mirror key (16 hex digits, -git after them for a Git snapshot run)" }, worktree: { type: "boolean", description: "Recover the mirrors of a worktree; the worktree is the path after the flag, default the current directory" }, "dry-run": { type: "boolean", description: "Show what would happen and change nothing" } },
+      positionals: [{ name: "operation", description: "recover", required: true }, { name: "path", description: "Worktree path for --worktree" }],
+      async run(i, c) {
+        const o = i.options, asJson = !!o.json;
+        const bad = (message: string) => renderResult("mirrorRecover", { ok: false, error: { code: "invalid-input", message } }, asJson);
+        if (i.positionals.operation !== "recover") return bad("usage: mirror recover --host <machine> (--key <key> | --worktree [<path>]) [--dry-run]");
+        if (o.key !== undefined && o.worktree) return bad("choose --key or --worktree, not both");
+        if (o.key !== undefined && !MIRROR_KEY.test(o.key)) return bad("--key is 16 hexadecimal digits, with -git after them for a Git snapshot run");
+        if (i.positionals.path !== undefined && !o.worktree) return bad("a path goes with --worktree");
+        const finish = (results: MirrorRecoverOutput[]) => {
+          const rendered = renderResult("mirrorRecover", { ok: true, data: results }, asJson);
+          return results.some(r => r.result === "refused" && (!o["dry-run"] || r.code !== "no-marker")) ? { ...rendered, exitCode: 1 } : rendered;
+        };
+        const ask = (mode: "list" | "plan" | "apply", key?: string) => call("mirrorRecover", { hostId: o.host, mode, ...(key ? { key } : {}) }, c, false);
+        if (o.key === undefined && !o.worktree) {
+          if (!o["dry-run"]) return bad("without --key or --worktree only --dry-run is allowed: it lists the markers on that machine and changes nothing");
+          const listed = await ask("list");
+          return listed.ok ? finish([listed.data as MirrorRecoverOutput]) : renderResult("mirrorRecover", listed, asJson);
+        }
+        let keys: string[];
+        if (o.key !== undefined) keys = [o.key];
+        else {
+          // A relative path is the caller's: it is resolved against the directory the command was typed in, not the plugin process's.
+          const top = await gitToplevel(resolvePath(c.cwd ?? process.cwd(), i.positionals.path ?? "."));
+          if (!top) return bad("--worktree: that path is not in a git worktree");
+          const candidates = worktreeKeys(top);
+          const listed = await ask("list");
+          if (!listed.ok) return renderResult("mirrorRecover", listed, asJson);
+          const view = listed.data as Extract<MirrorRecoverOutput, { result: "list" }>;
+          // A machine with more markers than the list shows is asked about both keys directly.
+          keys = view.total > view.markers.length ? candidates : candidates.filter(k => view.markers.some(m => m.key === k));
+          if (!keys.length) return { exitCode: 0, stdout: asJson ? JSON.stringify({ ok: true, data: [] }) : "No unreturned marker for this worktree on that machine." };
+        }
+        const results: MirrorRecoverOutput[] = [];
+        for (const key of keys) {
+          const answer = await ask(o["dry-run"] ? "plan" : "apply", key);
+          if (!answer.ok) {
+            // What an earlier key already did stays in the answer: its backup folder is where the files are now.
+            if (!results.length) return renderResult("mirrorRecover", answer, asJson);
+            const text = [...results.map(r => recoverLines(r).join("\n")), `Stopped at ${key}: ${answer.error.message}`].join("\n\n");
+            return { exitCode: 1, stdout: asJson ? JSON.stringify({ ok: false, error: answer.error, completed: results, key }) : text };
+          }
+          const out = answer.data as MirrorRecoverOutput;
+          if (!(o.worktree && out.result === "refused" && out.code === "no-marker")) results.push(out);
+        }
+        if (!results.length) return { exitCode: 0, stdout: asJson ? JSON.stringify({ ok: true, data: [] }) : "No unreturned marker for this worktree on that machine." };
+        return finish(results);
       } }),
     orphans: cliCommand({ summary: "Orphan sweep report (read only)", options: { json, refresh: { type: "boolean", description: "Probe now" }, host: { type: "string", description: "Machine to probe" } }, async run(i, c) { const method = i.options.refresh ? "orphansRefresh" : "orphans"; return renderResult(method, await call(method, i.options.refresh && i.options.host ? { hostId: i.options.host } : {}, c, false), !!i.options.json); } }),
     "window-check": cliCommand({ summary: "Check a machine before or during a window", options: { json, host: { type: "string", required: true, description: "Machine to probe" }, lease: { type: "string", description: "Your heavy lease to exclude" } }, async run(i, c) { return renderResult("windowCheck", await call("windowCheck", { hostId: i.options.host, ...(i.options.lease !== undefined ? { leaseId: i.options.lease } : {}) }, c, false), !!i.options.json); } }),

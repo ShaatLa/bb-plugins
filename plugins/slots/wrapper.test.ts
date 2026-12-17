@@ -3850,7 +3850,7 @@ it("does not refresh a mirror that holds the only copy of an earlier run's files
   const done = (await w.log()).split("\n").find(x => x.includes("--setup-error mirror-unreturned"));
   expect(done).toBeTruthy(); expect(done).not.toContain("~/.bb-slots"); expect(done).not.toContain("status=");
   expect(second.stderr).toContain("retrying locally");
-  expect(second.stderr).toContain("on host_example:"); expect(second.stderr).toContain("ask the Slots operator");
+  expect(second.stderr).toContain("on host_example:"); expect(second.stderr).toContain("bb slots mirror recover --host host_example --worktree");
   expect(second.stdout).toContain(`~/.bb-slots/work/${w.key}`);
   expect(second.stdout).toMatch(/~\/\.bb-slots\/returns\/term_[a-z0-9]{10}; cause: result over the limit/);
   expect(await readFile(join(w.mirror, "newfile.txt"), "utf8")).toBe("remote-content-over-ten\n"); // the only copy is still there
@@ -3890,6 +3890,39 @@ it.each([
   const done = (await w.log()).split("\n").find(x => x.includes("--setup-error mirror-unreturned"));
   expect(done).toBeTruthy(); expect(done).not.toContain("~/.bb-slots"); expect(done).not.toContain("status=");
   expect(await readFile(marker, "utf8")).toBe(markerText); expect(await readFile(join(w.mirror, "only"), "utf8")).toBe("preserve");
+}, 90000);
+// The list of `bb slots mirror recover --dry-run` must say a marker blocks runs exactly when the runner refuses the next run: one table, both sides.
+it.each([
+  ["none", "term_abcdefghij", "status=none\n", {}, 0],
+  ["packed, every part there", "term_abcdefghij", "status=packed\nparts=2\ndel=1\n", { "ret.1": "a", "ret.2": "b", "ret.del": "d" }, 0],
+  ["packed, a part missing", "term_abcdefghij", "status=packed\nparts=2\n", { "ret.1": "a" }, 0],
+  ["packed, the deletion list missing", "term_abcdefghij", "status=packed\nparts=1\ndel=1\n", { "ret.1": "a" }, 0],
+  ["packed, unreadable parts", "term_abcdefghij", "status=packed\nparts=bad\n", {}, 0],
+  ["no result folder", "term_abcdefghij", undefined, {}, 0],
+  ["no attempt in the marker", "", undefined, {}, 0],
+  ["skipped", "term_abcdefghij", "status=skipped\n", {}, 0],
+  ["failed", "term_abcdefghij", "status=failed\n", {}, 0],
+  ["a state nobody writes", "term_abcdefghij", "status=bad\n", {}, 0],
+  ["skipped, 7 d 23 h old", "term_abcdefghij", "status=skipped\n", {}, 7 * DAY + 23 * 3600],
+  ["skipped, 8 d 1 min old", "term_abcdefghij", "status=skipped\n", {}, 8 * DAY + 60],
+  ["a marker that is a directory", "dir", undefined, {}, 0],
+])("agrees with the runner about which unreturned marker blocks a run: %s", async (_name, attempt, meta, parts, ageSeconds) => {
+  const w = await world(), work = join(w.home, ".bb-slots", "work"), marker = join(work, `${w.key}.unreturned.test`);
+  await mkdir(w.mirror, { recursive: true }); await writeFile(join(w.mirror, "only"), "preserve");
+  if (attempt === "dir") await mkdir(marker); else await writeFile(marker, attempt ? `attempt=${attempt}\n` : "returns=x\n");
+  if (attempt && attempt !== "dir" && meta !== undefined) {
+    const result = join(w.home, ".bb-slots", "returns", attempt); await mkdir(result, { recursive: true }); await writeFile(join(result, "ret.meta"), meta);
+    for (const [f, t] of Object.entries(parts)) await writeFile(join(result, f), t);
+  }
+  if (ageSeconds) { const t = Date.now() / 1000 - ageSeconds; await utimes(marker, t, t); }
+  const listed = spawnSync("perl", ["-e", await SUPERVISOR(), "recover", "list"], { env: { ...process.env, HOME: w.home }, encoding: "utf8" });
+  expect(listed.status, listed.stderr).toBe(0);
+  const [m] = JSON.parse(listed.stdout).markers as { blocksRuns: boolean }[];
+  const r = await w.sh("echo local", { TRACE_RUNNER: "1" });
+  const refused = r.stdout.includes("exist only in the mirror");
+  expect(m!.blocksRuns).toBe(refused);
+  // The refusal names the command that recovers the files.
+  if (refused) expect(r.stderr).toContain(`bb slots mirror recover --host host_example --worktree`);
 }, 90000);
 it("uses the resolved Perl for result validation", async () => {
   const w = await world(), work = join(w.home, ".bb-slots", "work"), attempt = "term_abcdefghij";
@@ -3951,7 +3984,7 @@ it("stops a targeted run when the mirror has an unreturned result", async () => 
   expect(await unreturnedSnapshot(w)).toEqual(before);
   expect(r.status).toBe(69); expect(r.stdout).toContain(`~/.bb-slots/work/${w.key}`);
   expect(r.stdout).toContain("~/.bb-slots/returns/term_abcdefghij; cause: no result summary");
-  expect(r.stderr).toContain("ask the Slots operator"); expect(r.stderr).toContain("stopping on target host_example");
+  expect(r.stderr).toContain("bb slots mirror recover --host host_example --worktree"); expect(r.stderr).toContain("stopping on target host_example");
   expect(r.stderr).not.toContain("retrying locally"); expect(r.stdout).not.toContain("retrying locally"); expect(await exists(join(w.repo, "sentinel"))).toBe(false);
   expect(await readFile(marker, "utf8")).toBe("attempt=term_abcdefghij\n"); expect(await readFile(join(w.mirror, "only"), "utf8")).toBe("preserve");
 }, 90000);

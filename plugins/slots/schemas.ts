@@ -1,6 +1,7 @@
 import { inputRootProblem } from "./input-roots.js";
 import { dockerHealthSchema, dockerUnknownCodes } from "./docker-health.js";
 import { z } from "zod";
+import { MIRROR_KEY, RECOVER_MODES } from "./mirror-recover-schema.js";
 import { CPU_CURSOR, CPU_PAGE_MAX } from "./cpu-series.js";
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { POOLS, SERVICE_MAX, SETTING_KEYS, LOCAL_MODEL_MAX, OBSERVER_EVENTS, PATH_TRIGGERS, PATH_CLASSES, LOCAL_REASON_STATUSES, PLACE_REASONS, WRAPPER_REASONS, SETUP_STEPS, isSetupError, CLOCK_RESULTS, STEP_STATES, INPUT_REPORTS, INPUT_REFUSALS, INPUT_CLASSES, INPUT_LIMITS, INPUT_PENDING_CODES, type ObserverEvent, type RpcMethods, type State } from "./contract.js";
@@ -87,6 +88,7 @@ export const inputs = {
   runRegister: z.object({ ...thread, useId: id, hostId: id.optional() }).strict(),
   orphans: z.object({}).strict(),
   orphansRefresh: z.object({ hostId: id.optional() }).strict(),
+  mirrorRecover: z.object({ ...host, mode: z.enum(RECOVER_MODES), key: z.string().regex(MIRROR_KEY).optional() }).strict().refine(p => (p.mode === "list") === (p.key === undefined), "list takes no key; plan and apply need one"),
   windowCheck: z.object({ hostId: id, leaseId: id.optional() }).strict(),
   cpu: z.object({ hostId: id.optional(), since: time.optional(), until: time.optional(), limit: z.number().int().min(1).max(CPU_PAGE_MAX).optional(), cursor: z.string().regex(CPU_CURSOR).optional() }).strict()
     .refine(p => p.cursor === undefined || p.hostId !== undefined, "cursor goes with hostId: each machine has its own cursor")
@@ -125,7 +127,7 @@ export const rpcContract = defineRpcContract({
   observer: method("observer"), request: method("request"), acquire: method("acquire"), done: method("done"), detach: method("detach"), heartbeatUse: method("heartbeatUse"), release: method("release"), heartbeat: method("heartbeat"),
   gate: method("gate"), status: method("status"), localModelReadiness: method("localModelReadiness"), transfer: method("transfer"), port: method("port"),
   prioritize: method("prioritize"), revoke: method("revoke"), grant: method("grant"), setCapacity: method("setCapacity"), log: method("log"), devices: method("devices"), placement: method("placement"), cpu: method("cpu"),
-  clockBegin: method("clockBegin"), clockStep: method("clockStep"), clockEnd: method("clockEnd"), clockConfirm: method("clockConfirm"), clockRelease: method("clockRelease"), input: method("input"), runRegister: method("runRegister"), runBind: method("runBind"), orphans: method("orphans"), orphansRefresh: method("orphansRefresh"), windowCheck: method("windowCheck"),
+  clockBegin: method("clockBegin"), clockStep: method("clockStep"), clockEnd: method("clockEnd"), clockConfirm: method("clockConfirm"), clockRelease: method("clockRelease"), input: method("input"), runRegister: method("runRegister"), runBind: method("runBind"), orphans: method("orphans"), orphansRefresh: method("orphansRefresh"), mirrorRecover: method("mirrorRecover"), windowCheck: method("windowCheck"),
 });
 const placementMetadata = { projectId: id.optional(), trigger: z.enum(PATH_TRIGGERS).optional(), pathClass: z.enum(PATH_CLASSES).optional(), gitRootLookup: z.literal("failed").optional(), localReasonStatus: z.enum(LOCAL_REASON_STATUSES).optional(), localReason: z.string().optional(), commandName: z.string().optional() };
 const use = z.object({ id, ...placementMetadata, job: z.string().optional(), threadId: id, startedAt: time, expiresAt: time, why: z.enum([...WRAPPER_REASONS, "project", "direct"]).optional(), retryOf: id.optional(), placeReason: placeReason.optional(), clock: z.enum(["pending", "done"]).optional() });

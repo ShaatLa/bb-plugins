@@ -4,6 +4,7 @@ import { dockerUnknownCodes } from "./docker-health.js";
 import { presenceHostContract } from "./presence.js";
 import { INPUT_CLEANUP_RESULTS, DISK_RECLAIM_RESULTS } from "./contract.js";
 import { REG_ID } from "./orphans.js";
+import { mirrorRecoverInputSchema, mirrorRecoverOutputSchema } from "./mirror-recover-schema.js";
 
 const code = z.enum(dockerUnknownCodes);
 /** One machine's raw Docker health: the macOS file table and its old test containers, each with the reason when it is null. */
@@ -42,6 +43,8 @@ export const slotsHostContract = defineRpcContract({
     input: z.object({ minFreeBytes: z.number().int().positive().max(Number.MAX_SAFE_INTEGER) }).strict(),
     output: z.object({ result: z.enum(DISK_RECLAIM_RESULTS), removed: int, freedBytes: int }).strict(),
   },
+  /** The explicit recovery of an unreturned work mirror on this machine: `list` the markers, `plan` (read only) or `apply` (a verified backup first, then the markers go). The helper is fixed text bundled in the host entry; the call carries only the mode and a validated key. A host with an older entry answers "unknown method". */
+  mirrorRecover: { input: mirrorRecoverInputSchema, output: mirrorRecoverOutputSchema },
   /** Whole-system CPU counters; no input, no process data. A host with an older entry answers "unknown method", which the series records as `no-host-sampler`. */
   cpuSample: { input: z.object({}).strict(), output: cpuSampleSchema },
   /** `regIds` drive the run's groups; `peerRegIds` only fetch other live runs' proofs; `launcherPids` are looked up on their own, whatever the proof file says. */

@@ -9,6 +9,7 @@ import { dockerSample, REMOTE_DOCKER_CLI } from "./docker-health.js";
 import { slotsHostContract } from "./host-contract.js";
 import { cleanInput } from "./input-cleaner.js";
 import { reclaimDisk } from "./disk-reclaim.js";
+import { mirrorRecover } from "./mirror-recover.js";
 import { realDeps, snapshot } from "./orphans-host.js";
 import { readCpuSample } from "./cpu-sample.js";
 
@@ -42,5 +43,6 @@ export default experimental_defineHostEntry({
     },
     async inputCleanup({ useId }) { return { result: await cleanInput(useId, homedir()) }; },
     reclaimDisk: ({ minFreeBytes }) => reclaimDisk(minFreeBytes),
+    mirrorRecover: input => mirrorRecover(input),
   },
 });
