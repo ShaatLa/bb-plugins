@@ -2,23 +2,25 @@
 
 ## Work a task
 
-1. Find and read the task before acting:
+1. Before starting, run `bb work-board dependency list ABC-12 --json` first.
+   Only Done satisfies a predecessor. Report blockers, including canceled or reopened predecessors.
 
-   ```sh
-   bb work-board dependency list ABC-12 --json
-   bb work-board show ABC-12 --brief
-   ```
+   Always check your [role](threads.md#session-roles) after a confirmed start with
+   `bb work-board show ABC-12 --brief`, even if you read the card before starting.
+   Read the brief before any comments.
 
-   The full view without `--brief` includes the description, status, priority, labels, subtasks,
-   comments, attachments, attached worker threads, and the GitHub pull
-   requests those threads produced (from environment metadata, with state
-   open/draft/merged/closed). Use
-   `bb work-board show ABC-12 --json` when the result will drive commands or code.
+   For other reads, reuse the same card's answer while it is current.
+   After a change or wait, refresh only what you need.
 
-   Read in text mode; use `--json` only when output feeds a script or another
-   command. Start with `bb work-board show ABC-12 --brief` before any comments.
-   After start, that read shows your role on the card. See [Session roles](threads.md#session-roles).
-   It includes Current state, full open questions and compact answered questions.
+   - For status, stored role, plan state or wait flags, use `bb work-board preflight ABC-12`.
+     If it answers the question, stop. `Next` suggests checks for starting work.
+     Verify missing or unknown information before relying on it.
+   - For the description, Current state, start guidance or questions, skip
+     `preflight` and use `show ABC-12 --brief`. It includes full open questions
+     and compact answered questions. For the plan text use `plan show ABC-12`.
+
+   The brief already lists attachments, subtasks, labels, priority, attached
+   threads and PR links. Prefer text unless scripting.
    Omission hints name commands for comments, evidence, full questions/history
    (`question list ABC-12`) and per-check PR details (`show ABC-12 --json --comments 0`). JSON puts
    those commands in `more`. Add `--comments N` for the latest N of all kinds.
@@ -185,12 +187,7 @@ line; each renders its own card.
 
 These commands read recorded evidence. They do not discover sessions, refresh GitHub or grant permission to start.
 
-```sh
-bb work-board dependency list EXA-1 --json
-bb work-board preflight EXA-1 --json
-bb work-board attention --project EXA --limit 50 --json
-```
-
-- Run the dependency command first. Use `preflight` for the stored caller role, status, plan and active exemption, recap gate, owner wait, pauses, unmet predecessors and the next check. A missing caller is unknown. A stored assignment says nothing about whether the thread is live. Read the stored assignment (`session.state` and `session.role`) separately from eligibility for new assignments (`session.inCatalog`). A current lead or planner can retain duties even when the key is no longer listed. A former lead is historical. Each action checks its own permissions. The predecessor sample gives up to ten keys and statuses, unmet first. Only the project's Done role satisfies a predecessor. Use the full dependency read for all links. After starting, check your role again with `show KEY --brief`.
-- `attention` scans non-archived cards in manual order, including epics and subtasks. It returns `scanned`, `items` and `nextCursor`. Each item carries the key, status, owner and recap waits, stale flags, unknown evidence, the unmet count and up to ten unmet keys. Check `unknown` even when there are no stale flags. An unread PR can coexist with a known open one.
-- `--limit` counts cards scanned before filtering (1–100, default 50). Continue with the same project and `--cursor` until `nextCursor` is null, even if `items` is empty. Each page reflects its own read time. Restart without a cursor if the list changed. Inspect individual cases with `show KEY --brief`. Drop `--json` for compact text.
+- After the dependency check, `bb work-board preflight EXA-1 --json` reports status, plan state, active exemption, recap gate, owner wait, pauses and unmet predecessors. It samples up to ten predecessors, unmet first. Use `dependency list` for all links.
+- A missing caller is unknown. A stored assignment (`session.state`, `session.role`) does not establish liveness. `session.inCatalog` concerns new assignments. A lead or planner can retain duties after the role leaves the catalog. A former lead is historical. Each action checks permissions.
+- `bb work-board attention --project EXA --limit 50 --json` scans non-archived cards in manual order, including epics and subtasks. It returns `scanned`, `items` and `nextCursor`. Each item carries the key, status, owner and recap waits, stale flags, unknown evidence, the unmet count and up to ten unmet keys. Check `unknown` even when there are no stale flags. An unread PR can coexist with a known open one.
+- `--limit` counts cards scanned before filtering (1–100, default 50). Continue with the same project and `--cursor` until `nextCursor` is null, even if `items` is empty. Each page reflects its own read time. Restart without a cursor if the list changed. Use `show KEY --brief` for missing card details. Drop `--json` for compact text.
