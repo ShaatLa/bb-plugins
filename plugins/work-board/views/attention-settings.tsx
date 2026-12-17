@@ -128,6 +128,7 @@ function ManagerControls({ projectId, save }: { projectId: string; save: ReturnT
     <div className="space-y-3">
       <AutomaticPause projectId={projectId} save={save} value={query.data?.values.autoPause} refresh={query.refresh} />
       <WorkQueueMode projectId={projectId} save={save} value={query.data?.values.queueMode} refresh={query.refresh} />
+      <AutoStartQueued projectId={projectId} value={query.data?.values.queueAutoDispatch} refresh={query.refresh} />
       <PlanScopeNotice projectId={projectId} save={save} value={query.data?.values.notifyManagerOnPlanScopeChange} refresh={query.refresh} />
       <SteerVerdicts projectId={projectId} save={save} value={query.data?.values.steerReviewerVerdicts} refresh={query.refresh} />
       <QueueReminders projectId={projectId} save={save} repeat={query.data?.values.queueReminderRepeat} minutes={query.data?.values.queueReminderIntervalMinutes} refresh={query.refresh} />
@@ -171,6 +172,19 @@ function WorkQueueMode({ projectId, save, value, refresh }: { projectId: string;
       void save.track(async () => { await rpc.call("updateQueueMode", { projectId, mode }); await refresh(); }, undefined, "queueMode");
     }} />
   </label>;
+}
+
+/** The per-project opt-in for sending the first eligible queued card to its existing lead when a slot is free. Saved on change; a failed write is shown in the row and the switch keeps the stored value. */
+function AutoStartQueued({ projectId, value, refresh }: { projectId: string; value: unknown; refresh: () => Promise<unknown> }) {
+  const rpc = useTasksRpc();
+  const own = useSaveStatus();
+  const failure = own.status.failures.queueAutoDispatch;
+  return <SwitchRow label="Automatically start queued cards" checked={value === true} disabled={value === undefined || own.busy}
+    hint="When a slot is free, send the next card to its lead."
+    details="Only cards queued for an existing lead are sent; a card with no lead keeps its place for a manual Start. A lead with an active card is skipped."
+    onChange={checked => { void own.track(async () => { await rpc.call("config.set", { projectId, key: "queueAutoDispatch", value: checked }); await refresh(); }, undefined, "queueAutoDispatch"); }}>
+    {failure ? <p role="alert" className="text-xs text-destructive">Failed: {failure.error}</p> : null}
+  </SwitchRow>;
 }
 
 /** Whether the manager is told when a scope change of an approved plan is saved; the change is logged on the card either way. */

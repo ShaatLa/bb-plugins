@@ -196,3 +196,41 @@ it("shows the verdict steering switch off by default and writes the one-key sett
     await harness.dispose();
   }
 });
+
+it("shows Automatically start queued cards off by default, saves only that field on change and keeps the stored value when the write fails", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+  try {
+    const store = createStore(bb);
+    registerTasksApi(bb, store);
+    registerAttention(bb);
+    const project = store.tasks.createProject({ name: "Alpha", prefix: "ALP", color: "blue", linkedBbProjectId: "proj_example" });
+    const other = store.tasks.createProject({ name: "Beta", prefix: "BET", color: "red" });
+    let fail = true;
+    const settings = renderSlot(app.settingsSections[0]!, {}, {
+      rpc: Object.fromEntries(Object.keys(tasksRpcContract).map((method) => [method, (input: unknown) => {
+        if (method === "config.set" && (input as { key?: string }).key === "queueAutoDispatch" && fail) { fail = false; throw new Error("save unavailable"); }
+        return harness.callRpc(method, input);
+      }])),
+      sdk: { threads: { list: async () => [] } },
+    });
+    const control = await settings.findByRole("switch", { name: "Automatically start queued cards" });
+    await waitFor(() => expect(control).toHaveProperty("disabled", false));
+    expect(control.getAttribute("aria-checked")).toBe("false");
+    expect(settings.getByText("When a slot is free, send the next card to its lead.")).toBeTruthy();
+    // A failed write is shown in the row and the switch keeps the stored value.
+    fireEvent.click(control);
+    await settings.findByText(/Failed: save unavailable/);
+    expect(control.getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(control);
+    await waitFor(() => expect(settings.rpcCalls.filter((call) => call.method === "config.set")).toContainEqual({ method: "config.set", input: { projectId: project.id, key: "queueAutoDispatch", value: true } }));
+    await waitFor(() => expect(control.getAttribute("aria-checked")).toBe("true"));
+    expect(settings.queryByText(/Failed: save unavailable/)).toBeNull();
+    // The write is that one key of that one project: nothing else was written.
+    expect(settings.rpcCalls.filter((call) => ["config.set", "updateProject", "updateQueueMode"].includes(call.method) && (call.input as { key?: string }).key !== "queueAutoDispatch")).toEqual([]);
+    expect(await harness.callRpc("config.get", { projectId: project.id, key: "queueAutoDispatch" })).toEqual({ projectId: project.id, values: { queueAutoDispatch: true } });
+    expect(await harness.callRpc("config.get", { projectId: other.id, key: "queueAutoDispatch" })).toEqual({ projectId: other.id, values: { queueAutoDispatch: false } });
+    expect(await harness.callRpc("config.get", { projectId: project.id, key: "queueMode" })).toEqual({ projectId: project.id, values: { queueMode: "on" } });
+  } finally {
+    await harness.dispose();
+  }
+});

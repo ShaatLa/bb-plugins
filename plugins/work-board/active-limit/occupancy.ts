@@ -239,7 +239,7 @@ export function computeOccupancy(db: Database, projectId: string, facts?: WorkFa
   // A row with no launch id (one a legacy start left) is never the row being ignored.
   const inFlight = idSet(db.prepare<[string, string | null, string | null, string], { task_id: string }>(
     `SELECT task_id FROM scheduled_starts WHERE project_id=? AND (? IS NULL OR launch_id IS NOT ?) AND (state IN ('launching','unknown') OR (state='launched' AND attached=0))
-     UNION SELECT task_id FROM queue_starts WHERE project_id=? AND state IN ('sending','unknown')`).all(projectId, options.ignoreLaunchId ?? null, options.ignoreLaunchId ?? null, projectId), (row) => row.task_id);
+     UNION SELECT task_id FROM queue_starts WHERE project_id=? AND (state IN ('sending','unknown') OR (state='sent' AND hold='open'))`).all(projectId, options.ignoreLaunchId ?? null, options.ignoreLaunchId ?? null, projectId), (row) => row.task_id);
   // `ignorePauses` are rows about to end (a what-if): they count as already gone.
   const pauseRows = db.prepare<[string], { id: string; task_id: string; signal: string; until: string | null }>(`SELECT id, task_id, signal, until FROM task_pauses WHERE applied=1 AND signal<>'held' AND ${inProject}`).all(projectId)
     .filter((row) => !options.ignorePauses?.has(row.id));
@@ -309,13 +309,26 @@ export function computeOccupancy(db: Database, projectId: string, facts?: WorkFa
     else if (maybe && !ownerReleases) unresolvedTaskIds.push(card.id);
   }
   if (unresolvedTaskIds.length) verified = false;
-  // A card that closed, moved, was archived or deleted keeps its attempt's slot (an epic is exempt and holds none).
+  // A card that closed, moved, was archived or deleted keeps its attempt's slot (an epic is exempt and holds none). So does a delivery to a session that is still in flight or held:
+  // it counts in the project it was started in, by card, once, whatever became of the card or its queue place (a send whose result is unknown included).
   const listed = new Set(cards.map((card) => card.id));
+  /** One holder per task across the original-project sources (queue delivery, Gate attempt): a second source only adds its reason. */
+  const fallback = (taskId: string, key: string, reason: SlotReason) => {
+    const existing = holders.find((holder) => holder.taskId === taskId);
+    if (existing) { if (!existing.reasons.includes(reason)) existing.reasons.push(reason); return; }
+    holders.push({ taskId, key, title: key, status: "closed", reasons: [reason] });
+  };
+  for (const row of db.prepare<[string, string], { task_id: string; key: string | null }>(
+    `SELECT DISTINCT q.task_id, (SELECT p.prefix || '-' || t.number FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=q.task_id) AS key FROM queue_starts q
+     WHERE q.project_id=? AND (q.state IN ('sending','unknown') OR (q.state='sent' AND q.hold='open')) AND q.task_id NOT IN (SELECT id FROM tasks WHERE project_id=? AND archived_at IS NULL AND type<>'epic' AND NOT ${isClosedIn("tasks")})`).all(projectId, projectId)) {
+    if (listed.has(row.task_id)) continue;
+    fallback(row.task_id, row.key ?? row.task_id, "delivery");
+  }
   for (const [taskId, key] of gateHeld) {
     if (listed.has(taskId)) continue;
     const now = db.prepare<[string], { project_id: string; type: string }>("SELECT project_id, type FROM tasks WHERE id=?").get(taskId);
     if (now?.project_id === projectId && now.type === "epic") continue;
-    holders.push({ taskId, key, title: key, status: "closed", reasons: ["reservation"] });
+    fallback(taskId, key, "reservation");
   }
   const { limit, revision } = getLimit(db, projectId);
   return {

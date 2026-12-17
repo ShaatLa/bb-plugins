@@ -11,7 +11,10 @@ import { activeStart, cardFacts, unfinishedPredecessors } from "../schedule/stor
 import type { QueueStartInfo } from "../shared/contract";
 import { errorMessage } from "../shared/errors";
 import { isDefiniteSendFailure, searchAttentionMarker } from "../steer";
-import { inFlightQueueStart, queueStartMarker, type QueueStartRow } from "./queue-starts";
+import { heldQueueStart, inFlightQueueStart, queueStartMarker, unsettledQueueDelivery, unsettledText, type QueueStartRow } from "./queue-starts";
+import { autoDispatchEnabled } from "./auto-settings";
+import { lifecycleRevision } from "../activity/lifecycle-revision";
+import { verifyDelivery, closeHold, bindHold } from "./delivery-hold";
 import { currentStay, laneFront, managerOf, queuePhase, rowOf, START_QUEUE, zoneOf } from "./store";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
@@ -26,8 +29,19 @@ const resolveHint = (key: string) => `check that session, then run bb work-board
 /** The lead and stay the start was chosen for, captured before anything was awaited: a card removed and added again is another stay, and is never started on the old choice. */
 export interface StartExpectation { threadId: string; stay: string | null }
 
+/** Thrown inside the automatic claim when the queue or the proof the dispatcher selected on changed: nothing was claimed or sent, and the dispatcher scans again. */
+export class AutoSelectionChanged extends Error {
+  /** `stop`: the pass could not read what it needed (not a definite change), so it stops instead of scanning again. */
+  constructor(message: string, readonly stop = false) { super(message); }
+}
+/**
+ * The internal context only the dispatcher passes. `revalidate` reads the host-backed reasons for skipping every higher-ranked card again; the send calls it after every await it makes to prepare the claim,
+ * with only the claim after it. `recheck` runs in the claim's transaction, and the switch is read again right before the send.
+ */
+export interface AutoStart { recheck(): string | null; revalidate(): Promise<{ reason: string; stop: boolean } | null> }
+
 /** The claim, in one transaction: the refusals are read again and the row is inserted `sending`; the indexes make a second claim fail whoever it comes from. */
-function claim(db: Database, tasks: TasksApiStore["tasks"], input: { taskId: string; actor: string; expect?: StartExpectation | undefined }, limited: { facts?: WorkFacts; verified?: boolean } = {}): QueueStartRow {
+function claim(db: Database, tasks: TasksApiStore["tasks"], input: { taskId: string; actor: string; expect?: StartExpectation | undefined; auto?: AutoStart | undefined }, limited: { facts?: WorkFacts; verified?: boolean } = {}): QueueStartRow {
   return db.transaction(() => {
     const card = cardFacts(db, input.taskId);
     if (!card) throw new Error("Task not found");
@@ -36,7 +50,10 @@ function claim(db: Database, tasks: TasksApiStore["tasks"], input: { taskId: str
     assertRecapGateOpen(db, tasks, card.id);
     const place = rowOf(db, card.id);
     if (!place || place.thread_id === START_QUEUE) throw new Error(`${card.key} is not queued for a lead`);
-    if (input.expect && (place.thread_id !== input.expect.threadId || (currentStay(db, card.id)?.stay ?? null) !== input.expect.stay)) throw new Error(`${card.key} changed in the queue while the start was prepared; nothing was sent, try again`);
+    if (input.expect && (place.thread_id !== input.expect.threadId || (currentStay(db, card.id)?.stay ?? null) !== input.expect.stay)) {
+      if (input.auto) throw new AutoSelectionChanged(`${card.key} changed in the queue while the start was prepared`);
+      throw new Error(`${card.key} changed in the queue while the start was prepared; nothing was sent, try again`);
+    }
     const front = laneFront(db, card.projectId, place.thread_id)!;
     if (front.task_id !== card.id) throw new Error(`${card.key} is queued behind ${cardFacts(db, front.task_id)?.key ?? front.task_id} for ${place.thread_id}; bring it to the front of that lead's cards first (bb work-board queue move ${card.key} --position ${front.position})`);
     const status = db.prepare<[string], { status: string }>("SELECT status FROM tasks WHERE id=?").get(card.id)!.status;
@@ -45,15 +62,19 @@ function claim(db: Database, tasks: TasksApiStore["tasks"], input: { taskId: str
     if (blockers.length) throw new Error(`${card.key} is blocked by ${blockers.map((blocker) => `${blocker.key} (${blocker.status})`).join(", ")}; only Done predecessors let it start`);
     const scheduled = activeStart(db, card.id);
     if (scheduled) throw new Error(`${card.key} has a scheduled start (${scheduled.state}); cancel it first (bb work-board schedule cancel ${card.key}) or wait for it`);
-    const live = inFlightQueueStart(db, card.id);
-    if (live) throw new Error(live.state === "unknown" ? `a start for ${card.key} to ${live.thread_id} has an unknown outcome: ${resolveHint(card.key)}` : `a start for ${card.key} is already in progress or was sent`);
+    // In flight, unconfirmed, or sent with its hold still open: the one lookup every claim shares, whatever the card's stay or destination was.
+    const live = unsettledQueueDelivery(db, card.id);
+    if (live) throw new Error(live.state === "sent" ? unsettledText(live, card.key) : live.state === "unknown" ? `a start for ${card.key} to ${live.thread_id} has an unknown outcome: ${resolveHint(card.key)}` : `a start for ${card.key} is already in progress or was sent`);
+    // The dispatcher's selection is read again here, against the queue as it is now: any change in the rows, stays, busy-lead evidence or cap discards it.
+    const stopped = input.auto?.recheck();
+    if (stopped) throw new AutoSelectionChanged(stopped);
     // The claimed row is the card's hold: a card that needs a new project slot is refused here, before the row exists.
     admit(db, { taskId: card.id, path: "queue start", actor: input.actor, ...limited });
     const stay = currentStay(db, card.id)!.stay;
     const id = randomUUID(), at = new Date().toISOString();
     try {
-      db.prepare<string[]>("INSERT INTO queue_starts(id,task_id,project_id,stay,thread_id,state,marker,actor,attempted_at,created_at,updated_at) VALUES (?,?,?,?,?,'sending',?,?,?,?,?)")
-        .run(id, card.id, card.projectId, stay, place.thread_id, queueStartMarker(id), input.actor, at, at, at);
+      db.prepare<(string | null)[]>("INSERT INTO queue_starts(id,task_id,project_id,stay,thread_id,state,marker,actor,attempted_at,created_at,updated_at,origin,hold) VALUES (?,?,?,?,?,'sending',?,?,?,?,?,?,'open')")
+        .run(id, card.id, card.projectId, stay, place.thread_id, queueStartMarker(id), input.actor, at, at, at, input.auto ? "auto" : null);
     } catch (error) {
       if (/UNIQUE/.test(String(error))) throw new Error(`a start for ${card.key} is already in progress or was sent`);
       throw error;
@@ -63,11 +84,12 @@ function claim(db: Database, tasks: TasksApiStore["tasks"], input: { taskId: str
 }
 
 /** Ends a row that is still waiting for its outcome; false when something else already did. */
-const finish = (db: Database, id: string, from: readonly string[], state: "sent" | "failed" | "unknown", error: string | null) =>
-  db.prepare<(string | null)[]>(`UPDATE queue_starts SET state=?, error=?, updated_at=? WHERE id=? AND state IN (${from.map((value) => `'${value}'`).join(",")})`).run(state, error, new Date().toISOString(), id).changes > 0;
+const finish = (db: Database, id: string, from: readonly string[], state: "sent" | "failed" | "unknown", error: string | null, queuedMessageId?: string) =>
+  // A definite failure sent nothing, so its hold ends with it; an accepted or unknown send keeps the hold open until the exact input is proven terminal.
+  db.prepare<(string | null)[]>(`UPDATE queue_starts SET state=?, error=?, updated_at=?, queued_message_id=COALESCE(?, queued_message_id), hold=CASE WHEN ?='failed' AND hold IS NOT NULL THEN 'closed' ELSE hold END WHERE id=? AND state IN (${from.map((value) => `'${value}'`).join(",")})`).run(state, error, new Date().toISOString(), queuedMessageId ?? null, state, id).changes > 0;
 
 /** Sends the card to the lead it is queued for, when it is that lead's first card. `failed` is a definite failure (a new start may try again); `unknown` is never resent by itself. */
-export async function startQueuedCard(bb: BbPluginApi, store: TasksApiStore, input: { taskId: string; actor: string; expect?: StartExpectation | undefined }): Promise<QueueStartInfo> {
+export async function startQueuedCard(bb: BbPluginApi, store: TasksApiStore, input: { taskId: string; actor: string; expect?: StartExpectation | undefined; auto?: AutoStart | undefined }): Promise<QueueStartInfo> {
   const db = bb.storage.database();
   const place = rowOf(db, input.taskId);
   // The destination and stay chosen now travel with the start to the claim, so a removal and a new add during the awaits below cannot redirect it.
@@ -77,16 +99,30 @@ export async function startQueuedCard(bb: BbPluginApi, store: TasksApiStore, inp
     const thread = await bb.sdk.threads.get({ threadId: place.thread_id }).catch((error: unknown) => { throw new Error(`The executor ${place.thread_id} cannot be read (${errorMessage(error)}); nothing was sent`); });
     if (thread.deletedAt != null || thread.archivedAt != null || thread.status === "stopping") throw new Error(`The executor ${place.thread_id} is archived, deleted or stopping; nothing was sent. Queue the card for a live session first`);
   }
-  const row = claim(db, store.tasks, { ...input, expect }, await readFactsIfLimited(bb, store, cardFacts(db, input.taskId)?.projectId ?? ""));
+  const facts = await readFactsIfLimited(bb, store, cardFacts(db, input.taskId)?.projectId ?? "");
+  // The last host reads before the claim (the claim itself reads only Work Board's own records, with nothing awaited between).
+  const stale = input.auto ? await input.auto.revalidate() : null;
+  if (stale) throw new AutoSelectionChanged(stale.reason, stale.stop);
+  const row = claim(db, store.tasks, { ...input, expect }, facts);
   publishTasksChanged(bb, row.task_id, row.project_id);
   const progress = { stage: "before" as "before" | "sending" | "sent" };
   try {
     await delegateToExistingThread(bb, store, { taskId: row.task_id, threadId: row.thread_id, extraInstructions: row.marker }, {
+      queueStartId: row.id,
       // The last point before the transport, with nothing awaited between this check and the send: the claimed destination and stay must still stand.
-      beforeSend: () => { if (!stillCurrent(db, row)) throw new Error(STALE_BEFORE_SEND(row.thread_id)); progress.stage = "sending"; },
-      afterSend: () => { progress.stage = "sent"; },
+      beforeSend: () => {
+        if (!stillCurrent(db, row)) throw new Error(STALE_BEFORE_SEND(row.thread_id));
+        // An automatic start the owner switched off before anything was written is definitely unsent; after an accepted write the ordinary confirmation stands whatever the switch says.
+        if (row.origin === "auto" && !autoDispatchEnabled(db, row.project_id)) throw new Error(`automatic start was switched off before ${row.thread_id} was sent the card`);
+        progress.stage = "sending";
+      },
+      // The host's acknowledgment is written the moment it arrives, before and apart from the link and status write: if that write fails, the receipt (and the open hold) stay and the send is never called unsent.
+      afterSend: (delivery) => {
+        progress.stage = "sent";
+        db.prepare<(string | null)[]>("UPDATE queue_starts SET acked_at=?, queued_message_id=COALESCE(?, queued_message_id) WHERE id=? AND state='sending'").run(new Date().toISOString(), delivery?.queuedMessage?.id ?? null, row.id);
+      },
       // The row is marked and the card moves in one transaction: neither can happen without the other.
-      inTransaction: () => { if (!finish(db, row.id, ["sending"], "sent", null)) throw new Error("the start is no longer waiting for its outcome"); },
+      inTransaction: (delivery) => { if (!finish(db, row.id, ["sending"], "sent", null, delivery?.queuedMessage?.id)) throw new Error("the start is no longer waiting for its outcome"); },
       mayMove: () => stillCurrent(db, row),
       onStale: () => cardComment(db, row.task_id, STALE(row.thread_id), new Date().toISOString()),
     });
@@ -136,15 +172,35 @@ async function confirmSent(bb: BbPluginApi, store: TasksApiStore, db: Database, 
   publishCommentsChanged(bb, row.task_id);
 }
 
-/** The person's answer to an unknown start to a session: it arrived (`sent`), or it did not (`not-sent`, which allows a new start). */
+/**
+ * Rechecks the exact input of a sent start whose hold is open and closes the hold when the host shows it terminal. It sends nothing, links nothing and moves nothing.
+ * Returns whether the hold closed; `reason` says what is still outstanding when it did not.
+ */
+async function settleHold(bb: BbPluginApi, db: Database, row: QueueStartRow): Promise<{ closed: boolean; reason?: string }> {
+  const proof = await verifyDelivery(bb, row);
+  if (proof.kind === "pending") { bindHold(db, row, proof); return { closed: false, reason: proof.reason }; }
+  return { closed: closeHold(db, row, proof, () => lifecycleRevision(bb, row.thread_id)) };
+}
+
+/** The person's answer to an unknown start to a session: it arrived (`sent`), or it did not (`not-sent`, which allows a new start). For a start already known to be sent, `sent` rechecks the hold. */
 export async function resolveQueueStart(bb: BbPluginApi, store: TasksApiStore, input: { taskId: string; outcome: "sent" | "not-sent"; actor: string }): Promise<QueueStartInfo> {
   const db = bb.storage.database();
   const card = cardFacts(db, input.taskId);
   if (!card) throw new Error("Task not found");
-  const row = inFlightQueueStart(db, input.taskId);
+  const row = inFlightQueueStart(db, input.taskId) ?? heldQueueStart(db, input.taskId);
   if (!row) throw new Error(`${card.key} has no start to a session that is waiting for an answer`);
   if (row.state === "sending") throw new Error(`The start of ${card.key} to ${row.thread_id} is still being sent; wait for its outcome`);
   if (!(input.actor === "owner" || input.actor === row.actor || input.actor === managerOf(db, row.project_id))) throw new Error(`Only the one who started it (${row.actor}), the project's manager or the owner can resolve this start`);
+  // A dispatch the host acknowledged is never declared not sent, whatever local write failed afterwards.
+  if (input.outcome === "not-sent" && row.acked_at) throw new Error(`The start of ${card.key} to ${row.thread_id} was acknowledged by the host, so it cannot be marked as not sent; check that session, then run bb work-board start ${card.key} --resolve sent`);
+  if (row.state === "sent") {
+    // A known accepted send cannot be declared not sent, and the hold is cleared only by the host's proof about the exact input.
+    if (input.outcome === "not-sent") throw new Error(`The start of ${card.key} to ${row.thread_id} was accepted, so it cannot be marked as not sent; once its input finishes, run bb work-board start ${card.key} --resolve sent`);
+    const result = await settleHold(bb, db, row);
+    if (!result.closed) throw new Error(`The start of ${card.key} to ${row.thread_id} is not confirmed finished: ${result.reason ?? "the delivery changed while it was checked"}. The hold stays; nothing was resent`);
+    publishTasksChanged(bb, row.task_id, row.project_id);
+    return infoOf(getRow(db, row.id));
+  }
   if (input.outcome === "sent") await confirmSent(bb, store, db, row);
   else {
     db.transaction(() => {
@@ -164,6 +220,12 @@ const chains = new WeakMap<BbPluginApi, Promise<unknown>>();
 export function sweepQueueStarts(bb: BbPluginApi, store: TasksApiStore): Promise<void> {
   const db = bb.storage.database();
   const run = (chains.get(bb) ?? Promise.resolve()).then(async () => {
+    // A sent start keeps its hold until the exact input is proven terminal; the same verifier as the operator's recheck decides, and a closed hold frees the slot at once.
+    // Fair batching: a pass reads the 50 holds looked at longest ago (never-checked first), across every project, and stamps each one it visits, so older long-running or unreadable deliveries cannot keep a newer one from ever being checked.
+    for (const row of db.prepare<[], QueueStartRow>("SELECT * FROM queue_starts WHERE state='sent' AND hold='open' ORDER BY COALESCE(checked_at, ''), created_at, rowid LIMIT 50").all()) {
+      db.prepare<[string, string]>("UPDATE queue_starts SET checked_at=? WHERE id=?").run(new Date().toISOString(), row.id);
+      try { if ((await settleHold(bb, db, row)).closed) publishTasksChanged(bb, row.task_id, row.project_id); } catch (error) { bb.log.warn(`Delivery of ${row.id} could not be checked: ${errorMessage(error)}`); }
+    }
     for (const row of db.prepare<[], QueueStartRow>("SELECT * FROM queue_starts WHERE state='unknown' ORDER BY created_at").all()) {
       try {
         // shortcut: a pass reads one bounded stretch of the session's history from the attempt on; a very long history is not searched further, the person resolves it.

@@ -96,6 +96,6 @@ export function localLaunchBlocking(db: Database, taskId: string, launchId: stri
   if (reservation) return `a Work Board launch of this card is ${reservation.state}`;
   const start = db.prepare<[string, string | null, string | null], { state: string }>("SELECT state FROM scheduled_starts WHERE task_id=? AND state IN ('launching','unknown') AND (? IS NULL OR launch_id IS NOT ?) LIMIT 1").get(taskId, launchId ?? null, launchId ?? null);
   if (start) return `a Work Board start of this card is ${start.state}`;
-  const queued = db.prepare<[string], { state: string }>("SELECT state FROM queue_starts WHERE task_id=? AND state IN ('sending','unknown') LIMIT 1").get(taskId);
-  return queued ? `a Work Board queue start of this card is ${queued.state}` : null;
+  const queued = db.prepare<[string], { state: string; hold: string | null }>("SELECT state, hold FROM queue_starts WHERE task_id=? AND (state IN ('sending','unknown') OR (state='sent' AND hold='open')) LIMIT 1").get(taskId);
+  return queued ? `a Work Board queue start of this card is ${queued.state === "sent" ? "sent and not yet confirmed finished" : queued.state}` : null;
 }

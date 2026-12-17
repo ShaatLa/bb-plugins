@@ -5,6 +5,7 @@ import { executorHolderRoles } from "../config/executor-holder-roles";
 import { workerAttachmentSql } from "../activity/qualification";
 import { computeOccupancy, factsCover, linkSignature, readWorkFacts, type Occupancy, type OccupancyOptions, type WorkFacts } from "./occupancy";
 import { openGateAttemptOf } from "./gate-store";
+import { unsettledQueueDelivery, unsettledText } from "../queue/queue-starts";
 import { dropEpisode, openHandoffs } from "./background-episodes";
 import { ACTIVE_CARD_LIMIT_CODE, OVER_LIMIT_ACTOR } from "../shared/active-limit";
 import { getLimit, insertReservation, openReservationOf, OVER_LIMIT_OVERAGE_CAUSE, OVER_LIMIT_PATH_HOLDER, OVER_LIMIT_PATH_NO_SLOT, OVER_LIMIT_PATH_UNVERIFIED, recordAudit, setOverage, settleAttempt, type Reservation } from "./store";
@@ -36,6 +37,21 @@ export class LaunchUnresolvedRefusal extends PluginCliError {
   constructor(readonly key: string, readonly state: "reserved" | "unknown" | "attachment_pending") {
     super(`project_active_card_launch_unresolved: ${key} has a launch that is ${state === "reserved" ? "still in flight" : state === "unknown" ? "of unknown outcome" : "waiting for its session to be attached"}, so a new launch was not started. ${state === "reserved" ? "Wait for it to finish" : "Check the session it may have started; the owner resolves it from the project settings once its outcome is known"}`, { code: "project_active_card_launch_unresolved" });
   }
+}
+
+/** A launch or send of a card whose earlier send to a session is not settled (in flight, unconfirmed, or accepted with the hold still open): nothing was sent, and the earlier input keeps the card. */
+export class QueueDeliveryRefusal extends PluginCliError {
+  constructor(readonly key: string, readonly detail: string) {
+    super(`project_active_card_launch_unresolved: ${detail}, so a new launch of ${key} was not started`, { code: "project_active_card_launch_unresolved" });
+  }
+}
+
+/** The one same-card fence every ordinary launch asks, before any limit is read (a limit that is Off or a slot the card already holds change nothing). Only the exact queue attempt making its own send is exempt. */
+export function assertNoUnsettledDelivery(db: Database, taskId: string, exceptQueueStart?: string): void {
+  const row = unsettledQueueDelivery(db, taskId);
+  if (!row || row.id === exceptQueueStart) return;
+  const card = cardOf(db, taskId);
+  throw new QueueDeliveryRefusal(card?.key ?? taskId, unsettledText(row, card?.key ?? taskId));
 }
 
 /** A Spawn Gate start of a project with a limit waits while Spawn Gate does not advertise the slot-reservation protocol: held, never started unmediated. */
@@ -80,11 +96,13 @@ export function inspectAdmission(db: Database, taskId: string, facts?: WorkFacts
  * enclosing transaction has unwound, so a rollback never erases it. `tolerate` is for a session that already exists (Spawn Gate's attach): it is admitted
  * and the overage is left to the sweep to record.
  */
-export function admit(db: Database, input: { taskId: string; path: AdmissionPath; actor: string; threadId?: string; facts?: WorkFacts | undefined; verified?: boolean | undefined; reserve?: boolean; tolerate?: boolean }): Admission {
+export function admit(db: Database, input: { taskId: string; path: AdmissionPath; actor: string; threadId?: string; facts?: WorkFacts | undefined; verified?: boolean | undefined; reserve?: boolean; tolerate?: boolean; exceptQueueStart?: string | undefined }): Admission {
   const card = cardOf(db, input.taskId)!;
   // A fresh launch never reuses or settles another launch's reservation: no call carries a durable attempt id, so the same card, path or session proves nothing.
   // Both hold stores are checked: a Work Board start never begins beside an unresolved Spawn Gate attempt of the card, and the reverse holds in the gate's own admission.
   const launching = input.reserve || input.path === "manual start" || input.path === "scheduled start" || input.path === "queue start";
+  // An ordinary launch of a card whose queue delivery is unsettled is refused even when the card already holds a slot; the exact queue attempt making its own send is the one exemption.
+  if (input.reserve) assertNoUnsettledDelivery(db, input.taskId, input.exceptQueueStart);
   const local = input.reserve ? openReservationOf(db, input.taskId) : undefined;
   const gate = launching ? openGateAttemptOf(db, input.taskId) : undefined;
   const unresolved = local ? { id: local.id, state: local.state as "reserved" | "unknown" } : gate ? { id: gate.reservationId, state: gate.state as "reserved" | "unknown" | "attachment_pending" } : undefined;
@@ -120,8 +138,10 @@ export function admit(db: Database, input: { taskId: string; path: AdmissionPath
  * The async entry of a launch: the host is read first (never inside a transaction), then the slot is reserved in one local transaction. Returns the reservation
  * to settle, or null when there is no limit or the card already holds its slot. Throws `ProjectLimitRefusal` at the limit.
  */
-export async function reserveSlot(bb: BbPluginApi, store: TasksApiStore, input: { taskId: string; path: AdmissionPath; actor: string; threadId?: string }): Promise<Reservation | null> {
+export async function reserveSlot(bb: BbPluginApi, store: TasksApiStore, input: { taskId: string; path: AdmissionPath; actor: string; threadId?: string; exceptQueueStart?: string | undefined }): Promise<Reservation | null> {
   const db = bb.storage.database();
+  // Before the Off return: the same-card fence does not depend on the limit.
+  assertNoUnsettledDelivery(db, input.taskId, input.exceptQueueStart);
   const card = cardOf(db, input.taskId);
   if (!card || getLimit(db, card.project_id).limit === null) return null;
   const { facts, verified } = await readWorkFacts(bb, store, card.project_id);

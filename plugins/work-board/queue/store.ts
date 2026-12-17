@@ -97,7 +97,7 @@ function taskFacts(db: Database, taskId: string): TaskFacts {
 }
 
 /** Every card of the project in its single order. */
-const projectRows = (db: Database, projectId: string) =>
+export const projectRows = (db: Database, projectId: string) =>
   db.prepare<[string], QueueRow>("SELECT * FROM task_queue WHERE project_id=? ORDER BY position, added_at, task_id").all(projectId);
 /** The cards of one destination (a lead, or the leadless ones) in the project's order. */
 const queueRows = (db: Database, projectId: string, threadId: string) =>

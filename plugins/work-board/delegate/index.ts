@@ -600,12 +600,16 @@ export function moveToInProgress(tasks: TasksStore, taskId: string, cause: strin
   return "moved";
 }
 
+/** What the host answered to the send: `queued` with the id of the queue row it created, or `sent`. */
+export type DeliveryAnswer = { delivery?: string; queuedMessage?: { id: string } };
 /** What a caller of `delegateToExistingThread` can observe of the send: an error before `beforeSend` proves nothing was sent, one after `afterSend` that it was. */
 export interface ExistingThreadHooks {
   beforeSend?(): void;
-  afterSend?(): void;
-  /** Inside the same transaction as the card's link and status move: a failure there rolls all of it back. */
-  inTransaction?(): void;
+  afterSend?(delivery: DeliveryAnswer): void;
+  /** The queue attempt that is making this very send: the one delivery the same-card fence does not count against it. */
+  queueStartId?: string;
+  /** Inside the same transaction as the card's link and status move: a failure there rolls all of it back. It is given what the host answered to the send. */
+  inTransaction?(delivery?: DeliveryAnswer): void;
   /** Read inside that transaction, before the link and the move: false leaves the card alone (only `inTransaction` and `onStale` run). */
   mayMove?(): boolean;
   onStale?(): void;
@@ -653,7 +657,7 @@ export async function delegateToExistingThread(
   });
   // The reads above took time: the gate is read again right before the send, the last point a start can still be refused.
   assertRecapGateOpen(bb.storage.database(), store.tasks, task.id);
-  const reservation = await reserveSlot(bb, store, { taskId: task.id, path: "existing thread", actor: "rpc", threadId: thread.id });
+  const reservation = await reserveSlot(bb, store, { taskId: task.id, path: "existing thread", actor: "rpc", threadId: thread.id, exceptQueueStart: hooks.queueStartId });
   // The host read behind the reservation took time: the approval gate is read once more, and a refusal here leaves no reservation behind.
   try { assertRecapGateOpen(bb.storage.database(), store.tasks, task.id); } catch (error) { settle(bb.storage.database(), reservation, "released"); throw error; }
   // A refusal here (the caller's last check) leaves nothing sent and no reservation behind.
@@ -663,7 +667,7 @@ export async function delegateToExistingThread(
     mode: "queue-if-active",
     input: [{ type: "text", text: withPluginHeader(bb.pluginId, prompt), mentions: [] }],
   }).catch((error: unknown) => { settle(bb.storage.database(), reservation, isDefiniteSendFailure(error) ? "released" : "unknown"); throw error; });
-  hooks.afterSend?.();
+  hooks.afterSend?.(delivery);
   await recordExistingDispatch(bb, store, task, thread, { delivery, reservation, noticeSkippedMove: !planWarning, ...(hooks.inTransaction ? { inTransaction: hooks.inTransaction } : {}), ...(hooks.mayMove ? { mayMove: hooks.mayMove } : {}), ...(hooks.onStale ? { onStale: hooks.onStale } : {}) });
   return { threadId: thread.id };
 }
@@ -678,7 +682,7 @@ export async function recordExistingDispatch(
   store: TasksApiStore,
   task: Task,
   thread: ThreadRecord,
-  options: { delivery?: { delivery?: string; queuedMessage?: { id: string } } | undefined; reservation?: Reservation | null; noticeSkippedMove: boolean; inTransaction?: () => void; mayMove?: () => boolean; onStale?: () => void },
+  options: { delivery?: DeliveryAnswer | undefined; reservation?: Reservation | null; noticeSkippedMove: boolean; inTransaction?: (delivery?: DeliveryAnswer) => void; mayMove?: () => boolean; onStale?: () => void },
 ): Promise<void> {
   let skippedMove = false;
   let skippedDod: string | null = null;
@@ -686,7 +690,7 @@ export async function recordExistingDispatch(
   let lateClosure: string | null = null;
   store.transaction(() => {
     // The card may have moved on while the send was in flight: then only the caller's own record is written and the card is not touched.
-    if (options.mayMove && !options.mayMove()) { stale = true; settle(bb.storage.database(), options.reservation ?? null, "released"); options.inTransaction?.(); options.onStale?.(); return; }
+    if (options.mayMove && !options.mayMove()) { stale = true; settle(bb.storage.database(), options.reservation ?? null, "released"); options.inTransaction?.(options.delivery); options.onStale?.(); return; }
     settle(bb.storage.database(), options.reservation ?? null, "attached", thread.id);
     const link = store.tasks.upsertTaskThread({
       taskId: task.id,
@@ -706,7 +710,7 @@ export async function recordExistingDispatch(
     const target = freshProject && effectiveInProgressStatus(freshProject);
     if (fresh && freshProject && target && startsFromStatus(freshProject, fresh.status)) skippedDod = store.tasks.dodGate(fresh, target);
     skippedMove = moveToInProgress(store.tasks, task.id, "dispatched to an existing thread") === "gated";
-    options.inTransaction?.();
+    options.inTransaction?.(options.delivery);
     createSystemComment(store.tasks, {
       taskId: task.id,
       presetName: "Existing thread",

@@ -37,7 +37,9 @@ export function createFakeThreads() {
     eventsGateOnce: undefined as Promise<void> | undefined,
     /** Every history read fails, as when the recipient's history is inaccessible. */
     eventsFail: false,
-    accepted: [] as { threadId: string; seq: number; clientRequestId: string; at: number }[],
+    accepted: [] as { threadId: string; seq: number; clientRequestId: string; at: number; turnId?: string }[],
+    /** Other thread events the host records for a turn (`client/turn/rejected`, `turn/completed`), returned for their own type. */
+    hostEvents: [] as { threadId: string; seq: number; type: string; data: Record<string, unknown>; turnId?: string }[],
     /** The thread id of every history read, so a test can see whose history was searched. */
     eventReads: [] as string[],
     /** queue: a queued row; inline: dispatched at once; throw: the send fails with `sendError`. */
@@ -132,6 +134,9 @@ export function createFakeThreads() {
           if (state.eventsGateOnce) { const gate = state.eventsGateOnce; state.eventsGateOnce = undefined; await gate; throw fault("history unavailable"); }
           if (state.eventsFail || state.eventsFailWhen?.({ types, beforeSeq })) throw fault("history unavailable");
           const requests = types.includes("client/turn/requested");
+          // The host's own bounds apply to every type: the page size and the sequence window, newest first when asked.
+          const other = state.hostEvents.filter((event) => event.threadId === threadId && types.includes(event.type) && (beforeSeq === undefined || event.seq < Number(beforeSeq)) && (afterSeq === undefined || event.seq > Number(afterSeq))).sort((a, b) => order === "asc" ? a.seq - b.seq : b.seq - a.seq);
+          if (!requests && !types.includes("turn/input/accepted")) return other.slice(0, Number(limit)).map((event) => ({ seq: event.seq, type: event.type, data: event.data, scope: event.turnId ? { kind: "turn", turnId: event.turnId } : { kind: "thread" } }));
           // Evidence belongs to the thread it was recorded in: another thread's history never shows it.
           const source = (requests ? state.requests : state.accepted).filter((event) => event.threadId === threadId);
           const wanted = Number(limit);
@@ -142,7 +147,7 @@ export function createFakeThreads() {
             if ((beforeSeq !== undefined && event.seq >= Number(beforeSeq)) || (afterSeq !== undefined && event.seq <= Number(afterSeq))) continue;
             out.push(requests
               ? { seq: event.seq, type: "client/turn/requested", createdAt: event.at, data: { requestId: (event as { requestId: string }).requestId, ...((event as { grouped?: boolean }).grouped ? { inputGroups: [[{ type: "text", text: (event as { text: string }).text }]] } : { input: [{ type: "text", text: (event as { text: string }).text }] }), ...((event as { extra?: Record<string, unknown> }).extra ?? {}) } }
-              : { seq: event.seq, type: "turn/input/accepted", createdAt: event.at, data: { clientRequestId: (event as { clientRequestId: string }).clientRequestId } });
+              : { seq: event.seq, type: "turn/input/accepted", createdAt: event.at, scope: { kind: "turn", turnId: (event as { turnId?: string }).turnId ?? `turn_${event.seq}` }, data: { clientRequestId: (event as { clientRequestId: string }).clientRequestId } });
             if (out.length >= wanted) break;
           }
           return out;

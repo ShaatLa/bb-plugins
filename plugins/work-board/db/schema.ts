@@ -2128,6 +2128,22 @@ export const MIGRATIONS = [
       if (row.position !== rank) set.run(rank, row.task_id);
     }
   },
+  // Automatic start of the first eligible card of the project queue: a separate per-project opt-in (absent row = off, local to this tracker and never exported). A send to a lead gets a
+  // durable delivery hold (`hold` open/closed, null on rows written before) with the host's own identity of the exact input once it is bound, so no card is started twice and a slot is not
+  // released before the exact turn is terminal; `origin` marks a send the dispatcher made.
+  `CREATE TABLE queue_auto_dispatch (
+     project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+     enabled INTEGER NOT NULL CHECK (enabled IN (0,1)),
+     changed_at TEXT NOT NULL
+   );
+   ALTER TABLE queue_starts ADD COLUMN origin TEXT;
+   ALTER TABLE queue_starts ADD COLUMN hold TEXT CHECK (hold IN ('open','closed'));
+   ALTER TABLE queue_starts ADD COLUMN queued_message_id TEXT;
+   ALTER TABLE queue_starts ADD COLUMN request_id TEXT;
+   ALTER TABLE queue_starts ADD COLUMN turn_id TEXT;
+   ALTER TABLE queue_starts ADD COLUMN acked_at TEXT;
+   ALTER TABLE queue_starts ADD COLUMN checked_at TEXT;
+   CREATE INDEX queue_starts_open_hold ON queue_starts(task_id) WHERE hold='open';`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

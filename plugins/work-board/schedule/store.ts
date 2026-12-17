@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { queueStartBlocksSchedule, inFlightQueueStart } from "../queue/queue-starts";
+import { queueStartBlocksSchedule, unsettledQueueDelivery, unsettledText } from "../queue/queue-starts";
 import { currentStay, leaveQueue, managerOf, notifyQueueChanged, rowOf, START_QUEUE, zoneOf } from "../queue/store";
 import type { StartAgent } from "../shared/contract";
 import { isDoneIn } from "../db/status-sql";
@@ -140,8 +140,8 @@ export function claimManualStart(db: Database, input: NewStart): ScheduledStart 
     if (card.archived || card.closed) throw new Error(`${card.key} is closed or archived; a closed card cannot be started`);
     const blockers = unfinishedPredecessors(db, input.taskId);
     if (blockers.length) throw new Error(`${card.key} is blocked by ${blockers.map((blocker) => `${blocker.key} (${blocker.status})`).join(", ")}; only Done predecessors let it start`);
-    const sending = inFlightQueueStart(db, input.taskId);
-    if (sending) throw new Error(`a start for ${card.key} to ${sending.thread_id} is ${sending.state === "sending" ? "in progress" : "unconfirmed"}; wait for it or resolve it first (bb work-board start ${card.key} --resolve sent|not-sent)`);
+    const sending = unsettledQueueDelivery(db, input.taskId);
+    if (sending) throw new Error(`${unsettledText(sending, card.key)}; wait for it or resolve it first (bb work-board start ${card.key} --resolve sent|not-sent)`);
     const at = new Date().toISOString(), id = randomUUID();
     try {
       db.prepare<(string | null)[]>("INSERT INTO scheduled_starts(id,task_id,project_id,start_at,mode,builder_args,preset_id,agent,extra_instructions,setter,state,launch_id,attempted_at,parent_thread_id,manual,queue_stay,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,'launching',?,?,?,1,?,?,?)")
@@ -205,7 +205,7 @@ export function cancelStart(db: Database, id: string, actor: string, reason?: st
  */
 export function claimDue(db: Database, now: string, skip: ReadonlySet<string> = new Set(), holds?: (start: ScheduledStart) => string | null): ScheduledStart | undefined {
   return db.transaction(() => {
-    const dueRows = db.prepare<string[], Row>(`SELECT * FROM scheduled_starts WHERE state='scheduled' AND start_at<=? AND NOT EXISTS (SELECT 1 FROM queue_starts q WHERE q.task_id=scheduled_starts.task_id AND q.state IN ('sending','unknown')) ${skip.size ? `AND id NOT IN (${[...skip].map(() => "?").join(",")})` : ""} ORDER BY start_at, created_at, rowid`).all(now, ...skip);
+    const dueRows = db.prepare<string[], Row>(`SELECT * FROM scheduled_starts WHERE state='scheduled' AND start_at<=? AND NOT EXISTS (SELECT 1 FROM queue_starts q WHERE q.task_id=scheduled_starts.task_id AND (q.state IN ('sending','unknown') OR (q.state='sent' AND q.hold='open'))) ${skip.size ? `AND id NOT IN (${[...skip].map(() => "?").join(",")})` : ""} ORDER BY start_at, created_at, rowid`).all(now, ...skip);
     let due: Row | undefined;
     for (const row of dueRows) {
       const hold = holds?.(toStart(row)) ?? null;

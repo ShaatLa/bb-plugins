@@ -14,6 +14,7 @@ import { computeOccupancy } from "./occupancy";
 import { getAttempt, getAttemptByLaunch, insertAttempt, isUnresolved, localLaunchBlocking, openGateAttemptOf, sameBinding, transition, type GateAttempt } from "./gate-store";
 import { getLimit, recordAudit } from "./store";
 import { approvedStop, closeReleaseOf } from "./resolution/approved-stop";
+import { unsettledQueueDelivery, unsettledText } from "../queue/queue-starts";
 import { closePairOfAttempt, grantRowExists, readGrantRecord } from "./resolution/grant";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
@@ -116,6 +117,9 @@ export function gateService(bb: BbPluginApi, store: TasksApiStore) {
       const host = await readFactsIfLimited(bb, store, projectId);
       const again = scopeOf(input.taskId, input.bbProjectId);
       if ("held" in again || again.task.projectId !== projectId) return held("scope_mismatch", "The card changed while it was read.", true);
+      // A start of this card to a session that is not settled blocks every new launch of the card, whatever the cap or the slot the card already holds says.
+      const delivery = unsettledQueueDelivery(db, input.taskId);
+      if (delivery) return held("project_active_card_launch_unresolved", `${unsettledText(delivery, again.task.key)}, so a new launch was not admitted.`, false);
       const admission = inspectAdmission(db, input.taskId, host.facts, host.verified);
       // The same typed retryable hold reserve would give: a count that leaves room only if sessions nobody could attribute are idle is not an available slot.
       if (admission.kind === "unproven") return held("scope_mismatch", OCCUPANCY_PROOF_HOLD_MESSAGE, true);

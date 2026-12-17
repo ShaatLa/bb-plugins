@@ -194,7 +194,7 @@ describe("start KEY to the executor", () => {
     expect(f.store.tasks.listTaskThreads(a.id)).toHaveLength(1);
     expect(status(f, b)).toBe("todo");
     // The card stays current in the queue and a second start is refused.
-    await expect(startThread(f, a)).rejects.toThrow(/already in in_progress|already in progress or was sent/);
+    await expect(startThread(f, a)).rejects.toThrow(/already in in_progress|already in progress or was sent|was sent/);
   });
 
   it("works through the CLI for a card in an executor queue and takes no arguments", async () => {
@@ -260,7 +260,7 @@ describe("start KEY to the executor", () => {
     await queue(f, a);
     expect((await startThread(f, a)).queueStart.state).toBe("sent");
     expect(status(f, a)).toBe("todo");
-    await expect(startThread(f, a)).rejects.toThrow(/already in progress or was sent/);
+    await expect(startThread(f, a)).rejects.toThrow(/was sent/);
     expect(toExecutor(f)).toHaveLength(1);
   });
 
@@ -324,7 +324,8 @@ describe("start KEY to the executor", () => {
     expect(status(f, a)).toBe("in_progress");
     expect((await f.call("resolveQueueStart", { taskId: b.id, outcome: "sent", actor: "owner" })).queueStart.state).toBe("sent");
     expect(status(f, b)).toBe("in_progress");
-    await expect(f.call("resolveQueueStart", { taskId: b.id, outcome: "sent", actor: "owner" })).rejects.toThrow(/no start to a session that is waiting/);
+    // The accepted send keeps its hold until the host shows the exact input finished: a recheck without that proof refuses and changes nothing.
+    await expect(f.call("resolveQueueStart", { taskId: b.id, outcome: "sent", actor: "owner" })).rejects.toThrow(/not confirmed finished/);
   });
 
   it("writes a card comment once when an unknown start cannot be confirmed in an hour", async () => {
@@ -356,7 +357,7 @@ describe("start KEY to the executor", () => {
     f.db.prepare("UPDATE queue_starts SET state='sending'").run();
     await f.call("queueRemove", { taskId: a.id, actor: "owner" });
     await queue(f, a);
-    await expect(startThread(f, a)).rejects.toThrow(/already in progress or was sent/);
+    await expect(startThread(f, a)).rejects.toThrow(/already in progress or was sent|was sent/);
     expect(f.threads.sends).toBe(1);
   });
 
@@ -371,7 +372,7 @@ describe("start KEY to the executor", () => {
     f.threads.sendLandsThenThrows = true;
     await expect(startThread(f, a)).rejects.toThrow();
     f.threads.sendLandsThenThrows = false;
-    await expect(f.schedule("+10m", f.gate, MANAGER, a.id)).rejects.toThrow(/has a start to thr_exec that is unconfirmed/);
+    await expect(f.schedule("+10m", f.gate, MANAGER, a.id)).rejects.toThrow(/to thr_exec has an unknown outcome.*a scheduled start cannot be set/);
     f.db.prepare("UPDATE queue_starts SET state='sending'").run();
     await expect(f.schedule("+10m", f.gate, MANAGER, a.id)).rejects.toThrow(/in progress/);
     f.db.prepare("UPDATE scheduled_starts SET state='canceled'").run();
@@ -380,7 +381,7 @@ describe("start KEY to the executor", () => {
     expect(getStart(f.db, "s_due")!.state).toBe("scheduled");
     f.db.prepare("UPDATE scheduled_starts SET state='canceled'").run();
     f.db.prepare("UPDATE queue_starts SET state='sent'").run();
-    await expect(f.schedule("+10m", f.gate, MANAGER, a.id)).rejects.toThrow(/was already started in thr_exec/);
+    await expect(f.schedule("+10m", f.gate, MANAGER, a.id)).rejects.toThrow(/was already started in thr_exec|was sent; its exact input is not yet confirmed finished/);
   });
 
   it("confirms late: moves nothing and comments when the card was closed, moved to another project or queued elsewhere", async () => {

@@ -1,6 +1,7 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
 import { publishTasksChanged } from "../api";
+import { sweepAutoDispatch } from "./auto-dispatch";
 import { sweepQueueStarts } from "./executor-start";
 import { drainQueueNotices, recoverQueueNotices, retireQueueNotices } from "./notices";
 import { sweepIdleReminders } from "./idle-reminder";
@@ -24,7 +25,7 @@ export function registerQueue(bb: BbPluginApi, store: TasksApiStore): () => void
     return drainQueueNotices(bb);
   });
   // The queues: each head is looked at again on every change and every minute (capacity has no events); a reminder is written at most once per stay.
-  const sweepStart = async () => { await sweepStartQueues(bb, (projectId, taskId) => publishTasksChanged(bb, taskId, projectId), Date.now, store); await sweepQueueStarts(bb, store); await sweepIdleReminders(bb, store); };
+  const sweepStart = async () => { await sweepStartQueues(bb, (projectId, taskId) => publishTasksChanged(bb, taskId, projectId), Date.now, store); await sweepQueueStarts(bb, store); await sweepAutoDispatch(bb, store); await sweepIdleReminders(bb, store); };
   const stopChanged = onQueueChanged(() => { void sweepStart(); });
   bb.onDispose(stopChanged);
   // A removal for any reason (closed, review, archived or deleted card or session, a launch) shifts the ranks of cards behind it, in every destination: they all refresh.

@@ -84,6 +84,25 @@ bb work-board start EXA-1 --agent codex/gpt-5 --reasoning high   # a project wit
   run `start` again when it is ready.
 - A card that enters work leaves the queue on its own.
 
+## Automatic start from the queue (opt-in, per project)
+
+`queueAutoDispatch` is a per-project boolean, off by default. Read it with
+`bb work-board config get queueAutoDispatch --project P` and switch it with
+`bb work-board config set queueAutoDispatch true|false --project P` (one field; `queueMode` still
+controls the manual queues, and both must be on for automatic start).
+
+- When a slot is free, Work Board sends the first card in project-wide rank order that can start to
+  the lead it is queued for (the same start as the manual one). Only a card queued for an existing
+  lead is sent. A card with no lead keeps its rank and is never launched, reserved or scheduled
+  automatically: start it by hand with `bb work-board start KEY`, as before.
+- A card whose lead already has an active card (or an earlier send to it still in flight or held)
+  keeps its place and the next eligible card starts. A card with a pause, an open owner question, a
+  Recap hold, a blocker, a scheduled start or an unresolved start is skipped.
+- A send to a lead keeps a delivery hold until the host shows the exact input finished. While it is
+  held, the slot counts and nothing else is started or scheduled for the card;
+  `bb work-board start KEY --resolve sent` rechecks it (it never resends and refuses while the input
+  is unfinished). Do not wait for a ready reminder for a lead's card the dispatcher sends.
+
 ## Cards queued for a lead: the manager starts the next card
 
 A card queued for a lead session (`queue add KEY --thread thr_…`) belongs to that lead's cards in the

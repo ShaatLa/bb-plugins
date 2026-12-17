@@ -13,7 +13,8 @@ import { createGitSyncStore } from "../git-sync/store";
 import { STALE_GIT_CONFIG, gitSyncConfigSchema, overlapEnabled } from "../shared/git-sync";
 import { ATTENTION_OWNER_ONLY } from "../shared/attention";
 import { pauseMode, setPauseMode } from "../pause/store";
-import { queueMode } from "../queue/store";
+import { notifyQueueChanged, queueMode } from "../queue/store";
+import { AUTO_DISPATCH_KEY, autoDispatchSetting, setAutoDispatch } from "../queue/auto-settings";
 import { REMINDER_INTERVAL_KEY, REMINDER_KEYS, REMINDER_REPEAT_KEY, reminderSettings, setReminderInterval, setReminderRepeat } from "../queue/reminder-settings";
 import { startArgsSetting, DEFAULT_START_ARGS } from "../schedule/service";
 import { splitArgs } from "../schedule/when";
@@ -62,7 +63,7 @@ const ATTENTION_KEYS = ["attentionMode", "manager", "autoPause", "queueMode"];
 const START_ARGS_KEY = "scheduledStartArgs";
 // The project's limit on active cards (null is Off) and the revision the owner's write is checked against; the owner changes it in the settings or the top bar.
 const ACTIVE_LIMIT_KEY = "activeCardLimit";
-export const PROJECT_CONFIG_KEYS = [...Object.keys(PROJECT_KEYS), ...Object.keys(REPORT_KEYS), "dodEnabled", ...ATTENTION_KEYS, "sessionRoleInstructions", START_ARGS_KEY, ...REMINDER_KEYS, WNS_MODE_KEY, EXECUTOR_HOLDER_ROLES, ...Object.keys(PR_EVENT_KEYS), SESSION_ROLES_KEY, `${SESSION_ROLES_KEY}Revision`, ACTIVE_LIMIT_KEY, `${ACTIVE_LIMIT_KEY}Revision`, ...GIT_KEYS.map((key) => `git.${key}`), ...CHECKS_CONFIG_KEYS];
+export const PROJECT_CONFIG_KEYS = [...Object.keys(PROJECT_KEYS), ...Object.keys(REPORT_KEYS), "dodEnabled", ...ATTENTION_KEYS, AUTO_DISPATCH_KEY, "sessionRoleInstructions", START_ARGS_KEY, ...REMINDER_KEYS, WNS_MODE_KEY, EXECUTOR_HOLDER_ROLES, ...Object.keys(PR_EVENT_KEYS), SESSION_ROLES_KEY, `${SESSION_ROLES_KEY}Revision`, ACTIVE_LIMIT_KEY, `${ACTIVE_LIMIT_KEY}Revision`, ...GIT_KEYS.map((key) => `git.${key}`), ...CHECKS_CONFIG_KEYS];
 
 /** JSON with object keys sorted, so two values compare equal regardless of key order; array order is kept. */
 const structural = (value: unknown) => JSON.stringify(value, (_key, entry: unknown) =>
@@ -92,6 +93,7 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       attentionMode: kindState(bb.storage.database(), projectId).effective.mode,
       autoPause: pauseMode(bb.storage.database(), projectId),
       queueMode: queueMode(bb.storage.database(), projectId),
+      [AUTO_DISPATCH_KEY]: autoDispatchSetting(bb.storage.database(), projectId),
       [START_ARGS_KEY]: startArgsSetting(bb.storage.database(), projectId),
       [REMINDER_REPEAT_KEY]: reminderSettings(bb.storage.database(), projectId).repeat,
       [REMINDER_INTERVAL_KEY]: reminderSettings(bb.storage.database(), projectId).intervalMinutes,
@@ -144,6 +146,16 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       if (authorization !== undefined) throw new Error(`authorization applies to ${SESSION_ROLES_KEY} or dodEnabled only, not ${key}`);
       if (key === "prEventsManager") throw new Error("PR copies to the manager were removed");
       requireKey(key);
+      if (key === AUTO_DISPATCH_KEY) {
+        // One boolean in its own table, written alone: no confirmation, no owner-only claim (the SDK names no owner), and `updateProject` has no path to it.
+        if (expected !== undefined) throw new Error(`${key} does not accept expected`);
+        requireProject(projectId);
+        const stored = setAutoDispatch(bb.storage.database(), projectId, value);
+        publishProjectsChanged(bb, projectId);
+        // Turning it on looks at the queue at once, so a slot that is already free is not left waiting for the next minute.
+        notifyQueueChanged(projectId);
+        return { projectId, key, value: stored };
+      }
       if (expected !== undefined && !key.startsWith("git.") && key !== SESSION_ROLES_KEY) throw new Error(`expected applies to git.* keys only, not ${key}`);
       if (key === "checkReceipt") {
         const next = checkReceiptSchema.parse(value);

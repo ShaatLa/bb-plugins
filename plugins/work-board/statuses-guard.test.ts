@@ -30,6 +30,7 @@ const ALLOWED: Record<string, Array<[RegExp, string]>> = {
   "schedule/service.ts": [[/state !== "canceled"|state: "canceled"/, "scheduled-start state, not a task status"]],
   "schedule/cli.ts": [[/case "canceled"/, "scheduled-start state, not a task status"]],
   "schedule/fixture.ts": [[/./, "fixture"]],
+  "queue/auto-fixture.ts": [[/./, "fixture"]],
   "notices/once.ts": [[/canceled/, "notice-row states, not task statuses"]],
   "queue/start-queue.ts": [[/state<>'canceled'/, "reminder-row state, not a task status"]],
   "queue/idle-reminder.ts": [[/canceled/, "digest-row states and log words, not task statuses"]],

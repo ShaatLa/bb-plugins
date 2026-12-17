@@ -314,7 +314,7 @@ describe("the manual start of a queued card", () => {
     // The same card, removed and queued with no lead, cannot be started by the builder while the first start is unresolved.
     await f.call("queueRemove", { taskId: a.id, actor: MANAGER });
     await addLeadless(f, a);
-    await expect(f.call("startNow", { taskId: a.id, launch: f.gate, actor: "thr_setter" })).rejects.toThrow(/to thr_lead_a is unconfirmed/);
+    await expect(f.call("startNow", { taskId: a.id, launch: f.gate, actor: "thr_setter" })).rejects.toThrow(/to thr_lead_a has an unknown outcome/);
     expect(launches(f)).toHaveLength(0);
     // And a new queue stay for a lead refuses a second send until the old attempt is resolved; the old receipt keeps its old stay.
     await f.call("queueRemove", { taskId: a.id, actor: MANAGER });
@@ -367,10 +367,13 @@ describe("upgrading a queue of leads and a start queue", () => {
     });
     const before = snapshot();
     // Back to the previous schema: the version row, the index and the column of this change are gone.
-    f.db.prepare("DELETE FROM schema_version WHERE version=?").run(MIGRATIONS.length);
+    // The dispatcher's migration came after it and is undone first: its table, its columns and its index.
+    f.db.prepare("DELETE FROM schema_version WHERE version>=?").run(MIGRATIONS.length - 1);
+    f.db.exec("DROP INDEX queue_starts_open_hold; DROP TABLE queue_auto_dispatch; ALTER TABLE queue_starts DROP COLUMN origin; ALTER TABLE queue_starts DROP COLUMN hold; ALTER TABLE queue_starts DROP COLUMN queued_message_id; ALTER TABLE queue_starts DROP COLUMN request_id; ALTER TABLE queue_starts DROP COLUMN turn_id; ALTER TABLE queue_starts DROP COLUMN acked_at; ALTER TABLE queue_starts DROP COLUMN checked_at");
     f.db.exec("DROP INDEX idx_task_queue_project_order; ALTER TABLE task_queue_log DROP COLUMN lane_head_departure; ALTER TABLE scheduled_starts DROP COLUMN queue_stay");
     initializeTasksSchema(f.db);
     initializeTasksSchema(f.db);
+    expect(f.db.prepare<[number], { n: number }>("SELECT COUNT(*) AS n FROM schema_version WHERE version=?").get(MIGRATIONS.length - 1)!.n).toBe(1);
     expect(f.db.prepare<[number], { n: number }>("SELECT COUNT(*) AS n FROM schema_version WHERE version=?").get(MIGRATIONS.length)!.n).toBe(1);
     expect(f.db.prepare<[], { name: string }>("PRAGMA index_info(idx_task_queue_project_order)").all().map((column) => column.name)).toEqual(["project_id", "position"]);
     const after = snapshot();

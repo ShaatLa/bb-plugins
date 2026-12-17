@@ -17,7 +17,8 @@ import { recapGateHoldFor } from "../plans/recap-gate";
 import { hostCapacity, room, type Capacity } from "./capacity";
 import { inspectStartEligibility, removeStartedStartQueueCard } from "./start-eligibility";
 import { currentStay, managerOf, queuePhase, START_QUEUE, zoneOf } from "./store";
-import { inFlightQueueStart } from "./queue-starts";
+import { inFlightQueueStart, unsettledQueueDelivery, unsettledText } from "./queue-starts";
+import { autoDispatchEnabled } from "./auto-settings";
 import { repeatOn } from "./reminder-settings";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
@@ -57,7 +58,7 @@ export function queueCards(db: Database, projectId: string, owner: string): Star
 /** The first card with every predecessor Done, no active scheduled start and no hold of the owner's Recap approval; the others keep their place and show why they wait. */
 export const startQueueHead = (cards: readonly StartQueueCard[]) => cards.find((card) => !card.blockedBy.length && !card.scheduledAt && !card.recapHold);
 
-export type WaitingReason = "blocked" | "recap_approval" | "scheduled" | "behind_head" | "project_limit" | "capacity_full" | "capacity_unknown" | "no_manager" | "no_live_manager" | "ready" | "reminding" | "reminder_failed" | "reminded" | "reminder_unconfirmed" | "reminder_on_card";
+export type WaitingReason = "blocked" | "recap_approval" | "scheduled" | "behind_head" | "project_limit" | "capacity_full" | "capacity_unknown" | "no_manager" | "no_live_manager" | "ready" | "reminding" | "reminder_failed" | "reminded" | "reminder_unconfirmed" | "reminder_on_card" | "auto_start" | "delivery_held";
 export interface Waiting { reason: WaitingReason; detail: string; readAt?: string; blockers?: StartQueueCard["blockedBy"] }
 
 function blockedWaiting(blockers: StartQueueCard["blockedBy"]): Waiting {
@@ -178,10 +179,13 @@ export async function executorQueueWaiting(bb: BbPluginApi, projectId: string, s
       else if (card.scheduledAt) result.set(card.taskId, { reason: "scheduled", detail: `scheduled for ${formatStartTime(card.scheduledAt)}: it starts in a new session then` });
       else if (index > 0) result.set(card.taskId, { reason: "behind_head", detail: `waiting behind ${first.key}` });
     }
+    const held = cards.map((card) => unsettledQueueDelivery(db, card.taskId)).find((delivery) => delivery?.state === "sent" && delivery.hold === "open");
+    if (held) { const card = cards.find((entry) => entry.taskId === held.task_id); if (card) result.set(card.taskId, { reason: "delivery_held", detail: unsettledText(held, card.key) }); }
     const head = executorHead(db, projectId, threadId);
     if (!head) continue;
     const row = reminderOf(db, head.taskId, head.stayId);
     if (row) { result.set(head.taskId, reminderLine(row)); continue; }
+    if (autoDispatchEnabled(db, projectId)) { result.set(head.taskId, { reason: "auto_start", detail: "starts automatically when a slot is free and the lead has no other active card" }); continue; }
     const projectLimit = projectHold(db, head.taskId, host.facts, host.verified);
     if (projectLimit) { result.set(head.taskId, { reason: "project_limit", detail: holdText(projectLimit.occupied, projectLimit.limit, projectLimit.unproven) }); continue; }
     const manager = await liveManager(bb, db, projectId).catch(() => ({ state: "live" as const }));
@@ -234,6 +238,8 @@ function reminderIsStale(db: Database, row: ReminderRow): boolean {
   // A project that repeats its reminders is told by one digest: a per-stay reminder not yet read by the manager is withdrawn.
   if (repeatOn(db, row.project_id)) return true;
   const card = row.task_id, executor = detailOf(row).executor;
+  // A lead's reminder that was not read yet is obsolete once automatic start is on: the dispatcher sends the card itself.
+  if (executor && autoDispatchEnabled(db, row.project_id)) return true;
   if (executor) {
     // A lead's reminder is true while the card is still that lead's first card, in the same stay, and still can start.
     const place = db.prepare<[string, string], { project_id: string }>("SELECT project_id FROM task_queue WHERE task_id=? AND thread_id=?").get(card, executor);
@@ -353,7 +359,7 @@ export function sweepStartQueues(bb: BbPluginApi, onChanged: (projectId: string,
     // Each lead's current card: no capacity condition (the session exists and bb holds its turn), so one that can start reminds the manager at once.
     for (const { project_id: projectId, thread_id: threadId } of db.prepare<[string], { project_id: string; thread_id: string }>("SELECT DISTINCT project_id, thread_id FROM task_queue WHERE thread_id<>?").all(START_QUEUE)) {
       try {
-        if (!managerOf(db, projectId) || repeatOn(db, projectId)) continue;
+        if (!managerOf(db, projectId) || repeatOn(db, projectId) || autoDispatchEnabled(db, projectId)) continue;
         const taskId = await claimExecutorReminder(bb, projectId, threadId, await hostOf(bb, store, projectId));
         if (taskId) onChanged(projectId, taskId);
       } catch (error) { bb.log.warn(`Queue of ${threadId} could not be checked: ${errorMessage(error)}`); }
