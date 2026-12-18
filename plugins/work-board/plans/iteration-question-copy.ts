@@ -2,6 +2,7 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { questionSchema } from "../shared/contract";
 import { assertNotPlanApproval, isQuestionOpen } from "../shared/questions";
 import type { OwnerLanguage } from "../shared/project-settings";
+import { captureOracle, type OracleSnapshot } from "../structured/oracle";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 const russianCount = new Intl.PluralRules("ru");
@@ -35,7 +36,7 @@ export function iterationQuestionCopy(input: {
 }
 
 /** Refresh only pending system questions still linked to their original tracker and plan lineage. */
-export function refreshIterationQuestionCopy(db: Database, scope?: { projectId: string } | { taskId: string }): string[] {
+export function refreshIterationQuestionCopy(db: Database, scope?: { projectId: string } | { taskId: string }, snapshots?: OracleSnapshot[]): string[] {
   if (!db.prepare<[], {name: string}>("PRAGMA table_info(plan_iteration_holds)").all().some(column => column.name === "origin_version")) return [];
   const hasRetired = db.prepare<[], {name: string}>("PRAGMA table_info(plan_iteration_holds)").all().some(column => column.name === "retired");
   const rows = db.prepare<unknown[], {
@@ -63,6 +64,7 @@ export function refreshIterationQuestionCopy(db: Database, scope?: { projectId: 
     if (question.prompt === copy.prompt && JSON.stringify(question.options) === JSON.stringify(copy.options)) continue;
     const next = questionSchema.parse({ ...question, ...copy, revision: question.revision + 1, updatedAt: new Date().toISOString() });
     save.run(JSON.stringify(next), row.id);
+    if (snapshots) { const snapshot = captureOracle(db, next); if (snapshot) snapshots.push(snapshot); }
     changed.push(row.taskId);
   }
   return changed;

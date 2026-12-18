@@ -11,6 +11,7 @@ import { statusLabel } from "../shared/statuses.js";
 import { planningOffMessage, planningOn, planningRequired } from "../shared/project-settings";
 import { isPaused, submitRefusal } from "./pause";
 import { refreshIterationQuestionCopy } from "./iteration-question-copy";
+import type { OracleSnapshot } from "../structured/oracle";
 import { PLAN_MECHANICAL_HINT, refusePlanIteration, ensurePlanIterationHold } from "./iteration-limit";
 import { syncPlanDebt } from "../plan-debt/store";
 import { supersedeForScope } from "../staffing/store";
@@ -326,7 +327,7 @@ export function createPlanStore(db: Database, tasks: TasksStore, recapNotes?: Re
     return { plan: head(taskId), versions: rows.map(versionOf) };
   }
 
-  const saveAttempt = db.transaction((input: SaveTaskPlanInput) => {
+  const saveAttempt = db.transaction((input: SaveTaskPlanInput, snapshots?: OracleSnapshot[]) => {
     const task = requireEditable(input.taskId);
     const current = planRow(input.taskId);
     const by = input.author;
@@ -386,7 +387,7 @@ export function createPlanStore(db: Database, tasks: TasksStore, recapNotes?: Re
     if (current && body === current.body) throw new PlanError("plan_no_change", "No change: the plan already has exactly this content");
 
     if (by.kind === "agent" && current) {
-      const iterationError = refusePlanIteration(db, tasks, task, current, by.threadId);
+      const iterationError = refusePlanIteration(db, tasks, task, current, by.threadId, snapshots);
       if (iterationError) return { iterationError, taskId: task.id };
     }
     const summary = input.summary.trim();
@@ -420,7 +421,7 @@ export function createPlanStore(db: Database, tasks: TasksStore, recapNotes?: Re
       db.prepare("UPDATE task_plans SET recap_refresh_required = 1 WHERE task_id = ?").run(input.taskId);
     }
     syncPlanDebt(db, input.taskId);
-    if (current) refreshIterationQuestionCopy(db, { taskId: input.taskId });
+    if (current) refreshIterationQuestionCopy(db, { taskId: input.taskId }, snapshots);
 
     closePendingReview(db, input.taskId, "superseded", by.name);
     const kind = {
@@ -557,7 +558,7 @@ export function createPlanStore(db: Database, tasks: TasksStore, recapNotes?: Re
   const setStatePreflight = (taskId: string, state: "in_review" | "approved" | "changes_requested") => ({ noop: checkSetState(taskId, state).noop });
 
   /** Owner decisions on the plan; a repeated state is a no-op. `guard` runs for the entry into review, before any write. */
-  const setState = db.transaction((taskId: string, state: "in_review" | "approved" | "changes_requested", by: PlanAuthor, guard?: ReviewGuard) => {
+  const setState = db.transaction((taskId: string, state: "in_review" | "approved" | "changes_requested", by: PlanAuthor, guard?: ReviewGuard, snapshots?: OracleSnapshot[]) => {
     const { task, row, noop } = checkSetState(taskId, state);
     if (state === "in_review") guard?.(row, task);
     if (noop) return { plan: headOf(row), version: null, changed: false, scopeChanged: false };
@@ -566,7 +567,7 @@ export function createPlanStore(db: Database, tasks: TasksStore, recapNotes?: Re
     else closePendingReview(db, taskId, state, by.name);
     if (state === "approved") db.prepare("UPDATE task_dod SET frozen=1 WHERE task_id=?").run(taskId);
     if (state === "approved") db.prepare("UPDATE task_plans SET approved_version = ?, approved_at = ?, scope_changed_at = NULL, first_approved_version = COALESCE(first_approved_version, ?) WHERE task_id = ?").run(row.version, new Date().toISOString(), row.version, taskId);
-    if (state === "changes_requested") ensurePlanIterationHold(db, tasks, taskId);
+    if (state === "changes_requested") ensurePlanIterationHold(db, tasks, taskId, snapshots);
     // `scopeChanged`: this approval closes a scope change, so its message also asks the lead to update the Recap.
     return { ...changeState(taskId, state, by, text), changed: true, scopeChanged: state === "approved" && row.scope_changed_at !== null };
   });

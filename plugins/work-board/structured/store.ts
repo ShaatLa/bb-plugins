@@ -17,6 +17,7 @@ import { touchAttention } from "../attention/ledger";
 import { endPauses } from "../pause/store";
 import { planningOn, READINESS_HINT } from "../shared/project-settings";
 import { defaultTaskThreadId, deliverCommentToLatestAgent, notifyThread } from "../steer";
+import { captureOracle, dispatchOracle } from "./oracle";
 import { checkOutbox } from "./check-outbox";
 import { errorMessage } from "../shared/errors";
 import { planReviewThread, wakeReviewer } from "../plans/delivery";
@@ -668,6 +669,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
         return decisionTransition(question.taskId, before);
       });
       if ((input.smoke || receipt.record) && question.kind === "check") bb.realtime.publish("comments:changed", { taskId: question.taskId });
+      dispatchOracle(bb, captureOracle(db, question));
       changed(question.taskId);
       if (sourceTaskId) changed(sourceTaskId);
       outbox.kick();
@@ -756,6 +758,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
         });
         return next;
       });
+      if (question.revision !== previous.revision) dispatchOracle(bb, captureOracle(db, question));
       changed(question.taskId);
       bb.realtime.publish("comments:changed", { taskId: question.taskId });
       outbox.kick();

@@ -7,6 +7,7 @@ import { logReceiptChange } from "../checks/receipt-log";
 import { activeLeadOf, sessionAvailable, setPlanExemption } from "../plan-exemption/service";
 import { evaluateRecapGate } from "../plans/recap-gate";
 import { refreshIterationQuestionCopy } from "../plans/iteration-question-copy";
+import { dispatchOracle, type OracleSnapshot } from "../structured/oracle";
 import { planIterationDecision, projectIterationHolds } from "../plans/iteration-limit";
 import { noticeRecapDecision } from "../plans/recap-notice";
 import { endPauses, pauseMode, setPauseMode, startManualPause, type PauseRow } from "../pause/store";
@@ -1033,8 +1034,10 @@ export function createPlanReviewFlow(bb: BbPluginApi, store: TasksApiStore) {
   return {
     sendFeedback: async (taskId: string, by: PlanAuthor, reviewerVersion?: number) => {
       const before = plans.head(taskId)?.state;
-      const outcome = runNoteWrite(bb, store, () => ({ taskId, ...notes.sendFeedback(taskId, by, reviewerVersion) }), { comments: true });
+      const snapshots: OracleSnapshot[] = [];
+      const outcome = runNoteWrite(bb, store, () => ({ taskId, ...notes.sendFeedback(taskId, by, reviewerVersion, snapshots) }), { comments: true });
       if (!outcome.ok) return outcome;
+      snapshots.forEach(snapshot => dispatchOracle(bb, snapshot));
       const { plan, version, body, taskKey, notes: sent, reviewer } = outcome.result;
       // Eligibility for the executor notice is read at the commit, before the delivery below can take any time.
       const inWork = before === "approved" && cardInWork(store.tasks, taskId);
@@ -1259,8 +1262,10 @@ export function registerHandlers(
     getPlanIterationDecision: ({ taskId }) => planIterationDecision(bb.storage.database(), store.tasks, taskId),
     saveTaskPlan: async (input) => {
       const before = plans.head(input.taskId)?.state;
+      const snapshots: OracleSnapshot[] = [];
       const result = planWrite(() => {
-        const saved = store.transaction(() => plans.saveAttempt(input));
+        const saved = store.transaction(() => plans.saveAttempt(input, snapshots));
+        snapshots.forEach(snapshot => dispatchOracle(bb, snapshot));
         if (saved.iterationError !== undefined) {
           const task = store.tasks.getTask(saved.taskId)!;
           publishTasksChanged(bb, task.id, task.projectId);
@@ -1370,7 +1375,8 @@ export function registerHandlers(
     },
     setTaskPlanState: async ({ taskId, state, author }) => {
       const before = plans.head(taskId)?.state;
-      const write = () => planWrite(() => plans.setState(taskId, state, author));
+      const snapshots: OracleSnapshot[] = [];
+      const write = () => planWrite(() => plans.setState(taskId, state, author, undefined, snapshots));
       // The entry into review is validated like a submit, one step per card; a repeat of the state only snapshots the plan.
       const result = !plans.entersReview(state) ? write() : await validation.serialized(taskId, async () => {
         let guard;
@@ -1381,9 +1387,10 @@ export function registerHandlers(
           if (refused) return refused;
           throw error;
         }
-        return planWrite(() => plans.setState(taskId, state, author, guard));
+        return planWrite(() => plans.setState(taskId, state, author, guard, snapshots));
       });
       if (!result.ok) return result;
+      snapshots.forEach(snapshot => dispatchOracle(bb, snapshot));
       // A repeated state changed nothing and sends nothing. An approval or a request for changes reaches the waiting
       // author like the dedicated owner commands do, and the outcome is returned.
       const inWork = before === "approved" && cardInWork(store.tasks, taskId);
@@ -1488,15 +1495,17 @@ export function registerHandlers(
       const { projectId, baseStatuses, ...changes } = input;
       const canonical = (statuses: unknown) => JSON.stringify(taskStatusesSchema.parse(statuses));
       const moving = cardsInStatuses(bb, projectId, Object.keys(changes.statusMoves ?? {}));
+      const oracleSnapshots: OracleSnapshot[] = [];
       const { before, project, registration, questions } = store.transaction(() => {
         const before = store.tasks.getProject(projectId);
         if (baseStatuses && canonical(before?.statuses ?? DEFAULT_TASK_STATUSES) !== canonical(baseStatuses)) throw new Error(STALE_STATUSES);
         const registration = changes.checkReceipt && registeredValidator(changes.checkReceipt.validatorId);
         const project = store.tasks.updateProject(projectId, changes);
         const questions = project.ownerLanguage !== before?.ownerLanguage || project.maxPlanIterations !== before?.maxPlanIterations
-          ? refreshIterationQuestionCopy(bb.storage.database(), { projectId }) : [];
+          ? refreshIterationQuestionCopy(bb.storage.database(), { projectId }, oracleSnapshots) : [];
         return { before, project, registration, questions };
       });
+      oracleSnapshots.forEach(snapshot => dispatchOracle(bb, snapshot));
       // shortcut: raw RPC can change readiness or withdraw an answer, enforce owner identity when the platform authenticates app calls.
       // shortcut: raw clients can change the selection, omit caller identity or import open checks, and local agents
       // running as the server user can edit its registry, upgrade when owner calls and host files can be isolated.

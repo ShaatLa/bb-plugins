@@ -1250,3 +1250,20 @@ The owner app can edit without a grant using the existing convention of a client
 ### Session chat notifications
 
 Project Settings → Notifications controls READY, QUESTION and BLOCKER reports individually; all default on. Disabling a report sends it nowhere. These settings are local and excluded from project archives; disabled helper reports do not become card comments. See the [complete session chat inventory](skills/work-board/references/thread-message-inventory.md) for recipients, existing controls, consequences and planned switches.
+
+### Oracle test copies
+
+The owner can bind one Oracle session in tracker settings by BB project and exact thread ID. The binding is local to this installation and excluded from archives. The only mode in this release is test, the default: the owner still receives each decision, and Oracle receives a separate best-effort copy of each committed unanswered revision. Oracle should reply in its own chat without waiting for the owner. Work Board does not read that reply. Clearing the binding does not replay old questions.
+
+Settings writes follow the manager setting convention: identified peer plugins are refused, but the host classifies desktop and raw RPC calls alike as clients and cannot prove that a client is the owner. There is no agent-facing CLI or native write tool.
+
+Oracle copy v1 is UTF-8, exactly the following text with LF line endings and no newline after the closing brace:
+
+```text
+[bb message from plugin:work-board]
+
+[work-board:oracle-question:v1]
+{"cardId":"example-card-id","cardKey":"EXA-1","cardTitle":"Choose a layout","questionId":"example-question-id","revision":2,"askedByThread":"thr_example","mode":"test","prompt":"Which layout should we use?","steps":["Open the preview."],"selectionMode":"single","allowOther":true,"options":[{"id":"option-a","label":"Compact","recommended":true},{"id":"option-b","label":"Spacious","recommended":false}],"answerInstructions":null}
+```
+
+IDs are the saved card, question and option IDs; the question ID stays stable across revisions. Missing asker is null, steps and options preserve saved order, and absent recommendations are false. The final field has type string or null. A future autonomous mode may use the same marker and field order with `mode` set to `autonomous` and answer instructions populated.

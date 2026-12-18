@@ -1,5 +1,5 @@
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createPlanReviewFlow, createStore, registerTasksApi } from "../api";
 import type { PlanAuthor, PlanNote } from "../shared/contract";
 import { buildAnchor, markdownPlainText } from "../shared/plan-anchor";
@@ -58,6 +58,17 @@ function setup(threads: Record<string, Partial<Thread>> = {}) {
 }
 
 describe("submit", () => {
+  it("sends the committed iteration-limit decision created by reviewer feedback to Oracle", async () => {
+    const f = setup({ thr_oracle: { projectId: "proj_example" } });
+    f.store.tasks.updateProject(f.project.id, { planning: "optional", planFreeze: "on", maxPlanIterations: 1 });
+    f.db.prepare("INSERT INTO oracle_settings(tracker_id, bb_project_id, thread_id) VALUES (?, ?, ?)").run(f.project.id, "proj_example", "thr_oracle");
+    await f.save(BODY, 0);
+    await f.submit("thr_reviewer_a");
+    await f.note(reviewerA, 1);
+    expect(await f.flow.sendFeedback(f.task.id, reviewerA, 1)).toMatchObject({ ok: true });
+    await vi.waitFor(() => expect(f.sentTo("thr_oracle")).toHaveLength(1));
+    expect(JSON.parse(f.sentTo("thr_oracle")[0]!.split("\n").at(-1)!)).toMatchObject({ cardId: f.task.id, revision: 1, mode: "test" });
+  });
   it("needs a reviewer on the first submit and refuses self-review, unknown, archived and deleted threads", async () => {
     const { save, submit, task, systemComments, plans } = setup({ thr_archived: { archivedAt: 1 }, thr_deleted: { deletedAt: 1 } });
     await save(BODY, 0);

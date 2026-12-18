@@ -2144,6 +2144,13 @@ export const MIGRATIONS = [
    ALTER TABLE queue_starts ADD COLUMN acked_at TEXT;
    ALTER TABLE queue_starts ADD COLUMN checked_at TEXT;
    CREATE INDEX queue_starts_open_hold ON queue_starts(task_id) WHERE hold='open';`,
+  `CREATE TABLE oracle_settings (
+     tracker_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+     bb_project_id TEXT,
+     thread_id TEXT,
+     mode TEXT NOT NULL DEFAULT 'test' CHECK (mode = 'test'),
+     CHECK ((bb_project_id IS NULL) = (thread_id IS NULL))
+   );`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

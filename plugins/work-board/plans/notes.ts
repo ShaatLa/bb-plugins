@@ -11,6 +11,7 @@ import { reviewerRefusal } from "./pause";
 import { syncPlanDebt } from "../plan-debt/store";
 import { assertPlanning, closePendingReview, PlanError } from "./store";
 import { ensurePlanIterationHold } from "./iteration-limit";
+import type { OracleSnapshot } from "../structured/oracle";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
@@ -253,7 +254,7 @@ export function createPlanNoteStore(db: Database, tasks: TasksStore, head: (task
    * transaction. The owner's call (no `reviewerVersion`) sends the owner's drafts; a reviewer's call sends the drafts of
    * every reviewer thread, each keeping its author.
    */
-  const sendFeedback = db.transaction((taskId: string, by: PlanAuthor, reviewerVersion?: number) => {
+  const sendFeedback = db.transaction((taskId: string, by: PlanAuthor, reviewerVersion?: number, snapshots?: OracleSnapshot[]) => {
     const { task, plan } = reviewerVersion === undefined ? requirePlan(taskId) : requireReviewer(taskId, by.threadId, reviewerVersion);
     if (reviewerVersion !== undefined) pausedGuard(task.key, plan.version, taskId);
     const drafts = draftRows(taskId, reviewerVersion === undefined ? "person" : "thread");
@@ -262,7 +263,7 @@ export function createPlanNoteStore(db: Database, tasks: TasksStore, head: (task
     const ids = drafts.map((row) => row.id);
     db.prepare(`UPDATE task_plan_notes SET state = 'sent', sent_in_version = ?, sent_at = ?, updated_at = ? WHERE id IN (${ids.map(() => "?").join(", ")})`).run(plan.version, now, now, ...ids);
     db.prepare("UPDATE task_plans SET state = 'changes_requested', updated_at = ? WHERE task_id = ?").run(now, taskId);
-    ensurePlanIterationHold(db, tasks, taskId);
+    ensurePlanIterationHold(db, tasks, taskId, snapshots);
     syncPlanDebt(db, taskId);
     closePendingReview(db, taskId, "changes_requested", reviewerVersion === undefined ? by.name : by.threadId!);
     tasks.createComment({ taskId, kind: "system", authorName: by.name, body: `Plan v${plan.version}: changes requested by ${by.name} · ${plural(drafts.length, "note")}` });

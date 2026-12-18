@@ -1,5 +1,5 @@
 import { registerAttachments } from "../attachments";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createFakePluginHost,
   makeQueueEntry,
@@ -63,6 +63,55 @@ function setup() {
 }
 
 describe("task questions", () => {
+  it("delivers committed decisions to a cross-project Oracle without waiting for transport", async () => {
+    const { bb, harness, project, task, structured } = setup();
+    bb.storage.database().prepare("INSERT INTO oracle_settings(tracker_id, bb_project_id, thread_id, mode) VALUES (?, ?, ?, ?)").run(project.id, "proj_example", "thr_oracle", "test");
+    harness.sdk.stub("threads.get", async ({ threadId }) => makeThreadResponse({ id: threadId, projectId: "proj_example", status: "idle" }));
+    let release!: () => void;
+    const stalled = new Promise<void>(resolve => { release = resolve; });
+    harness.sdk.stub("threads.send", async () => stalled);
+    try {
+      const { question } = await structured.handlers.createQuestion({ taskId: task.id, kind: "decision", askedByThread: "thr_asker", prompt: "Choose?", mode: "single", options: ["Yes", "No"] });
+      expect(structured.listQuestions(task.id).some(item => item.id === question.id)).toBe(true);
+      await vi.waitFor(() => expect(harness.sdk.callsTo("threads.send")).toHaveLength(1));
+      expect(harness.sdk.callsTo("threads.send")[0]?.[0]).toMatchObject({ threadId: "thr_oracle", mode: "queue-if-active" });
+    } finally { release(); }
+  });
+
+  it("does not redirect a captured copy if the binding is cleared during lookup", async () => {
+    const { bb, harness, project, task, structured } = setup();
+    const db = bb.storage.database();
+    db.prepare("INSERT INTO oracle_settings(tracker_id, bb_project_id, thread_id) VALUES (?, ?, ?)").run(project.id, "proj_example", "thr_oracle");
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    harness.sdk.stub("threads.get", async ({ threadId }) => { await gate; return makeThreadResponse({ id: threadId, projectId: "proj_example", status: "error" }); });
+    harness.sdk.stub("threads.send", async () => {});
+    try {
+      await structured.handlers.createQuestion({ taskId: task.id, kind: "decision", askedByThread: null, prompt: "Choose?", mode: "single", options: ["Yes"] });
+      await vi.waitFor(() => expect(harness.sdk.callsTo("threads.get")).toHaveLength(1));
+      db.prepare("UPDATE oracle_settings SET bb_project_id=NULL, thread_id=NULL WHERE tracker_id=?").run(project.id);
+      release();
+      await new Promise(resolve => setTimeout(resolve, 10));
+      expect(harness.sdk.callsTo("threads.send")).toHaveLength(0);
+    } finally { release(); }
+  });
+
+  it("sends each real Oracle revision in order, never a no-op, check or answer", async () => {
+    const { bb, harness, project, task, structured } = setup();
+    bb.storage.database().prepare("INSERT INTO oracle_settings(tracker_id, bb_project_id, thread_id) VALUES (?, ?, ?)").run(project.id, "proj_example", "thr_oracle_order");
+    harness.sdk.stub("threads.get", async ({ threadId }) => makeThreadResponse({ id: threadId, projectId: "proj_example", status: "working" as never }));
+    harness.sdk.stub("threads.send", async () => {});
+    const { question } = await structured.handlers.createQuestion({ taskId: task.id, kind: "decision", askedByThread: null, prompt: "Choose?", mode: "single", options: ["Yes"] });
+    const args = { questionId: question.id, revision: 1, prompt: question.prompt, steps: question.steps, mode: question.mode, options: question.options, authorName: "Owner" };
+    await structured.handlers.updateQuestion(args);
+    const revised = await structured.handlers.updateQuestion({ ...args, prompt: "Choose now?" });
+    await structured.handlers.createQuestion({ taskId: task.id, kind: "check", askedByThread: null, prompt: "Does it work?", mode: "single", options: [] });
+    await structured.handlers.answerQuestion({ questionId: question.id, revision: revised.question.revision, selectedOptionIds: [question.options[0]!.id], authorName: "Owner" });
+    await vi.waitFor(() => expect(harness.sdk.callsTo("threads.send")).toHaveLength(2));
+    const calls = (harness.sdk.callsTo("threads.send") as Array<[{ threadId: string; mode: string; input: Array<{ text: string }> }]>).map(([input]) => input);
+    expect(calls.map(call => JSON.parse((call.input[0] as { text: string }).text.split("\n").at(-1)!).revision)).toEqual([1, 2]);
+    expect(calls.every(call => call.mode === "queue-if-active" && call.threadId === "thr_oracle_order")).toBe(true);
+  });
   it("restricts session answers to the configured manager with an owner request and preserves the audit history", async () => {
     const { bb, harness, store, project, task, structured } = setup();
     const ask = (prompt: string) => structured.handlers.createQuestion({ taskId: task.id, kind: "decision", askedByThread: "thr_asker", prompt, mode: "single", options: ["Yes"] });

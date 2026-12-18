@@ -66,6 +66,18 @@ const settingsSchema = z.object({
 
 /** The owner's settings calls; they join the app's tasks contract, since the settings UI cannot carry a plugin caller. */
 export const attentionUiMethods = {
+  getOracleSettings: {
+    input: z.object({ projectId: trackerProjectId }).strict(),
+    output: z.object({ bbProjectId: z.string().nullable(), threadId: z.string().nullable(), mode: z.literal("test") }).strict(),
+  },
+  updateOracleBinding: {
+    input: z.object({ projectId: trackerProjectId, bbProjectId: z.string().regex(/^proj_[A-Za-z0-9_-]+$/).nullable(), threadId: z.string().regex(/^thr_[A-Za-z0-9_-]+$/).nullable() }).strict(),
+    output: z.object({ ok: z.literal(true) }).strict(),
+  },
+  updateOracleMode: {
+    input: z.object({ projectId: trackerProjectId, mode: z.literal("test") }).strict(),
+    output: z.object({ ok: z.literal(true) }).strict(),
+  },
   getAttentionSettings: {
     input: z.object({ projectId: trackerProjectId }).strict(),
     output: settingsSchema,

@@ -976,7 +976,7 @@ it("refreshes only the checks and attention getters on a settings signal, whiche
     expect(await burst("settings:changed", store.tasks.listProjects()[0]!.id, ["getAttentionSettings", "getChecksStatus"])).toEqual(["getAttentionSettings", "getChecksStatus"]);
     // A signal naming another tracker still refreshes both: a shared runner can change this tracker's status.
     expect(await burst("settings:changed", "tracker_other", ["getAttentionSettings", "getChecksStatus"])).toEqual(["getAttentionSettings", "getChecksStatus"]);
-    expect(await burst("projects:changed", null, ["config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "getActiveCardLimit", "getAttentionSettings", "getChecksStatus", "getGitSyncConfig", "getSessionRoles", "getStaffingSetting", "listProjects"])).toEqual(["config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "getActiveCardLimit", "getAttentionSettings", "getChecksStatus", "getGitSyncConfig", "getSessionRoles", "getStaffingSetting", "listProjects"]);
+    expect(await burst("projects:changed", null, ["config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "getActiveCardLimit", "getAttentionSettings", "getChecksStatus", "getGitSyncConfig", "getOracleSettings", "getSessionRoles", "getStaffingSetting", "listProjects"])).toEqual(["config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "getActiveCardLimit", "getAttentionSettings", "getChecksStatus", "getGitSyncConfig", "getOracleSettings", "getSessionRoles", "getStaffingSetting", "listProjects"]);
   } finally { cleanup(); await harness.dispose(); }
 });
 

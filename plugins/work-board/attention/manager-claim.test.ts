@@ -40,6 +40,47 @@ function fixture(old: string | null = OLD) {
 const refused = { isError: true };
 const assigned = /now the Work Board manager/;
 
+it("binds an exact cross-project Oracle pair and preserves it on refused writes", async () => {
+  const f = fixture(null);
+  const pair = { projectId: f.tracker.id, bbProjectId: PROJECT, threadId: "thr_oracle" };
+  await f.harness.callRpc("updateOracleBinding", pair);
+  const read = () => f.harness.callRpc("getOracleSettings", { projectId: f.tracker.id });
+  expect(await read()).toEqual({ bbProjectId: PROJECT, threadId: "thr_oracle", mode: "test" });
+  for (const fields of [{ projectId: "proj_other" }, { archivedAt: 1 }, { deletedAt: 1 }, { status: "stopping" as const }, { originKind: "fork" as const, originPluginId: "side-chat", visibility: "hidden" as const }]) {
+    f.read.mockResolvedValueOnce(f.thread("thr_other", fields));
+    await expect(f.harness.callRpc("updateOracleBinding", { ...pair, threadId: "thr_other" })).rejects.toThrow();
+    expect(await read()).toEqual({ bbProjectId: PROJECT, threadId: "thr_oracle", mode: "test" });
+  }
+  await expect(f.harness.callRpc("updateOracleBinding", pair, { experimental_caller: { kind: "plugin", pluginId: "example-plugin" } })).rejects.toThrow(/owner app/);
+  await expect(f.harness.callRpc("updateOracleMode", { projectId: f.tracker.id, mode: "autonomous" })).rejects.toThrow();
+  await expect(f.harness.callRpc("updateProject", { projectId: f.tracker.id, oracleThreadId: "thr_other" })).rejects.toThrow();
+  await expect(f.harness.callRpc("config.set", { projectId: f.tracker.id, key: "oracleThreadId", value: "thr_other" })).rejects.toThrow();
+  f.read.mockRejectedValueOnce(new Error("unavailable"));
+  await f.harness.callRpc("updateOracleBinding", { ...pair, bbProjectId: null, threadId: null });
+  expect(await read()).toEqual({ bbProjectId: null, threadId: null, mode: "test" });
+});
+
+it("does not let a pending Oracle bind undo a later Clear", async () => {
+  const f = fixture(null);
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  f.read.mockImplementation(async ({ threadId }) => { await gate; return f.thread(threadId); });
+  const pending = f.harness.callRpc("updateOracleBinding", { projectId: f.tracker.id, bbProjectId: PROJECT, threadId: "thr_oracle" });
+  await vi.waitFor(() => expect(f.read).toHaveBeenCalled());
+  await f.harness.callRpc("updateOracleBinding", { projectId: f.tracker.id, bbProjectId: null, threadId: null });
+  release();
+  await expect(pending).rejects.toThrow(/superseded/);
+  expect(await f.harness.callRpc("getOracleSettings", { projectId: f.tracker.id })).toMatchObject({ bbProjectId: null, threadId: null });
+});
+
+it("keeps Oracle settings out of archives and deletes them with the tracker", () => {
+  const f = fixture(null);
+  f.db.prepare("INSERT INTO oracle_settings(tracker_id, bb_project_id, thread_id) VALUES (?, ?, ?)").run(f.tracker.id, "proj_example", "thr_oracle");
+  expect(JSON.stringify(captureProject(f.bb, f.store, f.tracker.id))).not.toContain("thr_oracle");
+  expect(f.store.tasks.deleteProject(f.tracker.id)).toBe(true);
+  expect(f.db.prepare("SELECT * FROM oracle_settings WHERE tracker_id=?").get(f.tracker.id)).toBeUndefined();
+});
+
 it.each(["idle", "stopped", "error", "stopping"])("keeps an existing %s manager", async (status) => {
   const f = fixture();
   f.read.mockImplementation(async ({ threadId }) => f.thread(threadId, { status: status as never }));

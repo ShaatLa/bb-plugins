@@ -24,6 +24,7 @@ import { checksService } from "../checks/service";
 import { WNS_MODE_KEY, setWnsMode, wnsMode } from "../working-not-started/settings";
 import { EXECUTOR_HOLDER_ROLES, executorHolderRoles, setExecutorHolderRoles } from "./executor-holder-roles";
 import { refreshIterationQuestionCopy } from "../plans/iteration-question-copy";
+import { dispatchOracle, type OracleSnapshot } from "../structured/oracle";
 import { getLimit } from "../active-limit/store";
 import { ACTIVE_LIMIT_OWNER_ONLY } from "../shared/active-limit";
 import { SESSION_ROLES_KEY } from "../shared/session-roles";
@@ -270,13 +271,15 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       // Project settings are string enums; "45" parsed as JSON arrives as a number.
       const parsed = PROJECT_KEYS[key as ProjectKey].parse(typeof value === "number" ? String(value) : value);
       const before = key === "strictPlanning" ? requireProject(projectId).strictPlanning : undefined;
+      const oracleSnapshots: OracleSnapshot[] = [];
       const { project, questions } = store.transaction(() => {
         const previous = key === "ownerLanguage" ? requireProject(projectId).ownerLanguage : undefined;
         const project = store.tasks.updateProject(projectId, { [key]: parsed });
         const questions = key === "ownerLanguage" && project.ownerLanguage !== previous
-          ? refreshIterationQuestionCopy(bb.storage.database(), { projectId }) : [];
+          ? refreshIterationQuestionCopy(bb.storage.database(), { projectId }, oracleSnapshots) : [];
         return { project, questions };
       });
+      oracleSnapshots.forEach(snapshot => dispatchOracle(bb, snapshot));
       if (key === "strictPlanning" && project.strictPlanning !== before) bb.log.info(`strict planning for ${project.prefix}: ${before ?? "off"} → ${project.strictPlanning}`);
       publishProjectsChanged(bb, projectId);
       for (const taskId of questions) bb.realtime.publish("tasks:changed", { taskId, projectId });

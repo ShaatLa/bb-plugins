@@ -10,6 +10,7 @@ import { resolveRoles } from "../shared/status-roles";
 import { isClosedStatus, planningStatusOf } from "../shared/workflow-policy";
 import { iterationHoldInstruction } from "../shared/plan-notes";
 import { taskPlanMarkdownLink } from "../shared/task-link";
+import { captureOracle, type OracleSnapshot } from "../structured/oracle";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 type Task = NonNullable<ReturnType<TasksStore["getTask"]>>;
@@ -91,7 +92,7 @@ function writeQuestion(db: Database, question: TaskQuestion) {
  * Called inside the plan write. Returning the refusal lets the question and notice commit. `saverThread` is the agent thread whose save is
  * refused; the hold keeps the latest one while it is unanswered or answered Split, so an Allow can tell that session to retry.
  */
-export function refusePlanIteration(db: Database, tasks: TasksStore, task: Task, plan: Plan, saverThread: string | null = null): string | null {
+export function refusePlanIteration(db: Database, tasks: TasksStore, task: Task, plan: Plan, saverThread: string | null = null, snapshots?: OracleSnapshot[]): string | null {
   const current = budget(db, tasks, task, plan);
   if (!current || current.used < current.limit) return null;
   const earlier = current.hold;
@@ -116,6 +117,7 @@ export function refusePlanIteration(db: Database, tasks: TasksStore, task: Task,
       selectedOptionIds: [], answeredBy: null, revision: 1, createdAt: now, updatedAt: now,
     });
     db.prepare("INSERT INTO task_questions (id,task_id,payload) VALUES (?,?,?)").run(questionId, task.id, JSON.stringify(question));
+    if (snapshots) { const snapshot = captureOracle(db, question); if (snapshot) snapshots.push(snapshot); }
     db.prepare(`INSERT INTO plan_iteration_holds
       (id,task_id,project_id,first_approved_version,blocked_version,plan_limit,question_id,cut_option_id,split_option_id,created_at,origin_version,reduce_option_id,cancel_option_id,blocked_saver)
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, task.id, task.projectId, plan.first_approved_version ?? 0, plan.version, current.limit, questionId, cut, split, now, current.origin, reduce, cancel, saverThread || null);
@@ -128,9 +130,9 @@ export function refusePlanIteration(db: Database, tasks: TasksStore, task: Task,
 }
 
 /** Materialize the same hold on a successful changes-requested transition. */
-export function ensurePlanIterationHold(db: Database, tasks: TasksStore, taskId: string): void {
+export function ensurePlanIterationHold(db: Database, tasks: TasksStore, taskId: string, snapshots?: OracleSnapshot[]): void {
   const task = tasks.getTask(taskId), plan = readPlan(db, taskId);
-  if (task && plan) refusePlanIteration(db, tasks, task, plan);
+  if (task && plan) refusePlanIteration(db, tasks, task, plan, null, snapshots);
 }
 
 export function projectIterationHolds(db: Database, tasks: TasksStore, projectId: string) {

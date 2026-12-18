@@ -5,7 +5,7 @@ import { registerTasksCli } from "../cli";
 import { captureProject, restoreProject } from "../archive/storage";
 import { archiveTaskSchema } from "../archive/contract";
 import { initializeTasksSchema } from "../db/schema";
-import { iterationDecisionCopy, iterationQuestionCopy } from "./iteration-question-copy";
+import { iterationDecisionCopy, iterationQuestionCopy, refreshIterationQuestionCopy } from "./iteration-question-copy";
 import { assertNotPlanApproval } from "../shared/questions";
 import { drainIterationNotices } from "./iteration-limit";
 import type { PlanAuthor, TaskQuestion } from "../shared/contract";
@@ -52,6 +52,38 @@ async function exhaust(f: ReturnType<typeof setup>) {
   expect(result).toMatchObject({ ok: false, error: { code: "plan_iteration_limit" } });
   expect(result.error.message).toMatch(/3\/3.*wait for the owner/i);
 }
+
+it("sends the committed limit decision and each API and config refresh once to Oracle", async () => {
+  const f = setup();
+  f.db.prepare("INSERT INTO oracle_settings(tracker_id, bb_project_id, thread_id) VALUES (?, ?, ?)").run(f.project.id, "proj_example", "thr_oracle");
+  f.harness.sdk.stub("threads.get", async ({ threadId }) => makeThreadResponse({ id: threadId, projectId: "proj_example", status: "idle" }));
+  const calls = () => (f.harness.sdk.callsTo("threads.send") as Array<[{ threadId: string; input: Array<{ text: string }> }]>).filter(([input]) => input.threadId === "thr_oracle");
+  await exhaust(f);
+  await vi.waitFor(() => expect(calls()).toHaveLength(1));
+  await f.call("updateProject", { projectId: f.project.id, ownerLanguage: "ru" });
+  await f.call("config.set", { projectId: f.project.id, key: "ownerLanguage", value: "en" });
+  await f.call("config.set", { projectId: f.project.id, key: "ownerLanguage", value: "en" });
+  await vi.waitFor(() => expect(calls()).toHaveLength(3));
+  expect(calls().map(([input]) => JSON.parse(input.input[0]!.text.split("\n").at(-1)!).revision)).toEqual([1, 2, 3]);
+});
+
+it("sends the owner state hold and plan-save refresh, but not a migration-only refresh", async () => {
+  const f = setup();
+  f.store.tasks.updateProject(f.project.id, { maxPlanIterations: 1 });
+  f.db.prepare("INSERT INTO oracle_settings(tracker_id, bb_project_id, thread_id) VALUES (?, ?, ?)").run(f.project.id, "proj_example", "thr_oracle");
+  f.harness.sdk.stub("threads.get", async ({ threadId }) => makeThreadResponse({ id: threadId, projectId: "proj_example", status: "idle" }));
+  const sent = () => (f.harness.sdk.callsTo("threads.send") as Array<[{ threadId: string; input: Array<{ text: string }> }]>).filter(([input]) => input.threadId === "thr_oracle");
+  await f.write(0, "First version");
+  await f.call("setTaskPlanState", { taskId: f.task.id, state: "changes_requested", author: owner });
+  await vi.waitFor(() => expect(sent()).toHaveLength(1));
+  expect(await f.write(1, "Owner revision", owner)).toMatchObject({ ok: true });
+  await vi.waitFor(() => expect(sent()).toHaveLength(2));
+  expect(sent().map(([input]) => JSON.parse(input.input[0]!.text.split("\n").at(-1)!).revision)).toEqual([1, 2]);
+  f.store.tasks.updateProject(f.project.id, { ownerLanguage: "ru" });
+  expect(refreshIterationQuestionCopy(f.db)).toContain(f.task.id);
+  await new Promise(resolve => setTimeout(resolve, 10));
+  expect(sent()).toHaveLength(2);
+});
 
 it("holds an agent save with one durable decision and grants three more versions on Allow", async () => {
   const f = setup();

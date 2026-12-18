@@ -38,8 +38,8 @@ const noManager = NO_MANAGER;
 const selectable = (thread: ManagerThread) => thread.archivedAt == null && thread.deletedAt == null
   && thread.visibility !== "hidden" && thread.status !== "stopping";
 
-function ManagerPicker({ projectId, value, disabled, onChange }: {
-  projectId: string | null; value: string; disabled: boolean; onChange: (value: string, title: string) => void;
+function ManagerPicker({ projectId, value, disabled, onChange, labelPrefix = "Manager thread", emptyLabel = noManager }: {
+  projectId: string | null; value: string; disabled: boolean; onChange: (value: string, title: string) => void; labelPrefix?: string; emptyLabel?: string;
 }) {
   const sdk = useSdk();
   const [open, setOpen] = useState(false);
@@ -49,7 +49,7 @@ function ManagerPicker({ projectId, value, disabled, onChange }: {
   const [byId, setById] = useState<ManagerThread>();
   const names = useThreadNames(value ? [value] : []);
   const selected = threads?.find((thread) => thread.id === value) ?? (byId?.id === value ? byId : undefined);
-  const label = selected ? threadTitle(selected) : value ? names.get(value) ?? value : noManager;
+  const label = selected ? threadTitle(selected) : value ? names.get(value) ?? value : emptyLabel;
   const exactId = search.trim();
 
   useEffect(() => {
@@ -76,12 +76,12 @@ function ManagerPicker({ projectId, value, disabled, onChange }: {
     if (!open || !/^thr_[A-Za-z0-9_-]+$/.test(exactId) || threads?.some((thread) => thread.id === exactId)) return;
     const abort = new AbortController();
     void sdk.threads.list({ threadIds: [exactId], archived: false, limit: 1, signal: abort.signal }).then((result) => {
-      if (!abort.signal.aborted) setById(result.find(selectable));
+      if (!abort.signal.aborted) setById(result.find(thread => (!projectId || thread.projectId === projectId) && selectable(thread)));
     }, () => {
       if (!abort.signal.aborted) setById(undefined);
     });
     return () => abort.abort();
-  }, [exactId, open, sdk, threads]);
+  }, [exactId, open, projectId, sdk, threads]);
 
   const choose = (next: string, title: string) => { onChange(next, title); setOpen(false); };
   const options = threads ?? [];
@@ -94,7 +94,7 @@ function ManagerPicker({ projectId, value, disabled, onChange }: {
       if (next) { setSearch(""); setLoadFailed(false); setThreads(undefined); }
     }}>
       <PopoverTrigger asChild>
-        <Button type="button" size="sm" variant="outline" aria-label={`Manager thread: ${label}`} disabled={disabled}
+        <Button type="button" size="sm" variant="outline" aria-label={`${labelPrefix}: ${label}`} disabled={disabled}
           className="h-8 min-w-0 flex-1 justify-between gap-2 border-input px-2.5 font-normal sm:w-64">
           <span className="truncate" title={label}>{label}</span>
           <Icon name="ChevronDown" className="size-4 shrink-0 opacity-50" />
@@ -104,7 +104,7 @@ function ManagerPicker({ projectId, value, disabled, onChange }: {
         <Command label="Search threads" shouldFilter={false}>
           <CommandInput placeholder="Search by thread name" value={search} onValueChange={setSearch} />
           <CommandList>
-            {!filter ? <CommandItem value={noManager} onSelect={() => choose("", noManager)}>{noManager}</CommandItem> : null}
+            {!filter ? <CommandItem value={emptyLabel} onSelect={() => choose("", emptyLabel)}>{emptyLabel}</CommandItem> : null}
             {(exactMatch ? [...matches, exactMatch] : matches).map((thread) => (
               <CommandItem key={thread.id} value={thread.id} onSelect={() => choose(thread.id, threadTitle(thread))}>
                 <span className="truncate" title={threadTitle(thread)}>{threadTitle(thread)}</span>
@@ -126,6 +126,7 @@ function ManagerControls({ projectId, save }: { projectId: string; save: ReturnT
   const query = useTasksQuery((client) => { const readAt = stamp(); return client.call("config.get", { projectId }).then((data) => ({ ...data, readAt })); }, ["projects:changed"], [projectId]);
   return (
     <div className="space-y-3">
+      <OracleControls projectId={projectId} />
       <AutomaticPause projectId={projectId} save={save} value={query.data?.values.autoPause} refresh={query.refresh} />
       <WorkQueueMode projectId={projectId} save={save} value={query.data?.values.queueMode} refresh={query.refresh} />
       <AutoStartQueued projectId={projectId} value={query.data?.values.queueAutoDispatch} refresh={query.refresh} />
@@ -136,6 +137,43 @@ function ManagerControls({ projectId, save }: { projectId: string; save: ReturnT
       {query.error && !query.data ? <p role="alert" className="text-xs text-destructive">{query.error}</p> : null}
     </div>
   );
+}
+
+function OracleControls({ projectId }: { projectId: string }) {
+  const sdk = useSdk();
+  const rpc = useTasksRpc();
+  const query = useTasksQuery(client => client.call("getOracleSettings", { projectId }), ["projects:changed"], [projectId]);
+  const [projects, setProjects] = useState<Awaited<ReturnType<typeof sdk.projects.list>>>([]);
+  const [draftProject, setDraftProject] = useState<string>();
+  const [draftThread, setDraftThread] = useState("");
+  const [error, setError] = useState("");
+  const pending = useRef<string | null>(null);
+  const acknowledged = useRef<string | null>(null);
+  useEffect(() => {
+    if (query.data && acknowledged.current === JSON.stringify([query.data.bbProjectId, query.data.threadId])) acknowledged.current = null;
+  }, [query.data]);
+  useEffect(() => { if (draftProject === undefined && query.data) { setDraftProject(query.data.bbProjectId ?? ""); setDraftThread(query.data.threadId ?? ""); } }, [draftProject, query.data]);
+  const save = async (bbProjectId: string | null, threadId: string | null) => {
+    const key = JSON.stringify([bbProjectId, threadId]);
+    const stored = JSON.stringify([query.data?.bbProjectId ?? null, query.data?.threadId ?? null]);
+    if (pending.current === key || acknowledged.current === key || (!pending.current && stored === key)) return;
+    pending.current = key;
+    try { setError(""); await rpc.call("updateOracleBinding", { projectId, bbProjectId, threadId }); if (pending.current === key) acknowledged.current = key; await query.refresh(); }
+    catch (e) { if (pending.current === key) setError(e instanceof Error ? e.message : "Could not save Oracle session"); }
+    finally { if (pending.current === key) pending.current = null; }
+  };
+  const commit = () => { if (draftProject && draftThread) void save(draftProject, draftThread.trim()); };
+  return <div className="space-y-2 rounded-lg border border-border p-3 text-sm">
+    <div className="flex items-center justify-between gap-3"><div><div className="font-medium">Oracle session</div><div className="text-xs text-muted-foreground">Receives copies of decision questions in test mode.</div></div>
+      <div className="flex flex-wrap gap-2"><select aria-label="Oracle BB project" value={draftProject ?? ""} onFocus={() => { void Promise.resolve().then(() => sdk.projects.list({ includePersonal: true })).then(setProjects, () => setError("Could not load BB projects")); }} onChange={event => { setDraftProject(event.target.value); setDraftThread(""); }}>
+        <option value="">Choose project</option>{draftProject && !projects.some(project => project.id === draftProject) ? <option value={draftProject}>{draftProject}</option> : null}{projects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}
+      </select>
+      <ManagerPicker labelPrefix="Oracle thread" emptyLabel="No Oracle session" key={draftProject} projectId={draftProject || null} value={draftThread} disabled={!draftProject} onChange={id => { setDraftThread(id); if (id && draftProject) void save(draftProject, id); }} />
+      <input aria-label="Oracle thread ID" value={draftThread} placeholder="thr_…" onChange={event => setDraftThread(event.target.value)} onBlur={commit} onKeyDown={event => { if (event.key === "Enter") commit(); }} />
+      <Button size="sm" variant="outline" onClick={() => { setDraftThread(""); void save(null, null); }}>Clear</Button></div></div>
+    <label className="flex justify-between gap-3">Oracle mode <select aria-label="Oracle mode" value={query.data?.mode ?? "test"} onChange={() => { setError(""); void rpc.call("updateOracleMode", { projectId, mode: "test" }).then(() => query.refresh()).catch(e => setError(e instanceof Error ? e.message : "Could not save Oracle mode")); }}><option value="test">Test</option></select></label>
+    {error ? <p role="alert" className="text-xs text-destructive">{error}</p> : null}
+  </div>;
 }
 
 const WORKING_NOT_STARTED_MODES = [["off", "Off"], ["measure", "Measure only"], ["remind", "Remind"]] as const;
