@@ -56,11 +56,19 @@ const largerSizes = (a: ReturnType<typeof recordSizes>, b: ReturnType<typeof rec
   ...a, ordinaryBytes: Math.max(a.ordinaryBytes, b.ordinaryBytes), wholeBytes: Math.max(a.wholeBytes, b.wholeBytes),
 });
 
-function clientFiles(bb: BbPluginApi, hostId: string | undefined) {
+function clientFiles(bb: BbPluginApi, hostId: string | undefined, retryExport = false) {
   const host = hostId ? { hostId } : {};
+  async function call<T>(operation: () => Promise<T>): Promise<T> {
+    try { return await operation(); } catch (error) {
+      const cause = error instanceof TypeError && error.message === "fetch failed" ? error.cause : null;
+      const code = cause && typeof cause === "object" && "code" in cause ? cause.code : undefined;
+      if (!retryExport || typeof code !== "string" || !["UND_ERR_SOCKET", "ECONNRESET", "EPIPE", "ECONNABORTED"].includes(code)) throw error;
+      return operation();
+    }
+  }
   return {
     async read(path: string, rootPath: string, limit?: number) {
-      const file = await bb.sdk.files.read({ ...host, path, rootPath });
+      const file = await call(() => bb.sdk.files.read({ ...host, path, rootPath }));
       if (limit !== undefined && file.sizeBytes > limit) throw new Error(`Archive file exceeds ${limit} bytes: ${path}`);
       const bytes = Buffer.from(
         file.content,
@@ -70,13 +78,13 @@ function clientFiles(bb: BbPluginApi, hostId: string | undefined) {
       return bytes;
     },
     async write(path: string, bytes: Buffer) {
-      const result = await bb.sdk.files.write({
+      const result = await call(() => bb.sdk.files.write({
         ...host,
         path,
         content: bytes.toString("base64"),
         contentEncoding: "base64",
         createParents: true,
-      });
+      }));
       if (result.outcome !== "written")
         throw new Error(`File write conflict: ${path}`);
     },
@@ -87,7 +95,7 @@ function clientFiles(bb: BbPluginApi, hostId: string | undefined) {
       await bb.sdk.files.remove({ ...host, path, recursive: true });
     },
     async list(path: string) {
-      return bb.sdk.files.listPaths({
+      return call(() => bb.sdk.files.listPaths({
         ...host,
         path,
         includeHidden: true,
@@ -95,10 +103,10 @@ function clientFiles(bb: BbPluginApi, hostId: string | undefined) {
         includeFiles: true,
         excludeNames: [],
         limit: 10000,
-      });
+      }));
     },
     async mkdir(path: string) {
-      await bb.sdk.files.mkdir({ ...host, path, recursive: true });
+      await call(() => bb.sdk.files.mkdir({ ...host, path, recursive: true }));
     },
   };
 }
@@ -234,7 +242,7 @@ export async function exportProject(
   if (exportsInProgress.has(key))
     throw new Error("An export to this directory is already running");
   exportsInProgress.add(key);
-  const files = clientFiles(bb, hostId);
+  const files = clientFiles(bb, hostId, true);
   const suffix = randomUUID();
   const staged = `${out}.staging-${suffix}`;
   const backup = `${out}.previous-${suffix}`;
@@ -287,6 +295,7 @@ export async function exportProject(
     };
     await checkDirectory();
     const capture = captureProject(bb, store, projectId, options);
+    await new Promise<void>((resolve) => setImmediate(resolve));
     // The flag follows the data, not the version: a v41 archive may carry only v1 staffing history.
     const staffingV2 = hasStaffingV2(capture.records);
     // Every v39 archive and every v41 archive with v2 rounds is size checked; a v1-only v41 chain keeps v38 sizes.

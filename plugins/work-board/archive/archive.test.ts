@@ -56,6 +56,35 @@ import { getLimit, writeLimit } from "../active-limit/store";
 const harnesses: FakePluginHarness[] = [];
 const directories: string[] = [];
 
+const socketFailure = () => new TypeError("fetch failed", { cause: Object.assign(new Error("socket closed"), { code: "UND_ERR_SOCKET" }) });
+
+it.each(["read", "listPaths", "mkdir", "write"] as const)("retries one socket failure during export %s", async (method) => {
+  const source = await seed();
+  const out = join(await directory(), "archive");
+  await exportProject(source.bb, source.store, source.project.id, out);
+  source.faults.inject = { method, error: socketFailure(), remaining: 1, calls: 0 };
+  await exportProject(source.bb, source.store, source.project.id, out);
+  expect(source.faults.inject.calls).toBeGreaterThan(1);
+  expect((await readProjectArchive(source.bb, undefined, out)).manifest.project.id).toBe(source.project.id);
+});
+
+it("does not retry a second socket failure or unrelated failures", async () => {
+  for (const error of [socketFailure(), new TypeError("fetch failed"), new Error("server error")]) {
+    const source = await seed();
+    const out = join(await directory(), "archive");
+    source.faults.inject = { method: "mkdir", error, remaining: 5, calls: 0 };
+    await expect(exportProject(source.bb, source.store, source.project.id, out)).rejects.toBe(error);
+    expect(source.faults.inject.calls).toBe(error.cause ? 2 : 1);
+  }
+});
+
+it("does not retry a write conflict", async () => {
+  const source = await seed();
+  source.faults.conflict = true;
+  await expect(exportProject(source.bb, source.store, source.project.id, join(await directory(), "archive"))).rejects.toThrow("File write conflict");
+  expect(source.faults.writeCalls).toBe(1);
+});
+
 it("preserves the project-wide limit and export when a legacy type preparation exists", async () => {
   const source = await seed();
   const out = join(await directory(), "archive");
@@ -923,7 +952,14 @@ afterEach(async () => {
 });
 
 function setup(seedPrevious?: typeof legacyBoard) {
-  const faults = { write: false, promote: false };
+  const faults: { write: boolean; promote: boolean; conflict: boolean; writeCalls: number; inject: null | { method: string; error: Error; remaining: number; calls: number } } = { write: false, promote: false, conflict: false, writeCalls: 0, inject: null };
+  function inject(method: string) {
+    const fault = faults.inject;
+    if (fault?.method === method) {
+      fault.calls++;
+      if (fault.remaining-- > 0) throw fault.error;
+    }
+  }
   const io = { active: 0, peak: 0, blobs: 0, blobPeak: 0 };
   async function track(path: string) {
     const json = /\/tasks\/.*\.json$/.test(path);
@@ -939,6 +975,7 @@ function setup(seedPrevious?: typeof legacyBoard) {
     sdk: {
       files: {
         read: async ({ path }: { path: string }) => {
+          inject("read");
           await track(path);
           const bytes = await readFile(path);
           const contentEncoding = isUtf8(bytes) ? "utf8" : "base64";
@@ -958,6 +995,9 @@ function setup(seedPrevious?: typeof legacyBoard) {
           content: string;
           contentEncoding?: "base64" | "utf8";
         }) => {
+          inject("write");
+          faults.writeCalls++;
+          if (faults.conflict) return { outcome: "conflict" };
           await track(path);
           if (
             faults.write &&
@@ -973,6 +1013,7 @@ function setup(seedPrevious?: typeof legacyBoard) {
           return { outcome: "written" };
         },
         mkdir: async ({ path }: { path: string }) => {
+          inject("mkdir");
           await mkdir(path, { recursive: true });
           return { ok: true };
         },
@@ -993,6 +1034,7 @@ function setup(seedPrevious?: typeof legacyBoard) {
           return { ok: true };
         },
         listPaths: async ({ path }: { path: string }) => {
+          inject("listPaths");
           const paths: Array<{
             name: string;
             path: string;
