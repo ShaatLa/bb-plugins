@@ -1260,7 +1260,7 @@ The owner can bind one Oracle session in tracker settings by BB project and exac
 
 Settings writes follow the manager setting convention: identified peer plugins are refused, but the host classifies desktop and raw RPC calls alike as clients and cannot prove that a client is the owner. There is no agent-facing CLI write for the settings. A committed change of binding or mode returns every question Oracle still holds to the owner and fences those old copies for good, even if the old binding is chosen again.
 
-**Message v1.** One standalone message per question revision, sent after the question is committed with wake-or-queue: an idle session is woken, a busy one gets it in its queue. Work Board never merges an Oracle message into a queued notice, and never merges messages of one card. The message is UTF-8, exactly the following text with LF line endings and no newline after the closing brace (test mode shown; autonomous sets `mode` to `autonomous` and the last field to the instruction below):
+**Message v1.** One message per question revision, sent after the question is committed with wake-or-queue: an idle session is woken, a busy one gets it in its queue. Work Board never merges an Oracle message into a queued notice. Copies of one card can share one unsent message, see **Batched message** below; a message that holds a single question looks as follows. The message is UTF-8, exactly the following text with LF line endings and no newline after the closing brace (test mode shown; autonomous sets `mode` to `autonomous` and the last field to the instruction below):
 
 ```text
 [bb message from plugin:work-board]
@@ -1270,6 +1270,24 @@ Settings writes follow the manager setting convention: identified peer plugins a
 ```
 
 IDs are the saved card, question and option IDs; the question ID stays stable across revisions. Missing asker is null, steps and options preserve saved order, and absent recommendations are false. In autonomous mode `answerInstructions` is this exact string: `Call work_board_answer_oracle_question with cardId, questionId and revision from this message. Supply selectedOptionIds using the option IDs shown, answerText, or both for a multiple-choice question. If you cannot decide, supply cannotDecide: true instead. To revise your own answer, use the revision returned by the tool. If the tool rejects the request, stop and read its error. Do not retry an old revision.`
+
+**Batched message.** While an Oracle message about a card is still unsent in the Oracle session's queue, the next question of the same card is written into it instead of queueing a second message. This works in both modes and the session may live in another BB project than the tracker. A message with several questions has this layout, with LF line endings and no newline at the end:
+
+```text
+[bb message from plugin:work-board]
+
+[work-board:oracle-question:v1]
+{first block, one line of compact JSON}
+
+[work-board:oracle-question:v1]
+{second block, one line of compact JSON}
+```
+
+The plugin header appears once. Every block repeats the `[work-board:oracle-question:v1]` marker line and is one JSON object with the fields listed above; the prompt and the answer-related fields keep their newlines escaped inside the JSON, so a block is always exactly one line. A message with one question is byte for byte the single-question message above. Blocks are ordered by when they first entered the message: a new question is appended last, and a newer revision of a question already in the message replaces that question's block in its own slot, never adding a second one. A message that already holds a revision equal to or newer than the one to be written is left as it is. Every block of a message belongs to one card, one mode and distinct question IDs; each block still names its own `cardId`, `questionId` and `revision`, and the answer tool takes those three from the block it answers.
+
+Work Board edits only the last unsent message in that queue that it wrote itself, that holds one text part with no mentions, and whose whole text is a valid message of the layout above for the same card and mode (every block is exactly what Work Board writes: compact one-line JSON with only the listed fields, `selectionMode` `single` or `multiple`, `answerInstructions` null in test mode and the exact instruction text in autonomous mode, the saved-question rules (saved ULIDs for the card, question and option IDs, a safe positive integer revision, 1 to 20 options with unique IDs and labels, a nonblank prompt, at most 10 steps), and no stray whitespace or carriage return), even when an unrelated message was queued after it; the edited message keeps its place in the queue. Copies of other cards, the other mode, Work Board's other notices, the owner's messages and anything unrecognized are never touched and never merged into. If the message was sent, changed or removed in the meantime, or the host refuses the edit, the new copy goes as its own message. An edit whose outcome is unknown is treated like a send whose outcome is unknown: it is not repeated as a second message. Nothing here changes what is sent to Oracle or when, only how copies are packed.
+
+In autonomous mode a block stays in an unsent message after its question is answered, withdrawn or returned to the owner; it is not removed. That is safe because answering rests on the saved route, not on the message: the answer tool still checks the exact live route of that revision, so an answer to a stale, answered, withdrawn or returned block is refused and changes nothing. A later edit of the message grants no authority either.
 
 **The answer tool.** Oracle answers with the native agent tool `work_board_answer_oracle_question`, not with `bb work-board question answer`. This departs from the ordinary-command wording on purpose: the host supplies the tool's calling thread and project, while the CLI's thread context can be supplied by the invoking process, and generic RPC metadata proves nothing. The tool takes a strict object: `cardId`, `questionId` and a positive integer `revision`, plus `selectedOptionIds` (distinct IDs), `answerText` (nonblank, same limits as an owner answer), or `cannotDecide: true` alone. It takes no actor, no attachments and cannot clear an answer. The question's own rules apply: one option or text for a single-choice question; for a plan iteration limit exactly one listed option (Allow, Reduce, Split or Close). A successful answer returns the question ID and the saved revision; cannot-decide returns the unchanged revision and owner routing. The CLI command, run from the configured Oracle session for a question assigned to it, only points to the tool, which is advice and not authentication.
 
