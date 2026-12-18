@@ -1,6 +1,7 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { OPEN_QUESTION_SQL } from "../shared/questions";
 import { NOT_ITERATION_QUESTION } from "../db/iteration-questions";
+import { oracleHeldIds } from "../db/oracle-routes";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
@@ -40,14 +41,26 @@ export function reviewBinding(db: Database, taskId: string): ReviewBinding | nul
 /** A plan is paused when it is in review and its card has an open owner decision; derived, never stored. */
 export const isPaused = (db: Database, taskId: string): boolean => reviewBinding(db, taskId) !== null && openDecisionIds(db, taskId).length > 0;
 
+/** A paused review waits on Oracle only when every open decision is held by it; any owner-held one keeps the owner wording. */
+export function pausedOnOracle(db: Database, taskId: string): boolean {
+  const open = openDecisionIds(db, taskId);
+  if (!open.length) return false;
+  const oracle = oracleHeldIds(db, taskId);
+  return open.every((id) => oracle.has(id));
+}
+
 /** Why a plan cannot go to review while the card has an open owner decision, or null. */
 export function submitRefusal(db: Database, key: string, taskId: string): string | null {
   const [open] = openDecisionIds(db, taskId);
-  return open ? `${key} has an open owner decision (${open}); submit after it is answered.` : null;
+  if (!open) return null;
+  // An Oracle assignment pauses the plan exactly as an owner wait does, but nobody is promised an owner reply.
+  return oracleHeldIds(db, taskId).has(open) ? `${key} has an open decision waiting for Oracle (${open}); submit after it is answered.` : `${key} has an open owner decision (${open}); submit after it is answered.`;
 }
 
 /** Why a reviewer cannot approve or send feedback while the card has an open owner decision, or null. */
 export function reviewerRefusal(db: Database, key: string, version: number, taskId: string): string | null {
   const [open] = openDecisionIds(db, taskId);
-  return open ? `${key} plan v${version}: review paused, the owner has an open decision (${open}). Wait for the message that it is settled, read the decisions on the card, then approve or send feedback.` : null;
+  if (!open) return null;
+  const who = oracleHeldIds(db, taskId).has(open) ? "an open decision is waiting for Oracle" : "the owner has an open decision";
+  return `${key} plan v${version}: review paused, ${who} (${open}). Wait for the message that it is settled, read the decisions on the card, then approve or send feedback.`;
 }

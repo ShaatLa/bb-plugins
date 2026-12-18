@@ -16,6 +16,8 @@ import { registerTasksCli } from "../../cli";
 import { closeService } from "./service";
 import { claimKey, doneKey, readOne, releaseKey } from "./store";
 import { registerCloseApprovedAttemptTool, } from "./tool";
+import { ORACLE_ANSWER_TOOL } from "../../structured/oracle";
+import { registerOracleAnswerTool } from "../../structured/oracle-tool";
 import { REGISTER_GRANT_TOOL, registerCloseGrantTool } from "./grant-tool";
 import { TOOL_NAME } from "./service";
 
@@ -1365,6 +1367,8 @@ describe("the owner-approved grant: install, readback and the peer read", () => 
     ["is withdrawn", (f: Awaited<ReturnType<typeof closeFixture>>) => f.decision({ withdrawn: true, answeredBy: null, selected: [] }), /withdrawn/],
     ["was written by an agent that renders the owner's own author label", (f: Awaited<ReturnType<typeof closeFixture>>) => f.decision({ record: "agent-mark" }), /made by an agent/],
     ["was written for the owner by a session under the owner's label", (f: Awaited<ReturnType<typeof closeFixture>>) => f.decision({ record: "for-owner" }), /made by an agent/],
+    ["was answered by Oracle (a threadless record that carries the server's marker)", (f: Awaited<ReturnType<typeof closeFixture>>) => f.decision({ answeredBy: "Oracle", record: "oracle" }), /made by Oracle, not by the owner/],
+    ["carries the Oracle marker under the owner's own label", (f: Awaited<ReturnType<typeof closeFixture>>) => f.decision({ record: "oracle" }), /made by Oracle, not by the owner/],
     ["was recorded by a session", (f: Awaited<ReturnType<typeof closeFixture>>) => f.decision({ record: "session" }), /by a session, not by the owner app/],
     ["has no stored answer record", (f: Awaited<ReturnType<typeof closeFixture>>) => f.decision({ record: "missing" }), /record of the owner's answer is missing/],
     ["has two stored answer records", (f: Awaited<ReturnType<typeof closeFixture>>) => f.decision({ record: "twice" }), /ambiguous/],
@@ -1376,6 +1380,34 @@ describe("the owner-approved grant: install, readback and the peer read", () => 
     if (_label === "is not recorded") f.db.prepare("DELETE FROM task_questions WHERE id=?").run(SYN.decisionId); else (change as (f: unknown) => void)(f);
     await expect(f.install()).rejects.toThrow(reason);
     expect(recordRows(f)).toEqual([]);
+  });
+
+  it("refuses the pinned grant whose decision was written by a host-attested Oracle session, and writes nothing to the peer", async () => {
+    const f = await closeFixture({}, { grant: false });
+    const ORACLE = "thr_oracle";
+    f.db.prepare("INSERT INTO oracle_settings(tracker_id, bb_project_id, thread_id, mode) VALUES (?, ?, ?, 'autonomous')").run(f.anv.id, BB_PROJECT, ORACLE);
+    f.harness.sdk.stub("threads.send", async () => undefined);
+    f.harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => {
+      if (threadId === ORACLE) return makeThreadResponse({ id: ORACLE, projectId: BB_PROJECT, status: "idle" } as never);
+      throw rpcError("thread_not_found", "no such thread");
+    });
+    const structured = registerOracleAnswerTool(f.bb, f.store);
+    const holder = f.store.tasks.createTask({ projectId: f.anv.id, title: "Decision card" });
+    const { question } = await structured.handlers.createQuestion({ taskId: holder.id, kind: "decision", askedByThread: null, prompt: "Close the three attempts?", mode: "single", options: ["Close them", "Keep them"] } as never);
+    await vi.waitFor(() => expect(f.db.prepare("SELECT delivery FROM oracle_routes WHERE question_id=?").get(question.id)).toEqual({ delivery: "accepted" }));
+    // The answer is written through the registered native tool with the host's thread and project, not inserted.
+    const written = await f.harness.callAgentTool(ORACLE_ANSWER_TOOL, { cardId: holder.id, questionId: question.id, revision: 1, selectedOptionIds: [question.options[0]!.id] }, { threadId: ORACLE, projectId: BB_PROJECT } as never);
+    expect(f.json(written)).toEqual({ questionId: question.id, revision: 2 });
+    // A valid pinned grant for exactly that decision, revision and option, with the three approved cards in place.
+    const change = { decisionId: question.id, decisionRevision: 2, optionId: question.options[0]!.id };
+    usePin(f.bb, syntheticPin(change));
+    await f.card(PAIRS[0]!);
+    await expect(registerGrant(f.bb, f.store, { caller: MANAGER, key: holder.key, text: grantText(change) })).rejects.toThrow(/made by Oracle, not by the owner/);
+    expect(f.sg.grantCalls).toEqual([]);
+    expect(recordRows(f)).toEqual([]);
+    // The same answer is refused through the tool path of the grant too.
+    expect(f.refused(await f.harness.callAgentTool(REGISTER_GRANT_TOOL, { key: holder.key, ...change, pairs: PAIRS.map((pair) => ({ key: pair.key, attemptId: pair.attemptId, reservationId: pair.reservationId, childThreadId: pair.childThreadId })) }, { threadId: MANAGER } as never))).toBe(true);
+    expect(f.sg.grantCalls).toEqual([]);
   });
 
   it("does not install when an attempt is not the unknown, child-less one on its card, or the card is not the grant's", async () => {

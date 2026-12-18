@@ -2151,6 +2151,52 @@ export const MIGRATIONS = [
      mode TEXT NOT NULL DEFAULT 'test' CHECK (mode = 'test'),
      CHECK ((bb_project_id IS NULL) = (thread_id IS NULL))
    );`,
+  // Autonomous Oracle: the settings table gains the second mode and a generation that grows with every committed binding or mode
+  // change; each routed decision revision keeps one local row (current routing and authorization state only, never exported).
+  `CREATE TABLE oracle_settings_next (
+     tracker_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+     bb_project_id TEXT,
+     thread_id TEXT,
+     mode TEXT NOT NULL DEFAULT 'test' CHECK (mode IN ('test', 'autonomous')),
+     generation INTEGER NOT NULL DEFAULT 1,
+     CHECK ((bb_project_id IS NULL) = (thread_id IS NULL))
+   );
+   INSERT INTO oracle_settings_next (tracker_id, bb_project_id, thread_id, mode) SELECT tracker_id, bb_project_id, thread_id, mode FROM oracle_settings;
+   DROP TABLE oracle_settings;
+   ALTER TABLE oracle_settings_next RENAME TO oracle_settings;
+   CREATE TABLE oracle_routes (
+     question_id TEXT PRIMARY KEY,
+     task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+     tracker_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+     bb_project_id TEXT NOT NULL,
+     thread_id TEXT NOT NULL,
+     generation INTEGER NOT NULL,
+     revision INTEGER NOT NULL,
+     state TEXT NOT NULL CHECK (state IN ('pending', 'assigned', 'answered', 'released')),
+     delivery TEXT NOT NULL DEFAULT 'queued' CHECK (delivery IN ('queued', 'in_flight', 'accepted')),
+     answered_revision INTEGER,
+     reason TEXT,
+     updated_at TEXT NOT NULL
+   );
+   CREATE INDEX idx_oracle_routes_task ON oracle_routes(task_id);
+   CREATE INDEX idx_oracle_routes_live ON oracle_routes(thread_id) WHERE state IN ('pending', 'assigned');
+   CREATE TRIGGER oracle_settings_changed AFTER UPDATE OF bb_project_id, thread_id, mode ON oracle_settings
+   WHEN OLD.bb_project_id IS NOT NEW.bb_project_id OR OLD.thread_id IS NOT NEW.thread_id OR OLD.mode IS NOT NEW.mode
+   BEGIN
+     UPDATE oracle_settings SET generation = OLD.generation + 1 WHERE tracker_id = NEW.tracker_id;
+     UPDATE oracle_routes SET state = 'released', reason = 'settings_changed', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+       WHERE tracker_id = NEW.tracker_id AND state <> 'released';
+   END;
+   CREATE TRIGGER oracle_route_question_deleted AFTER DELETE ON task_questions BEGIN
+     DELETE FROM oracle_routes WHERE question_id = OLD.id;
+   END;
+   ALTER TABLE plan_iteration_notices ADD COLUMN decider TEXT NOT NULL DEFAULT 'owner';
+   CREATE TRIGGER oracle_route_card_moved AFTER UPDATE OF project_id, archived_at ON tasks
+   WHEN OLD.project_id IS NOT NEW.project_id OR (OLD.archived_at IS NULL AND NEW.archived_at IS NOT NULL)
+   BEGIN
+     UPDATE oracle_routes SET state = 'released', reason = 'card_changed', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+       WHERE task_id = NEW.id AND state <> 'released';
+   END;`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

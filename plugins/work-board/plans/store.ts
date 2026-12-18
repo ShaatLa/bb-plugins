@@ -9,7 +9,7 @@ import { isNotStarted } from "../shared/status-roles";
 import { isClosedStatus, planningStatusOf } from "../shared/workflow-policy";
 import { statusLabel } from "../shared/statuses.js";
 import { planningOffMessage, planningOn, planningRequired } from "../shared/project-settings";
-import { isPaused, submitRefusal } from "./pause";
+import { isPaused, pausedOnOracle, submitRefusal } from "./pause";
 import { refreshIterationQuestionCopy } from "./iteration-question-copy";
 import type { OracleSnapshot } from "../structured/oracle";
 import { PLAN_MECHANICAL_HINT, refusePlanIteration, ensurePlanIterationHold } from "./iteration-limit";
@@ -316,7 +316,7 @@ export function createPlanStore(db: Database, tasks: TasksStore, recapNotes?: Re
     if (version !== undefined && version !== row.version && !requested)
       throw new Error(`Plan version ${version} does not exist; the current version is ${row.version}`);
     const source = requested ?? versionRow(taskId, row.version)!;
-    return { ...headOf(row), paused: isPaused(db, taskId), requested: { ...versionOf(source), body: source.body } };
+    return { ...headOf(row), paused: isPaused(db, taskId), ...(isPaused(db, taskId) && pausedOnOracle(db, taskId) ? { pausedOnOracle: true } : {}), requested: { ...versionOf(source), body: source.body } };
   }
 
   function listVersions(taskId: string) {

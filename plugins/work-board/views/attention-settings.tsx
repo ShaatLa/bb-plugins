@@ -164,14 +164,14 @@ function OracleControls({ projectId }: { projectId: string }) {
   };
   const commit = () => { if (draftProject && draftThread) void save(draftProject, draftThread.trim()); };
   return <div className="space-y-2 rounded-lg border border-border p-3 text-sm">
-    <div className="flex items-center justify-between gap-3"><div><div className="font-medium">Oracle session</div><div className="text-xs text-muted-foreground">Receives copies of decision questions in test mode.</div></div>
+    <div className="flex items-center justify-between gap-3"><div><div className="font-medium">Oracle session</div><div className="text-xs text-muted-foreground">Test: receives a copy of each decision question; you still decide. Autonomous: decision questions go to this session instead of you; it answers with the work_board_answer_oracle_question tool (not the CLI). Checks, permissions and approvals stay with you. A silent session stays assigned until you answer or take over.</div></div>
       <div className="flex flex-wrap gap-2"><select aria-label="Oracle BB project" value={draftProject ?? ""} onFocus={() => { void Promise.resolve().then(() => sdk.projects.list({ includePersonal: true })).then(setProjects, () => setError("Could not load BB projects")); }} onChange={event => { setDraftProject(event.target.value); setDraftThread(""); }}>
         <option value="">Choose project</option>{draftProject && !projects.some(project => project.id === draftProject) ? <option value={draftProject}>{draftProject}</option> : null}{projects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}
       </select>
       <ManagerPicker labelPrefix="Oracle thread" emptyLabel="No Oracle session" key={draftProject} projectId={draftProject || null} value={draftThread} disabled={!draftProject} onChange={id => { setDraftThread(id); if (id && draftProject) void save(draftProject, id); }} />
       <input aria-label="Oracle thread ID" value={draftThread} placeholder="thr_…" onChange={event => setDraftThread(event.target.value)} onBlur={commit} onKeyDown={event => { if (event.key === "Enter") commit(); }} />
       <Button size="sm" variant="outline" onClick={() => { setDraftThread(""); void save(null, null); }}>Clear</Button></div></div>
-    <label className="flex justify-between gap-3">Oracle mode <select aria-label="Oracle mode" value={query.data?.mode ?? "test"} onChange={() => { setError(""); void rpc.call("updateOracleMode", { projectId, mode: "test" }).then(() => query.refresh()).catch(e => setError(e instanceof Error ? e.message : "Could not save Oracle mode")); }}><option value="test">Test</option></select></label>
+    <label className="flex justify-between gap-3">Oracle mode <select aria-label="Oracle mode" value={query.data?.mode ?? "test"} onChange={event => { const mode = event.target.value === "autonomous" ? "autonomous" : "test"; setError(""); void rpc.call("updateOracleMode", { projectId, mode }).then(() => query.refresh()).catch(e => setError(e instanceof Error ? e.message : "Could not save Oracle mode")); }}><option value="test">Test</option><option value="autonomous">Autonomous</option></select></label>
     {error ? <p role="alert" className="text-xs text-destructive">{error}</p> : null}
   </div>;
 }

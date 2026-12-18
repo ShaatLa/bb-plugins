@@ -6,13 +6,19 @@ export const MAX_PAUSE_MS = 8 * 60 * 60_000;
 /** What a held or owner-question pause waits on now, as the UI links it. The stored `reason` is only a snapshot from when the pause began. */
 export const pauseTargetSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("task"), taskKey: z.string() }).strict(),
-  z.object({ kind: z.literal("question"), questionId: z.string(), label: z.string() }).strict(),
+  z.object({ kind: z.literal("question"), questionId: z.string(), label: z.string(), /** Who holds the question now; absent reads as the owner. */ assignee: z.enum(["owner", "oracle"]).optional() }).strict(),
 ]);
 export type PauseTarget = z.infer<typeof pauseTargetSchema>;
 
 /** A pause as the card meta and the detail view read it. `targets` is set only for held and owner_question pauses. */
 export const cardPauseSchema = z.object({ signal: z.string(), reason: z.string(), until: z.string().nullable(), targets: z.array(pauseTargetSchema).optional() }).strict();
 export type CardPause = z.infer<typeof cardPauseSchema>;
+
+/** Whom a question pause waits on, as the active assignees show it. */
+export function waitingOn(targets: readonly PauseTarget[]): string {
+  const holders = new Set(targets.map((target) => target.kind === "question" && target.assignee === "oracle" ? "oracle" : "owner"));
+  return holders.has("oracle") ? (holders.has("owner") ? "the owner and Oracle" : "Oracle") : "the owner";
+}
 
 /** The pause's reason as plain text: the items it waits on now, or the stored reason (with a note) when none is left. */
 export function pauseReasonText(pause: CardPause): string {
@@ -22,7 +28,7 @@ export function pauseReasonText(pause: CardPause): string {
   if (!targets.length) return pause.signal === "held" ? "Predecessor done — the pause ends within a minute." : "Answered — the pause ends within a minute.";
   return pause.signal === "held"
     ? `Waiting on ${targets.map((target) => target.kind === "task" ? target.taskKey : "").join(", ")}`
-    : `Waiting on the owner: ${targets.map((target) => target.kind === "question" ? target.label : "").join(", ")}`;
+    : `Waiting on ${waitingOn(targets)}: ${targets.map((target) => target.kind === "question" ? target.label : "").join(", ")}`;
 }
 
 export function formatLeft(until: string, now: number): string {

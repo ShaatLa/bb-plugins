@@ -25,7 +25,7 @@ export const syntheticPin = (change: Record<string, unknown> = {}) => grantHash(
 export const PARENT = "thr_parent";
 export const LEAD = "thr_lead";
 
-export interface DecisionChanges { /** How the stored answer record reads: owner app (default), written by an agent with the same author label, answered for the owner, by a session, missing or twice. */ record?: "owner" | "agent-mark" | "for-owner" | "session" | "missing" | "twice" | "other-author"; option?: string; revision?: number; answeredBy?: string | null; withdrawn?: boolean; superseded?: boolean; selected?: string[] }
+export interface DecisionChanges { /** How the stored answer record reads: owner app (default), written by an agent with the same author label, answered for the owner, by a session, missing or twice. */ record?: "owner" | "agent-mark" | "for-owner" | "session" | "missing" | "twice" | "other-author" | "oracle"; option?: string; revision?: number; answeredBy?: string | null; withdrawn?: boolean; superseded?: boolean; selected?: string[] }
 /** The owner's decision question as Work Board stores it (on any card), with changes for the cases that must not count. */
 export function insertDecision(env: Env, changes: DecisionChanges = {}, holderId?: string): string {
   const holder = holderId ? { id: holderId } : env.store.tasks.createTask({ projectId: env.tracker.id, title: "Decision card" });
@@ -42,7 +42,7 @@ export function insertDecision(env: Env, changes: DecisionChanges = {}, holderId
   env.db.prepare("DELETE FROM comments WHERE task_id=? AND body LIKE ?").run(holder.id, `%\nQuestion ID: ${SYN.decisionId}; revision:%`);
   const kind = changes.record ?? "owner";
   if (kind !== "missing" && payload.answeredBy) {
-    const body = [`Question: ${payload.prompt}`, "Answer: Close them", ...(kind === "for-owner" ? [`Answered by @thread:thr_manager for the owner`, "Owner request:", "> close them"] : []), ...(kind === "agent-mark" ? ["Answer source: agent"] : []), `Question ID: ${SYN.decisionId}; revision: ${payload.revision}`].join("\n");
+    const body = [`Question: ${payload.prompt}`, "Answer: Close them", ...(kind === "for-owner" ? [`Answered by @thread:thr_manager for the owner`, "Owner request:", "> close them"] : []), ...(kind === "agent-mark" ? ["Answer source: agent"] : []), ...(kind === "oracle" ? ["Answer source: oracle"] : []), `Question ID: ${SYN.decisionId}; revision: ${payload.revision}`].join("\n");
     for (let n = 0; n < (kind === "twice" ? 2 : 1); n++)
       env.store.tasks.createComment({ taskId: holder.id, kind: "system", authorName: kind === "other-author" ? "Someone else" : payload.answeredBy, ...(kind === "session" ? { threadId: "thr_agent" } : {}), body });
   }

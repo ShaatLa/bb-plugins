@@ -7,6 +7,7 @@ import { assignManager, currentManagerClaim, readManagerRow, registerManagerClai
 import { getModeRow, kindState } from "./modes";
 import { attentionService } from "./service";
 import { isSideChatShapedThread } from "../shared/side-chat";
+import { refreshOracleCard } from "../structured/oracle";
 
 interface AttemptRow { attempt_id: string; tracker_id: string; recipient_thread_id: string; started_at: string; error: string | null }
 
@@ -20,6 +21,14 @@ export function registerAttention(bb: BbPluginApi): void {
 export function attentionUiHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<PluginRpcHandlers<typeof tasksRpcContract>, "getOracleSettings" | "updateOracleBinding" | "updateOracleMode" | "getAttentionSettings" | "updateAttentionMode" | "updateAttentionManager" | "revertAttentionManagerClaim" | "resolveAttentionAttempt"> {
   const db = bb.storage.database();
   const oracleWrites = new Map<string, number>();
+  /** The cards whose questions Oracle holds now: a committed binding or mode change returns them to the owner, and their counts, label and attention follow. */
+  const oracleLive = (trackerId: string) => db.prepare<[string], { task_id: string }>("SELECT DISTINCT task_id FROM oracle_routes WHERE tracker_id=? AND state IN ('pending','assigned')").all(trackerId).map(row => row.task_id);
+  const oracleReturned = (trackerId: string, taskIds: string[]) => {
+    for (const taskId of taskIds) {
+      refreshOracleCard(bb, taskId);
+      bb.realtime.publish("tasks:changed", { taskId, projectId: trackerId });
+    }
+  };
   const service = attentionService(bb);
   const requireTracker = (projectId: string) => {
     const project = store.tasks.getProject(projectId);
@@ -29,8 +38,8 @@ export function attentionUiHandlers(bb: BbPluginApi, store: TasksApiStore): Pick
   return {
     getOracleSettings({ projectId }) {
       requireTracker(projectId);
-      const row = db.prepare<[string], { bb_project_id: string | null; thread_id: string | null }>("SELECT bb_project_id, thread_id FROM oracle_settings WHERE tracker_id=?").get(projectId);
-      return { bbProjectId: row?.bb_project_id ?? null, threadId: row?.thread_id ?? null, mode: "test" as const };
+      const row = db.prepare<[string], { bb_project_id: string | null; thread_id: string | null; mode: "test" | "autonomous" }>("SELECT bb_project_id, thread_id, mode FROM oracle_settings WHERE tracker_id=?").get(projectId);
+      return { bbProjectId: row?.bb_project_id ?? null, threadId: row?.thread_id ?? null, mode: row?.mode ?? ("test" as const) };
     },
     async updateOracleBinding({ projectId, bbProjectId, threadId }, context?: ExperimentalPluginRpcHandlerContext) {
       if (context?.experimental_caller.kind === "plugin") throw new Error("Only the owner app can change Oracle settings");
@@ -43,14 +52,18 @@ export function attentionUiHandlers(bb: BbPluginApi, store: TasksApiStore): Pick
         if (!thread || thread.id !== threadId || thread.projectId !== bbProjectId || thread.archivedAt != null || thread.deletedAt != null || thread.status === "stopping" || isSideChatShapedThread(thread)) throw new Error("Oracle thread is unavailable or belongs to another project");
       }
       if (oracleWrites.get(projectId) !== revision) throw new Error("Oracle selection was superseded by a later change");
+      const returned = oracleLive(projectId);
       db.prepare("INSERT INTO oracle_settings(tracker_id, bb_project_id, thread_id) VALUES (?, ?, ?) ON CONFLICT(tracker_id) DO UPDATE SET bb_project_id=excluded.bb_project_id, thread_id=excluded.thread_id").run(projectId, bbProjectId, threadId);
+      oracleReturned(projectId, returned);
       publishProjectsChanged(bb, projectId);
       return { ok: true as const };
     },
     updateOracleMode({ projectId, mode }, context?: ExperimentalPluginRpcHandlerContext) {
       if (context?.experimental_caller.kind === "plugin") throw new Error("Only the owner app can change Oracle settings");
       requireTracker(projectId);
+      const returned = oracleLive(projectId);
       db.prepare("INSERT INTO oracle_settings(tracker_id, mode) VALUES (?, ?) ON CONFLICT(tracker_id) DO UPDATE SET mode=excluded.mode").run(projectId, mode);
+      oracleReturned(projectId, returned);
       publishProjectsChanged(bb, projectId);
       return { ok: true as const };
     },

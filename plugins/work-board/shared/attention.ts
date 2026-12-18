@@ -68,14 +68,14 @@ const settingsSchema = z.object({
 export const attentionUiMethods = {
   getOracleSettings: {
     input: z.object({ projectId: trackerProjectId }).strict(),
-    output: z.object({ bbProjectId: z.string().nullable(), threadId: z.string().nullable(), mode: z.literal("test") }).strict(),
+    output: z.object({ bbProjectId: z.string().nullable(), threadId: z.string().nullable(), mode: z.enum(["test", "autonomous"]) }).strict(),
   },
   updateOracleBinding: {
     input: z.object({ projectId: trackerProjectId, bbProjectId: z.string().regex(/^proj_[A-Za-z0-9_-]+$/).nullable(), threadId: z.string().regex(/^thr_[A-Za-z0-9_-]+$/).nullable() }).strict(),
     output: z.object({ ok: z.literal(true) }).strict(),
   },
   updateOracleMode: {
-    input: z.object({ projectId: trackerProjectId, mode: z.literal("test") }).strict(),
+    input: z.object({ projectId: trackerProjectId, mode: z.enum(["test", "autonomous"]) }).strict(),
     output: z.object({ ok: z.literal(true) }).strict(),
   },
   getAttentionSettings: {

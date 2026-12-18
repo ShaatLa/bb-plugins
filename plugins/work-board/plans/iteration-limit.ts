@@ -145,10 +145,31 @@ export function projectIterationHolds(db: Database, tasks: TasksStore, projectId
   });
 }
 
-export function answerIterationQuestion(db: Database, tasks: TasksStore, hold: Hold, revision: number, option: string) {
+/** Who decides: the owner app, or the verified Oracle path (the attribution is carried by the question, the status history and the comment). */
+export type IterationActor = { name: string; oracle: boolean };
+const OWNER_APP: IterationActor = { name: "Owner app", oracle: false };
+/** The lines that make the saved answer record: the Oracle marker only for the verified path. */
+const answerRecord = (actor: IterationActor, questionId: string, revision: number, replacesOracle = false) =>
+  actor.oracle ? `\nAnswer source: oracle\nQuestion ID: ${questionId}; revision: ${revision}`
+    // An owner answer that replaces Oracle's carries the same revision marker, without the Oracle source line, so the list finds the exact record.
+    : replacesOracle ? `\nQuestion ID: ${questionId}; revision: ${revision}` : "";
+
+/**
+ * `recorded` runs right after the answer is saved and before any status move it causes, so the verified Oracle answer and its provenance are
+ * recorded while the route is still live: a Close answer moves the card to a closed status, and that move retires the route.
+ */
+export function answerIterationQuestion(db: Database, tasks: TasksStore, hold: Hold, revision: number, option: string, actor: IterationActor = OWNER_APP, recorded?: (saved: TaskQuestion) => void) {
   const current = currentDecision(db, tasks, hold.task_id), question = readQuestion(db, hold.question_id);
   if (hold.retired) throw new Error("This plan iteration decision was retired; it cannot be answered");
   if (![hold.cut_option_id, hold.split_option_id, hold.reduce_option_id, hold.cancel_option_id].includes(option)) throw new Error("Choose an available plan iteration decision");
+  // The owner repeating Oracle's own choice is a deliberate takeover: it is recorded under the owner's name and applies nothing again.
+  if (!actor.oracle && question.answeredBy === "Oracle" && question.selectedOptionIds[0] === option && question.revision === revision) {
+    const now = new Date(Math.max(Date.now(), Date.parse(question.updatedAt) + 1)).toISOString();
+    const next = questionSchema.parse({ ...question, answeredBy: actor.name, revision: revision + 1, updatedAt: now, history: [...question.history, questionSnapshot(question)] });
+    writeQuestion(db, next);
+    const comment = tasks.createComment({ taskId: hold.task_id, kind: "system", authorName: actor.name, body: `Plan iteration limit: the owner replaced the Oracle answer with the same choice; nothing is applied again.\nQuestion ID: ${next.id}; revision: ${next.revision}` });
+    return { question: next, commentId: comment.id };
+  }
   if (question.selectedOptionIds[0] === option && (question.revision === revision || question.revision === revision + 1)) return { question, commentId: null };
   if (hold.terminal_outcome) throw new Error("This decision has already been applied and cannot be changed");
   if (!current || current.hold.id !== hold.id || current.hold.choice === "grant" || current.hold.choice === "withdrawn" ||
@@ -159,9 +180,10 @@ export function answerIterationQuestion(db: Database, tasks: TasksStore, hold: H
   // An immediate change can share the previous answer's clock tick.
   const now = new Date(Math.max(Date.now(), Date.parse(question.updatedAt) + 1)).toISOString();
   const next = questionSchema.parse({
-    ...question, selectedOptionIds: [option], answeredBy: "Owner app", revision: revision + 1, updatedAt: now,
+    ...question, selectedOptionIds: [option], answeredBy: actor.name, revision: revision + 1, updatedAt: now,
     history: [...question.history, questionSnapshot(question)],
   });
+  const decider = actor.oracle ? "oracle" : "owner";
   const terminal = option === hold.reduce_option_id ? "reduce" : option === hold.cancel_option_id ? "cancel" : null;
   if (terminal) {
     const task = tasks.getTask(hold.task_id)!;
@@ -171,16 +193,17 @@ export function answerIterationQuestion(db: Database, tasks: TasksStore, hold: H
     const plan = readPlan(db, hold.task_id)!;
     db.prepare("UPDATE plan_iteration_holds SET terminal_outcome=?, reset_version=? WHERE id=?").run(terminal, terminal === "reduce" ? plan.version : null, hold.id);
     writeQuestion(db, next);
-    if (status && status !== task.status) tasks.updateTask(task.id, { status, authorName: "Owner app", statusLog: { by: "Owner app", cause: terminal === "reduce" ? "reduce the plan" : "do not do the card" } });
+    recorded?.(next);
+    if (status && status !== task.status) tasks.updateTask(task.id, { status, authorName: actor.name, statusLog: { by: actor.name, cause: terminal === "reduce" ? "reduce the plan" : "do not do the card" } });
     if (terminal === "cancel") expectCloseNotice(task.id);
     // The decision event is routed to the sessions that act on it when the notices are drained; Reduce has no separate notice.
     if (hold.choice === null) {
-      db.prepare("UPDATE plan_iteration_notices SET state='routed', next_at=NULL, decision=?, question_revision=? WHERE notice_id=?").run(terminal, next.revision, hold.id);
+      db.prepare("UPDATE plan_iteration_notices SET state='routed', next_at=NULL, decision=?, question_revision=?, decider=? WHERE notice_id=?").run(terminal, next.revision, decider, hold.id);
     } else {
-      db.prepare(`INSERT INTO plan_iteration_notices (notice_id,hold_id,project_id,task_id,task_key,state,decision,question_revision,changed_answer,created_at)
-        VALUES (?,?,?,?,?,'routed',?,?,1,?)`).run(`${question.id}:${next.revision}`, hold.id, hold.project_id, hold.task_id, task.key, terminal, next.revision, now);
+      db.prepare(`INSERT INTO plan_iteration_notices (notice_id,hold_id,project_id,task_id,task_key,state,decision,question_revision,changed_answer,created_at,decider)
+        VALUES (?,?,?,?,?,'routed',?,?,1,?,?)`).run(`${question.id}:${next.revision}`, hold.id, hold.project_id, hold.task_id, task.key, terminal, next.revision, now, decider);
     }
-    const comment = tasks.createComment({ taskId: task.id, kind: "system", authorName: "Owner app", body: terminal === "reduce" ? "Plan iteration limit: cut the plan to the minimum and revise it." : "Plan iteration limit: do not do the card; canceled." });
+    const comment = tasks.createComment({ taskId: task.id, kind: "system", authorName: actor.name, body: (terminal === "reduce" ? "Plan iteration limit: cut the plan to the minimum and revise it." : "Plan iteration limit: do not do the card; canceled.") + answerRecord(actor, question.id, next.revision, question.answeredBy === "Oracle") });
     return { question: next, commentId: comment.id, terminal };
   }
   const choice = option === hold.cut_option_id ? "cut" : "split";
@@ -190,18 +213,19 @@ export function answerIterationQuestion(db: Database, tasks: TasksStore, hold: H
   const saver = choice === "cut" ? current.hold.blocked_saver : null;
   if (current.hold.choice === null) {
     // Reuse the initial row: a pending pre-upgrade question keeps its delivery identity, and the answer uses the routed delivery.
-    db.prepare("UPDATE plan_iteration_notices SET state='routed', next_at=NULL, decision=?, question_revision=?, additional_versions=?, saver_thread=? WHERE notice_id=?")
-      .run(choice, next.revision, choice === "cut" ? current.ceiling : null, saver, hold.id);
+    db.prepare("UPDATE plan_iteration_notices SET state='routed', next_at=NULL, decision=?, question_revision=?, additional_versions=?, saver_thread=?, decider=? WHERE notice_id=?")
+      .run(choice, next.revision, choice === "cut" ? current.ceiling : null, saver, decider, hold.id);
   } else {
     db.prepare(`INSERT INTO plan_iteration_notices
-      (notice_id,hold_id,project_id,task_id,task_key,state,decision,question_revision,changed_answer,additional_versions,saver_thread,created_at)
-      VALUES (?,?,?,?,?,'routed',?,?,1,?,?,?)`).run(`${question.id}:${next.revision}`, hold.id, hold.project_id, hold.task_id,
-        current.taskKey, choice, next.revision, choice === "cut" ? current.ceiling : null, saver, now);
+      (notice_id,hold_id,project_id,task_id,task_key,state,decision,question_revision,changed_answer,additional_versions,saver_thread,created_at,decider)
+      VALUES (?,?,?,?,?,'routed',?,?,1,?,?,?,?)`).run(`${question.id}:${next.revision}`, hold.id, hold.project_id, hold.task_id,
+        current.taskKey, choice, next.revision, choice === "cut" ? current.ceiling : null, saver, now, decider);
   }
   writeQuestion(db, next);
+  recorded?.(next);
   const comment = tasks.createComment({
-    taskId: hold.task_id, kind: "system", authorName: "Owner app",
-    body: iterationDecisionCopy(current.language, choice, current.ceiling, allowance, current.origin),
+    taskId: hold.task_id, kind: "system", authorName: actor.name,
+    body: iterationDecisionCopy(current.language, choice, current.ceiling, allowance, current.origin) + answerRecord(actor, question.id, next.revision, question.answeredBy === "Oracle"),
   });
   return { question: next, commentId: comment.id };
 }

@@ -1,7 +1,7 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { inPilotScope, projectPolicies, staleRows } from "../attention/observe";
 import { endPauses, expireDuePauses, pauseMode, startSignalPause, type PauseRow } from "./store";
-import { UNANSWERED_QUESTION } from "../db/waiting-on-owner";
+import { ORACLE_HELD, UNANSWERED_QUESTION } from "../db/waiting-on-owner";
 import { doneSql } from "../db/status-sql";
 import { drainPauseExpiryNotices } from "./expiry";
 import { beginHandoff } from "../active-limit/background-episodes";
@@ -42,8 +42,10 @@ export async function sweepPauseSignals(bb: BbPluginApi): Promise<void> {
         if (present && !existing) {
           const detail = signal === "held"
             ? db.prepare<[string], { value: string }>(`SELECT p.prefix || '-' || b.number AS value FROM task_dependencies d JOIN tasks b ON b.id=d.blocking_task_id JOIN projects p ON p.id=b.project_id WHERE d.task_id=? AND NOT ${doneSql("b", "p")} LIMIT 1`).get(card.id)?.value
-            : db.prepare<[string], { value: string }>(`SELECT q.id AS value FROM task_questions q WHERE q.task_id=? AND ${UNANSWERED_QUESTION} LIMIT 1`).get(card.id)?.value;
-          startSignalPause(db, card.id, signal, "system", signal === "held" ? `waiting on ${detail ?? "a predecessor"}` : `waiting on owner question ${detail ?? "unknown"}`, true);
+            : db.prepare<[string], { value: string }>(`SELECT q.id AS value FROM task_questions q WHERE q.task_id=? AND ${UNANSWERED_QUESTION} ORDER BY ${ORACLE_HELD} LIMIT 1`).get(card.id)?.value;
+          // The stored signal stays owner_question; the reason names who holds the question when the pause begins.
+          const holder = signal === "owner_question" && detail && db.prepare<[string], { one: number }>(`SELECT 1 AS one FROM task_questions q WHERE q.id=? AND ${ORACLE_HELD}`).get(detail) ? "Oracle" : "owner";
+          startSignalPause(db, card.id, signal, "system", signal === "held" ? `waiting on ${detail ?? "a predecessor"}` : `waiting on ${holder} question ${detail ?? "unknown"}`, true);
         }
         if (!present && existing) endPauses(db, card.id, "signal_cleared", "system", { signal });
       }

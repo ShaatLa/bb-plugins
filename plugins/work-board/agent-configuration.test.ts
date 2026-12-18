@@ -150,6 +150,19 @@ it("publishes and executes typed DoD authorizations through the resolved catalog
   } finally { await harness.dispose(); }
 });
 
+it("registers the Oracle answer tool and rejects an unassigned caller", async () => {
+  const { harness, catalog } = await fixture();
+  try {
+    const registered = harness.registrations.agentTools.find(t => t.name === "work_board_answer_oracle_question");
+    expect(registered).toBeDefined();
+    const tool = (await catalog()).find(t => t.name === "work_board_answer_oracle_question")!;
+    const parsed = tool.parse({ cardId: "example-card", questionId: "example-question", revision: 1, answerText: "Answer" });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) throw new Error(parsed.error);
+    expect(await tool.execute(parsed.value, { threadId: worker, projectId, signal: new AbortController().signal })).toMatchObject({ isError: true });
+  } finally { await harness.dispose(); }
+});
+
 it("keeps required workflows and reachable topic references in the entry skill", () => {
   const read = (file: string) => readFileSync(new URL("./skills/work-board/" + file, import.meta.url), "utf8");
   const entry = read("SKILL.md");

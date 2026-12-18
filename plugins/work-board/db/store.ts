@@ -675,6 +675,8 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     // A deletion move reads the old status under the project as it was; the new status under the project as it is.
     const was = isClosedStatus(source ?? project, task.status);
     const now = isClosedStatus(project, status);
+    // Closing ends Oracle's authority over the card's questions in the same write; the saved answer and its provenance stay.
+    if (!was && now) db.prepare("UPDATE oracle_routes SET state='released', reason='card_closed', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE task_id=? AND state<>'released'").run(task.id);
     if (!was && now) pendingClosures.push(closures.open(task.id, closerThreadId ?? null, project.archiveThreadsOnClose !== "off"));
     else if (was && !now) closures.reopen(task.id);
   }
@@ -1070,6 +1072,9 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
       for (const row of db.prepare<[string], { id: string }>("SELECT id FROM tasks WHERE project_id=?").all(id)) {
         const task = requireTask(row.id);
         if (movedIds.includes(task.id)) continue;
+        // A retained status that the new roles make closed ends Oracle's authority over the card, exactly as a status move into it would.
+        if (!isClosedStatus(current, task.status) && isClosedStatus(updatedProject, task.status))
+          db.prepare("UPDATE oracle_routes SET state='released', reason='card_closed', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE task_id=? AND state<>'released'").run(task.id);
         const refusal = dodCompletionRefusal(db, task, current, updatedProject, task.status);
         if (refusal) throw new Error(refusal);
         if (completionRolesChanged) revokeDodOverrideGrants(db, task.id);
@@ -1551,7 +1556,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     const waitingOrder = filters.waitingOnOwner && (!filters.sort || filters.sort === "manual");
     const sort = waitingOrder ? "newest" : filters.sort ?? "manual";
     // Question edits can change waiting order without changing the task-list revision.
-    const questionRevision = filters.waitingOnOwner ? JSON.stringify([db.prepare("SELECT id, json_extract(payload, '$.revision') AS revision FROM task_questions ORDER BY id").all(), db.prepare("SELECT question_id FROM task_question_holds ORDER BY question_id").all()]) : "";
+    const questionRevision = filters.waitingOnOwner ? JSON.stringify([db.prepare("SELECT id, json_extract(payload, '$.revision') AS revision FROM task_questions ORDER BY id").all(), db.prepare("SELECT question_id FROM task_question_holds ORDER BY question_id").all(), db.prepare("SELECT question_id, revision, state FROM oracle_routes WHERE state IN ('pending', 'assigned') ORDER BY question_id").all()]) : "";
     const fingerprint = taskQueryFingerprint(filters, sort);
     const baseQuery = filters.waitingOnOwner ? createHash("sha256").update(fingerprint).update(questionRevision).digest("base64url") : fingerprint;
     const query = filters.staleStatus ? createHash("sha256").update(baseQuery).update(String(parameters.staleIds)).digest("base64url") : baseQuery;

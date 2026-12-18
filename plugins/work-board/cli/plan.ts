@@ -225,7 +225,7 @@ export function planCommands(deps: PlanCliDeps) {
           const recap = plan.recap;
           const missing = recapAdvisory(task.key, plan);
           return [
-            `Plan v${plan.version} · ${plan.state}${plan.paused ? " · waiting for the owner's decision" : ""} · updated ${plan.updatedAt} by ${plan.updatedBy.name}${plan.noteCounts.open ? ` · ${plan.noteCounts.open} open note${plan.noteCounts.open === 1 ? "" : "s"}` : ""}`,
+            `Plan v${plan.version} · ${plan.state}${plan.paused ? (plan.pausedOnOracle ? " · waiting for Oracle" : " · waiting for the owner's decision") : ""} · updated ${plan.updatedAt} by ${plan.updatedBy.name}${plan.noteCounts.open ? ` · ${plan.noteCounts.open} open note${plan.noteCounts.open === 1 ? "" : "s"}` : ""}`,
             `Next edit: --base-version ${plan.version}`,
             ...(recap ? [missing ?? `Overview r${recap.revision}: ${recapStateText(recap)}`] : []),
             ...(historical ? [`Showing historical v${plan.requested.version} (${plan.requested.summary}); do not use it as a base version`] : []),
@@ -551,14 +551,14 @@ export function planCommands(deps: PlanCliDeps) {
       run(input) {
         return guard(async () => {
           const task = await resolveTask(domain, input.positionals["key-or-id"]);
-          const { reviews, paused } = tasksRpcContract.listPlanReviews.output.parse(await domain.listPlanReviews({ taskId: task.id }));
-          if (input.options.json) return JSON.stringify({ taskKey: task.key, paused, reviews });
+          const { reviews, paused, pausedOnOracle } = tasksRpcContract.listPlanReviews.output.parse(await domain.listPlanReviews({ taskId: task.id }));
+          if (input.options.json) return JSON.stringify({ taskKey: task.key, paused, ...(pausedOnOracle ? { pausedOnOracle } : {}), reviews });
           const rows = table(
             ["VERSION", "REVIEWER", "SUBMITTED", "OUTCOME", "DECIDED", "BY"],
             reviews.map((review) => [`v${review.version}`, review.reviewer.kind === "thread" ? review.reviewer.threadId! : "owner", review.submittedAt, review.outcome, review.decidedAt ?? "-", review.decidedBy ?? "-"]),
             "(none)",
           );
-          return paused ? `Waiting for the owner's decision: the review is paused until it is settled.\n${rows}` : rows;
+          return paused ? `Waiting for ${pausedOnOracle ? "Oracle's open decision" : "the owner's decision"}: the review is paused until it is settled.\n${rows}` : rows;
         });
       },
     }),

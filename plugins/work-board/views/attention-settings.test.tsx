@@ -145,6 +145,23 @@ it("shows Oracle mode write errors inline", async () => {
   } finally { cleanup(); await harness.dispose(); }
 });
 
+it("saves the Autonomous Oracle mode, describes the answer tool, and reads the mode back", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+  try {
+    const store = createStore(bb);
+    registerTasksApi(bb, store);
+    const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
+    const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)]));
+    const settings = renderSlot(app.settingsSections[0]!, {}, { rpc, sdk: { threads: { list: async () => [] } } });
+    const mode = await settings.findByRole("combobox", { name: "Oracle mode" }) as HTMLSelectElement;
+    expect([...mode.options].map(option => option.value)).toEqual(["test", "autonomous"]);
+    expect(settings.container.textContent).toContain("work_board_answer_oracle_question");
+    fireEvent.change(mode, { target: { value: "autonomous" } });
+    await waitFor(async () => expect(await harness.callRpc("getOracleSettings", { projectId: project.id })).toMatchObject({ mode: "autonomous" }));
+    await waitFor(() => expect(mode.value).toBe("autonomous"));
+  } finally { cleanup(); await harness.dispose(); }
+});
+
 function threadSummary(overrides: Parameters<typeof makeThreadResponse>[0]) {
   return {
     ...makeThreadResponse(overrides),

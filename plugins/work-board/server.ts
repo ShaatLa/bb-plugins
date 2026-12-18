@@ -36,6 +36,8 @@ import { sweepActiveLimits } from "./active-limit";
 import { registerActiveCardGate } from "./active-limit/gate-rpc";
 import { registerCloseApprovedAttemptTool } from "./active-limit/resolution/tool";
 import { registerCloseGrantTool } from "./active-limit/resolution/grant-tool";
+import { onThreadFailed, onThreadGone } from "./structured/oracle";
+import { registerOracleAnswerTool } from "./structured/oracle-tool";
 import { registerStaffing } from "./staffing";
 import { recoverScheduledStarts, sweepScheduledStarts } from "./schedule/service";
 import { samplePauses } from "./pause/sample";
@@ -82,6 +84,11 @@ export default async function plugin(bb: BbPluginApi) {
   registerActiveCardGate(bb, store);
   registerCloseApprovedAttemptTool(bb, store);
   registerCloseGrantTool(bb, store);
+  // Autonomous Oracle: the native answer tool, the host's lifecycle announcements, and one recovery pass per activation. No timers and no polling.
+  const oracle = registerOracleAnswerTool(bb, store);
+  for (const event of ["thread.archived", "thread.deleted"] as const) bb.events.on(event, ({ thread }) => onThreadGone(bb, thread, event === "thread.archived" ? "archived" : "deleted"));
+  bb.events.on("thread.failed", ({ thread }) => onThreadFailed(bb, thread));
+  void oracle.recoverOracleRoutes().catch((error: unknown) => bb.log.warn(`Oracle recovery failed: ${String(error)}`));
   registerStaffing(bb, store);
   registerPublicApi(bb, store.tasks);
   registerMentions(bb, store);

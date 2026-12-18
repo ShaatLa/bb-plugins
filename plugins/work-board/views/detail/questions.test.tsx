@@ -12,6 +12,8 @@ import { readAnswerDraft } from "./answer-draft";
 import { createStore, registerTasksApi } from "../../api";
 import { tasksRpcContract, type TaskQuestion } from "../../shared/contract";
 import { createStructuredStore } from "../../structured/store";
+import { ORACLE_ANSWER_TOOL } from "../../structured/oracle";
+import { registerOracleAnswerTool } from "../../structured/oracle-tool";
 import { refreshCheckFlow } from "../../db/check-flow";
 import { taskTab } from "../../test-fixtures.js";
 import { stubDetailWidth } from "./test-width.js";
@@ -107,6 +109,71 @@ it("moves an answered iteration decision into Earlier and opens it from the Plan
   const { questions: [changed] } = await rpc.listQuestions!({ taskId: task.id }) as { questions: TaskQuestion[] };
   expect(changed).toMatchObject({ id: initial!.id, revision: initial!.revision + 2, options: initial!.options });
   expect(within(questions).queryByRole("button", { name: "Edit question" })).toBeNull();
+});
+
+/** Binds an autonomous Oracle to the fixture tracker and returns a caller of the native answer tool; the route is marked accepted without any live send. */
+function oracle(f: ReturnType<typeof setup>) {
+  const harness = harnesses.at(-1)!;
+  const db = f.bb.storage.database();
+  db.prepare("INSERT INTO oracle_settings(tracker_id, bb_project_id, thread_id, mode) VALUES (?, 'proj_questions', 'thr_oracle', 'autonomous')").run(f.project.id);
+  registerOracleAnswerTool(f.bb, f.store);
+  const tool = harness.inspection.registrations.agentTools.find(({ name }) => name === ORACLE_ANSWER_TOOL)!;
+  return {
+    accept: () => db.prepare("UPDATE oracle_routes SET delivery='accepted', state='assigned' WHERE state='pending'").run(),
+    answer: (input: Record<string, unknown>) => tool.execute({ cardId: f.task.id, ...input } as never, { threadId: "thr_oracle", projectId: "proj_questions", signal: new AbortController().signal } as never) as Promise<{ isError?: boolean }>,
+  };
+}
+
+it("shows Oracle's wait and lets the owner take over an unchanged Oracle answer in the ordinary form", async () => {
+  const f = setup();
+  const o = oracle(f);
+  const { question } = await f.structured.handlers.createQuestion({ taskId: f.task.id, kind: "decision", askedByThread: null, prompt: "Pick a layout?", mode: "single", options: ["Compact", "Spacious"] });
+  o.accept();
+  const waiting = renderSlot(app.navPanels[0]!, { subPath: `task/${f.task.key}` }, { rpc: f.rpc });
+  expect((await waiting.findByText(/Waiting for Oracle/)).textContent).toMatch(/Waiting for Oracle/);
+  cleanup();
+  expect((await o.answer({ questionId: question.id, revision: 1, selectedOptionIds: [question.options[0]!.id] })).isError).toBeUndefined();
+  const slot = renderSlot(app.navPanels[0]!, { subPath: `task/${f.task.key}` }, { rpc: f.rpc });
+  const take = await slot.findByRole("button", { name: "Take over answer" });
+  expect(take).toHaveProperty("disabled", false);
+  fireEvent.click(take);
+  await waitFor(() => expect(f.structured.listQuestions(f.task.id)[0]).toMatchObject({ answeredBy: "You", selectedOptionIds: [question.options[0]!.id], revision: 3 }));
+  expect(f.bb.storage.database().prepare("SELECT state FROM oracle_routes").get()).toEqual({ state: "released" });
+});
+
+function limited(f: ReturnType<typeof setup>) {
+  f.store.tasks.updateProject(f.project.id, { planning: "optional", planFreeze: "on", maxPlanIterations: 1 });
+  const author = { kind: "agent", name: "Planner", threadId: "thr_example" };
+  const write = (baseVersion: number) => f.rpc.saveTaskPlan!({ taskId: f.task.id, op: "replace", baseVersion, author, summary: "Plan", body: `Plan ${baseVersion}`, editKind: "defect" });
+  return async () => {
+    await write(0);
+    await f.rpc.setTaskPlanState!({ taskId: f.task.id, state: "approved", author: { kind: "person", name: "You", threadId: null } });
+    expect(await write(1)).toMatchObject({ error: { code: "plan_iteration_limit" } });
+  };
+}
+
+it.each([["allow", /^allow \d+ more plan revisions?/i], ["reduce", /reduce|minimum/i]])("lets the owner take over Oracle's %s decision in the iteration form without repeating its outcome", async (_name, option) => {
+  const f = setup();
+  const o = oracle(f);
+  await limited(f)();
+  o.accept();
+  const { questions: [asked] } = await f.rpc.listQuestions!({ taskId: f.task.id }) as { questions: Array<TaskQuestion & { oracle?: { state: string } }> };
+  expect(asked!.oracle).toMatchObject({ state: "assigned" });
+  const waiting = renderSlot(app.navPanels[0]!, { subPath: `task/${f.task.key}` }, { rpc: f.rpc });
+  expect((await within(await waiting.findByRole("region", { name: "Questions" })).findByText(/Waiting for Oracle/)).textContent).toMatch(/off your list/);
+  cleanup();
+  const chosen = asked!.options.find(candidate => option.test(candidate.label))!;
+  expect((await o.answer({ questionId: asked!.id, revision: 1, selectedOptionIds: [chosen.id] })).isError).toBeUndefined();
+  const notices = () => f.bb.storage.database().prepare("SELECT COUNT(*) AS n FROM plan_iteration_notices").get();
+  const noticesBefore = notices();
+  const slot = renderSlot(app.navPanels[0]!, { subPath: `task/${f.task.key}` }, { rpc: f.rpc });
+  const questions = await slot.findByRole("region", { name: "Questions" });
+  const earlier = questions.querySelector("details");
+  if (earlier && !earlier.open) fireEvent.click(earlier.querySelector("summary")!);
+  expect((await within(questions).findByText(/Answered by/)).textContent).toMatch(/Oracle/);
+  fireEvent.click(await within(questions).findByRole("button", { name: "Take over answer" }));
+  await waitFor(async () => expect(((await f.rpc.listQuestions!({ taskId: f.task.id })) as { questions: TaskQuestion[] }).questions[0]).toMatchObject({ answeredBy: "Owner app", selectedOptionIds: [chosen.id], revision: 3 }));
+  expect(notices()).toEqual(noticesBefore);
 });
 
 describe("question and evidence UI", () => {

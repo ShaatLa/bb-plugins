@@ -1,6 +1,6 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
-import { RECAP_WAITING, UNANSWERED_QUESTION } from "../db/waiting-on-owner";
+import { OWNER_QUESTION, RECAP_WAITING, UNANSWERED_QUESTION } from "../db/waiting-on-owner";
 import { recapGateHold } from "../plans/recap-gate";
 import { activeStart, cardFacts, unfinishedPredecessors } from "../schedule/store";
 import { unsettledQueueDelivery } from "./queue-starts";
@@ -33,6 +33,8 @@ export function autoCardBlock(db: Database, tasks: TasksApiStore["tasks"], taskI
   if (failed && Date.parse(failed.updated_at) > nowMs - AUTO_RETRY_MS) return "the last automatic send of this stay failed; it is tried again after a pause";
   if (stay && db.prepare<[string, string], { one: number }>("SELECT 1 AS one FROM queue_starts WHERE task_id=? AND stay=? AND state='sent'").get(taskId, stay)) return "the card was already started in this stay";
   if (db.prepare<[string, string], { one: number }>("SELECT 1 AS one FROM task_pauses WHERE task_id=? AND applied=1 AND signal<>'held' AND (until IS NULL OR until>?) LIMIT 1").get(taskId, new Date(nowMs).toISOString())) return "the card is paused";
-  if (db.prepare<[string], { one: number }>(`SELECT 1 AS one FROM tasks t WHERE t.id=? AND (EXISTS (SELECT 1 FROM task_questions q WHERE q.task_id=t.id AND ${UNANSWERED_QUESTION}) OR ${RECAP_WAITING})`).get(taskId)) return "the card waits for an owner decision";
+  if (db.prepare<[string], { one: number }>(`SELECT 1 AS one FROM tasks t WHERE t.id=? AND (EXISTS (SELECT 1 FROM task_questions q WHERE q.task_id=t.id AND ${OWNER_QUESTION}) OR ${RECAP_WAITING})`).get(taskId)) return "the card waits for an owner decision";
+  // Pending but not the owner's: Oracle holds the open decision, and the start still waits for it.
+  if (db.prepare<[string], { one: number }>(`SELECT 1 AS one FROM task_questions q WHERE q.task_id=? AND ${UNANSWERED_QUESTION}`).get(taskId)) return "the card waits for an Oracle decision";
   return null;
 }

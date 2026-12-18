@@ -341,6 +341,8 @@ function QuestionAnswer({
     JSON.stringify([...selected].sort()) ===
       JSON.stringify([...question.selectedOptionIds].sort()) &&
     answerText === question.answerText;
+  // Oracle's saved answer can be kept as it is and taken over: the same choice is saved again under the owner's name.
+  const takeover = question.answeredBy === "Oracle";
   return (
     <div className="space-y-2 rounded-md border border-border p-3">
     {replacement}
@@ -424,6 +426,12 @@ function QuestionAnswer({
       {question.answeredBy ? (
         <p className="text-xs text-muted-foreground">
           Answered by <AnswerAuthor name={question.answeredBy} />
+          {question.oracle?.state === "answered" ? " · you can change it, or save it again to take it over" : null}
+        </p>
+      ) : null}
+      {!question.answeredBy && question.oracle && question.oracle.state !== "answered" ? (
+        <p className="text-xs text-muted-foreground" role="status">
+          {question.oracle.state === "pending" ? "Being sent to Oracle" : "Waiting for Oracle"} · <ActorLabel name="Oracle" threadId={question.oracle.threadId} />. It is off your list; answer here at any time and your answer wins.
         </p>
       ) : null}
       {!question.answeredBy &&
@@ -435,7 +443,7 @@ function QuestionAnswer({
       <div className="flex flex-wrap gap-2">
         <Button
           size="sm"
-          disabled={(unchanged && !files.length) || saving || (other && !answerText) || (files.length > 0 && !selected.length && !answerText)}
+          disabled={(unchanged && !files.length && !takeover) || saving || (other && !answerText) || (files.length > 0 && !selected.length && !answerText)}
           onClick={async () => {
             setSaving(true);
             try {
@@ -449,7 +457,7 @@ function QuestionAnswer({
             }
           }}
         >
-          Save answer
+          {takeover && unchanged ? "Take over answer" : "Save answer"}
         </Button>
         <Button
           size="sm"
@@ -503,10 +511,25 @@ function IterationAnswer({ question, decision, onSave, onError }: {
 }) {
   const [selected, setSelected] = useState(question.selectedOptionIds[0]);
   const [saving, setSaving] = useState(false);
+  const byOracle = question.answeredBy === "Oracle";
+  const takeOver = async (option: string) => {
+    setSaving(true);
+    try { await onSave(option); } catch (error) { onError(errorMessage(error)); }
+    finally { setSaving(false); }
+  };
   return (
     <fieldset className="space-y-2 rounded-md border border-border p-3" aria-label={question.prompt} disabled={saving}>
       <p className="text-sm font-medium"><LinkedText text={question.prompt} /></p>
-      {!decision ? <p className="text-sm">{answerOf(question) || "Decision unavailable"}</p> : <>
+      {!question.answeredBy && question.oracle && question.oracle.state !== "answered" ? (
+        <p className="text-xs text-muted-foreground" role="status">
+          {question.oracle.state === "pending" ? "Being sent to Oracle" : "Waiting for Oracle"} · <ActorLabel name="Oracle" threadId={question.oracle.threadId} />. It is off your list; answer here at any time and your answer wins.
+        </p>
+      ) : null}
+      {question.answeredBy ? <p className="text-xs text-muted-foreground">Answered by <AnswerAuthor name={question.answeredBy} />{byOracle ? " · it stays as it is until you take it over" : null}</p> : null}
+      {!decision ? <>
+        <p className="text-sm">{answerOf(question) || "Decision unavailable"}</p>
+        {byOracle && question.selectedOptionIds[0] ? <Button size="sm" disabled={saving} onClick={() => void takeOver(question.selectedOptionIds[0]!)}>Take over answer</Button> : null}
+      </> : <>
         {question.options.map(option => (
           <label key={option.id} className="flex items-start gap-2 text-sm">
             <input type="radio" name={question.id} checked={selected === option.id} onChange={() => setSelected(option.id)} />
@@ -516,12 +539,9 @@ function IterationAnswer({ question, decision, onSave, onError }: {
         {selected === decision.cutOptionId && selected !== question.selectedOptionIds[0] ? (
           <p className="text-xs text-muted-foreground">Current project limit: {decision.additionalVersions} additional {decision.additionalVersions === 1 ? "version" : "versions"}.</p>
         ) : null}
-        <Button size="sm" disabled={!selected || selected === question.selectedOptionIds[0]} onClick={async () => {
-          if (!selected) return;
-          setSaving(true);
-          try { await onSave(selected); } catch (error) { onError(errorMessage(error)); }
-          finally { setSaving(false); }
-        }}>Save answer</Button>
+        <Button size="sm" disabled={!selected || (selected === question.selectedOptionIds[0] && !byOracle)} onClick={() => { if (selected) void takeOver(selected); }}>
+          {byOracle && selected === question.selectedOptionIds[0] ? "Take over answer" : "Save answer"}
+        </Button>
       </>}
       <QuestionHistory question={question} />
     </fieldset>

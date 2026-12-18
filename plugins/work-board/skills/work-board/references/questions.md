@@ -72,3 +72,7 @@ Waiting on me means a live unfinished task with at least one unanswered question
 
 Archive v17 removes the task execution and requester fields. Question records add kind (decision/check) and askedByThread (thread ID or null), including history snapshots. Imports v1–v16 discard the old task fields and default questions to decision with no asking thread. No questions are created by the database migration.
 
+## Oracle sessions
+
+When the project's Oracle is autonomous, a decision question you ask may be answered by the bound Oracle session instead of the owner. It reads the same prompt, steps and options, and answers with its own native tool, so the answer reaches you through the ordinary answer notice with the author Oracle. Read the saved answer on the card before acting, as always. A check, a permission or a plan approval still waits for the owner. If you are the Oracle session, answer only with `work_board_answer_oracle_question` using the `cardId`, `questionId` and `revision` of the message you received, and stop when it rejects the request.
+

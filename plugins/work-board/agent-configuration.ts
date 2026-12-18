@@ -8,6 +8,7 @@ import {
   attachParameters, claimParameters, createParameters,
 } from "./created-cards/tools";
 import { PLAN_EXEMPTION_AUTHORIZE_TOOL } from "./plan-exemption/service";
+import { ORACLE_ANSWER_TOOL } from "./structured/oracle";
 import { PR_CONTRIBUTOR_TOOL } from "./review-gate/contributor-tool";
 import { isActiveRole, sessionRoleCatalog } from "./session-roles/catalog";
 import { CARD_SESSION_ROLE_TOOL } from "./session-roles/card-tool";
@@ -60,7 +61,7 @@ function selection(profile: Profile) {
   const full = profile === "full";
   return [
     CARD_SESSION_ROLE_TOOL, PR_CONTRIBUTOR_TOOL, PLAN_EXEMPTION_AUTHORIZE_TOOL,
-    "work_board_claim_manager", "work_board_authorize_dod", "work_board_sync_project",
+    "work_board_claim_manager", "work_board_authorize_dod", "work_board_sync_project", ORACLE_ANSWER_TOOL,
     ...managerTools.map(tool => full || profile === "manager" ? tool.name : tool),
     ...leadTools.map(tool => full || profile === "lead" ? tool.name : tool),
     full || profile === "lead" || profile === "planner" ? staffing.name : staffing,

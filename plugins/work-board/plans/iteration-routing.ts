@@ -32,13 +32,15 @@ export type Leg = { role: "lead" | "manager" | "saver"; kind: Kind };
 type Cancel = Leg & { possibly: boolean };
 type Payload = {
   legs: Leg[]; cancels: Cancel[]; versions: number | null; changed: boolean;
+  /** Set to Oracle when the decision is Oracle's; the texts then name it instead of the owner. */
+  by?: "Oracle";
   /** The lead and manager the destinations were chosen for; a write is withheld when either changed since. */
   lead: string | null; manager: string | null;
 };
 type Notice = {
   notice_id: string; hold_id: string; project_id: string; task_id: string; task_key: string; state: string;
   decision: "cut" | "split" | "grant" | "reduce" | "cancel" | null; question_revision: number | null; changed_answer: number;
-  additional_versions: number | null; saver_thread: string | null; created_at: string;
+  additional_versions: number | null; saver_thread: string | null; created_at: string; decider?: string;
 };
 type Delivery = NoticeRow & { delivery_id: string; notice_id: string; hold_id: string; revision: number; destination: string; payload: string };
 
@@ -71,15 +73,16 @@ async function probe(bb: BbPluginApi, threadId: string | null, waitMs: number): 
 // --- text ---------------------------------------------------------------------------------------------------------------------
 
 const grantText = (versions: number | null) => versions === null ? "more plan versions" : `${versions} more plan ${versions === 1 ? "version" : "versions"}`;
-function instruction(leg: Leg, versions: number | null): string {
+const who = (by?: string) => by === "Oracle" ? "Oracle" : "The owner";
+function instruction(leg: Leg, versions: number | null, by?: string): string {
   switch (legKey(leg)) {
-    case "lead/allow": return `The owner allowed ${grantText(versions)}. Resume revising the plan within that allowance.`;
-    case "saver/allow": return `The owner allowed ${grantText(versions)}. Your refused plan save can be retried: re-read the plan and save it again from its current version.`;
-    case "lead/reduce": return "The owner asked to reduce the plan to the minimum. Revise it that way and submit it for review.";
-    case "lead/split": return "The owner chose to split the card, so it is paused: stop work on the plan.";
+    case "lead/allow": return `${who(by)} allowed ${grantText(versions)}. Resume revising the plan within that allowance.`;
+    case "saver/allow": return `${who(by)} allowed ${grantText(versions)}. Your refused plan save can be retried: re-read the plan and save it again from its current version.`;
+    case "lead/reduce": return `${who(by)} asked to reduce the plan to the minimum. Revise it that way and submit it for review.`;
+    case "lead/split": return `${who(by)} chose to split the card, so it is paused: stop work on the plan.`;
     case "manager/split": return "Split the card and close the original after linking the smaller cards.";
-    case "lead/close": return "The owner decided not to do the card, and it was canceled. Stop work on it.";
-    case "manager/close": return "The owner canceled the card without execution. Cancel the related work and clean up its sessions and worktrees.";
+    case "lead/close": return `${who(by)} decided not to do the card, and it was canceled. Stop work on it.`;
+    case "manager/close": return `${who(by)} canceled the card without execution. Cancel the related work and clean up its sessions and worktrees.`;
     default: return "";
   }
 }
@@ -99,7 +102,7 @@ function deliveryText(taskKey: string, payload: Payload, destination: string): s
   if (cancels.length) {
     parts.push(`The previous decision is withdrawn: ${cancels.join("; ")} no longer applies.${possibly ? " That message may already have reached you; treat it as withdrawn." : ""}`);
   }
-  parts.push(...[...new Set(payload.legs.map(leg => instruction(leg, payload.versions)))]);
+  parts.push(...[...new Set(payload.legs.map(leg => instruction(leg, payload.versions, payload.by)))]);
   if (isCard(destination)) parts.push("No live session could take this, so it is recorded here.");
   return `${taskKey} · plan iteration decision${payload.changed ? " changed" : ""}\n\n${parts.join("\n\n")}\n\nPlan: ${taskPlanMarkdownLink(taskKey)}`;
 }
@@ -218,7 +221,7 @@ async function planNotice(bb: BbPluginApi, noticeId: string, waitMs = routing.re
       const alreadyTold = retained.some(row => row.destination === destination || (isCard(destination) && row.state === "on_card"));
       const cancels = alreadyTold ? [] : wanted.cancels;
       if (!mine.length && !cancels.length) continue;
-      const payload: Payload = { legs: mine, cancels, versions: notice.additional_versions, changed: notice.changed_answer === 1, lead: leadId, manager: managerId };
+      const payload: Payload = { legs: mine, cancels, versions: notice.additional_versions, changed: notice.changed_answer === 1, lead: leadId, manager: managerId, ...(notice.decider === "oracle" ? { by: "Oracle" as const } : {}) };
       const json = JSON.stringify(payload);
       if (isCard(destination)) {
         const slot = rows.filter(row => isCard(row.destination)).length;
@@ -365,8 +368,9 @@ const drainLegacy = createOnceNotices<LegacyNotice>({
   text(_db, row) {
     const grant = grantText(row.additional_versions);
     const split = "Split the card and close the original after linking the smaller cards.";
-    const decision = row.decision === "reduce" ? "The owner asked the lead to reduce the plan to the minimum." : row.decision === "cancel" ? "The owner canceled the card without execution." : row.decision === "split" ? (row.changed_answer ? `${split} The grant from the previous answer was withdrawn.` : split) :
-      `The owner allowed ${grant}.`;
+    const by = (row as { decider?: string }).decider === "oracle" ? "Oracle" : "The owner";
+    const decision = row.decision === "reduce" ? `${by} asked the lead to reduce the plan to the minimum.` : row.decision === "cancel" ? `${by} canceled the card without execution.` : row.decision === "split" ? (row.changed_answer ? `${split} The grant from the previous answer was withdrawn.` : split) :
+      `${by} allowed ${grant}.`;
     return `${row.task_key} · plan iteration decision${row.changed_answer ? " changed" : ""}\n\n${decision}\n\nPlan: ${taskPlanMarkdownLink(row.task_key)}`;
   },
 });

@@ -1,29 +1,185 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TaskQuestion } from "../shared/contract";
+import { OPEN_QUESTION_SQL } from "../shared/questions";
 import { isSideChatShapedThread } from "../shared/side-chat";
+import { closedSql } from "../db/status-sql";
+import { isDefiniteSendFailure } from "../steer";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
-type Binding = { bb_project_id: string; thread_id: string; mode: "test" };
-export type OracleSnapshot = { trackerId: string; binding: Binding; text: string };
-const chains = new Map<string, Promise<void>>();
-export const ORACLE_PREFIX = "[bb message from plugin:work-board]\n\n[work-board:oracle-question:v1]\n";
+export type OracleMode = "test" | "autonomous";
+type Binding = { bb_project_id: string; thread_id: string; mode: OracleMode; generation?: number };
+/** The exact routed revision a decision was handed to Oracle as: what every later write is fenced on. */
+export type OracleRouteRef = { questionId: string; revision: number; generation: number };
+export type OracleSnapshot = { trackerId: string; binding: Binding; text: string; route?: OracleRouteRef };
+export type RouteRow = {
+  question_id: string; task_id: string; tracker_id: string; bb_project_id: string; thread_id: string; generation: number;
+  revision: number; state: "pending" | "assigned" | "answered" | "released"; delivery: "queued" | "in_flight" | "accepted"; answered_revision: number | null; reason: string | null;
+};
 
+const chains = new Map<string, Promise<void>>();
+const running = new Set<string>();
+export const ORACLE_PREFIX = "[bb message from plugin:work-board]\n\n[work-board:oracle-question:v1]\n";
+export const ORACLE_ANSWER_TOOL = "work_board_answer_oracle_question";
+export const ORACLE_ANSWER_INSTRUCTIONS = `Call ${ORACLE_ANSWER_TOOL} with cardId, questionId and revision from this message. Supply selectedOptionIds using the option IDs shown, answerText, or both for a multiple-choice question. If you cannot decide, supply cannotDecide: true instead. To revise your own answer, use the revision returned by the tool. If the tool rejects the request, stop and read its error. Do not retry an old revision.`;
+/** A refusal of an Oracle write; the message is what the session reads, and it never names the binding. */
+export class OracleRefusal extends Error {}
+/** The host-attested caller of the answer tool and the card it names. */
+export type OracleCaller = { threadId: string; projectId: string; cardId: string };
+export { isReservedOracleName, ORACLE_ANSWER_SOURCE_LINE, ORACLE_AUTHOR, oracleAnswerProven, oracleHeldIds, oracleHoldsFor, oracleView } from "../db/oracle-routes";
+import { ORACLE_AUTHOR } from "../db/oracle-routes";
+
+/** Per-plugin hooks the structured store registers, so a return to the owner refreshes its counts, label and attention. */
+const hooks = new WeakMap<BbPluginApi, { refresh(taskId: string): void }>();
+export const bindOracleHooks = (bb: BbPluginApi, refresh: (taskId: string) => void) => { hooks.set(bb, { refresh }); };
+/** Refreshes a card's counts, label and attention after its routing changed without a new question revision. */
+export const refreshOracleCard = (bb: BbPluginApi, taskId: string) => { hooks.get(bb)?.refresh(taskId); };
+
+const nowIso = () => new Date().toISOString();
+
+/** The saved decision revision as the wire text; shared by the first send and a recovery send. */
+function wireText(card: { id: string; title: string; key: string }, question: TaskQuestion, mode: OracleMode): string {
+  return ORACLE_PREFIX + JSON.stringify({ cardId: card.id, cardKey: card.key, cardTitle: card.title, questionId: question.id, revision: question.revision, askedByThread: question.askedByThread ?? null, mode, prompt: question.prompt, steps: question.steps, selectionMode: question.mode, allowOther: question.allowOther, options: question.options.map(o => ({ id: o.id, label: o.label, recommended: o.recommended ?? false })), answerInstructions: mode === "autonomous" ? ORACLE_ANSWER_INSTRUCTIONS : null });
+}
+
+/**
+ * Called inside the question's own write, after the revision is saved. In test mode it only builds the copy; in autonomous mode it also
+ * assigns the route in the same transaction, so a reader sees the question held by Oracle from the first commit.
+ */
 export function captureOracle(db: Database, question: TaskQuestion): OracleSnapshot | undefined {
   try {
-  if (question.kind !== "decision" || question.answeredBy) return;
-  const card = db.prepare<[string], { id: string; title: string; trackerId: string; key: string }>(
-    "SELECT t.id, t.title, t.project_id AS trackerId, p.prefix || '-' || t.number AS key FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=?"
+  if (question.kind !== "decision" || question.answeredBy || question.withdrawnAt || question.supersededBy) return;
+  const card = db.prepare<[string], { id: string; title: string; trackerId: string; key: string; archived: number; closed?: number }>(
+    `SELECT t.id, t.title, t.project_id AS trackerId, p.prefix || '-' || t.number AS key, CASE WHEN t.archived_at IS NULL THEN 0 ELSE 1 END AS archived, ${closedSql("t", "p")} AS closed FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=?`
   ).get(question.taskId);
   if (!card) return;
-  const binding = db.prepare<[string], Binding>("SELECT bb_project_id, thread_id, mode FROM oracle_settings WHERE tracker_id=? AND thread_id IS NOT NULL").get(card.trackerId);
+  const binding = db.prepare<[string], Binding>("SELECT bb_project_id, thread_id, mode, generation FROM oracle_settings WHERE tracker_id=? AND thread_id IS NOT NULL").get(card.trackerId);
   if (!binding) return;
-  const text = ORACLE_PREFIX + JSON.stringify({ cardId: card.id, cardKey: card.key, cardTitle: card.title, questionId: question.id, revision: question.revision, askedByThread: question.askedByThread ?? null, mode: "test", prompt: question.prompt, steps: question.steps, selectionMode: question.mode, allowOther: question.allowOther, options: question.options.map(o => ({ id: o.id, label: o.label, recommended: o.recommended ?? false })), answerInstructions: null });
-  return { trackerId: card.trackerId, binding, text };
+  if (binding.mode === "autonomous") {
+    // A closed or archived card is never routed: the owner decides there.
+    const refused = card.archived === 1 || Boolean(card.closed) || Boolean(question.spec);
+    if (refused) { releaseQuestionRoutes(db, question.id, "not_routable"); return; }
+    const generation = binding.generation ?? 1;
+    db.prepare(`INSERT INTO oracle_routes (question_id, task_id, tracker_id, bb_project_id, thread_id, generation, revision, state, delivery, answered_revision, reason, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 'queued', NULL, NULL, ?)
+      ON CONFLICT(question_id) DO UPDATE SET task_id=excluded.task_id, tracker_id=excluded.tracker_id, bb_project_id=excluded.bb_project_id, thread_id=excluded.thread_id,
+        generation=excluded.generation, revision=excluded.revision, state='pending', delivery='queued', answered_revision=NULL, reason=NULL, updated_at=excluded.updated_at`)
+      .run(question.id, card.id, card.trackerId, binding.bb_project_id, binding.thread_id, generation, question.revision, nowIso());
+    return { trackerId: card.trackerId, binding, text: wireText(card, question, "autonomous"), route: { questionId: question.id, revision: question.revision, generation } };
+  }
+  return { trackerId: card.trackerId, binding, text: wireText(card, question, "test") };
   } catch { console.warn(`oracle_capture_failed question=${question.id}`); return undefined; }
+}
+
+/** Ends Oracle's authority over a question for good; a later revision is assigned again from scratch. */
+export function releaseQuestionRoutes(db: Database, questionId: string, reason: string): void {
+  db.prepare("UPDATE oracle_routes SET state='released', reason=?, updated_at=? WHERE question_id=? AND state<>'released'").run(reason, nowIso(), questionId);
+}
+
+/** Open only while the card is open too: a route over a closed card is never live, at assignment, at the send boundary or for an answer. */
+const LIVE = `SELECT r.* FROM oracle_routes r
+  JOIN oracle_settings s ON s.tracker_id=r.tracker_id AND s.thread_id=r.thread_id AND s.bb_project_id=r.bb_project_id AND s.mode='autonomous' AND s.generation=r.generation
+  JOIN task_questions q ON q.id=r.question_id
+  JOIN tasks t ON t.id=q.task_id AND t.project_id=r.tracker_id AND t.archived_at IS NULL
+  JOIN projects pr ON pr.id=t.project_id AND NOT ${closedSql("t", "pr")}
+  WHERE r.question_id=? AND r.revision=? AND r.generation=? AND json_extract(q.payload,'$.revision')=r.revision`;
+/** The route row only while it is still the live assignment of the exact open revision: binding, mode, generation, card and question all agree. */
+export function liveRoute(db: Database, ref: OracleRouteRef, states: readonly RouteRow["state"][] = ["pending", "assigned"]): RouteRow | undefined {
+  const row = db.prepare<[string, number, number], RouteRow>(`${LIVE} AND ${OPEN_QUESTION_SQL}`).get(ref.questionId, ref.revision, ref.generation);
+  return row && states.includes(row.state) ? row : undefined;
+}
+/** The same agreement for an answered route: the question is not open, its answer is Oracle's, and nothing in between broke the assignment. */
+export function answeredRoute(db: Database, ref: OracleRouteRef): RouteRow | undefined {
+  const row = db.prepare<[string, number, number], RouteRow>(LIVE).get(ref.questionId, ref.revision, ref.generation);
+  return row?.state === "answered" ? row : undefined;
+}
+
+/** A return to the owner of exactly this routed revision: only an unchanged live route can make it, inside one write. */
+export function returnToOwner(bb: BbPluginApi, ref: OracleRouteRef, reason: string): boolean {
+  const db = bb.storage.database();
+  let taskId: string | undefined;
+  const moved = db.transaction(() => {
+    const row = liveRoute(db, ref);
+    if (!row) return false;
+    const changed = db.prepare("UPDATE oracle_routes SET state='released', reason=?, updated_at=? WHERE question_id=? AND revision=? AND generation=? AND state IN ('pending','assigned')").run(reason, nowIso(), ref.questionId, ref.revision, ref.generation).changes === 1;
+    if (changed) { taskId = row.task_id; hooks.get(bb)?.refresh(row.task_id); }
+    return changed;
+  })();
+  if (moved && taskId) {
+    bb.log.info(`oracle_returned_to_owner question=${ref.questionId} revision=${ref.revision} reason=${reason}`);
+    const task = db.prepare<[string], { project_id: string }>("SELECT project_id FROM tasks WHERE id=?").get(taskId);
+    if (task) { bb.realtime.publish("tasks:changed", { taskId, projectId: task.project_id }); bb.realtime.publish("comments:changed", { taskId }); }
+  }
+  return moved;
+}
+
+type Evidence = { kind: "usable" } | { kind: "absent"; reason: string } | { kind: "inconclusive"; reason: string };
+/** What one host read proves about the assigned thread; only a definitive read of the host is evidence, anything else is inconclusive. */
+export function evidenceOf(read: { thread: Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["get"]>> } | { error: unknown }, route: { thread_id: string; bb_project_id: string }): Evidence {
+  if ("error" in read) {
+    const error = read.error;
+    return typeof error === "object" && error !== null && "code" in error && error.code === "thread_not_found"
+      ? { kind: "absent", reason: "not_found" } : { kind: "inconclusive", reason: "lookup_unavailable" };
+  }
+  const thread = read.thread;
+  if (!thread || thread.id !== route.thread_id) return { kind: "inconclusive", reason: "lookup_mismatch" };
+  if (thread.deletedAt != null) return { kind: "absent", reason: "deleted" };
+  if (thread.archivedAt != null) return { kind: "absent", reason: "archived" };
+  if (thread.projectId !== route.bb_project_id) return { kind: "absent", reason: "wrong_project" };
+  if (isSideChatShapedThread(thread)) return { kind: "absent", reason: "wrong_target" };
+  if (thread.status === "stopping") return { kind: "inconclusive", reason: "stopping" };
+  return { kind: "usable" };
+}
+
+async function readThread(bb: BbPluginApi, threadId: string) {
+  try { return { thread: await bb.sdk.threads.get({ threadId }) }; } catch (error) { return { error }; }
+}
+
+/** Sends one autonomous revision, independently of every other copy: no shared per-thread chain, so a stalled read or send blocks nothing else. */
+async function dispatchAutonomous(bb: BbPluginApi, snapshot: OracleSnapshot): Promise<void> {
+  const ref = snapshot.route!;
+  const { binding, trackerId, text } = snapshot;
+  const key = `${ref.questionId}:${ref.revision}:${ref.generation}`;
+  if (running.has(key)) return;
+  running.add(key);
+  try {
+    const db = () => bb.storage.database();
+    const route = liveRoute(db(), ref);
+    if (!route || route.state !== "pending" || route.delivery !== "queued") return;
+    const evidence = evidenceOf(await readThread(bb, binding.thread_id), route);
+    if (evidence.kind === "inconclusive") { bb.log.warn(`oracle_lookup_inconclusive tracker=${trackerId} question=${ref.questionId} cause=${evidence.reason}`); return; }
+    if (evidence.kind === "absent") { returnToOwner(bb, ref, `thread_${evidence.reason}`); return; }
+    // Recorded before the call, so a woken Oracle can reply before the host acknowledges: the send is authorized and in flight.
+    const claimed = db().transaction(() => {
+      const live = liveRoute(db(), ref);
+      if (!live || live.state !== "pending" || live.delivery !== "queued" || live.thread_id !== binding.thread_id) return false;
+      return db().prepare("UPDATE oracle_routes SET delivery='in_flight', updated_at=? WHERE question_id=? AND revision=? AND generation=? AND state='pending' AND delivery='queued'").run(nowIso(), ref.questionId, ref.revision, ref.generation).changes === 1;
+    })();
+    if (!claimed) return;
+    try {
+      await bb.sdk.threads.send({ threadId: binding.thread_id, originPluginId: bb.pluginId, mode: "queue-if-active", input: [{ type: "text", text, mentions: [] }] });
+    } catch (error) {
+      if (isDefiniteSendFailure(error)) { returnToOwner(bb, ref, "send_refused"); return; }
+      // The host may or may not have taken it: never resend, and never read this as a failure. The owner can still take over.
+      bb.log.warn(`oracle_send_inconclusive tracker=${trackerId} question=${ref.questionId} revision=${ref.revision}`);
+      return;
+    }
+    const accepted = db().transaction(() => {
+      const changed = db().prepare(`UPDATE oracle_routes SET state=CASE WHEN state='pending' THEN 'assigned' ELSE state END, delivery='accepted', updated_at=?
+        WHERE question_id=? AND revision=? AND generation=? AND delivery='in_flight' AND state IN ('pending','answered')`).run(nowIso(), ref.questionId, ref.revision, ref.generation).changes === 1;
+      return changed;
+    })();
+    if (accepted) {
+      const task = db().prepare<[string], { task_id: string; project_id: string }>("SELECT t.id AS task_id, t.project_id FROM task_questions q JOIN tasks t ON t.id=q.task_id WHERE q.id=?").get(ref.questionId);
+      if (task) bb.realtime.publish("tasks:changed", { taskId: task.task_id, projectId: task.project_id });
+    }
+  } catch (error) {
+    bb.log.warn(`oracle_dispatch_failed tracker=${trackerId} question=${ref.questionId} cause=${error instanceof Error ? error.name : "error"}`);
+  } finally { running.delete(key); }
 }
 
 export function dispatchOracle(bb: BbPluginApi, snapshot: OracleSnapshot | undefined): void {
   if (!snapshot) return;
+  if (snapshot.route) { void dispatchAutonomous(bb, snapshot); return; }
   const { binding, trackerId, text } = snapshot;
   const prior = chains.get(binding.thread_id) ?? Promise.resolve();
   const next = prior.then(async () => {
@@ -43,4 +199,54 @@ export function dispatchOracle(bb: BbPluginApi, snapshot: OracleSnapshot | undef
   });
   chains.set(binding.thread_id, next);
   void next.finally(() => { if (chains.get(binding.thread_id) === next) chains.delete(binding.thread_id); });
+}
+
+type Lifecycle = { id: string; projectId: string };
+const liveRoutesOf = (db: Database, threadId: string) => db.prepare<[string], RouteRow>("SELECT * FROM oracle_routes WHERE thread_id=? AND state IN ('pending','assigned')").all(threadId);
+const refOf = (row: RouteRow): OracleRouteRef => ({ questionId: row.question_id, revision: row.revision, generation: row.generation });
+
+/** The host says the assigned thread was archived or deleted: each still-open routed revision of it goes back to the owner. */
+export function onThreadGone(bb: BbPluginApi, thread: Lifecycle, reason: "archived" | "deleted"): void {
+  for (const row of liveRoutesOf(bb.storage.database(), thread.id)) returnToOwner(bb, refOf(row), `thread_${reason}`);
+}
+
+/**
+ * A fresh failed event for the assigned thread, observed after the host accepted the routed revision. It proves a failure of the recipient, not
+ * what became of this copy: an unrelated turn that failed while the copy waited counts too, which is the accepted early fallback. A failure seen
+ * before acceptance, or an earlier error status, never reaches this.
+ */
+export function onThreadFailed(bb: BbPluginApi, thread: Lifecycle): void {
+  for (const row of liveRoutesOf(bb.storage.database(), thread.id)) {
+    if (row.state === "assigned" && row.delivery === "accepted" && row.bb_project_id === thread.projectId) returnToOwner(bb, refOf(row), "thread_failed");
+  }
+}
+
+/**
+ * Once per plugin activation: sends again what was never submitted, and reads the assigned thread once for every still-open assigned or in-flight
+ * revision. Definitive evidence returns the revision to the owner; an inconclusive read keeps it and says so. Nothing here resends an in-flight row.
+ */
+export async function recoverOracle(bb: BbPluginApi, snapshotOf: (questionId: string) => OracleSnapshot | undefined): Promise<void> {
+  const db = bb.storage.database();
+  const rows = db.prepare<[], RouteRow>("SELECT * FROM oracle_routes WHERE state IN ('pending','assigned')").all();
+  await Promise.all(rows.map(async row => {
+    const ref = refOf(row);
+    if (!liveRoute(db, ref)) return;
+    if (row.state === "pending" && row.delivery === "queued") {
+      const snapshot = snapshotOf(row.question_id);
+      if (snapshot?.route && snapshot.route.revision === row.revision && snapshot.route.generation === row.generation) await dispatchAutonomous(bb, snapshot);
+      return;
+    }
+    const evidence = evidenceOf(await readThread(bb, row.thread_id), row);
+    if (evidence.kind === "absent") returnToOwner(bb, ref, `thread_${evidence.reason}`);
+    else if (evidence.kind === "inconclusive") bb.log.warn(`oracle_recovery_inconclusive question=${row.question_id} revision=${row.revision} cause=${evidence.reason}`);
+  }));
+}
+
+/** The snapshot of a stored routed revision, rebuilt from the saved question; undefined when the route is not the question's current revision. */
+export function rebuildSnapshot(db: Database, question: TaskQuestion): OracleSnapshot | undefined {
+  const row = db.prepare<[string], RouteRow>("SELECT * FROM oracle_routes WHERE question_id=?").get(question.id);
+  if (!row || row.revision !== question.revision || row.state !== "pending") return undefined;
+  const card = db.prepare<[string], { id: string; title: string; key: string }>("SELECT t.id, t.title, p.prefix || '-' || t.number AS key FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=?").get(question.taskId);
+  if (!card) return undefined;
+  return { trackerId: row.tracker_id, binding: { bb_project_id: row.bb_project_id, thread_id: row.thread_id, mode: "autonomous", generation: row.generation }, text: wireText(card, question, "autonomous"), route: refOf(row) };
 }

@@ -15,7 +15,9 @@ import { pauseTargets } from "../pause/targets";
 import { assertNoSecrets } from "../shared/secret-guard";
 import { registeredValidator } from "../checks/receipt-registry";
 import { createHash } from "node:crypto";
-import { UNANSWERED_QUESTION } from "../db/waiting-on-owner";
+import { ORACLE_HELD, UNANSWERED_QUESTION } from "../db/waiting-on-owner";
+import { pausedOnOracle } from "../plans/pause";
+import { oracleHeldIds } from "../db/oracle-routes";
 import { OPEN_QUESTION_SQL } from "../shared/questions";
 import { NOT_ITERATION_QUESTION } from "../db/iteration-questions";
 import { isClosedStatus } from "../shared/workflow-policy";
@@ -462,10 +464,13 @@ function assertNoOpenOwnerQuestions(
     `SELECT q.payload FROM task_questions q WHERE q.task_id = ? AND ${NOT_ITERATION_QUESTION} AND ${OPEN_QUESTION_SQL} ORDER BY q.id`,
   ).all(task.id).map((row) => JSON.parse(row.payload) as { id: string; revision: number; kind?: string; prompt: string });
   if (!open.length) return;
+  // Oracle holds some of them: the guard stays, and the message says "open", since the owner is not the one who answers.
+  const oracle = oracleHeldIds(bb.storage.database(), task.id);
+  const noun = open.some((q) => oracle.has(q.id)) ? "open" : "owner";
   const list = open.map((q) => `${q.id} rev ${q.revision} (${q.kind ?? "decision"}) "${q.prompt.length > 60 ? `${q.prompt.slice(0, 60)}…` : q.prompt}"`).join("; ");
   const commands = open.map((q) => `\`bb work-board question withdraw ${task.key} --question ${q.id} --revision ${q.revision} --reason "..."\``);
   throw new Error(
-    `${task.key} cannot move to ${statusLabel(targetStatus, project.statuses)}: ${open.length} owner question${open.length > 1 ? "s are" : " is"} still open: ${list}. ` +
+    `${task.key} cannot move to ${statusLabel(targetStatus, project.statuses)}: ${open.length} ${noun} question${open.length > 1 ? "s are" : " is"} still open: ${list}. ` +
     `Withdraw any question that is no longer needed (${commands.join("; ")}), then move the card.`,
   );
 }
@@ -759,16 +764,18 @@ export const REPORT_WAIT_MINUTES = 30;
 export const REPORT_WAIT_HINT = 'Your parent already sees that wait on the card; post progress with bb work-board update KEY --progress "<text>", which wakes nobody.';
 
 /** The calling thread's own open owner question on the card, asked within the last 30 minutes. */
-export function recentOwnQuestion(bb: BbPluginApi, taskId: string, threadId: string): { id: string } | null {
+export function recentOwnQuestion(bb: BbPluginApi, taskId: string, threadId: string): { id: string; oracle: boolean } | null {
   const since = new Date(Date.now() - REPORT_WAIT_MINUTES * 60_000).toISOString();
-  return bb.storage.database().prepare<[string, string, string], { id: string }>(
-    `SELECT q.id FROM task_questions q WHERE q.task_id = ? AND json_extract(q.payload, '$.askedByThread') = ?
+  const row = bb.storage.database().prepare<[string, string, string], { id: string; oracle: number }>(
+    `SELECT q.id, ${ORACLE_HELD} AS oracle FROM task_questions q WHERE q.task_id = ? AND json_extract(q.payload, '$.askedByThread') = ?
       AND json_extract(q.payload, '$.createdAt') >= ? AND ${UNANSWERED_QUESTION} LIMIT 1`,
-  ).get(taskId, threadId, since) ?? null;
+  ).get(taskId, threadId, since);
+  return row ? { id: row.id, oracle: Boolean(row.oracle) } : null;
 }
 
-export function ownQuestionRefusal(kind: ReportKind, taskKey: string): string {
-  return `A ${kind} report on ${taskKey} is refused while your own owner question there, asked in the last ${REPORT_WAIT_MINUTES} minutes, is open`;
+/** An Oracle assignment never bypasses the guard; it only changes the noun, since nobody waits on the owner for it. */
+export function ownQuestionRefusal(kind: ReportKind, taskKey: string, oracle = false): string {
+  return `A ${kind} report on ${taskKey} is refused while your own ${oracle ? "open" : "owner"} question there, asked in the last ${REPORT_WAIT_MINUTES} minutes, is open`;
 }
 
 /** How a calling thread stands on a card: its own session, or a helper whose parent already holds the card. */
@@ -824,8 +831,8 @@ export async function reportToParent(
     return { parentThreadId: sender.parentThreadId ?? null, accepted: true, delivery: "suppressed_by_policy", notified: false, stateUpdated: false };
   }
   const body = need ? `Needed: ${need}\n\n${input.body}` : input.body;
-  if (reportNeedsAction(input.kind) && recentOwnQuestion(bb, input.taskId, input.threadId))
-    throw new Error(ownQuestionRefusal(input.kind, store.tasks.getTask(input.taskId)!.key));
+  const own = reportNeedsAction(input.kind) ? recentOwnQuestion(bb, input.taskId, input.threadId) : null;
+  if (own) throw new Error(ownQuestionRefusal(input.kind, store.tasks.getTask(input.taskId)!.key, own.oracle));
   const role = await cardRole(bb, store, input.taskId, input.threadId);
   const parentThreadId = role.parentThreadId;
   const label = input.kind.toUpperCase();
@@ -1234,7 +1241,7 @@ export function registerHandlers(
       const plan = plans.get(taskId, version);
       return { plan: plan && { ...plan, noteCounts: planNotes.counts(taskId) }, recapGate: evaluateRecapGate(bb.storage.database(), store.tasks, taskId) };
     },
-    listTaskPlanVersions: ({ taskId }) => ({ ...plans.listVersions(taskId), noteCounts: planNotes.counts(taskId), paused: plans.paused(taskId) }),
+    listTaskPlanVersions: ({ taskId }) => { const paused = plans.paused(taskId); return { ...plans.listVersions(taskId), noteCounts: planNotes.counts(taskId), paused, ...(paused && pausedOnOracle(bb.storage.database(), taskId) ? { pausedOnOracle: true } : {}) }; },
     listPlanNotes: ({ taskId }) => ({ notes: planNotes.list(taskId) }),
     createPlanNote: (input) => noteResult(() => planNotes.create(input as Parameters<typeof planNotes.create>[0])),
     updatePlanNote: ({ noteId, body }) => noteResult(() => planNotes.update(noteId, body)),
@@ -1256,7 +1263,7 @@ export function registerHandlers(
     replyRecapNote: (input) => recapNoteResult(() => recapNotes.reply(input)),
     sendPlanFeedback: ({ taskId, author }) => review.sendFeedback(taskId, author),
     approvePlan: ({ taskId, author, note }) => review.approve(taskId, author, note),
-    listPlanReviews: ({ taskId }) => ({ reviews: plans.listReviews(taskId), paused: plans.paused(taskId) }),
+    listPlanReviews: ({ taskId }) => { const paused = plans.paused(taskId); return { reviews: plans.listReviews(taskId), paused, ...(paused && pausedOnOracle(bb.storage.database(), taskId) ? { pausedOnOracle: true } : {}) }; },
     diffTaskPlan: ({ taskId, from, to }) => plans.diff(taskId, from, to),
     getPlanIterationHolds: ({ projectId }) => ({ holds: projectIterationHolds(bb.storage.database(), store.tasks, projectId) }),
     getPlanIterationDecision: ({ taskId }) => planIterationDecision(bb.storage.database(), store.tasks, taskId),

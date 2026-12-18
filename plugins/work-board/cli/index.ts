@@ -90,6 +90,7 @@ import { seedDemo } from "./seed";
 import { exportProject, importProject } from "../archive";
 import { evidenceFlags, evidenceIndex, evidenceText } from "../structured/evidence";
 import { createStructuredStore } from "../structured/store";
+import { ORACLE_ANSWER_TOOL, oracleHoldsFor } from "../structured/oracle";
 import { RECAP_WAITING_REASON, taskMarkdownLink, taskPlanHref } from "../shared/task-link";
 import { ACTIVITY_LABELS } from "../shared/task-activity.js";
 import { threadHealthJson } from "../shared/thread-health";
@@ -1700,6 +1701,9 @@ export function registerTasksCli(
               );
               const question = (await domain.listQuestions({ taskId: task.id })).questions.find(q => q.id === input.options.question);
               if (!question) throw new CliError("Question does not belong to this task");
+              // Advice, not authentication: the CLI thread context is supplied by the invoking process, so the configured Oracle session is pointed to the native tool.
+              if (session && oracleHoldsFor(bb.storage.database(), session, question.id))
+                throw new CliError(`This question is assigned to Oracle. Answer it with the ${ORACLE_ANSWER_TOOL} tool (cardId, questionId, revision), not with this command.`);
               if (iterationQuestion(bb.storage.database(), question.id)) throw new CliError("Only the owner app answers a plan iteration decision");
               if (
                 Boolean(input.options.clear) ===
@@ -3263,7 +3267,8 @@ export function registerTasksCli(
                 taskId: task.id,
               });
               const questions = placeChecks(tasksRpcContract.listQuestions.output.parse({ questions: stored }).questions);
-              const newestQuestion = newestOpenQuestion(questions, new Map(questions.filter((question) => question.heldBy).map((question) => [question.id, question.heldBy!.id])));
+              const newestQuestion = newestOpenQuestion(questions, new Map(questions.filter((question) => question.heldBy || question.oracle?.state === "pending" || question.oracle?.state === "assigned").map((question) => [question.id, question.heldBy?.id ?? "oracle"])));
+              // Owner action: a question Oracle holds is on the card but is not waited on from the owner.
               const waiting = waitingOnOwner(task, newestQuestion ? 1 : 0);
               const evidence = evidenceIndex(comments);
               const attachments = await listTaskAttachments(
@@ -3412,7 +3417,7 @@ export function registerTasksCli(
                     "Labels",
                     labels.map((label) => label.name).join(", ") || "-",
                   ],
-                  ["Plan", taskPlan ? `v${taskPlan.version} · ${taskPlan.state}${taskPlan.paused ? " · waiting for the owner's decision" : ""}${taskPlan.noteCounts.open ? ` · ${taskPlan.noteCounts.open} open note${taskPlan.noteCounts.open === 1 ? "" : "s"}` : ""} · reviewer ${taskPlan.reviewer.threadId ?? "owner"} · bb work-board plan show ${task.key}` : planning === "off" ? "planning is off for this project" : "-"],
+                  ["Plan", taskPlan ? `v${taskPlan.version} · ${taskPlan.state}${taskPlan.paused ? (taskPlan.pausedOnOracle ? " · waiting for Oracle" : " · waiting for the owner's decision") : ""}${taskPlan.noteCounts.open ? ` · ${taskPlan.noteCounts.open} open note${taskPlan.noteCounts.open === 1 ? "" : "s"}` : ""} · reviewer ${taskPlan.reviewer.threadId ?? "owner"} · bb work-board plan show ${task.key}` : planning === "off" ? "planning is off for this project" : "-"],
                   ...(task.planExemption ? [["Plan exemption", `${task.planExemption.active ? "active" : "inactive"} · ${task.planExemption.reason} · @thread:${task.planExemption.byThreadId} · ${task.planExemption.at}`] as const] : []),
                   ["Created", task.createdAt],
                   ["Updated", task.updatedAt],
@@ -4025,8 +4030,9 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
                   : { code: "missing_need", hint: REPORT_NEED_HINT });
               }
               const task = await resolveTask(domain, input.positionals["key-or-id"]);
-              if (reportNeedsAction(kind) && recentOwnQuestion(bb, task.id, threadId))
-                throw new CliError(ownQuestionRefusal(input.options.kind, task.key), { code: "owner_question_open", hint: REPORT_WAIT_HINT });
+              const own = reportNeedsAction(kind) ? recentOwnQuestion(bb, task.id, threadId) : null;
+              if (own)
+                throw new CliError(ownQuestionRefusal(input.options.kind, task.key, own.oracle), { code: "owner_question_open", hint: REPORT_WAIT_HINT });
               const bodyFile = input.options["body-file"];
               const clientHostId = bodyFile !== undefined
                 ? await resolveClientHostId(bb, domain, input.options.machine, ctx)

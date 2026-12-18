@@ -2,7 +2,7 @@ import { Fragment, useState } from "react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import PauseCircleIcon from "@hugeicons/core-free-icons/PauseCircleIcon";
 import { LinkedText } from "../../components/linked-text";
-import { pauseHeading, pauseReasonText, type CardPause, type PauseTarget } from "../../shared/pause";
+import { pauseHeading, pauseReasonText, waitingOn, type CardPause, type PauseTarget } from "../../shared/pause";
 import type { TaskQuestion } from "../../shared/contract";
 import { placeChecks } from "../../shared/check-flow";
 import { taskHref } from "../../shared/task-link";
@@ -34,13 +34,13 @@ function Reason({ pause, questions }: { pause: CardPause; questions: TaskQuestio
   const targets = pause.targets;
   if (!targets) return <LinkedText text={pause.reason} copy={false} />;
   if (!targets.length) {
-    const id = /owner question (\S+)$/.exec(pause.reason)?.[1];
+    const id = /(?:owner|Oracle) question (\S+)$/.exec(pause.reason)?.[1];
     const question = pause.signal === "owner_question" ? placeChecks(questions).find(q => q.id === id) : undefined;
     const prompt = question?.prompt.trim().replace(/\s+/g, " ") ?? "";
     const label = question?.kind === "check" ? `check ${question.number}` : `decision «${prompt.length > 40 ? `${prompt.slice(0, 40)}…` : prompt}»`;
     return <>{pauseReasonText(pause)} {question && <Target target={{ kind: "question", questionId: question.id, label }} />}</>;
   }
-  return <>{pause.signal === "held" ? "Waiting on " : "Waiting on the owner: "}{targets.map((target, index) => <Fragment key={target.kind === "task" ? target.taskKey : target.questionId}>{index > 0 && ", "}<Target target={target} /></Fragment>)}</>;
+  return <>{pause.signal === "held" ? "Waiting on " : `Waiting on ${waitingOn(targets)}: `}{targets.map((target, index) => <Fragment key={target.kind === "task" ? target.taskKey : target.questionId}>{index > 0 && ", "}<Target target={target} /></Fragment>)}</>;
 }
 
 function clock(iso: string, now: number) {

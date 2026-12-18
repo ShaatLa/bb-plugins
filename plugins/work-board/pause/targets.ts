@@ -1,5 +1,5 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { UNANSWERED_QUESTION } from "../db/waiting-on-owner";
+import { ORACLE_HELD, UNANSWERED_QUESTION } from "../db/waiting-on-owner";
 import { isDoneIn } from "../db/status-sql";
 import { placeChecks } from "../shared/check-flow";
 import type { TaskQuestion } from "../shared/contract";
@@ -27,8 +27,10 @@ export function pauseTargets(db: PluginDatabase, held: readonly string[], asked:
   }
   if (asked.length) {
     const ids = JSON.stringify(asked);
-    const waiting = new Set(db.prepare<[string], { id: string }>(
-      `SELECT q.id FROM task_questions q WHERE q.task_id IN (SELECT value FROM json_each(?)) AND ${UNANSWERED_QUESTION}`).all(ids).map((row) => row.id));
+    const waitingRows = db.prepare<[string], { id: string; oracle: number }>(
+      `SELECT q.id, ${ORACLE_HELD} AS oracle FROM task_questions q WHERE q.task_id IN (SELECT value FROM json_each(?)) AND ${UNANSWERED_QUESTION}`).all(ids);
+    const waiting = new Set(waitingRows.map((row) => row.id));
+    const oracle = new Set(waitingRows.filter((row) => row.oracle).map((row) => row.id));
     const all = db.prepare<[string], { task_id: string; payload: string }>(
       "SELECT task_id, payload FROM task_questions WHERE task_id IN (SELECT value FROM json_each(?)) ORDER BY id").all(ids);
     const byTask = new Map<string, TaskQuestion[]>();
@@ -37,6 +39,7 @@ export function pauseTargets(db: PluginDatabase, held: readonly string[], asked:
       const targets = placeChecks(questions).filter((question) => waiting.has(question.id)).map((question): PauseTarget => ({
         kind: "question", questionId: question.id,
         label: question.kind === "check" ? `check ${question.number}` : decisionLabel(question.prompt),
+        ...(oracle.has(question.id) ? { assignee: "oracle" as const } : {}),
       }));
       if (targets.length) out.owner_question.set(taskId, targets);
     }

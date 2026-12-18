@@ -208,16 +208,16 @@ export function buildResultCopyMessage(input: { taskKey: string; headline: strin
 
 /** The message that wakes a reviewer thread when a plan is submitted to it. */
 /** A plan review stops while the owner has an open decision; the reviewer waits. */
-export function buildReviewPausedMessage(input: { taskKey: string; version: number }): string {
-  return `${input.taskKey} plan v${input.version}: review paused, waiting for the owner's decision. Check \`bb work-board plan reviews ${input.taskKey}\` before acting.`;
+export function buildReviewPausedMessage(input: { taskKey: string; version: number; oracle?: boolean }): string {
+  return `${input.taskKey} plan v${input.version}: review paused, waiting for ${input.oracle ? "an open decision that Oracle holds" : "the owner's decision"}. Check \`bb work-board plan reviews ${input.taskKey}\` before acting.`;
 }
 /** The last open decision was settled: the reviewer judges whether the plan text still holds. */
-export function buildReviewResumedMessage(input: { taskKey: string; version: number }): string {
-  return `${input.taskKey} plan v${input.version}: the owner's decision is settled. Read the decisions on the card, then judge whether the plan text still holds: approve it, or send feedback if it needs changes.`;
+export function buildReviewResumedMessage(input: { taskKey: string; version: number; oracle?: boolean }): string {
+  return `${input.taskKey} plan v${input.version}: ${input.oracle ? "the open decision is settled" : "the owner's decision is settled"}. Read the decisions on the card, then judge whether the plan text still holds: approve it, or send feedback if it needs changes.`;
 }
 /** The informational line for the author when the owner reviews the plan: nobody else acts on the settled decision. */
-export function buildOwnerReviewSettledMessage(input: { taskKey: string; version: number }): string {
-  return `${input.taskKey} plan v${input.version}: the owner's decision is settled; the owner reviews the plan.`;
+export function buildOwnerReviewSettledMessage(input: { taskKey: string; version: number; oracle?: boolean }): string {
+  return `${input.taskKey} plan v${input.version}: ${input.oracle ? "the open decision is settled" : "the owner's decision is settled"}; the owner reviews the plan.`;
 }
 export function buildReviewRequestMessage(input: { taskKey: string; version: number; /** The version this reviewer itself decided on last, if any. */ decidedVersion: number | null; blockingNotes: number; /** The approved version of a frozen plan; set when this submission is a defect fix of it. */ approvedVersion?: number | null; /** Set when a scope change since the approval is pending: the review is a full one. */ scopeChanged?: boolean }): string {
   const { taskKey: key, version, decidedVersion, approvedVersion, scopeChanged } = input;

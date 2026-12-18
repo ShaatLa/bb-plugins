@@ -26,9 +26,13 @@ function windowOf(db: Database, projectId: string, taskId: string, from: string,
   const answered = "(COALESCE(json_array_length(q.payload,'$.selectedOptionIds'),0)>0 OR COALESCE(json_extract(q.payload,'$.answerText'),'')<>'')";
   const live = "json_extract(q.payload,'$.supersededBy') IS NULL AND json_extract(q.payload,'$.withdrawnAt') IS NULL";
   // Only an answer to a question that was already open at the previous read can have released the card at that read and given the slot back now.
-  const answers = db.prepare<[string, string, string, string], { at: string }>(
-    `SELECT json_extract(q.payload,'$.updatedAt') AS at FROM task_questions q WHERE q.task_id=? AND ${live} AND ${answered} AND json_extract(q.payload,'$.updatedAt')>=? AND json_extract(q.payload,'$.updatedAt')<=? AND json_extract(q.payload,'$.createdAt')<?`)
-    .all(taskId, from, to, from).map((answer) => ({ path: "owner answer", at: answer.at, cause: "the owner answered the question the card was waiting on, so it counts again; no admission is involved" }));
+  // A verified Oracle answer (the route that recorded it agrees with the saved revision) is named as such; its cause is neutral about who decided.
+  const answers = db.prepare<[string, string, string, string], { at: string; oracle: number }>(
+    `SELECT json_extract(q.payload,'$.updatedAt') AS at, (json_extract(q.payload,'$.answeredBy')='Oracle' AND EXISTS (SELECT 1 FROM oracle_routes r WHERE r.question_id=q.id AND r.answered_revision=json_extract(q.payload,'$.revision'))) AS oracle
+     FROM task_questions q WHERE q.task_id=? AND ${live} AND ${answered} AND json_extract(q.payload,'$.updatedAt')>=? AND json_extract(q.payload,'$.updatedAt')<=? AND json_extract(q.payload,'$.createdAt')<?`)
+    .all(taskId, from, to, from).map((answer) => answer.oracle
+      ? { path: "Oracle answer", at: answer.at, cause: "the question the card was waiting on was answered, so it counts again; no admission is involved" }
+      : { path: "owner answer", at: answer.at, cause: "the owner answered the question the card was waiting on, so it counts again; no admission is involved" });
   // Anything else that can release or hand over a slot between two reads: a pause start or end, a question opened, a new lead. (An answer to an older question is read as `answers`.)
   const changed = count("SELECT COUNT(*) AS n FROM pause_log WHERE task_id=? AND event IN ('start','end') AND at>=? AND at<=?", taskId, from, to)
     || count("SELECT COUNT(*) AS n FROM task_questions q WHERE q.task_id=? AND json_extract(q.payload,'$.createdAt')>=? AND json_extract(q.payload,'$.createdAt')<=?", taskId, from, to)

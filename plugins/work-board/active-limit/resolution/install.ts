@@ -3,6 +3,7 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../../api";
 import { managerOf } from "../../queue/store";
 import { questionSchema } from "../../shared/contract";
+import { ORACLE_ANSWER_SOURCE_LINE, isReservedOracleName } from "../../db/oracle-routes";
 import { getAttempt } from "../gate-store";
 import { recordAudit } from "../store";
 import { canonicalGrant, encodeGrant, encodePeerAnswer, GRANT_KEY, GRANT_PATH, GRANT_PEER_KEY, GRANT_PEER_LATE_KEY, grantHash, grantInputSchema, isSpent, pinFor, readGrantRecord, RESIDUAL, type ClosePair, type Grant } from "./grant";
@@ -33,6 +34,8 @@ export function answerProvenanceBlock(db: Database, question: { id: string; task
   if (record.author_name !== question.answeredBy) return "the stored answer record names another author than the question";
   const lines = record.body.split("\n");
   if (lines.some((line) => line === "Answer source: agent" || line.startsWith("Answered by @thread:") || line === "Owner request:")) return "the stored record shows the answer was made by an agent";
+  // An Oracle answer is not the owner's: the marker is written only by the verified Oracle answer path, and the label is reserved, so either one refuses even a threadless record.
+  if (lines.some((line) => line === ORACLE_ANSWER_SOURCE_LINE) || isReservedOracleName(question.answeredBy) || isReservedOracleName(record.author_name)) return "the answer was made by Oracle, not by the owner";
   return null;
 }
 

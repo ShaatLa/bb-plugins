@@ -5,23 +5,23 @@ import { delegatedAnswerThread } from "../shared/thread-ref";
 import { receiptGate } from "./check-receipt";
 import { receiptInScope } from "../shared/check-receipt";
 import { assertNotPlanApproval, assertQuestionShape, assertReopenKeepsScope, assertStepsAtomic, assertStepsSingleAction, checkGuidance, isQuestionOpen, isWaitingOnOwner, normalizedPrompt, questionSnapshot, supersededRefusal } from "../shared/questions";
-import { UNANSWERED_QUESTION, WAITING_ON_OWNER, NEWEST_UNANSWERED, RECAP_WAITING } from "../db/waiting-on-owner";
+import { OWNER_QUESTION, UNANSWERED_QUESTION, WAITING_ON_OWNER, NEWEST_UNANSWERED, RECAP_WAITING } from "../db/waiting-on-owner";
 import { refreshCheckFlow } from "../db/check-flow";
 import { VISIBLE_ITERATION_QUESTION } from "../db/iteration-questions";
 import { checkFlow, verdictOf } from "../shared/check-flow";
 import type { BbPluginApi, ExperimentalPluginRpcHandlerContext, PluginRpcHandlers } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
 import { createUlid } from "../db/store";
-import { getWorkflowPolicy } from "../shared/workflow-policy";
+import { getWorkflowPolicy, isClosedStatus } from "../shared/workflow-policy";
 import { touchAttention } from "../attention/ledger";
 import { endPauses } from "../pause/store";
 import { planningOn, READINESS_HINT } from "../shared/project-settings";
 import { defaultTaskThreadId, deliverCommentToLatestAgent, notifyThread } from "../steer";
-import { captureOracle, dispatchOracle } from "./oracle";
+import { answeredRoute, bindOracleHooks, captureOracle, dispatchOracle, isReservedOracleName, liveRoute, ORACLE_ANSWER_SOURCE_LINE, ORACLE_AUTHOR, oracleAnswerProven, oracleHeldIds, oracleView, OracleRefusal, rebuildSnapshot, recoverOracle, releaseQuestionRoutes, type OracleCaller, type OracleSnapshot } from "./oracle";
 import { checkOutbox } from "./check-outbox";
 import { errorMessage } from "../shared/errors";
 import { planReviewThread, wakeReviewer } from "../plans/delivery";
-import { openDecisionIds, reviewBinding, type ReviewBinding } from "../plans/pause";
+import { openDecisionIds, pausedOnOracle, reviewBinding, type ReviewBinding } from "../plans/pause";
 import { planDebtService } from "../plan-debt/service";
 import { openPlanDebt, recordPlanDebtEvent } from "../plan-debt/store";
 import { planDebtCheckRefusal } from "../shared/plan-debt";
@@ -43,6 +43,8 @@ import {
 
 type AnswerHandler = PluginRpcHandlers<typeof tasksRpcContract>["answerQuestion"];
 type AnswerInput = Parameters<AnswerHandler>[0];
+/** What happens after an Oracle answer is committed, reported apart from the saved revision: the asker's notice (transport) and the card's own bookkeeping. */
+export type OracleEffects = { transport: "none" | "sent" | "suppressed" | "failed"; bookkeeping: "ok" | "failed" };
 
 export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
   const db = bb.storage.database();
@@ -114,7 +116,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
     return binding ? { event: after > 0 ? "paused" : "resumed", taskId, binding, recipients: plans.resultRecipients(taskId, binding.version, binding.attemptId) } : null;
   };
   /** Sends the wake after the commit. A delivery failure never undoes the question; it comes back for the command to print. */
-  async function announce(wake: Wake): Promise<PlanWake | undefined> {
+  async function announce(wake: Wake, settledBy?: "oracle"): Promise<PlanWake | undefined> {
     const task = wake && store.tasks.getTask(wake.taskId);
     const project = task && store.tasks.getProject(task.projectId);
     // With planning off the plan is not touched. An owner review has no thread to wake, but its author still hears a resume.
@@ -130,7 +132,8 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
     let hint: string | null = null;
     // A wake that went stale everywhere reports nothing.
     let sentAny = false;
-    const text = (wake.event === "paused" ? buildReviewPausedMessage : reviewerThread ? buildReviewResumedMessage : buildOwnerReviewSettledMessage)({ taskKey: task.key, version });
+    const oracle = wake.event === "paused" ? pausedOnOracle(db, task.id) : settledBy === "oracle";
+    const text = (wake.event === "paused" ? buildReviewPausedMessage : reviewerThread ? buildReviewResumedMessage : buildOwnerReviewSettledMessage)({ taskKey: task.key, version, ...(oracle ? { oracle } : {}) });
     if (reviewerThread) {
       const woke = await wakeReviewer(bb, { taskId: task.id, taskKey: task.key, threadId: reviewerThread, text, wanted });
       if (woke.delivered === "failed") {
@@ -245,10 +248,14 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
       .all(taskId)
       .map((row) => questionSchema.parse(JSON.parse(row.payload)));
   // Keep the association in the exported system comment, without changing the archive schema.
-  const answerCommentId = (question: TaskQuestion) => question.answeredBy ? db.prepare<[string, string], { id: string }>(
-    "SELECT id FROM comments WHERE task_id = ? AND kind = 'system' AND body LIKE ? ORDER BY id DESC LIMIT 1",
-  ).get(question.taskId, `%\nQuestion ID: ${question.id}; revision: %`)?.id ?? null : null;
+  // The record of the exact saved revision, so an owner takeover never resolves to the answer comment it replaced.
+  const answerCommentId = (question: TaskQuestion) => question.answeredBy ? db.prepare<[string, string, string], { id: string }>(
+    "SELECT id FROM comments WHERE task_id = ? AND kind = 'system' AND (body LIKE ? OR body LIKE ?) ORDER BY id DESC LIMIT 1",
+  ).get(question.taskId, `%\nQuestion ID: ${question.id}; revision: ${question.revision}`, `%\nQuestion ID: ${question.id}; revision: ${question.revision}\n%`)?.id ?? null : null;
   const agentAnswerAuditLine = "Answer source: agent";
+  const takeoverLine = "Owner replaced the Oracle answer with the same choice";
+  /** Written in the answer transaction of a takeover that sends nothing itself; a takeover with new files tells the asker and carries no such line. */
+  const quietTakeoverLine = "Owner notice: none";
   const answerRevisionLine = (question: TaskQuestion) => `Question ID: ${question.id}; revision: ${question.revision}`;
   const answerAudit = (question: TaskQuestion) => db.prepare<[string, string, string], { id: string; body: string }>(
     "SELECT id, body FROM comments WHERE task_id = ? AND kind = 'system' AND author_name = ? AND body LIKE ? ORDER BY id DESC LIMIT 1",
@@ -268,7 +275,9 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
     if (!name) return;
     const questions = listQuestions(taskId);
     const { held } = checkFlow(questions);
-    const open = questions.some((question) => isWaitingOnOwner(question, held));
+    // Owner action: a decision Oracle holds is not waited on from the owner; the end of the pause above still counts it as pending.
+    const oracle = oracleHeldIds(db, taskId);
+    const open = questions.some((question) => isWaitingOnOwner(question, held) && !oracle.has(question.id));
     let label = store.tasks.listLabels(task.projectId).find((item) => item.name === name);
     if (open) {
       label ??= store.tasks.createLabel({ projectId: task.projectId, name, color: "blue" });
@@ -362,41 +371,101 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
   }
   };
 
-  async function answerQuestion(input: AnswerInput, delegation?: { threadId: string; request: string }, peer = false): Promise<Awaited<ReturnType<AnswerHandler>>> {
+  // A return to the owner refreshes the card's counts, label and attention even though no revision changed.
+  bindOracleHooks(bb, (taskId) => { if (store.tasks.getTask(taskId)) store.transaction(() => syncDecisionLabel(taskId)); });
+
+  /** The route follows the saved answer in the same write: the new revision is the one Oracle answered, and only an unbroken route can take it. */
+  const markOracleAnswered = (next: TaskQuestion, fromRevision: number, generation: number) => {
+    const written = db.prepare("UPDATE oracle_routes SET revision=?, state='answered', answered_revision=?, updated_at=? WHERE question_id=? AND revision=? AND generation=? AND state IN ('pending','assigned','answered')")
+      .run(next.revision, next.revision, new Date().toISOString(), next.id, fromRevision, generation).changes === 1;
+    if (!written) throw new OracleRefusal("The question changed while the answer was being saved.");
+  };
+  /**
+   * Inside the write transaction, before anything is changed: the verified caller may answer this exact revision of this question as Oracle.
+   * `initial` answers an open revision Oracle holds; `change` revises Oracle's own answer on its current revision with the assignment unbroken.
+   * Every failure leaves the question, route, comments and notifications untouched, and none names the binding.
+   */
+  const authorizeOracle = (current: TaskQuestion, input: AnswerInput, oracle: OracleCaller): { mode: "initial" | "change"; generation: number } => {
+    const task = store.tasks.getTask(current.taskId);
+    const project = task && store.tasks.getProject(task.projectId);
+    if (!task || !project || task.id !== oracle.cardId) throw new OracleRefusal("This question is not on that card.");
+    if (task.archivedAt || isClosedStatus(project, task.status)) throw new OracleRefusal("The card is closed; the owner decides.");
+    if ((current.kind ?? "decision") !== "decision" || current.spec) throw new OracleRefusal("This kind of question is answered by the owner.");
+    if (current.withdrawnAt || current.supersededBy) throw new OracleRefusal("This question was withdrawn or replaced.");
+    const settings = db.prepare<[string], { mode: string; thread_id: string | null; bb_project_id: string | null; generation: number }>("SELECT mode, thread_id, bb_project_id, generation FROM oracle_settings WHERE tracker_id=?").get(task.projectId);
+    if (!settings || settings.mode !== "autonomous" || settings.thread_id !== oracle.threadId || settings.bb_project_id !== oracle.projectId)
+      throw new OracleRefusal("This session is not authorized to answer this question.");
+    const ref = { questionId: current.id, revision: current.revision, generation: settings.generation };
+    if (input.revision !== current.revision) throw new OracleRefusal("The revision is stale. Read the current question from the latest message and do not retry an old revision.");
+    if (isQuestionOpen(current)) {
+      const route = liveRoute(db, ref);
+      if (!route || route.thread_id !== oracle.threadId || route.bb_project_id !== oracle.projectId || route.delivery === "queued")
+        throw new OracleRefusal("This question is not assigned to this session.");
+      return { mode: "initial", generation: settings.generation };
+    }
+    const route = answeredRoute(db, ref);
+    if (!route || route.answered_revision !== current.revision || route.thread_id !== oracle.threadId || route.bb_project_id !== oracle.projectId || current.answeredBy !== ORACLE_AUTHOR)
+      throw new OracleRefusal("This answer can no longer be changed by this session.");
+    return { mode: "change", generation: settings.generation };
+  };
+
+  async function answerQuestion(input: AnswerInput, delegation?: { threadId: string; request: string }, peer = false, oracle?: OracleCaller): Promise<Awaited<ReturnType<AnswerHandler>> & { effects?: Promise<OracleEffects> }> {
+    if (!oracle && isReservedOracleName(input.authorName)) throw new Error("The author name Oracle is reserved for verified Oracle answers");
     const iteration = iterationQuestion(db, input.questionId);
     if (iteration) {
-      if (delegation || input.agentAnswer || peer) throw new Error("Only the owner app answers a plan iteration decision");
+      if (!oracle && (delegation || input.agentAnswer || peer)) throw new Error("Only the owner app answers a plan iteration decision");
       const [option] = input.selectedOptionIds;
-      if (!option || input.selectedOptionIds.length !== 1 || input.answerText?.trim() || input.attachmentIds?.length) throw new Error("Choose Allow more revisions or Split card");
+      if (!option || input.selectedOptionIds.length !== 1 || input.answerText?.trim() || input.attachmentIds?.length) throw new Error(oracle ? "Choose exactly one listed option and no text" : "Choose Allow more revisions or Split card");
       const closureBefore = store.tasks.closures.currentId(iteration.task_id);
       const result = store.transaction(() => {
-        const answer = answerIterationQuestion(db, store.tasks, iteration, input.revision, option);
-        if (answer.commentId) syncDecisionLabel(iteration.task_id);
+        let granted: { generation: number } | undefined;
+        if (oracle) {
+          const current = getQuestion(iteration.question_id);
+          granted = authorizeOracle(current, input, oracle);
+          // A same-choice replay is refused as it is for any Oracle answer; the owner's takeover with the same choice is handled below.
+          if (current.selectedOptionIds[0] === option) throw new OracleRefusal("That answer is already saved.");
+        }
+        const answer = answerIterationQuestion(db, store.tasks, iteration, input.revision, option, oracle ? { name: ORACLE_AUTHOR, oracle: true } : { name: "Owner app", oracle: false },
+          // Recorded inside the answer, before a Close answer's status move retires the route.
+          oracle && granted ? (saved) => markOracleAnswered(saved, input.revision, granted.generation) : undefined);
+        if (answer.commentId) {
+          if (!oracle) releaseQuestionRoutes(db, iteration.question_id, "owner_answer");
+          syncDecisionLabel(iteration.task_id);
+        }
         return answer;
       });
-      if (result.commentId) {
+      const after = async () => {
+        if (!result.commentId) return;
         changed(result.question.taskId);
         bb.realtime.publish("comments:changed", { taskId: result.question.taskId });
         void drainIterationNotices(bb);
         const closureAfter = store.tasks.closures.currentId(iteration.task_id);
         if (closureAfter && closureAfter !== closureBefore) await store.closures.onClosed(closureAfter);
-      }
-      return { question: result.question, commentId: result.commentId, attachmentIds: [] };
+      };
+      if (!oracle) { await after(); return { question: result.question, commentId: result.commentId, attachmentIds: [] }; }
+      // The committed decision is returned at once; what follows runs apart and is reported apart.
+      const effects: OracleEffects = { transport: "none", bookkeeping: "ok" };
+      return { question: result.question, commentId: result.commentId, attachmentIds: [], effects: after().catch((error: unknown) => {
+        effects.bookkeeping = "failed";
+        bb.log.warn(`oracle_answer_post_commit_failed question=${result.question.id} revision=${result.question.revision} cause=${errorMessage(error).slice(0, 80)}`);
+      }).then(() => effects) };
     }
-    if (!delegation && delegatedAnswerThread(input.authorName)) throw new Error("Use the manager's session CLI to answer for the owner");
-    const authorName = delegation ? `agent (${delegation.threadId}) for the owner` : input.authorName;
-    const attribution = delegation ? `Answered by @thread:${delegation.threadId} for the owner` : null;
+    if (!delegation && !oracle && delegatedAnswerThread(input.authorName)) throw new Error("Use the manager's session CLI to answer for the owner");
+    const authorName = oracle ? ORACLE_AUTHOR : delegation ? `agent (${delegation.threadId}) for the owner` : input.authorName;
+    const attribution = oracle ? "Answered by Oracle (autonomous mode)" : delegation ? `Answered by @thread:${delegation.threadId} for the owner` : null;
     let withdrawn = false;
-    let debtEvent = false, sameAnswer = false;
+    let debtEvent = false, sameAnswer = false, takeover = false;
     let notice = "";
     let comment: ReturnType<typeof store.tasks.createComment> | undefined;
     let wake: Wake = null;
     let outcome: "held" | "due" | "none" | undefined;
     const question = store.transaction(() => {
       const current = getQuestion(input.questionId);
+      const granted = oracle ? authorizeOracle(current, input, oracle) : undefined;
       assertQuestionCurrent(current);
       const before = openDecisionIds(db, current.taskId).length;
       const attachmentIds = input.attachmentIds ?? [];
+      if (oracle && attachmentIds.length) throw new OracleRefusal("Attachments are not accepted from Oracle.");
       if (new Set(attachmentIds).size !== attachmentIds.length) throw new Error("Duplicate attachment IDs");
       for (const id of attachmentIds) {
         const attachment = store.tasks.getAttachment(id);
@@ -410,6 +479,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
       if (input.revision !== current.revision)
         throw new Error("Question changed; reload it before answering");
       const clearing = !input.selectedOptionIds.length && !input.answerText?.trim();
+      if (oracle && clearing) throw new OracleRefusal("Oracle cannot clear an answer.");
       if (delegation) {
         const task = store.tasks.getTask(current.taskId)!;
         if (configuredManager(db, task.projectId) !== delegation.threadId)
@@ -426,27 +496,39 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
         if (readiness || receipt)
           throw new Error(`${readiness ? READINESS_HINT : "This project requires a UI receipt"}. Use \`bb work-board question update ${task.key} --question ${current.id} --revision ${current.revision} --reopen${readiness ? ' --smoke "<what you ran and saw>"' : ""}${receipt ? " --receipt <file>" : ""}\`.`);
       }
-      const next = questionSchema.parse({
-        ...current,
-        // Free text is always allowed now; stamping it keeps answered records valid under the pre-0.33 rule.
-        allowOther: true,
-        selectedOptionIds: input.selectedOptionIds,
-        answerText: input.answerText?.trim() || null,
-        answeredBy:
-          (input.selectedOptionIds.length || input.answerText?.trim())
-            ? authorName
-            : null,
-        revision: current.revision + 1,
-        updatedAt: new Date().toISOString(),
-      });
-      assertNoSecretsInValue(next, "question");
+      let next;
+      try {
+        next = questionSchema.parse({
+          ...current,
+          // Free text is always allowed now; stamping it keeps answered records valid under the pre-0.33 rule.
+          allowOther: true,
+          selectedOptionIds: input.selectedOptionIds,
+          answerText: input.answerText?.trim() || null,
+          answeredBy:
+            (input.selectedOptionIds.length || input.answerText?.trim())
+              ? authorName
+              : null,
+          revision: current.revision + 1,
+          updatedAt: new Date().toISOString(),
+        });
+      } catch (error) {
+        if (oracle) throw new OracleRefusal("That answer does not fit this question: choose listed option IDs, at most one for a single-choice question.");
+        throw error;
+      }
+      try { assertNoSecretsInValue(next, "question"); }
+      catch (error) { if (oracle) throw new OracleRefusal("The answer looks like it contains a secret, so it was not saved."); throw error; }
       // Attachments make a save a change, but only options and text make it a new answer.
       sameAnswer = JSON.stringify([...current.selectedOptionIds].sort()) === JSON.stringify([...next.selectedOptionIds].sort()) && current.answerText === next.answerText;
-      if (sameAnswer && !attachmentIds.length) return current;
+      // The owner replacing Oracle's answer with the same choice is a deliberate takeover: its own attribution is saved, and no effect is repeated.
+      takeover = !oracle && !delegation && sameAnswer && !clearing && current.answeredBy === ORACLE_AUTHOR;
+      if (sameAnswer && oracle) throw new OracleRefusal("That answer is already saved.");
+      if (sameAnswer && !attachmentIds.length && !takeover) return current;
       next.history = [...current.history, questionSnapshot(current)];
       db.prepare<[string, string]>(
         "UPDATE task_questions SET payload = ? WHERE id = ?",
       ).run(JSON.stringify(next), next.id);
+      if (oracle && granted) markOracleAnswered(next, current.revision, granted.generation);
+      else releaseQuestionRoutes(db, next.id, "owner_answer");
       syncDecisionLabel(next.taskId);
       wake = decisionTransition(next.taskId, before);
       const answer = answerOf(next), previous = answerOf(current);
@@ -463,6 +545,8 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
           // Keep the request's lines distinct from the metadata read by answerCommentId and the outbox.
           ...(delegation ? [attribution, "Owner request:", ...delegation.request.split(/\r\n|\r|\n/).map(line => `> ${line}`)] : []),
           ...(input.agentAnswer ? [agentAnswerAuditLine] : []),
+          ...(oracle ? [ORACLE_ANSWER_SOURCE_LINE] : []),
+          ...(takeover ? [takeoverLine, ...(attachmentIds.length ? [] : [quietTakeoverLine])] : []),
           answerRevisionLine(next),
         ].join("\n"),
       });
@@ -483,60 +567,99 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
       }
       return next;
     });
-    const commentId = comment?.id ?? answerCommentId(question);
-    const attachments = commentId ? store.tasks.listAttachmentsForComment(commentId) : [];
-    const result = { commentId, attachmentIds: attachments.map(a => a.id) };
-    changed(question.taskId);
-    if (!comment) return { ...result, question, notification: "unchanged" as const };
-    bb.realtime.publish("comments:changed", { taskId: question.taskId });
-    // Registered before any await, so a drain started by someone else cannot send the answer unseen.
-    const delivered = outcome === "due" ? outbox.watch(comment.id) : undefined;
-    const planWake = await announce(wake);
-    // Its own message, after the answer's delivery below and outside it: the reminder has its own receipts.
-    const remind = () => (debtEvent ? planDebtService(bb, store.tasks).drain() : undefined);
-    if (outcome === "held") return { ...result, question, notification: "held" as const, ...(planWake ? { planWake } : {}) };
-    if (outcome === "none") { await remind(); return { ...result, question, notification: "none" as const, ...(planWake ? { planWake } : {}) }; }
-    if (delivered) {
-      await outbox.drain().catch((error: unknown) => bb.log.warn(`check answer delivery failed: ${errorMessage(error)}`));
-      const sent = delivered();
+    // Everything below runs after the commit. For Oracle it can fail without undoing the answer, so its failures are reported apart from the saved revision.
+    const finish = async (effects: OracleEffects): Promise<Awaited<ReturnType<AnswerHandler>>> => {
+      const commentId = comment?.id ?? answerCommentId(question);
+      const attachments = commentId ? store.tasks.listAttachmentsForComment(commentId) : [];
+      const result = { commentId, attachmentIds: attachments.map(a => a.id) };
+      changed(question.taskId);
+      if (!comment) return { ...result, question, notification: "unchanged" as const };
+      bb.realtime.publish("comments:changed", { taskId: question.taskId });
+      // Registered before any await, so a drain started by someone else cannot send the answer unseen.
+      const delivered = outcome === "due" ? outbox.watch(comment.id) : undefined;
+      const planWake = await announce(wake, oracle ? "oracle" : undefined);
+      // Its own message, after the answer's delivery below and outside it: the reminder has its own receipts.
+      const remind = () => (debtEvent ? planDebtService(bb, store.tasks).drain() : undefined);
+      // A takeover with the same choice changes who decided, not what was decided: the asker already has the answer. New files are news, so they go out as for any answer.
+      if (takeover && !(input.attachmentIds?.length)) { await remind(); return { ...result, question, notification: "none" as const, ...(planWake ? { planWake } : {}) }; }
+      if (outcome === "held") return { ...result, question, notification: "held" as const, ...(planWake ? { planWake } : {}) };
+      if (outcome === "none") { await remind(); return { ...result, question, notification: "none" as const, ...(planWake ? { planWake } : {}) }; }
+      if (delivered) {
+        await outbox.drain().catch((error: unknown) => bb.log.warn(`check answer delivery failed: ${errorMessage(error)}`));
+        const sent = delivered();
+        await remind();
+        return { ...result, question, notification: sent ? ("sent" as const) : sent === undefined ? ("none" as const) : ("failed" as const), ...(planWake ? { planWake } : {}) };
+      }
+      const threadId = question.askedByThread ?? defaultTaskThreadId(store.tasks, question.taskId, comment.id);
+      if (!threadId) { await remind(); return { ...result, question, notification: "none" as const, ...(planWake ? { planWake } : {}) }; }
+      const key = taskKey(question.taskId);
+      let fenced = false;
+      const successor = () => findQuestion(question.id)?.supersededBy;
+      // The committed answer revision is the fence. The only later revision that may still send it is the immediate same-choice owner takeover, which sends nothing of its own.
+      const sameSavedAnswer = () => {
+        const live = findQuestion(question.id);
+        if (!live || live.withdrawnAt || isQuestionOpen(live)) return false;
+        if (live.revision === question.revision) return true;
+        return live.revision === question.revision + 1 && live.answeredBy !== ORACLE_AUTHOR
+          && JSON.stringify([...live.selectedOptionIds].sort()) === JSON.stringify([...question.selectedOptionIds].sort()) && live.answerText === question.answerText
+          && quietTakeover(live);
+      };
+      // The explicitly quiet takeover: its record, written with the answer, says it sent nothing, so this notice is the only one. Later changes to attachments do not matter.
+      const quietTakeover = (live: TaskQuestion) => {
+        const recordId = answerCommentId(live);
+        const body = recordId ? db.prepare<[string], { body: string }>("SELECT body FROM comments WHERE id=?").get(recordId)?.body ?? "" : "";
+        return body.includes(takeoverLine) && body.includes(quietTakeoverLine);
+      };
+      // A successor on another card is read there: the message names that card, not this one.
+      const successorKey = () => { const other = successor() && findQuestion(successor()!); return other ? taskKey(other.taskId) : key; };
+      const notifiedCount = await deliverCommentToLatestAgent(bb, store.tasks, {
+        taskId: question.taskId,
+        commentId: comment.id,
+        // Built at dispatch, so a replacement committed by then is named; queued text cannot change later, so never call it open again.
+        body: () => [
+          notice,
+          ...(withdrawn ? [`The owner withdrew this answer. Do not act on the earlier answer, and undo or report anything you already did because of it (for example, move the task back if you changed its status).${successor() ? ` This check is superseded by ${successor()}${successorKey() !== key ? ` on ${successorKey()}` : ""}: act on that question.` : ""} Before you act further, read this question's id, revision and \`supersededBy\` with \`bb work-board question list ${key}\`; when \`supersededBy\` is set, act on that successor instead${successorKey() !== key ? ` (\`bb work-board question list ${successorKey()}\`)` : ""}.`] : []),
+          ...attachments.map(a => `Attachment: ${a.fileName} (${a.sizeBytes} bytes) — \`bb work-board attachment get ${a.id} --out <path>\``),
+          `Read the current saved decision with \`bb work-board question list ${key} --json\` before continuing.`,
+        ].join("\n\n"),
+        authorName,
+        threadId,
+        mode: "queue-if-active",
+        replyHint: false,
+        // A positive answer to a check superseded after it was saved is stale and dropped; a withdrawal always goes out,
+        // or the thread could keep acting on the answer it already received.
+        // An Oracle notice not yet sent is checked against the latest committed answer: a different answer saved meanwhile (by the owner, or by Oracle itself) drops it,
+        // while the owner taking over the identical choice keeps it, since that takeover sends nothing of its own.
+        wanted: () => { const send = withdrawn || (!successor() && (!oracle || sameSavedAnswer())); if (!send) fenced = true; return send; },
+      });
+      effects.transport = notifiedCount ? "sent" : fenced ? "suppressed" : "failed";
+      // Bookkeeping is its own outcome: a notice the host accepted stays sent when the card's record of it cannot be written.
+      try {
+        store.transaction(() =>
+          store.tasks.updateComment(comment!.id, { notifiedCount }),
+        );
+        bb.realtime.publish("comments:changed", { taskId: question.taskId });
+      } catch (error) {
+        if (!oracle) throw error;
+        effects.bookkeeping = "failed";
+        bb.log.warn(`oracle_answer_bookkeeping_failed question=${question.id} revision=${question.revision} cause=${errorMessage(error).slice(0, 80)}`);
+      }
       await remind();
-      return { ...result, question, notification: sent ? ("sent" as const) : sent === undefined ? ("none" as const) : ("failed" as const), ...(planWake ? { planWake } : {}) };
-    }
-    const threadId = question.askedByThread ?? defaultTaskThreadId(store.tasks, question.taskId, comment.id);
-    if (!threadId) { await remind(); return { ...result, question, notification: "none" as const, ...(planWake ? { planWake } : {}) }; }
-    const key = taskKey(question.taskId);
-    const successor = () => findQuestion(question.id)?.supersededBy;
-    // A successor on another card is read there: the message names that card, not this one.
-    const successorKey = () => { const other = successor() && findQuestion(successor()!); return other ? taskKey(other.taskId) : key; };
-    const notifiedCount = await deliverCommentToLatestAgent(bb, store.tasks, {
-      taskId: question.taskId,
-      commentId: comment.id,
-      // Built at dispatch, so a replacement committed by then is named; queued text cannot change later, so never call it open again.
-      body: () => [
-        notice,
-        ...(withdrawn ? [`The owner withdrew this answer. Do not act on the earlier answer, and undo or report anything you already did because of it (for example, move the task back if you changed its status).${successor() ? ` This check is superseded by ${successor()}${successorKey() !== key ? ` on ${successorKey()}` : ""}: act on that question.` : ""} Before you act further, read this question's id, revision and \`supersededBy\` with \`bb work-board question list ${key}\`; when \`supersededBy\` is set, act on that successor instead${successorKey() !== key ? ` (\`bb work-board question list ${successorKey()}\`)` : ""}.`] : []),
-        ...attachments.map(a => `Attachment: ${a.fileName} (${a.sizeBytes} bytes) — \`bb work-board attachment get ${a.id} --out <path>\``),
-        `Read the current saved decision with \`bb work-board question list ${key} --json\` before continuing.`,
-      ].join("\n\n"),
-      authorName,
-      threadId,
-      mode: "queue-if-active",
-      replyHint: false,
-      // A positive answer to a check superseded after it was saved is stale and dropped; a withdrawal always goes out,
-      // or the thread could keep acting on the answer it already received.
-      wanted: () => withdrawn || !successor(),
-    });
-    store.transaction(() =>
-      store.tasks.updateComment(comment!.id, { notifiedCount }),
-    );
-    bb.realtime.publish("comments:changed", { taskId: question.taskId });
-    await remind();
-    return {
-      ...result,
-      question,
-      notification: notifiedCount ? ("sent" as const) : !withdrawn && successor() ? ("none" as const) : ("failed" as const),
-      ...(planWake ? { planWake } : {}),
+      return {
+        ...result,
+        question,
+        notification: notifiedCount ? ("sent" as const) : !withdrawn && successor() ? ("none" as const) : ("failed" as const),
+        ...(planWake ? { planWake } : {}),
+      };
     };
+    if (!oracle) return finish({ transport: "none", bookkeeping: "ok" });
+    // The committed revision goes back without waiting for the reviewer wake, the asker's notice or the bookkeeping; those run apart and report apart.
+    const effects: OracleEffects = { transport: "none", bookkeeping: "ok" };
+    return { commentId: comment?.id ?? null, attachmentIds: [], question, effects: finish(effects).then(() => effects, (error: unknown) => {
+      effects.bookkeeping = "failed";
+      bb.log.warn(`oracle_answer_post_commit_failed question=${question.id} revision=${question.revision} cause=${errorMessage(error).slice(0, 80)}`);
+      return effects;
+    }) };
   }
 
   async function answerQuestionFromSession(input: AnswerInput, threadId: string, ownerRequest: string | undefined, signal?: AbortSignal) {
@@ -567,15 +690,16 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
       const commentId = answerCommentId(question);
       const supersedesTask = linkedTask(question, question.supersedes);
       const supersededByTask = linkedTask(question, question.supersededBy);
-      return { ...question, ...(supersedesTask ? { supersedesTask } : {}), ...(supersededByTask ? { supersededByTask } : {}), answerCommentId: commentId,
+      const oracle = oracleView(db, question);
+      return { ...question, ...(supersedesTask ? { supersedesTask } : {}), ...(supersededByTask ? { supersededByTask } : {}), ...(oracle ? { oracle } : {}), answerCommentId: commentId,
         answerAttachments: commentId ? store.tasks.listAttachmentsForComment(commentId).map(({ id, fileName, mime, sizeBytes }) => ({ id, fileName, mime, sizeBytes })) : [] };
     }) }),
     questionCounts: ({ taskIds }) => ({
       counts: taskIds.length ? db.prepare<string[], { taskId: string; unanswered: number; decisions: number; checks: number; waitingOnOwner: number; recapWaiting: number; newestUnansweredAt: string | null }>(`
         SELECT t.id AS taskId,
-          (SELECT COUNT(*) FROM task_questions q WHERE q.task_id=t.id AND ${UNANSWERED_QUESTION}) + (CASE WHEN ${RECAP_WAITING} THEN 1 ELSE 0 END) AS unanswered,
-          (SELECT COUNT(*) FROM task_questions q WHERE q.task_id=t.id AND ${UNANSWERED_QUESTION} AND COALESCE(json_extract(q.payload, '$.kind'), 'decision')='decision') AS decisions,
-          (SELECT COUNT(*) FROM task_questions q WHERE q.task_id=t.id AND ${UNANSWERED_QUESTION} AND json_extract(q.payload, '$.kind')='check') AS checks,
+          (SELECT COUNT(*) FROM task_questions q WHERE q.task_id=t.id AND ${OWNER_QUESTION}) + (CASE WHEN ${RECAP_WAITING} THEN 1 ELSE 0 END) AS unanswered,
+          (SELECT COUNT(*) FROM task_questions q WHERE q.task_id=t.id AND ${OWNER_QUESTION} AND COALESCE(json_extract(q.payload, '$.kind'), 'decision')='decision') AS decisions,
+          (SELECT COUNT(*) FROM task_questions q WHERE q.task_id=t.id AND ${OWNER_QUESTION} AND json_extract(q.payload, '$.kind')='check') AS checks,
           (${WAITING_ON_OWNER}) AS waitingOnOwner,
           (${RECAP_WAITING}) AS recapWaiting,
           ${NEWEST_UNANSWERED} AS newestUnansweredAt
@@ -621,6 +745,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
       const receipt = await prepareReceipt(input.supersedes ? "supersede" : "add", question, input, predecessor);
       const warnings: string[] = receipt.warnings;
       let sourceTaskId: string | undefined;
+      let oracleSnapshot: OracleSnapshot | undefined;
       const wake = store.transaction(() => {
         receipt.verify?.();
         const before = openDecisionIds(db, question.taskId).length;
@@ -663,13 +788,15 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
         ).run(question.id, question.taskId, JSON.stringify(question));
         recordReadiness(question, input);
         receipt.record?.(question);
+        // Routed in the same write as the question, so no reader sees it as the owner's before it is Oracle's.
+        oracleSnapshot = captureOracle(db, question);
         syncDecisionLabel(question.taskId);
         // The source card lost a rejection from its active checks: its holds, label and pauses follow in the same write.
         if (sourceTaskId) syncDecisionLabel(sourceTaskId);
         return decisionTransition(question.taskId, before);
       });
       if ((input.smoke || receipt.record) && question.kind === "check") bb.realtime.publish("comments:changed", { taskId: question.taskId });
-      dispatchOracle(bb, captureOracle(db, question));
+      dispatchOracle(bb, oracleSnapshot);
       changed(question.taskId);
       if (sourceTaskId) changed(sourceTaskId);
       outbox.kick();
@@ -684,6 +811,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
       const changedContent = check.prompt !== previous.prompt || JSON.stringify(check.steps) !== JSON.stringify(previous.steps);
       const receipt = await prepareReceipt(input.reopen ? "reopen" : changedContent ? "update" : null, check, input, previous);
       let wake: Wake = null;
+      let oracleSnapshot: OracleSnapshot | undefined;
       const question = store.transaction(() => {
         receipt.verify?.();
         const current = getQuestion(input.questionId);
@@ -748,6 +876,9 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
           "UPDATE task_questions SET payload = ? WHERE id = ?",
         ).run(JSON.stringify(next), next.id);
         outbox.dropUnsent(next.id);
+        // A new revision ends the earlier assignment; it is assigned again from scratch when the mode and binding allow.
+        releaseQuestionRoutes(db, next.id, "reissued");
+        oracleSnapshot = captureOracle(db, next);
         syncDecisionLabel(next.taskId);
         wake = decisionTransition(next.taskId, before);
         store.tasks.createComment({
@@ -758,7 +889,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
         });
         return next;
       });
-      if (question.revision !== previous.revision) dispatchOracle(bb, captureOracle(db, question));
+      if (question.revision !== previous.revision) dispatchOracle(bb, oracleSnapshot);
       changed(question.taskId);
       bb.realtime.publish("comments:changed", { taskId: question.taskId });
       outbox.kick();
@@ -784,9 +915,12 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
           if (decision.revision !== ownerDecision.revision)
             throw new Error("The owner decision changed; reload it before withdrawing");
           if (isQuestionOpen(decision)) throw new Error("The owner decision is still open");
-          // Legacy app answers use these names. An agent's own or delegated answer has a different author.
-          const evidence = (decision.answeredBy === "You" || decision.answeredBy === "Owner") && answerAudit(decision);
-          if (!evidence || evidence.body.endsWith(`\n${agentAnswerAuditLine}\n${answerRevisionLine(decision)}`))
+          // Legacy app answers use these names. An agent's own or delegated answer has a different author. A verified Oracle answer counts too:
+          // the saved author, the server-written marker of that exact revision and the local route that recorded it must all agree.
+          const oracleDecision = decision.answeredBy === ORACLE_AUTHOR && oracleAnswerProven(db, decision);
+          const evidence = (decision.answeredBy === "You" || decision.answeredBy === "Owner" || oracleDecision) && answerAudit(decision);
+          if (!evidence || evidence.body.endsWith(`\n${agentAnswerAuditLine}\n${answerRevisionLine(decision)}`) ||
+              (oracleDecision && !evidence.body.endsWith(`\n${ORACLE_ANSWER_SOURCE_LINE}\n${answerRevisionLine(decision)}`)))
             throw new Error("The decision needs a recorded owner answer");
           const elapsed = Date.parse(decision.updatedAt) - Date.parse(current.updatedAt);
           if (!(elapsed > 0 || (elapsed === 0 && evidence.id > (answerAudit(current)?.id ?? evidence.id))))
@@ -801,6 +935,8 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
         assertNoSecretsInValue(next, "question");
         const before = openDecisionIds(db, current.taskId).length;
         db.prepare<[string, string]>("UPDATE task_questions SET payload = ? WHERE id = ?").run(JSON.stringify(next), next.id);
+        // Oracle's authority never survives a withdrawal; the saved answer stays visible.
+        releaseQuestionRoutes(db, next.id, "withdrawn");
         syncDecisionLabel(next.taskId);
         wake = decisionTransition(next.taskId, before);
         store.tasks.createComment({
@@ -901,5 +1037,25 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
       return { deleted };
     },
   };
-  return { handlers, answerQuestionFromSession, listQuestions, listQuestionsForProject, listTemplates, applyTemplate, reconcileRetirements };
+  /** The agent tool's entry: the caller is the host-attested thread and project, never a field of the input. */
+  const answerAsOracle = (input: AnswerInput, caller: OracleCaller) => answerQuestion(input, undefined, false, caller);
+  /** Oracle says it cannot decide: the same open revision goes back to the owner, if and only if this session still holds it. */
+  const declineAsOracle = (input: { questionId: string; revision: number }, caller: OracleCaller) => {
+    const result = store.transaction(() => {
+      const current = getQuestion(input.questionId);
+      authorizeOracle(current, { ...input, selectedOptionIds: [], authorName: ORACLE_AUTHOR }, caller);
+      if (!isQuestionOpen(current)) throw new OracleRefusal("This question already has an answer.");
+      const moved = db.prepare("UPDATE oracle_routes SET state='released', reason='cannot_decide', updated_at=? WHERE question_id=? AND revision=? AND state IN ('pending','assigned')").run(new Date().toISOString(), current.id, current.revision).changes === 1;
+      if (!moved) throw new OracleRefusal("This question is not assigned to this session.");
+      syncDecisionLabel(current.taskId);
+      return current;
+    });
+    changed(result.taskId);
+    bb.realtime.publish("comments:changed", { taskId: result.taskId });
+    bb.log.info(`oracle_returned_to_owner question=${result.id} revision=${result.revision} reason=cannot_decide`);
+    return { questionId: result.id, revision: result.revision };
+  };
+  /** Once per activation: submits what was never sent and reads the assigned thread of every still-open route. */
+  const recoverOracleRoutes = () => recoverOracle(bb, (questionId) => { const question = findQuestion(questionId); return question ? rebuildSnapshot(db, question) : undefined; });
+  return { handlers, answerAsOracle, declineAsOracle, recoverOracleRoutes, answerQuestionFromSession, listQuestions, listQuestionsForProject, listTemplates, applyTemplate, reconcileRetirements };
 }

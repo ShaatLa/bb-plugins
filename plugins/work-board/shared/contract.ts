@@ -319,6 +319,8 @@ export const questionSchema = questionStateSchema
 export type TaskQuestion = z.infer<typeof questionSchema> & {
   answerCommentId?: string | null;
   answerAttachments?: { id: string; fileName: string; mime: string; sizeBytes: number }[];
+  /** Oracle's part in this revision, read side only: the session holding the question, or the one whose answer is saved. */
+  oracle?: { state: "pending" | "assigned" | "answered"; threadId: string };
 };
 export const templateSchema = z
   .object({
@@ -1541,6 +1543,8 @@ export const tasksRpcContract = {
       supersededByTask: questionLinkedTaskSchema.optional(),
       answerCommentId: idSchema.nullable().optional(),
       answerAttachments: z.array(z.object({ id: idSchema, fileName: z.string(), mime: z.string(), sizeBytes: z.number().int().nonnegative() }).strict()).optional(),
+      /** Oracle's part in this revision (read side only, never stored or exported): holding the question, or the author of its saved answer. */
+      oracle: z.object({ state: z.enum(["pending", "assigned", "answered"]), threadId: z.string() }).strict().optional(),
     })) }).strict(),
   },
   questionCounts: {
@@ -1722,11 +1726,11 @@ export const tasksRpcContract = {
   },
   getTaskPlan: {
     input: z.object({ taskId: idSchema, version: z.number().int().min(1).optional() }).strict(),
-    output: z.object({ plan: taskPlanHeadSchema.extend({ requested: planVersionSchema.extend({ body: z.string() }).strict(), noteCounts: planNoteCountsSchema, /** Derived: in review while the card has an open owner decision. */ paused: z.boolean().default(false) }).strict().nullable(), recapGate: recapGateSchema }).strict(),
+    output: z.object({ plan: taskPlanHeadSchema.extend({ requested: planVersionSchema.extend({ body: z.string() }).strict(), noteCounts: planNoteCountsSchema, /** Derived: in review while the card has an open owner decision. */ paused: z.boolean().default(false), /** Derived: every open decision of a paused review is held by Oracle. */ pausedOnOracle: z.boolean().optional() }).strict().nullable(), recapGate: recapGateSchema }).strict(),
   },
   listTaskPlanVersions: {
     input: z.object({ taskId: idSchema }).strict(),
-    output: z.object({ plan: taskPlanHeadSchema.nullable(), versions: z.array(planVersionSchema), noteCounts: planNoteCountsSchema, paused: z.boolean().default(false) }).strict(),
+    output: z.object({ plan: taskPlanHeadSchema.nullable(), versions: z.array(planVersionSchema), noteCounts: planNoteCountsSchema, paused: z.boolean().default(false), pausedOnOracle: z.boolean().optional() }).strict(),
   },
   listPlanNotes: {
     input: z.object({ taskId: idSchema }).strict(),
@@ -1878,7 +1882,7 @@ export const tasksRpcContract = {
   },
   listPlanReviews: {
     input: z.object({ taskId: idSchema }).strict(),
-    output: z.object({ reviews: z.array(planReviewSchema), paused: z.boolean().default(false) }).strict(),
+    output: z.object({ reviews: z.array(planReviewSchema), paused: z.boolean().default(false), pausedOnOracle: z.boolean().optional() }).strict(),
   },
   setTaskPlanState: {
     input: z.object({ taskId: idSchema, state: z.enum(SETTABLE_PLAN_STATES), author: planAuthorSchema }).strict(),

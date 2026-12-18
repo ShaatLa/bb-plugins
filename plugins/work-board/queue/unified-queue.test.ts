@@ -368,13 +368,14 @@ describe("upgrading a queue of leads and a start queue", () => {
     const before = snapshot();
     // Back to the previous schema: the version row, the index and the column of this change are gone.
     // The dispatcher's migration came after it and is undone first: its table, its columns and its index.
-    f.db.prepare("DELETE FROM schema_version WHERE version>=? AND version<?").run(MIGRATIONS.length - 2, MIGRATIONS.length);
+    // The two queue migrations are the third and second from the end; the Oracle migrations that follow stay applied.
+    f.db.prepare("DELETE FROM schema_version WHERE version>=? AND version<?").run(MIGRATIONS.length - 3, MIGRATIONS.length - 1);
     f.db.exec("DROP INDEX queue_starts_open_hold; DROP TABLE queue_auto_dispatch; ALTER TABLE queue_starts DROP COLUMN origin; ALTER TABLE queue_starts DROP COLUMN hold; ALTER TABLE queue_starts DROP COLUMN queued_message_id; ALTER TABLE queue_starts DROP COLUMN request_id; ALTER TABLE queue_starts DROP COLUMN turn_id; ALTER TABLE queue_starts DROP COLUMN acked_at; ALTER TABLE queue_starts DROP COLUMN checked_at");
     f.db.exec("DROP INDEX idx_task_queue_project_order; ALTER TABLE task_queue_log DROP COLUMN lane_head_departure; ALTER TABLE scheduled_starts DROP COLUMN queue_stay");
     initializeTasksSchema(f.db);
     initializeTasksSchema(f.db);
+    expect(f.db.prepare<[number], { n: number }>("SELECT COUNT(*) AS n FROM schema_version WHERE version=?").get(MIGRATIONS.length - 3)!.n).toBe(1);
     expect(f.db.prepare<[number], { n: number }>("SELECT COUNT(*) AS n FROM schema_version WHERE version=?").get(MIGRATIONS.length - 2)!.n).toBe(1);
-    expect(f.db.prepare<[number], { n: number }>("SELECT COUNT(*) AS n FROM schema_version WHERE version=?").get(MIGRATIONS.length - 1)!.n).toBe(1);
     expect(f.db.prepare<[], { name: string }>("PRAGMA index_info(idx_task_queue_project_order)").all().map((column) => column.name)).toEqual(["project_id", "position"]);
     const after = snapshot();
     // Nothing but the ranks changed; nothing was written to the history.
