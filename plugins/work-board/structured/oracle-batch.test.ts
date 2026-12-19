@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { createFakeThreads, setup } from "../attention/fixtures";
-import { ORACLE_ANSWER_INSTRUCTIONS, ORACLE_ANSWER_TOOL, ORACLE_PREFIX, dispatchOracle, returnToOwner } from "./oracle";
+import { ORACLE_ANSWER_INSTRUCTIONS, ORACLE_ANSWER_TOOL, ORACLE_PREFIX, dispatchOracle, rebuildSnapshot, returnToOwner } from "./oracle";
 import { ORACLE_BLOCK_SEPARATOR, ORACLE_HEADER, ORACLE_MARKER_LINE, mergeOracleBlock, parseOracleEnvelope, serializeOracleEnvelope } from "./oracle-batch";
 import { registerOracleAnswerTool } from "./oracle-tool";
 
@@ -118,6 +118,19 @@ describe("the Oracle message codec", () => {
     expect(mergeOracleBlock(existing, incoming({ questionId: "01ARZ3NDEKTSV4RRFFQ69G5FB2", revision: 1 }))).toEqual({ kind: "covered" });
     expect(mergeOracleBlock(existing, incoming({ cardId: "01ARZ3NDEKTSV4RRFFQ69G5FC0", questionId: "01ARZ3NDEKTSV4RRFFQ69G5FB3" }))).toBeUndefined();
     expect(mergeOracleBlock(existing, incoming({ mode: "autonomous", questionId: "01ARZ3NDEKTSV4RRFFQ69G5FB3" }))).toBeUndefined();
+  });
+
+  it("treats an autonomous block as covering only the same revision with the same bytes", () => {
+    const existing = parseOracleEnvelope(single({ mode: "autonomous", revision: 2 }) + ORACLE_BLOCK_SEPARATOR + blockJson({ mode: "autonomous", questionId: "01ARZ3NDEKTSV4RRFFQ69G5FB2", revision: 2 }))!;
+    const incoming = (block: Block) => parseOracleEnvelope(single({ mode: "autonomous", ...block }))![0]!;
+    expect(mergeOracleBlock(existing, incoming({ revision: 2 }))).toEqual({ kind: "covered" });
+    expect(mergeOracleBlock(existing, incoming({ revision: 2, prompt: "Changed?" }))).toEqual({ kind: "apart" });
+    expect(mergeOracleBlock(existing, incoming({ revision: 1 }))).toEqual({ kind: "apart" });
+    expect(mergeOracleBlock(existing, incoming({ revision: 3 }))).toEqual({ kind: "replace", text: single({ mode: "autonomous", revision: 3 }) + ORACLE_BLOCK_SEPARATOR + blockJson({ mode: "autonomous", questionId: "01ARZ3NDEKTSV4RRFFQ69G5FB2", revision: 2 }) });
+    // Test copies keep the older rule: an equal or newer revision covers, whatever its bytes.
+    const test = parseOracleEnvelope(single({ revision: 2 }))!;
+    expect(mergeOracleBlock(test, incoming({ mode: "test", revision: 2, prompt: "Changed?" }))).toEqual({ kind: "covered" });
+    expect(mergeOracleBlock(test, incoming({ mode: "test", revision: 1 }))).toEqual({ kind: "covered" });
   });
 
   it("carries an existing block forward byte for byte, even when its JSON is not in the canonical order", () => {
@@ -568,6 +581,106 @@ describe.each(["test", "autonomous"] as const)("an Oracle session in another BB 
     expect(f.blocks(row)).toEqual([`${first.id}@1`, `${second.id}@1`]);
     expect(f.threads.sends).toBe(1);
     if (mode === "autonomous") await f.accepted(second.id);
+  });
+});
+
+describe("coverage of a queued block by the copy being packaged", () => {
+  /** A question whose first revision sits in the queue; `rewrite` stands in for whatever else could have put different bytes there. */
+  const queued = async (mode: Mode) => {
+    const f = fixture(mode);
+    const question = await f.ask(f.card, "Which layout?");
+    await vi.waitFor(() => expect(f.rows()).toHaveLength(1));
+    if (mode === "autonomous") await f.accepted(question.id);
+    const row = f.rows()[0]!;
+    const rewrite = (change: (text: string) => string) => { const next = change(f.threads.text(row)); expect(next).not.toBe(f.threads.text(row)); row.content = [{ type: "text", text: next, mentions: [] }]; return next; };
+    return { f, question, row, rewrite };
+  };
+  const otherOption = (question: { options: Array<{ id: string }> }) => (text: string) => text.replace(question.options[0]!.id, ulid(7));
+  /** Holds every standalone send until released, so acceptance can be read before and after the host answers. */
+  const holdSends = (f: Fixture) => {
+    const hold = gate();
+    const real = f.threads.sdk.threads.send;
+    f.harness.sdk.stub("threads.send", async (args: never) => { await hold.promise; return real(args); });
+    return hold.open;
+  };
+
+  it("autonomous: the exact block of the live revision covers the copy with no edit and no send", async () => {
+    const { f, question, row } = await queued("autonomous");
+    const before = { text: f.threads.text(row), updates: f.threads.updates, sends: f.threads.sends };
+    // The same revision is still unsent on the plugin's side while the host already lists the identical block.
+    f.db.prepare("UPDATE oracle_routes SET state='pending', delivery='queued' WHERE question_id=?").run(question.id);
+    dispatchOracle(f.bb, rebuildSnapshot(f.db, f.structured.listQuestions(f.card.id).find(candidate => candidate.id === question.id)!));
+    await f.accepted(question.id);
+    await quiet();
+    expect(f.threads.text(row)).toBe(before.text);
+    expect(f.threads.updates).toBe(before.updates);
+    expect(f.threads.sends).toBe(before.sends);
+    expect(f.route(question.id)).toMatchObject({ state: "assigned", delivery: "accepted", revision: 1 });
+  });
+
+  it("autonomous: a higher queued revision is not coverage; the live revision goes alone and stays answerable", async () => {
+    const { f, question, row, rewrite } = await queued("autonomous");
+    const stale = rewrite(text => text.replace('"revision":1', '"revision":3'));
+    const before = { updates: f.threads.updates, sends: f.threads.sends };
+    const release = holdSends(f);
+    const revised = await f.revise(question as never, "Which layout now?");
+    expect(revised.revision).toBe(2);
+    await vi.waitFor(() => expect(f.route(question.id)).toMatchObject({ revision: 2, delivery: "in_flight" }));
+    await quiet();
+    // Acceptance waits for the send; nothing was edited.
+    expect(f.route(question.id)?.delivery).toBe("in_flight");
+    expect(f.threads.updates).toBe(before.updates);
+    release();
+    await f.accepted(question.id);
+    expect(f.threads.sends).toBe(before.sends + 1);
+    expect(f.threads.updates).toBe(before.updates);
+    expect(f.threads.text(row)).toBe(stale);
+    expect(f.rows().map(candidate => f.blocks(candidate))).toEqual([[`${question.id}@3`], [`${question.id}@2`]]);
+    expect(await f.answerAs(f.card.id, question.id, 2, question.options[0]!.id)).not.toHaveProperty("isError");
+  });
+
+  it("autonomous: the same revision with different bytes is not coverage either", async () => {
+    const { f, question, row, rewrite } = await queued("autonomous");
+    // Revision 2 is queued, but its first option carries another valid ULID.
+    const other = rewrite(text => otherOption(question)(text.replace('"revision":1', '"revision":2').replace("Which layout?", "Which layout now?")));
+    const before = { updates: f.threads.updates, sends: f.threads.sends };
+    const release = holdSends(f);
+    await f.revise(question as never, "Which layout now?");
+    await vi.waitFor(() => expect(f.route(question.id)).toMatchObject({ revision: 2, delivery: "in_flight" }));
+    await quiet();
+    expect(f.route(question.id)?.delivery).toBe("in_flight");
+    release();
+    await f.accepted(question.id);
+    expect(f.threads.sends).toBe(before.sends + 1);
+    expect(f.threads.updates).toBe(before.updates);
+    expect(f.threads.text(row)).toBe(other);
+    const sent = f.rows().filter(candidate => candidate !== row);
+    expect(sent).toHaveLength(1);
+    expect(JSON.parse(parseOracleEnvelope(f.threads.text(sent[0]!))![0]!.json).options[0].id).toBe(question.options[0]!.id);
+    expect(await f.answerAs(f.card.id, question.id, 2, question.options[0]!.id)).not.toHaveProperty("isError");
+  });
+
+  it("autonomous: a lower queued revision is still replaced in place", async () => {
+    const { f, question, row } = await queued("autonomous");
+    await f.revise(question as never, "Which layout now?");
+    await vi.waitFor(() => expect(f.threads.updates).toBe(1));
+    expect(f.rows()).toHaveLength(1);
+    expect(f.blocks(row)).toEqual([`${question.id}@2`]);
+  });
+
+  it.each([
+    ["a higher revision", (text: string) => text.replace('"revision":1', '"revision":3')],
+    ["the same revision with other option bytes", (text: string, question: { options: Array<{ id: string }> }) => text.replace('"revision":1', '"revision":2').replace(question.options[0]!.id, ulid(7))],
+  ])("test: %s in the queue still suppresses the replayed copy", async (_label, change) => {
+    const { f, question, row, rewrite } = await queued("test");
+    const held = rewrite(text => change(text, question));
+    const before = { updates: f.threads.updates, sends: f.threads.sends };
+    await f.revise(question as never, "Which layout now?");
+    await quiet();
+    expect(f.threads.updates).toBe(before.updates);
+    expect(f.threads.sends).toBe(before.sends);
+    expect(f.threads.text(row)).toBe(held);
+    expect(f.rows()).toHaveLength(1);
   });
 });
 

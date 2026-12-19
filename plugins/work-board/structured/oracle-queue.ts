@@ -17,7 +17,7 @@ function inLane<T>(key: string, job: () => Promise<T>): Promise<T> {
 
 /** What one packaging step settled, for the caller to record: the lane is already free by the time it returns. */
 export type Packaging =
-  /** The message was edited, or already held this revision or a newer one: the host has the block, and nothing more is sent. */
+  /** The message was edited, or already held this exact copy (a test copy: this revision or a newer one): the host has the block, and nothing more is sent. */
   | { kind: "merged" }
   /** The caller's authorization failed at the write boundary: nothing was written or sent. */
   | { kind: "stale" }
@@ -48,6 +48,7 @@ function editableBlocks(bb: BbPluginApi, row: Row, incoming: OracleBlock): { blo
 /**
  * Puts one Oracle revision into the target thread's queue. While an unsent message of the same card and mode is queued, the revision joins
  * it (a new question at the end, a newer revision of a question in its own slot); anything else, a refusal included, goes as its own message.
+ * A test copy is covered by an equal or newer queued revision; an autonomous copy only by the identical block of the same revision.
  * Reading the queue, choosing the row, writing and starting a fallback send are one step per card and mode, so a competing edit never
  * starts while this one might still commit. No retries, timers or stored state.
  */
@@ -72,6 +73,8 @@ export function packageOracleCopy(bb: BbPluginApi, input: PackageInput): Promise
     } catch { return alone(); }
     const merge = target ? mergeOracleBlock(target.blocks, incoming) : undefined;
     if (!target || !merge) return alone();
+    // The queued question is not the copy being packaged: it is left untouched and the copy goes as its own message.
+    if (merge.kind === "apart") return alone();
     if (!input.authorize()) return { kind: "stale" };
     if (merge.kind === "covered") return { kind: "merged" };
     try {

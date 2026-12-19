@@ -88,15 +88,23 @@ export type OracleMerge =
   | { kind: "append"; text: string }
   /** A lower revision of the same question is in the message: the new block takes its slot. */
   | { kind: "replace"; text: string }
-  /** The message already holds this revision or a newer one: nothing may be written. */
-  | { kind: "covered" };
+  /** The message already holds what makes this copy redundant: nothing may be written, and nothing is sent. */
+  | { kind: "covered" }
+  /** The message holds this question in a form that does not cover the copy (autonomous only): it stays as it is and the copy goes as its own message. */
+  | { kind: "apart" };
 
-/** Merges the incoming block into a queued message's blocks, carrying every other block forward byte for byte. */
+/**
+ * Merges the incoming block into a queued message's blocks, carrying every other block forward byte for byte. A test copy is covered by any
+ * equal or newer revision of its question. An autonomous copy is the live, answerable revision, so only the identical block of that same
+ * revision covers it; a newer revision or other bytes at the same revision leave the message alone and the copy goes apart.
+ */
 export function mergeOracleBlock(existing: readonly OracleBlock[], incoming: OracleBlock): OracleMerge | undefined {
   const first = existing[0];
   if (!first || first.cardId !== incoming.cardId || first.mode !== incoming.mode) return undefined;
   const at = existing.findIndex(block => block.questionId === incoming.questionId);
   if (at < 0) return { kind: "append", text: serializeOracleEnvelope([...existing, incoming]) };
-  if (existing[at]!.revision >= incoming.revision) return { kind: "covered" };
+  const held = existing[at]!;
+  if (incoming.mode === "autonomous" && held.revision >= incoming.revision) return held.revision === incoming.revision && held.json === incoming.json ? { kind: "covered" } : { kind: "apart" };
+  if (held.revision >= incoming.revision) return { kind: "covered" };
   return { kind: "replace", text: serializeOracleEnvelope(existing.map((block, index) => index === at ? incoming : block)) };
 }
