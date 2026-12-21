@@ -642,12 +642,20 @@ fi
 
   const reused = { type: "reuse", environmentId: "env_example" };
   await writeFile(configPath, JSON.stringify({ ...config, environment: "reuse-parent" }));
-  for (const role of ["impl", "docs", "review", "check", "plan-review"]) {
+  for (const role of ["impl", "docs", "review", "check"]) {
     expect(await launch(role)).toMatchObject({ build: {
       brief: expect.stringContaining(`When done or blocked, notify @thread:${parent} with \`bb thread tell ${parent} '<result or blocker>'\`.`),
       spawn: { environment: reused, parentNotifications: "stuck" },
     } });
   }
+  const planReview = await launch("plan-review");
+  expect(planReview).toMatchObject({ build: {
+    brief: expect.stringContaining(`If blocked by a concrete problem, such as a failing command or missing plan, notify @thread:${parent} with \`bb thread tell ${parent} '<blocker>'\`.`),
+    spawn: { environment: reused, parentNotifications: "stuck" },
+  } });
+  if (!("build" in planReview)) throw new Error("Expected a dry-run build");
+  expect(planReview.build.brief).not.toContain("When done or blocked");
+  expect(planReview.build.brief).not.toContain("Send this message even if your final reply already contains the result");
   expect(f.mint).toHaveBeenCalledTimes(3);
   expect(f.spawn).toHaveBeenCalledTimes(3);
   expect(await launch("review", false)).toMatchObject({ dryRun: false, threadId: "thr_child" });

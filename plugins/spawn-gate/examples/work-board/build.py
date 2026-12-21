@@ -186,12 +186,17 @@ def assemble(card, config, request, role, provider, model, reason, scope):
     role_rule = ROLE_RULES[role]
     if not plan and exempt:
         role_rule = role_rule.replace("the approved plan", "the card instructions")
+    notification = (
+        f"If blocked by a concrete problem, such as a failing command or missing plan, notify @thread:{parent} with `bb thread tell {parent} '<blocker>'`.\n"
+        if role == "plan-review" else
+        f"When done or blocked, notify @thread:{parent} with `bb thread tell {parent} '<result or blocker>'`.\n"
+        "Send this message even if your final reply already contains the result.\n"
+    )
     brief = (
         f"{key} · {role} · {title}\n\n"
         f"{role_rule}\n"
         f"Keep work within `{scope}`.\n"
-        f"When done or blocked, notify @thread:{parent} with `bb thread tell {parent} '<result or blocker>'`.\n"
-        "Send this message even if your final reply already contains the result.\n"
+        f"{notification}"
         f"{review}\n## Card ({task['status']})\n{quote(task.get('description') or '')}\n\n"
         f"{plan_section}"
     )
