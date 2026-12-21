@@ -31,7 +31,7 @@ export function verdictLabels(options: readonly { label: string }[]): string[] {
 }
 
 /**
- * Confirmed is exactly one selected confirming option (the rule the readiness check uses, a comment may come with it).
+ * Confirmed is exactly one selected confirming option (the rule the owner check uses, a comment may come with it).
  * A selected Problem found, or text with no option, is a problem. Any other answer is just answered.
  */
 export function verdictOf(state: AnswerState, withdrawn = false): CheckVerdict {

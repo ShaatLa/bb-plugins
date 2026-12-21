@@ -828,7 +828,6 @@ function TaskDetail({
             <QuestionsSection
               key={task.id}
               taskId={task.id}
-              checkReadiness={project?.checkReadiness === "on"}
               query={questions}
               iteration={iteration.data}
               iterationError={iteration.error}

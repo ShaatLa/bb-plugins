@@ -1,4 +1,3 @@
-import { checkReceiptSchema, RECEIPT_LIMIT } from "./check-receipt";
 import { workflowPolicySchema } from "./workflow-policy.js";
 import { taskAdvisorySchema } from "./task-advisories";
 import { taskActivitySchema } from "./task-activity.js";
@@ -7,7 +6,6 @@ import { gitSyncMethods } from "./git-sync";
 import { lockMethods } from "./locks";
 import { activeLimitMethods } from "./active-limit";
 import { attentionUiMethods } from "./attention";
-import { checksUiMethods } from "./checks";
 import { taskDateFiltersSchema } from "./task-dates.js";
 import { PLAN_FORMATS, PLAN_OPS, PLAN_STATES } from "./plan";
 import { RECAP_NOTE_KINDS } from "./recap-notes";
@@ -15,7 +13,7 @@ import { PLAN_NOTE_BODY_MAX, PLAN_NOTE_CONTEXT_MAX, PLAN_NOTE_HEADING_MAX, PLAN_
 import type { PluginRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { staffingSettingSchema, staffingSettingViewSchema, staffingViewSchema } from "./staffing";
-import { sessionRoleInstructionsSchema, archiveSettingSchema, maxPlanIterationsSchema, ownerLanguageSchema, autoArchiveAfterDaysSchema, doneFromStatusesSchema, planExemptionPolicySchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema, boardPreferencesSchema } from "./project-settings";
+import { sessionRoleInstructionsSchema, archiveSettingSchema, maxPlanIterationsSchema, ownerLanguageSchema, autoArchiveAfterDaysSchema, planExemptionPolicySchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema, boardPreferencesSchema } from "./project-settings";
 import {
   TASK_SORTS,
   TASKS_PAGE_DEFAULT_LIMIT,
@@ -193,8 +191,7 @@ const questionOptionInputSchema = z
 
 const beyondDesignSchema = z.string().trim().min(1).max(500);
 export const smokeSchema = z.string().trim().min(20).max(2000);
-const readinessInputs = {
-  receipt: z.string().refine(s => Buffer.byteLength(s) <= RECEIPT_LIMIT, "Receipt exceeds 256 KB").optional(),
+const checkNoteInputs = {
   smoke: smokeSchema.optional(),
   beyondDesign: beyondDesignSchema.optional(),
 };
@@ -367,18 +364,13 @@ export const projectSchema = z
     statusNotifications: statusNotificationsSchema.optional(),
     /** v21: archive the sessions Work Board created for a card when it closes (default on). */
     archiveThreadsOnClose: archiveSettingSchema.optional(),
-    /** v21: archive a dedicated plan reviewer after it approved the plan (default on). */
-    checkReceipt: checkReceiptSchema.optional(),
-    checkReadiness: archiveSettingSchema.optional(),
-    doneRequiresReview: archiveSettingSchema.optional(),
-    /** v27: the statuses an agent may move a card to Done from; empty or absent means any status. */
-    doneFromStatuses: doneFromStatusesSchema.optional(),
     /** v28: the spec-confirmation gate and the approved-plan freeze (default off). */
     strictPlanning: archiveSettingSchema.optional(),
     planFreeze: archiveSettingSchema.optional(),
     overview: archiveSettingSchema.optional(),
     maxPlanIterations: maxPlanIterationsSchema.optional(),
     ownerLanguage: ownerLanguageSchema.optional(),
+    /** v21: archive a dedicated plan reviewer after approval (default on). */
     archiveReviewerOnApproval: archiveSettingSchema.optional(),
     /** Tell the project manager about a saved scope change of an approved plan (absent means on). */
     notifyManagerOnPlanScopeChange: archiveSettingSchema.optional(),
@@ -715,17 +707,13 @@ const updateProjectInputSchema = z
     staleIdleMinutes: staleIdleThresholdSchema.optional(),
     statusNotifications: statusNotificationsSchema.optional(),
     archiveThreadsOnClose: archiveSettingSchema.optional(),
-    checkReceipt: checkReceiptSchema.optional(),
-    checkReadiness: archiveSettingSchema.optional(),
-    doneRequiresReview: archiveSettingSchema.optional(),
-    /** v27: the statuses an agent may move a card to Done from; empty or absent means any status. */
-    doneFromStatuses: doneFromStatusesSchema.optional(),
     /** v28: the spec-confirmation gate and the approved-plan freeze (default off). */
     strictPlanning: archiveSettingSchema.optional(),
     planFreeze: archiveSettingSchema.optional(),
     overview: archiveSettingSchema.optional(),
     maxPlanIterations: maxPlanIterationsSchema.optional(),
     ownerLanguage: ownerLanguageSchema.optional(),
+    /** v21: archive a dedicated plan reviewer after approval (default on). */
     archiveReviewerOnApproval: archiveSettingSchema.optional(),
     /** Tell the project manager about a saved scope change of an approved plan (absent means on). */
     notifyManagerOnPlanScopeChange: archiveSettingSchema.optional(),
@@ -751,10 +739,6 @@ const updateProjectInputSchema = z
       input.staleIdleMinutes !== undefined ||
       input.statusNotifications !== undefined ||
       input.archiveThreadsOnClose !== undefined ||
-      input.checkReceipt !== undefined ||
-      input.checkReadiness !== undefined ||
-      input.doneRequiresReview !== undefined ||
-      input.doneFromStatuses !== undefined ||
       input.strictPlanning !== undefined ||
       input.planFreeze !== undefined ||
       input.overview !== undefined ||
@@ -1417,7 +1401,6 @@ export const tasksRpcContract = {
   ...lockMethods,
   ...activeLimitMethods,
   ...attentionUiMethods,
-  ...checksUiMethods,
   createFolder: {
     input: z
       .object({
@@ -1571,7 +1554,7 @@ export const tasksRpcContract = {
   createQuestion: {
     input: z
       .object({
-        ...readinessInputs,
+        ...checkNoteInputs,
         authorName: nonBlankStringSchema.optional(),
         taskId: idSchema,
         kind: z.enum(["decision", "check"]).default("decision"),
@@ -1606,8 +1589,6 @@ export const tasksRpcContract = {
         answerText: z.string().trim().max(10_000).nullable().optional(),
         revision: z.number().int().positive(),
         authorName: nonBlankStringSchema.default("You"),
-        /** Set by the CLI: a clear of a check in a project that checks readiness is refused, read inside the answer write. */
-        refuseReadinessClear: z.boolean().optional(),
         /** Set by the CLI when it runs in a thread: only the owner answers a stored understanding question (`spec: true`). */
         agentAnswer: z.boolean().optional(),
       })
@@ -1627,7 +1608,7 @@ export const tasksRpcContract = {
   updateQuestion: {
     input: z
       .object({
-        ...readinessInputs,
+        ...checkNoteInputs,
         questionId: idSchema,
         revision: z.number().int().positive(),
         prompt: nonBlankStringSchema.max(10_000),

@@ -16,11 +16,9 @@ import { registerAttention } from "./attention/rpc";
 import { registerQueue } from "./queue";
 import { registerWorkingNotStarted } from "./working-not-started/service";
 import { registerDispatchGate } from "./attention/dispatch-gate";
-import { registerChecks } from "./checks/rpc";
 import { registerTasksCli } from "./cli";
 import { registerDelegation } from "./delegate";
 import { registerLifecycle } from "./lifecycle";
-import { registerPrContributorTool } from "./review-gate/contributor-tool";
 import { registerCardSessionRoleTool } from "./session-roles/card-tool";
 import { registerCreatedCardTools } from "./created-cards/tools";
 import { registerSessionRoleAuthorizeTool } from "./session-roles/tool";
@@ -77,7 +75,6 @@ export default async function plugin(bb: BbPluginApi) {
   registerDispatchGate(bb, store);
   registerQueue(bb, store);
   registerWorkingNotStarted(bb, store);
-  registerChecks(bb);
   registerAttachments(bb, store.tasks);
   registerTasksCli(bb, store, statusPayload());
   registerDelegation(bb, store);
@@ -95,7 +92,6 @@ export default async function plugin(bb: BbPluginApi) {
   planDebtService(bb, store.tasks).register();
   // Check answers held for the agent: a per-minute safety timer, and a drain at startup for batches left by a restart.
   checkOutbox(bb, store).register();
-  registerPrContributorTool(bb, store);
   registerSessionRoleAuthorizeTool(bb, store);
   registerCardSessionRoleTool(bb, store);
   registerCreatedCardTools(bb, store);

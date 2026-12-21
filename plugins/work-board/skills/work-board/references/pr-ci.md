@@ -1,4 +1,4 @@
-# Pull requests, CI and Done after review
+# Pull requests and CI
 
 Read this file when you link or observe a pull request, wait for its CI, record review, QA or merge evidence, move a card to Done, or pause an unfinished card.
 
@@ -43,31 +43,6 @@ Blocks until every **required** check of the PR head settles and exits with a ve
 - **Claude:** run it with Bash `run_in_background` and a tool timeout of at least 3600000 ms; act on the completion notification instead of polling.
 - **Codex, Antigravity:** no background command wakes the thread, so run it in the foreground within the turn.
 - Read the command's own exit code, never a wrapper's (`cmd; echo` reports the `echo`). A plugin reload aborts waits in flight.
-
-## Done after review
-
-Only the owner sets `doneRequiresReview` in project settings (default off). When it is on, create cards outside Done. If the owner chose statuses (`doneFromStatuses`; read them with `bb work-board config get doneFromStatuses --project EXA`, empty means any), your Done is allowed only from those statuses, and the refusal names them. Even from one, an agent moving a card into any Done status, including from Canceled, needs a real review, not a pass through a status:
-
-- **A card that delivers PRs** (confirmed `delivers` links, plus every PR a `merge` record names) needs, for each PR, an approving `review` (or `qa` `pass`) comment that names the PR and its gate head and comes from a thread that is neither you nor a known author of that PR. The gate head is the merged PR's final head, the head of a current open snapshot, or, with no snapshot, the head of the `merge` record. With no current snapshot (sync off or stale) the move is refused: run `bb work-board pr refresh EXA-1` and retry. Approvals older than the last In Progress still count when they match that head.
-- **A card with no PR** needs one approving review from a thread other than you, recorded after the card last entered In Progress.
-- Record it with `bb work-board comment EXA-1 --kind review --pr 12 --head <sha> --verdict approve --thread thr_example --body "..."`. Run it from the reviewer's own session with `--thread <its own id>`: an approval counts only when its reviewer recorded it itself, so a record you made with `--thread <reader>`, a manager's or the panel's record, and an older record without `recordedByThread` are kept but do not count. The refusal names the missing evidence; it never suggests moving through In Review.
-- Authors are positive evidence only: the PR's first explicit owner (the thread that opened it, set with `bb work-board pr link KEY --url URL --owner self`), claimed once per tracker and PR and kept across relink, unlink and handover; the owner a non-excluded link names now (read live, so correcting a mistaken routing owner removes it); and threads that declared their own contribution. Sharing a checkout or environment of the PR is never authorship, and a Reader label exempts no one. Declaration is optional and needs nothing from you: a thread can record its own contribution with the native tool `work_board_pr_contributor_add {key, url}` (the calling thread only, attached to the card, the PR linked to it; no CLI or RPC does this, because they carry a caller-chosen thread id). The tool is available from the next session start. A writer nobody recorded is unknown, so the exclusion is best effort and a Done entry with no known author says `(no author known)`; an independent eligible reviewer, or the owner moving the card, still passes. Declarations and the first owner survive detach, archive, relink and handover, and travel with the PRs a card family links when it moves to another tracker; there is no removal.
-- Recording a `merge` confirms the card's single matching unconfirmed or discovered `related` link as `delivers`. Two links with the same PR number, or a merge record with no link in a project of several repositories, refuse Done: unlink one, or `bb work-board pr link EXA-1 <url> --role delivers`.
-- Every agent attempt, passed or refused, is kept in a local decision record; a passed Done entry reads `(review: #12 approve@1a2b3c4 by thr_example)`.
-
-A project move applies the same rule to every newly done family member. Entering Canceled, owner moves on the board and automatic moves stay free. Raw RPC without `agentThreadId` has panel access. Archive v26 saves the switch for newly restored projects. Existing projects keep the local switch; the review log, author threads, decisions and link history stay local, and imported approval comments never satisfy the gate.
-
-A card moves to In Review by itself when a PR it delivers becomes ready: the snapshot is open (not a draft) and the PR is new to the card, was a draft or closed before, or has a new head. The entry reads `Status changed to In Review by Work Board (owner/repo#12 ready for review at 1a2b3c4)`. A card you moved back to In Progress stays there until a new head arrives. `in_testing` and later statuses are never pulled; a `bugfix` card moves only for a new head.
-
-An agent can enable Check receipt with a host-registered validator. For example,
-
-```sh
-bb work-board config set checkReceipt '{"validatorId":"example","hint":"Generate a receipt","linkPathPattern":"^/example/"}' --project EXA
-```
-
-To tighten the setting, pass the full value. Keep the validator, timeout and hint, and either retain the pattern and all existing wrappers (adding wrappers is allowed), or remove the pattern to cover every check, including checks without links. Without a pattern, any wrapper list is allowed. `linkHosts` (for example `["127.0.0.1"]`) limits the pattern to absolute http(s) links on those hostnames; relative and `//` links then never count. You may add a host or drop the list; setting a list or removing a host is owner-only. Each changed value requires a current host registration. Only the owner can disable the setting or make other changes in project settings.
-
-When a check needs a UI receipt, run the project's production hint and pass the resulting UTF-8 file with `question add --receipt <file>` or `question update --receipt <file>`. Include it on supersede, reopen and edits to the prompt or steps. Supply readiness flags too when required. A wrapper may always pass a receipt: the CLI reports when it was unused. A stale validation needs another run, and a used verdict needs fresh evidence. Use reopen to clear a gated answer. Withdraw open scoped checks before moving their card family into a receipt project.
 
 ### Pausing unfinished work
 

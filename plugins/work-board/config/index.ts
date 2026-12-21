@@ -1,8 +1,5 @@
 import { dodEnabled } from "../dod/setting";
 import { dodService } from "../dod/service";
-import { agentReceiptRefusal, checkReceiptSchema } from "../shared/check-receipt";
-import { registeredValidator } from "../checks/receipt-registry";
-import { logReceiptChange } from "../checks/receipt-log";
 import { PluginCliError, type BbPluginApi } from "@get-bb/plugin-sdk";
 import type { z } from "zod";
 import type { TasksApiStore } from "../api";
@@ -19,8 +16,6 @@ import { REMINDER_INTERVAL_KEY, REMINDER_KEYS, REMINDER_REPEAT_KEY, reminderSett
 import { startArgsSetting, DEFAULT_START_ARGS } from "../schedule/service";
 import { splitArgs } from "../schedule/when";
 import { kindState } from "../attention/modes";
-import { CHECK_FIELDS, CHECKS_CONFIG_KEYS, CHECKS_ENABLED_OWNER_ONLY, CHECKS_PREFIX, type CheckField } from "../checks/config";
-import { checksService } from "../checks/service";
 import { WNS_MODE_KEY, setWnsMode, wnsMode } from "../working-not-started/settings";
 import { EXECUTOR_HOLDER_ROLES, executorHolderRoles, setExecutorHolderRoles } from "./executor-holder-roles";
 import { refreshIterationQuestionCopy } from "../plans/iteration-question-copy";
@@ -32,7 +27,7 @@ import { sessionRoleCatalog } from "../session-roles/catalog";
 import { replaceCatalog } from "../session-roles/service";
 import { PR_EVENT_KEYS, prEventSettings, setPrEventSetting } from "../git-sync/events";
 import { REPORT_KEYS, reportEnabled, setReportEnabled, type ReportSettingKey } from "./report-notifications";
-import { archiveSettingSchema, maxPlanIterationsSchema, ownerLanguageSchema, autoArchiveAfterDaysSchema, doneFromStatusesSchema, READINESS_OWNER_ONLY, DONE_REVIEW_OWNER_ONLY, PLANNING_OWNER_ONLY, PLAN_EXEMPTION_POLICY_OWNER_ONLY, RECAP_APPROVAL_OWNER_ONLY, STRICT_PLANNING_OWNER_ONLY, planExemptionPolicySchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema } from "../shared/project-settings";
+import { archiveSettingSchema, maxPlanIterationsSchema, ownerLanguageSchema, autoArchiveAfterDaysSchema, PLANNING_OWNER_ONLY, PLAN_EXEMPTION_POLICY_OWNER_ONLY, RECAP_APPROVAL_OWNER_ONLY, STRICT_PLANNING_OWNER_ONLY, planExemptionPolicySchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema } from "../shared/project-settings";
 
 // Per-project settings addressable one key at a time; Git settings carry a "git." prefix.
 const PROJECT_KEYS = {
@@ -43,10 +38,6 @@ const PROJECT_KEYS = {
   archiveReviewerOnApproval: archiveSettingSchema,
   notifyManagerOnPlanScopeChange: archiveSettingSchema,
   steerReviewerVerdicts: archiveSettingSchema,
-  checkReceipt: checkReceiptSchema,
-  checkReadiness: archiveSettingSchema,
-  doneRequiresReview: archiveSettingSchema,
-  doneFromStatuses: doneFromStatusesSchema,
   strictPlanning: archiveSettingSchema,
   planFreeze: archiveSettingSchema,
   overview: archiveSettingSchema,
@@ -64,7 +55,7 @@ const ATTENTION_KEYS = ["attentionMode", "manager", "autoPause", "queueMode"];
 const START_ARGS_KEY = "scheduledStartArgs";
 // The project's limit on active cards (null is Off) and the revision the owner's write is checked against; the owner changes it in the settings or the top bar.
 const ACTIVE_LIMIT_KEY = "activeCardLimit";
-export const PROJECT_CONFIG_KEYS = [...Object.keys(PROJECT_KEYS), ...Object.keys(REPORT_KEYS), "dodEnabled", ...ATTENTION_KEYS, AUTO_DISPATCH_KEY, "sessionRoleInstructions", START_ARGS_KEY, ...REMINDER_KEYS, WNS_MODE_KEY, EXECUTOR_HOLDER_ROLES, ...Object.keys(PR_EVENT_KEYS), SESSION_ROLES_KEY, `${SESSION_ROLES_KEY}Revision`, ACTIVE_LIMIT_KEY, `${ACTIVE_LIMIT_KEY}Revision`, ...GIT_KEYS.map((key) => `git.${key}`), ...CHECKS_CONFIG_KEYS];
+export const PROJECT_CONFIG_KEYS = [...Object.keys(PROJECT_KEYS), ...Object.keys(REPORT_KEYS), "dodEnabled", ...ATTENTION_KEYS, AUTO_DISPATCH_KEY, "sessionRoleInstructions", START_ARGS_KEY, ...REMINDER_KEYS, WNS_MODE_KEY, EXECUTOR_HOLDER_ROLES, ...Object.keys(PR_EVENT_KEYS), SESSION_ROLES_KEY, `${SESSION_ROLES_KEY}Revision`, ACTIVE_LIMIT_KEY, `${ACTIVE_LIMIT_KEY}Revision`, ...GIT_KEYS.map((key) => `git.${key}`)];
 
 /** JSON with object keys sorted, so two values compare equal regardless of key order; array order is kept. */
 const structural = (value: unknown) => JSON.stringify(value, (_key, entry: unknown) =>
@@ -89,7 +80,6 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       dodEnabled: dodEnabled(bb.storage.database(), projectId) ? "on" : "off",
       ...Object.fromEntries(GIT_KEYS.map((key) => [`git.${key}`, git[key] ?? null])),
       "git.overlapEnabled": overlapEnabled(git),
-      ...checksService(bb).configValues(projectId),
       requireRecapApproval: project.overview === "on" ? project.requireRecapApproval : "off",
       attentionMode: kindState(bb.storage.database(), projectId).effective.mode,
       autoPause: pauseMode(bb.storage.database(), projectId),
@@ -158,27 +148,7 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
         return { projectId, key, value: stored };
       }
       if (expected !== undefined && !key.startsWith("git.") && key !== SESSION_ROLES_KEY) throw new Error(`expected applies to git.* keys only, not ${key}`);
-      if (key === "checkReceipt") {
-        const next = checkReceiptSchema.parse(value);
-        const change = store.transaction(() => {
-          const project = requireProject(projectId);
-          const before = project.checkReceipt ?? null;
-          if (JSON.stringify(before) === JSON.stringify(next)) return null;
-          const refusal = agentReceiptRefusal(before, next);
-          if (refusal) throw new Error(`${refusal}. Change it in the ${project.prefix} project settings.`);
-          const registration = next && registeredValidator(next.validatorId);
-          const updated = store.tasks.updateProject(projectId, { checkReceipt: next });
-          return { before, after: updated.checkReceipt ?? null, prefix: updated.prefix, registration };
-        });
-        if (change) {
-          logReceiptChange(bb, change.prefix, change.before, change.after, change.registration);
-          publishProjectsChanged(bb, projectId);
-        }
-        return { projectId, key, value: next };
-      }
       // The owner changes planning in the project settings (updateProject from the app); no setting call proves the caller is the owner.
-      if (key === "checkReadiness") throw new Error(READINESS_OWNER_ONLY);
-      if (key === "doneRequiresReview") throw new Error(DONE_REVIEW_OWNER_ONLY);
       if (key === "planning") throw new Error(PLANNING_OWNER_ONLY);
       if (key === "planExemptionPolicy") throw new PluginCliError(PLAN_EXEMPTION_POLICY_OWNER_ONLY, { code: "owner_only" });
       if (key === "sessionRoleInstructions") throw new PluginCliError("Session role instructions are changed by the owner in project settings", { code: "owner_only" });
@@ -230,14 +200,6 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       }
       if (key in PR_EVENT_KEYS)
         return { projectId, key, value: setPrEventSetting(bb.storage.database(), projectId, key as keyof typeof PR_EVENT_KEYS, value) };
-      if (key.startsWith(CHECKS_PREFIX)) {
-        // `enabled` is the owner's, changed only from the project settings UI; every other field is validated and written alone.
-        if (key === `${CHECKS_PREFIX}enabled`) throw new Error(CHECKS_ENABLED_OWNER_ONLY);
-        const field = key.slice(CHECKS_PREFIX.length) as CheckField;
-        if (!CHECK_FIELDS.includes(field)) throw new Error(`Unknown setting ${key}`);
-        checksService(bb).setField(projectId, field, value);
-        return { projectId, key, value: checksService(bb).configValues(projectId)[key] ?? null };
-      }
       if (key.startsWith("git.")) {
         const field = key.slice(4);
         const current = createGitSyncStore(bb.storage.database()).config(projectId);
@@ -252,21 +214,6 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
         // The write is refused inside its transaction when the configuration changed since `current` was read.
         const { config } = await gitSyncService(bb, store).handlers.setGitSyncConfig({ projectId, config: parsed.data, ...(expected !== undefined ? { baseConfig: current } : {}) });
         return { projectId, key, value: field === "overlapEnabled" ? overlapEnabled(config) : (config as Record<string, unknown>)[field] ?? null };
-      }
-      if (key === "doneFromStatuses") {
-        // A JSON array, or "a, b" like the git list keys; an empty value means any status.
-        const ids = value === undefined || value === null || value === "" ? [] : typeof value === "string" ? value.split(",").map((item) => item.trim()).filter(Boolean) : value;
-        const next = doneFromStatusesSchema.parse(ids);
-        const change = store.transaction(() => {
-          const before = requireProject(projectId).doneFromStatuses ?? [];
-          const updated = store.tasks.updateProject(projectId, { doneFromStatuses: next });
-          return { before, after: updated.doneFromStatuses ?? [], prefix: updated.prefix };
-        });
-        if (JSON.stringify(change.before) !== JSON.stringify(change.after)) {
-          bb.log.info(`done from statuses for ${change.prefix}: ${JSON.stringify(change.before)} → ${JSON.stringify(change.after)}`);
-          publishProjectsChanged(bb, projectId);
-        }
-        return { projectId, key, value: change.after };
       }
       // Project settings are string enums; "45" parsed as JSON arrives as a number.
       const parsed = PROJECT_KEYS[key as ProjectKey].parse(typeof value === "number" ? String(value) : value);

@@ -2197,6 +2197,32 @@ export const MIGRATIONS = [
      UPDATE oracle_routes SET state = 'released', reason = 'card_changed', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
        WHERE task_id = NEW.id AND state <> 'released';
    END;`,
+  // Retire repository checks and the local receipt/review gates; shared PR and answer state stays.
+  `DROP TRIGGER IF EXISTS task_review_initial;
+   DROP TRIGGER IF EXISTS task_review_status;
+   DROP TRIGGER IF EXISTS task_review_approval;
+   DROP TRIGGER IF EXISTS pr_link_history_insert;
+   DROP TRIGGER IF EXISTS pr_link_history_update;
+   DROP TRIGGER IF EXISTS pr_link_history_delete;
+   DROP TABLE IF EXISTS checks_notice_attempts;
+   DROP TABLE IF EXISTS checks_runner_owner;
+   DROP TABLE IF EXISTS checks_config;
+   DROP TABLE IF EXISTS checks_state;
+   DROP TABLE IF EXISTS checks_delivery;
+   DROP TABLE IF EXISTS checks_attempts;
+   DROP TABLE IF EXISTS checks_ticks;
+   DROP TABLE IF EXISTS checks_items;
+   DROP TABLE IF EXISTS checks_stale_rollback;
+   DROP TABLE IF EXISTS check_receipt_verdicts;
+   DROP TABLE IF EXISTS task_review_log;
+   DROP TABLE IF EXISTS pr_author_threads;
+   DROP TABLE IF EXISTS pr_author_evidence;
+   DROP TABLE IF EXISTS review_gate_decisions;
+   DROP TABLE IF EXISTS pr_link_history;
+   ALTER TABLE projects DROP COLUMN check_receipt;
+   ALTER TABLE projects DROP COLUMN check_readiness;
+   ALTER TABLE projects DROP COLUMN done_requires_review;
+   ALTER TABLE projects DROP COLUMN done_from_statuses;`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

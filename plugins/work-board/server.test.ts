@@ -25,7 +25,11 @@ describe("Tasks plugin scaffold", () => {
       const replacement = await harness.lifecycle.reload(plugin);
       try {
         // Only the native global settings stay; the legacy migration fields are gone.
-        expect(Object.keys(replacement.harness.registrations.settingsDescriptors ?? {})).toEqual(["startScreen", "openThreadsIn", "checksBbCli", "checksRuntimePath", "badgeOpen", "badgeWaitingOnOwner", "badgeInReview", "badgeNeedsAnswer", "badgeFailedThread", "badgeStaleIdle"]);
+        expect(replacement.harness.registrations.schedules.map(entry => entry.name)).not.toContain("checks");
+        expect(replacement.harness.registrations.services.map(entry => entry.name)).not.toContain("checks-due");
+        expect(replacement.harness.registrations.rpcMethods).not.toContain("getChecksStatus");
+        expect(replacement.harness.registrations.agentTools.map(entry => entry.name)).not.toContain("work_board_pr_contributor_add");
+        expect(Object.keys(replacement.harness.registrations.settingsDescriptors ?? {})).toEqual(["startScreen", "openThreadsIn", "badgeOpen", "badgeWaitingOnOwner", "badgeInReview", "badgeNeedsAnswer", "badgeFailedThread", "badgeStaleIdle"]);
         const projects = await replacement.harness.callRpc("listProjects", {});
         expect(projects).toMatchObject({ projects: expect.arrayContaining([
           expect.objectContaining({ id: legacy.id, autoArchiveAfterDays: "off", staleIdleMinutes: "30" }),
@@ -73,7 +77,7 @@ describe("Tasks plugin scaffold", () => {
     expect(queued).toHaveBeenCalledWith(expect.objectContaining({ waitHolder: "plugin:work-board" }));
 
     const { schedules, cli, rpcMethods } = harness.registrations;
-    expect(schedules.map(job => job.name).sort()).toEqual(["active-card-limits", "attention-reconcile", "auto-archive-tasks", "capacity-waits", "checks", "git-pr-sync", "held-check-answers", "manager-claim-notices", "pause-samples", "pause-signals", "plan-debt", "plan-iteration-notices", "plan-reduction-notices", "queue-scan", "scheduled-starts", "staffing", "start-queue", "storage-maintenance", "working-not-started"]);
+    expect(schedules.map(job => job.name).sort()).toEqual(["active-card-limits", "attention-reconcile", "auto-archive-tasks", "capacity-waits", "git-pr-sync", "held-check-answers", "manager-claim-notices", "pause-samples", "pause-signals", "plan-debt", "plan-iteration-notices", "plan-reduction-notices", "queue-scan", "scheduled-starts", "staffing", "start-queue", "storage-maintenance", "working-not-started"]);
     // Recurring cards moved to Automations; the only schedule surface is a card's scheduled start (schedule/).
     expect(cli!.commands.filter(cmd => /^schedule(?: |$)/.test(cmd.name)).map(cmd => cmd.name).sort()).toEqual(["schedule"]);
     expect(rpcMethods.filter(method => /schedule/i.test(method)).sort()).toEqual(["cancelScheduledStart", "changeScheduledStart", "checkScheduledStart", "getScheduledStart", "listScheduledStartLog", "resolveScheduledStart", "scheduleOptions", "scheduleStart"]);

@@ -29,7 +29,7 @@ async function overlappingReads(between: (slot: ReturnType<typeof renderSlot>) =
   const slot = renderSlot({ ...app.navPanels[0]!, component: Mounted }, { subPath: "" }, {
     rpc: {
       listTaskCardMeta: async () => { calls++; await gate; return { metadata: [] }; },
-      getChecksStatus: async () => ({}),
+      getAttentionSettings: async () => ({}),
       queueList: async () => ({ queues: [] }), projectQueueList: async () => ({ entries: [] }),
       listLocks: async () => ({ locks: [] }),
     } as never,
@@ -47,7 +47,7 @@ describe("shared reads", () => {
   it("is cleared by a comments signal (control), but not by a settings signal or a settings fetch", async () => {
     expect(await overlappingReads((slot) => slot.emitRealtime("comments:changed", { taskId: "x" }))).toBe(2);
     expect(await overlappingReads((slot) => slot.emitRealtime("settings:changed", { projectId: "p" }))).toBe(1);
-    expect(await overlappingReads(() => rpc.call("getChecksStatus" as never, { projectId: "p" } as never))).toBe(1);
+    expect(await overlappingReads(() => rpc.call("getAttentionSettings" as never, { projectId: "p" } as never))).toBe(1);
   });
 
   it("is not split by a queue or lock read, which are pure reads", async () => {
@@ -64,7 +64,7 @@ describe("shared reads", () => {
       rpc: {
         queueList: async () => { reads++; return { queues: [] }; },
         queueAdd: async () => ({}),
-        getChecksStatus: async () => ({}),
+        getAttentionSettings: async () => ({}),
       } as never,
     });
     await waitFor(() => expect(rpc).toBeDefined());

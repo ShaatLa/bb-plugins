@@ -3,7 +3,6 @@ import { transitionExecutors } from "../pause/executor";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { currentRev, invalidateAttentionCache, retireOpenOccurrences, scanTracker } from "./ledger";
 import { ATTENTION_KIND } from "./observe";
-import { assertChecksLinkChangeAllowed } from "../checks/ownership";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
@@ -63,7 +62,6 @@ export function boundTrackerOf(db: Database, bbProjectId: string, kind = ATTENTI
 /** A relink is refused while notices are on or switching off, and so is a second link to a bound bb project. */
 export function assertLinkChangeAllowed(db: Database, trackerId: string, currentLink: string | null, nextLink: string | null): void {
   if (currentLink === nextLink) return;
-  assertChecksLinkChangeAllowed(db, trackerId, currentLink);
   const mine = db.prepare<[string], { found: number }>("SELECT 1 AS found FROM attention_modes WHERE tracker_id=? AND (bound_tracker_id IS NOT NULL OR requested_mode IS NOT NULL) LIMIT 1").get(trackerId);
   if (mine) throw new Error("Stale-status notices are on for this project: turn them off in the project settings before changing the BB project link");
   const other = nextLink ? boundTrackerOf(db, nextLink) : null;
@@ -132,7 +130,7 @@ export function inFlightAttempts(db: Database, trackerId: string, kind: string):
 
 /**
  * Complete a pending switch-off, unless a send is still in flight: the row becomes `off`, its binding is cleared, open occurrences
- * retire, and exactly one `to_shadow` ack row records the switch, which the checks runner reads as its rollback marker. One transaction.
+ * retire, and exactly one `to_shadow` ack row records the switch, as transition history. One transaction.
  */
 export function completeTransition(db: Database, trackerId: string, kind = ATTENTION_KIND): boolean {
   return db.transaction((): boolean => {

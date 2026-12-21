@@ -6,7 +6,7 @@ import { isAbsolute, join } from "node:path";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import type { TasksStore } from "../db";
-import { command } from "../checks/runner";
+import { command } from "../shared/command";
 import { errorMessage } from "../shared/errors";
 import { assertNoSecrets } from "../shared/secret-guard";
 import { PlanError, type PlanStore, type ReviewGuard } from "./store";

@@ -85,11 +85,8 @@ it("round-trips archive v12, rejects bad graphs, and preserves links on legacy i
   expect(target.dependencies.list(source.b.id).blockedBy[0]?.id).toBe(source.a.id);
   const legacy = structuredClone(archive);
   legacy.manifest.version = 11;
-  delete legacy.manifest.project.doneRequiresReview;
-  delete legacy.manifest.project.doneFromStatuses;
   delete legacy.manifest.project.strictPlanning;
   delete legacy.manifest.project.specLabels;
-  delete legacy.manifest.project.checkReadiness;
   for (const record of legacy.records) { delete record.dependencies; delete record.related; }
   restoreProject(target.bb, target.store, legacy, new Map(), true);
   expect(target.dependencies.list(source.b.id).blockedBy).toHaveLength(1);

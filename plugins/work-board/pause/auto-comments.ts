@@ -15,9 +15,12 @@ const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 /** A server-generated comment: nobody's thread, no evidence, no attachment and no row of another table pointing at it. Aliased `c`. */
 const GENERATED = `c.kind='system' AND c.author_name='Work Board' AND c.thread_id IS NULL AND c.preset_name IS NULL AND c.evidence IS NULL
   AND NOT EXISTS (SELECT 1 FROM attachments x WHERE x.comment_id=c.id)
-  AND NOT EXISTS (SELECT 1 FROM check_receipt_verdicts x WHERE x.comment_id=c.id)
-  AND NOT EXISTS (SELECT 1 FROM task_review_log x WHERE x.comment_id=c.id)
   AND NOT EXISTS (SELECT 1 FROM check_answer_outbox x WHERE x.comment_id=c.id)`;
+
+// Historical migration runs before the obsolete tables are removed; keep its original proof criteria.
+const HISTORICAL_GENERATED = `${GENERATED}
+  AND NOT EXISTS (SELECT 1 FROM check_receipt_verdicts x WHERE x.comment_id=c.id)
+  AND NOT EXISTS (SELECT 1 FROM task_review_log x WHERE x.comment_id=c.id)`;
 
 /**
  * Migration: records which existing comments an applied automatic pause event wrote, while pause_log (90 days) still shows it. A comment
@@ -36,8 +39,9 @@ export function seedAutoPauseProof(db: Database): void {
     if (row.source === "auto") entry.auto++; else entry.other++;
     events.set(key, entry);
   }
+  const historical = db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type='table' AND name IN ('check_receipt_verdicts','task_review_log')").get() as { n: number };
   const comments = db.prepare<[], { id: string; task_id: string; body: string; created_at: string }>(
-    `SELECT c.id,c.task_id,c.body,c.created_at FROM comments c WHERE (c.body LIKE 'Paused automatically: %' OR c.body LIKE 'Resumed: %') AND ${GENERATED}`).all();
+    `SELECT c.id,c.task_id,c.body,c.created_at FROM comments c WHERE (c.body LIKE 'Paused automatically: %' OR c.body LIKE 'Resumed: %') AND ${historical.n === 2 ? HISTORICAL_GENERATED : GENERATED}`).all();
   const copies = new Map<string, number>();
   for (const c of comments) { const key = `${c.task_id}\n${c.created_at}\n${c.body}`; copies.set(key, (copies.get(key) ?? 0) + 1); }
   const insert = db.prepare<[string, string, string, string, string, string, string]>("INSERT OR IGNORE INTO auto_pause_comment_proof(comment_id,task_id,created_at,body_sha256,event,source,signal) VALUES (?,?,?,?,?,?,?)");

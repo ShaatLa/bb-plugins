@@ -12,7 +12,6 @@ import {
   restoreProject,
 } from "../archive/storage";
 import { createGitSyncStore } from "./store";
-import { recordedPrAuthors } from "../review-gate/authors";
 import { createDependencyStore } from "../dependencies/store";
 import { createDod } from "../dod/store";
 import { getWorkflowPolicy } from "../shared/workflow-policy";
@@ -1904,16 +1903,7 @@ describe("automatic In Review follows a reviewable PR", () => {
     expect(await f.poll("open", 1)).toBe("in_review");
   });
 
-  it("does not record the threads of the PR's environment as its authors", async () => {
-    const f = await reviewFixture();
-    f.harness.sdk.stub("threads.list", async ({ threadIds }: { threadIds?: readonly string[] }) =>
-      (threadIds ?? []).map((id) => makeThreadResponse({ id, environmentId: "env_author" })));
-    f.harness.sdk.stub("plugins.callRpc", async () => ({ env_author: { outcome: "available", pullRequest: { number: 42, title: "Work", state: "open", url, updatedAt: "2026-11-04T00:00:00.000Z" } } }))
-    f.store.tasks.upsertTaskThread({ taskId: f.task.id, threadId: "thr_author", title: "Worker", presetName: "Default", liveStatus: "working" });
-    await f.poll("open", 1);
-    await f.poll("merged", 1);
-    expect(recordedPrAuthors(f.bb.storage.database(), f.project.id, prIdentity({ repository: "example/service", number: 42 })).map((author) => author.thread)).toEqual([]);
-  });
+
 });
 
 it("skips post-merge Actions coverage reads for an excluded base", async () => {
@@ -1961,7 +1951,6 @@ it("refreshes only the card's existing links and lets Done see the newly merged 
   data.setConfig(f.project.id, { ...config, repositories: ["example/service"], enabled: true });
   for (const link of data.links(f.task.id)) data.saveSnapshot(f.project.id, link,
     link.number === 43 ? merged(43, "2026-10-25T12:00:00Z") : snapshot(link.repository, link.number));
-  f.store.tasks.updateProject(f.project.id, { doneRequiresReview: "on" });
   f.store.tasks.createComment({ taskId: f.task.id, kind: "agent", authorName: "Reviewer", body: "Approved",
     evidence: { kind: "review", pr: 42, head: a, verdict: "approve", thread: "thr_reviewer", recordedByThread: "thr_reviewer" } });
   // Only 42 delivers. The other links exercise refresh outcomes without adding delivery gates.
@@ -1969,9 +1958,6 @@ it("refreshes only the card's existing links and lets Done see the newly merged 
   data.saveLink({ ...delivery, role: "delivers" });
   vi.setSystemTime(new Date("2026-11-11T12:20:00Z"));
   const attemptDone = () => f.harness.runCli(["update", f.task.key, "--status", "done"], { threadId: "thr_worker" });
-  const refusal = await attemptDone();
-  expect(refusal.exitCode).not.toBe(0);
-  expect(refusal.stderr).toContain("unknown or stale");
   f.client.snapshot.mockImplementation(async (repository, number) => {
     if (number === 46) throw new GithubError(503, "GitHub request failed (HTTP 503)");
     if (number === 44) return { ...snapshot(repository, number), state: "closed" };

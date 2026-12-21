@@ -10,10 +10,10 @@ switch (mode) {
   case "reject": process.exit(1); break;
   case "empty": break;
   case "whitespace": console.log(" \t "); break;
-  case "verbatim": process.stdout.write(" \t \r\n" + envelope.receipt + "\r\n"); break;
+  case "verbatim": process.stdout.write(" \t \r\n" + envelope.text + "\r\n"); break;
   case "invalid-utf8": process.stdout.write(Buffer.from([0x61, 0xc3])); break;
   case "signal": process.kill(process.pid, "SIGTERM"); break;
   case "long": console.log("a".repeat(501)); break;
   case "overflow": process.stdout.write("a".repeat(1_000_000)); break;
-  default: console.log("\n  verified " + envelope.receipt.trim() + "  ");
+  default: console.log("\n  verified " + envelope.text.trim() + "  ");
 }

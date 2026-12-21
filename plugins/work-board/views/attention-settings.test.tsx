@@ -199,11 +199,12 @@ it("shows notices off with the hint to choose a manager, saves the manager on pi
     const section = await settings.findByRole("region", { name: "Manager" });
     await waitFor(() => expect(within(section).getByTestId("attention-sender").textContent).toBe("Off"));
     // The write RPC cannot tell the owner from an agent, so the copy must not promise that agents are kept out.
-    expect(section.textContent).toMatch(/closed without merging.*check/i);
+    expect(section.textContent).toMatch(/closes without merging/i);
     fireEvent.click(within(section).getByRole("button", { name: "About the manager thread" }));
     expect((await within(document.body).findByText(/owner-only convention/)).textContent).toMatch(/owner-only convention/);
     expect(document.body.textContent).not.toMatch(/agents cannot/i);
-    expect(within(document.body).getByText(/closed without merging.*check.*exit code 2.*other stale states.*card's own session/i)).toBeTruthy();
+    expect(within(document.body).getByText(/closed without merging.*other stale states.*card's own session/i)).toBeTruthy();
+    expect(document.body.textContent).not.toMatch(/repository check/i);
     fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
     expect(section.querySelector("details")!.open).toBe(false);
     // The header switch and the reason it cannot be turned on are visible while the disclosure is closed.

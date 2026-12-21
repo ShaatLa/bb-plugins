@@ -71,17 +71,6 @@ describe("tasks storage", () => {
     } finally { await harness.dispose(); }
   });
 
-  it("preserves existing checks settings with a null repository on upgrade", async () => {
-    const { db, store, harness } = setup();
-    try {
-      const project = createProject(store, "EXA");
-      db.exec("ALTER TABLE checks_config DROP COLUMN remote; DELETE FROM schema_version WHERE version=57;");
-      db.prepare("INSERT INTO checks_config(tracker_id, branch) VALUES (?, 'main')").run(project.id);
-      createTasksStore(db);
-      expect(db.prepare("SELECT branch, remote FROM checks_config WHERE tracker_id=?").get(project.id)).toEqual({ branch: "main", remote: null });
-    } finally { await harness.dispose(); }
-  });
-
   it("backfills approvedVersion and firstApprovedVersion from the state and the approved review attempts", async () => {
     const { db, store, harness } = setup();
     try {
@@ -242,7 +231,7 @@ describe("tasks storage", () => {
       expect(planColumns("task_plans")).toEqual(expect.arrayContaining(["reviewer_kind", "reviewer_thread", "review_version"]));
       expect(planColumns("task_plan_notes")).toEqual(expect.arrayContaining(["author_kind", "author_thread"]));
       expect(planColumns("task_plan_reviews")).toEqual(expect.arrayContaining(["task_id", "version", "reviewer_kind", "reviewer_thread", "submitted_by_thread", "submitted_at", "outcome", "decided_at", "decided_by"]));
-      expect(planColumns("projects")).toEqual(expect.arrayContaining(["planning", "planning_changed_at", "planning_previous", "check_readiness", "check_receipt"]));
+      expect(planColumns("projects")).toEqual(expect.arrayContaining(["planning", "planning_changed_at", "planning_previous"]));
       expect(planColumns("task_plan_versions")).toEqual(expect.arrayContaining(["task_id", "version", "body", "base_version", "op", "target", "summary", "author_kind", "author_thread", "author_name", "created_at"]));
     } finally {
       await harness.dispose();
@@ -1157,99 +1146,28 @@ describe("tasks storage", () => {
   });
 });
 
-describe("review history", () => {
-  it("backfills approvals before current statuses and records only status changes and new approvals", async () => {
-    const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
-    try {
-      const db = bb.storage.database();
-      const f = legacyBoard(db);
-      db.prepare("UPDATE tasks SET status='in_progress' WHERE id=?").run(f.pending);
-      db.prepare("UPDATE tasks SET status='in_review' WHERE id=?").run(f.parent);
-      const approve = db.prepare("INSERT INTO comments(id,task_id,kind,author_name,body,created_at,evidence) VALUES (?,?,'agent','Reviewer','Review',CURRENT_TIMESTAMP,?)");
-      const evidence = (verdict: string) => JSON.stringify({ kind: "review", head: "a".repeat(40), verdict, thread: "thr_example", recordedByThread: "thr_example" });
-      approve.run("older", f.parent, evidence("approve"));
-      approve.run("newer", f.pending, evidence("approve"));
-      const store = createTasksStore(db);
-      expect(store.getProject(f.projectId)?.doneRequiresReview).toBe("off");
-      const rows = () => db.prepare<[], {task_id: string; kind: string; status: string | null}>("SELECT task_id,kind,status FROM task_review_log ORDER BY id").all();
-      expect(rows().slice(0, 2)).toEqual([f.parent, f.pending].map(task_id => ({ task_id, kind: "approval", status: null })));
-      expect(rows().slice(2)).toHaveLength(6);
-      expect(new Set(rows().slice(2).map(row => row.task_id)).size).toBe(6);
-      store.updateProject(f.projectId, { doneRequiresReview: "on" });
-      expect(store.reviewGateRefusal(store.getTask(f.pending)!, "done")).toBeTruthy();
-      expect(store.reviewGateRefusal(store.getTask(f.parent)!, "done")).toBeNull();
-      const task = store.createTask({ projectId: f.projectId, title: "Task" });
-      store.updateTask(task.id, { title: "Renamed", status: task.status });
-      approve.run("changes", task.id, evidence("changes"));
-      store.updateTask(task.id, { status: "in_progress" });
-      approve.run("approval", task.id, evidence("approve"));
-      expect(rows().filter(row => row.task_id === task.id).map(row => [row.kind, row.status])).toEqual([
-        ["status", "backlog"], ["status", "in_progress"], ["approval", null],
-      ]);
-    } finally { await harness.dispose(); }
-  });
-
-  it("uses durable write order and the current project's eligible roles", async () => {
-    const { store, harness } = setup();
-    vi.useFakeTimers({ toFake: ["Date"] });
-    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
-    try {
-      const project = createProject(store, "EXA");
-      const task = store.createTask({ projectId: project.id, title: "Task", status: "in_progress" });
-      const gate = (target = "done") => store.reviewGateRefusal(store.getTask(task.id)!, target);
-      const move = (status: string) => store.updateTask(task.id, { status });
-      const review = (verdict: "approve" | "changes") => store.createComment({ taskId: task.id, authorName: "Reviewer", kind: "agent", body: "Reviewed", evidence: { kind: "review", verdict, head: "a".repeat(40), thread: "thr_example", recordedByThread: "thr_example" } });
-      expect(gate()).toBeNull();
-      store.updateProject(project.id, { doneRequiresReview: "on", statuses: [...DEFAULT_TASK_STATUSES, { id: "in_testing", name: "QA" }, { id: "shipped", name: "Shipped" }], workflowPolicy: { ...getWorkflowPolicy(project), doneStatus: "shipped" } });
-      expect(gate("shipped")).toContain("cannot move to Shipped");
-      expect(gate("canceled")).toBeNull();
-      move("canceled");
-      expect(gate()).toContain("no approving review from a thread other than you since the card last entered In Progress");
-      expect(gate()).not.toContain("--status");
-      move("in_progress");
-      move("in_review");
-      move("in_testing");
-      // Passing through a review status is not a review.
-      expect(gate()).toContain("no approving review");
-      review("approve");
-      expect(gate()).toBeNull();
-      move("in_progress");
-      review("changes");
-      expect(gate()).toBeTruthy();
-      const another = store.createTask({ projectId: project.id, title: "Other card", status: "in_review" });
-      expect(store.reviewGateRefusal(another, "done")).toBeTruthy();
-      store.deleteTask(another.id);
-      review("approve");
-      expect(gate()).toBeNull();
-      move("todo");
-      move("in_progress");
-      expect(gate()).toContain("--verdict approve");
-      move("done");
-      expect(gate()).toBeNull();
-    } finally { vi.useRealTimers(); await harness.dispose(); }
-  });
-});
-
-describe("doneFromStatuses", () => {
-  it("is validated against the open statuses and pruned when a status goes away or closes", async () => {
-    const { store, harness } = setup();
-    try {
-      const project = createProject(store, "EXA");
-      expect(project.doneFromStatuses).toEqual([]);
-      expect(() => store.updateProject(project.id, { doneFromStatuses: ["nope"] })).toThrow(/not an open status/);
-      expect(() => store.updateProject(project.id, { doneFromStatuses: ["done"] })).toThrow(/not an open status/);
-      expect(() => store.updateProject(project.id, { doneFromStatuses: ["canceled"] })).toThrow(/not an open status/);
-      const statuses = [...DEFAULT_TASK_STATUSES, { id: "qa_pass", name: "QA" }];
-      store.updateProject(project.id, { statuses, doneFromStatuses: ["in_review", "qa_pass"] });
-      expect(store.getProject(project.id)!.doneFromStatuses).toEqual(["in_review", "qa_pass"]);
-      store.updateProject(project.id, { name: "Renamed" });
-      expect(store.getProject(project.id)!.doneFromStatuses).toEqual(["in_review", "qa_pass"]);
-      // Deleting a chosen status drops it.
-      store.updateProject(project.id, { statuses: statuses.filter((status) => status.id !== "qa_pass") });
-      expect(store.getProject(project.id)!.doneFromStatuses).toEqual(["in_review"]);
-      // Making it a closed role drops it too.
-      store.updateProject(project.id, { workflowPolicy: { ...getWorkflowPolicy(project), doneStatus: "in_review", canceledStatus: "canceled" } });
-      expect(store.getProject(project.id)!.doneFromStatuses).toEqual([]);
-    } finally { await harness.dispose(); }
-  });
+it("retires obsolete settings and tables when upgrading a populated database", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "work-board-upgrade-test" });
+  const db = bb.storage.database();
+  try {
+    db.exec("CREATE TABLE schema_version (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)");
+    db.pragma("foreign_keys = OFF");
+    for (const [index, migration] of MIGRATIONS.slice(0, -1).entries()) {
+      if (typeof migration === "string") db.exec(migration); else migration(db, () => {});
+      db.prepare("INSERT INTO schema_version VALUES (?, ?)").run(index + 1, "2026-01-01");
+    }
+    db.pragma("foreign_keys = ON");
+    db.exec(`INSERT INTO projects(id,name,prefix,color,created_at,check_readiness,done_requires_review,done_from_statuses,check_receipt)
+      VALUES ('project','Example','EXA','blue','2026-01-01','on','on','["todo"]','{}');
+      INSERT INTO checks_config(tracker_id,enabled,branch) VALUES ('project',1,'main');
+      INSERT INTO tasks(id,project_id,number,title,status,priority,position,created_at,updated_at)
+      VALUES ('task','project',1,'Existing','todo','none',1,'2026-01-01','2026-01-01');`);
+    createTasksStore(db);
+    const columns = db.prepare<[], { name: string }>("PRAGMA table_info(projects)").all().map(row => row.name);
+    for (const name of ["check_receipt", "check_readiness", "done_requires_review", "done_from_statuses"]) expect(columns).not.toContain(name);
+    for (const name of ["checks_config", "task_review_log", "review_gate_decisions", "pr_link_history", "check_receipt_verdicts"]) expect(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(name)).toBeUndefined();
+    for (const name of ["project_pr_history", "pr_review_moves", "check_answer_outbox"]) expect(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(name)).toBeDefined();
+    expect(db.prepare("SELECT title FROM tasks WHERE id='task'").get()).toEqual({ title: "Existing" });
+    db.exec("UPDATE tasks SET status='done' WHERE id='task'");
+  } finally { await harness.dispose(); }
 });

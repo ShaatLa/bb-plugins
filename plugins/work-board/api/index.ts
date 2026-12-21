@@ -3,7 +3,6 @@ import { assertCardOrdinaryBudget } from "../archive/card-size";
 import { activeLimitHandlers } from "../active-limit";
 import { ProjectLimitRefusal, holdText, resumeHold } from "../active-limit/admission";
 import { recordAudit } from "../active-limit/store";
-import { logReceiptChange } from "../checks/receipt-log";
 import { activeLeadOf, sessionAvailable, setPlanExemption } from "../plan-exemption/service";
 import { evaluateRecapGate } from "../plans/recap-gate";
 import { refreshIterationQuestionCopy } from "../plans/iteration-question-copy";
@@ -13,7 +12,6 @@ import { noticeRecapDecision } from "../plans/recap-notice";
 import { endPauses, pauseMode, setPauseMode, startManualPause, type PauseRow } from "../pause/store";
 import { pauseTargets } from "../pause/targets";
 import { assertNoSecrets } from "../shared/secret-guard";
-import { registeredValidator } from "../checks/receipt-registry";
 import { createHash } from "node:crypto";
 import { ORACLE_HELD, UNANSWERED_QUESTION } from "../db/waiting-on-owner";
 import { pausedOnOracle } from "../plans/pause";
@@ -52,7 +50,6 @@ import { queueWaitingFor } from "../queue/start-queue";
 import { createRoleGuidance, type RoleAvailability } from "../session-roles/guidance";
 import { managerOf, queuePlaces } from "../queue/store";
 import { attentionUiHandlers } from "../attention/rpc";
-import { checksUiHandlers } from "../checks/rpc";
 import { createLockHandlers } from "../locks/service";
 import { DEFAULT_TASK_STATUSES, STALE_STATUSES, statusLabel, taskStatusesSchema } from "../shared/statuses.js";
 import { createClosureService, type ClosureService } from "../closure/service";
@@ -82,7 +79,6 @@ import { discoverRunningTaskThreads } from "../lifecycle/discovery";
 import { displayName } from "../shared/display-name";
 import { evaluateThreadHealth } from "../shared/thread-health";
 import { environmentPullRequests } from "../git-sync/environment-prs";
-import { ReviewGateRefused } from "../review-gate/gate";
 import { dodService } from "../dod/service";
 import { dodContext, DodIncomplete } from "../dod/completion";
 import { normalizeDodText } from "../dod/text";
@@ -425,29 +421,6 @@ function labelChangeBody(
   return names.length === 0
     ? `Labels cleared by ${authorName}`
     : `Labels changed to ${names.join(", ")} by ${authorName}`;
-}
-
-/**
- * The Done rule for an agent move. Returns the review clause of the history entry when the gate passed; a refusal throws
- * with its decision, which the caller records after the rollback (a passed decision is written inside the transaction).
- */
-function assertReviewBeforeDone(store: TasksApiStore, task: StoredTask, target: string | undefined, agentThreadId?: string | null): string | undefined {
-  // shortcut: raw RPC may omit agentThreadId, use authenticated caller identity when the SDK exposes it.
-  if (!agentThreadId || !target) return undefined;
-  const gate = store.tasks.reviewGate(task, target, undefined, undefined, { mover: agentThreadId });
-  if (!gate) return undefined;
-  if (gate.refusal) throw new ReviewGateRefused(gate.refusal, gate.decision);
-  store.tasks.recordReviewGateDecision(gate.decision);
-  return gate.clause ?? undefined;
-}
-
-/** Runs a move; a refusal by the Done gate is recorded once its transaction has rolled back. */
-function recordingGateRefusal<T>(store: TasksApiStore, run: () => T): T {
-  try { return run(); }
-  catch (error) {
-    if (error instanceof ReviewGateRefused) store.tasks.recordReviewGateDecision(error.decision);
-    throw error;
-  }
 }
 
 /** An agent may not close a card while a question to the owner is open; the owner and automatic moves are not checked. */
@@ -1449,7 +1422,6 @@ export function registerHandlers(
     ...transitionHandlers(bb, store),
     ...scheduleHandlers(bb, store),
     ...staffingHandlers(staffingFor(bb, store)),
-    ...checksUiHandlers(bb),
     ...createLockHandlers(bb, store),
     createFolder(input) {
       const folder = store.tasks.createFolder(input);
@@ -1503,23 +1475,15 @@ export function registerHandlers(
       const canonical = (statuses: unknown) => JSON.stringify(taskStatusesSchema.parse(statuses));
       const moving = cardsInStatuses(bb, projectId, Object.keys(changes.statusMoves ?? {}));
       const oracleSnapshots: OracleSnapshot[] = [];
-      const { before, project, registration, questions } = store.transaction(() => {
+      const { before, project, questions } = store.transaction(() => {
         const before = store.tasks.getProject(projectId);
         if (baseStatuses && canonical(before?.statuses ?? DEFAULT_TASK_STATUSES) !== canonical(baseStatuses)) throw new Error(STALE_STATUSES);
-        const registration = changes.checkReceipt && registeredValidator(changes.checkReceipt.validatorId);
         const project = store.tasks.updateProject(projectId, changes);
         const questions = project.ownerLanguage !== before?.ownerLanguage || project.maxPlanIterations !== before?.maxPlanIterations
           ? refreshIterationQuestionCopy(bb.storage.database(), { projectId }, oracleSnapshots) : [];
-        return { before, project, registration, questions };
+        return { before, project, questions };
       });
       oracleSnapshots.forEach(snapshot => dispatchOracle(bb, snapshot));
-      // shortcut: raw RPC can change readiness or withdraw an answer, enforce owner identity when the platform authenticates app calls.
-      // shortcut: raw clients can change the selection, omit caller identity or import open checks, and local agents
-      // running as the server user can edit its registry, upgrade when owner calls and host files can be isolated.
-      logReceiptChange(bb, project.prefix, before?.checkReceipt ?? null, project.checkReceipt ?? null, registration);
-      if (project.checkReadiness !== before?.checkReadiness) bb.log.info(`check readiness for ${project.prefix}: ${before?.checkReadiness} → ${project.checkReadiness}`);
-      if (project.doneRequiresReview !== before?.doneRequiresReview) bb.log.info(`done after review for ${project.prefix}: ${before?.doneRequiresReview} → ${project.doneRequiresReview}`);
-      if (JSON.stringify(project.doneFromStatuses ?? []) !== JSON.stringify(before?.doneFromStatuses ?? [])) bb.log.info(`done from statuses for ${project.prefix}: ${JSON.stringify(before?.doneFromStatuses ?? [])} → ${JSON.stringify(project.doneFromStatuses ?? [])}`);
       if ((project.strictPlanning ?? "off") !== (before?.strictPlanning ?? "off")) bb.log.info(`strict planning for ${project.prefix}: ${before?.strictPlanning ?? "off"} → ${project.strictPlanning}`);
       if ((project.planExemptionPolicy ?? "off") !== (before?.planExemptionPolicy ?? "off")) bb.log.info(`plan exemption policy for ${project.prefix}: ${before?.planExemptionPolicy ?? "off"} → ${project.planExemptionPolicy}`);
       if ((project.requireRecapApproval ?? "off") !== (before?.requireRecapApproval ?? "off")) bb.log.info(`require Overview approval for ${project.prefix}: ${before?.requireRecapApproval ?? "off"} → ${project.requireRecapApproval}`);
@@ -1733,7 +1697,6 @@ export function registerHandlers(
           }
           // The caller's own session is attached first, so the closure snapshot below includes it.
           assertNoOpenOwnerQuestions(bb, store, before, input.status, mover);
-          const doneClause = assertReviewBeforeDone(store, before, input.status, mover);
           const attached = attachment && !before.archivedAt && (!dodOverride || attachment.threadId === mover)
             ? attachManualLink(store.tasks, current.id, attachment) : undefined;
           const actor = dodOverride?.actor ?? input.authorName;
@@ -1746,7 +1709,7 @@ export function registerHandlers(
             progressNote: input.progressNote,
             authorName: actor,
             status: input.status,
-            statusLog: { by: actor, ...(doneClause ? { cause: doneClause } : {}) },
+            statusLog: { by: actor },
             priority: input.priority,
             dueDate: input.dueDate,
             parentTaskId: input.parentTaskId,
@@ -1819,7 +1782,6 @@ export function registerHandlers(
           };
         }
         if (error instanceof TasksDomainFailure) return taskFailure(error);
-        if (error instanceof ReviewGateRefused) store.tasks.recordReviewGateDecision(error.decision);
         throw error;
       }
     },
@@ -1884,22 +1846,21 @@ export function registerHandlers(
       const current = store.tasks.getTask(input.taskId);
       if (!current) throw new Error(`Task not found: ${input.taskId}`);
       const closureBefore = store.tasks.closures.currentId(current.id);
-      const result = recordingGateRefusal(store, () => store.transaction(() => {
+      const result = store.transaction(() => {
         const before = store.tasks.getTask(current.id);
         if (!before) throw new Error(`Task not found: ${input.taskId}`);
         assertNoOpenOwnerQuestions(bb, store, before, input.status, input.agentThreadId);
-        const doneClause = assertReviewBeforeDone(store, before, input.status, input.agentThreadId);
         const moved = store.tasks.updatePosition(current.id, {
           closerThreadId: input.agentThreadId ?? null,
           status: input.status,
-          statusLog: { by: input.authorName, ...(doneClause ? { cause: doneClause } : {}) },
+          statusLog: { by: input.authorName },
           notifyStatus: Boolean(input.agentThreadId),
           beforeTaskId: input.beforeTaskId,
           afterTaskId: input.afterTaskId,
         });
         const statusChanged = moved.status !== current.status;
         return { task: apiTask(store, moved), statusChanged };
-      }));
+      });
       publishTasksChanged(bb, result.task.id, result.task.projectId);
       if (result.statusChanged) publishCommentsChanged(bb, result.task.id);
       const closureAfter = store.tasks.closures.currentId(current.id);
@@ -1913,7 +1874,7 @@ export function registerHandlers(
     async moveTaskToProject(input) {
       const current = store.tasks.getTask(input.taskId);
       if (!current) throw new Error(`Task not found: ${input.taskId}`);
-      const result = recordingGateRefusal(store, () => store.transaction(() => {
+      const result = store.transaction(() => {
         const outcome = store.tasks.moveTaskToProject(
           current.id,
           input.projectId,
@@ -1931,7 +1892,7 @@ export function registerHandlers(
           ]);
         }
         return { task: apiTask(store, outcome.task), moved: outcome.moved };
-      }));
+      });
       if (result.moved.length > 0) {
         for (const { task } of result.moved) {
           publishTasksChanged(bb, task.id, current.projectId);

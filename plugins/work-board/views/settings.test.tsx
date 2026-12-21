@@ -8,7 +8,6 @@ import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { createStore, registerTasksApi } from "../api";
 import { registerAttention } from "../attention/rpc";
-import { registerChecks } from "../checks/rpc";
 import { tasksRpcContract } from "../shared/contract";
 
 window.matchMedia ??= (media: string) => ({
@@ -546,8 +545,6 @@ it("lets the owner pick each planning mode for the selected project, and the cho
       /statuses/i,
       /planning/i,
       /definition of done/i,
-      /checks and review/i,
-      /repository checks/i,
       /git.*pull requests/i,
       /manager/i,
       /^notifications$/i,
@@ -576,11 +573,6 @@ it("lets the owner pick each planning mode for the selected project, and the cho
     expect(activityBoxes[0]!.getAttribute("aria-label")).toMatch(/idle.*after/i);
     expect(activityBoxes[1]!.getAttribute("aria-label")).toMatch(/notify.*status changes/i);
     expect(mode().textContent).toContain("Off");
-    const review = () => within(settings.getByRole("region", { name: "Checks and review" }));
-    fireEvent.click(review().getByRole("switch", { name: "Check readiness" }));
-    await waitFor(() => expect(store.tasks.getProject(alpha.id)?.checkReadiness).toBe("on"));
-    fireEvent.click(review().getByRole("switch", { name: "Done after review" }));
-    await waitFor(() => expect(store.tasks.getProject(alpha.id)?.doneRequiresReview).toBe("on"));
     // The reviewer switch is shown only while planning is not Off.
     expect(region().queryByRole("switch", { name: "Archive the plan reviewer after approval" })).toBeNull();
     for (const [label, value] of [["Optional", "optional"], ["Required", "required"], ["Off", "off"], ["Required", "required"]] as const) {
@@ -839,7 +831,7 @@ it.each([false, true])("offers Manage labels and presets above the project secti
     if (hasProject) await settings.findByRole("region", { name: "Planning" });
     else await settings.findByText("Create a project to configure its workflow.");
     const sections = settings.queryByTestId("project-settings");
-    expect(sections ? within(sections).getAllByRole("heading", { level: 3 }) : []).toHaveLength(hasProject ? 13 : 0);
+    expect(sections ? within(sections).getAllByRole("heading", { level: 3 }) : []).toHaveLength(hasProject ? 11 : 0);
     if (sections) expect(manage.compareDocumentPosition(sections) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     fireEvent.click(manage);
     expect(settings.navigateCalls).toContainEqual({ method: "toPluginPanel", path: "work-board", options: { subPath: "manage" } });
@@ -950,19 +942,18 @@ it("saves notification modes independently for each selected project", async () 
   } finally { cleanup(); await harness.dispose(); }
 });
 
-it("refreshes only the checks and attention getters on a settings signal, whichever tracker it names, and the wider set on projects:changed", async () => {
+it("refreshes only the attention getter on a settings signal, whichever tracker it names, and the wider set on projects:changed", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {
     const store = createStore(bb);
-    registerTasksApi(bb, store); registerAttention(bb); registerChecks(bb);
+    registerTasksApi(bb, store); registerAttention(bb);
     store.tasks.createProject({ name: "Alpha", prefix: "ALP", color: "blue", linkedBbProjectId: "proj_example" });
     const settings = renderSlot(app.settingsSections[0]!, {}, {
       rpc: Object.fromEntries(Object.keys(tasksRpcContract).map((method) => [method, (input: unknown) => harness.callRpc(method, input)])),
       sdk: { threads: { list: async () => [] } },
     });
     await wait(() => settings.getByTestId("attention-sender"));
-    await wait(() => settings.getByTestId("checks-status"));
     // The refreshes the signal must cause arrive (awaited, not timed), then a quiet period shows nothing more follows.
     const burst = async (channel: "settings:changed" | "projects:changed", projectId: string | null, expected: string[]) => {
       await tick(300);
@@ -973,126 +964,13 @@ it("refreshes only the checks and attention getters on a settings signal, whiche
       await tick(600);
       return methods();
     };
-    expect(await burst("settings:changed", store.tasks.listProjects()[0]!.id, ["getAttentionSettings", "getChecksStatus"])).toEqual(["getAttentionSettings", "getChecksStatus"]);
-    // A signal naming another tracker still refreshes both: a shared runner can change this tracker's status.
-    expect(await burst("settings:changed", "tracker_other", ["getAttentionSettings", "getChecksStatus"])).toEqual(["getAttentionSettings", "getChecksStatus"]);
-    expect(await burst("projects:changed", null, ["config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "getActiveCardLimit", "getAttentionSettings", "getChecksStatus", "getGitSyncConfig", "getOracleSettings", "getSessionRoles", "getStaffingSetting", "listProjects"])).toEqual(["config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "getActiveCardLimit", "getAttentionSettings", "getChecksStatus", "getGitSyncConfig", "getOracleSettings", "getSessionRoles", "getStaffingSetting", "listProjects"]);
+    expect(await burst("settings:changed", store.tasks.listProjects()[0]!.id, ["getAttentionSettings"])).toEqual(["getAttentionSettings"]);
+    // A signal naming another tracker still refreshes attention.
+    expect(await burst("settings:changed", "tracker_other", ["getAttentionSettings"])).toEqual(["getAttentionSettings"]);
+    expect(await burst("projects:changed", null, ["config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "getActiveCardLimit", "getAttentionSettings", "getGitSyncConfig", "getOracleSettings", "getSessionRoles", "getStaffingSetting", "listProjects"])).toEqual(["config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "getActiveCardLimit", "getAttentionSettings", "getGitSyncConfig", "getOracleSettings", "getSessionRoles", "getStaffingSetting", "listProjects"]);
   } finally { cleanup(); await harness.dispose(); }
 });
 
-it("reopens every receipt policy field saved for the project", async () => {
-  const {bb,harness}=createFakePluginHost({pluginId:"work-board"});
-  const dir = mkdtempSync(join(os.tmpdir(), "receipt-settings-"));
-  const home = vi.spyOn(os, "homedir").mockReturnValue(dir);
-  try {
-    mkdirSync(join(dir, ".bb"));
-    writeFileSync(join(dir, ".bb", "work-board-receipt-validators.json"), JSON.stringify({
-      preview: { argv: ["/opt/validation/check"], cwd: "/opt/validation" },
-    }));
-    const store=createStore(bb);
-    const project=store.tasks.createProject({name:"Example",prefix:"EXA",color:"blue"});
-    registerTasksApi(bb,store);
-    const rpc=Object.fromEntries(Object.keys(tasksRpcContract).map(method=>[method,(input:unknown)=>harness.callRpc(method,input)]));
-    const show=()=>renderSlot(app.settingsSections[0]!,{},{rpc});
-    const fields={"Registered validator ID":"preview","Receipt timeout (seconds)":"45","Receipt production hint":"make receipt","Link path pattern":"^/canvas/"};
-    const add=(noun:string,value:string)=>{ fireEvent.change(panel.getByLabelText(`New ${noun}`),{target:{value}}); fireEvent.click(panel.getByRole("button",{name:`Add ${noun}`})); };
-    const panel=show();
-    fireEvent.click(await panel.findByRole("switch",{name:"Check receipt"}));
-    for(const [name,value] of Object.entries(fields)) fireEvent.change(panel.getByLabelText(name),{target:{value}});
-    for(const [noun,value] of [["wrapper","/_frame?src"],["wrapper","/view?url"],["host","127.0.0.1"],["host","localhost"]] as const) add(noun,value);
-    fireEvent.click(panel.getByRole("button",{name:"Save check receipt"}));
-    await waitFor(()=>expect(store.tasks.getProject(project.id)?.checkReceipt?.linkWrappers).toEqual(["/_frame?src","/view?url"]));
-    expect(store.tasks.getProject(project.id)?.checkReceipt?.linkHosts).toEqual(["127.0.0.1","localhost"]);
-    cleanup();
-    const reloaded=show();
-    for(const [name,value] of Object.entries(fields)) expect(((await reloaded.findByLabelText(name)) as HTMLInputElement).value).toBe(value);
-    for(const [name,value] of [["Link wrappers 1","/_frame?src"],["Link wrappers 2","/view?url"],["Link hosts 1","127.0.0.1"],["Link hosts 2","localhost"]]) expect(((await reloaded.findByLabelText(name)) as HTMLInputElement).value).toBe(value);
-  } finally {
-    home.mockRestore();
-    rmSync(dir, { recursive: true, force: true });
-    cleanup();
-    await harness.dispose();
-  }
-});
-
-it.each([["wrapper", "Link wrappers", "linkWrappers"], ["host", "Link hosts", "linkHosts"]] as const)("keeps the %s rows exactly as saved: Save waits for a pending, empty or duplicate value, and × is the only way to drop one", async (noun, label, field) => {
-  // A wrapper is a path with a query parameter; a host is a bare name.
-  const [one, two] = noun === "wrapper" ? ["/one?src", "/two?url"] : ["one.example", "two.example"];
-  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
-  const dir = mkdtempSync(join(os.tmpdir(), "receipt-rows-"));
-  const home = vi.spyOn(os, "homedir").mockReturnValue(dir);
-  try {
-    mkdirSync(join(dir, ".bb"));
-    writeFileSync(join(dir, ".bb", "work-board-receipt-validators.json"), JSON.stringify({ preview: { argv: ["/opt/validation/check"], cwd: "/opt/validation" } }));
-    const store = createStore(bb);
-    const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
-    registerTasksApi(bb, store);
-    const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)]));
-    const panel = renderSlot(app.settingsSections[0]!, {}, { rpc });
-    fireEvent.click(await panel.findByRole("switch", { name: "Check receipt" }));
-    fireEvent.change(panel.getByLabelText("Registered validator ID"), { target: { value: "preview" } });
-    fireEvent.change(panel.getByLabelText("Receipt production hint"), { target: { value: "make receipt" } });
-    const save = () => panel.getByRole("button", { name: "Save check receipt" }) as HTMLButtonElement;
-    const note = () => panel.queryByTestId(`${noun}-list-note`)?.textContent ?? null;
-    const draft = () => panel.getByLabelText(`New ${noun}`) as HTMLInputElement;
-    const row = (index: number) => panel.getByLabelText(`${label} ${index}`) as HTMLInputElement;
-    const stored = () => store.tasks.getProject(project.id)?.checkReceipt?.[field];
-    expect(save().disabled).toBe(false);
-    // A value typed in the add row but not added is never left out silently.
-    fireEvent.change(draft(), { target: { value: one } });
-    expect(save().disabled).toBe(true);
-    expect(note()).toMatch(new RegExp(`add or clear.*${noun}`, "i"));
-    fireEvent.keyDown(draft(), { key: "Enter" });
-    expect(row(1).value).toBe(one);
-    expect(draft().value).toBe("");
-    expect(save().disabled).toBe(false);
-    expect(note()).toBeNull();
-    // A duplicate is not added and says why; clearing the add row lets Save through again.
-    fireEvent.change(draft(), { target: { value: ` ${one} ` } });
-    fireEvent.click(panel.getByRole("button", { name: `Add ${noun}` }));
-    expect(note()).toMatch(/already/i);
-    expect(panel.queryByLabelText(`${label} 2`)).toBeNull();
-    expect(save().disabled).toBe(true);
-    // Once the matching row is gone the refusal no longer holds: the note is the pending-add reason.
-    fireEvent.click(panel.getByRole("button", { name: `Remove ${one}` }));
-    expect(note()).toMatch(new RegExp(`add or clear.*${noun}`, "i"));
-    fireEvent.click(panel.getByRole("button", { name: `Add ${noun}` }));
-    expect(row(1).value).toBe(one);
-    expect(note()).toBeNull();
-    fireEvent.change(draft(), { target: { value: " "+one+" " } });
-    fireEvent.click(panel.getByRole("button", { name: `Add ${noun}` }));
-    expect(note()).toMatch(/already/i);
-    fireEvent.change(draft(), { target: { value: "" } });
-    expect(save().disabled).toBe(false);
-    // An empty value is not added either.
-    fireEvent.keyDown(draft(), { key: "Enter" });
-    expect(note()).toBe(`Enter a ${noun} first`);
-    fireEvent.change(draft(), { target: { value: two } });
-    fireEvent.click(panel.getByRole("button", { name: `Add ${noun}` }));
-    expect(row(2).value).toBe(two);
-    // A row edited to empty, or to a copy of another, blocks Save until it is fixed.
-    fireEvent.change(row(2), { target: { value: "  " } });
-    expect(save().disabled).toBe(true);
-    expect(note()).toMatch(/empty row|enter a value/i);
-    fireEvent.change(row(2), { target: { value: ` ${one}` } });
-    expect(save().disabled).toBe(true);
-    expect(note()).toBe(`Duplicate ${noun}: ${one}`);
-    fireEvent.change(row(2), { target: { value: ` ${two} ` } });
-    expect(save().disabled).toBe(false);
-    fireEvent.click(save());
-    await waitFor(() => expect(stored()).toEqual([one, two]));
-    // × is the only way to drop a value: removing both leaves the list out of the saved receipt.
-    fireEvent.click(await panel.findByRole("button", { name: `Remove ${one}` }));
-    fireEvent.click(panel.getByRole("button", { name: `Remove ${two}` }));
-    fireEvent.click(save());
-    await waitFor(() => expect(stored()).toBeUndefined());
-  } finally {
-    home.mockRestore();
-    rmSync(dir, { recursive: true, force: true });
-    cleanup();
-    await harness.dispose();
-  }
-});
 
 const rpcOf = (harness: { callRpc: (method: string, input: unknown) => Promise<unknown> }) => ({ rpc: Object.fromEntries(Object.keys(tasksRpcContract).map((method) => [method, (input: unknown) => harness.callRpc(method, input)])) });
 
@@ -1148,52 +1026,6 @@ it("asks only for the role when an empty status is referenced, and deletes an un
     fireEvent.click(settings.getByRole("button", { name: "Remove Todo" }));
     await waitFor(() => expect(store.tasks.getProject(project.id)?.statuses?.map((status) => status.id)).not.toContain("todo"));
     expect(settings.queryByRole("button", { name: "Delete" })).toBeNull();
-  } finally { cleanup(); await harness.dispose(); }
-});
-
-it("picks the statuses an agent's Done may come from: the picker shows only while the switch is on, saves each change, names the real statuses, and never offers closed ones", async () => {
-  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
-  try {
-    const store = createStore(bb);
-    const alpha = store.tasks.createProject({ name: "Alpha", prefix: "A", color: "blue" });
-    store.tasks.updateProject(alpha.id, {
-      statuses: [{ id: "backlog", name: "Ideas" }, { id: "in_progress", name: "Doing" }, { id: "in_review", name: "Checking" }, { id: "in_testing", name: "QA" }, { id: "done", name: "Shipped" }, { id: "canceled", name: "Dropped" }],
-      workflowPolicy: { doneStatus: "done", canceledStatus: "canceled", inProgressStatus: "in_progress", newCardStatus: "backlog", reviewStatus: "in_review", testingStatus: "in_testing" } as never,
-    });
-    registerTasksApi(bb, store);
-    const settings = renderSlot(app.settingsSections[0]!, {}, { rpc: Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)])) });
-    const region = () => within(settings.getByRole("region", { name: "Checks and review" }));
-    const saved = () => store.tasks.getProject(alpha.id)?.doneFromStatuses;
-    await settings.findByRole("combobox", { name: "Mode" });
-    expect(settings.queryByTestId("done-from-statuses")).toBeNull();
-    fireEvent.click(region().getByRole("switch", { name: "Done after review" }));
-    const picker = await settings.findByTestId("done-from-statuses");
-    expect(within(picker).getByTestId("done-from-any").textContent).toBe("Any status");
-    // The full sentence sits behind the row's ⓘ button; it is opened whenever it is not showing.
-    const hint = () => {
-      const sentence = /^An agent can move a card to Done only from/;
-      if (!within(document.body).queryByText(sentence)) fireEvent.click(region().getByRole("button", { name: "About Done after review" }));
-      return within(document.body).getByText(sentence).textContent!;
-    };
-    expect(hint()).toMatch(/Done.*any status.*approving review.*Doing.*never blocked/i);
-    // Closed statuses are never offered.
-    fireEvent.click(within(picker).getByRole("combobox", { name: "Add status" }));
-    expect((await settings.findAllByRole("option")).map(option => option.textContent)).toEqual(["Ideas", "Doing", "Checking", "QA"]);
-    fireEvent.click(settings.getByRole("option", { name: "QA" }));
-    await waitFor(() => expect(saved()).toEqual(["in_testing"]));
-    fireEvent.click(within(settings.getByTestId("done-from-statuses")).getByRole("combobox", { name: "Add status" }));
-    fireEvent.click(await settings.findByRole("option", { name: "Checking" }));
-    await waitFor(() => expect(saved()).toEqual(["in_review", "in_testing"]));
-    await waitFor(() => expect(hint()).toMatch(/Checking or QA/));
-    expect(within(settings.getByTestId("done-from-statuses")).queryByTestId("done-from-any")).toBeNull();
-    fireEvent.click(within(settings.getByTestId("done-from-statuses")).getByRole("button", { name: "Remove Checking" }));
-    await waitFor(() => expect(saved()).toEqual(["in_testing"]));
-    fireEvent.click(within(settings.getByTestId("done-from-statuses")).getByRole("button", { name: "Remove QA" }));
-    await waitFor(() => expect(saved()).toEqual([]));
-    await waitFor(() => expect(hint()).toMatch(/any status/i));
-    // Turning the switch off hides the picker.
-    fireEvent.click(region().getByRole("switch", { name: "Done after review" }));
-    await waitFor(() => expect(settings.queryByTestId("done-from-statuses")).toBeNull());
   } finally { cleanup(); await harness.dispose(); }
 });
 
@@ -1326,10 +1158,8 @@ it("keeps every visible settings hint to one short line; the explanations sit be
     const alpha = store.tasks.createProject({ name: "Alpha", prefix: "A", color: "blue", linkedBbProjectId: "proj_example" });
     store.tasks.updateProject(alpha.id, { planning: "required" });
     registerTasksApi(bb, store);
-    registerChecks(bb);
     const settings = renderSlot(app.settingsSections[0]!, {}, rpcOf(harness));
     await settings.findByRole("combobox", { name: "Mode" });
-    await settings.findByRole("region", { name: "Repository checks" }).then((card) => within(card).findByLabelText("Branch"));
     await settings.findByRole("region", { name: "Manager" }).then((card) => within(card).findByRole("button", { name: /^Manager thread:/ }));
     const hints = [...settings.container.querySelectorAll<HTMLElement>("section p")]
       .filter((node) => !node.closest("details:not([open])"))
@@ -1340,7 +1170,7 @@ it("keeps every visible settings hint to one short line; the explanations sit be
     // Every card's explanation is reachable: the ⓘ buttons exist and carry their subject.
     const infos = settings.getAllByRole("button", { name: /^About / }).map((node) => node.getAttribute("aria-label"));
     expect(infos.length).toBeGreaterThan(15);
-    expect(infos).toEqual(expect.arrayContaining(["About Mode", "About Check readiness", "About Check receipt", "About Done after review", "About Repository checks", "About Archive completed tasks after"]));
+    expect(infos).toEqual(expect.arrayContaining(["About Mode", "About Archive completed tasks after"]));
   } finally { cleanup(); await harness.dispose(); }
 });
 

@@ -85,7 +85,6 @@ it("shows the three General cards with no project, and saves selects and switche
     await waitFor(() => expect(settings.getByRole("combobox", { name: "Start screen" }).textContent).toContain("All tasks"));
     expect(settings.rpcCalls).toContainEqual({ method: "globalSettings.set", input: { values: { startScreen: "all" } } });
     await waitFor(() => expect(within(general.querySelector("section")!).getByTestId("save-status").textContent).toBe("Saved"));
-    // The runner paths moved into Repository checks, so Storage ends General.
     expect(within(general).queryByLabelText("BB CLI absolute path")).toBeNull();
   } finally { cleanup(); await harness.dispose(); }
 });

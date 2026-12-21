@@ -19,11 +19,6 @@ export const PLAN_EXEMPTION_POLICY_OWNER_ONLY = "the plan exemption policy is ch
 export const planningOn = (project: { planning?: string | null }) => project.planning === "optional" || project.planning === "required";
 export const planningRequired = (project: { planning?: string | null }) => project.planning === "required";
 export const planningOffMessage = (prefix: string) => `planning is off for project ${prefix}; the owner can enable it in the project settings`;
-export const READINESS_OWNER_ONLY = "check readiness is changed by the owner in the project settings";
-/** The statuses an agent may move a card to Done from (project setting "Done after review"); empty means any status. */
-export const doneFromStatusesSchema = z.array(z.string().trim().min(1)).max(50).refine((ids) => new Set(ids).size === ids.length, { message: "status ids must be unique" });
-export const DONE_REVIEW_OWNER_ONLY = "done after review is changed by the owner in the project settings";
-export const READINESS_HINT = "This project checks readiness before owner checks: smoke-test what you send";
 /** Whether an executor, designer or QA start waits for the owner's Approve on the current Recap (strict planning only); only the owner turns it on or off. */
 export const RECAP_APPROVAL_OWNER_ONLY = "requiring the owner's Approve on the Overview is changed by the owner in the project settings";
 export const STRICT_PLANNING_OWNER_ONLY = "strict planning is turned off by the owner in the project settings";

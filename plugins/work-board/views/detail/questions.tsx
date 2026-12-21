@@ -550,7 +550,6 @@ function IterationAnswer({ question, decision, onSave, onError }: {
 
 export function QuestionsSection({
   taskId,
-  checkReadiness,
   iteration,
   iterationError,
   onIterationChanged,
@@ -560,7 +559,6 @@ export function QuestionsSection({
   onError,
 }: {
   taskId: string;
-  checkReadiness?: boolean;
   iteration?: PlanIterationDecision;
   iterationError?: string | null;
   onIterationChanged?: () => void;
@@ -575,7 +573,6 @@ export function QuestionsSection({
   const [options, setOptions] = useState<
     (Omit<TaskQuestion["options"][number], "id"> & { id?: string })[]
   >([{ label: "" }, { label: "" }]);
-  const [smoke, setSmoke] = useState("");
   const [multiple, setMultiple] = useState(false);
   const [kind, setKind] = useState<"decision" | "check">("decision");
   const [saving, setSaving] = useState(false);
@@ -588,11 +585,8 @@ export function QuestionsSection({
     setOptions([{ label: "" }, { label: "" }]);
     setMultiple(false);
     setKind("decision");
-    setSmoke("");
     setReopen(false);
   }, [adding]);
-  const showReadiness = checkReadiness && kind === "check";
-  const requireReadiness = showReadiness && (!editing || reopen || prompt.trim() !== editing.prompt);
   const closeForm = () => {
     setEditing(null);
     onAddingChange(false);
@@ -676,7 +670,6 @@ export function QuestionsSection({
             setOptions(question.options);
             setMultiple(question.mode === "multiple");
             setKind(question.kind);
-            setSmoke("");
             setReopen(false);
           }}
           onSave={async (selectedOptionIds, answerText, files) => {
@@ -820,10 +813,8 @@ export function QuestionsSection({
                   ? { recommendationReason: option.recommendationReason }
                   : {}),
               }));
-              const readiness = showReadiness ? { smoke: smoke || undefined } : {};
               if (editing) {
                 await rpc.call("updateQuestion", {
-                  ...readiness,
                   questionId: editing.id,
                   revision: editing.revision,
                   prompt,
@@ -834,7 +825,6 @@ export function QuestionsSection({
                 });
               } else {
                 await rpc.call("createQuestion", {
-                  ...readiness,
                   taskId,
                   prompt,
                   mode: multiple ? "multiple" : "single",
@@ -878,11 +868,6 @@ export function QuestionsSection({
             disabled={saving}
             onChange={(event) => setPrompt(event.target.value)}
           />
-          {showReadiness && <>
-            <label className="block text-sm">Smoke test
-              <Textarea value={smoke} onChange={e => setSmoke(e.target.value)} required={requireReadiness} minLength={20} maxLength={2000} disabled={saving} />
-            </label>
-          </>}
           {options.map((value, index) => (
             <div key={index} className="space-y-2">
               <div className="flex items-center gap-2">

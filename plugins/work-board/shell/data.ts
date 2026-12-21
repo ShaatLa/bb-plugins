@@ -46,7 +46,7 @@ const readMethods = new Set<string>([
 
 // Pure reads of the settings views: never shared between callers (a refresh after an event must not join a read that started
 // before it) and never clearing the shared read caches.
-const freshReads = new Set<string>(["getChecksStatus", "getAttentionSettings", "config.get"]);
+const freshReads = new Set<string>(["getAttentionSettings", "config.get"]);
 
 export function useTasksRpc() {
   const rpc = useRpc<TasksRpcContract>();

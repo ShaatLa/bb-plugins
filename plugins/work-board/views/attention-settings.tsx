@@ -23,7 +23,6 @@ const CONDITIONS = [
 const DETAILS = [
   "Tasks waiting on an unfinished blocker and ongoing epics are skipped.",
   "A task is reported after it has been stuck for 10 minutes, then again only if it recovers and gets stuck again.",
-  "While on, repository check reports leave these tasks out; while off, they may still list them.",
   "Turning notices off and on again starts over.",
 ];
 const STATE_TEXT = {
@@ -315,9 +314,9 @@ export function AttentionSettings({ projectId }: { projectId: string }) {
           <div className="flex flex-col gap-3 rounded-lg border border-border px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
             <div className="min-w-0 space-y-1">
               <h4 className="text-sm font-medium">Manager thread</h4>
-              <p className="flex items-center gap-1 text-xs text-muted-foreground">Receives a PR closed without merging and failed repository check runs.
+              <p className="flex items-center gap-1 text-xs text-muted-foreground">Receives a notice when a linked PR closes without merging.
                 <InfoButton label="the manager thread">
-                  <p>Receives, for this project, a notice when a linked PR was closed without merging, and a report when a repository check run fails (exit code 2 or higher, a timeout or an unreadable root). Other stale states show on the board and reach the card's own session.</p>
+                  <p>Receives, for this project, a notice when a linked PR was closed without merging. Other stale states show on the board and reach the card's own session.</p>
                   <p>Changes follow an owner-only convention and are logged.</p>
                 </InfoButton></p>
               {settings.managerChangedAt ? <p className="text-xs text-muted-foreground">

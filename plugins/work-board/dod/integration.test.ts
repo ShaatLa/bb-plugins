@@ -809,24 +809,6 @@ describe("DoD review regressions", () => {
     await f.call("updateTask", input);
     expect(store.tasks.getTask(card.id)?.status).toBe("done");
   });
-  it("keeps a manager override reusable after the review gate refuses", async () => {
-    const f = await setup();
-    const { createStore } = await import("../api");
-    const store = createStore(f.bb);
-    store.tasks.updateProject(f.projectId, { dodEnabled: "on", doneRequiresReview: "on" });
-    const card = store.tasks.createTask({ projectId: f.projectId, title: "Work", status: "in_progress", dodItems: ["finish"] });
-    const grant = await f.tool({ kind: "override", key: card.id, target: "done", reason: "accepted" });
-    const input = { taskId: card.id, status: "done", dodOverrideReason: "accepted", dodAuthorization: grant.ref, agentThreadId: "thr_forged" };
-    const comments = JSON.stringify(store.tasks.listComments(card.id));
-    await expect(f.call("updateTask", input)).rejects.toThrow(/no approving review/);
-    expect(f.db.prepare("SELECT mover, result FROM review_gate_decisions WHERE task_id=? ORDER BY id DESC LIMIT 1").get(card.id)).toEqual({ mover: "thr_manager", result: "refused" });
-    expect(store.tasks.getTask(card.id)?.status).toBe("in_progress");
-    expect(JSON.stringify(store.tasks.listComments(card.id))).toBe(comments);
-    expect(f.db.prepare("SELECT * FROM task_closures WHERE task_id=?").all(card.id)).toHaveLength(0);
-    store.tasks.createComment({ taskId: card.id, authorName: "Reviewer", kind: "agent", body: "Reviewed", evidence: { kind: "review", verdict: "approve", head: "a".repeat(40), thread: "thr_reviewer", recordedByThread: "thr_reviewer" } });
-    await f.call("updateTask", input);
-    expect(store.tasks.getTask(card.id)?.status).toBe("done");
-  });
   it("does not revive an override after manager reassignment or workflow reclassification", async () => {
     const f = await setup();
     await f.call("updateProject", { projectId: f.projectId, dodEnabled: "on" });

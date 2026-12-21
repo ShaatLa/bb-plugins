@@ -2,8 +2,6 @@ import { checkOwnerRequest } from "./owner-answer";
 import { answerIterationQuestion, drainIterationNotices, iterationQuestion } from "../plans/iteration-limit";
 import { configuredManager } from "../attention/modes";
 import { delegatedAnswerThread } from "../shared/thread-ref";
-import { receiptGate } from "./check-receipt";
-import { receiptInScope } from "../shared/check-receipt";
 import { assertNotPlanApproval, assertQuestionShape, assertReopenKeepsScope, assertStepsAtomic, assertStepsSingleAction, checkGuidance, isQuestionOpen, isWaitingOnOwner, normalizedPrompt, questionSnapshot, supersededRefusal } from "../shared/questions";
 import { OWNER_QUESTION, UNANSWERED_QUESTION, WAITING_ON_OWNER, NEWEST_UNANSWERED, RECAP_WAITING } from "../db/waiting-on-owner";
 import { refreshCheckFlow } from "../db/check-flow";
@@ -15,7 +13,7 @@ import { createUlid } from "../db/store";
 import { getWorkflowPolicy, isClosedStatus } from "../shared/workflow-policy";
 import { touchAttention } from "../attention/ledger";
 import { endPauses } from "../pause/store";
-import { planningOn, READINESS_HINT } from "../shared/project-settings";
+import { planningOn } from "../shared/project-settings";
 import { defaultTaskThreadId, deliverCommentToLatestAgent, notifyThread } from "../steer";
 import { answeredRoute, bindOracleHooks, captureOracle, dispatchOracle, isReservedOracleName, liveRoute, ORACLE_ANSWER_SOURCE_LINE, ORACLE_AUTHOR, oracleAnswerProven, oracleHeldIds, oracleView, OracleRefusal, rebuildSnapshot, recoverOracle, releaseQuestionRoutes, type OracleCaller, type OracleSnapshot } from "./oracle";
 import { checkOutbox } from "./check-outbox";
@@ -48,7 +46,6 @@ export type OracleEffects = { transport: "none" | "sent" | "suppressed" | "faile
 
 export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
   const db = bb.storage.database();
-  const prepareReceipt = receiptGate(bb, store);
   const outbox = checkOutbox(bb, store);
   const changed = (taskId: string) => {
     const task = store.tasks.getTask(taskId)!;
@@ -67,19 +64,6 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
   };
   const recordReadiness = (question: TaskQuestion, input: ReadinessWrite, previous?: TaskQuestion) => {
     if (question.kind !== "check") return;
-    const asking = !previous || input.reopen || previous.prompt !== question.prompt ||
-      JSON.stringify(previous.steps) !== JSON.stringify(question.steps);
-    if (asking && !input.smoke) {
-      const task = store.tasks.getTask(question.taskId)!;
-      if (store.tasks.getProject(task.projectId)?.checkReadiness === "on") {
-        const command = previous
-          ? `update ${task.key} --question ${question.id} --revision ${previous.revision}${input.reopen ? " --reopen" : ""}`
-          : `add ${task.key} --kind check${input.supersedes ? ` --supersedes ${input.supersedes.questionId} --supersedes-revision ${input.supersedes.revision}${input.supersedes.taskId && input.supersedes.taskId !== task.id ? ` --supersedes-task ${taskKey(input.supersedes.taskId)}` : ""}` : ""}`;
-        const prompt = !previous || previous.prompt !== question.prompt ? ' --prompt "<prompt>"' : "";
-        const steps = question.steps.length && (!previous || JSON.stringify(previous.steps) !== JSON.stringify(question.steps)) ? ' --step "<step>"' : "";
-        throw new Error(`${READINESS_HINT}. Use \`bb work-board question ${command}${prompt}${steps} --smoke "<what you ran and saw>"\`.`);
-      }
-    }
     if (input.smoke !== undefined) {
       const smoke = smokeSchema.parse(input.smoke);
       assertNoSecrets(smoke, "smoke test");
@@ -203,7 +187,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
   /**
    * The check a cross-card replacement closes, after every fact it rests on is read again: two live cards of one tracker joined
    * by a direct related or dependency link, and on the named source card a current, rejected check at the revision the caller
-   * read. It runs before any receipt work and again inside the write, so a change in between refuses the whole write.
+   * read. It runs before the write and again inside it, so a change in between refuses the whole write.
    */
   const crossCardPredecessor = (targetId: string, ref: { questionId: string; revision: number; taskId: string }): TaskQuestion => {
     const target = store.tasks.getTask(targetId);
@@ -487,15 +471,6 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
         if (clearing) throw new Error("The manager can save an answer for the owner; clearing remains an owner action");
         if (!isQuestionOpen(current)) throw new Error("Only an open question may be answered for the owner");
       }
-      if (input.refuseReadinessClear && clearing && current.kind === "check") {
-        const task = store.tasks.getTask(current.taskId)!;
-        // The card's project as it is now, inside this write, so a concurrent move cannot slip a clear through.
-        const project = store.tasks.getProject(task.projectId)!;
-        const readiness = project.checkReadiness === "on";
-        const receipt = receiptInScope(project.checkReceipt, current.prompt, current.steps);
-        if (readiness || receipt)
-          throw new Error(`${readiness ? READINESS_HINT : "This project requires a UI receipt"}. Use \`bb work-board question update ${task.key} --question ${current.id} --revision ${current.revision} --reopen${readiness ? ' --smoke "<what you ran and saw>"' : ""}${receipt ? " --receipt <file>" : ""}\`.`);
-      }
       let next;
       try {
         next = questionSchema.parse({
@@ -742,12 +717,10 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
       const predecessor = cross ? crossCardPredecessor(input.taskId, cross) : input.supersedes ? findQuestion(input.supersedes.questionId) : undefined;
       if (input.supersedes && !cross && (!predecessor || predecessor.taskId !== input.taskId))
         throw new Error(`Question ${input.supersedes.questionId} is not on ${taskKey(input.taskId)}; --supersedes names a check on the same card (see \`bb work-board question list ${taskKey(input.taskId)}\`).`);
-      const receipt = await prepareReceipt(input.supersedes ? "supersede" : "add", question, input, predecessor);
-      const warnings: string[] = receipt.warnings;
+      const warnings: string[] = [];
       let sourceTaskId: string | undefined;
       let oracleSnapshot: OracleSnapshot | undefined;
       const wake = store.transaction(() => {
-        receipt.verify?.();
         const before = openDecisionIds(db, question.taskId).length;
         const key = taskKey(question.taskId);
         if (cross) {
@@ -787,7 +760,6 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
           "INSERT INTO task_questions (id, task_id, payload) VALUES (?, ?, ?)",
         ).run(question.id, question.taskId, JSON.stringify(question));
         recordReadiness(question, input);
-        receipt.record?.(question);
         // Routed in the same write as the question, so no reader sees it as the owner's before it is Oracle's.
         oracleSnapshot = captureOracle(db, question);
         syncDecisionLabel(question.taskId);
@@ -795,7 +767,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
         if (sourceTaskId) syncDecisionLabel(sourceTaskId);
         return decisionTransition(question.taskId, before);
       });
-      if ((input.smoke || receipt.record) && question.kind === "check") bb.realtime.publish("comments:changed", { taskId: question.taskId });
+      if (input.smoke && question.kind === "check") bb.realtime.publish("comments:changed", { taskId: question.taskId });
       dispatchOracle(bb, oracleSnapshot);
       changed(question.taskId);
       if (sourceTaskId) changed(sourceTaskId);
@@ -807,13 +779,9 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
     async updateQuestion(input) {
       const previous = getQuestion(input.questionId);
       if (iterationQuestion(db, previous.id)) throw new Error("This plan iteration decision cannot be edited or reopened");
-      const check = { ...previous, prompt: input.prompt.trim(), steps: input.steps?.map(step => step.trim()) ?? previous.steps };
-      const changedContent = check.prompt !== previous.prompt || JSON.stringify(check.steps) !== JSON.stringify(previous.steps);
-      const receipt = await prepareReceipt(input.reopen ? "reopen" : changedContent ? "update" : null, check, input, previous);
       let wake: Wake = null;
       let oracleSnapshot: OracleSnapshot | undefined;
       const question = store.transaction(() => {
-        receipt.verify?.();
         const current = getQuestion(input.questionId);
         assertQuestionCurrent(current);
         const before = openDecisionIds(db, current.taskId).length;
@@ -870,7 +838,6 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
           history: [...current.history, questionSnapshot(current)],
         });
         assertNoSecretsInValue(next, "question");
-        receipt.record?.(next);
         recordReadiness(next, input, current);
         db.prepare<[string, string]>(
           "UPDATE task_questions SET payload = ? WHERE id = ?",
@@ -894,7 +861,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
       bb.realtime.publish("comments:changed", { taskId: question.taskId });
       outbox.kick();
       const planWake = await announce(wake);
-      return { question, ...(planWake ? { planWake } : {}), ...(receipt.warnings.length ? { warnings: receipt.warnings } : {}) };
+      return { question, ...(planWake ? { planWake } : {}) };
     },
     async withdrawQuestion(input) {
       if (iterationQuestion(db, input.questionId)) throw new Error("Use the card question to change this plan iteration decision");

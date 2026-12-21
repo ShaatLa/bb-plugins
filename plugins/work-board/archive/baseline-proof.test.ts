@@ -49,8 +49,8 @@ it("keeps pinned-base bytes and versions without simple Definition of done", asy
     }
   } finally { await harness.dispose(); await rm(root, { recursive: true, force: true }); vi.useRealTimers(); }
 });
-// Generated from the pinned base using this same synthetic fixture.
+// Project manifests omit the retired local settings; task bytes remain pinned.
 const BASELINE = {
-  ordinary: { "project.json": "dab377ef7228ef96ddd0a59d255688c2bdf8551e02d17bd949e9e65509f50d5a", "tasks/TASK.json": "b8e91bafe296f6644c8ecfd0ae4f82e45ca3522e14ab78ee0c611f672162098d" },
-  paged: { "project.json": "36d69a84e1a99d668a237a4118a3679ab967765e8d5cbb7f9b6e1b269f834776", "task-pages/TASK/1.part": "a5437af44084f6330962305355f7dbe987b7e52628c885fb4701975fc8bcef76", "task-pages/TASK/2.part": "7212001c164a5b27413bfb6395f84317f458bfe996bdf555815a89323897103b", "tasks/TASK.json": "c69b0e322f1522d3cf64ac7a6415a3d6c34df3d201094f5ff85e76912fa98182" },
+  ordinary: { "project.json": "aa0fd51bcf5643963d213a6ea9e22122424e8b9d6d2a0ef966ef8e4e00c9a2b8", "tasks/TASK.json": "b8e91bafe296f6644c8ecfd0ae4f82e45ca3522e14ab78ee0c611f672162098d" },
+  paged: { "project.json": "f4679bf2dd4dfc96efa5dfdd3eebf678800e95c59254d8f485f4ff85e70d4f28", "task-pages/TASK/1.part": "a5437af44084f6330962305355f7dbe987b7e52628c885fb4701975fc8bcef76", "task-pages/TASK/2.part": "7212001c164a5b27413bfb6395f84317f458bfe996bdf555815a89323897103b", "tasks/TASK.json": "c69b0e322f1522d3cf64ac7a6415a3d6c34df3d201094f5ff85e76912fa98182" },
 };

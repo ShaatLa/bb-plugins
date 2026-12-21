@@ -6,14 +6,14 @@ import { join } from "node:path";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createStore, registerTasksApi } from "../api";
-import { command } from "../checks/runner";
+import { command } from "../shared/command";
 import { registerTasksCli } from "../cli";
 import type { PlanAuthor } from "../shared/contract";
 import { createPlanStore } from "./store";
 
 // A pass-through spy: only the timeout test replaces the interpreter's launch.
-vi.mock("../checks/runner", async (original) => {
-  const actual = await original<typeof import("../checks/runner")>();
+vi.mock("../shared/command", async (original) => {
+  const actual = await original<typeof import("../shared/command")>();
   return { ...actual, command: vi.fn(actual.command) };
 });
 
@@ -218,8 +218,7 @@ describe("plan validator at review entry", () => {
   it("treats a validator that times out as an execution failure that changes nothing", async () => {
     const t = setup();
     t.install(script(t.marker));
-    const actual = await vi.importActual<typeof import("../checks/runner")>("../checks/runner");
-    // The runner's own kill path is covered in checks/runner.test.ts; here its rejection reaches the submit paths.
+    const actual = await vi.importActual<typeof import("../shared/command")>("../shared/command");
     vi.mocked(command).mockImplementation((cmd, ...rest) => /python/.test(cmd) ? Promise.reject(new Error(`${cmd} timed out`)) : actual.command(cmd, ...rest));
     const task = t.card();
     for (const refused of [await t.submit(task.id), await t.owner(task.id), await t.cli("plan", "submit", "EXA-1", "--reviewer", REVIEWER)]) {

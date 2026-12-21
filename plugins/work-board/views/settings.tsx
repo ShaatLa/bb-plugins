@@ -7,7 +7,6 @@ import { ActiveLimitSettings } from "../components/active-limit";
 import { LimitInputRow } from "../components/limit-input-row";
 import { SessionRolesSettings } from "./session-roles-settings";
 import { StaffingSettings } from "./staffing-settings";
-import { ChecksSettings } from "./checks-settings";
 import { TasksRefreshProvider } from "../shell/refresh.js";
 import {
   Select,
@@ -45,7 +44,7 @@ import { addRows, newAddition, statusStore, withDrafts, writeThrough, writeStatu
 import { useDraftStore } from "./settings-drafts.js";
 import { deletionPlan } from "../shared/status-delete.js";
 import { resolveRoles } from "../shared/status-roles.js";
-import { effectiveInProgressStatus, getWorkflowPolicy, isClosedStatus, workflowPolicySchema } from "../shared/workflow-policy.js";
+import { getWorkflowPolicy, workflowPolicySchema } from "../shared/workflow-policy.js";
 
 /**
  * A name saves when its field is left or on Enter; a new status waits for an explicit add; icon, color, order and
@@ -423,10 +422,6 @@ type ProjectChanges = {
   staleIdleMinutes?: z.infer<typeof staleIdleThresholdSchema>;
   statusNotifications?: z.infer<typeof statusNotificationsSchema>;
   archiveThreadsOnClose?: z.infer<typeof archiveSettingSchema>;
-  checkReceipt?: Project["checkReceipt"];
-  checkReadiness?: z.infer<typeof archiveSettingSchema>;
-  doneRequiresReview?: z.infer<typeof archiveSettingSchema>;
-  doneFromStatuses?: string[];
   archiveReviewerOnApproval?: z.infer<typeof archiveSettingSchema>;
   planFreeze?: Project["planFreeze"];
   overview?: Project["overview"];
@@ -499,145 +494,6 @@ function StatusesBlock({ project }: { project: Project }) {
 }
 
 /** What keeps a list from being saved as it stands, in one short line; null when the rows and the add row are fine. */
-function listProblem(values: string[], draft: string, noun: string): string | null {
-  const trimmed = values.map((value) => value.trim());
-  if (trimmed.includes("")) return "Remove the empty row or enter a value";
-  const repeated = trimmed.find((value, index) => trimmed.indexOf(value) !== index);
-  if (repeated !== undefined) return `Duplicate ${noun}: ${repeated}`;
-  return draft.trim() ? `Add or clear the new ${noun} first` : null;
-}
-
-/** Link hosts or wrappers: one row per value, × removes it, the add row takes Enter or ✓. Nothing is dropped except by ×. */
-function ValueList({ label, noun, values, draft, problem, onValues, onDraft }: {
-  label: string; noun: string; values: string[]; draft: string; problem: string | null; onValues: (values: string[]) => void; onDraft: (draft: string) => void;
-}) {
-  const [refusal, setRefusal] = useState<"empty" | "duplicate" | null>(null);
-  const add = () => {
-    const value = draft.trim();
-    if (!value) return setRefusal("empty");
-    if (values.some((entry) => entry.trim() === value)) return setRefusal("duplicate");
-    onValues([...values, value]);
-    onDraft("");
-    setRefusal(null);
-  };
-  // The refusal is judged against the rows as they are now: once its cause is gone, the real reason shows.
-  const note = refusal === "duplicate" && values.some((entry) => entry.trim() === draft.trim()) ? "Already in the list"
-    : refusal === "empty" && !draft.trim() ? `Enter a ${noun} first` : problem;
-  return (
-    <div role="group" aria-label={label} className="space-y-1.5">
-      <span className="block">{label}</span>
-      {values.length ? (
-        <ul className="space-y-1">
-          {values.map((value, index) => (
-            <li key={index} className="flex items-center gap-1.5">
-              <Input aria-label={`${label} ${index + 1}`} className="h-7 min-w-0 flex-1 text-xs" value={value}
-                onChange={(event) => onValues(values.map((entry, at) => (at === index ? event.target.value : entry)))} />
-              <Button type="button" variant="ghost" size="icon" className="size-7" aria-label={`Remove ${value.trim() || "empty row"}`}
-                onClick={() => onValues(values.filter((_, at) => at !== index))}>
-                <Icon name="X" className="size-3.5" />
-              </Button>
-            </li>
-          ))}
-        </ul>
-      ) : null}
-      <div className="flex items-center gap-1.5">
-        <Input aria-label={`New ${noun}`} placeholder={`New ${noun}`} className="h-7 min-w-0 flex-1 text-xs" value={draft}
-          onChange={(event) => { setRefusal(null); onDraft(event.target.value); }}
-          onKeyDown={(event) => { if (event.key === "Enter" && !event.nativeEvent.isComposing) { event.preventDefault(); add(); } }} />
-        <Button type="button" variant="ghost" size="icon" className="size-7" aria-label={`Add ${noun}`} disabled={!draft.trim()} onClick={add}>
-          <Icon name="Check" className="size-3.5" />
-        </Button>
-      </div>
-      {note ? <p className="text-xs text-muted-foreground" data-testid={`${noun}-list-note`}>{note}</p> : null}
-    </div>
-  );
-}
-
-function ReceiptBlock({ project, updater }: { project: Project; updater: ProjectUpdate }) {
-  const saved = project.checkReceipt;
-  const [enabled, setEnabled] = useState(Boolean(saved));
-  const [validatorId, setValidator] = useState(saved?.validatorId ?? "");
-  const [hint, setHint] = useState(saved?.hint ?? "");
-  const [timeout, setTimeoutSeconds] = useState(String(saved?.timeoutSeconds ?? 60));
-  const [pattern, setPattern] = useState(saved?.linkPathPattern ?? "");
-  const [wrappers, setWrappers] = useState(saved?.linkWrappers ?? []);
-  const [wrapperDraft, setWrapperDraft] = useState("");
-  const [hosts, setHosts] = useState(saved?.linkHosts ?? []);
-  const [hostDraft, setHostDraft] = useState("");
-  const wrapperProblem = listProblem(wrappers, wrapperDraft, "wrapper");
-  const hostProblem = listProblem(hosts, hostDraft, "host");
-  return <div className="space-y-2">
-    <SwitchRow label="Check receipt" checked={enabled} disabled={updater.busy}
-      onChange={async on => {
-        if (!on && saved && !(await updater.update({ checkReceipt: null }))) return;
-        setEnabled(on);
-      }}
-      hint="Agent checks and reopens need a receipt this command accepts."
-      details="When on, an agent's check or reopen needs a receipt that this command accepts. Work Board runs the command on this machine without a shell. Your own actions are never blocked." />
-    {enabled && <fieldset disabled={updater.busy} className="grid gap-2 text-sm">
-      <p className="flex items-center gap-1 text-xs text-muted-foreground">Register the validator on the primary host.
-        <InfoButton label="registering a validator">Register the program and its working directory in <code>~/.bb/work-board-receipt-validators.json</code> on the primary host. Work Board reads this file on each validation. Keep it and its dependencies outside agent-edited files. The validator may inspect the caller worktree as data only.</InfoButton></p>
-      <label>Registered validator ID<Input value={validatorId} onChange={e => setValidator(e.target.value)} /></label>
-      <label>Receipt timeout (seconds)<Input type="number" min={5} max={300} value={timeout} onChange={e => setTimeoutSeconds(e.target.value)} /></label>
-      <label>Receipt production hint<Input value={hint} onChange={e => setHint(e.target.value)} /></label>
-      <label>Link path pattern<Input value={pattern} onChange={e => setPattern(e.target.value)} /></label>
-      <ValueList label="Link wrappers" noun="wrapper" values={wrappers} draft={wrapperDraft} problem={wrapperProblem} onValues={setWrappers} onDraft={setWrapperDraft} />
-      <ValueList label="Link hosts" noun="host" values={hosts} draft={hostDraft} problem={hostProblem} onValues={setHosts} onDraft={setHostDraft} />
-      {/* The same rows are sent, so a pending or invalid value is never left out or written by accident. */}
-      <Button size="sm" disabled={!validatorId || !hint || Boolean(wrapperProblem || hostProblem)} onClick={() => void updater.update({ checkReceipt: {
-        validatorId, hint, timeoutSeconds: Number(timeout), ...(pattern ? { linkPathPattern: pattern } : {}),
-        ...(wrappers.length ? { linkWrappers: wrappers.map(value => value.trim()) } : {}),
-        ...(hosts.length ? { linkHosts: hosts.map(value => value.trim()) } : {}),
-      } })}>Save check receipt</Button>
-    </fieldset>}
-  </div>;
-}
-
-/** The Done-after-review hint with the project's real status names. */
-function doneAfterReviewHint(project: Project): string {
-  const statuses: TaskStatusDefinition[] = project.statuses ?? DEFAULT_TASK_STATUSES;
-  const names = statuses.filter((status) => project.doneFromStatuses?.includes(status.id)).map((status) => status.name);
-  const from = names.length ? (names.length > 1 ? `${names.slice(0, -1).join(", ")} or ${names.at(-1)}` : names[0]) : "any status";
-  const work = effectiveInProgressStatus(project);
-  const since = work ? `an approving review recorded since it last entered ${statusLabel(work, statuses)}` : "an approving review from another session";
-  return `An agent can move a card to Done only from ${from}, and only after another session records an approving review or passing QA for each PR the card delivers, at its final head; a card without a PR needs ${since}. Your own moves are never blocked.`;
-}
-
-/** The statuses an agent may move a card to Done from: chips with × and an add select, as for the plan-gated statuses. */
-function DoneFromPicker({ project, updater }: { project: Project; updater: ProjectUpdate }) {
-  const { busy, update } = updater;
-  const statuses: TaskStatusDefinition[] = project.statuses ?? DEFAULT_TASK_STATUSES;
-  const chosen = project.doneFromStatuses ?? [];
-  const chips = statuses.filter((status) => chosen.includes(status.id));
-  const options = statuses.filter((status) => !isClosedStatus(project, status.id) && !chosen.includes(status.id));
-  return (
-    <div className="space-y-1.5 pt-1" data-testid="done-from-statuses">
-      <h5 className="text-sm font-medium">Done only from</h5>
-      <div className="flex flex-wrap items-center gap-1.5">
-        {chips.map((status) => (
-          <span key={status.id} className="inline-flex h-7 items-center gap-1.5 rounded-md border border-border pl-2 pr-1 text-xs">
-            <StatusIcon status={status.id} projectId={project.id} icon={status.icon} color={status.color} />
-            {status.name}
-            <Button type="button" variant="ghost" size="icon" className="size-5" disabled={busy} aria-label={`Remove ${status.name}`}
-              onClick={() => void update({ doneFromStatuses: chosen.filter((id) => id !== status.id) })}>
-              <Icon name="X" className="size-3" />
-            </Button>
-          </span>
-        ))}
-        {options.length ? (
-          <Select value="" disabled={busy} onValueChange={(id) => void update({ doneFromStatuses: [...chosen, id] })}>
-            <SelectTrigger aria-label="Add status" className="h-7 w-auto gap-1 text-xs"><SelectValue placeholder="+ Add status" /></SelectTrigger>
-            <SelectContent>
-              {options.map((status) => <SelectItem key={status.id} value={status.id}>{status.name}</SelectItem>)}
-            </SelectContent>
-          </Select>
-        ) : null}
-        {chips.length ? null : <span className="text-xs text-muted-foreground" data-testid="done-from-any">Any status</span>}
-      </div>
-    </div>
-  );
-}
-
 function PlanningBlock({ project, updater }: { project: Project; updater: ProjectUpdate }) {
   const { busy, update, run, rpc } = updater;
   const statuses: TaskStatusDefinition[] = project.statuses ?? DEFAULT_TASK_STATUSES;
@@ -719,7 +575,7 @@ function PlanningBlock({ project, updater }: { project: Project; updater: Projec
           options={[["off", "Nobody"], ["manager", "Manager"], ["lead_or_manager", "Lead or manager"]]}
           hint="Who may let a card without a plan start work."
           details={<>
-            <p>A card with an exemption can enter any open status requiring an approved plan without one; closed statuses are excluded, and Done still needs an approving review or passing QA. The first plan saved on the card ends its exemption.</p>
+            <p>A card with an exemption can enter any open status requiring an approved plan without one; closed statuses are excluded. The first plan saved on the card ends its exemption.</p>
             <p>The manager (or the card's active lead) records it with a reason, and it shows on the card and in its history. Nobody keeps every card on the plan requirement. Only you change this setting.</p>
           </>} />
       ) : null}
@@ -729,26 +585,6 @@ function PlanningBlock({ project, updater }: { project: Project; updater: Projec
           hint="Archive a dedicated plan reviewer thread after approval."
           details="A reviewer thread submitted with --dedicated-reviewer is archived after it approves a plan. A reused thread is never archived." />
       ) : null}
-    </div>
-  );
-}
-
-/** What an agent records before it asks for a check and what it needs before Done. */
-function ReviewBlock({ project, updater }: { project: Project; updater: ProjectUpdate }) {
-  const { busy, update } = updater;
-  return (
-    <div className="space-y-3">
-      <SwitchRow label="Check readiness" checked={project.checkReadiness === "on"} disabled={busy}
-        onChange={(on) => void update({ checkReadiness: on ? "on" : "off" })}
-        hint="Agents record a smoke test before asking you to check."
-        details="Before an agent asks you to check something, it records a quick smoke test of what it sends." />
-      <ReceiptBlock key={project.id + JSON.stringify(project.checkReceipt)} project={project} updater={updater} />
-      <SwitchRow label="Done after review" checked={project.doneRequiresReview === "on"} disabled={busy}
-        onChange={(on) => void update({ doneRequiresReview: on ? "on" : "off" })}
-        hint="Agents move a card to Done only after review."
-        details={doneAfterReviewHint(project)}>
-        {project.doneRequiresReview === "on" ? <DoneFromPicker project={project} updater={updater} /> : null}
-      </SwitchRow>
     </div>
   );
 }
@@ -797,15 +633,6 @@ function PlanningSection({ project, onSaved }: SectionProps) {
   );
 }
 
-function ReviewSection({ project, onSaved }: SectionProps) {
-  const updater = useProjectUpdate(project, onSaved);
-  return (
-    <SettingsCard title="Checks and review" description="What agents record before a check and need before Done." save={updater.status}>
-      <ReviewBlock project={project} updater={updater} />
-    </SettingsCard>
-  );
-}
-
 function NotificationsSection({ project }: SectionProps) {
   const save = useSaveStatus();
   const rows = [
@@ -846,8 +673,6 @@ const PROJECT_SECTIONS: { id: string; Section: ComponentType<SectionProps> }[] =
   { id: "statuses", Section: ({ project }) => <StatusesBlock project={project} /> },
   { id: "planning", Section: PlanningSection },
   { id: "dod", Section: DodSection },
-  { id: "review", Section: ReviewSection },
-  { id: "checks", Section: ({ project }) => <ChecksSettings projectId={project.id} /> },
   { id: "git", Section: ({ project }) => <GitSyncSettings projectId={project.id} /> },
   { id: "manager", Section: ({ project }) => <AttentionSettings projectId={project.id} /> },
   { id: "notifications", Section: NotificationsSection },

@@ -45,7 +45,7 @@ In replies to the person, link every mentioned task like [EXA-1](/plugins/work-b
 - [Staffing](references/staffing.md) covers launch choices, retries and successors.
 - [PR and CI](references/pr-ci.md) covers evidence, review, checks and merging.
 - [Hierarchy](references/hierarchy.md) covers dependencies, epics, limits, locks and recurring tasks.
-- [Project](references/project.md) covers workflow, manager attention and checks.
+- [Project](references/project.md) covers workflow and manager attention.
 - [Attachments](references/attachments.md) covers files, machines and removal.
 - [Storage](references/storage.md) covers export, import, archives and maintenance.
 

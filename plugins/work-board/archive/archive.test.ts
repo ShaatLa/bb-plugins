@@ -852,6 +852,7 @@ it.each([false, true])("imports a historical versioned DoD export produced by th
   }
   const target = setup();
   await importProject(target.bb, target.store, root, false);
+  await importProject(target.bb, target.store, root, true);
   for (const id of manifest.taskIds) {
     expect(target.store.tasks.getTask(id)).toBeTruthy();
     expect(readDod(target.bb.storage.database(), id)).toBeNull();
@@ -3318,23 +3319,6 @@ it("C1.1: a restore cannot relink a bound tracker or add a second tracker to a b
   expect(target.store.tasks.getProject(source.project.id)).toBeUndefined();
 });
 
-it("relinks on import a project that has an old runner-ownership row with transfer lineage, and keeps the row", async () => {
-  const source = await seed();
-  const db = source.bb.storage.database();
-  const owner = () => db.prepare("SELECT bb_project_id, owner, tracker_id, received_id FROM checks_runner_owner ORDER BY bb_project_id").all();
-  db.prepare("INSERT INTO checks_runner_owner (bb_project_id, owner, tracker_id, sent_id, sent_confirmed, received_id, updated_at) VALUES ('proj_original', 'work-board', ?, NULL, 0, 'handoff-example', ?)").run(source.project.id, new Date().toISOString());
-  const before = owner();
-  const out = join(await directory(), "snapshot");
-  await exportProject(source.bb, source.store, source.project.id, out);
-  const path = join(out, "project.json");
-  const manifest = JSON.parse(await readFile(path, "utf8"));
-  manifest.project.linkedBbProjectId = "proj_elsewhere";
-  await writeFile(path, jsonText(manifest));
-  await importProject(source.bb, source.store, out, true);
-  expect(source.store.tasks.getProject(source.project.id)?.linkedBbProjectId).toBe("proj_elsewhere");
-  expect(owner()).toEqual(before);
-});
-
 describe("plan debt and imports", () => {
   const debtor = async () => {
     const f = setup();
@@ -3399,134 +3383,6 @@ describe("plan debt and imports", () => {
     await importProject(f.bb, f.store, withLink, true);
     expect(events()).toHaveLength(1);
   });
-});
-
-it("round-trips readiness on a new project and keeps local readiness on overwrite", async () => {
-  const source = await seed();
-  const questions = createStructuredStore(source.bb, source.store).handlers;
-  const input = { kind: "check", taskId: source.task.id, mode: "single", askedByThread: null, prompt: "Does Save work?" } as const;
-  const { question } = await questions.createQuestion({ ...input, options: [], beyondDesign: "Extra label" });
-  const updated = await questions.updateQuestion({ questionId: question.id, revision: 1, mode: "single", options: question.options, authorName: "You", prompt: question.prompt, beyondDesign: "none" });
-  source.store.tasks.updateProject(source.project.id, { checkReadiness: "on" });
-  const root = join(await directory(), "readiness");
-  await exportProject(source.bb, source.store, source.project.id, root);
-  const target = setup();
-  const restore = () => importProject(target.bb, target.store, root, true);
-  await restore();
-  const readiness = () => target.store.tasks.getProject(source.project.id)?.checkReadiness;
-  expect(readiness()).toBe("on");
-  expect(createStructuredStore(target.bb, target.store).listQuestions(source.task.id)).toContainEqual(updated.question);
-  expect(target.store.tasks.listComments(source.task.id)).toEqual(source.store.tasks.listComments(source.task.id));
-  const path = join(root, "project.json");
-  const manifest = JSON.parse(await readFile(path, "utf8"));
-  manifest.project.checkReadiness = "off";
-  await writeFile(path, jsonText(manifest));
-  await restore();
-  expect(readiness()).toBe("on");
-  delete manifest.project.doneRequiresReview;
-  delete manifest.project.doneFromStatuses;
-  delete manifest.project.strictPlanning;
-  delete manifest.project.specLabels;
-  manifest.version = 23;
-  await writeFile(path, jsonText({ ...manifest, taskIds: [] }));
-  await expect(restore()).rejects.toThrow(/archive v24/);
-  delete manifest.project.checkReadiness;
-  await writeFile(path, jsonText(manifest));
-  await expect(restore()).rejects.toThrow(/archive v24/);
-  const recordPath = join(root, "tasks", `${source.task.id}.json`);
-  const record = JSON.parse(await readFile(recordPath, "utf8"));
-  const check = record.questions.find((q: { id: string }) => q.id === question.id);
-  delete check.beyondDesign;
-  await writeFile(recordPath, jsonText(record));
-  await expect(restore()).rejects.toThrow(/archive v24/);
-  delete check.history[0].beyondDesign;
-  await writeFile(recordPath, jsonText(record));
-  await restore();
-  expect(readiness()).toBe("on");
-  const legacy = setup();
-  await importProject(legacy.bb, legacy.store, root, false);
-  expect(legacy.store.tasks.getProject(source.project.id)?.checkReadiness).toBe("off");
-});
-
-it("restores the switch and current status, keeping replayed approvals outside the local work cycle", async () => {
-  const source = setup();
-  const project = source.store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
-  source.store.tasks.updateProject(project.id, { doneRequiresReview: "on" });
-  const task = source.store.tasks.createTask({ projectId: project.id, title: "Card", status: "in_review" });
-  const approve = (f: typeof source) => f.store.tasks.createComment({ taskId: task.id, kind: "agent", authorName: "Reviewer", body: "Reviewed", evidence: { kind: "review", verdict: "approve", head: "a".repeat(40), thread: "thr_example", recordedByThread: "thr_example" } });
-  const gate = (f: typeof source) => f.store.tasks.reviewGateRefusal(f.store.tasks.getTask(task.id)!, "done");
-  const old = approve(source);
-  source.store.tasks.updateTask(task.id, { status: "in_progress" });
-  expect(gate(source)).toBeTruthy();
-  const root = join(await directory(), "review");
-  const save = () => exportProject(source.bb, source.store, project.id, root);
-  await save();
-  const target = setup();
-  const restore = () => importProject(target.bb, target.store, root, true);
-  await restore();
-  const db = target.bb.storage.database();
-  const rows = () => db.prepare("SELECT * FROM task_review_log ORDER BY id").all();
-  expect(rows()).toEqual([expect.objectContaining({ kind: "status", status: "in_progress" })]);
-  expect(gate(target)).toBeTruthy();
-  db.prepare("DELETE FROM comments WHERE id=?").run(old.id);
-  await restore();
-  expect(gate(target)).toBeTruthy();
-  source.store.tasks.updateTask(task.id, { status: "todo" });
-  await save();
-  db.prepare("DELETE FROM comments WHERE id=?").run(old.id);
-  await restore();
-  expect(rows()).toHaveLength(2);
-  db.prepare("DELETE FROM comments WHERE id=?").run(old.id);
-  await restore();
-  expect(rows()).toHaveLength(2);
-  expect(gate(target)).toBeTruthy();
-  approve(target);
-  expect(gate(target)).toBeNull();
-  const before = rows();
-  await exportProject(target.bb, target.store, project.id, root);
-  await restore();
-  expect(rows()).toEqual(before);
-  expect(gate(target)).toBeNull();
-  target.store.tasks.updateProject(project.id, { doneRequiresReview: "off" });
-  await restore();
-  expect(target.store.tasks.getProject(project.id)?.doneRequiresReview).toBe("off");
-  const path = join(root, "project.json");
-  const manifest = JSON.parse(await readFile(path, "utf8"));
-  expect(manifest.version).toBe(30);
-  expect(manifest.project.doneRequiresReview).toBe("on");
-  manifest.version = 25;
-  await writeFile(path, jsonText(manifest));
-  await expect(restore()).rejects.toThrow(/requires archive v26/);
-  delete manifest.project.doneRequiresReview;
-  delete manifest.project.doneFromStatuses;
-  delete manifest.project.strictPlanning;
-  delete manifest.project.specLabels;
-  await writeFile(path, jsonText(manifest));
-  const legacy = setup();
-  await importProject(legacy.bb, legacy.store, root, false);
-  expect(legacy.store.tasks.getProject(project.id)?.doneRequiresReview).toBe("off");
-});
-
-it("excludes the receipt validator and preserves the local selection on overwrite", async () => {
-  const source = await seed();
-  const setting = {validatorId:"preview",timeoutSeconds:60,hint:"make receipt"};
-  source.store.tasks.updateProject(source.project.id, {checkReceipt:setting});
-  const root = join(await directory(), "receipt");
-  await exportProject(source.bb, source.store, source.project.id, root);
-  const path = join(root, "project.json");
-  const manifest = JSON.parse(await readFile(path, "utf8"));
-  expect(manifest.project).not.toHaveProperty("checkReceipt");
-  const target = setup();
-  const restore = () => importProject(target.bb,target.store,root,true);
-  await restore();
-  expect(target.store.tasks.getProject(source.project.id)?.checkReceipt).toBeNull();
-  target.store.tasks.updateProject(source.project.id,{checkReceipt:setting});
-  await restore();
-  expect(target.store.tasks.getProject(source.project.id)?.checkReceipt).toEqual(setting);
-  manifest.project.checkReceipt = null;
-  await writeFile(path,jsonText(manifest));
-  await expect(restore()).rejects.toThrow();
-  expect(target.store.tasks.getProject(source.project.id)?.checkReceipt).toEqual(setting);
 });
 
 it("restores a deleted status with --overwrite and refuses the conflicting import without it, keeping the deletion history", async () => {
@@ -3711,74 +3567,6 @@ it("refuses a retained unchecked snapshot card when its unchanged status becomes
   expect(JSON.stringify(f.store.tasks.getProject(project.id))).toBe(projectBefore);
   expect(JSON.stringify(f.store.tasks.listComments(card.id))).toBe(commentsBefore);
   expect(JSON.stringify(f.bb.storage.database().prepare("SELECT * FROM task_closures ORDER BY id").all())).toBe(closuresBefore);
-});
-
-it("saves the statuses Done may come from in v27: restores them for a new project, keeps the local list on overwrite, refuses them below v27", async () => {
-  const source = setup();
-  const project = source.store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
-  source.store.tasks.updateProject(project.id, { doneRequiresReview: "on", doneFromStatuses: ["in_review", "todo"] });
-  const root = join(await directory(), "done-from");
-  await exportProject(source.bb, source.store, project.id, root);
-  const path = join(root, "project.json");
-  const manifest = JSON.parse(await readFile(path, "utf8"));
-  expect(manifest.version).toBe(30);
-  expect(manifest.project.doneFromStatuses).toEqual(["todo", "in_review"]);
-  const fresh = setup();
-  await importProject(fresh.bb, fresh.store, root, false);
-  expect(fresh.store.tasks.getProject(project.id)?.doneFromStatuses).toEqual(["todo", "in_review"]);
-  // An overwrite keeps the local list.
-  fresh.store.tasks.updateProject(project.id, { doneFromStatuses: ["in_review"] });
-  await importProject(fresh.bb, fresh.store, root, true);
-  expect(fresh.store.tasks.getProject(project.id)?.doneFromStatuses).toEqual(["in_review"]);
-  // A snapshot naming a status the project does not have, or a closed one, restores without it.
-  manifest.project.doneFromStatuses = ["in_review", "gone", "done"];
-  await writeFile(path, jsonText(manifest));
-  const filtered = setup();
-  await importProject(filtered.bb, filtered.store, root, false);
-  expect(filtered.store.tasks.getProject(project.id)?.doneFromStatuses).toEqual(["in_review"]);
-  manifest.version = 26;
-  await writeFile(path, jsonText(manifest));
-  await expect(importProject(setup().bb, setup().store, root, false)).rejects.toThrow(/Done from statuses requires archive v27/);
-  delete manifest.project.doneFromStatuses;
-  delete manifest.project.strictPlanning;
-  delete manifest.project.specLabels;
-  await writeFile(path, jsonText(manifest));
-  const legacy = setup();
-  await importProject(legacy.bb, legacy.store, root, false);
-  expect(legacy.store.tasks.getProject(project.id)?.doneFromStatuses).toEqual([]);
-});
-
-it("an overwrite import drops a kept Done-from status that the archive deletes or closes, and the gate and config agree", async () => {
-  const source = setup();
-  const project = source.store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
-  source.store.tasks.updateProject(project.id, { statuses: [...DEFAULT_TASK_STATUSES, { id: "qa_pass", name: "QA" }], doneRequiresReview: "on", doneFromStatuses: ["in_review", "qa_pass"] });
-  const root = join(await directory(), "done-from-overwrite");
-  await exportProject(source.bb, source.store, project.id, root);
-  const path = join(root, "project.json");
-  const original = JSON.parse(await readFile(path, "utf8"));
-  const restore = async (change: (project: Record<string, unknown>) => void) => {
-    const target = setup();
-    await importProject(target.bb, target.store, root, false);
-    expect(target.store.tasks.getProject(project.id)?.doneFromStatuses).toEqual(["in_review", "qa_pass"]);
-    const manifest = structuredClone(original);
-    change(manifest.project);
-    await writeFile(path, jsonText(manifest));
-    await importProject(target.bb, target.store, root, true);
-    await writeFile(path, jsonText(original));
-    return target;
-  };
-  const refusal = (target: Awaited<ReturnType<typeof restore>>) => {
-    const card = target.store.tasks.createTask({ projectId: project.id, title: "Card", status: "in_progress" });
-    return target.store.tasks.reviewGateRefusal(card, "done");
-  };
-  const deleted = await restore((manifestProject) => { manifestProject.statuses = DEFAULT_TASK_STATUSES; });
-  expect(deleted.store.tasks.getProject(project.id)?.doneFromStatuses).toEqual(["in_review"]);
-  expect(refusal(deleted)).toContain("only from In Review, and the card is in In Progress");
-  const closed = await restore((manifestProject) => { manifestProject.workflowPolicy = { ...(manifestProject.workflowPolicy as object), doneStatus: "qa_pass" }; });
-  expect(closed.store.tasks.getProject(project.id)?.doneFromStatuses).toEqual(["in_review"]);
-  expect(refusal(closed)).toContain("only from In Review, and the card is in In Progress");
-  const everything = await restore((manifestProject) => { manifestProject.statuses = DEFAULT_TASK_STATUSES.filter((status) => status.id !== "in_review"); manifestProject.workflowPolicy = { ...(manifestProject.workflowPolicy as object), doneStatus: "qa_pass", reviewStatus: null, testingStatus: null }; });
-  expect(everything.store.tasks.getProject(project.id)?.doneFromStatuses).toEqual([]);
 });
 
 
@@ -4995,4 +4783,54 @@ describe("agent comment export projection", () => {
     await importProject(s.bb, s.store, out, true);
     expect(db.prepare<[], {body: string}>("SELECT body FROM comments WHERE id='01ARZ3NDEKTSV4RRFFQ69G5F03'").get()!.body).toBe(body("01ARZ3NDEKTSV4RRFFQ69G5F03"));
   });
+});
+
+it("ignores retired project settings for new and existing imports", async () => {
+  const source = await seed();
+  const structured = createStructuredStore(source.bb, source.store);
+  const { question } = await structured.handlers.createQuestion({ taskId: source.task.id, kind: "check", askedByThread: "thr_example", prompt: "Does this work?", mode: "single", options: [] });
+  const evidence = source.store.tasks.createComment({ taskId: source.task.id, kind: "agent", authorName: "Reviewer", body: "Reviewed", evidence: { kind: "review", verdict: "approve", thread: "thr_reviewer", head: "a".repeat(40) } });
+  const out = join(await directory(), "legacy-settings");
+  await exportProject(source.bb, source.store, source.project.id, out);
+  const path = join(out, "project.json");
+  const manifest = JSON.parse(await readFile(path, "utf8"));
+  Object.assign(manifest.project, { checkReadiness: "on", doneRequiresReview: "on", doneFromStatuses: ["todo"], checkReceipt: { obsolete: true } });
+  await writeFile(path, jsonText(manifest));
+  const target = setup();
+  await importProject(target.bb, target.store, out, false);
+  await importProject(target.bb, target.store, out, true);
+  expect(target.store.tasks.getTask(source.task.id)?.title).toBe(source.task.title);
+  expect(createStructuredStore(target.bb, target.store).listQuestions(source.task.id).map(q => q.id)).toContain(question.id);
+  expect(target.store.tasks.getComment(evidence.id)?.body).toBe("Reviewed");
+  const again = join(await directory(), "clean-settings");
+  await exportProject(target.bb, target.store, source.project.id, again);
+  const cleaned = JSON.parse(await readFile(join(again, "project.json"), "utf8"));
+  for (const key of ["checkReadiness", "checkReceipt", "doneRequiresReview", "doneFromStatuses"]) expect(cleaned.project).not.toHaveProperty(key);
+
+  // Unrelated unknown fields remain invalid, including when legacy fields are present.
+  manifest.project.unrelatedSetting = true;
+  await writeFile(path, jsonText(manifest));
+  const invalid = setup();
+  await expect(importProject(invalid.bb, invalid.store, out, false)).rejects.toThrow();
+  expect(invalid.store.tasks.getProject(source.project.id)).toBeUndefined();
+  delete manifest.project.unrelatedSetting;
+
+  // Paged manifests use the same boundary and ignore all four legacy fields too.
+  const recordPath = join(out, "tasks", `${source.task.id}.json`);
+  const pages = pageTask(source.task.id, await readFile(recordPath));
+  await writeFile(recordPath, jsonText(pages.pointer));
+  for (const [index, bytes] of pages.parts.entries()) {
+    const part = join(out, partPath(source.task.id, index + 1));
+    await mkdir(dirname(part), { recursive: true });
+    await writeFile(part, bytes);
+  }
+  manifest.recordVersion = manifest.version;
+  manifest.version = 40;
+  await writeFile(path, jsonText(manifest));
+  const paged = setup();
+  await importProject(paged.bb, paged.store, out, false);
+  await importProject(paged.bb, paged.store, out, true);
+  expect(paged.store.tasks.getTask(source.task.id)?.title).toBe(source.task.title);
+  expect(createStructuredStore(paged.bb, paged.store).listQuestions(source.task.id).map(q => q.id)).toContain(question.id);
+  expect(paged.store.tasks.getComment(evidence.id)?.body).toBe("Reviewed");
 });

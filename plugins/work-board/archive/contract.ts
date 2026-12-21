@@ -87,7 +87,7 @@ export const archiveProjectSchema = z
       z.literal(43),
     ]),
     // `specLabels` was a v28 field; it is read and ignored.
-    project: projectSchema.omit({ planFreeze: true, overview: true, maxPlanIterations: true, ownerLanguage: true, checkReceipt: true, planExemptionPolicy: true, requireRecapApproval: true, sessionRoleInstructions: true }).extend({ specLabels: z.array(z.string()).optional() }),
+    project: projectSchema.omit({ planFreeze: true, overview: true, maxPlanIterations: true, ownerLanguage: true, planExemptionPolicy: true, requireRecapApproval: true, sessionRoleInstructions: true }).extend({ specLabels: z.array(z.string()).optional(), checkReceipt: z.unknown().optional(), checkReadiness: z.unknown().optional(), doneRequiresReview: z.unknown().optional(), doneFromStatuses: z.unknown().optional() }).transform(({ checkReceipt: _receipt, checkReadiness: _readiness, doneRequiresReview: _review, doneFromStatuses: _statuses, ...project }) => project),
     gitSync: archivedGitSyncConfigSchema.optional(),
     folders: z.array(folderSchema),
     labels: z.array(labelSchema),
@@ -322,14 +322,8 @@ export function validateArchive(archive: ProjectArchive): void {
   const taskIds = new Set(manifest.taskIds);
   const incoming = new Map(manifest.taskIds.map(id => [id, 0]));
   const successors = new Map<string, string[]>();
-  if (manifest.version < 26 && manifest.project.doneRequiresReview !== undefined)
-    throw new Error("Done after review requires archive v26");
-  if (manifest.version < 27 && manifest.project.doneFromStatuses !== undefined)
-    throw new Error("Done from statuses requires archive v27");
   if (manifest.version < 28 && (manifest.project.strictPlanning !== undefined || manifest.project.specLabels !== undefined))
     throw new Error("Strict planning requires archive v28");
-  if (manifest.version < 24 && manifest.project.checkReadiness !== undefined)
-    throw new Error("Check readiness requires archive v24");
   if (manifest.version < 32 && manifest.sessionRoles !== undefined) throw new Error("Session roles require archive v32");
   if (manifest.sessionRoles !== undefined) normalizeCatalog(manifest.sessionRoles);
   unique(records.flatMap(record => record.definitionOfDone?.items.map(item => item.id) ?? []), "Definition of done item ID");

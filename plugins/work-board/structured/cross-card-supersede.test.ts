@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFakePluginHost, makeThreadResponse, type FakePluginHarness } from "@get-bb/plugin-sdk/testing";
 import { createStore, registerTasksApi } from "../api";
 import { registerTasksCli } from "../cli";
@@ -154,14 +154,16 @@ describe("replacing a rejected check from a linked card", () => {
   });
 
   it("rechecks the relation inside the write and writes nothing when it was removed meanwhile", async () => {
-    const { db, source, target, relate, ask, reject, replace, both } = setup();
+    const { db, store, source, target, relate, ask, reject, replace, both } = setup();
     relate(source.id, target.id);
     const old = await reject(await ask(source.id, "Does the page load?"));
     const before = JSON.stringify(both());
-    const pending = replace(old, target.id, source.id);
-    // The first checks ran synchronously; the write is still ahead of the receipt step.
-    db.prepare("DELETE FROM task_relations").run();
-    await expect(pending).rejects.toThrow(/are not linked/);
+    const transaction = store.transaction.bind(store);
+    vi.spyOn(store, "transaction").mockImplementationOnce(operation => {
+      db.prepare("DELETE FROM task_relations").run();
+      return transaction(operation);
+    });
+    await expect(replace(old, target.id, source.id)).rejects.toThrow(/are not linked/);
     expect(JSON.stringify(both())).toBe(before);
   });
 
@@ -174,25 +176,6 @@ describe("replacing a rejected check from a linked card", () => {
     const [sourceQuestions, targetQuestions] = both();
     expect(targetQuestions).toHaveLength(1);
     expect(sourceQuestions[0]!.supersededBy).toBe(targetQuestions[0]!.id);
-  });
-
-  it("keeps the target's readiness gate and the plan debt rule, and leaves the source alone when they refuse", async () => {
-    const { store, project, source, target, relate, ask, reject, replace, both } = setup();
-    relate(source.id, target.id);
-    const old = await reject(await ask(source.id, "Does the page load?"));
-    const before = JSON.stringify(both());
-    store.tasks.updateProject(project.id, { checkReadiness: "on" });
-    await expect(replace(old, target.id, source.id)).rejects.toThrow(`--supersedes ${old.id} --supersedes-revision ${old.revision} --supersedes-task ${source.key}`);
-    expect(JSON.stringify(both())).toBe(before);
-    await expect(replace(old, target.id, source.id, "Does the follow-up render?", { smoke: "Opened the page and saw the table." })).resolves.toBeTruthy();
-    const next = setup();
-    next.relate(next.source.id, next.target.id);
-    const rejected = await next.reject(await next.ask(next.source.id, "Does the page load?"));
-    next.store.tasks.updateTask(next.target.id, { status: "in_progress" });
-    next.store.tasks.updateProject(next.project.id, { planning: "required" });
-    const snapshot = JSON.stringify(next.both());
-    await expect(next.replace(rejected, next.target.id, next.source.id)).rejects.toThrow(/Owner checks wait for an approved plan/);
-    expect(JSON.stringify(next.both())).toBe(snapshot);
   });
 
   it("keeps a same-card replacement as it was, also when the card is named", async () => {

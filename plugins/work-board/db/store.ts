@@ -5,7 +5,6 @@ import { completionClass, dodCompletionRefusal, dodContext, DodIncomplete } from
 import { readDod } from "../dod/store";
 import { revokeDodCheckGrants, revokeDodOverrideGrants } from "../dod/grants";
 import { workerAttachmentSql } from "../activity/qualification";
-import { checkReceiptSchema, receiptInScope } from "../shared/check-receipt";
 import { OPEN_QUESTION_SQL } from "../shared/questions";
 import { NOT_ITERATION_QUESTION } from "./iteration-questions";
 import { WAITING_ON_OWNER, NEWEST_UNANSWERED } from "./waiting-on-owner";
@@ -19,12 +18,9 @@ import { leaveQueue, notifyStartQueueAttachmentChanged, onStatusChange as queueS
 import { epicTasksInWork, prSettled, projectPolicies, queuedWaiting, staleRows, staleStatusObservations as observeStaleStatus } from "../attention/observe";
 import { closeTaskOccurrences, markTrackerDirty, touchAttention } from "../attention/ledger";
 import { endPauses } from "../pause/store";
-import { copyPrEvidence } from "../review-gate/authors";
-import { evaluateReviewGate, evaluateStatusGate, recordReviewGateDecision, ReviewGateRefused, type GateDecision, type GateResult } from "../review-gate/gate";
 import { assertLinkChangeAllowed } from "../attention/modes";
-import { assertChecksDeleteAllowed } from "../checks/ownership";
 import { exemptionViews, planExemptionActive, removeExemption, type PlanExemptionView } from "../plan-exemption/record.js";
-import { sessionRoleInstructionsSchema, archiveSettingSchema, maxPlanIterationsSchema, ownerLanguageSchema, autoArchiveAfterDaysSchema, doneFromStatusesSchema, planExemptionPolicySchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema } from "../shared/project-settings";
+import { sessionRoleInstructionsSchema, archiveSettingSchema, maxPlanIterationsSchema, ownerLanguageSchema, autoArchiveAfterDaysSchema, planExemptionPolicySchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema } from "../shared/project-settings";
 import { taskDateFiltersSchema } from "../shared/task-dates.js";
 import {
   DEFAULT_TASK_STATUSES,
@@ -111,10 +107,6 @@ interface ProjectRow {
   stale_idle_minutes: string | null;
   status_notifications: string | null;
   archive_threads_on_close: string;
-  check_receipt: string | null;
-  check_readiness: string;
-  done_requires_review: string;
-  done_from_statuses: string;
   strict_planning: string;
   overview: string;
   max_plan_iterations: number | null;
@@ -438,10 +430,6 @@ function projectFromRow(row: ProjectRow): Project {
     staleIdleMinutes: staleIdleThresholdSchema.parse(row.stale_idle_minutes ?? "45"),
     statusNotifications: statusNotificationsSchema.parse(row.status_notifications ?? "off"),
     archiveThreadsOnClose: archiveSettingSchema.parse(row.archive_threads_on_close),
-    checkReceipt: row.check_receipt ? checkReceiptSchema.parse(JSON.parse(row.check_receipt)) : null,
-    checkReadiness: archiveSettingSchema.parse(row.check_readiness),
-    doneRequiresReview: archiveSettingSchema.parse(row.done_requires_review),
-    doneFromStatuses: doneFromStatusesSchema.parse(JSON.parse(row.done_from_statuses)),
     strictPlanning: archiveSettingSchema.parse(row.strict_planning),
     planFreeze: archiveSettingSchema.parse(row.strict_planning),
     overview: archiveSettingSchema.parse(row.overview),
@@ -974,26 +962,18 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
       // Nothing is written until the whole request validates: cards still in a deleted status need a move, and a single
       // role still pointing at one needs a new value in the same request.
       policy = settleStatusDeletion(current, statuses, policy, moves);
-      // The chosen Done statuses stay valid with the new list and roles: an id that no longer exists or is now closed is dropped, and a request naming one is refused.
-      const openIds = new Set(statuses.filter((status) => !isClosedStatus({ workflowPolicy: policy, statuses }, status.id)).map((status) => status.id));
-      const requestedDoneFrom = input.doneFromStatuses === undefined ? undefined : doneFromStatusesSchema.parse(input.doneFromStatuses);
-      const invalidDoneFrom = requestedDoneFrom?.filter((id) => !openIds.has(id));
-      if (invalidDoneFrom?.length) throw new Error(`doneFromStatuses: ${invalidDoneFrom.map((id) => `\`${id}\``).join(", ")} ${invalidDoneFrom.length === 1 ? "is" : "are"} not an open status of this project (open statuses: ${[...openIds].join(", ")})`);
-      // Kept in the project's status order, so the settings, the refusal and `config get` list them alike.
-      const wantedDoneFrom = requestedDoneFrom ?? current.doneFromStatuses ?? [];
-      const doneFrom = statuses.map((status) => status.id).filter((id) => openIds.has(id) && wantedDoneFrom.includes(id));
       const folderId =
         input.folderId === undefined ? current.folderId : input.folderId;
       if (folderId !== null) requireFolder(folderId);
       // A tracker bound to manager attention keeps its BB project link; a bound BB project takes no second tracker.
       if (input.linkedBbProjectId !== undefined) assertLinkChangeAllowed(db, id, current.linkedBbProjectId ?? null, validateLinkedBbProjectId(input.linkedBbProjectId));
       db.prepare<
-        [string, string, string, string | null, string | null, string, string | null, string, string, string, string, string, string, string, string | null, string, string, string, string, string, number, string | null, string | null, string]
+        [string, string, string, string | null, string | null, string, string | null, string, string, string, string, string, string, string, string, string, number, string | null, string | null, string]
       >(
         `
       UPDATE projects
       SET name = ?, prefix = ?, color = ?, folder_id = ?, linked_bb_project_id = ?, statuses = ?, workflow_policy = ?,
-          auto_archive_after_days = ?, stale_idle_minutes = ?, status_notifications = ?, archive_threads_on_close = ?, archive_reviewer_on_approval = ?, notify_manager_on_plan_scope_change = ?, steer_reviewer_verdicts = ?, check_receipt = ?, check_readiness = ?, done_requires_review = ?, done_from_statuses = ?, strict_planning = ?, planning = ?, plan_flags_initialized = ?, planning_changed_at = ?, planning_previous = ?
+          auto_archive_after_days = ?, stale_idle_minutes = ?, status_notifications = ?, archive_threads_on_close = ?, archive_reviewer_on_approval = ?, notify_manager_on_plan_scope_change = ?, steer_reviewer_verdicts = ?, strict_planning = ?, planning = ?, plan_flags_initialized = ?, planning_changed_at = ?, planning_previous = ?
       WHERE id = ?
     `,
       ).run(
@@ -1019,10 +999,6 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
         archiveSettingSchema.parse(input.archiveReviewerOnApproval ?? current.archiveReviewerOnApproval ?? "on"),
         archiveSettingSchema.parse(input.notifyManagerOnPlanScopeChange ?? current.notifyManagerOnPlanScopeChange ?? "on"),
         archiveSettingSchema.parse(input.steerReviewerVerdicts ?? current.steerReviewerVerdicts ?? "off"),
-        input.checkReceipt === null ? null : JSON.stringify(checkReceiptSchema.parse(input.checkReceipt ?? current.checkReceipt ?? null)),
-        archiveSettingSchema.parse(input.checkReadiness ?? current.checkReadiness ?? "off"),
-        archiveSettingSchema.parse(input.doneRequiresReview ?? current.doneRequiresReview ?? "off"),
-        JSON.stringify(doneFrom),
         archiveSettingSchema.parse(input.planFreeze ?? input.strictPlanning ?? current.strictPlanning ?? "off"),
         nextPlanning,
         settled.initialized ? 1 : 0,
@@ -1093,14 +1069,12 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
   }
 
   function deleteProject(id: string): boolean {
-    assertChecksDeleteAllowed(db, id);
     // Deleting would cascade through the mode, ledger and attempts while notices may still be on their way.
     if (db.prepare("SELECT 1 FROM attention_modes WHERE tracker_id=? AND (bound_tracker_id IS NOT NULL OR requested_mode IS NOT NULL OR effective_mode<>'off')").get(id))
       throw new Error("Turn stale-status notices off in the project settings before deleting this project");
     return db.transaction(() => {
       // Not cascaded: a restore of the same id starts its generations over, so stale rows would hide its first switch-off.
       db.prepare<[string]>("DELETE FROM attention_acks WHERE tracker_id = ?").run(id);
-      db.prepare<[string]>("DELETE FROM checks_stale_rollback WHERE tracker_id = ?").run(id);
       return db.prepare<[string]>("DELETE FROM projects WHERE id = ?").run(id).changes > 0;
     })();
   }
@@ -1276,8 +1250,6 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
       validateTaskStatus(project.id, status);
       const parentTaskId = input.parentTaskId ?? null;
       const type = input.type ?? "task";
-      if (input.agentThreadId && project.doneRequiresReview === "on" && isDone(project, status))
-        throw new Error("This project requires review before Done. Create the card in another status first.");
       // A new card has no plan yet, so a project that requires one cannot have it created in In progress.
       if (project.planning === "required" && type !== "epic" && inWorkZone(project, status))
         throw new Error(noPlanCreateRefusal(project.prefix, statusLabel(status, project.statuses)));
@@ -1738,40 +1710,6 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     return status !== resolveRoles(project).canceled && isClosedStatus(project, status);
   }
 
-  /** Whether moving the card to `target` is a move into Done that this project gates. */
-  function reviewGateApplies(task: Task, target: string, project = requireProject(task.projectId), source = project): boolean {
-    return project.doneRequiresReview === "on" && isDone(project, target) && !isDone(source, task.status);
-  }
-
-  /** The Done rule for an agent move; null when the project does not gate it. Reads only. */
-  function reviewGate(task: Task, target: string, project = requireProject(task.projectId), source = project, context: { mover?: string | null } = {}): GateResult | null {
-    if (!reviewGateApplies(task, target, project, source)) return null;
-    const progress = effectiveInProgressStatus(project);
-    const statuses = project.statuses ?? DEFAULT_TASK_STATUSES;
-    // The owner's list of statuses an agent may move a card to Done from; a card moved in from another project arrives already in Done, so it has no allowed status.
-    const allowed = project.doneFromStatuses ?? [];
-    if (allowed.length) {
-      const from = project.id === source.id ? task.status : null;
-      if (from === null || !allowed.includes(from)) {
-        return evaluateStatusGate({
-          task: { id: task.id, key: task.key }, mover: context.mover ?? null, targetLabel: statusLabel(target, statuses),
-          from, fromLabel: from === null ? null : statusLabel(from, statuses), allowed, allowedLabels: allowed.map((id) => statusLabel(id, statuses)),
-        });
-      }
-    }
-    return evaluateReviewGate(db, {
-      task: { id: task.id, key: task.key, projectId: task.projectId },
-      targetLabel: statusLabel(target, statuses),
-      progressStatus: progress ?? null,
-      progressLabel: progress ? statusLabel(progress, statuses) : null,
-      mover: context.mover ?? null,
-    });
-  }
-
-  function reviewGateRefusal(task: Task, target: string, project = requireProject(task.projectId), source = project, context: { mover?: string | null } = {}): string | null {
-    return reviewGate(task, target, project, source, context)?.refusal ?? null;
-  }
-
   /** The plan exemption records of these cards (only cards that have one), with whether each acts now. */
   function planExemptions(tasks: readonly Task[]): Map<string, PlanExemptionView> {
     const projects = new Map<string, Project | undefined>();
@@ -1970,22 +1908,8 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
       for (const task of moving) {
         const dodRefusal = dodCompletionRefusal(db, task, source, target, task.status);
         if (dodRefusal) throw new Error(`${dodRefusal}; the whole family stays in ${source.prefix}`);
-        if (agentThreadId && target.checkReceipt) {
-          const checks = db.prepare<[string], { payload: string }>(`SELECT payload FROM task_questions q WHERE task_id=? AND json_extract(payload, '$.kind')='check' AND ${OPEN_QUESTION_SQL}`).all(task.id);
-          for (const row of checks) {
-            const check = JSON.parse(row.payload);
-            if (receiptInScope(target.checkReceipt, check.prompt, check.steps ?? []))
-              throw new Error(`${task.key}: withdraw the open checks or move without them, then ask again with a receipt`);
-          }
-        }
-        const planRefusal = gateRefusal(task, task.status, source, target);
-        const gate = planRefusal || !agentThreadId ? null : reviewGate(task, task.status, target, source, { mover: agentThreadId });
-        const refusal = planRefusal ?? gate?.refusal;
-        if (refusal) {
-          const message = `${refusal}; the whole family stays in ${source.prefix} because of ${task.key}`;
-          throw gate ? new ReviewGateRefused(message, gate.decision) : new Error(message);
-        }
-        if (gate) recordReviewGateDecision(db, gate.decision);
+        const refusal = gateRefusal(task, task.status, source, target);
+        if (refusal) throw new Error(`${refusal}; the whole family stays in ${source.prefix} because of ${task.key}`);
       }
       const movingIds = new Set(moving.map((task) => task.id));
       assertNoCrossCardChainSplit([...movingIds], "move");
@@ -2085,7 +2009,6 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
         syncPlanDebt(db, task.id);
         return { previousKey: task.key, task: requireTask(task.id) };
       });
-      copyPrEvidence(db, source.id, target.id, moving.map((task) => task.id));
       return { task: requireTask(root.id), moved };
     },
   );
@@ -3155,11 +3078,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     onEpicMoved: (listener: (move: { epicId: string; commentId: string; projectId: string }) => void) => { epicMoveListener = listener; },
     planGate,
     planExemptions,
-    reviewGateRefusal,
-    reviewGate,
-    reviewGateApplies,
     dodGate,
-    recordReviewGateDecision: (decision: GateDecision) => recordReviewGateDecision(db, decision),
     archiveFamily,
     moveTaskToProject: moveTaskToProjectHooked,
     updatePosition: updatePositionHooked,

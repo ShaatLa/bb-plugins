@@ -434,7 +434,6 @@ describe("question and evidence UI", () => {
     const { question } = await structured.handlers.createQuestion({ kind: "check", askedByThread: null, taskId: task.id, prompt: "Accept?", mode: "single", options: [] });
     await structured.handlers.answerQuestion({ questionId: question.id, revision: question.revision, selectedOptionIds: [question.options[0]!.id], authorName: "You" });
     const slot = renderSlot(app.navPanels[0]!, { subPath: `task/${task.key}` }, { rpc });
-    store.tasks.updateProject(task.projectId, { checkReadiness: "on" });
     await changeAnswer(slot);
     fireEvent.click(await slot.findByRole("button", { name: "Withdraw answer" }));
     fireEvent.click(slot.getByRole("button", { name: "Confirm: withdraw and notify the agent" }));
@@ -959,43 +958,6 @@ it("shows a long code value in a step as a block and a short one inline, also in
   expect(blocks(within(current).getByText("History · 1").closest("details")!)).toEqual([long]);
 });
 
-it("collects readiness for a check on add, edit and reopen", async () => {
-  const { store, project, task, structured, rpc } = setup();
-  store.tasks.updateProject(project.id, { checkReadiness: "on" });
-  const slot = renderSlot(app.navPanels[0]!, { subPath: `task/${task.key}` }, { rpc });
-  fireEvent.click(within(await slot.findByRole("complementary")).getByRole("button", { name: "Add question" }));
-  expect(slot.queryByLabelText("Smoke test")).toBeNull();
-  const fill = (label: string, value: string) => fireEvent.change(slot.getByLabelText(label), { target: { value } });
-  fill("Question type", "check");
-  fill("Question", "Does Save work?");
-  // A smoke note alone is enough, and there is no field for the deprecated design line.
-  const submit = async (button: string, smoke: string) => {
-    expect(slot.queryByLabelText("Beyond the design")).toBeNull();
-    fill("Smoke test", smoke);
-    fireEvent.click(slot.getByRole("button", { name: button }));
-    await waitFor(() => expect(store.tasks.listComments(task.id).map(comment => comment.body).join("\n")).toContain(smoke));
-  };
-  await submit("Create question", "Opened the form and saved a draft.");
-  expect(slot.queryByText(/Beyond the design/)).toBeNull();
-  // A prompt edit needs a fresh smoke note, recorded with the new revision.
-  fireEvent.click(slot.getByRole("button", { name: "Edit question" }));
-  fill("Question", "Does Save work twice?");
-  fill("Smoke test", "Saved the same draft twice in a row.");
-  fireEvent.click(slot.getByRole("button", { name: "Save question" }));
-  await waitFor(() => expect(structured.listQuestions(task.id)[0]?.revision).toBe(2));
-  expect(store.tasks.listComments(task.id).map(comment => comment.body).join("\n"))
-    .toMatch(/Smoke test for check \S+ rev 2 .*Saved the same draft twice in a row\./);
-  const group = slot.getByRole("group", { name: /Does Save work/ });
-  fireEvent.click(within(group).getByLabelText("Approve"));
-  fireEvent.click(within(group).getByRole("button", { name: "Save answer" }));
-  await waitFor(() => expect(structured.listQuestions(task.id)[0]?.answeredBy).toBe("You"));
-  await changeAnswer(slot);
-  fireEvent.click(await slot.findByRole("button", { name: "Edit question" }));
-  fireEvent.click(slot.getByLabelText("Clear the saved answer and request a new decision"));
-  await submit("Save question", "Cleared and asked again after a change.");
-  expect(structured.listQuestions(task.id)[0]?.answeredBy).toBeNull();
-});
-
 it("shows a steps-only history revision and omits readiness inputs in an ungated check form", async () => {
   const { task, rpc, structured } = setup();
   const { question } = await structured.handlers.createQuestion({ taskId: task.id, kind: "check", askedByThread: null,
@@ -1006,7 +968,7 @@ it("shows a steps-only history revision and omits readiness inputs in an ungated
   expect(await slot.findByText("History · 1")).toBeTruthy();
   expect(slot.getByText("Open the form")).toBeTruthy();
   fireEvent.click(slot.getByRole("button", { name: "Edit question" }));
-  expect(slot.queryByLabelText("Smoke test")).toBeNull();
+  expect(slot.queryByLabelText(/smoke test/i)).toBeNull();
   expect(slot.queryByLabelText("Beyond the design")).toBeNull();
 });
 

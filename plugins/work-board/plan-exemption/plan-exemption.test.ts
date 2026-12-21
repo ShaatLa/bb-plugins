@@ -222,18 +222,18 @@ describe("plan exemption", () => {
     expect(f.row("SELECT statuses FROM projects WHERE id=?", f.projectId)[0].statuses).toBe(before);
   });
 
-  it("keeps the agent Done review gate after an exempt entry to Testing", async () => {
+  it("allows Done after an exempt entry to Testing when the other rules pass", async () => {
     const f = await setup("manager");
     const listed = JSON.parse(f.row("SELECT statuses FROM projects WHERE id=?", f.projectId)[0].statuses) as { id: string }[];
     const at = listed.findIndex((entry) => entry.id === "done");
-    await f.call("updateProject", { projectId: f.projectId, statuses: [...listed.slice(0, at), { id: "in_testing", name: "Testing", requiresApprovedPlan: true }, ...listed.slice(at)], doneRequiresReview: "on", doneFromStatuses: ["in_testing"], dodEnabled: "on" });
+    await f.call("updateProject", { projectId: f.projectId, statuses: [...listed.slice(0, at), { id: "in_testing", name: "Testing", requiresApprovedPlan: true }, ...listed.slice(at)], dodEnabled: "on" });
     const key = JSON.parse(await f.ok("create", "--project", "EXA", "--title", "Quick fix", "--status", "todo", "--dod-item", "Finished", "--json")).task.key as string;
     const item = (await f.call("dodShow", { key })).dod.items[0];
     await f.call("dodSetChecked", { key, id: item.id, checked: true, detail: "https://example.com/evidence" });
     await f.exempt(key);
     await f.ok("update", key, "--status", "in_testing");
-    await expect(f.call("updateTask", { taskId: f.taskId(key), status: "done", agentThreadId: "thr_agent" })).rejects.toThrow(/no approving review/);
-    expect(f.status(key)).toBe("in_testing");
+    await f.call("updateTask", { taskId: f.taskId(key), status: "done", agentThreadId: "thr_agent" });
+    expect(f.status(key)).toBe("done");
   });
 
   it("makes the record inactive with the policy off, reactivates it only while the card has no plan, and refuses a set under a disabled policy", async () => {

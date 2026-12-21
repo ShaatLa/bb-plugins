@@ -111,7 +111,7 @@ export function checkOutbox(bb: BbPluginApi, store: TasksApiStore) {
     const payload: Payload = {
       kind, verdict, block: input.block, attachments: input.attachmentLines, questionId: question.id, authorName: input.authorName,
       previousAnswer: answerOf(previous),
-      // Confirmed alone, as the first answer of a readiness-gated check: it has a smoke test, or `beyondDesign` (older checks).
+      // Confirmed alone, as the first answer of a check: it may have a smoke test or `beyondDesign` (older checks).
       hintable: Boolean(question.kind === "check" && (question.beyondDesign || hasSmoke(question)) && verdict === "confirmed" && isQuestionOpen(previous)),
     };
     const hold = verdict === "confirmed" && openCheck(question.taskId);

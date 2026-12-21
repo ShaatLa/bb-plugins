@@ -57,7 +57,7 @@ bb work-board plan exemption EXA-12 --set --reason "small change, one reader" --
 bb work-board plan exemption EXA-12 --clear --reason "plan written" --authorization <id>
 ```
 
-The reason is one line of at most 512 bytes, with no secrets. With an active exemption the card can enter any open status requiring an approved plan without one; closed statuses are excluded and Done keeps its rules (Done still needs an approving review or passing QA). `show` prints the record and the card history logs every change. The first plan saved on the card, or a move to another tracker, clears it.
+The reason is one line of at most 512 bytes, with no secrets. With an active exemption the card can enter any open status requiring an approved plan without one; closed statuses are excluded and Done keeps its rules. `show` prints the record and the card history logs every change. The first plan saved on the card, or a move to another tracker, clears it.
 
 An active exemption also removes plan debt and its reminders. Clearing the exemption or disabling the policy reopens debt for a qualifying work card without an approved plan.
 

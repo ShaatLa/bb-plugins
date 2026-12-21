@@ -20,8 +20,6 @@ export const OPEN_THREADS_IN_LABELS: Record<(typeof OPEN_THREADS_IN)[number], st
 export const GLOBAL_SETTING_LABELS = {
   startScreen: "Start screen",
   openThreadsIn: "Open thread links in",
-  checksBbCli: "Repository checks: BB CLI absolute path (empty: use the server environment)",
-  checksRuntimePath: "Repository checks: script PATH (empty: inherit the server PATH)",
   ...(Object.fromEntries(BADGE_CRITERIA.map((criterion) => [BADGE_FIELDS[criterion], `Navigation badge counts: ${BADGE_CRITERION_LABELS[criterion]}`])) as Record<BadgeField, string>),
 };
 export type GlobalSettingKey = keyof typeof GLOBAL_SETTING_LABELS;
@@ -29,8 +27,6 @@ export type GlobalSettingKey = keyof typeof GLOBAL_SETTING_LABELS;
 export const GLOBAL_SETTING_DEFAULTS: Record<GlobalSettingKey, string | boolean> = {
   startScreen: DEFAULT_BOARD_PREFERENCES.defaultScreen,
   openThreadsIn: "bb",
-  checksBbCli: "",
-  checksRuntimePath: "",
   ...(Object.fromEntries(BADGE_CRITERIA.map((criterion) => [BADGE_FIELDS[criterion], DEFAULT_BADGE_CRITERIA.includes(criterion)])) as Record<BadgeField, boolean>),
 };
 
@@ -38,8 +34,6 @@ export const GLOBAL_SETTING_DEFAULTS: Record<GlobalSettingKey, string | boolean>
 export const globalSettingsPatchSchema = z.object({
   startScreen: z.string(),
   openThreadsIn: z.string(),
-  checksBbCli: z.string(),
-  checksRuntimePath: z.string(),
   ...(Object.fromEntries(BADGE_CRITERIA.map((criterion) => [BADGE_FIELDS[criterion], z.boolean()])) as Record<BadgeField, z.ZodBoolean>),
 }).partial().strict();
 export type GlobalSettingsPatch = z.infer<typeof globalSettingsPatchSchema>;

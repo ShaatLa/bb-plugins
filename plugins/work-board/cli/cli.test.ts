@@ -2850,8 +2850,7 @@ describe("bb work-board CLI", () => {
     for (const command of ["add", "update"]) {
       const questionHelp = stdout(await harness.runCli(["question", command, "--help"]));
       expect(questionHelp).toContain("--smoke <value>");
-      expect(questionHelp).toContain("Record what you ran and observed in the environment the owner will check.");
-      expect(questionHelp).toContain("the observations must come from that environment itself (20–2000 characters).");
+      expect(questionHelp).toContain("Optionally record what you ran and observed");
     }
 
     const groupHelp = stdout(await harness.runCli(["preset", "--help"]));

@@ -2,7 +2,6 @@ import { dodService } from "../dod/service";
 import { reportEnabled } from "../config/report-notifications";
 import { readDod } from "../dod/store";
 import { isActiveRole, sessionRoleCatalog } from "../session-roles/catalog";
-import { RECEIPT_PROJECT_UPDATE_REFUSAL, RECEIPT_LIMIT } from "../shared/check-receipt";
 import { isQuestionOpen } from "../shared/questions";
 import { newestOpenQuestion, waitingOnOwner } from "../shared/waiting-on-owner";
 import { heldLine, placeChecks } from "../shared/check-flow";
@@ -94,19 +93,17 @@ import { ORACLE_ANSWER_TOOL, oracleHoldsFor } from "../structured/oracle";
 import { RECAP_WAITING_REASON, taskMarkdownLink, taskPlanHref } from "../shared/task-link";
 import { ACTIVITY_LABELS } from "../shared/task-activity.js";
 import { threadHealthJson } from "../shared/thread-health";
-import { checksCliCommands } from "../checks/cli";
 import { queueCliCommands } from "../queue/cli";
 import { describeAgent } from "../schedule/store";
 import { formatStartTime, joinArgs } from "../schedule/when";
 import { staffingCliCommands } from "../staffing/cli";
 import { operatorCloseCliCommands } from "../active-limit/resolution/cli";
 import { launchFromOptions, scheduleCliCommands, startSummary, actorOf as scheduleActor } from "../schedule/cli";
-import { LITERAL_TEXT_FIELDS } from "../checks/config";
 import { planCommands } from "./plan";
 import { planAdvisory, recapAdvisory } from "../shared/plan";
 import { startHint } from "../shared/start-hint";
 import { rolelessLabel, rolelessSummary } from "../session-roles/guidance";
-import { planningOn, planningRequired, READINESS_HINT, READINESS_OWNER_ONLY, DONE_REVIEW_OWNER_ONLY, PLANNING_OWNER_ONLY } from "../shared/project-settings";
+import { planningOn, planningRequired, PLANNING_OWNER_ONLY } from "../shared/project-settings";
 import { planGatedStatuses } from "../shared/workflow-policy";
 import { createPlanStore } from "../plans/store";
 import { iterationQuestion } from "../plans/iteration-limit";
@@ -703,18 +700,8 @@ function withdrawalLine(q: { id: string; withdrawnBy?: string; withdrawReason?: 
   return `Question ${q.id} withdrawn by ${q.withdrawnBy}: ${q.withdrawReason}`;
 }
 
-async function clientReceipt(bb: BbPluginApi, domain: TasksDomain, ctx: PluginCliContext, path?: string) {
-  if (path === undefined) return undefined;
-  const threadId = ctx.threadId ?? process.env.BB_THREAD_ID;
-  const hostId = await resolveClientHostId(bb, domain, undefined, { ...ctx, threadId });
-  const { bytes } = await readClientFile(bb, hostId, resolve(ctx.cwd ?? process.cwd(), path));
-  if (bytes.length > RECEIPT_LIMIT) throw new CliError("Receipt exceeds 256 KB");
-  return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
-}
-
-const READINESS_OPTIONS = {
-  receipt: { type: "string", description: "Read a UTF-8 check receipt from this machine (up to 256 KB)." },
-  smoke: { type: "string", description: `${READINESS_HINT}. Record what you ran and observed in the environment the owner will check. If the owner's steps run in a deployed environment, the observations must come from that environment itself (20–2000 characters).` },
+const CHECK_NOTE_OPTIONS = {
+  smoke: { type: "string", description: "Optionally record what you ran and observed (20–2000 characters)." },
   "beyond-design": { type: "string", description: "Deprecated: accepted and stored, never required or shown. Use --smoke." },
 } as const;
 
@@ -1115,7 +1102,6 @@ export function registerTasksCli(
         ...staffingCliCommands({ domain, group: groupCommand, guard, task: (address) => resolveTask(domain, address) }),
         ...operatorCloseCliCommands({ bb, group: groupCommand, guard }),
         ...queueCliCommands({ domain, group: groupCommand, guard, task: (address) => resolveTask(domain, address), project: (address) => resolveProject(domain, address), fail: (message) => new CliError(message) }),
-        ...checksCliCommands(bb, { group: groupCommand, guard, project: (ctx, address) => requiredProject(domain, ctx, address) }),
         storage: groupCommand("storage", "Inspect and maintain plugin-owned storage", [["status", "Show disk usage and unreachable files"], ["clean", "Remove orphan files older than 24h and unreachable cache rows"], ["optimize", "Also share identical blobs and compact SQLite (may take time)"]]),
         ...Object.fromEntries((["status", "clean", "optimize"] as const).map(action => [`storage ${action}`, cliCommand({
           summary: `${action} storage across all projects; preserve accessible task history`,
@@ -1247,8 +1233,7 @@ export function registerTasksCli(
               // Quoting that `splitArgs` reads back exactly keeps an argument with spaces whole.
               const raw = afterDashes ? joinArgs(input.passthrough) : input.positionals.value!;
               let value: unknown = raw;
-              // Branch and script are literal text: JSON decoding would turn the legal branch `1e3` into 1000.
-              if (!afterDashes && !LITERAL_TEXT_FIELDS.some((field) => input.positionals.key === `checks.${field}`)) {
+              if (!afterDashes) {
                 try { value = JSON.parse(raw); } catch { /* plain text stays a string */ }
               }
               const result = await domain["config.set"]({ projectId: project.id, key: input.positionals.key, value, ...(input.options["expected-revision"] !== undefined ? { expected: input.options["expected-revision"] } : {}), ...(input.options.authorization !== undefined ? { authorization: input.options.authorization } : {}) });
@@ -1508,7 +1493,7 @@ export function registerTasksCli(
           summary: "Ask the owner one decision or one check (short, one link; check steps in --step, evidence in a comment)",
           positionals: [KEY_POSITIONAL],
           options: {
-            ...READINESS_OPTIONS,
+            ...CHECK_NOTE_OPTIONS,
             kind: { type: "enum", values: ["decision", "check"] as const, description: "Question type (default decision); a check is refused while the card has plan debt. When an existing check's state changed, do not add a parallel check: edit it while it is open, --reopen it when its prompt and steps are unchanged, or replace it with --supersedes" },
             supersedes: {
               type: "string",
@@ -1594,7 +1579,6 @@ export function registerTasksCli(
                   askedByThread: ctx.threadId ?? process.env.BB_THREAD_ID ?? null,
                   prompt: input.options.prompt,
                   authorName: taskAuthor(ctx),
-                  receipt: await clientReceipt(bb, domain, ctx, input.options.receipt),
                   smoke: input.options.smoke,
                   beyondDesign: input.options["beyond-design"],
                   steps: input.options.step,
@@ -1669,7 +1653,7 @@ export function registerTasksCli(
               repeatable: true,
               description: "Selected option ID; repeat for multiple choice",
             },
-            clear: { type: "boolean", description: "Clear the answer. For a readiness-gated check use question update --reopen with --smoke." },
+            clear: { type: "boolean", description: "Clear the answer." },
             text: {
               type: "string",
               description: "Free-text answer",
@@ -1733,7 +1717,6 @@ export function registerTasksCli(
                   answerText: input.options.clear ? null : input.options.text,
                   revision: input.options.revision,
                   authorName: taskAuthor(ctx),
-                  ...(input.options.clear ? { refuseReadinessClear: true } : {}),
                 });
                 result = session
                   ? await structured.answerQuestionFromSession(answer, session, ownerRequest, ctx.signal)
@@ -1752,7 +1735,7 @@ export function registerTasksCli(
           summary: "Edit question content at its current revision",
           positionals: [KEY_POSITIONAL],
           options: {
-            ...READINESS_OPTIONS,
+            ...CHECK_NOTE_OPTIONS,
             question: {
               type: "string",
               required: true,
@@ -1849,7 +1832,6 @@ export function registerTasksCli(
                 ...(input.options.step.length ? { steps: input.options.step } : {}),
                 mode: input.options.mode ?? current.mode,
                 options,
-                receipt: await clientReceipt(bb, domain, ctx, input.options.receipt),
                 smoke: input.options.smoke,
                 beyondDesign: input.options["beyond-design"],
                 reopen: input.options.reopen,
@@ -2303,9 +2285,6 @@ export function registerTasksCli(
                 ["BB project", project.linkedBbProjectId ?? "-"],
                 ["Auto archive (days)", project.autoArchiveAfterDays ?? "off"],
                 ["Idle warning (minutes)", project.staleIdleMinutes ?? "45"],
-                ["Check receipt", JSON.stringify(project.checkReceipt ?? null)],
-                ["Done after review", project.doneRequiresReview ?? "off"],
-                ["Done only from", project.doneFromStatuses?.length ? project.doneFromStatuses.map((id) => statusLabel(id, project.statuses)).join(", ") : "any status"],
                 ["Planning", project.planning ?? "off"],
                 ["Strict planning", project.strictPlanning ?? "off"],
                 ["Require Overview approval", project.requireRecapApproval ?? "off"],
@@ -2334,9 +2313,6 @@ export function registerTasksCli(
             "auto-archive": { type: "enum", values: ["off", "3", "7", "14", "30"] as const, description: "Project auto-archive interval in days" },
             "stale-idle": { type: "enum", values: ["off", "30", "45", "60", "120"] as const, description: "Project idle warning threshold in minutes" },
             "status-notifications": { type: "enum", values: ["off", "all", "done"] as const, description: "Project status change push notifications" },
-            "check-receipt": { type: "string", description: RECEIPT_PROJECT_UPDATE_REFUSAL },
-            "check-readiness": { type: "string", description: READINESS_OWNER_ONLY },
-            "done-requires-review": { type: "string", description: DONE_REVIEW_OWNER_ONLY },
             planning: { type: "enum", values: ["off", "optional", "required"] as const, description: "Owner only, set in the project settings: the CLI refuses it" },
             machine: MACHINE_OPTION,
             name: { type: "string", description: "New project name" },
@@ -2421,9 +2397,6 @@ export function registerTasksCli(
                 try { workflowPolicy = workflowPolicySchema.parse({ ...(workflowPolicy ?? getWorkflowPolicy(project)), ...roles }); }
                 catch (error) { throw new CliError(`Invalid --set-role: ${error instanceof Error ? error.message : String(error)}`); }
               }
-              if (input.options["check-receipt"] !== undefined) throw new CliError(RECEIPT_PROJECT_UPDATE_REFUSAL, { code: "owner_only" });
-              if (input.options["check-readiness"] !== undefined) throw new CliError(READINESS_OWNER_ONLY, { code: "owner_only" });
-              if (input.options["done-requires-review"] !== undefined) throw new CliError(DONE_REVIEW_OWNER_ONLY, { code: "owner_only" });
               if (input.options.planning !== undefined) throw new CliError(PLANNING_OWNER_ONLY, { code: "owner_only" });
               const changes = {
                 workflowPolicy,
@@ -2492,16 +2465,6 @@ export function registerTasksCli(
               }
               const moving = cardsInStatuses(bb, project.id, Object.keys(statusMoves));
               const updated = store.transaction(() => {
-                const policy = updateInput?.workflowPolicy;
-                if (policy) {
-                  const current = store.tasks.getProject(project.id);
-                  if (current?.doneRequiresReview === "on") {
-                    const previous = getWorkflowPolicy(current);
-                    const roles = ["doneStatus", "inProgressStatus", "reviewStatus", "testingStatus"] as const;
-                    if (roles.some(role => policy[role] !== previous[role]))
-                      throw new CliError("workflow roles of a project with Done after review are changed by the owner in the project settings", { code: "owner_only" });
-                  }
-                }
                 return store.tasks.updateProject(project.id, {
                   prefix: renameInput?.prefix,
                   workflowPolicy: updateInput?.workflowPolicy,

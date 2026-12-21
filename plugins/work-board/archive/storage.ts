@@ -96,8 +96,8 @@ export function captureProject(
     const tasks = store.tasks
       .listTasks({ projectId })
       .sort((a, b) => a.id.localeCompare(b.id));
-    // A local validator and the notice and delivery switches stay on this machine: none is part of the snapshot.
-    const { planFreeze: _localFreezeAlias, overview: _localOverview, maxPlanIterations: _localIterations, ownerLanguage: _localOwnerLanguage, checkReceipt: _localValidator, notifyManagerOnPlanScopeChange: _localNotice, steerReviewerVerdicts: _localSteer, planExemptionPolicy: _localPolicy, requireRecapApproval: _localRecapGate, sessionRoleInstructions: _localRoleInstructions, ...archiveProject } = project;
+    // Local project preferences stay on this machine and are not part of the snapshot.
+    const { planFreeze: _localFreezeAlias, overview: _localOverview, maxPlanIterations: _localIterations, ownerLanguage: _localOwnerLanguage, notifyManagerOnPlanScopeChange: _localNotice, steerReviewerVerdicts: _localSteer, planExemptionPolicy: _localPolicy, requireRecapApproval: _localRecapGate, sessionRoleInstructions: _localRoleInstructions, ...archiveProject } = project;
     // A check replaced across cards needs both ends in the archive and the v31 format; every other snapshot stays on v30.
     const questionsByTask = structured.listQuestionsForProject(projectId, { archive: true });
     const owner = new Map([...questionsByTask].flatMap(([taskId, list]) => list.map((question) => [question.id, taskId] as const)));
@@ -316,7 +316,7 @@ function dbRow(value: object): Row {
   return Object.fromEntries(
     Object.entries(value).map(([key, value]) => [
       key.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`),
-      key === "statuses" || key === "workflowPolicy" || key === "doneFromStatuses"
+      key === "statuses" || key === "workflowPolicy"
         ? JSON.stringify(value)
         : typeof value === "boolean"
           ? Number(value)
@@ -403,7 +403,6 @@ export function restoreProject(
   markTrackerDirty(projectId);
   let confirmedLinks = false;
   store.transaction(() => {
-    const reviewMark = db.prepare<[], { id: number }>("SELECT coalesce(max(id), 0) AS id FROM task_review_log").get()!.id;
     // Staffing history is checked against this store before the first write: a round or attempt id that belongs to another card here refuses the whole import.
     assertNoLocalStaffingCollision(db, records);
     const sessionState = (taskId: string) => new Map(db.prepare<[string], { thread_id: string; role: string | null; historical_lead: number }>("SELECT thread_id,role,historical_lead FROM task_threads WHERE task_id=?").all(taskId).map(row => [row.thread_id, JSON.stringify([row.role, row.historical_lead])]));
@@ -642,7 +641,7 @@ export function restoreProject(
       throw new Error("Task number exceeds the supported range");
     // Planning is the owner's setting: an import never changes an existing project's. A project the import creates takes
     // the snapshot's value; a snapshot from before v20 has none, so it is inferred from its plans.
-    const { doneRequiresReview, doneFromStatuses, strictPlanning, specLabels: _legacySpecLabels, checkReadiness, planning: snapshotPlanning, planningChangedAt, planningPrevious, planFlagsInitialized, archiveThreadsOnClose, archiveReviewerOnApproval, ...manifestProject } = manifest.project;
+    const { strictPlanning, specLabels: _legacySpecLabels, planning: snapshotPlanning, planningChangedAt, planningPrevious, planFlagsInitialized, archiveThreadsOnClose, archiveReviewerOnApproval, ...manifestProject } = manifest.project;
     // The two thread-archive switches are the project owner's too: an existing project keeps its own, a project the
     // import creates takes a v21 snapshot's value, and an older snapshot has none, so the defaults (on) apply.
     const snapshotArchiveSettings = manifest.version >= 21 ? { ...(archiveThreadsOnClose === undefined ? {} : { archiveThreadsOnClose }), ...(archiveReviewerOnApproval === undefined ? {} : { archiveReviewerOnApproval }) } : {};
@@ -655,9 +654,7 @@ export function restoreProject(
       : settlePlanFlags({ statuses: incomingStatuses, previous: null, planning: "off", initialized: true }).statuses;
     const project = {
       ...manifestProject,
-      ...(currentProject ? {} : { ...snapshotArchiveSettings, strictPlanning: strictPlanning ?? "off", overview: strictPlanning ?? "off", doneRequiresReview: doneRequiresReview ?? "off", checkReadiness: checkReadiness ?? "off", planning: snapshotPlanning ?? (records.some((record) => record.plan) ? "optional" : "off"), ...(planningChangedAt === undefined ? {} : { planningChangedAt, planningPrevious }), planFlagsInitialized: planFlagsInitialized ?? false }),
-      // Done-from statuses are the owner's too: an existing project keeps its own, a new one takes the snapshot's; both are filtered below to the open statuses the project ends with.
-      doneFromStatuses: currentProject ? (currentProject.doneFromStatuses ?? []) : (doneFromStatuses ?? []),
+      ...(currentProject ? {} : { ...snapshotArchiveSettings, strictPlanning: strictPlanning ?? "off", overview: strictPlanning ?? "off", planning: snapshotPlanning ?? (records.some((record) => record.plan) ? "optional" : "off"), ...(planningChangedAt === undefined ? {} : { planningChangedAt, planningPrevious }), planFlagsInitialized: planFlagsInitialized ?? false }),
       statuses: settledStatuses,
       nextTaskNumber: Math.max(
         manifest.project.nextTaskNumber,
@@ -675,9 +672,7 @@ export function restoreProject(
       if (ensured.planningStatus !== null && getWorkflowPolicy({ workflowPolicy: policy }).planningStatus !== ensured.planningStatus)
         project.workflowPolicy = withPlanningStatus(policy, ensured.planningStatus) ?? undefined;
     }
-    // The same rule as updateProject: a chosen status the project no longer has, or that is now closed, drops out; none left means any status.
     const resultingPolicy = project.workflowPolicy ?? currentProject?.workflowPolicy;
-    project.doneFromStatuses = project.statuses.filter((status) => project.doneFromStatuses.includes(status.id) && !isClosedStatus({ workflowPolicy: resultingPolicy, statuses: project.statuses }, status.id)).map((status) => status.id);
     plan("projects", dbRow(project), ["id"]);
     const labels = new Map(
       store.tasks.listLabels(projectId).map((label) => [label.id, label]),
@@ -950,8 +945,6 @@ export function restoreProject(
       db.prepare<[string]>("DELETE FROM task_retired_leads WHERE task_id = ? AND thread_id IN (SELECT thread_id FROM task_threads WHERE task_id = task_retired_leads.task_id)").run(record.task.id);
     // v32: the snapshot's custom catalog replaces the local one; a snapshot without it leaves the local catalog and every local role alone.
     if (manifest.sessionRoles !== undefined) writeCatalog(db, projectId, manifest.sessionRoles, sessionRoleCatalog(db, projectId).revision);
-    // Restored evidence is historical; only approvals actually recorded here open the gate.
-    db.prepare<[number]>("DELETE FROM task_review_log WHERE id > ? AND kind = 'approval'").run(reviewMark);
     // Validated against what the merge leaves behind: a kept local question may point at one the archive replaced. The whole tracker's
     // graph is read once, because a chain across cards ties two cards together and either end may be local. Only the questions this
     // archive carries are held to its version; a local link between two cards that the archive does not touch stays as it is.
