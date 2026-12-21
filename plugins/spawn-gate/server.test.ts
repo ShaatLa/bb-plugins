@@ -777,6 +777,9 @@ it("keeps placement and selection holds retryable through the legacy start RPC",
   const h = await setup(false);
   const repo = await mkdtemp(join(tmpdir(), "spawn-rpc-"));
   cleanups.push(() => rm(repo, { recursive: true, force: true }));
+  const fakeCli = join(repo, "bb-fixture");
+  await writeFile(fakeCli, '#!/bin/sh\nprintf "test-bb"\n', { mode: 0o755 });
+  vi.stubEnv("BB_CLI", fakeCli);
   const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, stdio: "ignore" });
   git("init", "-b", "main"); git("config", "user.name", "Test"); git("config", "user.email", "test@example.test");
   const writeBuilder = async (policy: unknown, provider = "codex") => {
