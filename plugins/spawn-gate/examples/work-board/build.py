@@ -18,7 +18,6 @@ ROLE_RULES = {
     "plan-review": "Wait for the Work Board review assignment, then review the submitted plan version and record your decision on the card.",
 }
 TASK_KEY = re.compile(r"[A-Z][A-Z0-9]{0,9}-[0-9]{1,12}")
-THREAD_ID = re.compile(r"thr_[a-z0-9]+")
 PLUGIN = re.compile(r"[a-z0-9][a-z0-9_-]*")
 REVIEW_RANGE = re.compile(r"Review range: ([0-9a-f]{40})\.\.([0-9a-f]{40})(?=\s|$)")
 
@@ -90,20 +89,11 @@ def verified_card(request, requested_card, role):
             raise invalid()
     if project.get("linkedBbProjectId") != request["projectId"]:
         raise invalid()
-    plugin, manager, owner = (authority.get(field) for field in ("plugin", "managerThreadId", "ownerThreadId"))
+    plugin = authority.get("plugin")
     if not isinstance(plugin, str) or not PLUGIN.fullmatch(plugin) or authority.get("scope") != f"plugins/{plugin}/":
         raise invalid()
-    if not all(isinstance(thread, str) and THREAD_ID.fullmatch(thread) for thread in (manager, owner)):
-        raise invalid()
-    state, parent = authority.get("ownerState"), request["parentThreadId"]
-    if state not in ("live", "archived", "deleted", "in a different project"):
-        raise invalid()
-    if parent != manager and not (state == "live" and parent == owner):
-        raise invalid()
-    contact = f"Plugin owner: @thread:{owner}." if state == "live" else (
-        f"The registered plugin owner is {state}. Work Board manager: @thread:{manager}."
-    )
-    return card, authority["scope"], contact
+    return card, authority["scope"]
+
 
 
 def role_route(config, role, excluded, provider, model, reason):
@@ -145,7 +135,7 @@ def quote(text):
     return "\n".join(f"> {line}" for line in text.splitlines())
 
 
-def assemble(card, config, request, role, provider, model, reason, scope, contact):
+def assemble(card, config, request, role, provider, model, reason, scope):
     task, plan = card["task"], card.get("plan")
     exemption = task.get("planExemption")
     exempt = isinstance(exemption, dict) and exemption.get("active") is True
@@ -200,7 +190,7 @@ def assemble(card, config, request, role, provider, model, reason, scope, contac
     brief = (
         f"{key} · {role} · {title}\n\n"
         f"{role_rule}\n"
-        f"Keep work within `{scope}`. {contact}\n"
+        f"Keep work within `{scope}`.\n"
         f"When done or blocked, notify @thread:{parent} with `bb thread tell {parent} '<result or blocker>'`.\n"
         "Send this message even if your final reply already contains the result.\n"
         f"{review}\n## Card ({task['status']})\n{quote(task.get('description') or '')}\n\n"
@@ -251,9 +241,9 @@ def main():
         for key, pattern in (("projectId", r"proj_[a-z0-9]+"), ("parentThreadId", r"thr_[a-z0-9]+"))
     ):
         raise Refusal("invalid_request", "Run through Spawn Gate with a project and parent thread.")
-    card, scope, contact = verified_card(request, args.card[0], role)
+    card, scope = verified_card(request, args.card[0], role)
     config = read_config(request["projectId"])
-    print(json.dumps(assemble(card, config, request, role, provider, model, reason, scope, contact)))
+    print(json.dumps(assemble(card, config, request, role, provider, model, reason, scope)))
 
 
 if __name__ == "__main__":

@@ -1,90 +1,48 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { StartRefusal } from "./refusal";
-import { cardKey, readCard, readLinkedProjectManager, readWorkBoard, scriptCardSelectors } from "./work-board";
-import { readWorkBoardBuilderConfig } from "./work-board-owners";
-import type { BuilderOwnerNotices, UnavailableOwner } from "./work-board-owner-notices";
+import { cardKey, parentAttachments, projectManager, readCard, readLinkedTracker, readWorkBoard, scriptCardSelectors } from "./work-board";
 
 const scopeLine = /^Scope: plugins\/([a-z0-9][a-z0-9_-]*)\/?$/;
 const selectorRole = z.enum(["impl", "docs", "review", "check", "plan-review"]);
 
-function registeredOwner(projectId: string, plugin: string) {
-  const { owners } = readWorkBoardBuilderConfig(projectId);
-  return Object.hasOwn(owners, plugin) ? owners[plugin] : undefined;
-}
-
-function resolveScope(description: string, projectId: string, parentThreadId: string) {
-  const config = readWorkBoardBuilderConfig(projectId);
-  const lines = description.split("\n").filter(line => line.startsWith("Scope:"));
-  const registrations = Object.entries(config.owners).filter(([, owner]) => owner === parentThreadId);
-  const selected = lines.length === 0 && registrations.length === 1 ? `Scope: plugins/${registrations[0][0]}/` : lines[0]?.trimEnd();
-  const match = lines.length <= 1 && selected && scopeLine.exec(selected);
-  if (!match) throw new StartRefusal("builder:invalid_scope", "Add one card line such as Scope: plugins/example/.");
-  const plugin = match[1];
-  const ownerThreadId = Object.hasOwn(config.owners, plugin) ? config.owners[plugin] : undefined;
-  if (!ownerThreadId) throw new StartRefusal("builder:scope_not_allowed", `Register the owner for the ${plugin} plugin in the local builder configuration.`);
-  return { plugin, ownerThreadId };
-}
-
-async function ownerHealth(sdk: BbPluginApi["sdk"], projectId: string, ownerThreadId: string, signal: AbortSignal): Promise<"live" | UnavailableOwner | "unknown"> {
-  const deadline = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
-  try {
-    const owner = await sdk.threads.get({ threadId: ownerThreadId, signal: deadline });
-    if (owner.id !== ownerThreadId) return "unknown";
-    if (owner.deletedAt != null) return "deleted";
-    if (owner.archivedAt != null) return "archived";
-    return owner.projectId === projectId ? "live" : "in a different project";
-  } catch (error) {
-    return typeof error === "object" && error !== null && "code" in error &&
-      (error.code === "not_found" || error.code === "thread_not_found") ? "deleted" : "unknown";
-  }
-}
-
 export async function readBuilderAuthority(
-  bb: BbPluginApi,
-  projectId: string,
-  parentThreadId: string,
-  args: string[],
-  env: Parameters<typeof readWorkBoard>[0],
-  signal: AbortSignal,
-  notices?: BuilderOwnerNotices,
+  bb: BbPluginApi, projectId: string, parentThreadId: string, args: string[],
+  env: Parameters<typeof readWorkBoard>[0], signal: AbortSignal,
 ) {
   const selectors = scriptCardSelectors(args, true);
-  if (!selectors || !cardKey.safeParse(selectors.key).success) {
-    throw new StartRefusal("invalid_arguments", "Pass --card KEY and --role ROLE for the Work Board builder.");
-  }
-  if (!selectorRole.safeParse(selectors.role).success) {
-    throw new StartRefusal("builder:unknown_role", "Choose impl, docs, review, check or plan-review.");
-  }
-  const manager = await readLinkedProjectManager(bb.sdk, projectId, signal, "builder").catch(error => {
-    signal.throwIfAborted();
-    throw new StartRefusal("work_board_manager_unverified",
-      error instanceof Error ? error.message : "Cannot verify the current Work Board manager.");
-  });
-  const card = readCard(await readWorkBoard(env, ["show", selectors.key, "--with-plan", "--json"], signal), selectors.key, projectId);
-  if (!card.task.id || card.project.id !== manager.trackerId) {
-    throw new StartRefusal("work_board_manager_unverified", "The card does not match the verified Work Board tracker.");
-  }
-  const { plugin, ownerThreadId } = resolveScope(card.task.description ?? "", projectId, parentThreadId);
-  const health = await ownerHealth(bb.sdk, projectId, ownerThreadId, signal);
+  if (!selectors || !cardKey.safeParse(selectors.key).success) throw new StartRefusal("invalid_arguments", "Pass --card KEY and --role ROLE for the Work Board builder.");
+  if (!selectorRole.safeParse(selectors.role).success) throw new StartRefusal("builder:unknown_role", "Choose impl, docs, review, check or plan-review.");
+  const unverified = () => new StartRefusal("card_parent_role_unverified", `${selectors.key}: Cannot verify the card parent's authority. Retry when Work Board is available.`);
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
+  const trackerId = await readLinkedTracker(bb.sdk, projectId, deadline).catch(() => { signal.throwIfAborted(); throw unverified(); });
+  const card = await readWorkBoard(env, ["show", selectors.key, "--with-plan", "--json"], signal)
+    .then(output => readCard(output, selectors.key, projectId));
+  if (!card.task.id || card.project.id !== trackerId) throw unverified();
+  const lines = (card.task.description ?? "").split("\n").filter(line => line.startsWith("Scope:"));
+  const match = lines.length === 1 && scopeLine.exec(lines[0].trimEnd());
+  if (!match) throw new StartRefusal("builder:invalid_scope", "Add one card line such as Scope: plugins/example/.");
+  const plugin = match[1];
+  const parent = await bb.sdk.threads.get({ threadId: parentThreadId, signal: deadline }).catch(() => null);
   signal.throwIfAborted();
-  if (registeredOwner(projectId, plugin) !== ownerThreadId) {
-    throw new StartRefusal("builder_owner_unverified", `${plugin}: The registered plugin owner changed. Retry the launch.`);
+  if (!parent || parent.id !== parentThreadId || parent.projectId !== projectId || parent.archivedAt != null || parent.deletedAt != null) throw unverified();
+  const attachments = await bb.sdk.plugins.callRpc({ pluginId: "work-board", method: "listTaskThreads", input: { taskId: card.task.id, reconcile: false }, outputSchema: parentAttachments, signal: deadline })
+    .then(value => parentAttachments.parse(value)).catch(() => null);
+  signal.throwIfAborted();
+  const rows = attachments?.taskThreads.filter(row => row.threadId === parentThreadId);
+  const verified = !!attachments && !!rows && rows.length <= 1 && attachments.taskThreads.every(row => row.taskId === card.task.id);
+  let parentAuthority: "lead" | "manager";
+  if (verified && rows?.[0]?.role === "lead" && !rows[0].historicalLead) parentAuthority = "lead";
+  else {
+    const manager = await bb.sdk.plugins.callRpc({ pluginId: "work-board", method: "config.get", input: { projectId: trackerId, key: "manager" }, outputSchema: projectManager, signal: deadline })
+      .then(value => projectManager.parse(value)).catch(() => null);
+    signal.throwIfAborted();
+    if (!manager || manager.projectId !== trackerId) throw unverified();
+    if (manager.values.manager === parentThreadId) parentAuthority = "manager";
+    else if (!verified) throw unverified();
+    else throw new StartRefusal("card_parent_role_forbidden", `${card.task.key}: Only the current card Lead or project manager may launch a child.`);
   }
-  if (health === "unknown") throw new StartRefusal("builder_owner_unverified", `${plugin}: Cannot verify the registered plugin owner. Retry when the BB host is reachable.`);
-  if (health !== "live") {
-    try { notices?.note(projectId, plugin, ownerThreadId, health); }
-    catch { bb.log.warn("Could not record the Spawn Gate builder owner notice"); }
-    if (parentThreadId !== manager.target.id) {
-      throw new StartRefusal("builder_owner_unavailable", `${plugin}: The registered plugin owner is ${health}. Ask the current Work Board manager to launch or rotate the owner.`);
-    }
-  } else if (parentThreadId !== ownerThreadId && parentThreadId !== manager.target.id) {
-    throw new StartRefusal("builder:scope_not_allowed", `${plugin}: Have the live plugin owner or current Work Board manager launch this card.`);
-  }
-  const authority = {
-    version: 1, projectId, requestedCard: selectors.key, cardKey: card.task.key, taskId: card.task.id,
-    trackerId: manager.trackerId, role: selectors.role, parentThreadId, plugin, scope: `plugins/${plugin}/`,
-    managerThreadId: manager.target.id, ownerThreadId, ownerState: health,
-  };
+  const authority = { version: 1, projectId, requestedCard: selectors.key, cardKey: card.task.key, taskId: card.task.id,
+    trackerId, role: selectors.role, parentThreadId, plugin, scope: `plugins/${plugin}/`, parentAuthority };
   return { authority, card };
 }

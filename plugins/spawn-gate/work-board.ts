@@ -104,13 +104,13 @@ export function requireOpenCard(card: WorkBoardCard) {
 }
 
 const threadId = z.string().regex(/^thr_[A-Za-z0-9_-]+$/);
-const parentAttachments = z.object({
+export const parentAttachments = z.object({
   taskThreads: z.array(z.object({
     taskId: z.string().min(1), threadId, role: z.string().regex(/^[a-z][a-z0-9-]{0,31}$/).nullable(),
     historicalLead: z.boolean(),
   })),
 });
-const projectManager = z.object({ projectId: z.string(), values: z.object({ manager: threadId.nullable() }) });
+export const projectManager = z.object({ projectId: z.string(), values: z.object({ manager: threadId.nullable() }) });
 
 export async function requireCardParent(
   sdk: BbPluginApi["sdk"], card: WorkBoardCard, projectId: string, parentId: string, signal: AbortSignal,
@@ -152,40 +152,35 @@ const trackerLinks = z.object({
 });
 const catalogWorkBoardVersion = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 
-export async function readLinkedProjectManager(sdk: BbPluginApi["sdk"], projectId: string, signal: AbortSignal, purpose: "catalog" | "builder") {
-  const title = purpose === "catalog" ? "Catalog authority" : "Work Board builder authority";
+export async function readLinkedTracker(sdk: BbPluginApi["sdk"], projectId: string, signal: AbortSignal) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
-  const incompatible = () => new Error(`Cannot verify ${title.toLowerCase()}. Enable Work Board 0.169.0 or later with compatible project and manager reads, then retry.`);
+  const incompatible = () => new Error("Cannot verify catalog authority. Enable Work Board 0.169.0 or later with compatible project and manager reads, then retry.");
   const plugins = await sdk.plugins.list({ signal: deadline }).catch(() => { throw incompatible(); });
   const peer = plugins.plugins.find(plugin => plugin.id === "work-board");
   const version = peer?.enabled && catalogWorkBoardVersion.exec(peer.version);
-  if (!version || !(Number(version[1]) > 0 || Number(version[2]) > 169
-    || (Number(version[2]) === 169 && (Number(version[3]) > 0 || !version[4])))) throw incompatible();
+  if (!version || !(Number(version[1]) > 0 || Number(version[2]) > 169 ||
+    (Number(version[2]) === 169 && (Number(version[3]) > 0 || !version[4])))) throw incompatible();
+  const result = await sdk.plugins.callRpc({ pluginId: "work-board", method: "listProjects", input: {}, outputSchema: trackerLinks, signal: deadline })
+    .then(value => trackerLinks.parse(value)).catch(() => { throw incompatible(); });
+  const matches = result.projects.filter(tracker => tracker.linkedBbProjectId === projectId);
+  if (matches.length !== 1) throw new Error("Authority requires exactly one Work Board tracker linked to this BB project.");
+  return matches[0].id;
+}
 
-  async function linkedTracker() {
-    const result = await sdk.plugins.callRpc({
-      pluginId: "work-board", method: "listProjects", input: {}, outputSchema: trackerLinks, signal: deadline,
-    }).then(value => trackerLinks.parse(value)).catch(() => { throw incompatible(); });
-    const matches = result.projects.filter(tracker => tracker.linkedBbProjectId === projectId);
-    if (matches.length !== 1) throw new Error(`${title} requires exactly one Work Board tracker linked to this BB project.`);
-    return matches[0].id;
-  }
-
-  const trackerId = await linkedTracker();
-  const manager = await sdk.plugins.callRpc({
-    pluginId: "work-board", method: "config.get", input: { projectId: trackerId, key: "manager" }, outputSchema: projectManager, signal: deadline,
-  }).then(value => projectManager.parse(value)).catch(() => { throw incompatible(); });
-  if (manager.projectId !== trackerId) throw incompatible();
+export async function readLinkedProjectManager(sdk: BbPluginApi["sdk"], projectId: string, signal: AbortSignal) {
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
+  const trackerId = await readLinkedTracker(sdk, projectId, deadline);
+  const manager = await sdk.plugins.callRpc({ pluginId: "work-board", method: "config.get", input: { projectId: trackerId, key: "manager" }, outputSchema: projectManager, signal: deadline })
+    .then(value => projectManager.parse(value)).catch(() => { throw new Error("Cannot verify catalog authority. Enable Work Board 0.169.0 or later with compatible project and manager reads, then retry."); });
+  if (manager.projectId !== trackerId) throw new Error("Cannot verify catalog authority. Enable Work Board 0.169.0 or later with compatible project and manager reads, then retry.");
   if (!manager.values.manager) throw new Error("The linked Work Board tracker has no project manager.");
   const target = await sdk.threads.get({ threadId: manager.values.manager, signal: deadline }).catch(() => null);
-  if (!target || target.id !== manager.values.manager || target.projectId !== projectId || target.archivedAt != null || target.deletedAt != null) {
-    throw new Error("The Work Board manager must be a live thread in this BB project.");
-  }
-  if (await linkedTracker() !== trackerId) throw new Error("The Work Board tracker link changed. Retry with the current link.");
+  if (!target || target.id !== manager.values.manager || target.projectId !== projectId || target.archivedAt != null || target.deletedAt != null) throw new Error("The Work Board manager must be a live thread in this BB project.");
+  if (await readLinkedTracker(sdk, projectId, deadline) !== trackerId) throw new Error("The Work Board tracker link changed.");
   deadline.throwIfAborted();
   return { target, trackerId };
 }
 
 export async function readCatalogProjectManager(sdk: BbPluginApi["sdk"], projectId: string, signal: AbortSignal) {
-  return (await readLinkedProjectManager(sdk, projectId, signal, "catalog")).target;
+  return (await readLinkedProjectManager(sdk, projectId, signal)).target;
 }

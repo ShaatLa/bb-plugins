@@ -31,22 +31,18 @@ Builder execution:
 - For the refusal journal, the first stderr line may use the same bounded JSON format, even when the builder exits zero. The journal stores only that structured diagnostic. It saves a card reference only when builder arguments contain a valid task key in `--card EXA-1` or `--card=EXA-1`. It discards raw stderr, arguments, stdout and briefs.
 - No mint or bb thread spawn inside the builder.
 
-The [Work Board builder example](examples/work-board/README.md) documents the
-native `spawn_gate_owner` tool. The example's canonical script path is the only
-one that receives the optional `workBoard` stdin field. It contains the
-authoritative card snapshot and `authority` v1, bound to project, tracker,
-task, requested card key, canonical card key, role, parent, scope, plugin,
-current manager, registered owner and owner state. Spawn Gate builds and
-rechecks that context before admission. The tool changes owner registrations
-through the verified current Work Board manager. It does not use a copy of
-that assignment in the server-local owner file.
+The [Work Board builder example](examples/work-board/README.md) receives a
+verified `workBoard` card snapshot and authority v1 binding at the canonical
+script path. The binding contains `version`, `projectId`, `requestedCard`,
+`cardKey`, `taskId`, `trackerId`, `role`, `parentThreadId`, `plugin`, `scope`,
+and `parentAuthority` (lead or manager). Spawn Gate verifies the live parent,
+linked tracker, card identity, explicit scope and permission before building,
+and rechecks the binding before preview or admission.
 
-`work_board_manager_unverified` holds on an unavailable or unverified manager.
-`builder_owner_unverified` holds when the owner cannot be verified.
-`builder_owner_unavailable` identifies a confirmed archived, deleted or
-out-of-project owner. The current manager may start work while that owner is
-unavailable. The gate queues one notice per project, plugin and registered
-owner until the registration changes.
+`card_parent_role_unverified` is retryable when authority cannot be verified
+or changes during preparation. `card_parent_role_forbidden` means the verified
+parent is neither the current Lead nor the project manager. Missing or invalid
+scope produces `builder:invalid_scope`.
 
 Builder stdout (strict object; omit optional fields, do not emit null):
 {

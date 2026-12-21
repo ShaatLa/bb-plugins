@@ -2,7 +2,7 @@
 
 This Script-mode builder takes a task key and role. It assembles a brief from
 the Work Board task and plan supplied by Spawn Gate. The server verifies the
-manager and registered owner and passes the canonical scope and card snapshot
+current card Lead or project manager and passes the canonical scope and card snapshot
 with its authority context. A server without that context cannot run this
 version of the builder. The caller supplies no brief text.
 
@@ -16,7 +16,6 @@ builder tests, set `BB_SPAWN_GATE_WORK_BOARD_CONFIG` to a private fixture path.
 ```json
 {
   "environment": "managed-worktree",
-  "owners": { "example": "thr_owner" },
   "roles": {
     "impl": [
       { "providerId": "codex", "model": "codex-model" },
@@ -39,32 +38,17 @@ builder tests, set `BB_SPAWN_GATE_WORK_BOARD_CONFIG` to a private fixture path.
 }
 ```
 
-BB offers the native `spawn_gate_owner` tool in projects with the configured
-builder and a readable owner file. Only the current Work Board manager can
-execute it successfully. Work Board must be enabled, version 0.169.0 or later,
-with a unique linked tracker and a live manager session in the BB project.
-The current manager can set or replace an owner from its session with
-`{"operation":"set","plugin":"example","ownerThreadId":"thr_owner"}`.
-Remove the entry with `{"operation":"remove","plugin":"example"}`. The plugin
-name is the directory basename, and the target thread must be unarchived in
-the same project.
+Work Board must be enabled at version 0.169.0 or later and have exactly one
+tracker linked to the BB project. The live parent must be the current card Lead
+or the configured project manager. Spawn Gate verifies that authority before
+and after building the brief. Existing configuration files may contain legacy
+fields; the builder ignores them.
 
-Each change appends the UTC time, project, actor, plugin and old and new
-owners to `ownerAudit` in the config and appears in `bb plugin logs spawn-gate`.
-The command leaves saved legacy fields and roles intact. The audit grows
-with each change and has no retention limit. Finish any direct edits before
-calling the tool, since a concurrent edit can be overwritten.
-Authorization uses BB's native tool context from the trusted host daemon.
-Direct filesystem access remains subject to the server's permissions.
-
-Install the compatible Spawn Gate server before publishing a builder source
-that requires its verified context. During that interval the previous
-builder still checks its local `managerThreadId`, after the new server has
-checked current Work Board authority. Keep the legacy field during rollout
-and rollback. Hold launches that depend on a newly rotated manager until the
-new builder source is available. If rolling back, restore the previous
-builder source first and verify the legacy manager field is current before
-downgrading the server.
+The server supplies a `workBoard` card snapshot and authority v1 binding:
+`version`, `projectId`, `requestedCard`, `cardKey`, `taskId`, `trackerId`,
+`role`, `parentThreadId`, `plugin`, `scope`, and `parentAuthority`. The builder
+also accepts v1 bindings from older servers with additional fields. Publish the
+new server and builder source together.
 
 Set `method` to `script` and `script` to
 `plugins/spawn-gate/examples/work-board/build.py`. Leave `branch` blank when
@@ -91,9 +75,7 @@ It appears in the admitted brief and, for real starts, in `report --events`.
 The task must be open and its Work Board project must be linked to the
 launch project. The `impl`, `docs`, `check`, and `review` roles require all
 predecessors to be Done. A `plan-review` brief lists any open predecessors. Add one line to the description such as
-`Scope: plugins/example/`. Trailing whitespace on that line is allowed. For
-a plugin owner mapped to exactly one directory, an omitted scope uses that
-directory. Only the mapped owner or manager can launch for that scope. An open
+`Scope: plugins/example/`. Trailing whitespace on that line is allowed. The scope is required. Only the current card Lead or project manager can launch. An open
 epic returns `unsupported_card_type`; use a task key from the epic.
 
 An active Work Board plan exemption stands in for an approved plan for
@@ -124,7 +106,7 @@ the Git checkout for BB to provision it.
 
 Set `"environment": "reuse-parent"` to run every role in the calling thread's
 existing BB environment. Dry-run looks up that environment without creating one.
-An `impl` child shares the owner's checkout, including its uncommitted changes.
+An `impl` child shares the parent session's checkout, including its uncommitted changes.
 Wait for the child to finish before editing that checkout.
 
 Spawn Gate counts successful starts, dry-runs and builder refusals with

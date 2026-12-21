@@ -1,4 +1,4 @@
-import { cardAdmissionRequired, isCardAdmissionRefusal, isCardParentRefusal, isWorkBoardBuilderRefusal, StartRefusal } from "./refusal";
+import { cardAdmissionRequired, isCardAdmissionRefusal, isCardParentRefusal, StartRefusal } from "./refusal";
 import { createCardEnrollment, createCardProofs } from "./card-admission";
 import { reconcileInput, reconcileOutput } from "./active-cards";
 import { createActiveCardRecovery } from "./active-card-recovery";
@@ -18,9 +18,7 @@ import { createProcessSourceResolver, isProcessPath, type ProcessSource } from "
 import { invalidRemote, isBuilderRemote } from "./remote";
 import { briefInput, createStart, machineSetting, readProcessInstructions, startInput, startOutput, startV2, startV2Input, startV2Output } from "./start";
 import { modelRefusal, modelTiers, splitTarget, tierTarget, type ModelTiers } from "./tiers";
-import { readWorkBoardBuilderConfig, registerWorkBoardOwnerTool } from "./work-board-owners";
-import { createBuilderOwnerNotices } from "./work-board-owner-notices";
-import { readCatalogProjectManager, workBoardBuilderPath } from "./work-board";
+import { readCatalogProjectManager } from "./work-board";
 import { createProfiles, profileListInput, profileListOutput, profileSettingsOutput, profileWriteInput, profileWriteOutput } from "./profiles";
 import { attemptInput, createStaffing, staffingOutcomeOutput, staffingStartOutput, StaffingRefusal } from "./staffing";
 import { staffingSelection, staffingTier } from "./staffed-launch";
@@ -309,18 +307,9 @@ Use the configured workflow. Changing gate settings to get a child started chang
     const values = await writeProject(projectId, { [key]: value });
     return { [key]: values[key] };
   };
-  const usesWorkBoardBuilder = (projectId: string) => {
-    const rules = policy(projectId);
-    return rules.method === "script" && rules.script === workBoardBuilderPath;
-  };
-  const notices = createBuilderOwnerNotices(bb, db, (projectId, plugin) => {
-    const { owners } = readWorkBoardBuilderConfig(projectId);
-    return Object.hasOwn(owners, plugin) ? owners[plugin] : undefined;
-  });
-  notices.start();
-  const start = createStart(bb, mint, policy, revoke, metrics, enrollment.resolve, async () => (await settings.get()).paceThreshold, ledger, notices);
-  registerWorkBoardOwnerTool(bb, (project, actor) => [...profiles.managerTools(project, actor),
-    ...(/^proj_[a-z0-9]+$/.test(project) ? ["spawn_gate_strength_write"] : [])], usesWorkBoardBuilder, notices);
+  const start = createStart(bb, mint, policy, revoke, metrics, enrollment.resolve, async () => (await settings.get()).paceThreshold, ledger);
+  bb.agents.configure(({ project, thread }) => ({ skills: ["spawn-gate"], tools: [...profiles.managerTools(project.id, thread.id),
+    ...(/^proj_[a-z0-9]+$/.test(project.id) ? ["spawn_gate_strength_write"] : [])] }));
   // A prior activation can have persisted admission without claiming dispatch.
   // This compare-and-set fences that attempt even if another process is still preparing it.
   for (const row of ledger.preDispatch()) ledger.transition(row.localId, row.phase, "no_start");
@@ -584,7 +573,7 @@ Use the configured workflow. Changing gate settings to get a child started chang
       throw error;
     }),
     start: (input, context) => start(input, context.experimental_signal).catch(error => {
-      if (error instanceof StartRefusal && (error.reasonCode === "quota_unavailable" || isCardParentRefusal(error) || isCardAdmissionRefusal(error) || isWorkBoardBuilderRefusal(error))) {
+      if (error instanceof StartRefusal && (error.reasonCode === "quota_unavailable" || isCardParentRefusal(error) || isCardAdmissionRefusal(error))) {
         // The uncapped Work Board scheduler recognizes the legacy Builder envelope as a definite refusal.
         throw new Error(`Builder refused: ${error.message} ${JSON.stringify({ reasonCode: error.reasonCode })}`);
       }

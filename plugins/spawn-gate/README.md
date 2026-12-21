@@ -273,9 +273,8 @@ RPC `start` input: `{projectId,parentThreadId,args:string[],dryRun?,machine?,req
 The CLI and RPC return the same JSON. Dry-run runs the builder without minting
 or spawning. See [START-CONTRACT.md](START-CONTRACT.md) for builder stdin/stdout,
 allowed spawn fields and result shapes. The [Work Board builder example](examples/work-board/README.md)
-uses the current Work Board manager and verifies the registered plugin owner
-before launch. The `spawn_gate_owner` tool checks the same manager assignment
-before an audited update.
+requires an explicit plugin scope and authorizes the current card Lead or
+project manager. Spawn Gate rechecks authority before preview or admission.
 Builders run on the bb server machine;
 absolute path arguments must be accessible there. The plugin puts the server's
 bb CLI on builder PATH and sets its absolute BB_CLI. Python builders use the
