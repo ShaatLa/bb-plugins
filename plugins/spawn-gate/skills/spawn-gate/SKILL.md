@@ -32,12 +32,11 @@ the provider must be ready on that machine. The builder and its inputs stay
 on the bb server. Pass `--requires-heavy-lease` for a child that will need a
 heavy Slots lease.
 
-When the builder supplies its role's eligible providers, the admission and
-dry-run show their weekly pace and usage sources. For Work Board roles with
-multiple eligible providers, Spawn Gate switches an over-pace choice to the
-first eligible alternative with confirmed room. See `providerPace.fallback`
-for the decision. If start refuses, use the diagnostic to check quota or give an
-explicit reason through the builder's request interface when supported.
+When a builder supplies eligible providers, automatic selection follows the
+host-scoped Tokenomos provider order, with a verified free local Slots device
+first where review policy permits. Missing or expired advice falls back to the
+eligible order. The brief records the decision. Model quota windows are not
+checked. Every explicit provider pin requires a nonblank reason.
 
 For RPC callers, `start.v2` returns a success or a confirmed pre-mint
 refusal with `reasonCode`, `retryable`, and `message`. Bound retries, and

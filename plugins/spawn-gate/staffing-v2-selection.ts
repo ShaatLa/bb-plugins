@@ -2,7 +2,6 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { z } from "zod";
 import type { parseTemplate } from "./card";
 import { cloudFamily, compareModelVersion, effortFor, localModelIdentity, localProvider, newestCloudModel } from "./model-families";
-import { quotaRouting } from "./pace";
 import { selectCandidate } from "./selection";
 import type { pair } from "./staffing-v2-wire";
 import { localFamilies, type StrengthCell } from "./strength-catalog";
@@ -86,17 +85,19 @@ export async function discoverPair(sdk: Sdk, cells: StrengthCell[], tiers: Model
 export async function choosePair(bb: BbPluginApi, route: Route,
   candidates: Awaited<ReturnType<typeof discoverPair>>["candidates"], signal: AbortSignal) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(8_000)]);
-  const [routing, primaryHost, states] = await Promise.all([
-    quotaRouting(bb, route.hostId, deadline),
+  const [primaryHost, states] = await Promise.all([
     Promise.resolve().then(() => bb.sdk.system.config()).then(config => config.primaryHostId).catch(() => undefined),
     bb.sdk.system.providerStates({ hostId: route.hostId, signal: deadline }).catch(() => null),
   ]);
   return selectCandidate(bb, candidates.map(candidate => {
-    const quotaRoute = routing(candidate);
     return { ...candidate, hostId: route.hostId,
-      route: candidate.providerId !== localProvider && quotaRoute !== "unknown" ? quotaRoute : undefined,
       available: states?.providers.filter(row => row.providerId === candidate.providerId && row.status === "ready").length === 1,
-      local: candidate.device && primaryHost ? { hostId: primaryHost, device: candidate.device } : undefined,
+      local: candidate.device && primaryHost === route.hostId ? { hostId: route.hostId, device: candidate.device } : undefined,
     };
   }), signal);
+}
+
+/** Recheck only the chosen local device immediately before reservation. */
+export async function recheckLocal(bb: BbPluginApi, candidate: Parameters<typeof selectCandidate>[1][number], signal: AbortSignal) {
+  return selectCandidate(bb, [candidate], signal);
 }

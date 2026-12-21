@@ -1,6 +1,5 @@
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { expect, it, vi } from "vitest";
-import { createQuotaHoldNotices } from "./quota-hold-notices";
 import { selectCandidate } from "./selection";
 import { createStaffingV2, StaffingV2Hold } from "./staffing-v2";
 import { bindingV2, staffingDigestV2 } from "./staffing-v2-wire";
@@ -36,7 +35,6 @@ function fixture() {
   });
   const launched = vi.fn(), db = bb.storage.database();
   const open = (responseLost = false) => {
-    const queue = createQuotaHoldNotices(bb, db, () => time);
     const service = createStaffingV2(bb, db, async (_binding, hooks, signal) => {
       const decision = await selectCandidate(bb, [{ providerId: "codex", modelId: "gpt-6.1-sol",
         hostId: "host_example", route: "direct" }], signal, () => time);
@@ -49,45 +47,12 @@ function fixture() {
       if (responseLost) throw new Error("Response lost");
       hooks.child({ threadId: "thr_child", hostId: "host_example", environmentId: null });
       hooks.attached("confirmed");
-    }, queue, () => true, () => false);
-    return { service, queue };
+    }, () => true, () => false);
+    return { service };
   };
   return { harness, notice, launched, open, useQuota: () => { quotaReady = true; },
     setTime: (value: number) => { time = value; }, reads: () => profileReads, setClaim: (response: unknown) => { claimResponse = response; }, failClaim: (unavailable: boolean) => { claimUnavailable = unavailable; } };
 }
-
-it("holds while quota is down, notifies the parent once across restart, then starts the same claim", async () => {
-  const f = fixture();
-  try {
-    let { queue, service } = f.open();
-    const held = await service.start("automatic", input, context);
-    expect(held).toMatchObject({ status: "held", reasonCode: "quota_unavailable", claimDigest: staffingDigestV2(binding) });
-    expect(f.launched).not.toHaveBeenCalled();
-    f.setTime(60_000);
-    ({ queue, service } = f.open());
-    expect(await service.start("automatic", input, context)).toEqual(held);
-    f.setTime(179_999);
-    await queue.drain();
-    expect(f.notice).not.toHaveBeenCalled();
-    f.setTime(180_000);
-    await queue.drain();
-    expect(f.notice).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ threadId: "thr_parent" }));
-    expect(await service.start("automatic", input, context)).toEqual(held);
-    f.setTime(240_000);
-    await queue.drain();
-    expect(f.notice).toHaveBeenCalledOnce();
-    f.useQuota();
-    const started = await service.start("automatic", input, context);
-    expect(started).toMatchObject({ status: "started", threadId: "thr_child", attachment: "confirmed",
-      actual: { modelId: "gpt-6.1-sol", hostId: "host_example", environmentId: null } });
-    expect(await service.start("automatic", input, context)).toEqual(started);
-    expect(await service.start("emergency", input, context)).toMatchObject({
-      status: "refused", claimDigest: null, reasonCode: "stale_claim",
-    });
-    expect(f.launched).toHaveBeenCalledOnce();
-    expect(f.reads()).toBe(5);
-  } finally { await f.harness.lifecycle.dispose(); }
-});
 
 it("reconciles an ambiguous launch without dispatching another child", async () => {
   const f = fixture();

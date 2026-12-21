@@ -186,7 +186,7 @@ launch from a Work Board card, the project's model tiers and one Markdown
 template in the Project Instructions clone. The template's JSON front matter
 holds the project's rules (title, role file, worktree roles, allowed tiers,
 above-default tiers, provider limits, task patterns, required card sections
-and quota limits), and its body is the brief with fixed placeholders.
+), and its body is the brief with fixed placeholders.
 
 ```sh
 bb agent-spawn-gate config set templateFile .bb/brief.md --project proj_example
@@ -314,55 +314,21 @@ refusal with `reasonCode`, `retryable`, and `message`. Bound retries, and
 reconcile ambiguous RPC errors before trying again. Fall back to legacy
 `start` only on `unknown_method`. See the code list in START-CONTRACT.md.
 
-## Weekly provider pace
+## Provider selection
 
-When Tokenomos can supply a fresh, matching reading, Spawn Gate uses its
-weekly pace, forecast and room. A fresh reading with unknown pace or room
-keeps those values unknown. Unavailable readings use the Account Pooler
-or provider usage calculation below. Spawn Gate still checks the launch
-host, model and Pooler account eligibility before using a reading.
+For automatic choices, Spawn Gate requests `limits.preferred.v1` from Tokenomos
+for the verified launch host. It follows the returned provider order among
+eligible models, appending unlisted providers in their original order. A free
+verified local Slots device takes priority where review policy permits. If the
+advice is unavailable, invalid, timed out or expired, Spawn Gate uses the
+original eligible order. The decision and host appear in the launch brief and
+dry-run output. Tokenomos advice reserves nothing; Account Pooler chooses the
+account. Model and family quota windows are not checked by Spawn Gate.
 
-`report --events` includes `paceReadings` for successful starts with readings.
-Each entry identifies the provider and whether its reading came from
-`tokenomos`, `account-pool` or `provider`.
-
-A role-aware Script builder supplies `providerPolicy` in its v1 output. The
-policy lists the providers eligible for the requested role and, optionally, an
-explicit reason supplied by the caller. Spawn Gate enforces the list, reads the
-weekly windows from the providers' usage RPCs on the target host, and records
-each provider's pace and source in the admitted brief and `start` result.
-Antigravity uses the weekly pool for the candidate's model.
-
-Pace is the share used divided by the share of the window elapsed at the
-measurement. Before 4% of a weekly window has elapsed, usage is too coarse to
-report or enforce a numeric pace. During that period, a fresh reading establishes
-room only when more than 96% of quota remains. When a Work Board role has multiple
-eligible providers and the
-preferred provider reaches the threshold, Spawn Gate selects the first alternative
-in role order with confirmed room (pace below 1.0 and quota remaining). If no
-alternative qualifies, start refuses before minting. Other Script builders can
-opt into this behavior. Without the opt-in, start refuses when an eligible
-alternative has room and suggests that provider. A caller-supplied reason can
-override a pace refusal. Unknown, stale, expired or exhausted readings cannot
-establish room. The same check runs during dry-run.
-
-When Account Pooler routes Codex or Claude Code, Spawn Gate uses the lowest
-measured weekly pace among available accounts with room, or the lowest known
-pace among the remaining available accounts. It excludes unavailable accounts
-and accounts whose quota for the requested model is exhausted. This describes
-available pool capacity. Account Pooler chooses the session's actual account.
-
-The default threshold is 1.25. Read or change the native setting:
-
-```sh
-bb plugin config spawn-gate
-bb plugin config spawn-gate set paceThreshold 1.4
-bb plugin config spawn-gate unset paceThreshold
-```
-
-See [START-CONTRACT.md](START-CONTRACT.md) for an example builder payload.
-Builders without `providerPolicy` and the legacy `mint` RPC lack role
-eligibility data and keep their existing behavior.
+Explicit pins require a nonblank reason. `orderedFallback` and legacy Card
+`quotaLimits` are accepted as ignored compatibility inputs. Previously stored
+`paceThreshold` values have no effect. Historical pace reports remain readable.
+See [START-CONTRACT.md](START-CONTRACT.md) for the builder contract.
 
 ## Activity report
 
@@ -390,9 +356,9 @@ appear as `builder:<reasonCode>`. See [START-CONTRACT.md](START-CONTRACT.md).
 Pass `--events` or RPC `events: true` to also list individual refusals in the
 same window, newest first. Events include timestamp, project, operation,
 reason, parent thread, card, builder source commit and a structured stderr
-diagnostic when available. The optional `fallbacks` list records successful
+diagnostic when available. The historical `fallbacks` list records past
 pace fallback starts with the originally selected and realized provider,
-measured pace and threshold. The optional `overrides` list records successful
+measured pace and threshold. The historical `overrides` list records past
 over-pace pinned launches and their caller-supplied reasons. Events and totals
 have no automatic expiry.
 Earlier counts are preserved without reconstructing missing events.
@@ -521,5 +487,5 @@ last successful pass. SQLite can reuse freed pages within the existing file.
 
 For Script review builders that opt into author fallback, the author's provider
 is considered only after other providers lack confirmed readiness. Unknown
-quota is not confirmation. A pin to the author requires a reason; the selection
+quota is not confirmation. Every provider pin requires a reason; the selection
 log and brief record the choice. Card mode retains its own routing rules.

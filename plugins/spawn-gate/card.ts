@@ -29,7 +29,7 @@ const frontMatter = z.object({
   roles: z.record(z.union([z.literal("*"), roleName]), role).optional(),
   providers: z.record(providerId, z.object({ roles: z.array(roleName).max(64).optional(), permissionMode: permissionMode.optional() }).strict()).optional(),
   taskRoles: z.array(z.object({ pattern, role: roleName }).strict()).max(16).optional(),
-  quotaLimits: z.record(providerId, z.number().min(1).max(100)).optional(),
+  quotaLimits: z.unknown().optional(),
 }).strict();
 // Own keys only: a role or provider may be named like an Object.prototype member.
 const own = <T>(record: Record<string, T> | undefined, key: string) => record && Object.hasOwn(record, key) ? record[key] : undefined;
@@ -297,7 +297,6 @@ export async function buildFromCard(context: CardContext) {
   return {
     aboveDefault: above,
     tierExplicitlyAllowed: !!roleRules.tiers,
-    quotaLimit: own(rules.quotaLimits, providerId),
     missingRoleGrants,
     build: {
       version: 1 as const,

@@ -25,7 +25,7 @@ Builder execution:
 - The configured script is repository-relative, must stay within that checkout, and runs with cwd at the checkout root. .py scripts use python3; other scripts must be executable with an appropriate shebang.
 - stdin: one JSON object {version:1,projectId,parentThreadId}. The plugin resolves the server-installed bb CLI, adds its directory to builder PATH, sets BB_CLI to its absolute path, and resolves/logs the actual python3 executable for .py builders. It also sets BB_PROJECT_ID and BB_THREAD_ID to these resolved IDs for builder bb read commands. No caller cwd is required.
 - Servers supporting review author fallback set `BB_SPAWN_GATE_REVIEW_AUTHOR_FALLBACK=1`. Only then may a Script builder emit `reviewAuthorFallback` in `providerPolicy`, naming the last eligible provider. Other confirmed-ready providers take priority; an author with unknown readiness is not selected. A pin to the author requires a nonempty reason and retains normal pin quota semantics. Selection events and briefs record the choice and reason. Without the capability, builders must retain the previous policy format.
-- Servers supporting ordered provider fallback set `BB_SPAWN_GATE_ORDERED_FALLBACK=1`. Builders intended to run against older servers should emit the new policy fields only when this variable is set.
+- Servers set `BB_SPAWN_GATE_ORDERED_FALLBACK=1` as a legacy pin-capability signal for external builders. It does not configure automatic selection; `orderedFallback` is accepted but ignored.
 - stdout: exactly one JSON object, UTF-8. The combined stdout/stderr limit is 1 MiB. All logs go to stderr. Exit nonzero, invalid JSON, unsupported version, unknown fields or invalid spawn values abort before mint/spawn.
 - On nonzero exit, write a JSON object with `reasonCode` and optional `retryable` on the first stderr line, e.g. `{"reasonCode":"missing_required_sections"}`. Codes match `^[a-z][a-z0-9_]{0,39}$`. Use a fixed code per refusal reason and write human-readable details on following lines. For report compatibility, Spawn Gate checks the last nonempty line if the first has no valid code. The report counts valid codes as `builder:<reasonCode>` and uncoded failures as `builder_error`. The caller still receives the failure diagnostic.
 - For the refusal journal, the first stderr line may use the same bounded JSON format, even when the builder exits zero. The journal stores only that structured diagnostic. It saves a card reference only when builder arguments contain a valid task key in `--card EXA-1` or `--card=EXA-1`. It discards raw stderr, arguments, stdout and briefs.
@@ -79,66 +79,18 @@ Optional builder output field for role-aware provider admission:
 - Include each provider eligible for this role and tier once, up to 16 entries.
   Use the repository's role policy to build this list. Never derive it from a
   caller-supplied allowlist. Set `spawn.providerId` to one of the entries.
-- Use the optional candidate `model` for alternatives with model-specific
-  windows. The selected provider is measured using `spawn.model`. For
-  Antigravity the default is the shared Gemini pool, and an Argon model uses
-  the separate Argon pool.
-- Set `reason` only when the caller gave an explicit reason. Omit it otherwise.
-  An empty or whitespace-only reason does not waive a refusal. Neither a
-  reason nor any pace result can open a provider excluded by the role.
-- When installed, Tokenomos `limits.get` v1 supplies fresh applicable pace,
-  forecast and room for the launch host. Unknown pace cannot trigger a
-  refusal, and unknown room cannot establish an alternate. Missing or stale
-  observations use the checks below. Provider rows retain the concrete
-  `source`, name its category in `sourceKind`, and may include
-  `forecastPercent` and `forecast`.
-- Spawn Gate reads `provider-usage.v1.listResources` and `getResource` from
-  each eligible provider's usage plugin for the target host. It compares the
-  highest pace among applicable weekly windows, observed within the last hour
-  with a current reset. Before 4% of a weekly window has elapsed at the
-  observation time, the reported pace is null and a fresh reading has room
-  only when more than 96% of the quota remains. After that point, room means
-  pace below 1.0 with quota remaining. All applicable windows must have room.
-- For Codex and Claude Code routed through Account Pooler, account selection,
-  quota and exhaustion belong to Pooler. Spawn Gate reports quota and pace as
-  unknown and admits an otherwise valid start; the first request can still be
-  rejected by Pooler. Project `quotaLimits` applies only to confirmed direct
-  provider readings. Unknown routing or placement provides no quota or fallback
-  evidence. The server-local routing snapshot cannot classify a different host.
-- For unpinned starts with multiple providers, give each candidate an exact
-  model or policy tier so discovery can verify it on the launch host. Eligible
-  lists are sets. A verified free Slots device wins first. Otherwise the highest
-  fresh, positive Tokenomos room score wins. Equal scores use uniform sampling.
-  Unknown or zero room cannot win. Account Pooler still chooses the account.
-  With no verified candidate, the start holds before minting with
-  `quota_unavailable` and is retryable.
-- `orderedFallback` remains readable for old builders and controls the
-  legacy staffing v1 fallback only. An explicit Card tier and an explicit
-  emergency tuple remain single candidates. The `paceThreshold` setting
-  defaults to 1.25 and still applies to explicit provider pins and legacy pace
-  reporting.
-- Set `pinned: true` for an explicit provider pin. The spawn must match the
-  eligible entry's provider and model. The gate keeps that provider and
-  requires a nonblank `reason` when its known pace reaches the threshold,
-  including for single-provider lists. Successful pinned overrides expose
-  `providerPace.override` and include the reason in the admission brief and
-  `report --events` under `overrides`.
-- A successful result includes `providerPace: {threshold,overridden,providers}`
-  when the builder supplied the policy. Provider rows identify the source,
-  window, percentage used, elapsed share and pace. Missing values are null.
-  The admitted brief and the dry-run's brief include a Provider pace section.
-  On a switch, that section names both providers and the pace threshold.
-  `providerPace.fallback` carries the same decision as structured data.
-  `report --events` exposes successful switches in the `fallbacks` list.
-- An ordinary unpinned start that proceeds at or above the measured pace
-  threshold without an alternative exposes
-  `providerPace.notice: {providerId,pace,threshold,reasonCode}` in its result
-  and in dry runs. The reason is `no_eligible_alternative` when the selected
-  provider is alone, or `no_alternative_with_room` when alternatives exist
-  but the policy permits proceeding without one. The CLI prints the notice
-  to stderr by default and includes it in JSON output, including with
-  `--json`. A project's `report --project <id> --events` includes actual
-  starts with these notices under `paceNotices`, with the child thread ID.
+- Specify each candidate's model or tier and effort so the gate can verify it.
+- Automatic selection uses `limits.preferred.v1` for the verified host, with a
+  three-second deadline. It follows the returned order, appends unlisted
+  eligible providers, and falls back to the original order when advice is
+  unavailable, invalid, timed out or expired. Advice is not a reservation.
+- A verified free local Slots device has priority when review policy allows.
+  Review authors are considered only after other confirmed-ready providers.
+- Set `pinned: true` and a nonblank `reason` for an explicit provider pin.
+  The tuple must remain eligible. The old `orderedFallback` field is ignored.
+- Provider-wide quota advice does not check the chosen model or family window.
+  Account Pooler chooses the account. The brief records the selection decision.
+
 - Builders omitting `providerPolicy` retain v1 behavior. The legacy mint
   payload has no provider choice or eligible set.
 
@@ -268,7 +220,7 @@ runs. Set `method` to `card`, `templateFile` to a path in the Project
 Instructions clone (read at the verified commit, at most 20,000 characters) and
 at least one `modelTiers` entry. The result is the same v1 build a Script
 builder prints, and the rest of `start` is unchanged: tier resolution,
-placement, pace, mint and spawn. `sourceBranch` and `sourceCommit` name the
+placement, selection, mint and spawn. `sourceBranch` and `sourceCommit` name the
 Project Instructions branch and commit.
 
 Arguments after `--`, each at most once:
@@ -297,7 +249,7 @@ line; the brief template follows. See [examples/card/brief.md](examples/card/bri
 | `roles.<role>` | `worktree` (always a new managed worktree), `tiers` (only these `tier` or `tier:effort` values), `aboveTiers` (need `--reason`), `requiredSections` (headings the card must have). `roles["*"]` gives defaults; a role's own entry replaces them field by field. See also the exact-role `grants` field below. |
 | `providers.<providerId>` | `roles` that may start it and a forced `permissionMode`. |
 | `taskRoles` | Up to 16 `{pattern, role}`: a case-insensitive JavaScript regular expression on `--task` and the brief file that requires the role. |
-| `quotaLimits.<providerId>` | Percent 1–100. A confirmed weekly reading at or above it refuses the start; unknown readings proceed. |
+| `quotaLimits` | Ignored legacy compatibility input. |
 
 A `requiredSections` entry that starts with `#` must equal a whole card
 description line. Any other entry is a label: it must equal the line or start
@@ -369,8 +321,7 @@ The build sets `spawn.tier`, `reasoningLevel`, `title`, `parentNotifications`,
 environment: `--environment` reuses one; `--new-environment worktree` or a
 `worktree` role gives a managed worktree on `--base-branch` or the default
 branch; otherwise the project default. It also sets
-`providerPolicy: {eligible:[{providerId, tier}]}`, so the brief gets the
-Provider pace section.
+`providerPolicy: {eligible:[{providerId, tier}]}`.
 
 ### Approved plan parts
 
@@ -476,7 +427,7 @@ shared daily total of every launch.
 | `invalid_brief_path` / `unreadable_brief` | false | Relative path / unreadable, not UTF-8 or larger than 100 KB |
 | `role_required` | false | A `taskRoles` pattern matched |
 | `missing_sections` | false | A required section is absent or empty |
-| `quota_exhausted` | true | A confirmed weekly window of the measured reading at or above `quotaLimits` (the fullest window, not the highest-pace one) |
+| `capacity_unavailable` | true | No verified free local-model device is available. |
 
 ## Card lifecycle before admission
 
@@ -558,7 +509,8 @@ regardless of the hint value.
 | Known enrolled machine disconnected or inactive | machine_unavailable | true |
 | No project source on host; wrong reuse project/host, reuse not ready or path missing; different explicit host; workspace inaccessible; no Git commit; missing providerId for explicit host; unresolved hostId with no default source | invalid_placement | false |
 | Active parent waiting for its environment assignment in the implicit-host path | parent_not_ready | true |
-| Pace policy or pinned pace rejects | over_pace | true |
+| No eligible cloud tuple is ready | provider_not_ready | true |
+| No verified free local-model device | capacity_unavailable | true |
 | Tier missing from the map; pair not a current tier model; no tier and no model (see Model tiers) | unknown_tier / model_not_current / tier_required | false |
 | The launch role is absent from the active Work Board sessionRoles catalog | `session_role_not_in_catalog` | false |
 | Spawn Gate could not verify the Work Board sessionRoles catalog | `session_roles_unavailable` | true |
@@ -566,7 +518,7 @@ regardless of the hint value.
 | Spawn Gate could not verify the Recap gate or establish that it is off | `recap_gate_unavailable` | true |
 | Script-mode Work Board selectors are ambiguous, the card is missing or it belongs to another tracker | `invalid_arguments`, `card_not_found`, `wrong_project` | false |
 | Script-mode Work Board card lookup is unavailable | `board_unavailable` | true |
-| Card-mode argument, template, card, role, environment, brief file or quota refusal (see Card mode) | listed in Card mode | `board_unavailable`, `plan_unavailable` and `quota_exhausted` true, others false |
+| Card-mode argument, template, card, role, environment, brief file or quota refusal (see Card mode) | listed in Card mode | `board_unavailable` and `plan_unavailable` true, others false |
 | Explicit machine provider state is not ready, including an unavailable providerStates RPC fallback | provider_not_ready | true |
 | Heavy Slots RPC fails, fails schema validation or returns legacy localHostId only for a different host | slots_status_unavailable | true |
 | Valid leaseHosts map has no heavy pool for selected host | heavy_slots_unsupported | false |
@@ -632,8 +584,8 @@ bound inputs as their matching arguments and must support those options. A
 supplied brief is materialized in a private temporary file during the Script
 builder invocation. Direct paths from the claim are never opened as brief files.
 
-Spawn Gate validates tuples on the resolved execution machine. The ordinary
-pace selector may choose an explicitly equivalent Card-mode candidate when the
+Spawn Gate validates tuples on the resolved execution machine. The provider
+selector may choose an explicitly equivalent Card-mode candidate when the
 role policy establishes equal tier ceiling and effort. A Script builder must
 authorize the exact primary tuple and cannot substitute another tier without
 such a policy. `held` with `above_default_reason_required` means no admission
@@ -844,9 +796,6 @@ after installing both peers, checking the archive reader, reconciling all
 v1 work, and clearing or migrating any legacy catalog under an approved
 transition. V1 outcome lookup remains available.
 
-`report --events` includes `selectionEvents` with the candidate score states,
-selected route or hold reason, and evidence time. A continuing staffing v2
-`quota_unavailable` hold queues one report to the requesting parent after
-180 seconds (three 60-second Tokenomos refresh intervals), keyed to the
-attempt across rechecks and restarts. A lost send response retains its
-durable claim to avoid a second report. A held start spends no token.
+`report --events` includes selection decisions and evidence times. Historical
+quota holds remain readable; pending legacy quota notices are no longer sent.
+A held start spends no token.

@@ -1,5 +1,6 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { localProvider } from "./model-families";
 
 export interface SelectionCandidate {
   providerId: string;
@@ -11,133 +12,96 @@ export interface SelectionCandidate {
   available?: boolean;
 }
 
-const readiness = z.object({
-  ok: z.literal(true),
-  data: z.object({ state: z.literal("ready"), reasonCode: z.null() }).strict(),
-});
-const identity = z.object({
-  hostId: z.string(),
-  providerId: z.string(),
-  modelId: z.string(),
-  familyKey: z.string().optional(),
-  route: z.enum(["direct", "pooled"]),
-});
-const knownRoom = identity.extend({
-  state: z.literal("known"),
-  score: z.number().nonnegative(),
-  reasonCode: z.null(),
-  observedAt: z.number().nonnegative(),
-  validUntil: z.number().nonnegative(),
-  coverage: z.object({ usable: z.number().int().positive(), measured: z.number().int().positive(),
-    paidKeys: z.number().int().nonnegative().nullable() }).refine(row => row.measured <= row.usable),
-  windows: z.array(z.object({ key: z.string().min(1), accountId: z.string().min(1),
-    usedPercent: z.number().nonnegative(), observedAt: z.number().nonnegative(),
-    resetsAt: z.number().nonnegative(), lengthMs: z.number().positive() })).min(1),
-});
-const roomResult = z.object({
-  version: z.literal(1),
-  roomScores: z.array(z.unknown()).max(32),
-});
-
-type RoomIdentity = z.infer<typeof identity>;
-const scoreKey = (row: RoomIdentity) =>
-  JSON.stringify([row.hostId, row.providerId, row.modelId, row.familyKey ?? null, row.route]);
-
-function roomIdentity(candidate: SelectionCandidate): RoomIdentity | null {
-  const { hostId, route, providerId, modelId, familyKey } = candidate;
-  if (!hostId || !route || candidate.local || candidate.available === false) return null;
-  return { hostId, route, providerId, modelId, ...(familyKey === undefined ? {} : { familyKey }) };
-}
-
-async function rooms(bb: BbPluginApi, candidates: SelectionCandidate[], signal: AbortSignal) {
-  const byHost = new Map<string, Map<string, RoomIdentity>>();
-  for (const candidate of candidates) {
-    const row = roomIdentity(candidate);
-    if (!row) continue;
-    const queries = byHost.get(row.hostId) ?? new Map<string, RoomIdentity>();
-    queries.set(scoreKey(row), row);
-    byHost.set(row.hostId, queries);
-  }
-  const scores = new Map<string, z.infer<typeof knownRoom>>();
-  await Promise.all([...byHost].map(async ([hostId, rows]) => {
-    const queries = [...rows.values()];
-    for (let offset = 0; offset < queries.length; offset += 32) {
-      const roomFor = queries.slice(offset, offset + 32).map(({ hostId: _, ...query }) => query);
-      const response = await bb.sdk.plugins.callRpc({
-        pluginId: "tokenomos", method: "limits.get", input: { hostId, roomFor },
-        outputSchema: roomResult, signal,
-      }).catch(() => null);
-      const parsed = roomResult.safeParse(response);
-      if (!parsed.success) continue;
-      const expected = new Set(roomFor.map(query => scoreKey({ hostId, ...query })));
-      const seen = new Set<string>();
-      for (const raw of parsed.data.roomScores) {
-        const echo = identity.safeParse(raw);
-        if (!echo.success) continue;
-        const key = scoreKey(echo.data);
-        if (!expected.has(key)) continue;
-        if (seen.has(key)) {
-          scores.delete(key);
-          continue;
-        }
-        seen.add(key);
-        const reading = knownRoom.safeParse(raw);
-        if (reading.success) scores.set(key, reading.data);
-      }
-    }
-  }));
-  return scores;
-}
+const readiness = z.object({ ok: z.literal(true), data: z.object({ state: z.literal("ready"), reasonCode: z.null() }).strict() });
+const number = z.number().finite().nonnegative();
+const route = z.enum(["direct", "pooled"]);
+const identity = { providerId: z.string().min(1), route };
+const readyProvider = z.object({ ...identity, state: z.literal("ready"), score: z.number().finite().positive(), observedAt: number, validUntil: number }).strict();
+const provider = z.discriminatedUnion("state", [
+  readyProvider,
+  z.object({ ...identity, state: z.literal("exhausted"), observedAt: number, validUntil: number, retryAt: number.nullable() }).strict(),
+  z.object({ providerId: z.string().min(1), route: z.enum(["direct", "pooled", "unknown"]), state: z.literal("unknown"), reasonCode: z.enum(["route_unverified", "account_unverified", "incomplete_windows", "paid_keys_only", "no_usable_accounts", "source_unavailable"]) }).strict(),
+]);
+const preferredSchema = z.object({ version: z.literal(1), hostId: z.string().min(1), now: number,
+  preferred: readyProvider.nullable(), providers: z.array(provider).max(64) }).strict();
+type Advice = z.infer<typeof preferredSchema>;
 
 export async function selectCandidate<T extends SelectionCandidate>(
-  bb: BbPluginApi, candidates: T[], signal: AbortSignal, now = Date.now, choose = Math.random,
+  bb: BbPluginApi, candidates: T[], signal: AbortSignal, now = Date.now, _choose = Math.random,
   authorProviderId?: string,
 ) {
+  signal.throwIfAborted();
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(3_000)]);
+  const cloud = candidates.filter(c => c.available !== false && c.providerId !== localProvider && !c.local);
+  const hosts = new Set(candidates.map(c => c.hostId).filter((h): h is string => !!h));
+  const hostId = hosts.size === 1 && candidates.every(c => c.hostId && hosts.has(c.hostId)) ? [...hosts][0] : undefined;
+  let discarded: "unavailable" | "timeout" | "invalid" | "expired" | undefined;
+  const fetchAdvice = async (): Promise<Advice | undefined> => {
+    if (!cloud.length || !hostId) { discarded = "unavailable"; return; }
+    try {
+      const response = await Promise.race([
+        bb.sdk.plugins.callRpc({ pluginId: "tokenomos", method: "limits.preferred.v1", input: { hostId }, outputSchema: z.unknown(), signal: deadline }),
+        new Promise<never>((_, reject) => deadline.addEventListener("abort", () => reject(deadline.reason), { once: true })),
+      ]);
+      const parsed = preferredSchema.safeParse(response);
+      if (!parsed.success || parsed.data.hostId !== hostId ||
+        new Set(parsed.data.providers.map(row => row.providerId)).size !== parsed.data.providers.length ||
+        (parsed.data.preferred !== null && (parsed.data.providers[0]?.state !== "ready" || parsed.data.preferred.providerId !== parsed.data.providers[0].providerId || parsed.data.preferred.route !== parsed.data.providers[0].route || parsed.data.preferred.score !== parsed.data.providers[0].score || parsed.data.preferred.observedAt !== parsed.data.providers[0].observedAt || parsed.data.preferred.validUntil !== parsed.data.providers[0].validUntil))) {
+        discarded = "invalid"; return;
+      }
+      return parsed.data;
+    } catch {
+      signal.throwIfAborted();
+      discarded = deadline.aborted ? "timeout" : "unavailable";
+    }
+  };
   const checks = new Map<string, Promise<boolean>>();
   const localReady = (local: NonNullable<SelectionCandidate["local"]>) => {
-    const key = JSON.stringify([local.hostId, local.device]);
-    const previous = checks.get(key);
-    if (previous) return previous;
-    const pending = bb.sdk.plugins.callRpc({
-      pluginId: "slots", method: "localModelReadiness", input: local,
-      outputSchema: readiness, signal: deadline,
-    }).then(response => readiness.safeParse(response).success, () => false);
-    checks.set(key, pending);
+    const key = JSON.stringify(local);
+    let pending = checks.get(key);
+    if (!pending) {
+      pending = Promise.race([
+        bb.sdk.plugins.callRpc({ pluginId: "slots", method: "localModelReadiness", input: local, outputSchema: readiness, signal: deadline })
+          .then(response => readiness.safeParse(response).success, () => false),
+        new Promise<boolean>(resolve => deadline.addEventListener("abort", () => resolve(false), { once: true })),
+      ]);
+      checks.set(key, pending);
+    }
     return pending;
   };
-  const [scores, ready] = await Promise.all([
-    rooms(bb, candidates, deadline),
-    Promise.all(candidates.map(candidate => candidate.local && candidate.available !== false ? localReady(candidate.local) : false)),
-  ]);
+  let [advice, ready] = await Promise.all([fetchAdvice(), Promise.all(candidates.map(c => c.local && c.available !== false ? localReady(c.local) : false))]);
   signal.throwIfAborted();
   const evidenceAt = now();
-  const evidence = candidates.map((candidate, index) => {
-    const query = roomIdentity(candidate);
-    const reading = query ? scores.get(scoreKey(query)) : undefined;
-    const verified = reading && reading.observedAt <= evidenceAt &&
-      evidenceAt < reading.validUntil && reading.windows.every(window =>
-        window.observedAt <= evidenceAt && evidenceAt < window.resetsAt) ? reading : undefined;
-    return {
-      providerId: candidate.providerId, modelId: candidate.modelId,
-      hostId: candidate.hostId ?? null, device: candidate.local?.device ?? null,
-      localReady: ready[index], score: verified?.score ?? null,
-      scoreState: verified ? "known" as const : "unknown" as const,
-      observedAt: verified?.observedAt ?? null,
-    };
+  if (advice?.providers.some(row => row.state !== "unknown" && row.validUntil <= evidenceAt)) {
+    advice = undefined; discarded = "expired";
+  }
+  const byProvider = new Map(advice?.providers.map(row => [row.providerId, row]) ?? []);
+  const evidence = candidates.map((c, i) => {
+    const row = byProvider.get(c.providerId);
+    return { providerId: c.providerId, modelId: c.modelId, hostId: c.hostId ?? null, device: c.local?.device ?? null,
+      localReady: ready[i], score: row?.state === "ready" ? row.score : null,
+      scoreState: row?.state === "ready" ? "known" as const : "unknown" as const,
+      observedAt: row && row.state !== "unknown" ? row.observedAt : null };
   });
-
-  const indices = candidates.map((_, index) => index);
-  const readyIndices = indices.filter(index => ready[index] || (evidence[index].score ?? 0) > 0);
-  const otherReady = readyIndices.filter(index => candidates[index].providerId !== authorProviderId);
-  const pool = otherReady.length ? otherReady : readyIndices;
-  const local = pool.filter(index => ready[index]);
-  const best = Math.max(0, ...pool.map(index => evidence[index].score ?? 0));
-  const winners = local.length ? local : pool.filter(index => best > 0 && evidence[index].score === best);
-  if (!winners.length) return { state: "held" as const, reasonCode: "quota_unavailable" as const, evidenceAt, evidence };
-  const index = winners.length === 1 ? winners[0] : winners[Math.floor(choose() * winners.length)];
-  return {
-    state: "selected" as const, reasonCode: local.length ? "local_ready" as const : "quota_room" as const,
-    candidate: candidates[index], evidenceAt, evidence,
-  };
+  const eligible = candidates.map((_, i) => i).filter(i => candidates[i].available !== false &&
+    (candidates[i].providerId !== localProvider && !candidates[i].local || ready[i]));
+  const orderedCloud = eligible.filter(i => !ready[i]).sort((a, b) => {
+    const order = advice?.providers.map(row => row.providerId) ?? [];
+    const rank = (id: string) => { const index = order.indexOf(id); return index < 0 ? order.length : index; };
+    return rank(candidates[a].providerId) - rank(candidates[b].providerId);
+  });
+  const local = eligible.filter(i => ready[i]);
+  const nonAuthorReady = [...local, ...orderedCloud.filter(i => byProvider.get(candidates[i].providerId)?.state === "ready")]
+    .filter(i => candidates[i].providerId !== authorProviderId);
+  const authorReady = [...local, ...orderedCloud.filter(i => byProvider.get(candidates[i].providerId)?.state === "ready")]
+    .filter(i => candidates[i].providerId === authorProviderId);
+  const fallback = authorProviderId ? [...orderedCloud.filter(i => candidates[i].providerId !== authorProviderId),
+    ...orderedCloud.filter(i => candidates[i].providerId === authorProviderId)] : orderedCloud;
+  const ordered = authorProviderId ? [...nonAuthorReady, ...authorReady, ...fallback] : [...local, ...orderedCloud];
+  const diagnostics = { hostId: hostId ?? null, returnedOrder: advice?.providers.map(row => row.providerId) ?? [],
+    eligibleOrder: [...new Set(ordered)].map(i => candidates[i].providerId), discarded: discarded ?? null };
+  if (!ordered.length) return { state: "held" as const, reasonCode: "capacity_unavailable" as const, evidenceAt, evidence, diagnostics };
+  const index = ordered[0];
+  return { state: "selected" as const, reasonCode: ready[index] ? "local_ready" as const : "provider_order" as const,
+    candidate: candidates[index], evidenceAt, evidence, diagnostics };
 }

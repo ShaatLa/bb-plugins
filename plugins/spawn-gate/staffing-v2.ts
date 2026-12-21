@@ -5,7 +5,6 @@ import { createStaffingV2Attempts } from "./staffing-v2-attempts";
 import { boardCapabilitiesV2, claimV2, heldCodesV2, refusedCodesV2,
   staffingDigestV2, startV2Output, type StaffingBindingV2 } from "./staffing-v2-wire";
 import type { createFamilyNotices } from "./family-notices";
-import type { createQuotaHoldNotices } from "./quota-hold-notices";
 
 type Outcome = z.infer<typeof startV2Output>;
 type Started = Extract<Outcome, { status: "started" }>;
@@ -39,7 +38,6 @@ export function requireWorkBoard(context: ExperimentalPluginRpcHandlerContext) {
 }
 
 export function createStaffingV2(bb: BbPluginApi, db: Database, launch: Launch,
-  notices: Pick<ReturnType<typeof createQuotaHoldNotices>, "note" | "clear">,
   enabled: () => boolean, confirmedNoStart: (attemptId: string) => boolean,
   noteFamily: (resolution: NonNullable<Dispatch["familyResolution"]>) => void = () => {},
   recordGateHold: (binding: StaffingBindingV2, code: HeldCode) => void = () => {},
@@ -131,7 +129,6 @@ export function createStaffingV2(bb: BbPluginApi, db: Database, launch: Launch,
       digest = accepted;
       if (claim.status === "held") {
         return db.transaction(() => {
-          notices.clear(attemptId);
           if (unresolvedAdmission(attemptId)) return settle({ attemptId, claimDigest: accepted, status: "unknown", message: uncertainty });
           return settle(refusal(attemptId, accepted, "stale_claim", "Work Board held the exact claim before admission."));
         })();
@@ -150,8 +147,7 @@ export function createStaffingV2(bb: BbPluginApi, db: Database, launch: Launch,
             catalogRevision, selectionReason, actual: { ...actual, hostId: null, environmentId: null }, attachment: "pending" });
           db.transaction(() => {
             settle(progress, "admission", selected);
-            notices.clear(attemptId);
-          })();
+            })();
           tuple = selected;
         },
         child(evidence) {
@@ -187,6 +183,7 @@ export function createStaffingV2(bb: BbPluginApi, db: Database, launch: Launch,
         return settle({ attemptId, claimDigest: digest, status: "unknown", message: uncertainty });
       }
       const code = error instanceof StaffingV2Hold ? error.code
+        : error instanceof StartRefusal && ["provider_not_ready", "capacity_unavailable"].includes(error.reasonCode) ? "capacity_unavailable" as const
         : error instanceof StartRefusal && error.reasonCode === "project_active_card_limit" ? error.reasonCode
         : error instanceof StartRefusal && ["reason_required", "builder:reason_required"].includes(error.reasonCode)
           ? "above_default_reason_required" : null;
@@ -195,14 +192,11 @@ export function createStaffingV2(bb: BbPluginApi, db: Database, launch: Launch,
         const claimDigest = digest;
         return db.transaction(() => {
           if (initial && !(error instanceof StaffingV2Hold)) recordGateHold(initial, code);
-          if (code === "quota_unavailable" && initial) notices.note(initial);
-          else notices.clear(attemptId);
           return settle({ attemptId, claimDigest, status: "held", reasonCode: code, message });
         })();
       }
       const result = refusal(attemptId, digest, error instanceof StaffingV2Refusal ? error.code : "gate_refused",
         error instanceof StaffingV2Refusal ? error.message : "Spawn Gate could not verify the launch before admission.");
-      notices.clear(attemptId);
       return settle(result);
     }
   }

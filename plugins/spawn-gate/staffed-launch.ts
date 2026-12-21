@@ -45,5 +45,5 @@ type Selection = ReturnType<typeof staffingSelection>;
 
 export type StaffedLaunch = { hooks: StaffingHooks } & (
   { binding: StaffingBinding; selected: Selection; protocol?: 1 } |
-  { binding: StaffingBindingV2; selected: Selection; protocol: 2; tier: string; expectedHostId?: string; sourceCommit?: string; beforeReserve?: () => Promise<void> }
+  { binding: StaffingBindingV2; selected: Selection; protocol: 2; tier: string; expectedHostId?: string; sourceCommit?: string; selectionNote?: string; beforeReserve?: () => Promise<void> }
 );

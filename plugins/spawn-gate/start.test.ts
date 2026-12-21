@@ -5,17 +5,16 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, expect, it, vi } from "vitest";
+import { z } from "zod";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { registerGateCli } from "./cli";
 import { createMetrics } from "./metrics";
-import { assessPace } from "./pace";
 import { type ProcessSource, type ResolveProcessSource } from "./process-source";
 import { builderEnvironment, createStart, startV2 } from "./start";
 import type { StaffedLaunch } from "./staffed-launch";
 import { createStaffing, StaffingRefusal } from "./staffing";
 import { createStaffingV2 } from "./staffing-v2";
 import { bindingV2 } from "./staffing-v2-wire";
-import { createQuotaHoldNotices } from "./quota-hold-notices";
 import { workBoardBuilderPath } from "./work-board";
 
 const oldRoleCatalog = () => Object.assign(
@@ -425,13 +424,13 @@ fi
   expect(moved).toMatchObject({ build: { brief: expect.stringContaining("EXA-1 · impl") } });
   expect(await launch("impl")).toMatchObject({ build: {
     brief: expect.stringContaining("> agent-admission example"),
-    providerPolicy: { eligible: models, orderedFallback: true },
+    providerPolicy: { eligible: models },
     spawn: { providerId: "codex", environment: { type: "host", workspace: { type: "managed-worktree" } } },
   } });
   const docs = await launch("docs");
   expect(docs).toMatchObject({ build: {
     brief: expect.stringContaining("Edit only documentation, following the card instructions. Hand over one commit on fresh origin/main without a version bump."),
-    providerPolicy: { eligible: docsModels, orderedFallback: true },
+    providerPolicy: { eligible: docsModels },
     spawn: { ...docsModels[0], environment: { type: "host", workspace: { type: "managed-worktree" } } },
   } });
   const review = await launch("review");
@@ -443,7 +442,6 @@ fi
     spawn: { providerId: "claude-code" },
     providerPolicy: { eligible: [models[1], models[0]], reviewAuthorFallback: "codex" },
   } });
-  expect(review).toMatchObject({ build: { providerPolicy: { orderedFallback: true } } });
   expect(review).not.toMatchObject({ build: { brief: expect.stringContaining(previousHead) } });
   expect(review).not.toMatchObject({ build: { brief: expect.stringContaining("Branch example-review.") } });
   expect(await launch("check", false)).toMatchObject({ dryRun: false, threadId: "thr_child" });
@@ -516,18 +514,21 @@ fi
   const pinOptions = ["--provider", "claude-code", "--model", "claude-model", "--reason", "  Exact model required.  "];
   const cardAndPlan = "## Card (in_progress)\n> Scope: plugins/example/\n> Fix the test.\n\n" +
     "## Plan v1 (approved)\n> Use the fixture.\n> agent-admission example";
+  for (const options of [["--provider", "codex"], ["--provider", "codex", "--reason", "   "]]) {
+    await expect(launch("impl", true, ...options)).rejects.toThrow('{"reasonCode": "reason_required"}');
+  }
   const pin = await launch("impl", true, ...pinOptions);
   expect(pin).toMatchObject({ build: {
     brief: expect.stringContaining(cardAndPlan),
     spawn: models[1], providerPolicy: { eligible: models, pinned: true, reason: "Exact model required." },
   } });
   expect(pin).not.toMatchObject({ build: { providerPolicy: { orderedFallback: true } } });
-  for (const options of [["--provider", "unknown"], ["--provider", "claude-code", "--model", "codex-model"]]) {
+  for (const options of [["--provider", "unknown", "--reason", "test"], ["--provider", "claude-code", "--model", "codex-model", "--reason", "test"]]) {
     await expect(launch("impl", true, ...options)).rejects.toThrow("Choose an eligible provider and model for impl: codex (codex-model), claude-code (claude-model).");
   }
-  const docsPin = await launch("docs", true, "--provider", "claude-code", "--model", "docs-claude-model");
-  expect(docsPin).toMatchObject({ build: { spawn: docsModels[1], providerPolicy: { eligible: docsModels, pinned: true } } });
-  for (const options of [["--provider", "unknown"], ["--provider", "claude-code", "--model", "claude-model"]]) {
+  const docsPin = await launch("docs", true, "--provider", "claude-code", "--model", "docs-claude-model", "--reason", "test");
+  expect(docsPin).toMatchObject({ build: { spawn: docsModels[1], providerPolicy: { eligible: docsModels, pinned: true, reason: "test" } } });
+  for (const options of [["--provider", "unknown", "--reason", "test"], ["--provider", "claude-code", "--model", "claude-model", "--reason", "test"]]) {
     await expect(launch("docs", true, ...options)).rejects.toThrow(
       "Choose an eligible provider and model for docs: codex (docs-codex-model), claude-code (docs-claude-model).");
     await expect(launch("docs", true, ...options)).rejects.toThrow('{"reasonCode": "provider_not_allowed"}');
@@ -749,52 +750,7 @@ it("counts coded and uncoded builder exits without retaining free-form diagnosti
   expect(f.mint).not.toHaveBeenCalled();
 });
 
-it("ranks ordinary Script starts by verified quota and reports each decision", async () => {
-  const f = await machineFixture();
-  const hostId = f.host.id;
-  const eligible = [{ providerId: "codex", model: "gpt-6.1-sol" },
-    { providerId: "claude-code", model: "claude-opus-5-5" }];
-  f.harness.sdk.stub("threads.get", async () => makeThreadResponse({ projectId: f.request.projectId, environmentId: "env_parent" }));
-  f.harness.sdk.stub("environments.get", async () => ({ hostId }));
-  f.harness.sdk.stub("system.providerStates", async () => ({
-    providers: eligible.map(({ providerId }) => ({ providerId, status: "ready" })),
-  }));
-  f.harness.sdk.stub("providers.models", async ({ providerId }: { providerId: string }) => ({
-    models: [{ id: eligible.find(entry => entry.providerId === providerId)?.model }],
-  }));
-  f.harness.sdk.stub("providers.list", async () => []);
-  let cloudReady = false;
-  f.harness.sdk.stub("plugins.callRpc", async ({ input }: { input: { roomFor?: { providerId: string }[] } }) => {
-    if (!input.roomFor || !cloudReady) throw new Error("Quota refresh unavailable");
-    return { version: 1, roomScores: input.roomFor.filter(entry => entry.providerId === "claude-code").map(entry => ({
-      ...entry, hostId, state: "known", coverage: { usable: 1, measured: 1, paidKeys: 0 },
-      windows: [{ key: "weekly", accountId: "example-account", usedPercent: 20,
-        observedAt: 1, resetsAt: 4_000_000_000_000, lengthMs: 604_800_000 }], score: 0.6, reasonCode: null,
-      observedAt: Date.now() - 10, validUntil: Date.now() + 10_000,
-    })) };
-  });
-  const policy = { eligible, orderedFallback: true };
-  await f.write("Select provider.", undefined, policy);
-  await expect(f.v2()).resolves.toMatchObject({ outcome: "refused", reasonCode: "quota_unavailable", retryable: true });
-  expect(f.mint).not.toHaveBeenCalled();
-  expect(f.spawn).not.toHaveBeenCalled();
-  cloudReady = true;
-  expect(await f.start({ ...f.request, dryRun: true })).toMatchObject({
-    build: { spawn: { providerId: "claude-code", model: "claude-opus-5-5" } },
-  });
-  await f.write("Reverse the eligible set.", undefined, { ...policy, eligible: [...eligible].reverse() });
-  await f.start(f.request);
-  expect(f.spawn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ providerId: "claude-code", model: "claude-opus-5-5" }));
-  expect((await f.report({ events: true })).selectionEvents).toMatchObject([
-    { state: "selected", operation: "start", selected: { providerId: "claude-code" } },
-    { state: "selected", operation: "dry-run", reasonCode: "quota_room", candidates: [
-      { providerId: "codex", scoreState: "unknown" }, { providerId: "claude-code", score: 0.6 },
-    ] },
-    { state: "held", reasonCode: "quota_unavailable", evidenceAt: expect.any(Number), selected: null },
-  ]);
-});
-
-it("routes an author only with verified room and records an explicit pin", async () => {
+it("uses host-scoped advice in dry-run and start, and falls back when unavailable", async () => {
   const f = await machineFixture();
   const hostId = f.host.id;
   const eligible = [{ providerId: "codex", model: "model-a" }, { providerId: "claude-code", model: "model-b" }];
@@ -802,27 +758,68 @@ it("routes an author only with verified room and records an explicit pin", async
   f.harness.sdk.stub("environments.get", async () => ({ hostId }));
   f.harness.sdk.stub("system.providerStates", async () => ({ providers: eligible.map(row => ({ providerId: row.providerId, status: "ready" })) }));
   f.harness.sdk.stub("providers.models", async ({ providerId }: { providerId: string }) => ({ models: [{ id: eligible.find(row => row.providerId === providerId)?.model }] }));
-  f.harness.sdk.stub("providers.list", async () => []);
-  let otherScore = 0;
-  let authorScore = 0.8;
-  f.harness.sdk.stub("plugins.callRpc", async ({ input }: { input: { roomFor?: { providerId: string }[] } }) => {
-    if (!input.roomFor) throw new Error("Unavailable");
-    return { version: 1, roomScores: input.roomFor.map(row => ({ ...row, hostId, state: "known", score: row.providerId === "codex" ? otherScore : authorScore,
-      reasonCode: null, observedAt: Date.now() - 10, validUntil: Date.now() + 10000,
-      coverage: { usable: 1, measured: 1, paidKeys: 0 }, windows: [{ key: "weekly", accountId: "example", usedPercent: 20, observedAt: 1, resetsAt: 4_000_000_000_000, lengthMs: 604_800_000 }] })) };
+  let available = false;
+  f.harness.sdk.stub("plugins.callRpc", async ({ method }: { method: string }) => {
+    if (!available || method !== "limits.preferred.v1") throw new Error("Unavailable");
+    const row = { providerId: "claude-code", route: "direct", state: "ready", score: 1, observedAt: Date.now() - 10, validUntil: Date.now() + 10000 };
+    return { version: 1, hostId, now: Date.now(), preferred: row, providers: [row] };
   });
-  const policy = { eligible, reviewAuthorFallback: "claude-code" };
-  await f.write("Author fallback.", undefined, policy, undefined, { model: "model-a" });
-  const fallback = await f.start({ ...f.request, dryRun: true });
-  expect(fallback).toMatchObject({ build: { spawn: { providerId: "claude-code", model: "model-b" }, brief: expect.stringContaining("other providers lack confirmed readiness") } });
-  expect((await f.report({ events: true })).selectionEvents).toMatchObject([{ reasonCode: "author_fallback", operation: "dry-run", selected: { providerId: "claude-code", modelId: "model-b" } }]);
-  otherScore = 0.1;
+  await f.write("Select provider.", undefined, { eligible }, undefined, { model: "model-a" });
+  expect(await f.start({ ...f.request, dryRun: true })).toMatchObject({ build: { spawn: { providerId: "codex" }, brief: expect.stringContaining("advice unavailable") } });
+  available = true;
+  expect(await f.start({ ...f.request, dryRun: true })).toMatchObject({ build: { spawn: { providerId: "claude-code" }, brief: expect.stringContaining("Select provider.\n\n## Provider selection\n\nProvider selection:") } });
+  await f.start(f.request);
+  expect(f.spawn).toHaveBeenLastCalledWith(expect.objectContaining({ providerId: "claude-code" }));
+});
+
+it("records review author fallback and honours legacy builder pins", async () => {
+  const f = await machineFixture();
+  const hostId = f.host.id;
+  const eligible = [{ providerId: "codex", model: "model-a" }, { providerId: "claude-code", model: "model-b" }];
+  f.harness.sdk.stub("threads.get", async () => makeThreadResponse({ projectId: f.request.projectId, environmentId: "env_parent" }));
+  f.harness.sdk.stub("environments.get", async () => ({ hostId }));
+  f.harness.sdk.stub("system.providerStates", async () => ({ providers: eligible.map(row => ({ providerId: row.providerId, status: "ready" })) }));
+  f.harness.sdk.stub("providers.models", async ({ providerId }: { providerId: string }) => ({ models: [{ id: eligible.find(row => row.providerId === providerId)?.model }] }));
+  const author = { providerId: "claude-code", route: "direct", state: "ready", score: 1, observedAt: Date.now() - 10, validUntil: Date.now() + 10000 };
+  const other = { providerId: "codex", route: "direct", state: "exhausted", observedAt: Date.now() - 10, validUntil: Date.now() + 10000, retryAt: null };
+  f.harness.sdk.stub("plugins.callRpc", async ({ method }: { method: string }) => {
+    if (method !== "limits.preferred.v1") throw new Error("Unavailable");
+    return { version: 1, hostId, now: Date.now(), preferred: author, providers: [author, other] };
+  });
+  await f.write("Review.", undefined, { eligible, reviewAuthorFallback: "claude-code", orderedFallback: true }, undefined, { model: "model-a" });
+  expect(await f.start({ ...f.request, dryRun: true })).toMatchObject({ build: { spawn: { providerId: "claude-code" }, brief: expect.stringContaining("Review author provider selected: other providers lack confirmed readiness.") } });
+  expect((await f.report({ events: true })).selectionEvents?.[0]).toMatchObject({ reasonCode: "author_fallback" });
+  for (const reason of [undefined, "   "]) {
+    await f.write("Legacy pin.", undefined, { eligible, pinned: true, ...(reason === undefined ? {} : { reason }), orderedFallback: true }, undefined, { model: "model-a" });
+    expect(await f.v2({ dryRun: true })).toMatchObject({ outcome: "refused", reasonCode: "reason_required" });
+  }
+  for (const reason of [undefined, "   "]) {
+    await f.write("Author pin.", undefined, { eligible, reviewAuthorFallback: "claude-code", pinned: true, ...(reason === undefined ? {} : { reason }) }, undefined, { providerId: "claude-code", model: "model-b" });
+    expect(await f.v2({ dryRun: true })).toMatchObject({ outcome: "refused", reasonCode: "reason_required" });
+  }
+  expect((await f.report({ events: true })).projects[0]?.refusals).toEqual(expect.arrayContaining([{ operation: "dry-run", reason: "reason_required", count: 4 }]));
+  await f.write("Legacy pin.", undefined, { eligible, pinned: true, reason: "Required", orderedFallback: true }, undefined, { model: "model-a" });
   expect(await f.start({ ...f.request, dryRun: true })).toMatchObject({ build: { spawn: { providerId: "codex" } } });
-  otherScore = 0; authorScore = 0;
-  await expect(f.v2()).resolves.toMatchObject({ outcome: "refused", reasonCode: "quota_unavailable" });
-  await f.write("Pin author.", undefined, { ...policy, pinned: true, reason: "Requested review" }, undefined, { providerId: "claude-code", model: "model-b" });
-  expect(await f.start({ ...f.request, dryRun: true })).toMatchObject({ build: { brief: expect.stringContaining("Requested review") } });
-  expect((await f.report({ events: true })).selectionEvents?.[0]).toMatchObject({ reasonCode: "author_pin", selectionReason: "Requested review", selected: { providerId: "claude-code", modelId: "model-b" } });
+});
+
+it("returns retryable readiness refusals for cloud and local-only choices", async () => {
+  const f = await machineFixture();
+  const hostId = f.host.id;
+  f.harness.sdk.stub("threads.get", async () => makeThreadResponse({ projectId: f.request.projectId, environmentId: "env_parent" }));
+  f.harness.sdk.stub("environments.get", async () => ({ hostId }));
+  f.harness.sdk.stub("system.providerStates", async () => ({ providers: [] }));
+  await f.write("Single cloud.", undefined, { eligible: [{ providerId: "codex", model: "model-a" }] }, undefined, { model: "model-a" });
+  expect(await f.v2({ dryRun: true })).toMatchObject({ outcome: "success", result: { build: { spawn: { providerId: "codex" } } } });
+  expect(f.harness.sdk.callsTo("providers.models")).toHaveLength(0);
+  await f.write("Cloud.", undefined, { eligible: [{ providerId: "codex", model: "model-a" }, { providerId: "claude-code", model: "model-b" }] }, undefined, { model: "model-a" });
+  expect(await f.v2({ dryRun: true })).toMatchObject({ outcome: "refused", reasonCode: "provider_not_ready", retryable: true });
+  expect((await f.report({ events: true })).selectionEvents?.[0]).toMatchObject({ state: "held", reasonCode: "provider_not_ready" });
+  const cli = () => f.harness.behavior.runCli(["start", "--project", f.request.projectId, "--parent-thread", f.request.parentThreadId, "--dry-run", "--json"]);
+  expect(JSON.parse((await cli()).stdout!)).toMatchObject({ outcome: "refused", reasonCode: "provider_not_ready", retryable: true });
+  await f.write("Local.", undefined, { eligible: [{ providerId: "local-models", model: "local/example/model:Q4" }] }, undefined, { providerId: "local-models", model: "local/example/model:Q4" });
+  expect(await f.v2({ dryRun: true })).toMatchObject({ outcome: "refused", reasonCode: "capacity_unavailable", retryable: true });
+  expect(JSON.parse((await cli()).stdout!)).toMatchObject({ outcome: "refused", reasonCode: "capacity_unavailable", retryable: true });
+  expect((await f.report({ events: true })).selectionEvents?.[0]).toMatchObject({ state: "held", reasonCode: "capacity_unavailable" });
 });
 
 it("keeps old builder compatibility and checks review author pins", () => {
@@ -855,213 +852,20 @@ assert b.role_route(only, 'review', 'author', None, None, None)[0] == a
   execFileSync("python3", ["-B", "-c", script], { cwd: process.cwd() });
 });
 
-it("retains pace notices and pinned reason checks for explicit selections", async () => {
-  const f = await machineFixture();
-  const hostId = f.host.id;
-  const observedAt = Date.now() - 1000;
-  const eligible = [{ providerId: "codex", model: "gpt-6.1-sol" }];
-  let usedPercent = 52;
-  f.harness.sdk.stub("threads.get", async () => makeThreadResponse({ projectId: f.request.projectId, environmentId: "env_parent" }));
-  f.harness.sdk.stub("environments.get", async () => ({ hostId }));
-  f.harness.sdk.stub("providers.list", async () => [{ id: "codex", pluginId: "provider-codex" }]);
-  f.harness.sdk.stub("plugins.callRpc", async ({ pluginId, method }: { pluginId: string; method: string }) => {
-    if (pluginId !== "provider-codex") throw new Error("Plugin not installed");
-    const window = { kind: "weekly", label: "Weekly limit", usedPercent,
-      resetsAt: new Date(observedAt + 0.69 * 604_800_000).toISOString(), model: null };
-    return method.endsWith("listResources")
-      ? { resources: [{ id: "codex", providerId: "codex", scope: { kind: "host", hostId } }] }
-      : { observedAt, usage: { status: "ok", windows: [window] } };
-  });
-  const pin = { eligible, pinned: true };
-  await f.write("Pinned launch.", undefined, pin, undefined, { model: eligible[0].model });
-  expect(await f.v2()).toMatchObject({ outcome: "refused", reasonCode: "over_pace", retryable: true });
-  expect(f.mint).not.toHaveBeenCalled();
-  const reason = "Stay on exact model.";
-  await f.write("Pinned override.", undefined, { ...pin, reason }, undefined, { model: eligible[0].model });
-  expect(await f.start(f.request)).toMatchObject({ providerPace: { overridden: true, override: { reason } } });
-  expect((await f.report({ events: true })).overrides).toMatchObject([{ providerId: "codex", reason }]);
-  await f.write("One eligible provider.", undefined, { eligible });
-  const notice = { providerId: "codex", reasonCode: "no_eligible_alternative" };
-  const cliArgs = ["start", "--project", f.request.projectId, "--parent-thread", f.request.parentThreadId];
-  const preview = await f.harness.behavior.runCli([...cliArgs, "--dry-run"]);
-  expect(preview.stderr).toContain("No alternative provider was eligible.");
-  expect(JSON.parse(preview.stdout!)).toMatchObject({ providerPace: { notice } });
-  expect(await f.report({ events: true })).not.toHaveProperty("paceNotices");
-  const started = await f.harness.behavior.runCli([...cliArgs, "--json"]);
-  expect(JSON.parse(started.stdout!)).toMatchObject({ providerPace: { notice }, threadId: "thr_child" });
-  expect((await f.report({ projectId: f.request.projectId, events: true })).paceNotices).toMatchObject([notice]);
-  f.harness.sdk.stub("projects.list", async () => [
-    { id: f.request.projectId, name: "Example" }, { id: "proj_other", name: "Other" },
-  ]);
-  expect(await f.report({ projectId: "proj_other", events: true })).not.toHaveProperty("paceNotices");
-  usedPercent = 20;
-  expect((await f.start({ ...f.request, dryRun: true })).providerPace?.notice).toBeUndefined();
-  expect(await f.report({ events: true })).not.toHaveProperty("selectionEvents");
+it("accepts canonical builder output using the previous server policy contract", () => {
+  const python = `import importlib.util, json
+spec=importlib.util.spec_from_file_location('builder','examples/work-board/build.py')
+b=importlib.util.module_from_spec(spec); spec.loader.exec_module(b)
+c={'roles': {'impl': [{'providerId':'codex','model':'model-a','reasoningLevel':'high'}, {'providerId':'claude-code','model':'model-b','reasoningLevel':'medium'}]}}
+print(json.dumps([b.role_route(c,'impl',None,None,None,None), b.role_route(c,'impl',None,'codex',None,'reason')]))`;
+  const pairs = JSON.parse(execFileSync("python3", ["-B", "-c", python], { cwd: process.cwd(), encoding: "utf8" }));
+  // Frozen pre-release policy schema: both automatic and pinned builder outputs must parse.
+  const oldPolicy = z.object({ eligible: z.array(z.object({ providerId: z.string(), model: z.string().optional(), tier: z.string().optional(), reasoningLevel: z.string().optional() }).strict()).min(1),
+    orderedFallback: z.boolean().optional(), pinned: z.boolean().optional(), reason: z.string().optional(), reviewAuthorFallback: z.string().optional() }).strict();
+  for (const [, policy] of pairs) expect(oldPolicy.safeParse(policy).success).toBe(true);
+  expect(pairs[0][1].eligible).toHaveLength(2);
+  expect(pairs[1][1]).toMatchObject({ pinned: true, reason: "reason" });
 });
-
-it("delegates pooled quotas and treats unknown routing as no evidence", async () => {
-  const f = await fixture();
-  const hostId = "host_example";
-  f.harness.sdk.stub("system.config", async () => ({ primaryHostId: hostId }));
-  f.harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "account-pool", enabled: true }] }));
-  f.harness.sdk.stub("providers.list", async () => [{ id: "codex", pluginId: "provider-codex" }]);
-  let routing = { claude: true, codex: true };
-  let parent: { mode: string; availability: typeof routing } | null = null;
-  let fail = false;
-  const observedAt = Date.now() - 1000;
-  f.harness.sdk.stub("plugins.callRpc", async ({ pluginId, method }: { pluginId: string; method: string }) => {
-    if (pluginId === "account-pool" && !fail) return { routing, parent, accepting: false, accounts: [] };
-    if (pluginId === "provider-codex") return method.endsWith("listResources")
-      ? { resources: [{ id: "resource", providerId: "codex", scope: { kind: "host", hostId } }] }
-      : { observedAt, usage: { status: "ok", windows: [{ kind: "weekly", label: "Weekly", usedPercent: 20,
-        resetsAt: new Date(observedAt + 302_400_000).toISOString(), model: null }] } };
-    throw new Error("unavailable");
-  });
-  const policy = { eligible: [{ providerId: "codex" }, { providerId: "claude-code" }], pinned: true };
-  const assess = (host: string | undefined = hostId) => assessPace(f.bb, policy, policy.eligible[0], host, 1.25, new AbortController().signal);
-  expect((await assess()).report.providers).toMatchObject([{ sourceKind: "account-pool", pace: null }, { sourceKind: "account-pool", pace: null }]);
-  parent = { mode: "proxy", availability: { claude: true, codex: true } };
-  expect((await assess()).report.providers[0]).toMatchObject({ sourceKind: "account-pool", pace: null });
-  parent = { mode: "isolate", availability: { claude: false, codex: false } };
-  expect((await assess()).report.providers[0]).toMatchObject({ sourceKind: "account-pool", pace: null });
-  expect((await assess("host_other")).report.providers[0]).toMatchObject({ source: null, pace: null });
-  fail = true;
-  expect((await assess()).report.providers[0]).toMatchObject({ source: null, pace: null });
-  fail = false; parent = { mode: "proxy", availability: { claude: true, codex: false } };
-  expect((await assess()).report.providers[0]).toMatchObject({ sourceKind: "provider", usedPercent: 20, pace: expect.closeTo(0.4) });
-  parent = { mode: "unexpected", availability: { claude: true, codex: true } };
-  expect((await assess()).report.providers[0]).toMatchObject({ source: null, pace: null });
-  parent = null; routing = { claude: false, codex: false };
-  expect((await assess()).report.providers[0]).toMatchObject({ sourceKind: "provider", usedPercent: 20 });
-  f.harness.sdk.stub("plugins.list", async () => { throw new Error("inventory unavailable"); });
-  expect((await assess()).report.providers[0]).toMatchObject({ source: null, pace: null });
-  f.harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "account-pool", enabled: true }] }));
-  f.harness.sdk.stub("system.config", async () => { throw new Error("config unavailable"); });
-  expect((await assess()).report.providers[0]).toMatchObject({ source: null, pace: null });
-  f.harness.sdk.stub("plugins.list", async () => ({ plugins: [] }));
-  expect((await assess()).report.providers[0]).toMatchObject({ sourceKind: "provider", usedPercent: 20 });
-});
-
-it("keeps pooled pins and never uses pooled alternatives for pace fallback", async () => {
-  const f = await fixture();
-  const hostId = "host_example", observedAt = Date.now() - 1000;
-  f.harness.sdk.stub("system.config", async () => ({ primaryHostId: hostId }));
-  f.harness.sdk.stub("threads.get", async () => makeThreadResponse({ projectId: "proj_example", environmentId: "env_parent" }));
-  f.harness.sdk.stub("environments.get", async () => ({ hostId }));
-  f.harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "account-pool", enabled: true }] }));
-  f.harness.sdk.stub("providers.list", async () => ["codex", "claude-code"].map(id => ({ id, pluginId: `provider-${id}` })));
-  let routing = { codex: true, claude: false };
-  f.harness.sdk.stub("plugins.callRpc", async ({ pluginId, method }: { pluginId: string; method: string }) => {
-    if (pluginId === "account-pool") return { routing, parent: null, accepting: false, accounts: [{ status: "exhausted" }] };
-    if (!pluginId.startsWith("provider-")) throw new Error("unavailable");
-    const providerId = pluginId.slice("provider-".length);
-    if (method.endsWith("listResources")) return { resources: [{ id: providerId, providerId, scope: { kind: "host", hostId } }] };
-    return { observedAt, usage: { status: "ok", windows: [{ kind: "weekly", label: "Weekly", model: null,
-      usedPercent: providerId === "codex" ? 90 : 10, resetsAt: new Date(observedAt + 302_400_000).toISOString() }] } };
-  });
-  const eligible = [{ providerId: "codex" }, { providerId: "claude-code" }];
-  await f.write("Pooled pin", undefined, { eligible, pinned: true });
-  expect(await f.start(f.request)).toMatchObject({ threadId: "thr_child", providerPace: { overridden: false,
-    providers: [{ sourceKind: "account-pool", pace: null }, { sourceKind: "provider", usedPercent: 10 }] } });
-  expect(f.spawn).toHaveBeenLastCalledWith(expect.objectContaining({ providerId: "codex" }));
-  const assess = () => assessPace(f.bb, { eligible, orderedFallback: true }, eligible[0], hostId,
-    1.25, new AbortController().signal);
-  expect((await assess()).fallback).toBeUndefined();
-  routing = { codex: false, claude: true };
-  await expect(assess()).rejects.toThrow("No eligible alternative has room");
-  expect(f.spawn).toHaveBeenCalledTimes(1);
-});
-
-it("uses fresh Tokenomos windows, preserves nulls, and falls back per eligible account", async () => {
-  const f = await fixture();
-  const hostId = "host_example";
-  const observedAt = Date.now() - 60_000;
-  const week = 604_800_000;
-  const resetsAt = observedAt + week * (1 - 0.011805555555555555);
-  const window = {
-    key: "Weekly limit", label: "Weekly limit", kind: "weekly", model: null as string | null,
-    usedPercent: 1, resetsAt, asOf: observedAt, elapsedShare: 0.011805555555555555,
-    forecastPercent: 40.76447105788423 as number | null, pace: 0.4076447105788423 as number | null,
-    room: true as boolean | null, stale: false,
-    forecast: { method: "previous-window" as string | null, reason: null as string | null },
-  };
-  const poolWindow = {
-    windowMinutes: 10_080, utilization: 0.52, observedAt, status: null,
-    resetAt: observedAt + Math.round(week * 0.69),
-  };
-  const poolAccount = {
-    id: "pool-example", provider: "claude", enabled: true, status: "ready",
-    limitWindows: [poolWindow], familyWeekly: {} as Record<string, typeof poolWindow>,
-  };
-  const account = (providerId: string, pluginId: string, resourceId: string) => {
-    const source = { pluginId, resourceId };
-    return {
-      providerId, host: null as { id: string } | null, source, sources: [source],
-      status: "ok", observedAt, stale: false, windows: [{ ...window }],
-    };
-  };
-  const claude = account("claude-code", "provider-claude", "resource-example");
-  const codex = account("codex", "provider-codex", "resource-example");
-  claude.sources.push({ pluginId: "provider-claude", resourceId: "native-example" });
-  claude.source = claude.sources[1];
-  let limitsAvailable = true;
-  const accounts = [claude, codex];
-  const calls = vi.fn(async ({ pluginId, method, input }: { pluginId: string; method: string; input: unknown }) => {
-    if (pluginId === "tokenomos") {
-      expect(input).toEqual({ hostId });
-      if (!limitsAvailable) throw new Error("Tokenomos unavailable");
-      return { version: 1, now: observedAt + 60_000, accounts };
-    }
-    if (pluginId === "account-pool") {
-      return { accepting: true, routing: { claude: true, codex: false }, parent: null, accounts: [poolAccount] };
-    }
-    if (method.endsWith("listResources")) {
-      return { resources: [{ id: "resource-example", providerId: pluginId === "provider-claude" ? "claude-code" : "codex", scope: { kind: "host", hostId } }] };
-    }
-    return { observedAt, usage: { status: "ok", windows: [{
-      label: "Weekly limit", kind: "weekly", model: null, usedPercent: 60,
-      resetsAt: new Date(observedAt + week / 2).toISOString(),
-    }] } };
-  });
-  f.harness.sdk.stub("plugins.callRpc", calls);
-  f.harness.sdk.stub("threads.get", async () => makeThreadResponse({ projectId: "proj_example", environmentId: "env_parent" }));
-  f.harness.sdk.stub("environments.get", async () => ({ hostId }));
-  f.harness.sdk.stub("providers.list", async () => [
-    { id: "codex", pluginId: "provider-codex" }, { id: "claude-code", pluginId: "provider-claude" },
-  ]);
-  const eligible = [{ providerId: "codex" }, { providerId: "claude-code", model: "claude-sonnet-example" }];
-  const ordered = { eligible, orderedFallback: true };
-  const preview = () => f.start({ ...f.request, dryRun: true });
-  const assess = () => assessPace(f.bb, ordered, eligible[0], hostId, 1.25, new AbortController().signal);
-  expect(await assess()).toMatchObject({
-    report: { providers: [
-      { sourceKind: "tokenomos", pace: window.pace, forecastPercent: window.forecastPercent },
-      { sourceKind: "tokenomos", pace: window.pace, forecastPercent: window.forecastPercent },
-    ] },
-    summary: expect.stringContaining("40.8% forecast at reset (tokenomos · Weekly limit)"),
-  });
-  expect(calls.mock.calls.filter(([call]) => call.pluginId === "tokenomos")).toHaveLength(1);
-  Object.assign(codex.windows[0], { pace: 5, forecastPercent: 500, room: false });
-  expect(await assess()).toMatchObject({
-    report: { fallback: { fromProviderId: "codex", toProviderId: "claude-code", pace: 5 } },
-  });
-  Object.assign(claude.windows[0], { pace: null, forecastPercent: null, room: null,
-    forecast: { method: null, reason: "no-previous-window" } });
-  await expect(assess()).rejects.toThrow("no-previous-window");
-  await f.write("Pinned Tokenomos reading.", undefined, { eligible, pinned: true });
-  await expect(preview()).rejects.toThrow("Pinned provider codex");
-  Object.assign(codex.windows[0], { pace: null, forecastPercent: null, room: null,
-    forecast: { method: null, reason: "no-previous-window" } });
-  expect(await preview()).toMatchObject({
-    providerPace: { overridden: false, providers: [{ sourceKind: "tokenomos", pace: null }, {}] },
-    build: { spawn: { providerId: "codex" }, brief: expect.stringContaining("unknown forecast: no-previous-window") },
-  });
-
-  calls.mockClear();
-  const unresolved = await assessPace(f.bb, ordered, eligible[0], undefined, 1.25, new AbortController().signal);
-  expect(unresolved.report.providers).toMatchObject([{ source: null, pace: null }, { source: null, pace: null }]);
-  expect(calls).not.toHaveBeenCalled();
-}, 15_000);
 
 it("returns confirmed builder refusals only from v2 and retains legacy error text", async () => {
   const f = await fixture();
@@ -1254,7 +1058,7 @@ it("resolves eligible tiers before the pinned provider check", async () => {
   f.harness.sdk.stub("providers.list", async () => []);
   f.harness.sdk.stub("plugins.callRpc", async () => { throw new Error("Plugin not installed"); });
   f.policy.modelTiers = { sol: "codex/sol-current", opus: "claude-code/opus-current" };
-  await f.write("first", undefined, { eligible: [{ providerId: "codex", tier: "sol" }, { providerId: "claude-code", tier: "opus" }], pinned: true }, false, { tier: "sol" });
+  await f.write("first", undefined, { eligible: [{ providerId: "codex", tier: "sol" }, { providerId: "claude-code", tier: "opus" }], pinned: true, reason: "test" }, false, { tier: "sol" });
   expect(await f.start({ ...f.request, dryRun: true })).toMatchObject({
     build: { spawn: { model: "sol-current" }, providerPolicy: { eligible: [{ providerId: "codex", model: "sol-current" }, { providerId: "claude-code", model: "opus-current" }] } },
   });
@@ -1305,7 +1109,6 @@ if [ "$3" = EXA-404 ]; then printf '%s' '{"ok":false,"error":{"code":"task_not_f
   expect(spawned).not.toHaveProperty("tier");
   const brief = f.mint.mock.calls[0][0].brief;
   expect(brief).toContain(`marker v2 card=EXA-1 role=reader tier=terra effort=medium parent=thr_parent\n\nRole: ${join(f.repo, "docs/roles/reader.md")}\n\n## Dependencies\n- EXA-0: in_progress (not done: this work waits on it)`);
-  expect(brief).toContain("## Provider pace\ncodex:");
   expect(brief).not.toContain("terra-current");
 
   Object.assign(f.policy, { planPartExperimentRole: "reader" });
@@ -1320,34 +1123,18 @@ if [ "$3" = EXA-404 ]; then printf '%s' '{"ok":false,"error":{"code":"task_not_f
   expect(await f.start({ ...f.request, args })).toMatchObject({ experimentArm: "B", threadId: "thr_child" });
 
   used = 96;
-  expect(await f.v2({ args: planned })).toMatchObject({ outcome: "refused", reasonCode: "quota_exhausted" });
-  expect(await f.v2({ args })).toMatchObject({ outcome: "refused", reasonCode: "quota_exhausted", retryable: true, message: "codex weekly quota is 96% used (limit 95%). Retry after the window resets or choose another tier." });
+  expect(await f.v2({ args: planned, dryRun: true })).toMatchObject({ outcome: "success" });
   used = 90; extra = 96;
-  // The 90% window has the higher pace; the limit still applies to the fuller 96% window.
-  expect(await f.v2({ args })).toMatchObject({ outcome: "refused", reasonCode: "quota_exhausted", message: expect.stringContaining("96% used (limit 95%)") });
+  expect(await f.v2({ args, dryRun: true })).toMatchObject({ outcome: "success" });
   expect(await f.v2({ args: ["--card", "EXA-404", ...args.slice(2)] })).toMatchObject({ outcome: "refused", reasonCode: "card_not_found", retryable: false });
   f.policy.templateFile = "";
-  expect(await f.v2({ args })).toMatchObject({ outcome: "refused", reasonCode: "invalid_builder_config", message: expect.stringContaining("set templateFile") });
-  expect(f.mint).toHaveBeenCalledTimes(3);
-  expect(await f.report({ events: true })).toMatchObject({
-    projects: [{ experimentArms: [
-      { arm: "B", planPartRequested: false, starts: 1, refusals: 2 },
-      { arm: "B", planPartRequested: true, starts: 1, refusals: 1 },
-    ] }],
-    experimentEvents: [
-      { arm: "B", card: "EXA-1", planPartRequested: false, reason: "quota_exhausted", childThreadId: null },
-      { arm: "B", card: "EXA-1", planPartRequested: false, reason: "quota_exhausted", childThreadId: null },
-      { arm: "B", card: "EXA-1", planPartRequested: true, reason: "quota_exhausted", childThreadId: null },
-      { arm: "B", card: "EXA-1", planPartRequested: false, reason: "success", childThreadId: "thr_child" },
-      { arm: "B", card: "EXA-1", planPartRequested: true, reason: "success", childThreadId: "thr_child" },
-    ],
-  });
+  expect(await f.v2({ args })).toMatchObject({ outcome: "refused", reasonCode: "invalid_builder_config" });
   expect(await f.report({ events: true })).not.toHaveProperty("selectionEvents");
   expect(f.harness.sdk.callsTo("plugins.callRpc").some(([arg]) =>
     typeof arg === "object" && arg !== null && "input" in arg &&
     typeof arg.input === "object" && arg.input !== null && "roomFor" in arg.input)).toBe(false);
   const events = (await f.report({ events: true })).events ?? [];
-  expect(events.map(event => [event.reason, event.card])).toEqual(expect.arrayContaining([["quota_exhausted", "EXA-1"], ["card_not_found", "EXA-404"]]));
+  expect(events.map(event => [event.reason, event.card])).toEqual(expect.arrayContaining([["card_not_found", "EXA-404"]]));
   f.policy.templateFile = ".bb/brief.md";
   f.harness.sdk.stub("system.config", async () => ({ primaryHostId: "host_example" }));
   f.harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "account-pool", enabled: true }] }));
@@ -1357,9 +1144,7 @@ if [ "$3" = EXA-404 ]; then printf '%s' '{"ok":false,"error":{"code":"task_not_f
       accepting: false, accounts: [{ provider: "codex", enabled: true, status: "exhausted" }] };
     throw new Error("unavailable");
   });
-  expect(await f.start({ ...f.request, args })).toMatchObject({ threadId: "thr_child", providerPace: {
-    providers: [{ providerId: "codex", sourceKind: "account-pool", pace: null, usedPercent: null }],
-  } });
+  expect(await f.start({ ...f.request, args })).toMatchObject({ threadId: "thr_child" });
 });
 
 async function recapFixture(mode: "script" | "card", templateRules: Record<string, unknown> = {}, enforceActiveCards = false, cardAdmissionRequired = false, templateBody = "{task}\n") {
@@ -1496,7 +1281,7 @@ it("starts a staffed Card launch from its bound brief and records the child befo
     selected: { revision: "catalog-example", primary, equivalents: [] },
     hooks,
   };
-  await expect(f.start(f.request, undefined, true, staffed)).resolves.toMatchObject({ dryRun: false, threadId: "thr_child", providerPace: { providers: [{ sourceKind: "account-pool", pace: null }] } });
+  await expect(f.start(f.request, undefined, true, staffed)).resolves.toMatchObject({ dryRun: false, threadId: "thr_child" });
   expect(f.mint).toHaveBeenCalledWith(expect.objectContaining({ brief: expect.stringContaining("Read /tmp/example/evidence.md"), verifiedCardAdmission: true }));
   expect(discovery).toHaveBeenCalledWith(expect.objectContaining({ providerId: "codex", hostId: "host_example", preferCached: false }));
   expect(hooks.beforeAdmission).toHaveBeenCalledWith({ catalogRevision: "catalog-example", actual: { ...primary, tier: "standard" } });
@@ -1533,6 +1318,7 @@ it("resolves a Script builder's staffed v2 tier to the discovered family version
   const hooks = { beforeAdmission: vi.fn(async () => {}), child: vi.fn(), attached: vi.fn() };
   const staffed: StaffedLaunch = {
     protocol: 2, tier: "standard", expectedHostId: "host_example", hooks,
+    selectionNote: "## Provider selection\n\nProvider selection: host host_example; selected tuple: codex / gpt-6.2-sol / medium.",
     binding: { attemptId: "attempt_example", projectId: f.request.projectId, taskId: f.card.task.id,
       roundId: "round_example", roundRevision: 1, role: "executor", parentThreadId: f.request.parentThreadId,
       kind: "automatic", selection: { strength: "strong", effort: "medium" }, builderInputs: { task: "Build the change" } },
@@ -1542,13 +1328,14 @@ it("resolves a Script builder's staffed v2 tier to the discovered family version
     false, { tier: "standard", reasoningLevel: "medium" });
   expect(await f.start(f.request, undefined, true, staffed)).toMatchObject({ dryRun: false, threadId: "thr_child" });
   expect(f.spawn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ providerId: "codex", model: primary.modelId }));
+  expect(f.mint).toHaveBeenCalledWith(expect.objectContaining({ brief: expect.stringContaining("Bound tier.\n\n## Provider selection\n\nProvider selection:") }));
   await f.write("Explicit model.", undefined, { eligible: [{ providerId: "codex", tier: "standard" }] },
     false, { model: "gpt-6.1-sol", reasoningLevel: "medium" });
   await expect(f.start(f.request, undefined, true, staffed)).rejects.toMatchObject({ reasonCode: "model_not_current" });
   expect(f.mint).toHaveBeenCalledOnce();
 });
 
-it("uses the pace engine only for verified same-ceiling and same-effort profile equivalents", async () => {
+it("selects only authorized same-ceiling and same-effort profile equivalents", async () => {
   const f = await recapFixture("card", { roles: { executor: { tiers: ["standard", "alternate"] } } }, false, false, "{task}\n\n{roleGrants}");
   f.policy.modelTiers.alternate = "claude-code/model-alternate";
   f.harness.sdk.stub("threads.get", async () => makeThreadResponse({ projectId: f.request.projectId, environmentId: "env_example" }));
@@ -1562,19 +1349,15 @@ it("uses the pace engine only for verified same-ceiling and same-effort profile 
   f.harness.sdk.stub("providers.list", async () => [primary, equivalent].map(tuple => ({
     id: tuple.providerId, pluginId: `provider-${tuple.providerId}`,
   })));
-  const observedAt = Date.now() - 1000;
-  f.harness.sdk.stub("plugins.callRpc", async ({ pluginId, method }: { pluginId: string; method: string }) => {
+  f.harness.sdk.stub("system.providerStates", async () => ({ providers: [primary, equivalent].map(row => ({ providerId: row.providerId, status: "ready" })) }));
+  f.harness.sdk.stub("plugins.callRpc", async ({ method }: { method: string }) => {
     if (method === "config.get") return roleCatalog("executor");
     if (method === "taskThreadsAttach") return { threadId: "thr_child" };
-    if (!pluginId.startsWith("provider-")) throw new Error("Usage plugin unavailable");
-    const providerId = pluginId.slice("provider-".length);
-    if (method.endsWith("listResources")) {
-      return { resources: [{ id: providerId, providerId, scope: { kind: "host", hostId: "host_example" } }] };
+    if (method === "limits.preferred.v1") {
+      const row = { providerId: equivalent.providerId, route: "direct", state: "ready", score: 1, observedAt: Date.now() - 10, validUntil: Date.now() + 10000 };
+      return { version: 1, hostId: "host_example", now: Date.now(), preferred: row, providers: [row] };
     }
-    return { observedAt, usage: { status: "ok", windows: [{
-      kind: "weekly", label: "Weekly limit", usedPercent: providerId === "codex" ? 85 : 12,
-      resetsAt: new Date(observedAt + 302_400_000).toISOString(), model: null,
-    }] } };
+    throw new Error("Unavailable");
   });
   const hook = vi.fn();
   const staffed: StaffedLaunch = {
@@ -1586,17 +1369,38 @@ it("uses the pace engine only for verified same-ceiling and same-effort profile 
     selected: { revision: "catalog-example", primary, equivalents: [{ ...equivalent, effort: "high" }] },
     hooks: { beforeAdmission: hook, child: () => {}, attached: () => {} },
   };
-  await expect(f.start(f.request, undefined, true, staffed)).rejects.toMatchObject({ code: "no_valid_equivalent" });
-  expect(f.mint).not.toHaveBeenCalled();
-  expect(await f.report({ events: true })).not.toHaveProperty("roleGrantEvents");
+  await expect(f.start(f.request, undefined, true, staffed)).resolves.toMatchObject({ threadId: "thr_child" });
+  expect(hook).toHaveBeenLastCalledWith(expect.objectContaining({ actual: { ...primary, tier: "standard" } }));
   staffed.selected.equivalents = [equivalent];
-  await expect(f.start(f.request, undefined, true, staffed)).resolves.toMatchObject({
-    providerPace: { fallback: { fromProviderId: "codex", toProviderId: "claude-code" } },
+  await expect(f.start(f.request, undefined, true, staffed)).resolves.toMatchObject({ threadId: "thr_child" });
+  expect(hook).toHaveBeenLastCalledWith(expect.objectContaining({ actual: { ...equivalent, tier: "alternate" } }));
+  expect(f.mint).toHaveBeenLastCalledWith(expect.objectContaining({ brief: expect.stringContaining("Selected tuple: claude-code") }));
+  f.harness.sdk.stub("system.providerStates", async () => { throw new Error("temporarily unavailable"); });
+  f.harness.sdk.stub("plugins.callRpc", async ({ method }: { method: string }) => {
+    if (method === "config.get") return roleCatalog("executor");
+    if (method === "taskThreadsAttach") return { threadId: "thr_child" };
+    throw new Error("Unavailable");
   });
-  expect(hook).toHaveBeenCalledWith(expect.objectContaining({ actual: { ...equivalent, tier: "alternate" } }));
-  expect((await f.report({ events: true })).roleGrantEvents).toMatchObject([
-    { reasonCode: "role_grants_missing", operation: "start", tier: "alternate" },
-  ]);
+  await expect(f.start(f.request, undefined, true, staffed)).resolves.toMatchObject({ threadId: "thr_child" });
+  expect(hook).toHaveBeenLastCalledWith(expect.objectContaining({ actual: { ...primary, tier: "standard" } }));
+
+  const local = { providerId: "local-models", modelId: "local/example/model:Q4", effort: "medium" };
+  f.policy.modelTiers.standard = `local-models/${local.modelId}`;
+  staffed.selected.primary = local;
+  staffed.selected.equivalents = [];
+  f.harness.sdk.stub("system.config", async () => ({ primaryHostId: "host_example" }));
+  f.harness.sdk.stub("providers.models", async () => ({ models: [{ id: local.modelId, reasoningDiscovery: "known", supportedReasoningEfforts: [{ reasoningEffort: "medium" }] }] }));
+  let free = false;
+  f.harness.sdk.stub("plugins.callRpc", async ({ method }: { method: string }) => {
+    if (method === "config.get") return roleCatalog("executor");
+    if (method === "taskThreadsAttach") return { threadId: "thr_child" };
+    if (method === "localModelReadiness" && free) return { ok: true, data: { state: "ready", reasonCode: null } };
+    throw new Error("Unavailable");
+  });
+  await expect(f.start(f.request, undefined, true, staffed)).rejects.toMatchObject({ reasonCode: "capacity_unavailable" });
+  free = true;
+  await expect(f.start(f.request, undefined, true, staffed)).resolves.toMatchObject({ threadId: "thr_child" });
+  expect(hook).toHaveBeenLastCalledWith(expect.objectContaining({ actual: { ...local, tier: "standard" } }));
 });
 
 const pendingRecap = {
@@ -2353,7 +2157,7 @@ it("records one staffed event through the real v2 handler, including a lost resp
       },
     } as StaffedLaunch);
     if (loseReply) throw new Error("reply lost");
-  }, createQuotaHoldNotices(f.bb, db), () => true, () => false);
+  }, () => true, () => false);
   const input = { attemptId: "attempt_v2" };
   const first = await open().start("automatic", input, workBoardCaller());
   expect(first).toMatchObject({ status: "started", threadId: "thr_child" });

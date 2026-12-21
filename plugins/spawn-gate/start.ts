@@ -15,7 +15,7 @@ import { invalidBranch, isBuilderBranch } from "./branch";
 import { approvedVersion, buildFromCard, parseTemplate, referenceForPart } from "./card";
 import { experimentArm, type ExperimentAssignment } from "./experiment";
 import type { createMetrics } from "./metrics";
-import { assessPace, defaultPaceThreshold, paceReport, providerPolicy, quotaRouting } from "./pace";
+import { paceReport, providerPolicy } from "./pace";
 import { selectCandidate } from "./selection";
 import { cloudFamily, localModelIdentity, localProvider } from "./model-families";
 import { placeOnMachine, requireHeavySlots, requireProviderReady, resolveMachine } from "./placement";
@@ -173,7 +173,7 @@ export async function readProcessInstructions(source: ProcessSource, path: strin
 }
 
 export function createStart(bb: BbPluginApi, mint: (request: { projectId: string; parentThreadId: string; brief: string; experiment?: ExperimentAssignment; activeCardAttemptId?: string; verifiedCardAdmission?: boolean }) => Promise<{ prompt: string; token: string }>, policy: (id: string) => { method: string; script: string; remote: string; branch: string; machine: string; modelTiers: ModelTiers; templateFile: string; planPartExperimentRole?: string }, revoke: (token: string) => void, { record, recordRoleGrantEvent, recordSelection, assignStaffedExperiment, recordStaffedSuccess, recordStaffedRefusal }: Pick<Awaited<ReturnType<typeof createMetrics>>, "record" | "recordRoleGrantEvent" | "recordSelection">
-    & Partial<Pick<Awaited<ReturnType<typeof createMetrics>>, "assignStaffedExperiment" | "recordStaffedSuccess" | "recordStaffedRefusal">>, resolveSource: ResolveProcessSource, paceThreshold = async () => defaultPaceThreshold, ledger?: ReturnType<typeof createActiveCardLedger>) {
+    & Partial<Pick<Awaited<ReturnType<typeof createMetrics>>, "assignStaffedExperiment" | "recordStaffedSuccess" | "recordStaffedRefusal">>, resolveSource: ResolveProcessSource, _legacyThreshold?: () => Promise<number>, ledger?: ReturnType<typeof createActiveCardLedger>) {
   const activeCards = createActiveCards(bb.sdk);
   const controller = new AbortController();
   bb.onDispose(() => controller.abort());
@@ -296,7 +296,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         }
         request.args = staffingArgs(binding, card.task.key, staffedTier, staffed.selected.primary.effort);
       }
-      let sourceBranch: string, build: Build, quotaLimit: number | undefined;
+      let sourceBranch: string, build: Build;
       let missingRoleGrants: Awaited<ReturnType<typeof buildFromCard>>["missingRoleGrants"];
       if (rules.method === "card") {
         if (!source || !rules.templateFile) throw new StartRefusal("invalid_builder_config", "Card mode reads templateFile from the Project Instructions clone. Enable Project Instructions for this project and set templateFile.");
@@ -346,7 +346,6 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         const validated = buildSchema.safeParse(card.build);
         if (!validated.success) throw new StartRefusal("invalid_builder_output", validated.error.message);
         build = validated.data;
-        quotaLimit = card.quotaLimit;
         missingRoleGrants = card.missingRoleGrants;
       } else {
         const separator = request.args.indexOf("--");
@@ -492,7 +491,6 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         }
         // Only Card mode supplies a structured, independently checked role tier ceiling.
         // Script mode keeps its role policy, but cannot substitute a different tier.
-        if (rules.method === "card") build.providerPolicy.orderedFallback = true;
       }
       const eligible = build.providerPolicy?.eligible.find(item => item.providerId === selected);
       if (build.providerPolicy && (!eligible || (build.providerPolicy.pinned && eligible.model !== build.spawn.model))) {
@@ -522,7 +520,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         target.hostId = hostId;
       }
       let executionHostId: string | undefined;
-      let providerPace: z.infer<typeof paceReport> | undefined, peaks: Record<string, number | null> = {};
+      let providerPace: z.infer<typeof paceReport> | undefined;
       if (build.providerPolicy && selected) {
         reason = "host_error";
         let hostId: string | null | undefined = host?.id ?? defaultHost;
@@ -542,11 +540,14 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         if (staffed) {
           const route = target?.type === "reuse" ? { environmentId: target.environmentId }
             : { projectId: request.projectId, hostId: hostId ?? (await bb.sdk.system.config()).primaryHostId ?? undefined };
-          if (await validateTuple(bb, staffed.selected.primary, route, signal) !== "available") {
+          const primaryStatus = await validateTuple(bb, staffed.selected.primary, route, signal);
+          signal.throwIfAborted();
+          if (primaryStatus !== "available") {
             throw new StaffingRefusal("profile_invalid", "The selected model or effort is unavailable on the execution host.");
           }
           const alternatives = build.providerPolicy.pinned ? [] : await Promise.all(staffed.selected.equivalents.map(async tuple =>
             alternateBuilds.has(tuple.providerId) && await validateTuple(bb, tuple, route, signal) === "available" ? tuple : undefined));
+          signal.throwIfAborted();
           const choices = [staffed.selected.primary, ...alternatives.filter(tuple => tuple !== undefined)];
           // Supply exactly the tuples verified above. A second entry for a
           // provider must never shadow the same provider's validated model.
@@ -564,21 +565,19 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
           throw new StartRefusal("reason_required", "Give a reason for selecting the review author's provider.");
         }
         let selectionNote = "";
-        if (!staffed && rules.method !== "card" && !pacePolicy.pinned && (pacePolicy.eligible.length > 1 || !!reviewAuthor)) {
+        if ((!staffed && rules.method !== "card" && (pacePolicy.eligible.length > 1 || !!reviewAuthor || selected === localProvider) || staffed && staffed.protocol !== 2 && (staffed.selected.equivalents.length > 0 || selected === localProvider) && rules.method === "card") && (!pacePolicy.pinned || !!staffed && selected === localProvider)) {
           const deadline = AbortSignal.any([signal, AbortSignal.timeout(8_000)]);
-          const [routing, primaryHost, providerStates] = await Promise.all([
-            quotaRouting(bb, hostId ?? undefined, deadline),
+          const [primaryHost, providerStates] = await Promise.all([
             Promise.resolve().then(() => bb.sdk.system.config()).then(config => config.primaryHostId).catch(() => undefined),
-            hostId ? Promise.resolve().then(() => bb.sdk.system.providerStates({ hostId, signal: deadline })).catch(() => null) : null,
+            !staffed && hostId ? Promise.resolve().then(() => bb.sdk.system.providerStates({ hostId, signal: deadline })).catch(() => null) : null,
           ]);
           const placement = target?.type === "reuse" ? { environmentId: target.environmentId }
             : { projectId: request.projectId, hostId: hostId ?? undefined };
           const candidates = await Promise.all(pacePolicy.eligible.map(async entry => {
             const providerId = entry.providerId;
             const sameProvider = providerId === selected;
-            const requestedModel = sameProvider ? build.spawn.model ?? entry.model : entry.model;
-            const effort = sameProvider ? build.spawn.reasoningLevel ?? entry.reasoningLevel : entry.reasoningLevel;
-            const route = routing(entry);
+            const requestedModel = staffed ? entry.model : sameProvider ? build.spawn.model ?? entry.model : entry.model;
+            const effort = staffed ? entry.reasoningLevel : sameProvider ? build.spawn.reasoningLevel ?? entry.reasoningLevel : entry.reasoningLevel;
             const states = providerStates?.providers.filter(provider => provider.providerId === providerId);
             const models = hostId && states?.length === 1 && states[0].status === "ready"
               ? await Promise.resolve().then(() => bb.sdk.providers.models({ ...placement, providerId, preferCached: false, signal: deadline })).catch(() => null)
@@ -591,97 +590,67 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
             const device = isLocal && modelId ? localModelIdentity(modelId)?.device : undefined;
             return { providerId, modelId: modelId ?? "", effort, hostId: hostId ?? undefined,
               familyKey: modelId ? cloudFamily(providerId, modelId)?.familyKey : undefined,
-              route: !isLocal && route !== "unknown" ? route : undefined,
-              local: device && primaryHost ? { hostId: primaryHost, device } : undefined,
-              available: !!model && (!effort || (model.reasoningDiscovery === "known" &&
+              local: device && primaryHost && primaryHost === hostId ? { hostId: primaryHost, device } : undefined,
+              available: !!staffed || !!model && (!effort || (model.reasoningDiscovery === "known" &&
                 model.supportedReasoningEfforts.some(item => item.reasoningEffort === effort))),
             };
           }));
-          const decision = await selectCandidate(bb, candidates, signal, Date.now, Math.random, reviewAuthor);
+          const defaultFirst = [...candidates].sort((a, b) => Number(b.providerId === selected) - Number(a.providerId === selected));
+          const decision = await selectCandidate(bb, defaultFirst, signal, Date.now, Math.random, reviewAuthor);
           const base = { projectId: request.projectId, parentThreadId: request.parentThreadId,
             card: cardScope?.cardKey ?? null, sourceCommit, attemptId: request.workBoardLaunchId ?? null,
             operation: request.dryRun ? "dry-run" as const : "start" as const,
             evidenceAt: decision.evidenceAt, candidates: decision.evidence,
           };
           if (decision.state === "held") {
-            reason = decision.reasonCode;
-            recordSelection({ ...base, state: "held", reasonCode: decision.reasonCode, selected: null });
-            throw new StartRefusal(decision.reasonCode, "No eligible provider has verified quota room or a free local-model slot. Retry the same start later.");
+            const holdCode = candidates.some(candidate => candidate.providerId !== localProvider) ? "provider_not_ready" : "capacity_unavailable";
+            reason = holdCode;
+            recordSelection({ ...base, state: "held", reasonCode: holdCode, selected: null });
+            throw new StartRefusal(holdCode, "No eligible provider or local-model slot is ready. Retry the same start later.", true);
           }
+          selectionNote = `\n\n## Provider selection\n\nProvider selection: host ${decision.diagnostics.hostId ?? "unverified"}; returned order ${decision.diagnostics.returnedOrder.join(", ") || "none"}; eligible order ${decision.diagnostics.eligibleOrder.join(", ") || "none"}; advice ${decision.diagnostics.discarded ?? "usable"}.`;
           const winner = decision.candidate;
+          selectionNote += `\nSelected tuple: ${winner.providerId} / ${winner.modelId} / ${winner.effort ?? "default"}.`;
           const authorFallback = winner.providerId === reviewAuthor;
-          if (authorFallback) selectionNote = `\nReview author provider selected: other providers lack confirmed readiness. Tuple: ${winner.providerId} / ${winner.modelId} / ${winner.effort ?? "default"}.`;
+          if (authorFallback) selectionNote += `\nReview author provider selected: other providers lack confirmed readiness. Tuple: ${winner.providerId} / ${winner.modelId} / ${winner.effort ?? "default"}.`;
           recordSelection({ ...base, state: "selected", reasonCode: authorFallback ? "author_fallback" : decision.reasonCode,
             ...(authorFallback ? { selectionReason: "other providers lack confirmed readiness" } : {}),
             selected: { providerId: winner.providerId, modelId: winner.modelId,
               hostId: winner.hostId ?? null, device: winner.local?.device ?? null, reasoningLevel: winner.effort ?? null } });
+          if (staffed && winner.providerId !== selected) {
+            const alternate = alternateBuilds.get(winner.providerId);
+            if (alternate) {
+              actualTier = alternate.tier;
+              missingRoleGrants = alternate.card.missingRoleGrants;
+              build.brief = alternate.card.build.brief;
+              build.spawn.title = alternate.card.build.spawn.title;
+              build.spawn.permissionMode = buildSchema.parse(alternate.card.build).spawn.permissionMode;
+              staffingFallback = selectionNote.trim();
+            }
+          }
           if (winner.providerId !== selected) delete build.spawn.serviceTier;
           selected = build.spawn.providerId = winner.providerId;
           build.spawn.model = winner.modelId;
           if (winner.effort === undefined) delete build.spawn.reasoningLevel;
           else build.spawn.reasoningLevel = winner.effort;
           pacePolicy = { ...pacePolicy, eligible: [{ providerId: selected, model: winner.modelId,
-            reasoningLevel: winner.effort }], orderedFallback: false };
+            reasoningLevel: winner.effort }] };
         }
-        reason = "over_pace";
-        const threshold = await paceThreshold();
-        const { report, summary, fallback, ...measured } = await assessPace(bb, pacePolicy, { providerId: selected, model: build.spawn.model },
-          hostId ?? undefined, threshold, signal).catch((error: unknown) => {
-          if (staffed && !build.providerPolicy?.pinned && error instanceof StartRefusal && error.reasonCode === "over_pace") {
-            throw new StaffingRefusal("no_valid_equivalent", "No approved equivalent has confirmed quota room.");
-          }
-          throw error;
-        });
+        if (pacePolicy.pinned && !pacePolicy.reason?.trim()) {
+          throw new StartRefusal("reason_required", "Give a reason for selecting a provider.");
+        }
         if (reviewAuthor && pacePolicy.pinned && selected === reviewAuthor) {
           const pinReason = pacePolicy.reason!.trim();
-          selectionNote = `\nReview author provider pinned: ${pinReason}. Tuple: ${selected} / ${build.spawn.model ?? "default"} / ${build.spawn.reasoningLevel ?? "default"}.`;
+          selectionNote = `\n\n## Provider selection\n\nReview author provider pinned: ${pinReason}. Tuple: ${selected} / ${build.spawn.model ?? "default"} / ${build.spawn.reasoningLevel ?? "default"}.`;
           recordSelection({ projectId: request.projectId, parentThreadId: request.parentThreadId,
             card: cardScope?.cardKey ?? null, sourceCommit, attemptId: request.workBoardLaunchId ?? null,
             operation: request.dryRun ? "dry-run" : "start", evidenceAt: Date.now(), candidates: [],
             state: "selected", reasonCode: "author_pin", selectionReason: pinReason,
             selected: { providerId: selected, modelId: build.spawn.model ?? "", hostId: hostId ?? null, device: null, reasoningLevel: build.spawn.reasoningLevel ?? null } });
         }
-        if (staffed && !fallback && !report.overridden && staffed.selected.equivalents.length &&
-          (report.providers.find(item => item.providerId === selected)?.pace ?? 0) >= threshold) {
-          throw new StaffingRefusal("no_valid_equivalent", "No approved equivalent can run for this role at the same ceiling and effort.");
-        }
-        if (staffed) delete report.notice;
-        providerPace = report;
-        peaks = measured.peaks;
-        let overrideNote = "";
-        if (report.override) {
-          const { providerId, pace, threshold, reason } = report.override;
-          const quotedReason = reason.split(/\r\n|[\r\n]/).map(line => `> ${line}`).join("\n");
-          overrideNote = `\nPace override for pinned ${providerId} at ${pace.toFixed(2)} (threshold ${threshold.toFixed(2)}).\n${quotedReason}`;
-        } else if (report.overridden) {
-          overrideNote = "\nPace override accepted for the requested provider.";
-        }
-        let fallbackNote = "";
-        if (fallback && report.fallback) {
-          build.spawn.providerId = fallback.providerId;
-          build.spawn.model = fallback.model;
-          build.spawn.reasoningLevel = fallback.reasoningLevel;
-          delete build.spawn.serviceTier;
-          const { fromProviderId, toProviderId, pace, threshold } = report.fallback;
-          fallbackNote = `\nSelected ${toProviderId} because ${fromProviderId} reached pace ${pace.toFixed(2)} (threshold ${threshold.toFixed(2)}).`;
-          const alternate = alternateBuilds.get(toProviderId);
-          if (staffed && alternate) {
-            actualTier = alternate.tier;
-            quotaLimit = alternate.card.quotaLimit;
-            missingRoleGrants = alternate.card.missingRoleGrants;
-            build.brief = alternate.card.build.brief;
-            build.spawn.title = alternate.card.build.spawn.title;
-            build.spawn.permissionMode = buildSchema.parse(alternate.card.build).spawn.permissionMode;
-            staffingFallback = fallbackNote.trim();
-          }
-        }
-        build.brief = briefInput.parse(`${build.brief}\n\n## Provider pace\n${summary}${overrideNote}${fallbackNote}${selectionNote}`);
+        if (selectionNote) build.brief = briefInput.parse(`${build.brief}${selectionNote}`);
       }
-      const used = build.spawn.providerId ? peaks[build.spawn.providerId] : undefined;
-      if (quotaLimit !== undefined && used != null && used >= quotaLimit) {
-        reason = "quota_exhausted";
-        throw new StartRefusal("quota_exhausted", `${build.spawn.providerId} weekly quota is ${Math.round(used)}% used (limit ${quotaLimit}%). Retry after the window resets or choose another tier.`);
-      }
+      if (staffed?.protocol === 2 && staffed.selectionNote) build.brief = briefInput.parse(`${build.brief}\n\n${staffed.selectionNote}`);
       if (host) {
         reason = "host_error";
         await requireProviderReady(bb.sdk, host, build.spawn.providerId, signal);
@@ -832,7 +801,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
       return { dryRun: false as const, ...common, threadId, ...(result ? { attachment: result } : {}) };
     };
     const isHold = (error: unknown) => error instanceof StaffingV2Hold ||
-      (error instanceof StartRefusal && (error.reasonCode.startsWith("project_active_card_") || error.reasonCode === "quota_unavailable" ||
+      (error instanceof StartRefusal && (error.reasonCode.startsWith("project_active_card_") || ["provider_not_ready", "capacity_unavailable"].includes(error.reasonCode) ||
         ["reason_required", "builder:reason_required"].includes(error.reasonCode)));
     const startedOrUnknown = () => {
       const row = attemptId ? ledger?.get(attemptId) : undefined;
@@ -854,7 +823,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
       return result;
     } catch (failure) {
       const error = ledger && failure instanceof WorkBoardReadError ? admissionUnavailable() : failure;
-      if (error instanceof StartRefusal && error.reasonCode.startsWith("project_active_card_")) reason = error.reasonCode;
+      if (error instanceof StartRefusal && (error.reasonCode.startsWith("project_active_card_") || error.reasonCode === "reason_required")) reason = error.reasonCode;
       const authorityRefusal = error instanceof StartRefusal && (isCardParentRefusal(error) || isCardAdmissionRefusal(error));
       if (error instanceof StartRefusal && (authorityRefusal || error.reasonCode === "builder:invalid_scope")) reason = error.reasonCode;
       if (tracked) {
@@ -879,7 +848,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         throw error;
       }
       if (error instanceof StartRefusal && (enteredMint || signal.aborted ||
-        (!structured && error.reasonCode !== "quota_unavailable" && !error.reasonCode.startsWith("project_active_card_")))) throw new Error(error.message);
+        (!structured && !["provider_not_ready", "capacity_unavailable"].includes(error.reasonCode) && !error.reasonCode.startsWith("project_active_card_")))) throw new Error(error.message);
       throw error;
     } finally {
       if (queues.get(request.projectId) === next) queues.delete(request.projectId);

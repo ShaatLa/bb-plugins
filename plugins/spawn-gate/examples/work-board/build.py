@@ -112,7 +112,7 @@ def role_route(config, role, excluded, provider, model, reason):
         eligible += [item for item in candidates if item["providerId"] == excluded]
     if not eligible:
         raise Refusal("no_eligible_provider", "Configure an eligible reviewer provider distinct from the author's.")
-    policy = {"eligible": [{"providerId": item["providerId"], "model": item["model"]} for item in eligible]}
+    policy = {"eligible": eligible}
     if author_fallback and any(item["providerId"] == excluded for item in eligible):
         policy["reviewAuthorFallback"] = excluded
     if provider:
@@ -126,8 +126,6 @@ def role_route(config, role, excluded, provider, model, reason):
                 return item, policy
         choices = ", ".join(f'{item["providerId"]} ({item["model"]})' for item in eligible)
         raise Refusal("provider_not_allowed", f"Choose an eligible provider and model for {role}: {choices}.")
-    if len(eligible) > 1 and os.environ.get("BB_SPAWN_GATE_ORDERED_FALLBACK") == "1":
-        policy = {**policy, "eligible": eligible, "orderedFallback": True}
     return eligible[0], policy
 
 
@@ -215,12 +213,18 @@ def main():
     parser.add_argument("--model", action="append")
     parser.add_argument("--reason", action="append")
     args = parser.parse_args()
-    for option in (args.provider, args.model, args.reason):
+    for option in (args.provider, args.model):
         if option is not None and (len(option) != 1 or not option[0].strip()):
             parser.error(None)
+    if args.reason is not None and len(args.reason) != 1:
+        parser.error(None)
     provider = args.provider[0] if args.provider else None
     model = args.model[0] if args.model else None
     reason = args.reason[0].strip() if args.reason else None
+    if provider and not reason:
+        raise Refusal("reason_required", "Give a reason for selecting a provider.")
+    if args.reason is not None and not reason:
+        parser.error(None)
     if (model is not None or reason is not None) and not provider:
         parser.error(None)
     if reason and len(reason.encode("utf-16-le")) // 2 > 2000:

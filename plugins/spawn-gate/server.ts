@@ -13,7 +13,6 @@ import type { ExperimentAssignment } from "./experiment";
 import { registerGateCli } from "./cli";
 import { createMetrics, reportContract } from "./metrics";
 import { createRetention } from "./retention";
-import { defaultPaceThreshold } from "./pace";
 import { createProcessSourceResolver, isProcessPath, type ProcessSource } from "./process-source";
 import { invalidRemote, isBuilderRemote } from "./remote";
 import { briefInput, createStart, machineSetting, readProcessInstructions, startInput, startOutput, startV2, startV2Input, startV2Output } from "./start";
@@ -26,10 +25,8 @@ import { createStaffingV2, requireWorkBoard as requireStaffingPeer, StaffingV2Ho
 import { catalogV2, gateCapabilitiesV2, capabilitiesV2Input, startV2Output as staffingV2StartOutput,
   outcomeV2Output as staffingV2OutcomeOutput, staffMethodsV2, requestedEffort, strength } from "./staffing-v2-wire";
 import { createStrengthCatalog, strengthCatalogInput, strengthSettings, strengthWrite, strengthWriteResult } from "./strength-catalog";
-import { choosePair, discoverPair, type ModelReads } from "./staffing-v2-selection";
+import { choosePair, discoverPair, recheckLocal, type ModelReads } from "./staffing-v2-selection";
 import { createFamilyNotices } from "./family-notices";
-import { createQuotaHoldNotices } from "./quota-hold-notices";
-import { selectCandidate } from "./selection";
 import { assertNoSecretsInValue } from "./secret-guard";
 import { resolveMachine } from "./placement";
 
@@ -98,11 +95,6 @@ export default async function plugin(bb: BbPluginApi) {
       description: "Enable after both peers are installed and previous staffing attempts are reconciled." },
     catalogManagerThreadId: { type: "string", label: "Host catalog manager thread ID", default: "",
       experimental_schema: z.string().regex(/^(?:thr_[a-z0-9]+)?$/) },
-    paceThreshold: {
-      type: "number", label: "Weekly provider pace threshold", default: defaultPaceThreshold,
-      description: "At this ratio or higher, apply the role's provider pace fallback or refusal policy.",
-      experimental_schema: z.number().min(1),
-    },
   });
   let config = await bb.storage.kv.get<Record<string, string | number | boolean>>("project-settings-v1") ?? {};
   // Writes validate the map, so only a hand-edited store can fail to parse; the rule is then off for that project.
@@ -307,7 +299,7 @@ Use the configured workflow. Changing gate settings to get a child started chang
     const values = await writeProject(projectId, { [key]: value });
     return { [key]: values[key] };
   };
-  const start = createStart(bb, mint, policy, revoke, metrics, enrollment.resolve, async () => (await settings.get()).paceThreshold, ledger);
+  const start = createStart(bb, mint, policy, revoke, metrics, enrollment.resolve, undefined, ledger);
   bb.agents.configure(({ project, thread }) => ({ skills: ["spawn-gate"], tools: [...profiles.managerTools(project.id, thread.id),
     ...(/^proj_[a-z0-9]+$/.test(project.id) ? ["spawn_gate_strength_write"] : [])] }));
   // A prior activation can have persisted admission without claiming dispatch.
@@ -351,8 +343,6 @@ Use the configured workflow. Changing gate settings to get a child started chang
   });
   const familyNotices = createFamilyNotices(bb, db);
   familyNotices.start();
-  const quotaHoldNotices = createQuotaHoldNotices(bb, db);
-  quotaHoldNotices.start();
   async function staffingRules(projectId: string, signal: AbortSignal) {
     const rules = policy(projectId);
     if (!rules.enabled || rules.method === "instruction") throw new Error("Staffing builder is not enabled.");
@@ -423,6 +413,7 @@ Use the configured workflow. Changing gate settings to get a child started chang
     let primary: { providerId: string; modelId: string; effort: string }, tier: string;
     let familyKey: string | null = null, catalogRevision: string | null = null, device: string | undefined;
     let selectionReason: string;
+    let selectionNote: string | undefined;
     let beforeReserve: (() => Promise<void>) | undefined;
     if ("kind" in selection && selection.kind === "explicit") {
       const { providerId, modelId, effort } = selection;
@@ -447,32 +438,33 @@ Use the configured workflow. Changing gate settings to get a child started chang
       const evidence = { ...event, candidates: decision.evidence, evidenceAt: decision.evidenceAt };
       if (decision.state === "held") {
         metrics.recordSelection({ ...evidence, state: "held", reasonCode: decision.reasonCode, selected: null });
-        throw new StaffingV2Hold(decision.reasonCode, "No provider has verified quota room or a free local-model slot.");
+        throw new StaffingV2Hold(decision.reasonCode, "No eligible provider or local-model slot is ready.");
       }
       const winner = decision.candidate;
       if (winner.aboveDefault && !binding.aboveDefaultReason) {
         metrics.recordSelection({ ...evidence, state: "held", reasonCode: "above_default_reason_required", selected: null });
         throw new StaffingV2Hold("above_default_reason_required", "Add an above-default reason to the settled role decision.");
       }
+      selectionNote = `## Provider selection\n\nProvider selection: host ${decision.diagnostics.hostId ?? "unverified"}; returned order ${decision.diagnostics.returnedOrder.join(", ") || "none"}; eligible order ${decision.diagnostics.eligibleOrder.join(", ") || "none"}; advice ${decision.diagnostics.discarded ?? "usable"}.\nSelected tuple: ${winner.providerId} / ${winner.modelId} / ${winner.effort}.`;
       primary = { providerId: winner.providerId, modelId: winner.modelId, effort: winner.effort };
       tier = winner.tier;
       familyKey = winner.familyKey;
       device = winner.device;
-      selectionReason = decision.reasonCode === "local_ready" ? "Verified free local-model slot." : "Highest verified quota room.";
-      beforeReserve = async () => {
-        const fresh = await selectCandidate(bb, [winner], signal);
+      selectionReason = decision.reasonCode === "local_ready" ? "Verified free local-model slot." : "Tokenomos provider order.";
+      beforeReserve = winner.local ? async () => {
+        const fresh = await recheckLocal(bb, winner, signal);
         if (fresh.state === "selected") return;
         metrics.recordSelection({ ...event, state: "held", reasonCode: fresh.reasonCode, selected: null,
           evidenceAt: fresh.evidenceAt, candidates: fresh.evidence });
-        throw new StaffingV2Hold(fresh.reasonCode, "The selected provider lost verified quota room or local capacity before admission.");
-      };
+        throw new StaffingV2Hold("capacity_unavailable", "The selected local model no longer has a verified free Slots device before admission.");
+      } : undefined;
       metrics.recordSelection({ ...evidence, state: "selected", reasonCode: decision.reasonCode,
         selected: { providerId: primary.providerId, modelId: primary.modelId, hostId: route.hostId, device: winner.device ?? null } });
     }
     await start({ projectId, parentThreadId, args: [] }, signal, true, {
       protocol: 2, binding, tier, expectedHostId: route.hostId,
       selected: { primary, equivalents: [], revision: catalogRevision ?? "explicit" },
-      sourceCommit: sourceCommit ?? undefined, beforeReserve,
+      sourceCommit: sourceCommit ?? undefined, selectionNote, beforeReserve,
       hooks: {
         async beforeAdmission(result, placement) {
           if (!staffingV2Enabled || oldStaffingOutstanding.get() || profiles.snapshot(projectId).profiles.length) {
@@ -493,7 +485,7 @@ Use the configured workflow. Changing gate settings to get a child started chang
         attached(confirmed) { hooks.attached(confirmed ? "confirmed" : "unconfirmed"); },
       },
     });
-  }, quotaHoldNotices, () => staffingV2Enabled, attemptId => {
+  }, () => staffingV2Enabled, attemptId => {
     const row = ledger.get(`staffing-v2:${attemptId}`);
     return !!row && !row.childId && row.phase === "released";
   }, familyNotices.note,
@@ -573,7 +565,11 @@ Use the configured workflow. Changing gate settings to get a child started chang
       throw error;
     }),
     start: (input, context) => start(input, context.experimental_signal).catch(error => {
-      if (error instanceof StartRefusal && (error.reasonCode === "quota_unavailable" || isCardParentRefusal(error) || isCardAdmissionRefusal(error))) {
+      if (error instanceof StartRefusal && ["provider_not_ready", "capacity_unavailable"].includes(error.reasonCode)) {
+        // Work Board's legacy contract recognises these prefixes as retryable.
+        throw new Error(error.message.startsWith('Provider "') ? error.message : `Provider pace unavailable: ${error.message}`);
+      }
+      if (error instanceof StartRefusal && (isCardParentRefusal(error) || isCardAdmissionRefusal(error))) {
         // The uncapped Work Board scheduler recognizes the legacy Builder envelope as a definite refusal.
         throw new Error(`Builder refused: ${error.message} ${JSON.stringify({ reasonCode: error.reasonCode })}`);
       }

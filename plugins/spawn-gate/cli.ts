@@ -151,20 +151,14 @@ export function registerGateCli(bb: BbPluginApi, { start, report, configGet, con
           projectId, parentThreadId, args, dryRun: values["dry-run"],
           machine: oneSelection("--machine", values.machine), requiresHeavyLease: values["requires-heavy-lease"],
         }, ctx.signal).catch(error => {
-          if (values.json && error instanceof StartRefusal && (error.reasonCode.startsWith("project_active_card_") || error.reasonCode === "quota_unavailable" || isCardParentRefusal(error) || isCardAdmissionRefusal(error))) {
+          if (values.json && error instanceof StartRefusal && (error.reasonCode.startsWith("project_active_card_") || ["provider_not_ready", "capacity_unavailable"].includes(error.reasonCode) || isCardParentRefusal(error) || isCardAdmissionRefusal(error))) {
             return { exitCode: 1 as const, stdout: JSON.stringify({ outcome: "refused", reasonCode: error.reasonCode,
               retryable: error.retryable, message: error.message }) };
           }
           throw error;
         });
         if ("exitCode" in result) return result;
-        const notice = values.json ? undefined : result.providerPace?.notice;
-        const stderr = notice && [
-          result.dryRun ? "Would start" : "Started",
-          `${notice.providerId} at pace ${notice.pace.toFixed(2)} (threshold ${notice.threshold.toFixed(2)}).`,
-          notice.reasonCode === "no_eligible_alternative" ? "No alternative provider was eligible." : "No eligible alternative provider had quota room.",
-        ].join(" ");
-        return { exitCode: 0, stdout: JSON.stringify(result), ...(stderr ? { stderr } : {}) };
+        return { exitCode: 0, stdout: JSON.stringify(result) };
       } catch (error) { return { exitCode: 1, stderr: error instanceof Error ? error.message : String(error) }; }
     },
   });

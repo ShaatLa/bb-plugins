@@ -14,8 +14,7 @@
   },
   "taskRoles": [
     { "pattern": "\\breview\\b.*\\bPR\\s*#?\\d+", "role": "reviewer" }
-  ],
-  "quotaLimits": { "claude-code": 95 }
+  ]
 }
 ---
 example-spawn v1 card={card} role={role} tier={tier} effort={effort} parent={parent}

@@ -41,8 +41,7 @@ const refusal = async (promise: Promise<unknown>, reasonCode: string, message: s
   expect(promise).rejects.toMatchObject({ reasonCode, message: expect.stringContaining(message) });
 
 it("renders the template in one pass and drops blocks with empty optional placeholders", async () => {
-  const { build, quotaLimit } = await buildFromCard(context([...base, "--boundary", "Only {card} here."]));
-  expect(quotaLimit).toBe(95);
+  const { build } = await buildFromCard(context([...base, "--boundary", "Only {card} here."]));
   expect(build.brief).toBe([
     "marker v2 card=EXA-1 role=reader tier=mid effort=medium parent=thr_parent",
     "Read your role: /srv/process/docs/roles/reader.md",
@@ -126,7 +125,6 @@ it("ignores Object.prototype names for roles and providers", async () => {
   const odd = await buildFromCard(context(["--card", "EXA-1", "--role", "constructor", "--tier", "odd", "--effort", "low", "--task", "x"], {
     tiers: { odd: "constructor/model-example" },
   }));
-  expect(odd.quotaLimit).toBeUndefined();
   expect(odd.build.spawn).not.toHaveProperty("permissionMode");
 });
 

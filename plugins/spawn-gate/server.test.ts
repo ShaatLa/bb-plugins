@@ -772,3 +772,34 @@ it("writes the staffed success a swallowed write missed, once, at the time the l
   expect((await read()).experimentEvents).toHaveLength(2);
   expect(h.database().prepare("SELECT attempt_key FROM gate_staffed_experiment_v1 WHERE recordedAt IS NULL").all()).toEqual([{ attempt_key: "staffing:held" }]);
 });
+
+it("keeps placement and selection holds retryable through the legacy start RPC", async () => {
+  const h = await setup(false);
+  const repo = await mkdtemp(join(tmpdir(), "spawn-rpc-"));
+  cleanups.push(() => rm(repo, { recursive: true, force: true }));
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, stdio: "ignore" });
+  git("init", "-b", "main"); git("config", "user.name", "Test"); git("config", "user.email", "test@example.test");
+  const writeBuilder = async (policy: unknown, provider = "codex") => {
+    await writeFile(join(repo, "builder.py"), `import json,sys\nc=json.load(sys.stdin)\nprint(json.dumps({"version":1,"brief":"Task","spawn":{"parentThreadId":c["parentThreadId"],"providerId":${JSON.stringify(provider)}},"providerPolicy":${JSON.stringify(policy)}}))\n`);
+    git("add", "builder.py"); git("commit", "-m", "Builder");
+  };
+  const host = { id: "host_example", name: "Build Mac", status: "connected", lifecycle: { phase: "active" } };
+  h.harness.sdk.stub("projects.get", async () => ({ id: PROJECT, kind: "standard", gitRemoteUrl: repo, sources: [{ hostId: host.id, path: repo }] }));
+  h.harness.sdk.stub("hosts.list", async () => [host]);
+  h.harness.sdk.stub("files.list", async () => ({ entries: [] }));
+  h.harness.sdk.stub("threads.get", async () => makeThreadResponse({ projectId: PROJECT, environmentId: "env_parent" }));
+  h.harness.sdk.stub("environments.get", async () => ({ hostId: host.id }));
+  h.harness.sdk.stub("system.providerStates", async () => ({ providers: [] }));
+  await h.setSettings({ script_proj_sample: "builder.py" });
+  const input = { projectId: PROJECT, parentThreadId: "thr_parent", args: [], dryRun: true };
+  const retryable = /^(?:Provider pace |Provider ".+" is not ready|Wait for the parent)/;
+  await writeBuilder({ eligible: [{ providerId: "codex" }] });
+  await expect(h.harness.behavior.callRpc("start", { ...input, machine: host.id })).rejects.toThrow(/^Provider "codex" is not ready/);
+  expect(await h.harness.behavior.callRpc("start.v2", { ...input, machine: host.id })).toMatchObject({ outcome: "refused", reasonCode: "provider_not_ready" });
+  await writeBuilder({ eligible: [{ providerId: "codex" }, { providerId: "claude-code" }] });
+  await expect(h.harness.behavior.callRpc("start", input)).rejects.toThrow(retryable);
+  expect(await h.harness.behavior.callRpc("start.v2", input)).toMatchObject({ outcome: "refused", reasonCode: "provider_not_ready", retryable: true });
+  await writeBuilder({ eligible: [{ providerId: "local-models", model: "local/example/model:Q4" }] }, "local-models");
+  await expect(h.harness.behavior.callRpc("start", input)).rejects.toThrow(retryable);
+  expect(await h.harness.behavior.callRpc("start.v2", input)).toMatchObject({ outcome: "refused", reasonCode: "capacity_unavailable", retryable: true });
+});

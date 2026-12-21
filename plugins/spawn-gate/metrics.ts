@@ -66,8 +66,8 @@ const selectionEvent = z.object({
     observedAt: z.number().nullable(),
   })),
 }).and(z.discriminatedUnion("state", [
-  z.object({ state: z.literal("held"), reasonCode: heldCodesV2, selected: z.null() }),
-  z.object({ state: z.literal("selected"), reasonCode: z.enum(["local_ready", "quota_room", "author_fallback", "author_pin"]),
+  z.object({ state: z.literal("held"), reasonCode: z.union([heldCodesV2, z.literal("provider_not_ready")]), selected: z.null() }),
+  z.object({ state: z.literal("selected"), reasonCode: z.enum(["local_ready", "quota_room", "provider_order", "author_fallback", "author_pin"]),
     selected: z.object({ providerId: z.string(), modelId: z.string(), hostId: z.string().nullable(),
       device: z.string().nullable(), reasoningLevel: z.string().nullable().optional() }) }),
 ]));

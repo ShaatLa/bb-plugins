@@ -1,6 +1,6 @@
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { expect, it } from "vitest";
-import { choosePair, discoverPair } from "./staffing-v2-selection";
+import { choosePair, discoverPair, recheckLocal } from "./staffing-v2-selection";
 import { parseTemplate } from "./card";
 import type { StrengthCell } from "./strength-catalog";
 
@@ -28,13 +28,12 @@ it("ranks strength pairs independently of the role or configured provider order 
   harness.sdk.stub("system.config", async () => ({ primaryHostId: hostId }));
   harness.sdk.stub("plugins.list", async () => ({ plugins: [] }));
   let preferred = "claude-code";
-  harness.sdk.stub("plugins.callRpc", async ({ input }: { input: { roomFor: { providerId: string }[] } }) => ({
-    version: 1, roomScores: input.roomFor.map(row => ({ ...row, hostId, state: "known", coverage: { usable: 1, measured: 1, paidKeys: 0 },
-      windows: [{ key: "weekly", accountId: "example-account", usedPercent: 20,
-        observedAt: 1, resetsAt: 4_000_000_000_000, lengthMs: 604_800_000 }],
-      score: row.providerId === preferred ? 0.8 : 0.2, reasonCode: null,
-      observedAt: Date.now() - 10, validUntil: Date.now() + 10_000 })),
-  }));
+  harness.sdk.stub("plugins.callRpc", async () => {
+    const rows = [preferred, preferred === "codex" ? "claude-code" : "codex"].map(providerId => ({
+      providerId, route: "direct", state: "ready", score: 1, observedAt: Date.now() - 10, validUntil: Date.now() + 10_000,
+    }));
+    return { version: 1, hostId, now: Date.now(), preferred: rows[0], providers: rows };
+  });
   const rule = (providers = {}) => parseTemplate(`---\n${JSON.stringify({ version: 1, title: "{card}", providers })}\n---\n{task}`, "fixture.md").rules;
   try {
     for (const [providerId, modelId] of [["claude-code", "claude-opus-5-10"], ["codex", "gpt-6.2-sol"]]) {
@@ -83,5 +82,17 @@ it("keeps local families and exact devices separate at one strength", async () =
     expect(await choosePair(bb, route, candidates, signal)).toMatchObject({
       state: "selected", reasonCode: "local_ready", candidate: { modelId: b, tier: "local-fast", effort: "none" },
     });
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+it("rechecks local capacity before reservation", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "spawn-gate" });
+  let free = true;
+  harness.sdk.stub("plugins.callRpc", async () => ({ ok: true, data: free ? { state: "ready", reasonCode: null } : { state: "busy" } }));
+  const candidate = { providerId: "local-models", modelId: "example", hostId: "host_example", local: { hostId: "host_example", device: "local" } };
+  try {
+    expect(await recheckLocal(bb, candidate, new AbortController().signal)).toMatchObject({ state: "selected" });
+    free = false;
+    expect(await recheckLocal(bb, candidate, new AbortController().signal)).toMatchObject({ state: "held", reasonCode: "capacity_unavailable" });
   } finally { await harness.lifecycle.dispose(); }
 });
