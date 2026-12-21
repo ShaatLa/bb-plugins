@@ -28,6 +28,7 @@ import { replaceCatalog } from "../session-roles/service";
 import { PR_EVENT_KEYS, prEventSettings, setPrEventSetting } from "../git-sync/events";
 import { REPORT_KEYS, reportEnabled, setReportEnabled, type ReportSettingKey } from "./report-notifications";
 import { archiveSettingSchema, maxPlanIterationsSchema, ownerLanguageSchema, autoArchiveAfterDaysSchema, PLANNING_OWNER_ONLY, PLAN_EXEMPTION_POLICY_OWNER_ONLY, RECAP_APPROVAL_OWNER_ONLY, STRICT_PLANNING_OWNER_ONLY, planExemptionPolicySchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema } from "../shared/project-settings";
+import { isRetiredProjectConfigKey } from "../shared/retired-config";
 
 // Per-project settings addressable one key at a time; Git settings carry a "git." prefix.
 const PROJECT_KEYS = {
@@ -100,6 +101,10 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
   };
   return {
     "config.get"({ projectId, key }: { projectId: string; key?: string }) {
+      if (isRetiredProjectConfigKey(key)) {
+        requireProject(projectId);
+        return { projectId, values: { [key!]: null } };
+      }
       if (key !== undefined && Object.hasOwn(REPORT_KEYS, key)) {
         requireProject(projectId);
         return { projectId, values: { [key]: reportEnabled(bb.storage.database(), projectId, REPORT_KEYS[key as ReportSettingKey]) ? "on" : "off" } };

@@ -84,6 +84,30 @@ function stdout(result: {
 }
 
 describe("bb work-board CLI", () => {
+  it("keeps retired settings readable through CLI and RPC without restoring writes", async () => {
+    const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+    try {
+      await plugin(bb);
+      const store = createStore(bb);
+      const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
+      for (const key of ["checkReceipt", "checkReadiness", "doneRequiresReview", "doneFromStatuses"]) {
+        const args = ["config", "get", key, "--project", "EXA"];
+        expect(JSON.parse(stdout(await harness.runCli([...args, "--json"])))).toEqual({ projectId: project.id, values: { [key]: null } });
+        expect(stdout(await harness.runCli(args)).trim()).toBe(`${key}=null`);
+        expect(await harness.callRpc("config.get", { projectId: project.id, key })).toEqual({ projectId: project.id, values: { [key]: null } });
+        await expect(harness.callRpc("config.get", { projectId: "missing", key })).rejects.toThrow(/Project not found/);
+        await expect(harness.callRpc("config.set", { projectId: project.id, key, value: "on" })).rejects.toThrow(/Unknown setting/);
+        expect((await harness.runCli(["config", "set", key, "on", "--project", "EXA"])).exitCode).toBe(1);
+      }
+      const all = await harness.callRpc("config.get", { projectId: project.id }) as { values: Record<string, unknown> };
+      expect(all.values).not.toHaveProperty("checkReceipt");
+      expect(all.values).toHaveProperty("planning");
+      await expect(harness.callRpc("config.get", { projectId: project.id, key: "unknown" })).rejects.toThrow(/Unknown setting/);
+      expect((await harness.runCli(["config", "get", "unknown", "--project", "EXA"])).exitCode).toBe(1);
+      expect((await harness.runCli(["config", "get", "checkReceipt", "--project", "MISSING"])).exitCode).toBe(1);
+    } finally { await harness.dispose(); }
+  });
+
   it("accepts --include-scheduled as a no-op when listing former results", async () => {
     const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
     try {
