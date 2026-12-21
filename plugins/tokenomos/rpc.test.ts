@@ -4,7 +4,7 @@ import { registerRpc } from './rpc.js';
 import { registerCli } from './cli.js';
 import { MIGRATIONS } from './store/schema.js';
 import type { z } from 'zod';
-import { roomV2ResultSchema, roomV2Schema, type limitsGetSchema } from './contract.js';
+import { roomV2ResultSchema, roomV2Schema, type limitsGetSchema, type preferredSchema } from './contract.js';
 
 function setup() {
     const { bb,harness }=createFakePluginHost({ pluginId:'tokenomos',sdk:{ projects:{ list: async () => [] } } });
@@ -252,10 +252,11 @@ describe('public limits.get', () => {
     const db=bb.storage.database(); bb.storage.migrate(db,MIGRATIONS);
     if (o.seedLast) db.prepare("INSERT INTO cursor(name,value) VALUES ('limits-last',?)").run(JSON.stringify(o.seedLast));
     const settings=bb.settings.define({ rawRetentionDays:{ type:'number',default:30,label:'Raw' },rollupRetentionDays:{ type:'number',default:200,label:'Rollups' },referenceModel:{ type:'string',default:'claude-sonnet-5-5',label:'Reference' },includeOutsideBb:{ type:'boolean',default:o.outside ?? false,label:'Outside' },priceOverrides:{ type:'string',default:'{}',label:'Overrides' } });
-    registerRpc(bb,db,settings);
+    registerCli(bb,registerRpc(bb,db,settings));
     const get=async (input:{ hostId?:string; roomFor?: (typeof direct | typeof pooled)[] }={}) => await harness.behavior.callRpc('limits.get',input,asPlugin) as z.infer<typeof limitsGetSchema>;
     const room=async (candidates:unknown[],host=hostId) => await harness.behavior.callRpc('limits.room.v2',{ hostId:host,candidates },asPlugin) as z.infer<typeof roomV2Schema>;
-    return { db,harness,get,room,methods,settings,reads:() => poolReads,close: async () => { await harness.lifecycle.dispose(); vi.useRealTimers(); } };
+    const preferred=async (input:{ hostId?:string }={}) => await harness.behavior.callRpc('limits.preferred.v1',input,asPlugin) as z.infer<typeof preferredSchema>;
+    return { db,harness,get,room,preferred,methods,settings,reads:() => poolReads,close: async () => { await harness.lifecycle.dispose(); vi.useRealTimers(); } };
   }
   const seedPrevious=(db:{ prepare(sql:string):{ run(...a:unknown[]):unknown } }) => db.prepare("INSERT INTO cursor(name,value) VALUES ('limits-windows',?)")
     .run(JSON.stringify({ 'claude-code\u0000acct-example\u0000Weekly limit':{ last:{ startsAt:START-L,resetsAt:START,observedAt:START-H,usedPercent:40 } } }));
@@ -361,6 +362,33 @@ describe('public limits.get', () => {
       vi.setSystemTime(NOW+6*M);
       expect((await t.get({ hostId,roomFor:[pooled] })).roomScores?.[0]).toMatchObject({reasonCode:'incomplete_windows'});
     } finally { await t.close(); }
+  });
+
+  describe('limits.preferred.v1', () => {
+    it('ranks the providers this machine sees with no input, by their provider-wide windows', async () => {
+      const opusFull = { ...weekly(100,NOW+L/2,'Opus'),model:'opus' };
+      const t=await open({ windows:() => [weekly(40,NOW+L/2),opusFull],poolRows:[poolRow()] });
+      try {
+        const r = await t.preferred();
+        expect(r).toMatchObject({ version:1,hostId,now:NOW });
+        expect(r.providers).toEqual([{ providerId:'claude-code',route:'pooled',state:'ready',score:expect.closeTo(1.2),observedAt:NOW-M,validUntil:NOW+29*M }]);
+        expect(r.preferred).toEqual(r.providers[0]);
+        const cli=await t.harness.behavior.runCli(['preferred']);
+        expect(cli.exitCode).toBe(0);
+        expect(cli.stdout).toMatch(/^Preferred: claude-code \(pooled, score 1\.20\)\n {2}claude-code \[pooled\]: ready, score 1\.20/);
+        expect(JSON.parse((await t.harness.behavior.runCli(['preferred','--json'])).stdout)).toEqual(r);
+        // Another machine: the local pool does not describe its route.
+        expect(await t.preferred({ hostId:'host_other' })).toMatchObject({ hostId:'host_other',preferred:null,providers:[{ providerId:'claude-code',route:'unknown',state:'unknown',reasonCode:'route_unverified' }] });
+      } finally { await t.close(); }
+    });
+
+    it('prefers none when the pool cannot confirm the route, and refuses unknown input', async () => {
+      const t=await open({ windows:() => [weekly(40,NOW+L/2)],routing:{ ...routable,accepting:false } });
+      try {
+        expect(await t.preferred()).toMatchObject({ preferred:null,providers:[{ providerId:'claude-code',state:'unknown',reasonCode:'route_unverified' }] });
+        await expect(t.harness.behavior.callRpc('limits.preferred.v1',{ candidates:[] } as never,asPlugin)).rejects.toThrow();
+      } finally { await t.close(); }
+    });
   });
 
   describe('limits.room.v2', () => {

@@ -60,7 +60,7 @@ Additionally, the settings section shows the status of each source, disk volume,
 
 ## Integrations with Work Board and Agent Hub
 
-Public contract: RPC `costs.threads`, `costs.sum`, `limits.get` and `limits.room.v2` (below); other methods refuse plugin callers with `forbidden`. Both are optional in either direction: Tokenomos does not require other plugins, and the calling plugin must work without Tokenomos—with a timeout and without displaying the value on error.
+Public contract: RPC `costs.threads`, `costs.sum`, `limits.get`, `limits.room.v2` and `limits.preferred.v1` (below); other methods refuse plugin callers with `forbidden`. Both are optional in either direction: Tokenomos does not require other plugins, and the calling plugin must work without Tokenomos—with a timeout and without displaying the value on error.
 
 Work Board calls `costs.sum` for the Cost section of a task. Agent Hub calls `costs.threads` with `includeDescendants` for the cost label of the open chat: the session itself plus its sub-sessions.
 
@@ -193,6 +193,18 @@ All times are epoch milliseconds (UTC). Results never carry account ids. A `read
 
 `limits.get` (version 1) and its `roomFor` / `roomScores` are unchanged: the mean score and the `routing_unverified` reasons stay there. The 2 s budget and refresh rules above apply to `limits.room.v2` as well.
 
+### The provider to prefer now: `limits.preferred.v1`
+
+Public and versioned (`version: 1`). Input, strict: `{}` or `{ hostId }`; without `hostId` it is this machine. There are no candidates: Tokenomos takes every provider with an account reported from that host or shared, and judges each as a whole by `limits.room.v2`'s rules (route, subscriptions, freshness, the 2 s budget and the targeted refresh) applied to its provider-wide windows only. A model or family window (Opus, Fable, Argon) neither rules a provider out nor gives it room; Antigravity's general Gemini bucket counts as provider-wide. A provider with no provider-wide window is `unknown` (`incomplete_windows`).
+
+Output, strict: `{ version: 1, hostId, now, preferred, providers }`. `providers` holds one result per provider, without `modelId`, in rank order:
+
+1. `ready`, by `score` descending: the remaining share of the most limiting window divided by the remaining share of its time, so the provider whose quota a reset would waste the most comes first. Ties go to the later `validUntil`, then the provider id.
+2. `exhausted`, by the earliest `retryAt` (null last).
+3. `unknown`, by provider id.
+
+`preferred` is the first result when it is `ready`, and null when no provider has confirmed room now. The answer is advisory: it reserves nothing, holds only until the preferred result's `validUntil`, and Account Pooler still picks the account. `bb tokenomos preferred [--host <id>] [--json]` prints the same.
+
 ## CLI
 
 ```sh
@@ -200,11 +212,13 @@ bb tokenomos wake-cost <threadId> [--json]
 bb tokenomos status [--json]
 bb tokenomos summary [--range day|week|month|3m] [--json]
 bb tokenomos limits [--json]
+bb tokenomos preferred [--host <id>] [--json]
 ```
 
 - `status` — sources (id, number of rows, status `ok` / `degraded` / `no-data`, last import time), number of failed threads, and disk usage.
 - `summary` — results by provider and model for the selected range; defaults to `week`. Without `--json`, it outputs a summary and breakdown string; with `--json`, it returns a `{ providers, models }` object.
 - `limits` — provider limit windows with pace, forecast, ~$ per 1% and the heavy-model share of cost; for a coordinating agent that distributes work across providers.
+- `preferred` — the provider to prefer now on this machine (or `--host`), then every provider it sees ranked with its state; see `limits.preferred.v1`.
 
 ## Privacy
 

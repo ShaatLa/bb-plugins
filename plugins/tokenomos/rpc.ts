@@ -13,6 +13,7 @@ import { createLimitCollector, readingOf, sameSource, reconcileReading, sameSour
 import { readPool, scoreRoom, type Need } from './ingest/quota-room.js';
 import { readPoolView, scoreRoomV2 } from './ingest/room-v2.js';
 import { createForcedReads } from './ingest/room-refresh.js';
+import { rankProviders, wholeProviders } from './ingest/preferred.js';
 
 export type Settings = { rawRetentionDays: number; rollupRetentionDays: number; referenceModel: string; includeOutsideBb: boolean; priceOverrides: string; contextWatchTokens?:number; heavyModels?: string; heavyTargetPercent?: number; language?: string };
 export type SettingsHandle = { get(): Promise<Settings>; experimental_set(values: Partial<Settings>): Promise<unknown> };
@@ -173,6 +174,10 @@ export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHan
   const roomSnapshotV2 = (hostId: string, candidates: z.infer<typeof roomV2Input>['candidates'], start: number) =>
     roomSnapshot(start, ms => ms > 0 ? readPoolView(sdk, hostId, selfHost, candidates, ms) : Promise.resolve(null),
       (pool, now, accounts) => scoreRoomV2(pool, hostId === selfHost, hostId, candidates, accounts, now).needs);
+  // The candidates are every provider the host sees, taken from the cache as it stands when the route is read.
+  const roomSnapshotPreferred = (hostId: string, start: number) =>
+    roomSnapshot(start, ms => ms > 0 ? readPoolView(sdk, hostId, selfHost, wholeProviders(limitCache?.accounts ?? [], hostId), ms) : Promise.resolve(null),
+      (pool, now, accounts) => rankProviders(pool, hostId === selfHost, hostId, accounts, now).needs);
   /**
    * Limit windows with pace and forecast, everything derived as of `asOf`, when the percent was measured. A long window
    * with its previous window's reading projects that pace blended with the burn since the reset. Without one, the last
@@ -249,6 +254,15 @@ export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHan
       const room = await roomSnapshotV2(i.hostId, i.candidates, Date.now());
       return { version: 2 as const, hostId: i.hostId, results: scoreRoomV2(room.pool, i.hostId === selfHost, i.hostId, i.candidates, room.all, room.now).results };
     },
+    'limits.preferred.v1': async i => {
+      const start = Date.now();
+      await until(machinesKnown ??= refreshMachines(), ROOM_BUDGET_MS);
+      const hostId = i.hostId ?? selfHost;
+      if (!hostId) throw new Error('The id of this machine is unknown: pass hostId.');
+      const room = await roomSnapshotPreferred(hostId, start);
+      const { preferred, providers } = rankProviders(room.pool, hostId === selfHost, hostId, room.all, room.now);
+      return { version: 1 as const, hostId, now: room.now, preferred, providers };
+    },
     wakeCost: async i => {const o=await options();return wakeCost(db,i.threadId,o.now,o.overrides);},
     'costs.threads': async i => read.threadCosts(db,i.threadIds,i.includeDescendants,(await options()).overrides),
     'costs.sum': async i => { const o = await options(); return 'spans' in i ? read.costSumSpans(db,i.spans,i.includeDescendants,{...o,breakdown:i.breakdown}) : read.costSum(db,i.threadIds,i.includeDescendants,o.overrides,i.breakdown); },
@@ -288,13 +302,13 @@ export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHan
 }
 
 /** The only methods other plugins may call; the rest belong to the Tokenomos page and CLI and may change at any time. */
-export const PUBLIC_METHODS = new Set(['costs.sum', 'costs.threads', 'limits.get', 'limits.room.v2']);
+export const PUBLIC_METHODS = new Set(['costs.sum', 'costs.threads', 'limits.get', 'limits.room.v2', 'limits.preferred.v1']);
 /** Refuses other plugins on internal methods, naming the public method to use instead. The page and the CLI call as clients. */
 function guardPublic<H extends Record<string, (input: never, ctx: { experimental_caller: { kind: string } }) => unknown>>(handlers: H): H {
   return Object.fromEntries(Object.entries(handlers).map(([method, handler]) => [method, PUBLIC_METHODS.has(method) ? handler
     : (input: never, ctx: { experimental_caller: { kind: string } }) => {
       if (ctx?.experimental_caller?.kind === 'plugin') throw new experimental_PluginRpcRefusal({ code: 'forbidden',
-        message: `Tokenomos "${method}" is internal to its page and CLI. Call "costs.sum" (spans for a time window, breakdown: true for per-model and per-thread rows), "costs.threads", or "limits.get" for provider limit windows with pace and forecast instead.` });
+        message: `Tokenomos "${method}" is internal to its page and CLI. Call "costs.sum" (spans for a time window, breakdown: true for per-model and per-thread rows), "costs.threads", "limits.get" for provider limit windows with pace and forecast, or "limits.preferred.v1" for the provider with the most quota to use now instead.` });
       return handler(input, ctx);
     }])) as H;
 }

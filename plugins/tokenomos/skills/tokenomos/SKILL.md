@@ -1,6 +1,6 @@
 ---
 name: tokenomos
-description: Read token usage and API-equivalent cost of BB threads (spend by provider and model, savings estimates, provider limit pace and heavy-model share) with the tokenomos CLI, and call the costs.sum, costs.threads, limits.get and limits.room.v2 RPCs from other plugins.
+description: Read token usage and API-equivalent cost of BB threads (spend by provider and model, savings estimates, provider limit pace and heavy-model share) with the tokenomos CLI, and call the costs.sum, costs.threads, limits.get, limits.room.v2 and limits.preferred.v1 RPCs from other plugins.
 ---
 
 # Tokenomos
@@ -10,7 +10,7 @@ Tokenomos counts tokens and API-equivalent spend across BB threads: what the sam
 ## When to use it
 
 - The user asks what a period cost, which model used their limit, or what compaction or local models saved: run `bb tokenomos summary`.
-- You coordinate work across providers, or the user asks whether a limit will last or whether heavy models are overused: run `bb tokenomos limits`.
+- You coordinate work across providers, or the user asks whether a limit will last or whether heavy models are overused: run `bb tokenomos limits`. To pick the provider for new work now, run `bb tokenomos preferred`.
 - Numbers look wrong or stale, or you need to know which source covers a thread: run `bb tokenomos status`.
 - Another plugin needs the cost of some threads: call `costs.sum` or `costs.threads`.
 
@@ -21,6 +21,7 @@ bb tokenomos wake-cost <threadId> [--json]
 bb tokenomos status [--json]
 bb tokenomos summary [--range day|week|month|3m] [--json]
 bb tokenomos limits [--json]
+bb tokenomos preferred [--host <id>] [--json]
 ```
 
 `status` (plain output):
@@ -46,15 +47,18 @@ bb tokenomos limits [--json]
 - `--json`: `{ heavyModels, heavyTarget /* fraction, null when off */, accounts: [{ providerId, label, plan, status, message, observedAt, stale?, windows: [{ id, label, kind, model, usedPercent, resetsAt, startsAt, elapsedShare, forecastPercent, runsOutAt, usage: { heavy: { usd, calls }, other: { usd, calls }, heavyShare, usdPerPercent, partial, recentUsdPerHour? } | null }] }] }`. `recentUsdPerHour` is the spend per hour over the last seven days (whole hours), set for windows of a week or longer. With a reading of the previous window, the forecast is that window's pace blended with the burn since the reset (the previous pace weighs as 2 days of observed time); without one, it uses this spend only when it is the account's alone and complete, otherwise the window's own average. Times are epoch ms; a window at 0% with `resetsAt: null` has reset and not started again (the source leaves it out until the next request); `usage` is null when the window length is unknown; `heavyShare` is null for a window scoped to a heavy model (Claude's Fable week).
 - Reading it: a window that runs out before its reset needs load moved to another provider; a heavy share above the target means routine work should move to medium and light models (Sonnet, Terra, Haiku, Luna, Flash). The window spend is provider-wide and includes usage outside BB.
 
+`preferred` (plain output): `Preferred: <providerId> (<route>, score <n>)` or `Preferred: none, no provider has confirmed room now.`, then one line per provider in rank order with its state (`ready, score <n>, valid until <time>`, `exhausted, room again <time>` or `unknown (<reasonCode>)`). `--json` is the `limits.preferred.v1` answer.
+
 Cost shape everywhere: `{ usd: number | null, tokens: { freshIn, cacheRead, cacheWrite, output }, estimated: boolean, partial: boolean }`.
 
 ## Public RPCs (plugin id `tokenomos`)
 
-Other plugins must use only these four: Tokenomos refuses a plugin caller on any other method with code `forbidden`, and the refusal names them.
+Other plugins must use only these five: Tokenomos refuses a plugin caller on any other method with code `forbidden`, and the refusal names them.
 
 - `limits.get` input `{ hostId?: string }` → `{ version: 1, now, accounts: [{ accountId, providerId, label, plan, host, source, sources, status, message, observedAt, stale, windows: [{ key, id, label, kind, model, usedPercent, resetsAt, startsAt, lengthMs, elapsedShare, forecastPercent, pace, runsOutAt, room, forecast: { method, reason, usdPerHour, usdPerPercent }, asOf, stale, seenAt }] }] }`: provider limit windows with pace (`forecastPercent / 100`) and forecast for routing work. `room` is null when the pace is unknown or the reading is stale, never true without evidence; `forecast.reason` says why a forecast is missing. Field semantics are in the plugin README.
 - For quota-aware selection, add explicit `hostId` and `roomFor: [{providerId, modelId, familyKey?, route: "direct" | "pooled"}]`. Read the exact echoed query from `roomScores`, use a known score only before `validUntil`, and treat unknown as missing evidence. The score compares remaining quota to remaining window time. Account Pooler still picks pooled accounts. See the quota room contract in the README.
 - `limits.room.v2` input `{ hostId, candidates: [{ providerId, modelId, familyKey? }] }` (1 to 32 distinct) → `{ version: 2, hostId, results }`, one per candidate in order: `{ providerId, modelId, familyKey?, route: "direct"|"pooled"|"unknown", state: "ready" (score, observedAt, validUntil) | "exhausted" (observedAt, validUntil, retryAt) | "unknown" (reasonCode) }`. Prefer it for choosing among exact models: `ready` is room on a confirmed route, `exhausted` is every ready or computed-exhausted subscription confirmed used up (`retryAt` is null when the earliest recovery cannot be verified), `unknown` is missing evidence (never treat it as exhausted). Times are epoch ms; use a result only before `validUntil`. A `familyKey` that contradicts the family the model id names is rejected. Account Pooler still picks the account. See the README section `limits.room.v2`.
+- `limits.preferred.v1` input `{}` or `{ hostId }` (default: this machine) → `{ version: 1, hostId, now, preferred, providers }`: every provider the host sees, judged as a whole by `limits.room.v2`'s rules on its provider-wide windows, each `{ providerId, route, state, ... }` without `modelId`. Ranked: `ready` by `score` descending (the most quota a reset would waste first), then `exhausted` by `retryAt`, then `unknown`. `preferred` is the first `ready` result or null. Use `limits.room.v2` instead when you must choose among exact models.
 
 The two cost RPCs are tagged `usage` and accept 1 to 2000 thread IDs (2000 spans in the time-window form); one call dedupes shared threads and descendants, so send a whole set (an epic) in one call rather than summing per-item results.
 

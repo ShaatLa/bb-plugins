@@ -8,7 +8,8 @@ import { providerScopes } from './family.js';
 import { windowKey, type LimitAccount, type LimitWindow } from './usage-limits.js';
 
 type Query = z.infer<typeof roomQuerySchema>;
-export type Measured = Pick<Query, 'providerId' | 'modelId' | 'familyKey'>;
+/** `general`: the provider as a whole, measured by its provider-wide windows only (no model or family window). */
+export type Measured = Pick<Query, 'providerId' | 'modelId' | 'familyKey'> & { general?: true };
 type Score = z.infer<typeof roomScoreSchema>;
 type Coverage = Score['coverage'];
 export type PoolProvider = 'claude' | 'codex';
@@ -77,6 +78,8 @@ function routableAccounts(value: Pool, provider: PoolProvider, now: number): Poo
 function applies(query: Measured, window: LimitWindow): boolean | null {
   const scope = window.model?.toLowerCase();
   if (window.model === null) return true;
+  // Antigravity's general Gemini bucket is its provider-wide window; every other scoped window belongs to a model or family.
+  if (query.general) return query.providerId === 'antigravity' && scope === 'gemini models';
   if (scope === query.modelId.toLowerCase() || scope === query.familyKey?.toLowerCase()) return true;
   if (query.providerId === 'antigravity') {
     // The provider exposes a general Gemini bucket and a separate Argon bucket.

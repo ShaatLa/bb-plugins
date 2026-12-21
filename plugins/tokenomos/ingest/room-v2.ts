@@ -111,7 +111,7 @@ const NONE = Number.NEGATIVE_INFINITY;
  * and no paid key is usable. It holds until the earliest moment a held or restricted account can become eligible, and
  * `retryAt` is the earliest recovery that can be verified, null when one cannot. Everything else is unknown.
  */
-export function scoreRoomV2(pool: PoolView | null, onSelfHost: boolean, hostId: string, candidates: Candidate[], accounts: LimitAccount[], now: number) {
+export function scoreRoomV2(pool: PoolView | null, onSelfHost: boolean, hostId: string, candidates: Candidate[], accounts: LimitAccount[], now: number, general = false) {
   const needs: { account: LimitAccount; need: Need; source?: Source }[] = [];
   const results = candidates.map((candidate): Result => {
     const { providerId, modelId, familyKey } = candidate;
@@ -120,7 +120,7 @@ export function scoreRoomV2(pool: PoolView | null, onSelfHost: boolean, hostId: 
     // A model that names its own family is measured by it, whatever the caller added.
     const family = effectiveFamily(providerId, modelId, familyKey);
     if (family.conflict) return unknown('unknown', 'account_unverified');
-    const measured = { providerId, modelId, ...(family.family ? { familyKey: family.family } : {}) };
+    const measured = { providerId, modelId, ...(family.family ? { familyKey: family.family } : {}), ...(general ? { general: true as const } : {}) };
     const providerAccounts = accounts.filter(account => account.providerId === providerId);
     const readyResult = (route: 'direct' | 'pooled', rows: Row[]): Result | null => {
       const best = [...rows].sort(ordered)[0];

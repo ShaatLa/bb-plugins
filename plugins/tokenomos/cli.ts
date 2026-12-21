@@ -2,7 +2,7 @@ import { cliCommand, defineCli, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { rangeSchema, type Cost } from './contract.js';
 import type { registerRpc } from './rpc.js';
 
-export function registerCli(bb: BbPluginApi, api: Pick<ReturnType<typeof registerRpc>, 'status' | 'summary' | 'wakeCost' | 'limits'>) {
+export function registerCli(bb: BbPluginApi, api: Pick<ReturnType<typeof registerRpc>, 'status' | 'summary' | 'wakeCost' | 'limits' | 'limits.preferred.v1'>) {
   const pct = (v: number | null) => (v === null ? '?' : `${Math.round(v * 100)}%`);
   const when = (ms: number | null) => (ms === null ? '?' : `${new Date(ms).toISOString().slice(0, 16).replace('T', ' ')} UTC`);
   const money = (c: Cost) => `${c.usd === null ? '?' : '$'+c.usd.toFixed(4)}${c.partial ? ' (partial)' : ''}${c.estimated ? ' ~' : ''}`;
@@ -28,6 +28,15 @@ export function registerCli(bb: BbPluginApi, api: Pick<ReturnType<typeof registe
         }
       }
       lines.push(`Heavy models: ${r.heavyModels.join(', ')}; ${r.heavyTarget === null ? 'no target set' : `target: under ${Math.round(r.heavyTarget * 100)}% of cost`}.`);
+      return { exitCode: 0, stdout: lines.join('\n') };
+    } }),
+    preferred: cliCommand({ summary: 'The provider to prefer now: the most quota left for the time until its limit resets, among all providers this machine sees', options: { host: { type: 'string', description: 'Host id (default: this machine)' }, json: { type: 'boolean', description: 'Return JSON' } }, async run(i) {
+      const r = await api['limits.preferred.v1']({ ...(i.options.host ? { hostId: i.options.host as string } : {}) });
+      if (i.options.json) return { exitCode: 0, stdout: JSON.stringify(r) };
+      const lines = [r.preferred ? `Preferred: ${clean(r.preferred.providerId)} (${r.preferred.route}, score ${r.preferred.score.toFixed(2)})` : 'Preferred: none, no provider has confirmed room now.'];
+      for (const p of r.providers) lines.push(`  ${clean(p.providerId)} [${p.route}]: ${p.state === 'ready' ? `ready, score ${p.score.toFixed(2)}, valid until ${when(p.validUntil)}`
+        : p.state === 'exhausted' ? `exhausted, room again ${p.retryAt === null ? 'at an unverified time' : when(p.retryAt)}` : `unknown (${p.reasonCode})`}`);
+      if (!r.providers.length) lines.push('  No provider reports limits for this machine.');
       return { exitCode: 0, stdout: lines.join('\n') };
     } }),
     status: cliCommand({ summary: 'Sources and storage status', options: { json: { type: 'boolean', description: 'Return JSON' } }, async run(i) {

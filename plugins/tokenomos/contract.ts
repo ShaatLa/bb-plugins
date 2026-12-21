@@ -218,10 +218,25 @@ export const roomV2Schema = z.strictObject({
   version: z.literal(2), hostId: z.string().min(1), results: z.array(roomV2ResultSchema).max(32),
 });
 
+/** `limits.preferred.v1`: no candidates in; every provider the host sees, ranked, and the preferred one. */
+export const preferredInput = z.strictObject({ hostId: z.string().min(1).optional() });
+const providerRoute = z.strictObject({ providerId: z.string().min(1), route: z.enum(['direct', 'pooled']) });
+const readyProvider = providerRoute.extend({ state: z.literal('ready'), score: z.number().finite().positive(), observedAt: num, validUntil: num });
+export const preferredProviderSchema = z.discriminatedUnion('state', [
+  readyProvider,
+  providerRoute.extend({ state: z.literal('exhausted'), observedAt: num, validUntil: num, retryAt: nullableNum }),
+  providerRoute.extend({ route: z.enum(['direct', 'pooled', 'unknown']), state: z.literal('unknown'), reasonCode: z.enum(roomV2UnknownReasons) }),
+]);
+export const preferredSchema = z.strictObject({
+  version: z.literal(1), hostId: z.string().min(1), now: num,
+  preferred: readyProvider.nullable(), providers: z.array(preferredProviderSchema).max(64),
+});
+
 export const rpcContract = defineRpcContract({
   limits:{tags,input:z.object({}),output:limitsSchema},
   'limits.get': { tags, input: limitsGetInput, output: limitsGetSchema },
   'limits.room.v2': { tags, input: roomV2Input, output: roomV2Schema },
+  'limits.preferred.v1': { tags, input: preferredInput, output: preferredSchema },
   // One global setting at a time; the value is validated by that setting's own schema on the server.
   'config.get': { input: z.object({}), output: z.object({ values: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])) }) },
   'config.options': { input: z.object({}), output: z.object({ referenceModels: z.array(z.object({ model: z.string(), label: z.string(), provider: z.string().nullable() })) }) },
