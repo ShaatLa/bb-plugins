@@ -77,6 +77,8 @@ it('keeps a failed startup empty and readable until the next migration attempt',
  expect(status.exitCode).toBe(0);
  expect(JSON.parse(status.stdout)).toMatchObject({ran:false,newItemCount:0});
  expect(JSON.parse(status.stdout).error).toContain('database');
+ expect(JSON.parse((await host.harness.behavior.runCli(['status'])).stdout).retention).toBeNull();
+ expect(JSON.parse((await host.harness.behavior.runCli(['status','--json'])).stdout).retention).toBeNull();
  expect(list).not.toHaveBeenCalled();
  expect(host.bb.storage.database().pragma('query_only', {simple:true})).toBe(1);
  expect(await host.harness.behavior.callRpc('counts', {})).toEqual({unread:0,waiting:0,forMe:0,inbox:0});

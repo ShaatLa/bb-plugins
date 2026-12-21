@@ -1,3 +1,4 @@
+import { createRetention } from './retention';
 import { needsMigration, migrateAnswers, migrationStatus } from './migration';
 import { createConfig } from './config';
 import { mentionsForText, noticeChildren, threadToken } from './mentions';
@@ -99,6 +100,7 @@ function start(bb: BbPluginApi, migrationError: string | null) {
     bb.rpc.experimental_invalidate([RECIPIENTS_TAG]);
     recTimer = setTimeout(() => { recTimer = undefined; if (recPending) { recPending = false; invalidateRecipients(); } },RECIPIENTS_THROTTLE_MS); recTimer.unref();
   };
+  const retention = createRetention(db,invalidate,e=>bb.log.warn(`Agent Hub retention: ${String(e)}`),!migrationPending);
   const invalidatePools = () => bb.rpc.experimental_invalidate([POOLS_TAG]);
   const queueStamps = new Map<string,number>(); // per thread, bumped by bb's queue events below
   const queueOutcomes = new Map<string,QueueOutcome[]>();
@@ -970,7 +972,7 @@ function start(bb: BbPluginApi, migrationError: string | null) {
     if (threadId) {const row=db.prepare('SELECT last_seq AS lastSeq,last_error AS lastError FROM threads_state WHERE thread_id=?').get(threadId) as {lastSeq:number;lastError:string|null}|undefined; return {threadId,tracked:!!row,archived:!!db.prepare('SELECT 1 FROM archived_threads WHERE thread_id=?').get(threadId),...row,items:(db.prepare('SELECT count(*) AS n FROM items WHERE thread_id=?').get(threadId) as {n:number}).n};}
     const n=(sql:string)=>(db.prepare(sql).get() as {n:number}).n, archived=n('SELECT count(*) AS n FROM threads_state WHERE thread_id IN (SELECT thread_id FROM archived_threads)');
     // Errors are capped so the output stays small; --thread shows one in full.
-    return {counts:counts(),threads:{active:n('SELECT count(*) AS n FROM threads_state')-archived,archived},errors:{total:n('SELECT count(*) AS n FROM threads_state WHERE last_error IS NOT NULL'),latest:(db.prepare('SELECT thread_id AS threadId,substr(last_error,1,200) AS error FROM threads_state WHERE last_error IS NOT NULL ORDER BY rowid DESC LIMIT 10').all())}};
+    return {retention:migrationPending ? null : (db.prepare('SELECT completed_at AS completedAt,cutoff,deleted FROM retention_status WHERE id=1').get() ?? null),counts:counts(),threads:{active:n('SELECT count(*) AS n FROM threads_state')-archived,archived},errors:{total:n('SELECT count(*) AS n FROM threads_state WHERE last_error IS NOT NULL'),latest:(db.prepare('SELECT thread_id AS threadId,substr(last_error,1,200) AS error FROM threads_state WHERE last_error IS NOT NULL ORDER BY rowid DESC LIMIT 10').all())}};
   }});
   // The event payload avoids a metadata lookup for both contacts and sub-sessions.
   if (!migrationPending) bb.events.on('experimental_thread.events',({thread})=>driver.schedule(thread.id,thread).catch(e=>bb.log.warn(`Agent Hub ingest: ${String(e)}`)));
@@ -1016,5 +1018,5 @@ function start(bb: BbPluginApi, migrationError: string | null) {
   wakeDue();
   if (!migrationPending && linkedQueueRows().length) armLinkSweep();
   const startup = (migrationPending ? Promise.resolve() : driver.reconcile()).catch(e=>bb.log.warn(`Agent Hub discovery: ${String(e)}`));
-  bb.onDispose(async()=>{disposed=true; projectCache=undefined; threadCache.clear(); if (wakeTimer) clearTimeout(wakeTimer); if (sweepTimer) clearTimeout(sweepTimer); sweepAbort?.abort(new Error('Agent Hub is shutting down')); await activeSweep; await autoMerger.dispose(); await driver.dispose(); await startup; await notifier.dispose(); invOff=true; if (invTimer) clearTimeout(invTimer); if (recTimer) clearTimeout(recTimer);});
+  bb.onDispose(async()=>{disposed=true; projectCache=undefined; threadCache.clear(); if (wakeTimer) clearTimeout(wakeTimer); if (sweepTimer) clearTimeout(sweepTimer); sweepAbort?.abort(new Error('Agent Hub is shutting down')); await activeSweep; await retention.dispose(); await autoMerger.dispose(); await driver.dispose(); await startup; await notifier.dispose(); invOff=true; if (invTimer) clearTimeout(invTimer); if (recTimer) clearTimeout(recTimer);});
 }

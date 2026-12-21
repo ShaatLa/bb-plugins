@@ -55,6 +55,6 @@ export function registerCli(bb: BbPluginApi, api: Api) {
       const age=(at:number)=>{const ms=Math.max(0,Date.now()-at);return ms<3600000 ? `${Math.floor(ms/60000)}m` : ms<86400000 ? `${Math.floor(ms/3600000)}h` : `${Math.floor(ms/86400000)}d`;};
       return {exitCode:0,stdout:Object.entries(data).map(([name,part])=>`${{newAnswers:'New answers',waiting:'Still waiting',askedOfYou:'Asked of you'}[name as keyof typeof data]} (${part.total})\n${part.items.map(r=>`${titles.get(r.thread_id) ?? r.thread_id} — ${((name==='newAnswers' ? r.answer : r.question) ?? '').replace(/\s+/g,' ').slice(0,160)} (${age(name==='newAnswers' ? r.answered_at! : r.created_at)})`).join('\n')}${part.total>20 ? `\n+${part.total-20} more` : ''}`).join('\n\n')};
     }}),
-    status:cliCommand({summary:'Show counts, tracked threads and the latest ingestion errors',options:{thread:{type:'string',description:'Show one thread only'}},run(i){return {exitCode:0,stdout:JSON.stringify(api.status(i.options.thread))};}}),
+    status:cliCommand({summary:'Show counts, tracked threads and the latest ingestion errors',options:{thread:{type:'string',description:'Show one thread only'},json:{type:'boolean',description:'Return JSON'}},run(i){return {exitCode:0,stdout:JSON.stringify(api.status(i.options.thread))};}}),
   }}));
 }

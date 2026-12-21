@@ -17,6 +17,15 @@ function seed(db:Database.Database,id='ans_one',kind='for_me',thread='t') {
 }
 const deferred=<T>()=>{let resolve!:(v:T)=>void; const promise=new Promise<T>(r=>resolve=r); return {promise,resolve};};
 describe('server',()=>{
+ it('reports retention status in both CLI forms after the scheduled pass',async()=>{
+  vi.useFakeTimers(); vi.setSystemTime(1800000000000); const {harness}=setup();
+  const read=async(json:boolean)=>JSON.parse((await harness.behavior.runCli(json ? ['status','--json'] : ['status'])).stdout);
+  expect((await read(false)).retention).toBeNull(); expect((await read(true)).retention).toBeNull();
+  await vi.advanceTimersByTimeAsync(60001);
+  expect((await read(false)).retention).toEqual({completedAt:1800000060000,cutoff:1800000060000-90*86400000,deleted:0});
+  expect(await read(true)).toEqual(await read(false));
+ });
+
  it('caches display metadata across list and recipients with independent TTLs',async()=>{
   const {harness,db}=setup(); seed(db,'ans_cache','mine');
   db.prepare("UPDATE items SET project_id='p'").run();
@@ -1529,6 +1538,23 @@ it('restores reminder timing after restart and honors disabled saved settings',a
  const next=await h.harness.lifecycle.reload(plugin);cleanup.push(()=>next.harness.lifecycle.dispose());await vi.advanceTimersByTimeAsync(1000);
  const db=next.bb.storage.database();expect(db.prepare('SELECT reminders FROM items WHERE id=?').get(id)).toEqual({reminders:0});
  await next.harness.behavior.callRpc('updatePreferences',{remindHours:3});await vi.advanceTimersByTimeAsync(1000);expect(db.prepare('SELECT reminders FROM items WHERE id=?').get(id)).toEqual({reminders:1});
+});
+
+it('retains archived answers and saved messages in search and anchored history after retention',async()=>{
+ vi.useFakeTimers(); vi.setSystemTime(1800000000000); const {harness,db}=setup();
+ db.prepare("INSERT INTO archived_threads VALUES ('thr_example')").run();
+ db.prepare("INSERT INTO threads_state(thread_id,last_seq,updated_at) VALUES ('thr_example',30,1)").run();
+ db.prepare("INSERT INTO items(id,kind,thread_id,status,question,question_seq,answer,answer_seq,answered_at,read_at,created_at,updated_at) VALUES ('ans_old','mine','thr_example','answered','Old question',10,'Find the archived answer',20,1,1,1,1)").run();
+ db.prepare("INSERT INTO items(id,kind,thread_id,status,question,question_seq,read_at,created_at,updated_at) VALUES ('ans_saved','saved','thr_example','saved','Saved archive message',25,1,1,1)").run();
+ db.prepare("INSERT INTO items(id,kind,thread_id,status,question,read_at,created_at,updated_at) VALUES ('ans_quiet','update','thr_example','answered','Quiet',1,1,1)").run();
+ await vi.advanceTimersByTimeAsync(60001);
+ expect(db.prepare("SELECT id FROM items WHERE id='ans_quiet'").get()).toBeUndefined();
+ const search=await harness.behavior.callRpc('list',{view:'all',threadId:'thr_example',query:'archived answer'}) as any;
+ expect(search.items).toMatchObject([{id:'ans_old',answer:'Find the archived answer',answerSeq:20}]);
+ const jump=await harness.behavior.callRpc('list',{view:'all',threadId:'thr_example',order:'activity',anchor:20}) as any;
+ expect(jump.items).toEqual(expect.arrayContaining([expect.objectContaining({id:'ans_old',answerSeq:20})]));
+ const saved=await harness.behavior.callRpc('list',{view:'saved',query:'Saved archive'}) as any;
+ expect(saved.items).toMatchObject([{id:'ans_saved',question:'Saved archive message',questionSeq:25}]);
 });
 
 it('jumps directly to a stored sequence and pages newer history only on demand', async () => {
