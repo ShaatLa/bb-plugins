@@ -1,24 +1,25 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { StartRefusal } from "./refusal";
-import { cardKey, parentAttachments, projectManager, readCard, readLinkedTracker, readWorkBoard, scriptCardSelectors } from "./work-board";
+import { cardKey, parentAttachments, projectManager, readCard, readLinkedTracker, readRequiredWorkBoard, readWorkBoard, requireOpenCard, scriptCardSelectors, WorkBoardReadError } from "./work-board";
 
 const scopeLine = /^Scope: plugins\/([a-z0-9][a-z0-9_-]*)\/?$/;
-const selectorRole = z.enum(["impl", "docs", "review", "check", "plan-review"]);
+const selectorRole = z.enum(["lead", "impl", "docs", "review", "check", "plan-review"]);
 
 export async function readBuilderAuthority(
   bb: BbPluginApi, projectId: string, parentThreadId: string, args: string[],
-  env: Parameters<typeof readWorkBoard>[0], signal: AbortSignal,
+  env: Parameters<typeof readWorkBoard>[0], signal: AbortSignal, includeBrief = true,
 ) {
   const selectors = scriptCardSelectors(args, true);
   if (!selectors || !cardKey.safeParse(selectors.key).success) throw new StartRefusal("invalid_arguments", "Pass --card KEY and --role ROLE for the Work Board builder.");
-  if (!selectorRole.safeParse(selectors.role).success) throw new StartRefusal("builder:unknown_role", "Choose impl, docs, review, check or plan-review.");
-  const unverified = () => new StartRefusal("card_parent_role_unverified", `${selectors.key}: Cannot verify the card parent's authority. Retry when Work Board is available.`);
+  if (!selectorRole.safeParse(selectors.role).success) throw new StartRefusal("builder:unknown_role", "Choose lead, impl, docs, review, check or plan-review.");
+  const unverified = () => new StartRefusal("card_parent_role_unverified", `${selectors.key}: Cannot verify the card parent's authority. Retry when Work Board is available.`, true);
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
   const trackerId = await readLinkedTracker(bb.sdk, projectId, deadline).catch(() => { signal.throwIfAborted(); throw unverified(); });
   const card = await readWorkBoard(env, ["show", selectors.key, "--with-plan", "--json"], signal)
     .then(output => readCard(output, selectors.key, projectId));
   if (!card.task.id || card.project.id !== trackerId) throw unverified();
+  if (selectors.role === "lead") requireOpenCard(card);
   const lines = (card.task.description ?? "").split("\n").filter(line => line.startsWith("Scope:"));
   const match = lines.length === 1 && scopeLine.exec(lines[0].trimEnd());
   if (!match) throw new StartRefusal("builder:invalid_scope", "Add one card line such as Scope: plugins/example/.");
@@ -32,7 +33,11 @@ export async function readBuilderAuthority(
   const rows = attachments?.taskThreads.filter(row => row.threadId === parentThreadId);
   const verified = !!attachments && !!rows && rows.length <= 1 && attachments.taskThreads.every(row => row.taskId === card.task.id);
   let parentAuthority: "lead" | "manager";
-  if (verified && rows?.[0]?.role === "lead" && !rows[0].historicalLead) parentAuthority = "lead";
+  if (selectors.role === "lead" && !verified) throw unverified();
+  if (selectors.role === "lead" && attachments?.taskThreads.some(row => row.role === "lead" && !row.historicalLead)) {
+    throw new StartRefusal("card_lead_occupied", `${card.task.key}: The card already has a lead.`);
+  }
+  if (selectors.role !== "lead" && verified && rows?.[0]?.role === "lead" && !rows[0].historicalLead) parentAuthority = "lead";
   else {
     const manager = await bb.sdk.plugins.callRpc({ pluginId: "work-board", method: "config.get", input: { projectId: trackerId, key: "manager" }, outputSchema: projectManager, signal: deadline })
       .then(value => projectManager.parse(value)).catch(() => null);
@@ -44,5 +49,13 @@ export async function readBuilderAuthority(
   }
   const authority = { version: 1, projectId, requestedCard: selectors.key, cardKey: card.task.key, taskId: card.task.id,
     trackerId, role: selectors.role, parentThreadId, plugin, scope: `plugins/${plugin}/`, parentAuthority };
-  return { authority, card };
+  let dod: { items: { text: string; checked: boolean }[] } | null | undefined;
+  if (selectors.role === "lead" && includeBrief) {
+    const schema = z.object({ dod: z.object({ items: z.array(z.object({ text: z.string(), checked: z.boolean() })) }).nullable() });
+    try {
+      const parsed = schema.parse(JSON.parse(await readRequiredWorkBoard(env, ["dod", "show", card.task.id, "--json"], signal)));
+      dod = parsed.dod;
+    } catch { signal.throwIfAborted(); throw new WorkBoardReadError(); }
+  }
+  return { authority, card, ...(dod !== undefined ? { dod } : {}) };
 }

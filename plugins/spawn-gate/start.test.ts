@@ -352,14 +352,18 @@ it("runs the Work Board builder and counts successes and fixed refusals through 
   const docsModels = [{ providerId: "codex", model: "docs-codex-model" }, { providerId: "claude-code", model: "docs-claude-model" }];
   const config = {
     managerThreadId: "thr_manager", owners: { example: parent, other: "thr_other" },
-    roles: { impl: models, docs: docsModels, review: models, check: models, "plan-review": models },
+    roles: { lead: models, impl: models, docs: docsModels, review: models, check: models, "plan-review": models },
   };
   await writeFile(configPath, JSON.stringify({ ...config, owners: { other: "thr_other" } }));
   vi.stubEnv("BB_SPAWN_GATE_WORK_BOARD_CONFIG", configPath);
   vi.stubEnv("EXAMPLE_CARD_JSON", cardPath);
   vi.stubEnv("EXAMPLE_PARENT_JSON", '{"thread":{"providerId":"codex","environmentId":"env_example"}}');
   await writeFile(join(f.root, "bin", "bb"), `#!/bin/sh
-if [ "$1" = thread ]; then
+if [ "$2" = dod ]; then
+  printf x >> "$EXAMPLE_DOD_LOG"
+  printf '%s\n' "$EXAMPLE_DOD_JSON"
+  [ "$EXAMPLE_DOD_FAIL" != 1 ]
+elif [ "$1" = thread ]; then
   printf '%s\\n' "$EXAMPLE_PARENT_JSON"
 else
   cat "$EXAMPLE_CARD_JSON"
@@ -377,13 +381,32 @@ fi
   f.harness.sdk.stub("environments.get", async () => ({ hostId: "host_example" }));
   f.harness.sdk.stub("providers.list", async () => []);
   f.harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "work-board", enabled: true, version: "0.169.0" }] }));
+  let providersReady = true;
   f.harness.sdk.stub("system.providerStates", async () => ({
-    providers: models.map(({ providerId }) => ({ providerId, status: "ready" })),
+    providers: providersReady ? [...models, { providerId: "local-models" }].map(({ providerId }) => ({ providerId, status: "ready" })) : [],
   }));
   f.harness.sdk.stub("providers.models", async ({ providerId }: { providerId: string }) => ({
-    models: [...models, ...docsModels].filter(model => model.providerId === providerId).map(({ model }) => ({ id: model })),
+    models: [...models, ...docsModels, { providerId: "local-models", model: "local/example/model:Q4" }].filter(model => model.providerId === providerId).map(({ model }) => ({ id: model })),
   }));
+  let leadMode = false;
+  let leadIncumbent = false;
+  let leadHistorical = false;
+  let leadReadFails = false;
+  let leadWrongManager = false;
+  let leadReadCount = 0;
+  let incumbentOnRefresh = false;
+  let reorderAdvice = false;
+  let attachedLeadRole: string | undefined;
+  const dodLog = join(f.root, "dod-reads");
+  vi.stubEnv("EXAMPLE_DOD_LOG", dodLog);
+  vi.stubEnv("EXAMPLE_DOD_JSON", '{"dod":{"items":[{"text":"Complete the full criterion", "checked":false}]}}');
   f.harness.sdk.stub("plugins.callRpc", async ({ pluginId, method, input }: { pluginId: string; method: string; input: { key?: string } }) => {
+    if (pluginId === "tokenomos" && method === "limits.preferred.v1" && reorderAdvice) {
+      const observedAt = Date.now() - 10, validUntil = Date.now() + 10_000;
+      const preferred = { providerId: "claude-code", route: "direct", state: "ready", score: 1, observedAt, validUntil };
+      return { version: 1, hostId: "host_example", now: Date.now(), preferred,
+        providers: [preferred, { providerId: "codex", route: "direct", state: "exhausted", observedAt, validUntil, retryAt: null }] };
+    }
     if (pluginId === "tokenomos" && "roomFor" in input && Array.isArray(input.roomFor)) {
       return { version: 1, roomScores: input.roomFor.map(query => ({ ...query, hostId: "host_example",
         state: "known", coverage: { usable: 1, measured: 1, paidKeys: 0 },
@@ -392,8 +415,17 @@ fi
         reasonCode: null, observedAt: Date.now() - 100, validUntil: Date.now() + 10_000 })) };
     }
     if (method === "listProjects") return { projects: [{ id: "tracker_example", linkedBbProjectId: f.request.projectId }] };
-    if (method === "listTaskThreads") return { taskThreads: [{ taskId: "task_a", threadId: parent, role: "lead", historicalLead: false }] };
-    if (method === "config.get" && input.key === "manager") return { projectId: "tracker_example", values: { manager: config.managerThreadId } };
+    if (method === "listTaskThreads") {
+      if (leadReadFails) throw new Error("unavailable");
+      if (leadMode) leadReadCount++;
+      return { taskThreads: leadMode && !leadIncumbent && !leadHistorical && !(incumbentOnRefresh && leadReadCount > 1) ? [] : [{ taskId: "task_a", threadId: parent, role: "lead", historicalLead: leadHistorical }] };
+    }
+    if (method === "config.get" && input.key === "manager") return { projectId: "tracker_example", values: { manager: leadMode && !leadWrongManager ? parent : config.managerThreadId } };
+    if (leadMode && method === "config.get" && input.key === "sessionRoles") return { projectId: "tracker_example", values: { sessionRoles: [{ key: "lead", label: "Lead" }] } };
+    if (leadMode && method === "taskThreadsAttach") {
+      attachedLeadRole = (input as { role?: string }).role;
+      return { threadId: "thr_child" };
+    }
     if (pluginId === "work-board") throw oldRoleCatalog();
     throw new Error("Account Pooler not installed");
   });
@@ -420,6 +452,39 @@ fi
   await writeFile(cardPath, JSON.stringify({ ok: false, error: { code: "task_not_found" } }));
   expect(await f.v2({ dryRun: true, args: ["--card", "EXA-1", "--role", "impl"] })).toMatchObject({ reasonCode: "card_not_found", retryable: false });
   await saveCard();
+  leadMode = true;
+  await writeFile(configPath, JSON.stringify({ ...config, environment: "reuse-parent" }));
+  card.plan = null as unknown as typeof plan; await saveCard();
+  expect(await launch("lead")).toMatchObject({ build: {
+    brief: expect.stringContaining("> [ ] Complete the full criterion"),
+    spawn: { providerId: "codex", environment: { type: "host", workspace: { type: "managed-worktree" } } },
+  } });
+  expect(await readFile(dodLog, "utf8")).toBe("x");
+  const leadAlias = await f.start({ ...f.request, args: ["--card", "OLD-1", "--role", "lead"], dryRun: true });
+  expect(leadAlias).toMatchObject({ build: { brief: expect.stringContaining("EXA-1 · lead · Example") } });
+  expect(leadAlias).toMatchObject({ build: { brief: expect.stringContaining("independent plan review before implementation") } });
+  expect(leadAlias).toMatchObject({ build: { brief: expect.stringContaining("firsthand implementation stays with the executor") } });
+  plan.state = "draft"; card.plan = plan; await saveCard();
+  expect(await launch("lead")).toMatchObject({ build: { brief: expect.stringContaining("## Plan v1 (draft)") } });
+  vi.stubEnv("EXAMPLE_DOD_JSON", '{"dod":null}');
+  expect(await launch("lead")).toMatchObject({ build: { brief: expect.stringContaining("No Definition of done is configured.") } });
+  vi.stubEnv("EXAMPLE_DOD_JSON", '{}');
+  expect(await f.v2({ dryRun: true, args: ["--card", task.key, "--role", "lead"] })).toMatchObject({ outcome: "refused", reasonCode: "board_unavailable", retryable: true });
+  vi.stubEnv("EXAMPLE_DOD_JSON", '{"dod":null}'); vi.stubEnv("EXAMPLE_DOD_FAIL", "1");
+  expect(await f.v2({ dryRun: true, args: ["--card", task.key, "--role", "lead"] })).toMatchObject({ outcome: "refused", reasonCode: "board_unavailable", retryable: true });
+  vi.stubEnv("EXAMPLE_DOD_FAIL", "0");
+  leadIncumbent = true;
+  expect(await f.v2({ dryRun: true, args: ["--card", task.key, "--role", "lead"] })).toMatchObject({ outcome: "refused", reasonCode: "card_lead_occupied", retryable: false });
+  leadIncumbent = false; leadReadFails = true;
+  expect(await f.v2({ dryRun: true, args: ["--card", task.key, "--role", "lead"] })).toMatchObject({ outcome: "refused", reasonCode: "card_parent_role_unverified", retryable: true });
+  leadReadFails = false; leadWrongManager = true;
+  expect(await f.v2({ dryRun: true, args: ["--card", task.key, "--role", "lead"] })).toMatchObject({ outcome: "refused", reasonCode: "card_parent_role_forbidden", retryable: false });
+  leadWrongManager = false; leadHistorical = true;
+  vi.stubEnv("EXAMPLE_DOD_JSON", '{"dod":null}');
+  expect(await launch("lead")).toMatchObject({ build: { brief: expect.stringContaining("No Definition of done is configured.") } });
+  leadHistorical = false; plan.state = "approved";
+  card.plan = plan; leadMode = false; await saveCard();
+  await writeFile(configPath, JSON.stringify(config));
   const moved = await f.start({ ...f.request, args: ["--card", "OLD-1", "--role", "impl"], dryRun: true });
   expect(moved).toMatchObject({ build: { brief: expect.stringContaining("EXA-1 · impl") } });
   expect(await launch("impl")).toMatchObject({ build: {
@@ -449,7 +514,7 @@ fi
   expect(await launch("plan-review")).toMatchObject({ build: { spawn: { providerId: "claude-code" } } });
   await expect(launch("impl")).rejects.toThrow('{"reasonCode": "no_approved_plan"}');
   await expect(launch("docs")).rejects.toThrow('{"reasonCode": "no_approved_plan"}');
-  await expect(launch("unrecognized")).rejects.toThrow('Choose impl, docs, review, check or plan-review.');
+  await expect(launch("unrecognized")).rejects.toThrow('Choose lead, impl, docs, review, check or plan-review.');
   task.status = "done"; await saveCard();
   await expect(launch("check")).rejects.toThrow('{"reasonCode": "card_closed"}');
   task.status = "in_progress"; task.type = "epic"; await saveCard();
@@ -484,12 +549,49 @@ fi
 
   expect(f.spawn).toHaveBeenCalledTimes(2);
   const report = await f.report({ events: true });
-  expect(report.projects[0]).toMatchObject({ starts: 2, dryRuns: 6, blockedStarts: 0 });
+  expect(report.projects[0]).toMatchObject({ starts: 2, dryRuns: 11, blockedStarts: 0 });
   expect(report.events?.map(event => event.reason).sort()).toEqual([
+    "board_unavailable", "board_unavailable",
     "builder:card_closed", "builder:missing_review_range", "builder:no_approved_plan", "builder:no_approved_plan",
     "builder:open_dependency", "builder:open_dependency", "builder:open_dependency", "builder:open_dependency",
-    "builder:unknown_role", "builder:unsupported_card_type", "card_not_found", "wrong_project",
+    "builder:unknown_role", "builder:unsupported_card_type", "card_lead_occupied", "card_not_found", "card_parent_role_forbidden", "card_parent_role_unverified", "wrong_project",
   ]);
+  leadMode = true;
+  const projectLifecycle = card.project as typeof card.project & { workflowPolicy?: { doneStatus: string } };
+  projectLifecycle.workflowPolicy = { doneStatus: "custom_done" };
+  projectLifecycle.statuses.push({ id: "custom_done" });
+  task.status = "custom_done"; vi.stubEnv("EXAMPLE_DOD_JSON", "{}"); await saveCard();
+  expect(await f.v2({ dryRun: true, args: ["--card", task.key, "--role", "lead"] })).toMatchObject({ outcome: "refused", reasonCode: "card_not_open" });
+  task.status = "in_progress";
+  (task as { archivedAt: string | null }).archivedAt = "2025-01-01T00:00:00Z"; await saveCard();
+  expect(await f.v2({ dryRun: true, args: ["--card", task.key, "--role", "lead"] })).toMatchObject({ outcome: "refused", reasonCode: "card_not_open" });
+  (task as { archivedAt: string | null }).archivedAt = null;
+  card.dependencies.blockedBy[0].status = "in_progress";
+  vi.stubEnv("EXAMPLE_DOD_JSON", '{"dod":null}'); await saveCard();
+  await expect(launch("lead")).rejects.toThrow('{"reasonCode": "open_dependency"}');
+  card.dependencies.blockedBy[0].status = "done"; await saveCard();
+  expect(await launch("lead", false)).toMatchObject({ dryRun: false, threadId: "thr_child" });
+  expect(attachedLeadRole).toBe("lead");
+  const mintCount = f.mint.mock.calls.length, spawnCount = f.spawn.mock.calls.length;
+  const leadArgs = ["--card", task.key, "--role", "lead"];
+  leadReadCount = 0; incumbentOnRefresh = true;
+  expect(await f.v2({ args: leadArgs })).toMatchObject({ outcome: "refused", reasonCode: "card_lead_occupied", retryable: false });
+  expect(leadReadCount).toBe(2);
+  leadReadCount = 0;
+  expect(await f.v2({ args: leadArgs, dryRun: true })).toMatchObject({ outcome: "refused", reasonCode: "card_lead_occupied", retryable: false });
+  expect(leadReadCount).toBe(2);
+  incumbentOnRefresh = false;
+  providersReady = false;
+  expect(await f.v2({ args: leadArgs })).toMatchObject({ outcome: "refused", reasonCode: "provider_not_ready", retryable: true });
+  await writeFile(configPath, JSON.stringify({ ...config, roles: { ...config.roles, lead: [{ providerId: "local-models", model: "local/example/model:Q4" }] } }));
+  expect(await f.v2({ args: leadArgs })).toMatchObject({ outcome: "refused", reasonCode: "capacity_unavailable", retryable: true });
+  expect(f.mint).toHaveBeenCalledTimes(mintCount);
+  expect(f.spawn).toHaveBeenCalledTimes(spawnCount);
+  providersReady = true; reorderAdvice = true;
+  await writeFile(configPath, JSON.stringify(config));
+  expect(await f.v2({ args: leadArgs, dryRun: true })).toMatchObject({ outcome: "success", result: { build: { spawn: { providerId: "claude-code" } } } });
+  reorderAdvice = false;
+  leadMode = false;
 
   task.description = "Scope: plugins/example/";
   const optionalCard = card as { plan: typeof plan | null };
@@ -546,8 +648,8 @@ fi
       spawn: { environment: reused, parentNotifications: "stuck" },
     } });
   }
-  expect(f.mint).toHaveBeenCalledTimes(2);
-  expect(f.spawn).toHaveBeenCalledTimes(2);
+  expect(f.mint).toHaveBeenCalledTimes(3);
+  expect(f.spawn).toHaveBeenCalledTimes(3);
   expect(await launch("review", false)).toMatchObject({ dryRun: false, threadId: "thr_child" });
   expect(f.spawn).toHaveBeenLastCalledWith(expect.objectContaining({ environment: reused }));
   expect(await launch("impl", false, ...pinOptions)).toMatchObject({ dryRun: false, threadId: "thr_child" });
@@ -580,6 +682,24 @@ fi
   f.policy.script = "builder.py";
   await expect(launch("impl")).rejects.toThrow("compatible Spawn Gate server with verified Work Board builder authority");
 }, 25_000);
+
+it("settles an admitted lead start with the exact attached role", async () => {
+  const f = await recapFixture("script", {}, true);
+  const call = vi.fn(async ({ method, input }: { method: string; input: { attemptId: string; threadId?: string } }) => {
+    if (method === "config.get") return roleCatalog("lead");
+    const scope = { attemptId: input.attemptId, taskId: f.card.task.id, workBoardProjectId: f.card.project.id,
+      bbProjectId: f.request.projectId, reservationId: "reservation-example", slot: "new" };
+    if (method === "activeCards.reserve.v1") return { ...scope, status: "reserved", threadId: null };
+    if (method === "activeCards.settle.v1") return { ...scope, status: "attached", threadId: input.threadId };
+    throw new Error(`unexpected ${method}`);
+  });
+  f.harness.sdk.stub("plugins.callRpc", call);
+  expect(await f.v2({ args: f.argsFor("lead") })).toMatchObject({ outcome: "success", result: {
+    threadId: "thr_child", attachment: { status: "attached", role: "lead", card: "EXA-1" },
+  } });
+  expect(call).toHaveBeenCalledWith(expect.objectContaining({ method: "activeCards.reserve.v1", input: expect.objectContaining({ role: "lead" }) }));
+  expect(call).toHaveBeenCalledWith(expect.objectContaining({ method: "activeCards.settle.v1", input: expect.objectContaining({ outcome: "child_confirmed", threadId: "thr_child" }) }));
+});
 
 it("fetches an orphan builder branch and refuses a tag with the same name as a missing branch", async () => {
   const f = await fixture();

@@ -417,7 +417,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         }
         let verifiedBuilder: Awaited<ReturnType<typeof readBuilderAuthority>> | undefined;
         if (inside === workBoardBuilderPath) {
-          const readAuthority = () => readBuilderAuthority(bb, request.projectId, request.parentThreadId, request.args, env, signal);
+          const readAuthority = (includeBrief = true) => readBuilderAuthority(bb, request.projectId, request.parentThreadId, request.args, env, signal, includeBrief);
           const initial = await readAuthority().catch(error => {
             if (error instanceof StartRefusal) reason = error.reasonCode;
             throw error;
@@ -425,7 +425,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
           verifiedBuilder = initial;
           refreshBuilderAuthority = async () => {
             try {
-              const latest = await readAuthority();
+              const latest = await readAuthority(false);
               if (JSON.stringify(latest.authority) !== JSON.stringify(initial.authority)) {
                 throw new StartRefusal("card_parent_role_unverified", "The Work Board builder authority changed during preparation. Retry the launch.");
               }

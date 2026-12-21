@@ -17,6 +17,7 @@ builder tests, set `BB_SPAWN_GATE_WORK_BOARD_CONFIG` to a private fixture path.
 {
   "environment": "managed-worktree",
   "roles": {
+    "lead": [{ "providerId": "codex", "model": "lead-model", "reasoningLevel": "medium" }],
     "impl": [
       { "providerId": "codex", "model": "codex-model" },
       { "providerId": "claude-code", "model": "claude-model" }
@@ -78,6 +79,11 @@ predecessors to be Done. A `plan-review` brief lists any open predecessors. Add 
 `Scope: plugins/example/`. Trailing whitespace on that line is allowed. The scope is required. Only the current card Lead or project manager can launch. An open
 epic returns `unsupported_card_type`; use a task key from the epic.
 
+The `lead` role requires the configured live manager as parent and a card with
+no current lead. It accepts a missing or draft plan without an exemption and
+always uses a managed worktree on the default branch. Configure `roles.lead` on
+the server with the permitted provider, model and reasoning level.
+
 An active Work Board plan exemption stands in for an approved plan for
 `impl`, `docs`, `review`, and `check`. A `plan-review` still requires a saved plan.
 
@@ -96,7 +102,7 @@ An active Work Board plan exemption stands in for an approved plan for
 - `plan-review` identifies the caller as the plan author.
   Save the draft, launch the reviewer, and submit the plan to its thread ID.
 
-Every role must message its parent when done or blocked, even if the result
+Other roles must message their parent when done or blocked, even if the result
 also appears in the final reply. For example,
 `bb thread tell thr_parent 'Reviewed the change. No blocking findings.'`.
 

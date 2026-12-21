@@ -20,6 +20,16 @@ export async function readWorkBoard(env: NodeJS.ProcessEnv & { BB_CLI: string },
   }
 }
 
+export async function readRequiredWorkBoard(env: NodeJS.ProcessEnv & { BB_CLI: string }, args: string[], signal: AbortSignal) {
+  try {
+    const { stdout } = await execFileAsync(env.BB_CLI, ["work-board", ...args], { env, signal, timeout: 60_000, maxBuffer: 16 << 20 });
+    return stdout;
+  } catch {
+    signal.throwIfAborted();
+    throw new WorkBoardReadError();
+  }
+}
+
 export function showWorkBoardCard(env: Parameters<typeof readWorkBoard>[0], key: string, signal: AbortSignal) {
   return readWorkBoard(env, ["show", key, "--json", "--comments", "0"], signal);
 }

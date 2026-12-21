@@ -11,6 +11,7 @@ import sys
 
 
 ROLE_RULES = {
+    "lead": "Lead the card through planning, review, implementation and release.",
     "impl": "Implement the approved plan. Hand over one commit on fresh origin/main without a version bump.",
     "docs": "Edit only documentation, following the card instructions. Hand over one commit on fresh origin/main without a version bump.",
     "review": "Review the exact range below and report actionable findings. Leave the implementation unchanged.",
@@ -149,7 +150,7 @@ def assemble(card, config, request, role, provider, model, reason, scope):
         raise Refusal("open_dependency", "Wait until all blocking Work Board tasks are Done.")
     if role == "plan-review" and (not plan or not plan.get("body")):
         raise Refusal("missing_plan", "Save the plan before launching its reviewer.")
-    if role != "plan-review" and not exempt and (not plan or plan["state"] != "approved"):
+    if role not in ("lead", "plan-review") and not exempt and (not plan or plan["state"] != "approved"):
         raise Refusal("no_approved_plan", "Get the current plan version approved before launching this role.")
     excluded, review = None, ""
     if role == "review":
@@ -166,7 +167,7 @@ def assemble(card, config, request, role, provider, model, reason, scope):
                 break
         if not review:
             raise Refusal("missing_review_range", "Have the implementation agent post: Review range: <full BASE SHA>..<full HEAD SHA>.")
-    reuse_parent = config.get("environment") == "reuse-parent"
+    reuse_parent = role != "lead" and config.get("environment") == "reuse-parent"
     parent_thread = bb("thread", "show", parent)["thread"] if reuse_parent or role == "plan-review" else {}
     if role == "plan-review":
         excluded = parent_thread["providerId"]
@@ -180,8 +181,8 @@ def assemble(card, config, request, role, provider, model, reason, scope):
         raise Refusal("missing_parent_environment", "Launch from a parent thread with an attached BB environment.")
     execution, policy = role_route(config, role, excluded, provider, model, reason)
     key, title = task["key"], " ".join(task["title"].split())
-    plan_section = (f"## Plan v{plan['version']} ({plan['state']})\n{quote(plan['body'])}\n"
-                    if plan else "## Plan\nno plan: plan exemption active\n")
+    plan_section = (f"## Plan v{plan['version']} ({plan['state']})\n{quote(plan.get('body') or '')}\n"
+                    if plan else "## Plan\nNo plan has been saved.\n" if role == "lead" else "## Plan\nno plan: plan exemption active\n")
     role_rule = ROLE_RULES[role]
     if not plan and exempt:
         role_rule = role_rule.replace("the approved plan", "the card instructions")
@@ -194,13 +195,26 @@ def assemble(card, config, request, role, provider, model, reason, scope):
         f"{review}\n## Card ({task['status']})\n{quote(task.get('description') or '')}\n\n"
         f"{plan_section}"
     )
+    if role == "lead":
+        dod = request["workBoard"]["dod"]
+        criteria = ("\n".join(quote(f"[{'x' if item['checked'] else ' '}] {item['text']}") for item in dod["items"])
+                    if dod is not None else "No Definition of done is configured.")
+        brief = (
+            f"{key} · lead · {title}\n\nKeep work within `{scope}`.\n"
+            "Spawn Gate attaches this session as lead. Start from this brief; read the card later only when notified of new input or the workflow requires a fresh version.\n"
+            "Prepare the plan and obtain independent plan review before implementation. Route implementation to an executor and obtain an independent code review; firsthand implementation stays with the executor. "
+            "Use Work Board for Current state, evidence, owner decisions and release/install handoff. Follow the project lead rules and Slots limits.\n"
+            f"Use `bb work-board update {key} --progress <state>`, `bb work-board evidence {key}`, and `bb work-board question add {key}` at the relevant stages.\n\n"
+            f"## Card ({task['status']})\n{quote(task['title'])}\n\n{quote(task.get('description') or '')}\n\n"
+            f"## Definition of done\n{criteria}\n\n{plan_section}"
+        )
     spawn = {
         **execution, "parentThreadId": parent, "title": f"{key} {role}: {title}"[:120],
         "parentNotifications": "stuck",
     }
     if reuse_parent:
         spawn["environment"] = {"type": "reuse", "environmentId": parent_thread["environmentId"]}
-    elif role in {"impl", "docs", "review"}:
+    elif role in {"lead", "impl", "docs", "review"}:
         spawn["environment"] = {"type": "host", "workspace": {"type": "managed-worktree", "baseBranch": {"kind": "default"}}}
     return {"version": 1, "brief": brief, "spawn": spawn, "providerPolicy": policy}
 
@@ -235,7 +249,7 @@ def main():
         parser.error(None)
     role = args.role[0]
     if role not in ROLE_RULES:
-        raise Refusal("unknown_role", "Choose impl, docs, review, check or plan-review.")
+        raise Refusal("unknown_role", "Choose lead, impl, docs, review, check or plan-review.")
     try:
         request = json.load(sys.stdin)
     except ValueError:
