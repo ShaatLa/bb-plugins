@@ -403,6 +403,7 @@ export const taskSchema = z
     title: z.string(),
     description: z.string(),
     progressNote: z.string().nullable().default(null),
+    progressKind: z.string().regex(/^[a-z][a-z0-9-]{0,39}$/).nullable().default(null),
     progressUpdatedAt: z.string().nullable().default(null),
     progressUpdatedBy: z.string().nullable().default(null),
     status: taskStatusSchema,
@@ -1869,10 +1870,15 @@ export const tasksRpcContract = {
     input: z.object({ taskId: idSchema, state: z.enum(SETTABLE_PLAN_STATES), author: planAuthorSchema }).strict(),
     output: planStateResultSchema,
   },
+  reportLog: {
+    input: z.object({ taskId: idSchema, limit: z.number().int().min(1).max(100).default(50), cursor: z.number().int().positive().optional() }).strict(),
+    output: z.object({ entries: z.array(z.object({ id: z.number(), reportId: z.string(), createdAt: z.string(), projectId: z.string(), taskId: z.string(), taskKey: z.string(), sender: z.string(), kind: z.string().nullable(), incident: z.boolean(), route: z.string(), targetRole: z.string(), targetThread: z.string().nullable(), mode: z.string(), outcome: z.string(), reason: z.string() }).strict()), nextCursor: z.number().nullable() }).strict(),
+  },
   listTasks: {
     input: z
       .object({
         ...taskDateFiltersSchema.shape,
+        progressKind: z.string().regex(/^[a-z][a-z0-9-]{0,39}$/i).transform((v) => v.toLowerCase()).optional(),
         archive: z.enum(["active", "archived", "all"]).default("active"),
         projectId: idSchema.optional(),
         statuses: z.array(taskStatusSchema).optional(),

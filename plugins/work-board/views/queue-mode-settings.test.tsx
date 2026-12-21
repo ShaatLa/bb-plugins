@@ -16,53 +16,64 @@ Element.prototype.setPointerCapture ??= () => {};
 const app = await loadPluginApp(() => import("../app"));
 afterEach(cleanup);
 
-it("autosaves each report notification switch for the selected project", async () => {
+it("creates, updates and removes report types with independent keyed saves", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {
-    const store = createStore(bb);
-    registerTasksApi(bb, store);
-    registerAttention(bb);
+    const store = createStore(bb); registerTasksApi(bb, store); registerAttention(bb);
     const project = store.tasks.createProject({ name: "Alpha", prefix: "ALP", color: "blue" });
     const settings = renderSlot(app.settingsSections[0]!, {}, {
       rpc: Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)])),
       sdk: { threads: { list: async () => [] } },
     });
-    for (const [label, key] of [["READY reports", "notifyReadyReports"], ["QUESTION reports", "notifyQuestionReports"], ["BLOCKER reports", "notifyBlockerReports"]] as const) {
-      const control = await settings.findByRole("switch", { name: label });
-      await waitFor(() => expect(control).toHaveProperty("disabled", false));
-      expect(settings.rpcCalls).toContainEqual({ method: "config.get", input: { projectId: project.id, key } });
-      expect(control.getAttribute("aria-checked")).toBe("true");
-      fireEvent.click(control);
-      await waitFor(() => expect(settings.rpcCalls).toContainEqual({ method: "config.set", input: { projectId: project.id, key, value: "off" } }));
-      await waitFor(() => expect(control.getAttribute("aria-checked")).toBe("false"));
-      await waitFor(() => expect(settings.rpcCalls.filter(call => call.method === "config.get" && (call.input as { key?: string }).key === key).length).toBeGreaterThanOrEqual(2));
-    }
+    const mode = await settings.findByRole("combobox", { name: "Report delivery mode" });
+    await waitFor(() => expect(mode).toHaveProperty("disabled", false));
+    fireEvent.click(mode); fireEvent.click(await settings.findByRole("option", { name: "Steer" }));
+    await waitFor(() => expect(settings.rpcCalls).toContainEqual({ method: "config.set", input: { projectId: project.id, key: "reportDeliveryMode", value: "steer" } }));
+    const ready = await settings.findByRole("combobox", { name: "READY" });
+    await waitFor(() => expect(ready).toHaveProperty("disabled", false));
+    fireEvent.click(ready); fireEvent.click(await settings.findByRole("option", { name: "Manager" }));
+    await waitFor(() => expect(settings.rpcCalls).toContainEqual({ method: "config.set", input: { projectId: project.id, key: "reportTypes.ready", value: "manager" } }));
+    fireEvent.click(settings.getByRole("button", { name: "Add type" }));
+    fireEvent.change(settings.getByRole("textbox", { name: "Report type" }), { target: { value: "info" } });
+    fireEvent.click(settings.getByRole("button", { name: "Create" }));
+    await waitFor(() => expect(settings.rpcCalls).toContainEqual({ method: "config.set", input: { projectId: project.id, key: "reportTypes.info", value: "lead" } }));
+    fireEvent.click(await settings.findByRole("button", { name: "Remove INFO" }));
+    fireEvent.click(await settings.findByRole("button", { name: "Remove" }));
+    await waitFor(() => expect(settings.rpcCalls).toContainEqual({ method: "config.set", input: { projectId: project.id, key: "reportTypes.info", value: null } }));
   } finally { await harness.dispose(); }
 });
 
-it("keeps other report settings intact and retries a failed notification save", async () => {
+it("validates type creation and refreshes a failed route save", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {
-    const store = createStore(bb);
-    registerTasksApi(bb, store);
-    registerAttention(bb);
+    const store = createStore(bb); registerTasksApi(bb, store); registerAttention(bb);
     const project = store.tasks.createProject({ name: "Alpha", prefix: "ALP", color: "blue" });
     let fail = true;
     const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => {
-      const request = input as { key?: string };
-      if (method === "config.set" && request.key === "notifyReadyReports" && fail) { fail = false; throw new Error("save unavailable"); }
+      if (method === "config.set" && (input as {key?: string}).key === "reportTypes.ready" && fail) { fail = false; throw new Error("save unavailable"); }
       return harness.callRpc(method, input);
     }]));
     const settings = renderSlot(app.settingsSections[0]!, {}, { rpc, sdk: { threads: { list: async () => [] } } });
-    const ready = await settings.findByRole("switch", { name: "READY reports" });
+    const ready = await settings.findByRole("combobox", { name: "READY" });
     await waitFor(() => expect(ready).toHaveProperty("disabled", false));
-    fireEvent.click(ready);
+    fireEvent.click(ready); fireEvent.click(await settings.findByRole("option", { name: "Manager" }));
     await settings.findByText(/Failed: save unavailable/);
-    expect(ready.getAttribute("aria-checked")).toBe("true");
-    expect(settings.getByRole("switch", { name: "QUESTION reports" }).getAttribute("aria-checked")).toBe("true");
+    expect(await harness.callRpc("config.get", { projectId: project.id, key: "reportTypes.ready" })).toEqual({ projectId: project.id, values: { "reportTypes.ready": "lead" } });
     fireEvent.click(settings.getByRole("button", { name: "Retry" }));
-    await waitFor(() => expect(ready.getAttribute("aria-checked")).toBe("false"));
-    expect(await harness.callRpc("config.get", { projectId: project.id, key: "notifyQuestionReports" })).toEqual({ projectId: project.id, values: { notifyQuestionReports: "on" } });
+    await waitFor(async () => expect(await harness.callRpc("config.get", { projectId: project.id, key: "reportTypes.ready" })).toEqual({ projectId: project.id, values: { "reportTypes.ready": "manager" } }));
+    await waitFor(() => expect(ready.textContent).toContain("Manager"));
+    fireEvent.click(settings.getByRole("button", { name: "Add type" }));
+    fireEvent.change(settings.getByRole("textbox", { name: "Report type" }), { target: { value: "ready" } });
+    fireEvent.click(settings.getByRole("button", { name: "Create" }));
+    await settings.findByText("This type already exists.");
+    fireEvent.change(settings.getByRole("textbox", { name: "Report type" }), { target: { value: "1invalid" } });
+    fireEvent.click(settings.getByRole("button", { name: "Create" }));
+    await settings.findByText(/Use 1–40 letters/);
+    fireEvent.change(settings.getByRole("textbox", { name: "Report type" }), { target: { value: "InCiDeNt" } });
+    fireEvent.click(settings.getByRole("button", { name: "Create" }));
+    await settings.findByText(/reserved for incidents/);
+    expect(settings.rpcCalls).toContainEqual({ method: "config.get", input: { projectId: project.id, key: "reportTypes" } });
+    expect(settings.rpcCalls).toContainEqual({ method: "config.get", input: { projectId: project.id, key: "reportDeliveryMode" } });
   } finally { await harness.dispose(); }
 });
 
@@ -182,7 +193,7 @@ it("shows the verdict steering switch off by default and writes the one-key sett
       rpc: Object.fromEntries(Object.keys(tasksRpcContract).map((method) => [method, (input: unknown) => harness.callRpc(method, input)])),
       sdk: { threads: { list: async () => [] } },
     });
-    const steer = await settings.findByRole("switch", { name: "Steer reviewer verdicts into the lead's running turn" });
+    const steer = await settings.findByRole("switch", { name: "Steer plan reviewer verdicts into the recipient's running turn" });
     await waitFor(() => expect(steer).toHaveProperty("disabled", false));
     expect(steer.getAttribute("aria-checked")).toBe("false");
     fireEvent.click(steer);
@@ -233,4 +244,36 @@ it("shows Automatically start queued cards off by default, saves only that field
   } finally {
     await harness.dispose();
   }
+});
+
+
+it("disables creation until types load and displays creation errors inside the dialog", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  try {
+    const store = createStore(bb); registerTasksApi(bb, store); registerAttention(bb);
+    store.tasks.createProject({ name: "Alpha", prefix: "ALP", color: "blue" });
+    const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, async (input: unknown) => {
+      const key = (input as {key?: string}).key;
+      if (method === "config.get" && key === "reportTypes") await gate;
+      if (method === "config.set" && key === "reportTypes.extra") throw new Error("creation failed");
+      if (method === "config.set" && key === "reportTypes.ready" && (input as {value?: unknown}).value === null) throw new Error("removal failed");
+      return harness.callRpc(method, input);
+    }]));
+    const settings = renderSlot(app.settingsSections[0]!, {}, { rpc, sdk: { threads: { list: async () => [] } } });
+    const add = await settings.findByRole("button", { name: "Add type" });
+    expect(add).toHaveProperty("disabled", true);
+    release();
+    await waitFor(() => expect(add).toHaveProperty("disabled", false));
+    fireEvent.click(add);
+    fireEvent.change(settings.getByRole("textbox", { name: "Report type" }), { target: { value: "extra" } });
+    fireEvent.click(settings.getByRole("button", { name: "Create" }));
+    const dialog = await settings.findByRole("dialog");
+    await waitFor(() => expect(dialog.textContent).toContain("creation failed"));
+    fireEvent.click(settings.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(await settings.findByRole("button", { name: "Remove READY" }));
+    fireEvent.click(settings.getByRole("button", { name: "Remove" }));
+    await waitFor(() => expect(settings.getByRole("dialog").textContent).toContain("removal failed"));
+  } finally { release(); await harness.dispose(); }
 });

@@ -180,10 +180,18 @@ export function steerThread(bb: BbPluginApi, threadId: string, text: string | ((
 }
 
 /** Reports preserve the original payload, but never retry an ambiguous write. */
-export function deliverReport(bb: BbPluginApi, threadId: string, text: string, steer: boolean, wanted: () => boolean): Promise<"sent" | "skipped" | "failed" | "unknown"> {
+export function deliverReport(bb: BbPluginApi, threadId: string, text: string, steer: boolean, wanted: () => boolean): Promise<"sent" | "skipped" | "failed" | "unavailable" | "unknown"> {
   return serialPerThread(threadId, async () => {
     if (!wanted()) return "skipped";
-    try { await assertSessionDeliverable(bb, threadId); } catch { return wanted() ? "failed" : "skipped"; }
+    const available = async () => {
+      try {
+        const thread = await bb.sdk.threads.get({ threadId });
+        if (threadUnavailable(thread)) return false;
+        await assertSessionDeliverable(bb, threadId, thread);
+        return true;
+      } catch { return false; }
+    };
+    if (!await available()) return wanted() ? "unavailable" : "skipped";
     if (!wanted()) return "skipped";
     let appendRejected = false;
     const disabled = () => appendRejected ? "failed" as const : "skipped" as const;
@@ -195,19 +203,23 @@ export function deliverReport(bb: BbPluginApi, threadId: string, text: string, s
         if (!wanted()) return disabled();
         const part = last?.content.length === 1 ? last.content[0] : undefined;
         if (!last || !part || part.type !== "text" || isOracleCopy(part.text) || isExecutorReminderText(part.text) || part.text.includes(WORKING_NOT_STARTED_MARKER_PREFIX) || part.text.includes("<!-- work-board-pause-expiry:") || last.originPluginId !== bb.pluginId || (last.state !== "queued" && last.state !== "waiting") || !last.editable) break;
+        if (!await available()) return wanted() ? "unavailable" : disabled();
+        if (!wanted()) return disabled();
         try {
           await bb.sdk.threads.queuedMessages.update({ threadId, queuedMessageId: last.id, expectedUpdatedAt: last.updatedAt, input: [{ ...part, text: part.text + QUEUED_NOTICE_SEPARATOR + text }] });
           return "sent";
         } catch (error) {
           if (isPreconditionRejection(error)) { if (!wanted()) return disabled(); continue; }
           if (!isDefiniteSendFailure(error)) return "unknown";
-          // An explicit client rejection proves this append was not written. Keep its failure if policy switches off.
+          // Preserve a known rejection even if routing changes before the fallback.
           appendRejected = true;
           if (!wanted()) return "failed";
           continue;
         }
       }
     }
+    if (!wanted()) return disabled();
+    if (!await available()) return wanted() ? "unavailable" : disabled();
     if (!wanted()) return disabled();
     try {
       await bb.sdk.threads.send({ threadId, originPluginId: bb.pluginId, input: [{ type: "text", text: withPluginHeader(bb.pluginId, text), mentions: [] }], mode: steer ? "steer-if-active" : "queue-if-active" });

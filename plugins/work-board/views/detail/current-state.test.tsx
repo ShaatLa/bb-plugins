@@ -35,3 +35,17 @@ it("renders current state and edits it through updateTask", async () => {
   fireEvent.click(section.getByRole("button", { name: "Cancel" }));
   expect(section.getByText("Ready for review")).toBeTruthy();
 });
+
+
+it("renders the Current state report type", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+  harnesses.push(harness);
+  const store = createStore(bb); registerTasksApi(bb, store);
+  const project = store.tasks.createProject({ name: "State", prefix: "STA", color: "blue" });
+  const task = store.tasks.createTask({ projectId: project.id, title: "Current state" });
+  bb.storage.database().prepare("UPDATE tasks SET progress_note='Done',progress_kind='ready' WHERE id=?").run(task.id);
+  const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)]));
+  const slot = renderSlot(app.navPanels[0]!, { subPath: `task/${task.key}` }, { rpc });
+  const section = within(await slot.findByRole("region", { name: "Current state" }));
+  expect(await section.findByText("READY")).toBeTruthy();
+});

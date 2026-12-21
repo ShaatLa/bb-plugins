@@ -85,6 +85,7 @@ export const archiveProjectSchema = z
       z.literal(STAFFING_SUCCESSOR_ARCHIVE_VERSION),
       z.literal(42),
       z.literal(43),
+      z.literal(44),
     ]),
     // `specLabels` was a v28 field; it is read and ignored.
     project: projectSchema.omit({ planFreeze: true, overview: true, maxPlanIterations: true, ownerLanguage: true, planExemptionPolicy: true, requireRecapApproval: true, sessionRoleInstructions: true }).extend({ specLabels: z.array(z.string()).optional(), checkReceipt: z.unknown().optional(), checkReadiness: z.unknown().optional(), doneRequiresReview: z.unknown().optional(), doneFromStatuses: z.unknown().optional() }).transform(({ checkReceipt: _receipt, checkReadiness: _readiness, doneRequiresReview: _review, doneFromStatuses: _statuses, ...project }) => project),
@@ -165,6 +166,7 @@ export const archiveRecapNoteSchema = recapNoteSchema.omit({ taskId: true });
 export const archiveTaskSchema = z
   .object({
     task: taskSchema.omit({ planExemption: true }).extend({
+      progressKind: z.string().regex(/^[a-z][a-z0-9-]{0,39}$/).nullable().optional(),
       ordinaryVisible: z.boolean().optional(),
       scheduledRole: z.enum(["template", "recurring_run", "one_time_run"]).optional(),
     }).transform(({ ordinaryVisible, scheduledRole, ...task }) => task),
@@ -328,8 +330,9 @@ export function validateArchive(archive: ProjectArchive): void {
   if (manifest.sessionRoles !== undefined) normalizeCatalog(manifest.sessionRoles);
   unique(records.flatMap(record => record.definitionOfDone?.items.map(item => item.id) ?? []), "Definition of done item ID");
   for (const record of records) {
+    if (manifest.version < 44 && record.task.progressKind != null) throw new Error("Typed Current state requires archive v44");
     if (record.dod && manifest.version !== 42) throw new Error("Historical versioned DoD record requires archive v42");
-    if (record.definitionOfDone && manifest.version !== 43) throw new Error("Definition of done requires archive v43");
+    if (record.definitionOfDone && manifest.version < 43) throw new Error("Definition of done requires archive v43");
     if (record.dod && record.definitionOfDone) throw new Error("Mixed Definition of done records");
     if (record.dod) {
       const problem = dodRecordProblem(record.dod);

@@ -12,7 +12,7 @@ import { noticeRecapDecision } from "../plans/recap-notice";
 import { endPauses, pauseMode, setPauseMode, startManualPause, type PauseRow } from "../pause/store";
 import { pauseTargets } from "../pause/targets";
 import { assertNoSecrets } from "../shared/secret-guard";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { ORACLE_HELD, UNANSWERED_QUESTION } from "../db/waiting-on-owner";
 import { pausedOnOracle } from "../plans/pause";
 import { oracleHeldIds } from "../db/oracle-routes";
@@ -54,7 +54,7 @@ import { createLockHandlers } from "../locks/service";
 import { DEFAULT_TASK_STATUSES, STALE_STATUSES, statusLabel, taskStatusesSchema } from "../shared/statuses.js";
 import { createClosureService, type ClosureService } from "../closure/service";
 import { attachManualLink } from "../delegate/attach";
-import type { BbPluginApi, PluginRpcHandlers } from "@get-bb/plugin-sdk";
+import { PluginCliError, type BbPluginApi, type PluginRpcHandlers } from "@get-bb/plugin-sdk";
 import {
   createTasksStore,
   TaskEpicError,
@@ -70,8 +70,7 @@ import {
   removeAttachmentBlobs,
 } from "../attachments";
 import { deliverCommentToLatestAgent, notifyThread, steerThread, deliverReport } from "../steer";
-import { reportEnabled } from "../config/report-notifications";
-import { initialBriefRole } from "../notices/card-executor";
+import { reportRoute, reportDeliveryMode, normalizeReportKind } from "../config/report-notifications";
 import { getTaskCostSpans } from "../costs";
 import { reconcileTaskThreads, reconcileTaskThreadsWithAvailability, threadLiveStatus } from "../lifecycle/thread-links";
 import { truncateToWidth } from "../shared/text-measure";
@@ -713,10 +712,8 @@ export async function createComment(
   return comment;
 }
 
-export const REPORT_KINDS = ["ready", "question", "blocker", "info"] as const;
-export type ReportKind = (typeof REPORT_KINDS)[number];
+export type ReportKind = string;
 
-export const REPORT_NEED_HINT = 'Progress that asks nothing goes to bb work-board update KEY --progress "<text>", which wakes nobody.';
 
 export function reportNeedsAction(kind: ReportKind): boolean {
   return kind === "question" || kind === "blocker";
@@ -724,17 +721,15 @@ export function reportNeedsAction(kind: ReportKind): boolean {
 
 /** Action reports require a requested decision or action. Info carries only news. */
 export function reportNeed(kind: ReportKind, need: string | undefined): string | null {
-  if (kind === "info" && need !== undefined) throw new Error("An info report does not accept --need");
   const text = need?.trim() ?? "";
-  if (reportNeedsAction(kind) && !text) throw new Error(`A ${kind} report needs --need "<what the recipient must decide or do>"`);
+  if (reportNeedsAction(kind) && !text) throw new PluginCliError(`A ${kind} report needs --need "<what the recipient must decide or do>"`, { code: "missing_need", hint: "Use update KEY --progress for routine progress." });
   // A dash alone is a placeholder; "- Decide X" is a bullet that still asks for something.
   if (reportNeedsAction(kind) && /^(?:nothing|none|no action|n\/a)(?![a-z])|^-+(?!\s*\w)/i.test(text))
-    throw new Error(`A ${kind} report's --need must ask the recipient to decide or do something, not "${text.slice(0, 40)}"`);
+    throw new PluginCliError(`A ${kind} report's --need must ask the recipient to decide or do something, not "${text.slice(0, 40)}"`, { code: "missing_need", hint: "Use update KEY --progress for routine progress." });
   return text || null;
 }
 
 export const REPORT_WAIT_MINUTES = 30;
-export const REPORT_WAIT_HINT = 'Your parent already sees that wait on the card; post progress with bb work-board update KEY --progress "<text>", which wakes nobody.';
 
 /** The calling thread's own open owner question on the card, asked within the last 30 minutes. */
 export function recentOwnQuestion(bb: BbPluginApi, taskId: string, threadId: string): { id: string; oracle: boolean } | null {
@@ -748,7 +743,7 @@ export function recentOwnQuestion(bb: BbPluginApi, taskId: string, threadId: str
 
 /** An Oracle assignment never bypasses the guard; it only changes the noun, since nobody waits on the owner for it. */
 export function ownQuestionRefusal(kind: ReportKind, taskKey: string, oracle = false): string {
-  return `A ${kind} report on ${taskKey} is refused while your own ${oracle ? "open" : "owner"} question there, asked in the last ${REPORT_WAIT_MINUTES} minutes, is open`;
+  return `A ${kind} report on ${taskKey} is refused while your own ${oracle ? "open" : "owner"} question there, asked in the last ${REPORT_WAIT_MINUTES} minutes, is open. Use update KEY --progress for routine progress.`;
 }
 
 /** How a calling thread stands on a card: its own session, or a helper whose parent already holds the card. */
@@ -757,7 +752,8 @@ export async function cardRole(bb: BbPluginApi, store: TasksApiStore, taskId: st
   // The parent fallback link only marks a card nobody works on; it makes no one a helper. One predicate, shared with the attach path.
   const sessions = store.tasks.closures.holders(taskId);
   const parentThreadId = thread.parentThreadId ?? null;
-  return { parentThreadId, attached: sessions.includes(threadId), helper: parentThreadId !== null && sessions.includes(parentThreadId) };
+  const isLead = store.tasks.listTaskThreads(taskId).some(link => link.threadId === threadId && link.role === "lead" && !link.historicalLead);
+  return { parentThreadId, attached: sessions.includes(threadId), helper: !isLead && parentThreadId !== null && sessions.includes(parentThreadId) };
 }
 
 const STATE_LIMIT = 4096;
@@ -768,89 +764,94 @@ function fitState(text: string, overflow: string): string {
   return kept + overflow;
 }
 
-// The first-brief roles whose ready and blocker reports are verdicts; other labels (qa, check, review, ...) do not qualify.
-const VERDICT_ROLES = new Set(["reader", "critic"]);
-
-/**
- * Whether a report is a reviewer verdict to steer: the card's project opted in, the kind is ready or blocker, the direct parent
- * holds the card, and the child's first brief for this very card names a reader or critic. A role that cannot be read queues.
- */
-async function steersReport(bb: BbPluginApi, store: TasksApiStore, task: { key: string; projectId: string }, input: { threadId: string; kind: ReportKind }, helper: boolean): Promise<boolean> {
-  if (store.tasks.getProject(task.projectId)?.steerReviewerVerdicts !== "on" || !helper || (input.kind !== "ready" && input.kind !== "blocker")) return false;
-  try {
-    const role = await initialBriefRole(bb, input.threadId, task.key, AbortSignal.timeout(2000));
-    return role !== null && VERDICT_ROLES.has(role);
-  } catch {
-    return false;
-  }
-}
-
-/**
- * A child thread's report on its card wakes the child's own parent thread and
- * stays out of the card log. An action or ready report from the card's own
- * session also replaces Current state.
- */
+/** Save a report before independently delivering to the configured roles. */
 export async function reportToParent(
-  bb: BbPluginApi,
-  store: TasksApiStore,
-  input: { taskId: string; threadId: string; kind: ReportKind; body: string; need?: string },
-): Promise<{ parentThreadId: string | null; notified: boolean; stateUpdated: boolean; accepted?: boolean; delivery?: "suppressed_by_policy" | "unknown" | "failed_no_hint" }> {
-  const need = reportNeed(input.kind, input.need);
-  if (input.kind === "info") {
-    if (!input.body.trim()) throw new Error("Report body must not be blank");
-    if (Buffer.byteLength(input.body, "utf8") > STATE_LIMIT) throw new Error("Info report body must be at most 4,096 UTF-8 bytes");
-    assertNoSecrets(input.body, "info report body");
-    const sender = await bb.sdk.threads.get({ threadId: input.threadId });
-    return { parentThreadId: sender.parentThreadId ?? null, accepted: true, delivery: "suppressed_by_policy", notified: false, stateUpdated: false };
-  }
+  bb: BbPluginApi, store: TasksApiStore,
+  input: { taskId: string; threadId: string; kind: string; incident?: boolean; body: string; need?: string },
+) {
+  const db = bb.storage.database();
+  const task = store.tasks.getTask(input.taskId);
+  if (!task) throw new Error("Task not found");
+  const kind = input.incident ? null : normalizeReportKind(input.kind);
+  const route = kind === null ? "manager" : reportRoute(db, task.projectId, kind);
+  if (route === null) throw new Error(`Unknown report type: ${kind}`);
+  if (!input.body.trim()) throw new Error("Report body must not be blank");
+  assertNoSecrets(input.body, "report body");
+  const need = reportNeed(kind ?? "incident", input.need);
+  if (need) assertNoSecrets(need, "report need");
+  const own = kind && reportNeedsAction(kind) ? recentOwnQuestion(bb, task.id, input.threadId) : null;
+  if (own) throw new PluginCliError(ownQuestionRefusal(kind!, task.key, own.oracle), { code: "owner_question_open", hint: "Use update KEY --progress for routine progress." });
+  const relation = await cardRole(bb, store, task.id, input.threadId);
   const body = need ? `Needed: ${need}\n\n${input.body}` : input.body;
-  const own = reportNeedsAction(input.kind) ? recentOwnQuestion(bb, input.taskId, input.threadId) : null;
-  if (own) throw new Error(ownQuestionRefusal(input.kind, store.tasks.getTask(input.taskId)!.key, own.oracle));
-  const role = await cardRole(bb, store, input.taskId, input.threadId);
-  const parentThreadId = role.parentThreadId;
-  const label = input.kind.toUpperCase();
-  const task = store.tasks.getTask(input.taskId)!;
-  const wanted = () => {
-    const current = store.tasks.getTask(input.taskId);
-    return !!current && reportEnabled(bb.storage.database(), current.projectId, input.kind as "ready" | "question" | "blocker");
-  };
-  if (wanted()) {
-    try {
-      if (!parentThreadId) throw new Error(`Thread ${input.threadId} has no parent thread to report to`);
-      const parent = await bb.sdk.threads.get({ threadId: parentThreadId });
-      if (parent.archivedAt != null || parent.deletedAt != null) throw new Error(`Parent thread ${parentThreadId} is archived or deleted`);
-    } catch (error) { if (wanted()) throw error; }
-  }
-  const stateUpdated = !role.helper;
+  const label = kind?.toUpperCase() ?? "INCIDENT";
+  const mode = input.incident ? "queue" : reportDeliveryMode(db, task.projectId);
+  const reportId = randomUUID();
+  const recipients = route === "none" ? [] : route === "both" ? ["lead", "manager"] as const : [route] as const;
+  const target = (role: "lead" | "manager") => role === "lead"
+    ? store.tasks.listTaskThreads(task.id).find(link => link.role === "lead" && !link.historicalLead)?.threadId ?? null
+    : managerOf(db, task.projectId);
+  const planned = recipients.map(role => ({ role, thread: target(role) }));
   let writtenState: ReturnType<typeof store.tasks.getTask>;
   let stateText = "";
-  const saveState = (delivered: boolean) => {
+  let writtenRevision: number | undefined;
+  let pointerWritten = false;
+  const saveState = (deliveredTo?: string) => {
     const updated = store.transaction(() => {
       const current = store.tasks.getTask(task.id);
       if (!current) return null;
-      if (delivered) {
-        if (!writtenState || current.progressNote !== writtenState.progressNote || current.progressUpdatedAt !== writtenState.progressUpdatedAt || current.progressUpdatedBy !== writtenState.progressUpdatedBy) return null;
+      if (deliveredTo) {
+        if (!writtenState || db.prepare<[string], { progress_revision: number }>("SELECT progress_revision FROM tasks WHERE id=?").get(task.id)?.progress_revision !== writtenRevision || current.progressNote !== writtenState.progressNote || current.progressUpdatedAt !== writtenState.progressUpdatedAt || current.progressUpdatedBy !== writtenState.progressUpdatedBy || current.progressKind !== kind) return null;
       } else {
-        const handoff = (current.progressNote ?? "").split("\n").filter((line) => line.startsWith("Handoff:"));
+        const handoff = (current.progressNote ?? "").split("\n").filter(line => line.startsWith("Handoff:"));
         stateText = [...handoff, `**${label}**\n\n${body}`].join("\n\n");
       }
-      const progressNote = fitState(stateText, delivered ? `\n\n… (cut; the full report went to @thread:${parentThreadId})` : "\n\n… (cut)");
-      return store.tasks.updateTask(task.id, { progressNote, authorName: input.threadId });
+      const progressNote = fitState(stateText, deliveredTo ? `\n\n… (cut; the full report went to @thread:${deliveredTo})` : "\n\n… (cut)");
+      store.tasks.updateTask(task.id, { progressNote, authorName: input.threadId });
+      db.prepare("UPDATE tasks SET progress_kind=? WHERE id=?").run(kind, task.id);
+      if (db.prepare<[string]>("SELECT 1 FROM task_dod WHERE task_id=?").get(task.id)) assertCardOrdinaryBudget(bb, store, task.id);
+      writtenRevision = db.prepare<[string], { progress_revision: number }>("SELECT progress_revision FROM tasks WHERE id=?").get(task.id)?.progress_revision;
+      return store.tasks.getTask(task.id);
     });
     if (updated) { writtenState = updated; publishTasksChanged(bb, task.id, updated.projectId); }
   };
-  if (stateUpdated) {
-    // A "Handoff:" line points a compacted or successor session at its notes; a report must not drop it.
-    saveState(false);
+  const stateUpdated = !relation.helper;
+  if (stateUpdated) saveState();
+  const log = (role: string, thread: string | null, outcome: string, reason: string) => {
+    const inserted = db.prepare("INSERT INTO report_delivery_log(report_id,created_at,project_id,task_id,task_key,sender,kind,incident,route,target_role,target_thread,mode,outcome,reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)").run(reportId,new Date().toISOString(),task.projectId,task.id,task.key,input.threadId,kind,input.incident ? 1 : 0,route,role,thread,mode,outcome,reason);
+    return inserted.lastInsertRowid;
+  };
+  const receipts: { role: string; threadId: string | null; outcome: string; reason: string }[] = [];
+  if (!planned.length) {
+    const current = store.tasks.getTask(task.id);
+    const reason = current?.projectId === task.projectId && reportRoute(db, task.projectId, kind!) === route && reportDeliveryMode(db, task.projectId) === mode ? "policy_none" : "routing_changed";
+    log("none", null, "suppressed", reason); receipts.push({ role: "none", threadId: null, outcome: "suppressed", reason });
   }
-  if (!wanted() || !parentThreadId) return { parentThreadId, accepted: true, delivery: "suppressed_by_policy", notified: false, stateUpdated };
-  const steer = await steersReport(bb, store, task, input, role.helper);
-  const outcome = await deliverReport(bb, parentThreadId, `**${task.key} · ${label}** from @thread:${input.threadId}\n\n${body}\n\n[Open ${task.key}](/plugins/work-board/work-board/task/${task.key})`, steer, wanted);
-  if (outcome === "skipped") return { parentThreadId, accepted: true, delivery: "suppressed_by_policy", notified: false, stateUpdated };
-  if (outcome === "sent" && stateUpdated && Buffer.byteLength(stateText, "utf8") > STATE_LIMIT) saveState(true);
-  if (outcome === "unknown") return { parentThreadId, notified: false, stateUpdated, delivery: "unknown" };
-  if (outcome === "failed" && !wanted()) return { parentThreadId, notified: false, stateUpdated, delivery: "failed_no_hint" };
-  return { parentThreadId, notified: outcome === "sent", stateUpdated };
+  const seen = new Set<string>();
+  for (const {role, thread} of planned) {
+    let outcome = "suppressed", reason = "";
+    const wanted = () => {
+      const current = store.tasks.getTask(task.id);
+      return !!current && current.projectId === task.projectId && target(role) === thread && (input.incident || (reportRoute(db, task.projectId, kind!) === route && reportDeliveryMode(db, task.projectId) === mode));
+    };
+    if (!wanted()) reason = "routing_changed";
+    else if (!thread) { outcome = "failed"; reason = "missing_recipient"; }
+    else if (thread === input.threadId) reason = "self";
+    else if (seen.has(thread)) reason = "duplicate";
+    else {
+      seen.add(thread);
+      const id = log(role, thread, "pending", "pending");
+      const result = await deliverReport(bb, thread, `**${task.key} · ${label}** from @thread:${input.threadId}\n\n${body}\n\n[Open ${task.key}](/plugins/work-board/work-board/task/${task.key})`, mode === "steer", wanted);
+      outcome = result === "skipped" ? "suppressed" : result === "unavailable" ? "failed" : result;
+      reason = result === "skipped" ? "routing_changed" : result === "sent" ? "delivered" : result === "unknown" ? "delivery_unknown" : result === "unavailable" ? "recipient_unavailable" : "send_failed";
+      db.prepare("UPDATE report_delivery_log SET outcome=?,reason=? WHERE id=?").run(outcome,reason,id);
+      if (result === "sent" && stateUpdated && !pointerWritten && Buffer.byteLength(stateText,"utf8") > STATE_LIMIT) { saveState(thread); pointerWritten = true; }
+      receipts.push({ role, threadId: thread, outcome, reason });
+      continue;
+    }
+    log(role, thread, outcome, reason);
+    receipts.push({ role, threadId: thread, outcome, reason });
+  }
+  return { parentThreadId: relation.parentThreadId, accepted: true, notified: receipts.some(r => r.outcome === "sent"), stateUpdated, receipts, failed: receipts.some(r => r.outcome === "failed" || r.outcome === "unknown") };
 }
 
 // shortcut: one page of 200 children, page with offset if a parent ever has more.
@@ -1806,6 +1807,13 @@ export function registerHandlers(
       }
       return { deleted };
     },
+    reportLog(input) {
+      if (!store.tasks.getTask(input.taskId)) throw new Error("Task not found");
+      const rows = bb.storage.database().prepare<[string, number, number], { id: number; report_id: string; created_at: string; project_id: string; task_id: string; task_key: string; sender: string; kind: string | null; incident: number; route: string; target_role: string; target_thread: string | null; mode: string; outcome: string; reason: string }>("SELECT * FROM report_delivery_log WHERE task_id=? AND id<? ORDER BY id DESC LIMIT ?").all(input.taskId, input.cursor ?? Number.MAX_SAFE_INTEGER, input.limit + 1);
+      const more = rows.length > input.limit;
+      const entries = rows.slice(0, input.limit).map(r => ({ id: r.id, reportId: r.report_id, createdAt: r.created_at, projectId: r.project_id, taskId: r.task_id, taskKey: r.task_key, sender: r.sender, kind: r.kind, incident: !!r.incident, route: r.route, targetRole: r.target_role, targetThread: r.target_thread, mode: r.mode, outcome: r.outcome, reason: r.reason }));
+      return { entries, nextCursor: more ? entries.at(-1)!.id : null };
+    },
     listTasks(input) {
       // One clock for the selection and the flags returned with it.
       const nowMs = Date.now();
@@ -1816,6 +1824,7 @@ export function registerHandlers(
         dateFrom: input.dateFrom,
         dateTo: input.dateTo,
         projectId: input.projectId,
+        progressKind: input.progressKind,
         statuses: input.statuses,
         excludeStatuses: input.excludeStatuses,
         priorities: input.priorities,

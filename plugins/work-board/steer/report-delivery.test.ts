@@ -164,3 +164,28 @@ it("rechecks policy after a deferred environment read reports the host gone", as
     expect(harness.sdk.callsTo("threads.queuedMessages.update")).toHaveLength(0);
   } finally { release(); await harness.dispose(); }
 });
+
+it("retains a known append failure when availability and routing change on the fallback", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+  try {
+    let enabled = true, reads = 0;
+    harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => {
+      reads++;
+      if (reads >= 3) { enabled = false; throw new Error("unavailable"); }
+      return makeThreadResponse({ id: threadId, status: "active" });
+    });
+    harness.sdk.stub("threads.queuedMessages.list", async () => [{ id: "queued_example", originPluginId: "work-board", state: "waiting", editable: true, updatedAt: 1, content: [{ type: "text", text: "Previous", mentions: [] }] }] as never);
+    harness.sdk.stub("threads.queuedMessages.update", async () => { throw Object.assign(new Error("rejected"), { status: 400 }); });
+    expect(await deliverReport(bb, "thr_retry", "Message", false, () => enabled)).toBe("failed");
+    expect(harness.sdk.callsTo("threads.send")).toHaveLength(0);
+  } finally { await harness.dispose(); }
+});
+
+it("does not send reports to side-chat-shaped threads", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+  try {
+    harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => ({ ...makeThreadResponse({ id: threadId, status: "active" }), originKind: "fork", originPluginId: "side-chat", visibility: "hidden" }) as never);
+    expect(await deliverReport(bb, "thr_side", "Message", false, () => true)).toBe("unavailable");
+    expect(harness.sdk.callsTo("threads.send")).toHaveLength(0);
+  } finally { await harness.dispose(); }
+});

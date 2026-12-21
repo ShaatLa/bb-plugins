@@ -259,6 +259,7 @@ function TaskCard({
         <div className="flex items-start justify-between gap-2">
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5 text-2xs text-muted-foreground">
             <span className="shrink-0 tabular-nums">{task.key}</span>
+            {task.progressKind && <span className="text-xs">{task.progressKind.toUpperCase()}</span>}
             {task.type === "epic" ? (
               <span className="inline-flex items-center gap-1">
                 <Icon name="Zap" className="size-3" />

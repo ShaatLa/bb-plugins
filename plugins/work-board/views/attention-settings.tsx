@@ -237,8 +237,8 @@ function PlanScopeNotice({ projectId, save, value, refresh }: { projectId: strin
 /** Whether a reviewer's verdict reaches its lead during a running turn instead of waiting in the queue. */
 function SteerVerdicts({ projectId, save, value, refresh }: { projectId: string; save: ReturnType<typeof useSaveStatus>; value: unknown; refresh: () => Promise<unknown> }) {
   const rpc = useTasksRpc();
-  return <label className="flex items-center justify-between gap-3 text-sm">Steer reviewer verdicts into the lead's running turn
-    <Switch aria-label="Steer reviewer verdicts into the lead's running turn" checked={(value ?? "off") === "on"} disabled={value === undefined} onCheckedChange={checked => {
+  return <label className="flex items-center justify-between gap-3 text-sm">Steer plan reviewer verdicts into the recipient's running turn
+    <Switch aria-label="Steer plan reviewer verdicts into the recipient's running turn" checked={(value ?? "off") === "on"} disabled={value === undefined} onCheckedChange={checked => {
       void save.track(async () => { await rpc.call("config.set", { projectId, key: "steerReviewerVerdicts", value: checked ? "on" : "off" }); await refresh(); }, undefined, "steerReviewerVerdicts");
     }} />
   </label>;

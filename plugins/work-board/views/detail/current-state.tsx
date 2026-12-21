@@ -29,7 +29,7 @@ export function CurrentState({ task }: { task: Task }) {
   return (
     <section aria-label="Current state" className="my-4 space-y-2">
       <div className="flex items-center justify-between">
-        <h3 className="text-sm font-medium">Current state</h3>
+        <h3 className="text-sm font-medium">Current state {task.progressKind && <span>{task.progressKind.toUpperCase()}</span>}</h3>
         {!editing && (
           <Button size="sm" variant="ghost" onClick={() => {
             setDraft(task.progressNote ?? "");

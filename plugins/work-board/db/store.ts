@@ -1,3 +1,4 @@
+import { normalizeReportKind } from "../config/report-notifications";
 import { freezesDod, transitionDod } from "../dod/lifecycle";
 import { dodEnabled } from "../dod/setting";
 import { createDod } from "../dod/store";
@@ -141,6 +142,7 @@ interface TaskRow {
   title: string;
   description: string;
   progress_note: string | null;
+  progress_kind: string | null;
   progress_updated_at: string | null;
   progress_updated_by: string | null;
   status: Task["status"];
@@ -284,6 +286,7 @@ function taskQueryFingerprint(
     ...(filters.dateFrom ? { dateFrom: filters.dateFrom } : {}),
     ...(filters.dateTo ? { dateTo: filters.dateTo } : {}),
     projectId: filters.projectId ?? null,
+    ...(filters.progressKind ? { progressKind: normalizeReportKind(filters.progressKind) } : {}),
     statuses: normalizedFilterValues(filters.statuses),
     excludeStatuses: normalizedFilterValues(filters.excludeStatuses),
     priorities: normalizedFilterValues(filters.priorities),
@@ -470,6 +473,7 @@ function taskFromRow(row: TaskRow): Task {
     title: row.title,
     description: row.description,
     progressNote: row.progress_note,
+    progressKind: row.progress_kind ?? null,
     progressUpdatedAt: row.progress_updated_at,
     progressUpdatedBy: row.progress_updated_by,
     status: row.status,
@@ -1425,6 +1429,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
       parameters.dateTo = `${filters.dateTo}T23:59:59.999Z`;
     }
 
+    if (filters.progressKind !== undefined) { clauses.push("t.progress_kind = @progressKind"); parameters.progressKind = normalizeReportKind(filters.progressKind); }
     if (filters.projectId !== undefined) {
       clauses.push("t.project_id = @projectId");
       parameters.projectId = filters.projectId;
@@ -1850,7 +1855,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
         id,
       );
       if (input.progressNote !== undefined) {
-        db.prepare("UPDATE tasks SET progress_note=?, progress_updated_at=?, progress_updated_by=? WHERE id=?")
+        db.prepare("UPDATE tasks SET progress_note=?, progress_updated_at=?, progress_updated_by=?, progress_kind=NULL, progress_revision=progress_revision+1 WHERE id=?")
           .run(input.progressNote, input.progressNote === null ? null : nowIso(), input.progressNote === null ? null : input.authorName ?? "You", id);
       }
       const updated = requireTask(id);

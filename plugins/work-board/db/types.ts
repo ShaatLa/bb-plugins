@@ -73,6 +73,7 @@ export interface Task {
   title: string;
   description: string;
   progressNote: string | null;
+  progressKind: string | null;
   progressUpdatedAt: string | null;
   progressUpdatedBy: string | null;
   status: TaskStatus;
@@ -275,6 +276,7 @@ export interface MoveTaskToProjectResult {
 }
 
 export interface ListTasksFilters extends TaskDateFilters {
+  progressKind?: string;
   allowStaleCursor?: boolean;
   archive?: "active" | "archived" | "all";
   projectId?: string;

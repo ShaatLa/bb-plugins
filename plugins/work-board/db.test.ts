@@ -281,7 +281,7 @@ describe("tasks storage", () => {
       const store = createTasksStore(db);
       expect(trigger()).toBeUndefined();
       const after = related();
-      expect(after[0]).toEqual(before[0]);
+      expect(after[0].map(value => { const { progress_kind: _kind, progress_revision: _revision, ...row } = value as Record<string, unknown>; return row; })).toEqual(before[0]);
       expect(after[1].every(value => (value as Record<string, unknown>).last_working_at === null)).toBe(true);
       expect(after[1].map((value) => { const { last_working_at: _added, role: _role, historical_lead: _marker, ...row } = value as Record<string, unknown>; return row; })).toEqual(before[1]);
       expect(after[2].map(value => { const { dod_order: _order, ...row } = value as Record<string, unknown>; return row; })).toEqual(before[2]);
@@ -1152,7 +1152,7 @@ it("retires obsolete settings and tables when upgrading a populated database", a
   try {
     db.exec("CREATE TABLE schema_version (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)");
     db.pragma("foreign_keys = OFF");
-    for (const [index, migration] of MIGRATIONS.slice(0, -1).entries()) {
+    for (const [index, migration] of MIGRATIONS.slice(0, -2).entries()) {
       if (typeof migration === "string") db.exec(migration); else migration(db, () => {});
       db.prepare("INSERT INTO schema_version VALUES (?, ?)").run(index + 1, "2026-01-01");
     }

@@ -1,22 +1,52 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
-export const REPORT_KEYS = {
-  notifyReadyReports: "ready",
-  notifyQuestionReports: "question",
-  notifyBlockerReports: "blocker",
-} as const;
+export const REPORT_KEYS = { notifyReadyReports: "ready", notifyQuestionReports: "question", notifyBlockerReports: "blocker" } as const;
 export type ReportSettingKey = keyof typeof REPORT_KEYS;
 export type ActionReportKind = (typeof REPORT_KEYS)[ReportSettingKey];
-
-export function reportEnabled(db: Database, projectId: string, kind: ActionReportKind): boolean {
-  return !db.prepare<[string, string], { kind: string }>("SELECT kind FROM report_notification_overrides WHERE project_id=? AND kind=?").get(projectId, kind);
+export type ReportRoute = "none" | "lead" | "manager" | "both";
+const defaults = ["ready", "question", "blocker"];
+export function normalizeReportKind(kind: string): string {
+  if (!/^[a-z][a-z0-9-]{0,39}$/i.test(kind)) throw new Error("Report type must start with a letter and contain at most 40 ASCII letters, digits or hyphens");
+  const normalized = kind.toLowerCase();
+  if (normalized === "incident") throw new Error("incident is reserved for --incident");
+  return normalized;
 }
-
+export function reportRoute(db: Database, projectId: string, kind: string): ReportRoute | null {
+  kind = normalizeReportKind(kind);
+  const row = db.prepare<[string, string], {route: ReportRoute | "removed"}>("SELECT route FROM report_type_routes WHERE project_id=? AND kind=?").get(projectId, kind);
+  return row ? row.route === "removed" ? null : row.route : defaults.includes(kind) ? "lead" : null;
+}
+export function reportTypes(db: Database, projectId: string): string[] {
+  const rows = db.prepare<[string], {kind: string; route: ReportRoute | "removed"}>("SELECT kind,route FROM report_type_routes WHERE project_id=?").all(projectId);
+  const result = new Set(defaults);
+  for (const row of rows) { if (row.route === "removed") result.delete(row.kind); else result.add(row.kind); }
+  return [...result].sort();
+}
+export function setReportRoute(db: Database, projectId: string, kind: string, value: unknown): ReportRoute | null {
+  kind = normalizeReportKind(kind);
+  if (value !== null && value !== "none" && value !== "lead" && value !== "manager" && value !== "both") throw new Error("Route must be none, lead, manager, both or null");
+  db.prepare("INSERT INTO report_type_routes(project_id,kind,route) VALUES (?,?,?) ON CONFLICT(project_id,kind) DO UPDATE SET route=excluded.route").run(projectId, kind, value ?? "removed");
+  return value;
+}
+export function reportEnabled(db: Database, projectId: string, kind: ActionReportKind): boolean {
+  const route = reportRoute(db, projectId, kind); return route === "lead" || route === "both";
+}
 export function setReportEnabled(db: Database, projectId: string, key: ReportSettingKey, value: unknown): "on" | "off" {
   if (value !== "on" && value !== "off") throw new Error(`${key} must be on or off`);
-  const kind = REPORT_KEYS[key];
-  if (value === "off") db.prepare<[string, string]>("INSERT OR IGNORE INTO report_notification_overrides(project_id,kind) VALUES (?,?)").run(projectId, kind);
-  else db.prepare<[string, string]>("DELETE FROM report_notification_overrides WHERE project_id=? AND kind=?").run(projectId, kind);
+  const kind = REPORT_KEYS[key], route = reportRoute(db, projectId, kind);
+  if (route === null) return "off";
+  {
+    const manager = route === "manager" || route === "both";
+    setReportRoute(db, projectId, kind, value === "on" ? manager ? "both" : "lead" : manager ? "manager" : "none");
+  }
+  return value;
+}
+export function reportDeliveryMode(db: Database, projectId: string): "queue" | "steer" {
+  return db.prepare<[string], {mode: "queue" | "steer"}>("SELECT mode FROM report_delivery_modes WHERE project_id=?").get(projectId)?.mode ?? "queue";
+}
+export function setReportDeliveryMode(db: Database, projectId: string, value: unknown): "queue" | "steer" {
+  if (value !== "queue" && value !== "steer") throw new Error("reportDeliveryMode must be queue or steer");
+  db.prepare("INSERT INTO report_delivery_modes(project_id,mode) VALUES (?,?) ON CONFLICT(project_id) DO UPDATE SET mode=excluded.mode").run(projectId, value);
   return value;
 }

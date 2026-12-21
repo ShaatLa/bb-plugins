@@ -63,8 +63,8 @@
    (`update KEY --progress`: done, next, waiting for). Post a comment only for
    results and evidence, such as a completed investigation or an
    implementation ready for validation, one per real milestone. Only the session responsible for the task (the
-   attached worker) comments on it; a sub-session you spawned reports to you,
-   its parent thread, never to the task, and you fold its result into your own
+   attached worker) comments on it; a sub-session reports to the configured card roles
+   and the responsible session folds its result into its own
    milestone comment. Keep a comment to the outcome, evidence and next step:
    agent comments over 8 KB are refused, so attach a long report as a file
    (`attachment add`, step 4) and comment a short summary that points to it:
@@ -111,7 +111,7 @@
    If the work cannot proceed, leave the status accurate and put the specific
    blocker, what you tried and what would unblock it in Current state. If the
    owner must decide or check something, ask with `question add`; a child
-   thread also sends `report --kind blocker` to its parent. Do not mark a
+   thread also sends `report --kind blocker` to the configured recipients. Do not mark a
    blocked task complete.
 
 6. Delegated threads are attached automatically. If this thread was not

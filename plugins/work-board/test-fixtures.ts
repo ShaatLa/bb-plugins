@@ -13,6 +13,7 @@ export function makeTask(overrides: Partial<Task> = {}): Task {
     title: "Test task",
     description: "",
     progressNote: null,
+    progressKind: null,
     progressUpdatedAt: null,
     progressUpdatedBy: null,
     status: "todo",

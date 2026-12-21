@@ -6,7 +6,7 @@ import { projectConfigHandlers } from "./index";
 it.each([["notifyReadyReports", "ready"], ["notifyQuestionReports", "question"], ["notifyBlockerReports", "blocker"]] as const)("reads only the %s report override", (key, kind) => {
   const get = vi.fn(() => undefined);
   const prepare = vi.fn((sql: string) => {
-    expect(sql).toBe("SELECT kind FROM report_notification_overrides WHERE project_id=? AND kind=?");
+    expect(sql).toBe("SELECT route FROM report_type_routes WHERE project_id=? AND kind=?");
     return { get };
   });
   const bb = { storage: { database: () => ({ prepare }) } } as unknown as BbPluginApi;

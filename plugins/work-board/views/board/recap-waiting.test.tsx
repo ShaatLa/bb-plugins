@@ -42,7 +42,7 @@ async function setup(options: { withChild?: boolean } = {}) {
   }
   const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map((method) => [method, (input: unknown) => harness.callRpc(method, input)]));
   const sdk = { threads: { get: async () => makeThreadResponse({ id: "thr_example", projectId: "proj_example" }) } };
-  return { project, task, quiet, parent, child, rpc, sdk, harness };
+  return { project, task, quiet, parent, child, rpc, sdk, harness, bb };
 }
 
 it.each(["board", "list"])("shows the reason and a link to the Plan card for an unread Overview on the %s, and the card is in Waiting on me", async (surface) => {
@@ -78,4 +78,12 @@ it("keeps the recap link out of every button: the sub-question toggle on the boa
   expect(link.closest("button")).toBeNull();
   expect(epic.container.querySelectorAll("button a")).toHaveLength(0);
   expect(epic.getByRole("button", { name: new RegExp(child.title) })).toBeTruthy();
+});
+
+
+it("shows the typed Current state label on the board card", async () => {
+  const { project, task, rpc, sdk, bb } = await setup({ withChild: false });
+  bb.storage.database().prepare("UPDATE tasks SET progress_note='Done',progress_kind='ready' WHERE id=?").run(task.id);
+  const slot = renderSlot(app.navPanels[0]!, { subPath: project.id }, { rpc, sdk });
+  await waitFor(() => expect(slot.container.querySelector(`[data-task-key="${task.key}"]`)?.textContent).toContain("READY"));
 });

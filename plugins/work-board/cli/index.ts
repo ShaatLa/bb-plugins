@@ -1,5 +1,4 @@
 import { dodService } from "../dod/service";
-import { reportEnabled } from "../config/report-notifications";
 import { readDod } from "../dod/store";
 import { isActiveRole, sessionRoleCatalog } from "../session-roles/catalog";
 import { isQuestionOpen } from "../shared/questions";
@@ -29,15 +28,8 @@ import { z } from "zod";
 
 import {
   createComment,
-  REPORT_KINDS,
   cardRole,
   reportToParent,
-  reportNeed,
-  reportNeedsAction,
-  REPORT_NEED_HINT,
-  REPORT_WAIT_HINT,
-  recentOwnQuestion,
-  ownQuestionRefusal,
   childrenCards,
   publishProjectsChanged,
   publishCommentsChanged,
@@ -2938,6 +2930,7 @@ export function registerTasksCli(
         list: cliCommand({
           summary: "List and filter tasks",
           options: {
+            "progress-kind": { type: "string", description: "Filter by Current state report type" },
             "date-field": { type: "enum", values: TASK_DATE_FIELDS, description: "Date used for filtering and newest order: archived by default with --archived, otherwise created" },
             from: { type: "string", description: "Inclusive start date (YYYY-MM-DD, UTC)" },
             to: { type: "string", description: "Inclusive end date (YYYY-MM-DD, UTC)" },
@@ -3075,6 +3068,7 @@ export function registerTasksCli(
               const result = tasksRpcContract.listTasks.output.parse(
                 await domain.listTasks(
                   tasksRpcContract.listTasks.input.parse({
+                    progressKind: input.options["progress-kind"],
                     dateField: input.options["date-field"],
                     dateFrom: input.options.on ?? input.options.from,
                     dateTo: input.options.on ?? input.options.to,
@@ -3949,87 +3943,46 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
         }),
 
         report: cliCommand({
-          summary: "Report a handoff or action to your parent; INFO is accepted without delivery",
+          summary: "Report to configured card roles, or send an incident to the manager",
           positionals: [KEY_POSITIONAL],
           options: {
-            kind: {
-              type: "enum",
-              values: REPORT_KINDS,
-              required: true,
-              description: "ready for handoff, question or blocker for action; info is accepted but not delivered",
-            },
-            need: {
-              type: "string",
-              placeholder: "text",
-              description: "Required for question and blocker. State what the parent must decide or do. Omit for info.",
-            },
-            body: {
-              type: "string",
-              placeholder: "markdown",
-              aliases: ["message", "text", "content"],
-              description: "Report Markdown (info limit 4,096 UTF-8 bytes). Pass exactly one of --body or --body-file.",
-            },
-            "body-file": {
-              type: "string",
-              placeholder: "path",
-              description: "Read the report from this UTF-8 file on the invoking machine",
-            },
+            kind: { type: "string", description: "Configured report type" },
+            incident: { type: "boolean", description: "Send an incident to the manager" },
+            need: { type: "string", description: "Required for question and blocker" },
+            body: { type: "string", aliases: ["message", "text", "content"], description: "Report Markdown" },
+            "body-file": { type: "string", description: "Read the report from a UTF-8 file" },
             machine: MACHINE_OPTION,
             json: JSON_OPTION,
           },
           constraints: [
             { kind: "exactly-one", options: ["body", "body-file"] },
+            { kind: "exactly-one", options: ["kind", "incident"] },
             { kind: "requires", option: "machine", needs: ["body-file"] },
           ],
-          run(input, ctx) {
-            return guard(async () => {
-              const threadId = ctx.threadId ?? process.env.BB_THREAD_ID;
-              if (!threadId)
-                throw new CliError("report must run inside a bb thread; its parent thread is the recipient", { code: "missing_thread" });
-              const { kind, need } = input.options;
-              try { reportNeed(kind, need); } catch (error) {
-                throw new CliError(errorMessage(error), kind === "info"
-                  ? { code: "unexpected_need" }
-                  : { code: "missing_need", hint: REPORT_NEED_HINT });
-              }
-              const task = await resolveTask(domain, input.positionals["key-or-id"]);
-              const own = reportNeedsAction(kind) ? recentOwnQuestion(bb, task.id, threadId) : null;
-              if (own)
-                throw new CliError(ownQuestionRefusal(input.options.kind, task.key, own.oracle), { code: "owner_question_open", hint: REPORT_WAIT_HINT });
-              const bodyFile = input.options["body-file"];
-              const clientHostId = bodyFile !== undefined
-                ? await resolveClientHostId(bb, domain, input.options.machine, ctx)
-                : undefined;
-              const body = await readTextOption(bb, ctx, clientHostId, input.options.body, bodyFile);
-              if (!body?.trim()) throw new CliError("report body must not be blank");
-              const result = await reportToParent(bb, store, {
-                taskId: task.id,
-                threadId,
-                kind,
-                body,
-                need,
-              });
-              const attach = kind === "info" ? { attached: false, warnings: [] } : await attachCardSession(task.id, threadId);
-              if (result.delivery === "suppressed_by_policy")
-                return input.options.json
-                  ? JSON.stringify({ ...result, ...attach })
-                  : { exitCode: 0, stdout: kind === "info" ? "INFO accepted; not delivered by policy. Use update --progress for routine progress." : `${kind.toUpperCase()} accepted; not delivered by policy.`, stderr: "" };
-              if (!result.notified && input.options.json)
-                return { exitCode: 1, stdout: JSON.stringify({ ...result, ...attach }), stderr: "" };
-              if (result.delivery === "unknown") throw new CliError(`Delivery of the ${kind} report to ${result.parentThreadId} cannot be confirmed`);
-              if (!result.notified) {
-                const current = store.tasks.getTask(task.id);
-                throw new CliError(
-                  `${result.stateUpdated ? `Saved the ${input.options.kind} report as Current state of ${task.key}` : `Did not save the ${input.options.kind} report`}, but could not wake parent ${result.parentThreadId}`,
-                  { hint: result.delivery === "failed_no_hint" || (kind !== "info" && (!current || !reportEnabled(bb.storage.database(), current.projectId, kind))) ? undefined : kind === "info" ? "Retry the same info report when delivery is available."
-                    : `Queue it yourself with bb thread tell ${result.parentThreadId} --mode queue` },
-                );
-              }
-              return input.options.json
-                ? JSON.stringify({ ...result, ...attach })
-                : { exitCode: 0, stdout: `Reported ${input.options.kind} on ${task.key} to @thread:${result.parentThreadId}${result.stateUpdated ? "; Current state replaced" : ""}`, stderr: attach.warnings.join("\n") };
-            });
-          },
+          run(input, ctx) { return guard(async () => {
+            const threadId = ctx.threadId ?? process.env.BB_THREAD_ID;
+            if (!threadId) throw new CliError("report must run inside a bb thread", { code: "missing_thread" });
+            const task = await resolveTask(domain, input.positionals["key-or-id"]);
+            const bodyFile = input.options["body-file"];
+            const clientHostId = bodyFile !== undefined ? await resolveClientHostId(bb, domain, input.options.machine, ctx) : undefined;
+            const body = await readTextOption(bb, ctx, clientHostId, input.options.body, bodyFile);
+            if (!body?.trim()) throw new CliError("report body must not be blank");
+            const result = await reportToParent(bb, store, { taskId: task.id, threadId, kind: input.options.kind ?? "incident", incident: input.options.incident, body, need: input.options.need });
+            const attach = await attachCardSession(task.id, threadId);
+            const text = result.receipts.map(r => `${r.role}: ${r.outcome} (${r.reason})${r.threadId ? ` @thread:${r.threadId}` : ""}`).join("\n");
+            return { exitCode: result.failed ? 1 : 0, stdout: input.options.json ? JSON.stringify({ ...result, ...attach }) : text, stderr: attach.warnings.join("\n") };
+          }); },
+        }),
+
+        "report-log": cliCommand({
+          summary: "Show delivery journal for a card",
+          positionals: [KEY_POSITIONAL],
+          options: { limit: { type: "integer", min: 1, max: 100, description: "Maximum entries" }, cursor: { type: "integer", min: 1, max: 2147483647, description: "Continue before this entry" }, json: JSON_OPTION },
+          run(input) { return guard(async () => {
+            const task = await resolveTask(domain, input.positionals["key-or-id"]);
+            const result = await domain.reportLog({ taskId: task.id, limit: input.options.limit ?? 50, cursor: input.options.cursor });
+            return input.options.json ? JSON.stringify(result) : result.entries.map(r => `${r.id} ${r.createdAt} ${r.targetRole} ${r.outcome} ${r.reason}`).join("\n") + (result.nextCursor ? `\nNext cursor: ${result.nextCursor}` : "");
+          }); },
         }),
 
         children: cliCommand({

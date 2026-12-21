@@ -36,6 +36,7 @@ describe("C3.1 and C3.2: one holder predicate for the attach path and the report
     const task = f.card("Work");
     f.world.threads.set("thr_caller", { parentThreadId: "thr_lead" });
     arrange(f, task);
+    await f.harness.runCli(["config", "set", "reportTypes.ready", "none", "--project", "EXA"]);
     const result = await f.harness.runCli(["report", "EXA-1", "--kind", "ready", "--body", "Done here", "--json"], { threadId: "thr_caller" });
     expect(result.exitCode).toBe(0);
     expect(JSON.parse(result.stdout)).toMatchObject({ stateUpdated: false, attached: false });

@@ -40,7 +40,7 @@ export function cardOrdinaryBytes(bb: BbPluginApi, store: TasksApiStore, taskId:
     dependencies: ids("SELECT blocking_task_id AS id FROM task_dependencies WHERE task_id=? ORDER BY blocking_task_id"),
     related: ids("SELECT related_task_id AS id FROM task_relations WHERE task_id=? ORDER BY related_task_id"),
     pullRequests: links,
-    task: { ...task, labelIds: store.tasks.listTaskLabels(taskId).map(link => link.labelId).sort() },
+    task: { ...task, progressKind: task.progressKind ?? undefined, labelIds: store.tasks.listTaskLabels(taskId).map(link => link.labelId).sort() },
     comments,
     ...(dod ? { definitionOfDone: { ...dod, journalIds } } : {}),
     questions,

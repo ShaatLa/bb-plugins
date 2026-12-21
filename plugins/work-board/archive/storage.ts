@@ -143,7 +143,7 @@ export function captureProject(
     const { postMergeBranches: _localBranches, ...gitSync } = createGitSyncStore(bb.storage.database()).config(projectId);
     const manifest = archiveProjectSchema.parse({
       format: "bb-work-board",
-      version: dodTasks.size ? 43 : staffingSuccessors ? STAFFING_SUCCESSOR_ARCHIVE_VERSION : staffingV2 ? STAFFING_V2_ARCHIVE_VERSION : staffing ? STAFFING_ARCHIVE_VERSION : answeredWithdrawals ? ANSWERED_WITHDRAWAL_ARCHIVE_VERSION : recapNotes ? RECAP_NOTES_ARCHIVE_VERSION : baselines ? 35 : gateFacts ? 34 : exemptions.size > 0 ? 33 : roles ? 32 : crossCard ? 31 : 30,
+      version: tasks.some(task => task.progressKind != null) ? 44 : dodTasks.size ? 43 : staffingSuccessors ? STAFFING_SUCCESSOR_ARCHIVE_VERSION : staffingV2 ? STAFFING_V2_ARCHIVE_VERSION : staffing ? STAFFING_ARCHIVE_VERSION : answeredWithdrawals ? ANSWERED_WITHDRAWAL_ARCHIVE_VERSION : recapNotes ? RECAP_NOTES_ARCHIVE_VERSION : baselines ? 35 : gateFacts ? 34 : exemptions.size > 0 ? 33 : roles ? 32 : crossCard ? 31 : 30,
       ...(catalog !== null ? { sessionRoles: catalog } : {}),
       gitSync,
       project: archiveProject,
@@ -250,12 +250,13 @@ export function captureProject(
       pullRequests: linksByTask.get(task.id) ?? [],
       task: {
         ...task,
+        progressKind: task.progressKind ?? undefined,
         labelIds: (labelsByTask.get(task.id) ?? []).map((link) => link.labelId).sort(),
       },
       comments: [...(commentsByTask.get(task.id) ?? [])].sort(byId),
       ...(dodTasks.has(task.id) ? { definitionOfDone: { ...dodFields.get(task.id)!, journalIds: (journalByTask.get(task.id) ?? []).map(row => row.id) } } : {}),
       questions: questionsByTask.get(task.id) ?? [],
-      plan: archivePlanOf(plansByTask.get(task.id), gateFacts, baselines || recapNotes || answeredWithdrawals || staffing || dodTasks.size > 0),
+      plan: archivePlanOf(plansByTask.get(task.id), gateFacts, baselines || recapNotes || answeredWithdrawals || staffing || dodTasks.size > 0 || manifest.version >= 44),
       planNotes: notesByTask.get(task.id) ?? [],
       ...(recapNotesByTask.has(task.id) ? { recapNotes: recapNotesByTask.get(task.id) } : {}),
       ...(staffingByTask.has(task.id) ? { staffing: staffingByTask.get(task.id) } : {}),
@@ -692,7 +693,7 @@ export function restoreProject(
       store.tasks.listTasks({ projectId }).map((task) => [task.id, task]),
     );
     const reclassified = new Set<string>();
-    for (const record of records) merged.set(record.task.id, record.task);
+    for (const record of records) merged.set(record.task.id, { ...record.task, progressKind: record.task.progressKind ?? null });
     if (currentProject) {
       const targetProject = { ...project, workflowPolicy: resultingPolicy };
       const statusIds = new Set([...(currentProject.statuses ?? DEFAULT_TASK_STATUSES).map(status => status.id), ...project.statuses.map(status => status.id)]);
@@ -754,7 +755,7 @@ export function restoreProject(
         throw new Error(
           `Import conflict: task labels ${task.id}; use --overwrite`,
         );
-      plan("tasks", dbRow({ ...task, ...(manifest.version < 16 ? { progressNote: null, progressUpdatedAt: null, progressUpdatedBy: null } : {}), archivedAt: task.archivedAt ?? null }), ["id"], ["project_id"]);
+      plan("tasks", dbRow({ ...task, ...(manifest.version < 16 ? { progressNote: null, progressUpdatedAt: null, progressUpdatedBy: null } : {}), progressKind: task.progressKind ?? null, archivedAt: task.archivedAt ?? null }), ["id"], ["project_id"]);
       for (const comment of record.comments) {
         const existing = localComments.get(comment.id);
         const existingJournal = hasLocalDod && existing?.kind === "system" && existing.body.startsWith("Definition of done ") ? existing : undefined;

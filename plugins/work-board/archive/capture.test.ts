@@ -102,7 +102,7 @@ function legacyRecords(h: Host, projectId: string) {
         related: [],
         activityHistory: Boolean(db.prepare<[string], { task_id: string }>("SELECT task_id FROM task_activity_history WHERE task_id=?").get(task.id)),
         pullRequests: createGitSyncStore(db).links(task.id),
-        task: { ...task, labelIds: store.tasks.listTaskLabels(task.id).map((link) => link.labelId).sort() },
+        task: { ...task, progressKind: undefined, labelIds: store.tasks.listTaskLabels(task.id).map((link) => link.labelId).sort() },
         comments,
         questions: structured.listQuestions(task.id),
         plan: archivePlanOf(createPlanStore(db, store.tasks).capture(task.id) ?? undefined, false),

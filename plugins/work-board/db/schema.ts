@@ -2223,6 +2223,29 @@ export const MIGRATIONS = [
    ALTER TABLE projects DROP COLUMN check_readiness;
    ALTER TABLE projects DROP COLUMN done_requires_review;
    ALTER TABLE projects DROP COLUMN done_from_statuses;`,
+  `ALTER TABLE tasks ADD COLUMN progress_kind TEXT;
+   ALTER TABLE tasks ADD COLUMN progress_revision INTEGER NOT NULL DEFAULT 0;
+   CREATE TRIGGER report_progress_revision AFTER UPDATE OF progress_note, progress_kind ON tasks BEGIN
+     UPDATE tasks SET progress_revision=OLD.progress_revision+1 WHERE id=NEW.id;
+   END;
+   CREATE TABLE report_type_routes (
+     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+     kind TEXT NOT NULL, route TEXT NOT NULL CHECK(route IN ('none','lead','manager','both','removed')),
+     PRIMARY KEY(project_id,kind)
+   );
+   INSERT INTO report_type_routes(project_id,kind,route)
+     SELECT project_id,kind,'none' FROM report_notification_overrides;
+   CREATE TABLE report_delivery_modes (
+     project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+     mode TEXT NOT NULL CHECK(mode IN ('queue','steer'))
+   );
+   CREATE TABLE report_delivery_log (
+     id INTEGER PRIMARY KEY AUTOINCREMENT, report_id TEXT NOT NULL, created_at TEXT NOT NULL,
+     project_id TEXT NOT NULL, task_id TEXT NOT NULL, task_key TEXT NOT NULL, sender TEXT NOT NULL,
+     kind TEXT, incident INTEGER NOT NULL, route TEXT NOT NULL, target_role TEXT NOT NULL,
+     target_thread TEXT, mode TEXT NOT NULL, outcome TEXT NOT NULL, reason TEXT NOT NULL
+   );
+   CREATE INDEX report_delivery_log_task ON report_delivery_log(task_id,id DESC);`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */
@@ -2273,6 +2296,7 @@ export function initializeTasksSchema(db: PluginDatabase, log: Log = () => {}): 
   if (rebuilding) db.pragma("foreign_keys = OFF");
   try {
     migrate();
+    db.prepare("UPDATE report_delivery_log SET outcome='unknown', reason='restart' WHERE outcome='pending'").run();
   } finally {
     db.pragma("foreign_keys = ON");
   }

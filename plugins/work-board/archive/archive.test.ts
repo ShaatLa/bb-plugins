@@ -1320,7 +1320,7 @@ describe("opt-in paged archives", () => {
     await writeFile(pointerFile, exact);
     const projectFile = join(out, "project.json");
     const manifest = JSON.parse(await readFile(projectFile, "utf8"));
-    for (const invalid of [{ ...manifest, recordVersion: 40 }, { ...manifest, recordVersion: 44 }, { ...manifest, extra: true }]) {
+    for (const invalid of [{ ...manifest, recordVersion: 40 }, { ...manifest, recordVersion: 45 }, { ...manifest, extra: true }]) {
       await writeFile(projectFile, jsonText(invalid));
       await expect(read()).rejects.toThrow();
     }
@@ -2238,6 +2238,8 @@ it("exports v17 typed questions and imports v16 owner tasks as plain tasks", asy
   const manifestPath = join(out, "project.json");
   const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
   expect(manifest.version).toBe(30);
+  expect(JSON.stringify(manifest)).not.toContain("report_type_routes");
+  expect(JSON.stringify(manifest)).not.toContain("report_delivery_log");
   const path = join(out, "tasks", `${source.task.id}.json`);
   const record = JSON.parse(await readFile(path, "utf8"));
   expect(record.task).not.toHaveProperty("executionTarget");
@@ -2583,6 +2585,9 @@ describe("retired schedule archives", () => {
 it("round-trips v16 current state and imports v15 without it", async () => {
   const source = await seed();
   source.store.tasks.updateTask(source.task.id, { progressNote: "Ready for review", authorName: "thr_responsible" });
+  const db = source.bb.storage.database();
+  db.prepare("INSERT INTO report_type_routes(project_id,kind,route) VALUES (?, 'info', 'manager')").run(source.project.id);
+  db.prepare("INSERT INTO report_delivery_log(report_id,created_at,project_id,task_id,task_key,sender,kind,incident,route,target_role,target_thread,mode,outcome,reason) VALUES ('r','2026-01-01',?,?,?,'thr_example','info',0,'manager','manager','thr_manager','queue','sent','delivered')").run(source.project.id, source.task.id, source.task.key);
   const out = join(await directory(), "progress-v16");
   await exportProject(source.bb, source.store, source.project.id, out);
   const manifestPath = join(out, "project.json");
@@ -2608,7 +2613,27 @@ it("round-trips v16 current state and imports v15 without it", async () => {
   }
   const legacy = setup();
   await importProject(legacy.bb, legacy.store, out, false);
-  expect(legacy.store.tasks.getTask(source.task.id)).toMatchObject({ progressNote: null, progressUpdatedAt: null, progressUpdatedBy: null });
+  expect(legacy.store.tasks.getTask(source.task.id)).toMatchObject({ progressNote: null, progressKind: null, progressUpdatedAt: null, progressUpdatedBy: null });
+  expect(legacy.bb.storage.database().prepare("SELECT * FROM report_type_routes").all()).toEqual([]);
+  expect(legacy.bb.storage.database().prepare("SELECT * FROM report_delivery_log").all()).toEqual([]);
+});
+
+it("round-trips typed current state in archive v44", async () => {
+  const source = await seed();
+  source.store.tasks.updateTask(source.task.id, { progressNote: "Ready", authorName: "thr_example" });
+  source.bb.storage.database().prepare("UPDATE tasks SET progress_kind='ready' WHERE id=?").run(source.task.id);
+  const out = join(await directory(), "progress-v44");
+  await exportProject(source.bb, source.store, source.project.id, out);
+  const manifest = JSON.parse(await readFile(join(out, "project.json"), "utf8"));
+  expect(manifest.version).toBe(44);
+  const target = setup();
+  await importProject(target.bb, target.store, out, false);
+  expect(target.store.tasks.getTask(source.task.id)?.progressKind).toBe("ready");
+  const taskFile = join(out, "tasks", `${source.task.id}.json`);
+  const record = JSON.parse(await readFile(taskFile, "utf8"));
+  record.task.progressKind = "invalid!";
+  await writeFile(taskFile, jsonText(record));
+  await expect(readProjectArchive(source.bb, undefined, out)).rejects.toThrow();
 });
 
 describe("archive v20: reviewers, review history and planning", () => {

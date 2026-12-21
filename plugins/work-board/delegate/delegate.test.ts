@@ -547,6 +547,7 @@ describe("delegation seed prompt", () => {
       key: "TASK-1",
       title: "Delegate work",
       progressNote: null,
+      progressKind: null,
       progressUpdatedAt: null,
       progressUpdatedBy: null,
       description:

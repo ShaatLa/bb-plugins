@@ -1,3 +1,4 @@
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { GitSyncSettings } from "./git-sync-settings";
 import { GeneralSettings } from "./general-settings";
 import { InfoButton, SelectRow, SettingsCard, SwitchRow, useSaveStatus } from "./settings-card";
@@ -634,24 +635,52 @@ function PlanningSection({ project, onSaved }: SectionProps) {
 }
 
 function NotificationsSection({ project }: SectionProps) {
+  const rpc = useTasksRpc();
   const save = useSaveStatus();
-  const rows = [
-    ["notifyReadyReports", "READY reports", "Off: the parent will not receive the ready handoff."],
-    ["notifyQuestionReports", "QUESTION reports", "Off: the parent will not receive the question."],
-    ["notifyBlockerReports", "BLOCKER reports", "Off: the parent will not receive the blocker or request for help."],
-  ] as const;
-  return <SettingsCard title="Notifications" description="Reports sent to session chats." details="Eligible reviewer verdicts steer only when their report is enabled." save={save.status}>
-    <div className="space-y-4">{rows.map(([key, label, hint]) => <NotificationRow key={key} projectId={project.id} settingKey={key} label={label} hint={hint} save={save} />)}</div>
+  const typesQuery = useTasksQuery(client => client.call("config.get", { projectId: project.id, key: "reportTypes" }), ["projects:changed"], [project.id]);
+  const modeQuery = useTasksQuery(client => client.call("config.get", { projectId: project.id, key: "reportDeliveryMode" }), ["projects:changed"], [project.id]);
+  const [dialog, setDialog] = useState<string | null>(null);
+  const [name, setName] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => { setDialog(null); setName(""); setError(null); }, [project.id]);
+  const typesValue = typesQuery.data?.projectId === project.id ? typesQuery.data.values.reportTypes : undefined;
+  const types = Array.isArray(typesValue) ? typesValue as string[] : [];
+  const mode = modeQuery.data?.projectId === project.id ? modeQuery.data.values.reportDeliveryMode : undefined;
+  const write = async (key: string, value: unknown, refresh?: () => Promise<unknown>, onError?: (error: unknown) => void) => save.track(async () => {
+    try { await rpc.call("config.set", { projectId: project.id, key, value }); }
+    catch (failure) { onError?.(failure); throw failure; }
+    finally { await Promise.all([typesQuery.refresh(), modeQuery.refresh(), ...(refresh ? [refresh()] : [])]); }
+  }, undefined, key);
+  const dialogError = (failure: unknown) => setError(errorMessage(failure));
+  const create = async () => {
+    const kind = name.toLowerCase();
+    if (!/^[a-z][a-z0-9-]{0,39}$/.test(kind)) { setError("Use 1–40 letters, digits or hyphens, beginning with a letter."); return; }
+    if (kind === "incident") { setError("INCIDENT is reserved for incidents."); return; }
+    if (!Array.isArray(typesValue)) { setError("Report types are still loading."); return; }
+    if (types.includes(kind)) { setError("This type already exists."); return; }
+    setError(null);
+    if (await write(`reportTypes.${kind}`, "lead", undefined, dialogError)) { setDialog(null); setName(""); setError(null); }
+  };
+  return <SettingsCard title="Notifications" description="Choose report recipients and delivery mode." save={save.status}>
+    <SelectRow label="Report delivery mode" value={mode === "steer" ? "steer" : "queue"} disabled={!mode} onChange={value => void write("reportDeliveryMode", value)} hint="Ordinary reports use this mode; incidents always queue." options={[["queue", "Queue"], ["steer", "Steer"]]} />
+    {types.map(kind => <ReportTypeRow key={kind} projectId={project.id} kind={kind} write={write} onRemove={() => { setError(null); setDialog(kind); }} />)}
+    <Button size="sm" disabled={!Array.isArray(typesValue)} onClick={() => { setName(""); setError(null); setDialog("__create__"); }}>Add type</Button>
+    {(typesQuery.error || modeQuery.error) && <p role="alert">{typesQuery.error || modeQuery.error}</p>}
+    <Dialog open={dialog !== null} onOpenChange={open => { if (!open) setDialog(null); }}>
+      <DialogContent><DialogHeader><DialogTitle>{dialog === "__create__" ? "Add report type" : "Remove report type"}</DialogTitle><DialogDescription>{dialog === "__create__" ? "Choose a unique identifier." : `Remove ${dialog?.toUpperCase()}? Historical card states remain unchanged.`}</DialogDescription></DialogHeader>
+        {dialog === "__create__" && <Input aria-label="Report type" value={name} onChange={event => setName(event.target.value)} />}
+        {error && <p role="alert">{error}</p>}
+        <DialogFooter><Button variant="ghost" onClick={() => setDialog(null)}>Cancel</Button><Button onClick={() => { if (dialog === "__create__") void create(); else if (dialog) { setError(null); void write(`reportTypes.${dialog}`, null, undefined, dialogError).then(ok => { if (ok) setDialog(null); }); } }}>{dialog === "__create__" ? "Create" : "Remove"}</Button></DialogFooter>
+      </DialogContent>
+    </Dialog>
   </SettingsCard>;
 }
-
-function NotificationRow({ projectId, settingKey, label, hint, save }: { projectId: string; settingKey: "notifyReadyReports" | "notifyQuestionReports" | "notifyBlockerReports"; label: string; hint: string; save: ReturnType<typeof useSaveStatus> }) {
-  const rpc = useTasksRpc();
-  const query = useTasksQuery(client => client.call("config.get", { projectId, key: settingKey }), ["projects:changed"], [projectId, settingKey]);
-  const value = query.data?.values[settingKey];
-  return <><SwitchRow label={label} hint={hint} checked={value === "on"} disabled={value === undefined} onChange={checked => {
-    void save.track(async () => { try { await rpc.call("config.set", { projectId, key: settingKey, value: checked ? "on" : "off" }); } finally { await query.refresh(); } }, undefined, settingKey);
-  }} />{query.error && <p role="alert">{query.error}</p>}</>;
+function ReportTypeRow({ projectId, kind, write, onRemove }: { projectId: string; kind: string; write: (key: string, value: unknown, refresh?: () => Promise<unknown>) => Promise<boolean>; onRemove: () => void }) {
+  const key = `reportTypes.${kind}`;
+  const query = useTasksQuery(client => client.call("config.get", { projectId, key }), ["projects:changed"], [projectId, key]);
+  const value = query.data?.values[key];
+  return <div><SelectRow label={kind.toUpperCase()} hint="Recipients" value={typeof value === "string" ? value : "none"} disabled={value == null} onChange={next => void write(key, next, query.refresh)} options={[["none", "Nobody"], ["lead", "Lead"], ["manager", "Manager"], ["both", "Lead and manager"]]} />
+    <Button size="sm" variant="ghost" onClick={onRemove}>Remove {kind.toUpperCase()}</Button>{query.error && <p role="alert">{query.error}</p>}</div>;
 }
 
 export function DodSection({ project, onSaved, surfaceMode = "readonly" }: SectionProps) {

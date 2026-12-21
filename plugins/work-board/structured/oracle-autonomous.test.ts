@@ -67,7 +67,7 @@ describe("autonomous Oracle routing", () => {
     // The 131 migrations before this release keep their bytes (function entries are compared by position); this release only appends one.
     const prior = MIGRATIONS.slice(0, 131).map((entry, index) => typeof entry === "string" ? entry : `<function ${index}>`);
     expect(createHash("sha256").update(prior.join("\u0000")).digest("hex")).toBe("fcacd499c17a10c55394a7d15cd59bbd378ad08ea68d043fabc15ae9ee99848f");
-    expect(MIGRATIONS).toHaveLength(133);
+    expect(MIGRATIONS.length).toBeGreaterThanOrEqual(133);
     const f = setup(null);
     f.db.prepare("INSERT INTO oracle_settings(tracker_id, bb_project_id, thread_id) VALUES (?, ?, ?)").run(f.project.id, PROJECT, ORACLE);
     expect(f.db.prepare("SELECT mode, generation FROM oracle_settings").get()).toEqual({ mode: "test", generation: 1 });

@@ -19,14 +19,14 @@ Fetch files with `bb work-board attachment get ID --out PATH`. Follow omission h
 
 - The responsible worker runs `bb work-board attach KEY` unless already delegated. Follow the start hint and project workflow. Check status IDs in `bb work-board project show PREFIX --json`. A tracker prefix or ID differs from a bb project ID.
 - Read [plans](references/plans.md) before planning or reviewing. When planning is required, enter planning first and wait for approval before implementation. Use `plan submit` with a reviewer. Select the owner only at their request. Use the plan review flow for approvals.
-- Sub-sessions report to their parent. Leave attachment, comments and status to the responsible worker. Managers who only delegate stay unattached. Read [delegation](references/delegation.md) before dispatch or queue changes.
+- Sub-sessions report to the configured card roles. Leave attachment, comments and status to the responsible worker. Managers who only delegate stay unattached. Read [delegation](references/delegation.md) before dispatch or queue changes.
 - For an enrolled project, read [Definition of done](references/dod.md) before creation, edits or checks. Pass one to ten `--dod-item` values on new tasks, including subtasks. Epics are exempt. Inspect requirements with `bb work-board dod show KEY --json`. Use `work_board_authorize_dod` for changes and checks.
 
 ## Work and handoff
 
 Replace Current state at milestones with `bb work-board update KEY --progress "…"` (4 KB). Include results, next step, blockers and evidence links. Keep history in comments. Post one `bb work-board comment KEY --body "…"` per meaningful result with validation and remaining risks. Attach long reports (8 KB comment limit). Never include secrets.
 
-If blocked, record why and what would unblock you. A child reports blockers to its parent with `report --kind blocker`. When handing off, include the next step and handoff path, keep status accurate and run `bb work-board detach KEY` if responsibility ends. At completion use the project's review status while review remains. Move to Done only when all criteria are met. Completed links stay as history.
+If blocked, record why and what would unblock you. A child reports blockers to the configured recipients with `report --kind blocker`. When handing off, include the next step and handoff path, keep status accurate and run `bb work-board detach KEY` if responsibility ends. At completion use the project's review status while review remains. Move to Done only when all criteria are met. Completed links stay as history.
 
 ## Ask the owner on the task
 
@@ -51,4 +51,4 @@ In replies to the person, link every mentioned task like [EXA-1](/plugins/work-b
 
 ## Session chat notifications
 
-See the [session chat inventory](references/thread-message-inventory.md) for triggers, recipients, controls and consequences. The project settings `notifyReadyReports`, `notifyQuestionReports` and `notifyBlockerReports` default on; off sends nowhere. These local settings are excluded from archives, and disabled helper reports do not become card comments.
+See the [session chat inventory](references/thread-message-inventory.md) for delivery controls. `reportTypes` configures recipients for each type; READY, QUESTION and BLOCKER default to the card lead. Ordinary reports use `reportDeliveryMode` (queue by default); incidents always queue to the manager. Settings and delivery journal are local, not archived.
