@@ -25,6 +25,41 @@ describe("costUsd — Opus 5.5", () => {
   });
 });
 
+describe("costUsd — Opus 5.6 and Sonnet 5.6", () => {
+  const c = {
+    freshIn: 1_000_000,
+    cacheRead: 2_000_000,
+    cacheWriteShort: 1_000_000,
+    cacheWriteLong: 1_000_000,
+    output: 100_000,
+  };
+
+  test("both ids resolve, also with the [1m] and date suffixes", () => {
+    for (const id of ["claude-opus-5-6", "claude-sonnet-5-6"]) {
+      expect(resolveModel(id)).toBe(id);
+      expect(resolveModel(`${id}[1m]`)).toBe(id);
+      expect(resolveModel(`${id}-20260101`)).toBe(id);
+    }
+  });
+
+  test("Opus 5.6 standard → 19.40, fast → 38.80", () => {
+    expect(costUsd(c, "claude-opus-5-6", "standard", 0)).toBeCloseTo(19.40, 6);
+    expect(costUsd(c, "claude-opus-5-6", "fast", 0)).toBeCloseTo(38.80, 6);
+    expect(ratesFor("claude-opus-5-6", "fast", 0)?.cacheRead).toBeCloseTo(0.40, 6);
+  });
+
+  test("Sonnet 5.6 standard → 9.70, no fast tier", () => {
+    expect(costUsd(c, "claude-sonnet-5-6", "standard", 0)).toBeCloseTo(9.70, 6);
+    expect(costUsd(c, "claude-sonnet-5-6", "fast", 0)).toBeNull();
+  });
+
+  test("the full context window bills at standard rates", () => {
+    for (const id of ["claude-opus-5-6", "claude-sonnet-5-6"]) {
+      expect(ratesFor(id, "standard", 2)).toEqual(ratesFor(id, "standard", 0));
+    }
+  });
+});
+
 describe("costUsd — Haiku 5.5 long-context", () => {
   const cShort = {
     freshIn: 1_000_000,

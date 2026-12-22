@@ -23,7 +23,7 @@ export type Entry = {
 };
 
 /** Version date string for the pricing table. */
-export const PRICE_TABLE_VERSION = "2026-11-18";
+export const PRICE_TABLE_VERSION = "2026-12-22";
 
 /**
  * All known model price entries.
@@ -33,6 +33,12 @@ export const PRICE_TABLE_VERSION = "2026-11-18";
 export const PRICES: Record<string, Entry> = {
   // ────────────────────────────────────────── Anthropic ──────────────────────────────────────────
 
+  "claude-opus-5-6": {
+    rates: { input: 4, output: 20, cacheRead: 0.20, cacheWriteShort: 5, cacheWriteLong: 8 },
+    tiers: { standard: 1, fast: 2 },
+    verified: true,
+    source: "platform.claude.com/docs/en/about-claude/pricing 2026-12-22",
+  },
   "claude-opus-5-5": {
     rates: { input: 4, output: 20, cacheRead: 0.20, cacheWriteShort: 5, cacheWriteLong: 8 },
     tiers: { standard: 1, fast: 2 },
@@ -80,6 +86,12 @@ export const PRICES: Record<string, Entry> = {
     tiers: { standard: 1 },
     verified: true,
     source: "claude-api skill 2026-11-03",
+  },
+  "claude-sonnet-5-6": {
+    rates: { input: 2, output: 10, cacheRead: 0.10, cacheWriteShort: 2.5, cacheWriteLong: 4 },
+    tiers: { standard: 1 },
+    verified: true,
+    source: "platform.claude.com/docs/en/about-claude/pricing 2026-12-22",
   },
   "claude-sonnet-5-5": {
     rates: { input: 2, output: 10, cacheRead: 0.10, cacheWriteShort: 2.5, cacheWriteLong: 4 },

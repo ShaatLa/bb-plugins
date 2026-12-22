@@ -4,7 +4,7 @@ import { parseOverrides, resolveModel } from "./pricing/price.js";
 import { DEFAULT_HEAVY_MODELS } from "./store/limits.js";
 
 /** Fallback for the reference-model picker when bb's providers cannot list their models. */
-export const REFERENCE_MODELS = ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5", "gpt-6.1-sol", "gpt-6.1-terra"];
+export const REFERENCE_MODELS = ["claude-sonnet-5-6", "claude-sonnet-5-5", "claude-opus-5-6", "claude-opus-5-5", "claude-haiku-5-5", "gpt-6.1-sol", "gpt-6.1-terra"];
 
 const int = (min: number, max: number) => z.number().int().min(min).max(max);
 const priceOverridesSchema = z.string().refine((text) => {
