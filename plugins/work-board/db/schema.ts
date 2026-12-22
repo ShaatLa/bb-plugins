@@ -33,6 +33,22 @@ export const MIGRATIONS: readonly Migration[] = [
   END;
   ALTER TABLE queue_starts ADD COLUMN status_revision INTEGER NOT NULL DEFAULT 0;
   `,
+  `CREATE TABLE task_pause_resume_requests (
+     task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+     actor TEXT NOT NULL, requested_at TEXT NOT NULL, diagnostic TEXT
+   );
+   ALTER TABLE task_pauses ADD COLUMN cleared_at TEXT;
+   CREATE TABLE task_pause_returns (
+     task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+     kind TEXT NOT NULL, returned_at TEXT NOT NULL
+   );
+   CREATE TRIGGER task_pause_returns_leave AFTER UPDATE OF project_id, archived_at ON tasks
+   WHEN NEW.project_id <> OLD.project_id OR NEW.archived_at IS NOT NULL BEGIN
+     DELETE FROM task_pause_resume_requests WHERE task_id=OLD.id;
+     DELETE FROM task_pause_returns WHERE task_id=OLD.id;
+   END;`,
 ];
 
 /** Initialize a fresh database or open one already upgraded through 0.229.1. */

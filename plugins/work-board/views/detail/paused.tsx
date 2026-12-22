@@ -70,6 +70,7 @@ export function PausedBlock({ pauses, details, names, questions = [], resume, ex
       {/* The end time sits on the header's right edge; with several timed pauses, the latest one. */}
       {latestUntil && <span className="ml-auto text-muted-foreground">until <time dateTime={latestUntil} title={new Date(latestUntil).toLocaleString()}>{clock(latestUntil, now)}</time></span>}
     </div>
+    {pauses.some(pause => pause.pendingResume) && <div className="mb-1 text-muted-foreground">Resume requested; waiting for a project slot.</div>}
     <ul className="space-y-2">{pauses.map((pause, index) => {
       const matches = details?.filter(row => row.signal === pause.signal && row.reason === pause.reason && (row.until === null || pause.until === null ? row.until === pause.until : Date.parse(row.until) === Date.parse(pause.until))) ?? [];
       const row = matches.length === 1 ? matches[0] : undefined;

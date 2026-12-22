@@ -593,7 +593,7 @@ it("retains the owner pause on Cut while another question is unanswered", async 
   expect((await f.call("listPauses", { taskId: f.task.id })).pauses).toEqual(expect.arrayContaining([expect.objectContaining({ signal: "owner_question" })]));
 });
 
-it("keeps the Cut pause when resuming requires an occupied project slot", async () => {
+it("ends the Cut pause on the owner's answer even when the project's slots are full", async () => {
   const f = setup();
   await f.call("updateProject", { projectId: f.project.id, workflowPolicy: { planningStatus: null } });
   await f.call("updateTask", { taskId: f.task.id, status: "in_progress" });
@@ -613,7 +613,8 @@ it("keeps the Cut pause when resuming requires an occupied project slot", async 
   expect(computeOccupancy(f.db, f.project.id).holders.map(h => h.taskId)).toContain(holder.id);
   const q = (await f.questions())[0]!;
   await f.call("answerQuestion", { questionId: q.id, revision: q.revision, selectedOptionIds: [q.options[2]!.id] });
-  expect((await f.call("listPauses", { taskId: f.task.id })).pauses).toEqual(expect.arrayContaining([expect.objectContaining({ signal: "owner_question" })]));
+  // A card that only waited for the owner's answer comes back at once, whatever the count says.
+  expect((await f.call("listPauses", { taskId: f.task.id })).pauses).toEqual([]);
 });
 
 it.each(["pending", "inactive", "split", "grant"] as const)("keeps retired %s holds inactive without creating a question", async state => {

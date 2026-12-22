@@ -4,7 +4,7 @@ import { createContextPackStore } from "../context-pack/store";
 import { workerAttachmentSql } from "../activity/qualification";
 import { assertCardOrdinaryBudget, assertContextPackRecordBudget } from "../archive/card-size";
 import { activeLimitHandlers } from "../active-limit";
-import { ProjectLimitRefusal, diagnosticText, holdText, resumeHold, readFactsIfLimited } from "../active-limit/admission";
+import { diagnosticText, holdText, resumeHold, readFactsIfLimited } from "../active-limit/admission";
 import { recordAudit } from "../active-limit/store";
 import { activeLeadOf, sessionAvailable, setPlanExemption } from "../plan-exemption/service";
 import { evaluateRecapGate } from "../plans/recap-gate";
@@ -12,7 +12,8 @@ import { refreshIterationQuestionCopy } from "../plans/iteration-question-copy";
 import { dispatchOracle, type OracleSnapshot } from "../structured/oracle";
 import { planIterationDecision, projectIterationHolds } from "../plans/iteration-limit";
 import { noticeRecapDecision } from "../plans/recap-notice";
-import { endPauses, pauseMode, setPauseMode, startManualPause, type PauseRow } from "../pause/store";
+import { pauseMode, resumePauses, setPauseMode, startManualPause, type PauseRow } from "../pause/store";
+import { drainPauseExpiryNotices } from "../pause/expiry";
 import { pauseTargets } from "../pause/targets";
 import { assertNoSecrets } from "../shared/secret-guard";
 import { createHash, randomUUID } from "node:crypto";
@@ -49,6 +50,7 @@ import { transitionHandlers } from "../transitions/rpc";
 import { scheduleHandlers } from "../schedule/service";
 import { startsForCards, type ScheduledStart } from "../schedule/store";
 import { queueWaitingFor } from "../queue/start-queue";
+import { wakeReturns } from "../queue/auto-dispatch";
 import { createRoleGuidance, type RoleAvailability } from "../session-roles/guidance";
 import { managerOf, queuePlaces } from "../queue/store";
 import { attentionUiHandlers } from "../attention/rpc";
@@ -1198,25 +1200,45 @@ export function registerHandlers(
       const row = startManualPause(bb.storage.database(), taskId, reason, durationMs, actor);
       const task = store.tasks.getTask(taskId)!;
       publishTasksChanged(bb, taskId, task.projectId); publishCommentsChanged(bb, taskId);
+      wakeReturns(bb, store, task.projectId);
       return { ok: true as const, until: row.until! };
     },
     resumeTask: async ({ taskId, actor }) => {
       const db = bb.storage.database();
-      const task = store.tasks.getTask(taskId);
-      if (!task) throw new Error("Task not found");
-      const host = await readFactsIfLimited(bb, store, task.projectId);
-      // The slot check and the end share one transaction, so a slot taken meanwhile cannot be overshot.
-      const { held, ended } = db.transaction(() => {
-        const ending = db.prepare<[string], { id: string }>("SELECT id FROM task_pauses WHERE task_id=? AND signal IN ('manual','background')").all(taskId).map(row => row.id);
-        const hold = ending.length ? resumeHold(db, taskId, ending, "resume", host) : null;
-        return hold ? { held: hold, ended: 0 } : { held: null, ended: endPauses(db, taskId, "resume", actor, undefined, undefined, host) };
-      })();
-      if (held) {
-        recordAudit(db, { projectId: task.projectId, taskId, taskKey: task.key, path: "resume", actor, outcome: "refused", occupancy: held.occupied, limit: held.limit, cause: `${holdText(held.occupied, held.limit, held.unproven)}; ${held.unproven ? diagnosticText(held.blocker) : "the card stays paused"}` });
-        throw new ProjectLimitRefusal(task.key, held.occupied, held.limit, "resume", held.unproven === true, held.blocker);
+      // The host facts and the request belong to the tracker the card is in when they are written: a move during the host read starts over.
+      for (let attempt = 1; ; attempt++) {
+        const task = store.tasks.getTask(taskId);
+        if (!task) throw new Error("Task not found");
+        const host = await readFactsIfLimited(bb, store, task.projectId);
+        // The slot check and the end share one transaction, so a slot taken meanwhile cannot be overshot.
+        const result = db.transaction(() => {
+          if (store.tasks.getTask(taskId)?.projectId !== task.projectId) return null;
+          const ending = db.prepare<[string], { id: string }>("SELECT id FROM task_pauses WHERE task_id=? AND signal IN ('manual','background')").all(taskId).map(row => row.id);
+          if (!ending.length) {
+            db.prepare<[string]>("DELETE FROM task_pause_resume_requests WHERE task_id=?").run(taskId);
+            return { ended: 0, pending: false, diagnostic: null };
+          }
+          // The request is written first: it is what puts the card in line, from the first time it was asked.
+          const inserted = db.prepare<[string, string, string, string]>("INSERT OR IGNORE INTO task_pause_resume_requests(task_id,project_id,actor,requested_at) VALUES (?,?,?,?)").run(taskId, task.projectId, actor, new Date().toISOString()).changes > 0;
+          const hold = resumeHold(db, taskId, ending, "resume", host);
+          if (hold) {
+            const diagnostic = `${holdText(hold.occupied, hold.limit, hold.unproven)}; ${hold.unproven ? diagnosticText(hold.blocker) : "the card resumes by itself when a slot frees"}`;
+            db.prepare<[string, string]>("UPDATE task_pause_resume_requests SET diagnostic=? WHERE task_id=?").run(diagnostic, taskId);
+            if (inserted) recordAudit(db, { projectId: task.projectId, taskId, taskKey: task.key, path: "resume", actor, outcome: "held", occupancy: hold.occupied, limit: hold.limit, cause: diagnostic });
+            return { ended: 0, pending: true, diagnostic };
+          }
+          // A request made by this very call never waited: the card just takes a free slot, and is not named as a returning one.
+          if (inserted) db.prepare<[string]>("DELETE FROM task_pause_resume_requests WHERE task_id=?").run(taskId);
+          return { ended: resumePauses(db, taskId, actor, new Date().toISOString(), host), pending: false, diagnostic: null };
+        })();
+        if (!result) {
+          if (attempt < 3) continue;
+          throw new Error(`${task.key} moved between trackers each time its resume was checked; nothing was changed. Run it again`);
+        }
+        if (result.ended || result.pending) { publishTasksChanged(bb, taskId, task.projectId); publishCommentsChanged(bb, taskId); }
+        if (result.ended) void drainPauseExpiryNotices(bb);
+        return result;
       }
-      if (ended) { publishTasksChanged(bb, taskId, task.projectId); publishCommentsChanged(bb, taskId); }
-      return { ended };
     },
     listPauses: ({ taskId }) => {
       const db = bb.storage.database();
@@ -1224,7 +1246,8 @@ export function registerHandlers(
       if (!task) throw new Error("Task not found");
       const automatic = pauseMode(db, task.projectId) === "off" ? "off in this project" : "on for this card";
       const pauses = db.prepare<[string, string], PauseRow>("SELECT * FROM task_pauses WHERE task_id=? AND applied=1 AND (until IS NULL OR until>?) ORDER BY started_at").all(taskId, new Date().toISOString()).map(row => ({ id: row.id, source: row.source, signal: row.signal, threadId: row.thread_id, reason: row.reason, startedAt: row.started_at, until: row.until }));
-      return { pauses, automatic };
+      const pendingResume = !!db.prepare<[string]>("SELECT 1 FROM task_pause_resume_requests WHERE task_id=?").get(taskId);
+      return { pauses, automatic, pendingResume };
     },
     listPauseLog: ({ taskId, projectId, since, cursor, limit }) => {
       const db = bb.storage.database();
@@ -1793,6 +1816,8 @@ export function registerHandlers(
         });
 
         publishTasksChanged(bb, result.task.id, result.task.projectId);
+        // A card that closed or went back to Backlog may have freed its slot.
+        if (input.status !== undefined) wakeReturns(bb, store, result.task.projectId);
         if (result.systemCommentsWritten > 0) {
           publishCommentsChanged(bb, result.task.id);
         }
@@ -1830,6 +1855,7 @@ export function registerHandlers(
       const dependencyNeighbours = dependencies.related(input.taskId);
       const deleted = store.tasks.deleteTask(input.taskId);
       if (deleted && task) {
+        wakeReturns(bb, store, task.projectId);
         await removeAttachmentBlobs(bb, store.tasks, attachments);
         publishTasksChanged(bb, task.id, task.projectId);
         for (const dependent of dependents) {
@@ -2105,6 +2131,7 @@ export function registerHandlers(
       for (const task of changed) {
         publishTasksChanged(bb, task.id, task.projectId);
         publishCommentsChanged(bb, task.id);
+        wakeReturns(bb, store, task.projectId);
       }
       return { ok: true as const, task: apiTask(store, store.tasks.getTask(input.taskId)!) };
     },
@@ -2118,6 +2145,7 @@ export function registerHandlers(
         publishTasksChanged(bb, task.id, task.projectId);
         publishCommentsChanged(bb, task.id);
       }
+      wakeReturns(bb, store, input.projectId);
       return { archivedCount: changed.length };
     },
     async setTaskActivity({ taskId, threadId, active }) {
@@ -2137,7 +2165,11 @@ export function registerHandlers(
       const counts = new Map(bb.storage.database().prepare<string[], { task_id: string; count: number }>(
         `SELECT task_id, COUNT(*) AS count FROM attachments WHERE task_id IN (${ids.map(() => "?").join(",")}) GROUP BY task_id`,
       ).all(...ids).map((row) => [row.task_id, row.count]));
-      const pauses = bb.storage.database().prepare<(string | number)[], { task_id: string; signal: string; reason: string; until: string | null }>(`SELECT task_id,signal,reason,until FROM task_pauses WHERE task_id IN (${ids.map(() => "?").join(",")}) AND applied=1 AND (until IS NULL OR until>?)`).all(...ids, new Date().toISOString());
+      const readAt = new Date().toISOString();
+      // A pause past its deadline is shown only while its requested resume waits for a slot; the old deadline is left out.
+      const pauses = bb.storage.database().prepare<(string | number)[], { task_id: string; signal: string; reason: string; until: string | null }>(`SELECT task_id,signal,reason,CASE WHEN until<=? THEN NULL ELSE until END AS until FROM task_pauses x WHERE task_id IN (${ids.map(() => "?").join(",")}) AND applied=1
+        AND (until IS NULL OR until>? OR (signal IN ('manual','background') AND EXISTS (SELECT 1 FROM task_pause_resume_requests r WHERE r.task_id=x.task_id)))`).all(readAt, ...ids, readAt);
+      const pendingResumes = new Set(bb.storage.database().prepare<string[], { task_id: string }>(`SELECT task_id FROM task_pause_resume_requests WHERE task_id IN (${ids.map(() => "?").join(",")})`).all(...ids).map(row => row.task_id));
       const targets = pauseTargets(bb.storage.database(), [...new Set(pauses.filter(pause => pause.signal === "held").map(pause => pause.task_id))], [...new Set(pauses.filter(pause => pause.signal === "owner_question").map(pause => pause.task_id))]);
       const threads = new Map<string, TaskThread[]>();
       const allLinks = store.tasks.listTaskThreadsForTasks(ids);
@@ -2171,6 +2203,7 @@ export function registerHandlers(
           ...(places.has(taskId) ? { queue: { ...places.get(taskId)!, ...(startWaiting.has(taskId) ? { waiting: startWaiting.get(taskId) } : {}) } } : {}),
           ...(starts.has(taskId) ? { scheduledStart: cardStartOf(starts.get(taskId)!) } : {}),
           pauses: pauses.filter(pause => pause.task_id === taskId).map(({ signal, reason, until }) => ({ signal, reason, until,
+            ...(pendingResumes.has(taskId) && (signal === "manual" || signal === "background") ? { pendingResume: true } : {}),
             ...(signal === "held" || signal === "owner_question" ? { targets: targets[signal].get(taskId) ?? [] } : {}) })),
           activity: scopedActivity.get(taskId),
           blockedBy: blockedBy.get(taskId) ?? [],

@@ -243,21 +243,26 @@ describe("confirmed deliveries", () => {
 });
 
 describe("pause and resume", () => {
-  it("refuses a resume that needs a new slot at the limit, keeps the pause, and resumes once a slot frees or a delivery PR is open", async () => {
+  it("queues a resume that needs a new slot at the limit, keeps the pause, and resumes once a slot frees or a delivery PR is open", async () => {
     const f = fixture();
     const paused = withLead(f, "Paused"), holder = withLead(f, "Holder");
     pause(f, paused.task.id);
     await setLimit(f, 1);
-    await expect(f.call("resumeTask", { taskId: paused.task.id, actor: "owner" })).rejects.toThrow(/^project_active_card_limit: .* stays paused: resuming it needs a new active-card slot and 1 of 1/);
+    expect(await f.call("resumeTask", { taskId: paused.task.id, actor: "owner" })).toMatchObject({ ended: 0, pending: true, diagnostic: expect.stringContaining("1 of 1") });
+    const request = f.db.prepare("SELECT requested_at FROM task_pause_resume_requests WHERE task_id=?").get(paused.task.id);
+    expect(await f.call("resumeTask", { taskId: paused.task.id, actor: "owner" })).toMatchObject({ ended: 0, pending: true });
+    expect(f.db.prepare("SELECT requested_at FROM task_pause_resume_requests WHERE task_id=?").get(paused.task.id)).toEqual(request);
+    expect(audit(f).filter((entry) => entry.outcome === "held" && entry.path === "resume")).toHaveLength(1);
     expect((await f.call("listPauses", { taskId: paused.task.id })).pauses).toHaveLength(1);
-    expect(audit(f).find((entry) => entry.outcome === "refused" && entry.path === "resume")).toMatchObject({ taskKey: paused.task.key });
+    expect(audit(f).find((entry) => entry.outcome === "held" && entry.path === "resume")).toMatchObject({ taskKey: paused.task.key });
     f.store.tasks.updateTask(holder.task.id, { status: "done" });
-    expect(await f.call("resumeTask", { taskId: paused.task.id, actor: "owner" })).toEqual({ ended: 1 });
+    expect(await f.call("resumeTask", { taskId: paused.task.id, actor: "owner" })).toEqual({ ended: 1, pending: false, diagnostic: null });
+    expect(f.db.prepare("SELECT 1 FROM task_pause_resume_requests WHERE task_id=?").get(paused.task.id)).toBeUndefined();
     // A paused card with a confirmed open delivery still holds its slot, so resuming takes none.
     const delivering = withLead(f, "Delivering");
     pause(f, delivering.task.id);
     deliveryLink(f, delivering.task.id, 9, {}, "open");
-    expect(await f.call("resumeTask", { taskId: delivering.task.id, actor: "owner" })).toEqual({ ended: 1 });
+    expect(await f.call("resumeTask", { taskId: delivering.task.id, actor: "owner" })).toEqual({ ended: 1, pending: false, diagnostic: null });
   });
 
   it("keeps a paused card paused past its deadline until a slot is free, records that once, then resumes it", async () => {

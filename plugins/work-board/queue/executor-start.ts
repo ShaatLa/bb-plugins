@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { admit, readFactsIfLimited } from "../active-limit/admission";
+import { ProjectLimitRefusal, admit, queueAdmission, readFactsIfLimited } from "../active-limit/admission";
 import type { WorkFacts } from "../active-limit/occupancy";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
@@ -13,6 +13,9 @@ import { errorMessage } from "../shared/errors";
 import { isDefiniteSendFailure, searchAttentionMarker } from "../steer";
 import { heldQueueStart, inFlightQueueStart, queueStartMarker, unsettledQueueDelivery, unsettledText, type QueueStartRow } from "./queue-starts";
 import { autoDispatchEnabled } from "./auto-settings";
+import { wakeReturnPass, wakeReturns } from "./auto-dispatch";
+import { unreadClears } from "../pause/returners";
+import { getLimit } from "../active-limit/store";
 import { lifecycleRevision } from "../activity/lifecycle-revision";
 import { verifyDelivery, closeHold, bindHold } from "./delivery-hold";
 import { currentStay, laneFront, managerOf, queuePhase, rowOf, START_QUEUE, statusRevision, zoneOf } from "./store";
@@ -40,6 +43,8 @@ export class AutoSelectionChanged extends Error {
  * with only the claim after it. `recheck` runs in the claim's transaction, and the switch is read again right before the send.
  */
 export interface AutoStart { recheck(): string | null; revalidate(): Promise<{ reason: string; stop: boolean } | null> }
+
+export const UNREAD_CLEARS = "a cleared background signal has to be read again before a new start";
 
 /** The claim, in one transaction: the refusals are read again and the row is inserted `sending`; the indexes make a second claim fail whoever it comes from. */
 function claim(db: Database, tasks: TasksApiStore["tasks"], input: { taskId: string; actor: string; expect?: StartExpectation | undefined; auto?: AutoStart | undefined }, limited: { facts?: WorkFacts; verified?: boolean } = {}): QueueStartRow {
@@ -70,6 +75,12 @@ function claim(db: Database, tasks: TasksApiStore["tasks"], input: { taskId: str
     const stopped = input.auto?.recheck();
     if (stopped) throw new AutoSelectionChanged(stopped);
     // The claimed row is the card's hold: a card that needs a new project slot is refused here, before the row exists.
+    // An automatic start never takes the slot a paused card is coming back into.
+    if (input.auto) {
+      if (getLimit(db, card.projectId).limit !== null && unreadClears(db, card.projectId)) throw new AutoSelectionChanged(UNREAD_CLEARS, true);
+      const admission = queueAdmission(db, card.id, limited.facts, limited.verified);
+      if (admission.kind === "full" && admission.returning.length) throw new ProjectLimitRefusal(card.key, admission.occupancy.count, admission.limit);
+    }
     admit(db, { taskId: card.id, path: "queue start", actor: input.actor, ...limited });
     const stay = currentStay(db, card.id)!.stay;
     const id = randomUUID(), at = new Date().toISOString();
@@ -134,8 +145,10 @@ export async function startQueuedCard(bb: BbPluginApi, store: TasksApiStore, inp
     else {
       // Before the send nothing left; a rejection by the server is definite; anything else may have been delivered.
       const { stage } = progress, definite = stage === "before" || (stage === "sending" && isDefiniteSendFailure(error));
-      finish(db, row.id, ["sending"], definite ? "failed" : "unknown", definite ? message : `${message}${stage === "sent" ? " (after the send)" : ""}`);
+      const finished = finish(db, row.id, ["sending"], definite ? "failed" : "unknown", definite ? message : `${message}${stage === "sent" ? " (after the send)" : ""}`);
       publishTasksChanged(bb, row.task_id, row.project_id);
+      // Nothing was sent, so the slot is free again. Only the return pass runs: a queue pass now would try the same failing send at once.
+      if (finished && definite) wakeReturnPass(bb, store, row.project_id);
       const key = cardFacts(db, row.task_id)?.key ?? row.task_id;
       throw new Error(definite ? `${key} was not started: ${message}. Nothing was sent; start it again when ready.` : `${key}: the start to ${row.thread_id} has an unknown outcome (${message}). It is not sent again by itself: ${resolveHint(key)}`);
     }
@@ -201,6 +214,7 @@ export async function resolveQueueStart(bb: BbPluginApi, store: TasksApiStore, i
     const result = await settleHold(bb, db, row);
     if (!result.closed) throw new Error(`The start of ${card.key} to ${row.thread_id} is not confirmed finished: ${result.reason ?? "the delivery changed while it was checked"}. The hold stays; nothing was resent`);
     publishTasksChanged(bb, row.task_id, row.project_id);
+    wakeReturns(bb, store, row.project_id);
     return infoOf(getRow(db, row.id));
   }
   if (input.outcome === "sent") await confirmSent(bb, store, db, row);
@@ -210,6 +224,7 @@ export async function resolveQueueStart(bb: BbPluginApi, store: TasksApiStore, i
       cardComment(db, row.task_id, `The start to ${row.thread_id} was marked as not sent by ${input.actor}; a new start is allowed.`, new Date().toISOString());
     })();
     publishCommentsChanged(bb, row.task_id);
+    wakeReturns(bb, store, row.project_id);
   }
   publishTasksChanged(bb, row.task_id, row.project_id);
   return infoOf(getRow(db, row.id));
@@ -226,7 +241,7 @@ export function sweepQueueStarts(bb: BbPluginApi, store: TasksApiStore): Promise
     // Fair batching: a pass reads the 50 holds looked at longest ago (never-checked first), across every project, and stamps each one it visits, so older long-running or unreadable deliveries cannot keep a newer one from ever being checked.
     for (const row of db.prepare<[], QueueStartRow>("SELECT * FROM queue_starts WHERE state='sent' AND hold='open' ORDER BY COALESCE(checked_at, ''), created_at, rowid LIMIT 50").all()) {
       db.prepare<[string, string]>("UPDATE queue_starts SET checked_at=? WHERE id=?").run(new Date().toISOString(), row.id);
-      try { if ((await settleHold(bb, db, row)).closed) publishTasksChanged(bb, row.task_id, row.project_id); } catch (error) { bb.log.warn(`Delivery of ${row.id} could not be checked: ${errorMessage(error)}`); }
+      try { if ((await settleHold(bb, db, row)).closed) { publishTasksChanged(bb, row.task_id, row.project_id); wakeReturns(bb, store, row.project_id); } } catch (error) { bb.log.warn(`Delivery of ${row.id} could not be checked: ${errorMessage(error)}`); }
     }
     for (const row of db.prepare<[], QueueStartRow>("SELECT * FROM queue_starts WHERE state='unknown' ORDER BY created_at").all()) {
       try {

@@ -582,7 +582,7 @@ describe("which background episodes keep a slot: only those the host attributes 
     lapse();
     const host = await readWorkFacts(s.f.bb, s.f.store, s.f.tracker.id);
     expect(turnStartCheck(s.f.db, a.threadId, () => host)).toMatchObject({ proof: true });
-    await expect(s.f.call("resumeTask", { taskId: a.task.id, actor: "owner" })).rejects.toThrow();
+    expect(await s.f.call("resumeTask", { taskId: a.task.id, actor: "owner" })).toMatchObject({ ended: 0, pending: true, diagnostic: expect.any(String) });
     expect(pauses(s.f, a.task.id)).toHaveLength(1);
   });
 

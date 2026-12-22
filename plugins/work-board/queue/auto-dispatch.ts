@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
 import { publishTasksChanged } from "../api";
-import { OccupancyProofRefusal, ProjectLimitRefusal, cardWorkLinkSql, inspectAdmission, precheckGateStart } from "../active-limit/admission";
+import { OccupancyProofRefusal, ProjectLimitRefusal, cardWorkLinkSql, precheckGateStart, queueAdmission } from "../active-limit/admission";
 import { getAttemptByLaunch, isUnresolved, openGateAttemptOf } from "../active-limit/gate-store";
 import { computeOccupancy, readWorkFacts, type WorkFacts } from "../active-limit/occupancy";
 import { getLimit, openReservationOf } from "../active-limit/store";
@@ -11,12 +11,14 @@ import { callStartV2, isDefiniteRefusal, isRetryableRefusal, reasonCodeOf } from
 import { startArgsSetting } from "../schedule/service";
 import { activeStart, bindAutoChild, claimAutoUnassignedStart, getStartByLaunchId, latestAutoUnassignedForStay, recordOutcome } from "../schedule/store";
 import { errorMessage } from "../shared/errors";
+import { returnPass } from "../pause/return-pass";
+import { hasReturns, returnProjects, unreadClears } from "../pause/returners";
 import { SessionEnvironmentGoneError, assertSessionDeliverable } from "../steer";
 import { autoDispatchEnabled } from "./auto-settings";
 import { AUTO_UNASSIGNED_RETRY_MS, autoCardBlock, hasCurrentLead, unassignedCandidateSkip, unassignedHeadHold } from "./auto-eligibility";
 import { prepareUnassignedBuilderArgs, resolveAutoPlacement, verifyAutoManager } from "./auto-unassigned";
 import { invalidateHostCapacity } from "./capacity";
-import { AutoSelectionChanged, startQueuedCard, type AutoStart } from "./executor-start";
+import { AutoSelectionChanged, UNREAD_CLEARS, startQueuedCard, type AutoStart } from "./executor-start";
 import { leadDeliveryHeld, unsettledQueueDelivery } from "./queue-starts";
 import { inspectStartEligibility } from "./start-eligibility";
 import { currentStay, managerOf, projectRows, START_QUEUE } from "./store";
@@ -176,7 +178,7 @@ async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: 
       return { kind: "skip", why: "unassigned-wait:eligibility-unknown", valid: always };
     }
     if (limit !== null) {
-      const admission = inspectAdmission(db, row.task_id, host.facts, host.verified);
+      const admission = queueAdmission(db, row.task_id, host.facts, host.verified);
       if (admission.kind === "full" || admission.kind === "unproven") {
         return { kind: "skip", why: `unassigned-wait:project-limit:${admission.kind}`, valid: always };
       }
@@ -260,13 +262,13 @@ async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: 
         if (!skippedAbove.some((entry) => entry.taskId === flight.taskId && entry.why === "unassigned-wait:in-flight")) return false;
         const current = currentStay(db, flight.taskId);
         if (!current || current.threadId !== START_QUEUE || current.stay !== flight.stay || unassignedCandidateSkip(db, flight.taskId)) return false;
-        const admission = inspectAdmission(db, row.task_id, host.facts, host.verified);
+        const admission = queueAdmission(db, row.task_id, host.facts, host.verified);
         if (admission.kind !== "admitted") return false;
         const alreadyCounted = admission.occupancy.holders.some((holder) => holder.taskId === flight.taskId);
         return !alreadyCounted && admission.occupancy.count + 1 >= limit;
       };
       if (limit !== null) {
-        const admission = inspectAdmission(db, row.task_id, host.facts, host.verified);
+        const admission = queueAdmission(db, row.task_id, host.facts, host.verified);
         if (admission.kind === "full" || admission.kind === "unproven" || reservedForHigherFlight()) return "none";
       }
       const recheck = (): string | null => {
@@ -322,7 +324,11 @@ async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: 
           if (unsettledQueueDelivery(db, row.task_id) || openGateAttemptOf(db, row.task_id) || openReservationOf(db, row.task_id) || activeStart(db, row.task_id)) {
             throw new AutoSelectionChanged("the card already has an unresolved launch");
           }
-          if (limit !== null) precheckGateStart(db, { taskId: row.task_id, facts: host.facts, verified: host.verified });
+          if (limit !== null) {
+            if (unreadClears(db, projectId)) throw new AutoSelectionChanged(UNREAD_CLEARS, true);
+            precheckGateStart(db, { taskId: row.task_id, facts: host.facts, verified: host.verified });
+            if (queueAdmission(db, row.task_id, host.facts, host.verified).kind === "full") throw new AutoSelectionChanged("a paused card is coming back into the free slot", true);
+          }
           return claimAutoUnassignedStart(db, {
             taskId: row.task_id, args: freshArgs.args, setter: AUTO_ACTOR, parentThreadId: manager.manager, launchId, stay, hostId: refreshed.hostId,
           });
@@ -432,6 +438,7 @@ async function pass(bb: BbPluginApi, store: TasksApiStore, projectId: string, fl
 }
 
 // One pass per project at a time; a trigger that arrives meanwhile is remembered and runs once more afterwards. The transactions, not this coalescer, enforce admission against other starts.
+const MAX_REREADS = 3;
 type Running = { dirty: boolean; promise: Promise<void> };
 const running = new WeakMap<BbPluginApi, Map<string, Running>>();
 
@@ -441,18 +448,39 @@ export function dispatchProject(bb: BbPluginApi, store: TasksApiStore, projectId
   if (existing) { existing.dirty = true; return existing.promise; }
   const entry: Running = { dirty: false, promise: Promise.resolve() };
   entry.promise = (async () => {
+    let rereads = 0;
     do {
       entry.dirty = false;
+      // Paused cards that are ready come back before the queue starts anything.
+      try { if (hasReturns(bb.storage.database(), projectId)) await returnPass(bb, store, projectId); } catch (error) { bb.log.warn(`Return of paused cards of ${projectId} failed: ${errorMessage(error)}`); }
       try { await pass(bb, store, projectId); } catch (error) { bb.log.warn(`Automatic start of the queue of ${projectId} failed: ${errorMessage(error)}`); }
+      // A claim was refused for a clear this round had not read: read it and choose again. Bounded, so a session that never settles waits for the next sweep.
+      if (unreadClears(bb.storage.database(), projectId) && rereads++ < MAX_REREADS) entry.dirty = true;
     } while (entry.dirty);
   })().finally(() => { byProject.delete(projectId); });
   byProject.set(projectId, entry);
   return entry.promise;
 }
 
-/** Looks at every project whose dispatch mode is `auto`: on startup, every minute and after each queue change. */
+/** As `wakeReturns` without the queue: for a send that failed, which the queue must not try again at once. */
+export function wakeReturnPass(bb: BbPluginApi, store: TasksApiStore, projectId: string): void {
+  if (hasReturns(bb.storage.database(), projectId)) void returnPass(bb, store, projectId).catch((error: unknown) => bb.log.warn(`Return of paused cards of ${projectId} failed: ${errorMessage(error)}`));
+}
+
+/** Called after something freed a slot or changed a pause: a paused card that waits to come back is looked at now rather than at the next minute. */
+export function wakeReturns(bb: BbPluginApi, store: TasksApiStore, projectId: string): void {
+  if (hasReturns(bb.storage.database(), projectId)) void dispatchProject(bb, store, projectId);
+}
+
+/** Runs the return-then-dispatch pass of every project that has a paused card waiting to come back. */
+export async function sweepReturns(bb: BbPluginApi, store: TasksApiStore): Promise<void> {
+  await Promise.all(returnProjects(bb.storage.database()).map((projectId) => dispatchProject(bb, store, projectId)));
+}
+
+/** Looks at every project whose dispatch mode is `auto`, and every one with a paused card waiting to come back: on startup, every minute and after each queue change. */
 export async function sweepAutoDispatch(bb: BbPluginApi, store: TasksApiStore): Promise<void> {
   const db = bb.storage.database();
   const projects = db.prepare<[], { project_id: string }>("SELECT project_id FROM queue_dispatch_modes WHERE mode='auto' ORDER BY project_id").all();
-  await Promise.all(projects.map(({ project_id }) => dispatchProject(bb, store, project_id)));
+  const ids = new Set([...projects.map(({ project_id }) => project_id), ...returnProjects(db)]);
+  await Promise.all([...ids].map((projectId) => dispatchProject(bb, store, projectId)));
 }

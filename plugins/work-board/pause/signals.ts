@@ -1,6 +1,8 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { inPilotScope, projectPolicies, staleRows } from "../attention/observe";
 import { endPauses, expireDuePauses, pauseMode, startSignalPause, type PauseRow } from "./store";
+import { sweepReturns } from "../queue/auto-dispatch";
+import { returnProjects } from "./returners";
 import { ORACLE_HELD, UNANSWERED_QUESTION } from "../db/waiting-on-owner";
 import { doneSql } from "../db/status-sql";
 import { drainPauseExpiryNotices } from "./expiry";
@@ -13,12 +15,15 @@ import { lifecycleRevision } from "../activity/lifecycle-revision";
 export async function sweepPauseSignals(bb: BbPluginApi, store?: TasksApiStore): Promise<void> {
   const db = bb.storage.database();
   const hosts = new Map<string, Awaited<ReturnType<typeof readFactsIfLimited>>>();
+  // Ready cards come back first: expiry below goes row by row, and must see each cleared card's place in line as it is now.
+  if (store && returnProjects(db).length) await sweepReturns(bb, store);
   if (store) for (const { project_id } of db.prepare<[], { project_id: string }>("SELECT DISTINCT t.project_id FROM task_pauses x JOIN tasks t ON t.id=x.task_id").all()) hosts.set(project_id, await readFactsIfLimited(bb, store, project_id));
   db.transaction(() => {
     expireDuePauses(db, new Date().toISOString(), undefined, projectId => hosts.get(projectId));
   })();
   // After the commit, and without holding up the signal sweep below.
   void drainPauseExpiryNotices(bb);
+  if (store && returnProjects(db).length) await sweepReturns(bb, store);
   const modes = new Map(db.prepare<[], { project_id: string; mode: string }>("SELECT project_id,mode FROM pause_modes WHERE mode<>'off'").all().map(row => [row.project_id, row.mode]));
   const policies = projectPolicies(db);
   const cards = staleRows(db).filter(row => modes.has(row.project_id) && !row.archived && policies.has(row.project_id) && inPilotScope(policies.get(row.project_id)!, row.status));
@@ -55,6 +60,8 @@ export async function sweepPauseSignals(bb: BbPluginApi, store?: TasksApiStore):
           startSignalPause(db, card.id, signal, "system", signal === "held" ? `waiting on ${detail ?? "a predecessor"}` : `waiting on ${holder} question ${detail ?? "unknown"}`, true);
         }
         if (!present && existing) endPauses(db, card.id, "signal_cleared", "system", { signal }, undefined, hosts.get(card.project_id));
+        // A signal that came back is not waiting for a slot any more.
+        if (present && existing) db.prepare<[string]>("UPDATE task_pauses SET cleared_at=NULL WHERE id=?").run(existing.id);
       }
       for (const link of links.filter(link => link.task_id === card.id)) {
         if (!db.prepare<[string, string]>("SELECT 1 FROM task_threads WHERE task_id=? AND thread_id=? AND live_status NOT IN ('completed','failed')").get(link.task_id, link.thread_id)) continue;
@@ -62,6 +69,7 @@ export async function sweepPauseSignals(bb: BbPluginApi, store?: TasksApiStore):
         if (!thread || lifecycleRevision(bb, link.thread_id) !== revisions.get(link.thread_id)) continue;
         const running = Boolean(thread && !thread.archivedAt && !thread.deletedAt && (thread.activity.activeBackgroundCommandCount + thread.activity.activeBackgroundAgentCount + thread.activity.activeWorkflowCount > 0));
         const existing = db.prepare<[string, string], PauseRow>("SELECT * FROM task_pauses WHERE task_id=? AND signal='background' AND thread_id=?").get(card.id, link.thread_id);
+        if (running && existing) db.prepare<[string]>("UPDATE task_pauses SET cleared_at=NULL WHERE id=?").run(existing.id);
         if (!running) {
           db.prepare<[string, string]>("DELETE FROM pause_latches WHERE task_id=? AND thread_id=? AND release_on='cleared'").run(card.id, link.thread_id);
           // The command is gone: an admitted episode ends here and keeps its handoff window for the report that follows, whatever happens to the pause row.
@@ -77,4 +85,6 @@ export async function sweepPauseSignals(bb: BbPluginApi, store?: TasksApiStore):
         endPauses(db, row.task_id, "signal_cleared", row.thread_id, { signal: row.signal, threadId: row.thread_id }, undefined, hosts.get(db.prepare<[string], { project_id: string }>("SELECT project_id FROM tasks WHERE id=?").get(row.task_id)?.project_id ?? ""));
     }
   })();
+  // A signal that cleared just now may free its card, or put it in line for a slot.
+  if (store && returnProjects(db).length) await sweepReturns(bb, store);
 }

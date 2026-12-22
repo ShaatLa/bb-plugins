@@ -1074,7 +1074,7 @@ export function registerTasksCli(
           run(input, ctx) { return guard(async () => {
             const task = await resolveTask(domain, input.positionals["key-or-id"]);
             const result = await domain.resumeTask({ taskId: task.id, actor: ctx.threadId ?? process.env.BB_THREAD_ID ?? "owner" });
-            return input.options.json ? JSON.stringify(result) : result.ended ? `Resumed ${task.key}` : `${task.key} is not paused`;
+            return input.options.json ? JSON.stringify(result) : result.pending ? `Resume of ${task.key} is pending: ${result.diagnostic}` : result.ended ? `Resumed ${task.key}` : `${task.key} is not paused`;
           }); },
         }),
         "pause log": cliCommand({

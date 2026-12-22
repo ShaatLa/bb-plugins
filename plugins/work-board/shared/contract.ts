@@ -1347,11 +1347,11 @@ export const tasksRpcContract = {
   },
   resumeTask: {
     input: z.object({ taskId: idSchema, actor: z.string().min(1) }).strict(),
-    output: z.object({ ended: z.number().int().nonnegative() }).strict(),
+    output: z.object({ ended: z.number().int().nonnegative(), pending: z.boolean(), diagnostic: z.string().nullable() }).strict(),
   },
   listPauses: {
     input: z.object({ taskId: idSchema }).strict(),
-    output: z.object({ pauses: z.array(z.object({ id: z.string(), source: z.string(), signal: z.string(), threadId: z.string(), reason: z.string(), startedAt: z.string(), until: z.string().nullable() }).strict()), automatic: z.string() }).strict(),
+    output: z.object({ pauses: z.array(z.object({ id: z.string(), source: z.string(), signal: z.string(), threadId: z.string(), reason: z.string(), startedAt: z.string(), until: z.string().nullable() }).strict()), automatic: z.string(), pendingResume: z.boolean() }).strict(),
   },
   listPauseLog: {
     input: z.object({ taskId: idSchema.optional(), projectId: idSchema.optional(), since: z.string().datetime().optional(), cursor: z.number().int().positive().optional(), limit: z.number().int().min(1).max(200).default(50) }).strict(),

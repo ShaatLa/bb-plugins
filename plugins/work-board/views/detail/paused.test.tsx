@@ -125,3 +125,9 @@ it("uses pause details only for the card they were read for", () => {
   expect(pauseDetailsFor({ isFetching: true, error: null, data }, "task_a")).toBeUndefined();
   expect(pauseDetailsFor({ isFetching: false, error: "failed", data }, "task_a")).toBeUndefined();
 });
+it("says a requested resume is waiting for a slot", () => {
+  const { container, rerender } = render(<PausedBlock pauses={[pause]} />);
+  expect(container.textContent).not.toContain("Resume requested");
+  rerender(<PausedBlock pauses={[{ ...pause, pendingResume: true }]} />);
+  expect(screen.getByText("Resume requested; waiting for a project slot.")).toBeTruthy();
+});

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { TasksApiStore } from "../api";
-import { holdText, projectHold, readFactsIfLimited } from "../active-limit/admission";
+import { projectHold, queueHoldText, readFactsIfLimited, takenByReturn, type QueueHold } from "../active-limit/admission";
 import type { WorkFacts } from "../active-limit/occupancy";
 import { recordAudit } from "../active-limit/store";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
@@ -127,10 +127,12 @@ export async function startQueueWaiting(bb: BbPluginApi, projectId: string, stor
       return result;
     }
     // The project's active-card limit comes before the machine's thread capacity: they are different limits, and the head that needs a new slot waits for the project first.
-    const hostFacts = row ? {} : await hostOf(bb, store, projectId);
-    const projectLimit = row ? null : projectHold(db, head.taskId, hostFacts.facts, hostFacts.verified);
+    // A card already reminded shows the limit only when a returning card has taken its slot.
+    const hostFacts = await hostOf(bb, store, projectId);
+    const held = projectHold(db, head.taskId, hostFacts.facts, hostFacts.verified);
+    const projectLimit = !row || takenByReturn(held, row.created_at) ? held : null;
     if (projectLimit) {
-      if (proof.current() && stillQueued()) result.set(head.taskId, { reason: "project_limit", detail: holdText(projectLimit.occupied, projectLimit.limit, projectLimit.unproven), readAt: new Date().toISOString() });
+      if (proof.current() && stillQueued()) result.set(head.taskId, { reason: "project_limit", detail: queueHoldText(projectLimit), readAt: new Date().toISOString() });
       return result;
     }
     const capacity = await hostCapacity(bb, projectId);
@@ -205,7 +207,7 @@ export async function startQueueWaiting(bb: BbPluginApi, projectId: string, stor
   const hostFacts = await hostOf(bb, store, projectId);
   const projectLimit = projectHold(db, head.taskId, hostFacts.facts, hostFacts.verified);
   if (projectLimit) {
-    if (proof.current() && stillQueued()) result.set(head.taskId, { reason: "project_limit", detail: holdText(projectLimit.occupied, projectLimit.limit, projectLimit.unproven), readAt: new Date().toISOString() });
+    if (proof.current() && stillQueued()) result.set(head.taskId, { reason: "project_limit", detail: queueHoldText(projectLimit), readAt: new Date().toISOString() });
     return result;
   }
 
@@ -286,14 +288,16 @@ export async function executorQueueWaiting(bb: BbPluginApi, projectId: string, s
     if (!head) continue;
     if (autoDispatchEnabled(db, projectId) && store) {
       const block = autoCardBlock(db, store.tasks, head.taskId);
-      if (!block) result.set(head.taskId, { reason: "auto_start", detail: "starts automatically when a slot is free and the lead has no other active card" });
+      const limited = block ? null : projectHold(db, head.taskId, host.facts, host.verified);
+      if (limited) result.set(head.taskId, { reason: "project_limit", detail: queueHoldText(limited) });
+      else if (!block) result.set(head.taskId, { reason: "auto_start", detail: "starts automatically when a slot is free and the lead has no other active card" });
       else result.set(head.taskId, { reason: "ready", detail: block });
       continue;
     }
     const row = reminderOf(db, head.taskId, head.stayId);
-    if (row) { result.set(head.taskId, reminderLine(row)); continue; }
     const projectLimit = projectHold(db, head.taskId, host.facts, host.verified);
-    if (projectLimit) { result.set(head.taskId, { reason: "project_limit", detail: holdText(projectLimit.occupied, projectLimit.limit, projectLimit.unproven) }); continue; }
+    if (row && !takenByReturn(projectLimit, row.created_at)) { result.set(head.taskId, reminderLine(row)); continue; }
+    if (projectLimit) { result.set(head.taskId, { reason: "project_limit", detail: queueHoldText(projectLimit) }); continue; }
     const manager = await liveManager(bb, db, projectId).catch(() => ({ state: "live" as const }));
     result.set(head.taskId, manager.state === "none" ? { reason: "no_manager", detail: "No manager to remind" }
       : manager.state === "gone" ? { reason: "no_live_manager", detail: "ready — no live manager: the reminder will be written on the card" }
@@ -412,8 +416,8 @@ function claimReminder(db: Database, projectId: string, card: StartQueueCard, ki
 }
 
 /** An automated hold at the project's limit is written once while its cause stays the same. */
-function recordHeld(db: Database, projectId: string, card: StartQueueCard, hold: { occupied: number; limit: number; unproven?: true | undefined }): void {
-  recordAudit(db, { projectId, taskId: card.taskId, taskKey: card.key, path: "start queue", actor: "Work Board", outcome: "held", occupancy: hold.occupied, limit: hold.limit, cause: `${holdText(hold.occupied, hold.limit, hold.unproven)}; the reminder waits for a free slot`, dedupe: hold.unproven ? `proof:${hold.limit}:${hold.occupied}` : `${hold.limit}` });
+function recordHeld(db: Database, projectId: string, card: StartQueueCard, hold: QueueHold): void {
+  recordAudit(db, { projectId, taskId: card.taskId, taskKey: card.key, path: "start queue", actor: "Work Board", outcome: "held", occupancy: hold.occupied, limit: hold.limit, cause: `${queueHoldText(hold)}; the reminder waits for a free slot`, dedupe: hold.unproven ? `proof:${hold.limit}:${hold.occupied}` : `${hold.limit}` });
 }
 /** The first reminder after a hold is the automatic resume. */
 function recordResumed(db: Database, projectId: string, card: StartQueueCard): void {
