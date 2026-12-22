@@ -1224,6 +1224,10 @@ export const decisionContextSchema = z.object({
 }).strict();
 
 export const tasksRpcContract = {
+  listReportTypes: {
+    input: z.object({projectId: z.string()}).strict(),
+    output: z.object({projectId: z.string(), types: z.array(z.object({kind: z.string(), when: z.string().nullable(), action: z.string().nullable(), recipient: z.enum(["lead", "manager", "both", "up", "none"]), deliveryMode: z.enum(["queue", "steer"])}).strict())}).strict(),
+  },
   updatePauseMode: {
     input: z.object({ projectId: idSchema, mode: z.enum(["off", "on"], { error: (issue) => (issue.input === "ab" ? "the A/B trial was ended; choose on or off" : undefined) }) }).strict(),
     output: z.object({ mode: z.enum(["off", "on"]) }).strict(),

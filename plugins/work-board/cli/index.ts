@@ -1,4 +1,5 @@
 import { contextPackCommands } from "./context-pack";
+import { listReportTypes } from "../config/report-notifications";
 import { counts as contextPackCounts, briefText as contextPackBrief } from "../context-pack/contract";
 import { dodService } from "../dod/service";
 import { writeDecision } from "../decision/service";
@@ -1207,6 +1208,7 @@ export function registerTasksCli(
             "  bb work-board config set scheduledStartArgs --project EXA -- --card {key} --role impl",
             "Any key also takes the value as one JSON string: `config set scheduledStartArgs '\"--card {key} --role impl\"' --project EXA`.",
             "`reportTypes.<kind>` sets the recipients of one report type: lead, manager, both, none, or `up` (the card's active lead reports to the manager, any other sender to the lead). `null` removes the type:",
+            "  For a new custom type, first set reportWhen.<kind>, then set reportTypes.<kind> to activate it.",
             "  bb work-board config set reportTypes.ready up --project EXA",
             "`reportDeliveryModes.<kind>` sets queue or steer independently per active type; reportDeliveryMode is retired. Incidents always queue; report-log records the actual mode.",
           ].join("\n"),
@@ -3395,6 +3397,7 @@ ${activity.sessions.map((session) => `${ACTIVITY_LABELS[session.state]} · @thre
 ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.threadId} · ${session.title} · ${session.reason}; excluded from current activity`).join("\n") ?? ""}`] : []),
                 ...(activity?.diagnostics?.hasWorked ? [`Activity reports\n${comments.filter((comment) => comment.kind === "agent" && comment.threadId).slice(-5).map((comment) => `${comment.createdAt} · @thread:${comment.threadId} · comment ${comment.id}`).join("\n") || "Previous work is recorded; historical execution details were not retained."}`] : []),
                 ...(waiting ? [`Waiting on you: ${newestQuestion?.prompt.split(/\r?\n/)[0] ?? "Question"}`] : []),
+                ...(brief ? [`Report types:\n${listReportTypes(bb.storage.database(), project.id).types.map(t => `- ${t.kind}: ${t.when ?? "missing guidance"}; recipient: ${t.recipient === "up" ? "up (lead sends to manager, others to lead)" : t.recipient}`).join("\n") || "(none)"}`] : []),
                 `Description\n${task.description || "(none)"}`,
                 ...(planning !== "off" && planAdvisory(taskPlan, planningRequired(project) && task.type !== "epic") ? [`Plan warning\n${planAdvisory(taskPlan, planningRequired(project) && task.type !== "epic")}`] : []),
                 ...(planning !== "off" && recapAdvisory(task.key, taskPlan) ? [`Overview warning\n${recapAdvisory(task.key, taskPlan)}`] : []),
@@ -4006,11 +4009,20 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
           },
         }),
 
+        "report-types": cliCommand({
+          summary: "List report types and guidance for a project",
+          options: { project: REQUIRED_PROJECT_OPTION, json: JSON_OPTION },
+          run(input, ctx) { return guard(async () => {
+            const project = await requiredProject(domain, ctx, input.options.project);
+            const result = listReportTypes(bb.storage.database(), project.id);
+            return input.options.json ? JSON.stringify(result) : result.types.map(t => `${t.kind}: ${t.when ?? "missing guidance"}; recipient: ${t.recipient}; delivery: ${t.deliveryMode}${t.action ? `; what to do: ${t.action}` : ""}`).join("\n") || "No report types";
+          }); },
+        }),
         report: cliCommand({
           summary: "Report to configured card roles, or send an incident to the manager",
           positionals: [KEY_POSITIONAL],
           options: {
-            kind: { type: "string", description: "Configured report type" },
+            kind: { type: "string", description: "Configured report type; list with report-types --project PREFIX" },
             incident: { type: "boolean", description: "Send an incident to the manager" },
             need: { type: "string", description: "Required for question and blocker" },
             body: { type: "string", aliases: ["message", "text", "content"], description: "Report Markdown" },

@@ -17,7 +17,7 @@ describe("squashed schema", () => {
     const db = new Database(":memory:");
     open(db);
     const before = versions(db);
-    expect(before).toHaveLength(142);
+    expect(before).toHaveLength(BASELINE_VERSION + MIGRATIONS.length);
     expect(db.prepare("SELECT * FROM task_list_revision").all()).toEqual([{ id: 1, revision: 0 }]);
     expect(db.pragma("foreign_keys", { simple: true })).toBe(1);
     expect(db.pragma("auto_vacuum", { simple: true })).toBe(2);
@@ -73,7 +73,7 @@ describe("squashed schema", () => {
 
   it("ignores versions newer than it knows and preserves their rows and data", () => {
     const db = new Database(":memory:"); open(db);
-    db.prepare("INSERT INTO schema_version VALUES (143, 'future')").run();
+    db.prepare("INSERT INTO schema_version VALUES (?, 'future')").run(BASELINE_VERSION + MIGRATIONS.length + 1);
     db.exec("CREATE TABLE future_data(value TEXT); INSERT INTO future_data VALUES ('keep')");
     const before = versions(db); open(db);
     expect(versions(db)).toEqual(before);
@@ -90,7 +90,7 @@ describe("squashed schema", () => {
       for (const db of [existing, fresh]) {
         open(db); open(db);
         expect(db.prepare("SELECT * FROM test_next").all()).toEqual([{id: 1}]);
-        expect(versions(db)).toHaveLength(143);
+        expect(versions(db)).toHaveLength(BASELINE_VERSION + MIGRATIONS.length);
       }
       fresh.close();
     } finally { migrations.pop(); existing.close(); }

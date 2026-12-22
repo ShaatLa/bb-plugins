@@ -6,6 +6,7 @@ import { tasksRpcContract } from "./contract";
 import { createPlanStore } from "../plans/store";
 import { createStructuredStore } from "../structured/store";
 import { assertNoSecrets, assertNoSecretsInValue, SecretDetectedError } from "./secret-guard";
+import { checkerHits } from "./checker-secrets";
 
 // Synthetic fixtures are assembled to avoid storing token-shaped strings in source.
 const token = (prefix: string, length: number) => prefix + "a".repeat(length);
@@ -152,4 +153,12 @@ describe("classes of the board snapshot checker", () => {
       await harness.dispose();
     }
   });
+});
+
+it("checks decoded JWT headers without the Node Buffer global", () => {
+  const original = globalThis.Buffer;
+  try {
+    (globalThis as {Buffer?: typeof Buffer}).Buffer = undefined;
+    expect(checkerHits("eyJhbGciOiJub25lIn0.eyJ4IjoxfQ.abcdefghijklmno12345")).toContain("jwt");
+  } finally { globalThis.Buffer = original; }
 });

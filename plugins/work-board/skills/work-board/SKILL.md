@@ -55,3 +55,5 @@ In replies to the person, link every mentioned task like [EXA-1](/plugins/work-b
 See the [session chat inventory](references/thread-message-inventory.md) for delivery controls. `reportTypes` configures recipients for each type (`lead`, `manager`, `both`, `none`, or `up`: the active lead reports to the manager, any other sender to the lead); READY, QUESTION and BLOCKER default to the card lead. Ordinary reports use `reportDeliveryModes.<kind>` (queue by default); incidents always queue to the manager. Settings and delivery journal are local, not archived.
 
 The old `reportDeliveryMode` key is retired: reads return null, writes use `reportDeliveryModes.<kind>`. Bare config reads include the active-type map; new and recreated types default to queue.
+
+Discover your project's configured report types and guidance with `bb work-board report-types --project PREFIX` (add `--json` for structured output). `show KEY --brief` also lists sender guidance and recipients. Configure one field at a time with `reportWhen.TYPE` and `reportAction.TYPE`; stage sender guidance before adding a custom type.

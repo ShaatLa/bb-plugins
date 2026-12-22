@@ -109,7 +109,11 @@ function pythonJsonObjectKeys(text: string): Set<string> | null {
 function isJwtHeader(segment: string): boolean {
   if (segment.length % 4 === 1) return false;
   let source: string;
-  try { source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(Buffer.from(segment, "base64url")); } catch { return false; }
+  try {
+    const base64 = segment.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(segment.length / 4) * 4, "=");
+    const decoded = atob(base64);
+    source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(Uint8Array.from(decoded, char => char.charCodeAt(0)));
+  } catch { return false; }
   return pythonJsonObjectKeys(source)?.has("alg") ?? false;
 }
 

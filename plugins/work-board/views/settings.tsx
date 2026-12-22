@@ -21,6 +21,7 @@ import { Button } from "@/components/ui/button";
 import { Popover, PopoverTrigger, PopoverContent } from "@/components/ui/popover";
 import { cn } from "@/lib/utils";
 import { Input } from "@/components/ui/input";
+import { Textarea } from "@/components/ui/textarea";
 import { Icon } from "@/components/ui/icon";
 import { COLOR_PALETTE } from "../shared/colors.js";
 import { StatusIcon, StatusColorDot } from "../components/status-icon.js";
@@ -45,6 +46,7 @@ import { useDraftStore } from "./settings-drafts.js";
 import { deletionPlan } from "../shared/status-delete.js";
 import { resolveRoles } from "../shared/status-roles.js";
 import { getWorkflowPolicy, workflowPolicySchema } from "../shared/workflow-policy.js";
+import { assertNoSecrets } from "../shared/secret-guard";
 
 /**
  * A name saves when its field is left or on Enter; a new status waits for an explicit add; icon, color, order and
@@ -636,42 +638,61 @@ function PlanningSection({ project, onSaved }: SectionProps) {
 function NotificationsSection({ project }: SectionProps) {
   const rpc = useTasksRpc();
   const save = useSaveStatus();
-  const typesQuery = useTasksQuery(client => client.call("config.get", { projectId: project.id, key: "reportTypes" }), ["projects:changed"], [project.id]);
+  const typesQuery = useTasksQuery(client => client.call("listReportTypes", { projectId: project.id }), ["projects:changed"], [project.id]);
   const [dialog, setDialog] = useState<string | null>(null);
   const [name, setName] = useState("");
+  const [when, setWhen] = useState("");
+  const [action, setAction] = useState("");
   const [error, setError] = useState<string | null>(null);
-  useEffect(() => { setDialog(null); setName(""); setError(null); }, [project.id]);
-  const typesValue = typesQuery.data?.projectId === project.id ? typesQuery.data.values.reportTypes : undefined;
-  const types = Array.isArray(typesValue) ? typesValue as string[] : [];
-  const write = async (key: string, value: unknown, refresh?: () => Promise<unknown>, onError?: (error: unknown) => void) => save.track(async () => {
-    try { await rpc.call("config.set", { projectId: project.id, key, value }); }
-    catch (failure) { onError?.(failure); throw failure; }
-    finally { await Promise.all([typesQuery.refresh(), ...(refresh ? [refresh()] : [])]); }
-  }, undefined, key);
+  useEffect(() => { setDialog(null); setName(""); setWhen(""); setAction(""); setError(null); }, [project.id]);
+  const typesValue = typesQuery.data?.projectId === project.id ? typesQuery.data.types : undefined;
+  const types = Array.isArray(typesValue) ? typesValue : [];
+  const write = async (key: string, value: unknown, refresh?: () => Promise<unknown>, onError?: (error: unknown) => void) => {
+    const action = async () => {
+      try { await rpc.call("config.set", { projectId: project.id, key, value }); }
+      finally { await Promise.all([typesQuery.refresh(), ...(refresh ? [refresh()] : [])]); }
+    };
+    if (!onError) return save.track(action, undefined, key);
+    try { await action(); return true; } catch (failure) { onError(failure); return false; }
+  };
   const dialogError = (failure: unknown) => setError(errorMessage(failure));
   const create = async () => {
     const kind = name.toLowerCase();
     if (!/^[a-z][a-z0-9-]{0,39}$/.test(kind)) { setError("Use 1–40 letters, digits or hyphens, beginning with a letter."); return; }
     if (kind === "incident") { setError("INCIDENT is reserved for incidents."); return; }
     if (!Array.isArray(typesValue)) { setError("Report types are still loading."); return; }
-    if (types.includes(kind)) { setError("This type already exists."); return; }
+    if (types.some(t => t.kind === kind)) { setError("This type already exists."); return; }
+    if (!when.trim() || when.replace(/\r\n?/g, "\n").trim().length > 500 || action.replace(/\r\n?/g, "\n").trim().length > 500) { setError("When to send is required; guidance is limited to 500 characters."); return; }
+    try { assertNoSecrets(when, "report guidance"); assertNoSecrets(action, "report guidance"); } catch (failure) { setError(errorMessage(failure)); return; }
     setError(null);
-    if (await write(`reportTypes.${kind}`, "lead", undefined, dialogError)) { setDialog(null); setName(""); setError(null); }
+    if (!await write(`reportWhen.${kind}`, when, undefined, dialogError)) return;
+    if (action.trim() && !await write(`reportAction.${kind}`, action, undefined, dialogError)) {
+      const a = await write(`reportWhen.${kind}`, null, undefined, dialogError);
+      const b = await write(`reportAction.${kind}`, null, undefined, dialogError);
+      if (!a || !b) setError("Creation failed and staged guidance could not be cleared.");
+      return;
+    }
+    if (await write(`reportTypes.${kind}`, "lead", undefined, dialogError)) { setDialog(null); setName(""); setWhen(""); setAction(""); setError(null); }
+    else {
+      const a = await write(`reportWhen.${kind}`, null, undefined, dialogError);
+      const b = !action.trim() || await write(`reportAction.${kind}`, null, undefined, dialogError);
+      if (!a || !b) setError("Creation failed and staged guidance could not be cleared.");
+    }
   };
   return <SettingsCard title="Notifications" description="Report recipients and delivery. Up: leads report to manager, others to lead." save={save.status}>
-    <div className="@container space-y-3">{types.map(kind => <ReportTypeRow key={kind} projectId={project.id} kind={kind} write={write} onRemove={() => { setError(null); setDialog(kind); }} />)}</div>
-    <Button size="sm" disabled={!Array.isArray(typesValue)} onClick={() => { setName(""); setError(null); setDialog("__create__"); }}>Add type</Button>
+    <div className="@container space-y-3">{types.map(type => <ReportTypeRow key={type.kind} projectId={project.id} kind={type.kind} guidance={type} write={write} onRemove={() => { setError(null); setDialog(type.kind); }} />)}</div>
+    <Button size="sm" disabled={!Array.isArray(typesValue)} onClick={() => { setName(""); setWhen(""); setAction(""); setError(null); setDialog("__create__"); }}>Add type</Button>
     {typesQuery.error && <p role="alert">{typesQuery.error}</p>}
     <Dialog open={dialog !== null} onOpenChange={open => { if (!open) setDialog(null); }}>
       <DialogContent><DialogHeader><DialogTitle>{dialog === "__create__" ? "Add report type" : "Remove report type"}</DialogTitle><DialogDescription>{dialog === "__create__" ? "Choose a unique identifier." : `Remove ${dialog?.toUpperCase()}? Historical card states remain unchanged.`}</DialogDescription></DialogHeader>
-        {dialog === "__create__" && <Input aria-label="Report type" value={name} onChange={event => setName(event.target.value)} />}
+        {dialog === "__create__" && <><label>Report type<Input value={name} onChange={event => setName(event.target.value)} /></label><label>When to send<Textarea value={when} onChange={event => setWhen(event.target.value)} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void create(); } }} /></label><label>What to do (optional)<Textarea value={action} onChange={event => setAction(event.target.value)} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void create(); } }} /></label></>}
         {error && <p role="alert">{error}</p>}
         <DialogFooter><Button variant="ghost" onClick={() => setDialog(null)}>Cancel</Button><Button onClick={() => { if (dialog === "__create__") void create(); else if (dialog) { setError(null); void write(`reportTypes.${dialog}`, null, undefined, dialogError).then(ok => { if (ok) setDialog(null); }); } }}>{dialog === "__create__" ? "Create" : "Remove"}</Button></DialogFooter>
       </DialogContent>
     </Dialog>
   </SettingsCard>;
 }
-function ReportTypeRow({ projectId, kind, write, onRemove }: { projectId: string; kind: string; write: (key: string, value: unknown, refresh?: () => Promise<unknown>) => Promise<boolean>; onRemove: () => void }) {
+function ReportTypeRow({ projectId, kind, guidance, write, onRemove }: { projectId: string; kind: string; guidance: {when: string | null; action: string | null}; write: (key: string, value: unknown, refresh?: () => Promise<unknown>, onError?: (error: unknown) => void) => Promise<boolean>; onRemove: () => void }) {
   const key = `reportTypes.${kind}`, modeKey = `reportDeliveryModes.${kind}`;
   const query = useTasksQuery(client => client.call("config.get", { projectId, key }), ["projects:changed"], [projectId, key]);
   const modeQuery = useTasksQuery(client => client.call("config.get", { projectId, key: modeKey }), ["projects:changed"], [projectId, modeKey]);
@@ -683,7 +704,21 @@ function ReportTypeRow({ projectId, kind, write, onRemove }: { projectId: string
     <div className="row-start-2 col-start-1 @[32rem]:row-auto @[32rem]:col-auto min-w-0"><Select value={typeof value === "string" ? value : "none"} disabled={value == null} onValueChange={next => void write(key, next, query.refresh)}><SelectTrigger aria-label={`${label} recipient`} className="h-8 w-full"><SelectValue /></SelectTrigger><SelectContent>{[["none", "Nobody"], ["lead", "Lead"], ["manager", "Manager"], ["both", "Lead and manager"], ["up", "Up"]].map(([v, text]) => <SelectItem key={v} value={v}>{text}</SelectItem>)}</SelectContent></Select></div>
     <div className="row-start-3 col-start-1 @[32rem]:row-auto @[32rem]:col-auto min-w-0"><Select value={mode === "steer" ? "steer" : "queue"} disabled={value == null || value === "none" || (mode !== "queue" && mode !== "steer")} onValueChange={next => void write(modeKey, next, modeQuery.refresh)}><SelectTrigger aria-label={`${label} delivery mode`} className="h-8 w-full"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="queue">Queue</SelectItem><SelectItem value="steer">Steer</SelectItem></SelectContent></Select></div>
     <Button type="button" variant="ghost" size="icon" className="size-7 shrink-0 row-start-1 col-start-2 @[32rem]:row-auto @[32rem]:col-auto" aria-label={`Remove ${label}`} onClick={onRemove}><Icon name="Trash2" className="size-3.5" /></Button>
-  </div>{(query.error || modeQuery.error) && <p role="alert">{query.error || modeQuery.error}</p>}</div>;
+  </div><GuidanceInput label={`${label} when to send`} field={`reportWhen.${kind}`} value={guidance.when} required write={write} /><GuidanceInput label={`${label} what to do`} field={`reportAction.${kind}`} value={guidance.action} write={write} />{(query.error || modeQuery.error) && <p role="alert">{query.error || modeQuery.error}</p>}</div>;
+}
+
+
+function GuidanceInput({label, field, value, required, write}: {label: string; field: string; value: string | null; required?: boolean; write: (key: string, value: unknown, refresh?: () => Promise<unknown>, onError?: (error: unknown) => void) => Promise<boolean>}) {
+  const id = useId();
+  const [draft, setDraft] = useState(value ?? "");
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => { if (!error) setDraft(value ?? ""); }, [value]);
+  const save = async () => {
+    if (draft.replace(/\r\n?/g, "\n").trim().length > 500 || (required && !draft.trim() && value)) { setError("Enter guidance up to 500 characters."); return; }
+    if (draft.trim() === (value ?? "")) { setError(null); return; }
+    await write(field, draft, undefined, failure => setError(errorMessage(failure))).then(ok => { if (ok) setError(null); });
+  };
+  return <div><div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)] items-center gap-2"><label htmlFor={id} className="text-sm">{label}</label><Textarea id={id} value={draft} placeholder={required ? "Missing guidance" : "Optional"} onChange={e => setDraft(e.target.value)} onBlur={() => void save()} onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); e.currentTarget.blur(); } }} /></div>{error && <p role="alert">{error}</p>}</div>;
 }
 
 export function DodSection({ project, onSaved, surfaceMode = "readonly" }: SectionProps) {

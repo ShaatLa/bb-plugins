@@ -1,4 +1,5 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { assertNoSecrets } from "../shared/secret-guard";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 export const REPORT_KEYS = { notifyReadyReports: "ready", notifyQuestionReports: "question", notifyBlockerReports: "blocker" } as const;
@@ -6,6 +7,31 @@ export type ReportSettingKey = keyof typeof REPORT_KEYS;
 export type ActionReportKind = (typeof REPORT_KEYS)[ReportSettingKey];
 export type ReportRoute = "none" | "lead" | "manager" | "both" | "up";
 const defaults = ["ready", "question", "blocker"];
+const guidanceDefaults: Record<string, {when: string; action: string}> = {
+  ready: {when: "Send when your assigned work is ready for the next step.", action: "Review the result and continue the next step."},
+  question: {when: "Send when you need a decision or answer to proceed.", action: "Answer the question or route it to the person who can."},
+  blocker: {when: "Send when a concrete blocker prevents progress.", action: "Help resolve the blocker or route it to the person who can."},
+};
+export function reportGuidance(db: Database, projectId: string, kind: string, field: "when" | "action"): string | null {
+  kind = normalizeReportKind(kind);
+  const row = db.prepare<[string, string], {sender: string | null; action: string | null; sender_set: number; action_set: number}>("SELECT * FROM report_type_guidance WHERE project_id=? AND kind=?").get(projectId, kind);
+  if (field === "when" && row?.sender_set) return row.sender || null;
+  if (field === "action" && row?.action_set) return row.action || null;
+  return reportRoute(db, projectId, kind) === null ? null : guidanceDefaults[kind]?.[field] ?? null;
+}
+export function setReportGuidance(db: Database, projectId: string, kind: string, field: "when" | "action", value: unknown): string | null {
+  kind = normalizeReportKind(kind);
+  if (value !== null && typeof value !== "string") throw new Error("Guidance must be a string or null");
+  const normalized = typeof value === "string" ? value.replace(/\r\n?/g, "\n").trim() || null : null;
+  if (normalized && normalized.length > 500) throw new Error("Guidance is at most 500 characters");
+  if (normalized) assertNoSecrets(normalized, "report guidance");
+  const active = reportRoute(db, projectId, kind) !== null;
+  if (field === "when" && active && !normalized && reportGuidance(db, projectId, kind, field)) throw new Error("Active report types require sender guidance");
+  const col = field === "when" ? "sender" : "action", flag = field === "when" ? "sender_set" : "action_set";
+  db.prepare(`INSERT INTO report_type_guidance(project_id,kind,${col},${flag}) VALUES (?,?,?,?) ON CONFLICT(project_id,kind) DO UPDATE SET ${col}=excluded.${col},${flag}=excluded.${flag}`).run(projectId, kind, normalized, active || normalized ? 1 : 0);
+  db.prepare("DELETE FROM report_type_guidance WHERE project_id=? AND kind=? AND sender_set=0 AND action_set=0").run(projectId, kind);
+  return normalized;
+}
 export function normalizeReportKind(kind: string): string {
   if (!/^[a-z][a-z0-9-]{0,39}$/i.test(kind)) throw new Error("Report type must start with a letter and contain at most 40 ASCII letters, digits or hyphens");
   const normalized = kind.toLowerCase();
@@ -23,12 +49,16 @@ export function reportTypes(db: Database, projectId: string): string[] {
   for (const row of rows) { if (row.route === "removed") result.delete(row.kind); else result.add(row.kind); }
   return [...result].sort();
 }
+export function listReportTypes(db: Database, projectId: string) {
+  return {projectId, types: reportTypes(db, projectId).map(kind => ({kind, when: reportGuidance(db, projectId, kind, "when"), action: reportGuidance(db, projectId, kind, "action"), recipient: reportRoute(db, projectId, kind)!, deliveryMode: reportDeliveryMode(db, projectId, kind)!}))};
+}
 export function setReportRoute(db: Database, projectId: string, kind: string, value: unknown): ReportRoute | null {
   kind = normalizeReportKind(kind);
   if (value !== null && value !== "none" && value !== "lead" && value !== "manager" && value !== "both" && value !== "up") throw new Error("Route must be none, lead, manager, both, up or null");
   db.transaction(() => {
+    if (value !== null && reportRoute(db, projectId, kind) === null && !defaults.includes(kind) && !reportGuidance(db, projectId, kind, "when")) throw new Error(`New report types require sender guidance; set reportWhen.${kind} first`);
     db.prepare("INSERT INTO report_type_routes(project_id,kind,route) VALUES (?,?,?) ON CONFLICT(project_id,kind) DO UPDATE SET route=excluded.route").run(projectId, kind, value ?? "removed");
-    if (value === null) db.prepare("DELETE FROM report_type_modes WHERE project_id=? AND kind=?").run(projectId, kind);
+    if (value === null) { db.prepare("DELETE FROM report_type_modes WHERE project_id=? AND kind=?").run(projectId, kind); db.prepare("DELETE FROM report_type_guidance WHERE project_id=? AND kind=?").run(projectId, kind); }
   })();
   return value;
 }

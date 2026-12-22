@@ -95,6 +95,7 @@ it.each(["lead", "none"])("suppresses a %s report when its type is removed while
     const db = bb.storage.database();
     const { id: task } = db.prepare<[], {id: string}>("SELECT id FROM tasks LIMIT 1").get()!;
     db.prepare("INSERT INTO task_threads(id,task_id,thread_id,preset_name,title,live_status,attached_at,updated_at,role) VALUES ('link',?,'thr_lead','p','lead','idle','2026-01-01','2026-01-01','lead')").run(task);
+    await run(["config", "set", "reportWhen.info", "Send an update.", "--project", "EXA"]);
     await run(["config", "set", "reportTypes.info", route, "--project", "EXA"]);
     harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => { entered.release(); await release.promise; return makeThreadResponse({ id: threadId, status: "active", parentThreadId: null }); });
     harness.sdk.stub("threads.send", async () => ({}) as never);

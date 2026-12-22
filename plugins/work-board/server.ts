@@ -1,7 +1,6 @@
 import { configureAgents } from "./agent-configuration";
 import { registerDodRpc } from "./dod/rpc";
 import { registerDodTool } from "./dod/service";
-import { registerPublicApi } from "./public-api";
 import { migrateSettings } from "./settings";
 import { registerGlobalSettings } from "./global-settings";
 import { storageService } from "./storage";
@@ -88,7 +87,6 @@ export default async function plugin(bb: BbPluginApi) {
   for (const event of ["thread.archived", "thread.deleted"] as const) bb.events.on(event, ({ thread }) => onThreadGone(bb, thread, event === "thread.archived" ? "archived" : "deleted"));
   bb.events.on("thread.failed", ({ thread }) => onThreadFailed(bb, thread));
   void oracle.recoverOracleRoutes().catch((error: unknown) => bb.log.warn(`Oracle recovery failed: ${String(error)}`));
-  registerPublicApi(bb, store.tasks);
   registerMentions(bb, store);
   planDebtService(bb, store.tasks).register();
   // Check answers held for the agent: a per-minute safety timer, and a drain at startup for batches left by a restart.

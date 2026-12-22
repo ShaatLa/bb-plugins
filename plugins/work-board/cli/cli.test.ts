@@ -319,6 +319,7 @@ describe("bb work-board CLI", () => {
     const db = bb.storage.database();
     const task = db.prepare<[], {id: string}>("SELECT id FROM tasks LIMIT 1").get()!;
     db.prepare("INSERT INTO task_threads(id,task_id,thread_id,preset_name,title,live_status,attached_at,updated_at,role) VALUES ('link',?,'thr_parent','p','lead','idle','2026-01-01','2026-01-01','lead')").run(task.id);
+    await harness.runCli(["config", "set", "reportWhen.info", "Send an update.", "--project", "WAI"]);
     await harness.runCli(["config", "set", "reportTypes.info", "lead", "--project", "WAI"]);
     const parents: Record<string, string | null> = { thr_child: "thr_parent", thr_other: "thr_parent", thr_parent: null };
     harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => ({ id: threadId, title: threadId, status: "active", parentThreadId: parents[threadId] ?? null, archivedAt: null, deletedAt: null }) as never);

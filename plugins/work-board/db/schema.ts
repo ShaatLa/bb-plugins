@@ -6,7 +6,9 @@ type Log = (message: string) => void;
 type Migration = string | ((db: PluginDatabase, log: Log) => void);
 
 /** Appended migrations start at version 143; the baseline is immutable. */
-export const MIGRATIONS: readonly Migration[] = [];
+export const MIGRATIONS: readonly Migration[] = [
+  `CREATE TABLE report_type_guidance (project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, kind TEXT NOT NULL, sender TEXT, action TEXT, sender_set INTEGER NOT NULL DEFAULT 0, action_set INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(project_id,kind));`,
+];
 
 /** Initialize a fresh database or open one already upgraded through 0.229.1. */
 export function initializeTasksSchema(db: PluginDatabase, log: Log = () => {}): void {

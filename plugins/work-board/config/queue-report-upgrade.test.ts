@@ -3,7 +3,7 @@ import { expect, it } from "vitest";
 import { createStore } from "../api";
 import { initializeTasksSchema } from "../db/schema";
 import { queueDispatchMode } from "../queue/auto-settings";
-import { reportDeliveryMode, setReportDeliveryMode, setReportRoute } from "./report-notifications";
+import { reportDeliveryMode, setReportDeliveryMode, setReportRoute, setReportGuidance } from "./report-notifications";
 
 it.each(["steer", "queue"] as const)("preserves queue opt-in and report delivery settings for %s", async (from) => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
@@ -11,6 +11,7 @@ it.each(["steer", "queue"] as const)("preserves queue opt-in and report delivery
     const store = createStore(bb), db = bb.storage.database();
     const first = store.tasks.createProject({ name: "First", prefix: "FST", color: "blue" });
     const second = store.tasks.createProject({ name: "Second", prefix: "SND", color: "red" });
+    setReportGuidance(db, first.id, "custom", "when", "Send an update.");
     setReportRoute(db, first.id, "custom", "manager");
     setReportDeliveryMode(db, first.id, "ready", "steer");
     setReportDeliveryMode(db, first.id, "custom", "steer");

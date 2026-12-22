@@ -23,6 +23,7 @@ it("stores independent routes, preserves manager bits, and records self suppress
     expect((await run(["report", "EXA-1", "--kind", "incident", "--body", "Update"])).exitCode).toBe(1);
     expect((await set("reportDeliveryModes.ready", "invalid")).exitCode).toBe(1);
     expect(JSON.parse((await run(["config", "get", "reportDeliveryModes.ready", "--project", "EXA", "--json"])).stdout).values["reportDeliveryModes.ready"]).toBe("queue");
+    await set("reportWhen.info", "Send an update.");
     expect((await set("reportTypes.INFO", "both")).exitCode).toBe(0);
     expect((await set("notifyReadyReports", "off")).exitCode).toBe(0);
     expect((await set("reportTypes.ready", "manager")).exitCode).toBe(0);
@@ -66,6 +67,7 @@ it("routes custom reports and incidents independently of the verdict steering se
     harness.sdk.stub("threads.send", async () => ({}) as never);
     const config = (key: string, value: string) => run(["config", "set", key, value, "--project", "EXA"]);
     expect((await run(["report", "EXA-1", "--kind", "info", "--body", "Update"])).exitCode).toBe(1);
+    await config("reportWhen.info", "Send an update.");
     await config("reportTypes.info", "both");
     await config("steerReviewerVerdicts", "on");
     let report = await run(["report", "EXA-1", "--kind", "info", "--body", "Update", "--json"]);
@@ -146,6 +148,7 @@ it("filters typed state before pagination, including a removed type", async () =
     await plugin(bb);
     const run = (args: string[]) => harness.runCli(args, { threadId: "thr_sender" });
     await run(["project", "create", "--name", "Example", "--prefix", "EXA"]);
+    await run(["config", "set", "reportWhen.info", "Send an update.", "--project", "EXA"]);
     await run(["config", "set", "reportTypes.info", "none", "--project", "EXA"]);
     harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => makeThreadResponse({ id: threadId, status: "active", parentThreadId: null }));
     for (let i = 0; i < 4; i++) {
@@ -214,6 +217,7 @@ it("covers incidents, manager-only routes, policy suppression, attachments and j
     result = await run(["report", "EXA-1", "--incident", "--body", "Incident", "--json"], "thr_incident");
     expect(result.exitCode, result.stderr).toBe(0);
     expect(JSON.parse(result.stdout)).toMatchObject({ attached: true, receipts: [{ role: "manager", outcome: "sent" }] });
+    await set("reportWhen.info", "Send an update.");
     await set("reportTypes.info", "manager");
     result = await run(["report", "EXA-1", "--kind", "info", "--body", "Custom", "--json"], "thr_new");
     expect(result.exitCode, result.stderr).toBe(0);

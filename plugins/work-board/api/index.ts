@@ -73,7 +73,8 @@ import {
 } from "../attachments";
 import { assertSessionDeliverable, deliverOrdinaryComment, notifyThread, steerThread, deliverReport } from "../steer";
 import { writeDecision } from "../decision/service";
-import { reportRoute, reportDeliveryMode, normalizeReportKind } from "../config/report-notifications";
+import { reportRoute, reportDeliveryMode, normalizeReportKind, reportTypes, reportGuidance } from "../config/report-notifications";
+import { registerPublicApi } from "../public-api";
 import { getTaskCostSpans } from "../costs";
 import { reconcileTaskThreads, reconcileTaskThreadsWithAvailability, threadLiveStatus } from "../lifecycle/thread-links";
 import { truncateToWidth } from "../shared/text-measure";
@@ -792,7 +793,7 @@ export async function reportToParent(
   if (!task) throw new Error("Task not found");
   const kind = input.incident ? null : normalizeReportKind(input.kind);
   const route = kind === null ? "manager" : reportRoute(db, task.projectId, kind);
-  if (route === null) throw new Error(`Unknown report type: ${kind}`);
+  if (route === null) throw new Error(`Unknown report type: ${kind}. Available report types: ${reportTypes(db, task.projectId).join(", ") || "none"}`);
   const mode = input.incident ? "queue" : reportDeliveryMode(db, task.projectId, kind!);
   if (!input.body.trim()) throw new Error("Report body must not be blank");
   assertNoSecrets(input.body, "report body");
@@ -861,7 +862,8 @@ export async function reportToParent(
     else {
       seen.add(thread);
       const id = log(role, thread, "pending", "pending");
-      const result = await deliverReport(bb, thread, `**${task.key} · ${label}** from @thread:${input.threadId}\n\n${body}\n\n[Open ${task.key}](/plugins/work-board/work-board/task/${task.key})`, mode === "steer", wanted);
+      const action = kind === null ? null : reportGuidance(db, task.projectId, kind, "action");
+      const result = await deliverReport(bb, thread, `**${task.key} · ${label}** from @thread:${input.threadId}\n\n${body}${action ? `\n\nWhat to do: ${action}` : ""}\n\n[Open ${task.key}](/plugins/work-board/work-board/task/${task.key})`, mode === "steer", wanted);
       outcome = result === "skipped" ? "suppressed" : result === "unavailable" ? "failed" : result;
       reason = result === "skipped" ? "routing_changed" : result === "sent" ? "delivered" : result === "unknown" ? "delivery_unknown" : result === "unavailable" ? "recipient_unavailable" : "send_failed";
       db.prepare("UPDATE report_delivery_log SET outcome=?,reason=? WHERE id=?").run(outcome,reason,id);
@@ -1116,7 +1118,7 @@ export function registerHandlers(
   bb: BbPluginApi,
   store: TasksApiStore,
   structured = createStructuredStore(bb, store),
-): Omit<PluginRpcHandlers<typeof tasksRpcContract>, "createTask"> & {
+): Omit<PluginRpcHandlers<typeof tasksRpcContract>, "createTask" | "listReportTypes"> & {
   createTask: (input: Parameters<PluginRpcHandlers<typeof tasksRpcContract>["createTask"]>[0], trustedCliThread?: string | import("@get-bb/plugin-sdk").ExperimentalPluginRpcHandlerContext) => ReturnType<PluginRpcHandlers<typeof tasksRpcContract>["createTask"]>;
 } {
   const contextPacks = createContextPackStore(bb, store);
@@ -2304,5 +2306,7 @@ export function registerTasksApi(
 ): void {
   const structured = createStructuredStore(bb, store);
   structured.reconcileRetirements();
-  bb.rpc.register(tasksRpcContract, registerHandlers(bb, store, structured));
+  const { listReportTypes: _publicMethod, ...privateContract } = tasksRpcContract;
+  bb.rpc.register(privateContract, registerHandlers(bb, store, structured));
+  registerPublicApi(bb, store.tasks);
 }

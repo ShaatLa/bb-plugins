@@ -3,7 +3,7 @@ import { expect, it } from "vitest";
 import plugin from "../server";
 import { createStore } from "../api";
 import { initializeTasksSchema } from "../db/schema";
-import { reportRoute, setReportRoute } from "./report-notifications";
+import { reportRoute, setReportRoute, setReportGuidance } from "./report-notifications";
 
 function deferred() { let release!: () => void; const promise = new Promise<void>(resolve => { release = resolve; }); return { promise, release }; }
 
@@ -43,6 +43,7 @@ it("explains the up route in config set help", async () => {
   try {
     const help = (await run(["config", "set", "--help"])).stdout;
     expect(help).toContain("reportTypes.<kind>");
+    expect(help).toContain("reportWhen.<kind>");
     expect(help).toContain("lead, manager, both, none, or `up`");
     expect(help).toContain("config set reportTypes.ready up --project EXA");
   } finally { await harness.dispose(); }
@@ -147,6 +148,7 @@ it("preserves stored report routes across startup", async () => {
     const db = bb.storage.database();
     setReportRoute(db, project.id, "ready", "both");
     setReportRoute(db, project.id, "question", null);
+    setReportGuidance(db, project.id, "info", "when", "Send an update.");
     setReportRoute(db, project.id, "info", "manager");
     initializeTasksSchema(db);
     expect(reportRoute(db, project.id, "ready")).toBe("both");
