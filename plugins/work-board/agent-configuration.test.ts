@@ -163,7 +163,7 @@ it("registers the Oracle answer tool and rejects an unassigned caller", async ()
 it("keeps required workflows and reachable topic references in the entry skill", () => {
   const read = (file: string) => readFileSync(new URL("./skills/work-board/" + file, import.meta.url), "utf8");
   const entry = read("SKILL.md");
-  for (const text of ["dependency list", "show KEY --brief", "plan submit", "question add", "dod show", "detach KEY", "/plugins/work-board/work-board/task/"]) {
+  for (const text of ["dependency list", "preflight KEY", "show KEY --brief", "plan submit", "question add", "dod show", "detach KEY", "/plugins/work-board/work-board/task/"]) {
     expect(entry).toContain(text);
   }
   const links = Array.from(entry.matchAll(/\]\((references\/[\w-]+\.md)\)/g), match => match[1]);

@@ -1321,7 +1321,7 @@ describe("opt-in paged archives", () => {
     await writeFile(pointerFile, exact);
     const projectFile = join(out, "project.json");
     const manifest = JSON.parse(await readFile(projectFile, "utf8"));
-    for (const invalid of [{ ...manifest, recordVersion: 40 }, { ...manifest, recordVersion: 45 }, { ...manifest, extra: true }]) {
+    for (const invalid of [{ ...manifest, recordVersion: 40 }, { ...manifest, recordVersion: 46 }, { ...manifest, extra: true }]) {
       await writeFile(projectFile, jsonText(invalid));
       await expect(read()).rejects.toThrow();
     }
@@ -4896,7 +4896,7 @@ describe("agent comment export projection", () => {
     const out = join(await directory(), "snapshot");
     for (const flags of [[], ["--compact-auto-pause-comments"], ["--compact-agent-comments"], ["--compact-auto-pause-comments", "--compact-agent-comments"]]) {
       const report = await s.harness.runCli(["export", "--out", out, "--project", s.project.prefix, "--task-record-headroom", "--json", ...flags]);
-      expect(report.exitCode, report.stderr).toBe(0);
+      expect(report.exitCode, JSON.stringify(report)).toBe(0);
       expect(JSON.parse(report.stdout).taskRecordHeadroom.projection).toBe(flags.length ? "compacted" : "full");
     }
     const result = await s.harness.runCli(["export", "--out", out, "--project", s.project.prefix, "--compact-agent-comments", "--task-record-headroom", "--json"]);
@@ -4980,4 +4980,103 @@ it("ignores retired project settings for new and existing imports", async () => 
   expect(paged.store.tasks.getTask(source.task.id)?.title).toBe(source.task.title);
   expect(createStructuredStore(paged.bb, paged.store).listQuestions(source.task.id).map(q => q.id)).toContain(question.id);
   expect(paged.store.tasks.getComment(evidence.id)?.body).toBe("Reviewed");
+});
+
+describe("Context Pack archive history", () => {
+  it("retains compatible histories and rejects conflicting versions even with overwrite", async () => {
+    const source = await seed();
+    const { createContextPackStore } = await import("../context-pack/store");
+    const packs = createContextPackStore(source.bb, source.store);
+    const author = { kind: "agent" as const, threadId: "thr_example", name: "Agent" };
+    const pack = { scope: [], files: [{ path: "src/index.ts", mode: "change" as const, contracts: [] }], uiComponents: [], sources: ["source"] };
+    const older = join(await directory(), "old");
+    await exportProject(source.bb, source.store, source.project.id, older);
+    packs.save(source.task.id, pack, author);
+    const first = join(await directory(), "first");
+    await exportProject(source.bb, source.store, source.project.id, first);
+    packs.save(source.task.id, { ...pack, sources: ["another"] }, author);
+    const second = join(await directory(), "second");
+    await exportProject(source.bb, source.store, source.project.id, second);
+    const target = setup();
+    await importProject(target.bb, target.store, first, false);
+    await importProject(target.bb, target.store, second, true);
+    await importProject(target.bb, target.store, first, true);
+    await importProject(target.bb, target.store, older, true);
+    const targetPacks = createContextPackStore(target.bb, target.store);
+    expect(targetPacks.list(source.task.id)).toHaveLength(2);
+    const recordPath = join(first, "tasks", `${source.task.id}.json`);
+    const record = JSON.parse(await readFile(recordPath, "utf8"));
+    record.contextPacks[0].author.name = "Other";
+    await writeFile(recordPath, jsonText(record));
+    await expect(importProject(target.bb, target.store, first, true)).rejects.toThrow(/Context Pack/);
+    expect(targetPacks.list(source.task.id)).toHaveLength(2);
+  });
+});
+
+it("exports, imports and reports on a DoD card with a large Context Pack history", async () => {
+  const source = await seed();
+  createDod(source.bb.storage.database(), source.store.tasks, source.task.id, ["Deliver the result"], false, "Owner");
+  const db = source.bb.storage.database();
+  const author = { kind: "agent", threadId: "thr_example", name: "Agent" };
+  const pack = { scope: [], files: [{ path: "src/index.ts", mode: "change", contracts: [] }], uiComponents: [], sources: ["x".repeat(65000)] };
+  const insert = db.prepare("INSERT INTO task_context_pack_versions(task_id,version,created_at,author,payload) VALUES(?,?,?,?,?)");
+  for (let version = 1; version <= 115; version++) insert.run(source.task.id, version, "2026-01-01T00:00:00.000Z", JSON.stringify(author), JSON.stringify(pack));
+  db.prepare("INSERT INTO report_type_routes(project_id,kind,route) VALUES (?, ?, ?)").run(source.project.id, "ready", "none");
+  source.harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => makeThreadResponse({ id: threadId, status: "active" }));
+  const report = await source.harness.runCli(["report", source.task.key, "--kind", "ready", "--body", "The result is ready."], { threadId: "thr_saved_worker" });
+  expect(report.exitCode, JSON.stringify(report)).toBe(0);
+  const out = join(await directory(), "large");
+  await exportProject(source.bb, source.store, source.project.id, out);
+  const target = setup();
+  await importProject(target.bb, target.store, out, false);
+  const { createContextPackStore } = await import("../context-pack/store");
+  expect(createContextPackStore(target.bb, target.store).list(source.task.id)).toHaveLength(115);
+  expect(readDod(target.bb.storage.database(), source.task.id)?.items).toHaveLength(1);
+});
+
+it("does not impose pack limits on unrelated cards or reject a large ordinary card when adding a pack", async () => {
+  const source = await seed();
+  const first = source.task, second = source.child;
+  const { createContextPackStore } = await import("../context-pack/store");
+  const packStore = createContextPackStore(source.bb, source.store);
+  const author = { kind: "agent" as const, threadId: "thr_example", name: "Agent" };
+  const pack = { scope: [], files: [], uiComponents: [], sources: ["source"] };
+  source.bb.storage.database().prepare("UPDATE tasks SET description=? WHERE id=?").run("x".repeat(1_300_000), first.id);
+  const out = join(await directory(), "out");
+  await exportProject(source.bb, source.store, source.project.id, out);
+  packStore.save(second.id, pack, author);
+  await exportProject(source.bb, source.store, source.project.id, out);
+  const target = setup();
+  await importProject(target.bb, target.store, out, false);
+  packStore.save(first.id, pack, author);
+  await exportProject(source.bb, source.store, source.project.id, out);
+  await importProject(target.bb, target.store, out, true);
+});
+
+it("does not scan unrelated DoD cards when saving a Context Pack", async () => {
+  const source = await seed();
+  createDod(source.bb.storage.database(), source.store.tasks, source.child.id, ["Done"], false, "Owner");
+  source.bb.storage.database().prepare("UPDATE tasks SET description=? WHERE id=?").run("-----BEGIN PRIVATE KEY-----", source.child.id);
+  const { createContextPackStore } = await import("../context-pack/store");
+  const packs = createContextPackStore(source.bb, source.store);
+  expect(() => packs.save(source.task.id, { scope: [], files: [], uiComponents: [], sources: ["source"] }, { kind: "person", threadId: null, name: "Owner" })).not.toThrow();
+});
+
+it("retains the two MiB ordinary allowance for DoD cards when packs exist", async () => {
+  const source = await seed();
+  createDod(source.bb.storage.database(), source.store.tasks, source.task.id, ["Done"], false, "Owner");
+  source.bb.storage.database().prepare("UPDATE tasks SET description=? WHERE id=?").run("x".repeat(1_300_000), source.task.id);
+  const { createContextPackStore } = await import("../context-pack/store");
+  const packs = createContextPackStore(source.bb, source.store);
+  const pack = { scope: [], files: [], uiComponents: [], sources: ["source"] };
+  const author = { kind: "person" as const, threadId: null, name: "Owner" };
+  const out = join(await directory(), "out");
+  await exportProject(source.bb, source.store, source.project.id, out);
+  packs.save(source.child.id, pack, author);
+  await exportProject(source.bb, source.store, source.project.id, out);
+  const target = setup();
+  await importProject(target.bb, target.store, out, false);
+  packs.save(source.task.id, pack, author);
+  await exportProject(source.bb, source.store, source.project.id, out);
+  await importProject(target.bb, target.store, out, true);
 });

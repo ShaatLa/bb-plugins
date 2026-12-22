@@ -34,7 +34,7 @@ export function createRoleGuidance(limit = 4096, ttl = 86_400_000, now = Date.no
     reads.set(key, repeat && !input.force ? previous : { fingerprint, at });
     if (reads.size > limit) reads.delete(reads.keys().next().value!);
     if (repeat && !input.force) return line;
-    const parts = [line, `Check your role with bb work-board show ${input.key} --brief. Add --role-guidance to read these instructions again.`];
+    const parts = [line, `Check your role with bb work-board preflight ${input.key} when your brief includes the description. Use bb work-board show ${input.key} --brief --role-guidance for project role guidance, or show --brief for the description.`];
     if (!link) parts.push("Verify that the session is attached to this card.");
     if (link && !link.role && availability === "live") {
       const assignable = roles.filter(({key}) => key !== "lead" || !input.hasLead).map(({key}) => key);

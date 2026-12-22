@@ -21,7 +21,7 @@ function normalizeLegacyTask(value: unknown, legacy: boolean): unknown {
 
 export function parseArchiveJson(text: string, legacy = false, retainedProof: ReadonlySet<string> = new Set()): unknown {
   const value = JSON.parse(text);
-  if (!value || typeof value !== "object" || (!("definitionOfDone" in value || "dod" in value) && !retainedProof.size))
+  if (!value || typeof value !== "object" || (!("definitionOfDone" in value || "dod" in value || "contextPacks" in value) && !retainedProof.size))
     return normalizeLegacyTask(JSON.parse(rewriteLegacyAttachmentLinks(JSON.stringify(value))), legacy);
   const protectedIds = new Set<string>(value.definitionOfDone?.journalIds ?? []);
   for (const id of retainedProof) protectedIds.add(id);
@@ -30,7 +30,7 @@ export function parseArchiveJson(text: string, legacy = false, retainedProof: Re
     if (proof) protectedIds.add(proof);
   }
   const protectedFields = new Map<string, unknown>();
-  for (const key of ["dod", "definitionOfDone"]) if (key in value) {
+  for (const key of ["dod", "definitionOfDone", "contextPacks"]) if (key in value) {
     protectedFields.set(key, value[key]);
     delete value[key];
   }

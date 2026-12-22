@@ -2285,6 +2285,14 @@ export const MIGRATIONS = [
      attempt_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, outcome TEXT NOT NULL,
      observed_thread TEXT, observed_outcome TEXT
    );`,
+  `CREATE TABLE task_context_pack_versions (
+     task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+     version INTEGER NOT NULL CHECK(version > 0),
+     created_at TEXT NOT NULL,
+     author TEXT NOT NULL,
+     payload TEXT NOT NULL,
+     PRIMARY KEY(task_id, version)
+   );`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

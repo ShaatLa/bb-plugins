@@ -1,3 +1,4 @@
+import { ContextPackSection } from "./context-pack";
 import { shownPauses } from "../../shared/pause.js";
 import { CurrentState } from "./current-state";
 import { DefinitionOfDone } from "./dod";
@@ -766,6 +767,7 @@ function TaskDetail({
           <DefinitionOfDone key={`dod-${task.id}`} task={task} session={surfaceMode === "session"} closed={!!project && isClosedStatus(project, task.status)} editable={surfaceMode === "owner" && !!project && !isClosedStatus(project, task.status)} />
           <PlanCard key={`plan-${task.id}`} task={task} iteration={iteration.data?.decision} />
 
+          <ContextPackSection key={`context-${task.id}`} taskId={task.id} />
           <CurrentState key={task.id} task={task} />
 
           <div className="mb-1 mt-3 flex items-center gap-1">

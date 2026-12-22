@@ -1,5 +1,8 @@
+import { initializeTasksSchema } from "../db/schema";
+import { installPackWriteMonitor } from "../archive/write-monitor";
+import { createContextPackStore } from "../context-pack/store";
 import { workerAttachmentSql } from "../activity/qualification";
-import { assertCardOrdinaryBudget } from "../archive/card-size";
+import { assertCardOrdinaryBudget, assertContextPackRecordBudget } from "../archive/card-size";
 import { activeLimitHandlers } from "../active-limit";
 import { ProjectLimitRefusal, holdText, resumeHold } from "../active-limit/admission";
 import { recordAudit } from "../active-limit/store";
@@ -138,6 +141,9 @@ export interface TasksApiStore {
 
 export function createStore(bb: BbPluginApi): TasksApiStore {
   const database = bb.storage.database();
+  initializeTasksSchema(database, (message) => bb.log.info(message));
+  let budgetStore: TasksApiStore | undefined;
+  installPackWriteMonitor(database, taskId => { if (budgetStore) assertContextPackRecordBudget(bb, budgetStore, taskId); });
   const tasks = createTasksStore(database, (message) => bb.log.info(message));
   observeStatusNotifications(bb, tasks);
   const closures = createClosureService(bb, tasks, closeNoticeHooks(bb));
@@ -238,6 +244,7 @@ export function createStore(bb: BbPluginApi): TasksApiStore {
         }));
     },
   };
+  budgetStore = apiStore;
   tasks.setDodMeter(taskId => assertCardOrdinaryBudget(bb, apiStore, taskId));
   return apiStore;
 }
@@ -1100,6 +1107,7 @@ export function registerHandlers(
 ): Omit<PluginRpcHandlers<typeof tasksRpcContract>, "createTask"> & {
   createTask: (input: Parameters<PluginRpcHandlers<typeof tasksRpcContract>["createTask"]>[0], trustedCliThread?: string | import("@get-bb/plugin-sdk").ExperimentalPluginRpcHandlerContext) => ReturnType<PluginRpcHandlers<typeof tasksRpcContract>["createTask"]>;
 } {
+  const contextPacks = createContextPackStore(bb, store);
   const dependencies = createDependencyStore(bb.storage.database(), store.tasks);
   const recapNotes = createRecapNoteStore(bb.storage.database(), store.tasks);
   const plans = createPlanStore(bb.storage.database(), store.tasks, recapNotes);
@@ -1208,6 +1216,14 @@ export function registerHandlers(
       const rows = db.prepare<(string | number | null)[], Record<string, unknown>>("SELECT * FROM pause_log WHERE (? IS NULL OR task_id=?) AND (? IS NULL OR project_id=?) AND (? IS NULL OR at>=?) AND (? IS NULL OR id<?) ORDER BY id DESC LIMIT ?").all(taskId ?? null, taskId ?? null, projectId ?? null, projectId ?? null, since ?? null, since ?? null, cursor ?? null, cursor ?? null, limit + 1);
       const page = rows.slice(0, limit);
       return { entries: page, nextCursor: rows.length > limit ? page.at(-1)!.id as number : null };
+    },
+    getContextPack: ({ taskId, version }) => ({ contextPack: contextPacks.get(taskId, version) }),
+    listContextPacks: ({ taskId }) => ({ versions: contextPacks.list(taskId) }),
+    saveContextPack: ({ taskId, pack, author }) => {
+      const contextPack = contextPacks.save(taskId, pack, author);
+      const task = store.tasks.getTask(taskId)!;
+      publishTasksChanged(bb, taskId, task.projectId);
+      return { contextPack };
     },
     getTaskPlan: ({ taskId, version }) => {
       // Planning off refuses plan reads, as it always did, unless the Recap gate is on: Spawn Gate needs its answer (planning_not_required) and nothing else.

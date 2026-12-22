@@ -28,15 +28,15 @@ type PagePointer = z.infer<typeof pointerSchema>;
 export const partPath = (id: string, part: number) => `${PAGE_DIRECTORY}/${id}/${part}.part`;
 
 export function ordinaryBytes(record: ArchiveTask): number {
-  const { plan, planNotes: _notes, planReviews: _reviews, ...rest } = record;
-  return Buffer.byteLength(jsonText(plan ? rest : record));
+  const { plan, planNotes: _notes, planReviews: _reviews, contextPacks: _packs, ...rest } = record;
+  return Buffer.byteLength(jsonText(plan || _packs?.length ? rest : record));
 }
 
 export function recordSizes(record: ArchiveTask, wholeBytes: number) {
   return {
     wholeBytes,
-    wholeLimit: record.plan ? PLAN_TASK_MAX_BYTES : TASK_MAX_BYTES,
-    ordinaryBytes: record.plan ? ordinaryBytes(record) : wholeBytes,
+    wholeLimit: record.plan || record.contextPacks?.length ? PLAN_TASK_MAX_BYTES : TASK_MAX_BYTES,
+    ordinaryBytes: record.plan || record.contextPacks?.length ? ordinaryBytes(record) : wholeBytes,
     ordinaryLimit: TASK_MAX_BYTES,
   };
 }

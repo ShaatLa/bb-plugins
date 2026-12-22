@@ -332,3 +332,20 @@ describe("bb work-board plan", () => {
     });
   });
 });
+
+it("exposes Context Pack history to the builder and omits payload from ordinary show", async () => {
+  const { file, ok, harness } = await setup();
+  const pack = { scope: ["src"], files: [{ path: "src/index.ts", mode: "change", contracts: [{ name: "run", consumers: [{ path: "other/use.ts", line: 9 }] }] }], uiComponents: [], sources: ["src/index.ts"] };
+  expect(JSON.parse(await ok(["show", "EXA-1", "--with-plan", "--json"])).contextPack).toBeNull();
+  const path = await file("context.json", JSON.stringify(pack));
+  const saved = JSON.parse(await ok(["context-pack", "set", "EXA-1", "--file", path, "--json"], "thr_example"));
+  expect(saved.contextPack.version).toBe(1);
+  expect(JSON.parse(await ok(["context-pack", "show", "EXA-1", "--json"])).contextPack.pack).toEqual(pack);
+  const snapshot = JSON.parse(await ok(["show", "EXA-1", "--with-plan", "--json"]));
+  expect(snapshot.contextPack).toMatchObject({ version: 1, pack, counts: { files: 1, contracts: 1, consumers: 1, outsideConsumers: 1 }, briefText: expect.stringContaining("other/use.ts:9") });
+  const ordinary = JSON.parse(await ok(["show", "EXA-1", "--json"]));
+  expect(ordinary.contextPack).not.toHaveProperty("pack");
+  expect(ordinary.contextPack).not.toHaveProperty("briefText");
+  const preflight = await harness.runCli(["preflight", "EXA-1", "--json"]);
+  expect(preflight.stdout).not.toContain("description");
+});

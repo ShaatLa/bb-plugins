@@ -6,7 +6,7 @@
    Only Done satisfies a predecessor. Report blockers, including canceled or reopened predecessors.
 
    Always check your [role](threads.md#session-roles) after a confirmed start with
-   `bb work-board show ABC-12 --brief`, even if you read the card before starting.
+   `bb work-board preflight ABC-12` if your brief contains the description; use `bb work-board show ABC-12 --brief --role-guidance` for project role guidance, or `bb work-board show ABC-12 --brief` if you need the description.
    Read the brief before any comments.
 
    For other reads, reuse the same card's answer while it is current.
@@ -191,3 +191,7 @@ These commands read recorded evidence. They do not discover sessions, refresh Gi
 - A missing caller is unknown. A stored assignment (`session.state`, `session.role`) does not establish liveness. `session.inCatalog` concerns new assignments. A lead or planner can retain duties after the role leaves the catalog. A former lead is historical. Each action checks permissions.
 - `bb work-board attention --project EXA --limit 50 --json` scans non-archived cards in manual order, including epics and subtasks. It returns `scanned`, `items` and `nextCursor`. Each item carries the key, status, owner and recap waits, stale flags, unknown evidence, the unmet count and up to ten unmet keys. Check `unknown` even when there are no stale flags. An unread PR can coexist with a known open one.
 - `--limit` counts cards scanned before filtering (1–100, default 50). Continue with the same project and `--cursor` until `nextCursor` is null, even if `items` is empty. Each page reflects its own read time. Restart without a cursor if the list changed. Use `show KEY --brief` for missing card details. Drop `--json` for compact text.
+
+## Context Pack
+
+Save reusable code facts with `bb work-board context-pack set KEY --file pack.json`; read the latest or a selected version with `bb work-board context-pack show KEY [--version N] --json`, and list version metadata with `bb work-board context-pack list KEY --json`. The JSON file contains `scope` (repository-relative prefixes), `files` (objects with `path`, `mode` of `change` or `read`, and `contracts` containing `name` and `consumers` with `path` and positive `line`), plus string arrays `uiComponents` and `sources`. Every save creates a new immutable version.

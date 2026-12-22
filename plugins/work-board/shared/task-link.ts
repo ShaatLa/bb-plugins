@@ -32,6 +32,6 @@ When you need the owner, ask on the task, not in chat, with \`bb work-board ques
 
 In a project with strict planning, declare each change to an approved plan with \`--kind defect|scope\`.
 
-After start, check your card role with \`bb work-board show KEY --brief\`.
+After start, use \`bb work-board preflight KEY\` to check your role when your brief already contains the description. Use \`bb work-board show KEY --brief --role-guidance\` if you need project role guidance; use \`bb work-board show KEY --brief\` if you need the description.
 
 Open the work-board skill before you take, plan, hand off or ask the owner on a task.`;

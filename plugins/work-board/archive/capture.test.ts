@@ -152,7 +152,7 @@ describe("captureProject batching", () => {
       counts.push(h.counter.statements);
     }
     expect(counts[1]).toBe(counts[0]);
-    expect(counts[0]).toBeLessThanOrEqual(26);
+    expect(counts[0]).toBeLessThanOrEqual(27);
   });
 
   it("keeps the statement count constant for populated questions, evidence, attachments and threads", async () => {
@@ -165,7 +165,7 @@ describe("captureProject batching", () => {
       counts.push(h.counter.statements);
     }
     expect(counts[1]).toBe(counts[0]);
-    expect(counts[0]).toBeLessThanOrEqual(26);
+    expect(counts[0]).toBeLessThanOrEqual(27);
   });
 
 
@@ -232,4 +232,19 @@ describe("captureProject batching", () => {
       expect(target.store.tasks.listTasks(), field).toEqual([]);
     }
   });
+});
+
+it("measures a pack write with a constant number of card-scoped queries as the project grows", async () => {
+  const { createContextPackStore } = await import("../context-pack/store");
+  const counts: number[] = [];
+  for (const [size, prefix] of [[5, "FIV"], [80, "EGT"]] as const) {
+    const h = host();
+    const project = await populate(h, size, { rich: false }, prefix);
+    const task = h.store.tasks.listTasks({ projectId: project.id })[0]!;
+    const packs = createContextPackStore(h.bb, h.store);
+    h.counter.statements = 0;
+    packs.save(task.id, { scope: [], files: [], uiComponents: [], sources: ["source"] }, { kind: "person", threadId: null, name: "Owner" });
+    counts.push(h.counter.statements);
+  }
+  expect(counts[1]).toBe(counts[0]);
 });

@@ -1,3 +1,4 @@
+import { contextPackSchema, contextPackVersionSchema, contextPackMetadataSchema } from "../context-pack/contract";
 import { workflowPolicySchema } from "./workflow-policy.js";
 import { taskAdvisorySchema } from "./task-advisories";
 import { taskActivitySchema } from "./task-activity.js";
@@ -1688,6 +1689,18 @@ export const tasksRpcContract = {
   archiveCompleted: {
     input: z.object({ projectId: idSchema, authorName: nonBlankStringSchema.default("You") }).strict(),
     output: z.object({ archivedCount: z.number().int().nonnegative() }).strict(),
+  },
+  getContextPack: {
+    input: z.object({ taskId: idSchema, version: z.number().int().positive().optional() }).strict(),
+    output: z.object({ contextPack: contextPackVersionSchema.nullable() }).strict(),
+  },
+  listContextPacks: {
+    input: z.object({ taskId: idSchema }).strict(),
+    output: z.object({ versions: z.array(contextPackMetadataSchema) }).strict(),
+  },
+  saveContextPack: {
+    input: z.object({ taskId: idSchema, pack: contextPackSchema, author: planAuthorSchema }).strict(),
+    output: z.object({ contextPack: contextPackVersionSchema }).strict(),
   },
   getTaskPlan: {
     input: z.object({ taskId: idSchema, version: z.number().int().min(1).optional() }).strict(),

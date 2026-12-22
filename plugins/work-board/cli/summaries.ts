@@ -72,7 +72,7 @@ export function createSummaries(db: Database, tasks: Tasks, domain: Domain) {
       : unmet.length ? `Wait for predecessors. Check with ${drilldown}`
       : pauses.length || owner?.waitingOnOwner ? `Review waits with bb work-board show ${key} --brief`
       : needsPlan || recap.blocked ? `Check planning requirements with bb work-board plan show ${key}`
-      : `Verify role and start guidance with bb work-board show ${key} --brief`;
+      : `Verify your role with bb work-board preflight ${key}; use show ${key} --brief --role-guidance for project guidance or show ${key} --brief for the description`;
     return {
       key, status, session,
       planning: { mode: project.planning ?? "off", state: head?.state ?? null, version: head?.version ?? null, exempt, recapGate: recap.reason },

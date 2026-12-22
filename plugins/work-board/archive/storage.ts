@@ -1,3 +1,4 @@
+import { contextPackHistory, contextPacksForProject } from "../context-pack/store";
 import { markTrackerDirty } from "../attention/ledger";
 import { rewriteLegacyAttachmentLinks } from "../shared/attachments";
 import { freezesDod, transitionDod } from "../dod/lifecycle";
@@ -119,6 +120,7 @@ export function captureProject(
     // The Recap gate's facts on any plan need v34; the project switch is local and never exported.
     const planStore = createPlanStore(bb.storage.database(), store.tasks);
     const plansByTask = planStore.captureProject(projectId);
+    const contextPacks = contextPacksForProject(bb.storage.database(), projectId);
     const gateFacts = [...plansByTask.values()].some(hasGateFacts);
     // A held acknowledged Recap text on any plan needs v35; every other snapshot keeps its older version and carries no baseline field.
     const baselines = [...plansByTask.values()].some((plan) => plan.recapBaselineBody !== null);
@@ -143,7 +145,7 @@ export function captureProject(
     const { postMergeBranches: _localBranches, ...gitSync } = createGitSyncStore(bb.storage.database()).config(projectId);
     const manifest = archiveProjectSchema.parse({
       format: "bb-work-board",
-      version: tasks.some(task => task.progressKind != null) ? 44 : dodTasks.size ? 43 : staffingSuccessors ? STAFFING_SUCCESSOR_ARCHIVE_VERSION : staffingV2 ? STAFFING_V2_ARCHIVE_VERSION : staffing ? STAFFING_ARCHIVE_VERSION : answeredWithdrawals ? ANSWERED_WITHDRAWAL_ARCHIVE_VERSION : recapNotes ? RECAP_NOTES_ARCHIVE_VERSION : baselines ? 35 : gateFacts ? 34 : exemptions.size > 0 ? 33 : roles ? 32 : crossCard ? 31 : 30,
+      version: contextPacks.size ? 45 : tasks.some(task => task.progressKind != null) ? 44 : dodTasks.size ? 43 : staffingSuccessors ? STAFFING_SUCCESSOR_ARCHIVE_VERSION : staffingV2 ? STAFFING_V2_ARCHIVE_VERSION : staffing ? STAFFING_ARCHIVE_VERSION : answeredWithdrawals ? ANSWERED_WITHDRAWAL_ARCHIVE_VERSION : recapNotes ? RECAP_NOTES_ARCHIVE_VERSION : baselines ? 35 : gateFacts ? 34 : exemptions.size > 0 ? 33 : roles ? 32 : crossCard ? 31 : 30,
       ...(catalog !== null ? { sessionRoles: catalog } : {}),
       gitSync,
       project: archiveProject,
@@ -261,6 +263,7 @@ export function captureProject(
       ...(recapNotesByTask.has(task.id) ? { recapNotes: recapNotesByTask.get(task.id) } : {}),
       ...(staffingByTask.has(task.id) ? { staffing: staffingByTask.get(task.id) } : {}),
       planReviews: reviewsByTask.get(task.id) ?? [],
+      ...(contextPacks.has(task.id) ? { contextPacks: contextPacks.get(task.id)! } : {}),
       attachments: [...(attachmentsByTask.get(task.id) ?? [])].sort(byId),
       threads: [...(threadsByTask.get(task.id) ?? [])].sort(byId),
       ...(retiredByTask.has(task.id) ? { retiredLeads: [...retiredByTask.get(task.id)!].sort(byId) } : {}),
@@ -404,6 +407,13 @@ export function restoreProject(
   markTrackerDirty(projectId);
   let confirmedLinks = false;
   store.transaction(() => {
+    if (manifest.version >= 45) for (const record of records) {
+      const local = contextPackHistory(db, record.task.id);
+      for (const item of record.contextPacks ?? []) {
+        const existing = local[item.version - 1];
+        if (existing && JSON.stringify(existing) !== JSON.stringify(item)) throw new Error(`Import conflict: Context Pack ${record.task.key} v${item.version}`);
+      }
+    }
     // Staffing history is checked against this store before the first write: a round or attempt id that belongs to another card here refuses the whole import.
     assertNoLocalStaffingCollision(db, records);
     const sessionState = (taskId: string) => new Map(db.prepare<[string], { thread_id: string; role: string | null; historical_lead: number }>("SELECT thread_id,role,historical_lead FROM task_threads WHERE task_id=?").all(taskId).map(row => [row.thread_id, JSON.stringify([row.role, row.historical_lead])]));
@@ -1048,6 +1058,12 @@ export function restoreProject(
       store.tasks.createComment({ taskId, kind: "system", authorName: "Work Board", body: `Status changed to ${statusLabel(status, importedStatuses)} by Work Board (archive import)` });
     }
     for (const record of records) if (readDod(db, record.task.id)) assertCardOrdinaryBudget(bb, store, record.task.id);
+    if (manifest.version >= 45) for (const record of records) {
+      const local = contextPackHistory(db, record.task.id);
+      for (const item of record.contextPacks ?? []) if (item.version > local.length) {
+        db.prepare("INSERT INTO task_context_pack_versions(task_id,version,created_at,author,payload) VALUES(?,?,?,?,?)").run(record.task.id, item.version, item.createdAt, JSON.stringify(item.author), JSON.stringify(item.pack));
+      }
+    }
     // Tasks, policy and plans are all written: settle plan-debt episodes now, so a scan never sees a stale one, then record the new confirmations against them.
     syncProjectPlanDebt(db, projectId);
     for (const { taskId, identity } of newlyConfirmed) if (recordPlanDebtEvent(db, taskId, `pr:${identity}`)) confirmedLinks = true;

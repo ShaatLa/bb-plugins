@@ -9,7 +9,7 @@ description: "Work on or manage records in Work Board, including task keys such 
 
 Run `bb work-board dependency list KEY --json` first. Only Done clears a dependency. Report blockers, including canceled or reopened predecessors.
 
-Run `bb work-board show KEY --brief` after start to verify your role and before comments.
+After start and before comments, run `bb work-board preflight KEY` to verify your role if your brief contains the description. Use `bb work-board show KEY --brief --role-guidance` for project role guidance; use `bb work-board show KEY --brief` if you need the description.
 
 Otherwise reuse current answers for this card. To refresh status, stored role, plan state or wait flags, use `bb work-board preflight KEY` alone. For the description, Current state, questions or start guidance, go straight to `show KEY --brief`.
 

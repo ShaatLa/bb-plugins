@@ -32,6 +32,7 @@ async function overlappingReads(between: (slot: ReturnType<typeof renderSlot>) =
       getAttentionSettings: async () => ({}),
       queueList: async () => ({ queues: [] }), projectQueueList: async () => ({ entries: [] }),
       listLocks: async () => ({ locks: [] }),
+      getContextPack: async () => ({ contextPack: null }), listContextPacks: async () => ({ versions: [] }),
     } as never,
   });
   await waitFor(() => expect(rpc).toBeDefined());
@@ -54,6 +55,11 @@ describe("shared reads", () => {
     expect(await overlappingReads(() => rpc.call("queueList", { projectId: "p" }))).toBe(1);
     expect(await overlappingReads(() => rpc.call("projectQueueList", { projectId: "p" }))).toBe(1);
     expect(await overlappingReads(() => rpc.call("listLocks", { projectId: "p" }))).toBe(1);
+  });
+
+  it("does not clear shared reads for Context Pack reads", async () => {
+    expect(await overlappingReads(() => rpc.call("getContextPack", { taskId: "t" }))).toBe(1);
+    expect(await overlappingReads(() => rpc.call("listContextPacks", { taskId: "t" }))).toBe(1);
   });
 
   /** Mounts the queue read under test; `queueList` counts the reads that reach the server. */

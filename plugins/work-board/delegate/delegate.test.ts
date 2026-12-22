@@ -632,7 +632,7 @@ describe("delegation seed prompt", () => {
 
       ## Session role
 
-      After your start is confirmed, check your recorded role with bb work-board show TASK-1 --brief.
+      After your start is confirmed, check your recorded role with bb work-board preflight TASK-1. For project role guidance use bb work-board show TASK-1 --brief --role-guidance; use show --brief if you need the description.
 
       ## Attachments
 
