@@ -230,15 +230,12 @@ and keeps the existing brief. B includes the pinned reference and the
 `--task` routing text. The report groups real starts and refusals by arm
 and whether the flag was supplied. Set the role to `''` to turn assignment off.
 
-Work Board staffing launches in Card mode join the same experiment. A staffed
-launch without `--plan-part` is assigned too and records
-`planPartRequested: false`. Group B keeps the staffed launch's explicit
-boundary and consumers, and replaces only the main task text. Each staffing
-attempt writes at most one event, when its child is confirmed or when a
-refusal is confirmed to have started nothing. Replays, holds and unknown
-outcomes write none. Staffed events carry `launchKind: "staffed"`, and group B
-adds `inlineBriefBytes`. Compare staffed groups on those events alone, and
-mark the start of a run by the UTC time you install this version: events
+Only direct launches join the experiment. Work Board staffing launches no
+longer exist and write no new groups. Events that earlier staffing launches
+wrote keep `launchKind: "staffed"` and, for group B, `inlineBriefBytes`.
+Reports read them unchanged, and direct launches and older events have neither
+field. Compare direct launches on events without a `launchKind`, and mark the
+start of a run by the UTC time you install this version: events
 before that time belong to the earlier direct-launch pilot. When a window
 starts or ends inside a UTC day, filter the events from `report --events
 --json` by `timestamp` over the exact half-open interval, and check the totals
@@ -455,18 +452,20 @@ Tests cover provider rejection, human exemptions, token binding/expiry/replay,
 reload persistence, per-project workflows and settings, and autosave ordering
 without replacing focused controls. See UPSTREAM.md for vendored UI provenance.
 
-### Staffing profiles
+### Removed staffing launches
 
-Spawn Gate owns the host catalog and optional project overrides used by Work
-Board staffing. The catalog starts empty. Use the Spawn Gate settings to edit
-one entry or `bb agent-spawn-gate profiles list --project <id>` to inspect the
-effective entries. The current manager of the linked Work Board tracker can
-write project entries through `spawn_gate_profile_write` with the current
-catalog revision. Spawn Gate confirms that authority on each write against
-enabled Work Board 0.169.0 or later. Host catalog manager authority is
-configured separately in Spawn Gate plugin settings. See
-[the staffing contract](START-CONTRACT.md#work-board-staffing-v1) for authority
-checks, model-change notices, rollback and staffing receipts.
+Spawn Gate no longer starts Work Board staffing launches. The staffing methods,
+the profile catalog, the strength table, their commands, settings and agent
+tools, and the staffing dispatch setting are gone. Ordinary Script, Card,
+instruction and scheduled launches are unchanged, and a new start never adopts
+or re-dispatches an old staffing record.
+
+What earlier staffing launches and settings wrote stays on disk. Existing
+records keep their handling: startup normalization, the periodic recovery scan,
+`activeCards.reconcile.v1`, already-issued admissions and the one-time operator
+close. None of them starts a launch. See
+[the start contract](START-CONTRACT.md#removed-work-board-staffing), which also
+gives the install order with Work Board.
 
 ### Activity retention
 
@@ -476,8 +475,8 @@ days. The plan-part experiment summary uses those daily totals.
 `report --events` includes the individual events still within raw retention.
 `coverageStartedAt` is the original start of metric collection.
 
-The per-attempt group and one-time event key of a staffed launch are kept, so
-a replay after cleanup cannot add its event again.
+The per-attempt group and one-time event key of an earlier staffed launch are
+kept, so a recovery after cleanup cannot add its event again.
 
 The same pass removes expired tokens and their token metadata. Thread
 admissions, their experiment arms, and launch and staffing replay records

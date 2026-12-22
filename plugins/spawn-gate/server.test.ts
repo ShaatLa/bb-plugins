@@ -50,20 +50,27 @@ it("registers start.v2 alongside the legacy start RPC", async () => {
     outcome: "refused", reasonCode: "invalid_parent", retryable: false, message,
   });
 });
-it("reports v2 capability and readiness with dispatch off and refuses unverified peers", async () => {
+it("registers none of the removed staffing, profile or strength surfaces", async () => {
   const h = await setup(false);
   const peer = { experimental_caller: { kind: "plugin", pluginId: "work-board" } } as const;
-  const rpc = (method: string, input: unknown) => h.harness.behavior.callRpc(method, input, peer);
-  await expect(h.harness.behavior.callRpc("staffing.capabilities.v2", {})).rejects.toThrow("Only Work Board");
-  expect(await rpc("staffing.capabilities.v2", {})).toEqual({ protocol: 2, methods: [
-    "staffing.catalog.v2", "staffing.start.v2", "staffing.emergency.start.v2", "staffing.outcome.v2",
-  ] });
-  expect(await rpc("staffing.catalog.v2", { projectId: PROJECT })).toMatchObject({
-    projectId: PROJECT, state: "empty", choices: [], revision: expect.any(String),
-  });
-  const attempt = { attemptId: "attempt_example" };
-  expect(await rpc("staffing.start.v2", attempt)).toMatchObject({ status: "refused", claimDigest: null, reasonCode: "unsupported" });
-  expect(await rpc("staffing.outcome.v2", attempt)).toEqual({ ...attempt, status: "missing" });
+  const registered = h.harness.registrations;
+  // The registered inventory is exactly the ordinary surface.
+  expect(registered.experimental_publishedRpcMethods.map(entry => entry.method)).toEqual([
+    "settings.read", "settings.write", "config.get", "config.set", "start", "activeCards.capabilities.v1", "activeCards.reconcile.v1",
+    "activeCards.operatorClose.v1", "activeCards.operatorCloseGrant.v1", "start.v2", "report", "mint",
+  ]);
+  expect(registered.agentTools).toEqual([]);
+  expect(registered.cli!.commands.map(command => command.name)).toEqual(["start", "sessions", "report", "instructions", "config"]);
+  expect(Object.keys(registered.settingsDescriptors)).toEqual([]);
+  // Each removed method answers the host's exact unknown-method error, whatever its payload.
+  for (const method of ["staffing.capabilities.v2", "staffing.catalog.v2", "staffing.start.v1", "staffing.start.v2",
+    "staffing.emergency.start.v1", "staffing.emergency.start.v2", "staffing.outcome.v1", "staffing.outcome.v2",
+    "profiles.list.v1", "profiles.settings.read", "profiles.settings.write", "strength.settings.read", "strength.settings.write"]) {
+    await expect(h.harness.behavior.callRpc(method, { attemptId: "attempt_example" }, peer), method)
+      .rejects.toMatchObject({ code: "unknown_method", message: `plugin "spawn-gate" has no rpc method "${method}"` });
+  }
+  expect((await h.harness.behavior.runCli(["profiles", "list", "--project", PROJECT])).exitCode).toBe(1);
+  expect(await h.harness.behavior.callRpc("activeCards.capabilities.v1", {}, peer)).toEqual({ protocol: 1, cardStarts: "required" });
   expect(h.harness.sdk.callsTo("threads.spawn")).toEqual([]);
 });
 
@@ -76,12 +83,13 @@ it("defaults off and reacts to the enforcement switch", async () => {
   expect((await h.check()).action).toBe("reject");
   expect(instructions()).toContain("Use this launch script");
 });
-it("exposes catalog tools without an owner registry", async () => {
+it("grants the skill and no agent tools", async () => {
   const h = await setup(false);
   const config = await h.harness.behavior.resolveAgentConfiguration(
     makePluginAgentConfigurationContext({ project: { id: PROJECT }, thread: { id: "thr_manager" } }));
-  expect(config).toMatchObject({ skills: ["spawn-gate"], tools: [{ name: "spawn_gate_profile_write" }, { name: "spawn_gate_strength_write" }] });
+  expect(config).toMatchObject({ skills: ["spawn-gate"], tools: [] });
 });
+
 it.each(["claude-code", "codex", "antigravity"])("rejects direct %s starts, including parentless agents", async providerId => {
   const h = await setup();
   expect((await h.check({ thread: { providerId } })).action).toBe("reject");
@@ -276,11 +284,6 @@ it("keeps the legacy project catalog manager readable for rollback checks but re
   } });
   cleanups.push(() => harness.lifecycle.dispose());
   await bb.storage.kv.set("project-settings-v1", { [`catalogManagerThreadId_${PROJECT}`]: "thr_legacy" });
-  harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "work-board", enabled: true, version: "0.169.0" }] }));
-  harness.sdk.stub("plugins.callRpc", async ({ method }: { method: string }) => method === "listProjects"
-    ? { projects: [{ id: "tracker_example", linkedBbProjectId: PROJECT }] }
-    : { projectId: "tracker_example", values: { manager: "thr_current" } });
-  harness.sdk.stub("threads.get", async () => makeThreadResponse({ id: "thr_current", projectId: PROJECT }));
   await plugin(bb);
   const selector = { projectId: PROJECT, key: "catalogManagerThreadId" };
   const get = () => harness.behavior.callRpc("config.get", selector);
@@ -290,9 +293,6 @@ it("keeps the legacy project catalog manager readable for rollback checks but re
   await expect(harness.behavior.callRpc("config.set", { ...selector, value: "thr_example" })).rejects.toThrow();
   await expect(harness.behavior.callRpc("settings.write", { projectId: PROJECT, values: { catalogManagerThreadId: "" } })).rejects.toThrow();
   expect(await get()).toStrictEqual({ catalogManagerThreadId: "thr_legacy" });
-  await expect(harness.behavior.callAgentTool("spawn_gate_profile_write",
-    { projectId: PROJECT, key: "sample", value: null, expectedRevision: "a".repeat(64) },
-    { projectId: PROJECT, threadId: "thr_legacy" })).rejects.toThrow(/Only the current Work Board manager/);
 });
 
 it("validates the builder remote and keeps it scoped to the selected project", async () => {
@@ -491,26 +491,6 @@ it("consumes tokens from the existing schema and transfers new arm data atomical
   expect((await dispatch("thr_replay", armedToken)).action).toBe("reject");
   expect(db.prepare("SELECT thread, arm FROM gate_admission_arms").all()).toEqual([{ thread: "thr_new", arm: "B" }]);
   expect(db.prepare("SELECT * FROM gate_token_arms").all()).toEqual([]);
-});
-
-it("queues one owner notice for an effective host catalog manager change", async () => {
-  vi.useFakeTimers();
-  const { harness } = await setup(false);
-  const notices = vi.fn(async () => ({ id: "ans_example", created: true }));
-  harness.sdk.stub("plugins.callRpc", notices);
-
-  await harness.behavior.setSettings({ catalogManagerThreadId: "thr_hostmanager" });
-  await harness.behavior.setSettings({ catalogManagerThreadId: "thr_hostmanager" });
-  await vi.advanceTimersByTimeAsync(60_000);
-  expect(notices).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-    pluginId: "agent-hub", method: "notice",
-    input: expect.objectContaining({
-      title: "Spawn Gate catalog manager changed",
-      markdown: "Scope: host\nActor: settings (identity unverified)\n\nBefore\n\nAbsent\n\nAfter\n\nthr_hostmanager",
-    }),
-  }));
-  await vi.advanceTimersByTimeAsync(60_000);
-  expect(notices).toHaveBeenCalledTimes(1);
 });
 
 it("blocks bare and old admissions for a verified card policy and persists its clone across restart", async () => {
@@ -771,6 +751,45 @@ it("writes the staffed success a swallowed write missed, once, at the time the l
   await h.reload();
   expect((await read()).experimentEvents).toHaveLength(2);
   expect(h.database().prepare("SELECT attempt_key FROM gate_staffed_experiment_v1 WHERE recordedAt IS NULL").all()).toEqual([{ attempt_key: "staffing:held" }]);
+});
+
+it("recovers an earlier v2 attempt after a restart and sends its family notice without launching", async () => {
+  const h = await setup();
+  const db = h.database();
+  const ids = { attempt_id: "attempt_old", claimDigest: "a".repeat(64) };
+  db.prepare(`INSERT INTO active_card_launches_v1
+    (local_id, attempt_id, task_id, bb_project_id, parent_thread_id, role, request_digest, card_key, source_branch, source_commit, phase, child_id)
+    VALUES ('staffing-v2:attempt_old', ?, 'task_one', ?, 'thr_parent', 'executor', 'digest', 'EXA-1', 'main', ?, 'attached', 'thr_old')`)
+    .run(ids.attempt_id, PROJECT, "a".repeat(40));
+  db.prepare("INSERT INTO staffing_receipts_v2 VALUES (?, 'automatic', 'settled', ?, ?)").run(ids.attempt_id,
+    JSON.stringify({ attemptId: ids.attempt_id, claimDigest: ids.claimDigest, status: "unknown", message: "Reconcile this attempt." }),
+    JSON.stringify({ actual: { providerId: "codex", modelId: "gpt-6.2-sol", effort: "high", tier: "strong", familyKey: "sol" },
+      catalogRevision: "catalog-example", selectionReason: "Test",
+      familyResolution: { projectId: PROJECT, strength: "strong", providerId: "codex", familyKey: "sol", modelId: "gpt-6.2-sol" } }));
+  db.prepare("INSERT INTO gate_family_models VALUES (?, 'strong', 'codex', 'sol', '', 'gpt-6.1-sol')").run(PROJECT);
+  const peers: string[] = [];
+  const reads = () => {
+    h.harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "work-board", enabled: true, version: "0.227.0" }] }));
+    h.harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) =>
+      makeThreadResponse({ id: threadId, projectId: PROJECT, parentThreadId: "thr_parent" }));
+    h.harness.sdk.stub("plugins.callRpc", async ({ method }: { method: string }) => {
+      peers.push(method);
+      if (method === "listProjects") return { projects: [{ id: "tracker_example", linkedBbProjectId: PROJECT }] };
+      if (method === "config.get") return { projectId: "tracker_example", values: { manager: "thr_manager" } };
+      return { id: "ans_example", created: true };
+    });
+  };
+  // The minute passes of receipt recovery and notice delivery run after the reload has its peers.
+  vi.useFakeTimers();
+  await h.reload();
+  reads();
+  const receipt = () => JSON.parse((h.database().prepare("SELECT outcome FROM staffing_receipts_v2").get() as { outcome: string }).outcome);
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(receipt()).toMatchObject({ status: "started", threadId: "thr_old", attachment: "confirmed" });
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(h.database().prepare("SELECT delivered FROM gate_family_model_notices").all()).toEqual([{ delivered: 1 }]);
+  expect(peers.filter(method => method.startsWith("staffing."))).toEqual([]);
+  expect(h.harness.sdk.callsTo("threads.spawn")).toEqual([]);
 });
 
 it("keeps placement and selection holds retryable through the legacy start RPC", async () => {

@@ -1,16 +1,21 @@
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { createMetrics } from "./metrics";
+import plugin from "./server";
 
 const disposals: (() => Promise<void>)[] = [];
-afterEach(async () => { for (const dispose of disposals.splice(0)) await dispose(); });
+afterEach(async () => { vi.useRealTimers(); for (const dispose of disposals.splice(0)) await dispose(); });
 const project = "proj_example";
 function host(projects = [{ id: project, name: "Example" }]) {
-  const { bb, harness } = createFakePluginHost({ pluginId: "spawn-gate", sdk: { projects: { list: async () => projects } } });
+  const { bb, harness } = createFakePluginHost({ pluginId: "spawn-gate", agentSkillIds: ["spawn-gate"], sdk: { projects: { list: async () => projects } } });
   disposals.push(() => harness.lifecycle.dispose());
-  return { bb, db: bb.storage.database() };
+  return { bb, harness, db: bb.storage.database() };
 }
 const today = () => new Date().toISOString().slice(0, 10);
+type Db = ReturnType<typeof host>["db"];
+/** The row an earlier release stored for a staffed attempt before its dispatch. */
+const assigned = (db: Db, key: string, arm: "A" | "B", card: string, part: boolean, bytes: number | null) =>
+  db.prepare("INSERT INTO gate_staffed_experiment_v1 VALUES (?, ?, ?, ?, ?, ?, NULL)").run(key, project, arm, card, Number(part), bytes);
 
 it("adds the staffed columns over existing events and keeps their daily totals", async () => {
   const { bb, db } = host();
@@ -32,7 +37,7 @@ it("adds the staffed columns over existing events and keeps their daily totals",
   expect(columns).toEqual(expect.arrayContaining(["launchKind", "inlineBriefBytes"]));
   // Reopening is a no-op, and the old event keeps its shape.
   await createMetrics(bb, db);
-  metrics.assignStaffedExperiment("staffing:one", project, { arm: "A", card: "EXA-2", planPartRequested: true });
+  assigned(db, "staffing:one", "A", "EXA-2", true, null);
   metrics.recordStaffedSuccess("staffing:one", "thr_new");
   const report = await metrics.report({ events: true });
   expect(report.experimentEvents).toEqual([
@@ -43,15 +48,12 @@ it("adds the staffed columns over existing events and keeps their daily totals",
   expect(report.projects[0].experimentArms).toEqual([{ arm: "A", planPartRequested: true, starts: 2, refusals: 0 }]);
 });
 
-it("fixes a staffed assignment once, writes one event per key and survives raw cleanup", async () => {
+it("writes one event per stored staffed assignment and survives raw cleanup", async () => {
   const { bb, db } = host();
   const metrics = await createMetrics(bb, db);
-  metrics.assignStaffedExperiment("staffing:one", project, { arm: "B", card: "EXA-1", planPartRequested: true }, 0);
-  // A replay never changes the group or the stored brief length.
-  metrics.assignStaffedExperiment("staffing:one", project, { arm: "A", card: "EXA-9", planPartRequested: false }, 99);
+  assigned(db, "staffing:one", "B", "EXA-1", true, 0);
   metrics.recordStaffedSuccess("staffing:missing", "thr_other");
   metrics.recordStaffedSuccess("staffing:one", "thr_child");
-  metrics.recordStaffedRefusal("staffing:one", "late_refusal");
   metrics.recordStaffedSuccess("staffing:one", "thr_child");
   const event = { arm: "B", card: "EXA-1", planPartRequested: true, reason: "success", childThreadId: "thr_child", launchKind: "staffed", inlineBriefBytes: 0 };
   expect((await metrics.report({ events: true })).experimentEvents).toEqual([expect.objectContaining(event)]);
@@ -63,13 +65,44 @@ it("fixes a staffed assignment once, writes one event per key and survives raw c
   expect(after.projects[0].experimentArms).toEqual([{ arm: "B", planPartRequested: true, starts: 1, refusals: 0 }]);
 });
 
-it("keeps a refusal without a child and reports an A launch without a brief length", async () => {
+it("keeps an assignment unrecorded when its event write fails and writes it later with the first-seen time", async () => {
   const { bb, db } = host();
   const metrics = await createMetrics(bb, db);
-  metrics.assignStaffedExperiment("staffing-v2:a", project, { arm: "A", card: "EXA-1", planPartRequested: false }, 12);
-  metrics.recordStaffedRefusal("staffing-v2:a", "stale_claim");
-  const [event] = (await metrics.report({ events: true })).experimentEvents!;
-  expect(event).toEqual({ timestamp: expect.any(String), projectId: project, arm: "A", card: "EXA-1", planPartRequested: false,
-    reason: "stale_claim", childThreadId: null, launchKind: "staffed" });
-  expect((await metrics.report({})).projects[0].experimentArms).toEqual([{ arm: "A", planPartRequested: false, starts: 0, refusals: 1 }]);
+  assigned(db, "staffing:one", "A", "EXA-1", false, null);
+  const seen = `${today()}T00:00:02.000Z`;
+  db.exec("CREATE TRIGGER fail_staffed_event BEFORE INSERT ON gate_experiment_events BEGIN SELECT RAISE(ABORT, 'fixture failure'); END");
+  metrics.recordStaffedSuccess("staffing:one", "thr_child", seen);
+  expect(db.prepare("SELECT recordedAt FROM gate_staffed_experiment_v1").all()).toEqual([{ recordedAt: null }]);
+  db.exec("DROP TRIGGER fail_staffed_event");
+  metrics.recordStaffedSuccess("staffing:one", "thr_child", seen);
+  expect((await metrics.report({ events: true })).experimentEvents).toEqual([expect.objectContaining({ timestamp: seen, childThreadId: "thr_child" })]);
+});
+
+it("reports historical staffed events beside new ordinary ones through the CLI for a fixed window", async () => {
+  vi.useFakeTimers({ now: new Date("2026-12-10T12:00:00.000Z"), toFake: ["Date"] });
+  const { bb, harness, db } = host();
+  harness.sdk.stub("plugins.list", async () => ({ plugins: [] }));
+  await plugin(bb);
+  const metrics = await createMetrics(bb, db);
+  const stored = db.prepare("INSERT INTO gate_experiment_events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
+  const at = (second: number) => `2026-12-10T00:00:0${second}.000Z`;
+  stored.run(at(1), project, "B", "EXA-1", 1, "success", "thr_b", "staffed", 30);
+  stored.run(at(2), project, "A", "EXA-2", 0, "stale_claim", null, "staffed", null);
+  stored.run(at(3), project, "B", "EXA-3", 1, "success", "thr_ordinary", null, null);
+  metrics.record(project, "start", "success", { experiment: { arm: "A", card: "EXA-4", planPartRequested: false }, childThreadId: "thr_new" });
+  const cli = await harness.behavior.runCli(["report", "--from", "2026-12-09", "--to", "2026-12-23", "--events", "--json"]);
+  expect(cli.exitCode).toBe(0);
+  const { from, to, projects, experimentEvents } = JSON.parse(cli.stdout!) as Awaited<ReturnType<typeof metrics.report>>;
+  expect({ from, to }).toEqual({ from: "2026-12-09", to: "2026-12-23" });
+  expect(projects.map(row => row.experimentArms)).toStrictEqual([[
+    { arm: "A", starts: 1, refusals: 1, planPartRequested: false },
+    { arm: "B", starts: 2, refusals: 0, planPartRequested: true },
+  ]]);
+  expect(experimentEvents).toStrictEqual([
+    { timestamp: "2026-12-10T12:00:00.000Z", projectId: project, arm: "A", card: "EXA-4", reason: "success", childThreadId: "thr_new", planPartRequested: false },
+    { timestamp: at(3), projectId: project, arm: "B", card: "EXA-3", planPartRequested: true, reason: "success", childThreadId: "thr_ordinary" },
+    { timestamp: at(2), projectId: project, arm: "A", card: "EXA-2", planPartRequested: false, reason: "stale_claim", childThreadId: null, launchKind: "staffed" },
+    { timestamp: at(1), projectId: project, arm: "B", card: "EXA-1", planPartRequested: true, reason: "success", childThreadId: "thr_b", launchKind: "staffed", inlineBriefBytes: 30 },
+  ]);
+  expect(db.prepare("SELECT inlineBriefBytes FROM gate_experiment_events WHERE card = 'EXA-4'").get()).toEqual({ inlineBriefBytes: null });
 });

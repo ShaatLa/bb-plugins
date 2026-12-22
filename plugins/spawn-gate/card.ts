@@ -210,7 +210,6 @@ export type CardContext = {
   checkCard?: (card: ReturnType<typeof readCard>, role: string, requireCardParentRole: boolean) => Promise<void>;
   showPlanPart?: (key: string, version: number, part: string) => Promise<string>;
   planPartExperimentRole?: string;
-  staffed?: { brief?: string; planVersion?: number };
   onAssignment?: (assignment: ExperimentAssignment) => void;
 };
 
@@ -232,7 +231,6 @@ export async function buildFromCard(context: CardContext) {
     }
   }
   const treatment = arm === "B" && args.planPart !== undefined;
-  const direct = treatment && !context.staffed;
   const roleRules = { ...own(rules.roles, "*"), ...own(rules.roles, args.role) };
   const { providerId } = resolveTier(context.tiers, args.tier);
   if (roleRules.tiers && !roleRules.tiers.includes(args.tier) && !roleRules.tiers.includes(`${args.tier}:${args.effort}`)) {
@@ -252,16 +250,13 @@ export async function buildFromCard(context: CardContext) {
   if ((args.environment && args.newEnvironment) || (args.baseBranch && !worktree)) {
     throw new StartRefusal("invalid_environment", "Pass either --environment or --new-environment worktree; --base-branch needs --new-environment worktree.");
   }
-  const task = context.staffed?.brief ?? (args.briefFile && !treatment ? await readBriefFile(args.briefFile) : args.task);
+  const task = args.briefFile && !treatment ? await readBriefFile(args.briefFile) : args.task;
   const required = rules.taskRoles?.find(rule => rule.role !== args.role && new RegExp(rule.pattern, "i").test(`${args.task}\n${task}`));
   if (required) throw new StartRefusal("role_required", `This task needs --role ${required.role}. Replace --role and start again.`);
   if (earlyCard && "error" in earlyCard) throw earlyCard.error;
   const card = earlyCard ? earlyCard.card : await lookup();
   await context.checkCard?.(card, args.role, rules.requireCardParentRole === true);
   const version = approvedVersion(card.plan);
-  if (context.staffed?.planVersion !== undefined && context.staffed.planVersion !== version) {
-    throw new StartRefusal("plan_not_approved", "The settled plan section no longer refers to the current approved plan version.");
-  }
   const reference = args.planPart === undefined ? undefined
     : await referenceForPart(context, card.task.key, version, args.planPart);
   const planTask = treatment && reference ? reference + "\n\n## Routing\n" + args.task.trim() : undefined;
@@ -273,8 +268,7 @@ export async function buildFromCard(context: CardContext) {
   const values: Record<string, string> = {
     card: args.card, role: args.role, tier: args.tier, Tier: args.tier[0].toUpperCase() + args.tier.slice(1), tierLevel: above ? "above" : "default",
     effort: args.effort, parent: context.parentThreadId, task: planTask ?? task,
-    // A staffed B launch keeps its explicit routing fields: the claim binds them to the card.
-    consumers: direct ? "" : args.consumers, boundary: direct ? "" : args.boundary, reason: direct ? "" : args.reason,
+    consumers: treatment ? "" : args.consumers, boundary: treatment ? "" : args.boundary, reason: treatment ? "" : args.reason,
     // shortcut: Done is the status id "done"; read the project's done role if a project renames it.
     dependencies: blockers.length ? blockers.map(item => `- ${item.key}: ${item.status}${item.status === "done" ? "" : " (not done: this work waits on it)"}`).join("\n") : "none",
     roleFile, processRoot: context.processRoot,
@@ -289,14 +283,11 @@ export async function buildFromCard(context: CardContext) {
   title = title.slice(0, 200);
   const rendered = renderBrief(body, values);
   const extra = planTask ?? reference;
-  // A staffed A launch keeps the reference it always carried; the suppression applies to direct launches only.
-  const brief = (arm !== "A" || context.staffed) && extra && !rendered.includes(extra)
+  const brief = arm !== "A" && extra && !rendered.includes(extra)
     ? rendered.trimEnd() + "\n\n" + extra + "\n"
     : rendered;
   const permission = args.permissionMode ?? provider?.permissionMode;
   return {
-    aboveDefault: above,
-    tierExplicitlyAllowed: !!roleRules.tiers,
     missingRoleGrants,
     build: {
       version: 1 as const,

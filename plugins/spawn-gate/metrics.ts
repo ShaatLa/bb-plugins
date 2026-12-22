@@ -178,7 +178,7 @@ export async function createMetrics(bb: BbPluginApi, db: ReturnType<BbPluginApi[
     if (!columns.has("inlineBriefBytes")) db.exec("ALTER TABLE gate_experiment_events ADD COLUMN inlineBriefBytes INTEGER");
     db.exec("INSERT INTO gate_metrics_migrations VALUES ('experiment-staffed-v1')");
   })();
-  // One row per staffed attempt: the group, fixed before dispatch, and the one-time event key.
+  // One row per earlier staffed attempt: the group, fixed before its dispatch, and the one-time event key.
   // Not a raw event table, so retention keeps it for as long as the attempt can be replayed.
   db.exec(`CREATE TABLE IF NOT EXISTS gate_staffed_experiment_v1 (
     attempt_key TEXT PRIMARY KEY, projectId TEXT NOT NULL, arm TEXT NOT NULL, card TEXT NOT NULL,
@@ -206,7 +206,6 @@ export async function createMetrics(bb: BbPluginApi, db: ReturnType<BbPluginApi[
   const insertExperiment = db.prepare(`INSERT INTO gate_experiment_events
     (timestamp, projectId, arm, card, planPartRequested, reason, childThreadId, launchKind, inlineBriefBytes)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-  const insertStaffed = db.prepare("INSERT OR IGNORE INTO gate_staffed_experiment_v1 VALUES (?, ?, ?, ?, ?, ?, NULL)");
   const staffedRow = db.prepare<[string], { projectId: string; arm: ExperimentAssignment["arm"]; card: string;
     planPartRequested: number; inlineBriefBytes: number | null; recordedAt: string | null }>(`
     SELECT projectId, arm, card, planPartRequested, inlineBriefBytes, recordedAt
@@ -297,12 +296,6 @@ export async function createMetrics(bb: BbPluginApi, db: ReturnType<BbPluginApi[
     }
     bb.rpc.experimental_invalidate([reportTag(projectId), reportTag()]);
   };
-  /** Fixes the group of a staffed attempt before it is sent. A replay never changes it. */
-  const assignStaffedExperiment = (attemptKey: string, projectId: string, { arm, card, planPartRequested }: ExperimentAssignment, inlineBriefBytes?: number) => {
-    try {
-      insertStaffed.run(attemptKey, projectId, arm, card, Number(planPartRequested), arm === "B" ? inlineBriefBytes ?? 0 : null);
-    } catch { bb.log.warn("Could not save a staffed experiment assignment"); }
-  };
   // The key update and the event insert share one transaction, so the daily total moves with them.
   const recordStaffed = db.transaction((attemptKey: string, reason: string, childThreadId: string | null, at?: string | null) => {
     const row = staffedRow.get(attemptKey);
@@ -321,8 +314,6 @@ export async function createMetrics(bb: BbPluginApi, db: ReturnType<BbPluginApi[
   /** The one success event of a staffed attempt, written when its child is confirmed. */
   const recordStaffedSuccess = (attemptKey: string, childThreadId: string, at?: string | null) =>
     settleStaffed(attemptKey, "success", childThreadId, at);
-  /** A confirmed final refusal of an assigned staffed attempt. */
-  const recordStaffedRefusal = (attemptKey: string, reason: string) => settleStaffed(attemptKey, reason, null);
   const recordRoleGrantEvent = ({ projectId, card, role, tier, operation, sourceCommit }: Omit<RoleGrantEvent, "timestamp" | "reasonCode">) => {
     try {
       insertRoleGrantEvent.run(new Date().toISOString(), projectId, card, role, tier, operation, sourceCommit);
@@ -385,5 +376,5 @@ export async function createMetrics(bb: BbPluginApi, db: ReturnType<BbPluginApi[
   const invalidateReports = (projects: Set<string>) => {
     if (projects.size) bb.rpc.experimental_invalidate([reportTag(), ...[...projects].map(reportTag)]);
   };
-  return { record, recordRoleGrantEvent, recordSelection, assignStaffedExperiment, recordStaffedSuccess, recordStaffedRefusal, report, invalidateReports };
+  return { record, recordRoleGrantEvent, recordSelection, recordStaffedSuccess, report, invalidateReports };
 }

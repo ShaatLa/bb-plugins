@@ -1,12 +1,3 @@
-import { requestedEffort } from "./selection-values";
-import type { z } from "zod";
-
-export const cloudFamilies = {
-  "claude-code": ["haiku", "sonnet", "opus", "fable"],
-  codex: ["luna", "terra", "sol", "astra"],
-  antigravity: ["carbon", "hydrogen", "neon", "argon"],
-} as const;
-
 export const localProvider = "local-models";
 export function localModelIdentity(modelId: string) {
   const parts = modelId.split("/");
@@ -20,8 +11,7 @@ export function localModelIdentity(modelId: string) {
   return { familyKey, device, version: release ? release[2].split(".").map(Number) : [] };
 }
 
-type CloudProvider = keyof typeof cloudFamilies;
-type Effort = z.infer<typeof requestedEffort>;
+type CloudProvider = "claude-code" | "codex" | "antigravity";
 const numeric = String.raw`\d{1,8}(?:[.-]\d{1,8}){0,4}`;
 const families: Record<CloudProvider, RegExp> = {
   "claude-code": new RegExp(`^claude-(haiku|sonnet|opus|fable)-(${numeric})$`),
@@ -35,39 +25,4 @@ export function cloudFamily(providerId: string, modelId: string) {
   if (!match) return null;
   const [, familyKey, version] = providerId === "claude-code" ? match : [match[0], match[2], match[1]];
   return { familyKey, version: version.split(/[.-]/).map(Number) };
-}
-
-export function compareModelVersion(a: number[], b: number[]) {
-  for (let index = 0; index < Math.max(a.length, b.length); index++) {
-    const difference = (a[index] ?? 0) - (b[index] ?? 0);
-    if (difference) return difference;
-  }
-  return 0;
-}
-
-type DiscoveredModel = {
-  id: string;
-  reasoningDiscovery: "known" | "unknown";
-  supportedReasoningEfforts: readonly { reasoningEffort: string }[];
-};
-
-export function newestCloudModel<T extends DiscoveredModel>(providerId: string, familyKey: string, models: readonly T[]) {
-  const versions = models.flatMap(model => {
-    const parsed = cloudFamily(providerId, model.id);
-    return parsed?.familyKey === familyKey ? [{ model, version: parsed.version }] : [];
-  }).sort((a, b) => compareModelVersion(b.version, a.version));
-  const [first, second] = versions;
-  if (!first || (second && compareModelVersion(first.version, second.version) === 0)) return null;
-  return first.model;
-}
-
-export function effortFor(model: DiscoveredModel, requested: Effort): Effort | "none" | null {
-  if (model.reasoningDiscovery !== "known") return null;
-  const supported = new Set(model.supportedReasoningEfforts.map(item => item.reasoningEffort));
-  if (supported.size === 1 && supported.has("none")) return "none";
-  for (let index = requestedEffort.options.indexOf(requested); index >= 0; index--) {
-    const effort = requestedEffort.options[index];
-    if (supported.has(effort)) return effort;
-  }
-  return null;
 }

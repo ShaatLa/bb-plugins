@@ -363,48 +363,17 @@ A successful start has `reason: "success"` and its child's thread ID.
 Failures after assignment have a reason and a null child ID. Dry runs and
 refusals before assignment are excluded from the experiment counts and events.
 
-#### Staffed launches in the experiment
+#### Earlier staffed launches in the experiment
 
-Automatic and emergency Work Board staffing launches (v1 and v2) in Card mode
-join the experiment by the same rule: the exact `planPartExperimentRole`, a
-confirmed card and a current approved plan. The group never depends on the
-provider variant or on how many times one attempt is replayed. A staffed
-launch without a plan part still gets a group, with `planPartRequested: false`
-and the same brief in both groups.
-
-- A keeps the staffed brief byte for byte, including the appended reference
-  to the selected plan part.
-- B replaces the main task text with the pinned plan reference and the bound
-  task under `Routing`, like a direct B launch. Unlike a direct B launch it
-  keeps the explicit `boundary`, `consumers` and above-default reason in
-  their fields, and the role grants, title and environment. The inline
-  brief the claim carries is not repeated. Boundaries that exist only inside
-  that inline text are not carried over.
-- The `taskRoles` check reads the claim's task and inline brief (the task
-  when there is no brief) before any replacement, so both groups are checked
-  on the same text. Plan text is never part of the check.
-
-The group is saved per staffing attempt before the launch is sent and is not
-recomputed on a replay. Each attempt writes at most one event, under a key
-tied to that attempt:
-
-- one `success` event with the child's ID when the child is confirmed, whether
-  the reply reached the sender, a restart intervened or reconciliation found
-  the child later;
-- one event with the refusal reason and a null child ID after a confirmed
-  refusal that started nothing;
-- no event for dry runs, for holds before admission (however often they
-  repeat) or for an outcome that is still unknown.
-
-Attempts already dispatched before this behavior existed get no group
-afterwards.
-
-Events of staffed launches carry `launchKind: "staffed"`. Each staffed B event
-also carries `inlineBriefBytes`, the UTF-8 length of the claim's inline brief
-(0 when there was none); the text itself is never stored. Direct launches and
-older events have neither field. To compare groups of staffed launches only,
-select events with `launchKind == "staffed"`; `experimentArms` stays the
-shared daily total of every launch.
+Work Board staffing launches no longer exist: nothing assigns them a group.
+Events that earlier staffing launches wrote keep `launchKind: "staffed"`, and
+each of their group B events carries `inlineBriefBytes`, the UTF-8 length of
+the claim's inline brief (0 when there was none); the text itself was never
+stored. Direct launches and older events have neither field. Reports read
+these events unchanged, and `experimentArms` stays the shared daily total of
+every launch. To compare direct launches only, select events without a
+`launchKind`. An earlier attempt whose child is confirmed later still writes
+its one `success` event.
 
 | reasonCode | retryable | When |
 | --- | --- | --- |
@@ -445,13 +414,13 @@ no reliable Work Board card identity and follows its existing path.
 
 ## Card parent authority
 
-Set `"requireCardParentRole": true` in the verified Card template front matter to require the actual launch parent to be the current lead on the exact Work Board card, the configured manager of its tracker, or a live top-level session in the same project. This also applies to a configured Script template with an explicit card selector. Pass `--card` and `--role` once each for such a Script launch. A lead can have its own parent. Work Board scheduled and staffed starts, including emergency starts, use the same check. A real start refreshes authority before mint; a concurrent edit after that read remains possible.
+Set `"requireCardParentRole": true` in the verified Card template front matter to require the actual launch parent to be the current lead on the exact Work Board card, the configured manager of its tracker, or a live top-level session in the same project. This also applies to a configured Script template with an explicit card selector. Pass `--card` and `--role` once each for such a Script launch. A lead can have its own parent. Work Board Schedule and Start now use the same check. A real start refreshes authority before mint; a concurrent edit after that read remains possible.
 
-`card_parent_role_forbidden` is a confirmed, nonretryable refusal. Ask the card's lead to start the child. `card_parent_role_unverified` is retryable. Neither mints an admission or starts the child. Staffing retains its `gate_refused` outcome and includes the reason in the message. An unset flag in verified policy preserves existing behavior.
+`card_parent_role_forbidden` is a confirmed, nonretryable refusal. Ask the card's lead to start the child. `card_parent_role_unverified` is retryable. Neither mints an admission or starts the child. An unset flag in verified policy preserves existing behavior.
 
 ## Card-bound admissions
 
-In an enrolled project, the public `mint` method refuses with `card_admission_required` in the forbidden diagnostic. Use a verified card start through the card's lead. Existing Work Board Schedule, Start now and staffing continue through the shared builder. The parent rule checks the launch parent. Requester authority is a separate policy.
+In an enrolled project, the public `mint` method refuses with `card_admission_required` in the forbidden diagnostic. Use a verified card start through the card's lead. Existing Work Board Schedule and Start now continue through the shared builder. The parent rule checks the launch parent. Requester authority is a separate policy.
 
 A new agent child needs the one-use token and card proof persisted by the verified launch. Dispatch checks both against the launch ledger, project, parent and exact brief. A previously issued token without proof, or a token whose proof disagrees with the ledger, returns `card_admission_required`. Expiry, revocation and consumption remove the token and its proof together; existing sessions and the host top-level human exception remain available.
 
@@ -525,75 +494,46 @@ regardless of the hint value.
 | SDK input validation before entry | untagged definite SDK refusal | false |
 | Transient or opaque threads.get failure; other unclassified SDK/dependency, Git/bootstrap or process error; caller cancellation; SDK output failure; all failures after entering mint or sending spawn | untagged unknown | no automatic retry |
 
-## Work Board staffing v1
+## Removed Work Board staffing
 
-Work Board reads `profiles.list.v1 {projectId?}` to obtain the opaque effective
-catalog revision and profile summaries. The host catalog starts empty. Project
-entries replace a host entry by key; removing an override reveals the host entry.
-Ordinary admissions do not read this catalog. Read a catalog and its concrete
-tuples with `bb agent-spawn-gate profiles list [--project ID] [--json]`.
+Spawn Gate no longer starts Work Board staffing launches. These are removed:
+the methods `staffing.start.v1`, `staffing.emergency.start.v1`,
+`staffing.outcome.v1`, `staffing.capabilities.v2`, `staffing.catalog.v2`,
+`staffing.start.v2`, `staffing.emergency.start.v2` and `staffing.outcome.v2`;
+the profile and strength methods (`profiles.list.v1`,
+`profiles.settings.read`, `profiles.settings.write`, `strength.settings.read`,
+`strength.settings.write`); the `profiles` command; the profile and strength
+agent tools; and the staffing dispatch and host catalog manager settings. A
+caller of a removed method gets the host's unknown method refusal. Spawn Gate
+sends Work Board no `staffing.claim.get.v1`, `staffing.claim.get.v2` or
+`staffing.capabilities.v2` call.
 
-The settings UI changes one entry at a time by owner-only convention. BB cannot
-prove who made a settings change, and a client can call the settings endpoint
-through the plugin RPC CLI. If a settings path is exposed through
-`bb agent-spawn-gate config set`, agents can reach it just as they can reach
-`modelTiers`. The owner notice is the only signal the owner receives to detect
-such a write. There is no separate catalog CLI write command.
+Ordinary and scheduled starts and `mint` are unchanged. A start uses its own
+`ordinary:` or `schedule:` key and its own admission; it never adopts or
+re-dispatches a `staffing:` or `staffing-v2:` record.
 
-The native `spawn_gate_profile_write` tool uses the host-verified session.
-It appears in BB project sessions. For project writes, it checks that the
-session is live in that project and is the current Work Board manager of its
-sole linked tracker. It checks again after live model validation and before
-committing. Work Board must be enabled and at least 0.169.0. Spawn Gate checks
-the response shapes, the exact tracker and manager IDs, and the same unique
-tracker link on a fresh read. If any check fails, the write is refused. A
-Work Board manager change takes effect on the next verified write. There is
-no cross-plugin transaction with the final authority read. BB verifies the
-calling session. Work Board's manager assignment follows its owner-app
-convention.
+What earlier staffing launches wrote stays, with its handling unchanged:
 
-Host writes still require the separate host catalog manager configured in
-Spawn Gate plugin settings. The tool takes the effective `expectedRevision`
-and returns `stale_catalog_revision` when a newer edit changed it. Re-read the
-catalog before explicitly retrying. Profile changes and effective changes to
-the host manager setting create an audit record and an owner notice. A
-validated tuple matches the provider's live model ID and effort.
+- Receipts, admitted tuples and experiment event keys stay on disk. Startup
+  settles a receipt that a restart interrupted. No new receipt is written.
+- The periodic recovery scan and `activeCards.reconcile.v1` still bind a
+  confirmed child to its ledger row and recover its receipt to `started`. They
+  use the untagged `activeCards.settle.v1` outcomes and `taskThreadsAttach`,
+  and never start or retry a launch. An open historical round stays as it is:
+  nothing here resumes it or closes it synthetically.
+- Receipt recovery still tells the linked project's Work Board manager about a
+  model family change (`listProjects`, then `config.get` for `manager`).
+- Saved profiles, strength cells, audit rows and settings stay for rollback.
+  The project `catalogManagerThreadId` stays readable and grants nothing.
 
-Newer-version notices use an explicitly configured `familyPrefix` when the IDs
-share that prefix and have numeric version suffixes. A project model change
-notice is sent to the current verified Work Board manager. If the manager or
-verified reads are unavailable, delivery waits and is retried. Host model
-notices continue going to the configured host catalog manager.
-
-The former project `catalogManagerThreadId` is read-only legacy data and grants
-no rights on this version. The UI field is removed with the authorization
-change. An older server uses stored IDs again. Before rolling back, confirm
-that each stored project ID is empty or matches the current verified live
-Work Board manager, and restore the old server and its UI together. If the
-check fails, keep the compatible version unless the owner explicitly approves
-restoring the former policy and clearing or reassigning the differing values
-before resuming catalog writes.
-
-Only authenticated Work Board can call `staffing.start.v1`,
-`staffing.emergency.start.v1`, or `staffing.outcome.v1`. Each takes only
-`{attemptId}`. Spawn Gate reads the authoritative claim from
-`staffing.claim.get.v1`, verifies the card and launch policy, and checks the
-unchanged claim immediately before mint. Card-mode builder inputs, including
-brief text and its path citations, come from the claim. Script builders see the
-bound inputs as their matching arguments and must support those options. A
-supplied brief is materialized in a private temporary file during the Script
-builder invocation. Direct paths from the claim are never opened as brief files.
-
-Spawn Gate validates tuples on the resolved execution machine. The provider
-selector may choose an explicitly equivalent Card-mode candidate when the
-role policy establishes equal tier ceiling and effort. A Script builder must
-authorize the exact primary tuple and cannot substitute another tier without
-such a policy. `held` with `above_default_reason_required` means no admission
-or spawn was attempted. Supplying the reason creates a new revision and attempt;
-the original attempt continues to read as held. A `refused` result confirms a
-pre-admission refusal. `unknown` requires reconciliation and is not replayed.
-A `started` receipt records the confirmed child and actual tuple before the
-attachment is attempted. Attachment repair targets that child.
+Install order: install the Work Board release that stops calling the removed
+methods before this Spawn Gate. An older Work Board sweep reads
+`staffing.outcome.v1` and `staffing.outcome.v2` for attempts that are claimed,
+in progress, unknown, held or started with an unconfirmed attachment, and
+starts claimed attempts through `staffing.start.v1`. Against this Spawn Gate
+those calls get `unknown_method`, and such attempts can stay open. Disabling
+Staffing in Work Board alone does not meet this prerequisite. To roll back,
+roll back Spawn Gate first, then Work Board.
 
 ## Work Board active-card admission
 
@@ -776,26 +716,8 @@ operator writes a local grant.
   the number of such events or `not-recorded`. Those events carry no attempt ID, so they corroborate by project, parent
   and time only, and the second is not proof it was this child. No time is substituted for another or taken from now. The audit holds only these times, a limits note and digests, no raw record content.
 
-### Work Board staffing v2
+## Selection events
 
-The strength table stores one family per strength and provider. A project
-cell overrides the matching host cell. Clearing the cell inherits the host
-value. Project writes from `spawn_gate_strength_write` require the live
-Work Board manager of the linked tracker. The settings path follows the
-owner-app convention. Each effective change is audited.
-
-Work Board proposes a strength and requested effort. Live discovery resolves
-the model and the nearest supported effort at or below the requested one, or
-`none` for a model that supports only that effort. Receipt fields keep the
-model, provider and policy tier actually chosen. The explicit emergency tuple
-uses the existing policy checks.
-
-The authenticated v2 capability and readiness reads describe installed
-handlers and choices. They do not authorize a start. Enable v2 dispatch only
-after installing both peers, checking the archive reader, reconciling all
-v1 work, and clearing or migrating any legacy catalog under an approved
-transition. V1 outcome lookup remains available.
-
-`report --events` includes selection decisions and evidence times. Historical
-quota holds remain readable; pending legacy quota notices are no longer sent.
-A held start spends no token.
+`report --events` includes selection decisions and evidence times. Hold reason
+codes that earlier staffing launches and quota checks wrote still decode. A held
+start spends no token.

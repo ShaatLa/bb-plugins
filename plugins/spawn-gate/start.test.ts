@@ -11,10 +11,6 @@ import { registerGateCli } from "./cli";
 import { createMetrics } from "./metrics";
 import { type ProcessSource, type ResolveProcessSource } from "./process-source";
 import { builderEnvironment, createStart, startV2 } from "./start";
-import type { StaffedLaunch } from "./staffed-launch";
-import { createStaffing, StaffingRefusal } from "./staffing";
-import { createStaffingV2 } from "./staffing-v2";
-import { bindingV2 } from "./staffing-v2-wire";
 import { workBoardBuilderPath } from "./work-board";
 
 const oldRoleCatalog = () => Object.assign(
@@ -1361,176 +1357,6 @@ it.each([
   expect(await f.report({ projectId: f.request.projectId })).not.toHaveProperty("roleGrantEvents");
 });
 
-it("starts a staffed Card launch from its bound brief and records the child before attachment", async () => {
-  const f = await recapFixture("card", { quotaLimits: { codex: 95 }, requireCardParentRole: true }, true, true);
-  f.harness.sdk.stub("system.config", async () => ({ primaryHostId: "host_example" }));
-  f.harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "account-pool", enabled: true }] }));
-  let parentRole = "lead";
-  f.harness.sdk.stub("threads.get", async () => makeThreadResponse({
-    id: f.request.parentThreadId, projectId: f.request.projectId, environmentId: "env_example", parentThreadId: "thr_ancestor",
-  }));
-  f.harness.sdk.stub("environments.get", async () => ({ hostId: "host_example" }));
-  f.harness.sdk.stub("providers.list", async () => []);
-  const primary = { providerId: "codex", modelId: "example-model", effort: "medium" };
-  const discovery = vi.fn(async () => ({
-    models: [{ id: primary.modelId, reasoningDiscovery: "known", supportedReasoningEfforts: [{ reasoningEffort: "medium" }] }],
-  }));
-  f.harness.sdk.stub("providers.models", discovery);
-  const events: string[] = [];
-  f.harness.sdk.stub("plugins.callRpc", async ({ pluginId, method, input }: { pluginId: string; method: string; input: { key?: string; attemptId?: string } }) => {
-    if (pluginId === "account-pool") return { routing: { codex: true, claude: true }, parent: null, accepting: false, accounts: [] };
-    if (method === "listTaskThreads") return { taskThreads: [
-      { taskId: f.card.task.id, threadId: f.request.parentThreadId, role: parentRole, historicalLead: false },
-    ] };
-    if (input?.key === "manager") return { projectId: f.card.project.id, values: { manager: null } };
-    if (method === "config.get") return roleCatalog("executor");
-    if (method === "activeCards.reserve.v1") return {
-      status: "off", attemptId: input.attemptId, taskId: f.card.task.id,
-      workBoardProjectId: f.card.project.id, bbProjectId: f.request.projectId, revision: 0,
-    };
-    if (method === "taskThreadsAttach") {
-      events.push("attach");
-      return { threadId: "thr_child" };
-    }
-    throw new Error("Plugin unavailable");
-  });
-  const hooks = {
-    beforeAdmission: vi.fn(async (_launch: Parameters<StaffedLaunch["hooks"]["beforeAdmission"]>[0]) => { events.push("gate"); }),
-    child: vi.fn(() => { events.push("child"); }),
-    attached: vi.fn(),
-  };
-  const staffed: StaffedLaunch = {
-    binding: {
-      attemptId: "attempt_example", projectId: f.request.projectId, taskId: f.card.task.id,
-      roundId: "round_example", roundRevision: 1, role: "executor", parentThreadId: f.request.parentThreadId,
-      kind: "automatic", profileKey: "standard",
-      builderInputs: { task: "Build the change", brief: "Read /tmp/example/evidence.md" },
-    },
-    selected: { revision: "catalog-example", primary, equivalents: [] },
-    hooks,
-  };
-  await expect(f.start(f.request, undefined, true, staffed)).resolves.toMatchObject({ dryRun: false, threadId: "thr_child" });
-  expect(f.mint).toHaveBeenCalledWith(expect.objectContaining({ brief: expect.stringContaining("Read /tmp/example/evidence.md"), verifiedCardAdmission: true }));
-  expect(discovery).toHaveBeenCalledWith(expect.objectContaining({ providerId: "codex", hostId: "host_example", preferCached: false }));
-  expect(hooks.beforeAdmission).toHaveBeenCalledWith({ catalogRevision: "catalog-example", actual: { ...primary, tier: "standard" } });
-  expect(hooks.child).toHaveBeenCalledWith("thr_child");
-  expect(hooks.attached).toHaveBeenCalledWith(true);
-  expect(events).toEqual(["gate", "child", "attach"]);
-  parentRole = "executor";
-  const emergency: StaffedLaunch = {
-    ...staffed, binding: { ...staffed.binding, kind: "emergency", actorThreadId: f.request.parentThreadId,
-      reason: "Profile unavailable", selection: { kind: "explicit", ...primary } },
-  };
-  await expect(f.start(f.request, undefined, true, emergency)).rejects.toMatchObject({
-    code: "gate_refused", message: expect.stringContaining("card_parent_role_forbidden"),
-  });
-  expect(f.mint).toHaveBeenCalledTimes(1);
-});
-
-it("resolves a Script builder's staffed v2 tier to the discovered family version", async () => {
-  const f = await recapFixture("script");
-  const primary = { providerId: "codex", modelId: "gpt-6.2-sol", effort: "medium" };
-  f.policy.modelTiers.standard = "codex/gpt-6.1-sol";
-  f.harness.sdk.stub("threads.get", async () => makeThreadResponse({ projectId: f.request.projectId, environmentId: "env_example" }));
-  f.harness.sdk.stub("environments.get", async () => ({ hostId: "host_example" }));
-  f.harness.sdk.stub("providers.list", async () => []);
-  f.harness.sdk.stub("providers.models", async () => ({
-    models: [{ id: primary.modelId, reasoningDiscovery: "known", supportedReasoningEfforts: [{ reasoningEffort: primary.effort }] }],
-  }));
-  f.harness.sdk.stub("plugins.callRpc", async ({ method }: { method: string }) => {
-    if (method === "getTaskPlan") return { recapGate: { enabled: false, blocked: false, reason: "off",
-      recapRevision: null, approvedRecapRevision: null } };
-    if (method === "config.get") throw oldRoleCatalog();
-    return { threadId: "thr_child" };
-  });
-  const hooks = { beforeAdmission: vi.fn(async () => {}), child: vi.fn(), attached: vi.fn() };
-  const staffed: StaffedLaunch = {
-    protocol: 2, tier: "standard", expectedHostId: "host_example", hooks,
-    selectionNote: "## Provider selection\n\nProvider selection: host host_example; selected tuple: codex / gpt-6.2-sol / medium.",
-    binding: { attemptId: "attempt_example", projectId: f.request.projectId, taskId: f.card.task.id,
-      roundId: "round_example", roundRevision: 1, role: "executor", parentThreadId: f.request.parentThreadId,
-      kind: "automatic", selection: { strength: "strong", effort: "medium" }, builderInputs: { task: "Build the change" } },
-    selected: { primary, equivalents: [], revision: "catalog-example" },
-  };
-  await f.write("Bound tier.", undefined, { eligible: [{ providerId: "codex", tier: "standard" }] },
-    false, { tier: "standard", reasoningLevel: "medium" });
-  expect(await f.start(f.request, undefined, true, staffed)).toMatchObject({ dryRun: false, threadId: "thr_child" });
-  expect(f.spawn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ providerId: "codex", model: primary.modelId }));
-  expect(f.mint).toHaveBeenCalledWith(expect.objectContaining({ brief: expect.stringContaining("Bound tier.\n\n## Provider selection\n\nProvider selection:") }));
-  await f.write("Explicit model.", undefined, { eligible: [{ providerId: "codex", tier: "standard" }] },
-    false, { model: "gpt-6.1-sol", reasoningLevel: "medium" });
-  await expect(f.start(f.request, undefined, true, staffed)).rejects.toMatchObject({ reasonCode: "model_not_current" });
-  expect(f.mint).toHaveBeenCalledOnce();
-});
-
-it("selects only authorized same-ceiling and same-effort profile equivalents", async () => {
-  const f = await recapFixture("card", { roles: { executor: { tiers: ["standard", "alternate"] } } }, false, false, "{task}\n\n{roleGrants}");
-  f.policy.modelTiers.alternate = "claude-code/model-alternate";
-  f.harness.sdk.stub("threads.get", async () => makeThreadResponse({ projectId: f.request.projectId, environmentId: "env_example" }));
-  f.harness.sdk.stub("environments.get", async () => ({ hostId: "host_example" }));
-  const primary = { providerId: "codex", modelId: "example-model", effort: "medium" };
-  const equivalent = { providerId: "claude-code", modelId: "model-alternate", effort: "medium" };
-  f.harness.sdk.stub("providers.models", async ({ providerId }: { providerId: string }) => ({
-    models: [{ id: providerId === primary.providerId ? primary.modelId : equivalent.modelId, reasoningDiscovery: "known",
-      supportedReasoningEfforts: [{ reasoningEffort: "medium" }] }],
-  }));
-  f.harness.sdk.stub("providers.list", async () => [primary, equivalent].map(tuple => ({
-    id: tuple.providerId, pluginId: `provider-${tuple.providerId}`,
-  })));
-  f.harness.sdk.stub("system.providerStates", async () => ({ providers: [primary, equivalent].map(row => ({ providerId: row.providerId, status: "ready" })) }));
-  f.harness.sdk.stub("plugins.callRpc", async ({ method }: { method: string }) => {
-    if (method === "config.get") return roleCatalog("executor");
-    if (method === "taskThreadsAttach") return { threadId: "thr_child" };
-    if (method === "limits.preferred.v1") {
-      const row = { providerId: equivalent.providerId, route: "direct", state: "ready", score: 1, observedAt: Date.now() - 10, validUntil: Date.now() + 10000 };
-      return { version: 1, hostId: "host_example", now: Date.now(), preferred: row, providers: [row] };
-    }
-    throw new Error("Unavailable");
-  });
-  const hook = vi.fn();
-  const staffed: StaffedLaunch = {
-    binding: {
-      attemptId: "attempt_example", projectId: f.request.projectId, taskId: f.card.task.id,
-      roundId: "round_example", roundRevision: 1, role: "executor", parentThreadId: f.request.parentThreadId,
-      kind: "automatic", profileKey: "standard", builderInputs: { task: "Build the change" },
-    },
-    selected: { revision: "catalog-example", primary, equivalents: [{ ...equivalent, effort: "high" }] },
-    hooks: { beforeAdmission: hook, child: () => {}, attached: () => {} },
-  };
-  await expect(f.start(f.request, undefined, true, staffed)).resolves.toMatchObject({ threadId: "thr_child" });
-  expect(hook).toHaveBeenLastCalledWith(expect.objectContaining({ actual: { ...primary, tier: "standard" } }));
-  staffed.selected.equivalents = [equivalent];
-  await expect(f.start(f.request, undefined, true, staffed)).resolves.toMatchObject({ threadId: "thr_child" });
-  expect(hook).toHaveBeenLastCalledWith(expect.objectContaining({ actual: { ...equivalent, tier: "alternate" } }));
-  expect(f.mint).toHaveBeenLastCalledWith(expect.objectContaining({ brief: expect.stringContaining("Selected tuple: claude-code") }));
-  f.harness.sdk.stub("system.providerStates", async () => { throw new Error("temporarily unavailable"); });
-  f.harness.sdk.stub("plugins.callRpc", async ({ method }: { method: string }) => {
-    if (method === "config.get") return roleCatalog("executor");
-    if (method === "taskThreadsAttach") return { threadId: "thr_child" };
-    throw new Error("Unavailable");
-  });
-  await expect(f.start(f.request, undefined, true, staffed)).resolves.toMatchObject({ threadId: "thr_child" });
-  expect(hook).toHaveBeenLastCalledWith(expect.objectContaining({ actual: { ...primary, tier: "standard" } }));
-
-  const local = { providerId: "local-models", modelId: "local/example/model:Q4", effort: "medium" };
-  f.policy.modelTiers.standard = `local-models/${local.modelId}`;
-  staffed.selected.primary = local;
-  staffed.selected.equivalents = [];
-  f.harness.sdk.stub("system.config", async () => ({ primaryHostId: "host_example" }));
-  f.harness.sdk.stub("providers.models", async () => ({ models: [{ id: local.modelId, reasoningDiscovery: "known", supportedReasoningEfforts: [{ reasoningEffort: "medium" }] }] }));
-  let free = false;
-  f.harness.sdk.stub("plugins.callRpc", async ({ method }: { method: string }) => {
-    if (method === "config.get") return roleCatalog("executor");
-    if (method === "taskThreadsAttach") return { threadId: "thr_child" };
-    if (method === "localModelReadiness" && free) return { ok: true, data: { state: "ready", reasonCode: null } };
-    throw new Error("Unavailable");
-  });
-  await expect(f.start(f.request, undefined, true, staffed)).rejects.toMatchObject({ reasonCode: "capacity_unavailable" });
-  free = true;
-  await expect(f.start(f.request, undefined, true, staffed)).resolves.toMatchObject({ threadId: "thr_child" });
-  expect(hook).toHaveBeenLastCalledWith(expect.objectContaining({ actual: { ...local, tier: "standard" } }));
-});
-
 const pendingRecap = {
   enabled: true, blocked: true, reason: "recap_not_approved", recapRevision: 3, approvedRecapRevision: 2,
 };
@@ -1969,6 +1795,27 @@ it.each(["cap held", "lost reply"] as const)("reuses reserve-pending identity af
   expect(f.spawn).toHaveBeenCalledTimes(1);
 });
 
+// Reference digests computed with the previous release's start path. A changed digest would strand
+// every reserved launch that has to replay under the same request.
+it.each([
+  { kind: "ordinary", workBoardLaunchId: undefined, digest: "52d6917aa520fdd71e9001a2b411b1a7de32322e4e860ff2c9597d8819dd6681" },
+  { kind: "schedule", workBoardLaunchId: "9d1d5837-9e6d-4335-be89-75771ad796bf", digest: "b9a6a8eed0290f332c2e96a4ab146cac9025c385bef38d42413d561d1399acef" },
+])("keeps the request digest of a $kind start", async ({ kind, workBoardLaunchId, digest }) => {
+  const f = await recapFixture("script", {}, true);
+  f.harness.sdk.stub("plugins.callRpc", async ({ method, input }: {
+    method: string; input: { attemptId: string; threadId?: string };
+  }) => {
+    if (method === "config.get") return roleCatalog("executor");
+    const scope = { attemptId: input.attemptId, taskId: f.card.task.id, workBoardProjectId: f.card.project.id,
+      bbProjectId: f.request.projectId, reservationId: "reservation-a", slot: "new" };
+    if (method === "activeCards.settle.v1") return { ...scope, status: "attached", threadId: input.threadId };
+    return { ...scope, status: "reserved", threadId: null };
+  });
+  expect(await f.v2({ args: f.argsFor("executor"), workBoardLaunchId })).toMatchObject({ outcome: "success" });
+  expect(f.bb.storage.database().prepare("SELECT local_id, request_digest FROM active_card_launches_v1").all())
+    .toEqual([{ local_id: expect.stringMatching(new RegExp(`^${kind}:`)), request_digest: digest }]);
+});
+
 it("requires a verified Card parent only for a project that opts in", async () => {
   const f = await recapFixture("card", { requireCardParentRole: true });
   let ancestor: string | null = "thr_ancestor";
@@ -2092,219 +1939,31 @@ it("refuses an enrolled Script launch without a declared card before mint", asyn
 });
 
 // The A/B task IDs: task_a falls in group B and task_b in group A.
-async function staffedExperiment(taskId: "task_a" | "task_b", inline = "Read /tmp/example/évidence.md") {
-  const f = await recapFixture("card", { quotaLimits: { codex: 95 }, requireCardParentRole: true }, true, true,
-    "{task}\n\n## Boundary\n{boundary}\n\n## Consumers\n{consumers}");
-  const card = { ...f.card, task: { ...f.card.task, id: taskId } };
-  await f.setCard(card);
-  f.harness.sdk.stub("system.config", async () => ({ primaryHostId: "host_example" }));
-  f.harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "account-pool", enabled: true }, { id: "work-board", enabled: true }] }));
-  f.harness.sdk.stub("threads.get", async () => makeThreadResponse({
-    id: f.request.parentThreadId, projectId: f.request.projectId, environmentId: "env_example", parentThreadId: "thr_ancestor",
-  }));
-  f.harness.sdk.stub("environments.get", async () => ({ hostId: "host_example" }));
-  f.harness.sdk.stub("providers.list", async () => []);
-  const primary = { providerId: "codex", modelId: "example-model", effort: "medium" };
-  f.harness.sdk.stub("providers.models", async () => ({
-    models: [{ id: primary.modelId, reasoningDiscovery: "known", supportedReasoningEfforts: [{ reasoningEffort: "medium" }] }],
-  }));
-  const state = { reserve: "off" as "off" | "held", spawnFails: false, claim: undefined as unknown };
-  f.harness.sdk.stub("plugins.callRpc", async ({ pluginId, method, input }: { pluginId: string; method: string; input: { key?: string; attemptId?: string } }) => {
-    if (pluginId === "account-pool") return { routing: { codex: true, claude: true }, parent: null, accepting: false, accounts: [] };
-    if (method === "listTaskThreads") return { taskThreads: [{ taskId: card.task.id, threadId: f.request.parentThreadId, role: "lead", historicalLead: false }] };
-    if (input?.key === "manager") return { projectId: card.project.id, values: { manager: null } };
+// An ordinary start and a record left by a removed staffed launch of the same card stay apart.
+it("leaves an earlier staffed launch record alone and starts under its own ordinary key", async () => {
+  const f = await recapFixture("script", {}, true);
+  const db = f.bb.storage.database();
+  const old = { local_id: "staffing:attempt_old", attempt_id: "attempt_old", task_id: f.card.task.id, bb_project_id: f.request.projectId,
+    parent_thread_id: f.request.parentThreadId, role: "executor", request_digest: "digest-old", card_key: f.card.task.key,
+    source_branch: "main", source_commit: "a".repeat(40), phase: "reserve_pending" };
+  db.prepare(`INSERT INTO active_card_launches_v1 (${Object.keys(old).join(", ")}) VALUES (${Object.keys(old).map(() => "?").join(", ")})`).run(...Object.values(old));
+  const read = () => db.prepare("SELECT * FROM active_card_launches_v1 WHERE local_id = 'staffing:attempt_old'").get();
+  const before = read();
+  const attempts: string[] = [];
+  f.harness.sdk.stub("plugins.callRpc", async ({ method, input }: { method: string; input: { attemptId: string; threadId?: string } }) => {
     if (method === "config.get") return roleCatalog("executor");
-    if (method === "staffing.claim.get.v1" || method === "staffing.claim.get.v2") return state.claim;
-    if (method === "staffing.capabilities.v2") return { protocol: 2, methods: ["staffing.claim.get.v2"] };
-    if (method === "activeCards.inspect.v1") return { taskId: card.task.id, workBoardProjectId: card.project.id,
-      bbProjectId: f.request.projectId, status: "ok", limit: null, occupied: 0, revision: 0, verified: true, admission: "off" };
-    if (method === "activeCards.reserve.v1") return state.reserve === "held"
-      ? { status: "held", reasonCode: "project_active_card_limit", message: "Full.", retryable: true, occupied: 1, limit: 1 }
-      : { status: "off", attemptId: input.attemptId, taskId: card.task.id, workBoardProjectId: card.project.id, bbProjectId: f.request.projectId, revision: 0 };
-    if (method === "taskThreadsAttach") return { threadId: "thr_child" };
-    throw new Error("Plugin unavailable");
+    attempts.push(input.attemptId);
+    const scope = { attemptId: input.attemptId, taskId: f.card.task.id, workBoardProjectId: f.card.project.id,
+      bbProjectId: f.request.projectId, reservationId: "reservation-new", slot: "new" };
+    if (method === "activeCards.settle.v1") return { ...scope, status: "attached", threadId: input.threadId };
+    return { ...scope, status: "reserved", threadId: null };
   });
-  const spawn = f.spawn;
-  spawn.mockImplementation(async () => {
-    if (state.spawnFails) throw new Error("transport lost");
-    return makeThreadResponse({ id: "thr_child" });
-  });
-  const hooks = { beforeAdmission: vi.fn(async (_launch: unknown) => {}), child: vi.fn(), attached: vi.fn() };
-  const binding = (attemptId: string, extra: Record<string, unknown> = {}) => ({
-    attemptId, projectId: f.request.projectId, taskId: card.task.id, roundId: "round_example", roundRevision: 1,
-    role: "executor" as const, parentThreadId: f.request.parentThreadId, kind: "automatic" as const, profileKey: "standard",
-    builderInputs: { task: "Build the change", brief: inline, boundary: "Only the example", consumers: "The CLI",
-      planPart: { selector: "Build", planVersion: 3 }, ...extra },
-  });
-  const launch = (attemptId: string, extra: Record<string, unknown> = {}, override: Partial<StaffedLaunch> = {}): StaffedLaunch =>
-    ({ binding: binding(attemptId, extra), selected: { revision: "catalog-example", primary, equivalents: [] }, hooks, ...override }) as StaffedLaunch;
-  const events = async () => (await f.report({ events: true })).experimentEvents ?? [];
-  const markers = () => f.bb.storage.database().prepare("SELECT attempt_key, recordedAt FROM gate_staffed_experiment_v1").all();
-  return { ...f, card, state, hooks, binding, launch, events, markers, primary };
-}
-
-it.each([
-  { taskId: "task_a" as const, arm: "B" as const, part: true },
-  { taskId: "task_b" as const, arm: "A" as const, part: true },
-  { taskId: "task_a" as const, arm: "B" as const, part: false },
-  { taskId: "task_b" as const, arm: "A" as const, part: false },
-])("assigns a staffed launch to $arm (plan part: $part) and records exactly one event once its child is confirmed", async ({ taskId, arm, part }) => {
-  const f = await staffedExperiment(taskId);
-  const extra = part ? {} : { planPart: undefined };
-  const launch = f.launch("attempt_example", extra);
-  // Holds before admission start nothing, however often they repeat.
-  f.state.reserve = "held";
-  for (let attempt = 0; attempt < 3; attempt++) {
-    await expect(f.start(f.request, undefined, true, launch)).rejects.toMatchObject({ reasonCode: "project_active_card_limit" });
-  }
-  expect(await f.events()).toEqual([]);
-  expect(f.markers()).toEqual([{ attempt_key: "staffing:attempt_example", recordedAt: null }]);
-  f.state.reserve = "off";
-  await expect(f.start(f.request, undefined, true, launch)).resolves.toMatchObject({ threadId: "thr_child" });
-  const inlineBytes = Buffer.byteLength("Read /tmp/example/évidence.md");
-  expect(inlineBytes).toBeGreaterThan("Read /tmp/example/évidence.md".length);
-  expect(await f.events()).toEqual([{
-    timestamp: expect.any(String), projectId: f.request.projectId, arm, card: "EXA-1", planPartRequested: part, reason: "success",
-    childThreadId: "thr_child", launchKind: "staffed", ...(arm === "B" ? { inlineBriefBytes: inlineBytes } : {}),
-  }]);
-  // A repeat finds the child and records nothing more.
-  await expect(f.start(f.request, undefined, true, launch)).rejects.toThrow("already has a child");
-  expect(await f.events()).toHaveLength(1);
+  expect(await f.v2({ args: f.argsFor("executor") })).toMatchObject({ outcome: "success" });
+  expect(attempts).not.toContain("attempt_old");
+  expect(read()).toEqual(before);
+  expect(db.prepare("SELECT local_id FROM active_card_launches_v1 ORDER BY rowid").all())
+    .toEqual([{ local_id: "staffing:attempt_old" }, { local_id: expect.stringMatching(/^ordinary:/) }]);
   expect(f.spawn).toHaveBeenCalledOnce();
-  const { brief, experiment } = f.mint.mock.calls[0][0] as { brief: string; experiment?: unknown };
-  expect(experiment).toBeUndefined();
-  const treated = arm === "B" && part;
-  expect(brief.includes("## Routing\nBuild the change")).toBe(treated);
-  expect(brief.includes("Read /tmp/example/évidence.md")).toBe(!treated);
-  expect(brief).toContain("## Boundary\nOnly the example");
-  expect(brief).toContain("## Consumers\nThe CLI");
-  expect(brief.includes("plan show EXA-1 --version 3 --section 'Build'")).toBe(part);
-  const report = await f.report({ events: true });
-  expect(report.projects[0].experimentArms).toEqual([{ arm, planPartRequested: part, starts: 1, refusals: 0 }]);
-});
-
-it("keeps the group-A staffed brief identical to the brief of a launch outside the experiment", async () => {
-  const f = await staffedExperiment("task_b");
-  const dry = () => f.start({ ...f.request, dryRun: true }, undefined, true, f.launch("attempt_dry"));
-  const inside = await dry();
-  Object.assign(f.policy, { planPartExperimentRole: "" });
-  const outside = await dry();
-  expect(inside.dryRun && outside.dryRun && inside.build.brief).toBe(outside.dryRun && outside.build.brief);
-  expect(await f.events()).toEqual([]);
-  expect(f.markers()).toEqual([]);
-});
-
-it("records a confirmed no-start refusal once and counts it in the group totals", async () => {
-  const f = await staffedExperiment("task_a");
-  f.hooks.beforeAdmission.mockRejectedValue(new StaffingRefusal("stale_claim", "The claim changed."));
-  await expect(f.start(f.request, undefined, true, f.launch("attempt_refused"))).rejects.toMatchObject({ code: "stale_claim" });
-  expect(await f.events()).toEqual([expect.objectContaining({
-    arm: "B", reason: "admission_error", childThreadId: null, launchKind: "staffed", inlineBriefBytes: expect.any(Number),
-  })]);
-  expect(f.mint).not.toHaveBeenCalled();
-  expect((await f.report({})).projects[0].experimentArms).toEqual([{ arm: "B", planPartRequested: true, starts: 0, refusals: 1 }]);
-});
-
-it("counts a launch whose reply was lost and an unknown launch found later, each once", async () => {
-  const f = await staffedExperiment("task_b");
-  f.hooks.child.mockImplementation(() => { throw new Error("reply lost"); });
-  await expect(f.start(f.request, undefined, true, f.launch("attempt_lost"))).rejects.toThrow("reply lost");
-  expect(await f.events()).toEqual([expect.objectContaining({ reason: "success", childThreadId: "thr_child", arm: "A" })]);
-  // Its attachment is still pending; settle it so the same card can launch again.
-  expect(f.ledger!.transition("staffing:attempt_lost", "child_confirmed", "attached")).toBe(true);
-  f.state.spawnFails = true;
-  const unknown = f.launch("attempt_unknown");
-  await expect(f.start(f.request, undefined, true, unknown)).rejects.toThrow("transport lost");
-  expect(await f.events()).toHaveLength(1);
-  // Reconciliation later confirms the child: the one event appears, and confirming again adds nothing.
-  expect(f.ledger!.recordChild("staffing:attempt_unknown", "thr_found")).toBe(true);
-  expect(f.ledger!.recordChild("staffing:attempt_unknown", "thr_found")).toBe(true);
-  expect((await f.events()).map(event => event.childThreadId)).toEqual(["thr_found", "thr_child"]);
-  // A replay of the old attempt after the release keeps its group and writes no second row.
-  f.bb.storage.database().exec("DELETE FROM gate_experiment_events");
-  f.ledger!.recordChild("staffing:attempt_unknown", "thr_found");
-  expect(await f.events()).toEqual([]);
-  expect((await f.report({})).projects[0].experimentArms).toEqual([{ arm: "A", planPartRequested: true, starts: 2, refusals: 0 }]);
-});
-
-it("separates staffed events from direct launches that share a day", async () => {
-  const f = await staffedExperiment("task_a");
-  await f.start(f.request, undefined, true, f.launch("attempt_mixed"));
-  await f.start({ ...f.request, args: f.argsFor("executor", true) });
-  const events = await f.events();
-  expect(events.map(event => [event.launchKind, event.inlineBriefBytes])).toEqual([[undefined, undefined], ["staffed", expect.any(Number)]]);
-  expect(events.filter(event => event.launchKind === "staffed")).toHaveLength(1);
-  expect((await f.report({})).projects[0].experimentArms).toEqual([{ arm: "B", planPartRequested: true, starts: 2, refusals: 0 }]);
-  expect(f.mint.mock.calls[1][0]).toMatchObject({ experiment: { arm: "B", card: "EXA-1", planPartRequested: true } });
-});
-
-const workBoardCaller = () => ({
-  experimental_caller: { kind: "plugin" as const, pluginId: "work-board" },
-  experimental_signal: new AbortController().signal,
-});
-
-it("records one staffed event through the real v1 handler across a hold, a repeat and a restart", async () => {
-  const f = await staffedExperiment("task_a");
-  const db = f.bb.storage.database();
-  const launch = f.launch("attempt_v1");
-  f.state.claim = { status: "ready", binding: launch.binding };
-  const open = () => createStaffing(f.bb, db, async (binding, hooks, signal) => {
-    await f.start(f.request, signal, true, { binding, hooks, selected: launch.selected } as StaffedLaunch);
-  });
-  const input = { attemptId: "attempt_v1" };
-  f.state.reserve = "held";
-  const held = await open().start("automatic", input, workBoardCaller());
-  expect(held).toMatchObject({ status: "held", reasonCode: "project_active_card_limit" });
-  expect(await f.events()).toEqual([]);
-  f.state.reserve = "off";
-  const started = await open().start("automatic", input, workBoardCaller());
-  expect(started).toMatchObject({ status: "started", threadId: "thr_child" });
-  expect(await open().start("automatic", input, workBoardCaller())).toEqual(started);
-  expect(await f.events()).toEqual([expect.objectContaining({ arm: "B", reason: "success", childThreadId: "thr_child", launchKind: "staffed" })]);
-  expect(f.spawn).toHaveBeenCalledOnce();
-});
-
-it("records one staffed event through the real v2 handler, including a lost response and a restart", async () => {
-  const f = await staffedExperiment("task_b");
-  const db = f.bb.storage.database();
-  const launch = f.launch("attempt_v2");
-  const { profileKey: _unused, ...fields } = launch.binding as typeof launch.binding & { profileKey: string };
-  const claim = bindingV2.parse({ ...fields, kind: "automatic", selection: { strength: "strong", effort: "high" } });
-  f.state.claim = { status: "ready", binding: claim };
-  let loseReply = true;
-  const open = () => createStaffingV2(f.bb, db, async (binding, hooks, signal) => {
-    await f.start(f.request, signal, true, {
-      protocol: 2, binding, tier: "standard", selected: launch.selected,
-      hooks: {
-        async beforeAdmission(result, placement) {
-          await hooks.beforeAdmission({ actual: { ...result.actual, familyKey: null }, catalogRevision: null,
-            selectionReason: "Test", expectedHostId: placement?.hostId, expectedEnvironmentId: placement?.environmentId });
-        },
-        child: (threadId, placement) => hooks.child({ threadId, hostId: placement?.hostId ?? null, environmentId: placement?.environmentId ?? null }),
-        attached: confirmed => hooks.attached(confirmed ? "confirmed" : "unconfirmed"),
-      },
-    } as StaffedLaunch);
-    if (loseReply) throw new Error("reply lost");
-  }, () => true, () => false);
-  const input = { attemptId: "attempt_v2" };
-  const first = await open().start("automatic", input, workBoardCaller());
-  expect(first).toMatchObject({ status: "started", threadId: "thr_child" });
-  loseReply = false;
-  expect(await open().start("automatic", input, workBoardCaller())).toEqual(first);
-  expect(await open().outcome(input, workBoardCaller())).toEqual(first);
-  expect(await f.events()).toEqual([expect.objectContaining({ arm: "A", reason: "success", childThreadId: "thr_child", launchKind: "staffed" })]);
-  expect(f.spawn).toHaveBeenCalledOnce();
-});
-
-it("keeps a bound child and its first-seen time when the staffed event write fails", async () => {
-  const f = await staffedExperiment("task_b");
-  const db = f.bb.storage.database();
-  db.exec("CREATE TRIGGER fail_staffed_event BEFORE INSERT ON gate_experiment_events BEGIN SELECT RAISE(ABORT, 'fixture failure'); END");
-  await expect(f.start(f.request, undefined, true, f.launch("attempt_swallowed"))).resolves.toMatchObject({ threadId: "thr_child" });
-  expect(await f.events()).toEqual([]);
-  expect(f.ledger!.get("staffing:attempt_swallowed")).toMatchObject({ childId: "thr_child", childAt: expect.any(String) });
-  expect(f.markers()).toEqual([{ attempt_key: "staffing:attempt_swallowed", recordedAt: null }]);
-  // The server's recovery pass writes the missing event from this row (see the server test).
 });
 
 it("closes an approved unknown launch in the same activation after a real start was refused by the card's fence", async () => {

@@ -2,8 +2,6 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { definePluginApp, UrlLink, useRpc } from "@get-bb/plugin-sdk/app";
 import type { rpcContract } from "./server";
 import { GateActivity } from "./activity";
-import { StrengthSettings } from "./strength-settings";
-import { ProfileSettings } from "./profile-settings";
 import { invalidBranch, isBuilderBranch } from "./branch";
 import { Button } from "./components/ui/button";
 import { Icon } from "./components/ui/icon";
@@ -87,7 +85,6 @@ function GateProjectView({ showActivity = false }: { showActivity?: boolean }) {
   const [error, setError] = useState("");
   const [saveError, setSaveError] = useState("");
   const [savingGate, setSavingGate] = useState(false);
-  const [savingProfile, setSavingProfile] = useState(false);
   const writes = useRef(Promise.resolve());
   const save = useCallback((projectId: string, values: Partial<Values>) => {
     const update = () => setProjects(current => current!.map(p => p.id === projectId ? { ...p, values: { ...p.values, ...values } } : p));
@@ -112,7 +109,7 @@ function GateProjectView({ showActivity = false }: { showActivity?: boolean }) {
   }, [rpc]);
   const project = projects?.find(p => p.id === selected);
   const projectSelect = project && projects && (
-    <Select value={selected} onValueChange={setSelected} disabled={savingProfile || projects.length === 1}>
+    <Select value={selected} onValueChange={setSelected} disabled={projects.length === 1}>
       <SelectTrigger aria-label="Project" className="h-8 w-56 max-w-full text-xs">
         <SelectValue />
       </SelectTrigger>
@@ -155,8 +152,6 @@ function GateProjectView({ showActivity = false }: { showActivity?: boolean }) {
       {showActivity && <SettingsWithControl label="Enable Spawn Gate">{gateSwitch}</SettingsWithControl>}
     </SettingsSection>
     <p role="alert" className="text-xs text-destructive empty:hidden">{saveError}</p>
-    {!showActivity && <StrengthSettings projectId={selected} />}
-    {!showActivity && <ProfileSettings key={selected} projectId={selected} onBusyChange={setSavingProfile} />}
     {showActivity ? <>
       <GateActivity key={selected} projectId={selected} days={days} onDaysChange={setDays} />
       <details className="group">
