@@ -66,6 +66,10 @@ function Holders({ data, onOpenCard }: { data: Data; onOpenCard?: (key: string) 
   );
 }
 
+function Unresolved({ data }: { data: Data }) {
+  return <>{data.unresolved?.map(item => <p key={item.taskId} className="text-xs text-muted-foreground">{item.key} · {item.threadId}: {item.reason}. {item.recovery}</p>)}</>;
+}
+
 const summary = (data: Data) => `${data.count}${data.limit === null ? "" : ` of ${data.limit}`} active`;
 
 /** The top bar's section for a project: how many cards hold a slot, who they are, and the limit itself. */
@@ -94,6 +98,7 @@ export function ActiveLimitMenu({ projectId, labelClassName }: { projectId: stri
           setOpen(false);
           navigation.go({ kind: "task", taskKey });
         }} />
+        <Unresolved data={data} />
         <LimitEditor data={data} busy={busy} save={save} />
         {data.limit !== null && !data.enablement.allowed ? <p className="text-muted-foreground">Starts through Spawn Gate are held while Spawn Gate does not support slot reservation.</p> : null}
         {message ? <p role="alert" className="text-destructive">{message}</p> : null}
@@ -126,6 +131,7 @@ export function ActiveLimitSettings({ projectId }: { projectId: string }) {
           {data.limit !== null && !data.enablement.allowed ? <p className="text-xs text-muted-foreground">Starts through Spawn Gate are held while Spawn Gate does not support slot reservation.</p> : null}
           {message ? <p role="alert" className="text-xs text-destructive">{message}</p> : null}
           <Holders data={data} />
+          <Unresolved data={data} />
           {data.holders.filter((holder) => holder.reservation === "unknown" && holder.reservationId).map((holder) => (
             <div key={holder.taskId} className="flex items-center justify-between gap-2 text-xs">
               <span>{holder.key}: a launch has an unknown outcome and keeps its slot.</span>

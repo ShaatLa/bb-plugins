@@ -19,14 +19,17 @@ type Snapshot = { thread: Thread | null; known: boolean; turnId: string | null; 
  * `attributed` (a matching claim, the accepted request's dispatch marker or the child's own spawn input names this card), `elsewhere` (another card), `none` (the turn is verified to carry no
  * identity of this card), `idle` (not executing), `pending` (an attached child that is not executing but whose authenticated original spawn request is still outstanding or unreadable: it may be about to work on this card) or `unknown` (an unreadable or raced view of a session that may be executing).
  */
-export type LinkAttribution = "attributed" | "elsewhere" | "none" | "idle" | "unknown" | "pending";
-export type OccupancySample = { link: TaskThread; thread: Thread | null; revision: number; focusRevision: number; attribution: LinkAttribution };
+export type LinkAttribution = "attributed" | "elsewhere" | "none" | "idle" | "unknown" | "pending" | "pending-confirmed";
+export type OccupancySample = { link: TaskThread; thread: Thread | null; revision: number; focusRevision: number; attribution: LinkAttribution; readFailed?: boolean; turnIdentifiable?: boolean };
 /**
  * What the host's typed background rows say about one thread: the active commands and workflows, each joined to its origin turn's card focus. `focus` is the card the origin turn was positively
  * on (an exact explicit claim for that turn, or the accepted request's dispatch marker), `null` when the turn is verified to name no card, `"unknown"` when that could not be read.
  */
 export type BackgroundView = {
   readable: boolean; revision: number; focusRevision: number;
+  /** Current host counts, independent of the bounded timeline. */
+  liveCount?: number;
+  unrepresentedCount?: number;
   /** The returned window covers the whole thread: a row that is not listed has ended. Otherwise a missing row proves nothing. */
   complete: boolean;
   /** Source items the host reports as terminal (exact evidence that a row ended), read only when the window does not cover the thread. */
@@ -50,13 +53,20 @@ export function activityService(bb: BbPluginApi, store: TasksApiStore) {
   const db = bb.storage.database();
   const reads = readsByHost.get(bb) ?? readsByHost.set(bb, createActivityReads<Thread>()).get(bb)!;
   const readAccepted = async (threadId: string): Promise<AcceptedTurn | null> => {
-    const events = await bb.sdk.threads.events.list({ threadId, types: ["turn/input/accepted", "turn/completed"], order: "desc", limit: "1" });
-    const event = events[0];
-    if (event?.type !== "turn/input/accepted" || event.scope.kind !== "turn") return null;
-    const accepted = z.object({ clientRequestId: z.string() }).safeParse(event.data);
-    const requestId = accepted.success ? accepted.data.clientRequestId : null;
-    // Keep only small parsed identity; the raw event is dropped.
-    return { seq: event.seq, turnId: event.scope.turnId, requestId, claimKey: requestId === null ? null : JSON.stringify([event.scope.turnId, requestId]) };
+    const events = await bb.sdk.threads.events.list({ threadId, types: ["turn/input/accepted", "turn/started", "turn/completed"], order: "desc", limit: "50" });
+    let started: AcceptedTurn | null = null;
+    for (const event of events) {
+      if (event.scope.kind !== "turn") continue;
+      if (event.type === "turn/completed") break;
+      if (started && event.scope.turnId !== started.turnId) break;
+      if (event.type === "turn/input/accepted") {
+        const accepted = z.object({ clientRequestId: z.string() }).safeParse(event.data);
+        const requestId = accepted.success ? accepted.data.clientRequestId : null;
+        return { seq: event.seq, turnId: event.scope.turnId, requestId, claimKey: JSON.stringify([event.scope.turnId, requestId]) };
+      }
+      if (event.type === "turn/started" && !started) started = { seq: event.seq, turnId: event.scope.turnId, requestId: null, claimKey: JSON.stringify([event.scope.turnId, null]) };
+    }
+    return started;
   };
   const latestTurn = async (threadId: string) => (await readAccepted(threadId))?.claimKey ?? null;
   const readDispatch = async (threadId: string, accepted: AcceptedTurn & { requestId: string }) => {
@@ -73,12 +83,18 @@ export function activityService(bb: BbPluginApi, store: TasksApiStore) {
   const invalidate = (threadId: string) => { for (const cache of [reads.threads, reads.occupancyThreads, reads.interactions, reads.queues, reads.capacity]) cache.delete(threadId); reads.accepted.delete(acceptedKey(threadId)); };
   const ACCEPTED_WINDOW = 50;
   const readAcceptedHistory = async (threadId: string): Promise<AcceptedRecord[]> => {
-    const events = await bb.sdk.threads.events.list({ threadId, types: ["turn/input/accepted"], order: "desc", limit: String(ACCEPTED_WINDOW) });
+    const events = await bb.sdk.threads.events.list({ threadId, types: ["turn/input/accepted", "turn/started"], order: "desc", limit: String(ACCEPTED_WINDOW * 2) });
     const records: AcceptedRecord[] = [];
+    const startedOnly = new Set<string>();
     for (const event of events) {
-      if (event.type !== "turn/input/accepted" || event.scope.kind !== "turn") continue;
+      if (event.scope.kind !== "turn") continue;
+      const turnId = event.scope.turnId;
+      if (event.type === "turn/started") { if (!records.some(record => record.turnId === turnId)) { records.push({ seq: event.seq, turnId, requestId: null }); startedOnly.add(turnId); } continue; }
+      if (event.type !== "turn/input/accepted") continue;
       const data = z.object({ clientRequestId: z.string() }).safeParse(event.data);
-      records.push({ seq: event.seq, turnId: event.scope.turnId, requestId: data.success ? data.data.clientRequestId : null });
+      const record = { seq: event.seq, turnId: event.scope.turnId, requestId: data.success ? data.data.clientRequestId : null };
+      const existing = records.findIndex(item => item.turnId === record.turnId);
+      if (existing < 0) records.push(record); else if (startedOnly.delete(turnId)) records[existing] = record;
     }
     return records;
   };
@@ -119,7 +135,7 @@ export function activityService(bb: BbPluginApi, store: TasksApiStore) {
     if (!start) {
       // The request may simply not be visible yet: its absence clears the wait only when complete history shows an ordinary accepted request after it.
       const ordinary = events.some((event) => event.type === "turn/input/accepted");
-      return whole ? (ordinary ? "terminal" : "pending") : "incomplete";
+      return whole ? (ordinary ? "terminal" : "pending-unconfirmed") : "incomplete";
     }
     const requestId = (start.data as { requestId: string }).requestId;
     if (accepted && requestId === accepted.requestId) return "match";
@@ -134,7 +150,7 @@ export function activityService(bb: BbPluginApi, store: TasksApiStore) {
     if (!snapshot.known) return "unknown";
     if (!thread || thread.archivedAt != null || thread.deletedAt != null) return "idle";
     // An attached child that is not executing yet is protected while its own original request is still pending, before any accepted turn.
-    if (!active(thread)) return worker && spawn?.tasks.has(taskId) && (spawn.input === "pending" || spawn.input === "incomplete") ? "pending" : "idle";
+    if (!active(thread)) return worker && spawn?.tasks.has(taskId) && (spawn.input === "pending" || spawn.input === "pending-unconfirmed" || spawn.input === "incomplete") ? (spawn.input === "pending" || (spawn.input === "pending-unconfirmed" && (thread.queuedWork === "waiting" || thread.status === "starting" || thread.status === "pending")) ? "pending-confirmed" : "pending") : "idle";
     if (snapshot.turnId === null) return "unknown";
     if (snapshot.claimKey === null) return "none";
     if (claim?.turn_id === snapshot.claimKey) return claim.task_id === taskId ? "attributed" : "elsewhere";
@@ -157,7 +173,14 @@ export function activityService(bb: BbPluginApi, store: TasksApiStore) {
         const revision = lifecycleRevision(bb, id);
         const focus = focusRevision(bb, id);
         try {
+          const thread = (await reads.limit(() => bb.sdk.threads.list({ threadIds: [id], limit: 1, includeHidden: true })))[0];
+          if (!thread || thread.id !== id) throw new Error("Thread observation unavailable");
+          if (thread.archivedAt != null || thread.deletedAt != null) { views.set(id, { readable: true, revision, focusRevision: focus, complete: true, liveCount: 0, unrepresentedCount: 0, terminal: new Set(), rows: [] }); return; }
+          if (![thread.activity.activeBackgroundCommandCount, thread.activity.activeBackgroundAgentCount, thread.activity.activeWorkflowCount].every(value => Number.isSafeInteger(value) && value >= 0)) throw new Error("Background counts unavailable");
+          const liveCount = thread.activity.activeBackgroundCommandCount + thread.activity.activeBackgroundAgentCount + thread.activity.activeWorkflowCount;
+          if (!Number.isSafeInteger(liveCount) || liveCount < 0) throw new Error("Background counts unavailable");
           const { rows, complete } = await reads.backgroundRows.get(JSON.stringify([id, revision]), () => reads.limit(() => readBackgroundRows(id)));
+          const unrepresentedCount = Math.max(0, thread.activity.activeBackgroundCommandCount - rows.filter(row => row.kind === "command").length) + Math.max(0, thread.activity.activeWorkflowCount - rows.filter(row => row.kind === "workflow").length) + thread.activity.activeBackgroundAgentCount;
           const resolved: BackgroundView["rows"] = [];
           if (rows.length) {
             let history: AcceptedRecord[] | undefined;
@@ -166,12 +189,12 @@ export function activityService(bb: BbPluginApi, store: TasksApiStore) {
             for (const row of rows) {
               const accepted = history?.find((record) => record.turnId === row.turnId);
               if (!accepted) { resolved.push({ ...row, focus: "unknown", explicit: false, stopped: false }); continue; }
-              if (accepted.requestId === null) { resolved.push({ ...row, focus: null, explicit: false, stopped: false }); continue; }
               const key = JSON.stringify([accepted.turnId, accepted.requestId]);
               // Only a claim or stop written for this very turn speaks for it; the current foreground claim is never proof for an older turn.
               if (claim?.turn_id === key) { resolved.push({ ...row, focus: claim.task_id, explicit: true, stopped: false }); continue; }
               // A stop of that turn supersedes every earlier automatic attribution of it.
               if (claim?.turn_id === `stopped:${key}`) { resolved.push({ ...row, focus: null, explicit: false, stopped: true }); continue; }
+              if (accepted.requestId === null) { resolved.push({ ...row, focus: null, explicit: false, stopped: false }); continue; }
               try {
                 const dispatched = await reads.dispatches.get(JSON.stringify([id, accepted.seq, accepted.turnId, accepted.requestId]), () => reads.limit(() => readDispatch(id, { seq: accepted.seq, turnId: accepted.turnId, claimKey: key, requestId: accepted.requestId! })));
                 resolved.push({ ...row, focus: dispatched, explicit: false, stopped: false });
@@ -180,15 +203,15 @@ export function activityService(bb: BbPluginApi, store: TasksApiStore) {
           }
           // Exact terminal evidence is read only when the window does not cover the thread: a row that dropped out of a bounded window is not thereby ended.
           let terminal: string[] = [];
-          if (!complete) { try { terminal = await reads.backgroundTerminal.get(JSON.stringify([id, revision]), () => reads.limit(() => readTerminalItems(id))); } catch { terminal = []; } }
-          views.set(id, { readable: true, revision, focusRevision: focus, complete, terminal: new Set(terminal), rows: resolved });
+          if (!complete && liveCount > 0) terminal = await reads.backgroundTerminal.get(JSON.stringify([id, revision]), () => reads.limit(() => readTerminalItems(id)));
+          views.set(id, { readable: true, revision, focusRevision: focus, complete, liveCount, unrepresentedCount, terminal: new Set(terminal), rows: resolved });
         } catch { views.set(id, { readable: false, revision, focusRevision: focus, complete: false, terminal: new Set(), rows: [] }); }
       }));
       return views;
     },
     async start(taskId: string, threadId: string): Promise<void> {
-      const workerLink = () => db.prepare<[string, string], { id: string }>(
-        `SELECT id FROM task_threads WHERE task_id=? AND thread_id=? AND ${workerAttachmentSql("task_threads")}`,
+      const workerLink = () => db.prepare<[string, string], Record<string, unknown>>(
+        `SELECT * FROM task_threads WHERE task_id=? AND thread_id=? AND ${workerAttachmentSql("task_threads")}`,
       ).get(taskId, threadId);
       const link = workerLink();
       if (!link) throw new Error("An attached worker is required");
@@ -201,7 +224,7 @@ export function activityService(bb: BbPluginApi, store: TasksApiStore) {
       if (!active(current)) throw new Error("Thread is not actively executing");
       if (await latestTurn(threadId) !== turnId) throw new Error("Current turn changed");
       store.transaction(() => {
-        if (workerLink()?.id !== link.id) throw new Error("The worker attachment changed");
+        if (JSON.stringify(workerLink()) !== JSON.stringify(link)) throw new Error("The worker attachment changed");
         db.prepare("INSERT INTO task_activity_claims(thread_id, task_id, turn_id) VALUES (?, ?, ?) ON CONFLICT(thread_id) DO UPDATE SET task_id=excluded.task_id, turn_id=excluded.turn_id").run(threadId, taskId, turnId);
         db.prepare("INSERT OR IGNORE INTO task_activity_history(task_id) VALUES (?)").run(taskId);
       });
@@ -209,14 +232,23 @@ export function activityService(bb: BbPluginApi, store: TasksApiStore) {
       invalidate(threadId);
     },
     async stop(taskId: string, threadId: string): Promise<void> {
+      const workerLink = () => db.prepare<[string, string], Record<string, unknown>>(`SELECT * FROM task_threads WHERE task_id=? AND thread_id=? AND ${workerAttachmentSql("task_threads")}`).get(taskId, threadId);
+      const link = workerLink();
+      if (!link) throw new Error("An attached worker is required");
+      if (!active(await bb.sdk.threads.get({ threadId }))) throw new Error("Thread is not actively executing");
       const readClaim = () => db.prepare<[string], { task_id: string; turn_id: string }>("SELECT task_id, turn_id FROM task_activity_claims WHERE thread_id=?").get(threadId);
       const previous = readClaim();
       if (previous && previous.task_id !== taskId) return;
       const turnId = await latestTurn(threadId);
+      if (!turnId) throw new Error("Current turn identity is unavailable");
+      if (!active(await bb.sdk.threads.get({ threadId }))) throw new Error("Thread is not actively executing");
+      if (await latestTurn(threadId) !== turnId) throw new Error("Current turn changed");
       const current = readClaim();
       if (current?.task_id !== previous?.task_id || current?.turn_id !== previous?.turn_id) return;
-      if (turnId) db.prepare("INSERT INTO task_activity_claims(thread_id, task_id, turn_id) VALUES (?, ?, ?) ON CONFLICT(thread_id) DO UPDATE SET task_id=excluded.task_id, turn_id=excluded.turn_id").run(threadId, taskId, `stopped:${turnId}`);
-      else db.prepare("DELETE FROM task_activity_claims WHERE task_id=? AND thread_id=?").run(taskId, threadId);
+      store.transaction(() => {
+        if (JSON.stringify(workerLink()) !== JSON.stringify(link)) throw new Error("The worker attachment changed");
+        db.prepare("INSERT INTO task_activity_claims(thread_id, task_id, turn_id) VALUES (?, ?, ?) ON CONFLICT(thread_id) DO UPDATE SET task_id=excluded.task_id, turn_id=excluded.turn_id").run(threadId, taskId, `stopped:${turnId}`);
+      });
       advanceFocusRevision(bb, threadId);
       invalidate(threadId);
     },
@@ -294,7 +326,7 @@ export function activityService(bb: BbPluginApi, store: TasksApiStore) {
       });
       if (samples) for (const link of links) {
         const snapshot = snapshots.get(link.threadId)!;
-        samples.push({ link, thread: snapshot.thread, revision: revisions.get(link.threadId)!, focusRevision: focusRevisions.get(link.threadId)!, attribution: "unknown" });
+        samples.push({ link, thread: snapshot.thread, revision: revisions.get(link.threadId)!, focusRevision: focusRevisions.get(link.threadId)!, attribution: "unknown", readFailed: !snapshot.known });
         // A list can be partial; an omitted ID does not prove a session absent.
         if (!snapshot.thread) { snapshot.known = false; snapshot.complete = false; }
       }
@@ -372,6 +404,7 @@ export function activityService(bb: BbPluginApi, store: TasksApiStore) {
       // Occupancy only: which links are positively on this card's work in the turn now running. The general activity state below keeps its own, wider rule.
       if (samples) for (const sample of samples) {
         const snapshot = snapshots.get(sample.link.threadId)!;
+        sample.turnIdentifiable = snapshot.claimKey !== null;
         const worker = Boolean(assignments.get(sample.link.id)?.worker);
         sample.attribution = attributionOf(sample.link.taskId, snapshot, claims.get(sample.link.threadId), spawns.get(sample.link.threadId), worker);
       }

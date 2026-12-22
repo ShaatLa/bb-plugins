@@ -30,6 +30,7 @@ export const activeLimitMethods = {
     output: z.object({
       limit: activeCardLimitSchema, revision: z.number().int().min(0), count: z.number().int().min(0), pending: z.number().int().min(0),
       overLimit: z.boolean(), verified: z.boolean(), readAt: z.string(), holders: z.array(holderSchema),
+      unresolved: z.array(z.object({ taskId: ulid, key: z.string(), threadId: z.string(), reasonCode: z.string(), reason: z.string(), recovery: z.string() }).strict()).optional(),
       enablement: z.object({ allowed: z.boolean(), reason: z.string().optional() }).strict(),
       gateAttempts: z.array(unresolvedAttemptSchema),
       audit: z.array(z.object({ id: z.number(), at: z.string(), path: z.string(), actor: z.string(), outcome: z.string(), taskKey: z.string().nullable(), occupancy: z.number().nullable(), limit: z.number().nullable(), cause: z.string() }).strict()),

@@ -5,6 +5,15 @@ import { activityService } from "../activity";
 import { computeOccupancy, readWorkFacts } from "./occupancy";
 import { registerLifecycle } from "../lifecycle";
 import { inspectAdmission, turnHoldText, turnStartCheck } from "./admission";
+
+it("keeps recovery commands intact within the turn wait budget", () => {
+  const blocker = { taskId: "task", key: "EXA-12", threadId: "thr_example", reasonCode: "focus_unavailable", reason: "x".repeat(180), recovery: "In that session run bb work-board activity start EXA-12" };
+  const text = turnHoldText({ projectId: "project", occupied: 1, limit: 3, keys: ["EXA-13"], proof: true, blocker });
+  expect(text.length).toBeLessThanOrEqual(200);
+  expect(text).toContain(blocker.key);
+  expect(text).toContain(blocker.threadId);
+  expect(text).toContain(blocker.recovery);
+});
 import { writeLimit } from "./store";
 import { dispatchMarker } from "../activity/dispatch";
 import { activeThread, stubTurns } from "./focus-fixture";
@@ -335,7 +344,7 @@ it("holds a non-owner turn that would return a paused card while an unattributed
     expect(computeOccupancy(db, project.id, unreadable.facts, unreadable.verified)).toMatchObject({ count: 1, unresolvedTaskIds: [other.id] });
     const hold = turnStartCheck(db, "thr_paused", () => unreadable);
     expect(hold).toMatchObject({ limit: 2, occupied: 1, keys: [paused.key], proof: true });
-    expect(turnHoldText(hold!)).toMatch(/could not be attributed/);
+    expect(turnHoldText(hold!)).toMatch(/Work focus unavailable/);
     // Verified off-card attribution: the turn may take the slot.
     turns.thr_unknown = { card: null } as never;
     vi.setSystemTime(Date.now() + 2_000);

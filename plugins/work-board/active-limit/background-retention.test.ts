@@ -1,16 +1,22 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { makeMessageDispatchHookContext, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
+import { advanceLifecycleRevision } from "../activity/lifecycle-revision";
+import { proofMessage } from "./gate";
+import { activeLimitMethods } from "../shared/active-limit";
+import { activityService } from "../activity";
+import { dispatchMarker } from "../activity/dispatch";
 import { registerDispatchGate } from "../attention/dispatch-gate";
 import { MANAGER } from "../attention/fixtures";
 import { MAX_PAUSE_MS } from "../shared/pause";
 import { sweepPauseSignals } from "../pause/signals";
 import { setPauseMode, startManualPause, startSignalPause } from "../pause/store";
 import { fixture as baseFixture, fixtures } from "../schedule/fixture";
-import { inspectAdmission, reserveSlot, OccupancyProofRefusal, ProjectLimitRefusal } from "./admission";
+import { inspectAdmission, automatedHold, reserveSlot, turnStartCheck, OccupancyProofRefusal, ProjectLimitRefusal } from "./admission";
 import { computeOccupancy, readWorkFacts, type CardWork, type WorkFacts } from "./occupancy";
 import { getLimit, listAudit } from "./store";
 import { stubTurns, type FixtureTurn } from "./focus-fixture";
-import { handoffTaskIds } from "./background-episodes";
+import { conservativeHeld, handoffTaskIds, observeEpisode } from "./background-episodes";
+import { leadState } from "../queue/auto-dispatch";
 
 afterEach(async () => { vi.useRealTimers(); await Promise.all(fixtures.splice(0).map((f) => f.dispose())); });
 
@@ -279,13 +285,14 @@ describe("a background row that does not qualify, and a manual pause that overla
   });
 
   it("gives no hold from the manager's row alone, and a manual or owner-question pause still keeps its own effect beside a qualifying row", async () => {
-    const { f, a } = await incident(({ f: fx, running }, lead) => {
+    const { f, a, running } = await incident(({ f: fx, running }, lead) => {
       attach(fx, lead.task.id, "thr_mgr_link", "manager");
       running.set("thr_mgr_link", 1);
       running.set("thr_exec_a", 0);
     });
     expect(pauses(f, a.task.id)).toEqual([{ signal: "background", thread_id: "thr_mgr_link", applied: 1 }]);
     expect(holds(f, a.task.id)).toBeUndefined();
+    running.set("thr_exec_a", 1);
     startSignalPause(f.db, a.task.id, "background", "thr_exec_a", "background work", true);
     await readWorkFacts(f.bb, f.store, f.tracker.id);
     expect(holds(f, a.task.id)?.reasons).toEqual(["work"]);
@@ -518,6 +525,232 @@ describe("which background episodes keep a slot: only those the host attributes 
   const read = async (f: F) => { const { facts, verified } = await readWorkFacts(f.bb, f.store, f.tracker.id); return computeOccupancy(f.db, f.tracker.id, facts, verified); };
   const lapse = () => vi.setSystemTime(Date.now() + 2_000);
 
+  it("retains conservative work when either a manager or the worker changes after the read", async () => {
+    const s = setup();
+    const a = leadOf(s.f, "A");
+    attach(s.f, a.task.id, "thr_exec_a");
+    attach(s.f, a.task.id, "thr_manager_link", "manager");
+    const next = s.f.card("Next", "todo");
+    await setLimit(s.f, 1);
+    backgroundOn(s, "thr_exec_a", null);
+    await sweepPauseSignals(s.f.bb, s.f.store);
+    const host = await readWorkFacts(s.f.bb, s.f.store, s.f.tracker.id);
+    expect(inspectAdmission(s.f.db, next.id, host.facts, host.verified).kind).toBe("full");
+    advanceLifecycleRevision(s.f.bb, "thr_manager_link");
+    expect(inspectAdmission(s.f.db, next.id, host.facts, host.verified).kind).toBe("full");
+    advanceLifecycleRevision(s.f.bb, "thr_exec_a");
+    expect(inspectAdmission(s.f.db, next.id, host.facts, host.verified).kind).toBe("full");
+  });
+
+  it("clears a conservative slot when its origin is archived despite stale host counts", async () => {
+    const s = setup();
+    const a = leadOf(s.f, "A");
+    attach(s.f, a.task.id, "thr_exec_a");
+    await setLimit(s.f, 2);
+    backgroundOn(s, "thr_exec_a", null);
+    await sweepPauseSignals(s.f.bb, s.f.store);
+    expect((await read(s.f)).count).toBe(1);
+    s.archived.add("thr_exec_a");
+    advanceLifecycleRevision(s.f.bb, "thr_exec_a");
+    lapse();
+    expect((await read(s.f)).count).toBe(0);
+  });
+
+  it("lets a paused card return despite its own unreadable background, but not a host outage", async () => {
+    const s = setup();
+    const a = leadOf(s.f, "A");
+    attach(s.f, a.task.id, "thr_exec_a");
+    await setLimit(s.f, 5);
+    backgroundOn(s, "thr_exec_a", a.task.id);
+    await sweepPauseSignals(s.f.bb, s.f.store);
+    s.host.timelineFails = true;
+    lapse();
+    const host = await readWorkFacts(s.f.bb, s.f.store, s.f.tracker.id);
+    expect(turnStartCheck(s.f.db, a.threadId, () => host)).toBeNull();
+    await s.f.call("resumeTask", { taskId: a.task.id, actor: "owner" });
+    expect(pauses(s.f, a.task.id)).toEqual([]);
+  });
+
+  it("keeps an unreadable paused card held during a complete host outage", async () => {
+    const s = setup();
+    const a = leadOf(s.f, "A");
+    attach(s.f, a.task.id, "thr_exec_a");
+    await setLimit(s.f, 5);
+    backgroundOn(s, "thr_exec_a", a.task.id);
+    await sweepPauseSignals(s.f.bb, s.f.store);
+    s.host.readFails = true;
+    lapse();
+    const host = await readWorkFacts(s.f.bb, s.f.store, s.f.tracker.id);
+    expect(turnStartCheck(s.f.db, a.threadId, () => host)).toMatchObject({ proof: true });
+    await expect(s.f.call("resumeTask", { taskId: a.task.id, actor: "owner" })).rejects.toThrow();
+    expect(pauses(s.f, a.task.id)).toHaveLength(1);
+  });
+
+  it.each(["manual", "terminal"] as const)("sweeps %s pause using fresh project facts", async kind => {
+    const s = setup();
+    const a = leadOf(s.f, "A");
+    const b = leadOf(s.f, "B");
+    attach(s.f, b.task.id, "thr_worker_b", "executor", "working");
+    s.turns.thr_worker_b = { card: b.task.id };
+    s.f.harness.sdk.stub("threads.list", async ({ threadIds }: { threadIds?: string[] }) => (threadIds ?? []).map(id => ({ ...makeThreadResponse({ id, status: id === "thr_worker_b" ? "active" : "idle", ...(id === "thr_worker_b" ? { runtime: { displayStatus: "active" } } : {}) } as never), activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: 0, activePlanModeCount: 0, activeWorkflowCount: 0 } })) as never);
+    await setLimit(s.f, 5);
+    startManualPause(s.f.db, b.task.id, "waiting", HOUR, "owner");
+    if (kind === "manual") {
+      startManualPause(s.f.db, a.task.id, "recheck", 60_000, "owner");
+      s.f.db.prepare("UPDATE task_pauses SET until=? WHERE task_id=?").run(new Date(Date.now() - 1).toISOString(), a.task.id);
+    } else {
+      attach(s.f, a.task.id, "thr_finished");
+      startSignalPause(s.f.db, a.task.id, "background", "thr_finished", "done", true);
+      s.f.db.prepare("UPDATE task_threads SET live_status='completed' WHERE thread_id='thr_finished'").run();
+    }
+    await sweepPauseSignals(s.f.bb, s.f.store);
+    expect(pauses(s.f, a.task.id)).toEqual([]);
+  });
+
+  it("returns structured unresolved diagnostics and accepts both schema versions", async () => {
+    const s = setup();
+    const a = leadOf(s.f, "A");
+    attach(s.f, a.task.id, "thr_exec_a");
+    await setLimit(s.f, 5);
+    backgroundOn(s, "thr_exec_a", a.task.id);
+    await sweepPauseSignals(s.f.bb, s.f.store);
+    s.host.timelineFails = true;
+    const value = await s.f.call("getActiveCardLimit", { projectId: s.f.tracker.id });
+    expect(value.unresolved).toEqual(expect.arrayContaining([expect.objectContaining({ taskId: a.task.id, key: a.task.key, threadId: "thr_exec_a", reasonCode: "background_unreadable" })]));
+    expect(activeLimitMethods.getActiveCardLimit.output.safeParse(value).success).toBe(true);
+    const { unresolved, ...legacy } = value;
+    expect(activeLimitMethods.getActiveCardLimit.output.safeParse(legacy).success).toBe(true);
+  });
+
+  it("ignores closed-card threads absent from a healthy host response", async () => {
+    const s = setup();
+    const done = s.f.card("Done", "done");
+    attach(s.f, done.id, "thr_deleted", "executor");
+    s.f.db.prepare("UPDATE task_threads SET live_status='completed' WHERE task_id=?").run(done.id);
+    const next = s.f.card("Next", "todo");
+    await setLimit(s.f, 5);
+    s.f.harness.sdk.stub("threads.list", async () => [] as never);
+    const host = await readWorkFacts(s.f.bb, s.f.store, s.f.tracker.id);
+    expect(inspectAdmission(s.f.db, next.id, host.facts, host.verified).kind).toBe("admitted");
+  });
+
+  it("preserves actionable diagnostic text and deduplicates by blocker identity", async () => {
+    const s = setup();
+    const a = s.f.card("A", "todo");
+    const next = s.f.card("Next", "todo");
+    attach(s.f, a.id, "thr_unknown");
+    await setLimit(s.f, 5);
+    const diag = { taskId: a.id, key: a.key, threadId: "thr_unknown", reasonCode: "focus_unavailable", reason: "Focus unavailable", recovery: `In that session run bb work-board activity start ${a.key}` };
+    for (const error of [new OccupancyProofRefusal(next.key, 0, 5, diag), new ProjectLimitRefusal(next.key, 0, 5, "resume", true, diag)]) {
+      expect(error.message).toContain(diag.threadId);
+      expect(error.message).toContain(diag.recovery);
+    }
+    expect(proofMessage("x".repeat(800)).length).toBeLessThanOrEqual(600);
+    const facts = new Map([[a.id, work({ unresolved: true, diagnostic: diag })]]);
+    const attempt = () => automatedHold(s.f.db, { taskId: next.id, path: "scheduled start", actor: "system", facts });
+    expect(attempt()).toContain(diag.threadId);
+    attempt();
+    expect(audit(s.f).filter(row => row.path === "scheduled start")).toHaveLength(1);
+    facts.set(a.id, work({ unresolved: true, diagnostic: { ...diag, threadId: "thr_other" } }));
+    expect(attempt()).toContain("thr_other");
+    expect(audit(s.f).filter(row => row.path === "scheduled start")).toHaveLength(2);
+  });
+
+  it("does not evict an active conservative hold when more pauses are observed", () => {
+    const { f } = setup();
+    for (let index = 0; index < 1100; index++) {
+      const observed = observeEpisode(f.db, { pauseId: `pause-${index}`, projectId: f.tracker.id, taskId: `task-${index}`, threadId: `thr_${index}`, link: `link-${index}`, view: { readable: true, revision: 0, focusRevision: 0, complete: false, liveCount: 1, unrepresentedCount: 1, terminal: new Set(), rows: [] } });
+      expect(observed.conservative).toBe(true);
+    }
+    expect(conservativeHeld(f.db, "pause-0", "link-0")).toBe(true);
+  });
+
+  it("clears a lead's ended background pause at capacity while its executor is working", async () => {
+    const s = setup();
+    const a = leadOf(s.f, "A");
+    attach(s.f, a.task.id, "thr_exec_a", "executor", "working");
+    await setLimit(s.f, 1);
+    backgroundOn(s, a.threadId, a.task.id);
+    s.turns.thr_exec_a = { turnId: "executor-turn", requestId: "executor-request", card: a.task.id };
+    s.f.harness.sdk.stub("threads.list", async ({ threadIds }: { threadIds?: string[] }) => (threadIds ?? []).map(id => ({
+      ...makeThreadResponse({ id, status: id === "thr_exec_a" ? "active" : "idle", ...(id === "thr_exec_a" ? { runtime: { displayStatus: "active" } } : {}) } as never),
+      activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: s.running.get(id) ?? 0, activePlanModeCount: 0, activeWorkflowCount: 0 },
+    })) as never);
+    await sweepPauseSignals(s.f.bb, s.f.store);
+    expect(pauses(s.f, a.task.id).some(row => row.thread_id === a.threadId)).toBe(true);
+    expect((await read(s.f)).holders.find(holder => holder.taskId === a.task.id)?.reasons).toContain("work");
+    s.running.set(a.threadId, 0);
+    s.rows.set(a.threadId, []);
+    lapse();
+    await sweepPauseSignals(s.f.bb, s.f.store);
+    expect(pauses(s.f, a.task.id)).toEqual([]);
+    expect((await read(s.f)).holders.find(holder => holder.taskId === a.task.id)?.reasons).toContain("work");
+    expect(await send(s.hook, a.threadId, [report("thr_exec_a")])).toEqual({ action: "proceed" });
+  });
+
+  it("recovers one of two paused cards at capacity after a host failure and admits its queued report", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const s = setup();
+    const a = leadOf(s.f, "A");
+    const b = leadOf(s.f, "B");
+    attach(s.f, a.task.id, "thr_exec_a");
+    attach(s.f, b.task.id, "thr_exec_b");
+    const other = s.f.card("Other", "todo");
+    await setLimit(s.f, 2);
+    backgroundOn(s, "thr_exec_a", a.task.id);
+    backgroundOn(s, "thr_exec_b", b.task.id, "bg2");
+    await sweepPauseSignals(s.f.bb, s.f.store);
+    expect((await read(s.f)).count).toBe(2);
+    s.running.set("thr_exec_a", 0);
+    s.rows.set("thr_exec_a", []);
+    lapse();
+    s.host.readFails = true;
+    await sweepPauseSignals(s.f.bb, s.f.store);
+    expect(pauses(s.f, a.task.id)).toHaveLength(1);
+    s.host.readFails = false;
+    await sweepPauseSignals(s.f.bb, s.f.store);
+    expect(pauses(s.f, a.task.id)).toEqual([]);
+    expect(pauses(s.f, b.task.id)).toHaveLength(1);
+    expect(await send(s.hook, a.threadId, [report("thr_exec_a")])).toEqual({ action: "proceed" });
+    expect(claims(s.f).some(claim => claim.task_id === a.task.id)).toBe(true);
+    await expect(competingStart(s.f, other.id)).rejects.toBeInstanceOf(ProjectLimitRefusal);
+  });
+
+  it("counts an unattributed background command on a leadless Backlog card and releases it on confirmed zero with bounded history", async () => {
+    const s = setup();
+    const task = s.f.card("Backlog", "todo");
+    attach(s.f, task.id, "thr_background");
+    await setLimit(s.f, 2);
+    backgroundOn(s, "thr_background", null);
+    s.host.bounded = true;
+    s.rows.set("thr_background", []);
+    startSignalPause(s.f.db, task.id, "background", "thr_background", "background work", true);
+    const running = await read(s.f);
+    expect(running.holders.find(holder => holder.taskId === task.id)?.reasons).toEqual(["work"]);
+    expect(running.unresolvedTaskIds).toEqual([]);
+    s.running.set("thr_background", 0);
+    lapse();
+    expect((await read(s.f)).holders.some(holder => holder.taskId === task.id)).toBe(false);
+    expect(handoffTaskIds(s.f.db)).not.toContain(task.id);
+  });
+
+  it("keeps an unreadable bounded terminal history unresolved until the host recovers", async () => {
+    const s = setup();
+    const task = s.f.card("Backlog", "todo");
+    attach(s.f, task.id, "thr_background");
+    await setLimit(s.f, 2);
+    backgroundOn(s, "thr_background", null);
+    s.host.bounded = true;
+    s.rows.set("thr_background", []);
+    s.turns.thr_background = { ...s.turns.thr_background!, terminalFail: true };
+    startSignalPause(s.f.db, task.id, "background", "thr_background", "background work", true);
+    const failed = await read(s.f);
+    expect(failed.unresolvedTaskIds).toContain(task.id);
+    expect(failed.holders.some(holder => holder.taskId === task.id)).toBe(false);
+    s.turns.thr_background = { ...s.turns.thr_background!, terminalFail: false };
+    expect((await read(s.f)).holders.some(holder => holder.taskId === task.id)).toBe(true);
+  });
+
   it("keeps the slot of the card the shared session's background command was started for, and of no other card it is attached to", async () => {
     const s = setup();
     const { f } = s;
@@ -536,7 +769,7 @@ describe("which background episodes keep a slot: only those the host attributes 
     expect(result.unresolvedTaskIds).toEqual([]);
   });
 
-  it("keeps no slot for a command whose origin turn names no card, and ignores rows without an origin turn and counts without rows", async () => {
+  it("counts unattributed work with or without a represented origin", async () => {
     const s = setup();
     const { f, rows, running } = s;
     const a = leadOf(f, "A");
@@ -545,16 +778,16 @@ describe("which background episodes keep a slot: only those the host attributes 
     backgroundOn(s, "thr_exec_a", null);
     await sweepPauseSignals(f.bb);
     expect(pauses(f, a.task.id)).toHaveLength(1);
-    expect((await read(f)).holders).toEqual([]);
+    expect((await read(f)).holders.map(holder => holder.key)).toEqual([a.task.key]);
     // A row with no origin turn proves nothing.
     rows.set("thr_exec_a", [{ id: "bg1", turnId: null }]);
     lapse();
-    expect((await read(f)).holders).toEqual([]);
+    expect((await read(f)).holders.map(holder => holder.key)).toEqual([a.task.key]);
     // Neither does a bare count of background work with no typed row.
     rows.set("thr_exec_a", []);
     running.set("thr_exec_a", 3);
     lapse();
-    expect((await read(f)).holders).toEqual([]);
+    expect((await read(f)).holders.map(holder => holder.key)).toEqual([a.task.key]);
   });
 
   it("does not let a replacement row inherit the binding of the one it replaced, even when the counts are equal", async () => {
@@ -567,15 +800,22 @@ describe("which background episodes keep a slot: only those the host attributes 
     expect(running.get("thr_exec_a")).toBe(1);
     lapse();
     const result = await read(f);
-    expect(result.holders.some((holder) => holder.taskId === a.task.id)).toBe(false);
-    expect(holds(f, a.task.id)).toBeUndefined();
+    expect(result.holders.some((holder) => holder.taskId === a.task.id)).toBe(true);
+    expect(holds(f, a.task.id)?.reasons).toEqual(["work"]);
+    expect(handoffTaskIds(f.db)).not.toContain(a.task.id);
   });
 
   it("keeps the slot through a timeline that cannot be read once an episode was admitted, and reports an unadmitted one unresolved", async () => {
     const admitted = await incident();
+    await setLimit(admitted.f, 3);
     admitted.host.timelineFails = true;
     lapse();
-    expect((await read(admitted.f)).holders.find((holder) => holder.taskId === admitted.a.task.id)?.reasons).toEqual(["work"]);
+    const failed = await read(admitted.f);
+    expect(failed.holders.find((holder) => holder.taskId === admitted.a.task.id)?.reasons).toEqual(["work"]);
+    expect(failed.verified).toBe(true);
+    const host = await readWorkFacts(admitted.f.bb, admitted.f.store, admitted.f.tracker.id);
+    expect(leadState(admitted.f.db, admitted.f.tracker.id, admitted.b.threadId, admitted.b.task.id, host)).toBe("free");
+    await expect(competingStart(admitted.f, admitted.d.id)).resolves.toBeDefined();
     const fresh = setup();
     const a = leadOf(fresh.f, "A");
     attach(fresh.f, a.task.id, "thr_exec_a");
@@ -587,6 +827,79 @@ describe("which background episodes keep a slot: only those the host attributes 
     expect(result.holders).toEqual([]);
     expect(result.unresolvedTaskIds).toEqual([a.task.id]);
     expect(result.verified).toBe(false);
+  });
+
+  it("does not block another card for unreadable evidence on an owner-waiting card", async () => {
+    const s = await incident();
+    startSignalPause(s.f.db, s.a.task.id, "owner_question", "system", "waiting on owner question", true);
+    s.f.db.prepare("INSERT INTO task_questions(id, task_id, payload) VALUES ('q_owner', ?, ?)").run(s.a.task.id, JSON.stringify({ id: "q_owner", kind: "decision", status: "open", createdAt: new Date().toISOString() }));
+    s.host.timelineFails = true;
+    lapse();
+    const host = await readWorkFacts(s.f.bb, s.f.store, s.f.tracker.id);
+    expect(inspectAdmission(s.f.db, s.d.id, host.facts, host.verified).kind).toBe("admitted");
+  });
+
+  it("does not block another card when an owner-waiting lead observation races", async () => {
+    const s = setup();
+    const a = leadOf(s.f, "A");
+    const next = s.f.card("Next", "todo");
+    await setLimit(s.f, 3);
+    startSignalPause(s.f.db, a.task.id, "owner_question", "system", "waiting on owner question", true);
+    s.f.db.prepare("INSERT INTO task_questions(id, task_id, payload) VALUES ('q_owner', ?, ?)").run(a.task.id, JSON.stringify({ id: "q_owner", kind: "decision", status: "open", createdAt: new Date().toISOString() }));
+    const facts = new Map([[a.task.id, work({ evidenceUnverified: true, unresolved: true, valid: () => false })]]);
+    expect(inspectAdmission(s.f.db, next.id, facts, false).kind).toBe("admitted");
+    expect(inspectAdmission(s.f.db, next.id, new Map(), false).kind).toBe("unproven");
+  });
+
+  it("does not use a cached idle observation to admit a slot during a host outage", async () => {
+    const s = setup();
+    const holder = leadOf(s.f, "A");
+    const next = s.f.card("Next", "todo");
+    await setLimit(s.f, 2);
+    expect((await read(s.f)).holders.some(item => item.taskId === holder.task.id)).toBe(true);
+    s.host.readFails = true;
+    lapse();
+    await expect(competingStart(s.f, next.id)).rejects.toBeInstanceOf(OccupancyProofRefusal);
+  });
+
+  it("admits another card when a counted lead observation raced", async () => {
+    const s = setup();
+    const a = leadOf(s.f, "A");
+    const next = s.f.card("Next", "todo");
+    await setLimit(s.f, 3);
+    const facts = new Map([[a.task.id, work({ evidenceUnverified: true, unresolved: true, valid: () => false })]]);
+    expect(inspectAdmission(s.f.db, next.id, facts, false).kind).toBe("admitted");
+    expect(inspectAdmission(s.f.db, next.id, new Map(), false).kind).toBe("unproven");
+  });
+
+  it("keeps an admitted row when its old marker conflicts after a later turn claims another card", async () => {
+    const s = await incident();
+    s.turns.thr_exec_a = { turnId: "later", requestId: "later_req", card: null, accepted: [{ turnId: "t_origin", requestId: "r_origin", card: s.b.task.id }] };
+    s.f.db.prepare("INSERT INTO task_activity_claims(thread_id,task_id,turn_id) VALUES (?,?,?)").run("thr_exec_a", s.b.task.id, JSON.stringify(["later", "later_req"]));
+    lapse();
+    expect((await read(s.f)).holders.some(holder => holder.taskId === s.a.task.id)).toBe(true);
+  });
+
+  it.each([false, true])("uses the newest steered input for background %s", async (stopped) => {
+    const s = setup();
+    const a = leadOf(s.f, "A");
+    const b = leadOf(s.f, "B");
+    backgroundOn(s, "thr_exec_a", a.task.id);
+    s.turns.thr_exec_a = { turnId: "t_origin", requestId: "r2", card: null, accepted: [{ turnId: "t_origin", requestId: "r1", card: a.task.id }] };
+    s.f.db.prepare("INSERT INTO task_activity_claims(thread_id,task_id,turn_id) VALUES (?,?,?)").run("thr_exec_a", b.task.id, `${stopped ? "stopped:" : ""}${JSON.stringify(["t_origin", "r2"])}`);
+    const row = (await activityService(s.f.bb, s.f.store).background(["thr_exec_a"])).get("thr_exec_a")!.rows[0];
+    expect(row).toMatchObject(stopped ? { stopped: true, focus: null } : { stopped: false, explicit: true, focus: b.task.id });
+  });
+
+  it("preserves attribution after forty turns when the host enforces the event limit", async () => {
+    const s = setup();
+    const a = leadOf(s.f, "A");
+    backgroundOn(s, "thr_exec_a", a.task.id);
+    const events = Array.from({ length: 40 }, (_, i) => [{ type: "turn/input/accepted", seq: 200-i*2, scope: { kind: "turn", turnId: `later${i}` }, data: { clientRequestId: `r${i}` } }, { type: "turn/started", seq: 199-i*2, scope: { kind: "turn", turnId: `later${i}` }, data: {} }]).flat();
+    events.push({ type: "turn/input/accepted", seq: 10, scope: { kind: "turn", turnId: "t_origin" }, data: { clientRequestId: "r_origin" } });
+    s.f.harness.sdk.stub("threads.events.list", (async ({ types, limit }: { types: string[]; limit: string }) => types.includes("client/turn/requested") ? [{ type: "client/turn/requested", seq: 9, data: { requestId: "r_origin", input: [{ type: "text", text: `${dispatchMarker(a.task.id)}\nWork` }] } }] : events.slice(0, Number(limit))) as never);
+    const row = (await activityService(s.f.bb, s.f.store).background(["thr_exec_a"])).get("thr_exec_a")!.rows[0];
+    expect(row.focus).toBe(a.task.id);
   });
 
   describe("the retained row is keyed by kind, id and origin turn", () => {
@@ -601,7 +914,8 @@ describe("which background episodes keep a slot: only those the host attributes 
       s.rows.set("thr_exec_a", [{ id: "bg1", turnId: "t_reused" }]);
       lapse();
       await read(s.f);
-      expect(holds(s.f, s.a.task.id)).toBeUndefined();
+      expect(holds(s.f, s.a.task.id)?.reasons).toEqual(["work"]);
+      expect(handoffTaskIds(s.f.db)).not.toContain(s.a.task.id);
     });
 
     it("retires a binding that a same-turn explicit claim for another card or a stop contradicts, but keeps it while the proof is only unavailable", async () => {
@@ -656,14 +970,13 @@ describe("which background episodes keep a slot: only those the host attributes 
       await sweepPauseSignals(f.bb);
       expect(pauses(f, a.task.id)).toHaveLength(1);
       const unproven = await read(f);
-      expect(unproven.holders.some((holder) => holder.taskId === a.task.id)).toBe(false);
-      expect(unproven).toMatchObject({ unresolvedTaskIds: [a.task.id], verified: false });
+      expect(unproven.holders.some((holder) => holder.taskId === a.task.id)).toBe(true);
+      expect(unproven).toMatchObject({ unresolvedTaskIds: [], verified: true });
       // Room seems left (1 of 3), but the card may hold a slot beyond the bound: nothing is booked and the existing retryable hold is returned.
-      expect(inspectAdmission(f.db, d.id, (await readWorkFacts(f.bb, f.store, f.tracker.id)).facts, false).kind).toBe("unproven");
-      await expect(competingStart(f, d.id)).rejects.toBeInstanceOf(OccupancyProofRefusal);
-      expect(f.db.prepare("SELECT 1 FROM active_card_reservations WHERE task_id=?").get(d.id)).toBeUndefined();
+      expect(inspectAdmission(f.db, d.id, (await readWorkFacts(f.bb, f.store, f.tracker.id)).facts, true).kind).toBe("admitted");
       // A window that covers the thread settles it: the row is not there, so the card holds nothing, and the slot books.
       s.host.bounded = false;
+      s.running.set("thr_exec_a", 0);
       lapse();
       expect((await read(f)).unresolvedTaskIds).toEqual([]);
       await expect(competingStart(f, d.id)).resolves.toMatchObject({ taskId: d.id });
@@ -674,6 +987,7 @@ describe("which background episodes keep a slot: only those the host attributes 
       const terminal = await incident();
       terminal.host.bounded = true;
       terminal.rows.set("thr_exec_a", []);
+      terminal.running.set("thr_exec_a", 0);
       terminal.turns.thr_exec_a = { ...terminal.turns.thr_exec_a!, terminal: ["item_bg1"] };
       lapse();
       await read(terminal.f);
@@ -681,6 +995,7 @@ describe("which background episodes keep a slot: only those the host attributes 
       await terminal.f.dispose();
       const covered = await incident();
       covered.rows.set("thr_exec_a", []);
+      covered.running.set("thr_exec_a", 0);
       lapse();
       await read(covered.f);
       expect(handoffTaskIds(covered.f.db)).toEqual([covered.a.task.id]);
@@ -733,6 +1048,7 @@ describe("which background episodes keep a slot: only those the host attributes 
       vi.useFakeTimers({ toFake: ["Date"] });
       const expired = await incident();
       expired.rows.set("thr_exec_a", []);
+      expired.running.set("thr_exec_a", 0);
       lapse();
       const sampled = await readWorkFacts(expired.f.bb, expired.f.store, expired.f.tracker.id);
       expect(computeOccupancy(expired.f.db, expired.f.tracker.id, sampled.facts, sampled.verified).holders.find((holder) => holder.taskId === expired.a.task.id)?.reasons).toEqual(["work"]);
@@ -741,11 +1057,13 @@ describe("which background episodes keep a slot: only those the host attributes 
       await expired.f.dispose();
       const retired = await incident();
       retired.rows.set("thr_exec_a", []);
+      retired.running.set("thr_exec_a", 0);
       lapse();
       const early = await readWorkFacts(retired.f.bb, retired.f.store, retired.f.tracker.id);
       // A later observation sees a new, unrelated row and retires the handoff.
       retired.turns.thr_exec_a = { turnId: "t_now", requestId: "r_now", card: null, accepted: [{ turnId: "t_new", requestId: "r_new", card: null }] };
       retired.rows.set("thr_exec_a", [{ id: "bg9", turnId: "t_new" }]);
+      retired.running.set("thr_exec_a", 1);
       lapse();
       await readWorkFacts(retired.f.bb, retired.f.store, retired.f.tracker.id);
       expect(computeOccupancy(retired.f.db, retired.f.tracker.id, early.facts, early.verified).holders.some((holder) => holder.taskId === retired.a.task.id)).toBe(false);
@@ -758,6 +1076,7 @@ describe("which background episodes keep a slot: only those the host attributes 
       vi.useFakeTimers({ toFake: ["Date"] });
       const s = await incident();
       s.rows.set("thr_exec_a", listed === "gone" ? [] : [{ id: "bg1", turnId: "t_origin", ended: true }]);
+      s.running.set("thr_exec_a", 0);
       lapse();
       const result = await read(s.f);
       return { ...s, result };
@@ -883,9 +1202,11 @@ describe("which background episodes keep a slot: only those the host attributes 
       const unrelated = await ended("gone");
       unrelated.turns.thr_exec_a = { turnId: "t_now", requestId: "r_now", card: null, accepted: [{ turnId: "t_new", requestId: "r_new", card: null }] };
       unrelated.rows.set("thr_exec_a", [{ id: "bg9", turnId: "t_new" }]);
+      unrelated.running.set("thr_exec_a", 1);
       lapse();
       await read(unrelated.f);
-      expect(holds(unrelated.f, unrelated.a.task.id)).toBeUndefined();
+      expect(holds(unrelated.f, unrelated.a.task.id)?.reasons).toEqual(["work"]);
+      expect(handoffTaskIds(unrelated.f.db)).not.toContain(unrelated.a.task.id);
       const changed = await ended("gone");
       changed.f.db.prepare("UPDATE task_threads SET role='qa' WHERE thread_id='thr_exec_a'").run();
       lapse();

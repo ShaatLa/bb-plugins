@@ -5,12 +5,17 @@ import { ORACLE_HELD, UNANSWERED_QUESTION } from "../db/waiting-on-owner";
 import { doneSql } from "../db/status-sql";
 import { drainPauseExpiryNotices } from "./expiry";
 import { beginHandoff } from "../active-limit/background-episodes";
+import { readFactsIfLimited } from "../active-limit/admission";
+import type { TasksApiStore } from "../api";
+import { lifecycleRevision } from "../activity/lifecycle-revision";
 
 /** Reconcile a single snapshot in one transaction; a failed SDK read leaves signal state untouched. */
-export async function sweepPauseSignals(bb: BbPluginApi): Promise<void> {
+export async function sweepPauseSignals(bb: BbPluginApi, store?: TasksApiStore): Promise<void> {
   const db = bb.storage.database();
+  const hosts = new Map<string, Awaited<ReturnType<typeof readFactsIfLimited>>>();
+  if (store) for (const { project_id } of db.prepare<[], { project_id: string }>("SELECT DISTINCT t.project_id FROM task_pauses x JOIN tasks t ON t.id=x.task_id").all()) hosts.set(project_id, await readFactsIfLimited(bb, store, project_id));
   db.transaction(() => {
-    expireDuePauses(db, new Date().toISOString());
+    expireDuePauses(db, new Date().toISOString(), undefined, projectId => hosts.get(projectId));
   })();
   // After the commit, and without holding up the signal sweep below.
   void drainPauseExpiryNotices(bb);
@@ -20,6 +25,7 @@ export async function sweepPauseSignals(bb: BbPluginApi): Promise<void> {
   const ids = cards.map(card => card.id);
   const links = ids.length ? db.prepare<[string], { task_id: string; thread_id: string }>("SELECT task_id,thread_id FROM task_threads WHERE task_id IN (SELECT value FROM json_each(?)) AND live_status NOT IN ('completed','failed')").all(JSON.stringify(ids)) : [];
   const threadIds = [...new Set(links.map(link => link.thread_id))];
+  const revisions = new Map(threadIds.map(id => [id, lifecycleRevision(bb, id)]));
   const snapshots = new Map<string, Awaited<ReturnType<typeof bb.sdk.threads.list>>[number]>();
   try {
     for (let i = 0; i < threadIds.length; i += 200) {
@@ -30,6 +36,7 @@ export async function sweepPauseSignals(bb: BbPluginApi): Promise<void> {
     bb.log.warn(`Pause signal read failed: ${String(error)}`);
     return;
   }
+  if (store) for (const projectId of new Set(cards.map(card => card.project_id))) if (!hosts.has(projectId)) hosts.set(projectId, await readFactsIfLimited(bb, store, projectId));
   db.transaction(() => {
     const currentCards = new Map(staleRows(db, ids).map(card => [card.id, card]));
     for (const original of cards) {
@@ -47,17 +54,18 @@ export async function sweepPauseSignals(bb: BbPluginApi): Promise<void> {
           const holder = signal === "owner_question" && detail && db.prepare<[string], { one: number }>(`SELECT 1 AS one FROM task_questions q WHERE q.id=? AND ${ORACLE_HELD}`).get(detail) ? "Oracle" : "owner";
           startSignalPause(db, card.id, signal, "system", signal === "held" ? `waiting on ${detail ?? "a predecessor"}` : `waiting on ${holder} question ${detail ?? "unknown"}`, true);
         }
-        if (!present && existing) endPauses(db, card.id, "signal_cleared", "system", { signal });
+        if (!present && existing) endPauses(db, card.id, "signal_cleared", "system", { signal }, undefined, hosts.get(card.project_id));
       }
       for (const link of links.filter(link => link.task_id === card.id)) {
         if (!db.prepare<[string, string]>("SELECT 1 FROM task_threads WHERE task_id=? AND thread_id=? AND live_status NOT IN ('completed','failed')").get(link.task_id, link.thread_id)) continue;
         const thread = snapshots.get(link.thread_id);
+        if (!thread || lifecycleRevision(bb, link.thread_id) !== revisions.get(link.thread_id)) continue;
         const running = Boolean(thread && !thread.archivedAt && !thread.deletedAt && (thread.activity.activeBackgroundCommandCount + thread.activity.activeBackgroundAgentCount + thread.activity.activeWorkflowCount > 0));
         const existing = db.prepare<[string, string], PauseRow>("SELECT * FROM task_pauses WHERE task_id=? AND signal='background' AND thread_id=?").get(card.id, link.thread_id);
         if (!running) {
           db.prepare<[string, string]>("DELETE FROM pause_latches WHERE task_id=? AND thread_id=? AND release_on='cleared'").run(card.id, link.thread_id);
           // The command is gone: an admitted episode ends here and keeps its handoff window for the report that follows, whatever happens to the pause row.
-          if (existing) { beginHandoff(db, existing.id); endPauses(db, card.id, "signal_cleared", link.thread_id, { signal: "background", threadId: link.thread_id }); }
+          if (existing) { beginHandoff(db, existing.id); endPauses(db, card.id, "signal_cleared", link.thread_id, { signal: "background", threadId: link.thread_id }, undefined, hosts.get(card.project_id)); }
         } else if (thread?.status === "idle" && !existing && db.prepare<[string, string]>("SELECT 1 FROM task_threads WHERE task_id=? AND thread_id=? AND live_status='idle'").get(card.id, link.thread_id) && !db.prepare<[string, string]>("SELECT 1 FROM pause_latches WHERE task_id=? AND thread_id=?").get(card.id, link.thread_id)) {
           startSignalPause(db, card.id, "background", link.thread_id, `background work in @thread:${link.thread_id}`, applied);
         }
@@ -66,7 +74,7 @@ export async function sweepPauseSignals(bb: BbPluginApi): Promise<void> {
     // A removed or terminal link cannot keep its old background episode alive.
     for (const row of db.prepare<[], PauseRow>("SELECT * FROM task_pauses WHERE source='auto'").all()) {
       if (!ids.includes(row.task_id) || (row.signal === "background" && !db.prepare<[string, string]>("SELECT 1 FROM task_threads WHERE task_id=? AND thread_id=? AND live_status NOT IN ('completed','failed')").get(row.task_id, row.thread_id)))
-        endPauses(db, row.task_id, "signal_cleared", row.thread_id, { signal: row.signal, threadId: row.thread_id });
+        endPauses(db, row.task_id, "signal_cleared", row.thread_id, { signal: row.signal, threadId: row.thread_id }, undefined, hosts.get(db.prepare<[string], { project_id: string }>("SELECT project_id FROM tasks WHERE id=?").get(row.task_id)?.project_id ?? ""));
     }
   })();
 }

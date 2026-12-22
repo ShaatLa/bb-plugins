@@ -121,10 +121,10 @@ export default async function plugin(bb: BbPluginApi) {
   void sweepScheduledStarts(bb, store);
   bb.background.schedule("scheduled-starts", "* * * * *", () => sweepScheduledStarts(bb, store));
   bb.background.schedule("active-card-limits", "* * * * *", () => sweepActiveLimits(bb, store));
-  bb.background.schedule("pause-signals", "* * * * *", () => sweepPauseSignals(bb));
+  bb.background.schedule("pause-signals", "* * * * *", () => sweepPauseSignals(bb, store));
   bb.background.schedule("capacity-waits", "* * * * *", () => syncCapacityWaits(bb, store.tasks));
   bb.background.schedule("pause-samples", "*/10 * * * *", () => samplePauses(bb));
-  bb.events.on("thread.idle", () => { void sweepPauseSignals(bb); });
+  bb.events.on("thread.idle", () => { void sweepPauseSignals(bb, store); });
   bb.events.on("thread.idle", () => { void syncCapacityWaits(bb, store.tasks); });
   void gitSyncService(bb, store).startEvents().catch((error: unknown) => bb.log.warn(`PR event startup failed: ${error instanceof Error ? error.message : String(error)}`));
   bb.background.schedule("storage-maintenance", "17 3 * * *", async () => {

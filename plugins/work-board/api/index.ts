@@ -4,7 +4,7 @@ import { createContextPackStore } from "../context-pack/store";
 import { workerAttachmentSql } from "../activity/qualification";
 import { assertCardOrdinaryBudget, assertContextPackRecordBudget } from "../archive/card-size";
 import { activeLimitHandlers } from "../active-limit";
-import { ProjectLimitRefusal, holdText, resumeHold } from "../active-limit/admission";
+import { ProjectLimitRefusal, diagnosticText, holdText, resumeHold, readFactsIfLimited } from "../active-limit/admission";
 import { recordAudit } from "../active-limit/store";
 import { activeLeadOf, sessionAvailable, setPlanExemption } from "../plan-exemption/service";
 import { evaluateRecapGate } from "../plans/recap-gate";
@@ -1198,19 +1198,20 @@ export function registerHandlers(
       publishTasksChanged(bb, taskId, task.projectId); publishCommentsChanged(bb, taskId);
       return { ok: true as const, until: row.until! };
     },
-    resumeTask: ({ taskId, actor }) => {
+    resumeTask: async ({ taskId, actor }) => {
       const db = bb.storage.database();
       const task = store.tasks.getTask(taskId);
       if (!task) throw new Error("Task not found");
+      const host = await readFactsIfLimited(bb, store, task.projectId);
       // The slot check and the end share one transaction, so a slot taken meanwhile cannot be overshot.
       const { held, ended } = db.transaction(() => {
         const ending = db.prepare<[string], { id: string }>("SELECT id FROM task_pauses WHERE task_id=? AND signal IN ('manual','background')").all(taskId).map(row => row.id);
-        const hold = ending.length ? resumeHold(db, taskId, ending, "resume") : null;
-        return hold ? { held: hold, ended: 0 } : { held: null, ended: endPauses(db, taskId, "resume", actor) };
+        const hold = ending.length ? resumeHold(db, taskId, ending, "resume", host) : null;
+        return hold ? { held: hold, ended: 0 } : { held: null, ended: endPauses(db, taskId, "resume", actor, undefined, undefined, host) };
       })();
       if (held) {
-        recordAudit(db, { projectId: task.projectId, taskId, taskKey: task.key, path: "resume", actor, outcome: "refused", occupancy: held.occupied, limit: held.limit, cause: `${holdText(held.occupied, held.limit, held.unproven)}; the card stays paused` });
-        throw new ProjectLimitRefusal(task.key, held.occupied, held.limit, "resume", held.unproven === true);
+        recordAudit(db, { projectId: task.projectId, taskId, taskKey: task.key, path: "resume", actor, outcome: "refused", occupancy: held.occupied, limit: held.limit, cause: `${holdText(held.occupied, held.limit, held.unproven)}; ${held.unproven ? diagnosticText(held.blocker) : "the card stays paused"}` });
+        throw new ProjectLimitRefusal(task.key, held.occupied, held.limit, "resume", held.unproven === true, held.blocker);
       }
       if (ended) { publishTasksChanged(bb, taskId, task.projectId); publishCommentsChanged(bb, taskId); }
       return { ended };

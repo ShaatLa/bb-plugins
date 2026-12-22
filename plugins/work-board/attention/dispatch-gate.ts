@@ -400,7 +400,7 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
       const held = hold as TurnHold | null;
       if (held) {
         recordAudit(db, { projectId: held.projectId, taskKey: held.keys.join(", "), path: "turn start", actor: ctx.thread.id, outcome: "held", occupancy: held.occupied, limit: held.limit,
-          cause: `a turn on ${ctx.thread.id} would return ${held.keys.join(", ")} to the count; the message and the pause stay until a slot frees or the owner writes directly`, dedupe: `${held.keys.join(",")}:${held.occupied}:${held.limit}` });
+          cause: `a turn on ${ctx.thread.id} would return ${held.keys.join(", ")} to the count; ${held.blocker ? `${held.blocker.key} / ${held.blocker.threadId} [${held.blocker.reasonCode}]: ${held.blocker.reason}. ${held.blocker.recovery}` : "the message and the pause stay until a slot frees or the owner writes directly"}`, dedupe: `${held.keys.join(",")}:${held.occupied}:${held.limit}:${held.blocker?.taskId}:${held.blocker?.threadId}:${held.blocker?.reasonCode}` });
         return { action: "wait", reason: turnHoldText(held), sendAt: Date.now() + 30_000 };
       }
     }

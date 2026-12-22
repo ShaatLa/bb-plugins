@@ -1,3 +1,4 @@
+import { advanceLifecycleRevision } from "../activity/lifecycle-revision";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { BB_PROJECT } from "../attention/fixtures";
@@ -598,7 +599,7 @@ describe("Schedule/Start routed through Spawn Gate", () => {
     const answers = routeThroughPublicReserve(f, next.id, () => { turns.thr_shared = { fail: "events" }; vi.setSystemTime(Date.now() + 2_000); },
       (held) => mode === "the dedicated hold passed through" ? refusedFor(held.message, held.reasonCode) : refusedFor("Work Board could not verify active-card admission. Retry the same start later.", "project_active_card_admission_unavailable"));
     await f.sweep();
-    expect(answers[0]).toMatchObject({ status: "held", reasonCode: "scope_mismatch", retryable: true, message: OCCUPANCY_PROOF_HOLD_MESSAGE });
+    expect(answers[0]).toMatchObject({ status: "held", reasonCode: "scope_mismatch", retryable: true, message: expect.stringContaining(OCCUPANCY_PROOF_HOLD_MESSAGE) });
     // Nothing was reserved or booked, and the refusal is handled as any other Spawn Gate refusal of an automatic start.
     expect(f.db.prepare("SELECT count(*) AS n FROM active_card_gate_attempts").get()).toEqual({ n: 0 });
     expect(f.start(next.id)).toMatchObject({ state: "refused" });
@@ -768,7 +769,7 @@ describe("occupancy proof", () => {
     await f.limit(limit);
     return { f, ...sharedOn(f, turn) };
   };
-  const proofHold = { status: "held", reasonCode: "scope_mismatch", retryable: true, message: OCCUPANCY_PROOF_HOLD_MESSAGE };
+  const proofHold = { status: "held", reasonCode: "scope_mismatch", retryable: true, message: expect.stringContaining(OCCUPANCY_PROOF_HOLD_MESSAGE) };
   afterEach(() => { vi.useRealTimers(); });
 
   it("books a new slot at the cap when the shared session's turn is verified to belong to no card of ours", async () => {
@@ -853,7 +854,7 @@ describe("occupancy proof", () => {
     expect(f.db.prepare("SELECT count(*) AS n FROM active_card_holds").get()).toEqual({ n: 0 });
   });
 
-  it("never takes a bare count as proof of a free slot when a paused card is resumed without any host read", async () => {
+  it("uses fresh host facts to resume a paused card", async () => {
     const { f, left } = await shared(2, { card: null });
     const paused = f.card("Paused", "in_progress");
     f.store.tasks.upsertTaskThread({ taskId: paused.id, threadId: "thr_paused", presetName: "Attached", title: "Paused", liveStatus: "idle", linkOrigin: "manual" });
@@ -861,10 +862,6 @@ describe("occupancy proof", () => {
     await f.call("pauseTask", { taskId: paused.id, reason: "example", durationMs: 3_600_000, actor: "owner" });
     // One durable holder (1 of 2); the shared session is, by the records, working on two cards, with nothing here to attribute it.
     expect(computeOccupancy(f.db, f.tracker.id).count).toBe(1);
-    await expect(f.call("resumeTask", { taskId: paused.id, actor: "owner" }, null)).rejects.toThrow(/project_active_card_limit:.*not proven/);
-    expect(f.db.prepare("SELECT count(*) AS n FROM task_pauses WHERE task_id=?").get(paused.id)).toEqual({ n: 1 });
-    // Once the records no longer say a worker is working, the same count is enough for a resume that adds only this card.
-    f.db.prepare("UPDATE task_threads SET live_status='idle' WHERE thread_id='thr_shared'").run();
     await f.call("resumeTask", { taskId: paused.id, actor: "owner" }, null);
     expect(f.db.prepare("SELECT count(*) AS n FROM task_pauses WHERE task_id=?").get(paused.id)).toEqual({ n: 0 });
     void left;
@@ -908,7 +905,7 @@ describe("spawn input attribution", () => {
   it("holds a competing slot as unproven while the child's first input is not accepted yet", async () => {
     const { f, other, count } = await started(null);
     expect(await count()).toMatchObject({ count: 0, verified: false });
-    expect(await f.reserve(other.id)).toMatchObject({ status: "held", reasonCode: "scope_mismatch", retryable: true, message: OCCUPANCY_PROOF_HOLD_MESSAGE });
+    expect(await f.reserve(other.id)).toMatchObject({ status: "held", reasonCode: "scope_mismatch", retryable: true, message: expect.stringContaining(OCCUPANCY_PROOF_HOLD_MESSAGE) });
     expect(f.db.prepare("SELECT 1 FROM active_card_gate_attempts WHERE task_id=?").get(other.id)).toBeUndefined();
   });
 
@@ -925,8 +922,8 @@ describe("spawn input attribution", () => {
   it("keeps the attached child protected while its authenticated initial request is pending, before any accepted turn, and frees it once the request is terminal", async () => {
     // The child is idle (queued): nothing has been accepted yet, but its exact thread-start request is still outstanding.
     const pending = await started({ history: [INPUT("r0")] }, "idle");
-    expect(await pending.count()).toMatchObject({ count: 0, verified: false });
-    expect(await pending.f.reserve(pending.other.id)).toMatchObject({ status: "held", reasonCode: "scope_mismatch", retryable: true, message: OCCUPANCY_PROOF_HOLD_MESSAGE });
+    expect(await pending.count()).toMatchObject({ count: 1, verified: true });
+    expect(await pending.f.reserve(pending.other.id)).toMatchObject({ status: "held", reasonCode: "project_active_card_limit" });
     expect(pending.f.db.prepare("SELECT 1 FROM active_card_gate_attempts WHERE task_id=?").get(pending.other.id)).toBeUndefined();
     // The request is refused: no initialization wait remains after a terminal result.
     pending.turns[CHILD] = { history: [INPUT("r0"), { type: "client/turn/rejected", seq: 2, data: { requestId: "r0", threadId: CHILD, reason: "refused", message: "refused" } }] };
@@ -935,14 +932,32 @@ describe("spawn input attribution", () => {
     await pending.f.harness.dispose();
     // An unreadable early history is incomplete, not terminal.
     const unreadable = await started({ fail: "events" }, "idle");
-    expect(await unreadable.f.reserve(unreadable.other.id)).toMatchObject({ status: "held", message: OCCUPANCY_PROOF_HOLD_MESSAGE });
+    expect(await unreadable.f.reserve(unreadable.other.id)).toMatchObject({ status: "held", message: expect.stringContaining(OCCUPANCY_PROOF_HOLD_MESSAGE) });
+  });
+
+  it.each([[[INPUT("r0")]], [[]]])("counts a starting child preparing its environment, including initial empty history", async (history) => {
+    const w = await started({ history }, "idle");
+    w.f.harness.sdk.stub("threads.list", (async ({ threadIds }: { threadIds?: string[] }) => (threadIds ?? []).map(id => id === CHILD ? makeThreadResponse({ id, status: "starting", runtime: { displayStatus: "provisioning" }, queuedWork: "none", projectId: BB_PROJECT, parentThreadId: PARENT } as never) : makeThreadResponse({ id, status: "idle" } as never))) as never);
+    vi.setSystemTime(Date.now() + 2_000);
+    expect(await w.count()).toMatchObject({ count: 1, verified: true });
+    expect(await w.f.reserve(w.other.id)).toMatchObject({ status: "held", reasonCode: "project_active_card_limit" });
+  });
+
+  it("keeps a pending child counted when an unrelated attachment changes", async () => {
+    const w = await started({ history: [INPUT("r0")] }, "idle");
+    w.f.store.tasks.upsertTaskThread({ taskId: w.card.id, threadId: "thr_manager_link", presetName: "Attached", title: "Manager", liveStatus: "idle", linkOrigin: "manual" });
+    w.f.db.prepare("UPDATE task_threads SET role='manager' WHERE task_id=? AND thread_id='thr_manager_link'").run(w.card.id);
+    const host = await readWorkFacts(w.f.bb, w.f.store, w.f.tracker.id);
+    expect(inspectAdmission(w.f.db, w.other.id, host.facts, host.verified).kind).toBe("full");
+    advanceLifecycleRevision(w.f.bb, "thr_manager_link");
+    expect(inspectAdmission(w.f.db, w.other.id, host.facts, host.verified).kind).toBe("full");
   });
 
   it("keeps a just-settled idle child protected while its initial history is empty, and frees it only once an ordinary accepted request is shown", async () => {
     // Public child_confirmed settlement done; the original thread-start request is not visible yet (an empty, successful read).
     const w = await started({ history: [] }, "idle");
-    expect(await w.count()).toMatchObject({ count: 0, verified: false });
-    expect(await w.f.reserve(w.other.id)).toMatchObject({ status: "held", reasonCode: "scope_mismatch", retryable: true, message: OCCUPANCY_PROOF_HOLD_MESSAGE });
+    expect(await w.count()).toMatchObject({ count: 1, verified: true });
+    expect(await w.f.reserve(w.other.id)).toMatchObject({ status: "held", reasonCode: "project_active_card_limit" });
     expect(w.f.db.prepare("SELECT 1 FROM active_card_gate_attempts WHERE task_id=?").get(w.other.id)).toBeUndefined();
     // Complete history now shows a subsequent ordinary accepted request and no initial request: the absence is corroborated and the wait ends.
     w.turns[CHILD] = { history: [ACCEPTED("r1", "t1", 4)] };
@@ -951,7 +966,7 @@ describe("spawn input attribution", () => {
     await w.f.harness.dispose();
     // The same gap for an executing child whose current accepted turn is ordinary: recovery needs that accepted request in the history.
     const executing = await started({ turnId: "t1", requestId: "r1", card: null, history: [] });
-    expect(await executing.f.reserve(executing.other.id)).toMatchObject({ status: "held", message: OCCUPANCY_PROOF_HOLD_MESSAGE });
+    expect(await executing.f.reserve(executing.other.id)).toMatchObject({ status: "held", message: expect.stringContaining(OCCUPANCY_PROOF_HOLD_MESSAGE) });
     executing.turns[CHILD] = { turnId: "t1", requestId: "r1", card: null, history: [ACCEPTED("r1", "t1", 4)] };
     vi.setSystemTime(Date.now() + 2_000);
     expect(await executing.f.reserve(executing.other.id)).toMatchObject({ status: "reserved", slot: "new" });
@@ -971,7 +986,7 @@ describe("spawn input attribution", () => {
 
   it("moves an idle or queued child from protected to counted when its spawn input is accepted", async () => {
     const { f, card, other, turns, count } = await started({ history: [INPUT("r0")] }, "idle");
-    expect(await f.reserve(other.id)).toMatchObject({ status: "held", message: OCCUPANCY_PROOF_HOLD_MESSAGE });
+    expect(await f.reserve(other.id)).toMatchObject({ status: "held", reasonCode: "project_active_card_limit" });
     // The host starts the child's turn: the original request is now the accepted one.
     turns[CHILD] = { turnId: "t0", requestId: "r0", card: null, history: [INPUT("r0"), ACCEPTED("r0", "t0", 2)] };
     f.harness.sdk.stub("threads.list", (async ({ threadIds }: { threadIds?: string[] }) => (threadIds ?? []).map((id) => id === CHILD ? activeThread(id, { projectId: BB_PROJECT, parentThreadId: PARENT }) : makeThreadResponse({ id, status: "idle" } as never))) as never);
@@ -982,12 +997,12 @@ describe("spawn input attribution", () => {
 
   it("holds as unproven while the original request is still pending, or the history may be incomplete", async () => {
     const pending = await started({ turnId: "t1", requestId: "r1", card: null, history: [INPUT("r0"), ACCEPTED("r1", "t1", 4)] });
-    expect(await pending.f.reserve(pending.other.id)).toMatchObject({ status: "held", reasonCode: "scope_mismatch", message: OCCUPANCY_PROOF_HOLD_MESSAGE });
+    expect(await pending.f.reserve(pending.other.id)).toMatchObject({ status: "held", reasonCode: "scope_mismatch", message: expect.stringContaining(OCCUPANCY_PROOF_HOLD_MESSAGE) });
     await pending.f.harness.dispose();
     const truncated = await started({ turnId: "t1", requestId: "r1", card: null, history: Array.from({ length: 40 }, (_, i) => ACCEPTED(`x${i}`, `tx${i}`, 10 + i)) });
-    expect(await truncated.f.reserve(truncated.other.id)).toMatchObject({ status: "held", reasonCode: "scope_mismatch", message: OCCUPANCY_PROOF_HOLD_MESSAGE });
+    expect(await truncated.f.reserve(truncated.other.id)).toMatchObject({ status: "held", reasonCode: "scope_mismatch", message: expect.stringContaining(OCCUPANCY_PROOF_HOLD_MESSAGE) });
     await truncated.f.harness.dispose();
     const unreadable = await started({ turnId: "t1", requestId: "r1", card: null, fail: "events" });
-    expect(await unreadable.f.reserve(unreadable.other.id)).toMatchObject({ status: "held", reasonCode: "scope_mismatch", message: OCCUPANCY_PROOF_HOLD_MESSAGE });
+    expect(await unreadable.f.reserve(unreadable.other.id)).toMatchObject({ status: "held", reasonCode: "scope_mismatch", message: expect.stringContaining(OCCUPANCY_PROOF_HOLD_MESSAGE) });
   });
 });

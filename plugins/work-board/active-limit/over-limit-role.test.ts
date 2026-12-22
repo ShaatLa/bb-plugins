@@ -334,6 +334,7 @@ describe("an owner-app role assigned above a full active-card limit", () => {
       await f.call("pauseTask", { taskId: target.id, reason: "example", durationMs: 3_600_000, actor: "owner" });
       // The slot was released by the pause; room opens, the card resumes and takes a slot again.
       await setLimit(f, 3);
+      await hostRefresh(); // The role change invalidated the earlier attachment sample.
       await f.call("resumeTask", { taskId: target.id, actor: "owner" });
       await hostRefresh();
       const entry = await holder(f, target.id);

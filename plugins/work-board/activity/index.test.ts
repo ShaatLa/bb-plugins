@@ -258,6 +258,31 @@ it("does not claim work if the attachment becomes a manager while the turn is ch
   } finally { await host.harness.dispose(); }
 });
 
+it("claims and stops a notification turn without an accepted input, and never reuses a completed turn", async () => {
+  const host = createFakePluginHost({ pluginId: "work-board" });
+  try {
+    const store = createStore(host.bb);
+    const project = store.tasks.createProject({ name: "Example", prefix: "NTE", color: "blue" });
+    const task = store.tasks.createTask({ projectId: project.id, title: "Work" });
+    const thread = makeThreadResponse({ id: "thr_notification", status: "active", runtime: { displayStatus: "active" } });
+    store.tasks.upsertTaskThread({ taskId: task.id, threadId: thread.id, title: "Worker", presetName: "Manual", liveStatus: "working" });
+    host.harness.sdk.stub("threads.get", async () => thread);
+    let completed = false;
+    host.harness.sdk.stub("threads.events.list", async () => [
+      ...(completed ? [{ type: "turn/completed", seq: 2, scope: { kind: "turn", turnId: "notification" }, data: {} }] : []),
+      { type: "turn/started", seq: 1, scope: { kind: "turn", turnId: "notification" }, data: {} },
+    ] as never);
+    const service = activityService(host.bb, store);
+    await service.start(task.id, thread.id);
+    const db = host.bb.storage.database();
+    expect(db.prepare("SELECT turn_id FROM task_activity_claims WHERE thread_id=?").get(thread.id)).toEqual({ turn_id: JSON.stringify(["notification", null]) });
+    await service.stop(task.id, thread.id);
+    expect(db.prepare("SELECT turn_id FROM task_activity_claims WHERE thread_id=?").get(thread.id)).toEqual({ turn_id: `stopped:${JSON.stringify(["notification", null])}` });
+    completed = true;
+    await expect(service.start(task.id, thread.id)).rejects.toThrow("Current turn identity is unavailable");
+  } finally { await host.harness.dispose(); }
+});
+
 it("exposes abandonment evidence consistently in RPC, CLI JSON and human output", async () => {
   const host = createFakePluginHost({ pluginId: "work-board" });
   try {

@@ -545,7 +545,10 @@ describe("convergence between the two plugins", () => {
       f.mode.close = "ok";
       expect(f.json(await f.tool(pair.key, MANAGER))).toMatchObject({ status: "closed" });
       expect(computeOccupancy(f.db, f.anv.id).count).toBe(2);
-      expect(await reserveFor(f, other.id, "att_other_3")).not.toMatchObject({ status: "held" });
+      // The omitted sessions belong to cards already counted by the other two attempts:
+      // their unreadable individual state cannot add another card to the count.
+      expect(await reserveFor(f, other.id, "att_other_3")).toMatchObject({ status: "reserved", slot: "new" });
+      expect(computeOccupancy(f.db, f.anv.id).count).toBe(3);
     });
 
     it("never counts a card twice: a card that also holds a slot through its lead stays one holder through the incomplete close", async () => {

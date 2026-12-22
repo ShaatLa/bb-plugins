@@ -20,6 +20,7 @@ export interface FixtureTurn {
   noRequest?: true;
   /** Source items the host reports as terminal (`item/backgroundTask/completed`). */
   terminal?: string[];
+  terminalFail?: boolean;
 }
 
 export const activeThread = (id: string, extra: Record<string, unknown> = {}) => makeThreadResponse({ id, status: "active", runtime: { displayStatus: "active" }, ...extra } as never);
@@ -36,7 +37,7 @@ export function stubTurns(harness: Host, turns: Record<string, FixtureTurn>): vo
     if (!turn) return [];
     const wants = new Set(types ?? []);
     // The spawn input window: the request, rejection and accepted events from the start of the history.
-    if (wants.size === 1 && wants.has("item/backgroundTask/completed")) return (turn.terminal ?? []).map((id, index) => ({ type: "item/backgroundTask/completed", seq: 100 + index, data: { item: { id, taskStatus: "completed" } } }));
+    if (wants.size === 1 && wants.has("item/backgroundTask/completed")) { if (turn.terminalFail) throw new Error("terminal history unavailable"); return (turn.terminal ?? []).map((id, index) => ({ type: "item/backgroundTask/completed", seq: 100 + index, data: { item: { id, taskStatus: "completed" } } })); }
     if (wants.has("client/turn/rejected")) { if (turn.fail === "events") throw new Error("events unavailable"); return turn.history ?? []; }
     if (wants.size === 1 && wants.has("client/turn/requested")) {
       if (turn.fail === "dispatch") throw new Error("request history unavailable");
@@ -46,7 +47,7 @@ export function stubTurns(harness: Host, turns: Record<string, FixtureTurn>): vo
       // Each request sits one event before the accepted event that took it.
       return rows.filter((row) => row.seq < before).map((row) => requested(row.requestId, row.card, row.seq));
     }
-    if (wants.size === 1 && wants.has("turn/input/accepted")) {
+    if (wants.has("turn/input/accepted") && !wants.has("turn/completed")) {
       if (turn.fail === "events") throw new Error("events unavailable");
       const rows = [{ turnId: turn.turnId ?? "turn", requestId: turn.requestId ?? "req", seq: 10 }, ...(turn.accepted ?? []).map((row, index) => ({ turnId: row.turnId, requestId: row.requestId, seq: 9 - index * 2 }))];
       return rows.map((row) => ({ type: "turn/input/accepted", seq: row.seq, scope: { kind: "turn", turnId: row.turnId }, data: { clientRequestId: row.requestId } }));

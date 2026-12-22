@@ -9,7 +9,6 @@ type Database = ReturnType<BbPluginApi["storage"]["database"]>;
  * and a competing reservation sees the card as holding it for as long as the window lasts.
  */
 export const HANDOFF_GRACE_MS = 60_000;
-const MAX_EPISODES = 1024;
 
 interface Episode {
   projectId: string;
@@ -24,6 +23,13 @@ interface Episode {
   endedAt: number | null;
 }
 const memory = new WeakMap<object, Map<string, Episode>>();
+const conservativeMemory = new WeakMap<object, Map<string, { projectId: string; link: string }>>();
+const conservativeEntries = (db: Database) => {
+  let entries = conservativeMemory.get(db);
+  if (!entries) conservativeMemory.set(db, entries = new Map());
+  return entries;
+};
+export const conservativeHeld = (db: Database, pauseId: string, link: string): boolean => conservativeEntries(db).get(pauseId)?.link === link;
 const episodes = (db: Database) => {
   let entries = memory.get(db);
   if (!entries) memory.set(db, entries = new Map());
@@ -41,6 +47,7 @@ export interface EpisodeReading {
   token: string | null;
   /** Nothing proves the card's background work and something might: an unreadable timeline, or an active row whose origin turn could not be attributed. */
   unresolved: boolean;
+  conservative: boolean;
 }
 
 const fresh = (episode: Episode, nowMs: number) => episode.endedAt === null || nowMs - episode.endedAt < HANDOFF_GRACE_MS;
@@ -54,12 +61,20 @@ const tokenOf = (pauseId: string, episode: Episode) => JSON.stringify([pauseId, 
  */
 export function observeEpisode(db: Database, input: EpisodeInput, nowMs = Date.now()): EpisodeReading {
   const entries = episodes(db);
+  const conservative = conservativeEntries(db);
+  if (conservative.get(input.pauseId)?.link !== input.link) conservative.delete(input.pauseId);
   let known = entries.get(input.pauseId);
   if (known && (known.link !== input.link || known.taskId !== input.taskId || known.threadId !== input.threadId)) { entries.delete(input.pauseId); known = undefined; }
   const view = input.view;
-  const result = (held: boolean, unresolved: boolean): EpisodeReading => {
+  const result = (held: boolean, unresolved: boolean, conservative = false): EpisodeReading => {
     const current = entries.get(input.pauseId);
-    return { held: held && Boolean(current), token: held && current ? tokenOf(input.pauseId, current) : null, unresolved };
+    if (view?.readable) {
+      if (conservative) {
+        conservativeEntries(db).set(input.pauseId, { projectId: input.projectId, link: input.link });
+      } else conservativeEntries(db).delete(input.pauseId);
+    }
+    const retained = conservative || (!view?.readable && conservativeEntries(db).has(input.pauseId));
+    return { held: held && Boolean(current), token: held && current ? tokenOf(input.pauseId, current) : null, unresolved: unresolved && !retained, conservative: retained };
   };
   if (!view || !view.readable) {
     // An unreadable timeline never releases what was admitted, and proves nothing for what was not.
@@ -67,29 +82,30 @@ export function observeEpisode(db: Database, input: EpisodeInput, nowMs = Date.n
     return result(held, !held);
   }
   const supports = (row: BackgroundView["rows"][number]) => !row.stopped && row.focus === input.taskId;
-  const contradicts = (row: BackgroundView["rows"][number]) => row.stopped || (row.explicit && row.focus !== input.taskId && row.focus !== "unknown");
-  const bound = view.rows.filter(supports);
+  const contradicts = (row: BackgroundView["rows"][number]) => row.stopped || (row.focus !== null && row.focus !== "unknown" && row.focus !== input.taskId);
+  const rows = view.liveCount === 0 ? [] : view.rows;
+  const bound = rows.filter(supports);
   // A window that does not cover the thread cannot show that an unlisted row is absent: a card with no admitted hold may still have an active row beyond the bound, so its attribution is incomplete.
-  const unattributed = view.rows.some((row) => row.focus === "unknown") || !view.complete;
-  const active = new Map(view.rows.map((row) => [rowKey(row), row] as const));
+  const unattributed = rows.some((row) => !row.stopped && (row.focus === "unknown" || row.focus === null)) || (view.unrepresentedCount ?? Math.max(0, (view.liveCount ?? 0) - rows.length)) > 0;
+  const absent = view.liveCount === 0 || (view.complete && view.rows.length === 0 && (view.liveCount === undefined || view.liveCount === 0));
+  const active = new Map(rows.map((row) => [rowKey(row), row] as const));
   const remember = (rows: BackgroundView["rows"]) => {
-    if (!entries.has(input.pauseId)) while (entries.size >= MAX_EPISODES) entries.delete(entries.keys().next().value!);
     entries.set(input.pauseId, { projectId: input.projectId, taskId: input.taskId, threadId: input.threadId, link: input.link, rows: rows.map(rowKey), items: Object.fromEntries(rows.map((row) => [rowKey(row), row.itemId])), endedAt: null });
   };
   if (!known || known.endedAt === null) {
     if (known) {
       const present = known.rows.map((key) => active.get(key)).filter((row): row is NonNullable<typeof row> => row !== undefined);
       // An admitted row keeps standing unless this exact origin is now contradicted.
-      const standing = present.filter((row) => !contradicts(row));
+      const standing = present.filter((row) => !(row.stopped || (row.explicit && contradicts(row))));
       if (bound.length || standing.length) { remember([...new Map([...bound, ...standing].map((row) => [rowKey(row), row] as const)).values()]); return result(true, false); }
-      if (present.length) { entries.delete(input.pauseId); return result(false, unattributed); }
+      if (present.length) { entries.delete(input.pauseId); return result(false, false, unattributed); }
       // Not listed: exact terminal evidence for every admitted row, or a window that covers the thread, is an end. A bounded omission keeps the hold.
       const items = known.rows.map((key) => known!.items[key]);
-      if (view.complete || items.every((item) => item !== undefined && view.terminal.has(item))) known.endedAt = nowMs;
+      if (absent || (view.complete && (view.unrepresentedCount ?? Math.max(0, (view.liveCount ?? 0) - rows.length)) === 0) || items.every((item) => item !== undefined && view.terminal.has(item))) known.endedAt = nowMs;
       else return result(true, false);
     } else {
       if (bound.length) { remember(bound); return result(true, false); }
-      return result(false, unattributed);
+      return result(false, !absent && view.liveCount === undefined && !view.complete, unattributed);
     }
   } else if (bound.length) {
     // A new row that qualifies on its own starts a fresh episode.
@@ -97,8 +113,8 @@ export function observeEpisode(db: Database, input: EpisodeInput, nowMs = Date.n
     return result(true, false);
   }
   // Ended: a row that is not part of the episode is new evidence and releases the old handoff; so does the deadline.
-  if ([...active.keys()].some((key) => !known!.rows.includes(key))) { entries.delete(input.pauseId); return result(false, unattributed); }
-  if (!fresh(known!, nowMs)) { entries.delete(input.pauseId); return result(false, unattributed); }
+  if (unattributed || [...active.keys()].some((key) => !known!.rows.includes(key))) { entries.delete(input.pauseId); return result(false, false, unattributed); }
+  if (!fresh(known!, nowMs)) { entries.delete(input.pauseId); return result(false, false, unattributed); }
   return result(true, false);
 }
 
@@ -145,6 +161,7 @@ export function dropEpisode(db: Database, pauseId: string): void { episodes(db).
  * handoffs are dropped. Only the project's own episodes are judged.
  */
 export function forgetEpisodesExcept(db: Database, projectId: string, pauseIds: ReadonlySet<string>, nowMs = Date.now()): void {
+  for (const [id, entry] of conservativeEntries(db)) if (entry.projectId === projectId && !pauseIds.has(id)) conservativeEntries(db).delete(id);
   const entries = episodes(db);
   for (const [id, episode] of entries) {
     if (episode.projectId !== projectId) continue;

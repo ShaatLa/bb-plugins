@@ -2,13 +2,13 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { CompactViewportOverrideProvider } from "@/components/ui/hooks/use-compact-viewport";
-import { ActiveLimitMenu } from "./active-limit";
+import { ActiveLimitMenu, ActiveLimitSettings } from "./active-limit";
 
-const state = vi.hoisted(() => ({ limit: 5 as number | null, overLimit: true, pending: 2, go: vi.fn(), origin: null as { path: string; at: string; cause: string } | null, assigned: undefined as string | undefined }));
+const state = vi.hoisted(() => ({ limit: 5 as number | null, overLimit: true, pending: 2, go: vi.fn(), origin: null as { path: string; at: string; cause: string } | null, assigned: undefined as string | undefined, unresolved: [] as { taskId: string; key: string; threadId: string; reasonCode: string; reason: string; recovery: string }[] }));
 vi.mock("../shell/data", () => ({
   useTasksQuery: () => ({ data: {
     count: 6, limit: state.limit, overLimit: state.overLimit, pending: state.pending, verified: true,
-    revision: 1, enablement: { allowed: true },
+    revision: 1, unresolved: state.unresolved, gateAttempts: [], audit: [], enablement: { allowed: true },
     holders: [{ taskId: "task_example", key: "EXA-1", title: "Example card", reasons: ["lead"], origin: state.origin, ...(state.assigned ? { overLimitAssignedAt: state.assigned } : {}) }],
   } }),
   useTasksRpc: () => ({}),
@@ -17,7 +17,7 @@ vi.mock("../shell/routes", () => ({ useTasksNavigation: () => ({ go: state.go })
 
 afterEach(() => {
   cleanup();
-  Object.assign(state, { limit: 5, overLimit: true, pending: 2, origin: null, assigned: undefined });
+  Object.assign(state, { limit: 5, overLimit: true, pending: 2, origin: null, assigned: undefined, unresolved: [] });
   state.go.mockClear();
 });
 
@@ -117,4 +117,14 @@ it("shows the time of the latest over-limit assignment on its own row under the 
   fireEvent.click(screen.getByRole("button", { name: /Active cards:/ }));
   await within(await screen.findByRole("dialog")).findByText("Path unknown");
   expect(screen.queryByText(/Latest over-limit assignment/)).toBeNull();
+});
+
+it("shows unresolved evidence and recovery in menu and settings", async () => {
+  state.unresolved = [{ taskId: "task_example", key: "EXA-2", threadId: "thr_example", reasonCode: "focus_unavailable", reason: "Focus unavailable", recovery: "Wait and retry." }];
+  render(<ActiveLimitMenu projectId="project_example" />);
+  fireEvent.click(screen.getByRole("button", { name: /Active cards:/ }));
+  expect(await screen.findByText(/EXA-2 · thr_example: Focus unavailable. Wait and retry/)).toBeTruthy();
+  cleanup();
+  render(<ActiveLimitSettings projectId="project_example" />);
+  expect(await screen.findByText(/EXA-2 · thr_example: Focus unavailable. Wait and retry/)).toBeTruthy();
 });

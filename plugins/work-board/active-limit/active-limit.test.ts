@@ -322,7 +322,7 @@ describe("Spawn Gate and the latest gate checks", () => {
     // The activity reads are shared for a second: advance the clock past the cache TTL so the next one reaches the host.
     vi.advanceTimersByTime(1100);
     // The gate closes while the host is being read.
-    f.harness.sdk.stub("threads.list", async () => { f.store.tasks.updateProject(f.tracker.id, { requireRecapApproval: "on" }); return []; });
+    f.harness.sdk.stub("threads.list", async ({ threadIds }: { threadIds?: string[] }) => { f.store.tasks.updateProject(f.tracker.id, { requireRecapApproval: "on" }); return (threadIds ?? []).map(id => makeThreadResponse({ id, status: "idle" } as never)); });
     f.threads.threads.set("thr_target", {});
     await expect(f.call("delegateToThread", { taskId: card.id, threadId: "thr_target" })).rejects.toThrow(/Overview approval is required/);
     expect(await holder(f, card)).toBeUndefined();

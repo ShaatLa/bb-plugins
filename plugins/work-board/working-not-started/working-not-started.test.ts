@@ -32,7 +32,7 @@ function world(f: F) {
   f.harness.sdk.stub("threads.interactions.list", async () => []);
   f.harness.sdk.stub("threads.events.list", async (args: { threadId: string; types: string[]; order?: string; limit?: string; beforeSeq?: string }) => {
     const s = sessions.get(args.threadId);
-    if (s && args.types.includes("turn/input/accepted") && args.types.includes("turn/completed") && args.limit === "1") return s.active ? [{ seq: 20, type: "turn/input/accepted", scope: { kind: "turn", turnId: s.turn }, data: { clientRequestId: `req_${s.turn}` } }] : [];
+    if (s && args.types.includes("turn/input/accepted") && args.types.includes("turn/completed")) return s.active ? [{ seq: 20, type: "turn/input/accepted", scope: { kind: "turn", turnId: s.turn }, data: { clientRequestId: `req_${s.turn}` } }] : [];
     // The focus read looks before the accepted turn (seq 20); the receipt search reads other pages.
     if (s && args.types.includes("client/turn/requested") && args.order === "desc" && args.beforeSeq === "20") return [{ seq: 19, type: "client/turn/requested", data: { requestId: `req_${s.turn}`, input: [{ type: "text", text: s.focus ? `<!-- work-board-task:${s.focus} -->\nGo` : "Go" }] } }];
     if (s && args.types.includes("client/turn/requested") && args.order === "asc") {
