@@ -80,7 +80,7 @@ export function activityFeedEntries(
   }));
 }
 
-type ThreadMetadata = Pick<DisplayComment, "threadTitle" | "provider">;
+type ThreadMetadata = Pick<DisplayComment, "threadTitle" | "provider" | "threadAvailable">;
 
 interface FeedCache {
   taskId: string;
@@ -145,8 +145,8 @@ export async function fetchActivityFeed(
     const entries = mergeThreadMetadata(
       baseEntries,
       new Map<string, ThreadMetadata>(
-        (threads as { threadId: string; threadTitle: string | null; provider: DisplayComment["provider"] }[]).map(
-          (thread) => [thread.threadId, { threadTitle: thread.threadTitle, provider: thread.provider }],
+        (threads as { threadId: string; threadTitle: string | null; provider: DisplayComment["provider"]; threadAvailable?: boolean }[]).map(
+          (thread) => [thread.threadId, { threadTitle: thread.threadTitle, provider: thread.provider, threadAvailable: thread.threadAvailable }],
         ),
       ),
     );
@@ -215,7 +215,7 @@ export function agentNotificationTarget(
     }
   }
   if (!latest) return { kind: "none" };
-  if (latest.threadId === null || latest.threadTitle === null) {
+  if (latest.threadId === null || latest.threadTitle === null || latest.threadAvailable === false) {
     return { kind: "unavailable" };
   }
   return { kind: "ready", title: latest.threadTitle };
@@ -361,6 +361,10 @@ export function SystemEvent({ comment, nowMs }: { comment: Comment; nowMs: numbe
 
 export function CommentCard({ entry, nowMs }: { entry: FeedEntry; nowMs: number }) {
   const { comment, attachments } = entry;
+  const rpc = useTasksRpc();
+  const [decisionPending, setDecisionPending] = useState(false);
+  const [decisionError, setDecisionError] = useState<string | null>(null);
+  const [decisionDelivery, setDecisionDelivery] = useState<string | null>(null);
   const agent = comment.kind === "agent";
   const navigate = useBbNavigate();
   const navigation = useTasksNavigation();
@@ -382,9 +386,17 @@ export function CommentCard({ entry, nowMs }: { entry: FeedEntry; nowMs: number 
         <UserAvatar name={comment.authorName} />
       )}
       {/* Host Markdown tables size their breakout from the nearest query container. */}
-      <div className="@container min-w-0 flex-1">
+      <div className={cn("@container min-w-0 flex-1", comment.decision && "rounded-md border border-primary bg-primary/5 p-2")}>
         <div className="mb-0.5 flex items-baseline gap-1.5 text-xs">
           <CommentAuthor comment={comment} />
+          {comment.decision ? <span className="rounded bg-primary px-1 text-primary-foreground">Decision</span> : null}
+          {!comment.evidence ? <button type="button" disabled={decisionPending} className="text-muted-foreground underline" onClick={async () => {
+            setDecisionPending(true); setDecisionError(null);
+            try {
+              const result = await rpc.call("setOwnerDecisionComment", { taskId: comment.taskId, commentId: comment.id, decision: !comment.decision });
+              setDecisionDelivery(result.delivery.outcome === "skipped" ? null : `Delivery: ${result.delivery.outcome}${result.delivery.reason ? ` (${result.delivery.reason})` : ""}`);
+            } catch (error) { setDecisionError(errorMessage(error)); } finally { setDecisionPending(false); }
+          }}>{decisionPending ? "Saving…" : comment.decision ? "Unmark decision" : "Mark decision"}</button> : null}
           {agent && comment.presetName ? (
             <span className="rounded-sm bg-secondary px-1 py-px text-2xs font-semibold text-muted-foreground">
               {comment.presetName}
@@ -394,6 +406,8 @@ export function CommentCard({ entry, nowMs }: { entry: FeedEntry; nowMs: number 
             {formatRelativeTime(comment.createdAt, nowMs)}
           </time>
         </div>
+        {decisionError ? <div className="text-xs text-destructive">{decisionError}</div> : null}
+        {decisionDelivery && !comment.decisionDelivery ? <div className="text-xs text-muted-foreground">{decisionDelivery}</div> : null}
         <AttachmentLinkPreview.Provider value={previewLink}>
         {mentions ? (
           <TasksEditor
@@ -421,7 +435,9 @@ export function CommentCard({ entry, nowMs }: { entry: FeedEntry; nowMs: number 
         {lightbox ? (
           <Lightbox attachment={lightbox} onClose={() => setLightbox(null)} />
         ) : null}
-        {comment.kind === "user" && comment.notifiedCount > 0 ? (
+        {comment.decision && comment.decisionDelivery ? (
+          <div className="mt-1 text-2xs">Decision delivery: {comment.decisionDelivery.outcome}{comment.decisionDelivery.targetThreadId ? ` to ${comment.decisionDelivery.targetThreadId}` : ""}{comment.decisionDelivery.reason ? ` (${comment.decisionDelivery.reason})` : ""}</div>
+        ) : !comment.decision && comment.kind === "user" && comment.notifiedCount > 0 ? (
           <div className="mt-1 flex items-center gap-1 text-2xs font-medium text-success">
             <HugeiconsIcon icon={Notification02Icon} className="size-2.5" />
             notified the last responding agent
@@ -445,6 +461,9 @@ export function CommentComposer({ taskId, notificationTarget }: ComposerProps) {
   const mentionItems = useMentionItems();
   const [body, setBody] = useState("");
   const [notify, setNotify] = useState(true);
+  const [decision, setDecision] = useState(false);
+  const [decisionDelivery, setDecisionDelivery] = useState<string | null>(null);
+  const [decisionTarget, setDecisionTarget] = useState<{ kind: "ready" | "unavailable" | "none"; threadId: string | null; title: string | null } | null>(null);
   const [pendingFiles, setPendingFiles] = useState<StagedAttachment[]>([]);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -452,7 +471,7 @@ export function CommentComposer({ taskId, notificationTarget }: ComposerProps) {
   const sendingRef = useRef(false);
 
   const staged = pendingFiles.filter((entry) => entry.status === "staged");
-  const canSend = !sending && (body.trim().length > 0 || staged.length > 0);
+  const canSend = !sending && (body.trim().length > 0 || (!decision && staged.length > 0));
 
   const removeFile = (id: number) =>
     setPendingFiles((files) => files.filter((entry) => entry.id !== id));
@@ -466,17 +485,26 @@ export function CommentComposer({ taskId, notificationTarget }: ComposerProps) {
     sendingRef.current = true;
     setSending(true);
     setError(null);
+    setDecisionDelivery(null);
     const text = body.trim();
     try {
-      const comment: Comment = (
-        await rpc.call("createComment", {
+      let comment: Comment;
+      if (decision) {
+        const saved = await rpc.call("createOwnerDecisionComment", { taskId, body: text });
+        comment = saved.comment;
+        setDecisionDelivery(`Delivery: ${saved.delivery.outcome}${saved.delivery.reason ? ` (${saved.delivery.reason})` : ""}`);
+      } else {
+        const saved = await rpc.call("createComment", {
           taskId,
           body: text,
           notify: notify && notificationTarget.kind === "ready",
           allowEmptyBody: text.length === 0,
-        })
-      ).comment;
+        });
+        comment = saved.comment;
+        if (saved.delivery) setDecisionDelivery(`Delivery: ${saved.delivery.outcome}${saved.delivery.reason ? ` (${saved.delivery.reason})` : ""}`);
+      }
       setBody("");
+      setDecision(false);
       const failed = await uploadStagedAttachments(staged, {
         commentId: comment.id,
       });
@@ -530,12 +558,15 @@ export function CommentComposer({ taskId, notificationTarget }: ComposerProps) {
       {error ? (
         <div className="mt-2 text-xs text-destructive">{error}</div>
       ) : null}
+      {decisionDelivery ? <div className="mt-2 text-xs text-muted-foreground">{decisionDelivery}</div> : null}
       <div className="mt-2 flex items-center gap-1.5">
-        <AgentNotificationControl
+        <label className="text-xs"><input type="checkbox" checked={decision} onChange={async (event) => { const checked = event.target.checked; setDecision(checked); setDecisionTarget(null); if (checked) { try { setDecisionTarget(await rpc.call("getDecisionTarget", { taskId })); } catch (error) { setError(errorMessage(error)); } } }} /> Decision</label>
+        {decision ? <span className="text-xs">{decisionTarget?.kind === "ready" ? `Notify lead: ${decisionTarget.title ?? decisionTarget.threadId}` : decisionTarget?.kind === "unavailable" ? "Lead unavailable" : decisionTarget?.kind === "none" ? "No lead" : "Checking lead…"}</span> : null}
+        {!decision ? <AgentNotificationControl
           target={notificationTarget}
           checked={notify}
           onCheckedChange={setNotify}
-        />
+        /> : null}
         <input
           ref={fileInputRef}
           type="file"

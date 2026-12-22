@@ -8,6 +8,7 @@ import { initializeTasksSchema } from "../db/schema";
 import { iterationDecisionCopy, iterationQuestionCopy, refreshIterationQuestionCopy } from "./iteration-question-copy";
 import { assertNotPlanApproval } from "../shared/questions";
 import { drainIterationNotices } from "./iteration-limit";
+import { decisionContext } from "../decision/context";
 import type { PlanAuthor, TaskQuestion } from "../shared/contract";
 
 const owner: PlanAuthor = { kind: "person", name: "You", threadId: null };
@@ -52,6 +53,19 @@ async function exhaust(f: ReturnType<typeof setup>) {
   expect(result).toMatchObject({ ok: false, error: { code: "plan_iteration_limit" } });
   expect(result.error.message).toMatch(/3\/3.*wait for the owner/i);
 }
+
+it("keeps a legacy iteration answer without a revision audit in history only", async () => {
+  const f = setup();
+  await exhaust(f);
+  const question = (await f.questions())[0]!;
+  await f.call("answerQuestion", { questionId: question.id, revision: question.revision, selectedOptionIds: [question.options[0]!.id] });
+  const answered = (await f.questions())[0]!;
+  const audit = f.store.tasks.listComments(f.task.id).find(c => c.body.includes(`Question ID: ${answered.id}; revision: ${answered.revision}`))!;
+  f.db.prepare("UPDATE comments SET body=? WHERE id=?").run(audit.body.split("\nQuestion ID:")[0], audit.id);
+  expect(f.db.prepare("SELECT 1 FROM plan_iteration_notices WHERE question_revision=? AND decider='owner'").get(answered.revision)).toBeTruthy();
+  expect(decisionContext(f.bb, f.store, f.task.id).latestOwnerAnswer).toBeNull();
+  expect((await f.questions())[0]).toMatchObject({ id: answered.id, selectedOptionIds: answered.selectedOptionIds, answeredBy: answered.answeredBy });
+});
 
 it("sends the committed limit decision and each API and config refresh once to Oracle", async () => {
   const f = setup();
@@ -411,7 +425,7 @@ it("refreshes the same pending question on language, limit and plan changes and 
   expect(current.prompt).toContain("4 из 2");
   await f.call("answerQuestion", { ...answer, revision: current.revision });
   expect(await f.holds()).toEqual({ holds: [{ taskId: f.task.id, used: 4, limit: 2 }] });
-  expect(f.store.tasks.listComments(f.task.id).some(({ body }) => body === "Предел правок: разбить карточку.")).toBe(true);
+  expect(f.store.tasks.listComments(f.task.id).some(({ body }) => body.startsWith("Предел правок: разбить карточку.\nQuestion ID: "))).toBe(true);
   const answered = await f.questions();
   await f.call("config.set", { projectId, key: "ownerLanguage", value: "en" });
   expect(await f.questions()).toEqual(answered);

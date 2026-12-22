@@ -142,10 +142,11 @@ export function captureProject(
       dodFields.set(row.task_id, field);
     }
     const dodTasks = new Set(dodFields.keys());
+    const allComments = store.tasks.listCommentsForProject(projectId);
     const { postMergeBranches: _localBranches, ...gitSync } = createGitSyncStore(bb.storage.database()).config(projectId);
     const manifest = archiveProjectSchema.parse({
       format: "bb-work-board",
-      version: contextPacks.size ? 45 : tasks.some(task => task.progressKind != null) ? 44 : dodTasks.size ? 43 : staffingSuccessors ? STAFFING_SUCCESSOR_ARCHIVE_VERSION : staffingV2 ? STAFFING_V2_ARCHIVE_VERSION : staffing ? STAFFING_ARCHIVE_VERSION : answeredWithdrawals ? ANSWERED_WITHDRAWAL_ARCHIVE_VERSION : recapNotes ? RECAP_NOTES_ARCHIVE_VERSION : baselines ? 35 : gateFacts ? 34 : exemptions.size > 0 ? 33 : roles ? 32 : crossCard ? 31 : 30,
+      version: allComments.some(comment => comment.decision) ? 46 : contextPacks.size ? 45 : tasks.some(task => task.progressKind != null) ? 44 : dodTasks.size ? 43 : staffingSuccessors ? STAFFING_SUCCESSOR_ARCHIVE_VERSION : staffingV2 ? STAFFING_V2_ARCHIVE_VERSION : staffing ? STAFFING_ARCHIVE_VERSION : answeredWithdrawals ? ANSWERED_WITHDRAWAL_ARCHIVE_VERSION : recapNotes ? RECAP_NOTES_ARCHIVE_VERSION : baselines ? 35 : gateFacts ? 34 : exemptions.size > 0 ? 33 : roles ? 32 : crossCard ? 31 : 30,
       ...(catalog !== null ? { sessionRoles: catalog } : {}),
       gitSync,
       project: archiveProject,
@@ -172,7 +173,6 @@ export function captureProject(
     // The opt-in compact projection leaves out only the comments with a stored proof of being automatic pause output; nothing is changed locally.
     const proven = options.compactAutoPauseComments ? provenAutoPauseComments(db, projectId) : new Set<string>();
     const omittedByTask = new Map<string, Comment[]>();
-    const allComments = store.tasks.listCommentsForProject(projectId);
     if (dodTasks.size) {
       assertNoSecretsInValue(manifest, "archive manifest");
       const keys = new Map(tasks.map(task => [task.id, task.key]));
@@ -200,7 +200,7 @@ export function captureProject(
       return false;
     });
     const commentsByTask = group(options.compactAgentComments || options.compactReviewComments ? kept.map((comment) => {
-      if (protectedComments.has(comment.id) || comment.kind !== "agent" || !(options.compactAgentComments && !comment.evidence || options.compactReviewComments && comment.evidence?.kind === "review")) return comment;
+      if (comment.decision || protectedComments.has(comment.id) || comment.kind !== "agent" || !(options.compactAgentComments && !comment.evidence || options.compactReviewComments && comment.evidence?.kind === "review")) return comment;
       const body = compactedAgentBody(comment.id, comment.body);
       return body === null ? comment : { ...comment, body };
     }) : kept, (c) => c.taskId);
@@ -419,15 +419,24 @@ export function restoreProject(
     const sessionState = (taskId: string) => new Map(db.prepare<[string], { thread_id: string; role: string | null; historical_lead: number }>("SELECT thread_id,role,historical_lead FROM task_threads WHERE task_id=?").all(taskId).map(row => [row.thread_id, JSON.stringify([row.role, row.historical_lead])]));
     const priorSessions = new Map(records.map(record => [record.task.id, sessionState(record.task.id)]));
     const protectedProof = new Map<string, Set<string>>();
+    const localProtectedProof = new Map<string, Set<string>>();
     for (const record of records) {
       const localComments = store.tasks.listComments(record.task.id);
       const ids = new Set<string>();
+      const localIds = new Set<string>();
+      if (readDod(db, record.task.id)) for (const comment of localComments) {
+        if (comment.kind === "system" && comment.body.startsWith("Definition of done checked ")) {
+          const proof = journalProofId(comment.body);
+          if (proof) localIds.add(proof);
+        }
+      }
       for (const comment of [...(readDod(db, record.task.id) ? localComments : []), ...(record.definitionOfDone ? record.comments : [])]) {
         if (comment.kind !== "system" || !comment.body.startsWith("Definition of done checked ")) continue;
         const proof = journalProofId(comment.body);
         if (proof) ids.add(proof);
       }
       protectedProof.set(record.task.id, ids);
+      localProtectedProof.set(record.task.id, localIds);
     }
     const dodMerges = new Map<string, { field: NonNullable<ArchiveTask["definitionOfDone"]>; changed: Set<string>; mutation: boolean }>();
     for (const record of records) {
@@ -768,6 +777,9 @@ export function restoreProject(
       plan("tasks", dbRow({ ...task, ...(manifest.version < 16 ? { progressNote: null, progressUpdatedAt: null, progressUpdatedBy: null } : {}), progressKind: task.progressKind ?? null, archivedAt: task.archivedAt ?? null }), ["id"], ["project_id"]);
       for (const comment of record.comments) {
         const existing = localComments.get(comment.id);
+        if (comment.decision && (comment.evidence || comment.kind === "system" || existing?.evidence || existing?.kind === "system")) throw new Error(`Cannot mark evidence or system comment as a decision: ${comment.id}`);
+        if (existing && localProtectedProof.get(task.id)?.has(comment.id) && Boolean(existing.decision) !== Boolean(comment.decision)) throw new Error(`Cannot change the decision mark on protected proof comment: ${comment.id}`);
+        if (existing && Boolean(existing.decision) !== Boolean(comment.decision) && !overwrite) throw new Error(`Import conflict: decision state ${comment.id}; use --overwrite`);
         const existingJournal = hasLocalDod && existing?.kind === "system" && existing.body.startsWith("Definition of done ") ? existing : undefined;
         if (existingJournal && JSON.stringify(existingJournal) !== JSON.stringify(comment)) throw new Error(`Conflicting Definition of done journal: ${_key}`);
         if (protectedProof.get(task.id)?.has(comment.id)) {
@@ -796,6 +808,7 @@ export function restoreProject(
           "comments",
           dbRow({
             ...comment,
+            decision: comment.decision ? 1 : 0,
             ...(verifiedProofUpgrades.has(comment.id) ? { notifiedCount: existing!.notifiedCount } : {}),
             evidence: comment.evidence
               ? JSON.stringify(comment.evidence)
@@ -902,6 +915,10 @@ export function restoreProject(
     const voidedAt = new Date().toISOString();
     for (const record of records) voidRecord.run(voidedAt, record.task.id, record.task.id);
     for (const { table, row, keys } of orderedChanges) {
+      if (table === "comments") {
+        const current = db.prepare<[SqlValue], { body: string; decision: number }>("SELECT body,decision FROM comments WHERE id=?").get(row.id!);
+        if (current && (current.body !== row.body || current.decision !== row.decision)) db.prepare("DELETE FROM decision_deliveries WHERE comment_id=?").run(row.id!);
+      }
       if (table === "tasks" && typeof row.id === "string" && typeof row.status === "string") {
         const current = db.prepare<[string], { status: string }>("SELECT status FROM tasks WHERE id=?").get(row.id);
         if (current && current.status !== row.status) {

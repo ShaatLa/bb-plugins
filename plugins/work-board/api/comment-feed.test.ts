@@ -153,6 +153,8 @@ describe("comment feed RPCs", () => {
     expect(byThread.get("thr_live").threadTitle).toBe("Live work");
     expect(byThread.get("thr_archived").threadTitle).toBe("Old work");
     expect(byThread.get("thr_deleted").threadTitle).toBe("Gone work");
+    expect(byThread.get("thr_archived").threadAvailable).toBe(false);
+    expect(byThread.get("thr_deleted").threadAvailable).toBe(false);
     expect(byThread.get("thr_side").threadTitle).toBeNull();
     expect(byThread.get("thr_live").provider).toMatchObject({ id: "codex", name: "Codex" });
     // Active list, archived list, then get only for the ids no list returned (deleted, unknown).

@@ -90,6 +90,26 @@ function comment(
 }
 
 describe("CommentCard thread links", () => {
+  it("marks and unmarks decisions, showing pending, errors and persisted delivery", async () => {
+    let release!: () => void;
+    rpcCall.mockImplementationOnce(() => new Promise(resolve => { release = () => resolve({ delivery: { outcome: "sent", targetThreadId: "thr_lead", reason: null } }); }));
+    const entry = { ...comment("user"), decision: true as const, notifiedCount: 1, decisionDelivery: { outcome: "sent" as const, targetThreadId: "thr_lead", reason: null } };
+    render(<CommentCard entry={{ comment: entry, attachments: [] }} nowMs={Date.now()} />);
+    expect(screen.getByText(/Decision delivery: sent to thr_lead/)).toBeTruthy();
+    expect(screen.queryByText(/last responding agent/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Unmark decision" }));
+    expect(screen.getByText("Saving…")).toBeTruthy();
+    release();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Unmark decision" })).toBeTruthy());
+    expect(screen.queryByText("Delivery: sent")).toBeNull();
+  });
+  it("shows a mark error inline and disables notification for unavailable threads", async () => {
+    rpcCall.mockRejectedValueOnce(new Error("Could not mark"));
+    render(<CommentCard entry={{ comment: comment("user"), attachments: [] }} nowMs={Date.now()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Mark decision" }));
+    await waitFor(() => expect(screen.getByText("Could not mark")).toBeTruthy());
+    expect(agentNotificationTarget([{ ...comment("agent", "thr_old", "Old"), threadAvailable: false }])).toEqual({ kind: "unavailable" });
+  });
   it("hands the host Markdown a native thread mention for a same-origin thread URL only", () => {
     const body = [
       `${window.location.origin}/projects/proj_example1/threads/thr_example1`,
@@ -406,6 +426,17 @@ async function renderComposerWithTask(options?: {
 }
 
 describe("CommentComposer", () => {
+  it("creates a decision and shows its lead and delivery", async () => {
+    rpcCall.mockImplementation(async (method: string) => method === "getDecisionTarget" ? { kind: "ready", threadId: "thr_lead", title: "Lead" } : { comment: comment("user"), delivery: { outcome: "sent", targetThreadId: "thr_lead", reason: null } });
+    render(<CommentComposer taskId="task" notificationTarget={{ kind: "none" }} />);
+    fireEvent.change(screen.getByRole("textbox", { name: "Comment body" }), { target: { value: "A decision" } });
+    fireEvent.click(screen.getByRole("checkbox", { name: "Decision" }));
+    await waitFor(() => expect(screen.getByText("Notify lead: Lead")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: "Comment" }));
+    await waitFor(() => expect(screen.getByText("Delivery: sent")).toBeTruthy());
+    expect((screen.getByRole("checkbox", { name: "Decision" }) as HTMLInputElement).checked).toBe(false);
+    expect(rpcCall).toHaveBeenCalledWith("createOwnerDecisionComment", { taskId: "task", body: "A decision" });
+  });
   it("single-flights rapid submit activation into one comment and send", async () => {
     const { store, task, harness, releaseSend } = await renderComposerWithTask({
       body: "Only once",

@@ -271,6 +271,42 @@ export async function deliverCommentToLatestAgent(
   }
 }
 
+/** Ordinary comment notification uses the selected recipient only, without climbing to its parent. */
+export async function deliverOrdinaryComment(bb: BbPluginApi, store: TasksStore, input: DeliverCommentInput) {
+  const task = store.getTask(input.taskId);
+  if (!task) throw new Error(`Task not found: ${input.taskId}`);
+  const previous = store.listTaskThreads(input.taskId);
+  const preferred = store.getLatestAgentComment(input.taskId, input.commentId)?.threadId;
+  const detached = store.listComments(input.taskId).filter(comment => comment.kind === "system" && comment.body.startsWith("Thread detached"));
+  const priorDetach = [...detached].reverse().find(comment => comment.threadId === preferred);
+  const stillAttached = previous.some(link => link.threadId === preferred);
+  if (preferred && !stillAttached && priorDetach && /^Thread detached \((archived|deleted|missing|private)\):/.test(priorDetach.body))
+    return { outcome: "recipient_unavailable" as const, targetThreadId: preferred, reason: "The recipient is unavailable" };
+  // Check a selected archived recipient before reconciliation detaches it; it must not fall through to a parent.
+  const canUsePreferred = preferred && !detached.some(comment => comment.threadId === preferred) && (previous.length > 0 || detached.length === 0);
+  const links = await reconcileTaskThreads(bb, store, input.taskId);
+  const fallbackIds = store.parentFallbackThreadIds(input.taskId);
+  const threadId = (canUsePreferred ? preferred : links.find(link => !fallbackIds.has(link.threadId))?.threadId) ?? null;
+  if (!threadId) return { outcome: "no_lead" as const, targetThreadId: null, reason: null };
+  return serialPerThread(threadId, async () => {
+    try {
+      const thread = await bb.sdk.threads.get({ threadId });
+      if (threadUnavailable(thread) || thread.status === "stopping") return { outcome: "recipient_unavailable" as const, targetThreadId: threadId, reason: "The recipient is unavailable" };
+      try { await assertSessionDeliverable(bb, threadId, thread); }
+      catch { return { outcome: "recipient_unavailable" as const, targetThreadId: threadId, reason: "The recipient environment is unavailable" }; }
+      const current = await bb.sdk.threads.get({ threadId });
+      if (threadUnavailable(current) || current.status === "stopping") return { outcome: "recipient_unavailable" as const, targetThreadId: threadId, reason: "The recipient is unavailable" };
+      const body = typeof input.body === "function" ? input.body() : input.body;
+      try {
+        await bb.sdk.threads.send({ threadId, originPluginId: bb.pluginId, input: [{ type: "text", text: withPluginHeader(bb.pluginId, steerPrompt(task.key, input.authorName, body)), mentions: [] }], mode: "steer-if-active" });
+      } catch (error) {
+        return { outcome: "failed" as const, targetThreadId: threadId, reason: isDefiniteSendFailure(error) ? errorMessage(error) : `Delivery unconfirmed: ${errorMessage(error)}` };
+      }
+      return { outcome: "sent" as const, targetThreadId: threadId, reason: null };
+    } catch (error) { return { outcome: (typeof error === "object" && error !== null && "code" in error && error.code === "thread_not_found" ? "recipient_unavailable" : "failed") as "recipient_unavailable" | "failed", targetThreadId: threadId, reason: errorMessage(error) }; }
+  });
+}
+
 /** The first candidate that can take a message; `candidates` grows with the parents of archived ones unless `climb` is false. Throws when a read fails. */
 export async function firstReachable(bb: BbPluginApi, candidates: string[], at: { threadId?: string } = {}, skipMissing = false, climb = true): Promise<string | undefined> {
   for (const threadId of candidates) {

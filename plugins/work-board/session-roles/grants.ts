@@ -40,7 +40,7 @@ export function issueGrant(db: Database, manager: string, projectId: string, req
       ).run(projectId, projectId, MAX_OUTSTANDING_GRANTS - 1);
     } else {
       db.prepare<[number]>(
-        "DELETE FROM session_role_grants WHERE digest IN (SELECT digest FROM session_role_grants WHERE json_extract(request, '$.kind') NOT IN ('dod_check', 'dod_override') ORDER BY expires_at, digest LIMIT max(0, (SELECT COUNT(*) FROM session_role_grants WHERE json_extract(request, '$.kind') NOT IN ('dod_check', 'dod_override')) - ?))",
+        "DELETE FROM session_role_grants WHERE digest IN (SELECT digest FROM session_role_grants WHERE json_extract(request, '$.kind') IN ('catalog', 'attach', 'correct', 'dod_change', 'dod_setting', 'plan_exemption') ORDER BY expires_at, digest LIMIT max(0, (SELECT COUNT(*) FROM session_role_grants WHERE json_extract(request, '$.kind') IN ('catalog', 'attach', 'correct', 'dod_change', 'dod_setting', 'plan_exemption')) - ?))",
       ).run(MAX_OUTSTANDING_GRANTS - 1);
     }
     db.prepare<[string, string, string, string, string]>("INSERT INTO session_role_grants(digest, manager, project_id, request, expires_at) VALUES (?, ?, ?, ?, ?)")

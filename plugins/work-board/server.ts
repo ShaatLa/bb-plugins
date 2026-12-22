@@ -22,6 +22,7 @@ import { registerLifecycle } from "./lifecycle";
 import { registerCardSessionRoleTool } from "./session-roles/card-tool";
 import { registerCreatedCardTools } from "./created-cards/tools";
 import { registerSessionRoleAuthorizeTool } from "./session-roles/tool";
+import { registerDecisionAuthorizeTool } from "./decision/tool";
 import { registerPlanExemptionAuthorizeTool } from "./plan-exemption/tool";
 import { TASK_LINK_INSTRUCTIONS } from "./shared/task-link";
 import { registerMentions } from "./mentions";
@@ -59,6 +60,8 @@ export default async function plugin(bb: BbPluginApi) {
   bb.log.info(`${WORK_BOARD_PLUGIN_NAME} ${WORK_BOARD_PLUGIN_VERSION} loaded`);
 
   const store = createStore(bb);
+  // An interrupted send may have reached the lead. Do not retry an ambiguous delivery.
+  bb.storage.database().prepare("UPDATE decision_deliveries SET payload=json_set(payload,'$.outcome','failed','$.reason','Delivery unconfirmed after restart') WHERE json_extract(payload,'$.outcome')='pending'").run();
   repairExemptPlanDebt(bb.storage.database());
   await migrateSettings(bb);
   await registerGlobalSettings(bb, () => {
@@ -91,6 +94,7 @@ export default async function plugin(bb: BbPluginApi) {
   // Check answers held for the agent: a per-minute safety timer, and a drain at startup for batches left by a restart.
   checkOutbox(bb, store).register();
   registerSessionRoleAuthorizeTool(bb, store);
+  registerDecisionAuthorizeTool(bb, store);
   registerCardSessionRoleTool(bb, store);
   registerCreatedCardTools(bb, store);
   registerPlanExemptionAuthorizeTool(bb, store);

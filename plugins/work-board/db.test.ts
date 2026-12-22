@@ -284,7 +284,7 @@ describe("tasks storage", () => {
       expect(after[0].map(value => { const { progress_kind: _kind, progress_revision: _revision, ...row } = value as Record<string, unknown>; return row; })).toEqual(before[0]);
       expect(after[1].every(value => (value as Record<string, unknown>).last_working_at === null)).toBe(true);
       expect(after[1].map((value) => { const { last_working_at: _added, role: _role, historical_lead: _marker, ...row } = value as Record<string, unknown>; return row; })).toEqual(before[1]);
-      expect(after[2].map(value => { const { dod_order: _order, ...row } = value as Record<string, unknown>; return row; })).toEqual(before[2]);
+      expect(after[2].map(value => { const { dod_order: _order, decision: _decision, ...row } = value as Record<string, unknown>; return row; })).toEqual(before[2]);
       expect(scheduleHistory(db)).toEqual(history);
       expect(db.pragma("foreign_key_check")).toEqual([]);
       expect(store.listTasks({ projectId: f.projectId }).map(t => t.id).sort()).toEqual([f.template, f.pending, f.completed, f.parent, f.once, f.expired].sort());

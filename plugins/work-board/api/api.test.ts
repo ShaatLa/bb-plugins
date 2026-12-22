@@ -53,7 +53,7 @@ describe("Tasks RPC domain API", () => {
   });
 
   it.each(["get", "send"])(
-    "returns and publishes a persisted comment while notification %s is blocked",
+    "publishes a persisted comment and waits while notification %s is blocked",
     async (blockedOperation) => {
       let releaseDelivery = () => {};
       const deliveryGate = new Promise<void>((resolve) => {
@@ -105,16 +105,14 @@ describe("Tasks RPC domain API", () => {
       try {
         await new Promise<void>((resolve) => setImmediate(resolve));
         expect(store.tasks.listComments(task.id)).toHaveLength(2);
-        expect(responseReturned).toBe(true);
-        const { comment } = await response;
-        expect(comment.notifiedCount).toBe(0);
+        expect(responseReturned).toBe(false);
         expect(harness.realtimeSignals).toEqual([
           { channel: "comments:changed", payload: { taskId: task.id } },
         ]);
         releaseDelivery();
-        await expect
-          .poll(() => store.tasks.getComment(comment.id)?.notifiedCount)
-          .toBe(1);
+        const { comment, delivery } = await response;
+        expect(comment.notifiedCount).toBe(1);
+        expect(delivery?.outcome).toBe("sent");
         expect(harness.realtimeSignals).toEqual([
           { channel: "comments:changed", payload: { taskId: task.id } },
           { channel: "comments:changed", payload: { taskId: task.id } },
@@ -158,7 +156,7 @@ describe("Tasks RPC domain API", () => {
         threadId: "thr_failed_delivery",
         body: "Prior reply",
       });
-      const { comment } = tasksRpcContract.createComment.output.parse(
+      const { comment, delivery } = tasksRpcContract.createComment.output.parse(
         await harness.callRpc("createComment", {
           taskId: task.id,
           body: "New context",
@@ -171,10 +169,7 @@ describe("Tasks RPC domain API", () => {
         body: "New context",
         notifiedCount: 0,
       });
-      expect(harness.logEntries).toContainEqual({
-        level: "warn",
-        message: expect.stringContaining("Delivery unavailable"),
-      });
+      expect(delivery).toMatchObject({ outcome: "failed", reason: "Delivery unconfirmed: Delivery unavailable" });
     } finally {
       await harness.dispose();
     }
@@ -303,7 +298,7 @@ describe("Tasks RPC domain API", () => {
       }),
     );
 
-    expect(result.comment.notifiedCount).toBe(0);
+    expect(result.comment.notifiedCount).toBe(1);
     await expect
       .poll(() => store.tasks.getComment(result.comment.id)?.notifiedCount)
       .toBe(1);
@@ -853,14 +848,7 @@ describe("Tasks RPC domain API", () => {
       notifiedCount: 0,
     });
     await vi.waitFor(() => expect(harness.sdk.callsTo("threads.send")).toHaveLength(1));
-    expect(harness.logEntries).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          level: "warn",
-          message: expect.stringContaining("thr_failing"),
-        }),
-      ]),
-    );
+    expect(result.delivery).toMatchObject({ outcome: "failed", targetThreadId: "thr_failing" });
     await harness.dispose();
   });
 

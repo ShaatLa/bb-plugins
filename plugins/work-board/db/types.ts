@@ -100,6 +100,7 @@ export interface TaskLabel {
 }
 
 export interface Comment {
+  decision?: true;
   evidence?: Evidence;
   id: string;
   taskId: string;

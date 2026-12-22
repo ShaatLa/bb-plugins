@@ -71,7 +71,8 @@ import {
   deleteAttachmentById,
   removeAttachmentBlobs,
 } from "../attachments";
-import { deliverCommentToLatestAgent, notifyThread, steerThread, deliverReport } from "../steer";
+import { assertSessionDeliverable, deliverOrdinaryComment, notifyThread, steerThread, deliverReport } from "../steer";
+import { writeDecision } from "../decision/service";
 import { reportRoute, reportDeliveryMode, normalizeReportKind } from "../config/report-notifications";
 import { getTaskCostSpans } from "../costs";
 import { reconcileTaskThreads, reconcileTaskThreadsWithAvailability, threadLiveStatus } from "../lifecycle/thread-links";
@@ -497,6 +498,7 @@ function attachmentsForTasks(
 interface AgentThreadInfo {
   title: string | null;
   providerId: string;
+  available: boolean;
 }
 
 function sdkErrorCode(error: unknown): string | undefined {
@@ -518,14 +520,14 @@ function agentThreadIds(comments: readonly StoredComment[]): Set<string> {
 type SdkThreadRow = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["get"]>>;
 
 function agentThreadInfo(
-  thread: Pick<SdkThreadRow, "title" | "titleFallback" | "providerId" | "originKind" | "originPluginId" | "visibility">,
+  thread: Pick<SdkThreadRow, "title" | "titleFallback" | "providerId" | "originKind" | "originPluginId" | "visibility" | "archivedAt" | "deletedAt" | "status">,
 ): AgentThreadInfo {
   const title = isSideChatShapedThread(thread)
     ? undefined
     : [thread.title, thread.titleFallback].find(
         (candidate) => candidate !== null && candidate.trim() !== "",
       );
-  return { title: title ?? null, providerId: thread.providerId };
+  return { title: title ?? null, providerId: thread.providerId, available: !isSideChatShapedThread(thread) && thread.archivedAt == null && thread.deletedAt == null && thread.status !== "stopping" };
 }
 
 /**
@@ -609,15 +611,16 @@ async function resolveCommentThreads(
   bb: BbPluginApi,
   threadIds: Iterable<string>,
 ): Promise<{
-  byThread: Map<string, { threadTitle: string | null; provider: CommentProvider }>;
+  byThread: Map<string, { threadTitle: string | null; provider: CommentProvider; threadAvailable: boolean }>;
   complete: boolean;
 }> {
   const { infos, complete: threadsComplete } = await resolveAgentThreadInfo(bb, threadIds);
   const { badges, complete: providersComplete } = await resolveProviderBadges(bb, infos);
-  const byThread = new Map<string, { threadTitle: string | null; provider: CommentProvider }>();
+  const byThread = new Map<string, { threadTitle: string | null; provider: CommentProvider; threadAvailable: boolean }>();
   for (const [threadId, info] of infos) {
     byThread.set(threadId, {
       threadTitle: info.title,
+      threadAvailable: info.available,
       provider: badges.get(info.providerId) ?? {
         id: info.providerId,
         name: info.providerId,
@@ -637,7 +640,14 @@ function commentsRevisionPart(bb: BbPluginApi, taskId: string): string {
       "/* comments revision */ SELECT COUNT(*) AS n, MAX(id) AS last, SUM(notified_count) AS notified FROM comments WHERE task_id = ?",
     )
     .get(taskId)!;
-  return `${row.n}:${row.last ?? ""}:${row.notified ?? 0}`;
+  const decisions = bb.storage.database().prepare<[string], { id: string }>(
+    "SELECT id FROM comments WHERE task_id = ? AND decision = 1 ORDER BY id",
+  ).all(taskId);
+  const digest = createHash("sha256");
+  for (const { id } of decisions) digest.update(id).update("\n");
+  const deliveries = bb.storage.database().prepare<[string], { comment_id: string; payload: string }>("SELECT d.comment_id,d.payload FROM decision_deliveries d JOIN comments c ON c.id=d.comment_id WHERE c.task_id=? AND c.decision=1 ORDER BY d.comment_id").all(taskId);
+  for (const row of deliveries) digest.update(row.comment_id).update("\n").update(row.payload).update("\n");
+  return `${row.n}:${row.last ?? ""}:${row.notified ?? 0}:${digest.digest("hex")}`;
 }
 
 /** Count plus a digest of the whole ordered id set: a replaced non-maximum attachment still changes the token. */
@@ -654,6 +664,7 @@ function attachmentsRevisionPart(bb: BbPluginApi, taskId: string): string {
 }
 
 interface CreateCommentInput {
+  onDelivery?: (delivery: Awaited<ReturnType<typeof deliverOrdinaryComment>>) => void;
   evidence?: Evidence;
   recordedByThread?: string | null;
   taskId: string;
@@ -696,14 +707,15 @@ export async function createComment(
   if (!input.notify) return comment;
 
   const deliver = async (): Promise<StoredComment> => {
-    const notifiedCount = await deliverCommentToLatestAgent(bb, store.tasks, {
+    const delivery = await deliverOrdinaryComment(bb, store.tasks, {
       taskId: comment.taskId,
       commentId: comment.id,
       body: comment.body,
       authorName: comment.authorName,
     });
+    input.onDelivery?.(delivery);
     const updated = store.transaction(() =>
-      store.tasks.updateComment(comment.id, { notifiedCount }),
+      store.tasks.updateComment(comment.id, { notifiedCount: delivery.outcome === "sent" ? 1 : 0 }),
     );
     publishCommentsChanged(bb, input.taskId);
     return updated;
@@ -1954,6 +1966,7 @@ export function registerHandlers(
       return { labels: store.tasks.listLabels(input.projectId) };
     },
     async createComment(input) {
+      let delivery: Awaited<ReturnType<typeof deliverOrdinaryComment>> | undefined;
       const comment = await createComment(bb, store, {
         taskId: input.taskId,
         kind: "user",
@@ -1963,16 +1976,47 @@ export function registerHandlers(
         body: input.body,
         ...(input.evidence ? { evidence: input.evidence } : {}),
         notify: input.notify,
-        awaitDelivery: false,
+        awaitDelivery: true,
+        onDelivery: (value) => { delivery = value; },
       });
-      return { comment };
+      return { comment, ...(delivery ? { delivery } : {}) };
+    },
+    createDecisionComment(input) {
+      return writeDecision(bb, store, { ...input, owner: false, operation: "create" });
+    },
+    setDecisionComment(input) {
+      return writeDecision(bb, store, { ...input, owner: false, operation: "set" });
+    },
+    createOwnerDecisionComment(input, context?: import("@get-bb/plugin-sdk").ExperimentalPluginRpcHandlerContext) {
+      if (context?.experimental_caller?.kind === "plugin") throw new Error("Only the owner can write a decision without manager authorization");
+      return writeDecision(bb, store, { ...input, owner: true, operation: "create" });
+    },
+    setOwnerDecisionComment(input, context?: import("@get-bb/plugin-sdk").ExperimentalPluginRpcHandlerContext) {
+      if (context?.experimental_caller?.kind === "plugin") throw new Error("Only the owner can write a decision without manager authorization");
+      return writeDecision(bb, store, { ...input, owner: true, operation: "set" });
+    },
+    listDecisionComments(input) {
+      return { comments: store.tasks.listComments(input.taskId).filter((comment) => comment.decision).sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id)) };
+    },
+    async getDecisionTarget(input) {
+      const threadId = activeLeadOf(bb.storage.database(), input.taskId);
+      if (!threadId) return { kind: "none" as const, threadId: null, title: null };
+      try {
+        const thread = await bb.sdk.threads.get({ threadId });
+        const info = agentThreadInfo(thread);
+        if (info.available) await assertSessionDeliverable(bb, threadId, thread);
+        return { kind: info.available ? "ready" as const : "unavailable" as const, threadId, title: info.title };
+      } catch { return { kind: "unavailable" as const, threadId, title: null }; }
     },
     async listComments(input) {
       const comments = store.tasks.listComments(input.taskId);
+      const deliveryRows = bb.storage.database().prepare<[string], { comment_id: string; payload: string }>("SELECT d.comment_id,d.payload FROM decision_deliveries d JOIN comments c ON c.id=d.comment_id WHERE c.task_id=? AND c.decision=1").all(input.taskId);
+      const deliveries = new Map(deliveryRows.map(row => [row.comment_id, JSON.parse(row.payload)]));
+      const addDelivery = (comment: StoredComment) => ({ ...comment, ...(deliveries.has(comment.id) ? { decisionDelivery: deliveries.get(comment.id) } : {}) });
       // Taken in the same synchronous step as the rows, so the token is never newer than the data it came with.
       const revision = input.withRevision ? { revision: commentsRevisionPart(bb, input.taskId) } : {};
       if (input.resolveMetadata === false) {
-        return { comments: comments.map((comment) => ({ ...comment, threadTitle: null, provider: null })), ...revision };
+        return { comments: comments.map((comment) => ({ ...addDelivery(comment), threadTitle: null, provider: null })), ...revision };
       }
       const { byThread } = await resolveCommentThreads(bb, agentThreadIds(comments));
       return {
@@ -1981,7 +2025,7 @@ export function registerHandlers(
             comment.kind === "agent" && comment.threadId !== null
               ? byThread.get(comment.threadId)
               : undefined;
-          return { ...comment, threadTitle: meta?.threadTitle ?? null, provider: meta?.provider ?? null };
+          return { ...addDelivery(comment), threadTitle: meta?.threadTitle ?? null, provider: meta?.provider ?? null, ...(meta ? { threadAvailable: meta.threadAvailable } : {}) };
         }),
         ...revision,
       };

@@ -184,6 +184,7 @@ interface TaskLabelRow {
 }
 
 interface CommentRow {
+  decision: number;
   evidence: string | null;
   id: string;
   task_id: string;
@@ -510,6 +511,7 @@ function commentFromRow(row: CommentRow): Comment {
     presetName: row.preset_name,
     threadId: row.thread_id,
     body: row.body,
+    ...(row.decision ? { decision: true as const } : {}),
     ...(row.evidence
       ? { evidence: evidenceSchema.parse(JSON.parse(row.evidence)) }
       : {}),

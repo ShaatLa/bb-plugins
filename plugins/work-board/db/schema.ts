@@ -2293,6 +2293,8 @@ export const MIGRATIONS = [
      payload TEXT NOT NULL,
      PRIMARY KEY(task_id, version)
    );`,
+  `ALTER TABLE comments ADD COLUMN decision INTEGER NOT NULL DEFAULT 0 CHECK(decision IN (0,1));`,
+  `CREATE TABLE decision_deliveries (comment_id TEXT PRIMARY KEY REFERENCES comments(id) ON DELETE CASCADE, attempt TEXT NOT NULL, payload TEXT NOT NULL);`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

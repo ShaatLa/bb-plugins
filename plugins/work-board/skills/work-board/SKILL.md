@@ -26,6 +26,8 @@ Fetch files with `bb work-board attachment get ID --out PATH`. Follow omission h
 
 Replace Current state at milestones with `bb work-board update KEY --progress "…"` (4 KB). Include results, next step, blockers and evidence links. Keep history in comments. Post one `bb work-board comment KEY --body "…"` per meaningful result with validation and remaining risks. Attach long reports (8 KB comment limit). Never include secrets.
 
+For a decision that changes or constrains work, the project manager prepares a one-use grant with `work_board_authorize_decision`, then runs `bb work-board decision create KEY --body TEXT --authorization REF` (or `--body-file PATH`), `decision mark KEY --comment ID --authorization REF`, or `decision unmark KEY --comment ID --authorization REF`. Read marked decisions with `decision list KEY --json`, or the latest decision and owner answer with `decision context KEY --json`. Old `Resolution:` text is not automatically marked. The card interface also offers decision controls. The owner-facing RPC methods reject plugin callers, but the host cannot distinguish a direct client RPC call by an agent from the owner UI; client identity is unverified. Manager CLI and manager RPC writes require a verified manager grant.
+
 If blocked, record why and what would unblock you. A child reports blockers to the configured recipients with `report --kind blocker`. When handing off, include the next step and handoff path, keep status accurate and run `bb work-board detach KEY` if responsibility ends. At completion use the project's review status while review remains. Move to Done only when all criteria are met. Completed links stay as history.
 
 ## Ask the owner on the task

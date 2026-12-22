@@ -1,5 +1,6 @@
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { decisionContextSchema } from "./contract";
 
 /**
  * Discoverable read API for other plugins (`bb plugin rpc list work-board`).
@@ -17,6 +18,7 @@ const publicStatus = z.object({
 });
 
 export const publicRpcContract = defineRpcContract({
+  getDecisionContext: { input: z.object({ taskId: z.string() }).strict(), output: decisionContextSchema },
   threadBoard: {
     input: z.object({ threadId: z.string().regex(/^thr_[A-Za-z0-9_-]+$/) }),
     output: z.object({

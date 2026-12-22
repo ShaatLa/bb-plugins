@@ -149,10 +149,9 @@ export function projectIterationHolds(db: Database, tasks: TasksStore, projectId
 export type IterationActor = { name: string; oracle: boolean };
 const OWNER_APP: IterationActor = { name: "Owner app", oracle: false };
 /** The lines that make the saved answer record: the Oracle marker only for the verified path. */
-const answerRecord = (actor: IterationActor, questionId: string, revision: number, replacesOracle = false) =>
+const answerRecord = (actor: IterationActor, questionId: string, revision: number) =>
   actor.oracle ? `\nAnswer source: oracle\nQuestion ID: ${questionId}; revision: ${revision}`
-    // An owner answer that replaces Oracle's carries the same revision marker, without the Oracle source line, so the list finds the exact record.
-    : replacesOracle ? `\nQuestion ID: ${questionId}; revision: ${revision}` : "";
+    : `\nQuestion ID: ${questionId}; revision: ${revision}`;
 
 /**
  * `recorded` runs right after the answer is saved and before any status move it causes, so the verified Oracle answer and its provenance are
@@ -203,7 +202,7 @@ export function answerIterationQuestion(db: Database, tasks: TasksStore, hold: H
       db.prepare(`INSERT INTO plan_iteration_notices (notice_id,hold_id,project_id,task_id,task_key,state,decision,question_revision,changed_answer,created_at,decider)
         VALUES (?,?,?,?,?,'routed',?,?,1,?,?)`).run(`${question.id}:${next.revision}`, hold.id, hold.project_id, hold.task_id, task.key, terminal, next.revision, now, decider);
     }
-    const comment = tasks.createComment({ taskId: task.id, kind: "system", authorName: actor.name, body: (terminal === "reduce" ? "Plan iteration limit: cut the plan to the minimum and revise it." : "Plan iteration limit: do not do the card; canceled.") + answerRecord(actor, question.id, next.revision, question.answeredBy === "Oracle") });
+    const comment = tasks.createComment({ taskId: task.id, kind: "system", authorName: actor.name, body: (terminal === "reduce" ? "Plan iteration limit: cut the plan to the minimum and revise it." : "Plan iteration limit: do not do the card; canceled.") + answerRecord(actor, question.id, next.revision) });
     return { question: next, commentId: comment.id, terminal };
   }
   const choice = option === hold.cut_option_id ? "cut" : "split";
@@ -225,7 +224,7 @@ export function answerIterationQuestion(db: Database, tasks: TasksStore, hold: H
   recorded?.(next);
   const comment = tasks.createComment({
     taskId: hold.task_id, kind: "system", authorName: actor.name,
-    body: iterationDecisionCopy(current.language, choice, current.ceiling, allowance, current.origin) + answerRecord(actor, question.id, next.revision, question.answeredBy === "Oracle"),
+    body: iterationDecisionCopy(current.language, choice, current.ceiling, allowance, current.origin) + answerRecord(actor, question.id, next.revision),
   });
   return { question: next, commentId: comment.id };
 }

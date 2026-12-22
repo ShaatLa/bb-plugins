@@ -615,13 +615,46 @@ authored the latest reply, resuming that thread when it is idle. Turn it off to
 keep the comment in Work Board only. If no agent has replied, the disabled control
 says so explicitly. Agents and scripts can use the same behavior with
 `bb work-board comment PROD-1 --body "New context" --notify`.
-The app and Work Board RPC return the saved comment before notification delivery,
-with `notifiedCount` initially 0. Comment change events publish immediately and
-again when delivery finishes. The CLI waits for delivery, so `--notify --json`
-includes the final `notifiedCount`. Failed delivery leaves that count at 0.
+The app, Work Board RPC and CLI wait for the notification attempt and return its
+outcome; failed delivery leaves `notifiedCount` at 0. An archived or stopping
+recipient is unavailable and the notice does not move to its parent.
 When run from a thread, the CLI preserves that agent thread and any explicit
 `--author`; notification still targets the prior latest responder rather than
 the newly recorded agent comment itself.
+
+### Decision comments
+
+The project manager can prepare a one-use authorization with
+`work_board_authorize_decision`, then run `bb work-board decision create KEY
+--body TEXT --authorization REF` (or `--body-file PATH`), `decision mark KEY
+--comment ID --authorization REF`, or `decision unmark KEY --comment ID
+--authorization REF`. The body supplied to the tool must be the same text as
+the command reads. Only ordinary user or agent comments can be marked. The
+manager grant is bound to the task, operation, holder and manager revision; it
+expires after five minutes and is consumed in the write transaction. Only its
+digest is stored, and decision grants have their own bounded pool of 64. The
+manager's identity comes from the host tool context, not a CLI argument.
+The reusable manager-grant primitive in `manager-grants/grants.ts` accepts a
+typed normalized operation and a pool namespace, binds the project and holder
+to the manager revision, and consumes the grant atomically with the write.
+
+The card also offers decision controls. The owner-facing RPCs
+`createOwnerDecisionComment` and `setOwnerDecisionComment` reject plugin
+callers, but the host identifies the app, CLI and agent RPC clients alike as
+`client`: these calls do **not** verify owner identity. The manager RPCs
+`createDecisionComment` and `setDecisionComment` always require a grant.
+Decision writes return their saved comment and synchronous delivery outcome to
+the current lead, even when delivery fails. The card retains that outcome locally
+and displays it on reload. Marking an already-marked comment
+or clearing an unmarked one skips delivery.
+
+`bb work-board decision list KEY --json` and RPC `listDecisionComments` list the marked comments;
+`decision context KEY --json` and RPC `getDecisionContext` return the newest
+decision and verified owner answer, counts of earlier entries and history
+commands. Answers missing an unambiguous revision audit and its timestamp are
+omitted from this compact view and remain in question history. Existing text
+starting with `Resolution:` is not automatically marked. Archives use v46 only
+when they contain marked decisions; older archive versions remain readable.
 
 ## CLI reference
 
@@ -1140,7 +1173,7 @@ An active exemption also removes plan debt and its reminders. Clearing it or dis
 
 Cards with unchecked items cannot enter a completion status, including a custom closed status. A project manager may prepare `work_board_authorize_dod` with `kind: "override"`, `key`, `target` and `reason`, then run `bb work-board update EXA-1 --status done --dod-override-reason "..." --dod-authorization <grant>`. The one-use grant binds the card, target, checklist, reason and manager assignment. The owner app can pass `dodOverrideReason` directly to `updateTask`; the host cannot distinguish another generic client without an identified thread from the owner app. Identified threads and plugins need a manager grant. The history records the verified actor and reason. Automatic and bulk moves cannot override the gate.
 
-Snapshots with a Definition of done use archive **v43**; paged snapshots use v40 with `recordVersion: 43`. Snapshots without this field keep their earlier format and bytes. The field carries stable item IDs, checked states and ordered journal comment IDs; evidence comments and attachments remain part of the ordinary comment and attachment records. Grants and the enrollment setting stay local. The historical versioned DoD record in v42 is validated and its ordinary card data can be imported without enrolling the card. Typed Current state uses archive **v44** (or paged v40 with `recordVersion: 44`); older archives default its type to null. A snapshot with Context Pack history uses archive **v45** (paged v40 with `recordVersion: 45`); snapshots without packs retain their existing format.
+Snapshots with a Definition of done use archive **v43**; paged snapshots use v40 with `recordVersion: 43`. Snapshots without this field keep their earlier format and bytes. The field carries stable item IDs, checked states and ordered journal comment IDs; evidence comments and attachments remain part of the ordinary comment and attachment records. Grants and the enrollment setting stay local. The historical versioned DoD record in v42 is validated and its ordinary card data can be imported without enrolling the card. Typed Current state uses archive **v44** (or paged v40 with `recordVersion: 44`); older archives default its type to null. A snapshot with Context Pack history uses at least **v45**; marked decisions use **v46** (paged v40 with the matching `recordVersion`). Snapshots without newer features retain their existing format.
 
 The 2 MiB ordinary-record budget measures both the archived record and its form after legacy attachment-link normalization, so a saved or exported card still fits when reimported. For v43, the staffing-v2 size and paging checks use the same projections.
 

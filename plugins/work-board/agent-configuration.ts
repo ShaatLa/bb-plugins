@@ -50,7 +50,7 @@ function selection(profile: Profile) {
   const full = profile === "full";
   return [
     CARD_SESSION_ROLE_TOOL, PLAN_EXEMPTION_AUTHORIZE_TOOL,
-    "work_board_claim_manager", "work_board_authorize_dod", "work_board_sync_project", ORACLE_ANSWER_TOOL,
+    "work_board_claim_manager", "work_board_authorize_dod", "work_board_authorize_decision", "work_board_sync_project", ORACLE_ANSWER_TOOL,
     ...managerTools.map(tool => full || profile === "manager" ? tool.name : tool),
     ...leadTools.map(tool => full || profile === "lead" ? tool.name : tool),
   ];

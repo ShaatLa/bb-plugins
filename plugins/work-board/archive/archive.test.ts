@@ -1321,7 +1321,7 @@ describe("opt-in paged archives", () => {
     await writeFile(pointerFile, exact);
     const projectFile = join(out, "project.json");
     const manifest = JSON.parse(await readFile(projectFile, "utf8"));
-    for (const invalid of [{ ...manifest, recordVersion: 40 }, { ...manifest, recordVersion: 46 }, { ...manifest, extra: true }]) {
+    for (const invalid of [{ ...manifest, recordVersion: 40 }, { ...manifest, recordVersion: 47 }, { ...manifest, extra: true }]) {
       await writeFile(projectFile, jsonText(invalid));
       await expect(read()).rejects.toThrow();
     }
@@ -4983,6 +4983,30 @@ it("ignores retired project settings for new and existing imports", async () => 
 });
 
 describe("Context Pack archive history", () => {
+  it("round trips a marked proof with a context pack in normal and paged archives", async () => {
+    const source = await seed();
+    const { createContextPackStore } = await import("../context-pack/store");
+    const pack = { scope: [], files: [{ path: "src/index.ts", mode: "change" as const, contracts: [] }], uiComponents: [], sources: ["source"] };
+    createContextPackStore(source.bb, source.store).save(source.task.id, pack, { kind: "person", threadId: null, name: "Owner" });
+    const db = source.bb.storage.database();
+    db.transaction(() => createDod(db, source.store.tasks, source.task.id, ["Deliver the result"], false, "Owner"))();
+    const proof = source.store.tasks.createComment({ taskId: source.task.id, kind: "user", authorName: "Owner", body: "Decision proof" });
+    db.transaction(() => setDodChecked(db, source.store.tasks, source.task.id, readDod(db, source.task.id)!.items[0]!.id, true, proof.id, "Owner"))();
+    db.prepare("UPDATE comments SET decision=1 WHERE id=?").run(proof.id);
+    for (const paged of [false, true]) {
+      if (paged) db.prepare("UPDATE tasks SET description=? WHERE id=?").run("x".repeat(1024 * 1024 + 8), source.task.id);
+      const root = join(await directory(), "archive");
+      await exportProject(source.bb, source.store, source.project.id, root, undefined, { pageLargeTaskRecords: paged });
+      const manifest = JSON.parse(await readFile(join(root, "project.json"), "utf8"));
+      expect(paged ? manifest.recordVersion : manifest.version).toBe(46);
+      const target = setup();
+      await importProject(target.bb, target.store, root, false);
+      expect(target.store.tasks.getComment(proof.id)?.decision).toBe(true);
+      expect(readDod(target.bb.storage.database(), source.task.id)?.items[0]?.checked).toBe(true);
+      expect(createContextPackStore(target.bb, target.store).get(source.task.id)?.pack).toEqual(pack);
+      await importProject(source.bb, source.store, root, false);
+    }
+  });
   it("retains compatible histories and rejects conflicting versions even with overwrite", async () => {
     const source = await seed();
     const { createContextPackStore } = await import("../context-pack/store");

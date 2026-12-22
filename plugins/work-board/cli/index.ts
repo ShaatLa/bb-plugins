@@ -1,6 +1,8 @@
 import { contextPackCommands } from "./context-pack";
 import { counts as contextPackCounts, briefText as contextPackBrief } from "../context-pack/contract";
 import { dodService } from "../dod/service";
+import { writeDecision } from "../decision/service";
+import { decisionContext } from "../decision/context";
 import { readDod } from "../dod/store";
 import { isActiveRole, sessionRoleCatalog } from "../session-roles/catalog";
 import { isQuestionOpen } from "../shared/questions";
@@ -3786,6 +3788,59 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
           },
         }),
 
+        decision: groupCommand("decision", "Manage decision comments", [["create", "Create a decision"], ["mark", "Mark a comment"], ["unmark", "Clear a mark"], ["list", "List decisions"], ["context", "Read compact context"]]),
+        "decision create": cliCommand({
+          summary: "Create a decision with manager authorization",
+          positionals: [KEY_POSITIONAL],
+          options: { body: { type: "string", description: "Decision text" }, "body-file": { type: "string", description: "File containing the decision" }, authorization: { type: "string", description: "Manager authorization" }, machine: MACHINE_OPTION, json: JSON_OPTION },
+          constraints: [{ kind: "exactly-one", options: ["body", "body-file"] }, { kind: "requires", option: "machine", needs: ["body-file"] }],
+          run(input, ctx) { return guard(async () => {
+            const task = await resolveTask(domain, input.positionals["key-or-id"]);
+            const host = input.options["body-file"] !== undefined ? await resolveClientHostId(bb, domain, input.options.machine, ctx) : undefined;
+            const body = await readTextOption(bb, ctx, host, input.options.body, input.options["body-file"]);
+            if (body === undefined) throw new CliError("Missing decision body");
+            const result = await writeDecision(bb, store, { taskId: task.id, operation: "create", body, authorization: input.options.authorization, owner: false });
+            return input.options.json ? JSON.stringify(result) : `Saved decision ${result.comment.id}; delivery: ${result.delivery.outcome}${result.delivery.reason ? ` (${result.delivery.reason})` : ""}`;
+          }); },
+        }),
+        "decision mark": cliCommand({
+          summary: "Mark a comment as a decision",
+          positionals: [KEY_POSITIONAL],
+          options: { comment: { type: "string", required: true, description: "Comment ID" }, authorization: { type: "string", description: "Manager authorization" }, json: JSON_OPTION },
+          run(input) { return guard(async () => {
+            const task = await resolveTask(domain, input.positionals["key-or-id"]);
+            const result = await writeDecision(bb, store, { taskId: task.id, operation: "set", commentId: input.options.comment, decision: true, authorization: input.options.authorization, owner: false });
+            return input.options.json ? JSON.stringify(result) : `Saved decision ${result.comment.id}; delivery: ${result.delivery.outcome}${result.delivery.reason ? ` (${result.delivery.reason})` : ""}`;
+          }); },
+        }),
+        "decision unmark": cliCommand({
+          summary: "Clear a decision mark",
+          positionals: [KEY_POSITIONAL],
+          options: { comment: { type: "string", required: true, description: "Comment ID" }, authorization: { type: "string", description: "Manager authorization" }, json: JSON_OPTION },
+          run(input) { return guard(async () => {
+            const task = await resolveTask(domain, input.positionals["key-or-id"]);
+            const result = await writeDecision(bb, store, { taskId: task.id, operation: "set", commentId: input.options.comment, decision: false, authorization: input.options.authorization, owner: false });
+            return input.options.json ? JSON.stringify(result) : `Cleared decision ${result.comment.id}; delivery: ${result.delivery.outcome}`;
+          }); },
+        }),
+        "decision list": cliCommand({
+          summary: "List marked decisions",
+          positionals: [KEY_POSITIONAL], options: { json: JSON_OPTION },
+          run(input) { return guard(async () => {
+            const task = await resolveTask(domain, input.positionals["key-or-id"]);
+            const result = await domain.listDecisionComments({ taskId: task.id });
+            return input.options.json ? JSON.stringify(result) : commentsTable(result.comments.map(comment => ({ ...comment, threadTitle: null, provider: null })));
+          }); },
+        }),
+        "decision context": cliCommand({
+          summary: "Read the latest decision and owner answer",
+          positionals: [KEY_POSITIONAL], options: { json: JSON_OPTION },
+          run(input) { return guard(async () => {
+            const task = await resolveTask(domain, input.positionals["key-or-id"]);
+            const result = decisionContext(bb, store, task.id);
+            return input.options.json ? JSON.stringify(result) : `Latest decision: ${result.latestDecision?.text ?? "(none)"}\nLatest owner answer: ${result.latestOwnerAnswer?.text ?? "(none)"}\nEarlier decisions: ${result.earlierDecisionCount}; earlier answers: ${result.earlierOwnerAnswerCount}\n${result.decisionHistoryCommand}\n${result.ownerAnswerHistoryCommand}`;
+          }); },
+        }),
         comment: cliCommand({
           summary: "Add a markdown comment to a task",
           positionals: [KEY_POSITIONAL],
@@ -3925,6 +3980,7 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
                     ...evidenceFields,
                   })
                 : undefined;
+              let delivery: { outcome: string; targetThreadId: string | null; reason: string | null } | undefined;
               const comment = await createComment(bb, store, {
                 taskId: task.id,
                 kind: ctx.threadId ? "agent" : "user",
@@ -3936,6 +3992,7 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
                 ...(evidence ? { evidence } : {}),
                 notify: input.options.notify,
                 awaitDelivery: true,
+                onDelivery: (value) => { delivery = value; },
               });
               const recorder = ctx.threadId ?? process.env.BB_THREAD_ID ?? null;
               const proxy =
@@ -3943,8 +4000,8 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
                   ? `\nNote: recorded by ${recorder ?? "no thread"} for ${evidence.thread}; the Done gate counts it only when ${evidence.thread} records it itself.`
                   : "";
               return input.options.json
-                ? JSON.stringify({ comment })
-                : `Commented on ${task.key}  ${comment.id}${proxy}`;
+                ? JSON.stringify({ comment, ...(delivery ? { delivery } : {}) })
+                : `Commented on ${task.key}  ${comment.id}${proxy}${delivery ? `\nDelivery: ${(delivery as { outcome: string; reason: string | null }).outcome}${(delivery as { reason: string | null }).reason ? ` (${(delivery as { reason: string }).reason})` : ""}` : ""}`;
             });
           },
         }),

@@ -88,6 +88,7 @@ export const archiveProjectSchema = z
       z.literal(43),
       z.literal(44),
       z.literal(45),
+      z.literal(46),
     ]),
     // `specLabels` was a v28 field; it is read and ignored.
     project: projectSchema.omit({ planFreeze: true, overview: true, maxPlanIterations: true, ownerLanguage: true, planExemptionPolicy: true, requireRecapApproval: true, sessionRoleInstructions: true }).extend({ specLabels: z.array(z.string()).optional(), checkReceipt: z.unknown().optional(), checkReadiness: z.unknown().optional(), doneRequiresReview: z.unknown().optional(), doneFromStatuses: z.unknown().optional() }).transform(({ checkReceipt: _receipt, checkReadiness: _readiness, doneRequiresReview: _review, doneFromStatuses: _statuses, ...project }) => project),
@@ -357,6 +358,8 @@ export function validateArchive(archive: ProjectArchive): void {
       const byId = new Map(journal.map(comment => [comment.id, comment]));
       validateDodJournal(field.journalIds.map(id => byId.get(id)!), field.items);
     }
+    if (manifest.version < 46 && record.comments.some(comment => comment.decision)) throw new Error("Decision comments require archive v46");
+    if (record.comments.some(comment => comment.decision && (comment.kind === "system" || comment.evidence))) throw new Error("A decision cannot be a system or evidence comment");
     if (manifest.version < 32 && record.threads.some((thread) => thread.role !== undefined || thread.historicalLead !== undefined)) throw new Error("Session roles require archive v32");
     if (manifest.version < 32 && record.retiredLeads !== undefined) throw new Error("Retired leads require archive v32");
     if (record.planExemption) {

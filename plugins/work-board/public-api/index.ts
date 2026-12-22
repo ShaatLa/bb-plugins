@@ -1,6 +1,7 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksStore } from "../db";
 import { publicRpcContract } from "../shared/public";
+import { decisionContext } from "../decision/context";
 import { DEFAULT_TASK_STATUSES, type TaskStatusDefinition, STATUS_ICON_NAME_PREFIX, statusCssColor, statusGlyph } from "../shared/statuses";
 
 const taskUrl = (key: string) => `/plugins/work-board/work-board/task/${key}`;
@@ -63,6 +64,7 @@ export function threadTasks(store: TasksStore, threadId: string) {
 
 export function registerPublicApi(bb: BbPluginApi, store: TasksStore): void {
   bb.rpc.register(publicRpcContract, {
+    getDecisionContext: (input) => decisionContext(bb, { tasks: store }, input.taskId),
     threadTasks: (input) => threadTasks(store, input.threadId),
     threadBoard: async (input) => {
       const bbProjectId = await bb.sdk.threads.get({ threadId: input.threadId }).then((thread) => thread.projectId, () => null);

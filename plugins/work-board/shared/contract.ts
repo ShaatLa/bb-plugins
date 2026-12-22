@@ -451,6 +451,7 @@ export const commentSchema = z
     threadId: z.string().startsWith("thr_").nullable(),
     body: z.string(),
     evidence: evidenceSchema.optional(),
+    decision: z.literal(true).optional(),
     notifiedCount: z.number().int().nonnegative(),
     createdAt: z.string(),
   })
@@ -477,6 +478,8 @@ const displayCommentSchema = commentSchema
   .extend({
     threadTitle: z.string().nullable(),
     provider: commentProviderSchema.nullable(),
+    threadAvailable: z.boolean().optional(),
+    decisionDelivery: z.object({ outcome: z.enum(["pending", "sent", "no_lead", "recipient_unavailable", "failed", "skipped"]), targetThreadId: z.string().nullable(), reason: z.string().nullable() }).strict().optional(),
   })
   .strict();
 
@@ -1207,6 +1210,18 @@ function isIsoInstant(value: string): boolean {
   const time = Date.parse(value);
   return Number.isFinite(time) && new Date(time).toISOString() === value;
 }
+
+export const decisionDeliverySchema = z.object({
+  outcome: z.enum(["sent", "no_lead", "recipient_unavailable", "failed", "skipped"]),
+  targetThreadId: z.string().nullable(),
+  reason: z.string().nullable(),
+}).strict();
+export const decisionContextSchema = z.object({
+  latestDecision: z.object({ id: z.string(), text: z.string(), author: z.string(), time: z.string() }).strict().nullable(),
+  latestOwnerAnswer: z.object({ questionId: z.string(), text: z.string(), author: z.string(), time: z.string(), revision: z.number().int() }).strict().nullable(),
+  earlierDecisionCount: z.number().int().nonnegative(), earlierOwnerAnswerCount: z.number().int().nonnegative(),
+  decisionHistoryCommand: z.string(), ownerAnswerHistoryCommand: z.string(),
+}).strict();
 
 export const tasksRpcContract = {
   updatePauseMode: {
@@ -1971,7 +1986,31 @@ export const tasksRpcContract = {
         path: ["body"],
         message: "Comment body cannot be empty",
       }),
-    output: z.object({ comment: commentSchema }).strict(),
+    output: z.object({ comment: commentSchema, delivery: decisionDeliverySchema.optional() }).strict(),
+  },
+  createDecisionComment: {
+    input: z.object({ taskId: idSchema, body: z.string(), authorization: z.string() }).strict(),
+    output: z.object({ comment: commentSchema, delivery: decisionDeliverySchema }).strict(),
+  },
+  setDecisionComment: {
+    input: z.object({ taskId: idSchema, commentId: idSchema, decision: z.boolean(), authorization: z.string() }).strict(),
+    output: z.object({ comment: commentSchema, delivery: decisionDeliverySchema }).strict(),
+  },
+  createOwnerDecisionComment: {
+    input: z.object({ taskId: idSchema, body: z.string() }).strict(),
+    output: z.object({ comment: commentSchema, delivery: decisionDeliverySchema }).strict(),
+  },
+  setOwnerDecisionComment: {
+    input: z.object({ taskId: idSchema, commentId: idSchema, decision: z.boolean() }).strict(),
+    output: z.object({ comment: commentSchema, delivery: decisionDeliverySchema }).strict(),
+  },
+  listDecisionComments: {
+    input: z.object({ taskId: idSchema }).strict(),
+    output: z.object({ comments: z.array(commentSchema) }).strict(),
+  },
+  getDecisionTarget: {
+    input: z.object({ taskId: idSchema }).strict(),
+    output: z.object({ kind: z.enum(["ready", "unavailable", "none"]), threadId: z.string().nullable(), title: z.string().nullable() }).strict(),
   },
   listComments: {
     // `withRevision` is opt-in: legacy callers get the exact old response (no `revision` key, no extra query).
@@ -1990,7 +2029,7 @@ export const tasksRpcContract = {
       .object({
         threads: z.array(
           z
-            .object({ threadId: z.string(), threadTitle: z.string().nullable(), provider: commentProviderSchema.nullable() })
+            .object({ threadId: z.string(), threadTitle: z.string().nullable(), provider: commentProviderSchema.nullable(), threadAvailable: z.boolean().optional() })
             .strict(),
         ),
         complete: z.boolean(),
