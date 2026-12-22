@@ -25,15 +25,16 @@ it("creates, updates and removes report types with independent keyed saves", asy
       rpc: Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)])),
       sdk: { threads: { list: async () => [] } },
     });
-    const mode = await settings.findByRole("combobox", { name: "Report delivery mode" });
+    const mode = await settings.findByRole("combobox", { name: "READY delivery mode" });
     await waitFor(() => expect(mode).toHaveProperty("disabled", false));
     fireEvent.click(mode); fireEvent.click(await settings.findByRole("option", { name: "Steer" }));
-    await waitFor(() => expect(settings.rpcCalls).toContainEqual({ method: "config.set", input: { projectId: project.id, key: "reportDeliveryMode", value: "steer" } }));
-    const ready = await settings.findByRole("combobox", { name: "READY" });
+    await waitFor(() => expect(settings.rpcCalls).toContainEqual({ method: "config.set", input: { projectId: project.id, key: "reportDeliveryModes.ready", value: "steer" } }));
+    const ready = await settings.findByRole("combobox", { name: "READY recipient" });
     await waitFor(() => expect(ready).toHaveProperty("disabled", false));
     expect(settings.queryByText("Recipients")).toBeNull();
     expect(ready.hasAttribute("aria-describedby")).toBe(false);
-    expect(document.getElementById(mode.getAttribute("aria-describedby")!)?.textContent).toBe("Ordinary reports use this mode; incidents always queue.");
+    fireEvent.click(ready); fireEvent.click(await settings.findByRole("option", { name: "Nobody" }));
+    await waitFor(() => expect(mode).toHaveProperty("disabled", true));
     fireEvent.click(ready); fireEvent.click(await settings.findByRole("option", { name: "Manager" }));
     await waitFor(() => expect(settings.rpcCalls).toContainEqual({ method: "config.set", input: { projectId: project.id, key: "reportTypes.ready", value: "manager" } }));
     fireEvent.click(ready); fireEvent.click(await settings.findByRole("option", { name: "Up" }));
@@ -45,12 +46,11 @@ it("creates, updates and removes report types with independent keyed saves", asy
     const remove = await settings.findByRole("button", { name: "Remove INFO" });
     expect(remove.getAttribute("aria-label")).toBe("Remove INFO");
     expect(remove.textContent).toBe("");
-    expect(remove.parentElement).toBe(settings.getByRole("combobox", { name: "INFO" }).parentElement);
     fireEvent.click(remove);
     expect((await settings.findByRole("dialog")).textContent).toContain("Remove INFO?");
     fireEvent.click(await settings.findByRole("button", { name: "Remove" }));
     await waitFor(() => expect(settings.rpcCalls).toContainEqual({ method: "config.set", input: { projectId: project.id, key: "reportTypes.info", value: null } }));
-    await waitFor(() => expect(settings.queryByRole("combobox", { name: "INFO" })).toBeNull());
+    await waitFor(() => expect(settings.queryByRole("combobox", { name: "INFO recipient" })).toBeNull());
   } finally { await harness.dispose(); }
 });
 
@@ -65,7 +65,7 @@ it("validates type creation and refreshes a failed route save", async () => {
       return harness.callRpc(method, input);
     }]));
     const settings = renderSlot(app.settingsSections[0]!, {}, { rpc, sdk: { threads: { list: async () => [] } } });
-    const ready = await settings.findByRole("combobox", { name: "READY" });
+    const ready = await settings.findByRole("combobox", { name: "READY recipient" });
     await waitFor(() => expect(ready).toHaveProperty("disabled", false));
     fireEvent.click(ready); fireEvent.click(await settings.findByRole("option", { name: "Manager" }));
     await settings.findByText(/Failed: save unavailable/);
@@ -84,7 +84,7 @@ it("validates type creation and refreshes a failed route save", async () => {
     fireEvent.click(settings.getByRole("button", { name: "Create" }));
     await settings.findByText(/reserved for incidents/);
     expect(settings.rpcCalls).toContainEqual({ method: "config.get", input: { projectId: project.id, key: "reportTypes" } });
-    expect(settings.rpcCalls).toContainEqual({ method: "config.get", input: { projectId: project.id, key: "reportDeliveryMode" } });
+    expect(settings.rpcCalls).toContainEqual({ method: "config.get", input: { projectId: project.id, key: "reportDeliveryModes.ready" } });
   } finally { await harness.dispose(); }
 });
 

@@ -10,8 +10,8 @@ it.each(["ready", "question", "blocker"])("migrates disabled %s without recreati
     const store = createStore(bb);
     const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
     const db = bb.storage.database();
-    db.exec("DROP TRIGGER report_progress_revision; DROP TABLE report_delivery_log; DROP TABLE report_delivery_modes; DROP TABLE report_type_routes; ALTER TABLE tasks DROP COLUMN progress_revision; ALTER TABLE tasks DROP COLUMN progress_kind;");
-    db.prepare("DELETE FROM schema_version WHERE version>=?").run(MIGRATIONS.length - 1);
+    db.exec("DROP TRIGGER report_progress_revision; DROP TABLE report_delivery_log; DROP TABLE report_type_modes; DROP TABLE report_type_routes; ALTER TABLE tasks DROP COLUMN progress_revision; ALTER TABLE tasks DROP COLUMN progress_kind;");
+    db.prepare("DELETE FROM schema_version WHERE version>=?").run(MIGRATIONS.length - 2);
     db.prepare("INSERT INTO report_notification_overrides(project_id,kind) VALUES (?,?)").run(project.id, kind);
     initializeTasksSchema(db);
     expect(reportRoute(db, project.id, kind)).toBe("none");
@@ -34,5 +34,28 @@ it("settles interrupted journal entries as unknown at startup without retrying",
     initializeTasksSchema(db);
     expect(db.prepare<[], {outcome: string; reason: string}>("SELECT outcome,reason FROM report_delivery_log").get()).toEqual({ outcome: "unknown", reason: "restart" });
     expect(harness.sdk.callsTo("threads.send")).toHaveLength(0);
+  } finally { await harness.dispose(); }
+});
+
+it("migrates each project's active routes and preserves defaults through repeated startup", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+  try {
+    const store = createStore(bb), db = bb.storage.database();
+    const steer = store.tasks.createProject({ name: "Steer", prefix: "STR", color: "blue" });
+    const queue = store.tasks.createProject({ name: "Queue", prefix: "QUE", color: "blue" });
+    setReportRoute(db, steer.id, "ready", null);
+    setReportRoute(db, steer.id, "custom", "manager");
+    setReportRoute(db, steer.id, "gone", null);
+    db.exec("DROP TABLE report_type_modes; CREATE TABLE report_delivery_modes (project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE, mode TEXT NOT NULL CHECK(mode IN ('queue','steer')));");
+    db.prepare("DELETE FROM schema_version WHERE version=?").run(MIGRATIONS.length);
+    db.prepare("INSERT INTO report_delivery_modes VALUES (?,?)").run(steer.id, "steer");
+    db.prepare("INSERT INTO report_delivery_modes VALUES (?,?)").run(queue.id, "queue");
+    initializeTasksSchema(db); initializeTasksSchema(db);
+    const modes = db.prepare<[string], {kind: string; mode: string}>("SELECT kind,mode FROM report_type_modes WHERE project_id=? ORDER BY kind");
+    expect(modes.all(steer.id)).toEqual([{ kind: "blocker", mode: "steer" }, { kind: "custom", mode: "steer" }, { kind: "question", mode: "steer" }]);
+    expect(modes.all(queue.id)).toEqual([]);
+    setReportRoute(db, steer.id, "question", null);
+    setReportRoute(db, steer.id, "question", "lead");
+    expect(modes.all(steer.id).map(row => row.kind)).toEqual(["blocker", "custom"]);
   } finally { await harness.dispose(); }
 });

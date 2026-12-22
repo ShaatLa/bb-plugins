@@ -638,18 +638,16 @@ function NotificationsSection({ project }: SectionProps) {
   const rpc = useTasksRpc();
   const save = useSaveStatus();
   const typesQuery = useTasksQuery(client => client.call("config.get", { projectId: project.id, key: "reportTypes" }), ["projects:changed"], [project.id]);
-  const modeQuery = useTasksQuery(client => client.call("config.get", { projectId: project.id, key: "reportDeliveryMode" }), ["projects:changed"], [project.id]);
   const [dialog, setDialog] = useState<string | null>(null);
   const [name, setName] = useState("");
   const [error, setError] = useState<string | null>(null);
   useEffect(() => { setDialog(null); setName(""); setError(null); }, [project.id]);
   const typesValue = typesQuery.data?.projectId === project.id ? typesQuery.data.values.reportTypes : undefined;
   const types = Array.isArray(typesValue) ? typesValue as string[] : [];
-  const mode = modeQuery.data?.projectId === project.id ? modeQuery.data.values.reportDeliveryMode : undefined;
   const write = async (key: string, value: unknown, refresh?: () => Promise<unknown>, onError?: (error: unknown) => void) => save.track(async () => {
     try { await rpc.call("config.set", { projectId: project.id, key, value }); }
     catch (failure) { onError?.(failure); throw failure; }
-    finally { await Promise.all([typesQuery.refresh(), modeQuery.refresh(), ...(refresh ? [refresh()] : [])]); }
+    finally { await Promise.all([typesQuery.refresh(), ...(refresh ? [refresh()] : [])]); }
   }, undefined, key);
   const dialogError = (failure: unknown) => setError(errorMessage(failure));
   const create = async () => {
@@ -662,12 +660,9 @@ function NotificationsSection({ project }: SectionProps) {
     if (await write(`reportTypes.${kind}`, "lead", undefined, dialogError)) { setDialog(null); setName(""); setError(null); }
   };
   return <SettingsCard title="Notifications" description="Report recipients and delivery. Up: leads report to manager, others to lead." save={save.status}>
-    <SelectRow label="Report delivery mode" value={mode === "steer" ? "steer" : "queue"} disabled={!mode} onChange={value => void write("reportDeliveryMode", value)} hint="Ordinary reports use this mode; incidents always queue." options={[["queue", "Queue"], ["steer", "Steer"]]}
-      // Holds the place of the report rows' remove button, so every select in the card lines up.
-      action={<span aria-hidden="true" className="size-7 shrink-0" />} />
-    {types.map(kind => <ReportTypeRow key={kind} projectId={project.id} kind={kind} write={write} onRemove={() => { setError(null); setDialog(kind); }} />)}
+    <div className="@container space-y-3">{types.map(kind => <ReportTypeRow key={kind} projectId={project.id} kind={kind} write={write} onRemove={() => { setError(null); setDialog(kind); }} />)}</div>
     <Button size="sm" disabled={!Array.isArray(typesValue)} onClick={() => { setName(""); setError(null); setDialog("__create__"); }}>Add type</Button>
-    {(typesQuery.error || modeQuery.error) && <p role="alert">{typesQuery.error || modeQuery.error}</p>}
+    {typesQuery.error && <p role="alert">{typesQuery.error}</p>}
     <Dialog open={dialog !== null} onOpenChange={open => { if (!open) setDialog(null); }}>
       <DialogContent><DialogHeader><DialogTitle>{dialog === "__create__" ? "Add report type" : "Remove report type"}</DialogTitle><DialogDescription>{dialog === "__create__" ? "Choose a unique identifier." : `Remove ${dialog?.toUpperCase()}? Historical card states remain unchanged.`}</DialogDescription></DialogHeader>
         {dialog === "__create__" && <Input aria-label="Report type" value={name} onChange={event => setName(event.target.value)} />}
@@ -678,14 +673,18 @@ function NotificationsSection({ project }: SectionProps) {
   </SettingsCard>;
 }
 function ReportTypeRow({ projectId, kind, write, onRemove }: { projectId: string; kind: string; write: (key: string, value: unknown, refresh?: () => Promise<unknown>) => Promise<boolean>; onRemove: () => void }) {
-  const key = `reportTypes.${kind}`;
+  const key = `reportTypes.${kind}`, modeKey = `reportDeliveryModes.${kind}`;
   const query = useTasksQuery(client => client.call("config.get", { projectId, key }), ["projects:changed"], [projectId, key]);
-  const value = query.data?.values[key];
-  return <div><SelectRow label={kind.toUpperCase()} value={typeof value === "string" ? value : "none"} disabled={value == null} onChange={next => void write(key, next, query.refresh)} options={[["none", "Nobody"], ["lead", "Lead"], ["manager", "Manager"], ["both", "Lead and manager"], ["up", "Up"]]}
-    action={<Button type="button" variant="ghost" size="icon" className="size-7 shrink-0" aria-label={`Remove ${kind.toUpperCase()}`} onClick={onRemove}>
-      <Icon name="Trash2" className="size-3.5" />
-    </Button>} />
-    {query.error && <p role="alert">{query.error}</p>}</div>;
+  const modeQuery = useTasksQuery(client => client.call("config.get", { projectId, key: modeKey }), ["projects:changed"], [projectId, modeKey]);
+  const value = query.data?.projectId === projectId ? query.data.values[key] : undefined;
+  const mode = modeQuery.data?.projectId === projectId ? modeQuery.data.values[modeKey] : undefined;
+  const label = kind.toUpperCase();
+  return <div><div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2 @[32rem]:grid-cols-[minmax(0,1fr)_minmax(0,10rem)_minmax(0,8rem)_auto]">
+    <span className="min-w-0 break-all text-sm">{label}</span>
+    <div className="row-start-2 col-start-1 @[32rem]:row-auto @[32rem]:col-auto min-w-0"><Select value={typeof value === "string" ? value : "none"} disabled={value == null} onValueChange={next => void write(key, next, query.refresh)}><SelectTrigger aria-label={`${label} recipient`} className="h-8 w-full"><SelectValue /></SelectTrigger><SelectContent>{[["none", "Nobody"], ["lead", "Lead"], ["manager", "Manager"], ["both", "Lead and manager"], ["up", "Up"]].map(([v, text]) => <SelectItem key={v} value={v}>{text}</SelectItem>)}</SelectContent></Select></div>
+    <div className="row-start-3 col-start-1 @[32rem]:row-auto @[32rem]:col-auto min-w-0"><Select value={mode === "steer" ? "steer" : "queue"} disabled={value == null || value === "none" || (mode !== "queue" && mode !== "steer")} onValueChange={next => void write(modeKey, next, modeQuery.refresh)}><SelectTrigger aria-label={`${label} delivery mode`} className="h-8 w-full"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="queue">Queue</SelectItem><SelectItem value="steer">Steer</SelectItem></SelectContent></Select></div>
+    <Button type="button" variant="ghost" size="icon" className="size-7 shrink-0 row-start-1 col-start-2 @[32rem]:row-auto @[32rem]:col-auto" aria-label={`Remove ${label}`} onClick={onRemove}><Icon name="Trash2" className="size-3.5" /></Button>
+  </div>{(query.error || modeQuery.error) && <p role="alert">{query.error || modeQuery.error}</p>}</div>;
 }
 
 export function DodSection({ project, onSaved, surfaceMode = "readonly" }: SectionProps) {

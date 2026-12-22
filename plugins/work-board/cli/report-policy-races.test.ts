@@ -4,7 +4,7 @@ import plugin from "../server";
 
 function deferred() { let release!: () => void; const promise = new Promise<void>(resolve => { release = resolve; }); return { promise, release }; }
 
-it.each(["route", "role", "mode"])("suppresses a stale %s after awaiting the queue", async change => {
+it.each(["route", "role", "mode", "other-mode"])("suppresses a stale %s after awaiting the queue", async change => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   const entered = deferred(), release = deferred();
   try {
@@ -21,14 +21,15 @@ it.each(["route", "role", "mode"])("suppresses a stale %s after awaiting the que
     const pending = run(["report", "EXA-1", "--kind", "ready", "--body", "Done", "--json"]);
     await entered.promise;
     if (change === "route") await run(["config", "set", "reportTypes.ready", "none", "--project", "EXA"]);
-    else if (change === "mode") await run(["config", "set", "reportDeliveryMode", "steer", "--project", "EXA"]);
+    else if (change === "mode" || change === "other-mode") await run(["config", "set", `reportDeliveryModes.${change === "mode" ? "ready" : "question"}`, "steer", "--project", "EXA"]);
     else db.prepare("UPDATE task_threads SET role=NULL WHERE id='link'").run();
     release.release();
     const result = await pending;
     expect(result.exitCode, result.stderr).toBe(0);
-    expect(JSON.parse(result.stdout).receipts).toMatchObject([{ outcome: "suppressed", reason: "routing_changed" }]);
-    expect(harness.sdk.callsTo("threads.send")).toHaveLength(0);
-    expect(JSON.parse((await run(["report-log", "EXA-1", "--json"])).stdout).entries).toMatchObject([{ outcome: "suppressed", reason: "routing_changed" }]);
+    const expected = change === "other-mode" ? { outcome: "sent", reason: "delivered" } : { outcome: "suppressed", reason: "routing_changed" };
+    expect(JSON.parse(result.stdout).receipts).toMatchObject([expected]);
+    expect(harness.sdk.callsTo("threads.send")).toHaveLength(change === "other-mode" ? 1 : 0);
+    expect(JSON.parse((await run(["report-log", "EXA-1", "--json"])).stdout).entries).toMatchObject([expected]);
   } finally { release.release(); await harness.dispose(); }
 });
 
@@ -81,4 +82,30 @@ it.each(["unavailable", "unknown", "failed"])("records %s without claiming deliv
     expect(JSON.parse((await run(["report-log", "EXA-1", "--json"])).stdout).entries).toMatchObject([{ reason: expected }]);
     expect(db.prepare<[string], {progress_kind: string}>("SELECT progress_kind FROM tasks WHERE id=?").get(task)?.progress_kind).toBe("ready");
   } finally { await harness.dispose(); }
+});
+
+it.each(["lead", "none"])("suppresses a %s report when its type is removed while looking up the sender", async route => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+  const entered = deferred(), release = deferred();
+  try {
+    await plugin(bb);
+    const run = (args: string[]) => harness.runCli(args, { threadId: "thr_sender" });
+    await run(["project", "create", "--name", "Example", "--prefix", "EXA"]);
+    await run(["create", "--project", "EXA", "--title", "Card"]);
+    const db = bb.storage.database();
+    const { id: task } = db.prepare<[], {id: string}>("SELECT id FROM tasks LIMIT 1").get()!;
+    db.prepare("INSERT INTO task_threads(id,task_id,thread_id,preset_name,title,live_status,attached_at,updated_at,role) VALUES ('link',?,'thr_lead','p','lead','idle','2026-01-01','2026-01-01','lead')").run(task);
+    await run(["config", "set", "reportTypes.info", route, "--project", "EXA"]);
+    harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => { entered.release(); await release.promise; return makeThreadResponse({ id: threadId, status: "active", parentThreadId: null }); });
+    harness.sdk.stub("threads.send", async () => ({}) as never);
+    const pending = run(["report", "EXA-1", "--kind", "info", "--body", "Update", "--json"]);
+    await entered.promise;
+    expect((await run(["config", "set", "reportTypes.info", "null", "--project", "EXA"])).exitCode).toBe(0);
+    release.release();
+    const result = await pending;
+    expect(result.exitCode, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout).receipts).toMatchObject([{ outcome: "suppressed", reason: "routing_changed" }]);
+    expect(harness.sdk.callsTo("threads.send")).toHaveLength(0);
+    expect(JSON.parse((await run(["report-log", "EXA-1", "--json"])).stdout).entries).toMatchObject([{ mode: "queue", outcome: "suppressed", reason: "routing_changed" }]);
+  } finally { release.release(); await harness.dispose(); }
 });

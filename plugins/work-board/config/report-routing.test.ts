@@ -21,8 +21,8 @@ it("stores independent routes, preserves manager bits, and records self suppress
     expect((await set("reportTypes.InCiDeNt", "none")).exitCode).toBe(1);
     await expect(harness.callRpc("config.set", { projectId: project.id, key: "reportTypes.incident", value: "none" })).rejects.toThrow(/reserved/i);
     expect((await run(["report", "EXA-1", "--kind", "incident", "--body", "Update"])).exitCode).toBe(1);
-    expect((await set("reportDeliveryMode", "invalid")).exitCode).toBe(1);
-    expect(JSON.parse((await run(["config", "get", "reportDeliveryMode", "--project", "EXA", "--json"])).stdout).values.reportDeliveryMode).toBe("queue");
+    expect((await set("reportDeliveryModes.ready", "invalid")).exitCode).toBe(1);
+    expect(JSON.parse((await run(["config", "get", "reportDeliveryModes.ready", "--project", "EXA", "--json"])).stdout).values["reportDeliveryModes.ready"]).toBe("queue");
     expect((await set("reportTypes.INFO", "both")).exitCode).toBe(0);
     expect((await set("notifyReadyReports", "off")).exitCode).toBe(0);
     expect((await set("reportTypes.ready", "manager")).exitCode).toBe(0);
@@ -77,7 +77,7 @@ it("routes custom reports and incidents independently of the verdict steering se
     report = await run(["report", "EXA-1", "--kind", "info", "--body", "Coalesced", "--json"]);
     expect(JSON.parse(report.stdout).receipts).toMatchObject([{ role: "lead", outcome: "sent" }, { role: "manager", outcome: "suppressed", reason: "duplicate" }]);
     db.prepare("UPDATE attention_manager SET manager='thr_manager' WHERE tracker_id=?").run(project.id);
-    await config("reportDeliveryMode", "steer");
+    await config("reportDeliveryModes.info", "steer");
     report = await run(["report", "EXA-1", "--kind", "info", "--body", "Again", "--json"]);
     expect(report.exitCode, report.stderr).toBe(0);
     calls = harness.sdk.callsTo("threads.send") as Array<[{threadId: string; mode: string}]>;
@@ -252,10 +252,58 @@ it("appends queued reports but steers without appending and keeps the first deli
     expect(result.exitCode, result.stderr).toBe(0);
     expect(harness.sdk.callsTo("threads.queuedMessages.update")).toHaveLength(2);
     expect(db.prepare<[string], {progress_note: string}>("SELECT progress_note FROM tasks WHERE id=?").get(task.id)?.progress_note).toContain("full report went to @thread:thr_lead");
-    await run(["config", "set", "reportDeliveryMode", "steer", "--project", "EXA"]);
+    await run(["config", "set", "reportDeliveryModes.ready", "steer", "--project", "EXA"]);
     result = await run(["report", "EXA-1", "--kind", "ready", "--body", "Steer", "--json"]);
     expect(result.exitCode, result.stderr).toBe(0);
     expect(harness.sdk.callsTo("threads.queuedMessages.update")).toHaveLength(2);
     expect(harness.sdk.callsTo("threads.send")).toHaveLength(2);
+  } finally { await harness.dispose(); }
+});
+
+it("exposes independent modes and retires the former global key", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+  try {
+    await plugin(bb);
+    await harness.runCli(["project", "create", "--name", "Example", "--prefix", "EXA"]);
+    const { id: projectId } = bb.storage.database().prepare<[], {id: string}>("SELECT id FROM projects WHERE prefix='EXA'").get()!;
+    const set = (key: string, value: unknown) => harness.callRpc("config.set", { projectId, key, value });
+    const get = (key?: string) => harness.callRpc("config.get", { projectId, ...(key ? { key } : {}) }) as Promise<{values: Record<string, unknown>}>;
+    await set("reportDeliveryModes.ready", "steer");
+    expect((await get("reportDeliveryModes.ready")).values).toEqual({ "reportDeliveryModes.ready": "steer" });
+    expect((await get("reportDeliveryModes.question")).values).toEqual({ "reportDeliveryModes.question": "queue" });
+    expect((await get("reportDeliveryModes.absent")).values).toEqual({ "reportDeliveryModes.absent": null });
+    expect((await get("reportDeliveryMode")).values).toEqual({ reportDeliveryMode: null });
+    expect((await get()).values).toMatchObject({ reportDeliveryModes: { ready: "steer", question: "queue", blocker: "queue" } });
+    expect((await get()).values).not.toHaveProperty("reportDeliveryMode");
+    await expect(set("reportDeliveryMode", "queue")).rejects.toThrow("reportDeliveryModes.<kind>");
+    await expect(set("reportDeliveryModes.absent", "steer")).rejects.toThrow();
+    await expect(set("reportDeliveryModes.ready", "invalid")).rejects.toThrow();
+    await set("reportTypes.ready", null);
+    expect((await get("reportDeliveryModes.ready")).values).toEqual({ "reportDeliveryModes.ready": null });
+    await set("reportTypes.ready", "lead");
+    expect((await get("reportDeliveryModes.ready")).values).toEqual({ "reportDeliveryModes.ready": "queue" });
+  } finally { await harness.dispose(); }
+});
+
+it("delivers and journals each report type's own mode", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+  try {
+    await plugin(bb);
+    const run = (args: string[]) => harness.runCli(args, { threadId: "thr_sender" });
+    await run(["project", "create", "--name", "Example", "--prefix", "EXA"]);
+    await run(["create", "--project", "EXA", "--title", "Card"]);
+    const db = bb.storage.database();
+    const { id: task } = db.prepare<[], {id: string}>("SELECT id FROM tasks LIMIT 1").get()!;
+    db.prepare("INSERT INTO task_threads(id,task_id,thread_id,preset_name,title,live_status,attached_at,updated_at,role) VALUES ('link',?,'thr_lead','p','lead','idle','2026-01-01','2026-01-01','lead')").run(task);
+    harness.sdk.stub("threads.get", async ({ threadId }: {threadId: string}) => makeThreadResponse({ id: threadId, status: "active", parentThreadId: null }));
+    harness.sdk.stub("threads.queuedMessages.list", async () => []);
+    harness.sdk.stub("threads.send", async () => ({}) as never);
+    expect((await run(["config", "set", "reportDeliveryModes.question", "steer", "--project", "EXA"])).exitCode).toBe(0);
+    expect((await run(["report", "EXA-1", "--kind", "ready", "--body", "Done"])).exitCode).toBe(0);
+    expect((await run(["report", "EXA-1", "--kind", "question", "--need", "Please choose an option", "--body", "Question"])).exitCode).toBe(0);
+    const calls = harness.sdk.callsTo("threads.send") as Array<[{mode: string}]>;
+    expect(calls.map(([call]) => call.mode)).toEqual(["queue-if-active", "steer-if-active"]);
+    const entries = JSON.parse((await run(["report-log", "EXA-1", "--json"])).stdout).entries;
+    expect(entries).toMatchObject([{ kind: "question", mode: "steer", outcome: "sent" }, { kind: "ready", mode: "queue", outcome: "sent" }]);
   } finally { await harness.dispose(); }
 });

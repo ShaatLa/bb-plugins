@@ -775,6 +775,7 @@ export async function reportToParent(
   const kind = input.incident ? null : normalizeReportKind(input.kind);
   const route = kind === null ? "manager" : reportRoute(db, task.projectId, kind);
   if (route === null) throw new Error(`Unknown report type: ${kind}`);
+  const mode = input.incident ? "queue" : reportDeliveryMode(db, task.projectId, kind!);
   if (!input.body.trim()) throw new Error("Report body must not be blank");
   assertNoSecrets(input.body, "report body");
   const need = reportNeed(kind ?? "incident", input.need);
@@ -784,7 +785,6 @@ export async function reportToParent(
   const relation = await cardRole(bb, store, task.id, input.threadId);
   const body = need ? `Needed: ${need}\n\n${input.body}` : input.body;
   const label = kind?.toUpperCase() ?? "INCIDENT";
-  const mode = input.incident ? "queue" : reportDeliveryMode(db, task.projectId);
   const reportId = randomUUID();
   const target = (role: "lead" | "manager") => role === "lead"
     ? store.tasks.listTaskThreads(task.id).find(link => link.role === "lead" && !link.historicalLead)?.threadId ?? null
@@ -826,7 +826,7 @@ export async function reportToParent(
   const receipts: { role: string; threadId: string | null; outcome: string; reason: string }[] = [];
   if (!planned.length) {
     const current = store.tasks.getTask(task.id);
-    const reason = current?.projectId === task.projectId && reportRoute(db, task.projectId, kind!) === route && reportDeliveryMode(db, task.projectId) === mode ? "policy_none" : "routing_changed";
+    const reason = current?.projectId === task.projectId && reportRoute(db, task.projectId, kind!) === route && reportDeliveryMode(db, task.projectId, kind!) === mode ? "policy_none" : "routing_changed";
     log("none", null, "suppressed", reason); receipts.push({ role: "none", threadId: null, outcome: "suppressed", reason });
   }
   const seen = new Set<string>();
@@ -834,7 +834,7 @@ export async function reportToParent(
     let outcome = "suppressed", reason = "";
     const wanted = () => {
       const current = store.tasks.getTask(task.id);
-      return !!current && current.projectId === task.projectId && target(role) === thread && (route !== "up" || senderIsLead() === senderLead) && (input.incident || (reportRoute(db, task.projectId, kind!) === route && reportDeliveryMode(db, task.projectId) === mode));
+      return !!current && current.projectId === task.projectId && target(role) === thread && (route !== "up" || senderIsLead() === senderLead) && (input.incident || (reportRoute(db, task.projectId, kind!) === route && reportDeliveryMode(db, task.projectId, kind!) === mode));
     };
     if (!wanted()) reason = "routing_changed";
     else if (!thread) { outcome = "failed"; reason = "missing_recipient"; }

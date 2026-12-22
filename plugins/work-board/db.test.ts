@@ -1152,7 +1152,7 @@ it("retires obsolete settings and tables when upgrading a populated database", a
   try {
     db.exec("CREATE TABLE schema_version (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)");
     db.pragma("foreign_keys = OFF");
-    for (const [index, migration] of MIGRATIONS.slice(0, -3).entries()) {
+    for (const [index, migration] of MIGRATIONS.slice(0, -4).entries()) {
       if (typeof migration === "string") db.exec(migration); else migration(db, () => {});
       db.prepare("INSERT INTO schema_version VALUES (?, ?)").run(index + 1, "2026-01-01");
     }

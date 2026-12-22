@@ -2255,6 +2255,19 @@ export const MIGRATIONS = [
    INSERT INTO report_type_routes_next(project_id,kind,route) SELECT project_id,kind,route FROM report_type_routes;
    DROP TABLE report_type_routes;
    ALTER TABLE report_type_routes_next RENAME TO report_type_routes;`,
+  `CREATE TABLE report_type_modes (
+     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+     kind TEXT NOT NULL, mode TEXT NOT NULL CHECK(mode IN ('queue','steer')),
+     PRIMARY KEY(project_id,kind)
+   );
+   INSERT INTO report_type_modes(project_id,kind,mode)
+     SELECT m.project_id, d.kind, 'steer' FROM report_delivery_modes m
+     CROSS JOIN (SELECT 'ready' AS kind UNION ALL SELECT 'question' UNION ALL SELECT 'blocker') d
+     WHERE m.mode='steer' AND NOT EXISTS (SELECT 1 FROM report_type_routes r WHERE r.project_id=m.project_id AND r.kind=d.kind AND r.route='removed');
+   INSERT OR IGNORE INTO report_type_modes(project_id,kind,mode)
+     SELECT m.project_id,r.kind,'steer' FROM report_delivery_modes m JOIN report_type_routes r ON r.project_id=m.project_id
+     WHERE m.mode='steer' AND r.route!='removed';
+   DROP TABLE report_delivery_modes;`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

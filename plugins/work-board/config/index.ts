@@ -56,14 +56,14 @@ const ATTENTION_KEYS = ["attentionMode", "manager", "autoPause", "queueMode"];
 const START_ARGS_KEY = "scheduledStartArgs";
 // The project's limit on active cards (null is Off) and the revision the owner's write is checked against; the owner changes it in the settings or the top bar.
 const ACTIVE_LIMIT_KEY = "activeCardLimit";
-export const PROJECT_CONFIG_KEYS = [...Object.keys(PROJECT_KEYS), ...Object.keys(REPORT_KEYS), "reportTypes", "reportDeliveryMode", "dodEnabled", ...ATTENTION_KEYS, AUTO_DISPATCH_KEY, "sessionRoleInstructions", START_ARGS_KEY, ...REMINDER_KEYS, WNS_MODE_KEY, EXECUTOR_HOLDER_ROLES, ...Object.keys(PR_EVENT_KEYS), SESSION_ROLES_KEY, `${SESSION_ROLES_KEY}Revision`, ACTIVE_LIMIT_KEY, `${ACTIVE_LIMIT_KEY}Revision`, ...GIT_KEYS.map((key) => `git.${key}`)];
+export const PROJECT_CONFIG_KEYS = [...Object.keys(PROJECT_KEYS), ...Object.keys(REPORT_KEYS), "reportTypes", "reportDeliveryModes", "dodEnabled", ...ATTENTION_KEYS, AUTO_DISPATCH_KEY, "sessionRoleInstructions", START_ARGS_KEY, ...REMINDER_KEYS, WNS_MODE_KEY, EXECUTOR_HOLDER_ROLES, ...Object.keys(PR_EVENT_KEYS), SESSION_ROLES_KEY, `${SESSION_ROLES_KEY}Revision`, ACTIVE_LIMIT_KEY, `${ACTIVE_LIMIT_KEY}Revision`, ...GIT_KEYS.map((key) => `git.${key}`)];
 
 /** JSON with object keys sorted, so two values compare equal regardless of key order; array order is kept. */
 const structural = (value: unknown) => JSON.stringify(value, (_key, entry: unknown) =>
   entry && typeof entry === "object" && !Array.isArray(entry) ? Object.fromEntries(Object.entries(entry).sort(([a], [b]) => (a < b ? -1 : 1))) : entry);
 
 function requireKey(key: string) {
-  if (!PROJECT_CONFIG_KEYS.includes(key) && !key.startsWith("reportTypes.")) throw new Error(`Unknown setting ${key}; known: ${PROJECT_CONFIG_KEYS.join(", ")}`);
+  if (!PROJECT_CONFIG_KEYS.includes(key) && !key.startsWith("reportTypes.") && !key.startsWith("reportDeliveryModes.")) throw new Error(`Unknown setting ${key}; known: ${PROJECT_CONFIG_KEYS.join(", ")}`);
 }
 
 export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
@@ -79,7 +79,7 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       ...Object.fromEntries((Object.keys(PROJECT_KEYS) as ProjectKey[]).map((key) => [key, project[key]])),
       ...Object.fromEntries(Object.entries(REPORT_KEYS).map(([key, kind]) => [key, reportEnabled(bb.storage.database(), projectId, kind) ? "on" : "off"])),
       reportTypes: reportTypes(bb.storage.database(), projectId),
-      reportDeliveryMode: reportDeliveryMode(bb.storage.database(), projectId),
+      reportDeliveryModes: Object.fromEntries(reportTypes(bb.storage.database(), projectId).map(kind => [kind, reportDeliveryMode(bb.storage.database(), projectId, kind)])),
       dodEnabled: dodEnabled(bb.storage.database(), projectId) ? "on" : "off",
       ...Object.fromEntries(GIT_KEYS.map((key) => [`git.${key}`, git[key] ?? null])),
       "git.overlapEnabled": overlapEnabled(git),
@@ -110,6 +110,10 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       if (key !== undefined && Object.hasOwn(REPORT_KEYS, key)) {
         requireProject(projectId);
         return { projectId, values: { [key]: reportEnabled(bb.storage.database(), projectId, REPORT_KEYS[key as ReportSettingKey]) ? "on" : "off" } };
+      }
+      if (key?.startsWith("reportDeliveryModes.")) {
+        requireProject(projectId);
+        return { projectId, values: { [key]: reportDeliveryMode(bb.storage.database(), projectId, key.slice(20)) } };
       }
       if (key?.startsWith("reportTypes.")) {
         requireProject(projectId);
@@ -147,6 +151,7 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       }
       if (authorization !== undefined) throw new Error(`authorization applies to ${SESSION_ROLES_KEY} or dodEnabled only, not ${key}`);
       if (key === "prEventsManager") throw new Error("PR copies to the manager were removed");
+      if (key === "reportDeliveryMode") throw new Error("reportDeliveryMode was retired; use reportDeliveryModes.<kind>");
       requireKey(key);
       if (key === AUTO_DISPATCH_KEY) {
         // One boolean in its own table, written alone: no confirmation, no owner-only claim (the SDK names no owner), and `updateProject` has no path to it.
@@ -177,9 +182,9 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       if (key === "queueMode") throw new Error("the work queue mode (off, on) is changed by the owner in the project settings");
       if (ATTENTION_KEYS.includes(key)) throw new Error(ATTENTION_OWNER_ONLY);
       requireProject(projectId);
-      if (key === "reportTypes") throw new Error("reportTypes is read-only; set reportTypes.<kind>");
-      if (key.startsWith("reportTypes.") || key === "reportDeliveryMode") {
-        const stored = key === "reportDeliveryMode" ? setReportDeliveryMode(bb.storage.database(), projectId, value) : setReportRoute(bb.storage.database(), projectId, key.slice(12), value);
+      if (key === "reportTypes" || key === "reportDeliveryModes") throw new Error(`${key} is read-only; set ${key}.<kind>`);
+      if (key.startsWith("reportTypes.") || key.startsWith("reportDeliveryModes.")) {
+        const stored = key.startsWith("reportDeliveryModes.") ? setReportDeliveryMode(bb.storage.database(), projectId, key.slice(20), value) : setReportRoute(bb.storage.database(), projectId, key.slice(12), value);
         publishProjectsChanged(bb, projectId);
         return { projectId, key, value: stored };
       }

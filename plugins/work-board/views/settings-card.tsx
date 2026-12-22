@@ -98,10 +98,8 @@ export function SettingsCard({ title, description, details, children, actions, s
   );
 }
 
-export function SelectRow<T extends string>({ label, value, options, disabled, onChange, hint, details, action }: {
+export function SelectRow<T extends string>({ label, value, options, disabled, onChange, hint, details }: {
   label: string; value: T; options: readonly (readonly [T, string])[]; disabled: boolean; onChange: (value: T) => void; hint?: ReactNode; details?: ReactNode;
-  /** Sits to the right of the select, in its row. */
-  action?: ReactNode;
 }) {
   const id = useId();
   const select = (
@@ -116,7 +114,7 @@ export function SelectRow<T extends string>({ label, value, options, disabled, o
     <div className="space-y-1">
       <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
         <span className="flex min-w-0 items-center gap-1">{label}{details ? <InfoButton label={label}>{details}</InfoButton> : null}</span>
-        {action ? <div className="flex items-center gap-1">{select}{action}</div> : select}
+        {select}
       </div>
       {hint ? <p id={`${id}-hint`} className="text-xs text-muted-foreground">{hint}</p> : null}
     </div>

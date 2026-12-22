@@ -150,7 +150,7 @@ it("rebuilds the route table on upgrade without changing stored routes", async (
     setReportRoute(db, project.id, "info", "manager");
     db.exec("DROP TABLE report_type_routes; CREATE TABLE report_type_routes (project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, kind TEXT NOT NULL, route TEXT NOT NULL CHECK(route IN ('none','lead','manager','both','removed')), PRIMARY KEY(project_id,kind));");
     db.prepare("INSERT INTO report_type_routes VALUES (?,?,?),(?,?,?),(?,?,?)").run(project.id, "ready", "both", project.id, "question", "removed", project.id, "info", "manager");
-    db.prepare("DELETE FROM schema_version WHERE version=?").run(MIGRATIONS.length);
+    db.prepare("DELETE FROM schema_version WHERE version=?").run(MIGRATIONS.length - 1);
     initializeTasksSchema(db);
     expect(reportRoute(db, project.id, "ready")).toBe("both");
     expect(reportRoute(db, project.id, "question")).toBeNull();
