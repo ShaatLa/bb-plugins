@@ -1,0 +1,50 @@
+{
+  "task": {
+    "id": "01MAFDWN7JNXM9CJF1JYVXBZW5",
+    "projectId": "01MAFDWN7JNXM9CJF1JYVXBZW4",
+    "number": 1,
+    "key": "EXA-1",
+    "title": "Weekly review",
+    "description": "Original body",
+    "progressNote": null,
+    "progressUpdatedAt": null,
+    "progressUpdatedBy": null,
+    "status": "backlog",
+    "archivedAt": null,
+    "priority": "none",
+    "dueDate": null,
+    "parentTaskId": null,
+    "type": "task",
+    "epicId": null,
+    "position": 1,
+    "createdAt": "2026-01-01T09:00:00.000Z",
+    "updatedAt": "2026-01-01T09:00:00.000Z",
+    "labelIds": [],
+    "ordinaryVisible": false,
+    "scheduledRole": "template"
+  },
+  "activityHistory": false,
+  "dependencies": [],
+  "related": [],
+  "pullRequests": [],
+  "comments": [
+    {
+      "id": "01MAFDWN7SE03WZ467PZDQZYMN",
+      "taskId": "01MAFDWN7JNXM9CJF1JYVXBZW5",
+      "kind": "user",
+      "authorName": "Owner",
+      "presetName": null,
+      "threadId": null,
+      "body": "Keep this note",
+      "notifiedCount": 0,
+      "createdAt": "2026-01-01T09:00:00.000Z"
+    }
+  ],
+  "questions": [],
+  "plan": null,
+  "planNotes": [],
+  "planReviews": [],
+  "attachments": [],
+  "threads": [],
+  "aliases": []
+}

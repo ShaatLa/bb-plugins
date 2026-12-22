@@ -13,7 +13,10 @@ afterEach(async () => { await Promise.all(disposers.splice(0).map(dispose => dis
 const INSTRUCTIONS_0_222_0 = "Call work_board_answer_oracle_question with cardId, questionId and revision from this message. Supply selectedOptionIds using the option IDs shown, answerText, or both for a multiple-choice question. If you cannot decide, supply cannotDecide: true instead. To revise your own answer, use the revision returned by the tool. If the tool rejects the request, stop and read its error. Do not retry an old revision.";
 /** A valid saved ULID per number: 26 Crockford characters, the first at most 7. */
 const ulid = (n: number) => "01ARZ3NDEKTSV4RRFFQ69G" + Array.from({ length: 4 }, (_, index) => "0123456789ABCDEFGHJKMNPQRSTVWXYZ"[Math.floor(n / 32 ** (3 - index)) % 32]).join("");
-const quiet = () => new Promise(resolve => setTimeout(resolve, 30));
+const quiet = (ms = 30) => new Promise(resolve => setTimeout(resolve, ms));
+// Observe asynchronous delivery promptly while retaining Vitest's normal timeout.
+const waitFor = (assertion: () => void, options: { timeout?: number } = {}) =>
+  vi.waitFor(assertion, { interval: 5, ...options });
 const fault = (message: string, status?: number) => Object.assign(new Error(message), status ? { status } : {});
 const gate = () => { let open!: () => void; const promise = new Promise<void>(resolve => { open = resolve; }); return { promise, open }; };
 
@@ -163,14 +166,14 @@ function fixture(mode: Mode, options: { oracleProject?: string } = {}) {
   const answerAs = (cardId: string, questionId: string, revision: number, optionId: string) =>
     tool.execute({ cardId, questionId, revision, selectedOptionIds: [optionId] } as never, { threadId: ORACLE, projectId: oracleProject, signal: new AbortController().signal } as never) as Promise<{ isError?: boolean; content: Array<{ text: string }> }>;
   const binding = () => ({ bb_project_id: oracleProject, thread_id: ORACLE, mode });
-  const accepted = (id: string) => vi.waitFor(() => expect(route(id)?.delivery).toBe("accepted"));
+  const accepted = (id: string) => waitFor(() => expect(route(id)?.delivery).toBe("accepted"));
   const sentTexts = () => rows().map(row => threads.text(row));
   return { ...f, makeCard: f.card, threads, structured, tool, card, ask, revise, rows, blocks, route, call, answerAs, binding, accepted, sentTexts, oracleProject };
 }
 
 /** Every revision of a question, as autonomous routes would hold it: routes accept, test copies are checked on the queue. */
 describe.each(["test", "autonomous"] as const)("one message per card (%s mode)", mode => {
-  const waitRows = async (f: ReturnType<typeof fixture>, count: number) => { await vi.waitFor(() => expect(f.rows()).toHaveLength(count)); };
+  const waitRows = async (f: ReturnType<typeof fixture>, count: number) => { await waitFor(() => expect(f.rows()).toHaveLength(count)); };
 
   it("sends a lone question exactly as before", async () => {
     const f = fixture(mode);
@@ -189,11 +192,14 @@ describe.each(["test", "autonomous"] as const)("one message per card (%s mode)",
     await waitRows(f, 1);
     if (mode === "autonomous") await f.accepted(first.id);
     const second = await f.ask(f.card, "Second?");
-    await vi.waitFor(() => expect(f.threads.updates).toBe(1));
+    await waitFor(() => expect(f.threads.updates).toBe(1));
+    // Keep an observation window for delayed duplicate sends after each edit.
+    await quiet(50);
     expect(f.rows()).toHaveLength(1);
     expect(f.blocks()).toEqual([`${first.id}@1`, `${second.id}@1`]);
     const revised = await f.revise(first as never, "First, again?");
-    await vi.waitFor(() => expect(f.threads.updates).toBe(2));
+    await waitFor(() => expect(f.threads.updates).toBe(2));
+    await quiet(50);
     expect(f.rows()).toHaveLength(1);
     expect(f.blocks()).toEqual([`${first.id}@2`, `${second.id}@1`]);
     const parsed = parseOracleEnvelope(f.sentTexts()[0]!)!;
@@ -216,7 +222,7 @@ describe.each(["test", "autonomous"] as const)("one message per card (%s mode)",
     const firstText = f.sentTexts()[0]!;
     if (mode === "autonomous") await f.accepted(question.id);
     await f.revise(question as never, "Newer?");
-    await vi.waitFor(() => expect(f.threads.updates).toBe(1));
+    await waitFor(() => expect(f.threads.updates).toBe(1));
     const latest = f.sentTexts()[0]!;
     const sends = f.threads.sends;
     // A replay of revision 1 and of revision 2: both are already covered by the visible message.
@@ -251,7 +257,7 @@ describe.each(["test", "autonomous"] as const)("one message per card (%s mode)",
     const ordinary = f.threads.addRow(ORACLE, "[bb message from plugin:work-board]\n\nOrdinary notice");
     const owner = f.threads.addRow(ORACLE, "A word from the owner", "");
     const second = await f.ask(f.card, "Second?");
-    await vi.waitFor(() => expect(f.threads.updates).toBe(1));
+    await waitFor(() => expect(f.threads.updates).toBe(1));
     expect(f.threads.rows.map(row => row.id)).toEqual([f.rows()[0]!.id, ordinary.id, owner.id]);
     expect(f.blocks(f.rows()[0])).toEqual([`${first.id}@1`, `${second.id}@1`]);
     expect(f.threads.text(ordinary)).toBe("[bb message from plugin:work-board]\n\nOrdinary notice");
@@ -259,7 +265,7 @@ describe.each(["test", "autonomous"] as const)("one message per card (%s mode)",
     // Two eligible rows of the card: the later one is chosen.
     const later = f.threads.addRow(ORACLE, single({ cardId: f.card.id, questionId: "01ARZ3NDEKTSV4RRFFQ69G5FE1", mode }));
     const third = await f.ask(f.card, "Third?");
-    await vi.waitFor(() => expect(f.threads.updates).toBe(2));
+    await waitFor(() => expect(f.threads.updates).toBe(2));
     expect(f.blocks(later)).toEqual(["01ARZ3NDEKTSV4RRFFQ69G5FE1@1", `${third.id}@1`]);
     expect(f.blocks(f.rows()[0])).toEqual([`${first.id}@1`, `${second.id}@1`]);
   });
@@ -294,7 +300,8 @@ describe.each(["test", "autonomous"] as const)("one message per card (%s mode)",
       const sendsBefore = f.threads.sends;
       expected += 1;
       const question = await f.ask(f.card, `Question for ${label}?`);
-      await vi.waitFor(() => expect(f.rows().filter(candidate => f.threads.text(candidate).includes(question.id))).toHaveLength(1), { timeout: 2000 });
+      await waitFor(() => expect(f.rows().filter(candidate => f.threads.text(candidate).includes(question.id))).toHaveLength(1), { timeout: 2000 });
+      await quiet(50);
       expect(f.threads.updates, label).toBe(0);
       expect(f.threads.sends - sendsBefore, label).toBe(1);
       expect(JSON.stringify(row), label).toBe(before);
@@ -329,7 +336,7 @@ describe.each(["test", "autonomous"] as const)("a malformed block of the same qu
   ])("sends the valid copy once and edits nothing: %s", async (_label, corrupt) => {
     const f = fixture(mode);
     const first = await f.ask(f.card, "Which layout?");
-    await vi.waitFor(() => expect(f.rows()).toHaveLength(1));
+    await waitFor(() => expect(f.rows()).toHaveLength(1));
     if (mode === "autonomous") await f.accepted(first.id);
     const row = f.rows()[0]!;
     const broken = corrupt(f.threads.text(row));
@@ -342,7 +349,7 @@ describe.each(["test", "autonomous"] as const)("a malformed block of the same qu
       // Accepted only because a valid copy was sent: it is in the queue by now.
       expect(f.rows().filter(candidate => candidate !== row).map(candidate => f.blocks(candidate))).toEqual([[`${first.id}@2`]]);
     }
-    await vi.waitFor(() => expect(f.threads.sends).toBe(sends + 1));
+    await waitFor(() => expect(f.threads.sends).toBe(sends + 1));
     await quiet();
     expect(f.threads.updates).toBe(0);
     expect(f.threads.sends).toBe(sends + 1);
@@ -356,7 +363,7 @@ describe.each(["test", "autonomous"] as const)("a refused or lost edit (%s mode)
   const seededRow = async () => {
     const f = fixture(mode);
     const first = await f.ask(f.card, "First?");
-    await vi.waitFor(() => expect(f.rows()).toHaveLength(1));
+    await waitFor(() => expect(f.rows()).toHaveLength(1));
     if (mode === "autonomous") await f.accepted(first.id);
     return { f, first, row: f.rows()[0]! };
   };
@@ -364,7 +371,7 @@ describe.each(["test", "autonomous"] as const)("a refused or lost edit (%s mode)
     const { f, first, row } = await seededRow();
     f.threads.onUpdate = () => { f.threads.onUpdate = undefined; breakRow(f, row); };
     const second = await f.ask(f.card, "Second?");
-    await vi.waitFor(() => expect(f.threads.sends).toBe(2));
+    await waitFor(() => expect(f.threads.sends).toBe(2));
     await quiet();
     expect(f.threads.updates).toBe(1);
     expect(f.threads.sends).toBe(2);
@@ -380,7 +387,7 @@ describe.each(["test", "autonomous"] as const)("a refused or lost edit (%s mode)
     const { f, row } = await seededRow();
     f.threads.onUpdate = () => { f.threads.onUpdate = undefined; row.updatedAt = "changed-elsewhere"; row.content = [{ type: "text", text: "Edited elsewhere", mentions: [] }]; };
     const second = await f.ask(f.card, "Second?");
-    await vi.waitFor(() => expect(f.threads.sends).toBe(2));
+    await waitFor(() => expect(f.threads.sends).toBe(2));
     await quiet();
     expect(f.threads.updates).toBe(1);
     expect(f.threads.text(row)).toBe("Edited elsewhere");
@@ -392,7 +399,7 @@ describe.each(["test", "autonomous"] as const)("a refused or lost edit (%s mode)
     const { f, first, row } = await seededRow();
     f.threads.updateLost = true;
     const second = await f.ask(f.card, "Second?");
-    await vi.waitFor(() => expect(f.threads.updates).toBe(1));
+    await waitFor(() => expect(f.threads.updates).toBe(1));
     await quiet();
     expect(f.threads.sends).toBe(1);
     expect(f.rows()).toHaveLength(1);
@@ -411,7 +418,7 @@ describe.each(["test", "autonomous"] as const)("a refused or lost edit (%s mode)
     const { f, first, row } = await seededRow();
     f.threads.updateRejection = fault("socket closed");
     await f.ask(f.card, "Second?");
-    await vi.waitFor(() => expect(f.threads.updates).toBe(1));
+    await waitFor(() => expect(f.threads.updates).toBe(1));
     await quiet();
     expect(f.threads.sends).toBe(1);
     expect(f.blocks(row)).toEqual([`${first.id}@1`]);
@@ -421,7 +428,9 @@ describe.each(["test", "autonomous"] as const)("a refused or lost edit (%s mode)
     const { f } = await seededRow();
     f.threads.queueFail = true;
     const second = await f.ask(f.card, "Second?");
-    await vi.waitFor(() => expect(f.threads.sends).toBe(2));
+    await waitFor(() => expect(f.threads.sends).toBe(2));
+    await quiet(50);
+    expect(f.threads.sends).toBe(2);
     expect(f.threads.updates).toBe(0);
     expect(f.blocks(f.rows().at(-1))).toEqual([`${second.id}@1`]);
     if (mode === "autonomous") await f.accepted(second.id);
@@ -434,7 +443,7 @@ describe.each(["test", "autonomous"] as const)("a refused or lost edit (%s mode)
     let held = false;
     f.harness.sdk.stub("threads.queuedMessages.list", async (args: never) => { if (!held) { held = true; await hold.promise; } return real(args); });
     const first = await f.ask(f.card, "First?");
-    await vi.waitFor(() => expect(held).toBe(true));
+    await waitFor(() => expect(held).toBe(true));
     if (mode === "test") f.db.prepare("UPDATE oracle_settings SET thread_id='thr_other'").run();
     else returnToOwner(f.bb, { questionId: first.id, revision: 1, generation: 1 }, "test_return");
     hold.open();
@@ -445,7 +454,7 @@ describe.each(["test", "autonomous"] as const)("a refused or lost edit (%s mode)
     // A refused edit whose authority vanished during the call sends nothing either.
     const g = fixture(mode);
     const one = await g.ask(g.card, "One?");
-    await vi.waitFor(() => expect(g.rows()).toHaveLength(1));
+    await waitFor(() => expect(g.rows()).toHaveLength(1));
     if (mode === "autonomous") await g.accepted(one.id);
     g.threads.updateRejection = fault("changed", 409);
     let two: { id: string } | undefined;
@@ -455,7 +464,7 @@ describe.each(["test", "autonomous"] as const)("a refused or lost edit (%s mode)
       else returnToOwner(g.bb, { questionId: two!.id, revision: 1, generation: 1 }, "test_return");
     };
     two = await g.ask(g.card, "Two?");
-    await vi.waitFor(() => expect(g.threads.updates).toBe(1));
+    await waitFor(() => expect(g.threads.updates).toBe(1));
     await quiet();
     expect(g.threads.sends).toBe(1);
     expect(g.rows()).toHaveLength(1);
@@ -466,13 +475,13 @@ describe.each(["test", "autonomous"] as const)("competing dispatches for one car
   const run = async (order: "replace-first" | "append-first") => {
     const f = fixture(mode);
     const first = await f.ask(f.card, "First?");
-    await vi.waitFor(() => expect(f.rows()).toHaveLength(1));
+    await waitFor(() => expect(f.rows()).toHaveLength(1));
     if (mode === "autonomous") await f.accepted(first.id);
     const held = holdFirstUpdate(f);
     const replace = () => f.revise(first as never, "First, revised?");
     const append = () => f.ask(f.card, "Second?");
     const firstOp = order === "replace-first" ? replace() : append();
-    await vi.waitFor(() => expect(held.entered()).toBe(1));
+    await waitFor(() => expect(held.entered()).toBe(1));
     const listsBefore = f.threads.queueCalls;
     const secondOp = order === "replace-first" ? append() : replace();
     await quiet();
@@ -481,7 +490,7 @@ describe.each(["test", "autonomous"] as const)("competing dispatches for one car
     expect(f.threads.updates).toBe(0);
     held.release();
     const [a, b] = await Promise.all([firstOp, secondOp]);
-    await vi.waitFor(() => expect(f.threads.updates).toBe(2));
+    await waitFor(() => expect(f.threads.updates).toBe(2));
     expect(f.threads.queueCalls).toBeGreaterThan(listsBefore);
     const second = (order === "replace-first" ? b : a) as { id: string };
     expect(f.rows()).toHaveLength(1);
@@ -497,11 +506,11 @@ describe("autonomous lanes", () => {
   it("lets another card on the same thread reach accepted while one card's edit is pending", async () => {
     const f = fixture("autonomous");
     const first = await f.ask(f.card, "First?");
-    await vi.waitFor(() => expect(f.rows()).toHaveLength(1));
+    await waitFor(() => expect(f.rows()).toHaveLength(1));
     await f.accepted(first.id);
     const held = holdFirstUpdate(f);
     const revised = await f.revise(first as never, "First, revised?");
-    await vi.waitFor(() => expect(held.entered()).toBe(1));
+    await waitFor(() => expect(held.entered()).toBe(1));
     const other = f.makeCard("Another card");
     const elsewhere = await f.ask(other, "Elsewhere?");
     await f.accepted(elsewhere.id);
@@ -518,14 +527,14 @@ describe("autonomous lanes", () => {
     let calls = 0;
     f.harness.sdk.stub("threads.send", async (args: never) => { calls += 1; if (calls === 1) await hold.promise; return real(args); });
     await f.ask(f.card, "Test copy?");
-    await vi.waitFor(() => expect(calls).toBe(1));
+    await waitFor(() => expect(calls).toBe(1));
     f.db.prepare("UPDATE oracle_settings SET mode='autonomous'").run();
     const decision = await f.ask(f.card, "Autonomous decision?");
     await f.accepted(decision.id);
     expect(calls).toBe(2);
     expect(f.rows()).toHaveLength(1);
     hold.open();
-    await vi.waitFor(() => expect(f.rows()).toHaveLength(2));
+    await waitFor(() => expect(f.rows()).toHaveLength(2));
     expect(f.threads.updates).toBe(0);
   });
 
@@ -536,7 +545,7 @@ describe("autonomous lanes", () => {
     // The first send is stuck without an acknowledgement and never reaches the queue.
     f.harness.sdk.stub("threads.send", async (args: never) => { calls += 1; if (calls === 1) return new Promise(() => {}); return real(args); });
     const one = await f.ask(f.card, "One?");
-    await vi.waitFor(() => expect(f.route(one.id)?.delivery).toBe("in_flight"));
+    await waitFor(() => expect(f.route(one.id)?.delivery).toBe("in_flight"));
     const two = await f.ask(f.card, "Two?");
     await f.accepted(two.id);
     expect(f.rows().map(row => f.blocks(row))).toEqual([[`${two.id}@1`]]);
@@ -549,7 +558,7 @@ describe("autonomous lanes", () => {
     let seen = 0;
     g.harness.sdk.stub("threads.send", async (args: never) => { seen += 1; if (seen === 1) { await landed(args); return new Promise(() => {}); } return landed(args); });
     const a = await g.ask(g.card, "A?");
-    await vi.waitFor(() => expect(g.rows()).toHaveLength(1));
+    await waitFor(() => expect(g.rows()).toHaveLength(1));
     expect(g.route(a.id)).toMatchObject({ delivery: "in_flight" });
     const b = await g.ask(g.card, "B?");
     await g.accepted(b.id);
@@ -570,11 +579,11 @@ describe.each(["test", "autonomous"] as const)("an Oracle session in another BB 
     f.harness.sdk.stub("threads.queuedMessages.list", async (args: never) => { lists.push(args); return list(args); });
     f.harness.sdk.stub("threads.queuedMessages.update", async (args: never) => { edits.push(args); return update(args); });
     const first = await f.ask(f.card, "First?");
-    await vi.waitFor(() => expect(f.rows()).toHaveLength(1));
+    await waitFor(() => expect(f.rows()).toHaveLength(1));
     const row = f.rows()[0]!;
     const stamp = row.updatedAt;
     const second = await f.ask(f.card, "Second?");
-    await vi.waitFor(() => expect(edits).toHaveLength(1));
+    await waitFor(() => expect(edits).toHaveLength(1));
     expect(edits[0]).toMatchObject({ threadId: ORACLE, queuedMessageId: row.id, expectedUpdatedAt: stamp });
     expect(lists.length).toBeGreaterThanOrEqual(2);
     for (const args of lists) expect(args).toMatchObject({ threadId: ORACLE });
@@ -589,7 +598,7 @@ describe("coverage of a queued block by the copy being packaged", () => {
   const queued = async (mode: Mode) => {
     const f = fixture(mode);
     const question = await f.ask(f.card, "Which layout?");
-    await vi.waitFor(() => expect(f.rows()).toHaveLength(1));
+    await waitFor(() => expect(f.rows()).toHaveLength(1));
     if (mode === "autonomous") await f.accepted(question.id);
     const row = f.rows()[0]!;
     const rewrite = (change: (text: string) => string) => { const next = change(f.threads.text(row)); expect(next).not.toBe(f.threads.text(row)); row.content = [{ type: "text", text: next, mentions: [] }]; return next; };
@@ -625,7 +634,7 @@ describe("coverage of a queued block by the copy being packaged", () => {
     const release = holdSends(f);
     const revised = await f.revise(question as never, "Which layout now?");
     expect(revised.revision).toBe(2);
-    await vi.waitFor(() => expect(f.route(question.id)).toMatchObject({ revision: 2, delivery: "in_flight" }));
+    await waitFor(() => expect(f.route(question.id)).toMatchObject({ revision: 2, delivery: "in_flight" }));
     await quiet();
     // Acceptance waits for the send; nothing was edited.
     expect(f.route(question.id)?.delivery).toBe("in_flight");
@@ -646,7 +655,7 @@ describe("coverage of a queued block by the copy being packaged", () => {
     const before = { updates: f.threads.updates, sends: f.threads.sends };
     const release = holdSends(f);
     await f.revise(question as never, "Which layout now?");
-    await vi.waitFor(() => expect(f.route(question.id)).toMatchObject({ revision: 2, delivery: "in_flight" }));
+    await waitFor(() => expect(f.route(question.id)).toMatchObject({ revision: 2, delivery: "in_flight" }));
     await quiet();
     expect(f.route(question.id)?.delivery).toBe("in_flight");
     release();
@@ -663,7 +672,7 @@ describe("coverage of a queued block by the copy being packaged", () => {
   it("autonomous: a lower queued revision is still replaced in place", async () => {
     const { f, question, row } = await queued("autonomous");
     await f.revise(question as never, "Which layout now?");
-    await vi.waitFor(() => expect(f.threads.updates).toBe(1));
+    await waitFor(() => expect(f.threads.updates).toBe(1));
     expect(f.rows()).toHaveLength(1);
     expect(f.blocks(row)).toEqual([`${question.id}@2`]);
   });
@@ -688,7 +697,7 @@ describe("autonomous blocks that stay in an unsent message", () => {
   const twoBlocks = async () => {
     const f = fixture("autonomous");
     const one = await f.ask(f.card, "One?");
-    await vi.waitFor(() => expect(f.rows()).toHaveLength(1));
+    await waitFor(() => expect(f.rows()).toHaveLength(1));
     await f.accepted(one.id);
     const two = await f.ask(f.card, "Two?");
     await f.accepted(two.id);
@@ -729,7 +738,7 @@ describe("autonomous blocks that stay in an unsent message", () => {
   it("does not let a later edit or a longer batch authorize an old revision", async () => {
     const { f, one, two } = await twoBlocks();
     const revised = await f.revise(two as never, "Two, revised?");
-    await vi.waitFor(() => expect(f.blocks()).toEqual([`${one.id}@1`, `${two.id}@2`]));
+    await waitFor(() => expect(f.blocks()).toEqual([`${one.id}@1`, `${two.id}@2`]));
     expect(await f.answerAs(f.card.id, two.id, 1, two.options[0]!.id)).toMatchObject({ isError: true });
     await f.accepted(revised.id);
     expect(await f.answerAs(f.card.id, two.id, 2, two.options[0]!.id)).not.toHaveProperty("isError");
@@ -743,13 +752,13 @@ describe.each(["test", "autonomous"] as const)("a standalone send rejected with 
     f.harness.sdk.stub("threads.send", async () => { throw reason; });
     const question = await f.ask(f.card, "Rejected?");
     if (mode === "autonomous") {
-      await vi.waitFor(() => expect(warn.mock.calls.map(call => String(call[0]))).toContainEqual(expect.stringContaining("oracle_send_inconclusive")));
+      await waitFor(() => expect(warn.mock.calls.map(call => String(call[0]))).toContainEqual(expect.stringContaining("oracle_send_inconclusive")));
       // Unknown outcome: never accepted and never sent again; the owner can still take it over.
       expect(f.route(question.id)).toMatchObject({ state: "pending", delivery: "in_flight" });
       await quiet();
       expect(f.route(question.id)).toMatchObject({ state: "pending", delivery: "in_flight" });
     } else {
-      await vi.waitFor(() => expect(warn.mock.calls.map(call => String(call[0]))).toContainEqual(expect.stringContaining("oracle_send_failed")));
+      await waitFor(() => expect(warn.mock.calls.map(call => String(call[0]))).toContainEqual(expect.stringContaining("oracle_send_failed")));
     }
     expect(f.threads.sends).toBe(0);
   });

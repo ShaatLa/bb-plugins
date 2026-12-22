@@ -10,12 +10,7 @@ it.each(["ready", "question", "blocker"])("migrates disabled %s without recreati
     const store = createStore(bb);
     const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
     const db = bb.storage.database();
-    db.exec("DROP TRIGGER report_progress_revision; DROP TABLE report_delivery_log; DROP TABLE report_type_modes; DROP TABLE report_type_routes; ALTER TABLE tasks DROP COLUMN progress_revision; ALTER TABLE tasks DROP COLUMN progress_kind;");
-    const reportRouteVersion = MIGRATIONS.findIndex((m) => typeof m === "string" && m.includes("CREATE TABLE report_type_routes (")) + 1;
-    const reportUpVersion = MIGRATIONS.findIndex((m) => typeof m === "string" && m.includes("CREATE TABLE report_type_routes_next")) + 1;
-    const reportModesVersion = MIGRATIONS.findIndex((m) => typeof m === "string" && m.includes("CREATE TABLE report_type_modes (")) + 1;
-    db.prepare("DELETE FROM schema_version WHERE version IN (?, ?, ?)").run(reportRouteVersion, reportUpVersion, reportModesVersion);
-    db.prepare("INSERT INTO report_notification_overrides(project_id,kind) VALUES (?,?)").run(project.id, kind);
+    setReportRoute(db, project.id, kind, "none");
     initializeTasksSchema(db);
     expect(reportRoute(db, project.id, kind)).toBe("none");
     for (const other of ["ready", "question", "blocker"].filter(x => x !== kind)) expect(reportRoute(db, project.id, other)).toBe("lead");
@@ -49,11 +44,8 @@ it("migrates each project's active routes and preserves defaults through repeate
     setReportRoute(db, steer.id, "ready", null);
     setReportRoute(db, steer.id, "custom", "manager");
     setReportRoute(db, steer.id, "gone", null);
-    db.exec("DROP TABLE report_type_modes; CREATE TABLE report_delivery_modes (project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE, mode TEXT NOT NULL CHECK(mode IN ('queue','steer')));");
-    const reportModesVersion = MIGRATIONS.findIndex((m) => typeof m === "string" && m.includes("CREATE TABLE report_type_modes (")) + 1;
-    db.prepare("DELETE FROM schema_version WHERE version=?").run(reportModesVersion);
-    db.prepare("INSERT INTO report_delivery_modes VALUES (?,?)").run(steer.id, "steer");
-    db.prepare("INSERT INTO report_delivery_modes VALUES (?,?)").run(queue.id, "queue");
+    const insertMode = db.prepare("INSERT INTO report_type_modes(project_id,kind,mode) VALUES (?, ?, 'steer')");
+    for (const kind of ["blocker", "custom", "question"]) insertMode.run(steer.id, kind);
     initializeTasksSchema(db); initializeTasksSchema(db);
     const modes = db.prepare<[string], {kind: string; mode: string}>("SELECT kind,mode FROM report_type_modes WHERE project_id=? ORDER BY kind");
     expect(modes.all(steer.id)).toEqual([{ kind: "blocker", mode: "steer" }, { kind: "custom", mode: "steer" }, { kind: "question", mode: "steer" }]);

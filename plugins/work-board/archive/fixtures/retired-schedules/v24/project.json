@@ -1,0 +1,220 @@
+{
+  "format": "bb-work-board",
+  "version": 24,
+  "project": {
+    "id": "01MAFDWP90HCGG9YDGJBZVR9RG",
+    "name": "Example",
+    "prefix": "EXA",
+    "nextTaskNumber": 7,
+    "statuses": [
+      {
+        "id": "backlog",
+        "name": "Backlog"
+      },
+      {
+        "id": "todo",
+        "name": "Todo"
+      },
+      {
+        "id": "in_progress",
+        "name": "In Progress"
+      },
+      {
+        "id": "in_review",
+        "name": "In Review"
+      },
+      {
+        "id": "done",
+        "name": "Done"
+      },
+      {
+        "id": "canceled",
+        "name": "Canceled"
+      }
+    ],
+    "autoArchiveAfterDays": "off",
+    "staleIdleMinutes": "45",
+    "statusNotifications": "all",
+    "archiveThreadsOnClose": "on",
+    "archiveReviewerOnApproval": "on",
+    "planning": "off",
+    "planFlagsInitialized": false,
+    "planningChangedAt": null,
+    "planningPrevious": null,
+    "color": "blue",
+    "folderId": null,
+    "linkedBbProjectId": "proj_example",
+    "createdAt": "2026-01-01T09:00:00.000Z"
+  },
+  "gitSync": {
+    "enabled": false,
+    "repositories": [],
+    "pollMinutes": 5,
+    "lookbackDays": 30,
+    "titleDiscovery": true,
+    "requiredChecks": [],
+    "prWaitIgnoredChecks": [],
+    "postMergeWorkflows": [],
+    "postMergeDays": 7
+  },
+  "folders": [],
+  "labels": [],
+  "taskIds": [
+    "01MAFDWP90HCGG9YDGJBZVR9RH",
+    "01MAFDWP90HCGG9YDGJBZVR9RJ",
+    "01MAFDWP985VQE2D8EXS6MFHCT",
+    "01MAFDWP99G8QC79XF4APDEN2G",
+    "01MAFDWP99G8QC79XF4APDEN2H",
+    "01MAFDWP99G8QC79XF4APDEN2J"
+  ],
+  "templates": [],
+  "schedules": [
+    {
+      "id": "caab375c-1d58-4d6e-bf05-d6f6fa26b464",
+      "projectId": "01MAFDWP90HCGG9YDGJBZVR9RG",
+      "templateTaskId": "01MAFDWP90HCGG9YDGJBZVR9RH",
+      "title": "Weekly review",
+      "rule": {
+        "kind": "weekly",
+        "weekdays": [
+          1
+        ],
+        "time": "09:00",
+        "timezone": "UTC"
+      },
+      "target": {
+        "kind": "unassigned"
+      },
+      "enabled": false,
+      "nextDueAt": null,
+      "createdAt": "2026-01-01T09:00:00.000Z",
+      "updatedAt": "2026-01-01T09:00:00.000Z"
+    }
+  ],
+  "scheduleSources": [
+    {
+      "taskId": "01MAFDWP90HCGG9YDGJBZVR9RH",
+      "scheduleId": "caab375c-1d58-4d6e-bf05-d6f6fa26b464",
+      "scheduleTitle": "Weekly review",
+      "role": "template",
+      "scheduledFor": null,
+      "startedAt": null,
+      "runId": null,
+      "occurrenceKey": null
+    },
+    {
+      "taskId": "01MAFDWP90HCGG9YDGJBZVR9RJ",
+      "scheduleId": "caab375c-1d58-4d6e-bf05-d6f6fa26b464",
+      "scheduleTitle": "Weekly review",
+      "role": "recurring_run",
+      "scheduledFor": "2026-01-01T09:00:00.000Z",
+      "startedAt": null,
+      "runId": "55e0b738-c8db-4dce-afd9-7e4563ac3a17",
+      "occurrenceKey": "slot:0"
+    },
+    {
+      "taskId": "01MAFDWP985VQE2D8EXS6MFHCT",
+      "scheduleId": "caab375c-1d58-4d6e-bf05-d6f6fa26b464",
+      "scheduleTitle": "Weekly review",
+      "role": "recurring_run",
+      "scheduledFor": "2026-01-01T09:00:00.000Z",
+      "startedAt": "2026-01-01T09:00:00.000Z",
+      "runId": "52d86fa0-6a3b-46d9-b75c-608835b1291e",
+      "occurrenceKey": "slot:1"
+    },
+    {
+      "taskId": "01MAFDWP99G8QC79XF4APDEN2H",
+      "scheduleId": "c349dabb-fc19-4dca-8b64-a3a1374164b7",
+      "scheduleTitle": "One-time review",
+      "role": "one_time_run",
+      "scheduledFor": "2026-01-01T09:00:00.000Z",
+      "startedAt": "2026-01-01T09:00:00.000Z",
+      "runId": "447c6906-13ed-4968-bcea-85083f2a75b5",
+      "occurrenceKey": "slot:2"
+    },
+    {
+      "taskId": "01MAFDWP99G8QC79XF4APDEN2J",
+      "scheduleId": "c6b0fae0-b8df-4a55-8a8d-2b08f493df0e",
+      "scheduleTitle": "Removed schedule",
+      "role": "recurring_run",
+      "scheduledFor": "2026-01-01T09:00:00.000Z",
+      "startedAt": "2026-01-01T09:00:00.000Z",
+      "runId": "93189abd-e850-4daf-95db-256a09e46ccb",
+      "occurrenceKey": "slot:expired"
+    }
+  ],
+  "scheduleRuns": [
+    {
+      "id": "55e0b738-c8db-4dce-afd9-7e4563ac3a17",
+      "scheduleId": "caab375c-1d58-4d6e-bf05-d6f6fa26b464",
+      "projectId": "01MAFDWP90HCGG9YDGJBZVR9RG",
+      "scheduleTitle": "Weekly review",
+      "occurrenceKey": "slot:0",
+      "scheduledFor": "2026-01-01T09:00:00.000Z",
+      "state": "queued",
+      "taskId": "01MAFDWP90HCGG9YDGJBZVR9RJ",
+      "threadId": null,
+      "queueId": null,
+      "requestId": null,
+      "reason": null,
+      "startedAt": null,
+      "finishedAt": null,
+      "resolvedAt": null,
+      "createdAt": "2026-01-01T09:00:00.000Z",
+      "updatedAt": "2026-01-01T09:00:00.000Z",
+      "pushState": "not_attempted",
+      "pushChannels": [],
+      "pushError": null,
+      "execution": null,
+      "historical": true
+    },
+    {
+      "id": "52d86fa0-6a3b-46d9-b75c-608835b1291e",
+      "scheduleId": "caab375c-1d58-4d6e-bf05-d6f6fa26b464",
+      "projectId": "01MAFDWP90HCGG9YDGJBZVR9RG",
+      "scheduleTitle": "Weekly review",
+      "occurrenceKey": "slot:1",
+      "scheduledFor": "2026-01-01T09:00:00.000Z",
+      "state": "completed",
+      "taskId": "01MAFDWP985VQE2D8EXS6MFHCT",
+      "threadId": null,
+      "queueId": null,
+      "requestId": null,
+      "reason": null,
+      "startedAt": "2026-01-01T09:00:00.000Z",
+      "finishedAt": "2026-01-01T09:00:00.000Z",
+      "resolvedAt": null,
+      "createdAt": "2026-01-01T09:00:00.000Z",
+      "updatedAt": "2026-01-01T09:00:00.000Z",
+      "pushState": "not_attempted",
+      "pushChannels": [],
+      "pushError": null,
+      "execution": null,
+      "historical": true
+    },
+    {
+      "id": "447c6906-13ed-4968-bcea-85083f2a75b5",
+      "scheduleId": "c349dabb-fc19-4dca-8b64-a3a1374164b7",
+      "projectId": "01MAFDWP90HCGG9YDGJBZVR9RG",
+      "scheduleTitle": "One-time review",
+      "occurrenceKey": "slot:2",
+      "scheduledFor": "2026-01-01T09:00:00.000Z",
+      "state": "completed",
+      "taskId": "01MAFDWP99G8QC79XF4APDEN2H",
+      "threadId": null,
+      "queueId": null,
+      "requestId": null,
+      "reason": null,
+      "startedAt": "2026-01-01T09:00:00.000Z",
+      "finishedAt": "2026-01-01T09:00:00.000Z",
+      "resolvedAt": null,
+      "createdAt": "2026-01-01T09:00:00.000Z",
+      "updatedAt": "2026-01-01T09:00:00.000Z",
+      "pushState": "not_attempted",
+      "pushChannels": [],
+      "pushError": null,
+      "execution": null,
+      "historical": true
+    }
+  ]
+}

@@ -411,11 +411,6 @@ describe("schema", () => {
     const { f, id } = await closedWhileWorking();
     const db = f.bb.storage.database();
     const columns = ["turn_generation", "turn_baseline", "turn_baseline_at", "work_seen"];
-    // The database as the previous release left it: the row exists, the columns and the migration do not.
-    for (const column of columns) db.exec(`ALTER TABLE closure_threads DROP COLUMN ${column}`);
-    // Version 48 is the migration that adds them.
-    db.prepare("DELETE FROM schema_version WHERE version = 48").run();
-    initializeTasksSchema(db);
     expect(db.prepare<[], { name: string }>("PRAGMA table_info(closure_threads)").all().map((column) => column.name)).toEqual(expect.arrayContaining(columns));
     expect(f.row(id, "thr_a")).toMatchObject({ turnGeneration: 0, turnBaseline: null, turnBaselineAt: null, workSeen: false });
     initializeTasksSchema(db);

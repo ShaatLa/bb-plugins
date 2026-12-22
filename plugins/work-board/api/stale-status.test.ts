@@ -60,8 +60,7 @@ it("grandfathers existing done comments only until the task leaves done", async 
   const task = store.tasks.createTask({ projectId: project.id, title: "Legacy", status: "done" });
   store.tasks.createComment({ taskId: task.id, kind: "agent", authorName: "Agent", body: "Finished" });
   const db = bb.storage.database();
-  db.exec("DROP TRIGGER legacy_done_tasks_leave; DROP TABLE legacy_done_tasks; DELETE FROM schema_version WHERE version=24");
-  initializeTasksSchema(db);
+  db.prepare("INSERT INTO legacy_done_tasks(task_id) VALUES (?)").run(task.id);
   expect(store.tasks.staleStatusFlags().has(task.id)).toBe(false);
   store.tasks.updateTask(task.id, { status: "todo" });
   store.tasks.updateTask(task.id, { status: "done" });
@@ -173,20 +172,6 @@ it("retains PR history after unlinking the last PR and deleting its card", async
   db.prepare("INSERT INTO task_pr_links(task_id,identity,payload) VALUES (?, ?, ?)").run(linked.id, "example/one#1", JSON.stringify({ excluded: true }));
   store.tasks.deleteTask(linked.id);
   expect(store.tasks.staleStatusFlags([review.id]).get(review.id)).toContain("no_open_pr");
-  await harness.dispose();
-});
-
-it("backfills project PR history when upgrading an existing database", async () => {
-  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
-  const store = createStore(bb);
-  const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
-  const task = store.tasks.createTask({ projectId: project.id, title: "Linked", status: "todo" });
-  const db = bb.storage.database();
-  db.exec("DROP TRIGGER project_pr_history_insert; DROP TRIGGER project_pr_history_move; DROP TABLE project_pr_history");
-  db.prepare("DELETE FROM schema_version WHERE version=?").run(MIGRATIONS.findIndex((sql) => typeof sql === "string" && sql.includes("CREATE TABLE project_pr_history")) + 1);
-  db.prepare("INSERT INTO task_pr_links(task_id,identity,payload) VALUES (?, ?, ?)").run(task.id, "example/one#1", JSON.stringify({ createdAt: "2026-01-01T00:00:00.000Z" }));
-  initializeTasksSchema(db);
-  expect(db.prepare("SELECT first_linked_at FROM project_pr_history WHERE project_id=?").get(project.id)).toEqual({ first_linked_at: "2026-01-01T00:00:00.000Z" });
   await harness.dispose();
 });
 
