@@ -58,11 +58,14 @@ it("edits the Oracle pair with project-scoped choices, exact ID and Clear", asyn
       } },
     } });
     const select = await settings.findByRole("combobox", { name: "Oracle BB project" }) as HTMLSelectElement;
+    expect((settings.getByRole("button", { name: /^Oracle thread:/ }) as HTMLButtonElement).disabled).toBe(true);
     fireEvent.focus(select);
     await settings.findByRole("option", { name: "Other project" });
     fireEvent.change(select, { target: { value: "proj_other" } });
     expect((settings.getByLabelText("Oracle thread ID") as HTMLInputElement).value).toBe("");
-    fireEvent.click(settings.getByRole("button", { name: /^Oracle thread:/ }));
+    const trigger = settings.getByRole("button", { name: /^Oracle thread:/ });
+    await waitFor(() => expect(trigger.hasAttribute("disabled")).toBe(false));
+    fireEvent.click(trigger);
     const search = await within(document.body).findByPlaceholderText("Search by thread name");
     const picker = search.closest<HTMLElement>("[cmdk-root]")!;
     expect(await within(picker).findByText("Loading project threads…")).toBeTruthy();
@@ -588,4 +591,47 @@ it("offers restoration for the current self-appointment and applies it only afte
     await waitFor(() => expect(within(section).queryByRole("button", { name: "Restore previous manager" })).toBeNull());
     expect(await harness.callRpc("config.get", { projectId: project.id, key: "manager" })).toMatchObject({ values: { manager: null } });
   } finally { await harness.dispose(); }
+});
+
+/** The saved binding arrives while the owner picks a project: which value stays? */
+async function pickDuringLoad(edit: "project" | "thread" | "clear") {
+  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+  let release!: () => void;
+  const saved = new Promise<void>(resolve => { release = resolve; });
+  try {
+    const store = createStore(bb);
+    registerTasksApi(bb, store);
+    store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
+    const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, async (input: unknown) => {
+      if (method === "getOracleSettings") { await saved; const value = await harness.callRpc(method, input) as { mode: string }; return { ...value, bbProjectId: "proj_saved", threadId: "thr_saved", mode: "autonomous" }; }
+      return harness.callRpc(method, input);
+    }]));
+    const settings = renderSlot(app.settingsSections[0]!, {}, { rpc, sdk: {
+      projects: { list: async () => [{ id: "proj_other", name: "Other project" }] as never },
+      threads: { list: async () => [] },
+    } });
+    const select = await settings.findByRole("combobox", { name: "Oracle BB project" }) as HTMLSelectElement;
+    fireEvent.focus(select);
+    await settings.findByRole("option", { name: "Other project" });
+    // The mode select shows "autonomous" in the very commit that brings the saved binding.
+    const mode = settings.getByLabelText("Oracle mode") as HTMLSelectElement;
+    release();
+    for (let n = 0; mode.value !== "autonomous" && n < 200000; n++) await new Promise(resolve => setImmediate(resolve));
+    expect(mode.value).toBe("autonomous");
+    const threadInput = settings.getByLabelText("Oracle thread ID") as HTMLInputElement;
+    if (edit === "project") fireEvent.change(select, { target: { value: "proj_other" } });
+    if (edit === "thread") fireEvent.change(threadInput, { target: { value: "thr_new" } });
+    if (edit === "clear") fireEvent.click(settings.getByRole("button", { name: "Clear" }));
+    return { project: select.value, thread: threadInput.value, disabled: (settings.getByRole("button", { name: /^Oracle thread:/ }) as HTMLButtonElement).disabled };
+  } finally { release(); cleanup(); await harness.dispose(); }
+}
+it("preserves a project picked as the saved Oracle binding arrives", async () => {
+  expect(await pickDuringLoad("project")).toEqual({ project: "proj_other", thread: "", disabled: false });
+});
+
+it("preserves a thread ID edited as the saved Oracle binding arrives", async () => {
+  expect(await pickDuringLoad("thread")).toEqual({ project: "", thread: "thr_new", disabled: true });
+});
+it("preserves Clear as the saved Oracle binding arrives", async () => {
+  expect(await pickDuringLoad("clear")).toEqual({ project: "", thread: "", disabled: true });
 });
