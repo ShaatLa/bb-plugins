@@ -14,6 +14,7 @@ import { GRANT_PIN, pinFor, RESIDUAL, usePin } from "./grant";
 import { GrantRefusal, registerGrant } from "./install";
 import { registerTasksCli } from "../../cli";
 import { closeService } from "./service";
+import { inFlightBlock } from "./checks";
 import { claimKey, doneKey, readOne, releaseKey } from "./store";
 import { registerCloseApprovedAttemptTool, } from "./tool";
 import { ORACLE_ANSWER_TOOL } from "../../structured/oracle";
@@ -177,6 +178,19 @@ async function closeFixture(behavior: Partial<Behavior> = {}, options: { grant?:
   const json = (result: unknown) => JSON.parse(typeof result === "string" ? result : (result as { content: { text: string }[] }).content[0]!.text);
   return { ...f, mode, sg, service, anv, decision, install, holderKey, card, lead, journal, staffingRow, tool, audit, closeRows, attemptOf, text, refused, json };
 }
+
+it("accepts the same historical started child only during settlement", async () => {
+  const f = await closeFixture({}, { grant: false });
+  const pair = PAIRS.find(entry => entry.staffing)!;
+  await f.card(pair);
+  const attempt = f.attemptOf(pair);
+  const binding = { ...pair, taskId: attempt.taskId, workBoardProjectId: attempt.projectId, bbProjectId: attempt.bbProjectId, parentThreadId: attempt.parentThreadId, role: attempt.role };
+  f.db.prepare("UPDATE staffing_attempts SET state='started', thread_id=? WHERE attempt_id=?").run(pair.childThreadId, pair.attemptId);
+  expect(inFlightBlock(f.db, attempt, binding, "before")).toMatch(/not exactly/);
+  expect(inFlightBlock(f.db, attempt, binding, "settling")).toBeNull();
+  f.db.prepare("UPDATE staffing_attempts SET thread_id='thr_other' WHERE attempt_id=?").run(pair.attemptId);
+  expect(inFlightBlock(f.db, attempt, binding, "settling")).toMatch(/not exactly/);
+});
 
 const PAIR_ROWS = PAIRS.map((pair) => [pair.key, pair] as const);
 const unchanged = (f: Awaited<ReturnType<typeof closeFixture>>, pair: TestPair) => {

@@ -7,7 +7,6 @@ import { AttentionSettings } from "./attention-settings";
 import { ActiveLimitSettings } from "../components/active-limit";
 import { LimitInputRow } from "../components/limit-input-row";
 import { SessionRolesSettings } from "./session-roles-settings";
-import { StaffingSettings } from "./staffing-settings";
 import { TasksRefreshProvider } from "../shell/refresh.js";
 import {
   Select,
@@ -710,7 +709,6 @@ const PROJECT_SECTIONS: { id: string; Section: ComponentType<SectionProps> }[] =
   { id: "manager", Section: ({ project }) => <AttentionSettings projectId={project.id} /> },
   { id: "notifications", Section: NotificationsSection },
   { id: "session-roles", Section: ({ project, onSaved }) => <SessionRolesSettings projectId={project.id} instructions={project.sessionRoleInstructions ?? ""} onSaved={onSaved} /> },
-  { id: "staffing", Section: ({ project, onSaved }) => <StaffingSettings projectId={project.id} onSaved={onSaved} /> },
   { id: "active-cards", Section: ({ project }) => <ActiveLimitSettings projectId={project.id} /> },
   { id: "archiving", Section: ArchivingSection },
   { id: "activity", Section: ActivitySection },

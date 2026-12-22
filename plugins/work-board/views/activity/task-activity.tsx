@@ -54,8 +54,6 @@ import { CommentAuthor } from "./comment-author.js";
 import { CommentProviderAvatar } from "./provider-logo.js";
 import { EvidenceSection } from "../detail/evidence";
 import { useOpenThread } from "../../components/open-thread";
-import { StaffingTab } from "./staffing-tab";
-import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 
 interface FeedEntry {
   comment: DisplayComment;
@@ -633,11 +631,6 @@ interface TaskActivityProps {
 
 export function TaskActivity({ taskId, pullRequests }: TaskActivityProps) {
   const feed = useActivityFeed(taskId);
-  const staffing = useTasksQuery((rpc) => rpc.call("getStaffing", { taskId }), ["tasks:changed", "comments:changed"], [taskId], { relevantTaskIds: [taskId] });
-  const staffingView = staffing.data?.visible ? staffing.data : undefined;
-  // Activity is the default; the Staffing tab shows for an enabled project or a card with staffing history (imported rounds too).
-  const [tab, setTab] = useState<{ taskId: string; value: "activity" | "staffing" }>({ taskId, value: "activity" });
-  const showStaffing = staffingView !== undefined && tab.taskId === taskId && tab.value === "staffing";
   const nowMs = useNowTick();
   const [history, setHistory] = useState({ taskId, count: 20 });
   const visibleCount = history.taskId === taskId ? history.count : 20;
@@ -664,16 +657,7 @@ export function TaskActivity({ taskId, pullRequests }: TaskActivityProps) {
       <div className="mt-6 border-t border-border-hairline" />
       <div className="flex flex-wrap items-center justify-between gap-2 pb-3 pt-4">
         <h2 className="text-sm font-semibold">Activity</h2>
-        {staffingView ? (
-          <Tabs value={showStaffing ? "staffing" : "activity"} onValueChange={(value) => setTab({ taskId, value: value === "staffing" ? "staffing" : "activity" })}>
-            <TabsList aria-label="Activity views" className="h-8">
-              <TabsTrigger value="activity" className="h-6 text-xs">Activity</TabsTrigger>
-              <TabsTrigger value="staffing" className="h-6 text-xs">Staffing</TabsTrigger>
-            </TabsList>
-          </Tabs>
-        ) : null}
       </div>
-      {showStaffing && staffingView ? <StaffingTab view={staffingView} /> : <>
       {entries.length > visibleCount ? (
         <div className="mb-3 flex items-center gap-2 text-xs text-muted-foreground">
           <Button size="sm" variant="ghost" onClick={() => setHistory({ taskId, count: visibleCount + 20 })}>
@@ -714,7 +698,6 @@ export function TaskActivity({ taskId, pullRequests }: TaskActivityProps) {
         taskId={taskId}
         notificationTarget={notificationTarget}
       />
-      </>}
     </section>
   );
 }

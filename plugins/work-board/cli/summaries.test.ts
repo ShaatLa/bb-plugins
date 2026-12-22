@@ -4,7 +4,6 @@ import { createStore, registerHandlers, registerTasksApi } from "../api";
 import { createDependencyStore } from "../dependencies/store";
 import { writeExemption } from "../plan-exemption/record";
 import { writeCatalog } from "../session-roles/catalog";
-import { participantsOf } from "../staffing/store";
 import { DEFAULT_TASK_STATUSES } from "../shared/statuses";
 import { createPlanStore } from "../plans/store";
 import { registerTasksCli } from "./index";
@@ -69,7 +68,6 @@ it("keeps a current lead assignment visible after removal from the catalog", asy
   f.link(task.id, "lead");
   expect((await f.pre(task.key)).session.inCatalog).toBe(true);
   writeCatalog(f.db, f.project.id, [], 0);
-  expect(participantsOf(f.db, task.id, f.project.id).lead).toBe(worker);
   expect((await f.pre(task.key)).session).toMatchObject({ state: "assigned", role: "lead", inCatalog: false });
   expect((await f.raw("preflight", task.key)).stdout).toContain("lead assigned (not in catalog)");
 });

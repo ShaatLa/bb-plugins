@@ -1,12 +1,14 @@
-import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { EventData, EventKind } from "./events";
 import { EVENT_KINDS, outcomeEventKind } from "./events";
 import { normalizeQuota } from "./quota";
 import { AWS_KEY_ID, awsPairHit, isSafeText, safeText } from "./secret-scan";
-import { roleChoice, type Database, type RoleRow } from "./store";
-import { staffingPair } from "../shared/staffing-pair";
-import { staffingHoldV2 } from "../shared/staffing-v2";
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { staffingPair } from "./pair";
+type Database = ReturnType<BbPluginApi["storage"]["database"]>;
+type RoleRow = Record<`${"lead" | "planner" | "agreed"}_${"pair" | "profile"}`, string | null>;
+const roleChoice = (row: RoleRow, side: "lead" | "planner" | "agreed") => { const pair = row[`${side}_pair`]; return pair === null ? row[`${side}_profile`] : staffingPair.parse(JSON.parse(pair)); };
+const staffingHoldV2 = z.enum(["above_default_reason_required", "project_active_card_limit", "catalog_empty", "catalog_unavailable", "no_eligible_selection", "quota_unavailable", "quota_exhausted", "capacity_unavailable"]);
 
 /**
  * v38: a card's staffing history, as an explicit projection. Nothing here is a copy of a stored record: export builds each object below from named fields,
@@ -335,17 +337,6 @@ export { outcomeEventKind };
 
 const parse = <T>(text: string | null): T | null => (text === null ? null : (JSON.parse(text) as T));
 type Row = Record<string, any>;
-const sha = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
-/** The launch identity as it is stored when Spawn Gate confirms the child: digests and the kind and base branch of the environment, never the inputs. */
-export function launchIdentity(inputs: { task: string; brief?: string; environment?: { kind: string; baseBranch?: string } }) {
-  const base = inputs.environment?.kind === "worktree" ? inputs.environment.baseBranch : undefined;
-  return {
-    envKind: inputs.environment?.kind === "existing" || inputs.environment?.kind === "worktree" ? inputs.environment.kind : null,
-    envBaseBranch: base !== undefined && cut(base, 1024) === base ? base : null,
-    taskSha256: sha(inputs.task), briefSha256: inputs.brief === undefined ? null : sha(inputs.brief),
-  };
-}
-
 /** Every card of the project that has staffing history, from one statement per table. */
 export function captureStaffingProject(db: Database, projectId: string, taskId?: string): Map<string, ArchiveStaffing> {
   const by = <T extends Row>(rows: T[], keyOf: (row: T) => string) => {

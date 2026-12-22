@@ -3,7 +3,7 @@ import { isSafeExemptionRecord } from "../plan-exemption/record";
 import { DEFAULT_TASK_STATUSES } from "../shared/statuses.js";
 import { z } from "zod";
 import { RECAP_NOTES_ARCHIVE_VERSION, recapNoteRecordProblem } from "../shared/recap-notes";
-import { archiveStaffingSchema, assertStaffingArchive, staffingRecordProblem, STAFFING_V2_ARCHIVE_VERSION, STAFFING_ARCHIVE_VERSION, STAFFING_SUCCESSOR_ARCHIVE_VERSION } from "../staffing/archive";
+import { archiveStaffingSchema, assertStaffingArchive, staffingRecordProblem, STAFFING_V2_ARCHIVE_VERSION, STAFFING_ARCHIVE_VERSION, STAFFING_SUCCESSOR_ARCHIVE_VERSION } from "./staffing/archive";
 import {
   attachmentSchema,
   commentSchema,

@@ -7,7 +7,7 @@ import { questionSchema } from "../shared/contract";
 import { prLinkSchema } from "../shared/git-sync";
 import { safeDisplayName } from "../shared/secret-guard";
 import { customCatalog } from "../session-roles/catalog";
-import { captureStaffingProject } from "../staffing/archive";
+import { captureStaffingProject } from "./staffing/archive";
 import { archiveTaskSchema, jsonText } from "./contract";
 import { validateDodJournal } from "./dod-replay";
 import { normalizeDodItems } from "../dod/text";

@@ -29,8 +29,8 @@ import { createPlanNoteStore } from "../plans/notes";
 import { exemptionRecordsForProject, hasPlan, removeExemption, writeExemption } from "../plan-exemption/record";
 import { createRecapNoteStore } from "../plans/recap-notes";
 import { RECAP_NOTES_ARCHIVE_VERSION, recapNoteRecordProblem } from "../shared/recap-notes";
-import { assertSafeText } from "../staffing/secret-scan";
-import { assertNoLocalStaffingCollision, captureStaffingProject, restoreStaffing, STAFFING_SUCCESSOR_ARCHIVE_VERSION, STAFFING_V2_ARCHIVE_VERSION } from "../staffing/archive";
+import { assertSafeText } from "./staffing/secret-scan";
+import { assertNoLocalStaffingCollision, captureStaffingProject, restoreStaffing, STAFFING_SUCCESSOR_ARCHIVE_VERSION, STAFFING_V2_ARCHIVE_VERSION } from "./staffing/archive";
 import { ensurePlanningStatus, getWorkflowPolicy, isClosedStatus, settlePlanFlags, withPlanningStatus, workflowPolicySchema } from "../shared/workflow-policy";
 import { planningOn } from "../shared/project-settings";
 import {

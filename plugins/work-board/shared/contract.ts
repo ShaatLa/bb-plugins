@@ -12,7 +12,6 @@ import { RECAP_NOTE_KINDS } from "./recap-notes";
 import { PLAN_NOTE_BODY_MAX, PLAN_NOTE_CONTEXT_MAX, PLAN_NOTE_HEADING_MAX, PLAN_NOTE_KINDS, PLAN_NOTE_QUOTE_MAX, PLAN_NOTE_STATES } from "./plan-notes";
 import type { PluginRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { staffingSettingSchema, staffingSettingViewSchema, staffingViewSchema } from "./staffing";
 import { sessionRoleInstructionsSchema, archiveSettingSchema, maxPlanIterationsSchema, ownerLanguageSchema, autoArchiveAfterDaysSchema, planExemptionPolicySchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema, boardPreferencesSchema } from "./project-settings";
 import {
   TASK_SORTS,
@@ -1308,23 +1307,6 @@ export const tasksRpcContract = {
   checkScheduledStart: {
     input: z.object({ taskId: idSchema, launch: startLaunchInputSchema, actor: z.string().min(1) }).strict(),
     output: z.object({ ok: z.boolean(), mode: z.enum(["spawn_gate", "preset"]).optional(), error: z.string().optional(), reasonCode: z.string().optional() }).strict(),
-  },
-  // Staffing: the whole round of a card (proposals, decisions, holds, starts) from the one durable log, and the owner's per-project switch.
-  getStaffing: {
-    input: z.object({ taskId: idSchema }).strict(),
-    output: staffingViewSchema,
-  },
-  getStaffingSetting: {
-    input: z.object({ projectId: idSchema }).strict(),
-    output: staffingSettingViewSchema,
-  },
-  activateStaffingV2: {
-    input: z.object({ projectId: idSchema, archiveV39Ready: z.literal(true) }).strict(),
-    output: staffingSettingViewSchema,
-  },
-  updateStaffingSetting: {
-    input: staffingSettingSchema,
-    output: staffingSettingSchema,
   },
   listScheduledStartLog: {
     input: z.object({ taskId: idSchema.optional(), projectId: idSchema.optional(), limit: z.number().int().min(1).max(1000).optional() }).strict().refine((value) => value.taskId || value.projectId, "taskId or projectId is required"),

@@ -1,9 +1,10 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { managerOf } from "../../queue/store";
 import { errorMessage } from "../../shared/errors";
-import { OPEN_ATTEMPT } from "../../staffing/store";
 import { localLaunchBlocking, openGateAttemptOf, type GateAttempt } from "../gate-store";
 import type { ClosePair } from "./grant";
+
+const OPEN_ATTEMPT = "('claimed','in_progress','cap_held','unknown')";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 export type Standing = "manager";
@@ -41,7 +42,7 @@ export function activityOf(db: Database, taskId: string, child: string, after: s
 /**
  * Whatever else of Work Board's own is in flight for the card, from its own stores: another gate attempt, a local reservation, a schedule or queue start, a staffing claim.
  * The staffing pair of the grant must show exactly its own historical `unknown` staffing record before the approval is spent; at settlement the same record may already have been projected to
- * `started` with the same child by the installed receipt pass (Spawn Gate may recover the receipt before it settles), and nothing else may be open.
+ * `started` with the same child before settlement by the historical receipt pass, and nothing else may be open.
  */
 export function inFlightBlock(db: Database, attempt: GateAttempt, pair: ClosePair, stage: "before" | "settling" = "before"): string | null {
   const open = openGateAttemptOf(db, attempt.taskId);

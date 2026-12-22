@@ -1,4 +1,4 @@
-import { STAFFING_SUCCESSOR_ARCHIVE_VERSION, STAFFING_V2_ARCHIVE_VERSION } from "../staffing/archive";
+import { STAFFING_SUCCESSOR_ARCHIVE_VERSION, STAFFING_V2_ARCHIVE_VERSION } from "./staffing/archive";
 
 /** v39 always carries staffing v2 history, so it reads with the plan-task limit and is size checked up front. A v41 archive is size checked only when its history has staffing v2 rounds (after all records are read); v1-only successor history keeps v38 sizes. */
 const hasStaffingV2 = (records: Array<{ staffing?: { rounds: Array<{ protocol?: number }> } | null }>) => records.some(record => record.staffing?.rounds.some(round => round.protocol === 2));

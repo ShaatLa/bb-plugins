@@ -44,7 +44,6 @@ import { sessionRoleCatalog } from "../session-roles/catalog";
 import { queueHandlers } from "../queue/rpc";
 import { transitionHandlers } from "../transitions/rpc";
 import { scheduleHandlers } from "../schedule/service";
-import { staffingFor, staffingHandlers } from "../staffing";
 import { startsForCards, type ScheduledStart } from "../schedule/store";
 import { queueWaitingFor } from "../queue/start-queue";
 import { createRoleGuidance, type RoleAvailability } from "../session-roles/guidance";
@@ -1098,7 +1097,7 @@ export function registerHandlers(
   bb: BbPluginApi,
   store: TasksApiStore,
   structured = createStructuredStore(bb, store),
-): Omit<PluginRpcHandlers<typeof tasksRpcContract>, "activateStaffingV2" | "createTask"> & {
+): Omit<PluginRpcHandlers<typeof tasksRpcContract>, "createTask"> & {
   createTask: (input: Parameters<PluginRpcHandlers<typeof tasksRpcContract>["createTask"]>[0], trustedCliThread?: string | import("@get-bb/plugin-sdk").ExperimentalPluginRpcHandlerContext) => ReturnType<PluginRpcHandlers<typeof tasksRpcContract>["createTask"]>;
 } {
   const dependencies = createDependencyStore(bb.storage.database(), store.tasks);
@@ -1425,7 +1424,6 @@ export function registerHandlers(
     ...queueHandlers(bb, store),
     ...transitionHandlers(bb, store),
     ...scheduleHandlers(bb, store),
-    ...staffingHandlers(staffingFor(bb, store)),
     ...createLockHandlers(bb, store),
     createFolder(input) {
       const folder = store.tasks.createFolder(input);
@@ -2243,9 +2241,7 @@ export function registerTasksApi(
   bb: BbPluginApi,
   store: TasksApiStore,
 ): void {
-  // Staffing registers this method with the verified RPC caller context.
-  const { activateStaffingV2: _activation, ...domainContract } = tasksRpcContract;
   const structured = createStructuredStore(bb, store);
   structured.reconcileRetirements();
-  bb.rpc.register(domainContract, registerHandlers(bb, store, structured));
+  bb.rpc.register(tasksRpcContract, registerHandlers(bb, store, structured));
 }

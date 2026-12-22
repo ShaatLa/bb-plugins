@@ -49,6 +49,7 @@ import { MIGRATIONS, initializeTasksSchema } from "../db/schema";
 import { captureProject } from "./storage";
 import { assertCardOrdinaryBudget, cardOrdinaryBytes } from "./card-size";
 import { archiveTaskSchema } from "./contract";
+import { captureStaffingProject } from "./staffing/archive";
 import { ordinaryBytes } from "./paging";
 import { inspectAdmission } from "../active-limit/admission";
 import { getLimit, writeLimit } from "../active-limit/store";
@@ -4390,6 +4391,23 @@ describe("Staffing history in an archive", () => {
     expect(JSON.parse(await readFile(join(again, "tasks", `${plain.task.id}.json`), "utf8"))).not.toHaveProperty("staffing");
   });
 
+  it("redacts historical secrets from role, event and launch text before export", async () => {
+    const f = await withStaffing();
+    const vectors = ["ghp_" + "a".repeat(36), "sk-" + "b".repeat(30), "xox" + "b-" + "1".repeat(20), "pass" + "word = " + "g".repeat(14), "AI" + "za" + "d".repeat(35)];
+    const event = f.db.prepare("INSERT INTO staffing_events(task_id, round_id, role, kind, actor, data, created_at) VALUES (?, 'round-1', 'executor', 'decision', 'thr_lead', ?, ?)");
+    event.run(f.task.id, JSON.stringify({ profile: "standard", how: "lead_keep", reason: "placeholder" }), at);
+    for (const vector of vectors) {
+      const text = `note ${vector}`;
+      f.db.prepare("UPDATE staffing_roles SET reason=?, lead_reason=?, planner_reason=?, agreed_reason=?").run(text, text, text, text);
+      f.db.prepare("UPDATE staffing_launches SET fallback_reason=?, env_base_branch=?").run(text, text);
+      f.db.prepare("UPDATE staffing_events SET data=? WHERE kind='decision'").run(JSON.stringify({ profile: "standard", how: "lead_keep", reason: text }));
+      const history = captureStaffingProject(f.db, f.project.id).get(f.task.id)!;
+      expect(JSON.stringify(history)).not.toContain(vector);
+      expect(history.rounds[0]!.roles[0]!.reason).toContain("withheld");
+      expect(history.launches[0]!.fallbackReason).toContain("withheld");
+    }
+  });
+
   it("imports the history as closed rounds with the confirmed tuple and identity, and nothing that could start a session", async () => {
     const f = await withStaffing();
     const target = setup();
@@ -4407,6 +4425,110 @@ describe("Staffing history in an archive", () => {
     const first = await f.record();
     expect(second.staffing.launches).toEqual(first.staffing.launches);
     expect(second.staffing.outcomes).toEqual(first.staffing.outcomes);
+  });
+
+  it("preserves open v2 history and requires the compatibility opt-in", async () => {
+    const f = await withStaffing();
+    f.db.prepare("UPDATE staffing_rounds SET protocol=2 WHERE id='round-1'").run();
+    f.db.prepare("DELETE FROM staffing_outcomes").run();
+    f.db.prepare("DELETE FROM staffing_launches").run();
+    f.db.prepare("DELETE FROM staffing_events").run();
+    f.db.prepare("DELETE FROM staffing_roles").run();
+    f.db.prepare("INSERT INTO staffing_roles(round_id, role, state, reason) VALUES ('round-1', 'executor', 'waiting', 'Work')").run();
+    const out = join(await directory(), "v2");
+    await expect(exportProject(f.bb, f.store, f.project.id, out)).rejects.toThrow(/--staffing-v2/);
+    await exportProject(f.bb, f.store, f.project.id, out, undefined, { staffingV2: true });
+    const archive = await readProjectArchive(f.bb, undefined, out);
+    expect(archive.manifest.version).toBe(39);
+    expect(archive.records.find(r => r.task.id === f.task.id)?.staffing?.rounds[0]).toMatchObject({ state: "open", protocol: 2 });
+    expect(f.db.prepare("SELECT state FROM staffing_rounds WHERE id='round-1'").get()).toEqual({ state: "open" });
+  });
+
+  async function seedV2(f: Awaited<ReturnType<typeof withStaffing>>) {
+    const pair = JSON.stringify({ strength: "strong", effort: "high" });
+    f.db.prepare("UPDATE staffing_rounds SET protocol=2 WHERE id='round-1'").run();
+    f.db.prepare("UPDATE staffing_roles SET lead_profile=NULL, planner_profile=NULL, agreed_profile=NULL, lead_pair=?, planner_pair=?, agreed_pair=? WHERE role IN ('executor','qa')").run(pair, pair, pair);
+    f.db.prepare("UPDATE staffing_launches SET profile_key=NULL, host_id='host_example', environment_id='env_example', family_key='family-example'").run();
+    f.db.prepare("DELETE FROM staffing_events").run();
+    f.db.prepare("DELETE FROM staffing_outcomes").run();
+    return pair;
+  }
+
+  it("round trips v2 pairs and placement without creating runnable attempts", async () => {
+    const f = await withStaffing();
+    const pair = await seedV2(f);
+    const out = join(await directory(), "v2-pairs");
+    await exportProject(f.bb, f.store, f.project.id, out, undefined, { staffingV2: true });
+    const archive = await readProjectArchive(f.bb, undefined, out);
+    expect(archive.manifest.version).toBe(39);
+    const history = archive.records.find(r => r.task.id === f.task.id)!.staffing!;
+    expect(history.rounds[0]!.roles.find(r => r.role === "executor")).toMatchObject({ leadProposal: { pair: JSON.parse(pair) }, plannerProposal: { pair: JSON.parse(pair) }, agreed: { pair: JSON.parse(pair) } });
+    expect(history.launches[0]!.placement).toEqual({ hostId: "host_example", environmentId: "env_example", familyKey: "family-example" });
+    const target = setup();
+    await importProject(target.bb, target.store, out, false);
+    const db = target.bb.storage.database();
+    expect(db.prepare("SELECT lead_pair, planner_pair, agreed_pair FROM staffing_roles WHERE role='executor'").get()).toEqual({ lead_pair: pair, planner_pair: pair, agreed_pair: pair });
+    expect(db.prepare("SELECT host_id, environment_id, family_key FROM staffing_launches").get()).toEqual({ host_id: "host_example", environment_id: "env_example", family_key: "family-example" });
+    expect(db.prepare("SELECT COUNT(*) AS n FROM staffing_attempts").get()).toEqual({ n: 0 });
+  });
+
+  it("enforces v2 size limits on export and v39/v41/v43/v44 reads, and permits paging", async () => {
+    const f = await withStaffing();
+    await seedV2(f);
+    const out = join(await directory(), "v2-limits");
+    await exportProject(f.bb, f.store, f.project.id, out, undefined, { staffingV2: true });
+    const path = join(out, "tasks", `${f.task.id}.json`);
+    const record = JSON.parse(await readFile(path, "utf8"));
+    record.task.description = "x".repeat(TASK_MAX_BYTES);
+    await writeFile(path, jsonText(record));
+    const manifestPath = join(out, "project.json");
+    const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+    for (const version of [39, 41, 43, 44]) {
+      await writeFile(manifestPath, jsonText({ ...manifest, version }));
+      await expect(readProjectArchive(f.bb, undefined, out), `v${version}`).rejects.toThrow(/size limit/);
+    }
+    f.db.prepare("UPDATE tasks SET description=? WHERE id=?").run("x".repeat(TASK_MAX_BYTES), f.task.id);
+    const large = join(await directory(), "large");
+    await expect(exportProject(f.bb, f.store, f.project.id, large, undefined, { staffingV2: true })).rejects.toThrow(/size limit/);
+    await exportProject(f.bb, f.store, f.project.id, large, undefined, { staffingV2: true, pageLargeTaskRecords: true });
+    const header = JSON.parse(await readFile(join(large, "project.json"), "utf8"));
+    expect(header).toMatchObject({ version: 40, recordVersion: 39 });
+    const archive = await readProjectArchive(f.bb, undefined, large);
+    expect(archive.records.find(r => r.task.id === f.task.id)?.staffing?.launches[0]?.placement).toBeTruthy();
+  });
+
+  it.each([1, 2])("preserves a fast-path emergency in v%s history through export and import", async (protocol) => {
+    const f = await withStaffing();
+    if (protocol === 2) await seedV2(f);
+    f.db.prepare("INSERT INTO staffing_events(task_id, round_id, role, kind, actor, data, created_at) VALUES (?, 'round-1', 'executor', 'emergency_requested', 'thr_lead', ?, ?)").run(f.task.id, JSON.stringify({ reason: "Continue", selection: { kind: "explicit", providerId: "provider-a", modelId: "model-a", effort: "high" }, acting: false, previous: "fast_path" }), at);
+    const out = join(await directory(), "fast-path");
+    await exportProject(f.bb, f.store, f.project.id, out, undefined, { staffingV2: protocol === 2 });
+    const archive = await readProjectArchive(f.bb, undefined, out);
+    expect(archive.manifest.version).toBe(protocol === 2 ? 39 : 38);
+    const history = archive.records.find(r => r.task.id === f.task.id)!.staffing!;
+    expect(history.events.find(e => e.kind === "emergency_requested")?.data).toMatchObject({ previous: "fast_path" });
+    const target = setup();
+    await importProject(target.bb, target.store, out, false);
+    const event = target.bb.storage.database().prepare("SELECT data FROM staffing_events WHERE kind='emergency_requested'").get() as { data: string };
+    expect(JSON.parse(event.data)).toMatchObject({ previous: "fast_path" });
+  });
+
+  it("keeps a confirmed successor chain in v41 while the local round stays open", async () => {
+    const f = await withStaffing();
+    f.db.prepare(`INSERT INTO staffing_launches(attempt_id, task_id, round_id, role, kind, profile_key, thread_id, tier, provider_id, model_id, effort, catalog_revision, fallback_reason, attachment, created_at, env_kind, env_base_branch, task_sha256, brief_sha256, fence_released_at)
+      SELECT 'attempt-3', task_id, round_id, role, kind, profile_key, 'thr_next', tier, provider_id, model_id, effort, catalog_revision, fallback_reason, attachment, created_at, env_kind, env_base_branch, task_sha256, brief_sha256, fence_released_at FROM staffing_launches WHERE attempt_id='attempt-1'`).run();
+    f.db.prepare("INSERT INTO staffing_events(task_id, round_id, role, kind, actor, data, created_at) VALUES (?, 'round-1', 'executor', 'successor_requested', 'thr_lead', ?, ?)").run(f.task.id, JSON.stringify({ attemptId: 'attempt-3', previousAttemptId: 'attempt-1', previousThreadId: 'thr_child', reason: 'Continue', selection: { kind: 'profile', profileKey: 'standard' }, acting: false }), at);
+    f.db.prepare("UPDATE tasks SET description=? WHERE id=?").run("x".repeat(TASK_MAX_BYTES), f.task.id);
+    const out = join(await directory(), "successor");
+    await exportProject(f.bb, f.store, f.project.id, out);
+    expect((await readFile(join(out, "tasks", `${f.task.id}.json`))).length).toBeGreaterThan(TASK_MAX_BYTES);
+    const archive = await readProjectArchive(f.bb, undefined, out);
+    expect(archive.manifest.version).toBe(41);
+    const history = archive.records.find(r => r.task.id === f.task.id)?.staffing;
+    expect(history?.rounds[0]?.state).toBe("open");
+    expect(history?.launches).toHaveLength(2);
+    expect(history?.events.some(e => e.kind === "successor_requested")).toBe(true);
+    expect(f.db.prepare("SELECT state FROM staffing_rounds WHERE id='round-1'").get()).toEqual({ state: "open" });
   });
 
   it("keeps a card's local staffing records when the same card is imported again", async () => {

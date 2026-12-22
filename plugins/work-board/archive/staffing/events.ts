@@ -1,11 +1,10 @@
-import type { QuotaObservation } from "../shared/staffing";
+import type { QuotaObservation } from "./types";
 
 /**
- * Every event kind the live code writes to the staffing log, with the shape of its `data` as written. This is the one vocabulary: `appendEvent` only
- * takes a kind and data of this table, and the archive projects each kind exhaustively from it (a kind added here without a projection does not compile).
+ * Historical event kinds and the shapes stored in their `data`. The archive projects each kind exhaustively.
  * Free texts here (`message`, `detail`) come from peers or errors and are display-only: no export copies them.
  */
-import type { StaffingChoice, StaffingPair } from "../shared/staffing-pair";
+import type { StaffingChoice, StaffingPair } from "./pair";
 
 type Selection = { profile: string } | { pair: StaffingPair };
 

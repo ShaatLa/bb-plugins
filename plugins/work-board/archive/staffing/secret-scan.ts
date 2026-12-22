@@ -1,7 +1,7 @@
-import { assertNoSecrets } from "../shared/secret-guard";
+import { assertNoSecrets } from "../../shared/secret-guard";
 
-import { AWS_KEY_ID, AWS_SECRET, checkerHits } from "../shared/checker-secrets";
-export { AWS_KEY_ID, AWS_SECRET } from "../shared/checker-secrets";
+import { AWS_KEY_ID, AWS_SECRET, checkerHits } from "../../shared/checker-secrets";
+export { AWS_KEY_ID, AWS_SECRET } from "../../shared/checker-secrets";
 
 export function secretHits(text: string): string[] {
   const names = checkerHits(text);

@@ -14,7 +14,6 @@ import { refreshIterationQuestionCopy } from "./iteration-question-copy";
 import type { OracleSnapshot } from "../structured/oracle";
 import { PLAN_MECHANICAL_HINT, refusePlanIteration, ensurePlanIterationHold } from "./iteration-limit";
 import { syncPlanDebt } from "../plan-debt/store";
-import { supersedeForScope } from "../staffing/store";
 import { countPlanChanges, diffPlanBodies, type PlanDiff } from "../shared/plan-diff";
 import { recapRewriteWarning } from "./recap-rewrite-warning";
 import {
@@ -414,8 +413,6 @@ export function createPlanStore(db: Database, tasks: TasksStore, recapNotes?: Re
     // It also owes the Recap a refresh, whatever the Recap gate's switch says: the existing text cannot approve the changed scope after the critic approves it.
     if (scopeChange) {
       db.prepare("UPDATE task_plans SET scope_changed_at = ?, recap_refresh_required = 1 WHERE task_id = ?").run(createdAt, input.taskId);
-      // A changed scope ends the staffing round of the old scope (a defect fix does not).
-      supersedeForScope(db, input.taskId);
     }
     if (approvedFrom !== null && projectSettings?.overview === "on" && projectSettings.planFreeze !== "on") {
       db.prepare("UPDATE task_plans SET recap_refresh_required = 1 WHERE task_id = ?").run(input.taskId);

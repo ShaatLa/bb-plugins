@@ -5,7 +5,6 @@ import { createStore } from "./api";
 import { CREATE_FROM_SOURCE_TOOL } from "./created-cards/tools";
 import plugin from "./server";
 import { DEFAULT_SESSION_ROLES, writeCatalog } from "./session-roles/catalog";
-import { STAFFING_TOOL } from "./staffing";
 
 const worker = "thr_example";
 const projectId = "proj_example";
@@ -60,7 +59,6 @@ it("retains the complete skill and catalog across assignments, including a provi
     expect(await catalog(worker, "proj_unlinked")).toEqual(initial);
     const schema = (tools: typeof initial, name: string) => tools.find(t => t.name === name)!.inputSchema;
     const manager = await catalog("thr_manager");
-    expect(schema(manager, STAFFING_TOOL)).not.toEqual(schema(initial, STAFFING_TOOL));
     await cli("attach", "EXA-1", "--thread", worker);
     expect(await catalog()).toEqual(initial);
     await role("executor");
@@ -92,7 +90,7 @@ it("retains the complete skill and catalog across assignments, including a provi
   } finally { await harness.dispose(); }
 });
 
-it("uses full guidance for retired roles and full staffing details for active planners", async () => {
+it("uses full guidance for retired roles and compact guidance for active planners", async () => {
   const { harness, cli, role, catalog, db, trackerId } = await fixture();
   try {
     const full = await catalog();
@@ -104,7 +102,6 @@ it("uses full guidance for retired roles and full staffing details for active pl
     await role("planner");
     const planner = await catalog();
     expect(planner).not.toEqual(full);
-    expect(planner.find(t => t.name === STAFFING_TOOL)).toEqual(full.find(t => t.name === STAFFING_TOOL));
   } finally { await harness.dispose(); }
 });
 

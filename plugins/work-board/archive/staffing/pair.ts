@@ -8,7 +8,3 @@ export const staffingPair = z.object({
 export type StaffingPair = z.infer<typeof staffingPair>;
 
 export type StaffingChoice = string | StaffingPair;
-export const choiceLabel = (choice: StaffingChoice) =>
-  typeof choice === "string" ? choice : `${choice.strength}/${choice.effort}`;
-export const choiceFields = (choice: StaffingChoice) =>
-  typeof choice === "string" ? { profile: choice } : { pair: choice };

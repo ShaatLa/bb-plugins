@@ -77,7 +77,14 @@ describe("Tasks plugin scaffold", () => {
     expect(queued).toHaveBeenCalledWith(expect.objectContaining({ waitHolder: "plugin:work-board" }));
 
     const { schedules, cli, rpcMethods } = harness.registrations;
-    expect(schedules.map(job => job.name).sort()).toEqual(["active-card-limits", "attention-reconcile", "auto-archive-tasks", "capacity-waits", "git-pr-sync", "held-check-answers", "manager-claim-notices", "pause-samples", "pause-signals", "plan-debt", "plan-iteration-notices", "plan-reduction-notices", "queue-scan", "scheduled-starts", "staffing", "start-queue", "storage-maintenance", "working-not-started"]);
+    expect(harness.registrations.agentTools.map(tool => tool.name)).not.toContain("work_board_staffing");
+    expect(schedules.map(job => job.name)).not.toContain("staffing");
+    expect(cli!.commands.map(cmd => cmd.name)).not.toContain("staffing");
+    expect(rpcMethods).not.toEqual(expect.arrayContaining(["getStaffing"]));
+    for (const name of ["getStaffing", "getStaffingSetting", "updateStaffingSetting", "activateStaffingV2", "staffing.claim.get.v1", "staffing.claim.get.v2", "staffing.capabilities.v2"]) expect(rpcMethods).not.toContain(name);
+    expect(rpcMethods).toEqual(expect.arrayContaining(["activeCards.settle.v1", "taskThreadsAttach", "listProjects", "config.get"]));
+
+    expect(schedules.map(job => job.name).sort()).toEqual(["active-card-limits", "attention-reconcile", "auto-archive-tasks", "capacity-waits", "git-pr-sync", "held-check-answers", "manager-claim-notices", "pause-samples", "pause-signals", "plan-debt", "plan-iteration-notices", "plan-reduction-notices", "queue-scan", "scheduled-starts", "start-queue", "storage-maintenance", "working-not-started"]);
     // Recurring cards moved to Automations; the only schedule surface is a card's scheduled start (schedule/).
     expect(cli!.commands.filter(cmd => /^schedule(?: |$)/.test(cmd.name)).map(cmd => cmd.name).sort()).toEqual(["schedule"]);
     expect(rpcMethods.filter(method => /schedule/i.test(method)).sort()).toEqual(["cancelScheduledStart", "changeScheduledStart", "checkScheduledStart", "getScheduledStart", "listScheduledStartLog", "resolveScheduledStart", "scheduleOptions", "scheduleStart"]);
