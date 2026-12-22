@@ -33,15 +33,21 @@ it("creates, updates and removes report types with independent keyed saves", asy
     await waitFor(() => expect(ready).toHaveProperty("disabled", false));
     fireEvent.click(ready); fireEvent.click(await settings.findByRole("option", { name: "Manager" }));
     await waitFor(() => expect(settings.rpcCalls).toContainEqual({ method: "config.set", input: { projectId: project.id, key: "reportTypes.ready", value: "manager" } }));
-    fireEvent.click(ready); fireEvent.click(await settings.findByRole("option", { name: /^Up/ }));
+    fireEvent.click(ready); fireEvent.click(await settings.findByRole("option", { name: "Up" }));
     await waitFor(() => expect(settings.rpcCalls).toContainEqual({ method: "config.set", input: { projectId: project.id, key: "reportTypes.ready", value: "up" } }));
     fireEvent.click(settings.getByRole("button", { name: "Add type" }));
     fireEvent.change(settings.getByRole("textbox", { name: "Report type" }), { target: { value: "info" } });
     fireEvent.click(settings.getByRole("button", { name: "Create" }));
     await waitFor(() => expect(settings.rpcCalls).toContainEqual({ method: "config.set", input: { projectId: project.id, key: "reportTypes.info", value: "lead" } }));
-    fireEvent.click(await settings.findByRole("button", { name: "Remove INFO" }));
+    const remove = await settings.findByRole("button", { name: "Remove INFO" });
+    expect(remove.getAttribute("aria-label")).toBe("Remove INFO");
+    expect(remove.textContent).toBe("");
+    expect(remove.parentElement).toBe(settings.getByRole("combobox", { name: "INFO" }).parentElement);
+    fireEvent.click(remove);
+    expect((await settings.findByRole("dialog")).textContent).toContain("Remove INFO?");
     fireEvent.click(await settings.findByRole("button", { name: "Remove" }));
     await waitFor(() => expect(settings.rpcCalls).toContainEqual({ method: "config.set", input: { projectId: project.id, key: "reportTypes.info", value: null } }));
+    await waitFor(() => expect(settings.queryByRole("combobox", { name: "INFO" })).toBeNull());
   } finally { await harness.dispose(); }
 });
 

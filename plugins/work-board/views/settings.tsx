@@ -661,8 +661,10 @@ function NotificationsSection({ project }: SectionProps) {
     setError(null);
     if (await write(`reportTypes.${kind}`, "lead", undefined, dialogError)) { setDialog(null); setName(""); setError(null); }
   };
-  return <SettingsCard title="Notifications" description="Choose report recipients and delivery mode." save={save.status}>
-    <SelectRow label="Report delivery mode" value={mode === "steer" ? "steer" : "queue"} disabled={!mode} onChange={value => void write("reportDeliveryMode", value)} hint="Ordinary reports use this mode; incidents always queue." options={[["queue", "Queue"], ["steer", "Steer"]]} />
+  return <SettingsCard title="Notifications" description="Report recipients and delivery. Up: leads report to manager, others to lead." save={save.status}>
+    <SelectRow label="Report delivery mode" value={mode === "steer" ? "steer" : "queue"} disabled={!mode} onChange={value => void write("reportDeliveryMode", value)} hint="Ordinary reports use this mode; incidents always queue." options={[["queue", "Queue"], ["steer", "Steer"]]}
+      // Holds the place of the report rows' remove button, so every select in the card lines up.
+      action={<span aria-hidden="true" className="size-7 shrink-0" />} />
     {types.map(kind => <ReportTypeRow key={kind} projectId={project.id} kind={kind} write={write} onRemove={() => { setError(null); setDialog(kind); }} />)}
     <Button size="sm" disabled={!Array.isArray(typesValue)} onClick={() => { setName(""); setError(null); setDialog("__create__"); }}>Add type</Button>
     {(typesQuery.error || modeQuery.error) && <p role="alert">{typesQuery.error || modeQuery.error}</p>}
@@ -679,8 +681,11 @@ function ReportTypeRow({ projectId, kind, write, onRemove }: { projectId: string
   const key = `reportTypes.${kind}`;
   const query = useTasksQuery(client => client.call("config.get", { projectId, key }), ["projects:changed"], [projectId, key]);
   const value = query.data?.values[key];
-  return <div><SelectRow label={kind.toUpperCase()} hint="Recipients" value={typeof value === "string" ? value : "none"} disabled={value == null} onChange={next => void write(key, next, query.refresh)} options={[["none", "Nobody"], ["lead", "Lead"], ["manager", "Manager"], ["both", "Lead and manager"], ["up", "Up (lead to manager, others to lead)"]]} />
-    <Button size="sm" variant="ghost" onClick={onRemove}>Remove {kind.toUpperCase()}</Button>{query.error && <p role="alert">{query.error}</p>}</div>;
+  return <div><SelectRow label={kind.toUpperCase()} hint="Recipients" value={typeof value === "string" ? value : "none"} disabled={value == null} onChange={next => void write(key, next, query.refresh)} options={[["none", "Nobody"], ["lead", "Lead"], ["manager", "Manager"], ["both", "Lead and manager"], ["up", "Up"]]}
+    action={<Button type="button" variant="ghost" size="icon" className="size-7 shrink-0" aria-label={`Remove ${kind.toUpperCase()}`} onClick={onRemove}>
+      <Icon name="Trash2" className="size-3.5" />
+    </Button>} />
+    {query.error && <p role="alert">{query.error}</p>}</div>;
 }
 
 export function DodSection({ project, onSaved, surfaceMode = "readonly" }: SectionProps) {
