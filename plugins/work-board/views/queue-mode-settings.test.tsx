@@ -31,6 +31,9 @@ it("creates, updates and removes report types with independent keyed saves", asy
     await waitFor(() => expect(settings.rpcCalls).toContainEqual({ method: "config.set", input: { projectId: project.id, key: "reportDeliveryMode", value: "steer" } }));
     const ready = await settings.findByRole("combobox", { name: "READY" });
     await waitFor(() => expect(ready).toHaveProperty("disabled", false));
+    expect(settings.queryByText("Recipients")).toBeNull();
+    expect(ready.hasAttribute("aria-describedby")).toBe(false);
+    expect(document.getElementById(mode.getAttribute("aria-describedby")!)?.textContent).toBe("Ordinary reports use this mode; incidents always queue.");
     fireEvent.click(ready); fireEvent.click(await settings.findByRole("option", { name: "Manager" }));
     await waitFor(() => expect(settings.rpcCalls).toContainEqual({ method: "config.set", input: { projectId: project.id, key: "reportTypes.ready", value: "manager" } }));
     fireEvent.click(ready); fireEvent.click(await settings.findByRole("option", { name: "Up" }));

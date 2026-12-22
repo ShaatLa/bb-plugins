@@ -99,14 +99,14 @@ export function SettingsCard({ title, description, details, children, actions, s
 }
 
 export function SelectRow<T extends string>({ label, value, options, disabled, onChange, hint, details, action }: {
-  label: string; value: T; options: readonly (readonly [T, string])[]; disabled: boolean; onChange: (value: T) => void; hint: ReactNode; details?: ReactNode;
+  label: string; value: T; options: readonly (readonly [T, string])[]; disabled: boolean; onChange: (value: T) => void; hint?: ReactNode; details?: ReactNode;
   /** Sits to the right of the select, in its row. */
   action?: ReactNode;
 }) {
   const id = useId();
   const select = (
     <Select value={value} disabled={disabled} onValueChange={(next) => onChange(next as T)}>
-      <SelectTrigger aria-label={label} aria-describedby={`${id}-hint`} className="h-8 w-48"><SelectValue /></SelectTrigger>
+      <SelectTrigger aria-label={label} aria-describedby={hint ? `${id}-hint` : undefined} className="h-8 w-48"><SelectValue /></SelectTrigger>
       <SelectContent>
         {options.map(([option, text]) => <SelectItem key={option} value={option}>{text}</SelectItem>)}
       </SelectContent>
@@ -118,7 +118,7 @@ export function SelectRow<T extends string>({ label, value, options, disabled, o
         <span className="flex min-w-0 items-center gap-1">{label}{details ? <InfoButton label={label}>{details}</InfoButton> : null}</span>
         {action ? <div className="flex items-center gap-1">{select}{action}</div> : select}
       </div>
-      <p id={`${id}-hint`} className="text-xs text-muted-foreground">{hint}</p>
+      {hint ? <p id={`${id}-hint`} className="text-xs text-muted-foreground">{hint}</p> : null}
     </div>
   );
 }
