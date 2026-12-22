@@ -358,16 +358,6 @@ it("settles a decision answered before the routed delivery on its legacy route, 
   expect(texts.thr_previous).not.toMatch(/Split the card/);
 });
 
-it("migrates freeze-on projects without a cap and freeze-off projects with a stored three", () => {
-  const f = setup();
-  const off = f.store.tasks.createProject({ prefix: "OFF", name: "Other", color: "blue" });
-  f.db.exec("DROP TABLE plan_iteration_notices; DROP TABLE plan_iteration_holds; ALTER TABLE projects DROP COLUMN overview; ALTER TABLE projects DROP COLUMN max_plan_iterations;");
-  f.db.prepare("DELETE FROM schema_version WHERE version IN (?,?)").run(115, 118);
-  initializeTasksSchema(f.db);
-  expect(f.store.tasks.getProject(f.project.id)).toMatchObject({ planFreeze: "on", overview: "on", maxPlanIterations: null });
-  expect(f.store.tasks.getProject(off.id)).toMatchObject({ planFreeze: "off", overview: "off", maxPlanIterations: 3 });
-});
-
 it.each(["en", "ru"] as const)("shows real used and limit counts, explains both choices and passes the approval guard in %s", async (language) => {
   const f = setup();
   const projectId = f.project.id;
@@ -429,26 +419,6 @@ it("refreshes the same pending question on language, limit and plan changes and 
   const answered = await f.questions();
   await f.call("config.set", { projectId, key: "ownerLanguage", value: "en" });
   expect(await f.questions()).toEqual(answered);
-});
-
-it("upgrades the pending question in a pre-language database once", async () => {
-  const f = setup();
-  await exhaust(f);
-  const original = (await f.questions())[0]!;
-  const legacy = { ...stripHydrated(original), prompt: "The plan iteration limit was reached. Cut the scope or split the card?",
-    options: original.options.slice(0, 2).map(({ id }, index) => ({ id, label: index === 0 ? "Cut scope" : "Split card" })) };
-  f.db.prepare("UPDATE task_questions SET payload=? WHERE id=?").run(JSON.stringify(legacy), legacy.id);
-  f.db.prepare("UPDATE plan_iteration_holds SET reduce_option_id=NULL,cancel_option_id=NULL WHERE question_id=?").run(legacy.id);
-  f.db.exec("ALTER TABLE projects DROP COLUMN owner_language");
-  f.db.prepare("DELETE FROM schema_version WHERE version=?").run(117);
-  const holds = f.db.prepare("SELECT * FROM plan_iteration_holds").all();
-  initializeTasksSchema(f.db);
-  const upgraded = (await f.questions())[0]!;
-  expect(upgraded).toMatchObject({ id: legacy.id, revision: legacy.revision + 1, prompt: expect.stringContaining("3 of 3") });
-  expect(upgraded.options.map(({ id }) => id)).toEqual(legacy.options.map(({ id }) => id));
-  expect(f.db.prepare("SELECT * FROM plan_iteration_holds").all()).toEqual(holds);
-  initializeTasksSchema(f.db);
-  expect(await f.questions()).toEqual([upgraded]);
 });
 
 it("reads and writes ownerLanguage via the CLI and keeps the local preference out of archive restore", async () => {
@@ -654,16 +624,17 @@ it.each(["pending", "inactive", "split", "grant"] as const)("retires legacy %s w
   f.db.prepare("UPDATE plan_iteration_holds SET reduce_option_id=NULL,cancel_option_id=NULL,legacy_dormant=? WHERE question_id=?").run(state === "inactive" ? 1 : 0,q.id);
   if (state === "inactive") { await f.call("updateProject", { projectId: f.project.id, maxPlanIterations: 4 }); stored = JSON.parse(f.db.prepare<[string], {payload: string}>("SELECT payload FROM task_questions WHERE id=?").get(q.id)!.payload); }
   if (state === "pending") { const { startSignalPause } = await import("../pause/store"); f.db.transaction(() => startSignalPause(f.db, f.task.id, "owner_question", "system", "waiting", true))(); }
-  f.db.exec("DROP TABLE plan_iteration_retirements; ALTER TABLE plan_iteration_holds DROP COLUMN retired");
-  f.db.prepare("DELETE FROM schema_version WHERE version=?").run(123);
-  initializeTasksSchema(f.db);
-  const migrated = JSON.parse(f.db.prepare<[string], {payload: string}>("SELECT payload FROM task_questions WHERE id=?").get(q.id)!.payload);
-  expect(f.db.prepare("SELECT retired FROM plan_iteration_holds WHERE question_id=?").get(q.id)).toEqual({retired: 1});
+  // Construct a previously retired hold on the current schema; the historical migration is gone.
+  f.db.prepare("UPDATE plan_iteration_holds SET retired=1 WHERE question_id=?").run(q.id);
   if (state === "pending" || state === "inactive") {
-    expect(f.db.prepare("SELECT state FROM plan_iteration_notices WHERE hold_id=(SELECT id FROM plan_iteration_holds WHERE question_id=?)").get(q.id)).toEqual({ state: "canceled" });
-    expect(migrated).toMatchObject({ withdrawnBy: "Work Board", revision: stored.revision + 1, withdrawReason: "Правило подсчёта версий плана изменилось." });
-    expect(migrated.history).toHaveLength(stored.history.length + 1);
-  } else expect(migrated).toEqual(stored);
+    const { questionSnapshot } = await import("../shared/questions");
+    const now = new Date(Date.parse(stored.updatedAt) + 1).toISOString();
+    const retired = { ...stored, withdrawnAt: now, withdrawnBy: "Work Board", withdrawReason: "Правило подсчёта версий плана изменилось.", revision: stored.revision + 1, updatedAt: now, history: [...stored.history, questionSnapshot(stored)] };
+    f.db.prepare("UPDATE task_questions SET payload=? WHERE id=?").run(JSON.stringify(retired), q.id);
+    f.db.prepare("UPDATE plan_iteration_notices SET state='canceled', next_at=NULL WHERE hold_id=(SELECT id FROM plan_iteration_holds WHERE question_id=?)").run(q.id);
+    f.db.prepare("INSERT INTO plan_iteration_retirements(question_id,task_id,project_id) VALUES (?,?,?)").run(q.id, f.task.id, f.project.id);
+  }
+  const migrated = JSON.parse(f.db.prepare<[string], {payload: string}>("SELECT payload FROM task_questions WHERE id=?").get(q.id)!.payload);
   expect(f.db.prepare("SELECT count(*) AS n FROM task_questions WHERE task_id=?").get(f.task.id)).toEqual({ n: 1 });
   expect((await f.holds()).holds).toEqual([]);
   await expect(f.call("answerQuestion", { questionId: q.id, revision: migrated.revision, selectedOptionIds: [q.options[0]!.id] })).rejects.toThrow(/retired/);

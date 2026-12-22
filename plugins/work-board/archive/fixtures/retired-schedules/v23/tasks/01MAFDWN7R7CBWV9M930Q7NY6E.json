@@ -1,0 +1,47 @@
+{
+  "task": {
+    "id": "01MAFDWN7R7CBWV9M930Q7NY6E",
+    "projectId": "01MAFDWN7JNXM9CJF1JYVXBZW4",
+    "number": 5,
+    "key": "EXA-5",
+    "title": "One-time result",
+    "description": "Original body",
+    "progressNote": null,
+    "progressUpdatedAt": null,
+    "progressUpdatedBy": null,
+    "status": "done",
+    "archivedAt": null,
+    "priority": "none",
+    "dueDate": null,
+    "parentTaskId": null,
+    "type": "task",
+    "epicId": null,
+    "position": 5,
+    "createdAt": "2026-01-01T09:00:00.000Z",
+    "updatedAt": "2026-01-01T09:00:00.000Z",
+    "labelIds": []
+  },
+  "activityHistory": false,
+  "dependencies": [],
+  "related": [],
+  "pullRequests": [],
+  "comments": [],
+  "questions": [],
+  "plan": null,
+  "planNotes": [],
+  "planReviews": [],
+  "attachments": [],
+  "threads": [
+    {
+      "id": "01MAFDWN7T6C1BG6CKZ1497VM9",
+      "taskId": "01MAFDWN7R7CBWV9M930Q7NY6E",
+      "threadId": "thr_example",
+      "presetName": "Example",
+      "title": "Review",
+      "liveStatus": "completed",
+      "attachedAt": "2026-01-01T09:00:00.000Z",
+      "updatedAt": "2026-01-01T09:00:00.000Z"
+    }
+  ],
+  "aliases": []
+}

@@ -1,6 +1,6 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { randomUUID } from "node:crypto";
-import { MIGRATIONS } from "./schema";
+import { initializeTasksSchema } from "./schema";
 import { createUlid } from "./store";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
@@ -10,17 +10,10 @@ export function scheduleHistory(db: Database) {
     db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all());
 }
 
-/** Build a populated database at the schema revision immediately before schedule retirement. */
+/** Build representative schedule history directly on the current schema. */
 export function legacyBoard(db: Database) {
   const now = "2026-01-01T09:00:00.000Z";
-  db.pragma("foreign_keys = OFF"); // Early migrations rebuild projects and tasks.
-  db.exec("CREATE TABLE schema_version(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)");
-  for (const [index, migration] of MIGRATIONS.slice(0, 53).entries()) {
-    if (typeof migration === "string") db.exec(migration);
-    else migration(db, () => {});
-    db.prepare("INSERT INTO schema_version VALUES (?, ?)").run(index + 1, now);
-  }
-  db.pragma("foreign_keys = ON");
+  initializeTasksSchema(db);
   const projectId = createUlid();
   db.prepare("INSERT INTO projects(id, name, prefix, next_task_number, color, linked_bb_project_id, status_notifications, auto_archive_after_days, stale_idle_minutes, created_at) VALUES (?, 'Example', 'EXA', 7, 'blue', 'proj_example', 'all', 'off', '45', ?)").run(projectId, now);
   const card = (number: number, title: string, status: string) => {

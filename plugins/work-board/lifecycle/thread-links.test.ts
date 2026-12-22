@@ -142,6 +142,20 @@ it("inherits the latest worker's nearest available BB ancestor and continues upw
   expect(f.store.tasks.listComments(f.task.id)).toHaveLength(6);
 });
 
+it("uses link ID to choose the latest worker when attachment times match", async () => {
+  const f = setup();
+  const first = f.add("thr_first", true, "thr_first_parent");
+  const second = f.add("thr_second", true, "thr_second_parent");
+  for (const id of [first.link.id, second.link.id]) {
+    f.bb.storage.database().prepare("UPDATE task_threads SET attached_at = '2020-01-01' WHERE id = ?").run(id);
+  }
+  for (const id of ["thr_first_parent", "thr_second_parent"]) {
+    f.threads.set(id, makeThreadResponse({ id, status: "idle", parentThreadId: null }));
+  }
+  const expected = first.link.id.localeCompare(second.link.id) > 0 ? "thr_first_parent" : "thr_second_parent";
+  expect(await reconcileTaskThreads(f.bb, f.store.tasks, f.task.id)).toMatchObject([{ threadId: expected }]);
+});
+
 it("frees a task if its workers and immediate parent are archived without touching other tasks", async () => {
   const f = setup();
   f.add("thr_old", true);

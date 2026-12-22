@@ -2,6 +2,7 @@ import { makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { MANAGER } from "../attention/fixtures";
 import { initializeTasksSchema, MIGRATIONS } from "../db/schema";
+import { BASELINE_VERSION } from "../db/baseline";
 import { fixture, fixtures } from "../schedule/fixture";
 import { receiptPolling } from "../steer";
 import { sweepQueueStarts } from "./executor-start";
@@ -345,8 +346,9 @@ describe("upgrading a queue of leads and a start queue", () => {
         [c1, f.tracker.id, "thr_lead_c", 1, "2026-01-01T00:00:07.000Z"], [s1, f.tracker.id, "start", 1, "2026-01-01T00:00:03.000Z"], [s2, f.tracker.id, "start", 2, "2026-01-01T00:00:02.000Z"],
         [x1, other.id, LEAD_A, 1, "2026-01-01T00:00:06.000Z"], [y1, other.id, "start", 1, "2026-01-01T00:00:06.000Z"],
       ];
+      const ranks: Record<string, number> = { A1: 3, A2: 5, A3: 8, B1: 2, B2: 7, C1: 4, S1: 1, S2: 6, X1: 2, Y1: 1 };
       for (const [task, projectId, thread, position, at] of rows) {
-        insert.run(task.id, projectId, thread, position, "owner", at);
+        insert.run(task.id, projectId, thread, ranks[task.title], "owner", at);
         f.db.prepare("INSERT INTO task_queue_log(change_id, at, project_id, thread_id, task_id, action, actor, old_position, new_position) VALUES (?,?,?,?,?, 'add', 'owner', NULL, ?)").run(`stay_${task.title}`, at, projectId, thread, task.id, position);
       }
     }
@@ -366,19 +368,8 @@ describe("upgrading a queue of leads and a start queue", () => {
       log: f.db.prepare("SELECT * FROM task_queue_log ORDER BY id").all().map((row) => ({ ...(row as object), lane_head_departure: undefined })),
     });
     const before = snapshot();
-    // Back to the previous schema: the version row, the index and the column of this change are gone.
-    // The dispatcher's migration came after it and is undone first: its table, its columns and its index.
-    // The two queue migrations are before the Oracle and report migrations; the migrations that follow stay applied.
-    const dispatchVersion = MIGRATIONS.findIndex((migration) => typeof migration === "string" && migration.includes("CREATE TABLE queue_auto_dispatch")) + 1;
-    const queueVersion = dispatchVersion - 1;
-    expect(queueVersion).toBeGreaterThan(0);
-    f.db.prepare("DELETE FROM schema_version WHERE version>=? AND version<=?").run(queueVersion, dispatchVersion);
-    f.db.exec("DROP INDEX queue_starts_open_hold; DROP TABLE queue_auto_dispatch; ALTER TABLE queue_starts DROP COLUMN origin; ALTER TABLE queue_starts DROP COLUMN hold; ALTER TABLE queue_starts DROP COLUMN queued_message_id; ALTER TABLE queue_starts DROP COLUMN request_id; ALTER TABLE queue_starts DROP COLUMN turn_id; ALTER TABLE queue_starts DROP COLUMN acked_at; ALTER TABLE queue_starts DROP COLUMN checked_at");
-    f.db.exec("DROP INDEX idx_task_queue_project_order; ALTER TABLE task_queue_log DROP COLUMN lane_head_departure; ALTER TABLE scheduled_starts DROP COLUMN queue_stay");
     initializeTasksSchema(f.db);
     initializeTasksSchema(f.db);
-    expect(f.db.prepare<[number], { n: number }>("SELECT COUNT(*) AS n FROM schema_version WHERE version=?").get(queueVersion)!.n).toBe(1);
-    expect(f.db.prepare<[number], { n: number }>("SELECT COUNT(*) AS n FROM schema_version WHERE version=?").get(dispatchVersion)!.n).toBe(1);
     expect(f.db.prepare<[], { name: string }>("PRAGMA index_info(idx_task_queue_project_order)").all().map((column) => column.name)).toEqual(["project_id", "position"]);
     const after = snapshot();
     // Nothing but the ranks changed; nothing was written to the history.
@@ -421,7 +412,7 @@ describe("upgrading a queue of leads and a start queue", () => {
     const f = fixture();
     expect(f.db.prepare<[], { name: string }>("PRAGMA table_info(task_queue_log)").all().map((column) => column.name)).toContain("lane_head_departure");
     expect(f.db.prepare<[], { name: string }>("PRAGMA index_list(task_queue)").all().map((index) => index.name)).toContain("idx_task_queue_project_order");
-    expect(f.db.prepare<[], { n: number }>("SELECT COUNT(*) AS n FROM schema_version").get()!.n).toBe(MIGRATIONS.length);
+    expect(f.db.prepare<[], { n: number }>("SELECT COUNT(*) AS n FROM schema_version").get()!.n).toBe(BASELINE_VERSION + MIGRATIONS.length);
   });
 });
 

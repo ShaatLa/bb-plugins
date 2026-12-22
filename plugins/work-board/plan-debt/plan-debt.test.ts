@@ -176,9 +176,7 @@ describe("episodes", () => {
     f.store.tasks.updatePosition(debt.id, { status: "done" });
     expect(f.open(debt.id)).toBeNull();
     expect(f.episodes(debt.id)).toMatchObject([{ ended_at: expect.any(String) }]);
-    f.db.exec("DROP TABLE plan_debt_notices; DROP TABLE plan_debt_events; DROP TABLE plan_debt_episodes; DELETE FROM schema_version WHERE version IN (41, 42, 43);");
-    initializeTasksSchema(f.db);
-    expect(f.db.prepare("SELECT COUNT(*) AS n FROM plan_debt_episodes").get()).toEqual({ n: 0 });
+
   });
 
   it("follows the project's planning and its status flags", () => {
@@ -195,19 +193,6 @@ describe("episodes", () => {
     expect(f.open(task.id)).toBeNull();
     f.store.tasks.updateProject(f.tracker.id, { statuses: statuses.map((status) => (status.id === "in_progress" ? { ...status, requiresApprovedPlan: true } : status)) });
     expect(f.open(task.id)).not.toBeNull();
-  });
-
-  it("backfills the debt that exists at install, dated at install", () => {
-    const f = setupDebt();
-    const debt = f.card("Debt"), fine = f.card("Fine"), early = f.card("Early", "todo");
-    f.require();
-    f.withPlan(fine.id, "approved");
-    f.db.exec("DROP TABLE plan_debt_notices; DROP TABLE plan_debt_events; DROP TABLE plan_debt_episodes; DELETE FROM schema_version WHERE version IN (41, 42, 43);");
-    const before = Date.now();
-    initializeTasksSchema(f.db);
-    expect(f.open(debt.id)!.since >= new Date(before).toISOString()).toBe(true);
-    expect(f.open(fine.id)).toBeNull();
-    expect(f.open(early.id)).toBeNull();
   });
 
   it("leaves archived cards out of the repair but still closes an episode they kept open", async () => {
