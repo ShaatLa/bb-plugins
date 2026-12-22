@@ -8,7 +8,7 @@ Shows token usage and API-equivalent cost across BB threads for Claude Code, Cod
 - `cli.ts`: `bb tokenomos status` and `bb tokenomos summary`.
 - `store/`: append-only migrations, delta upserts, read aggregates, prune.
 - `ingest/`: Claude and Codex transcript sources with cursors, BB-events fallback, local-models and Antigravity `usage.list`, Idle Compact `compactions.list`, and the scheduler (5 s flush, 60 s external poll, 5 min outside-BB scan).
-- `pricing/`: versioned price table and a pure cost function. Anthropic and OpenAI are verified; Gemini is not.
+- `pricing/`: versioned price table and a pure cost function. Anthropic and OpenAI are verified, as are Gemini 4 Carbon, Neon and Hydrogen; other Gemini prices are not.
 - `app.tsx` and `components/`: the Tokenomos page and its settings section.
 - `skills/tokenomos/`: agent guide for the CLI and the public RPCs.
 - `README.md`: user documentation in Russian.

@@ -60,6 +60,30 @@ describe("costUsd — Opus 5.6 and Sonnet 5.6", () => {
   });
 });
 
+describe("costUsd — Gemini 4 Carbon, Neon and Hydrogen", () => {
+  const c = {
+    freshIn: 1_000_000,
+    cacheRead: 2_000_000,
+    cacheWriteShort: 1_000_000,
+    cacheWriteLong: 1_000_000,
+    output: 100_000,
+  };
+
+  test.each([
+    ["gemini-4-carbon", 6.40],
+    ["gemini-4-neon", 4.80],
+    ["gemini-4-hydrogen", 2.40],
+  ])("%s prices input, output and cache reads; cache writes are free", (id, usd) => {
+    expect(costUsd(c, id, "standard", 0)).toBeCloseTo(usd, 6);
+    expect(ratesFor(id, "standard", 2)).toEqual(ratesFor(id, "standard", 0));
+    expect(listPrices().find((p) => p.model === id)?.verified).toBe(true);
+  });
+
+  test("the recorded reasoning-level id resolves to the priced one", () => {
+    expect(resolveModel("gemini-4-neon-high")).toBe("gemini-4-neon");
+  });
+});
+
 describe("costUsd — Haiku 5.5 long-context", () => {
   const cShort = {
     freshIn: 1_000_000,

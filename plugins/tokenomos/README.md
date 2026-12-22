@@ -34,7 +34,7 @@ Update: BB events and transcripts are read at ~5-second intervals for modified t
 - **“~”** — indicates an estimate: the price has not been verified, the row was reconstructed from BB events, or the figure is a counterfactual estimate of savings.
 - **“(partial)”** — some costs are unaccounted for. Reasons include: an unknown model or pricing tier (cost shown as “?” instead of zero), an unrecognized thread in the request, missing BB events (resulting in reconstructed rows), threads with incomplete coverage, and for compaction savings, counterfactual calls that fell into a different pricing tier due to prompt size and thus lack a monetary estimate.
 - **Remote machines** do not have transcripts stored on the server, so their usage is sourced from BB events. This data may be incomplete, and such totals are marked as “(partial)”.
-- **Prices.** Anthropic and OpenAI rates are verified against official documentation; Gemini rates are not, so any Gemini usage is marked with “~”. The price table and its version are visible in Settings.
+- **Prices.** Anthropic and OpenAI rates are verified against official documentation, as are Gemini 4 Carbon, Neon and Hydrogen; other Gemini rates are not, so their usage is marked with “~”. The price table and its version are visible in Settings.
 - **Savings are estimates.** Compaction calculates what the context would have cost without it under the same calls and models, using current prices at the time of viewing. Savings for local models reflect the same token volume priced at the reference model’s rates, rather than actual monetary savings.
 
 ## Settings

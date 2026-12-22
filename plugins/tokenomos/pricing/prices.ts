@@ -275,11 +275,24 @@ export const PRICES: Record<string, Entry> = {
     verified: false,
     source: "AI Studio pricing page, unverified",
   },
-  "gemini-4-hydrogen": {
-    rates: { input: 1.50, output: 7.50, cacheRead: 0, cacheWriteShort: 0, cacheWriteLong: 0 },
+  // From 2027-01-12 the pricing page charges Gemini 4 cache writes at 1.25 × the input rate.
+  "gemini-4-carbon": {
+    rates: { input: 4, output: 20, cacheRead: 0.20, cacheWriteShort: 0, cacheWriteLong: 0 },
     tiers: { standard: 1 },
-    verified: false,
-    source: "AI Studio pricing page, unverified",
+    verified: true,
+    source: "aistudio.google.com/docs/pricing 2026-12-22",
+  },
+  "gemini-4-neon": {
+    rates: { input: 3, output: 15, cacheRead: 0.15, cacheWriteShort: 0, cacheWriteLong: 0 },
+    tiers: { standard: 1 },
+    verified: true,
+    source: "aistudio.google.com/docs/pricing 2026-12-22",
+  },
+  "gemini-4-hydrogen": {
+    rates: { input: 1.50, output: 7.50, cacheRead: 0.075, cacheWriteShort: 0, cacheWriteLong: 0 },
+    tiers: { standard: 1 },
+    verified: true,
+    source: "aistudio.google.com/docs/pricing 2026-12-22",
   },
   "gemini-3.8-flash": {
     rates: { input: 0.75, output: 3.75, cacheRead: 0, cacheWriteShort: 0, cacheWriteLong: 0 },
