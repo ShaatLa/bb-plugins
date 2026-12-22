@@ -1,6 +1,7 @@
 name: Work Board CI
 
 on:
+  workflow_dispatch:
   push:
     paths:
       - "plugins/work-board/**"
@@ -28,6 +29,10 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.x"
+      - run: |
+          nproc
+          lscpu
+          free -h
       - run: bun install --frozen-lockfile
       - run: npm run typecheck
       - run: npm test -- --maxWorkers=2
