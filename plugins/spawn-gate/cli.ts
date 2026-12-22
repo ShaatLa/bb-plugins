@@ -136,7 +136,7 @@ export function registerGateCli(bb: BbPluginApi, { start, report, configGet, con
         const result = await start({
           projectId, parentThreadId, args, dryRun: values["dry-run"],
           machine: oneSelection("--machine", values.machine), requiresHeavyLease: values["requires-heavy-lease"],
-        }, ctx.signal).catch(error => {
+        }, ctx.signal, false, ctx.threadId).catch(error => {
           if (values.json && error instanceof StartRefusal && (error.reasonCode.startsWith("project_active_card_") || ["provider_not_ready", "capacity_unavailable"].includes(error.reasonCode) || isCardParentRefusal(error) || isCardAdmissionRefusal(error))) {
             return { exitCode: 1 as const, stdout: JSON.stringify({ outcome: "refused", reasonCode: error.reasonCode,
               retryable: error.retryable, message: error.message }) };

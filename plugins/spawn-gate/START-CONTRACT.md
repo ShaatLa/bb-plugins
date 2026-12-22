@@ -721,3 +721,28 @@ operator writes a local grant.
 `report --events` includes selection decisions and evidence times. Hold reason
 codes that earlier staffing launches and quota checks wrote still decode. A held
 start spends no token.
+
+## Recipient context sent to Work Board
+
+Work Board can let the recipient of an open queue delivery start a child. For
+that, Spawn Gate adds two optional fields to its Work Board requests:
+
+- `parentThreadId` in `activeCards.inspect.v1` (dry run);
+- `allowRecipientDelivery: true` in `activeCards.reserve.v1` (live start), next
+  to the `parentThreadId` that the request already carries.
+
+Both are sent only for a card start through `bb agent-spawn-gate start` whose
+CLI thread context equals the requested parent, when the host reports that
+parent in the requested project, not archived, not deleted and not stopping.
+The host is read right before each of the two requests, and a failed read omits
+the field. The CLI context is supplied by the caller and is not an
+authenticated process identity. Every other start sends the previous requests:
+missing or different context, the `start` and `start.v2` RPCs, and launches
+with `workBoardLaunchId`. Neither field is part of the public start input, the
+launch binding or the request digest.
+
+Install a Work Board version that accepts these fields first. An older one
+rejects the request, and the start is refused as
+`project_active_card_admission_unavailable` without a retry that drops them.
+That includes `unknown_method`: a request with recipient fields never uses the
+legacy limit fallback.

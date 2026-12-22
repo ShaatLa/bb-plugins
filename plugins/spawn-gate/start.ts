@@ -172,7 +172,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
   const controller = new AbortController();
   bb.onDispose(() => controller.abort());
   const queues = new Map<string, Promise<unknown>>();
-  return async (raw: Request, signal = controller.signal, structured = false) => {
+  return async (raw: Request, signal = controller.signal, structured = false, callerThreadId?: string) => {
     signal = AbortSignal.any([controller.signal, signal]);
     const request = startV2Input.parse(raw);
     // The second element stays in the encoding so that an earlier launch replays under the same digest.
@@ -535,8 +535,19 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
           ...missingRoleGrants, projectId: request.projectId, operation: mode, sourceCommit: common.sourceCommit,
         });
       };
+      // Read the parent again right before each Work Board request, because its state can change during preparation.
+      // The caller thread is the CLI context the caller supplied, not a proven process identity.
+      const readRecipientParent = async () => {
+        if (request.workBoardLaunchId || callerThreadId !== request.parentThreadId) return undefined;
+        const latest = await bb.sdk.threads.get({ threadId: request.parentThreadId,
+          signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]) }).catch(() => null);
+        signal.throwIfAborted();
+        return latest && latest.id === request.parentThreadId && latest.projectId === request.projectId &&
+          latest.archivedAt == null && latest.deletedAt == null && latest.status !== "stopping"
+          ? request.parentThreadId : undefined;
+      };
       if (request.dryRun) {
-        if (cardScope && refreshCard) await activeCards.inspect(cardScope, signal, refreshCard);
+        if (cardScope && refreshCard) await activeCards.inspect(cardScope, signal, refreshCard, await readRecipientParent());
         await refreshBuilderAuthority?.();
         recordMissingRoleGrants();
         return { dryRun: true as const, ...common, build };
@@ -566,7 +577,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         if (entry.phase !== "reserve_pending" || ledger.unresolved(scope.taskId, attemptId)) {
           throw new StartRefusal("project_active_card_launch_unresolved", "The earlier card start must be reconciled before another launch.", true);
         }
-        const decision = await activeCards.reserve(scope, binding, signal, refreshCard);
+        const decision = await activeCards.reserve(scope, binding, signal, refreshCard, await readRecipientParent());
         if (decision.status !== "off" && decision.status !== "reserved") {
           throw new StartRefusal("project_active_card_launch_unresolved", "The earlier card start must be reconciled before another launch.", true);
         }

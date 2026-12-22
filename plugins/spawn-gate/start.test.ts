@@ -1,4 +1,5 @@
 import { createActiveCardLedger } from "./active-card-ledger";
+import { createActiveCards } from "./active-cards";
 import { createOperatorClose } from "./active-card-operator-close";
 import { execFileSync } from "node:child_process";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
@@ -2091,4 +2092,189 @@ it("lets an ordinary start of the same card key reach reserve after an approved 
     childThreadId: child, expectedDispatchAt: "2026-01-02T03:00:00.000Z", facts: {} }, new AbortController().signal)).toMatchObject({ status: "closed" });
   await f.v2({ args: f.argsFor("executor") });
   expect(reserve).toHaveBeenCalledTimes(1);
+});
+
+async function recipientFixture(mode: "script" | "card", parentState: Record<string, unknown> = {}) {
+  const f = await recapFixture(mode, {}, true);
+  const parent = f.request.parentThreadId;
+  f.harness.sdk.stub("threads.get", async () => makeThreadResponse({
+    id: parent, projectId: f.request.projectId, archivedAt: null, deletedAt: null, environmentId: "env_example", ...parentState,
+  }));
+  f.harness.sdk.stub("environments.get", async () => ({ hostId: "host_example" }));
+  f.harness.sdk.stub("providers.list", async () => []);
+  const scope = { taskId: f.card.task.id, workBoardProjectId: f.card.project.id, bbProjectId: f.request.projectId };
+  const peer: { answer?: (method: string) => unknown } = {};
+  const calls: { method: string; input: Record<string, unknown> }[] = [];
+  f.harness.sdk.stub("plugins.callRpc", async ({ method, input }: { method: string; input: Record<string, unknown> }) => {
+    calls.push({ method, input });
+    if (method === "config.get") return roleCatalog("executor");
+    if (method === "taskThreadsAttach") return { threadId: input.threadId };
+    const answer = peer.answer?.(method);
+    if (answer) return answer;
+    if (method === "activeCards.inspect.v1") return { ...scope, status: "ok", limit: null, occupied: 0, revision: 0, verified: true, admission: "available" };
+    if (method === "activeCards.reserve.v1") return { ...scope, status: "off", revision: 0, attemptId: input.attemptId };
+    throw new Error(`unexpected ${method}`);
+  });
+  const sent = (method: "inspect" | "reserve") => calls.filter(call => call.method === `activeCards.${method}.v1`).map(call => call.input);
+  // The CLI thread context is whatever the caller supplies. It does not prove which process ran the command.
+  const cli = (threadId: string | undefined, flags: string[] = []) => f.harness.behavior.runCli(
+    ["start", ...flags, "--", ...f.argsFor("executor")], { projectId: f.request.projectId, threadId });
+  const inspectInput = { taskId: scope.taskId, bbProjectId: scope.bbProjectId };
+  const reserveInput = { attemptId: expect.any(String), ...inspectInput, parentThreadId: parent, role: "executor" };
+  return { ...f, parent, scope, peer, sent, cli, inspectInput, reserveInput };
+}
+
+it.each(["script", "card"] as const)("sends the recipient context for implicit and explicit matching parents in %s mode", async mode => {
+  const f = await recipientFixture(mode);
+  const selectors = [[], ["--parent-thread", f.parent]];
+  for (const selector of selectors) {
+    const dry = await f.cli(f.parent, [...selector, "--dry-run"]);
+    expect(dry.exitCode, dry.stderr).toBe(0);
+  }
+  expect(f.sent("reserve")).toEqual([]);
+  expect(f.mint).not.toHaveBeenCalled();
+  expect(f.spawn).not.toHaveBeenCalled();
+  for (const selector of selectors) {
+    const live = await f.cli(f.parent, selector);
+    expect(live.exitCode, live.stderr).toBe(0);
+  }
+  expect(f.sent("inspect")).toEqual(Array(2).fill({ ...f.inspectInput, parentThreadId: f.parent }));
+  expect(f.sent("reserve")).toEqual(Array(2).fill({ ...f.reserveInput, allowRecipientDelivery: true }));
+  expect(f.spawn).toHaveBeenCalledTimes(2);
+});
+
+it.each((["script", "card"] as const).flatMap(mode => ([
+  { mode, label: "a different caller", caller: "thr_other", state: {} },
+  { mode, label: "no caller context", caller: undefined, state: {} },
+  { mode, label: "an archived parent", caller: "thr_parent", state: { archivedAt: 123 } },
+  { mode, label: "a deleted parent", caller: "thr_parent", state: { deletedAt: 123 } },
+  { mode, label: "a stopping parent", caller: "thr_parent", state: { status: "stopping" } },
+])))("keeps the previous $mode payloads, dry and live, for $label", async ({ mode, caller, state }) => {
+  const f = await recipientFixture(mode, state);
+  for (const flags of [["--parent-thread", f.parent, "--dry-run"], ["--parent-thread", f.parent]]) {
+    const result = await f.cli(caller, flags);
+    expect(result.exitCode, result.stderr).toBe(0);
+  }
+  expect(f.sent("inspect")).toEqual([f.inspectInput]);
+  expect(f.sent("reserve")).toEqual([f.reserveInput]);
+});
+
+it.each([
+  { label: "starts stopping", later: { status: "stopping" } },
+  { label: "is archived", later: { archivedAt: 123 } },
+  { label: "is deleted", later: { deletedAt: 123 } },
+  { label: "cannot be read again", later: null },
+] as const)("omits the recipient context, dry and live, when the parent $label during preparation", async ({ later }) => {
+  const f = await recipientFixture("script");
+  let reads = 0;
+  f.harness.sdk.stub("threads.get", async () => {
+    const first = reads++ === 0;
+    if (!first && !later) throw new Error("Host unavailable");
+    return makeThreadResponse({ id: f.parent, projectId: f.request.projectId, archivedAt: null, deletedAt: null,
+      environmentId: "env_example", ...(first ? {} : later) });
+  });
+  for (const flags of [["--dry-run"], []]) {
+    reads = 0;
+    const result = await f.cli(f.parent, flags);
+    expect(result.exitCode, result.stderr).toBe(0);
+  }
+  expect(f.sent("inspect")).toEqual([f.inspectInput]);
+  expect(f.sent("reserve")).toEqual([f.reserveInput]);
+});
+
+it("keeps the parent project refusal when the CLI context matches a foreign parent", async () => {
+  const f = await recipientFixture("script", { projectId: "proj_other" });
+  for (const flags of [["--dry-run"], []]) {
+    const result = await f.cli(f.parent, flags);
+    expect(result).toMatchObject({ exitCode: 1, stderr: expect.stringContaining("Use a parent thread in the requested project") });
+  }
+  expect([...f.sent("inspect"), ...f.sent("reserve")]).toEqual([]);
+});
+
+it("passes a Work Board denial through unchanged for an eligible start", async () => {
+  const f = await recipientFixture("script");
+  const denial = { status: "held", reasonCode: "project_active_card_launch_unresolved", message: "A delivery is still open.", retryable: true };
+  f.peer.answer = () => denial;
+  for (const flags of [["--json", "--dry-run"], ["--json"]]) {
+    const result = await f.cli(f.parent, flags);
+    expect(result.exitCode).toBe(1);
+    expect(JSON.parse(result.stdout!)).toEqual({ outcome: "refused", reasonCode: denial.reasonCode, retryable: true, message: denial.message });
+  }
+  expect(f.mint).not.toHaveBeenCalled();
+  expect(f.spawn).not.toHaveBeenCalled();
+});
+
+it("fails closed, dry and live, when an older Work Board rejects the recipient fields", async () => {
+  const f = await recipientFixture("script");
+  f.peer.answer = () => { throw Object.assign(new Error("Unrecognized key"), { status: 400, code: "invalid_request" }); };
+  for (const flags of [["--json", "--dry-run"], ["--json"]]) {
+    const result = await f.cli(f.parent, flags);
+    expect(result.exitCode).toBe(1);
+    expect(JSON.parse(result.stdout!)).toMatchObject({ outcome: "refused", reasonCode: "project_active_card_admission_unavailable", retryable: true });
+  }
+  // One call per start: no retry, and nothing is stripped from the request.
+  expect(f.sent("inspect")).toEqual([{ ...f.inspectInput, parentThreadId: f.parent }]);
+  expect(f.sent("reserve")).toEqual([{ ...f.reserveInput, allowRecipientDelivery: true }]);
+  expect(f.mint).not.toHaveBeenCalled();
+  expect(f.spawn).not.toHaveBeenCalled();
+});
+
+it.each([
+  { path: "dry-run inspection", flags: ["--json", "--dry-run"], method: "inspect" as const },
+  { path: "live reservation", flags: ["--json"], method: "reserve" as const },
+])("does not downgrade a recipient $path to the legacy fallback on unknown_method", async ({ flags, method }) => {
+  const f = await recipientFixture("script");
+  // An allowlisted old Work Board with no limit: a request without recipient evidence is allowed through.
+  f.harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "work-board", enabled: true, version: "0.157.0" }] }));
+  const legacy = vi.fn(() => ({ limit: null, revision: 1 }));
+  f.peer.answer = name => {
+    if (name === "getActiveCardLimit") return legacy();
+    if (name.startsWith("activeCards.")) throw Object.assign(new Error("no rpc method"), { status: 404, code: "unknown_method" });
+    return undefined;
+  };
+  const refused = await f.cli(f.parent, flags);
+  expect(refused.exitCode, refused.stdout).toBe(1);
+  expect(JSON.parse(refused.stdout!)).toMatchObject({ outcome: "refused", reasonCode: "project_active_card_admission_unavailable", retryable: true });
+  expect(legacy).not.toHaveBeenCalled();
+  expect(f.mint).not.toHaveBeenCalled();
+  expect(f.spawn).not.toHaveBeenCalled();
+  const previous = await f.cli("thr_other", ["--parent-thread", f.parent, ...flags]);
+  expect(previous.exitCode, previous.stdout).toBe(0);
+  expect(legacy).toHaveBeenCalledOnce();
+  expect(f.sent(method)).toHaveLength(2);
+  expect(f.spawn).toHaveBeenCalledTimes(method === "reserve" ? 1 : 0);
+});
+
+it("replays one launch under the same digest with and without the recipient context", async () => {
+  const f = await recipientFixture("script");
+  let lost = true;
+  f.peer.answer = () => { if (lost) throw new Error("Work Board reply lost"); return undefined; };
+  expect((await f.cli(f.parent)).exitCode).toBe(1);
+  expect(await f.v2({ args: f.argsFor("executor") })).toMatchObject({ outcome: "refused" });
+  lost = false;
+  const result = await f.cli(f.parent);
+  expect(result.exitCode, result.stderr).toBe(0);
+  const attemptId = f.sent("reserve")[0].attemptId;
+  expect(f.sent("reserve")).toEqual([
+    { ...f.reserveInput, attemptId, allowRecipientDelivery: true },
+    { ...f.reserveInput, attemptId },
+    { ...f.reserveInput, attemptId, allowRecipientDelivery: true },
+  ]);
+  // The same reference digest as an ordinary start of the previous release.
+  expect(f.bb.storage.database().prepare("SELECT request_digest FROM active_card_launches_v1").all())
+    .toEqual([{ request_digest: "52d6917aa520fdd71e9001a2b411b1a7de32322e4e860ff2c9597d8819dd6681" }]);
+  expect(f.spawn).toHaveBeenCalledOnce();
+});
+
+it("never marks a correlated Work Board launch as a recipient delivery", async () => {
+  const f = await fixture();
+  const call = vi.fn(async (_request: { input: Record<string, unknown> }) => ({ status: "off", revision: 0, attemptId: "attempt_example",
+    taskId: "task_example", workBoardProjectId: "tracker_example", bbProjectId: "proj_example" }));
+  f.harness.sdk.stub("plugins.callRpc", call);
+  const scope = { taskId: "task_example", workBoardProjectId: "tracker_example", bbProjectId: "proj_example" };
+  const binding = { localId: "schedule:attempt_example", attemptId: "attempt_example", taskId: scope.taskId, bbProjectId: scope.bbProjectId,
+    parentThreadId: "thr_parent", role: "executor", workBoardLaunchId: "9d1d5837-9e6d-4335-be89-75771ad796bf",
+    requestDigest: "digest", cardKey: "EXA-1", sourceBranch: "main", sourceCommit: "a".repeat(40) };
+  await createActiveCards(f.bb.sdk).reserve(scope, binding, new AbortController().signal, async () => {}, "thr_parent");
+  expect(call.mock.calls[0][0].input).not.toHaveProperty("allowRecipientDelivery");
 });

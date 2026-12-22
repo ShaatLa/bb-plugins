@@ -513,10 +513,13 @@ it("blocks bare and old admissions for a verified card policy and persists its c
   let head = await writePolicy(true);
   let state = "wrong_branch";
   let busy = false;
+  const peerCalls: { method: string; input: Record<string, unknown> }[] = [];
+  const sent = (method: "inspect" | "reserve") => peerCalls.filter(call => call.method === `activeCards.${method}.v1`).map(call => call.input);
   const setSource = () => {
     h.harness.sdk.stub("plugins.callRpc", async ({ method, input, outputSchema }: {
       method: string; input: { attemptId: string }; outputSchema: { parse(value: unknown): unknown };
     }) => {
+      peerCalls.push({ method, input });
       if (method === "config.get") return outputSchema.parse({
         projectId: "tracker_example", values: { sessionRoles: [{ key: "reader", label: "Reader" }] },
       });
@@ -642,6 +645,25 @@ it("blocks bare and old admissions for a verified card policy and persists its c
   setSource();
   await expect(h.mint()).resolves.toMatchObject({ token: expect.any(String) });
   expect(proofCount()).toEqual({ count: 0 });
+  // The registered RPC handlers carry no CLI thread context, so no request above or below has the recipient fields,
+  // although the parent is live and in the project. Internal fields are not part of either public schema.
+  expect(await h.harness.behavior.callRpc("start", input)).toMatchObject({ threadId: "thr_child" });
+  for (const method of ["start", "start.v2"]) {
+    for (const extra of [{ allowRecipientDelivery: true }, { callerThreadId: "thr_parent" }]) {
+      await expect(h.harness.behavior.callRpc(method, { ...input, ...extra })).rejects.toThrow();
+    }
+  }
+  const inspectInput = { taskId: "task_example", bbProjectId: PROJECT };
+  const reserveInput = { attemptId: expect.any(String), ...inspectInput, parentThreadId: "thr_parent", role: "reader" };
+  expect(sent("inspect")).toEqual([inspectInput]);
+  expect(sent("reserve")).toEqual([
+    { ...reserveInput, workBoardLaunchId: scheduled.workBoardLaunchId }, reserveInput, reserveInput,
+  ]);
+  // The same handlers' CLI path, with the parent as caller, does send them.
+  const cli = await h.harness.behavior.runCli(["start", "--project", PROJECT, "--parent-thread", "thr_parent", "--dry-run", "--", ...input.args],
+    { threadId: "thr_parent" });
+  expect(cli.exitCode, cli.stderr).toBe(0);
+  expect(sent("inspect").at(-1)).toEqual({ ...inspectInput, parentThreadId: "thr_parent" });
   busy = true;
   expect(await h.check({ thread: { id: "thr_legacy", projectId: PROJECT }, requestedExecution, input: { text: old.prompt } })).toEqual({ action: "proceed" });
 });

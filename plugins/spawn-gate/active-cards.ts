@@ -61,16 +61,17 @@ export function createActiveCards(sdk: BbPluginApi["sdk"]) {
   }
 
   return {
-    async inspect(expected: Scope, signal: AbortSignal, verifyLink: (signal: AbortSignal) => Promise<void>) {
+    async inspect(expected: Scope, signal: AbortSignal, verifyLink: (signal: AbortSignal) => Promise<void>, recipientParent?: string) {
       signal = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
       let result: z.infer<typeof inspection>;
       try {
         result = await sdk.plugins.callRpc({
           pluginId: "work-board", method: "activeCards.inspect.v1",
-          input: { taskId: expected.taskId, bbProjectId: expected.bbProjectId }, outputSchema: inspection, signal,
+          input: { taskId: expected.taskId, bbProjectId: expected.bbProjectId, ...(recipientParent ? { parentThreadId: recipientParent } : {}) }, outputSchema: inspection, signal,
         });
       } catch (error) {
-        if (!unknownMethod(error)) throw admissionUnavailable();
+        // The legacy fallback cannot carry recipient evidence, so it would downgrade the request.
+        if (!unknownMethod(error) || recipientParent) throw admissionUnavailable();
         try { await legacyOff(expected, signal, verifyLink); } catch { throw admissionUnavailable(); }
         return;
       }
@@ -79,17 +80,18 @@ export function createActiveCards(sdk: BbPluginApi["sdk"]) {
         throw new StartRefusal("project_active_card_limit", `Work Board active-card limit: ${result.occupied} of ${result.limit} slots in use.`, true);
       }
     },
-    async reserve(expected: Scope, { attemptId, taskId, bbProjectId, parentThreadId, role, workBoardLaunchId }: ActiveCardBinding, signal: AbortSignal, verifyLink: (signal: AbortSignal) => Promise<void>) {
+    async reserve(expected: Scope, { attemptId, taskId, bbProjectId, parentThreadId, role, workBoardLaunchId }: ActiveCardBinding, signal: AbortSignal, verifyLink: (signal: AbortSignal) => Promise<void>, recipientParent?: string) {
       signal = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
       const input = { attemptId, taskId, bbProjectId, parentThreadId, role,
-        ...(workBoardLaunchId ? { workBoardLaunchId } : {}) };
+        ...(workBoardLaunchId ? { workBoardLaunchId } : {}),
+        ...(!workBoardLaunchId && recipientParent === parentThreadId ? { allowRecipientDelivery: true as const } : {}) };
       let result: z.infer<typeof reservation>;
       try {
         result = await sdk.plugins.callRpc({
           pluginId: "work-board", method: "activeCards.reserve.v1", input, outputSchema: reservation, signal,
         });
       } catch (error) {
-        if (!unknownMethod(error)) throw admissionUnavailable();
+        if (!unknownMethod(error) || input.allowRecipientDelivery) throw admissionUnavailable();
         try {
           return off.parse({ ...expected, status: "off", attemptId: input.attemptId, revision: await legacyOff(expected, signal, verifyLink) });
         } catch { throw admissionUnavailable(); }
