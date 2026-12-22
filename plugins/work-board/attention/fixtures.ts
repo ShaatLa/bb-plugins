@@ -239,7 +239,7 @@ export async function goLive(f: ReturnType<typeof setup>) {
 export function legacyRow(f: ReturnType<typeof setup>, columns: Record<string, string | number | null>) {
   f.db.prepare("INSERT OR IGNORE INTO attention_modes(tracker_id, kind) VALUES (?, 'stale-status')").run(f.tracker.id);
   const keys = Object.keys(columns);
-  f.db.prepare(`UPDATE attention_modes SET ${keys.map((key) => `${key}=?`).join(", ")} WHERE tracker_id=?`).run(...keys.map((key) => columns[key]), f.tracker.id);
+  f.db.prepare(`UPDATE attention_modes SET ${keys.map((key) => `${key}=?`).join(", ")} WHERE tracker_id=? AND kind='stale-status'`).run(...keys.map((key) => columns[key]), f.tracker.id);
   invalidateAttentionCache();
 }
 

@@ -15,13 +15,14 @@ import { heldQueueStart, inFlightQueueStart, queueStartMarker, unsettledQueueDel
 import { autoDispatchEnabled } from "./auto-settings";
 import { lifecycleRevision } from "../activity/lifecycle-revision";
 import { verifyDelivery, closeHold, bindHold } from "./delivery-hold";
-import { currentStay, laneFront, managerOf, queuePhase, rowOf, START_QUEUE, zoneOf } from "./store";
+import { currentStay, laneFront, managerOf, queuePhase, rowOf, START_QUEUE, statusRevision, zoneOf } from "./store";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
 // The manual start of a card queued for a lead, when it is that lead's first card: the card is sent to that session through the existing-thread path. It is claimed before the send,
 // so one card is sent once per stay and never twice while a send is in flight or unconfirmed; an uncertain send is never repeated without a person.
 
+const launchOf = (row: QueueStartRow) => ({ stay: row.stay, revision: row.status_revision });
 const infoOf = (row: QueueStartRow): QueueStartInfo => ({ id: row.id, taskId: row.task_id, threadId: row.thread_id, state: row.state, ...(row.error ? { error: row.error } : {}) });
 const getRow = (db: Database, id: string) => db.prepare<[string], QueueStartRow>("SELECT * FROM queue_starts WHERE id=?").get(id)!;
 const resolveHint = (key: string) => `check that session, then run bb work-board start ${key} --resolve sent|not-sent`;
@@ -73,8 +74,8 @@ function claim(db: Database, tasks: TasksApiStore["tasks"], input: { taskId: str
     const stay = currentStay(db, card.id)!.stay;
     const id = randomUUID(), at = new Date().toISOString();
     try {
-      db.prepare<(string | null)[]>("INSERT INTO queue_starts(id,task_id,project_id,stay,thread_id,state,marker,actor,attempted_at,created_at,updated_at,origin,hold) VALUES (?,?,?,?,?,'sending',?,?,?,?,?,?,'open')")
-        .run(id, card.id, card.projectId, stay, place.thread_id, queueStartMarker(id), input.actor, at, at, at, input.auto ? "auto" : null);
+      db.prepare<(string | number | null)[]>("INSERT INTO queue_starts(id,task_id,project_id,stay,thread_id,state,marker,actor,attempted_at,created_at,updated_at,origin,hold,status_revision) VALUES (?,?,?,?,?,'sending',?,?,?,?,?,?,'open',?)")
+        .run(id, card.id, card.projectId, stay, place.thread_id, queueStartMarker(id), input.actor, at, at, at, input.auto ? "auto" : null, statusRevision(db, card.id));
     } catch (error) {
       if (/UNIQUE/.test(String(error))) throw new Error(`a start for ${card.key} is already in progress or was sent`);
       throw error;
@@ -125,6 +126,7 @@ export async function startQueuedCard(bb: BbPluginApi, store: TasksApiStore, inp
       inTransaction: (delivery) => { if (!finish(db, row.id, ["sending"], "sent", null, delivery?.queuedMessage?.id)) throw new Error("the start is no longer waiting for its outcome"); },
       mayMove: () => stillCurrent(db, row),
       onStale: () => cardComment(db, row.task_id, STALE(row.thread_id), new Date().toISOString()),
+      launch: launchOf(row),
     });
   } catch (error) {
     const message = errorMessage(error);
@@ -166,7 +168,7 @@ async function confirmSent(bb: BbPluginApi, store: TasksApiStore, db: Database, 
   if (!task) return;
   const thread = await bb.sdk.threads.get({ threadId: row.thread_id }).catch(() => null);
   const mark = () => { if (!finish(db, row.id, ["unknown", "sending"], "sent", null)) throw new Error("the start is no longer waiting for its outcome"); };
-  if (thread && thread.archivedAt == null && thread.deletedAt == null) await recordExistingDispatch(bb, store, task, thread, { noticeSkippedMove: false, inTransaction: mark, mayMove: () => stillCurrent(db, row), onStale: () => cardComment(db, row.task_id, LATE(row.thread_id), new Date().toISOString()) });
+  if (thread && thread.archivedAt == null && thread.deletedAt == null) await recordExistingDispatch(bb, store, task, thread, { noticeSkippedMove: false, inTransaction: mark, mayMove: () => stillCurrent(db, row), onStale: () => cardComment(db, row.task_id, LATE(row.thread_id), new Date().toISOString()), launch: launchOf(row) });
   else db.transaction(() => { mark(); cardComment(db, row.task_id, LATE(row.thread_id), new Date().toISOString()); })();
   publishTasksChanged(bb, row.task_id, task.projectId);
   publishCommentsChanged(bb, row.task_id);

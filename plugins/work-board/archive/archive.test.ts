@@ -1321,7 +1321,7 @@ describe("opt-in paged archives", () => {
     await writeFile(pointerFile, exact);
     const projectFile = join(out, "project.json");
     const manifest = JSON.parse(await readFile(projectFile, "utf8"));
-    for (const invalid of [{ ...manifest, recordVersion: 40 }, { ...manifest, recordVersion: 47 }, { ...manifest, extra: true }]) {
+    for (const invalid of [{ ...manifest, recordVersion: 40 }, { ...manifest, recordVersion: 48 }, { ...manifest, extra: true }]) {
       await writeFile(projectFile, jsonText(invalid));
       await expect(read()).rejects.toThrow();
     }
@@ -5051,4 +5051,37 @@ it("retains the two MiB ordinary allowance for DoD cards when packs exist", asyn
   packs.save(source.task.id, pack, author);
   await exportProject(source.bb, source.store, source.project.id, out);
   await importProject(target.bb, target.store, out, true);
+});
+
+it("carries the stopped-lead settings as v47 only when one differs from its default", async () => {
+  const source = await seed();
+  const read = async (out: string) => JSON.parse(await readFile(join(out, "project.json"), "utf8"));
+  const plain = join(await directory(), "defaults");
+  await exportProject(source.bb, source.store, source.project.id, plain);
+  const before = await read(plain);
+  expect(before.version).toBe(30);
+  expect(before.project).not.toHaveProperty("leadIdleNotices");
+  expect(before.project).not.toHaveProperty("leadIdleMinutes");
+  const older = setup();
+  await importProject(older.bb, older.store, plain, false);
+  expect(older.store.tasks.getProject(source.project.id)).toMatchObject({ leadIdleNotices: "on", leadIdleMinutes: 10 });
+
+  source.store.tasks.updateProject(source.project.id, { leadIdleNotices: "off", leadIdleMinutes: 25 });
+  const out = join(await directory(), "changed");
+  await exportProject(source.bb, source.store, source.project.id, out);
+  const manifest = await read(out);
+  expect(manifest.version).toBe(47);
+  expect(manifest.project).toMatchObject({ leadIdleNotices: "off", leadIdleMinutes: 25 });
+  const target = setup();
+  await importProject(target.bb, target.store, out, false);
+  expect(target.store.tasks.getProject(source.project.id)).toMatchObject({ leadIdleNotices: "off", leadIdleMinutes: 25 });
+
+  await writeFile(join(out, "project.json"), jsonText({ ...manifest, version: 46 }));
+  await expect(importProject(setup().bb, setup().store, out, false)).rejects.toThrow("Stopped-lead reminder settings require archive v47");
+
+  // A snapshot without the settings leaves a changed tracker alone on a plain import and restores the defaults on overwrite.
+  await importProject(target.bb, target.store, plain, false);
+  expect(target.store.tasks.getProject(source.project.id)).toMatchObject({ leadIdleNotices: "off", leadIdleMinutes: 25 });
+  await importProject(target.bb, target.store, plain, true);
+  expect(target.store.tasks.getProject(source.project.id)).toMatchObject({ leadIdleNotices: "on", leadIdleMinutes: 10 });
 });

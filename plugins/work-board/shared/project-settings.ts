@@ -7,6 +7,8 @@ export const sessionRoleInstructionsSchema = z.string()
 
 export const autoArchiveAfterDaysSchema = z.enum(["off", "3", "7", "14", "30"]);
 export const staleIdleThresholdSchema = z.enum(["off", "30", "45", "60", "120"]);
+/** Minutes a card's stopped lead may stay idle before the reminder, and again before the manager is told. */
+export const leadIdleMinutesSchema = z.number().int().min(1).max(1440);
 export const statusNotificationsSchema = z.enum(["off", "all", "done"]);
 /**
  * How plans apply to a project; off is the default for new projects. `optional` is plans and review without any

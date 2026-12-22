@@ -3,6 +3,7 @@ import type { TasksApiStore } from "../api";
 import { publishProjectsChanged } from "../api";
 import { managerProblemText, type ManagerLookup } from "../shared/attention";
 import type { tasksRpcContract } from "../shared/contract";
+import { leadIdleService } from "./lead-idle";
 import { assignManager, currentManagerClaim, readManagerRow, registerManagerClaim, revertManagerClaim } from "./manager-claim";
 import { getModeRow, kindState } from "./modes";
 import { attentionService } from "./service";
@@ -14,6 +15,7 @@ interface AttemptRow { attempt_id: string; tracker_id: string; recipient_thread_
 /** Starts the attention service: its listeners, receipt recovery, scheduled reconciliation and the initial drain. */
 export function registerAttention(bb: BbPluginApi): void {
   attentionService(bb).register();
+  leadIdleService(bb).register();
   registerManagerClaim(bb);
 }
 
@@ -87,7 +89,7 @@ export function attentionUiHandlers(bb: BbPluginApi, store: TasksApiStore): Pick
         managerClaimId: currentManagerClaim(db, projectId, manager),
         managerLookup: lookup.status === "usable" ? { status: "usable" as const } : lookup.status === "unusable" ? { status: "unusable" as const, cause: lookup.cause, detectedAt: lookup.detectedAt } : { status: "unavailable" as const },
         managerWarning: managerProblemText(lookup, state.effective.mode),
-        unresolvedAttempts: db.prepare<[string], AttemptRow>("SELECT * FROM attention_attempts WHERE tracker_id=? AND outcome='unknown' AND disposition IS NULL ORDER BY started_at").all(projectId).map((attempt) => ({
+        unresolvedAttempts: db.prepare<[string], AttemptRow>("SELECT * FROM attention_attempts WHERE tracker_id=? AND kind='stale-status' AND outcome='unknown' AND disposition IS NULL ORDER BY started_at").all(projectId).map((attempt) => ({
           attemptId: attempt.attempt_id,
           occurrenceIds: db.prepare<[string], { occurrence_id: string }>("SELECT occurrence_id FROM attention_attempt_items WHERE attempt_id=? ORDER BY occurrence_id").all(attempt.attempt_id).map((item) => item.occurrence_id),
           recipientThreadId: attempt.recipient_thread_id, startedAt: attempt.started_at, error: attempt.error, canRetry: service.canRetry(attempt),

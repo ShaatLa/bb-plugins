@@ -635,3 +635,31 @@ it("preserves a thread ID edited as the saved Oracle binding arrives", async () 
 it("preserves Clear as the saved Oracle binding arrives", async () => {
   expect(await pickDuringLoad("clear")).toEqual({ project: "", thread: "", disabled: true });
 });
+
+it("saves the stopped-lead switch and its minutes on their own", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+  try {
+    const store = createStore(bb);
+    registerTasksApi(bb, store);
+    registerAttention(bb);
+    const project = store.tasks.createProject({ name: "Project", prefix: "EXA", color: "blue" });
+    const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map((method) => [method, (input: unknown) => harness.callRpc(method, input)]));
+    const settings = renderSlot(app.settingsSections[0]!, {}, { rpc, sdk: { threads: { list: async () => [] } } });
+    const section = await settings.findByRole("region", { name: "Manager" });
+    const toggle = await within(section).findByRole("switch", { name: "Remind stopped leads" });
+    await waitFor(() => expect(toggle).toHaveProperty("disabled", false));
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
+    const minutes = within(section).getByRole("spinbutton", { name: "Stopped-lead minutes" });
+    await waitFor(() => expect(minutes).toHaveProperty("value", "10"));
+    fireEvent.change(minutes, { target: { value: "0" } });
+    fireEvent.blur(minutes);
+    expect(within(section).getByText(/whole number from 1 to 1440/)).toBeTruthy();
+    expect(store.tasks.getProject(project.id)!.leadIdleMinutes).toBe(10);
+    fireEvent.change(minutes, { target: { value: "25" } });
+    fireEvent.keyDown(minutes, { key: "Enter" });
+    await waitFor(() => expect(store.tasks.getProject(project.id)!.leadIdleMinutes).toBe(25));
+    fireEvent.click(toggle);
+    await waitFor(() => expect(store.tasks.getProject(project.id)!.leadIdleNotices).toBe("off"));
+    await waitFor(() => expect(within(section).queryByRole("spinbutton", { name: "Stopped-lead minutes" })).toBeNull());
+  } finally { await harness.dispose(); }
+});

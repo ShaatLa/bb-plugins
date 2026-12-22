@@ -224,3 +224,19 @@ it("backs off repeated stale rejections and ignores invalid pending rows", async
   expect(calls).toBe(2);
   expect(f.service.nextEligibleDelay()).toBeNull();
 });
+
+it.each([["live", 0], ["gone", 1]] as const)("with a %s lead sends the executor %i no-session reminders", async (state, sends) => {
+  const { f, task } = await ready(); age(f);
+  // A parent link is never an executor destination, so the reminder keeps one recipient.
+  f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: "thr_lead", title: "Lead", presetName: "Agent", liveStatus: "idle", linkOrigin: "manual" });
+  f.db.prepare("UPDATE task_threads SET role='lead', link_origin='parent' WHERE task_id=? AND thread_id='thr_lead'").run(task.id);
+  f.harness.sdk.stub("threads.get", async ({ threadId }) => {
+    if (threadId === "thr_lead" && state === "gone") throw Object.assign(new Error("gone"), { code: "thread_not_found" });
+    return makeThreadResponse({ id: threadId, status: "idle" });
+  });
+  f.harness.sdk.stub("threads.list", async () => (state === "live" ? [makeThreadResponse({ id: "thr_lead", status: "idle" })] : []) as never);
+  await f.service.drain();
+  expect(f.threads.sends).toBe(sends);
+  // The stale flag stays on the board either way; a covered card owes the executor nothing more.
+  expect(f.occurrences()[0]).toMatchObject({ signal: "no_active_thread", cleared_at: null, executor_state: state === "live" ? "none" : "sent" });
+});

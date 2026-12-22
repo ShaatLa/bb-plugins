@@ -47,6 +47,8 @@ const ALLOWED: Record<string, Array<[RegExp, string]>> = {
   "plans/iteration-routing.ts": [[/canceled/, "notice and delivery row states, not a task status"]],
   "plans/notes.ts": [[/in_review/, "plan states"]],
   "attention/service.ts": [[/withdrawals/, "withdrawal states"]],
+  "attention/lead-idle-mode.ts": [[/"done" : "pending"/, "withdrawal states"]],
+  "attention/lead-idle.ts": [[/pl\.state='in_review'/, "plan states"]],
   "attention/dispatch-gate.ts": [[/withdrawals/, "withdrawal states"]],
   "pause/executor.ts": [[/withdrawals/, "withdrawal states"]],
   "steer/index.ts": [[/kind: "done"|"done"\)|=== "done"/, "append results"]],

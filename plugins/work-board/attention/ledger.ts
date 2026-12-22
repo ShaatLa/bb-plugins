@@ -146,7 +146,7 @@ export function invalidateAttentionCache(_db?: Database): void {
 }
 function anyAttentionActive(db: Database): boolean {
   if (quietAt.get(db) === modeEpoch) return false;
-  const active = Boolean(db.prepare("SELECT 1 FROM attention_modes WHERE effective_mode<>'off' LIMIT 1").get());
+  const active = Boolean(db.prepare("SELECT 1 FROM attention_modes WHERE kind=? AND effective_mode<>'off' LIMIT 1").get(ATTENTION_KIND));
   if (active) quietAt.delete(db);
   else quietAt.set(db, modeEpoch);
   return active;

@@ -15,6 +15,8 @@ import { boundWaitDecision } from "../shared/wait-reason";
 import { capacityCandidates, checkCapacityCandidates } from "./capacity-wait";
 import { createTasksStore } from "../db/store";
 import { registerRecoveryWait } from "./recovery-wait";
+import { checkLeadAttempt, leadAttemptCurrent } from "./lead-idle";
+import { isLeadIdleText, isLeadReminderText } from "../notices/lead-idle-text";
 import { resolveCardExecutor } from "../notices/card-executor";
 import { inspectQueuedDigest, isQueueDigest, markDigestsAdmitted } from "../queue/idle-reminder";
 import { inspectQueuedStartReminder, isStartReminder } from "../queue/start-queue";
@@ -26,6 +28,8 @@ type QueuedRow = MessageDispatchHookContext["queuedMessages"][number];
 /** Waits before the next attempt after a failed deletion: a reminder-only group backs off to 30 minutes; a group carrying real input never waits longer than 30 seconds. */
 const REMINDER_BACKOFF_MS = [5_000, 30_000, 300_000, 1_800_000];
 const MIXED_BACKOFF_MS = [5_000, 30_000];
+/** How long a stopped-lead host verdict holds: enough for the pass its own recheck brings, no longer. */
+const LEAD_VERDICT_TTL_MS = 2_000;
 
 const MARKER = new RegExp(`${EXECUTOR_MARKER_PREFIX}(\\S+?) -->`, "g");
 
@@ -68,7 +72,8 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
   const db = bb.storage.database();
   const passes = new Map<string, number>();
   const deleting = new Set<string>();
-  const rounds = new Map<string, { key: string; ready: boolean }>();
+  type Round = { key: string; ready: boolean; readyAt: number; leads?: Map<string, "current" | "stale" | "unknown"> };
+  const rounds = new Map<string, Round>();
   const store = createTasksStore(db);
   const recoveryWait = registerRecoveryWait(bb);
   const batchId = (text: string, origin: string | null) => origin === bb.pluginId ? /<!-- work-board-attention:(\S+?) -->/.exec(text)?.[1] : undefined;
@@ -77,8 +82,10 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
     EXISTS(SELECT 1 FROM task_pauses x WHERE x.task_id=o.task_id AND x.applied=1 AND x.signal IN ('manual','background') AND x.until > ?) AS paused
     FROM attention_attempt_items i JOIN manager_attention o ON o.id=i.occurrence_id LEFT JOIN tasks t ON t.id=o.task_id LEFT JOIN projects p ON p.id=t.project_id WHERE i.attempt_id=?`).all(new Date().toISOString(), attempt);
   const staleItem = (row: ReturnType<typeof batchItems>[number]) => row.cleared_at !== null || row.status === null || !!row.archived_at || !!row.paused || isClosedStatus({ workflowPolicy: row.workflow_policy ? JSON.parse(row.workflow_policy) : null }, row.status);
-  const batchCurrent = (attempt: string) => !db.prepare<[string], { found: number }>("SELECT 1 AS found FROM attention_withdrawals WHERE attempt_id=? AND state='pending' LIMIT 1").get(attempt) && !batchItems(attempt).some(staleItem);
-  async function checkRound(threadId: string, attempts: string[], round: { key: string; ready: boolean }) {
+  const isLeadAttempt = (attempt: string) => !!db.prepare<[string]>("SELECT 1 FROM attention_attempts WHERE attempt_id=? AND kind='lead-idle'").get(attempt);
+  const batchCurrent = (attempt: string) => !db.prepare<[string], { found: number }>("SELECT 1 AS found FROM attention_withdrawals WHERE attempt_id=? AND state='pending' LIMIT 1").get(attempt) && !batchItems(attempt).some(staleItem)
+    && (!isLeadAttempt(attempt) || leadAttemptCurrent(db, attempt));
+  async function checkRound(threadId: string, attempts: string[], round: Round) {
     try {
       const tasks = new Set(attempts.flatMap(attempt => batchItems(attempt)).filter(row => row.signal === "no_active_thread").map(row => row.task_id));
       const candidates = capacityCandidates(bb).filter(row => {
@@ -86,9 +93,11 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
         return !!link && tasks.has(link.task_id);
       });
       await checkCapacityCandidates(bb, store, candidates);
+      // A stopped-lead notice is judged on host facts again, outside the hook's read budget.
+      round.leads = new Map(await Promise.all(attempts.filter(isLeadAttempt).map(async attempt => [attempt, await checkLeadAttempt(bb, attempt, true)] as const)));
     } catch (error) { bb.log.warn(`Attention freshness check failed: ${errorMessage(error)}`); }
     finally {
-      if (rounds.get(threadId) === round) round.ready = true;
+      if (rounds.get(threadId) === round) { round.ready = true; round.readyAt = Date.now(); }
       await bb.experimental_hooks.recheck("message.dispatch");
     }
   }
@@ -207,6 +216,7 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
   }
 
   async function decide(ctx: MessageDispatchHookContext): Promise<MessageDispatchHookDecision> {
+    let leadVerdicts: Round["leads"];
     const segmentCache = new Map<string, string[]>();
     const noticeSegments = (text: string, origin: string | null) => {
       const key = JSON.stringify([origin, text]);
@@ -219,29 +229,45 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
       const segments = noticeSegments(text, origin);
       if (segments.length > 1 && !segments.every(segment => !!expiryOf(segment, origin) || (standaloneEnvelope(segment, bb.pluginId, "batch") && !!attemptFor(batchId(segment, origin)!)))) return [];
       return segments.flatMap(segment => standaloneEnvelope(segment, bb.pluginId, "batch")
-        ? [{ id, batch: batchId(segment, origin), standalone: segments.length === 1 }] : []);
+        ? [{ id, batch: batchId(segment, origin), standalone: segments.length === 1, lead: isLeadIdleText(segment) }] : []);
     };
     const batches = ctx.queuedMessages.length
       ? ctx.queuedMessages.flatMap(row => batchSegments(rowText(row), row.originPluginId, row.content.length, row.id)).filter(row => row.batch)
       : batchSegments(ctx.input.text, ctx.originPluginId, 1, "").filter(row => row.batch);
-    const attempts = batches.map(row => ({ ...row, attempt: attemptFor(row.batch!) }));
-    if (attempts.some(row => !row.attempt)) return { action: "wait", reason: "Work Board cannot check a notice", sendAt: Date.now() + 30_000 };
+    const found = batches.map(row => ({ ...row, attempt: attemptFor(row.batch!) }));
+    // A stopped-lead notice whose ledger went with its deleted project is taken out of the way below, not waited for.
+    if (found.some(row => !row.attempt && !row.lead)) return { action: "wait", reason: "Work Board cannot check a notice", sendAt: Date.now() + 30_000 };
+    const attempts = found.filter(row => row.attempt);
     if (attempts.length) {
-      const key = JSON.stringify(attempts.map(row => row.attempt!).sort());
-      let round = rounds.get(ctx.thread.id);
-      if (!round || round.key !== key) {
-        round = { key, ready: false };
-        rounds.set(ctx.thread.id, round);
-        void checkRound(ctx.thread.id, attempts.map(row => row.attempt!), round).catch(error => bb.log.warn(`Attention recheck failed: ${errorMessage(error)}`));
-      }
-      if (!round.ready) return { action: "wait", reason: "checking linked sessions", sendAt: Date.now() + 30_000 };
+      const ids = attempts.map(row => row.attempt!);
+      const key = JSON.stringify([...ids].sort());
+      const checking = { action: "wait", reason: "checking linked sessions", sendAt: Date.now() + 30_000 } as const;
+      const start = () => {
+        const next: Round = { key, ready: false, readyAt: 0 };
+        rounds.set(ctx.thread.id, next);
+        void checkRound(ctx.thread.id, ids, next).catch(error => bb.log.warn(`Attention recheck failed: ${errorMessage(error)}`));
+      };
+      const round = rounds.get(ctx.thread.id);
+      if (!round || round.key !== key) { start(); return checking; }
+      if (!round.ready) return checking;
+      leadVerdicts = round.leads;
       rounds.delete(ctx.thread.id);
+      if (leadVerdicts?.size && Date.now() - round.readyAt > LEAD_VERDICT_TTL_MS) {
+        // Alone, the notice is judged again. With anything else claimed it is only unverified, so it cannot hold the rest.
+        if (ctx.queuedMessages.length <= leadVerdicts.size) { start(); return checking; }
+        leadVerdicts = undefined;
+      }
     } else {
       rounds.delete(ctx.thread.id);
     }
     for (const row of attempts) {
       const attempt = row.attempt!;
-      if (!batchCurrent(attempt)) {
+      const lead = isLeadAttempt(attempt);
+      // A queued stopped-lead row is judged with its claimed group below, so one that cannot be checked never holds real input.
+      if (lead && ctx.queuedMessages.length) continue;
+      const verdict = lead ? leadVerdicts?.get(attempt) ?? "unknown" : "current";
+      if (verdict === "unknown" && batchCurrent(attempt)) return { action: "wait", reason: "Work Board cannot check a notice", sendAt: Date.now() + 30_000 };
+      if (verdict === "stale" || !batchCurrent(attempt)) {
         if (!row.standalone) continue;
         if (!row.id) return { action: "reject", message: "Work Board withdrew a stale notice" };
         const pass = (passes.get(row.id) ?? 0) + 1;
@@ -266,7 +292,7 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
       return { state, key: card.key } as const;
     };
     const classify = async (text: string, originPluginId: string | null): Promise<{
-      state: "real" | "stale" | "unknown" | "valid" | "deferred" | "trimmed"; key: string; current?: () => boolean; digestId?: string; workingNotStartedId?: string; expiryId?: string;
+      state: "real" | "stale" | "unknown" | "valid" | "deferred" | "trimmed"; key: string; current?: () => boolean; digestId?: string; workingNotStartedId?: string; expiryId?: string; leadAttempt?: string; leadReminder?: boolean;
     }> => {
       if (originPluginId === bb.pluginId && text.includes(QUEUED_NOTICE_SEPARATOR)) {
         const segments = noticeSegments(text, originPluginId);
@@ -284,7 +310,14 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
       if (expiry) return { state: supersededExpiry(db, expiry) ? "stale" : "valid", key: expiry.task_key, expiryId: expiry.pause_id, current: () => !supersededExpiry(db, expiry) };
       if (originPluginId === bb.pluginId && standaloneEnvelope(text, bb.pluginId, "batch")) {
         const attempt = attemptFor(batchId(text, originPluginId)!);
+        if (attempt && isLeadAttempt(attempt)) {
+          const verdict = leadVerdicts?.get(attempt);
+          const notice = { key: "", leadAttempt: attempt, leadReminder: isLeadReminderText(text) };
+          if (verdict === "stale" || !batchCurrent(attempt)) return { ...notice, state: "stale" };
+          return verdict === "current" ? { ...notice, state: "valid", current: () => batchCurrent(attempt) } : { ...notice, state: "unknown" };
+        }
         if (attempt) return { state: "valid", key: "", current: () => batchCurrent(attempt) };
+        if (isLeadIdleText(text)) return { state: "stale", key: "" };
       }
       if (isReminder(text, originPluginId)) return reminder(text);
       if (originPluginId === bb.pluginId && isStartReminder(text)) {
@@ -316,7 +349,11 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
     }
     // Resolve the cards together so a mixed queue still fits inside the dispatch hook's read budget.
     const checked = await Promise.all(ctx.queuedMessages.map(async row => ({ ...(row.content.length !== 1 ? { state: "real" as const, key: "" } : await classify(rowText(row), row.originPluginId)), id: row.id })));
-    const decisions = checked.map(row => row.state === "valid" && row.current && !row.current() ? { ...row, state: "unknown" as const } : row);
+    const judged = checked.map(row => row.state === "valid" && row.current && !row.current() ? { ...row, state: "unknown" as const } : row);
+    // The host hides claimed rows from the queue the recipient check reads, so the group is its own evidence: anything else
+    // about to start a turn makes a lead's reminder needless. Reminders of two projects to one lead go together.
+    const wakes = judged.some(row => !row.leadReminder && (row.state === "real" || row.state === "valid"));
+    const decisions = wakes ? judged.map(row => row.leadReminder ? { ...row, state: "stale" as const } : row) : judged;
     if (decisions.some(row => row.state === "trimmed")) {
       void bb.experimental_hooks.recheck("message.dispatch");
       return { action: "wait", reason: "updating a Work Board queue reminder", sendAt: Date.now() + 5_000 };
@@ -340,7 +377,10 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
     }
     const fresh = withdrawals.filter((row) => !deleting.has(row.id));
     for (const row of fresh) deleting.add(row.id);
-    if (fresh.length) void purge(ctx.thread.id, fresh).catch((error) => bb.log.warn(`stale_reminder_purge_failed thread=${ctx.thread.id}: ${errorMessage(error)}`));
+    // A stopped-lead row is also taken back in its ledger, so the stop still owes what nobody read.
+    for (const row of fresh) if (row.leadAttempt) void withdraw(ctx.thread.id, row.id, row.leadAttempt);
+    const purged = fresh.filter((row) => !row.leadAttempt);
+    if (purged.length) void purge(ctx.thread.id, purged).catch((error) => bb.log.warn(`stale_reminder_purge_failed thread=${ctx.thread.id}: ${errorMessage(error)}`));
     const reason = withdrawals.some(row => row.state === "unknown")
       ? "removing an unverifiable Work Board reminder"
       : "removing a stale Work Board reminder";

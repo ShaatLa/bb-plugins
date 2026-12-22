@@ -23,6 +23,9 @@ export const ROLE_DEFAULTS = {
   pilotStatuses: ["in_progress", "in_review", "in_testing", "bugfix"],
 } as const;
 
+/** The built-in Backlog, where a card is parked work. The ID is meant, so a renamed label changes nothing. */
+export const BACKLOG_STATUS: string = ROLE_DEFAULTS.newCardStatus;
+
 /** The single roles, as policy keys; each is nullable except `newCardStatus`. */
 export const SINGLE_ROLES = ["doneStatus", "canceledStatus", "inProgressStatus", "reviewStatus", "testingStatus", "bugfixStatus", "planningStatus", "newCardStatus", "readyStatus"] as const;
 /** The array roles, as policy keys. */

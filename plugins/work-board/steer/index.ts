@@ -1,4 +1,5 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { isLeadIdleText } from "../notices/lead-idle-text";
 import type { TasksStore } from "../db";
 import { reconcileTaskThreads, reconcileTaskThreadsStrict, threadUnavailable } from "../lifecycle/thread-links";
 import { errorMessage } from "../shared/errors";
@@ -81,7 +82,7 @@ async function appendToQueuedNotice(
         !part ||
         part.type !== "text" ||
         isOracleCopy(part.text) ||
-        isExecutorReminderText(part.text) ||
+        isExecutorReminderText(part.text) || isLeadIdleText(part.text) ||
         part.text.includes(WORKING_NOT_STARTED_MARKER_PREFIX) ||
         part.text.includes("<!-- work-board-pause-expiry:") ||
         last.originPluginId !== bb.pluginId ||
@@ -202,7 +203,7 @@ export function deliverReport(bb: BbPluginApi, threadId: string, text: string, s
         catch { if (!wanted()) return disabled(); continue; }
         if (!wanted()) return disabled();
         const part = last?.content.length === 1 ? last.content[0] : undefined;
-        if (!last || !part || part.type !== "text" || isOracleCopy(part.text) || isExecutorReminderText(part.text) || part.text.includes(WORKING_NOT_STARTED_MARKER_PREFIX) || part.text.includes("<!-- work-board-pause-expiry:") || last.originPluginId !== bb.pluginId || (last.state !== "queued" && last.state !== "waiting") || !last.editable) break;
+        if (!last || !part || part.type !== "text" || isOracleCopy(part.text) || isExecutorReminderText(part.text) || isLeadIdleText(part.text) || part.text.includes(WORKING_NOT_STARTED_MARKER_PREFIX) || part.text.includes("<!-- work-board-pause-expiry:") || last.originPluginId !== bb.pluginId || (last.state !== "queued" && last.state !== "waiting") || !last.editable) break;
         if (!await available()) return wanted() ? "unavailable" : disabled();
         if (!wanted()) return disabled();
         try {
@@ -492,11 +493,12 @@ const failure = (error: unknown) => (error instanceof Error ? error.message : St
  * where the event states one). The history is read back to `since` (default five minutes ago), at most `historyLimits.passPages`
  * pages per pass, continuing from `cursor`. Progress is kept page by page: a failed read returns the cursor as far as it got.
  */
-export async function searchAttentionMarker(bb: BbPluginApi, threadId: string, marker: string, since?: string, cursor: HistoryCursor = {}): Promise<MarkerSearch> {
+export async function searchAttentionMarker(bb: BbPluginApi, threadId: string, marker: string, since?: string, cursor: HistoryCursor = {}, deadRowId?: string): Promise<MarkerSearch> {
   let queueError: string | undefined;
   try {
     for (const row of await bb.sdk.threads.queuedMessages.list({ threadId, signal: AbortSignal.timeout(historyLimits.readTimeoutMs) })) {
-      if (row.originPluginId !== bb.pluginId) continue;
+      // A row the host will never send is no evidence of delivery.
+      if (row.originPluginId !== bb.pluginId || row.id === deadRowId) continue;
       const text = rowText(row);
       const at = text.indexOf(marker);
       if (at >= 0) return { receipt: { outcome: text.slice(0, at).includes(QUEUED_NOTICE_SEPARATOR) ? "appended" : "queued", queuedMessageId: row.id }, cursor, complete: true };
@@ -630,7 +632,7 @@ async function appendMarked(bb: BbPluginApi, threadId: string, text: string, mar
       return { kind: "done", receipt: { outcome: "failed", error: `Queue unreadable: ${errorMessage(error)}`, ...(onWrite ? { prewrite: true as const } : {}) } };
     }
     const part = last?.content.length === 1 ? last.content[0] : undefined;
-    if (!last || !part || part.type !== "text" || isOracleCopy(part.text) || isExecutorReminderText(part.text) || part.text.includes("<!-- work-board-pause-expiry:") || last.originPluginId !== bb.pluginId || (last.state !== "queued" && last.state !== "waiting") || !last.editable) return { kind: "none" };
+    if (!last || !part || part.type !== "text" || isOracleCopy(part.text) || isExecutorReminderText(part.text) || isLeadIdleText(part.text) || part.text.includes("<!-- work-board-pause-expiry:") || last.originPluginId !== bb.pluginId || (last.state !== "queued" && last.state !== "waiting") || !last.editable) return { kind: "none" };
     if (verify && !(await verify())) return { kind: "done", receipt: SKIPPED };
     if (guard && !guard()) return { kind: "done", receipt: SKIPPED };
     try {
@@ -660,10 +662,13 @@ async function appendMarked(bb: BbPluginApi, threadId: string, text: string, mar
 
 /**
  * `fresh` never merges into a queued notice: the message is its own queue row, so it stays apart from what is already queued.
+ * `queued` puts a new message on the host's queue even when the session is idle, so the dispatch hook judges it before any turn.
  * `guard` is read under the per-thread lock after each queue read and before each write. `distinctSkip` distinguishes a
  * definitely unwritten guard skip from a transport failure while preserving older callers' receipt behavior.
  */
-export type DeliverOptions = { fresh?: boolean; guard?: () => boolean; verify?: () => Promise<boolean>; onWrite?: () => void; distinctSkip?: boolean };
+export type DeliverOptions = { fresh?: boolean; queued?: boolean; guard?: () => boolean; verify?: () => Promise<boolean>; onWrite?: () => void; distinctSkip?: boolean };
+/** How far ahead a queued-only message is timed: far enough to still be ahead when the host takes it. */
+const QUEUED_SEND_DELAY_MS = 5_000;
 const STALE: Receipt = { outcome: "failed", error: "The message is no longer due; nothing was sent" };
 const SKIPPED: Receipt = { ...STALE, skipped: true };
 
@@ -689,7 +694,7 @@ export function deliverWithReceipt(bb: BbPluginApi, threadId: string, text: stri
     if (options.guard && !options.guard()) return skipped();
     try {
       options.onWrite?.();
-      const sent = await bb.sdk.threads.send({ threadId, originPluginId: bb.pluginId, input: [{ type: "text", text: withPluginHeader(bb.pluginId, body), mentions: [] }], mode: "queue-if-active" });
+      const sent = await bb.sdk.threads.send({ threadId, originPluginId: bb.pluginId, input: [{ type: "text", text: withPluginHeader(bb.pluginId, body), mentions: [] }], mode: "queue-if-active", ...(options.queued ? { sendAt: Date.now() + QUEUED_SEND_DELAY_MS } : {}) });
       if (sent.delivery === "queued") return { outcome: "queued", queuedMessageId: sent.queuedMessage.id };
       for (let attempt = 0; attempt < receiptPolling.tries; attempt++) {
         const found = await findAttentionMarker(bb, threadId, marker);

@@ -4,6 +4,7 @@ import { admitRole, linkQualifies, recordRoleException } from "../active-limit/a
 import { OVER_LIMIT_ACTOR } from "../shared/active-limit";
 import type { WorkFacts } from "../active-limit/occupancy";
 import { consumeGrant } from "./grants";
+import { applyLeadStart } from "./lead-start";
 import { revokeDodCheckGrants } from "../dod/grants";
 import { LEAD_ROLE, isActiveRole, normalizeCatalog, sessionRoleCatalog, writeCatalog, type SessionRoleCatalog } from "./catalog";
 
@@ -16,11 +17,11 @@ export const SPAWN_GATE_PLUGIN_ID = "spawn-gate";
 const isSpawnGate = (caller: RoleCaller | undefined) => caller?.kind === "plugin" && caller.pluginId === SPAWN_GATE_PLUGIN_ID;
 
 /** The path of a role write, as the card history names it. */
-export type RolePath = "owner app" | "manager CLI" | "manager RPC" | "Spawn Gate RPC" | "self role tool" | "lead role tool" | "created-card claim" | "created-card attach" | "role restore";
+export type RolePath = "owner app" | "manager CLI" | "manager RPC" | "Spawn Gate RPC" | "self role tool" | "lead role tool" | "created-card claim" | "created-card attach" | "role restore" | "queue start";
 /** A lead handed over inside one write: the incumbent stays on the card as a former lead. */
 export type LeadTransfer = { taskId: string; taskKey: string; previousThreadId: string; successorThreadId: string };
 /** `host` is what the host said about the project's cards, read before the transaction; the slot check in the write uses it. */
-export type RoleWriteContext = { store: TasksStore; path: RolePath; actor: string; host?: { facts?: WorkFacts | undefined; verified?: boolean | undefined } | undefined; overLimit?: boolean };
+export type RoleWriteContext = { store: TasksStore; path: RolePath; actor: string; host?: { facts?: WorkFacts | undefined; verified?: boolean | undefined } | undefined; overLimit?: boolean; keepStatus?: boolean };
 /** What one role write did: the lead it handed over, and whether it was admitted above the limit by the owner's confirmed exception. */
 export type RoleWrite = { transfer: LeadTransfer | null; exception: boolean };
 
@@ -78,6 +79,8 @@ function writeRole(db: Database, task: Pick<Task, "id" | "key">, threadId: strin
       body: `Active-card limit exception on ${task.key}: role ${role} assigned to @thread:${threadId} above the limit (${recorded.text}) by ${actor}, ${context.path}. New starts wait while no slot is free`,
     });
   }
+  // Taking the lead starts work on the card; a role brought back from an archive does not, nor does a late start of a card moved meanwhile.
+  if (role === LEAD_ROLE && context.path !== "role restore" && !context.keepStatus) applyLeadStart(db, context.store, task.id);
   return { transfer, exception: exception !== null };
 }
 

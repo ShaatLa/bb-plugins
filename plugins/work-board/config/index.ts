@@ -1,7 +1,7 @@
 import { dodEnabled } from "../dod/setting";
 import { dodService } from "../dod/service";
 import { PluginCliError, type BbPluginApi } from "@get-bb/plugin-sdk";
-import type { z } from "zod";
+import { z } from "zod";
 import type { TasksApiStore } from "../api";
 import { planGatedStatuses } from "../shared/workflow-policy";
 import { publishProjectsChanged } from "../api";
@@ -27,13 +27,15 @@ import { sessionRoleCatalog } from "../session-roles/catalog";
 import { replaceCatalog } from "../session-roles/service";
 import { PR_EVENT_KEYS, prEventSettings, setPrEventSetting } from "../git-sync/events";
 import { REPORT_KEYS, reportEnabled, setReportEnabled, reportRoute, reportTypes, setReportRoute, reportDeliveryMode, setReportDeliveryMode, reportGuidance, setReportGuidance, type ReportSettingKey } from "./report-notifications";
-import { archiveSettingSchema, maxPlanIterationsSchema, ownerLanguageSchema, autoArchiveAfterDaysSchema, PLANNING_OWNER_ONLY, PLAN_EXEMPTION_POLICY_OWNER_ONLY, RECAP_APPROVAL_OWNER_ONLY, STRICT_PLANNING_OWNER_ONLY, planExemptionPolicySchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema } from "../shared/project-settings";
+import { archiveSettingSchema, maxPlanIterationsSchema, ownerLanguageSchema, autoArchiveAfterDaysSchema, PLANNING_OWNER_ONLY, PLAN_EXEMPTION_POLICY_OWNER_ONLY, RECAP_APPROVAL_OWNER_ONLY, STRICT_PLANNING_OWNER_ONLY, planExemptionPolicySchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema, leadIdleMinutesSchema } from "../shared/project-settings";
 import { isRetiredProjectConfigKey } from "../shared/retired-config";
 
 // Per-project settings addressable one key at a time; Git settings carry a "git." prefix.
 const PROJECT_KEYS = {
   autoArchiveAfterDays: autoArchiveAfterDaysSchema,
   staleIdleMinutes: staleIdleThresholdSchema,
+  leadIdleNotices: archiveSettingSchema,
+  leadIdleMinutes: z.coerce.number().pipe(leadIdleMinutesSchema),
   statusNotifications: statusNotificationsSchema,
   archiveThreadsOnClose: archiveSettingSchema,
   archiveReviewerOnApproval: archiveSettingSchema,
@@ -252,8 +254,8 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
         const { config } = await gitSyncService(bb, store).handlers.setGitSyncConfig({ projectId, config: parsed.data, ...(expected !== undefined ? { baseConfig: current } : {}) });
         return { projectId, key, value: field === "overlapEnabled" ? overlapEnabled(config) : (config as Record<string, unknown>)[field] ?? null };
       }
-      // Project settings are string enums; "45" parsed as JSON arrives as a number.
-      const parsed = PROJECT_KEYS[key as ProjectKey].parse(typeof value === "number" ? String(value) : value);
+      // Most project settings are string enums; "45" parsed as JSON arrives as a number.
+      const parsed = PROJECT_KEYS[key as ProjectKey].parse(typeof value === "number" && key !== "leadIdleMinutes" ? String(value) : value);
       const before = key === "strictPlanning" ? requireProject(projectId).strictPlanning : undefined;
       const oracleSnapshots: OracleSnapshot[] = [];
       const { project, questions } = store.transaction(() => {

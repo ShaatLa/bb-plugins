@@ -21,7 +21,8 @@ import { closeTaskOccurrences, markTrackerDirty, touchAttention } from "../atten
 import { endPauses } from "../pause/store";
 import { assertLinkChangeAllowed } from "../attention/modes";
 import { exemptionViews, planExemptionActive, removeExemption, type PlanExemptionView } from "../plan-exemption/record.js";
-import { sessionRoleInstructionsSchema, archiveSettingSchema, maxPlanIterationsSchema, ownerLanguageSchema, autoArchiveAfterDaysSchema, planExemptionPolicySchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema } from "../shared/project-settings";
+import { sessionRoleInstructionsSchema, archiveSettingSchema, maxPlanIterationsSchema, ownerLanguageSchema, autoArchiveAfterDaysSchema, planExemptionPolicySchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema, leadIdleMinutesSchema } from "../shared/project-settings";
+import { syncLeadMode } from "../attention/lead-idle-mode";
 import { taskDateFiltersSchema } from "../shared/task-dates.js";
 import {
   DEFAULT_TASK_STATUSES,
@@ -106,6 +107,8 @@ interface ProjectRow {
   workflow_policy: string | null;
   auto_archive_after_days: string | null;
   stale_idle_minutes: string | null;
+  lead_idle_notices: string;
+  lead_idle_minutes: number;
   status_notifications: string | null;
   archive_threads_on_close: string;
   strict_planning: string;
@@ -432,6 +435,8 @@ function projectFromRow(row: ProjectRow): Project {
     ...(row.workflow_policy == null ? {} : { workflowPolicy: workflowPolicySchema.parse(JSON.parse(row.workflow_policy)) }),
     autoArchiveAfterDays: autoArchiveAfterDaysSchema.parse(row.auto_archive_after_days ?? "off"),
     staleIdleMinutes: staleIdleThresholdSchema.parse(row.stale_idle_minutes ?? "45"),
+    leadIdleNotices: archiveSettingSchema.parse(row.lead_idle_notices),
+    leadIdleMinutes: leadIdleMinutesSchema.parse(row.lead_idle_minutes),
     statusNotifications: statusNotificationsSchema.parse(row.status_notifications ?? "off"),
     archiveThreadsOnClose: archiveSettingSchema.parse(row.archive_threads_on_close),
     strictPlanning: archiveSettingSchema.parse(row.strict_planning),
@@ -1013,6 +1018,11 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
         id,
       );
       if (input.dodEnabled !== undefined) db.prepare("UPDATE projects SET dod_enabled=? WHERE id=?").run(archiveSettingSchema.parse(input.dodEnabled) === "on" ? 1 : 0, id);
+      if (input.leadIdleMinutes !== undefined) db.prepare<[number, string]>("UPDATE projects SET lead_idle_minutes = ? WHERE id = ?").run(leadIdleMinutesSchema.parse(input.leadIdleMinutes), id);
+      if (input.leadIdleNotices !== undefined) {
+        db.prepare<[string, string]>("UPDATE projects SET lead_idle_notices = ? WHERE id = ?").run(archiveSettingSchema.parse(input.leadIdleNotices), id);
+        syncLeadMode(db, id);
+      }
       if (input.planExemptionPolicy !== undefined) db.prepare<[string, string]>("UPDATE projects SET plan_exemption_policy = ? WHERE id = ?").run(planExemptionPolicySchema.parse(input.planExemptionPolicy), id);
       if (input.sessionRoleInstructions !== undefined) {
         const instructions = sessionRoleInstructionsSchema.parse(input.sessionRoleInstructions);
@@ -1076,7 +1086,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
 
   function deleteProject(id: string): boolean {
     // Deleting would cascade through the mode, ledger and attempts while notices may still be on their way.
-    if (db.prepare("SELECT 1 FROM attention_modes WHERE tracker_id=? AND (bound_tracker_id IS NOT NULL OR requested_mode IS NOT NULL OR effective_mode<>'off')").get(id))
+    if (db.prepare("SELECT 1 FROM attention_modes WHERE tracker_id=? AND kind='stale-status' AND (bound_tracker_id IS NOT NULL OR requested_mode IS NOT NULL OR effective_mode<>'off')").get(id))
       throw new Error("Turn stale-status notices off in the project settings before deleting this project");
     return db.transaction(() => {
       // Not cascaded: a restore of the same id starts its generations over, so stale rows would hide its first switch-off.

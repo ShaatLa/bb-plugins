@@ -17,6 +17,8 @@ export interface QueueStartRow {
   acked_at: string | null;
   /** When the sweep last looked at this hold, so every hold is visited in turn. */
   checked_at: string | null;
+  /** The card's status revision when this start was claimed. */
+  status_revision: number;
 }
 
 export const queueStartMarker = (id: string) => `<!-- work-board-queue-start:${id} -->`;

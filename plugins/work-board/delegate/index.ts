@@ -13,8 +13,12 @@ import { recordThreadLink } from "../lifecycle/thread-links";
 import { DEFAULT_TASK_STATUSES, statusLabel } from "../shared/statuses.js";
 import { effectiveInProgressStatus, getWorkflowPolicy, startsFromStatus } from "../shared/workflow-policy";
 import type { BbPluginApi, ExperimentalPluginRpcHandlerContext } from "@get-bb/plugin-sdk";
-import { applyRoleOnAttach, checkRoleOnAttach, correctRoleWrite, type LeadTransfer, type RolePath } from "../session-roles/service";
+import { applyRoleOnAttach, checkRoleOnAttach, correctRoleWrite, type LeadTransfer, type RolePath, writeAgentRole } from "../session-roles/service";
 import { noticeFormerLead } from "../session-roles/notice";
+import { applyLeadStart } from "../session-roles/lead-start";
+import { LEAD_ROLE } from "../session-roles/catalog";
+import { rowOf as queueRowOf, currentStay, queuedLaunch, statusRevision, type QueuedLaunch } from "../queue/store";
+import { BACKLOG_STATUS } from "../shared/status-roles";
 import { threadUnavailable } from "../lifecycle/thread-links";
 import { z } from "zod";
 import { createStructuredStore } from "../structured/store";
@@ -624,6 +628,8 @@ export interface ExistingThreadHooks {
   /** Read inside that transaction, before the link and the move: false leaves the card alone (only `inTransaction` and `onStale` run). */
   mayMove?(): boolean;
   onStale?(): void;
+  /** The queue stay and status the caller's start was claimed on; without it they are read right before the send. */
+  launch?: QueuedLaunch;
 }
 
 export async function delegateToExistingThread(
@@ -673,13 +679,15 @@ export async function delegateToExistingThread(
   try { assertRecapGateOpen(bb.storage.database(), store.tasks, task.id); } catch (error) { settle(bb.storage.database(), reservation, "released"); throw error; }
   // A refusal here (the caller's last check) leaves nothing sent and no reservation behind.
   try { hooks.beforeSend?.(); } catch (error) { settle(bb.storage.database(), reservation, "released"); throw error; }
+  // Read with nothing awaited before the send: what this start may still move when it settles.
+  const launch = hooks.launch ?? queuedLaunch(bb.storage.database(), task.id, thread.id);
   const delivery = await bb.sdk.threads.send({
     threadId: thread.id,
     mode: "queue-if-active",
     input: [{ type: "text", text: withPluginHeader(bb.pluginId, prompt), mentions: [] }],
   }).catch((error: unknown) => { settle(bb.storage.database(), reservation, isDefiniteSendFailure(error) ? "released" : "unknown"); throw error; });
   hooks.afterSend?.(delivery);
-  await recordExistingDispatch(bb, store, task, thread, { delivery, reservation, noticeSkippedMove: !planWarning, ...(hooks.inTransaction ? { inTransaction: hooks.inTransaction } : {}), ...(hooks.mayMove ? { mayMove: hooks.mayMove } : {}), ...(hooks.onStale ? { onStale: hooks.onStale } : {}) });
+  await recordExistingDispatch(bb, store, task, thread, { delivery, reservation, noticeSkippedMove: !planWarning, ...(hooks.inTransaction ? { inTransaction: hooks.inTransaction } : {}), ...(hooks.mayMove ? { mayMove: hooks.mayMove } : {}), ...(hooks.onStale ? { onStale: hooks.onStale } : {}), launch });
   return { threadId: thread.id };
 }
 
@@ -693,7 +701,7 @@ export async function recordExistingDispatch(
   store: TasksApiStore,
   task: Task,
   thread: ThreadRecord,
-  options: { delivery?: DeliveryAnswer | undefined; reservation?: Reservation | null; noticeSkippedMove: boolean; inTransaction?: (delivery?: DeliveryAnswer) => void; mayMove?: () => boolean; onStale?: () => void },
+  options: { delivery?: DeliveryAnswer | undefined; reservation?: Reservation | null; noticeSkippedMove: boolean; inTransaction?: (delivery?: DeliveryAnswer) => void; mayMove?: () => boolean; onStale?: () => void; launch: QueuedLaunch | null },
 ): Promise<void> {
   let skippedMove = false;
   let skippedDod: string | null = null;
@@ -702,7 +710,13 @@ export async function recordExistingDispatch(
   store.transaction(() => {
     // The card may have moved on while the send was in flight: then only the caller's own record is written and the card is not touched.
     if (options.mayMove && !options.mayMove()) { stale = true; settle(bb.storage.database(), options.reservation ?? null, "released"); options.inTransaction?.(options.delivery); options.onStale?.(); return; }
-    settle(bb.storage.database(), options.reservation ?? null, "attached", thread.id);
+    const db = bb.storage.database();
+    // A start to the session the card was queued for when it was sent is its lead's launch, while the card is still in that stay.
+    // A card moved meanwhile, in status or in the queue, was moved by someone else and stays there. Read before the writes below move it.
+    const { launch } = options;
+    const queuedHere = !!launch && queueRowOf(db, task.id)?.thread_id === thread.id && (currentStay(db, task.id)?.stay ?? null) === launch.stay;
+    const fromBacklog = store.tasks.getTask(task.id)?.status === BACKLOG_STATUS;
+    const keepStatus = !!launch && (!queuedHere || statusRevision(db, task.id) !== launch.revision);
     const link = store.tasks.upsertTaskThread({
       taskId: task.id,
       threadId: thread.id,
@@ -714,13 +728,33 @@ export async function recordExistingDispatch(
       ),
       liveStatus: taskThreadLiveStatus(thread),
     });
+    let leadStarted = false;
+    if (queuedHere) {
+      const lead = db.prepare<[string], { thread_id: string }>("SELECT thread_id FROM task_threads WHERE task_id=? AND role='lead' AND historical_lead=0").get(task.id)?.thread_id;
+      const own = db.prepare<[string, string], { role: string | null }>("SELECT role FROM task_threads WHERE task_id=? AND thread_id=?").get(task.id, thread.id)?.role ?? null;
+      // Only an empty lead slot is taken, whatever else the session does on the card; taken while the start's reservation still holds the card's slot.
+      if (lead === undefined) {
+        const context = { store: store.tasks, actor: "Work Board", path: "queue start" as const, keepStatus };
+        if (own === null) applyRoleOnAttach(db, task, thread.id, LEAD_ROLE, context);
+        else writeAgentRole(db, task, thread.id, own, LEAD_ROLE, context);
+        leadStarted = true;
+      } else if (lead === thread.id) {
+        if (!keepStatus) applyLeadStart(db, store.tasks, task.id);
+        leadStarted = true;
+      }
+    }
+    settle(db, options.reservation ?? null, "attached", thread.id);
     // The send took time: the card and the project are read again here, so a card canceled meanwhile stays canceled.
     // A card whose plan is not approved stays where it is; the seed prompt carries the plan warning.
     const fresh = store.tasks.getTask(task.id);
     const freshProject = fresh && store.tasks.getProject(fresh.projectId);
     const target = freshProject && effectiveInProgressStatus(freshProject);
-    if (fresh && freshProject && target && startsFromStatus(freshProject, fresh.status)) skippedDod = store.tasks.dodGate(fresh, target);
-    skippedMove = moveToInProgress(store.tasks, task.id, "dispatched to an existing thread") === "gated";
+    // The lead's start already decided where a Backlog card goes: a card waiting for its plan stays in Planning.
+    if (keepStatus) store.tasks.createComment({ taskId: task.id, kind: "system", authorName: "Work Board", body: "The card moved while this start was in flight (its status or its place in the queue), so the start did not move it." });
+    else if (!(leadStarted && fromBacklog)) {
+      if (fresh && freshProject && target && startsFromStatus(freshProject, fresh.status)) skippedDod = store.tasks.dodGate(fresh, target);
+      skippedMove = moveToInProgress(store.tasks, task.id, "dispatched to an existing thread") === "gated";
+    }
     options.inTransaction?.(options.delivery);
     createSystemComment(store.tasks, {
       taskId: task.id,

@@ -3,6 +3,7 @@ import { useSdk } from "@get-bb/plugin-sdk/app";
 import { Button } from "@/components/ui/button";
 import { Command, CommandEmpty, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import { Icon } from "@/components/ui/icon";
+import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Switch } from "@/components/ui/switch";
 import { ManagerChangeDialog, NO_MANAGER } from "../components/manager-change-dialog.js";
@@ -10,7 +11,7 @@ import { DisclosureSummary } from "../components/disclosure.js";
 import { formatRelativeTime } from "./activity/time.js";
 import { useThreadNames } from "../components/thread-names.js";
 import { useOrderClock, useTasksQuery, useTasksRpc } from "../shell/data.js";
-import { InfoButton, SelectRow, SettingsCard, useSaveStatus } from "./settings-card.js";
+import { InfoButton, SelectRow, SettingsCard, SwitchRow, useSaveStatus } from "./settings-card.js";
 
 const SUMMARY = "Work Board watches for tasks that look stuck. Only a PR closed without merging reaches the manager; the other stale states show on the board:";
 const CONDITIONS = [
@@ -24,6 +25,7 @@ const DETAILS = [
   "Tasks waiting on an unfinished blocker and ongoing epics are skipped.",
   "A task is reported after it has been stuck for 10 minutes, then again only if it recovers and gets stuck again.",
   "Turning notices off and on again starts over.",
+  "With Automatic pause on, these states also remind the card's executor session. A card with a lead gets the stopped-lead reminder instead of the no-working-session one.",
 ];
 const STATE_TEXT = {
   off: "Off: no notices are sent.",
@@ -126,6 +128,7 @@ function ManagerControls({ projectId, save }: { projectId: string; save: ReturnT
   return (
     <div className="space-y-3">
       <OracleControls projectId={projectId} />
+      <StoppedLeads projectId={projectId} save={save} value={query.data?.values.leadIdleNotices} minutes={query.data?.values.leadIdleMinutes} refresh={query.refresh} />
       <AutomaticPause projectId={projectId} save={save} value={query.data?.values.autoPause} refresh={query.refresh} />
       <WorkQueueMode projectId={projectId} save={save} value={query.data?.values.queueMode} refresh={query.refresh} />
       <QueueDispatchMode projectId={projectId} value={query.data?.values.queueDispatchMode} refresh={query.refresh} />
@@ -210,6 +213,34 @@ function WorkQueueMode({ projectId, save, value, refresh }: { projectId: string;
       void save.track(async () => { await rpc.call("updateQueueMode", { projectId, mode }); await refresh(); }, undefined, "queueMode");
     }} />
   </label>;
+}
+
+/** The stopped-lead reminder's own switch and grace, saved on change and on leaving the field. */
+function StoppedLeads({ projectId, save, value, minutes, refresh }: { projectId: string; save: ReturnType<typeof useSaveStatus>; value: unknown; minutes: unknown; refresh: () => Promise<unknown> }) {
+  const rpc = useTasksRpc();
+  const errorId = useId();
+  const [draft, setDraft] = useState<string>();
+  const stored = typeof minutes === "number" ? String(minutes) : "";
+  const shown = draft ?? stored;
+  const valid = /^\d+$/.test(shown) && Number(shown) >= 1 && Number(shown) <= 1440;
+  const write = (key: "leadIdleNotices" | "leadIdleMinutes", next: string | number) => save.track(async () => { await rpc.call("config.set", { projectId, key, value: next }); await refresh(); }, undefined, key);
+  const commit = () => {
+    if (draft === undefined || !valid) return;
+    if (draft === stored) return setDraft(undefined);
+    void write("leadIdleMinutes", Number(draft)).then((saved) => { if (saved) setDraft((current) => current === draft ? undefined : current); });
+  };
+  return <SwitchRow label="Remind stopped leads" checked={(value ?? "on") === "on"} disabled={value === undefined}
+    onChange={checked => void write("leadIdleNotices", checked ? "on" : "off")}
+    hint="Reminds a stopped card's lead, then tells the manager."
+    details="Applies to every open card outside Backlog. A working child session, a queued message, background work, a Slots run, an owner question, an unfinished predecessor, a pause, a plan in your review or a blocked or ready report all count as something to wait for.">
+    {(value ?? "on") === "on" ? <div className="space-y-1">
+      <label className="flex flex-wrap items-center justify-between gap-2 text-sm">Minutes stopped before the reminder, and again before the manager
+        <Input type="number" min={1} max={1440} aria-label="Stopped-lead minutes" aria-invalid={draft !== undefined && !valid} aria-describedby={draft !== undefined && !valid ? errorId : undefined}
+          className="h-8 w-20 px-2" value={shown} disabled={minutes === undefined} onChange={event => setDraft(event.target.value)} onBlur={commit} onKeyDown={event => { if (event.key === "Enter") commit(); }} />
+      </label>
+      {draft !== undefined && !valid ? <p id={errorId} role="alert" className="text-xs text-destructive">Not saved: enter a whole number from 1 to 1440.</p> : null}
+    </div> : null}
+  </SwitchRow>;
 }
 
 const QUEUE_DISPATCH_MODES = [["remind", "Remind the manager"], ["auto", "Start automatically"]] as const;
@@ -320,7 +351,7 @@ export function AttentionSettings({ projectId }: { projectId: string }) {
               <h4 className="text-sm font-medium">Manager thread</h4>
               <p className="flex items-center gap-1 text-xs text-muted-foreground">Receives a notice when a linked PR closes without merging.
                 <InfoButton label="the manager thread">
-                  <p>Receives, for this project, a notice when a linked PR was closed without merging. Other stale states show on the board and reach the card's own session.</p>
+                  <p>Receives, for this project, a notice when a linked PR was closed without merging, and when a stopped lead did not continue after a reminder. Other stale states show on the board; with Automatic pause on they also reach the card's own session.</p>
                   <p>Changes follow an owner-only convention and are logged.</p>
                 </InfoButton></p>
               {settings.managerChangedAt ? <p className="text-xs text-muted-foreground">

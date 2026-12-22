@@ -119,6 +119,17 @@ export function currentStay(db: Database, taskId: string): { stay: string; threa
   return add ? { stay: add.change_id, threadId: row.thread_id } : undefined;
 }
 
+/** How many times the card's status changed, so a card moved and moved back still counts as moved. */
+export const statusRevision = (db: Database, taskId: string): number =>
+  db.prepare<[string], { revision: number }>("SELECT revision FROM task_status_revisions WHERE task_id=?").get(taskId)?.revision ?? 0;
+
+/** The queue stay and status a card had when its start was sent to the session it was queued for. */
+export interface QueuedLaunch { stay: string | null; revision: number }
+export function queuedLaunch(db: Database, taskId: string, threadId: string): QueuedLaunch | null {
+  if (rowOf(db, taskId)?.thread_id !== threadId) return null;
+  return { stay: currentStay(db, taskId)?.stay ?? null, revision: statusRevision(db, taskId) };
+}
+
 export function managerOf(db: Database, projectId: string): string | null {
   return db.prepare<[string], { manager: string | null }>("SELECT manager FROM attention_manager WHERE tracker_id=?").get(projectId)?.manager ?? null;
 }

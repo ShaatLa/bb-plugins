@@ -175,7 +175,7 @@ async function readArchive(files: ArchiveFiles, root: string, retainedProofFor: 
     if (!paged && sizeChecked && exceedsTaskLimits(recordSizes(record, bytes.length))) {
       throw new Error(`Archive v${manifest.version} task exceeds its size limit: ${id}`);
     }
-    if ([STAFFING_SUCCESSOR_ARCHIVE_VERSION, 42, 43, 44, 45, 46].includes(manifest.version) && !paged) wholeBytes.set(id, bytes.length);
+    if ([STAFFING_SUCCESSOR_ARCHIVE_VERSION, 42, 43, 44, 45, 46, 47].includes(manifest.version) && !paged) wholeBytes.set(id, bytes.length);
     if (raw && !paged) rawSizes.set(id, recordSizes(raw, bytes.length));
     if (record.task.id !== id) throw new Error(`Task ID does not match its filename: ${id}`);
     return record;
@@ -198,7 +198,7 @@ async function readArchive(files: ArchiveFiles, root: string, retainedProofFor: 
   } else {
     records = await mapJson(manifest.taskIds, readTask);
     // The v41 size rule follows the data, so it is decided once the history is known, from the sizes already measured.
-    if ([STAFFING_SUCCESSOR_ARCHIVE_VERSION, 42, 43, 44, 45, 46].includes(manifest.version) && hasStaffingV2(records)) {
+    if ([STAFFING_SUCCESSOR_ARCHIVE_VERSION, 42, 43, 44, 45, 46, 47].includes(manifest.version) && hasStaffingV2(records)) {
       for (const record of records) {
         const bytes = manifest.version >= 43 ? Buffer.byteLength(jsonText(record)) : wholeBytes.get(record.task.id) ?? 0;
         const sizes = recordSizes(record, bytes);

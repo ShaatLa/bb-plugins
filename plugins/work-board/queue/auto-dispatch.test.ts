@@ -14,7 +14,7 @@ afterEach(async () => { restoreAuto(); await Promise.all(fixtures.splice(0).map(
 const startThread = (f: ReturnType<typeof autoFixture>, task: { id: string }, actor = MANAGER) => f.call("startNow", { taskId: task.id, launch: { kind: "thread" }, actor });
 
 describe("the dispatcher with leads", () => {
-  it("sends a planless backlog card and keeps its status when planning is required", async () => {
+  it("sends a planless backlog card and moves it to Planning when planning is required", async () => {
     const f = autoFixture();
     f.store.tasks.updateProject(f.tracker.id, { planning: "required" });
     f.limit(null);
@@ -24,7 +24,7 @@ describe("the dispatcher with leads", () => {
     f.auto(true);
     await f.dispatch();
     expect(f.sentTo(LEAD_A)).toBe(1);
-    expect(f.status(card)).toBe("backlog");
+    expect(f.status(card)).toBe("planning");
   });
 
   it("shows automatic start ahead of a reminder, but not for a paused card", async () => {

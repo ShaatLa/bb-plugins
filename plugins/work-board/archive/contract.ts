@@ -89,6 +89,7 @@ export const archiveProjectSchema = z
       z.literal(44),
       z.literal(45),
       z.literal(46),
+      z.literal(47),
     ]),
     // `specLabels` was a v28 field; it is read and ignored.
     project: projectSchema.omit({ planFreeze: true, overview: true, maxPlanIterations: true, ownerLanguage: true, planExemptionPolicy: true, requireRecapApproval: true, sessionRoleInstructions: true }).extend({ specLabels: z.array(z.string()).optional(), checkReceipt: z.unknown().optional(), checkReadiness: z.unknown().optional(), doneRequiresReview: z.unknown().optional(), doneFromStatuses: z.unknown().optional() }).transform(({ checkReceipt: _receipt, checkReadiness: _readiness, doneRequiresReview: _review, doneFromStatuses: _statuses, ...project }) => project),
@@ -331,6 +332,8 @@ export function validateArchive(archive: ProjectArchive): void {
   if (manifest.version < 28 && (manifest.project.strictPlanning !== undefined || manifest.project.specLabels !== undefined))
     throw new Error("Strict planning requires archive v28");
   if (manifest.version < 32 && manifest.sessionRoles !== undefined) throw new Error("Session roles require archive v32");
+  if (manifest.version < 47 && (manifest.project.leadIdleNotices !== undefined || manifest.project.leadIdleMinutes !== undefined))
+    throw new Error("Stopped-lead reminder settings require archive v47");
   if (manifest.sessionRoles !== undefined) normalizeCatalog(manifest.sessionRoles);
   unique(records.flatMap(record => record.definitionOfDone?.items.map(item => item.id) ?? []), "Definition of done item ID");
   for (const record of records) {

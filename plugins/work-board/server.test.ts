@@ -84,7 +84,7 @@ describe("Tasks plugin scaffold", () => {
     for (const name of ["getStaffing", "getStaffingSetting", "updateStaffingSetting", "activateStaffingV2", "staffing.claim.get.v1", "staffing.claim.get.v2", "staffing.capabilities.v2"]) expect(rpcMethods).not.toContain(name);
     expect(rpcMethods).toEqual(expect.arrayContaining(["activeCards.settle.v1", "taskThreadsAttach", "listProjects", "config.get"]));
 
-    expect(schedules.map(job => job.name).sort()).toEqual(["active-card-limits", "attention-reconcile", "auto-archive-tasks", "capacity-waits", "git-pr-sync", "held-check-answers", "manager-claim-notices", "pause-samples", "pause-signals", "plan-debt", "plan-iteration-notices", "plan-reduction-notices", "queue-scan", "scheduled-starts", "start-queue", "storage-maintenance", "working-not-started"]);
+    expect(schedules.map(job => job.name).sort()).toEqual(["active-card-limits", "attention-reconcile", "auto-archive-tasks", "capacity-waits", "git-pr-sync", "held-check-answers", "lead-idle", "manager-claim-notices", "pause-samples", "pause-signals", "plan-debt", "plan-iteration-notices", "plan-reduction-notices", "queue-scan", "scheduled-starts", "start-queue", "storage-maintenance", "working-not-started"]);
     // Recurring cards moved to Automations; the only schedule surface is a card's scheduled start (schedule/).
     expect(cli!.commands.filter(cmd => /^schedule(?: |$)/.test(cmd.name)).map(cmd => cmd.name).sort()).toEqual(["schedule"]);
     expect(rpcMethods.filter(method => /schedule/i.test(method)).sort()).toEqual(["cancelScheduledStart", "changeScheduledStart", "checkScheduledStart", "getScheduledStart", "listScheduledStartLog", "resolveScheduledStart", "scheduleOptions", "scheduleStart"]);

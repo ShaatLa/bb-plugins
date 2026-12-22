@@ -310,6 +310,32 @@ describe("start KEY to the executor", () => {
     expect(f.threads.sends).toBe(sends);
   });
 
+  it.each(["while the message is on its way", "before a late confirmation"])("keeps a card its owner returned to Backlog %s, and records the start", async (when) => {
+    const f = fixture();
+    const a = f.card("A", "todo");
+    await queue(f, a);
+    const back = () => f.store.tasks.updateTask(a.id, { status: "backlog", statusLog: { by: "Owner" } });
+    if (when === "while the message is on its way") {
+      let release = () => {};
+      f.threads.sendGate = new Promise<void>((resolve) => { release = resolve; });
+      const started = startThread(f, a);
+      await vi.waitFor(() => expect(f.threads.sends).toBe(1));
+      back();
+      release();
+      await started;
+    } else {
+      f.threads.sendLandsThenThrows = true;
+      await expect(startThread(f, a)).rejects.toThrow(/unknown outcome/);
+      f.threads.sendLandsThenThrows = false;
+      back();
+      await sweepQueueStarts(f.bb, f.store);
+    }
+    expect(startRows(f).map((row) => row.state)).toEqual(["sent"]);
+    expect(status(f, a)).toBe("backlog");
+    expect(f.db.prepare("SELECT thread_id, role FROM task_threads WHERE task_id=?").all(a.id)).toEqual([{ thread_id: EXEC, role: "lead" }]);
+    expect(comments(f, a).filter((body) => body.includes("moved while this start was in flight"))).toHaveLength(1);
+  });
+
   it("resolves an unknown start by hand: not-sent allows a new start, sent records it", async () => {
     const f = fixture();
     const [a, b] = [f.card("A", "todo"), f.card("B", "todo")];

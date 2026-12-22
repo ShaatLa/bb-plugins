@@ -36,6 +36,8 @@ export interface Project {
   workflowPolicy?: import("../shared/workflow-policy.js").WorkflowPolicy;
   autoArchiveAfterDays?: ProjectContract["autoArchiveAfterDays"];
   staleIdleMinutes?: ProjectContract["staleIdleMinutes"];
+  leadIdleNotices?: ProjectContract["leadIdleNotices"];
+  leadIdleMinutes?: ProjectContract["leadIdleMinutes"];
   statusNotifications?: ProjectContract["statusNotifications"];
   archiveThreadsOnClose?: ProjectContract["archiveThreadsOnClose"];
   strictPlanning?: ProjectContract["strictPlanning"];
@@ -200,6 +202,8 @@ export interface UpdateProjectInput {
   workflowPolicy?: import("../shared/workflow-policy.js").WorkflowPolicy;
   autoArchiveAfterDays?: ProjectContract["autoArchiveAfterDays"];
   staleIdleMinutes?: ProjectContract["staleIdleMinutes"];
+  leadIdleNotices?: ProjectContract["leadIdleNotices"];
+  leadIdleMinutes?: ProjectContract["leadIdleMinutes"];
   statusNotifications?: ProjectContract["statusNotifications"];
   archiveThreadsOnClose?: ProjectContract["archiveThreadsOnClose"];
   strictPlanning?: ProjectContract["strictPlanning"];

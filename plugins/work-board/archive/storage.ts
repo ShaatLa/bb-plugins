@@ -76,6 +76,8 @@ function isCompactedAgentBody(id: string, body: string): boolean {
   return Number.isSafeInteger(originalBytes) && originalBytes > 4096 && prefixBytes >= 1021 && prefixBytes <= 1024;
 }
 
+const LEAD_IDLE_DEFAULTS = { leadIdleNotices: "on", leadIdleMinutes: 10 } as const;
+
 export function captureProject(
   bb: BbPluginApi,
   store: TasksApiStore,
@@ -98,7 +100,9 @@ export function captureProject(
       .listTasks({ projectId })
       .sort((a, b) => a.id.localeCompare(b.id));
     // Local project preferences stay on this machine and are not part of the snapshot.
-    const { planFreeze: _localFreezeAlias, overview: _localOverview, maxPlanIterations: _localIterations, ownerLanguage: _localOwnerLanguage, notifyManagerOnPlanScopeChange: _localNotice, steerReviewerVerdicts: _localSteer, planExemptionPolicy: _localPolicy, requireRecapApproval: _localRecapGate, sessionRoleInstructions: _localRoleInstructions, ...archiveProject } = project;
+    const { planFreeze: _localFreezeAlias, overview: _localOverview, maxPlanIterations: _localIterations, ownerLanguage: _localOwnerLanguage, notifyManagerOnPlanScopeChange: _localNotice, steerReviewerVerdicts: _localSteer, planExemptionPolicy: _localPolicy, requireRecapApproval: _localRecapGate, sessionRoleInstructions: _localRoleInstructions, leadIdleNotices = LEAD_IDLE_DEFAULTS.leadIdleNotices, leadIdleMinutes = LEAD_IDLE_DEFAULTS.leadIdleMinutes, ...archiveProject } = project;
+    // The stopped-lead settings need v47 and are written only when one differs from its default, so other snapshots keep their version.
+    const leadIdle = leadIdleNotices !== LEAD_IDLE_DEFAULTS.leadIdleNotices || leadIdleMinutes !== LEAD_IDLE_DEFAULTS.leadIdleMinutes ? { leadIdleNotices, leadIdleMinutes } : null;
     // A check replaced across cards needs both ends in the archive and the v31 format; every other snapshot stays on v30.
     const questionsByTask = structured.listQuestionsForProject(projectId, { archive: true });
     const owner = new Map([...questionsByTask].flatMap(([taskId, list]) => list.map((question) => [question.id, taskId] as const)));
@@ -146,10 +150,10 @@ export function captureProject(
     const { postMergeBranches: _localBranches, ...gitSync } = createGitSyncStore(bb.storage.database()).config(projectId);
     const manifest = archiveProjectSchema.parse({
       format: "bb-work-board",
-      version: allComments.some(comment => comment.decision) ? 46 : contextPacks.size ? 45 : tasks.some(task => task.progressKind != null) ? 44 : dodTasks.size ? 43 : staffingSuccessors ? STAFFING_SUCCESSOR_ARCHIVE_VERSION : staffingV2 ? STAFFING_V2_ARCHIVE_VERSION : staffing ? STAFFING_ARCHIVE_VERSION : answeredWithdrawals ? ANSWERED_WITHDRAWAL_ARCHIVE_VERSION : recapNotes ? RECAP_NOTES_ARCHIVE_VERSION : baselines ? 35 : gateFacts ? 34 : exemptions.size > 0 ? 33 : roles ? 32 : crossCard ? 31 : 30,
+      version: leadIdle ? 47 : allComments.some(comment => comment.decision) ? 46 : contextPacks.size ? 45 : tasks.some(task => task.progressKind != null) ? 44 : dodTasks.size ? 43 : staffingSuccessors ? STAFFING_SUCCESSOR_ARCHIVE_VERSION : staffingV2 ? STAFFING_V2_ARCHIVE_VERSION : staffing ? STAFFING_ARCHIVE_VERSION : answeredWithdrawals ? ANSWERED_WITHDRAWAL_ARCHIVE_VERSION : recapNotes ? RECAP_NOTES_ARCHIVE_VERSION : baselines ? 35 : gateFacts ? 34 : exemptions.size > 0 ? 33 : roles ? 32 : crossCard ? 31 : 30,
       ...(catalog !== null ? { sessionRoles: catalog } : {}),
       gitSync,
-      project: archiveProject,
+      project: { ...archiveProject, ...leadIdle },
       folders,
       labels: store.tasks
         .listLabels(projectId)
@@ -673,6 +677,9 @@ export function restoreProject(
       ? settlePlanFlags({ statuses: incomingStatuses.map(({ requiresApprovedPlan: _flag, ...status }) => status), previous: currentProject.statuses, planning: currentProject.planning ?? "off", initialized: true, workflowPolicy: manifest.project.workflowPolicy }).statuses
       : settlePlanFlags({ statuses: incomingStatuses, previous: null, planning: "off", initialized: true }).statuses;
     const project = {
+      // A snapshot without the stopped-lead settings carries their defaults, so overwriting a tracker restores them.
+      // A plain import of one leaves an existing tracker's settings alone.
+      ...(!currentProject || overwrite ? LEAD_IDLE_DEFAULTS : {}),
       ...manifestProject,
       ...(currentProject ? {} : { ...snapshotArchiveSettings, strictPlanning: strictPlanning ?? "off", overview: strictPlanning ?? "off", planning: snapshotPlanning ?? (records.some((record) => record.plan) ? "optional" : "off"), ...(planningChangedAt === undefined ? {} : { planningChangedAt, planningPrevious }), planFlagsInitialized: planFlagsInitialized ?? false }),
       statuses: settledStatuses,

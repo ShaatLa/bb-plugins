@@ -10,6 +10,7 @@ import { bumpRev, CURRENT_KEY_SQL, onAttentionChanged, onTrackerDirty, scanTrack
 import { completeTransition, configuredManager, getModeRow, kindState, normalizeLegacyModes, requestMode, type AttentionMode, type KindState } from "./modes";
 import { ATTENTION_KIND, MANAGER_SIGNALS, PILOT_SIGNALS } from "./observe";
 import { capacityCandidates, checkCapacityCandidates } from "./capacity-wait";
+import { readLead } from "./lead-idle-host";
 import { createTasksStore } from "../db/store";
 import { reminderCard } from "./dispatch-gate";
 import { treatment } from "../pause/executor";
@@ -86,10 +87,10 @@ function createService(bb: BbPluginApi) {
    * counted in the cursor; after enough failures over enough time the search gives up (`unreadable`), keeping the cursor so later
    * evidence can still record the receipt.
    */
-  async function search(attempt: AttemptRow) {
+  async function search(attempt: AttemptRow, deadRowId?: string) {
     const read = attempt.recovery_cursor;
     const cursor = read ? (JSON.parse(read) as HistoryCursor) : {};
-    const result = await searchAttentionMarker(bb, attempt.recipient_thread_id, attentionMarker(attempt.batch_id), attempt.started_at, cursor);
+    const result = await searchAttentionMarker(bb, attempt.recipient_thread_id, attentionMarker(attempt.batch_id), attempt.started_at, cursor, deadRowId);
     let saved = result.cursor;
     let unreadable = false;
     if (result.error !== undefined) {
@@ -324,6 +325,21 @@ function createService(bb: BbPluginApi) {
     }
   }
 
+  /**
+   * A queued row the host gave up on will never dispatch. Once the whole history shows its text was never accepted, the
+   * attempt is a definite failure and the dead row is removed; until then nothing changes.
+   */
+  async function abandon(attemptId: string, queuedMessageId: string): Promise<void> {
+    await withAttemptLock(attemptId, async () => {
+      const attempt = reload(attemptId);
+      if (!attempt || (attempt.outcome !== "queued" && attempt.outcome !== "appended")) return;
+      const found = await search(attempt, queuedMessageId);
+      if (found.receipt || !found.complete || found.error) return;
+      advanceAttempt(attempt, ["queued", "appended"], "outcome='failed', error=?", "The host gave up on the queued message");
+      await serialPerThread(attempt.recipient_thread_id, () => bb.sdk.threads.queuedMessages.delete({ threadId: attempt.recipient_thread_id, queuedMessageId }));
+    });
+  }
+
   /** A pending switch-off: wait for in-flight sends, settle what is left, then complete it once nothing is claimed or sending. */
   async function settleSwitchOff(trackerId: string): Promise<boolean> {
     // Only this tracker's claimed and sending attempts; unknown ones and other trackers' sends never hold it.
@@ -382,6 +398,14 @@ function createService(bb: BbPluginApi) {
     return !closed && mode.effective_mode === "live" && mode.requested_mode === null && mode.effective_generation === generation;
   };
 
+  /** Whether the card has a lead whose session still exists; null when the host could not say. */
+  async function liveLead(taskId: string): Promise<boolean | null> {
+    const lead = db.prepare<[string], { thread_id: string }>("SELECT thread_id FROM task_threads WHERE task_id=? AND role='lead' AND historical_lead=0").get(taskId);
+    if (!lead) return false;
+    const read = await readLead(bb, lead.thread_id);
+    return read.kind === "unknown" ? null : read.kind === "live";
+  }
+
   async function drainExecutors(trackerId: string): Promise<void> {
     const generation = getModeRow(db, trackerId).effective_generation;
     const pending = executorRows(trackerId).filter(row => executorValid(row) && executorReadyAt(row) <= Date.now());
@@ -392,9 +416,12 @@ function createService(bb: BbPluginApi) {
       if (!group.length) continue;
       const outcomes = new Map(group.map(row => [row.id, "none" as "sent" | "none" | "failed" | "unknown" | "pending"]));
       try {
+        // A card with a live lead gets the stopped-lead reminder instead; the flag itself stays visible.
+        const covered = group.some((row) => row.signal === "no_active_thread") ? await liveLead(taskId) : false;
         const recipient = await resolveCardExecutor(bb, taskId);
         const fixes: Record<string, string> = { no_active_thread: "continue the work", no_open_pr: "open or link the PR", pr_state_unavailable: "check that the linked PR is reachable", closed_unmerged_pr: "reopen, replace or exclude the closed PR" };
-        const rows = group.filter(executorValid);
+        const rows = group.filter(executorValid).filter((row) => row.signal !== "no_active_thread" || covered === false);
+        if (covered === null) for (const row of group) if (row.signal === "no_active_thread") outcomes.set(row.id, "pending");
         if (recipient.kind === "unknown") {
           for (const row of rows) outcomes.set(row.id, "pending");
         } else if (recipient.kind === "executor" && recipient.canRemind && stableLive(trackerId, generation) && rows.length) {
@@ -574,7 +601,7 @@ function createService(bb: BbPluginApi) {
   function withdrawDroppedSignals(): number {
     const dropped = db.prepare<[], { attempt_id: string; occurrence_id: string }>(
       `SELECT i.attempt_id, i.occurrence_id FROM attention_attempt_items i JOIN attention_attempts a ON a.attempt_id=i.attempt_id JOIN manager_attention o ON o.id=i.occurrence_id
-       WHERE a.outcome='claimed' AND o.signal NOT IN (${MANAGER_SIGNALS.map((signal) => `'${signal}'`).join(", ")})`).all();
+       WHERE a.outcome='claimed' AND o.kind='${ATTENTION_KIND}' AND o.signal NOT IN (${MANAGER_SIGNALS.map((signal) => `'${signal}'`).join(", ")})`).all();
     const at = nowIso();
     let count = 0;
     for (const item of dropped) count += db.prepare<[string, string, string]>("INSERT OR IGNORE INTO attention_withdrawals(attempt_id, occurrence_id, state, at, reason) VALUES (?,?,'done',?,'only a PR closed without merging reaches the manager')").run(item.attempt_id, item.occurrence_id, at).changes;
@@ -607,5 +634,12 @@ function createService(bb: BbPluginApi) {
     void reconcileAll().catch(warn);
   }
 
-  return { register, drain, drainTracker, nextEligibleDelay, recoverLate, reconcileAll, settleSwitchOff, setMode, resolveAttempt, canRetry, scheduleDrain, recover, lookupManager, invalidateLookups, lookupGeneration: () => epoch };
+  /** A send another attention kind makes: while it runs, recovery leaves its attempt alone. */
+  function track(attemptId: string, job: () => Promise<void>): Promise<void> {
+    const run = job().catch(warn).finally(() => inflight.delete(attemptId));
+    inflight.set(attemptId, run);
+    return run;
+  }
+
+  return { register, drain, drainTracker, nextEligibleDelay, recordReceipt, track, recoverLate, reconcileAll, settleSwitchOff, setMode, resolveAttempt, canRetry, scheduleDrain, recover, abandon, lookupManager, invalidateLookups, lookupGeneration: () => epoch };
 }
