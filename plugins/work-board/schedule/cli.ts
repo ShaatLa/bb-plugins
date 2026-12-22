@@ -94,7 +94,7 @@ export function scheduleCliCommands(host: ScheduleCliHost) {
         "  bb work-board schedule show KEY                  Show the card's scheduled start",
         "  bb work-board schedule change KEY [--at …] [launch options]",
         "  bb work-board schedule cancel KEY [--reason …]",
-        "  bb work-board schedule resolve KEY --launched thr_… | --not-launched   Answer a start whose outcome is unknown",
+        "  bb work-board schedule resolve KEY --launched thr_… | --stopped thr_… | --not-launched   Answer a start whose outcome is unknown",
         "  bb work-board schedule log [KEY] [--project P]   The history of scheduled starts",
         "Example: bb work-board schedule EXA-1 --at +3h --gate -- --card EXA-1 --role impl",
         "         bb work-board schedule EXA-1 --at +3h --agent codex/gpt-5 --reasoning high   (a project without Spawn Gate's Script or Card mode)",
@@ -175,13 +175,22 @@ export function scheduleCliCommands(host: ScheduleCliHost) {
       }),
     }),
     "schedule resolve": cliCommand({
-      summary: "Answer a start whose outcome is unknown: the thread it started, or that it started nothing",
+      summary: "Answer a start whose outcome is unknown: the thread it started, the bound child that was stopped, or that it started nothing",
       positionals: [KEY],
-      options: { launched: { type: "string", placeholder: "thr_...", description: "The thread the start created; it is attached to the card" }, "not-launched": { type: "boolean", description: "The start created no session" }, json: JSON_OPTION },
-      constraints: [{ kind: "exactly-one", options: ["launched", "not-launched"] }],
+      options: {
+        launched: { type: "string", placeholder: "thr_...", description: "The thread the start created; it is attached to the card" },
+        stopped: { type: "string", placeholder: "thr_...", description: "The bound child of an automatic launch that was archived or deleted after failing to attach" },
+        "not-launched": { type: "boolean", description: "The start created no session" },
+        json: JSON_OPTION,
+      },
+      constraints: [{ kind: "exactly-one", options: ["launched", "stopped", "not-launched"] }],
       run: (input, ctx) => guard(async () => {
         const task = await host.task(input.positionals["key-or-id"]);
-        const { scheduledStart } = await domain.resolveScheduledStart({ taskId: task.id, ...(input.options.launched ? { launchedThreadId: input.options.launched } : { notLaunched: true }), actor: actorOf(ctx) });
+        const { scheduledStart } = await domain.resolveScheduledStart({
+          taskId: task.id,
+          ...(input.options.launched ? { launchedThreadId: input.options.launched } : input.options.stopped ? { stoppedThreadId: input.options.stopped } : { notLaunched: true }),
+          actor: actorOf(ctx),
+        });
         return input.options.json ? JSON.stringify({ key: task.key, scheduledStart }) : startSummary(task.key, scheduledStart);
       }),
     }),

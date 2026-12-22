@@ -98,8 +98,8 @@ export function SettingsCard({ title, description, details, children, actions, s
   );
 }
 
-export function SelectRow<T extends string>({ label, value, options, disabled, onChange, hint, details }: {
-  label: string; value: T; options: readonly (readonly [T, string])[]; disabled: boolean; onChange: (value: T) => void; hint?: ReactNode; details?: ReactNode;
+export function SelectRow<T extends string>({ label, value, options, disabled, onChange, hint, details, children }: {
+  label: string; value: T; options: readonly (readonly [T, string])[]; disabled: boolean; onChange: (value: T) => void; hint?: ReactNode; details?: ReactNode; children?: ReactNode;
 }) {
   const id = useId();
   const select = (
@@ -117,6 +117,7 @@ export function SelectRow<T extends string>({ label, value, options, disabled, o
         {select}
       </div>
       {hint ? <p id={`${id}-hint`} className="text-xs text-muted-foreground">{hint}</p> : null}
+      {children}
     </div>
   );
 }

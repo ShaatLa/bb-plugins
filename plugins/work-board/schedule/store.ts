@@ -14,6 +14,7 @@ export type StartState = "scheduled" | "launching" | "launched" | "refused" | "u
 export type StartEvent = "scheduled" | "changed" | "canceled" | "launching" | "launched" | "refused" | "unknown" | "reconciled" | "resolved";
 /** What a card's schedule is for: the launch mode with its parameters. A Work Board launch holds a preset or an agent, never both. */
 export type Launch = { mode: "spawn_gate"; args: string[] } | { mode: "preset"; presetId?: string; agent?: StartAgent; brief?: string };
+export const AUTO_UNASSIGNED_ORIGIN = "auto_unassigned";
 export interface ScheduledStart {
   id: string; taskId: string; projectId: string; startAt: string; mode: StartMode;
   builderArgs: string[] | null; presetId: string | null; agent: StartAgent | null; extraInstructions: string | null;
@@ -23,12 +24,19 @@ export interface ScheduledStart {
   manual: boolean;
   /** The queue stay the start was chosen for, read in the claim: the stay id, empty for none, null for a start claimed before this was recorded. */
   queueStay: string | null;
+  /** Non-null for Work Board automatic unassigned launches (`auto_unassigned`). */
+  origin: string | null;
+  /** Earliest retry time for a retryable automatic refusal; null when permanent or not applicable. */
+  retryAfter: string | null;
+  /** Sticky structural attachment refusal reason; later callbacks cannot convert this child to lead. */
+  autoAttachBlocked: string | null;
   createdAt: string; updatedAt: string;
 }
 interface Row {
   id: string; task_id: string; project_id: string; start_at: string; mode: StartMode; builder_args: string | null; preset_id: string | null; agent: string | null; extra_instructions: string | null;
   setter: string; state: StartState; launch_id: string | null; policy_error: string | null; attempted_at: string | null; thread_id: string | null; parent_thread_id: string | null;
-  attached: number; error: string | null; reason_code: string | null; manual: number; queue_stay: string | null; created_at: string; updated_at: string;
+  attached: number; error: string | null; reason_code: string | null; manual: number; queue_stay: string | null;
+  origin: string | null; retry_after: string | null; auto_attach_blocked: string | null; created_at: string; updated_at: string;
 }
 export const ACTIVE_STATES = ["scheduled", "launching", "unknown"] as const;
 /** A refusal that leaves the card carrying its reason until the next schedule: these are the states the chips show. */
@@ -40,6 +48,7 @@ export const toStart = (row: Row): ScheduledStart => ({
   builderArgs: row.builder_args ? (JSON.parse(row.builder_args) as string[]) : null, presetId: row.preset_id, agent: row.agent ? (JSON.parse(row.agent) as StartAgent) : null, extraInstructions: row.extra_instructions,
   setter: row.setter, state: row.state, launchId: row.launch_id, policyError: row.policy_error, attemptedAt: row.attempted_at,
   threadId: row.thread_id, parentThreadId: row.parent_thread_id, attached: row.attached === 1, error: row.error, reasonCode: row.reason_code, manual: row.manual === 1, queueStay: row.queue_stay,
+  origin: row.origin, retryAfter: row.retry_after, autoAttachBlocked: row.auto_attach_blocked,
   createdAt: row.created_at, updatedAt: row.updated_at,
 });
 
@@ -58,9 +67,20 @@ export function getStart(db: Database, id: string): ScheduledStart | undefined {
   const row = db.prepare<[string], Row>("SELECT * FROM scheduled_starts WHERE id=?").get(id);
   return row && toStart(row);
 }
-/** The active start, else the latest one (a refused or unknown one stays on the card until the next schedule). */
+export function getStartByLaunchId(db: Database, launchId: string): ScheduledStart | undefined {
+  const row = db.prepare<[string], Row>("SELECT * FROM scheduled_starts WHERE launch_id=?").get(launchId);
+  return row && toStart(row);
+}
+/** Latest terminal refusal/cancelation of an automatic unassigned launch for this card's stay (null if none). */
+export function latestAutoUnassignedForStay(db: Database, taskId: string, stay: string): ScheduledStart | undefined {
+  const row = db.prepare<[string, string, string], Row>(
+    "SELECT * FROM scheduled_starts WHERE task_id=? AND origin=? AND queue_stay=? AND state IN ('refused','canceled') ORDER BY created_at DESC, rowid DESC LIMIT 1",
+  ).get(taskId, AUTO_UNASSIGNED_ORIGIN, stay);
+  return row && toStart(row);
+}
+/** The active non-automatic start, else the latest non-automatic one (a refused or unknown one stays on the card until the next schedule). */
 export function currentStart(db: Database, taskId: string): ScheduledStart | undefined {
-  const row = db.prepare<[string], Row>("SELECT * FROM scheduled_starts WHERE task_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1").get(taskId);
+  const row = db.prepare<[string], Row>("SELECT * FROM scheduled_starts WHERE task_id=? AND COALESCE(origin,'')<>'auto_unassigned' ORDER BY created_at DESC, rowid DESC LIMIT 1").get(taskId);
   return row && toStart(row);
 }
 
@@ -154,6 +174,25 @@ export function claimManualStart(db: Database, input: NewStart): ScheduledStart 
     recordEvent(db, start, card.key, "launching", input.setter, { ...launchDetail(start), manual: true, launchId: start.launchId }, `Started now by ${input.setter}: ${describeLaunch(db, start)}`, at);
     return start;
   })();
+}
+
+/**
+ * Claims an automatic unassigned start in `scheduled_starts` inside the caller's transaction: inserts `state='launching'` with `origin='auto_unassigned'`
+ * and a fresh `launchId`, sharing `one_active_start` with manual Start now and scheduled starts.
+ */
+export function claimAutoUnassignedStart(db: Database, input: {
+  taskId: string; args: string[]; setter: string; parentThreadId: string; launchId: string; stay: string; hostId: string;
+}): ScheduledStart {
+  const card = cardFacts(db, input.taskId);
+  if (!card) throw new Error("Task not found");
+  const at = new Date().toISOString(), id = randomUUID();
+  const launch: Launch = { mode: "spawn_gate", args: input.args };
+  db.prepare<(string | null)[]>(
+    "INSERT INTO scheduled_starts(id,task_id,project_id,start_at,mode,builder_args,preset_id,agent,extra_instructions,setter,state,launch_id,attempted_at,parent_thread_id,manual,queue_stay,origin,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,'launching',?,?,?,0,?,?,?,?)",
+  ).run(id, input.taskId, card.projectId, at, ...launchColumns(launch), input.setter, input.launchId, at, input.parentThreadId, input.stay, AUTO_UNASSIGNED_ORIGIN, at, at);
+  const start = getStart(db, id)!;
+  recordEvent(db, start, card.key, "launching", input.setter, { ...launchDetail(start), origin: AUTO_UNASSIGNED_ORIGIN, launchId: start.launchId, hostId: input.hostId, queueStay: input.stay }, null, at);
+  return start;
 }
 
 /** Both guard on `state='scheduled'`: a start the sweep has already claimed is refused here, never reported as changed or canceled. */
@@ -253,7 +292,7 @@ function leaveStartedQueue(db: Database, start: Pick<ScheduledStart, "taskId" | 
 
 export type Outcome =
   | { state: "launched"; threadId: string; event?: "launched" | "reconciled" }
-  | { state: "refused" | "unknown"; error: string; reasonCode?: string | null }
+  | { state: "refused" | "unknown"; error: string; reasonCode?: string | null; retryAfter?: string | null; threadId?: string | null; autoAttachBlocked?: string | null; pendingRefusalRetryable?: boolean }
   | { state: "canceled"; error: string };
 const NOTICE_KINDS = new Set(["refused", "unknown"]);
 const OUTCOME_COMMENT = (key: string, outcome: Outcome) =>
@@ -269,20 +308,100 @@ export function recordOutcome(db: Database, id: string, from: "launching" | "unk
     if (!before || before.state !== from) return undefined;
     const at = new Date().toISOString();
     const failed = outcome.state === "refused" || outcome.state === "unknown";
-    db.prepare<(string | null)[]>("UPDATE scheduled_starts SET state=?, thread_id=?, error=?, reason_code=?, policy_error=NULL, updated_at=? WHERE id=?")
-      .run(outcome.state, outcome.state === "launched" ? outcome.threadId : before.threadId, outcome.state === "launched" ? null : outcome.error, failed ? outcome.reasonCode ?? null : null, at, id);
+    const isAuto = before.origin === AUTO_UNASSIGNED_ORIGIN;
+    const quiet = options.quiet || isAuto;
+    const nextThread = outcome.state === "launched" ? outcome.threadId : (failed && outcome.threadId ? outcome.threadId : before.threadId);
+    const retryAfter = outcome.state === "refused" ? (outcome.retryAfter ?? null) : null;
+    const autoAttachBlocked = failed && outcome.autoAttachBlocked ? outcome.autoAttachBlocked : before.autoAttachBlocked;
+    db.prepare<(string | null)[]>("UPDATE scheduled_starts SET state=?, thread_id=?, error=?, reason_code=?, retry_after=?, auto_attach_blocked=?, policy_error=NULL, updated_at=? WHERE id=?")
+      .run(outcome.state, nextThread, outcome.state === "launched" ? null : outcome.error, failed ? outcome.reasonCode ?? null : null, retryAfter, autoAttachBlocked, at, id);
+    if (outcome.state === "unknown" && outcome.pendingRefusalRetryable !== undefined) {
+      db.prepare<[number, string]>("UPDATE scheduled_starts SET pending_refusal_retryable=? WHERE id=?").run(outcome.pendingRefusalRetryable ? 1 : 0, id);
+    }
     const start = getStart(db, id)!;
     const key = cardFacts(db, start.taskId)?.key ?? start.taskId;
     const event: StartEvent = outcome.state === "launched" ? outcome.event ?? "launched" : outcome.state === "canceled" ? "canceled" : outcome.state;
-    recordEvent(db, start, key, event, actor, { ...launchDetail(start), ...(outcome.state === "launched" ? { threadId: outcome.threadId } : { error: outcome.error }), ...(failed && outcome.reasonCode ? { reasonCode: outcome.reasonCode } : {}) }, options.quiet ? null : OUTCOME_COMMENT(key, outcome), at);
-    if (outcome.state === "launched") leaveStartedQueue(db, start);
+    recordEvent(db, start, key, event, actor, {
+      ...launchDetail(start),
+      ...(isAuto ? { origin: AUTO_UNASSIGNED_ORIGIN, launchId: start.launchId } : {}),
+      ...(outcome.state === "launched" ? { threadId: outcome.threadId } : { error: outcome.error, ...(nextThread ? { threadId: nextThread } : {}) }),
+      ...(failed && outcome.reasonCode ? { reasonCode: outcome.reasonCode } : {}),
+      ...(retryAfter ? { retryAfter } : {}),
+      ...(failed && outcome.autoAttachBlocked ? { autoAttachBlocked: outcome.autoAttachBlocked } : {}),
+    }, quiet ? null : OUTCOME_COMMENT(key, outcome), at);
+    if (outcome.state === "launched") { if (!isAuto) leaveStartedQueue(db, start); }
     else notifyQueueChanged(start.projectId);
-    if (NOTICE_KINDS.has(outcome.state) && !options.quiet) {
+    if (NOTICE_KINDS.has(outcome.state) && !quiet) {
       db.prepare<string[]>("INSERT INTO scheduled_start_notices(notice_id,start_id,project_id,task_id,task_key,setter,kind,detail,created_at,state) VALUES (?,?,?,?,?,?,?,?,?,'pending')")
         .run(randomUUID(), id, start.projectId, start.taskId, key, start.setter, outcome.state, (outcome as { error: string }).error, at);
     }
     return start;
   })();
+}
+
+/** Retains the verified child ID on an unknown automatic attempt without clearing `unknown` or setting `auto_attach_blocked`. */
+export function bindAutoChild(db: Database, id: string, threadId: string): void {
+  db.prepare<[string, string, string]>("UPDATE scheduled_starts SET thread_id=COALESCE(thread_id, ?), updated_at=? WHERE id=? AND state IN ('launching','unknown')").run(threadId, new Date().toISOString(), id);
+}
+
+/** Records a confirmed structural attachment refusal on an automatic attempt (sticky `auto_attach_blocked`, open `unknown` claim). */
+export function markAutoAttachBlocked(db: Database, id: string, threadId: string, reason: string, actor = "spawn-gate"): ScheduledStart | undefined {
+  return db.transaction(() => {
+    const before = getStart(db, id);
+    if (!before || (before.state !== "launching" && before.state !== "unknown")) return undefined;
+    const at = new Date().toISOString();
+    db.prepare<[string, string, string, string, string]>("UPDATE scheduled_starts SET state='unknown', thread_id=?, auto_attach_blocked=?, error=?, retry_after=NULL, policy_error=NULL, updated_at=? WHERE id=?")
+      .run(threadId, reason, reason, at, id);
+    const start = getStart(db, id)!;
+    const key = cardFacts(db, start.taskId)?.key ?? start.taskId;
+    recordEvent(db, start, key, "unknown", actor, { ...launchDetail(start), origin: AUTO_UNASSIGNED_ORIGIN, launchId: start.launchId, threadId, error: reason, autoAttachBlocked: reason }, null, at);
+    notifyQueueChanged(start.projectId);
+    return start;
+  })();
+}
+
+/** Completes an automatic unassigned start in the same transaction as its gate-confirmed lead attachment. */
+export function settleAutoLaunched(db: Database, id: string, threadId: string, actor = "spawn-gate"): ScheduledStart | undefined {
+  const before = getStart(db, id);
+  if (!before || (before.state !== "launching" && before.state !== "unknown")) return undefined;
+  const at = new Date().toISOString();
+  db.prepare<[string, string, string]>("UPDATE scheduled_starts SET state='launched', thread_id=?, attached=1, error=NULL, reason_code=NULL, retry_after=NULL, policy_error=NULL, updated_at=? WHERE id=?")
+    .run(threadId, at, id);
+  const start = getStart(db, id)!;
+  const key = cardFacts(db, start.taskId)?.key ?? start.taskId;
+  recordEvent(db, start, key, "launched", actor, { ...launchDetail(start), origin: AUTO_UNASSIGNED_ORIGIN, launchId: start.launchId, threadId }, null, at);
+  return start;
+}
+
+/** Marks an automatic stay permanently refused after its bound child was confirmed stopped on the host. */
+export function settleAutoStopped(db: Database, id: string, threadId: string, reason: string, actor = "spawn-gate"): ScheduledStart | undefined {
+  const before = getStart(db, id);
+  if (!before || (before.state !== "launching" && before.state !== "unknown")) return undefined;
+  const at = new Date().toISOString();
+  db.prepare<[string, string, string, string]>("UPDATE scheduled_starts SET state='refused', thread_id=?, error=?, reason_code='child_stopped', retry_after=NULL, policy_error=NULL, updated_at=? WHERE id=?")
+    .run(threadId, reason, at, id);
+  const start = getStart(db, id)!;
+  const key = cardFacts(db, start.taskId)?.key ?? start.taskId;
+  recordEvent(db, start, key, "refused", actor, { ...launchDetail(start), origin: AUTO_UNASSIGNED_ORIGIN, launchId: start.launchId, threadId, error: reason, reasonCode: "child_stopped", childStopped: true }, null, at);
+  notifyQueueChanged(start.projectId);
+  return start;
+}
+
+/** Closes an `unknown` automatic start as canceled after a confirmed no-child `no_start` or proven-unreserved `--not-launched`. */
+export function settleAutoNotLaunched(db: Database, id: string, actor = "system"): ScheduledStart | undefined {
+  const before = getStart(db, id);
+  if (!before || before.state !== "unknown") return undefined;
+  const pending = db.prepare<[string], { pending_refusal_retryable: number | null }>("SELECT pending_refusal_retryable FROM scheduled_starts WHERE id=?").get(id)?.pending_refusal_retryable;
+  if (pending !== null && pending !== undefined) {
+    return recordOutcome(db, id, "unknown", { state: "refused", error: before.error ?? "Spawn Gate refused the launch", reasonCode: before.reasonCode, retryAfter: pending === 1 ? new Date(Date.now() + 60_000).toISOString() : null }, actor, { quiet: true });
+  }
+  const at = new Date().toISOString();
+  db.prepare<[string, string]>("UPDATE scheduled_starts SET state='canceled', error='Marked as not launched', updated_at=? WHERE id=?").run(at, id);
+  const start = getStart(db, id)!;
+  const key = cardFacts(db, start.taskId)?.key ?? start.taskId;
+  recordEvent(db, start, key, "resolved", actor, { origin: AUTO_UNASSIGNED_ORIGIN, launchId: start.launchId, launched: false }, null, at);
+  notifyQueueChanged(start.projectId);
+  return start;
 }
 
 /** The manual answer to an `unknown` start: the thread it did start, or that it started nothing. */
@@ -321,11 +440,11 @@ export function pruneLog(db: Database, now = Date.now()): void {
   db.prepare<[string]>("DELETE FROM scheduled_start_log WHERE at<?").run(new Date(now - LOG_KEEP_DAYS * 86_400_000).toISOString());
 }
 
-/** The start each card shows: its active one, else a refused or unknown one, else a launch of the last 24 hours. */
+/** The start each card shows: its active one, else a refused or unknown one, else a launch of the last 24 hours (automatic unassigned records are excluded so they never produce chips). */
 export function startsForCards(db: Database, taskIds: readonly string[], now = Date.now()): Map<string, ScheduledStart> {
   const result = new Map<string, ScheduledStart>();
   if (!taskIds.length) return result;
-  const rows = db.prepare<string[], Row>(`SELECT * FROM scheduled_starts WHERE task_id IN (${taskIds.map(() => "?").join(",")}) ORDER BY created_at, rowid`).all(...taskIds);
+  const rows = db.prepare<string[], Row>(`SELECT * FROM scheduled_starts WHERE task_id IN (${taskIds.map(() => "?").join(",")}) AND COALESCE(origin,'')<>'auto_unassigned' ORDER BY created_at, rowid`).all(...taskIds);
   const recent = new Date(now - 24 * 3_600_000).toISOString();
   for (const row of rows) {
     const start = toStart(row);

@@ -1,7 +1,9 @@
 import { LIMIT_CODE, SPAWN_GATE_HOLD, admit, automatedHold, precheckGateStart, readFactsIfLimited } from "../active-limit/admission";
-import { readGateCapability } from "../active-limit/gate";
+import { readGateCapability, withExpectedGateChild } from "../active-limit/gate";
+import { getAttemptByLaunch, isUnresolved } from "../active-limit/gate-store";
 import { readWorkFacts } from "../active-limit/occupancy";
 import { getLimit, recordAudit } from "../active-limit/store";
+import { gateReconcileOutput, GATE_PLUGIN } from "../shared/active-gate";
 import { PluginCliError, type BbPluginApi, type PluginRpcHandlers } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
 import { publishCommentsChanged, publishTasksChanged } from "../api";
@@ -18,8 +20,8 @@ import { firstReachable, searchAttentionMarker } from "../steer";
 import { StartRefusal, checkAgent } from "./agent";
 import { PolicyReadError, callStart, callStartV2, isDefiniteRefusal, isRetryableRefusal, reasonCodeOf, resolveMode } from "./policy";
 import {
-  activeStart, assertMayEdit, cancelStart, cardFacts, changeStart, claimDue, claimManualStart, currentStart, getStart, insertStart, listLog, markAttached, markerOf, pruneLog, recordOutcome,
-  queueStayMoved, releaseClaim, resolveStart, setLaunchParent, toStart, unfinishedPredecessors, type Launch, type ScheduledStart,
+  AUTO_UNASSIGNED_ORIGIN, activeStart, assertMayEdit, cancelStart, cardFacts, changeStart, claimDue, claimManualStart, currentStart, getStart, insertStart, listLog, markAttached, markerOf, pruneLog, recordOutcome,
+  queueStayMoved, releaseClaim, resolveStart, setLaunchParent, settleAutoNotLaunched, toStart, unfinishedPredecessors, type Launch, type ScheduledStart,
 } from "./store";
 import { parseStartTime, splitArgs, withoutFinalPeriod } from "./when";
 
@@ -221,13 +223,84 @@ export function scheduleHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<Pl
       publish(taskId, start.projectId);
       return { scheduledStart: toInfo(db, start) };
     },
-    async resolveScheduledStart({ taskId, launchedThreadId, notLaunched, actor }) {
-      const before = activeStart(db, taskId);
+    async resolveScheduledStart({ taskId, launchedThreadId, stoppedThreadId, notLaunched, actor }) {
+      const active = activeStart(db, taskId);
+      if (active && active.origin !== AUTO_UNASSIGNED_ORIGIN) {
+        if (stoppedThreadId !== undefined) throw new Error("--stopped applies only to an automatic start with a bound child");
+        const start = resolveStart(db, active.id, actor, notLaunched ? { notLaunched: true } : { launched: launchedThreadId! });
+        await attachLaunched(bb, store, db).catch((error: unknown) => bb.log.warn(`Attaching the resolved start of ${taskId} failed: ${errorMessage(error)}`));
+        publish(taskId, start.projectId);
+        return { scheduledStart: toInfo(db, start) };
+      }
+      const child = launchedThreadId ?? stoppedThreadId;
+      const terminalMatches = child ? db.prepare<[string, string, string, string, string], { id: string }>(
+        "SELECT id FROM scheduled_starts WHERE task_id=? AND origin=? AND thread_id=? AND ((state='launched' AND ?='launched') OR (state='refused' AND reason_code='child_stopped' AND ?='stopped')) ORDER BY rowid DESC",
+      ).all(taskId, AUTO_UNASSIGNED_ORIGIN, child, launchedThreadId ? "launched" : "stopped", stoppedThreadId ? "stopped" : "launched") : [];
+      if (terminalMatches.length > 1) throw new Error("More than one automatic attempt names this child; reconcile the exact reservation instead.");
+      const terminal = terminalMatches[0] ? getStart(db, terminalMatches[0].id) : undefined;
+      const useActive = active && (active.origin !== AUTO_UNASSIGNED_ORIGIN || !child || (active.state === "unknown" && (!active.threadId || active.threadId === child)) || !terminal);
+      const before = useActive ? active : terminal;
+      const replay = before !== undefined && before.id === terminal?.id;
       if (!before) throw new Error("The card has no start to resolve");
-      const start = resolveStart(db, before.id, actor, notLaunched ? { notLaunched: true } : { launched: launchedThreadId! });
-      await attachLaunched(bb, store, db).catch((error: unknown) => bb.log.warn(`Attaching the resolved start of ${taskId} failed: ${errorMessage(error)}`));
-      publish(taskId, start.projectId);
-      return { scheduledStart: toInfo(db, start) };
+      assertMayEdit(db, before, actor);
+      if (before.state !== "unknown" && !replay) throw new Error(`The start is ${before.state}; only a start with an unknown outcome is resolved`);
+      const attempt = before.launchId ? getAttemptByLaunch(db, before.launchId) : undefined;
+      const reconcileGate = (a: NonNullable<typeof attempt>) =>
+        bb.sdk.plugins.callRpc({ pluginId: GATE_PLUGIN, method: "activeCards.reconcile.v1", input: { attemptId: a.attemptId, reservationId: a.reservationId }, outputSchema: gateReconcileOutput, signal: AbortSignal.timeout(30_000) });
+      if (launchedThreadId) {
+        if (!attempt) throw new Error("This automatic start has no Spawn Gate reservation proving that child; resolve it with --not-launched if nothing started.");
+        if (before.autoAttachBlocked) throw new Error(`Cannot attach ${launchedThreadId}: ${before.autoAttachBlocked}. Archive or delete that child and resolve with --stopped ${launchedThreadId}.`);
+        if (attempt.threadId && attempt.threadId !== launchedThreadId) throw new Error(`Spawn Gate's reservation is bound to ${attempt.threadId}, not ${launchedThreadId}.`);
+        if (before.threadId && before.threadId !== launchedThreadId) throw new Error(`This start names ${before.threadId}, not ${launchedThreadId}.`);
+        const rec = await withExpectedGateChild(db, attempt.attemptId, launchedThreadId, "child_confirmed", () => reconcileGate(attempt));
+        if (rec.status === "held") throw new Error(rec.message);
+        if (rec.threadId !== launchedThreadId || rec.status !== "attached") throw new Error(`Spawn Gate did not attach ${launchedThreadId} (${rec.status}, ${rec.threadId ?? "no child"}).`);
+        publish(taskId, before.projectId);
+        return { scheduledStart: toInfo(db, getStart(db, before.id)!) };
+      }
+      if (stoppedThreadId) {
+        if (!attempt) throw new Error("This automatic start has no Spawn Gate reservation to verify the stopped child.");
+        if (attempt.threadId && attempt.threadId !== stoppedThreadId) throw new Error(`Spawn Gate's reservation is bound to ${attempt.threadId}, not ${stoppedThreadId}.`);
+        if (before.threadId && before.threadId !== stoppedThreadId) throw new Error(`This start names ${before.threadId}, not ${stoppedThreadId}.`);
+        const rec = await withExpectedGateChild(db, attempt.attemptId, stoppedThreadId, "child_stopped", () => reconcileGate(attempt));
+        if (rec.status === "held") throw new Error(rec.message);
+        const after = getAttemptByLaunch(db, before.launchId!);
+        if (rec.status !== "released" || rec.threadId !== stoppedThreadId || !after || after.state !== "released" || after.outcomeCause !== "child_stopped" || after.threadId !== stoppedThreadId)
+          throw new Error(`Child ${stoppedThreadId} was not confirmed stopped (${after?.state ?? "missing"}).`);
+        publish(taskId, before.projectId);
+        return { scheduledStart: toInfo(db, getStart(db, before.id)!) };
+      }
+      if (before.threadId || attempt?.threadId)
+        throw new Error(`Cannot resolve as --not-launched: child session ${before.threadId ?? attempt?.threadId} is already bound to this attempt.`);
+      if (attempt) {
+        if (attempt.state === "released" && attempt.outcomeCause === "no_start" && attempt.threadId === null) {
+          store.transaction(() => {
+            const freshStart = getStart(db, before.id);
+            const freshAttempt = before.launchId ? getAttemptByLaunch(db, before.launchId) : undefined;
+            if (!freshStart || freshStart.state !== "unknown" || freshStart.threadId || !freshAttempt || freshAttempt.state !== "released" || freshAttempt.outcomeCause !== "no_start" || freshAttempt.threadId !== null)
+              throw new Error("The start or reservation changed while resolving.");
+            settleAutoNotLaunched(db, freshStart.id, actor);
+          });
+        } else if (isUnresolved(attempt.state)) {
+          const rec = await reconcileGate(attempt);
+          if (rec.status === "held") throw new Error(rec.message);
+          const after = getAttemptByLaunch(db, before.launchId!);
+          if (!after || after.state !== "released" || after.outcomeCause !== "no_start" || after.threadId !== null)
+            throw new Error(`Cannot resolve as --not-launched: Spawn Gate reconciled ${after?.state ?? rec.status}${after?.threadId ? ` (child ${after.threadId})` : ""}.`);
+        } else {
+          throw new Error(`Cannot resolve as --not-launched: Spawn Gate reservation is ${attempt.state}.`);
+        }
+      } else {
+        store.transaction(() => {
+          const freshStart = getStart(db, before.id);
+          if (!freshStart || freshStart.state !== "unknown" || freshStart.threadId) throw new Error("The start changed while resolving.");
+          if (freshStart.launchId && getAttemptByLaunch(db, freshStart.launchId))
+            throw new Error("A Spawn Gate reservation now exists for this launch; reconcile through Spawn Gate first.");
+          settleAutoNotLaunched(db, freshStart.id, actor);
+        });
+      }
+      publish(taskId, before.projectId);
+      return { scheduledStart: toInfo(db, getStart(db, before.id)!) };
     },
     getScheduledStart({ taskId }) {
       const start = currentStart(db, taskId);
@@ -391,7 +464,7 @@ async function reconcile(bb: BbPluginApi, db: Database, start: ScheduledStart): 
 
 /** A launched session joins the card (a Spawn Gate one is not attached by the launch itself); retried on every sweep until it does. */
 async function attachLaunched(bb: BbPluginApi, store: TasksApiStore, db: Database): Promise<void> {
-  for (const row of db.prepare<[], Parameters<typeof toStart>[0]>("SELECT * FROM scheduled_starts WHERE state='launched' AND attached=0 AND thread_id IS NOT NULL").all()) {
+  for (const row of db.prepare<[], Parameters<typeof toStart>[0]>("SELECT * FROM scheduled_starts WHERE state='launched' AND attached=0 AND thread_id IS NOT NULL AND COALESCE(origin,'')<>'auto_unassigned'").all()) {
     const start = toStart(row);
     const claim = () => db.prepare<[string, string, string]>("UPDATE scheduled_starts SET attached=1 WHERE id=? AND task_id=? AND thread_id=? AND state='launched' AND attached=0").run(start.id, start.taskId, start.threadId!).changes === 1;
     const comment = () => cardComment(db, start.taskId, `A session ${start.threadId} was launched for this card, but the card changed in the queue meanwhile, so it was not attached or moved; check that session.`, new Date().toISOString());

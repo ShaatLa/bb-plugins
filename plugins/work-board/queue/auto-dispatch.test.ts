@@ -318,43 +318,55 @@ describe("competing for the last slot", () => {
 describe("the reminders next to the dispatcher", () => {
   const toManager = (f: ReturnType<typeof autoFixture>) => f.threads.requests.filter((request) => request.threadId === MANAGER && request.text.includes("can start")).length + f.threads.rows.filter((row) => row.threadId === MANAGER && f.threads.text(row).includes("can start")).length;
 
-  it("sends no ready reminder for a card the dispatcher starts, and keeps the manual reminder for a card that needs a manual start", async () => {
+  it("keeps manual reminders in remind mode, and suppresses START_QUEUE reminders in auto mode while launching unassigned cards", async () => {
     const f = autoFixture();
     f.limit(null);
+    f.world.capability = "present";
+    f.harness.sdk.stub("hosts.list", async () => [{ id: "host_a", name: "Example Mac", status: "connected", lifecycle: { phase: "active" } }]);
     const [lead, leadless] = [f.card("Lead", "todo"), f.card("Leadless", "todo")];
     await f.addLead(lead, LEAD_A);
-    // With the switch off the manager is reminded, as before.
-    await f.sweep();
-    expect(toManager(f)).toBeGreaterThan(0);
-    const before = toManager(f);
-    // On: the lead's card is started by the dispatcher and not announced again; a card with no lead and no limit is still a manual start.
-    f.auto(true);
     await f.addLeadless(leadless);
+    // In remind mode the manager is reminded for both lanes.
+    await f.sweep();
+    const remindedBefore = toManager(f);
+    expect(remindedBefore).toBeGreaterThan(0);
+    // In auto mode: the lead's card goes to its lead, the leadless card launches via Spawn Gate (in a new lead session), and no reminder is sent.
+    let spawnedIdx = 0;
+    f.world.startV2 = async (input) => {
+      const threadId = `thr_auto_${++spawnedIdx}`;
+      f.hosts.set(threadId, { parent: input.parentThreadId });
+      const res = await f.gateCall("activeCards.reserve.v1", {
+        attemptId: `att_${input.workBoardLaunchId}`, taskId: leadless.id, bbProjectId: input.projectId,
+        parentThreadId: input.parentThreadId, role: "lead", workBoardLaunchId: input.workBoardLaunchId,
+      });
+      await f.gateCall("activeCards.settle.v1", {
+        attemptId: res.attemptId, reservationId: res.reservationId, outcome: "child_confirmed", threadId,
+      });
+      return { outcome: "success", result: { dryRun: false, threadId } };
+    };
+    f.auto(true);
     await f.sweep();
     expect(f.sentTo(LEAD_A)).toBe(1);
-    expect(toManager(f)).toBeGreaterThan(before);
-    const waiting = (await f.call("queueList", { projectId: f.tracker.id, start: true })).queues[0].entries[0].waiting;
-    expect(waiting.reason).not.toBe("auto_start");
+    expect(f.launches()).toHaveLength(1);
+    expect(toManager(f)).toBe(remindedBefore);
+    expect(f.queued()).toEqual([{ task_id: lead.id, thread_id: LEAD_A }]);
   });
 
-  it("keeps a card with no lead in its place for a manual Start, whatever the project could launch, and still sends the lead's card below it", async () => {
+  it("holds an unready unassigned head in its place and still lets a lower-ranked existing-lead card start", async () => {
     const f = autoFixture();
     f.limit(3);
-    f.world.capability = "present";
+    f.world.capability = "absent";
+    f.harness.sdk.stub("hosts.list", async () => [{ id: "host_a", name: "Example Mac", status: "connected", lifecycle: { phase: "active" } }]);
     f.auto(true);
     const [leadless, lead] = [f.card("Leadless", "todo"), f.card("Lead", "todo")];
     await f.addLeadless(leadless); await f.addLead(lead, LEAD_A);
     const stay = currentStay(f.db, leadless.id)?.stay;
     await f.sweep(); await f.sweep();
-    // Nothing was launched, scheduled or asked of Spawn Gate for it; it kept its rank, stay and place, and the lead's card went to its lead.
     expect(f.launches()).toHaveLength(0);
-    expect(f.world.starts).toEqual([]);
-    expect(f.db.prepare<[], { n: number }>("SELECT count(*) AS n FROM scheduled_starts").get()!.n).toBe(0);
     expect(currentStay(f.db, leadless.id)?.stay).toBe(stay);
     expect(f.queued()[0]).toEqual({ task_id: leadless.id, thread_id: "start" });
     expect(f.sentTo(LEAD_A)).toBe(1);
-    // The manual Start is untouched: it still launches the card itself.
     const waiting = (await f.call("queueList", { projectId: f.tracker.id, start: true })).queues[0].entries[0].waiting;
-    expect(waiting.reason).not.toBe("auto_start");
+    expect(waiting.reason).toBe("auto_gate_wait");
   });
 });

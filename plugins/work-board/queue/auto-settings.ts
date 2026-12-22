@@ -4,21 +4,38 @@ import { queueMode } from "./store";
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
 /**
- * The per-project opt-in for automatic start of the first eligible card of the project queue. It is a boolean in its own table (no row is off, the default for every
- * project), local to the installed tracker and not part of an archive export. `queueMode` still decides whether the manual queues exist; automatic dispatch needs both.
+ * The per-project queue dispatch mode: `remind` (default when absent) reminds the manager for ready cards,
+ * while `auto` dispatches ready cards to their existing lead or launches the first eligible unassigned card
+ * in a new lead session. Stored locally to the installed tracker and excluded from archive exports.
  */
+export const QUEUE_DISPATCH_MODE_KEY = "queueDispatchMode";
+export const QUEUE_DISPATCH_MODES = ["remind", "auto"] as const;
+export type QueueDispatchMode = (typeof QUEUE_DISPATCH_MODES)[number];
+
+/** Compatibility alias for `queueDispatchMode` (`true` === `"auto"`, `false` === `"remind"`). */
 export const AUTO_DISPATCH_KEY = "queueAutoDispatch";
 
-export const autoDispatchSetting = (db: Database, projectId: string): boolean =>
-  db.prepare<[string], { enabled: number }>("SELECT enabled FROM queue_auto_dispatch WHERE project_id=?").get(projectId)?.enabled === 1;
+export const queueDispatchMode = (db: Database, projectId: string): QueueDispatchMode =>
+  db.prepare<[string], { mode: string }>("SELECT mode FROM queue_dispatch_modes WHERE project_id=?").get(projectId)?.mode === "auto" ? "auto" : "remind";
 
-/** Whether the dispatcher may send or launch for the project now: the switch is on and the queue itself is on. */
-export const autoDispatchEnabled = (db: Database, projectId: string): boolean => autoDispatchSetting(db, projectId) && queueMode(db, projectId) === "on";
+export const autoDispatchSetting = (db: Database, projectId: string): boolean => queueDispatchMode(db, projectId) === "auto";
 
-/** Writes this one field. Only a boolean is accepted; the stored value is returned. */
+/** Whether automatic dispatch is active now: the dispatch mode is `auto` and the queue itself is `on`. */
+export const autoDispatchEnabled = (db: Database, projectId: string): boolean =>
+  queueDispatchMode(db, projectId) === "auto" && queueMode(db, projectId) === "on";
+
+/** Writes `queueDispatchMode` after validating against the supported values (`remind` or `auto`). */
+export function setQueueDispatchMode(db: Database, projectId: string, value: unknown): QueueDispatchMode {
+  if (value !== "remind" && value !== "auto") throw new Error(`${QUEUE_DISPATCH_MODE_KEY} must be remind or auto`);
+  db.prepare<[string, string, string]>(
+    "INSERT INTO queue_dispatch_modes(project_id, mode, changed_at) VALUES (?,?,?) ON CONFLICT(project_id) DO UPDATE SET mode=excluded.mode, changed_at=excluded.changed_at",
+  ).run(projectId, value, new Date().toISOString());
+  return value;
+}
+
+/** Compatibility write for `queueAutoDispatch`: maps boolean `true`/`false` to `auto`/`remind`. */
 export function setAutoDispatch(db: Database, projectId: string, value: unknown): boolean {
   if (typeof value !== "boolean") throw new Error(`${AUTO_DISPATCH_KEY} must be true or false`);
-  db.prepare<[string, number, string]>("INSERT INTO queue_auto_dispatch(project_id, enabled, changed_at) VALUES (?,?,?) ON CONFLICT(project_id) DO UPDATE SET enabled=excluded.enabled, changed_at=excluded.changed_at")
-    .run(projectId, value ? 1 : 0, new Date().toISOString());
+  setQueueDispatchMode(db, projectId, value ? "auto" : "remind");
   return value;
 }

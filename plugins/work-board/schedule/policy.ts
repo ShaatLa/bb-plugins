@@ -9,22 +9,31 @@ export class PolicyReadError extends Error {
   constructor(cause: unknown) { super(`could not read the Spawn Gate launch policy (${errorMessage(cause)}); try again`); this.name = "PolicyReadError"; }
 }
 const READ_TIMEOUT_MS = 10_000;
-const gateConfig = z.object({ enabled: z.boolean(), method: z.enum(["script", "card", "instruction"]) }).passthrough();
+const gateConfig = z.object({ enabled: z.boolean(), method: z.enum(["script", "card", "instruction"]), machine: z.string().optional() }).passthrough();
+
+/**
+ * How the bb project's sessions are launched and which machine (if any) Spawn Gate pins:
+ * `spawn_gate` when Spawn Gate is enabled in Script or Card mode, else `preset`
+ * (Spawn Gate absent, off or in instruction mode). A failed or unreadable answer throws, never falls back to a preset.
+ */
+export async function resolveGatePolicy(bb: BbPluginApi, bbProjectId: string): Promise<{ mode: StartMode; machine: string }> {
+  let installed: boolean;
+  try {
+    installed = (await bb.sdk.plugins.list({ signal: AbortSignal.timeout(READ_TIMEOUT_MS) })).plugins.some((plugin) => plugin.id === GATE_PLUGIN_ID && plugin.enabled);
+  } catch (error) { throw new PolicyReadError(error); }
+  if (!installed) return { mode: "preset", machine: "" };
+  try {
+    const config = await bb.sdk.plugins.callRpc({ pluginId: GATE_PLUGIN_ID, method: "config.get", input: { projectId: bbProjectId }, outputSchema: gateConfig, signal: AbortSignal.timeout(READ_TIMEOUT_MS) });
+    return { mode: config.enabled && config.method !== "instruction" ? "spawn_gate" : "preset", machine: (config.machine ?? "").trim() };
+  } catch (error) { throw new PolicyReadError(error); }
+}
 
 /**
  * How the bb project's sessions are launched: `spawn_gate` when Spawn Gate is enabled in Script or Card mode, else `preset`
  * (Spawn Gate absent, off or in instruction mode). A failed or unreadable answer throws, never falls back to a preset.
  */
 export async function resolveMode(bb: BbPluginApi, bbProjectId: string): Promise<StartMode> {
-  let installed: boolean;
-  try {
-    installed = (await bb.sdk.plugins.list({ signal: AbortSignal.timeout(READ_TIMEOUT_MS) })).plugins.some((plugin) => plugin.id === GATE_PLUGIN_ID && plugin.enabled);
-  } catch (error) { throw new PolicyReadError(error); }
-  if (!installed) return "preset";
-  try {
-    const config = await bb.sdk.plugins.callRpc({ pluginId: GATE_PLUGIN_ID, method: "config.get", input: { projectId: bbProjectId }, outputSchema: gateConfig, signal: AbortSignal.timeout(READ_TIMEOUT_MS) });
-    return config.enabled && config.method !== "instruction" ? "spawn_gate" : "preset";
-  } catch (error) { throw new PolicyReadError(error); }
+  return (await resolveGatePolicy(bb, bbProjectId)).mode;
 }
 
 const startOutput = z.object({ dryRun: z.boolean(), threadId: z.string().optional() }).passthrough();
@@ -41,7 +50,7 @@ const startV2Output = z.union([
  * Spawn Gate's `start.v2` for a start of a project with an active-card limit: the same input as `start`, plus the id of the Work Board launch row it was claimed under, so
  * Spawn Gate maps one launch to one attempt. A refusal is confirmed before anything minted; anything thrown may have started a session.
  */
-export async function callStartV2(bb: BbPluginApi, input: { projectId: string; parentThreadId: string; args: string[]; dryRun: false; workBoardLaunchId: string }) {
+export async function callStartV2(bb: BbPluginApi, input: { projectId: string; parentThreadId: string; args: string[]; dryRun: false; workBoardLaunchId: string; machine?: string }) {
   return bb.sdk.plugins.callRpc({ pluginId: GATE_PLUGIN_ID, method: "start.v2", input, outputSchema: startV2Output });
 }
 

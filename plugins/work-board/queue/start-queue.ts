@@ -19,7 +19,8 @@ import { inspectStartEligibility, removeStartedStartQueueCard } from "./start-el
 import { currentStay, managerOf, queuePhase, START_QUEUE, zoneOf } from "./store";
 import { inFlightQueueStart, unsettledQueueDelivery, unsettledText } from "./queue-starts";
 import { autoDispatchEnabled } from "./auto-settings";
-import { autoCardBlock } from "./auto-eligibility";
+import { autoCardBlock, unassignedCandidateSkip, unassignedHeadHold } from "./auto-eligibility";
+import { prepareUnassignedBuilderArgs, resolveAutoPlacement, verifyAutoManager } from "./auto-unassigned";
 import { repeatOn } from "./reminder-settings";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
@@ -59,7 +60,7 @@ export function queueCards(db: Database, projectId: string, owner: string): Star
 /** The first card with every predecessor Done, no active scheduled start and no hold of the owner's Recap approval; the others keep their place and show why they wait. */
 export const startQueueHead = (cards: readonly StartQueueCard[]) => cards.find((card) => !card.blockedBy.length && !card.scheduledAt && !card.recapHold);
 
-export type WaitingReason = "blocked" | "recap_approval" | "scheduled" | "behind_head" | "project_limit" | "capacity_full" | "capacity_unknown" | "no_manager" | "no_live_manager" | "ready" | "reminding" | "reminder_failed" | "reminded" | "reminder_unconfirmed" | "reminder_on_card" | "auto_start" | "delivery_held";
+export type WaitingReason = "blocked" | "recap_approval" | "scheduled" | "behind_head" | "project_limit" | "capacity_full" | "capacity_unknown" | "no_manager" | "no_live_manager" | "ready" | "reminding" | "reminder_failed" | "reminded" | "reminder_unconfirmed" | "reminder_on_card" | "auto_start" | "auto_launching" | "auto_retry_wait" | "auto_refused" | "auto_reconcile" | "auto_manager_wait" | "auto_gate_wait" | "delivery_held";
 export interface Waiting { reason: WaitingReason; detail: string; readAt?: string; blockers?: StartQueueCard["blockedBy"] }
 
 function blockedWaiting(blockers: StartQueueCard["blockedBy"]): Waiting {
@@ -87,52 +88,151 @@ function reminderLine(row: ReminderState): { reason: WaitingReason; detail: stri
 /** Why each card of the project's start queue is not started yet. Capacity belongs to the machine, so only the head carries it. */
 export async function startQueueWaiting(bb: BbPluginApi, projectId: string, store?: TasksApiStore): Promise<Map<string, Waiting>> {
   const db = bb.storage.database();
-  const cards = startQueueCards(db, projectId), head = startQueueHead(cards);
+  const cards = startQueueCards(db, projectId);
   const result = new Map<string, Waiting>();
+  const auto = autoDispatchEnabled(db, projectId);
+
+  if (!auto) {
+    // Even when automatic dispatch is disabled, surface any still-unresolved automatic attempt on its card.
+    for (const card of cards) {
+      const autoActive = activeStart(db, card.taskId);
+      if (autoActive?.origin === "auto_unassigned") {
+        const hold = unassignedHeadHold(db, card.taskId, card.stayId);
+        if (hold?.kind === "launching") { result.set(card.taskId, { reason: "auto_launching", detail: "launching a new lead session" }); continue; }
+        if (hold?.kind === "reconcile") { result.set(card.taskId, { reason: "auto_reconcile", detail: hold.detail }); continue; }
+      }
+    }
+    const head = startQueueHead(cards);
+    for (const card of cards) {
+      if (result.has(card.taskId)) continue;
+      if (card.blockedBy.length) result.set(card.taskId, blockedWaiting(card.blockedBy));
+      else if (card.recapHold) result.set(card.taskId, { reason: "recap_approval", detail: card.recapHold });
+      else if (card.scheduledAt) result.set(card.taskId, { reason: "scheduled", detail: `scheduled for ${formatStartTime(card.scheduledAt)}: it starts in a new session then` });
+      else if (head && card.taskId !== head.taskId) result.set(card.taskId, { reason: "behind_head", detail: `waiting behind ${head.key}` });
+    }
+    if (!head || result.has(head.taskId)) return result;
+    const proof = await inspectStartEligibility(bb, head.taskId);
+    const stillQueued = () => {
+      const stay = currentStay(db, head.taskId);
+      return stay?.threadId === START_QUEUE && stay.stay === head.stayId;
+    };
+    if (!stillQueued()) return result;
+    const row = reminderOf(db, head.taskId, head.stayId);
+    if (proof.kind !== "waiting" || !proof.current()) {
+      if (proof.kind === "started" && proof.current()) return result;
+      if (row) {
+        const previous = reminderLine(row);
+        result.set(head.taskId, { reason: previous.reason, detail: `${previous.detail.replace(/^ready — /, "")}; checking the attached sessions` });
+      }
+      return result;
+    }
+    // The project's active-card limit comes before the machine's thread capacity: they are different limits, and the head that needs a new slot waits for the project first.
+    const hostFacts = row ? {} : await hostOf(bb, store, projectId);
+    const projectLimit = row ? null : projectHold(db, head.taskId, hostFacts.facts, hostFacts.verified);
+    if (projectLimit) {
+      if (proof.current() && stillQueued()) result.set(head.taskId, { reason: "project_limit", detail: holdText(projectLimit.occupied, projectLimit.limit, projectLimit.unproven), readAt: new Date().toISOString() });
+      return result;
+    }
+    const capacity = await hostCapacity(bb, projectId);
+    const host = capacity.hostName ?? capacity.hostId ?? "the host";
+    const capacityText = capacity.state === "unknown" ? `machine capacity unknown: ${capacity.reason}` : capacity.state === "full" ? `machine capacity full on ${host} (${room(capacity)} threads)` : `machine capacity: ${host} has room (${room(capacity)} threads)`;
+    let waiting: Waiting;
+    if (row) { const line = reminderLine(row); waiting = { reason: line.reason, detail: `${line.detail}; ${capacityText}` }; }
+    else if (capacity.state !== "free") waiting = { reason: capacity.state === "full" ? "capacity_full" : "capacity_unknown", detail: capacityText };
+    else {
+      // Liveness is read as the reminder's delivery reads it: the manager thread itself, never an ancestor; a failed read says nothing.
+      const manager = await liveManager(bb, db, projectId).catch(() => ({ state: "live" as const }));
+      waiting = manager.state === "none" ? { reason: "no_manager", detail: "No manager to remind" }
+        : manager.state === "gone" ? { reason: "no_live_manager", detail: "ready — no live manager: the reminder will be written on the card" }
+        : { reason: "ready", detail: `ready — ${capacityText}` };
+    }
+    if (proof.current() && stillQueued())
+      result.set(head.taskId, { ...waiting, readAt: capacity.readAt });
+    return result;
+  }
+
+  // Automatic mode: same candidate rules as selectAndStart (exempting Recap checks, skipping closed/work/assigned/blocked/paused/question/scheduled).
+  const nowMs = Date.now();
+  let head: StartQueueCard | undefined;
+  const candidateProofs = new Map<string, Extract<Awaited<ReturnType<typeof inspectStartEligibility>>, { kind: "waiting" }>>();
   for (const card of cards) {
-    if (card.blockedBy.length) result.set(card.taskId, blockedWaiting(card.blockedBy));
-    else if (card.recapHold) result.set(card.taskId, { reason: "recap_approval", detail: card.recapHold });
-    else if (card.scheduledAt) result.set(card.taskId, { reason: "scheduled", detail: `scheduled for ${formatStartTime(card.scheduledAt)}: it starts in a new session then` });
-    else if (head && card.taskId !== head.taskId) result.set(card.taskId, { reason: "behind_head", detail: `waiting behind ${head.key}` });
+    const skip = unassignedCandidateSkip(db, card.taskId, { nowMs });
+    if (skip) {
+      if (card.blockedBy.length) result.set(card.taskId, blockedWaiting(card.blockedBy));
+      else if (card.scheduledAt) result.set(card.taskId, { reason: "scheduled", detail: `scheduled for ${formatStartTime(card.scheduledAt)}: it starts in a new session then` });
+      // Even if a skipped card has an unresolved auto attempt (e.g., it was closed/paused during reconciliation), keep the reconciliation hold visible.
+      const hold = unassignedHeadHold(db, card.taskId, card.stayId, nowMs);
+      if (hold?.kind === "launching") result.set(card.taskId, { reason: "auto_launching", detail: "launching a new lead session" });
+      else if (hold?.kind === "reconcile") result.set(card.taskId, { reason: "auto_reconcile", detail: hold.detail });
+      continue;
+    }
+    if (!head) {
+      const hold = unassignedHeadHold(db, card.taskId, card.stayId, nowMs);
+      if (hold) {
+        head = card;
+        continue;
+      }
+      const proof = await inspectStartEligibility(bb, card.taskId);
+      if (proof.kind === "started") continue;
+      head = card;
+      if (proof.kind === "waiting" && proof.current()) candidateProofs.set(card.taskId, proof);
+    } else {
+      result.set(card.taskId, { reason: "behind_head", detail: `waiting behind ${head.key}` });
+    }
   }
   if (!head) return result;
-  const proof = await inspectStartEligibility(bb, head.taskId);
   const stillQueued = () => {
     const stay = currentStay(db, head.taskId);
     return stay?.threadId === START_QUEUE && stay.stay === head.stayId;
   };
   if (!stillQueued()) return result;
-  const row = reminderOf(db, head.taskId, head.stayId);
-  if (proof.kind !== "waiting" || !proof.current()) {
-    if (proof.kind === "started" && proof.current()) return result;
-    if (row) {
-      const previous = reminderLine(row);
-      result.set(head.taskId, { reason: previous.reason, detail: `${previous.detail.replace(/^ready — /, "")}; checking the attached sessions` });
-    }
+
+  const hold = unassignedHeadHold(db, head.taskId, head.stayId, nowMs);
+  if (hold) {
+    if (hold.kind === "launching") result.set(head.taskId, { reason: "auto_launching", detail: "launching a new lead session" });
+    else if (hold.kind === "reconcile") result.set(head.taskId, { reason: "auto_reconcile", detail: hold.detail });
+    else if (hold.kind === "retry_wait") result.set(head.taskId, { reason: "auto_retry_wait", detail: `retrying automatic start at ${formatStartTime(hold.retryAfter)}: ${hold.reason}` });
+    else result.set(head.taskId, { reason: "auto_refused", detail: `automatic start refused: ${hold.reason}` });
     return result;
   }
-  // The project's active-card limit comes before the machine's thread capacity: they are different limits, and the head that needs a new slot waits for the project first.
-  const hostFacts = row ? {} : await hostOf(bb, store, projectId);
-  const projectLimit = row ? null : projectHold(db, head.taskId, hostFacts.facts, hostFacts.verified);
+
+  const proof = candidateProofs.get(head.taskId);
+  if (!proof || !proof.current()) {
+    result.set(head.taskId, { reason: "auto_gate_wait", detail: "checking attached sessions before automatic start" });
+    return result;
+  }
+
+  const hostFacts = await hostOf(bb, store, projectId);
+  const projectLimit = projectHold(db, head.taskId, hostFacts.facts, hostFacts.verified);
   if (projectLimit) {
     if (proof.current() && stillQueued()) result.set(head.taskId, { reason: "project_limit", detail: holdText(projectLimit.occupied, projectLimit.limit, projectLimit.unproven), readAt: new Date().toISOString() });
     return result;
   }
-  const capacity = await hostCapacity(bb, projectId);
-  const host = capacity.hostName ?? capacity.hostId ?? "the host";
-  const capacityText = capacity.state === "unknown" ? `machine capacity unknown: ${capacity.reason}` : capacity.state === "full" ? `machine capacity full on ${host} (${room(capacity)} threads)` : `machine capacity: ${host} has room (${room(capacity)} threads)`;
-  let waiting: Waiting;
-  if (row) { const line = reminderLine(row); waiting = { reason: line.reason, detail: `${line.detail}; ${capacityText}` }; }
-  else if (capacity.state !== "free") waiting = { reason: capacity.state === "full" ? "capacity_full" : "capacity_unknown", detail: capacityText };
-  else {
-    // Liveness is read as the reminder's delivery reads it: the manager thread itself, never an ancestor; a failed read says nothing.
-    const manager = await liveManager(bb, db, projectId).catch(() => ({ state: "live" as const }));
-    waiting = manager.state === "none" ? { reason: "no_manager", detail: "No manager to remind" }
-      : manager.state === "gone" ? { reason: "no_live_manager", detail: "ready — no live manager: the reminder will be written on the card" }
-      : { reason: "ready", detail: `ready — ${capacityText}` };
+
+  const bbProjectId = db.prepare<[string], { id: string | null }>("SELECT linked_bb_project_id AS id FROM projects WHERE id=?").get(projectId)?.id ?? null;
+  const manager = await verifyAutoManager(bb, db, projectId, bbProjectId);
+  if (!manager.ok) {
+    if (proof.current() && stillQueued()) result.set(head.taskId, { reason: "auto_manager_wait", detail: `waiting for project manager: ${manager.reason}` });
+    return result;
   }
-  if (proof.current() && stillQueued())
-    result.set(head.taskId, { ...waiting, readAt: capacity.readAt });
+
+  const argsResult = prepareUnassignedBuilderArgs(db, projectId, head.key);
+  if (!argsResult.ok) {
+    if (proof.current() && stillQueued()) result.set(head.taskId, { reason: "auto_gate_wait", detail: argsResult.reason });
+    return result;
+  }
+
+  const placement = await resolveAutoPlacement(bb, db, projectId, { fresh: false, nowMs });
+  if (!proof.current() || !stillQueued()) return result;
+  if (placement.kind === "gate_wait") {
+    result.set(head.taskId, { reason: "auto_gate_wait", detail: placement.reason });
+  } else if (placement.kind === "capacity_full") {
+    result.set(head.taskId, { reason: "capacity_full", detail: `machine capacity full on ${placement.hostName} (${room(placement.capacity)} threads)`, readAt: placement.capacity.readAt });
+  } else if (placement.kind === "capacity_unknown") {
+    result.set(head.taskId, { reason: "capacity_unknown", detail: `machine capacity unknown: ${placement.reason}`, ...(placement.capacity?.readAt ? { readAt: placement.capacity.readAt } : {}) });
+  } else {
+    result.set(head.taskId, { reason: "auto_start", detail: `ready — starts automatically in a new lead session on ${placement.hostName} (${room(placement.capacity)} threads)`, readAt: placement.capacity.readAt });
+  }
   return result;
 }
 
@@ -243,9 +343,9 @@ export async function startCommand(bb: BbPluginApi, projectId: string, key: stri
 function reminderIsStale(db: Database, row: ReminderRow): boolean {
   // A project that repeats its reminders is told by one digest: a per-stay reminder not yet read by the manager is withdrawn.
   if (repeatOn(db, row.project_id)) return true;
+  // When automatic dispatch is active (`auto` + queue on), both lead and start-queue reminders are obsolete.
+  if (autoDispatchEnabled(db, row.project_id)) return true;
   const card = row.task_id, executor = detailOf(row).executor;
-  // A lead's reminder that was not read yet is obsolete once automatic start is on: the dispatcher sends the card itself.
-  if (executor && autoDispatchEnabled(db, row.project_id)) return true;
   if (executor) {
     // A lead's reminder is true while the card is still that lead's first card, in the same stay, and still can start.
     const place = db.prepare<[string, string], { project_id: string }>("SELECT project_id FROM task_queue WHERE task_id=? AND thread_id=?").get(card, executor);
@@ -379,7 +479,7 @@ export function sweepStartQueues(bb: BbPluginApi, onChanged: (projectId: string,
           if (removeStartedStartQueueCard(db, card.taskId, card.stayId, proof)) onChanged(projectId, card.taskId);
         }
         const head = startQueueHead(startQueueCards(db, projectId));
-        if (!head || !managerOf(db, projectId) || repeatOn(db, projectId)) { unknownSince.delete(projectId); continue; }
+        if (!head || !managerOf(db, projectId) || repeatOn(db, projectId) || autoDispatchEnabled(db, projectId)) { unknownSince.delete(projectId); continue; }
         const proof = await inspectStartEligibility(bb, head.taskId);
         if (proof.kind !== "waiting" || !proof.current()) continue;
         const host = await hostOf(bb, store, projectId);

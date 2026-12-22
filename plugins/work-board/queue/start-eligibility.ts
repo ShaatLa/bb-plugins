@@ -61,6 +61,12 @@ export function removeStartedStartQueueCard(db: Database, taskId: string, stay: 
   return db.transaction(() => {
     const position = rowOf(db, taskId);
     if (position?.thread_id !== START_QUEUE || (currentStay(db, taskId)?.stay ?? null) !== stay || !proof.current()) return false;
+    // Never remove an in-flight or held automatic unassigned stay based on discovered names, roleless links or inferred workers: only gate-confirmed lead settlement removes it.
+    const autoHeld = db.prepare<[string, string, string], { one: number }>(
+      `SELECT 1 AS one FROM scheduled_starts WHERE task_id=? AND origin='auto_unassigned' AND state IN ('launching','unknown')
+       UNION ALL SELECT 1 FROM active_card_gate_attempts WHERE task_id=? AND state IN ('reserved','unknown','attachment_pending') AND launch_id IN (SELECT launch_id FROM scheduled_starts WHERE task_id=? AND origin='auto_unassigned') LIMIT 1`,
+    ).get(taskId, taskId, taskId);
+    if (autoHeld) return false;
     leaveQueue(db, taskId, { actor: "Work Board", cause: proof.cause });
     return true;
   })();

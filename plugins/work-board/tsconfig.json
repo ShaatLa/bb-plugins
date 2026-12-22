@@ -16,6 +16,8 @@
       "node"
     ],
     "paths": {
+      "@get-bb/plugin-sdk": ["./node_modules/@get-bb/plugin-sdk"],
+      "zod": ["./node_modules/zod"],
       "@/*": [
         "./ui/*"
       ]

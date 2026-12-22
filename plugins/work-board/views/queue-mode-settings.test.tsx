@@ -219,7 +219,7 @@ it("shows the verdict steering switch off by default and writes the one-key sett
   }
 });
 
-it("shows Automatically start queued cards off by default, saves only that field on change and keeps the stored value when the write fails", async () => {
+it("shows Queue dispatch mode as Remind the manager by default, saves only that field on change and keeps the stored value when the write fails", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {
     const store = createStore(bb);
@@ -230,27 +230,30 @@ it("shows Automatically start queued cards off by default, saves only that field
     let fail = true;
     const settings = renderSlot(app.settingsSections[0]!, {}, {
       rpc: Object.fromEntries(Object.keys(tasksRpcContract).map((method) => [method, (input: unknown) => {
-        if (method === "config.set" && (input as { key?: string }).key === "queueAutoDispatch" && fail) { fail = false; throw new Error("save unavailable"); }
+        if (method === "config.set" && (input as { key?: string }).key === "queueDispatchMode" && fail) { fail = false; throw new Error("save unavailable"); }
         return harness.callRpc(method, input);
       }])),
       sdk: { threads: { list: async () => [] } },
     });
-    const control = await settings.findByRole("switch", { name: "Automatically start queued cards" });
+    const control = await settings.findByRole("combobox", { name: "Queue dispatch mode" });
     await waitFor(() => expect(control).toHaveProperty("disabled", false));
-    expect(control.getAttribute("aria-checked")).toBe("false");
-    expect(settings.getByText("When a slot is free, send the next card to its lead.")).toBeTruthy();
-    // A failed write is shown in the row and the switch keeps the stored value.
+    expect(control.textContent).toContain("Remind the manager");
+    expect(settings.getByText("Choose whether ready queued cards remind the manager or start automatically.")).toBeTruthy();
+    // A failed write is shown in the row and the select keeps the stored value.
     fireEvent.click(control);
+    fireEvent.click(await settings.findByRole("option", { name: "Start automatically" }));
     await settings.findByText(/Failed: save unavailable/);
-    expect(control.getAttribute("aria-checked")).toBe("false");
+    expect(control.textContent).toContain("Remind the manager");
     fireEvent.click(control);
-    await waitFor(() => expect(settings.rpcCalls.filter((call) => call.method === "config.set")).toContainEqual({ method: "config.set", input: { projectId: project.id, key: "queueAutoDispatch", value: true } }));
-    await waitFor(() => expect(control.getAttribute("aria-checked")).toBe("true"));
+    fireEvent.click(await settings.findByRole("option", { name: "Start automatically" }));
+    await waitFor(() => expect(settings.rpcCalls.filter((call) => call.method === "config.set")).toContainEqual({ method: "config.set", input: { projectId: project.id, key: "queueDispatchMode", value: "auto" } }));
+    await waitFor(() => expect(control.textContent).toContain("Start automatically"));
     expect(settings.queryByText(/Failed: save unavailable/)).toBeNull();
     // The write is that one key of that one project: nothing else was written.
-    expect(settings.rpcCalls.filter((call) => ["config.set", "updateProject", "updateQueueMode"].includes(call.method) && (call.input as { key?: string }).key !== "queueAutoDispatch")).toEqual([]);
+    expect(settings.rpcCalls.filter((call) => ["config.set", "updateProject", "updateQueueMode"].includes(call.method) && (call.input as { key?: string }).key !== "queueDispatchMode")).toEqual([]);
+    expect(await harness.callRpc("config.get", { projectId: project.id, key: "queueDispatchMode" })).toEqual({ projectId: project.id, values: { queueDispatchMode: "auto" } });
     expect(await harness.callRpc("config.get", { projectId: project.id, key: "queueAutoDispatch" })).toEqual({ projectId: project.id, values: { queueAutoDispatch: true } });
-    expect(await harness.callRpc("config.get", { projectId: other.id, key: "queueAutoDispatch" })).toEqual({ projectId: other.id, values: { queueAutoDispatch: false } });
+    expect(await harness.callRpc("config.get", { projectId: other.id, key: "queueDispatchMode" })).toEqual({ projectId: other.id, values: { queueDispatchMode: "remind" } });
     expect(await harness.callRpc("config.get", { projectId: project.id, key: "queueMode" })).toEqual({ projectId: project.id, values: { queueMode: "on" } });
   } finally {
     await harness.dispose();

@@ -52,7 +52,7 @@ bb work-board create --project EXA --title "Nightly run" --start-at +6h --start-
   still apply). A refused launch is written on the card and the setter, else its nearest
   live parent, else the manager, is told once. Nothing is retried.
 - If the answer to the launch was lost, the start is `unknown`: a session may exist. Look
-  at the project's threads and run `schedule resolve KEY --launched thr_… | --not-launched`.
+  at the project's threads and run `schedule resolve KEY --launched thr_… | --stopped thr_… | --not-launched`. For an automatic start, `--stopped` requires the exact child archived or deleted and confirmed by the host; `--not-launched` requires proof no child exists.
   A new schedule on that card waits for the answer.
 - `schedule log [KEY] [--project P] [--json]` lists every schedule, change, cancel, launch,
   refusal and resolution. The card's comments carry the same events.
@@ -60,10 +60,7 @@ bb work-board create --project EXA --title "Nightly run" --start-at +6h --start-
 ## Project queue and Start now
 
 A project has one ordered queue of cards, numbered by project-wide rank. A card may name the lead
-it is queued for (`--thread`) or have none (`--start`). Nothing in the queue launches by itself.
-The project's manager (and the owner) order it. When a card with no lead is the first one that can
-start (every predecessor Done, no scheduled start) and the project's machine has room, the manager
-is reminded once.
+it is queued for (`--thread`) or have none (`--start`). The manager or owner orders it. In `remind` mode the manager is reminded when the unassigned head can start and the host has room; in `auto` mode Work Board starts it in a new lead session.
 
 ```sh
 bb work-board queue add EXA-1 --start [--position N]   # no lead: manager or owner only
@@ -86,15 +83,10 @@ bb work-board start EXA-1 --agent codex/gpt-5 --reasoning high   # a project wit
 
 ## Automatic start from the queue (opt-in, per project)
 
-`queueAutoDispatch` is a per-project boolean, off by default. Read it with
-`bb work-board config get queueAutoDispatch --project P` and switch it with
-`bb work-board config set queueAutoDispatch true|false --project P` (one field; `queueMode` still
-controls the manual queues, and both must be on for automatic start).
+`queueDispatchMode` is `remind` by default or `auto`: use `bb work-board config get queueDispatchMode --project P` and `config set queueDispatchMode auto --project P`. The compatibility alias `queueAutoDispatch` maps true to `auto` and false to `remind`. Automatic dispatch also requires `queueMode=on`.
 
-- When a slot is free, Work Board sends the first card in project-wide rank order that can start to
-  the lead it is queued for (the same start as the manual one). Only a card queued for an existing
-  lead is sent. A card with no lead keeps its rank and is never launched, reserved or scheduled
-  automatically: start it by hand with `bb work-board start KEY`, as before.
+- Work Board sends eligible cards to existing leads and starts the first eligible unassigned head through Spawn Gate as `--card KEY --role lead`, subject to project and machine capacity. A waiting unassigned head retains its place; existing leads below it can proceed.
+- Retryable refusals wait at least one minute; permanent refusals and unknown outcomes hold the stay. Inspect the waiting line and start log. Resolve only the exact authenticated child, using `--stopped` after positive host proof when attachment cannot finish.
 - A card whose lead already has an active card (or an earlier send to it still in flight or held)
   keeps its place and the next eligible card starts. A card with a pause, an open owner question, a
   Recap hold, a blocker, a scheduled start or an unresolved start is skipped.

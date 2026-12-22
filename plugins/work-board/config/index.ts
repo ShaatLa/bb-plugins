@@ -11,7 +11,7 @@ import { STALE_GIT_CONFIG, gitSyncConfigSchema, overlapEnabled } from "../shared
 import { ATTENTION_OWNER_ONLY } from "../shared/attention";
 import { pauseMode, setPauseMode } from "../pause/store";
 import { notifyQueueChanged, queueMode } from "../queue/store";
-import { AUTO_DISPATCH_KEY, autoDispatchSetting, setAutoDispatch } from "../queue/auto-settings";
+import { AUTO_DISPATCH_KEY, QUEUE_DISPATCH_MODE_KEY, autoDispatchSetting, queueDispatchMode, setAutoDispatch, setQueueDispatchMode } from "../queue/auto-settings";
 import { REMINDER_INTERVAL_KEY, REMINDER_KEYS, REMINDER_REPEAT_KEY, reminderSettings, setReminderInterval, setReminderRepeat } from "../queue/reminder-settings";
 import { startArgsSetting, DEFAULT_START_ARGS } from "../schedule/service";
 import { splitArgs } from "../schedule/when";
@@ -56,7 +56,7 @@ const ATTENTION_KEYS = ["attentionMode", "manager", "autoPause", "queueMode"];
 const START_ARGS_KEY = "scheduledStartArgs";
 // The project's limit on active cards (null is Off) and the revision the owner's write is checked against; the owner changes it in the settings or the top bar.
 const ACTIVE_LIMIT_KEY = "activeCardLimit";
-export const PROJECT_CONFIG_KEYS = [...Object.keys(PROJECT_KEYS), ...Object.keys(REPORT_KEYS), "reportTypes", "reportDeliveryModes", "dodEnabled", ...ATTENTION_KEYS, AUTO_DISPATCH_KEY, "sessionRoleInstructions", START_ARGS_KEY, ...REMINDER_KEYS, WNS_MODE_KEY, EXECUTOR_HOLDER_ROLES, ...Object.keys(PR_EVENT_KEYS), SESSION_ROLES_KEY, `${SESSION_ROLES_KEY}Revision`, ACTIVE_LIMIT_KEY, `${ACTIVE_LIMIT_KEY}Revision`, ...GIT_KEYS.map((key) => `git.${key}`)];
+export const PROJECT_CONFIG_KEYS = [...Object.keys(PROJECT_KEYS), ...Object.keys(REPORT_KEYS), "reportTypes", "reportDeliveryModes", "dodEnabled", ...ATTENTION_KEYS, QUEUE_DISPATCH_MODE_KEY, AUTO_DISPATCH_KEY, "sessionRoleInstructions", START_ARGS_KEY, ...REMINDER_KEYS, WNS_MODE_KEY, EXECUTOR_HOLDER_ROLES, ...Object.keys(PR_EVENT_KEYS), SESSION_ROLES_KEY, `${SESSION_ROLES_KEY}Revision`, ACTIVE_LIMIT_KEY, `${ACTIVE_LIMIT_KEY}Revision`, ...GIT_KEYS.map((key) => `git.${key}`)];
 
 /** JSON with object keys sorted, so two values compare equal regardless of key order; array order is kept. */
 const structural = (value: unknown) => JSON.stringify(value, (_key, entry: unknown) =>
@@ -87,6 +87,7 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       attentionMode: kindState(bb.storage.database(), projectId).effective.mode,
       autoPause: pauseMode(bb.storage.database(), projectId),
       queueMode: queueMode(bb.storage.database(), projectId),
+      [QUEUE_DISPATCH_MODE_KEY]: queueDispatchMode(bb.storage.database(), projectId),
       [AUTO_DISPATCH_KEY]: autoDispatchSetting(bb.storage.database(), projectId),
       [START_ARGS_KEY]: startArgsSetting(bb.storage.database(), projectId),
       [REMINDER_REPEAT_KEY]: reminderSettings(bb.storage.database(), projectId).repeat,
@@ -153,13 +154,14 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       if (key === "prEventsManager") throw new Error("PR copies to the manager were removed");
       if (key === "reportDeliveryMode") throw new Error("reportDeliveryMode was retired; use reportDeliveryModes.<kind>");
       requireKey(key);
-      if (key === AUTO_DISPATCH_KEY) {
-        // One boolean in its own table, written alone: no confirmation, no owner-only claim (the SDK names no owner), and `updateProject` has no path to it.
+      if (key === QUEUE_DISPATCH_MODE_KEY || key === AUTO_DISPATCH_KEY) {
         if (expected !== undefined) throw new Error(`${key} does not accept expected`);
         requireProject(projectId);
-        const stored = setAutoDispatch(bb.storage.database(), projectId, value);
+        const stored = key === QUEUE_DISPATCH_MODE_KEY
+          ? setQueueDispatchMode(bb.storage.database(), projectId, value)
+          : setAutoDispatch(bb.storage.database(), projectId, value);
         publishProjectsChanged(bb, projectId);
-        // Turning it on looks at the queue at once, so a slot that is already free is not left waiting for the next minute.
+        // Switching dispatch on or changing mode refreshes dispatch, waiting lines and queued reminders promptly.
         notifyQueueChanged(projectId);
         return { projectId, key, value: stored };
       }

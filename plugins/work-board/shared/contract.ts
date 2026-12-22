@@ -1157,7 +1157,7 @@ const planReviewResultSchema = z.discriminatedUnion("ok", [
 
 /** Why a queued card is not started yet; computed when read, never stored. `readAt` is when the capacity behind it was read. */
 export const queueWaitingSchema = z.object({
-  reason: z.enum(["blocked", "recap_approval", "scheduled", "behind_head", "project_limit", "capacity_full", "capacity_unknown", "no_manager", "no_live_manager", "ready", "reminding", "reminder_failed", "reminded", "reminder_unconfirmed", "reminder_on_card", "auto_start", "delivery_held"]),
+  reason: z.enum(["blocked", "recap_approval", "scheduled", "behind_head", "project_limit", "capacity_full", "capacity_unknown", "no_manager", "no_live_manager", "ready", "reminding", "reminder_failed", "reminded", "reminder_unconfirmed", "reminder_on_card", "auto_start", "auto_launching", "auto_retry_wait", "auto_refused", "auto_reconcile", "auto_manager_wait", "auto_gate_wait", "delivery_held"]),
   detail: z.string(), readAt: z.string().optional(),
   blockers: z.array(z.object({ key: z.string(), status: z.string() }).strict()).optional(),
 }).strict();
@@ -1291,7 +1291,8 @@ export const tasksRpcContract = {
     output: scheduleResultSchema,
   },
   resolveScheduledStart: {
-    input: z.object({ taskId: idSchema, launchedThreadId: z.string().startsWith("thr_").optional(), notLaunched: z.boolean().optional(), actor: z.string().min(1) }).strict().refine((value) => (value.launchedThreadId !== undefined) !== (value.notLaunched === true), "give launchedThreadId or notLaunched, not both"),
+    input: z.object({ taskId: idSchema, launchedThreadId: z.string().startsWith("thr_").optional(), stoppedThreadId: z.string().startsWith("thr_").optional(), notLaunched: z.boolean().optional(), actor: z.string().min(1) }).strict()
+      .refine((value) => Number(value.launchedThreadId !== undefined) + Number(value.stoppedThreadId !== undefined) + Number(value.notLaunched === true) === 1, "give launchedThreadId, stoppedThreadId or notLaunched, exactly one"),
     output: scheduleResultSchema,
   },
   getScheduledStart: {

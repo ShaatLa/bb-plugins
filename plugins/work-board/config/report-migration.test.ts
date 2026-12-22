@@ -11,7 +11,10 @@ it.each(["ready", "question", "blocker"])("migrates disabled %s without recreati
     const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
     const db = bb.storage.database();
     db.exec("DROP TRIGGER report_progress_revision; DROP TABLE report_delivery_log; DROP TABLE report_type_modes; DROP TABLE report_type_routes; ALTER TABLE tasks DROP COLUMN progress_revision; ALTER TABLE tasks DROP COLUMN progress_kind;");
-    db.prepare("DELETE FROM schema_version WHERE version>=?").run(MIGRATIONS.length - 2);
+    const reportRouteVersion = MIGRATIONS.findIndex((m) => typeof m === "string" && m.includes("CREATE TABLE report_type_routes (")) + 1;
+    const reportUpVersion = MIGRATIONS.findIndex((m) => typeof m === "string" && m.includes("CREATE TABLE report_type_routes_next")) + 1;
+    const reportModesVersion = MIGRATIONS.findIndex((m) => typeof m === "string" && m.includes("CREATE TABLE report_type_modes (")) + 1;
+    db.prepare("DELETE FROM schema_version WHERE version IN (?, ?, ?)").run(reportRouteVersion, reportUpVersion, reportModesVersion);
     db.prepare("INSERT INTO report_notification_overrides(project_id,kind) VALUES (?,?)").run(project.id, kind);
     initializeTasksSchema(db);
     expect(reportRoute(db, project.id, kind)).toBe("none");
@@ -47,7 +50,8 @@ it("migrates each project's active routes and preserves defaults through repeate
     setReportRoute(db, steer.id, "custom", "manager");
     setReportRoute(db, steer.id, "gone", null);
     db.exec("DROP TABLE report_type_modes; CREATE TABLE report_delivery_modes (project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE, mode TEXT NOT NULL CHECK(mode IN ('queue','steer')));");
-    db.prepare("DELETE FROM schema_version WHERE version=?").run(MIGRATIONS.length);
+    const reportModesVersion = MIGRATIONS.findIndex((m) => typeof m === "string" && m.includes("CREATE TABLE report_type_modes (")) + 1;
+    db.prepare("DELETE FROM schema_version WHERE version=?").run(reportModesVersion);
     db.prepare("INSERT INTO report_delivery_modes VALUES (?,?)").run(steer.id, "steer");
     db.prepare("INSERT INTO report_delivery_modes VALUES (?,?)").run(queue.id, "queue");
     initializeTasksSchema(db); initializeTasksSchema(db);

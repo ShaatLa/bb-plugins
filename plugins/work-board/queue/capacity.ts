@@ -38,6 +38,10 @@ const hostOfProject: Fresh<string> = new Map();
 const roomOfHost: Fresh<Capacity> = new Map();
 const reading = new Map<string, Promise<unknown>>();
 export const resetCapacityCache = () => { hostOfProject.clear(); roomOfHost.clear(); reading.clear(); };
+export const invalidateHostCapacity = (hostId?: string) => {
+  if (hostId) roomOfHost.delete(hostId);
+  else roomOfHost.clear();
+};
 
 /** One read per key at a time: concurrent callers wait for the same promise. A result is kept for 60 s only when `keep` says so; a failure is never kept. */
 function cached<T>(fresh: Fresh<T>, key: string, nowMs: number, read: () => Promise<T>, keep: (value: T) => boolean): Promise<T> {
@@ -63,16 +67,24 @@ async function readHostOf(bbProjectId: string): Promise<string> {
   return hostId;
 }
 
-async function readRoom(hostId: string, now: string): Promise<Capacity> {
+async function readRoom(hostId: string, now: string, automatic = false): Promise<Capacity> {
   try {
     const hosts = json(await bbCli.run(["concurrency-limit", "status", "--json"]), "bb concurrency-limit status").hosts;
     const host = (Array.isArray(hosts) ? (hosts as { id?: string; name?: string; effectiveLimit?: unknown }[]) : []).find((entry) => entry.id === hostId);
     const limit = host?.effectiveLimit;
     const hostName = host?.name ?? hostId;
     if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 0) return { state: "unknown", hostId, hostName, reason: `no concurrency limit is known for ${hostName}`, readAt: now };
-    const running = json(await bbCli.run(["thread", "count", "--status", "active", "--host", hostId, "--json"]), "bb thread count").total;
-    if (typeof running !== "number" || !Number.isInteger(running)) return { state: "unknown", hostId, hostName, limit, reason: `the active thread count of ${hostName} is unreadable`, readAt: now };
-    // Pending threads do not gate: bb holds a turn that does not fit and runs it when a slot frees.
+    // Read in lifecycle order: a pending -> starting -> active -> stopping transition can
+    // be counted twice, but cannot slip between consecutive status reads.
+    let running = 0;
+    for (const status of automatic ? ["pending", "starting", "active", "stopping"] : ["active"]) {
+      // Archived pending threads cannot start; counting them would hold room forever.
+      const flags = automatic ? ["--include-hidden", ...(status === "pending" ? [] : ["--include-archived"])] : [];
+      const count = json(await bbCli.run(["thread", "count", "--status", status, "--host", hostId, ...flags, "--json"]), "bb thread count").total;
+      if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) return { state: "unknown", hostId, hostName, limit, reason: `the active thread count of ${hostName} is unreadable`, readAt: now };
+      running += count;
+    }
+    // The automatic path counts queued starts conservatively until the host admits them.
     return { state: running < limit ? "free" : "full", hostId, hostName, running, limit, readAt: now };
   } catch (error) {
     return { state: "unknown", hostId, reason: errorMessage(error), readAt: now };
@@ -90,7 +102,32 @@ export async function hostCapacity(bb: BbPluginApi, projectId: string, nowMs = D
   if (!bbProjectId) return { state: "unknown", reason: "the project is not linked to a bb project", readAt: now };
   let hostId: string;
   try { hostId = await cached(hostOfProject, bbProjectId, nowMs, () => readHostOf(bbProjectId), () => true); } catch (error) { return { state: "unknown", reason: errorMessage(error), readAt: now }; }
+  return hostCapacityForHost(hostId, nowMs);
+}
+
+export async function readDefaultSourceHostId(bbProjectId: string, nowMs = Date.now(), fresh = false): Promise<string> {
+  if (!fresh) return cached(hostOfProject, bbProjectId, nowMs, () => readHostOf(bbProjectId), () => true);
+  const hostId = await readHostOf(bbProjectId);
+  hostOfProject.set(bbProjectId, { at: nowMs, value: hostId });
+  return hostId;
+}
+
+export function hostCapacityForHost(hostId: string, nowMs = Date.now()): Promise<Capacity> {
+  const now = new Date(nowMs).toISOString();
   return cached(roomOfHost, hostId, nowMs, () => readRoom(hostId, now), (value) => value.state !== "unknown");
+}
+
+/** Reads fresh conservative capacity for an automatic start without caching it as a legacy reminder count. */
+export async function readFreshHostCapacity(options: { bbProjectId: string; hostId?: string; nowMs?: number }): Promise<Capacity> {
+  const nowMs = options.nowMs ?? Date.now();
+  const now = new Date(nowMs).toISOString();
+  let hostId = options.hostId;
+  if (!hostId) {
+    try { hostId = await readDefaultSourceHostId(options.bbProjectId, nowMs, true); } catch (error) { return { state: "unknown", reason: errorMessage(error), readAt: now }; }
+  }
+  const capacity = await readRoom(hostId, now, true);
+  roomOfHost.delete(hostId);
+  return capacity;
 }
 
 export const room = (capacity: Capacity) => `${capacity.running} of ${capacity.limit} active`;

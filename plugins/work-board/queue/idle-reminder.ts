@@ -6,12 +6,13 @@ import { getLimit } from "../active-limit/store";
 import { activityService } from "../activity";
 import type { TasksApiStore } from "../api";
 import { createOnceNotices, type NoticeRow } from "../notices/once";
-import { historyLimits } from "../steer";
+import { historyLimits, serialPerThread, withPluginHeader } from "../steer";
 import { errorMessage } from "../shared/errors";
 import { OPEN_QUESTION_SQL } from "../shared/questions";
 import { NOT_ITERATION_QUESTION } from "../db/iteration-questions";
 import type { TaskActivity } from "../shared/task-activity";
 import { taskMarkdownLink } from "../shared/task-link";
+import { autoDispatchEnabled } from "./auto-settings";
 import { hostCapacity } from "./capacity";
 import { consumeGenerations, generationOf, lastAdmittedSnapshot, qualifies, readySnapshot, recordHeadFacts, type HeadFacts, type HeadId } from "./head-state";
 import { inspectStartEligibility } from "./start-eligibility";
@@ -49,7 +50,9 @@ function candidates(db: Database, projectId: string, nowIso: string): { executor
     const head = executorHead(db, projectId, threadId);
     if (head && !isHeld(db, head.taskId, nowIso)) executors.push({ queue: threadId, taskId: head.taskId, stay: head.stayId, key: head.key, title: head.title, command: `bb work-board start ${head.key}` });
   }
-  const start = startQueueCards(db, projectId).find((card) => !card.blockedBy.length && !card.scheduledAt && !card.recapHold && !isHeld(db, card.taskId, nowIso));
+  const start = autoDispatchEnabled(db, projectId)
+    ? undefined
+    : startQueueCards(db, projectId).find((card) => !card.blockedBy.length && !card.scheduledAt && !card.recapHold && !isHeld(db, card.taskId, nowIso));
   return { executors, ...(start ? { start } : {}) };
 }
 
@@ -260,9 +263,44 @@ function namedHeadsReady(db: Database, projectId: string, detail: DigestDetail):
  * is seen gone; an unreadable queue never releases it. A digest addressed to a thread that is no longer the manager is not held (the gate
  * withdraws it there).
  */
+async function trimQueuedMixedDigest(bb: BbPluginApi, db: Database, row: DigestRow, threadId: string): Promise<"none" | "empty" | "trimmed" | "already_trimmed" | "unreadable"> {
+  if (!autoDispatchEnabled(db, row.project_id)) return "none";
+  const detail = JSON.parse(row.detail) as DigestDetail;
+  if (!detail.heads.some((head) => head.queue === START_QUEUE)) return "none";
+  const remaining = detail.heads.filter((head) => head.queue !== START_QUEUE);
+  if (!remaining.length) return "empty";
+  const nextDetail: DigestDetail = {
+    ...detail,
+    heads: remaining,
+    ...(detail.ready ? { ready: detail.ready.filter((head) => head.queue !== START_QUEUE) } : {}),
+  };
+  const nextBody = withPluginHeader(bb.pluginId, `${digestText(db, { ...row, detail: JSON.stringify(nextDetail) })}\n\n${digestMarker}${row.digest_id} -->`);
+  try {
+    let outcome: "trimmed" | "already_trimmed" = "already_trimmed";
+    await serialPerThread(threadId, async () => {
+      const queued = await bb.sdk.threads.queuedMessages.list({ threadId, signal: AbortSignal.timeout(historyLimits.readTimeoutMs) });
+      const msg = (row.queued_message_id ? queued.find((entry) => entry.id === row.queued_message_id) : undefined)
+        ?? queued.find((entry) => entry.content.some((part) => part.type === "text" && part.text.includes(`${digestMarker}${row.digest_id} -->`)));
+      if (!msg) return;
+      await bb.sdk.threads.queuedMessages.update({
+        threadId,
+        queuedMessageId: msg.id,
+        expectedUpdatedAt: msg.updatedAt,
+        input: [{ type: "text", text: nextBody, mentions: [] }],
+      });
+      db.prepare<[string, string]>("UPDATE queue_digests SET detail=? WHERE digest_id=?").run(JSON.stringify(nextDetail), row.digest_id);
+      outcome = "trimmed";
+    });
+    return outcome;
+  } catch (error) {
+    bb.log.warn(`queue reminder ${row.digest_id}: could not trim unassigned entries (${errorMessage(error)})`);
+    return "unreadable";
+  }
+}
+
 async function digestStillQueued(bb: BbPluginApi, projectId: string, nowMs: number): Promise<boolean> {
   const db = bb.storage.database();
-  const rows = db.prepare<[string], { digest_id: string; recipient: string | null; queued_message_id: string | null; unreadable_since: string | null }>("SELECT digest_id, recipient, queued_message_id, unreadable_since FROM queue_digests WHERE project_id=? AND waiting=1").all(projectId);
+  const rows = db.prepare<[string], DigestRow>("SELECT * FROM queue_digests WHERE project_id=? AND waiting=1").all(projectId);
   let held = false;
   const release = (id: string) => { db.prepare<[string]>("UPDATE queue_digests SET waiting=0, unreadable_since=NULL WHERE digest_id=?").run(id); unreadableWarned.delete(id); };
   for (const row of rows) {
@@ -271,7 +309,21 @@ async function digestStillQueued(bb: BbPluginApi, projectId: string, nowMs: numb
       const queued = await bb.sdk.threads.queuedMessages.list({ threadId: row.recipient, signal: AbortSignal.timeout(historyLimits.readTimeoutMs) });
       if (row.unreadable_since) db.prepare<[string]>("UPDATE queue_digests SET unreadable_since=NULL WHERE digest_id=?").run(row.digest_id);
       unreadableWarned.delete(row.digest_id);
-      if (queued.some((message) => message.id === row.queued_message_id)) held = true; else release(row.digest_id);
+      if (queued.some((message) => message.id === row.queued_message_id)) {
+        const trimmed = await trimQueuedMixedDigest(bb, db, row, row.recipient);
+        if (trimmed === "empty") {
+          await serialPerThread(row.recipient, async () => {
+            const latest = (await bb.sdk.threads.queuedMessages.list({ threadId: row.recipient!, signal: AbortSignal.timeout(historyLimits.readTimeoutMs) })).find((m) => m.id === row.queued_message_id);
+            if (latest) await bb.sdk.threads.queuedMessages.delete({ threadId: row.recipient!, queuedMessageId: latest.id });
+          }).catch(() => undefined);
+          db.prepare<[string]>("UPDATE queue_digests SET state='canceled', waiting=0, unreadable_since=NULL WHERE digest_id=?").run(row.digest_id);
+          unreadableWarned.delete(row.digest_id);
+        } else {
+          held = true;
+        }
+      } else {
+        release(row.digest_id);
+      }
     } catch (error) {
       held = true;
       const since = row.unreadable_since ?? new Date(nowMs).toISOString();
@@ -418,14 +470,24 @@ export async function inspectQueuedDigest(bb: BbPluginApi, text: string, threadI
   // Addressed to this thread, which is still the project's manager, and still the digest of an idle period.
   const mine = () => row.recipient === threadId && managerOf(db, row.project_id) === threadId && stillIdle(db, row.project_id, row.episode_id);
   if (!mine()) return { state: "stale", key } as const;
+  const auto = autoDispatchEnabled(db, row.project_id);
+  const effectiveHeads = auto ? detail.heads.filter((head) => head.queue !== START_QUEUE) : detail.heads;
+  if (!effectiveHeads.length) return { state: "stale", key } as const;
   const store = stores.get(bb);
   const seen = store ? await observeProject(bb, store, row.project_id).catch(() => null) : null;
   if (!seen || seen.state === "unknown") return { state: "unknown", key } as const;
   if (seen.state !== "idle") { endEpisode(db, row.project_id); return { state: "stale", key } as const; }
-  // Every card it names must still be ready now: one that became held, started or moved makes the message untrue, whatever else is ready.
+  // Every retained card must still be ready now.
   const ready = (head: DigestHead) => seen.heads.some((other) => other.queue === head.queue && other.taskId === head.taskId && other.stay === head.stay);
-  if (!detail.heads.length || !detail.heads.every(ready) || !namedHeadsDue(db, row.project_id, detail, row.digest_id)) return { state: "stale", key } as const;
-  return { state: "valid", key, digestId: row.digest_id, current: () => mine() && namedHeadsReady(db, row.project_id, detail) && namedHeadsDue(db, row.project_id, detail, row.digest_id) && detail.heads.every((head) => seen.hasSlot(head.taskId)) } as const;
+  const effectiveDetail = auto ? { ...detail, heads: effectiveHeads } : detail;
+  if (!effectiveHeads.every(ready) || !namedHeadsDue(db, row.project_id, effectiveDetail, row.digest_id)) return { state: "stale", key } as const;
+  if (auto && detail.heads.some((head) => head.queue === START_QUEUE)) {
+    const trimmed = await trimQueuedMixedDigest(bb, db, row, threadId);
+    if (trimmed === "empty" || trimmed === "already_trimmed") return { state: "stale", key } as const;
+    if (trimmed === "unreadable") return { state: "unknown", key } as const;
+    if (trimmed === "trimmed") return { state: "trimmed", key } as const;
+  }
+  return { state: "valid", key, digestId: row.digest_id, current: () => mine() && namedHeadsReady(db, row.project_id, effectiveDetail) && namedHeadsDue(db, row.project_id, effectiveDetail, row.digest_id) && effectiveHeads.every((head) => seen.hasSlot(head.taskId)) } as const;
 }
 
 async function advance(bb: BbPluginApi, store: TasksApiStore, projectId: string, nowMs: number): Promise<void> {

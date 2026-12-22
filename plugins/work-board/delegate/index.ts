@@ -364,9 +364,20 @@ type SdkThread = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["get"]>>;
  * The write of an attach that may ask for a role, inside the caller's transaction (a refusal throws before anything is written): the role checks, the slot check, the link
  * (an existing link, a title-discovered one included, is reused and promoted to a manual link) and the role. Used by the attach RPC and by Spawn Gate's settlement of an attempt.
  */
-export function writeAttach(bb: BbPluginApi, store: TasksApiStore, input: { task: Task; thread: SdkThread; role: string | undefined; authorization?: string | undefined; caller?: ExperimentalPluginRpcHandlerContext["experimental_caller"] | undefined; path?: RolePath | undefined; host?: Awaited<ReturnType<typeof readFactsIfLimited>> | undefined }): { transfer: LeadTransfer | null; existing: boolean } {
+export function writeAttach(bb: BbPluginApi, store: TasksApiStore, input: { task: Task; thread: SdkThread; role: string | undefined; authorization?: string | undefined; caller?: ExperimentalPluginRpcHandlerContext["experimental_caller"] | undefined; path?: RolePath | undefined; host?: Awaited<ReturnType<typeof readFactsIfLimited>> | undefined; correlated?: boolean }): { transfer: LeadTransfer | null; existing: boolean } {
   const { task, thread, role } = input;
   const db = bb.storage.database();
+  if (!input.correlated && input.caller?.kind === "plugin" && input.caller.pluginId === "spawn-gate" && role === "lead") {
+    const activeAuto = db.prepare<[string, string, string], { id: string }>(
+      `SELECT id FROM scheduled_starts WHERE task_id=? AND origin='auto_unassigned' AND state IN ('launching','unknown')
+       UNION ALL SELECT attempt_id AS id FROM active_card_gate_attempts WHERE task_id=? AND state IN ('reserved','unknown','attachment_pending') AND launch_id IN (SELECT launch_id FROM scheduled_starts WHERE task_id=? AND origin='auto_unassigned') LIMIT 1`,
+    ).get(task.id, task.id, task.id);
+    if (activeAuto) throw new Error("An automatic launch for this card is in progress or awaiting reconciliation; uncorrelated lead attachment is refused.");
+    const unsafeChild = db.prepare<[string, string], { id: string }>(
+      "SELECT id FROM scheduled_starts WHERE task_id=? AND origin='auto_unassigned' AND thread_id=? AND auto_attach_blocked IS NOT NULL LIMIT 1",
+    ).get(task.id, thread.id);
+    if (unsafeChild) throw new Error("This session was blocked from attaching as lead by an automatic launch refusal and cannot be attached via taskThreadsAttach.");
+  }
   const existing = Boolean(store.tasks.getTaskThreadByThreadId(task.id, thread.id));
   const title = truncateToWidth(thread.title ?? thread.titleFallback ?? delegatedThreadTitle(task), MAX_DELEGATED_THREAD_TITLE_WIDTH);
   // A role the attach asks for is checked before anything is written; a refusal leaves no link and no role, and a retry never needs a roleless attach.

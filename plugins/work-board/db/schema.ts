@@ -2268,6 +2268,23 @@ export const MIGRATIONS = [
      SELECT m.project_id,r.kind,'steer' FROM report_delivery_modes m JOIN report_type_routes r ON r.project_id=m.project_id
      WHERE m.mode='steer' AND r.route!='removed';
    DROP TABLE report_delivery_modes;`,
+  // Queue dispatch mode (`remind` | `auto`, extensible for future modes): single source of truth migrated from `queue_auto_dispatch`.
+  // Automatic unassigned launches also record `origin`, `retry_after` and sticky `auto_attach_blocked` on `scheduled_starts`.
+  `CREATE TABLE queue_dispatch_modes (
+     project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+     mode TEXT NOT NULL,
+     changed_at TEXT NOT NULL
+   );
+   INSERT INTO queue_dispatch_modes(project_id, mode, changed_at)
+     SELECT project_id, CASE WHEN enabled=1 THEN 'auto' ELSE 'remind' END, changed_at FROM queue_auto_dispatch;
+   ALTER TABLE scheduled_starts ADD COLUMN origin TEXT;
+   ALTER TABLE scheduled_starts ADD COLUMN retry_after TEXT;
+   ALTER TABLE scheduled_starts ADD COLUMN auto_attach_blocked TEXT;`,
+  `ALTER TABLE scheduled_starts ADD COLUMN pending_refusal_retryable INTEGER;`,
+  `CREATE TABLE auto_reconcile_expectations (
+     attempt_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, outcome TEXT NOT NULL,
+     observed_thread TEXT, observed_outcome TEXT
+   );`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

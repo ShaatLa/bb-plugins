@@ -27,7 +27,7 @@ export function resetAuto() {
   bbCli.run = async (args) => {
     if (args[0] === "project") { if (cli.project === "fail") throw new Error("bb project show exited 1"); return JSON.stringify({ sources: [{ isDefault: true, hostId: "host_a" }] }); }
     if (args[0] === "concurrency-limit") return JSON.stringify({ hosts: [{ id: "host_a", name: "Example Mac", effectiveLimit: cli.limit }] });
-    if (args[0] === "thread") return JSON.stringify({ total: cli.total });
+    if (args[0] === "thread") return JSON.stringify({ total: args[3] === "active" ? cli.total : 0 });
     throw new Error(`unexpected bb ${args.join(" ")}`);
   };
 }

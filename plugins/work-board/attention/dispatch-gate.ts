@@ -266,7 +266,7 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
       return { state, key: card.key } as const;
     };
     const classify = async (text: string, originPluginId: string | null): Promise<{
-      state: "real" | "stale" | "unknown" | "valid" | "deferred"; key: string; current?: () => boolean; digestId?: string; workingNotStartedId?: string; expiryId?: string;
+      state: "real" | "stale" | "unknown" | "valid" | "deferred" | "trimmed"; key: string; current?: () => boolean; digestId?: string; workingNotStartedId?: string; expiryId?: string;
     }> => {
       if (originPluginId === bb.pluginId && text.includes(QUEUED_NOTICE_SEPARATOR)) {
         const segments = noticeSegments(text, originPluginId);
@@ -308,6 +308,7 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
       const { state, key, current, digestId, workingNotStartedId } = await classify(ctx.input.text, ctx.originPluginId);
       if (state === "real") return admitFresh(ctx, true);
       if (state === "deferred") return { action: "wait", reason: "Work Board is holding stale notices for the next input", sendAt: Date.now() + 30_000 };
+      if (state === "trimmed") return { action: "reject", message: `Work Board trimmed a stale unassigned entry from a reminder for ${key || "a card"}` };
       if (state === "unknown" || (state === "valid" && current && !current())) return cannotCheck;
       // An inline attempt rejected as stale was refused before any turn: the reminder never reached its recipient.
       if (state !== "valid" && isWorkingNotStartedReminder(ctx.input.text)) markWorkingNotStartedWithdrawn(bb, { text: ctx.input.text }, "rejected by the pre-turn gate");
@@ -316,6 +317,10 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
     // Resolve the cards together so a mixed queue still fits inside the dispatch hook's read budget.
     const checked = await Promise.all(ctx.queuedMessages.map(async row => ({ ...(row.content.length !== 1 ? { state: "real" as const, key: "" } : await classify(rowText(row), row.originPluginId)), id: row.id })));
     const decisions = checked.map(row => row.state === "valid" && row.current && !row.current() ? { ...row, state: "unknown" as const } : row);
+    if (decisions.some(row => row.state === "trimmed")) {
+      void bb.experimental_hooks.recheck("message.dispatch");
+      return { action: "wait", reason: "updating a Work Board queue reminder", sendAt: Date.now() + 5_000 };
+    }
     const real = decisions.some(row => row.state === "real");
     // Core asks for one decision for the claimed group. An unverifiable reminder on
     // its own can wait. In a mixed group, withdraw only our advisory row so the real

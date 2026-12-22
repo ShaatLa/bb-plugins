@@ -1,17 +1,25 @@
+import { randomUUID } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
-import { OccupancyProofRefusal, ProjectLimitRefusal, cardWorkLinkSql, inspectAdmission } from "../active-limit/admission";
+import { publishTasksChanged } from "../api";
+import { OccupancyProofRefusal, ProjectLimitRefusal, cardWorkLinkSql, inspectAdmission, precheckGateStart } from "../active-limit/admission";
+import { getAttemptByLaunch, isUnresolved, openGateAttemptOf } from "../active-limit/gate-store";
 import { computeOccupancy, readWorkFacts, type WorkFacts } from "../active-limit/occupancy";
-import { getLimit } from "../active-limit/store";
+import { getLimit, openReservationOf } from "../active-limit/store";
 import { lifecycleRevision } from "../activity/lifecycle-revision";
+import { callStartV2, isDefiniteRefusal, isRetryableRefusal, reasonCodeOf } from "../schedule/policy";
+import { startArgsSetting } from "../schedule/service";
+import { activeStart, bindAutoChild, claimAutoUnassignedStart, getStartByLaunchId, latestAutoUnassignedForStay, recordOutcome } from "../schedule/store";
 import { errorMessage } from "../shared/errors";
 import { SessionEnvironmentGoneError, assertSessionDeliverable } from "../steer";
 import { autoDispatchEnabled } from "./auto-settings";
+import { AUTO_UNASSIGNED_RETRY_MS, autoCardBlock, hasCurrentLead, unassignedCandidateSkip, unassignedHeadHold } from "./auto-eligibility";
+import { prepareUnassignedBuilderArgs, resolveAutoPlacement, verifyAutoManager } from "./auto-unassigned";
+import { invalidateHostCapacity } from "./capacity";
 import { AutoSelectionChanged, startQueuedCard, type AutoStart } from "./executor-start";
+import { leadDeliveryHeld, unsettledQueueDelivery } from "./queue-starts";
 import { inspectStartEligibility } from "./start-eligibility";
-import { autoCardBlock } from "./auto-eligibility";
-import { leadDeliveryHeld } from "./queue-starts";
-import { currentStay, projectRows, START_QUEUE } from "./store";
+import { currentStay, managerOf, projectRows, START_QUEUE } from "./store";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 type Host = { facts: WorkFacts; verified: boolean };
@@ -42,22 +50,33 @@ export function leadState(db: Database, projectId: string, leadThread: string, t
   return host.verified ? "free" : "unproven";
 }
 
+// Per-host serialization across projects so capacity checks and automatic unassigned launches on the same host never race each other.
+const hostLocks = new WeakMap<BbPluginApi, Map<string, Promise<void>>>();
+function withHostLock<T>(bb: BbPluginApi, hostId: string, fn: () => Promise<T>): Promise<T> {
+  const byHost = hostLocks.get(bb) ?? hostLocks.set(bb, new Map()).get(bb)!;
+  const prev = byHost.get(hostId) ?? Promise.resolve();
+  const next = prev.catch(() => undefined).then(fn);
+  const marker = next.then(() => undefined, () => undefined);
+  byHost.set(hostId, marker);
+  return next.finally(() => { if (byHost.get(hostId) === marker) byHost.delete(hostId); });
+}
+
 type Outcome = "started" | "none" | "retry";
+type UnassignedFlight = { taskId: string; stay: string | null; finished: boolean };
 
 /**
- * One look at the project's queue: the first eligible row in rank order is claimed and sent to its lead. Anything that changed between the look and the claim is discarded and scanned again.
- * Only a card queued for an existing lead is sent automatically; a card with no lead keeps its rank and is skipped here (it starts by hand, as before).
+ * One look at the project's queue: traverses global rank and dispatches either the first eligible existing-lead card
+ * or the first eligible unassigned (`START_QUEUE`) head in a new lead session.
+ * Anything that changed between the look and the claim is discarded and scanned again.
  */
-async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: string, skipped: Set<string>): Promise<Outcome> {
+async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: string, skipped: Set<string>, flight?: UnassignedFlight): Promise<Outcome> {
   const db = bb.storage.database();
   if (!autoDispatchEnabled(db, projectId)) return "none";
   const rows = projectRows(db, projectId);
   if (!rows.length) return "none";
   const { limit } = getLimit(db, projectId);
-  const host = await readWorkFacts(bb, store, projectId);
-  // Without a verified view of the host no slot or lead is proven free: nothing starts (a limit that is on says the same through its admission below).
-  if (!host.verified && limit === null) return "none";
-  // A session that is definitely gone, archived, stopping or not deliverable is "no"; a read that merely failed is "unknown", which stops the pass rather than skipping the card.
+  let host = await readWorkFacts(bb, store, projectId);
+
   const reachable = new Map<string, "yes" | "no" | "unknown">();
   const live = async (threadId: string): Promise<"yes" | "no" | "unknown"> => {
     const known = reachable.get(threadId);
@@ -73,109 +92,339 @@ async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: 
     reachable.set(threadId, ok);
     return ok;
   };
-  /** What the sync evidence for skipping a row was: its card block and whether it is its lane's first card and the lead's state. Read again at the claim boundary. */
-  const skipEvidence = (row: { task_id: string; thread_id: string }) => JSON.stringify([
-    autoCardBlock(db, store.tasks, row.task_id),
-    [projectRows(db, projectId).find((other) => other.thread_id === row.thread_id)?.task_id === row.task_id, leadState(db, projectId, row.thread_id, row.task_id, host)],
-  ]);
-  /** A skipped higher-ranked card: the evidence it was skipped on, why, and `valid`: whether the host-backed read behind that reason still stands (checked synchronously inside the claim). */
-  type Skipped = { taskId: string; threadId: string; evidence: string; why: string; valid: () => boolean };
+
+  /** Captures synchronous evidence for skipping any row (existing-lead or unassigned), rechecked at the claim boundary. */
+  const skipEvidence = (row: { task_id: string; thread_id: string }, behindHead: boolean) => {
+    if (row.thread_id === START_QUEUE) {
+      const stay = currentStay(db, row.task_id)?.stay ?? null;
+      const last = stay !== null ? latestAutoUnassignedForStay(db, row.task_id, stay) : undefined;
+      return JSON.stringify([
+        "unassigned",
+        behindHead,
+        unassignedCandidateSkip(db, row.task_id),
+        activeStart(db, row.task_id)?.state ?? null,
+        openGateAttemptOf(db, row.task_id)?.state ?? null,
+        openReservationOf(db, row.task_id)?.state ?? null,
+        unsettledQueueDelivery(db, row.task_id)?.state ?? null,
+        last ? [last.id, last.state, last.retryAfter] : null,
+        managerOf(db, projectId),
+        startArgsSetting(db, projectId),
+      ]);
+    }
+    return JSON.stringify([
+      autoCardBlock(db, store.tasks, row.task_id),
+      [projectRows(db, projectId).find((other) => other.thread_id === row.thread_id)?.task_id === row.task_id, leadState(db, projectId, row.thread_id, row.task_id, host)],
+    ]);
+  };
+
+  type Skipped = { taskId: string; threadId: string; behindHead: boolean; evidence: string; why: string; valid: () => boolean };
   const higher: Skipped[] = [];
 
-  type Verdict = { kind: "skip"; why: string; valid: () => boolean } | { kind: "stop" } | { kind: "candidate"; proof: Extract<Awaited<ReturnType<typeof inspectStartEligibility>>, { kind: "waiting" }> };
+  type LeadCandidate = { kind: "lead"; proof: Extract<Awaited<ReturnType<typeof inspectStartEligibility>>, { kind: "waiting" }> };
+  type UnassignedCandidate = {
+    kind: "unassigned";
+    proof: Extract<Awaited<ReturnType<typeof inspectStartEligibility>>, { kind: "waiting" }>;
+    manager: string;
+    args: string[];
+    bbProjectId: string;
+    hostId: string;
+  };
+  type Verdict =
+    | { kind: "skip"; why: string; valid: () => boolean }
+    | { kind: "stop" }
+    | LeadCandidate
+    | UnassignedCandidate;
   const always = () => true;
-  /** The whole judgment of one row from the host-backed reads it rests on: why it is skipped (a definite block of that candidate), that the pass must stop (something could not be read), or that it is a candidate. */
-  const judge = async (row: { task_id: string; thread_id: string }): Promise<Verdict> => {
+
+  const judgeLead = async (row: { task_id: string; thread_id: string }): Promise<Verdict> => {
     const block = autoCardBlock(db, store.tasks, row.task_id);
     if (block) return { kind: "skip", why: `block:${block}`, valid: always };
     const proof = await inspectStartEligibility(bb, row.task_id);
-    // Eligibility that could not be read stops the pass: a card behind it never takes the slot out of order. A card the host shows as started is simply not a candidate.
     if (proof.kind === "unknown") return { kind: "stop" };
     if (proof.kind !== "waiting") return { kind: "skip", why: "proof", valid: proof.current };
     if (!proof.current()) return { kind: "skip", why: "proof", valid: always };
-    // A lead is sent only its first card, and only while its session is live; a busy lead keeps this card in place and the next row is tried, but a lead whose state could not be proven stops the pass.
     if (projectRows(db, projectId).find((other) => other.thread_id === row.thread_id)?.task_id !== row.task_id) return { kind: "skip", why: "not-front", valid: always };
-    // The lifecycle generation is read before the host is asked, so an archive, restore or delete that arrives during the read makes this answer obsolete.
     const revision = lifecycleRevision(bb, row.thread_id);
     const reachability = await live(row.thread_id);
     if (reachability === "unknown") return { kind: "stop" };
     if (reachability === "no") return { kind: "skip", why: "lead-gone", valid: () => lifecycleRevision(bb, row.thread_id) === revision };
     const state = leadState(db, projectId, row.thread_id, row.task_id, host);
-    if (state === "unproven") return { kind: "stop" };
+    if (state === "unproven") return limit === null && !host.verified ? { kind: "skip", why: "lead-unproven", valid: always } : { kind: "stop" };
     if (state !== "free") return { kind: "skip", why: "lead-busy", valid: always };
-    return { kind: "candidate", proof };
+    return { kind: "lead", proof };
   };
-  /** Reads every higher-ranked skip again from the host with nothing cached: a skip whose reason is gone (a lead that came back) means that card is the one to start. */
+
+  const judgeUnassigned = async (row: { task_id: string; thread_id: string }, behindHead: boolean): Promise<Verdict> => {
+    const nowMs = Date.now();
+    const skip = unassignedCandidateSkip(db, row.task_id, { nowMs });
+    if (skip) return { kind: "skip", why: `unassigned-skip:${skip}`, valid: always };
+    if (behindHead) return { kind: "skip", why: "unassigned-behind-head", valid: always };
+    if (flight && !flight.finished && flight.taskId === row.task_id) return { kind: "skip", why: "unassigned-wait:in-flight", valid: () => !flight.finished };
+    const stay = currentStay(db, row.task_id)?.stay ?? null;
+    const hold = unassignedHeadHold(db, row.task_id, stay, nowMs);
+    if (hold) {
+      if (hold.kind === "retry_wait") {
+        return { kind: "skip", why: `unassigned-wait:retry:${hold.retryAfter}`, valid: () => Date.now() < hold.retryAfterMs };
+      }
+      return { kind: "skip", why: `unassigned-wait:${hold.kind}`, valid: always };
+    }
+    const proof = await inspectStartEligibility(bb, row.task_id);
+    if (proof.kind === "started") {
+      return { kind: "skip", why: `unassigned-started:${proof.cause}`, valid: proof.current };
+    }
+    if (proof.kind === "unknown" || !proof.current()) {
+      return { kind: "skip", why: "unassigned-wait:eligibility-unknown", valid: always };
+    }
+    if (limit !== null) {
+      const admission = inspectAdmission(db, row.task_id, host.facts, host.verified);
+      if (admission.kind === "full" || admission.kind === "unproven") {
+        return { kind: "skip", why: `unassigned-wait:project-limit:${admission.kind}`, valid: always };
+      }
+    }
+    const bbProjectId = db.prepare<[string], { id: string | null }>("SELECT linked_bb_project_id AS id FROM projects WHERE id=?").get(projectId)?.id ?? null;
+    const manager = await verifyAutoManager(bb, db, projectId, bbProjectId);
+    if (!manager.ok) {
+      const expectedManager = manager.manager;
+      const rev = manager.revision;
+      return {
+        kind: "skip",
+        why: `unassigned-wait:manager:${manager.reason}`,
+        valid: () => managerOf(db, projectId) === expectedManager && (!expectedManager || lifecycleRevision(bb, expectedManager) === rev),
+      };
+    }
+    const argsResult = prepareUnassignedBuilderArgs(db, projectId, db.prepare<[string], { key: string }>("SELECT p.prefix || '-' || t.number AS key FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=?").get(row.task_id)!.key);
+    if (!argsResult.ok) return { kind: "skip", why: `unassigned-wait:args:${argsResult.reason}`, valid: always };
+    const placement = await resolveAutoPlacement(bb, db, projectId, { fresh: true, nowMs });
+    if (placement.kind !== "ready") {
+      return { kind: "skip", why: `unassigned-wait:${placement.kind}:${"reason" in placement ? placement.reason : "full"}`, valid: always };
+    }
+    return { kind: "unassigned", proof, manager: manager.manager, args: argsResult.args, bbProjectId: placement.bbProjectId, hostId: placement.hostId };
+  };
+
+  /** Re-reads every higher-ranked skip from the host with nothing cached; a change means we rescan. */
   const revalidateHigher = async (above: readonly Skipped[]): Promise<{ reason: string; stop: boolean } | null> => {
     reachable.clear();
     for (const entry of above) {
-      const verdict = await judge({ task_id: entry.taskId, thread_id: entry.threadId });
+      const verdict = entry.threadId === START_QUEUE
+        ? await judgeUnassigned({ task_id: entry.taskId, thread_id: entry.threadId }, entry.behindHead)
+        : await judgeLead({ task_id: entry.taskId, thread_id: entry.threadId });
       if (verdict.kind === "stop") return { reason: "a higher-ranked card could not be read again", stop: true };
       if (verdict.kind !== "skip" || verdict.why !== entry.why) return { reason: "a higher-ranked card changed", stop: false };
-      // The claim carries the validity of this latest read (its link signature, or the lead's lifecycle generation read before it), not the first pass's.
       entry.valid = verdict.valid;
     }
     return null;
   };
 
   const before = seenRows(db, projectId);
+  let seenUnassignedHead = false;
   for (const [index, row] of rows.entries()) {
-    if (skipped.has(row.task_id)) continue;
-    // A rank or stay seen at the start of the pass that no longer holds means the queue moved under the reads: scan again.
     if (!sameSeen(seenRows(db, projectId).slice(0, index + 1), before.slice(0, index + 1))) return "retry";
-    // A card with no lead is not sent anywhere automatically; it keeps its rank for a manual Start.
-    if (row.thread_id === START_QUEUE) continue;
-    const evidence = skipEvidence(row);
-    const verdict = await judge(row);
-    if (verdict.kind === "stop") return "none";
-    if (verdict.kind === "skip") { higher.push({ taskId: row.task_id, threadId: row.thread_id, evidence, why: verdict.why, valid: verdict.valid }); continue; }
-    const { proof } = verdict;
-    // The project's cap: with a limit on, a full or unproven count stops the whole pass (nothing after this card could take a new slot either).
-    if (limit !== null) {
-      const admission = inspectAdmission(db, row.task_id, host.facts, host.verified);
-      if (admission.kind === "full" || admission.kind === "unproven") return "none";
+    const isUnassigned = row.thread_id === START_QUEUE;
+    const behindHead = isUnassigned && seenUnassignedHead;
+    if (skipped.has(row.task_id)) {
+      if (isUnassigned && !behindHead && !unassignedCandidateSkip(db, row.task_id)) seenUnassignedHead = true;
+      if (isUnassigned) higher.push({ taskId: row.task_id, threadId: row.thread_id, behindHead, evidence: skipEvidence(row, behindHead), why: "skipped-in-pass", valid: always });
+      continue;
     }
+    const evidence = skipEvidence(row, behindHead);
+    const verdict = isUnassigned ? await judgeUnassigned(row, behindHead) : await judgeLead(row);
+    if (verdict.kind === "stop") return "none";
+    if (verdict.kind === "skip") {
+      if (isUnassigned && !behindHead && verdict.why.startsWith("unassigned-wait:")) seenUnassignedHead = true;
+      higher.push({ taskId: row.task_id, threadId: row.thread_id, behindHead, evidence, why: verdict.why, valid: verdict.valid });
+      continue;
+    }
+    // The concurrent lane only sends existing leads. A newly eligible unassigned
+    // head keeps its rank and is handled by the next ordinary scan.
+    if (flight && verdict.kind === "unassigned") return "none";
+    if (isUnassigned && !behindHead) seenUnassignedHead = true;
+
     const signature = before.slice(0, index + 1);
     const stay = signature[index]!.stay;
     const skippedAbove = [...higher];
-    const recheck = (): string | null => {
+    const checkAboveSync = (): string | null => {
       if (!autoDispatchEnabled(db, projectId)) return "automatic start was switched off";
       if (!sameSeen(seenRows(db, projectId).slice(0, index + 1), signature)) return "the queue changed";
-      // The evidence for skipping every higher-ranked card is read again here, even with the queue rows unchanged: a pause cleared or a question answered meanwhile makes that card the one to start.
-      // So is the host-backed read behind each skip (its link signature or the lead's lifecycle generation).
       for (const above of skippedAbove) {
-        if (skipEvidence({ task_id: above.taskId, thread_id: above.threadId }) !== above.evidence) return "a higher-ranked card changed";
+        if (skipEvidence({ task_id: above.taskId, thread_id: above.threadId }, above.behindHead) !== above.evidence) return "a higher-ranked card changed";
         if (!above.valid()) return "a higher-ranked card's host read is obsolete";
       }
-      const blocked = autoCardBlock(db, store.tasks, row.task_id);
-      if (blocked) return blocked;
-      // The selected card's own start-eligibility evidence must still hold at the claim.
-      if (!proof.current()) return "the card's start eligibility changed";
-      if (leadState(db, projectId, row.thread_id, row.task_id, host) !== "free") return "the lead's availability changed";
       return null;
     };
-    // Every host-backed reason a higher-ranked card was skipped is read again by the send itself, after all the awaits it makes to prepare the claim and with only the claim after it.
-    const auto: AutoStart = { recheck, revalidate: () => revalidateHigher(skippedAbove) };
+
+    if (verdict.kind === "lead") {
+      if (skippedAbove.some((entry) => entry.why === "lead-unproven")) continue;
+      const { proof } = verdict;
+      const reservedForHigherFlight = (): boolean => {
+        if (!flight || flight.finished || limit === null) return false;
+        if (!skippedAbove.some((entry) => entry.taskId === flight.taskId && entry.why === "unassigned-wait:in-flight")) return false;
+        const current = currentStay(db, flight.taskId);
+        if (!current || current.threadId !== START_QUEUE || current.stay !== flight.stay || unassignedCandidateSkip(db, flight.taskId)) return false;
+        const admission = inspectAdmission(db, row.task_id, host.facts, host.verified);
+        if (admission.kind !== "admitted") return false;
+        const alreadyCounted = admission.occupancy.holders.some((holder) => holder.taskId === flight.taskId);
+        return !alreadyCounted && admission.occupancy.count + 1 >= limit;
+      };
+      if (limit !== null) {
+        const admission = inspectAdmission(db, row.task_id, host.facts, host.verified);
+        if (admission.kind === "full" || admission.kind === "unproven" || reservedForHigherFlight()) return "none";
+      }
+      const recheck = (): string | null => {
+        const aboveErr = checkAboveSync();
+        if (aboveErr) return aboveErr;
+        const blocked = autoCardBlock(db, store.tasks, row.task_id);
+        if (blocked) return blocked;
+        if (!proof.current()) return "the card's start eligibility changed";
+        if (reservedForHigherFlight()) return "the higher unassigned start needs the project slot";
+        if (leadState(db, projectId, row.thread_id, row.task_id, host) !== "free") return "the lead's availability changed";
+        return null;
+      };
+      const auto: AutoStart = { recheck, revalidate: () => revalidateHigher(skippedAbove) };
+      try {
+        await startQueuedCard(bb, store, { taskId: row.task_id, actor: AUTO_ACTOR, expect: { threadId: row.thread_id, stay }, auto });
+        return "started";
+      } catch (error) {
+        if (error instanceof AutoSelectionChanged) return error.stop ? "none" : "retry";
+        if (error instanceof ProjectLimitRefusal || error instanceof OccupancyProofRefusal) return "none";
+        bb.log.warn(`Automatic start of ${row.task_id} was not made: ${errorMessage(error)}`);
+        skipped.add(row.task_id);
+        return "retry";
+      }
+    }
+
+    // Unassigned head candidate: serialize per target host, refresh placement & capacity, revalidate higher rows, claim and call start.v2.
+    const launch = async (): Promise<Outcome> => {
     try {
-      await startQueuedCard(bb, store, { taskId: row.task_id, actor: AUTO_ACTOR, expect: { threadId: row.thread_id, stay }, auto });
-      return "started";
+      return await withHostLock(bb, verdict.hostId, async (): Promise<Outcome> => {
+        const nowMs = Date.now();
+        const refreshed = await resolveAutoPlacement(bb, db, projectId, { fresh: true, nowMs });
+        if (refreshed.kind !== "ready") return "retry";
+        if (refreshed.hostId !== verdict.hostId) return "retry";
+        const manager = await verifyAutoManager(bb, db, projectId, refreshed.bbProjectId);
+        if (!manager.ok) return "retry";
+        if (limit !== null || skippedAbove.some((entry) => entry.why === "lead-unproven")) host = await readWorkFacts(bb, store, projectId);
+        const stale = await revalidateHigher(skippedAbove);
+        if (stale) return stale.stop ? "none" : "retry";
+        const freshArgs = prepareUnassignedBuilderArgs(db, projectId, db.prepare<[string], { key: string }>("SELECT p.prefix || '-' || t.number AS key FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=?").get(row.task_id)!.key);
+        if (!freshArgs.ok) return "retry";
+
+        const launchId = randomUUID();
+        const claimed = store.transaction(() => {
+          const aboveErr = checkAboveSync();
+          if (aboveErr) throw new AutoSelectionChanged(aboveErr);
+          const skip = unassignedCandidateSkip(db, row.task_id, { nowMs });
+          if (skip) throw new AutoSelectionChanged(skip);
+          if (hasCurrentLead(db, row.task_id)) throw new AutoSelectionChanged("the card already has a lead");
+          if (stay === null || currentStay(db, row.task_id)?.stay !== stay) throw new AutoSelectionChanged("the card's queue stay changed");
+          if (unassignedHeadHold(db, row.task_id, stay, nowMs)) throw new AutoSelectionChanged("the card has an active launch or cooldown");
+          if (!verdict.proof.current()) throw new AutoSelectionChanged("the card's start eligibility changed");
+          if (managerOf(db, projectId) !== manager.manager) throw new AutoSelectionChanged("the project manager changed");
+          if (unsettledQueueDelivery(db, row.task_id) || openGateAttemptOf(db, row.task_id) || openReservationOf(db, row.task_id) || activeStart(db, row.task_id)) {
+            throw new AutoSelectionChanged("the card already has an unresolved launch");
+          }
+          if (limit !== null) precheckGateStart(db, { taskId: row.task_id, facts: host.facts, verified: host.verified });
+          return claimAutoUnassignedStart(db, {
+            taskId: row.task_id, args: freshArgs.args, setter: AUTO_ACTOR, parentThreadId: manager.manager, launchId, stay, hostId: refreshed.hostId,
+          });
+        });
+        publishTasksChanged(bb, row.task_id, projectId);
+
+        const retryAtIso = () => new Date(Date.now() + AUTO_UNASSIGNED_RETRY_MS).toISOString();
+        try {
+          const answer = await callStartV2(bb, {
+            projectId: refreshed.bbProjectId,
+            parentThreadId: manager.manager,
+            args: freshArgs.args,
+            dryRun: false,
+            workBoardLaunchId: launchId,
+            machine: refreshed.hostId,
+          });
+          if (answer.outcome === "success") {
+            invalidateHostCapacity(refreshed.hostId);
+            const current = getStartByLaunchId(db, launchId);
+            if (current?.state === "launched") return "started";
+            const att = getAttemptByLaunch(db, launchId);
+            if (current?.state === "launching") {
+              recordOutcome(db, current.id, "launching", {
+                state: "unknown",
+                error: att?.pendingReason ?? "Spawn Gate returned without completing lead attachment",
+                threadId: answer.result.threadId ?? att?.threadId ?? null,
+              }, AUTO_ACTOR, { quiet: true });
+            } else if (current?.state === "unknown" && answer.result.threadId && !current.threadId) {
+              bindAutoChild(db, current.id, answer.result.threadId);
+            }
+            return "retry";
+          }
+          // Refusal from start.v2: check whether any unsettled reservation remains.
+          const current = getStartByLaunchId(db, launchId);
+          const att = getAttemptByLaunch(db, launchId);
+          if (current?.state === "launching") {
+            if (att && isUnresolved(att.state)) {
+              recordOutcome(db, current.id, "launching", {
+                state: "unknown", error: answer.message, reasonCode: answer.reasonCode, threadId: att.threadId, pendingRefusalRetryable: answer.retryable,
+              }, AUTO_ACTOR, { quiet: true });
+            } else {
+              recordOutcome(db, current.id, "launching", {
+                state: "refused",
+                error: answer.message,
+                reasonCode: answer.reasonCode,
+                retryAfter: answer.retryable ? retryAtIso() : null,
+              }, AUTO_ACTOR, { quiet: true });
+            }
+          }
+          return "retry";
+        } catch (error) {
+          const message = errorMessage(error);
+          const current = getStartByLaunchId(db, launchId);
+          if (current?.state === "launched") { invalidateHostCapacity(refreshed.hostId); return "started"; }
+          const att = getAttemptByLaunch(db, launchId);
+          if (current?.state === "launching") {
+            if (att && isUnresolved(att.state)) {
+              recordOutcome(db, current.id, "launching", { state: "unknown", error: message, threadId: att.threadId }, AUTO_ACTOR, { quiet: true });
+            } else if (att?.state === "released" && att.outcomeCause === "no_start") {
+              const definite = isDefiniteRefusal(error);
+              const retryable = !definite || isRetryableRefusal(error);
+              recordOutcome(db, current.id, "launching", {
+                state: "refused", error: message, reasonCode: reasonCodeOf(message), retryAfter: retryable ? retryAtIso() : null,
+              }, AUTO_ACTOR, { quiet: true });
+            } else if (isDefiniteRefusal(error)) {
+              recordOutcome(db, current.id, "launching", {
+                state: "refused", error: message, reasonCode: reasonCodeOf(message), retryAfter: isRetryableRefusal(error) ? retryAtIso() : null,
+              }, AUTO_ACTOR, { quiet: true });
+            } else {
+              recordOutcome(db, current.id, "launching", { state: "unknown", error: message }, AUTO_ACTOR, { quiet: true });
+            }
+          }
+          return "retry";
+        } finally {
+          publishTasksChanged(bb, claimed.taskId, projectId);
+        }
+      });
     } catch (error) {
       if (error instanceof AutoSelectionChanged) return error.stop ? "none" : "retry";
-      // The count itself refused it: nothing after it can start either.
-      if (error instanceof ProjectLimitRefusal || error instanceof OccupancyProofRefusal) return "none";
-      bb.log.warn(`Automatic start of ${row.task_id} was not made: ${errorMessage(error)}`);
+      if (error instanceof ProjectLimitRefusal || error instanceof OccupancyProofRefusal) return "retry";
+      bb.log.warn(`Automatic unassigned start of ${row.task_id} was not made: ${errorMessage(error)}`);
       skipped.add(row.task_id);
       return "retry";
     }
+    };
+    const inFlight: UnassignedFlight = { taskId: row.task_id, stay, finished: false };
+    const pending = launch().finally(() => { inFlight.finished = true; });
+    const results = await Promise.allSettled([pending, pass(bb, store, projectId, inFlight)]);
+    const launchResult = results[0];
+    if (launchResult.status === "rejected") throw launchResult.reason;
+    if (results[1].status === "rejected") bb.log.warn(`Concurrent lead dispatch failed: ${errorMessage(results[1].reason)}`);
+    return launchResult.value;
   }
   return "none";
 }
 
-async function pass(bb: BbPluginApi, store: TasksApiStore, projectId: string): Promise<void> {
+async function pass(bb: BbPluginApi, store: TasksApiStore, projectId: string, flight?: UnassignedFlight): Promise<void> {
   const skipped = new Set<string>();
   let started = 0, rescans = 0;
   while (started < MAX_STARTS_PER_PASS) {
-    const outcome = await selectAndStart(bb, store, projectId, skipped);
+    if (flight?.finished) return;
+    const outcome = await selectAndStart(bb, store, projectId, skipped, flight);
     if (outcome === "started") { started++; rescans = 0; continue; }
     if (outcome === "retry" && ++rescans <= MAX_RESCANS) continue;
     return;
@@ -201,9 +450,9 @@ export function dispatchProject(bb: BbPluginApi, store: TasksApiStore, projectId
   return entry.promise;
 }
 
-/** Looks at every project that has the switch on: on startup, every minute and after each queue change, so a release missed while the plugin was down does not strand a ready card. */
+/** Looks at every project whose dispatch mode is `auto`: on startup, every minute and after each queue change. */
 export async function sweepAutoDispatch(bb: BbPluginApi, store: TasksApiStore): Promise<void> {
   const db = bb.storage.database();
-  const projects = db.prepare<[], { project_id: string }>("SELECT project_id FROM queue_auto_dispatch WHERE enabled=1 ORDER BY project_id").all();
+  const projects = db.prepare<[], { project_id: string }>("SELECT project_id FROM queue_dispatch_modes WHERE mode='auto' ORDER BY project_id").all();
   await Promise.all(projects.map(({ project_id }) => dispatchProject(bb, store, project_id)));
 }

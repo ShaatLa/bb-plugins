@@ -10,7 +10,7 @@ import { DisclosureSummary } from "../components/disclosure.js";
 import { formatRelativeTime } from "./activity/time.js";
 import { useThreadNames } from "../components/thread-names.js";
 import { useOrderClock, useTasksQuery, useTasksRpc } from "../shell/data.js";
-import { InfoButton, SettingsCard, SwitchRow, useSaveStatus } from "./settings-card.js";
+import { InfoButton, SelectRow, SettingsCard, useSaveStatus } from "./settings-card.js";
 
 const SUMMARY = "Work Board watches for tasks that look stuck. Only a PR closed without merging reaches the manager; the other stale states show on the board:";
 const CONDITIONS = [
@@ -128,7 +128,7 @@ function ManagerControls({ projectId, save }: { projectId: string; save: ReturnT
       <OracleControls projectId={projectId} />
       <AutomaticPause projectId={projectId} save={save} value={query.data?.values.autoPause} refresh={query.refresh} />
       <WorkQueueMode projectId={projectId} save={save} value={query.data?.values.queueMode} refresh={query.refresh} />
-      <AutoStartQueued projectId={projectId} value={query.data?.values.queueAutoDispatch} refresh={query.refresh} />
+      <QueueDispatchMode projectId={projectId} value={query.data?.values.queueDispatchMode} refresh={query.refresh} />
       <PlanScopeNotice projectId={projectId} save={save} value={query.data?.values.notifyManagerOnPlanScopeChange} refresh={query.refresh} />
       <SteerVerdicts projectId={projectId} save={save} value={query.data?.values.steerReviewerVerdicts} refresh={query.refresh} />
       <QueueReminders projectId={projectId} save={save} repeat={query.data?.values.queueReminderRepeat} minutes={query.data?.values.queueReminderIntervalMinutes} refresh={query.refresh} />
@@ -212,17 +212,20 @@ function WorkQueueMode({ projectId, save, value, refresh }: { projectId: string;
   </label>;
 }
 
-/** The per-project opt-in for sending the first eligible queued card to its existing lead when a slot is free. Saved on change; a failed write is shown in the row and the switch keeps the stored value. */
-function AutoStartQueued({ projectId, value, refresh }: { projectId: string; value: unknown; refresh: () => Promise<unknown> }) {
+const QUEUE_DISPATCH_MODES = [["remind", "Remind the manager"], ["auto", "Start automatically"]] as const;
+
+/** The per-project queue dispatch mode: remind the manager for ready cards, or automatically dispatch existing-lead and unassigned heads. Saved on change; a failed write is shown in the row and the select keeps the stored value. */
+function QueueDispatchMode({ projectId, value, refresh }: { projectId: string; value: unknown; refresh: () => Promise<unknown> }) {
   const rpc = useTasksRpc();
   const own = useSaveStatus();
-  const failure = own.status.failures.queueAutoDispatch;
-  return <SwitchRow label="Automatically start queued cards" checked={value === true} disabled={value === undefined || own.busy}
-    hint="When a slot is free, send the next card to its lead."
-    details="Only cards queued for an existing lead are sent; a card with no lead keeps its place for a manual Start. A lead with an active card is skipped."
-    onChange={checked => { void own.track(async () => { await rpc.call("config.set", { projectId, key: "queueAutoDispatch", value: checked }); await refresh(); }, undefined, "queueAutoDispatch"); }}>
+  const failure = own.status.failures.queueDispatchMode;
+  const mode = value === "auto" ? "auto" : "remind";
+  return <SelectRow label="Queue dispatch mode" value={mode} options={QUEUE_DISPATCH_MODES} disabled={value === undefined || own.busy}
+    hint="Choose whether ready queued cards remind the manager or start automatically."
+    details="Remind the manager keeps manual Start and sends reminders for ready heads. Start automatically sends a lead's next card or launches the first eligible card with no lead in a new lead session."
+    onChange={next => { void own.track(async () => { await rpc.call("config.set", { projectId, key: "queueDispatchMode", value: next }); await refresh(); }, undefined, "queueDispatchMode"); }}>
     {failure ? <p role="alert" className="text-xs text-destructive">Failed: {failure.error}</p> : null}
-  </SwitchRow>;
+  </SelectRow>;
 }
 
 /** Whether the manager is told when a scope change of an approved plan is saved; the change is logged on the card either way. */
