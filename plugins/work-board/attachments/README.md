@@ -17,3 +17,5 @@ Deletion is
 `DELETE /api/v1/plugins/tasks/http/attachments/delete?attachmentId=...` and,
 because it is a local-auth non-GET request, must use `Content-Type:
 application/json`.
+
+Databases imported from Agent Board or Tasks Plus must first be opened and upgraded with Work Board 0.229.1 before using the current release. Back up the database before installation; see the main Work Board README for the baseline and forward migration rule.

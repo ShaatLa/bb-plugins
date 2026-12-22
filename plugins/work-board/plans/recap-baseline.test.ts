@@ -96,22 +96,3 @@ describe("Overview baseline", () => {
     expect(h.recap()).toMatchObject({ baselineRevision: 3, baselineBody: "Third." });
   });
 });
-
-describe("Overview baseline migration", () => {
-  it("backfills only a plan whose current text is the acknowledged revision", async () => {
-    const h = await host();
-    h.set("First.");
-    h.ack(1);
-    h.set("Second.");
-    const other = h.store.tasks.createTask({ projectId: h.project.id, title: "Other" });
-    await h.harness.callRpc("saveTaskPlan", { taskId: other.id, summary: "Plan", author: AGENT, op: "replace", baseVersion: 0, body: "# Plan\n\n- one\n" });
-    h.plans.setRecap(other.id, "Read.", AGENT);
-    h.plans.acknowledgeRecap(other.id, 1, OWNER);
-    h.db.prepare("UPDATE task_plans SET recap_ack_body = NULL").run();
-    const migrate = MIGRATIONS[100] as string;
-    expect(migrate).toContain("recap_ack_body");
-    h.db.exec(migrate.slice(migrate.indexOf("UPDATE")));
-    expect(h.plans.head(h.task.id)!.recap).toMatchObject({ revision: 2, baselineRevision: null, baselineBody: null });
-    expect(h.plans.head(other.id)!.recap).toMatchObject({ revision: 1, baselineRevision: 1, baselineBody: "Read." });
-  });
-});

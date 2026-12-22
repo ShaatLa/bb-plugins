@@ -56,8 +56,6 @@ describe("executor removal", () => {
     const db = bb.storage.database();
     const child = store.tasks.createTask({ projectId: task.projectId, title: "Preserve child", parentTaskId: task.id });
     const comment = store.tasks.createComment({ taskId: task.id, body: "Keep context", kind: "agent", authorName: "Agent" });
-    db.exec("ALTER TABLE tasks ADD COLUMN execution_target TEXT NOT NULL DEFAULT 'agent' CHECK (execution_target IN ('agent','owner')); ALTER TABLE tasks ADD COLUMN requester_thread_id TEXT CHECK (requester_thread_id IS NULL OR requester_thread_id GLOB 'thr_*'); DELETE FROM schema_version WHERE version=30;");
-    db.prepare("UPDATE tasks SET execution_target='owner', requester_thread_id='thr_old' WHERE id=?").run(task.id);
     const migrated = createTasksStore(db);
     expect(migrated.getTask(task.id)).toEqual(task);
     expect(migrated.getTask(child.id)).toEqual(child);
