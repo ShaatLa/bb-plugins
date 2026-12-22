@@ -41,6 +41,8 @@ it("shows the saved Oracle project before the project selector receives focus", 
 
 it("edits the Oracle pair with project-scoped choices, exact ID and Clear", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+  let releaseThreads!: () => void;
+  const threadsReady = new Promise<void>(resolve => { releaseThreads = resolve; });
   try {
     const store = createStore(bb);
     registerTasksApi(bb, store);
@@ -50,7 +52,10 @@ it("edits the Oracle pair with project-scoped choices, exact ID and Clear", asyn
     const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)]));
     const settings = renderSlot(app.settingsSections[0]!, {}, { rpc, sdk: {
       projects: { list: async () => [{ id: "proj_other", name: "Other project" }, { id: "proj_second", name: "Second project" }] as never },
-      threads: { list: async input => input?.projectId === "proj_other" || input?.threadIds?.includes(thread.id) ? [thread] : [] },
+      threads: { list: async input => {
+        if (input?.projectId === "proj_other") { await threadsReady; return [thread]; }
+        return input?.threadIds?.includes(thread.id) ? [thread] : [];
+      } },
     } });
     const select = await settings.findByRole("combobox", { name: "Oracle BB project" }) as HTMLSelectElement;
     fireEvent.focus(select);
@@ -58,7 +63,11 @@ it("edits the Oracle pair with project-scoped choices, exact ID and Clear", asyn
     fireEvent.change(select, { target: { value: "proj_other" } });
     expect((settings.getByLabelText("Oracle thread ID") as HTMLInputElement).value).toBe("");
     fireEvent.click(settings.getByRole("button", { name: /^Oracle thread:/ }));
-    fireEvent.click(await within(document.body).findByRole("option", { name: "Oracle" }));
+    const search = await within(document.body).findByPlaceholderText("Search by thread name");
+    const picker = search.closest<HTMLElement>("[cmdk-root]")!;
+    expect(await within(picker).findByText("Loading project threads…")).toBeTruthy();
+    releaseThreads();
+    fireEvent.click(await within(picker).findByRole("option", { name: "Oracle" }, { timeout: 5000 }));
     const read = () => harness.callRpc("getOracleSettings", { projectId: project.id });
     await waitFor(async () => expect(await read()).toMatchObject({ bbProjectId: "proj_other", threadId: "thr_oracle" }));
     const writes = () => settings.rpcCalls.filter(call => call.method === "updateOracleBinding");
@@ -82,7 +91,7 @@ it("edits the Oracle pair with project-scoped choices, exact ID and Clear", asyn
     expect(await read()).toMatchObject({ bbProjectId: "proj_other", threadId: "thr_exact" });
     fireEvent.click(settings.getByRole("button", { name: "Clear" }));
     await waitFor(async () => expect(await read()).toMatchObject({ bbProjectId: null, threadId: null }));
-  } finally { cleanup(); await harness.dispose(); }
+  } finally { releaseThreads(); cleanup(); await harness.dispose(); }
 });
 
 it("keeps exact-ID manager lookup available without a linked project", async () => {
