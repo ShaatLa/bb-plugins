@@ -786,10 +786,13 @@ export async function reportToParent(
   const label = kind?.toUpperCase() ?? "INCIDENT";
   const mode = input.incident ? "queue" : reportDeliveryMode(db, task.projectId);
   const reportId = randomUUID();
-  const recipients = route === "none" ? [] : route === "both" ? ["lead", "manager"] as const : [route] as const;
   const target = (role: "lead" | "manager") => role === "lead"
     ? store.tasks.listTaskThreads(task.id).find(link => link.role === "lead" && !link.historicalLead)?.threadId ?? null
     : managerOf(db, task.projectId);
+  // `up` picks the role from the sender's authority now: the active lead reports to the manager, anyone else to the lead.
+  const senderIsLead = () => target("lead") === input.threadId;
+  const senderLead = senderIsLead();
+  const recipients = route === "none" ? [] : route === "both" ? ["lead", "manager"] as const : route === "up" ? [senderLead ? "manager" : "lead"] as const : [route] as const;
   const planned = recipients.map(role => ({ role, thread: target(role) }));
   let writtenState: ReturnType<typeof store.tasks.getTask>;
   let stateText = "";
@@ -831,7 +834,7 @@ export async function reportToParent(
     let outcome = "suppressed", reason = "";
     const wanted = () => {
       const current = store.tasks.getTask(task.id);
-      return !!current && current.projectId === task.projectId && target(role) === thread && (input.incident || (reportRoute(db, task.projectId, kind!) === route && reportDeliveryMode(db, task.projectId) === mode));
+      return !!current && current.projectId === task.projectId && target(role) === thread && (route !== "up" || senderIsLead() === senderLead) && (input.incident || (reportRoute(db, task.projectId, kind!) === route && reportDeliveryMode(db, task.projectId) === mode));
     };
     if (!wanted()) reason = "routing_changed";
     else if (!thread) { outcome = "failed"; reason = "missing_recipient"; }

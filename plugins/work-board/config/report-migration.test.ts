@@ -11,7 +11,7 @@ it.each(["ready", "question", "blocker"])("migrates disabled %s without recreati
     const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
     const db = bb.storage.database();
     db.exec("DROP TRIGGER report_progress_revision; DROP TABLE report_delivery_log; DROP TABLE report_delivery_modes; DROP TABLE report_type_routes; ALTER TABLE tasks DROP COLUMN progress_revision; ALTER TABLE tasks DROP COLUMN progress_kind;");
-    db.prepare("DELETE FROM schema_version WHERE version=?").run(MIGRATIONS.length);
+    db.prepare("DELETE FROM schema_version WHERE version>=?").run(MIGRATIONS.length - 1);
     db.prepare("INSERT INTO report_notification_overrides(project_id,kind) VALUES (?,?)").run(project.id, kind);
     initializeTasksSchema(db);
     expect(reportRoute(db, project.id, kind)).toBe("none");

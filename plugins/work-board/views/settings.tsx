@@ -679,7 +679,7 @@ function ReportTypeRow({ projectId, kind, write, onRemove }: { projectId: string
   const key = `reportTypes.${kind}`;
   const query = useTasksQuery(client => client.call("config.get", { projectId, key }), ["projects:changed"], [projectId, key]);
   const value = query.data?.values[key];
-  return <div><SelectRow label={kind.toUpperCase()} hint="Recipients" value={typeof value === "string" ? value : "none"} disabled={value == null} onChange={next => void write(key, next, query.refresh)} options={[["none", "Nobody"], ["lead", "Lead"], ["manager", "Manager"], ["both", "Lead and manager"]]} />
+  return <div><SelectRow label={kind.toUpperCase()} hint="Recipients" value={typeof value === "string" ? value : "none"} disabled={value == null} onChange={next => void write(key, next, query.refresh)} options={[["none", "Nobody"], ["lead", "Lead"], ["manager", "Manager"], ["both", "Lead and manager"], ["up", "Up (lead to manager, others to lead)"]]} />
     <Button size="sm" variant="ghost" onClick={onRemove}>Remove {kind.toUpperCase()}</Button>{query.error && <p role="alert">{query.error}</p>}</div>;
 }
 

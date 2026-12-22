@@ -1204,6 +1204,8 @@ export function registerTasksCli(
             "A value that starts with `--` is read as an option. For `scheduledStartArgs` put it after `--` and everything there is the value:",
             "  bb work-board config set scheduledStartArgs --project EXA -- --card {key} --role impl",
             "Any key also takes the value as one JSON string: `config set scheduledStartArgs '\"--card {key} --role impl\"' --project EXA`.",
+            "`reportTypes.<kind>` sets the recipients of one report type: lead, manager, both, none, or `up` (the card's active lead reports to the manager, any other sender to the lead). `null` removes the type:",
+            "  bb work-board config set reportTypes.ready up --project EXA",
           ].join("\n"),
           positionals: [
             { name: "key", description: "Setting key; `config get` lists them", required: true },

@@ -33,6 +33,8 @@ it("creates, updates and removes report types with independent keyed saves", asy
     await waitFor(() => expect(ready).toHaveProperty("disabled", false));
     fireEvent.click(ready); fireEvent.click(await settings.findByRole("option", { name: "Manager" }));
     await waitFor(() => expect(settings.rpcCalls).toContainEqual({ method: "config.set", input: { projectId: project.id, key: "reportTypes.ready", value: "manager" } }));
+    fireEvent.click(ready); fireEvent.click(await settings.findByRole("option", { name: /^Up/ }));
+    await waitFor(() => expect(settings.rpcCalls).toContainEqual({ method: "config.set", input: { projectId: project.id, key: "reportTypes.ready", value: "up" } }));
     fireEvent.click(settings.getByRole("button", { name: "Add type" }));
     fireEvent.change(settings.getByRole("textbox", { name: "Report type" }), { target: { value: "info" } });
     fireEvent.click(settings.getByRole("button", { name: "Create" }));

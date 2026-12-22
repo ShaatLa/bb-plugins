@@ -2246,6 +2246,15 @@ export const MIGRATIONS = [
      target_thread TEXT, mode TEXT NOT NULL, outcome TEXT NOT NULL, reason TEXT NOT NULL
    );
    CREATE INDEX report_delivery_log_task ON report_delivery_log(task_id,id DESC);`,
+  // Report routes gain `up` (the card's lead reports to the manager, every other sender to the lead). SQLite cannot alter a CHECK, so the table is rebuilt with every stored route copied unchanged.
+  `CREATE TABLE report_type_routes_next (
+     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+     kind TEXT NOT NULL, route TEXT NOT NULL CHECK(route IN ('none','lead','manager','both','up','removed')),
+     PRIMARY KEY(project_id,kind)
+   );
+   INSERT INTO report_type_routes_next(project_id,kind,route) SELECT project_id,kind,route FROM report_type_routes;
+   DROP TABLE report_type_routes;
+   ALTER TABLE report_type_routes_next RENAME TO report_type_routes;`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

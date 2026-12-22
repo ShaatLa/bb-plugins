@@ -51,4 +51,4 @@ In replies to the person, link every mentioned task like [EXA-1](/plugins/work-b
 
 ## Session chat notifications
 
-See the [session chat inventory](references/thread-message-inventory.md) for delivery controls. `reportTypes` configures recipients for each type; READY, QUESTION and BLOCKER default to the card lead. Ordinary reports use `reportDeliveryMode` (queue by default); incidents always queue to the manager. Settings and delivery journal are local, not archived.
+See the [session chat inventory](references/thread-message-inventory.md) for delivery controls. `reportTypes` configures recipients for each type (`lead`, `manager`, `both`, `none`, or `up`: the active lead reports to the manager, any other sender to the lead); READY, QUESTION and BLOCKER default to the card lead. Ordinary reports use `reportDeliveryMode` (queue by default); incidents always queue to the manager. Settings and delivery journal are local, not archived.
