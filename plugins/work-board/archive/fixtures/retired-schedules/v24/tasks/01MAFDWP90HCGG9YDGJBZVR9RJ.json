@@ -1,0 +1,47 @@
+{
+  "task": {
+    "id": "01MAFDWP90HCGG9YDGJBZVR9RJ",
+    "projectId": "01MAFDWP90HCGG9YDGJBZVR9RG",
+    "number": 2,
+    "key": "EXA-2",
+    "title": "Pending result",
+    "description": "Original body",
+    "progressNote": null,
+    "progressUpdatedAt": null,
+    "progressUpdatedBy": null,
+    "status": "todo",
+    "archivedAt": null,
+    "priority": "none",
+    "dueDate": null,
+    "parentTaskId": null,
+    "type": "task",
+    "epicId": null,
+    "position": 2,
+    "createdAt": "2026-01-01T09:00:00.000Z",
+    "updatedAt": "2026-01-01T09:00:00.000Z",
+    "labelIds": []
+  },
+  "activityHistory": false,
+  "dependencies": [],
+  "related": [],
+  "pullRequests": [],
+  "comments": [],
+  "questions": [],
+  "plan": null,
+  "planNotes": [],
+  "planReviews": [],
+  "attachments": [],
+  "threads": [
+    {
+      "id": "01MAFDWP9BHWP34RF56JD605Z3",
+      "taskId": "01MAFDWP90HCGG9YDGJBZVR9RJ",
+      "threadId": "thr_example",
+      "presetName": "Example",
+      "title": "Review",
+      "liveStatus": "idle",
+      "attachedAt": "2026-01-01T09:00:00.000Z",
+      "updatedAt": "2026-01-01T09:00:00.000Z"
+    }
+  ],
+  "aliases": []
+}

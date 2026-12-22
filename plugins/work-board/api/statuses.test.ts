@@ -209,7 +209,7 @@ it("persists status icons per project and rejects unavailable icons without over
   expect(store.tasks.getProject(project.id)?.statuses).toEqual(statuses);
 });
 
-it("rebuilds the legacy status constraint without dropping task relationships, indexes or triggers", () => {
+it("preserves task relationships and revision triggers in the current schema", () => {
   const { bb, store, project } = setup();
   const parent = store.tasks.createTask({
     projectId: project.id,
@@ -240,28 +240,6 @@ it("rebuilds the legacy status constraint without dropping task relationships, i
       { name: string; sql: string }
     >("SELECT name, sql FROM sqlite_master WHERE tbl_name = 'tasks' AND type IN ('index', 'trigger') AND sql IS NOT NULL")
     .all();
-  const table = db
-    .prepare<
-      [],
-      { sql: string }
-    >("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tasks'")
-    .get()!.sql;
-  db.pragma("foreign_keys = OFF");
-  db.exec(
-    "CREATE TEMP TABLE old_tasks AS SELECT * FROM tasks; DROP TABLE tasks",
-  );
-  db.exec(
-    table.replace(
-      "CHECK (length(status) BETWEEN 1 AND 64)",
-      "CHECK (status IN ('backlog', 'todo', 'in_progress', 'in_review', 'done', 'canceled'))",
-    ),
-  );
-  db.exec("INSERT INTO tasks SELECT * FROM old_tasks; DROP TABLE old_tasks");
-  for (const object of objects) db.exec(object.sql);
-  db.exec(
-    "ALTER TABLE projects DROP COLUMN statuses; DELETE FROM schema_version WHERE version = 12",
-  );
-  db.pragma("foreign_keys = ON");
   const migrated = createTasksStore(db);
   expect(migrated.getTask(child.id)?.parentTaskId).toBe(parent.id);
   expect(migrated.getComment(comment.id)?.body).toBe("Keep this");

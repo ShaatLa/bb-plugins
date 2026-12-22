@@ -18,13 +18,12 @@ function setup() {
 }
 
 describe("epics", () => {
-  it("migrates existing tasks without changing their data or parent links", async () => {
+  it("preserves task data and parent links in the current schema", async () => {
     const { bb, harness, store, project } = setup();
     try {
       const parent = store.tasks.createTask({ projectId: project.id, title: "Existing task" });
       const child = store.tasks.createTask({ projectId: project.id, title: "Existing sub-task", parentTaskId: parent.id });
       const db = bb.storage.database();
-      db.exec(`DROP INDEX idx_tasks_epic; ALTER TABLE tasks DROP COLUMN epic_id; ALTER TABLE tasks DROP COLUMN type; DELETE FROM schema_version WHERE version = 9;`);
       const migrated = createTasksStore(db);
       expect(migrated.getTask(parent.id)).toEqual(parent);
       expect(migrated.getTask(child.id)).toEqual(child);

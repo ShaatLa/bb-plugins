@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { captureProject } from "../archive/storage";
-import { MIGRATIONS, initializeTasksSchema } from "../db/schema";
+import { initializeTasksSchema } from "../db/schema";
 import { fixtures } from "../schedule/fixture";
 import { autoDispatchEnabled, autoDispatchSetting, queueDispatchMode } from "./auto-settings";
 import { autoFixture, resetAuto, restoreAuto } from "./auto-fixture";
@@ -76,17 +76,12 @@ describe("the queueDispatchMode setting and queueAutoDispatch compatibility", ()
     expect(await f.call("config.set", { projectId: f.tracker.id, key: "queueDispatchMode", value: "auto" }, { kind: "plugin", pluginId: "other-plugin" })).toMatchObject({ value: "auto" });
   });
 
-  it("migrates queue_auto_dispatch enabled=1 to auto and enabled=0 to remind", () => {
+  it("reads current auto and remind dispatch settings", () => {
     const f = autoFixture();
     const p1 = f.tracker.id;
     const p2 = f.store.tasks.createProject({ name: "Two", prefix: "TWO", color: "green" }).id;
     const p3 = f.store.tasks.createProject({ name: "Three", prefix: "THR", color: "blue" }).id;
-    // Simulate pre-migration state where queue_auto_dispatch holds enabled=1 and enabled=0 rows.
-    const modeVersion = MIGRATIONS.findIndex((migration) => typeof migration === "string" && migration.includes("CREATE TABLE queue_dispatch_modes")) + 1;
-    expect(modeVersion).toBeGreaterThan(0);
-    f.db.prepare("DELETE FROM schema_version WHERE version=?").run(modeVersion);
-    f.db.exec("DROP TABLE queue_dispatch_modes; ALTER TABLE scheduled_starts DROP COLUMN origin; ALTER TABLE scheduled_starts DROP COLUMN retry_after; ALTER TABLE scheduled_starts DROP COLUMN auto_attach_blocked;");
-    f.db.prepare("INSERT INTO queue_auto_dispatch(project_id, enabled, changed_at) VALUES (?,1,'2026-12-20T00:00:00.000Z'), (?,0,'2026-12-20T00:00:00.000Z')").run(p1, p2);
+    f.db.prepare("INSERT INTO queue_dispatch_modes(project_id, mode, changed_at) VALUES (?, 'auto', ?), (?, 'remind', ?)").run(p1, "2026-12-20", p2, "2026-12-20");
     initializeTasksSchema(f.db);
     expect(queueDispatchMode(f.db, p1)).toBe("auto");
     expect(queueDispatchMode(f.db, p2)).toBe("remind");

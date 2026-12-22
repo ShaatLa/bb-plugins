@@ -19,6 +19,7 @@ const ALLOWED: Record<string, Array<[RegExp, string]>> = {
   "views/board/drop-position.ts": [[/./, "skeleton placeholder columns of the loading board (display only)"]],
   "views/embed/index.tsx": [[/StatusIcon status="backlog"/, "placeholder glyph of a card that was not found; no project is known"]],
   "db/schema.ts": [[/./, "migrations are immutable: they ran with these ids and keep their text"]],
+  "db/baseline.ts": [[/./, "immutable generated historical baseline"]],
   "cli/seed.ts": [[/./, "seed data creates statuses, it does not interpret them"]],
   "db/legacy-schedule-fixture.ts": [[/./, "fixture"]],
   "closure/fixture.ts": [[/./, "fixture"]],

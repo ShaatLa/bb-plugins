@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import type { FakePluginHarness } from "@get-bb/plugin-sdk/testing";
 import { createPlanStore } from "./store";
-import { MIGRATIONS } from "../db/schema";
 import { AGENT, setupPlanHost } from "../views/plan/test-setup";
 
 const harnesses: FakePluginHarness[] = [];
@@ -94,24 +93,5 @@ describe("Overview baseline", () => {
     expect(() => h.ack(3, 1)).toThrow(expect.objectContaining({ code: "stale_recap" }));
     expect(h.ack(3, null)).toMatchObject({ changed: true });
     expect(h.recap()).toMatchObject({ baselineRevision: 3, baselineBody: "Third." });
-  });
-});
-
-describe("Overview baseline migration", () => {
-  it("backfills only a plan whose current text is the acknowledged revision", async () => {
-    const h = await host();
-    h.set("First.");
-    h.ack(1);
-    h.set("Second.");
-    const other = h.store.tasks.createTask({ projectId: h.project.id, title: "Other" });
-    await h.harness.callRpc("saveTaskPlan", { taskId: other.id, summary: "Plan", author: AGENT, op: "replace", baseVersion: 0, body: "# Plan\n\n- one\n" });
-    h.plans.setRecap(other.id, "Read.", AGENT);
-    h.plans.acknowledgeRecap(other.id, 1, OWNER);
-    h.db.prepare("UPDATE task_plans SET recap_ack_body = NULL").run();
-    const migrate = MIGRATIONS[100] as string;
-    expect(migrate).toContain("recap_ack_body");
-    h.db.exec(migrate.slice(migrate.indexOf("UPDATE")));
-    expect(h.plans.head(h.task.id)!.recap).toMatchObject({ revision: 2, baselineRevision: null, baselineBody: null });
-    expect(h.plans.head(other.id)!.recap).toMatchObject({ revision: 1, baselineRevision: 1, baselineBody: "Read." });
   });
 });

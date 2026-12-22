@@ -2,7 +2,6 @@ import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/tes
 import { afterEach, describe, expect, it } from "vitest";
 import { createStore, registerTasksApi } from "../api";
 import plugin from "../server";
-import { initializeTasksSchema } from "../db/schema";
 import { evaluateThreadHealth } from "../shared/thread-health";
 import type { TaskThread } from "../shared/contract";
 import { DEFAULT_TASK_STATUSES } from "../shared/statuses";
@@ -40,6 +39,10 @@ function setup(planning: "off" | "optional" | "required" = "optional") {
 }
 
 describe("ensurePlanningStatus", () => {
+  it("uses the default statuses when no statuses were supplied", () => {
+    expect(ensurePlanningStatus({ statuses: [] })).toMatchObject({ planningStatus: "planning", reason: null });
+  });
+
   it("inserts an unmarked Planning status right before In progress when both the id and the name are free", () => {
     const result = ensurePlanningStatus({ statuses: defaults() });
     expect(ids(result.statuses)).toEqual(["backlog", "todo", "planning", "in_progress", "in_review", "done", "canceled"]);
@@ -145,27 +148,6 @@ describe("planning status and workflow roles when planning is turned on", () => 
     f.store.tasks.updateProject(f.project.id, { planning: "optional" });
     expect(f.current().workflowPolicy?.planningStatus).toBe("design");
     expect(ids(f.current().statuses)).toHaveLength(8);
-  });
-});
-
-describe("planning status migration", () => {
-  it("settles every planning project and isolates a board that cannot be read", () => {
-    const f = setup("off");
-    const messages: string[] = [];
-    const good = f.store.tasks.createProject({ name: "Good", prefix: "GOOD", color: "blue" });
-    const bad = f.store.tasks.createProject({ name: "Bad", prefix: "BAD", color: "blue" });
-    const off = f.store.tasks.createProject({ name: "Off", prefix: "OFF", color: "blue" });
-    f.db.prepare("UPDATE projects SET planning = 'optional' WHERE id IN (?, ?)").run(good.id, bad.id);
-    f.db.prepare("UPDATE projects SET statuses = 'not json' WHERE id = ?").run(bad.id);
-    // Run the planning migration (version 39, the one before the repository-check tables) again, as an upgrade from 0.61 would.
-    f.db.prepare("DELETE FROM schema_version WHERE version = 39").run();
-    initializeTasksSchema(f.db, (message) => messages.push(message));
-    const read = (id: string) => f.db.prepare<[string], { statuses: string | null; workflow_policy: string | null }>("SELECT statuses, workflow_policy FROM projects WHERE id = ?").get(id)!;
-    expect(ids(JSON.parse(read(good.id).statuses!))).toEqual(["backlog", "todo", "planning", "in_progress", "in_review", "done", "canceled"]);
-    expect(JSON.parse(read(good.id).workflow_policy!).planningStatus).toBe("planning");
-    expect(read(bad.id).statuses).toBe("not json");
-    expect(messages).toEqual([expect.stringContaining("BAD")]);
-    expect(read(off.id)).toEqual({ statuses: null, workflow_policy: null });
   });
 });
 

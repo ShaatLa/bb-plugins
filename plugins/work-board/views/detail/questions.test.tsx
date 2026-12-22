@@ -9,6 +9,7 @@ import {
 } from "@get-bb/plugin-sdk/testing";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { readAnswerDraft } from "./answer-draft";
+import * as answerDraft from "./answer-draft";
 import { createStore, registerTasksApi } from "../../api";
 import { tasksRpcContract, type TaskQuestion } from "../../shared/contract";
 import { createStructuredStore } from "../../structured/store";
@@ -28,6 +29,7 @@ const harnesses: FakePluginHarness[] = [];
 const setDetailWidth = stubDetailWidth(1000);
 afterEach(async () => {
   cleanup();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   await Promise.all(harnesses.splice(0).map((harness) => harness.dispose()));
 });
@@ -63,6 +65,21 @@ function setup() {
     structured: createStructuredStore(bb, store),
   };
 }
+
+it("does not restore answer files after the question view unmounts", async () => {
+  const { task, rpc, structured } = setup();
+  await structured.handlers.createQuestion({ kind: "decision", askedByThread: null, taskId: task.id, prompt: "Draft files?", mode: "single", options: ["Yes"] });
+  let resolve!: (files: File[]) => void;
+  const read = vi.spyOn(answerDraft, "readAnswerFiles").mockImplementation(() => new Promise<File[]>(done => { resolve = done; }));
+  const write = vi.spyOn(answerDraft, "writeAnswerFiles");
+  const slot = renderSlot(app.navPanels[0]!, { subPath: `task/${task.key}` }, { rpc });
+  await slot.findByRole("group", { name: "Draft files?" });
+  await waitFor(() => expect(read).toHaveBeenCalled());
+  slot.lifecycle.unmount();
+  resolve([new File(["saved"], "saved.txt")]);
+  await Promise.resolve();
+  expect(write).not.toHaveBeenCalled();
+});
 
 /** Opens Earlier and the answer form of its only confirmed or answered check. */
 async function changeAnswer(slot: ReturnType<typeof renderSlot>) {

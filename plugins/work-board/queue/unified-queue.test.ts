@@ -2,6 +2,7 @@ import { makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { MANAGER } from "../attention/fixtures";
 import { initializeTasksSchema, MIGRATIONS } from "../db/schema";
+import { BASELINE_VERSION } from "../db/baseline";
 import { fixture, fixtures } from "../schedule/fixture";
 import { receiptPolling } from "../steer";
 import { sweepQueueStarts } from "./executor-start";
@@ -329,14 +330,14 @@ describe("the manual start of a queued card", () => {
   });
 });
 
-describe("upgrading a queue of leads and a start queue", () => {
-  it("renumbers every project's rows into one order by old position, and keeps stays, receipts and starts", async () => {
+describe("current unified lead and start queues", () => {
+  it("preserves unified order, stays, receipts and starts across startup", async () => {
     const f = fixture();
     const other = f.store.tasks.createProject({ name: "Other", prefix: "OTH", color: "red" });
     const card = (title: string, status = "todo", projectId = f.tracker.id) => f.store.tasks.createTask({ projectId, title, status });
     const a1 = card("A1", "in_progress"), a2 = card("A2"), a3 = card("A3"), b1 = card("B1"), b2 = card("B2"), c1 = card("C1"), s1 = card("S1"), s2 = card("S2");
     const x1 = card("X1", "todo", other.id), y1 = card("Y1", "todo", other.id);
-    // The data as the previous version left it: per-queue positions, ties across queues, and an order that does not follow the added time.
+    // Current unified positions with historic per-queue log positions and tied timestamps.
     {
       const insert = f.db.prepare("INSERT INTO task_queue(task_id, project_id, thread_id, position, added_by, added_at) VALUES (?,?,?,?,?,?)");
       const rows: [typeof a1, string, string, number, string][] = [
@@ -345,8 +346,9 @@ describe("upgrading a queue of leads and a start queue", () => {
         [c1, f.tracker.id, "thr_lead_c", 1, "2026-01-01T00:00:07.000Z"], [s1, f.tracker.id, "start", 1, "2026-01-01T00:00:03.000Z"], [s2, f.tracker.id, "start", 2, "2026-01-01T00:00:02.000Z"],
         [x1, other.id, LEAD_A, 1, "2026-01-01T00:00:06.000Z"], [y1, other.id, "start", 1, "2026-01-01T00:00:06.000Z"],
       ];
+      const ranks: Record<string, number> = { A1: 3, A2: 5, A3: 8, B1: 2, B2: 7, C1: 4, S1: 1, S2: 6, X1: 2, Y1: 1 };
       for (const [task, projectId, thread, position, at] of rows) {
-        insert.run(task.id, projectId, thread, position, "owner", at);
+        insert.run(task.id, projectId, thread, ranks[task.title], "owner", at);
         f.db.prepare("INSERT INTO task_queue_log(change_id, at, project_id, thread_id, task_id, action, actor, old_position, new_position) VALUES (?,?,?,?,?, 'add', 'owner', NULL, ?)").run(`stay_${task.title}`, at, projectId, thread, task.id, position);
       }
     }
@@ -366,19 +368,8 @@ describe("upgrading a queue of leads and a start queue", () => {
       log: f.db.prepare("SELECT * FROM task_queue_log ORDER BY id").all().map((row) => ({ ...(row as object), lane_head_departure: undefined })),
     });
     const before = snapshot();
-    // Back to the previous schema: the version row, the index and the column of this change are gone.
-    // The dispatcher's migration came after it and is undone first: its table, its columns and its index.
-    // The two queue migrations are before the Oracle and report migrations; the migrations that follow stay applied.
-    const dispatchVersion = MIGRATIONS.findIndex((migration) => typeof migration === "string" && migration.includes("CREATE TABLE queue_auto_dispatch")) + 1;
-    const queueVersion = dispatchVersion - 1;
-    expect(queueVersion).toBeGreaterThan(0);
-    f.db.prepare("DELETE FROM schema_version WHERE version>=? AND version<=?").run(queueVersion, dispatchVersion);
-    f.db.exec("DROP INDEX queue_starts_open_hold; DROP TABLE queue_auto_dispatch; ALTER TABLE queue_starts DROP COLUMN origin; ALTER TABLE queue_starts DROP COLUMN hold; ALTER TABLE queue_starts DROP COLUMN queued_message_id; ALTER TABLE queue_starts DROP COLUMN request_id; ALTER TABLE queue_starts DROP COLUMN turn_id; ALTER TABLE queue_starts DROP COLUMN acked_at; ALTER TABLE queue_starts DROP COLUMN checked_at");
-    f.db.exec("DROP INDEX idx_task_queue_project_order; ALTER TABLE task_queue_log DROP COLUMN lane_head_departure; ALTER TABLE scheduled_starts DROP COLUMN queue_stay");
     initializeTasksSchema(f.db);
     initializeTasksSchema(f.db);
-    expect(f.db.prepare<[number], { n: number }>("SELECT COUNT(*) AS n FROM schema_version WHERE version=?").get(queueVersion)!.n).toBe(1);
-    expect(f.db.prepare<[number], { n: number }>("SELECT COUNT(*) AS n FROM schema_version WHERE version=?").get(dispatchVersion)!.n).toBe(1);
     expect(f.db.prepare<[], { name: string }>("PRAGMA index_info(idx_task_queue_project_order)").all().map((column) => column.name)).toEqual(["project_id", "position"]);
     const after = snapshot();
     // Nothing but the ranks changed; nothing was written to the history.
@@ -409,7 +400,7 @@ describe("upgrading a queue of leads and a start queue", () => {
     const sends = f.threads.sends;
     await expect(startThread(f, b1)).rejects.toThrow(/unknown outcome/);
     expect(f.threads.sends).toBe(sends);
-    // New writes after the upgrade work on the one order, with the new log fields; the old rows keep their per-queue ranks.
+    // New writes work on the one order, with the new log fields; the old rows keep their per-queue ranks.
     const a4 = card("A4");
     expect((await addLead(f, a4, LEAD_A, { actor: LEAD_A })).position).toBe(9);
     await f.call("queueRemove", { taskId: a1.id, actor: MANAGER });
@@ -417,11 +408,11 @@ describe("upgrading a queue of leads and a start queue", () => {
     expect(await keysInOrder(f)).toEqual([s1.key, b1.key, c1.key, a2.key, s2.key, b2.key, a3.key, a4.key]);
   });
 
-  it("starts a fresh install with the same order columns", async () => {
+  it("creates the current order columns on a fresh install", async () => {
     const f = fixture();
     expect(f.db.prepare<[], { name: string }>("PRAGMA table_info(task_queue_log)").all().map((column) => column.name)).toContain("lane_head_departure");
     expect(f.db.prepare<[], { name: string }>("PRAGMA index_list(task_queue)").all().map((index) => index.name)).toContain("idx_task_queue_project_order");
-    expect(f.db.prepare<[], { n: number }>("SELECT COUNT(*) AS n FROM schema_version").get()!.n).toBe(MIGRATIONS.length);
+    expect(f.db.prepare<[], { n: number }>("SELECT COUNT(*) AS n FROM schema_version").get()!.n).toBe(BASELINE_VERSION + MIGRATIONS.length);
   });
 });
 

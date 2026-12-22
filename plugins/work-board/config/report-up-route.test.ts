@@ -2,7 +2,7 @@ import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/tes
 import { expect, it } from "vitest";
 import plugin from "../server";
 import { createStore } from "../api";
-import { initializeTasksSchema, MIGRATIONS } from "../db/schema";
+import { initializeTasksSchema } from "../db/schema";
 import { reportRoute, setReportRoute } from "./report-notifications";
 
 function deferred() { let release!: () => void; const promise = new Promise<void>(resolve => { release = resolve; }); return { promise, release }; }
@@ -139,7 +139,7 @@ it("keeps up when a retired switch stays on and silences it when the switch goes
   } finally { await harness.dispose(); }
 });
 
-it("rebuilds the route table on upgrade without changing stored routes", async () => {
+it("preserves stored report routes across startup", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {
     const store = createStore(bb);
@@ -148,10 +148,6 @@ it("rebuilds the route table on upgrade without changing stored routes", async (
     setReportRoute(db, project.id, "ready", "both");
     setReportRoute(db, project.id, "question", null);
     setReportRoute(db, project.id, "info", "manager");
-    db.exec("DROP TABLE report_type_routes; CREATE TABLE report_type_routes (project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, kind TEXT NOT NULL, route TEXT NOT NULL CHECK(route IN ('none','lead','manager','both','removed')), PRIMARY KEY(project_id,kind));");
-    db.prepare("INSERT INTO report_type_routes VALUES (?,?,?),(?,?,?),(?,?,?)").run(project.id, "ready", "both", project.id, "question", "removed", project.id, "info", "manager");
-    const reportUpVersion = MIGRATIONS.findIndex((m) => typeof m === "string" && m.includes("CREATE TABLE report_type_routes_next")) + 1;
-    db.prepare("DELETE FROM schema_version WHERE version=?").run(reportUpVersion);
     initializeTasksSchema(db);
     expect(reportRoute(db, project.id, "ready")).toBe("both");
     expect(reportRoute(db, project.id, "question")).toBeNull();

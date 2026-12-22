@@ -111,7 +111,6 @@ it("recognizes historical per-card agent work without treating attachment as wor
   store.tasks.createComment({ taskId: worked.id, kind: "agent", threadId: "thr_old", authorName: "Agent", body: "Implemented the change" });
   store.tasks.createComment({ taskId: assigned.id, kind: "system", threadId: "thr_old", authorName: "Work Board", body: "Thread attached" });
   const db = host.bb.storage.database();
-  db.exec("DROP TRIGGER task_activity_agent_comment; DROP TABLE task_activity_claims; DROP TABLE task_activity_queue; DROP TABLE task_activity_history; DELETE FROM schema_version WHERE version=17");
   initializeTasksSchema(db);
   const service = uncached(activityService(host.bb, store));
   expect((await service.metadata([worked.id, assigned.id])).get(worked.id)?.state).toBeNull();

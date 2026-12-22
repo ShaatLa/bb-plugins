@@ -1,10 +1,10 @@
 import { legacyBoard, scheduleHistory } from "./db/legacy-schedule-fixture";
 import { MIGRATIONS } from "./db/schema";
+import { BASELINE_VERSION } from "./db/baseline";
 import { getWorkflowPolicy } from "./shared/workflow-policy";
 import { createHash } from "node:crypto";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
-import { DEFAULT_TASK_STATUSES } from "./shared/statuses";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import {
   createTasksStore,
   type CreatePresetInput,
@@ -60,54 +60,13 @@ function cursorForEmptyArrayFilter(
 }
 
 describe("tasks storage", () => {
-  it("migrates existing tasks to nullable current state columns", async () => {
+  it("creates tasks with nullable current state columns", async () => {
     const { db, store, harness } = setup();
     try {
       const project = createProject(store, "OLD");
       const task = store.createTask({ projectId: project.id, title: "Existing", description: "Preserved" });
-      db.exec("ALTER TABLE tasks DROP COLUMN progress_note; ALTER TABLE tasks DROP COLUMN progress_updated_at; ALTER TABLE tasks DROP COLUMN progress_updated_by; DELETE FROM schema_version WHERE version=28;");
       const migrated = createTasksStore(db);
       expect(migrated.getTask(task.id)).toMatchObject({ description: "Preserved", progressNote: null, progressUpdatedAt: null, progressUpdatedBy: null });
-    } finally { await harness.dispose(); }
-  });
-
-  it("backfills approvedVersion and firstApprovedVersion from the state and the approved review attempts", async () => {
-    const { db, store, harness } = setup();
-    try {
-      const project = createProject(store, "EXA");
-      const cases = [
-        { state: "approved", version: 3, approved: [1, 2], expected: [3, 1, "2026-01-01T00:00:00.000Z"] },
-        { state: "draft", version: 4, approved: [1, 2], expected: [2, 1, "2026-02-02T00:00:00.000Z"] },
-        { state: "approved", version: 2, approved: [], expected: [2, 2, "2026-01-01T00:00:00.000Z"] },
-        { state: "draft", version: 1, approved: [], expected: [null, null, null] },
-      ];
-      db.exec("ALTER TABLE task_plans DROP COLUMN approved_version; ALTER TABLE task_plans DROP COLUMN approved_at; ALTER TABLE task_plans DROP COLUMN scope_question; ALTER TABLE task_plans DROP COLUMN first_approved_version;");
-      db.prepare("DELETE FROM schema_version WHERE version = ?").run(78);
-      const tasks = cases.map((entry, index) => {
-        const task = store.createTask({ projectId: project.id, title: `Plan ${index}` });
-        db.prepare("INSERT INTO task_plans(task_id, format, version, body, state, updated_at, author_kind, author_name) VALUES (?, 'markdown', ?, '# Plan', ?, '2026-01-01T00:00:00.000Z', 'agent', 'author')").run(task.id, entry.version, entry.state);
-        for (const version of entry.approved)
-          db.prepare("INSERT INTO task_plan_reviews(task_id, version, reviewer_kind, submitted_at, decided_at, outcome) VALUES (?, ?, 'owner', '2026-01-01T00:00:00.000Z', ?, 'approved')").run(task.id, version, `2026-02-0${version}T00:00:00.000Z`);
-        db.prepare("INSERT INTO task_plan_reviews(task_id, version, reviewer_kind, submitted_at, outcome) VALUES (?, 1, 'owner', '2026-01-01T00:00:00.000Z', 'changes_requested')").run(task.id);
-        return task;
-      });
-      createTasksStore(db);
-      tasks.forEach((task, index) =>
-        expect(db.prepare<[string], { approved_version: number | null; first_approved_version: number | null; approved_at: string | null }>("SELECT approved_version, first_approved_version, approved_at FROM task_plans WHERE task_id = ?").get(task.id)).toEqual({ approved_version: cases[index]!.expected[0], first_approved_version: cases[index]!.expected[1], approved_at: cases[index]!.expected[2] }));
-    } finally { await harness.dispose(); }
-  });
-
-  it("leaves enabled_since null for a project that already had staffing on, and keeps the rows of the new table empty", async () => {
-    const { db, store, harness } = setup();
-    try {
-      const project = createProject(store, "EXA");
-      // The database as the release before the appended migration left it: staffing on, neither the column nor the table.
-      db.exec("DROP TABLE staffing_reminder_decisions; ALTER TABLE staffing_projects DROP COLUMN enabled_since;");
-      db.prepare("DELETE FROM schema_version WHERE version = ?").run(114);
-      db.prepare("INSERT INTO staffing_projects(project_id, enabled, updated_at) VALUES (?, 1, '2026-01-01T00:00:00.000Z')").run(project.id);
-      createTasksStore(db);
-      expect(db.prepare("SELECT enabled, enabled_since, updated_at FROM staffing_projects").all()).toEqual([{ enabled: 1, enabled_since: null, updated_at: "2026-01-01T00:00:00.000Z" }]);
-      expect(db.prepare("SELECT COUNT(*) AS n FROM staffing_reminder_decisions").get()).toEqual({ n: 0 });
     } finally { await harness.dispose(); }
   });
 
@@ -115,10 +74,6 @@ describe("tasks storage", () => {
     const { db, store, harness } = setup();
     try {
       const project = createProject(store, "EXA");
-      // The state before the appended migration: its tables and triggers do not exist yet.
-      db.exec(`DROP TRIGGER task_threads_lead_tenure_insert; DROP TRIGGER task_threads_lead_tenure_end; DROP TRIGGER task_threads_lead_tenure_start; DROP TRIGGER task_threads_lead_tenure_delete;
-        DROP TRIGGER tasks_tracker_change_voids_provenance; DROP TABLE card_create_requests; DROP TABLE card_provenance; DROP TABLE lead_tenure;`);
-      db.prepare("DELETE FROM schema_version WHERE version = ?").run(106);
       const led = store.createTask({ projectId: project.id, title: "Has a current lead" });
       const onlyFormer = store.createTask({ projectId: project.id, title: "Only a former lead" });
       const bare = store.createTask({ projectId: project.id, title: "No sessions" });
@@ -148,70 +103,6 @@ describe("tasks storage", () => {
     } finally { await harness.dispose(); }
   });
 
-  it("starts the re-confirmation of a plan that a release left with an accepted scope change", async () => {
-    const { db, store, harness } = setup();
-    try {
-      const project = createProject(store, "EXA");
-      db.exec("ALTER TABLE task_plans DROP COLUMN scope_changed_at; ALTER TABLE task_plans DROP COLUMN recap_confirmed_hash; ALTER TABLE task_plans DROP COLUMN recap_confirmed_version; ALTER TABLE task_plans DROP COLUMN recap_confirmed_at; ALTER TABLE task_plans DROP COLUMN recap_confirmed_by; ALTER TABLE task_plans DROP COLUMN recap_first_confirmed_at; ALTER TABLE task_plans DROP COLUMN recap_requested_version; ALTER TABLE task_plans DROP COLUMN recap_requested_by;");
-      db.prepare("DELETE FROM schema_version WHERE version = ?").run(79);
-      const pending = store.createTask({ projectId: project.id, title: "Pending scope" });
-      const plain = store.createTask({ projectId: project.id, title: "Plain" });
-      const insert = db.prepare("INSERT INTO task_plans(task_id, format, version, body, state, updated_at, author_kind, author_name, approved_version, approved_at, scope_question) VALUES (?, 'markdown', 2, '# Plan', 'draft', '2026-01-02T00:00:00.000Z', 'agent', 'author', 1, '2026-01-01T00:00:00.000Z', ?)");
-      insert.run(pending.id, "01EXAMPLEQUESTION");
-      insert.run(plain.id, null);
-      // An approval time that could not be recovered falls back to the time of the upgrade.
-      const unknown = store.createTask({ projectId: project.id, title: "Unknown approval time" });
-      db.prepare("INSERT INTO task_plans(task_id, format, version, body, state, updated_at, author_kind, author_name, approved_version, scope_question) VALUES (?, 'markdown', 2, '# Plan', 'draft', '2026-01-02T00:00:00.000Z', 'agent', 'author', 1, ?)").run(unknown.id, "01EXAMPLEQUESTION");
-      createTasksStore(db);
-      const row = (id: string) => db.prepare("SELECT scope_changed_at, recap_confirmed_hash, recap_requested_version FROM task_plans WHERE task_id = ?").get(id);
-      expect(row(pending.id)).toEqual({ scope_changed_at: "2026-01-01T00:00:00.000Z", recap_confirmed_hash: null, recap_requested_version: null });
-      expect((row(unknown.id) as { scope_changed_at: string }).scope_changed_at).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
-      expect(row(plain.id)).toEqual({ scope_changed_at: null, recap_confirmed_hash: null, recap_requested_version: null });
-    } finally { await harness.dispose(); }
-  });
-
-  it("carries the 0.127.0 Recap section over into the Overview field, with its acknowledgement and the first confirmation time", async () => {
-    const { db, store, harness } = setup();
-    try {
-      const project = createProject(store, "EXA");
-      db.exec("ALTER TABLE task_plans DROP COLUMN recap_body; ALTER TABLE task_plans DROP COLUMN recap_revision; ALTER TABLE task_plans DROP COLUMN recap_updated_at; ALTER TABLE task_plans DROP COLUMN recap_updated_by; ALTER TABLE task_plans DROP COLUMN recap_ack_revision; ALTER TABLE task_plans DROP COLUMN recap_ack_at; ALTER TABLE task_plans DROP COLUMN recap_ack_by; ALTER TABLE task_plans DROP COLUMN recap_first_ack_at;");
-      db.prepare("DELETE FROM schema_version WHERE version = ?").run(80);
-      const text = "You get one table.\nOut of scope: the UI.";
-      const hash = (value: string) => createHash("sha256").update(value).digest("hex");
-      const plan = (title: string, body: string, confirmation: { hash: string | null; first: string | null }) => {
-        const task = store.createTask({ projectId: project.id, title });
-        db.prepare("INSERT INTO task_plans(task_id, format, version, body, state, updated_at, author_kind, author_name, recap_confirmed_hash, recap_confirmed_version, recap_confirmed_at, recap_confirmed_by, recap_first_confirmed_at) VALUES (?, 'markdown', 2, ?, 'draft', '2026-01-03T00:00:00.000Z', 'agent', 'author', ?, 1, '2026-01-02T00:00:00.000Z', 'Owner', ?)")
-          .run(task.id, body, confirmation.hash, confirmation.first);
-        return task;
-      };
-      const withSection = `# Plan\n\n## Recap\n\n${text}\n\n## Steps\n- one\n`;
-      const matched = plan("Matched", withSection, { hash: hash(text), first: "2026-01-02T00:00:00.000Z" });
-      const unconfirmed = plan("Unconfirmed", withSection, { hash: null, first: null });
-      const edited = plan("Edited after the confirmation", withSection, { hash: hash("An older text."), first: "2026-01-02T00:00:00.000Z" });
-      const deleted = plan("Section deleted", "# Plan\n\n## Steps\n- one\n", { hash: hash(text), first: "2026-01-02T00:00:00.000Z" });
-      const none = plan("No section", "# Plan\n\n## Steps\n- one\n", { hash: null, first: null });
-      const russian = plan("Russian heading", "# Plan\n\n## Рекап\nВы получаете одну таблицу.\n", { hash: null, first: null });
-      const nested = plan("Subheading stays in it", `# Plan\n\n## Recap\nShort.\n\n### Detail\nMore.\n\n## Steps\n- one\n`, { hash: null, first: null });
-      createTasksStore(db);
-      const row = (id: string) => db.prepare("SELECT recap_body, recap_revision, recap_updated_at, recap_updated_by, recap_ack_revision, recap_ack_at, recap_ack_by, recap_first_ack_at FROM task_plans WHERE task_id = ?").get(id);
-      const empty = { recap_body: null, recap_revision: 0, recap_updated_at: null, recap_updated_by: null, recap_ack_revision: null, recap_ack_at: null, recap_ack_by: null };
-      const copied = { recap_body: text, recap_revision: 1, recap_updated_at: "2026-01-03T00:00:00.000Z", recap_updated_by: "author" };
-      // A matching confirmation becomes the acknowledgement of revision 1.
-      expect(row(matched.id)).toEqual({ ...copied, recap_ack_revision: 1, recap_ack_at: "2026-01-02T00:00:00.000Z", recap_ack_by: "Owner", recap_first_ack_at: "2026-01-02T00:00:00.000Z" });
-      // Without a matching confirmation it is unacknowledged; the first confirmation time survives whether or not the text matches.
-      expect(row(unconfirmed.id)).toEqual({ ...copied, recap_ack_revision: null, recap_ack_at: null, recap_ack_by: null, recap_first_ack_at: null });
-      expect(row(edited.id)).toEqual({ ...copied, recap_ack_revision: null, recap_ack_at: null, recap_ack_by: null, recap_first_ack_at: "2026-01-02T00:00:00.000Z" });
-      expect(row(deleted.id)).toEqual({ ...empty, recap_first_ack_at: "2026-01-02T00:00:00.000Z" });
-      // A plan without the section stays empty; the Russian heading is no Recap; a deeper heading stays inside the section, the next `##` ends it.
-      expect(row(none.id)).toEqual({ ...empty, recap_first_ack_at: null });
-      expect(row(russian.id)).toEqual({ ...empty, recap_first_ack_at: null });
-      expect(row(nested.id)).toMatchObject({ recap_body: "Short.\n\n### Detail\nMore.", recap_revision: 1 });
-      // The section stays in the body, and the old columns stay.
-      expect((db.prepare("SELECT body FROM task_plans WHERE task_id = ?").get(matched.id) as { body: string }).body).toBe(withSection);
-      expect((db.prepare("SELECT recap_confirmed_hash FROM task_plans WHERE task_id = ?").get(matched.id) as { recap_confirmed_hash: string }).recap_confirmed_hash).toBe(hash(text));
-    } finally { await harness.dispose(); }
-  });
-
   it("initializes its versioned schema idempotently", async () => {
     const { db, harness } = setup();
     try {
@@ -222,7 +113,7 @@ describe("tasks storage", () => {
             "SELECT COUNT(*) AS count FROM schema_version",
           )
           .get()?.count,
-      ).toBe(MIGRATIONS.length);
+      ).toBe(BASELINE_VERSION + MIGRATIONS.length);
       expect(db.prepare<[], { name: string }>("PRAGMA index_info(idx_task_pr_links_identity)").all().map((column) => column.name)).toEqual(["identity", "task_id"]);
       const columns = db.prepare<[], { name: string }>("PRAGMA table_info(tasks)").all().map(column => column.name);
       expect(columns).toEqual(expect.arrayContaining(["progress_note", "progress_updated_at", "progress_updated_by"]));
@@ -238,7 +129,7 @@ describe("tasks storage", () => {
     }
   });
 
-  it("rebuilds projects to allow a 3-day auto-archive without losing rows that reference them", async () => {
+  it("preserves related rows when setting a 3-day auto-archive", async () => {
     const { db, harness } = setup();
     try {
       const store = createTasksStore(db);
@@ -246,15 +137,6 @@ describe("tasks storage", () => {
       const task = store.createTask({ projectId: project.id, title: "Still here" });
       store.createComment({ taskId: task.id, kind: "user", authorName: "You", body: "Kept" });
       const objects = db.prepare<[], { sql: string }>("SELECT sql FROM sqlite_master WHERE tbl_name='projects' AND type IN ('index','trigger') AND sql IS NOT NULL").all();
-      const sql = db.prepare<[], { sql: string }>("SELECT sql FROM sqlite_master WHERE type='table' AND name='projects'").get()!.sql;
-      db.pragma("foreign_keys = OFF");
-      db.exec("CREATE TEMP TABLE p AS SELECT * FROM projects; DROP TABLE projects;");
-      db.exec(sql.replace("IN ('off', '3', '7', '14', '30')", "IN ('off', '7', '14', '30')"));
-      db.exec("INSERT INTO projects SELECT * FROM p; DROP TABLE p; DELETE FROM schema_version WHERE version=29;");
-      for (const object of objects) db.exec(object.sql);
-      db.pragma("foreign_keys = ON");
-      expect(() => db.prepare("UPDATE projects SET auto_archive_after_days='3' WHERE id=?").run(project.id)).toThrow();
-
       const upgraded = createTasksStore(db);
       expect(upgraded.updateProject(project.id, { autoArchiveAfterDays: "3" }).autoArchiveAfterDays).toBe("3");
       expect(upgraded.getTask(task.id)?.title).toBe("Still here");
@@ -266,7 +148,7 @@ describe("tasks storage", () => {
     }
   });
 
-  it("retires the status trigger while preserving former templates, results and history", async () => {
+  it("preserves former templates, results and history on the current schema", async () => {
     const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
     const db = bb.storage.database();
     try {
@@ -275,16 +157,10 @@ describe("tasks storage", () => {
       const related = () => ["tasks", "task_threads", "comments"].map(table => db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all());
       const before = related();
       const history = scheduleHistory(db);
-      expect(trigger()).toBeTruthy();
-      expect(db.pragma("foreign_keys", { simple: true })).toBe(1);
-      createTasksStore(db);
-      const store = createTasksStore(db);
       expect(trigger()).toBeUndefined();
-      const after = related();
-      expect(after[0].map(value => { const { progress_kind: _kind, progress_revision: _revision, ...row } = value as Record<string, unknown>; return row; })).toEqual(before[0]);
-      expect(after[1].every(value => (value as Record<string, unknown>).last_working_at === null)).toBe(true);
-      expect(after[1].map((value) => { const { last_working_at: _added, role: _role, historical_lead: _marker, ...row } = value as Record<string, unknown>; return row; })).toEqual(before[1]);
-      expect(after[2].map(value => { const { dod_order: _order, decision: _decision, ...row } = value as Record<string, unknown>; return row; })).toEqual(before[2]);
+      expect(db.pragma("foreign_keys", { simple: true })).toBe(1);
+      const store = createTasksStore(db);
+      expect(related()).toEqual(before);
       expect(scheduleHistory(db)).toEqual(history);
       expect(db.pragma("foreign_key_check")).toEqual([]);
       expect(store.listTasks({ projectId: f.projectId }).map(t => t.id).sort()).toEqual([f.template, f.pending, f.completed, f.parent, f.once, f.expired].sort());
@@ -321,52 +197,10 @@ describe("tasks storage", () => {
       const custom = store.createProject({ name: "Custom", prefix: "CUS", color: "blue" });
       db.prepare("UPDATE projects SET workflow_policy = NULL WHERE id = ?").run(before.id);
       db.prepare(`UPDATE projects SET workflow_policy = '{"ownerDecisionLabel":"needs owner"}' WHERE id = ?`).run(custom.id);
-      db.exec("DELETE FROM schema_version WHERE version=33;");
       const migrated = createTasksStore(db);
-      expect(getWorkflowPolicy(migrated.getProject(before.id)!).ownerDecisionLabel).toBe("решение владельца");
+      expect(getWorkflowPolicy(migrated.getProject(before.id)!).ownerDecisionLabel).toBe("owner decision");
       expect(getWorkflowPolicy(migrated.getProject(custom.id)!).ownerDecisionLabel).toBe("needs owner");
       expect(getWorkflowPolicy(migrated.createProject({ name: "After", prefix: "AFT", color: "blue" })).ownerDecisionLabel).toBe("owner decision");
-    } finally {
-      await harness.dispose();
-    }
-  });
-
-  it("migrates existing presets to the project-default environment", async () => {
-    const { db, harness } = setup();
-    try {
-      db.exec(`
-        DELETE FROM schema_version WHERE version IN (3, 6);
-        DROP TABLE presets;
-        CREATE TABLE presets (
-          id TEXT PRIMARY KEY,
-          name TEXT NOT NULL UNIQUE COLLATE NOCASE,
-          provider_id TEXT NOT NULL,
-          model_id TEXT NOT NULL,
-          reasoning_level TEXT NOT NULL,
-          permission_mode TEXT NOT NULL,
-          instructions TEXT NOT NULL,
-          builtin INTEGER NOT NULL DEFAULT 0 CHECK (builtin IN (0, 1)),
-          created_at TEXT NOT NULL
-        );
-        INSERT INTO presets (
-          id, name, provider_id, model_id, reasoning_level, permission_mode,
-          instructions, builtin, created_at
-        ) VALUES (
-          '01J00000000000000000000000', 'Legacy', 'codex', 'gpt-5', 'high',
-          'full', '', 0, '2026-07-15T00:00:00.000Z'
-        );
-      `);
-
-      const migrated = createTasksStore(db).getPreset(
-        "01J00000000000000000000000",
-      );
-
-      expect(migrated).toMatchObject({
-        environmentKind: "project-default",
-        baseBranch: null,
-        machineId: null,
-        serviceTier: null,
-      });
     } finally {
       await harness.dispose();
     }
@@ -376,10 +210,6 @@ describe("tasks storage", () => {
     const { db, harness } = setup();
     try {
       db.exec(`
-        DELETE FROM schema_version WHERE version = 8;
-        ALTER TABLE presets DROP COLUMN service_tier;
-        ALTER TABLE presets ADD COLUMN service_tier TEXT
-          CHECK (service_tier IN ('default', 'fast'));
         INSERT INTO presets (
           id, name, provider_id, model_id, reasoning_level, service_tier,
           permission_mode, instructions, builtin, created_at
@@ -399,38 +229,6 @@ describe("tasks storage", () => {
           serviceTier: "ultrafast",
         }),
       ).toMatchObject({ serviceTier: "ultrafast" });
-    } finally {
-      await harness.dispose();
-    }
-  });
-
-  it("migrates retired preset permission modes to Accept Edits", async () => {
-    const { db, harness } = setup();
-    try {
-      db.exec(`
-        DELETE FROM schema_version WHERE version = 5;
-        INSERT INTO presets (
-          id, name, provider_id, model_id, reasoning_level, permission_mode,
-          instructions, builtin, created_at
-        ) VALUES
-          (
-            '01J00000000000000000000001', 'Legacy readonly', 'codex',
-            'gpt-5', 'high', 'readonly', '', 0,
-            '2026-07-15T00:00:00.000Z'
-          ),
-          (
-            '01J00000000000000000000002', 'Legacy workspace', 'codex',
-            'gpt-5', 'high', 'workspace-write', '', 0,
-            '2026-07-15T00:00:00.000Z'
-          );
-      `);
-
-      const modes = createTasksStore(db)
-        .listPresets()
-        .filter((preset) => preset.name.startsWith("Legacy "))
-        .map((preset) => preset.permissionMode);
-
-      expect(modes).toEqual(["accept-edits", "accept-edits"]);
     } finally {
       await harness.dispose();
     }
@@ -1146,29 +944,18 @@ describe("tasks storage", () => {
   });
 });
 
-it("retires obsolete settings and tables when upgrading a populated database", async () => {
+it("creates current tables without obsolete settings and tables", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board-upgrade-test" });
   const db = bb.storage.database();
   try {
-    db.exec("CREATE TABLE schema_version (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)");
-    db.pragma("foreign_keys = OFF");
-    const retireIndex = MIGRATIONS.findIndex((m) => typeof m === "string" && m.includes("DROP TABLE IF EXISTS checks_config"));
-    for (const [index, migration] of MIGRATIONS.slice(0, retireIndex).entries()) {
-      if (typeof migration === "string") db.exec(migration); else migration(db, () => {});
-      db.prepare("INSERT INTO schema_version VALUES (?, ?)").run(index + 1, "2026-01-01");
-    }
-    db.pragma("foreign_keys = ON");
-    db.exec(`INSERT INTO projects(id,name,prefix,color,created_at,check_readiness,done_requires_review,done_from_statuses,check_receipt)
-      VALUES ('project','Example','EXA','blue','2026-01-01','on','on','["todo"]','{}');
-      INSERT INTO checks_config(tracker_id,enabled,branch) VALUES ('project',1,'main');
-      INSERT INTO tasks(id,project_id,number,title,status,priority,position,created_at,updated_at)
-      VALUES ('task','project',1,'Existing','todo','none',1,'2026-01-01','2026-01-01');`);
-    createTasksStore(db);
+    const store = createTasksStore(db);
+    const project = store.createProject({name: "Example", prefix: "EXA", color: "blue"});
+    const task = store.createTask({projectId: project.id, title: "Existing"});
     const columns = db.prepare<[], { name: string }>("PRAGMA table_info(projects)").all().map(row => row.name);
     for (const name of ["check_receipt", "check_readiness", "done_requires_review", "done_from_statuses"]) expect(columns).not.toContain(name);
     for (const name of ["checks_config", "task_review_log", "review_gate_decisions", "pr_link_history", "check_receipt_verdicts"]) expect(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(name)).toBeUndefined();
     for (const name of ["project_pr_history", "pr_review_moves", "check_answer_outbox"]) expect(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(name)).toBeDefined();
-    expect(db.prepare("SELECT title FROM tasks WHERE id='task'").get()).toEqual({ title: "Existing" });
-    db.exec("UPDATE tasks SET status='done' WHERE id='task'");
+    expect(db.prepare("SELECT title FROM tasks WHERE id=?").get(task.id)).toEqual({ title: "Existing" });
+    db.prepare("UPDATE tasks SET status='done' WHERE id=?").run(task.id);
   } finally { await harness.dispose(); }
 });

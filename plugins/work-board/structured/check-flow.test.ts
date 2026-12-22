@@ -2,8 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createFakePluginHost, makeThreadResponse, type FakePluginHarness } from "@get-bb/plugin-sdk/testing";
 import { createStore, registerTasksApi } from "../api";
 import { registerTasksCli } from "../cli";
-import { refreshCheckFlow, rebuildCheckFlow } from "../db/check-flow";
-import { initializeTasksSchema, MIGRATIONS } from "../db/schema";
+import { refreshCheckFlow } from "../db/check-flow";
 import { checkFlow } from "../shared/check-flow";
 import { questionSchema, type TaskQuestion } from "../shared/contract";
 import { createStructuredStore } from "./store";
@@ -145,18 +144,14 @@ describe("holds after a failed check", () => {
     expect(heldSeen).toBeGreaterThan(5);
   });
 
-  it("is rebuilt by the migration and by rebuildCheckFlow", async () => {
+  it("rebuilds one card's held checks from its current questions", async () => {
     const { structured, task, db, ask, answer, held } = setup();
     const [one, two] = [await ask("One?", 1), await ask("Two?", 2)];
     await answer(one, [], "broken");
     const expected = [{ question_id: two.id, held_by: one.id }];
     expect(held()).toEqual(expected);
     db.prepare("DELETE FROM task_question_holds").run();
-    rebuildCheckFlow(db);
-    expect(held()).toEqual(expected);
-    db.exec("DROP TABLE task_question_holds");
-    db.prepare("DELETE FROM schema_version WHERE version = ?").run(MIGRATIONS.findIndex((step) => typeof step === "function" && step.toString().includes("CREATE_HOLDS_TABLE")) + 1);
-    initializeTasksSchema(db);
+    refreshCheckFlow(db, task.id);
     expect(held()).toEqual(expected);
     expect(structured.listQuestions(task.id)).toHaveLength(2);
   });
