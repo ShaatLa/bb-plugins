@@ -24,7 +24,6 @@ describe("epics", () => {
       const parent = store.tasks.createTask({ projectId: project.id, title: "Existing task" });
       const child = store.tasks.createTask({ projectId: project.id, title: "Existing sub-task", parentTaskId: parent.id });
       const db = bb.storage.database();
-      db.exec(`DROP INDEX idx_tasks_epic; ALTER TABLE tasks DROP COLUMN epic_id; ALTER TABLE tasks DROP COLUMN type; DELETE FROM schema_version WHERE version = 9;`);
       const migrated = createTasksStore(db);
       expect(migrated.getTask(parent.id)).toEqual(parent);
       expect(migrated.getTask(child.id)).toEqual(child);

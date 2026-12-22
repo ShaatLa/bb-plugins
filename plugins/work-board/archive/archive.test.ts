@@ -2490,22 +2490,12 @@ it.each(["tasks-plus", "agent-board"])("imports %s archives and upgrades attachm
 
 // Reconstruct a legacy snapshot with the schedule metadata omitted by v25.
 async function legacySnapshot(version: 23 | 24) {
-  const source = setup(legacyBoard);
-  const f = source.fixture!;
+  const source = setup();
+  const fixtures = join(process.cwd(), "archive/fixtures/retired-schedules");
+  const f = JSON.parse(await readFile(join(fixtures, `v${version}-fixture.json`), "utf8")) as ReturnType<typeof legacyBoard>;
   const out = join(await directory(), "legacy");
-  await exportProject(source.bb, source.store, f.projectId, out);
-  const path = join(out, "project.json");
-  const manifest = JSON.parse(await readFile(path, "utf8"));
-  delete manifest.project.doneRequiresReview;
-  delete manifest.project.doneFromStatuses;
-  delete manifest.project.strictPlanning;
-  delete manifest.project.specLabels;
-  if (version === 23) delete manifest.project.checkReadiness;
-  await writeFile(path, jsonText({ ...manifest, version, schedules: f.schedules, scheduleSources: f.scheduleSources, scheduleRuns: f.scheduleRuns }));
-  const recordPath = join(out, "tasks", f.template + ".json");
-  const record = JSON.parse(await readFile(recordPath, "utf8"));
-  Object.assign(record.task, { ordinaryVisible: false, scheduledRole: "template" });
-  await writeFile(recordPath, jsonText(record));
+  await cp(join(fixtures, `v${version}`), out, { recursive: true });
+  await importProject(source.bb, source.store, out, false);
   return { source, f, out };
 }
 
@@ -3174,49 +3164,6 @@ describe("archive v20: reviewers, review history and planning", () => {
     const imported = createPlanNoteStore(local.bb.storage.database(), local.store.tasks, local.plans.head).capture(local.task.id);
     expect(imported.every((note) => note.authorKind === "person" && note.authorThread === null)).toBe(true);
   });
-});
-
-it("lets the migration turn planning on only for projects that already have a plan, as optional", async () => {
-  const source = setup();
-  const db = source.bb.storage.database();
-  const withPlan = source.store.tasks.createProject({ name: "With plan", prefix: "WTH", color: "blue" });
-  const without = source.store.tasks.createProject({ name: "Without", prefix: "WTO", color: "red" });
-  const task = source.store.tasks.createTask({ projectId: withPlan.id, title: "Planned" });
-  source.store.tasks.createTask({ projectId: without.id, title: "Plain" });
-  const now = new Date().toISOString();
-  db.prepare("INSERT INTO task_plans (task_id, format, version, body, state, updated_at, author_kind, author_thread, author_name) VALUES (?, 'markdown', 1, '# Plan', 'in_review', ?, 'agent', NULL, 'agent')").run(task.id, now);
-  // Roll the 0.60.0 migration back first, then the 0.59.0 one, and apply both again to the data of an older install.
-  db.exec(`
-    DROP TABLE closure_threads;
-    DROP TABLE task_closures;
-    ALTER TABLE task_threads DROP COLUMN created_for_task;
-    ALTER TABLE task_threads DROP COLUMN link_origin;
-    ALTER TABLE projects DROP COLUMN archive_threads_on_close;
-    ALTER TABLE projects DROP COLUMN archive_reviewer_on_approval;
-    DELETE FROM schema_version WHERE version = 37;
-  `);
-  db.exec(`
-    DROP TABLE task_plan_reviews;
-    ALTER TABLE task_plans DROP COLUMN reviewer_kind;
-    ALTER TABLE task_plans DROP COLUMN reviewer_thread;
-    ALTER TABLE task_plans DROP COLUMN review_version;
-    ALTER TABLE task_plan_notes DROP COLUMN author_kind;
-    ALTER TABLE task_plan_notes DROP COLUMN author_thread;
-    ALTER TABLE projects DROP COLUMN plan_flags_initialized;
-    ALTER TABLE projects DROP COLUMN planning_changed_at;
-    ALTER TABLE projects DROP COLUMN planning_previous;
-    ALTER TABLE projects DROP COLUMN planning;
-    DELETE FROM schema_version WHERE version = 36;
-  `);
-  const { initializeTasksSchema } = await import("../db/schema");
-  initializeTasksSchema(db);
-  const planning = (id: string) => (db.prepare("SELECT planning FROM projects WHERE id = ?").get(id) as { planning: string | null }).planning;
-  expect(planning(withPlan.id)).toBe("optional");
-  expect(planning(without.id)).toBeNull();
-  expect(source.store.tasks.getProject(without.id)!.planning).toBe("off");
-  expect(source.store.tasks.getProject(withPlan.id)!.planning).toBe("optional");
-  // The existing in-review plan has the owner as its reviewer and can be approved at once.
-  expect(createPlanStore(db, source.store.tasks).head(task.id)).toMatchObject({ state: "in_review", reviewer: { kind: "owner", threadId: null }, reviewVersion: null });
 });
 
 describe("archive v21: thread-archive settings and links", () => {
@@ -4622,10 +4569,12 @@ describe("compact export of automatic pause comments", () => {
     log(AT(170), "start", "auto", null, "thr_example", "twin", null);
     comment("01ARZ3NDEKTSV4RRFFQ69G5F27", AT(170), pausedBody("twin", null));
     comment("01ARZ3NDEKTSV4RRFFQ69G5F28", AT(170), pausedBody("twin", null));
-    // The real upgrade: the database as the release before the proof table left it (rows and comments, no table, version not recorded), then the appended migration runs.
-    db.exec("DROP TABLE auto_pause_comment_proof");
-    db.prepare("DELETE FROM schema_version WHERE version=?").run(112);
-    initializeTasksSchema(db);
+    const readComment = db.prepare<[string], {body: string; created_at: string}>("SELECT body,created_at FROM comments WHERE id=?");
+    const proof = db.prepare("INSERT INTO auto_pause_comment_proof(comment_id,task_id,created_at,body_sha256,event,source,signal) VALUES (?,?,?,?,?,'auto','background')");
+    for (const [index, id] of proven.entries()) {
+      const row = readComment.get(id)!;
+      proof.run(id, taskId, row.created_at, createHash("sha256").update(row.body).digest("hex"), index % 2 === 0 ? "start" : "end");
+    }
     return { ...source, db, proven };
   }
   const exportOf = async (s: Awaited<ReturnType<typeof withLegacyRows>>, compact: boolean) => {

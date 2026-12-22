@@ -1,6 +1,16 @@
 name: Work Board CI
 
 on:
+  workflow_dispatch:
+    inputs:
+      workers:
+        description: Vitest worker count for timing experiments
+        type: choice
+        options:
+          - '2'
+          - '3'
+          - '4'
+        default: '4'
   push:
     paths:
       - "plugins/work-board/**"
@@ -28,9 +38,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.x"
+      - run: |
+          nproc
+          lscpu
+          free -h
       - run: bun install --frozen-lockfile
       - run: npm run typecheck
-      - run: npm test -- --maxWorkers=2
+      - run: npm test -- --maxWorkers="$WB_MAX_WORKERS"
+        env:
+          WB_MAX_WORKERS: ${{ inputs.workers || '4' }}
       - run: python3 -m unittest discover -s scripts -p 'test_*.py'
       - run: npm install --global bb-app@0.48.1
       - run: npm run build
