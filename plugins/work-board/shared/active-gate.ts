@@ -1,7 +1,7 @@
 import { z } from "zod";
 
 // The wire between Work Board and Spawn Gate for active-card slots (v1). Work Board authenticates every method below with the host's named caller
-// (`experimental_caller`: a plugin with the exact id "spawn-gate"); nothing here carries an actor, an authorization flag or an occupancy claim from the caller.
+// (`experimental_caller`: a plugin with the exact id "spawn-gate"). Recipient eligibility is a peer opt-in, not proof of the invoking process's identity.
 
 const ulid = z.string().regex(/^[0-7][0-9A-HJKMNP-TV-Z]{25}$/);
 export const attemptIdSchema = z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/);
@@ -51,9 +51,9 @@ export const GATE_OUTCOMES = ["no_start", "unknown", "child_confirmed", "child_s
 
 /** The peer methods Work Board provides to Spawn Gate (versioned in the name, strict flat inputs). */
 export const activeCardGateMethods = {
-  "activeCards.inspect.v1": { input: z.object({ taskId: ulid, bbProjectId }).strict(), output: gateInspectOutput },
+  "activeCards.inspect.v1": { input: z.object({ taskId: ulid, bbProjectId, parentThreadId: threadId.optional() }).strict(), output: gateInspectOutput },
   "activeCards.reserve.v1": {
-    input: z.object({ attemptId: attemptIdSchema, taskId: ulid, bbProjectId, parentThreadId: threadId, role: roleKey, workBoardLaunchId: z.string().min(1).max(64).optional() }).strict(),
+    input: z.object({ attemptId: attemptIdSchema, taskId: ulid, bbProjectId, parentThreadId: threadId, role: roleKey, workBoardLaunchId: z.string().min(1).max(64).optional(), allowRecipientDelivery: z.literal(true).optional() }).strict(),
     output: z.union([gateOffSchema, gateReceiptSchema, gateHeldSchema]),
   },
   "activeCards.settle.v1": {

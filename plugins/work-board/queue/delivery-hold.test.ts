@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { inspectAdmission } from "../active-limit/admission";
 import { computeOccupancy } from "../active-limit/occupancy";
 import { fixtures } from "../schedule/fixture";
@@ -20,6 +20,118 @@ const complete = (f: AutoFixture, thread: string) => {
 };
 
 describe("the delivery hold of a send to a lead", () => {
+  it("admits the recipient through Gate while preserving the delivery and attempt fences", async () => {
+    const f = autoFixture();
+    f.limit(1);
+    const a = f.card("A", "todo");
+    await f.addLead(a, LEAD_A);
+    await startThread(f, a);
+    const inspect = (parentThreadId?: string) => f.gateCall("activeCards.inspect.v1", { taskId: a.id, bbProjectId: "proj_example", ...(parentThreadId ? { parentThreadId } : {}) });
+    expect(await inspect()).toMatchObject({ status: "held", reasonCode: "project_active_card_launch_unresolved" });
+    expect(await inspect(LEAD_B)).toMatchObject({ status: "held", reasonCode: "project_active_card_launch_unresolved" });
+    expect(await f.reserve(a.id, { parentThreadId: LEAD_B, allowRecipientDelivery: true })).toMatchObject({ status: "held", reasonCode: "project_active_card_launch_unresolved" });
+    expect(await inspect(LEAD_A)).toMatchObject({ status: "ok", admission: "holds_slot" });
+    expect(await f.reserve(a.id, { parentThreadId: LEAD_A })).toMatchObject({ status: "held", reasonCode: "project_active_card_launch_unresolved" });
+    expect(await f.reserve(a.id, { parentThreadId: LEAD_A, allowRecipientDelivery: true })).toMatchObject({ status: "reserved", slot: "existing" });
+    expect(await f.reserve(a.id, { attemptId: "att_second", parentThreadId: LEAD_A, allowRecipientDelivery: true })).toMatchObject({ status: "held", reasonCode: "project_active_card_launch_unresolved" });
+    expect(hold(f)).toEqual(["open"]);
+  });
+
+  it("keeps uncertain deliveries and changed recipients fenced", async () => {
+    const f = autoFixture();
+    f.limit(null);
+    const a = f.card("A", "todo");
+    await f.addLead(a, LEAD_A);
+    await startThread(f, a);
+    const inspect = () => f.gateCall("activeCards.inspect.v1", { taskId: a.id, bbProjectId: "proj_example", parentThreadId: LEAD_A });
+    const reserve = () => f.reserve(a.id, { parentThreadId: LEAD_A, allowRecipientDelivery: true });
+    for (const state of ["sending", "unknown"]) {
+      f.db.prepare("UPDATE queue_starts SET state=? WHERE task_id=?").run(state, a.id);
+      expect(await inspect()).toMatchObject({ status: "held", reasonCode: "project_active_card_launch_unresolved" });
+      expect(await reserve()).toMatchObject({ status: "held", reasonCode: "project_active_card_launch_unresolved" });
+    }
+    f.db.prepare("UPDATE queue_starts SET state='sent', thread_id=? WHERE task_id=?").run(LEAD_B, a.id);
+    expect(await inspect()).toMatchObject({ status: "held", reasonCode: "project_active_card_launch_unresolved" });
+    expect(await reserve()).toMatchObject({ status: "held", reasonCode: "project_active_card_launch_unresolved" });
+  });
+
+  it("rechecks the delivery after the parent host read", async () => {
+    const f = autoFixture();
+    f.limit(1);
+    const a = f.card("A", "todo");
+    await f.addLead(a, LEAD_A);
+    await startThread(f, a);
+    expect(await f.gateCall("activeCards.inspect.v1", { taskId: a.id, bbProjectId: "proj_example", parentThreadId: LEAD_A })).toMatchObject({ status: "ok" });
+    const pause = f.holdNextRead(LEAD_A);
+    const pending = f.reserve(a.id, { parentThreadId: LEAD_A, allowRecipientDelivery: true });
+    await vi.waitFor(() => expect(pause.reached()).toBe(true));
+    f.db.prepare("UPDATE queue_starts SET thread_id=? WHERE task_id=?").run(LEAD_B, a.id);
+    pause.release();
+    expect(await pending).toMatchObject({ status: "held", reasonCode: "project_active_card_launch_unresolved" });
+    expect(hold(f)).toEqual(["open"]);
+  });
+
+  it("keeps another unresolved delivery ahead of the recipient exception", async () => {
+    const f = autoFixture();
+    f.limit(null);
+    const a = f.card("A", "todo");
+    await f.addLead(a, LEAD_A);
+    await startThread(f, a);
+    const at = new Date().toISOString();
+    f.db.prepare(`INSERT INTO queue_starts(id,task_id,project_id,stay,thread_id,state,marker,actor,attempted_at,created_at,updated_at,hold)
+      VALUES(?,?,?,?,?,'unknown',?,?,?,?,?,'open')`).run("other-delivery", a.id, f.tracker.id, "another-stay", LEAD_B, "marker", MANAGER, at, at, at);
+    const inspect = () => f.gateCall("activeCards.inspect.v1", { taskId: a.id, bbProjectId: "proj_example", parentThreadId: LEAD_A });
+    const reserve = () => f.reserve(a.id, { parentThreadId: LEAD_A, allowRecipientDelivery: true });
+    expect(await inspect()).toMatchObject({ status: "held", reasonCode: "project_active_card_launch_unresolved", message: expect.stringContaining("unknown outcome") });
+    expect(await reserve()).toMatchObject({ status: "held", reasonCode: "project_active_card_launch_unresolved", message: expect.stringContaining("unknown") });
+    f.db.prepare("UPDATE queue_starts SET state='sent' WHERE id=?").run("other-delivery");
+    expect(await inspect()).toMatchObject({ status: "held", reasonCode: "project_active_card_launch_unresolved" });
+    expect(await reserve()).toMatchObject({ status: "held", reasonCode: "project_active_card_launch_unresolved" });
+  });
+
+  it("does not let a correlated Work Board launch borrow the recipient exception", async () => {
+    for (const limit of [null, 1]) {
+      const f = autoFixture();
+      f.limit(limit);
+      const a = f.card(`Correlated ${limit}`, "todo");
+      await f.addLead(a, LEAD_A);
+      await startThread(f, a);
+      // Model a correlated start that was already claimed when the delivery appeared.
+      // Its task, tracker and parent are valid; the launch id must not waive the delivery fence.
+      const launchId = `launch_${limit}`;
+      const at = new Date().toISOString();
+      f.db.prepare(`INSERT INTO scheduled_starts(id,task_id,project_id,start_at,mode,setter,state,launch_id,parent_thread_id,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,'launching',?,?,?,?)`).run(launchId, a.id, f.tracker.id, at, "spawn_gate", MANAGER, launchId, LEAD_A, at, at);
+      expect(await f.reserve(a.id, { parentThreadId: LEAD_A, allowRecipientDelivery: true, workBoardLaunchId: launchId })).toMatchObject({ status: "held", reasonCode: "project_active_card_launch_unresolved", message: expect.stringContaining("queue start") });
+      expect(hold(f).at(-1)).toBe("open");
+      f.db.prepare("UPDATE scheduled_starts SET state='refused' WHERE id=?").run(launchId);
+      f.db.prepare("UPDATE queue_starts SET hold='closed' WHERE task_id=?").run(a.id);
+    }
+  });
+
+  it("requires a live scoped parent and the delivery's original tracker", async () => {
+    const f = autoFixture();
+    f.limit(null);
+    const a = f.card("A", "todo");
+    await f.addLead(a, LEAD_A);
+    await startThread(f, a);
+    const inspect = () => f.gateCall("activeCards.inspect.v1", { taskId: a.id, bbProjectId: "proj_example", parentThreadId: LEAD_A });
+    const reserve = () => f.reserve(a.id, { parentThreadId: LEAD_A, allowRecipientDelivery: true });
+    for (const host of [{ archived: true }, { status: "stopping" }, { project: "proj_other" }, { missing: true }, { fail: true }]) {
+      f.hosts.set(LEAD_A, host);
+      expect(await inspect()).toMatchObject({ status: "held", reasonCode: "project_active_card_launch_unresolved" });
+    }
+    f.hosts.set(LEAD_A, { archived: true });
+    expect(await reserve()).toMatchObject({ status: "held", reasonCode: "project_active_card_launch_unresolved" });
+    f.hosts.set(LEAD_A, { status: "stopping" });
+    expect(await reserve()).toMatchObject({ status: "held", reasonCode: "project_active_card_launch_unresolved" });
+    f.hosts.set(LEAD_A, { parent: null });
+    expect(await f.gateCall("activeCards.inspect.v1", { taskId: a.id, bbProjectId: "proj_other", parentThreadId: LEAD_A })).toMatchObject({ status: "held", reasonCode: "scope_mismatch" });
+    expect(await f.reserve(a.id, { parentThreadId: LEAD_A, allowRecipientDelivery: true, workBoardLaunchId: "other-launch" })).toMatchObject({ status: "held", reasonCode: "scope_mismatch" });
+    f.db.prepare("UPDATE queue_starts SET project_id=? WHERE task_id=?").run("01ARZ3NDEKTSV4RRFFQ69G5FAV", a.id);
+    expect(await inspect()).toMatchObject({ status: "held", reasonCode: "project_active_card_launch_unresolved" });
+    expect(await reserve()).toMatchObject({ status: "held", reasonCode: "project_active_card_launch_unresolved" });
+  });
   it("is open from the claim, and every launch, schedule and Spawn Gate read of the same card reports it, whatever became of the card's queue place", async () => {
     const f = autoFixture();
     f.limit(null);

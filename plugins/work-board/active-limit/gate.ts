@@ -27,7 +27,7 @@ export const proofMessage = (detail: string) => {
   return message.length <= 600 ? message : `${OCCUPANCY_PROOF_HOLD_MESSAGE} Wait for the host and retry.`;
 };
 type Caller = ExperimentalPluginRpcHandlerContext["experimental_caller"];
-type Reserve = { attemptId: string; taskId: string; bbProjectId: string; parentThreadId: string; role: string; workBoardLaunchId?: string | undefined };
+type Reserve = { attemptId: string; taskId: string; bbProjectId: string; parentThreadId: string; role: string; workBoardLaunchId?: string | undefined; allowRecipientDelivery?: true | undefined };
 type Settle = { attemptId: string; reservationId: string; outcome: "no_start" | "unknown" | "child_confirmed" | "child_stopped"; threadId?: string | undefined; operatorClose?: true | undefined };
 
 // Reconcile v1 identifies the attempt, but cannot carry the operator's expected child. Persist the
@@ -156,16 +156,22 @@ export function gateService(bb: BbPluginApi, store: TasksApiStore) {
 
   return {
     /** Read-only: what a reserve would meet now. It carries no admission authority; reserve decides again. */
-    async inspect(input: { taskId: string; bbProjectId: string }) {
+    async inspect(input: { taskId: string; bbProjectId: string; parentThreadId?: string | undefined }) {
       const scope = scopeOf(input.taskId, input.bbProjectId);
       if (scope.held) return scope.held;
       const projectId = scope.task.projectId;
       const host = await readFactsIfLimited(bb, store, projectId);
+      // Missing or unreadable parent evidence cannot open the delivery fence.
+      const parent = input.parentThreadId ? await readThread(input.parentThreadId).catch(() => null) : null;
       const again = scopeOf(input.taskId, input.bbProjectId);
       if ("held" in again || again.task.projectId !== projectId) return held("scope_mismatch", "The card changed while it was read.", true);
       // A start of this card to a session that is not settled blocks every new launch of the card, whatever the cap or the slot the card already holds says.
       const delivery = unsettledQueueDelivery(db, input.taskId);
-      if (delivery) return held("project_active_card_launch_unresolved", `${unsettledText(delivery, again.task.key)}, so a new launch was not admitted.`, false);
+      const eligible = parent && parent.id === input.parentThreadId && parent.projectId === input.bbProjectId && !threadUnavailable(parent) && parent.status !== "stopping";
+      const otherDelivery = delivery && eligible && delivery.state === "sent" && delivery.hold === "open" && delivery.project_id === projectId && delivery.thread_id === input.parentThreadId
+        ? db.prepare<[string, string], { id: string }>("SELECT id FROM queue_starts WHERE task_id=? AND id<>? AND (state IN ('sending','unknown') OR (state='sent' AND hold='open')) LIMIT 1").get(input.taskId, delivery.id)
+        : true;
+      if (delivery && otherDelivery) return held("project_active_card_launch_unresolved", `${unsettledText(delivery, again.task.key)}, so a new launch was not admitted.`, false);
       const admission = inspectAdmission(db, input.taskId, host.facts, host.verified);
       // The same typed retryable hold reserve would give: a count that leaves room only if sessions nobody could attribute are idle is not an available slot.
       if (admission.kind === "unproven") return held("scope_mismatch", proofMessage(diagnosticText(admission.occupancy.unresolved[0])), true);
@@ -202,7 +208,9 @@ export function gateService(bb: BbPluginApi, store: TasksApiStore) {
         const mismatch = correlationHeld(input, projectId);
         if (mismatch) return { answer: mismatch };
         const open = openGateAttemptOf(db, input.taskId);
-        const blocking = open ? `a Spawn Gate launch of this card is ${open.state}` : localLaunchBlocking(db, input.taskId, input.workBoardLaunchId);
+        const delivery = unsettledQueueDelivery(db, input.taskId);
+        const exceptDeliveryId = input.allowRecipientDelivery && input.workBoardLaunchId === undefined && !threadUnavailable(parent) && parent.status !== "stopping" && delivery?.state === "sent" && delivery.hold === "open" && delivery.project_id === projectId && delivery.thread_id === input.parentThreadId ? delivery.id : undefined;
+        const blocking = open ? `a Spawn Gate launch of this card is ${open.state}` : localLaunchBlocking(db, input.taskId, input.workBoardLaunchId, exceptDeliveryId);
         if (blocking) return { answer: held("project_active_card_launch_unresolved", `${blocking}, so a new launch was not admitted.`, false) };
         const launchRow = input.workBoardLaunchId !== undefined ? getStartByLaunchId(db, input.workBoardLaunchId) : undefined;
         const isAutoUnassigned = launchRow?.origin === AUTO_UNASSIGNED_ORIGIN;

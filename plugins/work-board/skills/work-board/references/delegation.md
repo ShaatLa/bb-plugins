@@ -91,7 +91,7 @@ bb work-board start EXA-1 --agent codex/gpt-5 --reasoning high   # a project wit
   keeps its place and the next eligible card starts. A card with a pause, an open owner question, a
   Recap hold, a blocker, a scheduled start or an unresolved start is skipped.
 - A send to a lead keeps a delivery hold until the host shows the exact input finished. While it is
-  held, the slot counts and nothing else is started or scheduled for the card;
+  held, the slot counts and other starts and schedules are blocked. The ordinary Spawn Gate builder CLI can launch a child when its caller-supplied CLI thread context matches the recipient and the host validates that parent; the delivery hold remains open;
   `bb work-board start KEY --resolve sent` rechecks it (it never resends and refuses while the input
   is unfinished). Do not wait for a ready reminder for a lead's card the dispatcher sends.
 
