@@ -303,7 +303,7 @@ export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHan
       const forecast = weeklyForecast(here(room.all), accounts, parseSizes(o.planMultipliers ?? ''), room.now);
       if (forecast.state === 'unknown') return { ...who, ...forecast };
       const providers = [...new Set(forecast.subscriptions.map(s => s.providerId))];
-      return { ...who, ...forecast, shares: projectShares(db, providers, room.now, o.overrides, o.includeOutsideBb) };
+      return { ...who, ...forecast, ...projectShares(db, providers, room.now, o.overrides, o.includeOutsideBb) };
     },
     wakeCost: async i => {const o=await options();return wakeCost(db,i.threadId,o.now,o.overrides);},
     'costs.threads': async i => read.threadCosts(db,i.threadIds,i.includeDescendants,(await options()).overrides),

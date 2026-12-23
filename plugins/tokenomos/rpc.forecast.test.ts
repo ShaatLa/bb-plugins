@@ -193,6 +193,59 @@ describe('limits.forecast.v1', () => {
     t.db.prepare('DELETE FROM usage_hourly').run();
     expect(known(await t.forecast()).shares).toEqual({ state: 'unknown', reasonCode: 'no_spend' });
   });
+
+  /** The first hour of the last seven days: the usual shares end right before it. */
+  const WEEK = Math.floor((NOW - L) / H) * H;
+  async function spent() {
+    const t = await world([claude(), codex()]);
+    const add = (projectId: string, hour: number, output: number, provider = 'claude-code') =>
+      t.db.prepare('INSERT INTO usage_hourly(hour,provider,model,tier,band,project_id,thread_id,output) VALUES (?,?,?,?,0,?,?,?)')
+        .run(hour, provider, 'claude-sonnet-5-5', 'standard', projectId, `thr_${projectId}`, output);
+    t.db.prepare("INSERT INTO cursor(name,value) VALUES ('backfill-progress',?)").run(JSON.stringify({ done: true }));
+    const usual = async () => known(await t.forecast()).usualShares;
+    return { ...t, add, usual };
+  }
+  const percents = (s: Extract<Forecast, { state: 'known' }>['usualShares']) => {
+    if (s.state !== 'known') throw new Error(s.reasonCode);
+    expect(s.projects.reduce((n, p) => n + p.percent, s.outsidePercent)).toBeCloseTo(100);
+    return { projects: s.projects.map(p => [p.projectId, Math.round(p.percent)]), outside: Math.round(s.outsidePercent) };
+  };
+
+  it('takes the usual shares from the whole spend of the 28 days before the last seven, and from nothing else', async () => {
+    const t = await spent();
+    t.add('proj_a', WEEK - 28 * D, 600); // the first hour of the period
+    t.add('proj_b', WEEK - H, 300, 'codex'); // the last one
+    t.add('~outside', WEEK - 10 * D, 100);
+    t.add('proj_old', WEEK - 28 * D - H, 5_000);
+    t.add('proj_week', WEEK, 5_000);
+    t.add('proj_local', WEEK - D, 5_000, 'local-models');
+    const usual = await t.usual();
+    expect(usual).toMatchObject({ state: 'known', partial: true, period: { from: WEEK - 28 * D, to: WEEK } });
+    // Each of the three took all of its own day, so a mean of daily shares would give a third each.
+    expect(percents(usual)).toEqual({ projects: [['proj_a', 60], ['proj_b', 30]], outside: 10 });
+  });
+
+  it('takes a shorter history as it is, from its first hour', async () => {
+    const t = await spent();
+    t.add('proj_a', WEEK - 3 * D, 100);
+    t.add('proj_b', WEEK - D, 300);
+    t.add('proj_week', WEEK, 5_000);
+    const usual = await t.usual();
+    expect(usual).toMatchObject({ state: 'known', period: { from: WEEK - 3 * D, to: WEEK } });
+    expect(percents(usual)).toEqual({ projects: [['proj_b', 75], ['proj_a', 25]], outside: 0 });
+  });
+
+  it('leaves the usual shares unknown, with the reason, when there is nothing to take them from', async () => {
+    const t = await spent();
+    const unknown = (reasonCode: string) => ({ state: 'unknown', reasonCode });
+    expect(await t.usual()).toEqual(unknown('no_history'));
+    t.add('proj_week', WEEK, 100);
+    expect(await t.usual()).toEqual(unknown('no_history'));
+    t.add('proj_old', WEEK - 29 * D, 100); // history, but no spend in the period
+    expect(await t.usual()).toEqual(unknown('no_spend'));
+    t.db.prepare("DELETE FROM cursor WHERE name='backfill-progress'").run();
+    expect(await t.usual()).toEqual(unknown('backfill_running'));
+  });
 });
 
 describe('a failed collection stays failed', () => {

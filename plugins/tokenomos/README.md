@@ -229,7 +229,9 @@ output: { version: 1, hostId, now } & (
   | { state: "known", forecastPercent, measuredAt,   // measuredAt: the oldest of the readings used
       subscriptions: { accountId, providerId, label, size, forecastPercent, resetsAt }[],
       shares: { state: "known", period: { from, to }, projects: { projectId, percent }[], outsidePercent, partial }
-            | { state: "unknown", reasonCode: "no_spend" | "backfill_running" } }
+            | { state: "unknown", reasonCode: "no_spend" | "backfill_running" },
+      usualShares: { state: "known", period: { from, to }, projects: { projectId, percent }[], outsidePercent, partial }
+                 | { state: "unknown", reasonCode: "no_history" | "no_spend" | "backfill_running" } }
   | { state: "unknown", reasonCode: "no_subscriptions" | "collection_failed" | "not_fresh" | "too_early" | "plan_size_unknown",
       accounts: { accountId, label }[] })
 ```
@@ -239,6 +241,7 @@ output: { version: 1, hostId, now } & (
 - **Combined.** `Σ(size × forecast) / Σ size`. The size is the plan's multiplier: as the provider reports it, for Claude also from the Account Pooler (Pro is 1, the tier `max_20x` is 20), else from the setting `planMultipliers` by plan id, plan name or provider id (such as `antigravity=1`). The base plans of the providers count as equal.
 - **Unknown instead of a partial number.** Every weekly window an account has reported must be fresh: the account is `ok` and not stale, the reading is younger than 30 minutes and its window has not reset since. One window that fails hides the whole number (`not_fresh`, naming the account), including a window that just reset and has no replacement yet. `collection_failed`: a source did not list its accounts, or discovery failed, in the last collection. As for `limits.room.v2`, an old or just-reset reading gets one targeted refresh within a 2 s budget.
 - **Shares.** The API-equivalent spend bb recorded for the providers in the forecast over the trailing seven days (whole hours), by project; `outsidePercent` is spend with no project, so projects and `outsidePercent` sum to 100. The split is approximate: token history has no account or machine key. `partial` means a model has no price, usage outside bb is not counted, or a provider's history is incomplete.
+- **Usual shares.** `usualShares` splits the same way the spend of the 28 days before the week of `shares`, to compare each project with: its cost over its whole period, not a mean of daily shares. `period.from` is included and `period.to` (the `shares.period.from`) is not. With less than 28 days of history `period.from` is the first hour recorded for these providers. `no_history`: nothing is recorded before that week.
 
 ### A failed or reset reading
 

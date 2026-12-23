@@ -105,31 +105,54 @@ export function weeklyForecast(accounts: LimitAccount[], computed: { windows: Co
 const NO_PROJECT = new Set(['', '~outside', '~local-calls']);
 type Spend = { project_id: string; model: string; tier: string; band: number; fresh_in: number; cache_read: number; cache_write_short: number; cache_write_long: number; output: number };
 
+/** Spend by project of the hours `from`..`last`, both counted whole, as shares of all of it. Null: no priced spend. */
+function splitSpend(db: Database, providers: string[], from: number, last: number, overrides: Overrides) {
+  const rows = db.prepare(`SELECT project_id,model,tier,band,SUM(fresh_in) fresh_in,SUM(cache_read) cache_read,SUM(cache_write_short) cache_write_short,SUM(cache_write_long) cache_write_long,SUM(output) output
+    FROM usage_hourly WHERE provider IN (${providers.map(() => '?').join(',')}) AND hour>=? AND hour<=? GROUP BY project_id,model,tier,band`).all(...providers, from, last) as Spend[];
+  let total = 0, outside = 0, unpriced = false;
+  const projects = new Map<string, number>();
+  for (const r of rows) {
+    const usd = costUsd({ freshIn: r.fresh_in, cacheRead: r.cache_read, cacheWriteShort: r.cache_write_short, cacheWriteLong: r.cache_write_long, output: r.output }, r.model, r.tier, r.band, overrides);
+    if (usd === null) { unpriced = true; continue; }
+    total += usd;
+    if (NO_PROJECT.has(r.project_id)) outside += usd;
+    else projects.set(r.project_id, (projects.get(r.project_id) ?? 0) + usd);
+  }
+  if (!(total > 0)) return null;
+  return {
+    projects: [...projects].map(([projectId, usd]) => ({ projectId, percent: usd / total * 100 })).sort((a, b) => b.percent - a.percent),
+    outsidePercent: outside / total * 100, unpriced,
+  };
+}
+
+/** How far before the last week the usual shares look. */
+const USUAL = 4 * RECENT;
+
 /**
- * Each project's share of the API-equivalent spend bb recorded for the providers over one weekly window length up to
- * `now`. Hour granularity: the hour the period starts in is counted whole. No split by subscription or machine exists.
+ * Each project's share of the API-equivalent spend bb recorded for the providers: over one weekly window length up to
+ * `now` (`shares`), and over the four such lengths before that (`usualShares`), or as much of them as the history
+ * covers. Hour granularity: the hour the week starts in is counted whole in it. No split by subscription or machine
+ * exists.
  */
 export function projectShares(db: Database, providers: string[], now: number, overrides: Overrides, includeOutsideBb: boolean) {
   const backfill = db.prepare("SELECT value FROM cursor WHERE name='backfill-progress'").get() as { value: string } | undefined;
   let done = false;
   try { done = JSON.parse(backfill?.value ?? 'null')?.done === true; } catch { /* unreadable: not done */ }
-  if (!done) return { state: 'unknown' as const, reasonCode: 'backfill_running' as const };
-  const from = Math.floor((now - RECENT) / HOUR) * HOUR;
-  const rows = db.prepare(`SELECT project_id,model,tier,band,SUM(fresh_in) fresh_in,SUM(cache_read) cache_read,SUM(cache_write_short) cache_write_short,SUM(cache_write_long) cache_write_long,SUM(output) output
-    FROM usage_hourly WHERE provider IN (${providers.map(() => '?').join(',')}) AND hour>=? AND hour<=? GROUP BY project_id,model,tier,band`).all(...providers, from, now) as Spend[];
-  let total = 0, outside = 0, partial = !includeOutsideBb || providers.some(p => !historyComplete(db, p, now));
-  const projects = new Map<string, number>();
-  for (const r of rows) {
-    const usd = costUsd({ freshIn: r.fresh_in, cacheRead: r.cache_read, cacheWriteShort: r.cache_write_short, cacheWriteLong: r.cache_write_long, output: r.output }, r.model, r.tier, r.band, overrides);
-    if (usd === null) { partial = true; continue; }
-    total += usd;
-    if (NO_PROJECT.has(r.project_id)) outside += usd;
-    else projects.set(r.project_id, (projects.get(r.project_id) ?? 0) + usd);
-  }
-  if (!(total > 0)) return { state: 'unknown' as const, reasonCode: 'no_spend' as const };
+  const unknown = <R extends string>(reasonCode: R) => ({ state: 'unknown' as const, reasonCode });
+  if (!done) return { shares: unknown('backfill_running'), usualShares: unknown('backfill_running') };
+  const partial = !includeOutsideBb || providers.some(p => !historyComplete(db, p, now));
+  const over = (from: number, last: number, to: number) => {
+    const split = splitSpend(db, providers, from, last, overrides);
+    if (!split) return unknown('no_spend');
+    const { unpriced, ...shares } = split;
+    return { state: 'known' as const, period: { from, to }, ...shares, partial: partial || unpriced };
+  };
+  const week = Math.floor((now - RECENT) / HOUR) * HOUR;
+  const { first } = db.prepare(`SELECT MIN(hour) first FROM usage_hourly WHERE provider IN (${providers.map(() => '?').join(',')})`)
+    .get(...providers) as { first: number | null };
   return {
-    state: 'known' as const, period: { from, to: now },
-    projects: [...projects].map(([projectId, usd]) => ({ projectId, percent: usd / total * 100 })).sort((a, b) => b.percent - a.percent),
-    outsidePercent: outside / total * 100, partial,
+    shares: over(week, now, now),
+    // Hours are whole, so `week - HOUR` is the last one before the week.
+    usualShares: first === null || first >= week ? unknown('no_history') : over(Math.max(first, week - USUAL), week - HOUR, week),
   };
 }
