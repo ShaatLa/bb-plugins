@@ -2,10 +2,11 @@
 # Run a foreground command under a renewable Machine Slots use.
 wrapper_version='@SLOTS_WRAPPER_VERSION@'
 interval=${SLOTS_RUN_TEST_STEP:-1}
-use= loop= cleaned= acquire_pid= acquire_signalled=
+use= loop= cleaned= acquire_pid= acquire_signalled= mirror_loop=
 cleanup() {
   [ -n "$cleaned" ] && return
   cleaned=1
+  [ -z "$mirror_loop" ] || stop_mirror_watch
   if [ -n "${hp:-}" ]; then
     pkill -P "$hp" 2>/dev/null || :; kill "$hp" 2>/dev/null || :; wait "$hp" 2>/dev/null || :; hp=
   fi
@@ -1400,7 +1401,8 @@ upload_ok=1
 case $ifile in "") ;; "$updir"/*) case /$ifile/ in */../*|*/./*) fail "invalid input upload path" ;; esac; ifile_ok=1 ;; *) fail "invalid input upload path" ;; esac
 # The clock of this machine, in seconds. SLOTS_RUN_TEST_CLOCK names a file holding the time, as in the wrapper.
 rnow() { if [ -n "${SLOTS_RUN_TEST_CLOCK:-}" ]; then cat "$SLOTS_RUN_TEST_CLOCK"; else date +%s; fi; }
-# The transfer budget is absolute: nothing on this machine changes after it, however long the wrapper was stopped or the locks were waited for.
+# The transfer budget is absolute, apart from the wait for the mirror locks: nothing on this machine changes after it, however long the
+# wrapper was stopped.
 expired() { [ "$(rnow)" -ge "$updead" ]; }
 # The upload must be complete (the control file is written last) and no part older than the wrapper allows.
 setup_step=upload
@@ -1429,6 +1431,12 @@ mkdir -p "$base" || fail "cannot create $base"
 [ ! -e "$m.flock" ] || [ -f "$m.flock" ] || fail "the mirror lock file $m.flock is not a regular file"
 ( : >>"$m.flock" ) 2>/dev/null || fail "could not open the mirror lock file $m.flock"
 exec 9>>"$m.flock"
+# Another run from this worktree holds the mirror for its whole run. The wrapper is told on stderr that this one waits, and since when.
+lock_from=$(rnow) waited=
+mirror_wait() { [ -n "$waited" ] || { waited=1; echo "slots-run mirror-wait $nonce $lock_from" >&2; }; }
+# First without blocking (status 2: another run holds it), so that the wait can be told.
+"$perl" -e "use Fcntl q(:flock); open(F, q(>&=9)) or exit 1; exit(flock(F, LOCK_EX|LOCK_NB) ? 0 : 2)" 2>/dev/null
+[ $? -ne 2 ] || mirror_wait
 "$perl" -e "$pl" lock 9 "$m.flock" plain || fail "could not lock the mirror $m (is perl installed?)"
 # Runners of older versions know only this directory lock. Hold it too, so they never refresh the mirror under this run.
 n=0
@@ -1441,11 +1449,15 @@ while ! mkdir "$m.lock" 2>/dev/null; do
   esac
   n=$((n + 1))
   [ "$n" -lt 600 ] || fail "mirror $m is locked; remove $m.lock if no run is active"
+  mirror_wait
   sleep 1
 done
 : >"$m.lock/flock-owner"; legacy=1
-# The mirror is created only under both locks, so a cleaner never finds a half-made one it may remove. A budget that ended while waiting
-# for the locks ends the attempt before the first change here.
+echo "slots-run mirror-locked $nonce" >&2
+# Waiting for another run is not part of the transfer: the deadline moves by the time the locks took.
+updead=$((updead + $(rnow) - lock_from))
+# The mirror is created only under both locks, so a cleaner never finds a half-made one it may remove. A budget that was over before the
+# wait began ends the attempt before the first change here.
 ! expired || fail "the transfer budget of this attempt ended while waiting for the mirror"
 # A run from this worktree whose files may not have come back. When its result folder holds them (a packed result) this run only says where
 # they are; when they exist only in the mirror (a result over the limit, a failed pack, a run that never wrote its summary) the mirror is
@@ -3152,6 +3164,63 @@ disk_min_bytes() {
   bb slots config get diskFreeMinGb --json 2>/dev/null | node -e 'let s = ""; process.stdin.on("data", x => s += x).on("end", () => { try { const r = JSON.parse(s); const v = r.ok === true && r.data?.key === "diskFreeMinGb" ? r.data.value : undefined; if (Number.isInteger(v) && v > 0 && v <= 10000) console.log(String(v * 1e9)); } catch {} });' 2>/dev/null
   return 0
 }
+# The runner writes two lines about its mirror on stderr, which the terminal carries with the output: "mirror-wait <nonce> <since>" when
+# another run holds it, "mirror-locked <nonce>" once it is ours. They are for this wrapper and never reach the output of the command.
+MIRROR_READ_JS='
+let s="";process.stdin.on("data",x=>s+=x).on("end",()=>{const r=JSON.parse(s),n=process.argv[1],t=Buffer.concat(r.chunks.map(c=>Buffer.from(c.dataBase64,"base64"))).toString();
+const w=t.match(new RegExp("slots-run mirror-wait "+n+" ([0-9]+)[\\r\\n]"));console.log((w?w[1]:"-")+" "+(t.includes("slots-run mirror-locked "+n)?1:0)+" "+(r.truncated?1:0))})
+'
+mirror_notice() {
+  now >"$dir/mirror-noticed"
+  mn_at=$(node -e 'console.log(new Date(process.argv[1]*1000).toISOString().slice(0,19)+"Z")' "$1" 2>/dev/null) || mn_at=$1
+  echo "slots-run: waiting for the work mirror of this worktree on ${name:-$host} since $mn_at" >&2
+}
+clear_mirror_wait() {
+  [ -f "$dir/mirror-reported" ] || return 0
+  bounded_for 10 bb slots heartbeat --use "$use" --mirror-wait 0 >/dev/null 2>&1 || :
+  rm -f "$dir/mirror-reported"
+}
+# watch_mirror: while the wrapper follows the terminal, reads its output for those lines. A wait is said on stderr (again every 5 minutes)
+# and reported to Slots until the mirror is ours. A read that failed says nothing and is tried again.
+watch_mirror() {
+  (
+    trap '' INT TERM HUP
+    step=5
+    while :; do
+      n=0
+      while [ "$n" -lt "$step" ]; do kill -0 "$$" 2>/dev/null || exit; sleep "$interval" >/dev/null 2>&1; n=$((n + 1)); done
+      bounded_for 30 bb terminal output "$term" --json >"$dir/mirror-read" 2>/dev/null || continue
+      [ -s "$dir/mirror-read" ] || continue
+      seen=$(node -e "$MIRROR_READ_JS" "$nonce" <"$dir/mirror-read" 2>/dev/null) || continue
+      read -r since locked cut <<EOF_SEEN
+$seen
+EOF_SEEN
+      if [ "$since" != - ]; then
+        if [ ! -f "$dir/mirror-noticed" ]; then mirror_notice "$since"
+        elif [ "$locked$cut" = 00 ] && [ "$(now)" -ge $(($(cat "$dir/mirror-noticed") + 300)) ]; then mirror_notice "$since"; fi
+      fi
+      [ "$locked$cut" = 00 ] || break
+      [ "$since" != - ] || continue
+      : >"$dir/mirror-reported"
+      bounded_for 20 bb slots heartbeat --use "$use" --mirror-wait "$since" >/dev/null 2>&1
+      step=15
+    done
+    clear_mirror_wait
+    # Stays until stop_mirror_watch ends it, so its process ID never goes to another process.
+    while kill -0 "$$" 2>/dev/null; do sleep "$interval" >/dev/null 2>&1; done
+  ) & mirror_loop=$!
+}
+stop_mirror_watch() {
+  [ -n "$mirror_loop" ] || return 0
+  pkill -KILL -P "$mirror_loop" 2>/dev/null; kill -KILL "$mirror_loop" 2>/dev/null; wait "$mirror_loop" 2>/dev/null; mirror_loop=
+  clear_mirror_wait
+}
+# take_marks: removes the mirror lines from the captured output. A wait that no read saw is still said.
+take_marks() {
+  tm_since=$(LC_ALL=C sed -n "s/^slots-run mirror-wait $nonce \([0-9][0-9]*\).*/\1/p" "$dir/out" | head -n 1)
+  [ -z "$tm_since" ] || [ -f "$dir/mirror-noticed" ] || mirror_notice "$tm_since"
+  LC_ALL=C sed "/^slots-run mirror-wait $nonce /d; /^slots-run mirror-locked $nonce/d" "$dir/out" >"$dir/out.clean" && mv "$dir/out.clean" "$dir/out"
+}
 remote_exec() {
   # The transfer budget starts when the transfer does, after the archive was built and checked.
   up_limit=${SLOTS_RUN_TEST_UPLOAD_LIMIT:-7200} up_deadline=$(($(now) + ${SLOTS_RUN_TEST_UPLOAD_LIMIT:-7200}))
@@ -3201,10 +3270,13 @@ remote_exec() {
     echo "slots-run: could not start on $host: the transfer took longer than $((up_limit / 60)) minutes" >&2; setup_step=upload; retry=1; return 69
   fi
   disk_min=$(disk_min_bytes)
+  watch_mirror
   bb terminal run --machine "$host" --id "$term" --timeout 12h --max-output-bytes 1048576 -- sh -c "$LOADER" sh "$runner_count" "$pl_count" "$runner_sum" "$pl_sum" $runner_chunks $pl_chunks "$key" "$rel" "$hash" "$upload" "$nonce" "${SLOTS_RUN_RETURN_MAX:-1073741824}" "$gitmode" "$upload_parts" "$reg" "$iuse" "$ilease" "$input_token" "$input_file" "$term" "$nosweep" "$up_min" "$up_deadline" "$disk_min" "$@" >"$dir/out" 2>&1
   code=$?
   # The return window of 30 minutes starts when the runner answers, not when this wrapper gets to read it.
   ret_start=$(now)
+  stop_mirror_watch
+  take_marks
   if [ -n "$interrupted" ]; then
     bb terminal close "$term" >/dev/null 2>&1; grep -v "^Terminal $term " "$dir/out"
     echo "slots-run: interrupted; files written on ${name:-$host} may not have come back; look in ~/.bb-slots/returns/$term and ~/.bb-slots/work/$key there (kept 8 days)" >&2
@@ -3234,6 +3306,7 @@ remote_exec() {
       "exit "*)
         code=${state#exit }; known=1
         if bb terminal output "$term" >"$dir/out" 2>/dev/null; then
+          take_marks
           sed -E "\$s/Terminal $term (exited with code [0-9]*[.]|is still running.*)\$//; \${/^$/d;}" "$dir/out" >"$dir/scroll"
           if [ "$code" -ne 124 ] && [ "$code" -ne 130 ] && setup_marker "$(tail -n 1 "$dir/scroll")"; then retry=1; setup_error=$(error_code "$(tail -n 2 "$dir/scroll" | head -n 1)"); fi
           if [ -n "$retry" ]; then grep '^slots-run: differs: ' "$dir/scroll" >&2 || :; grep -v '^slots-run: differs: ' "$dir/scroll" || :; else cat "$dir/scroll"; fi
@@ -3244,7 +3317,10 @@ remote_exec() {
       running)
         # Re-attach at most twice; a wait that keeps failing leaves the outcome unknown.
         waits=$((${waits:-0} + 1)); [ "$waits" -le 2 ] || break
+        watch_mirror
         bb terminal wait "$term" --timeout 12h >"$dir/out" 2>&1; code=$?; ret_start=$(now)
+        stop_mirror_watch
+        take_marks
         if [ "$code" -eq 0 ]; then known=1; sed "\$s/Terminal $term exited with code 0\.\$//; \${/^\$/d;}" "$dir/out"; return 0; fi ;;
       *) break ;;
     esac

@@ -535,6 +535,28 @@ it("exposes acquire, use heartbeat and done through CLI and RPC", async () => {
   expect((await h.view()).pools[0].queue).toHaveLength(0);
 });
 
+it("shows a use that waits for its work mirror apart from a working one until the report is cleared or stops", async () => {
+  const h = await setup();
+  await h.grant("a");
+  const acquired = await h.invoke("acquire", { hostId: "local", pool: "heavy", threadId: "a", job: "test", estMs: 60000 });
+  if (!acquired.ok) throw new Error(acquired.error.message);
+  const useId = (acquired.data as { useId: string }).useId;
+  const beat = async (...args: string[]) => (await h.harness.behavior.runCli(["heartbeat", "--use", useId, ...args], { threadId: "a" })).exitCode;
+  const status = async () => (await h.harness.behavior.runCli(["status"], { threadId: "a" })).stdout;
+  const waiting = `${useId} waiting for the mirror since 2026-11-07T11:00:00.000Z`, since = String(Date.parse("2026-11-07T11:00:00Z") / 1000);
+  expect(await status()).not.toContain("waiting for the mirror");
+  expect(await beat("--mirror-wait", since)).toBe(0);
+  expect(await status()).toContain(waiting);
+  expect(await beat()).toBe(0); // a plain renewal leaves the report as it is
+  expect(await status()).toContain(waiting);
+  expect(await beat("--mirror-wait", "0")).toBe(0);
+  expect(await status()).not.toContain("waiting for the mirror");
+  expect(await beat("--mirror-wait", since)).toBe(0);
+  h.advance(90_001);
+  expect(await status()).not.toContain("waiting for the mirror");
+  expect((await h.view()).mirrorWaits).toBeUndefined();
+});
+
 it("withdraws a queued targeted use when its CLI client disconnects", async () => {
   const h = await setup();
   const controller = new AbortController();

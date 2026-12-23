@@ -346,6 +346,8 @@ export interface StatusView extends StatusSnapshot {
   /** Thread id -> title for every holder, owner and requester in the snapshot. */
   watcher?: WatchDiagnostics;
   titles: Record<string, string>;
+  /** Use ID to the time (ms) since which that run waits for its work mirror, as its wrapper last reported; kept in memory only. */
+  mirrorWaits?: Record<string, number>;
   /** Effective settings per host in the snapshot (thresholds for the UI). */
   hostSettings: Record<string, HostSettings>;
   /** The BB server host id; the only host whose gate is sampled in v1. */
@@ -450,7 +452,7 @@ export interface RpcMethods {
   acquire: { input: RequestParams; output: Result<UseOutcome> };
   done: { input: { threadId: string; useId: string }; output: Result<null> };
   detach: { input: { threadId: string; useId: string }; output: Result<UseOutcome | { kind: "queued"; position: number }> };
-  heartbeatUse: { input: { threadId: string; useId: string }; output: Result<UseOutcome> };
+  heartbeatUse: { input: { threadId: string; useId: string; mirrorWaitSince?: number }; output: Result<UseOutcome> };
   release: { input: ReleaseParams; output: Result<ReleaseOutcome> };
   heartbeat: { input: HeartbeatParams; output: Result<HeartbeatOutcome> };
   gate: { input: GateParams; output: Result<GateOutcome> };

@@ -47,6 +47,8 @@ During remote startup, do not write non-ignored files in the worktree; keep temp
 
 A remote command has no interactive terminal. `GIT_PAGER=cat` and `PAGER=cat` are defaults when unset. A command that requests a terminal anyway (a prompt, editor or its own pager) can still stop, and the runner does not end it automatically. On the remote machine, find the stopped process group with `ps` (state `T`) and send SIGKILL to the group, for example `kill -KILL -- -<pgid>`. The run then returns its files, releases the mirror and closes the lease with a signal-derived exit status.
 
+Parallel remote runs need separate worktrees: runs from one worktree share one mirror and run one at a time. A waiting run says so on stderr and in `bb slots status`; it is queued, not hung, and the wait is not part of its transfer budget.
+
 A remote run copies the worktree and returns output and exit code, and the files
 the command created or changed come back into your worktree (ignored directories
 included), so reports, screenshots, coverage and build output need no `--local`.

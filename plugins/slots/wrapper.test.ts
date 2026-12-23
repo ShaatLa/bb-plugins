@@ -843,7 +843,14 @@ case "$1 $2" in
     cat "$last"; rc=$?; case $last in $CLOCK_READ_GLOB) [ -z "$CLOCK_READ_GLOB" ] || echo "$CLOCK_AFTER_READ" > "$SLOTS_RUN_TEST_CLOCK" ;; esac; exit $rc ;;
   "file remove") if [ -n "$REMOVE_FAIL" ]; then case $last in *.unreturned.*) exit 1 ;; esac; fi; rm -rf "$last" ;;
   "terminal show") if [ -n "$TARGET_SCROLL$FAKE_RECOVER" ]; then printf '{"exitCode":69}'; fi ;;
-  "terminal output") if [ -n "$TARGET_SCROLL$FAKE_RECOVER" ]; then cat "$LOG.target-scroll"; fi ;;
+  "terminal output")
+    # LIVE_OUTPUT: the scrollback of a running terminal; "locked" answers only once the runner holds its mirror, "never" not at all.
+    if [ "$LIVE_OUTPUT" = never ]; then :
+    elif [ -n "$LIVE_OUTPUT" ]; then
+      if [ "$LIVE_OUTPUT" != locked ] || grep -q '^slots-run mirror-locked ' "$LOG.live.$3" 2>/dev/null; then
+        printf '{"chunks":[{"seq":0,"dataBase64":"%s"}],"truncated":false}' "$(base64 < "$LOG.live.$3" | tr -d '\\n')"
+      fi
+    elif [ -n "$TARGET_SCROLL$FAKE_RECOVER" ]; then cat "$LOG.target-scroll"; fi ;;
   "terminal run") case "$*" in *slots-home*) [ ! -e "$LOG.ran" ] || [ -n "$JUMP_AT_END" ] || echo "$AFTER_RUN_CLOCK" > "$SLOTS_RUN_TEST_CLOCK"; shift 2; while [ "$1" != -- ]; do shift; done; shift; HOME="\${FAKE_HOME:-/home/example}" "$@" ; exit 0 ;; esac; shift 2; while [ "$1" != -- ]; do
       if [ "$1" = --json ]; then
         case "$*" in
@@ -902,6 +909,10 @@ case "$1 $2" in
     if [ -n "$FAKE_RECOVER" ]; then
       HOME="$FAKE_HOME" "$@" >"$LOG.target-scroll" 2>&1
       exit 69
+    fi
+    [ -z "$CLOCK_AT_RUN" ] || echo "$CLOCK_AT_RUN" > "$SLOTS_RUN_TEST_CLOCK"
+    if [ -n "$LIVE_OUTPUT" ]; then
+      ${TRACK_COMMAND}HOME="$FAKE_HOME" "$@" >"$LOG.live.$id" 2>&1; rc=$?; cat "$LOG.live.$id"; echo "Terminal $id exited with code $rc."; exit "$rc"
     fi
     ${TRACK_COMMAND}HOME="$FAKE_HOME" "$@"; rc=$?; [ -z "$AFTER_RUN_CLOCK" ] || { : > "$LOG.ran"; [ -z "$JUMP_AT_END" ] || echo "$AFTER_RUN_CLOCK" > "$SLOTS_RUN_TEST_CLOCK"; }; echo "Terminal $id exited with code $rc."; exit "$rc" ;;
 esac
@@ -3664,22 +3675,93 @@ it("refuses a link where the mirror lock file or lock directory should be, befor
     expect(await exists(join(work, w.key))).toBe(false); // no mirror was made
   }
 }, 60000);
-it("ends the attempt before any change on the machine when its transfer budget ran out while it waited for the mirror lock", async () => {
-  const w = await world(), work = join(w.home, ".bb-slots", "work"), returns = join(w.home, ".bb-slots", "returns"), clock = join(w.dir, "clock");
-  await writeFile(clock, "1000000"); await mkdir(work, { recursive: true });
-  const holder = spawn("perl", ["-e", 'use Fcntl ":flock"; $| = 1; open(F, ">>", $ARGV[0]) or die; flock(F, LOCK_EX) or die; print "locked\n"; <STDIN>;', join(work, `${w.key}.flock`)], { stdio: ["pipe", "pipe", "inherit"] });
+/** Holds the kernel lock of a mirror, as another run from the same worktree does, until `stdin` ends. */
+const holdMirror = async (lockFile: string) => {
+  const holder = spawn("perl", ["-e", 'use Fcntl ":flock"; $| = 1; open(F, ">>", $ARGV[0]) or die; flock(F, LOCK_EX) or die; print "locked\n"; <STDIN>;', lockFile], { stdio: ["pipe", "pipe", "inherit"] });
   await new Promise<void>(resolve => holder.stdout.once("data", () => resolve()));
-  const child = spawn("sh", w.args("echo ran-here"), { cwd: w.repo, env: w.env({ SLOTS_RUN_TEST_CLOCK: clock }), stdio: ["ignore", "pipe", "pipe"] });
-  let out = ""; child.stdout.on("data", d => { out += String(d); }); child.stderr.on("data", d => { out += String(d); });
-  const done = exited(child);
+  return holder;
+};
+/** A started run whose stdout and stderr are collected as they arrive. */
+const watched = (w: Awaited<ReturnType<typeof world>>, command: string, extra: Record<string, string> = {}, options: string[] = []) => {
+  const child = launch(w.args(command, options), { cwd: w.repo, env: w.env(extra), stdio: ["ignore", "pipe", "pipe"] });
+  const seen = { out: "", err: "" };
+  child.stdout!.on("data", d => { seen.out += String(d); }); child.stderr!.on("data", d => { seen.err += String(d); });
+  return { child, seen, done: new Promise<number | null>(resolve => child.once("close", resolve)) };
+};
+const until = async (done: () => boolean | Promise<boolean>, what: string) => { for (let i = 0; i < 2000; i++) { if (await done()) return; await sleep(10); } throw new Error("timeout waiting for " + what); };
+const notices = (text: string) => text.split("\n").filter(line => line.startsWith("slots-run: waiting for the work mirror of this worktree on "));
+const waitReports = (log: string) => log.split("\n").filter(line => line.includes("--mirror-wait"));
+
+it("says that a second run from the same worktree waits for the mirror, and runs it after the first with the same result", async () => {
+  const w = await world(), first = join(w.dir, "release-first"), second = join(w.dir, "started");
+  const command = `echo start >> "${second}"; ${boundedWait(first, { predicate: "-e" })}; echo out; exit 3`;
+  const one = watched(w, command, { LIVE_OUTPUT: "1" });
+  let two: ReturnType<typeof watched> | undefined;
   try {
-    for (let i = 0; i < 400 && !(await readdir(returns).catch(() => [] as string[])).length; i++) await sleep(25); // the runner is past its first checks and waits for the lock
+    await until(() => exists(second), "the first command");
+    two = watched(w, command, { LIVE_OUTPUT: "1" });
+    await until(() => notices(two!.seen.err).length > 0, "the waiting line");
+    await until(async () => waitReports(await w.log()).length > 0, "the report to Slots");
+    expect(await readFile(second, "utf8")).toBe("start\n"); // the second command has not started
+    expect(one.child.exitCode).toBeNull();
+    await writeFile(first, "");
+    expect([await one.done, await two.done]).toEqual([3, 3]);
+  } finally { one.child.kill("SIGKILL"); two?.child.kill("SIGKILL"); }
+  // The terminal merges what the runner says into the output, so only the lines of the command itself are compared.
+  const own = (text: string) => text.split("\n").filter(line => !line.startsWith("slots-run: ")).join("\n");
+  expect(own(two.seen.out)).toBe(own(one.seen.out)); expect(own(one.seen.out)).toBe("out\n");
+  expect(notices(one.seen.err)).toEqual([]); expect(notices(two.seen.err)).toHaveLength(1);
+  expect(notices(two.seen.err)[0]).toMatch(/ since \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/);
+  for (const text of [one.seen.out, one.seen.err, two.seen.out, two.seen.err]) expect(text).not.toContain("slots-run mirror-");
+  const reports = waitReports(await w.log());
+  expect(reports[0]).toMatch(/^slots heartbeat --use use-1 --mirror-wait [1-9][0-9]+$/);
+  expect(reports.at(-1)).toBe("slots heartbeat --use use-1 --mirror-wait 0");
+}, 60000);
+it("runs on the other machine after waiting for the mirror longer than its transfer budget, repeating the waiting line", async () => {
+  const w = await world(), work = join(w.home, ".bb-slots", "work"), clock = join(w.dir, "clock");
+  await writeFile(clock, "1000000"); await mkdir(work, { recursive: true });
+  const holder = await holdMirror(join(work, `${w.key}.flock`));
+  const run = watched(w, '[ "$HOME" = "$FAKE_HOME" ] && echo ran-remote', { SLOTS_RUN_TEST_CLOCK: clock, LIVE_OUTPUT: "1" });
+  try {
+    await until(() => notices(run.seen.err).length === 1, "the waiting line");
+    await writeFile(clock, String(1_000_000 + 301));
+    await until(() => notices(run.seen.err).length === 2, "the repeated line");
     await writeFile(clock, String(1_000_000 + 7300)); holder.stdin.end();
-    expect(await done).toBe(0);
-  } finally { holder.kill("SIGKILL"); if (child.exitCode === null) child.kill("SIGKILL"); }
-  expect(out).toContain("the transfer budget of this attempt ended while waiting for the mirror"); expect(out).toContain("ran-here");
-  expect(await exists(join(work, w.key))).toBe(false);
-  expect((await readdir(work)).filter(f => f.includes(".unreturned."))).toEqual([]);
+    expect(await run.done).toBe(0);
+  } finally { holder.kill("SIGKILL"); run.child.kill("SIGKILL"); }
+  expect(run.seen.out).toContain("ran-remote"); expect(run.seen.err).not.toContain("retrying locally");
+  expect(await w.log()).not.toContain("--retry-of");
+}, 60000);
+it.each([
+  ["one read that already holds the locked line", "locked"],
+  ["only the final output", "never"],
+])("says the wait once and reports none to Slots when it is seen in %s", async (_label, mode) => {
+  const w = await world(), work = join(w.home, ".bb-slots", "work"), finish = join(w.dir, "finish");
+  await mkdir(work, { recursive: true });
+  const holder = await holdMirror(join(work, `${w.key}.flock`));
+  const run = watched(w, `${mode === "locked" ? `${boundedWait(finish, { predicate: "-e" })}; ` : ""}echo done-here`, { LIVE_OUTPUT: mode });
+  /** The runner has written its waiting line on the other machine. */
+  const waiting = async () => (await Promise.all((await readdir(w.dir)).filter(f => f.startsWith("log.live.")).map(f => readFile(join(w.dir, f), "utf8")))).some(text => text.includes("slots-run mirror-wait "));
+  try {
+    await until(waiting, "the runner to wait");
+    holder.stdin.end();
+    if (mode === "locked") { await until(() => notices(run.seen.err).length > 0, "the waiting line"); await writeFile(finish, ""); }
+    expect(await run.done).toBe(0);
+  } finally { holder.kill("SIGKILL"); run.child.kill("SIGKILL"); }
+  expect(notices(run.seen.err)).toHaveLength(1); expect(run.seen.out).toContain("done-here");
+  expect(run.seen.out + run.seen.err).not.toContain("slots-run mirror-");
+  expect(waitReports(await w.log())).toEqual([]);
+}, 60000);
+it("says the wait once while an older runner holds only the legacy lock directory", async () => {
+  const w = await world(), lock = join(w.home, ".bb-slots", "work", `${w.key}.lock`);
+  await mkdir(lock, { recursive: true });
+  const run = watched(w, "echo after-legacy", { LIVE_OUTPUT: "1" });
+  try {
+    await until(() => notices(run.seen.err).length > 0, "the waiting line");
+    await rm(lock, { recursive: true });
+    expect(await run.done).toBe(0);
+  } finally { run.child.kill("SIGKILL"); }
+  expect(notices(run.seen.err)).toHaveLength(1); expect(run.seen.out).toContain("after-legacy");
 }, 60000);
 it("applies nothing when the return window ends after the last check and before the first change here", async () => {
   const w = await world(), clock = join(w.dir, "clock"); await writeFile(clock, "1000000");
@@ -3827,7 +3909,7 @@ async function unreturnedSnapshot(w: Awaited<ReturnType<typeof world>>) {
 }
 async function expectRefusalAdjacent(w: Awaited<ReturnType<typeof world>>, cause: string) {
   const raw = await readFile(join(w.dir, "log.runner"), "utf8");
-  const lines = raw.split("\n");
+  const lines = raw.split("\n").filter(line => !line.startsWith("slots-run mirror-locked "));
   expect(lines).toHaveLength(3); expect(lines[2]).toBe("");
   const marker = lines.findIndex(line => line.startsWith("slots-run setup-failed "));
   expect(marker).toBe(1);
@@ -4031,21 +4113,14 @@ it("does not call a result that says nothing changed complete when it announces 
   expect(r.status, r.stderr).toBe(0); expect(r.stderr).toContain("says nothing changed but announces files");
   expect((await returnFiles(w)).some(f => f.endsWith("/ret.meta"))).toBe(true);
 });
-it("leaves a mirror it never prepared exactly as it found it when the budget ends while it waits for the lock", async () => {
-  const w = await world(), work = join(w.home, ".bb-slots", "work"), gm = `${w.mirror}-git`, clock = join(w.dir, "clock"), returns = join(w.home, ".bb-slots", "returns");
+it("leaves a mirror it never prepared exactly as it found it when the budget is over before the runner starts", async () => {
+  const w = await world(), work = join(w.home, ".bb-slots", "work"), gm = `${w.mirror}-git`, clock = join(w.dir, "clock");
   await writeFile(clock, "1000000"); await mkdir(join(gm, ".git"), { recursive: true });
   await writeFile(join(gm, ".git", "HEAD"), "ref: refs/heads/earlier\n"); await writeFile(`${gm}.tgz`, "t"); await writeFile(`${gm}.new.raw`, "r");
-  const holder = spawn("perl", ["-e", 'use Fcntl ":flock"; $| = 1; open(F, ">>", $ARGV[0]) or die; flock(F, LOCK_EX) or die; print "locked\n"; <STDIN>;', `${gm}.flock`], { stdio: ["pipe", "pipe", "inherit"] });
-  await new Promise<void>(resolve => holder.stdout.once("data", () => resolve()));
-  const child = spawn("sh", w.args("echo ran-here", ["--git"]), { cwd: w.repo, env: w.env({ SLOTS_RUN_TEST_CLOCK: clock }), stdio: ["ignore", "pipe", "pipe"] });
-  let out = ""; child.stdout.on("data", d => { out += String(d); }); child.stderr.on("data", d => { out += String(d); });
-  const done = exited(child);
-  try {
-    for (let i = 0; i < 600 && !(await readdir(returns).catch(() => [] as string[])).length; i++) await sleep(25);
-    await writeFile(clock, String(1_000_000 + 7300)); holder.stdin.end();
-    expect(await done).toBe(0);
-  } finally { holder.kill("SIGKILL"); if (child.exitCode === null) child.kill("SIGKILL"); }
-  expect(out, out).toContain("the transfer budget of this attempt ended while waiting for the mirror"); expect(out).toContain("ran-here");
+  const r = await runSh(w.args("echo ran-here", ["--git"]), { cwd: w.repo, encoding: "utf8", timeout: 60000, env: w.env({ SLOTS_RUN_TEST_CLOCK: clock, CLOCK_AT_RUN: String(1_000_000 + 7300) }) });
+  expect(r.status, r.stderr).toBe(0);
+  const out = r.stdout + r.stderr;
+  expect(out, out).toContain("the transfer budget of this attempt ended before it started here"); expect(out).toContain("ran-here");
   expect(await readFile(join(gm, ".git", "HEAD"), "utf8")).toBe("ref: refs/heads/earlier\n");
   expect(await exists(`${gm}.tgz`)).toBe(true); expect(await exists(`${gm}.new.raw`)).toBe(true);
   expect(await exists(`${gm}.lock`)).toBe(false); // the lock of this run is gone all the same

@@ -441,8 +441,10 @@ its own ignored output directories. `SLOTS_RUN_RETURN_MAX` (default 1 GiB uncomp
 return; `SLOTS_RUN_BASELINE_MAX` (default 512 MiB of ignored files) bounds the local record
 before the run, above it existing ignored files are kept and reported instead of overwritten.
 A run on the other machine holds a kernel lock on its mirror, so two runs from one worktree
-queue; a lost or interrupted run returns nothing and leaves its result files there (see
-"Cleanup on the other machine" for how long and where).
+queue: parallel remote runs need separate worktrees. A waiting run says so on stderr (again
+every 5 minutes) and `bb slots status` shows it as waiting for the mirror. A lost or interrupted
+run returns nothing and leaves its result files there (see "Cleanup on the other machine" for
+how long and where).
 The wrapper retries locally only if copying fails or remote setup proves the
 command did not start; ambiguous failures are never retried. Exit codes include
 69 for a lost machine, 124 for timeout and 130 for interruption. Limits: output
@@ -481,7 +483,7 @@ and never touches anything a live run or an unfinished transfer holds:
   before anything is changed. Automatic placement runs the command locally; an explicit target stops with exit 69. The refusal names the command that recovers them: `bb slots mirror recover --host <machine> --worktree <path> --dry-run`, then without `--dry-run`. A marker that cannot be written fails the setup before the command starts, with the
   usual local retry. The mirror is a cache, not storage: recover what you need from the result
   folder, or from the mirror (see "Results"). A run that ends before it began changing the mirror
-  (for example when its transfer budget ends while it waits for the lock) leaves the mirror and its
+  (for example when its transfer budget is over before it reaches the mirror) leaves the mirror and its
   files exactly as it found them; only what a run prepared itself is removed when it ends.
 - *Transfers.* Each attempt uploads into its own folder `bb-slots-u-<attempt>` in the transfer
   directory (`SLOTS_RUN_UPLOAD_DIR`, default `/tmp`); the last file written is a control file
@@ -490,9 +492,9 @@ and never touches anything a live run or an unfinished transfer holds:
   locally. The wrapper bounds upload and launch to 2 hours from the start of the transfer, checks
   the deadline before and after each file write and before sending the command, and a wrapper that
   was stopped past it starts no new transfer under the same attempt. The deadline travels to the
-  runner as an absolute time: the runner checks it again after it holds both locks, before its
-  first change on that machine, and once more before it starts the command, so a long wait for the
-  lock never ends in an expired transfer being unpacked.
+  runner as an absolute time, which the runner moves by the time it waits for the mirror locks:
+  waiting behind another run does not spend the budget. The runner checks it before that wait,
+  after it holds both locks (before its first change there) and once more before it starts the command.
 - *Results.* A result is written to `~/.bb-slots/returns/<attempt>` on the other machine. The
   wrapper has 30 minutes from the end of the run to read it (3 minutes per read, never past the
   deadline). The runner stamps the end of the run on its own clock and the wrapper measures the age

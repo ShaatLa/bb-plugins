@@ -95,7 +95,7 @@ export const inputs = {
     .refine(p => p.since === undefined || p.until === undefined || p.since <= p.until, "since is after until"),
   done: z.object({ ...thread, useId: id }).strict(),
   detach: z.object({ ...thread, useId: id }).strict(),
-  heartbeatUse: z.object({ ...thread, useId: id }).strict(),
+  heartbeatUse: z.object({ ...thread, useId: id, mirrorWaitSince: time.optional() }).strict(),
   release: z.object({ ...thread, leaseId: id.optional(), all: z.boolean().optional() }).strict(),
   heartbeat: z.object(thread).strict(), gate: z.object({ ...thread, ...host }).strict(),
   status: z.object({ hostId: id.optional() }).strict(),

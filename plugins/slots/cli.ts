@@ -119,7 +119,7 @@ function humanOutput(method: string, data: unknown): string {
         ...(p.presence ? [`  ${presenceText(p.presence)}`] : []),
         ...(p.pool === "heavy" ? dockerLines(view, p.hostId) : []),
         ...(p.pool === "heavy" ? diskLines(view, p.hostId) : []),
-        ...p.leases.map(l => `  ${leaseLine(l)} · ${line(view.titles[l.holderThreadId] ?? l.holderThreadId)}`),
+        ...p.leases.map(l => `  ${leaseLine(l)} · ${line(view.titles[l.holderThreadId] ?? l.holderThreadId)}${(l.uses ?? []).map(u => view.mirrorWaits?.[u.id] === undefined ? "" : ` · ${u.id} waiting for the mirror since ${new Date(view.mirrorWaits[u.id]).toISOString()}`).join("")}`),
         ...p.queue.map(r => `  queued ${r.id}${p.pool === "local-model" && r.device === undefined ? " (any device)" : ""} · ${r.priority} · ${line(view.titles[r.threadId] ?? r.threadId)} · ${line(r.job)}`),
       ]), ...(view.orphans ? orphanLines(view.orphans) : []), ...(view.placementDay ? [placementLine(view.placementDay, host => host === view.localHostId ? "This Mac" : view.leaseHosts?.[host]?.name ?? host)] : []), ...inputStagingLines(view)].join("\n");
     }
@@ -478,9 +478,12 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
     } }),
     release: cliCommand({ summary: "Release one lease or cancel one queued request; without an ID only when you hold exactly one", options: { json, thread, all: { type: "boolean", description: "Release every lease and cancel every request of your thread" } }, positionals: id("id", false),
       async run(i, c) { return renderResult("release", await call("release", { threadId: i.options.thread, ...(i.positionals.id ? { leaseId: i.positionals.id } : {}), ...(i.options.all ? { all: true } : {}) }, c), !!i.options.json); } }),
-    heartbeat: cliCommand({ summary: "Extend held leases or a use", options: { json, thread, use: { type: "string", description: "Use ID" } }, async run(i,c) {
+    heartbeat: cliCommand({ summary: "Extend held leases or a use", options: { json, thread, use: { type: "string", description: "Use ID" },
+      "mirror-wait": { type: "integer", min: 0, max: 9999999999, description: "slots-run only, with --use: epoch seconds since which the run waits for its work mirror; 0 clears" } }, async run(i,c) {
+      const wait = i.options["mirror-wait"];
+      if (wait !== undefined && !i.options.use) return { exitCode: 1, stdout: "--mirror-wait goes only with --use" };
       if (!i.options.use) return renderResult("heartbeat", await call("heartbeat", { threadId: i.options.thread }, c), !!i.options.json);
-      const result = await call("heartbeatUse", { threadId: i.options.thread, useId: i.options.use }, c);
+      const result = await call("heartbeatUse", { threadId: i.options.thread, useId: i.options.use, ...(wait !== undefined ? { mirrorWaitSince: wait * 1000 } : {}) }, c);
       const output = renderResult("heartbeatUse", result, !!i.options.json);
       if (!result.ok && (result.error.code === "not-found" || result.error.code === "forbidden")) output.exitCode = 2;
       return output;

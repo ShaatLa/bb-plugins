@@ -27,6 +27,9 @@ import { CPU_HOST_ID } from "./cpu-series.js";
 import { CpuStore } from "./cpu-store.js";
 import { RECOVER_TIMEOUT_TEXT, recoverHostCallMs, recoverServerMs, type MirrorRecoverInput, type MirrorRecoverOutput } from "./mirror-recover-schema.js";
 
+/** How long a reported wait for a work mirror stands without another report; slots-run reports every 15 seconds. */
+const MIRROR_WAIT_TTL_MS = 90_000;
+
 export function formatNotification(message: import("./contract.js").NotificationMessage): string {
   return [`\`${message.title}\``, ...message.lines.map(line => line.label ? `- ${line.label}: ${line.value}` : line.value), ...(message.hint ? [message.hint] : [])].join("\n");
 }
@@ -303,6 +306,8 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
   };
   let disposed = false;
   const titles = new Map<string, { until: number; value: Promise<string> }>();
+  // In memory only: the uses whose run waits for its work mirror. The wrapper repeats the report, so one that stops expires.
+  const mirrorWaits = new Map<string, { since: number; until: number }>();
   let queue: Promise<unknown> = Promise.resolve();
   function serial<T>(fn: () => Promise<T>): Promise<T> {
     const next = queue.then(() => { if (disposed) throw new Error("Slots unloaded"); return fn(); });
@@ -875,7 +880,8 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
         const dockerHosts = [localHostId, ...Object.keys(settings.hosts)].filter(id => typeof p.hostId !== "string" || id === p.hostId)
           .map(id => dockerHostView(id, id !== localHostId, dockerTargetList.find(target => target.hostId === id)?.requested ?? "off", state.hosts[id]?.dockerHealth, now));
         const spentInputs = inputRecords.filter(r => r.status !== "staged");
-        return { ok: true, data: { ...snapshot, ...(spentInputs.length ? { inputStaging: structuredClone(spentInputs) } : {}), ...(deliveries.length ? { deliveries: structuredClone(deliveries) } : {}), dockerHosts, hostSettings, localHostId, deviceHosts: settings.deviceHosts, modelHoldMinutes: settings.modelHoldMinutes, settingsWarnings, watcher: watcher.diagnostics(), orphans: orphans.report([localHostId, ...Object.keys(settings.hosts)]), placementDay: placementSummary(placeEvents, now - DAY, now + 1, voided) } };
+        for (const [useId, wait] of mirrorWaits) if (wait.until <= now) mirrorWaits.delete(useId);
+        return { ok: true, data: { ...snapshot, ...(mirrorWaits.size ? { mirrorWaits: Object.fromEntries([...mirrorWaits].map(([useId, wait]) => [useId, wait.since])) } : {}), ...(spentInputs.length ? { inputStaging: structuredClone(spentInputs) } : {}), ...(deliveries.length ? { deliveries: structuredClone(deliveries) } : {}), dockerHosts, hostSettings, localHostId, deviceHosts: settings.deviceHosts, modelHoldMinutes: settings.modelHoldMinutes, settingsWarnings, watcher: watcher.diagnostics(), orphans: orphans.report([localHostId, ...Object.keys(settings.hosts)]), placementDay: placementSummary(placeEvents, now - DAY, now + 1, voided) } };
       }
       if (method === "runBind") return { ok: true, data: await orphans.bind({ threadId: p.threadId, useId: p.useId, regId: p.regId, pid: p.pid, launcherPid: p.launcherPid, why: p.why }) };
       if (method === "runRegister") return { ok: true, data: await orphans.register(p.threadId, p.useId, p.hostId) };
@@ -963,7 +969,12 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
           p.outcome = outcome;
         }
       }
-      const outcome = await transition({ ...p, type: method } as Input);
+      const { mirrorWaitSince, ...input } = p;
+      const outcome = await transition({ ...input, type: method } as Input);
+      if (outcome.ok && mirrorWaitSince !== undefined) {
+        if (mirrorWaitSince) mirrorWaits.set(p.useId, { since: mirrorWaitSince, until: runtime.now() + MIRROR_WAIT_TTL_MS });
+        else mirrorWaits.delete(p.useId);
+      }
       return outcome.ok && p.placementWarning ? { ...outcome, warning: p.placementWarning } : outcome;
     } catch (error) { return invalid(String(error)); }
     });
@@ -1023,7 +1034,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
   const agentMethods = (Object.keys(inputs) as (keyof RpcMethods)[]).filter(method => !["settingsRead", "settingsWrite", "devices", "clockBegin", "clockStep", "clockEnd", "clockConfirm", "localModelReadiness", "input", "runRegister", "runBind", "cpu", "mirrorRecover"].includes(method));
   for (const method of agentMethods) {
     bb.agents.registerTool({ name: `slots_${method}`, description: TOOL_DESCRIPTIONS[method] ?? `Slots ${method}. Returns immediately.`,
-      parameters: method === "windowCheck" ? inputs.windowCheck : z.object(Object.fromEntries(Object.entries(inputs[method].shape).filter(([key]) => key !== "threadId").map(([key, schema]) => [key, key === "hostId" ? schema.optional() : schema]))),
+      parameters: method === "windowCheck" ? inputs.windowCheck : z.object(Object.fromEntries(Object.entries(inputs[method].shape).filter(([key]) => key !== "threadId" && key !== "mirrorWaitSince").map(([key, schema]) => [key, key === "hostId" ? schema.optional() : schema]))),
       async execute(params, ctx) {
         const p = params as Record<string, unknown>;
         const threadId = ctx.threadId;
