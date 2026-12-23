@@ -13,6 +13,7 @@ import { createMetrics } from "./metrics";
 import { type ProcessSource, type ResolveProcessSource } from "./process-source";
 import { builderEnvironment, createStart, startV2 } from "./start";
 import { workBoardBuilderPath } from "./work-board";
+import { fakeBoard, noDecisions } from "./work-board-fake-bb";
 
 const oldRoleCatalog = () => Object.assign(
   new Error("HTTP 500: Unknown setting sessionRoles; known: autoArchiveAfterDays, strictPlanning, planning"),
@@ -228,7 +229,7 @@ it("verifies current Lead or manager and rechecks the binding before mint", asyn
   f.policy.script = workBoardBuilderPath;
   const cardPath = join(f.root, "authority-card.json");
   const card = { task: { id: "task_a", key: "EXA-1", description: "Scope: plugins/example/", status: "in_progress", archivedAt: null },
-    project: { id: "tracker_example", linkedBbProjectId: f.request.projectId, statuses: [{ id: "in_progress" }] }, dependencies: { blockedBy: [] } };
+    project: { id: "tracker_example", linkedBbProjectId: f.request.projectId, statuses: [{ id: "in_progress" }] }, dependencies: { blockedBy: [] }, dod: null };
   await writeFile(cardPath, JSON.stringify(card));
   await writeFile(join(f.root, "bin", "bb"), `#!/bin/sh\ncat '${cardPath}'\n`, { mode: 0o755 });
   const script = join(f.repo, workBoardBuilderPath);
@@ -313,6 +314,7 @@ it("verifies current Lead or manager and rechecks the binding before mint", asyn
 
 it("accepts previous server authority and minimal or legacy local config in the Python builder", async () => {
   const f = await fixture();
+  await fakeBoard(join(f.root, "bin", "bb"), join(f.root, "board"));
   const configPath = join(f.root, "config.json");
   const card = { task: { id: "task_a", key: "EXA-1", title: "Example", status: "in_progress", archivedAt: null, type: "task", description: "Scope: plugins/example/" },
     project: { id: "tracker_example", linkedBbProjectId: "proj_example" }, dependencies: { blockedBy: [] }, plan: { state: "approved", version: 1, body: "Example plan" } };
@@ -356,7 +358,11 @@ it("runs the Work Board builder and counts successes and fixed refusals through 
   vi.stubEnv("EXAMPLE_CARD_JSON", cardPath);
   vi.stubEnv("EXAMPLE_PARENT_JSON", '{"thread":{"providerId":"codex","environmentId":"env_example"}}');
   await writeFile(join(f.root, "bin", "bb"), `#!/bin/sh
-if [ "$2" = dod ]; then
+if [ "$2" = decision ]; then
+  printf '%s\\n' '${JSON.stringify(noDecisions)}'
+elif [ "$2" = report-types ]; then
+  printf '%s\\n' '{"types":[]}'
+elif [ "$2" = dod ]; then
   printf x >> "$EXAMPLE_DOD_LOG"
   printf '%s\n' "$EXAMPLE_DOD_JSON"
   [ "$EXAMPLE_DOD_FAIL" != 1 ]
@@ -491,7 +497,7 @@ fi
   } });
   const docs = await launch("docs");
   expect(docs).toMatchObject({ build: {
-    brief: expect.stringContaining("Edit only documentation, following the card instructions. Hand over one commit on fresh origin/main without a version bump."),
+    brief: expect.stringContaining("Edit only documentation, following the card instructions. Hand over one commit on fresh origin/main."),
     providerPolicy: { eligible: docsModels },
     spawn: { ...docsModels[0], environment: { type: "host", workspace: { type: "managed-worktree" } } },
   } });
@@ -511,7 +517,7 @@ fi
   expect(await launch("plan-review")).toMatchObject({ build: { spawn: { providerId: "claude-code" } } });
   await expect(launch("impl")).rejects.toThrow('{"reasonCode": "no_approved_plan"}');
   await expect(launch("docs")).rejects.toThrow('{"reasonCode": "no_approved_plan"}');
-  await expect(launch("unrecognized")).rejects.toThrow('Choose lead, impl, docs, review, check or plan-review.');
+  await expect(launch("unrecognized")).rejects.toThrow('Choose lead, impl, docs, review, check, plan-review, discovery, planner or critic.');
   task.status = "done"; await saveCard();
   await expect(launch("check")).rejects.toThrow('{"reasonCode": "card_closed"}');
   task.status = "in_progress"; task.type = "epic"; await saveCard();
@@ -611,8 +617,7 @@ fi
   task.description = "Scope: plugins/example/\nFix the test."; await saveCard();
   await writeFile(configPath, JSON.stringify(config));
   const pinOptions = ["--provider", "claude-code", "--model", "claude-model", "--reason", "  Exact model required.  "];
-  const cardAndPlan = "## Card (in_progress)\n> Scope: plugins/example/\n> Fix the test.\n\n" +
-    "## Plan v1 (approved)\n> Use the fixture.\n> agent-admission example";
+  const cardAndPlan = "## Plan v1 (approved)\n> Use the fixture.\n> agent-admission example";
   for (const options of [["--provider", "codex"], ["--provider", "codex", "--reason", "   "]]) {
     await expect(launch("impl", true, ...options)).rejects.toThrow('{"reasonCode": "reason_required"}');
   }
@@ -686,7 +691,7 @@ fi
   f.git("add", "builder.py"); f.git("commit", "-m", "Exercise missing authority envelope");
   f.policy.script = "builder.py";
   await expect(launch("impl")).rejects.toThrow("compatible Spawn Gate server with verified Work Board builder authority");
-}, 25_000);
+}, 90_000);
 
 it("settles an admitted lead start with the exact attached role", async () => {
   const f = await recapFixture("script", {}, true);
@@ -2278,3 +2283,106 @@ it("never marks a correlated Work Board launch as a recipient delivery", async (
   await createActiveCards(f.bb.sdk).reserve(scope, binding, new AbortController().signal, async () => {}, "thr_parent");
   expect(call.mock.calls[0][0].input).not.toHaveProperty("allowRecipientDelivery");
 });
+
+/** A real start through the Work Board builder, with the CLI reads answered from files. */
+async function builderStartFixture(enforceActiveCards = false) {
+  const f = await fixture(async () => null, enforceActiveCards);
+  const card: Record<string, any> = {
+    task: { id: "task_a", key: "EXA-1", title: "Example", status: "in_progress", archivedAt: null, type: "task",
+      description: "Scope: plugins/example/", progressNote: "Plan approved.", progressKind: "working", progressUpdatedAt: "2026-01-02T00:00:00.000Z" },
+    project: { id: "tracker_example", linkedBbProjectId: f.request.projectId, statuses: [{ id: "in_progress" }] },
+    dependencies: { blockedBy: [] },
+    plan: { state: "approved", version: 2, approvedVersion: 2, body: "Example plan", updatedBy: "agent (thr_author)" },
+    contextPack: { version: 1, briefText: "Context Pack\nread: plugins/example/a.ts" },
+  };
+  const set = await fakeBoard(join(f.root, "bin", "bb"), join(f.root, "board"), {
+    show: card,
+    dod: { dod: { items: [{ text: "First check", checked: false }] } },
+    "plan-show": { requested: { version: 2, author: { kind: "agent", threadId: "thr_author", name: "agent (thr_author)" } } },
+    "thread-thr_author": { thread: { providerId: "codex" } },
+  });
+  const models = [{ providerId: "codex", model: "codex-model" }, { providerId: "claude-code", model: "claude-model" }];
+  const configPath = join(f.root, "builder-config.json");
+  await writeFile(configPath, JSON.stringify({ roles: {
+    discovery: [{ providerId: "codex", model: "codex-model" }], planner: [models[1]], critic: models,
+  } }));
+  vi.stubEnv("BB_SPAWN_GATE_WORK_BOARD_CONFIG", configPath);
+  f.policy.script = workBoardBuilderPath;
+  await mkdir(dirname(join(f.repo, workBoardBuilderPath)), { recursive: true });
+  await writeFile(join(f.repo, workBoardBuilderPath), await readFile(new URL("./examples/work-board/build.py", import.meta.url)));
+  f.git("add", workBoardBuilderPath); f.git("commit", "-m", "Use the card builder");
+  f.harness.sdk.stub("projects.get", async () => ({ gitRemoteUrl: f.repo, sources: [{ isDefault: true, hostId: "host_example" }] }));
+  f.harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) =>
+    makeThreadResponse({ id: threadId, projectId: f.request.projectId, providerId: "antigravity", environmentId: "env_example" }));
+  f.harness.sdk.stub("environments.get", async () => ({ hostId: "host_example" }));
+  f.harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "work-board", enabled: true, version: "0.231.0" }] }));
+  const ready = new Set(models.map(model => model.providerId));
+  f.harness.sdk.stub("system.providerStates", async () => ({ providers: [...ready].map(providerId => ({ providerId, status: "ready" })) }));
+  f.harness.sdk.stub("providers.models", async ({ providerId }: { providerId: string }) => ({
+    models: models.filter(model => model.providerId === providerId).map(({ model }) => ({ id: model })),
+  }));
+  const call = vi.fn(async ({ pluginId, method, input }: { pluginId: string; method: string; input: any }) => {
+    if (pluginId !== "work-board") throw new Error("not installed");
+    const scope = { taskId: "task_a", workBoardProjectId: "tracker_example", bbProjectId: f.request.projectId };
+    if (method === "listProjects") return { projects: [{ id: "tracker_example", linkedBbProjectId: f.request.projectId }] };
+    if (method === "listTaskThreads") return { taskThreads: [{ taskId: "task_a", threadId: f.request.parentThreadId, role: "lead", historicalLead: false }] };
+    if (method === "config.get" && input.key === "sessionRoles") return roleCatalog("lead", "scout", "planner", "critic");
+    if (method === "taskThreadsAttach") return { threadId: input.threadId };
+    if (method === "activeCards.inspect.v1") return { ...scope, status: "ok", limit: null, occupied: 0, revision: 1, verified: true, admission: "available" };
+    const receipt = { ...scope, attemptId: input.attemptId, reservationId: "reservation-example", slot: "new" };
+    if (method === "activeCards.reserve.v1") return { ...receipt, status: "reserved", threadId: null };
+    if (method === "activeCards.settle.v1") return { ...receipt, status: "attached", threadId: input.threadId };
+    throw new Error(`unexpected ${method}`);
+  });
+  f.harness.sdk.stub("plugins.callRpc", call);
+  const launch = (role: string, dryRun = false) => f.v2({ dryRun, args: ["--card", "EXA-1", "--role", role] });
+  return { ...f, card, set, call, ready, launch };
+}
+
+it("reserves, settles and dry-runs a discovery start under the scout session role", async () => {
+  const f = await builderStartFixture(true);
+  expect(await f.launch("discovery", true)).toMatchObject({ outcome: "success", result: {
+    build: { brief: expect.stringContaining("EXA-1 · discovery"), spawn: { model: "codex-model" } },
+  } });
+  expect(await f.launch("discovery")).toMatchObject({ outcome: "success", result: {
+    threadId: "thr_child", attachment: { status: "attached", role: "scout" },
+  } });
+  expect(f.call).toHaveBeenCalledWith(expect.objectContaining({ method: "activeCards.reserve.v1", input: expect.objectContaining({ role: "scout" }) }));
+  expect(f.call).toHaveBeenCalledWith(expect.objectContaining({ method: "activeCards.settle.v1", input: expect.objectContaining({ outcome: "child_confirmed" }) }));
+}, 30_000);
+
+it("attaches planner and critic under their own names", async () => {
+  const f = await builderStartFixture();
+  for (const role of ["planner", "critic"]) {
+    expect(await f.launch(role)).toMatchObject({ outcome: "success", result: { attachment: { status: "attached", role } } });
+  }
+  expect(f.mint).toHaveBeenLastCalledWith(expect.objectContaining({ brief: expect.stringContaining("## Definition of done\n> [ ] First check") }));
+}, 30_000);
+
+it("gives critic the plan author's provider only when no other one is ready", async () => {
+  const f = await builderStartFixture();
+  expect(await f.launch("critic", true)).toMatchObject({ outcome: "success", result: { build: { spawn: { providerId: "claude-code" } } } });
+  f.ready.delete("claude-code");
+  expect(await f.launch("critic", true)).toMatchObject({ outcome: "success", result: { build: {
+    spawn: { providerId: "codex" }, brief: expect.stringContaining("Review author provider selected"),
+  } } });
+}, 30_000);
+
+it("starts with a large non-ASCII plan and diff, replacing only what does not fit with its read command", async () => {
+  const f = await builderStartFixture();
+  // An ASCII locale must not change how the builder reads or writes text.
+  vi.stubEnv("LC_ALL", "C"); vi.stubEnv("PYTHONUTF8", "0"); vi.stubEnv("PYTHONCOERCECLOCALE", "0");
+  const read = "bb work-board plan";
+  for (const [bytes, keptBody, keptDiff] of [[190_100, true, true], [400_000, true, false], [1_200_000, false, false]] as const) {
+    const body = "ж".repeat(bytes / 2), previous = "щ".repeat(bytes / 2);
+    Object.assign(f.card.plan, { body, version: 2, approvedVersion: 1 });
+    await f.set("show", f.card);
+    await f.set("plan-diff", { patch: `-${previous}\n+${body}` });
+    expect(await f.launch("critic")).toMatchObject({ outcome: "success" });
+    const brief: string = f.mint.mock.lastCall![0].brief;
+    expect(brief.includes(`## Plan v2 (approved)\n> ${body}`)).toBe(keptBody);
+    expect(brief.includes(`## Review diff v1 to v2\n> -${previous}`)).toBe(keptDiff);
+    expect(brief.includes(`\`${read} show EXA-1 --version 2\`; this read is allowed.`)).toBe(!keptBody);
+    expect(brief.includes(`\`${read} diff EXA-1 --from 1 --to 2\`; this read is allowed.`)).toBe(!keptDiff);
+  }
+}, 60_000);

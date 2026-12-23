@@ -3,7 +3,7 @@ import { admissionUnavailable, createActiveCards } from "./active-cards";
 import type { createActiveCardLedger } from "./active-card-ledger";
 import { spawn } from "node:child_process";
 import { access, constants, mkdir, realpath, stat } from "node:fs/promises";
-import { delimiter, dirname, isAbsolute, join, relative } from "node:path";
+import { delimiter, dirname, isAbsolute, join, posix, relative } from "node:path";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { invalidBranch, isBuilderBranch } from "./branch";
@@ -230,7 +230,10 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
       let refreshCard: ((readSignal?: AbortSignal) => Promise<void>) | undefined;
       let refreshParentRole: (() => Promise<void>) | undefined;
       let refreshBuilderAuthority: (() => Promise<void>) | undefined;
-      const checkCard = async (card: WorkBoardCard, role: string, env: Awaited<ReturnType<typeof builderEnvironment>>, requireParentRole = false) => {
+      let workBoardBuilder = rules.method === "script" && posix.normalize(rules.script) === workBoardBuilderPath;
+      const checkCard = async (card: WorkBoardCard, selector: string, env: Awaited<ReturnType<typeof builderEnvironment>>, requireParentRole = false) => {
+        // Work Board's session role for the builder's discovery work is scout.
+        const role = workBoardBuilder && selector === "discovery" ? "scout" : selector;
         requireOpenCard(card);
         if (requireParentRole) {
           refreshParentRole = () => requireCardParent(bb.sdk, card, request.projectId, request.parentThreadId, signal);
@@ -353,6 +356,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         }
         let verifiedBuilder: Awaited<ReturnType<typeof readBuilderAuthority>> | undefined;
         if (inside === workBoardBuilderPath) {
+          workBoardBuilder = true;
           const readAuthority = (includeBrief = true) => readBuilderAuthority(bb, request.projectId, request.parentThreadId, request.args, env, signal, includeBrief);
           const initial = await readAuthority().catch(error => {
             if (error instanceof StartRefusal) reason = error.reasonCode;

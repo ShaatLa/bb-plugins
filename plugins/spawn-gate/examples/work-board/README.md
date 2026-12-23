@@ -34,13 +34,25 @@ builder tests, set `BB_SPAWN_GATE_WORK_BOARD_CONFIG` to a private fixture path.
     "plan-review": [
       { "providerId": "claude-code", "model": "claude-model" },
       { "providerId": "codex", "model": "codex-model" }
+    ],
+    "discovery": [{ "providerId": "codex", "model": "small-model", "reasoningLevel": "medium" }],
+    "planner": [{ "providerId": "claude-code", "model": "strong-model", "reasoningLevel": "high" }],
+    "critic": [
+      { "providerId": "claude-code", "model": "strong-model", "reasoningLevel": "high" },
+      { "providerId": "codex", "model": "strong-codex-model", "reasoningLevel": "high" }
     ]
+  },
+  "roleRules": {
+    "impl": "Run heavy work under a lease. Bump the plugin version in the commit.",
+    "review": { "file": "/absolute/path/to/reviewer.md" }
   }
 }
 ```
 
-Work Board must be enabled at version 0.169.0 or later and have exactly one
-tracker linked to the BB project. The live parent must be the current card Lead
+Work Board must be enabled at version 0.231.0 or later and have exactly one
+tracker linked to the BB project. The builder reads the latest decision and
+owner answer (0.229.0) and the report types (0.231.0); a failed read refuses
+with `board_unavailable`. The live parent must be the current card Lead
 or the configured project manager. Spawn Gate verifies that authority before
 and after building the brief. Existing configuration files may contain legacy
 fields; the builder ignores them.
@@ -75,7 +87,8 @@ It appears in the admitted brief and, for real starts, in `report --events`.
 
 The task must be open and its Work Board project must be linked to the
 launch project. The `impl`, `docs`, `check`, and `review` roles require all
-predecessors to be Done. A `plan-review` brief lists any open predecessors. Add one line to the description such as
+predecessors to be Done. A `plan-review`, `discovery`, `planner` or `critic`
+brief lists any open predecessors instead. Add one line to the description such as
 `Scope: plugins/example/`. Trailing whitespace on that line is allowed. The scope is required. Only the current card Lead or project manager can launch. An open
 epic returns `unsupported_card_type`; use a task key from the epic.
 
@@ -85,11 +98,12 @@ always uses a managed worktree on the default branch. Configure `roles.lead` on
 the server with the permitted provider, model and reasoning level.
 
 An active Work Board plan exemption stands in for an approved plan for
-`impl`, `docs`, `review`, and `check`. A `plan-review` still requires a saved plan.
+`impl`, `docs`, `review`, and `check`. A `plan-review` or `critic` still requires a
+saved plan. `discovery` and `planner` need no plan.
 
 - `impl` implements the approved plan.
 - `docs` edits documentation only, following the card instructions, and hands
-  over one commit on fresh `origin/main` without a version bump. It checks the
+  over one commit on fresh `origin/main`. It checks the
   plan the way `impl` does and runs in its own worktree. Its models come only
   from the `docs` route in the local config, so a model that is configured only
   for `impl` is refused with `provider_not_allowed`. Configure the route with the
@@ -101,13 +115,45 @@ An active Work Board plan exemption stands in for an approved plan for
 - `check` runs the checks or captures in the approved plan.
 - `plan-review` identifies the caller as the plan author.
   Save the draft, launch the reviewer, and submit the plan to its thread ID.
+- `discovery` collects facts about the code and saves them as a Context Pack.
+  Its card session role is Work Board's `scout`.
+- `planner` writes the plan from the task and Context Pack, and the defect report
+  if there is one, with `Validation Contract` and `Out of Scope` sections. The brief gives the exact
+  `plan set` command for a first plan or an amendment.
+- `critic` reviews a saved plan version. It identifies the author from the
+  revision's record, not the caller, and prefers another provider. A version
+  saved by a person excludes none.
 
-Other roles must message their parent when done or blocked, even if the result
-also appears in the final reply. For example,
+Child roles other than `plan-review` and `critic` must message their parent when
+done or blocked, even if the result also appears in the final reply. For example,
 `bb thread tell thr_parent 'Reviewed the change. No blocking findings.'`.
+Results and evidence stay in a card comment, since a comment alone does not wake
+the lead. `plan-review` and `critic` message only on a blocker. The lead reports
+with `bb work-board report`.
 
-The default `environment`, `managed-worktree`, gives `impl`, `docs` and `review` a
-fresh worktree. The BB project source on the execution machine must point at
+## Brief contents
+
+A session starts from its brief and does not reread the card. Every brief has, in
+order: the role rule, the project rules, the scope and notification rules, the
+review range or open predecessors, the description, the Definition of done, the
+Current state with its report type and time, the latest decision and owner
+answer, the Context Pack, the defect report and the plan with its version and
+state. The defect report is the card snapshot's `defectReport.text`; the section
+is omitted when the snapshot has none.
+
+For `plan-review` and `critic`, an amendment of an approved plan also carries the
+diff from the approved version. If the builder output would exceed 1,000,000
+bytes, the diff, and then also the plan body, is replaced by the command that
+reads it.
+
+`roleRules` is optional. Each entry is text, or `{ "file": "<absolute path>" }`
+read on the server, and goes only into that role's brief. An entry that is
+malformed, names a missing or unreadable file, is empty, is longer than 20,000
+characters or has an `agent-admission ` line refuses that role with
+`invalid_config`.
+
+The default `environment`, `managed-worktree`, gives `impl`, `docs`, `review`,
+`discovery`, `planner` and `critic` a fresh worktree. The BB project source on the execution machine must point at
 the Git checkout for BB to provision it.
 
 Set `"environment": "reuse-parent"` to run every role in the calling thread's
@@ -119,7 +165,7 @@ Spawn Gate counts successful starts, dry-runs and builder refusals with
 enforcement disabled. In this mode, project instructions must tell agents how
 to use the card builder. Direct launches remain outside these metrics.
 
-For review and plan-review, supported Spawn Gate servers place the author's
+For review, plan-review and critic, supported Spawn Gate servers place the author's
 provider last among configured candidates. A different provider with confirmed
 readiness wins; the author is selected only when no other provider has confirmed
 readiness and the author does. Unknown quota is not confirmation. A pin to the

@@ -4,7 +4,7 @@ import { StartRefusal } from "./refusal";
 import { cardKey, parentAttachments, projectManager, readCard, readLinkedTracker, readRequiredWorkBoard, readWorkBoard, requireOpenCard, scriptCardSelectors, WorkBoardReadError } from "./work-board";
 
 const scopeLine = /^Scope: plugins\/([a-z0-9][a-z0-9_-]*)\/?$/;
-const selectorRole = z.enum(["lead", "impl", "docs", "review", "check", "plan-review"]);
+const selectorRole = z.enum(["lead", "impl", "docs", "review", "check", "plan-review", "discovery", "planner", "critic"]);
 
 export async function readBuilderAuthority(
   bb: BbPluginApi, projectId: string, parentThreadId: string, args: string[],
@@ -12,7 +12,7 @@ export async function readBuilderAuthority(
 ) {
   const selectors = scriptCardSelectors(args, true);
   if (!selectors || !cardKey.safeParse(selectors.key).success) throw new StartRefusal("invalid_arguments", "Pass --card KEY and --role ROLE for the Work Board builder.");
-  if (!selectorRole.safeParse(selectors.role).success) throw new StartRefusal("builder:unknown_role", "Choose lead, impl, docs, review, check or plan-review.");
+  if (!selectorRole.safeParse(selectors.role).success) throw new StartRefusal("builder:unknown_role", "Choose lead, impl, docs, review, check, plan-review, discovery, planner or critic.");
   const unverified = () => new StartRefusal("card_parent_role_unverified", `${selectors.key}: Cannot verify the card parent's authority. Retry when Work Board is available.`, true);
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
   const trackerId = await readLinkedTracker(bb.sdk, projectId, deadline).catch(() => { signal.throwIfAborted(); throw unverified(); });
@@ -50,7 +50,7 @@ export async function readBuilderAuthority(
   const authority = { version: 1, projectId, requestedCard: selectors.key, cardKey: card.task.key, taskId: card.task.id,
     trackerId, role: selectors.role, parentThreadId, plugin, scope: `plugins/${plugin}/`, parentAuthority };
   let dod: { items: { text: string; checked: boolean }[] } | null | undefined;
-  if (selectors.role === "lead" && includeBrief) {
+  if (includeBrief) {
     const schema = z.object({ dod: z.object({ items: z.array(z.object({ text: z.string(), checked: z.boolean() })) }).nullable() });
     try {
       const parsed = schema.parse(JSON.parse(await readRequiredWorkBoard(env, ["dod", "show", card.task.id, "--json"], signal)));
