@@ -394,8 +394,6 @@ export function activityService(bb: BbPluginApi, store: TasksApiStore) {
         if (snapshot?.complete && snapshot.thread && !snapshot.queue.has(row.queue_id))
           db.prepare("DELETE FROM task_activity_queue WHERE thread_id=? AND queue_id=?").run(row.thread_id, row.queue_id);
       }
-      // Agent comments are work evidence, not assignment; only a confirmed lost link permits Abandoned.
-      const lost = new Set(db.prepare<string[], { task_id: string }>(`SELECT DISTINCT task_id FROM comments WHERE task_id IN (${placeholders}) AND kind='system' AND (body LIKE 'Thread detached (archived):%' OR body LIKE 'Thread detached (deleted):%' OR body LIKE 'Thread detached (missing):%' OR body LIKE 'Thread detached (manual):%' OR body LIKE 'Thread detached (private):%')`).all(...ids).map(row => row.task_id));
       // Roles can change while a host read is pending. Qualify against the current saved link.
       const assignments = new Map(db.prepare<string[], { id: string; worker: number; parent: number }>(
         `SELECT id, ${workerAttachmentSql("task_threads")} AS worker, ${parentAttachmentSql("task_threads")} AS parent
@@ -463,7 +461,7 @@ export function activityService(bb: BbPluginApi, store: TasksApiStore) {
         }
         const task = taskData.get(id);
         const status = task?.status;
-        return [id, evaluateTaskActivity({ sessions, hasWorked: history.has(id), hasLostSession: inactiveSessions.length > 0 || lost.has(id), terminal: status !== undefined && isClosed(store.tasks.getProject(task!.projectId) ?? {}, status), paused: pauseReasons.has(id), pauseReason: pauseReasons.get(id), inactiveSessions, tasksInWork: tasksInWork.get(id), complete: discoveryComplete && taskLinks.every((link) => snapshots.get(link.threadId)?.complete && !snapshots.get(link.threadId)?.dispatchUnavailable) })];
+        return [id, evaluateTaskActivity({ sessions, hasWorked: history.has(id), terminal: status !== undefined && isClosed(store.tasks.getProject(task!.projectId) ?? {}, status), paused: pauseReasons.has(id), pauseReason: pauseReasons.get(id), inactiveSessions, tasksInWork: tasksInWork.get(id), complete: discoveryComplete && taskLinks.every((link) => snapshots.get(link.threadId)?.complete && !snapshots.get(link.threadId)?.dispatchUnavailable) })];
       }));
     },
   };

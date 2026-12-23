@@ -64,13 +64,13 @@ it("refreshes the unattached row advisory on a policy signal without polling", a
   await slot.behavior.emitRealtime("projects:changed", { projectId: PROJECT_ID });
   await new Promise((resolve) => setTimeout(resolve, 200));
   releaseInitial();
-  await waitFor(() => expect(slot.container.querySelector('[aria-label^="Plan debt"]')).not.toBeNull());
+  await waitFor(() => expect(slot.container.querySelector('[title^="Plan debt"]')).not.toBeNull());
   debt = false;
   await slot.behavior.emitRealtime("projects:changed", { projectId: PROJECT_ID });
-  await waitFor(() => expect(slot.container.querySelector('[aria-label^="Plan debt"]')).toBeNull());
+  await waitFor(() => expect(slot.container.querySelector('[title^="Plan debt"]')).toBeNull());
   debt = true;
   await slot.behavior.emitRealtime("projects:changed", { projectId: PROJECT_ID });
-  await waitFor(() => expect(slot.container.querySelector('[aria-label^="Plan debt"]')).not.toBeNull());
+  await waitFor(() => expect(slot.container.querySelector('[title^="Plan debt"]')).not.toBeNull());
   debt = false;
   holdNext = true;
   await slot.behavior.emitRealtime("projects:changed", { projectId: PROJECT_ID });
@@ -81,17 +81,17 @@ it("refreshes the unattached row advisory on a policy signal without polling", a
   releaseOlder();
   await waitFor(() => expect(olderDone).toBe(true));
   await new Promise((resolve) => setTimeout(resolve, 100));
-  await waitFor(() => expect(slot.container.querySelector('[aria-label^="Plan debt"]')).not.toBeNull());
+  await waitFor(() => expect(slot.container.querySelector('[title^="Plan debt"]')).not.toBeNull());
   const before = count();
   await slot.behavior.emitRealtime("projects:changed", { projectId: "another" });
   expect(count()).toBe(before);
   debt = true;
   await slot.behavior.emitRealtime("projects:changed", { projectId: PROJECT_ID });
-  await waitFor(() => expect(slot.container.querySelector('[aria-label^="Plan debt"]')).not.toBeNull());
+  await waitFor(() => expect(slot.container.querySelector('[title^="Plan debt"]')).not.toBeNull());
   expect(reads.at(-1)).toEqual([task.id]);
   debt = false;
   await slot.behavior.emitRealtime("projects:changed", { projectId: PROJECT_ID });
-  await waitFor(() => expect(slot.container.querySelector('[aria-label^="Plan debt"]')).toBeNull());
+  await waitFor(() => expect(slot.container.querySelector('[title^="Plan debt"]')).toBeNull());
   await slot.behavior.emitRealtime("projects:changed", {});
   await waitFor(() => expect(reads.at(-1)?.slice().sort()).toEqual([task.id, other.id].sort()));
 });
@@ -146,9 +146,10 @@ it("marks only failed tasks in the list", async () => {
     ] }),
   } });
   const row = (key: string) => slot.container.querySelector(`[data-task-key="${key}"]`)!;
-  await slot.findByRole("img", { name: /^Thread Broken worker failed/ });
-  expect(row("TSK-1").querySelector('[data-thread-health="failed"]')).not.toBeNull();
-  expect(row("TSK-2").querySelector("[data-thread-health]")).toBeNull();
+  const failedState = await slot.findByText("Error");
+  expect(row("TSK-1").contains(failedState)).toBe(true);
+  expect(failedState.parentElement?.getAttribute("aria-label")).toContain("Thread Broken worker failed");
+  expect(row("TSK-2").querySelector("[data-card-state]")).toBeNull();
 });
 
 it("renders activity on a list row", async () => {
@@ -163,7 +164,7 @@ it("renders activity on a list row", async () => {
   expect(slot.container.querySelector('[data-task-key="TSK-4"]')?.contains(badge)).toBe(true);
 });
 
-it("shows a pause on a list row: its reasons on the Paused state, and a Paused chip when another state wins", async () => {
+it("shows one state on a paused list row: Paused wins over Working", async () => {
   const paused = makeTask({ id: "01HZT5", projectId: PROJECT_ID, number: 5, key: "TSK-5", title: "Paused task", position: 1 });
   const working = makeTask({ id: "01HZT6", projectId: PROJECT_ID, number: 6, key: "TSK-6", title: "Working task", position: 2 });
   const pauses = [{ signal: "manual", reason: "Waiting on EXA-2", until: null }];
@@ -178,12 +179,11 @@ it("shows a pause on a list row: its reasons on the Paused state, and a Paused c
     ] }),
   } });
   const row = (key: string) => slot.container.querySelector(`[data-task-key="${key}"]`)!;
-  await slot.findAllByText("Paused");
-  expect(row("TSK-5").querySelector('[aria-label^="Paused"]')?.getAttribute("aria-label")).toContain("Waiting on EXA-2");
-  expect(row("TSK-6").textContent).toContain("Working");
-  const chip = [...row("TSK-6").querySelectorAll("span")].find((span) => span.textContent === "Paused");
-  expect(chip?.getAttribute("title")).toContain("EXA-2");
-  expect(row("TSK-5").textContent).not.toContain("Paused:");
+  await slot.findAllByText("Paused · Waiting on EXA-2");
+  for (const key of ["TSK-5", "TSK-6"]) {
+    expect([...row(key).querySelectorAll("[data-card-state]")].map((state) => state.textContent)).toEqual(["Paused · Waiting on EXA-2"]);
+  }
+  expect(row("TSK-6").querySelector("[data-card-state]")?.getAttribute("aria-label")).toContain("Worker (Worker): Working");
 });
 
 it("recovers a failed metadata read with a scoped project signal", async () => {
@@ -211,5 +211,5 @@ it("recovers a failed metadata read with a scoped project signal", async () => {
   await slot.behavior.emitRealtime("projects:changed", { projectId: PROJECT_ID });
   await waitFor(() => expect(reads.length).toBeGreaterThan(before));
   expect(reads.slice(before)).toEqual([[task.id]]);
-  await waitFor(() => expect(slot.container.querySelector('[aria-label^="Plan debt"]')).not.toBeNull());
+  await waitFor(() => expect(slot.container.querySelector('[title^="Plan debt"]')).not.toBeNull());
 });

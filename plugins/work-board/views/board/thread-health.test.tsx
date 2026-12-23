@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
-import { cleanup } from "@testing-library/react";
+import { cleanup, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { createFakePluginHost, makeThreadResponse, type FakePluginHarness } from "@get-bb/plugin-sdk/testing";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { createStore, registerTasksApi } from "../../api";
 import { tasksRpcContract } from "../../shared/contract";
+import { setReportGuidance, setReportRoute } from "../../config/report-notifications";
 import { taskTab } from "../../test-fixtures.js";
 
 window.ResizeObserver ??= class {
@@ -50,7 +51,7 @@ function setup() {
     Object.keys(tasksRpcContract).map((method) => [method, (input: unknown) => harness.callRpc(method, input)]),
   );
   const sdk = { threads: { get: async () => makeThreadResponse({ id: "thr_health", projectId: "proj_health" }) } };
-  return { project, failedTask, idleTask, reviewTask, rpc, sdk };
+  return { project, failedTask, idleTask, reviewTask, rpc, sdk, bb };
 }
 
 it.each(["main", "side"])("marks only failed threads on the %s board", async (surface) => {
@@ -61,11 +62,12 @@ it.each(["main", "side"])("marks only failed threads on the %s board", async (su
       ? renderSlot(taskTab(app), { threadId: "thr_health", environment: null }, options)
       : renderSlot(app.navPanels[0]!, { subPath: `${project.id}?view=board` }, options);
   const card = (key: string) => slot.container.querySelector(`[data-task-key="${key}"]`)!;
-  const failed = await slot.findByRole("img", { name: /^Thread Broken worker failed/ });
+  const failed = await slot.findByText("Error");
   expect(card(failedTask.key).contains(failed)).toBe(true);
+  expect(failed.parentElement?.getAttribute("aria-label")).toContain("Thread Broken worker failed");
   // A long-idle thread on an untouched card is not marked.
-  expect(card(idleTask.key).querySelector("[data-thread-health]")).toBeNull();
-  expect(card(reviewTask.key).querySelector("[data-thread-health]")).toBeNull();
+  expect(card(idleTask.key).querySelector("[data-card-state]")).toBeNull();
+  expect(card(reviewTask.key).querySelector("[data-card-state]")).toBeNull();
 });
 
 it("renders backend activity on a board card", async () => {
@@ -73,7 +75,7 @@ it("renders backend activity on a board card", async () => {
   const original = rpc.listTaskCardMeta!;
   rpc.listTaskCardMeta = async (input: unknown) => {
     const result = await original(input) as { metadata: Array<{ taskId: string }> };
-    return { metadata: result.metadata.map((row) => row.taskId === failedTask.id ? { ...row, activity: { state: "working", workingCount: 1, attachedCount: 1, sessions: [{ threadId: "thr_failed", title: "Worker", role: "worker", state: "working" }], terminalWarning: false, hasFailure: true } } : row) };
+    return { metadata: result.metadata.map((row) => row.taskId === failedTask.id ? { ...row, threadHealth: { failed: [] }, activity: { state: "working", workingCount: 1, attachedCount: 1, sessions: [{ threadId: "thr_failed", title: "Worker", role: "worker", state: "working" }], terminalWarning: false, hasFailure: false } } : row) };
   };
   const slot = renderSlot(app.navPanels[0]!, { subPath: `${project.id}?view=board` }, { rpc, sdk });
   const badge = await slot.findByText("Working");
@@ -90,9 +92,53 @@ it("shows a paused card as Paused with its reasons in the tooltip, and no Paused
       pauses: [{ signal: "manual", reason: "Waiting on EXA-2", until: null }] } : row) };
   };
   const slot = renderSlot(app.navPanels[0]!, { subPath: `${project.id}?view=board` }, { rpc, sdk });
-  const label = await slot.findByText("Paused");
+  const label = await slot.findByText("Paused · Waiting on EXA-2");
   const card = slot.container.querySelector(`[data-task-key="${idleTask.key}"]`)!;
   expect(card.contains(label)).toBe(true);
   expect(card.textContent).not.toContain("Paused:");
   expect(card.querySelector('[aria-label^="Paused"]')?.getAttribute("aria-label")).toContain("Waiting on EXA-2");
+});
+
+it.each(["board", "list"])("shows a report on the %s only when its type reaches the manager and the card is open", async (view) => {
+  const { project, failedTask, idleTask, reviewTask, rpc, sdk, bb } = setup();
+  const db = bb.storage.database();
+  const done = createStore(bb).tasks.createTask({ projectId: project.id, title: "Closed work", status: "done" });
+  setReportGuidance(db, project.id, "ready-install", "when", "Released, waits for the install");
+  setReportGuidance(db, project.id, "working", "when", "Progress");
+  setReportRoute(db, project.id, "ready-install", "manager");
+  setReportRoute(db, project.id, "working", "none");
+  const report = db.prepare("UPDATE tasks SET progress_kind=? WHERE id=?");
+  report.run("ready-install", idleTask.id);
+  report.run("working", reviewTask.id);
+  report.run("ready-install", done.id);
+  // A failed session outranks the report.
+  report.run("ready-install", failedTask.id);
+  const meta = await rpc.listTaskCardMeta!({ taskIds: [failedTask.id, idleTask.id, reviewTask.id, done.id] }) as { metadata: Array<{ report?: string; savedReport?: string }> };
+  expect(meta.metadata.map((row) => row.savedReport)).toEqual(["ready-install", "ready-install", "working", undefined]);
+  expect(meta.metadata.map((row) => row.report)).toEqual(["ready-install", "ready-install", undefined, undefined]);
+  // The default route of "blocker" is the lead alone.
+  report.run("blocker", reviewTask.id);
+  const slot = renderSlot(app.navPanels[0]!, { subPath: `${project.id}?view=${view}` }, { rpc, sdk });
+  const card = (key: string) => slot.container.querySelector(`[data-task-key="${key}"]`)!;
+  await waitFor(() => expect(card(idleTask.key).querySelector("[data-card-state]")?.textContent).toBe("Ready install"));
+  expect(card(failedTask.key).querySelector("[data-card-state]")?.textContent).toBe("Error");
+  expect(card(reviewTask.key).querySelector("[data-card-state]")).toBeNull();
+  // A report that does not reach the manager is no state, but the hover text names it; a closed card has neither.
+  const hover = (key: string) => (view === "board" ? card(key) : card(key).querySelector('button[aria-label^="Open "]')!).getAttribute("title") ?? "";
+  await waitFor(() => expect(hover(reviewTask.key)).toContain("Report: Blocker"));
+  expect(hover(done.key)).not.toContain("Report:");
+});
+
+it.each(["board", "list"])("names the lead whose queue a card waits in, on the %s", async (view) => {
+  const { project, idleTask, rpc, sdk } = setup();
+  const original = rpc.listTaskCardMeta!;
+  rpc.listTaskCardMeta = async (input: unknown) => {
+    const result = await original(input) as { metadata: Array<{ taskId: string }> };
+    return { metadata: result.metadata.map((row) => row.taskId === idleTask.id ? { ...row, queue: { kind: "executor", threadId: "thr_queue_lead", position: 7, lanePosition: 2 } } : row) };
+  };
+  const get = async () => makeThreadResponse({ id: "thr_queue_lead", title: "HLT-1 lead: reports" });
+  const slot = renderSlot(app.navPanels[0]!, { subPath: `${project.id}?view=${view}` }, { rpc, sdk: { threads: { ...sdk.threads, get } } });
+  const state = () => slot.container.querySelector(`[data-task-key="${idleTask.key}"] [data-card-state]`);
+  await waitFor(() => expect(state()?.getAttribute("aria-label")).toContain("Queue of HLT-1 lead: reports"));
+  expect(state()?.textContent).toBe("#7 in queue");
 });

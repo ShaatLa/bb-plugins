@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export const ACTIVITY_LABELS = { working: "Working", attached: "Assigned", abandoned: "Abandoned", error: "Error", "waiting-owner": "Waiting for owner", queued: "Queued", paused: "Paused" } as const;
+export const ACTIVITY_LABELS = { working: "Working", attached: "Assigned", error: "Error", "waiting-owner": "Waiting for owner", queued: "Queued", paused: "Paused" } as const;
 
 const inactiveSessionSchema = z.object({
   threadId: z.string().startsWith("thr_"),
@@ -27,7 +27,7 @@ export const taskActivitySessionSchema = z.object({
 }).strict();
 
 export const taskActivitySchema = z.object({
-  state: z.enum(["working", "waiting-owner", "queued", "attached", "abandoned", "error", "paused"]).nullable(),
+  state: z.enum(["working", "waiting-owner", "queued", "attached", "error", "paused"]).nullable(),
   workingCount: z.number().int().nonnegative(),
   attachedCount: z.number().int().nonnegative(),
   sessions: z.array(taskActivitySessionSchema),
@@ -51,7 +51,6 @@ const tasksInWorkText = (keys: string[]) => keys.length > 5 ? `${keys.slice(0, 5
 export function evaluateTaskActivity(input: {
   sessions: TaskActivitySession[];
   hasWorked: boolean;
-  hasLostSession: boolean;
   terminal: boolean;
   complete: boolean;
   /** An applied manual or background pause that has not run out; the pause outranks every idle state. */
@@ -59,10 +58,10 @@ export function evaluateTaskActivity(input: {
   /** The first pause reason, for the explanation. */
   pauseReason?: string;
   inactiveSessions?: z.infer<typeof inactiveSessionSchema>[];
-  /** Keys of an epic's tasks that are in work; they outrank the idle states (attached, abandoned, none). */
+  /** Keys of an epic's tasks that are in work; they outrank the idle states (attached, none). */
   tasksInWork?: string[];
 }): TaskActivity {
-  const { sessions, hasWorked, hasLostSession, terminal, complete } = input;
+  const { sessions, hasWorked, terminal, complete } = input;
   const workingCount = sessions.filter((session) => session.state === "working").length;
   const hasFailure = sessions.some((session) => session.state === "error");
   const paused = Boolean(input.paused) && !terminal;
@@ -73,17 +72,14 @@ export function evaluateTaskActivity(input: {
     : sessions.some((session) => session.state === "queued") ? "queued"
     : hasFailure ? "error"
     : input.tasksInWork?.length && !terminal ? "working"
-    : sessions.length ? "attached"
-    : complete && hasWorked && hasLostSession && !terminal ? "abandoned" : null;
+    : sessions.length ? "attached" : null;
   const explanation = state === "working" ? (workingCount ? "An attached session is actively executing." : `Its tasks are in work: ${tasksInWorkText(input.tasksInWork!)}.`)
     : state === "waiting-owner" ? "An attached session has a pending owner interaction."
     : state === "paused" ? `The card is paused${input.pauseReason ? `: ${input.pauseReason}` : ""}.`
     : state === "queued" ? "A dispatched request for this task is still in a session's queue."
     : state === "error" ? "An attached session has failed."
     : state === "attached" ? "Assigned sessions are available; none is actively executing."
-    : state === "abandoned" ? "Previous work is recorded, no live sessions remain attached, and the task is neither done nor canceled."
     : !complete ? "Activity could not be verified because session data is unavailable."
-    : terminal ? "No current activity; done and canceled tasks are not marked Abandoned."
     : "No assigned session. Previous comments alone do not establish an assignment.";
   return { state, workingCount, attachedCount: sessions.length, sessions, terminalWarning: terminal && workingCount > 0, hasFailure,
     diagnostics: { explanation, hasWorked, complete, checkedAt: new Date().toISOString(), inactiveSessions: input.inactiveSessions ?? [] } };

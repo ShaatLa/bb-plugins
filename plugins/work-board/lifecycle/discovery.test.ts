@@ -201,7 +201,7 @@ it("keeps existing activity available when discovery is offline", async () => {
   expect((await f.meta()).activity?.state).toBe("working");
 });
 
-it("does not report an orphaned task as Abandoned when discovery is unavailable", async () => {
+it("reports no state for an orphaned task when discovery is unavailable", async () => {
   const f = setup();
   f.store.tasks.createComment({ taskId: f.task.id, kind: "agent", threadId: f.thread.id, authorName: "Scout", body: "Research in progress" });
   f.harness.sdk.stub("threads.listRunning", async () => { throw new Error("offline"); });

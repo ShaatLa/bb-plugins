@@ -128,7 +128,7 @@ it.each(["side", "board"])(
     const badge = await slot.findByRole("img", {
       name: "1 unanswered question",
     });
-    expect(badge.getAttribute("title")).toMatch(/0 in this task.*1 in sub-tasks/i);
+    expect(badge.getAttribute("title")).toBe("1 in sub-tasks");
     expect(
       slot.container.querySelector(`[data-task-key="${child.key}"]`),
     ).toBeNull();
@@ -191,10 +191,12 @@ it("adds own and child question counts, prioritizes children needing answers and
     { subPath: project.id },
     { rpc },
   );
+  // The parent's own question is its state; the counter on the right is the sub-tasks' only.
   const badge = await slot.findByRole("img", {
-    name: "2 unanswered questions",
+    name: "1 unanswered question",
   });
-  expect(badge.getAttribute("title")).toMatch(/1 in this task.*1 in sub-tasks/i);
+  expect(badge.getAttribute("title")).toBe("1 in sub-tasks");
+  await waitFor(() => expect(slot.container.querySelector(`[data-task-key="${parent.key}"] [data-card-state]`)?.textContent).toBe("Waiting for you"));
   fireEvent.click(
     slot.getByRole("button", {
       name: `Show sub-task questions for ${parent.key}`,

@@ -26,8 +26,8 @@ it("shows actionable evidence and opens the predecessor, PR and last session", (
 });
 it("keeps expired advice through the recheck grace, then drops it without a network request", () => {
   vi.useFakeTimers();
-  const { container } = render(<TaskAdvisories items={items()} compact />);
-  expect(screen.getByText("Needs attention · 2").getAttribute("title")).toContain("Check acceptance criteria");
+  const { container } = render(<TaskAdvisories items={items()} />);
+  expect(screen.getByText("Needs attention · 2")).toBeTruthy();
   act(() => { vi.advanceTimersByTime(60_001); });
   expect(screen.getByText("Needs attention · 2")).toBeTruthy();
   act(() => { vi.advanceTimersByTime(60_000); });

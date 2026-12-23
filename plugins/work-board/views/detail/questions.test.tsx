@@ -534,7 +534,7 @@ describe("question and evidence UI", () => {
               { rpc },
             );
       const slot = mount();
-      await slot.findByRole("img", { name: "1 unanswered question" });
+      await slot.findByText("Waiting for you");
       await slot.findByText("No decision needed");
       fireEvent.click(slot.getByRole("button", { name: "Waiting on me" }));
       await waitFor(() =>

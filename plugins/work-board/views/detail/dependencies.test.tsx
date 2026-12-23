@@ -72,11 +72,11 @@ it.each(["board", "list"])("shows blockers on the %s and refreshes after a prede
   const h = setup();
   h.dependencies.add(h.b.id, h.a.id);
   const slot = renderSlot(app.navPanels[0]!, { subPath: `${h.project.id}?view=${view}` }, { rpc: h.rpc });
-  const badge = await slot.findByText("Blocked");
+  const badge = await slot.findByText(`Waits for ${h.a.key}`);
   expect(slot.container.querySelector(`[data-task-key="${h.b.key}"]`)?.contains(badge)).toBe(true);
-  expect(badge.getAttribute("aria-label")).toContain(h.a.key);
+  expect(badge.parentElement?.getAttribute("aria-label")).toContain("Waiting for Done:");
   h.store.tasks.updateTask(h.a.id, { status: "done" });
   // The real backend fans out tasks:changed to dependency neighbours; the UI runtime consumes that signal.
   await slot.behavior.emitRealtime("tasks:changed", { taskId: h.b.id, projectId: h.project.id });
-  await waitFor(() => expect(slot.queryByText("Blocked")).toBeNull());
+  await waitFor(() => expect(slot.queryByText(`Waits for ${h.a.key}`)).toBeNull());
 });

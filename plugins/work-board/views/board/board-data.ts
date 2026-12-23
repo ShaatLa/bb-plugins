@@ -23,6 +23,8 @@ export interface BoardCardMeta {
   blockedBy?: DependencyTask[];
   advisories?: TaskAdvisory[];
   activity?: TaskActivity;
+  report?: string;
+  savedReport?: string;
   workingThreads: TaskThread[];
   threadHealth?: ThreadHealth;
   attachmentCount: number;
@@ -177,6 +179,8 @@ async function cardMetadata(rpc: TasksRpc, taskIds: string[]) {
     workingThreads: entry.taskThreads.filter(isActiveThread),
     threadHealth: entry.threadHealth,
     activity: entry.activity,
+    report: entry.report,
+    savedReport: entry.savedReport,
     blockedBy: entry.blockedBy,
     pauses: entry.pauses,
     queue: entry.queue,

@@ -75,6 +75,19 @@ it("sends a report from any other sender only to the lead, even when the sender 
   } finally { await harness.dispose(); }
 });
 
+it("puts an up report on the card only when it targeted the manager", async () => {
+  const { harness, run, task, config } = await setup();
+  try {
+    await config("reportTypes.ready", "up");
+    const shown = async () => (await harness.callRpc("listTaskCardMeta", { taskIds: [task.id] }) as { metadata: Array<{ report?: string }> }).metadata[0]!.report;
+    expect((await run(["report", "EXA-1", "--kind", "ready", "--body", "Done"])).exitCode).toBe(0);
+    expect(await shown()).toBe("ready");
+    // An independent session's report is saved on the card too, but only the lead receives it.
+    expect((await run(["report", "EXA-1", "--kind", "ready", "--body", "Helper"], "thr_helper")).exitCode).toBe(0);
+    expect(await shown()).toBeUndefined();
+  } finally { await harness.dispose(); }
+});
+
 it("suppresses a lead that is also the manager as self and keeps the lead route unchanged", async () => {
   const { harness, run, config, sent } = await setup({ manager: "thr_lead" });
   try {

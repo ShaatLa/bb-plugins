@@ -35,11 +35,11 @@ A session created directly in BB is attached to every unfinished agent card whos
 
 
 
-## Assignment and abandonment
+## Assignment
 
 Assign an existing session without dispatching with `bb work-board attach KEY --thread thr_ID`; remove responsibility with `detach`, inspect with `threads`. In the task UI, the thread chooser's **Only assign (no message)** choice performs the same operation without sending messages or changing workflow status. Multiple collaborators are supported and existing links remain intact. A live idle session is **Assigned**, an executing one is **Working**. Go to thread opens it; new-session dispatch is hidden while assigned. The project default dispatch thread is a preference, not an assignment. Creators/requesters and comment authors are not silently assigned.
 
-Abandoned requires recorded work AND a confirmed lost assignment (archived/deleted/missing or explicitly detached), no remaining session, complete provider diagnostics, and an unfinished agent task. Comments alone never establish that a task was taken. Unknown provider state is not abandonment. Existing legacy cards without an assignment can be assigned explicitly; task comments are preserved.
+A card with no remaining session has no activity state. Comments alone never establish that a task was taken. Existing legacy cards without an assignment can be assigned explicitly; task comments are preserved.
 
 
 ## Sharing task context

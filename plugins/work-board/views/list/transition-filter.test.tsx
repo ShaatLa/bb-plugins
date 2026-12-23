@@ -6,6 +6,8 @@ import { createFakePluginHost, type FakePluginHarness } from "@get-bb/plugin-sdk
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { createStore, registerTasksApi } from "../../api";
 import { tasksRpcContract } from "../../shared/contract";
+import { setReportRoute } from "../../config/report-notifications";
+import { createStructuredStore } from "../../structured/store";
 import { LIST_PREFERENCE_STORAGE_KEY } from "./list-preference.js";
 
 window.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} };
@@ -43,7 +45,7 @@ function world() {
   const rpc: Record<string, (input: unknown) => unknown> = Object.fromEntries(
     Object.keys(tasksRpcContract).map((method) => [method, (input: unknown) => harness.callRpc(method, input)]),
   );
-  return { store, project, other, card, move, rpc };
+  return { bb, store, project, other, card, move, rpc };
 }
 type World = ReturnType<typeof world>;
 
@@ -180,6 +182,28 @@ it("shows a moved sub-task on its own and nests again after the day is cleared (
   expect(slot.queryByText(movedChild.title)).toBeNull();
   fireEvent.click(slot.getByRole("button", { name: "Clear" }));
   await settle(slot, [parent.key, movedParent.key, both.key]);
+});
+
+it("keeps a moved sub-task's report and a moved parent's sub-task questions on the filtered board", async () => {
+  const w = world();
+  const db = w.bb.storage.database();
+  setReportRoute(db, w.project.id, "ready", "manager");
+  const parent = w.card("Parent, not moved");
+  const child = w.card("Child, moved", "todo", { parentTaskId: parent.id });
+  w.move(child.id, "done", TODAY_MORNING);
+  // A closed card shows no report, so the sub-task moves on to a later status.
+  w.move(child.id, "in_review", new Date(2026, 11, 9, 10, 0));
+  db.prepare("UPDATE tasks SET progress_kind='ready' WHERE id=?").run(child.id);
+  const asked = w.card("Parent, moved");
+  const asking = w.card("Child with a question", "todo", { parentTaskId: asked.id });
+  w.move(asked.id, "in_review", TODAY_MORNING);
+  await createStructuredStore(w.bb, w.store).handlers.createQuestion({ kind: "decision", askedByThread: null, taskId: asking.id, prompt: "Which option?", mode: "single", options: ["A", "B"] });
+  prefer(`project:${w.project.id}`, { statuses: ["in_review"], transitionDay: "today" });
+  const slot = boardOf(w, "main");
+  await settle(slot, [child.key, asked.key]);
+  const onCard = (key: string) => slot.container.querySelector(`[data-task-key="${key}"]`)!;
+  await waitFor(() => expect(onCard(child.key).querySelector("[data-card-state]")?.textContent).toBe("Ready"));
+  await waitFor(() => expect(onCard(asked.key).querySelector('[title="1 in sub-tasks"]')).not.toBeNull());
 });
 
 it.each(["main", "side"] as const)("filters the %s board by the day and keeps sub-tasks out of their parents while it is on", async (surface) => {

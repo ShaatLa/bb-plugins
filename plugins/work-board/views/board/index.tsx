@@ -1,11 +1,8 @@
-import { shownPauses } from "../../shared/pause.js";
 import { sortTasks } from "../../shared/sort";
 import { waitingOrder } from "../../shared/waiting-on-owner";
-import { TaskAdvisories } from "../../components/task-advisories";
 import { displayName } from "../../shared/display-name.js";
 import { usePrSummaries, PullRequestSummary, type PrSummary } from "../../components/pr-summary";
-import { PausedChip, TaskActivityIndicator } from "../../components/task-activity";
-import { DependencyWarning } from "../../components/dependency-warning";
+import { CardStateLine, useCardState } from "../../components/card-state";
 import { useTaskStatuses, useWaitingOnOwner } from "../../shell/task-statuses.js";
 import {
   memo,
@@ -59,8 +56,6 @@ import {
 import { useLabels } from "../list/data";
 import { useStatusTransitions } from "../list/transition-day.js";
 import { matchesFilters } from "../list/optimistic.js";
-import { QueueChip, isCurrent } from "../../components/queue-chip";
-import { ScheduleChip } from "../../components/schedule-chip";
 import { Button } from "@/components/ui/button";
 import { DelayedLoading } from "@/components/ui/delayed-loading";
 import { Icon } from "@/components/ui/icon";
@@ -71,7 +66,6 @@ import {
   useQuestionCounts,
 } from "../../components/question-count";
 
-import { ThreadHealthMarkers } from "../../components/thread-health-markers";
 import { DetailToasts, useDetailToasts } from "../detail/toast";
 import { useDodRefusal } from "../detail/dod-refusal";
 import { errorMessage } from "../../shared/errors";
@@ -158,15 +152,15 @@ interface DragState {
 }
 
 interface TaskCardProps {
-  queueTotal?: number;
   highlighted?: boolean;
   expanded?: boolean;
   onExpandedChange?: (taskId: string, expanded: boolean) => void;
   prSummary?: PrSummary;
   statusLabel?: (status: TaskStatus) => string;
-  unansweredQuestions?: number;
   questionKinds?: ReadonlyMap<string, { decisions: number; checks: number; planApproval?: boolean }>;
   subtasks?: readonly Task[];
+  /** The sub-tasks are cards of their own (the board shows a day): they are counted here, not nested. */
+  separateSubtasks?: boolean;
   questionCounts?: ReadonlyMap<string, number>;
   questionDetails?: ReadonlyMap<string, { newestUnansweredAt: string | null }>;
   unansweredOnly?: boolean;
@@ -214,15 +208,14 @@ function sameCard(previous: TaskCardProps, next: TaskCardProps): boolean {
 }
 
 const TaskCard = memo(function TaskCard({
-  queueTotal,
   highlighted = false,
   expanded = false,
   onExpandedChange,
   prSummary,
   statusLabel = displayName,
-  unansweredQuestions,
   questionKinds,
   subtasks = [],
+  separateSubtasks = false,
   questionCounts,
   questionDetails,
   unansweredOnly = false,
@@ -243,20 +236,19 @@ const TaskCard = memo(function TaskCard({
     (sum, child) => sum + (questionCounts?.get(child.id) ?? 0),
     0,
   );
-  const autoExpand = unansweredOnly && subtasks.some(child => waitingOnOwner(child, questionCounts?.get(child.id) ?? 0));
+  const nested = separateSubtasks ? [] : subtasks;
+  const autoExpand = unansweredOnly && nested.some(child => waitingOnOwner(child, questionCounts?.get(child.id) ?? 0));
   useEffect(() => {
     if (autoExpand) setExpanded(true);
   }, [autoExpand]);
-  const totalKinds = questionKinds && [task, ...subtasks].reduce((total, item) => {
+  // The card's own questions are its state; the counter on the right is for its sub-tasks only.
+  const childKinds = questionKinds && subtasks.reduce((total, item) => {
     const kinds = questionKinds.get(item.id);
     return { decisions: total.decisions + (kinds?.decisions ?? 0), checks: total.checks + (kinds?.checks ?? 0), approvals: total.approvals + (kinds?.planApproval ? 1 : 0) };
   }, { decisions: 0, checks: 0, approvals: 0 });
-  const questionTitle =
-    childQuestions > 0
-      ? `${questionCounts?.get(task.id) ?? 0} in this task; ${childQuestions} in sub-tasks`
-      : undefined;
+  const childCounter = <QuestionCount kinds={childKinds} approvals={childKinds?.approvals} count={childQuestions} title={`${childQuestions} in sub-tasks`} />;
   const visibleSubtasks = expanded
-    ? [...subtasks]
+    ? [...nested]
         .filter(
           (child) =>
             !unansweredOnly || waitingOnOwner(child, questionCounts?.get(child.id) ?? 0),
@@ -273,12 +265,25 @@ const TaskCard = memo(function TaskCard({
     .map((labelId) => labelsById.get(labelId))
     .filter((label): label is Label => label !== undefined);
   const isWaitingOnOwner = waitingOnOwner(task, questionCounts?.get(task.id) ?? 0);
+  const cardView = useCardState({
+    unanswered: isWaitingOnOwner ? questionCounts?.get(task.id) : 0,
+    approvals: questionKinds?.get(task.id)?.planApproval ? 1 : 0,
+    activity: meta.activity,
+    health: meta.threadHealth,
+    report: meta.report,
+    savedReport: meta.savedReport,
+    pauses: meta.pauses,
+    blockedBy: meta.blockedBy,
+    queue: meta.queue,
+    scheduledStart: meta.scheduledStart,
+    advisories: meta.advisories,
+  });
   return (
     <div
       ref={cardRef}
       data-task-key={task.key}
       data-state={[isWaitingOnOwner && "warning", highlighted && "highlighted"].filter(Boolean).join(" ") || undefined}
-      title={task.title}
+      title={cardView.state ? task.title : [task.title, ...cardView.details].join("\n")}
       onPointerDown={onPointerDown && ((event) => onPointerDown(event, task))}
       onClick={onClick && (() => onClick(task))}
       className={cn(
@@ -291,24 +296,17 @@ const TaskCard = memo(function TaskCard({
     >
       <div className="touch-none">
         <div className="flex items-start justify-between gap-2">
-          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5 text-2xs text-muted-foreground">
+          <div className="flex min-w-0 flex-1 items-center gap-1.5 text-2xs text-muted-foreground">
             <span className="shrink-0 tabular-nums">{task.key}</span>
-            {task.progressKind && <span className="text-xs">{task.progressKind.toUpperCase()}</span>}
             {task.type === "epic" ? (
-              <span className="inline-flex items-center gap-1">
+              <span className="inline-flex shrink-0 items-center gap-1">
                 <Icon name="Zap" className="size-3" />
                 Epic
               </span>
             ) : null}
-            <TaskActivityIndicator activity={meta.activity} pauses={shownPauses(meta.pauses, meta.blockedBy)} failureMarker={!!meta.threadHealth?.failed.length} />
-            <DependencyWarning blockedBy={meta.blockedBy} />
-            <PausedChip activity={meta.activity} pauses={shownPauses(meta.pauses, meta.blockedBy)} />
-            <QueueChip queue={meta.queue} total={queueTotal} />
-            <ScheduleChip start={meta.scheduledStart} />
-            <TaskAdvisories items={meta.advisories} compact />
-            <ThreadHealthMarkers health={meta.threadHealth} />
+            <CardStateLine view={cardView} />
           </div>
-          {childQuestions > 0 && !ghost ? (
+          {childQuestions > 0 && nested.length > 0 && !ghost ? (
             <button
               type="button"
               aria-label={`Show sub-task questions for ${task.key}`}
@@ -317,13 +315,11 @@ const TaskCard = memo(function TaskCard({
                 event.stopPropagation();
                 setExpanded(true);
               }}
-              className="rounded-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+              className="shrink-0 rounded-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             >
-              <QuestionCount kinds={totalKinds} approvals={totalKinds?.approvals} count={unansweredQuestions} title={questionTitle} />
+              {childCounter}
             </button>
-          ) : (
-            <QuestionCount kinds={totalKinds} approvals={totalKinds?.approvals} count={unansweredQuestions} title={questionTitle} />
-          )}
+          ) : childQuestions > 0 ? childCounter : null}
         </div>
         <div className="mt-1 line-clamp-3 text-sm leading-snug font-medium">
           {task.title}
@@ -345,7 +341,7 @@ const TaskCard = memo(function TaskCard({
             </span>
           ))}
           {meta.subTotal > 0 ? (
-            subtasks.length > 0 && !ghost ? (
+            nested.length > 0 && !ghost ? (
               <button
                 type="button"
                 aria-label={`Sub-tasks of ${task.key}`}
@@ -361,7 +357,7 @@ const TaskCard = memo(function TaskCard({
                   name={expanded ? "ChevronDown" : "ChevronRight"}
                   className="size-3"
                 />
-                Sub-tasks · {meta.subDone}/{subtasks.length}
+                Sub-tasks · {meta.subDone}/{nested.length}
               </button>
             ) : (
               <span className="flex items-center gap-0.5 text-2xs text-muted-foreground">
@@ -379,7 +375,7 @@ const TaskCard = memo(function TaskCard({
           ) : null}
         </div>
       </div>
-      {expanded && subtasks.length > 0 && !ghost ? (
+      {expanded && nested.length > 0 && !ghost ? (
         <div
           role="list"
           aria-label={`Sub-tasks of ${task.key}`}
@@ -446,7 +442,6 @@ interface BoardViewProps {
 
 export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
   const waitingOnOwner = useWaitingOnOwner();
-  const queue = useTasksQuery(async (client) => (await client.call("projectQueueList", { projectId })).entries, ["tasks:changed"], [projectId], { projectId });
   const { ids: statusIds, label: statusLabel, roles: projectRoles } = useTaskStatuses(projectId);
   const rpc = useTasksRpc();
   const { toasts, push, dismiss } = useDetailToasts();
@@ -507,13 +502,15 @@ export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
   // a partial set after a failed page.
   const dayBlocked = dayActive && (transitions.ids === undefined || board.isLoading || board.error !== null);
   const labelQuery = useLabels([projectId]);
-  const metadata = useBoardMetadata(board.data?.tasks ?? [], projectId, !board.isFetching && board.data !== undefined);
+  // With a day a moved sub-task is a card of its own, so it needs its metadata too.
+  const dayCards = dayActive ? (board.data?.subtasks ?? []).filter((task) => transitions.ids?.has(task.id)) : [];
+  const metadata = useBoardMetadata([...(board.data?.tasks ?? []), ...dayCards], projectId, !board.isFetching && board.data !== undefined);
   const labelsById = useMemo(() => new Map((labelQuery.data ?? []).map((label) => [label.id, label])), [labelQuery.data]);
   const metaByTaskId = useMemo(() => {
     const map = new Map(board.data?.metaByTaskId);
-    if (metadata.data) for (const [id, value] of map) map.set(id, { ...value, activity: undefined });
+    if (metadata.data) for (const [id, value] of map) map.set(id, { ...value, activity: undefined, report: undefined, savedReport: undefined });
     for (const row of metadata.data ?? []) map.set(row.taskId, {
-      ...(map.get(row.taskId) ?? EMPTY_META), workingThreads: row.taskThreads, activity: row.activity, blockedBy: row.blockedBy, pauses: row.pauses, queue: row.queue, scheduledStart: row.scheduledStart, advisories: row.advisories, threadHealth: row.threadHealth, attachmentCount: row.attachmentCount,
+      ...(map.get(row.taskId) ?? EMPTY_META), workingThreads: row.taskThreads, activity: row.activity, report: row.report, savedReport: row.savedReport, blockedBy: row.blockedBy, pauses: row.pauses, queue: row.queue, scheduledStart: row.scheduledStart, advisories: row.advisories, threadHealth: row.threadHealth, attachmentCount: row.attachmentCount,
     });
     return map;
   }, [board.data?.metaByTaskId, metadata.data]);
@@ -532,16 +529,6 @@ export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
     }
     return map;
   }, [board.data?.subtasks]);
-  const questionTotals = useMemo(() => {
-    const counts = new Map(questionCounts.data);
-    for (const child of board.data?.subtasks ?? [])
-      counts.set(
-        child.parentTaskId!,
-        (counts.get(child.parentTaskId!) ?? 0) +
-          (questionCounts.data?.get(child.id) ?? 0),
-      );
-    return counts;
-  }, [questionCounts.data, board.data?.subtasks]);
   // Replies and reads of another board or of a board that is gone must not touch this one.
   useEffect(() => {
     const reset = () => {
@@ -606,7 +593,7 @@ export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
             matchesFilters(task, dayActive ? [] : filters.statuses, filters.priorities, labelIds),
         ).sort((a, b) => filters.unansweredOnly && sort === "manual" ? waitingOrder(a, b, questionCounts.details) : 0), filters.unansweredOnly ? sort : "manual"),
       statusIds,
-    ), [columns, filters, labelIds, questionTotals, statusIds, questionCounts.details, subtasksByParent, sort, dayActive, dayBlocked, transitions.ids, board.data?.subtasks]);
+    ), [columns, filters, labelIds, questionCounts.data, statusIds, questionCounts.details, subtasksByParent, sort, dayActive, dayBlocked, transitions.ids, board.data?.subtasks]);
   const subtaskIds = useMemo(() => new Set((board.data?.subtasks ?? []).map((task) => task.id)), [board.data?.subtasks]);
   const visibleColumnsRef = useRef(visibleColumns);
   visibleColumnsRef.current = visibleColumns;
@@ -896,9 +883,6 @@ export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
     };
   };
 
-  // Only the chip of a card behind its lead's current one shows the queue's length: the others stay as they are when it changes.
-  const queueTotalFor = ({ queue: place }: BoardCardMeta) => place && place.kind !== "start" && !isCurrent(place) ? queue.data?.length : undefined;
-
   const openTask = (task: Task) => {
     if (suppressClickRef.current) return;
     navigation.go({ kind: "task", taskKey: task.key });
@@ -949,7 +933,6 @@ export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
         <TaskCard
           key={task.id}
           task={task}
-          queueTotal={queueTotalFor(metaByTaskId.get(task.id) ?? EMPTY_META)}
           highlighted={highlightKeys?.has(task.key) ?? false}
           expanded={expandedCards.has(task.id)}
           onExpandedChange={setExpanded}
@@ -957,8 +940,8 @@ export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
           labelsById={labelsById}
           meta={metaByTaskId.get(task.id) ?? EMPTY_META}
           prSummary={prSummaries.data?.get(task.id)}
-          unansweredQuestions={questionTotals.get(task.id)}
-          subtasks={dayActive ? undefined : subtasksByParent.get(task.id)}
+          subtasks={subtasksByParent.get(task.id)}
+          separateSubtasks={dayActive}
           questionKinds={questionCounts.details}
           questionCounts={questionCounts.data}
           questionDetails={questionCounts.details}
@@ -1065,11 +1048,12 @@ export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
           >
             <TaskCard
               task={ghostTask}
-              queueTotal={queueTotalFor(metaByTaskId.get(ghostTask.id) ?? EMPTY_META)}
               labelsById={labelsById}
               meta={metaByTaskId.get(ghostTask.id) ?? EMPTY_META}
-              unansweredQuestions={questionTotals.get(ghostTask.id)}
+              questionCounts={questionCounts.data}
               questionKinds={questionCounts.details}
+              subtasks={subtasksByParent.get(ghostTask.id)}
+              separateSubtasks={dayActive}
               ghost
             />
           </div>

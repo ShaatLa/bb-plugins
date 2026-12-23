@@ -42,7 +42,8 @@ it.each(["board", "list"])("shows a critical plan awaiting the owner under Waiti
   db.prepare("INSERT INTO task_triage (task_id, route, critical, reason, by_thread_id, at) VALUES (?, 'planning', 1, 'Risky', 'thr_example', ?)").run(task.id, new Date().toISOString());
   db.prepare("UPDATE task_plans SET state='in_review', reviewer_kind='owner' WHERE task_id=?").run(task.id);
   const slot = renderSlot(app.navPanels[0]!, { subPath: surface === "board" ? project.id : `${project.id}?view=list` }, { rpc, sdk });
-  await slot.findByRole("img", { name: "1 plan awaiting your approval" });
+  const state = await slot.findByText("Waiting for you");
+  expect(state.parentElement?.getAttribute("aria-label")).toBe("Waiting for you: 1 plan awaiting your approval");
   expect(slot.queryByRole("img", { name: /unanswered question/ })).toBeNull();
   fireEvent.click(slot.getByRole("button", { name: "Waiting on me" }));
   await waitFor(() => expect(slot.queryByText(quiet.title)).toBeNull());

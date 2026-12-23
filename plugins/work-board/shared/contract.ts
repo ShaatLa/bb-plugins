@@ -1929,6 +1929,10 @@ export const tasksRpcContract = {
       staleStatusFlags: z.array(z.string()).default([]),
       queue: cardQueueSchema.optional(),
       scheduledStart: cardScheduledStartSchema.optional(),
+      /** The type of the card's report, only for an open card and a type that reaches the manager. */
+      report: z.string().optional(),
+      /** The type of an open card's saved report, whoever it reaches; only the tooltip names it. */
+      savedReport: z.string().optional(),
     }).strict()) }).strict(),
   },
   /** Work Board app only: the cards with a confirmed status change in `[from, to)` (UTC instants), optionally into one of `statuses`. */

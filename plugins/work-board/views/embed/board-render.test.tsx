@@ -119,7 +119,7 @@ it("renders only the card that changed, and shows its new metadata, question and
   reset();
   await createStructuredStore(bb, store).handlers.createQuestion({ kind: "decision", askedByThread: null, taskId: second.id, prompt: "Which one?", mode: "single", options: ["A", "B"] });
   await changed(second);
-  await slot.findByRole("img", { name: "1 open decisions" }).catch(() => slot.findByTitle("1 open decisions"));
+  await slot.findByText("Waiting for you");
   await settle();
   expect(new Set(renders.cards)).toEqual(new Set(["high"]));
 
@@ -152,7 +152,7 @@ it("clicks and drags a card that did not render again with the current board", a
   await waitFor(() => expect(slot.rpcCalls).toContainEqual({ method: "getTaskByKey", input: { taskKey: first.key } }));
 });
 
-it("renders only the enqueued card, and the cards that show the queue's length when it changes", async () => {
+it("renders only the enqueued card, with its place in the queue", async () => {
   const { slot, harness, first, second, parent, reset, published } = await mount();
   const enqueue = async (task: typeof first) => {
     reset();
@@ -164,10 +164,10 @@ it("renders only the enqueued card, and the cards that show the queue's length w
   const appended = await enqueue(second);
   expect(appended.published).toContain(first.id);
   expect(appended.rendered).toEqual(new Set(["high"]));
-  slot.getByText("Queue of thr_lead · 2 of 2");
-  // The second card shows the length, so it renders with the card that joins behind it.
-  expect((await enqueue(parent)).rendered).toEqual(new Set(["high", "medium"]));
-  slot.getByText("Queue of thr_lead · 2 of 3");
+  slot.getByText("#2 in queue");
+  // No card shows the length of the queue, so the one ahead stays as it is.
+  expect((await enqueue(parent)).rendered).toEqual(new Set(["medium"]));
+  slot.getByText("#3 in queue");
 });
 
 it("renders only the renamed card, not the predecessors published with it", async () => {

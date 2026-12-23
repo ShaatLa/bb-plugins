@@ -31,7 +31,7 @@ export function ActivityStatus({ task, activity, advisories, isFetching, error, 
         </DropdownMenu>
         <span className="text-muted-foreground">Activity</span>
         <div className="min-w-0 px-1 py-1">
-          {activity?.state ? <TaskActivityIndicator activity={activity} sessionLines={false} /> : <span className="text-muted-foreground">{error ? "Activity unavailable" : activity ? "No activity" : isFetching ? "Checking activity…" : "Activity unavailable"}</span>}
+          {activity?.state ? <TaskActivityIndicator activity={activity} /> : <span className="text-muted-foreground">{error ? "Activity unavailable" : activity ? "No activity" : isFetching ? "Checking activity…" : "Activity unavailable"}</span>}
         </div>
       </div>
       <TaskAdvisories items={advisories} />

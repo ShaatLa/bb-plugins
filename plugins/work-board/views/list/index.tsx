@@ -78,7 +78,6 @@ function LoadingRows() {
 
 export function ListView({ projectId, activeOnly = false }: ListViewProps) {
   const waitingOnOwner = useWaitingOnOwner();
-  const queue = useTasksQuery(async (client) => (await client.call("projectQueueList", { projectId: projectId! })).entries, ["tasks:changed"], [projectId], { enabled: projectId !== null });
   const { ids: statusIds, label: statusLabel } = useTaskStatuses(projectId);
   const navigation = useTasksNavigation();
   const rpc = useTasksRpc();
@@ -363,11 +362,10 @@ export function ListView({ projectId, activeOnly = false }: ListViewProps) {
               key={task.id}
               task={task}
               meta={meta.data?.get(task.id)}
-              queueTotal={queue.data?.length}
               prSummary={prSummaries.data?.get(task.id)}
-              questionKinds={questionCounts.details?.get(task.id)}
               planIterationHold={iterations.data?.get(task.id)}
               unansweredQuestions={questionCounts.data?.get(task.id)}
+              planApproval={questionCounts.details?.get(task.id)?.planApproval}
               project={projectsById.get(task.projectId)}
               showProject={showProject}
               labelsById={labelsById}

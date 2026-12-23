@@ -1,10 +1,5 @@
-import { QueueChip } from "../../components/queue-chip";
-import { ScheduleChip } from "../../components/schedule-chip";
-import { shownPauses } from "../../shared/pause.js";
 import { useWaitingOnOwner } from "../../shell/task-statuses.js";
-import { TaskAdvisories } from "../../components/task-advisories";
-import { PausedChip, TaskActivityIndicator } from "../../components/task-activity";
-import { DependencyWarning } from "../../components/dependency-warning";
+import { CardStateLine, useCardState } from "../../components/card-state";
 import { PullRequestSummary, type PrSummary } from "../../components/pr-summary";
 import { memo, useState, type CSSProperties } from "react";
 import type {
@@ -14,8 +9,6 @@ import type {
 } from "../../shared/contract.js";
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
-import { ThreadHealthMarkers } from "../../components/thread-health-markers";
-import { QuestionCount } from "../../components/question-count";
 import type { TaskRowMeta } from "./data.js";
 import { formatDueDate, partitionLabels } from "./lib.js";
 import type { EditFn } from "./property-menus.js";
@@ -86,10 +79,10 @@ function LabelChips({
 }
 
 interface TaskRowProps {
-  queueTotal?: number;
   prSummary?: PrSummary;
   unansweredQuestions?: number;
-  questionKinds?: { decisions: number; checks: number; planApproval?: boolean };
+  /** One of them is the approval of the card's plan. */
+  planApproval?: boolean;
   task: Task;
   meta: TaskRowMeta | undefined;
   project: Project | undefined;
@@ -107,10 +100,9 @@ interface TaskRowProps {
 }
 
 export const TaskRow = memo(function TaskRow({
-  queueTotal,
   prSummary,
   unansweredQuestions,
-  questionKinds,
+  planApproval,
   task,
   meta,
   project,
@@ -129,6 +121,20 @@ export const TaskRow = memo(function TaskRow({
   const [openMenu, setOpenMenu] = useState<"status" | "priority" | null>(null);
 
   const isWaitingOnOwner = waitingOnOwner(task, unansweredQuestions ?? 0);
+  const cardView = useCardState({
+    unanswered: isWaitingOnOwner ? unansweredQuestions : 0,
+    approvals: planApproval ? 1 : 0,
+    activity: meta?.activity,
+    health: meta?.threadHealth,
+    report: meta?.report,
+    savedReport: meta?.savedReport,
+    pauses: meta?.pauses,
+    blockedBy: meta?.blockedBy,
+    queue: meta?.queue,
+    scheduledStart: meta?.scheduledStart,
+    advisories: meta?.advisories,
+    note: planIterationHold ? `Split or allow more revisions: ${planIterationHold.used}/${planIterationHold.limit} versions after approval` : undefined,
+  });
   return (
     <TaskContextMenu
       task={task}
@@ -150,6 +156,7 @@ export const TaskRow = memo(function TaskRow({
         <button
           type="button"
           aria-label={`Open ${task.key}: ${task.title}`}
+          title={!cardView.state && cardView.details.length ? cardView.details.join("\n") : undefined}
           data-state={isWaitingOnOwner ? "warning" : undefined}
           onClick={() => onOpen(task.key)}
           onKeyDown={(event) => {
@@ -170,10 +177,10 @@ export const TaskRow = memo(function TaskRow({
           onEdit={onEdit}
           open={openMenu === "priority"}
           onOpenChange={(next) => setOpenMenu(next ? "priority" : null)}
-          className="col-start-1 row-start-2"
+          className="col-start-1 row-start-2 @max-md:self-start"
         />
         <span
-          className="col-start-2 row-start-2 min-w-0 truncate text-xs tabular-nums text-subtle-foreground @max-md:max-w-32 @md:w-[var(--wb-key-w,3.5rem)] @md:shrink-0"
+          className="col-start-2 row-start-2 min-w-0 truncate text-xs @max-md:self-start @max-md:leading-5 tabular-nums text-subtle-foreground @max-md:max-w-32 @md:w-[var(--wb-key-w,3.5rem)] @md:shrink-0"
           style={keyChars ? ({ "--wb-key-w": `${keyChars + 1}ch` } as CSSProperties) : undefined}
         >
           {task.key}
@@ -188,22 +195,15 @@ export const TaskRow = memo(function TaskRow({
         <span className="col-start-2 col-span-2 row-start-1 min-w-0 truncate text-sm @md:flex-1">
           {task.title}
         </span>
-        <span className="col-start-3 row-start-2 flex min-w-0 items-center gap-1.5 justify-self-end whitespace-nowrap text-xs text-subtle-foreground @max-md:flex-wrap @max-md:justify-end @md:shrink-0">
+        <span className="col-start-3 row-start-2 flex min-w-0 items-center gap-1.5 justify-self-end whitespace-nowrap text-xs text-subtle-foreground @max-md:justify-self-stretch @max-md:flex-wrap @max-md:justify-end @md:shrink-0">
+          {/* First in the rail, so a narrow row keeps it on the key's line when the rest wraps. */}
+          <CardStateLine view={cardView} onClick={() => onOpen(task.key)} className="relative max-w-full @max-md:h-5 @md:max-w-56" />
           {task.type === "epic" ? (
             <span className={RAIL_CHIP_CLASS}>
               <Icon name="Zap" className="size-3" />
               Epic
             </span>
           ) : null}
-          {planIterationHold ? <span className="text-warning" title={`${planIterationHold.used}/${planIterationHold.limit} versions after approval`}>Split or allow more revisions</span> : null}
-          <TaskActivityIndicator activity={meta?.activity} pauses={shownPauses(meta?.pauses, meta?.blockedBy)} failureMarker={!!meta?.threadHealth.failed.length} />
-          <PausedChip activity={meta?.activity} pauses={shownPauses(meta?.pauses, meta?.blockedBy)} />
-          <QueueChip queue={meta?.queue} total={queueTotal} compactOpen={() => onOpen(task.key)} />
-          <ScheduleChip start={meta?.scheduledStart} />
-          <DependencyWarning blockedBy={meta?.blockedBy} />
-          <TaskAdvisories items={meta?.advisories} compact />
-          <ThreadHealthMarkers health={meta?.threadHealth} />
-          <QuestionCount kinds={questionKinds} approvals={questionKinds?.planApproval ? 1 : 0} count={unansweredQuestions} />
           <PullRequestSummary summary={prSummary} />
           <LabelChips task={task} labelsById={labelsById} />
           {task.dueDate !== null ? (

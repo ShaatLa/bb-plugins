@@ -8,7 +8,7 @@ import { useOpenThread } from "./open-thread";
 // The view rechecks expired advice (useAdvisoryRecheck); keep the last answer visible meanwhile so the warning does not blink.
 const RECHECK_GRACE_MS = 60_000;
 
-export function TaskAdvisories({ items, compact = false }: { items?: readonly TaskAdvisory[]; compact?: boolean }) {
+export function TaskAdvisories({ items }: { items?: readonly TaskAdvisory[] }) {
   const navigation = useTasksNavigation(), openThread = useOpenThread();
   const [clock, setClock] = useState(Date.now);
   const now = Math.max(clock, Date.now());
@@ -23,7 +23,6 @@ export function TaskAdvisories({ items, compact = false }: { items?: readonly Ta
   if (!current.length) return null;
   const label = `Needs attention · ${current.length}`;
   const summary = <><Icon name="AlertTriangle" aria-hidden className="size-3 shrink-0" />{label}</>;
-  if (compact) return <span tabIndex={0} title={current.map(advisoryText).join("\n")} aria-label={current.map(advisoryText).join("\n")} className="inline-flex items-center gap-1 text-warning">{summary}</span>;
   return <details className="group/advisories mt-2 border-t border-border pt-2 text-2xs">
     <summary className="flex cursor-pointer list-none items-center gap-1 rounded text-warning outline-none focus-visible:ring-1 focus-visible:ring-ring [&::-webkit-details-marker]:hidden">
       <Icon name="ChevronRight" aria-hidden className="size-3 shrink-0 transition-transform group-open/advisories:rotate-90 motion-reduce:transition-none" />

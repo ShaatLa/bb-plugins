@@ -282,7 +282,7 @@ it("claims and stops a notification turn without an accepted input, and never re
   } finally { await host.harness.dispose(); }
 });
 
-it("exposes abandonment evidence consistently in RPC, CLI JSON and human output", async () => {
+it("says nothing about a card whose sessions are gone, and keeps the evidence in RPC, CLI JSON and human output", async () => {
   const host = createFakePluginHost({ pluginId: "work-board" });
   try {
     const store = createStore(host.bb);
@@ -296,32 +296,32 @@ it("exposes abandonment evidence consistently in RPC, CLI JSON and human output"
     host.harness.sdk.stub("threads.list", async () => [thread] as never);
     host.harness.sdk.stub("threads.get", async () => thread);
     const rpc = await host.harness.callRpc("listTaskCardMeta", { taskIds: [task.id] }) as { metadata: { activity: unknown }[] };
-    expect(rpc.metadata[0]!.activity).toMatchObject({ state: "abandoned", diagnostics: { hasWorked: true, complete: true, inactiveSessions: [{ threadId: "thr_archived", reason: "archived" }] } });
+    expect(rpc.metadata[0]!.activity).toMatchObject({ state: null, diagnostics: { hasWorked: true, complete: true, inactiveSessions: [{ threadId: "thr_archived", reason: "archived" }] } });
     const json = await host.harness.runCli(["show", task.key, "--json"]);
     expect(json.exitCode, json.stderr).toBe(0);
-    expect(JSON.parse(json.stdout).activity).toMatchObject({ state: "abandoned", diagnostics: { hasWorked: true, complete: true } });
+    expect(JSON.parse(json.stdout).activity).toMatchObject({ state: null, diagnostics: { hasWorked: true, complete: true } });
     expect(JSON.parse(json.stdout).comments).toContainEqual(expect.objectContaining({ kind: "agent", threadId: "thr_archived" }));
     const shown = await host.harness.runCli(["show", task.key]);
     expect(shown.exitCode, shown.stderr).toBe(0);
-    expect(shown.stdout).toContain("Activity: Abandoned");
-    expect(shown.stdout).toContain("Previous work is recorded");
+    expect(shown.stdout).toContain("Activity: No activity");
+    expect(shown.stdout).toContain("Previous comments alone do not establish an assignment.");
     expect(shown.stdout).toContain("@thread:thr_archived");
     store.tasks.updateTask(task.id, { });
     const ownerMeta = await host.harness.callRpc("listTaskCardMeta", { taskIds: [task.id] }) as { metadata: { activity: unknown }[] };
-    expect(ownerMeta.metadata[0]!.activity).toMatchObject({ state: "abandoned", diagnostics: { hasWorked: true, complete: true } });
+    expect(ownerMeta.metadata[0]!.activity).toMatchObject({ state: null, diagnostics: { hasWorked: true, complete: true } });
     const ownerJson = await host.harness.runCli(["show", task.key, "--json"]);
     expect(ownerJson.exitCode, ownerJson.stderr).toBe(0);
-    expect(JSON.parse(ownerJson.stdout).activity).toMatchObject({ state: "abandoned", diagnostics: { hasWorked: true } });
+    expect(JSON.parse(ownerJson.stdout).activity).toMatchObject({ state: null, diagnostics: { hasWorked: true } });
     store.tasks.updateTask(task.id, { });
-    expect((await activityService(host.bb, store).metadata([task.id])).get(task.id)?.state).toBe("abandoned");
-    // A pause replaces Abandoned in every reader, and ending it restores the earlier state.
+    expect((await activityService(host.bb, store).metadata([task.id])).get(task.id)?.state).toBeNull();
+    // A pause shows in every reader, and ending it restores the earlier state.
     const paused = await host.harness.runCli(["pause", task.key, "--reason", "waiting for a release", "--for", "1h"]);
     expect(paused.exitCode, paused.stderr).toBe(0);
     expect(JSON.parse((await host.harness.runCli(["show", task.key, "--json"])).stdout).activity).toMatchObject({ state: "paused", diagnostics: { explanation: "The card is paused: waiting for a release." } });
     expect((await host.harness.runCli(["show", task.key])).stdout).toContain("Activity: Paused");
     expect(((await host.harness.callRpc("listTaskCardMeta", { taskIds: [task.id] })) as { metadata: { activity: { state: string } }[] }).metadata[0]!.activity.state).toBe("paused");
     await host.harness.runCli(["resume", task.key]);
-    expect((await activityService(host.bb, store).metadata([task.id])).get(task.id)?.state).toBe("abandoned");
+    expect((await activityService(host.bb, store).metadata([task.id])).get(task.id)?.state).toBeNull();
   } finally { await host.harness.dispose(); }
 });
 
@@ -529,7 +529,7 @@ it("uses the links a caller already read, with the same result as reading them i
   } finally { await host.harness.dispose(); }
 });
 
-it("shows an epic whose session is gone as Working while one of its tasks is in work, and Abandoned again when none is", async () => {
+it("shows an epic whose session is gone as Working while one of its tasks is in work, and as nothing again when none is", async () => {
   const host = createFakePluginHost({ pluginId: "work-board" });
   try {
     const store = createStore(host.bb);
@@ -545,12 +545,12 @@ it("shows an epic whose session is gone as Working while one of its tasks is in 
     const service = uncached(activityService(host.bb, store));
     expect((await service.metadata([epic.id])).get(epic.id)?.state).toBe("working");
     host.harness.sdk.stub("threads.list", async () => []);
-    expect((await service.metadata([epic.id])).get(epic.id)?.state).toBe("abandoned");
+    expect((await service.metadata([epic.id])).get(epic.id)?.state).toBeNull();
     for (const status of ["in_review", "in_progress"] as const) {
       store.tasks.updateTask(child.id, { status });
       expect((await service.metadata([epic.id])).get(epic.id)).toMatchObject({ state: "working", workingCount: 0, diagnostics: { explanation: `Its tasks are in work: ${child.key}.` } });
     }
     store.tasks.updateTask(child.id, { status: "done" });
-    expect((await service.metadata([epic.id])).get(epic.id)?.state).toBe("abandoned");
+    expect((await service.metadata([epic.id])).get(epic.id)?.state).toBeNull();
   } finally { await host.harness.dispose(); }
 });
