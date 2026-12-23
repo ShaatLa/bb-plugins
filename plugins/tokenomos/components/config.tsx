@@ -16,7 +16,7 @@ type Value = string | number | boolean;
 const GROUPS = [
   { id: "general", keys: ["language", "defaultGrouping"] },
   { id: "limits", keys: ["heavyTargetPercent", "heavyModels"] },
-  { id: "longSessions", keys: ["contextWatchTokens", "alertContextTokens", "alertActiveMinutes", "alertRecipient"] },
+  { id: "longSessions", keys: ["contextWatchTokens", "alertRecipient", "alertContextTokens", "alertActiveMinutes"] },
   { id: "savings", keys: ["referenceModel", "priceOverrides"] },
   { id: "data", keys: ["includeOutsideBb", "rawRetentionDays", "rollupRetentionDays"] },
 ] as const satisfies readonly { id: string; keys: readonly SettingKey[] }[];
@@ -39,9 +39,11 @@ function Field({ k, value, save, options }: { k: SettingKey; value: Value | unde
   };
   let control;
   if (def.type === "boolean") control = <Switch aria-label={label} checked={Boolean(shown)} onCheckedChange={(v) => void save(k, v)} />;
+  // Stored as a recipient, shown as a switch: there is only the owner to notify.
+  else if (k === "alertRecipient") control = <Switch aria-label={label} checked={shown === "owner"} onCheckedChange={(v) => void save(k, v ? "owner" : "off")} />;
   else if (options || def.type === "select") {
     // Option names follow the interface language where we have them; otherwise the declared labels.
-    const labels: Record<string, string> = k === "defaultGrouping" ? { provider: t("by.provider"), model: t("by.model") } : k === "alertRecipient" ? { owner: t("cfg.alertRecipient.owner"), off: t("cfg.alertRecipient.off") } : "experimental_optionLabels" in def ? def.experimental_optionLabels : {};
+    const labels: Record<string, string> = k === "defaultGrouping" ? { provider: t("by.provider"), model: t("by.model") } : "experimental_optionLabels" in def ? def.experimental_optionLabels : {};
     const list: Option[] = options ?? ("options" in def ? def.options.map((o) => ({ value: o, label: labels[o] ?? o })) : []);
     // The saved value stays selectable even when the current list no longer offers it.
     if (!list.some((o) => o.value === String(shown))) list.unshift({ value: String(shown), label: String(shown) });

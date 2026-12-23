@@ -606,6 +606,18 @@ describe.each(LANGS)("settings (%s)", (lang) => {
     await waitFor(() => expect(writes()).toEqual([0]));
   });
 
+  it.each([["owner", "true", "off"], ["off", "false", "owner"]])("shows the notification switch for %s and saves the other value", async (saved, checked, next) => {
+    const app = await loadPluginApp(() => import("./app"));
+    const slot = renderSlot(app.settingsSections![0]!, {}, {
+      settings: { ...settingsFor(lang), alertRecipient: saved },
+      rpc: { "config.set": () => ({ ok: true }), status: () => ({ sources: [], degradedThreads: 0, disk: { bytes: 0, pages: 0, freePages: 0, rows: {} } }), prices: () => ({ version: "v1", entries: [] }) },
+    });
+    const toggle = await slot.findByRole("switch", { name: lang === "en" ? "Notify about long sessions" : "Уведомлять о долгих сессиях" });
+    expect(toggle.getAttribute("aria-checked")).toBe(checked);
+    fireEvent.click(toggle);
+    await waitFor(() => expect(slot.inspection.rpcCalls.filter((c) => c.method === "config.set").map((c) => c.input)).toEqual([{ key: "alertRecipient", value: next }]));
+  });
+
   it("renders sources and saves or resets a price override", async () => {
     const app = await loadPluginApp(() => import("./app"));
     const setPriceOverride = vi.fn(() => ({ ok: true as const }));
