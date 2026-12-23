@@ -13,25 +13,23 @@ type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
 /** The session role a step attaches with; Spawn Gate calls the discovery session a scout. */
 export const stepRole = (step: PipelineStep): string => (step === "discovery" ? "scout" : step);
-/** The pipeline needs a version limit this low, so a disagreement with the critic ends at version 3. */
-export const PIPELINE_MAX_VERSIONS = 3;
 
 /** `owes` is the step whose session stopped the previous or current run, when one did. */
 export type Run = { at: string; outcome: "ready" | "blocked" | null; questionId: string | null; owes: PipelineStep | null };
 
 /**
- * The card's current run while the pipeline owns it: triage, planning and plan freeze on, a version limit of at most 3, the three step roles,
+ * The card's current run while the pipeline owns it: triage, planning and plan freeze on, a version limit, the three step roles,
  * the planning route and no current lead, on a card that waits in the start queue or already had a step. A card with a lead keeps the ordinary rules.
  */
 export function pipelineRun(db: Database, taskId: string): Run | null {
   if (hasCurrentLead(db, taskId)) return null;
-  const row = db.prepare<[string, number, string], { at: string; run_at: string | null; outcome: Run["outcome"]; question_id: string | null; owes: PipelineStep | null; project_id: string }>(
+  const row = db.prepare<[string, string], { at: string; run_at: string | null; outcome: Run["outcome"]; question_id: string | null; owes: PipelineStep | null; project_id: string }>(
     `SELECT tr.at, tr.run_at, tr.outcome, tr.question_id, tr.owes, t.project_id FROM task_triage tr JOIN tasks t ON t.id=tr.task_id JOIN projects p ON p.id=t.project_id
      WHERE tr.task_id=? AND tr.route='planning' AND t.type<>'epic' AND p.triage_enabled=1 AND p.planning IN ('optional','required')
-       AND p.strict_planning='on' AND p.max_plan_iterations<=?
+       AND p.strict_planning='on' AND p.max_plan_iterations IS NOT NULL
        AND (EXISTS (SELECT 1 FROM task_queue q WHERE q.task_id=t.id AND q.thread_id=?)
          OR EXISTS (SELECT 1 FROM scheduled_starts s WHERE s.task_id=t.id AND s.step IS NOT NULL))`,
-  ).get(taskId, PIPELINE_MAX_VERSIONS, START_QUEUE);
+  ).get(taskId, START_QUEUE);
   if (!row) return null;
   const roles = sessionRoleCatalog(db, row.project_id);
   if (!(["discovery", "planner", "critic"] as const).every((step) => isActiveRole(roles, stepRole(step)))) return null;

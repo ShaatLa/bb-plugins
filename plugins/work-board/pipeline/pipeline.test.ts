@@ -31,7 +31,7 @@ type Start = { role: string; threadId: string };
 type Launch = "attach" | "lost" | "no_start" | "stopped" | "hang";
 
 /** A tracker with triage, planning and plan freeze on, one triaged Planning card in the start queue and a launcher that attaches each role. */
-async function setup(options: { triage?: boolean; planFreeze?: "on" | "off"; maxPlanIterations?: number; critical?: boolean; card?: boolean } = {}) {
+async function setup(options: { triage?: boolean; planFreeze?: "on" | "off"; maxPlanIterations?: number | null; critical?: boolean; card?: boolean } = {}) {
   const f = autoFixture();
   f.world.capability = "present";
   f.limit(null);
@@ -64,7 +64,7 @@ async function setup(options: { triage?: boolean; planFreeze?: "on" | "off"; max
     started.push({ role: builderRole, threadId });
     return { outcome: "success", result: { dryRun: false, threadId } };
   };
-  f.store.tasks.updateProject(f.tracker.id, { planning: "optional", planFreeze: options.planFreeze ?? "on", maxPlanIterations: options.maxPlanIterations ?? 3 });
+  f.store.tasks.updateProject(f.tracker.id, { planning: "optional", planFreeze: options.planFreeze ?? "on", maxPlanIterations: options.maxPlanIterations === undefined ? 3 : options.maxPlanIterations });
   setTriageEnabled(f.db, f.tracker.id, options.triage ?? true);
   const api = registerHandlers(f.bb, f.store);
   const review = createPlanReviewFlow(f.bb, f.store);
@@ -237,7 +237,7 @@ describe("steps", () => {
   it.each([
     ["triage off", { triage: false }],
     ["plan freeze off", { planFreeze: "off" as const }],
-    ["a version limit over 3", { maxPlanIterations: 4 }],
+    ["no version limit", { maxPlanIterations: null }],
   ])("starts an ordinary lead with %s", async (_name, options) => {
     const f = await setup(options);
     await f.tick(2);
@@ -348,6 +348,23 @@ describe("Ready for Dev", () => {
 });
 
 describe("Blocked", () => {
+  it("asks at the configured fifth version, not the third", async () => {
+    const f = await setup({ maxPlanIterations: 5 });
+    await f.toReview();
+    for (let version = 1; version <= 5; version++) {
+      expect(f.planVersion()).toMatchObject({ state: "in_review", version });
+      await f.reject();
+      expect(await f.open()).toHaveLength(version === 5 ? 1 : 0);
+      if (version < 5) {
+        await f.savePlan();
+        await f.tick(2);
+      }
+    }
+    f.end(f.thread("critic"));
+    await f.tick(3);
+    expect(f.roles()).toEqual(["discovery", "planner", "critic"]);
+    expect(f.archived()).toEqual(["discovery", "planner", "critic"]);
+  });
   it.each(["discovery", "planner", "critic"] as const)("asks the owner once when the %s ends without its output, then retries", async (step) => {
     const f = await setup();
     await f.tick();
