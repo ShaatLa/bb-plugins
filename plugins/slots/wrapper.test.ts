@@ -209,13 +209,16 @@ it("stops the helper and bind call when interrupted during the handshake", async
   const bb = join(dir, "bb"), log = join(dir, "log"), pidfile = join(dir, "bindpid");
   await writeFile(join(dir, "ps"), "#!/bin/sh\nexit 1\n"); await chmod(join(dir, "ps"), 0o755);
   await writeFile(bb, `#!/bin/sh\nprintf '%s\\n' "$*" >> "$LOG"\ncase "$2" in acquire) echo "use use-1 lease lease-2 renew 30 local-host host_local" ;; run) case "$3" in register) echo "${REG_ID} host_local" ;; bind) echo $$ > "$BINDPID"; exec sleep 30 ;; esac ;; esac\n`); await chmod(bb, 0o755);
-  const child = launch(["./slots-run.sh", "--est", "1m", "--job", "test", "--", "sh", "-c", "exit 0"], { cwd: import.meta.dirname, stdio: "ignore", env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, HOME: dir, LOG: log, BINDPID: pidfile, SLOTS_RUN_TEST_STEP: "0.01" } });
+  // pkill returns late: the helper is past its killed bind call before the wrapper goes on, and the command still must not start.
+  await writeFile(join(dir, "pkill"), `#!/bin/sh\nPATH=\${PATH#*:} pkill "$@"\nsleep 0.5\n`); await chmod(join(dir, "pkill"), 0o755);
+  const child = launch(["./slots-run.sh", "--est", "1m", "--job", "test", "--", "sh", "-c", ': > "$RAN"'], { cwd: import.meta.dirname, stdio: "ignore", env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, HOME: dir, LOG: log, RAN: join(dir, "ran"), BINDPID: pidfile, SLOTS_RUN_TEST_STEP: "0.01" } });
   const exited = new Promise<number | null>(resolve => child.once("exit", code => resolve(code)));
   let pid = 0;
   for (let i = 0; i < 500 && !pid; i++) { pid = Number(await readFile(pidfile, "utf8").catch(() => "")) || 0; if (!pid) await sleep(20); }
   try {
     expect(pid).toBeGreaterThan(1); process.kill(child.pid!, "SIGTERM");
     expect(await within(exited, 10000)).toBe(130); expect(await esrch(pid)).toBe("ESRCH");
+    await expect(stat(join(dir, "ran"))).rejects.toThrow();
   } finally { if (pid > 1) try { process.kill(pid, "SIGKILL"); } catch { /* already ended */ } }
 });
 it("asks the host to bind when the runs directory cannot be created", async () => {
