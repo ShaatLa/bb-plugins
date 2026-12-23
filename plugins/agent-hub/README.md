@@ -2,6 +2,8 @@
 
 Plugin id `agent-hub` (formerly named Answers); its agent tools are `agent_hub_*` (the old `answers_*` aliases were removed).
 
+The row below the composer shows the thread's current directory and Git branch.
+
 Open Full transcript from the conversation toolbar or an expanded work step. It embeds bb’s ThreadChat for the selected thread; Back to Agent Hub restores the mounted feed and its scroll position. Transcript sends inherit the thread’s permission mode.
 
 The thread table of contents button beside search lists your messages in order. Search results and ?msg= links open an anchored Agent Hub window directly; scrolling loads earlier or newer windows as needed, and Scroll to latest returns to current history. Anchors missing from Agent Hub’s stored history offer the full transcript.

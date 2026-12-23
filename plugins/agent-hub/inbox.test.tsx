@@ -6,8 +6,8 @@ import { renderSlot as sdkRenderSlot } from '@get-bb/plugin-sdk/testing/app';
 const renderSlot = ((slot: any, props: any, options: any = {}) => sdkRenderSlot(slot, props, { ...options, sdk: { ...options.sdk, projects: { ...options.sdk?.projects, attachments: { read: () => new Promise(() => {}), ...options.sdk?.projects?.attachments } }, threads: { ...options.sdk?.threads, queuedMessages: { list: () => Promise.resolve([]), ...options.sdk?.threads?.queuedMessages }, context: options.sdk?.threads?.context ?? (() => Promise.resolve({ usage: null })) } } })) as typeof sdkRenderSlot;
 const cards = vi.hoisted(() => ({ renders: 0, byThread: {} as Record<string, number> }));
 // The harness fixes sidebar threads at render; a test that needs a sidebar change sets sidebarOverride.threads and re-renders.
-const sidebarOverride = vi.hoisted(() => ({ threads: undefined as any[] | undefined }));
-vi.mock('@get-bb/plugin-sdk/app', async importOriginal => { const actual = await importOriginal<typeof import('@get-bb/plugin-sdk/app')>(); return { ...actual, ThreadChat: ({threadId}: any) => <div data-thread-chat={threadId}>Raw thread transcript</div>, experimental_PermissionModePicker: ({ value, onChange }: any) => <button data-permission-picker onClick={() => onChange('full')}>{value}</button>, experimental_ProviderModelPicker: ({ value, onChange, allowProviderChange, routing }: any) => <button data-model-picker data-routing={JSON.stringify(routing)} data-provider-change={String(allowProviderChange)} onClick={() => onChange({ providerId: allowProviderChange && value.model === 'handoff-current' ? 'provider_other' : value.providerId, model: 'model-chosen', reasoningLevel: 'high', serviceTier: 'priority' })}>{value.model}</button>, experimental_useSidebarThreads: () => { const sidebar = actual.experimental_useSidebarThreads(); return sidebarOverride.threads ? { ...sidebar, threads: sidebarOverride.threads } : sidebar; } }; });
+const sidebarOverride = vi.hoisted(() => ({ threads: undefined as any[] | undefined, listeners: new Set<() => void>() }));
+vi.mock('@get-bb/plugin-sdk/app', async importOriginal => { const actual = await importOriginal<typeof import('@get-bb/plugin-sdk/app')>(); const { useEffect, useReducer } = await import('react'); return { ...actual, ThreadChat: ({threadId}: any) => <div data-thread-chat={threadId}>Raw thread transcript</div>, experimental_PermissionModePicker: ({ value, onChange }: any) => <button data-permission-picker onClick={() => onChange('full')}>{value}</button>, experimental_ProviderModelPicker: ({ value, onChange, allowProviderChange, routing }: any) => <button data-model-picker data-routing={JSON.stringify(routing)} data-provider-change={String(allowProviderChange)} onClick={() => onChange({ providerId: allowProviderChange && value.model === 'handoff-current' ? 'provider_other' : value.providerId, model: 'model-chosen', reasoningLevel: 'high', serviceTier: 'priority' })}>{value.model}</button>, experimental_useSidebarThreads: () => { const sidebar = actual.experimental_useSidebarThreads(); const [, bump] = useReducer((n: number) => n + 1, 0); useEffect(() => { sidebarOverride.listeners.add(bump); return () => { sidebarOverride.listeners.delete(bump); }; }, []); const rows = sidebarOverride.threads; return rows ? { ...sidebar, threads: rows } : sidebar; } }; });
 vi.mock('./app', async importOriginal => { const app = await importOriginal<typeof import('./app')>(); return { ...app, ItemCard: (props: Parameters<typeof app.ItemCard>[0]) => { cards.renders++; cards.byThread[props.item.threadId]=(cards.byThread[props.item.threadId] ?? 0)+1; return app.ItemCard(props); } }; });
 import { receivePage, History, Inbox, groupItems, conversation, followTo, atEnd } from './inbox';
 import { VOICE_BUSY } from './composer';
@@ -1695,6 +1695,23 @@ it('shows sidebar project, worktree branch, and context remaining', async () => 
   const thread = { id:'thr_one', projectId:'pr_one', environment:{ name:'Checkout', branchName:'answers/3g', isWorktree:true }, parentThreadId:null, parentNotifications:'all', archivedAt:null, pinnedAt:null, sectionId:null, isUnread:false, status:'idle', runtimeStatus:'idle', queuedWork:'none', hasPendingInteraction:false, indicator:'none', activity:{ workflows:0, backgroundAgents:0, backgroundCommands:0, planMode:false } };
   const { slot, recipients } = setup({ sidebarThreads:{ threads:[thread], projects:[{ id:'pr_one', name:'Plugins' }] }, context: () => Promise.resolve({ usage:{ usedTokens:380, modelContextWindow:1000, estimated:false } }) }); fireEvent.click(await recipients.findByRole('option'));
   expect(await slot.findByText('Plugins')).toBeTruthy(); expect(slot.getByText('answers/3g').parentElement!.getAttribute('title')).toBe('Worktree'); fireEvent.click(await slot.findByRole('button', { name:'Context window 38% used' })); expect(slot.getByRole('dialog', { name:'Context window' }).textContent).toContain('62% left');
+});
+
+it('updates the open thread directory and branch when the sidebar environment changes', async () => {
+  const thread = { id:'thr_one', title:'One', projectId:'pr_one', parentThreadId:null, parentNotifications:'all', archivedAt:null, pinnedAt:null, sectionId:null, isUnread:false, status:'idle', runtimeStatus:'idle', queuedWork:'none', hasPendingInteraction:false, indicator:'none', activity:{ workflows:0, backgroundAgents:0, backgroundCommands:0, planMode:false }, environment:{ id:'env_old', path:'/work/old-repo', branchName:'main', name:'Old', isWorktree:false } };
+  const status = ({ keys }: any) => Object.fromEntries(keys.map((id: string) => [id, { outcome:'available', workspace:{ branch:{ currentBranch:id === 'env_old' ? 'main' : 'feature/new', defaultBranch:'main' }, workingTree:{ fileCount:0, files:[], hasUncommittedChanges:false }, mergeBase:null } }]));
+  const { slot, recipients } = setup({ sidebarThreads:{ threads:[thread], projects:[{ id:'pr_one', name:'Project' }] }, rpc:{ status } });
+  fireEvent.click(await recipients.findByRole('option'));
+  expect(await slot.findByText('old-repo')).toBeTruthy();
+  expect(await slot.findByText('main')).toBeTruthy();
+  try {
+    sidebarOverride.threads = [{ ...thread, environment:{ id:'env_new', path:'/work/new-repo/', branchName:'stale', name:'New', isWorktree:true } }];
+    act(() => { sidebarOverride.listeners.forEach(listener => listener()); });
+    expect(await slot.findByText('new-repo')).toBeTruthy();
+    expect(await slot.findByText('feature/new')).toBeTruthy();
+    expect(slot.queryByText('old-repo')).toBeNull();
+    expect(slot.queryByText('main')).toBeNull();
+  } finally { sidebarOverride.threads = undefined; }
 });
 
 it('keeps the context ring through a failed read or one without usage', async () => {
