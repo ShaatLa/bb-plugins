@@ -2800,6 +2800,8 @@ export function registerTasksCli(
                 "Read the description from this UTF-8 file on the invoking machine",
             },
             "dod-item": { type: "string", repeatable: true, description: "Definition of done item; repeat up to ten times" },
+            queue: { type: "boolean", description: "Append the new card to the project queue without a lead (unavailable with triage)" },
+            "blocked-by": { type: "string", repeatable: true, placeholder: "key", description: "Predecessor task key; repeat to add multiple dependencies" },
             status: { type: "string", placeholder: "status-id", description: "Project workflow status ID (default: the project's new-card status)" },
             priority: {
               type: "enum",
@@ -2891,6 +2893,8 @@ export function registerTasksCli(
                 : undefined;
               const created = tasksRpcContract.createTask.input.parse({
                 projectId: project.id,
+                queue: input.options.queue,
+                blockedBy: input.options["blocked-by"],
                 agentThreadId: ctx.threadId ?? null,
                 dodItems: input.options["dod-item"],
                 title: input.options.title,

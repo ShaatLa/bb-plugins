@@ -1,5 +1,7 @@
 # Task commands and handoff
 
+Create a card at the end of the project queue without a lead with `bb work-board create --project EXA --title "Work" --queue`. Add one or more predecessors with repeatable `--blocked-by EXA-1`. The card, dependencies and queue entry are committed together; creation fails if any part fails. `--queue` is unavailable when triage is on: the manager queues the card through triage. Only the manager or owner may subsequently move or remove a card without a lead.
+
 ## Work a task
 
 1. Before starting, run `bb work-board dependency list ABC-12 --json` first.

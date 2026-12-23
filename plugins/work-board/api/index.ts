@@ -50,7 +50,8 @@ import { startsForCards, type ScheduledStart } from "../schedule/store";
 import { queueWaitingFor } from "../queue/start-queue";
 import { wakeReturns } from "../queue/auto-dispatch";
 import { createRoleGuidance, type RoleAvailability } from "../session-roles/guidance";
-import { managerOf, queuePlaces } from "../queue/store";
+import { managerOf, queuePlaces, queueNewTask } from "../queue/store";
+import { triageEnabled } from "../triage/store";
 import { attentionUiHandlers } from "../attention/rpc";
 import { createLockHandlers } from "../locks/service";
 import { statusLabel } from "../shared/statuses.js";
@@ -1548,6 +1549,7 @@ export function registerHandlers(
           }
           validateTaskParent(store, input.projectId, input.parentTaskId);
           validateTaskLabels(store, input.projectId, input.labelIds);
+          if (input.queue && triageEnabled(db, input.projectId)) throw new Error("Cannot queue a new card while triage is on; the manager queues it during triage");
           const created = store.tasks.createTask({
             agentThreadId: input.agentThreadId,
             dodCreatorThreadId: typeof trustedCliThread === "string" ? trustedCliThread : undefined,
@@ -1569,6 +1571,16 @@ export function registerHandlers(
             epicId: input.epicId,
           });
           replaceTaskLabels(store, created.id, input.labelIds);
+          const author = typeof trustedCliThread === "string" ? trustedCliThread : "Work Board";
+          for (const key of new Set(input.blockedBy ?? [])) {
+            const blocker = store.tasks.getTaskByKey(key);
+            if (!blocker) throw new Error(`Task not found: ${key}`);
+            if (dependencies.add(created.id, blocker.id)) {
+              writeSystemComments(store, created.id, author, [`Dependency added: blocked by ${blocker.key} (until Done) by ${author}`]);
+              writeSystemComments(store, blocker.id, author, [`Dependency added: blocks ${created.key} (until Done) by ${author}`]);
+            }
+          }
+          if (input.queue) queueNewTask(db, created.id, author);
           if (input.idempotencyKey !== undefined) db.prepare<[string, string, string, string]>("INSERT INTO task_idempotency (project_id, key, task_id, created_at) VALUES (?, ?, ?, ?)").run(input.projectId, input.idempotencyKey, created.id, new Date().toISOString());
           return apiTask(store, created);
         });
@@ -1579,6 +1591,11 @@ export function registerHandlers(
           if (!task) throw error;
         }
         publishTasksChanged(bb, task.id, task.projectId);
+        for (const key of new Set(input.blockedBy ?? [])) {
+          const blocker = store.tasks.getTaskByKey(key);
+          if (blocker) { publishTasksChanged(bb, blocker.id, blocker.projectId); publishCommentsChanged(bb, blocker.id); }
+        }
+        if (input.blockedBy?.length) publishCommentsChanged(bb, task.id);
         return { ok: true, task };
       } catch (error) {
         if (error instanceof SecretDetectedError) {

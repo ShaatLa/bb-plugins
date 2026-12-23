@@ -1417,6 +1417,8 @@ export const tasksRpcContract = {
       .object({
         projectId: idSchema,
         idempotencyKey: z.string().min(1).max(200).optional(),
+        queue: z.boolean().optional(),
+        blockedBy: z.array(nonBlankStringSchema).optional(),
         dodItems: z.array(z.string()).optional(),
         agentThreadId: evidenceThreadSchema.nullable().optional(),
         title: nonBlankStringSchema,
