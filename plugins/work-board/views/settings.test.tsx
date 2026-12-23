@@ -584,7 +584,7 @@ it("lets the owner pick each planning mode for the selected project, and the cho
   } finally { cleanup(); await harness.dispose(); }
 });
 
-it("lets the owner turn Plan freeze on and off independently of Overview", async () => {
+it("lets the owner turn Plan freeze on and off", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {
     const store = createStore(bb);
@@ -600,7 +600,6 @@ it("lets the owner turn Plan freeze on and off independently of Overview", async
     await waitFor(() => expect(store.tasks.getProject(alpha.id)?.strictPlanning).toBe("on"));
     await waitFor(() => expect(strict().getAttribute("aria-checked")).toBe("true"));
     const planning = within(settings.getByRole("region", { name: "Planning" }));
-    expect(planning.getByRole("switch", { name: "Overview" }).getAttribute("aria-checked")).toBe("false");
     fireEvent.click(planning.getByRole("combobox", { name: "Owner card text language" }));
     fireEvent.click(await settings.findByRole("option", { name: "Русский" }));
     await waitFor(() => expect(store.tasks.getProject(alpha.id)?.ownerLanguage).toBe("ru"));
@@ -621,29 +620,6 @@ it("lets the owner turn Plan freeze on and off independently of Overview", async
     expect(planning.getByPlaceholderText("No limit")).toHaveProperty("value", "");
     fireEvent.click(strict());
     await waitFor(() => expect(store.tasks.getProject(alpha.id)?.strictPlanning).toBe("off"));
-  } finally { cleanup(); await harness.dispose(); }
-});
-
-it("lets the owner require Approve only when Overview is on", async () => {
-  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
-  try {
-    const store = createStore(bb);
-    const alpha = store.tasks.createProject({ name: "Alpha", prefix: "A", color: "blue" });
-    store.tasks.updateProject(alpha.id, { planning: "optional" });
-    registerTasksApi(bb, store);
-    const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)]));
-    const settings = renderSlot(app.settingsSections[0]!, {}, { rpc });
-    const region = () => within(settings.getByRole("region", { name: "Planning" }));
-    await settings.findByRole("combobox", { name: "Mode" });
-    expect(region().queryByRole("switch", { name: "Work waits for my Approve on the Overview" })).toBeNull();
-    fireEvent.click(region().getByRole("switch", { name: "Overview" }));
-    const gate = async () => region().findByRole("switch", { name: "Work waits for my Approve on the Overview" });
-    expect((await gate()).getAttribute("aria-checked")).toBe("false");
-    expect(store.tasks.getProject(alpha.id)?.requireRecapApproval).toBe("off");
-    fireEvent.click(await gate());
-    await waitFor(() => expect(store.tasks.getProject(alpha.id)?.requireRecapApproval).toBe("on"));
-    fireEvent.click(await gate());
-    await waitFor(() => expect(store.tasks.getProject(alpha.id)?.requireRecapApproval).toBe("off"));
   } finally { cleanup(); await harness.dispose(); }
 });
 

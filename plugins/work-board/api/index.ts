@@ -7,11 +7,9 @@ import { activeLimitHandlers } from "../active-limit";
 import { diagnosticText, holdText, resumeHold, readFactsIfLimited } from "../active-limit/admission";
 import { recordAudit } from "../active-limit/store";
 import { activeLeadOf, sessionAvailable, setPlanExemption } from "../plan-exemption/service";
-import { evaluateRecapGate } from "../plans/recap-gate";
 import { refreshIterationQuestionCopy } from "../plans/iteration-question-copy";
 import { dispatchOracle, type OracleSnapshot } from "../structured/oracle";
 import { planIterationDecision, projectIterationHolds } from "../plans/iteration-limit";
-import { noticeRecapDecision } from "../plans/recap-notice";
 import { pauseMode, resumePauses, setPauseMode, startManualPause, type PauseRow } from "../pause/store";
 import { drainPauseExpiryNotices } from "../pause/expiry";
 import { pauseTargets } from "../pause/targets";
@@ -26,15 +24,12 @@ import { isClosedStatus } from "../shared/workflow-policy";
 import { resolveRoles } from "../shared/status-roles";
 import { isClosedIn } from "../db/status-sql";
 import { taskAdvisories } from "../advisories";
-import { planningOn } from "../shared/project-settings";
 import { getBadgeCriteria, getBoardPreferences, getGlobalSettings, setBadgeCriteria, setBoardPreferences, setGlobalSettings } from "../global-settings";
 import { activityService } from "../activity/index.js";
 import { createDependencyStore } from "../dependencies/store";
 import { createPlanStore, PlanError } from "../plans/store";
 import { createPlanValidation } from "../plans/validator";
 import { createPlanNoteStore } from "../plans/notes";
-import { createRecapNoteStore } from "../plans/recap-notes";
-import { buildRecapNotesBlock, orderRecapNotes, recapNotesHandoffLines } from "../shared/recap-notes";
 import { deliverPlanReview, reviewerProblem, wakeReviewer } from "../plans/delivery";
 import { cardInWork, noticeLeftApproved } from "../plans/notice";
 import { noticeScopeChange } from "../plans/scope-notice";
@@ -94,7 +89,7 @@ import { BADGE_CRITERIA, DEFAULT_BADGE_CRITERIA } from "../shared/badge";
 import { errorMessage } from "../shared/errors";
 import { SecretDetectedError } from "../shared/secret-guard.js";
 import { createStructuredStore } from "../structured/store";
-import type { Evidence, PlanAuthor, PlanNote, RecapNote } from "../shared/contract";
+import type { Evidence, PlanAuthor, PlanNote } from "../shared/contract";
 import { isSideChatShapedThread } from "../shared/side-chat";
 import { closeNoticeHooks } from "../plans/iteration-routing";
 import {
@@ -1001,12 +996,6 @@ async function listTaskPullRequests(
 }
 
 
-/** In a project with strict planning the approval message asks the lead for the Recap; after a scope change, for its update. */
-function recapAsk(store: TasksApiStore, taskId: string, scopeChanged: boolean): { recap?: { afterScopeChange: boolean } } {
-  const task = store.tasks.getTask(taskId);
-  return task && store.tasks.getProject(task.projectId)?.overview === "on" ? { recap: { afterScopeChange: scopeChanged } } : {};
-}
-
 /** Runs a note write; refusals come back as results, and a success refreshes the task feeds. */
 function runNoteWrite<T extends { taskId: string }>(bb: BbPluginApi, store: TasksApiStore, write: () => T, options: { comments?: boolean } = {}) {
   try {
@@ -1064,10 +1053,10 @@ export function createPlanReviewFlow(bb: BbPluginApi, store: TasksApiStore) {
     approve: async (taskId: string, by: PlanAuthor, text?: string, reviewerVersion?: number) => {
       const outcome = runNoteWrite(bb, store, () => ({ taskId, ...notes.approve(taskId, by, text, reviewerVersion) }), { comments: true });
       if (!outcome.ok) return outcome;
-      const { plan, version, taskKey, note: given, scopeChanged, ownerPending } = outcome.result;
+      const { plan, version, taskKey, note: given, ownerPending } = outcome.result;
       const message = ownerPending
         ? buildOwnerPendingMessage({ taskKey, version, by: actorLabel(by), note: given })
-        : buildApprovalMessage({ taskKey, version, by: reviewerVersion === undefined ? "the owner" : actorLabel(by), note: given, ...recapAsk(store, taskId, scopeChanged) });
+        : buildApprovalMessage({ taskKey, version, by: reviewerVersion === undefined ? "the owner" : actorLabel(by), note: given });
       const delivery = await deliverPlanReview(bb, {
         taskId,
         recipients: plans.resultRecipients(taskId, version),
@@ -1127,8 +1116,7 @@ export function registerHandlers(
 } {
   const contextPacks = createContextPackStore(bb, store);
   const dependencies = createDependencyStore(bb.storage.database(), store.tasks);
-  const recapNotes = createRecapNoteStore(bb.storage.database(), store.tasks);
-  const plans = createPlanStore(bb.storage.database(), store.tasks, recapNotes);
+  const plans = createPlanStore(bb.storage.database(), store.tasks);
   // Plan writes report refusals as results; every success logs a system comment, so both feeds refresh.
   function planWrite<T extends { plan: { taskId: string } }>(write: () => T, transactional = true) {
     try {
@@ -1152,11 +1140,6 @@ export function registerHandlers(
   const noteResult = (write: () => PlanNote) => {
     const outcome = noteWrite(write);
     return outcome.ok ? { ok: true as const, note: outcome.result } : outcome;
-  };
-  /** A Recap note write: refusals come back as results; a reopen and a reply also write a card comment. */
-  const recapNoteResult = (write: () => RecapNote) => {
-    const outcome = noteWrite(() => { const note = write(); return { taskId: note.taskId, note }; }, { comments: true });
-    return outcome.ok ? { ok: true as const, note: outcome.result.note } : outcome;
   };
   function changeDependency(input: { taskId: string; blockingTaskId: string; authorName: string }, add: boolean) {
     const changed = store.transaction(() => {
@@ -1267,12 +1250,8 @@ export function registerHandlers(
       return { contextPack };
     },
     getTaskPlan: ({ taskId, version }) => {
-      // Planning off refuses plan reads, as it always did, unless the Recap gate is on: Spawn Gate needs its answer (planning_not_required) and nothing else.
-      const task = store.tasks.getTask(taskId);
-      const project = task && store.tasks.getProject(task.projectId);
-      if (project && !planningOn(project) && project.requireRecapApproval === "on") return { plan: null, recapGate: evaluateRecapGate(bb.storage.database(), store.tasks, taskId) };
       const plan = plans.get(taskId, version);
-      return { plan: plan && { ...plan, noteCounts: planNotes.counts(taskId) }, recapGate: evaluateRecapGate(bb.storage.database(), store.tasks, taskId) };
+      return { plan: plan && { ...plan, noteCounts: planNotes.counts(taskId) } };
     },
     listTaskPlanVersions: ({ taskId }) => { const paused = plans.paused(taskId); return { ...plans.listVersions(taskId), noteCounts: planNotes.counts(taskId), paused, ...(paused && pausedOnOracle(bb.storage.database(), taskId) ? { pausedOnOracle: true } : {}) }; },
     listPlanNotes: ({ taskId }) => ({ notes: planNotes.list(taskId) }),
@@ -1285,15 +1264,6 @@ export function registerHandlers(
     setPlanNoteState: ({ noteId, state }) => noteResult(() => planNotes.setState(noteId, state)),
     replyPlanNote: (input) => noteResult(() => planNotes.reply(input)),
     // The owner's decisions: an `author` passed here names the actor in the log but never acts as a reviewer.
-    listRecapNotes: ({ taskId }) => recapNotes.list(taskId),
-    createRecapNote: (input) => recapNoteResult(() => recapNotes.create(input as Parameters<typeof recapNotes.create>[0])),
-    updateRecapNote: ({ noteId, body }) => recapNoteResult(() => recapNotes.update(noteId, body)),
-    deleteRecapNote: ({ noteId }) => {
-      const outcome = noteWrite(() => ({ taskId: recapNotes.remove(noteId) }));
-      return outcome.ok ? { ok: true as const } : outcome;
-    },
-    setRecapNoteState: ({ noteId, state }) => recapNoteResult(() => recapNotes.setState(noteId, state)),
-    replyRecapNote: (input) => recapNoteResult(() => recapNotes.reply(input)),
     sendPlanFeedback: ({ taskId, author }) => review.sendFeedback(taskId, author),
     approvePlan: ({ taskId, author, note }) => review.approve(taskId, author, note),
     listPlanReviews: ({ taskId }) => { const paused = plans.paused(taskId); return { reviews: plans.listReviews(taskId), paused, ...(paused && pausedOnOracle(bb.storage.database(), taskId) ? { pausedOnOracle: true } : {}) }; },
@@ -1322,10 +1292,6 @@ export function registerHandlers(
       const notice = await noticeScopeChange(bb, store, input, { approved: scopeFrom.approved });
       return { ...saved, scopeChange: { notice } };
     },
-    setPlanRecap: ({ taskId, body, author, includeRewriteWarning }) => planWrite(() => {
-      const { rewriteWarning, ...result } = plans.setRecap(taskId, body, author);
-      return includeRewriteWarning && rewriteWarning ? { ...result, rewriteWarning } : result;
-    }),
     async setTaskPlanExemption({ taskId, enabled, reason, authorization }) {
       const task = store.tasks.getTask(taskId);
       if (!task) throw new Error(`Task not found: ${taskId}`);
@@ -1336,38 +1302,6 @@ export function registerHandlers(
       publishTasksChanged(bb, task.id, task.projectId);
       publishCommentsChanged(bb, task.id);
       return { task: apiTask(store, store.tasks.getTask(task.id)!) };
-    },
-    acknowledgePlanRecap: async ({ taskId, revision, baselineRevision, author }) => {
-      const result = planWrite(() => plans.acknowledgeRecap(taskId, revision, author, baselineRevision));
-      if (!result.ok) return result;
-      // The state and the card comment are committed: the lead hears about an Approve the gate recorded, once (a repeat changes nothing and sends nothing).
-      if (result.approved) await noticeRecapDecision(bb, store.tasks, { taskId, kind: "approved", revision });
-      return { ok: true as const, plan: result.plan };
-    },
-    requestPlanRecapChanges: async ({ taskId, revision, baselineRevision, comment, notes, author }) => {
-      const result = planWrite(() => plans.requestRecapChanges(taskId, revision, comment, author, { baseline: baselineRevision, notes }));
-      if (!result.ok) return result;
-      const task = store.tasks.getTask(taskId)!;
-      // The notes that went with the request, in Recap order as the store and the CLI judge it; a repeat of a send says what was sent and sends nothing.
-      const ordered = result.sent ? orderRecapNotes(result.sent.notes, plans.head(taskId)?.recap?.body ?? "") : [];
-      let delivery = result.sent?.delivery ?? null;
-      if (result.changed) {
-        const body = comment.trim();
-        const outcome = await noticeRecapDecision(bb, store.tasks, {
-          taskId,
-          kind: "changes",
-          revision,
-          comment: result.comment,
-          ownerComment: body || null,
-          ...(result.sent ? { notes: { block: buildRecapNotesBlock({ taskKey: task.key, revision, notes: ordered }), handoff: recapNotesHandoffLines(task.key).slice(0, 2) } } : {}),
-        });
-        // A notice replaced before it left (a newer decision stands) is no failure of this send: its receipt stays pending.
-        if (result.sent) {
-          delivery = outcome === "dropped" ? "pending" : outcome;
-          recapNotes.setReceiptDelivery(taskId, result.sent.key, delivery);
-        }
-      }
-      return { ok: true as const, plan: result.plan, sent: result.sent ? { numbers: ordered.map(({ note }) => note.number), replayed: result.sent.replayed, delivery: delivery! } : null };
     },
     submitTaskPlan: async ({ taskId, author, reviewer, dedicatedReviewer }) => {
       const task = store.tasks.getTask(taskId);
@@ -1439,7 +1373,7 @@ export function registerHandlers(
         const task = store.tasks.getTask(taskId)!;
         const { version } = result.plan;
         const text = state === "approved"
-          ? buildApprovalMessage({ taskKey: task.key, version, by: "the owner", ...recapAsk(store, taskId, result.scopeChanged) })
+          ? buildApprovalMessage({ taskKey: task.key, version, by: "the owner" })
           : () => buildStateChangeMessage({ taskKey: task.key, version, holdInstruction: iterationHoldInstruction(planIterationDecision(bb.storage.database(), store.tasks, taskId).decision), reviewer: result.plan.reviewer.kind === "thread" && result.plan.reviewer.threadId ? result.plan.reviewer.threadId : "owner" });
         const recipients = plans.resultRecipients(taskId, version);
         deliveries = (await deliverPlanReview(bb, { taskId, recipients, text, copyText: (actor) => buildResultCopyMessage({ taskKey: task.key, headline: (typeof text === "string" ? text : text()).split("\n")[0]!, actor }) })).deliveries;

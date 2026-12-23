@@ -2,7 +2,7 @@
 import { describe, expect, it } from "vitest";
 import { parseHeadings } from "../../shared/plan";
 import { resolveAnchor } from "../../shared/plan-anchor";
-import { anchorOfRange, headingPathAt, rangeOfFolded, rangeOfSpan, textOf, textOffsetOf } from "./anchors";
+import { anchorOfRange, headingPathAt, rangeOfSpan, textOf, textOffsetOf } from "./anchors";
 
 function render(html: string) {
   const root = document.createElement("div");
@@ -15,31 +15,6 @@ const headings = parseHeadings("# Plan\n\nIntro text.\n\n## Steps\n\n- first\n\n
 const elementsOf = (root: Element) => [...root.querySelectorAll("h1,h2,h3")];
 
 describe("DOM anchoring", () => {
-  it("quotes current text across an inline deletion but refuses endpoints inside it", () => {
-    const root = render('<p>Keep <del data-wb-no-anchor data-recap-inline-removed>old </del><ins>new </ins>words.</p>');
-    const p = root.querySelector("p")!, deleted = root.querySelector("del")!.firstChild!;
-    const range = document.createRange();
-    range.setStart(p.firstChild!, 0); range.setEnd(p.lastChild!, 6);
-    expect(anchorOfRange(root, range, [], [], true)?.anchor.exact).toBe("Keep new words.");
-    expect(anchorOfRange(root, range, [], [])).toBeNull();
-    range.setStart(deleted, 0);
-    expect(anchorOfRange(root, range, [], [], true)).toBeNull();
-    range.setStart(p.firstChild!, 0); range.setEnd(deleted, 2);
-    expect(anchorOfRange(root, range, [], [], true)).toBeNull();
-  });
-  it("refuses an element-node endpoint that is, or lies in, a deleted run or a label, yet still spans one between current text", () => {
-    const root = render('<p>Keep <del data-wb-no-anchor data-recap-inline-removed><span data-wb-no-anchor data-recap-inline-label>Removed: </span>old </del><ins><span data-wb-no-anchor data-recap-inline-label>Added: </span>new </ins>words.</p>');
-    const p = root.querySelector("p")!, del = root.querySelector("del")!, label = del.querySelector("span")!;
-    const quote = (setup: (range: Range) => void, allow = true) => { const range = document.createRange(); setup(range); return anchorOfRange(root, range, [], [], allow); };
-    const current = quote((range) => { range.setStart(p.firstChild!, 0); range.setEnd(p.lastChild!, 6); });
-    expect(current?.anchor.exact).toBe("Keep new words.");
-    expect(quote((range) => { range.setStart(del, 0); range.setEnd(p.lastChild!, 6); })).toBeNull();
-    expect(quote((range) => { range.setStart(p.firstChild!, 0); range.setEnd(del, 1); })).toBeNull();
-    expect(quote((range) => { range.setStart(label, 0); range.setEnd(p.lastChild!, 6); })).toBeNull();
-    expect(quote((range) => { range.setStart(p.firstChild!, 0); range.setEnd(label, 1); })).toBeNull();
-    expect(quote((range) => { range.setStart(p, 1); range.setEnd(p, 2); })).toBeNull();
-    expect(quote((range) => { range.setStart(p.firstChild!, 0); range.setEnd(del, 1); }, false)).toBeNull();
-  });
   it("measures offsets in the plain text, for text points and for points between elements", () => {
     const root = render(HTML);
     expect(textOf(root)).toBe("PlanIntro text.Stepsfirst bold stepsecond stepRollbackDrop the table.");
@@ -107,59 +82,5 @@ describe("DOM anchoring", () => {
     const control = document.createRange();
     control.selectNodeContents(root.querySelector("button")!);
     expect(anchorOfRange(root, control, [], [])).toBeNull();
-  });
-
-  describe("mapping a placed passage onto a page that renders the text differently", () => {
-    const folded = (text: string) => text.replace(/[^\p{L}\p{N}\p{M}]/gu, "");
-    const quote = (text: string, word: string, nth = 0) => {
-      let at = -1;
-      for (let n = 0; n <= nth; n++) at = text.indexOf(word, at + 1);
-      const start = folded(text.slice(0, at)).length;
-      return { from: start, to: start + folded(word).length };
-    };
-
-    it("carries the position over when the page shows the same text", () => {
-      const text = "one two one three";
-      const { from, to } = quote(text, "one", 1);
-      const range = rangeOfFolded(render(`<p>one two <b>one</b> three</p>`), folded(text), from, to);
-      expect(range?.toString()).toBe("one");
-      expect(range?.startContainer.parentElement?.tagName).toBe("B");
-    });
-
-    it("finds a passage by its intact surroundings when the text differs elsewhere, from either one side or both", () => {
-      const projection = "Intro text here. Alpha beta gamma delta. Later: one needle here, then more words follow after it ends well enough.";
-      const needle = quote(projection, "needle");
-      // The start differs (an autolink rendered); the sentence around the needle is intact on both sides.
-      const both = rangeOfFolded(render("<p>Intro https://example.com/page text here. Alpha beta gamma delta. Later: one <i>needle</i> here, then more words follow after it ends well enough.</p>"), folded(projection), needle.from, needle.to);
-      expect(both?.toString()).toBe("needle");
-      // Only the text before the passage is intact: the end differs.
-      const beforeOnly = rangeOfFolded(render("<p>Intro text here. Alpha beta gamma delta. Later: one needle here, then something else entirely.</p>"), folded(projection), needle.from, needle.to);
-      expect(beforeOnly?.toString()).toBe("needle");
-      // Only the text after it is intact: the start differs.
-      const afterOnly = rangeOfFolded(render("<p>A different opening altogether, one needle here, then more words follow after it ends well enough.</p>"), folded(projection), needle.from, needle.to);
-      expect(afterOnly?.toString()).toBe("needle");
-    });
-
-    it("maps nothing for a repeated passage when the page has as many occurrences but none with the passage's own surroundings", () => {
-      // The projection has the quote twice; the page also twice, but one occurrence was dropped from the rendering and another added elsewhere.
-      const projection = "AAAA qq BBBB. CCCC qq DDDD.";
-      const second = quote(projection, "qq", 1);
-      const page = render("<p>AAAA qq XXXX. YYYY qq ZZZZ.</p>");
-      expect(folded(page.textContent!).match(/qq/g)).toHaveLength(2);
-      expect(rangeOfFolded(page, folded(projection), second.from, second.to)).toBeNull();
-      // The first occurrence keeps its intact start on the page, and that start picks out one occurrence in both texts: that is evidence.
-      const first = quote(projection, "qq", 0);
-      const range = rangeOfFolded(page, folded(projection), first.from, first.to);
-      expect(range?.toString()).toBe("qq");
-      expect(range?.startOffset).toBe("AAAA ".length);
-    });
-
-    it("maps nothing when two kinds of evidence point at different places", () => {
-      const projection = "AAAA qq BBBB. CCCC qq DDDD.";
-      const first = quote(projection, "qq", 0);
-      // The text before the first occurrence is intact on the page at the first one; the text after it is intact only at the second one.
-      const page = render("<p>AAAA qq XXXX. EEEE qq BBBB. CCCC qq DDDD.</p>");
-      expect(rangeOfFolded(page, folded(projection), first.from, first.to)).toBeNull();
-    });
   });
 });

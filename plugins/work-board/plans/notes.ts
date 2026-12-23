@@ -302,11 +302,9 @@ export function createPlanNoteStore(db: Database, tasks: TasksStore, head: (task
       startReview(db, taskId, plan.version, null, submitter);
       syncPlanDebt(db, taskId);
       tasks.createComment({ taskId, kind: "system", authorName: by.name, body: `Plan v${plan.version}: approved by the reviewer ${by.name}; the card is critical, so it waits for the owner's approval${shown ? ` · note: ${shown}` : ""}` });
-      return { plan: head(taskId)!, version: plan.version, taskKey: task.key, note: text ?? null, scopeChanged: false, ownerPending: true };
+      return { plan: head(taskId)!, version: plan.version, taskKey: task.key, note: text ?? null, ownerPending: true };
     }
     const now = new Date().toISOString();
-    // This approval closes a scope change when the plan has one pending: its message also asks the lead to update the Recap.
-    const scopeChanged = db.prepare<[string], { scope_changed_at: string | null }>("SELECT scope_changed_at FROM task_plans WHERE task_id = ?").get(taskId)?.scope_changed_at != null;
     db.prepare("UPDATE task_dod SET frozen=1 WHERE task_id=?").run(taskId);
     db.prepare("UPDATE task_plans SET state = 'approved', updated_at = ?, approved_version = ?, approved_at = ?, scope_changed_at = NULL, first_approved_version = COALESCE(first_approved_version, ?) WHERE task_id = ?").run(now, plan.version, now, plan.version, taskId);
     syncPlanDebt(db, taskId);
@@ -314,7 +312,7 @@ export function createPlanNoteStore(db: Database, tasks: TasksStore, head: (task
     // A dedicated reviewer that approved is archived on its first idle after this turn (when the project allows it).
     if (reviewerVersion !== undefined) tasks.closures.reviewerIntent(taskId, by.threadId!);
     tasks.createComment({ taskId, kind: "system", authorName: by.name, body: `Plan v${plan.version}: approved by ${by.name}${shown ? ` · note: ${shown}` : ""}` });
-    return { plan: head(taskId)!, version: plan.version, taskKey: task.key, note: text ?? null, scopeChanged, ownerPending: false };
+    return { plan: head(taskId)!, version: plan.version, taskKey: task.key, note: text ?? null, ownerPending: false };
   });
 
   /** The reviewer's note on a passage: the quote must occur exactly once in the section (or the whole plan); the anchor is the UI's own. */

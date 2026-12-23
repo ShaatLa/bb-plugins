@@ -43,12 +43,10 @@ const PROJECT_KEYS = {
   steerReviewerVerdicts: archiveSettingSchema,
   strictPlanning: archiveSettingSchema,
   planFreeze: archiveSettingSchema,
-  overview: archiveSettingSchema,
   maxPlanIterations: maxPlanIterationsSchema,
   ownerLanguage: ownerLanguageSchema,
   planning: planningSchema,
   planExemptionPolicy: planExemptionPolicySchema,
-  requireRecapApproval: archiveSettingSchema,
 } as const;
 type ProjectKey = keyof typeof PROJECT_KEYS;
 const GIT_KEYS = Object.keys(gitSyncConfigSchema.shape) as (keyof z.infer<typeof gitSyncConfigSchema>)[];

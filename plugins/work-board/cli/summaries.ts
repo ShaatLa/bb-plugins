@@ -4,7 +4,6 @@ import { staleRows } from "../attention/observe";
 import { TasksPageCursorError } from "../db";
 import { createDependencyStore } from "../dependencies/store";
 import { planExemptionActive } from "../plan-exemption/record";
-import { evaluateRecapGate } from "../plans/recap-gate";
 import { createPlanStore } from "../plans/store";
 import { managerOf } from "../queue/store";
 import { isActiveRole, sessionRoleCatalog } from "../session-roles/catalog";
@@ -50,7 +49,6 @@ export function createSummaries(db: Database, tasks: Tasks, domain: Domain) {
     const head = planningOn(project) ? plans.head(taskId) : null;
     const exempt = planExemptionActive(db, task, project);
     const triage = activeTriage(db, taskId);
-    const recap = evaluateRecapGate(db, tasks, taskId);
     const needsPlan = task.type !== "epic" && planningRequired(project) && !exempt && head?.state !== "approved";
     const [{ counts }, { pauses }] = await Promise.all([
       domain.questionCounts({ taskIds: [taskId] }), domain.listPauses({ taskId }),
@@ -67,18 +65,17 @@ export function createSummaries(db: Database, tasks: Tasks, domain: Domain) {
     if (pauses.length) reasons.push("paused");
     if (owner?.waitingOnOwner) reasons.push("owner");
     if (needsPlan) reasons.push("plan");
-    if (recap.blocked) reasons.push(recap.reason);
     const drilldown = `bb work-board dependency list ${key} --json`;
     const next = task.archivedAt || isClosed(project, status) ? "No start for an archived or closed card."
       : unknown.length ? "Verify missing information before proceeding."
       : unmet.length ? `Wait for predecessors. Check with ${drilldown}`
       : pauses.length || owner?.waitingOnOwner ? `Review waits with bb work-board show ${key} --brief`
-      : needsPlan || recap.blocked ? `Check planning requirements with bb work-board plan show ${key}`
+      : needsPlan ? `Check planning requirements with bb work-board plan show ${key}`
       : `Verify your role with bb work-board preflight ${key}; use show ${key} --brief --role-guidance for project guidance or show ${key} --brief for the description`;
     return {
       key, status, session,
       ...(triage ? { triage: triageLine(triage, exempt) } : {}),
-      planning: { mode: project.planning ?? "off", state: head?.state ?? null, version: head?.version ?? null, exempt, recapGate: recap.reason },
+      planning: { mode: project.planning ?? "off", state: head?.state ?? null, version: head?.version ?? null, exempt },
       predecessors: { done, total: blockedBy.length, unmet: unmet.length, sample, drilldown },
       pauses: [...new Set(pauses.map(p => p.signal))].slice(0, SAMPLE),
       waitingOnOwner: owner?.waitingOnOwner ?? null, reasons, unknown, next,
@@ -115,7 +112,7 @@ export function createSummaries(db: Database, tasks: Tasks, domain: Domain) {
       if (!done && unmet.length) unknown.push("done_status");
       if (!unknown.length && !owner?.waitingOnOwner && !stale.length && !unmet.length) return [];
       return [{
-        key, status, waitingOnOwner: owner?.waitingOnOwner ?? null, recapWaiting: owner?.recapWaiting ?? null,
+        key, status, waitingOnOwner: owner?.waitingOnOwner ?? null,
         stale, unknown, unmet: unmet.length, blockedBy: unmet.slice(0, SAMPLE).map(t => t.key),
       }];
     });
@@ -132,8 +129,7 @@ export function preflightText(row: Awaited<ReturnType<Reads["preflight"]>>) {
     ["Task", `${row.key} (${row.status})`],
     ["Session", [session.role, session.state, session.inCatalog === false && "(not in catalog)", session.manager && "manager"].filter(Boolean).join(" ")],
     ...(row.triage ? [["Triage", row.triage] as const] : []),
-    ["Plan", [planning.mode, planning.state && `v${planning.version} ${planning.state}`, planning.exempt && "exempt",
-      planning.recapGate !== "off" && planning.recapGate].filter(Boolean).join(" ")],
+    ["Plan", [planning.mode, planning.state && `v${planning.version} ${planning.state}`, planning.exempt && "exempt"].filter(Boolean).join(" ")],
     ["Predecessors", `${deps.unmet}/${deps.total} unmet, Done=${deps.done ?? "unset"}`],
     ...deps.sample.map(t => ["", `${t.key} (${t.status}) ${t.satisfied ? "satisfied" : "waiting"}`] as const),
     ...(deps.total > deps.sample.length ? [["All", deps.drilldown] as const] : []),
@@ -145,7 +141,7 @@ export function preflightText(row: Awaited<ReturnType<Reads["preflight"]>>) {
 
 export function attentionText(page: Awaited<ReturnType<Reads["attention"]>>, prefix: string, limit: number) {
   const lines = page.items.map(t => oneLine([
-    t.key, t.status, t.waitingOnOwner && "waiting on owner", t.recapWaiting && "recap",
+    t.key, t.status, t.waitingOnOwner && "waiting on owner",
     ...t.stale, ...t.unknown.map(field => `unknown: ${field}`),
     t.unmet && `blocked by ${t.blockedBy.join(", ")}${t.unmet > t.blockedBy.length ? ` (${t.unmet} total)` : ""}`,
   ].filter(Boolean).join("  ")));

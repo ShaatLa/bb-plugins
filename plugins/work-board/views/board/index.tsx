@@ -65,7 +65,6 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { cn } from "@/lib/utils";
 import {
   QuestionCount,
-  RecapRequest,
   useQuestionCounts,
 } from "../../components/question-count";
 
@@ -166,7 +165,7 @@ interface TaskCardProps {
   questionKinds?: ReadonlyMap<string, { decisions: number; checks: number; planApproval?: boolean }>;
   subtasks?: readonly Task[];
   questionCounts?: ReadonlyMap<string, number>;
-  questionDetails?: ReadonlyMap<string, { newestUnansweredAt: string | null; recapWaiting?: boolean }>;
+  questionDetails?: ReadonlyMap<string, { newestUnansweredAt: string | null }>;
   unansweredOnly?: boolean;
   onOpenSubtask?: (task: Task) => void;
 
@@ -274,8 +273,6 @@ function TaskCard({
             <TaskAdvisories items={meta.advisories} compact />
             <ThreadHealthMarkers health={meta.threadHealth} />
           </div>
-          {/* The recap link is a sibling of the question-count button below: a link must not be nested in a button. */}
-          {questionDetails?.get(task.id)?.recapWaiting ? <RecapRequest taskKey={task.key} /> : null}
           {childQuestions > 0 && !ghost ? (
             <button
               type="button"
@@ -287,17 +284,10 @@ function TaskCard({
               }}
               className="rounded-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             >
-              <QuestionCount kinds={totalKinds}
-                approvals={totalKinds?.approvals}
-                count={unansweredQuestions}
-                title={questionTitle}
-                recap={questionDetails?.get(task.id)?.recapWaiting}
-                taskKey={task.key}
-                recapLink={false}
-              />
+              <QuestionCount kinds={totalKinds} approvals={totalKinds?.approvals} count={unansweredQuestions} title={questionTitle} />
             </button>
           ) : (
-            <QuestionCount kinds={totalKinds} approvals={totalKinds?.approvals} count={unansweredQuestions} title={questionTitle} recap={questionDetails?.get(task.id)?.recapWaiting} taskKey={task.key} recapLink={false} />
+            <QuestionCount kinds={totalKinds} approvals={totalKinds?.approvals} count={unansweredQuestions} title={questionTitle} />
           )}
         </div>
         <div className="mt-1 line-clamp-3 text-sm leading-snug font-medium">

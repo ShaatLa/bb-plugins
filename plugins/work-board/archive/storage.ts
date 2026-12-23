@@ -100,7 +100,7 @@ export function captureProject(
       .listTasks({ projectId })
       .sort((a, b) => a.id.localeCompare(b.id));
     // Local project preferences stay on this machine and are not part of the snapshot.
-    const { planFreeze: _localFreezeAlias, overview: _localOverview, maxPlanIterations: _localIterations, ownerLanguage: _localOwnerLanguage, notifyManagerOnPlanScopeChange: _localNotice, steerReviewerVerdicts: _localSteer, planExemptionPolicy: _localPolicy, requireRecapApproval: _localRecapGate, sessionRoleInstructions: _localRoleInstructions, leadIdleNotices = LEAD_IDLE_DEFAULTS.leadIdleNotices, leadIdleMinutes = LEAD_IDLE_DEFAULTS.leadIdleMinutes, ...archiveProject } = project;
+    const { planFreeze: _localFreezeAlias, maxPlanIterations: _localIterations, ownerLanguage: _localOwnerLanguage, notifyManagerOnPlanScopeChange: _localNotice, steerReviewerVerdicts: _localSteer, planExemptionPolicy: _localPolicy, sessionRoleInstructions: _localRoleInstructions, leadIdleNotices = LEAD_IDLE_DEFAULTS.leadIdleNotices, leadIdleMinutes = LEAD_IDLE_DEFAULTS.leadIdleMinutes, ...archiveProject } = project;
     // The stopped-lead settings need v47 and are written only when one differs from its default, so other snapshots keep their version.
     const leadIdle = leadIdleNotices !== LEAD_IDLE_DEFAULTS.leadIdleNotices || leadIdleMinutes !== LEAD_IDLE_DEFAULTS.leadIdleMinutes ? { leadIdleNotices, leadIdleMinutes } : null;
     // A check replaced across cards needs both ends in the archive and the v31 format; every other snapshot stays on v30.
@@ -121,7 +121,7 @@ export function captureProject(
     const roles = catalog !== null || projectThreads.some((thread) => thread.role !== null) || retiredLeads.length > 0;
     // A recorded plan exemption needs v33; the policy and the grants are local and never exported.
     const exemptions = exemptionRecordsForProject(bb.storage.database(), projectId);
-    // The Recap gate's facts on any plan need v34; the project switch is local and never exported.
+    // The Recap gate's facts on any plan need v34.
     const planStore = createPlanStore(bb.storage.database(), store.tasks);
     const plansByTask = planStore.captureProject(projectId);
     const contextPacks = contextPacksForProject(bb.storage.database(), projectId);
@@ -129,7 +129,7 @@ export function captureProject(
     // A held acknowledged Recap text on any plan needs v35; every other snapshot keeps its older version and carries no baseline field.
     const baselines = [...plansByTask.values()].some((plan) => plan.recapBaselineBody !== null);
     // Recap notes need v36 and are written only for a card that has some; every other snapshot keeps its older version.
-    const recapNotesByTask = createRecapNoteStore(bb.storage.database(), store.tasks).captureProject(projectId);
+    const recapNotesByTask = createRecapNoteStore(bb.storage.database()).captureProject(projectId);
     const recapNotes = recapNotesByTask.size > 0;
     // A card's staffing history needs v38 and is written only for a card that has some; every other snapshot keeps its older version.
     const staffingByTask = captureStaffingProject(bb.storage.database(), projectId);
@@ -574,7 +574,7 @@ export function restoreProject(
       }
     }
     // Recap notes exist from v34; older archives leave the local ones untouched, so the plan they replace must still hold their revisions.
-    const recapNotes = createRecapNoteStore(db, store.tasks);
+    const recapNotes = createRecapNoteStore(db);
     const recapNotesOf = (record: (typeof records)[number]) => (manifest.version >= RECAP_NOTES_ARCHIVE_VERSION ? record.recapNotes ?? [] : undefined);
     const localRecapNotes = (taskId: string) => archiveRecapNoteSchema.array().parse(recapNotes.capture(taskId));
     for (const record of records) if (recapNotesOf(record) !== undefined && localTaskIds.has(record.task.id) && !overwrite) {
@@ -681,7 +681,7 @@ export function restoreProject(
       // A plain import of one leaves an existing tracker's settings alone.
       ...(!currentProject || overwrite ? LEAD_IDLE_DEFAULTS : {}),
       ...manifestProject,
-      ...(currentProject ? {} : { ...snapshotArchiveSettings, strictPlanning: strictPlanning ?? "off", overview: strictPlanning ?? "off", planning: snapshotPlanning ?? (records.some((record) => record.plan) ? "optional" : "off"), ...(planningChangedAt === undefined ? {} : { planningChangedAt, planningPrevious }), planFlagsInitialized: planFlagsInitialized ?? false }),
+      ...(currentProject ? {} : { ...snapshotArchiveSettings, strictPlanning: strictPlanning ?? "off", planning: snapshotPlanning ?? (records.some((record) => record.plan) ? "optional" : "off"), ...(planningChangedAt === undefined ? {} : { planningChangedAt, planningPrevious }), planFlagsInitialized: planFlagsInitialized ?? false }),
       statuses: settledStatuses,
       nextTaskNumber: Math.max(
         manifest.project.nextTaskNumber,

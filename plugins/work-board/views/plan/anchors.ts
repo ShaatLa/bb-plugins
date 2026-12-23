@@ -1,6 +1,6 @@
 import { useEffect, useState, type RefObject } from "react";
 import { headingPath, type PlanHeading } from "../../shared/plan.js";
-import { ANCHOR_CONTEXT, buildAnchor, fold, type TextAnchor, type TextSpan } from "../../shared/plan-anchor.js";
+import { buildAnchor, type TextAnchor, type TextSpan } from "../../shared/plan-anchor.js";
 
 // DOM side of plan note anchoring. The anchor text is the plain text of the rendered body, that is, the text
 // nodes of the container in document order; the pure matching lives in shared/plan-anchor.ts.
@@ -10,10 +10,6 @@ import { ANCHOR_CONTEXT, buildAnchor, fold, type TextAnchor, type TextSpan } fro
  * plain text, so it is never quoted, never matched and never highlighted, and a selection that reaches into it makes no note.
  */
 export const NO_ANCHOR_ATTR = "data-wb-no-anchor";
-/** Inside a word-diffed block: a deleted run, and the label of an added run. A selection of current text may span them; its endpoints may not be in them. */
-export const INLINE_REMOVED_ATTR = "data-recap-inline-removed";
-export const INLINE_LABEL_ATTR = "data-recap-inline-label";
-const INLINE = `[${INLINE_REMOVED_ATTR}],[${INLINE_LABEL_ATTR}]`;
 /** Whether a node is, or is inside, no-anchor content. An element endpoint of a range (a container with an offset) is its own start of the lookup. */
 const noAnchor = (node: Node) => (node.nodeType === Node.ELEMENT_NODE ? (node as Element) : node.parentElement)?.closest(`[${NO_ANCHOR_ATTR}]`) != null;
 
@@ -26,9 +22,8 @@ export function textNodesOf(root: Node): Text[] {
 }
 
 /** Whether a range reaches into content that is not document text (see `NO_ANCHOR_ATTR`). */
-export function rangeTouchesNoAnchor(root: Element, range: Range, allowInlineRemoved = false): boolean {
+export function rangeTouchesNoAnchor(root: Element, range: Range): boolean {
   for (const element of root.querySelectorAll(`[${NO_ANCHOR_ATTR}]`)) {
-    if (allowInlineRemoved && element.closest(INLINE)) continue;
     if (range.intersectsNode(element)) return true;
   }
   return noAnchor(range.startContainer) || noAnchor(range.endContainer);
@@ -74,9 +69,9 @@ export interface SelectionAnchor {
 }
 
 /** The anchor of a selection made inside `root`; null when it reaches outside, is collapsed or blank. */
-export function anchorOfRange(root: Element, range: Range, elements: readonly (Element | null)[], headings: readonly PlanHeading[], allowInlineRemoved = false): SelectionAnchor | null {
+export function anchorOfRange(root: Element, range: Range, elements: readonly (Element | null)[], headings: readonly PlanHeading[]): SelectionAnchor | null {
   if (range.collapsed || !root.contains(range.startContainer) || !root.contains(range.endContainer)) return null;
-  if (rangeTouchesNoAnchor(root, range, allowInlineRemoved)) return null;
+  if (rangeTouchesNoAnchor(root, range)) return null;
   const start = textOffsetOf(root, range.startContainer, range.startOffset);
   const end = textOffsetOf(root, range.endContainer, range.endOffset);
   if (start === null || end === null) return null;
@@ -103,53 +98,6 @@ export function rangeOfSpan(root: Element, span: TextSpan): Range | null {
   range.setStart(from.node, from.offset);
   range.setEnd(to.node, to.offset);
   return range;
-}
-
-const occurrences = (text: string, part: string) => {
-  const at: number[] = [];
-  for (let found = text.indexOf(part); found !== -1; found = text.indexOf(part, found + 1)) at.push(found);
-  return at;
-};
-
-/**
- * A DOM range for folded characters [from, to) of `expected`, the text `root` is meant to show (the Recap's projection). The passage is
- * already placed there; this only finds where the page shows it. When the page shows exactly that text the positions carry over. A
- * Markdown construct that renders differently from its projection (an autolink, an entity, a reference link) breaks that equality
- * somewhere else in the text, so the passage is then found by its own surroundings: the span's exact context (both sides, or one intact
- * side) must pick out one occurrence in the projection and the same single occurrence on the page. A count of occurrences is no evidence:
- * a rendering can drop one occurrence and add another. With no such evidence nothing is mapped (null), and the page's own text never
- * decides which passage is meant.
- */
-export function rangeOfFolded(root: Element, expected: string, from: number, to: number): Range | null {
-  if (from < 0 || to > expected.length || from >= to) return null;
-  const shown = fold(textOf(root));
-  let at: number | null = null;
-  if (shown.folded === expected) at = from;
-  else {
-    const quote = expected.slice(from, to);
-    const before = expected.slice(Math.max(0, from - ANCHOR_CONTEXT), from);
-    const after = expected.slice(to, to + ANCHOR_CONTEXT);
-    const keeps = (text: string, index: number, sides: { before: boolean; after: boolean }) =>
-      (!sides.before || text.slice(Math.max(0, index - before.length), index) === before) && (!sides.after || text.slice(index + quote.length, index + quote.length + after.length) === after);
-    const mine = occurrences(expected, quote);
-    const here = occurrences(shown.folded, quote);
-    // A side with no text (the passage is at an edge) says nothing, so it is never used as evidence.
-    const tries = [
-      ...(before && after ? [{ before: true, after: true }] : []),
-      ...(before ? [{ before: true, after: false }] : []),
-      ...(after ? [{ before: false, after: true }] : []),
-    ];
-    const found = new Set<number>();
-    for (const sides of tries) {
-      const inProjection = mine.filter((index) => keeps(expected, index, sides));
-      const onPage = here.filter((index) => keeps(shown.folded, index, sides));
-      if (inProjection.length === 1 && onPage.length === 1) found.add(onPage[0]!);
-    }
-    // Two kinds of evidence that point at different places are no evidence either.
-    if (found.size === 1) at = [...found][0]!;
-  }
-  if (at === null || at + (to - from) > shown.offsets.length) return null;
-  return rangeOfSpan(root, { start: shown.offsets[at]!, end: shown.offsets[at + (to - from) - 1]! + 1 });
 }
 
 /** The plain text of the container, kept current while the editor renders into it. */

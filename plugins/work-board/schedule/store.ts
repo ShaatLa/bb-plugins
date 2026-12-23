@@ -240,7 +240,7 @@ export function cancelStart(db: Database, id: string, actor: string, reason?: st
 
 /**
  * The oldest due start becomes `launching`, or undefined; `skip` holds starts already handled in this pass. A cancel or change that committed first leaves nothing to claim.
- * `holds` names a reason a due start must keep waiting (the Recap gate): such a start is not claimed, costs no attempt and logs no event; its reason is only shown on it.
+ * `holds` names a reason a due start must keep waiting (a closed gate): such a start is not claimed, costs no attempt and logs no event; its reason is only shown on it.
  */
 export function claimDue(db: Database, now: string, skip: ReadonlySet<string> = new Set(), holds?: (start: ScheduledStart) => string | null): ScheduledStart | undefined {
   return db.transaction(() => {

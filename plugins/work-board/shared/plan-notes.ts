@@ -156,15 +156,7 @@ export function buildFeedbackMessage(input: {
 }
 
 /** The message that tells the agent the plan is approved. */
-/** What the lead is asked to write for the owner once its plan is approved in a project with strict planning. Work does not wait for it. */
-export function recapRequestLines(taskKey: string, afterScopeChange: boolean): string[] {
-  return [
-    ...(afterScopeChange ? ["The scope changed since the last approval: update the Overview for the new part."] : []),
-    `Write the Overview for the owner now: bb work-board plan recap ${taskKey} --file recap.md (what the owner gets and sees; out of scope; assumptions). If the project requires the owner's Approve, wait for that approval before starting executor, designer or QA work.`,
-  ];
-}
-
-export function buildApprovalMessage(input: { taskKey: string; version: number; by: string; note?: string | null; /** Set in a project with strict planning: asks for the Overview; true when the approval closes a scope change. */ recap?: { afterScopeChange: boolean } }): string {
+export function buildApprovalMessage(input: { taskKey: string; version: number; by: string; note?: string | null }): string {
   const note = input.note?.trim();
   return [
     `${input.taskKey} · plan v${input.version} approved by ${input.by}`,
@@ -172,7 +164,6 @@ export function buildApprovalMessage(input: { taskKey: string; version: number; 
     `Start the work as planned. The approved plan is v${input.version}: any new version returns it to draft and needs a new review.`,
     `Plan: ${taskPlanMarkdownLink(input.taskKey)}`,
     ...(note ? ["", `Note from ${input.by}: ${note}`] : []),
-    ...(input.recap ? ["", ...recapRequestLines(input.taskKey, input.recap.afterScopeChange)] : []),
   ].join("\n");
 }
 

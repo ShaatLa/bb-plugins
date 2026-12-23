@@ -50,7 +50,7 @@ import { useTasksRefresh } from "../../shell/refresh.js";
 import { TasksEditor } from "../../editor/tasks-editor.js";
 import { TaskActivity } from "../activity/task-activity.js";
 import { QuestionsSection } from "./questions";
-import { QuestionCount, RecapRequest, useQuestionCounts } from "../../components/question-count";
+import { QuestionCount, useQuestionCounts } from "../../components/question-count";
 import { AttachmentsGrid, Lightbox, uploadAttachment } from "./attachments.js";
 import {
   createDescriptionSaver,
@@ -261,29 +261,23 @@ function SubTasksSection({
       {task.type === "epic" ? (
         <h2 className="mb-2 text-sm font-semibold">Tasks in this epic</h2>
       ) : null}
-      {subtasks.map((subtask) => {
-        const recapWaiting = questionCounts.details?.get(subtask.id)?.recapWaiting;
-        return (
-          // The recap link sits beside the row button: a link must not be nested in a button.
-          <div key={subtask.id} className="flex items-center border-b border-border-hairline hover:bg-state-hover">
-            <button
-              type="button"
-              className="flex h-8 min-w-0 flex-1 items-center gap-2 px-0.5 text-left text-sm"
-              title={statusLabel(subtask.status)}
-              onClick={() => navigation.go({ kind: "task", taskKey: subtask.key })}
-            >
-              <StatusIcon projectId={subtask.projectId} status={subtask.status} />
-              <span className="shrink-0 text-xs text-muted-foreground">
-                {subtask.key}
-              </span>
-              <span className="min-w-0 flex-1 truncate">{subtask.title}</span>
-              {subtask.archivedAt ? <span className="text-xs text-muted-foreground">Archived</span> : null}
-              <QuestionCount count={questionCounts.data?.get(subtask.id)} approvals={questionCounts.details?.get(subtask.id)?.planApproval ? 1 : 0} recap={recapWaiting} taskKey={subtask.key} recapLink={false} />
-            </button>
-            {recapWaiting ? <RecapRequest taskKey={subtask.key} /> : null}
-          </div>
-        );
-      })}
+      {subtasks.map((subtask) => (
+        <button
+          key={subtask.id}
+          type="button"
+          className="flex h-8 w-full min-w-0 items-center gap-2 border-b border-border-hairline px-0.5 text-left text-sm hover:bg-state-hover"
+          title={statusLabel(subtask.status)}
+          onClick={() => navigation.go({ kind: "task", taskKey: subtask.key })}
+        >
+          <StatusIcon projectId={subtask.projectId} status={subtask.status} />
+          <span className="shrink-0 text-xs text-muted-foreground">
+            {subtask.key}
+          </span>
+          <span className="min-w-0 flex-1 truncate">{subtask.title}</span>
+          {subtask.archivedAt ? <span className="text-xs text-muted-foreground">Archived</span> : null}
+          <QuestionCount count={questionCounts.data?.get(subtask.id)} approvals={questionCounts.details?.get(subtask.id)?.planApproval ? 1 : 0} />
+        </button>
+      ))}
       {adding && surfaceMode === "owner" && !task.archivedAt ? (
         <div className="border-b border-border-hairline px-0.5" onBlur={(event) => {
           if (!title.trim() && !event.currentTarget.contains(event.relatedTarget as Node | null)) setAdding(false);

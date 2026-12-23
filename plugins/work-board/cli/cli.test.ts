@@ -420,7 +420,7 @@ describe("bb work-board CLI", () => {
       expect(stdout(await config("get", "autoArchiveAfterDays"))).toBe("autoArchiveAfterDays=off");
       expect(stdout(await config("set", "autoArchiveAfterDays", "14"))).toBe("autoArchiveAfterDays=14");
       // Removed settings still read, so older scripts do not fail; they are not listed and cannot be written.
-      for (const key of ["staleIdleMinutes", "statusNotifications"]) {
+      for (const key of ["staleIdleMinutes", "statusNotifications", "overview", "requireRecapApproval"]) {
         expect(stdout(await config("get", key))).toBe(`${key}=null`);
         expect(JSON.parse(stdout(await config("get", key, "--json"))).values).toEqual({ [key]: null });
         expect((await config("set", key, "off")).exitCode).toBe(1);

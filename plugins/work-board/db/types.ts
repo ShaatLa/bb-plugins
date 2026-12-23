@@ -40,14 +40,12 @@ export interface Project {
   archiveThreadsOnClose?: ProjectContract["archiveThreadsOnClose"];
   strictPlanning?: ProjectContract["strictPlanning"];
   planFreeze?: ProjectContract["planFreeze"];
-  overview?: ProjectContract["overview"];
   maxPlanIterations?: ProjectContract["maxPlanIterations"];
   ownerLanguage?: ProjectContract["ownerLanguage"];
   archiveReviewerOnApproval?: ProjectContract["archiveReviewerOnApproval"];
   notifyManagerOnPlanScopeChange?: ProjectContract["notifyManagerOnPlanScopeChange"];
   steerReviewerVerdicts?: ProjectContract["steerReviewerVerdicts"];
   planExemptionPolicy?: ProjectContract["planExemptionPolicy"];
-  requireRecapApproval?: ProjectContract["requireRecapApproval"];
   sessionRoleInstructions?: ProjectContract["sessionRoleInstructions"];
   planning?: ProjectContract["planning"];
   planFlagsInitialized?: boolean;
@@ -204,7 +202,6 @@ export interface UpdateProjectInput {
   archiveThreadsOnClose?: ProjectContract["archiveThreadsOnClose"];
   strictPlanning?: ProjectContract["strictPlanning"];
   planFreeze?: ProjectContract["planFreeze"];
-  overview?: ProjectContract["overview"];
   maxPlanIterations?: ProjectContract["maxPlanIterations"];
   ownerLanguage?: ProjectContract["ownerLanguage"];
   archiveReviewerOnApproval?: ProjectContract["archiveReviewerOnApproval"];
@@ -212,7 +209,6 @@ export interface UpdateProjectInput {
   steerReviewerVerdicts?: ProjectContract["steerReviewerVerdicts"];
   dodEnabled?: "on" | "off";
   planExemptionPolicy?: ProjectContract["planExemptionPolicy"];
-  requireRecapApproval?: ProjectContract["requireRecapApproval"];
   sessionRoleInstructions?: ProjectContract["sessionRoleInstructions"];
   planning?: ProjectContract["planning"];
   name?: string;

@@ -10,7 +10,7 @@
 import { randomUUID } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { workerAttachmentSql } from "../activity/qualification";
-import { UNANSWERED_QUESTION, RECAP_WAITING } from "../db/waiting-on-owner";
+import { UNANSWERED_QUESTION } from "../db/waiting-on-owner";
 import { COMMIT_WATCH } from "../git-sync/commit-watch";
 import { isClosedIn, isDoneIn } from "../db/status-sql";
 import { LEAD_MANAGER_TAIL, LEAD_REMINDER_TAIL } from "../notices/lead-idle-text";
@@ -55,7 +55,6 @@ export function leadCards(db: Database, trackerId: string, nowMs = Date.now()): 
        AND NOT EXISTS (SELECT 1 FROM task_dependencies d JOIN tasks b ON b.id=d.blocking_task_id WHERE d.task_id=t.id AND NOT ${isDoneIn("b")})
        AND NOT EXISTS (SELECT 1 FROM task_pauses w WHERE w.task_id=t.id AND w.applied=1 AND (w.until IS NULL OR w.until > ?))
        AND NOT EXISTS (SELECT 1 FROM task_plans pl WHERE pl.task_id=t.id AND pl.state='in_review' AND COALESCE(pl.reviewer_kind,'owner')='owner')
-       AND NOT ${RECAP_WAITING}
        AND NOT EXISTS (SELECT 1 FROM commit_watches c WHERE c.task_id=t.id AND c.stopped IS NULL AND c.reported IS NULL AND c.registered_at > ?)
        -- A running check of a linked open PR wakes the lead when it ends. An old snapshot and a required check that never reported are not one.
        AND NOT EXISTS (SELECT 1 FROM task_pr_links l JOIN git_pr_snapshots s ON s.project_id=t.project_id AND s.identity=l.identity JOIN json_each(s.payload,'$.checks') k

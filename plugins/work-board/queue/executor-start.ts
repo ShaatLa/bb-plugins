@@ -5,7 +5,6 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
 import { publishCommentsChanged, publishTasksChanged } from "../api";
 import { delegateToExistingThread, recordExistingDispatch } from "../delegate";
-import { assertRecapGateOpen } from "../plans/recap-gate";
 import { cardComment, SURFACE_AFTER_MS } from "../notices/once";
 import { activeStart, cardFacts, unfinishedPredecessors } from "../schedule/store";
 import type { QueueStartInfo } from "../shared/contract";
@@ -47,13 +46,11 @@ export interface AutoStart { recheck(): string | null; revalidate(): Promise<{ r
 export const UNREAD_CLEARS = "a cleared background signal has to be read again before a new start";
 
 /** The claim, in one transaction: the refusals are read again and the row is inserted `sending`; the indexes make a second claim fail whoever it comes from. */
-function claim(db: Database, tasks: TasksApiStore["tasks"], input: { taskId: string; actor: string; expect?: StartExpectation | undefined; auto?: AutoStart | undefined }, limited: { facts?: WorkFacts; verified?: boolean } = {}): QueueStartRow {
+function claim(db: Database, input: { taskId: string; actor: string; expect?: StartExpectation | undefined; auto?: AutoStart | undefined }, limited: { facts?: WorkFacts; verified?: boolean } = {}): QueueStartRow {
   return db.transaction(() => {
     const card = cardFacts(db, input.taskId);
     if (!card) throw new Error("Task not found");
     if (card.archived || card.closed) throw new Error(`${card.key} is closed or archived; a closed card cannot be started`);
-    // Nothing is claimed for a card the owner's Recap approval still holds back: no row, no attempt.
-    assertRecapGateOpen(db, tasks, card.id);
     const place = rowOf(db, card.id);
     if (!place || place.thread_id === START_QUEUE) throw new Error(`${card.key} is not queued for a lead`);
     if (input.expect && (place.thread_id !== input.expect.threadId || (currentStay(db, card.id)?.stay ?? null) !== input.expect.stay)) {
@@ -115,7 +112,7 @@ export async function startQueuedCard(bb: BbPluginApi, store: TasksApiStore, inp
   // The last host reads before the claim (the claim itself reads only Work Board's own records, with nothing awaited between).
   const stale = input.auto ? await input.auto.revalidate() : null;
   if (stale) throw new AutoSelectionChanged(stale.reason, stale.stop);
-  const row = claim(db, store.tasks, { ...input, expect }, facts);
+  const row = claim(db, { ...input, expect }, facts);
   publishTasksChanged(bb, row.task_id, row.project_id);
   const progress = { stage: "before" as "before" | "sending" | "sent" };
   try {

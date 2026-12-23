@@ -1,10 +1,9 @@
 import { PluginCliError, cliCommand, type BbPluginApi, type PluginCliContext, type PluginCliResult } from "@get-bb/plugin-sdk";
 import type { createPlanReviewFlow, registerHandlers } from "../api";
-import { PLAN_BATCH_MAX_BYTES, PLAN_EDIT_KINDS, planBatchEditsSchema, planReviewerInputSchema, tasksRpcContract, type PlanAuthor, type PlanRecap, type SaveTaskPlanInput, type Task } from "../shared/contract";
-import { getSection, recapAdvisory } from "../shared/plan";
+import { PLAN_BATCH_MAX_BYTES, PLAN_EDIT_KINDS, planBatchEditsSchema, planReviewerInputSchema, tasksRpcContract, type PlanAuthor, type SaveTaskPlanInput, type Task } from "../shared/contract";
+import { getSection } from "../shared/plan";
 import { noticeSentence } from "../plans/scope-notice";
 import { PLAN_MECHANICAL_HINT } from "../plans/iteration-limit";
-import { buildRecapNotesBlock, orderRecapNotes, parseRecapNoteNumber, recapNoteLabel, recapNotesHandoffLines } from "../shared/recap-notes";
 import { iterationHoldInstruction, buildFeedbackBody, noteLabel, orderNotes, parseNoteNumber, PLAN_NOTE_KINDS, renderNote } from "../shared/plan-notes";
 import { taskPlanMarkdownLink } from "../shared/task-link";
 import { oneLine, table } from "./format";
@@ -35,16 +34,6 @@ export interface PlanCliDeps {
 
 const MAX_VERSION = 1_000_000;
 const lines = (added: number, removed: number) => `+${added} −${removed} lines`;
-/** Where the owner is with the Recap: approved (read, in a project without the gate), asked for changes, changed since he decided, or not decided yet. */
-const recapStateText = (recap: PlanRecap) => {
-  if (!recap.body) return "none";
-  if (recap.changesRequested?.revision === recap.revision) return `the owner asked for changes: ${recap.changesRequested.comment}`;
-  if (recap.refreshRequired) return "owed a refresh after a scope change: save a new Overview";
-  const verb = recap.approvalRequired ? "approved" : "read";
-  if (recap.approved) return `${verb} by ${recap.acknowledgedBy} · ${recap.acknowledgedAt}`;
-  return recap.acknowledgedAt ? `changed since the owner ${verb} it` : `not ${verb} by the owner yet`;
-};
-
 export function planCommands(deps: PlanCliDeps) {
   const { bb, domain, review, guard, resolveTask, resolveClientHostId, readTextOption, taskAuthor } = deps;
   const common = { json: deps.jsonOption };
@@ -120,9 +109,8 @@ export function planCommands(deps: PlanCliDeps) {
     // Printed only for a move that was committed with this save.
     // A defect fix of a frozen plan goes back to review as the diff from its approved version.
     const defect = result.defectFixOf === null ? "" : `\nSubmit it for review of the diff from v${result.defectFixOf}: bb work-board plan submit ${task.key} [--reviewer <thread>]`;
-    // A scope change is saved; the review is a full one, and the lead updates the Recap after the approval.
-    const scopeOverview = result.plan.recap !== null;
-    const scope = result.scopeChange ? `\nScope change of approved v${result.plan.approvedVersion} saved. It needs a full review: bb work-board plan submit ${task.key} [--reviewer <thread>]${scopeOverview ? "; after the approval, update the Overview for the owner" : ""}. ${noticeSentence(result.scopeChange.notice)}` : "";
+    // A scope change is saved; the review is a full one.
+    const scope = result.scopeChange ? `\nScope change of approved v${result.plan.approvedVersion} saved. It needs a full review: bb work-board plan submit ${task.key} [--reviewer <thread>]. ${noticeSentence(result.scopeChange.notice)}` : "";
     return input.options.json ? JSON.stringify({ plan: result.plan, version, movedTo: result.movedTo, approvedVersion: result.plan.approvedVersion, ...(result.scopeChange ? { notice: result.scopeChange.notice } : {}) }) : `${result.movedTo ? `${summary}\n${task.key} moved to ${result.movedTo.label}` : summary}${defect}${scope}`;
   }
 
@@ -165,14 +153,11 @@ export function planCommands(deps: PlanCliDeps) {
         "  bb work-board plan edit KEY --find-file PATH --replace-file PATH --base-version N --summary TEXT",
         "  bb work-board plan edit KEY --edits-file edits.json --base-version N --summary TEXT   (1-32 edits as one version; see plan edit --help)",
         "  bb work-board plan restore KEY --version N --base-version N --summary TEXT",
-        "  bb work-board plan recap KEY [--file PATH | --body TEXT | --clear]   (strict planning: the Overview for the owner, a field of the plan; no version, any state; no input prints it)",
         "  bb work-board plan log KEY",
         "  bb work-board plan diff KEY [--from N] [--to M]",
         "  bb work-board plan submit KEY --reviewer owner|thr_x [--dedicated-reviewer]   (owner only when the user asked to approve the plan; spawn a fresh reviewer thread for the review and pass the flag, and it is archived after it approves)",
         "  bb work-board plan notes KEY [--all]",
         "  bb work-board plan reply KEY N1 --body TEXT [--addressed]",
-        "  bb work-board plan recap-notes KEY [--all] [--json]   (the owner's notes on the Overview, in Overview order)",
-        "  bb work-board plan recap-reply KEY R1 --body TEXT [--addressed] [--json]",
         "  bb work-board plan reviews KEY",
         "Reviewer commands, from the reviewer thread only (every one takes --version N, the version you read):",
         '  bb work-board plan note KEY --version N --body TEXT [--quote TEXT [--section HEADING]] [--kind comment|remove|general]',
@@ -182,7 +167,7 @@ export function planCommands(deps: PlanCliDeps) {
         "  bb work-board plan reopen KEY N1 … --version N",
         "  bb work-board plan approve KEY --version N [--note TEXT]",
       ].join("\n"),
-      positionals: [{ name: "subcommand", description: "show, set, edit, restore, recap, log, diff, submit, notes, reply, recap-notes, recap-reply, reviews, note, feedback, dismiss, resolve, reopen or approve", variadic: true }],
+      positionals: [{ name: "subcommand", description: "show, set, edit, restore, log, diff, submit, notes, reply, reviews, note, feedback, dismiss, resolve, reopen or approve", variadic: true }],
       options: common,
       run(input) {
         const [subcommand] = input.positionals.subcommand;
@@ -220,14 +205,11 @@ export function planCommands(deps: PlanCliDeps) {
             }
           }
           if (input.options.json)
-            return JSON.stringify({ taskKey: task.key, recapWarning: recapAdvisory(task.key, plan), plan: { ...plan, requested: undefined }, requested: { ...plan.requested, body: undefined }, section: input.options.section ?? null, body: text });
+            return JSON.stringify({ taskKey: task.key, plan: { ...plan, requested: undefined }, requested: { ...plan.requested, body: undefined }, section: input.options.section ?? null, body: text });
           const historical = plan.requested.version !== plan.version;
-          const recap = plan.recap;
-          const missing = recapAdvisory(task.key, plan);
           return [
             `Plan v${plan.version} · ${plan.state}${plan.paused ? (plan.pausedOnOracle ? " · waiting for Oracle" : " · waiting for the owner's decision") : ""} · updated ${plan.updatedAt} by ${plan.updatedBy.name}${plan.noteCounts.open ? ` · ${plan.noteCounts.open} open note${plan.noteCounts.open === 1 ? "" : "s"}` : ""}`,
             `Next edit: --base-version ${plan.version}`,
-            ...(recap ? [missing ?? `Overview r${recap.revision}: ${recapStateText(recap)}`] : []),
             ...(historical ? [`Showing historical v${plan.requested.version} (${plan.requested.summary}); do not use it as a base version`] : []),
             ...(input.options.section !== undefined ? [`Section: ${input.options.section}`] : []),
             "",
@@ -306,39 +288,6 @@ export function planCommands(deps: PlanCliDeps) {
       },
       run(input, ctx) {
         return guard(() => save(input, ctx, () => ({ op: "restore", restoreVersion: input.options.version })));
-      },
-    }),
-    "plan recap": cliCommand({
-      summary: "Strict planning: set, print or clear the plan's Overview (what the owner gets and sees, scope limits, assumptions). Use short Markdown headings, sentences or bullets, and inline code for paths and commands. Skip tables.",
-      description: "Edit the Overview in place: change only what changed and keep the rest word for word.",
-      positionals: [deps.keyPositional],
-      options: {
-        file: { type: "string", placeholder: "path", description: "Markdown file with the Overview, at most 4 KB" },
-        body: { type: "string", description: "The Overview as text, at most 4 KB" },
-        clear: { type: "boolean", description: "Remove the Overview" },
-        machine: deps.machineOption,
-        ...common,
-      },
-      constraints: [{ kind: "at-most-one", options: ["file", "body", "clear"] }],
-      run(input, ctx) {
-        return guard(async () => {
-          const task = await resolveTask(domain, input.positionals["key-or-id"]);
-          if (input.options.file === undefined && input.options.body === undefined && !input.options.clear) {
-            const { plan } = tasksRpcContract.getTaskPlan.output.parse(await domain.getTaskPlan({ taskId: task.id }));
-            if (!plan) return input.options.json ? JSON.stringify({ taskKey: task.key, recap: null }) : fail(noPlan(task.key), "plan_not_found");
-            if (input.options.json) return JSON.stringify({ taskKey: task.key, recap: plan.recap, recapWarning: recapAdvisory(task.key, plan) });
-            if (!plan.recap?.body) return recapAdvisory(task.key, plan) ?? `${task.key} has no Overview`;
-            return `Overview r${plan.recap.revision} by ${plan.recap.updatedBy} · ${plan.recap.updatedAt} · ${recapStateText(plan.recap)}\n\n${plan.recap.body}`;
-          }
-          const text = input.options.clear ? null : await body(ctx, input.options.machine, input.options.file, input.options.body);
-          const result = unwrap(tasksRpcContract.setPlanRecap.output.parse(await domain.setPlanRecap({ taskId: task.id, body: text ?? null, author: authorOf(ctx), includeRewriteWarning: true })));
-          if (input.options.json) return JSON.stringify({ plan: result.plan, revision: result.revision, ...(result.rewriteWarning ? { rewriteWarning: result.rewriteWarning } : {}) });
-          const success = `${task.key} Overview ${input.options.clear ? "cleared" : "saved"} as r${result.revision}`;
-          const warning = result.rewriteWarning;
-          if (!warning) return success;
-          const omitted = warning.additionalParagraphCount ? ` (and ${warning.additionalParagraphCount} more)` : "";
-          return `${success}\nCompared with acknowledged r${warning.baselineRevision}, ${warning.changedWordPercent}% of the new text's words are outside verbatim aligned blocks. Paragraphs ${warning.paragraphs.join(", ")}${omitted} may have been reworded. Keep unchanged paragraphs word for word. A paragraph whose content really changed may be rewritten. If the rewrite was incidental, resubmit with bb work-board plan recap ${task.key} --file PATH.`;
-        });
       },
     }),
     "plan exemption": cliCommand({
@@ -500,50 +449,6 @@ export function planCommands(deps: PlanCliDeps) {
         });
       },
     }),
-    "plan recap-notes": cliCommand({
-      summary: "The owner's notes on the Overview: the sent and answered ones by default (the ones to answer), in Overview order, with quote, kind and text",
-      positionals: [deps.keyPositional],
-      options: {
-        all: { type: "boolean", description: "Every note with its state and your reply: drafts and resolved ones too" },
-        ...common,
-      },
-      run(input) {
-        return guard(async () => {
-          const task = await resolveTask(domain, input.positionals["key-or-id"]);
-          const { plan } = tasksRpcContract.getTaskPlan.output.parse(await domain.getTaskPlan({ taskId: task.id }));
-          const { notes, revision } = tasksRpcContract.listRecapNotes.output.parse(await domain.listRecapNotes({ taskId: task.id }));
-          // The default is what the session answers: sent notes, and answered ones it may still reply to. `--all` adds drafts and resolved ones.
-          const wanted = input.options.all ? notes : notes.filter((note) => note.state === "sent" || note.state === "addressed");
-          const ordered = orderRecapNotes(wanted, plan?.recap?.body ?? "");
-          if (input.options.json) return JSON.stringify({ taskKey: task.key, revision, notes: ordered.map(({ note, placement }) => ({ ...note, placement })) });
-          if (ordered.length === 0) return input.options.all ? `${task.key} Overview has no notes` : `${task.key} Overview has no open notes`;
-          const detail = input.options.all === true || ordered.some(({ note }) => note.state === "addressed");
-          return [buildRecapNotesBlock({ taskKey: task.key, revision, notes: ordered, detail, full: true }), "", ...recapNotesHandoffLines(task.key)].join("\n");
-        });
-      },
-    }),
-    "plan recap-reply": cliCommand({
-      summary: "Answer one of the owner's Overview notes sent to you; --addressed marks it done in the current Overview revision",
-      positionals: [deps.keyPositional, { name: "note", description: "Note number, for example R1", required: true }],
-      options: {
-        body: { type: "string", required: true, description: "What changed, or why not" },
-        addressed: { type: "boolean", description: "The current Overview revision answers this note" },
-        json: deps.jsonOption,
-      },
-      run(input, ctx) {
-        return guard(async () => {
-          const task = await resolveTask(domain, input.positionals["key-or-id"]);
-          const number = parseRecapNoteNumber(input.positionals.note);
-          if (number === null) return fail(`"${input.positionals.note}" is not an Overview note number; use R1, R2 … as printed by \`bb work-board plan recap-notes ${task.key}\``, "invalid_value");
-          const result = unwrap(
-            tasksRpcContract.replyRecapNote.output.parse(await domain.replyRecapNote({ taskId: task.id, number, body: input.options.body, addressed: input.options.addressed === true, author: authorOf(ctx) })),
-          );
-          return input.options.json
-            ? JSON.stringify({ note: result.note })
-            : oneLine(`${task.key} ${recapNoteLabel(number)} answered${result.note.state === "addressed" ? ` · addressed in r${result.note.addressedInRevision}` : " · not marked addressed"}`);
-        });
-      },
-    }),
     "plan reviews": cliCommand({
       summary: "The review attempts of the plan: version, reviewer thread, outcome and dates",
       positionals: [deps.keyPositional],
@@ -636,21 +541,6 @@ export function planCommands(deps: PlanCliDeps) {
         }),
       ]),
     ),
-    "plan acknowledge-recap": cliCommand({
-      summary: "Owner: mark the current Overview of the plan as read (agents cannot; the owner does it in the Plan card)",
-      hidden: true,
-      positionals: [deps.keyPositional],
-      options: { revision: { type: "integer", min: 1, max: MAX_VERSION, required: true, placeholder: "N", description: "The Overview revision you read" }, json: deps.jsonOption },
-      run(input, ctx) {
-        return guard(async () => {
-          const author = authorOf(ctx);
-          if (author.kind === "agent") return fail("Only the owner can approve the Overview, in the Plan card", "owner_only");
-          const task = await resolveTask(domain, input.positionals["key-or-id"]);
-          const result = unwrap(tasksRpcContract.acknowledgePlanRecap.output.parse(await domain.acknowledgePlanRecap({ taskId: task.id, revision: input.options.revision, author })));
-          return input.options.json ? JSON.stringify({ plan: result.plan }) : `${task.key} Overview r${input.options.revision} ${result.plan.recap?.approvalRequired ? "approved" : "read"}`;
-        });
-      },
-    }),
     "plan approve": cliCommand({
       summary: "Reviewer: approve the plan; refused while any reviewer note is a draft or unresolved",
       positionals: [deps.keyPositional],

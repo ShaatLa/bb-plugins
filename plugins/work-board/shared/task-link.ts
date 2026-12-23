@@ -13,9 +13,6 @@ export function taskPlanHref(key: string): string {
   return `${taskHref(key)}/plan`;
 }
 
-/** What the owner is waited on for while the Recap of an approved plan is not read yet. */
-export const RECAP_WAITING_REASON = "Read the Overview";
-
 /** Inline chat link for a task's plan, e.g. [EXA-12 plan](/plugins/work-board/work-board/task/EXA-12/plan). */
 export function taskPlanMarkdownLink(key: string): string {
   return `[${key} plan](${taskPlanHref(key)})`;

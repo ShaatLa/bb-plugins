@@ -288,10 +288,6 @@ describe("a stopped lead", () => {
     for (const [task, kind] of [[inReview, "owner"], [sessionReview, "thread"]] as const)
       f.db.prepare("INSERT INTO task_plans(task_id,format,version,body,state,updated_at,author_kind,author_name,reviewer_kind) VALUES (?,'markdown',1,'Plan','in_review',?,'agent','Agent',?)")
         .run(task.id, new Date(T0).toISOString(), kind);
-    const overview = f.card("Owner Overview unread");
-    f.db.prepare("UPDATE projects SET overview='on' WHERE id=?").run(f.project.id);
-    f.db.prepare("INSERT INTO task_plans(task_id,format,version,body,state,updated_at,author_kind,author_name,approved_version,recap_body,recap_revision) VALUES (?,'markdown',1,'Plan','approved',?,'agent','Agent',1,'Overview',1)")
-      .run(overview.id, new Date(T0).toISOString());
     expect(leadCards(f.db, f.project.id).map((card) => card.id)).toEqual([sessionReview.id]);
   });
 

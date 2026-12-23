@@ -32,9 +32,7 @@ const SETTINGS = {
   planning: { subject: "planning is changed", schema: planningSchema },
   maxPlanIterations: { subject: "the plan iteration limit is changed", schema: maxPlanIterationsSchema },
   planExemptionPolicy: { subject: "the plan exemption policy is changed", schema: planExemptionPolicySchema },
-  requireRecapApproval: { subject: "requiring the owner's Approve on the Overview is changed", schema: archiveSettingSchema },
   planFreeze: { subject: "plan freeze is turned off", schema: archiveSettingSchema },
-  overview: { subject: "the Overview is turned off", schema: archiveSettingSchema },
   strictPlanning: { subject: "strict planning is turned off", schema: archiveSettingSchema },
   [TRIAGE_KEY]: { subject: "triage is turned off", schema: archiveSettingSchema },
   autoPause: { subject: "automatic pause is turned on", schema: archiveSettingSchema },
@@ -52,7 +50,7 @@ export const isManagerSetting = (key: string) => settingOf(key) !== undefined;
 
 /** The directions every agent keeps: turning a plan gate on, and automatic pause off. */
 export function openToAgents(key: string, value: unknown): boolean {
-  if (key === "planFreeze" || key === "overview" || key === "strictPlanning" || key === TRIAGE_KEY) return value !== "off";
+  if (key === "planFreeze" || key === "strictPlanning" || key === TRIAGE_KEY) return value !== "off";
   return key === "autoPause" && value === "off";
 }
 
@@ -140,10 +138,8 @@ function priorOf(bb: BbPluginApi, store: TasksApiStore, projectId: string, key: 
     case "planning": return project.planning ?? "off";
     case "maxPlanIterations": return project.maxPlanIterations ?? null;
     case "planExemptionPolicy": return project.planExemptionPolicy ?? "off";
-    case "requireRecapApproval": return project.requireRecapApproval ?? "off";
     case "planFreeze": return project.planFreeze ?? "off";
-    case "overview": return project.overview ?? "off";
-    case "strictPlanning": return { planFreeze: project.planFreeze ?? "off", overview: project.overview ?? "off" };
+    case "strictPlanning": return { planFreeze: project.planFreeze ?? "off" };
     case "triage": return triageEnabled(db, projectId) ? "on" : "off";
     case "autoPause": return pauseMode(db, projectId);
     case "queueMode": return queueMode(db, projectId);

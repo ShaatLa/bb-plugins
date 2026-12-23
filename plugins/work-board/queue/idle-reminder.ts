@@ -52,7 +52,7 @@ function candidates(db: Database, projectId: string, nowIso: string): { executor
   }
   const start = autoDispatchEnabled(db, projectId)
     ? undefined
-    : startQueueCards(db, projectId).find((card) => !card.blockedBy.length && !card.scheduledAt && !card.recapHold && !isHeld(db, card.taskId, nowIso));
+    : startQueueCards(db, projectId).find((card) => !card.blockedBy.length && !card.scheduledAt && !isHeld(db, card.taskId, nowIso));
   return { executors, ...(start ? { start } : {}) };
 }
 

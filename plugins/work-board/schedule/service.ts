@@ -10,7 +10,6 @@ import { publishCommentsChanged, publishTasksChanged } from "../api";
 import { DelegationError, agentTarget, dispatchToTarget, attachThread, presetSpawnEnvironment, presetTarget, publishThreadsChanged, type DispatchTarget } from "../delegate";
 import { cardComment, createOnceNotices, type NoticeRow, type Why } from "../notices/once";
 import { startQueuedCard, resolveQueueStart } from "../queue/executor-start";
-import { RecapGateRefusal, recapGateHold } from "../plans/recap-gate";
 import { currentStay, managerOf, rowOf, START_QUEUE } from "../queue/store";
 import { inspectStartEligibility, removeStartedStartQueueCard, requireWaitingForStart } from "../queue/start-eligibility";
 import type { tasksRpcContract, ScheduledStartInfo, StartAgent } from "../shared/contract";
@@ -32,24 +31,6 @@ type Names = "scheduleStart" | "startNow" | "resolveQueueStart" | "changeSchedul
 export const DEFAULT_START_ARGS = "--card {key} --role impl";
 /** A policy that stays unreadable this long after the start time ends the attempt. */
 export const POLICY_GIVE_UP_MS = 30 * 60_000;
-
-const RECAP_GATED_BUILDER_ROLES = new Set(["executor", "designer", "qa"]);
-const builderRoleOf = (args: readonly string[]): string | undefined => {
-  const separator = args.indexOf("--");
-  const named = separator < 0 ? args : args.slice(0, separator);
-  for (let index = named.length - 1; index >= 0; index--) {
-    const arg = named[index]!;
-    if (arg === "--role") return named[index + 1];
-    if (arg.startsWith("--role=")) return arg.slice("--role=".length);
-  }
-  return undefined;
-};
-/** A preset, agent or roleless builder launch is treated as executor work. An explicit builder role follows Spawn Gate's exact keys. */
-export function recapHoldOf(db: Database, tasks: TasksApiStore["tasks"], start: Pick<ScheduledStart, "mode" | "builderArgs" | "taskId">): string | null {
-  const role = start.mode === "spawn_gate" ? builderRoleOf(start.builderArgs ?? []) : undefined;
-  if (role && !RECAP_GATED_BUILDER_ROLES.has(role)) return null;
-  return recapGateHold(db, tasks, start.taskId);
-}
 
 export function startArgsSetting(db: Database, projectId: string): string {
   return db.prepare<[string], { args: string }>("SELECT args FROM scheduled_start_settings WHERE project_id=?").get(projectId)?.args ?? DEFAULT_START_ARGS;
@@ -171,8 +152,6 @@ export function scheduleHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<Pl
       const parentThreadId = await parentFor(actor, card.projectId);
       // Nothing is stored before the builder or the agent catalog accepts the launch.
       const launchSpec = await prepare(input, ctx, parentThreadId, true);
-      const held = recapHoldOf(db, store.tasks, { mode: launchSpec.mode, builderArgs: launchSpec.mode === "spawn_gate" ? launchSpec.args : null, taskId });
-      if (held) throw new Error(held);
       // With a limit on, a Spawn Gate start needs Spawn Gate's fresh capability: the slot is reserved by Spawn Gate itself, never by Work Board.
       const gated = launchSpec.mode === "spawn_gate" && getLimit(db, card.projectId).limit !== null;
       if (gated && !(await readGateCapability(bb)).ok) throw new PluginCliError(SPAWN_GATE_HOLD, { code: LIMIT_CODE });
@@ -184,9 +163,6 @@ export function scheduleHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<Pl
           throw new Error(`${card.key} changed while checking the queue; try again`);
         // A card that was in no queue when the start was chosen is not started on that choice once it has been queued for a lead.
         if (!queued && rowOf(db, taskId)) throw new Error(`${card.key} was queued while the start was prepared; try again`);
-        // The reads above took time: the Overview gate is read again here, in the transaction that claims the start.
-        const stillHeld = recapHoldOf(db, store.tasks, { mode: launchSpec.mode, builderArgs: launchSpec.mode === "spawn_gate" ? launchSpec.args : null, taskId });
-        if (stillHeld) throw new Error(stillHeld);
         // A card that needs a new project slot is refused here, in the transaction that would claim the start, before anything launches.
         if (gated) precheckGateStart(db, { taskId, ...limited }); else admit(db, { taskId, path: "manual start", actor, ...limited });
         return claimManualStart(db, { taskId, startAt: new Date().toISOString(), launch: launchSpec, setter: actor, parentThreadId });
@@ -376,11 +352,8 @@ async function launch(bb: BbPluginApi, store: TasksApiStore, db: Database, start
     if (start.manual) notNow(reason); else refuse(reason);
     return true;
   };
-  // The reads above took time: the Recap gate is read again before anything launches. A held start waits for the owner (no attempt is used up, nothing starts).
+  // A held start waits (no attempt is used up, nothing starts).
   const wait = (reason: string) => { if (start.manual) notNow(reason); else releaseClaim(db, start.id, reason); };
-  const held = recapHoldOf(db, store.tasks, start);
-  if (held) { wait(held); return; }
-
   if (start.mode === "spawn_gate") {
     try {
       // A project with a limit starts through `start.v2` with this start's launch id (Spawn Gate reserves the slot and maps the id to one attempt); an Off project keeps the plain start.
@@ -395,8 +368,8 @@ async function launch(bb: BbPluginApi, store: TasksApiStore, db: Database, start
       if (capped) {
         const answer = await callStartV2(bb, { ...args, workBoardLaunchId: start.launchId! });
         if (answer.outcome === "refused") {
-          // Confirmed before anything minted: a cap or an unresolved launch only waits; the owner's Approve is waiting too; other refusals end the attempt.
-          if (["project_active_card_limit", "project_active_card_launch_unresolved", "recap_approval_required"].includes(answer.reasonCode)) wait(answer.message);
+          // Confirmed before anything minted: a cap or an unresolved launch only waits; other refusals end the attempt.
+          if (["project_active_card_limit", "project_active_card_launch_unresolved"].includes(answer.reasonCode)) wait(answer.message);
           else if (start.manual && answer.retryable) notNow(answer.message);
           else refuse(answer.message, answer.reasonCode);
           return;
@@ -408,8 +381,6 @@ async function launch(bb: BbPluginApi, store: TasksApiStore, db: Database, start
     } catch (error) {
       const message = errorMessage(error);
       if (start.manual && isRetryableRefusal(error)) notNow(message);
-      // Spawn Gate holds the start on the owner's Approve too: that is waiting, not a refusal of the start.
-      else if (isDefiniteRefusal(error) && reasonCodeOf(message) === "recap_approval_required") wait(message);
       else recordOutcome(db, start.id, "launching", isDefiniteRefusal(error) ? { state: "refused", error: message, reasonCode: reasonCodeOf(message) } : { state: "unknown", error: message });
     }
     return;
@@ -436,7 +407,6 @@ async function launch(bb: BbPluginApi, store: TasksApiStore, db: Database, start
     recordOutcome(db, start.id, "launching", { state: "launched", threadId: result.threadId });
     markAttached(db, start.id);
   } catch (error) {
-    if (error instanceof RecapGateRefusal) { wait(error.message); return; }
     // Delegation validates before it spawns; anything else (a failed spawn, a failure after it) may have started a session.
     recordOutcome(db, start.id, "launching", error instanceof DelegationError ? { state: "refused", error: errorMessage(error) } : { state: "unknown", error: errorMessage(error) });
   }
@@ -513,7 +483,7 @@ export function sweepScheduledStarts(bb: BbPluginApi, store: TasksApiStore): Pro
       recordAudit(db, { projectId: due.projectId, taskId: due.taskId, path: "scheduled start", actor: due.setter, outcome: "held", occupancy: null, limit, cause: "Spawn Gate does not advertise slot reservation, so the launch is held", dedupe: "spawn_gate" });
       return SPAWN_GATE_HOLD;
     };
-    const holds = (due: ScheduledStart) => recapHoldOf(db, store.tasks, due) ?? gateHold(due) ?? automatedHold(db, { taskId: due.taskId, path: "scheduled start", actor: due.setter, ...hostFacts.get(due.projectId) });
+    const holds = (due: ScheduledStart) => gateHold(due) ?? automatedHold(db, { taskId: due.taskId, path: "scheduled start", actor: due.setter, ...hostFacts.get(due.projectId) });
     for (let start = claimDue(db, new Date().toISOString(), seen, holds); start; start = claimDue(db, new Date().toISOString(), seen, holds)) {
       seen.add(start.id);
       try { await launch(bb, store, db, start); } catch (error) {

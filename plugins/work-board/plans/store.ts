@@ -1,10 +1,8 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { removeExemption } from "../plan-exemption/record";
 import type { TasksStore } from "../db";
-import { RECAP_MAX_BYTES, type PlanAuthor, type PlanRecap, type PlanReview, type PlanVersion, type SaveTaskPlanInput, type TaskPlanHead } from "../shared/contract";
+import { type PlanAuthor, type PlanReview, type PlanVersion, type SaveTaskPlanInput, type TaskPlanHead } from "../shared/contract";
 import { assertNoSecrets } from "../shared/secret-guard.js";
-import { recapNotesHistoryText } from "../shared/recap-notes";
-import type { RecapNoteStore } from "./recap-notes";
 import { isNotStarted } from "../shared/status-roles";
 import { isClosedStatus, planningStatusOf } from "../shared/workflow-policy";
 import { statusLabel } from "../shared/statuses.js";
@@ -15,7 +13,6 @@ import type { OracleSnapshot } from "../structured/oracle";
 import { PLAN_MECHANICAL_HINT, refusePlanIteration, ensurePlanIterationHold } from "./iteration-limit";
 import { syncPlanDebt } from "../plan-debt/store";
 import { countPlanChanges, diffPlanBodies, type PlanDiff } from "../shared/plan-diff";
-import { recapRewriteWarning } from "./recap-rewrite-warning";
 import {
   applyPlanEdits,
   assertPlanText,
@@ -29,7 +26,7 @@ import {
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
-export type PlanErrorCode = "planning_off" | "plan_conflict" | "plan_no_change" | "plan_invalid" | "plan_archived" | "plan_state" | "secret_detected" | "plan_frozen" | "plan_iteration_limit" | "stale_recap";
+export type PlanErrorCode = "planning_off" | "plan_conflict" | "plan_no_change" | "plan_invalid" | "plan_archived" | "plan_state" | "secret_detected" | "plan_frozen" | "plan_iteration_limit";
 
 /** The last check of a review entry, run inside its transaction on the stored plan; it throws a PlanError to refuse. */
 export type ReviewGuard = (plan: { version: number; state: PlanState }, task: { projectId: string; key: string }) => void;
@@ -106,8 +103,8 @@ interface VersionRow extends AuthorColumns {
   created_at: string;
 }
 
-/** One task's plan as stored in an export: the current plan plus every version with its body, and the Recap field with its acknowledgement. */
-export interface CapturedPlan extends Omit<TaskPlanHead, "taskId" | "recap"> {
+/** One task's plan as stored in an export: the current plan plus every version with its body, and the saved Recap field with its acknowledgement. */
+export interface CapturedPlan extends Omit<TaskPlanHead, "taskId"> {
   body: string;
   recapBody: string | null;
   recapRevision: number;
@@ -176,35 +173,7 @@ const author = (row: AuthorColumns): PlanAuthor => ({ kind: row.author_kind, thr
 /** The acknowledged Recap text, only while its exact non-empty text is held for the stored acknowledged revision; otherwise there is no baseline. */
 const heldBaseline = (row: Pick<PlanRow, "recap_ack_revision" | "recap_ack_body">): string | null =>
   row.recap_ack_revision !== null && row.recap_ack_body?.trim() ? row.recap_ack_body : null;
-/** The Recap of a plan as the owner and the agents see it, in a project with strict planning. A cleared Recap has no body and nothing to read. */
-function recapOf(row: PlanRow, gateOn: boolean): PlanRecap {
-  const body = row.recap_body?.trim() ? row.recap_body : null;
-  const acknowledged = body !== null && row.recap_ack_revision === row.recap_revision;
-  const objected = body !== null && row.recap_changes_revision === row.recap_revision;
-  // With the gate on only an explicit Approve counts (an acknowledgement from before the switch does not), and not while the Recap is owed a refresh. The plan's own review state is not part of it: a defect fix keeps the owner's decision.
-  const approved = body !== null && !objected && (gateOn ? row.recap_gate_approved_revision === row.recap_revision && row.recap_refresh_required === 0 : acknowledged);
-  const baseline = heldBaseline(row);
-  return {
-    body,
-    revision: row.recap_revision,
-    baselineRevision: baseline ? row.recap_ack_revision : null,
-    baselineBody: baseline,
-    updatedAt: row.recap_updated_at,
-    updatedBy: row.recap_updated_by,
-    acknowledged,
-    acknowledgedAt: row.recap_ack_at,
-    acknowledgedBy: row.recap_ack_by,
-    firstAcknowledgedAt: row.recap_first_ack_at,
-    // The owner is waited on while the current revision has neither his Approve nor an objection (the same rule as the board's SQL, db/waiting-on-owner.ts).
-    waiting: row.approved_version !== null && body !== null && !objected && (gateOn ? row.recap_gate_approved_revision !== row.recap_revision && row.state === "approved" && row.recap_refresh_required === 0 : !acknowledged),
-    approvalRequired: gateOn,
-    approved,
-    gateApprovedRevision: row.recap_gate_approved_revision,
-    refreshRequired: row.recap_refresh_required === 1,
-    changesRequested: row.recap_changes_revision === null ? null : { revision: row.recap_changes_revision, comment: row.recap_changes_comment ?? "", at: row.recap_changes_at, by: row.recap_changes_by },
-  };
-}
-const baseHead = (row: PlanRow, recap: PlanRecap | null): TaskPlanHead => ({
+const headOf = (row: PlanRow): TaskPlanHead => ({
   taskId: row.task_id,
   format: row.format,
   version: row.version,
@@ -217,7 +186,6 @@ const baseHead = (row: PlanRow, recap: PlanRecap | null): TaskPlanHead => ({
   approvedVersion: row.approved_version,
   approvedAt: row.approved_at,
   scopeChangedAt: row.scope_changed_at,
-  recap,
   firstApprovedVersion: row.first_approved_version,
 });
 const reviewOf = (row: ReviewRow): PlanReview => ({
@@ -289,7 +257,7 @@ export function deriveApprovedVersions(
   return { approvedVersion: latest?.version ?? null, approvedAt: latest?.decidedAt ?? null, firstApprovedVersion: lowest };
 }
 
-export function createPlanStore(db: Database, tasks: TasksStore, recapNotes?: RecapNoteStore) {
+export function createPlanStore(db: Database, tasks: TasksStore) {
   function requireTask(taskId: string) {
     const task = tasks.getTask(taskId);
     if (!task) throw new Error(`Task not found: ${taskId}`);
@@ -302,13 +270,6 @@ export function createPlanStore(db: Database, tasks: TasksStore, recapNotes?: Re
     return task;
   }
   const planRow = (taskId: string) => db.prepare<[string], PlanRow>("SELECT * FROM task_plans WHERE task_id = ?").get(taskId);
-  /** The Recap state of a plan in a project with strict planning; null when strict planning is off. */
-  function recapState(row: PlanRow): PlanRecap | null {
-    const task = tasks.getTask(row.task_id);
-    const project = task && tasks.getProject(task.projectId);
-    return project?.overview === "on" ? recapOf(row, project.requireRecapApproval === "on") : null;
-  }
-  const headOf = (row: PlanRow): TaskPlanHead => baseHead(row, recapState(row));
   const versionRow = (taskId: string, version: number) =>
     db.prepare<[string, number], VersionRow>("SELECT * FROM task_plan_versions WHERE task_id = ? AND version = ?").get(taskId, version);
 
@@ -350,8 +311,8 @@ export function createPlanStore(db: Database, tasks: TasksStore, recapNotes?: Re
     const projectSettings = tasks.getProject(task.projectId);
     const frozen = approvedFrom !== null && by.kind === "agent" && projectSettings?.planFreeze === "on";
     if (frozen && !input.editKind)
-      throw new PlanError("plan_frozen", `${task.key} plan is frozen since the approval of v${approvedFrom}. Declare the change: --kind defect (a fix inside the approved scope; it goes back to review as the diff from v${approvedFrom}) or --kind scope (a new or changed part; it gets a full review and an updated Overview). ${PLAN_MECHANICAL_HINT}`);
-    // A scope change is saved: the next review is a full one, and the lead updates the Recap after the approval.
+      throw new PlanError("plan_frozen", `${task.key} plan is frozen since the approval of v${approvedFrom}. Declare the change: --kind defect (a fix inside the approved scope; it goes back to review as the diff from v${approvedFrom}) or --kind scope (a new or changed part; it gets a full review). ${PLAN_MECHANICAL_HINT}`);
+    // A scope change is saved: the next review is a full one.
     const scopeChange = frozen && input.editKind === "scope";
     const defectOf = frozen && !scopeChange ? approvedFrom : null;
     if (!current) {
@@ -425,13 +386,7 @@ export function createPlanStore(db: Database, tasks: TasksStore, recapNotes?: Re
     const exemption = current ? null : removeExemption(db, input.taskId);
     if (exemption) comment(input.taskId, by, `Plan exemption cleared: the first plan (v1) was saved (recorded by @thread:${exemption.byThreadId}: ${exemption.reason})`);
     // Every scope change moves scope_changed_at to the latest one.
-    // It also owes the Recap a refresh, whatever the Recap gate's switch says: the existing text cannot approve the changed scope after the critic approves it.
-    if (scopeChange) {
-      db.prepare("UPDATE task_plans SET scope_changed_at = ?, recap_refresh_required = 1 WHERE task_id = ?").run(createdAt, input.taskId);
-    }
-    if (approvedFrom !== null && projectSettings?.overview === "on" && projectSettings.planFreeze !== "on") {
-      db.prepare("UPDATE task_plans SET recap_refresh_required = 1 WHERE task_id = ?").run(input.taskId);
-    }
+    if (scopeChange) db.prepare("UPDATE task_plans SET scope_changed_at = ? WHERE task_id = ?").run(createdAt, input.taskId);
     syncPlanDebt(db, input.taskId);
     if (current) refreshIterationQuestionCopy(db, { taskId: input.taskId }, snapshots);
 
@@ -558,158 +513,14 @@ export function createPlanStore(db: Database, tasks: TasksStore, recapNotes?: Re
   const setState = db.transaction((taskId: string, state: "in_review" | "approved" | "changes_requested", by: PlanAuthor, guard?: ReviewGuard, snapshots?: OracleSnapshot[]) => {
     const { task, row, noop } = checkSetState(taskId, state);
     if (state === "in_review") guard?.(row, task);
-    if (noop) return { plan: headOf(row), version: null, changed: false, scopeChanged: false };
+    if (noop) return { plan: headOf(row), version: null, changed: false };
     const text = { in_review: "submitted for review", approved: "approved", changes_requested: "changes requested" }[state];
     if (state === "in_review") startReview(db, taskId, row.version, null, by.threadId);
     else closePendingReview(db, taskId, state, by.name);
     if (state === "approved") db.prepare("UPDATE task_dod SET frozen=1 WHERE task_id=?").run(taskId);
     if (state === "approved") db.prepare("UPDATE task_plans SET approved_version = ?, approved_at = ?, scope_changed_at = NULL, first_approved_version = COALESCE(first_approved_version, ?) WHERE task_id = ?").run(row.version, new Date().toISOString(), row.version, taskId);
     if (state === "changes_requested") ensurePlanIterationHold(db, tasks, taskId, snapshots);
-    // `scopeChanged`: this approval closes a scope change, so its message also asks the lead to update the Recap.
-    return { ...changeState(taskId, state, by, text), changed: true, scopeChanged: state === "approved" && row.scope_changed_at !== null };
-  });
-
-  /**
-   * Sets (`body`) or clears (null) the Recap field. It is a field of the plan, not of its body: no plan version, no base version, any plan state.
-   * Every set and every clear is the next revision, never an older one, and the card gets a comment.
-   */
-  const setRecap = db.transaction((taskId: string, body: string | null, by: PlanAuthor) => {
-    const task = requireEditable(taskId);
-    const row = planRow(taskId);
-    if (!row) throw new PlanError("plan_invalid", `${task.key} has no plan yet; create it first with \`bb work-board plan set ${task.key} --base-version 0\``);
-    const text = body === null ? null : body.trim();
-    if (text === null) {
-      if (!row.recap_body) throw new PlanError("plan_no_change", `${task.key} has no Overview to clear`);
-    } else {
-      if (!text) throw new PlanError("plan_invalid", `${task.key}: the Overview is empty; clear it with --clear`);
-      const bytes = new TextEncoder().encode(text).length;
-      if (bytes > RECAP_MAX_BYTES) throw new PlanError("plan_invalid", `The Overview is ${bytes} bytes; at most ${RECAP_MAX_BYTES / 1024} KB. Shorten it: what the owner gets and sees, what is out of scope, the assumptions`);
-      assertNoSecrets(text, "recap");
-    }
-    const revision = row.recap_revision + 1;
-    const baseline = heldBaseline(row);
-    let rewriteWarning: ReturnType<typeof recapRewriteWarning>;
-    if (text && baseline && row.recap_ack_revision !== null) {
-      try {
-        rewriteWarning = recapRewriteWarning(baseline, text, row.recap_ack_revision, revision);
-      } catch {
-        // The advisory must never prevent an otherwise valid Overview save.
-      }
-    }
-    // A new Recap pays the refresh a scope edit owed; clearing it pays nothing (and blocks, as a missing Recap does).
-    db.prepare("UPDATE task_plans SET recap_body = ?, recap_revision = ?, recap_updated_at = ?, recap_updated_by = ?, recap_refresh_required = CASE WHEN ? IS NULL THEN recap_refresh_required ELSE 0 END WHERE task_id = ?").run(text, revision, new Date().toISOString(), by.name, text, taskId);
-    comment(taskId, by, text === null ? `Overview r${revision} cleared by ${by.name}` : `Overview r${revision} by ${by.name}`);
-    return { plan: headOf(planRow(taskId)!), revision, ...(rewriteWarning ? { rewriteWarning } : {}) };
-  });
-
-  /** The Recap gate's switch for a task's project, with the strict-planning requirement the Recap itself has. */
-  const gateOnFor = (projectId: string) => {
-    const project = tasks.getProject(projectId);
-    return project?.overview === "on" && project.requireRecapApproval === "on";
-  };
-  /** The checks both owner actions on a Recap make: a person, an existing plan, and exactly the current non-empty revision (`stale_recap` otherwise). */
-  function ownerRecapRow(taskId: string, revision: number, by: PlanAuthor, verb: string) {
-    const task = requireEditable(taskId);
-    if (by.kind !== "person") throw new PlanError("plan_invalid", `${task.key}: only the owner ${verb} the Overview, in the Plan card`);
-    const row = planRow(taskId);
-    if (!row) throw new PlanError("plan_invalid", `${task.key} has no plan`);
-    if (!row.recap_body?.trim() || row.recap_revision !== revision)
-      throw new PlanError("stale_recap", `The Overview of ${task.key} changed: ${row.recap_body?.trim() ? `it is r${row.recap_revision} now, not r${revision}` : "it has none now"}. Read it again before ${verb === "acknowledges" ? "acknowledging" : "sending your comment"}.`);
-    return { task, row };
-  }
-
-  /**
-   * The owner approves a revision of the Recap (the button was "Acknowledge"). Refused for an agent, and for any revision but the current non-empty one
-   * (`stale_recap`: it was changed, cleared or re-set since the owner loaded it). It keeps writing the display acknowledgement. With the gate on it
-   * also records the explicit approval the gate reads, and then needs the critic's approval of the current plan and no refresh owed to the Recap.
-   * `baseline` is the baseline revision the owner's diff was shown against (null: no text was held); when given it must still be the held one (`stale_recap`), so a
-   * Recap whose baseline moved is not approved unseen; omitted, only the revision is checked. The acknowledged text is kept as the next baseline in the same transaction;
-   * a request for changes never moves it. A repeat of a recorded approval changes nothing; an Approve after an objection to the same revision clears the objection.
-   * `approved` is true only when this call recorded the gate's approval: the caller owes the lead a notice exactly then.
-   */
-  const acknowledgeRecap = db.transaction((taskId: string, revision: number, by: PlanAuthor, baseline?: number | null) => {
-    const { task, row } = ownerRecapRow(taskId, revision, by, "acknowledges");
-    // The pair check comes before every other outcome, a repeat included: the owner approves the revision with the difference he was shown.
-    if (baseline !== undefined) {
-      const held = heldBaseline(row) === null ? null : row.recap_ack_revision;
-      if (held !== baseline)
-        throw new PlanError("stale_recap", `The Overview of ${task.key} changed: the revision it differs from is ${held === null ? "none" : `r${held}`} now, not ${baseline === null ? "none" : `r${baseline}`}. Read it again before acknowledging.`);
-    }
-    // Drafts of Recap notes (any revision, Unanchored ones too) would never reach the session once approved: send or delete them first.
-    const drafts = db.prepare<[string], { count: number }>("SELECT COUNT(*) AS count FROM task_recap_notes WHERE task_id = ? AND state = 'draft'").get(taskId)!.count;
-    if (drafts > 0) throw new PlanError("plan_state", `${task.key} has ${drafts} Overview note draft${drafts === 1 ? "" : "s"} not sent yet; send ${drafts === 1 ? "it" : "them"} with the request for changes, or delete ${drafts === 1 ? "it" : "them"}, before approving`);
-    const gateOn = gateOnFor(task.projectId);
-    if (gateOn && row.state !== "approved")
-      throw new PlanError("plan_state", `The plan of ${task.key} is not approved yet (v${row.version} is ${row.state.replace("_", " ")}). Approve the Overview after the critic approved the plan.`);
-    if (gateOn && row.recap_refresh_required === 1)
-      throw new PlanError("plan_state", `The plan of ${task.key} had a scope change, so its Overview is being refreshed. Approve the new Overview revision once the lead has saved it.`);
-    const acknowledge = row.recap_ack_revision !== revision;
-    const approve = gateOn && row.recap_gate_approved_revision !== revision;
-    const objection = row.recap_changes_revision === revision;
-    if (!acknowledge && !approve && !objection) return { plan: headOf(row), changed: false, approved: false };
-    const now = new Date().toISOString();
-    if (acknowledge) db.prepare("UPDATE task_plans SET recap_ack_revision = ?, recap_ack_body = recap_body, recap_ack_at = ?, recap_ack_by = ?, recap_first_ack_at = COALESCE(recap_first_ack_at, ?) WHERE task_id = ?").run(revision, now, by.name, now, taskId);
-    if (approve) db.prepare("UPDATE task_plans SET recap_gate_approved_revision = ?, recap_gate_approved_at = ?, recap_gate_approved_by = ? WHERE task_id = ?").run(revision, now, by.name, taskId);
-    if (objection) db.prepare("UPDATE task_plans SET recap_changes_revision = NULL, recap_changes_comment = NULL, recap_changes_at = NULL, recap_changes_by = NULL WHERE task_id = ?").run(taskId);
-    comment(taskId, by, `Overview r${revision} ${gateOn ? "approved" : "read"} by ${by.name}${objection ? " (the requested changes are withdrawn)" : ""}`);
-    return { plan: headOf(planRow(taskId)!), changed: true, approved: approve };
-  });
-
-  /** The most a changes-needed comment holds, in characters. */
-  const CHANGES_COMMENT_MAX = 2000;
-  /**
-   * The owner asks for changes to a revision of the Recap, with a comment that lands on the card in the same transaction. Same refusals as an
-   * approval for an agent or a stale revision; the comment must not be blank or hold a secret. An objection to a revision he approved takes
-   * that approval back: the revision blocks until a fresh Approve. The same comment twice changes nothing; another comment corrects the first.
-   *
-   * With `notes` the owner's drafts of Recap notes go with it, in the same transaction (a request with notes needs no comment). `baseline` is
-   * the baseline revision the displayed diff was against, checked like Approve's. The order is fixed: the revision and the displayed pair, then
-   * the receipt of an identical earlier send (answered before any live draft is looked at, so a retry after a success never fails on the drafts
-   * it already sent), then the comment, then the drafts: the token and exactly the live ids, in the order shown. Nothing changes on a refusal.
-   * `sent` is set when notes were involved: the notes as they were sent (in Recap order), the receipt key and whether this is a repeat.
-   */
-  const requestRecapChanges = db.transaction((taskId: string, revision: number, text: string, by: PlanAuthor, options: { baseline?: number | null; notes?: { token: string; ids: readonly string[] } } = {}) => {
-    const { task, row } = ownerRecapRow(taskId, revision, by, "comments on");
-    if (options.baseline !== undefined) {
-      const held = heldBaseline(row) === null ? null : row.recap_ack_revision;
-      if (held !== options.baseline)
-        throw new PlanError("stale_recap", `The Overview of ${task.key} changed: the revision it differs from is ${held === null ? "none" : `r${held}`} now, not ${options.baseline === null ? "none" : `r${options.baseline}`}. Read it again before sending your comment.`);
-    }
-    const body = text.trim();
-    const live = options.notes && options.notes.ids.length > 0 ? options.notes : null;
-    if (live && !recapNotes) throw new Error("Overview notes are not available in this plan store");
-    if (!live && !body) throw new PlanError("plan_invalid", `${task.key}: say what has to change in the Overview${options.notes ? ", or send at least one note" : ""}`);
-    if (body.length > CHANGES_COMMENT_MAX) throw new PlanError("plan_invalid", `The comment is ${body.length} characters; at most ${CHANGES_COMMENT_MAX}`);
-    assertNoSecrets(body, "recap comment");
-    const key = live && recapNotes ? recapNotes.sendKey({ pair: [revision, options.baseline ?? null], token: live.token, ids: live.ids, comment: body || null }) : null;
-    if (live && recapNotes && key) {
-      const receipt = recapNotes.findReceipt(taskId, key);
-      if (receipt) {
-        const first = recapNotes.receiptNotes(taskId, receipt);
-        return { plan: headOf(row), changed: false, comment: row.recap_changes_revision === revision ? row.recap_changes_comment ?? body : body, sent: { notes: first, key, replayed: true as const, delivery: receipt.delivery } };
-      }
-    }
-    // A request that names notes states the drafts it saw, even none: they must be exactly the live ones.
-    const sentNotes = recapNotes && options.notes ? recapNotes.commitSend(taskId, { revision, token: options.notes.token, ids: options.notes.ids }) : null;
-    if (!live && row.recap_changes_revision === revision && row.recap_changes_comment === body) return { plan: headOf(row), changed: false, comment: body, sent: null };
-    const kept = sentNotes && sentNotes.length > 0 ? recapNotesHistoryText(revision, sentNotes) : null;
-    // A request with only notes still records an objection with a line: the archive and the owner's view need a non-blank comment.
-    const stored = body || kept || "";
-    const now = new Date().toISOString();
-    db.prepare(
-      `UPDATE task_plans SET recap_changes_revision = ?, recap_changes_comment = ?, recap_changes_at = ?, recap_changes_by = ?,
-         recap_gate_approved_revision = CASE WHEN recap_gate_approved_revision = ? THEN NULL ELSE recap_gate_approved_revision END,
-         recap_gate_approved_at = CASE WHEN recap_gate_approved_revision = ? THEN NULL ELSE recap_gate_approved_at END,
-         recap_gate_approved_by = CASE WHEN recap_gate_approved_revision = ? THEN NULL ELSE recap_gate_approved_by END
-       WHERE task_id = ?`,
-    ).run(revision, stored, now, by.name, revision, revision, revision, taskId);
-    tasks.createComment({ taskId, kind: "user", authorName: by.name, body: `Overview r${revision}: changes needed${body ? `\n\n${body}` : ""}${kept ? `\n\n${kept}` : ""}` });
-    let sent = null;
-    if (live && recapNotes && key && sentNotes) {
-      recapNotes.saveReceipt(taskId, key, JSON.stringify({ ids: sentNotes.map((note) => note.id), comment: body || null }));
-      sent = { notes: sentNotes, key, replayed: false as const, delivery: "pending" as const };
-    }
-    return { plan: headOf(planRow(taskId)!), changed: true, comment: stored, sent };
+    return { ...changeState(taskId, state, by, text), changed: true };
   });
 
   /** Review attempts without the planning check, for export and import. */
@@ -846,7 +657,7 @@ export function createPlanStore(db: Database, tasks: TasksStore, recapNotes?: Re
   /** Whether the plan's review is paused on an open owner decision; derived from the live decisions. */
   const paused = (taskId: string): boolean => isPaused(db, taskId);
 
-  return { head, get, paused, listVersions, save, saveAttempt, submit, submitPreflight, setState, setStatePreflight, entersReview, setRecap, acknowledgeRecap, requestRecapChanges, gateOnFor, listReviews, captureReviews, advisoryFor, resultRecipients, lastDecidedVersion, diff, latestAgentThread, capture, captureProject, restore, captureReviewsProject, restoreReviews };
+  return { head, get, paused, listVersions, save, saveAttempt, submit, submitPreflight, setState, setStatePreflight, entersReview, listReviews, captureReviews, advisoryFor, resultRecipients, lastDecidedVersion, diff, latestAgentThread, capture, captureProject, restore, captureReviewsProject, restoreReviews };
 }
 
 export type PlanStore = ReturnType<typeof createPlanStore>;

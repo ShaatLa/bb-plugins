@@ -187,9 +187,9 @@ line; each renders its own card.
 
 These commands read recorded evidence. They do not discover sessions, refresh GitHub or grant permission to start.
 
-- After the dependency check, `bb work-board preflight EXA-1 --json` reports status, plan state, active exemption, recap gate, owner wait, pauses and unmet predecessors. It samples up to ten predecessors, unmet first. Use `dependency list` for all links.
+- After the dependency check, `bb work-board preflight EXA-1 --json` reports status, plan state, active exemption, owner wait, pauses and unmet predecessors. It samples up to ten predecessors, unmet first. Use `dependency list` for all links.
 - A missing caller is unknown. A stored assignment (`session.state`, `session.role`) does not establish liveness. `session.inCatalog` concerns new assignments. A lead or planner can retain duties after the role leaves the catalog. A former lead is historical. Each action checks permissions.
-- `bb work-board attention --project EXA --limit 50 --json` scans non-archived cards in manual order, including epics and subtasks. It returns `scanned`, `items` and `nextCursor`. Each item carries the key, status, owner and recap waits, stale flags, unknown evidence, the unmet count and up to ten unmet keys. Check `unknown` even when there are no stale flags. An unread PR can coexist with a known open one.
+- `bb work-board attention --project EXA --limit 50 --json` scans non-archived cards in manual order, including epics and subtasks. It returns `scanned`, `items` and `nextCursor`. Each item carries the key, status, owner waits, stale flags, unknown evidence, the unmet count and up to ten unmet keys. Check `unknown` even when there are no stale flags. An unread PR can coexist with a known open one.
 - `--limit` counts cards scanned before filtering (1–100, default 50). Continue with the same project and `--cursor` until `nextCursor` is null, even if `items` is empty. Each page reflects its own read time. Restart without a cursor if the list changed. Use `show KEY --brief` for missing card details. Drop `--json` for compact text.
 
 ## Context Pack

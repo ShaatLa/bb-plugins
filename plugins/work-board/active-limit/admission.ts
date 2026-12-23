@@ -229,7 +229,7 @@ export function automatedHold(db: Database, input: { taskId: string; path: Admis
   return null;
 }
 
-/** The roles that start work on a card: the lead, the roles whose start the Overview gate holds, and the roles the project names as executor holders. */
+/** The roles that start work on a card: the lead, the builder roles, and the roles the project names as executor holders. */
 const SLOT_ROLES = new Set(["lead", "executor", "designer", "qa"]);
 
 /** An owner-app role write that the limit would refuse, admitted above it by the owner's confirmed exception: what was observed before the write, and the host read the comparison after it must reuse. */

@@ -668,9 +668,9 @@ describe("readers", () => {
     const f = setup();
     const { question } = await f.ask();
     await f.delivered(question.id);
-    expect(autoCardBlock(f.db, f.store.tasks, f.task.id)).toBe("the card waits for an Oracle decision");
+    expect(autoCardBlock(f.db, f.task.id)).toBe("the card waits for an Oracle decision");
     await f.call("answerQuestion", { questionId: question.id, revision: 1, selectedOptionIds: [question.options[0]!.id], authorName: "You" });
-    expect(String(autoCardBlock(f.db, f.store.tasks, f.task.id) ?? "")).not.toMatch(/Oracle|owner decision/);
+    expect(String(autoCardBlock(f.db, f.task.id) ?? "")).not.toMatch(/Oracle|owner decision/);
   });
 });
 

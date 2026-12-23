@@ -114,7 +114,7 @@ async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: 
       ]);
     }
     return JSON.stringify([
-      autoCardBlock(db, store.tasks, row.task_id),
+      autoCardBlock(db, row.task_id),
       [projectRows(db, projectId).find((other) => other.thread_id === row.thread_id)?.task_id === row.task_id, leadState(db, projectId, row.thread_id, row.task_id, host)],
     ]);
   };
@@ -139,7 +139,7 @@ async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: 
   const always = () => true;
 
   const judgeLead = async (row: { task_id: string; thread_id: string }): Promise<Verdict> => {
-    const block = autoCardBlock(db, store.tasks, row.task_id);
+    const block = autoCardBlock(db, row.task_id);
     if (block) return { kind: "skip", why: `block:${block}`, valid: always };
     const proof = await inspectStartEligibility(bb, row.task_id);
     if (proof.kind === "unknown") return { kind: "stop" };
@@ -274,7 +274,7 @@ async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: 
       const recheck = (): string | null => {
         const aboveErr = checkAboveSync();
         if (aboveErr) return aboveErr;
-        const blocked = autoCardBlock(db, store.tasks, row.task_id);
+        const blocked = autoCardBlock(db, row.task_id);
         if (blocked) return blocked;
         if (!proof.current()) return "the card's start eligibility changed";
         if (reservedForHigherFlight()) return "the higher unassigned start needs the project slot";

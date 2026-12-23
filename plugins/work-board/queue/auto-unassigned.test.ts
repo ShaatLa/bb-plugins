@@ -59,7 +59,7 @@ afterEach(async () => {
   await Promise.all(fixtures.splice(0).map((f) => f.dispose()));
 });
 
-describe("candidate eligibility, Recap exemption, order and limit Off", () => {
+describe("candidate eligibility, order and limit Off", () => {
   it("passes an unproven higher lead only for an independently verified unassigned head when the limit is off", async () => {
     const f = autoFixture(); setupUnassigned(f); wireStartV2(f);
     f.active("BusyCheck", LEAD_B);
@@ -70,35 +70,6 @@ describe("candidate eligibility, Recap exemption, order and limit Off", () => {
     expect(f.sentTo(LEAD_A)).toBe(0);
     expect(f.launches()).toHaveLength(1);
     expect(f.launches()[0]!.args).toContain(head.key);
-  });
-
-  it("exempts recapGateHold and RECAP_WAITING on unassigned cards, including before an initial plan", async () => {
-    const f = autoFixture();
-    setupUnassigned(f);
-    wireStartV2(f);
-    f.store.tasks.updateProject(f.tracker.id, { planning: "required", overview: "on", requireRecapApproval: "on" });
-    const planless = f.card("Planless", "todo");
-    const unapprovedRecap = f.card("RecapWait", "todo");
-    const now = new Date().toISOString();
-    f.db.prepare("INSERT INTO task_plans(task_id, format, version, body, state, updated_at, author_kind, author_name, approved_version, recap_body, recap_revision, recap_refresh_required) VALUES (?, 'markdown', 1, '## Plan', 'approved', ?, 'person', 'Owner', 1, 'Overview', 1, 0)")
-      .run(unapprovedRecap.id, now);
-
-    await f.addLeadless(planless);
-    await f.addLeadless(unapprovedRecap);
-    await f.call("config.set", { projectId: f.tracker.id, key: "queueDispatchMode", value: "auto" });
-
-    // Both cards are eligible in unassigned auto mode (waiting line shows auto_start / behind_head, not recap_approval).
-    const beforeWaiting = await startQueueWaiting(f.bb, f.tracker.id, f.store);
-    expect(beforeWaiting.get(planless.id)?.reason).toBe("auto_start");
-    expect(beforeWaiting.get(unapprovedRecap.id)?.reason).toBe("behind_head");
-
-    await f.dispatch();
-    expect(f.launches()).toHaveLength(2);
-    expect(f.queued()).toEqual([]);
-    expect(f.db.prepare<[string], { thread_id: string; role: string; historical_lead: number }>("SELECT thread_id, role, historical_lead FROM task_threads WHERE task_id=?").get(planless.id))
-      .toMatchObject({ role: "lead", historical_lead: 0 });
-    expect(f.db.prepare<[string], { thread_id: string; role: string; historical_lead: number }>("SELECT thread_id, role, historical_lead FROM task_threads WHERE task_id=?").get(unapprovedRecap.id))
-      .toMatchObject({ role: "lead", historical_lead: 0 });
   });
 
   it("skips work-phase, assigned, closed, archived, blocked, paused, owner/Oracle question and scheduled cards, letting the next unassigned card become head", async () => {

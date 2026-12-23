@@ -66,9 +66,7 @@ const ROWS: { name: string; key: string; value: unknown; other: unknown; after?:
   { name: "planning", key: "planning", value: "required", other: "optional" },
   { name: "maxPlanIterations", key: "maxPlanIterations", value: 7, other: 8 },
   { name: "planExemptionPolicy", key: "planExemptionPolicy", value: "manager", other: "lead_or_manager" },
-  { name: "requireRecapApproval", key: "requireRecapApproval", value: "on", other: "off", before: (f) => f.rpc("updateProject", { projectId: f.id, overview: "on" }) },
   { name: "planFreeze off", key: "planFreeze", value: "off", other: "on", before: (f) => f.rpc("updateProject", { projectId: f.id, planFreeze: "on" }) },
-  { name: "overview off", key: "overview", value: "off", other: "on", before: (f) => f.rpc("updateProject", { projectId: f.id, overview: "on" }) },
   { name: "strictPlanning off", key: "strictPlanning", value: "off", other: "on", before: (f) => f.rpc("updateProject", { projectId: f.id, strictPlanning: "on" }) },
   { name: "autoPause on", key: "autoPause", value: "on", other: "off" },
   { name: "queueMode", key: "queueMode", value: "off", other: "on" },
@@ -157,22 +155,9 @@ it("changes one status flag and keeps the other statuses", async () => {
   expect(f.grants()).toBe(0);
 });
 
-it("reads, writes and binds the stored Overview approval switch while the Overview is off", async () => {
-  const f = await fixture();
-  await f.rpc("updateProject", { projectId: f.id, overview: "off" });
-  const stale = await f.grant("requireRecapApproval", "off");
-  await f.set("requireRecapApproval", "on", await f.grant("requireRecapApproval", "on"));
-  expect(await f.get("requireRecapApproval")).toBe("on");
-  const listed = await f.cli(["config", "get", "requireRecapApproval", "--project", "EXA", "--json"], MANAGER);
-  expect(JSON.parse(listed.stdout).values).toEqual({ requireRecapApproval: "on" });
-  await expect(f.set("requireRecapApproval", "off", stale)).rejects.toThrow(/current value changed/);
-  await f.set("requireRecapApproval", "off", await f.grant("requireRecapApproval", "off"));
-  expect(await f.get("requireRecapApproval")).toBe("off");
-});
-
 it("refuses a plugin caller's closed write on every owner route and takes it on config.set with an authorization", async () => {
   const f = await fixture();
-  await f.rpc("updateProject", { projectId: f.id, planFreeze: "on", overview: "on" });
+  await f.rpc("updateProject", { projectId: f.id, planFreeze: "on" });
   const statuses = f.tasks.getProject(f.id)!.statuses ?? DEFAULT_TASK_STATUSES;
   const flagged = statuses.map((status) => status.id === "in_review" ? { ...status, requiresApprovedPlan: true } : status);
   // [owner route, its input, the same change as a config key and value], in an order one manager can apply.
@@ -181,10 +166,8 @@ it("refuses a plugin caller's closed write on every owner route and takes it on 
     ["updateProject", { planning: "required" }, "planning", "required"],
     ["updateProject", { maxPlanIterations: 7 }, "maxPlanIterations", 7],
     ["updateProject", { planExemptionPolicy: "manager" }, "planExemptionPolicy", "manager"],
-    ["updateProject", { requireRecapApproval: "on" }, "requireRecapApproval", "on"],
     ["updateProject", { sessionRoleInstructions: "Keep the report short" }, "sessionRoleInstructions", "Keep the report short"],
     ["updateProject", { planFreeze: "off" }, "planFreeze", "off"],
-    ["updateProject", { overview: "off" }, "overview", "off"],
     ["updateProject", { strictPlanning: "off" }, "strictPlanning", "off"],
     ["updateActiveCardLimit", { limit: 3, expectedRevision: 0 }, "activeCardLimit", 3],
     ["updatePauseMode", { mode: "on" }, "autoPause", "on"],
@@ -218,13 +201,13 @@ it("leaves a plugin caller the other project fields and open directions, and the
   await f.rpc("updateProject", { projectId: f.id, planning: "required" }, { experimental_caller: { kind: "client" } });
   const stored = f.tasks.getProject(f.id)!.statuses!;
   const unflagged = stored.map(({ requiresApprovedPlan: _flag, ...status }) => status);
-  await plugin("updateProject", { name: "Renamed", planFreeze: "on", overview: "on" });
+  await plugin("updateProject", { name: "Renamed", planFreeze: "on" });
   await plugin("updateProject", { strictPlanning: "on" });
   // A list that repeats the stored flags, or names none, changes none.
   await plugin("updateProject", { statuses: stored });
   await plugin("updateProject", { statuses: [...unflagged, { id: "parked", name: "Parked" }] });
   await plugin("updatePauseMode", { mode: "off" });
-  expect(f.tasks.getProject(f.id)).toMatchObject({ name: "Renamed", planFreeze: "on", overview: "on" });
+  expect(f.tasks.getProject(f.id)).toMatchObject({ name: "Renamed", planFreeze: "on" });
   // The new status takes its default; the stored ones keep their flags.
   expect(f.tasks.getProject(f.id)!.statuses!.filter((status) => status.id !== "parked")).toEqual(stored);
   for (const added of [true, false])
@@ -232,7 +215,7 @@ it("leaves a plugin caller the other project fields and open directions, and the
   await expect(plugin("updateProject", { statuses: stored.map((status) => status.id === "in_review" ? { ...status, requiresApprovedPlan: false } : status) })).rejects.toThrow(CLOSED);
 });
 
-it.each([["planFreeze", "on"], ["overview", "on"], ["strictPlanning", "on"], ["autoPause", "off"]] as const)("checks and uses up an authorization passed for %s %s, which needs none", async (key, value) => {
+it.each([["planFreeze", "on"], ["strictPlanning", "on"], ["autoPause", "off"]] as const)("checks and uses up an authorization passed for %s %s, which needs none", async (key, value) => {
   const f = await fixture();
   if (key === "autoPause") await f.set(key, "on", await f.grant(key, "on"));
   const initial = await f.get(key);
@@ -259,7 +242,7 @@ it("refuses an expired authorization, a change made meanwhile and a manager who 
   expect(await f.get("planning")).toBe("required");
 
   const flags = await f.grant("strictPlanning", "off");
-  await f.rpc("updateProject", { projectId: f.id, overview: "on" });
+  await f.rpc("updateProject", { projectId: f.id, planFreeze: "on" });
   await expect(f.set("strictPlanning", "off", flags)).rejects.toThrow(/current value changed/);
 
   const returned = await f.grant("planning", "optional");
@@ -333,15 +316,14 @@ it("keeps the limit's revision check and records the manager in the audit", asyn
   expect(listAudit(f.db, f.id, 1)[0]).toMatchObject({ actor: MANAGER, path: "manager setting", outcome: "limit_changed", cause: "limit 5 → 2" });
 });
 
-it("keeps what every agent could already do, and strictPlanning still sets both flags", async () => {
+it("keeps what every agent could already do, and strictPlanning still sets plan freeze", async () => {
   const f = await fixture();
-  const flags = async () => [await f.get("planFreeze"), await f.get("overview")];
-  for (const key of ["planFreeze", "overview"] as const) await f.set(key, "on", undefined, {}, PLUGIN_CALLER);
-  expect(await flags()).toEqual(["on", "on"]);
+  await f.set("planFreeze", "on", undefined, {}, PLUGIN_CALLER);
+  expect(await f.get("planFreeze")).toBe("on");
   await f.set("strictPlanning", "off", await f.grant("strictPlanning", "off"));
-  expect(await flags()).toEqual(["off", "off"]);
+  expect(await f.get("planFreeze")).toBe("off");
   await f.set("strictPlanning", "on");
-  expect(await flags()).toEqual(["on", "on"]);
+  expect(await f.get("planFreeze")).toBe("on");
   await f.set("autoPause", "on", await f.grant("autoPause", "on"));
   await f.set("autoPause", "off");
   expect(await f.get("autoPause")).toBe("off");

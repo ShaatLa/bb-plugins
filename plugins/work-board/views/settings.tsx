@@ -424,12 +424,10 @@ type ProjectChanges = {
   archiveThreadsOnClose?: z.infer<typeof archiveSettingSchema>;
   archiveReviewerOnApproval?: z.infer<typeof archiveSettingSchema>;
   planFreeze?: Project["planFreeze"];
-  overview?: Project["overview"];
   maxPlanIterations?: Project["maxPlanIterations"];
   ownerLanguage?: Project["ownerLanguage"];
   planning?: z.infer<typeof planningSchema>;
   planExemptionPolicy?: z.infer<typeof planExemptionPolicySchema>;
-  requireRecapApproval?: z.infer<typeof archiveSettingSchema>;
 };
 
 /** Saves one project setting at a time; the card's save status shows the write and offers Retry when it fails. */
@@ -556,19 +554,7 @@ function PlanningBlock({ project, updater }: { project: Project; updater: Projec
               hint="Saved versions count from the first version." placeholder="No limit" max={100}
               value={project.maxPlanIterations ?? null} busy={busy} save={(maxPlanIterations) => update({ maxPlanIterations })} />
           ) : null}
-          <SwitchRow label="Overview" checked={project.overview === "on"} disabled={busy}
-            onChange={(on) => void update({ overview: on ? "on" : "off" })}
-            hint="After plan approval, the lead writes an Overview for you to read." />
         </>
-      ) : null}
-      {planning !== "off" && project.overview === "on" ? (
-        <SwitchRow label="Work waits for my Approve on the Overview" checked={project.requireRecapApproval === "on"} disabled={busy}
-          onChange={(on) => void update({ requireRecapApproval: on ? "on" : "off" })}
-          hint="Executor, designer and QA starts wait until you press Approve on the current Overview."
-          details={<>
-            <p>With this on, a card with an approved plan starts executor, designer and QA sessions only after you press Approve on its current Overview. Planning, review and scout sessions are not held, so they can prepare the Overview.</p>
-            <p>A scope change or an edit without Plan freeze needs a new Overview and a new Approve. A frozen-plan defect fix keeps your Approve. The wait has no expiry. Cards on the plan exemption fast path are not held. Off by default; you or the project manager change it.</p>
-          </>} />
       ) : null}
       {planning === "required" ? (
         <SelectRow label="Plan exemption" value={project.planExemptionPolicy ?? "off"} disabled={busy} onChange={(value) => void update({ planExemptionPolicy: value })}

@@ -40,7 +40,8 @@ import { createStructuredStore } from "../structured/store";
 import { checkFlow } from "../shared/check-flow";
 import { createPlanStore } from "../plans/store";
 import { createPlanNoteStore } from "../plans/notes";
-import { createRecapNoteStore, sendReceiptKey } from "../plans/recap-notes";
+import { createRecapNoteStore } from "../plans/recap-notes";
+import { seedRecap, seedRecapNotes, seedRecapRead } from "./recap-seed";
 import { createGitSyncStore } from "../git-sync/store";
 import { prIdentity, prLinkSchema } from "../shared/git-sync";
 import { startManualPause } from "../pause/store";
@@ -3550,7 +3551,6 @@ it("refuses a retained unchecked snapshot card when its unchanged status becomes
 describe("archive v30: the Overview field of the plan", () => {
   const agent = { kind: "agent" as const, threadId: "thr_example", name: "agent (thr_example)" };
   const reviewer = { kind: "agent" as const, threadId: "thr_reviewer_a", name: "agent (thr_reviewer_a)" };
-  const owner = { kind: "person" as const, threadId: null, name: "Owner" };
   const BODY = "# Plan\n\n## Steps\n- one\n";
   const SECTION = "You get one table. Out of scope: the UI.";
   const LEGACY_BODY = `# Plan\n\n## Recap\n${SECTION}\n\n## Steps\n- one\n`;
@@ -3572,11 +3572,11 @@ describe("archive v30: the Overview field of the plan", () => {
   }
   async function withRecap() {
     const source = await scoped();
-    source.plans.setRecap(source.task.id, SECTION, agent);
-    source.plans.acknowledgeRecap(source.task.id, 1, owner);
+    seedRecap(source.db, source.task.id, SECTION);
+    seedRecapRead(source.db, source.task.id);
     await new Promise((resolve) => setTimeout(resolve, 5));
     source.plans.save({ taskId: source.task.id, op: "replace", baseVersion: 1, body: BODY.replace("one", "two"), summary: "Scope", author: agent, editKind: "scope" });
-    source.plans.setRecap(source.task.id, "You get two tables.", agent);
+    seedRecap(source.db, source.task.id, "You get two tables.");
     return source;
   }
   const exportOf = async (source: { bb: ReturnType<typeof setup>["bb"]; store: ReturnType<typeof setup>["store"]; project: { id: string } }, name: string) => {
@@ -3618,7 +3618,7 @@ describe("archive v30: the Overview field of the plan", () => {
     expect(plan).toMatchObject({ recapBaselineBody: SECTION, recapBody: "You get two tables.", recapRevision: 2, recapUpdatedBy: agent.name, recapAckRevision: 1, recapAckBy: "Owner", recapAckAt: expect.any(String), recapFirstAckAt: expect.any(String), scopeChangedAt: expect.any(String) });
     for (const field of V29) expect(plan).not.toHaveProperty(field);
     const before = source.plans.head(source.task.id)!;
-    expect(before).toMatchObject({ version: 2, state: "draft", approvedVersion: 1, recap: { body: "You get two tables.", revision: 2, acknowledged: false, waiting: true } });
+    expect(before).toMatchObject({ version: 2, state: "draft", approvedVersion: 1 });
     const targetPlans = await importedHead(out, source.task.id);
     expect(targetPlans.head(source.task.id)).toEqual(before);
     expect(targetPlans.capture(source.task.id)).toEqual(source.plans.capture(source.task.id));
@@ -3626,7 +3626,7 @@ describe("archive v30: the Overview field of the plan", () => {
 
   it("keeps v30 for a snapshot with no held baseline, and refuses the baseline field below v35 and a v35 plan that breaks its pair", async () => {
     const source = await scoped();
-    source.plans.setRecap(source.task.id, SECTION, agent);
+    seedRecap(source.db, source.task.id, SECTION);
     const plain = await exportOf(source, "v30-plain");
     expect(JSON.parse(await readFile(join(plain, "project.json"), "utf8")).version).toBe(30);
     expect(JSON.parse(await readFile(join(plain, "tasks", `${source.task.id}.json`), "utf8")).plan).not.toHaveProperty("recapBaselineBody");
@@ -3651,32 +3651,32 @@ describe("archive v30: the Overview field of the plan", () => {
     await expect(importProject(setup().bb, setup().store, current, false)).rejects.toThrow(/is not the acknowledged current text/);
     // The untouched export still imports, with the pair intact.
     const target = await importedHead(out, held.task.id);
-    expect(target.head(held.task.id)!.recap).toMatchObject({ baselineRevision: 1, baselineBody: SECTION, revision: 2 });
+    expect(target.capture(held.task.id)).toMatchObject({ recapAckRevision: 1, recapBaselineBody: SECTION, recapRevision: 2 });
   });
 
   it("infers the baseline of an older snapshot only when its acknowledged revision is the current text, and never keeps a local one", async () => {
     // r1 read and current: the text is the baseline. r1 read, r2 current: not held.
     const read = await scoped();
-    read.plans.setRecap(read.task.id, SECTION, agent);
-    read.plans.acknowledgeRecap(read.task.id, 1, owner);
+    seedRecap(read.db, read.task.id, SECTION);
+    seedRecapRead(read.db, read.task.id);
     const same = await exportOf(read, "v34-same");
     await edit(same, (manifest, records) => { manifest.version = 34; for (const record of records) if (record.plan) delete record.plan.recapBaselineBody; });
-    expect((await importedHead(same, read.task.id)).head(read.task.id)!.recap).toMatchObject({ acknowledged: true, baselineRevision: 1, baselineBody: SECTION });
+    expect((await importedHead(same, read.task.id)).capture(read.task.id)).toMatchObject({ recapRevision: 1, recapAckRevision: 1, recapBaselineBody: SECTION });
     const moved = await withRecap();
     // The target has this plan with a local baseline (r1). An older snapshot that says r2 is acknowledged replaces the pair with the text it carries (r2),
     // and one that leaves r1 acknowledged keeps the local pair, which is the same acknowledgement.
     const target = setup();
     const local = createPlanStore(target.bb.storage.database(), target.store.tasks);
     await importProject(target.bb, target.store, await exportOf(moved, "v35-first"), false);
-    expect(local.head(moved.task.id)!.recap).toMatchObject({ revision: 2, baselineRevision: 1, baselineBody: SECTION });
+    expect(local.capture(moved.task.id)).toMatchObject({ recapRevision: 2, recapAckRevision: 1, recapBaselineBody: SECTION });
     const older = await exportOf(moved, "v32-moved");
     await edit(older, (manifest, records) => { manifest.version = 32; for (const record of records) if (record.plan) { delete record.plan.recapBaselineBody; record.plan.recapAckRevision = 2; } });
     await importProject(target.bb, target.store, older, true);
-    expect(local.head(moved.task.id)!.recap).toMatchObject({ revision: 2, acknowledged: true, baselineRevision: 2, baselineBody: "You get two tables." });
+    expect(local.capture(moved.task.id)).toMatchObject({ recapRevision: 2, recapAckRevision: 2, recapBaselineBody: "You get two tables." });
     const lost = await exportOf(moved, "v32-lost");
     await edit(lost, (manifest, records) => { manifest.version = 32; for (const record of records) if (record.plan) { delete record.plan.recapBaselineBody; record.plan.recapRevision = 3; } });
     await importProject(target.bb, target.store, lost, true);
-    expect(local.head(moved.task.id)!.recap).toMatchObject({ revision: 3, acknowledged: false, baselineRevision: null, baselineBody: null });
+    expect(local.capture(moved.task.id)).toMatchObject({ recapRevision: 3, recapAckRevision: 1, recapBaselineBody: null });
   });
 
   it("maps a v29 plan the way the migration does: the Overview section becomes revision 1, a matching confirmation its acknowledgement", async () => {
@@ -3685,7 +3685,7 @@ describe("archive v30: the Overview field of the plan", () => {
     await asV29(out, { recapConfirmedHash: sha(SECTION), recapConfirmedVersion: 1, recapConfirmedAt: "2026-01-02T00:00:00.000Z", recapConfirmedBy: "Owner", recapFirstConfirmedAt: "2026-01-02T00:00:00.000Z" });
     const plans = await importedHead(out, source.task.id);
     const head = plans.head(source.task.id)!;
-    expect(head.recap).toMatchObject({ body: SECTION, revision: 1, updatedAt: head.updatedAt, updatedBy: agent.name, acknowledged: true, acknowledgedAt: "2026-01-02T00:00:00.000Z", acknowledgedBy: "Owner", firstAcknowledgedAt: "2026-01-02T00:00:00.000Z", waiting: false });
+    expect(plans.capture(source.task.id)).toMatchObject({ recapBody: SECTION, recapRevision: 1, recapUpdatedAt: head.updatedAt, recapUpdatedBy: agent.name, recapAckRevision: 1, recapAckAt: "2026-01-02T00:00:00.000Z", recapAckBy: "Owner", recapFirstAckAt: "2026-01-02T00:00:00.000Z" });
     // The body keeps its section: a plan body is never rewritten.
     expect(plans.capture(source.task.id)!.body).toBe(LEGACY_BODY);
   });
@@ -3696,17 +3696,17 @@ describe("archive v30: the Overview field of the plan", () => {
     // No confirmation at all: unread.
     const unread = await exportOf(source, "v29-unread");
     await asV29(unread, {});
-    expect((await importedHead(unread, source.task.id)).head(source.task.id)!.recap).toMatchObject({ body: SECTION, revision: 1, acknowledged: false, acknowledgedAt: null, firstAcknowledgedAt: null, waiting: true });
+    expect((await importedHead(unread, source.task.id)).capture(source.task.id)).toMatchObject({ recapBody: SECTION, recapRevision: 1, recapAckRevision: null, recapAckAt: null, recapFirstAckAt: null });
     // The section was edited after the confirmation (hash mismatch): unread, the cohort marker kept.
     const edited = await exportOf(source, "v29-edited");
     await asV29(edited, { recapConfirmedHash: sha("An older text."), recapConfirmedVersion: 1, recapConfirmedAt: first, recapConfirmedBy: "Owner", recapFirstConfirmedAt: first });
-    expect((await importedHead(edited, source.task.id)).head(source.task.id)!.recap).toMatchObject({ body: SECTION, acknowledged: false, acknowledgedAt: null, firstAcknowledgedAt: first });
+    expect((await importedHead(edited, source.task.id)).capture(source.task.id)).toMatchObject({ recapBody: SECTION, recapAckRevision: null, recapAckAt: null, recapFirstAckAt: first });
     // The section is gone and a Russian heading never counts: nothing to read, the marker kept.
     for (const [name, body] of [["deleted", BODY], ["russian", "# Plan\n\n## Рекап\nВы получаете одну таблицу.\n\n## Steps\n- one\n"]] as const) {
       const gone = await scoped(body);
       const out = await exportOf(gone, `v29-${name}`);
       await asV29(out, { recapConfirmedHash: sha(SECTION), recapConfirmedVersion: 1, recapConfirmedAt: first, recapConfirmedBy: "Owner", recapFirstConfirmedAt: first });
-      expect((await importedHead(out, gone.task.id)).head(gone.task.id)!.recap).toMatchObject({ body: null, revision: 0, acknowledged: false, firstAcknowledgedAt: first, waiting: false });
+      expect((await importedHead(out, gone.task.id)).capture(gone.task.id)).toMatchObject({ recapBody: null, recapRevision: 0, recapAckRevision: null, recapFirstAckAt: first });
     }
   });
 
@@ -3725,8 +3725,8 @@ describe("archive v30: the Overview field of the plan", () => {
     });
     const target = setup();
     await importProject(target.bb, target.store, out, false);
-    const head = createPlanStore(target.bb.storage.database(), target.store.tasks).head(source.task.id)!;
-    expect(head).toMatchObject({ approvedVersion: 1, scopeChangedAt: approvedAt, recap: { body: null, revision: 0, acknowledged: false, waiting: false } });
+    const head = createPlanStore(target.bb.storage.database(), target.store.tasks).capture(source.task.id)!;
+    expect(head).toMatchObject({ approvedVersion: 1, scopeChangedAt: approvedAt, recapBody: null, recapRevision: 0, recapAckRevision: null });
     expect(target.store.tasks.getProject(source.project.id)).toMatchObject({ strictPlanning: "on" });
   });
 
@@ -3770,7 +3770,7 @@ describe("archive v30: the Overview field of the plan", () => {
     const target = setup();
     await importProject(target.bb, target.store, out, false);
     expect(target.store.tasks.getProject(source.project.id)?.strictPlanning).toBe("off");
-    expect(createPlanStore(target.bb.storage.database(), target.store.tasks).head(source.task.id)).toMatchObject({ approvedVersion: 1, scopeChangedAt: null, recap: null });
+    expect(createPlanStore(target.bb.storage.database(), target.store.tasks).capture(source.task.id)).toMatchObject({ approvedVersion: 1, scopeChangedAt: null, recapBody: null, recapRevision: 0 });
   });
 
   it("carries a stored understanding question of release 0.126.0 through a v29 and a v28 import as a plain decision", async () => {
@@ -3802,7 +3802,7 @@ describe("archive v30: the Overview field of the plan", () => {
       await importProject(target.bb, target.store, out, false);
       const questions = (await createStructuredStore(target.bb, target.store).handlers.listQuestions({ taskId: source.task.id })).questions;
       expect(questions[0]).toMatchObject({ spec: true, answerText: "Fine." });
-      expect(createPlanStore(target.bb.storage.database(), target.store.tasks).head(source.task.id)!.recap).toMatchObject({ body: null, acknowledged: false });
+      expect(createPlanStore(target.bb.storage.database(), target.store.tasks).capture(source.task.id)).toMatchObject({ recapBody: null, recapAckRevision: null });
     }
   });
 
@@ -4090,12 +4090,13 @@ describe("archive v34: the Overview gate facts", () => {
   /** A project with a plan approved by the critic, Recap r1, and the owner's Approve of it recorded with the gate on. */
   async function gateSnapshot(facts: boolean) {
     const source = await seed();
-    source.store.tasks.updateProject(source.project.id, { planning: "required", strictPlanning: "on", requireRecapApproval: "on" });
+    source.store.tasks.updateProject(source.project.id, { planning: "required", strictPlanning: "on" });
     const plans = createPlanStore(source.bb.storage.database(), source.store.tasks);
     plans.save({ taskId: source.task.id, op: "replace", baseVersion: 0, body: "# Plan\n\n## Steps\nDo it.\n", summary: "Plan", author: agentAuthor });
     plans.setState(source.task.id, "approved", ownerAuthor);
-    plans.setRecap(source.task.id, "You get one table.", agentAuthor);
-    if (facts) plans.acknowledgeRecap(source.task.id, 1, ownerAuthor);
+    const db = source.bb.storage.database();
+    seedRecap(db, source.task.id, "You get one table.");
+    if (facts) seedRecapRead(db, source.task.id, { approved: true });
     const out = join(await directory(), "snapshot");
     await exportProject(source.bb, source.store, source.project.id, out);
     const manifestPath = join(out, "project.json");
@@ -4104,7 +4105,7 @@ describe("archive v34: the Overview gate facts", () => {
   }
   const row = (bb: { storage: { database(): any } }, taskId: string) => bb.storage.database().prepare("SELECT * FROM task_plans WHERE task_id=?").get(taskId);
 
-  it("writes the gate facts only for a plan that has them, keeps the project switch local and round-trips the facts", async () => {
+  it("writes the gate facts only for a plan that has them, exports no project switch and round-trips the facts", async () => {
     const f = await gateSnapshot(true);
     const manifest = await f.manifest();
     // An Approve also reads the Recap, so its text is the held baseline: the snapshot is v35, which still carries the gate facts.
@@ -4114,8 +4115,6 @@ describe("archive v34: the Overview gate facts", () => {
     const target = setup();
     await importProject(target.bb, target.store, f.out, false);
     expect(row(target.bb, f.task.id)).toMatchObject({ recap_gate_approved_revision: 1, recap_refresh_required: 0 });
-    // The switch is not imported: the restored project starts with it off.
-    expect(target.store.tasks.getProject(f.project.id)?.requireRecapApproval).toBe("off");
     // An import over the same snapshot finds no conflict.
     await importProject(target.bb, target.store, f.out, true);
     // Without any fact the snapshot keeps its older version and writes no field.
@@ -4201,18 +4200,9 @@ describe("Overview notes in an archive", () => {
     const db = source.bb.storage.database();
     const plans = createPlanStore(db, source.store.tasks);
     plans.save({ taskId: source.task.id, op: "replace", baseVersion: 0, body: "# Plan\n\nSteps.", summary: "First", author } as Parameters<typeof plans.save>[0]);
-    plans.setRecap(source.task.id, "You get one table.\n\nOut of scope: the UI.", author);
-    const notes = createRecapNoteStore(db, source.store.tasks);
-    const first = notes.create({ taskId: source.task.id, kind: "comment", exact: "one table", prefix: "You get ", suffix: ".", revision: 1, body: "Why one?", authorName: "You" });
-    notes.create({ taskId: source.task.id, kind: "remove", exact: "the UI", prefix: "scope: ", suffix: ".", revision: 1, body: "", authorName: "You" });
-    const ids = [first.id];
-    const key = sendReceiptKey({ pair: [1, null], token: notes.list(source.task.id).token, ids: [first.id, notes.capture(source.task.id)[1]!.id], comment: null });
-    db.transaction(() => {
-      notes.commitSend(source.task.id, { revision: 1, token: notes.list(source.task.id).token, ids: notes.capture(source.task.id).map((note) => note.id) });
-      notes.saveReceipt(source.task.id, key, "{}");
-    })();
-    void ids;
-    notes.reply({ taskId: source.task.id, number: 1, body: "Shortened.", addressed: true, author });
+    seedRecap(db, source.task.id, "You get one table.\n\nOut of scope: the UI.", author.name);
+    seedRecapNotes(db, source.task.id);
+    const notes = createRecapNoteStore(db);
     const out = join(await directory(), "snapshot");
     await exportProject(source.bb, source.store, source.project.id, out);
     const recordPath = join(out, "tasks", `${source.task.id}.json`);
@@ -4227,7 +4217,7 @@ describe("Overview notes in an archive", () => {
     expect(JSON.stringify(record)).not.toContain("receipt");
     const target = setup();
     await importProject(target.bb, target.store, f.out, false);
-    const imported = createRecapNoteStore(target.bb.storage.database(), target.store.tasks).capture(f.task.id);
+    const imported = createRecapNoteStore(target.bb.storage.database()).capture(f.task.id);
     expect(imported).toEqual(f.notes.capture(f.task.id));
     expect(imported.map((note) => note.state)).toEqual(["addressed", "sent"]);
     // An import never replays a send: no receipt arrives.

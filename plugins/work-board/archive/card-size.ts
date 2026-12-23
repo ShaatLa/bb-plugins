@@ -28,7 +28,7 @@ function cardRecord(bb: BbPluginApi, store: TasksApiStore, taskId: string, whole
   const journalIds = db.prepare<[string], { id: string }>("SELECT id FROM comments WHERE task_id=? AND kind='system' AND body LIKE 'Definition of done %' ORDER BY CASE WHEN dod_order IS NULL THEN 0 ELSE 1 END,dod_order,rowid").all(taskId).map(row => row.id);
   const dod = readDod(db, taskId);
   const staffing = captureStaffingProject(db, task.projectId, taskId).get(taskId);
-  const recapNotes = createRecapNoteStore(db, store.tasks).capture(taskId);
+  const recapNotes = createRecapNoteStore(db).capture(taskId);
   const exemption = readExemption(db, taskId);
   const roles = customCatalog(db, task.projectId) !== null || !!db.prepare<[string]>("SELECT 1 FROM task_threads th JOIN tasks t ON t.id=th.task_id WHERE t.project_id=? AND th.role IS NOT NULL LIMIT 1").get(task.projectId) || !!db.prepare<[string]>("SELECT 1 FROM task_retired_leads th JOIN tasks t ON t.id=th.task_id WHERE t.project_id=? LIMIT 1").get(task.projectId);
   const named = <T extends { title: string; presetName: string | null }>(link: T): T => ({ ...link, title: safeDisplayName(link.title) as string, presetName: safeDisplayName(link.presetName) as string | null });

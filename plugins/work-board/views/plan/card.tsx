@@ -5,7 +5,6 @@ import { taskPlanMarkdownLink } from "../../shared/task-link.js";
 import { formatRelativeTime } from "../activity/time.js";
 import { ActorLabel, ThreadChip } from "../../components/thread-chip.js";
 import { usePlanningProject, usePlanOverview } from "./data.js";
-import { RecapBlock } from "./recap-block.js";
 import { useOpenPlan } from "./open.js";
 import { PlanStateChip } from "./state-chip.js";
 import { Button } from "@/components/ui/button";
@@ -111,12 +110,6 @@ export function PlanCard({ task, iteration }: { task: Task; iteration?: PlanIter
                 iteration.choice === "split" ? (iteration.held ? "Splitting · plan frozen" : "Splitting") : "Waiting for your decision"}
             </QuestionLink>}
           </p> : null}
-          {/* Above the stretched button, so its Acknowledge button and text stay usable. */}
-          {plan.recap?.body ? (
-            <div className="relative z-10 mt-3">
-              <RecapBlock taskId={task.id} recap={plan.recap} planState={plan.state} onStale={overview.refresh} readOnly={Boolean(task.archivedAt)} />
-            </div>
-          ) : null}
         </div>
       )}
     </section>

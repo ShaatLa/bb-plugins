@@ -22,7 +22,6 @@ import { openTaskTab } from "../embed/task-tab.js";
 import { PlanRail, type RailTab } from "./rail.js";
 import { ApproveButton, GeneralNoteButton, SendFeedbackButton } from "./review-actions.js";
 import { CommentPopover, SelectionToolbar, useBodySelection, type Selected } from "./selection-toolbar.js";
-import { RecapBlock } from "./recap-block.js";
 import { PlanStateChip } from "./state-chip.js";
 import { PlanToc } from "./toc.js";
 import { Button } from "@/components/ui/button";
@@ -556,7 +555,6 @@ function PlanViewBody({ taskKey, surface, task, threadEditSerial, onThreadEditHa
                 onCompare={(version) => { setCompare({ from: version - 1, to: version }); setMode("compare"); }}
               />
             ) : null}
-            {head && mode === "read" && viewedVersion === null ? <RecapBlock taskId={taskId!} recap={head.recap} planState={head.state} onStale={overview.refresh} readOnly={archived} /> : null}
             {body}
           </div>
           {head ? (

@@ -360,7 +360,7 @@ describe("critical card", () => {
     expect(f.sendBodies(LEAD_A).join("\n")).toContain("owner approval is pending");
     const counts = async () => ((await f.call("questionCounts", { taskIds: [card.id] })) as { counts: { waitingOnOwner: boolean; unanswered: number; planApproval: boolean }[] }).counts[0]!;
     expect(await counts()).toMatchObject({ waitingOnOwner: true, unanswered: 1, planApproval: true });
-    expect(autoCardBlock(f.db, f.store.tasks, card.id)).toBe("the card waits for an owner decision");
+    expect(autoCardBlock(f.db, card.id)).toBe("the card waits for an owner decision");
     expect(unassignedCandidateSkip(f.db, card.id)).toBe("the card waits for an owner decision");
     // With planning off the owner cannot approve, so nothing advertises or holds for it.
     f.store.tasks.updateProject(f.tracker.id, { planning: "off" });

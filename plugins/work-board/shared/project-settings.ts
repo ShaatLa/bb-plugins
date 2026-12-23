@@ -18,7 +18,6 @@ export const planExemptionPolicySchema = z.enum(["off", "manager", "lead_or_mana
 export const planningOn = (project: { planning?: string | null }) => project.planning === "optional" || project.planning === "required";
 export const planningRequired = (project: { planning?: string | null }) => project.planning === "required";
 export const planningOffMessage = (prefix: string) => `planning is off for project ${prefix}; the owner or the project manager can enable it`;
-/** Whether an executor, designer or QA start waits for the owner's Approve on the current Recap (strict planning only); the owner or the project manager turns it on or off. */
 /** Automation switches of the closed-card thread handling; both default to on. */
 export const ownerLanguageSchema = z.enum(["en", "ru"]);
 export type OwnerLanguage = z.infer<typeof ownerLanguageSchema>;

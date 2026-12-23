@@ -89,7 +89,7 @@ bb work-board start EXA-1 --agent codex/gpt-5 --reasoning high   # a project wit
 - Retryable refusals wait at least one minute; permanent refusals and unknown outcomes hold the stay. Inspect the waiting line and start log. Resolve only the exact authenticated child, using `--stopped` after positive host proof when attachment cannot finish. A `--stopped` on a child that is still live does not block it: Spawn Gate's next report attaches it.
 - A card whose lead already has an active card (or an earlier send to it still in flight or held)
   keeps its place and the next eligible card starts. A card with a pause, an open owner question, a
-  Recap hold, a blocker, a scheduled start or an unresolved start is skipped.
+  blocker, a scheduled start or an unresolved start is skipped.
 - A send to a lead keeps a delivery hold until the host shows the exact input finished. While it is
   held, the slot counts and other starts and schedules are blocked. The ordinary Spawn Gate builder CLI can launch a child when its caller-supplied CLI thread context matches the recipient and the host validates that parent; the delivery hold remains open;
   `bb work-board start KEY --resolve sent` rechecks it (it never resends and refuses while the input

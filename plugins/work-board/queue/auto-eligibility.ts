@@ -1,10 +1,8 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import type { TasksApiStore } from "../api";
 import { openGateAttemptOf } from "../active-limit/gate-store";
 import { openReservationOf } from "../active-limit/store";
-import { OWNER_QUESTION, RECAP_WAITING, UNANSWERED_QUESTION } from "../db/waiting-on-owner";
+import { OWNER_QUESTION, UNANSWERED_QUESTION } from "../db/waiting-on-owner";
 import { CRITICAL_WAITING } from "../triage/store";
-import { recapGateHold } from "../plans/recap-gate";
 import { activeStart, cardFacts, latestAutoUnassignedForStay, unfinishedPredecessors } from "../schedule/store";
 import { unsettledQueueDelivery } from "./queue-starts";
 import { currentStay, queuePhase, zoneOf } from "./store";
@@ -21,7 +19,7 @@ export const hasCurrentLead = (db: Database, taskId: string): boolean =>
 
 /**
  * Why an unassigned (`START_QUEUE`) card is skipped as a candidate for automatic lead launch, allowing later unassigned rows
- * to become the head instead. Exempts `recapGateHold` and `RECAP_WAITING`. Does not skip launching/reconcile/refusal holds
+ * to become the head instead. Does not skip launching/reconcile/refusal holds
  * (those retain their place as the unassigned head).
  */
 export function unassignedCandidateSkip(db: Database, taskId: string, options: { nowMs?: number } = {}): string | null {
@@ -87,9 +85,9 @@ export function unassignedHeadHold(db: Database, taskId: string, stay: string | 
 
 /**
  * Why a card may not be started automatically right now, from Work Board's own records; null when nothing holds it back. Every check here is one the manual Start makes (queue phase, closure,
- * blockers, the owner's Recap approval, a scheduled start, an unresolved or already sent start) plus the two an automatic start adds: an applied pause and an open owner question.
+ * blockers, a scheduled start, an unresolved or already sent start) plus the two an automatic start adds: an applied pause and an open owner question.
  */
-export function autoCardBlock(db: Database, tasks: TasksApiStore["tasks"], taskId: string, options: { nowMs?: number } = {}): string | null {
+export function autoCardBlock(db: Database, taskId: string, options: { nowMs?: number } = {}): string | null {
   const nowMs = options.nowMs ?? Date.now();
   const card = cardFacts(db, taskId);
   if (!card) return "the card does not exist";
@@ -97,7 +95,6 @@ export function autoCardBlock(db: Database, tasks: TasksApiStore["tasks"], taskI
   const status = db.prepare<[string], { status: string }>("SELECT status FROM tasks WHERE id=?").get(taskId)!.status;
   if (queuePhase(zoneOf(db, card.projectId), status) !== "pre") return "the card is already in work";
   if (unfinishedPredecessors(db, taskId).length) return "the card is blocked by an unfinished predecessor";
-  if (recapGateHold(db, tasks, taskId)) return "the owner's Recap approval holds the card back";
   const scheduled = activeStart(db, taskId);
   if (scheduled) return "the card has a scheduled or unresolved start";
   if (unsettledQueueDelivery(db, taskId)) return "a start of the card to a session is not settled";
@@ -107,7 +104,7 @@ export function autoCardBlock(db: Database, tasks: TasksApiStore["tasks"], taskI
   if (failed && Date.parse(failed.updated_at) > nowMs - AUTO_RETRY_MS) return "the last automatic send of this stay failed; it is tried again after a pause";
   if (stay && db.prepare<[string, string], { one: number }>("SELECT 1 AS one FROM queue_starts WHERE task_id=? AND stay=? AND state='sent'").get(taskId, stay)) return "the card was already started in this stay";
   if (db.prepare<[string, string], { one: number }>("SELECT 1 AS one FROM task_pauses WHERE task_id=? AND applied=1 AND signal<>'held' AND (until IS NULL OR until>?) LIMIT 1").get(taskId, new Date(nowMs).toISOString())) return "the card is paused";
-  if (db.prepare<[string], { one: number }>(`SELECT 1 AS one FROM tasks t WHERE t.id=? AND (EXISTS (SELECT 1 FROM task_questions q WHERE q.task_id=t.id AND ${OWNER_QUESTION}) OR ${RECAP_WAITING} OR ${CRITICAL_WAITING})`).get(taskId)) return "the card waits for an owner decision";
+  if (db.prepare<[string], { one: number }>(`SELECT 1 AS one FROM tasks t WHERE t.id=? AND (EXISTS (SELECT 1 FROM task_questions q WHERE q.task_id=t.id AND ${OWNER_QUESTION}) OR ${CRITICAL_WAITING})`).get(taskId)) return "the card waits for an owner decision";
   // Pending but not the owner's: Oracle holds the open decision, and the start still waits for it.
   if (db.prepare<[string], { one: number }>(`SELECT 1 AS one FROM task_questions q WHERE q.task_id=? AND ${UNANSWERED_QUESTION}`).get(taskId)) return "the card waits for an Oracle decision";
   return null;

@@ -54,7 +54,7 @@ export const hasPlan = (db: Database, taskId: string): boolean => db.prepare<[st
 
 /**
  * The one test of whether a recorded exemption acts now: the project's policy is not off, and the same card is open (not archived, not closed),
- * not an epic, not triaged as critical and has no saved plan. the Recap gate's `recapGate.reason = fast_path` reads this too; no other flag is defined.
+ * not an epic, not triaged as critical and has no saved plan. No other flag is defined.
  */
 export function planExemptionActive(db: Database, task: TaskLike, project: ProjectLike): boolean {
   if ((project.planExemptionPolicy ?? "off") === "off" || task.type === "epic" || task.archivedAt || isClosedStatus(project, task.status)) return false;

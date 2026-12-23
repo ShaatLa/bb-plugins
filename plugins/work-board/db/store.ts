@@ -112,14 +112,12 @@ interface ProjectRow {
   lead_idle_minutes: number;
   archive_threads_on_close: string;
   strict_planning: string;
-  overview: string;
   max_plan_iterations: number | null;
   owner_language: string;
   archive_reviewer_on_approval: string;
   notify_manager_on_plan_scope_change: string;
   steer_reviewer_verdicts: string;
   plan_exemption_policy: string;
-  require_recap_approval: string;
   session_role_instructions: string | null;
   planning: string | null;
   plan_flags_initialized: number;
@@ -439,14 +437,12 @@ function projectFromRow(row: ProjectRow): Project {
     archiveThreadsOnClose: archiveSettingSchema.parse(row.archive_threads_on_close),
     strictPlanning: archiveSettingSchema.parse(row.strict_planning),
     planFreeze: archiveSettingSchema.parse(row.strict_planning),
-    overview: archiveSettingSchema.parse(row.overview),
     maxPlanIterations: maxPlanIterationsSchema.parse(row.max_plan_iterations),
     ownerLanguage: ownerLanguageSchema.parse(row.owner_language),
     archiveReviewerOnApproval: archiveSettingSchema.parse(row.archive_reviewer_on_approval),
     notifyManagerOnPlanScopeChange: archiveSettingSchema.parse(row.notify_manager_on_plan_scope_change),
     steerReviewerVerdicts: archiveSettingSchema.parse(row.steer_reviewer_verdicts),
     planExemptionPolicy: planExemptionPolicySchema.parse(row.plan_exemption_policy ?? "off"),
-    requireRecapApproval: archiveSettingSchema.parse(row.require_recap_approval ?? "off"),
     ...(row.session_role_instructions == null ? {} : { sessionRoleInstructions: row.session_role_instructions }),
     planning: planningSchema.parse(row.planning ?? "off"),
     planFlagsInitialized: row.plan_flags_initialized === 1,
@@ -1026,10 +1022,8 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
         assertNoSecrets(instructions ?? undefined, "session role instructions");
         db.prepare<[string | null, string]>("UPDATE projects SET session_role_instructions = ? WHERE id = ?").run(instructions, id);
       }
-      if (input.overview !== undefined || input.strictPlanning !== undefined) db.prepare<[string, string]>("UPDATE projects SET overview = ? WHERE id = ?").run(archiveSettingSchema.parse(input.overview ?? input.strictPlanning), id);
       if (input.ownerLanguage !== undefined) db.prepare<[string, string]>("UPDATE projects SET owner_language = ? WHERE id = ?").run(ownerLanguageSchema.parse(input.ownerLanguage), id);
       if (input.maxPlanIterations !== undefined) db.prepare<[number | null, string]>("UPDATE projects SET max_plan_iterations = ? WHERE id = ?").run(maxPlanIterationsSchema.parse(input.maxPlanIterations), id);
-      if (input.requireRecapApproval !== undefined) db.prepare<[string, string]>("UPDATE projects SET require_recap_approval = ? WHERE id = ?").run(archiveSettingSchema.parse(input.requireRecapApproval), id);
 
       const ids = new Set(statuses.map((status) => status.id));
       // Archived cards count too: the query takes every card of the project.
