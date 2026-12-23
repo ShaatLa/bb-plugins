@@ -356,6 +356,60 @@ describe("Blocked", () => {
     expect(f.sentTo(MANAGER)).toBe(0);
   });
 
+  /** bb leaves a queued message out of the queue while it tries to dispatch it; a held one is put back, a free one starts its turn. */
+  function claim(f: Awaited<ReturnType<typeof setup>>, threadId: string) {
+    const index = f.threads.rows.findIndex((row) => row.threadId === threadId);
+    expect(index).toBeGreaterThanOrEqual(0);
+    const [row] = f.threads.rows.splice(index, 1);
+    const requeue = () => { f.threads.rows.push(row!); };
+    return { requeue, deliver: () => { requeue(); f.threads.dispatchRow(row!); } };
+  }
+
+  it("waits while the requested changes are held for the planner, then sends v2 to the critic", async () => {
+    const f = await setup();
+    await f.toReview();
+    const planner = f.thread("planner");
+    f.threads.sendMode = "queue";
+    await f.reject();
+    await f.tick(2);
+    const held = claim(f, planner);
+    await f.tick(2);
+    expect(await f.open()).toEqual([]);
+    expect(f.archived()).not.toContain("planner");
+    held.requeue();
+    await f.tick(2);
+
+    claim(f, planner).deliver();
+    f.threads.sendMode = "inline";
+    f.hosts.set(planner, { ...f.hosts.get(planner), status: "active" });
+    await f.savePlan();
+    f.end(planner);
+    await f.tick(2);
+    expect(f.planVersion()).toMatchObject({ state: "in_review", version: 2 });
+    expect(f.roles()).toEqual(["discovery", "planner", "critic"]);
+    expect(await f.open()).toEqual([]);
+  });
+
+  it.each(["planner", "critic"] as const)("judges a %s only after its message reached it", async (step) => {
+    const f = await setup();
+    await f.tick();
+    await f.savePack();
+    f.end(f.thread("discovery"));
+    if (step === "critic") { await f.tick(2); await f.savePlan(); f.end(f.thread("planner")); }
+    f.threads.sendMode = "queue";
+    await f.tick(2);
+    const session = f.thread(step);
+    const held = claim(f, session);
+    f.end(session);
+    await f.tick(2);
+    expect(await f.open()).toEqual([]);
+    expect(f.archived()).not.toContain(step);
+
+    held.deliver();
+    await f.tick(2);
+    expect(await f.open()).toHaveLength(1);
+  });
+
   /** A critic's turn ends without a verdict on the version after `rejected` refusals; the owner retries. */
   async function retriedReview(rejected: number) {
     const f = await setup();

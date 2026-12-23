@@ -42,6 +42,31 @@ async function sessionState(bb: BbPluginApi, threadId: string): Promise<Session>
   }
 }
 
+/** When the session was last asked for something in a message (the brief, requested changes, the review); 0 for one that has only its spawn prompt. */
+function askedAt(db: Database, taskId: string, row: StepStart): number {
+  const at = (value: string | null | undefined) => Date.parse(value ?? "") || 0;
+  if (row.step === "critic") {
+    return at(db.prepare<[string, string], { submitted_at: string }>("SELECT submitted_at FROM task_plan_reviews WHERE task_id=? AND reviewer_thread=? AND outcome='pending'").get(taskId, row.threadId!)?.submitted_at);
+  }
+  if (row.step !== "planner") return 0;
+  const plan = db.prepare<[string], { updated_at: string }>("SELECT updated_at FROM task_plans WHERE task_id=? AND state='changes_requested'").get(taskId);
+  return Math.max(at(row.afterAttach), at(plan?.updated_at));
+}
+
+/**
+ * Whether a message sent at `since` reached the session. bb leaves a queued message out of the queue while it dispatches it, so an empty
+ * queue does not prove it; a turn requested since then does.
+ */
+async function arrived(bb: BbPluginApi, threadId: string, since: number): Promise<boolean> {
+  if (!since) return true;
+  try {
+    const [request] = await bb.sdk.threads.events.list({ threadId, types: ["client/turn/requested"], order: "desc", limit: "1" });
+    return request !== undefined && request.createdAt >= since;
+  } catch {
+    return false;
+  }
+}
+
 const linked = (db: Database, taskId: string, threadId: string) =>
   Boolean(db.prepare<[string, string], { one: number }>("SELECT 1 AS one FROM task_threads WHERE task_id=? AND thread_id=?").get(taskId, threadId));
 
@@ -118,7 +143,7 @@ async function act(bb: BbPluginApi, store: TasksApiStore, task: Task, run: Run, 
   const current = starts.filter((row) => row.createdAt >= run.at && row.threadId && linked(db, task.id, row.threadId));
   const planner = current.filter((row) => row.step === "planner").at(-1);
   if (planner && planner.afterAttach === null) {
-    setAfterAttach(db, planner.id, "briefed");
+    setAfterAttach(db, planner.id, new Date().toISOString());
     if (!await tell(bb, planner.threadId!, plannerBrief(db, task))) setAfterAttach(db, planner.id, null);
   }
   const critic = current.filter((row) => row.step === "critic").at(-1);
@@ -187,7 +212,12 @@ async function stalled(bb: BbPluginApi, store: TasksApiStore, task: Task, run: R
     const owes = () => row.step === "discovery" ? !discoveryPack(db, task.id, starts)
       : row.step === "planner" ? !runPlanSaver(db, task.id, run, starts) || planState(db, task.id)?.state === "changes_requested"
       : reviewing(row.threadId!) || (awaitsCritic(db, task.id) && !linked(db, task.id, row.threadId!));
-    if (!owes() || await sessionState(bb, row.threadId) === "busy") continue;
+    if (!owes()) continue;
+    // Read before the state: bb marks the session busy in the same write as the request, so a request found and an idle session mean its turn ended.
+    const heard = await arrived(bb, row.threadId, askedAt(db, task.id, row));
+    const session = await sessionState(bb, row.threadId);
+    // A session that is gone gets no message any more.
+    if (session === "busy" || (session === "ended" && !heard)) continue;
     // The host read took time: the output may have arrived, or a question or a new run with it.
     if (!owes() || openQuestion(db, task.id) || pipelineRun(db, task.id)?.at !== run.at || plan?.version !== planState(db, task.id)?.version) return;
     await askOwner(bb, store, task, row.step, "ended", `the ${row.step} session @thread:${row.threadId} ended without its output`);
