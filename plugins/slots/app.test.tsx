@@ -672,7 +672,30 @@ test("each machine's heavy section shows whether the owner is away and why", asy
   expect(await slot.findByText("Present: media playing (audio)")).toBeTruthy();
   await switchMachine(slot, "Build box");
   const remote = slot.container.querySelector("section")!;
-  expect(within(remote).getByText("Away 23 min: 2 more heavy jobs allowed")).toBeTruthy();
+  expect(within(remote).getByText("Away 23 min: 4 slots instead of 2")).toBeTruthy();
+});
+
+const fiveJobs = (away: boolean): StatusView => ({ ...fixture, pools: fixture.pools.map(p => p.pool !== "heavy" ? p : { ...p, queue: [],
+  leases: Array.from({ length: 5 }, (_, i) => ({ ...p.leases[0], id: `l${i}`, ...(i === 4 ? { away: true as const } : {}) })),
+  presence: away ? { away, idleMinutes: 40, extra: 1, reason: "no input 40 min" } : { away, idleMinutes: 0, extra: 0, reason: "recent input" } }) });
+const overLine = "Over the limit: the extra jobs started while you were away and will finish on their own";
+
+test("an away slot counts as available in the tile and the machine card", async () => {
+  const slot = render(() => ({ ok: true, data: fiveJobs(true) }));
+  expect((await slot.findByRole("region", { name: "Heavy slots" })).textContent).toContain("5 of 5 in use");
+  const pool = slot.getByRole("region", { name: "Heavy jobs" });
+  expect(within(pool).getByRole("img", { name: "5 of 5 slots in use" }).children).toHaveLength(5);
+  expect(pool.textContent).toContain("5 of 5 in use");
+  expect(within(pool).getByText("Away 40 min: 5 slots instead of 4")).toBeTruthy();
+  expect(slot.queryByText(overLine)).toBeNull();
+});
+
+test("after the owner returns, jobs above the limit are shown with their reason", async () => {
+  const slot = render(() => ({ ok: true, data: fiveJobs(false) }));
+  const tile = await slot.findByRole("region", { name: "Heavy slots" });
+  expect(tile.textContent).toContain("5 of 4 in use");
+  expect(within(tile).getByText(overLine)).toBeTruthy();
+  expect(within(slot.getByRole("region", { name: "Heavy jobs" })).getByText(overLine)).toBeTruthy();
 });
 
 test("each machine's heavy section shows its Docker health with every unknown part named, and nothing while the feature is unused", async () => {

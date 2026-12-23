@@ -350,3 +350,11 @@ it("prints one line for a machine with an older Slots and for an unknown machine
   const unknown = await recoverRun(["--host", "nope", "--dry-run"], { list: () => ({ ok: false, error: { code: "invalid-input", message: "unknown-host" } }) });
   expect(unknown.out).toMatchObject({ exitCode: 1, stdout: "unknown-host" });
 });
+
+it("status counts an away slot as available", () => {
+  const leases = Array.from({ length: 5 }, (_, i) => ({ id: `lease-${i}`, pool: "heavy", slotIndex: i, holderThreadId: "a", job: "tests", expiresAt: 0 }));
+  const pool = { hostId: "local", pool: "heavy", capacity: 4, leases, queue: [], presence: { away: true, idleMinutes: 40, extra: 1, reason: "no input 40 min" } };
+  const out = renderResult("status", { ok: true, data: { localHostId: "local", pools: [pool], titles: {} } }, false).stdout;
+  expect(out).toContain("5/5 slots held");
+  expect(out).toContain("Away 40 min: 5 slots instead of 4");
+});

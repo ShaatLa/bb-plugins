@@ -482,7 +482,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
     const { pool } = request;
     let failure: SlotsError | null = null, why: DenyReason = "capacity";
     const deny = (reason: DenyReason, code: SlotsError["code"], message: string, readings?: SlotsError["readings"]) => { failure = { code, message, ...(readings ? { readings } : {}) }; why = reason; };
-    let hostId = request.hostId, device: string | undefined, index = 0;
+    let hostId = request.hostId, device: string | undefined, index = 0, aboveBase = false;
     // An unpinned local-model request takes the first free registered device, then this Mac; a spilled heavy one its own host, then other machines.
     const options = candidates(request);
     if (!options.length) deny("capacity", "capacity", "No connected machine lists the required tools");
@@ -525,7 +525,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
       // Owner away: only the tick's pass grants above the base value, one slot per machine, re-checking the sample age now.
       if (input.type === "tick" && pool === "heavy" && !extra.has(hostId) && freshAway(hostId)) {
         const away = capacityFor(state, hostId, pool, ctx.settings, device, ctx.now, true);
-        if (leases.length < away) { extra.add(hostId); failure = null; break; }
+        if (leases.length < away) { extra.add(hostId); aboveBase = true; failure = null; break; }
       }
       deny("capacity", "capacity", "Pool is at capacity");
     }
@@ -534,7 +534,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
     const lease: Lease = { id: `lease-${state.nextId++}`, requestId, hostId, pool, slotIndex: index,
       ownerThreadId: request.threadId, holderThreadId: request.threadId, job: request.job, estMs: request.estMs,
       grantedAt: ctx.now, lastHeartbeatAt: ctx.now, expiresAt: 0, warnedAt: null,
-      uses: request.uses ?? [], autoRelease: request.autoRelease ?? false, graceUntil: request.graceUntil ?? null, ...(device === undefined ? {} : { device }), ...(hostId === originHostId ? {} : { homeHostId: originHostId }), ...(request.targetOriginHostId ? { explicitHost: true } : {}) };
+      uses: request.uses ?? [], autoRelease: request.autoRelease ?? false, graceUntil: request.graceUntil ?? null, ...(device === undefined ? {} : { device }), ...(hostId === originHostId ? {} : { homeHostId: originHostId }), ...(request.targetOriginHostId ? { explicitHost: true } : {}), ...(aboveBase ? { away: true } : {}) };
     refresh(lease);
     // Per run: the preferred host first, then the use's own local reason, then an auto run kept local by another run of the request, then why the preferred host was not taken.
     const auto = request.place === "auto" || !!request.spill;

@@ -10,7 +10,7 @@ import type { OrphanReport } from "./orphans.js";
 import type { WindowResult } from "./window-check.js";
 import { summarizeCpu, type CpuRecord, type CpuSummary } from "./cpu-series.js";
 import type { CpuView, LocalModelReadiness, PlacementSummary, Result, SettingsFormView, SettingView, ObserverView, RpcMethods, RequestOutcome, UseOutcome, StatusView, GateOutcome, HostSettings, Lease, AuditEvent, ReleaseOutcome, SlotRequest } from "./contract.js";
-import { dockerHostLine, LOCAL_OVERRIDE_REASONS, presenceText, SETUP_STEPS, isSetupError, WRAPPER_REASONS } from "./contract.js";
+import { dockerHostLine, LOCAL_OVERRIDE_REASONS, openSlots, overText, presenceText, SETUP_STEPS, isSetupError, WRAPPER_REASONS } from "./contract.js";
 import { plural } from "./lib/plural.js";
 import { parseSince } from "./runtime.js";
 import { MIRROR_KEY, type MirrorRecoverOutput } from "./mirror-recover-schema.js";
@@ -114,9 +114,10 @@ function humanOutput(method: string, data: unknown): string {
     case "status": {
       const view = data as StatusView;
       return [...(view.settingsWarnings ?? []).map(message => `Warning: ${message}`), ...view.pools.flatMap(p => [
-        `${p.pool}${p.hostId !== view.localHostId ? ` · ${view.leaseHosts?.[p.hostId]?.name ?? p.hostId}` : ""}${p.pool === "local-model" ? ` · ${p.device ?? "this Mac"}` : ""} · ${p.leases.length}/${plural(p.capacity, "slot")} held · ${p.queue.length} queued`,
+        `${p.pool}${p.hostId !== view.localHostId ? ` · ${view.leaseHosts?.[p.hostId]?.name ?? p.hostId}` : ""}${p.pool === "local-model" ? ` · ${p.device ?? "this Mac"}` : ""} · ${p.leases.length}/${plural(openSlots(p), "slot")} held · ${p.queue.length} queued`,
         ...(p.mode ? [`  ${p.mode.reason === "model-queued" ? "No new heavy jobs: local model queued" : p.mode.reason === "model-running" ? `Local model running · with model ${p.mode.withModel} · high ${p.mode.high}` : `Model hold over · heavy back to ${p.mode.high}`}`] : []),
-        ...(p.presence ? [`  ${presenceText(p.presence)}`] : []),
+        ...(p.presence ? [`  ${presenceText(p.presence, p.capacity)}`] : []),
+        ...(overText(p) ? [`  ${overText(p)}`] : []),
         ...(p.pool === "heavy" ? dockerLines(view, p.hostId) : []),
         ...(p.pool === "heavy" ? diskLines(view, p.hostId) : []),
         ...p.leases.map(l => `  ${leaseLine(l)} · ${line(view.titles[l.holderThreadId] ?? l.holderThreadId)}${(l.uses ?? []).map(u => view.mirrorWaits?.[u.id] === undefined ? "" : ` · ${u.id} waiting for the mirror since ${new Date(view.mirrorWaits[u.id]).toISOString()}`).join("")}`),

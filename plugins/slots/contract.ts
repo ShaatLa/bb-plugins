@@ -173,6 +173,8 @@ export interface Lease {
   /** Host of the request when a spilled lease runs on another machine (`hostId`). */
   homeHostId?: string;
   explicitHost?: true;
+  /** Granted above the ordinary heavy capacity while the owner was away. */
+  away?: true;
   /** Heavy only: relative to the thread's machine, with the reason and the preferred host at grant time. */
   placement?: "local" | "remote"; placeReason?: PlaceReason; preferHost?: string;
 }
@@ -312,8 +314,13 @@ export interface PoolSnapshot {
 }
 /** `extra` is the heavy capacity added while away (0 when present or under a local-model mode). */
 export interface PresenceView { away: boolean; idleMinutes: number | null; media?: string[]; extra: number; reason: string }
-/** Panel and CLI line, e.g. `Away 23 min: +2 heavy` or `Present: media playing (audio)`. */
-export const presenceText = (p: PresenceView) => p.away ? `Away ${p.idleMinutes ?? 0} min${p.reason === "display asleep" ? " (display asleep)" : ""}: ${p.extra} more heavy job${p.extra === 1 ? "" : "s"} allowed` : `Present: ${p.reason}`;
+/** Heavy slots open on a machine now: its ordinary capacity plus those added while the owner is away. */
+export const openSlots = (pool: { capacity: number; presence?: PresenceView }) => pool.capacity + (pool.presence?.extra ?? 0);
+/** Panel and CLI line, e.g. `Away 23 min: 5 slots instead of 4` or `Present: media playing (audio)`. */
+export const presenceText = (p: PresenceView, capacity: number) => p.away ? `Away ${p.idleMinutes ?? 0} min${p.reason === "display asleep" ? " (display asleep)" : ""}: ${p.extra ? `${capacity + p.extra} slot${capacity + p.extra === 1 ? "" : "s"} instead of ${capacity}` : "no extra slots"}` : `Present: ${p.reason}`;
+/** Why more jobs run than a machine has slots open, when away grants are the cause. */
+export const overText = (pool: { capacity: number; presence?: PresenceView; leases: Lease[] }) => pool.leases.length > openSlots(pool) && pool.leases.some(lease => lease.away)
+  ? "Over the limit: the extra jobs started while you were away and will finish on their own" : undefined;
 /** Panel and CLI line of one machine's Docker health, e.g. `Docker health · observe · files 13752/491520 · test containers 0 old · would hold: stale-container`. */
 export function dockerHostText(h: DockerHostView): string {
   const signal = <T,>(value: DockerHostView["files"] | DockerHostView["containers"], known: (v: T) => string) => value.state === "known" ? known(value.value as T) : `unknown (${value.code})`;

@@ -7,7 +7,7 @@ import { LoadingSkeleton, Skeleton } from "./components/ui/skeleton";
 import { plural } from "./lib/plural";
 import { cn } from "./lib/utils";
 import type { AuditEvent, Lease, PlaceReason, PlacementSummary, PoolSnapshot, StatusView } from "./contract";
-import { DEFAULT_SETTINGS, dockerHostLine, presenceText, voidedRuns } from "./contract";
+import { DEFAULT_SETTINGS, dockerHostLine, openSlots, overText, presenceText, voidedRuns } from "./contract";
 import { SlotsSettings } from "./settings";
 import { useStatus } from "./use-status";
 
@@ -150,7 +150,8 @@ function StatusContent({ view, now }: { view: StatusView; now: number }) {
   // Heavy tile: every machine that can take work now; an offline machine's pool is left out, but its queued requests still wait.
   const heavies = view.pools.filter(pool => pool.pool === "heavy");
   const counted = heavies.filter(pool => pool.hostId === view.localHostId || view.hostSettings[pool.hostId]?.connected !== false);
-  const heavyUsed = counted.reduce((sum, pool) => sum + pool.leases.length, 0), heavyCapacity = counted.reduce((sum, pool) => sum + pool.capacity, 0);
+  const heavyUsed = counted.reduce((sum, pool) => sum + pool.leases.length, 0), heavyCapacity = counted.reduce((sum, pool) => sum + openSlots(pool), 0);
+  const heavyOver = counted.map(overText).find(Boolean);
   const heavyWaiting = heavies.reduce((sum, pool) => sum + pool.queue.length, 0);
   const perMachine = [...counted].sort((a, b) => Number(b.hostId === view.localHostId) - Number(a.hostId === view.localHostId));
   const localValue = !local ? "—" : local.capacity === 0 && !local.leases.length ? "No slots configured" : !local.leases.length ? "Free" : local.capacity > 1 ? `${local.leases.length} of ${local.capacity} in use` : "In use";
@@ -175,7 +176,7 @@ function StatusContent({ view, now }: { view: StatusView; now: number }) {
   const active = activeId === undefined ? undefined : sections.get(activeId);
   const spare = Object.entries(view.hostSettings).filter(([hostId, host]) => hostId !== view.localHostId && host.connected !== false)
     .map(([hostId]) => ({ hostId, pool: view.pools.find(pool => pool.hostId === hostId && pool.pool === "heavy") }))
-    .map(({ hostId, pool }) => ({ hostId, free: pool && pool.mode?.admitting !== false ? pool.capacity - pool.leases.length : 0 })).filter(host => host.free > 0);
+    .map(({ hostId, pool }) => ({ hostId, free: pool && pool.mode?.admitting !== false ? openSlots(pool) - pool.leases.length : 0 })).filter(host => host.free > 0);
   // A remote attempt that a local retry replaced is not a run of its own.
   const voided = voidedRuns(view.audit);
   const events = [...view.audit].sort((a, b) => b.at - a.at || b.seq - a.seq).filter(event => !(event.type === "place" && event.useId && voided.has(event.useId)))
@@ -192,7 +193,8 @@ function StatusContent({ view, now }: { view: StatusView; now: number }) {
       </Tile>
       <Tile label="Heavy slots" value={!counted.length ? "—" : heavyCapacity === 0 && !heavyUsed ? "No slots configured" : `${heavyUsed} of ${heavyCapacity} in use`}>
         <p>{heavyWaiting} waiting</p>
-        {perMachine.length > 1 && <ul className="space-y-0.5 tabular-nums">{perMachine.map(pool => <li key={pool.hostId}>{`${machine(view, pool.hostId)} · ${pool.leases.length}/${pool.capacity} in use`}</li>)}</ul>}
+        {heavyOver && <p>{heavyOver}</p>}
+        {perMachine.length > 1 && <ul className="space-y-0.5 tabular-nums">{perMachine.map(pool => <li key={pool.hostId}>{`${machine(view, pool.hostId)} · ${pool.leases.length}/${openSlots(pool)} in use`}</li>)}</ul>}
       </Tile>
       <Tile label="Local model" value={localValue}>{local?.leases.length ? local.leases.map(lease => `${view.titles[lease.holderThreadId] || "thread"}${lease.device ? ` · ${lease.device}` : ""}`).join(", ") : "No active jobs"}</Tile>
       {servers && <Tile label="Servers summary" heading="Servers" className="col-span-2 md:col-span-1" value={`${servers.leases.length} of ${servers.capacity} in use`}>
@@ -210,14 +212,16 @@ function StatusContent({ view, now }: { view: StatusView; now: number }) {
       <h2 className={sections.size > 1 ? "sr-only" : "pt-2 text-sm font-medium text-muted-foreground"}>{active.name}</h2>
       <div className="grid gap-3">{active.pools.map(pool => {
       const idle = !pool.leases.length && !pool.queue.length && pool.mode?.admitting !== false;
-      const free = pool.capacity === 0 ? "No slots configured" : pool.capacity === 1 ? "Slot free" : `All ${plural(pool.capacity, "slot")} free`;
+      const slots = openSlots(pool), over = overText(pool);
+      const free = slots === 0 ? "No slots configured" : slots === 1 ? "Slot free" : `All ${plural(slots, "slot")} free`;
       return <Card role="region" aria-label={poolTitle(pool, locals.length > 1, view)} key={`${pool.hostId}/${pool.pool}/${pool.device ?? ""}`} className="min-w-0 space-y-2 px-4 py-3 sm:px-5">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
         <h3 className="text-sm font-medium">{deviceHost(pool) ? `Local model · ${pool.device}` : poolName(pool.pool)}</h3>
-        <div role="img" aria-label={`${pool.leases.length} of ${plural(pool.capacity, "slot")} in use`} className="flex flex-wrap gap-1.5">{Array.from({ length: Math.max(pool.capacity, pool.leases.length) }, (_, index) => <span data-held={index < pool.leases.length} key={index} className={cn("h-2.5 w-6 rounded-sm border", index < pool.leases.length ? "border-emerald-600 bg-emerald-600" : "border-border bg-muted")} />)}</div>
-        <span className={cn(empty, "ml-auto")}>{idle ? free : `${pool.leases.length} of ${pool.capacity} in use`}</span>
+        <div role="img" aria-label={`${pool.leases.length} of ${plural(slots, "slot")} in use`} className="flex flex-wrap gap-1.5">{Array.from({ length: Math.max(slots, pool.leases.length) }, (_, index) => <span data-held={index < pool.leases.length} key={index} className={cn("h-2.5 w-6 rounded-sm border", index < pool.leases.length ? "border-emerald-600 bg-emerald-600" : "border-border bg-muted")} />)}</div>
+        <span className={cn(empty, "ml-auto")}>{idle ? free : `${pool.leases.length} of ${slots} in use`}</span>
       </div>
-      {pool.presence && <p className="text-xs text-muted-foreground">{presenceText(pool.presence)}</p>}
+      {pool.presence && <p className="text-xs text-muted-foreground">{presenceText(pool.presence, pool.capacity)}</p>}
+      {over && <p className="text-xs text-muted-foreground">{over}</p>}
       {pool.pool === "heavy" && dockerHostLine(view, pool.hostId) && <p className="text-xs text-muted-foreground">{dockerHostLine(view, pool.hostId)}</p>}
       {pool.mode && <p className="text-xs text-muted-foreground">{pool.mode.reason === "model-queued" ? "No new heavy jobs: local model queued" : pool.mode.reason === "model-running" ? `Local model running · ${pool.leases.length} of ${pool.capacity} (normally ${pool.mode.high})` : `Local model running over ${view.modelHoldMinutes ?? 60} min: back to ${plural(pool.mode.high, "heavy job")}`}</p>}
       {pool.leases.length > 0 && <ul className="divide-y divide-border border-t border-border">{pool.leases.map(lease => {

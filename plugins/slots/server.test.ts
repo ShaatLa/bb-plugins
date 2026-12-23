@@ -1372,11 +1372,16 @@ it("probes presence on the sampler tick and grants one extra heavy slot only whi
   h.presence.mockResolvedValue(away); h.advance(15000);
   await h.samplerPass(async () => (await h.view()).pools[0].leases.length === 2);
   expect((await h.view()).pools[0]).toMatchObject({ capacity: 1, presence: { away: true, idleMinutes: 11, extra: 1 } });
-  expect((await h.harness.behavior.runCli(["status"])).stdout).toContain("Away 11 min: 1 more heavy job allowed");
+  const awayStatus = (await h.harness.behavior.runCli(["status"])).stdout;
+  expect(awayStatus).toContain("2/2 slots held");
+  expect(awayStatus).toContain("Away 11 min: 2 slots instead of 1");
   // Owner back: running leases continue.
   h.presence.mockResolvedValue({ ...away, idleSeconds: 5 }); h.advance(15000);
   await h.samplerPass(async () => (await h.view()).pools[0].presence?.away === false);
   expect((await h.view()).pools[0].leases).toHaveLength(2);
+  const backStatus = (await h.harness.behavior.runCli(["status"])).stdout;
+  expect(backStatus).toContain("2/1 slot held");
+  expect(backStatus).toContain("Over the limit: the extra jobs started while you were away and will finish on their own");
 });
 it("renews an active holder's expired lease before an away probe's tick can free it", async () => {
   const h = await setup(); await h.configure({ heavyCapacity: 1, heavyCapacityAway: 2, gateSamples: 1 });
