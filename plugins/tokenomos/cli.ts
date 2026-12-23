@@ -18,7 +18,7 @@ export function registerCli(bb: BbPluginApi, api: Pick<ReturnType<typeof registe
       const entries = alerts(i.options.limit ?? 20);
       if (i.options.json) return { exitCode: 0, stdout: JSON.stringify(entries) };
       const lines = entries.map(e => `${when(e.at)}  ${e.threadId}  ${clean(e.title)}: ${e.criterion === 'duration' ? `turn running ${e.value} min (limit ${e.threshold})` : `context ${e.value} tokens (limit ${e.threshold})`}; `
-        + `push ${e.delivery ?? 'unknown'}${e.delivery === 'sent' ? `, this reason ${e.inPush ? 'included' : 'not included'}` : ''}${e.delivery === 'pending' && e.error ? ` (${clean(e.error)})` : ''}`);
+        + `${e.recipient === 'manager' ? 'message' : 'push'} ${e.delivery ?? 'unknown'}${e.delivery === 'sent' || e.delivery === 'unconfirmed' ? ` to ${e.recipient}` : ''}${e.delivery === 'sent' ? `, this reason ${e.inPush ? 'included' : 'not included'}` : ''}${e.delivery === 'pending' && e.error ? ` (${clean(e.error)})` : ''}`);
       return { exitCode: 0, stdout: lines.join('\n') || 'No alerts yet.' };
     } }),
     limits: cliCommand({ summary: 'Provider limit windows: pace, forecast, and the heavy-model share of their API-equivalent cost', options: { json: { type: 'boolean', description: 'Return JSON' } }, async run(i) {

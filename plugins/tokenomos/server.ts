@@ -44,7 +44,7 @@ export default function plugin(bb: BbPluginApi) {
   registerCli(bb, registerRpc(bb, db, settings, sdk, () => lastMinute ?? readLoop(), scheduler.noteWatchlist), limit => journal(db, limit));
 
   // Its own job, not the ingest loop: a history backfill must not delay a signal.
-  const alerts = createAlerts({ db, sdk, log: bb.log, settings });
+  const alerts = createAlerts({ db, sdk, pluginId: bb.pluginId, log: bb.log, settings });
   bb.background.schedule("alerts", "* * * * *", () => alerts.check());
   bb.onDispose(() => alerts.dispose());
 

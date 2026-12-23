@@ -28,6 +28,8 @@ export const SETTINGS = {
   alertActiveMinutes: { type: "number", label: "Alert: turn running, minutes (0 turns it off)", default: 90, experimental_schema: int(0, 1440) },
   alertContextTokens: { type: "number", label: "Alert: context, tokens (0 turns it off)", default: 400000, experimental_schema: int(0, 2000000) },
   alertRecipient: { type: "select", label: "Alert recipient", options: ["owner", "off"], experimental_optionLabels: { owner: "Owner (push notification)", off: "Off (journal only)" }, default: "owner", experimental_schema: z.enum(["owner", "off"]) },
+  // Separate from the switch above, so that switching off and on keeps the choice.
+  alertTarget: { type: "select", label: "Alert target", options: ["owner", "manager"], experimental_optionLabels: { owner: "Owner (push notification)", manager: "Project manager (message to its session)" }, default: "owner", experimental_schema: z.enum(["owner", "manager"]) },
   heavyTargetPercent: { type: "number", label: "Heavy model target, % of limit cost (0 turns it off)", default: 50, experimental_schema: int(0, 100) },
   heavyModels: { type: "string", label: "Heavy model families (comma-separated)", default: DEFAULT_HEAVY_MODELS, experimental_schema: z.string().max(500) },
   // Display only: the limits RPC still reports every subscription.

@@ -4,11 +4,13 @@ import type { Database } from 'better-sqlite3';
 import { z } from 'zod';
 import { currentContext } from '../store/context';
 import { CRITERIA, RECENT_CALL_MS, detect, type Criterion, type Held, type Reading, type ThreadFacts, type Turn, type Wait } from './detect';
-import { compose, type Message } from './message';
+import { compose, composeForManager, type Message } from './message';
 
-export type AlertSettings = { alertActiveMinutes: number; alertContextTokens: number; alertRecipient: string; language: string };
+export type AlertSettings = { alertActiveMinutes: number; alertContextTokens: number; alertRecipient: string; alertTarget: string; language: string };
 type Thread = Awaited<ReturnType<PluginBbSdk['threads']['list']>>[number];
-type Recipient = 'owner';
+type Target = 'owner' | 'manager';
+/** Who was told and what; null when this attempt has nothing more to store. */
+type Told = { recipient: Target; message: Message } | null;
 
 const PAGE = 100;
 const CONFIRM = 200;
@@ -16,22 +18,82 @@ const CONFIRM = 200;
 const READ_PHASE_MS = 45_000;
 const TURN_READS = 8;
 const SEND_TIMEOUT_MS = 10_000;
+/** For the reads that find a project's manager, together. */
+const LOOKUP_TIMEOUT_MS = 10_000;
 const TURN_EVENTS = ['turn/started', 'turn/completed', 'system/thread/interrupted'] as const;
 
 const sent = z.object({ ok: z.literal(true), channels: z.array(z.enum(['web', 'desktop', 'mobile'])) });
+const board = z.object({ project: z.object({ id: z.string() }).nullable() });
+const managerSetting = z.object({ values: z.object({ manager: z.string().nullish() }) });
 
-export function createAlerts(o: { db: Database; sdk: PluginBbSdk; log: PluginLogger; settings: { get(): Promise<AlertSettings> } }) {
+/** Only a 4xx answer proves that nothing was sent; a timeout (408) does not. */
+function rejected(error: unknown) {
+  const status = (error as { status?: unknown } | null)?.status;
+  return typeof status === 'number' && status >= 400 && status < 500 && status !== 408;
+}
+/** Never empty: a stored error is also the mark that the warning was given. */
+const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error)) || 'Unknown error';
+
+export function createAlerts(o: { db: Database; sdk: PluginBbSdk; pluginId: string; log: PluginLogger; settings: { get(): Promise<AlertSettings> } }) {
   const { db, sdk, log } = o;
   /** Threads the alert still holds state for, present in bb or not. */
   const trackedIds = () => db.prepare(`SELECT thread_id FROM alert_latch UNION SELECT thread_id FROM alert_episode WHERE closed_at=0
     UNION SELECT thread_id FROM alert_wait`).pluck().all() as string[];
 
-  /** Where a signal goes, by the value of the `alertRecipient` setting; `off` has no entry and sends nothing. */
-  const deliverers: Record<Recipient, (message: Message, threadId: string) => Promise<void>> = {
-    async owner(message, threadId) {
+  /** The session of the manager of the thread's project; null when the owner has to be told instead. */
+  async function findManager(threadId: string): Promise<string | null> {
+    const signal = AbortSignal.timeout(LOOKUP_TIMEOUT_MS);
+    try {
+      const { project } = await sdk.plugins.callRpc({ pluginId: 'work-board', method: 'threadBoard', input: { threadId }, outputSchema: board, signal });
+      if (!project) return null;
+      const { values: { manager } } = await sdk.plugins.callRpc({ pluginId: 'work-board', method: 'config.get',
+        input: { projectId: project.id, key: 'manager' }, outputSchema: managerSetting, signal });
+      // A message about its own session would only add to the manager's context.
+      if (!manager || manager === threadId) return null;
+      const thread = await sdk.threads.get({ threadId: manager, signal });
+      return thread.archivedAt === null && thread.deletedAt === null ? manager : null;
+    } catch (error) {
+      log.info(`Tokenomos alert for ${threadId}: no manager found: ${errorText(error)}`);
+      return null;
+    }
+  }
+
+  /** Where a signal goes, by the value of the `alertTarget` setting. */
+  const deliverers: Record<Target, (alert: Pending, language: string) => Promise<Told>> = {
+    async owner({ threadId, title, held }, language) {
+      const message = compose(language, title, held);
       const { channels } = await sdk.plugins.callRpc({ pluginId: 'push-notifications', method: 'notifications.send',
         input: { ...message, threadId }, outputSchema: sent, signal: AbortSignal.timeout(SEND_TIMEOUT_MS) });
       if (!channels.length) throw new Error('No channel received the notification');
+      return { recipient: 'owner', message };
+    },
+    async manager(alert, language) {
+      const { episodeId, threadId, title, held } = alert;
+      const manager = await findManager(threadId);
+      // Nothing is sent that cannot be recorded: the next instance of the plugin would send it again.
+      if (!db.open) return null;
+      if (!manager) return deliverers.owner(alert, language);
+      const message = composeForManager(threadId, title, held);
+      // Stored before the call: it cannot be cancelled, and a retry would repeat a message that did arrive.
+      db.prepare(`UPDATE alert_episode SET delivery='unconfirmed',recipient='manager',sent_title=?,sent_body=?,error='' WHERE id=?`)
+        .run(message.title, message.body, episodeId);
+      try {
+        await sdk.threads.send({ threadId: manager, originPluginId: o.pluginId, mode: 'queue-if-active',
+          input: [{ type: 'text', text: `${message.title}\n${message.body}`, mentions: [] }] });
+      } catch (error) {
+        if (!db.open) return null;
+        if (!rejected(error)) {
+          db.prepare('UPDATE alert_episode SET error=? WHERE id=?').run(errorText(error), episodeId);
+          log.warn(`Tokenomos alert for ${threadId}: delivery to the manager is unconfirmed, not sent again: ${errorText(error)}`);
+          return null;
+        }
+        log.info(`Tokenomos alert for ${threadId}: the manager message was rejected: ${errorText(error)}`);
+        // An episode closed meanwhile is never retried.
+        db.prepare(`UPDATE alert_episode SET delivery=CASE WHEN closed_at>0 THEN 'failed' ELSE 'pending' END,recipient='owner',sent_title='',sent_body='' WHERE id=?`)
+          .run(episodeId);
+        return deliverers.owner(alert, language);
+      }
+      return { recipient: 'manager', message };
     },
   };
 
@@ -76,7 +138,7 @@ export function createAlerts(o: { db: Database; sdk: PluginBbSdk; log: PluginLog
     return { lastCallAt: current?.lastCallAt ?? null, contextTokens: current?.contextTokens ?? null, resetAt };
   }
 
-  /** A push to start now; `logId` is the journal record of each reason it carries. */
+  /** A signal to send now; `logId` is the journal record of each reason it carries. */
   type Pending = { episodeId: number; threadId: string; title: string; held: (Reading & { value: number; logId: number })[] };
 
   /** Applies one check to the store in a single transaction and returns the episodes still to be sent. */
@@ -136,18 +198,17 @@ export function createAlerts(o: { db: Database; sdk: PluginBbSdk; log: PluginLog
   }
 
   /**
-   * One push. A success is stored whatever the episode became meanwhile, since the owner got it; a failure leaves
-   * the episode as it is, so one closed or switched to `off` meanwhile keeps that outcome.
+   * One signal. A success is stored whatever the episode became meanwhile, since its recipient got it; a failure
+   * leaves the episode as it is, so one closed or switched to `off` meanwhile keeps that outcome.
    */
-  async function send({ episodeId, threadId, title, held }: Pending, settings: AlertSettings) {
-    const recipient = settings.alertRecipient as Recipient;
-    const message = compose(settings.language, title, held);
+  async function send(alert: Pending, settings: AlertSettings) {
+    const { episodeId, threadId, held } = alert;
+    let told: Told;
     try {
-      await deliverers[recipient](message, threadId);
+      told = await deliverers[settings.alertTarget === 'manager' ? 'manager' : 'owner'](alert, settings.language);
     } catch (error) {
       if (!db.open) return;
-      // Never empty: a stored error is also the mark that the warning was given.
-      const text = (error instanceof Error ? error.message : String(error)) || 'Unknown error';
+      const text = errorText(error);
       db.transaction(() => {
         const episode = db.prepare('SELECT delivery,error FROM alert_episode WHERE id=?').get(episodeId) as { delivery: string; error: string } | undefined;
         if (!episode) return;
@@ -157,7 +218,8 @@ export function createAlerts(o: { db: Database; sdk: PluginBbSdk; log: PluginLog
       })();
       return;
     }
-    if (!db.open) return;
+    if (!told || !db.open) return;
+    const { recipient, message } = told;
     db.transaction(() => {
       db.prepare(`UPDATE alert_episode SET delivery='sent',recipient=?,sent_title=?,sent_body=?,error='',delivered_at=? WHERE id=?`)
         .run(recipient, message.title, message.body, Date.now(), episodeId);
@@ -186,8 +248,9 @@ export function createAlerts(o: { db: Database; sdk: PluginBbSdk; log: PluginLog
     const threads = await scan(signal);
     const active = settings.alertActiveMinutes ? [...threads.values()].filter(t => t.status === 'active').map(t => t.id) : [];
     const turns = await openTurns(active, signal);
-    // The reads take time: the recipient is the one set now.
-    const current = { ...settings, alertRecipient: (await o.settings.get()).alertRecipient };
+    // The reads take time: the switch and the target are the ones set now.
+    const { alertRecipient, alertTarget } = await o.settings.get();
+    const current = { ...settings, alertRecipient, alertTarget };
     if (disposed || !db.open) return; // The plugin was disposed while bb answered.
     const pending = db.transaction(() => record(Date.now(), current, threads, new Set(trackedIds()), turns))();
     for (const episode of pending) dispatch(episode, current);

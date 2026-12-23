@@ -1,4 +1,4 @@
-/** The notification of one alert, in the plugin's language. */
+/** The push notification of one alert, in the plugin's language, and the message to a manager. */
 import type { Criterion } from './detect';
 
 export type Message = { title: string; body: string };
@@ -31,5 +31,13 @@ export function compose(language: string, threadTitle: string, reasons: Reason[]
   return {
     title: `${names}: ${threadTitle.replace(/\s+/g, ' ')}`.slice(0, 80),
     body: reasons.map(r => t.line[r.criterion](r)).join(' ').slice(0, 180),
+  };
+}
+
+/** In English, as all messages between sessions; a session message is not cut. */
+export function composeForManager(threadId: string, threadTitle: string, reasons: Reason[]): Message {
+  return {
+    title: `[tokenomos] Long session: ${threadTitle.replace(/\s+/g, ' ')}`,
+    body: [`@thread:${threadId}`, ...reasons.map(r => TEXT.en.line[r.criterion](r))].join('\n'),
   };
 }

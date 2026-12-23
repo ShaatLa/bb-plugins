@@ -618,6 +618,19 @@ describe.each(LANGS)("settings (%s)", (lang) => {
     await waitFor(() => expect(slot.inspection.rpcCalls.filter((c) => c.method === "config.set").map((c) => c.input)).toEqual([{ key: "alertRecipient", value: next }]));
   });
 
+  it("saves who to tell on its own", async () => {
+    const app = await loadPluginApp(() => import("./app"));
+    const slot = renderSlot(app.settingsSections![0]!, {}, {
+      settings: settingsFor(lang),
+      rpc: { "config.set": () => ({ ok: true }), status: () => ({ sources: [], degradedThreads: 0, disk: { bytes: 0, pages: 0, freePages: 0, rows: {} } }), prices: () => ({ version: "v1", entries: [] }) },
+    });
+    const select = await slot.findByRole("combobox", { name: lang === "en" ? "Who to tell" : "Кому сообщать" });
+    expect(select.textContent).toBe(lang === "en" ? "Owner" : "Владельцу");
+    fireEvent.keyDown(select, { key: "ArrowDown" });
+    fireEvent.keyDown(await slot.findByRole("option", { name: lang === "en" ? "Project manager" : "Менеджеру проекта" }), { key: "Enter" });
+    await waitFor(() => expect(slot.inspection.rpcCalls.filter((c) => c.method === "config.set").map((c) => c.input)).toEqual([{ key: "alertTarget", value: "manager" }]));
+  });
+
   it("renders sources and saves or resets a price override", async () => {
     const app = await loadPluginApp(() => import("./app"));
     const setPriceOverride = vi.fn(() => ({ ok: true as const }));

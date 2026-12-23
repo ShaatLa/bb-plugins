@@ -8,6 +8,8 @@ import type { JournalEntry } from './run';
 const MIN = 60_000, T0 = 1_800_000_000_000;
 
 type Push = { pluginId: string; method: string; input: { title: string; body: string; threadId: string } };
+type Lookup = 'threadBoard' | 'config.get' | 'threads.get';
+type Sent = { threadId: string; mode: string; originPluginId: string; input: { type: string; text: string }[] };
 type Fake = { status: 'active' | 'idle'; pending: boolean; title: string; archived?: boolean; deleted?: boolean; events: { type: string; seq: number; createdAt: number }[] };
 
 const cleanups: (() => Promise<void>)[] = [];
@@ -20,6 +22,15 @@ afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(
 function world() {
   const threads = new Map<string, Fake>();
   const pushes: Push[] = [];
+  /** Messages sent to sessions. */
+  const messages: Sent[] = [];
+  /** Work Board and the manager's thread; `fail` breaks one lookup call, `hang` leaves it to its abort signal. */
+  const manager = { project: 'board' as string | null, id: 'boss' as string | null, state: {} as { archivedAt?: number; deletedAt?: number },
+    fail: null as Lookup | null, hang: null as Lookup | null, send: async () => {} };
+  const lookup = async (call: Lookup, signal?: AbortSignal) => {
+    if (manager.hang === call) await new Promise((_resolve, reject) => signal!.addEventListener('abort', () => reject(new Error('timed out'))));
+    if (manager.fail === call) throw new Error(`${call} failed`);
+  };
   const control = { send: async (): Promise<unknown> => ({ ok: true, channels: ['desktop'] }), failList: false, omit: new Set<string>(), list: async () => {}, read: async (_signal?: AbortSignal) => {} };
   let seq = 0;
   const entry = (id: string, t: Fake) => ({ ...makeThreadResponse({ id, title: t.title, status: t.status,
@@ -33,15 +44,24 @@ function world() {
         if (args?.threadIds) return all.filter(t => args.threadIds!.includes(t.id));
         return all.filter(t => !control.omit.has(t.id)).slice(args?.offset ?? 0, (args?.offset ?? 0) + (args?.limit ?? all.length));
       },
+      get: async (args: { threadId: string; signal?: AbortSignal }) => {
+        await lookup('threads.get', args.signal);
+        return makeThreadResponse({ id: args.threadId, ...manager.state });
+      },
+      send: async (args: Sent) => { messages.push(args); await manager.send(); return { delivery: 'sent' }; },
       events: { list: async (args: { threadId: string; types?: readonly string[]; signal?: AbortSignal }) => {
         const found = (threads.get(args.threadId)?.events ?? []).filter(e => args.types!.includes(e.type)).slice(-1);
         await control.read(args.signal);
         return found;
       } },
     },
-    plugins: { callRpc: async (args: unknown) => { pushes.push(args as Push); return control.send(); } },
+    plugins: { callRpc: async (args: { pluginId: string; method: Lookup; signal?: AbortSignal }) => {
+      if (args.pluginId !== 'work-board') { pushes.push(args as unknown as Push); return control.send(); }
+      await lookup(args.method, args.signal);
+      return args.method === 'threadBoard' ? { project: manager.project ? { id: manager.project } : null } : { values: { manager: manager.id } };
+    } },
   } as never });
-  const w = { harness: host.harness, bb: host.bb, pushes, control, threads };
+  const w = { harness: host.harness, bb: host.bb, pushes, messages, manager, control, threads };
   plugin(host.bb);
   cleanups.push(() => w.harness.lifecycle.dispose());
   const db = host.bb.storage.database();
@@ -614,6 +634,167 @@ describe('a pending signal', () => {
   });
 });
 
+describe('the project manager as the target', () => {
+  const toManager = async (w: ReturnType<typeof world>) => { await w.harness.behavior.setSettings({ alertTarget: 'manager' }); w.start('a', 0); };
+  const rejection = (status: number) => async () => { throw Object.assign(new Error(`refused ${status}`), { status }); };
+
+  it('gets one queued message per episode with the link, reason and value, and the owner no push', async () => {
+    const w = world();
+    await w.harness.behavior.setSettings({ language: 'ru' });
+    await toManager(w);
+    for (const minute of [90, 91, 200]) await w.check(minute);
+    const text = '[tokenomos] Long session: Session a\n@thread:a\nTurn has run 90 min (limit 90).';
+    expect(w.messages).toEqual([{ threadId: 'boss', originPluginId: 'tokenomos', mode: 'queue-if-active', input: [{ type: 'text', text, mentions: [] }] }]);
+    expect(w.pushes).toEqual([]);
+    expect(await w.journal()).toEqual([expect.objectContaining({ delivery: 'sent', recipient: 'manager', inPush: true,
+      sentTitle: '[tokenomos] Long session: Session a', sentBody: '@thread:a\nTurn has run 90 min (limit 90).' })]);
+    expect((await w.harness.behavior.runCli(['alerts'])).stdout).toContain('; message sent to manager, this reason included');
+  });
+
+  it.each([
+    ['the project has no board', (w: ReturnType<typeof world>) => { w.manager.project = null; }],
+    ['the project has no manager', (w: ReturnType<typeof world>) => { w.manager.id = null; }],
+    ['the manager is archived', (w: ReturnType<typeof world>) => { w.manager.state = { archivedAt: 1 }; }],
+    ['the manager is deleted', (w: ReturnType<typeof world>) => { w.manager.state = { deletedAt: 1 }; }],
+    ['the long session is the manager', (w: ReturnType<typeof world>) => { w.manager.id = 'a'; }],
+    ['the board lookup fails', (w: ReturnType<typeof world>) => { w.manager.fail = 'threadBoard'; }],
+    ['the setting lookup fails', (w: ReturnType<typeof world>) => { w.manager.fail = 'config.get'; }],
+    ['the manager thread lookup fails', (w: ReturnType<typeof world>) => { w.manager.fail = 'threads.get'; }],
+  ])('tells the owner when %s', async (_name, arrange) => {
+    const w = world();
+    arrange(w);
+    await toManager(w);
+    await w.check(90);
+    expect(w.messages).toEqual([]);
+    expect(w.pushes).toHaveLength(1);
+    expect(await w.journal()).toEqual([expect.objectContaining({ delivery: 'sent', recipient: 'owner', sentTitle: 'Long turn: Session a' })]);
+    expect((await w.harness.behavior.runCli(['alerts'])).stdout).toContain('; push sent to owner, this reason included');
+  });
+
+  it.each(['threadBoard', 'config.get', 'threads.get'] as const)('tells the owner when %s times out', async call => {
+    const w = world();
+    w.manager.hang = call;
+    await toManager(w);
+    const deadline = new AbortController();
+    const real = AbortSignal.timeout.bind(AbortSignal);
+    let lookups = 0;
+    // The first 10 s deadline is the lookup's; the push takes its own.
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => (ms === 10_000 && !lookups++ ? deadline.signal : real(ms)));
+    await w.check(90);
+    expect(w.pushes).toEqual([]);
+    deadline.abort();
+    await settled();
+    timeout.mockRestore();
+    expect(w.messages).toEqual([]);
+    expect(w.pushes).toHaveLength(1);
+    expect(w.episodes()).toEqual([{ delivery: 'sent', closed: 0 }]);
+  });
+
+  it('tells the owner when bb rejects the message', async () => {
+    const w = world();
+    w.manager.send = rejection(404);
+    await toManager(w);
+    await w.check(90); await w.check(91);
+    expect(w.messages).toHaveLength(1);
+    expect(w.pushes).toHaveLength(1);
+    expect(await w.journal()).toEqual([expect.objectContaining({ delivery: 'sent', recipient: 'owner', sentTitle: 'Long turn: Session a' })]);
+  });
+
+  it('sends one message when it settles after several checks', async () => {
+    const w = world();
+    let resolve = () => {};
+    w.manager.send = () => new Promise<void>(done => { resolve = done; });
+    await toManager(w);
+    for (const minute of [90, 91, 92, 200]) await w.check(minute);
+    expect(w.episodes()).toEqual([{ delivery: 'unconfirmed', closed: 0 }]);
+    resolve();
+    await settled();
+    await w.check(201);
+    expect(w.messages).toHaveLength(1);
+    expect(w.pushes).toEqual([]);
+    expect(await w.journal()).toEqual([expect.objectContaining({ delivery: 'sent', recipient: 'manager' })]);
+  });
+
+  it.each([['no status', async () => { throw new Error('socket hang up'); }], ['408', rejection(408)], ['500', rejection(500)]])(
+    'never sends again after an error with %s, also after a restart', async (_name, send) => {
+      const w = world();
+      w.manager.send = send;
+      await toManager(w);
+      await w.check(90); await w.check(91);
+      expect(w.warnings()).toEqual([expect.stringContaining('delivery to the manager is unconfirmed')]);
+      w.harness = (await w.harness.lifecycle.reload(plugin)).harness;
+      await w.check(92);
+      w.finish('a', 93);
+      await w.check(94);
+      expect(w.messages).toHaveLength(1);
+      expect(w.pushes).toEqual([]);
+      expect(await w.journal()).toEqual([expect.objectContaining({ delivery: 'unconfirmed', recipient: 'manager', inPush: false })]);
+      expect((await w.harness.behavior.runCli(['alerts'])).stdout).toMatch(/; message unconfirmed to manager$/);
+    });
+
+  it.each([
+    ['the lookup finds nobody', (w: ReturnType<typeof world>) => { w.manager.id = null; }],
+    ['the message is rejected', (w: ReturnType<typeof world>) => { w.manager.send = rejection(400); }],
+  ])('keeps the signal pending when %s and the push fails, and retries with the target set then', async (_name, arrange) => {
+    const w = world();
+    arrange(w);
+    w.control.send = async () => { throw new Error('offline'); };
+    await toManager(w);
+    await w.check(90);
+    expect(w.episodes()).toEqual([{ delivery: 'pending', closed: 0 }]);
+    w.manager.id = 'boss';
+    w.manager.send = async () => {};
+    await w.check(91);
+    expect(w.messages.at(-1)!.threadId).toBe('boss');
+    expect(await w.journal()).toEqual([expect.objectContaining({ delivery: 'sent', recipient: 'manager', error: '' })]);
+  });
+
+  it('marks a closed episode failed when a late rejection meets a failing push', async () => {
+    const w = world();
+    let reject = (_error: Error) => {};
+    w.manager.send = () => new Promise<void>((_done, fail) => { reject = fail; });
+    w.control.send = async () => { throw new Error('offline'); };
+    await toManager(w);
+    await w.check(90);
+    w.finish('a', 91);
+    await w.check(92);
+    reject(Object.assign(new Error('refused'), { status: 404 }));
+    await settled();
+    expect(w.episodes()).toEqual([{ delivery: 'failed', closed: 1 }]);
+  });
+
+  it('is not told while the switch is off, and stays picked when it is switched on again', async () => {
+    const w = world();
+    await w.harness.behavior.setSettings({ alertRecipient: 'off' });
+    await toManager(w);
+    await w.check(90);
+    expect([w.messages, w.pushes]).toEqual([[], []]);
+    await w.harness.behavior.setSettings({ alertRecipient: 'owner' });
+    w.start('b', 0);
+    await w.check(91);
+    expect(w.messages).toHaveLength(1);
+    expect(w.pushes).toEqual([]);
+  });
+
+  it('is replaced by the target set after the reads', async () => {
+    const w = world();
+    w.control.send = async () => { throw new Error('offline'); };
+    w.start('a', 0);
+    await w.check(90);
+    let release = () => {};
+    w.control.list = () => new Promise<void>(resolve => { release = resolve; });
+    const slow = w.check(91);
+    await settled();
+    w.control.list = async () => {};
+    await w.harness.behavior.setSettings({ alertTarget: 'manager' });
+    release();
+    await slow;
+    await settled();
+    expect(w.messages).toHaveLength(1);
+    expect(w.pushes).toHaveLength(1);
+  });
+});
+
 it('prints the journal newest first', async () => {
   const w = world();
   expect((await w.harness.behavior.runCli(['alerts'])).stdout).toBe('No alerts yet.');
@@ -623,7 +804,7 @@ it('prints the journal newest first', async () => {
   await w.check(91);
   const lines = (await w.harness.behavior.runCli(['alerts'])).stdout!.split('\n');
   expect(lines).toHaveLength(3);
-  expect(lines[0]).toBe('2027-01-15 09:31 UTC  c  Session c: turn running 91 min (limit 90); push sent, this reason included');
+  expect(lines[0]).toBe('2027-01-15 09:31 UTC  c  Session c: turn running 91 min (limit 90); push sent to owner, this reason included');
   expect((await w.harness.behavior.runCli(['alerts', '--limit', '1'])).stdout).toBe(lines[0]);
 });
 
