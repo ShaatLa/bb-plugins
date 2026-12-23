@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { makeMessageDispatchHookContext } from "@get-bb/plugin-sdk/testing";
 import { registerDispatchGate } from "../attention/dispatch-gate";
-import { setup as attentionSetup } from "../attention/fixtures";
+import { setup as attentionSetup, startTurn } from "../attention/fixtures";
 import { registerTasksCli } from "../cli";
 import { startManualPause } from "../pause/store";
 import { commitMarker, notifyThread, receiptPolling, serialPerThread } from "../steer";
@@ -599,8 +599,10 @@ describe("paused lead", () => {
     const hook = f.harness.registrations.hooks["message.dispatch"]!;
     const queued = (rows: typeof f.threads.rows) => hook(makeMessageDispatchHookContext({ thread: { id: LEAD }, attempt: "start-turn", queuedMessages: rows.map(rowOf) }));
     const inline = (body: string) => hook(makeMessageDispatchHookContext({ thread: { id: LEAD }, attempt: "start-turn", input: { text: body }, originPluginId: "work-board", senderThreadId: null }));
+    /** The host starts the turn of those rows. */
+    const begin = (rows: typeof f.threads.rows) => startTurn(f, makeMessageDispatchHookContext({ thread: { id: LEAD }, queuedMessages: rows.map(rowOf) }));
     const paused = () => f.db.prepare<[string], { n: number }>("SELECT count(*) AS n FROM task_pauses WHERE task_id=?").get(task.id)!.n;
-    return { ...f, task, queued, inline, paused, row: f.threads.rows[0]! };
+    return { ...f, task, queued, inline, begin, paused, row: f.threads.rows[0]! };
   }
 
   it("gets the notice queued or inline and stays paused", async () => {
@@ -616,6 +618,7 @@ describe("paused lead", () => {
     expect(f.sent()).toHaveLength(2);
     const user = f.threads.addRow(LEAD, "please continue", "user-origin");
     expect(await f.queued([f.row, user])).toEqual({ action: "proceed" });
+    await f.begin([f.row, user]);
     expect(f.paused()).toBe(0);
   });
 

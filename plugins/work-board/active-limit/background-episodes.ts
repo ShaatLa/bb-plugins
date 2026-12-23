@@ -130,10 +130,14 @@ export function episodeToken(db: Database, pauseId: string, nowMs = Date.now()):
   return episode && fresh(episode, nowMs) ? tokenOf(pauseId, episode) : null;
 }
 
-/** The report's turn was admitted and its durable claim is committed: the handoff of exactly the episodes whose origin session sent it is spent. Call only after that transaction committed. */
+/**
+ * The report's slot has passed to its durable claim: the handoff of exactly the episodes whose origin session sent it is spent. An episode whose background pause is still applied is left: the card
+ * is still paused, so the claim counts only while the report's turn is about to start, and the episode keeps the slot if another hook keeps the report queued. Call only after the write committed.
+ */
 export function consumeHandoff(db: Database, taskId: string, reporters: readonly string[]): void {
   const entries = episodes(db);
-  for (const [id, episode] of entries) if (episode.taskId === taskId && episode.endedAt !== null && reporters.includes(episode.threadId)) entries.delete(id);
+  const applied = db.prepare<[string]>("SELECT 1 FROM task_pauses WHERE id=? AND applied=1");
+  for (const [id, episode] of entries) if (episode.taskId === taskId && episode.endedAt !== null && reporters.includes(episode.threadId) && !applied.get(id)) entries.delete(id);
 }
 
 /**

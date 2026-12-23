@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { makeMessageDispatchHookContext, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
+import { makeMessageDispatchHookContext, makeQueueEntry, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { advanceLifecycleRevision } from "../activity/lifecycle-revision";
 import { proofMessage } from "./gate";
 import { activeLimitMethods } from "../shared/active-limit";
@@ -52,7 +52,13 @@ function setup() {
   registerDispatchGate(f.bb, f.store);
   setPauseMode(f.db, f.tracker.id, "on");
   const hook = f.harness.registrations.hooks["message.dispatch"]!;
-  return { f, hook, running, archived, host, rows, turns };
+  /** The host starts the turn of one agent's row: it records the input, under its envelope, as a turn request. */
+  const begin = async (threadId: string, [row]: Row[]) => {
+    f.harness.sdk.stub("threads.events.list", async () => [{ seq: 1_000, type: "client/turn/requested", data: { input: text(`[bb message from thread:${row!.senderThreadId}]\n\ntask finished`), senderThreadId: row!.senderThreadId } }] as never);
+    await f.harness.emitThreadEvent("thread.active", { thread: makeThreadResponse({ id: threadId, status: "active" }) });
+    stubTurns(f.harness, turns);
+  };
+  return { f, hook, begin, running, archived, host, rows, turns };
 }
 /** The executor's background command began in a turn whose dispatch named this card: the row is attributed to it. */
 const backgroundOn = (s: Pick<ReturnType<typeof setup>, "turns" | "rows" | "running">, threadId: string, card: string | null, id = "bg1") => {
@@ -83,8 +89,10 @@ const claims = (f: F) => f.db.prepare<[], { task_id: string; thread_id: string }
 const work = (patch: Partial<CardWork> = {}): CardWork => ({ working: false, interaction: false, inactive: new Set(), complete: true, ...patch });
 
 type Row = { id: string; initiator: "user" | "agent" | "system"; senderThreadId: string | null };
+const context = (threadId: string, rows: Row[], attempt: "start-turn" | "join-turn" = "start-turn") =>
+  makeMessageDispatchHookContext({ thread: { id: threadId }, attempt, queuedMessages: rows.map((row) => ({ id: row.id, content: text("task finished"), originPluginId: null, senderThreadId: row.senderThreadId, initiator: row.initiator })) as never });
 const send = (hook: (ctx: never) => unknown, threadId: string, rows: Row[], attempt: "start-turn" | "join-turn" = "start-turn") =>
-  hook(makeMessageDispatchHookContext({ thread: { id: threadId }, attempt, queuedMessages: rows.map((row) => ({ id: row.id, content: text("task finished"), originPluginId: null, senderThreadId: row.senderThreadId, initiator: row.initiator })) as never }) as never) as Promise<{ action: string; reason?: string }>;
+  hook(context(threadId, rows, attempt) as never) as Promise<{ action: string; reason?: string }>;
 const report = (sender: string, id = "q1"): Row => ({ id, initiator: "agent", senderThreadId: sender });
 const competingStart = (f: F, taskId: string) => reserveSlot(f.bb, f.store, { taskId, path: "manual start", actor: "thr_manager" });
 
@@ -111,7 +119,7 @@ async function incident(prepare?: (s: ReturnType<typeof setup>, a: ReturnType<ty
 
 describe("a background auto-pause keeps the card's slot", () => {
   it("reproduces the incident: the report of the card's own executor proceeds at a full limit and a competing start is held", async () => {
-    const { f, hook, a, b, d } = await incident();
+    const { f, hook, begin, a, b, d } = await incident();
     // The card is counted once even though both its lead and its executor are idle.
     expect(occupancy(f).holders.map((holder) => holder.key).sort()).toEqual([a.task.key, b.task.key].sort());
     expect(holds(f, a.task.id)?.reasons).toEqual(["work"]);
@@ -121,6 +129,7 @@ describe("a background auto-pause keeps the card's slot", () => {
     expect(f.db.prepare("SELECT 1 FROM active_card_reservations WHERE task_id=?").get(d.id)).toBeUndefined();
     // The executor's report reaches the lead through ordinary turn admission, with no new slot.
     expect(await send(hook, a.threadId, [report("thr_exec_a")])).toEqual({ action: "proceed" });
+    await begin(a.threadId, [report("thr_exec_a")]);
     expect(pauses(f, a.task.id)).toEqual([]);
     expect(count(f)).toBe(2);
     expect(holds(f, a.task.id)?.reasons).toContain("turn");
@@ -131,7 +140,7 @@ describe("a background auto-pause keeps the card's slot", () => {
   });
 
   it("lets the executor's queued report through after a competing reservation took the other opening, and the base waits on the limit", async () => {
-    const { f, hook, a, d } = await incident();
+    const { f, hook, begin, a, d } = await incident();
     // The competing start was admitted by the count that lost the paused card; it holds its reservation now.
     f.db.prepare("INSERT INTO active_card_reservations(id, project_id, task_id, path, actor, state, created_at, updated_at, expires_at) VALUES ('res_competing', ?, ?, 'manual start', 'thr_manager', 'reserved', ?, ?, ?)")
       .run(f.tracker.id, d.id, new Date().toISOString(), new Date().toISOString(), new Date(Date.now() + HOUR).toISOString());
@@ -139,13 +148,14 @@ describe("a background auto-pause keeps the card's slot", () => {
     // A queued row from the attached executor: an agent initiator with its trusted sender, so the owner fast path cannot let it through.
     const result = await send(hook, a.threadId, [report("thr_exec_a")]);
     expect(result, JSON.stringify(result)).toEqual({ action: "proceed" });
+    await begin(a.threadId, [report("thr_exec_a")]);
     expect(pauses(f, a.task.id)).toEqual([]);
     expect(claims(f)).toEqual([{ task_id: a.task.id, thread_id: a.threadId }]);
     expect(count(f)).toBe(before);
   });
 
   it("lets the configured manager's own queued message through to the lead of an already-counted background-paused card, with no growth", async () => {
-    const { f, hook, a } = await incident();
+    const { f, hook, begin, a } = await incident();
     // The tracker's configured manager (the attention setting), not a name made up for the row; the lead and executor are other threads.
     const configured = f.db.prepare<[string], { manager: string }>("SELECT manager FROM attention_manager WHERE tracker_id=?").get(f.tracker.id)?.manager;
     expect(configured).toBe(MANAGER);
@@ -155,6 +165,7 @@ describe("a background auto-pause keeps the card's slot", () => {
     // A real queued row: a non-user initiator carrying the manager's trusted sender thread.
     const result = await send(hook, a.threadId, [{ id: "q_manager", initiator: "agent", senderThreadId: configured! }]);
     expect(result, JSON.stringify(result)).toEqual({ action: "proceed" });
+    await begin(a.threadId, [{ id: "q_manager", initiator: "agent", senderThreadId: configured! }]);
     expect(count(f)).toBe(2);
     expect(pauses(f, a.task.id)).toEqual([]);
     expect(claims(f)).toEqual([{ task_id: a.task.id, thread_id: a.threadId }]);
@@ -179,11 +190,12 @@ describe("a background auto-pause keeps the card's slot", () => {
     }
 
     it("gives no background hold, counts the eligible lead at the full limit, and the report that reaches the lead before any sweep proceeds", async () => {
-      const { f, hook, a, d } = await atDeadline();
+      const { f, hook, begin, a, d } = await atDeadline();
       expect(holds(f, a.task.id)?.reasons).toEqual(["lead"]);
       expect(occupancy(f)).toMatchObject({ count: 2, limit: 2, overLimit: false });
       await expect(competingStart(f, d.id)).rejects.toBeInstanceOf(ProjectLimitRefusal);
       expect(await send(hook, a.threadId, [report("thr_exec_a")])).toEqual({ action: "proceed" });
+      await begin(a.threadId, [report("thr_exec_a")]);
       expect(pauses(f, a.task.id)).toEqual([]);
       expect(claims(f)).toEqual([{ task_id: a.task.id, thread_id: a.threadId }]);
       expect(count(f)).toBe(2);
@@ -1083,16 +1095,23 @@ describe("which background episodes keep a slot: only those the host attributes 
     }
 
     it.each(["gone", "completed"] as const)("keeps the card's slot against a competing reservation, then lets the report's own turn claim take it over (%s)", async (listed) => {
-      const { f, hook, a, d, result } = await ended(listed);
+      const { f, hook, begin, a, d, result } = await ended(listed);
       expect(result.holders.find((holder) => holder.taskId === a.task.id)?.reasons).toEqual(["work"]);
       expect(result.count).toBe(2);
       await expect(competingStart(f, d.id)).rejects.toBeInstanceOf(ProjectLimitRefusal);
       expect(await send(hook, a.threadId, [report("thr_exec_a")])).toEqual({ action: "proceed" });
+      // Another hook keeps the report queued: the card is still paused and keeps the slot it held.
+      await f.harness.emitThreadEvent("message.queued", { entry: makeQueueEntry({ id: "q1", threadId: a.threadId, content: text("task finished"), originPluginId: null, senderThreadId: "thr_exec_a", waitingOn: { kind: "plugin", pluginId: "concurrency-limit", reason: "waiting for a free place on the machine" } }) });
+      expect(holds(f, a.task.id)?.reasons).toEqual(["work"]);
+      expect(count(f)).toBe(2);
+      await expect(competingStart(f, d.id)).rejects.toBeInstanceOf(ProjectLimitRefusal);
+      expect(await send(hook, a.threadId, [report("thr_exec_a")])).toEqual({ action: "proceed" });
+      await begin(a.threadId, [report("thr_exec_a")]);
       expect(claims(f)).toEqual([{ task_id: a.task.id, thread_id: a.threadId }]);
       expect(pauses(f, a.task.id)).toEqual([]);
       expect(holds(f, a.task.id)?.reasons).toContain("turn");
       expect(count(f)).toBe(2);
-      // The handoff was spent by the claim: it cannot be reused for a later pause.
+      // The handoff was spent when the turn started: it cannot be reused for a later pause.
       startSignalPause(f.db, a.task.id, "background", "thr_exec_a", "background work", true);
       f.db.prepare("DELETE FROM active_card_turn_claims").run();
       expect(holds(f, a.task.id)).toBeUndefined();

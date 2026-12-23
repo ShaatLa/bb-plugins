@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { MessageDispatchHookContext } from "@get-bb/plugin-sdk";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { createStore, registerTasksApi } from "../api";
 import { invalidateAttentionCache, scanTracker, touchAttention } from "./ledger";
@@ -179,7 +180,7 @@ export function createFakeThreads() {
     dispatch(text(row), row.threadId);
   }
   /** A request whose acceptance is recorded separately, later. */
-  function requestOnly(body: string, options: { extra?: Record<string, unknown>; grouped?: boolean } = {}): string {
+  function requestOnly(body: string, options: { extra?: Record<string, unknown>; grouped?: boolean; threadId?: string } = {}): string {
     const requestId = `req_${++seq}`;
     state.requests.push({ threadId: MANAGER, seq: ++seq, requestId, text: body, at: Date.now(), ...options });
     return requestId;
@@ -188,6 +189,16 @@ export function createFakeThreads() {
     state.accepted.push({ threadId: state.requests.find((request) => request.requestId === requestId)?.threadId ?? MANAGER, seq: ++seq, clientRequestId: requestId, at: Date.now() });
   }
   return Object.assign(state, { sdk, text, dispatch, dispatchRow, addRow, requestOnly, acceptRequest });
+}
+
+/** The host starts the turn of a dispatch the gate let through: it records the input as a turn request (an agent's text under its envelope) and announces the thread active. */
+export async function startTurn(f: Pick<ReturnType<typeof setup>, "threads" | "harness">, ctx: MessageDispatchHookContext): Promise<void> {
+  const messages = ctx.queuedMessages.length
+    ? ctx.queuedMessages.map((row) => ({ text: row.content.map((part) => (part.type === "text" ? part.text : "")).join("\n"), originPluginId: row.originPluginId, senderThreadId: row.senderThreadId }))
+    : [{ text: ctx.input.text, originPluginId: ctx.originPluginId, senderThreadId: ctx.senderThreadId }];
+  const blocks = messages.map((message) => ({ type: "text", text: message.senderThreadId ? `[bb message from thread:${message.senderThreadId}]\n\n${message.text}` : message.text }));
+  f.threads.requestOnly(blocks[0]!.text, { threadId: ctx.thread.id, extra: { input: blocks, originPluginId: messages[0]!.originPluginId ?? undefined, senderThreadId: messages[0]!.senderThreadId } });
+  await f.harness.emitThreadEvent("thread.active", { thread: makeThreadResponse({ id: ctx.thread.id, status: "active" }) });
 }
 
 /** `start: false` leaves the attention service unregistered, so a test can store rows an older version left before startup. */

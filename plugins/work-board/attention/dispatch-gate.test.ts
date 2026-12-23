@@ -7,7 +7,7 @@ import { registerLifecycle } from "../lifecycle";
 import { endPauses, recordExpiredManualPause, setPauseMode, startManualPause } from "../pause/store";
 import { drainPauseExpiryNotices, noticeText } from "../pause/expiry";
 import { deliverWithReceipt, notifyThread } from "../steer";
-import { goLive, setup } from "./fixtures";
+import { goLive, setup, startTurn } from "./fixtures";
 import { registerDispatchGate } from "./dispatch-gate";
 import { syncCapacityWaits } from "./capacity-wait";
 import { createStructuredStore } from "../structured/store";
@@ -40,10 +40,13 @@ function gate(f: Fixture) {
   registerDispatchGate(f.bb);
   const hook = f.harness.registrations.hooks["message.dispatch"]!;
   const rowOf = (row: { id: string; content: { text: string }[]; originPluginId: string | null }, senderThreadId: string | null = null) => ({ id: row.id, content: text(row.content[0]!.text), originPluginId: row.originPluginId, senderThreadId });
-  const queued = (rows: ReturnType<typeof rowOf>[], attempt: "start-turn" | "join-turn" = "start-turn") => hook(makeMessageDispatchHookContext({ thread: { id: THREAD }, attempt, queuedMessages: rows }));
-  const inline = (body: string, originPluginId: string | null, attempt: "start-turn" | "join-turn" = "start-turn", senderThreadId: string | null = null) => hook(makeMessageDispatchHookContext({ thread: { id: THREAD }, attempt, input: { text: body }, originPluginId, senderThreadId }));
+  let last: ReturnType<typeof makeMessageDispatchHookContext>;
+  const queued = (rows: ReturnType<typeof rowOf>[], attempt: "start-turn" | "join-turn" = "start-turn") => hook(last = makeMessageDispatchHookContext({ thread: { id: THREAD }, attempt, queuedMessages: rows }));
+  const inline = (body: string, originPluginId: string | null, attempt: "start-turn" | "join-turn" = "start-turn", senderThreadId: string | null = null) => hook(last = makeMessageDispatchHookContext({ thread: { id: THREAD }, attempt, input: { text: body }, originPluginId, senderThreadId }));
+  /** The host starts the turn of the last dispatch. */
+  const start = () => startTurn(f, last);
   const user = (body = "please continue") => f.threads.addRow(THREAD, body, "user-origin");
-  return { hook, rowOf, queued, inline, user };
+  return { hook, rowOf, queued, inline, start, user };
 }
 const pauses = async (f: Fixture) => (await Promise.all(f.store.tasks.listTasks({ projectId: f.tracker.id }).map((task) => f.call("listPauses", { taskId: task.id }) as Promise<{ pauses: unknown[] }>))).reduce((sum, result) => sum + result.pauses.length, 0);
 const lastEnd = async (f: Fixture) => {
@@ -90,6 +93,7 @@ it("withdraws a superseded expiry and preserves real queued input", async () => 
   await vi.waitFor(() => expect(f.threads.rows.map(row => row.id)).not.toContain(notice.id));
   expect(f.db.prepare("SELECT id FROM task_pauses WHERE task_id=?").get(task.id)).toEqual({ id: fresh.id });
   expect(await g.queued([g.rowOf(user)])).toEqual({ action: "proceed" });
+  await g.start();
   expect(await pauses(f)).toBe(0);
   await f.dispose();
 });
@@ -176,6 +180,7 @@ it("keeps appended input in a legacy expiry row and clears the pause", async () 
   const row = f.threads.addRow(THREAD, `Expired\n\n<!-- work-board-pause-expiry:${old.id} -->\n\n---\n\nOwner answered: continue`, "work-board");
   expect(await g.queued([g.rowOf(row)])).toEqual({ action: "proceed" });
   expect(f.threads.rows.map(item => item.id)).toContain(row.id);
+  await g.start();
   expect(await pauses(f)).toBe(0);
   await f.dispose();
 });
@@ -193,6 +198,7 @@ it.each(["prepended", "other-origin"] as const)("treats a %s expiry lookalike as
   const row = f.threads.addRow(THREAD, kind === "prepended" ? `Owner answered: continue\n${body}` : body, kind === "prepended" ? "work-board" : "another-plugin");
   expect(await g.queued([g.rowOf(row)])).toEqual({ action: "proceed" });
   expect(f.threads.rows).toContain(row);
+  await g.start();
   expect(await pauses(f)).toBe(0);
   await f.dispose();
 });
@@ -230,6 +236,7 @@ it("delivers a real owner decision in a legacy expiry append envelope", async ()
   const g = gate(f);
   expect(await g.queued([g.rowOf(row)])).toEqual({ action: "proceed" });
   expect(f.threads.rows).toContain(row);
+  await g.start();
   expect(await pauses(f)).toBe(0);
   await f.dispose();
 });
@@ -323,6 +330,7 @@ it.each(["start-turn", "join-turn"] as const)("drops only the stale reminder fro
   expect(await pauses(f)).toBe(1);
   // The re-attempt carries the user row alone.
   expect(await g.queued([g.rowOf(user)], attempt)).toEqual({ action: "proceed" });
+  await g.start();
   expect(await pauses(f)).toBe(attempt === "start-turn" ? 0 : 1);
   if (attempt === "start-turn") expect(await lastEnd(f)).toEqual({ end_reason: "turn_started" });
   await f.dispose();
@@ -427,11 +435,13 @@ it.each([
   expect(await g.inline("hello", origin, "join-turn", sender)).toEqual({ action: "proceed" });
   expect(await pauses(f)).toBe(1);
   expect(await g.inline("hello", origin, "start-turn", sender)).toEqual({ action: "proceed" });
+  await g.start();
   expect(await pauses(f)).toBe(0);
   expect(await lastEnd(f)).toEqual({ end_reason: "turn_started" });
   start();
   const row = f.threads.addRow(THREAD, "hello", origin ?? "user-origin");
   expect(await g.queued([g.rowOf(row, sender)])).toEqual({ action: "proceed" });
+  await g.start();
   expect(await pauses(f)).toBe(0);
   await f.dispose();
 });
@@ -643,6 +653,7 @@ it.each(["all-stale", "divider-stale", "inline-stale", "current-batch", "current
   expect(f.threads.rows).toContain(row);
   expect(row.content[0]!.text).toBe(originalText);
   expect(f.threads.deletes).toBe(0);
+  if (result.action === "proceed") await startTurn(f, ctx);
   expect(f.db.prepare("SELECT id FROM task_pauses WHERE task_id=?").get(task.id)).toEqual(mode.includes("answer") ? undefined : { id: pause.id });
   await f.dispose();
 });
@@ -771,6 +782,7 @@ it("keeps a legacy expiry, attention batch and answer through withdrawal recover
   const hook = f.harness.registrations.hooks["message.dispatch"]!;
   const ctx = makeMessageDispatchHookContext({ thread: { id: "thr_manager" }, queuedMessages: [{ id: row.id, content: text(row.content[0]!.text), originPluginId: "work-board", senderThreadId: null }] });
   expect(await hook(ctx)).toEqual({ action: "proceed" });
+  await startTurn(f, ctx);
   expect(await pauses(f)).toBe(0);
   await f.dispose();
 });
@@ -796,6 +808,7 @@ it("keeps an unrelated pause for a batch alone and ends it when real input joins
   expect(await hook(context([one, two]))).toMatchObject({ action: "wait" });
   await vi.waitFor(() => expect(f.harness.recheckCount).toBeGreaterThan(checks));
   expect(await hook(context([one, two]))).toEqual({ action: "proceed" });
+  await startTurn(f, context([one, two]));
   expect(f.db.prepare("SELECT id FROM task_pauses WHERE task_id=?").get(other.id)).toBeUndefined();
   await f.dispose();
 });
@@ -811,6 +824,7 @@ it("keeps prepended input when an attention batch is stale", async () => {
   const ctx = makeMessageDispatchHookContext({ thread: { id: "thr_manager" }, queuedMessages: [{ id: row.id, content: text(row.content[0]!.text), originPluginId: "work-board", senderThreadId: null }] });
   expect(await hook(ctx)).toEqual({ action: "proceed" });
   expect(f.threads.rows).toContain(row);
+  await startTurn(f, ctx);
   expect(await pauses(f)).toBe(0);
   await f.dispose();
 });

@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { hostAccepts } from "../attention/host-wait-contract";
 import { boundWaitDecision } from "../shared/wait-reason";
-import { makeMessageDispatchHookContext, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
+import { makeMessageDispatchHookContext, makeQueueEntry, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { registerDispatchGate } from "../attention/dispatch-gate";
 import { endPauses, startManualPause } from "../pause/store";
+import { startTurn } from "../attention/fixtures";
 import { fixture as baseFixture, fixtures } from "../schedule/fixture";
 import { admit, admitRole, inspectAdmission } from "./admission";
 import { settleTurnClaims } from "./index";
@@ -47,8 +48,12 @@ const audit = (f: F) => listAudit(f.db, f.tracker.id, 100).reverse();
 const holder = async (f: F, taskId: string) => (await f.call("getActiveCardLimit", { projectId: f.tracker.id })).holders.find((entry: { taskId: string }) => entry.taskId === taskId);
 
 type Row = { id: string; initiator: "user" | "agent" | "system"; senderThreadId: string | null; originPluginId?: string | null; body?: string };
+const context = (threadId: string, rows: Row[], attempt: "start-turn" | "join-turn" = "start-turn") =>
+  makeMessageDispatchHookContext({ thread: { id: threadId }, attempt, queuedMessages: rows.map((row) => ({ id: row.id, content: text(row.body ?? "continue"), originPluginId: row.originPluginId ?? null, senderThreadId: row.senderThreadId, initiator: row.initiator })) as never });
 const send = (hook: (ctx: never) => unknown, threadId: string, rows: Row[], attempt: "start-turn" | "join-turn" = "start-turn") =>
-  hook(makeMessageDispatchHookContext({ thread: { id: threadId }, attempt, queuedMessages: rows.map((row) => ({ id: row.id, content: text(row.body ?? "continue"), originPluginId: row.originPluginId ?? null, senderThreadId: row.senderThreadId, initiator: row.initiator })) as never }) as never) as Promise<{ action: string; reason?: string }>;
+  hook(context(threadId, rows, attempt) as never) as Promise<{ action: string; reason?: string }>;
+/** The host starts the turn of those rows. */
+const begin = (f: F, threadId: string, rows: Row[]) => startTurn(f, context(threadId, rows));
 const agent = (id = "q1"): Row => ({ id, initiator: "agent", senderThreadId: "thr_manager" });
 const owner = (id = "q2"): Row => ({ id, initiator: "user", senderThreadId: null });
 
@@ -105,6 +110,7 @@ describe("a turn that would take a paused card back into the count", () => {
     expect(count(f)).toBe(2);
     f.store.tasks.updateTask(a.task.id, { status: "done" });
     expect(await send(hook, c.threadId, [agent()])).toEqual({ action: "proceed" });
+    await begin(f, c.threadId, [agent()]);
     expect(paused(f, c.task.id)).toBe(false);
     expect(count(f)).toBe(2);
     expect(audit(f).filter((row) => row.outcome === "resumed")).toHaveLength(1);
@@ -139,6 +145,8 @@ describe("a turn that would take a paused card back into the count", () => {
     await holder(f, c.task.id);
     expect(await send(hook, c.threadId, [owner()])).toEqual({ action: "proceed" });
     expect(count(f)).toBe(3);
+    await begin(f, c.threadId, [owner()]);
+    expect(count(f)).toBe(3);
     const returned = audit(f).filter((row) => row.outcome === "resumed");
     expect(returned).toHaveLength(1);
     expect(returned[0]).toMatchObject({ path: "turn started", taskKey: c.task.key, cause: expect.stringContaining("without a new admission") });
@@ -158,6 +166,7 @@ describe("a turn that would take a paused card back into the count", () => {
     expect(await send(hook, c.threadId, [agent("q1"), agent("q5")])).toMatchObject({ action: "wait" });
     expect(paused(f, c.task.id)).toBe(true);
     expect(await send(hook, c.threadId, [agent("q1"), owner("q2")])).toEqual({ action: "proceed" });
+    await begin(f, c.threadId, [agent("q1"), owner("q2")]);
     expect(paused(f, c.task.id)).toBe(false);
   });
 
@@ -182,6 +191,7 @@ describe("a turn that would take a paused card back into the count", () => {
     const c = lead(s.f, "C");
     pause(s.f, c.task.id);
     expect(await send(s.hook, c.threadId, [agent()])).toEqual({ action: "proceed" });
+    await begin(s.f, c.threadId, [agent()]);
     expect(paused(s.f, c.task.id)).toBe(false);
   });
 });
@@ -318,6 +328,7 @@ describe("between the turn that was let through and the host showing it", () => 
   it("lets the owner release a claim nothing settled, by its identity only", async () => {
     const { f, hook, c } = await full();
     expect(await send(hook, c.threadId, [owner()])).toEqual({ action: "proceed" });
+    await begin(f, c.threadId, [owner()]);
     const shown = (await holder(f, c.task.id)).turnClaim as { dispatchKey: string; claimedAt: string };
     expect(await f.call("releaseTurnClaim", { projectId: f.tracker.id, taskId: c.task.id, dispatchKey: "queued:other", claimedAt: shown.claimedAt })).toEqual({ released: 0 });
     expect(await f.call("releaseTurnClaim", { projectId: f.tracker.id, taskId: c.task.id, dispatchKey: shown.dispatchKey, claimedAt: "2000-01-01T00:00:00.000Z" })).toEqual({ released: 0 });
@@ -376,6 +387,7 @@ describe("an origin is named only when the records agree", () => {
     const { f, hook, c } = await full();
     await holder(f, c.task.id);
     expect(await send(hook, c.threadId, [owner()])).toEqual({ action: "proceed" });
+    await begin(f, c.threadId, [owner()]);
     expect(await holder(f, c.task.id)).toMatchObject({ origin: { path: "turn started" } });
     // The same card is paused and returns again with no recorded event: the earlier label must not stand.
     f.db.prepare("INSERT INTO pause_log(project_id, task_id, task_key, at, event, source, signal, thread_id, arm, applied) VALUES (?,?,?,?,'start','manual','manual','thr_manager','auto',1)").run(f.tracker.id, c.task.id, c.task.key, new Date().toISOString());
@@ -485,6 +497,7 @@ describe("qualifying the current lead and failing closed", () => {
     expect(paused(f, promoted.id)).toBe(true);
     f.store.tasks.updateTask(a.task.id, { status: "done" });
     expect(await send(hook, "thr_promoted", [agent("q7")])).toEqual({ action: "proceed" });
+    await begin(f, "thr_promoted", [agent("q7")]);
     expect(paused(f, promoted.id)).toBe(false);
   });
 
@@ -803,5 +816,87 @@ describe("the five-minute hold of a turn claim", () => {
     });
     expect(await send(hook, d.threadId, [agent("q1")])).toMatchObject({ action: "wait" });
     expect(marks(f)).toHaveLength(1);
+  });
+});
+
+describe("a pause ends only when a turn really starts", () => {
+  const inline = (hook: (ctx: never) => unknown, threadId: string, sender: string | null = "thr_manager", originPluginId: string | null = null) =>
+    hook(makeMessageDispatchHookContext({ thread: { id: threadId }, input: { text: "continue" }, initiator: sender ? "agent" : "user", senderThreadId: sender, originPluginId }) as never) as Promise<{ action: string }>;
+  const HELD = { kind: "plugin" as const, pluginId: "concurrency-limit", reason: "waiting for a free place on the machine" };
+  /** A hook pass or a core wait queued this message. */
+  const queued = (f: F, threadId: string, id: string, waitingOn: NonNullable<Parameters<typeof makeQueueEntry>[0]>["waitingOn"] = HELD, sender: string | null = "thr_manager", body = "continue") =>
+    f.harness.emitThreadEvent("message.queued", { entry: makeQueueEntry({ id, threadId, content: text(body), originPluginId: null, senderThreadId: sender, waitingOn }) });
+  /** The thread is active with no turn request behind it, as during a compaction. */
+  const active = (f: F, threadId: string) => f.harness.emitThreadEvent("thread.active", { thread: makeThreadResponse({ id: threadId, status: "active" }) });
+  /** A full project with one slot freed, so another session's message passes. */
+  async function oneFree() {
+    const s = await full();
+    s.f.store.tasks.updateTask(s.a.task.id, { status: "done" });
+    return s;
+  }
+
+  it.each(["queued", "inline"] as const)("keeps the pause while a %s message waits for a free place on the machine", async (kind) => {
+    const { f, hook, c } = await oneFree();
+    // An identical request recorded before this answer is not this message's start.
+    f.threads.requestOnly("[bb message from thread:thr_manager]\n\ncontinue", { threadId: c.threadId, extra: { senderThreadId: "thr_manager" } });
+    expect(await (kind === "queued" ? send(hook, c.threadId, [agent()]) : inline(hook, c.threadId))).toEqual({ action: "proceed" });
+    await active(f, c.threadId);
+    expect(paused(f, c.task.id)).toBe(true);
+    expect(count(f)).toBe(2);
+    await queued(f, c.threadId, "q1");
+    expect(paused(f, c.task.id)).toBe(true);
+    expect(count(f)).toBe(1);
+    await active(f, c.threadId);
+    expect(paused(f, c.task.id)).toBe(true);
+    expect(f.threads.deletes).toBe(0);
+    expect(await send(hook, c.threadId, [agent()])).toEqual({ action: "proceed" });
+    await begin(f, c.threadId, [agent()]);
+    expect(paused(f, c.task.id)).toBe(false);
+    expect(count(f)).toBe(2);
+    expect(audit(f).filter((row) => row.outcome === "resumed")).toMatchObject([{ path: "turn started", cause: expect.stringContaining("input from another session") }]);
+  });
+
+  it("holds the slot until the attempt's own plugin wait, not an identical message's or a core wait", async () => {
+    const { f, hook, c } = await oneFree();
+    const fresh = f.card("Fresh", "todo");
+    const free = () => inspectAdmission(f.db, fresh.id).kind;
+    expect(await inline(hook, c.threadId)).toEqual({ action: "proceed" });
+    expect(free()).toBe("full");
+    expect(await inline(hook, c.threadId)).toEqual({ action: "proceed" });
+    await queued(f, c.threadId, "q_second");
+    await queued(f, c.threadId, "q_third", { kind: "thread-busy" });
+    expect(free()).toBe("full");
+    await queued(f, c.threadId, "q_first");
+    expect(free()).toBe("admitted");
+  });
+
+  it("does not take a message Work Board sent for the owner's input", async () => {
+    const { f, hook, a, c } = await full();
+    const own: Row = { id: "q_board", initiator: "user", senderThreadId: null, originPluginId: "work-board" };
+    expect(await send(hook, c.threadId, [own])).toMatchObject({ action: "wait" });
+    expect(await inline(hook, c.threadId, null, "work-board")).toMatchObject({ action: "wait" });
+    expect(paused(f, c.task.id)).toBe(true);
+    f.store.tasks.updateTask(a.task.id, { status: "done" });
+    expect(await send(hook, c.threadId, [own])).toEqual({ action: "proceed" });
+    await begin(f, c.threadId, [own]);
+    expect(paused(f, c.task.id)).toBe(false);
+    expect(audit(f).filter((row) => row.outcome === "resumed")).toMatchObject([{ cause: expect.stringContaining("a Work Board message") }]);
+  });
+
+  it("ends the pause on the owner's turn whatever else gets queued before it starts", async () => {
+    const { f, hook, c } = await full();
+    expect(await inline(hook, c.threadId, null)).toEqual({ action: "proceed" });
+    await queued(f, c.threadId, "q_other", HELD, "thr_manager", "another message");
+    expect(await inline(hook, c.threadId, null)).toEqual({ action: "proceed" });
+    await queued(f, c.threadId, "q_second", HELD, null);
+    expect(paused(f, c.task.id)).toBe(true);
+    expect(count(f)).toBe(3);
+    await startTurn(f, makeMessageDispatchHookContext({ thread: { id: c.threadId }, input: { text: "continue" } }));
+    expect(paused(f, c.task.id)).toBe(false);
+    expect(audit(f).filter((row) => row.outcome === "resumed")).toMatchObject([{ cause: expect.stringContaining("the owner's own input") }]);
+    // A later pause is not ended by the attempts left from before.
+    pause(f, c.task.id);
+    await startTurn(f, makeMessageDispatchHookContext({ thread: { id: c.threadId }, input: { text: "continue" } }));
+    expect(paused(f, c.task.id)).toBe(true);
   });
 });

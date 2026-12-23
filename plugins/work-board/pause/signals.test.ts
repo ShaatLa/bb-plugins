@@ -87,7 +87,12 @@ it("holds a turn-start latch until a real idle event and a mode change clears it
   harness.sdk.stub("threads.list", async () => [{ ...makeThreadResponse({ id: "thr_example", status: "idle" }), activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: 1, activePlanModeCount: 0, activeWorkflowCount: 0 } }]);
   await sweepPauseSignals(bb);
   registerDispatchGate(bb);
+  let requests: unknown[] = [];
+  harness.sdk.stub("threads.events.list", async () => requests as never);
   await harness.registrations.hooks["message.dispatch"]!(makeMessageDispatchHookContext({ thread: { id: "thr_example" }, attempt: "start-turn", input: { text: "continue" } }));
+  // The host starts that turn.
+  requests = [{ seq: 1, type: "client/turn/requested", data: { input: [{ type: "text", text: "continue" }], senderThreadId: null } }];
+  await harness.emitThreadEvent("thread.active", { thread: makeThreadResponse({ id: "thr_example", status: "active" }) });
   store.tasks.updateTaskThreadStatus(link.id, "working");
   store.tasks.updateTaskThreadStatus(link.id, "idle");
   await sweepPauseSignals(bb);

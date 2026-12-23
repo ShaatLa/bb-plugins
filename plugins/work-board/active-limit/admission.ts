@@ -359,8 +359,12 @@ export function precheckGateStart(db: Database, input: { taskId: string; facts?:
   if (result.kind === "unproven") throw new OccupancyProofRefusal(card.key, result.occupancy.count, result.limit, result.occupancy.unresolved[0]);
 }
 
-/** The input of a dispatch is the owner's own only when the host says a user wrote it and no thread sent it. Text, actor names and plugin origin prove nothing. */
-export const isOwnerInput = (row: { initiator?: string | undefined; senderThreadId?: string | null | undefined }): boolean => row.initiator === "user" && row.senderThreadId === null;
+/**
+ * The input of a dispatch is the owner's own only when the host says a user wrote it and no thread sent it. Text and actor names prove nothing, and neither does a plugin origin, except that a
+ * message this plugin sent itself is never the owner's (the host records it as a user's with no sender).
+ */
+export const isOwnerInput = (row: { initiator?: string | undefined; senderThreadId?: string | null | undefined; originPluginId?: string | null | undefined }, ownPluginId: string): boolean =>
+  row.initiator === "user" && row.senderThreadId === null && row.originPluginId !== ownPluginId;
 
 /** The links that do card work: the current lead (even one promoted from an inherited parent link), or a worker. Never a manager, a bare parent reference or a retired lead. The check and the pause-ending loop share it. */
 export const cardWorkLinkSql = (alias: string) => `((${alias}.role='lead' AND ${alias}.historical_lead=0) OR ${workerAttachmentSql(alias)})`;

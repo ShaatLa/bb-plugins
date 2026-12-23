@@ -9,6 +9,7 @@ import { errorMessage } from "../shared/errors";
 import { ROLE_DEFAULTS } from "../shared/status-roles";
 import { closeIncompleteAttempts } from "./gate-store";
 import { conservativeHeld, episodeHeld, episodeToken, forgetEpisodesExcept, observeEpisode } from "./background-episodes";
+import { pendingCards } from "./pending-start";
 import { getLimit } from "./store";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
@@ -48,7 +49,7 @@ const BACKLOG: string = ROLE_DEFAULTS.newCardStatus;
  * - `reservation`: an admitted launch whose session does not exist yet;
  * - `delivery`: a start in flight or unconfirmed (queue start, scheduled or manual start);
  * - `open_pr`: a paused card whose lead's delivery PR is still open (or its state is unknown);
- * - `turn`: a paused card whose pause a turn just ended (the dispatch gate let it through), until positive evidence settles it: the host counts the card by its own facts after the turn was accepted, or the session can no longer start (or the owner releases it).
+ * - `turn`: a card a turn the dispatch gate let through is taking off a pause (still paused until that turn starts), until positive evidence settles it: the host counts the card by its own facts after the turn was accepted, or the session can no longer start (or the owner releases it).
  */
 export type SlotReason = "lead" | "work" | "reservation" | "delivery" | "open_pr" | "turn";
 
@@ -299,8 +300,10 @@ export function computeOccupancy(db: Database, projectId: string, facts?: WorkFa
      WHERE t.project_id=? AND json_extract(l.payload,'$.confirmed')=1 AND COALESCE(json_extract(l.payload,'$.excluded'),0)=0 AND json_extract(l.payload,'$.role')='delivers'
        AND (s.payload IS NULL OR s.error IS NOT NULL OR json_extract(s.payload,'$.state') NOT IN ('merged','closed'))`).all(projectId), (row) => row.task_id);
 
-  // A turn the dispatch gate let through, whose session the host may not show yet: persisted in the same transaction that ended the pause, so a second dispatch or a reserve sees it.
+  // A turn the dispatch gate let through, whose session the host may not show yet: persisted when it was let through, so a second dispatch or a reserve sees it.
   const claimed = options.ignoreClaims ? new Set<string>() : idSet(db.prepare<[string], { task_id: string }>("SELECT task_id FROM active_card_turn_claims WHERE project_id=?").all(projectId), (row) => row.task_id);
+  // Its card is still paused until the turn starts.
+  const pending = pendingCards(db);
 
   const holders: SlotHolder[] = [];
   const unresolvedTaskIds: string[] = [];
@@ -327,7 +330,7 @@ export function computeOccupancy(db: Database, projectId: string, facts?: WorkFa
     const lead = leads.get(card.id);
     const isPaused = (paused.has(card.id) || Boolean(options.paused?.has(card.id))) && !options.resumed?.has(card.id);
     if (options.working?.has(card.id) && !reasons.includes("work")) reasons.push("work");
-    if (!isPaused && claimed.has(card.id)) reasons.push("turn");
+    if (claimed.has(card.id) && (!isPaused || pending.has(card.id))) reasons.push("turn");
     if (isPaused) { if (openPr.has(card.id)) reasons.push("open_pr"); }
     else if (lead && card.status !== BACKLOG && (!valid || !seen?.inactive.has(lead))) reasons.push("lead");
     // Owner input as the only thing outstanding releases an idle lead. The interaction signal counts only when the host read was complete.

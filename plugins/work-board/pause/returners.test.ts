@@ -6,6 +6,7 @@ import { computeOccupancy, readWorkFacts } from "../active-limit/occupancy";
 import { advanceLifecycleRevision } from "../activity/lifecycle-revision";
 import { listAudit } from "../active-limit/store";
 import { registerDispatchGate } from "../attention/dispatch-gate";
+import { startTurn } from "../attention/fixtures";
 import { MIGRATIONS } from "../db/schema";
 import { dispatchProject } from "../queue/auto-dispatch";
 import { BB_PROJECT, LEAD_A, LEAD_B, MANAGER, autoFixture, resetAuto, restoreAuto, type AutoFixture } from "../queue/auto-fixture";
@@ -405,9 +406,12 @@ function turnSetup() {
   const f = autoFixture();
   registerDispatchGate(f.bb, f.store);
   const hook = f.harness.registrations.hooks["message.dispatch"]!;
-  const send = (thread: string, rowId: string) => hook(makeMessageDispatchHookContext({ thread: { id: thread }, attempt: "start-turn", queuedMessages: [{ id: rowId, content: [{ type: "text", text: "continue", mentions: [] }], originPluginId: null, senderThreadId: MANAGER, initiator: "agent" }] as never }) as never) as Promise<{ action: string }>;
+  const context = (thread: string, rowId: string) => makeMessageDispatchHookContext({ thread: { id: thread }, attempt: "start-turn", queuedMessages: [{ id: rowId, content: [{ type: "text", text: "continue", mentions: [] }], originPluginId: null, senderThreadId: MANAGER, initiator: "agent" }] as never });
+  const send = (thread: string, rowId: string) => hook(context(thread, rowId) as never) as Promise<{ action: string }>;
+  /** The host starts the turn of that row. */
+  const begin = (thread: string, rowId: string) => startTurn(f, context(thread, rowId));
   const row = (thread: string) => f.threads.addRow(thread, "continue", "other-plugin");
-  return { f, send, row };
+  return { f, send, begin, row };
 }
 
 describe("a turn that would take an expired card back", () => {
@@ -422,6 +426,7 @@ describe("a turn that would take an expired card back", () => {
     expect(isPaused(s.f, a.id)).toBe(true);
     done(s.f, h.id);
     expect(await s.send(LEAD_A, message.id)).toEqual({ action: "proceed" });
+    await s.begin(LEAD_A, message.id);
     expect(isPaused(s.f, a.id)).toBe(false);
   });
 });
@@ -443,6 +448,7 @@ describe("a lead message waits for a slot and takes none from a returning card",
     expect(isPaused(f, c.id)).toBe(true);
     done(f, a.id);
     expect(await s.send(LEAD_C, message.id)).toEqual({ action: "proceed" });
+    await s.begin(LEAD_C, message.id);
     expect(isPaused(f, c.id)).toBe(false);
     expect(recorded(f).map((entry) => entry.task_id)).not.toContain(c.id);
   });

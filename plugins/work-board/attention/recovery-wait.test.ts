@@ -4,7 +4,7 @@ import { delegateToExistingThread } from "../delegate";
 import { startManualPause } from "../pause/store";
 import { deliverWithReceipt, notifyThread, QUEUED_NOTICE_SEPARATOR, withPluginHeader } from "../steer";
 import { registerDispatchGate } from "./dispatch-gate";
-import { setup } from "./fixtures";
+import { setup, startTurn } from "./fixtures";
 
 const CHILD = "thr_example_child";
 const PARENT = "thr_example_parent";
@@ -74,6 +74,7 @@ it.each([
     expect(f.threads.sends).toBe(0);
     f.setQueue([]);
     expect(await hook(failed({ queuedMessages: [...group] }))).toEqual({ action: "proceed" });
+    await startTurn(f, failed({ queuedMessages: [...group] }));
     expect((await f.call("listPauses", { taskId: task.id })).pauses).toHaveLength(0);
   } finally { await f.dispose(); }
 });
