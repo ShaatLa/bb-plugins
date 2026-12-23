@@ -21,7 +21,7 @@ export const SETTINGS = {
   rawRetentionDays: { type: "number", label: "Keep raw records, days (7–60)", default: 30, experimental_schema: int(7, 60) },
   rollupRetentionDays: { type: "number", label: "Keep hourly rollups, days (184–400)", default: 200, experimental_schema: int(184, 400) },
   // Any model the price table knows can price the savings; the UI offers the ones bb's providers list.
-  referenceModel: { type: "string", label: "Reference model for savings", default: "claude-sonnet-5-5", experimental_schema: z.string().refine((m) => resolveModel(m) !== null, "Expected a model from the price table") },
+  referenceModel: { type: "string", label: "Reference model for savings", default: "claude-sonnet-5-6", experimental_schema: z.string().refine((m) => resolveModel(m) !== null, "Expected a model from the price table") },
   includeOutsideBb: { type: "boolean", label: "Count usage outside BB", default: false, experimental_schema: z.boolean() },
   contextWatchTokens: { type: "number", label: "Watchlist context threshold", default: 300000, experimental_schema: int(50000, 1000000) },
   heavyTargetPercent: { type: "number", label: "Heavy model target, % of limit cost (0 turns it off)", default: 50, experimental_schema: int(0, 100) },

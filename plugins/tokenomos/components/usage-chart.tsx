@@ -206,12 +206,14 @@ function HoverTip({ geo, hover, model }: { geo: Geo; hover: Hover; model: ChartM
 }
 
 function Swatch({ slot }: { slot: Slot }) {
-  return (
-    <li className="flex items-center gap-1.5">
-      <span aria-hidden className="size-2.5 rounded-[2px]" style={{ background: slot.color }} />
-      {slot.label}
-    </li>
-  );
+  const t = useT();
+  const [open, setOpen] = useState(false);
+  return <li className="flex items-start gap-1.5">
+    <span aria-hidden className="mt-1 size-2.5 rounded-[2px]" style={{ background: slot.color }} />
+    {slot.members ? <div><button type="button" className="min-h-6 py-1" aria-expanded={open} onClick={() => setOpen(v => !v)}>{slot.label} ▾</button>
+      {open && <ul aria-label={t("series.members")}>{slot.members.map(m => <li key={m.model}>{m.model}: {fmtCost(m.cost, t) ?? t("series.unknown")} · {t("calls.count", { n: m.calls })}</li>)}</ul>}
+    </div> : slot.label}
+  </li>;
 }
 
 export function Legend({ slots }: { slots: Slot[] }) {

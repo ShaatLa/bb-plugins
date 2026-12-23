@@ -8,11 +8,13 @@ import { seriesColor } from "./colors";
 export const OTHER_SLOT = 5;
 const PROVIDER_SLOT: Record<string, number> = { "claude-code": 1, codex: 2, "local-models": 3, antigravity: 4 };
 // Models of one provider are shades of its color, the costliest strongest.
-const SHADES = [100, 70, 48, 32];
-const shade = (n: number, i: number) => (i === 0 ? seriesColor(n) : `color-mix(in oklab, ${seriesColor(n)} ${SHADES[Math.min(i, SHADES.length - 1)]}%, var(--card))`);
+const shade = (n: number, i: number, count: number) => {
+  const strength = count <= 4 ? [100, 70, 48, 32][i]! : 100 - 80 * i / (count - 1);
+  return i === 0 ? seriesColor(n) : `color-mix(in oklab, ${seriesColor(n)} ${strength}%, var(--card))`;
+};
 
 /** A chart series. `group` is the provider a model belongs to; `title` names it outside its legend group; `rest` marks an "Other" bucket. */
-export type Slot = { id: string; color: string; label: string; title: string; group?: string; groupLabel?: string; rest?: boolean };
+export type Slot = { id: string; color: string; label: string; title: string; group?: string; groupLabel?: string; rest?: boolean; members?: SummaryOutput["breakdown"][number]["members"] };
 /** A cost with the number of calls behind it, as a bucket series carries it. */
 export type CallCost = Cost & { calls: number };
 export type Row = { start: number; label: string; title: string; total: number; costs: Record<string, CallCost>; disp: Record<string, number>; order: string[] } & Record<string, unknown>;
@@ -93,13 +95,15 @@ export function buildChart(summary: SummaryOutput, by: By, range: Range, t: T, c
     const rank = (p: string) => PROVIDER_SLOT[p] ?? OTHER_SLOT;
     keys.sort((a, b) => rank(providerOf(a)) - rank(providerOf(b)) || providerOf(a).localeCompare(providerOf(b))
       || Number(a.startsWith("other:")) - Number(b.startsWith("other:")) || weight(b) - weight(a));
+    const counts = new Map<string, number>();
+    for (const k of keys) counts.set(providerOf(k), (counts.get(providerOf(k)) ?? 0) + 1);
     const seen = new Map<string, number>();
     keys.forEach((k, i) => {
       const group = providerOf(k), index = seen.get(group) ?? 0, groupLabel = group ? providerName(group, t) : t("series.other");
       seen.set(group, index + 1);
       const label = k.startsWith("other:") ? t("series.other") : labels.get(k) ?? k;
       slotOf.set(k, `m${i}`);
-      slots.push({ id: `m${i}`, color: shade(rank(group), index), label, title: k.startsWith("other:") ? `${groupLabel} · ${label}` : label, group, groupLabel, rest: k.startsWith("other:") });
+      slots.push({ id: `m${i}`, color: shade(rank(group), index, counts.get(group)!), label, title: k.startsWith("other:") ? `${groupLabel} · ${label}` : label, group, groupLabel, rest: k.startsWith("other:"), members: summary.breakdown.find(b => b.key === k)?.members });
     });
   }
 
@@ -116,13 +120,14 @@ export function buildChart(summary: SummaryOutput, by: By, range: Range, t: T, c
     for (const [id, cost] of Object.entries(costs)) { row[id] = value(cost); row.total += value(cost); }
     return row;
   });
-  const min = Math.max(0, ...rows.map((r) => r.total)) * MIN_SEGMENT;
+  // Keep the total floor of all segments bounded by the previous 12-series worst case.
+  const min = Math.max(0, ...rows.map((r) => r.total)) * MIN_SEGMENT * Math.min(1, 12 / Math.max(1, slots.length));
   for (const row of rows) {
     const heights = spread(slots.map((s) => Number(row[s.id] ?? 0)), min);
     row.disp = Object.fromEntries(slots.map((s, i) => [s.id, heights[i]!]));
   }
   // A series that is zero in this metric would only add an empty legend entry.
-  const shown = slots.filter((s) => rows.some((r) => Number(r[s.id]) > 0));
+  const shown = slots.filter((s) => rows.some((r) => Number(r[s.id]) > 0) || (s.rest && s.members?.some(m => m.cost.usd === null)));
   const drawn = shown.length ? shown : slots;
   for (const row of rows) row.order = columnOrder(drawn, row);
   return { slots: drawn, rows, metric, totalCost };

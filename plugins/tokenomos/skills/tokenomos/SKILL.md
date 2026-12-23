@@ -36,9 +36,9 @@ bb tokenomos preferred [--host <id>] [--json]
 
 - First line: `<range>: <money>` with the total.
 - `Providers:` then one line per provider: `<key>: <money>; <calls> calls`.
-- `Models:` then the same per model.
+- `Models:` then the same per model. An `other:<provider>` row can be followed by up to three indented member lines. Text reserves space for named and Other rows first, then reports omitted members with an `and N more models` line when space allows; overall text is bounded.
 - Money format: `$` and four decimals; `?` when the price is unknown; ` (partial)` and ` ~` suffixes as described below.
-- `--json`: `{ providers, models }`. Each is a summary result: `{ range, from, to, buckets: [{ start, series }], totals, previous, cacheReadShare, breakdown: [{ key, label, provider, cost, calls }], compactionSavings, localSavings }`. In `models`, each provider keeps its three costliest models; the rest of a provider is the key `other:<provider>`.
+- `--json`: `{ providers, models }`. Each is a summary result: `{ range, from, to, buckets: [{ start, series }], totals, previous, cacheReadShare, breakdown: [{ key, label, provider, cost, calls, members?: [{ model, cost, calls }] }], compactionSavings, localSavings }`. In `models`, each provider keeps its three costliest models and further models with at least 1% of its known spend, up to ten. The rest is `other:<provider>`, whose `members` contains all folded models, costs and calls.
 
 `limits` (plain output; not tied to a range or project):
 

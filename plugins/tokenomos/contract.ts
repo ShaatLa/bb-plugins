@@ -276,7 +276,7 @@ export const rpcContract = defineRpcContract({
       totals: costSchema,
       previous: costSchema.nullable(),
       cacheReadShare: nullableNum,
-      breakdown: z.array(z.object({ key: z.string(), label: z.string(), provider: z.string(), cost: costSchema, calls: count })),
+      breakdown: z.array(z.object({ key: z.string(), label: z.string(), provider: z.string(), cost: costSchema, calls: count, members: z.array(z.object({ model: z.string(), cost: costSchema, calls: count })).optional() })),
       compactionSavings: savingSchema,
       localSavings: savingSchema.extend({ referenceModel: z.string() }),
     }),

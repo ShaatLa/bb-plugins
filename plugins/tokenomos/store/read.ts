@@ -69,18 +69,30 @@ export function summary(db: Database, o: SummaryOptions) {
     const id = `${r.provider}\0${r.model}`, m = modelCosts.get(id) ?? { provider: r.provider, model: r.model, usd: 0 };
     m.usd += price(r).usd ?? 0; modelCosts.set(id, m);
   }
+  const providerSpend = new Map<string, number>();
+  for (const m of modelCosts.values()) providerSpend.set(m.provider, (providerSpend.get(m.provider) ?? 0) + m.usd);
   const top = new Set<string>(), perProvider = new Map<string, number>();
   for (const m of [...modelCosts.values()].sort((a,b) => b.usd-a.usd || a.model.localeCompare(b.model))) {
     const n = perProvider.get(m.provider) ?? 0;
-    if (n < TOP_MODELS_PER_PROVIDER) { top.add(`${m.provider}\0${m.model}`); perProvider.set(m.provider, n+1); }
+    if (n < 10 && (n < TOP_MODELS_PER_PROVIDER || ((providerSpend.get(m.provider) ?? 0) > 0 && m.usd >= providerSpend.get(m.provider)! * 0.01 * (1 - 1e-12)))) { top.add(`${m.provider}\0${m.model}`); perProvider.set(m.provider, n+1); }
   }
-  const key = (r: Hour) => o.by === 'provider' ? r.provider : top.has(`${r.provider}\0${r.model}`) ? r.model : `other:${r.provider}`;
-  // shortcut: a model name served by two providers merges into one key under the first provider seen; split keys if that happens.
+  const modelProviders = new Map<string, Set<string>>();
+  for (const r of rows) if (top.has(`${r.provider}\0${r.model}`)) {
+    const providers = modelProviders.get(r.model) ?? new Set<string>(); providers.add(r.provider); modelProviders.set(r.model, providers);
+  }
+  const key = (r: Hour) => o.by === 'provider' ? r.provider : top.has(`${r.provider}\0${r.model}`) ? (modelProviders.get(r.model)!.size > 1 ? `${r.provider}:${r.model}` : r.model) : `other:${r.provider}`;
   const providerOf = new Map<string, string>();
   for (const r of rows) if (!providerOf.has(key(r))) providerOf.set(key(r), r.provider);
   const keys = [...providerOf.keys()];
   const buckets: { start: number; series: Record<string, Cost & { calls: number }>; localSavedUsd?: number }[] = starts.map(start => ({ start, series: Object.fromEntries(keys.map(k => [k, { ...empty(), calls: 0 }])) }));
-  const breakdown = new Map(keys.map(k => [k, { key: k, label: k, provider: providerOf.get(k)!, cost: empty(), calls: 0 }]));
+  const breakdown = new Map(keys.map(k => [k, { key: k, label: k.startsWith(`${providerOf.get(k)}:`) && !k.startsWith("other:") ? k.slice(providerOf.get(k)!.length + 1) : k, provider: providerOf.get(k)!, cost: empty(), calls: 0 }]));
+  const members = new Map<string, { model: string; cost: Cost; calls: number }>();
+  if (o.by === 'model') for (const r of rows) {
+    if (top.has(`${r.provider}\0${r.model}`)) continue;
+    const id = `${r.provider}\0${r.model}`, old = members.get(id), c = price(r);
+    if (old) { add(old.cost, c); old.calls += r.calls; }
+    else members.set(id, { model: r.model, cost: c, calls: r.calls });
+  }
   // Start accumulators at the first priced row so an entirely unknown group stays null.
   const seen = new Set<string>();
   rows.forEach(r => {
@@ -141,7 +153,7 @@ export function summary(db: Database, o: SummaryOptions) {
     perCallUsd: calls && totals.usd !== null ? totals.usd/calls : null, cacheHitRate: denominator ? totals.tokens.cacheRead/denominator : null,
     estimated: totals.estimated, partial: totals.partial };
   return { range: o.range, from, to, buckets, totals, previous, kpis, mix: { rows: mixRows, reasoningTokens: rows.reduce((n,r) => n+r.reasoning,0) }, heatmap: { cells: heatCells, busiest }, cacheReadShare: denominator ? totals.tokens.cacheRead / denominator : null,
-    breakdown: [...breakdown.values()].sort((a,b) => (b.cost.usd ?? 0)-(a.cost.usd ?? 0)), compactionSavings,
+    breakdown: [...breakdown.values()].map((b): typeof b & { members?: { model: string; cost: Cost; calls: number }[] } => b.key.startsWith('other:') && o.by === 'model' ? { ...b, members: [...members.entries()].filter(([id]) => id.startsWith(`${b.provider}\0`)).map(([,m]) => m).sort((a,b) => (b.cost.usd ?? -1)-(a.cost.usd ?? -1) || Object.values(b.cost.tokens).reduce((x,y)=>x+y,0)-Object.values(a.cost.tokens).reduce((x,y)=>x+y,0) || a.model.localeCompare(b.model)) } : b).sort((a,b) => (b.cost.usd ?? 0)-(a.cost.usd ?? 0)), compactionSavings,
     localSavings: { usd: local.usd, tokens: Object.values(local.tokens).reduce((a,b) => a+b,0), partial: local.partial, excludesOwnCost: false, referenceModel: o.referenceModel } };
 }
 

@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { cleanup, fireEvent, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import type { Cost } from "./contract";
 import { buildChart, spread, tipOrder } from "./components/series";
@@ -230,6 +231,32 @@ describe.each(LANGS)("sidebar footer limits (%s)", (lang) => {
 describe.each(LANGS)("page (%s)", (lang) => {
   const x = L[lang];
   const open = (subPath = "week/provider", over: Record<string, (input: any) => unknown> = {}) => page(subPath, over, lang);
+
+  it("opens Other members by keyboard and touch, in the chosen language", async () => {
+    const data = reordered();
+    const other = data.breakdown.find(b => b.key === "other:claude-code")!;
+    Object.assign(other, { members: [
+      { model: "small-model", cost: cost(0.25), calls: 2 },
+      { model: "unknown-model", cost: { ...cost(null), partial: true }, calls: 1 },
+    ] });
+    const { slot } = await open("week/model", { summary: () => data });
+    const button = await slot.findByRole("button", { name: lang === "en" ? /Other/ : /Другое/ });
+    expect(button.getAttribute("aria-expanded")).toBe("false");
+    expect(button.className).toContain("min-h-6");
+    expect(button.className).toContain("py-1");
+    expect(slot.queryByText(/unknown-model:/)).toBeNull();
+    button.focus();
+    const user = userEvent.setup();
+    await user.keyboard("{Enter}");
+    expect(button.getAttribute("aria-expanded")).toBe("true");
+    expect(slot.getByText(lang === "en" ? /unknown-model: Unknown cost/ : /unknown-model: Стоимость неизвестна/)).toBeTruthy();
+    expect(slot.getByText(lang === "en" ? /small-model: \$0.25/ : /small-model: \$0,25/)).toBeTruthy();
+    await user.keyboard(" ");
+    expect(button.getAttribute("aria-expanded")).toBe("false");
+    await user.pointer([{keys:"[TouchA>]", target:button}, {keys:"[/TouchA]"}]);
+    expect(button.getAttribute("aria-expanded")).toBe("true");
+    expect(slot.getByRole("list", { name: lang === "en" ? "Models in Other" : "Модели в разделе Другое" })).toBeTruthy();
+  });
 
   it("starts with the range tabs and shows no limits when no plugin reports them", async () => {
     const { slot } = await open("week/provider", { limits: () => ({ heavyModels: ["opus"], heavyTarget: 0.5, accounts: [] }) });
@@ -692,6 +719,16 @@ describe("helpers", () => {
   });
 
   it("orders each column largest first: providers by their total, models by value, each Other last", () => {
+    const unknown = reordered();
+    const other = unknown.breakdown.find(b => b.key === "other:claude-code")!;
+    Object.assign(other, { members: [{ model: "unpriced", cost: { ...cost(0), usd: null, partial: true }, calls: 1 }] });
+    for (const bucket of unknown.buckets) if (bucket.series["other:claude-code"]) Object.assign(bucket.series["other:claude-code"]!, { usd: null });
+    expect(buildChart(unknown as never, "model", "week", en).slots.some(s => s.rest && s.members?.[0]?.model === "unpriced")).toBe(true);
+    const keys = [...Array.from({length:10}, (_,i) => `model-${i}`), "other:claude-code"];
+    const capped = { ...unknown, buckets: [usageDay(Object.fromEntries(keys.map(k => [k,1])),0)], breakdown: keys.map(k => ({ key:k, label:k, provider:"claude-code", cost:cost(1), calls:1 })) };
+    expect(new Set(buildChart(capped as never,"model","week",en).slots.map(s=>s.color)).size).toBe(11);
+    const four = { ...capped, buckets: [usageDay(Object.fromEntries(keys.slice(0,4).map(k=>[k,1])),0)], breakdown:capped.breakdown.slice(0,4) };
+    expect(buildChart(four as never,"model","week",en).slots.map(s=>s.color)).toEqual(expect.arrayContaining([expect.stringContaining(" 70%"),expect.stringContaining(" 48%"),expect.stringContaining(" 32%") ]));
     const byModel = buildChart(reordered() as never, "model", "week", en);
     const labels = (ids: string[]) => ids.map((id) => byModel.slots.find((s) => s.id === id)!.label);
     expect(byModel.slots.map((s) => s.label)).toEqual(["claude-opus-4", "claude-sonnet-4", "Other", "gpt-5"]); // the legend keeps the range order
@@ -709,6 +746,21 @@ describe("helpers", () => {
     const p = { ...summary({ range: "week", by: "provider" }), buckets: [usageDay({ "claude-code": 10, codex: 20, acme: 30 }, 0)], breakdown: [] };
     const byProvider = buildChart(p as never, "provider", "week", en);
     expect(tipOrder(byProvider, byProvider.rows[0]!).map((s) => s.label)).toEqual(["Codex", "Claude Code", "Other"]);
+  });
+
+  it("bounds the segment floors when three providers each have eleven series", () => {
+    const providers = ["claude-code", "codex", "antigravity"];
+    const entries = providers.flatMap(p => Array.from({length:11}, (_,i) => ({ key:`${p}-model-${i}`, provider:p })));
+    const points = (total:number) => Object.fromEntries(entries.map(({key}) => [key,total/entries.length]));
+    const data = { ...summary({range:"week",by:"model"}),
+      buckets: [usageDay(points(1000),0),usageDay(points(20),1)],
+      breakdown: entries.map(({key,provider}) => ({key,label:key,provider,cost:cost(1),calls:1})) };
+    const model = buildChart(data as never,"model","week",en);
+    expect(model.slots).toHaveLength(33);
+    const heights = model.rows.map(r => Object.values(r.disp).reduce((a,b)=>a+b,0));
+    expect(heights[0]).toBeCloseTo(1000);
+    expect(heights[1]).toBeLessThanOrEqual(420 + 1e-8);
+    expect(model.rows.map(r => r.total)).toEqual([expect.closeTo(1000),expect.closeTo(20)]);
   });
 
   it("draws small segments at a minimum height, keeps order and the column total", () => {

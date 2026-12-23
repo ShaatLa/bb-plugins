@@ -10,7 +10,7 @@ All amounts are **API-equivalent**: what those same tokens would cost at public 
 
 - **Ranges.** Day (today since midnight, compared with yesterday up to the same time), Week (7 days), Month (30 days), 3 months (13 weeks). Boundaries are calendar-aligned and follow the server time zone.
 - **Tiles.** "Spending (API equivalent)" with change vs. the previous period; "Tokens" with cache-read share; "Compaction ~" — estimated savings from compaction; "Local models ~" — estimated savings from local models.
-- **Chart and table.** Columns by interval with a tooltip for each segment; a "By provider / By model" toggle.
+- **Chart and table.** Columns by interval with a tooltip for each segment; a "By provider / By model" toggle. In model view, the three highest-spend models and models with at least 1% of their provider’s known spend are shown separately, up to ten per provider. Other contains the remaining models; its disclosure and the summary JSON `members` field list their costs and calls.
 - **Breakdown.** Fresh input, cache read, cache write, output, number of calls, and ~$.
 - **Top threads.** 50 per page, with a "More" button. Each thread shows its own ~$ and the ~$ including sub-threads; clicking a thread opens it.
 - **Compactions in range.** Thread, time, tokens "before → after", source, and ~ net savings.
@@ -47,7 +47,7 @@ The "Tokenomos" section in BB settings shows them in groups (General, Provider l
 | Default chart grouping | `provider` | `provider`, `model` | What the page opens with when the link names no grouping; the toggle above the chart still switches it. |
 | Keep raw records, days | 30 | 7–60 | Retention period for line-level records. Hourly aggregates are kept longer. |
 | Keep hourly aggregates, days | 200 | 184–400 | Retention period for hourly aggregates; 200 days cover the "3 months" comparison period. |
-| Reference model for cost savings | `claude-sonnet-5-5` | any model in the price table; the picker lists the priced models bb's providers offer, asked afresh each time the settings open; when they cannot be reached, the last list they gave, or a built-in list before the first answer | Model whose prices are used to calculate the savings of local models. |
+| Reference model for cost savings | `claude-sonnet-5-6` | any model in the price table; the picker lists the priced models bb's providers offer, asked afresh each time the settings open; when they cannot be reached, the last list they gave, or a built-in list before the first answer | Model whose prices are used to calculate the savings of local models. |
 | Track usage outside BB | off | on / off | Claude Code and Codex sessions in the same directories that are not linked to any BB thread go into a separate "Outside BB" group. Directories are scanned every 5 minutes. These entries are not included in thread totals. |
 | Watchlist context threshold | 300000 | 50000–1000000 | Threads with high current context and calls within the last hour. |
 | Pool subscriptions of one provider (experimental) | on | on / off | Two or more subscriptions of one provider show as one pool in the limits section and the sidebar widget: what is left in all of them (capacity estimated from the provider's spend per 1% of each window), whether it lasts until the next reset, and which subscription to spend first. Each subscription opens under the pool; in the widget, an unfolded pool shows only its subscriptions. Display only. |
@@ -216,7 +216,7 @@ bb tokenomos preferred [--host <id>] [--json]
 ```
 
 - `status` — sources (id, number of rows, status `ok` / `degraded` / `no-data`, last import time), number of failed threads, and disk usage.
-- `summary` — results by provider and model for the selected range; defaults to `week`. Without `--json`, it outputs a summary and breakdown string; with `--json`, it returns a `{ providers, models }` object.
+- `summary` — results by provider and model for the selected range; defaults to `week`. Without `--json`, it outputs a summary and breakdown string; with `--json`, it returns a `{ providers, models }` object. Other members appear as indented lines (bounded in text) and in full in JSON.
 - `limits` — provider limit windows with pace, forecast, ~$ per 1% and the heavy-model share of cost; for a coordinating agent that distributes work across providers.
 - `preferred` — the provider to prefer now on this machine (or `--host`), then every provider it sees ranked with its state; see `limits.preferred.v1`.
 

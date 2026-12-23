@@ -141,6 +141,45 @@ describe('RPC and CLI', () => {
     try { expect((await harness.behavior.callRpc('limits',{}) as { accounts:unknown[] }).accounts).toEqual([{ ...account,message:'reset, no fresh report yet',stale:true }]); }
     finally { await harness.lifecycle.dispose(); }
   });
+  it('preserves Other members through summary RPC and CLI while bounding text', async () => {
+    const {harness,db}=setup();
+    try {
+      const hour=Math.floor(Date.now()/3600000)*3600000;
+      const insert=db.prepare('INSERT INTO usage_hourly(hour,provider,model,thread_id,project_id,calls,fresh_in) VALUES (?,?,?,?,?,1,1000)');
+      for (let i=0;i<60;i++) insert.run(hour,'local-models',`local-${String(i).padStart(2,'0')}`,'thread','project');
+      for (let i=0;i<5;i++) insert.run(hour,'claude-code',`unpriced-${i}`,'thread','project');
+      const rpc=await harness.behavior.callRpc('summary',{range:'week',by:'model'}) as { breakdown:{key:string;members?:{model:string;cost:{usd:number|null};calls:number}[]}[] };
+      const local=rpc.breakdown.find(b=>b.key==='other:local-models')!;
+      expect(local.members).toHaveLength(57);
+      expect(rpc.breakdown.find(b=>b.key==='other:claude-code')?.members).toEqual(expect.arrayContaining([expect.objectContaining({model:'unpriced-3',cost:expect.objectContaining({usd:null}),calls:1})]));
+      const text=await harness.behavior.runCli(['summary']);
+      expect(text.stdout.split('\n').length).toBeLessThanOrEqual(60);
+      expect(text.stdout).toContain('  local-03: $0.0000; 1 calls');
+      expect(text.stdout).toContain('and 54 more models');
+      expect(text.stdout).toMatch(/unpriced-[34]: \? \(partial\); 1 calls/);
+      const json=JSON.parse((await harness.behavior.runCli(['summary','--json'])).stdout);
+      expect(json.models.breakdown.find((b:{key:string})=>b.key==='other:local-models').members).toHaveLength(57);
+      expect(json.models.breakdown.find((b:{key:string})=>b.key==='other:claude-code').members[0].cost.usd).toBeNull();
+    } finally { await harness.lifecycle.dispose(); }
+  });
+  it('prioritizes all named and Other rows over members in bounded CLI text', async () => {
+    const {harness,db}=setup();
+    try {
+      const hour=Math.floor(Date.now()/3600000)*3600000;
+      const insert=db.prepare('INSERT INTO usage_hourly(hour,provider,model,thread_id,project_id,calls,fresh_in) VALUES (?,?,?,?,?,1,1000)');
+      for (const provider of ['claude-code','codex','antigravity'])
+        for (let i=0;i<14;i++) insert.run(hour,provider,`claude-sonnet-5-5-${20260101+i}`,'thread','project');
+      for (let i=0;i<8;i++) insert.run(hour,'local-models',`local-${i}`,'thread','project');
+      const result=await harness.behavior.callRpc('summary',{range:'week',by:'model'}) as {breakdown:{key:string}[]};
+      expect(result.breakdown).toHaveLength(37);
+      const text=(await harness.behavior.runCli(['summary'])).stdout;
+      expect(text.split('\n').length).toBeLessThanOrEqual(60);
+      for (const row of result.breakdown) expect(text.split('\n').some(line=>line.startsWith(`${row.key}:`))).toBe(true);
+      expect(text).toContain('other:antigravity:');
+      expect(text).toContain('other:local-models:');
+      expect(text).toMatch(/and \d+ more models/);
+    } finally { await harness.lifecycle.dispose(); }
+  });
   it('runs status and summary with JSON and bounded text output', async () => {
     const { harness }=setup();
     try {

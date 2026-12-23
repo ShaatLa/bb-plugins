@@ -68,6 +68,8 @@ const en = {
   "chart.tipDetail": "{total} tok. · cache {cacheRead} · output {output}",
   "chart.tipDetailParts": "cache {cacheRead} · output {output}",
   "series.other": "Other",
+  "series.members": "Models in Other",
+  "series.unknown": "Unknown cost",
   // Token mix
   "mix.title": "Token mix",
   "mix.subtitle": "where tokens go vs where money goes",
@@ -301,6 +303,8 @@ const ru: Record<Key, Entry> = {
   "chart.tipDetail": "{total} ток. · кэш {cacheRead} · выход {output}",
   "chart.tipDetailParts": "кэш {cacheRead} · выход {output}",
   "series.other": "Другое",
+  "series.members": "Модели в разделе Другое",
+  "series.unknown": "Стоимость неизвестна",
   "mix.title": "Структура токенов",
   "mix.subtitle": "куда уходят токены и куда — деньги",
   "mix.tokensBar": "Доля токенов",

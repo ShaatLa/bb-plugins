@@ -56,20 +56,68 @@ it('includes the current partial hour and uses inclusive now for every range', (
   db.prepare('INSERT INTO compactions(id,thread_id,at) VALUES (?,?,?)').run('future','a',at+1);
   expect(compactionsInRange(db,'day',overrides,at).items.map(i=>i.id)).toEqual(['current']);
 });
-it('groups the top three models per provider plus other and preserves unknown, recovered and estimated flags', () => {
+it('keeps models above one percent and preserves unknown, recovered and estimated flags', () => {
   const store=createStore(db);
   const models=['claude-sonnet-5-5','claude-opus-5-5','claude-haiku-5-5','claude-sonnet-5','claude-opus-5','claude-haiku-4-5'];
   store.applyRows(Array.from({ length: 6 },(_,i) => row(`m${i}`,{ model:models[i],freshIn: (i+1)*1000 })));
   const os=Object.fromEntries(Array.from({ length: 6 },(_,i) => [models[i],overrides['claude-sonnet-5-5']]));
   const s=summary(db,{ ...opts,by:'model',overrides:os });
-  expect(s.breakdown.map(b => b.key).sort()).toEqual([...models.slice(3),'other:claude-code'].sort());
-  expect(s.breakdown.find(b => b.key==='other:claude-code')).toMatchObject({ calls: 3, provider: 'claude-code' });
+  expect(s.breakdown.map(b => b.key).sort()).toEqual([...models].sort());
   expect(s.buckets.flatMap(b => Object.values(b.series)).reduce((n,c) => n+(c.usd ?? 0),0)).toBeCloseTo(s.totals.usd!);
   store.applyRows([row('unknown',{ model:'unpriced',flags:RECOVERED|ESTIMATED })]);
   const u=summary(db,opts); expect(u.totals.partial).toBe(true); expect(u.totals.estimated).toBe(true);
   expect(u.breakdown.find(b => b.key==='claude-code')?.cost.partial).toBe(true);
   db.exec('DELETE FROM usage_hourly'); store.applyRows([row('unknown-only',{ model:'unpriced' })]);
   expect(summary(db,opts).totals.usd).toBeNull();
+});
+it('retains a significant fourth model and lists unpriced and tiny models in Other', () => {
+  const names = ['claude-sonnet-5-5','claude-opus-5-5','claude-haiku-5-5','claude-sonnet-5','claude-opus-5'];
+  const os = Object.fromEntries(names.map(m => [m, overrides['claude-sonnet-5-5']]));
+  createStore(db).applyRows([...names.map((model,i) => row(`share${i}`, { model, freshIn: [400000,300000,260000,30000,100][i], cacheRead: 0, cacheWriteShort: 0, cacheWriteLong: 0, output: 0 })), row('unpriced-member',{model:'unpriced',freshIn: 100})]);
+  const s = summary(db,{...opts,by:'model',overrides:os});
+  expect(s.breakdown.map(b => b.key)).toContain(names[3]);
+  const other = s.breakdown.find(b => b.key === 'other:claude-code')!;
+  expect(other.members?.map(m => m.model)).toEqual([names[4], 'unpriced']);
+  expect(other.members?.find(m => m.model === 'unpriced')?.cost.usd).toBeNull();
+  expect(other.cost.partial).toBe(true);
+});
+it('caps named models at ten, breaking equal-cost ties by name', () => {
+  const names = Array.from({length: 12}, (_,i) => `claude-sonnet-5-5-${String(20260101+i)}`);
+  const os = overrides;
+  createStore(db).applyRows(names.map((model,i) => row(`cap${i}`, { model, freshIn: 1000 })));
+  const result = summary(db,{...opts,by:'model',overrides:os});
+  expect(result.breakdown.filter(b => !b.key.startsWith('other:')).map(b => b.key).sort()).toEqual(names.slice(0,10));
+  expect(result.breakdown.find(b => b.key==='other:claude-code')?.members?.map(m => m.model)).toEqual(names.slice(10));
+});
+it('includes the exact one percent boundary across scales, but excludes values below it', () => {
+  const names = ['claude-sonnet-5-5','claude-opus-5-5','claude-haiku-5-5','claude-sonnet-5'];
+  const os = Object.fromEntries(names.map(m => [m, overrides['claude-sonnet-5-5']]));
+  for (const scale of [11, 23, 71, 150]) {
+    db.exec('DELETE FROM usage_hourly');
+    createStore(db).applyRows(names.map((model,i) => row(`boundary${scale}-${i}`, { model, freshIn: [50,30,19,1][i]! * scale, cacheRead: 0, cacheWriteShort: 0, cacheWriteLong: 0, output: 0 })));
+    expect(summary(db,{...opts,by:'model',overrides:os}).breakdown.map(b => b.key)).toContain(names[3]);
+  }
+  db.exec('DELETE FROM usage_hourly');
+  createStore(db).applyRows(names.map((model,i) => row(`below${i}`, { model, freshIn: [5000,3000,1901,99][i], cacheRead: 0, cacheWriteShort: 0, cacheWriteLong: 0, output: 0 })));
+  expect(summary(db,{...opts,by:'model',overrides:os}).breakdown.find(b => b.key==='other:claude-code')?.members?.map(m => m.model)).toEqual([names[3]]);
+});
+it('separates the same named model across providers', () => {
+  createStore(db).applyRows([row('same-a',{provider:'claude-code'}),row('same-b',{provider:'codex',freshIn:200})]);
+  const result = summary(db,{...opts,by:'model'});
+  expect(result.breakdown.map(b => [b.key,b.label,b.provider]).sort()).toEqual([
+    ['claude-code:claude-sonnet-5-5','claude-sonnet-5-5','claude-code'],
+    ['codex:claude-sonnet-5-5','claude-sonnet-5-5','codex'],
+  ]);
+  expect(result.breakdown.reduce((sum,b) => sum+(b.cost.usd ?? 0),0)).toBeCloseTo(result.totals.usd!);
+});
+it('uses the new reference default without changing equal-rate savings', async () => {
+  const { SETTINGS } = await import('../settings.js');
+  expect(SETTINGS.referenceModel.default).toBe('claude-sonnet-5-6');
+  createStore(db).applyRows([row('local-reference',{provider:'local-models',model:'local-model'})]);
+  const a=summary(db,{...opts,overrides:{},referenceModel:'claude-sonnet-5-5'});
+  const b=summary(db,{...opts,overrides:{},referenceModel:SETTINGS.referenceModel.default});
+  expect(b.localSavings.usd).toBe(a.localSavings.usd);
+  expect(b.buckets.map(x => x.localSavedUsd)).toEqual(a.buckets.map(x => x.localSavedUsd));
 });
 it('computes local reference savings', () => {
   createStore(db).applyRows([row('l',{ provider:'local-models',model:'a-local-model' })]);

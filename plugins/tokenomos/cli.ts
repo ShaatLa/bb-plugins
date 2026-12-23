@@ -46,7 +46,25 @@ export function registerCli(bb: BbPluginApi, api: Pick<ReturnType<typeof registe
     summary: cliCommand({ summary: 'Costs by provider and model', options: { range: { type: 'enum', values: rangeSchema.options, description: 'Time range (default: week)' }, json: { type: 'boolean', description: 'Return JSON' } }, async run(i) {
       const range = i.options.range ?? 'week';
       const providers = await api.summary({ range,by: 'provider' }), models = await api.summary({ range,by: 'model' });
-      return { exitCode: 0, stdout: i.options.json ? JSON.stringify({ providers,models }) : [`${range}: ${money(providers.totals)}`, 'Providers:', ...providers.breakdown.slice(0,48).map(b => `${clean(b.key)}: ${money(b.cost)}; ${b.calls} calls`), 'Models:', ...models.breakdown.map(b => `${clean(b.key)}: ${money(b.cost)}; ${b.calls} calls`)].join('\n') };
+      if (i.options.json) return { exitCode: 0, stdout: JSON.stringify({ providers,models }) };
+      const providerRows = providers.breakdown.map(b => `${clean(b.key)}: ${money(b.cost)}; ${b.calls} calls`);
+      const bounded = (lines: string[], max: number) => lines.length <= max ? lines : [...lines.slice(0,max-1), `  and ${lines.length-max+1} more rows`];
+      // Reserve space for every named/Other row before spending any lines on members.
+      const breakdown = models.breakdown;
+      const visible = breakdown.length > 40 ? breakdown.slice(0,39) : breakdown;
+      const available = 40 - visible.length - (visible.length < breakdown.length ? 1 : 0);
+      const memberCount = visible.reduce((n,b) => n + (b.members?.length ?? 0), 0);
+      const cappedCount = visible.reduce((n,b) => n + Math.min(3,b.members?.length ?? 0), 0);
+      let memberBudget = cappedCount === memberCount && cappedCount <= available ? available : Math.max(0, available-1);
+      let shownMembers = 0;
+      const modelRows = visible.flatMap(b => {
+        const members = (b.members ?? []).slice(0,Math.min(3,memberBudget));
+        memberBudget -= members.length; shownMembers += members.length;
+        return [`${clean(b.key)}: ${money(b.cost)}; ${b.calls} calls`, ...members.map(m => `  ${clean(m.model)}: ${money(m.cost)}; ${m.calls} calls`)];
+      });
+      if (memberCount > shownMembers && available > 0) modelRows.push(`  and ${memberCount-shownMembers} more models`);
+      if (visible.length < breakdown.length) modelRows.push(`  and ${breakdown.length-visible.length} more rows`);
+      return { exitCode: 0, stdout: [`${range}: ${money(providers.totals)}`, 'Providers:', ...bounded(providerRows,16), 'Models:', ...bounded(modelRows,40)].join('\n') };
     } }),
   } }));
 }
