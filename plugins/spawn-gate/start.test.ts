@@ -611,7 +611,14 @@ fi
   for (const role of ["impl", "docs", "review"]) {
     expect(await launch(role)).toMatchObject({ build: { brief: expect.stringContaining("no plan: plan exemption active") } });
   }
-  delete exemptTask.planExemption;
+  leadMode = true;
+  expect(await launch("lead")).toMatchObject({ build: { brief: expect.stringContaining(
+    "This card is exempt from planning: there is no plan and no plan review. Start an executor at once, then obtain an independent code review; firsthand implementation stays with the executor.") } });
+  expect(await launch("lead")).not.toMatchObject({ build: { brief: expect.stringContaining("Prepare the plan") } });
+  delete exemptTask.planExemption; await saveCard();
+  expect(await launch("lead")).toMatchObject({ build: { brief: expect.stringContaining(
+    "Prepare the plan and obtain independent plan review before implementation. Route implementation to an executor and obtain an independent code review; firsthand implementation stays with the executor.") } });
+  leadMode = false;
   optionalCard.plan = plan;
 
   task.description = "Scope: plugins/example/\nFix the test."; await saveCard();

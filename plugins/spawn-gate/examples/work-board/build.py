@@ -223,9 +223,12 @@ def role_instructions(card, role, exempt):
     if not plan and exempt:
         rule = rule.replace("the approved plan", "the card instructions")
     if role == "lead":
+        route = ("This card is exempt from planning: there is no plan and no plan review. Start an executor at once, then obtain an independent code review"
+                 if exempt else
+                 "Prepare the plan and obtain independent plan review before implementation. Route implementation to an executor and obtain an independent code review")
         return (
             "Spawn Gate attaches this session as lead. "
-            "Prepare the plan and obtain independent plan review before implementation. Route implementation to an executor and obtain an independent code review; firsthand implementation stays with the executor. "
+            f"{route}; firsthand implementation stays with the executor. "
             "Use Work Board for Current state, evidence, owner decisions and release/install handoff. Follow the project lead rules and Slots limits.\n"
             f"{report_commands(key)}"
         )

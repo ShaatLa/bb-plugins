@@ -95,7 +95,9 @@ epic returns `unsupported_card_type`; use a task key from the epic.
 The `lead` role requires the configured live manager as parent and a card with
 no current lead. It accepts a missing or draft plan without an exemption and
 always uses a managed worktree on the default branch. Configure `roles.lead` on
-the server with the permitted provider, model and reasoning level.
+the server with the permitted provider, model and reasoning level. For a card
+with an active plan exemption, the lead brief asks for an executor and an
+independent code review, with no plan.
 
 An active Work Board plan exemption stands in for an approved plan for
 `impl`, `docs`, `review`, and `check`. A `plan-review` or `critic` still requires a
