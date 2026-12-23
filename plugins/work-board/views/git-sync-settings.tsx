@@ -427,7 +427,7 @@ export function GitSyncSettings({ projectId }: { projectId: string }) {
               </label>
               <p id={`${id}-checks-help`} className="flex items-center gap-1 text-muted-foreground">
                 Press Enter to add each name.
-                <InfoButton label="required checks">Press Enter to add each name. Leave empty to use available GitHub rules.</InfoButton>
+                <InfoButton label="required checks">Press Enter to add each name. These are the default branch's checks; PRs into other branches use GitHub rules. Leave empty to use available GitHub rules.</InfoButton>
               </p>
               <TagInput
                 id={`${id}-checks`}

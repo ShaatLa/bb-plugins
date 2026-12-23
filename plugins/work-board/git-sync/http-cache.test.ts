@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { afterEach, expect, it, vi } from "vitest";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { initializeTasksSchema } from "../db/schema";
@@ -212,4 +213,39 @@ it.each([
     return new Response(null, { status: 304, headers: ok({}, '"v1"', extra).headers });
   }).workflowRunById(repo, 2);
   expect(rows()).toHaveLength(0);
+});
+
+it("never revalidates a pull response saved without the default branch", async () => {
+  const { db, client } = fixture();
+  const config = gitSyncConfigSchema.parse({ requiredChecks: ["gate"] });
+  let base = "main";
+  const pulls: (string | null)[] = [];
+  const fetcher: typeof fetch = async (target, init) => {
+    const path = new URL(String(target)).pathname;
+    if (path.endsWith("/pulls/1")) {
+      pulls.push(conditional(init));
+      if (conditional(init)) return new Response(null, { status: 304, headers: ok({}).headers });
+      return ok({ ...pull(), base: { ...pull().base, ref: base, repo: { ...pull().base.repo, default_branch: "main" } } });
+    }
+    if (path.endsWith("check-runs")) return Response.json({ check_runs: [] });
+    if (path.endsWith("statuses")) return Response.json([{ id: 1, context: "build", state: "success", target_url: null }]);
+    if (path.includes("/rules/branches/")) return Response.json([{ type: "required_status_checks", parameters: { required_status_checks: [{ context: "build" }] } }]);
+    return new Response("Not found", { status: 404 });
+  };
+  const key = (version: number) => createHash("sha256").update(JSON.stringify([
+    "work-board-github-rest", version, true, createHash("sha256").update("test-token").digest("hex"),
+    `https://api.github.com/repos/${repo}/pulls/1`, "application/vnd.github+json", "2022-11-28", "bb-work-board", "identity", false,
+  ])).digest("hex");
+  const required = async () => (await client(fetcher).snapshot(repo, 1, config)).checks.filter(check => check.required).map(check => check.name);
+  for (const [ref, names] of [["release/next", ["build"]], ["main", ["gate"]]] as const) {
+    base = ref;
+    await required();
+    // What the version 1 projection saved: the same response without the default branch.
+    const old = JSON.stringify({ ...pull(), base: { ...pull().base, ref } });
+    expect(db.prepare("UPDATE github_rest_cache SET key = ?, body = ? WHERE key = ?").run(key(1), old, key(2)).changes).toBe(1);
+    pulls.length = 0;
+    expect(await required()).toEqual(names);
+    expect(pulls).toEqual([null]);
+    db.prepare("DELETE FROM github_rest_cache").run();
+  }
 });

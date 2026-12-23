@@ -1329,11 +1329,20 @@ export function registerTasksCli(
             } });
             const ignored = new Set<string>(input.options["ignore-context"] ?? []);
             const linked: string[] = [], owners: string[] = [];
+            const required: { linked: boolean; names: string[] }[] = [];
             for (const project of await listProjects(domain)) {
               const config = gitSyncConfigSchema.parse((await domain.getGitSyncConfig({ projectId: project.id })).config);
-              if (config.repositories.some((repository) => repository.toLowerCase() === match[1]!.toLowerCase())) { config.prWaitIgnoredChecks.forEach((name) => ignored.add(name)); owners.push(project.id); }
-              if (ctx.projectId && project.linkedBbProjectId === ctx.projectId) linked.push(project.id);
+              const isLinked = Boolean(ctx.projectId) && project.linkedBbProjectId === ctx.projectId;
+              if (config.repositories.some((repository) => repository.toLowerCase() === match[1]!.toLowerCase())) {
+                config.prWaitIgnoredChecks.forEach((name) => ignored.add(name)); owners.push(project.id);
+                if (config.enabled) required.push({ linked: isLinked, names: [...config.requiredChecks].sort() });
+              }
+              if (isLinked) linked.push(project.id);
             }
+            // The default branch's configured checks: those of the caller's tracker, else of all. Trackers that disagree give none.
+            const own = required.filter((entry) => entry.linked);
+            const candidates = own.length ? own : required;
+            const configured = new Set(candidates.map((entry) => JSON.stringify(entry.names))).size === 1 ? candidates[0]!.names : [];
             // Request accounting for the manager: the tracker project of this session, else the one project owning the repository.
             const log = createPrWaitLog((message) => bb.log.info(message), linked.length === 1 ? { project: linked[0]!, projectSource: "context", thread: ctx.threadId ?? null, bbProject: ctx.projectId ?? null }
               : owners.length === 1 ? { project: owners[0]!, projectSource: "repository", thread: ctx.threadId ?? null, bbProject: ctx.projectId ?? null }
@@ -1342,7 +1351,7 @@ export function registerTasksCli(
             let outcome = "error";
             let result: Awaited<ReturnType<typeof waitForPrCi>>;
             try {
-              result = await waitForPrCi(client, { repository: match[1]!, number: Number(match[2]), head, timeoutMs: input.options.timeout, ignored: [...ignored], onPoll: log.poll, scope: log.scope }, signal);
+              result = await waitForPrCi(client, { repository: match[1]!, number: Number(match[2]), head, timeoutMs: input.options.timeout, configured, ignored: [...ignored], onPoll: log.poll, scope: log.scope }, signal);
               outcome = result.verdict;
             } catch (error) {
               if (signal.aborted) outcome = "aborted";

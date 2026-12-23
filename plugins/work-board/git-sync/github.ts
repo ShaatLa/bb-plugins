@@ -31,7 +31,7 @@ const pull = z.object({
   base: z.object({
     ref: z.string(),
     sha,
-    repo: z.object({ full_name: z.string(), id: z.number() }),
+    repo: z.object({ full_name: z.string(), id: z.number(), default_branch: z.string().optional() }),
   }),
 });
 const workflowRun = z.object({
@@ -79,7 +79,7 @@ const GITHUB_ORIGIN = "https://api.github.com";
 const ACCEPT = "application/vnd.github+json";
 const API_VERSION = "2022-11-28";
 const USER_AGENT = "bb-work-board";
-const CACHE_PROJECTION_VERSION = 1;
+const CACHE_PROJECTION_VERSION = 2;
 const MEMORY_CACHE_BYTES = 8 * 1024 * 1024;
 // Work Board never sends OTP; a future OTP-bearing transport must bypass validators and both caches.
 const CACHE_VARY = new Set(["x-github-otp", "accept", "accept-encoding", "authorization", "cookie", "user-agent", "x-github-api-version", "x-requested-with"]);
@@ -421,8 +421,13 @@ export function createGithubClient(options: {
       throw error;
     }
   }
-  /** Required status checks for a base branch: configured names, or branch protection plus rulesets. */
-  async function requiredRules(repo: string, baseRef: string, configured: readonly string[]) {
+  /**
+   * Required status checks for a PR's base branch. The configured names are the default branch's checks, so they replace branch
+   * protection and rulesets only there; on any other base they would never run.
+   */
+  async function requiredRules(base: z.infer<typeof pull>["base"], names: readonly string[]) {
+    const repo = base.repo.full_name, baseRef = base.ref;
+    const configured = baseRef === base.repo.default_branch ? names : [];
     let requirementsKnown = configured.length > 0;
     let required: RequiredRule[] | null = configured.length
       ? configured.map((context) => ({ context, appId: null }))
@@ -486,7 +491,7 @@ export function createGithubClient(options: {
     return { required, requirementsKnown };
   }
   /** The PR state a CI wait judges: head, required rules, latest checks and workflow runs of that head. */
-  async function ciState(repository: string, number: number): Promise<CiState> {
+  async function ciState(repository: string, number: number, configured: readonly string[] = []): Promise<CiState> {
     const pr = pull.parse(await request(`/repos/${repository}/pulls/${number}`));
     const repo = pr.base.repo.full_name, head = pr.head.sha;
     const latest = new Map<string, { id: number; check: CiState["checks"][number] }>();
@@ -505,7 +510,7 @@ export function createGithubClient(options: {
       contexts.add(value.context);
       checks.push({ name: value.context, app: "commit-status", appId: null, state: statusState(value.state), url: value.target_url, startedAt: null });
     }
-    const { required, requirementsKnown } = await requiredRules(repo, pr.base.ref, []);
+    const { required, requirementsKnown } = await requiredRules(pr.base, configured);
     const runs = z.object({ workflow_runs: z.array(workflowRun) })
       .parse(await request(`/repos/${repo}/actions/runs?head_sha=${head}&per_page=100`)).workflow_runs
       .filter((value) => value.head_sha === head)
@@ -818,7 +823,7 @@ export function createGithubClient(options: {
         required: null,
       });
     }
-    const { required, requirementsKnown } = await requiredRules(repo, pr.base.ref, config.requiredChecks);
+    const { required, requirementsKnown } = await requiredRules(pr.base, config.requiredChecks);
     if (required) {
       for (const check of checks)
         check.required = required.some(

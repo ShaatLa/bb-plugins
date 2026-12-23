@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { gitSyncConfigSchema } from "../shared/git-sync";
 import { CI_EXIT, CI_GRACE_MS, CI_POLL_MS, assessCiChecks, waitForPrCi } from "./ci-wait";
 import { createGithubClient, GithubError, type CiState } from "./github";
 
@@ -194,5 +195,95 @@ describe("bb work-board pr wait", () => {
     const help = await harness.runCli(["pr"]);
     expect(help.stdout).toContain("wait --url URL");
     await harness.dispose();
+  });
+});
+
+describe("configured required checks by base branch", () => {
+  const CONFIGURED = ["CI complete", "PR metadata"];
+  const config = gitSyncConfigSchema.parse({ requiredChecks: CONFIGURED });
+  const run = (id: number, name: string) => ({ id, name, head_sha: A, status: "completed", conclusion: "success", html_url: null, started_at: iso(T0 + 60_000), completed_at: iso(T0 + 90_000), app: { id: 15368, slug: "github-actions" } });
+  /** A PR into `base` of a repository whose default branch is `main`; `rules` are the ruleset checks of `base`. */
+  function github(base: string, passed: string[], rules: string[]): typeof fetch {
+    const routes: Record<string, unknown> = {
+      "/repos/o/r/pulls/7": { number: 7, node_id: "PR_1", html_url: "https://github.com/o/r/pull/7", title: "T", state: "open", draft: false, updated_at: iso(T0), mergeable_state: "clean", head: { sha: A }, base: { ref: base, sha: B, repo: { full_name: "o/r", id: 1, default_branch: "main" } } },
+      "/repos/o/r/pulls/7/files?per_page=100&page=1": [],
+      [`/repos/o/r/commits/${A}/check-runs?filter=latest&per_page=100&page=1`]: { check_runs: passed.map((name, index) => run(index + 1, name)) },
+      [`/repos/o/r/commits/${A}/statuses?per_page=100&page=1`]: [],
+      [`/repos/o/r/rules/branches/${encodeURIComponent(base)}?per_page=100&page=1`]: rules.length
+        ? [{ type: "required_status_checks", parameters: { required_status_checks: rules.map((context) => ({ context })) } }]
+        : [],
+      [`/repos/o/r/actions/runs?head_sha=${A}&per_page=100`]: { workflow_runs: [{ id: 3, workflow_id: 1, name: "CI", head_sha: A, head_branch: "x", event: "pull_request", status: "completed", conclusion: "success", html_url: "https://github.com/o/r/actions/runs/3", created_at: iso(T0), head_repository: { id: 1 } }] },
+      "/repos/o/r/issues/7/events?per_page=100&page=1": [],
+    };
+    return (async (url: string) => {
+      const path = url.replace("https://api.github.com", "");
+      if (!(path in routes)) return new Response("{}", { status: 404 });
+      return new Response(JSON.stringify(routes[path]), { status: 200, headers: { "content-type": "application/json" } });
+    }) as typeof fetch;
+  }
+  async function read(base: string, passed: string[], rules: string[]) {
+    const client = createGithubClient({ token: async () => "t", signal: new AbortController().signal, fetcher: github(base, passed, rules) });
+    const snapshot = await client.snapshot("o/r", 7, config);
+    const wait = await client.ciState("o/r", 7, config.requiredChecks);
+    // Loaded late: a static import of events.ts runs into its import cycle with the api module.
+    const { ciVerdict } = await import("./events");
+    return { snapshot, wait, verdict: ciVerdict(snapshot, config), required: snapshot.checks.filter((check) => check.required).map((check) => check.name) };
+  }
+
+  it("requires the configured names on the default branch, whatever its rules say", async () => {
+    const { snapshot, wait, required, verdict } = await read("main", ["CI complete"], ["build"]);
+    expect(required).toEqual(CONFIGURED);
+    expect(wait.required?.map((rule) => rule.context)).toEqual(required);
+    expect(snapshot.checks).toContainEqual(expect.objectContaining({ name: "PR metadata", app: "required", state: "pending" }));
+    expect(snapshot.ci).toBe("pending");
+    expect(verdict).toBeNull();
+  });
+
+  it("uses the branch's own rules on another base, so a passed PR is green with no pending row", async () => {
+    const { snapshot, wait, required, verdict } = await read("release/next", ["build"], ["build"]);
+    expect(required).toEqual(["build"]);
+    expect(wait.required?.map((rule) => rule.context)).toEqual(required);
+    expect(snapshot.checks.map((check) => check.name)).toEqual(["build"]);
+    expect(snapshot.ci).toBe("passing");
+    expect(verdict).toMatchObject({ verdict: "green" });
+    expect(judge(wait)).toMatchObject({ exitCode: CI_EXIT.green });
+  });
+
+  it("requires nothing on another base without required checks", async () => {
+    const { snapshot, wait, required, verdict } = await read("release/next", ["build"], []);
+    expect(required).toEqual([]);
+    expect(wait.required).toEqual([]);
+    expect(snapshot.checks.map((check) => check.name)).toEqual(["build"]);
+    expect(verdict).toBeNull();
+    expect(judge(wait)).toMatchObject({ exitCode: CI_EXIT.noVerdict, message: expect.stringContaining("requires no status checks") });
+  });
+
+  describe("bb work-board pr wait", () => {
+    afterEach(() => { vi.unstubAllGlobals(); delete process.env.GH_TOKEN; });
+    async function wait(context: Record<string, string>) {
+      const { createFakePluginHost } = await import("@get-bb/plugin-sdk/testing");
+      const { createStore, registerTasksApi } = await import("../api");
+      const { registerTasksCli } = await import("../cli");
+      const { gitSyncService } = await import("./service");
+      const host = createFakePluginHost({ pluginId: "work-board" });
+      const store = createStore(host.bb);
+      const service = gitSyncService(host.bb, store, { discover: async () => [], referenceText: async () => "", snapshot: async () => { throw new Error("not used"); } } as never);
+      registerTasksApi(host.bb, store);
+      for (const [prefix, names] of [["ONE", ["lint"]], ["TWO", ["docs"]]] as const) {
+        const project = store.tasks.createProject({ name: prefix, prefix, color: "blue", linkedBbProjectId: `proj_${prefix}` });
+        await service.handlers.setGitSyncConfig({ projectId: project.id, config: gitSyncConfigSchema.parse({ enabled: true, repositories: ["o/r"], titleDiscovery: false, requiredChecks: [...names] }) });
+      }
+      registerTasksCli(host.bb, store, { status: "ok" } as never);
+      process.env.GH_TOKEN = "token-example";
+      vi.stubGlobal("fetch", github("main", ["lint", "build"], ["build"]));
+      const result = await host.harness.runCli(["pr", "wait", "--url", "https://github.com/o/r/pull/7"], context);
+      await host.harness.dispose();
+      return result;
+    }
+    it("judges the list of the caller's tracker, and GitHub's rules when trackers disagree and none is linked", async () => {
+      expect(await wait({ projectId: "proj_ONE" })).toMatchObject({ exitCode: CI_EXIT.green, stdout: expect.stringContaining("(lint)") });
+      expect(await wait({ projectId: "proj_TWO" })).toMatchObject({ exitCode: CI_EXIT.noVerdict, stdout: expect.stringContaining("without reporting docs") });
+      expect(await wait({})).toMatchObject({ exitCode: CI_EXIT.green, stdout: expect.stringContaining("(build)") });
+    });
   });
 });

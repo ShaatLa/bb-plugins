@@ -45,7 +45,7 @@ function ruleState(state: CiState, rule: RequiredRule, readyAt: number): RuleSta
 
 /**
  * The verdict for a head that is the judged SHA. It waits while any workflow run started after the PR became ready
- * is still going, then judges every required check GitHub lists for the base branch.
+ * is still going, then judges every required check of the base branch.
  */
 export function assessCiChecks(state: CiState, sinceStartMs: number, sinceHeadMs: number, now: number, ignored: readonly string[] = []): Wait | CiVerdict {
   if (state.state === "closed") return verdict(CI_EXIT.noVerdict, "the PR is closed");
@@ -90,8 +90,8 @@ export type CiWaitResult = CiVerdict & { url: string; sha: string; waitedMs: num
 
 /** Poll a PR until its required checks give a verdict for one head, or the timeout passes. */
 export async function waitForPrCi(
-  client: { ciState(repository: string, number: number): Promise<CiState> },
-  input: { repository: string; number: number; head?: string; timeoutMs: number; ignored?: readonly string[]; onPoll?: (poll: PrWaitPollRecord) => void; scope?: <T>(seq: number, run: () => T) => T },
+  client: { ciState(repository: string, number: number, configured?: readonly string[]): Promise<CiState> },
+  input: { repository: string; number: number; head?: string; timeoutMs: number; configured?: readonly string[]; ignored?: readonly string[]; onPoll?: (poll: PrWaitPollRecord) => void; scope?: <T>(seq: number, run: () => T) => T },
   signal: AbortSignal,
   clock: { now: () => number; sleep: (ms: number, signal: AbortSignal) => Promise<unknown> } = { now: Date.now, sleep: (ms, s) => sleep(ms, undefined, { signal: s }) },
 ): Promise<CiWaitResult> {
@@ -103,7 +103,7 @@ export async function waitForPrCi(
     const from = clock.now(), number = ++seq;
     let outcome: PrWaitPollRecord["outcome"] = "interrupted";
     try {
-      const read = () => client.ciState(input.repository, input.number);
+      const read = () => client.ciState(input.repository, input.number, input.configured);
       const state = await (input.scope ? input.scope(number, read) : read());
       outcome = "ok";
       return state;

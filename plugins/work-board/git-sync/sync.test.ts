@@ -37,7 +37,7 @@ const rawPull = (number = 42, title = "ABC-1 ABC-12 work") => ({
   mergeable: true,
   mergeable_state: "clean",
   head: { sha: a },
-  base: { ref: "trunk", sha: a, repo: { full_name: "example/service", id: 123 } },
+  base: { ref: "trunk", sha: a, repo: { full_name: "example/service", id: 123, default_branch: "trunk" } },
 });
 const snapshot = (repository = "example/service", number = 42) =>
   prSnapshotSchema.parse({
