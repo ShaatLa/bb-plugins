@@ -3,6 +3,8 @@ import { z } from "zod";
 import type { TasksApiStore } from "../api";
 import { publishProjectsChanged } from "../api";
 import { writeActiveCardLimit } from "../active-limit";
+import { writeAutoLimitSetting } from "../active-limit/auto";
+import { getAutoLimit } from "../active-limit/store";
 import { assignManager } from "../attention/manager-claim";
 import { configuredManager, getModeRow, kindState } from "../attention/modes";
 import { readOracleSettings, writeOracleBinding, writeOracleMode } from "../attention/oracle-settings";
@@ -11,7 +13,7 @@ import { consumeManagerGrant, currentManagerGrantAuthority } from "../manager-gr
 import { pauseMode, setPauseMode } from "../pause/store";
 import { notifyQueueChanged, queueMode, setQueueMode } from "../queue/store";
 import { TRIAGE_KEY, setTriageEnabled, triageEnabled } from "../triage/store";
-import { activeCardLimitSchema } from "../shared/active-limit";
+import { activeCardLimitSchema, isAutoLimitKey } from "../shared/active-limit";
 import { managerProblemText } from "../shared/attention";
 import { archiveSettingSchema, maxPlanIterationsSchema, planExemptionPolicySchema, planningSchema, sessionRoleInstructionsSchema } from "../shared/project-settings";
 import { assertNoSecrets } from "../shared/secret-guard";
@@ -29,6 +31,9 @@ const threadOrNull = z.string().startsWith("thr_").nullable();
 
 const SETTINGS = {
   activeCardLimit: { subject: "the active-card limit is changed", schema: activeCardLimitSchema },
+  activeCardLimitAuto: { subject: "the automatic active-card limit is turned on or off", schema: archiveSettingSchema },
+  activeCardLimitMin: { subject: "the lower bound of the automatic active-card limit is changed", schema: activeCardLimitSchema },
+  activeCardLimitMax: { subject: "the upper bound of the automatic active-card limit is changed", schema: activeCardLimitSchema },
   planning: { subject: "planning is changed", schema: planningSchema },
   maxPlanIterations: { subject: "the plan iteration limit is changed", schema: maxPlanIterationsSchema },
   planExemptionPolicy: { subject: "the plan exemption policy is changed", schema: planExemptionPolicySchema },
@@ -135,6 +140,9 @@ function priorOf(bb: BbPluginApi, store: TasksApiStore, projectId: string, key: 
   }
   switch (key as keyof typeof SETTINGS) {
     case "activeCardLimit": return { revision: expected };
+    case "activeCardLimitAuto": return getAutoLimit(db, projectId).auto ? "on" : "off";
+    case "activeCardLimitMin": return getAutoLimit(db, projectId).min;
+    case "activeCardLimitMax": return getAutoLimit(db, projectId).max;
     case "planning": return project.planning ?? "off";
     case "maxPlanIterations": return project.maxPlanIterations ?? null;
     case "planExemptionPolicy": return project.planExemptionPolicy ?? "off";
@@ -182,6 +190,8 @@ export async function writeManagerSetting(bb: BbPluginApi, store: TasksApiStore,
     writeProjectUpdate(bb, store, { projectId, statuses: statusesOf(current).map((entry) => entry.id === status.id ? { ...entry, requiresApprovedPlan: value as boolean } : entry) }, authorize);
   } else if (key === "activeCardLimit") {
     await writeActiveCardLimit(bb, store, { projectId, limit: value as number | null, expectedRevision: expected as number }, authorize);
+  } else if (isAutoLimitKey(key)) {
+    await writeAutoLimitSetting(bb, store, { projectId, key, value }, authorize);
   } else if (key === TRIAGE_KEY) {
     setTriageEnabled(db, projectId, value === "on", authorize); published(); notifyQueueChanged(projectId);
   } else if (key === "autoPause") {

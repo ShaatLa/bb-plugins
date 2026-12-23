@@ -1,16 +1,17 @@
 import { randomUUID } from "node:crypto";
 import type { TasksApiStore } from "../api";
-import { projectHold, queueHoldText, readFactsIfLimited, takenByReturn, type QueueHold } from "../active-limit/admission";
+import { projectHold, queueHoldText, readFactsIfLimited, startsOnlyAt, type QueueHold } from "../active-limit/admission";
 import type { WorkFacts } from "../active-limit/occupancy";
 import { recordAudit } from "../active-limit/store";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { isDoneIn } from "../db/status-sql";
 import { createOnceNotices, liveManager, type NoticeRow } from "../notices/once";
 import { resolveMode } from "../schedule/policy";
-import { startArgsSetting } from "../schedule/service";
+import { resolveParent, startArgsSetting } from "../schedule/service";
 import { activeStart, resolveCommand, type StartState } from "../schedule/store";
 import { formatStartTime, joinArgs, splitArgs } from "../schedule/when";
 import { errorMessage } from "../shared/errors";
+import { assertSessionDeliverable } from "../steer";
 import { isClosedStatus } from "../shared/workflow-policy";
 import { taskMarkdownLink } from "../shared/task-link";
 import { hostCapacity, room, type Capacity } from "./capacity";
@@ -65,7 +66,8 @@ export const startQueueHead = (cards: readonly StartQueueCard[]) => cards.find((
 
 export type WaitingReason = "blocked" | "start_unresolved" | "behind_head" | "project_limit" | "capacity_full" | "capacity_unknown" | "no_manager" | "no_live_manager" | "ready" | "reminding" | "reminder_failed" | "reminded" | "reminder_unconfirmed" | "reminder_on_card" | "auto_start" | "auto_launching" | "auto_retry_wait" | "auto_refused" | "auto_reconcile" | "auto_manager_wait" | "auto_gate_wait" | "auto_skipped" | "delivery_held";
 export interface Waiting { reason: WaitingReason; detail: string; readAt?: string; blockers?: StartQueueCard["blockedBy"] }
-
+/** `atLimit`: a look ahead at that limit, where `ready` means a manual start would go through only under it. Reminders are not read: a sent one proves nothing about now. */
+export interface WaitingOptions { atLimit?: number }
 function blockedWaiting(blockers: StartQueueCard["blockedBy"]): Waiting {
   return { reason: "blocked", detail: `blocked by ${blockers.map((blocker) => `${blocker.key} (${blocker.status})`).join(", ")}`, blockers };
 }
@@ -92,8 +94,24 @@ function reminderLine(row: ReminderState): { reason: WaitingReason; detail: stri
   }
 }
 
+/**
+ * The live checks of a manual start beyond the queue's own: no delivery of the card is unsettled, and someone can take it: the lead it is queued for,
+ * or for a card with no lead a live parent for the new session. A failed read proves nothing.
+ */
+async function canStartByHand(bb: BbPluginApi, projectId: string, taskId: string, leadThreadId?: string): Promise<boolean> {
+  const db = bb.storage.database();
+  if (unsettledQueueDelivery(db, taskId)) return false;
+  try {
+    if (!leadThreadId) return Boolean(await resolveParent(bb, db, "owner", projectId));
+    const thread = await bb.sdk.threads.get({ threadId: leadThreadId });
+    if (thread.deletedAt != null || thread.archivedAt != null || thread.status === "stopping") return false;
+    await assertSessionDeliverable(bb, thread.id, thread);
+    return true;
+  } catch { return false; }
+}
+
 /** Why each card of the project's start queue is not started yet. Capacity belongs to the machine, so only the head carries it. */
-export async function startQueueWaiting(bb: BbPluginApi, projectId: string, store?: TasksApiStore): Promise<Map<string, Waiting>> {
+export async function startQueueWaiting(bb: BbPluginApi, projectId: string, store?: TasksApiStore, options: WaitingOptions = {}): Promise<Map<string, Waiting>> {
   const db = bb.storage.database();
   const cards = startQueueCards(db, projectId);
   const result = new Map<string, Waiting>();
@@ -123,7 +141,7 @@ export async function startQueueWaiting(bb: BbPluginApi, projectId: string, stor
       return stay?.threadId === START_QUEUE && stay.stay === head.stayId;
     };
     if (!stillQueued()) return result;
-    const row = reminderOf(db, head.taskId, head.stayId);
+    const row = options.atLimit === undefined ? reminderOf(db, head.taskId, head.stayId) : undefined;
     if (proof.kind !== "waiting" || !proof.current()) {
       if (proof.kind === "started" && proof.current()) return result;
       if (row) {
@@ -132,11 +150,10 @@ export async function startQueueWaiting(bb: BbPluginApi, projectId: string, stor
       }
       return result;
     }
-    // The project's active-card limit comes before the machine's thread capacity: they are different limits, and the head that needs a new slot waits for the project first.
-    // A card already reminded shows the limit only when a returning card has taken its slot.
+    // The project's active-card limit comes before the machine's thread capacity: they are different limits, and the head that needs a new slot waits for the project first,
+    // reminded or not.
     const hostFacts = await hostOf(bb, store, projectId);
-    const held = projectHold(db, head.taskId, hostFacts.facts, hostFacts.verified);
-    const projectLimit = !row || takenByReturn(held, row.created_at) ? held : null;
+    const projectLimit = projectHold(db, head.taskId, hostFacts.facts, hostFacts.verified, options.atLimit);
     if (projectLimit) {
       if (proof.current() && stillQueued()) result.set(head.taskId, { reason: "project_limit", detail: queueHoldText(projectLimit), readAt: new Date().toISOString() });
       return result;
@@ -147,7 +164,10 @@ export async function startQueueWaiting(bb: BbPluginApi, projectId: string, stor
     let waiting: Waiting;
     if (row) { const line = reminderLine(row); waiting = { reason: line.reason, detail: `${line.detail}; ${capacityText}` }; }
     else if (capacity.state !== "free") waiting = { reason: capacity.state === "full" ? "capacity_full" : "capacity_unknown", detail: capacityText };
-    else {
+    else if (options.atLimit !== undefined) {
+      if (!(await canStartByHand(bb, projectId, head.taskId)) || !startsOnlyAt(db, head.taskId, hostFacts.facts, hostFacts.verified, options.atLimit)) return result;
+      waiting = { reason: "ready", detail: `ready — ${capacityText}` };
+    } else {
       // Liveness is read as the reminder's delivery reads it: the manager thread itself, never an ancestor; a failed read says nothing.
       const manager = await liveManager(bb, db, projectId).catch(() => ({ state: "live" as const }));
       waiting = manager.state === "none" ? { reason: "no_manager", detail: "No manager to remind" }
@@ -212,7 +232,7 @@ export async function startQueueWaiting(bb: BbPluginApi, projectId: string, stor
   }
 
   const hostFacts = await hostOf(bb, store, projectId);
-  const projectLimit = projectHold(db, head.taskId, hostFacts.facts, hostFacts.verified);
+  const projectLimit = projectHold(db, head.taskId, hostFacts.facts, hostFacts.verified, options.atLimit);
   if (projectLimit) {
     if (proof.current() && stillQueued()) result.set(head.taskId, { reason: "project_limit", detail: queueHoldText(projectLimit), readAt: new Date().toISOString() });
     return result;
@@ -245,6 +265,13 @@ export async function startQueueWaiting(bb: BbPluginApi, projectId: string, stor
   return result;
 }
 
+/** With automatic dispatch off: whether a queue head could be started by hand only if the project's limit were `atLimit`. */
+export async function hasReadyHead(bb: BbPluginApi, projectId: string, store: TasksApiStore, atLimit: number): Promise<boolean> {
+  const options = { atLimit };
+  const lines = [...(await startQueueWaiting(bb, projectId, store, options)).values(), ...(await executorQueueWaiting(bb, projectId, store, options)).values()];
+  return lines.some((line) => line.reason === "ready");
+}
+
 /** The waiting reasons of those of `taskIds` that sit in a queue; a start queue's capacity is read once per project (through the cache). */
 export async function queueWaitingFor(bb: BbPluginApi, taskIds: readonly string[], store?: TasksApiStore): Promise<Map<string, Waiting>> {
   const rows = bb.storage.database().prepare<[string], { project_id: string }>("SELECT DISTINCT project_id FROM task_queue WHERE task_id IN (SELECT value FROM json_each(?))").all(JSON.stringify(taskIds));
@@ -275,7 +302,7 @@ export const executorQueues = (db: Database, projectId: string) =>
   db.prepare<[string, string], { thread_id: string }>("SELECT DISTINCT thread_id FROM task_queue WHERE project_id=? AND thread_id<>? ORDER BY thread_id").all(projectId, START_QUEUE).map((row) => row.thread_id);
 
 /** Why each card of the project's executor queues is not started yet: the current card has no line, the first card waiting to start says what became of its reminder. */
-export async function executorQueueWaiting(bb: BbPluginApi, projectId: string, store?: TasksApiStore): Promise<Map<string, Waiting>> {
+export async function executorQueueWaiting(bb: BbPluginApi, projectId: string, store?: TasksApiStore, options: WaitingOptions = {}): Promise<Map<string, Waiting>> {
   const db = bb.storage.database();
   const result = new Map<string, Waiting>();
   const host = await hostOf(bb, store, projectId);
@@ -294,16 +321,20 @@ export async function executorQueueWaiting(bb: BbPluginApi, projectId: string, s
     if (!head) continue;
     if (autoDispatchEnabled(db, projectId) && store) {
       const block = autoCardBlock(db, head.taskId);
-      const limited = block ? null : projectHold(db, head.taskId, host.facts, host.verified);
+      const limited = block ? null : projectHold(db, head.taskId, host.facts, host.verified, options.atLimit);
       if (limited) result.set(head.taskId, { reason: "project_limit", detail: queueHoldText(limited) });
       else if (!block) result.set(head.taskId, { reason: "auto_start", detail: "starts automatically when a slot is free and the lead has no other active card" });
       else result.set(head.taskId, { reason: "ready", detail: block });
       continue;
     }
-    const row = reminderOf(db, head.taskId, head.stayId);
-    const projectLimit = projectHold(db, head.taskId, host.facts, host.verified);
-    if (row && !takenByReturn(projectLimit, row.created_at)) { result.set(head.taskId, reminderLine(row)); continue; }
+    const projectLimit = projectHold(db, head.taskId, host.facts, host.verified, options.atLimit);
     if (projectLimit) { result.set(head.taskId, { reason: "project_limit", detail: queueHoldText(projectLimit) }); continue; }
+    if (options.atLimit !== undefined) {
+      if (await canStartByHand(bb, projectId, head.taskId, threadId) && startsOnlyAt(db, head.taskId, host.facts, host.verified, options.atLimit)) result.set(head.taskId, { reason: "ready", detail: "ready" });
+      continue;
+    }
+    const row = reminderOf(db, head.taskId, head.stayId);
+    if (row) { result.set(head.taskId, reminderLine(row)); continue; }
     const manager = await liveManager(bb, db, projectId).catch(() => ({ state: "live" as const }));
     result.set(head.taskId, manager.state === "none" ? { reason: "no_manager", detail: "No manager to remind" }
       : manager.state === "gone" ? { reason: "no_live_manager", detail: "ready — no live manager: the reminder will be written on the card" }

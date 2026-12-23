@@ -3,7 +3,8 @@ import type { TasksApiStore } from "../api";
 import { publishProjectsChanged, publishTasksChanged } from "../api";
 import { refusePluginWrite } from "../config/manager-settings";
 import { sweepStartQueues } from "../queue/start-queue";
-import { sweepReturns } from "../queue/auto-dispatch";
+import { autoDispatchEnabled } from "../queue/auto-settings";
+import { dispatchProject, sweepReturns } from "../queue/auto-dispatch";
 import { pruneReturns } from "../pause/returners";
 import { PolicyReadError, resolveMode } from "../schedule/policy";
 import { errorMessage } from "../shared/errors";
@@ -11,13 +12,13 @@ import { holdText } from "./admission";
 import { readGateCapability } from "./gate";
 import { listUnresolvedGateAttempts } from "./gate-store";
 import { gateReconcileOutput, GATE_PLUGIN } from "../shared/active-gate";
-import { OVER_LIMIT_ACTOR } from "../shared/active-limit";
+import { AUTO_LIMIT_PAUSE_MS, OVER_LIMIT_ACTOR } from "../shared/active-limit";
 import { computeOccupancy, readWorkFacts, type WorkFacts } from "./occupancy";
 import { TURN_EVENTS } from "./admission";
 import { isClosedIn } from "../db/status-sql";
 import { observeHolds } from "./origin";
 import { searchAttentionMarker } from "../steer";
-import { bindReservation, expireReservation, getLimit, lastOverLimitAssignments, listAudit, recordAudit, resolveUnknown, setOverage, slotMarker, writeLimit } from "./store";
+import { AUTO_LIMIT_PATH, bindReservation, expireReservation, getAutoLimit, getLimit, lastOverLimitAssignments, listAudit, recordAudit, resolveUnknown, setOverage, slotMarker, writeLimit } from "./store";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
@@ -41,12 +42,23 @@ export function wakeQueues(bb: BbPluginApi, store: TasksApiStore): void {
   void sweepStartQueues(bb, (projectId, taskId) => publishTasksChanged(bb, taskId, projectId), Date.now, store);
 }
 
+/** A write the automatic limit itself makes: a step of the sweep, or the move into bounds that a settings change needs. */
+export interface AutomaticWrite {
+  /** The audit's words for a sweep's step; without it the write is the settings change of the owner or the manager. */
+  step?: { cause: string };
+  /** Read inside the write transaction: false drops the write. */
+  current: () => boolean;
+  /** Saved inside the same transaction as the limit. */
+  save: () => void;
+}
+
 /**
- * The one writer of the project's active-card limit, for the owner and for the manager's authorized change: checked against the revision it was
- * read at, in one transaction with the revision advance and the audit entry. `authorize` runs first inside that transaction and names the manager
- * session; with it, anything but a saved result throws, so the whole transaction, the authorization included, is rolled back.
+ * The one writer of the project's active-card limit, for the owner, for the manager's authorized change and for the automatic limit: checked against
+ * the revision it was read at, in one transaction with the revision advance and the audit entry. `authorize` runs first inside that transaction and
+ * names the manager session; with it, anything but a saved result throws, so the whole transaction, the authorization included, is rolled back.
+ * While the limit is automatic only an `automatic` write is taken.
  */
-export async function writeActiveCardLimit(bb: BbPluginApi, store: TasksApiStore, { projectId, limit, expectedRevision }: { projectId: string; limit: number | null; expectedRevision: number }, authorize?: () => string) {
+export async function writeActiveCardLimit(bb: BbPluginApi, store: TasksApiStore, { projectId, limit, expectedRevision }: { projectId: string; limit: number | null; expectedRevision: number }, authorize?: () => string, automatic?: AutomaticWrite) {
   const db = bb.storage.database();
   const refused = (message: string) => { if (authorize) throw new Error(message); const current = getLimit(db, projectId); return { status: "refused" as const, limit: current.limit, revision: current.revision, message }; };
   // While Spawn Gate starts the project's cards, only a step towards stricter is allowed: turning it off or lowering it. Turning it on or raising it is refused.
@@ -59,6 +71,7 @@ export async function writeActiveCardLimit(bb: BbPluginApi, store: TasksApiStore
   if (!gate.allowed) return refused(gate.reason!);
   const relinked = "The project's bb link changed while Spawn Gate was checked; try again.";
   const changedMeanwhile = "The limit changed since it was read; the current value is shown.";
+  const isAutomatic = "The active-card limit is automatic; switch it to Manual to set a number.";
   const result = store.transaction(() => {
     const manager = authorize?.();
     // The capability was read for this link; if the project's link moved meanwhile, the read does not cover it.
@@ -66,23 +79,46 @@ export async function writeActiveCardLimit(bb: BbPluginApi, store: TasksApiStore
       if (manager) throw new Error(relinked);
       return { status: "relinked" as const };
     }
+    if (!automatic && getAutoLimit(db, projectId).auto) {
+      if (manager) throw new Error(isAutomatic);
+      return { status: "automatic" as const };
+    }
+    if (automatic && !automatic.current()) {
+      if (manager) throw new Error(changedMeanwhile);
+      return { status: "stale" as const };
+    }
     const written = writeLimit(db, projectId, limit, expectedRevision);
     if (manager && written.status === "conflict") throw new Error(`The limit changed since it was read (revision ${written.revision}); read it again and prepare a new authorization`);
     if (written.status === "saved" && written.changed) {
       const count = computeOccupancy(db, projectId, facts, verified).count;
       const lowered = limit !== null && (written.before === null || limit < written.before) && count > limit;
-      recordAudit(db, { projectId, path: manager ? "manager setting" : "owner app", actor: manager ?? "owner", outcome: "limit_changed", occupancy: count, limit,
-        cause: `limit ${written.before ?? "off"} → ${limit ?? "off"}${lowered ? `; ${count} are in use, nothing is stopped or archived` : ""}` });
+      const who = automatic?.step ? { path: AUTO_LIMIT_PATH, actor: "Work Board" } : { path: manager ? "manager setting" : "owner app", actor: manager ?? "owner" };
+      recordAudit(db, { projectId, ...who, outcome: "limit_changed", occupancy: count, limit,
+        cause: `limit ${written.before ?? "off"} → ${limit ?? "off"}${automatic?.step ? `; ${automatic.step.cause}` : ""}${lowered ? `; ${count} are in use, nothing is stopped or archived` : ""}` });
     }
+    if (written.status === "saved") automatic?.save();
     return written;
   });
   if (result.status === "relinked") return refused(relinked);
+  if (result.status === "automatic") return refused(isAutomatic);
+  if (result.status === "stale") { const current = getLimit(db, projectId); return { status: "conflict" as const, limit: current.limit, revision: current.revision, message: changedMeanwhile }; }
   if (result.status === "conflict") return { status: "conflict" as const, limit: result.limit, revision: result.revision, message: changedMeanwhile };
   if (result.changed) {
     publishProjectsChanged(bb, projectId);
-    if (limit === null || (result.before !== null && limit > result.before) || result.before === null) wakeQueues(bb, store);
+    // A queued card's waiting line names the limit, and the queue's views read it again only on a card's change.
+    for (const { task_id } of db.prepare<[string], { task_id: string }>("SELECT task_id FROM task_queue WHERE project_id=?").all(projectId)) publishTasksChanged(bb, task_id, projectId);
+    if (limit === null || (result.before !== null && limit > result.before) || result.before === null) {
+      wakeQueues(bb, store);
+      // The sweeps above cover reminders and returns; with automatic dispatch the free slot's queued card is started here.
+      if (autoDispatchEnabled(db, projectId)) void dispatchProject(bb, store, projectId);
+    }
   }
   return { status: "saved" as const, limit: result.limit, revision: result.revision };
+}
+
+function autoLimitView(db: Database, projectId: string) {
+  const { auto, min, max, change } = getAutoLimit(db, projectId);
+  return { enabled: auto, min, max, change: change ? { ...change, nextAt: new Date(Date.parse(change.at) + AUTO_LIMIT_PAUSE_MS).toISOString() } : null };
 }
 
 export function activeLimitHandlers(bb: BbPluginApi, store: TasksApiStore) {
@@ -106,6 +142,7 @@ export function activeLimitHandlers(bb: BbPluginApi, store: TasksApiStore) {
         enablement: await enablement(bb, store, projectId),
         gateAttempts: listUnresolvedGateAttempts(db, projectId).map((attempt) => ({ attemptId: attempt.attemptId, reservationId: attempt.reservationId, taskId: attempt.taskId, key: attempt.taskKey, state: attempt.state as "reserved" | "unknown" | "attachment_pending", slot: attempt.slot, threadId: attempt.threadId, pendingReason: attempt.pendingReason, createdAt: attempt.createdAt })),
         audit: listAudit(db, projectId, 20),
+        auto: autoLimitView(db, projectId),
       };
     },
     /** The owner's write from the settings page or the top bar. */

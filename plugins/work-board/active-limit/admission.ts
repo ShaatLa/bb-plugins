@@ -78,10 +78,10 @@ export type Admission =
  * Whether `taskId` may take a slot now, read from Work Board's records and the host facts read before. It never writes, so display and sweeps can ask.
  * A card that already holds a slot (a lead, work, a start in flight) keeps it and continues; a closed or archived card and an epic are not admitted work.
  */
-export function inspectAdmission(db: Database, taskId: string, facts?: WorkFacts, verified = true, options: OccupancyOptions = {}, nowMs = Date.now()): Admission {
+export function inspectAdmission(db: Database, taskId: string, facts?: WorkFacts, verified = true, options: OccupancyOptions & { atLimit?: number } = {}, nowMs = Date.now()): Admission {
   const card = cardOf(db, taskId);
   if (!card) return { kind: "off" };
-  const { limit } = getLimit(db, card.project_id);
+  const limit = options.atLimit ?? getLimit(db, card.project_id).limit;
   if (limit === null) return { kind: "off" };
   if (card.type === "epic") return { kind: "exempt" };
   const occupancy = computeOccupancy(db, card.project_id, facts, verified, nowMs, options);
@@ -171,9 +171,9 @@ export async function readFactsIfLimited(bb: BbPluginApi, store: TasksApiStore, 
 
 /**
  * `inspectAdmission` for a new start from the queue: paused cards that are ready, or may be ready by a clear not yet settled, hold the slots they would take, so the queue never overtakes them.
- * A manual start does not ask this.
+ * A manual start does not ask this. `atLimit` asks as if that were the project's limit; only a look ahead passes it.
  */
-export function queueAdmission(db: Database, taskId: string, facts?: WorkFacts, verified?: boolean, options: { ignoreLaunchId?: string } = {}): Admission & { returning: Returner[] } {
+export function queueAdmission(db: Database, taskId: string, facts?: WorkFacts, verified?: boolean, options: { ignoreLaunchId?: string; atLimit?: number } = {}): Admission & { returning: Returner[] } {
   const card = cardOf(db, taskId);
   const queue = card ? returnQueue(db, card.project_id, facts, verified, { ...options, presumeCleared: true }) : undefined;
   const returning = queue?.claimed.filter((entry) => entry.taskId !== taskId) ?? [];
@@ -184,8 +184,8 @@ export function queueAdmission(db: Database, taskId: string, facts?: WorkFacts, 
 export interface QueueHold { occupied: number; limit: number; unproven?: true; returning?: Returner[] }
 
 /** Display only (the queue's waiting line, the reminder gate): the card needs a new slot and none is free for the queue. It reserves nothing; the start's own admission checks again. */
-export function projectHold(db: Database, taskId: string, facts?: WorkFacts, verified?: boolean): QueueHold | null {
-  const result = queueAdmission(db, taskId, facts, verified);
+export function projectHold(db: Database, taskId: string, facts?: WorkFacts, verified?: boolean, atLimit?: number): QueueHold | null {
+  const result = queueAdmission(db, taskId, facts, verified, atLimit === undefined ? {} : { atLimit });
   if (result.kind !== "full" && result.kind !== "unproven") return null;
   // A return that already committed holds its slot as an ordinary card; the line keeps naming it.
   const returned = result.kind === "full" ? returnedHolders(db, cardOf(db, taskId)!.project_id, new Set(result.occupancy.holders.map((holder) => holder.taskId))) : [];
@@ -193,8 +193,12 @@ export function projectHold(db: Database, taskId: string, facts?: WorkFacts, ver
   return { occupied: result.occupancy.count, limit: result.limit, ...(result.kind === "unproven" ? { unproven: true as const } : {}), ...(returning.length ? { returning } : {}) };
 }
 
-/** Whether a returning card took the slot since `since`: one still on its way back, or one that came back after that time. */
-export const takenByReturn = (hold: QueueHold | null, since: string): boolean => hold?.returning?.some((card) => !card.returned || card.readyAt > since) ?? false;
+/**
+ * A look ahead counts only a card the extra slot is for: the current limit holds it and `atLimit` admits it to a new slot. One that can start
+ * already, because it holds a slot or is an epic, never counts.
+ */
+export const startsOnlyAt = (db: Database, taskId: string, facts: WorkFacts | undefined, verified: boolean | undefined, atLimit: number): boolean =>
+  queueAdmission(db, taskId, facts, verified, { atLimit }).kind === "admitted" && projectHold(db, taskId, facts, verified) !== null;
 
 /** A queue hold's text: when a returning card has the slot, it is named. */
 export function queueHoldText(hold: QueueHold): string {

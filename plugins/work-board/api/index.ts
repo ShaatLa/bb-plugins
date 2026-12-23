@@ -4,6 +4,7 @@ import { createContextPackStore } from "../context-pack/store";
 import { workerAttachmentSql } from "../activity/qualification";
 import { assertCardOrdinaryBudget, assertContextPackRecordBudget } from "../archive/card-size";
 import { activeLimitHandlers } from "../active-limit";
+import { autoLimitHandlers } from "../active-limit/auto";
 import { diagnosticText, holdText, resumeHold, readFactsIfLimited } from "../active-limit/admission";
 import { recordAudit } from "../active-limit/store";
 import { activeLeadOf, sessionAvailable, setPlanExemption } from "../plan-exemption/service";
@@ -1420,6 +1421,7 @@ export function registerHandlers(
       return catalog;
     },
     ...activeLimitHandlers(bb, store),
+    ...autoLimitHandlers(bb, store),
     ...attentionUiHandlers(bb, store),
     ...queueHandlers(bb, store),
     ...transitionHandlers(bb, store),

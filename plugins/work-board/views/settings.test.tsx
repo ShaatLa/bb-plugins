@@ -83,7 +83,7 @@ it("edits the project-wide limit from settings and from the board top bar", asyn
     const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)]));
     const settings = renderSlot(app.settingsSections[0]!, {}, { rpc });
     const section = within(await settings.findByRole("region", { name: "Active cards" }));
-    const settingsLimit = await section.findByRole<HTMLInputElement>("spinbutton", { name: "Project active card limit" });
+    const settingsLimit = await section.findByRole<HTMLInputElement>("spinbutton", { name: "Cards" });
     expect(settingsLimit.value).toBe("5");
     expect(settings.queryByRole("region", { name: "Card types — preparation" })).toBeNull();
     expect(section.queryByText(/Process cards/i)).toBeNull();
@@ -100,7 +100,7 @@ it("edits the project-wide limit from settings and from the board top bar", asyn
 
     const board = renderSlot(app.navPanels[0]!, { subPath: project.id }, { rpc, sdk: { threads: { list: async () => [] } } });
     fireEvent.click(await board.findByRole("button", { name: "Active cards: 0 of 4 active" }));
-    const boardLimit = await board.findByRole("spinbutton", { name: "Active card limit" });
+    const boardLimit = await board.findByRole("spinbutton", { name: "Cards" });
     expect(boardLimit).toHaveProperty("value", "4");
     fireEvent.change(boardLimit, { target: { value: "" } });
     fireEvent.keyDown(boardLimit, { key: "Enter" });

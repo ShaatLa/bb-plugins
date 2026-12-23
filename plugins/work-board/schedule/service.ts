@@ -52,7 +52,7 @@ export const drainStartNotices = createOnceNotices<StartNoticeRow>({ table: "sch
 // --- Resolving what a start needs ---
 
 /** The thread that owns the launched session: the setter, else its nearest live ancestor, else the project's manager. Throws when a read fails. */
-async function resolveParent(bb: BbPluginApi, db: Database, setter: string, projectId: string): Promise<string | undefined> {
+export async function resolveParent(bb: BbPluginApi, db: Database, setter: string, projectId: string): Promise<string | undefined> {
   if (setter !== "owner") {
     const found = await firstReachable(bb, [setter], {}, true);
     if (found) return found;

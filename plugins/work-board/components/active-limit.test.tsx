@@ -4,21 +4,25 @@ import { afterEach, expect, it, vi } from "vitest";
 import { CompactViewportOverrideProvider } from "@/components/ui/hooks/use-compact-viewport";
 import { ActiveLimitMenu, ActiveLimitSettings } from "./active-limit";
 
-const state = vi.hoisted(() => ({ limit: 5 as number | null, overLimit: true, pending: 2, go: vi.fn(), origin: null as { path: string; at: string; cause: string } | null, assigned: undefined as string | undefined, unresolved: [] as { taskId: string; key: string; threadId: string; reasonCode: string; reason: string; recovery: string }[] }));
+type Auto = { enabled: boolean; min: number | null; max: number | null; change: { at: string; from: number; to: number; forecast: number; share: number; usual: number; nextAt: string } | null };
+const state = vi.hoisted(() => ({ auto: { enabled: false, min: null, max: null, change: null } as Auto, call: vi.fn(async (_method: string, _input: unknown) => ({ status: "saved" })), limit: 5 as number | null, overLimit: true, pending: 2, go: vi.fn(), origin: null as { path: string; at: string; cause: string } | null, assigned: undefined as string | undefined, unresolved: [] as { taskId: string; key: string; threadId: string; reasonCode: string; reason: string; recovery: string }[], audit: [] as { id: number; at: string; outcome: string; taskKey: string | null; path: string; cause: string }[] }));
 vi.mock("../shell/data", () => ({
   useTasksQuery: () => ({ data: {
     count: 6, limit: state.limit, overLimit: state.overLimit, pending: state.pending, verified: true,
-    revision: 1, unresolved: state.unresolved, gateAttempts: [], audit: [], enablement: { allowed: true },
+    revision: 1, unresolved: state.unresolved, gateAttempts: [], audit: state.audit, enablement: { allowed: true },
+    auto: state.auto,
     holders: [{ taskId: "task_example", key: "EXA-1", title: "Example card", reasons: ["lead"], origin: state.origin, ...(state.assigned ? { overLimitAssignedAt: state.assigned } : {}) }],
-  } }),
-  useTasksRpc: () => ({}),
+  }, refresh: async () => undefined }),
+  useTasksRpc: () => ({ call: state.call }),
 }));
 vi.mock("../shell/routes", () => ({ useTasksNavigation: () => ({ go: state.go }) }));
 
 afterEach(() => {
   cleanup();
-  Object.assign(state, { limit: 5, overLimit: true, pending: 2, origin: null, assigned: undefined, unresolved: [] });
+  Object.assign(state, { auto: { enabled: false, min: null, max: null, change: null }, limit: 5, overLimit: true, pending: 2, origin: null, assigned: undefined, unresolved: [], audit: [] });
+  vi.unstubAllEnvs();
   state.go.mockClear();
+  state.call.mockClear();
 });
 
 it("shows count, limit and pending starts, and opens an active card like the queue menu", async () => {
@@ -37,7 +41,7 @@ it("shows count, limit and pending starts, and opens an active card like the que
     fireEvent.click(trigger);
     await waitFor(() => expect(trigger.getAttribute("data-state")).toBe("open"));
     const dialog = await screen.findByRole("dialog");
-    expect(await within(dialog).findByRole("spinbutton", { name: "Active card limit" })).toBeTruthy();
+    expect(await within(dialog).findByRole("spinbutton", { name: "Cards" })).toBeTruthy();
     expect(within(dialog).queryByRole("button", { name: "Turn off" })).toBeNull();
     expect(await within(dialog).findByText("Path unknown")).toBeTruthy();
     fireEvent.click(within(dialog).getByRole("button", { name: /EXA-1 Example card/ }));
@@ -127,4 +131,61 @@ it("shows unresolved evidence and recovery in menu and settings", async () => {
   cleanup();
   render(<ActiveLimitSettings projectId="project_example" />);
   expect(await screen.findByText(/EXA-2 · thr_example: Focus unavailable. Wait and retry/)).toBeTruthy();
+});
+
+const openMenu = async () => {
+  fireEvent.click(screen.getByRole("button", { name: /Active cards:/ }));
+  return screen.findByRole("dialog");
+};
+const change = (from: number, to: number, forecast: number, share: number) => ({ at: new Date().toISOString(), from, to, forecast, share, usual: 22, nextAt: new Date().toISOString() });
+
+it("shows only the chosen mode's fields and saves the mode when the other one is picked", async () => {
+  render(<ActiveLimitMenu projectId="project_example" />);
+  const dialog = await openMenu();
+  expect(within(dialog).getByRole("spinbutton", { name: "Cards" })).toBeTruthy();
+  expect(within(dialog).queryByRole("spinbutton", { name: "Lower bound" })).toBeNull();
+  fireEvent.mouseDown(within(dialog).getByRole("tab", { name: "Automatic" }), { button: 0 });
+  await waitFor(() => expect(state.call).toHaveBeenCalledWith("updateActiveCardAuto", { projectId: "project_example", key: "activeCardLimitAuto", value: "on" }));
+});
+
+it("asks for both bounds before anything changes, and saves each bound on blur or Enter", async () => {
+  state.auto = { enabled: true, min: 3, max: null, change: null };
+  render(<ActiveLimitSettings projectId="project_example" />);
+  expect(screen.queryByRole("spinbutton", { name: "Cards" })).toBeNull();
+  expect(screen.getByTestId("auto-limit-reason").textContent).toBe("Set both bounds to start.No automatic change yet.");
+  const [lower, upper] = [screen.getByRole("spinbutton", { name: "Lower bound" }), screen.getByRole("spinbutton", { name: "Upper bound" })] as HTMLInputElement[];
+  expect([lower!.value, upper!.value]).toEqual(["3", ""]);
+  fireEvent.change(upper!, { target: { value: "2" } });
+  fireEvent.blur(upper!);
+  expect(screen.getByRole("alert").textContent).toBe("The lower bound must not be above the upper one.");
+  expect(state.call).not.toHaveBeenCalled();
+  fireEvent.change(upper!, { target: { value: "10" } });
+  fireEvent.keyDown(upper!, { key: "Enter" });
+  await waitFor(() => expect(state.call).toHaveBeenCalledWith("updateActiveCardAuto", { projectId: "project_example", key: "activeCardLimitMax", value: 10 }));
+});
+
+it("says when and why the limit was last lowered or raised, with an arrow on the trigger", async () => {
+  Object.assign(state, { limit: 7, overLimit: false, pending: 0, auto: { enabled: true, min: 3, max: 10, change: change(8, 7, 112, 45) } });
+  render(<ActiveLimitMenu projectId="project_example" />);
+  expect(screen.getByRole("button", { name: /Active cards:/ }).textContent).toBe("6 of 7 ↓");
+  const reason = within(await openMenu()).getByTestId("auto-limit-reason").textContent;
+  expect(reason).toContain("Lowered from 8 to 7 at ");
+  expect(reason).toContain("this project used 45% of the spend in the last 7 days. Its usual share is 22%");
+  expect(reason).toContain("Next change not before ");
+  cleanup();
+  Object.assign(state, { limit: 8, auto: { enabled: true, min: 3, max: 10, change: change(7, 8, 82, 14) } });
+  render(<ActiveLimitMenu projectId="project_example" />);
+  expect(screen.getByRole("button", { name: /Active cards:/ }).textContent).toBe("6 of 8 ↑");
+  expect(within(await openMenu()).getByTestId("auto-limit-reason").textContent).toContain("18% of the subscriptions would be left at the reset, and this project used 14% of the spend in the last 7 days, within its usual 22%.");
+});
+
+it("shows an automatic change and its log entry at the same time, in the viewer's time zone", () => {
+  vi.stubEnv("TZ", "Asia/Tokyo");
+  const changed = change(8, 7, 112, 45);
+  Object.assign(state, { auto: { enabled: true, min: 3, max: 10, change: changed }, audit: [{ id: 1, at: changed.at, outcome: "limit_changed", taskKey: null, path: "automatic limit", cause: "limit 8 → 7" }] });
+  render(<ActiveLimitSettings projectId="project_example" />);
+  const entry = within(screen.getByRole("list", { name: "Admission log" })).getByRole("listitem").textContent!;
+  const clock = /at (\d\d:\d\d)\./.exec(screen.getByTestId("auto-limit-reason").textContent!)![1]!;
+  expect(entry).toContain(` ${clock} · limit_changed`);
+  expect(clock).not.toBe(changed.at.slice(11, 16));
 });

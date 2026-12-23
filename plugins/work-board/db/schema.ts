@@ -101,6 +101,19 @@ export const MIGRATIONS: readonly Migration[] = [
    ALTER TABLE task_triage ADD COLUMN outcome TEXT CHECK(outcome IN ('ready','blocked'));
    ALTER TABLE task_triage ADD COLUMN question_id TEXT;
    ALTER TABLE task_triage ADD COLUMN owes TEXT CHECK(owes IN ('discovery','planner','critic'));`,
+  // The automatic active-card limit: the mode, the owner's bounds and the last automatic change (local, not exported).
+  `CREATE TABLE project_auto_limits (
+     project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+     auto INTEGER NOT NULL DEFAULT 0 CHECK (auto IN (0, 1)),
+     min INTEGER CHECK (min IS NULL OR min >= 1),
+     max INTEGER CHECK (max IS NULL OR max >= 1),
+     changed_at TEXT,
+     changed_from INTEGER,
+     changed_to INTEGER,
+     forecast REAL,
+     share REAL,
+     usual REAL
+   );`,
 ];
 
 /** Initialize a fresh database or open one already upgraded through 0.229.1. */

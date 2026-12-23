@@ -33,7 +33,7 @@ export function unreadClears(db: Database, projectId: string): boolean {
 }
 
 export type ReturnKind = "pending resume" | "expired pause" | "cleared signal";
-export interface Returner { taskId: string; key: string; kind: ReturnKind; readyAt: string; /** It is back already and holds its slot; `readyAt` is when it came back. */ returned?: true }
+export interface Returner { taskId: string; key: string; kind: ReturnKind; readyAt: string }
 export interface ReturnQueue {
   /** Every return that needs a new slot, first come first. */
   waiting: Returner[];
@@ -66,10 +66,10 @@ const expiredPauses = (db: Database, projectId: string, now: string) => new Set(
  * The paused cards that are ready to come back and would take a new active-card slot, ordered by the time they became ready. Read from Work Board's records and the host facts the caller
  * read before; it writes nothing, so the queue's display, its admission and the return itself share one answer.
  */
-export function returnQueue(db: Database, projectId: string, facts?: WorkFacts, verified = true, options: { ignoreLaunchId?: string; presumeCleared?: boolean } = {}, nowMs = Date.now()): ReturnQueue {
+export function returnQueue(db: Database, projectId: string, facts?: WorkFacts, verified = true, options: { ignoreLaunchId?: string; presumeCleared?: boolean; atLimit?: number } = {}, nowMs = Date.now()): ReturnQueue {
   const now = new Date(nowMs).toISOString();
   const expired = expiredPauses(db, projectId, now);
-  const { limit } = getLimit(db, projectId);
+  const limit = options.atLimit ?? getLimit(db, projectId).limit;
   const nothing: ReturnQueue = { waiting: [], claimed: [], expired };
   if (limit === null) return nothing;
   const rows = db.prepare<[string], PauseSeen>(
@@ -134,7 +134,7 @@ export function returnedHolders(db: Database, projectId: string, holders: Readon
   return db.prepare<[string], { task_id: string; key: string; kind: ReturnKind; returned_at: string }>(
     `SELECT r.task_id, p.prefix || '-' || t.number AS key, r.kind, r.returned_at FROM task_pause_returns r JOIN tasks t ON t.id=r.task_id JOIN projects p ON p.id=t.project_id
      WHERE r.project_id=? ORDER BY r.returned_at DESC, r.task_id`).all(projectId)
-    .filter(row => holders.has(row.task_id)).map(row => ({ taskId: row.task_id, key: row.key, kind: row.kind, readyAt: row.returned_at, returned: true as const }));
+    .filter(row => holders.has(row.task_id)).map(row => ({ taskId: row.task_id, key: row.key, kind: row.kind, readyAt: row.returned_at }));
 }
 
 /** Whether a project has anything a return pass could act on; cheap, so a pass with nothing to do reads no host. */

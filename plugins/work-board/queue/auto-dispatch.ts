@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
 import { publishTasksChanged } from "../api";
-import { OccupancyProofRefusal, ProjectLimitRefusal, cardWorkLinkSql, precheckGateStart, queueAdmission } from "../active-limit/admission";
+import { OccupancyProofRefusal, ProjectLimitRefusal, cardWorkLinkSql, precheckGateStart, queueAdmission, startsOnlyAt } from "../active-limit/admission";
 import { getAttemptByLaunch, isUnresolved, openGateAttemptOf } from "../active-limit/gate-store";
 import { computeOccupancy, readWorkFacts, type WorkFacts } from "../active-limit/occupancy";
 import { getLimit, openReservationOf } from "../active-limit/store";
@@ -69,20 +69,22 @@ function withHostLock<T>(bb: BbPluginApi, hostId: string, fn: () => Promise<T>):
   return next.finally(() => { if (byHost.get(hostId) === marker) byHost.delete(hostId); });
 }
 
-type Outcome = "started" | "none" | "retry";
+type Outcome = "started" | "none" | "retry" | "candidate";
 type UnassignedFlight = { taskId: string; stay: string | null; finished: boolean };
 
 /**
  * One look at the project's queue: traverses global rank and dispatches either the first eligible existing-lead card
  * or the first eligible unassigned (`START_QUEUE`) head in a new lead session.
  * Anything that changed between the look and the claim is discarded and scanned again.
+ * With `probeLimit` it looks as if that were the project's limit, claims nothing and answers `candidate` when a card would start only under it.
  */
-async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: string, skipped: Set<string>, flight?: UnassignedFlight): Promise<Outcome> {
+async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: string, skipped: Set<string>, flight?: UnassignedFlight, probeLimit?: number): Promise<Outcome> {
   const db = bb.storage.database();
   if (!autoDispatchEnabled(db, projectId)) return "none";
   const rows = projectRows(db, projectId);
   if (!rows.length) return "none";
-  const { limit } = getLimit(db, projectId);
+  const limit = probeLimit ?? getLimit(db, projectId).limit;
+  const lookAhead = probeLimit === undefined ? {} : { atLimit: probeLimit };
   let host = await readWorkFacts(bb, store, projectId);
 
   const reachable = new Map<string, "yes" | "no" | "unknown">();
@@ -185,7 +187,7 @@ async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: 
       return { kind: "skip", why: "unassigned-wait:eligibility-unknown", valid: always };
     }
     if (limit !== null) {
-      const admission = queueAdmission(db, row.task_id, host.facts, host.verified);
+      const admission = queueAdmission(db, row.task_id, host.facts, host.verified, lookAhead);
       if (admission.kind === "full" || admission.kind === "unproven") {
         return { kind: "skip", why: `unassigned-wait:project-limit:${admission.kind}`, valid: always };
       }
@@ -248,6 +250,12 @@ async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: 
     // head keeps its rank and is handled by the next ordinary scan.
     if (flight && verdict.kind === "unassigned") return "none";
     if (isUnassigned && !behindHead) seenUnassignedHead = true;
+    if (probeLimit !== undefined) {
+      if (verdict.kind === "lead" && higher.some((entry) => entry.why === "lead-unproven")) continue;
+      // Judged after the cards coming back from a pause. A card the current limit already lets start is passed over.
+      if (startsOnlyAt(db, row.task_id, host.facts, host.verified, probeLimit)) return "candidate";
+      continue;
+    }
 
     const signature = before.slice(0, index + 1);
     const stay = signature[index]!.stay;
@@ -432,6 +440,11 @@ async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: 
     return launchResult.value;
   }
   return "none";
+}
+
+/** Whether the dispatcher would start a card of the queue only if the project's limit were `atLimit`. A card it cannot judge counts as none. */
+export async function autoStartCandidate(bb: BbPluginApi, store: TasksApiStore, projectId: string, atLimit: number): Promise<boolean> {
+  return (await selectAndStart(bb, store, projectId, new Set(), undefined, atLimit)) === "candidate";
 }
 
 async function pass(bb: BbPluginApi, store: TasksApiStore, projectId: string, flight?: UnassignedFlight): Promise<void> {

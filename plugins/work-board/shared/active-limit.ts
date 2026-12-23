@@ -11,6 +11,18 @@ export const OVER_LIMIT_ACTOR = "owner-app route (caller unverified)";
 export const ACTIVE_CARD_LIMIT_MAX = 100;
 export const activeCardLimitSchema = z.number().int().min(1).max(ACTIVE_CARD_LIMIT_MAX).nullable();
 
+/** An automatic limit changes at most once in this time. */
+export const AUTO_LIMIT_PAUSE_MS = 6 * 60 * 60_000;
+/** The project settings of the automatic limit, by their `config get/set` keys. */
+export const AUTO_LIMIT_KEYS = { activeCardLimitAuto: "auto", activeCardLimitMin: "min", activeCardLimitMax: "max" } as const;
+export type AutoLimitKey = keyof typeof AUTO_LIMIT_KEYS;
+export const isAutoLimitKey = (key: string): key is AutoLimitKey => Object.hasOwn(AUTO_LIMIT_KEYS, key);
+
+const autoLimitViewSchema = z.object({
+  enabled: z.boolean(), min: activeCardLimitSchema, max: activeCardLimitSchema,
+  change: z.object({ at: z.string(), from: z.number().int(), to: z.number().int(), forecast: z.number(), share: z.number(), usual: z.number(), nextAt: z.string() }).strict().nullable(),
+}).strict();
+
 const holderSchema = z.object({
   taskId: ulid, key: z.string(), title: z.string(), status: z.string(),
   reasons: z.array(z.enum(["lead", "work", "reservation", "delivery", "open_pr", "turn"])),
@@ -33,7 +45,13 @@ export const activeLimitMethods = {
       enablement: z.object({ allowed: z.boolean(), reason: z.string().optional() }).strict(),
       gateAttempts: z.array(unresolvedAttemptSchema),
       audit: z.array(z.object({ id: z.number(), at: z.string(), path: z.string(), actor: z.string(), outcome: z.string(), taskKey: z.string().nullable(), occupancy: z.number().nullable(), limit: z.number().nullable(), cause: z.string() }).strict()),
+      auto: autoLimitViewSchema,
     }).strict(),
+  },
+  // The owner's write of one setting of the automatic limit: the mode ("on" or "off") or one bound.
+  updateActiveCardAuto: {
+    input: z.object({ projectId: ulid, key: z.enum(["activeCardLimitAuto", "activeCardLimitMin", "activeCardLimitMax"]), value: z.union([z.enum(["on", "off"]), activeCardLimitSchema]) }).strict(),
+    output: z.object({ status: z.enum(["saved", "refused"]), message: z.string().optional() }).strict(),
   },
   // The owner's write (settings page and top bar). It is checked against the revision it was read at; a stale one writes nothing and answers with the current value.
   updateActiveCardLimit: {

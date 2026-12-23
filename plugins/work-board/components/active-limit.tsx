@@ -1,10 +1,11 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
-import { ACTIVE_CARD_LIMIT_MAX, OVER_LIMIT_ACTOR } from "../shared/active-limit.js";
+import { ACTIVE_CARD_LIMIT_MAX, OVER_LIMIT_ACTOR, type AutoLimitKey } from "../shared/active-limit.js";
 import { errorMessage } from "../shared/errors.js";
 import { useTasksQuery, useTasksRpc } from "../shell/data.js";
 import { useTasksNavigation } from "../shell/routes.js";
@@ -34,14 +35,108 @@ function useActiveLimit(projectId: string) {
       return false;
     } finally { setBusy(false); }
   };
-  return { query, data, save, busy, message, setMessage, rpc };
+  // Settings of the automatic limit are written one after another, so a quick second field never meets the first still being saved.
+  const writes = useRef<Promise<void>>(Promise.resolve());
+  const saveAuto = (key: AutoLimitKey, value: "on" | "off" | number | null): Promise<void> => {
+    writes.current = writes.current.then(async () => {
+      setMessage(null);
+      try {
+        const result = await rpc.call("updateActiveCardAuto", { projectId, key, value });
+        if (result.status !== "saved") setMessage(result.message ?? "Not saved");
+        await query.refresh();
+      } catch (error) { setMessage(errorMessage(error)); }
+    });
+    return writes.current;
+  };
+  return { query, data, save, saveAuto, busy, message, setMessage, rpc };
 }
 
 type Data = NonNullable<ReturnType<typeof useActiveLimit>["data"]>;
 
-function LimitEditor({ data, busy, save, label = "Active card limit" }: { data: Data; busy: boolean; save: (limit: number | null) => Promise<boolean>; label?: string }) {
-  return <LimitInputRow key={data.revision} value={data.limit} busy={busy} save={save} label={label}
-    hint="Leave empty to turn off the limit." placeholder="Off" max={ACTIVE_CARD_LIMIT_MAX} />;
+type SaveAuto = ReturnType<typeof useActiveLimit>["saveAuto"];
+
+/** The time of an automatic change: the clock alone today, with the date otherwise. */
+function changeTime(iso: string): string {
+  const at = new Date(iso);
+  const clock = at.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+  return at.toDateString() === new Date().toDateString() ? clock : `${at.toLocaleDateString("en-US", { month: "short", day: "numeric" })}, ${clock}`;
+}
+
+/** `2026-12-23 14:05` of a log entry, in the viewer's time zone like the reason of an automatic change. */
+const logTime = (iso: string) => new Date(iso).toLocaleString("sv-SE").slice(0, 16);
+
+function BoundInput({ label, value, other, upper, save }: { label: string; value: number | null; other: number | null; upper: boolean; save: (value: number | null) => Promise<void> }) {
+  const [draft, setDraft] = useState({ text: value === null ? "" : String(value), badInput: false });
+  const number = draft.text === "" ? null : Number(draft.text);
+  const inRange = !draft.badInput && (number === null || (Number.isInteger(number) && number >= 1 && number <= ACTIVE_CARD_LIMIT_MAX));
+  const crossed = inRange && number !== null && other !== null && (upper ? number < other : number > other);
+  const problem = !inRange ? `Use a whole number from 1 to ${ACTIVE_CARD_LIMIT_MAX}.` : crossed ? "The lower bound must not be above the upper one." : null;
+  const flush = (input: HTMLInputElement) => { if (!problem && !input.validity.badInput && number !== value) void save(number); };
+  return (
+    <span className="flex flex-col items-end gap-1">
+      <Input aria-label={label} aria-invalid={problem ? true : undefined} type="number" inputMode="numeric" min={1} max={ACTIVE_CARD_LIMIT_MAX} className="h-7 w-16 text-right text-xs"
+        value={draft.text}
+        onChange={(event) => setDraft({ text: event.currentTarget.value, badInput: event.currentTarget.validity.badInput })}
+        onBlur={(event) => flush(event.currentTarget)}
+        onKeyDown={(event) => {
+          if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
+          event.preventDefault();
+          flush(event.currentTarget);
+        }} />
+      {problem ? <span role="alert" className="max-w-40 text-right text-destructive">{problem}</span> : null}
+    </span>
+  );
+}
+
+/** When and why the automatic limit last changed, and when it may change again. */
+function AutoReason({ data }: { data: Data }) {
+  const { min, max, change } = data.auto;
+  const percent = (value: number) => `${Math.round(value)}%`;
+  return (
+    <div data-testid="auto-limit-reason" className="space-y-1 border-t border-border pt-2 leading-relaxed">
+      {min === null || max === null ? <p>Set both bounds to start.</p> : null}
+      {change ? <>
+        <p>
+          <span className="font-medium">{change.to > change.from ? "Raised" : "Lowered"} from {change.from} to {change.to} at {changeTime(change.at)}.</span>{" "}
+          {change.to > change.from
+            ? `${percent(100 - change.forecast)} of the subscriptions would be left at the reset, and this project used ${percent(change.share)} of the spend in the last 7 days, within its usual ${percent(change.usual)}.`
+            : `At this pace the subscriptions run out before their reset, and this project used ${percent(change.share)} of the spend in the last 7 days. Its usual share is ${percent(change.usual)}, the average of the 4 weeks before.`}
+        </p>
+        <p className="text-muted-foreground">Next change not before {changeTime(change.nextAt)}.</p>
+      </> : <p className="text-muted-foreground">No automatic change yet.</p>}
+    </div>
+  );
+}
+
+/** The limit's two modes: a number the owner sets, or bounds inside which Work Board moves it. Only the chosen mode's fields are shown. */
+function LimitControl({ data, busy, save, saveAuto }: { data: Data; busy: boolean; save: (limit: number | null) => Promise<boolean>; saveAuto: SaveAuto }) {
+  const { enabled, min, max } = data.auto;
+  return (
+    <Tabs value={enabled ? "automatic" : "manual"} activationMode="manual" onValueChange={(mode) => void saveAuto("activeCardLimitAuto", mode === "automatic" ? "on" : "off")}>
+      <div className="flex items-center justify-between gap-3">
+        <span className="text-sm">Limit</span>
+        <TabsList aria-label="Limit mode" className="h-8">
+          <TabsTrigger value="manual" className="text-xs">Manual</TabsTrigger>
+          <TabsTrigger value="automatic" className="text-xs">Automatic</TabsTrigger>
+        </TabsList>
+      </div>
+      <TabsContent value="manual" className="text-xs">
+        <LimitInputRow key={data.revision} value={data.limit} busy={busy} save={save} label="Cards"
+          hint="Leave empty to turn off the limit." placeholder="Off" max={ACTIVE_CARD_LIMIT_MAX} />
+      </TabsContent>
+      <TabsContent value="automatic" className="space-y-2 text-xs">
+        <div className="flex items-start justify-between gap-3">
+          <span className="pt-1 text-sm">Between</span>
+          <span className="flex items-start gap-2">
+            <BoundInput key={`min-${min}`} label="Lower bound" value={min} other={max} upper={false} save={(value) => saveAuto("activeCardLimitMin", value)} />
+            <span className="pt-1.5 text-muted-foreground">and</span>
+            <BoundInput key={`max-${max}`} label="Upper bound" value={max} other={min} upper save={(value) => saveAuto("activeCardLimitMax", value)} />
+          </span>
+        </div>
+        <AutoReason data={data} />
+      </TabsContent>
+    </Tabs>
+  );
 }
 
 function Holders({ data, onOpenCard }: { data: Data; onOpenCard?: (key: string) => void }) {
@@ -74,11 +169,14 @@ const summary = (data: Data) => `${data.count}${data.limit === null ? "" : ` of 
 
 /** The top bar's section for a project: how many cards hold a slot, who they are, and the limit itself. */
 export function ActiveLimitMenu({ projectId, labelClassName }: { projectId: string; labelClassName?: string }) {
-  const { data, save, busy, message } = useActiveLimit(projectId);
+  const { data, save, saveAuto, busy, message } = useActiveLimit(projectId);
   const navigation = useTasksNavigation();
   const [open, setOpen] = useState(false);
   if (!data) return null;
   const pending = data.pending ? ` (${data.pending} starting)` : "";
+  // The direction of the automatic change that set the limit shown.
+  const { enabled, change } = data.auto;
+  const arrow = enabled && change && change.to === data.limit ? (change.to > change.from ? " ↑" : " ↓") : "";
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <span className="ml-2 flex shrink-0 items-center gap-1.5">
@@ -86,7 +184,7 @@ export function ActiveLimitMenu({ projectId, labelClassName }: { projectId: stri
         <PopoverTrigger asChild>
           <Button type="button" size="sm" variant="outline" aria-label={`Active cards: ${summary(data)}${pending}`}
             className={cn("h-6 min-w-11 gap-1.5 whitespace-nowrap rounded-md px-2 text-xs font-normal shadow-none", data.overLimit && "border-warning text-warning hover:text-warning")}>
-            <span data-state={data.overLimit ? "warning" : undefined}>{data.count}{data.limit === null ? "" : ` of ${data.limit}`}{pending}</span>
+            <span data-state={data.overLimit ? "warning" : undefined}>{data.count}{data.limit === null ? "" : ` of ${data.limit}`}{pending}{arrow}</span>
             <Icon name="ChevronDown" className={cn("size-3 shrink-0", !data.overLimit && "text-muted-foreground")} />
           </Button>
         </PopoverTrigger>
@@ -99,7 +197,7 @@ export function ActiveLimitMenu({ projectId, labelClassName }: { projectId: stri
           navigation.go({ kind: "task", taskKey });
         }} />
         <Unresolved data={data} />
-        <LimitEditor data={data} busy={busy} save={save} />
+        <LimitControl data={data} busy={busy} save={save} saveAuto={saveAuto} />
         {data.limit !== null && !data.enablement.allowed ? <p className="text-muted-foreground">Starts through Spawn Gate are held while Spawn Gate does not support slot reservation.</p> : null}
         {message ? <p role="alert" className="text-destructive">{message}</p> : null}
       </PopoverContent>
@@ -109,7 +207,7 @@ export function ActiveLimitMenu({ projectId, labelClassName }: { projectId: stri
 
 /** The project settings section: the same limit, the cards holding slots, and the latest admission decisions. */
 export function ActiveLimitSettings({ projectId }: { projectId: string }) {
-  const { data, save, busy, message, query, rpc } = useActiveLimit(projectId);
+  const { data, save, saveAuto, busy, message, query, rpc } = useActiveLimit(projectId);
   const [reason, setReason] = useState("");
   const [reconcileNote, setReconcileNote] = useState<string | null>(null);
   /** The owner's request, with its reason, that Spawn Gate settle one launch from its own evidence. Nothing is released from here. */
@@ -123,11 +221,11 @@ export function ActiveLimitSettings({ projectId }: { projectId: string }) {
   };
   return (
     <SettingsCard title="Active cards" description="Cap how many cards hold a slot at once."
-      details={<p>A card holds a slot while it has an available current lead (even idle in Planning, In Review or In Testing), a working session, a start in flight, or a paused state with an open delivery PR. Epics, closed cards and cards that only wait on you hold none. A new start, attach or promotion that needs a slot is refused at the limit; the start queue starts or reminds when one frees. Lowering the limit never stops anything. The machine's thread capacity is a separate limit.</p>}>
+      details={<p>A card holds a slot while it has an available current lead (even idle in Planning, In Review or In Testing), a working session, a start in flight, or a paused state with an open delivery PR. Epics, closed cards and cards that only wait on you hold none. A new start, attach or promotion that needs a slot is refused at the limit; the start queue starts or reminds when one frees. Lowering the limit never stops anything. In Automatic mode Work Board moves the limit by one from the Tokenomos forecast of the subscriptions, inside your bounds and at most once in six hours. The machine's thread capacity is a separate limit.</p>}>
       {!data ? <p className="text-xs text-muted-foreground">{query.error ?? "Loading…"}</p> : (
         <div className="space-y-3">
           <p className="text-xs text-muted-foreground">{summary(data)}{data.overLimit ? " — above the limit" : ""}</p>
-          <LimitEditor data={data} busy={busy} save={save} label="Project active card limit" />
+          <LimitControl data={data} busy={busy} save={save} saveAuto={saveAuto} />
           {data.limit !== null && !data.enablement.allowed ? <p className="text-xs text-muted-foreground">Starts through Spawn Gate are held while Spawn Gate does not support slot reservation.</p> : null}
           {message ? <p role="alert" className="text-xs text-destructive">{message}</p> : null}
           <Holders data={data} />
@@ -164,7 +262,7 @@ export function ActiveLimitSettings({ projectId }: { projectId: string }) {
             <div className="space-y-1">
               <p className="text-xs font-medium">Latest decisions</p>
               <ul aria-label="Admission log" className="space-y-0.5 text-xs text-muted-foreground">
-                {data.audit.slice(0, 8).map((entry) => <li key={entry.id}>{entry.at.slice(0, 16).replace("T", " ")} · {entry.outcome}{entry.taskKey ? ` ${entry.taskKey}` : ""} · {entry.path} · {entry.cause}</li>)}
+                {data.audit.slice(0, 8).map((entry) => <li key={entry.id}>{logTime(entry.at)} · {entry.outcome}{entry.taskKey ? ` ${entry.taskKey}` : ""} · {entry.path} · {entry.cause}</li>)}
               </ul>
             </div>
           ) : null}

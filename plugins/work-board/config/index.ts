@@ -21,7 +21,8 @@ import { WNS_MODE_KEY, setWnsMode, wnsMode } from "../working-not-started/settin
 import { EXECUTOR_HOLDER_ROLES, executorHolderRoles, setExecutorHolderRoles } from "./executor-holder-roles";
 import { refreshIterationQuestionCopy } from "../plans/iteration-question-copy";
 import { dispatchOracle, type OracleSnapshot } from "../structured/oracle";
-import { getLimit } from "../active-limit/store";
+import { getAutoLimit, getLimit } from "../active-limit/store";
+import { AUTO_LIMIT_KEYS } from "../shared/active-limit";
 import { SESSION_ROLES_KEY } from "../shared/session-roles";
 import { sessionRoleCatalog } from "../session-roles/catalog";
 import { replaceCatalog } from "../session-roles/service";
@@ -58,7 +59,7 @@ const ORACLE_KEYS = ["oracleMode", "oracleThread", "oracleProject"];
 const START_ARGS_KEY = "scheduledStartArgs";
 // The project's limit on active cards (null is Off) and the revision a write is checked against.
 const ACTIVE_LIMIT_KEY = "activeCardLimit";
-export const PROJECT_CONFIG_KEYS = [...Object.keys(PROJECT_KEYS), ...Object.keys(REPORT_KEYS), "reportTypes", "reportDeliveryModes", "reportWhen", "reportAction", "dodEnabled", TRIAGE_KEY, ...ATTENTION_KEYS, QUEUE_DISPATCH_MODE_KEY, AUTO_DISPATCH_KEY, "sessionRoleInstructions", START_ARGS_KEY, ...REMINDER_KEYS, WNS_MODE_KEY, EXECUTOR_HOLDER_ROLES, ...Object.keys(PR_EVENT_KEYS), SESSION_ROLES_KEY, `${SESSION_ROLES_KEY}Revision`, ACTIVE_LIMIT_KEY, `${ACTIVE_LIMIT_KEY}Revision`, ...ORACLE_KEYS, ...GIT_KEYS.map((key) => `git.${key}`)];
+export const PROJECT_CONFIG_KEYS = [...Object.keys(PROJECT_KEYS), ...Object.keys(REPORT_KEYS), "reportTypes", "reportDeliveryModes", "reportWhen", "reportAction", "dodEnabled", TRIAGE_KEY, ...ATTENTION_KEYS, QUEUE_DISPATCH_MODE_KEY, AUTO_DISPATCH_KEY, "sessionRoleInstructions", START_ARGS_KEY, ...REMINDER_KEYS, WNS_MODE_KEY, EXECUTOR_HOLDER_ROLES, ...Object.keys(PR_EVENT_KEYS), SESSION_ROLES_KEY, `${SESSION_ROLES_KEY}Revision`, ACTIVE_LIMIT_KEY, `${ACTIVE_LIMIT_KEY}Revision`, ...Object.keys(AUTO_LIMIT_KEYS), ...ORACLE_KEYS, ...GIT_KEYS.map((key) => `git.${key}`)];
 
 /** JSON with object keys sorted, so two values compare equal regardless of key order; array order is kept. */
 const structural = (value: unknown) => JSON.stringify(value, (_key, entry: unknown) =>
@@ -102,6 +103,7 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       [`${SESSION_ROLES_KEY}Revision`]: sessionRoleCatalog(bb.storage.database(), projectId).revision,
       [ACTIVE_LIMIT_KEY]: getLimit(bb.storage.database(), projectId).limit,
       [`${ACTIVE_LIMIT_KEY}Revision`]: getLimit(bb.storage.database(), projectId).revision,
+      ...(({ auto, min, max }) => ({ activeCardLimitAuto: auto ? "on" : "off", activeCardLimitMin: min, activeCardLimitMax: max }))(getAutoLimit(bb.storage.database(), projectId)),
       prEvents: prEventSettings(bb.storage.database(), projectId).events,
       ...(({ mode, threadId, bbProjectId }) => ({ oracleMode: mode, oracleThread: threadId, oracleProject: bbProjectId }))(readOracleSettings(bb.storage.database(), projectId)),
       ...Object.fromEntries((project.statuses?.length ? project.statuses : DEFAULT_TASK_STATUSES).map((status) => [`${STATUS_FLAG_PREFIX}${status.id}`, "requiresApprovedPlan" in status && status.requiresApprovedPlan === true])),

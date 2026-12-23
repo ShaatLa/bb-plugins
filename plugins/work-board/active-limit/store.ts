@@ -35,6 +35,35 @@ export function setOverage(db: Database, projectId: string, overage: { since: st
   db.prepare<[string | null, string | null, string]>("UPDATE project_active_card_limits SET overage_since=?, overage_cause=? WHERE project_id=?").run(overage?.since ?? null, overage?.cause ?? null, projectId);
 }
 
+// --- The automatic limit ---
+
+export interface AutoChange { at: string; from: number; to: number; forecast: number; share: number; usual: number }
+export interface AutoLimit { auto: boolean; min: number | null; max: number | null; change: AutoChange | null }
+
+/** A project without a row is Manual, with no bounds and no automatic change. */
+export function getAutoLimit(db: Database, projectId: string): AutoLimit {
+  const row = db.prepare<[string], { auto: number; min: number | null; max: number | null; changed_at: string | null; changed_from: number; changed_to: number; forecast: number; share: number; usual: number }>(
+    "SELECT auto, min, max, changed_at, changed_from, changed_to, forecast, share, usual FROM project_auto_limits WHERE project_id=?").get(projectId);
+  if (!row) return { auto: false, min: null, max: null, change: null };
+  const change = row.changed_at === null ? null : { at: row.changed_at, from: row.changed_from, to: row.changed_to, forecast: row.forecast, share: row.share, usual: row.usual };
+  return { auto: row.auto === 1, min: row.min, max: row.max, change };
+}
+
+/** The admission log's path of the automatic limit: its changes, and why it left a limit as it was. */
+export const AUTO_LIMIT_PATH = "automatic limit";
+
+export function saveAutoSettings(db: Database, projectId: string, { auto, min, max }: Pick<AutoLimit, "auto" | "min" | "max">): void {
+  db.prepare<[string, number, number | null, number | null]>(
+    "INSERT INTO project_auto_limits(project_id, auto, min, max) VALUES (?,?,?,?) ON CONFLICT(project_id) DO UPDATE SET auto=excluded.auto, min=excluded.min, max=excluded.max",
+  ).run(projectId, auto ? 1 : 0, min, max);
+}
+
+/** Only an automatic step records a change; it is what the six-hour pause and the reason shown are read from. */
+export function saveAutoChange(db: Database, projectId: string, change: AutoChange): void {
+  db.prepare<[string, number, number, number, number, number, string]>("UPDATE project_auto_limits SET changed_at=?, changed_from=?, changed_to=?, forecast=?, share=?, usual=? WHERE project_id=?")
+    .run(change.at, change.from, change.to, change.forecast, change.share, change.usual, projectId);
+}
+
 // --- The audit ---
 
 export type AuditOutcome = "admitted" | "refused" | "held" | "resumed" | "limit_changed" | "overage" | "overage_cleared" | "reservation_unknown" | "reservation_released";

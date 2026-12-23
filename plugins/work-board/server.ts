@@ -34,6 +34,7 @@ import { checkOutbox } from "./structured/check-outbox";
 import { autoArchiveTasks } from "./lifecycle/task-archive";
 import { sweepPauseSignals } from "./pause/signals";
 import { sweepActiveLimits } from "./active-limit";
+import { sweepAutoLimits } from "./active-limit/auto";
 import { registerActiveCardGate } from "./active-limit/gate-rpc";
 import { registerCloseApprovedAttemptTool } from "./active-limit/resolution/tool";
 import { registerCloseGrantTool } from "./active-limit/resolution/grant-tool";
@@ -129,6 +130,7 @@ export default async function plugin(bb: BbPluginApi) {
   void sweepScheduledStarts(bb, store);
   bb.background.schedule("scheduled-starts", "* * * * *", () => sweepScheduledStarts(bb, store));
   bb.background.schedule("active-card-limits", "* * * * *", () => sweepActiveLimits(bb, store));
+  bb.background.schedule("active-card-auto-limit", "*/10 * * * *", () => sweepAutoLimits(bb, store));
   bb.background.schedule("pause-signals", "* * * * *", () => sweepPauseSignals(bb, store));
   bb.background.schedule("capacity-waits", "* * * * *", () => syncCapacityWaits(bb, store.tasks));
   bb.background.schedule("pause-samples", "*/10 * * * *", () => samplePauses(bb));
