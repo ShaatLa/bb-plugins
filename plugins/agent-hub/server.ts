@@ -529,7 +529,7 @@ function start(bb: BbPluginApi, migrationError: string | null) {
     async inlinePreview(raw:z.infer<typeof inputs.inlinePreview>) {
       const p=inputs.inlinePreview.parse(raw);
       const outputSchema=z.object({kind:z.string()}).passthrough();
-      try {const result=await bb.sdk.plugins.callRpc({pluginId:'inline-vis',method:'preparePreview',input:{threadId:p.threadId,file:p.file,source:p.source},outputSchema}); const parsed=inlinePreviewSchema.safeParse(result); return parsed.success ? parsed.data : {kind:'error' as const,message:'Unexpected preview'};}
+      try {const result=await bb.sdk.plugins.callRpc({pluginId:'inline-vis',method:'preparePreview',input:{threadId:p.threadId,file:p.file,source:p.source,embedAssets:false},outputSchema}); const parsed=inlinePreviewSchema.safeParse(result); return parsed.success ? parsed.data : {kind:'error' as const,message:'Unexpected preview'};}
       catch (e) {return {kind:'error' as const,message:(e instanceof Error ? e.message : String(e)).slice(0,500)};}
     },
     // Tokenomos' cost of a thread and its sub-threads; fail-soft, so Agent Hub works the same without it.

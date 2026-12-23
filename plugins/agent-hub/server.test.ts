@@ -1718,3 +1718,11 @@ describe('auto-merge queued thread-to-thread messages',()=>{
   expect(rows[0]!.content[0]!.text).toBe('A\n\n---\n\nB');
  });
 });
+
+it('asks inline-vis for a page with exactly the input preparePreview takes',async()=>{
+ const {harness}=setup(), page={kind:'html',url:'/preview/page.html',content:'<b>hi</b>'};
+ const call=vi.fn(async(_args:unknown)=>page);
+ harness.sdk.stub('plugins.callRpc',call as any);
+ expect(await harness.behavior.callRpc('inlinePreview',{threadId:'t',file:'page.html',source:'thread-storage'})).toEqual(page);
+ expect(call.mock.calls.map(([args])=>args)).toEqual([{pluginId:'inline-vis',method:'preparePreview',input:{threadId:'t',file:'page.html',source:'thread-storage',embedAssets:false},outputSchema:expect.anything()}]);
+});
