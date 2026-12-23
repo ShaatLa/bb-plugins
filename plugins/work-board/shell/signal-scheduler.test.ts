@@ -22,6 +22,7 @@ function deferred() {
 function setup(
   options: {
     relevantTaskIds?: readonly string[];
+    projectId?: string;
     canPatch?: boolean;
     signalDelayMs?: (channel: string) => number;
   } = {},
@@ -35,6 +36,7 @@ function setup(
   const scheduler = createTaskSignalScheduler({
     channels: () => ["tasks:changed", "threads:changed", "projects:changed"],
     relevantTaskIds: () => options.relevantTaskIds,
+    projectId: () => options.projectId,
     isHidden: () => hidden,
     signalDelayMs: options.signalDelayMs,
     setTimer: (callback, delayMs) => {
@@ -118,6 +120,24 @@ describe("task signal scheduler", () => {
 
     expect(counts.refetch).toBe(1);
     expect(patched).toEqual([]);
+  });
+
+  it("drops a task event of another project, and only that", () => {
+    const { scheduler, fireTimer, counts } = setup({ projectId: "proj_one" });
+    scheduler.push("tasks:changed", { taskId: TASK_ID, projectId: "proj_two" });
+    fireTimer();
+    expect(counts.refetch).toBe(0);
+    for (const [channel, payload] of [
+      ["tasks:changed", { taskId: TASK_ID, projectId: "proj_one" }],
+      ["tasks:changed", { taskId: TASK_ID }],
+      ["projects:changed", { projectId: "proj_two" }],
+      ["threads:changed", { taskId: TASK_ID, projectId: "proj_two" }],
+    ] as const) {
+      const before = counts.refetch;
+      scheduler.push(channel, payload);
+      fireTimer();
+      expect(counts.refetch).toBe(before + 1);
+    }
   });
 
   it("ignores signals about tasks the query does not depend on", () => {

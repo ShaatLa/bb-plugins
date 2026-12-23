@@ -8,6 +8,8 @@ import { PausedChip, TaskActivityIndicator } from "../../components/task-activit
 import { DependencyWarning } from "../../components/dependency-warning";
 import { useTaskStatuses, useWaitingOnOwner } from "../../shell/task-statuses.js";
 import {
+  memo,
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -21,6 +23,7 @@ import {
   type TaskStatus,
 } from "../../shared/contract.js";
 import { useTasksQuery, useTasksRpc } from "../../shell/data.js";
+import { samePolledMetadata } from "../../shell/activity-poll.js";
 import { signalTaskIds } from "../../shell/signal-scheduler.js";
 import { invalidateTaskDatasets } from "../../shell/task-dataset";
 import { useTasksNavigation } from "../../shell/routes.js";
@@ -56,7 +59,7 @@ import {
 import { useLabels } from "../list/data";
 import { useStatusTransitions } from "../list/transition-day.js";
 import { matchesFilters } from "../list/optimistic.js";
-import { QueueChip } from "../../components/queue-chip";
+import { QueueChip, isCurrent } from "../../components/queue-chip";
 import { ScheduleChip } from "../../components/schedule-chip";
 import { Button } from "@/components/ui/button";
 import { DelayedLoading } from "@/components/ui/delayed-loading";
@@ -174,12 +177,43 @@ interface TaskCardProps {
   meta: BoardCardMeta;
   ghost?: boolean;
   dragging?: boolean;
-  cardRef?: (element: HTMLDivElement | null) => void;
-  onPointerDown?: (event: ReactPointerEvent<HTMLDivElement>) => void;
-  onClick?: () => void;
+  onElement?: (taskId: string, element: HTMLDivElement | null) => void;
+  onPointerDown?: (event: ReactPointerEvent<HTMLDivElement>, task: Task) => void;
+  onClick?: (task: Task) => void;
 }
 
-function TaskCard({
+/** Whether two reads of a task row show the same: a single-card read carries the bodies a list row leaves out, and no card shows them. */
+function sameRow(previous: Task | undefined, next: Task): boolean {
+  return previous === next || samePolledMetadata({ ...previous, description: "", progressNote: null }, { ...next, description: "", progressNote: null });
+}
+
+/**
+ * Whether a card would show the same. Every prop is compared by identity, except those the board rebuilds on updates that leave
+ * a card as it was: its task and sub-task rows, metadata and PR summary (by value) and the question Maps (at its own ids).
+ */
+function sameCard(previous: TaskCardProps, next: TaskCardProps): boolean {
+  const keys = new Set([...Object.keys(previous), ...Object.keys(next)] as (keyof TaskCardProps)[]);
+  return [...keys].every((key) => {
+    if (Object.is(previous[key], next[key])) return true;
+    switch (key) {
+      case "task":
+        return sameRow(previous.task, next.task);
+      case "meta":
+      case "prSummary":
+        return samePolledMetadata(previous[key], next[key]);
+      case "subtasks":
+        return previous.subtasks?.length === next.subtasks?.length && (next.subtasks ?? []).every((child, index) => sameRow(previous.subtasks?.[index], child));
+      case "questionKinds":
+      case "questionCounts":
+      case "questionDetails":
+        return [next.task, ...(next.subtasks ?? [])].every(({ id }) => samePolledMetadata(previous[key]?.get(id), next[key]?.get(id)));
+      default:
+        return false;
+    }
+  });
+}
+
+const TaskCard = memo(function TaskCard({
   queueTotal,
   highlighted = false,
   expanded = false,
@@ -198,11 +232,12 @@ function TaskCard({
   meta,
   ghost = false,
   dragging = false,
-  cardRef,
+  onElement,
   onPointerDown,
   onClick,
 }: TaskCardProps) {
   const waitingOnOwner = useWaitingOnOwner();
+  const cardRef = useCallback((element: HTMLDivElement | null) => onElement?.(task.id, element), [onElement, task.id]);
   const setExpanded = (value: boolean) => onExpandedChange?.(task.id, value);
   const childQuestions = subtasks.reduce(
     (sum, child) => sum + (questionCounts?.get(child.id) ?? 0),
@@ -244,8 +279,8 @@ function TaskCard({
       data-task-key={task.key}
       data-state={[isWaitingOnOwner && "warning", highlighted && "highlighted"].filter(Boolean).join(" ") || undefined}
       title={task.title}
-      onPointerDown={onPointerDown}
-      onClick={onClick}
+      onPointerDown={onPointerDown && ((event) => onPointerDown(event, task))}
+      onClick={onClick && (() => onClick(task))}
       className={cn(
         "shrink-0 rounded-lg border border-border bg-card px-2.5 py-2 shadow-2xs select-none",
         ghost ? "rotate-2 shadow-md" : "cursor-pointer hover:border-input",
@@ -381,7 +416,7 @@ function TaskCard({
       ) : null}
     </div>
   );
-}
+}, sameCard);
 
 function BoardSkeleton() {
   return (
@@ -411,7 +446,7 @@ interface BoardViewProps {
 
 export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
   const waitingOnOwner = useWaitingOnOwner();
-  const queue = useTasksQuery(async (client) => (await client.call("projectQueueList", { projectId })).entries, ["tasks:changed"], [projectId]);
+  const queue = useTasksQuery(async (client) => (await client.call("projectQueueList", { projectId })).entries, ["tasks:changed"], [projectId], { projectId });
   const { ids: statusIds, label: statusLabel, roles: projectRoles } = useTaskStatuses(projectId);
   const rpc = useTasksRpc();
   const { toasts, push, dismiss } = useDetailToasts();
@@ -452,6 +487,7 @@ export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
     ["tasks:changed", "projects:changed", "threads:changed"],
     [projectId],
     {
+      projectId,
       applySignals: async (queryRpc, current, signals) => {
         const started: ReadStart = { epoch: writeEpoch.current, versions: new Map(moveVersions.current) };
         const next = await patchBoard(queryRpc, projectId, current, signals, false);
@@ -581,16 +617,25 @@ export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
   const columnRefs = useRef(new Map<TaskStatus, HTMLDivElement>());
   const cardRefs = useRef(new Map<string, HTMLDivElement>());
   const [expandedCards, setExpandedCards] = useState(new Set<string>());
-  const setExpanded = (taskId: string, expanded: boolean) => setExpandedCards((current) => {
+  const setExpanded = useCallback((taskId: string, expanded: boolean) => setExpandedCards((current) => {
     if (current.has(taskId) === expanded) return current;
     const next = new Set(current);
     if (expanded) next.add(taskId); else next.delete(taskId);
     return next;
-  });
+  }), []);
   const heights = useRef(new Map<string, number>());
   const [heightVersion, setHeightVersion] = useState(0);
   const [viewports, setViewports] = useState<Record<string, { top: number; height: number }>>({});
   const resizeObserver = useRef<ResizeObserver | null>(null);
+  const trackCard = useCallback((taskId: string, element: HTMLDivElement | null) => {
+    const previous = cardRefs.current.get(taskId);
+    if (previous && previous !== element) resizeObserver.current?.unobserve(previous);
+    if (element) {
+      element.dataset.boardTaskId = taskId;
+      cardRefs.current.set(taskId, element);
+      resizeObserver.current?.observe(element);
+    } else cardRefs.current.delete(taskId);
+  }, []);
   useEffect(() => {
     let frame: number | null = null;
     if (typeof ResizeObserver === "undefined") return;
@@ -851,10 +896,19 @@ export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
     };
   };
 
+  // Only the chip of a card behind its lead's current one shows the queue's length: the others stay as they are when it changes.
+  const queueTotalFor = ({ queue: place }: BoardCardMeta) => place && place.kind !== "start" && !isCurrent(place) ? queue.data?.length : undefined;
+
   const openTask = (task: Task) => {
     if (suppressClickRef.current) return;
     navigation.go({ kind: "task", taskKey: task.key });
   };
+
+  // Cards are memoized, so their handlers keep one identity and call what the latest render defined.
+  const handlers = useRef({ openTask, handleCardPointerDown });
+  handlers.current = { openTask, handleCardPointerDown };
+  const openCard = useCallback((task: Task) => handlers.current.openTask(task), []);
+  const pressCard = useCallback((event: ReactPointerEvent<HTMLDivElement>, task: Task) => handlers.current.handleCardPointerDown(event, task), []);
 
   if (columns === undefined || visibleColumns === undefined) {
     if (board.error) {
@@ -895,7 +949,7 @@ export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
         <TaskCard
           key={task.id}
           task={task}
-          queueTotal={queue.data?.length}
+          queueTotal={queueTotalFor(metaByTaskId.get(task.id) ?? EMPTY_META)}
           highlighted={highlightKeys?.has(task.key) ?? false}
           expanded={expandedCards.has(task.id)}
           onExpandedChange={setExpanded}
@@ -909,19 +963,11 @@ export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
           questionCounts={questionCounts.data}
           questionDetails={questionCounts.details}
           unansweredOnly={filters.unansweredOnly}
-          onOpenSubtask={openTask}
+          onOpenSubtask={openCard}
           dragging={drag?.taskId === task.id}
-          cardRef={(element) => {
-            const previous = cardRefs.current.get(task.id);
-            if (previous && previous !== element) resizeObserver.current?.unobserve(previous);
-            if (element) {
-              element.dataset.boardTaskId = task.id;
-              cardRefs.current.set(task.id, element);
-              resizeObserver.current?.observe(element);
-            } else cardRefs.current.delete(task.id);
-          }}
-          onPointerDown={task.parentTaskId === null ? (event) => handleCardPointerDown(event, task) : undefined}
-          onClick={() => openTask(task)}
+          onElement={trackCard}
+          onPointerDown={task.parentTaskId === null ? pressCard : undefined}
+          onClick={openCard}
         />,
       );
     }
@@ -1019,7 +1065,7 @@ export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
           >
             <TaskCard
               task={ghostTask}
-              queueTotal={queue.data?.length}
+              queueTotal={queueTotalFor(metaByTaskId.get(ghostTask.id) ?? EMPTY_META)}
               labelsById={labelsById}
               meta={metaByTaskId.get(ghostTask.id) ?? EMPTY_META}
               unansweredQuestions={questionTotals.get(ghostTask.id)}

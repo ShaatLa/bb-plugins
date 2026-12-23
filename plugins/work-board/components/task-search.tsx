@@ -36,6 +36,7 @@ export function TaskSearch({ projectId }: { projectId: string | null }) {
     ["tasks:changed", "projects:changed"],
     [projectId],
     {
+      projectId: projectId ?? undefined,
       snapshot: taskDatasetSnapshot(projectId),
       applySignals: (rpc, current, signals) => signals.some((signal) => signal.channel === "projects:changed")
         ? Promise.resolve(null)
@@ -60,6 +61,7 @@ export function TaskSearch({ projectId }: { projectId: string | null }) {
     [projectId],
     {
       enabled: wantBodies,
+      projectId: projectId ?? undefined,
       applySignals: (rpc, current, signals) => signals.some((signal) => signal.channel === "projects:changed")
         ? Promise.resolve(null)
         : patchTasks(rpc, current, signalTaskIds(signals, "tasks:changed"), (task) => !task.archivedAt && (projectId === null || task.projectId === projectId), true),

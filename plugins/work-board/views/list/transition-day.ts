@@ -105,7 +105,7 @@ export function useStatusTransitions(day: TransitionDay | undefined, projectId: 
     },
     ["tasks:changed", "projects:changed"],
     [key],
-    { enabled: date !== null },
+    { enabled: date !== null, projectId: projectId ?? undefined },
   );
   const result = date !== null && query.data?.key === key ? query.data : undefined;
   return { date, ids: result?.ids, error: result?.error ?? null, refresh: query.refresh };

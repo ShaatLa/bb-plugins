@@ -18,10 +18,10 @@ export interface TaskSignal {
 
 const SIGNAL_BATCH_MS = 50;
 
-function signalTaskId(payload: unknown): string | null {
+function payloadString(payload: unknown, key: "taskId" | "projectId"): string | null {
   if (typeof payload !== "object" || payload === null) return null;
-  const taskId: unknown = Reflect.get(payload, "taskId");
-  return typeof taskId === "string" ? taskId : null;
+  const value: unknown = Reflect.get(payload, key);
+  return typeof value === "string" ? value : null;
 }
 
 export function signalTaskIds(
@@ -40,6 +40,8 @@ export function signalTaskIds(
 interface TaskSignalSchedulerHost {
   channels: () => readonly InvalidationChannel[];
   relevantTaskIds: () => readonly string[] | undefined;
+  /** The one project whose cards the query reads, when it reads only one. */
+  projectId?: () => string | undefined;
   isHidden: () => boolean;
   setTimer: (callback: () => void, delayMs: number) => () => void;
   signalDelayMs?: (channel: InvalidationChannel) => number;
@@ -101,7 +103,11 @@ export function createTaskSignalScheduler(
   return {
     push(channel, payload) {
       if (!host.channels().includes(channel)) return;
-      const taskId = signalTaskId(payload);
+      const scope = host.projectId?.();
+      const named = payloadString(payload, "projectId");
+      // Only a task event names the project of the card it is about; one without a project still passes.
+      if (channel === "tasks:changed" && scope !== undefined && named !== null && named !== scope) return;
+      const taskId = payloadString(payload, "taskId");
       const relevant = host.relevantTaskIds();
       if (
         relevant !== undefined &&

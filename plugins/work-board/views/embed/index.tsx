@@ -1,6 +1,6 @@
 import { TaskStatusesProvider, useTaskStatuses } from "../../shell/task-statuses.js";
 import { statusLabel } from "../../shared/statuses.js";
-import { useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { PluginMessageDirectiveProps } from "@get-bb/plugin-sdk";
 import {
   useBbNavigate,
@@ -41,6 +41,9 @@ import { openTaskTab } from "./task-tab.js";
 export const TASK_KEY_PATTERN = /^[A-Za-z][A-Za-z0-9]{0,9}-\d+$/;
 
 type TaskTabTarget = { taskKey: string };
+
+// The panel also renders for changes that are not the board's, such as the highlight of another project's card.
+const HostedBoard = memo(BoardView);
 
 const PANEL_ROUTE_KEY = (threadId: string) => `work-board:thread-panel-route:${threadId}`;
 
@@ -286,11 +289,14 @@ function ThreadBoardContent({ threadId, target = null }: { threadId: string; tar
   const hostedScope = useContext(HostedPlanScope);
   const navigate = useBbNavigate();
   const publicRpc = useRpc<typeof publicRpcContract>();
-  const ownKeys = useTasksQuery(
-    async () => new Set((await publicRpc.call("threadTasks", { threadId }).catch(() => ({ tasks: [] }))).tasks.map((task) => task.key)),
-    ["tasks:changed", "threads:changed"],
-    [threadId],
-  );
+  const readOwnKeys = async () => new Set((await publicRpc.call("threadTasks", { threadId }).catch(() => ({ tasks: [] }))).tasks.map((task) => task.key));
+  // The thread's cards can be in any project, so every task event re-reads them. An unchanged set is kept as it is, so the board under it does not render.
+  const ownKeys = useTasksQuery(readOwnKeys, ["tasks:changed", "threads:changed"], [threadId], {
+    applySignals: async (_rpc, current) => {
+      const next = await readOwnKeys();
+      return next.size === current.size && [...next].every((key) => current.has(key)) ? current : next;
+    },
+  });
   const [route, setRoute] = useState<TasksRoute>(() =>
     target ? requestedRoute(target) : (loadPanelRoute(threadId) ?? { kind: "all" }),
   );
@@ -320,16 +326,22 @@ function ThreadBoardContent({ threadId, target = null }: { threadId: string; tar
       ? candidate.id === route.projectId
       : threadProject.data != null && candidate.linkedBbProjectId === threadProject.data,
   );
+  // The board gets only its own project's keys, as the same set while they stay the same.
+  const projectKeys = [...(ownKeys.data ?? [])].filter((key) => key.startsWith(`${project?.prefix}-`)).sort().join();
+  const highlightKeys = useMemo(() => new Set(projectKeys.split(",")), [projectKeys]);
+  // One navigation for the panel's life, whatever bb's navigate does between renders: a new one would render the board.
+  const navigateRef = useRef(navigate);
+  navigateRef.current = navigate;
   const navigation = useMemo<TasksNavigation>(() => ({
     go: (next, options) => {
       // Hosted task and plan routes stay inside their host.
       if (next.kind === "task" || next.kind === "project" || next.kind === "plan") setRoute(next);
-      else navigate.toPluginPanel(PANEL_PATH, {
+      else navigateRef.current.toPluginPanel(PANEL_PATH, {
         subPath: tasksRouteToSubPath(next),
         ...(options?.replace ? { replace: true } : {}),
       });
     },
-  }), [navigate]);
+  }), []);
   const taskKey = route.kind === "task" ? route.taskKey : null;
   const boardRoute: TasksRoute | null = project
     ? { kind: "project", projectId: project.id, view: "board" }
@@ -375,7 +387,7 @@ function ThreadBoardContent({ threadId, target = null }: { threadId: string; tar
   } else if (projects.data === undefined || threadProject.data === undefined) {
     content = <p role="status" className="p-4 text-sm text-muted-foreground">Loading project board…</p>;
   } else if (project) {
-    content = <div className="min-h-0 flex-1"><BoardView key={project.id} projectId={project.id} highlightKeys={ownKeys.data} /></div>;
+    content = <div className="min-h-0 flex-1"><HostedBoard key={project.id} projectId={project.id} highlightKeys={highlightKeys} /></div>;
   } else {
     content = (
       <div className="space-y-3 p-4 text-sm text-muted-foreground">

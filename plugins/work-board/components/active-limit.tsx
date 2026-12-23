@@ -16,7 +16,7 @@ const REASON_TEXT = { lead: "lead", work: "working", reservation: "start reserve
 /** The server's count, holders and the one write the settings page and the top bar share; the write is checked against the revision it was read at. */
 function useActiveLimit(projectId: string) {
   const rpc = useTasksRpc();
-  const query = useTasksQuery((client) => client.call("getActiveCardLimit", { projectId }), ["tasks:changed", "projects:changed"], [projectId]);
+  const query = useTasksQuery((client) => client.call("getActiveCardLimit", { projectId }), ["tasks:changed", "projects:changed"], [projectId], { projectId });
   const [message, setMessage] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const data = query.data;

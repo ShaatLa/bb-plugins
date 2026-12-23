@@ -219,6 +219,8 @@ export function useTasksQuery<T>(
     applySignals?: ApplySignals<T>;
     emptyForSignals?: () => T;
     relevantTaskIds?: readonly string[];
+    /** The one project whose cards the query reads: a `tasks:changed` of another project leaves it alone. */
+    projectId?: string;
     signalDelayMs?: (channel: InvalidationChannel) => number;
   } = {},
 ): TasksQuery<T> {
@@ -257,12 +259,14 @@ export function useTasksQuery<T>(
   const signalStateRef = useRef<{
     channels: readonly InvalidationChannel[];
     relevantTaskIds: readonly string[] | undefined;
+    projectId: string | undefined;
     signalDelayMs?: (channel: InvalidationChannel) => number;
     refresh: () => Promise<void>;
     preparePatch: (signals: TaskSignal[]) => (() => Promise<void>) | null;
   }>({
     channels,
     relevantTaskIds: options.relevantTaskIds,
+    projectId: options.projectId,
     refresh: () => Promise.resolve(),
     preparePatch: () => null,
   });
@@ -270,6 +274,7 @@ export function useTasksQuery<T>(
     createTaskSignalScheduler({
       channels: () => signalStateRef.current.channels,
       relevantTaskIds: () => signalStateRef.current.relevantTaskIds,
+      projectId: () => signalStateRef.current.projectId,
       signalDelayMs: (channel) => signalStateRef.current.signalDelayMs?.(channel) ?? 50,
       isHidden: () => document.visibilityState === "hidden",
       setTimer: (callback, delayMs) => {
@@ -398,6 +403,7 @@ export function useTasksQuery<T>(
   signalStateRef.current = {
     channels,
     relevantTaskIds: options.relevantTaskIds,
+    projectId: options.projectId,
     signalDelayMs: options.signalDelayMs,
     refresh,
     preparePatch,
