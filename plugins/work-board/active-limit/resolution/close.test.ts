@@ -7,7 +7,7 @@ import { operatorCloseGrantInputSchema, operatorCloseInputSchema } from "../../s
 import { registerActiveCardGate } from "../gate-rpc";
 import { computeOccupancy } from "../occupancy";
 import { getLimit, writeLimit } from "../store";
-import { admit, automatedHold, LaunchUnresolvedRefusal } from "../admission";
+import { admit, LaunchUnresolvedRefusal } from "../admission";
 import { getAttempt, insertAttempt, listUnresolvedGateAttempts, openGateAttemptOf } from "../gate-store";
 import { grantText, insertDecision, LEAD, PAIRS, PARENT, seedAttempt, seedJournal, seedLead, seedStaffingRow, SYN, syntheticPin, type DecisionChanges, type TestPair } from "./close-support";
 import { GRANT_PIN, pinFor, RESIDUAL, usePin } from "./grant";
@@ -620,13 +620,13 @@ describe("convergence between the two plugins", () => {
     // Spawn Gate's own admission, a local manual start and an automatic start all stay held; the attempt still counts against the project's capacity until the completion row.
     expect(await f.call("activeCards.reserve.v1", { attemptId: "att_new", taskId: task.id, bbProjectId: BB_PROJECT, parentThreadId: PARENT, role: "executor" }, GATE)).toMatchObject({ status: "held", reasonCode: "project_active_card_launch_unresolved" });
     expect(() => admit(f.db, { taskId: task.id, path: "manual start", actor: LEAD })).toThrow(LaunchUnresolvedRefusal);
-    expect(automatedHold(f.db, { taskId: task.id, path: "queue start", actor: "Work Board" })).toContain("project_active_card_launch_unresolved");
+    expect(() => admit(f.db, { taskId: task.id, path: "queue start", actor: "Work Board" })).toThrow(LaunchUnresolvedRefusal);
     expect(listUnresolvedGateAttempts(f.db, f.anv.id).filter((row) => row.attemptId === pair.attemptId)).toEqual([]);
     // The same call finishes the missing side; then an otherwise eligible local start goes through.
     f.mode.close = "ok";
     expect(f.json(await f.tool(pair.key, MANAGER))).toMatchObject({ status: "closed" });
     expect(() => admit(f.db, { taskId: task.id, path: "manual start", actor: LEAD })).not.toThrow();
-    expect(automatedHold(f.db, { taskId: task.id, path: "queue start", actor: "Work Board" })).toBeNull();
+    expect(() => admit(f.db, { taskId: task.id, path: "queue start", actor: "Work Board" })).not.toThrow();
   });
 
   it("refuses an ordinary child bind after Work Board's release and before the completion, so the two sides never end matched and inconsistent", async () => {

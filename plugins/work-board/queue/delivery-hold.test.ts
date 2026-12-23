@@ -132,7 +132,7 @@ describe("the delivery hold of a send to a lead", () => {
     expect(await inspect()).toMatchObject({ status: "held", reasonCode: "project_active_card_launch_unresolved" });
     expect(await reserve()).toMatchObject({ status: "held", reasonCode: "project_active_card_launch_unresolved" });
   });
-  it("is open from the claim, and every launch, schedule and Spawn Gate read of the same card reports it, whatever became of the card's queue place", async () => {
+  it("is open from the claim, and every launch and Spawn Gate read of the same card reports it, whatever became of the card's queue place", async () => {
     const f = autoFixture();
     f.limit(null);
     // A plan that is not approved leaves the card in Todo after the send, so the later refusals are the hold's own.
@@ -154,8 +154,7 @@ describe("the delivery hold of a send to a lead", () => {
     await f.addLeadless(a);
     await expect(f.call("startNow", { taskId: a.id, launch: f.gate, actor: "thr_setter" })).rejects.toThrow(refusal);
     expect(f.launches()).toHaveLength(0);
-    // Scheduling is refused too, and a direct Spawn Gate inspect and reserve answer the same hold even when no limit is set.
-    await expect(f.schedule("+10m", f.gate, MANAGER, a.id)).rejects.toThrow(refusal);
+    // A direct Spawn Gate inspect and reserve answer the same hold even when no limit is set.
     expect(await f.gateCall("activeCards.inspect.v1", { taskId: a.id, bbProjectId: "proj_example" })).toMatchObject({ status: "held", reasonCode: "project_active_card_launch_unresolved" });
     expect(await f.reserve(a.id)).toMatchObject({ status: "held", reasonCode: "project_active_card_launch_unresolved" });
     // Moving the card out of the project's open cards (closing it) leaves the hold counted in the project it was started in.

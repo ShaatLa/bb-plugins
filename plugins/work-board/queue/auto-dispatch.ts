@@ -330,7 +330,7 @@ async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: 
             if (queueAdmission(db, row.task_id, host.facts, host.verified).kind === "full") throw new AutoSelectionChanged("a paused card is coming back into the free slot", true);
           }
           return claimAutoUnassignedStart(db, {
-            taskId: row.task_id, args: freshArgs.args, setter: AUTO_ACTOR, parentThreadId: manager.manager, launchId, stay, hostId: refreshed.hostId,
+            taskId: row.task_id, args: freshArgs.args, setter: AUTO_ACTOR, parentThreadId: manager.manager, launchId, stay,
           });
         });
         publishTasksChanged(bb, row.task_id, projectId);
@@ -355,7 +355,7 @@ async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: 
                 state: "unknown",
                 error: att?.pendingReason ?? "Spawn Gate returned without completing lead attachment",
                 threadId: answer.result.threadId ?? att?.threadId ?? null,
-              }, AUTO_ACTOR, { quiet: true });
+              }, { quiet: true });
             } else if (current?.state === "unknown" && answer.result.threadId && !current.threadId) {
               bindAutoChild(db, current.id, answer.result.threadId);
             }
@@ -368,14 +368,14 @@ async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: 
             if (att && isUnresolved(att.state)) {
               recordOutcome(db, current.id, "launching", {
                 state: "unknown", error: answer.message, reasonCode: answer.reasonCode, threadId: att.threadId, pendingRefusalRetryable: answer.retryable,
-              }, AUTO_ACTOR, { quiet: true });
+              }, { quiet: true });
             } else {
               recordOutcome(db, current.id, "launching", {
                 state: "refused",
                 error: answer.message,
                 reasonCode: answer.reasonCode,
                 retryAfter: answer.retryable ? retryAtIso() : null,
-              }, AUTO_ACTOR, { quiet: true });
+              }, { quiet: true });
             }
           }
           return "retry";
@@ -386,19 +386,19 @@ async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: 
           const att = getAttemptByLaunch(db, launchId);
           if (current?.state === "launching") {
             if (att && isUnresolved(att.state)) {
-              recordOutcome(db, current.id, "launching", { state: "unknown", error: message, threadId: att.threadId }, AUTO_ACTOR, { quiet: true });
+              recordOutcome(db, current.id, "launching", { state: "unknown", error: message, threadId: att.threadId }, { quiet: true });
             } else if (att?.state === "released" && att.outcomeCause === "no_start") {
               const definite = isDefiniteRefusal(error);
               const retryable = !definite || isRetryableRefusal(error);
               recordOutcome(db, current.id, "launching", {
                 state: "refused", error: message, reasonCode: reasonCodeOf(message), retryAfter: retryable ? retryAtIso() : null,
-              }, AUTO_ACTOR, { quiet: true });
+              }, { quiet: true });
             } else if (isDefiniteRefusal(error)) {
               recordOutcome(db, current.id, "launching", {
                 state: "refused", error: message, reasonCode: reasonCodeOf(message), retryAfter: isRetryableRefusal(error) ? retryAtIso() : null,
-              }, AUTO_ACTOR, { quiet: true });
+              }, { quiet: true });
             } else {
-              recordOutcome(db, current.id, "launching", { state: "unknown", error: message }, AUTO_ACTOR, { quiet: true });
+              recordOutcome(db, current.id, "launching", { state: "unknown", error: message }, { quiet: true });
             }
           }
           return "retry";

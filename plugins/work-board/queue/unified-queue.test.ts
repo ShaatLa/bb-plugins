@@ -547,27 +547,36 @@ describe("ranks that shift when a card leaves for any reason", () => {
 describe("an agent or preset launch whose card changed stay", () => {
   const addAgentProject = (f: F) => { f.world.installed = false; };
 
-  it("does not spawn when the card is requeued while the environment is read after the claim, and keeps the replacement row", async () => {
+  it("does not spawn when the card is requeued while the slot is reserved after the claim, and keeps the replacement row", async () => {
     const f = fixture();
     addAgentProject(f);
     const s = f.card("S", "todo");
     await addLeadless(f, s);
-    // A preset with a managed worktree reads the default machine twice: before the dispatch, and again inside it, after the claim.
-    f.store.tasks.updatePreset(f.preset.id, { environmentKind: "new-worktree" });
-    let reads = 0, reached = false, release!: () => void;
+    // With a limit on, the dispatch reads the other cards' sessions on the host again, after the claim.
+    const holder = f.card("Holder", "in_progress");
+    f.store.tasks.upsertTaskThread({ taskId: holder.id, threadId: "thr_holder", presetName: "Existing thread", title: "Holder session", liveStatus: "idle", linkOrigin: "manual" });
+    f.db.prepare("INSERT INTO project_active_card_limits(project_id,card_limit,revision,updated_at) VALUES (?,3,1,?)").run(f.tracker.id, new Date().toISOString());
+    let release!: () => void, reached = false;
     const gate = new Promise<void>((resolve) => { release = resolve; });
-    f.harness.sdk.stub("system.config", async () => { reads++; if (reads === 2) { reached = true; await gate; } return { primaryHostId: "host_example" }; });
-    await f.schedule("+10m", f.viaPreset, MANAGER, s.id);
-    f.due(undefined, s.id);
-    const sweeping = f.sweep();
+    // Host samples are shared for about a second: the parent read that follows the claim moves the clock past that.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    onTestFinished(() => { vi.useRealTimers(); });
+    f.harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => {
+      if (f.start(s.id)?.state === "launching") vi.setSystemTime(Date.now() + 2_000);
+      return makeThreadResponse({ id: threadId, status: "idle" });
+    });
+    f.harness.sdk.stub("threads.list", async ({ threadIds }: { threadIds?: string[] }) => {
+      if (!reached && threadIds?.includes("thr_holder") && f.start(s.id)?.state === "launching") { reached = true; await gate; }
+      return (threadIds ?? []).map((id) => makeThreadResponse({ id, status: "idle" } as never));
+    });
+    const racing = f.call("startNow", { taskId: s.id, launch: f.viaAgent, actor: "thr_setter" });
+    racing.catch(() => undefined);
     await vi.waitFor(() => expect(reached).toBe(true));
     await f.call("queueRemove", { taskId: s.id, actor: MANAGER });
     await addLead(f, s, LEAD_A);
     release();
-    await sweeping;
+    expect((await racing).scheduledStart).toMatchObject({ state: "refused", error: expect.stringMatching(/changed in the queue while the start was prepared; nothing was started/) });
     expect(f.world.spawned).toHaveLength(0);
-    expect(f.start(s.id)).toMatchObject({ state: "refused" });
-    expect(f.start(s.id)!.error).toMatch(/changed in the queue while the start was prepared; nothing was started/);
     expect(queuedFor(f, s.id)).toBe(LEAD_A);
     expect(f.store.tasks.getTask(s.id)!.status).toBe("todo");
   });

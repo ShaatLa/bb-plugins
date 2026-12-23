@@ -8,7 +8,7 @@ import { isDoneIn } from "../db/status-sql";
 import { createOnceNotices, liveManager, type NoticeRow } from "../notices/once";
 import { resolveMode } from "../schedule/policy";
 import { startArgsSetting } from "../schedule/service";
-import { activeStart } from "../schedule/store";
+import { activeStart, resolveCommand, type StartState } from "../schedule/store";
 import { formatStartTime, joinArgs, splitArgs } from "../schedule/when";
 import { errorMessage } from "../shared/errors";
 import { isClosedStatus } from "../shared/workflow-policy";
@@ -38,7 +38,7 @@ const SKIP_ADVICE: Record<string, string> = {
 
 export interface StartQueueCard {
   taskId: string; key: string; title: string; status: string; position: number; stayId: string | null;
-  blockedBy: { key: string; status: string }[]; scheduledAt: string | null;
+  blockedBy: { key: string; status: string }[]; startState: StartState | null;
 }
 
 /** The change that put the card into the queue (the start queue unless `owner` is an executor thread) now: a reorder keeps it, leaving and coming back makes a new one. */
@@ -56,18 +56,22 @@ export function queueCards(db: Database, projectId: string, owner: string): Star
      WHERE d.task_id=? AND NOT ${isDoneIn("t")} ORDER BY p.prefix, t.number`);
   return rows.map((row) => ({
     taskId: row.task_id, key: row.key, title: row.title, status: row.status, position: row.position, stayId: stayOf(db, row.task_id, owner),
-    blockedBy: blockers.all(row.task_id), scheduledAt: activeStart(db, row.task_id)?.startAt ?? null,
+    blockedBy: blockers.all(row.task_id), startState: activeStart(db, row.task_id)?.state ?? null,
   }));
 }
 
-/** The first card with every predecessor Done, and no active scheduled start; the others keep their place and show why they wait. */
-export const startQueueHead = (cards: readonly StartQueueCard[]) => cards.find((card) => !card.blockedBy.length && !card.scheduledAt);
+/** The first card with every predecessor Done, and no unfinished or unresolved start; the others keep their place and show why they wait. */
+export const startQueueHead = (cards: readonly StartQueueCard[]) => cards.find((card) => !card.blockedBy.length && !card.startState);
 
-export type WaitingReason = "blocked" | "scheduled" | "behind_head" | "project_limit" | "capacity_full" | "capacity_unknown" | "no_manager" | "no_live_manager" | "ready" | "reminding" | "reminder_failed" | "reminded" | "reminder_unconfirmed" | "reminder_on_card" | "auto_start" | "auto_launching" | "auto_retry_wait" | "auto_refused" | "auto_reconcile" | "auto_manager_wait" | "auto_gate_wait" | "auto_skipped" | "delivery_held";
+export type WaitingReason = "blocked" | "start_unresolved" | "behind_head" | "project_limit" | "capacity_full" | "capacity_unknown" | "no_manager" | "no_live_manager" | "ready" | "reminding" | "reminder_failed" | "reminded" | "reminder_unconfirmed" | "reminder_on_card" | "auto_start" | "auto_launching" | "auto_retry_wait" | "auto_refused" | "auto_reconcile" | "auto_manager_wait" | "auto_gate_wait" | "auto_skipped" | "delivery_held";
 export interface Waiting { reason: WaitingReason; detail: string; readAt?: string; blockers?: StartQueueCard["blockedBy"] }
 
 function blockedWaiting(blockers: StartQueueCard["blockedBy"]): Waiting {
   return { reason: "blocked", detail: `blocked by ${blockers.map((blocker) => `${blocker.key} (${blocker.status})`).join(", ")}`, blockers };
+}
+
+function unresolvedWaiting(card: StartQueueCard): Waiting {
+  return { reason: "start_unresolved", detail: card.startState === "unknown" ? `the outcome of its start is unknown; check the project's threads, then ${resolveCommand(card.key)}` : "a start of this card is in progress" };
 }
 
 interface ReminderState { created_at: string; state: string; attempts: number; last_error: string | null }
@@ -109,7 +113,7 @@ export async function startQueueWaiting(bb: BbPluginApi, projectId: string, stor
     for (const card of cards) {
       if (result.has(card.taskId)) continue;
       if (card.blockedBy.length) result.set(card.taskId, blockedWaiting(card.blockedBy));
-      else if (card.scheduledAt) result.set(card.taskId, { reason: "scheduled", detail: `scheduled for ${formatStartTime(card.scheduledAt)}: it starts in a new session then` });
+      else if (card.startState) result.set(card.taskId, unresolvedWaiting(card));
       else if (head && card.taskId !== head.taskId) result.set(card.taskId, { reason: "behind_head", detail: `waiting behind ${head.key}` });
     }
     if (!head || result.has(head.taskId)) return result;
@@ -163,7 +167,7 @@ export async function startQueueWaiting(bb: BbPluginApi, projectId: string, stor
     const skip = unassignedCandidateSkip(db, card.taskId, { nowMs });
     if (skip) {
       if (card.blockedBy.length) result.set(card.taskId, blockedWaiting(card.blockedBy));
-      else if (card.scheduledAt) result.set(card.taskId, { reason: "scheduled", detail: `scheduled for ${formatStartTime(card.scheduledAt)}: it starts in a new session then` });
+      else if (card.startState) result.set(card.taskId, unresolvedWaiting(card));
       else result.set(card.taskId, { reason: "auto_skipped", detail: `not started automatically: ${skip}${SKIP_ADVICE[skip] ?? ""}` });
       // Even if a skipped card has an unresolved auto attempt (e.g., it was closed/paused during reconciliation), keep the reconciliation hold visible.
       const hold = unassignedHeadHold(db, card.taskId, card.stayId, nowMs);
@@ -255,12 +259,12 @@ export async function queueWaitingFor(bb: BbPluginApi, taskIds: readonly string[
 // --- Executor queues: the first card, when it can start, and why each waits ---
 
 /**
- * The first card of an executor queue when it can start: not started, every predecessor Done, no scheduled start, and no start to a session
+ * The first card of an executor queue when it can start: not started, every predecessor Done, no unresolved start, and no start to a session
  * sent or in flight in this stay. Only the first card may be in work, so no other card is ever the head.
  */
 export function executorHead(db: Database, projectId: string, threadId: string): StartQueueCard | undefined {
   const first = queueCards(db, projectId, threadId)[0];
-  if (!first || first.blockedBy.length || first.scheduledAt || queuePhase(zoneOf(db, projectId), first.status) !== "pre") return undefined;
+  if (!first || first.blockedBy.length || first.startState || queuePhase(zoneOf(db, projectId), first.status) !== "pre") return undefined;
   return startedInStay(db, first) ? undefined : first;
 }
 const startedInStay = (db: Database, card: StartQueueCard) =>
@@ -281,7 +285,7 @@ export async function executorQueueWaiting(bb: BbPluginApi, projectId: string, s
     for (const [index, card] of cards.entries()) {
       if (index === 0 && queuePhase(zoneOf(db, projectId), card.status) !== "pre") continue;
       if (card.blockedBy.length) result.set(card.taskId, blockedWaiting(card.blockedBy));
-      else if (card.scheduledAt) result.set(card.taskId, { reason: "scheduled", detail: `scheduled for ${formatStartTime(card.scheduledAt)}: it starts in a new session then` });
+      else if (card.startState) result.set(card.taskId, unresolvedWaiting(card));
       else if (index > 0) result.set(card.taskId, { reason: "behind_head", detail: `waiting behind ${first.key}` });
     }
     const held = cards.map((card) => unsettledQueueDelivery(db, card.taskId)).find((delivery) => delivery?.state === "sent" && delivery.hold === "open");

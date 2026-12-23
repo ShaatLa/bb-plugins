@@ -6,7 +6,6 @@ import { sweepStartQueues } from "../queue/start-queue";
 import { sweepReturns } from "../queue/auto-dispatch";
 import { pruneReturns } from "../pause/returners";
 import { PolicyReadError, resolveMode } from "../schedule/policy";
-import { sweepScheduledStarts } from "../schedule/service";
 import { errorMessage } from "../shared/errors";
 import { holdText } from "./admission";
 import { readGateCapability } from "./gate";
@@ -35,12 +34,11 @@ export async function enablement(bb: BbPluginApi, store: TasksApiStore, projectI
   }
 }
 
-/** Wakes ordinary queue evaluation: a raised or removed limit frees slots, and the start queue and scheduled starts look again at once. */
+/** Wakes ordinary queue evaluation: a raised or removed limit frees slots, and the start queue looks again at once. */
 export function wakeQueues(bb: BbPluginApi, store: TasksApiStore): void {
   // Paused cards that wait for a slot come first; their pass runs before the queue's own.
   void sweepReturns(bb, store);
   void sweepStartQueues(bb, (projectId, taskId) => publishTasksChanged(bb, taskId, projectId), Date.now, store);
-  void sweepScheduledStarts(bb, store);
 }
 
 /**

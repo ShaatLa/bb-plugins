@@ -1,8 +1,8 @@
 import { vi } from "vitest";
 import { setup } from "../attention/fixtures";
 import { registerTasksCli } from "../cli";
-import { sweepScheduledStarts } from "./service";
-import { currentStart, listLog } from "./store";
+import { recoverScheduledStarts, sweepScheduledStarts } from "./service";
+import { claimManualStart, currentStart, getStart, type Launch } from "./store";
 
 export const MINUTE = 60_000;
 export const fixtures: { dispose: () => unknown }[] = [];
@@ -32,6 +32,7 @@ export function fixture() {
     /** The model catalog `providers.models` answers with; `fail` throws instead. */
     catalog: {
       fail: undefined as Error | undefined, calls: [] as Record<string, unknown>[],
+      onCall: undefined as (() => void) | undefined,
       available: true, modelLoadError: null as { code: string; detail: string | null; providerId: string } | null, ceiling: "full" as "accept-edits" | "auto" | "full",
       permissionModes: ["accept-edits", "auto", "full"], reasoningDiscovery: "known" as "known" | "unknown",
     },
@@ -71,6 +72,7 @@ export function fixture() {
   });
   f.harness.sdk.stub("providers.models", async (args: Record<string, unknown>) => {
     world.catalog.calls.push(args);
+    world.catalog.onCall?.();
     if (world.catalog.fail) throw world.catalog.fail;
     const { available, modelLoadError, ceiling, permissionModes, reasoningDiscovery } = world.catalog;
     return {
@@ -92,27 +94,35 @@ export function fixture() {
   const task = f.card("Example", "todo");
   const preset = store.tasks.createPreset({ name: "Night worker", providerId: "claude-code", modelId: "claude-sonnet-5", reasoningLevel: "high", serviceTier: null, permissionMode: "full", environmentKind: "project-default", baseBranch: null, machineId: null, instructions: "", builtin: false });
   const gate = { kind: "gate" as const, args: ["--card", "{key}", "--role", "impl"] };
-  const viaPreset = { kind: "preset" as const, presetId: preset.id };
   const viaAgent = { kind: "agent" as const, providerId: "codex", model: "gpt-5", reasoningLevel: "high" };
-  const schedule = (at = "+10m", launch: Record<string, unknown> = gate, actor = "thr_setter", taskId = task.id) => f.call("scheduleStart", { taskId, at, launch, actor });
-  /** The card's current start as `getScheduledStart` answers it (state, thread, parent, error, reason, policy error, manual; null once canceled or when there is none). */
+  const startNow = (launch: Record<string, unknown> = gate, actor = "thr_setter", taskId = task.id) => f.call("startNow", { taskId, launch, actor });
+  /** A start whose outcome a restart lost: claimed, never launched, then recovered as `unknown`. */
+  const unknownStart = ({ taskId = task.id, actor = "thr_setter", launch = { mode: "spawn_gate", args: ["--card", task.key] } as Launch } = {}) => {
+    const claimed = claimManualStart(db, { taskId, launch, setter: actor, parentThreadId: actor });
+    recoverScheduledStarts(db);
+    return getStart(db, claimed.id)!;
+  };
+  /** A row an earlier version left waiting for its time: nothing creates one any more. */
+  const pendingSchedule = (taskId = task.id, id = `pending_${taskId}`) => {
+    const at = new Date().toISOString();
+    db.prepare("INSERT INTO scheduled_starts(id,task_id,project_id,start_at,mode,builder_args,setter,state,parent_thread_id,created_at,updated_at) VALUES (?,?,?,'2030-01-01T00:00:00.000Z','spawn_gate','[]','thr_setter','scheduled','thr_setter',?,?)")
+      .run(id, taskId, f.tracker.id, at, at);
+    return id;
+  };
+  /** The card's current start as `getScheduledStart` answers it (state, thread, parent, error, reason, manual; null once canceled or when there is none). */
   const info = async (taskId = task.id) => (await f.call("getScheduledStart", { taskId })).scheduledStart;
   /** The store's own read of the card's current start (the record `getScheduledStart` is built from): it also has the canceled state, the launch id, the attempt time and the attached flag, which the public answer leaves out. */
   const start = (taskId = task.id) => currentStart(db, taskId);
-  /** The start log of the card (`listScheduledStartLog`, oldest first): the event names. */
-  const events = (taskId = task.id) => listLog(db, { taskId, limit: 1000 }).map((entry) => entry.event as string);
   /** The card's system comments whose body matches a SQL-LIKE style pattern (`%` wildcards, case-insensitive), read through the store. */
-  const comments = (pattern = "%tart%") => {
+  const comments = (pattern = "%tart%", taskId = task.id) => {
     const parts = pattern.toLowerCase().split("%");
     const matches = (body: string) => { let at = 0; const text = body.toLowerCase(); for (const [index, part] of parts.entries()) { const found = text.indexOf(part, at); if (found < 0 || (index === 0 && !pattern.startsWith("%") && found !== 0)) return false; at = found + part.length; } return pattern.endsWith("%") || text.endsWith(parts.at(-1)!); };
-    return store.tasks.listComments(task.id).filter((comment) => comment.kind === "system" && matches(comment.body)).map((comment) => comment.body);
+    return store.tasks.listComments(taskId).filter((comment) => comment.kind === "system" && matches(comment.body)).map((comment) => comment.body);
   };
-  const to = (threadId: string) => threads.requests.filter((request) => request.threadId === threadId && request.text.includes("scheduled start")).map((request) => request.text);
+  /** The start notices a thread received. */
+  const to = (threadId: string) => threads.requests.filter((request) => request.threadId === threadId && request.text.includes("The start of")).map((request) => request.text);
   const sweep = () => sweepScheduledStarts(bb, store);
-  /** Moves a stored start into the past (or to `at`) so the next sweep finds it due, as the clock would. */
-  const due = (at = "2000-01-01T00:00:00.000Z", taskId = task.id) => db.prepare("UPDATE scheduled_starts SET start_at=? WHERE task_id=? AND state='scheduled'").run(at, taskId);
   /** Runs `bb work-board <args>` as thread `thr_setter` unless `env` says otherwise. */
   const run = (args: string[], env: Record<string, string> = {}) => { Object.assign(process.env, { BB_THREAD_ID: "thr_setter", ...env }); return f.harness.runCli(args); };
-  return { ...f, run, task, preset, gate, viaPreset, viaAgent, world, schedule, info, start, events, comments, to, sweep, due };
+  return { ...f, run, task, preset, gate, viaAgent, world, startNow, unknownStart, pendingSchedule, info, start, comments, to, sweep };
 }
-

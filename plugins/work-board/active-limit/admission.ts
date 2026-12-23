@@ -16,7 +16,7 @@ type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 export const LIMIT_CODE = ACTIVE_CARD_LIMIT_CODE;
 
 /** Where a start came from, as the audit names it. */
-export type AdmissionPath = "manual start" | "scheduled start" | "queue start" | "delegate" | "existing thread" | "attach" | "role change";
+export type AdmissionPath = "manual start" | "queue start" | "delegate" | "existing thread" | "attach" | "role change";
 
 export class ProjectLimitRefusal extends PluginCliError {
   constructor(readonly key: string, readonly occupied: number, readonly limit: number, readonly what: "start" | "resume" = "start", readonly unproven = false, blocker?: UnresolvedDiagnostic) {
@@ -102,7 +102,7 @@ export function admit(db: Database, input: { taskId: string; path: AdmissionPath
   const card = cardOf(db, input.taskId)!;
   // A fresh launch never reuses or settles another launch's reservation: no call carries a durable attempt id, so the same card, path or session proves nothing.
   // Both hold stores are checked: a Work Board start never begins beside an unresolved Spawn Gate attempt of the card, and the reverse holds in the gate's own admission.
-  const launching = input.reserve || input.path === "manual start" || input.path === "scheduled start" || input.path === "queue start";
+  const launching = input.reserve || input.path === "manual start" || input.path === "queue start";
   // An ordinary launch of a card whose queue delivery is unsettled is refused even when the card already holds a slot; the exact queue attempt making its own send is the one exemption.
   if (input.reserve) assertNoUnsettledDelivery(db, input.taskId, input.exceptQueueStart);
   const local = input.reserve ? openReservationOf(db, input.taskId) : undefined;
@@ -171,7 +171,7 @@ export async function readFactsIfLimited(bb: BbPluginApi, store: TasksApiStore, 
 
 /**
  * `inspectAdmission` for a new start from the queue: paused cards that are ready, or may be ready by a clear not yet settled, hold the slots they would take, so the queue never overtakes them.
- * Manual and scheduled starts do not ask this.
+ * A manual start does not ask this.
  */
 export function queueAdmission(db: Database, taskId: string, facts?: WorkFacts, verified?: boolean, options: { ignoreLaunchId?: string } = {}): Admission & { returning: Returner[] } {
   const card = cardOf(db, taskId);
@@ -201,32 +201,6 @@ export function queueHoldText(hold: QueueHold): string {
   const base = holdText(hold.occupied, hold.limit, hold.unproven);
   const [first, ...rest] = hold.returning ?? [];
   return first ? `${base}; held for returning ${first.key} (${first.kind})${rest.length ? ` +${rest.length}` : ""}` : base;
-}
-
-/**
- * An automated start (a due scheduled start, a queue head's reminder) asks whether it may go now. At the limit it is held, with no attempt spent, and the hold is written once
- * while its cause stays the same; when it is let through after a hold that is an automatic resume. Returns the hold text, or null.
- */
-export function automatedHold(db: Database, input: { taskId: string; path: AdmissionPath; actor: string; facts?: WorkFacts | undefined; verified?: boolean | undefined }): string | null {
-  const result = inspectAdmission(db, input.taskId, input.facts, input.verified);
-  const gate = openGateAttemptOf(db, input.taskId);
-  if (gate) {
-    const card = cardOf(db, input.taskId);
-    if (card) recordAudit(db, { projectId: card.project_id, taskId: input.taskId, taskKey: card.key, path: input.path, actor: input.actor, outcome: "held", occupancy: null, limit: getLimit(db, card.project_id).limit, cause: `a Spawn Gate launch of this card is ${gate.state} (${gate.reservationId}); the start waits`, dedupe: `gate:${gate.reservationId}:${gate.state}` });
-    return `project_active_card_launch_unresolved: a Spawn Gate launch of this card is ${gate.state}, so this start waits`;
-  }
-  if (result.kind === "off" || result.kind === "exempt" || result.kind === "holds") return null;
-  const card = cardOf(db, input.taskId)!;
-  const base = { projectId: card.project_id, taskId: input.taskId, taskKey: card.key, path: input.path, actor: input.actor };
-  if (result.kind === "full" || result.kind === "unproven") {
-    const blocker = result.kind === "unproven" ? result.occupancy.unresolved[0] : undefined;
-    const text = `${holdText(result.occupancy.count, result.limit, result.kind === "unproven")}${blocker ? `; ${diagnosticText(blocker)}` : ""}`;
-    recordAudit(db, { ...base, outcome: "held", occupancy: result.occupancy.count, limit: result.limit, cause: `${text}; waits without spending an attempt`, dedupe: result.kind === "full" ? `${result.limit}` : `proof:${result.limit}:${result.occupancy.count}:${blocker?.taskId}:${blocker?.threadId}:${blocker?.reasonCode}` });
-    return `${LIMIT_CODE}: ${text}`;
-  }
-  const last = db.prepare<[string], { outcome: string }>("SELECT outcome FROM active_card_audit WHERE task_id=? ORDER BY id DESC LIMIT 1").get(input.taskId);
-  recordAudit(db, { ...base, outcome: last?.outcome === "held" ? "resumed" : "admitted", occupancy: result.occupancy.count + 1, limit: getLimit(db, card.project_id).limit, cause: last?.outcome === "held" ? "a slot freed: the held start goes ahead" : "slot taken by the start" });
-  return null;
 }
 
 /** The roles that start work on a card: the lead, the builder roles, and the roles the project names as executor holders. */

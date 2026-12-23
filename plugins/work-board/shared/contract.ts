@@ -1086,7 +1086,7 @@ const planReviewResultSchema = z.discriminatedUnion("ok", [
 
 /** Why a queued card is not started yet; computed when read, never stored. `readAt` is when the capacity behind it was read. */
 export const queueWaitingSchema = z.object({
-  reason: z.enum(["blocked", "scheduled", "behind_head", "project_limit", "capacity_full", "capacity_unknown", "no_manager", "no_live_manager", "ready", "reminding", "reminder_failed", "reminded", "reminder_unconfirmed", "reminder_on_card", "auto_start", "auto_launching", "auto_retry_wait", "auto_refused", "auto_reconcile", "auto_manager_wait", "auto_gate_wait", "auto_skipped", "delivery_held"]),
+  reason: z.enum(["blocked", "start_unresolved", "behind_head", "project_limit", "capacity_full", "capacity_unknown", "no_manager", "no_live_manager", "ready", "reminding", "reminder_failed", "reminded", "reminder_unconfirmed", "reminder_on_card", "auto_start", "auto_launching", "auto_retry_wait", "auto_refused", "auto_reconcile", "auto_manager_wait", "auto_gate_wait", "auto_skipped", "delivery_held"]),
   detail: z.string(), readAt: z.string().optional(),
   blockers: z.array(z.object({ key: z.string(), status: z.string() }).strict()).optional(),
 }).strict();
@@ -1105,29 +1105,27 @@ export const startAgentSchema = z.object({
   providerId: nonBlankStringSchema, model: nonBlankStringSchema, reasoningLevel: nonBlankStringSchema.optional(), serviceTier: nonBlankStringSchema.optional(), permissionMode: presetPermissionModeSchema.optional(),
 }).strict();
 export type StartAgent = z.infer<typeof startAgentSchema>;
-/** A card's scheduled start (schedule/): a time and what launches at it. */
+/** A card's start (schedule/): what was launched and how it went. */
 export const scheduledStartSchema = z.object({
   id: z.string(), taskId: idSchema, at: z.string(), mode: z.enum(["spawn_gate", "preset"]),
-  state: z.enum(["scheduled", "launching", "launched", "refused", "unknown", "canceled"]),
-  setter: z.string(), manual: z.boolean().optional(), builderArgs: z.array(z.string()).optional(), presetId: z.string().optional(), presetName: z.string().optional(), agent: startAgentSchema.optional(), brief: z.string().optional(),
-  threadId: z.string().optional(), parentThreadId: z.string().optional(), error: z.string().optional(), reasonCode: z.string().optional(), policyError: z.string().optional(),
+  state: z.enum(["launching", "launched", "refused", "unknown", "canceled"]),
+  setter: z.string(), manual: z.boolean().optional(), builderArgs: z.array(z.string()).optional(), agent: startAgentSchema.optional(), brief: z.string().optional(),
+  threadId: z.string().optional(), parentThreadId: z.string().optional(), error: z.string().optional(), reasonCode: z.string().optional(),
 }).strict();
 /** What the card JSON and the board chips carry of it. */
 export const cardScheduledStartSchema = z.object({
-  at: z.string(), mode: z.enum(["spawn_gate", "preset"]), state: z.enum(["scheduled", "launching", "launched", "refused", "unknown", "canceled"]),
+  at: z.string(), mode: z.enum(["spawn_gate", "preset"]), state: z.enum(["launching", "launched", "refused", "unknown", "canceled"]),
   setter: z.string(), manual: z.boolean().optional(), agent: startAgentSchema.optional(), threadId: z.string().optional(), error: z.string().optional(),
 }).strict();
 const startLaunchInputSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("gate"), args: z.array(z.string()).max(64).optional() }).strict(),
-  z.object({ kind: z.literal("preset"), presetId: idSchema, brief: z.string().max(20_000).optional() }).strict(),
   z.object({ kind: z.literal("agent"), brief: z.string().max(20_000).optional(), ...startAgentSchema.shape }).strict(),
 ]);
-/** A start now launches through Spawn Gate's builder or an agent (a preset is only for a scheduled start), or, for the first card of an executor queue, sends the card to that session (`thread`, no arguments). */
-const startNowLaunchSchema = z.discriminatedUnion("kind", [startLaunchInputSchema.options[0], startLaunchInputSchema.options[2], z.object({ kind: z.literal("thread") }).strict()]);
+/** A start now launches through Spawn Gate's builder or an agent, or, for the first card of an executor queue, sends the card to that session (`thread`, no arguments). */
+const startNowLaunchSchema = z.discriminatedUnion("kind", [startLaunchInputSchema.options[0], startLaunchInputSchema.options[1], z.object({ kind: z.literal("thread") }).strict()]);
 /** A manual start of a queued card to its executor session: `sent`, a definite `failed`, or an `unknown` outcome that only a person resolves. */
 export const queueStartSchema = z.object({ id: z.string(), taskId: idSchema, threadId: z.string(), state: z.enum(["sending", "sent", "failed", "unknown"]), error: z.string().optional() }).strict();
 export type QueueStartInfo = z.infer<typeof queueStartSchema>;
-const startLogRowSchema = z.object({ id: z.number().int(), taskId: z.string().nullable(), taskKey: z.string().nullable(), projectId: z.string().nullable(), startId: z.string().nullable(), at: z.string(), event: z.string(), actor: z.string().nullable(), detail: z.record(z.string(), z.unknown()) }).strict();
 const scheduleResultSchema = z.object({ scheduledStart: scheduledStartSchema }).strict();
 
 /** A UTC instant exactly as `toISOString` writes it, so the text compares like the stored times. Never throws on a malformed value. */
@@ -1212,12 +1210,12 @@ export const tasksRpcContract = {
     input: z.object({ projectId: idSchema, mode: z.enum(["off", "on"], { error: (issue) => (issue.input === "trial" ? "trial was removed; use on or off" : undefined) }) }).strict(),
     output: z.object({ mode: z.enum(["off", "on"]) }).strict(),
   },
-  // A card's scheduled start: at its time Work Board launches the session (Spawn Gate's start, or a preset). `actor` is a thread id, or `owner` from the app.
-  scheduleStart: {
-    input: z.object({ taskId: idSchema, at: z.string().min(1), launch: startLaunchInputSchema, actor: z.string().min(1) }).strict(),
-    output: scheduleResultSchema,
-  },
-  // Start now: validates the launch, then runs a start due this moment through the same launch path; the answer is the start's final state.
+  // Scheduled card starts were removed: these four refuse whatever they are sent, with what to use instead.
+  scheduleStart: { input: z.looseObject({}), output: z.never() },
+  changeScheduledStart: { input: z.looseObject({}), output: z.never() },
+  cancelScheduledStart: { input: z.looseObject({}), output: z.never() },
+  listScheduledStartLog: { input: z.looseObject({}), output: z.never() },
+  // Start now: validates the launch, then launches at once; the answer is the start's final state.
   startNow: {
     input: z.object({ taskId: idSchema, launch: startNowLaunchSchema, actor: z.string().min(1) }).strict(),
     output: z.union([scheduleResultSchema, z.object({ queueStart: queueStartSchema }).strict()]),
@@ -1226,14 +1224,6 @@ export const tasksRpcContract = {
   resolveQueueStart: {
     input: z.object({ taskId: idSchema, outcome: z.enum(["sent", "not-sent"]), actor: z.string().min(1) }).strict(),
     output: z.object({ queueStart: queueStartSchema }).strict(),
-  },
-  changeScheduledStart: {
-    input: z.object({ taskId: idSchema, at: z.string().min(1).optional(), launch: startLaunchInputSchema.optional(), actor: z.string().min(1) }).strict(),
-    output: scheduleResultSchema,
-  },
-  cancelScheduledStart: {
-    input: z.object({ taskId: idSchema, reason: z.string().max(300).optional(), actor: z.string().min(1) }).strict(),
-    output: scheduleResultSchema,
   },
   resolveScheduledStart: {
     input: z.object({ taskId: idSchema, launchedThreadId: z.string().startsWith("thr_").optional(), stoppedThreadId: z.string().startsWith("thr_").optional(), notLaunched: z.boolean().optional(), actor: z.string().min(1) }).strict()
@@ -1247,16 +1237,12 @@ export const tasksRpcContract = {
   // What a start form needs: how the project's sessions launch (null when the policy could not be read) and the defaults.
   scheduleOptions: {
     input: z.object({ projectId: idSchema }).strict(),
-    output: z.object({ mode: z.enum(["spawn_gate", "preset"]).nullable(), error: z.string().optional(), defaultArgs: z.string(), presets: z.array(z.object({ id: z.string(), name: z.string() }).strict()) }).strict(),
+    output: z.object({ mode: z.enum(["spawn_gate", "preset"]).nullable(), error: z.string().optional(), defaultArgs: z.string() }).strict(),
   },
   // The dry run of a start form's Check button; a refusal is the answer, not a failure.
   checkScheduledStart: {
     input: z.object({ taskId: idSchema, launch: startLaunchInputSchema, actor: z.string().min(1) }).strict(),
     output: z.object({ ok: z.boolean(), mode: z.enum(["spawn_gate", "preset"]).optional(), error: z.string().optional(), reasonCode: z.string().optional() }).strict(),
-  },
-  listScheduledStartLog: {
-    input: z.object({ taskId: idSchema.optional(), projectId: idSchema.optional(), limit: z.number().int().min(1).max(1000).optional() }).strict().refine((value) => value.taskId || value.projectId, "taskId or projectId is required"),
-    output: z.object({ events: z.array(startLogRowSchema) }).strict(),
   },
   pauseTask: {
     input: z.object({ taskId: idSchema, reason: z.string().trim().min(1).max(300), durationMs: z.number().int().min(60000), actor: z.string().min(1) }).strict(),

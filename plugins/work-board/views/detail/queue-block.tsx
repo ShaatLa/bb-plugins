@@ -34,7 +34,7 @@ export function QueueBlock({ taskId, projectId, queue }: { taskId: string; proje
   const total = entries.data?.length;
   const entry = entries.data?.find((item) => item.taskId === taskId);
   const waiting = entry?.waiting ?? queue?.waiting;
-  const startsHere = queue?.kind === "executor" && isCurrent(queue) && waiting && waiting.reason !== "blocked" && waiting.reason !== "scheduled";
+  const startsHere = queue?.kind === "executor" && isCurrent(queue) && waiting && waiting.reason !== "blocked" && waiting.reason !== "start_unresolved";
   return (
     <section aria-label="Queue" className="mb-2 rounded-md border border-border px-3 py-2 text-xs">
       <div className="flex items-center gap-2">

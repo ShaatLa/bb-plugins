@@ -34,7 +34,6 @@ export function unassignedCandidateSkip(db: Database, taskId: string, options: {
   if (db.prepare<[string, string], { one: number }>("SELECT 1 AS one FROM task_pauses WHERE task_id=? AND applied=1 AND signal<>'held' AND (until IS NULL OR until>?) LIMIT 1").get(taskId, new Date(nowMs).toISOString())) return "the card is paused";
   if (db.prepare<[string], { one: number }>(`SELECT 1 AS one FROM task_questions q WHERE q.task_id=? AND ${UNANSWERED_QUESTION}`).get(taskId)) return "the card waits for a decision";
   if (db.prepare<[string], { one: number }>(`SELECT 1 AS one FROM tasks t WHERE t.id=? AND ${CRITICAL_WAITING}`).get(taskId)) return "the card waits for an owner decision";
-  if (db.prepare<[string], { one: number }>("SELECT 1 AS one FROM scheduled_starts WHERE task_id=? AND state='scheduled' LIMIT 1").get(taskId)) return "the card is scheduled for another start";
   return null;
 }
 
@@ -85,7 +84,7 @@ export function unassignedHeadHold(db: Database, taskId: string, stay: string | 
 
 /**
  * Why a card may not be started automatically right now, from Work Board's own records; null when nothing holds it back. Every check here is one the manual Start makes (queue phase, closure,
- * blockers, a scheduled start, an unresolved or already sent start) plus the two an automatic start adds: an applied pause and an open owner question.
+ * blockers, an unresolved or already sent start) plus the two an automatic start adds: an applied pause and an open owner question.
  */
 export function autoCardBlock(db: Database, taskId: string, options: { nowMs?: number } = {}): string | null {
   const nowMs = options.nowMs ?? Date.now();
@@ -96,7 +95,7 @@ export function autoCardBlock(db: Database, taskId: string, options: { nowMs?: n
   if (queuePhase(zoneOf(db, card.projectId), status) !== "pre") return "the card is already in work";
   if (unfinishedPredecessors(db, taskId).length) return "the card is blocked by an unfinished predecessor";
   const scheduled = activeStart(db, taskId);
-  if (scheduled) return "the card has a scheduled or unresolved start";
+  if (scheduled) return "the card has an unfinished or unresolved start";
   if (unsettledQueueDelivery(db, taskId)) return "a start of the card to a session is not settled";
   const stay = currentStay(db, taskId)?.stay;
   // A send of this very stay that definitely failed before anything was delivered is not tried again at once: it is tried again after a pause or in a new stay.

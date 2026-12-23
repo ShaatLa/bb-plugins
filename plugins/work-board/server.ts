@@ -40,6 +40,7 @@ import { registerCloseGrantTool } from "./active-limit/resolution/grant-tool";
 import { onThreadFailed, onThreadGone } from "./structured/oracle";
 import { registerOracleAnswerTool } from "./structured/oracle-tool";
 import { recoverScheduledStarts, sweepScheduledStarts } from "./schedule/service";
+import { cancelPendingSchedules } from "./schedule/store";
 import { samplePauses } from "./pause/sample";
 import { syncCapacityWaits } from "./attention/capacity-wait";
 import pkg from "./package.json" with { type: "json" };
@@ -65,6 +66,9 @@ export default async function plugin(bb: BbPluginApi) {
   // An interrupted send may have reached the lead. Do not retry an ambiguous delivery.
   bb.storage.database().prepare("UPDATE decision_deliveries SET payload=json_set(payload,'$.outcome','failed','$.reason','Delivery unconfirmed after restart') WHERE json_extract(payload,'$.outcome')='pending'").run();
   repairExemptPlanDebt(bb.storage.database());
+  // Before anything sweeps a queue or a start: a pending scheduled start is cancelled, never launched.
+  const unscheduled = cancelPendingSchedules(bb.storage.database());
+  if (unscheduled) bb.log.warn(`${unscheduled} pending scheduled start(s) were cancelled: Work Board no longer starts cards on a schedule`);
   await migrateSettings(bb);
   await registerGlobalSettings(bb, () => {
     bb.realtime.publish("badge:changed", {});
@@ -119,9 +123,9 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   bb.background.schedule("git-pr-sync", "* * * * *", () => gitSyncService(bb, store).runDue());
-  // A card's scheduled start: a launch a restart interrupted is unknown (never relaunched), then a pass at startup and one a minute.
+  // Card starts: a launch a restart interrupted is unknown (never relaunched), then a pass at startup and one a minute attaches and notifies.
   const interrupted = recoverScheduledStarts(bb.storage.database());
-  if (interrupted) bb.log.warn(`${interrupted} scheduled start(s) were interrupted by a restart; their outcome is unknown and they are not launched again`);
+  if (interrupted) bb.log.warn(`${interrupted} start(s) were interrupted by a restart; their outcome is unknown and they are not launched again`);
   void sweepScheduledStarts(bb, store);
   bb.background.schedule("scheduled-starts", "* * * * *", () => sweepScheduledStarts(bb, store));
   bb.background.schedule("active-card-limits", "* * * * *", () => sweepActiveLimits(bb, store));

@@ -130,3 +130,16 @@ describe("closed New task / New project dialogs", () => {
     expect(creates[0]!.projectId).toBe(ID_B);
   });
 });
+
+describe("the New task form", () => {
+  it("offers no timed start and reads no launch options", async () => {
+    const calls: string[] = [];
+    const slot = renderSlot(app.navPanels[0]!, { subPath: ID_A }, { rpc: rpcWith({}, calls) });
+    fireEvent.click((await slot.findAllByRole("button", { name: /New task/ }))[0]!);
+    fireEvent.click(await slot.findByRole("button", { name: /^Task\b/ }));
+    await slot.findByRole("checkbox", { name: "Create more" });
+    expect(slot.queryByRole("checkbox", { name: "Start later" })).toBeNull();
+    expect(slot.queryByLabelText("Start time")).toBeNull();
+    expect(calls).not.toContain("scheduleOptions");
+  });
+});

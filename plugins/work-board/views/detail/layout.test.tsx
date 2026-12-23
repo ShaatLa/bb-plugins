@@ -77,7 +77,7 @@ describe("task view layout", () => {
     const paused = await slot.findByRole("region", { name: "Paused" });
     // Each empty section is a header with its icon on the right, and a muted None below.
     expect(within(queue).getByRole("button", { name: "Add to queue" }).title).toBe("Add to queue");
-    expect(within(start).getByRole("button", { name: "Schedule a start" }).title).toBe("Schedule a start");
+    expect(within(start).getByRole("button", { name: "Start now" }).title).toBe("Start now");
     for (const section of [queue, start]) expect(within(section).getAllByText("None")).toHaveLength(1);
     expect(slot.getAllByRole("button", { name: "Add to queue" })).toHaveLength(1);
     expect(activity.compareDocumentPosition(sessions) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
@@ -121,7 +121,7 @@ describe("task view layout", () => {
     expect(slot.queryByRole("region", { name: "Queue" })).toBeNull();
     expect(slot.queryByRole("region", { name: "Start" })).toBeNull();
     expect(slot.queryByRole("button", { name: "Add to queue" })).toBeNull();
-    expect(slot.queryByRole("button", { name: "Schedule a start" })).toBeNull();
+    expect(slot.queryByRole("button", { name: "Start now" })).toBeNull();
     expect(within(sessions).queryByRole("button", { name: "Send to another thread" })).toBeNull();
     expect(within(sessions).queryByRole("button", { name: /^Unassign/ })).toBeNull();
   });

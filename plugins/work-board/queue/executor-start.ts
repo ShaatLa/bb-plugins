@@ -6,7 +6,7 @@ import type { TasksApiStore } from "../api";
 import { publishCommentsChanged, publishTasksChanged } from "../api";
 import { delegateToExistingThread, recordExistingDispatch } from "../delegate";
 import { cardComment, SURFACE_AFTER_MS } from "../notices/once";
-import { activeStart, cardFacts, unfinishedPredecessors } from "../schedule/store";
+import { activeStart, cardFacts, resolveCommand, unfinishedPredecessors } from "../schedule/store";
 import type { QueueStartInfo } from "../shared/contract";
 import { errorMessage } from "../shared/errors";
 import { isDefiniteSendFailure, searchAttentionMarker } from "../steer";
@@ -64,7 +64,7 @@ function claim(db: Database, input: { taskId: string; actor: string; expect?: St
     const blockers = unfinishedPredecessors(db, card.id);
     if (blockers.length) throw new Error(`${card.key} is blocked by ${blockers.map((blocker) => `${blocker.key} (${blocker.status})`).join(", ")}; only Done predecessors let it start`);
     const scheduled = activeStart(db, card.id);
-    if (scheduled) throw new Error(`${card.key} has a scheduled start (${scheduled.state}); cancel it first (bb work-board schedule cancel ${card.key}) or wait for it`);
+    if (scheduled) throw new Error(scheduled.state === "unknown" ? `${card.key} has a start whose outcome is unknown; resolve it first (${resolveCommand(card.key)})` : `a start for ${card.key} is already in progress`);
     // In flight, unconfirmed, or sent with its hold still open: the one lookup every claim shares, whatever the card's stay or destination was.
     const live = unsettledQueueDelivery(db, card.id);
     if (live) throw new Error(live.state === "sent" ? unsettledText(live, card.key) : live.state === "unknown" ? `a start for ${card.key} to ${live.thread_id} has an unknown outcome: ${resolveHint(card.key)}` : `a start for ${card.key} is already in progress or was sent`);

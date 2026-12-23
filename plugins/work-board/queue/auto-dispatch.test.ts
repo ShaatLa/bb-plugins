@@ -293,12 +293,7 @@ describe("competing for the last slot", () => {
     expect(f.starts()).toHaveLength(1);
     // Spawn Gate's reserve for another card meets the hold the delivery counts.
     expect(await f.reserve(b.id)).toMatchObject({ status: "held", reasonCode: "project_active_card_limit" });
-    // A scheduled start of that card stays held, spending no attempt.
-    await f.schedule("+10m", f.gate, MANAGER, b.id);
-    f.due(undefined, b.id);
-    await f.sweep();
     expect(f.launches()).toHaveLength(0);
-    expect(f.start(b.id)).toMatchObject({ state: "scheduled" });
   });
 
   it("does not start a queued card when Spawn Gate took the last slot first", async () => {

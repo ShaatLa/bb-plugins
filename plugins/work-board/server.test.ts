@@ -6,6 +6,9 @@ import { describe, expect, it, vi } from "vitest";
 import plugin, { WORK_BOARD_PLUGIN_VERSION } from "./server";
 import pkg from "./package.json" with { type: "json" };
 import { createStore } from "./api";
+import { BB_PROJECT, MANAGER, resetAuto, restoreAuto } from "./queue/auto-fixture";
+import { setAutoDispatch } from "./queue/auto-settings";
+import { queueAdd } from "./queue/store";
 
 describe("Tasks plugin scaffold", () => {
   it("migrates legacy settings once without replacing project overrides", async () => {
@@ -64,6 +67,61 @@ describe("Tasks plugin scaffold", () => {
     } finally { await harness.dispose(); }
   });
 
+  it("cancels a pending timed start on a card with no lead before the first dispatcher pass, and notes it once across two starts", async () => {
+    // The launch spy: Spawn Gate's builder, the only way the automatic dispatcher starts a card that has no lead.
+    const launched: string[] = [];
+    const callRpc = vi.fn(async ({ method, input, outputSchema }: { method: string; input: { args?: string[]; dryRun?: boolean }; outputSchema: { parse: (value: unknown) => unknown } }) => {
+      if (method === "config.get") return outputSchema.parse({ enabled: true, method: "script" });
+      if (method === "activeCards.capabilities.v1") return outputSchema.parse({ protocol: 1, cardStarts: "required" });
+      if (input.dryRun) return outputSchema.parse({ dryRun: true });
+      launched.push(input.args![input.args!.indexOf("--card") + 1]!);
+      const result = { dryRun: false, threadId: "thr_launched" };
+      return outputSchema.parse(method === "start.v2" ? { outcome: "success", result } : result);
+    });
+    resetAuto();
+    const { bb, harness } = createFakePluginHost({ pluginId: "work-board", sdk: {
+      plugins: { list: async () => ({ plugins: [{ id: "spawn-gate", enabled: true }] }), callRpc },
+      threads: {
+        get: async ({ threadId }: { threadId: string }) => makeThreadResponse({ id: threadId, projectId: BB_PROJECT, parentThreadId: null, status: "idle" }),
+        list: async () => [],
+        queue: { list: async () => [] },
+      },
+      hosts: { list: async () => [{ id: "host_a", name: "Example Mac", status: "connected", lifecycle: { phase: "active" } }] },
+      system: { config: async () => ({ primaryHostId: "host_a" }) },
+    } as never });
+    try {
+      const store = createStore(bb);
+      const tracker = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue", linkedBbProjectId: BB_PROJECT });
+      const scheduled = store.tasks.createTask({ projectId: tracker.id, title: "Night job", status: "todo" });
+      const next = store.tasks.createTask({ projectId: tracker.id, title: "Next job", status: "todo" });
+      const db = bb.storage.database();
+      const at = new Date().toISOString();
+      db.prepare("INSERT INTO attention_manager(tracker_id, manager, changed_at, previous) VALUES (?, ?, ?, NULL)").run(tracker.id, MANAGER, at);
+      // No project limit: the pass needs no occupancy proof from the host.
+      db.prepare("INSERT INTO project_active_card_limits(project_id,card_limit,revision,updated_at) VALUES (?,NULL,1,?)").run(tracker.id, at);
+      setAutoDispatch(db, tracker.id, true);
+      for (const task of [scheduled, next]) queueAdd(db, { taskId: task.id, start: true, actor: MANAGER });
+      db.prepare("INSERT INTO scheduled_starts(id,task_id,project_id,start_at,mode,builder_args,setter,state,parent_thread_id,created_at,updated_at) VALUES ('s1',?,?,'2000-01-01T00:00:00.000Z','spawn_gate','[]','owner','scheduled',?,?,?)").run(scheduled.id, tracker.id, MANAGER, at, at);
+
+      await plugin(bb);
+      // The card behind the cancelled head is launched, so the pass did run and could launch.
+      await vi.waitFor(() => expect(launched).toEqual(["EXA-2"]));
+      const upgraded = await harness.lifecycle.reload(plugin);
+      try {
+        await upgraded.harness.behavior.runSchedule("start-queue");
+        const reopened = upgraded.bb.storage.database();
+        expect(reopened.prepare("SELECT state FROM scheduled_starts WHERE id='s1'").all()).toEqual([{ state: "canceled" }]);
+        expect(reopened.prepare("SELECT count(*) AS n FROM task_queue WHERE task_id=?").get(scheduled.id)).toEqual({ n: 0 });
+        const notes = createStore(upgraded.bb).tasks.listComments(scheduled.id).map((comment) => comment.body);
+        expect(notes.filter((body) => /^Scheduled start of .+ cancelled: .+ Nothing was launched\. Removed from the queue/.test(body))).toHaveLength(1);
+        expect(launched).not.toContain("EXA-1");
+      } finally { await upgraded.harness.dispose(); }
+    } finally {
+      restoreAuto();
+      await harness.dispose();
+    }
+  });
+
   it("reports the version of the package manifest", () => {
     expect(WORK_BOARD_PLUGIN_VERSION).toBe(pkg.version);
     expect(WORK_BOARD_PLUGIN_VERSION).toMatch(/^\d+\.\d+\.\d+/);
@@ -87,8 +145,8 @@ describe("Tasks plugin scaffold", () => {
     expect(rpcMethods).toEqual(expect.arrayContaining(["activeCards.settle.v1", "taskThreadsAttach", "listProjects", "config.get"]));
 
     expect(schedules.map(job => job.name).sort()).toEqual(["active-card-limits", "attention-reconcile", "auto-archive-tasks", "capacity-waits", "git-pr-sync", "held-check-answers", "lead-idle", "manager-claim-notices", "pause-samples", "pause-signals", "plan-debt", "plan-iteration-notices", "plan-reduction-notices", "queue-scan", "scheduled-starts", "start-queue", "storage-maintenance", "working-not-started"]);
-    // Recurring cards moved to Automations; the only schedule surface is a card's scheduled start (schedule/).
-    expect(cli!.commands.filter(cmd => /^schedule(?: |$)/.test(cmd.name)).map(cmd => cmd.name).sort()).toEqual(["schedule"]);
+    // Recurring cards and timed card starts moved to bb automations: no schedule command is listed, and the removed RPC names stay only to answer with that.
+    expect(cli!.commands.filter(cmd => /^schedule(?: |$)/.test(cmd.name))).toEqual([]);
     expect(rpcMethods.filter(method => /schedule/i.test(method)).sort()).toEqual(["cancelScheduledStart", "changeScheduledStart", "checkScheduledStart", "getScheduledStart", "listScheduledStartLog", "resolveScheduledStart", "scheduleOptions", "scheduleStart"]);
     expect(harness.logEntries).toEqual([
       {

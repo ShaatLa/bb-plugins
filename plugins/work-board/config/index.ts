@@ -54,7 +54,7 @@ const GIT_KEYS = Object.keys(gitSyncConfigSchema.shape) as (keyof z.infer<typeof
 const ATTENTION_KEYS = ["attentionMode", "manager", "autoPause", "queueMode"];
 // The Oracle binding and mode; the project follows the thread.
 const ORACLE_KEYS = ["oracleMode", "oracleThread", "oracleProject"];
-// The builder arguments a scheduled start launches Spawn Gate with, `{key}` replaced by the card key.
+// The builder arguments Start now and automatic dispatch launch Spawn Gate with, `{key}` replaced by the card key.
 const START_ARGS_KEY = "scheduledStartArgs";
 // The project's limit on active cards (null is Off) and the revision a write is checked against.
 const ACTIVE_LIMIT_KEY = "activeCardLimit";

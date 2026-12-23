@@ -53,15 +53,3 @@ export function unsettledText(row: QueueStartRow, key: string): string {
 export const leadDeliveryHeld = (db: Database, threadId: string, exceptTaskId: string, projectId?: string): QueueStartRow | undefined =>
   db.prepare<[string, string, string | null, string | null], QueueStartRow>(
     "SELECT * FROM queue_starts WHERE thread_id=? AND task_id<>? AND (? IS NULL OR project_id=?) AND (state IN ('sending','unknown') OR (state='sent' AND hold='open')) ORDER BY created_at LIMIT 1").get(threadId, exceptTaskId, projectId ?? null, projectId ?? null);
-
-/**
- * Why a scheduled start cannot be set or changed now: the card has a start to a session in flight, unconfirmed or still held, or already sent in the
- * stay it is queued in. The two paths launch a card once, one way.
- */
-export function queueStartBlocksSchedule(db: Database, taskId: string, key: string): string | undefined {
-  const live = unsettledQueueDelivery(db, taskId);
-  if (live) return `${unsettledText(live, key)}; a scheduled start cannot be set meanwhile`;
-  const stay = currentStay(db, taskId)?.stay;
-  const sent = stay ? db.prepare<[string, string], QueueStartRow>("SELECT * FROM queue_starts WHERE task_id=? AND stay=? AND state='sent'").get(taskId, stay) : undefined;
-  return sent ? `${key} was already started in ${sent.thread_id}; a scheduled start cannot be set for it` : undefined;
-}

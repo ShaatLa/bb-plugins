@@ -4,7 +4,7 @@ import { errorMessage } from "../shared/errors";
 import type { StartMode } from "./store";
 
 export const GATE_PLUGIN_ID = "spawn-gate";
-/** A policy read that failed: nothing is known, so nothing is scheduled or launched on a guess. */
+/** A policy read that failed: nothing is known, so nothing is launched on a guess. */
 export class PolicyReadError extends Error {
   constructor(cause: unknown) { super(`could not read the Spawn Gate launch policy (${errorMessage(cause)}); try again`); this.name = "PolicyReadError"; }
 }

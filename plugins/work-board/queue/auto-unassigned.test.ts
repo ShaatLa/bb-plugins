@@ -5,7 +5,7 @@ import { createPlanStore } from "../plans/store";
 import { createStructuredStore } from "../structured/store";
 import { fixtures } from "../schedule/fixture";
 import { recoverScheduledStarts } from "../schedule/service";
-import { getStartByLaunchId, listLog, startsForCards } from "../schedule/store";
+import { getStartByLaunchId, startsForCards } from "../schedule/store";
 import { BB_PROJECT, GATE, LEAD_A, LEAD_B, MANAGER, autoFixture, cli, resetAuto, restoreAuto } from "./auto-fixture";
 import { AUTO_UNASSIGNED_RETRY_MS } from "./auto-eligibility";
 import { invalidateHostCapacity, resetCapacityCache } from "./capacity";
@@ -72,7 +72,7 @@ describe("candidate eligibility, order and limit Off", () => {
     expect(f.launches()[0]!.args).toContain(head.key);
   });
 
-  it("skips work-phase, assigned, closed, archived, blocked, paused, owner/Oracle question and scheduled cards, letting the next unassigned card become head", async () => {
+  it("skips work-phase, assigned, closed, archived, blocked, paused, owner/Oracle question cards, letting the next unassigned card become head", async () => {
     const f = autoFixture();
     setupUnassigned(f);
     wireStartV2(f);
@@ -90,17 +90,13 @@ describe("candidate eligibility, order and limit Off", () => {
     const oracleAsked = f.card("OracleQ", "todo");
     const { question: oq } = await createStructuredStore(f.bb, f.store).handlers.createQuestion({ taskId: oracleAsked.id, kind: "decision", askedByThread: null, prompt: "Oracle?", mode: "single", options: ["A", "B"] });
     f.db.prepare("INSERT INTO oracle_routes(question_id,task_id,tracker_id,bb_project_id,thread_id,generation,revision,state,updated_at) VALUES (?,?,?,?,?,1,1,'assigned',?)").run(oq.id, oracleAsked.id, f.tracker.id, BB_PROJECT, "thr_oracle", new Date().toISOString());
-    const scheduled = f.card("Scheduled", "todo");
-    f.db.prepare("INSERT INTO scheduled_starts(id,task_id,project_id,start_at,mode,builder_args,setter,state,parent_thread_id,created_at,updated_at) VALUES ('s1',?,?,?,'spawn_gate','[]','owner','scheduled',?,?,?)")
-      .run(scheduled.id, f.tracker.id, new Date(Date.now() + 3600_000).toISOString(), MANAGER, new Date().toISOString(), new Date().toISOString());
     const ready = f.card("Ready", "todo");
 
-    for (const c of [work, assigned, blocked, paused, ownerAsked, oracleAsked, scheduled, ready]) await f.addLeadless(c);
+    for (const c of [work, assigned, blocked, paused, ownerAsked, oracleAsked, ready]) await f.addLeadless(c);
     f.auto(true);
     const waiting = await startQueueWaiting(f.bb, f.tracker.id, f.store);
     expect(waiting.get(ready.id)?.reason).toBe("auto_start");
     expect(waiting.get(blocked.id)?.reason).toBe("blocked");
-    expect(waiting.get(scheduled.id)?.reason).toBe("scheduled");
     for (const [card, detail] of [
       [work, "the card is already in work; move it to a not-started or planning status, or start it by hand"],
       [assigned, "the card already has a lead; detach that lead, or start it by hand"],
@@ -680,7 +676,7 @@ describe("authenticated reservation, attachment guards, recovery and resolution"
     expect((await startQueueWaiting(f.bb, f.tracker.id, f.store)).get(card.id)?.reason).toBe("auto_reconcile");
     expect((await f.call("getScheduledStart", { taskId: card.id })).scheduledStart).toBeNull();
     expect(startsForCards(f.db, [card.id]).size).toBe(0);
-    expect((await f.call("listScheduledStartLog", { taskId: card.id })).events.some((e: any) => e.detail.origin === "auto_unassigned")).toBe(true);
+    expect(f.db.prepare<[string], { origin: string }>("SELECT origin FROM scheduled_starts WHERE task_id=?").all(card.id)).toEqual([{ origin: "auto_unassigned" }]);
 
     // Child becomes visible; Spawn Gate's settle (via --launched or reconcile) completes attachment and removes queue stay!
     f.hosts.set("thr_delayed", { project: BB_PROJECT, parent: MANAGER, status: "idle" });
@@ -788,7 +784,7 @@ describe("retryable quota/provider refusals, permanent refusals and reminder/dig
     resetCapacityCache();
     await f.dispatch();
     expect(f.queued()).toEqual([]);
-    expect(listLog(f.db, { taskId: perm.id }).length).toBeGreaterThanOrEqual(4);
+    expect(f.db.prepare<[string], { state: string }>("SELECT state FROM scheduled_starts WHERE task_id=? ORDER BY created_at, rowid").all(perm.id).map((row) => row.state)).toEqual(["refused", "launched"]);
   });
 
   it("withdraws stale START_QUEUE reminders and trims unassigned entries from mixed digests while keeping existing-lead entries", async () => {

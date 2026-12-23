@@ -11,7 +11,7 @@ import { MAX_PAUSE_MS } from "../shared/pause";
 import { sweepPauseSignals } from "../pause/signals";
 import { setPauseMode, startManualPause, startSignalPause } from "../pause/store";
 import { fixture as baseFixture, fixtures } from "../schedule/fixture";
-import { inspectAdmission, automatedHold, reserveSlot, turnStartCheck, OccupancyProofRefusal, ProjectLimitRefusal } from "./admission";
+import { admit, inspectAdmission, reserveSlot, turnStartCheck, OccupancyProofRefusal, ProjectLimitRefusal } from "./admission";
 import { computeOccupancy, readWorkFacts, type CardWork, type WorkFacts } from "./occupancy";
 import { getLimit, listAudit } from "./store";
 import { stubTurns, type FixtureTurn } from "./focus-fixture";
@@ -659,13 +659,18 @@ describe("which background episodes keep a slot: only those the host attributes 
     }
     expect(proofMessage("x".repeat(800)).length).toBeLessThanOrEqual(600);
     const facts = new Map([[a.id, work({ unresolved: true, diagnostic: diag })]]);
-    const attempt = () => automatedHold(s.f.db, { taskId: next.id, path: "scheduled start", actor: "system", facts });
-    expect(attempt()).toContain(diag.threadId);
-    attempt();
-    expect(audit(s.f).filter(row => row.path === "scheduled start")).toHaveLength(1);
+    // A refused admission writes its audit row after the transaction, once per blocker.
+    const attempt = async (blocker: string) => {
+      expect(() => admit(s.f.db, { taskId: next.id, path: "manual start", actor: "system", facts })).toThrow(blocker);
+      await Promise.resolve();
+    };
+    const held = () => audit(s.f).filter(row => row.path === "manual start");
+    await attempt(diag.threadId);
+    await attempt(diag.threadId);
+    expect(held()).toHaveLength(1);
     facts.set(a.id, work({ unresolved: true, diagnostic: { ...diag, threadId: "thr_other" } }));
-    expect(attempt()).toContain("thr_other");
-    expect(audit(s.f).filter(row => row.path === "scheduled start")).toHaveLength(2);
+    await attempt("thr_other");
+    expect(held()).toHaveLength(2);
   });
 
   it("does not evict an active conservative hold when more pauses are observed", () => {

@@ -281,16 +281,9 @@ describe("Spawn Gate and the latest gate checks", () => {
     // A direct start through the builder is refused, not launched unmediated.
     await expect(f.call("startNow", { taskId: card.id, launch: f.gate, actor: "owner" })).rejects.toThrow(/^project_active_card_limit: .*Spawn Gate cannot reserve|Spawn Gate/);
     expect(f.world.starts.filter((call) => !call.dryRun)).toHaveLength(0);
-    // A due scheduled gate start waits without spending an attempt.
-    await f.schedule("+10m", f.gate);
-    f.due();
-    await f.sweep();
-    expect(await f.info()).toMatchObject({ state: "scheduled" });
-    expect(f.start()!.attemptedAt).toBeNull();
-    expect(f.world.starts.filter((call) => !call.dryRun)).toHaveLength(0);
     // Turning it off frees them.
     expect(await f.call("updateActiveCardLimit", { projectId: f.tracker.id, limit: null, expectedRevision: 1 })).toMatchObject({ status: "saved" });
-    await f.sweep();
+    await f.call("startNow", { taskId: card.id, launch: f.gate, actor: "owner" });
     expect(f.world.starts.filter((call) => !call.dryRun)).toHaveLength(1);
   });
 
@@ -379,24 +372,16 @@ describe("starts at the limit", () => {
     expect(f.world.spawned).toHaveLength(1);
   });
 
-  it("holds a due scheduled start without spending an attempt, then starts it once a slot frees or the limit rises", async () => {
+  it("lets a refused start through once the limit rises", async () => {
     const f = await preset();
     withLead(f, "Held");
     await setLimit(f, 1);
-    await f.schedule("+10m", f.viaPreset);
-    f.due();
-    await f.sweep();
-    await f.sweep();
-    expect(await f.info()).toMatchObject({ state: "scheduled" });
-    expect(f.start()!.attemptedAt).toBeNull();
-    expect((await f.info())!.policyError).toMatch(/^project_active_card_limit:/);
-    expect(f.world.spawned).toHaveLength(0);
-    expect(audit(f).filter((entry) => entry.outcome === "held")).toHaveLength(1);
+    const next = f.card("Next", "todo");
+    await expect(f.call("startNow", { taskId: next.id, launch: f.viaAgent, actor: "owner" })).rejects.toThrow(/^project_active_card_limit:/);
     await setLimit(f, 2);
-    await f.sweep();
+    await f.call("startNow", { taskId: next.id, launch: f.viaAgent, actor: "owner" });
     expect(f.world.spawned).toHaveLength(1);
-    expect(await f.info()).toMatchObject({ state: "launched" });
-    expect(audit(f).map((entry) => entry.outcome)).toContain("resumed");
+    expect(f.start(next.id)).toMatchObject({ state: "launched" });
   });
 
   it("reserves the slot for a delegate launch, attaches it without double counting, and frees it on a definite failure", async () => {

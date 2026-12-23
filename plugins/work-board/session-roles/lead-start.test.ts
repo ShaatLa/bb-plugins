@@ -233,12 +233,10 @@ describe("changes that land while a lead start is in flight", () => {
     expect(f.comments(task.id).filter((body) => body.includes("moved while this start was in flight"))).toHaveLength(1);
   });
 
-  it("does not move a card returned to Backlog when a settled scheduled launch is swept or recovered again", async () => {
+  it("does not move a card returned to Backlog when a settled launch is swept or recovered again", async () => {
     const f = fixture();
     f.store.tasks.updateTask(f.task.id, { status: "backlog" });
-    await f.schedule("+10m");
-    f.due();
-    await f.sweep();
+    await f.startNow();
     expect(f.start()!.attached).toBe(true);
     const task = f.store.tasks.getTask(f.task.id)!;
     f.store.transaction(() => applyRoleOnAttach(f.db, task, "thr_launched", "lead", { store: f.store.tasks, actor: "Spawn Gate", path: "Spawn Gate RPC" }));

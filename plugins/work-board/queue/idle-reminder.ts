@@ -52,7 +52,7 @@ function candidates(db: Database, projectId: string, nowIso: string): { executor
   }
   const start = autoDispatchEnabled(db, projectId)
     ? undefined
-    : startQueueCards(db, projectId).find((card) => !card.blockedBy.length && !card.scheduledAt && !isHeld(db, card.taskId, nowIso));
+    : startQueueCards(db, projectId).find((card) => !card.blockedBy.length && !card.startState && !isHeld(db, card.taskId, nowIso));
   return { executors, ...(start ? { start } : {}) };
 }
 
@@ -375,7 +375,7 @@ function digestText(_db: Database, row: DigestRow): string {
   const detail = JSON.parse(row.detail) as DigestDetail;
   const why = row.cause === "interval_elapsed" ? "Reminding again: the ready cards changed since the last reminder." : "No work is going on, and these are waiting.";
   const lines = detail.heads.map((head) => `- ${taskMarkdownLink(head.key)} · ${head.title} (${head.queue === START_QUEUE ? "start queue" : `queue of ${head.queue}`}): \`${head.command}\``);
-  return `${detail.heads.length} ready card${detail.heads.length === 1 ? " is" : "s are"} waiting in ${detail.prefix}. ${why}\n${lines.join("\n")}\nNothing was started. To keep a card quiet on purpose, pause it or schedule its start; this repeats, no more often than every ${detail.intervalMinutes} minutes, only when the ready cards change while the project stays idle.`;
+  return `${detail.heads.length} ready card${detail.heads.length === 1 ? " is" : "s are"} waiting in ${detail.prefix}. ${why}\n${lines.join("\n")}\nNothing was started. To keep a card quiet on purpose, pause it; this repeats, no more often than every ${detail.intervalMinutes} minutes, only when the ready cards change while the project stays idle.`;
 }
 
 /** The project still repeats and is in the very idle episode the digest was written in: a later episode with the same heads never revives it. */

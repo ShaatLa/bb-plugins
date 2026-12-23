@@ -7,7 +7,7 @@ import { fixture as baseFixture, fixtures, rpcError } from "../schedule/fixture"
 import { insertAttempt, listUnresolvedGateAttempts } from "./gate-store";
 import { registerActiveCardGate } from "./gate-rpc";
 import { computeOccupancy, readWorkFacts } from "./occupancy";
-import { admit, automatedHold, inspectAdmission, LIMIT_CODE, OccupancyProofRefusal, precheckGateStart, projectHold } from "./admission";
+import { admit, inspectAdmission, LIMIT_CODE, OccupancyProofRefusal, precheckGateStart, projectHold } from "./admission";
 import { getLimit, listAudit } from "./store";
 import { sweepActiveLimits } from "./index";
 import { activeThread, stubTurns, type FixtureTurn } from "./focus-fixture";
@@ -493,7 +493,7 @@ describe("settle", () => {
 });
 
 describe("Work Board starts beside a Spawn Gate attempt", () => {
-  it("holds a manual start, a due scheduled start and a delegate while an attempt of the card is unresolved", async () => {
+  it("holds a manual start and a delegate while an attempt of the card is unresolved", async () => {
     const f = fixture();
     await f.limit(3);
     f.world.installed = false;
@@ -541,12 +541,12 @@ describe("Schedule/Start routed through Spawn Gate", () => {
 
   const refusedFor = (message: string, reasonCode = "scope_mismatch") => ({ outcome: "refused" as const, reasonCode, retryable: true, message });
 
-  /** One real scheduled launch: Spawn Gate's start.v2 reserves through the public reserve for the stored launch id, then settles the real child. */
+  /** One real launch: Spawn Gate's start.v2 reserves through the public reserve for the stored launch id, then settles the real child. */
   const routeThroughPublicReserve = (f: ReturnType<typeof fixture>, cardId: string, onFirst?: () => void, refuse: (held: any) => ReturnType<typeof refusedFor> = (held) => refusedFor(held.message, held.reasonCode)) => {
     const answers: any[] = [];
     f.world.startV2 = async (input) => {
       if (answers.length === 0) onFirst?.();
-      const reserved = await f.reserve(cardId, { attemptId: "att_sched", workBoardLaunchId: input.workBoardLaunchId, parentThreadId: input.parentThreadId }) as any;
+      const reserved = await f.reserve(cardId, { attemptId: "att_real", workBoardLaunchId: input.workBoardLaunchId, parentThreadId: input.parentThreadId }) as any;
       answers.push(reserved);
       if (reserved.status === "held") return refuse(reserved);
       answers.push(await f.settle(reserved.attemptId, reserved.reservationId, "child_confirmed", CHILD));
@@ -555,29 +555,25 @@ describe("Schedule/Start routed through Spawn Gate", () => {
     return answers;
   };
 
-  it("keeps a due automatic start waiting, without reserving or charging a retry, while Work Board's own precheck cannot prove attribution, and launches it once after recovery", async () => {
+  it("refuses a start, without reserving, while Work Board's own precheck cannot prove attribution, and launches it once after recovery", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     const f = fixture();
     await f.limit(2);
     f.world.capability = "present";
     const { next, turns } = sharedOn(f, { fail: "events" });
     f.hosts.set(PARENT, { parent: null });
-    await f.schedule("+10m", f.gate, "thr_setter", next.id);
-    f.due(undefined, next.id);
     const answers = routeThroughPublicReserve(f, next.id);
-    for (let sweep = 0; sweep < 2; sweep++) {
-      await f.sweep();
-      // Incomplete proof: Spawn Gate is never called and no reserve is made; the start stays scheduled with its retries intact.
-      expect(f.start(next.id)).toMatchObject({ state: "scheduled" });
-      expect(f.world.starts.filter((call) => !call.dryRun)).toHaveLength(0);
-      expect(answers).toEqual([]);
-      vi.setSystemTime(Date.now() + 2_000);
-    }
+    const startNow = () => f.call("startNow", { taskId: next.id, launch: f.gate, actor: "thr_setter" }, null);
+    // Incomplete proof: Spawn Gate is never called, no reserve is made and no start is stored.
+    await expect(startNow()).rejects.toThrow(/^project_active_card_limit: /);
+    expect(f.start(next.id)).toBeUndefined();
+    expect(f.world.starts.filter((call) => !call.dryRun)).toHaveLength(0);
+    expect(answers).toEqual([]);
     expect(f.db.prepare("SELECT count(*) AS n FROM active_card_gate_attempts").get()).toEqual({ n: 0 });
-    // The host recovers (verified off-card): the same start reserves, settles the real child and launches once.
+    // The host recovers (verified off-card): the start reserves, settles the real child and launches once.
     turns.thr_shared = { card: null };
     vi.setSystemTime(Date.now() + 2_000);
-    await f.sweep();
+    await startNow();
     expect(answers[0]).toMatchObject({ status: "reserved", slot: "new" });
     expect(answers[1]).toMatchObject({ status: "attached", threadId: CHILD });
     expect(f.start(next.id)).toMatchObject({ state: "launched", threadId: CHILD });
@@ -594,28 +590,14 @@ describe("Schedule/Start routed through Spawn Gate", () => {
     // The precheck sees a complete, verified off-card state; the host becomes unreadable before the reserve.
     const { next, turns } = sharedOn(f, { card: null });
     f.hosts.set(PARENT, { parent: null });
-    await f.schedule("+10m", f.gate, "thr_setter", next.id);
-    f.due(undefined, next.id);
     const answers = routeThroughPublicReserve(f, next.id, () => { turns.thr_shared = { fail: "events" }; vi.setSystemTime(Date.now() + 2_000); },
       (held) => mode === "the dedicated hold passed through" ? refusedFor(held.message, held.reasonCode) : refusedFor("Work Board could not verify active-card admission. Retry the same start later.", "project_active_card_admission_unavailable"));
-    await f.sweep();
+    await f.call("startNow", { taskId: next.id, launch: f.gate, actor: "thr_setter" }, null);
     expect(answers[0]).toMatchObject({ status: "held", reasonCode: "scope_mismatch", retryable: true, message: expect.stringContaining(OCCUPANCY_PROOF_HOLD_MESSAGE) });
-    // Nothing was reserved or booked, and the refusal is handled as any other Spawn Gate refusal of an automatic start.
+    // Nothing was reserved or booked, and the refusal is handled as any other retryable Spawn Gate refusal.
     expect(f.db.prepare("SELECT count(*) AS n FROM active_card_gate_attempts").get()).toEqual({ n: 0 });
     expect(f.start(next.id)).toMatchObject({ state: "refused" });
     expect(f.world.starts.filter((call) => !call.dryRun)).toHaveLength(1);
-  });
-
-  it("keeps the handling of every other scope mismatch: a due start is refused, not waited out", async () => {
-    const f = fixture();
-    await f.limit(2);
-    f.world.capability = "present";
-    const card = f.card("Mismatch", "todo");
-    await f.schedule("+10m", f.gate, "thr_setter", card.id);
-    f.due(undefined, card.id);
-    f.world.startV2 = async () => refusedFor("The card's tracker is not linked to that bb project.");
-    await f.sweep();
-    expect(f.start(card.id)).toMatchObject({ state: "refused" });
   });
 
   it("ends a manual start that Spawn Gate holds for occupancy proof as not now, after a complete precheck, and starts it once the proof is back", async () => {
@@ -660,11 +642,6 @@ describe("Schedule/Start routed through Spawn Gate", () => {
     const card = f.card("Held", "todo");
     await expect(f.call("startNow", { taskId: card.id, launch: f.gate, actor: "thr_setter" }, null)).rejects.toThrow(/does not currently advertise slot reservation/);
     expect(f.world.starts.filter((call) => !call.dryRun)).toHaveLength(0);
-    const scheduledCard = f.card("Scheduled", "todo");
-    await f.schedule("+10m", f.gate, "thr_setter", scheduledCard.id);
-    f.due(undefined, scheduledCard.id);
-    await f.sweep();
-    expect(f.world.starts.filter((call) => !call.dryRun)).toHaveLength(0);
     await f.limit(null);
     await f.call("startNow", { taskId: card.id, launch: f.gate, actor: "thr_setter" }, null);
     const live = f.world.starts.filter((call) => !call.dryRun);
@@ -672,7 +649,7 @@ describe("Schedule/Start routed through Spawn Gate", () => {
     expect(live[0]).not.toHaveProperty("workBoardLaunchId");
   });
 
-  it("fails closed without a start call when a capped start has no launch id, for a manual and a due scheduled start", async () => {
+  it("fails closed without a start call when a capped start has no launch id, for a Start now", async () => {
     const f = fixture();
     await f.limit(2);
     f.world.capability = "present";
@@ -681,25 +658,20 @@ describe("Schedule/Start routed through Spawn Gate", () => {
     const manual = f.card("Manual", "todo");
     await f.call("startNow", { taskId: manual.id, launch: f.gate, actor: "thr_setter" }, null);
     expect(f.start(manual.id)).toMatchObject({ state: "refused", launchId: null });
-    const scheduled = f.card("Scheduled", "todo");
-    await f.schedule("+10m", f.gate, "thr_setter", scheduled.id);
-    f.due(undefined, scheduled.id);
-    await f.sweep();
-    expect(f.start(scheduled.id)).toMatchObject({ state: "refused", launchId: null });
     expect(f.world.starts.filter((call) => !call.dryRun)).toHaveLength(0);
     expect(await f.rows()).toHaveLength(0);
   });
 
-  it("waits on a confirmed cap refusal from Spawn Gate and never retries as a plain start", async () => {
+  it("ends a confirmed cap refusal from Spawn Gate as not now and never retries it as a plain start", async () => {
     const f = fixture();
     await f.limit(2);
     f.world.capability = "present";
     f.world.startV2 = async () => ({ outcome: "refused", reasonCode: "project_active_card_limit", retryable: true, message: "project active-card limit: 2 of 2 slots in use" });
     const card = f.card("Capped", "todo");
-    await f.schedule("+10m", f.gate, "thr_setter", card.id);
-    f.due(undefined, card.id);
+    f.hosts.set(PARENT, { parent: null });
+    await f.call("startNow", { taskId: card.id, launch: f.gate, actor: "thr_setter" }, null);
     await f.sweep();
-    expect(await f.info(card.id)).toMatchObject({ state: "scheduled" });
+    expect(f.start(card.id)).toMatchObject({ state: "refused", error: expect.stringContaining("not now") });
     const live = f.world.starts.filter((call) => !call.dryRun);
     expect(live).toHaveLength(1);
     expect(live[0]!.workBoardLaunchId).toBeTruthy();
@@ -825,7 +797,6 @@ describe("occupancy proof", () => {
     expect(() => admit(f.db, { taskId: next.id, path: "manual start", actor: "owner", ...host })).toThrow(OccupancyProofRefusal);
     expect(() => admit(f.db, { taskId: next.id, path: "delegate", actor: "owner", reserve: true, ...host })).toThrow(expect.objectContaining({ code: LIMIT_CODE }));
     expect(() => precheckGateStart(f.db, { taskId: next.id, ...host })).toThrow(OccupancyProofRefusal);
-    expect(automatedHold(f.db, { taskId: next.id, path: "scheduled start", actor: "owner", ...host })).toMatch(new RegExp(`^${LIMIT_CODE}: .*not all sessions could be attributed`));
     expect(projectHold(f.db, next.id, host.facts, host.verified)).toMatchObject({ unproven: true, limit: 2 });
     expect(rows()).toEqual(before);
     // A session that already exists is attached, never refused.

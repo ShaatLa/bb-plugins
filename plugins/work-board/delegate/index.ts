@@ -441,12 +441,12 @@ export function agentTarget(agent: { providerId: string; model: string; reasonin
   };
 }
 
-/** Spawns a session for a card from `target`, attaches it and moves the card; the one path under `delegate` and a scheduled start. */
+/** Spawns a session for a card from `target`, attaches it and moves the card; the one path under `delegate` and an agent Start now. */
 export async function dispatchToTarget(
   bb: BbPluginApi,
   store: TasksApiStore,
   input: {
-    taskId: string; extraInstructions?: string | undefined; parentThreadId?: string | undefined; parentNotifications?: "auto" | "stuck" | "off" | undefined; statusCause?: string | undefined;
+    taskId: string; extraInstructions?: string | undefined; parentThreadId?: string | undefined; parentNotifications?: "auto" | "stuck" | "off" | undefined;
     /** Throws a `DelegationError` to refuse the spawn; read synchronously right before `threads.spawn`, after every await that precedes it. */
     beforeSpawn?: (() => void) | undefined;
     /** Read inside the transaction that links the new session: false leaves the card alone (no link, no move), because the spawn belongs to a stay the card has left. */
@@ -550,7 +550,7 @@ export async function dispatchToTarget(
     }
     else if (startsFromStatus(freshProject, current.status) && inProgress && store.tasks.planGate(current, inProgress)) skippedMove = true;
     else if (startsFromStatus(freshProject, current.status) && inProgress) {
-      store.tasks.updateTask(task.id, { status: inProgress, statusLog: { by: "Work Board", cause: input.statusCause ?? `dispatched to ${target.name}` } });
+      store.tasks.updateTask(task.id, { status: inProgress, statusLog: { by: "Work Board", cause: `dispatched to ${target.name}` } });
     }
 
     createSystemComment(store.tasks, {

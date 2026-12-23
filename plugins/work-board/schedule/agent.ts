@@ -11,12 +11,12 @@ const ONE_OFF = "for a one-off with a model that is not listed, use `bb thread s
 
 /**
  * Checks an agent against the live catalog of the card's bb project (the one the picker reads, routed to that project's host).
- * Returns the agent with its permission mode filled in (`auto`), or throws a `StartRefusal`. Runs when a start is scheduled,
- * changed or checked, not again at launch: a provider that has gone away by then fails in the spawn, which is classified as usual.
+ * Returns the agent with its permission mode filled in (`auto`), or throws a `StartRefusal`. Runs when a start is made or checked,
+ * not again at launch: a provider that has gone away by then fails in the spawn, which is classified as usual.
  */
 export async function checkAgent(bb: BbPluginApi, bbProjectId: string, agent: StartAgent): Promise<StartAgent> {
   const catalog = await bb.sdk.providers.models({ projectId: bbProjectId, providerId: agent.providerId, preferCached: true })
-    .catch((error: unknown) => { throw new StartRefusal("catalog_unavailable", `Could not read the model catalog, so nothing is scheduled on a guess: ${errorMessage(error)}`); });
+    .catch((error: unknown) => { throw new StartRefusal("catalog_unavailable", `Could not read the model catalog, so nothing is started on a guess: ${errorMessage(error)}`); });
   const provider = catalog.providers.find((entry) => entry.id === agent.providerId);
   if (!provider || !provider.available) throw new StartRefusal("provider_unavailable", `Provider ${agent.providerId} is not available for this project`);
   if (catalog.modelLoadError && catalog.modelLoadError.providerId === agent.providerId)

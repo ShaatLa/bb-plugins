@@ -316,7 +316,7 @@ export function gateService(bb: BbPluginApi, store: TasksApiStore) {
           if (isAuto) db.prepare<[string]>("DELETE FROM auto_reconcile_expectations WHERE attempt_id=?").run(attempt.attemptId);
           if (isAuto && fresh.launchId) {
             const autoRow = getStartByLaunchId(db, fresh.launchId);
-            if (autoRow && autoRow.state === "unknown") settleAutoNotLaunched(db, autoRow.id, ACTOR);
+            if (autoRow && autoRow.state === "unknown") settleAutoNotLaunched(db, autoRow.id);
           }
           recordAudit(db, { projectId: fresh.projectId, taskId: fresh.taskId, taskKey: fresh.taskKey, path: PATH, actor: ACTOR, outcome: "reservation_released", occupancy: null, limit: getLimit(db, fresh.projectId).limit, cause: `Spawn Gate confirmed nothing started (${fresh.reservationId})` });
           return true;
@@ -378,7 +378,7 @@ export function gateService(bb: BbPluginApi, store: TasksApiStore) {
           if (isAuto && fresh.launchId) {
             const autoRow = getStartByLaunchId(db, fresh.launchId);
             if (autoRow && (autoRow.state === "unknown" || autoRow.state === "launching")) {
-              settleAutoStopped(db, autoRow.id, input.threadId!, autoRow.autoAttachBlocked ?? fresh.pendingReason ?? "bound child was stopped before attachment", ACTOR);
+              settleAutoStopped(db, autoRow.id, input.threadId!, autoRow.autoAttachBlocked ?? fresh.pendingReason ?? "bound child was stopped before attachment");
             }
           }
           recordAudit(db, { projectId: fresh.projectId, taskId: fresh.taskId, taskKey: fresh.taskKey, path: PATH, actor: ACTOR, outcome: "reservation_released", occupancy: null, limit: getLimit(db, fresh.projectId).limit, cause: `the bound child ${input.threadId} is confirmed stopped (${fresh.reservationId})` });
@@ -435,7 +435,7 @@ export function gateService(bb: BbPluginApi, store: TasksApiStore) {
             if (!currentLead) throw new StructuralAttachmentRefusal("The attached child could not be verified as current lead.");
             transfer = written.transfer;
             if (!transition(db, fresh.attemptId, ["reserved", "unknown", "attachment_pending"], "attached", { threadId: input.threadId!, outcomeCause: "child_confirmed", expectThread: fresh.threadId })) throw new Error("The attempt changed while the child was attached.");
-            settleAutoLaunched(db, autoRow.id, input.threadId!, ACTOR);
+            settleAutoLaunched(db, autoRow.id, input.threadId!);
             leaveQueue(db, fresh.taskId, { cause: "auto_started", actor: "Work Board" });
             committed = true;
             return;
@@ -464,8 +464,8 @@ export function gateService(bb: BbPluginApi, store: TasksApiStore) {
           if (isAuto && fresh.launchId) {
             const autoRow = getStartByLaunchId(db, fresh.launchId);
             if (autoRow) {
-              if (structural) markAutoAttachBlocked(db, autoRow.id, input.threadId!, failure.slice(0, 500), ACTOR);
-              else if (autoRow.state === "launching") recordOutcome(db, autoRow.id, "launching", { state: "unknown", error: failure.slice(0, 500), threadId: input.threadId! }, ACTOR, { quiet: true });
+              if (structural) markAutoAttachBlocked(db, autoRow.id, input.threadId!, failure.slice(0, 500));
+              else if (autoRow.state === "launching") recordOutcome(db, autoRow.id, "launching", { state: "unknown", error: failure.slice(0, 500), threadId: input.threadId! }, { quiet: true });
               else bindAutoChild(db, autoRow.id, input.threadId!);
             }
           }

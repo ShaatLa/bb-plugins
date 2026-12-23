@@ -93,9 +93,9 @@ import { ACTIVITY_LABELS } from "../shared/task-activity.js";
 import { threadHealthJson } from "../shared/thread-health";
 import { queueCliCommands } from "../queue/cli";
 import { describeAgent } from "../schedule/store";
-import { formatStartTime, joinArgs } from "../schedule/when";
+import { joinArgs } from "../schedule/when";
 import { operatorCloseCliCommands } from "../active-limit/resolution/cli";
-import { launchFromOptions, scheduleCliCommands, startSummary, actorOf as scheduleActor } from "../schedule/cli";
+import { startCliCommands } from "../schedule/cli";
 import { planCommands } from "./plan";
 import { planAdvisory } from "../shared/plan";
 import { startHint } from "../shared/start-hint";
@@ -939,6 +939,14 @@ function planWakeLine(wake: { event: "paused" | "resumed"; delivered: string; fa
   return [`The question is saved, but ${wake.failed.join(", ")} could not be told that ${what}; tell them yourself.${wake.hint ? ` ${wake.hint}` : ""}`];
 }
 
+const REMOVED_CREATE_OPTIONS = new Set(["at", "gate", "preset", "agent", "reasoning", "permission", "brief-file"].map((name) => `--start-${name}`));
+
+/** The removed scheduling forms (`schedule …`, `create --start-…`) answer with their refusal whatever follows, not with an unknown option. */
+function asksForSchedule(argv: readonly string[]): boolean {
+  const end = argv.indexOf("--"), words = end === -1 ? argv : argv.slice(0, end);
+  return words[0] === "schedule" || (words[0] === "help" && words[1] === "schedule") || (words[0] === "create" && words.some((word) => REMOVED_CREATE_OPTIONS.has(word.split("=", 1)[0]!)));
+}
+
 export function registerTasksCli(
   bb: BbPluginApi,
   store: TasksApiStore,
@@ -1023,8 +1031,7 @@ export function registerTasksCli(
       }),
     ]),
   );
-  bb.cli.register(
-    defineCli({
+  const cli = defineCli({
       name: "work-board",
       summary:
         "Create and manage task-tracker projects, tasks, labels, and comments",
@@ -1101,9 +1108,8 @@ export function registerTasksCli(
             return lines.join("\n") || "No pause history.";
           }); },
         }),
-        ...scheduleCliCommands({
-          domain, guard, task: (address) => resolveTask(domain, address), project: (address) => resolveProject(domain, address), fail: (message) => new CliError(message),
-          preset: async (address) => resolvePreset(await listPresets(domain), address),
+        ...startCliCommands({
+          domain, guard, task: (address) => resolveTask(domain, address), fail: (message) => new CliError(message),
           readText: async (ctx, file) => (await readTextOption(bb, ctx, undefined, undefined, file)) ?? "",
         }),
         ...operatorCloseCliCommands({ bb, group: groupCommand, guard }),
@@ -1217,6 +1223,7 @@ export function registerTasksCli(
           description: [
             "A value that starts with `--` is read as an option. For `scheduledStartArgs` put it after `--` and everything there is the value:",
             "  bb work-board config set scheduledStartArgs --project EXA -- --card {key} --role impl",
+            "`scheduledStartArgs` holds the Spawn Gate builder arguments of Start now, the queue reminder and automatic dispatch; `{key}` is the card key.",
             "Any key also takes the value as one JSON string: `config set scheduledStartArgs '\"--card {key} --role impl\"' --project EXA`.",
             "Settings other agents cannot change (activeCardLimit, planning, maxPlanIterations, planExemptionPolicy, queueMode, attentionMode, manager, sessionRoleInstructions, oracleMode, oracleThread, statusRequiresApprovedPlan.<status-id>), turning planFreeze, strictPlanning or triage off, and turning autoPause on take the project manager's --authorization from work_board_authorize_project_setting.",
             "An authorization is bound to the value the setting had when it was prepared: a change made meanwhile refuses the write. An authorization passed for a direction every agent already has (planFreeze on, autoPause off) is checked and used up like any other. activeCardLimit also takes --expected-revision. oracleProject follows oracleThread and is read-only.",
@@ -2827,22 +2834,9 @@ export function registerTasksCli(
               description:
                 "File to attach, repeatable; read from the invoking machine, at most 25 MB each",
             },
-            "start-at": {
-              type: "string",
-              placeholder: "time",
-              description:
-                "Schedule the card's start after creating it: an ISO time with an offset or +30m, +2h, +1d (at least 2 minutes ahead). Add --start-gate (builder arguments after `--`), --start-agent provider/model or --start-preset. Nothing is sent to the session before it starts; see `bb work-board schedule --help`",
-            },
-            "start-gate": { type: "boolean", description: "With --start-at: launch through the project's Spawn Gate builder; its arguments go after `--`" },
-            "start-preset": { type: "string", placeholder: "name-or-id", description: "With --start-at: launch from this agent preset" },
-            "start-agent": { type: "string", placeholder: "provider/model", description: "With --start-at: launch this provider and model itself (a project without Spawn Gate's Script mode), e.g. codex/gpt-5" },
-            "start-reasoning": { type: "string", placeholder: "level", description: "With --start-agent: the reasoning level" },
-            "start-permission": { type: "string", placeholder: "mode", description: "With --start-agent: accept-edits, auto or full (default auto)" },
-            "start-brief-file": { type: "string", placeholder: "path", description: "With --start-preset or --start-agent: extra brief text for the session, read from this UTF-8 file" },
             machine: MACHINE_OPTION,
             json: JSON_OPTION,
           },
-          passthrough: true,
           constraints: [
             {
               kind: "at-most-one",
@@ -2852,10 +2846,6 @@ export function registerTasksCli(
           run(input, ctx) {
             return guard(async () => {
               rejectExecutors(input.options);
-              const startLaunch = input.options["start-at"]
-                ? await launchFromOptions({ domain, guard, task: (address) => resolveTask(domain, address), project: (address) => resolveProject(domain, address), fail: (message) => new CliError(message), preset: async (address) => resolvePreset(await listPresets(domain), address), readText: async (hostCtx, file) => (await readTextOption(bb, hostCtx, undefined, undefined, file)) ?? "" }, ctx, { gate: input.options["start-gate"], preset: input.options["start-preset"], agent: input.options["start-agent"], reasoning: input.options["start-reasoning"], permission: input.options["start-permission"], briefFile: input.options["start-brief-file"] }, input.passthrough, true)
-                : undefined;
-              if (!input.options["start-at"] && (input.options["start-gate"] || input.options["start-preset"] || input.options["start-agent"] || input.passthrough.length)) throw new CliError("--start-gate, --start-preset, --start-agent and arguments after `--` need --start-at");
               const attachPaths = input.options.attach.map((path) =>
                 resolve(ctx.cwd ?? process.cwd(), path),
               );
@@ -2948,18 +2938,11 @@ export function registerTasksCli(
                   });
                 }
               }
-              // The card stays when its schedule is refused: the error says so and the exit code is nonzero.
-              let scheduled: Awaited<ReturnType<typeof domain.scheduleStart>>["scheduledStart"] | undefined;
-              let scheduleError: string | undefined;
-              if (startLaunch) {
-                try { scheduled = (await domain.scheduleStart({ taskId: task.id, at: input.options["start-at"]!, launch: startLaunch, actor: scheduleActor(ctx) })).scheduledStart; } catch (error) { scheduleError = friendlyError(error); }
-              }
               const stdout = input.options.json
-                ? JSON.stringify({ task, link: taskMarkdownLink(task.key), attachments, failedAttachments, ...(scheduled ? { scheduledStart: scheduled } : {}), ...(scheduleError ? { scheduleError } : {}) })
+                ? JSON.stringify({ task, link: taskMarkdownLink(task.key), attachments, failedAttachments })
                 : [
                     `Created ${task.key}  ${task.title}`,
                     `Link: ${taskMarkdownLink(task.key)}`,
-                    ...(scheduled ? [startSummary(task.key, scheduled)] : []),
                     ...attachments.map(
                       (attachment) =>
                         `Attached ${attachment.fileName}  ${attachment.id}`,
@@ -2973,14 +2956,11 @@ export function registerTasksCli(
                         `Retry with: bb work-board attachment add ${task.key} --file ${entry.path}`,
                     ),
                   ].join("\n");
-              if (failedAttachments.length === 0 && !scheduleError) return stdout;
+              if (failedAttachments.length === 0) return stdout;
               return {
                 exitCode: 1,
                 stdout,
-                stderr: [
-                  ...(failedAttachments.length ? [`created ${task.key}, but ${failedAttachments.length} of ${attachPaths.length} attachments failed; see stdout for per-file recovery commands`] : []),
-                  ...(scheduleError ? [`created ${task.key}, but its start was not scheduled: ${scheduleError}. Schedule it with: bb work-board schedule ${task.key} --at <time> --gate | --agent <provider/model> | --preset <name>`] : []),
-                ].join("\n"),
+                stderr: `created ${task.key}, but ${failedAttachments.length} of ${attachPaths.length} attachments failed; see stdout for per-file recovery commands`,
               };
             });
           },
@@ -3425,7 +3405,7 @@ export function registerTasksCli(
                   ["Automatic pause", automatic],
                   ...(commitWatch ? [["Commit", commitWatchText(commitWatch)] as const] : []),
                   ...(cardMeta.queue ? [["Queue", cardMeta.queue.kind === "start" ? `Project queue #${cardMeta.queue.position}, no lead${cardMeta.queue.waiting ? `, ${cardMeta.queue.waiting.detail}` : ""}` : `${(cardMeta.queue.lanePosition ?? cardMeta.queue.position) === 1 ? `Current for ${cardMeta.queue.threadId}, project queue #${cardMeta.queue.position}` : `Project queue #${cardMeta.queue.position}, waiting behind the current card of ${cardMeta.queue.threadId}`}${cardMeta.queue.waiting ? `, ${cardMeta.queue.waiting.detail}` : ""}`] as const] : []),
-                  ...(cardMeta.scheduledStart ? [["Scheduled start", `${cardMeta.scheduledStart.state === "scheduled" ? `Scheduled for ${formatStartTime(cardMeta.scheduledStart.at)}` : cardMeta.scheduledStart.state === "launched" ? `Launched ${cardMeta.scheduledStart.threadId}` : `Start ${cardMeta.scheduledStart.state}${cardMeta.scheduledStart.error ? `: ${cardMeta.scheduledStart.error}` : ""}`}, ${cardMeta.scheduledStart.mode === "spawn_gate" ? "Spawn Gate" : cardMeta.scheduledStart.agent ? describeAgent(cardMeta.scheduledStart.agent) : "preset"}, set by ${cardMeta.scheduledStart.setter}`] as const] : []),
+                  ...(cardMeta.scheduledStart ? [["Start", `${cardMeta.scheduledStart.state === "launched" ? `Launched ${cardMeta.scheduledStart.threadId}` : `Start ${cardMeta.scheduledStart.state}${cardMeta.scheduledStart.error ? `: ${cardMeta.scheduledStart.error}` : ""}`}, ${cardMeta.scheduledStart.mode === "spawn_gate" ? "Spawn Gate" : cardMeta.scheduledStart.agent ? describeAgent(cardMeta.scheduledStart.agent) : "preset"}, set by ${cardMeta.scheduledStart.setter}`] as const] : []),
                   ...pauses.map(pause => ["Paused", `${pause.reason}${pause.until ? `, until ${pause.until}` : ""}`] as const),
                   ["Blocked by", dependencies.blockedBy.map(blocker => `${blocker.key} (${blocker.status}${blocker.status === resolveRoles(project).done ? "; satisfied" : "; waiting for Done"})`).join(", ") || "-"],
                   ["Blocks", dependencies.blocks.map(dependent => `${dependent.key} (${dependent.status})`).join(", ") || "-"],
@@ -5112,6 +5092,9 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
           },
         }),
       },
-    }),
-  );
+  });
+  bb.cli.register({
+    ...cli,
+    run: (argv, ctx) => cli.run(asksForSchedule(argv) ? ["schedule", ...(argv.includes("--json") ? ["--json"] : [])] : argv, ctx),
+  });
 }

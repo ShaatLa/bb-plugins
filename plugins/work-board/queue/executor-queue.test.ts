@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MANAGER } from "../attention/fixtures";
 import { fixture, fixtures } from "../schedule/fixture";
-import { claimDue, getStart, insertStart } from "../schedule/store";
+import { claimManualStart } from "../schedule/store";
 import { receiptPolling } from "../steer";
 import { sweepQueueStarts } from "./executor-start";
 import { recoverQueueStarts } from "./queue-starts";
@@ -61,7 +61,7 @@ describe("the reminder for an executor queue", () => {
     expect(toManager(f)[0]!.text).toContain(`can start: ${a.key} was closed and its predecessors are Done.`);
   });
 
-  it("waits while the card is blocked or scheduled, and reminds when the predecessor is Done or the schedule is canceled", async () => {
+  it("waits while the card is blocked or its start is unresolved, and reminds when the predecessor is Done or the start is answered", async () => {
     const f = fixture();
     const [blocker, a, b] = [f.card("Blocker", "in_progress"), f.card("A", "todo"), f.card("B", "todo")];
     dependsOn(f, a, blocker);
@@ -73,12 +73,12 @@ describe("the reminder for an executor queue", () => {
     await sweep(f);
     expect(toManager(f)).toHaveLength(1);
     await f.call("queueRemove", { taskId: a.id, actor: "owner" });
-    await f.schedule("+10m", f.gate, MANAGER, b.id);
+    f.unknownStart({ taskId: b.id, actor: MANAGER });
     await queue(f, b);
     await sweep(f);
     expect(toManager(f)).toHaveLength(1);
-    expect(await waiting(f)).toEqual({ [b.key]: "scheduled" });
-    await f.call("cancelScheduledStart", { taskId: b.id, actor: MANAGER });
+    expect(await waiting(f)).toEqual({ [b.key]: "start_unresolved" });
+    await f.call("resolveScheduledStart", { taskId: b.id, notLaunched: true, actor: MANAGER });
     await sweep(f);
     expect(toManager(f)).toHaveLength(2);
   });
@@ -122,14 +122,14 @@ describe("the reminder for an executor queue", () => {
     expect(toManager(f)[0]!.text).toContain(`bb work-board start ${a.key}\``);
   });
 
-  it("cancels a reminder for a card that was started or got blocked or scheduled", async () => {
+  it("cancels a reminder for a card that was started, got blocked or has an unresolved start", async () => {
     const f = fixture();
     const [a, b, c] = [f.card("A", "todo"), f.card("B", "todo"), f.card("C", "todo")];
     await queue(f, a); await queue(f, b, { thread: "thr_other" }); await queue(f, c, { thread: "thr_third" });
     pending(f, a); pending(f, b, "thr_other"); pending(f, c, "thr_third");
     f.store.tasks.updateTask(a.id, { status: "in_progress", statusLog: { by: "Owner" } });
     dependsOn(f, b, f.card("Blocker", "in_progress"));
-    await f.schedule("+10m", f.gate, MANAGER, c.id);
+    f.unknownStart({ taskId: c.id });
     await drainStartReminders(f.bb);
     expect(reminderRows(f).map((row) => row.state)).toEqual(["canceled", "canceled", "canceled"]);
     expect(toManager(f)).toHaveLength(0);
@@ -157,7 +157,7 @@ describe("the reminder for an executor queue", () => {
     expect(Object.values(await waiting(f))).toEqual(["no_manager"]);
   });
 
-  it("looks again on every queue change, status change and schedule change, and the sweep catches what was missed", async () => {
+  it("looks again on every queue change, status change and start change, and the sweep catches what was missed", async () => {
     const f = fixture();
     const seen: string[] = [];
     const off = onQueueChanged((projectId) => { if (projectId === f.tracker.id) seen.push(projectId); });
@@ -169,9 +169,9 @@ describe("the reminder for an executor queue", () => {
     await vi.waitFor(() => expect(seen).toHaveLength(2));
     await f.call("queueRemove", { taskId: a.id, actor: "owner" });
     await queue(f, a);
-    await f.schedule("+10m", f.gate, MANAGER, a.id);
-    await f.call("cancelScheduledStart", { taskId: a.id, actor: MANAGER });
-    await vi.waitFor(() => expect(seen).toHaveLength(5));
+    f.unknownStart({ taskId: a.id, actor: MANAGER });
+    await f.call("resolveScheduledStart", { taskId: a.id, notLaunched: true, actor: MANAGER });
+    await vi.waitFor(() => expect(seen).toHaveLength(6));
     off();
     expect(toManager(f)).toHaveLength(0); // no listener swept: only the minute sweep reminds
     await sweep(f);
@@ -213,9 +213,9 @@ describe("start KEY to the executor", () => {
     expect(f.world.starts).toHaveLength(0); // Spawn Gate was not asked
   });
 
-  it("refuses a card that is not first, blocked, closed, scheduled, in work, or whose executor is gone", async () => {
+  it("refuses a card that is not first, blocked, closed, unresolved, in work, or whose executor is gone", async () => {
     const f = fixture();
-    const [a, b, blocked, closed, scheduled, working] = [f.card("A", "todo"), f.card("B", "todo"), f.card("Blocked", "todo"), f.card("Closed", "todo"), f.card("Sched", "todo"), f.card("Work", "in_progress")];
+    const [a, b, blocked, closed, unresolved, working] = [f.card("A", "todo"), f.card("B", "todo"), f.card("Blocked", "todo"), f.card("Closed", "todo"), f.card("Unresolved", "todo"), f.card("Work", "in_progress")];
     dependsOn(f, blocked, f.card("Blocker", "in_progress"));
     await queue(f, a); await queue(f, b);
     await expect(startThread(f, b)).rejects.toThrow(new RegExp(`${b.key} is queued behind ${a.key} for thr_exec; bring it to the front of that lead's cards first \\(bb work-board queue move ${b.key} --position 1\\)`));
@@ -224,9 +224,9 @@ describe("start KEY to the executor", () => {
     await queue(f, closed, { thread: "thr_c" });
     f.store.tasks.updateTask(closed.id, { status: "done", statusLog: { by: "Owner" } });
     await expect(startThread(f, closed)).rejects.toThrow(/closed or archived|not queued for a lead/);
-    await f.schedule("+10m", f.gate, MANAGER, scheduled.id);
-    await queue(f, scheduled, { thread: "thr_d" });
-    await expect(startThread(f, scheduled)).rejects.toThrow(/has a scheduled start/);
+    f.unknownStart({ taskId: unresolved.id });
+    await queue(f, unresolved, { thread: "thr_d" });
+    await expect(startThread(f, unresolved)).rejects.toThrow(/has a start whose outcome is unknown; resolve it first/);
     await queue(f, working, { thread: "thr_e" });
     await expect(startThread(f, working)).rejects.toThrow(/already in in_progress; there is nothing to start/);
     await expect(startThread(f, f.card("Free", "todo"))).rejects.toThrow(/not queued for a lead/);
@@ -387,27 +387,21 @@ describe("start KEY to the executor", () => {
     expect(f.threads.sends).toBe(1);
   });
 
-  it("keeps the two launch paths apart: a scheduled start blocks a manual one, and a start in flight, unknown or sent blocks scheduling", async () => {
+  it("keeps the two launch paths apart: an unresolved launch blocks a send, and a send in flight, unknown or accepted blocks a launch", async () => {
     const f = fixture();
     const [a, b] = [f.card("A", "todo"), f.card("B", "todo")];
     await queue(f, a); await queue(f, b, { thread: "thr_other" });
-    await f.schedule("+10m", f.gate, MANAGER, b.id);
-    await expect(startThread(f, b)).rejects.toThrow(/has a scheduled start/);
-    await expect(f.call("changeScheduledStart", { taskId: b.id, at: "+20m", actor: MANAGER })).resolves.toBeDefined();
-    // A start in flight stops a due scheduled start from being claimed, and scheduling is refused in every live state.
+    f.unknownStart({ taskId: b.id, actor: MANAGER });
+    await expect(startThread(f, b)).rejects.toThrow(/has a start whose outcome is unknown/);
+    const claim = () => claimManualStart(f.db, { taskId: a.id, launch: { mode: "spawn_gate", args: [] }, setter: MANAGER, parentThreadId: MANAGER });
     f.threads.sendLandsThenThrows = true;
     await expect(startThread(f, a)).rejects.toThrow();
     f.threads.sendLandsThenThrows = false;
-    await expect(f.schedule("+10m", f.gate, MANAGER, a.id)).rejects.toThrow(/to thr_exec has an unknown outcome.*a scheduled start cannot be set/);
+    expect(claim).toThrow(/to thr_exec has an unknown outcome/);
     f.db.prepare("UPDATE queue_starts SET state='sending'").run();
-    await expect(f.schedule("+10m", f.gate, MANAGER, a.id)).rejects.toThrow(/in progress/);
-    f.db.prepare("UPDATE scheduled_starts SET state='canceled'").run();
-    f.db.prepare("INSERT INTO scheduled_starts(id,task_id,project_id,start_at,mode,builder_args,setter,state,parent_thread_id,created_at,updated_at) VALUES ('s_due',?,?,'2000-01-01T00:00:00.000Z','spawn_gate','[]','thr_x','scheduled','thr_x','2000-01-01T00:00:00.000Z','2000-01-01T00:00:00.000Z')").run(a.id, f.tracker.id);
-    expect(claimDue(f.db, new Date().toISOString())).toBeUndefined();
-    expect(getStart(f.db, "s_due")!.state).toBe("scheduled");
-    f.db.prepare("UPDATE scheduled_starts SET state='canceled'").run();
+    expect(claim).toThrow(/in progress/);
     f.db.prepare("UPDATE queue_starts SET state='sent'").run();
-    await expect(f.schedule("+10m", f.gate, MANAGER, a.id)).rejects.toThrow(/was already started in thr_exec|was sent; its exact input is not yet confirmed finished/);
+    expect(claim).toThrow(/was already started in thr_exec|was sent; its exact input is not yet confirmed finished/);
   });
 
   it("confirms late: moves nothing and comments when the card was closed, moved to another project or queued elsewhere", async () => {
@@ -529,59 +523,6 @@ describe("a start whose card changed while it was in flight or unknown", () => {
   });
 });
 
-describe("scheduling a queued card", () => {
-  it("is for the manager and the owner only; a schedule set before queuing stays", async () => {
-    const f = fixture();
-    const [a, b, c] = [f.card("A", "todo"), f.card("B", "todo"), f.card("C", "todo")];
-    await f.schedule("+10m", f.gate, "thr_setter", c.id);
-    await queue(f, a); await queue(f, c, { thread: "thr_other" });
-    await expect(f.schedule("+10m", f.gate, "thr_setter", a.id)).rejects.toThrow(new RegExp(`${a.key} is queued for thr_exec; only the manager or the owner can schedule it`));
-    await expect(f.call("changeScheduledStart", { taskId: c.id, at: "+30m", actor: "thr_setter" })).rejects.toThrow(/only the manager or the owner can schedule it/);
-    await expect(f.schedule("+10m", f.gate, MANAGER, a.id)).resolves.toBeDefined();
-    await expect(f.call("changeScheduledStart", { taskId: c.id, at: "+30m", actor: MANAGER })).resolves.toBeDefined();
-    await f.call("startNow", { taskId: b.id, launch: f.gate, actor: "thr_setter" }); // a card in no queue is not restricted
-    f.db.prepare("DELETE FROM attention_manager").run();
-    await expect(f.schedule("+10m", f.gate, "owner", a.id)).rejects.toThrow(/already has a scheduled start/);
-  });
-
-  it("launches at its time, leaves the queue with cause scheduled, messages nobody in the queue and reminds about the next card", async () => {
-    const f = fixture();
-    const [a, b, c] = [f.card("A", "todo"), f.card("B", "todo"), f.card("C", "todo")];
-    await queue(f, a); await queue(f, b); await queue(f, c);
-    await f.schedule("+10m", f.gate, MANAGER, a.id);
-    await sweep(f);
-    expect(toManager(f)).toHaveLength(0); // scheduled: no reminder
-    await expect(startThread(f, a)).rejects.toThrow(/has a scheduled start/);
-    f.due(undefined, a.id);
-    await f.sweep();
-    expect((await f.info(a.id))!.state).toBe("launched");
-    expect(f.db.prepare<[string], { cause: string }>("SELECT cause FROM task_queue_log WHERE task_id=? AND action='remove'").get(a.id)).toEqual({ cause: "scheduled" });
-    expect(rowOf(f.db, a.id)).toBeUndefined();
-    expect(toExecutor(f)).toHaveLength(0);
-    await sweep(f);
-    expect(toManager(f)).toHaveLength(1);
-    expect(toManager(f)[0]!.text).toContain(`[${b.key}]`);
-  });
-
-  it("removes a queued second card whose scheduled start launches, with cause scheduled", async () => {
-    const f = fixture();
-    const [a, b] = [f.card("A", "in_progress"), f.card("B", "todo")];
-    await queue(f, a); await queue(f, b);
-    await f.schedule("+10m", f.gate, MANAGER, b.id);
-    f.due(undefined, b.id);
-    await f.sweep();
-    expect(f.db.prepare<[string], { cause: string }>("SELECT cause FROM task_queue_log WHERE task_id=? AND action='remove'").get(b.id)).toEqual({ cause: "scheduled" });
-    expect(toExecutor(f)).toHaveLength(0);
-  });
-
-  it("insertStart refuses an agent too, not only the RPC", () => {
-    const f = fixture();
-    const a = f.card("A", "todo");
-    f.db.prepare("INSERT INTO task_queue(task_id, project_id, thread_id, position, added_by, added_at) VALUES (?,?,?,1,'owner',?)").run(a.id, f.tracker.id, EXEC, new Date().toISOString());
-    expect(() => insertStart(f.db, { taskId: a.id, startAt: "2030-01-01T00:00:00.000Z", launch: { mode: "spawn_gate", args: [] }, setter: "thr_setter", parentThreadId: "thr_setter" })).toThrow(/only the manager or the owner can schedule it/);
-  });
-});
-
 describe("waiting lines for an executor queue", () => {
   it("shows why each card waits, and what became of the first card's reminder", async () => {
     const f = fixture();
@@ -589,16 +530,16 @@ describe("waiting lines for an executor queue", () => {
     const blocker = f.card("Blocker", "in_progress");
     dependsOn(f, c, blocker);
     await queue(f, a); await queue(f, b); await queue(f, c); await queue(f, d);
-    await f.schedule("+10m", f.gate, MANAGER, d.id);
-    expect(await waiting(f)).toEqual({ [a.key]: null, [b.key]: "behind_head", [c.key]: "blocked", [d.key]: "scheduled" });
+    f.unknownStart({ taskId: d.id, actor: MANAGER });
+    expect(await waiting(f)).toEqual({ [a.key]: null, [b.key]: "behind_head", [c.key]: "blocked", [d.key]: "start_unresolved" });
     review(f, a);
-    expect(await waiting(f)).toEqual({ [b.key]: "ready", [c.key]: "blocked", [d.key]: "scheduled" });
+    expect(await waiting(f)).toEqual({ [b.key]: "ready", [c.key]: "blocked", [d.key]: "start_unresolved" });
     const list = await f.call("queueList", { threadId: EXEC });
     expect(list.queues[0].entries.find((entry: any) => entry.key === c.key).waiting).toMatchObject({
       detail: `blocked by ${blocker.key} (in_progress)`,
       blockers: [{ key: blocker.key, status: "in_progress" }],
     });
-    expect(list.queues[0].entries.find((entry: any) => entry.key === d.key).waiting.detail).toMatch(/^scheduled for .+: it starts in a new session then$/);
+    expect(list.queues[0].entries.find((entry: any) => entry.key === d.key).waiting.detail).toContain(`the outcome of its start is unknown; check the project's threads, then bb work-board start ${d.key} --launched <thread> | --not-launched`);
     await sweep(f);
     expect((await waiting(f))[b.key]).toBe("reminded");
     expect(await queueWaitingFor(f.bb, [b.id])).toSatisfy((map: Map<string, { reason: string }>) => map.get(b.id)?.reason === "reminded");

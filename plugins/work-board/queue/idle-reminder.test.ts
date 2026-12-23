@@ -177,12 +177,12 @@ describe("the digest", () => {
     expect(comments(f)).toEqual([]);
   });
 
-  it("leaves out cards held on purpose: blocked, scheduled, paused and waiting on the owner; a held first card holds its executor queue", async () => {
+  it("leaves out cards held on purpose: blocked, unresolved, paused and waiting on the owner; a held first card holds its executor queue", async () => {
     const f = fixture();
-    const [blocker, blocked, scheduled, paused, asked, free] = ["Blocker", "Blocked", "Scheduled", "Paused", "Asked", "Free"].map((title) => f.card(title, "todo"));
-    for (const card of [blocked, scheduled, paused, asked, free]) await startAdd(f, card!);
+    const [blocker, blocked, unresolved, paused, asked, free] = ["Blocker", "Blocked", "Unresolved", "Paused", "Asked", "Free"].map((title) => f.card(title, "todo"));
+    for (const card of [blocked, unresolved, paused, asked, free]) await startAdd(f, card!);
     f.db.prepare("INSERT INTO task_dependencies(task_id, blocking_task_id) VALUES (?,?)").run(blocked!.id, blocker!.id);
-    f.db.prepare("INSERT INTO scheduled_starts(id,task_id,project_id,start_at,mode,builder_args,setter,state,parent_thread_id,created_at,updated_at) VALUES ('s1',?,?,?,'spawn_gate','[]','owner','scheduled','thr_p',?,?)").run(scheduled!.id, f.tracker.id, new Date(Date.now() + 3 * HOUR).toISOString(), new Date().toISOString(), new Date().toISOString());
+    f.db.prepare("INSERT INTO scheduled_starts(id,task_id,project_id,start_at,mode,builder_args,setter,state,parent_thread_id,created_at,updated_at) VALUES ('s1',?,?,?,'spawn_gate','[]','owner','unknown','thr_p',?,?)").run(unresolved!.id, f.tracker.id, new Date(Date.now() + 3 * HOUR).toISOString(), new Date().toISOString(), new Date().toISOString());
     f.db.prepare("INSERT INTO task_pauses(id,task_id,source,signal,thread_id,reason,started_at,until,applied) VALUES ('p1',?,'manual','manual','thr_p','later',?,NULL,1)").run(paused!.id, new Date().toISOString());
     f.db.prepare("INSERT INTO task_questions(id, task_id, payload) VALUES ('q1',?,?)").run(asked!.id, JSON.stringify({ kind: "decision", selectedOptionIds: [] }));
     await optIn(f);
