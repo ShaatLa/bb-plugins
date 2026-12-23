@@ -20,6 +20,15 @@ bb work-board attachment add "$comment_id" --file ./trace.log
 
 Use JSON output when another command needs returned attachment data.
 
+## HTML pages
+
+An `.html` or `.htm` file on a task, up to 1 MB, shows on the card as a live page.
+The page runs sandboxed, without access to bb or the network: keep styles and
+scripts inline, and images, fonts and media as `data:` URLs. Style it with bb's
+theme variables such as `--foreground`, `--muted-foreground` and `--border`, so
+it follows the light and dark theme. The card sizes the page by its content, so
+`100vh` in its CSS means 600 px. A comment's HTML file stays a download.
+
 ## Add and remove files
 
 Use repeatable `--attach <path>` with `bb work-board create` for initial files.

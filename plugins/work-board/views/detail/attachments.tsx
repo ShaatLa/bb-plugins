@@ -4,6 +4,7 @@ import { attachmentDownloadUrl } from "../../shared/attachments.js";
 import type { Attachment } from "../../shared/contract.js";
 import { errorMessage } from "../../shared/errors.js";
 import { formatFileSize } from "../activity/time.js";
+import { HtmlAttachment, isHtmlPage } from "./html-attachment.js";
 import {
   ConfirmDeleteDialog,
   ConfirmDeleteDialogContent,
@@ -158,7 +159,8 @@ export function AttachmentsGrid({
 
   if (attachments.length === 0) return null;
 
-  const files = attachments.filter((attachment) => !attachment.isImage);
+  const pages = attachments.filter((attachment) => !attachment.isImage && isHtmlPage(attachment));
+  const files = attachments.filter((attachment) => !attachment.isImage && !isHtmlPage(attachment));
   const images = attachments.filter((attachment) => attachment.isImage);
 
   const removeButton = (attachment: Attachment, variant: "image" | "file") => {
@@ -184,6 +186,12 @@ export function AttachmentsGrid({
     );
   };
 
+  const save = (attachment: Attachment) =>
+    void experimental_saveFile({
+      url: attachmentDownloadUrl(attachment.id),
+      fileName: attachment.fileName,
+    });
+
   const fileCard = (attachment: Attachment) => (
     <div
       key={attachment.id}
@@ -194,10 +202,7 @@ export function AttachmentsGrid({
         download={attachment.fileName}
         onClick={(event) => {
           event.preventDefault();
-          void experimental_saveFile({
-            url: attachmentDownloadUrl(attachment.id),
-            fileName: attachment.fileName,
-          });
+          save(attachment);
         }}
         className="flex min-w-0 items-center gap-2 rounded-sm hover:bg-state-hover"
       >
@@ -247,6 +252,14 @@ export function AttachmentsGrid({
 
   return (
     <div className="flex flex-col gap-2">
+      {pages.map((attachment) => (
+        <HtmlAttachment
+          key={attachment.id}
+          attachment={attachment}
+          onSave={() => save(attachment)}
+          removeButton={removeButton(attachment, "file")}
+        />
+      ))}
       {files.length > 0 ? (
         <div className="flex flex-wrap items-start gap-2">
           {files.map(fileCard)}
