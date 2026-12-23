@@ -237,7 +237,7 @@ test("real SDK validates settings and RPC, re-reads settings, and aborts on disp
 });
 
 test("plugin only imports public SDK surfaces", async () => {
-  const result = await experimental_scanPublicSdkOnly(process.cwd(), { allow: [/^(react|@radix-ui\/react-slot|@radix-ui\/react-tabs|class-variance-authority|clsx|tailwind-merge|vitest|typescript|@testing-library\/react)$/] });
+  const result = await experimental_scanPublicSdkOnly(process.cwd(), { allow: [/^(react|react-dom|@radix-ui\/react-slot|@radix-ui\/react-tabs|@radix-ui\/react-select|class-variance-authority|clsx|tailwind-merge|vitest|typescript|@testing-library\/react)$/] });
   expect(result.violations).toEqual([]);
   expect(result.privateDependencies).toEqual([]);
 });
@@ -2890,5 +2890,157 @@ test("a red line built while a green refresh lands is not sent", async () => {
     await vi.waitFor(async () => expect(await updatedAt(harness)).not.toBe(before));
     service.controller.abort(); await service.done;
     expect(sentTo(send).filter((line) => /red on main/.test(line))).toEqual([]);
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("timing limit persists per pair, reports one incident and reminds until dismissed or recovered", async () => {
+  live([]);
+  let { bb, harness, send } = observerHost({ claimTimeoutHours: 0 });
+  try {
+    await plugin(bb);
+    await harness.behavior.callRpc("metrics", { days: 14 });
+    const db = bb.storage.database();
+    const stored = unpack((db.prepare("SELECT data FROM repository_history").get() as { data: Buffer }).data);
+    const base = Date.parse("2026-10-20T10:00:00Z");
+    stored.records.runs = Array.from({ length: 40 }, (_, i) => {
+      const start = base - (i < 20 ? 0 : 8 * 86_400_000) - (i % 20) * 60_000;
+      return { id: i + 1, workflow_id: 42, event: "push", name: "CI", head_branch: "main", conclusion: "success", run_attempt: 1,
+        created_at: new Date(start - 60_000).toISOString(), run_started_at: new Date(start).toISOString(), updated_at: new Date(start + (i < 20 ? 15 : 5) * 60_000).toISOString() };
+    });
+    db.prepare("UPDATE repository_history SET data = ?").run(compress(JSON.stringify(stored)));
+    const store = createJobStore(db);
+    for (const run of stored.records.runs) {
+      const start = Date.parse(run.run_started_at), previous = run.id > 20;
+      store.saveAttempt("acme/widgets", run.id, 1, [job({ runId: run.id, jobId: run.id, jobName: "Tests", createdAt: new Date(start - 60_000).toISOString(), startedAt: run.run_started_at, completedAt: new Date(start + (previous ? 3 : 8) * 60_000).toISOString() })], true);
+    }
+    const pair = { repository: "acme/widgets", workflowId: 42, event: "push" };
+    fetchMock.mockClear();
+    expect(await harness.behavior.callRpc("config.set", { ...pair, key: "minutes", value: 10 })).toBe(10);
+    expect(await harness.behavior.callRpc("timingLimit", pair)).toMatchObject({ metric: "median", count: 20, value: 900_000 });
+    expect(await harness.behavior.callRpc("config.set", { ...pair, event: "pull_request", key: "metric", value: "p95" })).toBe("p95");
+    expect(await harness.behavior.callRpc("config.get", { ...pair, key: "metric" })).toBe("median");
+    expect(fetchMock).not.toHaveBeenCalled();
+    const first = (await problemsOf(harness)).problems[0]!;
+    expect(first.id).toMatch(/^slow_ci:/);
+    const detail = await harness.behavior.callRpc("signals", null) as { repositories: { problems: { id: string; what: string }[] }[] };
+    expect(detail.repositories[0]!.problems.find((item) => item.id === first.id)?.what).toBe("Median of the last 20 runs is 15m 0s, the limit is 10m.");
+    expect(JSON.parse(await harness.behavior.callAgentTool("ci_dashboard_metrics", { repository: pair.repository, ref: first.id }) as string)).toMatchObject({ ref: first.id, kind: "problem" });
+    expect(await harness.behavior.callRpc("navigationBadge", null)).toMatchObject({ count: 1 });
+    await signalsPass(harness, 0);
+    const notice = sentTo(send).find((text) => text.includes(first.id))!;
+    expect(notice).toContain("Median: 15.0 min"); expect(notice).toContain("5.0 min");
+    expect(notice).toContain("reminder once a week");
+    expect(notice).toContain("Tests: 3.0 min → 8.0 min");
+    expect(notice).toContain("Median runner wait: 1.0 min");
+    expect(notice.indexOf("scout")).toBeLessThan(notice.indexOf("investigate yourself"));
+    const count = sentTo(send).length;
+    ({ bb, harness } = await harness.lifecycle.reload(plugin));
+    expect((await problemsOf(harness)).problems[0]!.id).toBe(first.id);
+    await signalsPass(harness); expect(sentTo(send)).toHaveLength(count);
+    await harness.behavior.callAgentTool("ci_dashboard_manage", { action: "take", id: first.id, repository: "acme/widgets" }, { threadId: "thr_observer" });
+    await signalsPass(harness, 7 * 86_400_000); expect(sentTo(send)).toHaveLength(count + 1);
+    await harness.behavior.callRpc("config.set", { ...pair, key: "minutes", value: 15.5 });
+    await signalsPass(harness, 7 * 86_400_000); expect(sentTo(send)).toHaveLength(count + 1);
+    expect((await problemsOf(harness)).problems[0]!.id).toBe(first.id);
+    await harness.behavior.callRpc("config.set", { ...pair, key: "minutes", value: 10 });
+    await harness.behavior.callAgentTool("ci_dashboard_manage", { action: "fix_pending", id: first.id, repository: pair.repository, ref: "FIX-1" }, { threadId: "thr_observer" });
+    await signalsPass(harness, 7 * 86_400_000); expect(sentTo(send)).toHaveLength(count + 2);
+    await harness.behavior.callRpc("problemAction", { repository: pair.repository, id: first.id, action: "dismiss" });
+    await signalsPass(harness, 7 * 86_400_000); expect(sentTo(send)).toHaveLength(count + 2);
+    await harness.behavior.callRpc("config.set", { ...pair, key: "minutes", value: 20 });
+    expect((await problemsOf(harness)).problems).toHaveLength(0);
+    await harness.behavior.callRpc("config.set", { ...pair, key: "minutes", value: 10 });
+    expect((await problemsOf(harness)).problems[0]!.id).not.toBe(first.id);
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("timing settings validate fields independently and do not open incidents without a complete sample", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "ci-dashboard", settings: { repository: "acme/widgets", importBbRepositories: false } });
+  try {
+    await plugin(bb);
+    const pair = { repository: "acme/widgets", workflowId: 42, event: "push" };
+    await harness.behavior.callRpc("config.set", { ...pair, key: "minutes", value: 1 });
+    expect((await problemsOf(harness)).problems).toHaveLength(0);
+    expect(await harness.behavior.callRpc("timingLimit", pair)).toMatchObject({ count: 0, minutes: 1 });
+    await expect(harness.behavior.callRpc("config.set", { ...pair, key: "minutes", value: -1 })).rejects.toThrow();
+    await expect(harness.behavior.callRpc("config.set", { ...pair, key: "metric", value: "maximum" })).rejects.toThrow();
+    await expect(harness.behavior.callRpc("config.get", { ...pair, event: "all", key: "metric" })).rejects.toThrow();
+    await expect(harness.behavior.callRpc("config.get", { ...pair, repository: "acme/other", key: "metric" })).rejects.toThrow();
+    const cli = await harness.behavior.runCli(["config", "set", "metric", "average", "--repository", "acme/widgets", "--workflow", "42", "--event", "push"]);
+    expect(cli.exitCode).toBe(0);
+    expect(await harness.behavior.callRpc("config.get", { ...pair, key: "metric" })).toBe("average");
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("19 stored timed successes cannot open a limit, while the twentieth can", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "ci-dashboard", settings: { repository: "acme/widgets", importBbRepositories: false } });
+  try {
+    await plugin(bb);
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    const db = bb.storage.database(), stored = unpack((db.prepare("SELECT data FROM repository_history").get() as { data: Buffer }).data);
+    const rows = Array.from({ length: 20 }, (_, i) => ({ id: i + 1, workflow_id: 1, event: "push", name: "CI", head_branch: "main", conclusion: "success", created_at: "2026-10-19T10:00:00Z", run_started_at: "2026-10-19T10:00:00Z", updated_at: "2026-10-19T10:10:00Z" }));
+    const write = (runs: unknown[]) => { stored.records.runs = runs; db.prepare("UPDATE repository_history SET data = ?").run(compress(JSON.stringify(stored))); };
+    write(rows.slice(0, 19));
+    const pair = { repository: "acme/widgets", workflowId: 1, event: "push" };
+    expect(await harness.behavior.callRpc("timingLimit", pair)).toMatchObject({ count: 19, value: 600_000, minutes: null });
+    await harness.behavior.callRpc("config.set", { ...pair, key: "minutes", value: 5 });
+    expect(await harness.behavior.callRpc("timingLimit", pair)).toMatchObject({ count: 19, value: 600_000 });
+    expect((await problemsOf(harness)).problems).toHaveLength(0);
+    write(rows);
+    await harness.behavior.callRpc("config.set", { ...pair, key: "metric", value: "average" });
+    expect((await problemsOf(harness)).problems).toHaveLength(1);
+    await harness.behavior.callRpc("config.set", { ...pair, key: "minutes", value: null });
+    expect((await problemsOf(harness)).problems).toHaveLength(0);
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("a timing notice stays due until a matching observer subscribes", async () => {
+  live([]);
+  const { bb, harness, send } = observerHost({ observerThreads: "" });
+  try {
+    await plugin(bb);
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    const db = bb.storage.database(), stored = unpack((db.prepare("SELECT data FROM repository_history").get() as { data: Buffer }).data);
+    stored.records.runs = Array.from({ length: 20 }, (_, i) => ({ id: i + 1, workflow_id: 1, event: "push", name: "CI", head_branch: "main", conclusion: "success", created_at: "2026-10-19T10:00:00Z", run_started_at: "2026-10-19T10:00:00Z", updated_at: "2026-10-19T10:10:00Z" }));
+    db.prepare("UPDATE repository_history SET data = ?").run(compress(JSON.stringify(stored)));
+    const pair = { repository: "acme/widgets", workflowId: 1, event: "push" };
+    await harness.behavior.callRpc("config.set", { ...pair, key: "minutes", value: 5 });
+    const id = (await problemsOf(harness)).problems[0]!.id;
+    await signalsPass(harness, 0); expect(sentTo(send)).toHaveLength(0);
+    expect(await harness.behavior.callRpc("timingLimit", pair)).toMatchObject({ notified: false });
+    await harness.behavior.callAgentTool("ci_dashboard_manage", { action: "subscribe" }, { threadId: "thr_observer" });
+    await signalsPass(harness);
+    expect(sentTo(send).filter((text) => text.includes(id))).toHaveLength(1);
+    expect(await harness.behavior.callRpc("timingLimit", pair)).toMatchObject({ notified: true });
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("timing incident closes when stored run durations recover and opens a new episode on a later breach", async () => {
+  live([]);
+  const { bb, harness, send } = observerHost({ claimTimeoutHours: 0 });
+  try {
+    await plugin(bb);
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    const db = bb.storage.database(), stored = unpack((db.prepare("SELECT data FROM repository_history").get() as { data: Buffer }).data);
+    const write = (minutes: number) => {
+      stored.records.runs = Array.from({ length: 20 }, (_, i) => ({ id: i + 1, workflow_id: 1, event: "push", name: "CI", head_branch: "main", conclusion: "success", created_at: "2026-10-19T10:00:00Z", run_started_at: "2026-10-19T10:00:00Z", updated_at: new Date(Date.parse("2026-10-19T10:00:00Z") + minutes * 60_000).toISOString() }));
+      db.prepare("UPDATE repository_history SET data = ?").run(compress(JSON.stringify(stored)));
+    };
+    write(5);
+    await harness.behavior.callRpc("config.set", { repository: "acme/widgets", workflowId: 1, event: "push", key: "minutes", value: 10 });
+    expect((await problemsOf(harness)).problems).toHaveLength(0);
+    await signalsPass(harness, 0);
+    write(11); await signalsPass(harness, 301_000);
+    const id = (await problemsOf(harness)).problems[0]!.id;
+    expect(sentTo(send).filter((text) => text.includes(id))).toHaveLength(1);
+    write(9.5); await signalsPass(harness, 301_000);
+    expect((await problemsOf(harness)).problems[0]!.id).toBe(id);
+    expect(sentTo(send).filter((text) => text.includes(id))).toHaveLength(1);
+    write(9); await signalsPass(harness, 301_000);
+    expect((await problemsOf(harness)).problems).toHaveLength(0);
+    write(11); await signalsPass(harness, 301_000);
+    const next = (await problemsOf(harness)).problems[0]!.id;
+    expect(next).not.toBe(id);
+    expect(sentTo(send).filter((text) => text.includes(next))).toHaveLength(1);
   } finally { await harness.lifecycle.dispose(); }
 });

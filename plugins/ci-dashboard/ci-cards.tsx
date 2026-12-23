@@ -1,5 +1,10 @@
-import type { ReactNode } from "react";
-import { UrlLink } from "@get-bb/plugin-sdk/app";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { UrlLink, useRpc, useRealtime } from "@get-bb/plugin-sdk/app";
+import type { rpcContract } from "./server";
+import { SIGNALS_CHANGED } from "./ci-signals-contract";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./components/ui/select";
+import { elapsed, timingDate } from "./ci-timing-format";
+import { Input } from "./components/ui/input";
 import type { Metrics } from "./metrics";
 import { Card } from "./components/ui/card";
 import { LoadingSkeleton, Skeleton } from "./components/ui/skeleton";
@@ -10,13 +15,7 @@ import { signalTitle } from "./ci-problems";
 import type { CiFilter } from "./ci-filter";
 import { FilterMeta } from "./ci-filter-meta";
 
-export function elapsed(ms: number | null) {
-  if (ms === null) return "—";
-  const seconds = Math.round(ms / 1000);
-  if (seconds < 60) return `${seconds}s`;
-  const minutes = Math.floor(seconds / 60);
-  return minutes < 60 ? `${minutes}m ${seconds % 60}s` : `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
-}
+export { elapsed } from "./ci-timing-format";
 export function passRate(counts: { passed: number; eligible: number }) {
   return counts.eligible ? `${(100 * counts.passed / counts.eligible).toFixed(1)}%` : "—";
 }
@@ -129,25 +128,70 @@ export function CiJobCauses({ repo, signals, part }: { repo: Metrics; signals: J
   </>;
 }
 
+type TimingStatus = { metric: "median" | "average" | "p95"; minutes: number | null; count: number; value: number | null; since: string | null; notified: boolean };
+function TimingLimit({ repository, workflowId, event, onStatus }: { repository: string; workflowId: number; event: string; onStatus: (status: TimingStatus) => void }) {
+  const rpc = useRpc<typeof rpcContract>(), rpcRef = useRef(rpc); rpcRef.current = rpc;
+  const [status, setStatus] = useState<TimingStatus | null>(null);
+  const [input, setInput] = useState(""), [error, setError] = useState<string | null>(null);
+  const sequence = useRef(0), editing = useRef(false), mounted = useRef(true), onStatusRef = useRef(onStatus); onStatusRef.current = onStatus;
+  const selector = { repository, workflowId, event };
+  const refresh = useCallback(() => {
+    const request = ++sequence.current;
+    void rpcRef.current.call("timingLimit", { repository, workflowId, event }).then((result) => {
+      if (!mounted.current || request !== sequence.current) return;
+      setStatus(result); onStatusRef.current(result); if (!editing.current) setInput(result.minutes === null ? "" : String(result.minutes));
+    }).catch(() => { if (mounted.current && request === sequence.current) setError("Could not load the timing limit."); });
+  }, [repository, workflowId, event]);
+  useEffect(() => { mounted.current = true; refresh(); return () => { mounted.current = false; sequence.current++; }; }, [refresh]);
+  useRealtime(SIGNALS_CHANGED, useCallback((payload: unknown) => {
+    if (!payload || typeof payload !== "object" || !("repository" in payload) || (payload as { repository?: string }).repository === repository) refresh();
+  }, [repository, refresh]));
+  const save = async (setting: { key: "metric"; value: "median" | "average" | "p95" } | { key: "minutes"; value: number | null }) => {
+    setError(null); ++sequence.current;
+    try { await rpcRef.current.call("config.set", { ...selector, ...setting }); if (mounted.current) refresh(); }
+    catch { if (mounted.current) setError("Could not save the timing limit."); }
+  };
+  const saveMinutes = () => {
+    const text = input.trim(), value = text === "" ? null : Number(text);
+    if (value !== null && (!Number.isFinite(value) || value <= 0)) { editing.current = true; setError("Enter a positive number of minutes, or leave blank to turn off."); return; }
+    editing.current = false; setError(null);
+    if (value !== status?.minutes) void save({ key: "minutes", value });
+  };
+  if (!status) return <p className="text-xs text-muted-foreground">Loading timing limit…{error && ` ${error}`}</p>;
+  return <section aria-label="CI timing limit" className="space-y-2 border-t border-border pt-3">
+    <div className="flex flex-wrap items-center gap-2 text-sm"><span>Alert when</span><Select value={status.metric} onValueChange={(value) => void save({ key: "metric", value: value as TimingStatus["metric"] })}>
+      <SelectTrigger aria-label="Limit metric" className="h-8 w-auto gap-2"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="median">median</SelectItem><SelectItem value="average">average</SelectItem><SelectItem value="p95">P95</SelectItem></SelectContent></Select>
+      <span>of the last 20 runs is over</span><Input aria-label="Limit in minutes" placeholder="off" className="w-20 text-right" inputMode="decimal" value={input} onFocus={() => { editing.current = true; }} onChange={(e) => { editing.current = true; setInput(e.target.value); }} onBlur={saveMinutes} onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }} /> <span>min</span></div>
+    <p className={`text-xs ${status.since ? "text-warning-text" : "text-muted-foreground"}`}>{status.minutes === null ? `Now ${elapsed(status.value)}. Enter a limit to get an alert.` : status.count < 20 ? `Waiting for 20 timed successful runs (${status.count}/20).` : status.since && status.value !== null && status.value > status.minutes * 60_000 ? `Now ${elapsed(status.value)}, over the limit since ${timingDate(status.since)}.${status.notified ? " The manager was notified." : ""}` : status.since ? `Now ${elapsed(status.value)}, within the limit; the incident remains open while awaiting recovery.` : `Now ${elapsed(status.value)}, within the limit.`}</p>
+    {error && <p role="alert" className="text-xs text-destructive-text">{error}</p>}
+  </section>;
+}
+
 export function CiTiming({ repo, filter }: { repo: Metrics; filter: CiFilter }) {
+  const [selectedStatus, setSelectedStatus] = useState<{ pair: string; status: TimingStatus } | null>(null);
   const data = repo.ciInsights;
   // The shared choice names a workflow of this repository; if its timing is not in the summary there is nothing to show for it, never another workflow's numbers.
   const workflow = filter.workflow ? data?.workflows.find((row) => row.id === filter.workflow!.id) : undefined;
   const event = filter.events.length > 0 && filter.event !== "all" ? workflow?.events?.find((row) => row.event === filter.event) : undefined;
   const timing = filter.workflow ? event?.timing ?? workflow?.timing : data?.timing;
+  const selectedEvent = filter.workflow?.events?.length === 1 ? filter.workflow.events[0]?.event : filter.event !== "all" ? filter.event : undefined;
+  const pair = filter.workflow && selectedEvent ? JSON.stringify([repo.repository, filter.workflow.id, selectedEvent]) : null;
+  const active = selectedStatus?.pair === pair ? selectedStatus.status : null;
+  const limit = filter.workflow && selectedEvent && pair ? <TimingLimit key={pair} repository={repo.repository} workflowId={filter.workflow.id} event={selectedEvent} onStatus={(status) => setSelectedStatus({ pair, status })} /> : <p className="text-xs text-muted-foreground">Select a workflow and event to set a timing limit.</p>;
   const successful = event?.passed ?? workflow?.passed ?? repo.ciOutcomes?.success ?? 0;
   return <Card role="region" aria-label="CI run timings" className="space-y-4 border-border p-4 sm:p-5">
     <div className="space-y-1">
       <h4 className="text-sm font-medium">CI run timings</h4>
       <FilterMeta filter={filter} label="Timing" pickers notes={[<span key="note">successful runs only</span>]} />
     </div>
-    {!data || !timing ? repo.pending?.includes("ci") ? <LoadingSkeleton label="Loading CI timings" className="space-y-4">
+    {!data || !timing ? <>{limit}{repo.pending?.includes("ci") ? <LoadingSkeleton label="Loading CI timings" className="space-y-4">
       <div className="grid grid-cols-1 gap-4 @min-[20rem]:grid-cols-3">{[0, 1, 2].map((key) => <div key={key} className="space-y-2"><Skeleton className="h-3 w-20" /><Skeleton className="h-8 w-24 max-w-full" /></div>)}</div>
       <Skeleton className="h-3 w-3/4" /><div className="grid grid-cols-1 gap-4 @min-[40rem]:grid-cols-2"><Skeleton className="h-5 w-40" /><Skeleton className="h-5 w-40" /></div>
-    </LoadingSkeleton> : <p className="text-sm text-muted-foreground">{data && filter.workflow ? "No timing for this workflow in the range." : unavailable(repo)}</p> : <>
+    </LoadingSkeleton> : <p className="text-sm text-muted-foreground">{data && filter.workflow ? "No timing for this workflow in the range." : unavailable(repo)}</p>}</> : <>
       <dl className="grid grid-cols-1 gap-4 @min-[20rem]:grid-cols-3 @min-[40rem]:gap-6">{([
         ["Median", timing.medianMs], ["Average", timing.averageMs], ["P95", timing.p95Ms],
-      ] as const).map(([label, value]) => <div key={label} className="min-w-0"><dt className="text-xs text-muted-foreground" title={label === "P95" ? "95% of measured successful runs finish within this time or faster; about 5% take longer." : undefined}>{label}</dt><dd className="mt-1 break-words text-2xl font-semibold tracking-tight tabular-nums">{elapsed(value)}</dd></div>)}</dl>
+      ] as const).map(([label, value]) => <div key={label} className="min-w-0"><dt className="text-xs text-muted-foreground" title={label === "P95" ? "95% of measured successful runs finish within this time or faster; about 5% take longer." : undefined}>{label}</dt><dd className={`mt-1 break-words text-2xl font-semibold tracking-tight tabular-nums ${active?.since && active.minutes !== null && active.value !== null && active.value > active.minutes * 60_000 && label.toLowerCase() === active.metric ? "text-warning-text" : ""}`}>{elapsed(value)}</dd></div>)}</dl>
+      {limit}
       {!workflow && <p className="text-xs text-muted-foreground">Short automation runs can dominate the combined median.</p>}
       <p className="text-xs text-muted-foreground">Total elapsed: {elapsed(timing.count ? timing.totalMs : null)}</p>
       {timing.count < successful && <p className="text-xs text-muted-foreground">Timing available for {timing.count} of {successful} successful runs</p>}

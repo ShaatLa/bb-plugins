@@ -4,6 +4,7 @@ import { Button } from "./components/ui/button";
 import { Summary } from "./components/ui/summary";
 import { LoadingSkeleton, Skeleton } from "./components/ui/skeleton";
 import { ago } from "./ci-cards";
+import { timingDate } from "./ci-timing-format";
 import { ThreadPickerDialog } from "./thread-picker-dialog";
 import type { Contract, JobSignals } from "./signals-panel";
 
@@ -93,7 +94,7 @@ export function CiProblems({ repository, signals }: { repository: string; signal
         <p className="break-words text-sm"><span className={`mr-0.5 ${badge} ${tone[problem.severity]}`}>{problem.severity === "critical" ? "Critical" : "Warning"}</span>{" "}
           <UrlLink href={problem.where.url ?? `https://github.com/${repository}/actions`} className="hover:underline">{problem.title}</UrlLink>
           <span className="text-xs text-muted-foreground"> · {ago(problem.since, signals.now)}</span></p>
-        {problem.severity === "critical" && <p className="text-xs text-muted-foreground">{problem.what}</p>}
+        {(problem.severity === "critical" || problem.id.startsWith("slow_ci:")) && <p className="text-xs text-muted-foreground">{problem.what}{problem.id.startsWith("slow_ci:") && ` Since ${timingDate(problem.since)}.`}</p>}
       </div>
       {!handled ? <div className="flex shrink-0 items-center gap-2">
         <InvestigateMenu problem={problem} projectId={job.projectId} busy={busy === problem.id} onNew={() => void investigate(problem).catch(report)} onExisting={(threadId) => investigate(problem, threadId)} />

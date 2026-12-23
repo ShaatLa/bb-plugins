@@ -262,7 +262,11 @@ export function fitSections(context: ContextSection[], budget: number, lineCap =
 /** Plain-text first message for the BB session that investigates one problem. Lists shrink to fit the cap; the instructions never do. */
 export function seedPrompt(repository: string, problem: ProblemLike, context: ContextSection[] = problemContext(problem, { repository, classified: [], reruns: [], massCancels: [], pools: [], alerts: [], defaultBranch: null, coverage: null, analysisAt: null, polledAt: null, now: Date.now() }), pluginId = "ci-dashboard") {
   const head = `Investigate a CI problem in ${repository}: ${problem.title}.`;
-  const tail = [
+  const tail = problem.id.startsWith("slow_ci:") ? [
+    "", "## Your task",
+    `Use ci_dashboard_metrics ref=${problem.id} and locally available CI timing data to investigate the slowdown. Compare run durations, job execution times and runner waits with the earlier period.`,
+    "Find the cause and propose a fix or an optimization card. Do not rerun workflows or change CI configuration unless the owner asks.",
+  ].join("\n") : [
     "", "## How to dig further (read-only)",
     `- ci_dashboard_metrics tool (view: signals | stall | losses | failures | reruns, or ref=<ref> from the Refs section for one drill-down), or \`bb plugin rpc call ${pluginId} ci --input-file <json>\`.`,
     `- gh run view <runId> --repo ${repository} --log-failed`, `- gh run view <runId> --repo ${repository} --json jobs`, `- gh api repos/${repository}/actions/jobs/<jobId>/logs`,

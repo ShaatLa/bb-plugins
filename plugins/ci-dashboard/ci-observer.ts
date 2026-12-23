@@ -1,3 +1,5 @@
+import { timingMetricLabel } from "./ci-timing-format";
+import type { TimingMetric } from "./ci-timing-limit";
 import { z } from "zod";
 import { BUILD_REASON, INHERIT_WAIT_MS, INHERITABLE, inheritable, queuePullRequest, type MassCancel } from "./ci-classify";
 import { alertProblemId, CLASS_ORDER, codeBrokenVerdict } from "./ci-problems";
@@ -402,4 +404,16 @@ export function dispatch(state: ObserverRepoState, items: Rendered[], global: Ob
 export function subscriptionNotice(repositories: string[], enabled: Record<ObserverType, boolean>, quietMinutes: number, batchMinutes: number, mode = "all") {
   const types = OBSERVER_TYPES.filter((type) => enabled[type]).map((type) => type === "deploy" && mode === "failures" ? "deployment failures" : OBSERVER_TYPE_LABELS[type]).join(", ") || "no event types";
   return fit(`Subscribed to CI events for ${repositories.join(", ") || "no repositories"}: ${types}; quiet window ${quietMinutes} min${batchMinutes > 0 ? `; digest every ${batchMinutes} min` : ""}`);
+}
+
+/** Full notice for one slow-CI episode; all evidence comes from local stored runs and jobs. */
+export function slowTimingNotice(input: { repository: string; workflow: string; event: string; id: string; metric: TimingMetric; value: number; minutes: number; previous: number | null; currentCount: number; previousCount: number; evidence: ReturnType<typeof import("./ci-timing-limit").timingEvidence> }) {
+  const { repository, workflow, event, id, metric, value, minutes, previous, currentCount, previousCount, evidence } = input;
+  const fmt = (ms: number | null) => ms === null ? "unavailable" : `${(ms / 60_000).toFixed(1)} min`;
+  const growth = evidence.growth.length ? evidence.growth.map((item) => `${item.name}: ${fmt(item.before)} → ${fmt(item.after)}`).join("; ") : "unavailable (no comparable job growth)";
+  return [`CI timing limit exceeded · ${repository} · ${workflow} · ${event} · problem ${id}`,
+    `${timingMetricLabel(metric)}: ${fmt(value)}; limit ${minutes} min; one week ago: ${fmt(previous)}${previousCount < 20 ? " (insufficient history)" : ""}.`,
+    `Largest job increases: ${growth}. Job coverage: ${evidence.currentCoverage}/${currentCount} current runs, ${evidence.previousCoverage}/${previousCount} previous runs${evidence.currentCoverage < currentCount || evidence.previousCoverage < previousCount ? " (partial)" : ""}.`,
+    `Median runner wait: ${fmt(evidence.currentWait)} current; ${fmt(evidence.previousWait)} previous.`,
+    "Please take the problem and find the cause: preferably launch a scout session, or investigate yourself. Then fix it or create an optimization card. You will get a reminder once a week while the value stays over the limit."].join("\n");
 }

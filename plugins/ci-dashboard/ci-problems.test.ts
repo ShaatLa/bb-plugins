@@ -231,3 +231,11 @@ test("handled entries stored before claims still parse; fix_pending carries a re
   expect(handledSchema.parse({ state: "fix_pending", ref: "FIX-1", at }).by).toBeUndefined();
   for (const bad of [{ state: "fix_pending", ref: "x".repeat(81), at }, { state: "released", at }, { state: "fix_pending", by: "bot", at }]) expect(handledSchema.safeParse(bad).success).toBe(false);
 });
+
+
+test("a slow CI investigation asks for timing analysis rather than failure classification", () => {
+  const prompt = seedPrompt(REPO, problem("slow_ci:example", {}));
+  expect(prompt).toContain("Compare run durations, job execution times and runner waits");
+  expect(prompt).toContain("ci_dashboard_metrics ref=slow_ci:example");
+  expect(prompt).not.toContain("--log-failed");
+});

@@ -13,11 +13,11 @@ export type Ref =
 /** The accepted forms, shown in tool descriptions, SKILL.md and every parse error. */
 export const REF_FORMS = [
   "job:<jobId>", "run:<runId>[:<attempt>]", "queue:<runId>:<attempt>", "pool:<name>", "pr:<number>", "sha:<sha or prefix of 7+ hex chars>",
-  "a problem or signal id: run:streak:<runId>, run:main:<runId>, runner_loss:<jobId>, flake:<jobId>, transient:<jobId>, timeout:<jobId>, rerun_failed:<runId>:<attempt>, pool_stall:<pool>, mass_cancel:<iso time>",
+  "a problem or signal id: run:streak:<runId>, run:main:<runId>, runner_loss:<jobId>, flake:<jobId>, transient:<jobId>, timeout:<jobId>, rerun_failed:<runId>:<attempt>, pool_stall:<pool>, mass_cancel:<iso time>, slow_ci:<episode>",
 ];
 
 // Ids that Signal and Problem use; `run:streak:` / `run:main:` are run-level alerts and must be told apart from `run:<runId>`.
-const PROBLEM = /^(?:(?:pool_stall|runner_loss|mass_cancel|rerun_failed|flake|transient|timeout):.+|run:(?:streak|main):\d+)$/;
+const PROBLEM = /^(?:(?:pool_stall|runner_loss|mass_cancel|rerun_failed|flake|transient|timeout|slow_ci):.+|run:(?:streak|main):\d+)$/;
 const NUMBER = /^[1-9]\d{0,15}$/;
 
 export function parseRef(text: string): Ref {

@@ -6,12 +6,15 @@ import { afterEach, expect, test, vi } from "vitest";
 import type { Metrics } from "./metrics";
 import { summarizeCi } from "./ci-insights";
 import { duration, when } from "./ci-cards";
+import { timingDate } from "./ci-timing-format";
+
+Element.prototype.scrollIntoView ??= () => {};
 import { minimumDate, resolveRange } from "./date-range";
 import { inProgressIndex, niceTicks } from "./history-chart";
 import { loadPluginApp, renderSlot as renderSdkSlot } from "@get-bb/plugin-sdk/testing/app";
 
 const renderSlot: typeof renderSdkSlot = (registration, props, options) => renderSdkSlot(registration, props, {
-  ...options, rpc: { signals: () => ({ repositories: [], actors: { owner_sre: "SRE", pr_author: "Author", lead: "Lead", manager: "Manager" } }), navigationBadge: () => ({ count: 0, critical: 0 }), ...options?.rpc },
+  ...options, rpc: { timingLimit: () => ({ metric: "median", minutes: null, count: 0, value: null, since: null, notified: false }), signals: () => ({ repositories: [], actors: { owner_sre: "SRE", pr_author: "Author", lead: "Lead", manager: "Manager" } }), navigationBadge: () => ({ count: 0, critical: 0 }), ...options?.rpc },
 });
 
 /** Trend workflows (the shared filter reads them) matching the workflows of a CI summary. */
@@ -1571,7 +1574,7 @@ test("CI run timings default to the workflow's main event and list every event's
   try {
     const card = await slot.findByRole("region", { name: "CI run timings" });
     const median = () => within(card).getByText("Median", { selector: "dt" }).nextElementSibling?.textContent;
-    const event = within(card).getByRole("combobox", { name: "Timing event" }) as HTMLSelectElement;
+    const event = await within(card).findByRole("combobox", { name: "Timing event" }) as HTMLSelectElement;
     expect(event.value).toBe("merge_group");
     expect(median()).toBe("30m 0s");
     expect(card.textContent).toContain("successful runs only");
@@ -1809,4 +1812,88 @@ test("the snapshot age is followed by one line that says why the numbers may be 
   try { expect(line(slot)).toBe("Waiting for the GitHub rate limit"); } finally { slot.lifecycle.unmount(); }
   slot = await show({ state: "degraded", reason: "deployments carried from 2026-10-11", until: null, windows: { stored: 7, total: 7 } });
   try { expect(line(slot)).toBe("Degraded: deployments carried from 2026-10-11"); } finally { slot.lifecycle.unmount(); }
+});
+
+test("timing limit saves each field for the selected workflow and event", async () => {
+  localStorage.setItem("ci-dashboard:ci-filter", JSON.stringify({ "acme/widgets": { workflow: 1, event: "push" } }));
+  const started = "2026-10-20T00:00:00Z";
+  const ciInsights = summarizeCi([{ id: 1, workflow_id: 1, name: "CI", head_branch: "main", event: "push", conclusion: "success", created_at: started, run_started_at: started, updated_at: "2026-10-20T00:10:00Z" }], "main");
+  const row = { metric: "median", minutes: null as number | null, count: 20, value: 600_000, since: null, notified: false };
+  const get = vi.fn(() => ({ ...row }));
+  const set = vi.fn((raw: unknown) => { const input = raw as { key: "metric" | "minutes"; value: unknown }; Object.assign(row, { [input.key]: input.value }); return input.value; });
+  const slot = renderSlot(app.navPanels[0], { subPath: "" }, { rpc: { snapshot: () => null, metrics: () => ({ ...data, repositories: [{ ...repo, ciInsights, trends: trendsFor(ciInsights) }] }), timingLimit: get, "config.set": set }, settings: {} });
+  try {
+    const card = await slot.findByRole("region", { name: "CI run timings" });
+    const input = await within(card).findByRole("textbox", { name: "Limit in minutes" });
+    expect(get).toHaveBeenCalledWith({ repository: "acme/widgets", workflowId: 1, event: "push" });
+    fireEvent.change(input, { target: { value: "bad" } }); fireEvent.blur(input);
+    expect(within(card).getByRole("alert").textContent).toContain("positive number"); expect(set).not.toHaveBeenCalled();
+    const beforeRefresh = get.mock.calls.length;
+    await slot.behavior.emitRealtime("signals-changed", { repository: "acme/widgets" });
+    await waitFor(() => expect(get.mock.calls.length).toBeGreaterThan(beforeRefresh));
+    expect((input as HTMLInputElement).value).toBe("bad");
+    fireEvent.change(input, { target: { value: "12" } }); fireEvent.blur(input);
+    await waitFor(() => expect(set).toHaveBeenCalledWith({ repository: "acme/widgets", workflowId: 1, event: "push", key: "minutes", value: 12 }));
+    await waitFor(() => expect(card.textContent).toContain("within the limit"));
+    fireEvent.keyDown(within(card).getByRole("combobox", { name: "Limit metric" }), { key: "Enter" });
+    const option = await within(document.body).findByRole("option", { name: "P95" });
+    fireEvent.click(option);
+    await waitFor(() => expect(set).toHaveBeenCalledWith({ repository: "acme/widgets", workflowId: 1, event: "push", key: "metric", value: "p95" }));
+    await waitFor(() => expect(within(card).getByRole("combobox", { name: "Limit metric" }).textContent).toContain("P95"));
+    fireEvent.change(input, { target: { value: "" } }); fireEvent.blur(input);
+    await waitFor(() => expect(set).toHaveBeenCalledWith({ repository: "acme/widgets", workflowId: 1, event: "push", key: "minutes", value: null }));
+    fireEvent.change(within(card).getByRole("combobox", { name: "Timing workflow" }), { target: { value: "all" } });
+    expect(within(card).getByText("Select a workflow and event to set a timing limit.")).toBeTruthy();
+  } finally { slot.lifecycle.unmount(); }
+});
+
+test("timing limit keeps the new workflow intact when an earlier save finishes", async () => {
+  localStorage.setItem("ci-dashboard:ci-filter", JSON.stringify({ "acme/widgets": { workflow: 1, event: "push" } }));
+  const started = "2026-10-20T00:00:00Z";
+  const ciInsights = summarizeCi([1, 2].map((id) => ({ id, workflow_id: id, name: `Workflow ${id}`, head_branch: "main", event: "push", conclusion: "success", created_at: started, run_started_at: started, updated_at: `2026-10-20T00:${id === 1 ? "10" : "05"}:00Z` })), "main");
+  let finish!: (value: number) => void;
+  const save = vi.fn(() => new Promise<number>((resolve) => { finish = resolve; }));
+  const get = vi.fn((raw: unknown) => ({ metric: "median", minutes: (raw as { workflowId: number }).workflowId === 1 ? 12 : 25, count: 20, value: 300_000, since: null, notified: false }));
+  const slot = renderSlot(app.navPanels[0], { subPath: "" }, { rpc: { snapshot: () => null, metrics: () => ({ ...data, repositories: [{ ...repo, ciInsights, trends: trendsFor(ciInsights) }] }), timingLimit: get, "config.set": save }, settings: {} });
+  try {
+    const card = await slot.findByRole("region", { name: "CI run timings" });
+    const input = await within(card).findByRole("textbox", { name: "Limit in minutes" });
+    fireEvent.change(input, { target: { value: "15" } }); fireEvent.blur(input);
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    fireEvent.change(within(card).getByRole("combobox", { name: "Timing workflow" }), { target: { value: "2" } });
+    await waitFor(() => expect((within(card).getByRole("textbox", { name: "Limit in minutes" }) as HTMLInputElement).value).toBe("25"));
+    await act(async () => finish(15));
+    expect((within(card).getByRole("textbox", { name: "Limit in minutes" }) as HTMLInputElement).value).toBe("25");
+  } finally { slot.lifecycle.unmount(); }
+});
+
+
+test("timing limit matches normal and breached status and highlights only its metric", async () => {
+  localStorage.setItem("ci-dashboard:ci-filter", JSON.stringify({ "acme/widgets": { workflow: 1, event: "push" } }));
+  const started = "2026-10-20T00:00:00Z";
+  const ciInsights = summarizeCi([{ id: 1, workflow_id: 1, name: "CI", head_branch: "main", event: "push", conclusion: "success", created_at: started, run_started_at: started, updated_at: "2026-10-20T00:10:00Z" }], "main");
+  const since = "2026-10-20T01:40:00Z";
+  const status = { metric: "median", minutes: 12, count: 20, value: 10 * 60_000, since: null as string | null, notified: false };
+  const slot = renderSlot(app.navPanels[0], { subPath: "" }, { rpc: { snapshot: () => null, metrics: () => ({ ...data, repositories: [{ ...repo, ciInsights, trends: trendsFor(ciInsights) }] }), timingLimit: () => ({ ...status }) }, settings: {} });
+  try {
+    const card = await slot.findByRole("region", { name: "CI run timings" });
+    await waitFor(() => expect(card.textContent).toContain("Now 10m 0s, within the limit."));
+    const figure = (name: string) => within(card).getByText(name, { selector: "dt" }).nextElementSibling!;
+    expect(figure("Median").className).not.toContain("text-warning-text");
+    Object.assign(status, { value: 14 * 60_000 + 2000, since, notified: true });
+    await slot.behavior.emitRealtime("signals-changed", { repository: "acme/widgets" });
+    await waitFor(() => expect(card.textContent).toContain(`Now 14m 2s, over the limit since ${timingDate(since)}. The manager was notified.`));
+    expect(figure("Median").className).toContain("text-warning-text");
+    expect(figure("P95").className).not.toContain("text-warning-text");
+    expect(card.textContent).toContain("of the last 20 runs is over");
+  } finally { slot.lifecycle.unmount(); }
+});
+
+test("slow CI health detail shows the value, limit and start time", async () => {
+  const since = "2026-10-20T01:40:00Z";
+  const item = problem("slow_ci:example", "warning", 5, { since, what: "Median of the last 20 runs is 14m 2s, the limit is 12m." });
+  const slot = healthSlot(withProblems([item]), failingMain(), await freshPanels());
+  try {
+    expect(await slot.findByText(`Median of the last 20 runs is 14m 2s, the limit is 12m. Since ${timingDate(since)}.`)).toBeTruthy();
+  } finally { slot.lifecycle.unmount(); }
 });
