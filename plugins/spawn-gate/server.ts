@@ -399,12 +399,17 @@ Use the configured workflow. Changing gate settings to get a child started chang
     const controller = new AbortController();
     let timedOut = false;
     const timer = setTimeout(() => { timedOut = true; controller.abort(); }, 1_000);
+    const aborted = new Promise<never>((_, reject) => controller.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true }));
+    aborted.catch(() => {});
+    const read = (args: { types: readonly ["thread/identity"] | readonly ["turn/started"]; order?: "asc"; afterSeq?: string }) =>
+      Promise.race([bb.sdk.threads.events.list({ threadId, ...args, limit: "1", signal: controller.signal }), aborted]);
     try {
-      const events = await Promise.race([
-        bb.sdk.threads.events.list({ threadId, types: ["thread/started"], limit: "1", signal: controller.signal }),
-        new Promise<never>((_, reject) => controller.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true })),
-      ]);
-      return events.length > 0 ? "started" : "none";
+      // A provider session writes thread/identity, then the session runs turns of its own. A fork also holds its
+      // source's turns, but they are copied before its identity, so only a later turn counts.
+      const [identity] = await read({ types: ["thread/identity"], order: "asc" });
+      if (!identity) return "none";
+      const turns = await read({ types: ["turn/started"], afterSeq: String(identity.seq) });
+      return turns.length > 0 ? "started" : "none";
     } catch { return timedOut ? "history_timeout" : "history_unavailable"; } finally { clearTimeout(timer); }
   };
   const historyRefusals = {
@@ -423,7 +428,7 @@ Use the configured workflow. Changing gate settings to get a child started chang
     // threads, so the attempt alone does not say which one this is.
     const firstDispatch = ctx.thread.status === "pending" && ctx.attempt === "start-turn";
     if (!firstDispatch) {
-      // Existing provider sessions predate this gate; rejected starts have no thread/started event.
+      // Existing provider sessions predate this gate; rejected starts have no identity and turn of their own.
       const started = await startedBefore(ctx.thread.id);
       if (started === "history_timeout" || started === "history_unavailable") {
         metrics.record(ctx.project.id, "dispatch", started, { parentThreadId: ctx.parentThreadId });

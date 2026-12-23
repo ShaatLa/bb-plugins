@@ -17,6 +17,10 @@ const requestedExecution = { providerId: "codex", model: "example-model", reason
 const cleanups: (() => Promise<unknown>)[] = [];
 afterEach(async () => { vi.useRealTimers(); vi.unstubAllEnvs(); for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
+type HistoryEvent = { type: string; seq: number };
+const history = (...types: string[]): HistoryEvent[] => types.map((type, index) => ({ type, seq: index + 1 }));
+const startedHistory = history("thread/identity", "turn/started");
+
 async function launcher({ policyRequired = false, method = "card" } = {}) {
   const clone = await mkdtemp(join(tmpdir(), "spawn-dispatch-"));
   cleanups.push(() => rm(clone, { recursive: true, force: true }));
@@ -31,7 +35,9 @@ async function launcher({ policyRequired = false, method = "card" } = {}) {
   await writeFile(cli, `#!/bin/sh\nprintf '%s' '${JSON.stringify(card)}'\n`, { mode: 0o755 });
   vi.stubEnv("BB_CLI", cli);
 
-  const state = { source: "ok" as "ok" | "hang", sourceCalls: 0, reservations: 0, history: "empty" as "empty" | "started" | "hang" | "fail", historySignals: [] as AbortSignal[] };
+  const state = { source: "ok" as "ok" | "hang", sourceCalls: 0, reservations: 0, history: [] as HistoryEvent[],
+    // Which history read misbehaves: 1 is the identity read, 2 the turn read.
+    historyFault: null as null | { read: 1 | 2; kind: "hang" | "fail" }, identityDelayMs: 0, historySignals: [] as AbortSignal[] };
   const wb: { method: string }[] = [];
   const spawn = vi.fn(async (_request: { prompt: string }) => makeThreadResponse({ id: "thr_child", projectId: PROJECT }));
   const { bb, harness } = createFakePluginHost({ pluginId: "spawn-gate", agentSkillIds: ["spawn-gate"],
@@ -60,11 +66,19 @@ async function launcher({ policyRequired = false, method = "card" } = {}) {
     throw new Error(`Unexpected call ${rpc}`);
   });
   harness.sdk.stub("threads.get", async () => makeThreadResponse({ id: PARENT, projectId: PROJECT, parentThreadId: null, environmentId: "env_example" }));
-  harness.sdk.stub("threads.events.list", async ({ signal }: { signal?: AbortSignal }) => {
+  harness.sdk.stub("threads.events.list", async ({ types, afterSeq, order, limit, signal }:
+    { types?: string[]; afterSeq?: string; order?: "asc" | "desc"; limit?: string; signal?: AbortSignal }) => {
     if (signal) state.historySignals.push(signal);
-    if (state.history === "hang") return new Promise(() => {});
-    if (state.history === "fail") throw new Error("sdk detail that must not be copied");
-    return state.history === "started" ? [{ type: "thread/started" }] : [];
+    const read = types?.includes("turn/started") ? 2 : 1;
+    if (state.historyFault?.read === read) {
+      if (state.historyFault.kind === "hang") return new Promise(() => {});
+      throw new Error("sdk detail that must not be copied");
+    }
+    if (read === 1 && state.identityDelayMs) await new Promise(resolve => setTimeout(resolve, state.identityDelayMs));
+    const matched = state.history
+      .filter(event => (!types || types.includes(event.type)) && (afterSeq === undefined || event.seq > Number(afterSeq)))
+      .sort((a, b) => order === "desc" ? b.seq - a.seq : a.seq - b.seq);
+    return matched.slice(0, limit === undefined ? undefined : Number(limit));
   });
   harness.sdk.stub("threads.spawn", spawn);
   harness.sdk.stub("environments.get", async () => ({ hostId: "host_example" }));
@@ -216,13 +230,13 @@ it("checks an existing thread's history first and never spends or binds another 
   const prompt = h.prompt();
   const before = h.count("tokens");
   const bound = h.rows();
-  h.state.history = "started";
+  h.state.history = startedHistory;
   h.state.source = "hang";
   expect(await h.check({ thread: { id: "thr_old", projectId: PROJECT, status: "idle" }, attempt: "start-turn", input: { text: prompt } })).toEqual({ action: "proceed" });
   expect(h.count("tokens")).toBe(before);
   expect(h.rows()).toEqual(bound);
   // A thread with no history is a new session: it must hold its own admission, and a stranger's does not move.
-  h.state.history = "empty";
+  h.state.history = [];
   expect(await h.check({ thread: { id: "thr_other", projectId: PROJECT, status: "idle" }, attempt: "start-turn", input: { text: "No admission" } }))
     .toMatchObject({ action: "reject" });
   expect(h.rows()).toEqual(bound);
@@ -231,7 +245,7 @@ it("checks an existing thread's history first and never spends or binds another 
 it.each([
   ["an idle thread the host restarts", { id: "thr_existing", projectId: PROJECT, status: "idle" as const }, "start-turn" as const],
   ["an active thread joining a turn", { id: "thr_existing", projectId: PROJECT, status: "active" as const }, "join-turn" as const],
-])("never lets %s with no started event consume an in-flight attempt's valid token or take its child", async (_name, thread, attempt) => {
+])("never lets %s with no turn of its own consume an in-flight attempt's valid token or take its child", async (_name, thread, attempt) => {
   const h = await launcher({ policyRequired: true });
   const seen: { answer?: unknown; tokens?: number; rowsInFlight?: unknown; sourceCalls?: number } = {};
   h.spawn.mockImplementationOnce(async request => {
@@ -259,10 +273,57 @@ it("still lets a thread that already started proceed on its history without touc
   await h.start();
   const prompt = h.prompt();
   const bound = h.rows(), tokens = h.count("tokens");
-  h.state.history = "started";
+  h.state.history = startedHistory;
   expect(await h.check({ thread: idleThread, attempt: "start-turn", input: { text: prompt } })).toEqual({ action: "proceed" });
   expect(h.count("tokens")).toBe(tokens);
   expect(h.rows()).toEqual(bound);
+});
+
+it.each([
+  ["codex", history("thread/started", "thread/identity", "turn/started")],
+  ["claude-code", startedHistory],
+  ["antigravity", history("thread/identity", "item/completed", "turn/started")],
+  ["local-models", history("thread/identity", "turn/started", "turn/started")],
+])("remembers an idle %s session that predates the gate and reads its history only once", async (_provider, events) => {
+  const h = await launcher();
+  h.state.history = events;
+  const message = { thread: idleThread, initiator: "agent" as const, attempt: "start-turn" as const, input: { text: "Follow-up" } };
+  expect(await h.check(message)).toEqual({ action: "proceed" });
+  const reads = h.state.historySignals.length;
+  expect(reads).toBe(2);
+  h.state.historyFault = { read: 1, kind: "fail" };
+  expect(await h.check(message)).toEqual({ action: "proceed" });
+  expect(h.state.historySignals).toHaveLength(reads);
+  expect(dispatchReasons(h)).toEqual([]);
+});
+
+it.each([
+  ["a rejected launch", history("client/turn/requested")],
+  ["a rejected fork", history("turn/started", "item/completed", "client/turn/requested")],
+  ["a fresh prompt-less fork", history("turn/started", "item/completed", "thread/identity")],
+  ["a fresh prompt-less fork with thread/started", history("turn/started", "item/completed", "thread/started", "thread/identity")],
+  ["a session with an identity and no turn", history("thread/started", "thread/identity")],
+])("refuses %s and leaves another attempt's valid token and child alone", async (_name, events) => {
+  const h = await launcher({ policyRequired: true });
+  const seen: { answer?: unknown; tokens?: number; rows?: unknown } = {};
+  h.spawn.mockImplementationOnce(async request => {
+    h.state.history = events;
+    seen.answer = await h.check({ thread: idleThread, attempt: "start-turn", input: { text: request.prompt } });
+    seen.tokens = h.count("tokens");
+    seen.rows = h.rows();
+    return makeThreadResponse({ id: "thr_child", projectId: PROJECT });
+  });
+  await h.start();
+  expect(seen.answer).toMatchObject({ action: "reject", message: expect.stringContaining("existing_thread_not_started") });
+  expect(seen.tokens).toBe(1);
+  expect(seen.rows).toEqual([{ phase: "dispatching", childId: null }]);
+  expect(h.rows()).toEqual([{ phase: expect.any(String), childId: "thr_child" }]);
+});
+
+it("lets a fork that ran its own turn after its identity proceed", async () => {
+  const h = await launcher();
+  h.state.history = history("turn/started", "item/completed", "thread/identity", "turn/started");
+  expect(await h.check({ thread: idleThread, input: { text: "Follow-up" } })).toEqual({ action: "proceed" });
 });
 
 // 6 -----------------------------------------------------------------------------------------------
@@ -270,18 +331,20 @@ const dispatchReasons = (h: Launcher) => h.db().prepare("SELECT reason, SUM(coun
 const idleThread = { id: "thr_old", projectId: PROJECT, status: "idle" as const };
 
 it.each([
-  ["an agent", { initiator: "agent" as const }],
-  ["a system dispatch", { initiator: "system" as const, senderThreadId: null, parentThreadId: null }],
-])("cancels %s's history read at exactly 1,000 ms and refuses with history_timeout", async (_name, sender) => {
+  ["an agent", { initiator: "agent" as const }, 1 as const],
+  ["a system dispatch", { initiator: "system" as const, senderThreadId: null, parentThreadId: null }, 1 as const],
+  ["an agent", { initiator: "agent" as const }, 2 as const],
+])("cancels %s's history check at exactly 1,000 ms and refuses with history_timeout when read %s hangs", async (_name, sender, read) => {
   const h = await launcher();
-  h.state.history = "hang";
+  h.state.history = startedHistory;
+  h.state.historyFault = { read, kind: "hang" };
   h.state.source = "hang";
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   let answer: unknown;
   const pending = Promise.resolve(h.check({ thread: idleThread, input: { text: "Follow-up" }, ...sender })).then(value => { answer = value; });
   await vi.advanceTimersByTimeAsync(999);
   expect(answer).toBeUndefined();
-  expect(h.state.historySignals).toHaveLength(1);
+  expect(h.state.historySignals).toHaveLength(read);
   expect(h.state.historySignals[0]!.aborted).toBe(false);
   await vi.advanceTimersByTimeAsync(1);
   await pending;
@@ -292,9 +355,27 @@ it.each([
   expect(h.state.sourceCalls).toBe(0);
 });
 
-it("refuses an immediate history RPC failure with history_unavailable, at once and without copying the SDK's error", async () => {
+it("gives both history reads one shared second, so a slow identity read leaves the turn read only the rest", async () => {
   const h = await launcher();
-  h.state.history = "fail";
+  h.state.history = startedHistory;
+  h.state.identityDelayMs = 600;
+  h.state.historyFault = { read: 2, kind: "hang" };
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  let answer: unknown;
+  const pending = Promise.resolve(h.check({ thread: idleThread, input: { text: "Follow-up" } })).then(value => { answer = value; });
+  await vi.advanceTimersByTimeAsync(999);
+  expect(h.state.historySignals).toHaveLength(2);
+  expect(answer).toBeUndefined();
+  await vi.advanceTimersByTimeAsync(1);
+  await pending;
+  expect(answer).toMatchObject({ action: "reject", message: expect.stringContaining("history_timeout") });
+  expect(dispatchReasons(h)).toEqual([{ reason: "history_timeout", n: 1 }]);
+});
+
+it.each([1 as const, 2 as const])("refuses an immediate failure of history read %s with history_unavailable, at once and without copying the SDK's error", async read => {
+  const h = await launcher();
+  h.state.history = startedHistory;
+  h.state.historyFault = { read, kind: "fail" };
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   let answer: { action: string; message: string } | undefined;
   const pending = Promise.resolve(h.check({ thread: idleThread, input: { text: "Follow-up" } })).then(value => { answer = value as typeof answer; });
@@ -312,7 +393,7 @@ const humanWindow = { initiator: "user" as const, senderThreadId: null, parentTh
 
 it("lets an unadmitted idle human window through without any history read, even when that read would time out", async () => {
   const h = await launcher();
-  h.state.history = "hang";
+  h.state.historyFault = { read: 1, kind: "hang" };
   h.state.source = "hang";
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   let answer: unknown;
@@ -336,7 +417,7 @@ it.each([
   ["a system dispatch", { initiator: "system" as const, senderThreadId: null, parentThreadId: null }],
 ])("still reads history first for %s and refuses on its timeout", async (_name, sender) => {
   const h = await launcher();
-  h.state.history = "hang";
+  h.state.historyFault = { read: 1, kind: "hang" };
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   let answer: unknown;
   const pending = Promise.resolve(h.check({ thread: { id: "thr_ctl", projectId: PROJECT, status: "idle" }, input: { text: "Follow-up" }, ...sender })).then(value => { answer = value; });
@@ -351,14 +432,14 @@ it.each([
 
 it("keeps the distinct immediate failure code for those controls", async () => {
   const h = await launcher();
-  h.state.history = "fail";
+  h.state.historyFault = { read: 1, kind: "fail" };
   expect(await h.check({ thread: idleThread, input: { text: "Follow-up" }, ...humanWindow, origin: "cli" }))
     .toMatchObject({ action: "reject", message: expect.stringContaining("history_unavailable") });
 });
 
 it("never reads history for a pending thread's first start, and lets a disabled project and a human window through", async () => {
   const h = await launcher();
-  h.state.history = "hang";
+  h.state.historyFault = { read: 1, kind: "hang" };
   h.state.source = "hang";
   expect(await h.check({ input: { text: "Task" } })).toMatchObject({ action: "reject" });
   expect(h.state.historySignals).toHaveLength(0);

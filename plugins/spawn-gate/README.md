@@ -399,7 +399,8 @@ For an enabled project, all new agent and CLI starts require admission,
 including CLI starts without a parent. bb currently attributes agent shell
 starts as user/no-sender, so CLI origin cannot receive the human exemption.
 Human top-level starts from bb windows are exempt. Existing provider sessions
-are grandfathered using their `thread/started` event.
+are grandfathered when their history has a `turn/started` event after their
+first `thread/identity` event, on every provider.
 
 The hook rejects dispatch before provider execution across providers. Thread
 creation itself is unhooked: a rejected start can leave an idle row to archive.
@@ -419,16 +420,19 @@ template setting and never writes it. A token is handled in this order:
 | No proof, no saved check, policy needs none | The ordinary admission check. |
 
 A pending thread's first `start-turn` is a new session and reads no history.
-Any other thread is checked for `thread/started` first, before its token line is
-looked at, and a thread that already started proceeds. That local read is
-cancelled after one second. Either failure refuses the message, so the sender
+Any other thread is first checked for a `turn/started` after its first
+`thread/identity`, before its token line is looked at, and a thread that already
+started proceeds. A rejected start has neither event. A fork copies its source's
+turns ahead of its own identity, so a fork created without a prompt that never
+ran a turn of its own is refused. The check is up to two local reads, cancelled
+together after one second. Either failure refuses the message, so the sender
 can send it again, and each has its own stable code in the refusal and in the
 dispatch diagnostics: `history_timeout` when the read did not answer within the
 second, `history_unavailable` when the read failed at once. The sender sees only
 the code and a fixed sentence, never the underlying error. A token line that
 belongs to another attempt is never spent or bound by an existing thread.
 An admission opens a new session, so an existing thread whose history shows no
-`thread/started` never reaches the token either: it is refused with
+turn of its own never reaches the token either: it is refused with
 `existing_thread_not_started`, the token stays unspent, and an in-flight attempt
 keeps its own child.
 

@@ -16,7 +16,7 @@ const brief = "Review the task.\nReply only OK.";
 async function setup(enabled = true, existing = false) {
   let { bb, harness } = createFakePluginHost({ pluginId: "spawn-gate", agentSkillIds: ["spawn-gate"], sdk: { projects: { list: async () => [{ id: PROJECT, name: "Sample" }, { id: "proj_other", name: "Other" }] }, threads: {
     get: async () => makeThreadResponse({ projectId: PROJECT }),
-    events: { list: async () => existing ? [{ type: "thread/started" }] : [] },
+    events: { list: async ({ types }: { types?: readonly string[] }) => existing ? [{ type: types![0]!, seq: types![0] === "thread/identity" ? 1 : 2 }] : [] },
   } } });
   harness.sdk.stub("plugins.list", async () => ({ plugins: [] }));
   await plugin(bb);
