@@ -83,6 +83,7 @@ import { evaluateThreadHealth } from "../shared/thread-health";
 import { environmentPullRequests } from "../git-sync/environment-prs";
 import { dodService } from "../dod/service";
 import { dodContext, DodIncomplete } from "../dod/completion";
+import { noteSubjects } from "./note-subjects";
 import { normalizeDodText } from "../dod/text";
 import { consumeGrant } from "../session-roles/grants";
 import { navigationBadgeCounts } from "./badge";
@@ -1966,7 +1967,9 @@ export function registerHandlers(
       const comments = store.tasks.listComments(input.taskId);
       const deliveryRows = bb.storage.database().prepare<[string], { comment_id: string; payload: string }>("SELECT d.comment_id,d.payload FROM decision_deliveries d JOIN comments c ON c.id=d.comment_id WHERE c.task_id=? AND c.decision=1").all(input.taskId);
       const deliveries = new Map(deliveryRows.map(row => [row.comment_id, JSON.parse(row.payload)]));
-      const addDelivery = (comment: StoredComment) => ({ ...comment, ...(deliveries.has(comment.id) ? { decisionDelivery: deliveries.get(comment.id) } : {}) });
+      // Only the feed asks for a revision, and only it shows what a short note is about.
+      const subjects = input.withRevision ? noteSubjects(bb.storage.database(), input.taskId, comments) : new Map<string, string>();
+      const addDelivery = (comment: StoredComment) => ({ ...comment, ...(deliveries.has(comment.id) ? { decisionDelivery: deliveries.get(comment.id) } : {}), ...(subjects.has(comment.id) ? { subject: subjects.get(comment.id) } : {}) });
       // Taken in the same synchronous step as the rows, so the token is never newer than the data it came with.
       const revision = input.withRevision ? { revision: commentsRevisionPart(bb, input.taskId) } : {};
       if (input.resolveMetadata === false) {

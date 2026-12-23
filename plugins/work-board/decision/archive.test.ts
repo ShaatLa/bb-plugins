@@ -98,7 +98,7 @@ it.each(["mark-before-check", "check-before-mark"])("round trips a marked proof 
   if (order === "mark-before-check") { mark(); check(); } else { check(); mark(); }
   const capture = captureProject(source.bb, store, project.id);
   const archive = { manifest: capture.manifest, records: capture.records.map(r => archiveTaskSchema.parse(r)) };
-  expect(archive.manifest.version).toBe(46);
+  expect(archive.manifest.version).toBe(48);
   expect(() => restoreProject(source.bb, store, archive, new Map(), false)).not.toThrow();
   for (const [index, target] of targets.entries()) {
     const restored = createStore(target.bb);

@@ -2,7 +2,8 @@ import { contextPackHistory, contextPacksForProject } from "../context-pack/stor
 import { markTrackerDirty } from "../attention/ledger";
 import { rewriteLegacyAttachmentLinks } from "../shared/attachments";
 import { freezesDod, transitionDod } from "../dod/lifecycle";
-import { readDod } from "../dod/store";
+import { readDod, dodJournalIds } from "../dod/store";
+import { isCompactDodNote } from "../dod/journal";
 import { journalProofId, replayDodTail } from "./dod-replay";
 import { assertCardOrdinaryBudget } from "./card-size";
 import { endPauses } from "../pause/store";
@@ -150,7 +151,8 @@ export function captureProject(
     const { postMergeBranches: _localBranches, ...gitSync } = createGitSyncStore(bb.storage.database()).config(projectId);
     const manifest = archiveProjectSchema.parse({
       format: "bb-work-board",
-      version: leadIdle ? 47 : allComments.some(comment => comment.decision) ? 46 : contextPacks.size ? 45 : tasks.some(task => task.progressKind != null) ? 44 : dodTasks.size ? 43 : staffingSuccessors ? STAFFING_SUCCESSOR_ARCHIVE_VERSION : staffingV2 ? STAFFING_V2_ARCHIVE_VERSION : staffing ? STAFFING_ARCHIVE_VERSION : answeredWithdrawals ? ANSWERED_WITHDRAWAL_ARCHIVE_VERSION : recapNotes ? RECAP_NOTES_ARCHIVE_VERSION : baselines ? 35 : gateFacts ? 34 : exemptions.size > 0 ? 33 : roles ? 32 : crossCard ? 31 : 30,
+      // A Definition of done note that stores only the change needs v48; a project without one keeps its older version and bytes.
+      version: allComments.some(comment => comment.kind === "system" && isCompactDodNote(comment.body)) ? 48 : leadIdle ? 47 : allComments.some(comment => comment.decision) ? 46 : contextPacks.size ? 45 : tasks.some(task => task.progressKind != null) ? 44 : dodTasks.size ? 43 : staffingSuccessors ? STAFFING_SUCCESSOR_ARCHIVE_VERSION : staffingV2 ? STAFFING_V2_ARCHIVE_VERSION : staffing ? STAFFING_ARCHIVE_VERSION : answeredWithdrawals ? ANSWERED_WITHDRAWAL_ARCHIVE_VERSION : recapNotes ? RECAP_NOTES_ARCHIVE_VERSION : baselines ? 35 : gateFacts ? 34 : exemptions.size > 0 ? 33 : roles ? 32 : crossCard ? 31 : 30,
       ...(catalog !== null ? { sessionRoles: catalog } : {}),
       gitSync,
       project: { ...archiveProject, ...leadIdle },
@@ -457,8 +459,7 @@ export function restoreProject(
         dodMerges.set(taskId, { field: incoming, changed: new Set(incoming.items.map(item => item.id)), mutation: true });
         continue;
       }
-      const rows = db.prepare<[string], { id: string }>(`SELECT id FROM comments WHERE task_id=? AND kind='system' AND body LIKE 'Definition of done %' ORDER BY CASE WHEN dod_order IS NULL THEN 0 ELSE 1 END,dod_order,rowid`).all(taskId);
-      const localIds = rows.map(row => row.id);
+      const localIds = dodJournalIds(db, taskId);
       const comments = new Map(store.tasks.listComments(taskId).map(comment => [comment.id, comment]));
       const importedComments = new Map(record.comments.map(comment => [comment.id, comment]));
       const common = Math.min(localIds.length, incoming.journalIds.length);

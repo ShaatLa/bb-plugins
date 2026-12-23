@@ -1519,7 +1519,7 @@ describe("superseding an owner check", () => {
     expect(question).toEqual({ ...head, withdrawnAt: expect.any(String), withdrawnBy: "Agent", withdrawReason: input.reason });
     expect(structured.listQuestions(task.id)[0]?.supersededBy).toBe(head.id);
     expect(store.tasks.listComments(task.id).filter(c => c.body.startsWith("Question withdrawn"))).toMatchObject([
-      { kind: "system", authorName: "Agent", body: `Question withdrawn by Agent: ${head.prompt} — Reason: Review canceled` },
+      { kind: "system", authorName: "Agent", body: `Question withdrawn by Agent (revision ${head.revision}): ${head.prompt} — Reason: Review canceled` },
     ]);
     const refusal = `Question ${head.id} was withdrawn: Review canceled. Ask a new question if it is needed again.`;
     await expect(h.withdrawQuestion(request)).rejects.toThrow(refusal);
@@ -1816,5 +1816,39 @@ describe("owner check readiness", () => {
     const mixed = await ask("Does export work?", { ...evidence, mode: "multiple" });
     await structured.handlers.answerQuestion({ questionId: mixed.id, revision: 1, selectedOptionIds: mixed.options.map(option => option.id), authorName: "You" });
     expect(JSON.stringify(harness.sdk.callsTo("threads.send").at(-1))).not.toContain(reminder);
+  });
+});
+
+describe("question notes on the card", () => {
+  const long = "Which of the [example shares](https://example.com/shares) should each project get when the limit changes during the week?";
+
+  it("keeps first words and the revision, and a smoke note keeps the prompt of its own revision", async () => {
+    const { task, structured, store, harness, bb } = setup();
+    const h = structured.handlers;
+    const { question } = await h.createQuestion({ taskId: task.id, kind: "check", askedByThread: "thr_asker", prompt: long, mode: "single", options: [], smoke: "PASS: opened the screen." });
+    const { question: revised } = await h.updateQuestion({ questionId: question.id, revision: question.revision, prompt: "Does the menu show the reason?", steps: [], mode: question.mode, options: question.options, authorName: "Agent", askedByThread: "thr_asker" });
+    await h.withdrawQuestion({ questionId: question.id, taskId: task.id, revision: revised.revision, reason: "Replaced", authorName: "Agent" });
+    const bodies = () => store.tasks.listComments(task.id).map(comment => comment.body);
+    expect(bodies()).toContain(`Smoke test for check ${question.id} rev 1: PASS: opened the screen.`);
+    expect(bodies()).toContain("Question revised (revision 2): Does the menu show the reason?");
+    expect(bodies()).toContain("Question withdrawn by Agent (revision 2): Does the menu show the reason? — Reason: Replaced");
+    const smoke = async () => ((await harness.callRpc("listComments", { taskId: task.id, withRevision: true })) as { comments: { body: string; subject?: string }[] })
+      .comments.find(comment => comment.body.startsWith("Smoke test"))!;
+    expect((await smoke()).subject).toBe(long);
+    // A note in the old form carries an excerpt and still gets the prompt that splits it.
+    bb.storage.database().prepare("UPDATE comments SET body=? WHERE task_id=? AND body LIKE 'Smoke test%'")
+      .run(`Smoke test for check ${question.id} rev 1 (${long.slice(0, 100)}): PASS`, task.id);
+    expect((await smoke()).subject).toBe(long);
+    const db = bb.storage.database();
+    db.prepare("UPDATE task_questions SET payload=json_set(payload,'$.history',json('[]')) WHERE id=?").run(question.id);
+    expect(await smoke()).not.toHaveProperty("subject");
+  });
+
+  it("shortens a long prompt at a word and reduces a link to its label", async () => {
+    const { task, structured, store } = setup();
+    const h = structured.handlers;
+    const { question } = await h.createQuestion({ taskId: task.id, kind: "check", askedByThread: "thr_asker", prompt: "Short?", mode: "single", options: [] });
+    await h.updateQuestion({ questionId: question.id, revision: question.revision, prompt: long, steps: [], mode: question.mode, options: question.options, authorName: "Agent", askedByThread: "thr_asker" });
+    expect(store.tasks.listComments(task.id).map(comment => comment.body)).toContain("Question revised (revision 2): Which of the example shares should each project get when…");
   });
 });

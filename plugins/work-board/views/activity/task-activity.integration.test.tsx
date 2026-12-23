@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 // The real detail view and real useTasksQuery over the real API on a fake plugin host: what the activity feed costs
 // and shows after realtime events.
-import { act, cleanup } from "@testing-library/react";
+import { act, cleanup, fireEvent } from "@testing-library/react";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -96,6 +96,44 @@ async function mount(options: { block?: string } = {}) {
 }
 
 describe("activity feed over realtime events", () => {
+  it("an evidence link opens the collapsed session group that holds its comment and scrolls to it", async () => {
+    const t = await mount();
+    await waitUntil(() => t.slot.getByText("Progress 5"));
+    let proof = "";
+    await t.replay(async () => {
+      proof = t.store.tasks.createComment({ taskId: t.task.id, kind: "system", authorName: "You", body: "Thread attached · first" }).id;
+      t.store.tasks.createComment({ taskId: t.task.id, kind: "system", authorName: "You", body: "Thread attached · second" });
+      t.store.tasks.createComment({ taskId: t.task.id, kind: "system", authorName: "You", body: `Definition of done checked by You: item 1 itemid; evidence: ${proof}` });
+      await t.harness.callRpc("createComment", { taskId: t.task.id, body: "Newest", notify: false } as never);
+    });
+    await waitUntil(() => t.slot.getByText("Newest"));
+    expect(t.slot.queryByText(/Thread attached · first/)).toBeNull();
+    const scrolled = vi.spyOn(Element.prototype, "scrollIntoView");
+    await act(async () => { fireEvent.click(t.slot.getByRole("button", { name: "evidence" })); });
+    await waitUntil(() => t.slot.getByText(/Thread attached · first/));
+    expect(scrolled.mock.contexts.map((element) => (element as HTMLElement).dataset.commentId)).toEqual([proof]);
+    scrolled.mockRestore();
+    // The group still closes as one.
+    await act(async () => { fireEvent.click(t.slot.getByRole("button", { name: /Sessions changed/ })); });
+    expect(t.slot.queryByText(/Thread attached · first/)).toBeNull();
+    await t.dispose();
+  });
+
+  it("an evidence link loads the earlier history that hides its comment", async () => {
+    const t = await mount();
+    await waitUntil(() => t.slot.getByText("Progress 5"));
+    await t.replay(async () => {
+      for (let i = 6; i < 30; i++) t.store.tasks.createComment({ taskId: t.task.id, kind: "user", authorName: "You", body: `Later ${i}` });
+      t.store.tasks.createComment({ taskId: t.task.id, kind: "system", authorName: "You", body: `Definition of done checked by You: item 1 itemid; evidence: ${t.comments[0]!.id}` });
+      await t.harness.callRpc("createComment", { taskId: t.task.id, body: "Newest", notify: false } as never);
+    });
+    await waitUntil(() => t.slot.getByText("Newest"));
+    expect(t.slot.queryByText("Progress 0")).toBeNull();
+    await act(async () => { fireEvent.click(t.slot.getByRole("button", { name: "evidence" })); });
+    await waitUntil(() => t.slot.getByText("Progress 0"));
+    await t.dispose();
+  });
+
   it("opens with one comments read, then resolves thread titles", async () => {
     const t = await mount();
     await waitUntil(() => t.slot.getByText("Progress 5"));

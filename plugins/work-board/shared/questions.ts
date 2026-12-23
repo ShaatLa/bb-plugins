@@ -84,7 +84,7 @@ export function assertSupersessionLinks(questions: readonly TaskQuestion[], opti
 }
 
 // The target may hold one level of parentheses, as the task panel renders it (`/docs/a(b)/end`).
-const MARKDOWN_LINK = /\]\(\s*<?((?:[^()\s<>]|\([^()\s<>]*\))+)>?(?:\s+"[^"]*")?\s*\)/g;
+export const MARKDOWN_LINK = /\]\(\s*<?((?:[^()\s<>]|\([^()\s<>]*\))+)>?(?:\s+"[^"]*")?\s*\)/g;
 const BARE_URL = /\bhttps?:\/\/[^\s<>()\]]+/g;
 
 /** Distinct link targets in a question's prompt and steps: Markdown link targets and bare web URLs. */

@@ -36,6 +36,7 @@ import { scheduleRunSchema, scheduleSchema, scheduleSourceSchema } from "../shar
 import { archiveDodSchema, dodRecordProblem } from "./historical-dod";
 import { normalizeDodItems } from "../dod/text";
 import { validateDodJournal } from "./dod-replay";
+import { isCompactDodNote } from "../dod/journal";
 
 export const ANSWERED_WITHDRAWAL_ARCHIVE_VERSION = 37;
 export { STAFFING_ARCHIVE_VERSION };
@@ -90,6 +91,7 @@ export const archiveProjectSchema = z
       z.literal(45),
       z.literal(46),
       z.literal(47),
+      z.literal(48),
     ]),
     // `specLabels` was a v28 field; it is read and ignored.
     project: projectSchema.omit({ planFreeze: true, maxPlanIterations: true, ownerLanguage: true, planExemptionPolicy: true, sessionRoleInstructions: true }).extend({ specLabels: z.array(z.string()).optional(), checkReceipt: z.unknown().optional(), checkReadiness: z.unknown().optional(), doneRequiresReview: z.unknown().optional(), doneFromStatuses: z.unknown().optional(), staleIdleMinutes: z.unknown().optional(), statusNotifications: z.unknown().optional() }).transform(({ checkReceipt: _receipt, checkReadiness: _readiness, doneRequiresReview: _review, doneFromStatuses: _statuses, staleIdleMinutes: _idle, statusNotifications: _notifications, ...project }) => project),
@@ -346,6 +348,7 @@ export function validateArchive(archive: ProjectArchive): void {
     if (record.dod && manifest.version !== 42) throw new Error("Historical versioned DoD record requires archive v42");
     if (record.definitionOfDone && manifest.version < 43) throw new Error("Definition of done requires archive v43");
     if (record.dod && record.definitionOfDone) throw new Error("Mixed Definition of done records");
+    if (manifest.version < 48 && record.comments.some(comment => comment.kind === "system" && isCompactDodNote(comment.body))) throw new Error("Compact Definition of done notes require archive v48");
     if (record.dod) {
       const problem = dodRecordProblem(record.dod);
       if (problem) throw new Error(`${problem} (${record.task.id})`);

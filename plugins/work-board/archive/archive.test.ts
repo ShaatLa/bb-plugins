@@ -1,5 +1,6 @@
 import { createUlid } from "../db/store";
-import { createDod, readDod, setDodChecked } from "../dod/store";
+import { changeDod, createDod, readDod, setDodChecked } from "../dod/store";
+import { oldChange, oldMark } from "../dod/old-notes.fixtures";
 import { dodService } from "../dod/service";
 import { consumeGrant, issueGrant } from "../session-roles/grants";
 import { getWorkflowPolicy, planningStatusOf, workflowPolicySchema } from "../shared/workflow-policy";
@@ -762,6 +763,104 @@ it("enforces the exact ordinary byte limit with multibyte text and a damaged unr
   expect(readDod(db, task.id)).toEqual(before);
   expect(source.store.tasks.listComments(task.id)).toEqual(comments);
 });
+type DodWriter = (source: Awaited<ReturnType<typeof seed>>, taskId: string) => void;
+const writeOldNotes: DodWriter = (source, taskId) => {
+  const db = source.bb.storage.database();
+  const ids = () => readDod(db, taskId)!.items.map(item => item.id);
+  oldMark(db, source.store.tasks, taskId, ids()[0]!, true, "https://example.com/old");
+  // The edit of a checked item writes the invalidation note before its own.
+  oldChange(db, source.store.tasks, taskId, { operation: "edit", id: ids()[0]!, text: "Changed \"before\" → after; evidence: none" });
+  oldChange(db, source.store.tasks, taskId, { operation: "add", text: "Third" });
+  oldChange(db, source.store.tasks, taskId, { operation: "reorder", ids: [ids()[2]!, ids()[0]!, ids()[1]!] });
+  oldChange(db, source.store.tasks, taskId, { operation: "remove", id: ids()[0]! });
+};
+const writeNewNotes: DodWriter = (source, taskId) => {
+  const db = source.bb.storage.database();
+  const ids = () => readDod(db, taskId)!.items.map(item => item.id);
+  const change = (value: Parameters<typeof changeDod>[3]) => changeDod(db, source.store.tasks, taskId, value, "You");
+  setDodChecked(db, source.store.tasks, taskId, ids()[0]!, true, "https://example.com/new", "You");
+  change({ operation: "edit", id: ids()[0]!, text: "Rewritten [1] → (checked); reason: none" });
+  setDodChecked(db, source.store.tasks, taskId, ids()[0]!, true, "https://example.com/again", "You");
+  change({ operation: "add", text: "Fourth" });
+  change({ operation: "reorder", ids: [...ids()].reverse() });
+  change({ operation: "remove", id: ids().find(id => readDod(db, taskId)!.items.find(item => item.id === id)!.checked)! });
+  setDodChecked(db, source.store.tasks, taskId, ids()[0]!, true, "https://example.com/last", "You");
+  setDodChecked(db, source.store.tasks, taskId, ids()[0]!, false, "Retry", "You");
+};
+async function enrolled() {
+  const source = await seed();
+  source.store.tasks.updateProject(source.project.id, { dodEnabled: "on" });
+  const task = source.store.tasks.createTask({ projectId: source.project.id, title: "Enrolled", dodItems: ["First", "Second"] });
+  const snapshot = async () => {
+    const root = join(await directory(), "snapshot");
+    await exportProject(source.bb, source.store, source.project.id, root);
+    return root;
+  };
+  const version = async (root: string) => JSON.parse(await readFile(join(root, "project.json"), "utf8")).version as number;
+  return { ...source, task, snapshot, version };
+}
+it.each([
+  { form: "old", writers: [writeOldNotes], version: 43 },
+  { form: "new", writers: [writeNewNotes], version: 48 },
+  { form: "old and new", writers: [writeOldNotes, writeNewNotes], version: 48 },
+])("imports a card with $form Definition of done notes into an empty store and over an older snapshot", async ({ writers, version }) => {
+  const source = await enrolled();
+  const older = await source.snapshot();
+  for (const write of writers) write(source, source.task.id);
+  const newer = await source.snapshot();
+  expect(await source.version(newer)).toBe(version);
+  const db = source.bb.storage.database();
+  for (const first of [newer, older]) {
+    const target = setup();
+    await importProject(target.bb, target.store, first, false);
+    if (first === older) await importProject(target.bb, target.store, newer, true);
+    expect(readDod(target.bb.storage.database(), source.task.id)?.items).toEqual(readDod(db, source.task.id)?.items);
+    expect(target.store.tasks.listComments(source.task.id)).toEqual(source.store.tasks.listComments(source.task.id));
+  }
+});
+it.each([
+  { fault: "number", note: " edit ", from: /item 1 /, to: "item 2 " },
+  { fault: "id", note: " edit ", from: /item 1 \S+ /, to: "item 1 01HZZZZZZZZZZZZZZZZZZZZZZZ " },
+  { fault: "earlier text", note: " edit ", from: /"First"/, to: "\"Frist\"" },
+  { fault: "mark number", note: " checked ", from: /item 1 /, to: "item 2 " },
+])("refuses a Definition of done note with a wrong $fault before any write", async ({ note, from, to }) => {
+  const source = await enrolled();
+  const older = await source.snapshot();
+  const db = source.bb.storage.database();
+  const id = readDod(db, source.task.id)!.items[0]!.id;
+  changeDod(db, source.store.tasks, source.task.id, { operation: "edit", id, text: "Edited" }, "You");
+  setDodChecked(db, source.store.tasks, source.task.id, id, true, "https://example.com/proof", "You");
+  const newer = await source.snapshot();
+  const path = join(newer, "tasks", `${source.task.id}.json`);
+  const record = JSON.parse(await readFile(path, "utf8"));
+  const comment = record.comments.find((entry: { body: string }) => entry.body.includes(note));
+  expect(comment.body).toMatch(from);
+  comment.body = comment.body.replace(from, to);
+  await writeFile(path, jsonText(record));
+  const empty = setup();
+  await expect(importProject(empty.bb, empty.store, newer, false)).rejects.toThrow(/Definition of done/);
+  expect(empty.store.tasks.getProject(source.project.id)).toBeUndefined();
+  const target = setup();
+  await importProject(target.bb, target.store, older, false);
+  const before = target.store.tasks.listComments(source.task.id);
+  await expect(importProject(target.bb, target.store, newer, true)).rejects.toThrow(/Definition of done/);
+  expect(target.store.tasks.listComments(source.task.id)).toEqual(before);
+});
+it("raises the archive to v48 for one new-form note and refuses that note under v47", async () => {
+  const source = await enrolled();
+  const db = source.bb.storage.database();
+  oldChange(db, source.store.tasks, source.task.id, { operation: "add", text: "Third" });
+  expect(await source.version(await source.snapshot())).toBe(43);
+  changeDod(db, source.store.tasks, source.task.id, { operation: "add", text: "Fourth" }, "You");
+  const root = await source.snapshot();
+  const path = join(root, "project.json");
+  const manifest = JSON.parse(await readFile(path, "utf8"));
+  expect(manifest.version).toBe(48);
+  await writeFile(path, jsonText({ ...manifest, version: 47 }));
+  const target = setup();
+  await expect(importProject(target.bb, target.store, root, false)).rejects.toThrow(/require archive v48/);
+  expect(target.store.tasks.getProject(source.project.id)).toBeUndefined();
+});
 it("rejects a Definition of done record labeled with an older archive version before writing", async () => {
   const source = await seed();
   source.store.tasks.updateProject(source.project.id, { dodEnabled: "on" });
@@ -1322,7 +1421,7 @@ describe("opt-in paged archives", () => {
     await writeFile(pointerFile, exact);
     const projectFile = join(out, "project.json");
     const manifest = JSON.parse(await readFile(projectFile, "utf8"));
-    for (const invalid of [{ ...manifest, recordVersion: 40 }, { ...manifest, recordVersion: 48 }, { ...manifest, extra: true }]) {
+    for (const invalid of [{ ...manifest, recordVersion: 40 }, { ...manifest, recordVersion: 49 }, { ...manifest, extra: true }]) {
       await writeFile(projectFile, jsonText(invalid));
       await expect(read()).rejects.toThrow();
     }
@@ -4941,7 +5040,7 @@ describe("Context Pack archive history", () => {
       const root = join(await directory(), "archive");
       await exportProject(source.bb, source.store, source.project.id, root, undefined, { pageLargeTaskRecords: paged });
       const manifest = JSON.parse(await readFile(join(root, "project.json"), "utf8"));
-      expect(paged ? manifest.recordVersion : manifest.version).toBe(46);
+      expect(paged ? manifest.recordVersion : manifest.version).toBe(48);
       const target = setup();
       await importProject(target.bb, target.store, root, false);
       expect(target.store.tasks.getComment(proof.id)?.decision).toBe(true);

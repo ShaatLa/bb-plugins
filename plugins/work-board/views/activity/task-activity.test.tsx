@@ -26,7 +26,8 @@ import {
   type FeedLoadState,
 } from "./task-activity.js";
 
-const { rpcCall } = vi.hoisted(() => ({ rpcCall: vi.fn() }));
+// One object: session titles are cached per SDK connection.
+const { rpcCall, sdk } = vi.hoisted(() => ({ rpcCall: vi.fn(), sdk: { threads: { list: vi.fn(async () => [{ id: "thr_known", title: "Example manager" }]) } } }));
 
 vi.mock("../../shell/data.js", () => ({
   useMentionItems: () => [],
@@ -37,7 +38,7 @@ vi.mock("../../shell/data.js", () => ({
 vi.mock("@get-bb/plugin-sdk/app", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@get-bb/plugin-sdk/app")>()),
   useBbNavigate: () => ({ toThread: vi.fn() }),
-  useSdk: () => ({}),
+  useSdk: () => sdk,
   useSettings: () => ({ values: undefined, isLoading: false }),
   // The host renders Markdown; the stub exposes the source it was given.
   Markdown: ({ content }: { content: string }) => (
@@ -615,5 +616,27 @@ describe("DoD system journal", () => {
     expect(container.textContent).toContain(evidence);
     expect(container.querySelector(".truncate")).toBeNull();
     expect(container.querySelector("time")?.getAttribute("datetime")).toBe(createdAt);
+  });
+});
+
+describe("short system notes", () => {
+  const row = (body: string, authorName = "You") => render(<SystemEvent comment={{ ...comment("system"), authorName, body }} nowMs={Date.parse("2026-07-15T00:01:00.000Z")} />);
+
+  it("opens the text of a smoke test in place", () => {
+    row("Smoke test for check 01ABC rev 1: PASS: opened the screen.");
+    expect(screen.queryByText("PASS: opened the screen.")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "details" }));
+    expect(screen.getByText("PASS: opened the screen.")).toBeTruthy();
+  });
+
+  it("shows a session by its title, and an unavailable one without its id", async () => {
+    const { container } = row("Definition of done add by @thread:thr_known: item 2 itemid \"Second\"", "@thread:thr_known");
+    expect(await screen.findByRole("button", { name: "Example manager" })).toBeTruthy();
+    expect(container.textContent).not.toContain("thr_");
+    cleanup();
+    const missing = row("Thread attached · thr_missing");
+    await waitFor(() => expect(sdk.threads.list).toHaveBeenCalledWith(expect.objectContaining({ threadIds: ["thr_missing"] })));
+    expect(missing.container.textContent).toContain("Thread attached · a session");
+    expect(missing.container.textContent).not.toContain("thr_");
   });
 });

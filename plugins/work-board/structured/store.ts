@@ -3,6 +3,7 @@ import { answerIterationQuestion, drainIterationNotices, iterationQuestion } fro
 import { BLOCKED_ON_QUESTION, stepThreads, takePipelineAnswer } from "../pipeline/state";
 import { configuredManager } from "../attention/modes";
 import { delegatedAnswerThread } from "../shared/thread-ref";
+import { firstWords } from "../shared/first-words";
 import { assertNotPlanApproval, assertQuestionShape, assertReopenKeepsScope, assertStepsAtomic, assertStepsSingleAction, checkGuidance, isQuestionOpen, isWaitingOnOwner, normalizedPrompt, questionSnapshot, supersededRefusal } from "../shared/questions";
 import { OWNER_QUESTION, UNANSWERED_QUESTION, WAITING_ON_OWNER, NEWEST_UNANSWERED } from "../db/waiting-on-owner";
 import { CRITICAL_WAITING } from "../triage/store";
@@ -73,7 +74,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
         taskId: question.taskId,
         kind: "system",
         authorName: input.askedByThread ? `agent (${input.askedByThread})` : input.authorName ?? "You",
-        body: `Smoke test for check ${question.id} rev ${question.revision} (${question.prompt.slice(0, 100)}): ${smoke}`,
+        body: `Smoke test for check ${question.id} rev ${question.revision}: ${smoke}`,
       });
     }
   };
@@ -347,7 +348,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
       if (store.tasks.getTask(row.task_id)) {
         const question = getQuestion(row.question_id);
         syncDecisionLabel(row.task_id);
-        store.tasks.createComment({ taskId: row.task_id, kind: "system", authorName: "Work Board", body: `Question withdrawn by ${question.withdrawnBy}: ${question.prompt} — Reason: ${question.withdrawReason}` });
+        store.tasks.createComment({ taskId: row.task_id, kind: "system", authorName: "Work Board", body: `Question withdrawn by ${question.withdrawnBy} (revision ${question.revision}): ${firstWords(question.prompt)} — Reason: ${question.withdrawReason}` });
       }
       db.prepare("DELETE FROM plan_iteration_retirements WHERE question_id=?").run(row.question_id);
     }
@@ -860,7 +861,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
           taskId: next.taskId,
           kind: "system",
           authorName: input.authorName,
-          body: `Question revised (revision ${next.revision}): ${next.prompt}${current.answeredBy ? "\nA new decision is required; the previous answer is retained in question history." : ""}`,
+          body: `Question revised (revision ${next.revision}): ${firstWords(next.prompt)}`,
         });
         return next;
       });
@@ -916,7 +917,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
         wake = decisionTransition(next.taskId, before);
         store.tasks.createComment({
           taskId: next.taskId, kind: "system", authorName: input.authorName,
-          body: `Question withdrawn by ${next.withdrawnBy}: ${next.prompt} — Reason: ${next.withdrawReason}` +
+          body: `Question withdrawn by ${next.withdrawnBy} (revision ${next.revision}): ${firstWords(next.prompt)} — Reason: ${next.withdrawReason}` +
             (ownerDecision ? `\nOwner decision: ${ownerDecision.id} (revision ${ownerDecision.revision}). The check answer was retained.` : ""),
         });
         return next;

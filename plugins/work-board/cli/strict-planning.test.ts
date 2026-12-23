@@ -253,7 +253,7 @@ describe("scope change on an approved plan", () => {
     await lonely.approved();
     const json = JSON.parse((await lonely.run([...scope(), "--json"], AUTHOR)).stdout);
     expect(json).toMatchObject({ approvedVersion: 1, version: { version: 2 }, notice: { outcome: "none", recipient: null } });
-    expect(lonely.comments().at(-1)).toBe(`Scope change saved on approved plan v1 by ${AUTHOR}: Add the report (section, Risks). Manager: none · none`);
+    expect(lonely.comments().at(-1)).toBe(`Scope change saved on approved plan v1 by ${AUTHOR}: Add the report (section, Risks).`);
     expect(lonely.sentTo(MANAGER)).toEqual([]);
   });
 
@@ -279,7 +279,7 @@ describe("scope change on an approved plan", () => {
     expect(off).toMatchObject({ exitCode: 0, stderr: "" });
     expect(off.stdout).toContain("The manager was not told: the project turned these notices off; the change is logged on the card.");
     expect(await plan()).toMatchObject({ version: 3, state: "draft", scopeChangedAt: expect.any(String) });
-    expect(comments().at(-1)).toBe(`Scope change saved on approved plan v1 by ${AUTHOR}: Third (section, Risks). Manager: none · disabled (manager was not told: the project turned these notices off)`);
+    expect(comments().at(-1)).toBe(`Scope change saved on approved plan v1 by ${AUTHOR}: Third (section, Risks).`);
     expect(sentTo(MANAGER)).toHaveLength(1);
     expect(lookups()).toBe(asked);
     const json = JSON.parse((await run([...scope("Fourth", "3", "A fourth part."), "--json"], AUTHOR)).stdout);

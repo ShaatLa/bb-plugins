@@ -5,6 +5,9 @@ import { createUlid } from "../db/store";
 import { cardOrdinaryBytes } from "../archive/card-size";
 import { consumeGrant, issueGrant, GRANT_TTL_MS, MAX_OUTSTANDING_GRANTS } from "../session-roles/grants";
 import { getWorkflowPolicy } from "../shared/workflow-policy";
+import { validateDodJournal } from "../archive/dod-replay";
+import { changeDod, readDod, setDodChecked } from "./store";
+import { oldChange, oldMark } from "./old-notes.fixtures";
 
 async function setup() {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
@@ -293,7 +296,7 @@ describe("Definition of done integration", () => {
     await f.call("dodChange", { key: task.key, change, authorization: grant.ref });
     await expect(f.call("dodChange", { key: task.key, change, authorization: grant.ref })).rejects.toThrow();
     const comments = f.db.prepare("SELECT body FROM comments WHERE task_id=? ORDER BY rowid").all(task.id) as { body: string }[];
-    expect(comments.at(-1)?.body).toMatch(/thr_manager.*first.*second/);
+    expect(comments.at(-1)?.body).toMatch(/^Definition of done add by @thread:thr_manager: item 2 \S+ "second"$/);
     await f.call("updateTask", { taskId: task.id, status: "in_progress" });
     await expect(f.call("dodChange", { key: task.key, change: { operation: "add", text: "third" } })).rejects.toThrow(/frozen/);
     await f.call("updateTask", { taskId: task.id, status: "todo" });
@@ -942,5 +945,71 @@ describe("mark preconditions", () => {
     const legacy = await f.call("dodSetChecked", { key: card.id, id: item.id, checked: true, detail: request.detail });
     expect(legacy.dod.items[0].checked).toBe(true);
     expect((await f.call("dodSetChecked", { ...request, expectedItemText: "Changed" })).error.code).toBe("dod_item_stale");
+  });
+});
+
+describe("Definition of done notes", () => {
+  async function card() {
+    const f = await setup();
+    const { createStore } = await import("../api");
+    const store = createStore(f.bb).tasks;
+    store.updateProject(f.projectId, { dodEnabled: "on" });
+    const task = store.createTask({ projectId: f.projectId, title: "Notes", status: "todo", dodItems: ["First", "Second"] });
+    const items = () => readDod(f.db, task.id)!.items;
+    const ids = () => items().map(item => item.id);
+    // In journal order, whatever the timestamps say.
+    const journal = () => (f.db.prepare("SELECT id FROM comments WHERE task_id=? AND body LIKE 'Definition of done %' ORDER BY dod_order").all(task.id) as { id: string }[]).map(row => store.getComment(row.id)!);
+    return { ...f, store, task, items, ids, journal };
+  }
+
+  it("stores only the change of each operation, and the journal restores the history", async () => {
+    const f = await card();
+    const change = (value: Parameters<typeof changeDod>[3]) => changeDod(f.db, f.store, f.task.id, value, "You");
+    const mark = (id: string, checked: boolean, detail: string) => setDodChecked(f.db, f.store, f.task.id, id, checked, detail, "You");
+    const last = () => f.journal().at(-1)!.body;
+    const [first, second] = f.ids();
+    mark(first!, true, "https://example.com/a");
+    expect(last()).toBe(`Definition of done checked by You: item 1 ${first}; evidence: https://example.com/a`);
+    mark(first!, false, "Retry");
+    expect(last()).toBe(`Definition of done unchecked by You: item 1 ${first}; reason: Retry`);
+    mark(first!, true, "https://example.com/b");
+    change({ operation: "edit", id: first!, text: 'Say "a → b"; done' });
+    expect(last()).toBe(`Definition of done edit by You: item 1 ${first} "First" → "Say \\"a → b\\"; done"`);
+    expect(f.journal().at(-2)!.body).toBe(`Definition of done evidence invalidated by You: item ${first} text changed`);
+    change({ operation: "add", text: "Third" });
+    const third = f.ids()[2]!;
+    expect(last()).toBe(`Definition of done add by You: item 3 ${third} "Third"`);
+    change({ operation: "reorder", ids: [first!, third, second!] });
+    expect(last()).toBe("Definition of done reorder by You: items 1, 3, 2");
+    mark(third, true, "https://example.com/c");
+    change({ operation: "remove", id: third });
+    expect(last()).toBe(`Definition of done remove by You: item 2 ${third} "Third" (checked)`);
+    change({ operation: "remove", id: second! });
+    expect(last()).toBe(`Definition of done remove by You: item 2 ${second} "Second"`);
+    expect(() => validateDodJournal(f.journal(), f.items())).not.toThrow();
+  });
+
+  it.each(["equal", "reversed"])("names each new mark in the feed with the text of its moment when timestamps are %s", async order => {
+    const f = await card();
+    const [first, second] = f.ids();
+    const mark = (id: string, checked: boolean) => setDodChecked(f.db, f.store, f.task.id, id, checked, checked ? "https://example.com/p" : "Retry", "You");
+    mark(first!, true);
+    oldMark(f.db, f.store, f.task.id, first!, false, "Again");
+    oldChange(f.db, f.store, f.task.id, { operation: "edit", id: first!, text: "First, revised" });
+    mark(first!, true);
+    changeDod(f.db, f.store, f.task.id, { operation: "reorder", ids: [second!, first!] }, "You");
+    mark(second!, true);
+    changeDod(f.db, f.store, f.task.id, { operation: "edit", id: first!, text: "First, final" }, "You");
+    mark(first!, true);
+    changeDod(f.db, f.store, f.task.id, { operation: "add", text: "Third" }, "You");
+    changeDod(f.db, f.store, f.task.id, { operation: "remove", id: second! }, "You");
+    f.journal().forEach((comment, index) => f.db.prepare("UPDATE comments SET created_at=? WHERE id=?").run(`2026-01-01T00:00:${order === "equal" ? "00" : String(59 - index)}.000Z`, comment.id));
+    const listed = await f.call("listComments", { taskId: f.task.id, withRevision: true });
+    const subjects = new Map(listed.comments.map((comment: { id: string; subject?: string }) => [comment.id, comment.subject]));
+    expect(f.journal().filter(comment => / checked by /.test(comment.body)).map(comment => subjects.get(comment.id)))
+      .toEqual(["First", "First, revised", "Second", "First, final"]);
+    // Other callers keep the plain response.
+    const plain = await f.call("listComments", { taskId: f.task.id });
+    expect(plain.comments.some((comment: object) => "subject" in comment)).toBe(false);
   });
 });

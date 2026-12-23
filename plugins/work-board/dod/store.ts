@@ -4,6 +4,7 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksStore } from "../db";
 import { isClosedStatus } from "../shared/workflow-policy";
 import { normalizeDodItems, normalizeDodText } from "./text";
+import { dodChangeNote, dodMarkNote } from "./journal";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 export type DodItem = { id: string; text: string; checked: boolean };
@@ -15,6 +16,11 @@ export function readDod(db: Database, taskId: string): DodView | null {
   if (!row) return null;
   const items = db.prepare<[string], { id: string; text: string; checked: number }>("SELECT id,text,checked FROM task_dod_items WHERE task_id=? ORDER BY position").all(taskId);
   return { frozen: !!row.frozen, items: items.map(item => ({ ...item, checked: !!item.checked })) };
+}
+
+/** The card's journal notes in the order they were written, which their timestamps need not follow. */
+export function dodJournalIds(db: Database, taskId: string): string[] {
+  return db.prepare<[string], { id: string }>("SELECT id FROM comments WHERE task_id=? AND kind='system' AND body LIKE 'Definition of done %' ORDER BY CASE WHEN dod_order IS NULL THEN 0 ELSE 1 END,dod_order,rowid").all(taskId).map(row => row.id);
 }
 
 /** Runs in the creation transaction, after the task has been inserted. */
@@ -67,7 +73,7 @@ export function changeDod(db: Database, store: TasksStore, taskId: string, chang
   before.items.filter(item => !remaining.has(item.id)).forEach(item => remove.run(taskId, item.id));
   const write = db.prepare("INSERT INTO task_dod_items(id,task_id,position,text,checked) VALUES (?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET position=excluded.position, text=excluded.text, checked=excluded.checked");
   items.forEach((item, position) => write.run(item.id, taskId, position, item.text, item.checked ? 1 : 0));
-  store.createComment({ taskId, kind: "system", authorName: actor, body: `Definition of done ${change.operation} by ${actor}: ${JSON.stringify(before.items)} → ${JSON.stringify(items)}` });
+  store.createComment({ taskId, kind: "system", authorName: actor, body: dodChangeNote(change.operation, actor, before.items, items, "id" in change ? change.id : undefined) });
   return { frozen: before.frozen, items };
 }
 
@@ -90,6 +96,6 @@ export function setDodChecked(db: Database, store: TasksStore, taskId: string, i
   revokeDodOverrideGrants(db, taskId);
   revokeDodCheckGrants(db, taskId, { itemId: id });
   db.prepare("UPDATE task_dod_items SET checked=? WHERE task_id=? AND id=?").run(checked ? 1 : 0, taskId, id);
-  store.createComment({ taskId, kind: "system", authorName: actor, body: `Definition of done ${checked ? "checked" : "unchecked"} by ${actor}${pluginId ? ` via plugin ${pluginId}` : ""}: item ${id} ${JSON.stringify(item.text)}; ${checked ? "evidence" : "reason"}: ${detail}` });
+  store.createComment({ taskId, kind: "system", authorName: actor, body: dodMarkNote(checked, `${actor}${pluginId ? ` via plugin ${pluginId}` : ""}`, view.items.indexOf(item) + 1, id, detail) });
   return readDod(db, taskId)!;
 }

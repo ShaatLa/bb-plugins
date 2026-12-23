@@ -3,7 +3,7 @@ import { createPlanNoteStore } from "../plans/notes";
 import { contextPackHistory } from "../context-pack/store";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
-import { readDod } from "../dod/store";
+import { dodJournalIds, readDod } from "../dod/store";
 import { readExemption } from "../plan-exemption/record";
 import { createRecapNoteStore } from "../plans/recap-notes";
 import { questionSchema } from "../shared/contract";
@@ -25,7 +25,7 @@ function cardRecord(bb: BbPluginApi, store: TasksApiStore, taskId: string, whole
   const links = db.prepare<[string], { payload: string }>("SELECT payload FROM task_pr_links WHERE task_id=? ORDER BY identity").all(taskId).map(row => prLinkSchema.parse(JSON.parse(row.payload)));
   const questions = db.prepare<[string], { payload: string }>("SELECT q.payload FROM task_questions q WHERE q.task_id=? AND NOT EXISTS (SELECT 1 FROM plan_iteration_holds h WHERE h.question_id=q.id) ORDER BY q.id").all(taskId).map(row => questionSchema.parse(JSON.parse(row.payload)));
   const comments = store.tasks.listComments(taskId).sort(byId);
-  const journalIds = db.prepare<[string], { id: string }>("SELECT id FROM comments WHERE task_id=? AND kind='system' AND body LIKE 'Definition of done %' ORDER BY CASE WHEN dod_order IS NULL THEN 0 ELSE 1 END,dod_order,rowid").all(taskId).map(row => row.id);
+  const journalIds = dodJournalIds(db, taskId);
   const dod = readDod(db, taskId);
   const staffing = captureStaffingProject(db, task.projectId, taskId).get(taskId);
   const recapNotes = createRecapNoteStore(db).capture(taskId);

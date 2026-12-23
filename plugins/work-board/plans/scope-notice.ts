@@ -58,7 +58,7 @@ export async function noticeScopeChange(bb: BbPluginApi, store: TasksApiStore, i
   } catch (error) {
     notice = { recipient: managerOf(db, task.projectId) ?? null, outcome: "failed", reason: errorMessage(error) };
   }
-  const line = `Scope change saved on approved plan v${change.approved} by ${by}: ${summary} (${attempt}). Manager: ${notice.recipient ?? "none"} · ${notice.outcome === "failed" ? `failed: ${notice.reason}` : notice.outcome}${notice.outcome === "disabled" ? " (manager was not told: the project turned these notices off)" : ""}`;
+  const line = `Scope change saved on approved plan v${change.approved} by ${by}: ${summary} (${attempt}).${notice.outcome === "none" || notice.outcome === "disabled" ? "" : ` Manager: ${notice.recipient ?? "none"} · ${notice.outcome === "failed" ? `failed: ${notice.reason}` : notice.outcome}`}`;
   store.tasks.createComment({ taskId: task.id, kind: "system", authorName: "Work Board", body: line });
   bb.realtime.publish("comments:changed", { taskId: task.id });
   if (notice.outcome === "failed") bb.log.warn(`${task.key}: ${line}`);

@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import ArrowUp02Icon from "@hugeicons/core-free-icons/ArrowUp02Icon";
 import AttachmentIcon from "@hugeicons/core-free-icons/AttachmentIcon";
@@ -54,6 +54,11 @@ import { CommentAuthor } from "./comment-author.js";
 import { CommentProviderAvatar } from "./provider-logo.js";
 import { EvidenceSection } from "../detail/evidence";
 import { useOpenThread } from "../../components/open-thread";
+import { BbLink } from "../../components/bb-link";
+import { useThreadNames } from "../../components/thread-names";
+import { truncateTitle } from "../../shared/first-words.js";
+import { noteTime, sessionSegments, systemNote, systemText } from "./system-note.js";
+import { THREAD_NAME_MAX } from "./thread-label.js";
 
 interface FeedEntry {
   comment: DisplayComment;
@@ -331,23 +336,78 @@ export function AttachmentTracks({
   );
 }
 
-export function SystemEvent({ comment, nowMs }: { comment: Comment; nowMs: number }) {
+/** A stored text with each session reference shown as the session's title; an id is never shown. */
+function SessionText({ text, titles, open }: { text: string; titles: ReadonlyMap<string, string>; open: (id: string) => void }) {
+  return <>{sessionSegments(text).map((segment, index) => {
+    if (typeof segment === "string") return <Fragment key={index}>{segment}</Fragment>;
+    const title = titles.get(segment.threadId);
+    return title === undefined
+      ? <Fragment key={index}>a session</Fragment>
+      : <button key={index} type="button" title={title} className="inline p-0 text-left hover:underline" onClick={() => open(segment.threadId)}>{truncateTitle(title, THREAD_NAME_MAX)}</button>;
+  })}</>;
+}
+
+const noteLink = "underline decoration-subtle-foreground underline-offset-[3px]";
+
+export function SystemEvent({ comment, nowMs, commentIds, onShowComment }: {
+  comment: DisplayComment;
+  nowMs: number;
+  /** The comments of the feed, shown or still under "earlier activity". */
+  commentIds?: ReadonlySet<string>;
+  onShowComment?: (commentId: string) => void;
+}) {
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const openThread = useOpenThread();
+  const titles = useThreadNames(sessionSegments(`${comment.authorName}\n${comment.body}\n${comment.subject ?? ""}`).flatMap((segment) => typeof segment === "string" ? [] : [segment.threadId]));
+  const shown = (text: string) => <SessionText text={text} titles={titles} open={openThread} />;
+  const note = systemNote(comment);
   const dod = comment.body.startsWith("Definition of done ");
+  const dot = <span aria-hidden className={cn("mx-[7px] size-2 shrink-0 rounded-full border-2 border-muted bg-card", note && "mt-1.5")} />;
+  if (note) {
+    const { evidence } = note;
+    const muted = "text-muted-foreground";
+    return (
+      <div data-comment-id={comment.id} className="relative z-[1] my-2 flex items-start gap-2 text-[0.875rem] leading-[1.45]">
+        {dot}
+        <div className="min-w-0 [overflow-wrap:anywhere]">
+          <div>
+            {note.done ? <span className="text-success">✓ </span> : null}
+            {shown(note.text)}
+            {note.actor ? <> <span className={muted}>by</span> {shown(note.actor)}</> : null}
+            {evidence ? <>
+              <span className={muted}> · </span>
+              {"href" in evidence ? <BbLink className={noteLink} href={evidence.href}>evidence</BbLink>
+                : commentIds?.has(evidence.commentId) && onShowComment ? <button type="button" className={noteLink} onClick={() => onShowComment(evidence.commentId)}>evidence</button>
+                  : "evidence"}
+            </> : null}
+            {note.details !== undefined ? <>
+              <span className={muted}> · </span>
+              <button type="button" aria-expanded={detailsOpen} className={noteLink} onClick={() => setDetailsOpen(!detailsOpen)}>details</button>
+            </> : null}
+            <span className={muted}> · <time dateTime={comment.createdAt}>{noteTime(comment.createdAt, nowMs)}</time></span>
+          </div>
+          {note.lines ? <div className="mt-1 space-y-[3px] border-l-2 border-border pl-3">
+            {note.lines.map((line, index) => line.removed
+              ? <div key={index}><del className={cn(muted, "decoration-subtle-foreground")}>{shown(line.text)}</del></div>
+              : <div key={index} className={cn("whitespace-pre-wrap", line.muted && muted)}>{shown(line.text)}</div>)}
+          </div> : null}
+          {detailsOpen && note.details !== undefined ? <div className="mt-1 whitespace-pre-wrap border-l-2 border-border pl-3">{shown(note.details)}</div> : null}
+        </div>
+      </div>
+    );
+  }
   return (
-    <div className="relative z-[1] my-2 flex items-center gap-2 text-xs text-muted-foreground">
-      <span
-        aria-hidden
-        className="mx-[7px] size-2 shrink-0 rounded-full border-2 border-muted bg-card"
-      />
+    <div data-comment-id={comment.id} className="relative z-[1] my-2 flex items-center gap-2 text-xs text-muted-foreground">
+      {dot}
       <span className={cn("min-w-0", dod ? "whitespace-pre-wrap break-all" : "truncate")}>
-        {splitSystemBody(comment.body, comment.authorName).map(
+        {splitSystemBody(systemText(comment.body), comment.authorName).map(
           (segment, index) =>
             segment.bold ? (
               <span key={index} className="font-medium text-foreground/80">
-                {segment.text}
+                {shown(segment.text)}
               </span>
             ) : (
-              <span key={index}>{segment.text}</span>
+              <span key={index}>{shown(segment.text)}</span>
             ),
         )}
         <span className="text-muted-foreground/70">
@@ -379,7 +439,7 @@ export function CommentCard({ entry, nowMs }: { entry: FeedEntry; nowMs: number 
   const lookup = useTaskKeys(keys);
   const resolved = new Map(keys.flatMap((key) => { const task = lookup(key); return task ? [[key, task.currentKey] as const] : []; }));
   return (
-    <div className="relative mb-3.5 flex gap-2.5">
+    <div data-comment-id={comment.id} className="relative mb-3.5 flex gap-2.5">
       {agent ? (
         <CommentProviderAvatar provider={comment.provider} />
       ) : (
@@ -668,6 +728,22 @@ export function TaskActivity({ taskId, pullRequests }: TaskActivityProps) {
   const entries = useMemo(() => feed.data ?? [], [feed.data]);
   const comments = useMemo(() => entries.map((entry) => entry.comment), [entries]);
   const visibleEntries = entries.slice(-visibleCount);
+  const commentIds = useMemo(() => new Set(comments.map((comment) => comment.id)), [comments]);
+  const section = useRef<HTMLElement>(null);
+  const [target, setTarget] = useState<string | null>(null);
+  // An evidence link: load the earlier history and open the session group that hide its comment, then scroll to it once it is on screen.
+  const showComment = (commentId: string) => {
+    const needed = entries.length - entries.findIndex((entry) => entry.comment.id === commentId);
+    if (needed > visibleCount) setHistory({ taskId, count: needed });
+    setExpanded({ taskId, ids: [...expandedIds, commentId] });
+    setTarget(commentId);
+  };
+  useEffect(() => {
+    if (!target) return;
+    [...(section.current?.querySelectorAll<HTMLElement>("[data-comment-id]") ?? [])].find((element) => element.dataset.commentId === target)?.scrollIntoView({ behavior: "smooth", block: "center" });
+    setTarget(null);
+  }, [target]);
+  const systemEvent = (comment: DisplayComment) => <SystemEvent key={comment.id} comment={comment} nowMs={nowMs} commentIds={commentIds} onShowComment={showComment} />;
   const [expanded, setExpanded] = useState<{ taskId: string; ids: string[] }>({ taskId, ids: [] });
   const expandedIds = expanded.taskId === taskId ? expanded.ids : [];
   const groups: FeedEntry[][] = [];
@@ -683,7 +759,7 @@ export function TaskActivity({ taskId, pullRequests }: TaskActivityProps) {
   );
 
   return (
-    <section aria-label="Activity">
+    <section aria-label="Activity" ref={section}>
       <EvidenceSection key={taskId} taskId={taskId} comments={comments} pullRequests={pullRequests} />
       <div className="mt-6 border-t border-border-hairline" />
       <div className="flex flex-wrap items-center justify-between gap-2 pb-3 pt-4">
@@ -712,16 +788,18 @@ export function TaskActivity({ taskId, pullRequests }: TaskActivityProps) {
         ) : null}
         {groups.map((group) => {
           const entry = group[0];
-          if (group.length === 1) return entry.comment.kind === "system" ? <SystemEvent key={entry.comment.id} comment={entry.comment} nowMs={nowMs} /> : <CommentCard key={entry.comment.id} entry={entry} nowMs={nowMs} />;
+          if (group.length === 1) return entry.comment.kind === "system" ? systemEvent(entry.comment) : <CommentCard key={entry.comment.id} entry={entry} nowMs={nowMs} />;
           const id = entry.comment.id;
           const counts = (["attached", "detached", "failed"] as const).map((kind) => ({ kind, count: group.filter((item) => threadLinkKind(item.comment.body) === kind).length })).filter((item) => item.count);
-          const open = expandedIds.includes(id);
+          // Any member counts: an evidence link names its own comment, and earlier history can change which one is first.
+          const members = group.map((item) => item.comment.id);
+          const open = members.some((member) => expandedIds.includes(member));
           return <div key={id}>
-            <button type="button" aria-expanded={open} className="relative z-[1] my-2 flex items-center gap-2 text-xs text-muted-foreground" onClick={() => setExpanded({ taskId, ids: open ? expandedIds.filter((value) => value !== id) : [...expandedIds, id] })}>
+            <button type="button" aria-expanded={open} className="relative z-[1] my-2 flex items-center gap-2 text-xs text-muted-foreground" onClick={() => setExpanded({ taskId, ids: open ? expandedIds.filter((value) => !members.includes(value)) : [...expandedIds, id] })}>
               <span aria-hidden className="mx-[7px] size-2 shrink-0 rounded-full border-2 border-muted bg-card" />
               <span>{open ? "⌄" : "›"} Sessions changed: {counts.map(({ kind, count }) => `${count} ${kind}`).join(", ")} · {formatRelativeTime(group[group.length - 1].comment.createdAt, nowMs)}</span>
             </button>
-            {open ? group.map((item) => <SystemEvent key={item.comment.id} comment={item.comment} nowMs={nowMs} />) : null}
+            {open ? group.map((item) => systemEvent(item.comment)) : null}
           </div>;
         })}
       </div>

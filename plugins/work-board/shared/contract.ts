@@ -477,6 +477,8 @@ const displayCommentSchema = commentSchema
     threadTitle: z.string().nullable(),
     provider: commentProviderSchema.nullable(),
     threadAvailable: z.boolean().optional(),
+    /** Feed only: the item or question text a short note is about. */
+    subject: z.string().optional(),
     decisionDelivery: z.object({ outcome: z.enum(["pending", "sent", "no_lead", "recipient_unavailable", "failed", "skipped"]), targetThreadId: z.string().nullable(), reason: z.string().nullable() }).strict().optional(),
   })
   .strict();
