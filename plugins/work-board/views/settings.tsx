@@ -646,8 +646,8 @@ function NotificationsSection({ project }: SectionProps) {
     }
   };
   return <SettingsCard title="Notifications" description="Report recipients and delivery. Up: leads report to manager, others to lead." save={save.status}>
-    <div className="@container space-y-3">{types.map(type => <ReportTypeRow key={type.kind} projectId={project.id} kind={type.kind} guidance={type} write={write} onRemove={() => { setError(null); setDialog(type.kind); }} />)}</div>
-    <Button size="sm" disabled={!Array.isArray(typesValue)} onClick={() => { setName(""); setWhen(""); setAction(""); setError(null); setDialog("__create__"); }}>Add type</Button>
+    <div className="@container">{types.map(type => <ReportTypeRow key={type.kind} projectId={project.id} kind={type.kind} guidance={type} write={write} onRemove={() => { setError(null); setDialog(type.kind); }} />)}</div>
+    <Button size="sm" variant="outline" disabled={!Array.isArray(typesValue)} onClick={() => { setName(""); setWhen(""); setAction(""); setError(null); setDialog("__create__"); }}>Add type</Button>
     {typesQuery.error && <p role="alert">{typesQuery.error}</p>}
     <Dialog open={dialog !== null} onOpenChange={open => { if (!open) setDialog(null); }}>
       <DialogContent><DialogHeader><DialogTitle>{dialog === "__create__" ? "Add report type" : "Remove report type"}</DialogTitle><DialogDescription>{dialog === "__create__" ? "Choose a unique identifier." : `Remove ${dialog?.toUpperCase()}? Historical card states remain unchanged.`}</DialogDescription></DialogHeader>
@@ -665,26 +665,56 @@ function ReportTypeRow({ projectId, kind, guidance, write, onRemove }: { project
   const value = query.data?.projectId === projectId ? query.data.values[key] : undefined;
   const mode = modeQuery.data?.projectId === projectId ? modeQuery.data.values[modeKey] : undefined;
   const label = kind.toUpperCase();
-  return <div><div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2 @[32rem]:grid-cols-[minmax(0,1fr)_minmax(0,10rem)_minmax(0,8rem)_auto]">
-    <span className="min-w-0 break-all text-sm">{label}</span>
-    <div className="row-start-2 col-start-1 @[32rem]:row-auto @[32rem]:col-auto min-w-0"><Select value={typeof value === "string" ? value : "none"} disabled={value == null} onValueChange={next => void write(key, next, query.refresh)}><SelectTrigger aria-label={`${label} recipient`} className="h-8 w-full"><SelectValue /></SelectTrigger><SelectContent>{[["none", "Nobody"], ["lead", "Lead"], ["manager", "Manager"], ["both", "Lead and manager"], ["up", "Up"]].map(([v, text]) => <SelectItem key={v} value={v}>{text}</SelectItem>)}</SelectContent></Select></div>
-    <div className="row-start-3 col-start-1 @[32rem]:row-auto @[32rem]:col-auto min-w-0"><Select value={mode === "steer" ? "steer" : "queue"} disabled={value == null || value === "none" || (mode !== "queue" && mode !== "steer")} onValueChange={next => void write(modeKey, next, modeQuery.refresh)}><SelectTrigger aria-label={`${label} delivery mode`} className="h-8 w-full"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="queue">Queue</SelectItem><SelectItem value="steer">Steer</SelectItem></SelectContent></Select></div>
-    <Button type="button" variant="ghost" size="icon" className="size-7 shrink-0 row-start-1 col-start-2 @[32rem]:row-auto @[32rem]:col-auto" aria-label={`Remove ${label}`} onClick={onRemove}><Icon name="Trash2" className="size-3.5" /></Button>
-  </div><GuidanceInput label={`${label} when to send`} field={`reportWhen.${kind}`} value={guidance.when} required write={write} /><GuidanceInput label={`${label} what to do`} field={`reportAction.${kind}`} value={guidance.action} write={write} />{(query.error || modeQuery.error) && <p role="alert">{query.error || modeQuery.error}</p>}</div>;
+  const [open, setOpen] = useState(false);
+  const [failed, setFailed] = useState<Partial<Record<string, boolean>>>({});
+  const panel = useId();
+  // A row with an unsaved field stays open until the field saves or is reverted.
+  const stuck = Object.values(failed).some(Boolean);
+  const expanded = open || stuck;
+  const fieldError = (field: string, error: boolean) => { setFailed(current => ({ ...current, [field]: error })); if (error) setOpen(true); };
+  return <div className="border-t border-border py-2.5">
+    <div className="flex flex-col gap-2 @[34rem]:flex-row @[34rem]:items-center @[34rem]:gap-3">
+      <button type="button" aria-expanded={expanded} aria-controls={panel} onClick={() => { if (!stuck) setOpen(!open); }}
+        className="-ml-1 flex min-w-0 items-start gap-1.5 rounded-md p-1 text-left hover:bg-state-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring @[34rem]:flex-1">
+        <Icon name="ChevronRight" aria-hidden className={cn("mt-0.5 size-3.5 shrink-0 text-muted-foreground transition-transform motion-reduce:transition-none", expanded && "rotate-90")} />
+        <span className="min-w-0">
+          <span className="block break-all text-sm">{label}</span>
+          {expanded ? null : guidance.when
+            ? <span className="line-clamp-2 text-xs text-muted-foreground [overflow-wrap:anywhere]">{guidance.when}</span>
+            : <span className="block text-xs text-amber-600 dark:text-amber-400">No “When to send” text</span>}
+        </span>
+      </button>
+      <div className="flex min-w-0 items-center gap-2">
+        <div className="min-w-0 flex-1 @[34rem]:w-40 @[34rem]:flex-none"><Select value={typeof value === "string" ? value : "none"} disabled={value == null} onValueChange={next => void write(key, next, query.refresh)}><SelectTrigger aria-label={`${label} recipient`} className="h-8 w-full"><SelectValue /></SelectTrigger><SelectContent>{[["none", "Nobody"], ["lead", "Lead"], ["manager", "Manager"], ["both", "Lead and manager"], ["up", "Up"]].map(([v, text]) => <SelectItem key={v} value={v}>{text}</SelectItem>)}</SelectContent></Select></div>
+        <div className="w-28 shrink-0"><Select value={mode === "steer" ? "steer" : "queue"} disabled={value == null || value === "none" || (mode !== "queue" && mode !== "steer")} onValueChange={next => void write(modeKey, next, modeQuery.refresh)}><SelectTrigger aria-label={`${label} delivery mode`} className="h-8 w-full"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="queue">Queue</SelectItem><SelectItem value="steer">Steer</SelectItem></SelectContent></Select></div>
+        <Button type="button" variant="ghost" size="icon" className="size-7 shrink-0 text-muted-foreground" aria-label={`Remove ${label}`} onClick={onRemove}><Icon name="Trash2" className="size-3.5" /></Button>
+      </div>
+    </div>
+    <div id={panel} hidden={!expanded} className={expanded ? "grid gap-3 pt-2.5 @[34rem]:grid-cols-2 @[34rem]:pl-[22px]" : undefined}>
+      <GuidanceInput name={`${label} when to send`} title="When to send" note="the sender reads this" field={`reportWhen.${kind}`} value={guidance.when} required write={write} onError={fieldError} />
+      <GuidanceInput name={`${label} what to do`} title="What to do" note="the recipient reads this, optional" field={`reportAction.${kind}`} value={guidance.action} write={write} onError={fieldError} />
+    </div>
+    {(query.error || modeQuery.error) && <p role="alert" className="text-xs text-destructive">{query.error || modeQuery.error}</p>}
+  </div>;
 }
 
 
-function GuidanceInput({label, field, value, required, write}: {label: string; field: string; value: string | null; required?: boolean; write: (key: string, value: unknown, refresh?: () => Promise<unknown>, onError?: (error: unknown) => void) => Promise<boolean>}) {
+function GuidanceInput({name, title, note, field, value, required, write, onError}: {name: string; title: string; note: string; field: string; value: string | null; required?: boolean; write: (key: string, value: unknown, refresh?: () => Promise<unknown>, onError?: (error: unknown) => void) => Promise<boolean>; onError: (field: string, failed: boolean) => void}) {
   const id = useId();
   const [draft, setDraft] = useState(value ?? "");
   const [error, setError] = useState<string | null>(null);
   useEffect(() => { if (!error) setDraft(value ?? ""); }, [value]);
+  const report = (message: string | null) => { setError(message); onError(field, message !== null); };
   const save = async () => {
-    if (draft.replace(/\r\n?/g, "\n").trim().length > 500 || (required && !draft.trim() && value)) { setError("Enter guidance up to 500 characters."); return; }
-    if (draft.trim() === (value ?? "")) { setError(null); return; }
-    await write(field, draft, undefined, failure => setError(errorMessage(failure))).then(ok => { if (ok) setError(null); });
+    if (draft.replace(/\r\n?/g, "\n").trim().length > 500 || (required && !draft.trim() && value)) { report("Enter guidance up to 500 characters."); return; }
+    if (draft.trim() === (value ?? "")) { report(null); return; }
+    await write(field, draft, undefined, failure => report(errorMessage(failure))).then(ok => { if (ok) report(null); });
   };
-  return <div><div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)] items-center gap-2"><label htmlFor={id} className="text-sm">{label}</label><Textarea id={id} value={draft} placeholder={required ? "Missing guidance" : "Optional"} onChange={e => setDraft(e.target.value)} onBlur={() => void save()} onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); e.currentTarget.blur(); } }} /></div>{error && <p role="alert">{error}</p>}</div>;
+  return <div className="min-w-0 space-y-1.5">
+    <label htmlFor={id} className="block text-xs text-muted-foreground"><span className="text-sm font-medium text-foreground">{title}</span> · {note}</label>
+    <Textarea id={id} aria-label={name} aria-invalid={error !== null} aria-describedby={error ? `${id}-error` : undefined} value={draft} placeholder={required ? "Missing guidance" : "Optional"} onChange={e => setDraft(e.target.value)} onBlur={() => void save()} onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); e.currentTarget.blur(); } }} />
+    {error && <p id={`${id}-error`} role="alert" className="text-xs text-destructive">{error}</p>}
+  </div>;
 }
 
 export function DodSection({ project, onSaved, surfaceMode = "readonly" }: SectionProps) {

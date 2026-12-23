@@ -9,7 +9,8 @@ import { Switch } from "@/components/ui/switch";
 import { ManagerChangeDialog, NO_MANAGER } from "../components/manager-change-dialog.js";
 import { DisclosureSummary } from "../components/disclosure.js";
 import { formatRelativeTime } from "./activity/time.js";
-import { useThreadNames } from "../components/thread-names.js";
+import { useThreadName, useThreadNames } from "../components/thread-names.js";
+import { isSideChatShapedThread } from "../shared/side-chat.js";
 import { useOrderClock, useTasksQuery, useTasksRpc } from "../shell/data.js";
 import { InfoButton, SelectRow, SettingsCard, SwitchRow, useSaveStatus } from "./settings-card.js";
 
@@ -35,12 +36,16 @@ const STATE_TEXT = {
 
 type ManagerThread = Awaited<ReturnType<ReturnType<typeof useSdk>["threads"]["list"]>>[number];
 const threadTitle = (thread: ManagerThread) => thread.title || thread.titleFallback || "Untitled thread";
-const noManager = NO_MANAGER;
 const selectable = (thread: ManagerThread) => thread.archivedAt == null && thread.deletedAt == null
   && thread.visibility !== "hidden" && thread.status !== "stopping";
+/** What the server lets be bound as the Oracle: a hidden session too, but not a Side Chat fork. */
+const oracleEligible = (thread: ManagerThread) => thread.archivedAt == null && thread.deletedAt == null
+  && thread.status !== "stopping" && !isSideChatShapedThread(thread);
 
-function ManagerPicker({ projectId, value, disabled, onChange, labelPrefix = "Manager thread", emptyLabel = noManager }: {
-  projectId: string | null; value: string; disabled: boolean; onChange: (value: string, title: string) => void; labelPrefix?: string; emptyLabel?: string;
+/** A searchable list of sessions: of one BB project, or with `allProjects` of every project, each labelled with its own. */
+function ThreadPicker({ projectId, allProjects = false, value, disabled, onChange, labelPrefix, emptyLabel, searchPlaceholder, offerNone = false, className }: {
+  projectId: string | null; allProjects?: boolean; value: string; disabled: boolean; onChange: (value: string, title: string, projectId: string | null) => void;
+  labelPrefix: string; emptyLabel: string; searchPlaceholder: string; offerNone?: boolean; className: string;
 }) {
   const sdk = useSdk();
   const [open, setOpen] = useState(false);
@@ -48,19 +53,25 @@ function ManagerPicker({ projectId, value, disabled, onChange, labelPrefix = "Ma
   const [threads, setThreads] = useState<ManagerThread[]>();
   const [loadFailed, setLoadFailed] = useState(false);
   const [byId, setById] = useState<ManagerThread>();
-  const names = useThreadNames(value ? [value] : []);
+  const [projectNames, setProjectNames] = useState<ReadonlyMap<string, string>>(new Map());
+  // The shared title lookup leaves hidden sessions out, and a saved Oracle session may be one.
+  const sharedName = useThreadName(allProjects ? "" : value);
+  const [saved, setSaved] = useState<{ id: string; title?: string }>();
+  const name = allProjects ? { pending: saved?.id !== value, title: saved?.id === value ? saved.title : undefined } : sharedName;
   const selected = threads?.find((thread) => thread.id === value) ?? (byId?.id === value ? byId : undefined);
-  const label = selected ? threadTitle(selected) : value ? names.get(value) ?? value : emptyLabel;
+  // The id is shown only when the finished lookup has no title to give.
+  const label = selected ? threadTitle(selected) : !value ? emptyLabel : name.pending ? "Loading…" : name.title ?? value;
   const exactId = search.trim();
+  const listed = allProjects || projectId !== null;
 
   useEffect(() => {
-    if (!open || !projectId) return;
+    if (!open || !listed) return;
     const abort = new AbortController();
     const load = async () => {
       const found = new Map<string, ManagerThread>();
       const limit = 100;
       for (let offset = 0; !abort.signal.aborted; offset += limit) {
-        const page = await sdk.threads.list({ projectId, archived: false, limit, offset, signal: abort.signal });
+        const page = await sdk.threads.list({ ...(projectId ? { projectId } : {}), archived: false, limit, offset, signal: abort.signal });
         for (const thread of page.filter(selectable)) found.set(thread.id, thread);
         if (page.length < limit) return [...found.values()];
       }
@@ -71,20 +82,43 @@ function ManagerPicker({ projectId, value, disabled, onChange, labelPrefix = "Ma
       if (!abort.signal.aborted) setLoadFailed(true);
     });
     return () => abort.abort();
-  }, [open, projectId, sdk]);
+  }, [open, listed, projectId, sdk]);
+
+  useEffect(() => {
+    if (!allProjects || !value) return;
+    const abort = new AbortController();
+    void sdk.threads.list({ threadIds: [value], includeHidden: true, limit: 1, signal: abort.signal }).then((result) => {
+      const thread = result.find((found) => found.id === value && !isSideChatShapedThread(found));
+      if (!abort.signal.aborted) setSaved({ id: value, title: thread && threadTitle(thread) });
+    }, () => {
+      if (!abort.signal.aborted) setSaved({ id: value });
+    });
+    return () => abort.abort();
+  }, [allProjects, value, sdk]);
+
+  // Without the project names the sessions are still listed and picked, only unlabelled.
+  useEffect(() => {
+    if (!open || !allProjects) return;
+    let stale = false;
+    void Promise.resolve().then(() => sdk.projects.list({ includePersonal: true })).then((projects) => {
+      if (!stale) setProjectNames(new Map(projects.map((project) => [project.id, project.name])));
+    }, () => {});
+    return () => { stale = true; };
+  }, [open, allProjects, sdk]);
 
   useEffect(() => {
     if (!open || !/^thr_[A-Za-z0-9_-]+$/.test(exactId) || threads?.some((thread) => thread.id === exactId)) return;
     const abort = new AbortController();
-    void sdk.threads.list({ threadIds: [exactId], archived: false, limit: 1, signal: abort.signal }).then((result) => {
-      if (!abort.signal.aborted) setById(result.find(thread => (!projectId || thread.projectId === projectId) && selectable(thread)));
+    // The Oracle picker spans every project and takes a pasted ID of a hidden session.
+    void sdk.threads.list({ threadIds: [exactId], archived: false, limit: 1, ...(allProjects ? { includeHidden: true } : {}), signal: abort.signal }).then((result) => {
+      if (!abort.signal.aborted) setById(result.find(thread => allProjects ? oracleEligible(thread) : (!projectId || thread.projectId === projectId) && selectable(thread)));
     }, () => {
       if (!abort.signal.aborted) setById(undefined);
     });
     return () => abort.abort();
-  }, [exactId, open, projectId, sdk, threads]);
+  }, [allProjects, exactId, open, projectId, sdk, threads]);
 
-  const choose = (next: string, title: string) => { onChange(next, title); setOpen(false); };
+  const choose = (next: string, title: string, project: string | null) => { onChange(next, title, project); setOpen(false); };
   const options = threads ?? [];
   const exactMatch = byId?.id === exactId && !options.some((thread) => thread.id === exactId) ? byId : undefined;
   const filter = exactId.toLocaleLowerCase();
@@ -96,23 +130,24 @@ function ManagerPicker({ projectId, value, disabled, onChange, labelPrefix = "Ma
     }}>
       <PopoverTrigger asChild>
         <Button type="button" size="sm" variant="outline" aria-label={`${labelPrefix}: ${label}`} disabled={disabled}
-          className="h-8 min-w-0 flex-1 justify-between gap-2 border-input px-2.5 font-normal sm:w-64">
+          className={`h-8 min-w-0 justify-between gap-2 border-input px-2.5 font-normal ${className}`}>
           <span className="truncate" title={label}>{label}</span>
           <Icon name="ChevronDown" className="size-4 shrink-0 opacity-50" />
         </Button>
       </PopoverTrigger>
-      <PopoverContent align="start" className="w-[var(--radix-popover-trigger-width)] min-w-52 max-w-[var(--radix-popover-content-available-width)] p-0">
+      <PopoverContent align={allProjects ? "end" : "start"} className={`w-[var(--radix-popover-trigger-width)] max-w-[var(--radix-popover-content-available-width)] p-0 ${allProjects ? "min-w-72" : "min-w-52"}`}>
         <Command label="Search threads" shouldFilter={false}>
-          <CommandInput placeholder="Search by thread name" value={search} onValueChange={setSearch} />
+          <CommandInput placeholder={searchPlaceholder} value={search} onValueChange={setSearch} />
           <CommandList>
-            {!filter ? <CommandItem value={emptyLabel} onSelect={() => choose("", emptyLabel)}>{emptyLabel}</CommandItem> : null}
+            {offerNone && !filter ? <CommandItem value={emptyLabel} onSelect={() => choose("", emptyLabel, null)}>{emptyLabel}</CommandItem> : null}
             {(exactMatch ? [...matches, exactMatch] : matches).map((thread) => (
-              <CommandItem key={thread.id} value={thread.id} onSelect={() => choose(thread.id, threadTitle(thread))}>
-                <span className="truncate" title={threadTitle(thread)}>{threadTitle(thread)}</span>
+              <CommandItem key={thread.id} value={thread.id} onSelect={() => choose(thread.id, threadTitle(thread), thread.projectId)}>
+                <span className="min-w-0 truncate" title={threadTitle(thread)}>{threadTitle(thread)}</span>
+                {allProjects && projectNames.has(thread.projectId) ? <span className="ml-auto max-w-[40%] shrink-0 truncate pl-2 text-xs text-muted-foreground" title={projectNames.get(thread.projectId)}>{projectNames.get(thread.projectId)}</span> : null}
               </CommandItem>
             ))}
             {loadFailed ? <p role="alert" className="px-2 py-2 text-xs text-destructive">Couldn't load threads. Reopen the picker to try again.</p>
-              : projectId && !threads ? <p role="status" className="px-2 py-2 text-xs text-muted-foreground">Loading project threads…</p>
+              : listed && !threads ? <p role="status" className="px-2 py-2 text-xs text-muted-foreground">{allProjects ? "Loading sessions…" : "Loading project threads…"}</p>
               : <CommandEmpty>No matching threads.</CommandEmpty>}
           </CommandList>
         </Command>
@@ -141,41 +176,56 @@ function ManagerControls({ projectId, save }: { projectId: string; save: ReturnT
   );
 }
 
+const ORACLE_MODES = [["test", "Test"], ["autonomous", "Autonomous"]] as const;
+
+/** The Oracle session, picked from every BB project, and what it does with decision questions. */
 function OracleControls({ projectId }: { projectId: string }) {
-  const sdk = useSdk();
   const rpc = useTasksRpc();
   const query = useTasksQuery(client => client.call("getOracleSettings", { projectId }), ["projects:changed"], [projectId]);
-  const [projects, setProjects] = useState<Awaited<ReturnType<typeof sdk.projects.list>>>([]);
-  const [draftProject, setDraftProject] = useState<string>();
-  const bindingEdited = useRef(false);
-  const [draftThread, setDraftThread] = useState("");
+  // The session being saved, shown until the settings read it back.
+  const [picked, setPicked] = useState<{ threadId: string | null }>();
+  const latest = useRef(0);
   const [error, setError] = useState("");
-  const pending = useRef<string | null>(null);
-  const acknowledged = useRef<string | null>(null);
-  useEffect(() => {
-    if (query.data && acknowledged.current === JSON.stringify([query.data.bbProjectId, query.data.threadId])) acknowledged.current = null;
-  }, [query.data]);
-  useEffect(() => { if (!bindingEdited.current && draftProject === undefined && query.data) { setDraftProject(query.data.bbProjectId ?? ""); setDraftThread(query.data.threadId ?? ""); } }, [draftProject, query.data]);
-  const save = async (bbProjectId: string | null, threadId: string | null) => {
-    const key = JSON.stringify([bbProjectId, threadId]);
-    const stored = JSON.stringify([query.data?.bbProjectId ?? null, query.data?.threadId ?? null]);
-    if (pending.current === key || acknowledged.current === key || (!pending.current && stored === key)) return;
-    pending.current = key;
-    try { setError(""); await rpc.call("updateOracleBinding", { projectId, bbProjectId, threadId }); if (pending.current === key) acknowledged.current = key; await query.refresh(); }
-    catch (e) { if (pending.current === key) setError(e instanceof Error ? e.message : "Could not save Oracle session"); }
-    finally { if (pending.current === key) pending.current = null; }
+  const threadId = (picked ? picked.threadId : query.data?.threadId) ?? null;
+  const failed = (e: unknown, fallback: string) => setError(e instanceof Error ? e.message : fallback);
+  // A failed write, or a first read that left the controls disabled.
+  const problem = error || (query.data ? null : query.error);
+  const save = async (next: { bbProjectId: string; threadId: string } | null) => {
+    if ((next?.threadId ?? null) === threadId) return;
+    const request = ++latest.current;
+    setPicked({ threadId: next?.threadId ?? null });
+    setError("");
+    try {
+      await rpc.call("updateOracleBinding", { projectId, bbProjectId: next?.bbProjectId ?? null, threadId: next?.threadId ?? null });
+      await query.refresh();
+    } catch (e) {
+      if (latest.current === request) failed(e, "Could not save Oracle session");
+    } finally {
+      if (latest.current === request) setPicked(undefined);
+    }
   };
-  const commit = () => { if (draftProject && draftThread) void save(draftProject, draftThread.trim()); };
-  return <div className="space-y-2 rounded-lg border border-border p-3 text-sm">
-    <div className="flex items-center justify-between gap-3"><div><div className="font-medium">Oracle session</div><div className="text-xs text-muted-foreground">Test: receives a copy of each decision question; you still decide. Autonomous: decision questions go to this session instead of you; it answers with the work_board_answer_oracle_question tool (not the CLI). Checks, permissions and approvals stay with you. A silent session stays assigned until you answer or take over.</div></div>
-      <div className="flex flex-wrap gap-2"><select aria-label="Oracle BB project" value={draftProject ?? ""} onFocus={() => { void Promise.resolve().then(() => sdk.projects.list({ includePersonal: true })).then(setProjects, () => setError("Could not load BB projects")); }} onChange={event => { bindingEdited.current = true; setDraftProject(event.target.value); setDraftThread(""); }}>
-        <option value="">Choose project</option>{draftProject && !projects.some(project => project.id === draftProject) ? <option value={draftProject}>{draftProject}</option> : null}{projects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}
-      </select>
-      <ManagerPicker labelPrefix="Oracle thread" emptyLabel="No Oracle session" key={draftProject} projectId={draftProject || null} value={draftThread} disabled={!draftProject} onChange={id => { bindingEdited.current = true; setDraftThread(id); if (id && draftProject) void save(draftProject, id); }} />
-      <input aria-label="Oracle thread ID" value={draftThread} placeholder="thr_…" onChange={event => { bindingEdited.current = true; setDraftThread(event.target.value); }} onBlur={commit} onKeyDown={event => { if (event.key === "Enter") commit(); }} />
-      <Button size="sm" variant="outline" onClick={() => { bindingEdited.current = true; setDraftThread(""); void save(null, null); }}>Clear</Button></div></div>
-    <label className="flex justify-between gap-3">Oracle mode <select aria-label="Oracle mode" value={query.data?.mode ?? "test"} onChange={event => { const mode = event.target.value === "autonomous" ? "autonomous" : "test"; setError(""); void rpc.call("updateOracleMode", { projectId, mode }).then(() => query.refresh()).catch(e => setError(e instanceof Error ? e.message : "Could not save Oracle mode")); }}><option value="test">Test</option><option value="autonomous">Autonomous</option></select></label>
-    {error ? <p role="alert" className="text-xs text-destructive">{error}</p> : null}
+  return <div className="space-y-3 rounded-lg border border-border px-4 py-3">
+    <div className="space-y-1">
+      <h4 className="text-sm font-medium">Oracle</h4>
+      <p className="text-xs text-muted-foreground">A session that helps with decision questions.</p>
+    </div>
+    <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+      <span>Session</span>
+      <div className="flex w-full min-w-0 items-center gap-2 sm:w-auto">
+        <ThreadPicker allProjects projectId={null} labelPrefix="Oracle session" emptyLabel="No session" searchPlaceholder="Search by session name"
+          className="flex-1 sm:w-48 sm:flex-none" value={threadId ?? ""} disabled={!query.data}
+          onChange={(id, _title, bbProjectId) => { if (bbProjectId) void save({ bbProjectId, threadId: id }); }} />
+        {threadId ? <Button type="button" variant="ghost" size="icon" className="size-7 shrink-0 text-muted-foreground" aria-label="Remove Oracle session" onClick={() => void save(null)}><Icon name="Trash2" className="size-3.5" /></Button>
+          : <span aria-hidden className="size-7 shrink-0" />}
+      </div>
+    </div>
+    <SelectRow label="Mode" ariaLabel="Oracle mode" value={query.data?.mode ?? "test"} options={ORACLE_MODES} disabled={!query.data} trailingSpace
+      details={<>
+        <p><span className="font-medium">Test</span>: gets a copy of each decision question; you still decide.</p>
+        <p><span className="font-medium">Autonomous</span>: decision questions go to this session instead of you; it answers with the <code className="[overflow-wrap:anywhere]">work_board_answer_oracle_question</code> tool (not the CLI). Checks, permissions and approvals stay with you. A question it does not answer waits until you answer or take over.</p>
+      </>}
+      onChange={mode => { setError(""); void rpc.call("updateOracleMode", { projectId, mode }).then(() => query.refresh()).catch(e => failed(e, "Could not save Oracle mode")); }} />
+    {problem ? <p role="alert" className="text-xs text-destructive">{problem}</p> : null}
   </div>;
 }
 
@@ -184,14 +234,9 @@ const WORKING_NOT_STARTED_MODES = [["off", "Off"], ["measure", "Measure only"], 
 /** Whether the session that works on a card still in Backlog or Todo is reminded to set its status; Measure only records the figures without sending. */
 function WorkingNotStarted({ projectId, save, value, refresh }: { projectId: string; save: ReturnType<typeof useSaveStatus>; value: unknown; refresh: () => Promise<unknown> }) {
   const rpc = useTasksRpc();
-  const mode = typeof value === "string" ? value : "off";
-  return <label className="flex items-center justify-between gap-3 text-sm">Remind a session working on a not-started card
-    <select aria-label="Working on a not-started card" value={mode} disabled={value === undefined} onChange={event => {
-      void save.track(async () => { await rpc.call("config.set", { projectId, key: "workingNotStartedMode", value: event.target.value }); await refresh(); }, undefined, "workingNotStartedMode");
-    }} className="rounded border border-border bg-background px-2 py-1">
-      {WORKING_NOT_STARTED_MODES.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
-    </select>
-  </label>;
+  const mode = WORKING_NOT_STARTED_MODES.find(([id]) => id === value)?.[0] ?? "off";
+  return <SelectRow label="Remind a session working on a not-started card" ariaLabel="Working on a not-started card" value={mode} options={WORKING_NOT_STARTED_MODES} disabled={value === undefined}
+    onChange={next => { void save.track(async () => { await rpc.call("config.set", { projectId, key: "workingNotStartedMode", value: next }); await refresh(); }, undefined, "workingNotStartedMode"); }} />;
 }
 
 function AutomaticPause({ projectId, save, value, refresh }: { projectId: string; save: ReturnType<typeof useSaveStatus>; value: unknown; refresh: () => Promise<unknown> }) {
@@ -289,11 +334,9 @@ function QueueReminders({ projectId, save, repeat, minutes, refresh }: { project
     <label className="flex items-center justify-between gap-3 text-sm">Repeat queue reminders while idle
       <Switch aria-label="Repeat queue reminders" checked={repeat === true} disabled={repeat === undefined} onCheckedChange={checked => write("queueReminderRepeat", checked)} />
     </label>
-    {repeat === true ? <label className="flex items-center justify-between gap-3 text-sm">Remind every
-      <select aria-label="Queue reminder interval" value={current} onChange={event => write("queueReminderIntervalMinutes", Number(event.target.value))} className="rounded border border-border bg-background px-2 py-1">
-        {(options.includes(current) ? options : [...options, current].sort((a, b) => a - b)).map(value => <option key={value} value={value}>{value >= 60 ? `${value / 60} h` : `${value} min`}</option>)}
-      </select>
-    </label> : null}
+    {repeat === true ? <SelectRow label="Remind every" ariaLabel="Queue reminder interval" value={String(current)} disabled={false}
+      options={(options.includes(current) ? options : [...options, current].sort((a, b) => a - b)).map(value => [String(value), value >= 60 ? `${value / 60} h` : `${value} min`] as const)}
+      onChange={next => write("queueReminderIntervalMinutes", Number(next))} /> : null}
   </div>;
 }
 
@@ -367,7 +410,8 @@ export function AttentionSettings({ projectId }: { projectId: string }) {
                   claimId,
                 })}>Restore previous manager</Button>
               ) : null}
-              <ManagerPicker key={settings.linkedBbProjectId} projectId={settings.linkedBbProjectId} value={current} disabled={busy} onChange={pick} />
+              <ThreadPicker key={settings.linkedBbProjectId} projectId={settings.linkedBbProjectId} labelPrefix="Manager thread" emptyLabel={NO_MANAGER} searchPlaceholder="Search by thread name" offerNone
+                className="flex-1 sm:w-64" value={current} disabled={busy} onChange={pick} />
             </div>
           </div>
           <ManagerChangeDialog change={confirming} from={currentNames.get(current) ?? current} onCancel={() => setConfirming(null)}

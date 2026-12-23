@@ -1223,7 +1223,7 @@ Project Settings → Notifications controls READY, QUESTION and BLOCKER reports 
 
 ### Oracle modes: test copies and autonomous decisions
 
-The owner can bind one Oracle session in tracker settings by BB project and exact thread ID. The binding and the mode are local to this installation and excluded from archives and imports. There are two modes, and `test` stays the default.
+The owner can bind one Oracle session in the project settings by picking it from a list of sessions of every BB project (searchable by name; a pasted thread ID also finds it). The binding and the mode are local to this installation and excluded from archives and imports. There are two modes, and `test` stays the default.
 
 - **Test.** The owner still receives every decision question, and Oracle receives a separate best-effort copy of each committed unanswered revision. Work Board does not read Oracle's reply.
 - **Autonomous.** Each decision question, and any question without a type, goes to the bound Oracle session instead of the owner. Checks, legacy understanding questions, plan approvals and every separate permission or confirmation stay with the owner. There are no category lists. Switching into autonomous applies to decision revisions issued or reissued afterwards; a question already with the owner keeps its route until it is reissued.

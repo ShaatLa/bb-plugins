@@ -10,6 +10,8 @@ const BATCH = 100;
 interface Names {
   titles: Map<string, string>;
   asked: Set<string>;
+  /** Ids whose lookup has finished, with a title or without one. */
+  settled: Set<string>;
   queue: string[];
   timer: ReturnType<typeof setTimeout> | undefined;
   version: number;
@@ -18,7 +20,7 @@ interface Names {
 const registry = new WeakMap<Sdk, Names>();
 const namesOf = (sdk: Sdk): Names => {
   let names = registry.get(sdk);
-  if (!names) registry.set(sdk, (names = { titles: new Map(), asked: new Set(), queue: [], timer: undefined, version: 0, listeners: new Set() }));
+  if (!names) registry.set(sdk, (names = { titles: new Map(), asked: new Set(), settled: new Set(), queue: [], timer: undefined, version: 0, listeners: new Set() }));
   return names;
 };
 
@@ -34,6 +36,7 @@ function schedule(sdk: Sdk, names: Names) {
       } catch {
         // A thread that cannot be listed keeps its id as its label.
       }
+      for (const id of batch) names.settled.add(id);
     }
     names.version++;
     for (const listener of names.listeners) listener(names.version);
@@ -57,4 +60,11 @@ export function useThreadNames(threadIds: readonly string[]): ReadonlyMap<string
     return () => void names.listeners.delete(setSeen);
   }, [sdk, names, key]);
   return useMemo(() => new Map((key ? key.split(",") : []).flatMap((id): Array<[string, string]> => (names.titles.has(id) ? [[id, names.titles.get(id)!]] : []))), [names, key, seen]);
+}
+
+/** One thread's title, and whether its lookup is still running; an empty id is never pending. */
+export function useThreadName(threadId: string): { title: string | undefined; pending: boolean } {
+  const names = namesOf(useSdk());
+  const title = useThreadNames(threadId ? [threadId] : []).get(threadId);
+  return { title, pending: threadId !== "" && title === undefined && !names.settled.has(threadId) };
 }

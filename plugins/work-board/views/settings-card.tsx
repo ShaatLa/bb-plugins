@@ -98,13 +98,14 @@ export function SettingsCard({ title, description, details, children, actions, s
   );
 }
 
-export function SelectRow<T extends string>({ label, value, options, disabled, onChange, hint, details, children }: {
-  label: string; value: T; options: readonly (readonly [T, string])[]; disabled: boolean; onChange: (value: T) => void; hint?: ReactNode; details?: ReactNode; children?: ReactNode;
+/** A bordered list with its visible label. `trailingSpace` lines it up with a row whose control has an icon button after it. */
+export function SelectRow<T extends string>({ label, ariaLabel = label, value, options, disabled, onChange, hint, details, trailingSpace, children }: {
+  label: string; ariaLabel?: string; value: T; options: readonly (readonly [T, string])[]; disabled: boolean; onChange: (value: T) => void; hint?: ReactNode; details?: ReactNode; trailingSpace?: boolean; children?: ReactNode;
 }) {
   const id = useId();
   const select = (
     <Select value={value} disabled={disabled} onValueChange={(next) => onChange(next as T)}>
-      <SelectTrigger aria-label={label} aria-describedby={hint ? `${id}-hint` : undefined} className="h-8 w-48"><SelectValue /></SelectTrigger>
+      <SelectTrigger aria-label={ariaLabel} aria-describedby={hint ? `${id}-hint` : undefined} className="h-8 w-48"><SelectValue /></SelectTrigger>
       <SelectContent>
         {options.map(([option, text]) => <SelectItem key={option} value={option}>{text}</SelectItem>)}
       </SelectContent>
@@ -113,8 +114,8 @@ export function SelectRow<T extends string>({ label, value, options, disabled, o
   return (
     <div className="space-y-1">
       <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
-        <span className="flex min-w-0 items-center gap-1">{label}{details ? <InfoButton label={label}>{details}</InfoButton> : null}</span>
-        {select}
+        <span className="flex min-w-0 items-center gap-1">{label}{details ? <InfoButton label={ariaLabel}>{details}</InfoButton> : null}</span>
+        {trailingSpace ? <div className="flex items-center gap-2">{select}<span aria-hidden className="size-7 shrink-0" /></div> : select}
       </div>
       {hint ? <p id={`${id}-hint`} className="text-xs text-muted-foreground">{hint}</p> : null}
       {children}

@@ -24,22 +24,47 @@ const openDelivery = (section: HTMLElement) => {
 };
 const noticesSwitch = (section: HTMLElement) => within(section).getByRole("switch", { name: "Stale-status notices" });
 
-it("shows the saved Oracle project before the project selector receives focus", async () => {
+it("shows the saved Oracle session by its title, not its ID", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+  let release!: () => void;
+  const titles = new Promise<void>(resolve => { release = resolve; });
+  try {
+    const store = createStore(bb);
+    registerTasksApi(bb, store);
+    const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
+    bb.storage.database().prepare("INSERT INTO oracle_settings(tracker_id, bb_project_id, thread_id) VALUES (?, ?, ?)").run(project.id, "proj_other", "thr_oracle");
+    const thread = threadSummary({ id: "thr_oracle", projectId: "proj_other", title: "Oracle" });
+    const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)]));
+    const settings = renderSlot(app.settingsSections[0]!, {}, { rpc, sdk: { threads: { list: async input => {
+      if (!input?.threadIds?.includes(thread.id)) return [];
+      await titles;
+      return [thread];
+    } } } });
+    const pending = await settings.findByRole("button", { name: "Oracle session: Loading…" });
+    expect(pending.textContent).toBe("Loading…");
+    expect(settings.container.innerHTML).not.toContain("thr_oracle");
+    release();
+    expect(await settings.findByRole("button", { name: "Oracle session: Oracle" })).toBeTruthy();
+    expect(settings.getByRole("button", { name: "Remove Oracle session" })).toBeTruthy();
+    expect(settings.queryByRole("combobox", { name: "Oracle BB project" })).toBeNull();
+    expect(settings.queryByRole("textbox", { name: "Oracle thread ID" })).toBeNull();
+  } finally { release(); cleanup(); await harness.dispose(); }
+});
+
+it("shows the saved Oracle session's ID only when its title cannot be read", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {
     const store = createStore(bb);
     registerTasksApi(bb, store);
     const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
-    bb.storage.database().prepare("INSERT INTO oracle_settings(tracker_id, bb_project_id, thread_id) VALUES (?, ?, ?)").run(project.id, "proj_example", "thr_oracle");
+    bb.storage.database().prepare("INSERT INTO oracle_settings(tracker_id, bb_project_id, thread_id) VALUES (?, ?, ?)").run(project.id, "proj_other", "thr_oracle");
     const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)]));
-    const settings = renderSlot(app.settingsSections[0]!, {}, { rpc, sdk: { threads: { list: async () => [] }, projects: { list: async () => [] } } });
-    const select = await settings.findByRole("combobox", { name: "Oracle BB project" }) as HTMLSelectElement;
-    await waitFor(() => expect(select.value).toBe("proj_example"));
-    expect(select.selectedOptions[0]?.textContent).toContain("proj_example");
+    const settings = renderSlot(app.settingsSections[0]!, {}, { rpc, sdk: { threads: { list: async () => { throw new Error("Unavailable"); } } } });
+    expect(await settings.findByRole("button", { name: "Oracle session: thr_oracle" })).toBeTruthy();
   } finally { cleanup(); await harness.dispose(); }
 });
 
-it("edits the Oracle pair with project-scoped choices, exact ID and Clear", async () => {
+it("picks the Oracle session from every project by name or pasted ID and removes it", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   let releaseThreads!: () => void;
   const threadsReady = new Promise<void>(resolve => { releaseThreads = resolve; });
@@ -47,53 +72,57 @@ it("edits the Oracle pair with project-scoped choices, exact ID and Clear", asyn
     const store = createStore(bb);
     registerTasksApi(bb, store);
     const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
-    const thread = threadSummary({ id: "thr_oracle", projectId: "proj_other", title: "Oracle" });
-    harness.sdk.stub("threads.get", async ({ threadId }) => makeThreadResponse({ id: threadId, projectId: "proj_other" }));
+    const oracle = threadSummary({ id: "thr_oracle", projectId: "proj_other", title: "Oracle" });
+    const writer = threadSummary({ id: "thr_notes", projectId: "proj_second", title: "Release notes" });
+    const exact = threadSummary({ id: "thr_exact", projectId: "proj_second", title: "Pasted session" });
+    const projectOf: Record<string, string> = { thr_oracle: "proj_other", thr_notes: "proj_second", thr_exact: "proj_second" };
+    harness.sdk.stub("threads.get", async ({ threadId }) => makeThreadResponse({ id: threadId, projectId: projectOf[threadId]! }));
     const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)]));
+    const lists: Array<{ projectId?: string }> = [];
     const settings = renderSlot(app.settingsSections[0]!, {}, { rpc, sdk: {
       projects: { list: async () => [{ id: "proj_other", name: "Other project" }, { id: "proj_second", name: "Second project" }] as never },
       threads: { list: async input => {
-        if (input?.projectId === "proj_other") { await threadsReady; return [thread]; }
-        return input?.threadIds?.includes(thread.id) ? [thread] : [];
+        if (input?.threadIds) return [oracle, writer, exact].filter(thread => input.threadIds!.includes(thread.id));
+        lists.push({ projectId: input?.projectId });
+        await threadsReady;
+        return [oracle, writer];
       } },
     } });
-    const select = await settings.findByRole("combobox", { name: "Oracle BB project" }) as HTMLSelectElement;
-    expect((settings.getByRole("button", { name: /^Oracle thread:/ }) as HTMLButtonElement).disabled).toBe(true);
-    fireEvent.focus(select);
-    await settings.findByRole("option", { name: "Other project" });
-    fireEvent.change(select, { target: { value: "proj_other" } });
-    expect((settings.getByLabelText("Oracle thread ID") as HTMLInputElement).value).toBe("");
-    const trigger = settings.getByRole("button", { name: /^Oracle thread:/ });
+    const trigger = await settings.findByRole("button", { name: "Oracle session: No session" });
     await waitFor(() => expect(trigger.hasAttribute("disabled")).toBe(false));
-    fireEvent.click(trigger);
-    const search = await within(document.body).findByPlaceholderText("Search by thread name");
-    const picker = search.closest<HTMLElement>("[cmdk-root]")!;
-    expect(await within(picker).findByText("Loading project threads…")).toBeTruthy();
+    expect(settings.queryByRole("button", { name: "Remove Oracle session" })).toBeNull();
+    const openPicker = async () => {
+      fireEvent.click(settings.getByRole("button", { name: /^Oracle session:/ }));
+      const search = await within(document.body).findByPlaceholderText("Search by session name");
+      return { search, picker: search.closest<HTMLElement>("[cmdk-root]")! };
+    };
+    let { search, picker } = await openPicker();
+    expect(await within(picker).findByText("Loading sessions…")).toBeTruthy();
     releaseThreads();
-    fireEvent.click(await within(picker).findByRole("option", { name: "Oracle" }, { timeout: 5000 }));
+    expect((await within(picker).findByRole("option", { name: /^Oracle/ })).textContent).toBe("OracleOther project");
+    expect(lists).toEqual([{ projectId: undefined }]);
+    fireEvent.change(search, { target: { value: "release" } });
+    expect(within(picker).queryByRole("option", { name: /^Oracle/ })).toBeNull();
+    fireEvent.click(within(picker).getByRole("option", { name: /^Release notes/ }));
     const read = () => harness.callRpc("getOracleSettings", { projectId: project.id });
-    await waitFor(async () => expect(await read()).toMatchObject({ bbProjectId: "proj_other", threadId: "thr_oracle" }));
-    const writes = () => settings.rpcCalls.filter(call => call.method === "updateOracleBinding");
-    const input = settings.getByLabelText("Oracle thread ID");
-    fireEvent.keyDown(input, { key: "Enter" });
-    fireEvent.blur(input);
-    expect(writes()).toHaveLength(1);
-    fireEvent.change(select, { target: { value: "proj_second" } });
-    expect((input as HTMLInputElement).value).toBe("");
-    expect(await read()).toMatchObject({ bbProjectId: "proj_other", threadId: "thr_oracle" });
-    fireEvent.change(select, { target: { value: "proj_other" } });
-    fireEvent.change(input, { target: { value: "thr_exact" } });
-    fireEvent.keyDown(input, { key: "Enter" });
-    fireEvent.blur(input);
-    await waitFor(async () => expect(await read()).toMatchObject({ bbProjectId: "proj_other", threadId: "thr_exact" }));
-    expect(writes()).toHaveLength(2);
-    fireEvent.change(input, { target: { value: "thr_invalid" } });
+    await waitFor(async () => expect(await read()).toMatchObject({ bbProjectId: "proj_second", threadId: "thr_notes" }));
+    expect(await settings.findByRole("button", { name: "Oracle session: Release notes" })).toBeTruthy();
+
+    ({ search, picker } = await openPicker());
+    fireEvent.change(search, { target: { value: "thr_exact" } });
+    fireEvent.click(await within(picker).findByRole("option", { name: /^Pasted session/ }));
+    await waitFor(async () => expect(await read()).toMatchObject({ bbProjectId: "proj_second", threadId: "thr_exact" }));
+
     harness.sdk.stub("threads.get", async () => { throw new Error("Unavailable"); });
-    fireEvent.blur(input);
+    ({ picker } = await openPicker());
+    fireEvent.click(await within(picker).findByRole("option", { name: /^Oracle/ }));
     expect((await settings.findByRole("alert")).textContent).toContain("Unavailable");
-    expect(await read()).toMatchObject({ bbProjectId: "proj_other", threadId: "thr_exact" });
-    fireEvent.click(settings.getByRole("button", { name: "Clear" }));
+    expect(await settings.findByRole("button", { name: "Oracle session: Pasted session" })).toBeTruthy();
+
+    fireEvent.click(settings.getByRole("button", { name: "Remove Oracle session" }));
     await waitFor(async () => expect(await read()).toMatchObject({ bbProjectId: null, threadId: null }));
+    expect(await settings.findByRole("button", { name: "Oracle session: No session" })).toBeTruthy();
+    expect(settings.queryByRole("button", { name: "Remove Oracle session" })).toBeNull();
   } finally { releaseThreads(); cleanup(); await harness.dispose(); }
 });
 
@@ -116,7 +145,42 @@ it("keeps exact-ID manager lookup available without a linked project", async () 
   } finally { cleanup(); await harness.dispose(); }
 });
 
-it("keeps Clear when an earlier Oracle bind is still looking up the thread", async () => {
+it("binds a hidden session by its pasted ID, but not a hidden Side Chat fork", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+  try {
+    const store = createStore(bb);
+    registerTasksApi(bb, store);
+    const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
+    const hidden = threadSummary({ id: "thr_hidden", projectId: "proj_example", title: "Hidden session", visibility: "hidden" });
+    const fork = threadSummary({ id: "thr_fork", projectId: "proj_example", title: "Side chat", visibility: "hidden", originKind: "fork", originPluginId: "side-chat" });
+    harness.sdk.stub("threads.get", async () => makeThreadResponse(hidden));
+    const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)]));
+    const lookups: string[] = [];
+    // Like bb, the list leaves hidden sessions out unless they are asked for.
+    const options: NonNullable<Parameters<typeof renderSlot>[2]> = { rpc, sdk: { projects: { list: async () => [] }, threads: { list: async input => {
+      if (!input?.includeHidden) return [];
+      lookups.push(...input.threadIds ?? []);
+      return [hidden, fork].filter(thread => input.threadIds?.includes(thread.id));
+    } } } };
+    const settings = renderSlot(app.settingsSections[0]!, {}, options);
+    const trigger = await settings.findByRole("button", { name: "Oracle session: No session" });
+    await waitFor(() => expect(trigger.hasAttribute("disabled")).toBe(false));
+    fireEvent.click(trigger);
+    const search = await within(document.body).findByPlaceholderText("Search by session name");
+    fireEvent.change(search, { target: { value: "thr_fork" } });
+    await waitFor(() => expect(lookups).toContain("thr_fork"));
+    expect(await within(document.body).findByText("No matching threads.")).toBeTruthy();
+    expect(within(document.body).queryByRole("option", { name: "Side chat" })).toBeNull();
+    fireEvent.change(search, { target: { value: "thr_hidden" } });
+    fireEvent.click(await within(document.body).findByRole("option", { name: "Hidden session" }));
+    await waitFor(async () => expect(await harness.callRpc("getOracleSettings", { projectId: project.id })).toMatchObject({ bbProjectId: "proj_example", threadId: "thr_hidden" }));
+    cleanup();
+    const reopened = renderSlot(app.settingsSections[0]!, {}, options);
+    expect(await reopened.findByRole("button", { name: "Oracle session: Hidden session" })).toBeTruthy();
+  } finally { cleanup(); await harness.dispose(); }
+});
+
+it("keeps the removal when an earlier Oracle bind is still looking up the session", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
@@ -124,21 +188,21 @@ it("keeps Clear when an earlier Oracle bind is still looking up the thread", asy
     const store = createStore(bb);
     registerTasksApi(bb, store);
     const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
+    const thread = threadSummary({ id: "thr_oracle", projectId: "proj_example", title: "Oracle" });
     harness.sdk.stub("threads.get", async ({ threadId }) => { await gate; return makeThreadResponse({ id: threadId, projectId: "proj_example" }); });
     const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)]));
-    const settings = renderSlot(app.settingsSections[0]!, {}, { rpc, sdk: { projects: { list: async () => [{ id: "proj_example", name: "Example" }] as never }, threads: { list: async () => [] } } });
-    const projectSelect = await settings.findByRole("combobox", { name: "Oracle BB project" });
-    fireEvent.focus(projectSelect);
-    await settings.findByRole("option", { name: "Example" });
-    fireEvent.change(projectSelect, { target: { value: "proj_example" } });
-    const id = settings.getByLabelText("Oracle thread ID");
-    fireEvent.change(id, { target: { value: "thr_oracle" } });
-    fireEvent.keyDown(id, { key: "Enter" });
+    const settings = renderSlot(app.settingsSections[0]!, {}, { rpc, sdk: { projects: { list: async () => [] }, threads: { list: async () => [thread] } } });
+    const trigger = await settings.findByRole("button", { name: "Oracle session: No session" });
+    await waitFor(() => expect(trigger.hasAttribute("disabled")).toBe(false));
+    fireEvent.click(trigger);
+    fireEvent.click(await within(document.body).findByRole("option", { name: "Oracle" }));
     await waitFor(() => expect(harness.sdk.callsTo("threads.get")).toHaveLength(1));
-    fireEvent.click(settings.getByRole("button", { name: "Clear" }));
+    fireEvent.click(await settings.findByRole("button", { name: "Remove Oracle session" }));
     await waitFor(() => expect(settings.rpcCalls.filter(call => call.method === "updateOracleBinding")).toHaveLength(2));
     release();
     await waitFor(async () => expect(await harness.callRpc("getOracleSettings", { projectId: project.id })).toMatchObject({ bbProjectId: null, threadId: null }));
+    expect(await settings.findByRole("button", { name: "Oracle session: No session" })).toBeTruthy();
+    expect(settings.queryByRole("alert")).toBeNull();
   } finally { release(); cleanup(); await harness.dispose(); }
 });
 
@@ -152,12 +216,27 @@ it("shows Oracle mode write errors inline", async () => {
     rpc.updateOracleMode = async () => { throw new Error("Mode unavailable"); };
     const settings = renderSlot(app.settingsSections[0]!, {}, { rpc, sdk: { threads: { list: async () => [] } } });
     const mode = await settings.findByRole("combobox", { name: "Oracle mode" });
-    fireEvent.change(mode, { target: { value: "test" } });
+    await waitFor(() => expect(mode).toHaveProperty("disabled", false));
+    fireEvent.click(mode); fireEvent.click(await settings.findByRole("option", { name: "Autonomous" }));
     expect((await settings.findByRole("alert")).textContent).toBe("Mode unavailable");
   } finally { cleanup(); await harness.dispose(); }
 });
 
-it("saves the Autonomous Oracle mode, describes the answer tool, and reads the mode back", async () => {
+it("says why the Oracle controls stay disabled when the settings cannot be read", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+  try {
+    const store = createStore(bb);
+    registerTasksApi(bb, store);
+    store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
+    const rpc: Record<string, (input: unknown) => unknown> = Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)]));
+    rpc.getOracleSettings = async () => { throw new Error("Settings unavailable"); };
+    const settings = renderSlot(app.settingsSections[0]!, {}, { rpc, sdk: { threads: { list: async () => [] } } });
+    expect((await settings.findByRole("alert")).textContent).toContain("Settings unavailable");
+    expect(settings.getByRole("button", { name: /^Oracle session:/ })).toHaveProperty("disabled", true);
+  } finally { cleanup(); await harness.dispose(); }
+});
+
+it("explains the Oracle modes behind the info button, saves Autonomous and reads it back", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {
     const store = createStore(bb);
@@ -165,12 +244,17 @@ it("saves the Autonomous Oracle mode, describes the answer tool, and reads the m
     const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
     const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)]));
     const settings = renderSlot(app.settingsSections[0]!, {}, { rpc, sdk: { threads: { list: async () => [] } } });
-    const mode = await settings.findByRole("combobox", { name: "Oracle mode" }) as HTMLSelectElement;
-    expect([...mode.options].map(option => option.value)).toEqual(["test", "autonomous"]);
-    expect(settings.container.textContent).toContain("work_board_answer_oracle_question");
-    fireEvent.change(mode, { target: { value: "autonomous" } });
+    const mode = await settings.findByRole("combobox", { name: "Oracle mode" });
+    await waitFor(() => expect(mode).toHaveProperty("disabled", false));
+    expect(mode.textContent).toBe("Test");
+    fireEvent.click(settings.getByRole("button", { name: "About Oracle mode" }));
+    const help = (await within(document.body).findByText(/decision questions go to this session/)).textContent;
+    expect(help).toContain("Autonomous");
+    expect(help).toContain("work_board_answer_oracle_question");
+    fireEvent.click(settings.getByRole("button", { name: "About Oracle mode" }));
+    fireEvent.click(mode); fireEvent.click(await settings.findByRole("option", { name: "Autonomous" }));
     await waitFor(async () => expect(await harness.callRpc("getOracleSettings", { projectId: project.id })).toMatchObject({ mode: "autonomous" }));
-    await waitFor(() => expect(mode.value).toBe("autonomous"));
+    await waitFor(() => expect(mode.textContent).toBe("Autonomous"));
   } finally { cleanup(); await harness.dispose(); }
 });
 
@@ -591,49 +675,6 @@ it("offers restoration for the current self-appointment and applies it only afte
     await waitFor(() => expect(within(section).queryByRole("button", { name: "Restore previous manager" })).toBeNull());
     expect(await harness.callRpc("config.get", { projectId: project.id, key: "manager" })).toMatchObject({ values: { manager: null } });
   } finally { await harness.dispose(); }
-});
-
-/** The saved binding arrives while the owner picks a project: which value stays? */
-async function pickDuringLoad(edit: "project" | "thread" | "clear") {
-  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
-  let release!: () => void;
-  const saved = new Promise<void>(resolve => { release = resolve; });
-  try {
-    const store = createStore(bb);
-    registerTasksApi(bb, store);
-    store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
-    const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, async (input: unknown) => {
-      if (method === "getOracleSettings") { await saved; const value = await harness.callRpc(method, input) as { mode: string }; return { ...value, bbProjectId: "proj_saved", threadId: "thr_saved", mode: "autonomous" }; }
-      return harness.callRpc(method, input);
-    }]));
-    const settings = renderSlot(app.settingsSections[0]!, {}, { rpc, sdk: {
-      projects: { list: async () => [{ id: "proj_other", name: "Other project" }] as never },
-      threads: { list: async () => [] },
-    } });
-    const select = await settings.findByRole("combobox", { name: "Oracle BB project" }) as HTMLSelectElement;
-    fireEvent.focus(select);
-    await settings.findByRole("option", { name: "Other project" });
-    // The mode select shows "autonomous" in the very commit that brings the saved binding.
-    const mode = settings.getByLabelText("Oracle mode") as HTMLSelectElement;
-    release();
-    for (let n = 0; mode.value !== "autonomous" && n < 200000; n++) await new Promise(resolve => setImmediate(resolve));
-    expect(mode.value).toBe("autonomous");
-    const threadInput = settings.getByLabelText("Oracle thread ID") as HTMLInputElement;
-    if (edit === "project") fireEvent.change(select, { target: { value: "proj_other" } });
-    if (edit === "thread") fireEvent.change(threadInput, { target: { value: "thr_new" } });
-    if (edit === "clear") fireEvent.click(settings.getByRole("button", { name: "Clear" }));
-    return { project: select.value, thread: threadInput.value, disabled: (settings.getByRole("button", { name: /^Oracle thread:/ }) as HTMLButtonElement).disabled };
-  } finally { release(); cleanup(); await harness.dispose(); }
-}
-it("preserves a project picked as the saved Oracle binding arrives", async () => {
-  expect(await pickDuringLoad("project")).toEqual({ project: "proj_other", thread: "", disabled: false });
-});
-
-it("preserves a thread ID edited as the saved Oracle binding arrives", async () => {
-  expect(await pickDuringLoad("thread")).toEqual({ project: "", thread: "thr_new", disabled: true });
-});
-it("preserves Clear as the saved Oracle binding arrives", async () => {
-  expect(await pickDuringLoad("clear")).toEqual({ project: "", thread: "", disabled: true });
 });
 
 it("saves the stopped-lead switch and its minutes on their own", async () => {

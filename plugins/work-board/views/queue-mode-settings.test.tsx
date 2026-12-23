@@ -16,6 +16,10 @@ Element.prototype.setPointerCapture ??= () => {};
 const app = await loadPluginApp(() => import("../app"));
 afterEach(cleanup);
 
+/** The name button of one report type's row. */
+const typeRow = async (settings: ReturnType<typeof renderSlot>, label: string) => (await settings.findByRole("button", { name: `Remove ${label}` }))
+  .closest<HTMLElement>(".border-t")!.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+
 it("creates, updates and removes report types with independent keyed saves", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {
@@ -131,11 +135,11 @@ it("turns the repeating queue reminders on and sets their interval through the o
     expect(settings.queryByLabelText("Queue reminder interval")).toBeNull();
     fireEvent.click(repeat);
     await waitFor(() => expect(settings.rpcCalls).toContainEqual({ method: "config.set", input: { projectId: project.id, key: "queueReminderRepeat", value: true } }));
-    const interval = await settings.findByLabelText("Queue reminder interval") as HTMLSelectElement;
-    expect(interval.value).toBe("120");
-    fireEvent.change(interval, { target: { value: "60" } });
+    const interval = await settings.findByRole("combobox", { name: "Queue reminder interval" });
+    expect(interval.textContent).toBe("2 h");
+    fireEvent.click(interval); fireEvent.click(await settings.findByRole("option", { name: "1 h" }));
     await waitFor(() => expect(settings.rpcCalls).toContainEqual({ method: "config.set", input: { projectId: project.id, key: "queueReminderIntervalMinutes", value: 60 } }));
-    await waitFor(() => expect((settings.getByLabelText("Queue reminder interval") as HTMLSelectElement).value).toBe("60"));
+    await waitFor(() => expect(settings.getByRole("combobox", { name: "Queue reminder interval" }).textContent).toBe("1 h"));
   } finally {
     await harness.dispose();
   }
@@ -153,13 +157,14 @@ it("selects the mode of the reminders for a session working on a not-started car
       rpc: Object.fromEntries(Object.keys(tasksRpcContract).map((method) => [method, (input: unknown) => harness.callRpc(method, input)])),
       sdk: { threads: { list: async () => [] } },
     });
-    const mode = await settings.findByLabelText("Working on a not-started card") as HTMLSelectElement;
-    await waitFor(() => expect(mode.disabled).toBe(false));
-    expect(mode.value).toBe("off");
-    expect([...mode.options].map((option) => option.textContent)).toEqual(["Off", "Measure only", "Remind"]);
-    fireEvent.change(mode, { target: { value: "measure" } });
+    const mode = await settings.findByRole("combobox", { name: "Working on a not-started card" });
+    await waitFor(() => expect(mode).toHaveProperty("disabled", false));
+    expect(mode.textContent).toBe("Off");
+    fireEvent.click(mode);
+    expect((await settings.findAllByRole("option")).map((option) => option.textContent)).toEqual(["Off", "Measure only", "Remind"]);
+    fireEvent.click(settings.getByRole("option", { name: "Measure only" }));
     await waitFor(() => expect(settings.rpcCalls).toContainEqual({ method: "config.set", input: { projectId: project.id, key: "workingNotStartedMode", value: "measure" } }));
-    await waitFor(() => expect((settings.getByLabelText("Working on a not-started card") as HTMLSelectElement).value).toBe("measure"));
+    await waitFor(() => expect(mode.textContent).toBe("Measure only"));
     expect(await harness.callRpc("config.get", { projectId: project.id, key: "workingNotStartedMode" })).toEqual({ projectId: project.id, values: { workingNotStartedMode: "measure" } });
     expect(await harness.callRpc("config.get", { projectId: other.id, key: "workingNotStartedMode" })).toEqual({ projectId: other.id, values: { workingNotStartedMode: "off" } });
     expect(other.id).not.toBe(project.id);
@@ -304,6 +309,10 @@ it("saves guidance independently, preserves invalid drafts and clears errors on 
     db.prepare("INSERT INTO report_type_routes(project_id,kind,route) VALUES (?,?,?)").run(project.id, "legacy", "none");
     const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)]));
     const settings = renderSlot(app.settingsSections[0]!, {}, {rpc, sdk: {threads: {list: async () => []}}});
+    const row = await typeRow(settings, "LEGACY");
+    expect(row.textContent).toContain("No “When to send” text");
+    expect(settings.queryByRole("textbox", {name: "LEGACY when to send"})).toBeNull();
+    fireEvent.click(row);
     const sender = await settings.findByRole("textbox", {name: "LEGACY when to send"}) as HTMLInputElement;
     const action = await settings.findByRole("textbox", {name: "LEGACY what to do"}) as HTMLInputElement;
     expect(sender.placeholder).toBe("Missing guidance");
@@ -314,6 +323,8 @@ it("saves guidance independently, preserves invalid drafts and clears errors on 
     const invalid = "x".repeat(501); fireEvent.change(sender, {target: {value: invalid}}); fireEvent.blur(sender);
     await settings.findByText("Enter guidance up to 500 characters.");
     expect(sender.value).toBe(invalid);
+    fireEvent.click(row);
+    expect(row.getAttribute("aria-expanded")).toBe("true");
     expect(settings.rpcCalls).not.toContainEqual({method: "config.set", input: {projectId: project.id, key: "reportWhen.legacy", value: invalid}});
     fireEvent.change(sender, {target: {value: "Send when ready."}}); fireEvent.blur(sender);
     await waitFor(() => expect(settings.queryByText("Enter guidance up to 500 characters.")).toBeNull());
@@ -322,6 +333,10 @@ it("saves guidance independently, preserves invalid drafts and clears errors on 
     fireEvent.change(action, {target: {value: "Review the result."}}); fireEvent.blur(action);
     await waitFor(() => expect(settings.queryByText(/Cannot save report guidance/)).toBeNull());
     expect(settings.queryByRole("button", {name: "Retry"})).toBeNull();
+    fireEvent.click(row);
+    expect(row.getAttribute("aria-expanded")).toBe("false");
+    expect(row.textContent).toContain("Send when ready.");
+    expect(settings.queryByRole("textbox", {name: "LEGACY when to send"})).toBeNull();
   } finally { await harness.dispose(); }
 });
 
@@ -386,6 +401,7 @@ it("preserves multiline guidance when editing and creating types", async () => {
     await harness.callRpc("config.set", {projectId: project.id, key: "reportAction.ready", value: "Check the tag.\nInstall it."});
     const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)]));
     const settings = renderSlot(app.settingsSections[0]!, {}, {rpc, sdk: {threads: {list: async () => []}}});
+    fireEvent.click(await typeRow(settings, "READY"));
     const action = await settings.findByRole("textbox", {name: "READY what to do"}) as HTMLTextAreaElement;
     await waitFor(() => expect(action.value).toBe("Check the tag.\nInstall it."));
     action.focus(); fireEvent.change(action, {target: {value: "Check the tag.\nInstall it. Then reply."}});
