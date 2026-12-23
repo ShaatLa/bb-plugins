@@ -1108,7 +1108,7 @@ describe("second review", () => {
     expect(stages(h)).toEqual(["check:active:use-active"]);
   });
   it("a host that does not answer holds back only its own runs, in this pass and the next", async () => {
-    const h = await harness({ hosts: ["host_a", "host_b"] }); h.status.set("thr_a", "archived");
+    const lock = new ProbeLock(), h = await harness({ hosts: ["host_a", "host_b"], probeLock: lock }); h.status.set("thr_a", "archived");
     const a = await h.start({ hostId: "host_a" });
     const bs = [] as Awaited<ReturnType<typeof h.start>>[];
     for (const pgid of [100, 200, 300, 400, 500]) bs.push(await h.start({ hostId: "host_b", pgid, launcher: pgid - 50, useId: `use-b${pgid}` }));
@@ -1116,8 +1116,9 @@ describe("second review", () => {
     const hold = gate(); bs[0]!.host.hold = hold.wait;
     h.t.now += MIN;
     const pass = h.manager.runDue();
-    await settle(() => a.entry().checks === 1 && bs[0]!.host.snapshots >= 3);
-    await new Promise(r => setTimeout(r, 20)); // let host_a's round finish
+    // host_a's round holds its probe lock until its check is audited and saved; the macrotask then lets the round leave the manager.
+    (await lock.acquire("host_a", 4000))!(); await new Promise(r => setTimeout(r, 0));
+    await settle(() => bs[0]!.host.snapshots >= 3);
     expect(a.entry()).toMatchObject({ checks: 1, lastVerdict: "wait-launcher" }); // checked while host_b still waits
     expect(bs[0]!.host.snapshots).toBe(3);
     // A later pass does not start a second round against the waiting host, but still runs what is due on the others.
