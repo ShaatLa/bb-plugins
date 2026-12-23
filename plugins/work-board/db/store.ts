@@ -1367,7 +1367,8 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
       // A card held behind an unfinished predecessor, or waiting on an open owner question, is waiting, not abandoned. Planning is active work like In progress.
       if (!row.paused && (row.status === policy.inProgressStatus || (planning.get(row.project_id) ?? null) === row.status) && !row.active && !row.held && !row.waiting_owner && !inWork.has(row.id)) flags.push("no_active_thread");
       // Testing after the merge (a check on a shared environment) is expected, so a merged PR satisfies it; review gets a grace.
-      if (!row.paused && (row.status === policy.reviewStatus || row.status === policy.testingStatus) && !prSettled(row, policy, nowMs) && (row.unknown_pr || row.project_uses_prs)) flags.push(row.unknown_pr ? "pr_state_unavailable" : "no_open_pr");
+      // An open owner question holds back no_open_pr only: there is nothing to do on the card until the owner answers.
+      if (!row.paused && (row.status === policy.reviewStatus || row.status === policy.testingStatus) && !prSettled(row, policy, nowMs) && (row.unknown_pr || (row.project_uses_prs && !row.waiting_owner))) flags.push(row.unknown_pr ? "pr_state_unavailable" : "no_open_pr");
       if (row.status === policy.doneStatus && !row.merge_evidence && !row.outcome && !row.legacy_outcome) flags.push("no_merge_or_outcome");
       if (!row.paused && row.closed_known) flags.push("closed_unmerged_pr");
       if (flags.length) result.set(row.id, flags);

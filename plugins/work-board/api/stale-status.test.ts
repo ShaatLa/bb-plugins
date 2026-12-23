@@ -158,6 +158,31 @@ it("does not flag a card waiting on an open owner question as having no active t
   expect(store.tasks.staleStatusFlags().has(card.id)).toBe(false);
 });
 
+it("does not flag a review card without a PR as having no open PR while an owner question is open", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+  const store = createStore(bb);
+  const project = store.tasks.createProject({ name: "Waiting", prefix: "WAI", color: "blue" });
+  const other = store.tasks.createTask({ projectId: project.id, title: "linked once", status: "todo" });
+  const card = store.tasks.createTask({ projectId: project.id, title: "waits", status: "in_review" });
+  const db = bb.storage.database();
+  db.prepare("INSERT INTO task_pr_links(task_id,identity,payload) VALUES (?, ?, ?)").run(other.id, "example/one#1", JSON.stringify({ excluded: true }));
+  const setQuestion = (payload: Record<string, unknown>) =>
+    db.prepare<[string, string]>("INSERT INTO task_questions (id, task_id, payload) VALUES ('q1', ?, ?) ON CONFLICT(id) DO UPDATE SET payload = excluded.payload")
+      .run(card.id, JSON.stringify({ selectedOptionIds: [], answerText: "", ...payload }));
+  const observed = () => store.tasks.staleStatusObservations(project.id, [card.id])[0]!.signals.no_open_pr;
+  setQuestion({});
+  expect(store.tasks.staleStatusFlags([card.id]).has(card.id)).toBe(false);
+  expect(observed()).toEqual({ present: false, validity: "valid" });
+  setQuestion({ answerText: "Confirmed" });
+  expect(store.tasks.staleStatusFlags([card.id]).get(card.id)).toEqual(["no_open_pr"]);
+  expect(observed()).toEqual({ present: true, validity: "valid" });
+  // An unreadable PR stays reported while the card waits.
+  db.prepare("INSERT INTO task_pr_links(task_id,identity,payload) VALUES (?, ?, ?)").run(card.id, "example/one#2", JSON.stringify({ excluded: false }));
+  setQuestion({});
+  expect(store.tasks.staleStatusFlags([card.id]).get(card.id)).toEqual(["pr_state_unavailable"]);
+  await harness.dispose();
+});
+
 it("retains PR history after unlinking the last PR and deleting its card", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   const store = createStore(bb);

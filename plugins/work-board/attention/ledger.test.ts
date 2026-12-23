@@ -90,6 +90,22 @@ describe("scope", () => {
     expect(Date.parse(second.eligible_at)).toBe(withdrawnAt + GRACE_MS);
   });
 
+  it("clears no_open_pr when a question opens on a review card and starts a new occurrence once it is answered", async () => {
+    const f = await make();
+    const other = f.card("Linked PR", "todo");
+    f.linkPr(other.id, 3, "open");
+    const card = f.card("Waiting", "in_review");
+    const noOpenPr = () => f.occurrences().filter((o) => o.task_id === card.id && o.signal === "no_open_pr");
+    const [first] = noOpenPr();
+    expect(first).toBeDefined();
+    const questions = createStructuredStore(f.bb, f.store).handlers;
+    const { question } = await questions.createQuestion({ taskId: card.id, kind: "decision", askedByThread: null, prompt: "Which one?", steps: [], options: ["A", "B"], mode: "single" });
+    expect(noOpenPr()).toHaveLength(0);
+    await questions.answerQuestion({ questionId: question.id, revision: question.revision, selectedOptionIds: [question.options[0]!.id], authorName: "You" });
+    expect(noOpenPr()).toHaveLength(1);
+    expect(noOpenPr()[0].id).not.toBe(first.id);
+  });
+
   it("puts a card held by an unfinished blocker out of scope", async () => {
     const f = await make();
     const blocker = f.card("Blocker", "todo");

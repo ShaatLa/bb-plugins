@@ -206,7 +206,7 @@ export function staleStatusObservations(db: Database, taskIds?: readonly string[
       readFailing: Boolean(row.read_failing),
       signals: {
         no_active_thread: valid(!row.paused && row.status === policy.inProgressStatus && !row.active && !row.held && !row.waiting_owner && !inWork.has(row.id)),
-        no_open_pr: !row.paused && prUnresolved && unknownPr ? { present: false, validity: "unknown" } : valid(!row.paused && Boolean(row.project_uses_prs) && prUnresolved),
+        no_open_pr: !row.paused && !row.waiting_owner && prUnresolved && unknownPr ? { present: false, validity: "unknown" } : valid(!row.paused && !row.waiting_owner && Boolean(row.project_uses_prs) && prUnresolved),
         pr_state_unavailable: prStateUnavailable(row, !row.paused && prUnresolved && unknownPr, nowMs),
         closed_unmerged_pr: row.paused ? valid(false) : Boolean(row.closed_known) ? valid(true) : unknownPr ? { present: false, validity: "unknown" } : valid(false),
         no_merge_or_outcome: valid(row.status === policy.doneStatus && !row.merge_evidence && !row.outcome && !row.legacy_outcome),
