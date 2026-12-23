@@ -18,6 +18,9 @@ const queueOutcomeSchema = z.object({
   owner: z.object({ createdAt: time, text: z.string() }).optional(),
 });
 export type QueueOutcome = z.infer<typeof queueOutcomeSchema>;
+// A queued Slots request: whose it is, where it waits and its place in that queue.
+const queuedRequestSchema = z.object({ threadId, pool: z.string(), createdAt: z.number(), machine: z.string(), place: z.number().int().positive() });
+export type QueuedRequest = z.infer<typeof queuedRequestSchema>;
 export const itemAttachmentSchema = z.object({ type:z.enum(['localImage','localFile']), path:z.string(), name:z.string().optional(), mimeType:z.string().optional(), sizeBytes:z.number().optional(), hostId:z.string().optional(), sourceProjectId:z.string().optional() });
 // A question the owner answers in bb's question form: one prompt, or one part of a composite question.
 export const formQuestionSchema = z.object({ id: z.string(), prompt: z.string(), shortLabel: z.string().optional(), options: z.array(z.object({ value: z.string(), label: z.string(), description: z.string().optional() })).optional(), multiSelect: z.boolean(), allowFreeText: z.boolean(), required: z.boolean() });
@@ -108,6 +111,7 @@ export const rpcContract=defineRpcContract({
  keepWaiting:{input:inputs.keepWaiting,output:ok},setInterim:{input:inputs.setInterim,output:ok},
  snooze:{input:inputs.snooze,output:ok},retryTurn:{input:inputs.retryTurn,output:ok},
  setPreferences:{input:inputs.setPreferences,output:z.object({ok:z.literal(true)})},
+ slotQueue:{input:z.object({}).strict(),output:z.object({queued:z.array(queuedRequestSchema)})},
  threadCost:{input:inputs.threadCost,output:z.object({available:z.boolean(),own:costSchema.nullable(),total:costSchema.nullable(),descendantCount:z.number()})},
  threadCostDetails:{input:inputs.threadCostDetails,output:z.object({available:z.boolean(),today:costSchema.nullable(),week:costSchema.nullable(),models:z.array(z.object({provider:z.string(),model:z.string(),cost:costSchema,calls:z.number()}))})},
  workBoardProjects:{input:inputs.workBoardProjects,output:z.object({available:z.boolean(),projects:z.array(z.object({id:z.string(),name:z.string(),prefix:z.string()}))})},

@@ -27,7 +27,7 @@ import { Button } from './components/ui/button';
 import { Input } from './components/ui/input';
 import { Select, SelectTrigger, SelectValue, SelectContent, SelectItem } from './components/ui/select';
 import { WorkLog } from './work-log';
-import { RobotLoader } from './robot-loader';
+import { RobotLoader, WaitContext } from './robot-loader';
 import { noticeChildren } from './mentions';
 import { AgentMarkdown } from './inline-vis';
 import { deliveryError } from './delivery';
@@ -199,6 +199,14 @@ function ReadTicks({ at }: { at: number }) {
   return <svg role="img" aria-label={label} viewBox="0 0 24 24" className="size-3.5 shrink-0" fill="none" stroke="currentColor" strokeWidth={1.75} strokeLinecap="round" strokeLinejoin="round"><title>{label}</title><path d="M18 6 7 17l-5-5" /><path d="m22 10-7.5 7.5L13 16" /></svg>;
 }
 export const isUnread = (item: Item) => item.dismissedAt === null && item.readAt === null && item.snoozedUntil === null && (((item.kind === 'mine' || item.kind === 'update') && item.status === 'answered') || (item.kind === 'for_me' && item.status === 'open' && item.declinedAt === null) || (item.kind === 'mine' && (item.status === 'waiting' || item.status === 'deferred') && item.failedAt !== null));
+/** Whether the chat's last card draws the live work row itself, so that the robot at the chat's end stands back. A deferred
+ *  card keeps its robot under the interim reply, which becomes that row only while the session waits. */
+export function drawsLiveRow(item: Item, part: 'question' | 'answer' | undefined, waiting: boolean) {
+  if (item.kind === 'update') return item.status === 'waiting';
+  if (item.kind !== 'mine' || item.dismissedAt !== null) return false;
+  if (item.status === 'waiting') return item.failedAt === null && part !== 'question';
+  return waiting && item.status === 'deferred' && !!item.interim && part !== 'answer';
+}
 const SAVED_FLASH = 'bb-plugin-answers:saved-flash';
 const PROJECT_CHOICE = 'bb-plugin-answers:task-project';
 export function useReadUndo() {
@@ -463,14 +471,18 @@ export function ItemCard({ item, members, late, live = true, chat = false, marka
   // Only the chat's last card carries a robot (live = false further up); a pending card above keeps Stop waiting in More.
   const interimShown = part !== 'answer' && !!item.interim, answeredHere = interimShown && part !== 'question' && !!item.answer;
   const robot = chat && live && item.kind === 'mine' && item.dismissedAt === null && ((item.status === 'waiting' && item.failedAt === null) || (item.status === 'deferred' && !!item.interim));
+  const waiting = !!useContext(WaitContext), liveRow = chat && live && drawsLiveRow(item, part, waiting);
   const robotProps = { ref: robotButton, type: 'button' as const, 'aria-haspopup': 'menu' as const, 'aria-expanded': menu === 'robot', className: 'cursor-pointer rounded-md', onClick: () => setMenu(menu === 'robot' ? null : 'robot') };
   // bb's own working spinner while the answer is pending; a failed turn shows its own notice instead.
   const replyButton = item.kind !== 'saved' && item.kind !== 'update' && !item.threadDeleted && (item.kind !== 'mine' || replyToOwn) && <Button size="sm" {...iconProps('Reply')} disabled={pending || (item.kind === 'for_me' && item.status === 'replied')} aria-expanded={replying} onClick={() => setReplyMode(replying ? 'closed' : 'manual')}><Icon name="ArrowTurnBackward" aria-hidden /></Button>;
   const status = item.status === 'waiting' && item.failedAt === null && item.dismissedAt === null ? <span title="Waiting for the answer" className="inline-flex items-center text-muted-foreground"><RobotLoader label="Waiting for the answer" /></span> : item.status;
   const time = <time className="text-xs text-muted-foreground" dateTime={new Date(item.createdAt).toISOString()}>{age}</time>;
   const agentBody = (content: string, seq: number | null) => <div className={agentText} data-agent-body data-item={item.id} data-seq={seq ?? undefined}><AgentMarkdown content={content} threadId={item.threadId} />{/* Bodies with an action row below copy from there; interim replies and lone question parts have none. */}{(!!item.interim && content === item.interim || part === 'question') && <span className="flex items-center gap-0.5 text-muted-foreground opacity-60"><MessageCopy small text={content} />{seq !== null && <MessageCopy small link text={messageLink(item.projectId, item.threadId, seq)} />}</span>}</div>;
+  const interimRobot = <button {...robotProps} title="Interim reply: the agent is still working and will report back"><RobotLoader className="h-8" label="Interim reply, work in progress" /></button>;
   const interimReply = interimShown && item.interim && <div className="space-y-1">{/* While the final answer is still owed, a walking robot under the interim reply says the work goes on (where the answer will come); afterwards a clock marks the reply as interim. */}
-      {item.status === 'deferred' && robot ? <>{agentBody(item.interim, item.interimSeq)}<span className="flex w-fit px-2 text-muted-foreground opacity-60 transition-opacity hover:opacity-100 has-[[aria-expanded=true]]:opacity-100"><button {...robotProps} title="Interim reply: the agent is still working and will report back"><RobotLoader className="h-8" label="Interim reply, work in progress" /></button></span></> : <>{/* Under "Answered below" that line already says this reply was not the answer, so the clock would only repeat it; once the
+      {item.status === 'deferred' && robot ? <>{agentBody(item.interim, item.interimSeq)}{liveRow
+        ? <div className="px-2 text-muted-foreground opacity-60 transition-opacity hover:opacity-100 has-[[aria-expanded=true]]:opacity-100 has-[[data-wait=approval]]:opacity-100"><WorkLog threadId={item.threadId} turnId={item.turnId} sourceSeqStart={item.questionSeq} startedAt={item.createdAt} live>{interimRobot}</WorkLog></div>
+        : <span className="flex w-fit px-2 text-muted-foreground opacity-60 transition-opacity hover:opacity-100 has-[[aria-expanded=true]]:opacity-100">{interimRobot}</span>}</> : <>{/* Under "Answered below" that line already says this reply was not the answer, so the clock would only repeat it; once the
         question is settled (the owner marked it answered) the reply is the last word and nothing is owed. */}{part !== 'question' && !answeredHere && item.status !== 'answered' && <span title="Interim reply" className="flex w-fit px-2 text-muted-foreground"><Icon name="Clock" aria-label="Interim reply" className="size-3.5" /></span>}{agentBody(item.interim, item.interimSeq)}</>}</div>;
   if (chat && !compact && part !== 'answer' && closedQuestion(item)) return <ClosedQuestion item={item} time={time} />;
   // Nothing to draw: no header, quote, reply, interim or failure.
@@ -510,7 +522,7 @@ export function ItemCard({ item, members, late, live = true, chat = false, marka
     </div>}
     {!chat && (clamped || expanded) && <Button variant="ghost" size="sm" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? 'Collapse question' : 'Expand question'}</Button>}
     {/* An incoming message still being worked on: the robot is its add-on, dimmed like the other robots. The chat's own end robot stands back for it. */}
-    {chat && live && item.status === 'waiting' && item.kind === 'update' && <div className="px-2 text-muted-foreground opacity-60 transition-opacity hover:opacity-100 has-[[aria-expanded=true]]:opacity-100"><WorkLog threadId={item.threadId} turnId={item.turnId} sourceSeqStart={item.questionSeq} startedAt={item.createdAt} live><RobotLoader className="h-8" label="Working on the message" /></WorkLog></div>}
+    {liveRow && item.kind === 'update' && <div className="px-2 text-muted-foreground opacity-60 transition-opacity hover:opacity-100 has-[[aria-expanded=true]]:opacity-100 has-[[data-wait=approval]]:opacity-100"><WorkLog threadId={item.threadId} turnId={item.turnId} sourceSeqStart={item.questionSeq} startedAt={item.createdAt} live><RobotLoader className="h-8" label="Working on the message" /></WorkLog></div>}
     {/* Where the agent's reply would be, so on its side. */}{part === 'question' && <Button variant="ghost" size="sm" className="flex h-6 gap-1.5 px-2 text-xs text-muted-foreground" onClick={() => onJump?.(`${last.id}:answer`)}><Icon name="ArrowDown" aria-hidden className="size-3.5" />Answered below</Button>}
     {/* An interim reply and the final answer in one card: the interim goes first, as it came, under the same "Answered below"
         line a split card has (the answer is right under it here, so the line only says so). */}
@@ -527,7 +539,7 @@ export function ItemCard({ item, members, late, live = true, chat = false, marka
     {item.taskKey && <UrlLink href={`/plugins/work-board/work-board/task/${encodeURIComponent(item.taskKey)}`} className="mx-2 text-xs">{item.taskKey}</UrlLink>}
     </>}{part !== 'answer' && item.note && <p className="px-2 text-sm text-muted-foreground whitespace-pre-wrap"><UserText threadId={item.threadId} text={item.note} /></p>}
     {/* While the answer is owed, the robot walks where it will appear, above the actions (raw statuses told the owner nothing). */}
-    {/* While the message is still on its way (see sendingItem in inbox.tsx) the robot's place is kept but left empty. */}{robot && part !== 'question' && item.status === 'waiting' && <div className={`${item.id.startsWith('ans_sending') ? 'invisible ' : ''}px-2 text-muted-foreground opacity-60 transition-opacity hover:opacity-100 has-[[aria-expanded=true]]:opacity-100`}><WorkLog threadId={item.threadId} turnId={item.turnId} sourceSeqStart={item.questionSeq} startedAt={item.createdAt} live><button {...robotProps} title="Waiting for the answer"><RobotLoader className="h-8" label="Waiting for the answer" /></button></WorkLog></div>}
+    {/* While the message is still on its way (see sendingItem in inbox.tsx) the robot's place is kept but left empty. */}{liveRow && item.kind === 'mine' && item.status === 'waiting' && <div className={`${item.id.startsWith('ans_sending') ? 'invisible ' : ''}px-2 text-muted-foreground opacity-60 transition-opacity hover:opacity-100 has-[[aria-expanded=true]]:opacity-100 has-[[data-wait=approval]]:opacity-100`}><WorkLog threadId={item.threadId} turnId={item.turnId} sourceSeqStart={item.questionSeq} startedAt={item.createdAt} live><button {...robotProps} title="Waiting for the answer"><RobotLoader className="h-8" label="Waiting for the answer" /></button></WorkLog></div>}
     {/* An open question's choices come before its action row, which closes the card. */}
     {part !== 'question' && askable && !item.questions && <div className="flex flex-wrap gap-1 px-2">{(item.options ?? suggested?.options ?? []).map(option => <Button key={option} size="sm" variant={option === item.recommended ? 'default' : 'outline'} className="h-auto min-h-8 whitespace-normal py-1 text-left [overflow-wrap:anywhere]" disabled={pending} onClick={() => {
       if (option !== suggested?.failure) { void reply(undefined, option); return; }

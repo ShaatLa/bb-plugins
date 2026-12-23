@@ -1,9 +1,10 @@
 import { FullTranscriptContext } from './full-transcript';
 import { useContext, useEffect, useRef, useState, type ReactNode } from 'react';
-import { ActivityLabelContext } from './robot-loader';
+import { ActivityLabelContext, WaitContext } from './robot-loader';
 import { experimental_Icon as Icon, UrlLink, useSdk } from '@get-bb/plugin-sdk/app';
 import { AgentMarkdown } from './inline-vis';
 import type { IconName } from './empty';
+import type { Wait } from './wait';
 
 type Sdk = ReturnType<typeof useSdk>;
 type Page = Awaited<ReturnType<Sdk['threads']['timelineTurnSummaryDetails']>>;
@@ -138,22 +139,24 @@ export function ThreadPlan({ threadId }: { threadId: string }) {
 type Props = { threadId: string; turnId?: string | null; activityStartedAt?: number; activityTurnId?: string; activityReady?: boolean; sourceSeqStart?: number | null; sourceSeqEnd?: number | null; startedAt?: number; completedAt?: number | null; answerSeq?: number | null; answer?: string | null; live?: boolean; children?: ReactNode };
 export function WorkLog(props: Props) {
   const [open, setOpen] = useState(false), [mountedAt] = useState(Date.now);
-  const log = useTurnLog(props, open), fallback = useLiveStart(props);
-  return <div className="flow-root text-sm leading-relaxed">
+  const log = useTurnLog(props, open), fallback = useLiveStart(props), context = useContext(WaitContext), wait = props.live ? context : null;
+  const toggle = <ElapsedToggle props={props} wait={wait} startedAt={props.live ? props.activityStartedAt ?? fallback : log.startedAt} mountedAt={mountedAt} open={open} onToggle={() => setOpen(!open)} />;
+  return <div className="flow-root text-sm leading-relaxed" data-wait={wait?.reason}>
     {props.children && <div className="float-left mr-2 flex">{props.children}</div>}
     {/* The figure fills the lower part of the robot's 32 px box (head at 9 px, feet at its bottom), so the line centres on the figure, not the box. */}
-    <ElapsedToggle props={props} startedAt={props.live ? props.activityStartedAt ?? fallback : log.startedAt} mountedAt={mountedAt} open={open} onToggle={() => setOpen(!open)} />
+    {/* A wait takes two short lines in the robot's height: the reason with its own time, then the details. */}
+    {wait ? <div className="flex min-w-0 flex-col pt-px">{toggle}<p className="truncate text-xs leading-4 text-subtle-foreground" title={wait.detail}>{wait.detail}</p></div> : toggle}
     {open && <LogDetails {...log} threadId={props.threadId} answerSeq={props.answerSeq} answer={props.answer} />}
   </div>;
 }
-function ElapsedToggle({ props, startedAt, mountedAt, open, onToggle }: { props: Props; startedAt?: number; mountedAt: number; open: boolean; onToggle: () => void }) {
+function ElapsedToggle({ props, wait, startedAt, mountedAt, open, onToggle }: { props: Props; wait: Wait | null; startedAt?: number; mountedAt: number; open: boolean; onToggle: () => void }) {
   // The words come from the same events as the robot's scene (useAgentActivity), so they change together and cost no request.
   const doing = useContext(ActivityLabelContext), [now, setNow] = useState(Date.now);
   useEffect(() => { if (!props.live) return; const timer = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(timer); }, [props.live]);
   const start = props.startedAt ?? startedAt;
   const took = duration((props.live ? now : props.completedAt ?? props.startedAt ?? mountedAt) - (start ?? mountedAt));
-  const label = !props.live ? `Worked for ${took}` : start == null ? doing || "Working…" : doing ? `${doing} · ${took}` : `Working for ${took}`;
-  return <button type="button" title={label} className={`flex min-w-0 max-w-full items-center gap-1 overflow-hidden text-left text-xs text-muted-foreground ${props.children ? 'h-8 pt-[9px]' : 'py-1'}`} aria-expanded={open} onClick={onToggle}><span className="min-w-0 truncate">{label}</span><Icon name={open ? 'ChevronDown' : 'ChevronRight'} aria-hidden className="size-3 shrink-0" /></button>
+  const label = wait ? `${wait.title} · ${duration(now - wait.since)}` : !props.live ? `Worked for ${took}` : start == null ? doing || "Working…" : doing ? `${doing} · ${took}` : `Working for ${took}`;
+  return <button type="button" title={label} className={`flex min-w-0 max-w-full items-center gap-1 overflow-hidden text-left text-xs ${wait?.reason === 'approval' ? 'text-attention' : 'text-muted-foreground'} ${wait ? 'leading-4' : props.children ? 'h-8 pt-[9px]' : 'py-1'}`} aria-expanded={open} onClick={onToggle}><span className="min-w-0 truncate">{label}</span><Icon name={open ? 'ChevronDown' : 'ChevronRight'} aria-hidden className="size-3 shrink-0" /></button>
 }
 // The timer has its own one-shot fallback; expanded details keep their independent cache.
 function useLiveStart({ threadId, live, startedAt, activityStartedAt, activityTurnId, activityReady }: Props) {

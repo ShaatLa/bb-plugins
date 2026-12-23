@@ -1,4 +1,5 @@
 import { usePreferences } from './use-preferences';
+import type { Wait } from './wait';
 import { usePointerCoarse } from './components/ui/hooks/use-pointer-coarse';
 import { usePrefersReducedMotion } from './components/ui/hooks/use-media-query';
 import { createContext, useContext, useEffect, useRef, useState, type AnimationEvent, type ReactNode } from 'react';
@@ -16,6 +17,8 @@ export type Activity = 'think' | 'write' | 'terminal' | 'fix' | 'search' | 'read
 export const ActivityContext = createContext<Activity>('think');
 // The same moment in words, shown beside a live robot (see WorkLog); null outside a chat.
 export const ActivityLabelContext = createContext<string | null>(null);
+// What the open chat's session waits for (see waitOf); its live rows say that instead of the work.
+export const WaitContext = createContext<Wait | null>(null);
 
 const css = `
 .ar-move{animation:ar-move 8s linear infinite}

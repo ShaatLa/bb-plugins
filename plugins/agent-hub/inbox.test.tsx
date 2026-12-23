@@ -3935,3 +3935,91 @@ it('returns the source chat to normal sending after a successful handoff', async
   await waitFor(() => expect(send).toHaveBeenCalled());
   expect(spawn).toHaveBeenCalledTimes(1);
 });
+
+const waitingThread = { id:'thr_one', title:'One', projectId:'pr_one', parentThreadId:null, parentNotifications:'all', archivedAt:null, pinnedAt:null, sectionId:null, isUnread:false, status:'active', runtimeStatus:'active', queuedWork:'none', hasPendingInteraction:false, indicator:'runtime', activity:{ workflows:0, backgroundAgents:0, backgroundCommands:0, planMode:false } };
+async function openWaiting(options: { thread?: object; rpc?: object; item?: object; interactions?: object; card?: Item } = {}) {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const at = Date.now();
+  const item = options.item ?? { type:'commandExecution', command:'slots-run --job check -- npm test' };
+  const events = { list: async () => [{ type:'item/started', createdAt:at, data:{ item:{ id:'item_one', ...item } } }] };
+  const rendered = setup({ sidebarThreads:{ threads:[{ ...waitingThread, ...options.thread }], projects:[] }, rpc:options.rpc, events, ...(options.card ? { list: () => ({ items:[options.card!], nextCursor:null }) } : {}), ...(options.interactions ? { interactions:options.interactions } : {}) });
+  fireEvent.click(await rendered.recipients.findByRole('option'));
+  await rendered.slot.findByText(options.card?.interim ?? options.card?.question ?? 'Question one');
+  return { ...rendered, at, pass: (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); }) };
+}
+it('shows a slot wait in the chat and the list after ten seconds, and returns to work on the grant', async () => {
+  let queued: object[] = [];
+  const { slot, at, pass } = await openWaiting({ rpc:{ slotQueue: () => ({ queued }) } });
+  queued = [{ threadId:'thr_one', pool:'heavy', createdAt:at, machine:'This Mac', place:2 }];
+  await pass(6000);
+  expect(slot.queryByRole('button', { name:/Waiting for a free slot/ })).toBeNull();
+  expect(slot.queryByRole('img', { name:'Waiting for a free slot' })).toBeNull();
+  await pass(6000);
+  expect(slot.getByRole('button', { name:/^Waiting for a free slot · 1\ds$/ })).toBeTruthy();
+  expect(slot.getByText('This Mac · 2nd in line')).toBeTruthy();
+  expect(slot.getByRole('img', { name:'The agent is waiting' }).getAttribute('data-activity')).toBe('wait');
+  // The list shows the clock in place of the working glyph.
+  expect(slot.getByRole('img', { name:'Waiting for a free slot' })).toBeTruthy();
+  queued = [];
+  await pass(6000);
+  expect(slot.queryByRole('button', { name:/Waiting for a free slot/ })).toBeNull();
+  expect(slot.queryByRole('img', { name:'Waiting for a free slot' })).toBeNull();
+  expect(slot.getByRole('button', { name:/^Running a command/ })).toBeTruthy();
+  expect(slot.getByRole('img', { name:'The agent is working' })).toBeTruthy();
+});
+it('looks as before when Slots cannot be read, a lease title left open', async () => {
+  const { slot, pass } = await openWaiting({ thread:{ providerId:'local-models' }, item:{ type:'toolCall', tool:'other', presentation:{ label:{ pending:'Running tool' }, title:'Waiting for a Slots local-model lease on local' } }, rpc:{ slotQueue: () => { throw new Error('Plugin slots is not installed'); } } });
+  await pass(15000);
+  expect(slot.getByRole('button', { name:/^Running other/ })).toBeTruthy();
+  expect(slot.getByRole('img', { name:'The agent is working' })).toBeTruthy();
+});
+it('says a local model is loading in the chat and the list, with nothing queued', async () => {
+  const { slot, pass } = await openWaiting({ thread:{ providerId:'local-models' }, item:{ type:'toolCall', tool:'other', presentation:{ label:{ pending:'Running tool' }, title:'Waiting for Example-2-Mini' } }, rpc:{ slotQueue: () => ({ queued:[] }) } });
+  await pass(12000);
+  expect(slot.getByRole('button', { name:/^Loading the model · / })).toBeTruthy();
+  expect(slot.getByText('Example-2-Mini')).toBeTruthy();
+  expect(slot.getByRole('img', { name:'Loading the model' })).toBeTruthy();
+});
+it('highlights only a wait for approval', async () => {
+  let at = 0;
+  const { slot, at: opened, pass } = await openWaiting({ thread:{ hasPendingInteraction:true }, rpc:{ slotQueue: () => ({ queued:[] }) }, interactions:{ list: async () => [{ id:'int_one', threadId:'thr_one', status:'pending', createdAt:at, payload:{ kind:'approval', reason:'Run the release script', availableDecisions:['allow_once','deny'], subject:{ kind:'command', command:'release', cwd:null } } }] } });
+  at = opened;
+  await pass(12000);
+  const line = slot.getByRole('button', { name:/^Needs your approval · / });
+  expect(line.className).toContain('text-attention');
+  expect(line.closest('[data-wait="approval"]')!.textContent).toContain('Run the release script');
+  // The list keeps its asking glyph, with no clock.
+  expect(slot.queryByRole('img', { name:'Needs your approval' })).toBeNull();
+});
+const pendingCards: [string, Partial<Item>, string][] = [
+  ['an incoming message being worked on', { kind:'update', status:'waiting', question:'Task from a lead', trigger:{ kind:'plugin', sourceId:'work-board', sourceTitle:null } }, 'Working on the message'],
+  ['the owner message still unanswered', { status:'waiting' }, 'Waiting for the answer'],
+  ['an interim reply', { status:'deferred', interim:'Looking into it', interimSeq:2 }, 'Interim reply, work in progress'],
+];
+it.each(pendingCards)('draws one waiting row and one robot under %s', async (_, fields, robot) => {
+  let queued: object[] = [];
+  const { slot, at, pass } = await openWaiting({ card:{ ...base, answer:null, answerSeq:null, ...fields } as Item, rpc:{ slotQueue: () => ({ queued }) } });
+  // The chat's own robots; the list and the header have other names.
+  const robots = () => Array.from(slot.container.querySelectorAll('[data-chat-column] [data-activity]')).map(node => node.getAttribute('data-activity'));
+  queued = [{ threadId:'thr_one', pool:'heavy', createdAt:at, machine:'This Mac', place:1 }];
+  await pass(12000);
+  expect(slot.getAllByRole('button', { name:/^Waiting for a free slot · / })).toHaveLength(1);
+  expect(slot.getAllByText('This Mac · 1st in line')).toHaveLength(1);
+  expect(robots()).toEqual(['wait']);
+  queued = [];
+  await pass(6000);
+  expect(slot.queryByRole('button', { name:/Waiting for a free slot/ })).toBeNull();
+  expect(robots()).toHaveLength(1);
+  expect(slot.getByRole('img', { name:robot })).toBeTruthy();
+});
+it('does not show a slot wait from a read older than ten seconds after the request', async () => {
+  let queued: object[] = [];
+  const { slot, at, pass } = await openWaiting({ rpc:{ slotQueue: () => ({ queued }) } });
+  // Ten seconds old at 12 s here: read at 10 s, granted before the next read at 15 s.
+  queued = [{ threadId:'thr_one', pool:'heavy', createdAt:at + 2000, machine:'This Mac', place:1 }];
+  await pass(11000);
+  queued = [];
+  await pass(3500);
+  expect(slot.queryByRole('button', { name:/Waiting for a free slot/ })).toBeNull();
+  expect(slot.queryByRole('img', { name:'Waiting for a free slot' })).toBeNull();
+});

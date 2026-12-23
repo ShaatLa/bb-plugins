@@ -2,8 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import { useSdk } from '@get-bb/plugin-sdk/app';
 import type { Activity } from './robot-loader';
 
-type Item = { type?: string; command?: string; description?: string; tool?: string; server?: string; path?: string | null; url?: string; queries?: string[]; changes?: { path: string }[]; presentation?: { label: { pending: string }; title?: string } };
-type Row = { type: string; createdAt?: number; scope?: { turnId?: string };  data?: { item?: Item & { parentToolCallId?: string | null };  parentToolCallId?: string | null; status?: string } | null };
+type Item = { id?: string; type?: string; command?: string; description?: string; tool?: string; server?: string; path?: string | null; url?: string; queries?: string[]; changes?: { path: string }[]; presentation?: { label: { pending: string }; title?: string } };
+export type Row = { type: string; createdAt?: number; scope?: { turnId?: string };  data?: { item?: Item & { parentToolCallId?: string | null };  parentToolCallId?: string | null; status?: string } | null };
 // ended: the turn failed or was stopped, so the agent waits on nothing even while its sub-sessions run.
 export type AgentState = { activity: Activity; label: string; ended?: boolean; turnStartedAt?: number; turnId?: string; activityReady?: boolean };
 const name = (path?: string | null) => path?.split('/').pop() ?? '';
