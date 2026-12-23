@@ -132,8 +132,8 @@ it("validates contextual add and edit actions", async () => {
   const writes = vi.fn(() => ({ dod: current }));
   const slot = renderSlot({ component: () => <TasksRefreshProvider><DefinitionOfDone task={task} editable session={false} /></TasksRefreshProvider> }, {}, { rpc: { dodShow: () => ({ dod: current }), dodChange: writes } });
   const add = await slot.findByRole("button", { name: "Add item" });
-  expect(add.textContent).toBe("");
-  expect(add.getAttribute("title")).toBe("Add item");
+  expect(add.textContent).toBe("Add item");
+  expect(add.hasAttribute("title")).toBe(false);
   fireEvent.click(add);
   expect(slot.getByRole("button", { name: "Save" })).toHaveProperty("disabled", true);
   fireEvent.change(slot.getByLabelText("New item"), { target: { value: "Third" } });
@@ -163,7 +163,7 @@ it("aligns add and edit forms with the item text column", async () => {
   expect(form.previousElementSibling!.className).toBe(checkbox.parentElement!.className);
   expect(form.parentElement!.className).toBe(row.className);
   expect(form.closest("[data-dod-add-row]")!.previousElementSibling!.tagName).toBe("OL");
-  expect(form.closest("[data-dod-add-row]")!.className).toContain("pt-3");
+  expect(form.closest("[data-dod-add-row]")!.className).toContain("mt-2");
   fireEvent.click(slot.getByRole("button", { name: "Cancel" }));
   fireEvent.pointerDown(slot.getByRole("button", { name: `Actions for ${text}` }), { button: 0, ctrlKey: false });
   fireEvent.click(await slot.findByRole("menuitem", { name: "Edit" }));
@@ -181,7 +181,7 @@ it.each(["Save", "Cancel"])("keeps spacing on the add row after %s", async actio
   } });
   const add = await slot.findByRole("button", { name: "Add item" });
   const row = add.closest("[data-dod-add-row]")!;
-  expect(row.className).toContain("pt-3");
+  expect(row.className).toContain("mt-2");
   fireEvent.click(add);
   expect(slot.getByLabelText("New item").closest("[data-dod-add-row]")).toBe(row);
   expect(slot.getByRole("button", { name: "Save" }).parentElement!.className).toBe("pt-4");
@@ -478,7 +478,7 @@ it('scrolls a captured touch at the edge until an offscreen slot is reachable an
 });
 
 it.each([
-  ['editable', true, false, false, false, 'List can be edited'],
+  ['editable', true, false, false, false, null],
   ['frozen', true, true, false, false, 'List is frozen after plan approval or entry into work'],
   ['archived', true, true, true, false, 'Archived card: list cannot be edited'],
   ['closed', false, false, false, true, 'Closed card: list cannot be edited'],
@@ -486,21 +486,35 @@ it.each([
 ] as const)('shows editability for %s', async (_name, editable, frozen, archived, closed, reason) => {
   const itemTask = { ...task, archivedAt: archived ? '2025-01-01' : null };
   const slot = renderSlot({ component: () => <TasksRefreshProvider><DefinitionOfDone task={itemTask} editable={editable} closed={closed} session={false} /></TasksRefreshProvider> }, {}, { rpc: { dodShow: () => ({ dod: { frozen, items: [{ id: 'a', text: 'First', checked: false }] } }) } });
-  expect(await slot.findByRole('button', { name: reason })).toBeTruthy();
+  await slot.findByRole('checkbox', { name: 'First' });
+  if (reason) expect(slot.getByRole('button', { name: reason })).toBeTruthy();
+  else expect(slot.queryByRole('button', { name: /cannot be edited|frozen|permission|can be edited/ })).toBeNull();
   expect(slot.queryByText('Frozen after plan approval or entry into work.')).toBeNull();
   expect(!!slot.queryByRole('button', { name: 'Move First' })).toBe(editable && !frozen && !archived);
 });
 
-it('places the accessible handle before the checkbox and reveals it for its own hover and focus', async () => {
+it('places the accessible handle before the checkbox and keeps it visible', async () => {
   const slot = renderSlot({ component: () => <TasksRefreshProvider><DefinitionOfDone task={task} editable session={false} /></TasksRefreshProvider> }, {}, { rpc: { dodShow: () => ({ dod: { frozen: false, items: [{ id: 'a', text: 'First', checked: false }] } }) } });
   const handle = await slot.findByRole('button', { name: 'Move First' });
   const checkbox = slot.getByRole('checkbox', { name: 'First' });
   expect(handle.compareDocumentPosition(checkbox) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-  expect(handle.className).toContain('hover:!opacity-100');
-  expect(handle.className).toContain('focus:!opacity-100');
-  expect(handle.className).toContain('[@media(hover:hover)]:opacity-0');
+  expect(handle.classList).toContain('opacity-35');
+  expect(handle.classList).toContain('hover:opacity-100');
+  expect(handle.classList).toContain('focus-visible:opacity-100');
+  expect(handle.classList).toContain('size-5');
+  expect(handle.className).not.toContain('opacity-0');
   handle.focus();
   expect(document.activeElement).toBe(handle);
+});
+
+it('keeps the row actions out of the text width', async () => {
+  const slot = renderSlot({ component: () => <TasksRefreshProvider><DefinitionOfDone task={task} editable session={false} /></TasksRefreshProvider> }, {}, { rpc: { dodShow: () => ({ dod: { frozen: false, items: [{ id: 'a', text: 'First', checked: false }] } }) } });
+  const actions = await slot.findByRole('button', { name: 'Actions for First' });
+  expect(actions.parentElement!.classList).toContain('absolute');
+  expect(actions.closest('li')!.classList).toContain('relative');
+  fireEvent.pointerDown(actions, { button: 0, ctrlKey: false });
+  expect(await slot.findByRole('menuitem', { name: 'Edit' })).toBeTruthy();
+  expect(slot.getByRole('menuitem', { name: 'Remove' })).toBeTruthy();
 });
 
 it('stops queued edge scrolling after a captured touch leaves sideways', async () => {
@@ -548,21 +562,6 @@ it.each(['add', 'edit'] as const)('does not reclaim %s focus after outside focus
   expect(document.activeElement).toBe(document.body);
 });
 
-it('reveals handles after touch interaction and restores mouse behavior on a hybrid device', async () => {
-  const slot = renderSlot({ component: () => <TasksRefreshProvider><button>Outside checklist</button><DefinitionOfDone task={task} editable session={false} /></TasksRefreshProvider> }, {}, { rpc: { dodShow: () => ({ dod: { frozen: false, items: [{ id: 'a', text: 'First', checked: false }] } }) } });
-  const handle = await slot.findByRole('button', { name: 'Move First' });
-  fireEvent.pointerDown(slot.getByRole('button', { name: 'Outside checklist' }), { pointerType: 'touch' });
-  expect(handle.style.opacity).toBe('1');
-  fireEvent.pointerMove(document.body, { pointerType: 'mouse' });
-  expect(handle.style.opacity).toBe('0');
-  fireEvent.pointerEnter(handle, { pointerType: 'mouse' });
-  expect(handle.style.opacity).toBe('1');
-  fireEvent.pointerLeave(handle, { pointerType: 'mouse' });
-  expect(handle.style.opacity).toBe('0');
-  handle.focus();
-  expect(document.activeElement).toBe(handle);
-});
-
 it.each([['add', 'success'], ['add', 'failure'], ['edit', 'success'], ['edit', 'failure']] as const)('does not reclaim %s focus after pointer departure during delayed %s', async (kind, outcome) => {
   const current = { frozen: false, items: [{ id: 'a', text: 'First', checked: false }] };
   let settle!: () => void;
@@ -582,21 +581,6 @@ it.each([['add', 'success'], ['add', 'failure'], ['edit', 'success'], ['edit', '
   await act(async () => settle());
   await waitFor(() => expect((outcome === 'failure' ? slot.queryByRole('alert') : slot.queryByLabelText(kind === 'add' ? 'New item' : 'Edit item')) !== null).toBe(outcome === 'failure'));
   expect(document.activeElement).toBe(document.body);
-});
-
-it('switches to mouse hover behavior on a touch-primary hybrid after observed mouse input', async () => {
-  const slot = renderSlot({ component: () => <TasksRefreshProvider><div>Outside</div><DefinitionOfDone task={task} editable session={false} /></TasksRefreshProvider> }, {}, { rpc: { dodShow: () => ({ dod: { frozen: false, items: [{ id: 'a', text: 'First', checked: false }] } }) } });
-  const handle = await slot.findByRole('button', { name: 'Move First' });
-  fireEvent.pointerDown(document.body, { pointerType: 'touch' });
-  expect(handle.style.opacity).toBe('1');
-  fireEvent.pointerMove(document.body, { pointerType: 'mouse' });
-  expect(handle.style.opacity).toBe('0');
-  fireEvent.pointerEnter(handle, { pointerType: 'mouse' });
-  expect(handle.style.opacity).toBe('1');
-  fireEvent.pointerLeave(handle, { pointerType: 'mouse' });
-  expect(handle.style.opacity).toBe('0');
-  handle.focus();
-  expect(document.activeElement).toBe(handle);
 });
 
 it.each(['mouse', 'keyboard'] as const)('keeps every action visible while the %s menu has portal focus', async (input) => {
