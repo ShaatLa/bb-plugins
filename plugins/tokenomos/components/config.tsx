@@ -16,8 +16,7 @@ type Value = string | number | boolean;
 const GROUPS = [
   { id: "general", keys: ["language", "defaultGrouping"] },
   { id: "limits", keys: ["heavyTargetPercent", "heavyModels"] },
-  { id: "watchlist", keys: ["contextWatchTokens"] },
-  { id: "alerts", keys: ["alertActiveMinutes", "alertContextTokens", "alertRecipient"] },
+  { id: "longSessions", keys: ["contextWatchTokens", "alertContextTokens", "alertActiveMinutes", "alertRecipient"] },
   { id: "savings", keys: ["referenceModel", "priceOverrides"] },
   { id: "data", keys: ["includeOutsideBb", "rawRetentionDays", "rollupRetentionDays"] },
 ] as const satisfies readonly { id: string; keys: readonly SettingKey[] }[];
@@ -33,8 +32,8 @@ function Field({ k, value, save, options }: { k: SettingKey; value: Value | unde
   const label = t(`cfg.${k}.label`), hint = t(`cfg.${k}.hint`);
   const commit = () => {
     if (draft === String(shown)) return;
-    // A cleared alert threshold is not a zero: turning a criterion off takes an explicit 0.
-    if ((k === "alertActiveMinutes" || k === "alertContextTokens") && !draft.trim()) return setDraft(String(shown));
+    // A cleared number is not a zero: turning a threshold or a target off takes an explicit 0.
+    if (def.type === "number" && !draft.trim()) return setDraft(String(shown));
     const next = def.type === "number" ? Number(draft) : draft;
     void save(k, next).then((ok) => { if (!ok) setDraft(String(shown)); });
   };

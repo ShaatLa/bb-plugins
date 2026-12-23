@@ -39,7 +39,7 @@ Update: BB events and transcripts are read at ~5-second intervals for modified t
 
 ## Settings
 
-The "Tokenomos" section in BB settings shows them in groups (General, Provider limits, Watchlist, Long-running session alert, Savings and prices, Data) in place of bb's flat list. They stay native fields: `bb plugin config tokenomos set <key> <value>` changes one, and so does RPC `config.set { key, value }`, validated by that setting's own rules; `config.get` reads them.
+The "Tokenomos" section in BB settings shows them in groups (General, Provider limits, Long sessions, Savings and prices, Data) in place of bb's flat list. They stay native fields: `bb plugin config tokenomos set <key> <value>` changes one, and so does RPC `config.set { key, value }`, validated by that setting's own rules; `config.get` reads them.
 
 | Setting | Default | Range / Options | Description |
 | --- | --- | --- | --- |
