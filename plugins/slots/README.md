@@ -158,6 +158,15 @@ override fields still reserves a slot on the caller's machine. Refresh saved cop
 `bb slots wrapper`. Legacy requests using `why: "flag"` without `localReason`
 receive an update diagnostic before acquiring a slot.
 
+A heavy run is granted only on a machine whose `machineTools` list has every `--needs`
+tool. When no machine its placement allows lists them (the named target; this machine
+for a run kept here; any configured one for an auto run), it is refused at once
+(`invalid-input`, naming the tool, the machine and the setting). A machine that lists
+them and is only offline is waited for. If the list changes while the request is
+queued, `bb slots status` and the queue-wait notice name the missing tool. Both also
+say which machine's heavy jobs a queued local-model request waits for, with the
+running count and the limit.
+
 For tests that compare host time with a database in Docker, add
 `--check-docker-clock` to allow remote execution only when the whole measured Docker
 clock range fits within ±20 ms. A database in the VM compares its `now()` with host

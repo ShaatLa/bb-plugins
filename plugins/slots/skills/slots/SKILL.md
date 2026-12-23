@@ -24,6 +24,9 @@ For heavy jobs, `--local --local-reason <reason>` keeps the run here with
 policy applies and Slots logs a diagnostic. Run portable suites, type checks,
 and builds with the default policy.
 Use `--needs go,docker,chrome,playwright,node,bun` to require installed tools.
+A run is refused at once when no machine its placement allows lists them in
+`machineTools` (a run kept here or `--target-host`: that one machine): fix the
+list or the tools you ask for.
 Use `--check-docker-clock` for jobs comparing the remote host's clock with
 Docker. The entire measured range must fit within ±20 ms by default (skew within the limit is not zero)
 (`bb slots config get dockerClockSkewLimitMs`). The operator prepares

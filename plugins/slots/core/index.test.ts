@@ -399,7 +399,7 @@ describe("Slots deterministic engine", () => {
   it("prefers an eligible configured host and falls back for local, unavailable or unknown hosts", () => {
     for (const scenario of ["preferred", "full", "gate", "tools", "disconnected", "unknown", "local", "empty"]) {
       const remote = { ...structuredClone(DEFAULT_SETTINGS), hosts: undefined, capacities: { heavy: scenario === "full" ? 0 : 1, "local-model": 0 }, gated: false, connected: scenario !== "disconnected", tools: [] };
-      const h = harness({ preferHost: scenario === "unknown" ? "typo" : scenario === "empty" ? "" : "r", hosts: { r: remote } as unknown as Settings["hosts"] });
+      const h = harness({ preferHost: scenario === "unknown" ? "typo" : scenario === "empty" ? "" : "r", hosts: { r: remote } as unknown as Settings["hosts"], machineTools: { h: ["go"] } });
       h.sample(scenario === "gate" ? 5 : 50, 1, "r");
       h.open();
       const result = h.send({ type: "acquire", threadId: "a", hostId: "h", pool: "heavy", job: "suite", estMs: minute, place: scenario === "local" ? "local" : "auto", needs: scenario === "tools" ? ["go"] : [] } as Input).result;
@@ -425,7 +425,7 @@ describe("Slots deterministic engine", () => {
 
   it("honors placement and tool constraints when joining uses", () => {
     const remote = { ...structuredClone(DEFAULT_SETTINGS), hosts: undefined, capacities: { heavy: 1, "local-model": 0 }, gated: false, connected: true, tools: ["go"] };
-    const h = harness({ capacities: { heavy: 1, "local-model": 1 }, hosts: { r: remote } as unknown as Settings["hosts"] });
+    const h = harness({ capacities: { heavy: 1, "local-model": 1 }, hosts: { r: remote } as unknown as Settings["hosts"], machineTools: { h: ["go", "docker"] } });
     h.sample(50, 1, "r");
     const ask = (threadId: string, place: "auto" | "local", needs: string[] = []) => h.send({ type: "acquire", threadId, hostId: "h", pool: "heavy", job: "suite", estMs: minute, place, needs } as Input).result;
     h.open(); expect(ask("a", "auto")).toMatchObject({ ok: true, data: { kind: "leased", lease: { hostId: "h" } } });
@@ -1142,7 +1142,7 @@ describe("heavy run placement", () => {
     expect(reason({ preferHost: undefined }, {})).toMatchObject({ placeReason: "no-prefer", placement: "local" });
     expect(reason({ preferHost: "typo" }, {})).toMatchObject({ placeReason: "no-prefer" });
     expect(reason({}, { connected: false })).toMatchObject({ placeReason: "prefer-offline" });
-    expect(reason({}, {}, { needs: ["go"] })).toMatchObject({ placeReason: "needs" });
+    expect(reason({ machineTools: { h: ["go"] } }, {}, { needs: ["go"] })).toMatchObject({ placeReason: "needs" });
     expect(reason({}, { capacities: { heavy: 0, "local-model": 0 } })).toMatchObject({ placeReason: "prefer-busy" });
     expect(reason({}, { memFree: 5 })).toMatchObject({ placeReason: "prefer-busy" });
     const full = setup({}, { capacities: { heavy: 0, "local-model": 0 } });
@@ -1707,4 +1707,98 @@ describe("carried-input report at a cutoff", () => {
     expect(inputTransportSummary(events, 10 * DAY, 80 * DAY, [], undefined, now)).toMatchObject({ remainingComplete: false, remaining: {} });
     expect(inputTransportSummary([], 10 * DAY, 80 * DAY, [], undefined, now)).toBeUndefined();
   });
+});
+
+describe("tools no machine of the request lists", () => {
+  const setup = (homeTools: string[], otherTools: string[] = ["node", "playwright"]) => {
+    const h = harness({ observerThreadId: "manager", primaryHostId: "h", machineTools: { h: homeTools } });
+    h.settings.hosts = { m: { ...structuredClone(DEFAULT_SETTINGS), gated: false, connected: false, tools: otherTools } };
+    const ask = (threadId: string, needs: string[], extra: Record<string, unknown> = {}) =>
+      h.send({ type: "acquire", threadId, hostId: "h", pool: "heavy", job: "browser", estMs: minute, needs, ...extra } as Input).result;
+    const waits = () => statusSnapshot(h.state, { now: h.now, settings: h.settings }, ["h", "m"]).pools.flatMap(p => p.queue);
+    const notice = () => {
+      h.now += 20 * minute;
+      for (const use of h.state.requests.flatMap(r => r.uses ?? [])) use.expiresAt = h.now + minute;
+      return rendered(observerCopies(h.send({ type: "tick" }), "queue-wait")[0]);
+    };
+    return { h, ask, waits, notice };
+  };
+  const refusal = (missing: string) => ({ ok: false, error: { code: "invalid-input", message: `Missing tool ${missing}: not listed in the machineTools setting` } });
+
+  it("refuses at once by the effective placement: a target, a pinned run, and an auto run no machine can take", () => {
+    const { h, ask } = setup(["node"]);
+    expect(ask("a", ["node", "playwright"], { targetHostId: "h" })).toEqual(refusal("playwright on h"));
+    // The ordinary slots-run path of a run kept here: another machine's list does not help it.
+    expect(ask("b", ["node", "playwright"], { place: "local", why: "outside-path" })).toEqual(refusal("playwright on h"));
+    expect(ask("c", ["go"], { place: "auto" })).toEqual(refusal("go on h; go on m"));
+    expect(h.state.requests).toEqual([]);
+  });
+
+  it("queues while an offline machine lists the tools, and never grants a machine that does not", () => {
+    const { h, ask, waits, notice } = setup(["node"]);
+    expect(ask("a", ["playwright"], { place: "auto" })).toMatchObject({ ok: true, data: { kind: "queued" } });
+    expect(ask("b", ["playwright"], { targetHostId: "m" })).toMatchObject({ ok: true, data: { kind: "queued" } });
+    h.open();
+    expect(h.state.leases).toEqual([]);
+    expect(h.send({ type: "grant", requestId: h.state.requests[0].id }).result).toMatchObject({ ok: false, error: { code: "capacity" } });
+    expect(waits().map(r => r.blocked)).toEqual([undefined, undefined]);
+    expect(notice()).toContain("no connected machine lists the tools");
+    h.settings.hosts.m.connected = true;
+    h.settings.hosts.m.capacities.heavy = 2;
+    h.sample(50, 1, "m");
+    expect(h.state.leases.map(l => l.hostId)).toEqual(["m", "m"]);
+  });
+
+  it("names the tool in status and in the queue-wait notice of a pinned run after the list changed", () => {
+    const { h, ask, waits, notice } = setup(["node"]);
+    expect(ask("a", ["node"], { place: "local" })).toMatchObject({ ok: true, data: { kind: "queued" } });
+    h.settings.machineTools = { h: [] };
+    const reason = "Missing tool node on h: not listed in the machineTools setting";
+    expect(waits()[0]).toMatchObject({ threadId: "a", blocked: reason });
+    const text = notice();
+    expect(text).toContain(reason);
+    expect(text).not.toContain("gate not open");
+    h.open();
+    expect(h.state.leases).toEqual([]);
+  });
+});
+
+it("says which machine's heavy jobs a local-model request waits for, with the count and the limit", () => {
+  const h = harness({ observerThreadId: "manager" });
+  h.settings.capacities = { heavy: 2, "local-model": 1 };
+  h.settings.withModel = 0;
+  h.request("a"); h.open(); h.request("b"); h.open();
+  h.request("model", "normal", "local-model");
+  const reason = "heavy jobs on h: 2 running, needs at most 0";
+  expect(statusSnapshot(h.state, { now: h.now, settings: h.settings }).pools.flatMap(p => p.queue)).toMatchObject([{ threadId: "model", blocked: reason }]);
+  h.now += 20 * minute;
+  expect(rendered(observerCopies(h.send({ type: "tick" }), "queue-wait")[0])).toContain(reason);
+});
+
+it("does not report heavy drain for a model candidate that has no free slot", () => {
+  const h = harness();
+  h.settings.capacities = { heavy: 1, "local-model": 0 };
+  h.settings.withModel = 0;
+  h.send({ type: "devices", hostId: "h", devices: [{ name: "M1", capacity: 1 }] });
+  h.request("holder", "normal", "local-model");
+  h.request("a"); h.open();
+  h.request("waiting", "normal", "local-model");
+  expect(h.state.leases.map(l => l.holderThreadId)).toEqual(["holder", "a"]);
+  const queue = statusSnapshot(h.state, { now: h.now, settings: h.settings }).pools.flatMap(p => p.queue);
+  expect(queue.map(r => r.threadId)).toEqual(["waiting"]);
+  expect(queue[0]).not.toHaveProperty("blocked");
+});
+
+it("reports no heavy drain while another model candidate can take the request", () => {
+  const h = harness({ grantMode: "manual", deviceHosts: { M1: "m" } });
+  h.settings.hosts = { m: { ...structuredClone(DEFAULT_SETTINGS), gated: false, connected: true, withModel: 0 } };
+  h.send({ type: "devices", hostId: "h", devices: [{ name: "M1", capacity: 1 }] });
+  h.request("remote job", "normal", "heavy", "m");
+  h.sample(50, 1);
+  h.request("model", "normal", "local-model");
+  expect(h.state.leases.map(l => l.hostId)).toEqual(["m"]);
+  const [queued] = statusSnapshot(h.state, { now: h.now, settings: h.settings }, "h").pools.flatMap(p => p.queue);
+  expect(queued).toMatchObject({ threadId: "model" });
+  expect(queued).not.toHaveProperty("blocked");
+  expect(h.send({ type: "grant", requestId: queued.id }).result).toMatchObject({ ok: true, data: { hostId: "h" } });
 });

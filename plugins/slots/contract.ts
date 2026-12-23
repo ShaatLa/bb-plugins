@@ -160,7 +160,8 @@ export interface SlotRequest {
   /** slots-run --check-docker-clock: the only request a machine with an unconfirmed clock step may take. */
   clockCheck?: boolean;
 }
-export type QueueEntry = SlotRequest;
+/** `blocked`: status only, why it waits when the queue and the machine check do not explain it. */
+export type QueueEntry = SlotRequest & { blocked?: string };
 export interface Lease {
   id: string; requestId: string; hostId: string; pool: PoolName; slotIndex: number;
   ownerThreadId: string; holderThreadId: string; job: string; estMs: number;

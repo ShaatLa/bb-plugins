@@ -69,16 +69,54 @@ const modelHost = (hostId: string, device: string | undefined, settings: Setting
   device === undefined ? hostId : settings.deviceHosts && Object.hasOwn(settings.deviceHosts, device) ? settings.deviceHosts[device] : undefined;
 const modelCandidates = (state: State, request: { hostId: string; device?: string }) =>
   (request.device === undefined ? [...(state.hosts[request.hostId]?.devices ?? []).map(d => d.name), undefined] : [request.device === THIS_MAC ? undefined : request.device]);
+const freeModelSlot = (state: State, hostId: string, device: string | undefined, settings: Settings): boolean => {
+  const capacity = device === undefined ? settingsFor(settings, hostId).capacities["local-model"] : state.hosts[hostId]?.devices?.find(d => d.name === device)?.capacity ?? 0;
+  return state.leases.filter(l => l.pool === "local-model" && l.hostId === hostId && l.device === device).length < capacity;
+};
 const blockedDevice = (state: State, hostId: string, settings: Settings): string | undefined => {
   for (const request of state.requests.filter(r => r.pool === "local-model")) {
     for (const device of modelCandidates(state, request)) {
       if (modelHost(request.hostId, device, settings) !== hostId) continue;
-      const capacity = device === undefined ? settingsFor(settings, request.hostId).capacities["local-model"] : state.hosts[request.hostId]?.devices?.find(d => d.name === device)?.capacity ?? 0;
-      if (state.leases.filter(l => l.pool === "local-model" && l.hostId === request.hostId && l.device === device).length < capacity) return device ?? THIS_MAC;
+      if (freeModelSlot(state, request.hostId, device, settings)) return device ?? THIS_MAC;
     }
   }
   return undefined;
 };
+/** Running heavy jobs above the number this machine allows next to a local model: the model waits until they finish. */
+const heavyDrain = (state: State, machine: string, settings: Settings): { running: number; limit: number } | null => {
+  const running = state.leases.filter(l => l.pool === "heavy" && l.hostId === machine).length;
+  const limit = settingsFor(settings, machine).withModel ?? settingsFor(settings, machine).capacities.heavy;
+  return running > limit ? { running, limit } : null;
+};
+const machineLabel = (ctx: Context, hostId: string) => ctx.hostNames?.[hostId] ? `${ctx.hostNames[hostId]} (${hostId})` : hostId;
+const listsTools = (settings: Settings, hostId: string, needs: string[] = []) =>
+  needs.every(tool => (settings.hosts[hostId]?.tools ?? settings.machineTools?.[hostId] ?? []).includes(tool));
+type Placed = { hostId: string; needs?: string[]; place?: "auto" | "local"; spill?: boolean; targetOriginHostId?: string };
+/** Machines the placement of a heavy run allows, connected or not: its own one, and for an auto run every configured one. */
+const placementHosts = (settings: Settings, r: Placed): string[] => [...new Set([r.hostId,
+  ...(!r.targetOriginHostId && (r.place === "auto" || r.spill) ? [...(settings.primaryHostId ? [settings.primaryHostId] : []), ...Object.keys(settings.hosts)] : [])])];
+/** Why no machine this run may use can ever take it: none of them lists all its tools. Null while one does, connected or not. */
+function missingTools(ctx: Context, r: Placed): string | null {
+  const hosts = placementHosts(ctx.settings, r);
+  if (hosts.some(hostId => listsTools(ctx.settings, hostId, r.needs))) return null;
+  const missing = hosts.map(hostId => `${r.needs!.filter(tool => !listsTools(ctx.settings, hostId, [tool])).join(", ")} on ${machineLabel(ctx, hostId)}`);
+  return `Missing tool ${missing.join("; ")}: not listed in the machineTools setting`;
+}
+/** The reasons of a queued request that the queue and the machine check do not explain. */
+function specificWaits(state: State, ctx: Context, request: State["requests"][number]): string[] {
+  if (request.pool === "heavy") {
+    const lacks = missingTools(ctx, request);
+    return lacks ? [lacks] : [];
+  }
+  if (request.pool !== "local-model") return [];
+  // Heavy jobs are the reason only when they hold back every candidate with a free slot; one other candidate can still take the request.
+  const drains = modelCandidates(state, request).filter(device => freeModelSlot(state, request.hostId, device, ctx.settings)).map(device => {
+    const machine = modelHost(request.hostId, device, ctx.settings);
+    const drain = machine ? heavyDrain(state, machine, ctx.settings) : null;
+    return drain ? `heavy jobs on ${machineLabel(ctx, machine!)}: ${drain.running} running, needs at most ${drain.limit}` : null;
+  });
+  return drains.every(reason => reason !== null) ? [...new Set(drains)] : [];
+}
 const modelMode = (state: State, hostId: string, settings: Settings, now: number) => {
   const high = settingsFor(settings, hostId).capacities.heavy;
   const withModel = settingsFor(settings, hostId).withModel ?? high;
@@ -254,7 +292,10 @@ export function statusSnapshot(state: State, ctx: Context, hostId?: string | str
       capacity: capacityFor(state, host, pool, ctx.settings, device, ctx.now),
       ...(pool === "heavy" && modelMode(state, host, ctx.settings, ctx.now) ? { mode: modelMode(state, host, ctx.settings, ctx.now) } : {}),
       leases: state.leases.filter(l => same(l, host, pool, device)),
-      queue: queue.filter(r => same(r, host, pool, device)),
+      queue: queue.filter(r => same(r, host, pool, device)).map(r => {
+        const blocked = specificWaits(state, ctx, r).join(" / ");
+        return blocked ? { ...r, blocked } : r;
+      }),
     })))),
     ...(hosts.some(host => state.hosts[host]?.diskFreeBytes !== undefined || state.hosts[host]?.diskHold) ? { disk: Object.fromEntries(hosts.flatMap(host => {
       const h = state.hosts[host];
@@ -339,18 +380,18 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
   const registered = (hostId: string) => (state.hosts[hostId]?.devices ?? []).map(d => d.name);
   const prefer = ctx.settings.preferHost;
   /** Why the preferred host cannot take auto heavy work with these tools, or null when it is a candidate. */
-  const supportsTools = (hostId: string, tools: string[] = []) =>
-    tools.every(tool => (ctx.settings.hosts[hostId]?.tools ?? ctx.settings.machineTools?.[hostId] ?? []).includes(tool));
   const targetAvailable = (hostId: string) => !diskHeld(state.hosts[hostId]) && (hostId === ctx.settings.primaryHostId
     || Object.hasOwn(ctx.settings.hosts, hostId) && ctx.settings.hosts[hostId].connected !== false);
   const preferBlock = (needs: string[] = []): PlaceReason | null =>
     !prefer || !(prefer === ctx.settings.primaryHostId || ctx.settings.hosts[prefer]) ? "no-prefer"
       : prefer !== ctx.settings.primaryHostId && ctx.settings.hosts[prefer].connected === false ? "prefer-offline"
-      : needs.every(tool => (ctx.settings.hosts[prefer]?.tools ?? ctx.settings.machineTools?.[prefer] ?? []).includes(tool)) ? null : "needs";
+      : listsTools(ctx.settings, prefer, needs) ? null : "needs";
   /** Where a request may be granted, in preference order: local-model devices, or its own host then, with spill, other connected machines. */
-  const candidates = (r: { hostId: string; pool: PoolName; device?: string; spill?: boolean; place?: "auto" | "local"; needs?: string[] }): { hostId: string; device?: string }[] =>
+  const candidates = (r: Placed & { pool: PoolName; device?: string }): { hostId: string; device?: string }[] =>
     r.pool === "local-model" ? (r.device === undefined ? [...registered(r.hostId), undefined] : [group(r)]).map(device => ({ hostId: r.hostId, device }))
-      : [...((r.place === "auto" || r.spill) && preferBlock(r.needs) === null ? [prefer!] : []), r.hostId, ...((r.place === "auto" || r.spill) ? [...new Set([...(ctx.settings.primaryHostId ? [ctx.settings.primaryHostId] : []), ...Object.keys(ctx.settings.hosts)])].filter(h => h !== r.hostId && (h === ctx.settings.primaryHostId || ctx.settings.hosts[h]?.connected !== false) && (r.needs ?? []).every(tool => (ctx.settings.hosts[h]?.tools ?? ctx.settings.machineTools?.[h] ?? []).includes(tool))) : [])].filter((hostId, index, hosts) => hosts.indexOf(hostId) === index).map(hostId => ({ hostId }));
+      : [...new Set([...((r.place === "auto" || r.spill) && preferBlock(r.needs) === null ? [prefer!] : []),
+        ...placementHosts(ctx.settings, r).filter(h => h === r.hostId || h === ctx.settings.primaryHostId || ctx.settings.hosts[h]?.connected !== false)])]
+        .filter(h => listsTools(ctx.settings, h, r.needs)).map(hostId => ({ hostId }));
   const gateless = (hostId: string) => settingsFor(ctx.settings, hostId).gated === false;
   const serviceOff = (hostId: string, pool: PoolName) => pool === "service" && capacityFor(state, hostId, pool, ctx.settings) === 0;
   const checkDevice = (hostId: string, pool: PoolName, device?: string): string | null => {
@@ -443,10 +484,12 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
     const deny = (reason: DenyReason, code: SlotsError["code"], message: string, readings?: SlotsError["readings"]) => { failure = { code, message, ...(readings ? { readings } : {}) }; why = reason; };
     let hostId = request.hostId, device: string | undefined, index = 0;
     // An unpinned local-model request takes the first free registered device, then this Mac; a spilled heavy one its own host, then other machines.
-    for ({ hostId, device } of candidates(request)) {
+    const options = candidates(request);
+    if (!options.length) deny("capacity", "capacity", "No connected machine lists the required tools");
+    for ({ hostId, device } of options) {
       if (request.targetOriginHostId && pool === "heavy" && diskHeld(state.hosts[hostId])) { deny("capacity", "capacity", "Disk space low on host"); continue; }
-      if (request.targetOriginHostId && (!targetAvailable(hostId) || !supportsTools(hostId, request.needs))) {
-        deny("capacity", "capacity", "Selected host is unavailable or lacks the required tools");
+      if (request.targetOriginHostId && !targetAvailable(hostId)) {
+        deny("capacity", "capacity", "Selected host is unavailable");
         continue;
       }
       if (pool === "heavy" && state.leases.some(lease => same(lease, hostId, pool, device) &&
@@ -457,7 +500,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
       if (scope && !scope.has(hostId)) { deny("gate_closed", "gate-closed", "Waiting for the machine check of that machine"); continue; }
       const machine = pool === "local-model" ? modelHost(hostId, device, ctx.settings) : hostId;
       if (pool === "heavy" && blockedDevice(state, hostId, ctx.settings)) { deny("capacity", "capacity", "Local model queued on this machine"); continue; }
-      if (pool === "local-model" && machine && state.leases.filter(l => l.pool === "heavy" && l.hostId === machine).length > (settingsFor(ctx.settings, machine).withModel ?? settingsFor(ctx.settings, machine).capacities.heavy)) { deny("heavy_drain", "capacity", "Waiting for heavy jobs to finish"); continue; }
+      if (pool === "local-model" && machine && heavyDrain(state, machine, ctx.settings)) { deny("heavy_drain", "capacity", "Waiting for heavy jobs to finish"); continue; }
       if (pool === "heavy" && dockerHeld(state.hosts[hostId])) { deny("capacity", "capacity", "Docker health hold"); continue; }
       if (pool === "heavy" && diskHeld(state.hosts[hostId])) { deny("capacity", "capacity", "Disk space low on host"); continue; }
       const hold = pool === "heavy" ? state.hosts[hostId]?.clockHold : undefined;
@@ -646,13 +689,18 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
       const lease = state.leases.find(l => (target ? same(l, target, input.pool, undefined) : serves(l, input.hostId, input.pool, input.device)) && ownedOrHeld(l, input.threadId));
       if (lease && lease.holderThreadId !== input.threadId) return fail("transferred", "Lease is held by another thread");
       const place = input.place === "auto" || input.spill ? "auto" : "local";
-      if (lease && input.pool === "heavy" && (state.hosts[lease.hostId]?.clockHold || dockerHeld(state.hosts[lease.hostId]) || diskHeld(state.hosts[lease.hostId]))) { data = { kind: "busy" }; break; }
-      if (lease && (target ? !targetAvailable(target) || !supportsTools(target, input.needs) : lease.hostId !== input.hostId && (place === "local" || !supportsTools(lease.hostId, input.needs)))) { data = { kind: "busy" }; break; }
       let request = state.requests.find(r => r.hostId === requestedHost && r.pool === input.pool && r.device === input.device && r.threadId === input.threadId && Boolean(r.targetOriginHostId) === Boolean(target));
+      const joined = request && (request.place === "local" || (!request.place && !request.spill)) ? "local" : place;
+      const needs = [...new Set([...(request?.needs ?? []), ...(input.needs ?? [])])];
+      // A run no machine of its placement lists the tools for would stay queued for good.
+      const lacks = input.pool === "heavy" ? missingTools(ctx, { hostId: requestedHost, place: joined, needs, ...(target ? { targetOriginHostId: input.hostId } : {}) }) : null;
+      if (lacks) return fail("invalid-input", lacks);
+      if (lease && input.pool === "heavy" && (state.hosts[lease.hostId]?.clockHold || dockerHeld(state.hosts[lease.hostId]) || diskHeld(state.hosts[lease.hostId]))) { data = { kind: "busy" }; break; }
+      if (lease && ((target ? !targetAvailable(target) : lease.hostId !== input.hostId && place === "local") || (input.pool === "heavy" && !listsTools(ctx.settings, lease.hostId, input.needs)))) { data = { kind: "busy" }; break; }
       if (request && input.pool === "heavy") {
-        request.place = request.place === "local" || (!request.place && !request.spill) || place === "local" ? "local" : "auto";
-        request.spill = request.place === "auto";
-        request.needs = [...new Set([...(request.needs ?? []), ...(input.needs ?? [])])];
+        request.place = joined;
+        request.spill = joined === "auto";
+        request.needs = needs;
         if (input.clockCheck) request.clockCheck = true;
       }
       if (!lease && !request) {
@@ -982,13 +1030,18 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
         const settings = settingsFor(ctx.settings, request.hostId);
         if (request.queueWaitAlerted || ctx.now - request.createdAt < settings.observerQueueWaitMs) continue;
         request.queueWaitAlerted = true;
-        const reasons = [];
+        const reasons: string[] = [];
         const devices = candidates(request);
         if (group(request) !== undefined && !registered(request.hostId).includes(request.device!)) reasons.push("device not registered");
+        else if (!devices.length) reasons.push("no connected machine lists the tools");
         else if (devices.every(c => state.leases.filter(l => same(l, c.hostId, request.pool, c.device)).length >= capacityFor(state, c.hostId, request.pool, ctx.settings, c.device))) reasons.push("no free slot");
         if (devices.some(c => c.hostId === request.hostId && c.device === undefined) && !poolGateOpen(host(request.hostId).gate, settings, request.pool, false, ctx.now)) reasons.push("gate not open");
         if (request.pool === "heavy" && devices.some(c => diskHeld(state.hosts[c.hostId]))) reasons.push("disk space low");
         if (settings.grantMode === "manual") reasons.push("manual grant mode");
+        const specific = specificWaits(state, ctx, request);
+        // A missing tool is the whole story: a free slot or an open gate would not start the request.
+        if (request.pool === "heavy" && specific.length) reasons.splice(0, reasons.length, ...specific);
+        else reasons.push(...specific);
         const position = sorted(state).filter(r => same(r, request.hostId, request.pool, group(request))).findIndex(r => r.id === request.id) + 1;
         const message = `Request ${request.id} by ${request.threadId} on ${request.hostId}, ${request.pool}: ${request.job}; estimate ${minutes(request.estMs)}, waiting ${minutes(ctx.now - request.createdAt)}, position ${position}: ${reasons.join(" / ")}.`;
         audit("queue-wait", { hostId: request.hostId, pool: request.pool, threadId: request.threadId, requestId: request.id, reason: message });

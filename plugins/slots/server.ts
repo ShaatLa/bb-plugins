@@ -340,7 +340,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
   }
   async function transition(input: Input, manualSample = false, verified = new Set<string>(), pending: Extract<Effect, { type: "notify" }>[] = [], away?: Record<string, number>) {
     if (input.type === "threadEnded") titles.delete(input.threadId);
-    const change = apply(state, input, { now: runtime.now(), settings: manualSample ? { ...settings, grantMode: "manual" } : settings, hostNames: Object.fromEntries([...hostInfo].map(([id, info]) => [id, info.name])), ...(away ? { away: { samples: away, clock: runtime.monotonic } } : {}) });
+    const change = apply(state, input, { now: runtime.now(), settings: manualSample ? { ...settings, grantMode: "manual" } : settings, hostNames: hostNames(), ...(away ? { away: { samples: away, clock: runtime.monotonic } } : {}) });
     if (!change.result.ok) return change.result;
     const serialized = JSON.stringify(change.state);
     const changed = serialized !== store.lastSaved;
@@ -656,6 +656,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     await transition({ type: "observerRoutes", hostId: localHostId, cause: "set", changes: [{ event, from, to: threadId }] });
   }
   let hostName: { until: number; value: string | null } | undefined;
+  const hostNames = () => Object.fromEntries([...hostInfo].map(([id, info]) => [id, info.name]));
   async function refreshHosts() {
     try { knownHosts = (await deadline(bb.sdk.hosts.list())).filter(h => h.id !== localHostId).map(h => ({ id: h.id, name: h.name, connected: h.status === "connected" })); }
     catch { knownHosts = []; }
@@ -862,7 +863,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
       }
       if (method === "status") {
         // This Mac first, then the configured machines, then any other host that still holds work.
-        const snapshot = statusSnapshot(state, { now: runtime.now(), settings }, p.hostId ?? [...new Set([localHostId, ...Object.keys(settings.hosts), ...Object.keys(state.hosts)])]);
+        const snapshot = statusSnapshot(state, { now: runtime.now(), settings, hostNames: hostNames() }, p.hostId ?? [...new Set([localHostId, ...Object.keys(settings.hosts), ...Object.keys(state.hosts)])]);
         snapshot.pools = snapshot.pools.filter(pool => pool.hostId === localHostId || Object.hasOwn(settings.hosts, pool.hostId) || pool.leases.length || pool.queue.length);
         const hostSettings: Record<string, HostSettings> = { [localHostId]: settings, ...settings.hosts };
         for (const pool of snapshot.pools) {

@@ -97,6 +97,14 @@ test.each(["auto", "manual"] as const)("explains %s queue waits", async grantMod
   expect(await slot.findByText(grantMode === "manual" ? "Waiting for the manager to start it" : "Next — waiting for a free slot")).toBeTruthy();
 });
 
+test("shows a request's own reason instead of the generic queue line", async () => {
+  const [heavy, ...others] = fixture.pools;
+  const blocked = "Missing tool playwright on laptop: not listed for it in the machineTools setting";
+  const slot = render(() => ({ ok: true, data: { ...fixture, pools: [{ ...heavy!, queue: [{ ...heavy!.queue[0]!, blocked }] }, ...others] } }));
+  expect(await slot.findByText(blocked)).toBeTruthy();
+  expect(slot.queryByText(/^Next —/)).toBeNull();
+});
+
 test("shows display name once, in-use model, expiry warning and fallback thread navigation", async () => {
   const lease = { ...fixture.pools[0].leases[0], warnedAt: at };
   const slot = render(() => ({ ok: true, data: { ...fixture, localHostName: "Work machine", titles: {}, pools: [{ ...fixture.pools[0], leases: [lease] }, { ...fixture.pools[1], leases: [{ ...lease, pool: "local-model" }] }] } }));

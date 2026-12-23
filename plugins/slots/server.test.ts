@@ -1321,6 +1321,7 @@ it("reads and writes one project placement field and persists queued constraints
   h.threads.set("a", makeThreadResponse({ id: "a", title: "A", environmentId: "env", projectId: "proj_example" }));
   expect(await h.harness.behavior.callRpc("config.get", { projectId: "proj_example", key: "placement" })).toEqual({ placement: "auto" });
   expect(await h.harness.behavior.callRpc("config.set", { projectId: "proj_example", key: "placement", value: "local" })).toEqual({ placement: "local" });
+  await h.configure({ machineTools: "local=go" });
   const result = await h.invoke("acquire", { threadId: "a", pool: "heavy", job: "suite", estMs: 60000, place: "project", needs: ["go"] }, true);
   expect(result).toMatchObject({ ok: true, data: { kind: "queued", request: { place: "local", needs: ["go"] } } });
   const stale = await h.invoke("acquire", { hostId: "local", threadId: "a", pool: "heavy", job: "old caller", estMs: 60000, place: "local", localReason: "local-dependency" });
