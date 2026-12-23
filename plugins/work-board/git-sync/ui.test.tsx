@@ -1137,3 +1137,15 @@ it.each(["main", "side"])(
     );
   },
 );
+
+it("shows the watched commit and its build on the card", async () => {
+  const f = setup();
+  createGitSyncStore(f.bb.storage.database()).setConfig(
+    f.project.id, gitSyncConfigSchema.parse({ enabled: true, repositories: ["example/service"] }),
+  );
+  await f.rpc.watchCommit!({ taskId: f.task.id, sha: "c".repeat(40) });
+  const slot = renderSlot(app.navPanels[0]!, { subPath: `task/${f.task.key}` }, { rpc: f.rpc });
+  const region = await slot.findByRole("region", { name: "Watched commit" });
+  expect(within(region).getByRole("link", { name: "ccccccc" }).getAttribute("href")).toBe(`https://github.com/example/service/commit/${"c".repeat(40)}`);
+  within(region).getByText("Not read yet");
+});

@@ -13,6 +13,8 @@ New records merge by ID; conflicting existing values require explicit `--overwri
 Pull and import repository changes before exporting BB changes. Neither command commits or pushes Git changes, runs agents, nor restores full BB chats, external PR contents, global presets or account settings.
 Paths target the invoking thread's machine, otherwise the server; `--machine <id-or-name>` selects another enrolled host. Add `--json` for a bounded machine-readable result.
 
+Watched commits (`bb work-board commit watch`) and their messages are local to this machine: exports, imports and task archives leave them out, and the archive format is unchanged. Moving, archiving or closing a card stops its watch; deleting the card removes it.
+
 ## Task archive (0.8.0)
 
 Working list queries exclude archived tasks by default. Find archived work with `bb work-board list --project PREFIX --archived --json`; use `--include-archived` for both scopes (mutually exclusive with --archived). Search/status/type filters and pagination apply normally. `bb work-board show KEY` reads either scope by immutable key/ID.

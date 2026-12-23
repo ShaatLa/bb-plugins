@@ -19,6 +19,7 @@ import { ClaimsLine } from "../../components/claims-line";
 import { TaskCostSection } from "../../components/task-cost";
 import { AttachmentLinkPreview, useAttachmentLinkPreview } from "../../components/markdown-links";
 import { PrLinksProvider, PullRequestsSection } from "../../components/pr-links";
+import { CommitWatchSection } from "../../components/commit-watch";
 import { ArchiveTaskControl } from "../../components/archive-task-control";
 import { useTaskStatuses } from "../../shell/task-statuses.js";
 import {
@@ -659,6 +660,7 @@ function TaskDetail({
     <TaskCostSection key={`cost-${task.id}`} taskId={task.id} epic={task.type === "epic"} />
     <ClaimsLine key={`claims-${task.id}`} taskId={task.id} />
     <PullRequestsSection key={task.id} taskId={task.id} projectId={task.projectId} />
+    <CommitWatchSection key={`commit-${task.id}`} taskId={task.id} />
   </>;
 
   return (

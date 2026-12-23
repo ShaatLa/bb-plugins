@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { initializeTasksSchema } from "../db/schema";
+import { judgeCommit } from "./commit-watch";
 import { createGithubClient } from "./github";
 import { CACHE_BODY_BYTES, CACHE_MAX_AGE, createGithubHttpCache } from "./http-cache";
 import { gitSyncConfigSchema } from "../shared/git-sync";
@@ -51,13 +52,13 @@ it("replays pull, check-run, status and workflow pages after a client restart wi
     if (url.pathname.endsWith("/check-runs")) {
       const first = {
         id: 42, name: "test", head_sha: SHA, status: "completed", conclusion: "success",
-        html_url: null, started_at: null, completed_at: null, app: null,
+        html_url: null, started_at: null, completed_at: null, app: null, check_suite: { id: 1 },
       };
       return ok({ check_runs: url.searchParams.get("page") === "1"
         ? Array.from({ length: 100 }, (_, id) => ({ ...first, id }))
         : [{ ...first, id: 101, name: "second page" }] });
     }
-    if (url.pathname.endsWith("/statuses")) return ok([{ context: "build", state: "success", target_url: null }]);
+    if (url.pathname.endsWith("/statuses")) return ok([{ id: 1, context: "build", state: "success", target_url: null }]);
     if (url.pathname.endsWith("/actions/runs")) return ok({ total_count: 0, workflow_runs: [] });
     return new Response("Not found", { status: 404 });
   };
@@ -125,6 +126,40 @@ it("retries an orphan 304 once without a validator and never forwards one over a
   expect(unavailable).toHaveBeenCalledTimes(2);
 });
 
+it("never replays a status body saved without the ids a commit result is told apart by", async () => {
+  const { db, client } = fixture();
+  const fetcher = vi.fn<typeof fetch>(async (target, init) => {
+    if (conditional(init)) return new Response(null, { status: 304, headers: ok({}).headers });
+    const path = new URL(String(target)).pathname;
+    if (path.endsWith("check-runs")) return ok({ check_runs: [] });
+    if (path.endsWith("statuses")) return ok([{ id: 7, context: "gate", state: "success", target_url: null }]);
+    return new Response("Not found", { status: 404 });
+  });
+  const first = judgeCommit(await client(fetcher).commitState(repo, SHA, ["gate"]));
+  // What a release that did not read ids saved.
+  expect(db.prepare("UPDATE github_rest_cache SET body = ? WHERE body LIKE '%gate%'")
+    .run(JSON.stringify([{ context: "gate", state: "success", target_url: null }])).changes).toBe(1);
+  const again = await client(fetcher).commitState(repo, SHA, ["gate"]);
+  expect(again.checks).toMatchObject([{ name: "gate", state: "passed", id: 7 }]);
+  // The same status is the same result, so it is not told twice.
+  expect(judgeCommit(again)).toEqual(first);
+});
+
+it("never replays a check-run body saved without the suite that keeps same-named checks apart", async () => {
+  const { db, client } = fixture();
+  const run = { id: 3, name: "gate", head_sha: SHA, status: "completed", conclusion: "success", html_url: null, started_at: null, completed_at: null, app: null };
+  const fetcher = vi.fn<typeof fetch>(async (target, init) => {
+    if (conditional(init)) return new Response(null, { status: 304, headers: ok({}).headers });
+    return new URL(String(target)).pathname.endsWith("check-runs") ? ok({ check_runs: [{ ...run, check_suite: { id: 9 } }] }) : ok([]);
+  });
+  await client(fetcher).commitState(repo, SHA, ["gate"]);
+  expect(db.prepare("UPDATE github_rest_cache SET body = ? WHERE body LIKE '%gate%'").run(JSON.stringify({ check_runs: [run] })).changes).toBe(1);
+  fetcher.mockClear();
+  await client(fetcher).commitState(repo, SHA, ["gate"]);
+  const checkRuns = fetcher.mock.calls.find(([target]) => String(target).includes("check-runs"))!;
+  expect(conditional(checkRuns[1])).toBeNull();
+});
+
 it("drops corrupt or expired pairs and persists neither oversized bodies nor unsupported variants", async () => {
   const { db, disk, client } = fixture();
   const config = gitSyncConfigSchema.parse({});
@@ -133,7 +168,7 @@ it("drops corrupt or expired pairs and persists neither oversized bodies nor uns
     expect(conditional(init)).toBeNull();
     if (path.endsWith("/pulls/1")) return ok(pull());
     if (path.endsWith("check-runs")) return ok({ check_runs: [] }, '"x"', { vary: "*" });
-    if (path.endsWith("statuses")) return ok([{ context: "x".repeat(CACHE_BODY_BYTES), state: "success", target_url: null }]);
+    if (path.endsWith("statuses")) return ok([{ id: 1, context: "x".repeat(CACHE_BODY_BYTES), state: "success", target_url: null }]);
     return new Response("Not found", { status: 404 });
   };
   await client(responses).snapshot(repo, 1, config);

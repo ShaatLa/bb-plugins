@@ -849,8 +849,8 @@ describe("the Spawn Gate fence of an automatic launch", () => {
 
 describe("migration", () => {
   it("adds the local return tables without touching existing pauses", () => {
-    const block = MIGRATIONS.at(-1) as string;
-    expect(block).toContain("CREATE TABLE task_pause_resume_requests");
+    // Found by content: later releases append their own migrations after this one.
+    const block = MIGRATIONS.find((migration) => String(migration).includes("CREATE TABLE task_pause_resume_requests")) as string;
     expect(block).toContain("CREATE TABLE task_pause_returns");
     expect(block).toContain("ADD COLUMN cleared_at");
     expect(block).not.toContain("held_turns");

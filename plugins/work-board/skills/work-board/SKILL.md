@@ -44,7 +44,7 @@ In replies to the person, link every mentioned task like [EXA-1](/plugins/work-b
 
 - [Task commands](references/tasks.md) covers pagination, attachments, moves, handoff and live task cards.
 - [Sessions](references/threads.md) covers roles, recovery and dispatch.
-- [PR and CI](references/pr-ci.md) covers evidence, review, checks and merging.
+- [PR and CI](references/pr-ci.md) covers evidence, review, checks and merging, and waiting for the build of a commit pushed without a PR (`bb work-board commit watch KEY --sha SHA`, then end your turn).
 - [Hierarchy](references/hierarchy.md) covers dependencies, epics, limits, locks and recurring tasks.
 - [Project](references/project.md) covers workflow and manager attention.
 - [Attachments](references/attachments.md) covers files, machines and removal.

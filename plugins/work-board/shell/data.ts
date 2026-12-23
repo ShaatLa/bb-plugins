@@ -41,7 +41,7 @@ const readMethods = new Set<string>([
   "listBbProjects", "getContextPack", "listContextPacks", "getTaskPlan", "listTaskPlanVersions", "listPlanNotes", "getNavigationBadgeCriteria", "navigationBadge",
   "sidebarOpenTaskCount", "sidebarSummary", "prSummaries", "dodShow",
   // Also pure reads: left out, they ran as writes, which cleared every shared read twice and split the reads of one open.
-  "queueList", "projectQueueList", "listLocks", "listPauses", "listPrLinks", "getScheduledStart", "getTaskCostSpans",
+  "queueList", "projectQueueList", "listLocks", "listPauses", "listPrLinks", "getScheduledStart", "getTaskCostSpans", "getCommitWatch",
 ]);
 
 // Pure reads of the settings views: never shared between callers (a refresh after an event must not join a read that started

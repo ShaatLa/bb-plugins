@@ -8,7 +8,8 @@ import { errorMessage } from "../shared/errors";
 import { endPauses } from "../pause/store";
 import { isExpiryBody, supersededExpiry } from "../pause/expiry";
 import { standaloneEnvelope } from "../notices/envelope";
-import { EXECUTOR_MARKER_PREFIX, isExecutorReminderText, QUEUED_NOTICE_SEPARATOR, serialPerThread, withPluginHeader } from "../steer";
+import { commitNotice, withdrawCommitNotice } from "../git-sync/commit-watch";
+import { EXECUTOR_MARKER_PREFIX, isCommitNotice, isExecutorReminderText, QUEUED_NOTICE_SEPARATOR, serialPerThread, withPluginHeader } from "../steer";
 import { taskMarkdownLink } from "../shared/task-link";
 import { isClosedStatus } from "../shared/workflow-policy";
 import { boundWaitDecision } from "../shared/wait-reason";
@@ -205,6 +206,7 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
         await bb.sdk.threads.queuedMessages.delete({ threadId, queuedMessageId: row.id });
         removed = true;
         passes.delete(row.id);
+        if (current.originPluginId === bb.pluginId && isCommitNotice(rowText(current))) withdrawCommitNotice(db, rowText(current));
         // Only after the removal is confirmed: a reminder of ours taken out of the queue unread was never delivered.
         markWorkingNotStartedWithdrawn(bb, { queuedMessageId: row.id }, "removed from the queue by the pre-turn gate");
         if (row.state === "unknown") bb.log.info(`Withdrew an unverifiable executor reminder for ${row.key} to release queued input for ${threadId}`);
@@ -319,6 +321,11 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
         if (attempt) return { state: "valid", key: "", current: () => batchCurrent(attempt) };
         if (isLeadIdleText(text)) return { state: "stale", key: "" };
       }
+      if (originPluginId === bb.pluginId && standaloneEnvelope(text, bb.pluginId, "commit")) {
+        // A build notice is never real input, so a paused card stays paused; one whose watch or card moved on, or a replaced attempt, is withdrawn.
+        const notice = commitNotice(db, text, ctx.thread.id);
+        return { state: notice.current() ? "valid" : "stale", key: notice.key, current: notice.current };
+      }
       if (isReminder(text, originPluginId)) return reminder(text);
       if (originPluginId === bb.pluginId && isStartReminder(text)) {
         const start = await inspectQueuedStartReminder(bb, text);
@@ -336,7 +343,7 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
     };
     const cannotCheck = { action: "wait", reason: "Work Board cannot check the reminder recipient", sendAt: Date.now() + 30_000 } as const;
     if (ctx.queuedMessages.length === 0) {
-      if (ctx.originPluginId !== bb.pluginId || (!isExecutorReminderText(ctx.input.text) && !isStartReminder(ctx.input.text) && !isQueueDigest(ctx.input.text) && !isWorkingNotStartedReminder(ctx.input.text) && !expiryFooter.test(ctx.input.text) && !batchFooter.test(ctx.input.text)))
+      if (ctx.originPluginId !== bb.pluginId || (!isExecutorReminderText(ctx.input.text) && !isStartReminder(ctx.input.text) && !isQueueDigest(ctx.input.text) && !isWorkingNotStartedReminder(ctx.input.text) && !isCommitNotice(ctx.input.text) && !expiryFooter.test(ctx.input.text) && !batchFooter.test(ctx.input.text)))
         return admitFresh(ctx, true);
       const { state, key, current, digestId, workingNotStartedId } = await classify(ctx.input.text, ctx.originPluginId);
       if (state === "real") return admitFresh(ctx, true);
@@ -344,6 +351,7 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
       if (state === "trimmed") return { action: "reject", message: `Work Board trimmed a stale unassigned entry from a reminder for ${key || "a card"}` };
       if (state === "unknown" || (state === "valid" && current && !current())) return cannotCheck;
       // An inline attempt rejected as stale was refused before any turn: the reminder never reached its recipient.
+      if (state !== "valid" && isCommitNotice(ctx.input.text)) withdrawCommitNotice(db, ctx.input.text);
       if (state !== "valid" && isWorkingNotStartedReminder(ctx.input.text)) markWorkingNotStartedWithdrawn(bb, { text: ctx.input.text }, "rejected by the pre-turn gate");
       return state === "valid" ? admitFresh(ctx, false, digestId ? [{ id: digestId, ...(current ? { current } : {}) }] : workingNotStartedId ? [{ id: workingNotStartedId, reminder: true, ...(current ? { current } : {}) }] : current ? [{ id: "", reminder: true, current }] : []) : { action: "reject", message: `Work Board withdrew a stale reminder for ${key || "a card"}` };
     }
@@ -459,7 +467,7 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
       // so an attempt carrying one waits (never delivered unjudged); anything else goes through.
       bb.log.warn(`Dispatch gate failed for ${ctx.thread.id}: ${errorMessage(error)}`);
       const protectedNotice = (text: string, origin: string | null) =>
-        isReminder(text, origin) || !!batchId(text, origin) || (origin === bb.pluginId && (expiryFooter.test(text) || isStartReminder(text) || isQueueDigest(text) || isWorkingNotStartedReminder(text)));
+        isReminder(text, origin) || !!batchId(text, origin) || (origin === bb.pluginId && (expiryFooter.test(text) || isStartReminder(text) || isQueueDigest(text) || isWorkingNotStartedReminder(text) || isCommitNotice(text)));
       const reminder = ctx.queuedMessages.length
         ? ctx.queuedMessages.some((row) => protectedNotice(rowText(row), row.originPluginId))
         : protectedNotice(ctx.input.text, ctx.originPluginId);

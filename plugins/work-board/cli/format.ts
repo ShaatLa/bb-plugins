@@ -1,3 +1,5 @@
+import type { CommitWatch } from "../shared/git-sync";
+
 export function oneLine(value: unknown): string {
   return String(value ?? "")
     .replace(/[\r\n\t]+/gu, " ")
@@ -43,4 +45,10 @@ export function bytes(value: number): string {
   if (value < 1_024) return `${value} B`;
   if (value < 1_024 * 1_024) return `${(value / 1_024).toFixed(1)} KB`;
   return `${(value / (1_024 * 1_024)).toFixed(1)} MB`;
+}
+
+/** One line for the commit a card waits to be built. */
+export function commitWatchText(watch: CommitWatch): string {
+  const detail = watch.failed.length ? `: ${watch.failed.join(", ")}` : watch.waiting.length ? `: waiting for ${watch.waiting.join(", ")}` : watch.reason ? `: ${watch.reason}` : "";
+  return `${watch.sha} (${watch.repository}) · build ${watch.state.replace("_", " ")}${detail}${watch.stopped ? ` · stopped (${watch.stopped})` : ""} · ${watch.url}`;
 }

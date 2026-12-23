@@ -248,6 +248,24 @@ export function observationDue(observedAt: string, ttl: number | null, config: P
   const poll = config.pollMinutes * 60_000;
   return ttl !== null && (ttl <= poll || now - Date.parse(observedAt) >= ttl - poll);
 }
+/** The commit a card waits to be built and the last read of that build. */
+export const commitWatchSchema = z.object({
+  repository: repositorySchema,
+  sha: z.string(),
+  url: z.string(),
+  registeredAt: z.string(),
+  // Null while Work Board still reads the build.
+  stopped: z.enum(["closed", "archived", "moved", "expired"]).nullable(),
+  state: z.enum(["unchecked", "no_runs", "pending", "passed", "failed", "indeterminate"]),
+  required: z.number(),
+  total: z.number(),
+  failed: z.array(z.string()),
+  waiting: z.array(z.string()),
+  reason: z.string().nullable(),
+  observedAt: z.string().nullable(),
+  notices: z.array(z.object({ text: z.string(), state: z.string(), threadId: z.string().nullable(), createdAt: z.string(), error: z.string().nullable() }).strict()),
+}).strict();
+export type CommitWatch = z.infer<typeof commitWatchSchema>;
 export const gitSyncMethods = {
   prSummaries: {
     input: z.object({ taskIds: z.array(z.string()).max(500) }).strict(),
@@ -316,6 +334,18 @@ export const gitSyncMethods = {
       deliveryId: z.string(), kind: z.string(), role: z.string(), state: z.string(), threadId: z.string().nullable(), attempts: z.number(),
       error: z.string().nullable(), createdAt: z.string(), updatedAt: z.string(), pr: z.string(), text: z.string(),
     }).strict()) }).strict(),
+  },
+  getCommitWatch: {
+    input: z.object({ taskId: z.string() }).strict(),
+    output: z.object({ watch: commitWatchSchema.nullable() }).strict(),
+  },
+  watchCommit: {
+    input: z.object({ taskId: z.string(), sha: z.string(), repository: z.string().optional() }).strict(),
+    output: z.object({ watch: commitWatchSchema }).strict(),
+  },
+  clearCommitWatch: {
+    input: z.object({ taskId: z.string() }).strict(),
+    output: z.object({ cleared: z.boolean() }).strict(),
   },
   refreshCardPrs: {
     input: z.object({ taskId: z.string() }).strict(),

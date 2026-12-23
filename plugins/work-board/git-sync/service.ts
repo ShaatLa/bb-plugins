@@ -27,6 +27,7 @@ import { createGitSyncStore } from "./store";
 import { errorMessage } from "../shared/errors";
 import { pairRemoval, prEventService, prEventSettings, queueDeparture, recordPrEvents } from "./events";
 import { planDebtService } from "../plan-debt/service";
+import { createCommitWatchService } from "./commit-watch";
 import { hasPlanDebtEvent } from "../plan-debt/store";
 import {
   createGithubClient,
@@ -86,6 +87,7 @@ export function createGitSyncService(
   const db = bb.storage.database();
   const data = createGitSyncStore(db);
   const events = prEventService(bb, store.tasks);
+  const commits = createCommitWatchService(bb, store.tasks);
   const controller = new AbortController();
   bb.onDispose(() => controller.abort());
   let tokenAt = 0;
@@ -902,6 +904,9 @@ export function createGitSyncService(
     | "listPrEvents"
     | "syncGit"
     | "refreshCardPrs"
+    | "getCommitWatch"
+    | "watchCommit"
+    | "clearCommitWatch"
   > = {
     prSummaries({ taskIds }) {
       const summaries = data.summaries(taskIds);
@@ -1025,6 +1030,9 @@ export function createGitSyncService(
       return { events: events.list(taskId, limit) };
     },
     refreshCardPrs: ({ taskId }) => refreshCardPrs(taskId),
+    getCommitWatch: ({ taskId }) => ({ watch: commits.get(taskId) }),
+    watchCommit: ({ taskId, sha, repository }) => ({ watch: commits.watch(taskId, sha, repository) }),
+    clearCommitWatch: ({ taskId }) => ({ cleared: commits.clear(taskId) }),
     syncGit({ projectId }, ctx?: ExperimentalPluginRpcHandlerContext) {
       return manualSync(projectId, ctx?.experimental_caller?.kind ?? "unknown");
     },
@@ -1052,12 +1060,21 @@ export function createGitSyncService(
     }
     return Promise.all(new Set(projectIds.map((projectId) => sweeping.get(projectId)))).then(() => {});
   };
+  /** One pass over the watched commits, on its own time budget; it does not depend on the PR message switch. */
+  const watchCommits = async () => {
+    const budget = new AbortController();
+    const timer = setTimeout(() => budget.abort(), SWEEP_BUDGET_MS);
+    const signal = AbortSignal.any([controller.signal, budget.signal]);
+    try { await commits.run(clientOverride ?? github.withSignal(signal), signal, controller.signal); }
+    finally { clearTimeout(timer); }
+  };
   const enabledProjects = () => store.tasks.listProjects().map((project) => project.id).filter((projectId) => data.config(projectId).enabled);
   return {
     handlers,
     registerManagerTool,
     remember,
     syncProject,
+    watchCommits,
     sweep,
     events,
     /** Startup: deliver what a restart left behind and settle waits whose deadline passed while the plugin was down. */
@@ -1084,6 +1101,7 @@ export function createGitSyncService(
       // Pruning scans the links of every recorded PR, so it runs hourly, not on every pass.
       if (Date.now() - prunedAt >= 3_600_000) { prunedAt = Date.now(); events.prune(); }
       await events.drain();
+      await watchCommits();
       // The hourly request counters that tell how much of the shared quota this plugin spends; counts only, no credentials or URLs.
       if (Date.now() - quotaLoggedAt >= 3_600_000) {
         const stats = github.quota.take(), minutes = Math.round((Date.now() - quotaLoggedAt) / 60_000);

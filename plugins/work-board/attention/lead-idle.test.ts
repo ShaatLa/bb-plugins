@@ -286,6 +286,35 @@ describe("a stopped lead", () => {
     expect(leadCards(f.db, f.project.id).map((card) => card.id)).toEqual([sessionReview.id]);
   });
 
+  it("waits for a watched commit without a result, up to the two-hour mark", async () => {
+    const f = setup();
+    const watched = (title: string, extra: { reported?: string; stopped?: string } = {}) => {
+      const task = f.card(title);
+      f.db.prepare("INSERT INTO commit_watches(id,task_id,project_id,repository,sha,registered_at,state,detail,reported,stopped) VALUES (?,?,?,'owner/repo',?,?,'pending','{}',?,?)")
+        .run(`watch_${task.id}`, task.id, f.project.id, "a".repeat(40), new Date(T0).toISOString(), extra.reported ?? null, extra.stopped ?? null);
+      return task;
+    };
+    const waiting = watched("Waiting");
+    const told = watched("Result told", { reported: "passed" });
+    const stopped = watched("Watch over", { stopped: "expired" });
+    const ids = (minutes: number) => leadCards(f.db, f.project.id, T0 + minutes * MINUTE).map((card) => card.id);
+    expect(ids(119)).toEqual([told.id, stopped.id]);
+    expect(ids(120)).toEqual([waiting.id, told.id, stopped.id]);
+  });
+
+  it("is not reminded while a watched commit builds, and is once two hours have passed", async () => {
+    const f = setup();
+    const task = f.card("Example");
+    f.db.prepare("INSERT INTO commit_watches(id,task_id,project_id,repository,sha,registered_at,state,detail) VALUES ('watch_example',?,?,'owner/repo',?,?,'pending','{}')")
+      .run(task.id, f.project.id, "a".repeat(40), new Date(T0).toISOString());
+    await f.observe();
+    await f.at(11);
+    await f.at(119);
+    expect(f.world.sends).toEqual([]);
+    await f.at(121);
+    expect(f.sent(LEAD)).toHaveLength(1);
+  });
+
   it.each([
     ["a working grandchild", (world: ReturnType<typeof createWorld>) => { world.threads.set("thr_child", { parent: LEAD }); world.threads.set("thr_grandchild", { parent: "thr_child", status: "active" }); }],
     ["its own background command", (world: ReturnType<typeof createWorld>) => { world.threads.set(LEAD, { background: 1 }); }],

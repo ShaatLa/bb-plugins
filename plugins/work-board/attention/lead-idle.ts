@@ -11,6 +11,7 @@ import { randomUUID } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { workerAttachmentSql } from "../activity/qualification";
 import { UNANSWERED_QUESTION, RECAP_WAITING } from "../db/waiting-on-owner";
+import { COMMIT_WATCH } from "../git-sync/commit-watch";
 import { isClosedIn, isDoneIn } from "../db/status-sql";
 import { LEAD_MANAGER_TAIL, LEAD_REMINDER_TAIL } from "../notices/lead-idle-text";
 import { errorMessage } from "../shared/errors";
@@ -44,7 +45,7 @@ export interface LeadCard {
 
 /** The cards whose lead could be reminded, judged from the database alone: switch, status, lead link and card waits. */
 export function leadCards(db: Database, trackerId: string, nowMs = Date.now()): LeadCard[] {
-  const rows = db.prepare<[string, string], { id: string; key: string; lead: string; status: string; type: string; statuses: string | null }>(
+  const rows = db.prepare<[string, string, string], { id: string; key: string; lead: string; status: string; type: string; statuses: string | null }>(
     `SELECT t.id, t.type, t.status, p.statuses, p.prefix || '-' || t.number AS key, x.thread_id AS lead
      FROM tasks t JOIN projects p ON p.id=t.project_id JOIN task_threads x ON x.task_id=t.id AND x.role='lead' AND x.historical_lead=0
      WHERE t.project_id=? AND p.lead_idle_notices='on' AND t.archived_at IS NULL AND t.status<>'${BACKLOG_STATUS}' AND NOT ${isClosedIn("t")}
@@ -54,8 +55,9 @@ export function leadCards(db: Database, trackerId: string, nowMs = Date.now()): 
        AND NOT EXISTS (SELECT 1 FROM task_pauses w WHERE w.task_id=t.id AND w.applied=1 AND (w.until IS NULL OR w.until > ?))
        AND NOT EXISTS (SELECT 1 FROM task_plans pl WHERE pl.task_id=t.id AND pl.state='in_review' AND COALESCE(pl.reviewer_kind,'owner')='owner')
        AND NOT ${RECAP_WAITING}
+       AND NOT EXISTS (SELECT 1 FROM commit_watches c WHERE c.task_id=t.id AND c.stopped IS NULL AND c.reported IS NULL AND c.registered_at > ?)
      ORDER BY t.number`,
-  ).all(trackerId, new Date(nowMs).toISOString());
+  ).all(trackerId, new Date(nowMs).toISOString(), new Date(nowMs - COMMIT_WATCH.deadlineMs).toISOString());
   if (!rows.length) return [];
   const facts = staleRows(db, rows.map((row) => row.id), undefined, nowMs);
   const queued = queuedWaiting(db, facts);

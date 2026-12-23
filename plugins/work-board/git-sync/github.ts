@@ -71,8 +71,10 @@ const rawCheckRun = z.object({
   completed_at: z.string().nullable(),
   id: z.number(),
   app: z.object({ id: z.number(), slug: z.string().optional() }).nullable(),
+  check_suite: z.object({ id: z.number() }).nullable().optional(),
 });
-const rawStatus = z.object({ context: z.string(), state: z.string(), target_url: z.string().url().nullable() });
+const rawCheckSuite = z.object({ id: z.number(), head_branch: z.string().nullable(), app: z.object({ slug: z.string().optional() }).nullable() });
+const rawStatus = z.object({ id: z.number().optional(), context: z.string(), state: z.string(), target_url: z.string().url().nullable() });
 const GITHUB_ORIGIN = "https://api.github.com";
 const ACCEPT = "application/vnd.github+json";
 const API_VERSION = "2022-11-28";
@@ -85,8 +87,10 @@ const CACHE_VARY = new Set(["x-github-otp", "accept", "accept-encoding", "author
 const persistableResponses: readonly [RegExp, z.ZodType][] = [
   [/^\/repos\/[^/]+\/[^/]+\/pulls\/\d+$/, pull],
   [/^\/repos\/[^/]+\/[^/]+\/pulls$/, z.array(pull)],
-  [/^\/repos\/[^/]+\/[^/]+\/commits\/[a-f0-9]{40}\/check-runs$/i, z.object({ check_runs: z.array(rawCheckRun) })],
-  [/^\/repos\/[^/]+\/[^/]+\/commits\/[a-f0-9]{40}\/statuses$/i, z.array(rawStatus)],
+  // With the suite, which keeps same-named checks of separate runs apart.
+  [/^\/repos\/[^/]+\/[^/]+\/commits\/[a-f0-9]{40}\/check-runs$/i, z.object({ check_runs: z.array(rawCheckRun.required({ check_suite: true })) })],
+  // With the id: a body saved without it is read again, or the same status would later look like a new one.
+  [/^\/repos\/[^/]+\/[^/]+\/commits\/[a-f0-9]{40}\/statuses$/i, z.array(rawStatus.required({ id: true }))],
   [/^\/repos\/[^/]+\/[^/]+\/actions\/runs$/, z.object({ total_count: z.number().optional(), workflow_runs: z.array(workflowRun) })],
   [/^\/repos\/[^/]+\/[^/]+\/actions\/runs\/\d+$/, workflowRun],
 ];
@@ -131,6 +135,14 @@ export type CiState = {
   checks: { name: string; app: string; appId: number | null; state: CheckState; url: string | null; startedAt: string | null }[];
   runs: { id: number; workflowId: number; name: string | null; status: string; conclusion: string | null; url: string; createdAt: string }[];
 };
+/** One check or status of a commit; `id` changes when it is rerun. */
+export type CommitCheck = { name: string; appId: number | null; id: number | null; state: CheckState; url: string | null };
+export type CommitRun = { id: number; workflowId: number; name: string | null; attempt: number; state: CheckState };
+/**
+ * What a commit's build is judged from. With `required` names only `checks` is read (`runs` confirms an empty one); without any,
+ * `runs` are the push runs of the default branch for this SHA.
+ */
+export type CommitState = { required: string[]; checks: CommitCheck[]; runs: CommitRun[] };
 export class GithubError extends Error {
   constructor(
     public readonly status: number,
@@ -513,6 +525,55 @@ export function createGithubClient(options: {
       checks,
       runs,
     };
+  }
+  /**
+   * The build of one commit pushed without a PR. With `configured` names its check runs and statuses are read; without any, the push
+   * runs of the default branch. Branch protection and rulesets are not read.
+   */
+  async function commitState(repository: string, commit: string, configured: readonly string[]): Promise<CommitState> {
+    const required = [...new Set(configured)];
+    let branch: string | undefined;
+    const defaultBranch = async () => branch ??= z.object({ default_branch: z.string() }).parse(await request(`/repos/${repository}`)).default_branch;
+    const pushed = async () => {
+      const name = await defaultBranch();
+      // A tag push carries the tag as its head branch, so the branch filter leaves it out.
+      return (await pages(`/repos/${repository}/actions/runs?head_sha=${commit}&event=push`, "workflow_runs"))
+        .map((raw) => workflowRun.parse(raw))
+        .filter((value) => value.head_sha === commit && value.event === "push" && value.head_branch === name)
+        .map((value) => ({ id: value.id, workflowId: value.workflow_id, name: value.name, attempt: value.run_attempt, state: checkRunState(value.status, value.conclusion) }));
+    };
+    if (!required.length) return { required, checks: [], runs: await pushed() };
+    const found = (await pages(`/repos/${repository}/commits/${commit}/check-runs?filter=latest`, "check_runs"))
+      .map((raw) => rawCheckRun.parse(raw))
+      .filter((check) => check.head_sha === commit);
+    // An Actions suite is one workflow run of one ref; runs of other branches and tags are not this push. Another app keeps one
+    // suite per commit, named after whichever ref came first, so its branch says nothing.
+    const elsewhere = new Set<number>();
+    if (found.some((check) => check.app?.slug === "github-actions")) {
+      const name = await defaultBranch();
+      for (const raw of await pages(`/repos/${repository}/commits/${commit}/check-suites`, "check_suites")) {
+        const suite = rawCheckSuite.parse(raw);
+        if (suite.app?.slug === "github-actions" && suite.head_branch !== null && suite.head_branch !== name) elsewhere.add(suite.id);
+      }
+    }
+    // `filter=latest` already leaves earlier attempts out. Jobs can share a name even inside one suite (a matrix), so every run it
+    // returns is judged; the ID only drops a run that two pages both list.
+    const byId = new Map<number, CommitCheck>();
+    for (const check of found) {
+      const suite = check.check_suite?.id;
+      if (suite !== undefined && elsewhere.has(suite)) continue;
+      byId.set(check.id, { id: check.id, name: check.name, appId: check.app?.id ?? null, state: checkRunState(check.status, check.conclusion), url: check.html_url });
+    }
+    const checks: CommitCheck[] = [...byId.values()];
+    const contexts = new Set<string>();
+    for (const raw of await pages(`/repos/${repository}/commits/${commit}/statuses`)) {
+      const value = rawStatus.parse(raw);
+      if (contexts.has(value.context)) continue;
+      contexts.add(value.context);
+      checks.push({ name: value.context, appId: null, id: value.id ?? null, state: statusState(value.state), url: value.target_url });
+    }
+    // Nothing reported yet: the runs tell "not started" from "started, nothing reported".
+    return { required, checks, runs: checks.length ? [] : await pushed() };
   }
   /**
    * Open PRs of any age plus the PRs updated since the cutoff. A scan that hits the page bound or fails after reading
@@ -965,7 +1026,7 @@ export function createGithubClient(options: {
   async function compareStatus(repository: string, base: string, head: string) {
     return z.object({ status: z.string() }).parse(await request(`/repos/${repository}/compare/${base}...${head}`)).status;
   }
-  return { discover, requests: () => requestCount, authenticated304s: () => authenticatedNotModified, snapshot, referenceText, ciState, queueTimeline, failedChecks, pushRuns, dispatchRuns, workflowRunById, compareStatus };
+  return { discover, requests: () => requestCount, authenticated304s: () => authenticatedNotModified, snapshot, referenceText, ciState, commitState, queueTimeline, failedChecks, pushRuns, dispatchRuns, workflowRunById, compareStatus };
   }
   return { ...withSignal(options.signal), withSignal, quota: guard };
 }
@@ -979,4 +1040,4 @@ export type QueueRemoval = { id: string; createdAt: string; reason: string | nul
 export type DeployRun = { id: number; workflowId: number; name: string | null; headSha: string; headBranch: string | null; event: string; status: string; conclusion: string | null; createdAt: string; updatedAt: string | null; attempt: number };
 type FullClient = ReturnType<typeof createGithubClient>;
 /** The PR-event lookups are optional so a client that lacks them (an older test double) reads as "unavailable". */
-export type GithubClient = Pick<FullClient, "discover" | "snapshot" | "referenceText"> & Partial<Pick<FullClient, "requests" | "authenticated304s" | "queueTimeline" | "failedChecks" | "pushRuns" | "dispatchRuns" | "workflowRunById" | "compareStatus">>;
+export type GithubClient = Pick<FullClient, "discover" | "snapshot" | "referenceText"> & Partial<Pick<FullClient, "requests" | "authenticated304s" | "queueTimeline" | "failedChecks" | "commitState" | "pushRuns" | "dispatchRuns" | "workflowRunById" | "compareStatus">>;

@@ -60,6 +60,11 @@ export const isExecutorReminderText = (text: string) => text.includes(EXECUTOR_M
 /** The marker of a reminder about a card that is worked on while not started; like an executor reminder its queue row is never extended. */
 export const WORKING_NOT_STARTED_MARKER_PREFIX = "<!-- work-board-working-not-started:";
 
+/** The marker of a commit build notice; like the reminders above its queue row is never extended, so it stays apart from real input. */
+export const COMMIT_MARKER_PREFIX = "<!-- work-board-commit-watch:";
+export const commitMarker = (deliveryId: string, attempt: number) => `${COMMIT_MARKER_PREFIX}${deliveryId}:${attempt} -->`;
+export const isCommitNotice = (text: string) => text.includes(COMMIT_MARKER_PREFIX);
+
 /** bb's origin line, so the receiving agent reads a Work Board message as the plugin's, not the owner's words. */
 export const withPluginHeader = (pluginId: string, text: string) => `[bb message from plugin:${pluginId}]\n\n${text}`;
 export const isOracleCopy = (text: string) => text.startsWith("[bb message from plugin:work-board]\n\n[work-board:oracle-question:v1]\n");
@@ -83,6 +88,7 @@ async function appendToQueuedNotice(
         part.type !== "text" ||
         isOracleCopy(part.text) ||
         isExecutorReminderText(part.text) || isLeadIdleText(part.text) ||
+        isCommitNotice(part.text) ||
         part.text.includes(WORKING_NOT_STARTED_MARKER_PREFIX) ||
         part.text.includes("<!-- work-board-pause-expiry:") ||
         last.originPluginId !== bb.pluginId ||
@@ -203,7 +209,7 @@ export function deliverReport(bb: BbPluginApi, threadId: string, text: string, s
         catch { if (!wanted()) return disabled(); continue; }
         if (!wanted()) return disabled();
         const part = last?.content.length === 1 ? last.content[0] : undefined;
-        if (!last || !part || part.type !== "text" || isOracleCopy(part.text) || isExecutorReminderText(part.text) || isLeadIdleText(part.text) || part.text.includes(WORKING_NOT_STARTED_MARKER_PREFIX) || part.text.includes("<!-- work-board-pause-expiry:") || last.originPluginId !== bb.pluginId || (last.state !== "queued" && last.state !== "waiting") || !last.editable) break;
+        if (!last || !part || part.type !== "text" || isOracleCopy(part.text) || isExecutorReminderText(part.text) || isLeadIdleText(part.text) || isCommitNotice(part.text) || part.text.includes(WORKING_NOT_STARTED_MARKER_PREFIX) || part.text.includes("<!-- work-board-pause-expiry:") || last.originPluginId !== bb.pluginId || (last.state !== "queued" && last.state !== "waiting") || !last.editable) break;
         if (!await available()) return wanted() ? "unavailable" : disabled();
         if (!wanted()) return disabled();
         try {
@@ -632,7 +638,7 @@ async function appendMarked(bb: BbPluginApi, threadId: string, text: string, mar
       return { kind: "done", receipt: { outcome: "failed", error: `Queue unreadable: ${errorMessage(error)}`, ...(onWrite ? { prewrite: true as const } : {}) } };
     }
     const part = last?.content.length === 1 ? last.content[0] : undefined;
-    if (!last || !part || part.type !== "text" || isOracleCopy(part.text) || isExecutorReminderText(part.text) || isLeadIdleText(part.text) || part.text.includes("<!-- work-board-pause-expiry:") || last.originPluginId !== bb.pluginId || (last.state !== "queued" && last.state !== "waiting") || !last.editable) return { kind: "none" };
+    if (!last || !part || part.type !== "text" || isOracleCopy(part.text) || isExecutorReminderText(part.text) || isLeadIdleText(part.text) || isCommitNotice(part.text) || part.text.includes("<!-- work-board-pause-expiry:") || last.originPluginId !== bb.pluginId || (last.state !== "queued" && last.state !== "waiting") || !last.editable) return { kind: "none" };
     if (verify && !(await verify())) return { kind: "done", receipt: SKIPPED };
     if (guard && !guard()) return { kind: "done", receipt: SKIPPED };
     try {

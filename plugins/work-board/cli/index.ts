@@ -80,7 +80,7 @@ import {
   TASKS_PAGE_MAX_LIMIT,
 } from "../shared/pagination";
 import { attentionText, createSummaries, preflightText } from "./summaries";
-import { bytes, detail, oneLine, table } from "./format";
+import { bytes, commitWatchText, detail, oneLine, table } from "./format";
 import { allocatePrefix } from "./prefix";
 import { seedDemo } from "./seed";
 import { exportProject, importProject } from "../archive";
@@ -1245,6 +1245,44 @@ export function registerTasksCli(
         }),
         "git-config": cliCommand({ summary: "Show or replace project Git/PR configuration from JSON", options: { project: REQUIRED_PROJECT_OPTION, file: { type: "string", description: "JSON configuration file on the invoking machine" }, machine: MACHINE_OPTION, json: JSON_OPTION }, run(input, ctx) { return guard(async () => { const project = await requiredProject(domain, ctx, input.options.project); if (input.options.file) { const hostId = await resolveClientHostId(bb, domain, input.options.machine, ctx); const text = await readTextOption(bb, ctx, hostId, undefined, input.options.file); return JSON.stringify(await domain.setGitSyncConfig(tasksRpcContract.setGitSyncConfig.input.parse({ projectId: project.id, config: JSON.parse(text ?? "") }))); } return JSON.stringify(await domain.getGitSyncConfig({ projectId: project.id })); }); } }),
         pr: groupCommand("pr", "Manage persistent task-to-PR links and wait for PR CI", [["link", "Link/confirm a PR"], ["list", "Show PR, CI and merge state"], ["refresh", "Refresh linked PR snapshots on a card"], ["unlink", "Exclude a PR from rediscovery"], ["events", "Show a card's PR lifecycle messages and their delivery"], ["wait --url URL", "Block until the PR head's required checks settle (exit 0 green, 1 red, 2 cancelled/superseded, 3 no verdict)"]]),
+        commit: groupCommand("commit", "Wait for the build of a commit pushed without a PR", [["watch KEY --sha SHA", "Tell the card's lead once the commit's build finishes"], ["show KEY", "Show the watched commit and its build"], ["clear KEY", "Stop waiting"]]),
+        "commit watch": cliCommand({
+          summary: "Watch a pushed commit: the card's lead gets one message per build result, or when it does not start or finish in time",
+          description: "After registering, end your turn: Work Board sends the message and a paused card stays paused. The same SHA and repository change nothing; another one replaces the watch.",
+          positionals: [{ name: "key", description: "Task key or ID", required: true }],
+          options: {
+            sha: { type: "string", required: true, description: "Full 40-character commit SHA" },
+            repo: { type: "string", description: "owner/repo, needed when the project tracks several repositories" },
+            json: JSON_OPTION,
+          },
+          run(input) { return guard(async () => {
+            const task = await resolveTask(domain, input.positionals.key);
+            const { watch } = await domain.watchCommit({ taskId: task.id, sha: input.options.sha, ...(input.options.repo ? { repository: input.options.repo } : {}) });
+            return input.options.json ? JSON.stringify(watch) : `${commitWatchText(watch)}\n${watch.stopped ? `Not watched any more; \`bb work-board commit clear ${task.key}\` and register again to restart.` : "End your turn; the card's lead is messaged when the build finishes."}`;
+          }); },
+        }),
+        "commit show": cliCommand({
+          summary: "Show the watched commit, its build and the messages about it",
+          positionals: [{ name: "key", description: "Task key or ID", required: true }],
+          options: { json: JSON_OPTION },
+          run(input) { return guard(async () => {
+            const task = await resolveTask(domain, input.positionals.key);
+            const { watch } = await domain.getCommitWatch({ taskId: task.id });
+            if (input.options.json) return JSON.stringify(watch);
+            if (!watch) return "No watched commit.";
+            return [commitWatchText(watch), ...watch.notices.map((notice) => `${notice.createdAt} · ${notice.state}${notice.threadId ? ` · @thread:${notice.threadId}` : ""}${notice.error ? ` · ${notice.error}` : ""}\n${notice.text}`)].join("\n");
+          }); },
+        }),
+        "commit clear": cliCommand({
+          summary: "Stop waiting for the card's commit and drop its undelivered messages",
+          positionals: [{ name: "key", description: "Task key or ID", required: true }],
+          options: { json: JSON_OPTION },
+          run(input) { return guard(async () => {
+            const task = await resolveTask(domain, input.positionals.key);
+            const result = await domain.clearCommitWatch({ taskId: task.id });
+            return input.options.json ? JSON.stringify(result) : result.cleared ? `Stopped waiting for the commit of ${task.key}.` : "No watched commit.";
+          }); },
+        }),
         "pr refresh": cliCommand({
           summary: "Refresh each eligible PR already linked to a card",
           positionals: [{ name: "key", description: "Task key or ID", required: true }],
@@ -3282,6 +3320,7 @@ export function registerTasksCli(
                   ),
                 );
               const { links: allPrLinks, overlaps } = await domain.listPrLinks({ taskId: task.id });
+              const { watch: commitWatch } = await domain.getCommitWatch({ taskId: task.id });
               const prLinks = brief
                 ? allPrLinks.map((entry) => entry.snapshot ? { ...entry, snapshot: (({ checks: _checks, ...snapshot }) => snapshot)(entry.snapshot) } : entry)
                 : allPrLinks;
@@ -3309,6 +3348,7 @@ export function registerTasksCli(
                 return JSON.stringify({
                   prLinks,
                   overlaps,
+                  ...(commitWatch ? { commitWatch } : {}),
                   planDebt,
                   pauses,
                   automaticPause: automatic,
@@ -3377,6 +3417,7 @@ export function registerTasksCli(
                   ["Project", `${project.prefix} — ${project.name}`],
                   ["Status", task.status],
                   ["Automatic pause", automatic],
+                  ...(commitWatch ? [["Commit", commitWatchText(commitWatch)] as const] : []),
                   ...(cardMeta.queue ? [["Queue", cardMeta.queue.kind === "start" ? `Project queue #${cardMeta.queue.position}, no lead${cardMeta.queue.waiting ? `, ${cardMeta.queue.waiting.detail}` : ""}` : `${(cardMeta.queue.lanePosition ?? cardMeta.queue.position) === 1 ? `Current for ${cardMeta.queue.threadId}, project queue #${cardMeta.queue.position}` : `Project queue #${cardMeta.queue.position}, waiting behind the current card of ${cardMeta.queue.threadId}`}${cardMeta.queue.waiting ? `, ${cardMeta.queue.waiting.detail}` : ""}`] as const] : []),
                   ...(cardMeta.scheduledStart ? [["Scheduled start", `${cardMeta.scheduledStart.state === "scheduled" ? `Scheduled for ${formatStartTime(cardMeta.scheduledStart.at)}` : cardMeta.scheduledStart.state === "launched" ? `Launched ${cardMeta.scheduledStart.threadId}` : `Start ${cardMeta.scheduledStart.state}${cardMeta.scheduledStart.error ? `: ${cardMeta.scheduledStart.error}` : ""}`}, ${cardMeta.scheduledStart.mode === "spawn_gate" ? "Spawn Gate" : cardMeta.scheduledStart.agent ? describeAgent(cardMeta.scheduledStart.agent) : "preset"}, set by ${cardMeta.scheduledStart.setter}`] as const] : []),
                   ...pauses.map(pause => ["Paused", `${pause.reason}${pause.until ? `, until ${pause.until}` : ""}`] as const),

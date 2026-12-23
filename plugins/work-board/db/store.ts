@@ -15,6 +15,7 @@ import { effectiveInProgressStatus, ensurePlanningStatus, getWorkflowPolicy, inW
 import { recordPlanDebtEvent, syncPlanDebt, syncProjectPlanDebt } from "../plan-debt/store";
 import { prIdentity, prLinkSchema } from "../shared/git-sync";
 import { createClosureStore } from "../closure/store";
+import { stopCommitWatch } from "../git-sync/commit-stop";
 import { leaveQueue, notifyStartQueueAttachmentChanged, onStatusChange as queueStatusChange } from "../queue/store";
 import { epicTasksInWork, prSettled, projectPolicies, queuedWaiting, staleRows, staleStatusObservations as observeStaleStatus } from "../attention/observe";
 import { closeTaskOccurrences, markTrackerDirty, touchAttention } from "../attention/ledger";
@@ -676,6 +677,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     const now = isClosedStatus(project, status);
     // Closing ends Oracle's authority over the card's questions in the same write; the saved answer and its provenance stay.
     if (!was && now) db.prepare("UPDATE oracle_routes SET state='released', reason='card_closed', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE task_id=? AND state<>'released'").run(task.id);
+    if (!was && now) stopCommitWatch(db, task.id, "closed");
     if (!was && now) pendingClosures.push(closures.open(task.id, closerThreadId ?? null, project.archiveThreadsOnClose !== "off"));
     else if (was && !now) closures.reopen(task.id);
   }
@@ -1991,6 +1993,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
         revokeDodOverrideGrants(db, task.id);
         endPauses(db, task.id, agentThreadId && !getTaskThreadByThreadId(task.id, agentThreadId) ? "takeover" : "status_change", agentThreadId ?? "owner");
         leaveQueue(db, task.id, { cause: "moved", actor: agentThreadId ?? "owner" });
+        stopCommitWatch(db, task.id, "moved");
         const number = target.nextTaskNumber + index;
         const sourceLabels = listLabelsForTask(task.id);
         recordAlias.run(source.prefix, task.number, task.id);
@@ -2163,7 +2166,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     const timestamp = nowIso();
     const changed = family.filter(task => archived ? !task.archivedAt : Boolean(task.archivedAt));
     const update = db.prepare<[string | null, string, string]>("UPDATE tasks SET archived_at = ?, updated_at = ? WHERE id = ?");
-    for (const task of changed) { update.run(archived ? timestamp : null, timestamp, task.id); if (archived) leaveQueue(db, task.id, { cause: "archived", actor: "Work Board" }); syncPlanDebt(db, task.id); }
+    for (const task of changed) { update.run(archived ? timestamp : null, timestamp, task.id); if (archived) { leaveQueue(db, task.id, { cause: "archived", actor: "Work Board" }); stopCommitWatch(db, task.id, "archived"); } syncPlanDebt(db, task.id); }
     return changed.map(task => requireTask(task.id));
   });
 

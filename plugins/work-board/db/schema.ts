@@ -49,6 +49,41 @@ export const MIGRATIONS: readonly Migration[] = [
      DELETE FROM task_pause_resume_requests WHERE task_id=OLD.id;
      DELETE FROM task_pause_returns WHERE task_id=OLD.id;
    END;`,
+  // The commit a card waits to be built, pushed without a PR, and the notices about it. A replaced watch gets a new id, so its notices
+  // go with it. Local to this machine: never exported.
+  `CREATE TABLE commit_watches (
+     id TEXT PRIMARY KEY,
+     task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id) ON DELETE CASCADE,
+     project_id TEXT NOT NULL,
+     repository TEXT NOT NULL,
+     sha TEXT NOT NULL,
+     registered_at TEXT NOT NULL,
+     stopped TEXT CHECK(stopped IN ('closed','archived','moved','expired')),
+     state TEXT NOT NULL CHECK(state IN ('unchecked','no_runs','pending','passed','failed','indeterminate')),
+     detail TEXT NOT NULL,
+     error TEXT,
+     observed_at TEXT,
+     next_poll_at TEXT,
+     candidate TEXT,
+     candidate_at TEXT,
+     reported TEXT
+   );
+   CREATE TABLE commit_deliveries (
+     id TEXT PRIMARY KEY,
+     watch_id TEXT NOT NULL REFERENCES commit_watches(id) ON DELETE CASCADE,
+     once_key TEXT NOT NULL,
+     body TEXT NOT NULL,
+     state TEXT NOT NULL CHECK(state IN ('pending','sending','sent','unknown','canceled')),
+     thread_id TEXT,
+     attempts INTEGER NOT NULL DEFAULT 0,
+     attempted_at TEXT,
+     accepted_at TEXT,
+     next_at TEXT,
+     cursor TEXT,
+     error TEXT,
+     created_at TEXT NOT NULL,
+     UNIQUE(watch_id, once_key)
+   );`,
 ];
 
 /** Initialize a fresh database or open one already upgraded through 0.229.1. */
