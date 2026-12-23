@@ -14,7 +14,7 @@ import { shimSource } from "./shim.ts";
 import { DEFAULT_BASE_URL, effectiveBaseUrl, readModels } from "./models.ts";
 
 const io = createBridgeIo();
-const optionsSchema = z.object({ baseUrl: z.string().default(DEFAULT_BASE_URL).transform(value => value || DEFAULT_BASE_URL), defaultModel: z.string().default(""), splash: z.boolean().default(false), splashProxyPort: z.number().int().min(1).max(65535).default(8011) }).transform(options => ({ baseUrl: effectiveBaseUrl(options), defaultModel: options.defaultModel, splash: options.splash }));
+const optionsSchema = z.object({ baseUrl: z.string().default(DEFAULT_BASE_URL).transform(value => value || DEFAULT_BASE_URL), defaultModel: z.string().default(""), splash: z.boolean().default(false), splashProxyPort: z.number().int().min(1).max(65535).default(8011), maxSteps: z.number().int().min(2).default(200) }).transform(options => ({ baseUrl: effectiveBaseUrl(options), defaultModel: options.defaultModel, splash: options.splash, maxSteps: options.maxSteps }));
 type Options = z.infer<typeof optionsSchema>;
 let dataDir = path.join(os.tmpdir(), "bb-local-models");
 let launch: ReturnType<typeof launchSpec> | undefined;
@@ -32,7 +32,7 @@ export async function launchSpec(options: Options) {
     env: {
     // BB's Electron executable needs Node mode to run the shim.
     ELECTRON_RUN_AS_NODE: "1",
-    LM_BASE_URL: options.baseUrl, LM_SPLASH: options.splash ? "1" : "0", LM_DEFAULT_MODEL: options.defaultModel, LM_BB_DATA_DIR: dataDir,
+    LM_BASE_URL: options.baseUrl, LM_SPLASH: options.splash ? "1" : "0", LM_DEFAULT_MODEL: options.defaultModel, LM_BB_DATA_DIR: dataDir, LM_MAX_STEPS: String(options.maxSteps),
   } };
 }
 

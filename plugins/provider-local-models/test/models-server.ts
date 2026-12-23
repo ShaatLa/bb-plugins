@@ -44,6 +44,10 @@ export async function startModelsServer(body:unknown=routerModels){
         // Same command with another call in between (re-running tests after an edit) must not trip the guard.
         if(prompt.includes('retest-fixture')&&toolResults<4){const cmd=toolResults===1?'true':'printf x >> retest.txt';response.end(chunk({tool_calls:[call(0,'shell',{command:cmd})]},'tool_calls')+'data: [DONE]\n\n');return;}
         if(prompt.includes('repeat-fixture')){response.end(chunk({tool_calls:[call(0,'shell',{command:'printf x >> repeats.txt'})]},'tool_calls')+'data: [DONE]\n\n');return;}
+        // Never finishes on its own: asks for another tool while it is offered any.
+        if(prompt.includes('limit-fixture')&&chat.tools){response.end(chunk({tool_calls:[call(0,'shell',{command:'printf '+toolResults+' >> limit.txt'})]},'tool_calls')+'data: [DONE]\n\n');return;}
+        // Ignores the missing tools and answers the last reply with a call only.
+        if(prompt.includes('mute-fixture')){response.end(chunk({tool_calls:[call(0,'shell',{command:'printf '+toolResults+' >> mute.txt'})]},'tool_calls')+'data: [DONE]\n\n');return;}
         if(prompt.includes('wait-row-fixture')){
           // Same prompt_progress shape as the llama.cpp router with return_progress.
           setTimeout(()=>response.write('data: '+JSON.stringify({choices:[{index:0,delta:{},finish_reason:null}],prompt_progress:{total:100,cache:0,processed:40,time_ms:5}})+'\n\n'),50);

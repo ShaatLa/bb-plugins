@@ -22,7 +22,7 @@ const env=(name,fallback)=>{const value=Number(process.env[name]);return value>0
 // A cold load of a dense 31B model plus prompt processing takes minutes on a laptop, so the
 // time to the first byte is generous; once streaming, prompt_progress/tokens keep the idle timer alive.
 const FIRST_BYTE_MS=env('LM_FIRST_BYTE_TIMEOUT_MS',20*60000),IDLE_MS=env('LM_IDLE_TIMEOUT_MS',10*60000);
-const RETRY_MS=env('LM_RETRY_DELAY_MS',5000),MAX_STEPS=env('LM_MAX_STEPS',60),OUTPUT_LIMIT=30000;
+const RETRY_MS=env('LM_RETRY_DELAY_MS',5000),MAX_STEPS=env('LM_MAX_STEPS',200),WARN_STEPS=5,OUTPUT_LIMIT=30000;
 mkdirSync(join(dataDir,'sessions'),{recursive:true,mode:0o700});
 const sessions=new Map(),clientPending=new Map();let clientNext=0;
 const write=value=>process.stdout.write(JSON.stringify({jsonrpc:'2.0',...value})+'\n');
@@ -371,12 +371,16 @@ async function runTool(session,call,signal){
 async function runTurn(session,signal,progress){
   const tools=[...BUILTIN_TOOLS,...await mcpTools(session)],model=models.find(m=>m.value===session.selected);
   // Only back-to-back identical calls count: re-running a test after an edit is legitimate.
-  let lastKey='',repeats=0,lastResult='';
+  let lastKey='',repeats=0,lastResult='',warned=false;
+  // Step-limit notes of this turn, by the tool message they ride on: added to each request, never stored.
+  const notes=new Map();
   for(let step=0;step<MAX_STEPS;step++){
     if(session.usage && session.usage.used>0.7*session.usage.size){
       const users=session.messages.map((m,i)=>m.role==='user'?i:-1).filter(i=>i>=0),cut=users.at(-2)??0;
       for(let i=0;i<cut;i++)if(session.messages[i].role==='tool'&&session.messages[i].content?.length>200)session.messages[i].content='[old tool output removed to save context]';
     }
+    // The last reply gets no tools, so a turn that reaches the limit still ends with the model's own summary.
+    const last=step===MAX_STEPS-1;
     const reply={content:'',calls:[],finish:null,usage:null};progress.reply=reply;
     const deadline=Date.now()+FIRST_BYTE_MS,waitingId='lm-'+randomUUID();let waiting=false,real=false,lastProgress=0;
     const waitTimer=setTimeout(()=>{if(!real){waiting=true;update(session.id,{sessionUpdate:'tool_call',toolCallId:waitingId,kind:'other',status:'in_progress',title:'Waiting for '+label(session.selected)});}},env('LM_WAIT_ROW_MS',3000));
@@ -386,7 +390,7 @@ async function runTurn(session,signal,progress){
     if(signal.aborted)throw Error('Cancelled.');
     const body={model:session.selected,stream:true,stream_options:{include_usage:true},return_progress:true,
       // The BB block lists ~34 absolute SKILL.md paths; without this trailing reminder LFM2.5 opened them first in 5 of 20 runs (0 of 20 with it).
-      messages:[{role:'system',content:session.system+(session.instructions?'\n\n'+session.instructions+'\n\nReminder: the task is in the workspace '+session.cwd+'. The SKILL.md paths above are reference docs; open one only if the task needs it.':'')},...session.messages],tools,...reasoningParams(caps,session.effort)};
+      messages:[{role:'system',content:session.system+(session.instructions?'\n\n'+session.instructions+'\n\nReminder: the task is in the workspace '+session.cwd+'. The SKILL.md paths above are reference docs; open one only if the task needs it.':'')},...session.messages.map(m=>notes.has(m)?{...m,content:m.content+notes.get(m)}:m)],...(last?{}:{tools}),...reasoningParams(caps,session.effort)};
     const started=Date.now();let firstAt=0;
     await streamCompletion(body,signal,event=>{
       const d=event.choices?.[0]?.delta;
@@ -419,9 +423,10 @@ async function runTurn(session,signal,progress){
     if(reply.usage&&model?.ctx){
       session.usage={used:(reply.usage.prompt_tokens||0)+(reply.usage.completion_tokens||0),size:model.ctx};emitUsage(session);
     }
-    const calls=reply.calls.filter(call=>call?.name).map(call=>({id:call.id||'call_'+randomUUID().slice(0,8),type:'function',function:{name:call.name,arguments:call.arguments||'{}'}}));
+    const calls=(last?[]:reply.calls).filter(call=>call?.name).map(call=>({id:call.id||'call_'+randomUUID().slice(0,8),type:'function',function:{name:call.name,arguments:call.arguments||'{}'}}));
     session.messages.push({role:'assistant',content:reply.content,...(calls.length?{tool_calls:calls}:{})});
-    if(!calls.length)return reply.finish==='length'?'max_tokens':'end_turn';
+    if(!calls.length&&(!last||reply.content.trim()))return reply.finish==='length'?'max_tokens':'end_turn';
+    if(!calls.length)break;
     let stopped=false;
     for(const call of calls){
       const key=call.function.name+'\n'+call.function.arguments;repeats=key===lastKey?repeats+1:1;lastKey=key;
@@ -432,10 +437,14 @@ async function runTurn(session,signal,progress){
       session.messages.push({role:'tool',tool_call_id:call.id,content:result});
     }
     if(stopped){progress.hadText=true;update(session.id,{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'Stopped: the model kept repeating the same tool call.'}});return 'end_turn';}
+    // The notes ride on the last tool result: an extra user message would break role alternation in strict templates.
+    const left=MAX_STEPS-step-1;
+    if(left===1)notes.set(session.messages.at(-1),'\n\n[Step limit: your next reply is the last one in this turn and has no tools. Answer it with a summary: what is done and what is left.]');
+    else if(!warned&&left<=WARN_STEPS){warned=true;notes.set(session.messages.at(-1),'\n\n[Step limit: '+left+' replies left in this turn, the last one without tools. Save your work now, then finish with a summary: what is done and what is left.]');}
     save(session);
     if(signal.aborted)return 'cancelled';
   }
-  progress.hadText=true;update(session.id,{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'Stopped after '+MAX_STEPS+' tool steps without a final answer.'}});
+  progress.hadText=true;update(session.id,{sessionUpdate:'agent_message_chunk',content:{type:'text',text:'Stopped after '+MAX_STEPS+' steps without a final answer.'}});
   return 'max_turn_requests';
 }
 function runPrompt(id,session,prompt){

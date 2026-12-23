@@ -58,5 +58,8 @@ BB server machine.
 
 Shim timeout environment variables (milliseconds): LM_FIRST_BYTE_TIMEOUT_MS
 (default 20m), LM_IDLE_TIMEOUT_MS (10m), LM_RETRY_DELAY_MS (5s).
-LM_WAIT_ROW_MS (3s) controls the loading row; LM_MAX_STEPS (60) bounds tool
-steps. Identical tool calls in a row stop after the fourth.
+LM_WAIT_ROW_MS (3s) controls the loading row. The Step limit setting
+(`bb plugin config local-models set maxSteps <n>`, default 200, minimum 2)
+bounds model replies per turn in new sessions: the model is warned 5 replies
+before the end and answers the last one without tools. Identical tool calls in a
+row stop after the fourth.

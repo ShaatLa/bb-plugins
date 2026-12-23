@@ -15,7 +15,7 @@ test('writes the shim once and prunes stale copies', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'local-models-host-'));
   try {
     bridge.start?.({ pluginId: 'local-models', dataDir: root, tempDir: root });
-    const options = { baseUrl: 'http://127.0.0.1:9/v1', defaultModel: '', splash: false };
+    const options = { baseUrl: 'http://127.0.0.1:9/v1', defaultModel: '', splash: false, maxSteps: 200 };
     const shim = (await launchSpec(options)).args[0];
     assert.equal(await readFile(shim, 'utf8'), shimSource);
 
@@ -66,11 +66,12 @@ test('turn requests hand the BB thread id to the shim env', async () => {
   try {
     bridge.start?.({ pluginId: 'local-models', dataDir: root, tempDir: root });
     bridge.handleLine(JSON.stringify({ jsonrpc: '2.0', id: 8, method: 'turn/start', params: { threadId: 'thr_example', providerThreadId: 'p1', input: [], clientRequestId: 'creq_abcdefghij',
-      options: { permissionMode: 'full', permissionScope: 'full', approvalReviewer: null, permissionEscalation: null, providerOptions: { baseUrl: 'http://127.0.0.1:9/v1' } } } }));
+      options: { permissionMode: 'full', permissionScope: 'full', approvalReviewer: null, permissionEscalation: null, providerOptions: { baseUrl: 'http://127.0.0.1:9/v1', maxSteps: 7 } } } }));
     for (let attempt = 0; attempt < 100 && !forwarded.length; attempt++) await new Promise(resolve => setTimeout(resolve, 20));
     const spec = JSON.parse(forwarded[0]).params.options.providerOptions.acpLaunchSpec;
     assert.equal(spec.env.LM_THREAD_ID, 'thr_example');
     assert.equal(spec.env.LM_BASE_URL, 'http://127.0.0.1:9/v1');
+    assert.equal(spec.env.LM_MAX_STEPS, '7');
   } finally {
     acp.handleLine = original;
     await rm(root, { recursive: true, force: true });

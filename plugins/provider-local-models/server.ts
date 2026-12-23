@@ -20,6 +20,7 @@ export function createPlugin(bb: BbPluginApi, testing: Pick<Parameters<typeof sp
   const settings = bb.settings.define({
     baseUrl: { type: "string", label: "Local server URLs", default: DEFAULT_BASE_URL, experimental_multiline: true, description: "OpenAI-compatible endpoints such as llama.cpp's llama serve or Splash, one per line. On duplicate model ids the first server wins." },
     defaultModel: { type: "string", label: "Default model", default: "", description: "Model id for new threads. Empty picks the first model the servers list." },
+    maxSteps: { type: "number", label: "Step limit", default: 200, experimental_schema: z.number().int().min(2), description: "Model replies one turn may take, at least 2; a reply may call several tools. The model is warned 5 replies before the end, and the last reply has no tools. Applies to sessions started after the change." },
     modelGuidance: { type: "string", label: "Model guidance", default: "", experimental_multiline: true, description: "Which model suits which work, e.g. 'org/Large-GGUF:Q4_K_M for spec-heavy work, org/Small-GGUF:Q4_K_M for drafts'. Read on demand through the agent tool or bb local-models guidance." },
     splash: { type: "boolean", label: "Use Splash", default: false },
     splashBinary: { type: "string", label: "Splash binary", default: "/opt/homebrew/bin/splash" },
@@ -103,6 +104,7 @@ export function createPlugin(bb: BbPluginApi, testing: Pick<Parameters<typeof sp
       baseUrl: effectiveBaseUrl(context.settings), splash: context.settings.splash === true,
       ...(context.settings.splash === true ? {splashProxyPort:context.settings.splashProxyPort ?? 8011} : {}),
       defaultModel: typeof context.settings.defaultModel === "string" ? context.settings.defaultModel : "",
+      ...(typeof context.settings.maxSteps === "number" ? {maxSteps:context.settings.maxSteps} : {}),
     }),
   });
   // Model listing receives env vars but no providerOptions, so the settings travel this way too.

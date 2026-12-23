@@ -5,13 +5,16 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 
 test('registers the provider without provider usage', async()=>{
   let declaration:any;const contracts:any={},handlers:any={};
-  let env:any;const bb={log:{error:()=>{},info:()=>{}},onDispose:()=>{},agents:{registerTool:()=>{},configure:()=>{}},cli:{register:()=>{}},pluginId:'local-models',settings:{define:()=>({onChange:()=>{},get:async()=>({baseUrl:'',defaultModel:'m'})})},providers:{register:(value:any)=>{declaration=value;},experimental_contributeEnv:(id:string,resolve:any)=>{assert.equal(id,'local-models');env=resolve;}},rpc:{register:(c:any,h:any)=>{Object.assign(contracts,c);Object.assign(handlers,h);}}} as unknown as BbPluginApi;
+  let env:any,fields:any;const bb={log:{error:()=>{},info:()=>{}},onDispose:()=>{},agents:{registerTool:()=>{},configure:()=>{}},cli:{register:()=>{}},pluginId:'local-models',settings:{define:(value:any)=>{fields=value;return {onChange:()=>{},get:async()=>({baseUrl:'',defaultModel:'m'})};}},providers:{register:(value:any)=>{declaration=value;},experimental_contributeEnv:(id:string,resolve:any)=>{assert.equal(id,'local-models');env=resolve;}},rpc:{register:(c:any,h:any)=>{Object.assign(contracts,c);Object.assign(handlers,h);}}} as unknown as BbPluginApi;
   plugin(bb);
   assert.equal(declaration.id,'local-models');
   assert.deepEqual(declaration.maintenance,{health:true,usage:false,installation:false});
   assert.deepEqual(declaration.deriveProviderOptions({settings:{baseUrl:'',defaultModel:'m'}}),{baseUrl:'http://127.0.0.1:9931/v1',splash:false,defaultModel:'m'});
   assert.equal(declaration.deriveProviderOptions({settings:{baseUrl:'http://llama/v1',splash:true,splashProxyPort:8123}}).baseUrl,'http://llama/v1, http://127.0.0.1:8123/v1');
   assert.deepEqual((await env({})).map((e:any)=>[e.name,e.value]),[['LM_SPLASH','0'],['LM_BASE_URL','http://127.0.0.1:9931/v1'],['LM_DEFAULT_MODEL','m']]);
+  assert.equal(declaration.deriveProviderOptions({settings:{baseUrl:'',defaultModel:'m',maxSteps:12}}).maxSteps,12);
+  // One reply would be sent without tools and without any step-limit note.
+  assert.deepEqual([1,2].map(value=>fields.maxSteps.experimental_schema.safeParse(value).success),[false,true]);
   for(const name of ['splashStatus','splashDownload','splashCancel','splashDelete','setContext','doctor','installSplash'])assert.ok(contracts[name]);
   assert.equal(contracts.installSplash.input.safeParse({confirmed:false,command:'brew install incoai/tap/splash'}).success,false);
   assert.equal(contracts['provider-usage.v1.listResources'],undefined);

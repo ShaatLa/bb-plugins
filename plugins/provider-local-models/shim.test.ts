@@ -341,3 +341,33 @@ test('without LM_THREAD_ID the shim never calls Machine Slots',{timeout:15000},a
     assert.equal(await readFile(log,'utf8'),'');
   }finally{shim.child.kill();await server.close();await rm(dir,{recursive:true,force:true});}
 });
+
+test('warns the model before the step limit and takes its summary without tools on the last reply',{timeout:15000},async()=>{
+  const dir=await mkdtemp(path.join(tmpdir(),'local-models-limit-'));const server=await startModelsServer();
+  const file=path.join(dir,'shim.mjs');await writeFile(file,shimSource);
+  const shim=startShim(file,{LM_BB_DATA_DIR:dir,LM_BASE_URL:server.baseUrl,LM_MAX_STEPS:'8'},'full');
+  try{
+    const {sessionId}=await shim.request('session/new',{cwd:dir,mcpServers:[]});
+    const prompt=(text:string)=>shim.request('session/prompt',{sessionId,prompt:[{type:'text',text}]});
+    const answer=()=>shim.updates.filter(u=>u.sessionUpdate==='agent_message_chunk').map(u=>u.content.text).join('');
+    assert.deepEqual(await prompt('limit-fixture'),{stopReason:'end_turn'});
+    assert.equal(server.chats.length,8);
+    assert.deepEqual(server.chats.map(c=>!!c.tools),[true,true,true,true,true,true,true,false]);
+    assert.equal(await readFile(path.join(dir,'limit.txt'),'utf8'),'0123456');
+    const notes=server.chats.at(-1).messages.filter((m:any)=>m.role==='tool').map((m:any)=>m.content.match(/\[Step limit: [^\]]*\]/)?.[0]??'');
+    assert.deepEqual(notes.map((note:string)=>note.slice(13,27)),['','','5 replies left','','','','your next repl']);
+    assert.equal(answer(),'fixture reply');
+    // A model that answers the last reply with a tool call only: the call does not run and the turn says why it ended.
+    assert.deepEqual(await prompt('mute-fixture'),{stopReason:'max_turn_requests'});
+    assert.equal(await readFile(path.join(dir,'mute.txt'),'utf8'),'0123456');
+    assert.match(answer(),/Stopped after 8 steps without a final answer\.$/);
+    assert.equal(server.chats.length,16);
+    assert.ok(!JSON.stringify(server.chats[8].messages).includes('[Step limit:'),'the next turn starts without the earlier notes');
+    // Tool output that itself ends like a note is history, not a note.
+    const file=path.join(dir,'sessions',sessionId+'.json'),stored=JSON.parse(await readFile(file,'utf8')),output='log\n\n[Step limit: from a file]';
+    stored.messages.push({role:'user',content:'old'},{role:'assistant',content:'',tool_calls:[{id:'old',type:'function',function:{name:'shell',arguments:'{}'}}]},{role:'tool',tool_call_id:'old',content:output},{role:'assistant',content:'ok'});
+    await writeFile(file,JSON.stringify(stored));
+    await shim.request('session/load',{sessionId,cwd:dir,mcpServers:[]});await prompt('hello');
+    assert.ok(server.chats.at(-1).messages.some((m:any)=>m.content===output));
+  }finally{shim.child.kill();await server.close();await rm(dir,{recursive:true,force:true});}
+});
