@@ -13,6 +13,7 @@ import { drainIterationNotices, drainPlanReductionNotices } from "./plans/iterat
 import { registerAttachments } from "./attachments";
 import { registerAttention } from "./attention/rpc";
 import { registerQueue } from "./queue";
+import { registerQueueHygiene } from "./queue-hygiene";
 import { registerWorkingNotStarted } from "./working-not-started/service";
 import { registerDispatchGate } from "./attention/dispatch-gate";
 import { registerTasksCli } from "./cli";
@@ -77,6 +78,7 @@ export default async function plugin(bb: BbPluginApi) {
   registerAttention(bb);
   registerDispatchGate(bb, store);
   registerQueue(bb, store);
+  registerQueueHygiene(bb);
   registerWorkingNotStarted(bb, store);
   registerAttachments(bb, store.tasks);
   registerTasksCli(bb, store, statusPayload());

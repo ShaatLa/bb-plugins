@@ -883,6 +883,8 @@ Work Board keep multiple worker links. Opening a task's thread list, notifying a
 
 New and replacement workers should run `bb work-board attach KEY`; this preserves other current workers. `bb work-board detach KEY --thread thr_old` detaches explicitly, without automatic parent fallback. Attachments and detachments are recorded as system events in Activity with thread links; these comments also survive export/import in the unchanged archive v6. Unarchiving a detached worker does not reattach it automatically. Notifications never retry a failed send to another worker, avoiding duplicate deliveries.
 
+When a session is archived or deleted, Work Board removes its own queued notices from that session, and once after each activation it removes the ones already left on such sessions (0.239.0); messages of other origins stay.
+
 
 ### Task archive (0.8.0)
 
