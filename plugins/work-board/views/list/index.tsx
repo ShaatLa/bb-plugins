@@ -6,7 +6,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Label, Task } from "../../shared/contract.js";
 import { errorMessage } from "../../shared/errors.js";
 import { useProjects, useTasksQuery, useTasksRpc } from "../../shell/data.js";
-import { useTasksNavigation } from "../../shell/routes.js";
+import { useOpenCard } from "../../components/card-tab.js";
 import { NewTaskDialog } from "../manage/new-task-dialog.js";
 import { DetailToasts, useDetailToasts } from "../detail/toast.js";
 import { EmptyState } from "../../components/empty-state.js";
@@ -79,12 +79,8 @@ function LoadingRows() {
 export function ListView({ projectId, activeOnly = false }: ListViewProps) {
   const waitingOnOwner = useWaitingOnOwner();
   const { ids: statusIds, label: statusLabel } = useTaskStatuses(projectId);
-  const navigation = useTasksNavigation();
   const rpc = useTasksRpc();
-  const openTask = useCallback(
-    (taskKey: string) => navigation.go({ kind: "task", taskKey }),
-    [navigation],
-  );
+  const openTask = useOpenCard();
   const projects = useProjects();
   const { toasts, push, dismiss } = useDetailToasts();
   const preferenceScope = listPreferenceScope(projectId, activeOnly);

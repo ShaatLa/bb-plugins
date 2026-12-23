@@ -19,6 +19,7 @@ import { deliveryNotice, usePlacements, usePlanNotes, usePlanReviewActions } fro
 import { PlanNotesList } from "./notes-panel.js";
 import { HostedPlanScope, ThreadPlanScope, threadPlanScope, openPlanTab, subscribePlanEditRequests, takePlanEditRequest, registerThreadPlanView, showThreadPlanView, clearPlanEditRequest, hostedReadEpoch } from "./open.js";
 import { openTaskTab } from "../embed/task-tab.js";
+import { useOpenCard } from "../../components/card-tab.js";
 import { PlanRail, type RailTab } from "./rail.js";
 import { ApproveButton, GeneralNoteButton, SendFeedbackButton } from "./review-actions.js";
 import { CommentPopover, SelectionToolbar, useBodySelection, type Selected } from "./selection-toolbar.js";
@@ -153,6 +154,12 @@ function PlanViewBody({ taskKey, surface, task, threadEditSerial, onThreadEditHa
   const navigation = useTasksNavigation();
   const panel = experimental_useAppPanel();
   const openThread = useOpenThread();
+  const openCard = useOpenCard();
+  // From the page panel's Plan tab a card goes to its Task tab, so the main view stays.
+  const openLinkedTask = (key: string) => {
+    if (surface === "panel" && !hostedScope && !threadId) openCard(key);
+    else navigation.go({ kind: "task", taskKey: key });
+  };
 
   const taskId = task.data?.id ?? null;
   const overview = usePlanOverview(taskId);
@@ -338,6 +345,7 @@ function PlanViewBody({ taskKey, surface, task, threadEditSerial, onThreadEditHa
   const openTask = () => {
     if (hostedScope) navigation.go({ kind: "task", taskKey });
     else if (threadId) openTaskTab(panel, taskKey, threadId);
+    else if (surface === "panel") openCard(taskKey);
     else navigate.toPluginPanel("work-board", { subPath: `task/${taskKey}` });
   };
   const showVersion = (version: number) => {
@@ -530,7 +538,7 @@ function PlanViewBody({ taskKey, surface, task, threadEditSerial, onThreadEditHa
             className="min-h-0"
             onOpenThread={openThread}
             onOpenUrl={(url) => navigate.openUrl(url)}
-            onOpenTask={(taskKey) => navigation.go({ kind: "task", taskKey })}
+            onOpenTask={openLinkedTask}
           />
         </div>
       );

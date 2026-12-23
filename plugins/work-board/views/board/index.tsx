@@ -23,7 +23,7 @@ import { useTasksQuery, useTasksRpc } from "../../shell/data.js";
 import { samePolledMetadata } from "../../shell/activity-poll.js";
 import { signalTaskIds } from "../../shell/signal-scheduler.js";
 import { invalidateTaskDatasets } from "../../shell/task-dataset";
-import { useTasksNavigation } from "../../shell/routes.js";
+import { useOpenCard, type ClickKeys } from "../../components/card-tab.js";
 import { NewTaskDialog } from "../manage/new-task-dialog.js";
 import {
   applyBoardMove,
@@ -164,7 +164,7 @@ interface TaskCardProps {
   questionCounts?: ReadonlyMap<string, number>;
   questionDetails?: ReadonlyMap<string, { newestUnansweredAt: string | null }>;
   unansweredOnly?: boolean;
-  onOpenSubtask?: (task: Task) => void;
+  onOpenSubtask?: (task: Task, click?: ClickKeys) => void;
 
   task: Task;
   labelsById: Map<string, Label>;
@@ -173,7 +173,7 @@ interface TaskCardProps {
   dragging?: boolean;
   onElement?: (taskId: string, element: HTMLDivElement | null) => void;
   onPointerDown?: (event: ReactPointerEvent<HTMLDivElement>, task: Task) => void;
-  onClick?: (task: Task) => void;
+  onClick?: (task: Task, click?: ClickKeys) => void;
 }
 
 /** Whether two reads of a task row show the same: a single-card read carries the bodies a list row leaves out, and no card shows them. */
@@ -285,7 +285,7 @@ const TaskCard = memo(function TaskCard({
       data-state={[isWaitingOnOwner && "warning", highlighted && "highlighted"].filter(Boolean).join(" ") || undefined}
       title={cardView.state ? task.title : [task.title, ...cardView.details].join("\n")}
       onPointerDown={onPointerDown && ((event) => onPointerDown(event, task))}
-      onClick={onClick && (() => onClick(task))}
+      onClick={onClick && ((event) => onClick(task, event))}
       className={cn(
         "shrink-0 rounded-lg border border-border bg-card px-2.5 py-2 shadow-2xs select-none",
         ghost ? "rotate-2 shadow-md" : "cursor-pointer hover:border-input",
@@ -389,7 +389,7 @@ const TaskCard = memo(function TaskCard({
                 type="button"
                 aria-label={`Open sub-task ${child.key}: ${child.title}`}
                 title={statusLabel(child.status)}
-                onClick={() => onOpenSubtask?.(child)}
+                onClick={(event) => onOpenSubtask?.(child, event)}
                 className="flex w-full items-start gap-1.5 rounded-md p-1 text-left text-xs hover:bg-state-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
               >
                 <StatusIcon projectId={child.projectId} status={child.status} className="mt-0.5" />
@@ -445,7 +445,7 @@ export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
   const { ids: statusIds, label: statusLabel, roles: projectRoles } = useTaskStatuses(projectId);
   const rpc = useTasksRpc();
   const { toasts, push, dismiss } = useDetailToasts();
-  const navigation = useTasksNavigation();
+  const openCardByKey = useOpenCard();
   const preferenceScope = listPreferenceScope(projectId, false);
   const sort = loadListPreference(preferenceScope).sort;
   const [filters, setFilters] = useState(
@@ -883,15 +883,15 @@ export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
     };
   };
 
-  const openTask = (task: Task) => {
+  const openTask = (task: Task, click?: ClickKeys) => {
     if (suppressClickRef.current) return;
-    navigation.go({ kind: "task", taskKey: task.key });
+    openCardByKey(task.key, click);
   };
 
   // Cards are memoized, so their handlers keep one identity and call what the latest render defined.
   const handlers = useRef({ openTask, handleCardPointerDown });
   handlers.current = { openTask, handleCardPointerDown };
-  const openCard = useCallback((task: Task) => handlers.current.openTask(task), []);
+  const openCard = useCallback((task: Task, click?: ClickKeys) => handlers.current.openTask(task, click), []);
   const pressCard = useCallback((event: ReactPointerEvent<HTMLDivElement>, task: Task) => handlers.current.handleCardPointerDown(event, task), []);
 
   if (columns === undefined || visibleColumns === undefined) {

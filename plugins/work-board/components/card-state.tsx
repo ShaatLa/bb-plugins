@@ -5,6 +5,7 @@ import AlertCircleIcon from "@hugeicons/core-free-icons/AlertCircleIcon";
 import HelpCircleIcon from "@hugeicons/core-free-icons/HelpCircleIcon";
 import PauseCircleIcon from "@hugeicons/core-free-icons/PauseCircleIcon";
 import { cn } from "@/lib/utils";
+import type { ClickKeys } from "./card-tab.js";
 import type { CardQueue, CardScheduledStart, DependencyTask, ThreadHealth } from "../shared/contract.js";
 import { pauseHeading, pauseLineText, pauseReasonText, type CardPause } from "../shared/pause.js";
 import { advisoryText, type TaskAdvisory } from "../shared/task-advisories.js";
@@ -109,7 +110,7 @@ const colors: Record<CardStateKind, string> = {
 };
 
 /** The state on one unbroken line; a long one is cut, and its tooltip has the rest. With `onClick` it is a button, for a row it lies over. */
-export function CardStateLine({ view: { state, details }, className, onClick }: { view: CardStateView; className?: string; onClick?: () => void }) {
+export function CardStateLine({ view: { state, details }, className, onClick }: { view: CardStateView; className?: string; onClick?: (event: ClickKeys) => void }) {
   if (!state) return null;
   const icon = icons[state.kind];
   const detail = details.join("\n");
