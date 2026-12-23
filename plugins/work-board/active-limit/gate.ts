@@ -399,6 +399,7 @@ export function gateService(bb: BbPluginApi, store: TasksApiStore) {
       const thread = evidence.child;
       let replayed: GateReceipt | null = null;
       let committed = false;
+      let detachLead = false;
       let failure: string | null = null;
       let structural = false;
       let transfer: LeadTransfer | null = null;
@@ -447,6 +448,7 @@ export function gateService(bb: BbPluginApi, store: TasksApiStore) {
                 store.tasks.updateTask(scope.task.id, { status: planning, statusLog: { by: "Work Board", cause: "planning started" } });
               store.tasks.createComment({ taskId: scope.task.id, kind: "system", authorName: "Work Board", body: `Planning: ${autoRow.step} started in @thread:${input.threadId}` });
             } else leaveQueue(db, fresh.taskId, { cause: "auto_started", actor: "Work Board" });
+            detachLead = !autoRow.step;
             committed = true;
             return;
           }
@@ -487,6 +489,13 @@ export function gateService(bb: BbPluginApi, store: TasksApiStore) {
       if (!committed && !(failure !== null && after.state === "attachment_pending")) return receiptOf(after);
       tell(after.taskId, after.projectId);
       publishCommentsChanged(bb, after.taskId);
+      if (committed && detachLead) {
+        try {
+          await bb.sdk.threads.update({ threadId: input.threadId!, parentThreadId: null });
+        } catch (error) {
+          bb.log.warn(`Could not remove the parent of launched lead ${input.threadId}: ${errorMessage(error)}`);
+        }
+      }
       if (transfer) await noticeFormerLead(bb, store.tasks, transfer);
       return receiptOf(after);
     },

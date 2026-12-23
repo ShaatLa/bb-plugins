@@ -4,6 +4,7 @@ import { isSideChatShapedThread } from "../shared/side-chat";
 import { errorMessage } from "../shared/errors";
 import { isClosedStatus } from "../shared/workflow-policy";
 import { reviewRoleOf } from "../shared/thread-role";
+import { isStepThread } from "../pipeline/state";
 
 type SdkThread = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["get"]>>;
 /**
@@ -126,7 +127,7 @@ async function reconcile(
           b.attachedAt.localeCompare(a.attachedAt) || b.id.localeCompare(a.id),
       )[0]!;
       const source = snapshots.get(latest.threadId);
-      if (source && !isSideChatShapedThread(source)) {
+      if (source && !isSideChatShapedThread(source) && !(source.archivedAt != null && isStepThread(bb.storage.database(), taskId, source.id))) {
         const visited = new Set([source.id]);
         let ancestorId = source.parentThreadId;
         while (ancestorId && !visited.has(ancestorId)) {

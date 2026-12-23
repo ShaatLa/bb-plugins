@@ -256,8 +256,22 @@ describe("Ready for Dev", () => {
     expect(f.status(f.task)).toBe("in_progress");
     expect(f.queuedRow()).toBeUndefined();
     expect(f.archived()).toEqual(["discovery", "planner", "critic"]);
+    for (const role of ["discovery", "planner", "critic"]) expect(f.hosts.get(f.thread(role))?.parent).toBe(MANAGER);
+    expect(f.hosts.get(f.thread("lead"))?.parent).toBeNull();
+    expect(f.harness.sdk.callsTo("threads.update")).toHaveLength(1);
     expect(f.comments().filter((body) => body.includes("Ready for Dev"))).toHaveLength(1);
     expect(await f.questions()).toEqual([]);
+  });
+
+  it("keeps a confirmed lead attached when removing its parent fails and logs the reason", async () => {
+    const f = await setup({ triage: false });
+    f.harness.sdk.stub("threads.update", async () => { throw new Error("host rejected update"); });
+    await f.tick(2);
+    expect(f.roles()).toEqual(["lead"]);
+    const lead = f.thread("lead");
+    expect(f.hosts.get(lead)?.parent).toBe(MANAGER);
+    expect(f.store.tasks.listTaskThreads(f.task.id)).toEqual(expect.arrayContaining([expect.objectContaining({ threadId: lead, role: "lead" })]));
+    expect(f.harness.logEntries).toContainEqual({ level: "warn", message: `Could not remove the parent of launched lead ${lead}: host rejected update` });
   });
 
   const startInstructions = (f: Awaited<ReturnType<typeof setup>>) =>

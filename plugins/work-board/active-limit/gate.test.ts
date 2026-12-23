@@ -359,6 +359,7 @@ describe("settle", () => {
     const receipt = await f.reserve(card.id) as any;
     const done = await f.settle(receipt.attemptId, receipt.reservationId, "child_confirmed", CHILD);
     expect(done).toMatchObject({ status: "attached", threadId: CHILD, slot: "new" });
+    expect(f.harness.sdk.callsTo("threads.update")).toHaveLength(0);
     expect(f.links(card.id)).toEqual([{ threadId: CHILD, role: "executor" }]);
     expect(f.origins(card.id)).toEqual(["manual"]);
     // The attached child is not work by being attached: only its accepted spawn input on this card is (see the attribution tests).
@@ -871,6 +872,19 @@ describe("spawn input attribution", () => {
     expect(seen).toMatchObject({ count: 1, verified: true, holders: [{ key: card.key, reasons: ["work"] }] });
     expect(await f.reserve(other.id)).toMatchObject({ status: "held", reasonCode: "project_active_card_limit" });
     expect(await f.call("activeCards.inspect.v1", { taskId: other.id, bbProjectId: BB_PROJECT })).toMatchObject({ status: "ok", admission: "full", occupied: 1 });
+  });
+
+  it("keeps attributing an automatically launched lead's first input after its parent is removed", async () => {
+    const { f, card, other, count } = await started({ turnId: "t0", requestId: "r0", card: null, history: [INPUT("r0"), ACCEPTED("r0", "t0", 2)] });
+    const now = new Date().toISOString();
+    f.db.prepare("UPDATE active_card_gate_attempts SET role='lead', launch_id='launch' WHERE task_id=?").run(card.id);
+    f.db.prepare(`INSERT INTO scheduled_starts(id, task_id, project_id, start_at, mode, setter, state, launch_id, thread_id, origin, attached, created_at, updated_at)
+      VALUES ('start', ?, ?, ?, 'spawn_gate', 'Work Board', 'launched', 'launch', ?, 'auto_unassigned', 1, ?, ?)`)
+      .run(card.id, f.tracker.id, now, CHILD, now, now);
+    f.harness.sdk.stub("threads.list", (async ({ threadIds }: { threadIds?: string[] }) => (threadIds ?? []).map((id) => id === CHILD ? activeThread(id, { projectId: BB_PROJECT, parentThreadId: null }) : makeThreadResponse({ id, status: "idle" } as never))) as never);
+    vi.setSystemTime(Date.now() + 2_000);
+    expect(await count()).toMatchObject({ count: 1, verified: true, holders: [{ key: card.key, reasons: ["work"] }] });
+    expect(await f.reserve(other.id)).toMatchObject({ status: "held", reasonCode: "project_active_card_limit" });
   });
 
   it("holds a competing slot as unproven while the child's first input is not accepted yet", async () => {

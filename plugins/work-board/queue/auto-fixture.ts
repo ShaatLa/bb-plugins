@@ -61,6 +61,10 @@ export function autoFixture() {
     return makeThreadResponse({ id: threadId, projectId: host.project ?? BB_PROJECT, parentThreadId: host.parent === undefined ? MANAGER : host.parent, status: (host.status ?? "idle") as never, ...(host.archived ? { archivedAt: 1 } : {}), ...(host.deleted ? { deletedAt: 1 } : {}) } as never);
   });
   f.harness.sdk.stub("threads.list", async ({ threadIds }: { threadIds?: string[] }) => (threadIds ?? []).map((id) => makeThreadResponse({ id, status: "idle" } as never)));
+  f.harness.sdk.stub("threads.update", async ({ threadId, parentThreadId }: { threadId: string; parentThreadId?: string | null }) => {
+    hosts.set(threadId, { ...hosts.get(threadId), parent: parentThreadId });
+    return makeThreadResponse({ id: threadId, parentThreadId } as never);
+  });
   /** Called as Spawn Gate unless another caller is given. */
   const gateCall = (method: string, input: unknown) => f.call(method, input, GATE);
   const reserve = (taskId: string, extra: Record<string, unknown> = {}) => gateCall("activeCards.reserve.v1", { attemptId: `att_${taskId}`, taskId, bbProjectId: BB_PROJECT, parentThreadId: MANAGER, role: "executor", ...extra });
