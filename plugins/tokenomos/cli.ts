@@ -1,8 +1,9 @@
 import { cliCommand, defineCli, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { rangeSchema, type Cost } from './contract.js';
 import type { registerRpc } from './rpc.js';
+import type { JournalEntry } from './alerts/run.js';
 
-export function registerCli(bb: BbPluginApi, api: Pick<ReturnType<typeof registerRpc>, 'status' | 'summary' | 'wakeCost' | 'limits' | 'limits.preferred.v1'>) {
+export function registerCli(bb: BbPluginApi, api: Pick<ReturnType<typeof registerRpc>, 'status' | 'summary' | 'wakeCost' | 'limits' | 'limits.preferred.v1'>, alerts: (limit: number) => JournalEntry[]) {
   const pct = (v: number | null) => (v === null ? '?' : `${Math.round(v * 100)}%`);
   const when = (ms: number | null) => (ms === null ? '?' : `${new Date(ms).toISOString().slice(0, 16).replace('T', ' ')} UTC`);
   const money = (c: Cost) => `${c.usd === null ? '?' : '$'+c.usd.toFixed(4)}${c.partial ? ' (partial)' : ''}${c.estimated ? ' ~' : ''}`;
@@ -13,6 +14,13 @@ export function registerCli(bb: BbPluginApi, api: Pick<ReturnType<typeof registe
       const unknown=r.contextTokens===null;
       return {exitCode:0,stdout:i.options.json?JSON.stringify(r):`${clean(r.threadId)}: ${unknown?'unknown context':`${r.contextTokens} tokens; estimated cold ${r.coldCostUsd===null?'?':'$'+r.coldCostUsd.toFixed(4)}; warm ${r.warmCostUsd===null?'?':'$'+r.warmCostUsd.toFixed(4)}`}\nTTL: ${r.ttlMinutes} min (${r.ttlSource}${r.ttlSource==='assumed'?', estimate':''}); cache ${r.cacheLikelyExpired===null?'unknown':r.cacheLikelyExpired?'likely expired':'likely warm'}`};
     }}),
+    alerts: cliCommand({ summary: 'Journal of long-running session alerts, newest first', options: { limit: { type: 'integer', min: 1, max: 1000, default: 20, description: 'Records to show (default: 20)' }, json: { type: 'boolean', description: 'Return JSON' } }, async run(i) {
+      const entries = alerts(i.options.limit ?? 20);
+      if (i.options.json) return { exitCode: 0, stdout: JSON.stringify(entries) };
+      const lines = entries.map(e => `${when(e.at)}  ${e.threadId}  ${clean(e.title)}: ${e.criterion === 'duration' ? `turn running ${e.value} min (limit ${e.threshold})` : `context ${e.value} tokens (limit ${e.threshold})`}; `
+        + `push ${e.delivery ?? 'unknown'}${e.delivery === 'sent' ? `, this reason ${e.inPush ? 'included' : 'not included'}` : ''}${e.delivery === 'pending' && e.error ? ` (${clean(e.error)})` : ''}`);
+      return { exitCode: 0, stdout: lines.join('\n') || 'No alerts yet.' };
+    } }),
     limits: cliCommand({ summary: 'Provider limit windows: pace, forecast, and the heavy-model share of their API-equivalent cost', options: { json: { type: 'boolean', description: 'Return JSON' } }, async run(i) {
       const r = await api.limits({});
       if (i.options.json) return { exitCode: 0, stdout: JSON.stringify(r) };

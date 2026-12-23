@@ -573,17 +573,37 @@ describe.each(LANGS)("settings (%s)", (lang) => {
       settings: { ...settingsFor(lang), contextWatchTokens: 300000, includeOutsideBb: false },
       rpc: { "config.set": () => ({ ok: true }), status: () => ({ sources: [], degradedThreads: 0, disk: { bytes: 0, pages: 0, freePages: 0, rows: {} } }), prices: () => ({ version: "v1", entries: [] }) },
     });
-    const groups = lang === "en" ? ["General", "Provider limits", "Watchlist", "Savings and prices", "Data"] : ["Общие", "Лимиты провайдеров", "Под наблюдением", "Экономия и цены", "Данные"];
+    const groups = lang === "en" ? ["General", "Provider limits", "Watchlist", "Long-running session alert", "Savings and prices", "Data"] : ["Общие", "Лимиты провайдеров", "Под наблюдением", "Сигнал о долгой сессии", "Экономия и цены", "Данные"];
     for (const g of groups) expect(await slot.findByRole("heading", { name: g })).toBeTruthy();
     await waitFor(() => expect((document.getElementById("card") as HTMLElement).style.display).toBe("none")); // the empty host card goes too
     fireEvent.click(slot.getByRole("switch", { name: lang === "en" ? "Count usage outside bb" : "Учитывать использование вне bb" }));
     const threshold = slot.getByLabelText(lang === "en" ? "Context threshold, tokens" : "Порог контекста, токенов");
     fireEvent.change(threshold, { target: { value: "400000" } });
     fireEvent.blur(threshold);
+    const minutes = slot.getByLabelText(lang === "en" ? "Turn running longer than, minutes" : "Ход идёт дольше, минут");
+    fireEvent.change(minutes, { target: { value: "45" } });
+    fireEvent.blur(minutes);
     await waitFor(() => expect(slot.inspection.rpcCalls.filter((c) => c.method === "config.set").map((c) => c.input)).toEqual([
-      { key: "includeOutsideBb", value: true }, { key: "contextWatchTokens", value: 400000 },
+      { key: "includeOutsideBb", value: true }, { key: "contextWatchTokens", value: 400000 }, { key: "alertActiveMinutes", value: 45 },
     ]));
     native.remove();
+  });
+
+  it.each(lang === "en" ? ["Turn running longer than, minutes", "Context at least, tokens"] : ["Ход идёт дольше, минут", "Контекст не меньше, токенов"])("keeps the saved threshold when %s is cleared, and saves an explicit 0", async (label) => {
+    const app = await loadPluginApp(() => import("./app"));
+    const slot = renderSlot(app.settingsSections![0]!, {}, {
+      settings: settingsFor(lang),
+      rpc: { "config.set": () => ({ ok: true }), status: () => ({ sources: [], degradedThreads: 0, disk: { bytes: 0, pages: 0, freePages: 0, rows: {} } }), prices: () => ({ version: "v1", entries: [] }) },
+    });
+    const field = (await slot.findByLabelText(label)) as HTMLInputElement;
+    const saved = field.value;
+    const writes = () => slot.inspection.rpcCalls.filter((c) => c.method === "config.set").map((c) => (c.input as { value: unknown }).value);
+    fireEvent.change(field, { target: { value: "" } });
+    fireEvent.blur(field);
+    expect(field.value).toBe(saved);
+    fireEvent.change(field, { target: { value: "0" } });
+    fireEvent.blur(field);
+    await waitFor(() => expect(writes()).toEqual([0]));
   });
 
   it("renders sources and saves or resets a price override", async () => {

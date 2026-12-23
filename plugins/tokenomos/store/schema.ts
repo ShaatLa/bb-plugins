@@ -232,5 +232,12 @@ export const MIGRATIONS: string[] = [
   `CREATE TABLE context_cleared(thread_id TEXT PRIMARY KEY,at INTEGER NOT NULL) STRICT`,
   // Codex writes a compaction's token record before that turn's turn_context; such calls wait here for their model.
   `CREATE INDEX usage_raw_unknown_turn ON usage_raw(turn_id) WHERE model='unknown'`,
-
+  // Long-running session alert: criteria that hold now, episodes with their push outcome, owner waits and the journal.
+  `CREATE TABLE alert_latch(thread_id TEXT NOT NULL,criterion TEXT NOT NULL,opened_at INTEGER NOT NULL,run_seq INTEGER NOT NULL DEFAULT 0,value INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(thread_id,criterion)) STRICT`,
+  `CREATE TABLE alert_episode(id INTEGER PRIMARY KEY,thread_id TEXT NOT NULL,opened_at INTEGER NOT NULL,closed_at INTEGER NOT NULL DEFAULT 0,delivery TEXT NOT NULL,recipient TEXT NOT NULL DEFAULT '',sent_title TEXT NOT NULL DEFAULT '',sent_body TEXT NOT NULL DEFAULT '',error TEXT NOT NULL DEFAULT '',delivered_at INTEGER NOT NULL DEFAULT 0) STRICT`,
+  `CREATE INDEX alert_episode_open ON alert_episode(thread_id) WHERE closed_at=0`,
+  `CREATE TABLE alert_wait(thread_id TEXT NOT NULL PRIMARY KEY,run_seq INTEGER NOT NULL,waited_ms INTEGER NOT NULL DEFAULT 0,since INTEGER NOT NULL DEFAULT 0) STRICT`,
+  `CREATE TABLE alert_log(id INTEGER PRIMARY KEY,episode_id INTEGER NOT NULL,at INTEGER NOT NULL,thread_id TEXT NOT NULL,title TEXT NOT NULL DEFAULT '',criterion TEXT NOT NULL,value INTEGER NOT NULL,threshold INTEGER NOT NULL,in_push INTEGER NOT NULL DEFAULT 0,carried_at INTEGER NOT NULL DEFAULT 0) STRICT`,
+  `CREATE INDEX alert_log_at ON alert_log(at)`,
+  `CREATE INDEX alert_log_episode ON alert_log(episode_id)`,
 ];

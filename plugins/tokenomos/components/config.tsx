@@ -17,6 +17,7 @@ const GROUPS = [
   { id: "general", keys: ["language", "defaultGrouping"] },
   { id: "limits", keys: ["heavyTargetPercent", "heavyModels"] },
   { id: "watchlist", keys: ["contextWatchTokens"] },
+  { id: "alerts", keys: ["alertActiveMinutes", "alertContextTokens", "alertRecipient"] },
   { id: "savings", keys: ["referenceModel", "priceOverrides"] },
   { id: "data", keys: ["includeOutsideBb", "rawRetentionDays", "rollupRetentionDays"] },
 ] as const satisfies readonly { id: string; keys: readonly SettingKey[] }[];
@@ -32,6 +33,8 @@ function Field({ k, value, save, options }: { k: SettingKey; value: Value | unde
   const label = t(`cfg.${k}.label`), hint = t(`cfg.${k}.hint`);
   const commit = () => {
     if (draft === String(shown)) return;
+    // A cleared alert threshold is not a zero: turning a criterion off takes an explicit 0.
+    if ((k === "alertActiveMinutes" || k === "alertContextTokens") && !draft.trim()) return setDraft(String(shown));
     const next = def.type === "number" ? Number(draft) : draft;
     void save(k, next).then((ok) => { if (!ok) setDraft(String(shown)); });
   };
@@ -39,7 +42,7 @@ function Field({ k, value, save, options }: { k: SettingKey; value: Value | unde
   if (def.type === "boolean") control = <Switch aria-label={label} checked={Boolean(shown)} onCheckedChange={(v) => void save(k, v)} />;
   else if (options || def.type === "select") {
     // Option names follow the interface language where we have them; otherwise the declared labels.
-    const labels: Record<string, string> = k === "defaultGrouping" ? { provider: t("by.provider"), model: t("by.model") } : "experimental_optionLabels" in def ? def.experimental_optionLabels : {};
+    const labels: Record<string, string> = k === "defaultGrouping" ? { provider: t("by.provider"), model: t("by.model") } : k === "alertRecipient" ? { owner: t("cfg.alertRecipient.owner"), off: t("cfg.alertRecipient.off") } : "experimental_optionLabels" in def ? def.experimental_optionLabels : {};
     const list: Option[] = options ?? ("options" in def ? def.options.map((o) => ({ value: o, label: labels[o] ?? o })) : []);
     // The saved value stays selectable even when the current list no longer offers it.
     if (!list.some((o) => o.value === String(shown))) list.unshift({ value: String(shown), label: String(shown) });

@@ -13,6 +13,7 @@ import { createExtSource } from "./ingest/ext";
 import { createScheduler } from "./ingest/scheduler";
 import { registerRpc } from "./rpc";
 import { registerCli } from "./cli";
+import { createAlerts, journal } from "./alerts/run";
 
 export default function plugin(bb: BbPluginApi) {
   const loopDelay = monitorEventLoopDelay({ resolution: 10 });
@@ -40,7 +41,12 @@ export default function plugin(bb: BbPluginApi) {
   });
   // Defer SDK access until RPC handlers execute; the factory runs before binding.
   const sdk = new Proxy({} as import('@get-bb/plugin-sdk').PluginBbSdk, { get: (_, key) => Reflect.get(bb.sdk, key) });
-  registerCli(bb, registerRpc(bb, db, settings, sdk, () => lastMinute ?? readLoop(), scheduler.noteWatchlist));
+  registerCli(bb, registerRpc(bb, db, settings, sdk, () => lastMinute ?? readLoop(), scheduler.noteWatchlist), limit => journal(db, limit));
+
+  // Its own job, not the ingest loop: a history backfill must not delay a signal.
+  const alerts = createAlerts({ db, sdk, log: bb.log, settings });
+  bb.background.schedule("alerts", "* * * * *", () => alerts.check());
+  bb.onDispose(() => alerts.dispose());
 
   bb.background.schedule("prune", "17 4 * * *", async () => {
     const { rawRetentionDays, rollupRetentionDays } = await settings.get();
