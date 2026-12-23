@@ -2,7 +2,8 @@
 
 Compacts idle threads on providers that support compaction when their context reaches
 100,000 tokens or the configured window share (80% by default). It also compacts a thread
-near its window limit or [after a failure](#after-a-failure) before its next message.
+near its window limit, or over a [chosen token count](#compaction-metric), or
+[after a failure](#after-a-failure), before its next message.
 
 Codex checks after 25 minutes idle and skips timers delayed past 29 minutes. That leaves
 a margin before the 30-minute default cache lifetime on newer OpenAI API models. Claude
@@ -31,14 +32,52 @@ towards the provider's cache lifetime.
     plugin restart such a thread gets only the scheduled idle check.
 - The stop that ends a compaction this plugin started runs no checks, so a thread still
   over the threshold after compaction waits for a real turn before the next one.
-- Settings: on/off, the minimum context in tokens for the idle check, and the window
-  share for compacting a full thread (70–95%, default 80%, or off).
+- Settings: on/off, the minimum context in tokens for the idle check, the window
+  share for compacting a full thread (70–95%, default 80%, or off), and the
+  [compaction metric](#compaction-metric) with its token number.
 - `bb idle-compact status` lists the pending idle checks and the full or failed threads
   waiting for their next message. Its JSON `idleMinutes` field reports the default
   interval. The `pending` timestamps use the schedule for each thread.
 - A Compact button in the open thread's header compacts that thread now, on any provider,
   whatever the settings, context size or keep. It is enabled only while the thread is idle
   or failed, since bb compacts nothing else; the stop ending that compaction runs no checks.
+
+## Compaction metric
+
+The metric decides when a thread that goes idle is compacted before its next message.
+
+- **Window share** (`percent`, default): at or above the window share. With the share off,
+  nothing is compacted this way.
+- **Tokens** (`tokens`): above `thresholdTokens` (default 250,000). The window share stays
+  as a safety limit for models with a small window, 85% if the share is off. Over both
+  limits, the one that is lower in tokens is named.
+
+A change applies to the next message of a thread that is already idle. The metric changes only this check. The idle check, its window share and the failure
+compaction work as before. A thread whose context stays above the number after compaction
+is compacted again after its next real turn.
+
+The global values are the plugin settings:
+
+```
+bb plugin config idle-compact set metric tokens
+bb plugin config idle-compact set thresholdTokens 250000
+```
+
+A project can have its own metric and number, in the plugin's settings page or from the
+command line. Each is stored separately, so switching the metric keeps the number.
+`default` removes the project's value.
+
+```
+bb idle-compact config get [metric|thresholdTokens] --project proj_example
+bb idle-compact config set metric tokens --project proj_example
+bb idle-compact config set thresholdTokens default --project proj_example
+```
+
+Other plugins use the RPC methods `config.get { projectId, key? }` and
+`config.set { projectId, key, value }`; a `null` value removes the override.
+
+The plugin log names what fired (`260000 tokens > 250000` or `85.2% of the window`), and
+so does the `metric` field of a `threshold` entry in the [compaction log](#compaction-log).
 
 ## After a failure
 
@@ -166,14 +205,15 @@ Idle Compact works the same whether anything reads it.
 
 ```
 input:  { since?: number /* ms, exclusive */, after?: string /* nextCursor */, limit?: number /* 1–500, default 100 */ }
-output: { items: { id, threadId, at, trigger: "idle" | "threshold" | "manual" | "failure", usedTokensBefore: number | null, contextWindow: number | null }[], nextCursor?: string }
+output: { items: { id, threadId, at, trigger: "idle" | "threshold" | "manual" | "failure", usedTokensBefore: number | null, contextWindow: number | null, metric?: "percent" | "tokens" }[], nextCursor?: string }
 ```
 
 - An entry means the server accepted the compaction, and is written then (`at`, ms). A
   refused call writes none; an accepted compaction whose turn later fails stays listed, and
   the plugin log has the outcome. Compactions started by anything else are not logged.
-- `trigger` is `idle` for the scheduled idle check, `threshold` for compacting by window share
-  before the next message, `failure` for compacting a failed thread before its next
+- `trigger` is `idle` for the scheduled idle check, `threshold` for compacting a full thread
+  before the next message (`metric` says whether the window share or the token number
+  fired), `failure` for compacting a failed thread before its next
   message, and `manual` for the header button and other plugins' requests.
   `usedTokensBefore` is null only for `manual` and `failure`, when bb does not know the
   context size. The size after compaction is not known
@@ -194,6 +234,7 @@ output: { items: { id, threadId, at, trigger: "idle" | "threshold" | "manual" | 
 bb idle-compact status [--json]
 bb idle-compact keep [thread-id]      # exempt a thread
 bb idle-compact release [thread-id]   # undo keep
+bb idle-compact config get|set ... --project <id>   # see Compaction metric
 ```
 
 Keep exempts a thread from every automatic compaction (while idle, before the next message,

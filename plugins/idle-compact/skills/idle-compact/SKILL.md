@@ -16,6 +16,13 @@ compacted context, or at the provider's idle check if no message comes. A full t
 still read a child's final report with `bb thread output` (a compaction empties it). A
 failed compaction is not retried until the context changes.
 
+The metric for that compaction before the next message is `percent` (the window share,
+default) or `tokens`: above `thresholdTokens` (250,000 by default), with the window share
+kept as a safety limit for small windows (85% if the share is off). The idle and failure
+compactions do not change. Global values: `bb plugin config idle-compact set metric tokens`,
+`bb plugin config idle-compact set thresholdTokens 250000`. A project can override either
+one: see `config` below. The log and `compactions.list` (`metric`) say which one fired.
+
 After a failure, the next eligible message waits for compaction when the thread has reached
 both its provider's idle delay and the configured minimum context size. A nearly full thread
 still qualifies at its configured window share. Age counts from the last confirmed provider
@@ -46,6 +53,10 @@ when the thread stops, before its next message. Agents compact a thread with `bb
 compact` instead.
 
 Commands:
+- `bb idle-compact config get [metric|thresholdTokens] --project <id>` and `bb idle-compact
+  config set <key> <value|default> --project <id>`: a project's own metric and token number,
+  for example `bb idle-compact config set metric tokens --project proj_example`. `default`
+  returns to the global value. Also in the plugin's settings page.
 - `bb idle-compact status [--json]`: settings, threads due for compaction and when, full
   and failed threads waiting for their next message, and kept threads.
 - `bb idle-compact keep [thread-id]`: exempt the thread from every automatic compaction

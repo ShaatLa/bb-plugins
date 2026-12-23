@@ -37,12 +37,18 @@ async function setup({ used = 250_000 as number | null, window = 1_000_000, prov
     get: async ({ threadId }: { threadId: string }) => {
       if (threadId === "thr_missing") throw Object.assign(new Error("Thread not found"), { status: 404 });
       if (getError) throw getError;
-      return makeThreadResponse({ id: threadId, status: state.status, providerId: state.provider, archivedAt: state.archivedAt } as any);
+      return makeThreadResponse({ id: threadId, projectId: "proj_a", status: state.status, providerId: state.provider, archivedAt: state.archivedAt } as any);
     },
     timeline: async () => (await state.timeline, { contextWindowUsage: { usedTokens: state.used, modelContextWindow: window, estimated: true } }) as any,
     compact,
     events: { list: listEvents },
     queuedMessages: { list: listQueue },
+  }, projects: {
+    get: async ({ projectId }: { projectId: string }) => {
+      if (projectId === "proj_missing") throw Object.assign(new Error("Project not found"), { status: 404 });
+      return { id: projectId };
+    },
+    list: async () => [{ id: "proj_a", name: "Alpha" }, { id: "proj_b", name: "Beta" }],
   } } as any });
   for (const [key, value] of seed) await host.bb.storage.kv.set(key, value as never);
   await plugin(host.bb, now);
@@ -1338,7 +1344,7 @@ it.each([
   expect(await h.send()).toEqual({ action: "proceed" });
   await h.advance(IDLE_MS);
   expect(h.compact).toHaveBeenCalledTimes(1);
-  expect((await h.host.harness.behavior.callRpc("compactions.list", {}) as any).items).toEqual([expect.objectContaining({ trigger: "threshold", usedTokensBefore: 800_000 })]);
+  expect((await h.host.harness.behavior.callRpc("compactions.list", {}) as any).items).toEqual([expect.objectContaining({ trigger: "threshold", metric: "percent", usedTokensBefore: 800_000 })]);
 });
 
 it("does not compact at the next message when keep is applied while that compaction reads the usage, and releases the message", async () => {
@@ -1476,7 +1482,7 @@ it("logs the compactions it made for compactions.list, pages them, and prunes en
   const { items, nextCursor } = await list({});
   expect(nextCursor).toBeUndefined();
   expect(items).toEqual([
-    { id: `${String(t0).padStart(15, "0")}:${String(t0).padStart(15, "0")}:thr_a`, threadId: "thr_a", at: t0, trigger: "threshold", usedTokensBefore: 900_000, contextWindow: 1_000_000 },
+    { id: `${String(t0).padStart(15, "0")}:${String(t0).padStart(15, "0")}:thr_a`, threadId: "thr_a", at: t0, trigger: "threshold", usedTokensBefore: 900_000, contextWindow: 1_000_000, metric: "percent" },
     expect.objectContaining({ at: t0 + IDLE_MS, trigger: "idle", usedTokensBefore: 300_000 }),
   ]);
   const page = await list({ limit: 1 });
@@ -1805,4 +1811,131 @@ it("refuses to compact or queue an archived thread", async () => {
   await expect(rpc("compact", { threadId: "thr_a", queue: true })).rejects.toThrow(/archived/);
   expect(h.compact).not.toHaveBeenCalled();
   expect(await rpc("compactState", { threadId: "thr_a" })).toEqual({ queued: false, running: false });
+});
+
+describe("token metric", () => {
+  type Harness = Awaited<ReturnType<typeof setup>>;
+  const cli = (h: Harness, ...argv: string[]) => h.host.harness.behavior.runCli(argv);
+  const rpc = (h: Harness, method: string, input: object) => h.host.harness.behavior.callRpc(method, input) as Promise<any>;
+  const tokens = async (h: Harness, settings: Record<string, string | number> = {}) => h.host.harness.setSettings({ metric: "tokens", thresholdTokens: 250_000, thresholdPercent: "85", ...settings });
+  const stop = async (h: Harness) => { await h.emit("thread.idle"); await h.advance(0); };
+  const marked = async (h: Harness) => (await status(h)).beforeNextMessage;
+
+  it("compacts a thread over the token number before its next message and names the metric", async () => {
+    const h = await setup({ used: 260_000 });
+    const info = vi.spyOn(h.host.bb.log, "info");
+    await tokens(h);
+    await stop(h);
+    expect(info).toHaveBeenCalledWith("Compact thr_a: 260000 tokens > 250000; compacting before its next message, or after 50 min idle");
+    expect(await h.send()).toMatchObject({ action: "wait" });
+    expect(info).toHaveBeenCalledWith("Compact thr_a: 260000 tokens > 250000; compacting before its next message");
+    expect(h.compact).toHaveBeenCalledOnce();
+    expect((await rpc(h, "compactions.list", {})).items).toEqual([expect.objectContaining({ trigger: "threshold", metric: "tokens", usedTokensBefore: 260_000 })]);
+  });
+
+  it.each([
+    ["at the token number", 250_000, false],
+    ["kept", 260_000, true],
+  ] as const)("leaves a thread %s alone before its next message", async (_name, used, keep) => {
+    const h = await setup({ used });
+    await tokens(h);
+    if (keep) await cli(h, "keep", "thr_a");
+    await stop(h);
+    expect(await h.send()).toEqual({ action: "proceed" });
+    expect(h.compact).not.toHaveBeenCalled();
+  });
+
+  it("leaves the same thread alone under the window-share metric", async () => {
+    const h = await setup({ used: 260_000 });
+    await tokens(h, { metric: "percent" });
+    await stop(h);
+    expect(await h.send()).toEqual({ action: "proceed" });
+    expect(h.compact).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["a small window, below the token number", 200_000, 171_000, "85", "percent", "85.5% of the window"],
+    ["a small window with the share off", 200_000, 171_000, "off", "percent", "85.5% of the window"],
+    ["both limits, the token number lower", 1_000_000, 900_000, "85", "tokens", "900000 tokens > 250000"],
+    ["both limits, the share lower", 272_000, 260_000, "85", "percent", "95.6% of the window"],
+  ] as const)("compacts by the limit reached first: %s", async (_name, window, used, thresholdPercent, metric, line) => {
+    const h = await setup({ used, window });
+    const info = vi.spyOn(h.host.bb.log, "info");
+    await tokens(h, { thresholdPercent });
+    await stop(h); await h.send();
+    expect(info).toHaveBeenCalledWith(`Compact thr_a: ${line}; compacting before its next message`);
+    expect((await rpc(h, "compactions.list", {})).items).toEqual([expect.objectContaining({ metric })]);
+  });
+
+  it.each(["85", "off"])("applies a metric switched after the stop to the next message (share %s)", async thresholdPercent => {
+    const h = await setup({ used: 260_000 });
+    await h.host.harness.setSettings({ thresholdPercent });
+    await stop(h);
+    expect(await marked(h)).toEqual([]);
+    await cli(h, "config", "set", "metric", "tokens", "--project", "proj_a");
+    expect(await marked(h)).toEqual(["thr_a"]);
+    expect(await h.send()).toMatchObject({ action: "wait" });
+    expect(h.compact).toHaveBeenCalledOnce();
+  });
+
+  it("keeps 85% as the safety limit when the window share is off", async () => {
+    const h = await setup({ used: 169_000, window: 200_000 });
+    await tokens(h, { thresholdPercent: "off" });
+    await stop(h);
+    expect(await marked(h)).toEqual([]);
+  });
+
+  it("follows a project's own metric and number over the global ones", async () => {
+    const h = await setup({ used: 260_000 });
+    await stop(h);
+    expect(await marked(h)).toEqual([]); // global: window share
+    expect(await cli(h, "config", "set", "metric", "tokens", "--project", "proj_a")).toMatchObject({ exitCode: 0, stdout: "metric: tokens" });
+    await h.emit("thread.active"); await stop(h);
+    expect(await marked(h)).toEqual(["thr_a"]); // global number, 250000
+    await rpc(h, "config.set", { projectId: "proj_a", key: "thresholdTokens", value: 300_000 });
+    expect(await h.send()).toEqual({ action: "proceed" }); // raised since the stop
+    await h.emit("thread.active"); await stop(h);
+    expect(await marked(h)).toEqual([]);
+    await h.host.harness.setSettings({ metric: "tokens" });
+    await rpc(h, "config.set", { projectId: "proj_a", key: "thresholdTokens", value: null });
+    await rpc(h, "config.set", { projectId: "proj_a", key: "metric", value: "percent" });
+    await h.emit("thread.active"); await stop(h);
+    expect(await marked(h)).toEqual([]);
+    await cli(h, "config", "set", "metric", "default", "--project", "proj_a");
+    await h.emit("thread.active"); await stop(h);
+    expect(await marked(h)).toEqual(["thr_a"]);
+    expect(h.compact).not.toHaveBeenCalled();
+  });
+
+  it("keeps each project number across metric switches and a restart", async () => {
+    const h = await setup();
+    await rpc(h, "config.set", { projectId: "proj_a", key: "thresholdTokens", value: 300_000 });
+    for (const value of ["tokens", "percent", "tokens"]) await rpc(h, "config.set", { projectId: "proj_a", key: "metric", value });
+    const next = await h.host.harness.lifecycle.reload(bb => plugin(bb, h.now));
+    cleanups.push(() => next.harness.lifecycle.dispose());
+    const restarted = { ...h, host: next };
+    expect(await rpc(restarted, "config.get", { projectId: "proj_a" })).toEqual({ metric: "tokens", thresholdTokens: 300_000 });
+    expect(await rpc(restarted, "config.get", { projectId: "proj_a", key: "thresholdTokens" })).toEqual({ thresholdTokens: 300_000 });
+    expect(await rpc(restarted, "projects.list", {})).toEqual({ items: [{ id: "proj_a", name: "Alpha", metric: "tokens", thresholdTokens: 300_000 }, { id: "proj_b", name: "Beta" }] });
+    expect(JSON.parse((await cli(restarted, "config", "get", "--project", "proj_b", "--json")).stdout!)).toEqual({ metric: null, thresholdTokens: null });
+  });
+
+  it.each([
+    [["set", "metric", "cost", "--project", "proj_a"], /expected percent, tokens or default/],
+    [["set", "thresholdTokens", "0", "--project", "proj_a"], /whole number of tokens above 0/],
+    [["set", "thresholdTokens", "2.5", "--project", "proj_a"], /whole number of tokens above 0/],
+    [["set", "metric", "tokens", "--project", "proj_missing"], /proj_missing: Project not found/],
+    [["set", "metric", "tokens"], /Usage:/],
+    [["get", "enabled", "--project", "proj_a"], /Usage:/],
+  ])("refuses config %j", async (args, stderr) => {
+    const h = await setup();
+    expect(await cli(h, "config", ...args)).toMatchObject({ exitCode: 1, stderr: expect.stringMatching(stderr) });
+    expect(await h.host.bb.storage.kv.list("project:")).toEqual([]);
+  });
+
+  it("names the global metric and its number in status", async () => {
+    const h = await setup();
+    await tokens(h);
+    expect((await cli(h, "status")).stdout).toContain("compacts a full thread from: more than 250000 tokens or 85% of the window, before its next message");
+  });
 });
