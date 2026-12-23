@@ -3352,6 +3352,7 @@ export function registerTasksCli(
                   planning,
                   ...(planning !== "off" ? { planWarning: planAdvisory(taskPlan, planningRequired(project) && task.type !== "epic") } : {}),
                   contextPack,
+                  ...(withPlan ? { defectReport: defectReport(bb.storage.database(), task.id) } : {}),
                   plan: taskPlan ? { version: taskPlan.version, state: taskPlan.state, approvedVersion: taskPlan.approvedVersion, approvedAt: taskPlan.approvedAt, scopeChangedAt: taskPlan.scopeChangedAt, firstApprovedVersion: taskPlan.firstApprovedVersion, reviewer: taskPlan.reviewer, review: { paused: taskPlan.paused }, noteCounts: taskPlan.noteCounts, updatedAt: taskPlan.updatedAt, updatedBy: taskPlan.updatedBy.name, ...(withPlan ? { body: taskPlan.requested.body } : {}) } : null,
                   project: machineProject,
                   labels,
@@ -5104,3 +5105,4 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
     run: (argv, ctx) => cli.run(asksForSchedule(argv) ? ["schedule", ...(argv.includes("--json") ? ["--json"] : [])] : argv, ctx),
   });
 }
+import { defectReport } from "../pipeline/defect";

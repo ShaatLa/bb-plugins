@@ -219,7 +219,12 @@ export function queueNewTask(db: Database, taskId: string, actor: string): Queue
   return add(db, { taskId, start: true, actor }, true);
 }
 
-function add(db: Database, input: { taskId: string; threadId?: string | undefined; start?: boolean | undefined; position?: number | undefined; actor: string }, creating: boolean): QueueResult {
+/** Work Board returns a card to the leadless queue after an internally authorized transition. */
+export function queueReturnToPlanning(db: Database, taskId: string): QueueResult {
+  return add(db, { taskId, start: true, actor: "Work Board" }, true);
+}
+
+function add(db: Database, input: { taskId: string; threadId?: string | undefined; start?: boolean | undefined; position?: number | undefined; actor: string }, internal: boolean): QueueResult {
   return db.transaction((): QueueResult => {
     if (Boolean(input.start) === Boolean(input.threadId)) throw new Error("Name a lead thread or no lead (start), exactly one");
     const owner = input.start ? START_QUEUE : input.threadId!;
@@ -227,7 +232,7 @@ function add(db: Database, input: { taskId: string; threadId?: string | undefine
     const zone = zoneOf(db, task.project_id);
     if (task.archived_at) throw new Error(`${task.key} is archived`);
     if (queuePhase(zone, task.status) === "closed") throw new Error(`${task.key} is already closed`);
-    if (!creating) assertMayEdit(db, task.project_id, owner, input.actor);
+    if (!internal) assertMayEdit(db, task.project_id, owner, input.actor);
     assertQueueOn(db, task.project_id);
     const existing = rowOf(db, task.id);
     if (existing) throw new Error(`${task.key} is already queued #${existing.position} ${existing.thread_id === START_QUEUE ? "with" : "for"} ${ownerName(existing.thread_id)}; move or remove it first`);

@@ -26,6 +26,7 @@ import { registerSessionRoleAuthorizeTool } from "./session-roles/tool";
 import { registerDecisionAuthorizeTool } from "./decision/tool";
 import { registerPlanExemptionAuthorizeTool } from "./plan-exemption/tool";
 import { registerTriageTool } from "./triage/tool";
+import { registerPlanDefectTool } from "./pipeline/defect";
 import { TASK_LINK_INSTRUCTIONS } from "./shared/task-link";
 import { registerMentions } from "./mentions";
 import { planDebtService } from "./plan-debt/service";
@@ -107,6 +108,7 @@ export default async function plugin(bb: BbPluginApi) {
   registerCreatedCardTools(bb, store);
   registerPlanExemptionAuthorizeTool(bb, store);
   registerTriageTool(bb, store);
+  registerPlanDefectTool(bb, store);
   gitSyncService(bb, store).registerManagerTool();
   configureAgents(bb);
   // Read when a provider session starts, so only threads started or resumed after install see it.

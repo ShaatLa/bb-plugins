@@ -114,6 +114,7 @@ export const MIGRATIONS: readonly Migration[] = [
      share REAL,
      usual REAL
    );`,
+  `ALTER TABLE task_triage ADD COLUMN defect_comment_id TEXT REFERENCES comments(id) ON DELETE SET NULL;`,
 ];
 
 /** Initialize a fresh database or open one already upgraded through 0.229.1. */

@@ -17,6 +17,7 @@ type Link = {
   live_status: TaskThreadLiveStatus;
   link_origin: LinkOrigin | null;
   created_for_task: number;
+  historical_lead: number;
 };
 
 type Resolution =
@@ -35,7 +36,7 @@ function assignment(db: Database, taskId: string) {
     "SELECT p.prefix || '-' || t.number AS key, t.project_id FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=?",
   ).get(taskId);
   const links = db.prepare<[string], Link>(
-    "SELECT thread_id,id,updated_at,title,live_status,link_origin,created_for_task FROM task_threads WHERE task_id=? ORDER BY thread_id",
+    "SELECT thread_id,id,updated_at,title,live_status,link_origin,created_for_task,historical_lead FROM task_threads WHERE task_id=? ORDER BY thread_id",
   ).all(taskId);
   const priorHolders = db.prepare<[string], { thread_id: string }>(
     "SELECT DISTINCT thread_id FROM comments WHERE task_id=? AND kind='system' AND thread_id IS NOT NULL AND body LIKE 'Thread attached:%' ORDER BY thread_id",
@@ -126,7 +127,7 @@ export async function resolveCardExecutor(bb: BbPluginApi, taskId: string, { liv
     if (!current()) return { kind: "unknown" };
     const ancestors = new Set(members.flatMap(member => typeof member.ancestor === "string" ? [member.ancestor] : []));
     const roots = members.filter(({ link, ancestor, thread }) =>
-      link.link_origin !== "parent" && typeof ancestor !== "string" && !reviewers.has(link.thread_id) && !steps.has(link.thread_id) &&
+      link.link_origin !== "parent" && !link.historical_lead && typeof ancestor !== "string" && !reviewers.has(link.thread_id) && !steps.has(link.thread_id) &&
       (!liveOnly || (thread && isLiveExecutorThread(thread))));
     const workRoots = roots.filter(({ link, thread }) =>
       !reviewTitle(thread?.title ?? link.title, key) && !reviewTitle(link.title, key));

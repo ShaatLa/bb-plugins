@@ -14,6 +14,7 @@ import { setTriageEnabled, writeTriage } from "../triage/store";
 import type { PlanAuthor, TaskQuestion } from "../shared/contract";
 import { advancePipelines } from "./advance";
 import { decomposeCard } from "./decompose";
+import { registerPlanDefectTool } from "./defect";
 
 const owner: PlanAuthor = { kind: "person", name: "You", threadId: null };
 const agent = (threadId: string): PlanAuthor => ({ kind: "agent", name: "Agent", threadId });
@@ -704,5 +705,83 @@ describe("Decomposed", () => {
     expect(() => split(f)).toThrow(/subtask/i);
     expect(f.queuedRow()).toBeDefined();
     expect(f.store.tasks.getTask(f.task.id)!.type).not.toBe("epic");
+  });
+});
+
+describe("development plan defects", () => {
+  it.each(["lead", "review"])("returns from %s to a fresh planner and critic", async (reporter) => {
+    const f = await setup();
+    await f.toReview();
+    await f.reject();
+    await f.savePlan();
+    f.db.prepare("UPDATE task_plan_notes SET state='resolved' WHERE task_id=?").run(f.task.id);
+    await f.tick(2);
+    await f.approve();
+    await f.tick(3);
+    const lead = f.thread("lead"), reviewer = "thr_code_review", impl = "thr_implementation";
+    f.hosts.set(reviewer, { parent: lead, status: "active" });
+    f.hosts.set(impl, { parent: lead, status: "active" });
+    for (const [threadId, role] of [[reviewer, "review"], [impl, "impl"]] as const) {
+      f.store.tasks.upsertTaskThread({ taskId: f.task.id, threadId, title: `${f.task.key} ${role}: work`, presetName: "Agent", liveStatus: "working", linkOrigin: "manual" });
+      f.db.prepare("UPDATE task_threads SET role=? WHERE task_id=? AND thread_id=?").run(role, f.task.id, threadId);
+    }
+    f.harness.sdk.stub("threads.list", async () => { throw new Error("child listing unavailable"); });
+    const stopped: string[] = [];
+    f.harness.sdk.stub("threads.stop", async ({ threadId }: { threadId: string }) => { stopped.push(threadId); f.end(threadId); return { ok: true }; });
+    registerPlanDefectTool(f.bb, f.store);
+    const call = (caller: string, version = 2) => f.harness.callAgentTool("work_board_report_plan_defect", { key: f.task.key, version, missed: "Missing contract", failure: "The transition fails" }, { threadId: caller } as never);
+    expect(await call("thr_other")).toMatchObject({ isError: true });
+    expect(await call(lead, 1)).toMatchObject({ isError: true });
+    const response = await call(reporter === "lead" ? lead : reviewer);
+    expect((response as { isError?: boolean }).isError, JSON.stringify(response)).toBeFalsy();
+    expect(stopped.sort()).toEqual([lead, impl].sort());
+    expect(f.status(f.task)).toBe("planning");
+    expect(f.planVersion()).toEqual({ version: 2, state: "changes_requested" });
+    expect(f.queuedRow()).toMatchObject({ thread_id: START_QUEUE });
+    expect(f.store.tasks.listTaskThreads(f.task.id).find(x => x.threadId === lead)).toMatchObject({ historicalLead: true });
+    const show = await f.harness.runCli(["show", f.task.key, "--with-plan", "--json"]);
+    expect(show.exitCode, show.stderr).toBe(0);
+    const data = JSON.parse(show.stdout);
+    expect(data.contextPack.pack).toEqual(pack);
+    expect(data.defectReport.text).toContain("Missing contract");
+    expect(data.defectReport.text).toContain("The transition fails");
+    await f.tick(3);
+    expect(f.roles().filter(role => role === "planner")).toHaveLength(2);
+    expect(f.queuedRow()).toMatchObject({ thread_id: START_QUEUE });
+    expect(f.sendBodies(f.thread("planner")).join("\n")).toContain("--kind defect");
+    await f.savePlan();
+    f.end(f.thread("planner"));
+    await f.tick(3);
+    expect(f.planVersion()).toEqual({ version: 3, state: "in_review" });
+    expect(f.roles().filter(role => role === "critic")).toHaveLength(2);
+  });
+
+  it("holds an exhausted plan until the owner's decision and resumes with a new planner", async () => {
+    const f = await setup();
+    await f.toReview();
+    await f.reject();
+    await f.savePlan();
+    f.db.prepare("UPDATE task_plan_notes SET state='resolved' WHERE task_id=?").run(f.task.id);
+    await f.tick(2);
+    await f.reject();
+    await f.savePlan();
+    f.db.prepare("UPDATE task_plan_notes SET state='resolved' WHERE task_id=?").run(f.task.id);
+    await f.tick(2);
+    await f.approve();
+    await f.tick(3);
+    const lead = f.thread("lead");
+    f.harness.sdk.stub("threads.stop", async ({ threadId }: { threadId: string }) => { f.end(threadId); return { ok: true }; });
+    registerPlanDefectTool(f.bb, f.store);
+    const result = await f.harness.callAgentTool("work_board_report_plan_defect", { key: f.task.key, version: 3, missed: "Missing contract", failure: "Transition fails" }, { threadId: lead } as never);
+    expect((result as { isError?: boolean }).isError, JSON.stringify(result)).toBeFalsy();
+    expect(await f.open()).toHaveLength(1);
+    await f.tick(3);
+    expect(f.roles().filter(role => role === "planner")).toHaveLength(1);
+    expect(f.planVersion()).toEqual({ version: 3, state: "changes_requested" });
+    await f.answer();
+    await f.tick(3);
+    expect(f.roles().filter(role => role === "planner")).toHaveLength(2);
+    await f.savePlan();
+    expect(f.planVersion()).toEqual({ version: 4, state: "draft" });
   });
 });

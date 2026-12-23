@@ -41,6 +41,11 @@ function setRole(db: Database, task: Pick<Task, "id">, threadId: string, role: s
   db.prepare<[string | null, number, string, string]>("UPDATE task_threads SET role = ?, historical_lead = ? WHERE task_id = ? AND thread_id = ?").run(role, historical, task.id, threadId);
 }
 
+/** Keep the former lead's link while revoking its active role's grants. */
+export function retireLead(db: Database, taskId: string, threadId: string): void {
+  setRole(db, { id: taskId }, threadId, LEAD_ROLE, 1);
+}
+
 /**
  * Write a role. A lead takes the card's one current-lead slot: the incumbent, whatever its session is doing, is marked a former lead
  * (it keeps the role) and the transfer is logged on the card, all in the caller's transaction. The partial unique index backs the invariant.

@@ -14,6 +14,7 @@ import { errorMessage } from "../shared/errors";
 import { isClosedStatus } from "../shared/workflow-policy";
 import { deliverReport } from "../steer";
 import { createStructuredStore } from "../structured/store";
+import { defectReport } from "./defect";
 import { awaitsCritic, BLOCKED_ON_QUESTION, discoveryPack, markBlocked, nextStep, openQuestion, pipelineRun, planState, runPlanSaver, splitChosen, stepOf, stepStarts, type Run, type StepStart } from "./state";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
@@ -86,6 +87,7 @@ function plannerBrief(db: Database, task: Task): string {
     `Planning pipeline, ${key}.`,
     ...(splitChosen(db, task.id) ? ["The owner chose to split this card: decompose it instead of revising the plan."] : []),
     ...(plan?.state === "changes_requested" ? [`Plan v${plan.version} has changes requested: read them with \`bb work-board plan notes ${key} --all\` and revise it.`] : []),
+    ...(defectReport(db, task.id) ? [`A development plan defect was reported. Read defectReport in \`bb work-board show ${key} --with-plan --json\` and save the revision against v${plan?.version} with \`--kind defect\`.`] : []),
     "Save the plan and end your turn; Work Board sends it to the critic. After an owner's answer, save a new version even if only a detail changes.",
     `Ask questions on the card with \`bb work-board question add ${key} --kind decision\`, then end your turn: an answer starts a new planning session.`,
     `If the card is too large for one plan, split it instead: write a JSON file [{"title":"…","description":"…","dod":["…"],"dependsOn":[0]}] with 2 to 4 subcards (dependsOn holds indexes in that array) and run \`bb work-board plan decompose ${key} --file PATH\`.`,
