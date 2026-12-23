@@ -513,7 +513,7 @@ function PlanningBlock({ project, updater }: { project: Project; updater: Projec
         hint="Whether tasks use plans and their review."
         details={<>
           <p>Off hides plans for this project (existing plans are kept). Optional turns on plans and their review. Required keeps a task out of the statuses below until its plan is approved; epics are exempt.</p>
-          <p>Only you change the planning mode and the statuses that need an approved plan; agents cannot.</p>
+          <p>You or the project manager, with a one-use authorization, change the planning mode and the statuses that need an approved plan; other agents cannot.</p>
         </>} />
       {planning === "required" ? (
         <div className="space-y-2" data-testid="plan-gated-statuses">
@@ -569,7 +569,7 @@ function PlanningBlock({ project, updater }: { project: Project; updater: Projec
           hint="Executor, designer and QA starts wait until you press Approve on the current Overview."
           details={<>
             <p>With this on, a card with an approved plan starts executor, designer and QA sessions only after you press Approve on its current Overview. Planning, review and scout sessions are not held, so they can prepare the Overview.</p>
-            <p>A scope change or an edit without Plan freeze needs a new Overview and a new Approve. A frozen-plan defect fix keeps your Approve. The wait has no expiry. Cards on the plan exemption fast path are not held. Off by default; only you change it.</p>
+            <p>A scope change or an edit without Plan freeze needs a new Overview and a new Approve. A frozen-plan defect fix keeps your Approve. The wait has no expiry. Cards on the plan exemption fast path are not held. Off by default; you or the project manager change it.</p>
           </>} />
       ) : null}
       {planning === "required" ? (
@@ -578,7 +578,7 @@ function PlanningBlock({ project, updater }: { project: Project; updater: Projec
           hint="Who may let a card without a plan start work."
           details={<>
             <p>A card with an exemption can enter any open status requiring an approved plan without one; closed statuses are excluded. The first plan saved on the card ends its exemption.</p>
-            <p>The manager (or the card's active lead) records it with a reason, and it shows on the card and in its history. Nobody keeps every card on the plan requirement. Only you change this setting.</p>
+            <p>The manager (or the card's active lead) records it with a reason, and it shows on the card and in its history. Nobody keeps every card on the plan requirement. You or the project manager change this setting.</p>
           </>} />
       ) : null}
       {planning !== "off" ? (

@@ -9,7 +9,6 @@ export const ACTIVE_CARD_LIMIT_CODE = "project_active_card_limit";
 export const OVER_LIMIT_ACTOR = "owner-app route (caller unverified)";
 /** The largest limit the owner can set; a bound, not a recommendation. */
 export const ACTIVE_CARD_LIMIT_MAX = 100;
-export const ACTIVE_LIMIT_OWNER_ONLY = "The active-card limit is changed by the owner in the project settings or the top bar of the board";
 export const activeCardLimitSchema = z.number().int().min(1).max(ACTIVE_CARD_LIMIT_MAX).nullable();
 
 const holderSchema = z.object({

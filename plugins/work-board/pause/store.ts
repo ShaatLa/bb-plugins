@@ -123,17 +123,19 @@ export function startSignalPause(db: Database, taskId: string, signal: "backgrou
     .run(task.project_id, taskId, task.key, at, signal, threadId, "auto", applied ? 1 : 0, until, reason, threadId);
   touchAttention(db, [taskId]);
 }
-export function setPauseMode(db: Database, projectId: string, mode: "off" | "on"): void {
+/** `authorize` runs first inside the write transaction and names who the change is recorded as (the owner without it). */
+export function setPauseMode(db: Database, projectId: string, mode: "off" | "on", authorize?: () => string): void {
   db.transaction(() => {
+    const actor = authorize?.() ?? "owner";
     const previous = db.prepare<[string], { mode: string }>("SELECT mode FROM pause_modes WHERE project_id=?").get(projectId)?.mode ?? "off";
     if (previous === mode) return;
     const ids = db.prepare<[string], { task_id: string }>("SELECT DISTINCT x.task_id FROM task_pauses x JOIN tasks t ON t.id=x.task_id WHERE t.project_id=? AND x.source='auto'").all(projectId);
-    for (const { task_id } of ids) endPauses(db, task_id, "mode_change", "owner", { autoOnly: true });
+    for (const { task_id } of ids) endPauses(db, task_id, "mode_change", actor, { autoOnly: true });
     db.prepare<[string]>("DELETE FROM pause_latches WHERE task_id IN (SELECT id FROM tasks WHERE project_id=?)").run(projectId);
     const at = new Date().toISOString();
     db.prepare<[string, string, string]>("INSERT INTO pause_modes(project_id,mode,changed_at) VALUES (?,?,?) ON CONFLICT(project_id) DO UPDATE SET mode=excluded.mode,changed_at=excluded.changed_at").run(projectId, mode, at);
     transitionExecutors(db, projectId);
-    db.prepare<[string, string, string]>("INSERT INTO pause_log(project_id,at,event,detail) VALUES (?,?,'mode',?)").run(projectId, at, JSON.stringify({ previous, mode }));
+    db.prepare<[string, string, string]>("INSERT INTO pause_log(project_id,at,event,detail) VALUES (?,?,'mode',?)").run(projectId, at, JSON.stringify({ previous, mode, ...(actor === "owner" ? {} : { actor }) }));
   })();
   notifyAttentionChanged(projectId);
 }

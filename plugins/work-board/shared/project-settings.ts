@@ -12,19 +12,15 @@ export const leadIdleMinutesSchema = z.number().int().min(1).max(1440);
 export const statusNotificationsSchema = z.enum(["off", "all", "done"]);
 /**
  * How plans apply to a project; off is the default for new projects. `optional` is plans and review without any
- * refusal; `required` also keeps a card out of In progress until its plan is approved. Only the owner changes it.
+ * refusal; `required` also keeps a card out of In progress until its plan is approved. The owner or the project manager changes it.
  */
 export const planningSchema = z.enum(["off", "optional", "required"]);
-/** Who may record a plan exemption on a card: nobody (default), the project's manager, or the manager or the card's active lead. Only the owner changes it. */
+/** Who may record a plan exemption on a card: nobody (default), the project's manager, or the manager or the card's active lead. The owner or the project manager changes it. */
 export const planExemptionPolicySchema = z.enum(["off", "manager", "lead_or_manager"]);
-export const PLAN_EXEMPTION_POLICY_OWNER_ONLY = "the plan exemption policy is changed by the owner in the project settings";
 export const planningOn = (project: { planning?: string | null }) => project.planning === "optional" || project.planning === "required";
 export const planningRequired = (project: { planning?: string | null }) => project.planning === "required";
-export const planningOffMessage = (prefix: string) => `planning is off for project ${prefix}; the owner can enable it in the project settings`;
-/** Whether an executor, designer or QA start waits for the owner's Approve on the current Recap (strict planning only); only the owner turns it on or off. */
-export const RECAP_APPROVAL_OWNER_ONLY = "requiring the owner's Approve on the Overview is changed by the owner in the project settings";
-export const STRICT_PLANNING_OWNER_ONLY = "strict planning is turned off by the owner in the project settings";
-export const PLANNING_OWNER_ONLY = "planning is changed by the owner in the project settings";
+export const planningOffMessage = (prefix: string) => `planning is off for project ${prefix}; the owner or the project manager can enable it`;
+/** Whether an executor, designer or QA start waits for the owner's Approve on the current Recap (strict planning only); the owner or the project manager turns it on or off. */
 /** Automation switches of the closed-card thread handling; both default to on. */
 export const ownerLanguageSchema = z.enum(["en", "ru"]);
 export type OwnerLanguage = z.infer<typeof ownerLanguageSchema>;

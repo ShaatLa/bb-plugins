@@ -34,7 +34,7 @@ export function consumeManagerGrant<T extends ManagerOperation>(db: Database, re
   const row = db.prepare<[string], { manager: string; project_id: string; request: string; expires_at: string }>("SELECT manager,project_id,request,expires_at FROM session_role_grants WHERE digest=?").get(key);
   if (!row || row.project_id !== projectId || Date.parse(row.expires_at) <= now) throw new Error("Manager authorization is unknown, expired, used or for another project; prepare a new one");
   assertManagerGrantAuthority(db, projectId, row.manager, request.managerRevision);
-  if (row.request !== canonical(request)) throw new Error("Manager authorization was prepared for a different change; prepare a new one");
+  if (row.request !== canonical(request)) throw new Error("Manager authorization was prepared for a different change, or the current value changed since; prepare a new one");
   db.prepare("DELETE FROM session_role_grants WHERE digest=?").run(key);
   return row.manager;
 }

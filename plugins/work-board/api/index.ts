@@ -43,6 +43,8 @@ import { iterationHoldInstruction, actorLabel, buildApprovalMessage, buildFeedba
 import { storageService } from "../storage";
 import { gitSyncService } from "../git-sync/service";
 import { projectConfigHandlers } from "../config";
+import { writeProjectUpdate } from "../config/project-update";
+import { assertPlanFlagsKept, refusePluginWrite, statusFlagWrites } from "../config/manager-settings";
 import { replaceCatalog } from "../session-roles/service";
 import { sessionRoleCatalog } from "../session-roles/catalog";
 import { queueHandlers } from "../queue/rpc";
@@ -55,7 +57,7 @@ import { createRoleGuidance, type RoleAvailability } from "../session-roles/guid
 import { managerOf, queuePlaces } from "../queue/store";
 import { attentionUiHandlers } from "../attention/rpc";
 import { createLockHandlers } from "../locks/service";
-import { DEFAULT_TASK_STATUSES, STALE_STATUSES, statusLabel, taskStatusesSchema } from "../shared/statuses.js";
+import { statusLabel } from "../shared/statuses.js";
 import { createClosureService, type ClosureService } from "../closure/service";
 import { attachManualLink } from "../delegate/attach";
 import { PluginCliError, type BbPluginApi, type PluginRpcHandlers } from "@get-bb/plugin-sdk";
@@ -1189,8 +1191,9 @@ export function registerHandlers(
     return { changed };
   }
   return {
-    updatePauseMode: ({ projectId, mode }) => {
+    updatePauseMode: ({ projectId, mode }, context?: import("@get-bb/plugin-sdk").ExperimentalPluginRpcHandlerContext) => {
       if (!store.tasks.getProject(projectId)) throw new Error("Project not found");
+      refusePluginWrite(context, { autoPause: mode });
       setPauseMode(bb.storage.database(), projectId, mode);
       publishProjectsChanged(bb, projectId);
       return { mode };
@@ -1527,26 +1530,8 @@ export function registerHandlers(
     },
     updateProject(input, context?: import("@get-bb/plugin-sdk").ExperimentalPluginRpcHandlerContext) {
       if (input.dodEnabled !== undefined && context?.experimental_caller?.kind === "plugin") throw new Error("Only the owner app can change Definition of done settings here");
-      const { projectId, baseStatuses, ...changes } = input;
-      const canonical = (statuses: unknown) => JSON.stringify(taskStatusesSchema.parse(statuses));
-      const moving = cardsInStatuses(bb, projectId, Object.keys(changes.statusMoves ?? {}));
-      const oracleSnapshots: OracleSnapshot[] = [];
-      const { before, project, questions } = store.transaction(() => {
-        const before = store.tasks.getProject(projectId);
-        if (baseStatuses && canonical(before?.statuses ?? DEFAULT_TASK_STATUSES) !== canonical(baseStatuses)) throw new Error(STALE_STATUSES);
-        const project = store.tasks.updateProject(projectId, changes);
-        const questions = project.ownerLanguage !== before?.ownerLanguage || project.maxPlanIterations !== before?.maxPlanIterations
-          ? refreshIterationQuestionCopy(bb.storage.database(), { projectId }, oracleSnapshots) : [];
-        return { before, project, questions };
-      });
-      oracleSnapshots.forEach(snapshot => dispatchOracle(bb, snapshot));
-      if ((project.strictPlanning ?? "off") !== (before?.strictPlanning ?? "off")) bb.log.info(`strict planning for ${project.prefix}: ${before?.strictPlanning ?? "off"} → ${project.strictPlanning}`);
-      if ((project.planExemptionPolicy ?? "off") !== (before?.planExemptionPolicy ?? "off")) bb.log.info(`plan exemption policy for ${project.prefix}: ${before?.planExemptionPolicy ?? "off"} → ${project.planExemptionPolicy}`);
-      if ((project.requireRecapApproval ?? "off") !== (before?.requireRecapApproval ?? "off")) bb.log.info(`require Overview approval for ${project.prefix}: ${before?.requireRecapApproval ?? "off"} → ${project.requireRecapApproval}`);
-      if ((project.planning ?? "off") !== (before?.planning ?? "off")) bb.log.info(`planning for ${project.prefix}: ${before?.planning ?? "off"} → ${project.planning}`);
-      publishProjectsChanged(bb, project.id);
-      publishStatusMoves(bb, project.id, moving);
-      for (const taskId of questions) bb.realtime.publish("tasks:changed", { taskId, projectId });
+      refusePluginWrite(context, { ...input, ...statusFlagWrites(store.tasks.getProject(input.projectId), input.statuses) });
+      const project = writeProjectUpdate(bb, store, input, undefined, context?.experimental_caller?.kind === "plugin" ? assertPlanFlagsKept : undefined);
       return { project };
     },
     statusCardCounts(input) {

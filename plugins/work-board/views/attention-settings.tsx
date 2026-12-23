@@ -352,7 +352,7 @@ export function AttentionSettings({ projectId }: { projectId: string }) {
               <p className="flex items-center gap-1 text-xs text-muted-foreground">Receives a notice when a linked PR closes without merging.
                 <InfoButton label="the manager thread">
                   <p>Receives, for this project, a notice when a linked PR was closed without merging, and when a stopped lead did not continue after a reminder. Other stale states show on the board; with Automatic pause on they also reach the card's own session.</p>
-                  <p>Changes follow an owner-only convention and are logged.</p>
+                  <p>You or the project manager, with a one-use authorization, make changes; they are logged.</p>
                 </InfoButton></p>
               {settings.managerChangedAt ? <p className="text-xs text-muted-foreground">
                 Changed <time dateTime={settings.managerChangedAt}>{formatRelativeTime(settings.managerChangedAt, Date.now())}</time>

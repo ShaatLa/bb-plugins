@@ -20,6 +20,7 @@ import { registerDelegation } from "./delegate";
 import { registerLifecycle } from "./lifecycle";
 import { registerCardSessionRoleTool } from "./session-roles/card-tool";
 import { registerCreatedCardTools } from "./created-cards/tools";
+import { registerProjectSettingAuthorizeTool } from "./config/manager-settings-tool";
 import { registerSessionRoleAuthorizeTool } from "./session-roles/tool";
 import { registerDecisionAuthorizeTool } from "./decision/tool";
 import { registerPlanExemptionAuthorizeTool } from "./plan-exemption/tool";
@@ -92,6 +93,7 @@ export default async function plugin(bb: BbPluginApi) {
   // Check answers held for the agent: a per-minute safety timer, and a drain at startup for batches left by a restart.
   checkOutbox(bb, store).register();
   registerSessionRoleAuthorizeTool(bb, store);
+  registerProjectSettingAuthorizeTool(bb, store);
   registerDecisionAuthorizeTool(bb, store);
   registerCardSessionRoleTool(bb, store);
   registerCreatedCardTools(bb, store);

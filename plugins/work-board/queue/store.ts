@@ -58,14 +58,15 @@ export function queueMode(db: Database, projectId: string): QueueMode {
 }
 
 /** The owner's mode change, logged with its time. */
-export function setQueueMode(db: Database, projectId: string, mode: QueueMode, actor = "owner"): void {
+export function setQueueMode(db: Database, projectId: string, mode: QueueMode, actor = "owner", authorize?: () => string): void {
   db.transaction(() => {
+    const by = authorize?.() ?? actor;
     const previous = queueMode(db, projectId);
     if (previous === mode) return;
     const at = nowIso();
     db.prepare<[string, string, string]>("INSERT INTO queue_modes(project_id, mode, changed_at) VALUES (?,?,?) ON CONFLICT(project_id) DO UPDATE SET mode=excluded.mode, changed_at=excluded.changed_at").run(projectId, mode, at);
     db.prepare<[string, string, string, string, string]>("INSERT INTO task_queue_log(change_id, at, project_id, action, actor, cause) VALUES (?,?,?,'mode',?,?)")
-      .run(randomUUID(), at, projectId, actor, `${previous}->${mode}`);
+      .run(randomUUID(), at, projectId, by, `${previous}->${mode}`);
   })();
 }
 

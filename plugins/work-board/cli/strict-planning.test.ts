@@ -83,14 +83,14 @@ async function setup(options: { send?: (input: { threadId: string }) => Promise<
 }
 
 describe("strictPlanning setting", () => {
-  it("lets an agent turn it on, keeps it off by default and leaves turning it off to the owner", async () => {
+  it("lets an agent turn it on, keeps it off by default and leaves turning it off to the project manager or the owner", async () => {
     const { run, ok, harness, projectId } = await setup();
     expect(JSON.parse(await ok(["config", "get", "strictPlanning", "--project", "EXA", "--json"])).values).toEqual({ strictPlanning: "off" });
     expect(await ok(["project", "show", "EXA"])).toContain("Strict planning");
     expect(await ok(["config", "set", "strictPlanning", "on", "--project", "EXA"], AUTHOR)).toBe("strictPlanning=on");
     const refused = await run(["config", "set", "strictPlanning", "off", "--project", "EXA", "--json"], AUTHOR);
     expect(refused.exitCode).toBe(1);
-    expect(refused.stderr).toContain("strict planning is turned off by the owner in the project settings");
+    expect(refused.stderr).toContain("strict planning is turned off by the project manager or the owner");
     expect(JSON.parse(refused.stdout).error.code).toBe("owner_only");
     await harness.callRpc("updateProject", { projectId, strictPlanning: "off" });
     expect(JSON.parse(await ok(["config", "get", "strictPlanning", "--project", "EXA", "--json"])).values).toEqual({ strictPlanning: "off" });

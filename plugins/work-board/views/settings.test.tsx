@@ -559,9 +559,9 @@ it("lets the owner pick each planning mode for the selected project, and the cho
       expect(projectCards[index]).toMatch(pattern);
     });
     expect(region().getByRole("heading", { name: "Planning" })).toBeTruthy();
-    // The owner-only line covers the mode and the gated statuses, not the reviewer switch; both sit behind the Mode info button.
+    // The line about who changes it covers the mode and the gated statuses, not the reviewer switch; both sit behind the Mode info button.
     fireEvent.click(region().getByRole("button", { name: "About Mode" }));
-    expect(await within(document.body).findByText(/only you.*planning mode.*agents cannot/i)).toBeTruthy();
+    expect(await within(document.body).findByText(/you or the project manager.*planning mode.*other agents cannot/i)).toBeTruthy();
     expect(within(document.body).getByText(/^Off hides plans/).textContent).not.toContain("agents cannot");
     fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
     const archiveBoxes = within(settings.getByRole("region", { name: "Archiving" })).getAllByRole("combobox");

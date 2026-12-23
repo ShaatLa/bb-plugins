@@ -550,7 +550,7 @@ function createService(bb: BbPluginApi) {
   }
 
   /** The owner's On or Off; a switch-off that waits for a send returns `switchingOff` at once and completes later. */
-  async function setMode(input: { trackerId: string; mode: AttentionMode }): Promise<KindState> {
+  async function setMode(input: { trackerId: string; mode: AttentionMode }, authorize?: () => void): Promise<KindState> {
     const row = getModeRow(db, input.trackerId);
     const before = row.effective_mode;
     let guard: { manager: string | null; generation: number } | undefined;
@@ -561,7 +561,7 @@ function createService(bb: BbPluginApi) {
       if (problem) throw new Error(problem);
       guard = { manager, generation: row.effective_generation };
     }
-    const state = requestMode(db, { ...input, guard });
+    const state = db.transaction(() => { authorize?.(); return requestMode(db, { ...input, guard }); })();
     bb.log.info(`attention ${ATTENTION_KIND} for ${input.trackerId}: ${before} → ${input.mode}`);
     // A send still in flight finishes in the background; its completion publishes the Off state, so the settings never wait on it.
     if (state.switchingOff) void settleSwitchOff(input.trackerId).catch(warn);

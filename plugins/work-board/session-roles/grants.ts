@@ -54,7 +54,8 @@ export function issueGrant(db: Database, manager: string, projectId: string, req
  * Returns the manager it was issued to. The project's manager must still be the one it was issued to and the request must be exactly the authorized one.
  */
 export function consumeGrant(db: Database, reference: string | undefined, projectId: string, request: GrantRequest, now = Date.now(), holderRefusal?: (holder: string) => string | null): string {
-  if (!reference) throw new Error("This change needs a manager authorization: prepare one with the work_board_authorize_session_role_change tool and pass it as --authorization");
+  const tool = request.kind.startsWith("dod_") ? "work_board_authorize_dod" : "work_board_authorize_session_role_change";
+  if (!reference) throw new Error(`This change needs a manager authorization: prepare one with the ${tool} tool and pass it as --authorization`);
   const digest = digestOf(reference);
   const row = db.prepare<[string], { manager: string; project_id: string; request: string; expires_at: string }>("SELECT manager, project_id, request, expires_at FROM session_role_grants WHERE digest = ?").get(digest);
   if (!row) throw new Error("The authorization is unknown or was already used; prepare a new one");

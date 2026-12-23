@@ -51,7 +51,7 @@ it("binds an exact cross-project Oracle pair and preserves it on refused writes"
     await expect(f.harness.callRpc("updateOracleBinding", { ...pair, threadId: "thr_other" })).rejects.toThrow();
     expect(await read()).toEqual({ bbProjectId: PROJECT, threadId: "thr_oracle", mode: "test" });
   }
-  await expect(f.harness.callRpc("updateOracleBinding", pair, { experimental_caller: { kind: "plugin", pluginId: "example-plugin" } })).rejects.toThrow(/owner app/);
+  await expect(f.harness.callRpc("updateOracleBinding", pair, { experimental_caller: { kind: "plugin", pluginId: "example-plugin" } })).rejects.toThrow(/by the project manager or the owner/);
   await expect(f.harness.callRpc("updateOracleMode", { projectId: f.tracker.id, mode: "unknown" })).rejects.toThrow();
   await expect(f.harness.callRpc("updateProject", { projectId: f.tracker.id, oracleThreadId: "thr_other" })).rejects.toThrow();
   await expect(f.harness.callRpc("config.set", { projectId: f.tracker.id, key: "oracleThreadId", value: "thr_other" })).rejects.toThrow();

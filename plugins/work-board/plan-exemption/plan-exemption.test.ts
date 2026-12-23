@@ -163,7 +163,7 @@ describe("plan exemption", () => {
     const config = JSON.parse(await f.ok("config", "get", "planExemptionPolicy", "--project", "EXA", "--json"));
     expect(JSON.stringify(config)).toContain("off");
     // The owner's setting is not an agent's.
-    expect(await f.fails("config", "set", "planExemptionPolicy", "manager", "--project", "EXA")).toMatch(/owner in the project settings/);
+    expect(await f.fails("config", "set", "planExemptionPolicy", "manager", "--project", "EXA")).toMatch(/changed by the project manager or the owner/);
     expect(f.row("SELECT plan_exemption_policy AS p FROM projects")[0].p).toBe("off");
     // A card without a record under an enabled policy keeps the refusal too.
     await f.setPolicy("manager");

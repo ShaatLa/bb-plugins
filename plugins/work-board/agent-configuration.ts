@@ -7,6 +7,8 @@ import {
   ATTACH_CREATED_CARD_CHILD_TOOL, CLAIM_CREATED_CARD_LEAD_TOOL, CREATE_FROM_SOURCE_TOOL,
   attachParameters, claimParameters, createParameters,
 } from "./created-cards/tools";
+import { AUTHORIZE_SETTING_TOOL } from "./config/manager-settings";
+import { parameters as changeSetting } from "./config/manager-settings-tool";
 import { PLAN_EXEMPTION_AUTHORIZE_TOOL } from "./plan-exemption/service";
 import { ORACLE_ANSWER_TOOL } from "./structured/oracle";
 import { isActiveRole, sessionRoleCatalog } from "./session-roles/catalog";
@@ -34,6 +36,7 @@ const managerTools = [
     project: "catalog: tracker prefix/id", roles: "catalog: complete ordered list", expectedRevision: "catalog: sessionRolesRevision",
     key: "attach/correct", threadId: "attach/correct target", role: "attach/correct key. null clears on correct",
   }),
+  compact(AUTHORIZE_SETTING_TOOL, changeSetting, { project: "Tracker prefix or id", key: "As in config set", value: "As in config set", expected: "activeCardLimit: activeCardLimitRevision" }),
   compact(REGISTER_GRANT_TOOL, grant, { key: "Decision card", decisionId: "Owner question", decisionRevision: "Answer revision", optionId: "Chosen option", pairs: "Approved attempts and historical children" }),
   compact(closeTool, close, { key: "", attemptId: "", reservationId: "", childThreadId: "" }),
 ];

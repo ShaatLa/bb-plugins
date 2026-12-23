@@ -8,7 +8,7 @@ import { publishProjectsChanged } from "../api";
 import { gitSyncService } from "../git-sync/service";
 import { createGitSyncStore } from "../git-sync/store";
 import { STALE_GIT_CONFIG, gitSyncConfigSchema, overlapEnabled } from "../shared/git-sync";
-import { ATTENTION_OWNER_ONLY } from "../shared/attention";
+import { readOracleSettings } from "../attention/oracle-settings";
 import { pauseMode, setPauseMode } from "../pause/store";
 import { notifyQueueChanged, queueMode } from "../queue/store";
 import { AUTO_DISPATCH_KEY, QUEUE_DISPATCH_MODE_KEY, autoDispatchSetting, queueDispatchMode, setAutoDispatch, setQueueDispatchMode } from "../queue/auto-settings";
@@ -21,14 +21,15 @@ import { EXECUTOR_HOLDER_ROLES, executorHolderRoles, setExecutorHolderRoles } fr
 import { refreshIterationQuestionCopy } from "../plans/iteration-question-copy";
 import { dispatchOracle, type OracleSnapshot } from "../structured/oracle";
 import { getLimit } from "../active-limit/store";
-import { ACTIVE_LIMIT_OWNER_ONLY } from "../shared/active-limit";
 import { SESSION_ROLES_KEY } from "../shared/session-roles";
 import { sessionRoleCatalog } from "../session-roles/catalog";
 import { replaceCatalog } from "../session-roles/service";
 import { PR_EVENT_KEYS, prEventSettings, setPrEventSetting } from "../git-sync/events";
 import { REPORT_KEYS, reportEnabled, setReportEnabled, reportRoute, reportTypes, setReportRoute, reportDeliveryMode, setReportDeliveryMode, reportGuidance, setReportGuidance, type ReportSettingKey } from "./report-notifications";
-import { archiveSettingSchema, maxPlanIterationsSchema, ownerLanguageSchema, autoArchiveAfterDaysSchema, PLANNING_OWNER_ONLY, PLAN_EXEMPTION_POLICY_OWNER_ONLY, RECAP_APPROVAL_OWNER_ONLY, STRICT_PLANNING_OWNER_ONLY, planExemptionPolicySchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema, leadIdleMinutesSchema } from "../shared/project-settings";
+import { archiveSettingSchema, maxPlanIterationsSchema, ownerLanguageSchema, autoArchiveAfterDaysSchema, planExemptionPolicySchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema, leadIdleMinutesSchema } from "../shared/project-settings";
 import { isRetiredProjectConfigKey } from "../shared/retired-config";
+import { DEFAULT_TASK_STATUSES } from "../shared/statuses";
+import { STATUS_FLAG_PREFIX, isManagerSetting, managerSettingRefusal, openToAgents, writeManagerSetting } from "./manager-settings";
 
 // Per-project settings addressable one key at a time; Git settings carry a "git." prefix.
 const PROJECT_KEYS = {
@@ -52,20 +53,22 @@ const PROJECT_KEYS = {
 } as const;
 type ProjectKey = keyof typeof PROJECT_KEYS;
 const GIT_KEYS = Object.keys(gitSyncConfigSchema.shape) as (keyof z.infer<typeof gitSyncConfigSchema>)[];
-// Stale-status notices (`attentionMode`: off or live) and the manager are the owner's to change in the project settings; the keys are readable here and refused by `config.set`.
+// Keys read from their own stores rather than the project row; the closed ones among them take a manager authorization (manager-settings.ts).
 const ATTENTION_KEYS = ["attentionMode", "manager", "autoPause", "queueMode"];
+// The Oracle binding and mode; the project follows the thread.
+const ORACLE_KEYS = ["oracleMode", "oracleThread", "oracleProject"];
 // The builder arguments a scheduled start launches Spawn Gate with, `{key}` replaced by the card key.
 const START_ARGS_KEY = "scheduledStartArgs";
-// The project's limit on active cards (null is Off) and the revision the owner's write is checked against; the owner changes it in the settings or the top bar.
+// The project's limit on active cards (null is Off) and the revision a write is checked against.
 const ACTIVE_LIMIT_KEY = "activeCardLimit";
-export const PROJECT_CONFIG_KEYS = [...Object.keys(PROJECT_KEYS), ...Object.keys(REPORT_KEYS), "reportTypes", "reportDeliveryModes", "reportWhen", "reportAction", "dodEnabled", ...ATTENTION_KEYS, QUEUE_DISPATCH_MODE_KEY, AUTO_DISPATCH_KEY, "sessionRoleInstructions", START_ARGS_KEY, ...REMINDER_KEYS, WNS_MODE_KEY, EXECUTOR_HOLDER_ROLES, ...Object.keys(PR_EVENT_KEYS), SESSION_ROLES_KEY, `${SESSION_ROLES_KEY}Revision`, ACTIVE_LIMIT_KEY, `${ACTIVE_LIMIT_KEY}Revision`, ...GIT_KEYS.map((key) => `git.${key}`)];
+export const PROJECT_CONFIG_KEYS = [...Object.keys(PROJECT_KEYS), ...Object.keys(REPORT_KEYS), "reportTypes", "reportDeliveryModes", "reportWhen", "reportAction", "dodEnabled", ...ATTENTION_KEYS, QUEUE_DISPATCH_MODE_KEY, AUTO_DISPATCH_KEY, "sessionRoleInstructions", START_ARGS_KEY, ...REMINDER_KEYS, WNS_MODE_KEY, EXECUTOR_HOLDER_ROLES, ...Object.keys(PR_EVENT_KEYS), SESSION_ROLES_KEY, `${SESSION_ROLES_KEY}Revision`, ACTIVE_LIMIT_KEY, `${ACTIVE_LIMIT_KEY}Revision`, ...ORACLE_KEYS, ...GIT_KEYS.map((key) => `git.${key}`)];
 
 /** JSON with object keys sorted, so two values compare equal regardless of key order; array order is kept. */
 const structural = (value: unknown) => JSON.stringify(value, (_key, entry: unknown) =>
   entry && typeof entry === "object" && !Array.isArray(entry) ? Object.fromEntries(Object.entries(entry).sort(([a], [b]) => (a < b ? -1 : 1))) : entry);
 
 function requireKey(key: string) {
-  if (!PROJECT_CONFIG_KEYS.includes(key) && !key.startsWith("reportTypes.") && !key.startsWith("reportDeliveryModes.") && !key.startsWith("reportWhen.") && !key.startsWith("reportAction.")) throw new Error(`Unknown setting ${key}; known: ${PROJECT_CONFIG_KEYS.join(", ")}`);
+  if (!PROJECT_CONFIG_KEYS.includes(key) && !key.startsWith("reportTypes.") && !key.startsWith("reportDeliveryModes.") && !key.startsWith("reportWhen.") && !key.startsWith("reportAction.") && !key.startsWith(STATUS_FLAG_PREFIX)) throw new Error(`Unknown setting ${key}; known: ${PROJECT_CONFIG_KEYS.join(", ")}`);
 }
 
 export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
@@ -87,7 +90,6 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       dodEnabled: dodEnabled(bb.storage.database(), projectId) ? "on" : "off",
       ...Object.fromEntries(GIT_KEYS.map((key) => [`git.${key}`, git[key] ?? null])),
       "git.overlapEnabled": overlapEnabled(git),
-      requireRecapApproval: project.overview === "on" ? project.requireRecapApproval : "off",
       attentionMode: kindState(bb.storage.database(), projectId).effective.mode,
       autoPause: pauseMode(bb.storage.database(), projectId),
       queueMode: queueMode(bb.storage.database(), projectId),
@@ -103,6 +105,8 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       [ACTIVE_LIMIT_KEY]: getLimit(bb.storage.database(), projectId).limit,
       [`${ACTIVE_LIMIT_KEY}Revision`]: getLimit(bb.storage.database(), projectId).revision,
       prEvents: prEventSettings(bb.storage.database(), projectId).events,
+      ...(({ mode, threadId, bbProjectId }) => ({ oracleMode: mode, oracleThread: threadId, oracleProject: bbProjectId }))(readOracleSettings(bb.storage.database(), projectId)),
+      ...Object.fromEntries((project.statuses?.length ? project.statuses : DEFAULT_TASK_STATUSES).map((status) => [`${STATUS_FLAG_PREFIX}${status.id}`, "requiresApprovedPlan" in status && status.requiresApprovedPlan === true])),
       manager: bb.storage.database().prepare<[string], { manager: string | null }>("SELECT manager FROM attention_manager WHERE tracker_id=?").get(projectId)?.manager ?? null,
     };
   };
@@ -135,13 +139,13 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       const planningHistory = { planningChangedAt: project.planningChangedAt ?? null, planningPrevious: project.planningPrevious ?? null, planGatedStatuses: planGatedStatuses(project) };
       if (key === undefined) return { projectId, values: { ...all, ...planningHistory } };
       requireKey(key);
+      if (key.startsWith(STATUS_FLAG_PREFIX) && !(key in all)) throw new Error(`Unknown setting ${key}: status \`${key.slice(STATUS_FLAG_PREFIX.length)}\` is not in this project`);
       if (key === "sessionRoleInstructions") return { projectId, values: { sessionRoleInstructions: project.sessionRoleInstructions ?? null } };
       return { projectId, values: { [key]: all[key] ?? null, ...(key === "planning" ? planningHistory : {}) } };
     },
     async "config.set"({ projectId, key, value, expected, authorization }: { projectId: string; key: string; value?: unknown; expected?: unknown; authorization?: string }, context?: import("@get-bb/plugin-sdk").ExperimentalPluginRpcHandlerContext) {
       if (key === `${SESSION_ROLES_KEY}Revision`) throw new Error(`${key} is read-only; it is the revision ${SESSION_ROLES_KEY} was read at`);
       if (key === `${ACTIVE_LIMIT_KEY}Revision`) throw new Error(`${key} is read-only; it is the revision ${ACTIVE_LIMIT_KEY} was read at`);
-      if (key === ACTIVE_LIMIT_KEY) throw new PluginCliError(ACTIVE_LIMIT_OWNER_ONLY, { code: "owner_only" });
       if (key === SESSION_ROLES_KEY) {
         // The manager replaces the catalog with a one-use authorization prepared for exactly this value and the revision it was read at; the owner uses the project settings.
         requireProject(projectId);
@@ -159,7 +163,14 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
         publishProjectsChanged(bb, projectId);
         return { projectId, key, value: enabled ? "on" : "off" };
       }
-      if (authorization !== undefined) throw new Error(`authorization applies to ${SESSION_ROLES_KEY} or dodEnabled only, not ${key}`);
+      if (key === "oracleProject") throw new Error("oracleProject is read-only; it follows oracleThread");
+      if (isManagerSetting(key)) {
+        if (key === "autoPause" && value === "ab") throw new Error("the A/B trial was ended; choose on or off");
+        // The authorization is the authority here, whoever carries it: only the manager's own tool call can prepare one.
+        if (authorization !== undefined) return { projectId, key, value: await writeManagerSetting(bb, store, { projectId, key, value, expected, authorization }) };
+        if (!openToAgents(key, value)) throw managerSettingRefusal(key);
+      }
+      if (authorization !== undefined) throw new Error(`authorization applies to ${SESSION_ROLES_KEY}, dodEnabled or a manager-only setting, not ${key}`);
       if (key === "prEventsManager") throw new Error("PR copies to the manager were removed");
       if (key === "reportDeliveryMode") throw new Error("reportDeliveryMode was retired; use reportDeliveryModes.<kind>");
       requireKey(key);
@@ -175,23 +186,12 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
         return { projectId, key, value: stored };
       }
       if (expected !== undefined && !key.startsWith("git.") && key !== SESSION_ROLES_KEY) throw new Error(`expected applies to git.* keys only, not ${key}`);
-      // The owner changes planning in the project settings (updateProject from the app); no setting call proves the caller is the owner.
-      if (key === "planning") throw new Error(PLANNING_OWNER_ONLY);
-      if (key === "planExemptionPolicy") throw new PluginCliError(PLAN_EXEMPTION_POLICY_OWNER_ONLY, { code: "owner_only" });
-      if (key === "sessionRoleInstructions") throw new PluginCliError("Session role instructions are changed by the owner in project settings", { code: "owner_only" });
-      if (key === "requireRecapApproval") throw new PluginCliError(RECAP_APPROVAL_OWNER_ONLY, { code: "owner_only" });
-      // Agents turn strict planning on (the project manager does); turning it off is the owner's.
-      if (key === "maxPlanIterations") throw new PluginCliError("The plan iteration limit is changed by the owner in project settings", { code: "owner_only" });
-      if ((key === "strictPlanning" || key === "planFreeze" || key === "overview") && value === "off") throw new PluginCliError(STRICT_PLANNING_OWNER_ONLY, { code: "owner_only" });
-      if (key === "autoPause" && value === "ab") throw new Error("the A/B trial was ended; choose on or off");
       if (key === "autoPause" && value === "off") {
         requireProject(projectId);
         setPauseMode(bb.storage.database(), projectId, "off");
         publishProjectsChanged(bb, projectId);
         return { projectId, key, value: "off" };
       }
-      if (key === "queueMode") throw new Error("the work queue mode (off, on) is changed by the owner in the project settings");
-      if (ATTENTION_KEYS.includes(key)) throw new Error(ATTENTION_OWNER_ONLY);
       requireProject(projectId);
       if (key === "reportTypes" || key === "reportDeliveryModes" || key === "reportWhen" || key === "reportAction") throw new Error(`${key} is read-only; set ${key}.<kind>`);
       if (key.startsWith("reportWhen.") || key.startsWith("reportAction.")) {

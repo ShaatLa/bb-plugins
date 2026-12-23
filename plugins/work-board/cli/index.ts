@@ -99,7 +99,8 @@ import { planCommands } from "./plan";
 import { planAdvisory, recapAdvisory } from "../shared/plan";
 import { startHint } from "../shared/start-hint";
 import { rolelessLabel, rolelessSummary } from "../session-roles/guidance";
-import { planningOn, planningRequired, PLANNING_OWNER_ONLY } from "../shared/project-settings";
+import { assertPlanFlagsKept, managerSettingRefusal } from "../config/manager-settings";
+import { planningOn, planningRequired } from "../shared/project-settings";
 import { planGatedStatuses } from "../shared/workflow-policy";
 import { createPlanStore } from "../plans/store";
 import { iterationQuestion } from "../plans/iteration-limit";
@@ -1207,6 +1208,8 @@ export function registerTasksCli(
             "A value that starts with `--` is read as an option. For `scheduledStartArgs` put it after `--` and everything there is the value:",
             "  bb work-board config set scheduledStartArgs --project EXA -- --card {key} --role impl",
             "Any key also takes the value as one JSON string: `config set scheduledStartArgs '\"--card {key} --role impl\"' --project EXA`.",
+            "Settings other agents cannot change (activeCardLimit, planning, maxPlanIterations, planExemptionPolicy, requireRecapApproval, queueMode, attentionMode, manager, sessionRoleInstructions, oracleMode, oracleThread, statusRequiresApprovedPlan.<status-id>), turning planFreeze, overview or strictPlanning off, and turning autoPause on take the project manager's --authorization from work_board_authorize_project_setting.",
+            "An authorization is bound to the value the setting had when it was prepared: a change made meanwhile refuses the write. An authorization passed for a direction every agent already has (planFreeze on, autoPause off) is checked and used up like any other. activeCardLimit also takes --expected-revision. oracleProject follows oracleThread and is read-only.",
             "`reportTypes.<kind>` sets the recipients of one report type: lead, manager, both, none, or `up` (the card's active lead reports to the manager, any other sender to the lead). `null` removes the type:",
             "  For a new custom type, first set reportWhen.<kind>, then set reportTypes.<kind> to activate it.",
             "  bb work-board config set reportTypes.ready up --project EXA",
@@ -1219,8 +1222,8 @@ export function registerTasksCli(
           passthrough: true,
           options: {
             project: REQUIRED_PROJECT_OPTION,
-            "expected-revision": { type: "integer", min: 0, max: 2147483647, placeholder: "n", description: "sessionRoles: the sessionRolesRevision the roles were read at" },
-            authorization: AUTHORIZATION_OPTION,
+            "expected-revision": { type: "integer", min: 0, max: 2147483647, placeholder: "n", description: "sessionRoles or activeCardLimit: the revision (sessionRolesRevision, activeCardLimitRevision) the value was read at" },
+            authorization: { ...AUTHORIZATION_OPTION, description: "The manager's one-use authorization: work_board_authorize_project_setting for a manager setting, work_board_authorize_session_role_change for sessionRoles, work_board_authorize_dod for dodEnabled" },
             json: JSON_OPTION,
           },
           run(input, ctx) {
@@ -2313,7 +2316,7 @@ export function registerTasksCli(
             "auto-archive": { type: "enum", values: ["off", "3", "7", "14", "30"] as const, description: "Project auto-archive interval in days" },
             "stale-idle": { type: "enum", values: ["off", "30", "45", "60", "120"] as const, description: "Project idle warning threshold in minutes" },
             "status-notifications": { type: "enum", values: ["off", "all", "done"] as const, description: "Project status change push notifications" },
-            planning: { type: "enum", values: ["off", "optional", "required"] as const, description: "Owner only, set in the project settings: the CLI refuses it" },
+            planning: { type: "enum", values: ["off", "optional", "required"] as const, description: "Refused here: the project manager uses config set planning with an authorization, the owner the project settings" },
             machine: MACHINE_OPTION,
             name: { type: "string", description: "New project name" },
             color: { type: "string", description: "New accent color name" },
@@ -2397,7 +2400,7 @@ export function registerTasksCli(
                 try { workflowPolicy = workflowPolicySchema.parse({ ...(workflowPolicy ?? getWorkflowPolicy(project)), ...roles }); }
                 catch (error) { throw new CliError(`Invalid --set-role: ${error instanceof Error ? error.message : String(error)}`); }
               }
-              if (input.options.planning !== undefined) throw new CliError(PLANNING_OWNER_ONLY, { code: "owner_only" });
+              if (input.options.planning !== undefined) throw new CliError(`${managerSettingRefusal("planning").message} Use config set planning.`, { code: "owner_only" });
               const changes = {
                 workflowPolicy,
                 statuses,
@@ -2465,7 +2468,8 @@ export function registerTasksCli(
               }
               const moving = cardsInStatuses(bb, project.id, Object.keys(statusMoves));
               const updated = store.transaction(() => {
-                return store.tasks.updateProject(project.id, {
+                const before = store.tasks.getProject(project.id);
+                const written = store.tasks.updateProject(project.id, {
                   prefix: renameInput?.prefix,
                   workflowPolicy: updateInput?.workflowPolicy,
                   statuses: updateInput?.statuses,
@@ -2480,6 +2484,8 @@ export function registerTasksCli(
                   statusMoves: updateInput?.statusMoves,
                   authorName: updateInput?.authorName,
                 });
+                assertPlanFlagsKept(before, written);
+                return written;
               });
               publishProjectsChanged(bb, updated.id);
               publishStatusMoves(bb, updated.id, moving);
@@ -4094,9 +4100,10 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
           },
         }),
 
-        label: groupCommand("label", "Create, list, or delete project labels", [
+        label: groupCommand("label", "Create, list, rename, or delete project labels", [
           ["create", "Create a label in a project"],
           ["list", "List a project's labels"],
+          ["rename", "Rename a label"],
           ["delete", "Delete a label"],
         ]),
         "label create": cliCommand({
@@ -4152,6 +4159,20 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
                     labels.map((label) => [label.name, label.color, label.id]),
                     "No labels.",
                   );
+            });
+          },
+        }),
+        "label rename": cliCommand({
+          summary: "Rename a project label, keeping it on its cards",
+          positionals: [{ name: "name-or-id", description: "Label name or its ULID", required: true }],
+          options: { project: REQUIRED_PROJECT_OPTION, name: { type: "string", required: true, description: "New label name" }, json: JSON_OPTION },
+          run(input, ctx) {
+            return guard(async () => {
+              const project = await requiredProject(domain, ctx, input.options.project);
+              const labels = await projectLabels(domain, project.id);
+              const label = resolveLabel(labels, input.positionals["name-or-id"]);
+              const result = tasksRpcContract.updateLabel.output.parse(await domain.updateLabel(tasksRpcContract.updateLabel.input.parse({ labelId: label.id, name: input.options.name })));
+              return input.options.json ? JSON.stringify(result) : `Renamed label ${label.name} to ${result.label.name}`;
             });
           },
         }),

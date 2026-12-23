@@ -1,14 +1,14 @@
 import type { BbPluginApi, ExperimentalPluginRpcHandlerContext, PluginRpcHandlers } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
 import { publishProjectsChanged } from "../api";
+import { refusePluginWrite } from "../config/manager-settings";
 import { managerProblemText, type ManagerLookup } from "../shared/attention";
 import type { tasksRpcContract } from "../shared/contract";
 import { leadIdleService } from "./lead-idle";
 import { assignManager, currentManagerClaim, readManagerRow, registerManagerClaim, revertManagerClaim } from "./manager-claim";
 import { getModeRow, kindState } from "./modes";
 import { attentionService } from "./service";
-import { isSideChatShapedThread } from "../shared/side-chat";
-import { refreshOracleCard } from "../structured/oracle";
+import { readOracleSettings, writeOracleBinding, writeOracleMode } from "./oracle-settings";
 
 interface AttemptRow { attempt_id: string; tracker_id: string; recipient_thread_id: string; started_at: string; error: string | null }
 
@@ -22,15 +22,6 @@ export function registerAttention(bb: BbPluginApi): void {
 /** The owner's settings calls, served on the app's tasks contract. */
 export function attentionUiHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<PluginRpcHandlers<typeof tasksRpcContract>, "getOracleSettings" | "updateOracleBinding" | "updateOracleMode" | "getAttentionSettings" | "updateAttentionMode" | "updateAttentionManager" | "revertAttentionManagerClaim" | "resolveAttentionAttempt"> {
   const db = bb.storage.database();
-  const oracleWrites = new Map<string, number>();
-  /** The cards whose questions Oracle holds now: a committed binding or mode change returns them to the owner, and their counts, label and attention follow. */
-  const oracleLive = (trackerId: string) => db.prepare<[string], { task_id: string }>("SELECT DISTINCT task_id FROM oracle_routes WHERE tracker_id=? AND state IN ('pending','assigned')").all(trackerId).map(row => row.task_id);
-  const oracleReturned = (trackerId: string, taskIds: string[]) => {
-    for (const taskId of taskIds) {
-      refreshOracleCard(bb, taskId);
-      bb.realtime.publish("tasks:changed", { taskId, projectId: trackerId });
-    }
-  };
   const service = attentionService(bb);
   const requireTracker = (projectId: string) => {
     const project = store.tasks.getProject(projectId);
@@ -40,33 +31,20 @@ export function attentionUiHandlers(bb: BbPluginApi, store: TasksApiStore): Pick
   return {
     getOracleSettings({ projectId }) {
       requireTracker(projectId);
-      const row = db.prepare<[string], { bb_project_id: string | null; thread_id: string | null; mode: "test" | "autonomous" }>("SELECT bb_project_id, thread_id, mode FROM oracle_settings WHERE tracker_id=?").get(projectId);
-      return { bbProjectId: row?.bb_project_id ?? null, threadId: row?.thread_id ?? null, mode: row?.mode ?? ("test" as const) };
+      const { bbProjectId, threadId, mode } = readOracleSettings(db, projectId);
+      return { bbProjectId, threadId, mode };
     },
     async updateOracleBinding({ projectId, bbProjectId, threadId }, context?: ExperimentalPluginRpcHandlerContext) {
-      if (context?.experimental_caller.kind === "plugin") throw new Error("Only the owner app can change Oracle settings");
+      refusePluginWrite(context, { oracleThread: threadId });
       requireTracker(projectId);
       if ((bbProjectId === null) !== (threadId === null)) throw new Error("Oracle project and thread must be set together");
-      const revision = (oracleWrites.get(projectId) ?? 0) + 1;
-      oracleWrites.set(projectId, revision);
-      if (bbProjectId && threadId) {
-        const thread = await bb.sdk.threads.get({ threadId });
-        if (!thread || thread.id !== threadId || thread.projectId !== bbProjectId || thread.archivedAt != null || thread.deletedAt != null || thread.status === "stopping" || isSideChatShapedThread(thread)) throw new Error("Oracle thread is unavailable or belongs to another project");
-      }
-      if (oracleWrites.get(projectId) !== revision) throw new Error("Oracle selection was superseded by a later change");
-      const returned = oracleLive(projectId);
-      db.prepare("INSERT INTO oracle_settings(tracker_id, bb_project_id, thread_id) VALUES (?, ?, ?) ON CONFLICT(tracker_id) DO UPDATE SET bb_project_id=excluded.bb_project_id, thread_id=excluded.thread_id").run(projectId, bbProjectId, threadId);
-      oracleReturned(projectId, returned);
-      publishProjectsChanged(bb, projectId);
+      await writeOracleBinding(bb, projectId, { bbProjectId, threadId });
       return { ok: true as const };
     },
     updateOracleMode({ projectId, mode }, context?: ExperimentalPluginRpcHandlerContext) {
-      if (context?.experimental_caller.kind === "plugin") throw new Error("Only the owner app can change Oracle settings");
+      refusePluginWrite(context, { oracleMode: mode });
       requireTracker(projectId);
-      const returned = oracleLive(projectId);
-      db.prepare("INSERT INTO oracle_settings(tracker_id, mode) VALUES (?, ?) ON CONFLICT(tracker_id) DO UPDATE SET mode=excluded.mode").run(projectId, mode);
-      oracleReturned(projectId, returned);
-      publishProjectsChanged(bb, projectId);
+      writeOracleMode(bb, projectId, mode);
       return { ok: true as const };
     },
     async getAttentionSettings({ projectId }) {
@@ -96,15 +74,17 @@ export function attentionUiHandlers(bb: BbPluginApi, store: TasksApiStore): Pick
         })),
       };
     },
-    async updateAttentionMode({ projectId, mode }) {
+    async updateAttentionMode({ projectId, mode }, context?: ExperimentalPluginRpcHandlerContext) {
       requireTracker(projectId);
+      refusePluginWrite(context, { attentionMode: mode });
       if (mode === "shadow") throw new Error("Shadow mode was removed: stale-status notices are either on (live) or off.");
       const state = await service.setMode({ trackerId: projectId, mode });
       publishProjectsChanged(bb, projectId);
       return state;
     },
-    updateAttentionManager({ projectId, manager }) {
+    updateAttentionManager({ projectId, manager }, context?: ExperimentalPluginRpcHandlerContext) {
       requireTracker(projectId);
+      refusePluginWrite(context, { manager });
       return assignManager(bb, projectId, manager);
     },
     revertAttentionManagerClaim({ projectId, claimId }, context?: ExperimentalPluginRpcHandlerContext) {

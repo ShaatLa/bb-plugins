@@ -354,7 +354,7 @@ describe("the limit setting", () => {
     expect(await f.call("config.get", { projectId: f.tracker.id, key: "activeCardLimit" })).toMatchObject({ values: { activeCardLimit: 2 } });
     expect(await f.call("config.get", { projectId: f.tracker.id, key: "activeCardLimitRevision" })).toMatchObject({ values: { activeCardLimitRevision: 1 } });
     expect((await f.call("config.get", { projectId: f.tracker.id })).values).toMatchObject({ activeCardLimit: 2, activeCardLimitRevision: 1 });
-    await expect(f.call("config.set", { projectId: f.tracker.id, key: "activeCardLimit", value: 9 })).rejects.toThrow(/changed by the owner in the project settings or the top bar/);
+    await expect(f.call("config.set", { projectId: f.tracker.id, key: "activeCardLimit", value: 9 })).rejects.toThrow(/the active-card limit is changed by the project manager or the owner/);
     await expect(f.call("config.set", { projectId: f.tracker.id, key: "activeCardLimitRevision", value: 9 })).rejects.toThrow(/read-only/);
     expect(getLimit(f.db, f.tracker.id).limit).toBe(2);
   });

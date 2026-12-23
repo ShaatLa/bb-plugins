@@ -27,7 +27,7 @@ export const activeLeadOf = (db: Database, taskId: string): string | null =>
  */
 export function authorityOf(db: Database, input: { projectId: string; taskId: string; policy: string; caller: string; confirmedLead: string | null }): { authority: Authority } | { refusal: string } {
   if (managerOf(db, input.projectId) === input.caller) return { authority: "manager" };
-  if (input.policy === "off") return { refusal: "plan exemptions are off in this project; the owner enables them in the project settings" };
+  if (input.policy === "off") return { refusal: "plan exemptions are off in this project; the owner or the project manager enables them" };
   if (input.policy === "manager") return { refusal: "this thread is not the manager of the project; only the manager may record or clear a plan exemption here" };
   if (activeLeadOf(db, input.taskId) !== input.caller) return { refusal: "this thread is neither the manager of the project nor the active lead of this card (a former or removed lead holds nothing)" };
   if (input.confirmedLead !== input.caller) return { refusal: "the host does not confirm that this lead session is available now, so the lead cannot act; nothing was authorized" };
@@ -36,7 +36,7 @@ export function authorityOf(db: Database, input: { projectId: string; taskId: st
 
 /** Why a card cannot take a new exemption (set only); the same rules run when the grant is prepared and again inside the write. */
 export function setRefusal(db: Database, task: { id: string; key: string; type: string; status: string; archivedAt?: string | null }, project: Parameters<typeof isClosedStatus>[0] & { planExemptionPolicy?: string }): string | null {
-  if ((project.planExemptionPolicy ?? "off") === "off") return "plan exemptions are off in this project; the owner enables them in the project settings";
+  if ((project.planExemptionPolicy ?? "off") === "off") return "plan exemptions are off in this project; the owner or the project manager enables them";
   if (task.type === "epic") return `${task.key} is an epic; epics have no plan requirement`;
   if (task.archivedAt) return `${task.key} is archived; restore it first`;
   if (isClosedStatus(project, task.status)) return `${task.key} is closed`;

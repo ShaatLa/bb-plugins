@@ -49,9 +49,10 @@ function managerChanged(bb: BbPluginApi, trackerId: string) {
   publishProjectsChanged(bb, trackerId);
 }
 
-export function assignManager(bb: BbPluginApi, trackerId: string, manager: string | null) {
+export function assignManager(bb: BbPluginApi, trackerId: string, manager: string | null, authorize?: () => void) {
   const db = bb.storage.database();
   const previous = db.transaction(() => {
+    authorize?.();
     const before = readManagerRow(db, trackerId);
     writeManager(db, trackerId, manager, before, new Date().toISOString());
     return before?.manager ?? null;

@@ -58,12 +58,12 @@ it("compares expected structurally: object key order is ignored, array order is 
   } finally { await harness.dispose(); }
 });
 
-it("lets an agent turn strictPlanning on and refuses turning it off, as an owner-only change", async () => {
+it("lets an agent turn strictPlanning on and refuses turning it off without an authorization", async () => {
   const { harness, set, store, project } = setup();
   try {
     expect(await set("strictPlanning", "on")).toMatchObject({ value: "on" });
     expect(store.tasks.getProject(project.id)?.strictPlanning).toBe("on");
-    await expect(set("strictPlanning", "off")).rejects.toThrow("strict planning is turned off by the owner in the project settings");
+    await expect(set("strictPlanning", "off")).rejects.toThrow("strict planning is turned off by the project manager or the owner");
     await expect(set("strictPlanning", "maybe")).rejects.toThrow();
     expect(store.tasks.getProject(project.id)?.strictPlanning).toBe("on");
   } finally { await harness.dispose(); }

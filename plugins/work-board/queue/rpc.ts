@@ -1,7 +1,8 @@
-import type { BbPluginApi, PluginRpcHandlers } from "@get-bb/plugin-sdk";
+import type { BbPluginApi, ExperimentalPluginRpcHandlerContext, PluginRpcHandlers } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
 import { publishProjectsChanged, publishTasksChanged } from "../api";
 import type { tasksRpcContract } from "../shared/contract";
+import { refusePluginWrite } from "../config/manager-settings";
 import { idleReport } from "./idle-reminder";
 import { workingNotStartedReport } from "../working-not-started/service";
 import { executorQueueWaiting, startQueueWaiting } from "./start-queue";
@@ -74,8 +75,9 @@ export function queueHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<Plugi
       if (!store.tasks.getProject(projectId)) throw new Error("Project not found");
       return workingNotStartedReport(db, projectId, days ?? 14);
     },
-    updateQueueMode({ projectId, mode }) {
+    updateQueueMode({ projectId, mode }, context?: ExperimentalPluginRpcHandlerContext) {
       if (!store.tasks.getProject(projectId)) throw new Error("Project not found");
+      refusePluginWrite(context, { queueMode: mode });
       setQueueMode(db, projectId, mode);
       publishProjectsChanged(bb, projectId);
       return { mode };

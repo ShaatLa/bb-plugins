@@ -1,6 +1,7 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { BbPluginApi, ExperimentalPluginRpcHandlerContext } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
 import { publishProjectsChanged, publishTasksChanged } from "../api";
+import { refusePluginWrite } from "../config/manager-settings";
 import { sweepStartQueues } from "../queue/start-queue";
 import { sweepReturns } from "../queue/auto-dispatch";
 import { pruneReturns } from "../pause/returners";
@@ -42,6 +43,50 @@ export function wakeQueues(bb: BbPluginApi, store: TasksApiStore): void {
   void sweepScheduledStarts(bb, store);
 }
 
+/**
+ * The one writer of the project's active-card limit, for the owner and for the manager's authorized change: checked against the revision it was
+ * read at, in one transaction with the revision advance and the audit entry. `authorize` runs first inside that transaction and names the manager
+ * session; with it, anything but a saved result throws, so the whole transaction, the authorization included, is rolled back.
+ */
+export async function writeActiveCardLimit(bb: BbPluginApi, store: TasksApiStore, { projectId, limit, expectedRevision }: { projectId: string; limit: number | null; expectedRevision: number }, authorize?: () => string) {
+  const db = bb.storage.database();
+  const refused = (message: string) => { if (authorize) throw new Error(message); const current = getLimit(db, projectId); return { status: "refused" as const, limit: current.limit, revision: current.revision, message }; };
+  // While Spawn Gate starts the project's cards, only a step towards stricter is allowed: turning it off or lowering it. Turning it on or raising it is refused.
+  const now = getLimit(db, projectId).limit;
+  const stricter = limit === null || limit === now || (now !== null && limit < now);
+  const { facts, verified } = await readWorkFacts(bb, store, projectId);
+  // The launch policy is read last, after the host read, so the answer is the latest one before the write.
+  const linkedAtCheck = store.tasks.getProject(projectId)?.linkedBbProjectId ?? null;
+  const gate = !stricter ? await enablement(bb, store, projectId) : { allowed: true as boolean, reason: undefined as string | undefined };
+  if (!gate.allowed) return refused(gate.reason!);
+  const relinked = "The project's bb link changed while Spawn Gate was checked; try again.";
+  const changedMeanwhile = "The limit changed since it was read; the current value is shown.";
+  const result = store.transaction(() => {
+    const manager = authorize?.();
+    // The capability was read for this link; if the project's link moved meanwhile, the read does not cover it.
+    if (!stricter && (store.tasks.getProject(projectId)?.linkedBbProjectId ?? null) !== linkedAtCheck) {
+      if (manager) throw new Error(relinked);
+      return { status: "relinked" as const };
+    }
+    const written = writeLimit(db, projectId, limit, expectedRevision);
+    if (manager && written.status === "conflict") throw new Error(`The limit changed since it was read (revision ${written.revision}); read it again and prepare a new authorization`);
+    if (written.status === "saved" && written.changed) {
+      const count = computeOccupancy(db, projectId, facts, verified).count;
+      const lowered = limit !== null && (written.before === null || limit < written.before) && count > limit;
+      recordAudit(db, { projectId, path: manager ? "manager setting" : "owner app", actor: manager ?? "owner", outcome: "limit_changed", occupancy: count, limit,
+        cause: `limit ${written.before ?? "off"} → ${limit ?? "off"}${lowered ? `; ${count} are in use, nothing is stopped or archived` : ""}` });
+    }
+    return written;
+  });
+  if (result.status === "relinked") return refused(relinked);
+  if (result.status === "conflict") return { status: "conflict" as const, limit: result.limit, revision: result.revision, message: changedMeanwhile };
+  if (result.changed) {
+    publishProjectsChanged(bb, projectId);
+    if (limit === null || (result.before !== null && limit > result.before) || result.before === null) wakeQueues(bb, store);
+  }
+  return { status: "saved" as const, limit: result.limit, revision: result.revision };
+}
+
 export function activeLimitHandlers(bb: BbPluginApi, store: TasksApiStore) {
   const db = bb.storage.database();
   const requireProject = (projectId: string) => {
@@ -65,36 +110,11 @@ export function activeLimitHandlers(bb: BbPluginApi, store: TasksApiStore) {
         audit: listAudit(db, projectId, 20),
       };
     },
-    /** The owner's write from the settings page or the top bar: checked against the revision it was read at, in one transaction with the revision advance. */
-    async updateActiveCardLimit({ projectId, limit, expectedRevision }: { projectId: string; limit: number | null; expectedRevision: number }) {
-      requireProject(projectId);
-      // While Spawn Gate starts the project's cards, only a step towards stricter is allowed: turning it off or lowering it. Turning it on or raising it is refused.
-      const now = getLimit(db, projectId).limit;
-      const stricter = limit === null || limit === now || (now !== null && limit < now);
-      const { facts, verified } = await readWorkFacts(bb, store, projectId);
-      // The launch policy is read last, after the host read, so the answer is the latest one before the write.
-      const linkedAtCheck = store.tasks.getProject(projectId)?.linkedBbProjectId ?? null;
-      const gate = !stricter ? await enablement(bb, store, projectId) : { allowed: true as boolean, reason: undefined as string | undefined };
-      if (!gate.allowed) { const current = getLimit(db, projectId); return { status: "refused" as const, limit: current.limit, revision: current.revision, message: gate.reason! }; }
-      const result = store.transaction(() => {
-        // The capability was read for this link; if the project's link moved meanwhile, the read does not cover it.
-        if (!stricter && (store.tasks.getProject(projectId)?.linkedBbProjectId ?? null) !== linkedAtCheck) return { status: "relinked" as const };
-        const written = writeLimit(db, projectId, limit, expectedRevision);
-        if (written.status === "saved" && written.changed) {
-          const count = computeOccupancy(db, projectId, facts, verified).count;
-          const lowered = limit !== null && (written.before === null || limit < written.before) && count > limit;
-          recordAudit(db, { projectId, path: "owner app", actor: "owner", outcome: "limit_changed", occupancy: count, limit,
-            cause: `limit ${written.before ?? "off"} → ${limit ?? "off"}${lowered ? `; ${count} are in use, nothing is stopped or archived` : ""}` });
-        }
-        return written;
-      });
-      if (result.status === "relinked") { const current = getLimit(db, projectId); return { status: "refused" as const, limit: current.limit, revision: current.revision, message: "The project's bb link changed while Spawn Gate was checked; try again." }; }
-      if (result.status === "conflict") return { status: "conflict" as const, limit: result.limit, revision: result.revision, message: "The limit changed since it was read; the current value is shown." };
-      if (result.changed) {
-        publishProjectsChanged(bb, projectId);
-        if (limit === null || (result.before !== null && limit > result.before) || result.before === null) wakeQueues(bb, store);
-      }
-      return { status: "saved" as const, limit: result.limit, revision: result.revision };
+    /** The owner's write from the settings page or the top bar. */
+    async updateActiveCardLimit(input: { projectId: string; limit: number | null; expectedRevision: number }, context?: ExperimentalPluginRpcHandlerContext) {
+      requireProject(input.projectId);
+      refusePluginWrite(context, { activeCardLimit: input.limit });
+      return writeActiveCardLimit(bb, store, input);
     },
     /**
      * The owner's request to reconcile one Spawn Gate attempt, by its exact reservation. It records the reason and asks Spawn Gate (which holds the launch ledger and the host

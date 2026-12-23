@@ -701,6 +701,6 @@ describe("C1.15 the manager key", () => {
     expect(JSON.parse(read.stdout).values).toEqual({ manager: MANAGER });
     const write = await f.harness.runCli(["config", "set", "manager", "thr_other", "--project", "ATT"]);
     expect(write.exitCode).not.toBe(0);
-    expect(write.stderr + write.stdout).toMatch(/owner-only convention/);
+    expect(write.stderr + write.stdout).toMatch(/by the project manager or the owner/);
   });
 });

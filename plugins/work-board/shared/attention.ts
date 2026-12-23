@@ -1,6 +1,5 @@
 import { z } from "zod";
 
-export const ATTENTION_OWNER_ONLY = "Stale-status notices and the manager thread are changed by the owner in the project settings; this is an owner-only convention, and no command or setting call proves the caller is the owner.";
 
 /** Why a manager session cannot receive notices; each cause has its own text and none is ever reported as another. */
 export const MANAGER_CAUSES = ["none", "deleted", "archived", "stopping", "side_chat", "not_found"] as const;

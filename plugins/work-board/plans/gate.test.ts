@@ -501,7 +501,7 @@ describe("planning setting", () => {
     const task = f.card("Work");
     f.withPlan(task.id, "in_review");
     f.store.tasks.updateProject(f.project.id, { planning: "off" });
-    const hint = /planning is off for project EXA; the owner can enable it in the project settings/;
+    const hint = /planning is off for project EXA; the owner or the project manager can enable it/;
     for (const args of [["plan", "show", task.key], ["plan", "notes", task.key], ["plan", "submit", task.key, "--reviewer", "owner"], ["plan", "reviews", task.key], ["plan", "approve", task.key, "--version", "1"], ["plan", "note", task.key, "--version", "1", "--body", "x"]]) {
       const result = await f.harness.runCli(args, { threadId: "thr_reviewer" });
       expect(result.exitCode, args.join(" ")).not.toBe(0);
@@ -551,13 +551,13 @@ describe("planning setting", () => {
     expect(JSON.parse((await f.cli("config", "get", "planning", "--project", "EXA", "--json")).stdout).values).toEqual({ planning: "required", planningChangedAt: when, planningPrevious: "optional", planGatedStatuses: ["in_progress", "in_review", "done"] });
   });
 
-  it("is changed by the owner only: project update and config set refuse it, with and without a thread id", async () => {
+  it("is closed to agents without an authorization: project update and config set refuse it, with and without a thread id", async () => {
     const f = setup("off");
     for (const threadId of [undefined, "thr_agent"]) {
       for (const args of [["project", "update", "EXA", "--planning", "required"], ["project", "update", "EXA", "--planning", "off"], ["config", "set", "planning", "required", "--project", "EXA"]]) {
         const result = await f.harness.runCli(args, threadId ? { threadId } : undefined);
         expect(result.exitCode, args.join(" ")).not.toBe(0);
-        expect(result.stderr).toContain("planning is changed by the owner in the project settings");
+        expect(result.stderr).toContain("planning is changed by the project manager or the owner");
       }
     }
     expect(f.store.tasks.getProject(f.project.id)!.planning).toBe("off");

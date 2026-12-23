@@ -210,10 +210,10 @@ it("shows notices off with the hint to choose a manager, saves the manager on pi
     const settings = renderSlot(app.settingsSections[0]!, {}, slotOptions);
     const section = await settings.findByRole("region", { name: "Manager" });
     await waitFor(() => expect(within(section).getByTestId("attention-sender").textContent).toBe("Off"));
-    // The write RPC cannot tell the owner from an agent, so the copy must not promise that agents are kept out.
+    // The owner app's write RPC cannot tell the owner from a raw client, so the copy must not promise that agents are kept out.
     expect(section.textContent).toMatch(/closes without merging/i);
     fireEvent.click(within(section).getByRole("button", { name: "About the manager thread" }));
-    expect((await within(document.body).findByText(/owner-only convention/)).textContent).toMatch(/owner-only convention/);
+    expect((await within(document.body).findByText(/the project manager, with a one-use authorization/)).textContent).toMatch(/they are logged/);
     expect(document.body.textContent).not.toMatch(/agents cannot/i);
     expect(within(document.body).getByText(/closed without merging.*other stale states.*card's own session/i)).toBeTruthy();
     expect(document.body.textContent).not.toMatch(/repository check/i);
