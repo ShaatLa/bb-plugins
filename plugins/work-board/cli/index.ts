@@ -16,7 +16,7 @@ import { gitSyncConfigSchema } from "../shared/git-sync";
 import { advisoryText } from "../shared/task-advisories";
 import { openPlanDebt, pendingLookupsOf, unsentNoticesOf } from "../plan-debt/store";
 import { TASK_DATE_FIELDS } from "../shared/task-dates.js";
-import { getWorkflowPolicy, workflowPolicySchema } from "../shared/workflow-policy.js";
+import { getWorkflowPolicy, isClosedStatus, workflowPolicySchema } from "../shared/workflow-policy.js";
 import { isNotStarted, resolveRoles, SINGLE_ROLES, type SingleRole } from "../shared/status-roles.js";
 import { roleIsNullable } from "../shared/status-delete.js";
 import { DEFAULT_TASK_STATUSES, statusLabel, taskStatusesSchema } from "../shared/statuses.js";
@@ -956,6 +956,15 @@ export function registerTasksCli(
     } catch (error) {
       return { attached: false, warnings: [`Could not attach ${threadId} to the card: ${errorMessage(error)}; run bb work-board attach KEY`] };
     }
+  };
+  // Told, never assigned: a session attached without a role, on a card with no current lead, learns how to take it.
+  const leadRoleHint = (task: { id: string; key: string; projectId: string; status: string }, threadId: string): string | undefined => {
+    const links = store.tasks.listTaskThreads(task.id);
+    const own = links.find((link) => link.threadId === threadId);
+    if (!own || own.role || links.some((link) => link.role === "lead" && !link.historicalLead)) return undefined;
+    const project = store.tasks.getProject(task.projectId);
+    if (!project || isClosedStatus(project, task.status) || !isActiveRole(sessionRoleCatalog(bb.storage.database(), task.projectId), "lead")) return undefined;
+    return `${task.key} has no lead and this session has no role. To take the lead role, call work_board_set_card_session_role {"key":"${task.key}","role":"lead"} without threadId. If that tool is not available, the owner can set the role in the card's role picker.`;
   };
   const templateReadCommands = Object.fromEntries(
     (["list", "show", "delete"] as const).map((action) => [
@@ -3709,14 +3718,16 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
                 warnings: result.ok && result.attachWarning ? [result.attachWarning.replace("attach KEY", `attach ${updated.key}`)] : [],
               };
               const closedBlock = closedThreads ? closedThreadsBlock(updated.key, closedThreads) : "";
+              const roleHint = attach.attached && ctx.threadId ? leadRoleHint(updated, ctx.threadId) : undefined;
               return input.options.json
                 ? JSON.stringify({
                     task: updated,
                     ...(attach.attached ? { attached: true } : {}),
+                    ...(roleHint ? { roleHint } : {}),
                     ...(attach.warnings.length ? { warnings: attach.warnings } : {}),
                     ...(closedThreads ? { closedThreads } : {}),
                   })
-                : { exitCode: 0, stdout: `Updated ${updated.key}  ${updated.title}${attach.attached ? `; attached ${ctx.threadId}` : ""}${closedBlock ? `\n${closedBlock}` : ""}`, stderr: attach.warnings.join("\n") };
+                : { exitCode: 0, stdout: `Updated ${updated.key}  ${updated.title}${attach.attached ? `; attached ${ctx.threadId}` : ""}${closedBlock ? `\n${closedBlock}` : ""}${roleHint ? `\n${roleHint}` : ""}`, stderr: attach.warnings.join("\n") };
             });
           },
         }),
@@ -4924,6 +4935,8 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
                 ctx,
               );
               const planWarning = createPlanStore(bb.storage.database(), store.tasks).advisoryFor(task);
+              // Read before the attach: a repeated attach changes nothing and gets no hint.
+              const mayHint = input.options.role === undefined && threadId === (ctx.threadId ?? process.env.BB_THREAD_ID) && !store.tasks.getTaskThreadByThreadId(task.id, threadId);
               // A CLI caller is a client: --role carries no authority of its own, only a manager's authorization does.
               const result =
                 delegationRpcContract.taskThreadsAttach.output.parse(
@@ -4937,9 +4950,10 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
                     { experimental_caller: { kind: "client" }, path: "manager CLI" },
                   ),
                 );
+              const roleHint = mayHint ? leadRoleHint(task, threadId) : undefined;
               return input.options.json
-                ? JSON.stringify({ task, ...result, ...(input.options.role !== undefined ? { role: input.options.role } : {}), planWarning })
-                : `Attached ${result.threadId} to ${task.key}${input.options.role !== undefined ? ` as ${input.options.role}` : ""}${planWarning ? `\n${planWarning}` : ""}`;
+                ? JSON.stringify({ task, ...result, ...(input.options.role !== undefined ? { role: input.options.role } : {}), planWarning, ...(roleHint ? { roleHint } : {}) })
+                : `Attached ${result.threadId} to ${task.key}${input.options.role !== undefined ? ` as ${input.options.role}` : ""}${planWarning ? `\n${planWarning}` : ""}${roleHint ? `\n${roleHint}` : ""}`;
             });
           },
         }),

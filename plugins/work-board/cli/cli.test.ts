@@ -353,9 +353,61 @@ describe("bb work-board CLI", () => {
       expect(stdout(await update("thr_manager", "--progress", "Queued"))).toBe("Updated ATT-1  Card");
       expect(stdout(await update("thr_lead", "--status", "in_progress"))).toBe("Updated ATT-1  Card");
       expect(await sessions()).toEqual([]);
-      expect(stdout(await update("thr_lead", "--progress", "Working"))).toBe("Updated ATT-1  Card; attached thr_lead");
+      expect(stdout(await update("thr_lead", "--progress", "Working"))).toBe(`Updated ATT-1  Card; attached thr_lead\n${noLeadHint("ATT-1")}`);
       expect(JSON.parse(stdout(await update("thr_worker", "--progress", "Helping", "--json")))).not.toHaveProperty("attached");
       expect(await sessions()).toEqual(["thr_lead"]);
+    } finally { await harness.dispose(); }
+  });
+
+  const noLeadHint = (key: string) => `${key} has no lead and this session has no role. To take the lead role, call work_board_set_card_session_role {"key":"${key}","role":"lead"} without threadId. If that tool is not available, the owner can set the role in the card's role picker.`;
+
+  async function hintBoard() {
+    const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+    await plugin(bb);
+    await harness.runCli(["project", "create", "--name", "Hint", "--prefix", "HNT"]);
+    for (const title of ["First", "Second"]) await harness.runCli(["create", "--project", "HNT", "--title", title]);
+    const parents: Record<string, string> = { thr_child: "thr_manager", thr_other: "thr_manager" };
+    harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => ({ id: threadId, title: threadId, status: "active", parentThreadId: parents[threadId] ?? null, archivedAt: null, deletedAt: null }) as never);
+    return { bb, harness };
+  }
+
+  it("update on a card with no lead prints the hint", async () => {
+    const { harness } = await hintBoard();
+    const run = async (thread: string, ...args: string[]) => stdout(await harness.runCli(args, { threadId: thread }));
+    vi.stubEnv("BB_THREAD_ID", undefined);
+    try {
+      expect(await run("thr_child", "update", "HNT-1", "--progress", "Working")).toBe(`Updated HNT-1  First; attached thr_child\n${noLeadHint("HNT-1")}`);
+      expect(JSON.parse(await run("thr_other", "update", "HNT-1", "--progress", "Helping", "--json"))).toMatchObject({ attached: true, roleHint: noLeadHint("HNT-1") });
+      expect(await run("thr_child", "attach", "HNT-2")).toBe(`Attached thr_child to HNT-2\n${noLeadHint("HNT-2")}`);
+      expect(await run("thr_child", "attach", "HNT-2")).toBe("Attached thr_child to HNT-2");
+      expect(JSON.parse(await run("thr_other", "attach", "HNT-2", "--json"))).toMatchObject({ roleHint: noLeadHint("HNT-2") });
+      // Attaching another session says nothing to the one that ran the command.
+      expect(await run("thr_child", "attach", "HNT-2", "--thread", "thr_third")).toBe("Attached thr_third to HNT-2");
+    } finally { vi.unstubAllEnvs(); await harness.dispose(); }
+  });
+
+  it("no hint with a lead", async () => {
+    const { bb, harness } = await hintBoard();
+    const db = bb.storage.database();
+    for (const { id, number } of db.prepare<[], { id: string; number: number }>("SELECT id, number FROM tasks").all())
+      db.prepare("INSERT INTO task_threads(id,task_id,thread_id,preset_name,title,live_status,attached_at,updated_at,role) VALUES (?,?,'thr_lead','p','lead','idle','2026-01-01','2026-01-01','lead')").run(`link${number}`, id);
+    const run = async (...args: string[]) => stdout(await harness.runCli(args, { threadId: "thr_child" }));
+    vi.stubEnv("BB_THREAD_ID", undefined);
+    try {
+      expect(await run("update", "HNT-1", "--progress", "Working")).toBe("Updated HNT-1  First; attached thr_child");
+      expect(await run("attach", "HNT-2")).toBe("Attached thr_child to HNT-2");
+    } finally { vi.unstubAllEnvs(); await harness.dispose(); }
+  });
+
+  it("keeps the attach failure output free of the role hint", async () => {
+    const { harness } = await hintBoard();
+    harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => ({ id: threadId, title: threadId, status: "stopping", parentThreadId: "thr_manager", archivedAt: null, deletedAt: null }) as never);
+    try {
+      expect(await harness.runCli(["update", "HNT-1", "--progress", "Working"], { threadId: "thr_child" })).toMatchObject({
+        exitCode: 0,
+        stdout: "Updated HNT-1  First",
+        stderr: expect.stringMatching(/^Could not attach thr_child to the card: .*; run bb work-board attach HNT-1\n?$/),
+      });
     } finally { await harness.dispose(); }
   });
 
@@ -1691,7 +1743,7 @@ describe("bb work-board CLI", () => {
     try {
       expect(
         JSON.parse(stdout(await harness.runCli(["attach", "ATT-1", "--json"]))),
-      ).toMatchObject({ task: { key: "ATT-1" }, threadId: "thr_cli_self" });
+      ).toMatchObject({ task: { key: "ATT-1" }, threadId: "thr_cli_self", roleHint: noLeadHint("ATT-1") });
     } finally {
       if (previousThreadId === undefined) delete process.env.BB_THREAD_ID;
       else process.env.BB_THREAD_ID = previousThreadId;
