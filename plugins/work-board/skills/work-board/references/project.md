@@ -24,7 +24,7 @@ Work Board sends the manager a batched notice only for a linked PR closed withou
 
 ## Stopped-lead reminders
 
-A card out of Backlog whose lead session stopped with nothing to wake it gets one `Stale status` message ("you stopped with nothing that would wake you") to the lead, then one to the manager if the lead stays stopped. Per project: `config set leadIdleNotices on|off` (default on) and `config set leadIdleMinutes N` (1-1440, default 10). If you receive one as a lead, continue the work, or record what you wait for on the card (a report such as `blocked` or `ready-close`, a pause or a question). A `working` report or a free-text note is not a wait. Taking a card's lead role moves it from Backlog to Planning, or to In progress when planning is off or its plan is approved (a plan exemption does not skip Planning).
+A card out of Backlog whose lead session stopped with nothing to wake it gets one `Stale status` message ("you stopped with nothing that would wake you") to the lead, then one to the manager if the lead stays stopped. Per project: `config set leadIdleNotices on|off` (default on) and `config set leadIdleMinutes N` (1-1440, default 10). If you receive one as a lead, continue the work, or record what you wait for on the card (a report such as `blocked` or `ready-close`, a pause or a question). Running checks on the card's linked open PR count as a wait by themselves. A `working` report or a free-text note is not a wait. Taking a card's lead role moves it from Backlog to Planning, or to In progress when planning is off or its plan is approved (a plan exemption does not skip Planning).
 
 ## Manager-only project settings
 

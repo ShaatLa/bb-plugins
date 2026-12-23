@@ -175,6 +175,15 @@ function setup() {
   return { world, bb, harness, store, db, project, card, link, sweep, at, observe, sent, queued, stops };
 }
 
+const RUNNING = { name: "ci", app: "github-actions", state: "pending" };
+
+/** Save the card's linked PR and the snapshot Git sync last read of it. */
+function linkPr(f: ReturnType<typeof setup>, taskId: string, pr: { state?: string; observedAt?: string; checks?: (typeof RUNNING)[]; excluded?: boolean } = {}) {
+  const { excluded = false, state = "open", observedAt = new Date(T0).toISOString(), checks = [RUNNING] } = pr;
+  f.db.prepare("INSERT OR REPLACE INTO task_pr_links(task_id, identity, payload) VALUES (?, 'owner/repo#1', ?)").run(taskId, JSON.stringify({ taskId, excluded }));
+  f.db.prepare("INSERT OR REPLACE INTO git_pr_snapshots(project_id, identity, payload) VALUES (?, 'owner/repo#1', ?)").run(f.project.id, JSON.stringify({ state, observedAt, checks }));
+}
+
 describe("a stopped lead", () => {
   it("is reminded after the grace, then the manager is told once", async () => {
     const f = setup();
@@ -313,6 +322,59 @@ describe("a stopped lead", () => {
     expect(f.world.sends).toEqual([]);
     await f.at(121);
     expect(f.sent(LEAD)).toHaveLength(1);
+  });
+
+  it("is not reminded, nor is the manager told, while a linked PR's checks run", async () => {
+    const f = setup();
+    const task = f.card("Example");
+    linkPr(f, task.id);
+    await f.observe();
+    for (const minute of [11, 25, 60]) await f.at(minute);
+    expect(f.world.sends).toEqual([]);
+  });
+
+  it("does not escalate once a linked PR's checks run after the reminder", async () => {
+    const f = setup();
+    const task = f.card("Example");
+    await f.observe();
+    await f.at(11);
+    f.world.run(f.queued(LEAD)[0]!);
+    await f.at(12);
+    linkPr(f, task.id);
+    for (const minute of [23, 60]) await f.at(minute);
+    expect(f.sent(MANAGER)).toEqual([]);
+  });
+
+  it("is reminded, then the manager is told, once a linked PR's checks have finished", async () => {
+    const f = setup();
+    const task = f.card("Example");
+    linkPr(f, task.id);
+    await f.observe();
+    await f.at(11);
+    linkPr(f, task.id, { checks: [{ ...RUNNING, state: "passed" }] });
+    await f.at(12);
+    expect(f.sent(LEAD)).toHaveLength(1);
+    f.world.run(f.queued(LEAD)[0]!);
+    await f.at(13);
+    await f.at(24);
+    expect(f.sent(MANAGER)).toHaveLength(1);
+  });
+
+  it.each([
+    ["an open PR with a running check", {}, false],
+    ["a draft PR with a running check", { state: "draft" }, false],
+    ["an excluded link", { excluded: true }, true],
+    ["a closed PR", { state: "closed" }, true],
+    ["a merged PR", { state: "merged" }, true],
+    ["only a required check that never reported", { checks: [{ ...RUNNING, app: "required" }] }, true],
+    ["only an ignored check", { checks: [{ ...RUNNING, name: "example/ready-check" }] }, true],
+    ["a snapshot two hours old", { observedAt: new Date(T0 - 120 * MINUTE).toISOString() }, true],
+  ])("judges %s", (_name, pr, eligible) => {
+    const f = setup();
+    const task = f.card("Example");
+    f.db.prepare("INSERT INTO git_sync_projects(project_id, payload) VALUES (?, ?)").run(f.project.id, JSON.stringify({ prWaitIgnoredChecks: ["example/ready-check"] }));
+    linkPr(f, task.id, pr);
+    expect(leadCards(f.db, f.project.id, T0).map((card) => card.id)).toEqual(eligible ? [task.id] : []);
   });
 
   it.each([
