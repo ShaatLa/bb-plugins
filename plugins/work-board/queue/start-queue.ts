@@ -105,7 +105,7 @@ export async function startQueueWaiting(bb: BbPluginApi, projectId: string, stor
       const autoActive = activeStart(db, card.taskId);
       if (autoActive?.origin === "auto_unassigned") {
         const hold = unassignedHeadHold(db, card.taskId, card.stayId);
-        if (hold?.kind === "launching") { result.set(card.taskId, { reason: "auto_launching", detail: "launching a new lead session" }); continue; }
+        if (hold?.kind === "launching") { result.set(card.taskId, { reason: "auto_launching", detail: `launching a new ${autoActive.step ?? "lead"} session` }); continue; }
         if (hold?.kind === "reconcile") { result.set(card.taskId, { reason: "auto_reconcile", detail: hold.detail }); continue; }
       }
     }

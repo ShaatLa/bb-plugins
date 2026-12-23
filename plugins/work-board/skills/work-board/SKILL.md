@@ -26,6 +26,8 @@ Fetch files with `bb work-board attachment get ID --out PATH`. Follow omission h
 
 In a project with `triage=on`, `preflight` and `show` may print a `Triage:` line. Follow it: Fast Track has no plan, launch the executor directly; Planning needs an approved plan first, and a critical card also needs the owner's approval. The project manager triages an unstarted card with `work_board_triage_card {key, route, reason, critical?}`.
 
+A triaged card may be planned by the planning pipeline, one fresh session per step (discovery, planner, critic). In a step session do only your step: discovery saves the Context Pack, the planner saves the plan, the critic reviews it; then end your turn. Work Board submits the plan to the critic. A planner asks the owner with `question add` and ends; if the card is too large for one plan, it runs `bb work-board plan decompose KEY --file PATH` with 2–4 `{title, description, dod: [text], dependsOn: [index]}` instead.
+
 ## Work and handoff
 
 Replace Current state at milestones with `bb work-board update KEY --progress "…"` (4 KB). Include results, next step, blockers and evidence links. Keep history in comments. Post one `bb work-board comment KEY --body "…"` per meaningful result with validation and remaining risks. Attach long reports (8 KB comment limit). Never include secrets.

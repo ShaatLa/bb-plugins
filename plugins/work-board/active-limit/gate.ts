@@ -9,13 +9,15 @@ import { noticeFormerLead } from "../session-roles/notice";
 import type { LeadTransfer } from "../session-roles/service";
 import { errorMessage } from "../shared/errors";
 import { gateCapabilitySchema, GATE_PLUGIN, OCCUPANCY_PROOF_HOLD_MESSAGE, type GateHeld, type GateHoldCode, type GateOff, type GateReceipt } from "../shared/active-gate";
-import { isClosedStatus } from "../shared/workflow-policy";
 import { diagnosticText, holdText, inspectAdmission, OccupancyProofRefusal, ProjectLimitRefusal, queueAdmission, readFactsIfLimited } from "./admission";
 import { wakeReturns } from "../queue/auto-dispatch";
 import { forgetReturn, unreadClears } from "../pause/returners";
 import { computeOccupancy } from "./occupancy";
 import { getAttempt, getAttemptByLaunch, insertAttempt, isUnresolved, localLaunchBlocking, openGateAttemptOf, sameBinding, transition, type GateAttempt } from "./gate-store";
 import { getLimit, recordAudit } from "./store";
+import { stepRole } from "../pipeline/state";
+import type { PipelineStep } from "../schedule/store";
+import { isClosedStatus, planningStatusOf, startsFromStatus } from "../shared/workflow-policy";
 import { approvedStop, closeReleaseOf } from "./resolution/approved-stop";
 import { unsettledQueueDelivery, unsettledText } from "../queue/queue-starts";
 import { autoDispatchEnabled } from "../queue/auto-settings";
@@ -133,13 +135,14 @@ export function gateService(bb: BbPluginApi, store: TasksApiStore) {
   /** On first acquisition the launch id must name the stored launching row of exactly this project, card and parent: another launch never borrows it. */
   function correlationHeld(input: Reserve, projectId: string): GateHeld | null {
     if (input.workBoardLaunchId === undefined) return null;
-    const row = db.prepare<[string], { task_id: string; project_id: string; parent_thread_id: string | null; state: string; origin: string | null; queue_stay: string | null }>(
-      "SELECT task_id, project_id, parent_thread_id, state, origin, queue_stay FROM scheduled_starts WHERE launch_id=?",
+    const row = db.prepare<[string], { task_id: string; project_id: string; parent_thread_id: string | null; state: string; origin: string | null; queue_stay: string | null; step: PipelineStep | null }>(
+      "SELECT task_id, project_id, parent_thread_id, state, origin, queue_stay, step FROM scheduled_starts WHERE launch_id=?",
     ).get(input.workBoardLaunchId);
     if (!row || row.state !== "launching" || row.task_id !== input.taskId || row.project_id !== projectId || row.parent_thread_id !== input.parentThreadId)
       return held("scope_mismatch", "That launch id is not a Work Board start in flight for this card and parent.", false);
     if (row.origin === AUTO_UNASSIGNED_ORIGIN) {
-      if (input.role !== "lead") return held("scope_mismatch", "Automatic unassigned launch must reserve role lead.", false);
+      const role = row.step ? stepRole(row.step) : "lead";
+      if (input.role !== role) return held("scope_mismatch", `Automatic unassigned launch must reserve role ${role}.`, false);
       if (!autoDispatchEnabled(db, projectId)) return held("scope_mismatch", "Automatic queue dispatch is not enabled for this project.", true);
       if (managerOf(db, projectId) !== input.parentThreadId) return held("scope_mismatch", "The project manager changed while the launch was prepared.", true);
       const stay = currentStay(db, input.taskId);
@@ -421,7 +424,8 @@ export function gateService(bb: BbPluginApi, store: TasksApiStore) {
               "SELECT thread_id FROM task_threads WHERE task_id=? AND role='lead' AND historical_lead=0 AND thread_id<>?",
             ).get(fresh.taskId, input.threadId!);
             if (incumbent) throw new StructuralAttachmentRefusal(`The card already has another current lead (${incumbent.thread_id}).`);
-            if (fresh.role !== "lead") throw new StructuralAttachmentRefusal("Automatic unassigned launch must attach with role lead.");
+            const wanted = autoRow.step ? stepRole(autoRow.step) : "lead";
+            if (fresh.role !== wanted) throw new StructuralAttachmentRefusal(`Automatic unassigned launch must attach with role ${wanted}.`);
             let written: { transfer: LeadTransfer | null; existing: boolean };
             try {
               written = writeAttach(bb, store, { task: scope.task, thread, role: fresh.role, caller: { kind: "plugin", pluginId: GATE_PLUGIN }, path: "Spawn Gate RPC", correlated: true });
@@ -429,14 +433,20 @@ export function gateService(bb: BbPluginApi, store: TasksApiStore) {
               if (error instanceof ProjectLimitRefusal || error instanceof OccupancyProofRefusal) throw error;
               throw new StructuralAttachmentRefusal(errorMessage(error));
             }
-            const currentLead = db.prepare<[string, string], { one: number }>(
-              "SELECT 1 AS one FROM task_threads WHERE task_id=? AND thread_id=? AND role='lead' AND historical_lead=0",
-            ).get(fresh.taskId, input.threadId!);
-            if (!currentLead) throw new StructuralAttachmentRefusal("The attached child could not be verified as current lead.");
+            const attached = db.prepare<[string, string, string], { one: number }>(
+              "SELECT 1 AS one FROM task_threads WHERE task_id=? AND thread_id=? AND role=? AND historical_lead=0",
+            ).get(fresh.taskId, input.threadId!, wanted);
+            if (!attached) throw new StructuralAttachmentRefusal(autoRow.step ? `The attached child could not be verified as ${wanted}.` : "The attached child could not be verified as current lead.");
             transfer = written.transfer;
             if (!transition(db, fresh.attemptId, ["reserved", "unknown", "attachment_pending"], "attached", { threadId: input.threadId!, outcomeCause: "child_confirmed", expectThread: fresh.threadId })) throw new Error("The attempt changed while the child was attached.");
             settleAutoLaunched(db, autoRow.id, input.threadId!);
-            leaveQueue(db, fresh.taskId, { cause: "auto_started", actor: "Work Board" });
+            // A planning step leaves the card queued for the next one; the lead ends the stay.
+            if (autoRow.step) {
+              const planning = planningStatusOf(scope.project);
+              if (planning && planning !== scope.task.status && startsFromStatus(scope.project, scope.task.status) && !store.tasks.planGate(scope.task, planning) && !store.tasks.dodGate(scope.task, planning))
+                store.tasks.updateTask(scope.task.id, { status: planning, statusLog: { by: "Work Board", cause: "planning started" } });
+              store.tasks.createComment({ taskId: scope.task.id, kind: "system", authorName: "Work Board", body: `Planning: ${autoRow.step} started in @thread:${input.threadId}` });
+            } else leaveQueue(db, fresh.taskId, { cause: "auto_started", actor: "Work Board" });
             committed = true;
             return;
           }

@@ -2,6 +2,7 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { executorHolderRoles } from "../config/executor-holder-roles";
 import type { LinkOrigin, TaskThreadLiveStatus } from "../db/types";
 import { threadUnavailable } from "../lifecycle/thread-links";
+import { stepThreads } from "../pipeline/state";
 import { lanePosition, rowOf, START_QUEUE } from "../queue/store";
 import { deliveredTexts } from "../shared/delivered-texts";
 import { cardTitleRole, REVIEW_ROLES, reviewRoleOf } from "../shared/thread-role";
@@ -43,12 +44,14 @@ function assignment(db: Database, taskId: string) {
     "SELECT DISTINCT reviewer_thread FROM task_plan_reviews WHERE task_id=? AND reviewer_thread IS NOT NULL ORDER BY reviewer_thread",
   ).all(taskId).map(row => row.reviewer_thread);
   const launch = db.prepare<[string], { thread_id: string }>(
-    "SELECT thread_id FROM scheduled_starts WHERE task_id=? AND state='launched' AND thread_id IS NOT NULL ORDER BY id DESC LIMIT 1",
+    "SELECT thread_id FROM scheduled_starts WHERE task_id=? AND state='launched' AND thread_id IS NOT NULL AND step IS NULL ORDER BY id DESC LIMIT 1",
   ).get(taskId)?.thread_id;
+  // A planning pipeline session prepares the card; it never counts as its executor.
+  const steps = stepThreads(db, taskId);
   const queue = rowOf(db, taskId);
   const queued = queue && queue.thread_id !== START_QUEUE && lanePosition(db, queue) === 1 ? queue.thread_id : undefined;
   const roles = card ? executorHolderRoles(db, card.project_id) : [];
-  return { card, links, priorHolders, reviewers, launch, queued, roles };
+  return { card, links, priorHolders, reviewers, launch, queued, roles, steps };
 }
 
 export const reviewLabels = new Set<string>([...REVIEW_ROLES, "reader", "reviewer"]);
@@ -83,6 +86,7 @@ export async function resolveCardExecutor(bb: BbPluginApi, taskId: string, { liv
   const { key } = snapshot.card;
   const known = new Set([...snapshot.links.map(link => link.thread_id), ...snapshot.priorHolders]);
   const reviewers = new Set(snapshot.reviewers);
+  const steps = new Set(snapshot.steps);
   const signal = AbortSignal.timeout(LOOKUP_MS);
   const reads = new Map<string, Promise<Thread | null>>();
   function read(threadId: string): Promise<Thread | null> {
@@ -122,7 +126,7 @@ export async function resolveCardExecutor(bb: BbPluginApi, taskId: string, { liv
     if (!current()) return { kind: "unknown" };
     const ancestors = new Set(members.flatMap(member => typeof member.ancestor === "string" ? [member.ancestor] : []));
     const roots = members.filter(({ link, ancestor, thread }) =>
-      link.link_origin !== "parent" && typeof ancestor !== "string" && !reviewers.has(link.thread_id) &&
+      link.link_origin !== "parent" && typeof ancestor !== "string" && !reviewers.has(link.thread_id) && !steps.has(link.thread_id) &&
       (!liveOnly || (thread && isLiveExecutorThread(thread))));
     const workRoots = roots.filter(({ link, thread }) =>
       !reviewTitle(thread?.title ?? link.title, key) && !reviewTitle(link.title, key));

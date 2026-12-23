@@ -152,6 +152,16 @@ With the project setting `triage` set to `on` (`bb work-board config set triage 
 
 A triaged card follows its route from Backlog, Todo or Planning, and each route taken is written on the card. A card moved to another tracker loses its route; the comment stays. `queue list` marks entries `fast track` or `planning`; `preflight` and `show` print a `Triage:` line. With `triage` off the records stay and nothing reads them. The setting and the records are local and excluded from archives.
 
+### Planning pipeline
+
+With `triage` on, planning on, Plan freeze on, a plan version limit of 1 to 3 and the session roles `scout`, `planner` and `critic` in the tracker's list, a `planning` card is not given to a lead at once. The dispatcher starts three fresh sessions in turn with `--role discovery`, `planner` and `critic` (attached as `scout`, `planner`, `critic`); the card stays queued, moves to Planning and holds no later row. Discovery saves a [Context Pack](#context-pack), the planner saves the plan, and Work Board submits it to the critic. A higher or missing limit or a missing role keeps the ordinary lead start, and a card that already has a lead keeps the ordinary rules. A run ends one of three ways, and each step and outcome is written on the card:
+
+- **Ready for Dev.** The plan is approved (a critical card also by the owner, whose approval is refused until the critic has approved that version). The sessions are archived and the dispatcher starts the lead.
+- **Decomposed.** The planner runs `bb work-board plan decompose KEY --file PATH` with 2 to 4 subcards `[{title, description, dod: [text], dependsOn: [index]}]`; they are created in Backlog with their dependencies. The card becomes their epic and its Definition of done moves into the description. A card already in an epic gets its subcards in that epic and is canceled, and the dependencies move to the subcards. A card with a parent or subtasks is refused.
+- **Blocked.** An open question stops the run and its sessions. The question is a step session's, the version limit's, or one Work Board asks when a step ends without its output or its launch is refused for good (so it holds no later queue row). After the answer a new run starts at the planner (at discovery without a Context Pack); when the critic stopped the run, the saved version goes to a new critic and no new version is used. The answer is sent to nobody; the new session reads it on the card. "Leave the card to me" keeps it blocked.
+
+Triaging the card again starts a new run.
+
 ## Limit on active cards
 
 The owner can cap how many cards of a project hold a slot at once (project settings, **Active cards**, or the **Active** chip in the board's top bar; Off by default). Both write one field through `updateActiveCardLimit`, checked against a revision, so a stale write changes nothing. Agents read `config get activeCardLimit` and `activeCardLimitRevision`; `config set activeCardLimit` takes the project manager's [authorization](#manager-settings) and `--expected-revision`, and is refused with `owner_only` without one.

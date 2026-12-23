@@ -1,5 +1,6 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksStore } from "../db";
+import { BLOCKED_ON_QUESTION, markBlocked, pipelineRun } from "../pipeline/state";
 import { iterationDecisionCopy, iterationQuestionCopy } from "./iteration-question-copy";
 import { createUlid } from "../db/store";
 import { createOnceNotices, type NoticeRow } from "../notices/once";
@@ -74,9 +75,12 @@ export function planIterationDecision(db: Database, tasks: TasksStore, taskId: s
   return { questionIds, decision: {
     questionId: current.hold.question_id, cutOptionId: current.hold.cut_option_id,
     choice: current.hold.choice, additionalVersions: current.ceiling, allowance: current.hold.allowance,
-    used: current.used, limit: current.limit, held: current.used >= current.limit,
+    used: current.used, limit: current.limit, held: current.used >= current.limit && !pipelineSplit(db, taskId, current.hold),
   } };
 }
+
+/** A split of a planning-pipeline card holds nothing: its planner does the split. */
+const pipelineSplit = (db: Database, taskId: string, hold: Hold) => hold.choice === "split" && pipelineRun(db, taskId) !== null;
 
 function readQuestion(db: Database, id: string) {
   const row = db.prepare<[string], { payload: string }>("SELECT payload FROM task_questions WHERE id=?").get(id);
@@ -113,7 +117,7 @@ export function refusePlanIteration(db: Database, tasks: TasksStore, task: Task,
     }
     const question = questionSchema.parse({
       id: questionId, taskId: task.id, kind: "decision", mode: "single",
-      ...iterationQuestionCopy({ ...current, key: task.key, cutId: cut, splitId: split, reduceId: reduce, cancelId: cancel }),
+      ...iterationQuestionCopy({ ...current, key: task.key, cutId: cut, splitId: split, reduceId: reduce, cancelId: cancel, pipeline: pipelineRun(db, task.id) !== null }),
       selectedOptionIds: [], answeredBy: null, revision: 1, createdAt: now, updatedAt: now,
     });
     db.prepare("INSERT INTO task_questions (id,task_id,payload) VALUES (?,?,?)").run(questionId, task.id, JSON.stringify(question));
@@ -141,7 +145,7 @@ export function projectIterationHolds(db: Database, tasks: TasksStore, projectId
   const rows = db.prepare<[string], { task_id: string }>("SELECT DISTINCT task_id FROM plan_iteration_holds WHERE project_id=?").all(projectId);
   return rows.flatMap(({ task_id }) => {
     const current = active(db, tasks, task_id);
-    return current?.hold.project_id === projectId ? [{ taskId: task_id, used: current.used, limit: current.limit }] : [];
+    return current?.hold.project_id === projectId && !pipelineSplit(db, task_id, current.hold) ? [{ taskId: task_id, used: current.used, limit: current.limit }] : [];
   });
 }
 
@@ -184,6 +188,8 @@ export function answerIterationQuestion(db: Database, tasks: TasksStore, hold: H
   });
   const decider = actor.oracle ? "oracle" : "owner";
   const terminal = option === hold.reduce_option_id ? "reduce" : option === hold.cancel_option_id ? "cancel" : null;
+  if (terminal !== "cancel" && pipelineRun(db, hold.task_id) && markBlocked(db, hold.task_id))
+    tasks.createComment({ taskId: hold.task_id, kind: "system", authorName: "Work Board", body: BLOCKED_ON_QUESTION });
   if (terminal) {
     const task = tasks.getTask(hold.task_id)!;
     const project = tasks.getProject(task.projectId)!;

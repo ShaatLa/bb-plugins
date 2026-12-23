@@ -2,6 +2,7 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { openGateAttemptOf } from "../active-limit/gate-store";
 import { openReservationOf } from "../active-limit/store";
 import { OWNER_QUESTION, UNANSWERED_QUESTION } from "../db/waiting-on-owner";
+import { nextStep, pipelineRun } from "../pipeline/state";
 import { CRITICAL_WAITING } from "../triage/store";
 import { activeStart, cardFacts, latestAutoUnassignedForStay, unfinishedPredecessors } from "../schedule/store";
 import { unsettledQueueDelivery } from "./queue-starts";
@@ -34,6 +35,9 @@ export function unassignedCandidateSkip(db: Database, taskId: string, options: {
   if (db.prepare<[string, string], { one: number }>("SELECT 1 AS one FROM task_pauses WHERE task_id=? AND applied=1 AND signal<>'held' AND (until IS NULL OR until>?) LIMIT 1").get(taskId, new Date(nowMs).toISOString())) return "the card is paused";
   if (db.prepare<[string], { one: number }>(`SELECT 1 AS one FROM task_questions q WHERE q.task_id=? AND ${UNANSWERED_QUESTION}`).get(taskId)) return "the card waits for a decision";
   if (db.prepare<[string], { one: number }>(`SELECT 1 AS one FROM tasks t WHERE t.id=? AND ${CRITICAL_WAITING}`).get(taskId)) return "the card waits for an owner decision";
+  // A card whose planning step is under way does not hold the rows behind it.
+  const planning = nextStep(db, taskId);
+  if (planning?.kind === "wait") return `planning: ${planning.why}`;
   return null;
 }
 
@@ -70,7 +74,9 @@ export function unassignedHeadHold(db: Database, taskId: string, stay: string | 
   }
   if (stay !== null) {
     const last = latestAutoUnassignedForStay(db, taskId, stay);
-    if (last?.state === "refused") {
+    // A planning step whose session ran is the pipeline's to judge; one of an ended run, or of a card that left the pipeline, holds nothing.
+    const run = last?.step ? pipelineRun(db, taskId) : null;
+    if (last?.state === "refused" && !(last.step && (last.threadId || !run || last.createdAt < run.at))) {
       const reason = last.error ?? last.reasonCode ?? "refused";
       if (last.retryAfter === null) return { kind: "refused", reason };
       const retryAfterMs = Date.parse(last.retryAfter);

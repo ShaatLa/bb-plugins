@@ -81,3 +81,16 @@ it("shows Context Pack versions before current state", async () => {
   const state = await slot.findByRole("region", { name: "Current state" });
   expect(slot.getByRole("region", { name: "Context Pack" }).compareDocumentPosition(state) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 });
+
+it("shows no Context Pack section on a card without a pack", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+  harnesses.push(harness);
+  const store = createStore(bb); registerTasksApi(bb, store);
+  const project = store.tasks.createProject({ name: "State", prefix: "STA", color: "blue" });
+  const task = store.tasks.createTask({ projectId: project.id, title: "Task" });
+  const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)]));
+  const slot = renderSlot(app.navPanels[0]!, { subPath: `task/${task.key}` }, { rpc });
+  await slot.findByRole("region", { name: "Current state" });
+  await waitFor(() => expect(slot.queryByRole("region", { name: "Context Pack" })).toBeNull());
+  expect(slot.inspection.rpcCalls).toContainEqual(expect.objectContaining({ method: "listContextPacks" }));
+});

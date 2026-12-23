@@ -1,6 +1,7 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { createUlid } from "../db/store";
 import { cardComment, createOnceNotices, type NoticeRow } from "../notices/once";
+import { pipelineRun } from "../pipeline/state";
 import { managerOf } from "../queue/store";
 import { errorMessage } from "../shared/errors";
 import { taskPlanMarkdownLink } from "../shared/task-link";
@@ -36,6 +37,8 @@ type Payload = {
   by?: "Oracle";
   /** The lead and manager the destinations were chosen for; a write is withheld when either changed since. */
   lead: string | null; manager: string | null;
+  /** A planning-pipeline card: the decision is written on the card only, and the next planning run acts on it. */
+  pipeline?: true;
 };
 type Notice = {
   notice_id: string; hold_id: string; project_id: string; task_id: string; task_key: string; state: string;
@@ -95,6 +98,12 @@ function withdrawnText(leg: Leg): string {
   }
 }
 
+function pipelineText(kind: Kind, versions: number | null, by?: string): string {
+  if (kind === "close") return `${who(by)} decided not to do the card, and it was canceled. Its planning ends.`;
+  const next = kind === "allow" ? `allowed ${grantText(versions)}; a new planning run revises the plan` : kind === "reduce" ? "asked to reduce the plan to the minimum; a new planning run revises it" : "chose to split the card; a new planning run splits it";
+  return `${who(by)} ${next}.`;
+}
+
 function deliveryText(taskKey: string, payload: Payload, destination: string): string {
   const cancels = [...new Set(payload.cancels.map(cancel => withdrawnText(cancel)))];
   const possibly = payload.cancels.some(cancel => cancel.possibly);
@@ -102,8 +111,8 @@ function deliveryText(taskKey: string, payload: Payload, destination: string): s
   if (cancels.length) {
     parts.push(`The previous decision is withdrawn: ${cancels.join("; ")} no longer applies.${possibly ? " That message may already have reached you; treat it as withdrawn." : ""}`);
   }
-  parts.push(...[...new Set(payload.legs.map(leg => instruction(leg, payload.versions, payload.by)))]);
-  if (isCard(destination)) parts.push("No live session could take this, so it is recorded here.");
+  parts.push(...[...new Set(payload.legs.map(leg => payload.pipeline ? pipelineText(leg.kind, payload.versions, payload.by) : instruction(leg, payload.versions, payload.by)))]);
+  if (isCard(destination) && !payload.pipeline) parts.push("No live session could take this, so it is recorded here.");
   return `${taskKey} · plan iteration decision${payload.changed ? " changed" : ""}\n\n${parts.join("\n\n")}\n\nPlan: ${taskPlanMarkdownLink(taskKey)}`;
 }
 
@@ -175,7 +184,9 @@ async function planNotice(bb: BbPluginApi, noticeId: string, waitMs = routing.re
   const legs: Leg[] = [{ role: "lead", kind }];
   if (kind === "split" || kind === "close") legs.push({ role: "manager", kind });
   if (saverId) legs.push({ role: "saver", kind });
+  const pipeline = pipelineRun(db, notice.task_id) !== null;
   const destinationOf = (leg: Leg): string | "?" | null => {
+    if (pipeline) return "card";
     if (leg.role === "saver") return saver === "live" ? saverId : saver === "absent" ? null : "?";
     if (leg.role === "manager") return manager === "live" ? managerId : manager === "absent" ? "card" : "?";
     if (lead === "live") return leadId;
@@ -221,7 +232,7 @@ async function planNotice(bb: BbPluginApi, noticeId: string, waitMs = routing.re
       const alreadyTold = retained.some(row => row.destination === destination || (isCard(destination) && row.state === "on_card"));
       const cancels = alreadyTold ? [] : wanted.cancels;
       if (!mine.length && !cancels.length) continue;
-      const payload: Payload = { legs: mine, cancels, versions: notice.additional_versions, changed: notice.changed_answer === 1, lead: leadId, manager: managerId, ...(notice.decider === "oracle" ? { by: "Oracle" as const } : {}) };
+      const payload: Payload = { legs: mine, cancels, versions: notice.additional_versions, changed: notice.changed_answer === 1, lead: leadId, manager: managerId, ...(notice.decider === "oracle" ? { by: "Oracle" as const } : {}), ...(pipeline ? { pipeline: true as const } : {}) };
       const json = JSON.stringify(payload);
       if (isCard(destination)) {
         const slot = rows.filter(row => isCard(row.destination)).length;

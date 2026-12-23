@@ -94,6 +94,13 @@ export const MIGRATIONS: readonly Migration[] = [
      by_thread_id TEXT NOT NULL,
      at TEXT NOT NULL
    );`,
+  // The planning pipeline: which step a start launches, the one action it owes after its attach, and the card's current run, its outcome and the step that stopped it.
+  `ALTER TABLE scheduled_starts ADD COLUMN step TEXT CHECK(step IN ('discovery','planner','critic'));
+   ALTER TABLE scheduled_starts ADD COLUMN after_attach TEXT;
+   ALTER TABLE task_triage ADD COLUMN run_at TEXT;
+   ALTER TABLE task_triage ADD COLUMN outcome TEXT CHECK(outcome IN ('ready','blocked'));
+   ALTER TABLE task_triage ADD COLUMN question_id TEXT;
+   ALTER TABLE task_triage ADD COLUMN owes TEXT CHECK(owes IN ('discovery','planner','critic'));`,
 ];
 
 /** Initialize a fresh database or open one already upgraded through 0.229.1. */

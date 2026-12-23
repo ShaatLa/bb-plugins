@@ -30,6 +30,7 @@ import { createDependencyStore } from "../dependencies/store";
 import { createPlanStore, PlanError } from "../plans/store";
 import { createPlanValidation } from "../plans/validator";
 import { createPlanNoteStore } from "../plans/notes";
+import { isPastStep, isStepThread } from "../pipeline/state";
 import { deliverPlanReview, reviewerProblem, wakeReviewer } from "../plans/delivery";
 import { cardInWork, noticeLeftApproved } from "../plans/notice";
 import { noticeScopeChange } from "../plans/scope-notice";
@@ -1011,6 +1012,8 @@ function runNoteWrite<T extends { taskId: string }>(bb: BbPluginApi, store: Task
   }
 }
 
+const NOTHING_TO_DELIVER: Awaited<ReturnType<typeof deliverPlanReview>> = { delivered: "sent", threadId: null, deliveries: [] };
+
 /**
  * Plan decisions: feedback and approval by the owner (RPC) or by the assigned reviewer thread (CLI only; `version` is
  * then the version the reviewer read), with the message to the session that waits on the review. Reviewer-only writes
@@ -1039,7 +1042,8 @@ export function createPlanReviewFlow(bb: BbPluginApi, store: TasksApiStore) {
       // The feedback is saved above; delivery only wakes the author, and its failure is reported, not undone.
       const text = () => buildFeedbackMessage({ taskKey, version, notes: orderNotes(sent, body), by: reviewerVersion === undefined ? "the owner" : actorLabel(by), reviewer, holdInstruction: iterationHoldInstruction(planIterationDecision(bb.storage.database(), store.tasks, taskId).decision) });
       const recipients = plans.resultRecipients(taskId, version);
-      const delivery = await deliverPlanReview(bb, {
+      // A planner of an ended run is archived; the next one reads the notes on the card.
+      const delivery = isPastStep(bb.storage.database(), taskId, recipients.actor) ? NOTHING_TO_DELIVER : await deliverPlanReview(bb, {
         taskId,
         recipients,
         text,
@@ -1057,9 +1061,11 @@ export function createPlanReviewFlow(bb: BbPluginApi, store: TasksApiStore) {
       const message = ownerPending
         ? buildOwnerPendingMessage({ taskKey, version, by: actorLabel(by), note: given })
         : buildApprovalMessage({ taskKey, version, by: reviewerVersion === undefined ? "the owner" : actorLabel(by), note: given });
-      const delivery = await deliverPlanReview(bb, {
+      const recipients = plans.resultRecipients(taskId, version);
+      // A pipeline planner does no development: the lead starts on the approved plan, so the final approval is not sent to it.
+      const delivery = (!ownerPending && isStepThread(bb.storage.database(), taskId, recipients.actor)) || isPastStep(bb.storage.database(), taskId, recipients.actor) ? NOTHING_TO_DELIVER : await deliverPlanReview(bb, {
         taskId,
-        recipients: plans.resultRecipients(taskId, version),
+        recipients,
         text: message,
         copyText: (actor) => buildResultCopyMessage({ taskKey, headline: message.split("\n")[0]!, actor }),
         steerActor: steersPlanVerdict(taskId, reviewerVersion),
@@ -1376,7 +1382,9 @@ export function registerHandlers(
           ? buildApprovalMessage({ taskKey: task.key, version, by: "the owner" })
           : () => buildStateChangeMessage({ taskKey: task.key, version, holdInstruction: iterationHoldInstruction(planIterationDecision(bb.storage.database(), store.tasks, taskId).decision), reviewer: result.plan.reviewer.kind === "thread" && result.plan.reviewer.threadId ? result.plan.reviewer.threadId : "owner" });
         const recipients = plans.resultRecipients(taskId, version);
-        deliveries = (await deliverPlanReview(bb, { taskId, recipients, text, copyText: (actor) => buildResultCopyMessage({ taskKey: task.key, headline: (typeof text === "string" ? text : text()).split("\n")[0]!, actor }) })).deliveries;
+        // As in `approve` above: a pipeline planner is not told to start the work.
+        if (!(state === "approved" ? isStepThread : isPastStep)(bb.storage.database(), taskId, recipients.actor))
+          deliveries = (await deliverPlanReview(bb, { taskId, recipients, text, copyText: (actor) => buildResultCopyMessage({ taskKey: task.key, headline: (typeof text === "string" ? text : text()).split("\n")[0]!, actor }) })).deliveries;
       }
       if (before === "approved" && state !== "approved")
         await noticeLeftApproved(bb, store.tasks, { taskId, version: result.plan.version, state, reason: "the owner changed its state", changedBy: author.threadId, inWork, exclude: deliveries.map((entry) => entry.threadId) });

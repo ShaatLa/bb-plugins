@@ -42,6 +42,7 @@ const ALLOWED: Record<string, Array<[RegExp, string]>> = {
   "triage/store.ts": [[/CRITICAL_WAITING/, "plan states"]],
   "plans/store.ts": [[/in_review|state/, "plan states"]],
   "plans/pause.ts": [[/in_review/, "plan states"]],
+  "pipeline/state.ts": [[/p\.state='in_review'/, "plan states"]],
   "plans/iteration-limit.ts": [[/UPDATE plan_iteration_notices SET state='canceled'/, "a notice-row state"]],
   "plans/iteration-routing.ts": [[/canceled/, "notice and delivery row states, not a task status"]],
   "plans/notes.ts": [[/in_review/, "plan states"]],

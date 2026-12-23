@@ -68,6 +68,7 @@ type DeliveryResult = { delivered: "sent" | "failed" | "no_thread"; deliveries: 
  * result over by hand.
  */
 export function deliveryNotice(result: DeliveryResult, what: string, handoff: { key: string; version: number; verdict: string }): { tone: "ok" | "warn"; text: string } {
+  if (result.deliveries.length === 0) return { tone: "ok", text: `${what} saved` };
   const missed = result.deliveries.filter((entry) => entry.delivered !== "sent");
   if (missed.length === 0) return { tone: "ok", text: `${what} sent to the agent` };
   const who = missed.map((entry) => entry.threadId ?? "the plan author").join(", ");

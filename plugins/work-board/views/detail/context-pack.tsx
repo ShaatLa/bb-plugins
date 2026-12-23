@@ -37,8 +37,10 @@ export function ContextPackSection({ taskId }: { taskId: string }) {
   const item = candidate?.version === version ? candidate : null;
   const totals = selectedMeta?.counts;
   const diff = item && diffPacks(detail.data?.previous?.pack ?? null, item.pack);
+  // A card with no saved pack shows no section.
+  if (query.data && !selectedMeta && !query.error) return null;
   return <section aria-label="Context Pack" className="my-4 rounded-lg border p-3">
-    {query.error || detail.error ? <p role="alert">{query.error || detail.error}</p> : !query.data ? <p role="status">Loading Context Pack…</p> : !selectedMeta ? <p>Context Pack: none yet</p> : <>
+    {query.error || detail.error ? <p role="alert">{query.error || detail.error}</p> : !query.data || !selectedMeta ? <p role="status">Loading Context Pack…</p> : <>
       <div className="flex flex-wrap gap-2 text-sm"><strong>Context Pack</strong><span>v{selectedMeta.version} · <time dateTime={selectedMeta.createdAt}>{new Date(selectedMeta.createdAt).toLocaleString([], { dateStyle: "medium", timeStyle: "short" })}</time> · {selectedMeta.author.name}</span><span>{totals!.files} files · {totals!.contracts} contracts · {totals!.consumers} consumers · {totals!.outsideConsumers} outside scope</span><span>{diff ? `+${diff.added} −${diff.removed} ~${diff.changed}` : version === 1 ? "First version" : "Loading changes…"}</span><label>Version <select aria-label="Context Pack version" value={selectedMeta.version} onChange={event => setSelected(Number(event.target.value))}>{versions.map(v => <option value={v.version} key={v.version}>v{v.version}</option>)}</select></label></div>
       <details><summary>Show Context Pack</summary>{!item ? <p role="status">Loading Context Pack version…</p> : <><Folder tree={makeTree(item.pack)} pack={item.pack} /><h4>UI components</h4><ul>{item.pack.uiComponents.map(x => <li key={x}>{x}</li>)}</ul><details><summary>Sources</summary><ul>{item.pack.sources.map(x => <li key={x}>{x}</li>)}</ul></details></>}</details>
     </>}

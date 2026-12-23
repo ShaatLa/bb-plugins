@@ -3,6 +3,7 @@ import { questionSchema } from "../shared/contract";
 import { assertNotPlanApproval, isQuestionOpen } from "../shared/questions";
 import type { OwnerLanguage } from "../shared/project-settings";
 import { captureOracle, type OracleSnapshot } from "../structured/oracle";
+import { pipelineRun } from "../pipeline/state";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 const russianCount = new Intl.PluralRules("ru");
@@ -16,6 +17,8 @@ function moreRevisions(language: OwnerLanguage, count: number): string {
 
 export function iterationQuestionCopy(input: {
   language: OwnerLanguage; key: string; used: number; ceiling: number; limit: number; cutId: string; splitId: string; reduceId?: string | null; cancelId?: string | null; origin?: number;
+  /** A planning-pipeline card: its planner splits it, and no hold is put on it. */
+  pipeline?: boolean;
 }) {
   const { language, key, used, ceiling, limit, cutId, splitId } = input;
   const effective = limit === ceiling ? "" : language === "ru" ? ` Текущий предел карточки — ${limit}.` : ` This card's current limit is ${limit}.`;
@@ -24,10 +27,10 @@ export function iterationQuestionCopy(input: {
     : `The revision limit was reached: ${used} of ${ceiling} ${ceiling === 1 ? "revision" : "revisions"} used since ${input.origin === 0 ? "the first version" : input.origin == null ? "first approval" : `version ${input.origin}`}.${effective} Allow additional plan revisions or split the card?`;
   const options = language === "ru" ? [
     { id: cutId, label: `Разрешить ${moreRevisions("ru", ceiling)} плана: пауза снимется` },
-    { id: splitId, label: "Разбить карточку: при исчерпанном пределе она будет на паузе, менеджер разобьёт её на меньшие вручную" },
+    { id: splitId, label: input.pipeline ? "Разбить карточку: планировщик разделит её на 2–4 меньших" : "Разбить карточку: при исчерпанном пределе она будет на паузе, менеджер разобьёт её на меньшие вручную" },
   ] : [
     { id: cutId, label: `Allow ${moreRevisions("en", ceiling)}: lift the hold` },
-    { id: splitId, label: "Split the card: hold it if the revision limit has been reached. The manager splits it into smaller cards manually" },
+    { id: splitId, label: input.pipeline ? "Split the card: the planner splits it into 2–4 smaller cards" : "Split the card: hold it if the revision limit has been reached. The manager splits it into smaller cards manually" },
   ];
   if (input.reduceId) options.push({ id: input.reduceId, label: language === "ru" ? "Режем: оставить минимум" : "Cut: keep the minimum" });
   if (input.cancelId) options.push({ id: input.cancelId, label: language === "ru" ? "Не делаем: закрыть карточку" : "Do not do: close the card" });
@@ -60,7 +63,7 @@ export function refreshIterationQuestionCopy(db: Database, scope?: { projectId: 
   for (const row of rows) {
     const question = questionSchema.parse(JSON.parse(row.payload));
     if (!isQuestionOpen(question) || question.answeredBy) continue;
-    const copy = iterationQuestionCopy(row);
+    const copy = iterationQuestionCopy({ ...row, pipeline: pipelineRun(db, row.taskId) !== null });
     if (question.prompt === copy.prompt && JSON.stringify(question.options) === JSON.stringify(copy.options)) continue;
     const next = questionSchema.parse({ ...question, ...copy, revision: question.revision + 1, updatedAt: new Date().toISOString() });
     save.run(JSON.stringify(next), row.id);

@@ -1,5 +1,6 @@
 import { checkOwnerRequest } from "./owner-answer";
 import { answerIterationQuestion, drainIterationNotices, iterationQuestion } from "../plans/iteration-limit";
+import { BLOCKED_ON_QUESTION, stepThreads, takePipelineAnswer } from "../pipeline/state";
 import { configuredManager } from "../attention/modes";
 import { delegatedAnswerThread } from "../shared/thread-ref";
 import { assertNotPlanApproval, assertQuestionShape, assertReopenKeepsScope, assertStepsAtomic, assertStepsSingleAction, checkGuidance, isQuestionOpen, isWaitingOnOwner, normalizedPrompt, questionSnapshot, supersededRefusal } from "../shared/questions";
@@ -98,6 +99,8 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
     const after = openDecisionIds(db, taskId).length;
     if ((before === 0) === (after === 0)) return null;
     const binding = reviewBinding(db, taskId);
+    // A planning pipeline's critic is ended by the question and replaced by the next run, so it is never paused or woken.
+    if (binding?.reviewerThread && stepThreads(db, taskId).includes(binding.reviewerThread)) return null;
     return binding ? { event: after > 0 ? "paused" : "resumed", taskId, binding, recipients: plans.resultRecipients(taskId, binding.version, binding.attemptId) } : null;
   };
   /** Sends the wake after the commit. A delivery failure never undoes the question; it comes back for the command to print. */
@@ -444,6 +447,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
     let comment: ReturnType<typeof store.tasks.createComment> | undefined;
     let wake: Wake = null;
     let outcome: "held" | "due" | "none" | undefined;
+    let pipelineOwned = false;
     const question = store.transaction(() => {
       const current = getQuestion(input.questionId);
       const granted = oracle ? authorizeOracle(current, input, oracle) : undefined;
@@ -508,6 +512,9 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
       syncDecisionLabel(next.taskId);
       wake = decisionTransition(next.taskId, before);
       const answer = answerOf(next), previous = answerOf(current);
+      const taken = (next.kind ?? "decision") === "decision" ? takePipelineAnswer(db, next) : null;
+      pipelineOwned = taken !== null;
+      if (taken?.blocked) store.tasks.createComment({ taskId: next.taskId, kind: "system", authorName: "Work Board", body: BLOCKED_ON_QUESTION });
       // A saved, non-empty answer to a decision is a plan-debt trigger of the card's open episode.
       if ((next.kind ?? "decision") === "decision" && answer && !sameAnswer) debtEvent = recordPlanDebtEvent(db, next.taskId, `answer:${next.id}:${next.revision}`);
       withdrawn = !answer && Boolean(previous);
@@ -559,7 +566,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
       // A takeover with the same choice changes who decided, not what was decided: the asker already has the answer. New files are news, so they go out as for any answer.
       if (takeover && !(input.attachmentIds?.length)) { await remind(); return { ...result, question, notification: "none" as const, ...(planWake ? { planWake } : {}) }; }
       if (outcome === "held") return { ...result, question, notification: "held" as const, ...(planWake ? { planWake } : {}) };
-      if (outcome === "none") { await remind(); return { ...result, question, notification: "none" as const, ...(planWake ? { planWake } : {}) }; }
+      if (outcome === "none" || pipelineOwned) { await remind(); return { ...result, question, notification: "none" as const, ...(planWake ? { planWake } : {}) }; }
       if (delivered) {
         await outbox.drain().catch((error: unknown) => bb.log.warn(`check answer delivery failed: ${errorMessage(error)}`));
         const sent = delivered();
