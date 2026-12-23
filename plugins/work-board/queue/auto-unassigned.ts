@@ -5,7 +5,7 @@ import { resolveGatePolicy } from "../schedule/policy";
 import { startArgsSetting } from "../schedule/service";
 import { splitArgs } from "../schedule/when";
 import { errorMessage } from "../shared/errors";
-import { hostCapacityForHost, readDefaultSourceHostId, readFreshHostCapacity, type Capacity } from "./capacity";
+import { autoHostCapacityForHost, readDefaultSourceHostId, readFreshHostCapacity, type Capacity } from "./capacity";
 import { managerOf } from "./store";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
@@ -138,7 +138,7 @@ export async function resolveAutoPlacement(bb: BbPluginApi, db: Database, projec
 
   const capacity = options.fresh
     ? await readFreshHostCapacity({ bbProjectId, hostId, nowMs })
-    : await hostCapacityForHost(hostId, nowMs);
+    : await autoHostCapacityForHost(hostId, nowMs);
   if (capacity.state === "full") return { kind: "capacity_full", hostId, hostName, capacity };
   if (capacity.state === "unknown") return { kind: "capacity_unknown", hostId, hostName, reason: capacity.reason ?? "machine capacity unknown", capacity };
   return { kind: "ready", bbProjectId, hostId, hostName, capacity };

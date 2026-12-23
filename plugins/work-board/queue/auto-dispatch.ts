@@ -416,7 +416,7 @@ async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: 
     };
     const inFlight: UnassignedFlight = { taskId: row.task_id, stay, finished: false };
     const pending = launch().finally(() => { inFlight.finished = true; });
-    const results = await Promise.allSettled([pending, pass(bb, store, projectId, inFlight)]);
+    const results = await Promise.allSettled([pending, leadLane(bb, store, projectId, inFlight, pending)]);
     const launchResult = results[0];
     if (launchResult.status === "rejected") throw launchResult.reason;
     if (results[1].status === "rejected") bb.log.warn(`Concurrent lead dispatch failed: ${errorMessage(results[1].reason)}`);
@@ -437,15 +437,27 @@ async function pass(bb: BbPluginApi, store: TasksApiStore, projectId: string, fl
   }
 }
 
+/** Sends to existing leads while an unassigned launch is in flight: once at once, and again on every trigger until the launch settles. */
+async function leadLane(bb: BbPluginApi, store: TasksApiStore, projectId: string, flight: UnassignedFlight, launch: Promise<unknown>): Promise<void> {
+  const entry = running.get(bb)?.get(projectId);
+  const settled = launch.then(() => undefined, () => undefined);
+  while (!flight.finished) {
+    // Listening starts before the pass, so a trigger that arrives during it is not lost.
+    const woken = new Promise<void>((resolve) => { if (entry) entry.wake = resolve; });
+    await pass(bb, store, projectId, flight);
+    await Promise.race([settled, woken]);
+  }
+}
+
 // One pass per project at a time; a trigger that arrives meanwhile is remembered and runs once more afterwards. The transactions, not this coalescer, enforce admission against other starts.
 const MAX_REREADS = 3;
-type Running = { dirty: boolean; promise: Promise<void> };
+type Running = { dirty: boolean; promise: Promise<void>; wake?: () => void };
 const running = new WeakMap<BbPluginApi, Map<string, Running>>();
 
 export function dispatchProject(bb: BbPluginApi, store: TasksApiStore, projectId: string): Promise<void> {
   const byProject = running.get(bb) ?? running.set(bb, new Map()).get(bb)!;
   const existing = byProject.get(projectId);
-  if (existing) { existing.dirty = true; return existing.promise; }
+  if (existing) { existing.dirty = true; existing.wake?.(); return existing.promise; }
   const entry: Running = { dirty: false, promise: Promise.resolve() };
   entry.promise = (async () => {
     let rereads = 0;

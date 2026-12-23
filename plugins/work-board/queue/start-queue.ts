@@ -31,6 +31,12 @@ const hostOf = (bb: BbPluginApi, store: TasksApiStore | undefined, projectId: st
 
 // --- The queue's cards, its head and why each waits ---
 
+/** What to do about a skip that does not end by itself. */
+const SKIP_ADVICE: Record<string, string> = {
+  "the card is already in work": "; move it to a not-started or planning status, or start it by hand",
+  "the card already has a lead": "; detach that lead, or start it by hand",
+};
+
 export interface StartQueueCard {
   taskId: string; key: string; title: string; status: string; position: number; stayId: string | null;
   blockedBy: { key: string; status: string }[]; scheduledAt: string | null;
@@ -60,7 +66,7 @@ export function queueCards(db: Database, projectId: string, owner: string): Star
 /** The first card with every predecessor Done, no active scheduled start and no hold of the owner's Recap approval; the others keep their place and show why they wait. */
 export const startQueueHead = (cards: readonly StartQueueCard[]) => cards.find((card) => !card.blockedBy.length && !card.scheduledAt && !card.recapHold);
 
-export type WaitingReason = "blocked" | "recap_approval" | "scheduled" | "behind_head" | "project_limit" | "capacity_full" | "capacity_unknown" | "no_manager" | "no_live_manager" | "ready" | "reminding" | "reminder_failed" | "reminded" | "reminder_unconfirmed" | "reminder_on_card" | "auto_start" | "auto_launching" | "auto_retry_wait" | "auto_refused" | "auto_reconcile" | "auto_manager_wait" | "auto_gate_wait" | "delivery_held";
+export type WaitingReason = "blocked" | "recap_approval" | "scheduled" | "behind_head" | "project_limit" | "capacity_full" | "capacity_unknown" | "no_manager" | "no_live_manager" | "ready" | "reminding" | "reminder_failed" | "reminded" | "reminder_unconfirmed" | "reminder_on_card" | "auto_start" | "auto_launching" | "auto_retry_wait" | "auto_refused" | "auto_reconcile" | "auto_manager_wait" | "auto_gate_wait" | "auto_skipped" | "delivery_held";
 export interface Waiting { reason: WaitingReason; detail: string; readAt?: string; blockers?: StartQueueCard["blockedBy"] }
 
 function blockedWaiting(blockers: StartQueueCard["blockedBy"]): Waiting {
@@ -162,6 +168,7 @@ export async function startQueueWaiting(bb: BbPluginApi, projectId: string, stor
     if (skip) {
       if (card.blockedBy.length) result.set(card.taskId, blockedWaiting(card.blockedBy));
       else if (card.scheduledAt) result.set(card.taskId, { reason: "scheduled", detail: `scheduled for ${formatStartTime(card.scheduledAt)}: it starts in a new session then` });
+      else result.set(card.taskId, { reason: "auto_skipped", detail: `not started automatically: ${skip}${SKIP_ADVICE[skip] ?? ""}` });
       // Even if a skipped card has an unresolved auto attempt (e.g., it was closed/paused during reconciliation), keep the reconciliation hold visible.
       const hold = unassignedHeadHold(db, card.taskId, card.stayId, nowMs);
       if (hold?.kind === "launching") result.set(card.taskId, { reason: "auto_launching", detail: "launching a new lead session" });

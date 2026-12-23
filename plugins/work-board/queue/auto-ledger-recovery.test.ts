@@ -172,3 +172,38 @@ it("releases a structurally blocked child after a failed launched reconciliation
     expect(f.launches()).toHaveLength(2);
   } finally { sgDb.close(); }
 });
+
+it("attaches a live child after it was mistakenly resolved as stopped, and still refuses another child", async () => {
+  const f = autoFixture(); f.world.capability = "present"; f.limit(null);
+  f.harness.sdk.stub("hosts.list", async () => [{ id: "host_a", name: "Example Mac", status: "connected", lifecycle: { phase: "active" } }]);
+  const card = f.card("Live child", "todo"); await f.addLeadless(card); f.auto(true);
+  const sgDb = new Database(":memory:");
+  try {
+    const ledger = createActiveCardLedger(sgDb as never);
+    const gateBb = { ...f.bb, sdk: { ...f.bb.sdk, threads: f.bb.sdk.threads, plugins: { ...f.bb.sdk.plugins,
+      callRpc: async ({ method, input }: { method: string; input: unknown }) => f.gateCall(method, input),
+    } } } as unknown as typeof f.bb;
+    const recovery = createActiveCardRecovery(gateBb, ledger);
+    // The first request is lost before Spawn Gate reports anything, so only the operator's expectation is left.
+    let lost = true;
+    f.world.reconcile = async ({ attemptId, reservationId }) => {
+      if (lost) { lost = false; throw new Error("temporary RPC failure"); }
+      return recovery.reconcile(attemptId, reservationId, AbortSignal.timeout(10_000), true);
+    };
+    f.world.startV2 = async (input) => {
+      const attemptId = `att_${input.workBoardLaunchId}`;
+      const receipt = await f.gateCall("activeCards.reserve.v1", { attemptId, taskId: card.id, bbProjectId: input.projectId, parentThreadId: input.parentThreadId, role: "lead", workBoardLaunchId: input.workBoardLaunchId });
+      ledger.bind({ localId: attemptId, attemptId, taskId: card.id, bbProjectId: BB_PROJECT, parentThreadId: MANAGER, role: "lead", workBoardLaunchId: input.workBoardLaunchId, requestDigest: "digest", cardKey: card.key, sourceBranch: "main", sourceCommit: "abc" });
+      ledger.recordAdmission(attemptId, receipt.reservationId, { sourceBranch: "main", sourceCommit: "abc" });
+      ledger.claimDispatch(attemptId, new Date().toISOString(), "marker"); ledger.recordChild(attemptId, "thr_live");
+      throw new Error("lost start response");
+    };
+    await f.dispatch();
+    f.hosts.set("thr_live", { project: BB_PROJECT, parent: MANAGER, status: "idle" });
+    await expect(f.call("resolveScheduledStart", { taskId: card.id, stoppedThreadId: "thr_live", actor: MANAGER })).rejects.toThrow(/temporary RPC failure/);
+    await expect(f.call("resolveScheduledStart", { taskId: card.id, stoppedThreadId: "thr_other", actor: MANAGER })).rejects.toThrow(/Another exact child/);
+    const attempt = f.db.prepare<[string], { attempt_id: string; reservation_id: string }>("SELECT attempt_id,reservation_id FROM active_card_gate_attempts WHERE task_id=?").get(card.id)!;
+    expect(await recovery.reconcile(attempt.attempt_id, attempt.reservation_id, AbortSignal.timeout(10_000), true)).toMatchObject({ status: "attached", threadId: "thr_live" });
+    expect(f.db.prepare<[string], { state: string; thread_id: string }>("SELECT state,thread_id FROM scheduled_starts WHERE task_id=?").get(card.id)).toEqual({ state: "launched", thread_id: "thr_live" });
+  } finally { sgDb.close(); }
+});

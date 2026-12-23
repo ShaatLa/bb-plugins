@@ -36,16 +36,11 @@ type Settle = { attemptId: string; reservationId: string; outcome: "no_start" | 
 // expectation across a lost response and restart so a late callback cannot settle another child.
 export async function withExpectedGateChild<T>(db: Database, attemptId: string, threadId: string, outcome: Settle["outcome"], run: () => Promise<T>): Promise<T> {
   db.transaction(() => {
-    const prior = db.prepare<[string], { thread_id: string; outcome: string; observed_thread: string | null; observed_outcome: string | null }>("SELECT * FROM auto_reconcile_expectations WHERE attempt_id=?").get(attemptId);
-    // A structural refusal is sticky: only the same bound child may move from
-    // confirmation to stopped reconciliation. Settlement still requires host proof.
-    const blockedSameChild = prior?.thread_id === threadId && prior.outcome === "child_confirmed" && outcome === "child_stopped" &&
-      db.prepare<[string, string, string], { one: number }>(`SELECT 1 AS one FROM active_card_gate_attempts g
-        JOIN scheduled_starts s ON s.launch_id=g.launch_id AND s.task_id=g.task_id AND s.project_id=g.project_id
-        WHERE g.attempt_id=? AND g.thread_id=? AND s.thread_id=? AND s.origin='auto_unassigned'
-          AND s.state='unknown' AND s.auto_attach_blocked IS NOT NULL`).get(attemptId, threadId, threadId);
-    if (prior && !blockedSameChild && (prior.thread_id !== threadId || prior.outcome !== outcome) && (prior.observed_thread !== threadId || prior.observed_outcome !== outcome))
-      throw new Error("Another exact child or outcome is already being reconciled; retry it or use the child observed by Spawn Gate.");
+    // The fence names the child, not the outcome: the host proves that (stopped needs an archived or deleted child, confirmed a live one),
+    // so a mistaken request for one outcome of the same child never keeps the other one out.
+    const prior = db.prepare<[string], { thread_id: string; observed_thread: string | null }>("SELECT thread_id,observed_thread FROM auto_reconcile_expectations WHERE attempt_id=?").get(attemptId);
+    if (prior && prior.thread_id !== threadId && prior.observed_thread !== threadId)
+      throw new Error("Another exact child is already being reconciled; retry it or use the child observed by Spawn Gate.");
     db.prepare<[string, string, string]>("INSERT INTO auto_reconcile_expectations(attempt_id,thread_id,outcome) VALUES (?,?,?) ON CONFLICT(attempt_id) DO UPDATE SET thread_id=excluded.thread_id,outcome=excluded.outcome,observed_thread=NULL,observed_outcome=NULL").run(attemptId, threadId, outcome);
   })();
   const result = await run();
@@ -280,14 +275,14 @@ export function gateService(bb: BbPluginApi, store: TasksApiStore) {
         // A terminal authenticated no-start contains no child to confuse with
         // the requested one; the transaction below separately proves none was bound.
         if (input.outcome === "no_start") return false;
-        const expected = db.prepare<[string], { thread_id: string; outcome: string }>("SELECT thread_id,outcome FROM auto_reconcile_expectations WHERE attempt_id=?").get(attempt.attemptId);
-        if (!expected || (input.outcome === expected.outcome && input.threadId === expected.thread_id)) return false;
+        const expected = db.prepare<[string], { thread_id: string }>("SELECT thread_id FROM auto_reconcile_expectations WHERE attempt_id=?").get(attempt.attemptId);
+        if (!expected || input.threadId === expected.thread_id) return false;
         if (input.threadId && (input.outcome === "child_confirmed" || input.outcome === "child_stopped"))
           db.prepare<[string, string, string]>("UPDATE auto_reconcile_expectations SET observed_thread=?, observed_outcome=? WHERE attempt_id=?").run(input.threadId, input.outcome, attempt.attemptId);
         return true;
       };
       if (mismatchesExpected())
-        return held("attempt_conflict", "The reconciled child or outcome differs from the operator's exact request.", true);
+        return held("attempt_conflict", "The reconciled child differs from the operator's exact request.", true);
       if (isAuto && autoStart.autoAttachBlocked && input.outcome === "child_confirmed") {
         if (attempt.state === "attached" && attempt.threadId === input.threadId && autoStart.state === "launched" && autoStart.threadId === input.threadId) {
           return receiptOf(attempt);
@@ -336,7 +331,7 @@ export function gateService(bb: BbPluginApi, store: TasksApiStore) {
           const evidence = await childEvidence(attempt, input.threadId);
           if (evidence.kind === "ok") bound = input.threadId;
         }
-        if (mismatchesExpected()) return held("attempt_conflict", "The reconciled child or outcome differs from the operator's exact request.", true);
+        if (mismatchesExpected()) return held("attempt_conflict", "The reconciled child differs from the operator's exact request.", true);
         if (input.threadId !== undefined && attempt.threadId && attempt.threadId !== input.threadId) return need("A different child is already bound.");
         store.transaction(() => {
           const fresh = getAttempt(db, attempt.attemptId);
@@ -355,7 +350,7 @@ export function gateService(bb: BbPluginApi, store: TasksApiStore) {
       if (attempt.threadId && attempt.threadId !== input.threadId) return need("A different child is already bound to this attempt.");
       const childRevision = lifecycleRevision(bb, input.threadId);
       const evidence = await childEvidence(attempt, input.threadId);
-      if (mismatchesExpected()) return held("attempt_conflict", "The reconciled child or outcome differs from the operator's exact request.", true);
+      if (mismatchesExpected()) return held("attempt_conflict", "The reconciled child differs from the operator's exact request.", true);
       if (lifecycleRevision(bb, input.threadId) !== childRevision) return pendingHold("The child's lifecycle changed while the host was read.");
       if (evidence.kind === "unreadable") return pendingHold(`The host could not be read (${evidence.message}).`);
       if (evidence.kind === "mismatch") return held("scope_mismatch", evidence.message, false);

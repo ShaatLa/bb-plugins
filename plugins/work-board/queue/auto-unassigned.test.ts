@@ -108,7 +108,7 @@ describe("candidate eligibility, Recap exemption, order and limit Off", () => {
     const work = f.card("Work", "in_progress");
     const assigned = f.card("Assigned", "todo");
     f.store.tasks.upsertTaskThread({ taskId: assigned.id, threadId: LEAD_A, presetName: "Lead", title: "Lead", liveStatus: "idle", linkOrigin: "parent" });
-    f.db.prepare("UPDATE task_threads SET role='lead', historical_lead=0 WHERE task_id=?").run(assigned.id);
+    f.db.prepare("UPDATE task_threads SET role='lead', historical_lead=0, live_status='failed' WHERE task_id=?").run(assigned.id);
     const blocker = f.card("Blocker", "todo");
     const blocked = f.card("Blocked", "todo");
     f.db.prepare("INSERT INTO task_dependencies(task_id, blocking_task_id) VALUES (?,?)").run(blocked.id, blocker.id);
@@ -130,6 +130,12 @@ describe("candidate eligibility, Recap exemption, order and limit Off", () => {
     expect(waiting.get(ready.id)?.reason).toBe("auto_start");
     expect(waiting.get(blocked.id)?.reason).toBe("blocked");
     expect(waiting.get(scheduled.id)?.reason).toBe("scheduled");
+    for (const [card, detail] of [
+      [work, "the card is already in work; move it to a not-started or planning status, or start it by hand"],
+      [assigned, "the card already has a lead; detach that lead, or start it by hand"],
+      [paused, "the card is paused"],
+      [ownerAsked, "the card waits for a decision"],
+    ] as const) expect(waiting.get(card.id)).toEqual({ reason: "auto_skipped", detail: `not started automatically: ${detail}` });
 
     await f.dispatch();
     expect(f.launches()).toHaveLength(1);
@@ -288,6 +294,31 @@ describe("placement, builder args, manager verification and per-host serializati
     } finally { release(); await dispatch; }
   });
 
+  it("sends a free lead's card queued during a launch before the launch ends, even when it arrives in the middle of a pass", async () => {
+    const f = autoFixture(); setupUnassigned(f);
+    const head = f.card("First", "todo"), busy = f.card("Busy lead", "todo"), late = f.card("Late", "todo");
+    f.active("Current", LEAD_B);
+    await f.addLeadless(head); await f.addLead(busy, LEAD_B); f.auto(true);
+    let release!: () => void;
+    const deferred = new Promise<void>((resolve) => { release = resolve; });
+    wireStartV2(f, async (input, { reserve, settle }) => {
+      const receipt = await reserve();
+      await deferred;
+      f.hosts.set("thr_pending_child", { project: input.projectId, parent: input.parentThreadId, status: "idle" });
+      await settle(receipt, "child_confirmed", "thr_pending_child");
+      return { outcome: "success", result: { dryRun: false, threadId: "thr_pending_child" } };
+    });
+    const read = f.holdNextRead(LEAD_B);
+    const dispatch = f.dispatch();
+    try {
+      await vi.waitFor(() => expect(read.reached()).toBe(true));
+      await f.addLead(late, LEAD_A);
+      void f.dispatch();
+      read.release();
+      await vi.waitFor(() => expect(f.sentTo(LEAD_A)).toBe(1));
+    } finally { read.release(); release(); await dispatch; }
+  });
+
   it("holds a lower lead when an in-flight automatic launch has taken the only project slot", async () => {
     const f = autoFixture(); setupUnassigned(f); f.limit(1);
     const head = f.card("Head", "todo"), lead = f.card("Lead", "todo");
@@ -321,7 +352,7 @@ describe("placement, builder args, manager verification and per-host serializati
         const total = archivedPending
           ? args[3] === "pending" && args.includes("--include-archived") ? 8 : args[3] === "active" ? 1 : 0
           : args[3] === "pending" || args[3] === "starting" ? 1 : 0;
-        return JSON.stringify({ total });
+        return JSON.stringify({ total, groups: [] });
       }
       return original(args);
     };
@@ -335,6 +366,67 @@ describe("placement, builder args, manager verification and per-host serializati
     wireStartV2(f);
     await f.dispatch();
     expect(f.launches()).toHaveLength(1);
+  });
+
+  it("counts a pending session without an environment in both the launch and the waiting line, and not one of another machine", async () => {
+    const f = autoFixture(); setupUnassigned(f); wireStartV2(f);
+    const { bbCli, hostCapacity } = await import("./capacity");
+    let pendingElsewhere = false, running = 7;
+    let holdStatus: "" | "reminder" | "line" = "";
+    let release = () => {};
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let reached = false;
+    const original = bbCli.run;
+    bbCli.run = async (args) => {
+      if (args[0] === "concurrency-limit") return JSON.stringify({ hosts: [{ id: "host_a", name: "Example Mac", effectiveLimit: 8 }, { id: "host_b", name: "Other Mac", effectiveLimit: 8 }] });
+      if (args[0] !== "thread") return original(args);
+      // The reminder's count is the only one without hidden sessions.
+      const reminder = !args.includes("--include-hidden");
+      const total = args[3] === "active" ? running : args[3] === "pending" ? 1 : 0;
+      const answer = JSON.stringify({ total, groups: args[3] === "pending" && pendingElsewhere ? [{ key: "host_b", count: 1 }] : [] });
+      if ((holdStatus === "reminder" && reminder) || (holdStatus === "line" && args[3] === "active")) { holdStatus = ""; reached = true; await held; }
+      return answer;
+    };
+    const card = f.card("Full", "todo"); await f.addLeadless(card); f.auto(true);
+    const line = async () => (await startQueueWaiting(f.bb, f.tracker.id, f.store)).get(card.id)?.reason;
+
+    holdStatus = "reminder";
+    const reminder = hostCapacity(f.bb, f.tracker.id);
+    await vi.waitFor(() => expect(reached).toBe(true));
+    expect(await line()).toBe("capacity_full");
+    await f.dispatch();
+    expect(f.launches()).toHaveLength(0);
+    release();
+    await reminder;
+
+    pendingElsewhere = true;
+    await f.dispatch();
+    expect(f.launches()).toHaveLength(1);
+  });
+
+  it("keeps the dispatcher's fresh count over an older waiting-line read that ends later", async () => {
+    const f = autoFixture(); setupUnassigned(f); wireStartV2(f);
+    const { bbCli, readFreshHostCapacity, resetCapacityCache: reset } = await import("./capacity");
+    let running = 1, hold = true, reached = false;
+    let release = () => {};
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const original = bbCli.run;
+    bbCli.run = async (args) => {
+      if (args[0] !== "thread" || args[3] !== "active") return original(args);
+      const answer = JSON.stringify({ total: running });
+      if (hold) { hold = false; reached = true; await held; }
+      return answer;
+    };
+    reset();
+    const card = f.card("Late", "todo"); await f.addLeadless(card); f.auto(true);
+    const line = async () => (await startQueueWaiting(f.bb, f.tracker.id, f.store)).get(card.id)?.reason;
+    const older = line();
+    await vi.waitFor(() => expect(reached).toBe(true));
+    running = 8;
+    await readFreshHostCapacity({ bbProjectId: BB_PROJECT, hostId: "host_a" });
+    release();
+    await older;
+    expect(await line()).toBe("capacity_full");
   });
 
   it("transforms builder args, validates malformed selectors, resolves remote machine by ID/name and refreshes host capacity after start", async () => {
@@ -352,7 +444,7 @@ describe("placement, builder args, manager verification and per-host serializati
     (await import("./capacity")).bbCli.run = async (args) => {
       if (args[0] === "project") return JSON.stringify({ sources: [{ isDefault: true, hostId: "host_a" }] });
       if (args[0] === "concurrency-limit") return JSON.stringify({ hosts: [{ id: "host_a", name: "Primary Mac", effectiveLimit: 4 }, { id: "host_m1", name: "M1 Build", effectiveLimit: 4 }] });
-      if (args[0] === "thread") return JSON.stringify({ total: args[3] === "active" ? 1 : 0 });
+      if (args[0] === "thread") return JSON.stringify({ total: args[3] === "active" ? 1 : 0, groups: [] });
       return origRun(args);
     };
 
@@ -401,7 +493,7 @@ describe("placement, builder args, manager verification and per-host serializati
     let runningCount = 1;
     const origRun = (await import("./capacity")).bbCli.run;
     (await import("./capacity")).bbCli.run = async (args) => {
-      if (args[0] === "thread") return JSON.stringify({ total: args[3] === "active" ? runningCount : 0 });
+      if (args[0] === "thread") return JSON.stringify({ total: args[3] === "active" ? runningCount : 0, groups: [] });
       return origRun(args);
     };
     const other = f.store.tasks.createProject({ name: "Other", prefix: "OTH", color: "red", linkedBbProjectId: "proj_other" });

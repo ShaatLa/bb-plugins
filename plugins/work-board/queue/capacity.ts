@@ -36,21 +36,30 @@ type Fresh<T> = Map<string, { at: number; value: T }>;
 // Two caches: the project's host (project show) and the host's room (limit and count), so projects on one host share one read.
 const hostOfProject: Fresh<string> = new Map();
 const roomOfHost: Fresh<Capacity> = new Map();
+// The automatic path counts more statuses than the reminder, so its room has a cache of its own: the waiting line says what a launch would see.
+const autoRoomOfHost: Fresh<Capacity> = new Map();
 const reading = new Map<string, Promise<unknown>>();
-export const resetCapacityCache = () => { hostOfProject.clear(); roomOfHost.clear(); reading.clear(); };
+export const resetCapacityCache = () => { hostOfProject.clear(); roomOfHost.clear(); autoRoomOfHost.clear(); reading.clear(); };
 export const invalidateHostCapacity = (hostId?: string) => {
-  if (hostId) roomOfHost.delete(hostId);
-  else roomOfHost.clear();
+  for (const rooms of [roomOfHost, autoRoomOfHost]) {
+    if (hostId) rooms.delete(hostId);
+    else rooms.clear();
+  }
 };
+
+/** Keeps what the latest-started read said: an older one that ends later never overwrites it. */
+function keepNewer<T>(fresh: Fresh<T>, key: string, at: number, value: T): void {
+  if ((fresh.get(key)?.at ?? -Infinity) <= at) fresh.set(key, { at, value });
+}
 
 /** One read per key at a time: concurrent callers wait for the same promise. A result is kept for 60 s only when `keep` says so; a failure is never kept. */
 function cached<T>(fresh: Fresh<T>, key: string, nowMs: number, read: () => Promise<T>, keep: (value: T) => boolean): Promise<T> {
   const hit = fresh.get(key);
   if (hit && nowMs - hit.at < CAPACITY_CACHE_MS && nowMs >= hit.at) return Promise.resolve(hit.value);
-  const flightKey = `${fresh === hostOfProject ? "project" : "host"}:${key}`;
+  const flightKey = `${fresh === hostOfProject ? "project" : fresh === roomOfHost ? "host" : "auto"}:${key}`;
   const flying = reading.get(flightKey) as Promise<T> | undefined;
   if (flying) return flying;
-  const promise = read().then((value) => { if (keep(value)) fresh.set(key, { at: nowMs, value }); return value; }).finally(() => reading.delete(flightKey));
+  const promise = read().then((value) => { if (keep(value)) keepNewer(fresh, key, nowMs, value); return value; }).finally(() => reading.delete(flightKey));
   reading.set(flightKey, promise);
   return promise;
 }
@@ -67,6 +76,25 @@ async function readHostOf(bbProjectId: string): Promise<string> {
   return hostId;
 }
 
+const countOf = (value: unknown): number | null => (typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null);
+
+/**
+ * A pending thread has no environment until it gets a place, so a count by host would miss it: every pending thread is counted except
+ * those shown on another machine. Archived pending threads cannot start; counting them would hold room forever.
+ */
+async function countPending(hostId: string, knownHosts: (string | undefined)[]): Promise<number | null> {
+  const answer = json(await bbCli.run(["thread", "count", "--status", "pending", "--include-hidden", "--by", "host", "--json"]), "bb thread count");
+  let count = countOf(answer.total);
+  if (count === null || !Array.isArray(answer.groups)) return null;
+  for (const group of answer.groups as { key?: string; count?: unknown }[]) {
+    if (group.key === hostId || !knownHosts.includes(group.key)) continue;
+    const elsewhere = countOf(group.count);
+    if (elsewhere === null) return null;
+    count -= elsewhere;
+  }
+  return count;
+}
+
 async function readRoom(hostId: string, now: string, automatic = false): Promise<Capacity> {
   try {
     const hosts = json(await bbCli.run(["concurrency-limit", "status", "--json"]), "bb concurrency-limit status").hosts;
@@ -78,10 +106,10 @@ async function readRoom(hostId: string, now: string, automatic = false): Promise
     // be counted twice, but cannot slip between consecutive status reads.
     let running = 0;
     for (const status of automatic ? ["pending", "starting", "active", "stopping"] : ["active"]) {
-      // Archived pending threads cannot start; counting them would hold room forever.
-      const flags = automatic ? ["--include-hidden", ...(status === "pending" ? [] : ["--include-archived"])] : [];
-      const count = json(await bbCli.run(["thread", "count", "--status", status, "--host", hostId, ...flags, "--json"]), "bb thread count").total;
-      if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) return { state: "unknown", hostId, hostName, limit, reason: `the active thread count of ${hostName} is unreadable`, readAt: now };
+      const count = automatic && status === "pending"
+        ? await countPending(hostId, (hosts as { id?: string }[]).map((entry) => entry.id))
+        : countOf(json(await bbCli.run(["thread", "count", "--status", status, "--host", hostId, ...(automatic ? ["--include-hidden", "--include-archived"] : []), "--json"]), "bb thread count").total);
+      if (count === null) return { state: "unknown", hostId, hostName, limit, reason: `the active thread count of ${hostName} is unreadable`, readAt: now };
       running += count;
     }
     // The automatic path counts queued starts conservatively until the host admits them.
@@ -112,9 +140,15 @@ export async function readDefaultSourceHostId(bbProjectId: string, nowMs = Date.
   return hostId;
 }
 
-export function hostCapacityForHost(hostId: string, nowMs = Date.now()): Promise<Capacity> {
+function hostCapacityForHost(hostId: string, nowMs = Date.now()): Promise<Capacity> {
   const now = new Date(nowMs).toISOString();
   return cached(roomOfHost, hostId, nowMs, () => readRoom(hostId, now), (value) => value.state !== "unknown");
+}
+
+/** The automatic path's count, cached for what only shows it (the waiting line). */
+export function autoHostCapacityForHost(hostId: string, nowMs = Date.now()): Promise<Capacity> {
+  const now = new Date(nowMs).toISOString();
+  return cached(autoRoomOfHost, hostId, nowMs, () => readRoom(hostId, now, true), (value) => value.state !== "unknown");
 }
 
 /** Reads fresh conservative capacity for an automatic start without caching it as a legacy reminder count. */
@@ -127,6 +161,7 @@ export async function readFreshHostCapacity(options: { bbProjectId: string; host
   }
   const capacity = await readRoom(hostId, now, true);
   roomOfHost.delete(hostId);
+  if (capacity.state !== "unknown") keepNewer(autoRoomOfHost, hostId, nowMs, capacity);
   return capacity;
 }
 
