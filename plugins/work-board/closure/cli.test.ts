@@ -22,13 +22,14 @@ describe("the closing command tells the agent what happened to the threads", () 
     f.link(task, "thr_c");
     f.link(other, "thr_c", { spawned: false });
     f.link(task, "thr_d", { spawned: false, origin: "manual" });
+    f.world.threads.set("thr_d", { pinnedAt: 1 });
     const result = await f.harness.runCli(["update", "EXA-1", "--status", "done"]);
     expect(result).toMatchObject({ exitCode: 0, stderr: "" });
     const lines = result.stdout.split("\n");
     expect(lines[0]).toBe("Updated EXA-1  Closed work");
     expect(lines.slice(1)).toEqual([
       "EXA-1 closed. thr_a archived; thr_b will be archived when its turn ends.",
-      "Kept: thr_c (linked to EXA-2), thr_d (not created by Work Board).",
+      "Kept: thr_c (linked to EXA-2), thr_d (pinned).",
       "Do not reuse thr_a or thr_b for new work; start a new thread. Reopen EXA-1 if it is not finished.",
     ]);
     expect(f.world.archived).toEqual(["thr_a"]);
@@ -36,15 +37,16 @@ describe("the closing command tells the agent what happened to the threads", () 
     const json = await f.harness.runCli(["update", "EXA-2", "--status", "done", "--json"]);
     const parsed = JSON.parse(json.stdout);
     expect(parsed.task.key).toBe("EXA-2");
-    expect(parsed.closedThreads).toEqual([{ threadId: "thr_c", action: "kept", reason: "not created by Work Board" }]);
+    expect(parsed.closedThreads).toEqual([{ threadId: "thr_c", action: "archived", reason: null }]);
   });
 
   it("gives no start-fresh instruction for a thread that is only kept", async () => {
     const f = await setup();
     const task = f.card("Closed work");
     f.link(task, "thr_a", { spawned: false });
+    f.world.threads.set("thr_a", { pinnedAt: 1 });
     const result = await f.harness.runCli(["update", "EXA-1", "--status", "done"]);
-    expect(result.stdout).toContain("Kept: thr_a (not created by Work Board).");
+    expect(result.stdout).toContain("Kept: thr_a (pinned).");
     expect(result.stdout).not.toContain("Do not reuse");
     expect(closedThreadsBlock("EXA-1", [{ threadId: "thr_x", action: "kept", reason: "pinned" }])).toBe("EXA-1 closed.\nKept: thr_x (pinned).");
     expect(closedThreadsBlock("EXA-1", [])).toBe("EXA-1 closed. No linked sessions.");
@@ -60,11 +62,12 @@ describe("the closing command tells the agent what happened to the threads", () 
   it("reflects the caller attached by --progress in the same write", async () => {
     const f = await setup();
     const task = f.card("Closed work");
-    f.world.threads.set("thr_caller", { parentThreadId: "thr_lead", title: "Caller" });
+    f.world.threads.set("thr_caller", { parentThreadId: "thr_lead", title: "Caller", status: "active", runtime: { displayStatus: "active" } } as never);
     const result = await f.harness.runCli(["update", "EXA-1", "--status", "done", "--progress", "Finished"], { threadId: "thr_caller" });
     expect(result).toMatchObject({ exitCode: 0, stderr: "" });
     expect(result.stdout).toContain("; attached thr_caller");
-    expect(result.stdout).toContain("Kept: thr_caller (not created by Work Board).");
+    // The session that closed the card is archived after its turn, however it was attached.
+    expect(result.stdout).toContain("thr_caller will be archived when its turn ends");
     expect(f.store.tasks.getTaskThreadByThreadId(task.id, "thr_caller")?.presetName).toBe("Attached");
     expect(f.origin(task.id, "thr_caller")).toEqual({ created_for_task: 0, link_origin: "manual" });
   });

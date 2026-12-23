@@ -10,7 +10,10 @@ const RUNNING = new Set(["pending", "starting", "active", "stopping"]);
 
 const statusSchema = z.record(z.string(), z.object({
   outcome: z.string(),
-  workspace: z.object({ checkout: z.object({ kind: z.string(), headSha: z.string().nullable().optional() }) }).optional(),
+  workspace: z.object({
+    checkout: z.object({ kind: z.string(), headSha: z.string().nullable().optional() }),
+    workingTree: z.object({ hasUncommittedChanges: z.boolean() }).optional(),
+  }).optional(),
 }));
 const filesSchema = z.object({
   outcome: z.string(),
@@ -42,6 +45,17 @@ export async function environmentFingerprint(bb: BbPluginApi, environmentId: str
     return createHash("sha256").update(JSON.stringify([head, pairs])).digest("hex");
   } catch {
     return null;
+  }
+}
+
+/** Whether the environment has uncommitted files; "unreadable" when Git cannot say. */
+export async function uncommittedState(bb: BbPluginApi, environmentId: string, signal: AbortSignal): Promise<"clean" | "dirty" | "unreadable"> {
+  try {
+    const status = (await bb.sdk.plugins.callRpc({ pluginId: GIT_PLUGIN_ID, method: "status", input: { keys: [environmentId] }, outputSchema: statusSchema, signal }))[environmentId];
+    const dirty = status?.outcome === "available" ? status.workspace?.workingTree?.hasUncommittedChanges : undefined;
+    return dirty === undefined ? "unreadable" : dirty ? "dirty" : "clean";
+  } catch {
+    return "unreadable";
   }
 }
 

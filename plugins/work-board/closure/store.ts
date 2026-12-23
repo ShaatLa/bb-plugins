@@ -98,8 +98,12 @@ export const UNKNOWN_BASELINE = "unknown";
 const RETIRED_BASELINE = "retired";
 
 export const REASON = {
-  notCreated: "not created by Work Board",
+  afterClose: "attached after the close",
+  parentLink: "parent of a linked session",
+  children: "has live child threads",
+  waiting: "waiting for its child sessions",
   off: "archiving off",
+  gone: "already archived or deleted",
   newTurn: "new turn after close",
   restart: "restarted before the turn ended",
   unknownOutcome: "archive outcome unknown",
@@ -125,18 +129,19 @@ export function createClosureStore(db: Database) {
   };
 
   /**
-   * Opens a closure inside the status transaction: one row per link of the card, a candidate only where Work Board
-   * spawned the session and the project archives, kept (with the reason) otherwise.
+   * Opens a closure inside the status transaction: one row per link of the card. Where the project archives, every
+   * session is a candidate, whoever started it, except a parent fallback that was given no role; kept with the reason
+   * otherwise.
    */
   function open(taskId: string, closerThreadId: string | null, archiveOn: boolean): string {
     const id = randomUUID();
     db.prepare("INSERT INTO task_closures (id, task_id, closed_at, closed_by_thread) VALUES (?, ?, ?, ?)").run(id, taskId, new Date().toISOString(), closerThreadId);
-    const links = db.prepare<[string], { id: string; thread_id: string; live_status: string; created_for_task: number; link_origin: string | null }>(
-      "SELECT id, thread_id, live_status, created_for_task, link_origin FROM task_threads WHERE task_id = ?",
+    const links = db.prepare<[string], { id: string; thread_id: string; live_status: string; created_for_task: number; link_origin: string | null; role: string | null }>(
+      "SELECT id, thread_id, live_status, created_for_task, link_origin, role FROM task_threads WHERE task_id = ?",
     ).all(taskId);
     for (const link of links) {
-      const candidate = link.created_for_task === 1 && archiveOn;
-      insertRow(id, link.thread_id, { id: link.id, liveStatus: link.live_status, origin: link.link_origin, created: link.created_for_task === 1 }, candidate ? "candidate" : "kept", candidate ? null : archiveOn ? REASON.notCreated : REASON.off);
+      const reason = !archiveOn ? REASON.off : link.link_origin === "parent" && link.role === null ? REASON.parentLink : null;
+      insertRow(id, link.thread_id, { id: link.id, liveStatus: link.live_status, origin: link.link_origin, created: link.created_for_task === 1 }, reason ? "kept" : "candidate", reason);
     }
     return id;
   }
@@ -169,7 +174,8 @@ export function createClosureStore(db: Database) {
   }
 
   /**
-   * A link written after the close: it gets its own snapshot row under the current closure. An authoritative spawn
+   * A link written after the close: it gets its own snapshot row under the current closure, a candidate only where Work
+   * Board spawned the session. An authoritative spawn
    * link upgrades a row title discovery already wrote as kept, instead of adding a second one.
    */
   function addLate(taskId: string, link: { id: string; threadId: string; liveStatus: string; spawned: boolean; origin: string | null }, archiveOn: boolean): string | null {
@@ -178,7 +184,7 @@ export function createClosureStore(db: Database) {
     const candidate = link.spawned && archiveOn;
     const existing = row(closureId, link.threadId);
     const snapshot = { id: link.id, liveStatus: link.liveStatus, origin: link.origin, created: link.spawned };
-    if (!existing) insertRow(closureId, link.threadId, snapshot, candidate ? "candidate" : "kept", candidate ? null : archiveOn ? REASON.notCreated : REASON.off);
+    if (!existing) insertRow(closureId, link.threadId, snapshot, candidate ? "candidate" : "kept", candidate ? null : archiveOn ? REASON.afterClose : REASON.off);
     else if (existing.action === "kept" && candidate)
       db.prepare("UPDATE closure_threads SET action = 'candidate', reason = NULL, link_id = ?, live_status = ?, link_origin = ?, link_created = 1 WHERE closure_id = ? AND thread_id = ?").run(link.id, link.liveStatus, link.origin, closureId, link.threadId);
     return closureId;
@@ -284,6 +290,15 @@ export function createClosureStore(db: Database) {
     return db.transaction(() => entries.filter((entry) => retire.run(entry.closureId, entry.threadId).changes > 0))();
   }
 
+  /** The current closures whose row of this thread waits for its idle. */
+  function waitingOnIdle(threadId: string): string[] {
+    if (!watching(threadId)) return [];
+    return db.prepare<[string], { closure_id: string }>(
+      `SELECT ct.closure_id FROM closure_threads ct JOIN task_closures c ON c.id = ct.closure_id
+       WHERE ct.thread_id = ? AND ct.action = 'on_idle' AND ${CURRENT_CLOSURE}`,
+    ).all(threadId).map((entry) => entry.closure_id);
+  }
+
   /** A live `thread.idle`: claims the turn-bound rows whose turn was not followed by a new one. */
   function claimIdle(threadId: string, preserve: readonly string[] = []): string[] {
     if (!watching(threadId)) return [];
@@ -376,10 +391,29 @@ export function createClosureStore(db: Database) {
   const reviewPending = (threadId: string): boolean =>
     db.prepare<[string], { one: number }>("SELECT 1 AS one FROM task_plan_reviews WHERE reviewer_thread = ? AND outcome = 'pending' LIMIT 1").get(threadId) !== undefined;
 
-  function reviewsOpenFor(threadId: string): boolean {
-    return db.prepare<[string], { one: number }>(
-      "SELECT 1 AS one FROM task_plans WHERE reviewer_thread = ? AND state <> 'approved' LIMIT 1",
-    ).get(threadId) !== undefined;
+  /** `exceptTaskId` is a card being closed: its unapproved plan has no review left to wait for. */
+  const closedRow = (card: { status: string; policy: string | null }): boolean =>
+    isClosedStatus({ workflowPolicy: card.policy ? JSON.parse(card.policy) : null }, card.status);
+
+  /** An unapproved plan of another card holds its reviewer only while that card is open. */
+  function reviewsOpenFor(threadId: string, exceptTaskId = ""): boolean {
+    return db.prepare<[string, string], { status: string; policy: string | null }>(
+      `SELECT t.status, p.workflow_policy AS policy
+       FROM task_plans plan JOIN tasks t ON t.id = plan.task_id JOIN projects p ON p.id = t.project_id
+       WHERE plan.reviewer_thread = ? AND plan.task_id <> ? AND plan.state <> 'approved'`,
+    ).all(threadId, exceptTaskId).some((card) => !closedRow(card));
+  }
+
+  const managesProject = (threadId: string): boolean =>
+    db.prepare<[string], { one: number }>("SELECT 1 AS one FROM attention_manager WHERE manager = ? LIMIT 1").get(threadId) !== undefined;
+
+  /** The first open card, other than `exceptTaskId`, that is queued for the thread as its lead. */
+  function queuedCard(threadId: string, exceptTaskId: string): string | null {
+    return db.prepare<[string, string], { key: string; status: string; policy: string | null }>(
+      `SELECT p.prefix || '-' || t.number AS key, t.status, p.workflow_policy AS policy
+       FROM task_queue q JOIN tasks t ON t.id = q.task_id JOIN projects p ON p.id = t.project_id
+       WHERE q.thread_id = ? AND q.task_id <> ? ORDER BY q.position`,
+    ).all(threadId, exceptTaskId).find((card) => !closedRow(card))?.key ?? null;
   }
 
   /** Notice bookkeeping: claims a recipient for a send, or returns null when it was sent, is sending or is out of attempts. */
@@ -433,7 +467,7 @@ export function createClosureStore(db: Database) {
     return { unknownNotices: unknown };
   }
 
-  return { open, reopen, currentId, isCurrent, closedBy, rows, row, addLate, claim, markActive, setBaseline, takeTurn, abandonTurn, recordWork, owedNotices, claimIdle, linkUnchanged, claimReviewerIdle, setReviewerState, latestReviewId, reviewPending, reviewerSeenActive, holdsLink, ownArchive, holders, clearArchived, otherLinks, reviewsOpenFor, claimNotice, finishNotice, finishNotices, openCards, retireWork, reviewerIntent, recoverOnStartup };
+  return { open, reopen, currentId, isCurrent, closedBy, rows, row, addLate, claim, markActive, setBaseline, takeTurn, abandonTurn, waitingOnIdle, recordWork, owedNotices, claimIdle, linkUnchanged, claimReviewerIdle, setReviewerState, latestReviewId, reviewPending, reviewerSeenActive, holdsLink, ownArchive, holders, clearArchived, otherLinks, reviewsOpenFor, managesProject, queuedCard, claimNotice, finishNotice, finishNotices, openCards, retireWork, reviewerIntent, recoverOnStartup };
 }
 
 export type ClosureStore = ReturnType<typeof createClosureStore>;

@@ -11,8 +11,8 @@ async function setup(options?: Parameters<typeof closureFixture>[0]) {
   return f;
 }
 
-describe("provenance: what Work Board may archive", () => {
-  it("archives only threads Work Board spawned (preset delegate, fresh scheduled run)", async () => {
+describe("which linked sessions a close archives", () => {
+  it("archives every linked session, whoever started it", async () => {
     const f = await setup();
     const task = f.card();
     // Preset delegate: the real writer.
@@ -20,11 +20,12 @@ describe("provenance: what Work Board may archive", () => {
     f.harness.sdk.stub("threads.spawn", async () => ({ id: "thr_spawned" }));
     await f.harness.callRpc("delegate", { taskId: task.id, presetId: preset.id });
     expect(f.origin(task.id, "thr_spawned")).toEqual({ created_for_task: 1, link_origin: "delegate_spawn" });
-    // Existing thread, manual attach, title discovery and legacy (no origin) links are never candidates.
+    // Existing thread, manual attach, title discovery and legacy (no origin) links.
     f.harness.sdk.stub("threads.send", async () => ({ delivery: "sent" }));
     await f.harness.callRpc("delegateToThread", { taskId: task.id, threadId: "thr_existing" });
     await f.harness.callRpc("taskThreadsAttach", { taskId: task.id, threadId: "thr_manual" });
     await f.emit("thread.active", "thr_renamed", { title: "EXA-1 renamed lead" });
+    await f.emit("thread.idle", "thr_renamed", { title: "EXA-1 renamed lead" });
     f.link(task, "thr_legacy", { origin: null, spawned: false });
     expect(f.origin(task.id, "thr_existing")).toEqual({ created_for_task: 0, link_origin: "delegate_existing" });
     expect(f.origin(task.id, "thr_manual")).toEqual({ created_for_task: 0, link_origin: "manual" });
@@ -32,14 +33,25 @@ describe("provenance: what Work Board may archive", () => {
     expect(f.origin(task.id, "thr_legacy")).toEqual({ created_for_task: 0, link_origin: null });
 
     const { out } = await f.close(task);
-    expect(Object.fromEntries(out.map((entry) => [entry.threadId, entry.action]))).toEqual({
-      thr_spawned: "archived", thr_existing: "kept", thr_manual: "kept", thr_renamed: "kept", thr_legacy: "kept",
-    });
-    expect(f.world.archived).toEqual(["thr_spawned"]);
-    expect(out.find((entry) => entry.threadId === "thr_manual")?.reason).toBe("not created by Work Board");
+    const all = ["thr_existing", "thr_legacy", "thr_manual", "thr_renamed", "thr_spawned"];
+    expect(out.map((entry) => `${entry.threadId} ${entry.action}`).sort()).toEqual(all.map((id) => `${id} archived`));
+    expect([...f.world.archived].sort()).toEqual(all);
   });
 
-  it("marks a parent fallback link as a parent link that is never archived", async () => {
+  it("keeps a parent fallback link that was given no role, and archives one that has a role", async () => {
+    const f = await setup();
+    const task = f.card();
+    f.link(task, "thr_parent", { origin: "parent", spawned: false });
+    f.link(task, "thr_lead", { origin: "parent", spawned: false });
+    f.bb.storage.database().prepare("UPDATE task_threads SET role='lead' WHERE thread_id='thr_lead'").run();
+    const { out } = await f.close(task);
+    expect(out).toEqual([
+      { threadId: "thr_parent", action: "kept", reason: "parent of a linked session" },
+      { threadId: "thr_lead", action: "archived", reason: null },
+    ]);
+  });
+
+  it("marks a parent fallback link as a parent link", async () => {
     const f = await setup();
     const task = f.card();
     f.link(task, "thr_child", { origin: "delegate_existing", spawned: false });
@@ -47,18 +59,6 @@ describe("provenance: what Work Board may archive", () => {
     f.world.threads.set("thr_parent", {});
     await f.harness.emitThreadEvent("thread.archived", { thread: f.thread("thr_child", { archivedAt: 1, parentThreadId: "thr_parent" }) });
     expect(f.origin(task.id, "thr_parent")).toEqual({ created_for_task: 0, link_origin: "parent" });
-  });
-
-  it("uses the preserved worker origin when closing former results", async () => {
-    const f = await setup();
-    const task = f.card();
-    f.link(task, "thr_spawned", { spawned: true, origin: "scheduled_spawn" });
-    f.link(task, "thr_reused", { spawned: false, origin: "scheduled_existing" });
-    const { out } = await f.close(task);
-    expect(out).toEqual(expect.arrayContaining([
-      expect.objectContaining({ threadId: "thr_spawned", action: "archived" }),
-      expect.objectContaining({ threadId: "thr_reused", action: "kept" }),
-    ]));
   });
 });
 
@@ -122,7 +122,7 @@ describe("snapshot", () => {
     hold.open();
     const out = await pending;
     expect(out.map((entry) => entry.threadId).sort()).toEqual(["thr_manual", "thr_worker"]);
-    expect(out.find((entry) => entry.threadId === "thr_manual")).toMatchObject({ action: "kept", reason: "not created by Work Board" });
+    expect(out.find((entry) => entry.threadId === "thr_manual")).toMatchObject({ action: "archived" });
 
     // A spawn link written after the close gets its own row and is settled.
     f.world.getGate = null;
@@ -132,15 +132,16 @@ describe("snapshot", () => {
     expect(f.row(id, "thr_late")?.action).toBe("on_idle");
   });
 
-  it("upgrades a discovery row to a spawn candidate", async () => {
+  it("upgrades a row written after the close to a spawn candidate", async () => {
     const f = await setup();
-    // Title discovery wrote a kept row; the authoritative spawn link upgrades it.
     const task = f.card();
-    f.link(task, "thr_found", { spawned: false, origin: "discovery", presetName: "Auto attached", liveStatus: "working" });
     f.store.tasks.updateTask(task.id, { status: "done" });
     const closure = f.store.tasks.closures.currentId(task.id)!;
     await f.store.closures.onClosed(closure);
-    expect(f.row(closure, "thr_found")?.action).toBe("kept");
+    // Title discovery wrote a kept row; the authoritative spawn link upgrades it.
+    const found = f.link(task, "thr_found", { spawned: false, origin: "discovery", presetName: "Auto attached", liveStatus: "working" });
+    f.store.tasks.closures.addLate(task.id, { id: found.id, threadId: "thr_found", liveStatus: "working", spawned: false, origin: "discovery" }, true);
+    expect(f.row(closure, "thr_found")).toMatchObject({ action: "kept", reason: "attached after the close" });
     const preset = f.store.tasks.createPreset({ name: "Spawn", providerId: "claude-code", modelId: "m", reasoningLevel: "high", serviceTier: null, permissionMode: "full", environmentKind: "project-default", baseBranch: null, machineId: null, instructions: "", builtin: false });
     f.harness.sdk.stub("threads.spawn", async () => ({ id: "thr_found" }));
     await f.harness.callRpc("delegate", { taskId: task.id, presetId: preset.id });
@@ -148,4 +149,3 @@ describe("snapshot", () => {
     expect(f.row(closure, "thr_found")?.action).toBe("on_idle");
   });
 });
-

@@ -255,6 +255,8 @@ describe("lifecycle SQL scope", () => {
     const f = fixture(1, 1);
     try {
       await registerLifecycle(f.bb, f.store);
+      // The counts are the lifecycle's own: an archive decision running beside them would add to them.
+      f.store.tasks.updateProject(f.tasks[0]!.projectId, { archiveThreadsOnClose: "off" });
       for (const status of [
         "todo",
         "in_progress",

@@ -67,7 +67,7 @@ describe("task thread lifecycle", () => {
     fixture.store.tasks.updateTask(fixture.taskId, { status: "done" });
     await fixture.harness.emitThreadEvent("thread.active", { thread: makeThreadResponse({ id: "thr_worker", status: "active" }) });
     expect(fixture.store.tasks.getTaskThread(fixture.taskThreadId)).toBeFalsy();
-    expect(fixture.store.tasks.listComments(fixture.taskId).at(-1)?.body).toBe(`Thread detached (automatic): @thread:thr_worker started new work after ${key} was closed`);
+    expect(fixture.store.tasks.listComments(fixture.taskId).map((comment) => comment.body)).toContain(`Thread detached (automatic): @thread:thr_worker started new work after ${key} was closed`);
 
     const working = trackedThreadFixture("working", "active");
     await registerLifecycle(working.bb, working.store);
@@ -76,7 +76,7 @@ describe("task thread lifecycle", () => {
     expect(working.store.tasks.getTaskThread(working.taskThreadId)?.liveStatus).toBe("working");
     await working.harness.emitThreadEvent("thread.idle", { thread: makeThreadResponse({ id: "thr_worker", status: "idle" }), lastAssistantText: null });
     expect(working.store.tasks.getTaskThread(working.taskThreadId)).toBeFalsy();
-    expect(working.store.tasks.listComments(working.taskId).at(-1)?.body).toMatch(/finished its turn after TASK-1 was closed$/);
+    expect(working.store.tasks.listComments(working.taskId).map((comment) => comment.body)).toContain("Thread detached (automatic): @thread:thr_worker finished its turn after TASK-1 was closed; not archived: new turn after close");
 
     const open = trackedThreadFixture("idle", "active");
     await registerLifecycle(open.bb, open.store);

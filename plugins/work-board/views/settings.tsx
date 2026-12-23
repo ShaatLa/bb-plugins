@@ -586,8 +586,8 @@ function ArchivingSection({ project, onSaved }: SectionProps) {
         details="Checks hourly for this project. Task, comment, attachment or question activity restarts the interval. Unfinished children, unanswered questions and working agents prevent archival." />
       <SwitchRow label="Archive threads of closed tasks" checked={(project.archiveThreadsOnClose ?? "on") === "on"} disabled={busy}
         onChange={(on) => void update({ archiveThreadsOnClose: on ? "on" : "off" })}
-        hint="Archives the sessions Work Board created for closed tasks."
-        details="When a task goes to Done or Canceled, the sessions Work Board created for it are archived once they are idle. Sessions made outside Work Board, or linked to another open task, are kept." />
+        hint="Archives the eligible idle sessions linked to closed tasks."
+        details="When a task goes to Done or Canceled, each eligible session linked to it is archived once it is idle, whoever started it. Some are kept, such as one linked to another open task or one with a live child thread that is not linked; the task's activity says why." />
     </SettingsCard>
   );
 }

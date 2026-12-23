@@ -1,4 +1,5 @@
 import { safeDisplayName } from "../shared/secret-guard";
+import { REASON } from "../closure/store";
 import { workerAttachmentSql } from "../activity/qualification";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { publishCommentsChanged, type TasksApiStore } from "../api";
@@ -70,10 +71,14 @@ function releaseFromClosedTask(bb: BbPluginApi, store: TasksApiStore, thread: Ta
   if (!task || !isClosedStatus({ workflowPolicy: task.policy ? JSON.parse(task.policy) : null }, task.status)) return false;
   // A session whose archive is still to be decided keeps its link until the decision is made (and releases it once then).
   if (store.tasks.closures.holdsLink(task.id, thread.threadId)) return false;
+  // A session the close left to be archived later and a new turn then kept: "finished its turn" alone would not say so.
+  const closureId = liveStatus === "idle" ? store.tasks.closures.currentId(task.id) : null;
+  const reason = closureId ? store.tasks.closures.row(closureId, thread.threadId)?.reason : null;
+  const kept = reason === REASON.newTurn ? `; not archived: ${reason}` : "";
   store.transaction(() => {
     store.tasks.retireTaskThread(thread.id, "released");
     recordThreadLink(store.tasks, task.id, thread.threadId,
-      `Thread detached (automatic): @thread:${thread.threadId} ${liveStatus === "idle" ? "finished its turn" : "started new work"} after ${task.key} was closed`);
+      `Thread detached (automatic): @thread:${thread.threadId} ${liveStatus === "idle" ? "finished its turn" : "started new work"} after ${task.key} was closed${kept}`);
   });
   publishThreadsChanged(bb, task.id);
   publishCommentsChanged(bb, task.id);
@@ -216,7 +221,7 @@ export async function registerLifecycle(
     const started = store.closures.turnStarted(thread, kept).catch((error) => bb.log.warn(`Could not sample ${thread.id} at its turn start: ${errorMessage(error)}`));
     attachNamedTaskThread(bb, store, thread);
     transitionTrackedThread(bb, store, thread.id, "working", "active");
-    await started;
+    await Promise.all([started, store.closures.wakeParents(kept)]);
   });
   bb.events.on("thread.idle", async ({ thread }) => {
     advanceLifecycleRevision(bb, thread.id);
@@ -231,10 +236,11 @@ export async function registerLifecycle(
     await store.closures.reviewerIdle(thread.id);
     await ended;
   });
-  bb.events.on("thread.failed", ({ thread }) => {
+  bb.events.on("thread.failed", async ({ thread }) => {
     advanceLifecycleRevision(bb, thread.id);
-    store.closures.turnAbandoned(thread.id);
+    const settled = store.closures.turnFailed(thread.id).catch((error) => bb.log.warn(`Could not settle the failed ${thread.id}: ${errorMessage(error)}`));
     transitionTrackedThread(bb, store, thread.id, "failed");
+    await settled;
   });
   bb.events.on("thread.deleted", ({ thread }) => {
     advanceLifecycleRevision(bb, thread.id);

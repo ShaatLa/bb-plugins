@@ -7,14 +7,19 @@ import type { CloseNoticeHooks, CloseReservation } from "../plans/iteration-rout
 import { statusLabel } from "../shared/statuses";
 import { isClosedStatus } from "../shared/workflow-policy";
 import { notifyThread } from "../steer";
-import { environmentFingerprint, otherActivity, SAMPLE_TIMEOUT_MS } from "./environment";
+import { environmentFingerprint, otherActivity, SAMPLE_TIMEOUT_MS, uncommittedState } from "./environment";
 import { PENDING } from "./format";
-import { NOTICE_ATTEMPT_CAP, REASON, UNKNOWN_BASELINE, type ClosureThread, type NoticeState, type Recipient } from "./store";
+import { NOTICE_ATTEMPT_CAP, REASON, UNKNOWN_BASELINE, type ClosureAction, type ClosureThread, type NoticeState, type Recipient } from "./store";
 
 const MAX_PARENT_HOPS = 5;
+/** How far up a session's parents are followed to find the linked sessions it is below. */
+const MAX_LINEAGE_HOPS = 20;
 const MAX_MEMO = 256;
 /** A closure older than this at the turn start is not compared: a thread that keeps working after many cards is not unfinished on each. */
 export const CLOSED_CARD_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+/** Why a row's link was held back until this decision; null at the close itself. */
+type Held = "turn" | "woken" | null;
 
 type TurnThread = { id: string; parentThreadId: string | null; environmentId: string | null };
 
@@ -94,12 +99,19 @@ export function createClosureService(bb: BbPluginApi, tasks: TasksStore, closeNo
     return { task, project };
   }
 
-  /** What the thread's other work says about archiving it; shared by closure rows and plan reviewers. */
+  /** A role the thread keeps beyond this card; shared by closure rows and plan reviewers. */
+  function standingWork(threadId: string, exceptTaskId: string): string | null {
+    if (closures.managesProject(threadId)) return "project manager";
+    const queued = closures.queuedCard(threadId, exceptTaskId);
+    return queued ? `has queued card ${queued}` : null;
+  }
+
+  /** What the thread's other work says about archiving it at a card's close. */
   function otherWork(threadId: string, exceptTaskId: string): string | null {
     const open = closures.otherLinks(threadId, exceptTaskId).find((link) => link.open);
     if (open) return `linked to ${open.key}`;
-    if (closures.reviewsOpenFor(threadId)) return "reviewer of an open plan";
-    return null;
+    if (closures.reviewsOpenFor(threadId, exceptTaskId)) return "reviewer of an open plan";
+    return standingWork(threadId, exceptTaskId);
   }
 
   /** The disqualifiers that do not depend on the turn: known at the close, and again just before the archive. */
@@ -107,7 +119,7 @@ export function createClosureService(bb: BbPluginApi, tasks: TasksStore, closeNo
     const card = closedCard(entry.closureId, entry.taskId);
     if (!card) return "card reopened";
     if (card.project.archiveThreadsOnClose === "off") return REASON.off;
-    if (!entry.linkCreated || !closures.linkUnchanged(entry)) return "link changed";
+    if (!closures.linkUnchanged(entry)) return "link changed";
     return otherWork(entry.threadId, entry.taskId);
   }
 
@@ -119,19 +131,33 @@ export function createClosureService(bb: BbPluginApi, tasks: TasksStore, closeNo
     return eligibility(current);
   }
 
+  /** Archiving a thread removes its worktree, and uncommitted files with it. */
+  async function worktreeReason(environmentId: string | null): Promise<string | null> {
+    // Git is read only for a worktree: any other environment stays as it is.
+    if (!environmentId || !(await bb.sdk.environments.get({ environmentId })).isWorktree) return null;
+    const state = await uncommittedState(bb, environmentId, AbortSignal.timeout(SAMPLE_TIMEOUT_MS));
+    if (state === "clean") return null;
+    return state === "dirty" ? "uncommitted files in its worktree" : "its worktree could not be read";
+  }
+
   /**
    * The reads every archive needs, for a closure row or a reviewer; any doubt keeps the thread. At the close of a
-   * working session (`idle` false) the same disqualifiers apply except that it is, of course, not idle yet.
+   * working session (`idle` false) the same disqualifiers apply except that it is, of course, not idle yet, and its
+   * worktree is left to the check at its idle. Live child threads are read before the worktree: a child that shares it
+   * may still commit, so its files are judged only once no child is left. They are read again after a clean worktree:
+   * one created meanwhile would be archived with its parent.
    */
   async function threadReason(threadId: string, idle = true): Promise<string | null> {
     try {
       const thread = await bb.sdk.threads.get({ threadId });
-      if (thread.archivedAt != null || thread.deletedAt != null) return "already archived or deleted";
+      if (thread.archivedAt != null || thread.deletedAt != null) return REASON.gone;
       if (thread.pinnedAt != null) return "pinned";
       if (idle && (thread.status !== "idle" || thread.runtime.displayStatus !== "idle")) return "not idle";
       if ((await bb.sdk.threads.queue.list({ threadId })).length > 0) return "has queued input";
-      if ((await bb.sdk.threads.childSummary({ threadId })).unarchivedDescendantCount > 0) return "has live child threads";
-      return null;
+      const hasChildren = async () => (await bb.sdk.threads.childSummary({ threadId })).unarchivedDescendantCount > 0;
+      if (await hasChildren()) return REASON.children;
+      if (!idle) return null;
+      return (await worktreeReason(thread.environmentId)) ?? ((await hasChildren()) ? REASON.children : null);
     } catch (error) {
       bb.log.warn(`Could not check ${threadId} before archiving: ${errorMessage(error)}`);
       return "could not verify";
@@ -148,6 +174,57 @@ export function createClosureService(bb: BbPluginApi, tasks: TasksStore, closeNo
     }
   }
 
+  /** The parents of a thread, nearest first; a failed read ends the list. */
+  async function ancestors(threadId: string): Promise<string[]> {
+    const found: string[] = [];
+    try {
+      let id = (await bb.sdk.threads.get({ threadId })).parentThreadId;
+      while (id && found.length < MAX_LINEAGE_HOPS) {
+        found.push(id);
+        id = (await bb.sdk.threads.get({ threadId: id })).parentThreadId;
+      }
+    } catch (error) {
+      bb.log.warn(`Could not read the parents of ${threadId}: ${errorMessage(error)}`);
+    }
+    return found;
+  }
+
+  /** The closure's linked sessions that are below the thread. */
+  async function linkedBelow(closureId: string, threadId: string): Promise<string[]> {
+    const others = closures.rows(closureId).filter((entry) => entry.threadId !== threadId);
+    const chains = await Promise.all(others.map((entry) => ancestors(entry.threadId)));
+    return others.filter((_, index) => chains[index]!.includes(threadId)).map((entry) => entry.threadId);
+  }
+
+  const actionsOf = (closureId: string, threadIds: readonly string[]) => threadIds.map((id) => closures.row(closureId, id)?.action);
+  const undecided = (action: ClosureAction | undefined) => action !== undefined && action !== "archived" && action !== "kept";
+
+  /**
+   * A row below was archived or kept: each parent waiting on its child sessions is decided again. A parent that is not
+   * idle stays `on_idle` for its own idle.
+   */
+  async function wakeAbove(closureId: string, threadId: string): Promise<void> {
+    const waiting = closures.rows(closureId).filter((entry) => entry.action === "on_idle" && entry.reason === REASON.waiting);
+    if (!waiting.length) return;
+    const above = await ancestors(threadId);
+    for (const parent of waiting.filter((entry) => above.includes(entry.threadId))) {
+      try {
+        const thread = await bb.sdk.threads.get({ threadId: parent.threadId });
+        if (thread.status !== "idle" || thread.runtime.displayStatus !== "idle") continue;
+        if (closures.claim(closureId, parent.threadId, ["on_idle"], "evaluating")) await decide({ ...parent, action: "evaluating" }, "woken");
+      } catch (error) {
+        bb.log.warn(`Could not decide ${parent.threadId} after its child session: ${errorMessage(error)}`);
+      }
+    }
+  }
+
+  /** Keeps a row from one of the `from` actions and decides the parents that waited for it. */
+  async function keepRow(closureId: string, threadId: string, from: readonly ClosureAction[], reason: string): Promise<boolean> {
+    const kept = closures.claim(closureId, threadId, from, "kept", { reason });
+    if (kept) await wakeAbove(closureId, threadId);
+    return kept;
+  }
+
   /**
    * Writes a closed card's line and releases its link once. A link that was detached or replaced meanwhile is left
    * alone and, for a plain release, gets no line; `always` writes the line even when the archive event removed the link first.
@@ -161,27 +238,44 @@ export function createClosureService(bb: BbPluginApi, tasks: TasksStore, closeNo
   }
 
   /**
-   * Decides one claimed (`evaluating`) row. `afterTurn` is the first live idle of an `on_idle` row: the link was held
-   * back from the 0.59.3 release, so it is released here, whether the thread was archived or kept.
+   * Decides one claimed (`evaluating`) row. `held` says the link was held back from the 0.59.3 release, so it is
+   * released here, whether the thread was archived or kept: `turn` at the first live idle of an `on_idle` row, `woken`
+   * when a session below was decided.
    */
-  function decide(entry: ClosureThread, afterTurn: boolean): Promise<void> {
+  function decide(entry: ClosureThread, held: Held): Promise<void> {
     const key = `${entry.closureId}/${entry.threadId}`;
-    const running: Promise<void> = decideNow(entry, afterTurn).finally(() => { if (decisions.get(key) === running) decisions.delete(key); });
+    const running: Promise<void> = decideNow(entry, held).finally(() => { if (decisions.get(key) === running) decisions.delete(key); });
     decisions.set(key, running);
     return running;
   }
 
-  async function decideNow(entry: ClosureThread, afterTurn: boolean): Promise<void> {
+  async function decideNow(entry: ClosureThread, held: Held): Promise<void> {
     const key = tasks.getTask(entry.taskId)?.key ?? entry.taskId;
-    const keep = (reason: string, from: "evaluating" | "archiving") => {
+    const keep = async (reason: string, from: "evaluating" | "archiving") => {
       // The 0.59.3 release is only for the link this row was made for, on a card that is still closed.
-      if (closures.claim(entry.closureId, entry.threadId, [from], "kept", { reason }) && afterTurn && closedCard(entry.closureId, entry.taskId))
-        release(entry, `Thread detached (automatic): @thread:${entry.threadId} finished its turn after ${key} was closed`);
+      if (closures.claim(entry.closureId, entry.threadId, [from], "kept", { reason })) {
+        if (held && closedCard(entry.closureId, entry.taskId)) {
+          const what = held === "turn" ? `finished its turn after ${key} was closed` : `stayed after ${key} was closed`;
+          release(entry, `Thread detached (automatic): @thread:${entry.threadId} ${what}; not archived: ${reason}`);
+        }
+        await wakeAbove(entry.closureId, entry.threadId);
+      }
     };
-    let reason = guard(entry);
-    if (!reason) reason = await threadReason(entry.threadId);
-    if (!reason) reason = guard(entry);
-    if (reason) return keep(reason, "evaluating");
+    // Twice at most: a child session archived while the thread was being read leaves the child count stale.
+    for (let attempt = 0; ; attempt++) {
+      let reason = guard(entry);
+      if (!reason) reason = await threadReason(entry.threadId);
+      const below = reason === REASON.children ? await linkedBelow(entry.closureId, entry.threadId) : [];
+      reason = guard(entry) ?? reason;
+      if (!reason) break;
+      if (reason !== REASON.children) return keep(reason, "evaluating");
+      const actions = actionsOf(entry.closureId, below);
+      if (actions.some(undecided)) {
+        closures.claim(entry.closureId, entry.threadId, ["evaluating"], "on_idle", { reason: REASON.waiting });
+        return;
+      }
+      if (attempt > 0 || !actions.includes("archived")) return keep(reason, "evaluating");
+    }
     const attemptId = crypto.randomUUID();
     if (!closures.claim(entry.closureId, entry.threadId, ["evaluating"], "archiving", { attemptId })) return;
     if (!(await archive(entry.threadId))) return keep(REASON.failed, "archiving");
@@ -189,6 +283,7 @@ export function createClosureService(bb: BbPluginApi, tasks: TasksStore, closeNo
     if (closures.claim(entry.closureId, entry.threadId, ["archiving"], "archived")) {
       release(entry, `Thread archived (automatic): @thread:${entry.threadId} — ${key} was closed`, true);
       bb.log.info(`Archived ${entry.threadId}: ${key} was closed (closure ${entry.closureId}, attempt ${attemptId})`);
+      await wakeAbove(entry.closureId, entry.threadId);
     }
   }
 
@@ -202,23 +297,42 @@ export function createClosureService(bb: BbPluginApi, tasks: TasksStore, closeNo
       // The local checks run again after the reads, which took time.
       let reason = eligibility(entry);
       if (!reason) reason = await threadReason(threadId, false);
-      if (!reason) reason = eligibility(entry);
+      const below = reason === REASON.children ? await linkedBelow(closureId, threadId) : [];
+      // A linked child archived meanwhile leaves the child count stale: what is left is read again.
+      if (below.length) {
+        const actions = actionsOf(closureId, below);
+        if (!actions.some(undecided) && actions.includes("archived")) reason = await threadReason(threadId, false);
+      }
+      reason = eligibility(entry) ?? reason;
       const fresh = closures.row(closureId, threadId);
       if (!fresh || fresh.action !== "candidate") return;
-      if (reason) closures.claim(closureId, threadId, ["candidate"], "kept", { reason });
-      else if (fresh.seenActive) closures.claim(closureId, threadId, ["candidate"], "kept", { reason: REASON.newTurn });
-      else closures.claim(closureId, threadId, ["candidate"], "on_idle");
+      const waits = reason === REASON.children && actionsOf(closureId, below).some(undecided);
+      if (reason && !waits) await keepRow(closureId, threadId, ["candidate"], reason);
+      else if (fresh.seenActive) await keepRow(closureId, threadId, ["candidate"], REASON.newTurn);
+      else closures.claim(closureId, threadId, ["candidate"], "on_idle", { reason: waits ? REASON.waiting : null });
     } else if (entry.liveStatus === "idle") {
-      if (closures.claim(closureId, threadId, ["candidate"], "evaluating")) await decide({ ...entry, action: "evaluating" }, false);
-    } else closures.claim(closureId, threadId, ["candidate"], "kept", { reason: `thread ${entry.liveStatus}` });
+      if (closures.claim(closureId, threadId, ["candidate"], "evaluating")) await decide({ ...entry, action: "evaluating" }, null);
+    } else await keepRow(closureId, threadId, ["candidate"], `thread ${entry.liveStatus}`);
   }
 
-  function summarize(closureId: string): ClosedThread[] {
-    return closures.rows(closureId).map((entry): ClosedThread => {
+  /** One comment naming each session the close did not archive, and why. */
+  function reportLeft(rows: readonly ClosureThread[]): void {
+    const left = rows.filter((entry) => entry.action !== "archived" && entry.reason !== REASON.gone && entry.reason !== REASON.off);
+    const card = left[0] && closedCard(left[0].closureId, left[0].taskId);
+    if (!card || card.project.archiveThreadsOnClose === "off") return;
+    const why = (entry: ClosureThread) =>
+      entry.action === "kept" ? entry.reason : entry.action === "on_idle" ? entry.reason ?? "working: archived when its turn ends" : PENDING;
+    tasks.createComment({ taskId: card.task.id, kind: "system", authorName: "Work Board", body: [`Not archived after ${card.task.key} was closed:`, ...left.map((entry) => `- @thread:${entry.threadId} — ${why(entry)}`)].join("\n") });
+    publish(card.task.id, "comments:changed");
+  }
+
+  function summarize(rows: readonly ClosureThread[]): ClosedThread[] {
+    return rows.map((entry): ClosedThread => {
       if (entry.action === "archived") return { threadId: entry.threadId, action: "archived", reason: null };
       if (entry.action === "kept") return { threadId: entry.threadId, action: "kept", reason: entry.reason };
       // A decision still running is not yet a promise: it is reported as pending and the agent is not told to start fresh.
-      return { threadId: entry.threadId, action: "on_idle", reason: entry.action === "on_idle" ? null : PENDING };
+      // A parent waiting on its child sessions is pending too: its own turn end alone does not archive it.
+      return { threadId: entry.threadId, action: "on_idle", reason: entry.action === "on_idle" && entry.reason === null ? null : PENDING };
     });
   }
 
@@ -243,7 +357,7 @@ export function createClosureService(bb: BbPluginApi, tasks: TasksStore, closeNo
   /** The row keeps its place in the closure but is no longer parked: it is kept, with the reason. */
   function keepParked(park: Park, reason: string): void {
     unpark(park);
-    closures.claim(park.closureId, park.threadId, ["candidate", "on_idle"], "kept", { reason });
+    void keepRow(park.closureId, park.threadId, ["candidate", "on_idle"], reason).catch((error) => bb.log.warn(`Could not keep ${park.threadId}: ${errorMessage(error)}`));
   }
 
   /** The lead's idle after the notice: when the turn was the notice's alone, the row goes through the ordinary archive decision. */
@@ -262,21 +376,21 @@ export function createClosureService(bb: BbPluginApi, tasks: TasksStore, closeNo
     const generation = park.events.slice(first).join() === "active,idle";
     unpark(park);
     if (verified && generation && entry && entry.action === "on_idle" && entry.linkId === park.linkId && !entry.seenActive && closures.isCurrent(park.closureId)) {
-      if (closures.claim(park.closureId, park.threadId, ["on_idle"], "evaluating")) await decide({ ...entry, action: "evaluating" }, true);
+      if (closures.claim(park.closureId, park.threadId, ["on_idle"], "evaluating")) await decide({ ...entry, action: "evaluating" }, "turn");
       return;
     }
-    closures.claim(park.closureId, park.threadId, ["on_idle"], "kept", { reason: REASON.newTurn });
+    await keepRow(park.closureId, park.threadId, ["on_idle"], REASON.newTurn);
   }
 
   /**
    * The row leaves its park without a notice having been written. A turn that started and ended meanwhile is kept like any new turn after the
    * close; with none the row goes the ordinary way and the notice is routed again with whoever is reachable then.
    */
-  function releaseUnwritten(park: Park): Promise<void> | void {
+  async function releaseUnwritten(park: Park): Promise<void> {
     const turn = park.events.includes("active");
     unpark(park);
-    if (turn) { closures.claim(park.closureId, park.threadId, ["candidate"], "kept", { reason: REASON.newTurn }); return; }
-    return settle(park.closureId, park.threadId);
+    if (turn) { await keepRow(park.closureId, park.threadId, ["candidate"], REASON.newTurn); return; }
+    await settle(park.closureId, park.threadId);
   }
 
   /** The first attempt to tell the lead, then the wait for its turn. Resolves when the first attempt is over, never later than its deadline. */
@@ -349,7 +463,9 @@ export function createClosureService(bb: BbPluginApi, tasks: TasksStore, closeNo
         } catch (error) {
           bb.log.warn(`Could not evaluate the threads of a closed card: ${errorMessage(error)}`);
         }
-        return summarize(closureId);
+        const rows = closures.rows(closureId);
+        try { reportLeft(rows); } catch (error) { bb.log.warn(`Could not note the kept threads of a closed card: ${errorMessage(error)}`); }
+        return summarize(rows);
       })();
       evaluations.set(closureId, evaluation);
       if (evaluations.size > MAX_MEMO) evaluations.delete(evaluations.keys().next().value!);
@@ -372,9 +488,14 @@ export function createClosureService(bb: BbPluginApi, tasks: TasksStore, closeNo
     return closures.markActive(threadId, parkedIds(threadId));
   }
 
+  /** After `markActive`: the rows it kept no longer hold up the parents that waited for them. */
+  async function wakeParents(kept: readonly ClosureThread[]): Promise<void> {
+    for (const entry of kept) await wakeAbove(entry.closureId, entry.threadId).catch((error) => bb.log.warn(`Could not decide the parents of ${entry.threadId}: ${errorMessage(error)}`));
+  }
+
   /** Decides the rows `claimIdle` returned. */
   async function settleIdle(claimed: ClosureThread[]): Promise<void> {
-    await Promise.all(claimed.map((entry) => decide(entry, true).catch((error) => bb.log.warn(`Could not decide ${entry.threadId}: ${errorMessage(error)}`))));
+    await Promise.all(claimed.map((entry) => decide(entry, "turn").catch((error) => bb.log.warn(`Could not decide ${entry.threadId}: ${errorMessage(error)}`))));
   }
 
   /** The reviewer of an approved plan, archived on its first idle after the approving turn when it was dedicated. */
@@ -390,6 +511,8 @@ export function createClosureService(bb: BbPluginApi, tasks: TasksStore, closeNo
         if (closures.reviewPending(threadId)) return "reviewer of another pending review";
         if (closures.reviewerSeenActive(review.id)) return "new turn after approval";
         if (closures.reviewsOpenFor(threadId)) return "reviewer of an open plan";
+        const standing = standingWork(threadId, review.taskId);
+        if (standing) return standing;
         const own = closures.otherLinks(threadId, "").filter((link) => link.open);
         // One review-only link to the reviewed card is the reviewer's own; any other open link is card work.
         const work = own.filter((link) => !(link.task_id === review.taskId && link.link_origin === "discovery" && link.created_for_task === 0));
@@ -517,6 +640,12 @@ export function createClosureService(bb: BbPluginApi, tasks: TasksStore, closeNo
     comparisons.delete(threadId);
   }
 
+  /** A failed thread gets no idle: its waiting rows are kept, so a parent above does not wait for it. */
+  async function turnFailed(threadId: string): Promise<void> {
+    turnAbandoned(threadId);
+    for (const closureId of closures.waitingOnIdle(threadId)) await keepRow(closureId, threadId, ["on_idle"], "thread failed");
+  }
+
   async function compare(thread: TurnThread, rows: ClosureThread[], comparison: { ambiguous: boolean } | undefined): Promise<void> {
     // One turn start wrote every row's baseline, so the first one stands for all.
     const base = JSON.parse(rows[0]!.turnBaseline!) as { environmentId: string; fingerprint: string };
@@ -599,7 +728,7 @@ export function createClosureService(bb: BbPluginApi, tasks: TasksStore, closeNo
     if (thread.parentThreadId) await deliver(thread, "parent", rows);
   }
 
-  return { onClosed, lateLink, claimIdle, markActive, noteLifecycle, parkedIdle, settleIdle, reviewerIdle, turnStarted, turnEnded, turnAbandoned, liveComparisons: () => comparisons.size };
+  return { onClosed, lateLink, claimIdle, markActive, wakeParents, noteLifecycle, parkedIdle, settleIdle, reviewerIdle, turnStarted, turnEnded, turnAbandoned, turnFailed, liveComparisons: () => comparisons.size };
 }
 
 export type ClosureService = ReturnType<typeof createClosureService>;

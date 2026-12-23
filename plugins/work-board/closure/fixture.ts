@@ -20,6 +20,8 @@ export async function closureFixture(options: { projectSettings?: Record<string,
     threads: new Map<string, Partial<SdkThread>>(),
     queue: new Map<string, number>(),
     children: new Map<string, number>(),
+    /** Environments that are worktrees. */
+    worktrees: new Set<string>(),
     archived: [] as string[],
     unarchived: [] as string[],
     sent: [] as Array<{ threadId: string; text: string }>,
@@ -72,6 +74,7 @@ export async function closureFixture(options: { projectSettings?: Record<string,
     }
     throw new Error(`unexpected method ${args.method}`);
   });
+  harness.sdk.stub("environments.get", async ({ environmentId }: { environmentId: string }) => ({ id: environmentId, status: "ready", isWorktree: world.worktrees.has(environmentId) }));
   harness.sdk.stub("threads.list", async ({ environmentId, archived }: { environmentId?: string; archived?: boolean }) => {
     if (world.listFail) throw new Error("list failed");
     return [...world.threads.keys()].map((id) => thread(id)).filter((entry) => entry.environmentId === environmentId && (entry.archivedAt != null) === Boolean(archived));

@@ -363,7 +363,7 @@ export const projectSchema = z
     /** Remind a card's lead that stopped with nothing to wake it, then the manager (default on). */
     leadIdleNotices: archiveSettingSchema.optional(),
     leadIdleMinutes: leadIdleMinutesSchema.optional(),
-    /** v21: archive the sessions Work Board created for a card when it closes (default on). */
+    /** v21: archive the sessions linked to a card when it closes (default on). */
     archiveThreadsOnClose: archiveSettingSchema.optional(),
     /** v28: the spec-confirmation gate and the approved-plan freeze (default off). */
     strictPlanning: archiveSettingSchema.optional(),

@@ -251,8 +251,10 @@ describe("a canceled card's lead is told before its session is archived", () => 
   /** Holds the delivery check of the lead's session: after the outbox claimed the row and before anything is written. */
   const holdPreflight = (f: Awaited<ReturnType<typeof setup>>) => {
     const preflight = gate();
+    let checked = false;
     f.harness.sdk.stub("environments.get", async ({ environmentId }: { environmentId: string }) => {
-      if (environmentId === "env_thr_lead") await preflight.promise;
+      // The first read is the delivery check; the archive check reads the environment later.
+      if (environmentId === "env_thr_lead" && !checked) { checked = true; await preflight.promise; }
       return { status: "running" };
     });
     return preflight;

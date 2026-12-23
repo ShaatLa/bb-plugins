@@ -271,7 +271,7 @@ bb automation create --project proj_example --name 'Weekly review card' \
 
 ## Project settings
 
-Settings → Work Board has two groups, each made of cards with a heading and a one-line description. **General** applies to every project and is shown even without one: **Start and links** (start screen and where thread links open), **Navigation badges** (six switches) and **Storage**. Its fields are the native plugin settings, so `bb plugin config work-board` keeps working; the host's flat list of the same fields is hidden while this page is shown. **Project** has the project selector, **New project** and **Manage labels and presets**, then the selected project's cards in this order: **Statuses**, **Planning** (the mode and the statuses that need an approved plan), **Git and pull requests** (with the two PR message switches under their own heading, saved apart from the Git form), **Manager** (manager thread, stale-status delivery, stopped-lead reminders, automatic pause and the work queue) and **Archiving**. A card that holds a form keeps its own **Saving…**, **Saved** or **Failed** line; the PR message switches show theirs under their heading. One control style throughout: switches and selects save at once, text fields save when they lose focus or on Enter, never while typing, and each card shows **Saving…**, **Saved** or **Failed** with **Retry**. An invalid value shows its error and is not sent; a failed one stays in its field. A status name saves when you leave its field (see Project Statuses). One line sits under each setting; its full explanation is behind the ⓘ button next to it, which opens on click or tap. The explanations are kept here as well: the owner-only conventions (the planning mode, the statuses that need an approved plan and the manager thread are changed by the owner; the platform cannot tell the app from an agent, so a change is recorded and logged), planning **Required** keeps a task out of the plan-gated statuses until its plan is approved and exempts epics, **Archive threads of closed tasks** keeps sessions made outside Work Board and sessions linked to another open task, **PR lifecycle messages** tell the task's working session about CI results, merge-queue removal, the merge and the first successful post-merge run, the **Required checks** list applies to PRs into the default branch, and an empty one uses the GitHub rules that are available, and **Open thread links in** falls back to bb chat when Agent Hub is not installed. Stale-status notices are turned on and off by a switch on their row, without opening it. The last selected project is still remembered on each device.
+Settings → Work Board has two groups, each made of cards with a heading and a one-line description. **General** applies to every project and is shown even without one: **Start and links** (start screen and where thread links open), **Navigation badges** (six switches) and **Storage**. Its fields are the native plugin settings, so `bb plugin config work-board` keeps working; the host's flat list of the same fields is hidden while this page is shown. **Project** has the project selector, **New project** and **Manage labels and presets**, then the selected project's cards in this order: **Statuses**, **Planning** (the mode and the statuses that need an approved plan), **Git and pull requests** (with the two PR message switches under their own heading, saved apart from the Git form), **Manager** (manager thread, stale-status delivery, stopped-lead reminders, automatic pause and the work queue) and **Archiving**. A card that holds a form keeps its own **Saving…**, **Saved** or **Failed** line; the PR message switches show theirs under their heading. One control style throughout: switches and selects save at once, text fields save when they lose focus or on Enter, never while typing, and each card shows **Saving…**, **Saved** or **Failed** with **Retry**. An invalid value shows its error and is not sent; a failed one stays in its field. A status name saves when you leave its field (see Project Statuses). One line sits under each setting; its full explanation is behind the ⓘ button next to it, which opens on click or tap. The explanations are kept here as well: the owner-only conventions (the planning mode, the statuses that need an approved plan and the manager thread are changed by the owner; the platform cannot tell the app from an agent, so a change is recorded and logged), planning **Required** keeps a task out of the plan-gated statuses until its plan is approved and exempts epics, **Archive threads of closed tasks** covers every session linked to the task and keeps one still needed elsewhere, such as one linked to another open task, **PR lifecycle messages** tell the task's working session about CI results, merge-queue removal, the merge and the first successful post-merge run, the **Required checks** list applies to PRs into the default branch, and an empty one uses the GitHub rules that are available, and **Open thread links in** falls back to bb chat when Agent Hub is not installed. Stale-status notices are turned on and off by a switch on their row, without opening it. The last selected project is still remembered on each device.
 
 Existing projects inherit the former plugin-wide archive interval once during upgrade. New projects default to auto-archive Off. The migration briefly registers legacy controls to read their values; reload the plugin after the first upgrade to remove those controls. Changing a project never changes another project's policy. Export v11 includes the archive setting; v1–v10 imports remain accepted and a missing setting preserves the existing choice (or uses Off for a new imported project). General preferences are local and are not exported.
 
@@ -777,19 +777,26 @@ newest first.
 
 ### Threads of closed cards (0.60.0)
 
-When a card moves to Done or Canceled (or the project's done status), the sessions
-Work Board itself created for it are archived: a thread spawned by Delegate with a
-preset, including threads originally spawned for former scheduled cards. Everything else is only
-kept: sessions linked by title, "Existing thread", a manual `attach`, a parent
-fallback, reused threads on former scheduled cards, and links from before 0.60.0 or
-from an import. An idle session is archived at once; one that is still working
-(including the session that closed the card) is archived on the first idle of the
-turn that was running, and a new turn cancels that. Before every archive Work
-Board re-checks the card, the link, other open cards, an open plan review, pinned
-state, queued input and live children, and any doubt or SDK error keeps the thread.
-A restart cancels pending archives. The result is listed in the card's activity log
-and in the output of `bb work-board update KEY --status …` (and the board drag
-RPC) as `closedThreads`; `--json` carries the same list.
+When a card moves to Done or Canceled (or the project's done status), every session
+linked to it is archived, whoever started it: Delegate, Spawn Gate, a manual
+`attach`, "Existing thread" or a link by title. Child sessions go before their
+parent, so a lead is archived after its reviewers. The one link that is only kept
+is a parent fallback that was given no role. A session linked after the close is
+archived only if Work Board spawned it. Sessions that are not linked to the card
+are never archived, and an unlinked child keeps its parent.
+
+An idle session is archived at once; one that is still working (including the
+session that closed the card) is archived on the first idle of the turn that was
+running, and a new turn cancels that. A lead whose linked child sessions are still
+working waits for them and is archived after the last one. Before every archive
+Work Board re-checks the card, the link and pinned state, queued input and live
+children, and keeps a session that is linked to another open card, reviews another
+card's open plan, has another queued card as its lead, is the project manager, or
+sits in a worktree with uncommitted files. Any doubt or SDK error keeps the
+thread. A restart cancels pending archives. A comment on the card names each
+session that was not archived and why. The result is also listed in the output of
+`bb work-board update KEY --status …` (and the board drag RPC) as `closedThreads`;
+`--json` carries the same list.
 
 Since 0.75.0, a kept or still-working session whose turn after the close changed files in its
 environment hears about it once, at the end of that turn, and so does its parent
