@@ -122,8 +122,7 @@ export interface TaskRowMeta {
   blockedBy?: DependencyTask[];
   advisories?: TaskAdvisory[];
   activity?: TaskActivity;
-  report?: string;
-  savedReport?: string;
+  report?: import("../../components/card-state.js").CardStateInput["report"];
   pauses?: CardPause[];
   queue?: CardQueue;
   scheduledStart?: CardScheduledStart;
@@ -134,8 +133,8 @@ export interface TaskRowMeta {
 async function readListMeta(rpc: TasksRpc, ids: string[]) {
   const rows = await taskBatches(ids, async (taskIds) => (await rpc.call("listTaskCardMeta", { taskIds })).metadata);
   return new Map(rows
-    .filter((row) => row.advisories?.length || row.blockedBy?.length || row.activity?.state || row.pauses?.length || row.queue || row.scheduledStart || row.savedReport || row.threadHealth.failed.length > 0)
-    .map((row) => [row.taskId, { activeThreads: row.taskThreads.filter(isActiveThread), threadHealth: row.threadHealth, activity: row.activity, report: row.report, savedReport: row.savedReport, pauses: row.pauses, queue: row.queue, scheduledStart: row.scheduledStart, advisories: row.advisories, blockedBy: row.blockedBy }]));
+    .filter((row) => row.advisories?.length || row.blockedBy?.length || row.activity?.state || row.pauses?.length || row.queue || row.scheduledStart || row.report || row.threadHealth.failed.length > 0)
+    .map((row) => [row.taskId, { activeThreads: row.taskThreads.filter(isActiveThread), threadHealth: row.threadHealth, activity: row.activity, report: row.report, pauses: row.pauses, queue: row.queue, scheduledStart: row.scheduledStart, advisories: row.advisories, blockedBy: row.blockedBy }]));
 }
 async function patchListMeta(rpc: TasksRpc, current: ReadonlyMap<string, TaskRowMeta>, signals: readonly TaskSignal[]) {
   const ids = [...new Set([...signalTaskIds(signals, "threads:changed"), ...signalTaskIds(signals, "tasks:changed"), ...signalTaskIds(signals, "prs:changed")])];

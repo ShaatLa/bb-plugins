@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it } from "vitest";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
@@ -18,7 +18,7 @@ afterEach(cleanup);
 
 /** The name button of one report type's row. */
 const typeRow = async (settings: ReturnType<typeof renderSlot>, label: string) => (await settings.findByRole("button", { name: `Remove ${label}` }))
-  .closest<HTMLElement>(".border-t")!.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
+  .closest<HTMLElement>(".border-t")!.querySelector<HTMLButtonElement>("button[aria-expanded][aria-controls]")!;
 
 it("creates, updates and removes report types with independent keyed saves", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
@@ -416,5 +416,34 @@ it("preserves multiline guidance when editing and creating types", async () => {
     fireEvent.click(settings.getByRole("button", {name: "Create"}));
     await waitFor(async () => expect(await harness.callRpc("config.get", {projectId: project.id, key: "reportWhen.extra"})).toEqual({projectId: project.id, values: {"reportWhen.extra": "First line\nSecond line"}}));
     expect(await harness.callRpc("config.get", {projectId: project.id, key: "reportAction.extra"})).toEqual({projectId: project.id, values: {"reportAction.extra": "Review\nThen reply"}});
+  } finally { await harness.dispose(); }
+});
+
+it("shows why a report is hidden and saves each appearance choice from the picker", async () => {
+  const {bb, harness} = createFakePluginHost({pluginId: "work-board"});
+  try {
+    const store = createStore(bb); registerTasksApi(bb, store); registerAttention(bb);
+    const project = store.tasks.createProject({name: "Example", prefix: "EXA", color: "blue"});
+    const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)]));
+    const settings = renderSlot(app.settingsSections[0]!, {}, {rpc, sdk: {threads: {list: async () => []}}});
+    const trigger = await settings.findByRole("button", {name: "Appearance for READY"});
+    const row = trigger.closest<HTMLElement>(".border-t")!;
+    await waitFor(() => expect(row.textContent).toContain("Hidden by default"));
+    expect(trigger.querySelector("svg path")?.getAttribute("d")).toContain("M2 8");
+    fireEvent.click(trigger);
+    const icons = await settings.findByRole("group", {name: "READY icon"});
+    const colors = settings.getByRole("group", {name: "READY color"});
+    expect(within(icons).getByRole("button", {name: "Default"}).getAttribute("aria-pressed")).toBe("true");
+    expect(within(colors).getAllByRole("button")).toHaveLength(10);
+    expect(within(colors).getByRole("button", {name: "Blue"}).parentElement?.getAttribute("title")).toBe("Blue");
+    fireEvent.click(within(icons).getByRole("button", {name: "Release"}));
+    await waitFor(() => expect(row.textContent).not.toContain("Hidden by default"));
+    await waitFor(() => expect(within(icons).getByRole("button", {name: "Release"}).getAttribute("aria-pressed")).toBe("true"));
+    fireEvent.click(within(colors).getByRole("button", {name: "Blue"}));
+    await waitFor(() => expect(within(colors).getByRole("button", {name: "Blue"}).getAttribute("aria-pressed")).toBe("true"));
+    fireEvent.click(within(icons).getByRole("button", {name: "Do not show on cards"}));
+    await waitFor(() => expect(row.textContent).toContain("Hidden on cards"));
+    expect(settings.rpcCalls).toContainEqual({method: "config.set", input: {projectId: project.id, key: "reportIcon.ready", value: "hidden"}});
+    expect(settings.rpcCalls).toContainEqual({method: "config.set", input: {projectId: project.id, key: "reportColor.ready", value: "steelblue"}});
   } finally { await harness.dispose(); }
 });

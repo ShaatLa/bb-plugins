@@ -193,7 +193,7 @@ it("keeps a moved sub-task's report and a moved parent's sub-task questions on t
   w.move(child.id, "done", TODAY_MORNING);
   // A closed card shows no report, so the sub-task moves on to a later status.
   w.move(child.id, "in_review", new Date(2026, 11, 9, 10, 0));
-  db.prepare("UPDATE tasks SET progress_kind='ready' WHERE id=?").run(child.id);
+  db.prepare("UPDATE tasks SET progress_kind='ready', pending_report_id='report' WHERE id=?").run(child.id);
   const asked = w.card("Parent, moved");
   const asking = w.card("Child with a question", "todo", { parentTaskId: asked.id });
   w.move(asked.id, "in_review", TODAY_MORNING);

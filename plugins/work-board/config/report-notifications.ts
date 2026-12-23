@@ -1,4 +1,5 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { statusIconSchema, statusColorSchema, reportDefaultIcon, type StatusIconName, type StatusColor } from "../shared/statuses";
 import { assertNoSecrets } from "../shared/secret-guard";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
@@ -49,8 +50,25 @@ export function reportTypes(db: Database, projectId: string): string[] {
   for (const row of rows) { if (row.route === "removed") result.delete(row.kind); else result.add(row.kind); }
   return [...result].sort();
 }
+export function reportAppearance(db: Database, projectId: string, kind: string) {
+  const route = reportRoute(db, projectId, kind);
+  if (route === null) return null;
+  const row = db.prepare<[string, string], {icon: StatusIconName | "hidden" | null; color: StatusColor | null}>("SELECT icon,color FROM report_type_appearance WHERE project_id=? AND kind=?").get(projectId, kind);
+  const icon = row?.icon ?? null, color = row?.color ?? null;
+  const visible = icon === "hidden" ? false : icon !== null || route === "manager" || route === "both" || route === "up";
+  const defaultColors: Record<string, StatusColor> = { blocker: "indianred", question: "goldenrod", ready: "mediumseagreen" };
+  return { icon, color, effectiveIcon: icon && icon !== "hidden" ? icon : reportDefaultIcon(kind), effectiveColor: color ?? defaultColors[kind] ?? "slategray", visible };
+}
+export function setReportAppearance(db: Database, projectId: string, kind: string, field: "icon" | "color", value: unknown) {
+  kind = normalizeReportKind(kind);
+  if (reportRoute(db, projectId, kind) === null) throw new Error(`Unknown or removed report type ${kind}`);
+  const parsed = value === null ? null : field === "icon" && value === "hidden" ? "hidden" : field === "icon" ? statusIconSchema.parse(value) : statusColorSchema.parse(value);
+  db.prepare(`INSERT INTO report_type_appearance(project_id,kind,${field}) VALUES (?,?,?) ON CONFLICT(project_id,kind) DO UPDATE SET ${field}=excluded.${field}`).run(projectId, kind, parsed);
+  db.prepare("DELETE FROM report_type_appearance WHERE project_id=? AND kind=? AND icon IS NULL AND color IS NULL").run(projectId, kind);
+  return parsed;
+}
 export function listReportTypes(db: Database, projectId: string) {
-  return {projectId, types: reportTypes(db, projectId).map(kind => ({kind, when: reportGuidance(db, projectId, kind, "when"), action: reportGuidance(db, projectId, kind, "action"), recipient: reportRoute(db, projectId, kind)!, deliveryMode: reportDeliveryMode(db, projectId, kind)!}))};
+  return {projectId, types: reportTypes(db, projectId).map(kind => ({kind, when: reportGuidance(db, projectId, kind, "when"), action: reportGuidance(db, projectId, kind, "action"), recipient: reportRoute(db, projectId, kind)!, deliveryMode: reportDeliveryMode(db, projectId, kind)!, ...reportAppearance(db, projectId, kind)!}))};
 }
 export function setReportRoute(db: Database, projectId: string, kind: string, value: unknown): ReportRoute | null {
   kind = normalizeReportKind(kind);
@@ -58,7 +76,7 @@ export function setReportRoute(db: Database, projectId: string, kind: string, va
   db.transaction(() => {
     if (value !== null && reportRoute(db, projectId, kind) === null && !defaults.includes(kind) && !reportGuidance(db, projectId, kind, "when")) throw new Error(`New report types require sender guidance; set reportWhen.${kind} first`);
     db.prepare("INSERT INTO report_type_routes(project_id,kind,route) VALUES (?,?,?) ON CONFLICT(project_id,kind) DO UPDATE SET route=excluded.route").run(projectId, kind, value ?? "removed");
-    if (value === null) { db.prepare("DELETE FROM report_type_modes WHERE project_id=? AND kind=?").run(projectId, kind); db.prepare("DELETE FROM report_type_guidance WHERE project_id=? AND kind=?").run(projectId, kind); }
+    if (value === null) { db.prepare("DELETE FROM report_type_modes WHERE project_id=? AND kind=?").run(projectId, kind); db.prepare("DELETE FROM report_type_guidance WHERE project_id=? AND kind=?").run(projectId, kind); db.prepare("DELETE FROM report_type_appearance WHERE project_id=? AND kind=?").run(projectId, kind); }
   })();
   return value;
 }

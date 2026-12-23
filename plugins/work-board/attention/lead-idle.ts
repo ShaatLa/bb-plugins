@@ -50,7 +50,7 @@ export function leadCards(db: Database, trackerId: string, nowMs = Date.now()): 
     `SELECT t.id, t.type, t.status, p.statuses, p.prefix || '-' || t.number AS key, x.thread_id AS lead
      FROM tasks t JOIN projects p ON p.id=t.project_id JOIN task_threads x ON x.task_id=t.id AND x.role='lead' AND x.historical_lead=0
      WHERE t.project_id=? AND p.lead_idle_notices='on' AND t.archived_at IS NULL AND t.status<>'${BACKLOG_STATUS}' AND NOT ${isClosedIn("t")}
-       AND COALESCE(t.progress_kind,'') NOT IN (${WAITING_REPORTS.map((kind) => `'${kind}'`).join(", ")})
+       AND (t.pending_report_id IS NULL OR COALESCE(t.progress_kind,'') NOT IN (${WAITING_REPORTS.map((kind) => `'${kind}'`).join(", ")}))
        AND NOT EXISTS (SELECT 1 FROM task_questions q WHERE q.task_id=t.id AND ${UNANSWERED_QUESTION})
        AND NOT EXISTS (SELECT 1 FROM task_dependencies d JOIN tasks b ON b.id=d.blocking_task_id WHERE d.task_id=t.id AND NOT ${isDoneIn("b")})
        AND NOT EXISTS (SELECT 1 FROM task_pauses w WHERE w.task_id=t.id AND w.applied=1 AND (w.until IS NULL OR w.until > ?))

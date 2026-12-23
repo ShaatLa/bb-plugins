@@ -6,6 +6,9 @@ import HelpCircleIcon from "@hugeicons/core-free-icons/HelpCircleIcon";
 import PauseCircleIcon from "@hugeicons/core-free-icons/PauseCircleIcon";
 import { cn } from "@/lib/utils";
 import type { ClickKeys } from "./card-tab.js";
+import { StatusGlyph } from "./status-icon.js";
+import { paletteColor } from "../shared/colors.js";
+import type { StatusIconName, StatusColor } from "../shared/statuses.js";
 import type { CardQueue, CardScheduledStart, DependencyTask, ThreadHealth } from "../shared/contract.js";
 import { pauseHeading, pauseLineText, pauseReasonText, type CardPause } from "../shared/pause.js";
 import { advisoryText, type TaskAdvisory } from "../shared/task-advisories.js";
@@ -23,10 +26,7 @@ export interface CardStateInput {
   approvals?: number;
   activity?: TaskActivity;
   health?: ThreadHealth;
-  /** The card's report type, only when it reaches the manager and the card is open. */
-  report?: string;
-  /** The saved report type of an open card, whoever it reaches: the tooltip names it. */
-  savedReport?: string;
+  report?: { kind: string; icon: StatusIconName; color: StatusColor };
   pauses?: readonly CardPause[];
   blockedBy?: readonly DependencyTask[];
   queue?: CardQueue;
@@ -39,7 +39,7 @@ export interface CardStateInput {
 }
 
 export interface CardStateView {
-  state: { kind: CardStateKind; label: string } | null;
+  state: { kind: CardStateKind; label: string; report?: CardStateInput["report"] } | null;
   /** Everything the card knows, for the tooltip: what did not make it into the state line stays here. */
   details: string[];
 }
@@ -54,7 +54,7 @@ function scheduleText(start: CardScheduledStart): string | null {
 export const reportLabel = (kind: string) => kind.charAt(0).toUpperCase() + kind.slice(1).replaceAll("-", " ");
 
 /** The one state a board card or list row shows: the first that applies, in this order. */
-export function cardState({ unanswered = 0, approvals = 0, activity, health, report, savedReport, pauses, blockedBy, queue, queueOwner, scheduledStart, advisories, note }: CardStateInput, now: number): CardStateView {
+export function cardState({ unanswered = 0, approvals = 0, activity, health, report, pauses, blockedBy, queue, queueOwner, scheduledStart, advisories, note }: CardStateInput, now: number): CardStateView {
   const sessions = activity?.sessions ?? [];
   const askedInSession = sessions.some((session) => session.state === "waiting-owner");
   const failed = health?.failed ?? [];
@@ -69,7 +69,7 @@ export function cardState({ unanswered = 0, approvals = 0, activity, health, rep
   let state: CardStateView["state"] = null;
   if (unanswered > 0 || askedInSession) state = { kind: "waiting-owner", label: `Waiting for you${unanswered > 1 ? ` · ${unanswered}` : ""}` };
   else if (activity?.hasFailure || failed.length) state = { kind: "error", label: ACTIVITY_LABELS.error };
-  else if (report) state = { kind: "report", label: reportLabel(report) };
+  else if (report) state = { kind: "report", label: reportLabel(report.kind), report };
   else if (ownPauses.length) {
     const heading = pauseHeading(ownPauses, now), reason = pauseReasonText(ownPauses[0]!);
     state = { kind: "paused", label: heading === "Paused" && reason ? `${heading} · ${reason}` : heading };
@@ -81,7 +81,7 @@ export function cardState({ unanswered = 0, approvals = 0, activity, health, rep
     ...(unanswered > approvals ? [`${unanswered - approvals} open ${unanswered - approvals === 1 ? "question" : "questions"} for you`] : []),
     ...failed.map((entry) => `Thread ${entry.title} failed${formatRelativeTime(entry.failedAt) ? ` ${formatRelativeTime(entry.failedAt)}` : ""}`),
     ...(activity?.hasFailure && !failed.length ? ["Linked thread failed"] : []),
-    ...(savedReport ? [`Report: ${reportLabel(savedReport)}`] : []),
+    ...(report ? [`Report: ${reportLabel(report.kind)}`] : []),
     ...ownPauses.map((pause) => `Paused: ${pauseLineText(pause)}`),
     ...(activity?.state && activity.state !== "paused" && activity.diagnostics ? [activity.diagnostics.explanation] : []),
     ...sessions.map((session) => `${session.title || session.threadId} (${session.role === "parent" ? "Parent thread" : "Worker"}): ${ACTIVITY_LABELS[session.state]}`),
@@ -102,7 +102,7 @@ export function useCardState(input: CardStateInput): CardStateView {
   return cardState({ ...input, queueOwner: queueOwner || undefined }, useNowTick());
 }
 
-// A card that only waits reads as plain text; a report's own icon is a later feature.
+// A card that only waits reads as plain text.
 const icons = { "waiting-owner": HelpCircleIcon, error: AlertCircleIcon, report: null, paused: PauseCircleIcon, working: Loading03Icon, queue: null, blocked: null } as const;
 const colors: Record<CardStateKind, string> = {
   "waiting-owner": "text-warning", error: "text-destructive", report: "text-foreground", paused: "text-muted-foreground",
@@ -117,8 +117,10 @@ export function CardStateLine({ view: { state, details }, className, onClick }: 
   const line = {
     "data-card-state": state.kind,
     "aria-label": detail ? `${state.label}: ${detail}` : state.label,
+    style: state.report ? { color: paletteColor(state.report.color) } : undefined,
     className: cn("inline-flex min-w-0 items-center gap-1 whitespace-nowrap", state.kind !== "queue" && state.kind !== "blocked" && "font-medium", colors[state.kind], className),
     children: <>
+      {state.report ? <StatusGlyph glyph={state.report.icon} className="size-3" /> : null}
       {icon ? <HugeiconsIcon icon={icon} aria-hidden className={cn("size-3 shrink-0", state.kind === "working" && "animate-spin motion-reduce:animate-none")} /> : null}
       <span className="truncate">{state.label}</span>
     </>,

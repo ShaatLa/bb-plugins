@@ -15,6 +15,7 @@ const ALLOWED: Record<string, Array<[RegExp, string]>> = {
   "active-limit/resolution/checks.ts": [[/const OPEN_ATTEMPT =/, "historical Staffing attempt states, not task statuses"]],
   "shared/status-roles.ts": [[/./, "the defaults of the roles a project leaves out: the one place that names the ids"]],
   "shared/statuses.ts": [[/./, "the default project statuses, their icons and the display fallbacks by id"]],
+  "views/settings.tsx": [[/StatusColorDot status="todo"/, "color swatch display fallback, not a task status"]],
   "components/status-icon.tsx": [[/./, "default glyphs of a status with no icon set (display only)"]],
   "views/board/drop-position.ts": [[/./, "skeleton placeholder columns of the loading board (display only)"]],
   "views/embed/index.tsx": [[/StatusIcon status="backlog"/, "placeholder glyph of a card that was not found; no project is known"]],

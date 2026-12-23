@@ -246,14 +246,16 @@ describe("a stopped lead", () => {
     f.card("Closed", "done");
     f.card("No lead", "in_progress", null);
     const blocked = f.card("Reported blocked");
-    f.db.prepare("UPDATE tasks SET progress_kind='blocked' WHERE id=?").run(blocked.id);
+    f.db.prepare("UPDATE tasks SET progress_kind='blocked', pending_report_id='report' WHERE id=?").run(blocked.id);
+    const settled = f.card("Answered report");
+    f.db.prepare("UPDATE tasks SET progress_kind='blocked' WHERE id=?").run(settled.id);
     const working = f.card("Reported working");
-    f.db.prepare("UPDATE tasks SET progress_kind='working' WHERE id=?").run(working.id);
+    f.db.prepare("UPDATE tasks SET progress_kind='working', pending_report_id='report' WHERE id=?").run(working.id);
     await f.observe();
     await f.at(11);
     expect(f.sent(LEAD)).toHaveLength(1);
     const lines = f.sent(LEAD)[0]!.text.split("\n").filter((line) => line.startsWith("- "));
-    expect(lines.map((line) => /\[LEA-(\d+)\]/.exec(line)![1])).toEqual([first, second, working].map((task) => String(task.number)));
+    expect(lines.map((line) => /\[LEA-(\d+)\]/.exec(line)![1])).toEqual([first, second, settled, working].map((task) => String(task.number)));
   });
 
   it("leaves out ongoing epics, epics with work in progress and cards queued behind the lead's current card", () => {
@@ -276,7 +278,7 @@ describe("a stopped lead", () => {
   it("is not reminded while the database shows a wait", async () => {
     const f = setup();
     const reported = f.card("Ready");
-    f.db.prepare("UPDATE tasks SET progress_kind='ready-close' WHERE id=?").run(reported.id);
+    f.db.prepare("UPDATE tasks SET progress_kind='ready-close', pending_report_id='report' WHERE id=?").run(reported.id);
     const dependent = f.card("Dependent");
     const predecessor = f.card("Predecessor", "todo", null);
     createDependencyStore(f.db, f.store.tasks).add(dependent.id, predecessor.id);

@@ -128,7 +128,6 @@ export const TaskRow = memo(function TaskRow({
     activity: meta?.activity,
     health: meta?.threadHealth,
     report: meta?.report,
-    savedReport: meta?.savedReport,
     pauses: meta?.pauses,
     blockedBy: meta?.blockedBy,
     queue: meta?.queue,

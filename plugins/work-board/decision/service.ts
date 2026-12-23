@@ -1,7 +1,7 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { randomUUID } from "node:crypto";
 import type { TasksApiStore } from "../api";
-import { publishCommentsChanged } from "../api";
+import { publishCommentsChanged, publishTasksChanged } from "../api";
 import { activeLeadOf } from "../plan-exemption/service";
 import { threadUnavailable } from "../lifecycle/thread-links";
 import { assertSessionDeliverable, isDefiniteSendFailure, serialPerThread, withPluginHeader } from "../steer";
@@ -44,6 +44,7 @@ export async function writeDecision(bb: BbPluginApi, store: TasksApiStore, input
   const result = store.transaction(() => {
     const task = store.tasks.getTask(input.taskId);
     if (!task) throw new Error("Task not found");
+    const pendingReportId = db.prepare<[string], {pending_report_id: string | null}>("SELECT pending_report_id FROM tasks WHERE id=?").get(task.id)?.pending_report_id ?? null;
     const manager = currentManagerGrantAuthority(db, task.projectId);
     if (!input.owner && !manager) throw new Error("Manager or owner authorization required");
     if (input.operation === "create") {
@@ -52,24 +53,30 @@ export async function writeDecision(bb: BbPluginApi, store: TasksApiStore, input
       const comment = store.tasks.createComment({ taskId: task.id, kind: actor ? "agent" : "user", authorName: actor ?? "You", threadId: actor, body });
       db.prepare("UPDATE comments SET decision=1 WHERE id=?").run(comment.id);
       pending(comment.id);
-      return { task, comment: store.tasks.getComment(comment.id)!, actor, changed: true, notify: true };
+      return { task, comment: store.tasks.getComment(comment.id)!, actor, pendingReportId, changed: true, notify: true };
     }
     const comment = store.tasks.getComment(input.commentId);
     if (!comment || comment.taskId !== task.id) throw new Error("Comment not found on this task");
     if (comment.kind === "system" || comment.evidence) throw new Error("System and evidence comments cannot be marked as decisions");
     const prior = comment.decision === true;
     const actor = input.owner ? null : consumeManagerGrant(db, input.authorization, task.projectId, { kind: "decision_set", taskId: task.id, commentId: comment.id, decision: input.decision, prior, managerRevision: manager!.revision }, "work_board_authorize_decision");
-    if (prior === input.decision) return { task, comment, actor, changed: false, notify: false };
+    if (prior === input.decision) return { task, comment, actor, pendingReportId, changed: false, notify: false };
     db.prepare("UPDATE comments SET decision=? WHERE id=?").run(input.decision ? 1 : 0, comment.id);
     db.prepare("DELETE FROM decision_deliveries WHERE comment_id=?").run(comment.id);
     if (input.decision) pending(comment.id);
-    return { task, comment: store.tasks.getComment(comment.id)!, actor, changed: true, notify: input.decision };
+    return { task, comment: store.tasks.getComment(comment.id)!, actor, pendingReportId, changed: true, notify: input.decision };
   });
   if (result.changed) publishCommentsChanged(bb, result.task.id);
   const delivery = result.notify ? await deliver(bb, result.task.id, result.task.key, result.comment.body, result.actor) : skipped;
   if (result.notify) {
-    const updated = db.prepare("UPDATE decision_deliveries SET payload=? WHERE comment_id=? AND attempt=?").run(JSON.stringify(delivery), result.comment.id, attempt);
-    if (updated.changes) publishCommentsChanged(bb, result.task.id);
+    const saved = store.transaction(() => {
+      const updated = db.prepare("UPDATE decision_deliveries SET payload=? WHERE comment_id=? AND attempt=?").run(JSON.stringify(delivery), result.comment.id, attempt);
+      const cleared = updated.changes && delivery.outcome === "sent" && result.pendingReportId
+        ? db.prepare("UPDATE tasks SET pending_report_id=NULL WHERE id=? AND pending_report_id=?").run(result.task.id, result.pendingReportId).changes : 0;
+      return { updated: updated.changes, cleared };
+    });
+    if (saved.updated) publishCommentsChanged(bb, result.task.id);
+    if (saved.cleared) { const current = store.tasks.getTask(result.task.id); if (current) publishTasksChanged(bb, current.id, current.projectId); }
   }
   return { comment: result.comment, delivery };
 }

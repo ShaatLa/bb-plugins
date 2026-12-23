@@ -37,6 +37,12 @@ export const STATUS_ICONS = [
 export const statusIconSchema = z.enum(STATUS_ICONS.map((icon) => icon.id));
 export type StatusIconName = z.infer<typeof statusIconSchema>;
 
+/** Default report glyphs are independent of project workflow roles. */
+export function reportDefaultIcon(kind: string): StatusIconName {
+  const icons: Record<string, StatusIconName> = { blocker: "alert", question: "clock", ready: "done" };
+  return icons[kind] ?? "todo";
+}
+
 export const DEFAULT_TASK_STATUSES = [
   { id: "backlog", name: "Backlog" },
   { id: "todo", name: "Todo" },

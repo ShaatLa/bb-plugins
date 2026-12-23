@@ -23,14 +23,15 @@ import { cn } from "@/lib/utils";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Icon } from "@/components/ui/icon";
-import { COLOR_PALETTE } from "../shared/colors.js";
-import { StatusIcon, StatusColorDot } from "../components/status-icon.js";
+import { COLOR_PALETTE, paletteColor } from "../shared/colors.js";
+import { StatusIcon, StatusColorDot, StatusGlyph } from "../components/status-icon.js";
 import { useProjects, useTasksQuery, useTasksRpc } from "../shell/data.js";
 import {
   DEFAULT_TASK_STATUSES,
   STALE_STATUSES,
   statusLabel,
   STATUS_ICONS,
+  reportDefaultIcon,
   statusIconSchema,
   taskStatusesSchema,
   type TaskStatusDefinition,
@@ -658,7 +659,10 @@ function NotificationsSection({ project }: SectionProps) {
     </Dialog>
   </SettingsCard>;
 }
-function ReportTypeRow({ projectId, kind, guidance, write, onRemove }: { projectId: string; kind: string; guidance: {when: string | null; action: string | null}; write: (key: string, value: unknown, refresh?: () => Promise<unknown>, onError?: (error: unknown) => void) => Promise<boolean>; onRemove: () => void }) {
+function HiddenReportIcon() {
+  return <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" aria-hidden className="size-3.5 shrink-0"><path d="M2 8s2-4 6-4 6 4 6 4-2 4-6 4-6-4-6-4zm1 5L13 3" /></svg>;
+}
+function ReportTypeRow({ projectId, kind, guidance, write, onRemove }: { projectId: string; kind: string; guidance: {when: string | null; action: string | null; icon: import("../shared/statuses").StatusIconName | "hidden" | null; color: import("../shared/statuses").StatusColor | null; effectiveIcon: import("../shared/statuses").StatusIconName; effectiveColor: import("../shared/statuses").StatusColor; visible: boolean}; write: (key: string, value: unknown, refresh?: () => Promise<unknown>, onError?: (error: unknown) => void) => Promise<boolean>; onRemove: () => void }) {
   const key = `reportTypes.${kind}`, modeKey = `reportDeliveryModes.${kind}`;
   const query = useTasksQuery(client => client.call("config.get", { projectId, key }), ["projects:changed"], [projectId, key]);
   const modeQuery = useTasksQuery(client => client.call("config.get", { projectId, key: modeKey }), ["projects:changed"], [projectId, modeKey]);
@@ -671,26 +675,55 @@ function ReportTypeRow({ projectId, kind, guidance, write, onRemove }: { project
   // A row with an unsaved field stays open until the field saves or is reverted.
   const stuck = Object.values(failed).some(Boolean);
   const expanded = open || stuck;
+  const defaultHidden = value !== "manager" && value !== "both" && value !== "up";
+  const hiddenReason = guidance.visible ? null : guidance.icon === "hidden" ? "Hidden on cards" : "Hidden by default";
+  const defaultIcon = reportDefaultIcon(kind);
   const fieldError = (field: string, error: boolean) => { setFailed(current => ({ ...current, [field]: error })); if (error) setOpen(true); };
   return <div className="border-t border-border py-2.5">
-    <div className="flex flex-col gap-2 @[34rem]:flex-row @[34rem]:items-center @[34rem]:gap-3">
-      <button type="button" aria-expanded={expanded} aria-controls={panel} onClick={() => { if (!stuck) setOpen(!open); }}
-        className="-ml-1 flex min-w-0 items-start gap-1.5 rounded-md p-1 text-left hover:bg-state-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring @[34rem]:flex-1">
-        <Icon name="ChevronRight" aria-hidden className={cn("mt-0.5 size-3.5 shrink-0 text-muted-foreground transition-transform motion-reduce:transition-none", expanded && "rotate-90")} />
-        <span className="min-w-0">
-          <span className="block break-all text-sm">{label}</span>
-          {expanded ? null : guidance.when
-            ? <span className="line-clamp-2 text-xs text-muted-foreground [overflow-wrap:anywhere]">{guidance.when}</span>
-            : <span className="block text-xs text-amber-600 dark:text-amber-400">No “When to send” text</span>}
-        </span>
-      </button>
-      <div className="flex min-w-0 items-center gap-2">
+    <div className="flex flex-wrap items-start gap-2 @[34rem]:items-center @[34rem]:gap-3">
+      <div className="flex min-w-0 flex-1 items-start gap-1.5 basis-full @[34rem]:basis-0">
+        <Popover>
+          <PopoverTrigger asChild><Button type="button" variant="outline" size="icon" className={cn("size-8 shrink-0", hiddenReason && "text-muted-foreground")} aria-label={`Appearance for ${label}`}>
+            {hiddenReason ? <HiddenReportIcon /> : <StatusGlyph glyph={guidance.effectiveIcon} style={{color: paletteColor(guidance.effectiveColor)}} />}
+          </Button></PopoverTrigger>
+          <PopoverContent align="start" className="w-[276px] space-y-2.5 p-2.5" mobileTitle={`Appearance for ${label}`}>
+            <div className="text-sm font-medium">Icon</div>
+            <div className="max-h-[140px] overflow-y-auto" role="group" aria-label={`${label} icon`}>
+              {([{ id: "default", name: "Default" }, { id: "hidden", name: "Do not show on cards" }, ...STATUS_ICONS] as const).map(icon => {
+                const selected = icon.id === "default" ? guidance.icon === null : guidance.icon === icon.id;
+                const hiddenGlyph = icon.id === "hidden" || (icon.id === "default" && defaultHidden);
+                return <Button key={icon.id} type="button" variant={selected ? "secondary" : "ghost"} aria-pressed={selected} className="h-8 w-full justify-between px-2" onClick={() => void write(`reportIcon.${kind}`, icon.id === "default" ? null : icon.id)}>
+                  <span className="flex items-center gap-2">{hiddenGlyph ? <HiddenReportIcon /> : <StatusGlyph glyph={icon.id === "default" ? defaultIcon : icon.id as import("../shared/statuses").StatusIconName} />}{icon.name}</span>
+                  {selected ? <Icon name="Check" aria-hidden className="size-3.5" /> : null}
+                </Button>;
+              })}
+            </div>
+            <div className="text-sm font-medium">Color</div>
+            <Button type="button" variant="outline" size="sm" aria-pressed={guidance.color === null} className={cn("h-7", guidance.color === null && "ring-1 ring-ring")} onClick={() => void write(`reportColor.${kind}`, null)}>Default</Button>
+            <div className="flex flex-wrap gap-1" role="group" aria-label={`${label} color`}>
+              {COLOR_PALETTE.filter(color => color.value !== "lightseagreen").map(color => <span key={color.value} title={color.label}><Button type="button" variant="ghost" size="icon" className={cn("size-7", guidance.color === color.value && "ring-1 ring-ring")} aria-label={color.label} aria-pressed={guidance.color === color.value} onClick={() => void write(`reportColor.${kind}`, color.value)}><StatusColorDot status="todo" color={color.value} /></Button></span>)}
+            </div>
+          </PopoverContent>
+        </Popover>
+        <button type="button" aria-expanded={expanded} aria-controls={panel} onClick={() => { if (!stuck) setOpen(!open); }}
+          className="flex min-w-0 flex-1 items-start justify-between gap-2 rounded-md p-1 text-left hover:bg-state-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring">
+          <span className="min-w-0">
+            <span className="block break-all text-sm font-medium">{label}</span>
+            {expanded ? null : guidance.when
+              ? <span className="line-clamp-2 text-xs text-muted-foreground [overflow-wrap:anywhere]">{guidance.when}</span>
+              : <span className="block text-xs text-amber-600 dark:text-amber-400">No “When to send” text</span>}
+            {hiddenReason && <span className="block text-xs text-muted-foreground">{hiddenReason}</span>}
+          </span>
+          <Icon name="ChevronRight" aria-hidden className={cn("mt-0.5 size-3.5 shrink-0 text-muted-foreground transition-transform motion-reduce:transition-none", expanded && "rotate-90")} />
+        </button>
+      </div>
+      <div className="flex min-w-0 w-full items-center gap-2 pl-[38px] @[34rem]:w-auto @[34rem]:pl-0">
         <div className="min-w-0 flex-1 @[34rem]:w-40 @[34rem]:flex-none"><Select value={typeof value === "string" ? value : "none"} disabled={value == null} onValueChange={next => void write(key, next, query.refresh)}><SelectTrigger aria-label={`${label} recipient`} className="h-8 w-full"><SelectValue /></SelectTrigger><SelectContent>{[["none", "Nobody"], ["lead", "Lead"], ["manager", "Manager"], ["both", "Lead and manager"], ["up", "Up"]].map(([v, text]) => <SelectItem key={v} value={v}>{text}</SelectItem>)}</SelectContent></Select></div>
         <div className="w-28 shrink-0"><Select value={mode === "steer" ? "steer" : "queue"} disabled={value == null || value === "none" || (mode !== "queue" && mode !== "steer")} onValueChange={next => void write(modeKey, next, modeQuery.refresh)}><SelectTrigger aria-label={`${label} delivery mode`} className="h-8 w-full"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="queue">Queue</SelectItem><SelectItem value="steer">Steer</SelectItem></SelectContent></Select></div>
         <Button type="button" variant="ghost" size="icon" className="size-7 shrink-0 text-muted-foreground" aria-label={`Remove ${label}`} onClick={onRemove}><Icon name="Trash2" className="size-3.5" /></Button>
       </div>
     </div>
-    <div id={panel} hidden={!expanded} className={expanded ? "grid gap-3 pt-2.5 @[34rem]:grid-cols-2 @[34rem]:pl-[22px]" : undefined}>
+    <div id={panel} hidden={!expanded} className={expanded ? "grid gap-3 pt-2.5 @[34rem]:grid-cols-2 @[34rem]:pl-[38px]" : undefined}>
       <GuidanceInput name={`${label} when to send`} title="When to send" note="the sender reads this" field={`reportWhen.${kind}`} value={guidance.when} required write={write} onError={fieldError} />
       <GuidanceInput name={`${label} what to do`} title="What to do" note="the recipient reads this, optional" field={`reportAction.${kind}`} value={guidance.action} write={write} onError={fieldError} />
     </div>

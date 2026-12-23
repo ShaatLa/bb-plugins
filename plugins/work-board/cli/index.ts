@@ -1233,6 +1233,7 @@ export function registerTasksCli(
             "  For a new custom type, first set reportWhen.<kind>, then set reportTypes.<kind> to activate it.",
             "  bb work-board config set reportTypes.ready up --project EXA",
             "`reportDeliveryModes.<kind>` sets queue or steer independently per active type; reportDeliveryMode is retired. Incidents always queue; report-log records the actual mode.",
+            "`reportIcon.<kind>` and `reportColor.<kind>` set card appearance; icon accepts hidden, and null restores each default.",
           ].join("\n"),
           positionals: [
             { name: "key", description: "Setting key; `config get` lists them", required: true },

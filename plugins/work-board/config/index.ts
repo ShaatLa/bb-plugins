@@ -27,7 +27,7 @@ import { SESSION_ROLES_KEY } from "../shared/session-roles";
 import { sessionRoleCatalog } from "../session-roles/catalog";
 import { replaceCatalog } from "../session-roles/service";
 import { PR_EVENT_KEYS, prEventSettings, setPrEventSetting } from "../git-sync/events";
-import { REPORT_KEYS, reportEnabled, setReportEnabled, reportRoute, reportTypes, setReportRoute, reportDeliveryMode, setReportDeliveryMode, reportGuidance, setReportGuidance, type ReportSettingKey } from "./report-notifications";
+import { REPORT_KEYS, reportEnabled, setReportEnabled, reportRoute, reportTypes, setReportRoute, reportDeliveryMode, setReportDeliveryMode, reportGuidance, setReportGuidance, reportAppearance, setReportAppearance, type ReportSettingKey } from "./report-notifications";
 import { archiveSettingSchema, maxPlanIterationsSchema, ownerLanguageSchema, autoArchiveAfterDaysSchema, planExemptionPolicySchema, planningSchema, leadIdleMinutesSchema } from "../shared/project-settings";
 import { isRetiredProjectConfigKey } from "../shared/retired-config";
 import { DEFAULT_TASK_STATUSES } from "../shared/statuses";
@@ -59,14 +59,14 @@ const ORACLE_KEYS = ["oracleMode", "oracleThread", "oracleProject"];
 const START_ARGS_KEY = "scheduledStartArgs";
 // The project's limit on active cards (null is Off) and the revision a write is checked against.
 const ACTIVE_LIMIT_KEY = "activeCardLimit";
-export const PROJECT_CONFIG_KEYS = [...Object.keys(PROJECT_KEYS), ...Object.keys(REPORT_KEYS), "reportTypes", "reportDeliveryModes", "reportWhen", "reportAction", "dodEnabled", TRIAGE_KEY, ...ATTENTION_KEYS, QUEUE_DISPATCH_MODE_KEY, AUTO_DISPATCH_KEY, "sessionRoleInstructions", START_ARGS_KEY, ...REMINDER_KEYS, WNS_MODE_KEY, EXECUTOR_HOLDER_ROLES, ...Object.keys(PR_EVENT_KEYS), SESSION_ROLES_KEY, `${SESSION_ROLES_KEY}Revision`, ACTIVE_LIMIT_KEY, `${ACTIVE_LIMIT_KEY}Revision`, ...Object.keys(AUTO_LIMIT_KEYS), ...ORACLE_KEYS, ...GIT_KEYS.map((key) => `git.${key}`)];
+export const PROJECT_CONFIG_KEYS = [...Object.keys(PROJECT_KEYS), ...Object.keys(REPORT_KEYS), "reportTypes", "reportDeliveryModes", "reportWhen", "reportAction", "reportIcon", "reportColor", "dodEnabled", TRIAGE_KEY, ...ATTENTION_KEYS, QUEUE_DISPATCH_MODE_KEY, AUTO_DISPATCH_KEY, "sessionRoleInstructions", START_ARGS_KEY, ...REMINDER_KEYS, WNS_MODE_KEY, EXECUTOR_HOLDER_ROLES, ...Object.keys(PR_EVENT_KEYS), SESSION_ROLES_KEY, `${SESSION_ROLES_KEY}Revision`, ACTIVE_LIMIT_KEY, `${ACTIVE_LIMIT_KEY}Revision`, ...Object.keys(AUTO_LIMIT_KEYS), ...ORACLE_KEYS, ...GIT_KEYS.map((key) => `git.${key}`)];
 
 /** JSON with object keys sorted, so two values compare equal regardless of key order; array order is kept. */
 const structural = (value: unknown) => JSON.stringify(value, (_key, entry: unknown) =>
   entry && typeof entry === "object" && !Array.isArray(entry) ? Object.fromEntries(Object.entries(entry).sort(([a], [b]) => (a < b ? -1 : 1))) : entry);
 
 function requireKey(key: string) {
-  if (!PROJECT_CONFIG_KEYS.includes(key) && !key.startsWith("reportTypes.") && !key.startsWith("reportDeliveryModes.") && !key.startsWith("reportWhen.") && !key.startsWith("reportAction.") && !key.startsWith(STATUS_FLAG_PREFIX)) throw new Error(`Unknown setting ${key}; known: ${PROJECT_CONFIG_KEYS.join(", ")}`);
+  if (!PROJECT_CONFIG_KEYS.includes(key) && !key.startsWith("reportTypes.") && !key.startsWith("reportDeliveryModes.") && !key.startsWith("reportWhen.") && !key.startsWith("reportAction.") && !key.startsWith("reportIcon.") && !key.startsWith("reportColor.") && !key.startsWith(STATUS_FLAG_PREFIX)) throw new Error(`Unknown setting ${key}; known: ${PROJECT_CONFIG_KEYS.join(", ")}`);
 }
 
 export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
@@ -83,6 +83,8 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       ...Object.fromEntries(Object.entries(REPORT_KEYS).map(([key, kind]) => [key, reportEnabled(bb.storage.database(), projectId, kind) ? "on" : "off"])),
       reportTypes: reportTypes(bb.storage.database(), projectId),
       reportDeliveryModes: Object.fromEntries(reportTypes(bb.storage.database(), projectId).map(kind => [kind, reportDeliveryMode(bb.storage.database(), projectId, kind)])),
+      reportIcon: Object.fromEntries(reportTypes(bb.storage.database(), projectId).map(kind => [kind, reportAppearance(bb.storage.database(), projectId, kind)?.icon ?? null])),
+      reportColor: Object.fromEntries(reportTypes(bb.storage.database(), projectId).map(kind => [kind, reportAppearance(bb.storage.database(), projectId, kind)?.color ?? null])),
       reportWhen: Object.fromEntries(reportTypes(bb.storage.database(), projectId).map(kind => [kind, reportGuidance(bb.storage.database(), projectId, kind, "when")])),
       reportAction: Object.fromEntries(reportTypes(bb.storage.database(), projectId).map(kind => [kind, reportGuidance(bb.storage.database(), projectId, kind, "action")])),
       dodEnabled: dodEnabled(bb.storage.database(), projectId) ? "on" : "off",
@@ -119,6 +121,12 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       if (key !== undefined && Object.hasOwn(REPORT_KEYS, key)) {
         requireProject(projectId);
         return { projectId, values: { [key]: reportEnabled(bb.storage.database(), projectId, REPORT_KEYS[key as ReportSettingKey]) ? "on" : "off" } };
+      }
+      if (key?.startsWith("reportIcon.") || key?.startsWith("reportColor.")) {
+        requireProject(projectId);
+        const icon = key.startsWith("reportIcon.");
+        const appearance = reportAppearance(bb.storage.database(), projectId, key.slice(icon ? 11 : 12));
+        return {projectId, values: {[key]: icon ? appearance?.icon ?? null : appearance?.color ?? null}};
       }
       if (key?.startsWith("reportDeliveryModes.")) {
         requireProject(projectId);
@@ -202,7 +210,13 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
         return { projectId, key, value: "off" };
       }
       requireProject(projectId);
-      if (key === "reportTypes" || key === "reportDeliveryModes" || key === "reportWhen" || key === "reportAction") throw new Error(`${key} is read-only; set ${key}.<kind>`);
+      if (key === "reportTypes" || key === "reportDeliveryModes" || key === "reportWhen" || key === "reportAction" || key === "reportIcon" || key === "reportColor") throw new Error(`${key} is read-only; set ${key}.<kind>`);
+      if (key.startsWith("reportIcon.") || key.startsWith("reportColor.")) {
+        const icon = key.startsWith("reportIcon.");
+        const stored = setReportAppearance(bb.storage.database(), projectId, key.slice(icon ? 11 : 12), icon ? "icon" : "color", value);
+        publishProjectsChanged(bb, projectId);
+        return {projectId, key, value: stored};
+      }
       if (key.startsWith("reportWhen.") || key.startsWith("reportAction.")) {
         const when = key.startsWith("reportWhen.");
         const stored = setReportGuidance(bb.storage.database(), projectId, key.slice(when ? 11 : 13), when ? "when" : "action", value);

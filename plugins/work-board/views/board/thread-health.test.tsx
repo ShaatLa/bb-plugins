@@ -107,15 +107,14 @@ it.each(["board", "list"])("shows a report on the %s only when its type reaches 
   setReportGuidance(db, project.id, "working", "when", "Progress");
   setReportRoute(db, project.id, "ready-install", "manager");
   setReportRoute(db, project.id, "working", "none");
-  const report = db.prepare("UPDATE tasks SET progress_kind=? WHERE id=?");
+  const report = db.prepare("UPDATE tasks SET progress_kind=?, pending_report_id='pending' WHERE id=?");
   report.run("ready-install", idleTask.id);
   report.run("working", reviewTask.id);
   report.run("ready-install", done.id);
   // A failed session outranks the report.
   report.run("ready-install", failedTask.id);
-  const meta = await rpc.listTaskCardMeta!({ taskIds: [failedTask.id, idleTask.id, reviewTask.id, done.id] }) as { metadata: Array<{ report?: string; savedReport?: string }> };
-  expect(meta.metadata.map((row) => row.savedReport)).toEqual(["ready-install", "ready-install", "working", undefined]);
-  expect(meta.metadata.map((row) => row.report)).toEqual(["ready-install", "ready-install", undefined, undefined]);
+  const meta = await rpc.listTaskCardMeta!({ taskIds: [failedTask.id, idleTask.id, reviewTask.id, done.id] }) as { metadata: Array<{ report?: { kind: string; icon: string; color: string } }> };
+  expect(meta.metadata.map((row) => row.report?.kind)).toEqual(["ready-install", "ready-install", undefined, undefined]);
   // The default route of "blocker" is the lead alone.
   report.run("blocker", reviewTask.id);
   const slot = renderSlot(app.navPanels[0]!, { subPath: `${project.id}?view=${view}` }, { rpc, sdk });
@@ -123,9 +122,9 @@ it.each(["board", "list"])("shows a report on the %s only when its type reaches 
   await waitFor(() => expect(card(idleTask.key).querySelector("[data-card-state]")?.textContent).toBe("Ready install"));
   expect(card(failedTask.key).querySelector("[data-card-state]")?.textContent).toBe("Error");
   expect(card(reviewTask.key).querySelector("[data-card-state]")).toBeNull();
-  // A report that does not reach the manager is no state, but the hover text names it; a closed card has neither.
+  // A hidden report and a closed card have no report in their hover text.
   const hover = (key: string) => (view === "board" ? card(key) : card(key).querySelector('button[aria-label^="Open "]')!).getAttribute("title") ?? "";
-  await waitFor(() => expect(hover(reviewTask.key)).toContain("Report: Blocker"));
+  await waitFor(() => expect(hover(reviewTask.key)).not.toContain("Report: Blocker"));
   expect(hover(done.key)).not.toContain("Report:");
 });
 
@@ -141,4 +140,23 @@ it.each(["board", "list"])("names the lead whose queue a card waits in, on the %
   const state = () => slot.container.querySelector(`[data-task-key="${idleTask.key}"] [data-card-state]`);
   await waitFor(() => expect(state()?.getAttribute("aria-label")).toContain("Queue of HLT-1 lead: reports"));
   expect(state()?.textContent).toBe("#7 in queue");
+});
+
+it.each(["board", "list"])("refreshes report appearance on the %s after its project changes, even without a session", async view => {
+  const { project, rpc, sdk, bb } = setup();
+  const store = createStore(bb), db = bb.storage.database();
+  const task = store.tasks.createTask({projectId: project.id, title: "Unassigned report", status: "todo"});
+  setReportRoute(db, project.id, "ready", "manager");
+  db.prepare("UPDATE tasks SET progress_kind='ready', pending_report_id='report' WHERE id=?").run(task.id);
+  const slot = renderSlot(app.navPanels[0]!, {subPath: `${project.id}?view=${view}`}, {rpc, sdk});
+  const state = () => slot.container.querySelector<HTMLElement>(`[data-task-key="${task.key}"] [data-card-state="report"]`);
+  await waitFor(() => expect(state()?.textContent).toBe("Ready"));
+  await rpc["config.set"]!({projectId: project.id, key: "reportIcon.ready", value: "rocket"});
+  await rpc["config.set"]!({projectId: project.id, key: "reportColor.ready", value: "steelblue"});
+  await slot.emitRealtime("projects:changed", {projectId: project.id});
+  await waitFor(() => expect(state()?.querySelector('[data-status-glyph="rocket"]')).not.toBeNull());
+  expect(state()?.style.color).toBe("steelblue");
+  await rpc["config.set"]!({projectId: project.id, key: "reportIcon.ready", value: "hidden"});
+  await slot.emitRealtime("projects:changed", {projectId: project.id});
+  await waitFor(() => expect(state()).toBeNull());
 });

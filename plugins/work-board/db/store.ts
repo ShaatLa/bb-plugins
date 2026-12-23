@@ -670,7 +670,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     const now = isClosedStatus(project, status);
     // Closing ends Oracle's authority over the card's questions in the same write; the saved answer and its provenance stay.
     if (!was && now) db.prepare("UPDATE oracle_routes SET state='released', reason='card_closed', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE task_id=? AND state<>'released'").run(task.id);
-    if (!was && now) stopCommitWatch(db, task.id, "closed");
+    if (!was && now) { db.prepare("UPDATE tasks SET pending_report_id=NULL WHERE id=?").run(task.id); stopCommitWatch(db, task.id, "closed"); }
     if (!was && now) pendingClosures.push(closures.open(task.id, closerThreadId ?? null, project.archiveThreadsOnClose !== "off"));
     else if (was && !now) closures.reopen(task.id);
   }
@@ -1058,6 +1058,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
         // A retained status that the new roles make closed ends Oracle's authority over the card, exactly as a status move into it would.
         if (!isClosedStatus(current, task.status) && isClosedStatus(updatedProject, task.status))
           db.prepare("UPDATE oracle_routes SET state='released', reason='card_closed', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE task_id=? AND state<>'released'").run(task.id);
+        if (isClosedStatus(updatedProject, task.status)) db.prepare("UPDATE tasks SET pending_report_id=NULL WHERE id=?").run(task.id);
         const refusal = dodCompletionRefusal(db, task, current, updatedProject, task.status);
         if (refusal) throw new Error(refusal);
         if (completionRolesChanged) revokeDodOverrideGrants(db, task.id);
@@ -1871,7 +1872,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
         id,
       );
       if (input.progressNote !== undefined) {
-        db.prepare("UPDATE tasks SET progress_note=?, progress_updated_at=?, progress_updated_by=?, progress_kind=NULL, progress_revision=progress_revision+1 WHERE id=?")
+        db.prepare("UPDATE tasks SET progress_note=?, progress_updated_at=?, progress_updated_by=?, progress_kind=NULL, pending_report_id=NULL, progress_revision=progress_revision+1 WHERE id=?")
           .run(input.progressNote, input.progressNote === null ? null : nowIso(), input.progressNote === null ? null : input.authorName ?? "You", id);
       }
       const updated = requireTask(id);
@@ -2011,6 +2012,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
           updatedAt,
           task.id,
         );
+        if (isClosedStatus(target, task.status)) db.prepare("UPDATE tasks SET pending_report_id=NULL WHERE id=?").run(task.id);
         // A retained status can mean work in the destination even when it did not in the source.
         if (freezesDod(target, task.status)) db.prepare("UPDATE task_dod SET frozen=1 WHERE task_id=?").run(task.id);
         removeTriage(db, task.id);
@@ -2717,13 +2719,13 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
   }
 
   // Status plus the latest task-level update: the task row itself or a non-system comment (evidence lives on comments).
-  function listTaskActivity(taskIds: readonly string[]): Map<string, { projectId: string; status: string; lastActivityAt: string; progressKind: string | null }> {
+  function listTaskActivity(taskIds: readonly string[]): Map<string, { projectId: string; status: string; lastActivityAt: string; progressKind: string | null; pendingReportId: string | null }> {
     if (!taskIds.length) return new Map();
-    return new Map(db.prepare<string[], { id: string; project_id: string; status: string; at: string; progress_kind: string | null }>(
-      `SELECT t.id, t.project_id, t.status, t.progress_kind, MAX(t.updated_at, COALESCE(
+    return new Map(db.prepare<string[], { id: string; project_id: string; status: string; at: string; progress_kind: string | null; pending_report_id: string | null }>(
+      `SELECT t.id, t.project_id, t.status, t.progress_kind, t.pending_report_id, MAX(t.updated_at, COALESCE(
          (SELECT MAX(c.created_at) FROM comments c WHERE c.task_id = t.id AND c.kind <> 'system'), '')) AS at
        FROM tasks t WHERE t.id IN (${taskIds.map(() => "?").join(",")})`,
-    ).all(...taskIds).map((row) => [row.id, { projectId: row.project_id, status: row.status, lastActivityAt: row.at, progressKind: row.progress_kind }]));
+    ).all(...taskIds).map((row) => [row.id, { projectId: row.project_id, status: row.status, lastActivityAt: row.at, progressKind: row.progress_kind, pendingReportId: row.pending_report_id }]));
   }
 
   /** The threads linked only as a parent fallback (the archived worker's parent), never a session the card chose. */

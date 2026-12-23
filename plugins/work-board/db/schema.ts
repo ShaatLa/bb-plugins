@@ -1,5 +1,7 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { BASELINE_SQL, BASELINE_VERSION } from "./baseline";
+import { resolveRoles } from "../shared/status-roles";
+import { randomUUID } from "node:crypto";
 
 type PluginDatabase = ReturnType<BbPluginApi["storage"]["database"]>;
 type Log = (message: string) => void;
@@ -115,6 +117,17 @@ export const MIGRATIONS: readonly Migration[] = [
      usual REAL
    );`,
   `ALTER TABLE task_triage ADD COLUMN defect_comment_id TEXT REFERENCES comments(id) ON DELETE SET NULL;`,
+  (db) => {
+    db.exec(`ALTER TABLE tasks ADD COLUMN pending_report_id TEXT;
+      CREATE TABLE report_type_appearance (project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, kind TEXT NOT NULL, icon TEXT, color TEXT, PRIMARY KEY(project_id,kind));`);
+    const rows = db.prepare<[], {id: string; status: string; statuses: string | null; workflow_policy: string | null}>(`SELECT t.id,t.status,p.statuses,p.workflow_policy FROM tasks t JOIN projects p ON p.id=t.project_id
+      WHERE t.archived_at IS NULL AND t.progress_kind IS NOT NULL AND NOT EXISTS (SELECT 1 FROM comments c JOIN decision_deliveries d ON d.comment_id=c.id WHERE c.task_id=t.id AND c.decision=1 AND c.created_at>t.progress_updated_at AND json_extract(d.payload,'$.outcome')='sent')`).all();
+    const set = db.prepare("UPDATE tasks SET pending_report_id=? WHERE id=?");
+    for (const row of rows) {
+      const project = { statuses: row.statuses ? JSON.parse(row.statuses) : null, workflowPolicy: row.workflow_policy ? JSON.parse(row.workflow_policy) : null };
+      if (!resolveRoles(project).closed.includes(row.status)) set.run(randomUUID(), row.id);
+    }
+  },
 ];
 
 /** Initialize a fresh database or open one already upgraded through 0.229.1. */

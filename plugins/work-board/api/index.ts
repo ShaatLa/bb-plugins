@@ -74,7 +74,7 @@ import {
 } from "../attachments";
 import { assertSessionDeliverable, deliverOrdinaryComment, notifyThread, steerThread, deliverReport } from "../steer";
 import { writeDecision } from "../decision/service";
-import { reportRoute, reportDeliveryMode, normalizeReportKind, reportTypes, reportGuidance } from "../config/report-notifications";
+import { reportRoute, reportAppearance, reportDeliveryMode, normalizeReportKind, reportTypes, reportGuidance } from "../config/report-notifications";
 import { registerPublicApi } from "../public-api";
 import { getTaskCostSpans } from "../costs";
 import { reconcileTaskThreads, reconcileTaskThreadsWithAvailability, threadLiveStatus } from "../lifecycle/thread-links";
@@ -829,8 +829,10 @@ export async function reportToParent(
         stateText = [...handoff, `**${label}**\n\n${body}`].join("\n\n");
       }
       const progressNote = fitState(stateText, deliveredTo ? `\n\n… (cut; the full report went to @thread:${deliveredTo})` : "\n\n… (cut)");
+      const previousPending = deliveredTo ? db.prepare<[string], {pending_report_id: string | null}>("SELECT pending_report_id FROM tasks WHERE id=?").get(task.id)?.pending_report_id ?? null : null;
       store.tasks.updateTask(task.id, { progressNote, authorName: input.threadId });
-      db.prepare("UPDATE tasks SET progress_kind=? WHERE id=?").run(kind, task.id);
+      const pendingId = deliveredTo ? previousPending : kind && !isClosedStatus(store.tasks.getProject(current.projectId) ?? {}, current.status) ? reportId : null;
+      db.prepare("UPDATE tasks SET progress_kind=?, pending_report_id=? WHERE id=?").run(kind, pendingId, task.id);
       if (db.prepare<[string]>("SELECT 1 FROM task_dod WHERE task_id=?").get(task.id)) assertCardOrdinaryBudget(bb, store, task.id);
       writtenRevision = db.prepare<[string], { progress_revision: number }>("SELECT progress_revision FROM tasks WHERE id=?").get(task.id)?.progress_revision;
       return store.tasks.getTask(task.id);
@@ -2135,18 +2137,14 @@ export function registerHandlers(
       const advisories = taskAdvisories(bb, activity, blockedBy, scopedActivity, threads);
       const projects = store.tasks.listProjects();
       const closedStatuses = new Map(projects.map((project) => [project.id, resolveRoles(project).closed]));
-      // An `up` report goes to the manager only from the lead; the delivery log says whom the saved one targeted.
-      const savedTarget = bb.storage.database().prepare<[string], { target_role: string }>(`SELECT l.target_role FROM report_delivery_log l JOIN tasks t ON t.id=l.task_id AND l.sender=t.progress_updated_by AND l.kind=t.progress_kind
-        WHERE t.id=? AND l.incident=0 ORDER BY l.id DESC LIMIT 1`);
       return { metadata: ids.map((taskId) => {
         const links = threads.get(taskId) ?? [];
         const task = activity.get(taskId);
-        // A card shows a report only while it is open and only of a type that reaches the manager.
-        const kind = task && !closedStatuses.get(task.projectId)?.includes(task.status) ? task.progressKind : null;
-        const route = kind ? reportRoute(bb.storage.database(), task!.projectId, kind) : null;
+        // A card shows an open, pending report when its current project appearance permits it.
+        const kind = task?.pendingReportId && !closedStatuses.get(task.projectId)?.includes(task.status) ? task.progressKind : null;
+        const appearance = kind ? reportAppearance(bb.storage.database(), task!.projectId, kind) : null;
         return {
           taskId,
-          ...(kind ? { savedReport: kind } : {}),
           attachmentCount: counts.get(taskId) ?? 0,
           staleStatusFlags: flags.get(taskId) ?? [],
           ...(places.has(taskId) ? { queue: { ...places.get(taskId)!, ...(startWaiting.has(taskId) ? { waiting: startWaiting.get(taskId) } : {}) } } : {}),
@@ -2159,7 +2157,7 @@ export function registerHandlers(
           advisories: advisories.get(taskId) ?? [],
           taskThreads: links.filter((link) => link.liveStatus === "starting" || link.liveStatus === "working"),
           threadHealth: evaluateThreadHealth(task?.status ?? "", links, task ? closedStatuses.get(task.projectId) : undefined),
-          ...(route === "manager" || route === "both" || (route === "up" && savedTarget.get(taskId)?.target_role === "manager") ? { report: kind! } : {}),
+          ...(kind && appearance?.visible ? { report: {kind, icon: appearance.effectiveIcon, color: appearance.effectiveColor} } : {}),
         };
       }) };
     },

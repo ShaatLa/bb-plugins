@@ -3,6 +3,7 @@ import { expect, it } from "vitest";
 import plugin from "../server";
 import { createStore } from "../api";
 import { initializeTasksSchema } from "../db/schema";
+import { getWorkflowPolicy } from "../shared/workflow-policy";
 import { reportRoute, setReportRoute, setReportGuidance } from "./report-notifications";
 
 function deferred() { let release!: () => void; const promise = new Promise<void>(resolve => { release = resolve; }); return { promise, release }; }
@@ -75,16 +76,16 @@ it("sends a report from any other sender only to the lead, even when the sender 
   } finally { await harness.dispose(); }
 });
 
-it("puts an up report on the card only when it targeted the manager", async () => {
+it("puts an up report on the card based on its configured route", async () => {
   const { harness, run, task, config } = await setup();
   try {
     await config("reportTypes.ready", "up");
-    const shown = async () => (await harness.callRpc("listTaskCardMeta", { taskIds: [task.id] }) as { metadata: Array<{ report?: string }> }).metadata[0]!.report;
+    const shown = async () => (await harness.callRpc("listTaskCardMeta", { taskIds: [task.id] }) as { metadata: Array<{ report?: {kind: string} }> }).metadata[0]!.report;
     expect((await run(["report", "EXA-1", "--kind", "ready", "--body", "Done"])).exitCode).toBe(0);
-    expect(await shown()).toBe("ready");
+    expect(await shown()).toMatchObject({kind: "ready"});
     // An independent session's report is saved on the card too, but only the lead receives it.
     expect((await run(["report", "EXA-1", "--kind", "ready", "--body", "Helper"], "thr_helper")).exitCode).toBe(0);
-    expect(await shown()).toBeUndefined();
+    expect(await shown()).toMatchObject({kind: "ready"});
   } finally { await harness.dispose(); }
 });
 
@@ -170,5 +171,162 @@ it("preserves stored report routes across startup", async () => {
     setReportRoute(db, project.id, "ready", "up");
     initializeTasksSchema(db);
     expect(reportRoute(db, project.id, "ready")).toBe("up");
+  } finally { await harness.dispose(); }
+});
+
+it("settles only the report captured by a delivered decision and preserves its text", async () => {
+  const { bb, harness, run, task, config } = await setup();
+  try {
+    await config("reportTypes.ready", "manager");
+    const state = () => bb.storage.database().prepare<[string], {pending_report_id: string | null; progress_kind: string; progress_note: string}>("SELECT pending_report_id,progress_kind,progress_note FROM tasks WHERE id=?").get(task.id)!;
+    const show = async () => (await harness.callRpc("listTaskCardMeta", { taskIds: [task.id] }) as {metadata: Array<{report?: unknown}>}).metadata[0]!.report;
+    expect((await run(["report", "EXA-1", "--kind", "ready", "--body", "First"])).exitCode).toBe(0);
+    expect(state().pending_report_id).toBeTruthy();
+    expect(await show()).toMatchObject({kind: "ready"});
+    const decision = await harness.callRpc("createOwnerDecisionComment", {taskId: task.id, body: "Installed"}) as {delivery: {outcome: string}};
+    expect(decision.delivery.outcome).toBe("sent");
+    expect(state()).toMatchObject({pending_report_id: null, progress_kind: "ready"});
+    expect(state().progress_note).toContain("First");
+    expect(await show()).toBeUndefined();
+    expect((await run(["report", "EXA-1", "--kind", "ready", "--body", "Second"])).exitCode).toBe(0);
+    const old = state().pending_report_id;
+    harness.sdk.stub("threads.send", async () => { throw new Error("offline"); });
+    const failed = await harness.callRpc("createOwnerDecisionComment", {taskId: task.id, body: "Retry"}) as {delivery: {outcome: string}};
+    expect(failed.delivery.outcome).toBe("failed");
+    expect(state().pending_report_id).toBe(old);
+  } finally { await harness.dispose(); }
+});
+
+it("keeps a replacement report while an earlier decision is in flight", async () => {
+  const { bb, harness, run, task, config } = await setup();
+  const entered = deferred(), release = deferred();
+  try {
+    await config("reportTypes.ready", "manager");
+    await run(["report", "EXA-1", "--kind", "ready", "--body", "First"]);
+    harness.sdk.stub("threads.send", async ({threadId}: {threadId: string}) => { if (threadId === "thr_lead") { entered.release(); await release.promise; } return {} as never; });
+    const decision = harness.callRpc("createOwnerDecisionComment", {taskId: task.id, body: "Reply"});
+    await entered.promise;
+    await run(["report", "EXA-1", "--kind", "ready", "--body", "Replacement"]);
+    const read = () => bb.storage.database().prepare<[string], {pending_report_id: string | null; progress_note: string}>("SELECT pending_report_id,progress_note FROM tasks WHERE id=?").get(task.id)!;
+    const replacement = read().pending_report_id;
+    release.release();
+    await decision;
+    expect(replacement).toBeTruthy();
+    expect(read()).toMatchObject({pending_report_id: replacement});
+    expect(read().progress_note).toContain("Replacement");
+  } finally { release.release(); await harness.dispose(); }
+});
+
+it("stores independent project appearance and removes it with the type", async () => {
+  const { bb, harness, run, task, project, config } = await setup();
+  try {
+    await config("reportTypes.ready", "manager");
+    await run(["report", "EXA-1", "--kind", "ready", "--body", "Ready"]);
+    const shown = async () => (await harness.callRpc("listTaskCardMeta", { taskIds: [task.id] }) as {metadata: Array<{report?: unknown}>}).metadata[0]!.report;
+    expect(await shown()).toMatchObject({kind: "ready", icon: "done", color: "mediumseagreen"});
+    expect((await config("reportIcon.ready", "rocket")).exitCode).toBe(0);
+    expect((await config("reportColor.ready", "indianred")).exitCode).toBe(0);
+    expect(await shown()).toMatchObject({kind: "ready", icon: "rocket", color: "indianred"});
+    expect(reportRoute(bb.storage.database(), project.id, "ready")).toBe("manager");
+    await config("reportIcon.ready", "hidden");
+    expect(await shown()).toBeUndefined();
+    await config("reportIcon.ready", "null");
+    expect(await shown()).toMatchObject({icon: "done", color: "indianred"});
+    await config("reportTypes.ready", "null");
+    expect(await shown()).toBeUndefined();
+    expect(bb.storage.database().prepare<[string], {progress_kind: string; progress_note: string}>("SELECT progress_kind,progress_note FROM tasks WHERE id=?").get(task.id)).toMatchObject({progress_kind: "ready", progress_note: expect.stringContaining("Ready")});
+    expect(bb.storage.database().prepare("SELECT * FROM report_type_appearance WHERE project_id=? AND kind='ready'").get(project.id)).toBeUndefined();
+  } finally { await harness.dispose(); }
+});
+
+it("clears the pending report when the card closes and does not restore it on reopening", async () => {
+  const { bb, harness, run, task, config } = await setup();
+  try {
+    await config("reportTypes.ready", "manager");
+    await run(["report", "EXA-1", "--kind", "ready", "--body", "Ready"]);
+    const store = createStore(bb);
+    const state = () => bb.storage.database().prepare<[string], {pending_report_id: string | null; progress_kind: string}>("SELECT pending_report_id,progress_kind FROM tasks WHERE id=?").get(task.id)!;
+    expect(state().pending_report_id).toBeTruthy();
+    store.tasks.updateTask(task.id, {status: "done"});
+    expect(state()).toEqual({pending_report_id: null, progress_kind: "ready"});
+    store.tasks.updateTask(task.id, {status: "todo"});
+    expect(state()).toEqual({pending_report_id: null, progress_kind: "ready"});
+  } finally { await harness.dispose(); }
+});
+
+it("backfills only open reports without a later delivered decision on upgrade", async () => {
+  const { bb, harness, project } = await setup();
+  try {
+    const db = bb.storage.database(), store = createStore(bb);
+    const pending = store.tasks.createTask({projectId: project.id, title: "Pending", status: "todo"});
+    const sent = store.tasks.createTask({projectId: project.id, title: "Answered", status: "todo"});
+    const failed = store.tasks.createTask({projectId: project.id, title: "Failed", status: "todo"});
+    const closed = store.tasks.createTask({projectId: project.id, title: "Closed", status: "done"});
+    for (const task of [pending, sent, failed, closed]) db.prepare("UPDATE tasks SET progress_kind='ready',progress_note='Saved',progress_updated_at='2026-01-01T00:00:00.000Z' WHERE id=?").run(task.id);
+    for (const [task, outcome] of [[sent, "sent"], [failed, "failed"]] as const) {
+      const comment = store.tasks.createComment({taskId: task.id, kind: "user", authorName: "You", body: "Answer"});
+      db.prepare("UPDATE comments SET decision=1,created_at='2026-01-02T00:00:00.000Z' WHERE id=?").run(comment.id);
+      db.prepare("INSERT INTO decision_deliveries(comment_id,attempt,payload) VALUES (?,?,?)").run(comment.id, "attempt", JSON.stringify({outcome}));
+    }
+    db.prepare("DELETE FROM schema_version WHERE version=(SELECT MAX(version) FROM schema_version)").run();
+    db.exec("DROP TABLE report_type_appearance; ALTER TABLE tasks DROP COLUMN pending_report_id");
+    initializeTasksSchema(db);
+    const state = (id: string) => db.prepare<[string], {pending_report_id: string | null; progress_note: string}>("SELECT pending_report_id,progress_note FROM tasks WHERE id=?").get(id)!;
+    expect(state(pending.id).pending_report_id).toBeTruthy();
+    expect(state(failed.id).pending_report_id).toBeTruthy();
+    expect(state(sent.id)).toEqual({pending_report_id: null, progress_note: "Saved"});
+    expect(state(closed.id)).toEqual({pending_report_id: null, progress_note: "Saved"});
+  } finally { await harness.dispose(); }
+});
+
+it("settles a report when a project move or workflow edit closes its retained status", async () => {
+  const { bb, harness, run, task, project: source } = await setup();
+  try {
+    const store = createStore(bb), db = bb.storage.database();
+    const target = store.tasks.createProject({name: "Destination", prefix: "DST", color: "blue"});
+    const policy = { ...getWorkflowPolicy(target), closedStatuses: ["backlog", "done", "canceled"] };
+    store.tasks.updateProject(target.id, {workflowPolicy: policy});
+    const pending = () => db.prepare<[string], {pending_report_id: string | null}>("SELECT pending_report_id FROM tasks WHERE id=?").get(task.id)!.pending_report_id;
+    await run(["report", "EXA-1", "--kind", "ready", "--body", "Pending"]);
+    expect(pending()).toBeTruthy();
+    store.tasks.moveTaskToProject(task.id, target.id);
+    expect(pending()).toBeNull();
+    store.tasks.moveTaskToProject(task.id, source.id);
+    await run(["report", task.id, "--kind", "ready", "--body", "Again"]);
+    expect(pending()).toBeTruthy();
+    const project = store.tasks.getTask(task.id)!.projectId;
+    store.tasks.updateProject(project, {workflowPolicy: {...getWorkflowPolicy(store.tasks.getProject(project)!), closedStatuses: ["backlog", "done", "canceled"]}});
+    expect(pending()).toBeNull();
+  } finally { await harness.dispose(); }
+});
+
+it("does not resurrect a report when its truncated text gains a delivery pointer after a reply", async () => {
+  const { bb, harness, run, task, config } = await setup();
+  const entered = deferred(), release = deferred();
+  try {
+    await config("reportTypes.ready", "manager");
+    harness.sdk.stub("threads.send", async ({threadId}: {threadId: string}) => { if (threadId === "thr_manager") { entered.release(); await release.promise; } return {} as never; });
+    const report = run(["report", "EXA-1", "--kind", "ready", "--body", "A".repeat(5000)]);
+    await entered.promise;
+    await harness.callRpc("createOwnerDecisionComment", {taskId: task.id, body: "Reply"});
+    release.release();
+    expect((await report).exitCode).toBe(0);
+    const row = bb.storage.database().prepare<[string], {pending_report_id: string | null; progress_kind: string; progress_note: string}>("SELECT pending_report_id,progress_kind,progress_note FROM tasks WHERE id=?").get(task.id)!;
+    expect(row).toMatchObject({pending_report_id: null, progress_kind: "ready", progress_note: expect.stringContaining("the full report went to")});
+  } finally { release.release(); await harness.dispose(); }
+});
+
+it("a hidden newer report replaces the visible one while preserving its own text", async () => {
+  const { bb, harness, run, task, config } = await setup();
+  try {
+    await config("reportTypes.ready", "manager");
+    await run(["report", "EXA-1", "--kind", "ready", "--body", "Visible"]);
+    const read = () => bb.storage.database().prepare<[string], {pending_report_id: string | null; progress_kind: string; progress_note: string}>("SELECT pending_report_id,progress_kind,progress_note FROM tasks WHERE id=?").get(task.id)!;
+    const first = read().pending_report_id;
+    expect((await run(["report", "EXA-1", "--kind", "question", "--need", "Choose an option", "--body", "Hidden"])).exitCode).toBe(0);
+    expect(read()).toMatchObject({progress_kind: "question", progress_note: expect.stringContaining("Hidden")});
+    expect(read().pending_report_id).toBeTruthy();
+    expect(read().pending_report_id).not.toBe(first);
+    expect((await harness.callRpc("listTaskCardMeta", {taskIds: [task.id]}) as {metadata: Array<{report?: unknown}>}).metadata[0]!.report).toBeUndefined();
   } finally { await harness.dispose(); }
 });

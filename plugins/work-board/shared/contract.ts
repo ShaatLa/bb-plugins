@@ -20,7 +20,7 @@ import {
   TASKS_PAGE_MAX_LIMIT,
 } from "./pagination.js";
 
-import { taskStatusSchema, taskStatusesSchema } from "./statuses.js";
+import { taskStatusSchema, taskStatusesSchema, statusIconSchema, statusColorSchema } from "./statuses.js";
 import { BADGE_CRITERIA } from "./badge.js";
 import { globalSettingsPatchSchema } from "./global-settings";
 import { roleKeySchema, sessionRoleCatalogSchema, sessionRoleSchema } from "./session-roles";
@@ -1151,7 +1151,7 @@ export const decisionContextSchema = z.object({
 export const tasksRpcContract = {
   listReportTypes: {
     input: z.object({projectId: z.string()}).strict(),
-    output: z.object({projectId: z.string(), types: z.array(z.object({kind: z.string(), when: z.string().nullable(), action: z.string().nullable(), recipient: z.enum(["lead", "manager", "both", "up", "none"]), deliveryMode: z.enum(["queue", "steer"])}).strict())}).strict(),
+    output: z.object({projectId: z.string(), types: z.array(z.object({kind: z.string(), when: z.string().nullable(), action: z.string().nullable(), recipient: z.enum(["lead", "manager", "both", "up", "none"]), deliveryMode: z.enum(["queue", "steer"]), icon: statusIconSchema.or(z.literal("hidden")).nullable(), color: statusColorSchema.nullable(), effectiveIcon: statusIconSchema, effectiveColor: statusColorSchema, visible: z.boolean()}).strict())}).strict(),
   },
   updatePauseMode: {
     input: z.object({ projectId: idSchema, mode: z.enum(["off", "on"], { error: (issue) => (issue.input === "ab" ? "the A/B trial was ended; choose on or off" : undefined) }) }).strict(),
@@ -1933,10 +1933,7 @@ export const tasksRpcContract = {
       staleStatusFlags: z.array(z.string()).default([]),
       queue: cardQueueSchema.optional(),
       scheduledStart: cardScheduledStartSchema.optional(),
-      /** The type of the card's report, only for an open card and a type that reaches the manager. */
-      report: z.string().optional(),
-      /** The type of an open card's saved report, whoever it reaches; only the tooltip names it. */
-      savedReport: z.string().optional(),
+      report: z.object({kind: z.string(), icon: statusIconSchema, color: statusColorSchema}).strict().optional(),
     }).strict()) }).strict(),
   },
   /** Work Board app only: the cards with a confirmed status change in `[from, to)` (UTC instants), optionally into one of `statuses`. */

@@ -1118,6 +1118,8 @@ Report type guidance is local to each project. Run `bb work-board report-types -
 
 Ordinary reports use `reportDeliveryModes.<kind>` (`queue` by default, or `steer`); incidents always queue. The separate `steerReviewerVerdicts` setting affects plan review verdicts only. Both settings and the delivery journal are local and excluded from portable archives.
 
+Set card appearance per active type with `config set reportIcon.TYPE VALUE --project EXA` and `config set reportColor.TYPE VALUE --project EXA`. Use a status icon name or `hidden` for the icon, a status palette color for the color, and `null` to restore either default. Defaults show types routed to manager, both or up; removing a type also removes its appearance.
+
 The old `reportDeliveryMode` key is retired: keyed reads return null and writes must use `reportDeliveryModes.<kind>`. A bare config read returns an active-type mode map. New and recreated types default to `queue`.
 
 

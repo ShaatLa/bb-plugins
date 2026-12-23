@@ -1,3 +1,4 @@
+import { useRealtime } from "@get-bb/plugin-sdk/app";
 import type { TaskAdvisory } from "../../shared/task-advisories";
 import { samePolledMetadata, useActivityPoll, useAdvisoryRecheck } from "../../shell/activity-poll";
 import { useEffect, useRef } from "react";
@@ -23,8 +24,7 @@ export interface BoardCardMeta {
   blockedBy?: DependencyTask[];
   advisories?: TaskAdvisory[];
   activity?: TaskActivity;
-  report?: string;
-  savedReport?: string;
+  report?: import("../../components/card-state.js").CardStateInput["report"];
   workingThreads: TaskThread[];
   threadHealth?: ThreadHealth;
   attachmentCount: number;
@@ -151,6 +151,10 @@ export function useBoardMetadata(tasks: readonly Task[], projectId: string, enab
       },
     },
   );
+  useRealtime("projects:changed", (payload) => {
+    const id = typeof payload === "object" && payload !== null ? Reflect.get(payload, "projectId") : undefined;
+    if (enabled && (typeof id !== "string" || id === projectId)) query.invalidateTasks(ids);
+  });
   useEffect(() => {
     if (!enabled || query.isFetching || !query.data) return;
     const previous = previousIds.current;
@@ -180,7 +184,6 @@ async function cardMetadata(rpc: TasksRpc, taskIds: string[]) {
     threadHealth: entry.threadHealth,
     activity: entry.activity,
     report: entry.report,
-    savedReport: entry.savedReport,
     blockedBy: entry.blockedBy,
     pauses: entry.pauses,
     queue: entry.queue,

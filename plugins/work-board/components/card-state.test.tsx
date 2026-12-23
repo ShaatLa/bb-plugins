@@ -14,7 +14,7 @@ it("shows the first state that applies, one step at a time", () => {
   const everything: CardStateInput = {
     unanswered: 2,
     activity: activity("working", { hasFailure: true }),
-    report: "ready-install",
+    report: {kind: "ready-install", icon: "todo", color: "slategray"},
     pauses: [{ signal: "manual", reason: "Waits for a release", until: null }],
     queue: { kind: "start", threadId: null, position: 20 },
   };
@@ -113,14 +113,14 @@ it("says nothing for an idle assigned card and keeps the rest for the tooltip", 
 
 it("opens the row it lies over on activation", () => {
   let opened = 0;
-  render(<CardStateLine view={cardState({ report: "blocked" }, NOW)} onClick={() => { opened += 1; }} />);
+  render(<CardStateLine view={cardState({ report: {kind: "blocked", icon: "alert", color: "indianred"} }, NOW)} onClick={() => { opened += 1; }} />);
   // A native button: Enter and Space activate it as a click does.
   fireEvent.click(screen.getByRole("button", { name: /^Blocked/ }));
   expect(opened).toBe(1);
 });
 
 it("renders one unbroken line with the other signals in its tooltip", async () => {
-  const view = cardState({ report: "blocked", activity: activity("working"), queue: { kind: "start", threadId: null, position: 4 } }, NOW);
+  const view = cardState({ report: {kind: "blocked", icon: "alert", color: "indianred"}, activity: activity("working"), queue: { kind: "start", threadId: null, position: 4 } }, NOW);
   const { container } = render(<CardStateLine view={view} />);
   expect(container.querySelectorAll("[data-card-state]")).toHaveLength(1);
   expect(container.textContent).toBe("Blocked");

@@ -271,7 +271,6 @@ const TaskCard = memo(function TaskCard({
     activity: meta.activity,
     health: meta.threadHealth,
     report: meta.report,
-    savedReport: meta.savedReport,
     pauses: meta.pauses,
     blockedBy: meta.blockedBy,
     queue: meta.queue,
@@ -508,9 +507,9 @@ export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
   const labelsById = useMemo(() => new Map((labelQuery.data ?? []).map((label) => [label.id, label])), [labelQuery.data]);
   const metaByTaskId = useMemo(() => {
     const map = new Map(board.data?.metaByTaskId);
-    if (metadata.data) for (const [id, value] of map) map.set(id, { ...value, activity: undefined, report: undefined, savedReport: undefined });
+    if (metadata.data) for (const [id, value] of map) map.set(id, { ...value, activity: undefined, report: undefined });
     for (const row of metadata.data ?? []) map.set(row.taskId, {
-      ...(map.get(row.taskId) ?? EMPTY_META), workingThreads: row.taskThreads, activity: row.activity, report: row.report, savedReport: row.savedReport, blockedBy: row.blockedBy, pauses: row.pauses, queue: row.queue, scheduledStart: row.scheduledStart, advisories: row.advisories, threadHealth: row.threadHealth, attachmentCount: row.attachmentCount,
+      ...(map.get(row.taskId) ?? EMPTY_META), workingThreads: row.taskThreads, activity: row.activity, report: row.report, blockedBy: row.blockedBy, pauses: row.pauses, queue: row.queue, scheduledStart: row.scheduledStart, advisories: row.advisories, threadHealth: row.threadHealth, attachmentCount: row.attachmentCount,
     });
     return map;
   }, [board.data?.metaByTaskId, metadata.data]);
