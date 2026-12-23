@@ -6,7 +6,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { ciRunSchema, summarizeCi, summarizeTrends } from "./ci-insights";
 import { rangeSchema, resolveRange, type DateRange } from "./date-range";
 import { commitRowSchema, loadCommitActivity, summarizeCommitActivity } from "./commit-activity";
-import { createHistoryLoader, type HistoryBudget } from "./ci-history-loader";
+import { createHistoryLoader, type HistoryBudget, type HistoryLoaderOptions } from "./ci-history-loader";
 import type { SegmentStore } from "./ci-history-segments";
 
 import { repositorySchema, secureUrlSchema, metricsSchema } from "./metrics-contract";
@@ -135,7 +135,7 @@ export type LoadOptions = {
    * `coverage` is the interval of `previous` (leaves whose rows were published are read from it); the history is complete when its cells attest every instant through `historyRange.until`.
    * `budget` and `reservation` admit units of work against the background budget; `onStats` reports the sends of the tail stage for the next reservation.
    */
-  segments?: { store: SegmentStore; coverage?: { since: number; until: number }; budget?: HistoryBudget; reservation?: number; forceRecent?: boolean; onStats?: (stats: { sends: number; tailSends: number }) => void; onWindows?: (state: { stored: number; total: number; runs: number }) => void };
+  segments?: { store: SegmentStore; coverage?: { since: number; until: number }; budget?: HistoryBudget; reservation?: number; forceRecent?: boolean; finished?: HistoryLoaderOptions["finished"]; onStats?: (stats: { sends: number; tailSends: number }) => void; onWindows?: (state: { stored: number; total: number; runs: number }) => void };
   /** While the history of a repository is stored, the other sources stop at the reservation (and at a gate of their own) and are carried: this asks the budget. */
   otherStage?: { fits(sends: number): boolean; reservation: number; held(): QuotaDeferred | null; pause(): QuotaDeferred };
   /** The failure that made the Actions history unavailable (anything but a budget pause), before it becomes a message. */
@@ -152,7 +152,7 @@ const day = 86_400_000;
 export const carryMaxAge = 30 * day;
 export type CarriedSource = "deployments" | "pullRequests" | "reviewQueue" | "production" | "pullRequestsCreated" | "commitActivity";
 /** Revalidates stale-ok windows after a publication; a budget pause is absorbed because nothing depends on it. */
-export async function revalidateHistory(options: { repository: string; request: GitHubRequest; store: SegmentStore; start: number; end: number; coverage?: { since: number; until: number }; budget?: HistoryBudget; reservation?: number }) {
+export async function revalidateHistory(options: { repository: string; request: GitHubRequest; store: SegmentStore; start: number; end: number; coverage?: { since: number; until: number }; budget?: HistoryBudget; reservation?: number; finished?: HistoryLoaderOptions["finished"] }) {
   try { await createHistoryLoader(options).revalidate(); }
   catch (error) { if (!(error instanceof QuotaDeferred)) throw error; }
 }
@@ -365,7 +365,7 @@ export async function loadMetrics(repository: string, token: string | undefined,
         const { segments } = options;
         const loader = createHistoryLoader({
           repository, request, store: segments!.store, start: historyStart, end: historyEnd, previous: options.previous?.runs, coverage: segments!.coverage,
-          budget: segments!.budget, reservation: segments!.reservation, forceRecent: segments!.forceRecent,
+          budget: segments!.budget, reservation: segments!.reservation, forceRecent: segments!.forceRecent, finished: segments!.finished,
           onProgress: (state) => {
             segments!.onWindows?.(state);
             result.loading = { runs: state.runs, done: state.stored, total: state.total };

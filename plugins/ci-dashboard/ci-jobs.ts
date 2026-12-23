@@ -7,6 +7,7 @@ import type { ClassifiedJob, Inherited, JobRecord, JobSignature } from "./ci-job
 import { BAD, BUILD_REASON, classifyJobs, INHERIT_WAIT_MS, inheritable, PASS_REASON, queuePullRequest, type ClassifyOptions } from "./ci-classify";
 import { annotationHit, buildFailureLine, matchLine, MAX_ARTIFACT_BYTES, type FlakeRule, type SignatureHit } from "./flake-signatures";
 import { failedTestEntries, scanZip, zipTextEntries, type ZipEvidence } from "./flake-artifacts";
+import { ciRunSchema, type Run as HistoryRun } from "./ci-insights";
 
 const level = z.enum(["failure", "warning", "notice"]);
 const annotation = z.object({ level, title: z.string(), message: z.string() });
@@ -323,14 +324,19 @@ export function createBackfill({ store, request, fetchText, fetchArtifact, budge
     /**
      * Fast path: runs the live poll saw in progress and no longer sees. One request each; a run that finished unsuccessfully is queued ahead of the backlog.
      * Handled ids leave `ids`; ids left when the budget or a rate limit stops the loop are retried by the next call.
+     * Every completed run, passed ones too, is handed to `completed` for the run history.
      */
-    async resolveFinished(repository: string, ids: Set<number>, signal: AbortSignal): Promise<number> {
+    async resolveFinished(repository: string, ids: Set<number>, signal: AbortSignal, completed?: (run: HistoryRun) => void): Promise<number> {
       let enqueued = 0;
       // At most one step's share of requests per call: a burst of finished runs must not drain the budget in one loop.
       for (const id of [...ids].slice(0, maxPerStep)) {
         try {
-          const run = runRow.parse((await spend(signal, () => request(`/repos/${repository}/actions/runs/${id}`))).body);
+          const { body } = await spend(signal, () => request(`/repos/${repository}/actions/runs/${id}`)), run = runRow.parse(body);
           ids.delete(id);
+          if (run.status === "completed" && run.conclusion) {
+            const row = ciRunSchema.safeParse(body);
+            if (row.success) completed?.(row.data);
+          }
           if (run.status === "completed" && run.conclusion && run.conclusion !== "success" && run.conclusion !== "skipped") {
             enqueue(repository, [{ id: run.id, run_attempt: run.run_attempt ?? 1, status: "completed", conclusion: run.conclusion, name: run.name ?? null, event: run.event ?? "", head_branch: run.head_branch ?? null, head_sha: run.head_sha ?? "", pull_requests: run.pull_requests ?? [], created_at: run.created_at }], true);
             enqueued++;

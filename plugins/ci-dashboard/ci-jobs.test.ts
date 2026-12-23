@@ -210,9 +210,11 @@ test("fast path: green and missing runs are dropped, in-progress ones are not en
     return { body: id === 1 ? row(1, "completed", "success") : id === 3 ? row(3, "in_progress", null) : row(id, "completed", "skipped"), hasNext: false };
   };
   const backfill = createBackfill({ store, request });
-  const ids = new Set([1, 2, 3, 4]);
-  expect(await backfill.resolveFinished("o/r", ids, signal())).toBe(0);
+  const ids = new Set([1, 2, 3, 4]), completed: number[] = [];
+  expect(await backfill.resolveFinished("o/r", ids, signal(), (run) => completed.push(run.id))).toBe(0);
   expect(ids.size).toBe(0);
+  // Every completed run goes to the history, the passed and skipped ones too; a run still going does not.
+  expect(completed).toEqual([1, 4]);
   const limited = createBackfill({ store, request: async () => { throw new Error("GitHub returned 403."); } });
   const rest = new Set([10, 11]);
   expect(await limited.resolveFinished("o/r", rest, signal())).toBe(0);

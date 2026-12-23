@@ -21,6 +21,8 @@ export type HistoryLoaderOptions = {
   start: number; end: number;
   /** Runs of the published history and the interval it covers: leaves whose rows live there are read from it. */
   previous?: Run[]; coverage?: { since: number; until: number };
+  /** Completed runs the live poll saw finish, by id: part of the history without reading their cells again. A verified read made later drops the entry. */
+  finished?: Map<number, Run>;
   clock?: () => number;
   /** Without a budget every unit is admitted (the request itself still may be refused by the quota). */
   budget?: HistoryBudget;
@@ -114,6 +116,7 @@ export function createHistoryLoader(o: HistoryLoaderOptions) {
     // A retry is a new full read and must leave the same tail reservation intact.
     if (retried && level === "due" && o.budget && !o.budget.fits(UNIT_SENDS + (o.reservation ?? 0))) { stopped = true; return; }
     const began = clock();
+    const captured = [...o.finished ?? []];
     let first;
     try { first = await page(start, finish, began, 1); }
     catch (error) {
@@ -152,6 +155,11 @@ export function createHistoryLoader(o: HistoryLoaderOptions) {
     }
     const attestedEnd = Math.min(finish, began - SETTLE);
     o.store.putLeaf(start, finish, began, attestedEnd, [...rows.values()]);
+    // The listing now speaks for the rows captured before this read, also when it omits one (a deleted run). One captured during the read stays.
+    for (const [id, row] of captured) {
+      const time = Date.parse(row.created_at);
+      if (time >= start && time <= attestedEnd && o.finished!.get(id) === row) o.finished!.delete(id);
+    }
     if (rows.size <= LEAF_MAX) { splits.delete(key(start, finish)); for (const id of [...splits]) { const [from, to] = id.split("-").map(Number) as [number, number]; if (from >= start && to <= finish) splits.delete(id); } }
     stored.set(key(start, finish), true);
     // The store dropped what the new leaf made redundant: read the rows back so the state is exactly the store's.
@@ -263,6 +271,11 @@ export function createHistoryLoader(o: HistoryLoaderOptions) {
           if (combined.has(id)) throw new Error("GitHub returned overlapping CI search results.");
           combined.set(id, row);
         }
+      }
+      // A cell read while a run was still going does not list it until its recheck: the row the live poll fetched stands in, unless the listing holds that attempt.
+      for (const row of o.finished?.values() ?? []) {
+        const time = Date.parse(row.created_at), held = combined.get(row.id);
+        if (time >= o.start && time <= o.end && (!held || (held.run_attempt ?? 1) < (row.run_attempt ?? 1))) combined.set(row.id, { ...row });
       }
       return { rows: combined, staleWindows, oldestDataAt: Number.isFinite(oldest) ? oldest : null, windows: { stored: all.length, total: all.length } };
     },

@@ -28,7 +28,7 @@ import { createIncidentTracker, detectStalls, fetchLiveJobs, finishedRuns, poolQ
 import { buildSignals, shouldPush, sortSignals, summarizeAnalysis } from "./ci-signals";
 import { compactSignalsRow, handledSchema, investigateInputSchema, investigateOutputSchema, navigationBadgeOutputSchema, problemActionInputSchema, problemActionOutputSchema, repositorySignalsSchema, signalsInputSchema, signalsOutputSchema, SIGNALS_CHANGED, type Handled, type SignalsChanged, type SignalsOutput } from "./ci-signals-contract";
 import { buildProblems, problemContext, seedPrompt, withoutBenignAlerts } from "./ci-problems";
-import { alertStreak, type CiInsights } from "./ci-insights";
+import { alertStreak, summarizeCi, type CiInsights, type Run } from "./ci-insights";
 import { deploymentMode, acceptEvents, attachPrHeads, confirmRemovals, deployRunOutcome, defaultRedEvents, deploymentEvents, dispatch, emptyGlobal, emptyRepoState, enabledEvents, globalStateSchema, isThreadId, massCancelEvent, observerThreadsSchema, OBSERVER_TYPE_LABELS, OBSERVER_TYPES, parseObserverThreads, queueRemovalEvents, REJECTED, repoStateSchema, runnerLossEvents, stallEvent, subscriptionNotice, fit, syncGlobal, type ObserverEvent, type ObserverGlobal, type Rendered } from "./ci-observer";
 
 const dashboardSchema = z.object({
@@ -586,7 +586,7 @@ export default async function plugin(bb: BbPluginApi) {
       const otherId = gateKey(config, repository, "other");
       const operation = loadMetrics(repository, token, controller.signal, range, undefined, (value, info) => { records = value; carried = info.carried; }, {
         request, draftRules: draftRules(values), historyRange: coverage, previous: source?.records, partitionCi: true,
-        segments: { store: segments, coverage: source ? { since: Date.parse(source.coverage.since), until: Date.parse(source.coverage.until) } : undefined, budget, reservation, forceRecent: force, onStats: (stats) => lastTail.set(gateId, stats.tailSends), onWindows: (state) => attemptProgress.set(gateId, { stored: state.stored, total: state.total }) },
+        segments: { store: segments, coverage: source ? { since: Date.parse(source.coverage.since), until: Date.parse(source.coverage.until) } : undefined, budget, reservation, forceRecent: force, finished: runtimes.get(repository)?.completed, onStats: (stats) => lastTail.set(gateId, stats.tailSends), onWindows: (state) => attemptProgress.set(gateId, { stored: state.stored, total: state.total }) },
         otherStage: force ? undefined : { fits, reservation, held: () => { const held = gates.get(otherId); return held && held.until > Date.now() ? new QuotaDeferred(held.pause) : null; },
           pause: () => { const free = quota.slotsFreeAt(1 + reservation, "background", token); return new QuotaDeferred({ reason: "live-headroom", until: Number.isFinite(free) ? free : Date.now() + 3_600_000 }); } },
         carry: source ? { records: source.records, metrics: source.metrics, asOf: source.checkedAt, carried: source.carried ?? {}, coverage: { since: Date.parse(source.coverage.since), until: Date.parse(source.coverage.until) } } : undefined,
@@ -609,6 +609,9 @@ export default async function plugin(bb: BbPluginApi) {
               // The published history now holds the runs of the leaves it covers; other ranges' leaves are left alone.
               segments.published(historyBounds.start, historyBounds.end);
             })();
+            // The signals take it at once: an alert this history closes is not shown or announced until their next periodic read.
+            const rt = runtimes.get(repository);
+            if (rt) applyHistory(rt, result);
           }
           // Range snapshots store only records covered by their own captions.
           const selectedRecords = rangeRecords(records, range);
@@ -619,7 +622,7 @@ export default async function plugin(bb: BbPluginApi) {
           failures.delete(gateId);
           // Pieces past their recheck bound are read again with requests to spare (oldest first, a few per cycle, the tail reservation stays free); a pause here costs nothing.
           if (!force) {
-            try { await revalidateHistory({ repository, request, store: segments, start: historyBounds.start, end: historyBounds.end, coverage: { since: historyBounds.start, until: historyBounds.end }, budget, reservation }); }
+            try { await revalidateHistory({ repository, request, store: segments, start: historyBounds.start, end: historyBounds.end, coverage: { since: historyBounds.start, until: historyBounds.end }, budget, reservation, finished: runtimes.get(repository)?.completed }); }
             catch (error) { if (canWrite()) logOnce(`Dashboard history revalidation for ${repository} failed: ${describe(error)}`); }
           }
         }
@@ -665,7 +668,7 @@ export default async function plugin(bb: BbPluginApi) {
     /** From the history read with `alerts`: events of runs before it are not announced one by one (catch-up after a long gap). */
     catchUpBefore?: number; catchUpFrom?: number;
     /** Runs of the previous live poll, and those that left it since (fast path: fetched ahead of the history refresh). Run ids of each alert's failure streak, for observer verdicts. */
-    liveRunIds?: Set<number>; finished: Set<number>; alertStreaks: Map<number, number[]>;
+    liveRunIds?: Set<number>; finished: Set<number>; completed: Map<number, Run>; alertStreaks: Map<number, number[]>;
     backfill?: { key: string; enqueued: string; run: ReturnType<typeof createBackfill>; observed?: true; status: { processed: number; remaining: number; pausedUntil: number | null; failed: number } };
     analysis?: { key: string; at: number; classified: ClassifiedJob[]; reruns: RerunSummary[]; massCancels: MassCancel[]; queueOnly: Set<number>; samples: TimingSample[]; laneTimings: ReturnType<typeof laneTimings>; summary: ReturnType<typeof summarizeAnalysis> };
     incidents?: Incidents; persisted?: string; resultIds?: string; tracker: ReturnType<typeof createIncidentTracker>; view?: View; signature?: string;
@@ -690,11 +693,20 @@ export default async function plugin(bb: BbPluginApi) {
   function runtimeFor(repo: string): Runtime {
     let rt = runtimes.get(repo);
     if (!rt) {
-      const created: Runtime = { signal: controller.signal, etags: new Map(), liveKnown: false, pools: [], truncated: false, polledAt: null, stalls: [], defaultBranch: null, historyReadAt: 0, finished: new Set(), alertStreaks: new Map(),
+      const created: Runtime = { signal: controller.signal, etags: new Map(), liveKnown: false, pools: [], truncated: false, polledAt: null, stalls: [], defaultBranch: null, historyReadAt: 0, finished: new Set(), completed: new Map(), alertStreaks: new Map(),
         tracker: createIncidentTracker(() => created.incidents, (state) => { created.incidents = state; }) };
       runtimes.set(repo, rt = created);
     }
     return rt;
+  }
+  /** What the signals use from the stored run history. */
+  function applyHistory(rt: Runtime, history: RepositoryHistory) {
+    rt.defaultBranch = history.records.branch ?? history.metrics.ciInsights?.defaultBranch ?? null;
+    rt.catchUpBefore = history.catchUpBefore; rt.catchUpFrom = history.catchUpFrom;
+    if (history.metrics.ciInsights) {
+      rt.alerts = history.metrics.ciInsights.alerts;
+      rt.alertStreaks = new Map(rt.alerts.map((alert) => [alert.runId, alertStreak(history.records.runs, alert).map((run) => run.id)]));
+    }
   }
   async function loadIncidents(repo: string, rt: Runtime) {
     rt.incidents ??= await bb.storage.kv.get<Incidents>(`incidents:${repo}`);
@@ -846,7 +858,17 @@ export default async function plugin(bb: BbPluginApi) {
       rendered.push({ key: event.key, type: event.type, at: event.at, to, text: event.render(tests, event.problem && openProblems.has(event.problem) ? event.problem : undefined, messages) });
     }
     if (deploymentMode(values.observeDeployments) !== "all") state.pending = state.pending.filter((event) => event.type !== "deploy" || (deploymentMode(values.observeDeployments) === "failures" && !event.key.endsWith(":success")));
-    const messages = dispatch(state, rendered, global, config);
+    // A red line, held or just built, is not sent once its failure streak has ended. Judged on every stored run: rt.alerts follow the range the last load asked for.
+    const isRed = (line: Rendered) => line.type === "red";
+    const history = state.pending.some(isRed) || rendered.some(isRed) ? readHistory(repo, configuration(values)) : undefined;
+    let stands = (_line: Rendered) => true;
+    if (history?.metrics.ciInsights) {
+      const runs = history.records.runs, branch = history.records.branch ?? history.metrics.ciInsights.defaultBranch ?? null;
+      const open = new Set(summarizeCi(runs, branch).alerts.filter((alert) => alert.kind === "main").flatMap((alert) => alertStreak(runs, alert).map((run) => run.id)));
+      stands = (line) => !isRed(line) || open.has(Number(line.key.split(":")[1]));
+    }
+    state.pending = state.pending.filter(stands);
+    const messages = dispatch(state, rendered.filter(stands), global, config);
     // One line per marker (the announced marker is kept in the observer state, so it survives restarts): no counts, because late backfill batches would make a number wrong.
     const resume: { threadId: string; text: string }[] = [];
     if (catchUp > 0 && state.resumed !== catchUp) {
@@ -904,12 +926,7 @@ export default async function plugin(bb: BbPluginApi) {
         const history = !rt.backfill.enqueued || now - rt.historyReadAt >= 300_000 ? readHistory(repo, configuration(values)) : undefined;
         if (history) {
           rt.historyReadAt = now;
-          rt.defaultBranch = history.records.branch ?? history.metrics.ciInsights?.defaultBranch ?? null;
-          rt.catchUpBefore = history.catchUpBefore; rt.catchUpFrom = history.catchUpFrom;
-          if (history.metrics.ciInsights) {
-            rt.alerts = history.metrics.ciInsights.alerts;
-            rt.alertStreaks = new Map(rt.alerts.map((alert) => [alert.runId, alertStreak(history.records.runs, alert).map((run) => run.id)]));
-          }
+          applyHistory(rt, history);
           const stamp = `${history.checkedAt}:${days}`;
           // Runs stored before 0.2.0 lack head_sha and PR numbers; every job response carries its own head_sha, so they are still backfilled.
           if (rt.backfill.enqueued !== stamp) {
@@ -919,7 +936,9 @@ export default async function plugin(bb: BbPluginApi) {
           }
         }
         // Fast path: runs that just left the live poll are fetched (1 request each) and queued ahead of the backlog, so their jobs are stored by the step below.
-        await rt.backfill.run.resolveFinished(repo, rt.finished, signal);
+        await rt.backfill.run.resolveFinished(repo, rt.finished, signal, (run) => rt.completed.set(run.id, run));
+        // shortcut: the newest 1000 are kept; an older row has long been in the published history.
+        while (rt.completed.size > 1000) rt.completed.delete(rt.completed.keys().next().value!);
         const stepped = await rt.backfill.run.step(signal, flakeConfig);
         rt.backfill.status = stepped;
         rt.backfill.observed = true;

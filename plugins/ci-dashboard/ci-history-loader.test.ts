@@ -79,6 +79,28 @@ test("forced refresh reads a recent closed cell again before assembly", async ()
   } finally { await f.harness.lifecycle.dispose(); }
 });
 
+test("a finished run joins the history without a read of its cell, and never replaces a later attempt the listing holds", async () => {
+  const f = fixture(), store = f.store(), start = T0 - 4 * HOUR;
+  const world = { runs: [{ ...runAt(1, T0 - 2 * HOUR), run_attempt: 2 }] }, log: string[] = [];
+  const finished = new Map([
+    [1, { ...runAt(1, T0 - 2 * HOUR, "failure"), run_attempt: 1 }],
+    [2, runAt(2, T0 - 2 * HOUR, "failure")],
+    [3, runAt(3, start - HOUR)],
+  ]);
+  try {
+    const loader = createHistoryLoader({ repository: "acme/widgets", request: createListing(world, { log }), store, start, end: T0 - SETTLE, finished });
+    // The poll saw them finish after the cells were read.
+    const seen = [...finished];
+    finished.clear();
+    await loader.run();
+    for (const [id, row] of seen) finished.set(id, row);
+    const sends = log.length, rows = loader.assemble().rows;
+    expect(sorted(rows)).toEqual([1, 2]);
+    expect(rows.get(1)?.conclusion).toBe("success");
+    expect(log).toHaveLength(sends);
+  } finally { await f.harness.lifecycle.dispose(); }
+});
+
 test("the grid never depends on now: cells of one cycle are the cells of the next, and zones move by whole days only", () => {
   expect(splitPoint(0, 5000)).toBe(2000);
   expect(splitPoint(500, 1500)).toBeNull();

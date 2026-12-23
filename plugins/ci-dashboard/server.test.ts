@@ -2662,3 +2662,233 @@ test("observer catch-up: a pool stall is live data and still reaches the observe
     expect(lines.some((line) => /^Pool self-hosted stalled/.test(line))).toBe(true);
   } finally { await harness.lifecycle.dispose(); }
 });
+
+// --- a finished run enters the history at the next refresh, not at the recheck of its hour ---
+/** GitHub as it is around an hour boundary: the listing holds completed runs only, the live poll the rest; every run is on main. */
+function hourBoundary() {
+  type Row = { id: number; created_at: string; status: string; conclusion: string | null; workflow_id?: number; name?: string };
+  const world = { runs: [] as Row[], jobsHeld: null as Promise<void> | null, jobsAsked: 0 };
+  const row = (run: Row) => ({ workflow_id: 7, name: "CI", ...run, event: "push", head_branch: "main", head_sha: `sha${run.id}`, run_attempt: 1, pull_requests: [], run_started_at: run.created_at, updated_at: run.created_at });
+  const normal = fetchMock.getMockImplementation()!;
+  fetchMock.mockImplementation(async (input: string, options?: RequestInit) => {
+    const url = new URL(input), path = url.pathname.replace("/repos/acme/widgets", ""), status = url.searchParams.get("status");
+    const found = path.match(/^\/actions\/runs\/(\d+)(\/.*)?$/), run = found && world.runs.find((item) => item.id === Number(found[1]));
+    if (path === "/actions/runs") {
+      const [since, until] = url.searchParams.get("created")?.split("..").map(Date.parse) ?? [-Infinity, Infinity];
+      const listed = world.runs.filter((item) => status === "queued" || status === "in_progress" ? item.status === status : item.status === "completed" && Date.parse(item.created_at) >= since && Date.parse(item.created_at) <= until).map(row);
+      // With the rate limit headers the quota knows its budget and does not hold other requests behind the one in flight.
+      return Response.json({ total_count: listed.length, workflow_runs: listed }, { headers: { "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "4000", "x-ratelimit-reset": String(Date.parse("2026-10-20T18:00:00Z") / 1000) } });
+    }
+    if (run && !found![2]) return Response.json(row(run));
+    if (run && found![2] === "/jobs") return Response.json({ jobs: [] });
+    if (run && found![2] === "/attempts/1/jobs") {
+      world.jobsAsked++;
+      await world.jobsHeld;
+      return Response.json({ jobs: [doneRow(run.id * 10, "Unit tests", run.conclusion!, { completed_at: "2026-10-20T14:57:00Z" })] });
+    }
+    if (path.startsWith("/check-runs/")) return Response.json([]);
+    return normal(input, options);
+  });
+  const add = (id: number, time: string) => world.runs.push({ id, created_at: `2026-10-20T${time}Z`, status: "in_progress", conclusion: null });
+  const finish = (id: number, conclusion: string) => Object.assign(world.runs.find((item) => item.id === id)!, { status: "completed", conclusion });
+  return { world, add, finish };
+}
+const at = (time: string) => vi.setSystemTime(new Date(`2026-10-20T${time}Z`));
+const storedRuns = (bb: { storage: { database(): ReturnType<ReturnType<typeof createFakePluginHost>["bb"]["storage"]["database"]> } }) =>
+  (unpack((bb.storage.database().prepare("SELECT data FROM repository_history").get() as { data: Buffer }).data).records.runs as { id: number; conclusion: string }[]).map((run) => [run.id, run.conclusion]).sort();
+/** Listing reads of completed runs whose range touches the hour 14:00-15:00. */
+const hourReads = () => fetchMock.mock.calls.filter(([input]) => {
+  const url = new URL(input), created = url.searchParams.get("created");
+  if (url.searchParams.get("status") !== "completed" || !created) return false;
+  const [since, until] = created.split("..").map(Date.parse) as [number, number];
+  return since < Date.parse("2026-10-20T15:00:00Z") && until >= Date.parse("2026-10-20T14:00:00Z");
+}).length;
+async function onePass(harness: ReturnType<typeof signalsHost>["harness"]) {
+  const before = await updatedAt(harness), service = harness.behavior.runService("ci-signals");
+  await vi.waitFor(async () => expect(await updatedAt(harness)).not.toBe(before));
+  service.controller.abort(); await service.done;
+}
+
+test("runs that finish after their hour was read are in the history at the next refresh, without another read of that hour", async () => {
+  const { add, finish } = hourBoundary();
+  const { bb, harness } = signalsHost();
+  try {
+    at("15:05:00");
+    add(1, "14:53:00"); add(2, "14:54:00"); add(3, "14:55:00");
+    await plugin(bb);
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    expect(storedRuns(bb)).toEqual([]);
+    expect(hourReads()).toBeGreaterThan(0);
+    await onePass(harness);
+    at("15:08:00");
+    finish(1, "success"); finish(2, "failure");
+    await onePass(harness);
+    at("15:10:30");
+    fetchMock.mockClear();
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    // Run 3 is still going; the hour of all three is not read again (it is fresh until 16:05).
+    expect(storedRuns(bb)).toEqual([[1, "success"], [2, "failure"]]);
+    expect(hourReads()).toBe(0);
+    for (const [id, conclusion] of [[1, "success"], [2, "failure"]] as const) {
+      expect(JSON.parse(await harness.behavior.callAgentTool("ci_dashboard_metrics", { ref: `run:${id}` }) as string)).toMatchObject({ ref: `run:${id}`, facts: { conclusion } });
+    }
+    // The published history keeps them on the refreshes that follow.
+    at("15:16:00");
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    expect(storedRuns(bb)).toEqual([[1, "success"], [2, "failure"]]);
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("a passed run closes the failed default branch alert at the next refresh, and the red message is not sent after it", async () => {
+  const { world, add, finish } = hourBoundary();
+  const { bb, harness, send } = observerHost();
+  type Problems = { repositories: { problems: { id: string }[] }[] };
+  const problems = async () => ((await harness.behavior.callRpc("signals", null)) as Problems).repositories[0]!.problems.map((problem) => problem.id);
+  try {
+    at("14:55:00");
+    add(1, "14:50:00"); add(2, "14:53:00");
+    await plugin(bb);
+    await onePass(harness);
+    at("14:57:00");
+    finish(1, "failure");
+    at("15:05:00");
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    at("15:06:00");
+    finish(2, "success");
+    // This pass reads the history with the alert open, sees run 2 finished and then waits for the jobs of run 1; the refresh lands meanwhile.
+    let release!: () => void;
+    world.jobsHeld = new Promise<void>((resolve) => { release = resolve; });
+    const service = harness.behavior.runService("ci-signals");
+    await vi.waitFor(() => expect(world.jobsAsked).toBeGreaterThan(0));
+    expect(await problems()).toContain("run:main:1");
+    at("15:10:10");
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    expect(await problems()).not.toContain("run:main:1");
+    const before = await updatedAt(harness);
+    release();
+    await vi.waitFor(async () => expect(await updatedAt(harness)).not.toBe(before));
+    service.controller.abort(); await service.done;
+    at("15:11:30");
+    await onePass(harness);
+    expect(sentTo(send).filter((line) => /red on main/.test(line))).toEqual([]);
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("a run deleted on GitHub leaves the history once its hour is read again, although the live poll row was published", async () => {
+  const { world, add, finish } = hourBoundary();
+  const { bb, harness } = signalsHost();
+  try {
+    at("15:05:00");
+    add(1, "14:53:00"); add(2, "14:54:00");
+    await plugin(bb);
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    await onePass(harness);
+    at("15:08:00");
+    finish(1, "success"); finish(2, "failure");
+    await onePass(harness);
+    at("15:10:30");
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    expect(storedRuns(bb)).toEqual([[1, "success"], [2, "failure"]]);
+    world.runs.splice(1, 1);
+    // The hour is due for its recheck: it is read again right after this publication, and the next one follows the listing.
+    at("16:10:00");
+    fetchMock.mockClear();
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    await vi.waitFor(() => expect(hourReads()).toBeGreaterThan(0));
+    at("16:16:00");
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    expect(storedRuns(bb)).toEqual([[1, "success"]]);
+    at("16:22:00");
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    expect(storedRuns(bb)).toEqual([[1, "success"]]);
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("a red default branch line held for the digest is not sent once the branch is green; the other lines are", async () => {
+  const { world, add, finish } = hourBoundary();
+  const { bb, harness, send } = observerHost({ observerBatchMinutes: 30 });
+  try {
+    at("14:55:00");
+    add(1, "14:50:00"); add(2, "14:53:00"); add(3, "14:51:00");
+    Object.assign(world.runs[2]!, { workflow_id: 8, name: "Lint" });
+    await plugin(bb);
+    await onePass(harness);
+    at("14:57:00");
+    finish(1, "failure"); finish(3, "failure");
+    at("15:05:00");
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    at("15:06:00");
+    await onePass(harness);
+    expect(sentTo(send).filter((line) => /red on main/.test(line))).toEqual([]);
+    at("15:08:00");
+    finish(2, "success");
+    await onePass(harness);
+    at("15:10:10");
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    at("15:40:00");
+    await onePass(harness);
+    const lines = sentTo(send).filter((line) => /red on main/.test(line));
+    expect(lines).toEqual([expect.stringMatching(/^Lint red on main/)]);
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("a held red line survives a refresh of a past range that ends before the failure", async () => {
+  const { add, finish } = hourBoundary();
+  const { bb, harness, send } = observerHost({ observerBatchMinutes: 30 });
+  try {
+    at("14:55:00");
+    add(1, "14:50:00");
+    await plugin(bb);
+    await onePass(harness);
+    at("14:57:00");
+    finish(1, "failure");
+    at("15:05:00");
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    at("15:06:00");
+    await onePass(harness);
+    at("15:10:00");
+    await harness.behavior.callRpc("metrics", { start: "2026-10-17", end: "2026-10-18" });
+    at("15:12:00");
+    await onePass(harness);
+    at("15:14:00");
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    at("15:40:00");
+    await onePass(harness);
+    expect(sentTo(send).filter((line) => /red on main/.test(line))).toEqual([expect.stringMatching(/^CI red on main/)]);
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("a red line built while a green refresh lands is not sent", async () => {
+  const { world, add, finish } = hourBoundary();
+  const { bb, harness, send } = observerHost();
+  try {
+    at("14:55:00");
+    add(1, "14:50:00"); add(2, "14:53:00");
+    await plugin(bb);
+    await onePass(harness);
+    at("14:57:00");
+    finish(1, "failure");
+    at("15:05:00");
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    // The pass stores the failed jobs and is about to render the red line when a refresh publishes the green run.
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const respond = fetchMock.getMockImplementation()!;
+    let asked = 0;
+    fetchMock.mockImplementation(async (input: string, options?: RequestInit) => {
+      // Only the first one, the observer's own: the refresh asks for deployments too.
+      if (new URL(input).pathname.endsWith("/deployments") && asked++ === 0) await held;
+      return respond(input, options);
+    });
+    world.runs[1]!.status = "completed"; world.runs[1]!.conclusion = "success";
+    at("15:06:00");
+    const before = await updatedAt(harness), service = harness.behavior.runService("ci-signals");
+    await vi.waitFor(() => expect(asked).toBeGreaterThan(0));
+    at("15:10:10");
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    release();
+    await vi.waitFor(async () => expect(await updatedAt(harness)).not.toBe(before));
+    service.controller.abort(); await service.done;
+    expect(sentTo(send).filter((line) => /red on main/.test(line))).toEqual([]);
+  } finally { await harness.lifecycle.dispose(); }
+});
