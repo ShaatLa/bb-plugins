@@ -1,7 +1,7 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 
 import { mkdtemp, writeFile, chmod, readFile, readdir, rm, mkdir, stat, utimes, lutimes, symlink, realpath, truncate, readlink } from "node:fs/promises";
-import { openSync, closeSync } from "node:fs";
+import { openSync, closeSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { gzipSync, gunzipSync } from "node:zlib";
 import { createHash, randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -15,6 +15,10 @@ vi.setConfig({ testTimeout: 30000 });
 
 const dirs: string[] = [];
 afterEach(async () => { await reapFixtures(); for (const d of dirs.splice(0)) await rm(d, { recursive: true, force: true }); });
+// The wrapper keeps state under HOME, so no fixture here may launch it with the developer's: a fixture that sets none of its own inherits this one.
+const testHome = realpathSync(mkdtempSync(join(tmpdir(), "slots-local-home-")));
+process.env.HOME = testHome;
+afterAll(() => rmSync(testHome, { recursive: true, force: true }));
 
 // --- Fixture process harness: each slots-run.sh fixture owns one process group, and every group is reaped ---
 // The fixture runs under `launch` (its own detached group, registered before anything waits on it). Descendants that move
@@ -788,7 +792,7 @@ case "$1 $2" in
       *" --place local "*)
         if [ -n "$CLOCK_CONFIG" ]; then echo "use use-3 lease lease-4 renew 30 local-host host_local"
         else echo "use use-1 lease lease-2 renew 30 local-host host_local"; fi ;;
-      *) echo "use use-1 lease lease-2 renew 30 host host_example" ;;
+      *) echo "use \${ACQUIRE_USE:-use-1} lease lease-2 renew 30 host host_example" ;;
     esac ;;
   "slots done")
     case " $* " in *" --setup-error "*) [ -z "$DONE_ERROR_FAIL" ] || exit 2 ;; esac
@@ -920,6 +924,8 @@ esac
 async function world(setup: Record<string, string> = {}) {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "slots-return-"))); dirs.push(dir);
   const repo = join(dir, "repo"), home = join(dir, "home"), bin = join(dir, "bin");
+  // The home folder of the machine the wrapper runs on; "home" is that of the other machine.
+  const local = join(dir, "local-home"); await mkdir(local);
   await mkdir(join(repo, "pkg"), { recursive: true }); await mkdir(join(repo, "out"), { recursive: true }); await mkdir(home); await mkdir(bin);
   const git = (...args: string[]) => spawnSync("git", ["-C", repo, ...args], { encoding: "utf8" });
   git("init", "-q");
@@ -935,13 +941,13 @@ async function world(setup: Record<string, string> = {}) {
   for (const tool of ["rm", "rmdir", "mkdir"]) { await writeFile(join(bin, tool), `#!/bin/sh\n[ -z "$TRACE_FS" ] || printf '%s\\t%s\\t%s\\n' "$HOME" "${tool}" "$*" >> "$TRACE_FS"\nexec /bin/${tool} "$@"\n`); await chmod(join(bin, tool), 0o755); }
   await writeFile(join(bin, "trash"), `#!/bin/sh\nmkdir -p "${dir}/trash"; for a; do echo "$a" >> "${dir}/trashed"; mv "$a" "${dir}/trash/$(echo "$a" | tr / _)"; done\n`); await chmod(join(bin, "trash"), 0o755);
   const log = join(dir, "log");
-  const env = (extra: Record<string, string> = {}) => ({ ...process.env, PATH: `${bin}:${process.env.PATH}`, LOG: log, FAKE_HOME: home, REPO: repo, SLOTS_RUN_UPLOAD_DIR: dir,
+  const env = (extra: Record<string, string> = {}) => ({ ...process.env, HOME: local, PATH: `${bin}:${process.env.PATH}`, LOG: log, FAKE_HOME: home, REPO: repo, SLOTS_RUN_UPLOAD_DIR: dir,
     SLOTS_RUN_TRASH: join(bin, "trash"), SLOTS_RUN_TEST_STEP: "0.01", ...extra });
   const args = (command: string, options: string[] = []) => [join(import.meta.dirname, "slots-run.sh"), "--anywhere", ...options, "--est", "1m", "--job", "t", "--", "sh", "-c", command];
   const sh = (command: string, extra: Record<string, string> = {}) => runSh(args(command), { cwd: repo, encoding: "utf8", timeout: 60000, env: env(extra) });
   const start = (command: string, extra: Record<string, string> = {}) => launch(args(command), { cwd: repo, detached: true, env: env(extra), stdio: "ignore" });
   const key = createHash("sha1").update(repo).digest("hex").slice(0, 16);
-  return { dir, repo, home, key, args, env, mirror: join(home, ".bb-slots", "work", key), sh, start, log: () => readFile(log, "utf8"), read: (f: string) => readFile(join(repo, f), "utf8"), bin };
+  return { dir, repo, home, local, key, args, env, mirror: join(home, ".bb-slots", "work", key), sh, start, log: () => readFile(log, "utf8"), read: (f: string) => readFile(join(repo, f), "utf8"), bin };
 }
 const exists = (p: string) => stat(p).then(() => true, () => false);
 /** Every file the fake machine still holds in its result folders (~/.bb-slots/returns/<attempt>/...), as "<attempt>/<name>". */
@@ -950,6 +956,12 @@ const returnFiles = async (w: { home: string }) => {
   for (const a of await readdir(root).catch(() => [] as string[])) for (const f of await readdir(join(root, a)).catch(() => [] as string[])) out.push(`${a}/${f}`);
   return out;
 };
+/** The return state files of remote runs on this machine, by run id. */
+const returnStates = async (w: { local: string }) => {
+  const root = join(w.local, ".bb-slots", "return-state");
+  return Object.fromEntries(await Promise.all((await readdir(root).catch(() => [] as string[])).map(async f => [f, await readFile(join(root, f), "utf8")] as const)));
+};
+const unreturned = async (w: { home: string }) => (await readdir(join(w.home, ".bb-slots", "work"))).filter(f => f.includes(".unreturned."));
 const waitFor = async (p: string, tries = 1000) => { for (let i = 0; i < tries; i++) { if (await exists(p)) return; await sleep(10); } throw new Error("timeout waiting for " + p); };
 const exited = (c: ReturnType<typeof spawn>) => new Promise<number | null>(resolve => { if (c.exitCode !== null) resolve(c.exitCode); else c.once("exit", resolve); });
 
@@ -3412,23 +3424,107 @@ it("sweeps transfer folders, result folders and old-protocol sets only when thei
     "bb-slots-term_iiiiiiiiii.b64", "bb-slots-u-term_bbbbbbbbbb", "bb-slots-u-term_cccccccccc", "bb-slots-u-term_dddddddddd", "bb-slots-u-term_eeeeeeeeee"]);
   expect(await left(rd)).toEqual(["term_cccccccccc", "term_kkkkkkkkkk"]); expect(await readFile(join(outside, "k"), "utf8")).toBe("k");
 });
+it("keeps the return state private to this account under an open umask", async () => {
+  const w = await world();
+  const r = await runSh(["-c", 'umask 022; exec sh "$0" "$@"', ...w.args("true")], { cwd: w.repo, encoding: "utf8", env: w.env() });
+  expect(r.status).toBe(0);
+  const root = join(w.local, ".bb-slots", "return-state"), [file] = await readdir(root);
+  expect((await stat(root)).mode & 0o777).toBe(0o700);
+  expect((await stat(join(root, file!))).mode & 0o777).toBe(0o600);
+});
 it("marks a run's files unreturned until the return is complete, and warns at the next run while the marker lives", async () => {
   const w = await world(), work = join(w.home, ".bb-slots", "work");
   const first = await w.sh('mkdir -p out; echo hi > out/x.txt; ls "$HOME/.bb-slots/work"');
   expect(first.status).toBe(0); expect(first.stdout).toContain(`${w.key}.unreturned.`); // there while the command runs
   expect((await readdir(work)).filter(f => f.includes(".unreturned."))).toEqual([]); expect(await returnFiles(w)).toEqual([]); // complete: marker and result folder are gone
   expect(await w.read("out/x.txt")).toBe("hi\n");
+  const [done] = Object.values(await returnStates(w));
+  expect(done).toMatch(new RegExp(`^pid=[0-9]+\nuse=use-1\nkey=${w.key}\nhost=host_example\nresult=complete\n$`));
   // A local edit during the return keeps part of it back: the marker and the result folder stay.
   const partial = await w.sh("echo changed > edit.txt", { SLOTS_RUN_TEST_AT_place: 'echo created > "$REPO/edit.txt"' });
   expect(partial.stderr).toContain("kept your local version of: edit.txt"); expect(partial.stderr).toContain("stays in ~/.bb-slots/returns/term_");
   const marks = (await readdir(work)).filter(f => f.includes(".unreturned.")); expect(marks).toHaveLength(1);
   expect((await returnFiles(w)).some(f => f.endsWith("/ret.meta"))).toBe(true);
-  expect(await readFile(join(work, marks[0]!), "utf8")).toMatch(/^attempt=term_[a-z0-9]{10}\nreturns=.*\.bb-slots\/returns\/term_[a-z0-9]{10}\n$/);
+  const marker = await readFile(join(work, marks[0]!), "utf8");
+  expect(marker).toMatch(/^attempt=term_[a-z0-9]{10}\nreturns=.*\.bb-slots\/returns\/term_[a-z0-9]{10}\nuse=use-1\n$/);
+  const term = marker.match(/^attempt=(term_[a-z0-9]{10})$/m)![1]!;
+  expect((await returnStates(w))[term]).toMatch(/\nresult=partial\nkept="edit\.txt"\n$/); // readable after the wrapper exited
   const next = await w.sh("echo again");
-  expect(next.stdout).toContain("did not confirm that its files came back"); expect(next.stdout).toContain(".bb-slots/returns/term_");
+  expect(next.stdout).toContain(`(use=use-1, run ${term}) did not confirm that its files came back`); expect(next.stdout).toContain(".bb-slots/returns/term_");
   await agedBy(join(work, marks[0]!), 9); // expired: neither a warning nor a marker is left
   const later = await w.sh("echo later");
   expect(later.stdout).not.toContain("did not confirm"); expect((await readdir(work)).filter(f => f.includes(".unreturned."))).toEqual([]);
+}, 60000);
+it.each([
+  ["a result part that cannot be read", { READ_FAIL: "1" }, "part-missing"],
+  ["a marker that cannot be removed", { REMOVE_FAIL: "1" }, "marker-left"],
+  ["an interrupt during the apply", { SLOTS_RUN_TEST_AT_placed: "kill -INT $(ps -o ppid= -p $PPID)" }, "interrupted"],
+])("keeps why a return did not finish after the wrapper exited: %s", async (_name, extra, result) => {
+  const w = await world();
+  await w.sh("mkdir -p out; echo remote > out/x.txt", extra);
+  expect(Object.values(await returnStates(w))).toEqual([expect.stringContaining(`\nresult=${result}\n`)]);
+  expect(await unreturned(w)).toHaveLength(1);
+}, 60000);
+it("counts kept files and deletions that already hold what came back as returned", async () => {
+  const w = await world();
+  const r = await w.sh('echo new > edit.txt; rm pkg/a.txt; echo new > "$REPO/edit.txt"; rm "$REPO/pkg/a.txt"');
+  expect(r.status, r.stderr).toBe(0); expect(r.stderr).not.toContain("kept your local version");
+  expect(await unreturned(w)).toEqual([]); expect(await returnFiles(w)).toEqual([]);
+  expect(Object.values(await returnStates(w))).toEqual([expect.stringMatching(/\nresult=complete\n$/)]);
+  expect((await w.sh("echo again")).stdout).not.toContain("did not confirm");
+}, 60000);
+it("names every kept path of a very large return", async () => {
+  const root = await mkdtemp(join(tmpdir(), "slots-apply-")); dirs.push(root);
+  // One kept deletion announced many times stands in for a large generated tree: nothing here may pass one argument per path.
+  const count = 150_000, deleted = Buffer.from("a\0".repeat(count)), at = (f: string) => join(root, f);
+  await writeFile(at("a"), "mine"); await writeFile(at("base.json"), "{}"); await writeFile(at("files"), "a\n"); await writeFile(at("del"), deleted.toString("base64"));
+  const r = spawnSync("node", ["-e", await embeddedScript("APPLY_JS"), root, at("base.json"), at("files"), at("del"), "0", String(deleted.length), String(count), String(deleted.length), "machine", "mirror"],
+    { encoding: "utf8", env: { ...process.env, SLOTS_RUN_APPLY_RESULT: at("result"), SLOTS_RUN_APPLY_NAMES: at("names") } });
+  expect(r.status, r.stderr).toBe(0);
+  expect(await readFile(at("result"), "utf8")).toBe("partial");
+  expect((await readFile(at("names"), "utf8")).split("\n")).toHaveLength(count + 1);
+}, 60000);
+it.each([
+  ["an executable bit set here", 'echo new > edit.txt; echo new > "$REPO/edit.txt"; chmod 755 "$REPO/edit.txt"'],
+  ["a private mode there", 'echo new > edit.txt; chmod 600 edit.txt; echo new > "$REPO/edit.txt"; chmod 644 "$REPO/edit.txt"'],
+])("keeps the same bytes with another mode as not returned: %s", async (_name, command) => {
+  const w = await world(), r = await w.sh(command);
+  expect(r.stderr).toContain("kept your local version of: edit.txt");
+  expect(await unreturned(w)).toHaveLength(1); expect((await returnFiles(w)).some(f => f.endsWith("/ret.meta"))).toBe(true);
+}, 60000);
+it("a second run of the worktree while the first return is being applied leaves no false marker and says the first is still returning", async () => {
+  const w = await world(), held = join(w.dir, "held"), go = join(w.dir, "go"), command = "mkdir -p out; echo same > out/x.txt";
+  // The first apply stops just before it puts the file in place; the second run returns the same bytes there meanwhile.
+  const hold = `: > '${held}'; i=0; while [ ! -e '${go}' ] && [ $i -lt 6000 ]; do sleep 0.01; i=$((i + 1)); done`;
+  const first = launch(w.args(command), { cwd: w.repo, detached: true, env: w.env({ SLOTS_RUN_TEST_AT_place: hold }) });
+  const result = exited(first);
+  try {
+    await waitFor(held);
+    const second = await w.sh(command, { ACQUIRE_USE: "use-2" });
+    expect(second.status, second.stderr).toBe(0);
+    expect(second.stdout).toMatch(/slots-run: the result of use=use-1 \(run term_[a-z0-9]{10}\) is still returning, nothing is lost/);
+    expect(second.stdout).not.toContain("did not confirm");
+    await writeFile(go, "");
+    expect(await result).toBe(0);
+  } finally { if (first.exitCode === null && first.signalCode === null) process.kill(-first.pid!, "SIGKILL"); }
+  expect(await w.read("out/x.txt")).toBe("same\n");
+  expect(await unreturned(w)).toEqual([]); expect(await returnFiles(w)).toEqual([]);
+}, 90000);
+it.each([
+  ["has returned it", "pid=1\nresult=complete\n", /use=use-7 \(run term_abcdefghij\) has since come back, nothing is lost/],
+  ["was killed", "pid=GONE\n", /\(use=use-7, run term_abcdefghij\) did not confirm/],
+  ["ended with a part kept", "pid=1\nresult=partial\n", /\(use=use-7, run term_abcdefghij\) did not confirm/],
+  ["is not of this machine", undefined, /\(use=use-7, run term_abcdefghij\) did not confirm/],
+])("words the warning about an earlier run by its state here: the wrapper %s", async (_name, state, expected) => {
+  const w = await world(), work = join(w.home, ".bb-slots", "work"), term = "term_abcdefghij";
+  const result = join(w.home, ".bb-slots", "returns", term), states = join(w.local, ".bb-slots", "return-state");
+  await mkdir(work, { recursive: true }); await mkdir(result, { recursive: true }); await mkdir(states, { recursive: true });
+  await writeFile(join(result, "ret.meta"), "status=none\n");
+  await writeFile(join(work, `${w.key}.unreturned.test`), `attempt=${term}\nuse=use-7\n`);
+  // GONE: the pid of a process that has already ended.
+  if (state) await writeFile(join(states, term), state.replace("GONE", String(spawnSync("true").pid)));
+  const r = await w.sh("echo again");
+  expect(r.status, r.stderr).toBe(0); expect(r.stdout).toMatch(expected);
 }, 60000);
 it("does not start the command when the transfer budget ran out before the launch, and runs it locally", async () => {
   const w = await world(), clock = join(w.dir, "clock"); await writeFile(clock, "1000000");
@@ -3934,7 +4030,7 @@ it("does not refresh a mirror that holds the only copy of an earlier run's files
   expect(second.stderr).toContain("retrying locally");
   expect(second.stderr).toContain("on host_example:"); expect(second.stderr).toContain("bb slots mirror recover --host host_example --worktree");
   expect(second.stdout).toContain(`~/.bb-slots/work/${w.key}`);
-  expect(second.stdout).toMatch(/~\/\.bb-slots\/returns\/term_[a-z0-9]{10}; cause: result over the limit/);
+  expect(second.stdout).toMatch(/~\/\.bb-slots\/returns\/term_[a-z0-9]{10}; cause: result over the limit; use=use-1, run term_[a-z0-9]{10}/);
   expect(await readFile(join(w.mirror, "newfile.txt"), "utf8")).toBe("remote-content-over-ten\n"); // the only copy is still there
   expect((await readdir(work)).filter(f => f.includes(".unreturned."))).toEqual(marks);
   await rm(join(work, marks[0]!)); // recovered: the next run refreshes the mirror as usual

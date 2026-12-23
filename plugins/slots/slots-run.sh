@@ -6,6 +6,7 @@ use= loop= cleaned= acquire_pid= acquire_signalled= mirror_loop=
 cleanup() {
   [ -n "$cleaned" ] && return
   cleaned=1
+  return_state_close
   [ -z "$mirror_loop" ] || stop_mirror_watch
   if [ -n "${hp:-}" ]; then
     pkill -P "$hp" 2>/dev/null || :; kill "$hp" 2>/dev/null || :; wait "$hp" 2>/dev/null || :; hp=
@@ -29,6 +30,42 @@ cleanup() {
   fi
   if [ -n "${tmp_name:-}" ] && [ -n "${perl:-}" ]; then "$perl" -e "$PL" tmprm "$HOME/.bb-slots/tmp" "$tmp_name" >/dev/null 2>&1 || :; fi
   rm -rf "$dir"
+}
+# The state of a remote run's return, kept on this machine in ~/.bb-slots/return-state/<term>: a later run reads it, and so does whoever
+# looks into a leftover marker. rs_result is what the end of the run appends. Writing never fails the run and prints nothing. It names files
+# of the other machine, so only this account may read it.
+return_state_open() {
+  rs_file= rs_result=not-started
+  [ -n "${HOME:-}" ] || return 0
+  rs_dir=$HOME/.bb-slots/return-state
+  (umask 077; mkdir -p "$rs_dir") 2>/dev/null || return 0
+  find "$rs_dir" -maxdepth 1 -type f -mtime +7 -exec rm -f {} + >/dev/null 2>&1
+  rs_file=$rs_dir/$term
+  (umask 077; printf 'pid=%s\nuse=%s\nkey=%s\nhost=%s\n' "$$" "$use" "$key" "$host" >"$rs_file") 2>/dev/null || rs_file=
+}
+return_state_close() {
+  [ -n "${rs_file:-}" ] || return 0
+  # What was already applied stays the answer; anything else an interrupt cut short is an interrupt.
+  case $rs_result in complete|marker-left|partial) ;; *) [ -z "$interrupted" ] || rs_result=interrupted ;; esac
+  { printf 'result=%s\n' "$rs_result"; [ "$rs_result" != partial ] || cat "$dir/apply-names"; } 2>/dev/null >>"$rs_file"
+}
+# An earlier run's warning in the captured output is reworded when its state file on this machine says that its wrapper is still returning the
+# result or has returned it. Anything else (another machine, an older wrapper, an abandoned run) keeps the warning.
+calm_returns() {
+  [ -n "${HOME:-}" ] || return 0
+  for cr_term in $(LC_ALL=C sed -n 's/^slots-run: an earlier run from this worktree on this machine (use[^,)]*, run \(term_[a-z0-9]*\)) did not confirm .*/\1/p' "$dir/out"); do
+    cr_file=$HOME/.bb-slots/return-state/$cr_term
+    [ -f "$cr_file" ] || continue
+    case $(sed -n 's/^result=//p' "$cr_file" 2>/dev/null) in
+      complete) cr_text='has since come back' ;;
+      "") cr_pid=$(sed -n 's/^pid=//p' "$cr_file" 2>/dev/null)
+        case ${cr_pid:-x} in *[!0-9]*) continue ;; esac
+        kill -0 "$cr_pid" 2>/dev/null || continue
+        cr_text='is still returning' ;;
+      *) continue ;;
+    esac
+    LC_ALL=C sed "s/^slots-run: an earlier run from this worktree on this machine (\(use[^,)]*\), run $cr_term) did not confirm .*/slots-run: the result of \1 (run $cr_term) $cr_text, nothing is lost/" "$dir/out" >"$dir/out.clean" && mv "$dir/out.clean" "$dir/out"
+  done
 }
 # finish_use <outcome> <setup step or empty> [max waits of $interval]: one `done` for the use. If the call that names a setup step
 # fails, retry without the error and then without the step for older Slots; a timed-out done is not repeated.
@@ -1407,6 +1444,9 @@ expired() { [ "$(rnow)" -ge "$updead" ]; }
 # The upload must be complete (the control file is written last) and no part older than the wrapper allows.
 setup_step=upload
 [ -f "$updir/ready" ] || fail "the upload to this machine is not complete"
+# The control file holds the use id of the wrapper (an older one wrote another word); the unreturned marker names it.
+wu=$(cat "$updir/ready" 2>/dev/null)
+case $wu in use-*[!0-9]*) wu= ;; use-[0-9]*) ;; *) wu= ;; esac
 if [ "$upload_parts" -gt 0 ]; then
   part=1
   while [ "$part" -le "$upload_parts" ]; do [ -f "$upload.part.$part" ] || fail "an upload part is missing on this machine"; part=$((part + 1)); done
@@ -1467,6 +1507,9 @@ for u in "$m".unreturned.*; do
   [ -f "$u" ] || continue
   if [ -n "$(find "$u" -maxdepth 0 -mtime +7 2>/dev/null)" ]; then rm -f "$u"; continue; fi
   ua=$("$perl" -e "$pl" marker "$u" 2>/dev/null) || ua=
+  uu=$(LC_ALL=C sed -n "s/^use=\(use-[0-9][0-9]*\)$/\1/p" "$u" 2>/dev/null | head -n 1)
+  if [ -n "$uu" ]; then uname="use=$uu"; else uname="use unknown"; fi
+  uname="$uname, run ${ua:-unknown}"
   ustate=missing
   case $ua in
     term_[a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9])
@@ -1501,9 +1544,9 @@ for u in "$m".unreturned.*; do
       esac
       result="no result folder recorded"
       [ -z "$ua" ] || result="~/.bb-slots/returns/$ua"
-      fail "an earlier run from this worktree on this machine left files that exist only in the mirror ~/.bb-slots/work/${m##*/}; result: $result; cause: $cause" ;;
+      fail "an earlier run from this worktree on this machine left files that exist only in the mirror ~/.bb-slots/work/${m##*/}; result: $result; cause: $cause; $uname" ;;
   esac
-  echo "slots-run: an earlier run from this worktree on this machine did not confirm that its files came back; they may be in $HOME/.bb-slots/returns/$ua or in the mirror $m, which this run refreshes; remove $u after recovering them" >&2
+  echo "slots-run: an earlier run from this worktree on this machine ($uname) did not confirm that its files came back; they may be in $HOME/.bb-slots/returns/$ua or in the mirror $m, which this run refreshes; remove $u after recovering them" >&2
 done
 mkdir -p "$m" || fail "cannot create $m"
 trap "fail \"stopped while preparing the mirror\"" HUP INT TERM
@@ -1628,7 +1671,7 @@ setup_step=
 # The marker is the protection of those files: no marker, no command.
 setup_step=mirror-init
 ! expired || fail "the transfer budget of this attempt ended before the command could start"
-{ [ ! -L "$mark" ] && printf "attempt=%s\nreturns=%s\n" "$attempt" "$retdir" >"$mark"; } 2>/dev/null || { rm -f "$mark"; fail "could not record the unreturned marker $mark"; }
+{ [ ! -L "$mark" ] && printf "attempt=%s\nreturns=%s\n" "$attempt" "$retdir" >"$mark" && { [ -z "$wu" ] || printf "use=%s\n" "$wu" >>"$mark"; }; } 2>/dev/null || { rm -f "$mark"; fail "could not record the unreturned marker $mark"; }
 setup_step=
 # The mirror may stop matching its hash while the command runs; the hash comes back only if no uploaded file changed.
 rm -f "$m.hash"
@@ -2451,9 +2494,20 @@ for(const rel of deleted){
     finally{try{fs.rmdirSync(dir)}catch{}}
   }catch{skippedDel.push(rel)}
 }
+// What stayed local but already holds exactly what came back counts as returned: a file or link with the same kind, content and permission
+// bits, or a deletion whose path is gone.
+const identical=rel=>{try{
+  if(parents(rel,false)!=="ok")return false;
+  const abs=path.join(root,rel),e=entries.get(rel);
+  if(!e)return cur(abs)===null;
+  const st=fs.lstatSync(abs);
+  if(e.kind==="l")return st.isSymbolicLink()&&fs.readlinkSync(abs)===e.link;
+  return st.isFile()&&(st.mode&0o777)===e.mode&&fs.readFileSync(abs).equals(e.data);
+}catch{return false}};
+const stayed=kept.filter(rel=>!identical(rel));
 const out=[];
 if(written.length)out.push("brought back "+written.length+" file"+(written.length===1?"":"s")+" from "+machine);
-if(kept.length)out.push("kept your local version of: "+list(kept));
+if(stayed.length)out.push("kept your local version of: "+list(stayed));
 // Outputs that could not be written here stay in the returned set on the other machine, which it keeps for 8 days.
 if(skipped.length)out.push("not applied: "+list(skipped)+" (the new content stays on "+machine+" in "+mirror+" for 8 days)");
 if(skippedDel.length)out.push("not applied: "+list(skippedDel)+" (deletion not done here)");
@@ -2461,8 +2515,12 @@ if(trashed.length)out.push("moved to Trash: "+list(trashed));
 if(saved.length)out.push("your changed copy was left beside the original of: "+list(saved));
 if(out.length)console.error("slots-run: "+out.join("; "));
 // The machine-readable answer the wrapper needs before it lets the other machine drop the result files: everything was applied.
-// Complete only when every announced entry and every announced deletion was done here.
-const whole=!kept.length&&!skipped.length&&!skippedDel.length&&written.length===entries.size&&trashed.length===deleted.length;
+// Complete only when nothing of the announced entries and deletions is left undone here.
+const whole=!stayed.length&&!skipped.length&&!skippedDel.length;
+if(process.env.SLOTS_RUN_APPLY_NAMES&&!whole){
+  const line=(label,a)=>a.map(n=>label+"="+JSON.stringify(n)+"\n").join("");
+  try{fs.writeFileSync(process.env.SLOTS_RUN_APPLY_NAMES,line("kept",stayed)+line("skipped",skipped)+line("skipped-deletion",skippedDel))}catch{}
+}
 if(process.env.SLOTS_RUN_APPLY_RESULT){try{fs.writeFileSync(process.env.SLOTS_RUN_APPLY_RESULT,whole?"complete":"partial")}catch{}}
 '
 # An interrupted wrapper stops reading and applying and leaves everything on the other machine, in every placement.
@@ -2500,9 +2558,11 @@ bring_back() {
   # bb file paths must be absolute, so ask the machine for its home folder first.
   : >"$dir/home.now"; : >"$dir/home.ended"; : >"$dir/home.link"; probe_local=$(now)
   if ! rhome=$(remote_home); then
+    rs_result=remote-home
     echo "slots-run: files written on ${name:-$host} may not have come back; look in $recover and ~/.bb-slots/work/$key there (kept 8 days)" >&2; input_after unknown; return
   fi
   if [ "$(cat "$dir/home.link" 2>/dev/null)" = linked ]; then
+    rs_result=remote-home
     echo "slots-run: ~/.bb-slots on ${name:-$host} is or goes through a link, so nothing was read or removed there; the files written there may not have come back: look in $recover and ~/.bb-slots/work/$key (kept 8 days)" >&2; input_after unknown; return
   fi
   # The 30 minutes count from the end of the run as the runner stamped it, on the clock of that machine, which also told the time at this probe:
@@ -2511,16 +2571,19 @@ bring_back() {
   ret_cutoff "$(cat "$dir/home.ended" 2>/dev/null)"
   if [ "$(now)" -ge "$ret_deadline" ]; then
     [ "$(now)" -lt "$ret_deadline" ] || ret_late=1
+    rs_result=deadline
     echo "slots-run: files written on ${name:-$host} may not have come back${ret_late:+ within 30 minutes}; look in $recover and ~/.bb-slots/work/$key there (kept 8 days)" >&2; input_after unknown; return
   fi
   ret=$rhome/.bb-slots/returns/$term/ret
   if ! ret_read "$ret.meta" "$dir/meta" || [ "$(sed -n 's/^nonce=//p' "$dir/meta")" != "$nonce" ]; then
+    rs_result=meta-unreadable; [ -z "$ret_late" ] || rs_result=deadline
     echo "slots-run: files written on ${name:-$host} may not have come back${ret_late:+ within 30 minutes}; look in $recover and ~/.bb-slots/work/$key there (kept 8 days)" >&2; input_after unknown; return
   fi
   input_after "$(sed -n 's/^input=//p' "$dir/meta")"
   # The summary has the same stamp; it settles the cutoff when the probe could not read it.
   ret_cutoff "$(sed -n 's/^ended=//p' "$dir/meta")"
   if [ "$(now)" -ge "$ret_deadline" ]; then
+    rs_result=deadline
     echo "slots-run: files written on ${name:-$host} may not have come back within 30 minutes; look in $recover and ~/.bb-slots/work/$key there (kept 8 days)" >&2; return
   fi
   if return_interrupted; then return; fi
@@ -2533,34 +2596,36 @@ bring_back() {
     none)
       # Nothing changed is a claim about the counts too: any announced entry, byte or deletion makes it unverifiable, and the copies stay.
       if [ "$rcount" = 0 ] && [ "$rbytes" = 0 ] && [ "$rdelcount" = 0 ] && [ "$rdelbytes" = 0 ]; then complete=1
-      else echo "slots-run: the result of ${name:-$host} says nothing changed but announces files; they stay in $recover there (kept 8 days)" >&2; fi ;;
-    skipped) echo "slots-run: files written on ${name:-$host} were not brought back: $rbytes bytes is over SLOTS_RUN_RETURN_MAX; they stay in ~/.bb-slots/work/$key there, and the result folder is $recover (kept 8 days)" >&2 ;;
+      else rs_result=rejected; echo "slots-run: the result of ${name:-$host} says nothing changed but announces files; they stay in $recover there (kept 8 days)" >&2; fi ;;
+    skipped) rs_result=over-limit; echo "slots-run: files written on ${name:-$host} were not brought back: $rbytes bytes is over SLOTS_RUN_RETURN_MAX; they stay in ~/.bb-slots/work/$key there, and the result folder is $recover (kept 8 days)" >&2 ;;
     packed)
       for rv in "$rcount" "$rbytes" "$rparts" "$rdelcount" "$rdelbytes" "$rdel"; do
         case ${rv:-x} in *[!0-9]*) keep=1 ;; esac
       done
+      [ -z "$keep" ] || rs_result=meta-unreadable
       [ -z "$keep" ] || echo "slots-run: the file list from ${name:-$host} is unreadable; files stay in $recover there" >&2
-      if [ -z "$keep" ] && [ ! -s "$dir/base.json" ]; then keep=1; echo "slots-run: could not record this worktree before the run; files written on ${name:-$host} stay in $recover there" >&2; fi
+      if [ -z "$keep" ] && [ ! -s "$dir/base.json" ]; then keep=1; rs_result=no-baseline; echo "slots-run: could not record this worktree before the run; files written on ${name:-$host} stay in $recover there" >&2; fi
       if [ -z "$keep" ]; then
-        if [ "$rdel" = 1 ] && ! ret_read "$ret.del" "$dir/del"; then keep=1; fi
+        if [ "$rdel" = 1 ] && ! ret_read "$ret.del" "$dir/del"; then keep=1; rs_result=part-missing; fi
         set --; i=1
         while [ -z "$keep" ] && [ "$i" -le "$rparts" ]; do
           if return_interrupted; then return; fi
-          ret_read "$ret.$i" "$dir/p$i" || { keep=1; break; }
+          ret_read "$ret.$i" "$dir/p$i" || { keep=1; rs_result=part-missing; break; }
           set -- "$@" "$dir/p$i"; i=$((i + 1))
         done
         if return_interrupted; then return; fi
         [ -n "$keep" ] || [ "$(now)" -lt "$ret_deadline" ] || { keep=1; ret_late=1; }
+        [ -z "$ret_late" ] || rs_result=deadline
         if [ -n "$keep" ]; then echo "slots-run: could not read the files written on ${name:-$host}${ret_late:+ within 30 minutes}; they stay in $recover there (kept 8 days)" >&2
         else
           rm -f "$dir/apply-result"
-          SLOTS_RUN_APPLY_DEADLINE=$ret_deadline SLOTS_RUN_APPLY_RESULT=$dir/apply-result node -e "$APPLY_JS" "$root" "$dir/base.json" "$dir/files" "$dir/del" "$rcount" "$rbytes" "$rdelcount" "$rdelbytes" "${name:-$host}" "$recover" "$@" || { keep=1; echo "slots-run: files from ${name:-$host} stay in $recover there" >&2; }
-          [ -n "$keep" ] || [ "$(cat "$dir/apply-result" 2>/dev/null)" != complete ] || complete=1
+          SLOTS_RUN_APPLY_DEADLINE=$ret_deadline SLOTS_RUN_APPLY_RESULT=$dir/apply-result SLOTS_RUN_APPLY_NAMES=$dir/apply-names node -e "$APPLY_JS" "$root" "$dir/base.json" "$dir/files" "$dir/del" "$rcount" "$rbytes" "$rdelcount" "$rdelbytes" "${name:-$host}" "$recover" "$@" || { keep=1; rs_result=rejected; echo "slots-run: files from ${name:-$host} stay in $recover there" >&2; }
+          [ -n "$keep" ] || case $(cat "$dir/apply-result" 2>/dev/null) in complete) complete=1 ;; late) rs_result=deadline ;; *) rs_result=partial ;; esac
           # Whatever was not applied (a kept local version, a skipped file or deletion) is still in the result folder there.
           [ -n "$keep" ] || [ -n "$complete" ] || [ "$(cat "$dir/apply-result" 2>/dev/null)" = late ] || echo "slots-run: what was not applied from ${name:-$host} stays in $recover there (kept 8 days; the README, \"Cleanup on the other machine\", says how to unpack it)" >&2
         fi
       fi ;;
-    *) echo "slots-run: files written on ${name:-$host} were not brought back (packing failed); they stay in ~/.bb-slots/work/$key there, and the result folder is $recover (kept 8 days)" >&2 ;;
+    *) rs_result=pack-failed; echo "slots-run: files written on ${name:-$host} were not brought back (packing failed); they stay in ~/.bb-slots/work/$key there, and the result folder is $recover (kept 8 days)" >&2 ;;
   esac
   [ -n "$complete" ] || return
   # The files are applied; an interrupted wrapper leaves the copies on the other machine, which expire there after 8 days. The marker goes
@@ -2569,8 +2634,10 @@ bring_back() {
   # The result folder goes only after the marker that points at it is confirmed gone; otherwise the marker would outlive what it names and the next
   # run of this worktree would take it for files that exist only in the mirror.
   if ! bounded_for 60 bb file remove --yes --host "$host" "$rhome/.bb-slots/work/$key.unreturned.$nonce" >/dev/null 2>&1; then
+    rs_result=marker-left
     echo "slots-run: the files from ${name:-$host} are applied here, but the unreturned marker on that machine could not be removed; the copies stay in $recover (kept 8 days) and the marker ~/.bb-slots/work/$key.unreturned.$nonce there goes with them" >&2; return
   fi
+  rs_result=complete
   if [ -n "$interrupted" ]; then echo "slots-run: the files from ${name:-$host} are applied here, but the copies in $recover on that machine were not removed (kept 8 days)" >&2; return; fi
   bounded_for 60 bb file remove --yes --recursive --host "$host" "$rhome/.bb-slots/returns/$term" >/dev/null 2>&1 ||
     echo "slots-run: the files from ${name:-$host} are applied here; the copies in $recover on that machine could not be removed and expire there after 8 days" >&2
@@ -3064,6 +3131,7 @@ remote_prepare() {
   term=term_$term
   # Deleted tracked files are left out; the mirror drops them through its manifest.
   [ -z "$gitmode" ] || key=$key-git
+  return_state_open
   capture_scratch() {
     rm -rf "$dir/files" "$dir/files0" "$dir/worktree-files" "$dir/raw1" "$dir/raw2" "$dir/status0" "$dir/status2" "$dir/paths" "$dir/ignored" "$dir/revisions" "$dir/reachable" "$dir/tree-objects" "$dir/index-objects" "$dir/base.json" "$dir/include-stage" "$dir/include-files" "$dir/include-files0" "$dir/upload.tar" "$dir/upload.gz" "$dir"/upload.part.* "$dir/.git"
   }
@@ -3220,6 +3288,7 @@ take_marks() {
   tm_since=$(LC_ALL=C sed -n "s/^slots-run mirror-wait $nonce \([0-9][0-9]*\).*/\1/p" "$dir/out" | head -n 1)
   [ -z "$tm_since" ] || [ -f "$dir/mirror-noticed" ] || mirror_notice "$tm_since"
   LC_ALL=C sed "/^slots-run mirror-wait $nonce /d; /^slots-run mirror-locked $nonce/d" "$dir/out" >"$dir/out.clean" && mv "$dir/out.clean" "$dir/out"
+  calm_returns
 }
 remote_exec() {
   # The transfer budget starts when the transfer does, after the archive was built and checked.
@@ -3245,7 +3314,7 @@ remote_exec() {
   fi
   upload_archive "$dir/upload.tar"
   upload_rc=$?
-  if [ "$upload_rc" -eq 0 ]; then printf ready | upload_write "$updir/ready"; upload_rc=$?; fi
+  if [ "$upload_rc" -eq 0 ]; then printf %s "$use" | upload_write "$updir/ready"; upload_rc=$?; fi
   if [ "$upload_rc" -eq 0 ] && [ "$(now)" -ge "$up_deadline" ]; then echo "the transfer took longer than $((up_limit / 60)) minutes" >"$dir/err"; upload_rc=1; fi
   if [ "$upload_rc" -ne 0 ]; then
     setup_error=${upload_error:-$(error_code "$(tail -n 1 "$dir/err")")}
@@ -3336,6 +3405,7 @@ remote_run() {
   remote_exec "$@"; rcode=$?
   if [ -n "$known" ] && [ -z "$retry" ] && [ -z "$interrupted" ]; then bring_back
   elif [ -z "$retry" ] && [ -z "$interrupted" ]; then
+    rs_result=no-exit-code
     echo "slots-run: files written on ${name:-$host} may not have come back; look in ~/.bb-slots/returns/$term and ~/.bb-slots/work/$key there (kept 8 days)" >&2
     input_after unknown
   fi

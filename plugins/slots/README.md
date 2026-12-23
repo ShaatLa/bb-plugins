@@ -464,6 +464,8 @@ never transferred to a child on another machine; that child leases its own.
 
 **Cleanup on the other machine.** Do not interrupt a remote run while its result returns: an interruption can leave an unreturned marker and files only in the mirror. Recover them with `bb slots mirror recover --host <machine> --worktree <path> --dry-run` (it shows what would happen and changes nothing), then the same command without `--dry-run` (see *Recovering an unreturned mirror* below). Nothing under `~/.bb-slots/recovery` is ever cleaned by Slots: the Slots operator deletes a backup folder once the files are safe.
 
+**Return state.** To see why a return did not finish, read `~/.bb-slots/return-state/<run id>` on the machine where `slots-run` ran (the run id is the `term_…` name in the result folder and the warning). It holds `pid=`, `use=`, `key=` and `host=` of the run and, once the wrapper has exited, `result=`: `complete` (applied and the marker removed), `marker-left` (applied, the marker could not be removed), `partial` (followed by `kept=`, `skipped=` and `skipped-deletion=` lines, one JSON string per path), `interrupted`, or the step that failed (`not-started`, `no-exit-code`, `remote-home`, `meta-unreadable`, `deadline`, `part-missing`, `over-limit`, `pack-failed`, `no-baseline`, `rejected`). A file without `result=` whose `pid` is gone belongs to a wrapper that was killed. A kept path whose returned content is already in your worktree (same kind, bytes and permission bits, or a deletion that is already done) does not count as kept. A state file older than 8 days is removed when a later remote run creates its own.
+
 A remote run removes only what nobody can still be using,
 and never touches anything a live run or an unfinished transfer holds:
 
@@ -487,7 +489,10 @@ and never touches anything a live run or an unfinished transfer holds:
   A mirror with a marker under 8 days since its last stamp is not removed. The next run of the same
   worktree on that machine looks at the earlier result first. When the result folder holds the files (a
   packed result, with every part), it prints a warning with the result folder and the marker and
-  refreshes the mirror. When the files exist only in the mirror (a result over the limit, a failed
+  refreshes the mirror. The warning names the earlier run (`use=` from the marker, `use unknown` for
+  a marker of an older wrapper, and the run id). When the state file of that run on your machine says
+  that its wrapper is still returning the result, or has returned it since, the wrapper prints that
+  nothing is lost instead. When the files exist only in the mirror (a result over the limit, a failed
   pack, a run that never wrote its summary), it does not refresh the mirror: the run is refused
   before anything is changed. Automatic placement runs the command locally; an explicit target stops with exit 69. The refusal names the command that recovers them: `bb slots mirror recover --host <machine> --worktree <path> --dry-run`, then without `--dry-run`. A marker that cannot be written fails the setup before the command starts, with the
   usual local retry. The mirror is a cache, not storage: recover what you need from the result
