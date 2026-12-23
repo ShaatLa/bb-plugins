@@ -9,13 +9,15 @@ import { prune } from './store/prune.js';
 import { REFERENCE_MODELS, SETTINGS, type SettingKey } from './settings.js';
 import { resolveModel } from './pricing/price.js';
 import { blendedPace, DEFAULT_HEAVY_MODELS, exactSpend, historyComplete, parseHeavy, previousPace, RECENT, recentRate, track, windowLength, windowPace, windowUsage, type Tracked } from './store/limits.js';
-import { createLimitCollector, readingOf, sameSource, reconcileReading, sameSources, windowKey, withNewerReadings, withReading, type CollectorState, type LimitAccount, type Source } from './ingest/usage-limits.js';
+import { createLimitCollector, readingOf, sameSource, reconcileReading, sameSources, supersedes, windowKey, withNewerReadings, withReading, type CollectorState, type LimitAccount, type Source } from './ingest/usage-limits.js';
 import { readPool, scoreRoom, type Need } from './ingest/quota-room.js';
 import { readPoolView, scoreRoomV2 } from './ingest/room-v2.js';
 import { createForcedReads } from './ingest/room-refresh.js';
 import { rankProviders, wholeProviders } from './ingest/preferred.js';
+import { accountRef, forecastNeeds, projectShares, weeklyForecast } from './store/forecast.js';
+import { parseSizes } from './components/pool.js';
 
-export type Settings = { rawRetentionDays: number; rollupRetentionDays: number; referenceModel: string; includeOutsideBb: boolean; priceOverrides: string; contextWatchTokens?:number; heavyModels?: string; heavyTargetPercent?: number; language?: string; alertActiveMinutes?: number; alertContextTokens?: number; alertRecipient?: string; alertTarget?: string };
+export type Settings = { rawRetentionDays: number; rollupRetentionDays: number; referenceModel: string; includeOutsideBb: boolean; priceOverrides: string; contextWatchTokens?:number; heavyModels?: string; heavyTargetPercent?: number; language?: string; planMultipliers?: string; alertActiveMinutes?: number; alertContextTokens?: number; alertRecipient?: string; alertTarget?: string };
 export type SettingsHandle = { get(): Promise<Settings>; experimental_set(values: Partial<Settings>): Promise<unknown> };
 export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHandle, sdk: PluginBbSdk = bb.sdk, loop?: () => { p99Ms: number; maxMs: number }, watchlistState?: (active:boolean)=>void) {
   const options = async () => {
@@ -49,6 +51,10 @@ export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHan
   const restored = persisted();
   let limitCache: { at: number; accounts: LimitAccount[] } | undefined = restored && { at: restored.at, accounts: restored.accounts.map(a => ({ ...a, stale: true })) };
   let limitPending: Promise<void> | undefined;
+  // What the cached snapshot lost to the last finished collection: plugins that did not list, or everything when
+  // discovery failed. The collector takes no targeted reading of them until a later collection succeeds.
+  let failed: ReadonlySet<string> | 'all' = new Set();
+  const lost = (source: Source | null | undefined) => failed === 'all' || !!source && failed.has(source.pluginId);
   const collectLimitsNow = createLimitCollector(
     async method => sdk.plugins.experimental_discoverRpc({ method }),
     (pluginId, method, input, signal) => sdk.plugins.callRpc({ pluginId, method, input: input as JsonValue, signal, outputSchema: z.unknown() }),
@@ -80,13 +86,30 @@ export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHan
   const refreshLimits = () => limitPending ??= Promise.all([collectLimitsNow(), refreshMachines()]).then(([accounts]) => {
     if (!db.open) return; // A background refresh can finish after the plugin database closes.
     const had = limitCache !== undefined;
-    // A collection that started before a targeted read can finish after it: the newer reading stays, on the collection's own route data.
+    failed = collectLimitsNow.unlisted();
+    // A collection that started before a targeted read can finish after it: the newer reading stays, on the collection's
+    // own route data. Over a source that failed in the collection, only a reading that supersedes the failure stays.
     const held = new Map((limitCache?.accounts ?? []).map(a => [a.accountId, a]));
-    limitCache = { at: Date.now(), accounts: accounts.map(a => { const h = held.get(a.accountId); const base = h && !h.stale && h.observedAt !== null && h.observedAt > (a.observedAt ?? -Infinity) && h.source?.pluginId === a.source?.pluginId && h.source?.resourceId === a.source?.resourceId ? withReading(a, h, (a.source && readingOf(a, a.source)) || undefined) : a; return h && sameSources(h, a) ? withNewerReadings(base, h) : base; }) };
+    limitCache = { at: Date.now(), accounts: accounts.map(a => {
+      const h = held.get(a.accountId);
+      if (!h) return a;
+      const own = a.source ? readingOf(a, a.source) : null, theirs = h.source ? readingOf(h, h.source) : null;
+      const over = !!own && own.status !== 'ok';
+      const keeps = !lost(h.source) && !h.stale && h.observedAt !== null && sameSource(h.source, a.source)
+        && (over ? !!theirs && supersedes(theirs, own) : h.observedAt > (a.observedAt ?? -Infinity));
+      const base = keeps ? withReading(a, h, (over ? theirs : own) ?? undefined) : a;
+      return sameSources(h, a) ? withNewerReadings(base, { ...h, readings: h.readings?.filter(r => !lost(r.source)) }) : base;
+    }) };
     trackReadings(limitCache.accounts, limitCache.at);
     if (accounts.length) save(LAST_LIMITS, { ...limitCache, ...collectLimitsNow.state() });
     if (had) bb.rpc.experimental_invalidate(['usage']);
-  }, () => { limitCache ??= { at: Date.now(), accounts: [] }; }).finally(() => { limitPending = undefined; });
+  }, () => {
+    // Discovery failed: every number held is now a last known one.
+    failed = 'all';
+    const had = limitCache;
+    limitCache = had ? { at: had.at, accounts: had.accounts.map(a => ({ ...a, stale: true })) } : { at: Date.now(), accounts: [] };
+    if (db.open && had?.accounts.some(a => !a.stale)) bb.rpc.experimental_invalidate(['usage']);
+  }).finally(() => { limitPending = undefined; });
   let machinesKnown: Promise<void> | undefined;
   const limitAccounts = async () => {
     // A restart restores the accounts but not this machine's id; the first read learns it.
@@ -184,14 +207,14 @@ export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHan
    * week's spend converts to percent only when it is the account's alone and complete: the provider's only account, usage outside bb counted, healthy and
    * complete history, all priced, at least 3% used. Otherwise a steady window projects its own average.
    */
-  const computeLimits = async (hostId?: string, fixed?: { all: LimitAccount[]; now: number }) => {
+  const computeLimits = async (hostId?: string, fixed?: { all: LimitAccount[]; now: number }, member?: (a: LimitAccount) => boolean) => {
     const o = { ...await options(), ...fixed && { now: fixed.now } }, heavy = parseHeavy(o.heavyModels ?? DEFAULT_HEAVY_MODELS), all = fixed?.all ?? await limitAccounts(), t = tracked();
     const rawFloor = Math.ceil((o.now - o.rawRetentionDays * 86_400_000) / 3_600_000) * 3_600_000;
     const perProvider = new Map<string, number>();
     for (const a of all) perProvider.set(a.providerId, (perProvider.get(a.providerId) ?? 0) + 1);
     const host = hostId ?? selfHost;
     // A window past its reset comes from a last known report; its numbers belong to a period that is over.
-    const accounts = all.filter(a => !a.host || !host || a.host.id === host).map(a => {
+    const accounts = all.filter(member ?? (a => !a.host || !host || a.host.id === host)).map(a => {
       const live = a.windows.filter(w => w.resetsAt === null || w.resetsAt > o.now);
       // All windows over and no fresh report yet: say so, instead of "no data: ok".
       return { ...a, message: live.length || !a.windows.length ? a.message : a.message ?? 'reset, no fresh report yet', windows: live.map(w => {
@@ -213,7 +236,7 @@ export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHan
             }
           }
         }
-        return { ...w, asOf, lengthMs: length, ...windowPace(w.usedPercent, w.resetsAt, length, asOf, rate, method), spend, usage };
+        return { ...w, asOf, lengthMs: length, rate, ...windowPace(w.usedPercent, w.resetsAt, length, asOf, rate, method), spend, usage };
       }) };
     });
     return { o, heavy, accounts, all };
@@ -230,7 +253,7 @@ export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHan
       const target = o.heavyTargetPercent ?? 50;
       return { heavyModels: heavy, heavyTarget: target > 0 ? target / 100 : null,
         accounts: accounts.map(({ host: _h, accountId: _i, source: _s, sources: _ss, sourceScopes: _scopes, readings: _r, ...a }) => ({ ...a,
-          windows: a.windows.map(({ asOf: _a, lengthMs: _l, method: _m, reason: _r, spend: _sp, ...w }) => w) })) };
+          windows: a.windows.map(({ asOf: _a, lengthMs: _l, method: _m, reason: _r, spend: _sp, rate: _rt, resetWas: _rw, ...w }) => w) })) };
     },
     'limits.get': async i => {
       const start = Date.now(), { hostId, roomFor } = i;
@@ -262,6 +285,25 @@ export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHan
       const room = await roomSnapshotPreferred(hostId, start);
       const { preferred, providers } = rankProviders(room.pool, hostId === selfHost, hostId, room.all, room.now);
       return { version: 1 as const, hostId, now: room.now, preferred, providers };
+    },
+    'limits.forecast.v1': async i => {
+      const start = Date.now();
+      await until(machinesKnown ??= refreshMachines(), ROOM_BUDGET_MS);
+      const hostId = i.hostId ?? selfHost;
+      if (!hostId) throw new Error('The id of this machine is unknown: pass hostId.');
+      // By source scope, not `host`: an account that several other machines report has no host and is still not here.
+      const member = (a: LimitAccount) => !!a.sourceScopes?.some(({ scope }) => scope?.kind === 'shared' || scope?.kind === 'host' && scope.hostId === hostId);
+      const here = (all: LimitAccount[]) => all.filter(member);
+      const room = await roomSnapshot(start, async () => null, (_, now, accounts) => forecastNeeds(here(accounts), now));
+      const who = { version: 1 as const, hostId, now: room.now };
+      if (failed === 'all' || failed.size) return { ...who, state: 'unknown' as const, reasonCode: 'collection_failed' as const, accounts: here(room.all).filter(a => lost(a.source)).map(accountRef) };
+      // No collection finished within the budget: nothing is known yet, which is not the same as no subscriptions.
+      if (!limitCache) return { ...who, state: 'unknown' as const, reasonCode: 'not_fresh' as const, accounts: [] };
+      const { o, accounts } = await computeLimits(hostId, room, member);
+      const forecast = weeklyForecast(here(room.all), accounts, parseSizes(o.planMultipliers ?? ''), room.now);
+      if (forecast.state === 'unknown') return { ...who, ...forecast };
+      const providers = [...new Set(forecast.subscriptions.map(s => s.providerId))];
+      return { ...who, ...forecast, shares: projectShares(db, providers, room.now, o.overrides, o.includeOutsideBb) };
     },
     wakeCost: async i => {const o=await options();return wakeCost(db,i.threadId,o.now,o.overrides);},
     'costs.threads': async i => read.threadCosts(db,i.threadIds,i.includeDescendants,(await options()).overrides),
@@ -302,13 +344,13 @@ export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHan
 }
 
 /** The only methods other plugins may call; the rest belong to the Tokenomos page and CLI and may change at any time. */
-export const PUBLIC_METHODS = new Set(['costs.sum', 'costs.threads', 'limits.get', 'limits.room.v2', 'limits.preferred.v1']);
+export const PUBLIC_METHODS = new Set(['costs.sum', 'costs.threads', 'limits.get', 'limits.room.v2', 'limits.preferred.v1', 'limits.forecast.v1']);
 /** Refuses other plugins on internal methods, naming the public method to use instead. The page and the CLI call as clients. */
 function guardPublic<H extends Record<string, (input: never, ctx: { experimental_caller: { kind: string } }) => unknown>>(handlers: H): H {
   return Object.fromEntries(Object.entries(handlers).map(([method, handler]) => [method, PUBLIC_METHODS.has(method) ? handler
     : (input: never, ctx: { experimental_caller: { kind: string } }) => {
       if (ctx?.experimental_caller?.kind === 'plugin') throw new experimental_PluginRpcRefusal({ code: 'forbidden',
-        message: `Tokenomos "${method}" is internal to its page and CLI. Call "costs.sum" (spans for a time window, breakdown: true for per-model and per-thread rows), "costs.threads", "limits.get" for provider limit windows with pace and forecast, or "limits.preferred.v1" for the provider with the most quota to use now instead.` });
+        message: `Tokenomos "${method}" is internal to its page and CLI. Call "costs.sum" (spans for a time window, breakdown: true for per-model and per-thread rows), "costs.threads", "limits.get" for provider limit windows with pace and forecast, "limits.preferred.v1" for the provider with the most quota to use now, or "limits.forecast.v1" for the combined weekly forecast and project shares instead.` });
       return handler(input, ctx);
     }])) as H;
 }

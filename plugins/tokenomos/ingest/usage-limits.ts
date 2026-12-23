@@ -82,6 +82,8 @@ export function reconcileReading(held: LimitAccount, fresh: LimitAccount, source
   const entry = readingOf(fresh, source), heldEntry = readingOf(held, source);
   const newer = !!entry && (heldEntry === null || supersedes(entry, heldEntry));
   if (!sameSource(held.source, source)) return newer && entry ? withSourceReading(held, entry) : held;
+  // A failed source is cleared only by a reading that supersedes the failure.
+  if (!newer && heldEntry && heldEntry.status !== 'ok') return held;
   if (held.observedAt === null || held.observedAt < (fresh.observedAt ?? -Infinity) || held.stale) return withReading(held, fresh, newer && entry ? entry : heldEntry ?? undefined);
   return newer && entry ? withSourceReading(held, entry) : held;
 }
@@ -122,6 +124,11 @@ export function poolPlanName(provider: string, subscriptionType: string | null |
   if (provider === 'codex' && subscriptionType === 'self_serve_business_prolite') return 'Business Pro Lite';
   return null;
 }
+/** A Claude plan's size relative to its base plan: 1 for Pro, else the pool's `max_Nx` tier; null for any other account. */
+const poolPlanSize = (provider: string, subscriptionType: string | null | undefined, rateLimitTier: string | null | undefined): number | null => {
+  if (provider !== 'claude') return null;
+  return subscriptionType === 'pro' ? 1 : Number(/max_(\d+)x/u.exec(rateLimitTier ?? '')?.[1]) || null;
+};
 const POOL = 'account-pool';
 const poolSchema = z.array(z.object({
   id: z.string(), provider: z.string(), subscriptionType: z.string().nullish().catch(null), rateLimitTier: z.string().nullish().catch(null),
@@ -133,15 +140,16 @@ const poolSchema = z.array(z.object({
  * preferring a successful report over a failed one. Accounts with an unknown key are never merged, as the
  * protocol requires. Each call gets its own timeout, so one slow resource does not fail its siblings.
  */
-export async function collectLimits(discover: Discover, callRpc: CallRpc, selfId: string, timeoutMs = 8000, knownKeys = new Map<string, string>(), tick: () => Order = counter()): Promise<{ id: string; account: LimitAccount }[]> {
+export async function collectLimits(discover: Discover, callRpc: CallRpc, selfId: string, timeoutMs = 8000, knownKeys = new Map<string, string>(), tick: () => Order = counter(), unlisted = new Set<string>()): Promise<{ id: string; account: LimitAccount }[]> {
   const plugins = [...new Set((await discover(LIST)).map(m => m.pluginId))].filter(p => p !== selfId)
     .sort((a, b) => Number(!a.startsWith('provider-')) - Number(!b.startsWith('provider-')) || a.localeCompare(b));
   // Account Pooler account ids are its provider-usage resource ids.
-  const poolPlans = new Map(plugins.includes(POOL)
+  const poolAccounts = plugins.includes(POOL)
     ? poolSchema.parse(await callRpc(POOL, 'account.list', null, AbortSignal.timeout(timeoutMs)).catch(() => []))
-      .flatMap(a => { const name = poolPlanName(a.provider, a.subscriptionType, a.rateLimitTier); return name ? [[a.id, name] as const] : []; })
-    : []);
-  const plans = new Map<string, string>();
+    : [];
+  const poolPlans = new Map(poolAccounts.flatMap(a => { const name = poolPlanName(a.provider, a.subscriptionType, a.rateLimitTier); return name ? [[a.id, name] as const] : []; }));
+  const poolSizes = new Map(poolAccounts.flatMap(a => { const size = poolPlanSize(a.provider, a.subscriptionType, a.rateLimitTier); return size ? [[a.id, size] as const] : []; }));
+  const plans = new Map<string, string>(), sizes = new Map<string, number>();
   const perPlugin = await Promise.all(plugins.map(async pluginId => {
     try {
       const { resources } = listSchema.parse(await callRpc(pluginId, LIST, {}, AbortSignal.timeout(timeoutMs)));
@@ -153,6 +161,7 @@ export async function collectLimits(discover: Discover, callRpc: CallRpc, selfId
         const resource = `${pluginId}\0${r.id}`, listed = r.accountKey ?? knownKeys.get(resource);
         if (r.accountKey) knownKeys.set(resource, r.accountKey);
         const fallbackId = `${r.providerId}\0${listed ?? resource}`, plan = pluginId === POOL ? poolPlans.get(r.id) : undefined;
+        const size = pluginId === POOL ? poolSizes.get(r.id) : undefined;
         const requested = tick();
         try {
           const raw = await callRpc(pluginId, GET, { resourceId: r.id, refresh: false }, AbortSignal.timeout(timeoutMs));
@@ -162,6 +171,7 @@ export async function collectLimits(discover: Discover, callRpc: CallRpc, selfId
           if (key) knownKeys.set(resource, key);
           const id = key ? `${r.providerId}\0${key}` : fallbackId;
           if (plan) plans.set(id, plan);
+          if (size) sizes.set(id, size);
           const account = toAccount(r, got);
           return { id, account: { ...account, source, sourceScopes, readings: [{ source, status: account.status, observedAt: account.observedAt, windows: account.windows, requested, received }] } };
         } catch (error) {
@@ -169,7 +179,7 @@ export async function collectLimits(discover: Discover, callRpc: CallRpc, selfId
           return { id: fallbackId, account: { ...account, source, sourceScopes, readings: [{ source, status: account.status, observedAt: null, windows: [], requested, received: tick() }] } };
         }
       }));
-    } catch { return []; }
+    } catch { unlisted.add(pluginId); return []; }
   }));
   const out = new Map<string, LimitAccount>();
   for (const { id, account } of perPlugin.flat()) {
@@ -184,7 +194,8 @@ export async function collectLimits(discover: Discover, callRpc: CallRpc, selfId
     out.set(id, kept.host?.id === account.host?.id ? next : { ...next, host: null });
   }
   // Set on the merged account, so it also replaces the label a provider plugin reports for the same account.
-  return [...out].map(([id, account]) => ({ id, account: plans.has(id) ? { ...account, plan: plans.get(id)! } : account }));
+  // The pool's tier gives the size only where the source reports none.
+  return [...out].map(([id, account]) => ({ id, account: { ...account, ...plans.has(id) && { plan: plans.get(id)! }, ...!account.multiplier && sizes.has(id) && { multiplier: sizes.get(id)! } } }));
 }
 
 /** A request order of one process, for a caller that keeps none of its own. */
@@ -212,6 +223,8 @@ export function createLimitCollector(discover: Discover, callRpc: CallRpc, selfI
   const lastWindows = new Map<string, Map<string, { at: number; w: LimitWindow }>>();
   const knownKeys = new Map(seed.keys ?? []);
   const tick = counter();
+  // The plugins whose resource list failed in the last finished collection; all of them when discovery failed.
+  let unlisted: ReadonlySet<string> | 'all' = new Set<string>();
   // What each exact resource has reported, window by window, whichever source wins the account's display: a window it
   // reported once and leaves out now is not room, until the resource reports an actual window again.
   const seenBy = new Map<string, Seen>((seed.seen ?? []).map(([key, windows]) => [key, new Map(windows)]));
@@ -241,20 +254,24 @@ export function createLimitCollector(discover: Discover, callRpc: CallRpc, selfI
     for (const [key, s] of seen) {
       if (s.at === now) continue;
       if (now - s.at > KEEP_LAST_GOOD_MS) seen.delete(key);
-      else if (s.w.resetsAt !== null && s.w.resetsAt <= now) kept.push({ ...s.w, usedPercent: 0, resetsAt: null });
+      else if (s.w.resetsAt !== null && s.w.resetsAt <= now) kept.push({ ...s.w, usedPercent: 0, resetsAt: null, resetWas: s.w.resetsAt });
       else kept.push({ ...s.w, stale: true, seenAt: s.at });
     }
     return kept.length ? { ...account, windows: [...account.windows, ...kept] } : account;
   };
   const collect = async (now = Date.now()): Promise<LimitAccount[]> => {
-    const fresh = (await collectLimits(discover, callRpc, selfId, timeoutMs, knownKeys, tick)).map(f => ({ ...f, account: withHistory(f.account, now) }));
+    const lost = new Set<string>();
+    const found = await collectLimits(discover, callRpc, selfId, timeoutMs, knownKeys, tick, lost).catch(error => { unlisted = 'all'; throw error; });
+    const fresh = found.map(f => ({ ...f, account: withHistory(f.account, now) }));
+    unlisted = lost;
     const out: LimitAccount[] = [];
     for (const [id, last] of lastGood) if (now - last.at > KEEP_LAST_GOOD_MS) lastGood.delete(id);
     for (const { id, account } of fresh) {
       const last = lastGood.get(id);
       // Kept with the windows this report left out, so a later fallback still has them.
       if (account.status === 'ok') { const full = withMissing(id, account, now); lastGood.set(id, { at: now, account: full }); out.push(full); }
-      else if (last) out.push({ ...last.account, stale: true, message: account.message ?? account.status });
+      // The failures go with the last good numbers, so only a reading made after them can replace one.
+      else if (last) out.push({ ...(account.readings ?? []).reduce(withSourceReading, last.account), stale: true, message: account.message ?? account.status });
       else out.push(account);
     }
     const ids = new Set(fresh.map(f => f.id));
@@ -278,6 +295,8 @@ export function createLimitCollector(discover: Discover, callRpc: CallRpc, selfI
     const requested = tick();
     const raw = await callRpc(source.pluginId, GET, { resourceId: source.resourceId, refresh: true }, signal);
     const received = tick();
+    // No reading of a failed plugin is taken, not even into the history a later fallback is built from.
+    if (unlisted === 'all' || unlisted.has(source.pluginId)) return null;
     const got = resourceSchema.parse(raw);
     // The account is the one the source reports now, by the rules a collection uses (reported key, else the key known
     // for the resource, else the resource itself). A resource reassigned or reauthenticated in flight is not this account.
@@ -299,7 +318,7 @@ export function createLimitCollector(discover: Discover, callRpc: CallRpc, selfI
     lastGood.set(accountId, { at: now, account: full });
     return full;
   };
-  return Object.assign(collect, { state: (): CollectorState => ({ good: [...lastGood], keys: [...knownKeys], seen: [...seenBy].map(([key, seen]) => [key, [...seen]] as [string, [string, { at: number; w: LimitWindow }][]]) }), refresh });
+  return Object.assign(collect, { unlisted: () => unlisted, state: (): CollectorState => ({ good: [...lastGood], keys: [...knownKeys], seen: [...seenBy].map(([key, seen]) => [key, [...seen]] as [string, [string, { at: number; w: LimitWindow }][]]) }), refresh });
 }
 
 function windowsOf(u: z.infer<typeof resourceSchema>['usage']): LimitWindow[] {

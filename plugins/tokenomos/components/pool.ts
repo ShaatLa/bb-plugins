@@ -55,7 +55,7 @@ export function parseSizes(text: string): Map<string, number> {
 }
 
 /** A subscription's plan size: reported by the provider, else set by the user for its plan id (or plan name). */
-export function planSize(a: Account, sizes: Map<string, number>): number | null {
+export function planSize(a: Pick<Account, "multiplier" | "planId" | "plan">, sizes: Map<string, number>): number | null {
   if (a.multiplier) return a.multiplier;
   const keys = [a.planId, a.plan].flatMap((k) => (k ? [k.toLowerCase(), k.toLowerCase().replace(/\s+/g, "_")] : []));
   for (const k of keys) { const s = sizes.get(k); if (s) return s; }

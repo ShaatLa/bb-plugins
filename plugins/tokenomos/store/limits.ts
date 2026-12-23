@@ -1,6 +1,6 @@
 import type { Database } from 'better-sqlite3';
 import { RUN_OUT_MARGIN } from '../contract.js';
-import { costUsd, type Overrides } from '../pricing/price.js';
+import { costUsd, resolveModel, type Overrides } from '../pricing/price.js';
 
 const HOUR = 3_600_000;
 /** How far back the pace of a long window looks: one full week, so busy weekdays and quiet weekends both count. */
@@ -38,8 +38,9 @@ function priced(rows: SpendRow[], scope: string | null, heavy: string[], overrid
   const only = scopeWords(scope);
   const result: WindowUsage = { heavy: { usd: 0, calls: 0 }, other: { usd: 0, calls: 0 }, heavyShare: null, usdPerPercent: null, partial: false };
   for (const r of rows) {
-    const w = words(r.model);
-    if (only.some(s => !w.includes(s))) continue;
+    const w = words(resolveModel(r.model) ?? r.model);
+    // Antigravity's general Gemini bucket does not count Argon, which has a quota of its own.
+    if (only.some(s => !w.includes(s)) || scope?.toLowerCase() === 'gemini models' && w.includes('argon')) continue;
     const usd = costUsd({ freshIn: r.fresh_in, cacheRead: r.cache_read, cacheWriteShort: r.cache_write_short, cacheWriteLong: r.cache_write_long, output: r.output }, r.model, r.tier, r.band, overrides);
     const part = isHeavy(r.model, heavy) ? result.heavy : result.other;
     part.usd += usd ?? 0; part.calls += r.calls; result.partial ||= usd === null;

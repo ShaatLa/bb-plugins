@@ -75,7 +75,7 @@ Once a minute Tokenomos checks the unarchived sessions, hidden ones included. A 
 
 ## Integrations with Work Board and Agent Hub
 
-Public contract: RPC `costs.threads`, `costs.sum`, `limits.get`, `limits.room.v2` and `limits.preferred.v1` (below); other methods refuse plugin callers with `forbidden`. Both are optional in either direction: Tokenomos does not require other plugins, and the calling plugin must work without Tokenomos—with a timeout and without displaying the value on error.
+Public contract: RPC `costs.threads`, `costs.sum`, `limits.get`, `limits.room.v2`, `limits.preferred.v1` and `limits.forecast.v1` (below); other methods refuse plugin callers with `forbidden`. Both are optional in either direction: Tokenomos does not require other plugins, and the calling plugin must work without Tokenomos—with a timeout and without displaying the value on error.
 
 Work Board calls `costs.sum` for the Cost section of a task. Agent Hub calls `costs.threads` with `includeDescendants` for the cost label of the open chat: the session itself plus its sub-sessions.
 
@@ -219,6 +219,30 @@ Output, strict: `{ version: 1, hostId, now, preferred, providers }`. `providers`
 3. `unknown`, by provider id.
 
 `preferred` is the first result when it is `ready`, and null when no provider has confirmed room now. The answer is advisory: it reserves nothing, holds only until the preferred result's `validUntil`, and Account Pooler still picks the account. `bb tokenomos preferred [--host <id>] [--json]` prints the same.
+
+### One weekly forecast and project shares: `limits.forecast.v1`
+
+Public, read-only and versioned (`version: 1`). Input, strict: `{}` or `{ hostId }`; without `hostId` it is this machine. It limits nothing: the caller decides what to do with the numbers.
+
+```ts
+output: { version: 1, hostId, now } & (
+  | { state: "known", forecastPercent, measuredAt,   // measuredAt: the oldest of the readings used
+      subscriptions: { accountId, providerId, label, size, forecastPercent, resetsAt }[],
+      shares: { state: "known", period: { from, to }, projects: { projectId, percent }[], outsidePercent, partial }
+            | { state: "unknown", reasonCode: "no_spend" | "backfill_running" } }
+  | { state: "unknown", reasonCode: "no_subscriptions" | "collection_failed" | "not_fresh" | "too_early" | "plan_size_unknown",
+      accounts: { accountId, label }[] })
+```
+
+- **Windows.** Only the provider-wide seven-day windows of this machine's accounts and shared ones (Antigravity's general Gemini bucket counts as provider-wide). Five-hour windows and model windows (Opus, Fable, Argon) never enter.
+- **Per subscription.** `usedPercent + pace × time left to its own reset`, with the pace `limits.get` uses; without one, the window's own average once 5% of the window has passed or 5% is used. The same formula applies at 100% and above, and the result is not capped.
+- **Combined.** `Σ(size × forecast) / Σ size`. The size is the plan's multiplier: as the provider reports it, for Claude also from the Account Pooler (Pro is 1, the tier `max_20x` is 20), else from the setting `planMultipliers` by plan id, plan name or provider id (such as `antigravity=1`). The base plans of the providers count as equal.
+- **Unknown instead of a partial number.** Every weekly window an account has reported must be fresh: the account is `ok` and not stale, the reading is younger than 30 minutes and its window has not reset since. One window that fails hides the whole number (`not_fresh`, naming the account), including a window that just reset and has no replacement yet. `collection_failed`: a source did not list its accounts, or discovery failed, in the last collection. As for `limits.room.v2`, an old or just-reset reading gets one targeted refresh within a 2 s budget.
+- **Shares.** The API-equivalent spend bb recorded for the providers in the forecast over the trailing seven days (whole hours), by project; `outsidePercent` is spend with no project, so projects and `outsidePercent` sum to 100. The split is approximate: token history has no account or machine key. `partial` means a model has no price, usage outside bb is not counted, or a provider's history is incomplete.
+
+### A failed or reset reading
+
+A source that failed in the last collection stays failed until a reading made after the failure, or a later successful collection, replaces it: its last good numbers stay stale in every method. A window that was left out of a report and has passed its reset asks for a newer reading.
 
 ## CLI
 

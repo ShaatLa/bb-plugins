@@ -75,7 +75,7 @@ function routableAccounts(value: Pool, provider: PoolProvider, now: number): Poo
   return rows;
 }
 
-function applies(query: Measured, window: LimitWindow): boolean | null {
+export function applies(query: Measured, window: LimitWindow): boolean | null {
   const scope = window.model?.toLowerCase();
   if (window.model === null) return true;
   // Antigravity's general Gemini bucket is its provider-wide window; every other scoped window belongs to a model or family.
@@ -114,6 +114,12 @@ export function measure(account: LimitAccount, query: Measured, now: number): Ro
     if (applicable === true && window.resetsAt === null && window.resetWas !== undefined && lengthMs && !seen.has(key)) {
       seen.add(key);
       over.push({ resetsAt: window.resetWas, lengthMs });
+      continue;
+    }
+    // Left out of the latest report and past its reset since: the same gap, not a silent one.
+    if (applicable === true && window.stale && resetsAt !== null && resetsAt <= now && lengthMs && !seen.has(key)) {
+      seen.add(key);
+      over.push({ resetsAt, lengthMs });
       continue;
     }
     if (applicable === null || window.stale || seen.has(key) || !lengthMs || !Number.isFinite(lengthMs) ||

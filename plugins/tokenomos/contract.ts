@@ -232,11 +232,32 @@ export const preferredSchema = z.strictObject({
   preferred: readyProvider.nullable(), providers: z.array(preferredProviderSchema).max(64),
 });
 
+/** `limits.forecast.v1`: one weekly forecast over every subscription of a machine, and each project's share of the spend. */
+export const forecastInput = z.strictObject({ hostId: z.string().min(1).optional() });
+export const forecastUnknownReasons = ['no_subscriptions', 'collection_failed', 'not_fresh', 'too_early', 'plan_size_unknown'] as const;
+const forecastShares = z.discriminatedUnion('state', [
+  z.strictObject({
+    state: z.literal('known'), period: z.strictObject({ from: num, to: num }),
+    projects: z.array(z.strictObject({ projectId: z.string().min(1), percent: num })), outsidePercent: num, partial: z.boolean(),
+  }),
+  z.strictObject({ state: z.literal('unknown'), reasonCode: z.enum(['no_spend', 'backfill_running']) }),
+]);
+const forecastWho = { version: z.literal(1), hostId: z.string().min(1), now: num };
+export const forecastSchema = z.discriminatedUnion('state', [
+  z.strictObject({
+    ...forecastWho, state: z.literal('known'), forecastPercent: num, measuredAt: num,
+    subscriptions: z.array(z.strictObject({ accountId: z.string(), providerId: z.string(), label: z.string(), size: num, forecastPercent: num, resetsAt: num })).min(1),
+    shares: forecastShares,
+  }),
+  z.strictObject({ ...forecastWho, state: z.literal('unknown'), reasonCode: z.enum(forecastUnknownReasons), accounts: z.array(z.strictObject({ accountId: z.string(), label: z.string() })) }),
+]);
+
 export const rpcContract = defineRpcContract({
   limits:{tags,input:z.object({}),output:limitsSchema},
   'limits.get': { tags, input: limitsGetInput, output: limitsGetSchema },
   'limits.room.v2': { tags, input: roomV2Input, output: roomV2Schema },
   'limits.preferred.v1': { tags, input: preferredInput, output: preferredSchema },
+  'limits.forecast.v1': { tags, input: forecastInput, output: forecastSchema },
   // One global setting at a time; the value is validated by that setting's own schema on the server.
   'config.get': { input: z.object({}), output: z.object({ values: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])) }) },
   'config.options': { input: z.object({}), output: z.object({ referenceModels: z.array(z.object({ model: z.string(), label: z.string(), provider: z.string().nullable() })) }) },
