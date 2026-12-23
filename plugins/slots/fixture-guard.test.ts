@@ -20,7 +20,7 @@ it("detects unsafe fixture patterns", () => {
 });
 
 it("keeps fixture waits and sleeps bounded", async () => {
-  const files = (await readdir(import.meta.dirname)).filter(name => /\.test\.tsx?$/.test(name));
+  const files = (await readdir(import.meta.dirname)).filter(name => /\.test\.tsx?$/.test(name) || name === "wrapper-harness.ts");
   const errors = (await Promise.all(files.map(async file => violations((await readFile(join(import.meta.dirname, file), "utf8")).split("\n").filter(line => !line.includes("// guard samples")).join("\n")).map(e => `${file}: ${e}`)))).flat();
   expect(errors).toEqual([]);
 });
