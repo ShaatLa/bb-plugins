@@ -25,9 +25,8 @@ import { NOT_ITERATION_QUESTION } from "../db/iteration-questions";
 import { isClosedStatus } from "../shared/workflow-policy";
 import { resolveRoles } from "../shared/status-roles";
 import { isClosedIn } from "../db/status-sql";
-import { observeStatusNotifications } from "../status-notifications";
 import { taskAdvisories } from "../advisories";
-import { idleThreshold, planningOn } from "../shared/project-settings";
+import { planningOn } from "../shared/project-settings";
 import { getBadgeCriteria, getBoardPreferences, getGlobalSettings, setBadgeCriteria, setBoardPreferences, setGlobalSettings } from "../global-settings";
 import { activityService } from "../activity/index.js";
 import { createDependencyStore } from "../dependencies/store";
@@ -151,7 +150,6 @@ export function createStore(bb: BbPluginApi): TasksApiStore {
   let budgetStore: TasksApiStore | undefined;
   installPackWriteMonitor(database, taskId => { if (budgetStore) assertContextPackRecordBudget(bb, budgetStore, taskId); });
   const tasks = createTasksStore(database, (message) => bb.log.info(message));
-  observeStatusNotifications(bb, tasks);
   const closures = createClosureService(bb, tasks, closeNoticeHooks(bb));
   // A closure is evaluated once, after the commit that wrote it; the RPC and CLI paths ask the same evaluation.
   tasks.onClosure((closureId) => void closures.onClosed(closureId));
@@ -1746,7 +1744,6 @@ export function registerHandlers(
             dodOverride,
             title: input.title,
             description: input.description,
-            notifyStatus: Boolean(mover),
             progressNote: input.progressNote,
             authorName: actor,
             status: input.status,
@@ -1906,7 +1903,6 @@ export function registerHandlers(
           closerThreadId: input.agentThreadId ?? null,
           status: input.status,
           statusLog: { by: input.authorName },
-          notifyStatus: Boolean(input.agentThreadId),
           beforeTaskId: input.beforeTaskId,
           afterTaskId: input.afterTaskId,
         });
@@ -2172,12 +2168,7 @@ export function registerHandlers(
       const starts = startsForCards(bb.storage.database(), ids);
       const advisories = taskAdvisories(bb, activity, blockedBy, scopedActivity, threads);
       const projects = store.tasks.listProjects();
-      const thresholds = new Map(projects.map((project) => [project.id, idleThreshold(project)]));
-      const waitingStatuses = new Map(projects.map((project) => [project.id, [resolveRoles(project).review]]));
       const closedStatuses = new Map(projects.map((project) => [project.id, resolveRoles(project).closed]));
-      const waitingOnOwner = new Set(bb.storage.database().prepare<string[], { task_id: string }>(
-        `SELECT DISTINCT q.task_id FROM task_questions q WHERE q.task_id IN (${ids.map(() => "?").join(",")}) AND ${UNANSWERED_QUESTION}`,
-      ).all(...ids).map((row) => row.task_id));
       return { metadata: ids.map((taskId) => {
         const links = threads.get(taskId) ?? [];
         const task = activity.get(taskId);
@@ -2194,7 +2185,7 @@ export function registerHandlers(
           blockedBy: blockedBy.get(taskId) ?? [],
           advisories: advisories.get(taskId) ?? [],
           taskThreads: links.filter((link) => link.liveStatus === "starting" || link.liveStatus === "working"),
-          threadHealth: evaluateThreadHealth(task?.status ?? "", links, task?.lastActivityAt ?? "", task ? thresholds.get(task.projectId) ?? null : null, task ? waitingStatuses.get(task.projectId) : undefined, waitingOnOwner.has(taskId), task ? closedStatuses.get(task.projectId) : undefined),
+          threadHealth: evaluateThreadHealth(task?.status ?? "", links, task ? closedStatuses.get(task.projectId) : undefined),
         };
       }) };
     },
@@ -2304,9 +2295,8 @@ export function registerHandlers(
     async navigationBadge() {
       const criteria = await getBadgeCriteria(bb);
       return {
-        ...navigationBadgeCounts(bb, store, criteria, Date.now()),
+        ...navigationBadgeCounts(bb, criteria),
         criteria,
-        timeBased: criteria.includes("stale_idle") && store.tasks.listProjects().some((project) => idleThreshold(project) !== null),
       };
     },
     sidebarOpenTaskCount() {

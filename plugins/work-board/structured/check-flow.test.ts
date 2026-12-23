@@ -164,7 +164,7 @@ describe("what waits on the owner", () => {
     const waiting = async () => ({
       stale: Boolean(staleRows(db, [task.id])[0]!.waiting_owner),
       filter: store.tasks.listTasks({ waitingOnOwner: true }).some((item) => item.id === task.id),
-      badge: navigationBadgeCounts(bb, store, ["waiting_on_owner", "needs_answer"], Date.now()).counts,
+      badge: navigationBadgeCounts(bb, ["waiting_on_owner", "needs_answer"]).counts,
       counts: (await structured.handlers.questionCounts({ taskIds: [task.id] })).counts[0]!,
     });
     expect(await waiting()).toMatchObject({ stale: true, filter: true, badge: { waiting_on_owner: 1, needs_answer: 1 }, counts: { unanswered: 2, checks: 2, waitingOnOwner: true } });

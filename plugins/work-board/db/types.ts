@@ -35,10 +35,8 @@ export interface Folder {
 export interface Project {
   workflowPolicy?: import("../shared/workflow-policy.js").WorkflowPolicy;
   autoArchiveAfterDays?: ProjectContract["autoArchiveAfterDays"];
-  staleIdleMinutes?: ProjectContract["staleIdleMinutes"];
   leadIdleNotices?: ProjectContract["leadIdleNotices"];
   leadIdleMinutes?: ProjectContract["leadIdleMinutes"];
-  statusNotifications?: ProjectContract["statusNotifications"];
   archiveThreadsOnClose?: ProjectContract["archiveThreadsOnClose"];
   strictPlanning?: ProjectContract["strictPlanning"];
   planFreeze?: ProjectContract["planFreeze"];
@@ -201,10 +199,8 @@ export interface CreateProjectInput {
 export interface UpdateProjectInput {
   workflowPolicy?: import("../shared/workflow-policy.js").WorkflowPolicy;
   autoArchiveAfterDays?: ProjectContract["autoArchiveAfterDays"];
-  staleIdleMinutes?: ProjectContract["staleIdleMinutes"];
   leadIdleNotices?: ProjectContract["leadIdleNotices"];
   leadIdleMinutes?: ProjectContract["leadIdleMinutes"];
-  statusNotifications?: ProjectContract["statusNotifications"];
   archiveThreadsOnClose?: ProjectContract["archiveThreadsOnClose"];
   strictPlanning?: ProjectContract["strictPlanning"];
   planFreeze?: ProjectContract["planFreeze"];
@@ -258,7 +254,6 @@ export interface StatusLog {
 export interface UpdateTaskInput {
   /** Internal: admission already authorized in the surrounding transaction. */
   dodOverride?: { actor: string; reason: string };
-  notifyStatus?: boolean;
   /** The history entry for a status change; without it the entry names Work Board and no cause. */
   statusLog?: StatusLog;
   /** The thread that closes the card; it is archived after its closing turn instead of at once. */
@@ -311,7 +306,6 @@ export interface ListTasksPage {
 }
 
 export interface UpdateTaskPositionInput {
-  notifyStatus?: boolean;
   statusLog?: StatusLog;
   closerThreadId?: string | null;
   status: TaskStatus;

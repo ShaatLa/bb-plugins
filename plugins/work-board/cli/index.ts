@@ -1191,7 +1191,7 @@ export function registerTasksCli(
         ]),
         "config get": cliCommand({
           summary: "Show one project setting, or all of them without a key",
-          positionals: [{ name: "key", description: "Setting key, e.g. staleIdleMinutes or git.requiredChecks" }],
+          positionals: [{ name: "key", description: "Setting key, e.g. autoArchiveAfterDays or git.requiredChecks" }],
           options: { project: REQUIRED_PROJECT_OPTION, json: JSON_OPTION },
           run(input, ctx) {
             return guard(async () => {
@@ -2325,7 +2325,6 @@ export function registerTasksCli(
                 ["Folder", folder?.name ?? "-"],
                 ["BB project", project.linkedBbProjectId ?? "-"],
                 ["Auto archive (days)", project.autoArchiveAfterDays ?? "off"],
-                ["Idle warning (minutes)", project.staleIdleMinutes ?? "45"],
                 ["Planning", project.planning ?? "off"],
                 ["Strict planning", project.strictPlanning ?? "off"],
                 ["Require Overview approval", project.requireRecapApproval ?? "off"],
@@ -2338,7 +2337,7 @@ export function registerTasksCli(
           },
         }),
         "project update": cliCommand({
-          summary: "Update a project's identity, workflow, archiving or activity settings",
+          summary: "Update a project's identity, workflow or archiving settings",
           positionals: [
             {
               name: "prefix-or-id",
@@ -2352,8 +2351,6 @@ export function registerTasksCli(
             "move-status": { type: "string", repeatable: true, placeholder: "from=to", description: "With --statuses-file: move the cards of a deleted status to a status the project keeps; repeatable" },
             "set-role": { type: "string", repeatable: true, placeholder: "role=status|none", description: `Set a workflow role (${SINGLE_ROLES.join(", ")}) to a status id, or none where the role allows it; repeatable` },
             "auto-archive": { type: "enum", values: ["off", "3", "7", "14", "30"] as const, description: "Project auto-archive interval in days" },
-            "stale-idle": { type: "enum", values: ["off", "30", "45", "60", "120"] as const, description: "Project idle warning threshold in minutes" },
-            "status-notifications": { type: "enum", values: ["off", "all", "done"] as const, description: "Project status change push notifications" },
             planning: { type: "enum", values: ["off", "optional", "required"] as const, description: "Refused here: the project manager uses config set planning with an authorization, the owner the project settings" },
             machine: MACHINE_OPTION,
             name: { type: "string", description: "New project name" },
@@ -2443,8 +2440,6 @@ export function registerTasksCli(
                 workflowPolicy,
                 statuses,
                 autoArchiveAfterDays: input.options["auto-archive"],
-                staleIdleMinutes: input.options["stale-idle"],
-                statusNotifications: input.options["status-notifications"],
                 planning: input.options.planning,
                 name: input.options.name,
                 color: input.options.color,
@@ -2463,8 +2458,6 @@ export function registerTasksCli(
                 changes.workflowPolicy === undefined &&
                 changes.statuses === undefined &&
                 changes.autoArchiveAfterDays === undefined &&
-                changes.staleIdleMinutes === undefined &&
-                changes.statusNotifications === undefined &&
                 changes.planning === undefined &&
                 changes.linkedBbProjectId === undefined
               ) {
@@ -2486,8 +2479,6 @@ export function registerTasksCli(
                 changes.workflowPolicy !== undefined ||
                 changes.statuses !== undefined ||
                 changes.autoArchiveAfterDays !== undefined ||
-                changes.staleIdleMinutes !== undefined ||
-                changes.statusNotifications !== undefined ||
                 changes.planning !== undefined ||
                 changes.linkedBbProjectId !== undefined;
               const updateInput = hasFieldChanges
@@ -2512,8 +2503,6 @@ export function registerTasksCli(
                   workflowPolicy: updateInput?.workflowPolicy,
                   statuses: updateInput?.statuses,
                   autoArchiveAfterDays: updateInput?.autoArchiveAfterDays,
-                  staleIdleMinutes: updateInput?.staleIdleMinutes,
-                  statusNotifications: updateInput?.statusNotifications,
                   planning: updateInput?.planning,
                   name: updateInput?.name,
                   color: updateInput?.color,
@@ -3158,7 +3147,7 @@ export function registerTasksCli(
               const advisories = new Map(metadata.map(row => [row.taskId, row.advisories ?? []]));
               const health = new Map(
                 metadata.map(
-                  (row) => [row.taskId, threadHealthJson(row.threadHealth, Date.now())],
+                  (row) => [row.taskId, threadHealthJson(row.threadHealth)],
                 ),
               );
               const counts = new Map((await domain.questionCounts({ taskIds: result.tasks.map(task => task.id) })).counts.map(row => [row.taskId, row]));
@@ -3310,7 +3299,7 @@ export function registerTasksCli(
               const cardMeta = (await domain.listTaskCardMeta({ taskIds: [task.id] })).metadata[0]!;
               const { pauses, automatic } = await domain.listPauses({ taskId: task.id });
               const activity = cardMeta.activity;
-              const threadHealth = threadHealthJson(cardMeta.threadHealth, Date.now());
+              const threadHealth = threadHealthJson(cardMeta.threadHealth);
               const { pullRequests, unavailableThreadIds } =
                 tasksRpcContract.listTaskPullRequests.output.parse(
                   await domain.listTaskPullRequests(

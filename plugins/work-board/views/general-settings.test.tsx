@@ -45,7 +45,7 @@ it("shows the three General cards with no project, and saves selects and switche
     expect(within(general).getAllByRole("region").map((node) => within(node).getAllByRole("heading", { level: 3 })[0]!.textContent))
       .toEqual(["Start and links", "Navigation badges", "Storage"]);
     for (const name of ["Start and links", "Navigation badges", "Storage"]) expect(within(general).getByRole("region", { name })).toBeTruthy();
-    // Six labelled switches without the repeated prefix, read from the native values; what they count is said once.
+    // Five labelled switches without the repeated prefix, read from the native values; what they count is said once.
     const badgeCard = within(general).getByRole("region", { name: "Navigation badges" });
     const badges = within(badgeCard).getAllByRole("switch");
     const badgePatterns = [
@@ -54,7 +54,6 @@ it("shows the three General cards with no project, and saves selects and switche
       /in review/i,
       /unanswered questions/i,
       /failed thread/i,
-      /idle thread/i,
     ];
     expect(badges).toHaveLength(badgePatterns.length);
     const badgeNames = badges.map((node) => node.getAttribute("aria-label") ?? "");
@@ -62,7 +61,7 @@ it("shows the three General cards with no project, and saves selects and switche
       expect(badgeNames[index]).toMatch(pattern);
     });
     expect(new Set(badgeNames).size).toBe(badgePatterns.length);
-    expect(badges.map((node) => node.getAttribute("aria-checked"))).toEqual(["true", "true", "false", "false", "false", "false"]);
+    expect(badges.map((node) => node.getAttribute("aria-checked"))).toEqual(["true", "true", "false", "false", "false"]);
     for (const node of badges) expect(node.hasAttribute("aria-describedby")).toBe(false);
     fireEvent.click(within(badgeCard).getByRole("button", { name: "About Navigation badges" }));
     expect(within(document.body).getAllByText(/counted in the Work Board navigation badge/)).toHaveLength(1);

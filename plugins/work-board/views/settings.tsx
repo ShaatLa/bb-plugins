@@ -37,7 +37,7 @@ import {
 } from "../shared/statuses.js";
 import type { Project } from "../shared/contract.js";
 import { errorMessage } from "../shared/errors.js";
-import type { archiveSettingSchema, autoArchiveAfterDaysSchema, planExemptionPolicySchema, planningSchema, statusNotificationsSchema, staleIdleThresholdSchema } from "../shared/project-settings";
+import type { archiveSettingSchema, autoArchiveAfterDaysSchema, planExemptionPolicySchema, planningSchema } from "../shared/project-settings";
 import type { z } from "zod";
 import { NewProjectDialog } from "./manage/new-project-dialog.js";
 import { DeleteStatusDialog, type StatusDeletion } from "./status-delete-dialog.js";
@@ -421,8 +421,6 @@ function StatusFailures({ project }: { project: Project }) {
 type SectionProps = { project: Project; onSaved: () => void; surfaceMode?: "owner" | "readonly" | "session" };
 type ProjectChanges = {
   autoArchiveAfterDays?: z.infer<typeof autoArchiveAfterDaysSchema>;
-  staleIdleMinutes?: z.infer<typeof staleIdleThresholdSchema>;
-  statusNotifications?: z.infer<typeof statusNotificationsSchema>;
   archiveThreadsOnClose?: z.infer<typeof archiveSettingSchema>;
   archiveReviewerOnApproval?: z.infer<typeof archiveSettingSchema>;
   planFreeze?: Project["planFreeze"];
@@ -608,24 +606,6 @@ function ArchivingSection({ project, onSaved }: SectionProps) {
   );
 }
 
-function ActivitySection({ project, onSaved }: SectionProps) {
-  const { busy, status, update } = useProjectUpdate(project, onSaved);
-  return (
-    <SettingsCard title="Activity and notifications" description="Idle-thread markers and your notifications for this project." save={status}>
-      <SelectRow label="Flag idle threads after" value={project.staleIdleMinutes ?? "45"} disabled={busy}
-        onChange={(value) => void update({ staleIdleMinutes: value })}
-        options={[["off", "Off"], ["30", "30 minutes"], ["45", "45 minutes"], ["60", "60 minutes"], ["120", "2 hours"]]}
-        hint="Amber marker on idle attached threads; nothing is sent."
-        details="Display an amber marker for idle attached threads in this project. No messages are sent to the thread." />
-      <SelectRow label="Notify me of status changes" value={project.statusNotifications ?? "off"} disabled={busy}
-        onChange={(value) => void update({ statusNotifications: value })}
-        options={[["off", "Off"], ["all", "All status changes"], ["done", "Done only"]]}
-        hint="Uses the channels enabled in BB Push notifications."
-        details="Applies only to this project and uses the enabled channels in BB Push notifications. Status changes you make yourself in the board are not notified." />
-    </SettingsCard>
-  );
-}
-
 function PlanningSection({ project, onSaved }: SectionProps) {
   const updater = useProjectUpdate(project, onSaved);
   return (
@@ -746,7 +726,6 @@ const PROJECT_SECTIONS: { id: string; Section: ComponentType<SectionProps> }[] =
   { id: "session-roles", Section: ({ project, onSaved }) => <SessionRolesSettings projectId={project.id} instructions={project.sessionRoleInstructions ?? ""} onSaved={onSaved} /> },
   { id: "active-cards", Section: ({ project }) => <ActiveLimitSettings projectId={project.id} /> },
   { id: "archiving", Section: ArchivingSection },
-  { id: "activity", Section: ActivitySection },
 ];
 
 function TasksSettingsContent({ surfaceMode }: { surfaceMode: "owner" | "readonly" | "session" }) {

@@ -12,14 +12,14 @@ afterEach(() => {
 
 const PROJECT_ID = "01HZZZZZZZZZZZZZZZZZZZZZP1";
 const TASK_ID = "01HZZZZZZZZZZZZZZZZZZZZZT1";
-const badgeCount = (count: number, timeBased = false) => ({ count, counts: { open: count }, criteria: ["open"], timeBased });
+const badgeCount = (count: number) => ({ count, counts: { open: count }, criteria: ["open"] });
 
-function renderBadge(timeBased = false) {
+function renderBadge() {
   function Probe() {
     useOpenTasksBadge();
     return null;
   }
-  const navigationBadge = vi.fn(() => badgeCount(3, timeBased));
+  const navigationBadge = vi.fn(() => badgeCount(3));
   const slot = renderSlot({ component: Probe } as never, {}, { rpc: { navigationBadge } as never });
   const refreshes = () => navigationBadge.mock.calls.length;
   return { slot, refreshes };
@@ -74,18 +74,3 @@ it("defers refreshes while hidden and refreshes once on becoming visible", async
   expect(refreshes()).toBe(2);
 });
 
-it("skips the time-based interval while hidden", async () => {
-  vi.useFakeTimers();
-  const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
-  const { refreshes } = renderBadge(true);
-  await act(() => vi.advanceTimersByTimeAsync(0));
-  expect(refreshes()).toBe(1);
-
-  visibility.mockReturnValue("hidden");
-  await act(() => vi.advanceTimersByTimeAsync(60_000));
-  expect(refreshes()).toBe(1);
-
-  visibility.mockReturnValue("visible");
-  await act(() => vi.advanceTimersByTimeAsync(60_000));
-  expect(refreshes()).toBe(2);
-});

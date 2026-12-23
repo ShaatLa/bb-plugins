@@ -5,7 +5,6 @@ export const BADGE_CRITERIA = [
   "in_review",
   "needs_answer",
   "failed_thread",
-  "stale_idle",
 ] as const;
 export type BadgeCriterion = (typeof BADGE_CRITERIA)[number];
 
@@ -18,7 +17,6 @@ export const BADGE_CRITERION_LABELS: Record<BadgeCriterion, string> = {
   in_review: "Tasks in review",
   needs_answer: "Tasks with unanswered questions",
   failed_thread: "Tasks with a failed thread",
-  stale_idle: "Tasks with an idle thread and no update",
 };
 
 const PHRASES: Record<BadgeCriterion, string> = {
@@ -27,7 +25,6 @@ const PHRASES: Record<BadgeCriterion, string> = {
   in_review: "in review",
   needs_answer: "with unanswered questions",
   failed_thread: "with a failed thread",
-  stale_idle: "with an idle thread and no update",
 };
 
 const tasks = (count: number) => `${count} ${count === 1 ? "task" : "tasks"}`;

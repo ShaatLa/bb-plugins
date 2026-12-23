@@ -9,7 +9,6 @@ export const BADGE_FIELDS = {
   in_review: "badgeInReview",
   needs_answer: "badgeNeedsAnswer",
   failed_thread: "badgeFailedThread",
-  stale_idle: "badgeStaleIdle",
 } as const satisfies Record<BadgeCriterion, string>;
 type BadgeField = (typeof BADGE_FIELDS)[BadgeCriterion];
 

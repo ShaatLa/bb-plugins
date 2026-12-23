@@ -60,7 +60,7 @@ describe("an agent cannot close a card while an owner question is open", () => {
   it("clears Waiting on me and the needs-answer badge after a decision is withdrawn", async () => {
     const f = setup();
     const decision = await f.ask("decision");
-    const badges = () => navigationBadgeCounts(f.bb, f.store, ["needs_answer", "waiting_on_owner"], Date.now()).counts;
+    const badges = () => navigationBadgeCounts(f.bb, ["needs_answer", "waiting_on_owner"]).counts;
     expect(badges()).toEqual({ needs_answer: 1, waiting_on_owner: 1 });
     await f.structured.handlers.withdrawQuestion({ taskId: f.task.id, questionId: decision.id, revision: 1, reason: "Review canceled", authorName: "Agent" });
     expect(badges()).toEqual({ needs_answer: 0, waiting_on_owner: 0 });

@@ -22,7 +22,7 @@ import { closeTaskOccurrences, markTrackerDirty, touchAttention } from "../atten
 import { endPauses } from "../pause/store";
 import { assertLinkChangeAllowed } from "../attention/modes";
 import { exemptionViews, planExemptionActive, removeExemption, type PlanExemptionView } from "../plan-exemption/record.js";
-import { sessionRoleInstructionsSchema, archiveSettingSchema, maxPlanIterationsSchema, ownerLanguageSchema, autoArchiveAfterDaysSchema, planExemptionPolicySchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema, leadIdleMinutesSchema } from "../shared/project-settings";
+import { sessionRoleInstructionsSchema, archiveSettingSchema, maxPlanIterationsSchema, ownerLanguageSchema, autoArchiveAfterDaysSchema, planExemptionPolicySchema, planningSchema, leadIdleMinutesSchema } from "../shared/project-settings";
 import { syncLeadMode } from "../attention/lead-idle-mode";
 import { taskDateFiltersSchema } from "../shared/task-dates.js";
 import {
@@ -107,10 +107,8 @@ interface FolderRow {
 interface ProjectRow {
   workflow_policy: string | null;
   auto_archive_after_days: string | null;
-  stale_idle_minutes: string | null;
   lead_idle_notices: string;
   lead_idle_minutes: number;
-  status_notifications: string | null;
   archive_threads_on_close: string;
   strict_planning: string;
   overview: string;
@@ -435,10 +433,8 @@ function projectFromRow(row: ProjectRow): Project {
   return {
     ...(row.workflow_policy == null ? {} : { workflowPolicy: workflowPolicySchema.parse(JSON.parse(row.workflow_policy)) }),
     autoArchiveAfterDays: autoArchiveAfterDaysSchema.parse(row.auto_archive_after_days ?? "off"),
-    staleIdleMinutes: staleIdleThresholdSchema.parse(row.stale_idle_minutes ?? "45"),
     leadIdleNotices: archiveSettingSchema.parse(row.lead_idle_notices),
     leadIdleMinutes: leadIdleMinutesSchema.parse(row.lead_idle_minutes),
-    statusNotifications: statusNotificationsSchema.parse(row.status_notifications ?? "off"),
     archiveThreadsOnClose: archiveSettingSchema.parse(row.archive_threads_on_close),
     strictPlanning: archiveSettingSchema.parse(row.strict_planning),
     planFreeze: archiveSettingSchema.parse(row.strict_planning),
@@ -845,8 +841,8 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     >(
       `
       INSERT INTO projects
-        (id, name, prefix, next_task_number, color, folder_id, linked_bb_project_id, created_at, auto_archive_after_days, stale_idle_minutes, status_notifications)
-      VALUES (?, ?, ?, 1, ?, ?, ?, ?, 'off', '45', 'off')
+        (id, name, prefix, next_task_number, color, folder_id, linked_bb_project_id, created_at, auto_archive_after_days)
+      VALUES (?, ?, ?, 1, ?, ?, ?, ?, 'off')
     `,
     ).run(
       id,
@@ -981,12 +977,12 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
       // A tracker bound to manager attention keeps its BB project link; a bound BB project takes no second tracker.
       if (input.linkedBbProjectId !== undefined) assertLinkChangeAllowed(db, id, current.linkedBbProjectId ?? null, validateLinkedBbProjectId(input.linkedBbProjectId));
       db.prepare<
-        [string, string, string, string | null, string | null, string, string | null, string, string, string, string, string, string, string, string, string, number, string | null, string | null, string]
+        [string, string, string, string | null, string | null, string, string | null, string, string, string, string, string, string, string, number, string | null, string | null, string]
       >(
         `
       UPDATE projects
       SET name = ?, prefix = ?, color = ?, folder_id = ?, linked_bb_project_id = ?, statuses = ?, workflow_policy = ?,
-          auto_archive_after_days = ?, stale_idle_minutes = ?, status_notifications = ?, archive_threads_on_close = ?, archive_reviewer_on_approval = ?, notify_manager_on_plan_scope_change = ?, steer_reviewer_verdicts = ?, strict_planning = ?, planning = ?, plan_flags_initialized = ?, planning_changed_at = ?, planning_previous = ?
+          auto_archive_after_days = ?, archive_threads_on_close = ?, archive_reviewer_on_approval = ?, notify_manager_on_plan_scope_change = ?, steer_reviewer_verdicts = ?, strict_planning = ?, planning = ?, plan_flags_initialized = ?, planning_changed_at = ?, planning_previous = ?
       WHERE id = ?
     `,
       ).run(
@@ -1006,8 +1002,6 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
         JSON.stringify(statuses),
         policy ? JSON.stringify(policy) : null,
         autoArchiveAfterDaysSchema.parse(input.autoArchiveAfterDays ?? current.autoArchiveAfterDays ?? "off"),
-        staleIdleThresholdSchema.parse(input.staleIdleMinutes ?? current.staleIdleMinutes ?? "45"),
-        statusNotificationsSchema.parse(input.statusNotifications ?? current.statusNotifications ?? "off"),
         archiveSettingSchema.parse(input.archiveThreadsOnClose ?? current.archiveThreadsOnClose ?? "on"),
         archiveSettingSchema.parse(input.archiveReviewerOnApproval ?? current.archiveReviewerOnApproval ?? "on"),
         archiveSettingSchema.parse(input.notifyManagerOnPlanScopeChange ?? current.notifyManagerOnPlanScopeChange ?? "on"),
@@ -1050,7 +1044,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
         for (const task of stranded) {
           const target = moves[task.status]!;
           try {
-            updateTaskTransaction(task.id, { status: target, statusLog: { by, cause: "status deleted" }, notifyStatus: false }, { fromLabel: statusLabel(task.status, before), source: current });
+            updateTaskTransaction(task.id, { status: target, statusLog: { by, cause: "status deleted" } }, { fromLabel: statusLabel(task.status, before), source: current });
             movedIds.push(task.id);
           } catch (error) {
             refused.push(`${task.key}: ${error instanceof Error ? error.message : String(error)}`);

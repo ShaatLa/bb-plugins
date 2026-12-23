@@ -54,7 +54,7 @@ it("refreshes the unattached row advisory on a policy signal without polling", a
       const snapshot = debt;
       if (!held && ids.includes(task.id)) { held = true; await initialGate; }
       else if (holdNext && ids.includes(task.id)) { holdNext = false; olderHeld = true; await olderGate; olderDone = true; }
-      return { metadata: ids.map((id) => ({ taskId: id, attachmentCount: 0, taskThreads: [], threadHealth: { failed: [], idle: null }, advisories: snapshot && id === task.id ? [{ kind: "plan-debt", taskKey: task.key, since: "2026-01-01T00:00:00.000Z", checkedAt: "2026-01-01T00:00:00.000Z", validUntil: "2099-01-01T00:00:00.000Z", planVersion: null, planState: null }] : [] })) };
+      return { metadata: ids.map((id) => ({ taskId: id, attachmentCount: 0, taskThreads: [], threadHealth: { failed: [] }, advisories: snapshot && id === task.id ? [{ kind: "plan-debt", taskKey: task.key, since: "2026-01-01T00:00:00.000Z", checkedAt: "2026-01-01T00:00:00.000Z", validUntil: "2099-01-01T00:00:00.000Z", planVersion: null, planState: null }] : [] })) };
     },
   } });
   await slot.findByText("Exempt task");
@@ -110,7 +110,7 @@ it("only refreshes displayed rows in a filtered mixed-project list and loads a r
     listTaskCardMeta: (input: unknown) => {
       const ids = rpcInput(input).taskIds as string[];
       reads.push(ids);
-      return { metadata: ids.map((id) => ({ taskId: id, attachmentCount: 0, taskThreads: [], threadHealth: { failed: [], idle: null }, advisories: [] })) };
+      return { metadata: ids.map((id) => ({ taskId: id, attachmentCount: 0, taskThreads: [], threadHealth: { failed: [] }, advisories: [] })) };
     },
   } });
   await slot.findByText("Hidden");
@@ -128,12 +128,9 @@ it("only refreshes displayed rows in a filtered mixed-project list and loads a r
   expect(reads.slice(beforeVisible)).toEqual([[hidden.id]]);
 });
 
-it("marks failed and stale-idle tasks in the list", async () => {
-  vi.useFakeTimers({ toFake: ["Date"] });
-  vi.setSystemTime(new Date("2026-10-28T08:52:00.000Z"));
+it("marks only failed tasks in the list", async () => {
   const failed = makeTask({ id: "01HZT1", projectId: PROJECT_ID, number: 1, key: "TSK-1", title: "Failed", position: 1 });
-  const idle = makeTask({ id: "01HZT2", projectId: PROJECT_ID, number: 2, key: "TSK-2", title: "Idle", position: 2 });
-  const quiet = makeTask({ id: "01HZT3", projectId: PROJECT_ID, number: 3, key: "TSK-3", title: "Quiet", position: 3 });
+  const quiet = makeTask({ id: "01HZT3", projectId: PROJECT_ID, number: 2, key: "TSK-2", title: "Quiet", position: 2 });
   const meta = (taskId: string, threadHealth: unknown) => ({ taskId, attachmentCount: 0, taskThreads: [], threadHealth });
   const slot = renderSlot(app.navPanels[0]!, { subPath: PROJECT_ID }, { rpc: {
     listProjects: () => ({ projects: [project] }),
@@ -141,21 +138,17 @@ it("marks failed and stale-idle tasks in the list", async () => {
     listPresets: () => ({ presets: [] }),
     sidebarSummary: () => ({ projects: [] }),
     listLabels: () => ({ labels: [] }),
-    listTasks: () => ({ tasks: [failed, idle, quiet] }),
+    listTasks: () => ({ tasks: [failed, quiet] }),
     listQuestions: () => ({ questions: [] }),
     listTaskCardMeta: () => ({ metadata: [
-      meta(failed.id, { failed: [{ threadId: "thr_f", title: "Broken worker", failedAt: "2026-10-28T08:40:00.000Z" }], idle: null }),
-      meta(idle.id, { failed: [], idle: { threadId: "thr_i", since: "2026-10-28T08:00:00.000Z", thresholdMinutes: 45 } }),
-      meta(quiet.id, { failed: [], idle: null }),
+      meta(failed.id, { failed: [{ threadId: "thr_f", title: "Broken worker", failedAt: "2026-10-28T08:40:00.000Z" }] }),
+      meta(quiet.id, { failed: [] }),
     ] }),
   } });
   const row = (key: string) => slot.container.querySelector(`[data-task-key="${key}"]`)!;
   await slot.findByRole("img", { name: /^Thread Broken worker failed/ });
   expect(row("TSK-1").querySelector('[data-thread-health="failed"]')).not.toBeNull();
-  const idleMarker = await slot.findByRole("img", { name: "Thread idle 52 min, task not updated" });
-  expect(row("TSK-2").contains(idleMarker)).toBe(true);
-  expect(idleMarker.querySelector("svg")).not.toBeNull();
-  expect(row("TSK-3").querySelector("[data-thread-health]")).toBeNull();
+  expect(row("TSK-2").querySelector("[data-thread-health]")).toBeNull();
 });
 
 it("renders activity on a list row", async () => {
@@ -164,7 +157,7 @@ it("renders activity on a list row", async () => {
     listProjects: () => ({ projects: [project] }), listFolders: () => ({ folders: [] }),
     listPresets: () => ({ presets: [] }), sidebarSummary: () => ({ projects: [] }),
     listLabels: () => ({ labels: [] }), listTasks: () => ({ tasks: [task] }), listQuestions: () => ({ questions: [] }),
-    listTaskCardMeta: () => ({ metadata: [{ taskId: task.id, attachmentCount: 0, taskThreads: [], threadHealth: { failed: [], idle: null }, activity: { state: "queued", workingCount: 0, attachedCount: 1, sessions: [{ threadId: "t", title: "Worker", role: "worker", state: "queued" }], terminalWarning: false, hasFailure: false } }] }),
+    listTaskCardMeta: () => ({ metadata: [{ taskId: task.id, attachmentCount: 0, taskThreads: [], threadHealth: { failed: [] }, activity: { state: "queued", workingCount: 0, attachedCount: 1, sessions: [{ threadId: "t", title: "Worker", role: "worker", state: "queued" }], terminalWarning: false, hasFailure: false } }] }),
   } });
   const badge = await slot.findByText("Queued");
   expect(slot.container.querySelector('[data-task-key="TSK-4"]')?.contains(badge)).toBe(true);
@@ -180,8 +173,8 @@ it("shows a pause on a list row: its reasons on the Paused state, and a Paused c
     listPresets: () => ({ presets: [] }), sidebarSummary: () => ({ projects: [] }),
     listLabels: () => ({ labels: [] }), listTasks: () => ({ tasks: [paused, working] }), listQuestions: () => ({ questions: [] }),
     listTaskCardMeta: () => ({ metadata: [
-      { taskId: paused.id, attachmentCount: 0, taskThreads: [], threadHealth: { failed: [], idle: null }, activity: activity("paused", 0), pauses },
-      { taskId: working.id, attachmentCount: 0, taskThreads: [], threadHealth: { failed: [], idle: null }, activity: activity("working", 1), pauses },
+      { taskId: paused.id, attachmentCount: 0, taskThreads: [], threadHealth: { failed: [] }, activity: activity("paused", 0), pauses },
+      { taskId: working.id, attachmentCount: 0, taskThreads: [], threadHealth: { failed: [] }, activity: activity("working", 1), pauses },
     ] }),
   } });
   const row = (key: string) => slot.container.querySelector(`[data-task-key="${key}"]`)!;
@@ -207,7 +200,7 @@ it("recovers a failed metadata read with a scoped project signal", async () => {
       const ids = rpcInput(input).taskIds as string[];
       reads.push(ids);
       if (reads.length === 1) await first;
-      return { metadata: ids.map(id => ({ taskId: id, attachmentCount: 0, taskThreads: [], threadHealth: { failed: [], idle: null }, advisories: id === task.id ? [{ kind: "plan-debt", taskKey: task.key, since: "2026-01-01T00:00:00.000Z", checkedAt: "2026-01-01T00:00:00.000Z", validUntil: "2099-01-01T00:00:00.000Z", planVersion: null, planState: null }] : [] })) };
+      return { metadata: ids.map(id => ({ taskId: id, attachmentCount: 0, taskThreads: [], threadHealth: { failed: [] }, advisories: id === task.id ? [{ kind: "plan-debt", taskKey: task.key, since: "2026-01-01T00:00:00.000Z", checkedAt: "2026-01-01T00:00:00.000Z", validUntil: "2099-01-01T00:00:00.000Z", planVersion: null, planState: null }] : [] })) };
     },
   } });
   await slot.findByText("Recovery");

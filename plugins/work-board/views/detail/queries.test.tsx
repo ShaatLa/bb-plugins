@@ -63,7 +63,7 @@ function render(epics: () => ReturnType<typeof epic>[] = () => [], metadata: () 
 describe("task detail realtime cost", () => {
   it("refreshes the unattached card advisory on its project's policy signal only", async () => {
     let debt = false;
-    const meta = () => [{ taskId: task.id, attachmentCount: 0, taskThreads: [], threadHealth: { failed: [], idle: null }, advisories: debt ? [{ kind: "plan-debt", taskKey: task.key, since: "2026-01-01T00:00:00.000Z", checkedAt: "2026-01-01T00:00:00.000Z", validUntil: "2099-01-01T00:00:00.000Z", planVersion: null, planState: null }] : [] }];
+    const meta = () => [{ taskId: task.id, attachmentCount: 0, taskThreads: [], threadHealth: { failed: [] }, advisories: debt ? [{ kind: "plan-debt", taskKey: task.key, since: "2026-01-01T00:00:00.000Z", checkedAt: "2026-01-01T00:00:00.000Z", validUntil: "2099-01-01T00:00:00.000Z", planVersion: null, planState: null }] : [] }];
     const slot = render(() => [], meta);
     await waitUntil(() => slot.getByRole("textbox", { name: "Task title" }));
     await settle();

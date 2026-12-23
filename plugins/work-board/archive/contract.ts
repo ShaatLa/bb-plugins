@@ -92,7 +92,7 @@ export const archiveProjectSchema = z
       z.literal(47),
     ]),
     // `specLabels` was a v28 field; it is read and ignored.
-    project: projectSchema.omit({ planFreeze: true, overview: true, maxPlanIterations: true, ownerLanguage: true, planExemptionPolicy: true, requireRecapApproval: true, sessionRoleInstructions: true }).extend({ specLabels: z.array(z.string()).optional(), checkReceipt: z.unknown().optional(), checkReadiness: z.unknown().optional(), doneRequiresReview: z.unknown().optional(), doneFromStatuses: z.unknown().optional() }).transform(({ checkReceipt: _receipt, checkReadiness: _readiness, doneRequiresReview: _review, doneFromStatuses: _statuses, ...project }) => project),
+    project: projectSchema.omit({ planFreeze: true, overview: true, maxPlanIterations: true, ownerLanguage: true, planExemptionPolicy: true, requireRecapApproval: true, sessionRoleInstructions: true }).extend({ specLabels: z.array(z.string()).optional(), checkReceipt: z.unknown().optional(), checkReadiness: z.unknown().optional(), doneRequiresReview: z.unknown().optional(), doneFromStatuses: z.unknown().optional(), staleIdleMinutes: z.unknown().optional(), statusNotifications: z.unknown().optional() }).transform(({ checkReceipt: _receipt, checkReadiness: _readiness, doneRequiresReview: _review, doneFromStatuses: _statuses, staleIdleMinutes: _idle, statusNotifications: _notifications, ...project }) => project),
     gitSync: archivedGitSyncConfigSchema.optional(),
     folders: z.array(folderSchema),
     labels: z.array(labelSchema),

@@ -53,7 +53,7 @@ function setup() {
   return { project, failedTask, idleTask, reviewTask, rpc, sdk };
 }
 
-it.each(["main", "side"])("marks failed and stale-idle threads on the %s board", async (surface) => {
+it.each(["main", "side"])("marks only failed threads on the %s board", async (surface) => {
   const { project, failedTask, idleTask, reviewTask, rpc, sdk } = setup();
   const options = { rpc, sdk };
   const slot =
@@ -63,9 +63,8 @@ it.each(["main", "side"])("marks failed and stale-idle threads on the %s board",
   const card = (key: string) => slot.container.querySelector(`[data-task-key="${key}"]`)!;
   const failed = await slot.findByRole("img", { name: /^Thread Broken worker failed/ });
   expect(card(failedTask.key).contains(failed)).toBe(true);
-  const idle = await slot.findByRole("img", { name: "Thread idle 52 min, task not updated" });
-  expect(card(idleTask.key).contains(idle)).toBe(true);
-  expect(idle.querySelector("svg")).not.toBeNull();
+  // A long-idle thread on an untouched card is not marked.
+  expect(card(idleTask.key).querySelector("[data-thread-health]")).toBeNull();
   expect(card(reviewTask.key).querySelector("[data-thread-health]")).toBeNull();
 });
 

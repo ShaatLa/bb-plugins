@@ -904,7 +904,7 @@ it("refuses a repository switch or rule match built on outdated settings, shows 
   await git.findByTestId("git-conflict");
   expect(data.config(f.project.id).overlapRules).toEqual([{ pattern: "src/**", match: "changed" }]);
   // `expected` is only for git.* keys.
-  await expect(f.harness.callRpc("config.set", { projectId: f.project.id, key: "staleIdleMinutes", value: "30", expected: "45" })).rejects.toThrow(/git\.\* keys only/);
+  await expect(f.harness.callRpc("config.set", { projectId: f.project.id, key: "autoArchiveAfterDays", value: "7", expected: "off" })).rejects.toThrow(/git\.\* keys only/);
 });
 
 it("sends Discard through Reload while a conflict stands, and clears the conflict only once a later read is adopted", async () => {

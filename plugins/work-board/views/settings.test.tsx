@@ -121,25 +121,22 @@ it("switches automation, statuses and Git settings together without changing the
     registerTasksApi(bb, store);
     const first = store.tasks.createProject({ name: "Alpha", prefix: "A", color: "blue" });
     const second = store.tasks.createProject({ name: "Beta", prefix: "B", color: "red" });
-    store.tasks.updateProject(first.id, { autoArchiveAfterDays: "7", staleIdleMinutes: "30" });
-    store.tasks.updateProject(second.id, { autoArchiveAfterDays: "14", staleIdleMinutes: "120" });
+    store.tasks.updateProject(first.id, { autoArchiveAfterDays: "7" });
+    store.tasks.updateProject(second.id, { autoArchiveAfterDays: "14" });
     const methods = ["getBoardPreferences", "listProjects", "updateProject", "getGitSyncConfig"];
     const settings = renderSlot(app.settingsSections[0]!, {}, { rpc: Object.fromEntries(
       methods.map((method) => [method, (input: unknown) => harness.callRpc(method, input)]),
     ) });
     const archiveSelect = () => settings.getByRole("combobox", { name: "Archive completed tasks after" });
-    const idleSelect = () => settings.getByRole("combobox", { name: "Flag idle threads after" });
     await waitFor(() => expect(archiveSelect().textContent).toContain("7 days"));
-    expect(idleSelect().textContent).toContain("30 minutes");
     fireEvent.click(settings.getByRole("combobox", { name: "Settings project" }));
     fireEvent.click(await settings.findByRole("option", { name: "Beta" }));
     await waitFor(() => expect(archiveSelect().textContent).toContain("14 days"));
-    expect(idleSelect().textContent).toContain("2 hours");
     await waitFor(() => expect(settings.rpcCalls).toContainEqual(expect.objectContaining({ method: "getGitSyncConfig", input: { projectId: second.id } })));
     fireEvent.click(archiveSelect());
     fireEvent.click(await settings.findByRole("option", { name: "Off" }));
     await waitFor(() => expect(store.tasks.getProject(second.id)?.autoArchiveAfterDays).toBe("off"));
-    expect(store.tasks.getProject(first.id)).toMatchObject({ autoArchiveAfterDays: "7", staleIdleMinutes: "30" });
+    expect(store.tasks.getProject(first.id)).toMatchObject({ autoArchiveAfterDays: "7" });
     fireEvent.click(settings.getByRole("combobox", { name: "Settings project" }));
     fireEvent.click(await settings.findByRole("option", { name: "Alpha" }));
     await waitFor(() => expect(archiveSelect().textContent).toContain("7 days"));
@@ -551,7 +548,6 @@ it("lets the owner pick each planning mode for the selected project, and the cho
       /session roles/i,
       /active cards/i,
       /archiving/i,
-      /activity.*notifications/i,
     ];
     const projectCards = cards("Project");
     expect(projectCards).toHaveLength(projectCardPatterns.length);
@@ -567,10 +563,7 @@ it("lets the owner pick each planning mode for the selected project, and the cho
     const archiveBoxes = within(settings.getByRole("region", { name: "Archiving" })).getAllByRole("combobox");
     expect(archiveBoxes).toHaveLength(1);
     expect(archiveBoxes[0]!.getAttribute("aria-label")).toMatch(/archive.*after/i);
-    const activityBoxes = within(settings.getByRole("region", { name: "Activity and notifications" })).getAllByRole("combobox");
-    expect(activityBoxes).toHaveLength(2);
-    expect(activityBoxes[0]!.getAttribute("aria-label")).toMatch(/idle.*after/i);
-    expect(activityBoxes[1]!.getAttribute("aria-label")).toMatch(/notify.*status changes/i);
+    expect(settings.queryByRole("region", { name: "Activity and notifications" })).toBeNull();
     expect(mode().textContent).toContain("Off");
     // The reviewer switch is shown only while planning is not Off.
     expect(region().queryByRole("switch", { name: "Archive the plan reviewer after approval" })).toBeNull();
@@ -830,7 +823,7 @@ it.each([false, true])("offers Manage labels and presets above the project secti
     if (hasProject) await settings.findByRole("region", { name: "Planning" });
     else await settings.findByText("Create a project to configure its workflow.");
     const sections = settings.queryByTestId("project-settings");
-    expect(sections ? within(sections).getAllByRole("heading", { level: 3 }) : []).toHaveLength(hasProject ? 10 : 0);
+    expect(sections ? within(sections).getAllByRole("heading", { level: 3 }) : []).toHaveLength(hasProject ? 9 : 0);
     if (sections) expect(manage.compareDocumentPosition(sections) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     fireEvent.click(manage);
     expect(settings.navigateCalls).toContainEqual({ method: "toPluginPanel", path: "work-board", options: { subPath: "manage" } });
@@ -911,33 +904,6 @@ it("shows a failed plan-gated status save like the other settings", async () => 
     fireEvent.click(await settings.findByRole("button", { name: "Remove Done" }));
     expect((await settings.findByRole("alert")).textContent).toMatch(/^Failed: Statuses are locked/);
     expect(store.tasks.getProject(alpha.id)?.statuses?.find(status => status.id === "done")?.requiresApprovedPlan).toBe(true);
-  } finally { cleanup(); await harness.dispose(); }
-});
-
-it("saves notification modes independently for each selected project", async () => {
-  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
-  try {
-    const store = createStore(bb);
-    const alpha = store.tasks.createProject({ name: "Alpha", prefix: "A", color: "blue" });
-    const beta = store.tasks.createProject({ name: "Beta", prefix: "B", color: "red" });
-    registerTasksApi(bb, store);
-    const settings = renderSlot(app.settingsSections[0]!, {}, { rpc: Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)])) });
-    const mode = () => settings.getByRole("combobox", { name: "Notify me of status changes" });
-    await settings.findByRole("combobox", { name: "Notify me of status changes" });
-    fireEvent.click(settings.getByRole("button", { name: "About Notify me of status changes" }));
-    expect(await within(document.body).findByText(/Status changes you make yourself in the board are not notified\./)).toBeTruthy();
-    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
-    fireEvent.click(mode());
-    fireEvent.click(await settings.findByRole("option", { name: "Done only" }));
-    await waitFor(() => expect(store.tasks.getProject(alpha.id)?.statusNotifications).toBe("done"));
-    expect(store.tasks.getProject(beta.id)?.statusNotifications).toBe("off");
-    fireEvent.click(settings.getByRole("combobox", { name: "Settings project" }));
-    fireEvent.click(await settings.findByRole("option", { name: "Beta" }));
-    await waitFor(() => expect(mode().textContent).toContain("Off"));
-    fireEvent.click(mode());
-    fireEvent.click(await settings.findByRole("option", { name: "All status changes" }));
-    await waitFor(() => expect(store.tasks.getProject(beta.id)?.statusNotifications).toBe("all"));
-    expect(store.tasks.getProject(alpha.id)?.statusNotifications).toBe("done");
   } finally { cleanup(); await harness.dispose(); }
 });
 

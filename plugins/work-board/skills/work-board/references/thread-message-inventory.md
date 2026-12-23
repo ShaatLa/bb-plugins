@@ -36,7 +36,7 @@ Inventory follows the producers into direct send, queue append, receipt delivery
 | Failed restoration of a returned session's role | Reachable current lead other than the session, otherwise live project manager | None | Role remains empty until manually corrected; card history remains. |
 | File changes observed after card closure | Session itself and live parent through independent routes | None | Audit remains; both may miss the signal that a card needs reopening. |
 
-Boundary: generic status notifications use Push Notifications, not session chat.  Card comments/system notices, realtime badge changes, CLI replies, and host-generated notices are separate unless a Work Board producer explicitly opens or appends a session turn. Keep them out of a chat-only switch. Queue deletion, turn admission and notification transport batching are mechanisms, not user-facing kinds.
+Boundary: Card comments/system notices, realtime badge changes, CLI replies, and host-generated notices are separate unless a Work Board producer explicitly opens or appends a session turn. Keep them out of a chat-only switch. Queue deletion, turn admission and notification transport batching are mechanisms, not user-facing kinds.
 
 The three report switches are local to this machine and excluded from project archives. Disabled helper reports do not become card comments. Remaining direct-workflow and independent-sender switches are planned follow-up work.
 

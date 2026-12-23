@@ -17,10 +17,9 @@ describe("navigation badge", () => {
       .prepare("INSERT INTO task_questions (id, task_id, payload) VALUES (?, ?, ?)")
       .run("q1", owner.id, JSON.stringify({ selectedOptionIds: [], answerText: "" }));
 
-    const picked = navigationBadgeCounts(bb, store, ["needs_answer", "waiting_on_owner", "in_review"], Date.now());
+    const picked = navigationBadgeCounts(bb, ["needs_answer", "waiting_on_owner", "in_review"]);
     expect(picked).toEqual({ count: 2, counts: { needs_answer: 1, waiting_on_owner: 1, in_review: 1 } });
-    expect(navigationBadgeCounts(bb, store, ["open"], Date.now())).toEqual({ count: 3, counts: { open: 3 } });
-    expect(navigationBadgeCounts(bb, store, ["stale_idle"], Date.now())).toEqual({ count: 0, counts: { stale_idle: 0 } });
+    expect(navigationBadgeCounts(bb, ["open"])).toEqual({ count: 3, counts: { open: 3 } });
     await harness.dispose();
   });
 
@@ -46,7 +45,6 @@ describe("navigation badge", () => {
     expect(await harness.callRpc("navigationBadge", null)).toMatchObject({
       count: 1,
       criteria: ["waiting_on_owner", "in_review"],
-      timeBased: false,
     });
     await harness.callRpc("setNavigationBadgeCriteria", { criteria: [] });
     expect(await harness.callRpc("navigationBadge", null)).toMatchObject({ count: 0, criteria: [] });

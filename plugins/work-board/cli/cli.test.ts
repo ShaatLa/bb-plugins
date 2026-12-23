@@ -123,35 +123,21 @@ describe("bb work-board CLI", () => {
     }
   });
 
-  it("updates project archiving and idle thresholds independently", async () => {
+  it("updates project archiving and refuses the removed settings flags", async () => {
     const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
     try {
       await plugin(bb);
       const store = createStore(bb);
       const first = store.tasks.createProject({ name: "One", prefix: "ONE", color: "blue" });
       const other = store.tasks.createProject({ name: "Two", prefix: "TWO", color: "red" });
-      const result = await harness.runCli(["project", "update", "ONE", "--auto-archive", "14", "--stale-idle", "off", "--json"]);
+      const result = await harness.runCli(["project", "update", "ONE", "--auto-archive", "14", "--json"]);
       expect(result, result.stderr).toMatchObject({ exitCode: 0 });
-      expect(JSON.parse(result.stdout)).toMatchObject({ project: { id: first.id, autoArchiveAfterDays: "14", staleIdleMinutes: "off" } });
-      expect(store.tasks.getProject(other.id)).toMatchObject({ autoArchiveAfterDays: "off", staleIdleMinutes: "45" });
+      expect(JSON.parse(result.stdout)).toMatchObject({ project: { id: first.id, autoArchiveAfterDays: "14" } });
+      expect(store.tasks.getProject(other.id)).toMatchObject({ autoArchiveAfterDays: "off" });
       expect((await harness.runCli(["project", "update", "ONE", "--auto-archive", "1"])).exitCode).toBe(1);
-    } finally {
-      await harness.dispose();
-    }
-  });
-
-  it("configures project status notifications and validates the option", async () => {
-    const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
-    try {
-      await plugin(bb);
-      const store = createStore(bb);
-      const project = store.tasks.createProject({ name: "One", prefix: "ONE", color: "blue" });
-      const result = await harness.runCli(["project", "update", "ONE", "--status-notifications", "done", "--json"]);
-      expect(result, result.stderr).toMatchObject({ exitCode: 0 });
-      expect(JSON.parse(result.stdout)).toMatchObject({ project: { id: project.id, statusNotifications: "done" } });
-      expect((await harness.runCli(["project", "update", "ONE", "--status-notifications", "sometimes"])).exitCode).toBe(1);
-      expect((await harness.runCli(["project", "update", "ONE", "--status-notifications", "off"])).exitCode).toBe(0);
-      expect(store.tasks.getProject(project.id)?.statusNotifications).toBe("off");
+      for (const flag of [["--stale-idle", "off"], ["--status-notifications", "done"]]) {
+        expect((await harness.runCli(["project", "update", "ONE", ...flag])).exitCode).toBe(1);
+      }
     } finally {
       await harness.dispose();
     }
@@ -379,12 +365,19 @@ describe("bb work-board CLI", () => {
     await harness.runCli(["project", "create", "--name", "Config", "--prefix", "CFG"]);
     const config = async (...args: string[]) => harness.runCli(["config", ...args, "--project", "CFG"]);
     try {
-      expect(stdout(await config("get", "staleIdleMinutes"))).toBe("staleIdleMinutes=45");
-      expect(stdout(await config("set", "staleIdleMinutes", "60"))).toBe("staleIdleMinutes=60");
+      expect(stdout(await config("get", "autoArchiveAfterDays"))).toBe("autoArchiveAfterDays=off");
+      expect(stdout(await config("set", "autoArchiveAfterDays", "14"))).toBe("autoArchiveAfterDays=14");
+      // Removed settings still read, so older scripts do not fail; they are not listed and cannot be written.
+      for (const key of ["staleIdleMinutes", "statusNotifications"]) {
+        expect(stdout(await config("get", key))).toBe(`${key}=null`);
+        expect(JSON.parse(stdout(await config("get", key, "--json"))).values).toEqual({ [key]: null });
+        expect((await config("set", key, "off")).exitCode).toBe(1);
+        expect(JSON.parse(stdout(await config("get", "--json"))).values).not.toHaveProperty(key);
+      }
       expect(stdout(await config("set", "git.prWaitIgnoredChecks", "example/ready-check, example/other"))).toBe('git.prWaitIgnoredChecks=["example/ready-check","example/other"]');
       expect(stdout(await config("set", "git.pollMinutes", "10"))).toBe("git.pollMinutes=10");
       const all = JSON.parse(stdout(await config("get", "--json"))).values;
-      expect(all).toMatchObject({ staleIdleMinutes: "60", autoArchiveAfterDays: "off", "git.pollMinutes": 10, "git.prWaitIgnoredChecks": ["example/ready-check", "example/other"], "git.enabled": false });
+      expect(all).toMatchObject({ autoArchiveAfterDays: "14", "git.pollMinutes": 10, "git.prWaitIgnoredChecks": ["example/ready-check", "example/other"], "git.enabled": false });
       // The shared-file switch reads as an effective boolean: derived from the rules while the key is absent.
       expect(stdout(await config("get", "git.overlapEnabled"))).toBe("git.overlapEnabled=false");
       expect(stdout(await config("set", "git.overlapRules", '[{"pattern":"docs/**","match":"changed"}]'))).toBe('git.overlapRules=[{"pattern":"docs/**","match":"changed"}]');
@@ -395,7 +388,7 @@ describe("bb work-board CLI", () => {
       expect(stdout(await config("set", "git.overlapEnabled", "true"))).toBe("git.overlapEnabled=true");
       // Whole-object Git configuration keeps working beside single keys.
       expect(JSON.parse(stdout(await harness.runCli(["git-config", "--project", "CFG"]))).config).toMatchObject({ pollMinutes: 10 });
-      for (const args of [["set", "staleIdleMinutes", "7"], ["set", "git.pollMinutes", "0"], ["get", "unknown"], ["set", "name", "x"]]) {
+      for (const args of [["set", "autoArchiveAfterDays", "1"], ["set", "git.pollMinutes", "0"], ["get", "unknown"], ["set", "name", "x"]]) {
         expect((await config(...args)).exitCode).toBe(1);
       }
       expect((await config("get", "unknown")).stderr).toContain("known: autoArchiveAfterDays");
@@ -549,14 +542,14 @@ describe("bb work-board CLI", () => {
       subtasks: [],
       attachments: [],
       taskThreads: [],
-      threadHealth: { failed: [], staleIdle: null },
+      threadHealth: { failed: [] },
       comments: [],
     });
 
     const store = createStore(bb);
     store.tasks.upsertTaskThread({ taskId: createPayload.task.id, threadId: "thr_broken", presetName: "p", title: "Broken", liveStatus: "failed" });
-    expect(JSON.parse(stdout(await harness.runCli(["show", "cli-1", "--json"]))).threadHealth).toEqual({ failed: ["thr_broken"], staleIdle: null });
-    expect(JSON.parse(stdout(await harness.runCli(["list", "--project", "CLI", "--json"]))).tasks[0].threadHealth).toEqual({ failed: ["thr_broken"], staleIdle: null });
+    expect(JSON.parse(stdout(await harness.runCli(["show", "cli-1", "--json"]))).threadHealth).toEqual({ failed: ["thr_broken"] });
+    expect(JSON.parse(stdout(await harness.runCli(["list", "--project", "CLI", "--json"]))).tasks[0].threadHealth).toEqual({ failed: ["thr_broken"] });
     store.tasks.deleteTaskThread(store.tasks.listTaskThreads(createPayload.task.id)[0]!.id);
 
     const updateResult = await harness.runCli([

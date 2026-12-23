@@ -2,8 +2,6 @@ import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/tes
 import { afterEach, describe, expect, it } from "vitest";
 import { createStore, registerTasksApi } from "../api";
 import plugin from "../server";
-import { evaluateThreadHealth } from "../shared/thread-health";
-import type { TaskThread } from "../shared/contract";
 import { DEFAULT_TASK_STATUSES } from "../shared/statuses";
 import { ensurePlanningStatus, planningStatusOf, startsFromStatus, workflowPolicySchema } from "../shared/workflow-policy";
 import { createStructuredStore } from "../structured/store";
@@ -302,10 +300,6 @@ describe("signals", () => {
     await createStructuredStore(f.bb, f.store).handlers.createQuestion({ taskId: task.id, kind: "decision", askedByThread: null, prompt: "Which one?", steps: [], options: ["A", "B"], mode: "single" });
     const waiting = f.store.tasks.listTasksPage({ projectId: f.project.id, waitingOnOwner: true });
     expect(waiting.tasks.map((entry) => entry.id)).toEqual([task.id]);
-    const link = { id: "id_a", taskId: task.id, threadId: "thr_a", presetName: "p", title: "t", liveStatus: "idle", attachedAt: "2026-10-28T08:00:00.000Z", updatedAt: "2026-10-28T08:00:00.000Z" } as TaskThread;
-    // Not a review or closed status, so an idle planner past the threshold is stale; an unanswered question excuses it.
-    expect(evaluateThreadHealth("planning", [link], "2026-10-28T08:00:00.000Z", 45).idle).not.toBeNull();
-    expect(evaluateThreadHealth("planning", [link], "2026-10-28T08:00:00.000Z", 45, ["in_review"], true).idle).toBeNull();
   });
 
   it("never lets a card in Planning alone into the pilot set of manager attention", () => {

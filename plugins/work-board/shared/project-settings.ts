@@ -6,10 +6,8 @@ export const sessionRoleInstructionsSchema = z.string()
   .nullable();
 
 export const autoArchiveAfterDaysSchema = z.enum(["off", "3", "7", "14", "30"]);
-export const staleIdleThresholdSchema = z.enum(["off", "30", "45", "60", "120"]);
 /** Minutes a card's stopped lead may stay idle before the reminder, and again before the manager is told. */
 export const leadIdleMinutesSchema = z.number().int().min(1).max(1440);
-export const statusNotificationsSchema = z.enum(["off", "all", "done"]);
 /**
  * How plans apply to a project; off is the default for new projects. `optional` is plans and review without any
  * refusal; `required` also keeps a card out of In progress until its plan is approved. The owner or the project manager changes it.
@@ -33,7 +31,3 @@ export const boardPreferencesSchema = z.object({
 export type BoardPreferences = z.infer<typeof boardPreferencesSchema>;
 export const DEFAULT_BOARD_PREFERENCES = boardPreferencesSchema.parse({ defaultScreen: "last-project-board" });
 export const BOARD_PREFERENCES_KEY = "board:preferences";
-
-export function idleThreshold(project: { staleIdleMinutes?: string }): number | null {
-  return project.staleIdleMinutes === "off" ? null : Number(project.staleIdleMinutes ?? "45");
-}

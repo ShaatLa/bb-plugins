@@ -26,7 +26,7 @@ import { sessionRoleCatalog } from "../session-roles/catalog";
 import { replaceCatalog } from "../session-roles/service";
 import { PR_EVENT_KEYS, prEventSettings, setPrEventSetting } from "../git-sync/events";
 import { REPORT_KEYS, reportEnabled, setReportEnabled, reportRoute, reportTypes, setReportRoute, reportDeliveryMode, setReportDeliveryMode, reportGuidance, setReportGuidance, type ReportSettingKey } from "./report-notifications";
-import { archiveSettingSchema, maxPlanIterationsSchema, ownerLanguageSchema, autoArchiveAfterDaysSchema, planExemptionPolicySchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema, leadIdleMinutesSchema } from "../shared/project-settings";
+import { archiveSettingSchema, maxPlanIterationsSchema, ownerLanguageSchema, autoArchiveAfterDaysSchema, planExemptionPolicySchema, planningSchema, leadIdleMinutesSchema } from "../shared/project-settings";
 import { isRetiredProjectConfigKey } from "../shared/retired-config";
 import { DEFAULT_TASK_STATUSES } from "../shared/statuses";
 import { STATUS_FLAG_PREFIX, isManagerSetting, managerSettingRefusal, openToAgents, writeManagerSetting } from "./manager-settings";
@@ -34,10 +34,8 @@ import { STATUS_FLAG_PREFIX, isManagerSetting, managerSettingRefusal, openToAgen
 // Per-project settings addressable one key at a time; Git settings carry a "git." prefix.
 const PROJECT_KEYS = {
   autoArchiveAfterDays: autoArchiveAfterDaysSchema,
-  staleIdleMinutes: staleIdleThresholdSchema,
   leadIdleNotices: archiveSettingSchema,
   leadIdleMinutes: z.coerce.number().pipe(leadIdleMinutesSchema),
-  statusNotifications: statusNotificationsSchema,
   archiveThreadsOnClose: archiveSettingSchema,
   archiveReviewerOnApproval: archiveSettingSchema,
   notifyManagerOnPlanScopeChange: archiveSettingSchema,

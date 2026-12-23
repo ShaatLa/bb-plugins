@@ -10,18 +10,21 @@ import { createStore } from "./api";
 describe("Tasks plugin scaffold", () => {
   it("migrates legacy settings once without replacing project overrides", async () => {
     const { bb, harness } = createFakePluginHost({ pluginId: "work-board", settings: {
-      autoArchiveAfterDays: "14", staleIdleMinutes: "120", defaultScreen: "active",
+      autoArchiveAfterDays: "14", defaultScreen: "active",
     } });
     try {
       const store = createStore(bb);
       const legacy = store.tasks.createProject({ name: "Legacy", prefix: "OLD", color: "blue" });
       const explicit = store.tasks.createProject({ name: "Explicit", prefix: "EXP", color: "red" });
-      bb.storage.database().prepare("UPDATE projects SET auto_archive_after_days = NULL, stale_idle_minutes = NULL WHERE id = ?").run(legacy.id);
+      bb.storage.database().prepare("UPDATE projects SET auto_archive_after_days = NULL WHERE id = ?").run(legacy.id);
+      // Saved preferences may still carry the removed notification mode, which the strict schema refuses.
+      await bb.storage.kv.set("board:preferences", { defaultScreen: "active", statusNotifications: "all" });
       await plugin(bb);
-      expect(store.tasks.getProject(legacy.id)).toMatchObject({ autoArchiveAfterDays: "14", staleIdleMinutes: "120" });
-      expect(store.tasks.getProject(explicit.id)).toMatchObject({ autoArchiveAfterDays: "off", staleIdleMinutes: "45" });
+      expect(await bb.storage.kv.get("board:preferences")).toEqual({ defaultScreen: "active" });
+      expect(store.tasks.getProject(legacy.id)).toMatchObject({ autoArchiveAfterDays: "14" });
+      expect(store.tasks.getProject(explicit.id)).toMatchObject({ autoArchiveAfterDays: "off" });
       expect(await harness.callRpc("getBoardPreferences", null)).toEqual({ defaultScreen: "active" });
-      await harness.callRpc("updateProject", { projectId: legacy.id, autoArchiveAfterDays: "off", staleIdleMinutes: "30" });
+      await harness.callRpc("updateProject", { projectId: legacy.id, autoArchiveAfterDays: "off" });
       const replacement = await harness.lifecycle.reload(plugin);
       try {
         // Only the native global settings stay; the legacy migration fields are gone.
@@ -29,13 +32,13 @@ describe("Tasks plugin scaffold", () => {
         expect(replacement.harness.registrations.services.map(entry => entry.name)).not.toContain("checks-due");
         expect(replacement.harness.registrations.rpcMethods).not.toContain("getChecksStatus");
         expect(replacement.harness.registrations.agentTools.map(entry => entry.name)).not.toContain("work_board_pr_contributor_add");
-        expect(Object.keys(replacement.harness.registrations.settingsDescriptors ?? {})).toEqual(["startScreen", "openThreadsIn", "badgeOpen", "badgeWaitingOnOwner", "badgeInReview", "badgeNeedsAnswer", "badgeFailedThread", "badgeStaleIdle"]);
+        expect(Object.keys(replacement.harness.registrations.settingsDescriptors ?? {})).toEqual(["startScreen", "openThreadsIn", "badgeOpen", "badgeWaitingOnOwner", "badgeInReview", "badgeNeedsAnswer", "badgeFailedThread"]);
         const projects = await replacement.harness.callRpc("listProjects", {});
         expect(projects).toMatchObject({ projects: expect.arrayContaining([
-          expect.objectContaining({ id: legacy.id, autoArchiveAfterDays: "off", staleIdleMinutes: "30" }),
+          expect.objectContaining({ id: legacy.id, autoArchiveAfterDays: "off" }),
         ]) });
         const created = await replacement.harness.callRpc("createProject", { name: "New", prefix: "NEW", color: "blue" });
-        expect(created).toMatchObject({ project: { autoArchiveAfterDays: "off", staleIdleMinutes: "45" } });
+        expect(created).toMatchObject({ project: { autoArchiveAfterDays: "off" } });
         await expect(replacement.harness.callRpc("updateProject", { projectId: legacy.id, autoArchiveAfterDays: "1" })).rejects.toThrow();
       } finally {
         await replacement.harness.dispose();
@@ -45,20 +48,19 @@ describe("Tasks plugin scaffold", () => {
     }
   });
 
-  it("counts, discovers and sends status notices for upgraded result cards", async () => {
+  it("counts and discovers upgraded result cards, and sends no notice for a stored notification mode", async () => {
     const send = vi.fn(async (_input: unknown) => ({ ok: true, channels: ["desktop"] }));
     const { bb, harness } = createFakePluginHost({ pluginId: "work-board", sdk: { plugins: { callRpc: send } } });
     try {
       const f = legacyBoard(bb.storage.database());
       const store = createStore(bb);
-      expect(navigationBadgeCounts(bb, store, ["open"], Date.now()).count).toBe(3);
+      expect(navigationBadgeCounts(bb, ["open"]).count).toBe(3);
       const thread = makeThreadResponse({ id: "thr_discovered", title: "Review EXA-2", projectId: "proj_example", status: "active" });
       attachNamedTaskThread(bb, store, thread);
       expect(store.tasks.listTaskThreads(f.pending).map(link => link.threadId)).toContain(thread.id);
       store.tasks.updateTask(f.pending, { status: "in_progress" });
-      await vi.waitFor(() => expect(send).toHaveBeenCalledWith(expect.objectContaining({
-        method: "notifications.send", input: expect.objectContaining({ title: "EXA-2 · In Progress" }),
-      })));
+      await new Promise(resolve => setTimeout(resolve, 20));
+      expect(send).not.toHaveBeenCalled();
     } finally { await harness.dispose(); }
   });
 

@@ -64,6 +64,8 @@ it("grandfathers existing done comments only until the task leaves done", async 
   store.tasks.updateTask(task.id, { status: "todo" });
   store.tasks.updateTask(task.id, { status: "done" });
   expect(store.tasks.staleStatusFlags().get(task.id)).toEqual(["no_merge_or_outcome"]);
+  // Closing the card started a background thread evaluation; let it finish before the database closes.
+  await new Promise((resolve) => setTimeout(resolve, 20));
   await harness.dispose();
 });
 

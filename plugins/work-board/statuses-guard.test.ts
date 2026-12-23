@@ -38,9 +38,6 @@ const ALLOWED: Record<string, Array<[RegExp, string]>> = {
   "queue/idle-reminder.ts": [[/canceled/, "digest-row states and log words, not task statuses"]],
   "queue/reminder-settings.ts": [[/state='canceled'/, "notice-row state, not a task status"]],
   "shared/badge.ts": [[/in_review/, "the badge criterion name"]],
-  "shared/project-settings.ts": [[/statusNotificationsSchema/, "the notification mode value"]],
-  "views/settings.tsx": [[/Done only/, "the notification mode value"]],
-  "cli/index.ts": [[/status-notifications/, "the notification mode value"]],
   "plans/store.ts": [[/in_review|state/, "plan states"]],
   "plans/pause.ts": [[/in_review/, "plan states"]],
   "plans/iteration-limit.ts": [[/UPDATE plan_iteration_notices SET state='canceled'/, "a notice-row state"]],
@@ -57,7 +54,6 @@ const ALLOWED: Record<string, Array<[RegExp, string]>> = {
   "git-sync/commit-stop.ts": [[/canceled/, "delivery-row states, not task statuses"]],
   "components/task-search.tsx": [[/BodyStatus|BODY_DONE/, "body loading states"]],
   "views/plan/card.tsx": [[/copied|setCopied/, "copy states"]],
-  "status-notifications.ts": [[/statusNotifications === /, "the notification mode value"]],
 };
 
 function sources(directory: string): string[] {

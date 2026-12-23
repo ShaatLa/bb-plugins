@@ -13,7 +13,7 @@ import { RECAP_NOTE_KINDS } from "./recap-notes";
 import { PLAN_NOTE_BODY_MAX, PLAN_NOTE_CONTEXT_MAX, PLAN_NOTE_HEADING_MAX, PLAN_NOTE_KINDS, PLAN_NOTE_QUOTE_MAX, PLAN_NOTE_STATES } from "./plan-notes";
 import type { PluginRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { sessionRoleInstructionsSchema, archiveSettingSchema, maxPlanIterationsSchema, ownerLanguageSchema, autoArchiveAfterDaysSchema, planExemptionPolicySchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema, boardPreferencesSchema, leadIdleMinutesSchema } from "./project-settings";
+import { sessionRoleInstructionsSchema, archiveSettingSchema, maxPlanIterationsSchema, ownerLanguageSchema, autoArchiveAfterDaysSchema, planExemptionPolicySchema, planningSchema, boardPreferencesSchema, leadIdleMinutesSchema } from "./project-settings";
 import {
   TASK_SORTS,
   TASKS_PAGE_DEFAULT_LIMIT,
@@ -360,11 +360,9 @@ export const projectSchema = z
     workflowPolicy: workflowPolicySchema.optional(),
     statuses: taskStatusesSchema.optional(),
     autoArchiveAfterDays: autoArchiveAfterDaysSchema.optional(),
-    staleIdleMinutes: staleIdleThresholdSchema.optional(),
     /** Remind a card's lead that stopped with nothing to wake it, then the manager (default on). */
     leadIdleNotices: archiveSettingSchema.optional(),
     leadIdleMinutes: leadIdleMinutesSchema.optional(),
-    statusNotifications: statusNotificationsSchema.optional(),
     /** v21: archive the sessions Work Board created for a card when it closes (default on). */
     archiveThreadsOnClose: archiveSettingSchema.optional(),
     /** v28: the spec-confirmation gate and the approved-plan freeze (default off). */
@@ -542,8 +540,6 @@ export const costSpanSchema = z
 export const threadHealthSchema = z
   .object({
     failed: z.array(z.object({ threadId: z.string().startsWith("thr_"), title: z.string(), failedAt: z.string() }).strict()),
-    // Armed idle state: the UI compares `since` with its own clock so the marker appears without a server push.
-    idle: z.object({ threadId: z.string().startsWith("thr_"), since: z.string(), thresholdMinutes: z.number().int().positive() }).strict().nullable(),
   })
   .strict();
 
@@ -711,11 +707,9 @@ const updateProjectInputSchema = z
     // Who the deletion moves are written as; the owner's app sends "You".
     authorName: nonBlankStringSchema.optional(),
     autoArchiveAfterDays: autoArchiveAfterDaysSchema.optional(),
-    staleIdleMinutes: staleIdleThresholdSchema.optional(),
     /** Remind a card's lead that stopped with nothing to wake it, then the manager (default on). */
     leadIdleNotices: archiveSettingSchema.optional(),
     leadIdleMinutes: leadIdleMinutesSchema.optional(),
-    statusNotifications: statusNotificationsSchema.optional(),
     archiveThreadsOnClose: archiveSettingSchema.optional(),
     /** v28: the spec-confirmation gate and the approved-plan freeze (default off). */
     strictPlanning: archiveSettingSchema.optional(),
@@ -746,10 +740,8 @@ const updateProjectInputSchema = z
       input.workflowPolicy !== undefined ||
       input.statuses !== undefined ||
       input.autoArchiveAfterDays !== undefined ||
-      input.staleIdleMinutes !== undefined ||
       input.leadIdleNotices !== undefined ||
       input.leadIdleMinutes !== undefined ||
-      input.statusNotifications !== undefined ||
       input.archiveThreadsOnClose !== undefined ||
       input.strictPlanning !== undefined ||
       input.planFreeze !== undefined ||
@@ -2225,7 +2217,6 @@ export const tasksRpcContract = {
         count: z.number().int().nonnegative(),
         counts: z.partialRecord(z.enum(BADGE_CRITERIA), z.number().int().nonnegative()),
         criteria: z.array(z.enum(BADGE_CRITERIA)),
-        timeBased: z.boolean(),
       })
       .strict(),
   },

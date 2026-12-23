@@ -5,7 +5,6 @@ import { samplePauses } from "../pause/sample";
 import { setPauseMode } from "../pause/store";
 import { DEFAULT_TASK_STATUSES } from "../shared/statuses";
 import { resolveRoles } from "../shared/status-roles";
-import { evaluateThreadHealth } from "../shared/thread-health";
 import { getWorkflowPolicy, workflowPolicySchema } from "../shared/workflow-policy";
 import { unfinishedPredecessors } from "../schedule/store";
 
@@ -25,9 +24,9 @@ function setup() {
 }
 
 describe("effects of a status deletion", () => {
-  it("sets and clears the closure by the target, satisfies a dependent, and sends no push notification", async () => {
+  it("sets and clears the closure by the target, and satisfies a dependent", async () => {
     const f = setup();
-    f.store.tasks.updateProject(f.project.id, { statusNotifications: "all", statuses: [...listed(), { id: "shipped", name: "Shipped" }], workflowPolicy: workflowPolicySchema.parse({ closedStatuses: ["done", "canceled", "shipped"] }) });
+    f.store.tasks.updateProject(f.project.id, { statuses: [...listed(), { id: "shipped", name: "Shipped" }], workflowPolicy: workflowPolicySchema.parse({ closedStatuses: ["done", "canceled", "shipped"] }) });
     const blocker = f.store.tasks.createTask({ projectId: f.project.id, title: "Blocker", status: "todo" });
     const dependent = f.store.tasks.createTask({ projectId: f.project.id, title: "Dependent" });
     const closedCard = f.store.tasks.createTask({ projectId: f.project.id, title: "Shipped" });
@@ -43,11 +42,6 @@ describe("effects of a status deletion", () => {
     // moved from a closed status to an open one: the closure is cleared
     expect(f.store.tasks.getTask(closedCard.id)?.status).toBe("backlog");
     expect(f.store.tasks.closures.currentId(closedCard.id)).toBeNull();
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(f.send).not.toHaveBeenCalled();
-    // a normal move still notifies
-    f.store.tasks.updateTask(dependent.id, { status: "in_progress" });
-    await vi.waitFor(() => expect(f.send).toHaveBeenCalledTimes(1));
   });
 
   it("refuses a move to an unknown status through the RPC too", async () => {
@@ -94,8 +88,6 @@ describe("pilot scope and stale-status scope", () => {
     f.store.tasks.updateProject(f.project.id, { statuses: listed("in_review"), workflowPolicy: workflowPolicySchema.parse({ reviewStatus: null, earlyStatuses: [] }) });
     const roles = resolveRoles(f.current());
     expect(roles.review).toBeNull();
-    const link = { threadId: "thr_example", liveStatus: "idle", updatedAt: "2026-10-28T08:00:00.000Z", title: "t" } as never;
-    expect(evaluateThreadHealth("in_progress", [link], "2026-10-28T08:00:00.000Z", 45, [roles.review], false, roles.closed).idle).not.toBeNull();
     f.store.tasks.updateProject(f.project.id, { name: "Renamed" });
     f.store.tasks.updateProject(f.project.id, { statuses: listed("in_review", "todo") });
     expect(roles.early).toEqual([]);

@@ -2421,7 +2421,7 @@ it("round-trips configurable project statuses, their order and custom task stage
   statuses.splice(4, 0, { id: "in_testing", name: "In testing", icon: "testing", color: "steelblue" }, { id: "repair", name: "Repair" });
   const workflowPolicy = workflowPolicySchema.parse({ bugfixStatus: "repair" });
   // Planning off: an import that creates a planning project settles a Planning status, which this round trip does not cover.
-  source.store.tasks.updateProject(source.project.id, { statuses, workflowPolicy, autoArchiveAfterDays: "14", staleIdleMinutes: "120", planning: "off" });
+  source.store.tasks.updateProject(source.project.id, { statuses, workflowPolicy, autoArchiveAfterDays: "14", planning: "off" });
   source.store.tasks.updateTask(source.task.id, { status: "in_testing" });
   source.bb.storage.database().prepare("INSERT OR IGNORE INTO task_activity_history(task_id) VALUES (?)").run(source.task.id);
   const out = join(await directory(), "statuses-v6");
@@ -2429,12 +2429,14 @@ it("round-trips configurable project statuses, their order and custom task stage
   const manifest = JSON.parse(await readFile(join(out, "project.json"), "utf8"));
   expect(manifest.version).toBe(30);
   expect(manifest.project.statuses).toEqual(statuses);
-  expect(manifest.project).toMatchObject({ autoArchiveAfterDays: "14", staleIdleMinutes: "120" });
+  expect(manifest.project).toMatchObject({ autoArchiveAfterDays: "14" });
+  expect(manifest.project).not.toHaveProperty("staleIdleMinutes");
+  expect(manifest.project).not.toHaveProperty("statusNotifications");
   const target = setup();
   await importProject(target.bb, target.store, out, false);
   expect(target.store.tasks.getProject(source.project.id)?.statuses).toEqual(statuses);
   expect(target.store.tasks.getProject(source.project.id)?.workflowPolicy).toEqual(workflowPolicy);
-  expect(target.store.tasks.getProject(source.project.id)).toMatchObject({ autoArchiveAfterDays: "14", staleIdleMinutes: "120" });
+  expect(target.store.tasks.getProject(source.project.id)).toMatchObject({ autoArchiveAfterDays: "14" });
   expect(target.store.tasks.getTask(source.task.id)?.status).toBe("in_testing");
   expect(target.bb.storage.database().prepare("SELECT task_id FROM task_activity_history WHERE task_id=?").get(source.task.id)).toBeDefined();
   const again = join(await directory(), "again");
@@ -2450,14 +2452,17 @@ it("round-trips configurable project statuses, their order and custom task stage
   manifest.version = 8;
   for (const id of manifest.taskIds) { const taskFile = join(out, "tasks", `${id}.json`); const row = JSON.parse(await readFile(taskFile, "utf8")); delete row.dependencies; await writeFile(taskFile, jsonText(row)); }
   delete manifest.project.autoArchiveAfterDays;
-  delete manifest.project.staleIdleMinutes;
+  // Older exporters wrote two settings that were removed since; an import reads and drops them.
+  Object.assign(manifest.project, { staleIdleMinutes: "120", statusNotifications: "all" });
   await writeFile(join(out, "project.json"), jsonText(manifest));
   const legacy = setup();
   await importProject(legacy.bb, legacy.store, out, false);
   expect(legacy.store.tasks.getProject(source.project.id)?.statuses).toEqual(statuses);
-  expect(legacy.store.tasks.getProject(source.project.id)).toMatchObject({ autoArchiveAfterDays: "off", staleIdleMinutes: "45" });
+  expect(legacy.store.tasks.getProject(source.project.id)).toMatchObject({ autoArchiveAfterDays: "off" });
+  expect(legacy.store.tasks.getProject(source.project.id)).not.toHaveProperty("staleIdleMinutes");
+  expect(legacy.store.tasks.getProject(source.project.id)).not.toHaveProperty("statusNotifications");
   await importProject(target.bb, target.store, out, false);
-  expect(target.store.tasks.getProject(source.project.id)).toMatchObject({ autoArchiveAfterDays: "14", staleIdleMinutes: "120" });
+  expect(target.store.tasks.getProject(source.project.id)).toMatchObject({ autoArchiveAfterDays: "14" });
   delete manifest.project.statuses[4].icon;
   delete manifest.project.statuses[4].color;
   await writeFile(join(out, "project.json"), jsonText(manifest));

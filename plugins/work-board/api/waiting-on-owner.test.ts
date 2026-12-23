@@ -46,7 +46,7 @@ it("filters waiting tasks before pagination, orders questions first and respects
   expect(third.nextCursor).toBeNull();
   const explicit = f.store.tasks.listTasksPage({ ...input, sort: "newest", limit: 10 });
   expect(explicit.tasks.map(t => t.id)).toEqual([owner, older, newer].sort((a,b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id)).map(t => t.id));
-  expect(navigationBadgeCounts(f.bb, f.store, ["waiting_on_owner"], Date.now())).toEqual({ count: 3, counts: { waiting_on_owner: 3 } });
+  expect(navigationBadgeCounts(f.bb, ["waiting_on_owner"])).toEqual({ count: 3, counts: { waiting_on_owner: 3 } });
   const list = await f.harness.runCli(["list", "--waiting-on-owner", "--project", "WAIT", "--limit", "1", "--json"]);
   expect(list.exitCode).toBe(0);
   expect(JSON.parse(list.stdout).tasks[0]).toMatchObject({ id: newer.id, waitingOnOwner: true });
