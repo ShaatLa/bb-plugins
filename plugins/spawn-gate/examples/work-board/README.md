@@ -97,7 +97,8 @@ no current lead. It accepts a missing or draft plan without an exemption and
 always uses a managed worktree on the default branch. Configure `roles.lead` on
 the server with the permitted provider, model and reasoning level. For a card
 with an active plan exemption, the lead brief asks for an executor and an
-independent code review, with no plan.
+independent code review, with no plan. For a card with an approved plan, it
+names the plan version and asks for the executor at once, then code review.
 
 An active Work Board plan exemption stands in for an approved plan for
 `impl`, `docs`, `review`, and `check`. A `plan-review` or `critic` still requires a
@@ -121,17 +122,21 @@ saved plan. `discovery` and `planner` need no plan.
   Its card session role is Work Board's `scout`.
 - `planner` writes the plan from the task and Context Pack, and the defect report
   if there is one, with `Validation Contract` and `Out of Scope` sections. The brief gives the exact
-  `plan set` command for a first plan or an amendment.
+  `plan set` command for a first plan or an amendment, and the
+  `plan decompose` command with its file format for a card too large for one
+  plan.
 - `critic` reviews a saved plan version. It identifies the author from the
   revision's record, not the caller, and prefers another provider. A version
   saved by a person excludes none.
 
-Child roles other than `plan-review` and `critic` must message their parent when
+The `impl`, `docs`, `review` and `check` roles must message their parent when
 done or blocked, even if the result also appears in the final reply. For example,
 `bb thread tell thr_parent 'Reviewed the change. No blocking findings.'`.
 Results and evidence stay in a card comment, since a comment alone does not wake
-the lead. `plan-review` and `critic` message only on a blocker. The lead reports
-with `bb work-board report`.
+the lead. `plan-review` messages only on a blocker. `discovery`, `planner` and
+`critic` send no message: they leave the result on the card, ask the owner there
+if something stops them, and end their turn. The lead reports with
+`bb work-board report`.
 
 ## Brief contents
 

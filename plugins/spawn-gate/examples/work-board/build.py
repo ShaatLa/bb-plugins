@@ -223,9 +223,12 @@ def role_instructions(card, role, exempt):
     if not plan and exempt:
         rule = rule.replace("the approved plan", "the card instructions")
     if role == "lead":
-        route = ("This card is exempt from planning: there is no plan and no plan review. Start an executor at once, then obtain an independent code review"
-                 if exempt else
-                 "Prepare the plan and obtain independent plan review before implementation. Route implementation to an executor and obtain an independent code review")
+        if exempt:
+            route = "This card is exempt from planning: there is no plan and no plan review. Start an executor at once, then obtain an independent code review"
+        elif plan and plan["state"] == "approved":
+            route = f"Plan v{plan['version']} is already approved: do not prepare or review a plan. Start an executor at once, then obtain an independent code review"
+        else:
+            route = "Prepare the plan and obtain independent plan review before implementation. Route implementation to an executor and obtain an independent code review"
         return (
             "Spawn Gate attaches this session as lead. "
             f"{route}; firsthand implementation stays with the executor. "
@@ -244,7 +247,10 @@ def role_instructions(card, role, exempt):
         return (
             f"{rule}\nAsk with `bb work-board question add {key} --kind decision`.\n"
             f"Save the plan with `bb work-board plan set {key} --file PATH --base-version {plan['version'] if plan else 0} --summary TEXT{kind}`.{amendment}\n"
-            f"On a version conflict, read the current plan once with `bb work-board plan show {key}`, reapply your change and retry with that version."
+            f"On a version conflict, read the current plan once with `bb work-board plan show {key}`, reapply your change and retry with that version.\n"
+            "If the card is too large for one plan, split it instead: write a JSON file "
+            '`[{"title":"…","description":"…","dod":["…"],"dependsOn":[0]}]` with 2 to 4 subcards, where `dependsOn` holds indexes in that array, '
+            f"and run `bb work-board plan decompose {key} --file PATH`."
         )
     if role in PLAN_REVIEWERS:
         return (
@@ -300,7 +306,12 @@ def assemble(card, config, request, role, provider, model, reason, scope):
     execution, policy = role_route(config, role, excluded, provider, model, reason)
 
     notification = ""
-    if role in PLAN_REVIEWERS:
+    if role in PLANNING_ROLES:
+        notification = (
+            "Send the parent no message: Work Board follows the planning steps itself. Leave your result on the card, then end your turn.\n"
+            f"If something stops you, ask the owner on the card with `bb work-board question add {key} --kind decision`, then end your turn."
+        )
+    elif role == "plan-review":
         notification = f"If blocked by a concrete problem, such as a failing command or missing plan, notify @thread:{parent} with `bb thread tell {parent} '<blocker>'`."
     elif role != "lead":
         notification = (

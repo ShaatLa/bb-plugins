@@ -7,10 +7,11 @@ import { fakeBoard, noDecisions } from "./work-board-fake-bb";
 
 const builder = new URL("./examples/work-board/build.py", import.meta.url).pathname;
 const roles = ["lead", "impl", "docs", "review", "check", "plan-review", "discovery", "planner", "critic"];
-const childRoles = ["impl", "docs", "review", "check", "discovery", "planner"];
+const childRoles = ["impl", "docs", "review", "check"];
 const routes = Object.fromEntries(roles.map(role => [role, [
   { providerId: "codex", model: `${role}-codex` }, { providerId: "claude-code", model: `${role}-claude` },
 ]]));
+const planningRoles = ["discovery", "planner", "critic"];
 const tell = "notify @thread:thr_parent with `bb thread tell thr_parent";
 const cleanups: string[] = [];
 afterEach(async () => { for (const dir of cleanups.splice(0)) await rm(dir, { recursive: true, force: true }); });
@@ -138,12 +139,38 @@ it("gives the lead the report commands and each role its notification lines", as
     expect(brief).toContain("send one line referencing it; a comment alone does not wake the lead.");
     expect(brief).not.toContain("without a version bump");
   }
-  for (const role of ["plan-review", "critic"]) {
+  const review = (await f.built("plan-review")).brief;
+  expect(review).toContain(`Write results to the card.\nIf blocked by a concrete problem, such as a failing command or missing plan, ${tell} '<blocker>'\`.\n\n`);
+  expect(review).not.toContain("When done or blocked");
+  expect(review).not.toContain("a comment alone does not wake");
+  for (const role of planningRoles) {
     const { brief } = await f.built(role);
-    expect(brief).toContain(`${tell} '<blocker>'\`.`);
-    expect(brief).not.toContain("When done or blocked");
-    expect(brief).not.toContain("a comment alone does not wake");
+    expect(brief).not.toContain("bb thread tell");
+    expect(brief).not.toContain("@thread:thr_parent");
+    expect(brief).toContain("Leave your result on the card, then end your turn.");
+    expect(brief).toContain("ask the owner on the card with `bb work-board question add EXA-1 --kind decision`, then end your turn.");
   }
+});
+
+it("starts the lead of a card with an approved plan on the executor", async () => {
+  const f = await fixture();
+  const start = "Plan v2 is already approved: do not prepare or review a plan. Start an executor at once, then obtain an independent code review;";
+  const prepare = "Prepare the plan and obtain independent plan review before implementation.";
+  const approved = (await f.built("lead")).brief;
+  expect(approved).toContain(start);
+  expect(approved).not.toContain(prepare);
+  for (const plan of [{ state: "draft", version: 2, approvedVersion: null, body: "Example plan" },
+    { state: "changes_requested", version: 3, approvedVersion: 2, body: "Example plan" }, null]) {
+    f.card.plan = plan;
+    const { brief } = await f.built("lead");
+    expect(brief).toContain(prepare);
+    expect(brief).not.toContain("already approved");
+  }
+  f.card.task.planExemption = { active: true };
+  const exempt = (await f.built("lead")).brief;
+  expect(exempt).toContain("This card is exempt from planning");
+  expect(exempt).not.toContain("already approved");
+  expect(exempt).not.toContain(prepare);
 });
 
 it("tells the planner how to save a first plan and an amendment", async () => {
@@ -161,6 +188,10 @@ it("tells the planner how to save a first plan and an amendment", async () => {
   expect(first).toContain("Ask the owner on the card only if a required input, the task or the Context Pack, is missing.");
   expect(first).toContain("`bb work-board plan set EXA-1 --file PATH --base-version 0 --summary TEXT`");
   expect(first).not.toContain("--kind defect");
+  for (const brief of [amendment, first]) {
+    expect(brief).toContain('`[{"title":"…","description":"…","dod":["…"],"dependsOn":[0]}]` with 2 to 4 subcards, where `dependsOn` holds indexes in that array');
+    expect(brief).toContain("`bb work-board plan decompose EXA-1 --file PATH`");
+  }
 });
 
 it("adds the diff to the review material only for an amendment of an approved plan", async () => {
