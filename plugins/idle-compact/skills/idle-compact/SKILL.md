@@ -1,31 +1,31 @@
 ---
 name: idle-compact
-description: "Explain or control Idle Compact: automatic compaction of idle threads on supported providers, of nearly full threads on any provider, and of a failed thread before its next message; exempt a thread that must keep its full context."
+description: "Explain or control Idle Compact: automatic compaction of idle threads on supported providers, of threads over their limit on any provider, and of a failed thread before its next message; exempt a thread that must keep its full context."
 ---
 
 Idle Compact compacts threads on supported providers after 25 minutes idle for Codex or
 50 minutes for other providers when their context reaches the configured minimum
-(100,000 tokens by default). It skips delayed idle checks after 29 minutes for Codex
+(100,000 tokens by default) or 85% of the window. It skips delayed idle checks after 29 minutes for Codex
 and 57 minutes for other providers. These schedules use typical cache lifetimes as
 guidance.
 
-It also compacts a thread on any provider whose context is at 80% of the model's window
-or more (the share is a setting, 70–95% or off), as the former auto-compact plugin did:
-just before its next message, which waits for the compaction and then runs on the
-compacted context, or at the provider's idle check if no message comes. A full thread archived before its next message is never compacted, so a parent can
-still read a child's final report with `bb thread output` (a compaction empties it). A
-failed compaction is not retried until the context changes.
+One limit decides which threads, on any provider, are compacted before their next message,
+as the former auto-compact plugin did: the message waits for the compaction and then runs on
+the compacted context. If no message comes, only the idle check can compact the thread, by its own criteria (below). A
+thread over its limit that is archived before its next message is never compacted, so a
+parent can still read a child's final report with `bb thread output` (a compaction empties
+it). A failed compaction is not retried until the context changes.
 
-The metric for that compaction before the next message is `percent` (the window share,
-default) or `tokens`: above `thresholdTokens` (250,000 by default), with the window share
-kept as a safety limit for small windows (85% if the share is off). The idle and failure
-compactions do not change. Global values: `bb plugin config idle-compact set metric tokens`,
-`bb plugin config idle-compact set thresholdTokens 250000`. A project can override either
-one: see `config` below. The log and `compactions.list` (`metric`) say which one fired.
+The limit is a `metric` and a number kept for each unit: `percent` (default, at or above
+`thresholdPercent`, 80 by default), `tokens` (above `thresholdTokens`, 250,000 by default,
+and also at 85% of the window) or `off` (nothing compacts before a message, after a failure
+included). Idle checks do not use it: they compact at the minimum context or at 85% of the
+window. There is a common limit, and a project can have its own unit, number or both: see
+`config` below. The log and `compactions.list` (`metric`) say which one fired.
 
 After a failure, the next eligible message waits for compaction when the thread has reached
-both its provider's idle delay and the configured minimum context size. A nearly full thread
-still qualifies at its configured window share. Age counts from the last confirmed provider
+both its provider's idle delay and the configured minimum context size. A thread at 85% of
+its window qualifies at any age and size. Age counts from the last confirmed provider
 turn. Pool 429s and failed compactions leave that time intact. A message waits up to five
 minutes for an in-progress compaction. A retry survives only if bb accepts the compaction
 within 9.5 s. A slower acceptance can drop the retry, which Idle Compact logs so it can be
@@ -53,14 +53,15 @@ when the thread stops, before its next message. Agents compact a thread with `bb
 compact` instead.
 
 Commands:
-- `bb idle-compact config get [metric|thresholdTokens] --project <id>` and `bb idle-compact
-  config set <key> <value|default> --project <id>`: a project's own metric and token number,
-  for example `bb idle-compact config set metric tokens --project proj_example`. `default`
-  returns to the global value. Also in the plugin's settings page.
+- `bb idle-compact config get [metric|thresholdTokens|thresholdPercent] [--project <id>]` and
+  `bb idle-compact config set <key> <value|default> [--project <id>]`: one field per call, the
+  common value without `--project`, a project's own with it, for example `bb idle-compact
+  config set metric tokens --project proj_example`. `default` removes the stored value, so a
+  project returns to the common one. Also on the plugin's settings page under Active threads.
 - `bb idle-compact status [--json]`: settings, threads due for compaction and when, full
   and failed threads waiting for their next message, and kept threads.
 - `bb idle-compact keep [thread-id]`: exempt the thread from every automatic compaction
-  (the idle check, the full-thread compaction before its next message, and the one
+  (the idle check, the one over the limit before its next message, and the one
   after a failure). Without an id it marks the current thread. Use it for a thread whose
   exact earlier wording matters more than cost, for example an executor spawned for one
   task: `bb idle-compact keep thr_example`. Keep does not stop the Compact buttons,

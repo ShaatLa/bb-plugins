@@ -1,14 +1,14 @@
 // The Compact button in the open thread's header compacts that thread through the server, which logs it as "manual".
-// The settings section holds the per-project overrides.
+// The settings section holds the limit before a thread's next message, common and per project.
 import { useState } from "react";
 import { definePluginApp, experimental_THREAD_ACTION_GROUPS as GROUPS, useRpc } from "@get-bb/plugin-sdk/app";
 import type { rpcContract } from "./server";
-import { ProjectSettings } from "./settings";
+import { ActiveThreads } from "./settings";
 
 type State = "busy" | "failed";
 
 export default definePluginApp(app => {
-  app.slots.settingsSection({ id: "projects", title: "Per project", description: "Compaction before the next message. Leave empty to use the global values.", component: ProjectSettings });
+  app.slots.settingsSection({ id: "projects", title: "Active threads", description: "Compacted before the next message once the context is over the limit. With a limit in tokens, 85% of the window also compacts it. Idle threads also compact at 85%. Off: nothing compacts before a message.", component: ActiveThreads });
   app.slots.experimental_threadAction({
     id: "compact",
     title: "Compact",

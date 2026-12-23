@@ -1,7 +1,7 @@
-// Idle Compact checks large contexts after a provider-specific idle interval. A thread near its context
-// limit, or over a chosen token count, is also checked before its next message. A failed thread's first
+// Idle Compact checks large contexts after a provider-specific idle interval. A thread over its limit
+// (a window share or a token count) is also compacted before its next message. A failed thread's first
 // eligible dispatch runs the failure compaction policy (see compactFirst).
-import { defineRpcContract, type BbPluginApi, type MessageDispatchHookContext, type MessageDispatchHookDecision } from "@get-bb/plugin-sdk";
+import { defineRpcContract, type BbPluginApi, type MessageDispatchHookContext, type MessageDispatchHookDecision, type PluginSettingDescriptors } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 
 export const IDLE_MS = 50 * 60_000;
@@ -31,14 +31,20 @@ const recoverySenderNames = {
   "process-journal": "Process Journal",
 } as const;
 type RecoverySender = keyof typeof recoverySenderNames;
-// What compacts a thread before its next message: its share of the window, or an absolute token count.
-const metricSchema = z.enum(["percent", "tokens"]), tokensSchema = z.number().int().positive();
-export type Metric = z.infer<typeof metricSchema>;
-export type ProjectRow = { id: string; name: string; metric?: Metric; thresholdTokens?: number };
-export type ProjectValues = { metric?: Metric | null; thresholdTokens?: number | null };
-// The window share that still compacts under the token metric when the share setting is off.
+// The limit that compacts a thread before its next message: a unit, and a number kept for each unit, so switching the
+// unit keeps the other number. "off": nothing compacts before a message.
+const limitSchemas = { metric: z.enum(["percent", "tokens", "off"]), thresholdTokens: z.number().int().positive(), thresholdPercent: z.number().int().min(1).max(100) };
+const limitKey = z.enum(["metric", "thresholdTokens", "thresholdPercent"]), projectId = z.string().min(1);
+export type Metric = z.infer<typeof limitSchemas.metric>;
+export type LimitKey = z.infer<typeof limitKey>;
+export type Limits = { metric: Metric; thresholdTokens: number; thresholdPercent: number };
+export type ProjectRow = { id: string; name: string } & Partial<Limits>;
+export type LimitValues = { [K in LimitKey]?: Limits[K] | null };
+const DEFAULT_LIMITS: Limits = { metric: "percent", thresholdTokens: 250_000, thresholdPercent: 80 };
+// The window share at which a thread counts as nearly full: it compacts when idle, after a failure, and under a token limit.
 const SAFETY_PERCENT = 85;
-const projectKey = z.enum(["metric", "thresholdTokens"]), projectId = z.string().min(1);
+const overShare = (used: number | null, window: number | null, percent: number) => used != null && window != null && window > 0 && used / window * 100 >= percent;
+const nearlyFull = (used: number | null, window: number | null) => overShare(used, window, SAFETY_PERCENT);
 // The longest a failed thread's next message waits for its compaction: the longest seen took 228 s.
 export const HOLD_MS = 5 * 60_000;
 
@@ -47,23 +53,25 @@ export const HOLD_MS = 5 * 60_000;
 // An entry's id is its storage key without the prefix: <ordering key>:<at>:<thread>, both times zero-padded ms, so ids sort
 // in log order and stay stable across reloads.
 // metric: what fired a "threshold" compaction.
-export type Compaction = { id: string; threadId: string; at: number; trigger: "idle" | "threshold" | "manual" | "failure"; usedTokensBefore: number | null; contextWindow: number | null; metric?: Metric };
+export type Compaction = { id: string; threadId: string; at: number; trigger: "idle" | "threshold" | "manual" | "failure"; usedTokensBefore: number | null; contextWindow: number | null; metric?: Exclude<Metric, "off"> };
 export const rpcContract = defineRpcContract({
   "compactions.list": {
     input: z.object({ since: z.number().int().nonnegative().optional(), after: z.string().optional(), limit: z.number().int().min(1).max(500).optional() }).strict(),
     output: z.custom<{ items: Compaction[]; nextCursor?: string }>(),
   },
-  // Per-project overrides of the metric and token number, one field per call; null removes the override.
+  // The limit, one field per call. Without projectId the common value; with it the project's own, null when it has none.
+  // Setting null removes the stored value: the project's override, or the common value back to its default.
   "config.get": {
-    input: z.object({ projectId, key: projectKey.optional() }).strict(),
-    output: z.custom<ProjectValues>(),
+    input: z.object({ projectId: projectId.optional(), key: limitKey.optional() }).strict(),
+    output: z.custom<LimitValues>(),
   },
   "config.set": {
     input: z.discriminatedUnion("key", [
-      z.object({ projectId, key: z.literal("metric"), value: metricSchema.nullable() }).strict(),
-      z.object({ projectId, key: z.literal("thresholdTokens"), value: tokensSchema.nullable() }).strict(),
+      z.object({ projectId: projectId.optional(), key: z.literal("metric"), value: limitSchemas.metric.nullable() }).strict(),
+      z.object({ projectId: projectId.optional(), key: z.literal("thresholdTokens"), value: limitSchemas.thresholdTokens.nullable() }).strict(),
+      z.object({ projectId: projectId.optional(), key: z.literal("thresholdPercent"), value: limitSchemas.thresholdPercent.nullable() }).strict(),
     ]),
-    output: z.custom<ProjectValues>(),
+    output: z.custom<LimitValues>(),
   },
   "projects.list": {
     input: z.object({}).strict(),
@@ -94,8 +102,16 @@ const QUEUED = "queued:";
 // FAILED: a failed thread, compacted before its next message. HELD: the retry rows held behind that compaction, until a
 // check has seen whether the compaction dropped them (see compactFirst).
 const FAILED = "failed:", HELD = "held:", RETRY_RELEASE = "retry-release:";
-// PROJECT: project:<id>:<key>, one kv key per overridden setting.
-const PROJECT = "project:";
+// The limit: global:<key> and project:<id>:<key>, one kv key per stored value. MIGRATED: carried over from 0.11.0.
+const GLOBAL = "global:", PROJECT = "project:", MIGRATED = "migrated:limits";
+// Long enough for this load to finish before the reload that drops the old settings from the page.
+const RELOAD_MS = 1_000;
+// The limit as 0.11.0 declared it. bb returns only declared settings, so these are read once, to carry them over.
+const oldSettings = {
+  thresholdPercent: { type: "select", label: "Compact a full thread when context usage reaches", options: ["off", "70", "75", "80", "85", "90", "95"], default: "80" },
+  metric: { type: "select", label: "Compact before the next message by", options: ["percent", "tokens"], experimental_optionLabels: { percent: "Window share", tokens: "Tokens" }, default: "percent" },
+  thresholdTokens: { type: "number", label: "Compact before the next message above, tokens", experimental_schema: limitSchemas.thresholdTokens, default: 250_000 },
+} satisfies PluginSettingDescriptors;
 type Held = { rows: string[] | "inline"; until: number };
 type RetryRelease = { rows: string[]; until: number; ready: boolean };
 type ContextReading = { at: number; usedTokens: number; contextWindow: number | null };
@@ -165,43 +181,53 @@ function isLimitFailure(error: string | null) {
 }
 
 export default async function plugin(bb: BbPluginApi, now: () => number = Date.now) {
-  const settings = bb.settings.define({
-    enabled: { type: "boolean", label: "Compact idle threads", description: "Compact idle threads after 25 minutes for Codex or 50 minutes for other providers, and compact full or failed threads before their next message.", default: true },
-    minTokens: { type: "number", label: "Minimum context, tokens", description: "Minimum context for idle and failure compaction, unless the thread reaches the window share.", default: 100_000 },
-    thresholdPercent: { type: "select", label: "Compact a full thread when context usage reaches", description: "Share of the model's context window at which the thread compacts before its next message or at its provider's idle deadline. With the token metric it still applies before the next message, as a safety limit (85% if off).", options: ["off", "70", "75", "80", "85", "90", "95"], default: "80" },
-    metric: { type: "select", label: "Compact before the next message by", description: "Window share uses the setting above. Tokens compacts above the token count below. A project can override this.", options: metricSchema.options, experimental_optionLabels: { percent: "Window share", tokens: "Tokens" }, default: "percent" },
-    thresholdTokens: { type: "number", label: "Compact before the next message above, tokens", description: "Used by the Tokens metric. A project can override this.", experimental_schema: tokensSchema, default: 250_000 },
-  });
+  const nativeSettings = {
+    enabled: { type: "boolean", label: "Automatic compaction", default: true },
+    minTokens: { type: "number", label: "Idle threads", description: "Compacted after 25 minutes idle for Codex, 50 for others, at this many tokens of context or 85% of the window. Failed threads use the same number.", default: 100_000 },
+  } satisfies PluginSettingDescriptors;
+  const carryOver = !await bb.storage.kv.get(MIGRATED);
+  const settings = bb.settings.define((carryOver ? { ...nativeSettings, ...oldSettings } : nativeSettings) as typeof nativeSettings);
   let config = await settings.get();
   settings.onChange(next => { config = next; });
-  // Mirrors the PROJECT keys: the dispatch hook decides synchronously.
-  const overrides = new Map<string, Metric | number>();
-  for (const key of await bb.storage.kv.list(PROJECT)) {
+  // Mirrors the GLOBAL and PROJECT keys: the dispatch hook decides synchronously.
+  const stored = new Map<string, Metric | number>();
+  for (const prefix of [GLOBAL, PROJECT]) for (const key of await bb.storage.kv.list(prefix)) {
     const value = await bb.storage.kv.get<Metric | number>(key);
-    if (value != null) overrides.set(key, value);
+    if (value != null) stored.set(key, value);
   }
-  const overrideKey = (project: string, key: z.infer<typeof projectKey>) => `${PROJECT}${project}:${key}`;
-  const metricOf = (project: string) => (overrides.get(overrideKey(project, "metric")) ?? config.metric) as Metric;
-  const tokensOf = (project: string) => (overrides.get(overrideKey(project, "thresholdTokens")) ?? config.thresholdTokens) as number;
-  // Whether nothing compacts a full thread of this project before its next message.
-  const shareOff = (project: string) => metricOf(project) === "percent" && config.thresholdPercent === "off";
+  const storageKey = (key: LimitKey, project?: string) => project === undefined ? GLOBAL + key : `${PROJECT}${project}:${key}`;
+  const store = async (at: string, value: Metric | number | null) => {
+    if (value === null) { await bb.storage.kv.delete(at); stored.delete(at); }
+    else { await bb.storage.kv.set(at, value); stored.set(at, value); }
+  };
+  // What applies to a project (without one, the common value): its own, else the common one, else the default.
+  const limit = <K extends LimitKey>(key: K, project?: string) => (stored.get(storageKey(key, project)) ?? stored.get(storageKey(key)) ?? DEFAULT_LIMITS[key]) as Limits[K];
+  if (carryOver) {
+    const old = config as unknown as { metric: "percent" | "tokens"; thresholdTokens: number; thresholdPercent: string };
+    const shareOff = old.thresholdPercent === "off";
+    // With the share off, the window-share metric compacted nothing before a message: that is "off" now.
+    await store(storageKey("metric"), shareOff && old.metric === "percent" ? "off" : old.metric);
+    await store(storageKey("thresholdTokens"), old.thresholdTokens);
+    if (!shareOff) await store(storageKey("thresholdPercent"), Number(old.thresholdPercent));
+    else for (const [at, value] of stored) if (at.startsWith(PROJECT) && value === "percent") await store(at, "off");
+    await bb.storage.kv.set(MIGRATED, true);
+  }
   // What makes a thread due for compaction before its next message, if anything does.
-  function fired(used: number, window: number | null, project: string): Metric | null {
-    if (metricOf(project) === "percent") return overShare(used, window) ? "percent" : null;
-    const percent = config.thresholdPercent === "off" ? SAFETY_PERCENT : Number(config.thresholdPercent), tokens = tokensOf(project);
-    const overWindow = window !== null && window > 0 && used / window * 100 >= percent;
+  function fired(used: number, window: number | null, project: string): Exclude<Metric, "off"> | null {
+    const metric = limit("metric", project);
+    if (metric === "off") return null;
+    if (metric === "percent") return overShare(used, window, limit("thresholdPercent", project)) ? "percent" : null;
+    const tokens = limit("thresholdTokens", project), overWindow = nearlyFull(used, window);
     // Over both limits, the lower one in tokens is named.
-    if (used > tokens) return overWindow && window * percent / 100 < tokens ? "percent" : "tokens";
+    if (used > tokens) return overWindow && window! * SAFETY_PERCENT / 100 < tokens ? "percent" : "tokens";
     return overWindow ? "percent" : null;
   }
-  const projectValues = (project: string, key?: z.infer<typeof projectKey>): ProjectValues =>
-    Object.fromEntries((key ? [key] : projectKey.options).map(name => [name, overrides.get(overrideKey(project, name)) ?? null]));
-  async function setProjectValue(project: string, key: z.infer<typeof projectKey>, value: Metric | number | null) {
-    await bb.sdk.projects.get({ projectId: project }); // refuses a mistyped id
-    const stored = overrideKey(project, key);
-    if (value === null) { await bb.storage.kv.delete(stored); overrides.delete(stored); }
-    else { await bb.storage.kv.set(stored, value); overrides.set(stored, value); }
-    return projectValues(project, key);
+  const limitValues = (project: string | undefined, key?: LimitKey): LimitValues =>
+    Object.fromEntries((key ? [key] : limitKey.options).map(name => [name, project === undefined ? limit(name) : stored.get(storageKey(name, project)) ?? null]));
+  async function setLimit(project: string | undefined, key: LimitKey, value: Metric | number | null) {
+    if (project !== undefined) await bb.sdk.projects.get({ projectId: project }); // refuses a mistyped id
+    await store(storageKey(key, project), value);
+    return limitValues(project, key);
   }
   const timers = new Map<string, { timer: ReturnType<typeof setTimeout>; dueAt: number }>();
   // Each idle period gets a generation, set and cleared synchronously by the events; a check re-reads it after every await,
@@ -322,8 +348,8 @@ export default async function plugin(bb: BbPluginApi, now: () => number = Date.n
     // The size once read; stale() re-evaluates it against the current settings, which may change mid-check.
     let reading: { used: number; window: number | null } | null = null, project = "";
     const below = () => full && reading !== null && !fired(reading.used, reading.window, project);
-    const belowReason = () => metricOf(project) === "tokens" ? `skipped: ${reading!.used} tokens, not above ${tokensOf(project)}` : !reading!.window ? "skipped: context window size unknown" : `skipped: ${(reading!.used / reading!.window! * 100).toFixed(1)}% of the window, below ${config.thresholdPercent}%`;
-    const stale = () => !live() ? "skipped: thread left idle during the check" : !config.enabled || (full && shareOff(project)) ? "skipped: turned off" : below() ? belowReason() : !full && now() - since > timing.latestMs ? `skipped: idle ${Math.round((now() - since) / 60_000)} min, past the idle compaction deadline` : null;
+    const belowReason = () => limit("metric", project) === "tokens" ? `skipped: ${reading!.used} tokens, not above ${limit("thresholdTokens", project)}` : !reading!.window ? "skipped: context window size unknown" : `skipped: ${(reading!.used / reading!.window! * 100).toFixed(1)}% of the window, below ${limit("thresholdPercent", project)}%`;
+    const stale = () => !live() ? "skipped: thread left idle during the check" : !config.enabled || (full && limit("metric", project) === "off") ? "skipped: turned off" : below() ? belowReason() : !full && now() - since > timing.latestMs ? `skipped: idle ${Math.round((now() - since) / 60_000)} min, past the idle compaction deadline` : null;
     if (!config.enabled) return "skipped: turned off";
     // A sleeping machine may fire the timer after the compaction deadline.
     if (!live() || (!full && stale())) return stale()!;
@@ -342,17 +368,16 @@ export default async function plugin(bb: BbPluginApi, now: () => number = Date.n
     const share = window ? used / window * 100 : null;
     const percent = share == null ? "?" : share.toFixed(1);
     reading = { used, window: window ?? null };
-    // A thread that reaches the window share is also eligible at its idle check.
-    const over = !full && share != null && config.thresholdPercent !== "off" && share >= Number(config.thresholdPercent);
-    if (!full && !over && used < config.minTokens) return `skipped: ${used} tokens, below ${config.minTokens}`;
+    // A nearly full thread is also eligible at its idle check, whatever its limit before a message.
+    if (!full && !nearlyFull(used, reading.window) && used < config.minTokens) return `skipped: ${used} tokens, below ${config.minTokens}`;
     // The usage figure may still show the pre-compaction size until the next turn.
     if (await bb.storage.kv.get<number>(COMPACTED + threadId) === used) return "skipped: no turn since the last compaction";
     // Saved before the limit is judged: the metric or number may change before the next message.
     if (full && live()) beforeNext.set(threadId, { ...reading, projectId: project });
     if (stale()) return stale()!;
     if (full) {
-      const size = fired(used, reading.window, project) === "tokens" ? `${used} tokens > ${tokensOf(project)}` : `${used} tokens at ${percent}% of the window`;
-      return `${size}; compacting before its next message, or after ${timing.delayMs / 60_000} min idle`;
+      const size = fired(used, reading.window, project) === "tokens" ? `${used} tokens > ${limit("thresholdTokens", project)}` : `${used} tokens at ${percent}% of the window`;
+      return `${size}; compacting before its next message`;
     }
     // The in-flight guard is taken before any marker is written and held until they are cleaned up, so this check never
     // touches the markers of a compaction (automatic or from the header) that another call is dispatching.
@@ -396,12 +421,11 @@ export default async function plugin(bb: BbPluginApi, now: () => number = Date.n
     writes.catch(error => bb.log.warn(`Compaction log ${entry.threadId}: ${message(error)}`));
   };
   bb.rpc.register(rpcContract, {
-    "config.get": async ({ projectId, key }) => projectValues(projectId, key),
-    "config.set": async ({ projectId, key, value }) => setProjectValue(projectId, key, value),
-    "projects.list": async () => ({ items: (await bb.sdk.projects.list({ includePersonal: true })).map(({ id, name }) => {
-      const metric = overrides.get(overrideKey(id, "metric")) as Metric | undefined, thresholdTokens = overrides.get(overrideKey(id, "thresholdTokens")) as number | undefined;
-      return { id, name, ...(metric && { metric }), ...(thresholdTokens !== undefined && { thresholdTokens }) };
-    }) }),
+    "config.get": async ({ projectId, key }) => limitValues(projectId, key),
+    "config.set": async ({ projectId, key, value }) => setLimit(projectId, key, value),
+    // Each project's own values only.
+    "projects.list": async () => ({ items: (await bb.sdk.projects.list({ includePersonal: true })).map(({ id, name }) =>
+      ({ id, name, ...Object.fromEntries(limitKey.options.flatMap(key => { const value = stored.get(storageKey(key, id)); return value === undefined ? [] : [[key, value]]; })) })) }),
     "compactions.list": async ({ since, after, limit = 100 }) => {
       await writes.catch(() => {});
       const oldest = now() - LOG_RETENTION_MS;
@@ -496,7 +520,7 @@ export default async function plugin(bb: BbPluginApi, now: () => number = Date.n
       return awaitRetryRelease(context, releasing);
     }
     const sender = queuedMessages.length ? queuedMessages[0].originPluginId : originPluginId;
-    if (thread.status === "error" && hasFailureDecision(thread.id) &&
+    if (thread.status === "error" && limit("metric", thread.projectId) !== "off" && hasFailureDecision(thread.id) &&
       (sender === "work-board" || sender === "agent-hub" || sender === "slots" ||
         sender === "ci-dashboard" || sender === "process-journal") &&
       queuedMessages.every(row => row.originPluginId === sender && row.payload.kind !== "retry") &&
@@ -578,11 +602,12 @@ export default async function plugin(bb: BbPluginApi, now: () => number = Date.n
     const { id } = context.thread;
     const remaining = CALL_MS - (now() - started);
     const mark = failed.get(id);
-    if (config.enabled && remaining > 0 && mark && !queued.has(id) && !running.has(id) && !inflight.has(id)) {
+    // "off" covers the failure compaction too: it runs before a message.
+    if (config.enabled && limit("metric", context.thread.projectId) !== "off" && remaining > 0 && mark && !queued.has(id) && !running.has(id) && !inflight.has(id)) {
       if (releaseAfterLimit.delete(id)) return { action: "proceed" } as const;
       if (mark.retryAt !== undefined && mark.retryAt > now()) return waitingForPool(mark.retryAt);
       const aged = mark.lastProviderAt !== undefined && now() - mark.lastProviderAt >= idleTiming(context.thread.providerId).delayMs;
-      if (overShare(mark.usedTokens, mark.contextWindow) || (aged && mark.usedTokens !== null && mark.usedTokens >= config.minTokens)) {
+      if (nearlyFull(mark.usedTokens, mark.contextWindow) || (aged && mark.usedTokens !== null && mark.usedTokens >= config.minTokens)) {
         // The ordinary queue can wake before a booked retry whose scheduled time is later than the pool reset.
         // Let core claim the retry first: a compaction on behalf of another row would supersede it.
         if (mark.retryAt !== undefined && !checkedPoolQueue && !context.queuedMessages.some(row => row.payload.kind === "retry")) {
@@ -617,7 +642,7 @@ export default async function plugin(bb: BbPluginApi, now: () => number = Date.n
       if (metric && !queued.has(thread.id) && !running.has(thread.id)) {
         beforeNext.delete(thread.id);
         queued.add(thread.id);
-        const size = metric === "tokens" ? `${mark.used} tokens > ${tokensOf(mark.projectId)}` : `${(mark.used / mark.window! * 100).toFixed(1)}% of the window`;
+        const size = metric === "tokens" ? `${mark.used} tokens > ${limit("thresholdTokens", mark.projectId)}` : `${(mark.used / mark.window! * 100).toFixed(1)}% of the window`;
         bb.log.info(`Compact ${thread.id}: ${size}; compacting before its next message`);
         void runQueued(thread.id, "threshold");
         return waiting;
@@ -756,7 +781,6 @@ export default async function plugin(bb: BbPluginApi, now: () => number = Date.n
       else await bb.storage.kv.set(CONTEXT + threadId, reading);
     } catch (error) { bb.log.warn(`Compact ${threadId}: context reading not saved: ${message(error)}`); }
   }
-  const overShare = (used: number | null, window: number | null) => config.thresholdPercent !== "off" && used != null && window != null && window > 0 && used / window * 100 >= Number(config.thresholdPercent);
   async function recentFailureHistory(threadId: string) {
     const signal = AbortSignal.timeout(RETRY_LOOKUP_MS);
     const base = { threadId, order: "desc" as const, signal };
@@ -823,7 +847,7 @@ export default async function plugin(bb: BbPluginApi, now: () => number = Date.n
     if (observed && observed.at <= invalidatedAt) await forgetContext(threadId);
     if (!live()) return;
     const used = context?.usedTokens ?? null, window = context?.contextWindow ?? null;
-    if (used !== null && used < config.minTokens && !overShare(used, window)) {
+    if (used !== null && used < config.minTokens && !nearlyFull(used, window)) {
       if (previous) await unmark(threadId);
       return skip(`${used} tokens, below ${config.minTokens}`);
     }
@@ -1055,32 +1079,35 @@ export default async function plugin(bb: BbPluginApi, now: () => number = Date.n
     else if (thread.status === "idle" || thread.status === "error") void runQueued(threadId);
   }
   await bb.experimental_hooks.recheck("message.dispatch");
-  bb.onDispose(() => { periods.clear(); beforeNext.clear(); for (const { timer } of timers.values()) clearTimeout(timer); for (const timer of heldTimers) clearTimeout(timer); timers.clear(); });
+  // The instance that carried the settings over still declares the old ones; a reload takes them off the page.
+  const reload = carryOver ? setTimeout(() => void bb.sdk.plugins.reload({ pluginId: bb.pluginId }).catch(error => bb.log.warn(`Old settings stay on the page until the next load: ${message(error)}`)), RELOAD_MS) : undefined;
+  bb.onDispose(() => { clearTimeout(reload); periods.clear(); beforeNext.clear(); for (const { timer } of timers.values()) clearTimeout(timer); for (const timer of heldTimers) clearTimeout(timer); timers.clear(); });
 
-  const usage = "Usage:\n  bb idle-compact status [--json]\n  bb idle-compact keep [thread-id]\n  bb idle-compact release [thread-id]\n  bb idle-compact config get [metric|thresholdTokens] --project <id>\n  bb idle-compact config set <metric|thresholdTokens> <value|default> --project <id>";
-  // The `config get|set` command: a project's own metric and token number.
+  const usage = "Usage:\n  bb idle-compact status [--json]\n  bb idle-compact keep [thread-id]\n  bb idle-compact release [thread-id]\n  bb idle-compact config get [metric|thresholdTokens|thresholdPercent] [--project <id>]\n  bb idle-compact config set <metric|thresholdTokens|thresholdPercent> <value|default> [--project <id>]";
+  const expected: Record<LimitKey, string> = { metric: "percent, tokens, off", thresholdTokens: "a whole number of tokens above 0", thresholdPercent: "a whole number from 1 to 100" };
+  // The `config get|set` command: the common limit, or with --project that project's own.
   async function configure(args: string[], json: boolean) {
     const at = args.indexOf("--project"), project = at < 0 ? undefined : args[at + 1];
-    const [action, name, raw, ...extra] = args.filter((_, i) => i !== at && i !== at + 1);
-    const key = projectKey.safeParse(name);
-    if (!project || extra.length || (name !== undefined && !key.success) || !(action === "get" ? raw === undefined : action === "set" && key.success && raw !== undefined)) return { exitCode: 1, stderr: usage };
+    const [action, name, raw, ...extra] = at < 0 ? args : args.filter((_, i) => i !== at && i !== at + 1);
+    const key = limitKey.safeParse(name);
+    if ((at >= 0 && !project) || extra.length || (name !== undefined && !key.success) || !(action === "get" ? raw === undefined : action === "set" && key.success && raw !== undefined)) return { exitCode: 1, stderr: usage };
     try {
-      let values: ProjectValues;
-      if (action === "get") values = projectValues(project, key.data);
+      let values: LimitValues;
+      if (action === "get") values = limitValues(project, key.data);
       else {
-        const parsed = rpcContract["config.set"].input.safeParse({ projectId: project, key: key.data, value: raw === "default" ? null : key.data === "thresholdTokens" ? Number(raw) : raw });
-        if (!parsed.success) return { exitCode: 1, stderr: `${name}: expected ${name === "metric" ? "percent, tokens" : "a whole number of tokens above 0"} or default` };
-        values = await setProjectValue(project, parsed.data.key, parsed.data.value);
+        const parsed = rpcContract["config.set"].input.safeParse({ projectId: project, key: key.data, value: raw === "default" ? null : key.data === "metric" ? raw : Number(raw) });
+        if (!parsed.success) return { exitCode: 1, stderr: `${name}: expected ${expected[key.data!]} or default` };
+        values = await setLimit(project, parsed.data.key, parsed.data.value);
       }
       return { exitCode: 0, stdout: json ? JSON.stringify(values) : Object.entries(values).map(([field, value]) => `${field}: ${value ?? "default"}`).join("\n") };
-    } catch (error) { return { exitCode: 1, stderr: `${project}: ${message(error)}` }; }
+    } catch (error) { return { exitCode: 1, stderr: `${project ?? name}: ${message(error)}` }; }
   }
   let keeping: Promise<unknown> = Promise.resolve();
   bb.cli.register({
     name: "idle-compact",
     summary: "Compact idle threads on supported providers and full or failed threads before their next message",
     commands: [
-      { name: "config", summary: "Show or set a project's own metric and token number", usage: "bb idle-compact config get [<key>] | set <key> <value|default> --project <id>" },
+      { name: "config", summary: "Show or set the limit before a thread's next message, common or per project", usage: "bb idle-compact config get [<key>] | set <key> <value|default> [--project <id>]" },
       { name: "status", summary: "Show settings, pending compactions and kept threads", usage: "bb idle-compact status [--json]" },
       { name: "keep", summary: "Exempt a thread from automatic compaction (Compact buttons and bb thread compact still work)", usage: "bb idle-compact keep [thread-id]" },
       { name: "release", summary: "Undo keep. A keep set from a thread is released only from that thread or a terminal; one set from a terminal or before 0.5.2, from anywhere", usage: "bb idle-compact release [thread-id]" },
@@ -1091,8 +1118,9 @@ export default async function plugin(bb: BbPluginApi, now: () => number = Date.n
       if (command === "status") {
         const pending = Object.fromEntries([...timers].map(([threadId, { dueAt }]) => [threadId, new Date(dueAt).toISOString()]));
         const kept = (await bb.storage.kv.list(KEEP)).map(key => key.slice(KEEP.length));
-        const value = { enabled: config.enabled, idleMinutes: IDLE_MS / 60_000, minTokens: config.minTokens, thresholdPercent: config.thresholdPercent, metric: config.metric, thresholdTokens: config.thresholdTokens, pending, beforeNextMessage: [...beforeNext.keys()].filter(due), failedBeforeNextMessage: [...failed.keys()], kept };
-        return { exitCode: 0, stdout: json ? JSON.stringify(value) : [`enabled: ${value.enabled}`, `compacts after: ${CODEX_IDLE_MS / 60_000} min idle for Codex, ${value.idleMinutes} min for other providers, ${value.minTokens} tokens or more`, `compacts a full thread from: ${value.metric === "tokens" ? `more than ${value.thresholdTokens} tokens or ${value.thresholdPercent === "off" ? SAFETY_PERCENT : value.thresholdPercent}% of the window, before its next message` : value.thresholdPercent === "off" ? "off" : `${value.thresholdPercent}% of the window, before its next message`}`, `pending: ${Object.entries(pending).map(([id, at]) => `${id} at ${at}`).join(", ") || "none"}`, `before next message: ${value.beforeNextMessage.join(", ") || "none"}`, `after a failure, before next message: ${value.failedBeforeNextMessage.join(", ") || "none"}`, `kept (no automatic compaction): ${kept.join(", ") || "none"}`].join("\n") };
+        const value = { enabled: config.enabled, idleMinutes: IDLE_MS / 60_000, minTokens: config.minTokens, metric: limit("metric"), thresholdTokens: limit("thresholdTokens"), thresholdPercent: limit("thresholdPercent"), pending, beforeNextMessage: [...beforeNext.keys()].filter(due), failedBeforeNextMessage: [...failed.keys()], kept };
+        const from = value.metric === "off" ? "off" : `${value.metric === "tokens" ? `more than ${value.thresholdTokens} tokens or ${SAFETY_PERCENT}` : value.thresholdPercent}% of the window, before its next message`;
+        return { exitCode: 0, stdout: json ? JSON.stringify(value) : [`enabled: ${value.enabled}`, `compacts after: ${CODEX_IDLE_MS / 60_000} min idle for Codex, ${value.idleMinutes} min for other providers, ${value.minTokens} tokens or more, or ${SAFETY_PERCENT}% of the window`, `compacts a full thread from: ${from}`, `pending: ${Object.entries(pending).map(([id, at]) => `${id} at ${at}`).join(", ") || "none"}`, `before next message: ${value.beforeNextMessage.join(", ") || "none"}`, `after a failure, before next message: ${value.failedBeforeNextMessage.join(", ") || "none"}`, `kept (no automatic compaction): ${kept.join(", ") || "none"}`].join("\n") };
       }
       if (command === "keep" || command === "release") {
         // Serialized, so two concurrent keeps cannot both read an empty key and each record itself.

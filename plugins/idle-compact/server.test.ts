@@ -21,7 +21,7 @@ function providerTurn(at: number, { id = "good", text = "Seed context", status =
     { ...event("client/turn/requested", { requestId: `creq_${id}`, input: [{ type: "text", text }] }), scope: { kind: "thread" } },
   ] as Events;
 }
-async function setup({ used = 250_000 as number | null, window = 1_000_000, provider = "claude-code", status = "idle", archivedAt = null as string | null, getError = null as Error | null, events = providerTurn(T0 - IDLE_MS), seed = [] as readonly (readonly [string, unknown])[] } = {}) {
+async function setup({ used = 250_000 as number | null, window = 1_000_000, provider = "claude-code", status = "idle", archivedAt = null as string | null, getError = null as Error | null, events = providerTurn(T0 - IDLE_MS), seed = [] as readonly (readonly [string, unknown])[], settings = {} as Record<string, string | number> } = {}) {
   vi.useFakeTimers();
   let clock = T0;
   const now = () => clock;
@@ -29,11 +29,12 @@ async function setup({ used = 250_000 as number | null, window = 1_000_000, prov
   const state = { used, provider, status, archivedAt, events, timeline: null as Promise<void> | null, queue: [] as ReturnType<typeof makeQueueEntry>[] };
   const compact = vi.fn(async (_input: { threadId: string }): Promise<{ ok: true }> => ({ ok: true }));
   const listQueue = vi.fn(async () => state.queue);
+  const reload = vi.fn(async (_input: { pluginId?: string }) => ({}));
   const listEvents = vi.fn<BbPluginApi["sdk"]["threads"]["events"]["list"]>(async ({ types, limit, afterSeq, beforeSeq }) =>
     state.events.map((event, index) => ({ ...event, seq: state.events.length - index }))
       .filter(event => (!types || types.includes(event.type)) && event.seq > Number(afterSeq ?? 0) && event.seq < Number(beforeSeq ?? Infinity))
       .slice(0, Number(limit ?? 100)));
-  const host = createFakePluginHost({ pluginId: "idle-compact", sdk: { threads: {
+  const host = createFakePluginHost({ pluginId: "idle-compact", settings, sdk: { plugins: { reload }, threads: {
     get: async ({ threadId }: { threadId: string }) => {
       if (threadId === "thr_missing") throw Object.assign(new Error("Thread not found"), { status: 404 });
       if (getError) throw getError;
@@ -58,10 +59,10 @@ async function setup({ used = 250_000 as number | null, window = 1_000_000, prov
   const emit = (event: "thread.idle" | "thread.active" | "thread.failed" | "thread.archived" | "thread.deleted", error: string | null = null) => host.harness.behavior.emitThreadEvent(event, (event === "thread.idle" ? { thread, lastAssistantText: error } : event === "thread.failed" ? { thread, error } : { thread }) as any);
   // The next message reaching bb's dispatch, which runs the plugin's hook first.
   // hook() starts the decision without waiting for it, for a compact call that waits on the fake clock.
-  const hook = (overrides: Parameters<typeof makeMessageDispatchHookContext>[0] = {}) => Promise.resolve(host.harness.registrations.hooks["message.dispatch"]!(makeMessageDispatchHookContext({ thread: { id: "thr_a", providerId: state.provider, status: state.status as never }, attempt: "start-turn", ...overrides })));
+  const hook = (overrides: Parameters<typeof makeMessageDispatchHookContext>[0] = {}) => Promise.resolve(host.harness.registrations.hooks["message.dispatch"]!(makeMessageDispatchHookContext({ thread: { id: "thr_a", projectId: "proj_a", providerId: state.provider, status: state.status as never }, attempt: "start-turn", ...overrides })));
   const send = async (overrides: Parameters<typeof makeMessageDispatchHookContext>[0] = {}) => { const decision = await hook(overrides); await advance(0); return decision; };
   const reads = () => host.harness.sdk.callsTo("threads.queuedMessages.list").length;
-  return { host, compact, state, advance, emit, hook, send, reads, listQueue, listEvents, now, setClock: (ms: number) => { clock += ms; } };
+  return { host, compact, reload, state, advance, emit, hook, send, reads, listQueue, listEvents, now, setClock: (ms: number) => { clock += ms; } };
 }
 
 it("compacts a large Claude Code thread after 50 minutes idle, once", async () => {
@@ -260,6 +261,8 @@ const WAIT = "Idle Compact is compacting the context first";
 const retryRow = (id = "queued_retry") => ({ id, payload: { kind: "retry" as const, attempt: 1, reason: "overloaded", retryOfTurnRequestId: "turn_example" } });
 const queueRow = (id: string, superseded = false) => makeQueueEntry({ threadId: "thr_a", ...retryRow(id), ...(superseded ? { waitingOn: { kind: "superseded" } as any } : {}) });
 const failedNow = async (h: Awaited<ReturnType<typeof setup>>) => { h.state.status = "error"; await h.emit("thread.failed"); await h.advance(0); };
+const set = (h: Awaited<ReturnType<typeof setup>>, key: "metric" | "thresholdTokens" | "thresholdPercent", value: string | number | null, projectId?: string) =>
+  h.host.harness.behavior.callRpc("config.set", { ...(projectId && { projectId }), key, value });
 const status = async (h: Awaited<ReturnType<typeof setup>>) => JSON.parse((await h.host.harness.behavior.runCli(["status", "--json"])).stdout!);
 
 it("waits for marking during a queued retry and includes that wait in the hook deadline", async () => {
@@ -742,7 +745,7 @@ it.each([["claude-code", IDLE_MS], ["codex", 25 * 60_000]] as const)("checks the
 });
 
 it.each([T0, T0 - IDLE_MS])("allows the near-full rule independently of the age and minimum", async lastProviderAt => {
-  const h = await setup({ used: 80_000, window: 100_000, events: providerTurn(lastProviderAt) });
+  const h = await setup({ used: 85_000, window: 100_000, events: providerTurn(lastProviderAt) });
   await failedNow(h);
   expect(await h.send()).toMatchObject({ action: "wait" });
 });
@@ -794,7 +797,7 @@ it("does not trust a positive stale context projection after a successful compac
 });
 
 it("keeps the near-full rule when reading history fails", async () => {
-  const h = await setup({ used: 800_000 });
+  const h = await setup({ used: 850_000 });
   h.listEvents.mockRejectedValue(new Error("History temporarily unavailable"));
   await failedNow(h);
   expect(await h.send()).toMatchObject({ action: "wait" });
@@ -1333,7 +1336,7 @@ it.each([
   const info = vi.spyOn(h.host.bb.log, "info"), rechecks = () => h.host.harness.recheckCount;
   await h.emit("thread.idle"); await h.advance(5 * 60_000);
   expect(h.compact).not.toHaveBeenCalled();
-  expect(info).toHaveBeenCalledWith(`Compact thr_a: 800000 tokens at 80.0% of the window; compacting before its next message, or after ${minutes} min idle`);
+  expect(info).toHaveBeenCalledWith(`Compact thr_a: 800000 tokens at 80.0% of the window; compacting before its next message`);
   expect(JSON.parse((await h.host.harness.behavior.runCli(["status", "--json"])).stdout!)).toMatchObject({ beforeNextMessage: ["thr_a"] });
   expect(await h.send()).toMatchObject({ action: "wait" });
   expect(h.compact).toHaveBeenCalledTimes(1);
@@ -1404,8 +1407,8 @@ it("never compacts a full thread archived before its next message", async () => 
 
 it.each([
   ["kept since it stopped", async (h: Awaited<ReturnType<typeof setup>>) => { await h.host.harness.behavior.runCli(["keep"], { threadId: "thr_a" } as any); }],
-  ["turned off since it stopped", async (h: Awaited<ReturnType<typeof setup>>) => { await h.host.harness.setSettings({ thresholdPercent: "off" }); }],
-  ["now below a raised share", async (h: Awaited<ReturnType<typeof setup>>) => { await h.host.harness.setSettings({ thresholdPercent: "85" }); }],
+  ["turned off since it stopped", async (h: Awaited<ReturnType<typeof setup>>) => { await set(h, "metric", "off"); }],
+  ["now below a raised share", async (h: Awaited<ReturnType<typeof setup>>) => { await set(h, "thresholdPercent", 85); }],
 ] as const)("lets the next message of a full thread %s run without compacting", async (_name, change) => {
   const h = await setup({ used: 800_000 });
   await h.emit("thread.idle"); await h.advance(0);
@@ -1437,22 +1440,22 @@ it("does not compact again on the stop that ends its own compaction, even with u
 it("follows the threshold setting, including a change while a check waits on the SDK", async () => {
   const h = await setup({ used: 900_000 });
   const marked = async () => (await status(h)).beforeNextMessage;
-  await h.host.harness.setSettings({ thresholdPercent: "95" });
+  await set(h, "thresholdPercent", 95);
   await h.emit("thread.idle"); await h.advance(0);
   expect(await marked()).toEqual([]);
-  await h.emit("thread.active"); await h.host.harness.setSettings({ thresholdPercent: "90" });
+  await h.emit("thread.active"); await set(h, "thresholdPercent", 90);
   let release!: () => void;
   h.state.timeline = new Promise(resolve => { release = resolve; });
   await h.emit("thread.idle"); await h.advance(0);
-  await h.host.harness.setSettings({ thresholdPercent: "off" });
+  await set(h, "metric", "off");
   h.state.timeline = null; release(); await h.advance(0);
   expect(await marked()).toEqual([]);
   // Turned off after the thread was marked, while the compaction before its next message is recorded: the last check before the call sees it.
-  await h.emit("thread.active"); await h.host.harness.setSettings({ thresholdPercent: "90" });
+  await h.emit("thread.active"); await set(h, "metric", "percent");
   await h.emit("thread.idle"); await h.advance(0);
   expect(await marked()).toEqual(["thr_a"]);
-  const kv = h.host.bb.storage.kv, set = kv.set.bind(kv);
-  vi.spyOn(kv, "set").mockImplementation(async (key: string, value: unknown) => { if (key.startsWith("own:")) await h.host.harness.setSettings({ thresholdPercent: "off" }); return set(key, value as never); });
+  const kv = h.host.bb.storage.kv, write = kv.set.bind(kv);
+  vi.spyOn(kv, "set").mockImplementation(async (key: string, value: unknown) => { if (key.startsWith("own:")) await set(h, "metric", "off"); return write(key, value as never); });
   expect(await h.send()).toMatchObject({ action: "wait" }); await h.advance(0);
   expect(h.compact).not.toHaveBeenCalled();
   expect(await h.send()).toEqual({ action: "proceed" });
@@ -1461,8 +1464,8 @@ it("follows the threshold setting, including a change while a check waits on the
 it("does not compact when the threshold is raised above the usage while the attempt is recorded", async () => {
   const h = await setup({ used: 850_000 });
   await h.emit("thread.idle"); await h.advance(0);
-  const kv = h.host.bb.storage.kv, set = kv.set.bind(kv);
-  vi.spyOn(kv, "set").mockImplementation(async (key: string, value: unknown) => { if (key.startsWith("own:")) await h.host.harness.setSettings({ thresholdPercent: "95" }); return set(key, value as never); });
+  const kv = h.host.bb.storage.kv, write = kv.set.bind(kv);
+  vi.spyOn(kv, "set").mockImplementation(async (key: string, value: unknown) => { if (key.startsWith("own:")) await set(h, "thresholdPercent", 95); return write(key, value as never); });
   await h.send(); await h.advance(0);
   expect(h.compact).not.toHaveBeenCalled();
 });
@@ -1817,7 +1820,7 @@ describe("token metric", () => {
   type Harness = Awaited<ReturnType<typeof setup>>;
   const cli = (h: Harness, ...argv: string[]) => h.host.harness.behavior.runCli(argv);
   const rpc = (h: Harness, method: string, input: object) => h.host.harness.behavior.callRpc(method, input) as Promise<any>;
-  const tokens = async (h: Harness, settings: Record<string, string | number> = {}) => h.host.harness.setSettings({ metric: "tokens", thresholdTokens: 250_000, thresholdPercent: "85", ...settings });
+  const tokens = async (h: Harness) => { await set(h, "metric", "tokens"); };
   const stop = async (h: Harness) => { await h.emit("thread.idle"); await h.advance(0); };
   const marked = async (h: Harness) => (await status(h)).beforeNextMessage;
 
@@ -1826,7 +1829,7 @@ describe("token metric", () => {
     const info = vi.spyOn(h.host.bb.log, "info");
     await tokens(h);
     await stop(h);
-    expect(info).toHaveBeenCalledWith("Compact thr_a: 260000 tokens > 250000; compacting before its next message, or after 50 min idle");
+    expect(info).toHaveBeenCalledWith("Compact thr_a: 260000 tokens > 250000; compacting before its next message");
     expect(await h.send()).toMatchObject({ action: "wait" });
     expect(info).toHaveBeenCalledWith("Compact thr_a: 260000 tokens > 250000; compacting before its next message");
     expect(h.compact).toHaveBeenCalledOnce();
@@ -1847,42 +1850,44 @@ describe("token metric", () => {
 
   it("leaves the same thread alone under the window-share metric", async () => {
     const h = await setup({ used: 260_000 });
-    await tokens(h, { metric: "percent" });
+    await set(h, "thresholdTokens", 250_000);
     await stop(h);
     expect(await h.send()).toEqual({ action: "proceed" });
     expect(h.compact).not.toHaveBeenCalled();
   });
 
   it.each([
-    ["a small window, below the token number", 200_000, 171_000, "85", "percent", "85.5% of the window"],
-    ["a small window with the share off", 200_000, 171_000, "off", "percent", "85.5% of the window"],
-    ["both limits, the token number lower", 1_000_000, 900_000, "85", "tokens", "900000 tokens > 250000"],
-    ["both limits, the share lower", 272_000, 260_000, "85", "percent", "95.6% of the window"],
-  ] as const)("compacts by the limit reached first: %s", async (_name, window, used, thresholdPercent, metric, line) => {
+    ["a small window, below the token number", 200_000, 171_000, 80, "percent", "85.5% of the window"],
+    ["a small window with the percent limit above 85", 200_000, 171_000, 95, "percent", "85.5% of the window"],
+    ["both limits, the token number lower", 1_000_000, 900_000, 80, "tokens", "900000 tokens > 250000"],
+    ["both limits, the share lower", 272_000, 260_000, 80, "percent", "95.6% of the window"],
+  ] as const)("compacts by the limit reached first: %s", async (_name, window, used, percent, metric, line) => {
     const h = await setup({ used, window });
     const info = vi.spyOn(h.host.bb.log, "info");
-    await tokens(h, { thresholdPercent });
+    await tokens(h);
+    await set(h, "thresholdPercent", percent);
     await stop(h); await h.send();
     expect(info).toHaveBeenCalledWith(`Compact thr_a: ${line}; compacting before its next message`);
     expect((await rpc(h, "compactions.list", {})).items).toEqual([expect.objectContaining({ metric })]);
   });
 
-  it.each(["85", "off"])("applies a metric switched after the stop to the next message (share %s)", async thresholdPercent => {
+  it("leaves a thread below both the token number and 85% of its window alone", async () => {
+    const h = await setup({ used: 169_000, window: 200_000 });
+    await tokens(h);
+    await set(h, "thresholdPercent", 70);
+    await stop(h);
+    expect(await marked(h)).toEqual([]);
+  });
+
+  it.each(["percent", "off"])("applies a metric switched after the stop to the next message (from %s)", async from => {
     const h = await setup({ used: 260_000 });
-    await h.host.harness.setSettings({ thresholdPercent });
+    await set(h, "metric", from);
     await stop(h);
     expect(await marked(h)).toEqual([]);
     await cli(h, "config", "set", "metric", "tokens", "--project", "proj_a");
     expect(await marked(h)).toEqual(["thr_a"]);
     expect(await h.send()).toMatchObject({ action: "wait" });
     expect(h.compact).toHaveBeenCalledOnce();
-  });
-
-  it("keeps 85% as the safety limit when the window share is off", async () => {
-    const h = await setup({ used: 169_000, window: 200_000 });
-    await tokens(h, { thresholdPercent: "off" });
-    await stop(h);
-    expect(await marked(h)).toEqual([]);
   });
 
   it("follows a project's own metric and number over the global ones", async () => {
@@ -1896,7 +1901,7 @@ describe("token metric", () => {
     expect(await h.send()).toEqual({ action: "proceed" }); // raised since the stop
     await h.emit("thread.active"); await stop(h);
     expect(await marked(h)).toEqual([]);
-    await h.host.harness.setSettings({ metric: "tokens" });
+    await set(h, "metric", "tokens");
     await rpc(h, "config.set", { projectId: "proj_a", key: "thresholdTokens", value: null });
     await rpc(h, "config.set", { projectId: "proj_a", key: "metric", value: "percent" });
     await h.emit("thread.active"); await stop(h);
@@ -1914,18 +1919,20 @@ describe("token metric", () => {
     const next = await h.host.harness.lifecycle.reload(bb => plugin(bb, h.now));
     cleanups.push(() => next.harness.lifecycle.dispose());
     const restarted = { ...h, host: next };
-    expect(await rpc(restarted, "config.get", { projectId: "proj_a" })).toEqual({ metric: "tokens", thresholdTokens: 300_000 });
+    expect(await rpc(restarted, "config.get", { projectId: "proj_a" })).toEqual({ metric: "tokens", thresholdTokens: 300_000, thresholdPercent: null });
     expect(await rpc(restarted, "config.get", { projectId: "proj_a", key: "thresholdTokens" })).toEqual({ thresholdTokens: 300_000 });
     expect(await rpc(restarted, "projects.list", {})).toEqual({ items: [{ id: "proj_a", name: "Alpha", metric: "tokens", thresholdTokens: 300_000 }, { id: "proj_b", name: "Beta" }] });
-    expect(JSON.parse((await cli(restarted, "config", "get", "--project", "proj_b", "--json")).stdout!)).toEqual({ metric: null, thresholdTokens: null });
+    expect(JSON.parse((await cli(restarted, "config", "get", "--project", "proj_b", "--json")).stdout!)).toEqual({ metric: null, thresholdTokens: null, thresholdPercent: null });
   });
 
   it.each([
-    [["set", "metric", "cost", "--project", "proj_a"], /expected percent, tokens or default/],
+    [["set", "metric", "cost", "--project", "proj_a"], /expected percent, tokens, off or default/],
+    [["set", "thresholdPercent", "0"], /whole number from 1 to 100/],
+    [["set", "thresholdPercent", "101", "--project", "proj_a"], /whole number from 1 to 100/],
     [["set", "thresholdTokens", "0", "--project", "proj_a"], /whole number of tokens above 0/],
     [["set", "thresholdTokens", "2.5", "--project", "proj_a"], /whole number of tokens above 0/],
     [["set", "metric", "tokens", "--project", "proj_missing"], /proj_missing: Project not found/],
-    [["set", "metric", "tokens"], /Usage:/],
+    [["set", "metric", "tokens", "--project"], /Usage:/],
     [["get", "enabled", "--project", "proj_a"], /Usage:/],
   ])("refuses config %j", async (args, stderr) => {
     const h = await setup();
@@ -1933,9 +1940,110 @@ describe("token metric", () => {
     expect(await h.host.bb.storage.kv.list("project:")).toEqual([]);
   });
 
-  it("names the global metric and its number in status", async () => {
+  it.each([
+    ["percent", "80% of the window, before its next message"],
+    ["tokens", "more than 250000 tokens or 85% of the window, before its next message"],
+    ["off", "off"],
+  ])("names the common %s limit in status", async (metric, line) => {
     const h = await setup();
-    await tokens(h);
-    expect((await cli(h, "status")).stdout).toContain("compacts a full thread from: more than 250000 tokens or 85% of the window, before its next message");
+    await set(h, "metric", metric);
+    expect((await cli(h, "status")).stdout).toContain(`compacts a full thread from: ${line}\n`);
+    expect(await status(h)).toMatchObject({ metric, thresholdTokens: 250_000, thresholdPercent: 80 });
+  });
+
+  it("reads and changes the common values one field at a time", async () => {
+    const h = await setup();
+    expect((await cli(h, "config", "get")).stdout).toBe("metric: percent\nthresholdTokens: 250000\nthresholdPercent: 80");
+    expect((await cli(h, "config", "set", "thresholdPercent", "90")).stdout).toBe("thresholdPercent: 90");
+    expect(await rpc(h, "config.set", { key: "metric", value: "off" })).toEqual({ metric: "off" });
+    expect(await rpc(h, "config.get", {})).toEqual({ metric: "off", thresholdTokens: 250_000, thresholdPercent: 90 });
+    expect((await cli(h, "config", "set", "metric", "default")).stdout).toBe("metric: percent");
+  });
+});
+
+describe("what compacts", () => {
+  type Harness = Awaited<ReturnType<typeof setup>>;
+  const stop = async (h: Harness) => { await h.emit("thread.idle"); await h.advance(0); };
+
+  it.each([
+    ["for everyone", undefined],
+    ["for the project", "proj_a"],
+  ])("compacts nothing before a message when off %s, by its limit or after a failure", async (_name, project) => {
+    const h = await setup({ used: 900_000 });
+    await set(h, "metric", "off", project);
+    await stop(h);
+    expect(await h.send()).toEqual({ action: "proceed" });
+    await h.emit("thread.active");
+    await failedNow(h);
+    expect(await h.send()).toEqual({ action: "proceed" });
+    expect(h.compact).not.toHaveBeenCalled();
+    // The mark stays, so a limit turned on again applies to this thread's next message.
+    await set(h, "metric", "tokens", project);
+    expect(await h.send()).toMatchObject({ action: "wait" });
+    expect(h.compact).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    [86_000, 1],
+    [84_000, 0],
+  ])("compacts a failed thread under the minimum at 85%% of its window only (%i tokens)", async (used, calls) => {
+    const h = await setup({ used, window: 100_000 });
+    await set(h, "thresholdPercent", 95);
+    await failedNow(h);
+    await h.send();
+    expect(h.compact).toHaveBeenCalledTimes(calls);
+  });
+
+  it.each([
+    ["percent", 86_000, 1],
+    ["percent", 84_000, 0],
+    ["off", 86_000, 1],
+    ["off", 84_000, 0],
+  ] as const)("idle-compacts a thread under the minimum at 85%% only, with limit %s (%i tokens)", async (metric, used, calls) => {
+    const h = await setup({ used, window: 100_000 });
+    await set(h, "thresholdPercent", 50);
+    await set(h, "metric", metric);
+    await stop(h); await h.advance(IDLE_MS);
+    expect(h.compact).toHaveBeenCalledTimes(calls);
+  });
+});
+
+describe("carry-over from the 0.11.0 settings", () => {
+  const values = async (h: Awaited<ReturnType<typeof setup>>, projectId?: string) => h.host.harness.behavior.callRpc("config.get", projectId ? { projectId } : {});
+  const own = (metric: string | null = null, thresholdTokens: number | null = null) => ({ metric, thresholdTokens, thresholdPercent: null });
+
+  it.each([
+    ["every value", { thresholdPercent: "75", metric: "tokens", thresholdTokens: 400_000 }, [["project:proj_a:metric", "percent"], ["project:proj_a:thresholdTokens", 300_000]],
+      { metric: "tokens", thresholdTokens: 400_000, thresholdPercent: 75 }, own("percent", 300_000), own()],
+    ["a changed native number with nothing else stored", { thresholdPercent: "90" }, [],
+      { metric: "percent", thresholdTokens: 250_000, thresholdPercent: 90 }, own(), own()],
+    ["the share off", { thresholdPercent: "off" }, [["project:proj_a:metric", "tokens"], ["project:proj_b:metric", "percent"]],
+      { metric: "off", thresholdTokens: 250_000, thresholdPercent: 80 }, own("tokens"), own("off")],
+    ["the share off as a safety limit under tokens", { thresholdPercent: "off", metric: "tokens" }, [["project:proj_a:metric", "percent"]],
+      { metric: "tokens", thresholdTokens: 250_000, thresholdPercent: 80 }, own("off"), own()],
+  ] as const)("keeps %s", async (_name, settings, seed, common, alpha, beta) => {
+    const h = await setup({ settings, seed });
+    expect(await values(h)).toEqual(common);
+    expect(await values(h, "proj_a")).toEqual(alpha);
+    expect(await values(h, "proj_b")).toEqual(beta);
+    await h.advance(1_000);
+    expect(h.reload.mock.calls).toEqual([[{ pluginId: "idle-compact" }]]);
+    // The next load declares only the two native settings, and a later change is not overwritten by the old value.
+    await set(h, "thresholdTokens", 123_000);
+    const next = await h.host.harness.lifecycle.reload(bb => plugin(bb, h.now));
+    cleanups.push(() => next.harness.lifecycle.dispose());
+    expect(Object.keys(next.harness.registrations.settingsDescriptors)).toEqual(["enabled", "minTokens"]);
+    expect(await values({ ...h, host: next })).toEqual({ ...common, thresholdTokens: 123_000 });
+    expect(await values({ ...h, host: next }, "proj_a")).toEqual(alpha);
+    await h.advance(1_000);
+    expect(h.reload).toHaveBeenCalledOnce();
+  });
+
+  it("logs a failed reload", async () => {
+    const h = await setup();
+    const warn = vi.spyOn(h.host.bb.log, "warn");
+    h.reload.mockRejectedValueOnce(new Error("Server busy"));
+    await h.advance(1_000);
+    expect(warn).toHaveBeenCalledWith("Old settings stay on the page until the next load: Server busy");
   });
 });

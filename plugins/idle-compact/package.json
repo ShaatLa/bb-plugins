@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-idle-compact",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "type": "module",
   "license": "MIT",
   "engines": {
@@ -9,7 +9,7 @@
   },
   "bb": {
     "name": "Idle Compact",
-    "description": "Compacts idle threads on supported providers after 25 minutes for Codex or 50 minutes for other providers. Compacts eligible failed threads, and threads nearly full or over a token count, before their next message. Respects Work Board, Agent Hub, Slots, CI Dashboard, and Process Journal recovery waits. Adds a Compact button to the thread header.",
+    "description": "Compacts idle threads on supported providers after 25 minutes for Codex or 50 minutes for other providers. Compacts eligible failed threads, and threads over a window share or token count, before their next message. Respects Work Board, Agent Hub, Slots, CI Dashboard, and Process Journal recovery waits. Adds a Compact button to the thread header.",
     "branding": {
       "icon": "Minimize2"
     },
@@ -23,17 +23,26 @@
   },
   "devDependencies": {
     "@get-bb/plugin-sdk": "0.6.132",
+    "@testing-library/react": "^16.3.3",
     "@types/better-sqlite3": "^7.6.12",
     "@types/node": "^22.0.0",
     "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.0.0",
     "better-sqlite3": "^13.0.3",
     "cron-parser": "^5.10.6",
     "hono": "^4.11.9",
+    "jsdom": "^30.1.3",
     "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "typescript": "^5.7.0",
     "vitest": "^5.0.5"
   },
   "dependencies": {
+    "@radix-ui/react-select": "^2.4.1",
+    "@radix-ui/react-slot": "^1.3.0",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "tailwind-merge": "^3.4.0",
     "zod": "^4.6.7"
   }
 }
