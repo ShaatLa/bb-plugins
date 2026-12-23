@@ -62,6 +62,21 @@ it.each(["board", "list"])("shows the reason and a link to the Plan card for an 
   expect(slot.getByText(task.title)).toBeTruthy();
 });
 
+it.each(["board", "list"])("shows a critical plan awaiting the owner under Waiting on me on the %s, not as a question", async (surface) => {
+  const { project, task, quiet, rpc, sdk, bb } = await setup({ withChild: false });
+  const db = bb.storage.database();
+  // The reviewer approved a critical card's plan: it sits in the owner's review.
+  db.prepare("UPDATE projects SET triage_enabled=1 WHERE id=?").run(project.id);
+  db.prepare("INSERT INTO task_triage (task_id, route, critical, reason, by_thread_id, at) VALUES (?, 'planning', 1, 'Risky', 'thr_example', ?)").run(task.id, new Date().toISOString());
+  db.prepare("UPDATE task_plans SET state='in_review', reviewer_kind='owner', approved_version=NULL, recap_body=NULL WHERE task_id=?").run(task.id);
+  const slot = renderSlot(app.navPanels[0]!, { subPath: surface === "board" ? project.id : `${project.id}?view=list` }, { rpc, sdk });
+  await slot.findByRole("img", { name: "1 plan awaiting your approval" });
+  expect(slot.queryByRole("img", { name: /unanswered question/ })).toBeNull();
+  fireEvent.click(slot.getByRole("button", { name: "Waiting on me" }));
+  await waitFor(() => expect(slot.queryByText(quiet.title)).toBeNull());
+  expect(slot.getByText(task.title)).toBeTruthy();
+});
+
 it("keeps the recap link out of every button: the sub-question toggle on the board card and the epic's task rows", async () => {
   const { project, parent, child, rpc, sdk } = await setup();
   // The board card of the parent has a button for the questions of its sub-tasks, and the child's link must be a sibling of it.

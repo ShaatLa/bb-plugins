@@ -80,6 +80,7 @@ import {
   TASKS_PAGE_MAX_LIMIT,
 } from "../shared/pagination";
 import { attentionText, createSummaries, preflightText } from "./summaries";
+import { activeTriage, triageLine } from "../triage/store";
 import { bytes, commitWatchText, detail, oneLine, table } from "./format";
 import { allocatePrefix } from "./prefix";
 import { seedDemo } from "./seed";
@@ -1217,7 +1218,7 @@ export function registerTasksCli(
             "A value that starts with `--` is read as an option. For `scheduledStartArgs` put it after `--` and everything there is the value:",
             "  bb work-board config set scheduledStartArgs --project EXA -- --card {key} --role impl",
             "Any key also takes the value as one JSON string: `config set scheduledStartArgs '\"--card {key} --role impl\"' --project EXA`.",
-            "Settings other agents cannot change (activeCardLimit, planning, maxPlanIterations, planExemptionPolicy, requireRecapApproval, queueMode, attentionMode, manager, sessionRoleInstructions, oracleMode, oracleThread, statusRequiresApprovedPlan.<status-id>), turning planFreeze, overview or strictPlanning off, and turning autoPause on take the project manager's --authorization from work_board_authorize_project_setting.",
+            "Settings other agents cannot change (activeCardLimit, planning, maxPlanIterations, planExemptionPolicy, requireRecapApproval, queueMode, attentionMode, manager, sessionRoleInstructions, oracleMode, oracleThread, statusRequiresApprovedPlan.<status-id>), turning planFreeze, overview, strictPlanning or triage off, and turning autoPause on take the project manager's --authorization from work_board_authorize_project_setting.",
             "An authorization is bound to the value the setting had when it was prepared: a change made meanwhile refuses the write. An authorization passed for a direction every agent already has (planFreeze on, autoPause off) is checked and used up like any other. activeCardLimit also takes --expected-revision. oracleProject follows oracleThread and is read-only.",
             "`reportTypes.<kind>` sets the recipients of one report type: lead, manager, both, none, or `up` (the card's active lead reports to the manager, any other sender to the lead). `null` removes the type:",
             "  For a new custom type, first set reportWhen.<kind>, then set reportTypes.<kind> to activate it.",
@@ -3327,6 +3328,9 @@ export function registerTasksCli(
               const planning = project.planning ?? "off";
               const taskPlan = planningOn(project) ? (await domain.getTaskPlan({ taskId: task.id })).plan : null;
               const withPlan = input.options["with-plan"] === true;
+              const triage = activeTriage(bb.storage.database(), task.id);
+              // A critical card's plan in owner review waits on the owner, as a Recap does.
+              const planWaits = triage?.critical === true && taskPlan?.state === "in_review" && taskPlan.reviewer.kind === "owner";
               const selectedPack = (await domain.getContextPack({ taskId: task.id })).contextPack;
               const contextPack = selectedPack ? { version: selectedPack.version, createdAt: selectedPack.createdAt, author: selectedPack.author, counts: contextPackCounts(selectedPack.pack), ...(withPlan && !brief && input.options.comments === undefined && !input.options["role-guidance"] ? { pack: selectedPack.pack, briefText: contextPackBrief(selectedPack.pack) } : {}) } : null;
               // A sub-task has no epic of its own: its parent's counts.
@@ -3350,7 +3354,7 @@ export function registerTasksCli(
                   planDebt,
                   pauses,
                   automaticPause: automatic,
-                  task: { ...task, waitingOnOwner: waiting || Boolean(taskPlan?.recap?.waiting), ...(taskPlan?.recap?.waiting ? { waitingReason: RECAP_WAITING_REASON, waitingLink: taskPlanHref(task.key) } : {}) },
+                  task: { ...task, waitingOnOwner: waiting || planWaits || Boolean(taskPlan?.recap?.waiting), ...(taskPlan?.recap?.waiting ? { waitingReason: RECAP_WAITING_REASON, waitingLink: taskPlanHref(task.key) } : {}) },
                   ...(cardMeta.queue ? { queue: cardMeta.queue } : {}),
                   ...(cardMeta.scheduledStart ? { scheduledStart: cardMeta.scheduledStart } : {}),
                   link: taskMarkdownLink(task.key),
@@ -3431,6 +3435,7 @@ export function registerTasksCli(
                     labels.map((label) => label.name).join(", ") || "-",
                   ],
                   ["Plan", taskPlan ? `v${taskPlan.version} · ${taskPlan.state}${taskPlan.paused ? (taskPlan.pausedOnOracle ? " · waiting for Oracle" : " · waiting for the owner's decision") : ""}${taskPlan.noteCounts.open ? ` · ${taskPlan.noteCounts.open} open note${taskPlan.noteCounts.open === 1 ? "" : "s"}` : ""} · reviewer ${taskPlan.reviewer.threadId ?? "owner"} · bb work-board plan show ${task.key}` : planning === "off" ? "planning is off for this project" : "-"],
+                  ...(triage ? [["Triage", triageLine(triage, task.planExemption?.active === true)] as const] : []),
                   ...(task.planExemption ? [["Plan exemption", `${task.planExemption.active ? "active" : "inactive"} · ${task.planExemption.reason} · @thread:${task.planExemption.byThreadId} · ${task.planExemption.at}`] as const] : []),
                   ["Created", task.createdAt],
                   ["Updated", task.updatedAt],
@@ -3446,6 +3451,7 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
                 `Description\n${task.description || "(none)"}`,
                 ...(planning !== "off" && planAdvisory(taskPlan, planningRequired(project) && task.type !== "epic") ? [`Plan warning\n${planAdvisory(taskPlan, planningRequired(project) && task.type !== "epic")}`] : []),
                 ...(planning !== "off" && recapAdvisory(task.key, taskPlan) ? [`Overview warning\n${recapAdvisory(task.key, taskPlan)}`] : []),
+                ...(planWaits ? [`Waiting on you: approve the plan: ${taskPlanHref(task.key)}`] : []),
                 ...(taskPlan?.recap?.waiting ? [`Waiting on you: ${RECAP_WAITING_REASON}: ${taskPlanHref(task.key)}`] : []),
                 ...(withPlan && taskPlan ? [`Plan v${taskPlan.version} (${taskPlan.state})\n${taskPlan.requested.body}`] : []),
                 task.progressNote ? `Current state (updated ${task.progressUpdatedAt} by ${task.progressUpdatedBy})\n${task.progressNote}` : "Current state\n(none)",

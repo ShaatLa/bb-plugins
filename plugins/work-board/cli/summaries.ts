@@ -9,6 +9,7 @@ import { createPlanStore } from "../plans/store";
 import { managerOf } from "../queue/store";
 import { isActiveRole, sessionRoleCatalog } from "../session-roles/catalog";
 import { planningOn, planningRequired } from "../shared/project-settings";
+import { activeTriage, triageLine } from "../triage/store";
 import { isClosed, resolveRoles } from "../shared/status-roles";
 import { detail, oneLine } from "./format";
 
@@ -48,6 +49,7 @@ export function createSummaries(db: Database, tasks: Tasks, domain: Domain) {
       .map(t => ({ key: t.key, status: t.status, satisfied: t.status === done }));
     const head = planningOn(project) ? plans.head(taskId) : null;
     const exempt = planExemptionActive(db, task, project);
+    const triage = activeTriage(db, taskId);
     const recap = evaluateRecapGate(db, tasks, taskId);
     const needsPlan = task.type !== "epic" && planningRequired(project) && !exempt && head?.state !== "approved";
     const [{ counts }, { pauses }] = await Promise.all([
@@ -75,6 +77,7 @@ export function createSummaries(db: Database, tasks: Tasks, domain: Domain) {
       : `Verify your role with bb work-board preflight ${key}; use show ${key} --brief --role-guidance for project guidance or show ${key} --brief for the description`;
     return {
       key, status, session,
+      ...(triage ? { triage: triageLine(triage, exempt) } : {}),
       planning: { mode: project.planning ?? "off", state: head?.state ?? null, version: head?.version ?? null, exempt, recapGate: recap.reason },
       predecessors: { done, total: blockedBy.length, unmet: unmet.length, sample, drilldown },
       pauses: [...new Set(pauses.map(p => p.signal))].slice(0, SAMPLE),
@@ -128,6 +131,7 @@ export function preflightText(row: Awaited<ReturnType<Reads["preflight"]>>) {
   return detail([
     ["Task", `${row.key} (${row.status})`],
     ["Session", [session.role, session.state, session.inCatalog === false && "(not in catalog)", session.manager && "manager"].filter(Boolean).join(" ")],
+    ...(row.triage ? [["Triage", row.triage] as const] : []),
     ["Plan", [planning.mode, planning.state && `v${planning.version} ${planning.state}`, planning.exempt && "exempt",
       planning.recapGate !== "off" && planning.recapGate].filter(Boolean).join(" ")],
     ["Predecessors", `${deps.unmet}/${deps.total} unmet, Done=${deps.done ?? "unset"}`],

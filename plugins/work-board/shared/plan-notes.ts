@@ -176,6 +176,18 @@ export function buildApprovalMessage(input: { taskKey: string; version: number; 
   ].join("\n");
 }
 
+/** The message when a reviewer approved a critical card's plan: it is not approved until the owner approves it. */
+export function buildOwnerPendingMessage(input: { taskKey: string; version: number; by: string; note?: string | null }): string {
+  const note = input.note?.trim();
+  return [
+    `${input.taskKey} · plan v${input.version} passed review by ${input.by}; owner approval is pending`,
+    "",
+    "The card is critical: the plan is not approved yet, so do not start development. Wait for the owner's decision.",
+    `Plan: ${taskPlanMarkdownLink(input.taskKey)}`,
+    ...(note ? ["", `Note from ${input.by}: ${note}`] : []),
+  ].join("\n");
+}
+
 /** The notice to the executors of a card in progress when its approved plan changes. */
 export function buildLeftApprovedNotice(input: { taskKey: string; version: number; state: string; reason: string }): string {
   return [

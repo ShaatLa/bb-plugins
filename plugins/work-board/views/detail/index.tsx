@@ -278,7 +278,7 @@ function SubTasksSection({
               </span>
               <span className="min-w-0 flex-1 truncate">{subtask.title}</span>
               {subtask.archivedAt ? <span className="text-xs text-muted-foreground">Archived</span> : null}
-              <QuestionCount count={questionCounts.data?.get(subtask.id)} recap={recapWaiting} taskKey={subtask.key} recapLink={false} />
+              <QuestionCount count={questionCounts.data?.get(subtask.id)} approvals={questionCounts.details?.get(subtask.id)?.planApproval ? 1 : 0} recap={recapWaiting} taskKey={subtask.key} recapLink={false} />
             </button>
             {recapWaiting ? <RecapRequest taskKey={subtask.key} /> : null}
           </div>

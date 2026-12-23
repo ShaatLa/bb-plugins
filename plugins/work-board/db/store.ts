@@ -9,9 +9,10 @@ import { workerAttachmentSql } from "../activity/qualification";
 import { OPEN_QUESTION_SQL } from "../shared/questions";
 import { NOT_ITERATION_QUESTION } from "./iteration-questions";
 import { WAITING_ON_OWNER, NEWEST_UNANSWERED } from "./waiting-on-owner";
+import { criticalHold, removeTriage } from "../triage/store";
 import { ARRAY_ROLES, isNotStarted, resolveRoles, SINGLE_ROLES } from "../shared/status-roles.js";
 import { roleIsNullable, rolesPointingTo } from "../shared/status-delete.js";
-import { effectiveInProgressStatus, ensurePlanningStatus, getWorkflowPolicy, inWorkZone, isClosedStatus, planningStatusOf, settlePlanFlags, usableStartTarget, withPlanningStatus, workflowPolicySchema, type WorkflowPolicy } from "../shared/workflow-policy.js";
+import { effectiveInProgressStatus, ensurePlanningStatus, getWorkflowPolicy, inPositionZone, inWorkZone, isClosedStatus, isCriticalWork, planningStatusOf, settlePlanFlags, usableStartTarget, withPlanningStatus, workflowPolicySchema, type WorkflowPolicy } from "../shared/workflow-policy.js";
 import { recordPlanDebtEvent, syncPlanDebt, syncProjectPlanDebt } from "../plan-debt/store";
 import { prIdentity, prLinkSchema } from "../shared/git-sync";
 import { createClosureStore } from "../closure/store";
@@ -22,7 +23,7 @@ import { closeTaskOccurrences, markTrackerDirty, touchAttention } from "../atten
 import { endPauses } from "../pause/store";
 import { assertLinkChangeAllowed } from "../attention/modes";
 import { exemptionViews, planExemptionActive, removeExemption, type PlanExemptionView } from "../plan-exemption/record.js";
-import { sessionRoleInstructionsSchema, archiveSettingSchema, maxPlanIterationsSchema, ownerLanguageSchema, autoArchiveAfterDaysSchema, planExemptionPolicySchema, planningSchema, leadIdleMinutesSchema } from "../shared/project-settings";
+import { sessionRoleInstructionsSchema, archiveSettingSchema, maxPlanIterationsSchema, ownerLanguageSchema, autoArchiveAfterDaysSchema, planExemptionPolicySchema, planningSchema, leadIdleMinutesSchema, planningOn } from "../shared/project-settings";
 import { syncLeadMode } from "../attention/lead-idle-mode";
 import { taskDateFiltersSchema } from "../shared/task-dates.js";
 import {
@@ -1706,11 +1707,23 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
   }
 
   /**
+   * A critical card waits for the owner wherever planning is on, also where it is optional: until its plan is approved, no
+   * move from any status, work included, takes it into work (`isCriticalWork`).
+   */
+  function criticalRefusal(task: Task, status: string, source: Project, destination: Project): string | null {
+    // An edit or a reorder that keeps the status is no move.
+    if ((source.id === destination.id && status === task.status) || !isCriticalWork(destination, status)) return null;
+    const approved = db.prepare<[string], { state: PlanState }>("SELECT state FROM task_plans WHERE task_id = ?").get(task.id)?.state === "approved";
+    return approved ? null : `${task.key} is critical: it enters ${statusLabel(status, destination.statuses)} only after the owner approves its plan (\`bb work-board plan show ${task.key}\`)`;
+  }
+
+  /**
    * Why a card may not enter the work zone of `destination` as `status`, or null. Only a destination that requires
    * planning refuses, only an entry from outside the zone (zone membership is read under each project's own status
    * order), and never an epic. A card already in the zone is never pushed out.
    */
   function gateRefusal(task: Task, status: string, source: Project, destination: Project): string | null {
+    if (task.type !== "epic" && planningOn(destination) && criticalHold(db, task.id)) return criticalRefusal(task, status, source, destination);
     if (destination.planning !== "required" || task.type === "epic" || inWorkZone(source, task.status) || !inWorkZone(destination, status)) return null;
     const project = destination;
     // An active exemption admits same-project entries to open plan-gated statuses.
@@ -2005,6 +2018,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
         );
         // A retained status can mean work in the destination even when it did not in the source.
         if (freezesDod(target, task.status)) db.prepare("UPDATE task_dod SET frozen=1 WHERE task_id=?").run(task.id);
+        removeTriage(db, task.id);
         // The exemption was granted for the source tracker's policy; it does not follow the card.
         const exemption = removeExemption(db, task.id);
         if (exemption) createComment({ taskId: task.id, kind: "system", authorName: "Work Board", body: `Plan exemption cleared: ${task.key} moved to ${target.prefix} (recorded by @thread:${exemption.byThreadId}: ${exemption.reason})` });

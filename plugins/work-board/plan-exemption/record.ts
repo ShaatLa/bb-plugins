@@ -2,6 +2,7 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { assertNoSecrets } from "../shared/secret-guard";
 import { isClosedStatus } from "../shared/workflow-policy";
 import { resolveRoles } from "../shared/status-roles";
+import { criticalHold } from "../triage/store";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
@@ -13,12 +14,12 @@ export type PlanExemptionRecord = { reason: string; byThreadId: string; at: stri
 export type PlanExemptionView = PlanExemptionRecord & { active: boolean };
 
 /** The reason a person gave: trimmed, one line, at most 512 UTF-8 bytes, and free of secrets (nothing is echoed back on refusal). */
-export function normalizeExemptionReason(value: unknown): string {
-  if (typeof value !== "string" || !value.trim()) throw new Error("A plan exemption needs a reason");
+export function normalizeExemptionReason(value: unknown, subject = "plan exemption"): string {
+  if (typeof value !== "string" || !value.trim()) throw new Error(`A ${subject} needs a reason`);
   const reason = value.trim();
-  if (/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(reason)) throw new Error("The plan exemption reason must be one line of plain text");
-  if (Buffer.byteLength(reason, "utf8") > PLAN_EXEMPTION_REASON_MAX_BYTES) throw new Error(`The plan exemption reason is at most ${PLAN_EXEMPTION_REASON_MAX_BYTES} bytes`);
-  assertNoSecrets(reason, "plan exemption reason");
+  if (/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(reason)) throw new Error(`The ${subject} reason must be one line of plain text`);
+  if (Buffer.byteLength(reason, "utf8") > PLAN_EXEMPTION_REASON_MAX_BYTES) throw new Error(`The ${subject} reason is at most ${PLAN_EXEMPTION_REASON_MAX_BYTES} bytes`);
+  assertNoSecrets(reason, `${subject} reason`);
   return reason;
 }
 
@@ -53,11 +54,11 @@ export const hasPlan = (db: Database, taskId: string): boolean => db.prepare<[st
 
 /**
  * The one test of whether a recorded exemption acts now: the project's policy is not off, and the same card is open (not archived, not closed),
- * not an epic and has no saved plan. the Recap gate's `recapGate.reason = fast_path` reads this too; no other flag is defined.
+ * not an epic, not triaged as critical and has no saved plan. the Recap gate's `recapGate.reason = fast_path` reads this too; no other flag is defined.
  */
 export function planExemptionActive(db: Database, task: TaskLike, project: ProjectLike): boolean {
   if ((project.planExemptionPolicy ?? "off") === "off" || task.type === "epic" || task.archivedAt || isClosedStatus(project, task.status)) return false;
-  return readExemption(db, task.id) !== null && !hasPlan(db, task.id);
+  return readExemption(db, task.id) !== null && !hasPlan(db, task.id) && !criticalHold(db, task.id);
 }
 
 /** The views of the cards that have a record, in one read. */

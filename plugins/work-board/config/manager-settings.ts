@@ -9,7 +9,8 @@ import { readOracleSettings, writeOracleBinding, writeOracleMode } from "../atte
 import { attentionService } from "../attention/service";
 import { consumeManagerGrant, currentManagerGrantAuthority } from "../manager-grants/grants";
 import { pauseMode, setPauseMode } from "../pause/store";
-import { queueMode, setQueueMode } from "../queue/store";
+import { notifyQueueChanged, queueMode, setQueueMode } from "../queue/store";
+import { TRIAGE_KEY, setTriageEnabled, triageEnabled } from "../triage/store";
 import { activeCardLimitSchema } from "../shared/active-limit";
 import { managerProblemText } from "../shared/attention";
 import { archiveSettingSchema, maxPlanIterationsSchema, planExemptionPolicySchema, planningSchema, sessionRoleInstructionsSchema } from "../shared/project-settings";
@@ -35,6 +36,7 @@ const SETTINGS = {
   planFreeze: { subject: "plan freeze is turned off", schema: archiveSettingSchema },
   overview: { subject: "the Overview is turned off", schema: archiveSettingSchema },
   strictPlanning: { subject: "strict planning is turned off", schema: archiveSettingSchema },
+  [TRIAGE_KEY]: { subject: "triage is turned off", schema: archiveSettingSchema },
   autoPause: { subject: "automatic pause is turned on", schema: archiveSettingSchema },
   queueMode: { subject: "the work queue mode (off, on) is changed", schema: archiveSettingSchema },
   attentionMode: { subject: "stale-status notices are changed", schema: z.enum(["off", "live"]) },
@@ -50,12 +52,14 @@ export const isManagerSetting = (key: string) => settingOf(key) !== undefined;
 
 /** The directions every agent keeps: turning a plan gate on, and automatic pause off. */
 export function openToAgents(key: string, value: unknown): boolean {
-  if (key === "planFreeze" || key === "overview" || key === "strictPlanning") return value !== "off";
+  if (key === "planFreeze" || key === "overview" || key === "strictPlanning" || key === TRIAGE_KEY) return value !== "off";
   return key === "autoPause" && value === "off";
 }
 
 export function managerSettingRefusal(key: string): PluginCliError {
-  return new PluginCliError(`${settingOf(key)!.subject} by the project manager or the owner. The manager prepares a one-use authorization with ${AUTHORIZE_SETTING_TOOL} and passes it as --authorization; the owner uses the project settings.`, { code: "owner_only" });
+  // Triage has no switch in the app, so its refusal names no owner path.
+  const ui = key !== TRIAGE_KEY;
+  return new PluginCliError(`${settingOf(key)!.subject} by the project manager${ui ? " or the owner" : ""}. The manager prepares a one-use authorization with ${AUTHORIZE_SETTING_TOOL} and passes it as --authorization${ui ? "; the owner uses the project settings" : ""}.`, { code: "owner_only" });
 }
 
 /**
@@ -140,6 +144,7 @@ function priorOf(bb: BbPluginApi, store: TasksApiStore, projectId: string, key: 
     case "planFreeze": return project.planFreeze ?? "off";
     case "overview": return project.overview ?? "off";
     case "strictPlanning": return { planFreeze: project.planFreeze ?? "off", overview: project.overview ?? "off" };
+    case "triage": return triageEnabled(db, projectId) ? "on" : "off";
     case "autoPause": return pauseMode(db, projectId);
     case "queueMode": return queueMode(db, projectId);
     case "attentionMode": return { mode: kindState(db, projectId).effective.mode, generation: getModeRow(db, projectId).effective_generation, manager: configuredManager(db, projectId) };
@@ -181,6 +186,8 @@ export async function writeManagerSetting(bb: BbPluginApi, store: TasksApiStore,
     writeProjectUpdate(bb, store, { projectId, statuses: statusesOf(current).map((entry) => entry.id === status.id ? { ...entry, requiresApprovedPlan: value as boolean } : entry) }, authorize);
   } else if (key === "activeCardLimit") {
     await writeActiveCardLimit(bb, store, { projectId, limit: value as number | null, expectedRevision: expected as number }, authorize);
+  } else if (key === TRIAGE_KEY) {
+    setTriageEnabled(db, projectId, value === "on", authorize); published(); notifyQueueChanged(projectId);
   } else if (key === "autoPause") {
     setPauseMode(db, projectId, value as "off" | "on", authorize); published();
   } else if (key === "queueMode") {

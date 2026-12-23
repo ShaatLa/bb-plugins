@@ -85,6 +85,7 @@ export function QuestionCount({
   recap,
   taskKey,
   recapLink = true,
+  approvals = 0,
 }: {
   count?: number;
   title?: string;
@@ -94,8 +95,23 @@ export function QuestionCount({
   taskKey?: string;
   /** False inside a button: the request is not counted as a question, and its link is rendered by the caller beside the button (a link must not sit in a button). */
   recapLink?: boolean;
+  /** Plans the owner is waited on to approve; they are counted in `count` and are not questions. */
+  approvals?: number;
 }) {
   if (!count) return null;
+  if (approvals) {
+    const label = `${approvals} ${approvals === 1 ? "plan" : "plans"} awaiting your approval`;
+    return (
+      <>
+        <span role="img" aria-label={label} title={title ?? label}
+          className="inline-flex shrink-0 items-center gap-1 px-1.5 py-px text-xs tabular-nums text-warning">
+          <Icon name="FileText" fallback="File" className="size-3" aria-hidden />
+          {approvals}
+        </span>
+        <QuestionCount kinds={kinds} count={count - approvals} title={title} recap={recap} taskKey={taskKey} recapLink={recapLink} />
+      </>
+    );
+  }
   if (recap && taskKey) return (
     <>
       {recapLink ? <RecapRequest taskKey={taskKey} /> : null}

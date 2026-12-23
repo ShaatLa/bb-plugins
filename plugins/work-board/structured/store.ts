@@ -4,6 +4,7 @@ import { configuredManager } from "../attention/modes";
 import { delegatedAnswerThread } from "../shared/thread-ref";
 import { assertNotPlanApproval, assertQuestionShape, assertReopenKeepsScope, assertStepsAtomic, assertStepsSingleAction, checkGuidance, isQuestionOpen, isWaitingOnOwner, normalizedPrompt, questionSnapshot, supersededRefusal } from "../shared/questions";
 import { OWNER_QUESTION, UNANSWERED_QUESTION, WAITING_ON_OWNER, NEWEST_UNANSWERED, RECAP_WAITING } from "../db/waiting-on-owner";
+import { CRITICAL_WAITING } from "../triage/store";
 import { refreshCheckFlow } from "../db/check-flow";
 import { VISIBLE_ITERATION_QUESTION } from "../db/iteration-questions";
 import { checkFlow, verdictOf } from "../shared/check-flow";
@@ -670,16 +671,17 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
         answerAttachments: commentId ? store.tasks.listAttachmentsForComment(commentId).map(({ id, fileName, mime, sizeBytes }) => ({ id, fileName, mime, sizeBytes })) : [] };
     }) }),
     questionCounts: ({ taskIds }) => ({
-      counts: taskIds.length ? db.prepare<string[], { taskId: string; unanswered: number; decisions: number; checks: number; waitingOnOwner: number; recapWaiting: number; newestUnansweredAt: string | null }>(`
+      counts: taskIds.length ? db.prepare<string[], { taskId: string; unanswered: number; decisions: number; checks: number; waitingOnOwner: number; recapWaiting: number; planApproval: number; newestUnansweredAt: string | null }>(`
         SELECT t.id AS taskId,
-          (SELECT COUNT(*) FROM task_questions q WHERE q.task_id=t.id AND ${OWNER_QUESTION}) + (CASE WHEN ${RECAP_WAITING} THEN 1 ELSE 0 END) AS unanswered,
+          (SELECT COUNT(*) FROM task_questions q WHERE q.task_id=t.id AND ${OWNER_QUESTION}) + (CASE WHEN ${RECAP_WAITING} THEN 1 ELSE 0 END) + (CASE WHEN ${CRITICAL_WAITING} THEN 1 ELSE 0 END) AS unanswered,
           (SELECT COUNT(*) FROM task_questions q WHERE q.task_id=t.id AND ${OWNER_QUESTION} AND COALESCE(json_extract(q.payload, '$.kind'), 'decision')='decision') AS decisions,
           (SELECT COUNT(*) FROM task_questions q WHERE q.task_id=t.id AND ${OWNER_QUESTION} AND json_extract(q.payload, '$.kind')='check') AS checks,
           (${WAITING_ON_OWNER}) AS waitingOnOwner,
           (${RECAP_WAITING}) AS recapWaiting,
+          (${CRITICAL_WAITING}) AS planApproval,
           ${NEWEST_UNANSWERED} AS newestUnansweredAt
         FROM tasks t WHERE t.id IN (${taskIds.map(() => "?").join(",")})
-      `).all(...taskIds).map(row => ({ ...row, waitingOnOwner: Boolean(row.waitingOnOwner), recapWaiting: Boolean(row.recapWaiting) })) : [],
+      `).all(...taskIds).map(row => ({ ...row, waitingOnOwner: Boolean(row.waitingOnOwner), recapWaiting: Boolean(row.recapWaiting), planApproval: Boolean(row.planApproval) })) : [],
     }),
     async createQuestion(input) {
       requireTask(input.taskId);

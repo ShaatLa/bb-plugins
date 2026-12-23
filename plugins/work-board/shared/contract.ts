@@ -1166,7 +1166,7 @@ export const queueWaitingSchema = z.object({
   blockers: z.array(z.object({ key: z.string(), status: z.string() }).strict()).optional(),
 }).strict();
 const queueKindSchema = z.enum(["executor", "start"]);
-const queueEntrySchema = z.object({ taskId: idSchema, key: z.string(), title: z.string(), status: z.string(), position: z.number().int().positive(), addedBy: z.string(), addedAt: z.string(), waiting: queueWaitingSchema.optional() }).strict();
+const queueEntrySchema = z.object({ taskId: idSchema, key: z.string(), title: z.string(), status: z.string(), position: z.number().int().positive(), addedBy: z.string(), addedAt: z.string(), waiting: queueWaitingSchema.optional(), route: z.enum(["fast_track", "planning"]).optional() }).strict();
 /** One card of the project's single queue; `threadId` is the lead it is queued for (null: no lead). */
 const projectQueueEntrySchema = queueEntrySchema.extend({ threadId: z.string().nullable() }).strict();
 /** A read-only group of the cards queued for one lead (`threadId`), or for none (null); positions are the project-wide ranks. */
@@ -1548,6 +1548,8 @@ export const tasksRpcContract = {
               waitingOnOwner: z.boolean().default(false),
               /** The owner is waited on to read the plan's Recap; it is counted in `unanswered` and in `waitingOnOwner`. */
               recapWaiting: z.boolean().default(false),
+              /** The owner is waited on to approve a critical card's plan; it is counted in `unanswered` and in `waitingOnOwner`. */
+              planApproval: z.boolean().default(false),
               newestUnansweredAt: z.string().nullable().default(null),
             })
             .strict(),

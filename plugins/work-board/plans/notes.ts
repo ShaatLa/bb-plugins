@@ -9,7 +9,8 @@ import { findSection, getSection } from "../shared/plan";
 import { assertNoSecrets } from "../shared/secret-guard.js";
 import { reviewerRefusal } from "./pause";
 import { syncPlanDebt } from "../plan-debt/store";
-import { assertPlanning, closePendingReview, PlanError } from "./store";
+import { assertPlanning, closePendingReview, PlanError, startReview } from "./store";
+import { criticalHold } from "../triage/store";
 import { ensurePlanIterationHold } from "./iteration-limit";
 import type { OracleSnapshot } from "../structured/oracle";
 
@@ -291,6 +292,18 @@ export function createPlanNoteStore(db: Database, tasks: TasksStore, head: (task
     }
     const text = note?.trim() || undefined;
     assertNoSecrets(text, "plan approval note");
+    const shown = text && (text.length > COMMENT_NOTE_CAP ? `${text.slice(0, COMMENT_NOTE_CAP)}…` : text);
+    // A critical card's reviewer approval passes the same version on to the owner; the plan stays unapproved until the owner approves.
+    if (reviewerVersion !== undefined && criticalHold(db, taskId)) {
+      // The owner review keeps the reviewer attempt's submitter, so the owner's decision reaches that session.
+      const submitter = db.prepare<[string], { submitted_by_thread: string | null }>("SELECT submitted_by_thread FROM task_plan_reviews WHERE task_id = ? AND outcome = 'pending'").get(taskId)?.submitted_by_thread ?? null;
+      closePendingReview(db, taskId, "approved", by.threadId!);
+      tasks.closures.reviewerIntent(taskId, by.threadId!);
+      startReview(db, taskId, plan.version, null, submitter);
+      syncPlanDebt(db, taskId);
+      tasks.createComment({ taskId, kind: "system", authorName: by.name, body: `Plan v${plan.version}: approved by the reviewer ${by.name}; the card is critical, so it waits for the owner's approval${shown ? ` · note: ${shown}` : ""}` });
+      return { plan: head(taskId)!, version: plan.version, taskKey: task.key, note: text ?? null, scopeChanged: false, ownerPending: true };
+    }
     const now = new Date().toISOString();
     // This approval closes a scope change when the plan has one pending: its message also asks the lead to update the Recap.
     const scopeChanged = db.prepare<[string], { scope_changed_at: string | null }>("SELECT scope_changed_at FROM task_plans WHERE task_id = ?").get(taskId)?.scope_changed_at != null;
@@ -300,9 +313,8 @@ export function createPlanNoteStore(db: Database, tasks: TasksStore, head: (task
     closePendingReview(db, taskId, "approved", reviewerVersion === undefined ? by.name : by.threadId!);
     // A dedicated reviewer that approved is archived on its first idle after this turn (when the project allows it).
     if (reviewerVersion !== undefined) tasks.closures.reviewerIntent(taskId, by.threadId!);
-    const shown = text && (text.length > COMMENT_NOTE_CAP ? `${text.slice(0, COMMENT_NOTE_CAP)}…` : text);
     tasks.createComment({ taskId, kind: "system", authorName: by.name, body: `Plan v${plan.version}: approved by ${by.name}${shown ? ` · note: ${shown}` : ""}` });
-    return { plan: head(taskId)!, version: plan.version, taskKey: task.key, note: text ?? null, scopeChanged };
+    return { plan: head(taskId)!, version: plan.version, taskKey: task.key, note: text ?? null, scopeChanged, ownerPending: false };
   });
 
   /** The reviewer's note on a passage: the quote must occur exactly once in the section (or the whole plan); the anchor is the UI's own. */

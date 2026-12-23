@@ -16,6 +16,7 @@ import type { BbPluginApi, ExperimentalPluginRpcHandlerContext } from "@get-bb/p
 import { applyRoleOnAttach, checkRoleOnAttach, correctRoleWrite, type LeadTransfer, type RolePath, writeAgentRole } from "../session-roles/service";
 import { noticeFormerLead } from "../session-roles/notice";
 import { applyLeadStart } from "../session-roles/lead-start";
+import { activeTriage } from "../triage/store";
 import { LEAD_ROLE } from "../session-roles/catalog";
 import { rowOf as queueRowOf, currentStay, queuedLaunch, statusRevision, type QueuedLaunch } from "../queue/store";
 import { BACKLOG_STATUS } from "../shared/status-roles";
@@ -751,7 +752,7 @@ export async function recordExistingDispatch(
     const target = freshProject && effectiveInProgressStatus(freshProject);
     // The lead's start already decided where a Backlog card goes: a card waiting for its plan stays in Planning.
     if (keepStatus) store.tasks.createComment({ taskId: task.id, kind: "system", authorName: "Work Board", body: "The card moved while this start was in flight (its status or its place in the queue), so the start did not move it." });
-    else if (!(leadStarted && fromBacklog)) {
+    else if (!(leadStarted && (fromBacklog || activeTriage(db, task.id)))) {
       if (fresh && freshProject && target && startsFromStatus(freshProject, fresh.status)) skippedDod = store.tasks.dodGate(fresh, target);
       skippedMove = moveToInProgress(store.tasks, task.id, "dispatched to an existing thread") === "gated";
     }

@@ -6,6 +6,7 @@ import { consumeGrant, type GrantRequest } from "../session-roles/grants";
 import { isClosedStatus } from "../shared/workflow-policy";
 import { hasPlan, normalizeExemptionReason, readExemption, removeExemption, writeExemption } from "./record";
 import { syncPlanDebt } from "../plan-debt/store";
+import { criticalHold } from "../triage/store";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
@@ -41,6 +42,7 @@ export function setRefusal(db: Database, task: { id: string; key: string; type: 
   if (task.archivedAt) return `${task.key} is archived; restore it first`;
   if (isClosedStatus(project, task.status)) return `${task.key} is closed`;
   if (hasPlan(db, task.id)) return `${task.key} has a plan; the exemption is for a card without one`;
+  if (criticalHold(db, task.id)) return `${task.key} is critical: its plan needs the owner's approval, so it takes no plan exemption`;
   return null;
 }
 

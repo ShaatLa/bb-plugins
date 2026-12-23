@@ -14,6 +14,7 @@ import { ORACLE_ANSWER_TOOL } from "./structured/oracle";
 import { isActiveRole, sessionRoleCatalog } from "./session-roles/catalog";
 import { CARD_SESSION_ROLE_TOOL } from "./session-roles/card-tool";
 import { SESSION_ROLE_AUTHORIZE_TOOL, parameters as changeRole } from "./session-roles/tool";
+import { TRIAGE_TOOL, parameters as triage } from "./triage/tool";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 type Profile = "manager" | "lead" | "planner" | "worker" | "full";
@@ -39,6 +40,7 @@ const managerTools = [
   compact(AUTHORIZE_SETTING_TOOL, changeSetting, { project: "Tracker prefix or id", key: "As in config set", value: "As in config set", expected: "activeCardLimit: activeCardLimitRevision" }),
   compact(REGISTER_GRANT_TOOL, grant, { key: "Decision card", decisionId: "Owner question", decisionRevision: "Answer revision", optionId: "Chosen option", pairs: "Approved attempts and historical children" }),
   compact(closeTool, close, { key: "", attemptId: "", reservationId: "", childThreadId: "" }),
+  compact(TRIAGE_TOOL, triage, { key: "", route: "", reason: "One line", critical: "planning only" }),
 ];
 const leadTools = [
   compact(CREATE_FROM_SOURCE_TOOL, createParameters, {

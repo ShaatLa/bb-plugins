@@ -60,6 +60,16 @@ export function usableStartTarget(project: { workflowPolicy?: Partial<WorkflowPo
   return from >= 0 && order.indexOf(target) > from ? target : null;
 }
 
+/**
+ * Where a Fast Track card goes when its lead starts: the effective In progress status, when it is listed, open and not a
+ * not-started status. Column order does not matter. Triage admits a card to Fast Track only while there is one.
+ */
+export function fastTrackTarget(project: { workflowPolicy?: Partial<WorkflowPolicy> | null; statuses?: ReadonlyArray<{ id: string }> | null }): string | null {
+  const target = effectiveInProgressStatus(project);
+  const listed = (project.statuses?.length ? project.statuses : DEFAULT_TASK_STATUSES).some((status) => status.id === target);
+  return target && listed && !isNotStarted(project, target) && !isClosedStatus(project, target) ? target : null;
+}
+
 type ZoneProject = { workflowPolicy?: Partial<WorkflowPolicy> | null; statuses?: ReadonlyArray<{ id: string; requiresApprovedPlan?: boolean }> | null };
 
 /**
@@ -130,6 +140,15 @@ export function planGatedStatuses(project: ZoneProject): string[] {
 /** The work zone of a project: its statuses marked "only with an approved plan". Column order does not matter. */
 export function inWorkZone(project: ZoneProject, status: string): boolean {
   return planGatedStatuses(project).includes(status);
+}
+
+/**
+ * Work for a critical card, by workflow role alone: every status but the not-started ones, the configured Planning status and
+ * canceled. "Only with an approved plan" flags and column order do not count.
+ */
+export function isCriticalWork(project: ZoneProject, status: string): boolean {
+  const unmarked = { ...project, statuses: project.statuses?.map(({ requiresApprovedPlan: _flag, ...entry }) => entry) };
+  return !isNotStarted(project, status) && status !== planningStatusOf(unmarked) && status !== resolveRoles(project).canceled;
 }
 
 /** The old position rule, used only to prefill the flags: the effective In progress status and every later one, except the canceled status. */

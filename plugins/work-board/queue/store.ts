@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { getWorkflowPolicy, isClosedStatus, startsFromStatus } from "../shared/workflow-policy";
+import type { TriageRoute } from "../triage/store";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
@@ -15,6 +16,8 @@ export interface QueueEntry {
   position: number;
   addedBy: string;
   addedAt: string;
+  /** The card's triage route, while its project has triage on. */
+  route?: TriageRoute;
 }
 export type QueueKind = "executor" | "start";
 /** The read-only projection of one destination's cards (`threadId` is the queued lead, null for the leadless ones); positions are the project-wide ranks. */
@@ -338,16 +341,19 @@ export function onStatusChange(db: Database, taskId: string, to: string, how: { 
   }
 }
 
-const entryOf = (row: QueueRow & { key: string; title: string; status: string }): QueueEntry =>
-  ({ taskId: row.task_id, key: row.key, title: row.title, status: row.status, position: row.position, addedBy: row.added_by, addedAt: row.added_at });
+type EntryRow = QueueRow & { key: string; title: string; status: string; route: TriageRoute | null };
+const entryOf = (row: EntryRow): QueueEntry =>
+  ({ taskId: row.task_id, key: row.key, title: row.title, status: row.status, position: row.position, addedBy: row.added_by, addedAt: row.added_at, ...(row.route ? { route: row.route } : {}) });
+const ENTRY_SELECT = `SELECT q.*, p.prefix || '-' || t.number AS key, t.title, t.status, tr.route FROM task_queue q JOIN tasks t ON t.id=q.task_id JOIN projects p ON p.id=t.project_id
+     LEFT JOIN task_triage tr ON tr.task_id=q.task_id AND p.triage_enabled=1`;
 
 /** The legacy read: the cards grouped by destination (one group per lead, one for the leadless cards), each in the project's order with project-wide ranks. */
 export function listQueue(db: Database, input: { threadId?: string | undefined; projectId?: string | undefined; start?: boolean | undefined }): ProjectQueue[] {
   if (!input.threadId && !input.projectId) throw new Error("threadId or projectId is required");
   if (input.threadId === START_QUEUE) throw new Error("threadId must be a lead thread; ask for the cards with no lead with start");
   if (input.start && !input.projectId) throw new Error("the cards with no lead belong to a project: give projectId");
-  const rows = db.prepare<(string | null)[], QueueRow & { key: string; title: string; status: string }>(
-    `SELECT q.*, p.prefix || '-' || t.number AS key, t.title, t.status FROM task_queue q JOIN tasks t ON t.id=q.task_id JOIN projects p ON p.id=t.project_id
+  const rows = db.prepare<(string | null)[], EntryRow>(
+    `${ENTRY_SELECT}
      WHERE (? IS NULL OR q.thread_id=?) AND (? IS NULL OR q.project_id=?) AND (${input.start ? "q.thread_id=?" : "? IS NULL"}) ORDER BY q.project_id, q.thread_id, q.position`).all(input.threadId ?? null, input.threadId ?? null, input.projectId ?? null, input.projectId ?? null, input.start ? START_QUEUE : null);
   const grouped = new Map<string, ProjectQueue>();
   for (const row of rows) {
@@ -361,8 +367,8 @@ export function listQueue(db: Database, input: { threadId?: string | undefined; 
 
 /** The project's one queue: every card in order with the lead it is queued for (null: none). */
 export function listProjectQueue(db: Database, projectId: string): ProjectQueueEntry[] {
-  const rows = db.prepare<[string], QueueRow & { key: string; title: string; status: string }>(
-    `SELECT q.*, p.prefix || '-' || t.number AS key, t.title, t.status FROM task_queue q JOIN tasks t ON t.id=q.task_id JOIN projects p ON p.id=t.project_id
+  const rows = db.prepare<[string], EntryRow>(
+    `${ENTRY_SELECT}
      WHERE q.project_id=? ORDER BY q.position, q.added_at, q.task_id`).all(projectId);
   return rows.map((row) => ({ ...entryOf(row), threadId: publicOwner(row.thread_id).threadId }));
 }

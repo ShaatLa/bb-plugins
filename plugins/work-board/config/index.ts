@@ -1,4 +1,5 @@
 import { dodEnabled } from "../dod/setting";
+import { TRIAGE_KEY, setTriageEnabled, triageEnabled } from "../triage/store";
 import { dodService } from "../dod/service";
 import { PluginCliError, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
@@ -59,7 +60,7 @@ const ORACLE_KEYS = ["oracleMode", "oracleThread", "oracleProject"];
 const START_ARGS_KEY = "scheduledStartArgs";
 // The project's limit on active cards (null is Off) and the revision a write is checked against.
 const ACTIVE_LIMIT_KEY = "activeCardLimit";
-export const PROJECT_CONFIG_KEYS = [...Object.keys(PROJECT_KEYS), ...Object.keys(REPORT_KEYS), "reportTypes", "reportDeliveryModes", "reportWhen", "reportAction", "dodEnabled", ...ATTENTION_KEYS, QUEUE_DISPATCH_MODE_KEY, AUTO_DISPATCH_KEY, "sessionRoleInstructions", START_ARGS_KEY, ...REMINDER_KEYS, WNS_MODE_KEY, EXECUTOR_HOLDER_ROLES, ...Object.keys(PR_EVENT_KEYS), SESSION_ROLES_KEY, `${SESSION_ROLES_KEY}Revision`, ACTIVE_LIMIT_KEY, `${ACTIVE_LIMIT_KEY}Revision`, ...ORACLE_KEYS, ...GIT_KEYS.map((key) => `git.${key}`)];
+export const PROJECT_CONFIG_KEYS = [...Object.keys(PROJECT_KEYS), ...Object.keys(REPORT_KEYS), "reportTypes", "reportDeliveryModes", "reportWhen", "reportAction", "dodEnabled", TRIAGE_KEY, ...ATTENTION_KEYS, QUEUE_DISPATCH_MODE_KEY, AUTO_DISPATCH_KEY, "sessionRoleInstructions", START_ARGS_KEY, ...REMINDER_KEYS, WNS_MODE_KEY, EXECUTOR_HOLDER_ROLES, ...Object.keys(PR_EVENT_KEYS), SESSION_ROLES_KEY, `${SESSION_ROLES_KEY}Revision`, ACTIVE_LIMIT_KEY, `${ACTIVE_LIMIT_KEY}Revision`, ...ORACLE_KEYS, ...GIT_KEYS.map((key) => `git.${key}`)];
 
 /** JSON with object keys sorted, so two values compare equal regardless of key order; array order is kept. */
 const structural = (value: unknown) => JSON.stringify(value, (_key, entry: unknown) =>
@@ -86,6 +87,7 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       reportWhen: Object.fromEntries(reportTypes(bb.storage.database(), projectId).map(kind => [kind, reportGuidance(bb.storage.database(), projectId, kind, "when")])),
       reportAction: Object.fromEntries(reportTypes(bb.storage.database(), projectId).map(kind => [kind, reportGuidance(bb.storage.database(), projectId, kind, "action")])),
       dodEnabled: dodEnabled(bb.storage.database(), projectId) ? "on" : "off",
+      [TRIAGE_KEY]: triageEnabled(bb.storage.database(), projectId) ? "on" : "off",
       ...Object.fromEntries(GIT_KEYS.map((key) => [`git.${key}`, git[key] ?? null])),
       "git.overlapEnabled": overlapEnabled(git),
       attentionMode: kindState(bb.storage.database(), projectId).effective.mode,
@@ -184,6 +186,15 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
         return { projectId, key, value: stored };
       }
       if (expected !== undefined && !key.startsWith("git.") && key !== SESSION_ROLES_KEY) throw new Error(`expected applies to git.* keys only, not ${key}`);
+      if (key === TRIAGE_KEY) {
+        requireProject(projectId);
+        const stored = archiveSettingSchema.parse(value);
+        setTriageEnabled(bb.storage.database(), projectId, stored === "on");
+        publishProjectsChanged(bb, projectId);
+        // Routes and queue labels act at once; the dispatcher looks again.
+        notifyQueueChanged(projectId);
+        return { projectId, key, value: stored };
+      }
       if (key === "autoPause" && value === "off") {
         requireProject(projectId);
         setPauseMode(bb.storage.database(), projectId, "off");

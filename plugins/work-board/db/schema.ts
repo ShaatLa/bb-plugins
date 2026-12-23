@@ -84,6 +84,16 @@ export const MIGRATIONS: readonly Migration[] = [
      created_at TEXT NOT NULL,
      UNIQUE(watch_id, once_key)
    );`,
+  // Triage routes: the project switch (local, not exported) and the route recorded on a card.
+  `ALTER TABLE projects ADD COLUMN triage_enabled INTEGER NOT NULL DEFAULT 0 CHECK (triage_enabled IN (0, 1));
+   CREATE TABLE task_triage (
+     task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+     route TEXT NOT NULL CHECK(route IN ('fast_track','planning')),
+     critical INTEGER NOT NULL CHECK(critical IN (0, 1)),
+     reason TEXT NOT NULL,
+     by_thread_id TEXT NOT NULL,
+     at TEXT NOT NULL
+   );`,
 ];
 
 /** Initialize a fresh database or open one already upgraded through 0.229.1. */

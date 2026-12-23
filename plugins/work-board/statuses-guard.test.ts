@@ -38,6 +38,8 @@ const ALLOWED: Record<string, Array<[RegExp, string]>> = {
   "queue/idle-reminder.ts": [[/canceled/, "digest-row states and log words, not task statuses"]],
   "queue/reminder-settings.ts": [[/state='canceled'/, "notice-row state, not a task status"]],
   "shared/badge.ts": [[/in_review/, "the badge criterion name"]],
+  "cli/index.ts": [[/taskPlan\?\.state === "in_review"/, "plan states"]],
+  "triage/store.ts": [[/CRITICAL_WAITING/, "plan states"]],
   "plans/store.ts": [[/in_review|state/, "plan states"]],
   "plans/pause.ts": [[/in_review/, "plan states"]],
   "plans/iteration-limit.ts": [[/UPDATE plan_iteration_notices SET state='canceled'/, "a notice-row state"]],

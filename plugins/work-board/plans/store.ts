@@ -151,6 +151,21 @@ export function closePendingReview(db: Database, taskId: string, outcome: Exclud
   db.prepare("UPDATE task_plan_reviews SET outcome = ?, decided_at = ?, decided_by = ? WHERE task_id = ? AND outcome = 'pending'").run(outcome, new Date().toISOString(), decidedBy, taskId);
 }
 
+/** Opens a review attempt: the head names the reviewer and the version under review, and the history gets a row. */
+export function startReview(db: Database, taskId: string, version: number, reviewerThread: string | null, submittedBy: string | null, dedicated = false): void {
+  const now = new Date().toISOString();
+  db.prepare("UPDATE task_plans SET state = 'in_review', updated_at = ?, reviewer_kind = ?, reviewer_thread = ?, review_version = ? WHERE task_id = ?").run(
+    now,
+    reviewerThread ? "thread" : "owner",
+    reviewerThread,
+    version,
+    taskId,
+  );
+  db.prepare(
+    "INSERT INTO task_plan_reviews (task_id, version, reviewer_kind, reviewer_thread, submitted_by_thread, submitted_at, outcome, dedicated_reviewer) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)",
+  ).run(taskId, version, reviewerThread ? "thread" : "owner", reviewerThread, submittedBy, now, reviewerThread && dedicated ? 1 : 0);
+}
+
 /** Plans are a per-project setting; with planning off every plan operation is refused and the data stays untouched. */
 export function assertPlanning(tasks: TasksStore, task: { projectId: string }): void {
   const project = tasks.getProject(task.projectId);
@@ -461,21 +476,6 @@ export function createPlanStore(db: Database, tasks: TasksStore, recapNotes?: Re
     return { plan: headOf(planRow(taskId)!), version: null };
   }
 
-  /** Opens a review attempt: the head names the reviewer and the version under review, and the history gets a row. */
-  function startReview(taskId: string, version: number, reviewerThread: string | null, by: PlanAuthor, dedicated = false) {
-    const now = new Date().toISOString();
-    db.prepare("UPDATE task_plans SET state = 'in_review', updated_at = ?, reviewer_kind = ?, reviewer_thread = ?, review_version = ? WHERE task_id = ?").run(
-      now,
-      reviewerThread ? "thread" : "owner",
-      reviewerThread,
-      version,
-      taskId,
-    );
-    db.prepare(
-      "INSERT INTO task_plan_reviews (task_id, version, reviewer_kind, reviewer_thread, submitted_by_thread, submitted_at, outcome, dedicated_reviewer) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)",
-    ).run(taskId, version, reviewerThread ? "thread" : "owner", reviewerThread, by.threadId, now, reviewerThread && dedicated ? 1 : 0);
-  }
-
   /**
    * The author submits the plan to a reviewer: a reviewer thread, or null for the owner. A repeat to the same reviewer
    * changes nothing (`resent`: the caller only wakes the reviewer again); another reviewer takes the review over.
@@ -520,7 +520,7 @@ export function createPlanStore(db: Database, tasks: TasksStore, recapNotes?: Re
     const label = reviewerThread ?? "the owner";
     const reassigned = row.state === "in_review";
     if (reassigned) closePendingReview(db, taskId, "reassigned", by.name);
-    startReview(taskId, row.version, reviewerThread, by, dedicated);
+    startReview(db, taskId, row.version, reviewerThread, by.threadId, dedicated);
     comment(taskId, by, reassigned ? `Plan: review of v${row.version} reassigned to ${label}` : `Plan v${row.version} submitted for review by ${label}`);
     return { plan: headOf(planRow(taskId)!), version: null, outcome: reassigned ? ("reassigned" as const) : ("submitted" as const) };
   });
@@ -560,7 +560,7 @@ export function createPlanStore(db: Database, tasks: TasksStore, recapNotes?: Re
     if (state === "in_review") guard?.(row, task);
     if (noop) return { plan: headOf(row), version: null, changed: false, scopeChanged: false };
     const text = { in_review: "submitted for review", approved: "approved", changes_requested: "changes requested" }[state];
-    if (state === "in_review") startReview(taskId, row.version, null, by);
+    if (state === "in_review") startReview(db, taskId, row.version, null, by.threadId);
     else closePendingReview(db, taskId, state, by.name);
     if (state === "approved") db.prepare("UPDATE task_dod SET frozen=1 WHERE task_id=?").run(taskId);
     if (state === "approved") db.prepare("UPDATE task_plans SET approved_version = ?, approved_at = ?, scope_changed_at = NULL, first_approved_version = COALESCE(first_approved_version, ?) WHERE task_id = ?").run(row.version, new Date().toISOString(), row.version, taskId);

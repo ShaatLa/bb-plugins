@@ -1,5 +1,6 @@
 import { cliCommand, type PluginCliContext, type PluginCliResult, type PluginRpcHandlers } from "@get-bb/plugin-sdk";
 import type { tasksRpcContract } from "../shared/contract";
+import { ROUTE_LABELS, type TriageRoute } from "../triage/store";
 
 type Domain = Pick<PluginRpcHandlers<typeof tasksRpcContract>, "queueList" | "projectQueueList" | "queueAdd" | "queueMove" | "queueRemove" | "queueIdleReport" | "workingNotStartedReport">;
 
@@ -23,6 +24,7 @@ const POSITION = { type: "integer", min: 1, max: 1000, description: "Project-wid
 /** Where a card stands after an add or a move: its project-wide rank and the lead it is queued for. */
 const placeText = (key: string, result: { kind: "executor" | "start"; threadId: string | null; position: number }) =>
   result.kind === "start" ? `${key} is #${result.position} in the project queue, no lead` : `${key} is #${result.position} in the project queue for ${result.threadId}`;
+const routeText = (route: TriageRoute | undefined) => (route ? ` [${ROUTE_LABELS[route].toLowerCase()}]` : "");
 const actorOf = (ctx: PluginCliContext) => ctx.threadId ?? process.env.BB_THREAD_ID ?? "owner";
 
 export function queueCliCommands(host: QueueCliHost) {
@@ -55,14 +57,14 @@ export function queueCliCommands(host: QueueCliHost) {
           const { entries } = await domain.projectQueueList({ projectId: project.id });
           if (input.options.json) return JSON.stringify({ entries });
           if (!entries.length) return "The project queue is empty.";
-          return entries.map((entry) => `#${entry.position}  ${entry.key} · ${entry.title} (${entry.status})  ${entry.threadId ? `lead ${entry.threadId}` : "no lead"}${entry.waiting ? ` — ${entry.waiting.detail}` : ""}`).join("\n");
+          return entries.map((entry) => `#${entry.position}  ${entry.key} · ${entry.title} (${entry.status})${routeText(entry.route)}  ${entry.threadId ? `lead ${entry.threadId}` : "no lead"}${entry.waiting ? ` — ${entry.waiting.detail}` : ""}`).join("\n");
         }
         if (input.options.start && !project) throw host.fail("--start needs --project: the cards with no lead belong to a project");
         const { queues } = input.options.start ? await domain.queueList({ projectId: project!.id, start: true }) : await domain.queueList({ threadId: threadOf(ctx, input.options.thread), ...(project ? { projectId: project.id } : {}) });
         if (input.options.json) return JSON.stringify({ queues });
         if (!queues.length) return input.options.start ? "No card is queued without a lead." : "No card is queued for this lead.";
         // Positions are project-wide ranks; a lead's first card is its current one, whatever its rank.
-        return queues.map((queue) => [queue.kind === "start" ? `Project ${queue.projectId} · no lead` : `Project ${queue.projectId} · lead ${queue.threadId}`, ...queue.entries.map((entry, index) => `${queue.kind !== "start" && index === 0 ? `Current #${entry.position}` : `#${entry.position}`}  ${entry.key} · ${entry.title} (${entry.status})${entry.waiting ? ` — ${entry.waiting.detail}` : ""}`)].join("\n")).join("\n\n");
+        return queues.map((queue) => [queue.kind === "start" ? `Project ${queue.projectId} · no lead` : `Project ${queue.projectId} · lead ${queue.threadId}`, ...queue.entries.map((entry, index) => `${queue.kind !== "start" && index === 0 ? `Current #${entry.position}` : `#${entry.position}`}  ${entry.key} · ${entry.title} (${entry.status})${routeText(entry.route)}${entry.waiting ? ` — ${entry.waiting.detail}` : ""}`)].join("\n")).join("\n\n");
       }),
     }),
     "queue add": cliCommand({

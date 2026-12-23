@@ -4,6 +4,7 @@ import { activityService, type BackgroundView, type LinkAttribution, type Occupa
 import { focusRevision, lifecycleRevision } from "../activity/lifecycle-revision";
 import { workerAttachmentSql } from "../activity/qualification";
 import { RECAP_WAITING, UNANSWERED_QUESTION } from "../db/waiting-on-owner";
+import { CRITICAL_WAITING } from "../triage/store";
 import { isClosedIn, isDoneIn } from "../db/status-sql";
 import { errorMessage } from "../shared/errors";
 import { ROLE_DEFAULTS } from "../shared/status-roles";
@@ -292,7 +293,7 @@ export function computeOccupancy(db: Database, projectId: string, facts?: WorkFa
     }
   }
   const blocked = idSet(db.prepare<[string], { task_id: string }>(`SELECT DISTINCT d.task_id FROM task_dependencies d JOIN tasks t ON t.id=d.task_id JOIN tasks b ON b.id=d.blocking_task_id WHERE t.project_id=? AND NOT ${isDoneIn("b")}`).all(projectId), (row) => row.task_id);
-  const waitingOwner = idSet(db.prepare<[string], { id: string }>(`SELECT t.id FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.project_id=? AND (EXISTS (SELECT 1 FROM task_questions q WHERE q.task_id=t.id AND ${UNANSWERED_QUESTION}) OR (p.require_recap_approval='on' AND ${RECAP_WAITING}))`).all(projectId), (row) => row.id);
+  const waitingOwner = idSet(db.prepare<[string], { id: string }>(`SELECT t.id FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.project_id=? AND (EXISTS (SELECT 1 FROM task_questions q WHERE q.task_id=t.id AND ${UNANSWERED_QUESTION}) OR (p.require_recap_approval='on' AND ${RECAP_WAITING}) OR ${CRITICAL_WAITING})`).all(projectId), (row) => row.id);
   // A delivery is a link the card confirmed as `delivers` and did not exclude (the link schema's own fields). A merged or closed PR is resolved; a PR whose state is
   // unavailable (no snapshot, or a failed refresh) stays open, since unknown data never releases a counted card. Related, design, unconfirmed and excluded links are not deliveries.
   const openPr = idSet(db.prepare<[string], { task_id: string }>(

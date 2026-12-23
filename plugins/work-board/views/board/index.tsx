@@ -163,7 +163,7 @@ interface TaskCardProps {
   prSummary?: PrSummary;
   statusLabel?: (status: TaskStatus) => string;
   unansweredQuestions?: number;
-  questionKinds?: ReadonlyMap<string, { decisions: number; checks: number }>;
+  questionKinds?: ReadonlyMap<string, { decisions: number; checks: number; planApproval?: boolean }>;
   subtasks?: readonly Task[];
   questionCounts?: ReadonlyMap<string, number>;
   questionDetails?: ReadonlyMap<string, { newestUnansweredAt: string | null; recapWaiting?: boolean }>;
@@ -215,8 +215,8 @@ function TaskCard({
   }, [autoExpand]);
   const totalKinds = questionKinds && [task, ...subtasks].reduce((total, item) => {
     const kinds = questionKinds.get(item.id);
-    return { decisions: total.decisions + (kinds?.decisions ?? 0), checks: total.checks + (kinds?.checks ?? 0) };
-  }, { decisions: 0, checks: 0 });
+    return { decisions: total.decisions + (kinds?.decisions ?? 0), checks: total.checks + (kinds?.checks ?? 0), approvals: total.approvals + (kinds?.planApproval ? 1 : 0) };
+  }, { decisions: 0, checks: 0, approvals: 0 });
   const questionTitle =
     childQuestions > 0
       ? `${questionCounts?.get(task.id) ?? 0} in this task; ${childQuestions} in sub-tasks`
@@ -288,6 +288,7 @@ function TaskCard({
               className="rounded-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             >
               <QuestionCount kinds={totalKinds}
+                approvals={totalKinds?.approvals}
                 count={unansweredQuestions}
                 title={questionTitle}
                 recap={questionDetails?.get(task.id)?.recapWaiting}
@@ -296,7 +297,7 @@ function TaskCard({
               />
             </button>
           ) : (
-            <QuestionCount kinds={totalKinds} count={unansweredQuestions} title={questionTitle} recap={questionDetails?.get(task.id)?.recapWaiting} taskKey={task.key} recapLink={false} />
+            <QuestionCount kinds={totalKinds} approvals={totalKinds?.approvals} count={unansweredQuestions} title={questionTitle} recap={questionDetails?.get(task.id)?.recapWaiting} taskKey={task.key} recapLink={false} />
           )}
         </div>
         <div className="mt-1 line-clamp-3 text-sm leading-snug font-medium">
@@ -377,7 +378,7 @@ function TaskCard({
                   </span>
                   <span className="block break-words">{child.title}</span>
                 </span>
-                <QuestionCount kinds={questionKinds?.get(child.id)} count={questionCounts?.get(child.id)} />
+                <QuestionCount kinds={questionKinds?.get(child.id)} approvals={questionKinds?.get(child.id)?.planApproval ? 1 : 0} count={questionCounts?.get(child.id)} />
               </button>
             </div>
           ))}
@@ -1032,6 +1033,7 @@ export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
               labelsById={labelsById}
               meta={metaByTaskId.get(ghostTask.id) ?? EMPTY_META}
               unansweredQuestions={questionTotals.get(ghostTask.id)}
+              questionKinds={questionCounts.details}
               ghost
             />
           </div>

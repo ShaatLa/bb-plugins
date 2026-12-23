@@ -38,7 +38,7 @@ import { buildRecapNotesBlock, orderRecapNotes, recapNotesHandoffLines } from ".
 import { deliverPlanReview, reviewerProblem, wakeReviewer } from "../plans/delivery";
 import { cardInWork, noticeLeftApproved } from "../plans/notice";
 import { noticeScopeChange } from "../plans/scope-notice";
-import { iterationHoldInstruction, actorLabel, buildApprovalMessage, buildFeedbackMessage, buildResultCopyMessage, buildStateChangeMessage, buildReviewRequestMessage, orderNotes, type PlanNoteKind } from "../shared/plan-notes";
+import { iterationHoldInstruction, actorLabel, buildApprovalMessage, buildOwnerPendingMessage, buildFeedbackMessage, buildResultCopyMessage, buildStateChangeMessage, buildReviewRequestMessage, orderNotes, type PlanNoteKind } from "../shared/plan-notes";
 import { storageService } from "../storage";
 import { gitSyncService } from "../git-sync/service";
 import { projectConfigHandlers } from "../config";
@@ -1064,8 +1064,10 @@ export function createPlanReviewFlow(bb: BbPluginApi, store: TasksApiStore) {
     approve: async (taskId: string, by: PlanAuthor, text?: string, reviewerVersion?: number) => {
       const outcome = runNoteWrite(bb, store, () => ({ taskId, ...notes.approve(taskId, by, text, reviewerVersion) }), { comments: true });
       if (!outcome.ok) return outcome;
-      const { plan, version, taskKey, note: given, scopeChanged } = outcome.result;
-      const message = buildApprovalMessage({ taskKey, version, by: reviewerVersion === undefined ? "the owner" : actorLabel(by), note: given, ...recapAsk(store, taskId, scopeChanged) });
+      const { plan, version, taskKey, note: given, scopeChanged, ownerPending } = outcome.result;
+      const message = ownerPending
+        ? buildOwnerPendingMessage({ taskKey, version, by: actorLabel(by), note: given })
+        : buildApprovalMessage({ taskKey, version, by: reviewerVersion === undefined ? "the owner" : actorLabel(by), note: given, ...recapAsk(store, taskId, scopeChanged) });
       const delivery = await deliverPlanReview(bb, {
         taskId,
         recipients: plans.resultRecipients(taskId, version),
@@ -1073,7 +1075,7 @@ export function createPlanReviewFlow(bb: BbPluginApi, store: TasksApiStore) {
         copyText: (actor) => buildResultCopyMessage({ taskKey, headline: message.split("\n")[0]!, actor }),
         steerActor: steersPlanVerdict(taskId, reviewerVersion),
       });
-      return { ok: true as const, plan, ...delivery, notes: 0 };
+      return { ok: true as const, plan, ...delivery, notes: 0, ...(ownerPending ? { ownerPending } : {}) };
     },
     addNote: (input: { taskId: string; by: PlanAuthor; version: number; kind?: PlanNoteKind; body: string; quote?: string; section?: string }) =>
       noteResult(input.taskId, () => notes.createByReviewer(input)),
