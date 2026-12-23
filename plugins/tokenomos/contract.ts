@@ -133,13 +133,19 @@ export const limitWindowSchema = z.object({
     // Spend per hour over the last seven days, in the window's model scope; set for windows of a week or longer.
     recentUsdPerHour: nullableNum.optional() }).nullable(),
 });
+/** A plan size to check: not set, or the price of 1% of the weekly limit jumped from `baseline` while the size stayed. */
+export const sizeAlertSchema = z.discriminatedUnion('kind', [
+  // `fallback`: a size for the whole provider stands in meanwhile.
+  z.object({ kind: z.literal('unset'), fallback: z.boolean() }),
+  z.object({ kind: z.literal('changed'), price: num, baseline: num, size: num }),
+]);
 export const limitsSchema = z.object({
   heavyModels: z.array(z.string()),
   /** Target ceiling for the heavy-model share of cost, as a fraction; null when the user turned it off. */
   heavyTarget: nullableNum,
   accounts: z.array(z.object({
     providerId: z.string(), label: z.string(), plan: z.string().nullable(), planId: z.string().nullable().optional(), multiplier: nullableNum.optional(), status: z.string(), message: z.string().nullable(),
-    observedAt: nullableNum, windows: z.array(limitWindowSchema), stale: z.boolean().optional(),
+    observedAt: nullableNum, windows: z.array(limitWindowSchema), stale: z.boolean().optional(), sizeAlert: sizeAlertSchema.nullable().optional(),
   })),
 });
 
@@ -266,6 +272,8 @@ export const rpcContract = defineRpcContract({
   // One global setting at a time; the value is validated by that setting's own schema on the server.
   'config.get': { input: z.object({}), output: z.object({ values: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])) }) },
   'config.options': { input: z.object({}), output: z.object({ referenceModels: z.array(z.object({ model: z.string(), label: z.string(), provider: z.string().nullable() })) }) },
+  // The user says the flagged plan size is right.
+  'plan.accept': { input: z.object({ providerId: z.string().min(1) }), output: z.object({ ok: z.literal(true) }) },
   // `key` is checked against settings.ts on the server; importing it here would cycle through the price table.
   'config.set': { input: z.object({ key: z.string().min(1), value: z.union([z.string(), z.number(), z.boolean()]) }), output: z.object({ ok: z.literal(true) }) },
   watchlist:{tags,input:z.object({}),output:z.object({items:z.array(watchlistItemSchema).max(20)})},

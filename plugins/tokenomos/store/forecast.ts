@@ -1,9 +1,9 @@
 import type { Database } from 'better-sqlite3';
 import { costUsd, type Overrides } from '../pricing/price.js';
-import { planSize } from '../components/pool.js';
 import { applies, MAX_AGE, type Need } from '../ingest/quota-room.js';
 import { windowKey, type LimitAccount, type LimitWindow } from '../ingest/usage-limits.js';
 import { historyComplete, RECENT, steadyAt, windowLength } from './limits.js';
+import { sizeOf } from './plan-alert.js';
 
 const HOUR = 3_600_000;
 
@@ -12,6 +12,10 @@ type Computed = LimitWindow & { asOf: number; rate: number | null; startsAt: num
 
 export const accountRef = (a: LimitAccount) => ({ accountId: a.accountId ?? `${a.providerId}\0${a.label}`, label: a.label });
 
+/** A weekly window over all of a provider's general models. */
+export const isWeeklyGeneral = (providerId: string, w: LimitWindow) =>
+  windowLength(w.kind, w.label) === RECENT && applies({ providerId, modelId: '*', general: true }, w) === true;
+
 /**
  * The weekly provider-wide windows an account has reported, from its own snapshot and every source's history, so a
  * window that just reset and has no replacement yet is still expected. Keyed by `windowKey`.
@@ -19,7 +23,7 @@ export const accountRef = (a: LimitAccount) => ({ accountId: a.accountId ?? `${a
 function expected(a: LimitAccount) {
   const out = new Map<string, LimitWindow[]>();
   for (const w of [...a.windows, ...(a.readings ?? []).flatMap(r => r.windows)]) {
-    if (windowLength(w.kind, w.label) !== RECENT || applies({ providerId: a.providerId, modelId: '*', general: true }, w) !== true) continue;
+    if (!isWeeklyGeneral(a.providerId, w)) continue;
     const key = windowKey(w);
     out.set(key, [...out.get(key) ?? [], w]);
   }
@@ -68,8 +72,6 @@ function atReset(w: Computed) {
  * unless every expected window of every account is fresh and every size is known. `computed` pairs with `accounts`.
  */
 export function weeklyForecast(accounts: LimitAccount[], computed: { windows: Computed[] }[], sizes: Map<string, number>, now: number) {
-  // The setting allows 0 and arbitrarily long numbers; neither is a size.
-  const valid = new Map([...sizes].filter(([, n]) => n > 0 && Number.isFinite(n)));
   const unknown = <R extends string>(reasonCode: R, of: LimitAccount[]) => ({ state: 'unknown' as const, reasonCode, accounts: of.map(accountRef) });
   const rows = accounts.map((account, i) => ({ account, keys: [...expected(account).keys()], windows: computed[i]!.windows }))
     // An account with no weekly window is no part of the sum, unless it failed and so may only look that way.
@@ -80,8 +82,7 @@ export function weeklyForecast(accounts: LimitAccount[], computed: { windows: Co
   const measured = rows.map(r => {
     const windows = r.keys.map(key => r.windows.find(w => windowKey(w) === key)!);
     const forecasts = windows.map(w => ({ forecastPercent: atReset(w), resetsAt: w.resetsAt! }));
-    const size = planSize(r.account, valid) ?? valid.get(r.account.providerId) ?? null;
-    return { account: r.account, size, forecasts };
+    return { account: r.account, size: sizeOf(r.account, sizes), forecasts };
   });
   const early = measured.filter(m => m.forecasts.some(f => f.forecastPercent === null));
   if (early.length) return unknown('too_early', early.map(m => m.account));

@@ -1,7 +1,7 @@
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { z } from 'zod';
-import type { forecastSchema, limitsGetSchema } from './contract.js';
+import type { forecastSchema, limitsGetSchema, limitsSchema } from './contract.js';
 import { registerRpc } from './rpc.js';
 import { MIGRATIONS } from './store/schema.js';
 
@@ -18,7 +18,7 @@ const weekly = (usedPercent: number, elapsed = 0.5) => win('Weekly limit', 'week
 const five = (usedPercent: number, resetsAt: number) => win('Five-hour limit', 'five-hour', usedPercent, resetsAt);
 type Reading = { observedAt: number; windows: Win[] };
 type Res = { plugin: string; id: string; providerId: string; reading: Reading; plan?: { id: string; multiplier?: number };
-  fresh?: Reading; forcedDelay?: number; collectDelay?: number; fails?: boolean; scope?: unknown };
+  fresh?: Reading; forcedDelay?: number; collectDelay?: number; fails?: boolean; scope?: unknown; account?: string };
 const source = (plugin: string, providerId: string, reading: Reading, rest: Partial<Res> = {}): Res => ({ plugin, id: `res-${providerId}`, providerId, reading, ...rest });
 const claude = (windows: Win[] = [weekly(20)], rest: Partial<Res> = {}) => source('provider-claude-code', 'claude-code', { observedAt: AT, windows }, { plan: { id: 'max', multiplier: 20 }, ...rest });
 const codex = (windows: Win[] = [weekly(30, 0.75)], rest: Partial<Res> = {}) => source('provider-codex', 'codex', { observedAt: AT, windows }, { plan: { id: 'pro' }, ...rest });
@@ -38,10 +38,10 @@ async function world(resources: Res[], o: { sizes?: string; pool?: unknown[]; st
     if (method === 'account.list') return o.pool ?? [];
     if (method.endsWith('listResources')) {
       if (state.listFails.has(pluginId)) { await sleep(state.listDelay); throw new Error('list failed'); }
-      return { resources: resources.filter(r => r.plugin === pluginId).map(r => ({ id: r.id, providerId: r.providerId, label: r.providerId, accountKey: `acct-${r.providerId}`, scope: r.scope ?? { kind: 'shared' } })) };
+      return { resources: resources.filter(r => r.plugin === pluginId).map(r => ({ id: r.id, providerId: r.providerId, label: r.providerId, accountKey: r.account ?? `acct-${r.providerId}`, scope: r.scope ?? { kind: 'shared' } })) };
     }
     const r = resources.find(x => x.id === input.resourceId && x.plugin === pluginId)!;
-    const answer = (reading: Reading) => ({ accountKey: `acct-${r.providerId}`, observedAt: reading.observedAt, usage: { status: 'ok', plan: r.plan, windows: reading.windows } });
+    const answer = (reading: Reading) => ({ accountKey: r.account ?? `acct-${r.providerId}`, observedAt: reading.observedAt, usage: { status: 'ok', plan: r.plan, windows: reading.windows } });
     if (input.refresh) {
       forced.push(r.id);
       await sleep(r.forcedDelay);
@@ -329,5 +329,209 @@ describe('a window past its reset', () => {
     at(reset + 20 * S);
     expect(await t.room(100)).toMatchObject({ state: 'known', observedAt: reset + 20 * S });
     expect(t.forced).toEqual(['res-claude-code']);
+  });
+});
+
+describe('plan size alert', () => {
+  const agy = (rest: Partial<Res> = {}) => source('provider-antigravity', 'antigravity', { observedAt: AT, windows: [] }, rest);
+  /** $10 per million output tokens, so a week's spend and percent give the price of 1% by eye. */
+  const RATES = JSON.stringify({ 'gemini-4-neon': { output: 10 }, 'gemini-4-argon': { output: 10 } });
+
+  async function watch(resources: Res[], o: { sizes?: string } = {}) {
+    const t = await world(resources, { sizes: o.sizes ?? 'antigravity=1' });
+    const within = async <T>(call: Promise<T>) => { await vi.advanceTimersByTimeAsync(2_000); return call; };
+    const set = (key: string, value: string) => within(t.harness.behavior.callRpc('config.set', { key, value }));
+    await set('priceOverrides', RATES);
+    for (const s of ['agy-log', 'bb-events']) t.db.prepare("INSERT INTO source_status(source,state) VALUES (?,'ok')").run(s);
+    t.db.prepare("INSERT INTO cursor(name,value) VALUES ('backfill-progress',?)").run(JSON.stringify({ done: true }));
+    const spend = (usd: number, at_: number, model = 'gemini-4-neon') => t.db.prepare("INSERT INTO usage_hourly(hour,provider,model,tier,band,project_id,thread_id,output) VALUES (?,'antigravity',?,'standard',0,?,'thr_a',?) ON CONFLICT DO UPDATE SET output=output+excluded.output")
+      .run(Math.floor(at_ / H) * H, model, `proj_${at_}`, usd * 100_000);
+    spend(1, NOW - 3 * L); // a week of history at least
+    const read = async () => (await within(t.harness.behavior.callRpc('limits', {}) as Promise<z.infer<typeof limitsSchema>>)).accounts;
+    /** Reads week `n` from now: `used` percent of the general window, `usd` spent in it. */
+    const week = async (n: number, used: number, usd: number, extra: Win[] = []) => {
+      const now = NOW + n * L;
+      at(now);
+      for (const r of resources) r.reading = { observedAt: Date.now(), windows: [win('7d · Gemini Models', 'custom', used, now + L / 2, 'gemini models'), ...extra] };
+      if (usd) spend(usd, now - 3 * H);
+      await read(); // a minute-old snapshot starts the next collection
+      return read();
+    };
+    const alert = async (...args: Parameters<typeof week>) => (await week(...args))[0]!.sizeAlert;
+    const accept = () => within(t.harness.behavior.callRpc('plan.accept', { providerId: 'antigravity' }));
+    const stored = () => JSON.parse((t.db.prepare("SELECT value FROM cursor WHERE name='plan-price'").get() as { value: string }).value).antigravity;
+    return { ...t, set, spend, read, week, alert, accept, stored };
+  }
+
+  it.each([['rose', 80, 4], ['fell', 25, 1.25]] as const)('flags a price of 1%% that %s over three times at the same size, until the size changes', async (_, usd, price) => {
+    const t = await watch([agy()]);
+    const first = usd === 80 ? 10 : 80;
+    expect(await t.alert(0, 20, first)).toBeNull(); // no history yet
+    const changed = { kind: 'changed', price, baseline: first / 20, size: 1 };
+    expect(await t.alert(1, 20, usd)).toEqual(changed);
+    expect(await t.alert(2, 20, usd)).toEqual(changed);
+    expect(await t.alert(5, 1, 0)).toEqual(changed);
+    await t.set('planMultipliers', 'antigravity=20');
+    expect((await t.read())[0]!.sizeAlert).toBeNull();
+    expect(await t.alert(6, 20, usd)).toBeNull();
+  });
+
+  it('takes the accepted price as the usual one, also when it is accepted below the sampling floor', async () => {
+    const t = await watch([agy()]);
+    await t.week(0, 20, 20);
+    expect(await t.alert(1, 20, 80)).toMatchObject({ kind: 'changed' });
+    expect(await t.alert(2, 1, 0)).toMatchObject({ kind: 'changed' });
+    await t.accept();
+    expect((await t.read())[0]!.sizeAlert).toBeNull();
+    expect(t.stored().weeks.map((w: { price: number }) => w.price)).toEqual([4]);
+    expect(await t.alert(3, 20, 80)).toBeNull();
+    expect(await t.alert(4, 20, 20)).toMatchObject({ kind: 'changed', price: 1, baseline: 4 });
+  });
+
+  it.each([['under 3% is used', 2, 50], ['under $10 is spent', 20, 8]] as const)('compares nothing while %s', async (_, used, usd) => {
+    const t = await watch([agy()]);
+    await t.week(0, 20, 20);
+    expect(await t.alert(1, used, usd)).toBeNull();
+    expect(t.stored().weeks).toHaveLength(1);
+  });
+
+  it.each([['different resets', 0, 20], ['the same reset and a different percent', 0, 30]] as const)(
+    'keeps no price for two subscriptions with %s, one login on each of two machines', async (name, _, otherUsed) => {
+      const on = (id: string, account: string) => agy({ id: `res-${id}`, account, scope: { kind: 'host', hostId: id, hostName: id } });
+      const resources = [on(hostId, 'acct-one'), on('host_other', 'acct-two')];
+      const t = await watch(resources);
+      for (const [n, usd] of [[0, 20], [1, 80]] as const) {
+        const now = NOW + n * L;
+        at(now);
+        const reading = (used: number, reset: number) => ({ observedAt: now, windows: [win('7d · Gemini Models', 'custom', used, reset, 'gemini models')] });
+        resources[0]!.reading = reading(20, now + L / 2);
+        resources[1]!.reading = reading(otherUsed, now + L / 2 + (name === 'different resets' ? H : 0));
+        t.spend(usd, now - 3 * H);
+        await t.read();
+        expect((await t.read()).map(a => a.sizeAlert)).toEqual([null]);
+      }
+      expect(t.stored().weeks).toEqual([]);
+    });
+
+  it('keeps the price of one subscription that two machines report the same', async () => {
+    const on = (id: string) => agy({ id: `res-${id}`, account: `acct-${id}`, scope: { kind: 'host', hostId: id, hostName: id } });
+    const t = await watch([on(hostId), on('host_other')]);
+    await t.week(0, 20, 20);
+    expect(await t.alert(1, 20, 80)).toMatchObject({ kind: 'changed' });
+  });
+
+  it.each(['returns no window for over a day', 'fails to read for over a day', 'is no longer listed'] as const)(
+    'keeps no price while a second subscription that spent in this week %s', async (how) => {
+      const on = (id: string) => agy({ id: `res-${id}`, account: `acct-${id}`, scope: { kind: 'host', hostId: id, hostName: id } });
+      const resources = [on(hostId), on('host_other')];
+      const t = await watch(resources);
+      await t.week(0, 20, 20);
+      const reading = (used: number, reset: number) => ({ observedAt: Date.now(), windows: [win('7d · Gemini Models', 'custom', used, reset, 'gemini models')] });
+      const read = async () => { await t.read(); return (await t.read())[0]!.sizeAlert; };
+      // The second spends $60 and its window resets; two days later it still has not come back.
+      at(NOW + L - 2 * H);
+      resources[0]!.reading = reading(20, NOW + 1.5 * L);
+      resources[1]!.reading = reading(60, NOW + L - H);
+      t.spend(60, Date.now());
+      await read();
+      at(NOW + L + 48 * H);
+      resources[0]!.reading = reading(20, NOW + 1.5 * L);
+      if (how === 'fails to read for over a day') resources[1]!.fails = true;
+      else if (how === 'is no longer listed') resources.splice(1);
+      else resources[1]!.reading = { observedAt: Date.now(), windows: [] };
+      t.spend(20, Date.now() - 3 * H);
+      expect(await read()).toBeNull();
+      expect(t.stored().weeks).toHaveLength(1);
+      if (how !== 'is no longer listed') return;
+      // Once the spent week is behind, the one left is priced again.
+      expect(await t.alert(2, 20, 20)).toBeNull();
+      expect(t.stored().weeks.map((w: { price: number }) => w.price)).toEqual([1, 1]);
+    });
+
+  it.each(['reads live', 'has no live reading'] as const)(
+    'shows no changed price once a second login appears, and keeps it for the first, which then %s', async (how) => {
+      const first = agy(), resources = [first];
+      const t = await watch(resources);
+      await t.week(0, 20, 20);
+      const changed = await t.alert(1, 20, 80);
+      expect(changed).toMatchObject({ kind: 'changed', price: 4, baseline: 1 });
+      const reading = (used: number, reset: number) => ({ observedAt: Date.now(), windows: [win('7d · Gemini Models', 'custom', used, reset, 'gemini models')] });
+      const read = async () => { await t.read(); return (await t.read()).map(a => a.sizeAlert); };
+      // Alone, it keeps the warning through a failed read.
+      at(NOW + L + H);
+      first.fails = true;
+      expect(await read()).toEqual([changed]);
+      first.fails = false;
+      at(NOW + L + 2 * H);
+      first.reading = reading(20, NOW + 1.5 * L);
+      resources.push(agy({ id: 'res-second', account: 'acct-second', plan: { id: 'big', multiplier: 5 }, reading: reading(60, NOW + 1.7 * L) }));
+      expect(await read()).toEqual([null, null]);
+      if (how === 'has no live reading') {
+        at(NOW + L + 48 * H);
+        first.fails = true;
+        resources[1]!.reading = reading(60, NOW + 1.7 * L);
+        expect(await read()).toEqual([null, null]);
+      }
+      expect(t.stored().flagged).toEqual({ price: 4, baseline: 1 });
+      // The second is gone and its week is behind.
+      resources.splice(1);
+      first.fails = false;
+      expect(await t.alert(3, 20, 20)).toEqual(changed);
+    });
+
+  it('counts the general Gemini window and its spend, not Argon', async () => {
+    const t = await watch([agy()]);
+    const argon = (n: number) => [win('7d · Argon', 'custom', 50, NOW + n * L + L / 4, 'gemini 4 argon')];
+    await t.week(0, 20, 20, argon(0));
+    t.spend(500, NOW + L - 3 * H, 'gemini-4-argon');
+    expect(await t.alert(1, 20, 20, argon(1))).toBeNull();
+    expect(t.stored().weeks.map((w: { price: number }) => w.price)).toEqual([1, 1]);
+  });
+
+  it('compares nothing across a change of prices, keeps a warning through it and accepts only a price counted anew', async () => {
+    const t = await watch([agy()]);
+    const dearer = JSON.stringify({ 'gemini-4-neon': { output: 100 } });
+    await t.week(0, 20, 20);
+    await t.set('priceOverrides', dearer);
+    expect(await t.alert(1, 20, 20)).toBeNull();
+    expect(await t.alert(2, 20, 80)).toMatchObject({ kind: 'changed', price: 40, baseline: 10 });
+    await t.set('priceOverrides', RATES);
+    // Under the sampling floor: the warning stays, and there is no price under the new rates to accept.
+    expect(await t.alert(3, 1, 0)).toEqual({ kind: 'changed', price: 40, baseline: 10, size: 1 });
+    expect(t.stored().weeks).toEqual([]);
+    await t.accept();
+    expect(t.stored().weeks).toEqual([]);
+    expect(await t.alert(4, 20, 20)).toBeNull();
+    expect(t.stored().weeks.map((w: { price: number }) => w.price)).toEqual([1]);
+  });
+
+  it('flags a size that is neither reported nor set, until it is set', async () => {
+    const t = await watch([agy()], { sizes: '' });
+    expect(await t.alert(0, 20, 20)).toEqual({ kind: 'unset', fallback: false });
+    await t.set('planMultipliers', 'antigravity=1');
+    expect((await t.read())[0]!.sizeAlert).toBeNull();
+  });
+
+  it('flags a new Codex tier even when a size for the whole provider stands in, and never a reported size', async () => {
+    const tier = codex();
+    const t = await world([claude(), tier], { sizes: 'pro=5, codex=5' });
+    const read = async () => {
+      const call = t.harness.behavior.callRpc('limits', {}) as Promise<z.infer<typeof limitsSchema>>;
+      await vi.advanceTimersByTimeAsync(2_000);
+      return Object.fromEntries((await call).accounts.map(a => [a.providerId, a.sizeAlert]));
+    };
+    expect(await read()).toEqual({ 'claude-code': null, codex: null });
+    tier.plan = { id: 'plus' };
+    at(NOW + 61 * S);
+    await read();
+    expect(await read()).toEqual({ 'claude-code': null, codex: { kind: 'unset', fallback: true } });
+  });
+
+  it('says nothing, and records nothing, about another machine', async () => {
+    const t = await watch([agy()], { sizes: '' });
+    const call = t.harness.behavior.callRpc('limits.get', { hostId: 'host_other' });
+    await vi.advanceTimersByTimeAsync(2_000);
+    await call;
+    expect(t.db.prepare("SELECT 1 FROM cursor WHERE name='plan-price'").get()).toBeUndefined();
   });
 });

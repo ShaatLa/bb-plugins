@@ -4,8 +4,9 @@ import { rpcContract, type limitWindowSchema } from "../contract";
 import { accountName, fmtDay, fmtPercent, fmtPlan, fmtSpan, fmtUsd, providerName } from "./format";
 import { useT, type T } from "./i18n";
 import { Row } from "./limits-footer";
-import { isPool, parseSizes, poolAccounts, type Account, type Pool } from "./pool";
+import { isPool, parseSizes, poolAccounts, priceJump, type Account, type Pool, planKey } from "./pool";
 import { Card, Hint, Section, useOpen } from "./shared";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "./ui/tooltip";
 
 /** A subscription inside a pool goes by its plan; the provider name is the pool's. */
 export const poolMember = (a: { label: string; plan: string | null }) => (a.plan ? fmtPlan(a.plan) : a.label);
@@ -44,6 +45,43 @@ export function Tick({ share, hint, className }: { share: number; hint?: string;
         <span aria-hidden className={`${className} w-0.5 rounded-full bg-foreground/60`} />
       </span>
     </Hint>
+  );
+}
+
+/** Why a subscription's plan size needs a look; undefined when it does not. */
+function sizeHint(a: Account, t: T): string | undefined {
+  const alert = a.sizeAlert;
+  if (!alert) return undefined;
+  if (alert.kind === "unset") return t(alert.fallback ? "limits.sizeAlert.fallback" : "limits.sizeAlert.unset");
+  const { grew, n } = priceJump(alert);
+  return t(grew ? "limits.sizeAlert.grew" : "limits.sizeAlert.shrank", { n, price: fmtUsd(alert.price, t), baseline: fmtUsd(alert.baseline, t), size: alert.size });
+}
+
+/** In a pool only a missing size is flagged: spend, and so the price of 1%, is not split by subscription. */
+function poolSizeHint(accounts: Account[], t: T): string | undefined {
+  const unset = accounts.filter((a) => a.sizeAlert?.kind === "unset");
+  if (!unset.length) return undefined;
+  const plans = [...new Set(unset.map(poolMember))];
+  const fallback = unset.every((a) => a.sizeAlert?.kind === "unset" && a.sizeAlert.fallback);
+  return t(fallback ? "limits.sizeAlert.fallbackPlans" : "limits.sizeAlert.unsetPlans", { n: plans.length, plans: plans.join(", ") });
+}
+
+/** The red triangle in a card's top right corner: its hint says why, a click opens the size in the settings. */
+function SizeAlert({ target, hint }: { target: string; hint: string | undefined }) {
+  const t = useT();
+  if (!hint) return null;
+  return (
+    <TooltipProvider delayDuration={100}>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <a href={`/settings/plugins/tokenomos#plan-size-${target}`} aria-label={t("limits.sizeAlert.label")}
+            className="shrink-0 rounded-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring" style={{ color: BAD }}>
+            <Icon name="AlertTriangle" className="size-[18px]" aria-hidden />
+          </a>
+        </TooltipTrigger>
+        <TooltipContent side="bottom" align="end" className="border border-border bg-popover text-popover-foreground shadow-md">{hint}</TooltipContent>
+      </Tooltip>
+    </TooltipProvider>
   );
 }
 
@@ -146,7 +184,10 @@ function PoolCard({ pool, target }: { pool: Pool; target: number | null }) {
   ].filter(Boolean).join(" · ");
   return (
     <Card className="space-y-3">
-      <h3 className="text-sm font-medium text-foreground">{providerName(pool.providerId, t)}</h3>
+      <div className="flex min-h-5 items-center justify-between gap-2">
+        <h3 className="text-sm font-medium text-foreground">{providerName(pool.providerId, t)}</h3>
+        <SizeAlert target={pool.providerId} hint={poolSizeHint(pool.accounts, t)} />
+      </div>
       <div className="space-y-1">
         {pool.leftUsd !== null && (
           <Hint text={pool.estimated ? t("pool.estimated") : undefined}>
@@ -195,7 +236,10 @@ export function Limits() {
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
         {(pooled ? poolAccounts(data.accounts, Date.now(), sizes) : data.accounts).map((a, i) => isPool(a) ? <PoolCard key={`pool:${a.providerId}`} pool={a} target={data.heavyTarget} /> : (
           <Card key={`${a.providerId}:${i}`} className="space-y-3">
-            <h3 className="flex flex-wrap items-baseline justify-between gap-x-2 text-sm font-medium text-foreground"><span title={a.label}>{accountName(a, data.accounts, t)}{a.plan && <span className="font-normal text-muted-foreground"> · {fmtPlan(a.plan)}</span>}</span></h3>
+            <div className="flex min-h-5 items-center justify-between gap-2">
+              <h3 className="min-w-0 text-sm font-medium text-foreground"><span title={a.label}>{accountName(a, data.accounts, t)}{a.plan && <span className="font-normal text-muted-foreground"> · {fmtPlan(a.plan)}</span>}</span></h3>
+              <SizeAlert target={`${a.providerId}:${planKey(a)}`} hint={sizeHint(a, t)} />
+            </div>
             <AccountWindows a={a} target={data.heavyTarget} />
           </Card>
         ))}

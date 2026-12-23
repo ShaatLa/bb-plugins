@@ -49,9 +49,20 @@ export function capacities(ws: LimitWindow[], sizes: (number | null)[] = ws.map(
   return { caps: s.map((x) => x * (money ? spent / units : 100)), money, estimated: sizes.some((x) => x === null) };
 }
 
+/** Whether a price of 1% rose or fell, and about how many times. */
+export function priceJump(a: { price: number; baseline: number }) {
+  const grew = a.price > a.baseline;
+  return { grew, n: Math.round(grew ? a.price / a.baseline : a.baseline / a.price) };
+}
+
 /** "pro=20, plus=1" as a map; the settings schema has validated it. */
 export function parseSizes(text: string): Map<string, number> {
   return new Map(text.split(",").flatMap((p) => { const [k, v] = p.split("=").map((s) => s.trim()); return k && v ? [[k.toLowerCase(), Number(v)] as [string, number]] : []; }));
+}
+
+/** What one plan's size is set under: its plan, or the provider for a subscription that names none. */
+export function planKey(a: Pick<Account, "providerId" | "planId" | "plan">): string {
+  return (a.planId ?? a.plan)?.toLowerCase().replace(/\s+/g, "_") || a.providerId;
 }
 
 /** A subscription's plan size: reported by the provider, else set by the user for its plan id (or plan name). */

@@ -9,12 +9,13 @@ import { prune } from './store/prune.js';
 import { REFERENCE_MODELS, SETTINGS, type SettingKey } from './settings.js';
 import { resolveModel } from './pricing/price.js';
 import { blendedPace, DEFAULT_HEAVY_MODELS, exactSpend, historyComplete, parseHeavy, previousPace, RECENT, recentRate, track, windowLength, windowPace, windowUsage, type Tracked } from './store/limits.js';
-import { createLimitCollector, readingOf, sameSource, reconcileReading, sameSources, supersedes, windowKey, withNewerReadings, withReading, type CollectorState, type LimitAccount, type Source } from './ingest/usage-limits.js';
-import { readPool, scoreRoom, type Need } from './ingest/quota-room.js';
+import { createLimitCollector, readingOf, sameSource, reconcileReading, sameSources, supersedes, windowKey, withNewerReadings, withReading, type CollectorState, type LimitAccount, type LimitWindow, type Source } from './ingest/usage-limits.js';
+import { MAX_AGE, readPool, scoreRoom, type Need } from './ingest/quota-room.js';
 import { readPoolView, scoreRoomV2 } from './ingest/room-v2.js';
 import { createForcedReads } from './ingest/room-refresh.js';
 import { rankProviders, wholeProviders } from './ingest/preferred.js';
-import { accountRef, forecastNeeds, projectShares, weeklyForecast } from './store/forecast.js';
+import { accountRef, forecastNeeds, isWeeklyGeneral, projectShares, weeklyForecast } from './store/forecast.js';
+import { accept, isUnset, sizeOf, update, type PriceState, type Sample } from './store/plan-alert.js';
 import { parseSizes } from './components/pool.js';
 
 export type Settings = { rawRetentionDays: number; rollupRetentionDays: number; referenceModel: string; includeOutsideBb: boolean; priceOverrides: string; contextWatchTokens?:number; heavyModels?: string; heavyTargetPercent?: number; language?: string; planMultipliers?: string; alertActiveMinutes?: number; alertContextTokens?: number; alertRecipient?: string; alertTarget?: string };
@@ -201,6 +202,74 @@ export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHan
   const roomSnapshotPreferred = (hostId: string, start: number) =>
     roomSnapshot(start, ms => ms > 0 ? readPoolView(sdk, hostId, selfHost, wholeProviders(limitCache?.accounts ?? [], hostId), ms) : Promise.resolve(null),
       (pool, now, accounts) => rankProviders(pool, hostId === selfHost, hostId, accounts, now).needs);
+  // Each provider's price of 1% of its weekly limit, week by week: what a changed plan shows up in.
+  const PLAN_PRICE = 'plan-price';
+  const stored = <T>(name: string): Record<string, T> => {
+    try { return JSON.parse((db.prepare('SELECT value FROM cursor WHERE name=?').get(name) as { value: string } | undefined)?.value ?? 'null') ?? {}; }
+    catch { return {}; }
+  };
+  // Each provider's subscriptions that have had a weekly window, with its latest reset. Kept apart from the accounts:
+  // their spend stays in the provider's sum after the window, the reading or the account itself is gone.
+  const PLAN_ACCOUNTS = 'plan-accounts';
+  const accountKey = (a: LimitAccount) => a.accountId ?? `${a.providerId}\0${a.label}`;
+  const weeklyResets = (all: LimitAccount[]) => {
+    const held = stored<Record<string, number>>(PLAN_ACCOUNTS), before = JSON.stringify(held);
+    for (const a of all) for (const w of [...a.windows, ...(a.readings ?? []).flatMap(r => r.windows)]) {
+      if (!isWeeklyGeneral(a.providerId, w)) continue;
+      const accounts = held[a.providerId] ??= {}, id = accountKey(a);
+      accounts[id] = Math.max(accounts[id] ?? 0, w.resetsAt ?? w.resetWas ?? 0);
+    }
+    if (JSON.stringify(held) !== before) save(PLAN_ACCOUNTS, held);
+    return held;
+  };
+  type Options = Awaited<ReturnType<typeof options>>;
+  type Held = { a: LimitAccount; w: LimitWindow | undefined };
+  const readNow = ({ a, w }: Held, now: number) => a.status === 'ok' && !a.stale && !!w && !w.stale && a.observedAt !== null && now - a.observedAt < MAX_AGE
+    && w.resetsAt !== null && w.resetsAt > now;
+  /**
+   * The accounts that are a provider's one subscription, none when there may be more: spend is not split by
+   * subscription, so this decides both sampling and showing a changed price. Several accounts are one only while every
+   * one shows the same fresh reading, as one login on two machines does.
+   */
+  const oneSubscription = (all: LimitAccount[], providerId: string, resets: Record<string, number>, now: number): Held[] => {
+    const held = all.filter(a => a.providerId === providerId && accountKey(a) in resets)
+      .map(a => ({ a, w: a.windows.find(w => isWeeklyGeneral(providerId, w)) }));
+    const first = held[0];
+    if (!first || held.length > 1 && !held.every(h => readNow(h, now) && Math.abs(h.w!.resetsAt! - first.w!.resetsAt!) <= 5 * 60_000
+      && Math.abs(h.w!.usedPercent - first.w!.usedPercent) <= 1)) return [];
+    // One that is no longer listed still counts while its week reaches into the current one.
+    const listed = new Set(held.map(h => accountKey(h.a))), resetsAt = first.w?.resetsAt ?? resets[accountKey(first.a)]!;
+    return Object.entries(resets).some(([id, reset]) => !listed.has(id) && reset > resetsAt - RECENT + 5 * 60_000) ? [] : held;
+  };
+  /** The price now of a provider's one subscription; null when it is not proven. */
+  const priceSample = (held: Held[], providerId: string, o: Options, heavy: string[], rawFloor: number): Sample | null => {
+    const first = held[0];
+    if (!first || !readNow(first, o.now)) return null;
+    const a = first.a, w = first.w!, resetsAt = w.resetsAt!, asOf = Math.min(o.now, a.observedAt!);
+    if (w.usedPercent < 3 || !historyComplete(db, providerId, asOf)) return null;
+    const s = exactSpend(db, providerId, resetsAt - RECENT, asOf, w.model, heavy, o.overrides, rawFloor);
+    // Under $10 is too little of a week to price.
+    return s && !s.partial && s.usd >= 10 ? { resetsAt, price: s.usd / w.usedPercent } : null;
+  };
+  /** Records the price of each shown provider and returns how to tell an account's plan-size alert. */
+  const watchPlans = (all: LimitAccount[], shown: LimitAccount[], o: Options, heavy: string[], rawFloor: number) => {
+    const sizes = parseSizes(o.planMultipliers ?? ''), states = stored<PriceState>(PLAN_PRICE), before = JSON.stringify(states);
+    const resets = weeklyResets(all), sole = new Set<string>();
+    for (const providerId of new Set(shown.map(a => a.providerId))) {
+      const held = oneSubscription(all, providerId, resets[providerId] ?? {}, o.now);
+      for (const h of held) sole.add(accountKey(h.a));
+      // A failed account may have lost its plan, which would look like a new size and drop the history. A stored warning
+      // is the one subscription's: while there may be more, another's plan must not clear it.
+      const sized = shown.find(a => a.providerId === providerId && a.status === 'ok');
+      if (sized && (held.length || !states[providerId]?.flagged)) states[providerId] = update(states[providerId], sizeOf(sized, sizes), o.priceOverrides, priceSample(held, providerId, o, heavy, rawFloor));
+    }
+    if (JSON.stringify(states) !== before) save(PLAN_PRICE, states);
+    return (a: LimitAccount) => {
+      if (a.status === 'ok' && a.windows.some(w => isWeeklyGeneral(a.providerId, w)) && isUnset(a, sizes)) return { kind: 'unset' as const, fallback: sizeOf(a, sizes) !== null };
+      const state = states[a.providerId];
+      return state?.flagged && state.size !== null && sole.has(accountKey(a)) ? { kind: 'changed' as const, ...state.flagged, size: state.size } : null;
+    };
+  };
   /**
    * Limit windows with pace and forecast, everything derived as of `asOf`, when the percent was measured. A long window
    * with its previous window's reading projects that pace blended with the burn since the reset. Without one, the last
@@ -213,11 +282,14 @@ export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHan
     const perProvider = new Map<string, number>();
     for (const a of all) perProvider.set(a.providerId, (perProvider.get(a.providerId) ?? 0) + 1);
     const host = hostId ?? selfHost;
+    const shown = all.filter(member ?? (a => !a.host || !host || a.host.id === host));
+    // The spend counted here is this machine's, so nothing is said about another one's plans.
+    const sizeAlert = hostId && hostId !== selfHost ? () => null : watchPlans(all, shown, o, heavy, rawFloor);
     // A window past its reset comes from a last known report; its numbers belong to a period that is over.
-    const accounts = all.filter(member ?? (a => !a.host || !host || a.host.id === host)).map(a => {
+    const accounts = shown.map(a => {
       const live = a.windows.filter(w => w.resetsAt === null || w.resetsAt > o.now);
       // All windows over and no fresh report yet: say so, instead of "no data: ok".
-      return { ...a, message: live.length || !a.windows.length ? a.message : a.message ?? 'reset, no fresh report yet', windows: live.map(w => {
+      return { ...a, sizeAlert: sizeAlert(a), message: live.length || !a.windows.length ? a.message : a.message ?? 'reset, no fresh report yet', windows: live.map(w => {
         const length = windowLength(w.kind, w.label), startsAt = w.resetsAt === null || length === null ? null : w.resetsAt - length;
         const asOf = Math.min(o.now, (w.stale ? w.seenAt : a.observedAt) ?? o.now);
         const usage = startsAt === null ? null : windowUsage(db, a.providerId, startsAt, w.usedPercent, w.model, heavy, o.overrides);
@@ -304,6 +376,12 @@ export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHan
       if (forecast.state === 'unknown') return { ...who, ...forecast };
       const providers = [...new Set(forecast.subscriptions.map(s => s.providerId))];
       return { ...who, ...forecast, ...projectShares(db, providers, room.now, o.overrides, o.includeOutsideBb) };
+    },
+    'plan.accept': async i => {
+      const states = stored<PriceState>(PLAN_PRICE), state = states[i.providerId];
+      if (state) save(PLAN_PRICE, { ...states, [i.providerId]: accept(state) });
+      bb.rpc.experimental_invalidate(['usage']);
+      return { ok: true };
     },
     wakeCost: async i => {const o=await options();return wakeCost(db,i.threadId,o.now,o.overrides);},
     'costs.threads': async i => read.threadCosts(db,i.threadIds,i.includeDescendants,(await options()).overrides),

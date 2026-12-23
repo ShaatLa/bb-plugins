@@ -902,3 +902,127 @@ describe("collapsible sections and compaction total", () => {
     expect(norm(header)).toContain("1 without data");
   });
 });
+
+describe.each(LANGS)("plan size alert (%s)", (lang) => {
+  const en = lang === "en";
+  const now = Date.now(), H = 3_600_000;
+  const win = { id: "w", label: "Weekly limit", kind: "weekly", model: null, usedPercent: 6, resetsAt: now + 100 * H, startsAt: now - 68 * H, elapsedShare: 0.4, forecastPercent: 25, runsOutAt: null, usage: null };
+  const acc = (providerId: string, label: string, plan: string | null, sizeAlert: unknown = null) => ({ providerId, label, plan, status: "ok", message: null, observedAt: 1, windows: [win], sizeAlert });
+  const unset = { kind: "unset", fallback: false };
+  const limits = (...accounts: unknown[]) => () => ({ heavyModels: [], heavyTarget: null, accounts });
+  const triangle = en ? "Check the plan size" : "Проверьте размер тарифа";
+  const label = (s: string) => s.replace(/\s+/g, " ");
+
+  async function hint(link: HTMLElement) {
+    fireEvent.pointerMove(link, { pointerType: "mouse" });
+    const text = label((await within(document.body).findByRole("tooltip")).textContent!);
+    fireEvent.keyDown(link, { key: "Escape" });
+    await waitFor(() => expect(within(document.body).queryByRole("tooltip")).toBeNull());
+    return text;
+  }
+
+  it("marks a card whose size needs a look, says why and links to that size", async () => {
+    localStorage.clear();
+    const { slot } = await page("week/provider", { limits: limits(
+      acc("claude-code", "Claude Code", "Max"),
+      acc("codex", "Codex", "Pro", unset),
+      acc("antigravity", "Antigravity", null, { kind: "changed", price: 24, baseline: 1.2, size: 1 }),
+    ) }, lang);
+    const links = await slot.findAllByRole("link", { name: triangle });
+    expect(links.map((a) => a.getAttribute("href"))).toEqual(["/settings/plugins/tokenomos#plan-size-codex:pro", "/settings/plugins/tokenomos#plan-size-antigravity:antigravity"]);
+    expect(await hint(links[0]!)).toContain(en ? "The plan size is not set, so the combined forecast" : "Размер тарифа не задан, поэтому общий прогноз");
+    expect(await hint(links[1]!)).toContain(en
+      ? "seems to have grown about 20 times: 1% of the limit now costs ~$24.00, before ~$1.20. The plan size in the settings is unchanged, 1."
+      : "похоже, выросла примерно в 20 раз: 1% лимита теперь стоит ~$24,00, раньше ~$1,20. Размер тарифа в настройках прежний, 1.");
+  });
+
+  it("says a shrunk subscription shrank, and that a size for the whole provider stands in", async () => {
+    localStorage.clear();
+    const { slot } = await page("week/provider", { limits: limits(
+      acc("antigravity", "Antigravity", null, { kind: "changed", price: 1, baseline: 4, size: 5 }),
+      acc("codex", "Codex", "Plus", { kind: "unset", fallback: true }),
+    ) }, lang);
+    const [shrank, fallback] = await slot.findAllByRole("link", { name: triangle });
+    expect(await hint(shrank!)).toContain(en ? "shrunk about 4 times" : "уменьшилась примерно в 4 раза");
+    expect(await hint(fallback!)).toContain(en ? "by the value for the whole provider" : "по значению на весь провайдер");
+  });
+
+  it("marks a pool once, naming the plans with no size", async () => {
+    localStorage.clear();
+    const { slot } = await page("week/provider", { limits: limits(acc("codex", "first@example.com", "Pro"), acc("codex", "second@example.com", "Plus", unset)) }, lang);
+    const links = await slot.findAllByRole("link", { name: triangle });
+    expect(links).toHaveLength(1);
+    expect(links[0]!.getAttribute("href")).toBe("/settings/plugins/tokenomos#plan-size-codex");
+    expect(await hint(links[0]!)).toContain(en ? "The size of the Plus plan is not set" : "Для тарифа Plus размер не задан");
+  });
+
+  it("links each card of an unpooled provider to its own plan row", async () => {
+    localStorage.clear();
+    const accounts = [acc("codex", "first@example.com", "Pro", unset), acc("codex", "second@example.com", "Plus", unset)];
+    const { slot } = await page("week/provider", { limits: limits(...accounts) }, lang, { poolAccounts: false } as never);
+    const links = await slot.findAllByRole("link", { name: triangle });
+    const hashes = links.map((a) => a.getAttribute("href")!.split("#")[1]!);
+    expect(hashes).toEqual(["plan-size-codex:pro", "plan-size-codex:plus"]);
+    slot.unmount();
+    const scrolled: Element[] = [];
+    const scroll = vi.spyOn(Element.prototype, "scrollIntoView").mockImplementation(function (this: Element) { scrolled.push(this); });
+    for (const [i, hash] of hashes.entries()) {
+      window.location.hash = hash;
+      const form = await settings(accounts);
+      await waitFor(() => expect(scrolled).toHaveLength(i + 1));
+      expect(scrolled[i]!.textContent).toContain(accounts[i]!.plan);
+      expect(scrolled[i]!.textContent).not.toContain(accounts[1 - i]!.plan);
+      form.unmount();
+    }
+    window.location.hash = "";
+    scroll.mockRestore();
+  });
+
+  const quiet = { status: () => ({ sources: [], degradedThreads: 0, disk: { bytes: 0, pages: 0, freePages: 0, rows: {} } }), prices: () => ({ version: "v1", entries: [] }),
+    "config.set": () => ({ ok: true }), "plan.accept": () => ({ ok: true }) };
+  async function settings(accounts: unknown[], values: Record<string, string> = {}) {
+    const app = await loadPluginApp(() => import("./app"));
+    return renderSlot(app.settingsSections![0]!, {}, { settings: { ...settingsFor(lang), ...values }, rpc: { ...quiet, limits: limits(...accounts) } });
+  }
+  const writes = (slot: Awaited<ReturnType<typeof settings>>, method: string) => slot.inspection.rpcCalls.filter((c) => c.method === method).map((c) => c.input);
+
+  it("has a size field for a single subscription and for several, with the note under the flagged one", async () => {
+    const scrolled: Element[] = [];
+    const scroll = vi.spyOn(Element.prototype, "scrollIntoView").mockImplementation(function (this: Element) { scrolled.push(this); });
+    window.location.hash = "#plan-size-codex";
+    const slot = await settings([
+      acc("antigravity", "Antigravity", null, { kind: "changed", price: 24, baseline: 1.2, size: 1 }),
+      acc("codex", "first@example.com", "Pro"), acc("codex", "second@example.com", "Plus", unset),
+    ], { planMultipliers: "antigravity=1, pro=20" });
+    const agy = (await slot.findByLabelText("Antigravity")) as HTMLInputElement;
+    expect(agy.value).toBe("1");
+    expect((slot.getByLabelText("Pro") as HTMLInputElement).value).toBe("20");
+    expect((slot.getByLabelText("Plus") as HTMLInputElement).value).toBe("");
+    const codex = document.getElementById("plan-size-codex")!;
+    expect(label(codex.textContent!)).toContain(en ? "Set the size: without it the combined forecast is not computed." : "Задайте размер: без него общий прогноз не считается.");
+    // The link's section is scrolled to its flagged row, once the accounts are there.
+    await waitFor(() => expect(scrolled).toEqual([codex.querySelector("[data-plan-alert]")]));
+    expect(scrolled[0]!.textContent).toContain("Plus");
+    const section = document.getElementById("plan-size-antigravity")!;
+    expect(label(section.textContent!)).toContain(en ? "seems to have grown about 20 times, and the size is unchanged." : "похоже, выросла примерно в 20 раз, а размер прежний.");
+    fireEvent.click(within(section).getByRole("button", { name: en ? "The size is right" : "Размер верный" }));
+    await waitFor(() => expect(writes(slot, "plan.accept")).toEqual([{ providerId: "antigravity" }]));
+    expect(within(codex).queryByRole("button", { name: en ? "The size is right" : "Размер верный" })).toBeNull();
+    window.location.hash = "";
+    scroll.mockRestore();
+  });
+
+  it("saves a plan-less size under the provider's id, and shows an invalid one as an error without saving", async () => {
+    const slot = await settings([acc("antigravity", "Antigravity", null, unset)]);
+    const field = (await slot.findByLabelText("Antigravity")) as HTMLInputElement;
+    fireEvent.change(field, { target: { value: "0" } });
+    fireEvent.blur(field);
+    expect(slot.getByRole("alert").textContent).toBe(en ? "Enter a number above 0" : "Введите число больше 0");
+    expect(field.value).toBe("0");
+    expect(writes(slot, "config.set")).toEqual([]);
+    fireEvent.change(field, { target: { value: "5" } });
+    expect(slot.queryByRole("alert")).toBeNull();
+    fireEvent.blur(field);
+    await waitFor(() => expect(writes(slot, "config.set")).toEqual([{ key: "planMultipliers", value: "antigravity=5" }]));
+  });
+});
