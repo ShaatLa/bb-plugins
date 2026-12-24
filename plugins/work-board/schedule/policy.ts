@@ -16,15 +16,15 @@ const gateConfig = z.object({ enabled: z.boolean(), method: z.enum(["script", "c
  * `spawn_gate` when Spawn Gate is enabled in Script or Card mode, else `preset`
  * (Spawn Gate absent, off or in instruction mode). A failed or unreadable answer throws, never falls back to a preset.
  */
-export async function resolveGatePolicy(bb: BbPluginApi, bbProjectId: string): Promise<{ mode: StartMode; machine: string }> {
+export async function resolveGatePolicy(bb: BbPluginApi, bbProjectId: string): Promise<{ mode: StartMode; machine: string; method: "card" | "script" | "instruction" | null }> {
   let installed: boolean;
   try {
     installed = (await bb.sdk.plugins.list({ signal: AbortSignal.timeout(READ_TIMEOUT_MS) })).plugins.some((plugin) => plugin.id === GATE_PLUGIN_ID && plugin.enabled);
   } catch (error) { throw new PolicyReadError(error); }
-  if (!installed) return { mode: "preset", machine: "" };
+  if (!installed) return { mode: "preset", machine: "", method: null };
   try {
     const config = await bb.sdk.plugins.callRpc({ pluginId: GATE_PLUGIN_ID, method: "config.get", input: { projectId: bbProjectId }, outputSchema: gateConfig, signal: AbortSignal.timeout(READ_TIMEOUT_MS) });
-    return { mode: config.enabled && config.method !== "instruction" ? "spawn_gate" : "preset", machine: (config.machine ?? "").trim() };
+    return { mode: config.enabled && config.method !== "instruction" ? "spawn_gate" : "preset", machine: (config.machine ?? "").trim(), method: config.enabled ? config.method : null };
   } catch (error) { throw new PolicyReadError(error); }
 }
 

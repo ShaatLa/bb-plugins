@@ -1,6 +1,9 @@
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { ThreadChip } from "./thread-chip.js";
 import { cn } from "@/lib/utils";
 import { errorMessage } from "../shared/errors.js";
 import { useOrderClock, useTasksQuery, useTasksRpc } from "../shell/data.js";
@@ -20,8 +23,10 @@ export function ManagerQuickSet({ projectId, className }: { projectId: string; c
   const [ack, setAck] = useState<{ manager: string | null; at: number }>();
   const [choosing, setChoosing] = useState(false);
   const [confirming, setConfirming] = useState<{ id: string; title: string } | null>(null);
+  const [rotating, setRotating] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [errorAction, setErrorAction] = useState<"save" | "rotation">("save");
   const settings = query.data;
   const current = (ack && ack.at > (settings?.readAt ?? 0) ? ack.manager : settings?.manager) ?? "";
   const names = useThreadNames(current ? [current] : []);
@@ -29,10 +34,22 @@ export function ManagerQuickSet({ projectId, className }: { projectId: string; c
   const linked = settings.linkedBbProjectId;
   const name = current ? names.get(current) ?? current : "";
 
+  const rotation = settings.rotation;
+  const disabledReason = !linked ? UNLINKED : !current ? "No manager to rotate" : settings.managerLookup.status === "unusable" ? ({ archived: "The manager session is archived", deleted: "The manager session is deleted", none: "No manager to rotate", not_found: "The manager session was not found", stopping: "The manager session is stopping", side_chat: "The manager session is a side chat" }[settings.managerLookup.cause]) : undefined;
+  const rotatingNow = rotation?.state === "active";
+  const rotationHint = rotatingNow ? "Rotating the manager…" : disabledReason ?? "Rotate manager";
+  const rotate = async () => {
+    setBusy(true); setError(null); setErrorAction("rotation");
+    try { await rpc.call("rotateManager", { projectId }); await query.refresh(); }
+    catch (cause) { setError(errorMessage(cause)); }
+    finally { setBusy(false); }
+  };
+
   // Locked until the refreshed settings land, so a second pick sees the manager just set.
   const save = async (id: string) => {
     setBusy(true);
     setError(null);
+    setErrorAction("save");
     try {
       const result = await rpc.call("updateAttentionManager", { projectId, manager: id || null });
       setAck({ manager: result.manager, at: stamp() });
@@ -51,21 +68,23 @@ export function ManagerQuickSet({ projectId, className }: { projectId: string; c
   };
   return (
     <>
-      {/* Takes only the room the project name leaves (flex basis 0, growing up to its own width), so the name is never
-          cut for it. bb labels a picker with muted text beside a control that holds only the value: the static "Manager"
-          label sits outside the outlined chip. When room runs short the thread name in the chip gives way first (down to
-          the chip's 44px of padding, border and chevron), then the label. Class strings stay plain literals: Tailwind
-          does not pick up a class that a template placeholder follows. */}
-      <span className={cn("flex min-w-14 grow basis-0 max-w-max items-center gap-1.5", className)} title={linked ? name || undefined : UNLINKED}>
-        <span className="min-w-0 truncate text-xs text-muted-foreground">Manager</span>
-        <Button type="button" size="sm" variant="outline" className="h-6 min-w-11 max-w-56 shrink-[20] gap-1.5 overflow-hidden rounded-md px-2 text-xs font-normal shadow-none"
-          disabled={busy || !linked} aria-label={current ? `Manager: ${name}` : "Set manager"} onClick={() => setChoosing(true)}>
-          <span className={cn("min-w-0 truncate", current ? "text-foreground" : "text-muted-foreground")}>{current ? name : "Set manager"}</span>
-          <Icon name="ChevronDown" className="size-3 shrink-0 text-muted-foreground" />
-        </Button>
+      <span className={cn("flex min-w-[84px] grow basis-0 max-w-max items-center @[0px]:min-w-[72px] @[480px]:min-w-[84px]", rotation?.state === "failed" && "min-w-[102px] @[0px]:min-w-[90px] @[480px]:min-w-[102px]", className)} title={linked ? name || undefined : UNLINKED}>
+        <span className="flex min-w-0 grow basis-0 items-center gap-1.5">
+          <span className="min-w-0 truncate text-xs text-muted-foreground @[0px]:hidden @[480px]:inline">Manager</span>
+          <Button type="button" size="sm" variant="outline" className="h-6 min-w-11 max-w-56 shrink-[20] gap-1.5 overflow-hidden rounded-md px-2 text-xs font-normal shadow-none"
+            disabled={busy || !linked} aria-label={current ? `Manager: ${name}` : "Set manager"} onClick={() => setChoosing(true)}>
+            <span className={cn("min-w-0 truncate", current ? "text-foreground" : "text-muted-foreground")}>{current ? name : "Set manager"}</span>
+            <Icon name="ChevronDown" className="size-3 shrink-0 text-muted-foreground" />
+          </Button>
+        </span>
+        <TooltipProvider delayDuration={300}><Tooltip><TooltipTrigger asChild><span className="ml-1 inline-flex shrink-0" title={rotationHint} tabIndex={disabledReason || rotatingNow ? 0 : undefined}><Button type="button" size="sm" variant="ghost" className={cn("h-6 w-6 shrink-0 p-0 text-muted-foreground", rotatingNow && "disabled:opacity-100")} aria-label="Rotate manager" disabled={busy || !!disabledReason || rotatingNow} onClick={() => setRotating(true)}>
+          <Icon name="ArrowReloadHorizontal" className={cn("size-3.5", rotatingNow && "animate-spin")} />
+        </Button></span></TooltipTrigger><TooltipContent side="bottom">{rotationHint}</TooltipContent></Tooltip></TooltipProvider>
+        {rotation?.state === "failed" ? <Popover><PopoverTrigger asChild><Button type="button" variant="ghost" size="sm" className="ml-1 h-6 min-w-3.5 max-w-[200px] shrink overflow-hidden gap-1 px-0 text-destructive" aria-label="Rotation failed"><Icon name="AlertTriangle" className="size-3.5 shrink-0" /><span className="hidden min-w-0 truncate @[1280px]:inline">Rotation failed: {rotation.reason}</span></Button></PopoverTrigger><PopoverContent className="w-80 space-y-2 text-sm"><p className="font-medium">Rotation failed</p><p>{rotation.reason}</p><p>{name || "The current session"} stays the manager.</p>{rotation.successor ? <p>Still open: <ThreadChip threadId={rotation.successor} /></p> : null}</PopoverContent></Popover> : null}
       </span>
-      {error ? <span role="alert" className="truncate text-xs text-destructive" title={error}>Manager not saved: {error}</span> : null}
+      {error ? <span role="alert" className="truncate text-xs text-destructive" title={error}>{errorAction === "rotation" ? "Rotation not started" : "Manager not saved"}: {error}</span> : null}
       {choosing && linked ? <ThreadChooserDialog kind="manager" bbProjectId={linked} current={current} onPick={pick} onClose={() => setChoosing(false)} /> : null}
+      <ManagerChangeDialog change={rotating ? { id: "rotation", title: name, rotation: true } : null} from={name} onCancel={() => setRotating(false)} onConfirm={() => { setRotating(false); void rotate(); }} />
       <ManagerChangeDialog change={confirming} from={name} onCancel={() => setConfirming(null)} onConfirm={(id) => { setConfirming(null); void save(id); }} />
     </>
   );

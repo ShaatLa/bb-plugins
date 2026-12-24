@@ -31,13 +31,13 @@ const textsOf = (data: unknown): string[] => {
 };
 
 /** Reads the host about one send, by the marker in its text and the identity it was bound to before; never writes. */
-export async function verifyDelivery(bb: BbPluginApi, row: QueueStartRow): Promise<DeliveryProof> {
+export async function verifyDelivery(bb: BbPluginApi, row: Pick<QueueStartRow, "thread_id" | "marker" | "request_id" | "turn_id" | "queued_message_id">): Promise<DeliveryProof> {
   const bound = { requestId: row.request_id, turnId: row.turn_id, queuedMessageId: row.queued_message_id };
   // Read before any host call: an archive, restore or delete event that arrives while the evidence is read makes it obsolete.
   const revision = lifecycleRevision(bb, row.thread_id);
   try {
     let thread: Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["get"]>> | null = null;
-    try { thread = await bb.sdk.threads.get({ threadId: row.thread_id }); } catch (error) {
+    try { thread = await bb.sdk.threads.get({ threadId: row.thread_id, signal: AbortSignal.timeout(10_000) }); } catch (error) {
       if (!(typeof error === "object" && error !== null && "code" in error && error.code === "thread_not_found")) throw error;
     }
     // Only the host's affirmative answer that the exact recipient is archived or deleted ends the hold; a thread it does not show proves nothing.

@@ -304,6 +304,12 @@ export const MIGRATIONS: readonly Migration[] = [
        WHERE tracker_id = NEW.tracker_id AND state <> 'released';
    END;`,
   pauseSpansTable,
+  `CREATE TABLE manager_rotations (
+    id TEXT PRIMARY KEY, tracker_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    manager TEXT NOT NULL, successor TEXT, state TEXT NOT NULL CHECK(state IN ('active','done','failed')),
+    reason TEXT, started_at TEXT NOT NULL, expires_at TEXT NOT NULL, ended_at TEXT, ended_revision INTEGER
+  );
+  CREATE UNIQUE INDEX manager_rotations_active ON manager_rotations(tracker_id) WHERE state='active';`,
 ];
 
 /** Initialize a fresh database or open one already upgraded through 0.229.1. */

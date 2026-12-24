@@ -4,6 +4,10 @@ import { z } from "zod";
 import { publishProjectsChanged } from "../api";
 import { isSideChatShapedThread } from "../shared/side-chat";
 import { attentionService } from "./service";
+import { activeRotation, notifyFailure } from "./manager-rotation";
+import { successorInstruction } from "./manager-rotation-text";
+import { reportRoute } from "../config/report-notifications";
+import { resolveRoles } from "../shared/status-roles";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 interface ManagerRow {
@@ -27,6 +31,7 @@ const VACANCIES = {
   archived: "The previous manager session was archived.",
   deleted: "The previous manager session was deleted.",
   not_found: "The host confirmed that the previous manager session no longer exists.",
+  rotation: "The manager role was rotated to a successor.",
 } as const;
 const parameters = z.strictObject({});
 const receipt = z.object({ id: z.string(), created: z.boolean() });
@@ -36,11 +41,12 @@ export function readManagerRow(db: Database, trackerId: string): ManagerRow | un
   return db.prepare<[string], ManagerRow>("SELECT manager, previous, changed_at, revision FROM attention_manager WHERE tracker_id=?").get(trackerId);
 }
 
-function writeManager(db: Database, trackerId: string, manager: string | null, before: ManagerRow | undefined, at: string): number {
+function writeManager(db: Database, trackerId: string, manager: string | null, before: ManagerRow | undefined, at: string, rotation = false): number {
   const revision = (before?.revision ?? 0) + 1;
   db.prepare(`INSERT INTO attention_manager(tracker_id, manager, changed_at, previous, revision) VALUES (?, ?, ?, ?, ?)
     ON CONFLICT(tracker_id) DO UPDATE SET manager=excluded.manager, changed_at=excluded.changed_at, previous=excluded.previous, revision=excluded.revision`)
     .run(trackerId, manager, at, before?.manager ?? null, revision);
+  if (!rotation && manager !== before?.manager) db.prepare("UPDATE manager_rotations SET state='failed', reason='The manager was changed manually.', successor=CASE WHEN successor IS ? THEN NULL ELSE successor END, ended_at=?, ended_revision=? WHERE tracker_id=? AND state='active'").run(manager, at, revision, trackerId);
   // The history delivery reports read: the same manager chosen again keeps its interval.
   if (manager !== before?.manager) {
     db.prepare("UPDATE manager_history SET ended_at=? WHERE tracker_id=? AND ended_at IS NULL").run(at, trackerId);
@@ -56,6 +62,7 @@ function managerChanged(bb: BbPluginApi, trackerId: string) {
 
 export function assignManager(bb: BbPluginApi, trackerId: string, manager: string | null, authorize?: () => void) {
   const db = bb.storage.database();
+  const rotating = activeRotation(db, trackerId);
   const previous = db.transaction(() => {
     authorize?.();
     const before = readManagerRow(db, trackerId);
@@ -64,6 +71,7 @@ export function assignManager(bb: BbPluginApi, trackerId: string, manager: strin
   })();
   bb.log.info(`attention manager for ${trackerId}: ${previous ?? "none"} → ${manager ?? "none"}`);
   managerChanged(bb, trackerId);
+  if (rotating && activeRotation(db, trackerId)?.id !== rotating.id) notifyFailure(bb, rotating.id);
   return { manager };
 }
 
@@ -80,6 +88,7 @@ export function currentManagerClaim(db: Database, trackerId: string, row: Manage
 
 export function revertManagerClaim(bb: BbPluginApi, trackerId: string, claimId: string) {
   const db = bb.storage.database();
+  const rotating = activeRotation(db, trackerId);
   const manager = db.transaction(() => {
     const before = readManagerRow(db, trackerId);
     if (currentManagerClaim(db, trackerId, before) !== claimId) throw new Error("The manager assignment has changed. Refresh Settings before trying again.");
@@ -90,6 +99,7 @@ export function revertManagerClaim(bb: BbPluginApi, trackerId: string, claimId: 
     return claim.previous_manager;
   })();
   managerChanged(bb, trackerId);
+  if (rotating && activeRotation(db, trackerId)?.id !== rotating.id) notifyFailure(bb, rotating.id);
   return { manager };
 }
 
@@ -150,10 +160,7 @@ export function registerManagerClaim(bb: BbPluginApi): void {
       for (let attempt = 0; attempt < 3; attempt++) {
         const generation = service.lookupGeneration();
         const previous = await service.lookupManager(old);
-        const cause = previous.status === "unusable" ? previous.cause : null;
-        if (!cause || !Object.hasOwn(VACANCIES, cause)) return refuse(previous.status === "unavailable"
-          ? "Work Board could not verify that the manager role is vacant."
-          : "The configured manager session still exists.");
+        const vacancy = previous.status === "unusable" ? previous.cause : null;
         let thread;
         try { thread = await bb.sdk.threads.get({ threadId: caller }); }
         catch { return refuse("Work Board could not verify the calling session."); }
@@ -164,18 +171,47 @@ export function registerManagerClaim(bb: BbPluginApi): void {
           return refuse("The calling session is not an eligible session of this BB project.");
         }
 
+        const rotation = activeRotation(db, tracker);
+        const eligible = rotation && rotation.manager === old && rotation.expires_at > new Date().toISOString()
+          && (rotation.successor === caller || (thread.parentThreadId === old && thread.createdAt >= Date.parse(rotation.started_at)));
+        const cause = eligible ? "rotation" : vacancy;
+        if (!cause || !Object.hasOwn(VACANCIES, cause)) return refuse(previous.status === "unavailable"
+          ? "Work Board could not verify that the manager role is vacant."
+          : "The configured manager session still exists.");
+        if (eligible) {
+          const reserved = db.prepare("UPDATE manager_rotations SET successor=? WHERE id=? AND state='active' AND expires_at>? AND (successor IS NULL OR successor=?)")
+            .run(caller, rotation.id, new Date().toISOString(), caller).changes;
+          if (!reserved) return refuse("Another successor is claiming the manager role.");
+          try { await bb.sdk.threads.update({ threadId: caller, parentThreadId: null }); }
+          catch { return refuse("Could not detach the successor; call again."); }
+        }
         const claimed = db.transaction(() => {
           const current = readManagerRow(db, tracker);
           if (trackerFor(db, projectId) !== tracker || current?.revision !== before?.revision || current?.manager !== before?.manager) return false;
           const at = new Date().toISOString();
-          const revision = writeManager(db, tracker, caller, current, at);
+          if (eligible && !db.prepare("SELECT 1 FROM manager_rotations WHERE id=? AND state='active' AND expires_at>? AND successor=?").get(rotation.id, at, caller)) return false;
+          const revision = writeManager(db, tracker, caller, current, at, !!eligible);
+          if (eligible) db.prepare("UPDATE manager_rotations SET state='done', ended_at=?, ended_revision=? WHERE id=? AND state='active'").run(at, revision, rotation.id);
           db.prepare(`INSERT INTO attention_manager_claims(id, tracker_id, bb_project_id, actor, previous_manager, manager, cause, claimed_at, revision)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(randomUUID(), tracker, projectId, caller, old, caller, cause, at, revision);
           return true;
         })();
         if (!claimed) return refuse("The tracker link or manager assignment changed. Check the current settings before claiming again.");
         managerChanged(bb, tracker);
+        if (rotation && !eligible && activeRotation(db, tracker)?.id !== rotation.id) notifyFailure(bb, rotation.id);
         void drain();
+        if (eligible) {
+          const project = db.prepare<[string], { prefix: string; statuses: string | null; workflow_policy: string | null }>("SELECT prefix,statuses,workflow_policy FROM projects WHERE id=?").get(tracker)!;
+          const closed = resolveRoles({ statuses: project.statuses ? JSON.parse(project.statuses) : null, workflowPolicy: project.workflow_policy ? JSON.parse(project.workflow_policy) : null }).closed;
+          const rows = db.prepare<[string], { id: string; number: number; status: string; progress_kind: string | null; progress_updated_by: string | null }>("SELECT id,number,status,progress_kind,progress_updated_by FROM tasks WHERE project_id=? AND archived_at IS NULL AND pending_report_id IS NOT NULL").all(tracker);
+          const reports = rows.filter(row => {
+            if (closed.includes(row.status)) return false;
+            const route = row.progress_kind === null ? "manager" : reportRoute(db, tracker, row.progress_kind);
+            if (route === "up") return !!db.prepare("SELECT 1 FROM task_threads WHERE task_id=? AND thread_id=? AND role='lead' AND historical_lead=0").get(row.id, row.progress_updated_by);
+            return route === "manager" || route === "both";
+          }).map(row => `${project.prefix}-${row.number}`);
+          return successorInstruction(project.prefix, old!, caller, reports);
+        }
         return "Your session is now the Work Board manager. The owner can revert the assignment in Settings.";
       }
       return refuse("The session state changed while it was being verified. Check the current settings before claiming again.");

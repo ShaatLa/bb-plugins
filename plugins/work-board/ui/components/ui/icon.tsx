@@ -7,6 +7,7 @@ import {
 export type IconName = string;
 export type IconProps = ExperimentalIconProps;
 const drawn: Record<string, ReactNode> = {
+  ArrowReloadHorizontal: <><path d="M20.5 5.5H9.5C5.787 5.5 3 8.185 3 12" /><path d="M3.5 18.5H14.5C18.213 18.5 21 15.815 21 12" /><path d="M18.5 3S21 4.841 21 5.5 18.5 8 18.5 8" /><path d="M5.5 16S3 17.841 3 18.5 5.5 21 5.5 21" /></>,
   User: <><circle cx="12" cy="7" r="4" /><path d="M5 21v-2a7 7 0 0 1 14 0v2" /></>,
   Archive: <><rect x="3" y="3" width="18" height="4" rx="1" /><path d="M5 7v14h14V7M10 12h4" /></>,
   // A padlock without a keyhole.

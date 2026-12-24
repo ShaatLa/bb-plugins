@@ -303,3 +303,80 @@ it("keeps no deletion evidence and writes nothing on a public manager read", asy
   expect(await f.claim()).toMatchObject(refused);
   expect(f.audit()).toEqual([]);
 });
+
+it("hands an active rotation to a new child and makes it independent before the claim", async () => {
+  const f = fixture();
+  const started = new Date(Date.now() - 1000).toISOString();
+  const expires = new Date(Date.now() + 60_000).toISOString();
+  f.db.prepare("INSERT INTO manager_rotations(id, tracker_id, manager, state, started_at, expires_at) VALUES (?, ?, ?, 'active', ?, ?)").run("rotation_example", f.tracker.id, OLD, started, expires);
+  f.read.mockImplementation(async ({ threadId }) => f.thread(threadId, threadId === NEW ? { parentThreadId: OLD, createdAt: Date.now() } : {}));
+  const update = vi.fn(async () => f.thread(NEW, { parentThreadId: null }));
+  f.harness.sdk.stub("threads.update", update as never);
+  expect(await f.claim()).toMatch(/now the Work Board manager/);
+  expect(update).toHaveBeenCalledWith(expect.objectContaining({ threadId: NEW, parentThreadId: null }));
+  expect(f.audit()).toMatchObject([{ cause: "rotation", manager: NEW }]);
+  expect(f.db.prepare("SELECT state, successor FROM manager_rotations WHERE id=?").get("rotation_example")).toEqual({ state: "done", successor: NEW });
+  expect(await f.settings()).toMatchObject({ manager: NEW, rotation: null });
+});
+
+it("leaves the role in place on detach failure and permits the same successor to retry", async () => {
+  const f = fixture();
+  f.db.prepare("INSERT INTO manager_rotations(id, tracker_id, manager, state, started_at, expires_at) VALUES (?, ?, ?, 'active', ?, ?)").run("rotation_example", f.tracker.id, OLD, new Date(Date.now()-1000).toISOString(), new Date(Date.now()+60_000).toISOString());
+  f.read.mockImplementation(async ({ threadId }) => f.thread(threadId, threadId === NEW ? { parentThreadId: OLD, createdAt: Date.now() } : {}));
+  const update = vi.fn().mockRejectedValueOnce(new Error("offline")).mockResolvedValue(f.thread(NEW, { parentThreadId: null }));
+  f.harness.sdk.stub("threads.update", update as never);
+  expect(await f.claim()).toMatchObject(refused);
+  expect(await f.settings()).toMatchObject({ manager: OLD, rotation: { state: "active" } });
+  expect(await f.claim()).toMatch(assigned);
+});
+
+it("refuses a child created before the rotation and a claim after expiry", async () => {
+  const f = fixture();
+  const started = Date.now();
+  f.db.prepare("INSERT INTO manager_rotations(id, tracker_id, manager, state, started_at, expires_at) VALUES (?, ?, ?, 'active', ?, ?)").run("rotation_example", f.tracker.id, OLD, new Date(started).toISOString(), new Date(started+60_000).toISOString());
+  f.read.mockImplementation(async ({ threadId }) => f.thread(threadId, threadId === NEW ? { parentThreadId: OLD, createdAt: started-1000 } : {}));
+  expect(await f.claim()).toMatchObject(refused);
+  f.db.prepare("UPDATE manager_rotations SET expires_at=? WHERE id=?").run(new Date(started-1).toISOString(), "rotation_example");
+  f.read.mockImplementation(async ({ threadId }) => f.thread(threadId, threadId === NEW ? { parentThreadId: OLD, createdAt: started+1 } : {}));
+  expect(await f.claim()).toMatchObject(refused);
+  expect(await f.settings()).toMatchObject({ manager: OLD });
+});
+
+it("keeps the successor and transferred children when the old manager is archived", async () => {
+  const f = fixture();
+  f.db.prepare("INSERT INTO manager_rotations(id, tracker_id, manager, state, started_at, expires_at) VALUES (?, ?, ?, 'active', ?, ?)").run("rotation_example", f.tracker.id, OLD, new Date(Date.now()-1000).toISOString(), new Date(Date.now()+60_000).toISOString());
+  const parents = new Map<string, string | null>([[NEW, OLD], ["thr_worker", OLD]]);
+  f.read.mockImplementation(async ({ threadId }) => f.thread(threadId, threadId === NEW ? { parentThreadId: parents.get(NEW), createdAt: Date.now() } : {}));
+  f.harness.sdk.stub("threads.update", async ({ threadId, parentThreadId }: { threadId: string; parentThreadId?: string | null }) => {
+    parents.set(threadId, parentThreadId ?? null);
+    return f.thread(threadId, { parentThreadId: parentThreadId ?? null });
+  });
+  const result = await f.claim();
+  expect(result).toEqual(expect.stringContaining(`bb thread update <child> --parent-thread ${NEW}`));
+  await f.bb.sdk.threads.update({ threadId: "thr_worker", parentThreadId: NEW });
+  const archived = new Set([OLD, ...Array.from(parents).filter(([, parent]) => parent === OLD).map(([id]) => id)]);
+  expect(archived.has(NEW)).toBe(false);
+  expect(archived.has("thr_worker")).toBe(false);
+});
+
+it("lists unanswered manager reports in the successor instructions", async () => {
+  const f = fixture();
+  const pending = f.store.tasks.createTask({ projectId: f.tracker.id, title: "Pending" });
+  const answered = f.store.tasks.createTask({ projectId: f.tracker.id, title: "Answered" });
+  f.db.prepare("UPDATE tasks SET pending_report_id=?, progress_kind=NULL WHERE id=?").run("report_example", pending.id);
+  f.db.prepare("UPDATE tasks SET pending_report_id=NULL, progress_kind=NULL WHERE id=?").run(answered.id);
+  f.db.prepare("INSERT INTO manager_rotations(id, tracker_id, manager, state, started_at, expires_at) VALUES (?, ?, ?, 'active', ?, ?)").run("rotation_example", f.tracker.id, OLD, new Date(Date.now()-1000).toISOString(), new Date(Date.now()+60_000).toISOString());
+  f.read.mockImplementation(async ({ threadId }) => f.thread(threadId, threadId === NEW ? { parentThreadId: OLD, createdAt: Date.now() } : {}));
+  f.harness.sdk.stub("threads.update", async () => f.thread(NEW, { parentThreadId: null }));
+  const result = await f.claim();
+  expect(result).toEqual(expect.stringContaining(pending.key));
+  expect(result).not.toEqual(expect.stringContaining(answered.key));
+});
+
+it("refuses an unrelated session even while a rotation is active", async () => {
+  const f = fixture();
+  f.db.prepare("INSERT INTO manager_rotations(id, tracker_id, manager, state, started_at, expires_at) VALUES (?, ?, ?, 'active', ?, ?)").run("rotation_example", f.tracker.id, OLD, new Date(Date.now()-1000).toISOString(), new Date(Date.now()+60_000).toISOString());
+  f.read.mockImplementation(async ({ threadId }) => f.thread(threadId, threadId === NEW ? { parentThreadId: "thr_someone_else", createdAt: Date.now() } : {}));
+  expect(await f.claim()).toMatchObject(refused);
+  expect(await f.settings()).toMatchObject({ manager: OLD, rotation: { state: "active" } });
+});

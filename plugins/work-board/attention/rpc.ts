@@ -7,6 +7,7 @@ import { managerProblemText, type ManagerLookup } from "../shared/attention";
 import type { tasksRpcContract } from "../shared/contract";
 import { leadIdleService } from "./lead-idle";
 import { assignManager, currentManagerClaim, readManagerRow, registerManagerClaim, revertManagerClaim } from "./manager-claim";
+import { registerManagerRotation, rotationStatus, startRotation } from "./manager-rotation";
 import { getModeRow, kindState } from "./modes";
 import { attentionService } from "./service";
 import { readOracleSettings, writeOracleBinding, writeOracleCardSetting, writeOracleMode } from "./oracle-settings";
@@ -19,10 +20,11 @@ export function registerAttention(bb: BbPluginApi): void {
   attentionService(bb).register();
   leadIdleService(bb).register();
   registerManagerClaim(bb);
+  registerManagerRotation(bb);
 }
 
 /** The owner's settings calls, served on the app's tasks contract. */
-export function attentionUiHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<PluginRpcHandlers<typeof tasksRpcContract>, "getOracleSettings" | "updateOracleBinding" | "updateOracleMode" | "updateOracleCardSetting" | "listOracleTiers" | "getAttentionSettings" | "updateAttentionMode" | "updateAttentionManager" | "revertAttentionManagerClaim" | "resolveAttentionAttempt"> {
+export function attentionUiHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<PluginRpcHandlers<typeof tasksRpcContract>, "getOracleSettings" | "updateOracleBinding" | "updateOracleMode" | "updateOracleCardSetting" | "listOracleTiers" | "getAttentionSettings" | "updateAttentionMode" | "updateAttentionManager" | "rotateManager" | "revertAttentionManagerClaim" | "resolveAttentionAttempt"> {
   const db = bb.storage.database();
   const service = attentionService(bb);
   const requireTracker = (projectId: string) => {
@@ -79,6 +81,7 @@ export function attentionUiHandlers(bb: BbPluginApi, store: TasksApiStore): Pick
         managerClaimId: currentManagerClaim(db, projectId, manager),
         managerLookup: lookup.status === "usable" ? { status: "usable" as const } : lookup.status === "unusable" ? { status: "unusable" as const, cause: lookup.cause, detectedAt: lookup.detectedAt } : { status: "unavailable" as const },
         managerWarning: managerProblemText(lookup, state.effective.mode),
+        rotation: rotationStatus(db, projectId, manager?.revision ?? 0),
         unresolvedAttempts: db.prepare<[string], AttemptRow>("SELECT * FROM attention_attempts WHERE tracker_id=? AND kind='stale-status' AND outcome='unknown' AND disposition IS NULL ORDER BY started_at").all(projectId).map((attempt) => ({
           attemptId: attempt.attempt_id,
           occurrenceIds: db.prepare<[string], { occurrence_id: string }>("SELECT occurrence_id FROM attention_attempt_items WHERE attempt_id=? ORDER BY occurrence_id").all(attempt.attempt_id).map((item) => item.occurrence_id),
@@ -98,6 +101,11 @@ export function attentionUiHandlers(bb: BbPluginApi, store: TasksApiStore): Pick
       requireTracker(projectId);
       refusePluginWrite(context, { manager });
       return assignManager(bb, projectId, manager);
+    },
+    rotateManager({ projectId }, context?: ExperimentalPluginRpcHandlerContext) {
+      if (context?.experimental_caller.kind === "plugin") throw new Error("Only the owner app can rotate the manager");
+      requireTracker(projectId);
+      return startRotation(bb, projectId);
     },
     revertAttentionManagerClaim({ projectId, claimId }, context?: ExperimentalPluginRpcHandlerContext) {
       if (context?.experimental_caller.kind === "plugin") throw new Error("Only the owner app can revert a manager claim");

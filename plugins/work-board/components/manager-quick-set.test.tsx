@@ -24,7 +24,7 @@ const thread = (overrides: Parameters<typeof makeThreadResponse>[0]) => ({
 });
 
 // The fake host is in-memory: the manager row below is a fixture, never a real project's setting.
-async function setup(options: { manager?: string; linked?: boolean; extraThreads?: ReturnType<typeof thread>[] } = {}) {
+async function setup(options: { manager?: string; activeRotation?: boolean; failedRotation?: boolean; linked?: boolean; extraThreads?: ReturnType<typeof thread>[] } = {}) {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   const store = createStore(bb);
   registerTasksApi(bb, store);
@@ -32,6 +32,8 @@ async function setup(options: { manager?: string; linked?: boolean; extraThreads
   const project = store.tasks.createProject({ name: "Alpha", prefix: "EXA", color: "blue", ...(options.linked === false ? {} : { linkedBbProjectId: "proj_example" }) });
   const db = bb.storage.database();
   if (options.manager) db.prepare("INSERT INTO attention_manager(tracker_id, manager, changed_at, previous) VALUES (?, ?, ?, NULL)").run(project.id, options.manager, new Date().toISOString());
+  if (options.activeRotation) db.prepare("INSERT INTO manager_rotations(id, tracker_id, manager, state, started_at, expires_at) VALUES (?, ?, ?, 'active', ?, ?)").run("rot_example", project.id, options.manager, new Date().toISOString(), new Date(Date.now() + 3600000).toISOString());
+  if (options.failedRotation) db.prepare("INSERT INTO manager_rotations(id, tracker_id, manager, successor, state, reason, started_at, expires_at, ended_at, ended_revision) VALUES (?, ?, ?, ?, 'failed', ?, ?, ?, ?, ?)").run("rot_example", project.id, options.manager, "thr_example_2", "Example failure", new Date().toISOString(), new Date().toISOString(), new Date().toISOString(), 0);
   const listed = [thread({ id: "thr_example_2", title: "Second coordinator" }), thread({ id: "thr_example", title: "Release coordinator" }), thread({ id: "thr_hidden", title: "Archived coordinator", archivedAt: 1 })];
   const all = [...listed, ...(options.extraThreads ?? [])];
   const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map((method) => [method, (input: unknown) => harness.callRpc(method, input)]));
@@ -115,5 +117,42 @@ it("is disabled with a hint when the project is not linked to a BB project", asy
     const button = await t.slot.findByRole("button", { name: "Set manager" });
     expect(button).toHaveProperty("disabled", true);
     expect(button.closest("[title]")?.getAttribute("title")).toMatch(/link.*BB project/i);
+  } finally { await t.dispose(); }
+});
+
+
+it("shows a persisted rotation as disabled and spinning on mount", async () => {
+  const t = await setup({ manager: "thr_example", activeRotation: true });
+  try {
+    const button = await t.slot.findByRole("button", { name: "Rotate manager" });
+    expect(button).toHaveProperty("disabled", true);
+    expect(button.querySelector(".animate-spin")).toBeTruthy();
+    expect(button.parentElement?.getAttribute("title")).toBe("Rotating the manager…");
+    expect(button.className).toContain("disabled:opacity-100");
+  } finally { await t.dispose(); }
+});
+
+
+it("shows the failure details and leaves rotation available", async () => {
+  const t = await setup({ manager: "thr_example", failedRotation: true });
+  try {
+    const button = await t.slot.findByRole("button", { name: "Rotate manager" });
+    expect(button).toHaveProperty("disabled", false);
+    fireEvent.click(await t.slot.findByRole("button", { name: "Rotation failed" }));
+    expect(await t.slot.findByText("Example failure")).toBeTruthy();
+    expect(await t.slot.findByText("Second coordinator")).toBeTruthy();
+    expect(await t.slot.findByText(/stays the manager/)).toBeTruthy();
+    expect(await t.slot.findByText(/Still open:/)).toBeTruthy();
+  } finally { await t.dispose(); }
+});
+
+it("requires confirmation before starting rotation", async () => {
+  const t = await setup({ manager: "thr_example" });
+  try {
+    fireEvent.click(await t.slot.findByRole("button", { name: "Rotate manager" }));
+    const dialog = await t.slot.findByRole("dialog", { name: "Rotate the manager?" });
+    expect(dialog.textContent).toMatch(/same folder.*If anything fails.*stays/);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(t.slot.rpcCalls.filter(call => call.method === "rotateManager")).toHaveLength(0);
   } finally { await t.dispose(); }
 });

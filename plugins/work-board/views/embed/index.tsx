@@ -404,11 +404,11 @@ function ThreadBoardContent({ threadId, target = null }: { threadId: string; tar
         className="flex h-full min-h-0 flex-col"
       >
         {taskKey === null && route.kind !== "plan" ? (
-          <header className="flex min-h-10 shrink-0 flex-wrap items-center gap-2 border-b border-border px-3 py-1">
+          <header className="@container flex min-h-10 shrink-0 flex-wrap items-center gap-2 border-b border-border px-3 py-1">
             <div className="min-w-0 truncate text-sm font-medium">
               {project?.name ?? "Project board"}
             </div>
-            {project ? <><ManagerQuickSet projectId={project.id} className="ml-6" /><QueueMenu projectId={project.id} /><ActiveLimitMenu key={project.id} projectId={project.id} labelClassName="sr-only" /></> : null}
+            {project ? <><ManagerQuickSet projectId={project.id} className="ml-6 mr-4" /><QueueMenu projectId={project.id} /><ActiveLimitMenu key={project.id} projectId={project.id} labelClassName="sr-only" /></> : null}
             <span aria-hidden className="ml-auto" />
             {project ? <LockChips projectId={project.id} /> : null}
             <OpenInTasksButton

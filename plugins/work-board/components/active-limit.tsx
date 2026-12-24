@@ -181,7 +181,7 @@ export function ActiveLimitMenu({ projectId, labelClassName }: { projectId: stri
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <span className="ml-2 flex shrink-0 items-center gap-1.5">
-        <span className={cn("whitespace-nowrap text-xs text-muted-foreground", labelClassName)}>Active cards</span>
+        <span className={cn("whitespace-nowrap text-xs text-muted-foreground @[0px]:hidden @[480px]:inline", labelClassName)}>Active cards</span>
         <PopoverTrigger asChild>
           <Button type="button" size="sm" variant="outline" aria-label={`Active cards: ${summary(data)}${pending}`}
             className={cn("h-6 min-w-11 gap-1.5 whitespace-nowrap rounded-md px-2 text-xs font-normal shadow-none", data.overLimit && "border-warning text-warning hover:text-warning")}>

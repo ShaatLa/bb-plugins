@@ -61,6 +61,7 @@ const settingsSchema = z.object({
     z.object({ status: z.literal("unavailable") }).strict(),
   ]),
   managerWarning: z.string().nullable(),
+  rotation: z.union([z.object({ state: z.literal("active") }).strict(), z.object({ state: z.literal("failed"), reason: z.string(), successor: z.string().nullable() }).strict()]).nullable().optional(),
   unresolvedAttempts: z.array(attemptSchema),
 }).strict();
 
@@ -100,6 +101,10 @@ export const attentionUiMethods = {
   updateAttentionManager: {
     input: z.object({ projectId: trackerProjectId, manager: z.string().regex(/^thr_[A-Za-z0-9_-]+$/).nullable() }).strict(),
     output: z.object({ manager: z.string().nullable() }).strict(),
+  },
+  rotateManager: {
+    input: z.object({ projectId: trackerProjectId }).strict(),
+    output: z.object({ ok: z.literal(true) }).strict(),
   },
   revertAttentionManagerClaim: {
     input: z.object({ projectId: trackerProjectId, claimId: z.string().uuid() }).strict(),

@@ -51,6 +51,8 @@ const ALLOWED: Record<string, Array<[RegExp, string]>> = {
   "plans/iteration-limit.ts": [[/UPDATE plan_iteration_notices SET state='canceled'/, "a notice-row state"]],
   "plans/iteration-routing.ts": [[/canceled/, "notice and delivery row states, not a task status"]],
   "plans/notes.ts": [[/in_review/, "plan states"]],
+  "attention/manager-rotation.ts": [[/interface RotationRow/, "manager rotation states"]],
+  "attention/manager-claim.ts": [[/UPDATE manager_rotations SET state='done'/, "manager rotation state"]],
   "attention/service.ts": [[/withdrawals/, "withdrawal states"]],
   "attention/lead-idle-mode.ts": [[/"done" : "pending"/, "withdrawal states"]],
   "attention/lead-idle.ts": [[/pl\.state='in_review'/, "plan states"]],
