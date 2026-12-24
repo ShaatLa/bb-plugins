@@ -15,6 +15,12 @@ import { builderEnvironment, createStart, startV2 } from "./start";
 import { workBoardBuilderPath } from "./work-board";
 import { fakeBoard, noDecisions } from "./work-board-fake-bb";
 
+const managerAnswer = (manager: string | null, id = "tracker_example") => {
+  const tracker = { id, name: "Example", url: "/example" };
+  return manager ? { status: "assigned", tracker, manager: { threadId: manager } }
+    : { status: "unavailable", reason: "manager_not_set", tracker };
+};
+
 const oldRoleCatalog = () => Object.assign(
   new Error("HTTP 500: Unknown setting sessionRoles; known: autoArchiveAfterDays, strictPlanning, planning"),
   { code: "handler_error" },
@@ -246,7 +252,7 @@ it("verifies current Lead or manager and rechecks the binding before mint", asyn
       if (attachmentsUnavailable) throw new Error("attachment read failed");
       return { taskThreads: [{ taskId: "task_a", threadId: f.request.parentThreadId, role: transfer && ++calls > 1 ? null : role, historicalLead: historical }] };
     }
-    if (method === "config.get" && input.key === "manager") return { projectId: "tracker_example", values: { manager } };
+    if (method === "projectManager.v1") { expect(input).toEqual({ bbProjectId: f.request.projectId }); if (!online) throw new Error("offline"); return managerAnswer(manager); }
     if (method === "config.get") throw oldRoleCatalog();
     throw new Error("unexpected");
   });
@@ -263,6 +269,8 @@ it("verifies current Lead or manager and rechecks the binding before mint", asyn
   expect(await launch()).toMatchObject({ outcome: "success", result: { build: { brief: expect.stringContaining('"parentAuthority": "manager"') } } });
   expect(await launch(false)).toMatchObject({ outcome: "success" });
   f.mint.mockClear(); f.spawn.mockClear();
+  manager = "thr_replacement";
+  expect(await launch()).toMatchObject({ reasonCode: "card_parent_role_forbidden" });
   manager = null; attachmentsUnavailable = true;
   expect(await launch()).toMatchObject({ reasonCode: "card_parent_role_unverified" });
   attachmentsUnavailable = false; historical = false; role = null;
@@ -423,7 +431,7 @@ fi
       if (leadMode) leadReadCount++;
       return { taskThreads: leadMode && !leadIncumbent && !leadHistorical && !(incumbentOnRefresh && leadReadCount > 1) ? [] : [{ taskId: "task_a", threadId: parent, role: "lead", historicalLead: leadHistorical }] };
     }
-    if (method === "config.get" && input.key === "manager") return { projectId: "tracker_example", values: { manager: leadMode && !leadWrongManager ? parent : config.managerThreadId } };
+    if (method === "projectManager.v1") return managerAnswer(leadMode && !leadWrongManager ? parent : config.managerThreadId);
     if (leadMode && method === "config.get" && input.key === "sessionRoles") return { projectId: "tracker_example", values: { sessionRoles: [{ key: "lead", label: "Lead" }] } };
     if (leadMode && method === "taskThreadsAttach") {
       attachedLeadRole = (input as { role?: string }).role;
@@ -1849,7 +1857,7 @@ it("requires a verified Card parent only for a project that opts in", async () =
     if (boardUnavailable) throw new Error("Work Board unavailable");
     const row = { taskId: attachedTaskId, threadId: f.request.parentThreadId, role, historicalLead };
     if (method === "listTaskThreads") return { taskThreads: attached ? (duplicate ? [row, row] : [row]) : [] };
-    if (input?.key === "manager") return { projectId: tracker, values: { manager } };
+    if (method === "projectManager.v1") { expect(input).toEqual({ bbProjectId: f.request.projectId }); return managerAnswer(manager, tracker); }
     if (method === "config.get") return roleCatalog("executor");
     throw new Error("unexpected RPC");
   });
@@ -1917,7 +1925,7 @@ it.each(["lead", "manager"] as const)("releases a scheduled reservation when par
     if (method === "listTaskThreads") return { taskThreads: [
       { taskId: f.card.task.id, threadId: f.request.parentThreadId, role, historicalLead: false },
     ] };
-    if (input?.key === "manager") return { projectId: f.card.project.id, values: { manager } };
+    if (method === "projectManager.v1") return managerAnswer(manager, f.card.project.id);
     if (method === "config.get") return roleCatalog("executor");
     const scope = { attemptId: input.attemptId, taskId: f.card.task.id, workBoardProjectId: f.card.project.id,
       bbProjectId: f.request.projectId, reservationId: "reservation_example", slot: "new", threadId: null };
@@ -2402,7 +2410,7 @@ it("authorizes only the live linked manager for a cardless successor and recheck
   let manager = "thr_parent", calls = 0, replace = false;
   const rpc = vi.fn(async ({ method }: { method: string }) => {
     if (method === "listProjects") return { projects: [{ id: "tracker_example", linkedBbProjectId: "proj_example" }] };
-    if (method === "config.get") { calls++; if (replace && calls > 1) manager = "thr_other"; return { projectId: "tracker_example", values: { manager } }; }
+    if (method === "projectManager.v1") { calls++; if (replace && calls > 1) manager = "thr_other"; return managerAnswer(manager); }
     throw new Error(`Unexpected Work Board operation ${method}`);
   });
   f.harness.sdk.stub("plugins.callRpc", rpc);
@@ -2419,5 +2427,5 @@ it("authorizes only the live linked manager for a cardless successor and recheck
   calls = 0; replace = false; manager = "thr_parent";
   expect(await f.start(request, undefined, true, "thr_parent")).toMatchObject({ threadId: "thr_child" });
   expect(f.mint).toHaveBeenCalledWith(expect.objectContaining({ verifiedManagerAdmission: true }));
-  expect(rpc.mock.calls.every(([arg]) => ["listProjects", "config.get"].includes(arg.method))).toBe(true);
+  expect(rpc.mock.calls.every(([arg]) => ["projectManager.v1"].includes(arg.method))).toBe(true);
 });

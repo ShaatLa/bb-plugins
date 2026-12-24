@@ -120,7 +120,18 @@ export const parentAttachments = z.object({
     historicalLead: z.boolean(),
   })),
 });
-export const projectManager = z.object({ projectId: z.string(), values: z.object({ manager: threadId.nullable() }) });
+const trackerRef = z.object({ id: z.string().min(1), name: z.string(), url: z.string() });
+const projectManager = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("assigned"), tracker: trackerRef, manager: z.object({ threadId }) }),
+  z.object({ status: z.literal("unavailable"), reason: z.enum(["tracker_not_linked", "tracker_ambiguous", "manager_not_set", "manager_archived", "manager_deleted", "manager_other_project", "manager_unverified"]), tracker: trackerRef.nullable() }),
+]);
+
+export async function readLinkedProjectManager(sdk: BbPluginApi["sdk"], projectId: string, signal: AbortSignal) {
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
+  const result = await sdk.plugins.callRpc({ pluginId: "work-board", method: "projectManager.v1", input: { bbProjectId: projectId }, outputSchema: projectManager, signal: deadline });
+  deadline.throwIfAborted();
+  return projectManager.parse(result);
+}
 
 export async function requireCardParent(
   sdk: BbPluginApi["sdk"], card: WorkBoardCard, projectId: string, parentId: string, signal: AbortSignal,
@@ -145,12 +156,11 @@ export async function requireCardParent(
   const verified = !!attachments && !!rows && rows.length <= 1 && attachments.taskThreads.every(row => row.taskId === taskId);
   const attachment = verified ? rows?.[0] : undefined;
   if (attachment?.role === "lead" && !attachment.historicalLead) return;
-  const manager = await sdk.plugins.callRpc({
-    pluginId: "work-board", method: "config.get", input: { projectId: trackerId, key: "manager" }, outputSchema: projectManager, signal: deadline,
-  }).then(value => projectManager.parse(value)).catch(() => null);
+  const manager = await readLinkedProjectManager(sdk, projectId, deadline).catch(() => null);
   signal.throwIfAborted();
-  if (manager?.projectId !== trackerId) throw unverified();
-  if (manager.values.manager === parentId) return;
+  if (!manager || manager.tracker?.id !== trackerId) throw unverified();
+  if (manager.status === "assigned" && manager.manager.threadId === parentId) return;
+  if (manager.status === "unavailable" && manager.reason !== "manager_not_set") throw unverified();
   if (!verified) throw unverified();
   const role = attachment?.historicalLead ? "a former lead" : attachment?.role ?? (attachment ? "unassigned" : "unattached");
   throw new StartRefusal("card_parent_role_forbidden",
@@ -175,22 +185,4 @@ export async function readLinkedTracker(sdk: BbPluginApi["sdk"], projectId: stri
   const matches = result.projects.filter(tracker => tracker.linkedBbProjectId === projectId);
   if (matches.length !== 1) throw new Error("Authority requires exactly one Work Board tracker linked to this BB project.");
   return matches[0].id;
-}
-
-export async function readLinkedProjectManager(sdk: BbPluginApi["sdk"], projectId: string, signal: AbortSignal) {
-  const deadline = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
-  const trackerId = await readLinkedTracker(sdk, projectId, deadline);
-  const manager = await sdk.plugins.callRpc({ pluginId: "work-board", method: "config.get", input: { projectId: trackerId, key: "manager" }, outputSchema: projectManager, signal: deadline })
-    .then(value => projectManager.parse(value)).catch(() => { throw new Error("Cannot verify catalog authority. Enable Work Board 0.169.0 or later with compatible project and manager reads, then retry."); });
-  if (manager.projectId !== trackerId) throw new Error("Cannot verify catalog authority. Enable Work Board 0.169.0 or later with compatible project and manager reads, then retry.");
-  if (!manager.values.manager) throw new Error("The linked Work Board tracker has no project manager.");
-  const target = await sdk.threads.get({ threadId: manager.values.manager, signal: deadline }).catch(() => null);
-  if (!target || target.id !== manager.values.manager || target.projectId !== projectId || target.archivedAt != null || target.deletedAt != null) throw new Error("The Work Board manager must be a live thread in this BB project.");
-  if (await readLinkedTracker(sdk, projectId, deadline) !== trackerId) throw new Error("The Work Board tracker link changed.");
-  deadline.throwIfAborted();
-  return { target, trackerId };
-}
-
-export async function readCatalogProjectManager(sdk: BbPluginApi["sdk"], projectId: string, signal: AbortSignal) {
-  return (await readLinkedProjectManager(sdk, projectId, signal)).target;
 }

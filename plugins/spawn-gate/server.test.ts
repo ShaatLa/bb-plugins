@@ -790,14 +790,20 @@ it("recovers an earlier v2 attempt after a restart and sends its family notice w
       familyResolution: { projectId: PROJECT, strength: "strong", providerId: "codex", familyKey: "sol", modelId: "gpt-6.2-sol" } }));
   db.prepare("INSERT INTO gate_family_models VALUES (?, 'strong', 'codex', 'sol', '', 'gpt-6.1-sol')").run(PROJECT);
   const peers: string[] = [];
+  const notices: { tickId: string; threadId: string }[] = [];
+  let online = false;
   const reads = () => {
     h.harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "work-board", enabled: true, version: "0.227.0" }] }));
     h.harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) =>
       makeThreadResponse({ id: threadId, projectId: PROJECT, parentThreadId: "thr_parent" }));
-    h.harness.sdk.stub("plugins.callRpc", async ({ method }: { method: string }) => {
+    h.harness.sdk.stub("plugins.callRpc", async ({ method, input }: { method: string; input: any }) => {
       peers.push(method);
-      if (method === "listProjects") return { projects: [{ id: "tracker_example", linkedBbProjectId: PROJECT }] };
-      if (method === "config.get") return { projectId: "tracker_example", values: { manager: "thr_manager" } };
+      if (method === "projectManager.v1") {
+        expect(input).toEqual({ bbProjectId: PROJECT });
+        if (!online) throw new Error("Work Board unavailable");
+        return { status: "assigned", tracker: { id: "tracker_example", name: "Example", url: "/example" }, manager: { threadId: "thr_replacement" } };
+      }
+      if (method === "notice") notices.push(input);
       return { id: "ans_example", created: true };
     });
   };
@@ -809,6 +815,12 @@ it("recovers an earlier v2 attempt after a restart and sends its family notice w
   await vi.advanceTimersByTimeAsync(60_000);
   expect(receipt()).toMatchObject({ status: "started", threadId: "thr_old", attachment: "confirmed" });
   await vi.advanceTimersByTimeAsync(60_000);
+  const pending = h.database().prepare("SELECT id, delivered FROM gate_family_model_notices").get() as { id: string; delivered: number };
+  expect(pending.delivered).toBe(0);
+  online = true;
+  await vi.advanceTimersByTimeAsync(60_000);
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(notices).toEqual([expect.objectContaining({ tickId: pending.id, threadId: "thr_replacement" })]);
   expect(h.database().prepare("SELECT delivered FROM gate_family_model_notices").all()).toEqual([{ delivered: 1 }]);
   expect(peers.filter(method => method.startsWith("staffing."))).toEqual([]);
   expect(h.harness.sdk.callsTo("threads.spawn")).toEqual([]);
@@ -877,8 +889,7 @@ it("mints and consumes a cardless manager admission through the CLI", async () =
   ] }));
   const calls = vi.fn(async ({ method }: { method: string }) => {
     if (method === "source.get") return { projectId: PROJECT, configured: true, enabled: true, clonePath, branch: "main", head, originHead: head, state: "fresh", reason: null, fetchedAt: null };
-    if (method === "listProjects") return { projects: [{ id: "tracker_example", linkedBbProjectId: PROJECT }] };
-    if (method === "config.get") return { projectId: "tracker_example", values: { manager: "thr_parent" } };
+    if (method === "projectManager.v1") return { status: "assigned", tracker: { id: "tracker_example", name: "Example", url: "/example" }, manager: { threadId: "thr_parent" } };
     throw new Error(`Unexpected Work Board operation ${method}`);
   });
   h.harness.sdk.stub("plugins.callRpc", calls);
@@ -900,5 +911,5 @@ it("mints and consumes a cardless manager admission through the CLI", async () =
   expect(prompt).not.toContain("card=");
   expect(await h.check({ requestedExecution: { providerId: "codex", model: "example-model" }, input: { text: prompt } })).toEqual({ action: "proceed" });
   expect(h.database().prepare("SELECT COUNT(*) AS count FROM manager_admission_proofs_v1").get()).toEqual({ count: 0 });
-  expect(calls.mock.calls.every(([arg]) => ["source.get", "listProjects", "config.get"].includes(arg.method))).toBe(true);
+  expect(calls.mock.calls.every(([arg]) => ["source.get", "projectManager.v1"].includes(arg.method))).toBe(true);
 });

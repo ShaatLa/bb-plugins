@@ -522,7 +522,8 @@ What earlier staffing launches wrote stays, with its handling unchanged:
   and never start or retry a launch. An open historical round stays as it is:
   nothing here resumes it or closes it synthetically.
 - Receipt recovery still tells the linked project's Work Board manager about a
-  model family change (`listProjects`, then `config.get` for `manager`).
+  model family change using `projectManager.v1`. Manager-dependent launch checks
+  use the same RPC and require Work Board 0.256.0 or later.
 - Saved profiles, strength cells, audit rows and settings stay for rollback.
   The project `catalogManagerThreadId` stays readable and grants nothing.
 

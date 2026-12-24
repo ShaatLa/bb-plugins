@@ -1,37 +1,48 @@
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
-import { expect, it } from "vitest";
-import { readLinkedProjectManager } from "./work-board";
+import { expect, it, vi } from "vitest";
+import { readLinkedProjectManager, requireCardParent, type WorkBoardCard } from "./work-board";
 
-it("reads the project manager only through one stable tracker link, a compatible Work Board and a live thread", async () => {
+const tracker = { id: "tracker_example", name: "Example", url: "/example" };
+const assigned = (id: string) => ({ status: "assigned", tracker, manager: { threadId: id } });
+
+it("uses the versioned manager RPC with the bb project and preserves unavailable reasons", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "spawn-gate" });
-  const link = { id: "tracker_example", linkedBbProjectId: "proj_example" };
-  const binding = (manager: string | null, projectId = link.id) => ({ projectId, values: { manager } });
-  const usual = { version: "0.169.0", links: (): unknown[] => [link], config: (): unknown => binding("thr_manager"), thread: {} };
-  let state: typeof usual = usual;
-  harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "work-board", enabled: true, version: state.version }] }));
-  harness.sdk.stub("plugins.callRpc", async ({ method }: { method: string }) => method === "listProjects" ? { projects: state.links() } : state.config());
-  harness.sdk.stub("threads.get", async () => makeThreadResponse({ id: "thr_manager", projectId: "proj_example", ...state.thread }));
-  const read = (change: Partial<typeof usual> = {}) => {
-    state = { ...usual, ...change };
-    return readLinkedProjectManager(bb.sdk, "proj_example", new AbortController().signal);
-  };
+  let response: unknown = assigned("thr_manager");
+  const rpc = vi.fn(async () => response);
+  harness.sdk.stub("plugins.callRpc", rpc);
+  const read = () => readLinkedProjectManager(bb.sdk, "proj_example", new AbortController().signal);
   try {
-    for (const version of ["0.169.0", "1.0.0"]) {
-      await expect(read({ version })).resolves.toMatchObject({ trackerId: link.id, target: { id: "thr_manager" } });
+    await expect(read()).resolves.toEqual(assigned("thr_manager"));
+    expect(rpc).toHaveBeenCalledWith(expect.objectContaining({ method: "projectManager.v1", input: { bbProjectId: "proj_example" } }));
+    response = assigned("thr_replacement");
+    await expect(read()).resolves.toEqual(assigned("thr_replacement"));
+    response = { status: "unavailable", reason: "manager_not_set", tracker };
+    await expect(read()).resolves.toEqual(response);
+    for (const invalid of [{ status: "assigned", tracker, manager: {} }, { status: "unavailable", reason: "unexpected", tracker }, null]) {
+      response = invalid;
+      await expect(read()).rejects.toThrow();
     }
-    const incompatible = /compatible project and manager reads/;
-    for (const version of ["0.168.9", "0.169.0-rc.1"]) await expect(read({ version })).rejects.toThrow(incompatible);
-    await expect(read({ links: () => [{ id: link.id }] })).rejects.toThrow(incompatible);
-    await expect(read({ config: () => ({ projectId: link.id, values: {} }) })).rejects.toThrow(incompatible);
-    await expect(read({ config: () => binding("thr_manager", "tracker_other") })).rejects.toThrow(incompatible);
-    await expect(read({ config: () => { throw new Error("transport failed"); } })).rejects.toThrow(incompatible);
-    await expect(read({ links: () => [] })).rejects.toThrow(/exactly one/);
-    await expect(read({ links: () => [link, { ...link, id: "tracker_other" }] })).rejects.toThrow(/exactly one/);
-    let reads = 0;
-    await expect(read({ links: () => [{ ...link, id: reads++ ? "tracker_other" : link.id }] })).rejects.toThrow(/tracker link changed/);
-    await expect(read({ config: () => binding(null) })).rejects.toThrow(/no project manager/);
-    for (const thread of [{ archivedAt: 1 }, { deletedAt: 1 }, { projectId: "proj_other" }]) {
-      await expect(read({ thread })).rejects.toThrow(/live thread in this BB project/);
+    harness.sdk.stub("plugins.callRpc", async () => { throw new Error("missing RPC"); });
+    await expect(read()).rejects.toThrow("missing RPC");
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+it("distinguishes an unavailable authority from a verified different manager", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "spawn-gate" });
+  const card = { task: { id: "task_example", key: "EXA-1" }, project: { id: tracker.id }, dependencies: { blockedBy: [] } } as WorkBoardCard;
+  let answer: unknown = assigned("thr_parent");
+  harness.sdk.stub("threads.get", async () => makeThreadResponse({ id: "thr_parent", projectId: "proj_example", parentThreadId: "thr_ancestor" }));
+  harness.sdk.stub("plugins.callRpc", async ({ method }: { method: string }) => method === "listTaskThreads" ? { taskThreads: [] } : answer);
+  const check = () => requireCardParent(bb.sdk, card, "proj_example", "thr_parent", new AbortController().signal);
+  try {
+    await expect(check()).resolves.toBeUndefined();
+    answer = assigned("thr_replacement");
+    await expect(check()).rejects.toMatchObject({ reasonCode: "card_parent_role_forbidden" });
+    answer = { status: "unavailable", reason: "manager_not_set", tracker };
+    await expect(check()).rejects.toMatchObject({ reasonCode: "card_parent_role_forbidden" });
+    for (const result of [{ status: "unavailable", reason: "manager_unverified", tracker }, { ...assigned("thr_parent"), tracker: { ...tracker, id: "tracker_other" } }, {}, null]) {
+      answer = result;
+      await expect(check()).rejects.toMatchObject({ reasonCode: "card_parent_role_unverified" });
     }
   } finally { await harness.lifecycle.dispose(); }
 });

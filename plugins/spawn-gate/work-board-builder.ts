@@ -1,7 +1,7 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { StartRefusal } from "./refusal";
-import { cardKey, parentAttachments, projectManager, readCard, readLinkedTracker, readRequiredWorkBoard, readWorkBoard, requireOpenCard, scriptCardSelectors, WorkBoardReadError } from "./work-board";
+import { cardKey, parentAttachments, readCard, readLinkedProjectManager, readLinkedTracker, readRequiredWorkBoard, readWorkBoard, requireOpenCard, scriptCardSelectors, WorkBoardReadError } from "./work-board";
 
 const scopeLine = /^Scope: plugins\/([a-z0-9][a-z0-9_-]*)\/?$/;
 const selectorRole = z.enum(["lead", "impl", "docs", "review", "check", "plan-review", "discovery", "planner", "critic"]);
@@ -15,10 +15,10 @@ export async function readBuilderAuthority(
   if (!selectorRole.safeParse(selectors.role).success) throw new StartRefusal("builder:unknown_role", "Choose lead, impl, docs, review, check, plan-review, discovery, planner or critic.");
   const unverified = () => new StartRefusal("card_parent_role_unverified", `${selectors.key}: Cannot verify the card parent's authority. Retry when Work Board is available.`, true);
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
-  const trackerId = await readLinkedTracker(bb.sdk, projectId, deadline).catch(() => { signal.throwIfAborted(); throw unverified(); });
   const card = await readWorkBoard(env, ["show", selectors.key, "--with-plan", "--json"], signal)
     .then(output => readCard(output, selectors.key, projectId));
-  if (!card.task.id || card.project.id !== trackerId) throw unverified();
+  if (!card.task.id || !card.project.id) throw unverified();
+  const trackerId = card.project.id;
   if (selectors.role === "lead") requireOpenCard(card);
   const lines = (card.task.description ?? "").split("\n").filter(line => line.startsWith("Scope:"));
   const match = lines.length === 1 && scopeLine.exec(lines[0].trimEnd());
@@ -37,13 +37,16 @@ export async function readBuilderAuthority(
   if (selectors.role === "lead" && attachments?.taskThreads.some(row => row.role === "lead" && !row.historicalLead)) {
     throw new StartRefusal("card_lead_occupied", `${card.task.key}: The card already has a lead.`);
   }
-  if (selectors.role !== "lead" && verified && rows?.[0]?.role === "lead" && !rows[0].historicalLead) parentAuthority = "lead";
-  else {
-    const manager = await bb.sdk.plugins.callRpc({ pluginId: "work-board", method: "config.get", input: { projectId: trackerId, key: "manager" }, outputSchema: projectManager, signal: deadline })
-      .then(value => projectManager.parse(value)).catch(() => null);
+  if (selectors.role !== "lead" && verified && rows?.[0]?.role === "lead" && !rows[0].historicalLead) {
+    const linked = await readLinkedTracker(bb.sdk, projectId, deadline).catch(() => { signal.throwIfAborted(); throw unverified(); });
+    if (linked !== trackerId) throw unverified();
+    parentAuthority = "lead";
+  } else {
+    const manager = await readLinkedProjectManager(bb.sdk, projectId, deadline).catch(() => null);
     signal.throwIfAborted();
-    if (!manager || manager.projectId !== trackerId) throw unverified();
-    if (manager.values.manager === parentThreadId) parentAuthority = "manager";
+    if (!manager || manager.tracker?.id !== trackerId) throw unverified();
+    if (manager.status === "assigned" && manager.manager.threadId === parentThreadId) parentAuthority = "manager";
+    else if (manager.status === "unavailable" && manager.reason !== "manager_not_set") throw unverified();
     else if (!verified) throw unverified();
     else throw new StartRefusal("card_parent_role_forbidden", `${card.task.key}: Only the current card Lead or project manager may launch a child.`);
   }

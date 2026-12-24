@@ -293,7 +293,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
           refreshBuilderAuthority = async () => {
             if (!callerThreadId || callerThreadId !== request.parentThreadId) throw new StartRefusal("card_parent_role_unverified", "The caller and parent must be the current linked tracker manager; CLI thread context is required.");
             const manager = await readLinkedProjectManager(bb.sdk, request.projectId, signal).catch(() => { throw new StartRefusal("card_parent_role_unverified", "Cannot verify the linked tracker and its live manager."); });
-            if (manager.target.id !== callerThreadId) throw new StartRefusal("card_parent_role_unverified", "Only the current linked tracker manager can start a manager successor.");
+            if (manager.status !== "assigned" || manager.manager.threadId !== callerThreadId) throw new StartRefusal("card_parent_role_unverified", "Only the current linked tracker manager can start a manager successor.");
           };
           await refreshBuilderAuthority();
         }

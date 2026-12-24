@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { readCatalogProjectManager } from "./work-board";
+import { readLinkedProjectManager } from "./work-board";
 
 type Resolution = { projectId: string; strength: string; providerId: string; familyKey: string; modelId: string; device?: string };
 type Notice = Resolution & { id: string; previous: string };
@@ -33,21 +33,22 @@ export function createFamilyNotices(bb: BbPluginApi, db: ReturnType<BbPluginApi[
     if (scanning || stop.signal.aborted) return;
     scanning = true;
     try {
-      const managers = new Map<string, ReturnType<typeof readCatalogProjectManager>>();
+      const managers = new Map<string, ReturnType<typeof readLinkedProjectManager>>();
       for (const row of pending.all()) {
         if (stop.signal.aborted) break;
         try {
           let manager = managers.get(row.projectId);
           if (!manager) {
-            manager = readCatalogProjectManager(bb.sdk, row.projectId, stop.signal);
+            manager = readLinkedProjectManager(bb.sdk, row.projectId, stop.signal);
             managers.set(row.projectId, manager);
           }
           const target = await manager;
+          if (target.status !== "assigned") continue;
           await bb.sdk.plugins.callRpc({
             pluginId: "agent-hub", method: "notice",
             outputSchema: receipt, signal: AbortSignal.any([stop.signal, AbortSignal.timeout(5_000)]),
             input: {
-              source: "spawn-gate", tickId: row.id, projectId: row.projectId, threadId: target.id,
+              source: "spawn-gate", tickId: row.id, projectId: row.projectId, threadId: target.manager.threadId,
               title: "Spawn Gate selected a new family version",
               markdown: `${row.providerId} / ${row.familyKey} (${row.strength}${row.device ? ` on ${row.device}` : ""}): ${row.previous} → ${row.modelId}.`,
             },
