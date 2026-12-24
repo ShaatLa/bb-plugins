@@ -50,6 +50,21 @@ it("shows nothing to start and the waiting count", async () => {
   fireEvent.pointerDown(screen.getByRole("button", { name: "Queue: nothing to start, 1 waiting" }), { button: 0, ctrlKey: false });
   expect(await screen.findByText(/Every card waits/)).toBeTruthy();
 });
+it("keeps the waiting count truncatable and the ready count separate while exposing the full queue description", () => {
+  state.queues = Array.from({ length: 5 }, (_, i) => ({ ...entry(i + 1), waiting: { reason: "auto_skipped", detail: "the card is paused" } }));
+  const view = render(<QueueMenu projectId="proj_example" />);
+  const waitingButton = screen.getByRole("button", { name: "Queue: nothing to start, 5 waiting" });
+  const waitingCount = within(waitingButton).getByText("5 waiting");
+  expect(waitingCount.parentElement?.className).toContain("truncate");
+  expect(waitingCount.parentElement?.className).toContain("min-w-0");
+  state.queues = [entry(1), entry(2)];
+  view.rerender(<QueueMenu projectId="proj_example" />);
+  const readyButton = screen.getByRole("button", { name: "Queue: next EXA-1 Card 1, 1 more cards" });
+  const readyCount = within(readyButton).getByText("+1");
+  expect(readyCount.className).toContain("shrink-0");
+  expect(readyCount.parentElement).toBe(readyButton);
+  expect(readyButton.className).toContain("min-w-16");
+});
 it("shows an empty queue without a waiting count", async () => {
   state.queues = [];
   render(<QueueMenu projectId="proj_example" />);
