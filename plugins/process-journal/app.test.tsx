@@ -71,9 +71,9 @@ const fixture = () => ({
   "config.get": vi.fn(() => ({ revision: 0, columns: null as BoardColumnDisplay[] | null })),
   list: vi.fn(page),
   digest: () => ({ applied: 1, kept: 0, reverted: 0, overdue: 1 }),
-  "proposal.detail": vi.fn(() => ({ ...row, nextBefore: null, links: [] as BoardLink[], managerReachable: true, measured: true, review,
+  "proposal.detail": vi.fn(() => ({ ...row, nextBefore: null, links: [] as BoardLink[], managerReachable: true, measured: true, measurementSpec: "current", review,
     events: [{ seq: 1, at: now, actor: managerId, kind: "measurement:manual", message: "Manual observation",
-      observation: { value: 0, note: "**Verified evidence**" }, unit: "misses" }] })),
+      observation: { value: 0, note: "**Verified evidence**" }, unit: "misses", measurementSpec: "current" }] })),
   "proposal.update": vi.fn(() => ({ ...proposal, managerId: other, revision: 5 })),
   "proposal.transition": vi.fn(() => ({ ...proposal, state: "kept" as const, revision: 6 })),
 });
@@ -116,8 +116,10 @@ it("opens the existing proposal URL as its own page with the entry, observations
   expect(failure.getByRole("heading", { name: "Process gap" })).toBeTruthy();
   const fix = within(screen.getByRole("region", { name: "Fix hypothesis" }));
   expect(fix.getByRole("heading", { name: "Rollback condition" })).toBeTruthy();
-  const metrics = within(screen.getByRole("region", { name: "Metric history" }));
-  expect(metrics.getAllByText("0 misses")).toHaveLength(2);
+  const metrics = within(screen.getByRole("region", { name: "Metric" }));
+  expect(metrics.getByText("misses")).toBeTruthy();
+  expect(metrics.getAllByRole("term").map(term => term.textContent)).toEqual(["Baseline", expect.stringMatching(/^Latest · /), "Target"]);
+  expect(metrics.getAllByRole("definition").map(value => value.textContent)).toEqual(["2", "0", "0"]);
   expect(metrics.getByText(/Verified evidence/)).toBeTruthy();
   const timeline = within(screen.getByRole("region", { name: "Timeline" }));
   expect(timeline.getByRole("textbox", { name: "Comment" })).toBeTruthy();
@@ -131,6 +133,49 @@ it("opens the existing proposal URL as its own page with the entry, observations
   await waitFor(() => expect(rpc["proposal.transition"]).toHaveBeenCalledWith(expect.objectContaining({
     proposalId: proposal.id, revision: 4, transition: { state: "kept", reason: "The metric met its target" },
   })));
+});
+
+it("leaves out the metric tiles that have no value", async () => {
+  const rpc = fixture();
+  const detail = rpc["proposal.detail"]();
+  rpc["proposal.detail"].mockReturnValue({ ...detail,
+    proposal: { ...proposal, metric: { definition: "Count misses", unit: "misses" } as Proposal["metric"] },
+    events: [{ ...detail.events[0]!, observation: { note: "Qualitative only" } as { value: number; note: string } }] });
+  const screen = renderSlot(app.navPanels[0], { subPath: `${projectId}/${proposal.id}` }, { experimental_rpcContract: rpcContract, rpc });
+  const metric = within(await screen.findByRole("region", { name: "Metric" }));
+  expect(metric.getByText("Qualitative only")).toBeTruthy();
+  expect(metric.queryAllByRole("term")).toHaveLength(0);
+});
+
+it("shows the latest value of the current metric only, also after an earlier metric is restored", async () => {
+  const rpc = fixture();
+  const detail = rpc["proposal.detail"]();
+  const at = (seq: number, measurementSpec: string, value: number) =>
+    ({ ...detail.events[0]!, seq, measurementSpec, observation: { value } as (typeof detail.events)[number]["observation"] });
+  // Metric A was measured, then B; the server says which one is current.
+  const events = [at(2, "b", 9), at(1, "a", 4)];
+  for (const [measured, measurementSpec, latest] of [[true, "b", "9"], [true, "a", "4"], [false, "c", undefined]] as const) {
+    rpc["proposal.detail"].mockReturnValue({ ...detail, measured, measurementSpec, events });
+    const screen = renderSlot(app.navPanels[0], { subPath: `${projectId}/${proposal.id}` }, { experimental_rpcContract: rpcContract, rpc });
+    const metric = within(await screen.findByRole("region", { name: "Metric" }));
+    expect(metric.getAllByRole("definition").map(node => node.textContent)).toEqual(latest ? ["2", latest, "0"] : ["2", "0"]);
+    cleanup();
+  }
+});
+
+it("reads an older page for the latest value without adding it to the Timeline", async () => {
+  const rpc = fixture();
+  const detail = rpc["proposal.detail"]();
+  const first = { ...detail, nextBefore: 7 as number | null,
+    events: [{ seq: 7, at: now, actor: managerId, kind: "comment", message: "Newer comment" } as (typeof detail.events)[number]] };
+  const second = { ...detail, nextBefore: null, events: [{ ...detail.events[0]!, seq: 1, message: "Old measurement" }] };
+  rpc["proposal.detail"].mockImplementation(((input: { before?: number }) => input.before === 7 ? second : first) as never);
+  const screen = renderSlot(app.navPanels[0], { subPath: `${projectId}/${proposal.id}` }, { experimental_rpcContract: rpcContract, rpc });
+  const metric = within(await screen.findByRole("region", { name: "Metric" }));
+  await waitFor(() => expect(metric.getAllByRole("term").map(term => term.textContent))
+    .toEqual(["Baseline", expect.stringMatching(/^Latest · /), "Target"]));
+  expect(screen.queryByText("Old measurement")).toBeNull();
+  expect(screen.getByRole("button", { name: "Older timeline entries" })).toBeTruthy();
 });
 
 it("shows short local evidence keys and keeps ordinary links and linked fixes working", async () => {
@@ -719,7 +764,7 @@ it.each(["proposed", "applied", "kept"] as const)("offers only the eligible date
   const rpc = fixture();
   const draft = { ...proposal, state, checkAt: null };
   rpc["proposal.detail"].mockImplementation(() => ({
-    ...row, proposal: draft, nextBefore: null, links: [], managerReachable: true, measured: false, review, events: [],
+    ...row, proposal: draft, nextBefore: null, links: [], managerReachable: true, measured: false, measurementSpec: "current", review, events: [],
   }));
   const screen = renderSlot(app.navPanels[0], { subPath: `${projectId}/${proposal.id}` }, { experimental_rpcContract: rpcContract, rpc });
   await screen.findByRole("heading", { name: proposal.title });

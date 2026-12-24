@@ -2,6 +2,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { Markdown, useRpc } from "@get-bb/plugin-sdk/app";
 import type { z } from "zod";
 import type { methods, Entry, rpcContract } from "./contract";
+import { tableBox } from "./controls";
 
 const labels = { title: "Entry title", failure: "Failure description", gap: "Process gap", links: "Entry links" };
 type Field = keyof typeof labels;
@@ -19,11 +20,11 @@ export function EntryDetail({ entry, date, renderLinks }: {
     <div className="space-y-1">
       <h4 className={`${body} font-medium`}>{entry.title}</h4>
       <h4 className="text-xs text-muted-foreground">{labels.failure}</h4>
-      <div className={body}><Markdown content={entry.failure} /></div>
+      <div className={`${tableBox} ${body}`}><Markdown content={entry.failure} /></div>
     </div>
     <div className="space-y-1 rounded-md bg-muted/45 p-3">
       <h4 className="font-medium">{labels.gap}</h4>
-      <div className={body}><Markdown content={entry.gap} /></div>
+      <div className={`${tableBox} ${body}`}><Markdown content={entry.gap} /></div>
     </div>
     {entry.links.length > 0 && <div className="space-y-1">
       <h4 className="font-medium">{labels.links}</h4>

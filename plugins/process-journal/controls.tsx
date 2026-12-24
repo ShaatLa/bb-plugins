@@ -9,6 +9,9 @@ declare const __BB_PLUGIN_ID__: string | undefined;
 
 const pickerTrigger = "inline-flex min-w-0 max-w-full items-center justify-between rounded-md border border-input bg-background text-sm font-normal text-foreground hover:bg-state-hover focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50";
 const compactPicker = "h-7 w-12 shrink-0 gap-1 px-1.5";
+// Markdown tables widen to the nearest `@container`, so every text block around `Markdown` is one.
+export const tableBox = "@container min-w-0 [&_table]:[overflow-wrap:normal]";
+
 export const overlayScope = {
   "data-bb-portaled-overlay": "",
   "data-bb-plugin-root": "",

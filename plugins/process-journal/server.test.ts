@@ -218,8 +218,9 @@ it("shares config, authenticated CLI attribution, persisted state and RPC reads"
     });
     expect(observed).toMatchObject({ exitCode: 0 });
     const observation = await harness.callRpc("proposal.detail", { projectId, proposalId: ref.proposalId }) as {
-      events: { seq: number; observation?: unknown }[];
+      events: { seq: number; observation?: unknown; measurementSpec?: string }[]; measurementSpec: string;
     };
+    expect(observation.measurementSpec).toBe(observation.events.find(event => event.observation)!.measurementSpec);
     reviewerArchived = false;
     expect(await cli("review-submit", {
       ...ref, revision: observed.body.revision, generation: 1, baseVersion: 0, submission: {

@@ -1,5 +1,6 @@
 import { experimental_Icon as Icon, Markdown } from "@get-bb/plugin-sdk/app";
 import type { Proposal, ReviewRound, ReviewStage, ReviewSummary } from "./contract";
+import { tableBox } from "./controls";
 
 const stageNames: Record<ReviewStage, string> = { hypothesis: "Hypothesis", result: "Result" };
 const labels: Record<ReviewRound["status"], string> = {
@@ -40,12 +41,12 @@ export function ReviewPanel({ className, summary, rounds, date }: {
           <span>{stageNames[stage]} v{round.version} · {labels[status]}</span>
           <Icon name="ChevronDown" aria-hidden className="size-3.5 shrink-0 text-muted-foreground motion-safe:transition-transform group-open:rotate-180" />
         </summary>
-        <div className="space-y-3 break-words border-t border-border-hairline p-3">
+        <div className={`${tableBox} space-y-3 break-words border-t border-border-hairline p-3`}>
           <Markdown className="text-xs text-muted-foreground [&_p]:m-0"
             content={`@thread:${round.submittedBy} submitted ${date(round.submittedAt)} · Reviewer @thread:${round.reviewerId}`} />
           {status === "pending" && round.delivery !== "sent" &&
             <p className="text-sm text-muted-foreground">Delivery · {round.delivery}</p>}
-          {round.feedback && <div className="rounded-md bg-muted/35 p-2.5">
+          {round.feedback && <div className={`${tableBox} rounded-md bg-muted/35 p-2.5`}>
             <p className="text-xs font-medium">
               Reviewer feedback{round.verdict && ` · ${labels[round.verdict]}`}{round.decidedAt && ` · ${date(round.decidedAt)}`}
             </p>
@@ -54,7 +55,7 @@ export function ReviewPanel({ className, summary, rounds, date }: {
           {round.snapshot.stage === "result" && <>
             <div><h4 className="font-medium">Conclusion</h4><Markdown content={round.snapshot.conclusion} /></div>
             <ul className="space-y-2">{round.snapshot.observations.map(observation => <li key={observation.seq}
-              className="rounded-md border border-border-hairline p-2">
+              className={`${tableBox} rounded-md border border-border-hairline p-2`}>
               <p className="text-xs text-muted-foreground">Observation #{observation.seq} · {date(observation.at)}</p>
               {observation.observation.value !== undefined && <p>{observation.observation.value} {observation.unit}</p>}
               {observation.observation.note && <Markdown content={observation.observation.note} />}

@@ -291,7 +291,7 @@ export default function plugin(bb: BbPluginApi) {
       const p = store.proposal(i.projectId, i.proposalId);
       return { proposal: p, entry: store.entry(i.projectId, p.entryId), ...store.events(i.projectId, p.id, i.before),
         links: store.links(i.projectId, p.id), managerReachable: await managerReachable(i.projectId, p.managerId),
-        measured: store.measured(p.projectId, p.id), review: store.reviews.summary(p), reviewRounds: store.reviews.rounds(p) };
+        measured: store.measured(p.projectId, p.id), measurementSpec: store.metricIdentity(p), review: store.reviews.summary(p), reviewRounds: store.reviews.rounds(p) };
     },
     list: (i: Input<"list">) => store.list(i),
     digest: (i: Input<"digest">) => store.digest(i.projectId, i.managerId),

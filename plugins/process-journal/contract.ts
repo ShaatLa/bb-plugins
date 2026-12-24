@@ -185,7 +185,7 @@ export const methods = {
   }), reviewRoundSchema),
   "proposal.detail": action(proposalRef.extend({ before: z.number().int().positive().optional() }), rows.extend({
     events: z.array(eventSchema), nextBefore: z.number().int().nullable(), links: z.array(boardLinkSchema),
-    managerReachable: z.boolean(), measured: z.boolean(),
+    managerReachable: z.boolean(), measured: z.boolean(), measurementSpec: z.string(),
     review: reviewSummarySchema.optional(), reviewRounds: z.array(reviewRoundSchema).optional(),
   })),
   list: action(scope.extend({ ...pagination, managerId: managerId.optional(), state: state.optional(),

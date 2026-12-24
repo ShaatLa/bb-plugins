@@ -577,7 +577,7 @@ export function createStore(db: Database, now: () => number = Date.now) {
   return {
     db, now, reviews, notices: createNoticeStore(db), config, configuredProjects, setConfig, boardDisplay, setBoardDisplay: setBoardDisplay.immediate, entry, findProposal, proposal, openProposals, linkedProposals, addEntry, insertProposal, incidentManager, requireCreator,
     updateEntry: updateEntry.immediate, entryHistory, reviewableTranslation, reviewTranslations: reviewTranslations.immediate,
-    update, reassignFromNotice, changeState, transition, measure, recordMeasurement, comment, measured, event, events, list, listEntries, digest,
+    update, reassignFromNotice, changeState, transition, measure, recordMeasurement, comment, measured, metricIdentity, event, events, list, listEntries, digest,
     links, saveLink, adjustCheck, waitingForHypothesis, queue, pending, inFlight, effect, claim, settle, discard, ack, acknowledged,
     run, saveRun, stageRun, finishRun, listRuns, scanSchedule,
   };

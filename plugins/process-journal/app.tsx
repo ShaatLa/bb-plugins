@@ -3,7 +3,7 @@ import { definePluginApp, experimental_Icon as Icon, experimental_useAppPanel, e
 import type { z } from "zod";
 import { boardDisplaySchema, type BoardColumnDisplay } from "./board-display-contract";
 import type { methods, rpcContract } from "./contract";
-import { JournalCheckbox, JournalSelect } from "./controls";
+import { JournalCheckbox, JournalSelect, tableBox } from "./controls";
 import { EntryDetail } from "./entry-detail";
 import { proposalMissingMessage } from "./errors";
 import { forgetPanelProposal, journalPanelTab, openJournalProposal, useJournalPanelReturn } from "./journal-panel";
@@ -28,7 +28,7 @@ const button = input + " hover:bg-muted disabled:opacity-50";
 const panel = "min-w-0 rounded-lg border border-border bg-card p-4";
 const detailPanel = `${panel} space-y-3 text-sm shadow-2xs @sm:p-5`;
 const detailHeading = "text-base font-semibold leading-snug";
-const detailText = "max-w-[72ch] leading-relaxed [overflow-wrap:anywhere]";
+const detailText = `${tableBox} max-w-[72ch] leading-relaxed [overflow-wrap:anywhere]`;
 const detailCallout = "space-y-1 rounded-md bg-muted/45 p-3";
 const control = "flex min-w-0 items-center gap-1.5 text-xs text-muted-foreground";
 const cardSurface = "min-w-0 rounded-lg border border-border bg-card px-3 py-2.5 text-sm shadow-2xs";
@@ -40,6 +40,10 @@ const message = (error: unknown) => error instanceof Error ? error.message : "Th
 const when = (at: number, zone: string) => new Intl.DateTimeFormat("en", {
   timeZone: zone, dateStyle: "medium", timeStyle: "short",
 }).format(at);
+// Events run newest first. Values of another metric stay in history.
+const latestValue = (events: Detail["events"], spec: string) =>
+  events.find(event => event.observation?.value !== undefined && event.measurementSpec === spec);
+const day = (at: number, zone: string) => new Intl.DateTimeFormat("en", { timeZone: zone, month: "short", day: "numeric" }).format(at);
 
 function EvidenceLinks({ links }: { links: string[] | undefined }) {
   if (!links?.length) return null;
@@ -491,6 +495,22 @@ function ProposalDetail({ project, id, columns, stamp, refresh, onResume }: {
     }, cause => { if (active) setLoadError({ message: message(cause), missing: missingProposal(cause) }); });
     return () => { active = false; };
   }, [rpc, project.id, id, stamp]);
+  // The latest value can sit behind newer Timeline entries: read older pages for it without showing them.
+  const [older, setOlder] = useState<Detail["events"][number]>();
+  useEffect(() => {
+    setOlder(undefined);
+    if (!detail?.measured || latestValue(detail.events, detail.measurementSpec)) return;
+    let active = true;
+    void (async () => {
+      for (let before = detail.nextBefore; active && before != null;) {
+        const page = await rpc.call("proposal.detail", { projectId: detail.proposal.projectId, proposalId: detail.proposal.id, before });
+        const found = latestValue(page.events, detail.measurementSpec);
+        if (found) { if (active) setOlder(found); return; }
+        before = page.nextBefore;
+      }
+    })().catch(cause => { if (active) setError(message(cause)); });
+    return () => { active = false; };
+  }, [rpc, detail]);
   const unavailable = Boolean(detail && !isOpen(detail.proposal.state)) || loadError?.missing === true;
   useEffect(() => {
     if (onResume && (detail || unavailable)) onResume(!unavailable);
@@ -511,6 +531,12 @@ function ProposalDetail({ project, id, columns, stamp, refresh, onResume }: {
   const edit = { ...ref, revision: p.revision };
   const timeline = [...detail.events, ...extra];
   const observations = timeline.filter(event => event.observation);
+  const latest = detail.measured ? latestValue(timeline, detail.measurementSpec) ?? older : undefined;
+  const tiles = [
+    { label: "Baseline", value: p.metric.baseline },
+    { label: latest && `Latest · ${day(latest.at, project.timeZone)}`, value: latest?.observation?.value, current: true },
+    { label: "Target", value: p.metric.target },
+  ].filter(tile => tile.value !== undefined);
   const names = new Map(project.managers.map(m => [m.id, m.name]));
   const date = (value: number) => when(value, project.timeZone);
   const close = (event: FormEvent) => {
@@ -550,51 +576,57 @@ function ProposalDetail({ project, id, columns, stamp, refresh, onResume }: {
     </p>}
     {error && <p role="alert" className="mt-2 text-sm text-destructive">{error}</p>}
 
-    <div className="grid min-w-0 items-start gap-3 @[48rem]:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
-      <div className="min-w-0 space-y-3">
-        <section className={detailPanel} aria-label="Process failure">
-          <h3 className={detailHeading}>Process failure</h3>
-          <EntryDetail key={entry.id} entry={entry} date={date}
-            renderLinks={links => <ProposalEvidenceLinks links={links} threadId={p.managerId} />} />
-        </section>
-        <section className={detailPanel} aria-label="Fix hypothesis">
-          <h3 className={detailHeading}>Fix hypothesis</h3>
-          <div className={detailText}><Markdown content={p.hypothesis} /></div>
-          <div className={detailCallout}>
-            <h4 className="font-medium">Rollback condition</h4>
-            <div className={detailText}><Markdown content={p.rollbackCondition} /></div>
-          </div>
-          <ProposalEvidenceLinks links={p.links} threadId={p.managerId} />
-          {detail.links.map(link => <div key={link.taskId} className="rounded-md border border-border-hairline p-2.5">
-            <WorkBoardTaskLink taskKey={link.key} threadId={p.managerId} /> · {link.status}{link.dueDate && ` · Due ${link.dueDate}`}
-            {link.conflict && <div className="mt-1 flex flex-wrap items-center gap-2 text-destructive">
-              Deadline conflict
-              <button className={button} disabled={busy} onClick={() => void mutate(() =>
-                rpc.call("fix.resolveDeadline", { ...edit, taskId: link.taskId, prefer: "journal" }))}>Use journal date</button>
-              <button className={button} disabled={busy || !link.dueDate} onClick={() => void mutate(() =>
-                rpc.call("fix.resolveDeadline", { ...edit, taskId: link.taskId, prefer: "card" }))}>Use card date</button>
-            </div>}
-          </div>)}
-        </section>
+    <section className={detailPanel} aria-label="Metric">
+      <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
+        <h3 className={detailHeading}>Metric</h3>
+        {p.metric.unit && <span className="min-w-0 break-words text-xs text-muted-foreground">{p.metric.unit}</span>}
       </div>
-      <section className={detailPanel} aria-label="Metric history">
-        <h3 className={detailHeading}>Metric history</h3>
-        <div className={detailText}><Markdown content={p.metric.definition} /></div>
-        {(p.metric.baseline !== undefined || p.metric.target !== undefined) && <dl className="grid grid-cols-2 gap-2">
-          {([["baseline", "Baseline"], ["target", "Target"]] as const).map(([key, label]) => <div className="min-w-0 rounded-md border border-border-hairline bg-muted/35 p-2.5" key={key}>
-            <dt className="text-xs text-muted-foreground">{label}</dt>
-            <dd className="break-words text-base font-semibold tabular-nums">
-              {p.metric[key] ?? "Unset"} {p.metric[key] !== undefined && p.metric.unit}
-            </dd>
-          </div>)}
-        </dl>}
-        {!observations.length ? <p className="text-muted-foreground">No observations on this page.</p> :
-          <ul className="space-y-2">{observations.map(event => <li key={event.seq} className={`${detailText} rounded-md border border-border-hairline p-2.5`}>
-            <p className="text-xs text-muted-foreground">Observation #{event.seq} · {date(event.at)} · {event.message}</p>
-            {event.observation?.value !== undefined && <strong>{event.observation.value} {event.unit}</strong>}
-            {event.observation?.note && <Markdown content={event.observation.note} />}
-            <EvidenceLinks links={event.observation?.evidence} />
-          </li>)}</ul>}
+      {tiles.length > 0 && <dl className="grid auto-cols-fr grid-flow-col gap-2">
+        {tiles.map(tile => <div key={tile.label} className={`min-w-0 rounded-md border p-2.5 ${tile.current ? "border-primary bg-card" : "border-border-hairline bg-muted/35"}`}>
+          <dt className="text-xs text-muted-foreground">{tile.label}</dt>
+          <dd className="break-words text-xl font-semibold tabular-nums">{tile.value}</dd>
+        </div>)}
+      </dl>}
+      <div className={`${detailText} text-muted-foreground`}><Markdown content={p.metric.definition} /></div>
+      <h4 className="font-medium">Observations</h4>
+      {!observations.length ? <p className="text-muted-foreground">No observations on this page.</p> :
+        <ul className="space-y-3">{observations.map(event => <li key={event.seq}
+          className={`${tableBox} space-y-1 border-t border-border-hairline pt-3 leading-relaxed [overflow-wrap:anywhere] [&_p]:max-w-[72ch]`}>
+          <div className="flex items-baseline justify-between gap-3 text-xs text-muted-foreground">
+            <p>{date(event.at)} · {event.message}</p>
+            <span>#{event.seq}</span>
+          </div>
+          {event.observation?.value !== undefined && <strong className="block">
+            {event.observation.value}{event.unit !== p.metric.unit && ` ${event.unit ?? ""}`}
+          </strong>}
+          {event.observation?.note && <Markdown content={event.observation.note} />}
+          <EvidenceLinks links={event.observation?.evidence} />
+        </li>)}</ul>}
+    </section>
+    <div className="grid min-w-0 items-start gap-3 @[48rem]:grid-cols-2">
+      <section className={detailPanel} aria-label="Process failure">
+        <h3 className={detailHeading}>Process failure</h3>
+        <EntryDetail key={entry.id} entry={entry} date={date}
+          renderLinks={links => <ProposalEvidenceLinks links={links} threadId={p.managerId} />} />
+      </section>
+      <section className={detailPanel} aria-label="Fix hypothesis">
+        <h3 className={detailHeading}>Fix hypothesis</h3>
+        <div className={detailText}><Markdown content={p.hypothesis} /></div>
+        <div className={detailCallout}>
+          <h4 className="font-medium">Rollback condition</h4>
+          <div className={detailText}><Markdown content={p.rollbackCondition} /></div>
+        </div>
+        <ProposalEvidenceLinks links={p.links} threadId={p.managerId} />
+        {detail.links.map(link => <div key={link.taskId} className="rounded-md border border-border-hairline p-2.5">
+          <WorkBoardTaskLink taskKey={link.key} threadId={p.managerId} /> · {link.status}{link.dueDate && ` · Due ${link.dueDate}`}
+          {link.conflict && <div className="mt-1 flex flex-wrap items-center gap-2 text-destructive">
+            Deadline conflict
+            <button className={button} disabled={busy} onClick={() => void mutate(() =>
+              rpc.call("fix.resolveDeadline", { ...edit, taskId: link.taskId, prefer: "journal" }))}>Use journal date</button>
+            <button className={button} disabled={busy || !link.dueDate} onClick={() => void mutate(() =>
+              rpc.call("fix.resolveDeadline", { ...edit, taskId: link.taskId, prefer: "card" }))}>Use card date</button>
+          </div>}
+        </div>)}
       </section>
     </div>
     {detail.review && <ReviewPanel className={detailPanel} summary={detail.review} rounds={detail.reviewRounds ?? []} date={date} />}
