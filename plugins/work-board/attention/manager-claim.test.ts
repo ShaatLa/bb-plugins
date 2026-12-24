@@ -34,7 +34,8 @@ function fixture(old: string | null = OLD) {
   const audit = () => db.prepare("SELECT * FROM attention_manager_claims ORDER BY revision").all();
   const settings = () => harness.callRpc("getAttentionSettings", { projectId: tracker.id });
   const revert = (claimId: unknown) => harness.callRpc("revertAttentionManagerClaim", { projectId: tracker.id, claimId });
-  return { bb, harness, db, tracker, store, thread, read, notice, setManager, tool, claim, config, audit, settings, revert };
+  const publicManager = () => harness.callRpc("projectManager.v1", { bbProjectId: PROJECT });
+  return { bb, harness, db, tracker, store, thread, read, notice, setManager, tool, claim, config, audit, settings, revert, publicManager };
 }
 
 const refused = { isError: true };
@@ -242,4 +243,31 @@ it("does not revive a manager DoD grant after a claim and owner revert", async (
   const claimId = (f.audit()[0] as { id: string }).id;
   await f.revert(claimId);
   await expect(f.harness.callRpc("dodSetChecked", { key: task.id, id: item, checked: true, detail, authorization })).rejects.toThrow();
+});
+
+it("shows a self-assignment and its revert in the public manager read", async () => {
+  const f = fixture();
+  f.read.mockImplementation(async ({ threadId }) => f.thread(threadId, { archivedAt: threadId === OLD ? 1 : null }));
+  const archived = { status: "unavailable", reason: "manager_archived" };
+  expect(await f.publicManager()).toMatchObject(archived);
+  expect(await f.claim()).toMatch(assigned);
+  expect(await f.publicManager()).toMatchObject({ status: "assigned", manager: { threadId: NEW } });
+  await f.revert((f.audit()[0] as { id: string }).id);
+  expect(await f.publicManager()).toMatchObject(archived);
+});
+
+it("keeps no deletion evidence and writes nothing on a public manager read", async () => {
+  const f = fixture();
+  f.read.mockImplementationOnce(async () => f.thread(OLD, { deletedAt: 1 }));
+  const changes = () => (f.db.prepare("SELECT total_changes() AS n").get() as { n: number }).n;
+  const before = changes();
+  expect(await f.publicManager()).toMatchObject({ status: "unavailable", reason: "manager_deleted" });
+  expect(changes()).toBe(before);
+  f.read.mockImplementation(async ({ threadId }) => {
+    if (threadId === OLD) throw new Error("Timed out");
+    return f.thread(threadId);
+  });
+  expect(await f.settings()).toMatchObject({ managerLookup: { status: "unavailable" } });
+  expect(await f.claim()).toMatchObject(refused);
+  expect(f.audit()).toEqual([]);
 });

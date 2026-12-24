@@ -1,5 +1,6 @@
-import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
-import { describe, expect, it } from "vitest";
+import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createStore, registerTasksApi } from "../api";
 import { createTasksStore } from "../db";
 import { THREAD_BOARD_COLUMN_CARDS, threadBoard, threadTasks } from ".";
 
@@ -80,5 +81,99 @@ describe("public threadBoard", () => {
     expect(backlog.total).toBe(THREAD_BOARD_COLUMN_CARDS + 5);
     expect(backlog.cards).toHaveLength(THREAD_BOARD_COLUMN_CARDS + 1);
     expect(backlog.cards.at(-1)).toMatchObject({ key: tasks.at(-1)!.key, mine: true });
+  });
+});
+
+const disposers: (() => Promise<void>)[] = [];
+afterEach(async () => { await Promise.all(disposers.splice(0).map((dispose) => dispose())); });
+
+const BB_PROJECT = "proj_example";
+const MANAGER = "thr_example";
+type ThreadFields = Parameters<typeof makeThreadResponse>[0];
+
+function managerFixture({ manager = MANAGER, linked = 1 }: { manager?: string | null; linked?: number } = {}) {
+  const thread = (id: string, fields: ThreadFields = {}) => makeThreadResponse({ id, projectId: BB_PROJECT, ...fields });
+  const read = vi.fn(async ({ threadId }: { threadId: string }) => thread(threadId));
+  const { bb, harness } = createFakePluginHost({ pluginId: "work-board", sdk: { threads: { get: read } } as never });
+  const store = createStore(bb);
+  registerTasksApi(bb, store);
+  disposers.push(() => harness.dispose());
+  const trackers = Array.from({ length: linked }, (_, i) =>
+    store.tasks.createProject({ name: `Example ${i}`, prefix: `EX${"AB"[i]}`, color: "blue", linkedBbProjectId: BB_PROJECT }));
+  const setManager = (next: string | null) => harness.callRpc("updateAttentionManager", { projectId: trackers[0]!.id, manager: next });
+  if (manager && trackers[0]) bb.storage.database().prepare("INSERT INTO attention_manager(tracker_id, manager) VALUES (?, ?)").run(trackers[0].id, manager);
+  const ask = (input: unknown = { bbProjectId: BB_PROJECT }) => harness.callRpc("projectManager.v1", input as never);
+  const tracker = trackers[0] && { id: trackers[0].id, name: "Example 0", url: `/plugins/work-board/work-board/${trackers[0].id}?view=board` };
+  return { store, thread, read, setManager, ask, tracker };
+}
+
+describe("public projectManager.v1", () => {
+  it("names the manager of the linked tracker", async () => {
+    const f = managerFixture();
+    expect(await f.ask()).toEqual({ status: "assigned", tracker: f.tracker, manager: { threadId: MANAGER } });
+  });
+
+  it.each([
+    ["tracker_not_linked", { linked: 0 }],
+    ["tracker_ambiguous", { linked: 2 }],
+    ["manager_not_set", { manager: null }],
+  ] as const)("answers %s without a host read", async (reason, setup) => {
+    const f = managerFixture(setup);
+    expect(await f.ask()).toEqual({ status: "unavailable", reason, tracker: reason === "manager_not_set" ? f.tracker : null });
+    expect(f.read).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["manager_archived", "an archived session", { archivedAt: 1 }],
+    ["manager_deleted", "a deleted session", { deletedAt: 1 }],
+    ["manager_deleted", "a missing session", Object.assign(new Error("Missing session"), { code: "thread_not_found" })],
+    ["manager_other_project", "a session of another project", { projectId: "proj_other" }],
+    ["manager_other_project", "a stopping session of another project", { projectId: "proj_other", status: "stopping" }],
+    ["manager_unverified", "a failed read", new Error("Timed out")],
+    ["manager_unverified", "another thread", { id: "thr_other" }],
+  ] as const)("answers %s for %s", async (reason, _case, result) => {
+    const f = managerFixture();
+    f.read.mockImplementation(async () => {
+      if (result instanceof Error) throw result;
+      return f.thread(MANAGER, result);
+    });
+    expect(await f.ask()).toEqual({ status: "unavailable", reason, tracker: f.tracker });
+  });
+
+  it.each([
+    ["stopping", { status: "stopping" }],
+    ["side-chat", { originKind: "fork", originPluginId: "side-chat", visibility: "hidden" }],
+  ] as const)("keeps the seat of a %s session of the project", async (_case, fields) => {
+    const f = managerFixture();
+    f.read.mockImplementation(async () => f.thread(MANAGER, fields));
+    expect(await f.ask()).toMatchObject({ status: "assigned", manager: { threadId: MANAGER } });
+  });
+
+  it("follows the owner's change of manager", async () => {
+    const f = managerFixture();
+    await f.setManager("thr_successor");
+    expect(await f.ask()).toMatchObject({ status: "assigned", manager: { threadId: "thr_successor" } });
+    await f.setManager(null);
+    expect(await f.ask()).toMatchObject({ status: "unavailable", reason: "manager_not_set" });
+  });
+
+  it.each(["another manager is assigned", "the tracker is relinked"] as const)("does not name the old manager when %s during the read", async (change) => {
+    const f = managerFixture();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    f.read.mockImplementation(async ({ threadId }) => { await gate; return f.thread(threadId); });
+    const pending = f.ask();
+    await vi.waitFor(() => expect(f.read).toHaveBeenCalled());
+    if (change === "another manager is assigned") await f.setManager("thr_successor");
+    else f.store.tasks.updateProject(f.tracker!.id, { linkedBbProjectId: "proj_relinked" });
+    release();
+    expect(await pending).toEqual({ status: "unavailable", reason: "manager_unverified", tracker: f.tracker });
+  });
+
+  it("rejects an unknown field and a malformed id", async () => {
+    const f = managerFixture();
+    await expect(f.ask({ bbProjectId: BB_PROJECT, extra: true })).rejects.toThrow();
+    await expect(f.ask({ bbProjectId: "example" })).rejects.toThrow();
+    expect(f.read).not.toHaveBeenCalled();
   });
 });

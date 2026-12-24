@@ -17,6 +17,32 @@ const publicStatus = z.object({
   cssColor: z.string(),
 });
 
+const trackerRef = z.object({ id: z.string(), name: z.string(), url: z.string() });
+
+/** Why `projectManager.v1` names no manager. A new reason is a new `.v2` method. */
+const projectManagerReason = z.enum([
+  "tracker_not_linked",
+  "tracker_ambiguous",
+  "manager_not_set",
+  "manager_archived",
+  "manager_deleted",
+  "manager_other_project",
+  /** The check did not settle: try again. This is not a vacancy. */
+  "manager_unverified",
+]);
+export type ProjectManagerReason = z.infer<typeof projectManagerReason>;
+
+const projectManagerAnswer = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("assigned"), tracker: trackerRef, manager: z.object({ threadId: z.string() }) }),
+  z.object({
+    status: z.literal("unavailable"),
+    reason: projectManagerReason,
+    /** null for `tracker_not_linked` and `tracker_ambiguous`. */
+    tracker: trackerRef.nullable(),
+  }),
+]);
+export type ProjectManagerAnswer = z.infer<typeof projectManagerAnswer>;
+
 export const publicRpcContract = defineRpcContract({
   listReportTypes: tasksRpcContract.listReportTypes,
   getDecisionContext: { input: z.object({ taskId: z.string() }).strict(), output: decisionContextSchema },
@@ -24,7 +50,7 @@ export const publicRpcContract = defineRpcContract({
     input: z.object({ threadId: z.string().regex(/^thr_[A-Za-z0-9_-]+$/) }),
     output: z.object({
       /** The Work Board project linked to the thread's bb project; null when none is. */
-      project: z.object({ id: z.string(), name: z.string(), url: z.string() }).nullable(),
+      project: trackerRef.nullable(),
       columns: z.array(
         z.object({
           status: publicStatus,
@@ -44,6 +70,11 @@ export const publicRpcContract = defineRpcContract({
         }),
       ),
     }),
+  },
+  /** The manager of the tracker linked to a bb project. The version is in the name: incompatible changes get a new method. */
+  "projectManager.v1": {
+    input: z.object({ bbProjectId: z.string().regex(/^proj_[A-Za-z0-9_-]+$/) }).strict(),
+    output: projectManagerAnswer,
   },
   threadTasks: {
     input: z.object({ threadId: z.string().regex(/^thr_[A-Za-z0-9_-]+$/) }),
