@@ -238,4 +238,7 @@ test("a slow CI investigation asks for timing analysis rather than failure class
   expect(prompt).toContain("Compare run durations, job execution times and runner waits");
   expect(prompt).toContain("ci_dashboard_metrics ref=slow_ci:example");
   expect(prompt).not.toContain("--log-failed");
+  expect(prompt).not.toContain("Runs checked:");
+  expect(prompt).not.toContain("Code looks broken:");
+  expect(prompt).not.toContain("Timing comparison unavailable");
 });

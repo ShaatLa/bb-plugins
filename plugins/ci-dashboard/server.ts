@@ -31,7 +31,7 @@ import { buildSignals, shouldPush, sortSignals, summarizeAnalysis } from "./ci-s
 import { compactSignalsRow, handledSchema, investigateInputSchema, investigateOutputSchema, navigationBadgeOutputSchema, problemActionInputSchema, problemActionOutputSchema, repositorySignalsSchema, signalsInputSchema, signalsOutputSchema, SIGNALS_CHANGED, type Handled, type SignalsChanged, type SignalsOutput } from "./ci-signals-contract";
 import { buildProblems, problemContext, seedPrompt, withoutBenignAlerts } from "./ci-problems";
 import { alertStreak, summarizeCi, type CiInsights, type Run } from "./ci-insights";
-import { slowTimingNotice, deploymentMode, acceptEvents, attachPrHeads, confirmRemovals, deployRunOutcome, defaultRedEvents, deploymentEvents, dispatch, emptyGlobal, emptyRepoState, enabledEvents, globalStateSchema, isThreadId, massCancelEvent, observerThreadsSchema, OBSERVER_TYPE_LABELS, OBSERVER_TYPES, parseObserverThreads, queueRemovalEvents, REJECTED, repoStateSchema, runnerLossEvents, stallEvent, subscriptionNotice, fit, syncGlobal, type ObserverEvent, type ObserverGlobal, type Rendered } from "./ci-observer";
+import { slowTimingEvidence, slowTimingNotice, deploymentMode, acceptEvents, attachPrHeads, confirmRemovals, deployRunOutcome, defaultRedEvents, deploymentEvents, dispatch, emptyGlobal, emptyRepoState, enabledEvents, globalStateSchema, isThreadId, massCancelEvent, observerThreadsSchema, OBSERVER_TYPE_LABELS, OBSERVER_TYPES, parseObserverThreads, queueRemovalEvents, REJECTED, repoStateSchema, runnerLossEvents, stallEvent, subscriptionNotice, fit, syncGlobal, type ObserverEvent, type ObserverGlobal, type Rendered } from "./ci-observer";
 
 const dashboardSchema = z.object({
   repositories: z.array(metricsSchema.extend({ projectName: z.string().nullable() })),
@@ -1299,11 +1299,19 @@ export default async function plugin(bb: BbPluginApi) {
       if (!problem) throw new Error("This problem is no longer open. Re-read ci_dashboard_metrics view=problems and use a current problems[].id.");
       // Built from what is already in memory: investigating makes no GitHub requests.
       const backfill = rt.backfill?.status, stored = readHistory(repo, configuration(values));
+      const timing = id.startsWith("slow_ci:") ? timingRows(repo).find((row) => row.episode === id) : undefined;
+      let timingComparison: string[] | undefined = timing ? ["Timing comparison unavailable (stored history is missing)."] : undefined;
+      if (timing && stored && timing.value !== null && timing.minutes !== null) {
+        const current = timingWindow(stored.records.runs, timing.workflow_id, timing.event);
+        const old = timingWindow(stored.records.runs, timing.workflow_id, timing.event, Date.now() - 7 * 86_400_000);
+        const jobs = jobStore.listJobs({ repository: repo, since: "0000", until: "9999" });
+        timingComparison = slowTimingEvidence({ metric: timing.metric, value: timing.value, minutes: timing.minutes, previous: old.length === 20 ? timingValue(old, timing.metric) : null, currentCount: current.length, previousCount: old.length, evidence: timingEvidence(current, old, jobs) });
+      }
       const prompt = seedPrompt(repo, problem, problemContext(problem, {
         repository: repo, classified: rt.analysis?.classified ?? [], reruns: rt.analysis?.reruns ?? [], massCancels: rt.analysis?.massCancels ?? [], pools: rt.pools, alerts: rt.alerts ?? [],
         defaultBranch: rt.defaultBranch, backfill: backfill && { remaining: backfill.remaining, failed: backfill.failed, pausedUntil: backfill.pausedUntil ? new Date(backfill.pausedUntil).toISOString() : null },
         coverage: rt.view?.backfill.coveredSince ?? null, analysisAt: rt.analysis?.at ?? null, polledAt: rt.polledAt, now: Date.now(),
-        runs: stored?.records.runs, deployments: stored?.records.deployments, liveJobs: rt.liveJobs, windowDays: values.jobHistoryDays, notes: values.investigateNotes, actors: actorNames(values),
+        runs: stored?.records.runs, deployments: stored?.records.deployments, liveJobs: rt.liveJobs, windowDays: values.jobHistoryDays, notes: values.investigateNotes, actors: actorNames(values), timingEvidence: timingComparison,
         refs: relatedRefs(problem, { classified: rt.analysis?.classified ?? [], massCancels: rt.analysis?.massCancels ?? [], pools: rt.pools, alerts: rt.alerts ?? [], runs: stored?.records.runs }, 8),
       }), bb.pluginId);
       let target = threadId;

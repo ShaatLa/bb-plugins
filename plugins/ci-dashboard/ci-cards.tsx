@@ -133,14 +133,15 @@ function TimingLimit({ repository, workflowId, event, onStatus }: { repository: 
   const rpc = useRpc<typeof rpcContract>(), rpcRef = useRef(rpc); rpcRef.current = rpc;
   const [status, setStatus] = useState<TimingStatus | null>(null);
   const [input, setInput] = useState(""), [error, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const sequence = useRef(0), editing = useRef(false), mounted = useRef(true), onStatusRef = useRef(onStatus); onStatusRef.current = onStatus;
   const selector = { repository, workflowId, event };
   const refresh = useCallback(() => {
     const request = ++sequence.current;
     void rpcRef.current.call("timingLimit", { repository, workflowId, event }).then((result) => {
       if (!mounted.current || request !== sequence.current) return;
-      setStatus(result); onStatusRef.current(result); if (!editing.current) setInput(result.minutes === null ? "" : String(result.minutes));
-    }).catch(() => { if (mounted.current && request === sequence.current) setError("Could not load the timing limit."); });
+      setLoadError(null); setStatus(result); onStatusRef.current(result); if (!editing.current) setInput(result.minutes === null ? "" : String(result.minutes));
+    }).catch(() => { if (mounted.current && request === sequence.current) setLoadError("Could not load the timing limit."); });
   }, [repository, workflowId, event]);
   useEffect(() => { mounted.current = true; refresh(); return () => { mounted.current = false; sequence.current++; }; }, [refresh]);
   useRealtime(SIGNALS_CHANGED, useCallback((payload: unknown) => {
@@ -157,12 +158,13 @@ function TimingLimit({ repository, workflowId, event, onStatus }: { repository: 
     editing.current = false; setError(null);
     if (value !== status?.minutes) void save({ key: "minutes", value });
   };
-  if (!status) return <p className="text-xs text-muted-foreground">Loading timing limit…{error && ` ${error}`}</p>;
+  if (!status) return <p className="text-xs text-muted-foreground">Loading timing limit…{loadError && ` ${loadError}`}</p>;
   return <section aria-label="CI timing limit" className="space-y-2 border-t border-border pt-3">
     <div className="flex flex-wrap items-center gap-2 text-sm"><span>Alert when</span><Select value={status.metric} onValueChange={(value) => void save({ key: "metric", value: value as TimingStatus["metric"] })}>
       <SelectTrigger aria-label="Limit metric" className="h-8 w-auto gap-2"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="median">median</SelectItem><SelectItem value="average">average</SelectItem><SelectItem value="p95">P95</SelectItem></SelectContent></Select>
-      <span>of the last 20 runs is over</span><Input aria-label="Limit in minutes" placeholder="off" className="w-20 text-right" inputMode="decimal" value={input} onFocus={() => { editing.current = true; }} onChange={(e) => { editing.current = true; setInput(e.target.value); }} onBlur={saveMinutes} onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }} /> <span>min</span></div>
+      <span>of the last 20 runs is over</span><Input aria-label="Limit in minutes" placeholder="off" className="h-8 w-20 text-right" inputMode="decimal" value={input} onFocus={() => { editing.current = true; }} onChange={(e) => { editing.current = true; setInput(e.target.value); }} onBlur={saveMinutes} onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }} /> <span>min</span></div>
     <p className={`text-xs ${status.since ? "text-warning-text" : "text-muted-foreground"}`}>{status.minutes === null ? `Now ${elapsed(status.value)}. Enter a limit to get an alert.` : status.count < 20 ? `Waiting for 20 timed successful runs (${status.count}/20).` : status.since && status.value !== null && status.value > status.minutes * 60_000 ? `Now ${elapsed(status.value)}, over the limit since ${timingDate(status.since)}.${status.notified ? " The manager was notified." : ""}` : status.since ? `Now ${elapsed(status.value)}, within the limit; the incident remains open while awaiting recovery.` : `Now ${elapsed(status.value)}, within the limit.`}</p>
+    {loadError && <p role="alert" className="text-xs text-destructive-text">{loadError}</p>}
     {error && <p role="alert" className="text-xs text-destructive-text">{error}</p>}
   </section>;
 }

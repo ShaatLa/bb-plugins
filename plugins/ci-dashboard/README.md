@@ -148,9 +148,22 @@ Use the native **ci_dashboard_metrics** tool to read CI data. For example:
 
 Omit repository for all configured dashboard repositories; a `ref` drill-down requires `repository` when several are configured (for example `{"repository":"acme/app","ref":"job:123"}`). Selection defaults to seven days and accepts the same presets or inclusive UTC custom dates as the UI, limited to the past year. Cached local snapshots are returned immediately when available, even if stale; you must inspect source, updatedAt, ageSeconds, stale and pending before drawing conclusions. Set refresh to true for a forced GitHub collection in `view=summary`; other views ignore refresh and selection. A cold range also collects automatically and can take time. The report includes pass rate, CI history errors, conclusion counts, default-branch/PR health, workflow failure signals, elapsed timing statistics in milliseconds and slow-run IDs. Diagnostic IDs link to https://github.com/OWNER/REPO/actions/runs/ID or /actions/workflows/ID. Unavailable/partial data stays explicitly unavailable; it is never converted to a passing result. Cancelled/skipped are excluded from pass rates; timing statistics use successful runs only (timing.basis = success). Timing caveats are the same as in the UI. When a refresh could not finish inside the background GitHub budget, the report says why: `stale` is also true for a `quality.state` of `degraded` (windows read before their fresh bound, sources carried from the last complete load with their `asOf` time, unverified draft candidates) and while `refresh.state` is `waiting` or `catching-up`; `staleReason`, `quality` and `refresh` (state, reason, until, windows read of total) name the cause: `staleReason` carries the snapshot's age and the instant of the next attempt, and the reason is a budget pause (`live-headroom`, `hourly-cap`, `capacity` when one unit of work can never fit), a failed attempt (`error:http`, `error:pagination`, `error:parse`, `error:network`) or the catch-up of a first history. Buckets of a carried source after its `asOf` are null, never zero.
 
-The read-only `ci` RPC is discoverable via `bb plugin rpc inspect ci-dashboard ci`. It accepts the same JSON input and can be called by other plugins or agents with `bb plugin rpc call ci-dashboard ci --input-file query.json --json`. No custom CLI is required. This interface does not dispatch deployments or expose authorization tokens, settings, raw commit history or unused API payloads. Existing UI RPC methods remain private to discovery.
+The read-only `ci` RPC is discoverable via `bb plugin rpc inspect ci-dashboard ci`. It accepts the same JSON input and can be called by other plugins or agents with `bb plugin rpc call ci-dashboard ci --input-file query.json --json`. This interface does not dispatch deployments or expose authorization tokens, settings, raw commit history or unused API payloads. Existing UI RPC methods remain private to discovery.
 
 New native tools become available when BB next constructs the provider session; an existing agent can use the CLI/RPC immediately after reload.
+
+## CI timing limits
+
+The CI run timings card can alert on the median, average or P95 of the latest 20 timed successful runs for a specific workflow and event. A blank limit turns the alert off. A breach opens a CI health problem and informs the repository's observers; weekly reminders continue while it exceeds the limit unless dismissed. The incident closes once the value falls to 90% of the limit or lower. Comparison with a week earlier and job and runner-wait evidence use stored data and may be partial.
+
+Agents can read or change one field at a time, for example:
+
+```sh
+bb ci-dashboard config get metric --repository owner/repo --workflow 42 --event push
+bb ci-dashboard config set minutes 12 --repository owner/repo --workflow 42 --event push
+```
+
+The keys are `metric` (`median`, `average`, `p95`) and `minutes` (a positive number or `null` to turn the limit off). The `config.get` and `config.set` RPCs accept `repository`, numeric `workflowId`, `event` and `key`; `config.set` also accepts `value`.
 
 ## Job-level signals (0.2.0)
 

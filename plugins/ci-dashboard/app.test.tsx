@@ -1867,6 +1867,32 @@ test("timing limit keeps the new workflow intact when an earlier save finishes",
   } finally { slot.lifecycle.unmount(); }
 });
 
+test("timing limit clears a failed read after a successful refresh without clearing input errors", async () => {
+  localStorage.setItem("ci-dashboard:ci-filter", JSON.stringify({ "acme/widgets": { workflow: 1, event: "push" } }));
+  const started = "2026-10-20T00:00:00Z";
+  const ciInsights = summarizeCi([{ id: 1, workflow_id: 1, name: "CI", head_branch: "main", event: "push", conclusion: "success", created_at: started, run_started_at: started, updated_at: "2026-10-20T00:10:00Z" }], "main");
+  let fails = true;
+  const slot = renderSlot(app.navPanels[0], { subPath: "" }, { rpc: { snapshot: () => null, metrics: () => ({ ...data, repositories: [{ ...repo, ciInsights, trends: trendsFor(ciInsights) }] }), timingLimit: () => { if (fails) throw new Error("offline"); return { metric: "median", minutes: 12, count: 20, value: 600_000, since: null, notified: false }; } }, settings: {} });
+  try {
+    const card = await slot.findByRole("region", { name: "CI run timings" });
+    await waitFor(() => expect(card.textContent).toContain("Could not load the timing limit."));
+    fails = false;
+    await slot.behavior.emitRealtime("signals-changed", { repository: "acme/widgets" });
+    const input = await within(card).findByRole("textbox", { name: "Limit in minutes" });
+    expect(card.textContent).not.toContain("Could not load the timing limit.");
+    expect(input.className).toContain("h-8");
+    fails = true;
+    await slot.behavior.emitRealtime("signals-changed", { repository: "acme/widgets" });
+    await waitFor(() => expect(card.textContent).toContain("Could not load the timing limit."));
+    fails = false;
+    await slot.behavior.emitRealtime("signals-changed", { repository: "acme/widgets" });
+    await waitFor(() => expect(card.textContent).not.toContain("Could not load the timing limit."));
+    fireEvent.change(input, { target: { value: "bad" } }); fireEvent.blur(input);
+    await slot.behavior.emitRealtime("signals-changed", { repository: "acme/widgets" });
+    await waitFor(() => expect(card.textContent).toContain("Enter a positive number"));
+  } finally { slot.lifecycle.unmount(); }
+});
+
 
 test("timing limit matches normal and breached status and highlights only its metric", async () => {
   localStorage.setItem("ci-dashboard:ci-filter", JSON.stringify({ "acme/widgets": { workflow: 1, event: "push" } }));

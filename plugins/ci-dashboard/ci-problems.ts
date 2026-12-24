@@ -57,6 +57,7 @@ export type ProblemContextInput = {
   windowDays?: number; notes?: string; actors?: Record<Actor, string>;
   /** Related refs (see ci-refs.ts) listed in a "Refs" section so an agent can drill down with ci_dashboard_inspect. */
   refs?: string[];
+  timingEvidence?: string[];
   /** Agent drill-down mode: lists hold at most `maxLines` rows, and job evidence omits log excerpts, annotations and classifier evidence text (labels and ids only). Notes are left out. */
   compact?: { maxLines: number };
 };
@@ -135,6 +136,14 @@ export function problemContext(problem: ProblemLike, input: ProblemContextInput)
   const others = sameAttempt.filter((c) => !primary.includes(c));
   const sections: ContextSection[] = [];
   const add = (title: string, lines: string[]) => { if (lines.length) sections.push({ title, lines }); };
+
+  if (prefix === "slow_ci") {
+    add("Problem", [`Problem: ${problem.title} (${problem.severity})`, `What happened: ${problem.what}`, `Impact: ${problem.impact}`, `Since: ${problem.since}`, `Repository: ${repository}`, `Problem id: ${problem.id}`]);
+    add("Timing comparison", input.timingEvidence ?? []);
+    add("Refs", input.refs ?? []);
+    if (input.notes?.trim() && !compact) add("Team notes", [input.notes]);
+    return sections;
+  }
 
   // The runs the problem is about: every run of the streak for a run-level alert, the run group of a mass cancel, otherwise the one run.
   const streak = alert ? alertStreak(history, alert) : [];

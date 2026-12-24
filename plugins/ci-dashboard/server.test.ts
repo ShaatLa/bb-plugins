@@ -2924,7 +2924,9 @@ test("timing limit persists per pair, reports one incident and reminds until dis
     expect(first.id).toMatch(/^slow_ci:/);
     const detail = await harness.behavior.callRpc("signals", null) as { repositories: { problems: { id: string; what: string }[] }[] };
     expect(detail.repositories[0]!.problems.find((item) => item.id === first.id)?.what).toBe("Median of the last 20 runs is 15m 0s, the limit is 10m.");
-    expect(JSON.parse(await harness.behavior.callAgentTool("ci_dashboard_metrics", { repository: pair.repository, ref: first.id }) as string)).toMatchObject({ ref: first.id, kind: "problem" });
+    const inspected = await harness.behavior.callAgentTool("ci_dashboard_metrics", { repository: pair.repository, ref: first.id }) as string;
+    expect(JSON.parse(inspected)).toMatchObject({ ref: first.id, kind: "problem" });
+    expect(inspected).not.toContain("stored history is missing");
     expect(await harness.behavior.callRpc("navigationBadge", null)).toMatchObject({ count: 1 });
     await signalsPass(harness, 0);
     const notice = sentTo(send).find((text) => text.includes(first.id))!;
@@ -2933,6 +2935,14 @@ test("timing limit persists per pair, reports one incident and reminds until dis
     expect(notice).toContain("Tests: 3.0 min → 8.0 min");
     expect(notice).toContain("Median runner wait: 1.0 min");
     expect(notice.indexOf("scout")).toBeLessThan(notice.indexOf("investigate yourself"));
+    fetchMock.mockClear();
+    await harness.behavior.callRpc("investigate", { repository: pair.repository, id: first.id, threadId: "thr_observer" });
+    const prompt = sentTo(send).find((text) => text.includes("## Timing comparison"))!;
+    expect(prompt).toContain("Median: 15.0 min; limit 10 min; one week ago: 5.0 min");
+    expect(prompt).toContain("Tests: 3.0 min → 8.0 min");
+    expect(prompt).toContain("Median runner wait: 1.0 min current; 1.0 min previous");
+    expect(prompt).not.toContain("Runs checked:"); expect(prompt).not.toContain("Code looks broken:");
+    expect(fetchMock).not.toHaveBeenCalled();
     const count = sentTo(send).length;
     ({ bb, harness } = await harness.lifecycle.reload(plugin));
     expect((await problemsOf(harness)).problems[0]!.id).toBe(first.id);

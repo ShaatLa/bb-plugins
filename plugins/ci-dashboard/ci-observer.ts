@@ -406,14 +406,21 @@ export function subscriptionNotice(repositories: string[], enabled: Record<Obser
   return fit(`Subscribed to CI events for ${repositories.join(", ") || "no repositories"}: ${types}; quiet window ${quietMinutes} min${batchMinutes > 0 ? `; digest every ${batchMinutes} min` : ""}`);
 }
 
-/** Full notice for one slow-CI episode; all evidence comes from local stored runs and jobs. */
-export function slowTimingNotice(input: { repository: string; workflow: string; event: string; id: string; metric: TimingMetric; value: number; minutes: number; previous: number | null; currentCount: number; previousCount: number; evidence: ReturnType<typeof import("./ci-timing-limit").timingEvidence> }) {
-  const { repository, workflow, event, id, metric, value, minutes, previous, currentCount, previousCount, evidence } = input;
+type SlowTimingEvidence = { metric: TimingMetric; value: number; minutes: number; previous: number | null; currentCount: number; previousCount: number; evidence: ReturnType<typeof import("./ci-timing-limit").timingEvidence> };
+/** Shared local comparison for observer notices and investigation prompts. */
+export function slowTimingEvidence(input: SlowTimingEvidence) {
+  const { metric, value, minutes, previous, currentCount, previousCount, evidence } = input;
   const fmt = (ms: number | null) => ms === null ? "unavailable" : `${(ms / 60_000).toFixed(1)} min`;
   const growth = evidence.growth.length ? evidence.growth.map((item) => `${item.name}: ${fmt(item.before)} → ${fmt(item.after)}`).join("; ") : "unavailable (no comparable job growth)";
-  return [`CI timing limit exceeded · ${repository} · ${workflow} · ${event} · problem ${id}`,
-    `${timingMetricLabel(metric)}: ${fmt(value)}; limit ${minutes} min; one week ago: ${fmt(previous)}${previousCount < 20 ? " (insufficient history)" : ""}.`,
+  return [`${timingMetricLabel(metric)}: ${fmt(value)}; limit ${minutes} min; one week ago: ${fmt(previous)}${previousCount < 20 ? " (insufficient history)" : ""}.`,
     `Largest job increases: ${growth}. Job coverage: ${evidence.currentCoverage}/${currentCount} current runs, ${evidence.previousCoverage}/${previousCount} previous runs${evidence.currentCoverage < currentCount || evidence.previousCoverage < previousCount ? " (partial)" : ""}.`,
-    `Median runner wait: ${fmt(evidence.currentWait)} current; ${fmt(evidence.previousWait)} previous.`,
+    `Median runner wait: ${fmt(evidence.currentWait)} current; ${fmt(evidence.previousWait)} previous.`];
+}
+
+/** Full notice for one slow-CI episode; all evidence comes from local stored runs and jobs. */
+export function slowTimingNotice(input: SlowTimingEvidence & { repository: string; workflow: string; event: string; id: string }) {
+  const { repository, workflow, event, id } = input;
+  return [`CI timing limit exceeded · ${repository} · ${workflow} · ${event} · problem ${id}`,
+    ...slowTimingEvidence(input),
     "Please take the problem and find the cause: preferably launch a scout session, or investigate yourself. Then fix it or create an optimization card. You will get a reminder once a week while the value stays over the limit."].join("\n");
 }
