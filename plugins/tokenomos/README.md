@@ -282,3 +282,7 @@ bb plugin install git:https://github.com/ShaatLa/bb-plugins.git@0.x --plugin tok
 ```
 
 - `wake-cost`: current context, estimated cost for cold and warm wake-ups, cache TTL, and its origin; an unknown context is distinct from an unknown thread.
+
+Delivery economics counts spend on cards that never left Backlog or Todo as coordination, because Work Board does not return those cards in delivery history.
+
+`bb tokenomos delivery-economics --project TRACKER_ID --from 2026-01-01T00:00:00Z --to 2026-01-08T00:00:00Z --json` returns delivery economics for an elapsed UTC window and the immediately preceding window. Other plugins can call `delivery.economics.v1` with `{ projectId, from, to }`. The project ID is a Work Board tracker ID; the response identifies the linked bb spend pool and whether multiple trackers share it. A period's project spend is divided between card-owned direct spend and coordination. Card and PR costs cover the card's whole retained work span; role and rework costs cover the selected period. Partial and estimated values carry coverage reasons, and unavailable periods have null spend rather than zero.

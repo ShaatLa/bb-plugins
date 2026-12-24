@@ -367,3 +367,26 @@ export function status(db: Database) {
   return { backfill, sources: sources.map(s => { const h = health.find(h => h.source === s.id); return { ...s, lastIngestAt: h?.last_ingest_at ?? s.lastIngestAt, lastError: h?.last_error ?? null, state: h?.state ?? states.find(t => t.source===s.id)?.state ?? (s.rows ? 'ok' : 'no-data') }; }),
     degradedThreads: (db.prepare("SELECT COUNT(*) AS n FROM thread_source WHERE state='degraded'").get() as { n: number }).n, disk: diskStats(db) };
 }
+
+/** A priced, project-scoped unit. Old hourly units are divided by time only at allocation. */
+export function deliveryUsage(db: Database, projectId: string, from: number, to: number, o: { now: number; rawRetentionDays: number; rollupRetentionDays: number; overrides: Overrides; priceOverridesError?: string | null }) {
+  const rawFloor = Math.ceil((o.now - o.rawRetentionDays * 86_400_000) / HOUR) * HOUR;
+  const rollupFloor = o.now - o.rollupRetentionDays * 86_400_000;
+  const start = Math.max(from, rollupFloor);
+  type Row = Group & { thread_id: string; at: number; flags: number; cov: number };
+  const columns = 'provider,model,tier,band,fresh_in,cache_read,cache_write_short,cache_write_long,output';
+  const raw = db.prepare(`SELECT r.thread_id,r.ts AS at,${columns.split(',').map(c => 'r.' + c).join(',')},1 AS calls,r.flags,COALESCE(c.partial,0) AS cov FROM usage_raw r LEFT JOIN thread_cov c ON c.thread_id=r.thread_id WHERE r.project_id=? AND r.ts>=? AND r.ts<?`).all(projectId, Math.max(start, rawFloor), to) as Row[];
+  const hourly = db.prepare(`SELECT r.thread_id,r.hour AS at,${columns.split(',').map(c => 'r.' + c).join(',')},r.calls,0 AS flags,COALESCE(c.partial,0) AS cov FROM usage_hourly r LEFT JOIN thread_cov c ON c.thread_id=r.thread_id WHERE r.project_id=? AND r.hour>=? AND r.hour<?`).all(projectId, Math.floor(start / HOUR) * HOUR, Math.min(to, rawFloor)) as Row[];
+  const price = priceContext(o.overrides);
+  const units = [...raw.map(row => ({ row, hourly: false })), ...hourly.map(row => ({ row, hourly: true }))].map(({ row, hourly }) => {
+    const cost = price(row); cost.partial ||= !!row.cov || !!(row.flags & RECOVERED); cost.estimated ||= !!(row.flags & ESTIMATED);
+    return { threadId: row.thread_id, from: row.at, to: hourly ? row.at + HOUR : row.at, hourly, cost };
+  });
+  const health = status(db);
+  const reasons = [from < rollupFloor ? 'retention_expired' : '', !health.backfill.done ? 'backfill_incomplete' : '', health.sources.some(s => s.state === 'error' || s.state === 'degraded') ? 'ingestion_incomplete' : '', o.priceOverridesError ? 'price_overrides_invalid' : ''].filter(Boolean);
+  return { units, reasons, retainedFrom: rollupFloor };
+}
+
+export function deliveryTurns(db: Database, ids: string[]) {
+  return db.prepare('SELECT thread_id AS threadId,started_at AS startedAt,completed_at AS completedAt FROM turns WHERE thread_id IN (SELECT value FROM json_each(?))').all(JSON.stringify(ids)) as { threadId: string; startedAt: number; completedAt: number }[];
+}

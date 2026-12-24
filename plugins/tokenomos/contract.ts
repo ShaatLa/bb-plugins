@@ -1,5 +1,6 @@
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { deliveryInput, deliveryOutput } from "./delivery-contract.js";
 import { effectiveFamily } from "./ingest/family.js";
 
 // ---- Internal types (PLAN §3.1) ----
@@ -264,6 +265,7 @@ export const forecastSchema = z.discriminatedUnion('state', [
 ]);
 
 export const rpcContract = defineRpcContract({
+  "delivery.economics.v1": { tags, input: deliveryInput, output: deliveryOutput },
   limits:{tags,input:z.object({}),output:limitsSchema},
   'limits.get': { tags, input: limitsGetInput, output: limitsGetSchema },
   'limits.room.v2': { tags, input: roomV2Input, output: roomV2Schema },

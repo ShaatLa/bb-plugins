@@ -17,6 +17,7 @@ import { rankProviders, wholeProviders } from './ingest/preferred.js';
 import { accountRef, forecastNeeds, isWeeklyGeneral, projectShares, weeklyForecast } from './store/forecast.js';
 import { accept, isUnset, sizeOf, update, type PriceState, type Sample } from './store/plan-alert.js';
 import { parseSizes } from './components/pool.js';
+import { economics } from './delivery.js';
 
 export type Settings = { rawRetentionDays: number; rollupRetentionDays: number; referenceModel: string; includeOutsideBb: boolean; priceOverrides: string; contextWatchTokens?:number; heavyModels?: string; heavyTargetPercent?: number; language?: string; planMultipliers?: string; alertActiveMinutes?: number; alertContextTokens?: number; alertRecipient?: string; alertTarget?: string };
 export type SettingsHandle = { get(): Promise<Settings>; experimental_set(values: Partial<Settings>): Promise<unknown> };
@@ -315,6 +316,7 @@ export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHan
   };
   let watched: {at:number;key:string;value:ReturnType<typeof watchlist>}|undefined;
   const handlers: PluginRpcHandlers<typeof rpcContract> = {
+    "delivery.economics.v1": async i => economics(db, sdk, i, await options()),
     watchlist: async () => {
       const o=await options(), threshold=o.contextWatchTokens ?? 300000, key=JSON.stringify([threshold,o.overrides]);
       if (!watched || o.now-watched.at>=30000 || watched.key!==key) watched={at:o.now,key,value:watchlist(db,o.now,threshold,o.overrides)};
@@ -422,7 +424,7 @@ export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHan
 }
 
 /** The only methods other plugins may call; the rest belong to the Tokenomos page and CLI and may change at any time. */
-export const PUBLIC_METHODS = new Set(['costs.sum', 'costs.threads', 'limits.get', 'limits.room.v2', 'limits.preferred.v1', 'limits.forecast.v1']);
+export const PUBLIC_METHODS = new Set(['delivery.economics.v1', 'costs.sum', 'costs.threads', 'limits.get', 'limits.room.v2', 'limits.preferred.v1', 'limits.forecast.v1']);
 /** Refuses other plugins on internal methods, naming the public method to use instead. The page and the CLI call as clients. */
 function guardPublic<H extends Record<string, (input: never, ctx: { experimental_caller: { kind: string } }) => unknown>>(handlers: H): H {
   return Object.fromEntries(Object.entries(handlers).map(([method, handler]) => [method, PUBLIC_METHODS.has(method) ? handler

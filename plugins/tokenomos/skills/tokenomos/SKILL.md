@@ -107,3 +107,7 @@ The other methods (`summary`, `limits`, `topThreads`, `compactions`, `projects`,
 ## Before waking an idle thread
 
 Before sending work to a thread idle longer than its cache TTL, run `bb tokenomos wake-cost <threadId> --json`. If `cacheLikelyExpired` is true and `coldCostUsd` exceeds $0.50, a fresh child thread is cheaper: start one if you may start threads, otherwise give the user the cold cost and let them choose. Unknown context or cost is not zero. An assumed TTL and its expiry prediction are estimates. An unknown thread id fails with `not_found` and names the fix; `contextTokens: null` means the thread exists but its context is unknown.
+
+## Delivery economics
+
+Run `bb tokenomos delivery-economics --project TRACKER_ID --from ISO --to ISO --json` for an elapsed period and its predecessor. `TRACKER_ID` is the Work Board tracker, not the linked bb project. Other plugins can call public `delivery.economics.v1` with `{ projectId, from, to }`. The answer includes card and PR costs, role statistics, quality, project spend and coordination. Respect coverage, `partial`, `estimated` and null amounts. Work Board omits cards that never left Backlog or Todo; their session spend is coordination.

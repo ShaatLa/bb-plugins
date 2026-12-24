@@ -1,14 +1,21 @@
 import { cliCommand, defineCli, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { rangeSchema, type Cost } from './contract.js';
+import { deliveryInput } from './delivery-contract.js';
 import type { registerRpc } from './rpc.js';
 import type { JournalEntry } from './alerts/run.js';
 
-export function registerCli(bb: BbPluginApi, api: Pick<ReturnType<typeof registerRpc>, 'status' | 'summary' | 'wakeCost' | 'limits' | 'limits.preferred.v1'>, alerts: (limit: number) => JournalEntry[]) {
+export function registerCli(bb: BbPluginApi, api: Pick<ReturnType<typeof registerRpc>, 'status' | 'summary' | 'wakeCost' | 'limits' | 'limits.preferred.v1' | 'delivery.economics.v1'>, alerts: (limit: number) => JournalEntry[]) {
   const pct = (v: number | null) => (v === null ? '?' : `${Math.round(v * 100)}%`);
   const when = (ms: number | null) => (ms === null ? '?' : `${new Date(ms).toISOString().slice(0, 16).replace('T', ' ')} UTC`);
   const money = (c: Cost) => `${c.usd === null ? '?' : '$'+c.usd.toFixed(4)}${c.partial ? ' (partial)' : ''}${c.estimated ? ' ~' : ''}`;
   const clean = (s: string) => s.replace(/\s+/g,' ').slice(0,160);
   bb.cli.register(defineCli({ name: 'tokenomos', summary: 'Token usage and API-equivalent costs', commands: {
+    'delivery-economics': cliCommand({ summary: 'Delivery economics for a Work Board tracker', options: { project:{type:'string',required:true,description:'Work Board tracker ID'}, from:{type:'string',required:true,description:'Start timestamp'}, to:{type:'string',required:true,description:'Exclusive end timestamp'}, json:{type:'boolean',description:'Return JSON'} }, async run(i) {
+      const input=deliveryInput.parse({projectId:i.options.project,from:i.options.from,to:i.options.to});
+      const r=await api['delivery.economics.v1'](input);
+      if(i.options.json) return {exitCode:0,stdout:JSON.stringify(r)};
+      const lines=[`Tracker ${r.trackerId}; project ${r.bbProjectId ?? 'unknown'}`, ...[r.current,r.previous].map(p=>`${p.from} – ${p.to}: ${p.available ? `project ${p.projectSpend ? money(p.projectSpend) : '?'}; direct ${p.directSpend ? money(p.directSpend) : '?'}; coordination ${p.coordination ? money(p.coordination) : '?'}; done ${p.doneCards ?? '?'}; full cost ${p.fullCostPerDoneCardUsd === null ? '?' : '$'+p.fullCostPerDoneCardUsd.toFixed(4)}${p.fullCostCoverage.partial ? ' (partial)' : ''}` : 'unavailable'}${p.coverage.reasons.length ? ` (${p.coverage.reasons.join(', ')})` : ''}`)]; for(const p of [r.current,r.previous]) { if(!p.available) continue; lines.push(`  Cards: ${p.cards.length}; PRs: ${p.prs.length}${p.prCoverage.partial ? ' (partial: '+p.prCoverage.reasons.join(', ')+')' : ''}`); for(const c of p.cards) lines.push(`    ${clean(c.key)} ${clean(c.title)}: ${money(c.directCost)}; cycle ${c.cycleMs ?? '?'} ms; work ${c.workMs ?? '?'} ms; sessions ${c.sessionCount ?? '?'}${c.coverage.partial ? ' (partial: '+c.coverage.reasons.join(', ')+')' : ''}`); for(const pr of p.prs) lines.push(`    PR ${clean(pr.repository)}#${pr.number}: ${money(pr.cost)}${pr.split ? ' (split)' : ''}`); for(const role of p.roles) lines.push(`    ${clean(role.role)}: ${money(role.total)}; sessions ${role.sessions}; median $${role.medianUsd.value ?? '?'}; p90 $${role.p90Usd.value ?? '?'}; median work ${role.medianWorkMs.value ?? '?'} ms; lifetime ${role.medianLifetimeMs.value ?? '?'} ms; tokens ${role.medianTokens.value ?? '?'}${role.medianUsd.partial ? ' (partial)' : ''}`); lines.push(`  Quality: first approval ${p.quality.firstApprovalFraction === null ? '?' : pct(p.quality.firstApprovalFraction)}; ${p.quality.firstApprovals ?? '?'} first approvals, ${p.quality.reviewed ?? '?'} reviewed, ${p.quality.withoutVerdict ?? '?'} without verdict; rework ${p.quality.rework ? money(p.quality.rework) : '?'}${p.quality.coverage.partial ? ' (partial: '+p.quality.coverage.reasons.join(', ')+')' : ''}`); } return {exitCode:0,stdout:lines.join('\n')};
+    } }),
     'wake-cost': cliCommand({summary:'Estimate the cost of waking an idle thread',positionals:[{name:'threadId',description:'BB thread id',required:true}],options:{json:{type:'boolean',description:'Return JSON'}},async run(i){
       const r=await api.wakeCost({threadId:i.positionals.threadId as string});
       const unknown=r.contextTokens===null;
