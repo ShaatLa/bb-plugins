@@ -10,6 +10,7 @@ import { gitSyncService } from "../git-sync/service";
 import { createGitSyncStore } from "../git-sync/store";
 import { STALE_GIT_CONFIG, gitSyncConfigSchema, overlapEnabled } from "../shared/git-sync";
 import { readOracleSettings } from "../attention/oracle-settings";
+import { ORACLE_CARD_CONFIG_KEYS } from "../shared/oracle";
 import { pauseMode, setPauseMode } from "../pause/store";
 import { notifyQueueChanged, queueMode } from "../queue/store";
 import { AUTO_DISPATCH_KEY, QUEUE_DISPATCH_MODE_KEY, autoDispatchSetting, queueDispatchMode, setAutoDispatch, setQueueDispatchMode } from "../queue/auto-settings";
@@ -56,7 +57,7 @@ const GIT_KEYS = Object.keys(gitSyncConfigSchema.shape) as (keyof z.infer<typeof
 // Keys read from their own stores rather than the project row; the closed ones among them take a manager authorization (manager-settings.ts).
 const ATTENTION_KEYS = ["attentionMode", "manager", "autoPause", "queueMode"];
 // The Oracle binding and mode; the project follows the thread.
-const ORACLE_KEYS = ["oracleMode", "oracleThread", "oracleProject"];
+const ORACLE_KEYS = ["oracleMode", "oracleThread", "oracleProject", ...Object.values(ORACLE_CARD_CONFIG_KEYS)];
 // The builder arguments Start now and automatic dispatch launch Spawn Gate with, `{key}` replaced by the card key.
 const START_ARGS_KEY = "scheduledStartArgs";
 // The project's limit on active cards (null is Off) and the revision a write is checked against.
@@ -109,7 +110,7 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       [`${ACTIVE_LIMIT_KEY}Revision`]: getLimit(bb.storage.database(), projectId).revision,
       ...(({ auto, min, max }) => ({ activeCardLimitAuto: auto ? "on" : "off", activeCardLimitMin: min, activeCardLimitMax: max }))(getAutoLimit(bb.storage.database(), projectId)),
       prEvents: prEventSettings(bb.storage.database(), projectId).events,
-      ...(({ mode, threadId, bbProjectId }) => ({ oracleMode: mode, oracleThread: threadId, oracleProject: bbProjectId }))(readOracleSettings(bb.storage.database(), projectId)),
+      ...(({ mode, threadId, bbProjectId, sessionType, cardProjectId, tier, reasoning }) => ({ oracleMode: mode, oracleThread: threadId, oracleProject: bbProjectId, oracleSessionType: sessionType, oracleCardProject: cardProjectId, oracleTier: tier, oracleReasoning: reasoning }))(readOracleSettings(bb.storage.database(), projectId)),
       ...Object.fromEntries((project.statuses?.length ? project.statuses : DEFAULT_TASK_STATUSES).map((status) => [`${STATUS_FLAG_PREFIX}${status.id}`, "requiresApprovedPlan" in status && status.requiresApprovedPlan === true])),
       manager: bb.storage.database().prepare<[string], { manager: string | null }>("SELECT manager FROM attention_manager WHERE tracker_id=?").get(projectId)?.manager ?? null,
     };

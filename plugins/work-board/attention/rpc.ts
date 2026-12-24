@@ -2,13 +2,15 @@ import type { BbPluginApi, ExperimentalPluginRpcHandlerContext, PluginRpcHandler
 import type { TasksApiStore } from "../api";
 import { publishProjectsChanged } from "../api";
 import { refusePluginWrite } from "../config/manager-settings";
+import { ORACLE_CARD_CONFIG_KEYS } from "../shared/oracle";
 import { managerProblemText, type ManagerLookup } from "../shared/attention";
 import type { tasksRpcContract } from "../shared/contract";
 import { leadIdleService } from "./lead-idle";
 import { assignManager, currentManagerClaim, readManagerRow, registerManagerClaim, revertManagerClaim } from "./manager-claim";
 import { getModeRow, kindState } from "./modes";
 import { attentionService } from "./service";
-import { readOracleSettings, writeOracleBinding, writeOracleMode } from "./oracle-settings";
+import { readOracleSettings, writeOracleBinding, writeOracleCardSetting, writeOracleMode } from "./oracle-settings";
+import { readModelTiers } from "../schedule/policy";
 
 interface AttemptRow { attempt_id: string; tracker_id: string; recipient_thread_id: string; started_at: string; error: string | null }
 
@@ -20,7 +22,7 @@ export function registerAttention(bb: BbPluginApi): void {
 }
 
 /** The owner's settings calls, served on the app's tasks contract. */
-export function attentionUiHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<PluginRpcHandlers<typeof tasksRpcContract>, "getOracleSettings" | "updateOracleBinding" | "updateOracleMode" | "getAttentionSettings" | "updateAttentionMode" | "updateAttentionManager" | "revertAttentionManagerClaim" | "resolveAttentionAttempt"> {
+export function attentionUiHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<PluginRpcHandlers<typeof tasksRpcContract>, "getOracleSettings" | "updateOracleBinding" | "updateOracleMode" | "updateOracleCardSetting" | "listOracleTiers" | "getAttentionSettings" | "updateAttentionMode" | "updateAttentionManager" | "revertAttentionManagerClaim" | "resolveAttentionAttempt"> {
   const db = bb.storage.database();
   const service = attentionService(bb);
   const requireTracker = (projectId: string) => {
@@ -30,9 +32,19 @@ export function attentionUiHandlers(bb: BbPluginApi, store: TasksApiStore): Pick
   };
   return {
     getOracleSettings({ projectId }) {
+      const linkedBbProjectId = requireTracker(projectId).linkedBbProjectId ?? null;
+      const { generation: _, ...settings } = readOracleSettings(db, projectId);
+      return { ...settings, linkedBbProjectId };
+    },
+    updateOracleCardSetting({ projectId, key, value }, context?: ExperimentalPluginRpcHandlerContext) {
+      refusePluginWrite(context, { [ORACLE_CARD_CONFIG_KEYS[key]]: value });
       requireTracker(projectId);
-      const { bbProjectId, threadId, mode } = readOracleSettings(db, projectId);
-      return { bbProjectId, threadId, mode };
+      writeOracleCardSetting(bb, projectId, key, value);
+      return { ok: true as const };
+    },
+    async listOracleTiers({ projectId }) {
+      const linked = requireTracker(projectId).linkedBbProjectId;
+      return { tiers: linked ? await readModelTiers(bb, linked) : [] };
     },
     async updateOracleBinding({ projectId, bbProjectId, threadId }, context?: ExperimentalPluginRpcHandlerContext) {
       refusePluginWrite(context, { oracleThread: threadId });

@@ -256,6 +256,29 @@ export const MIGRATIONS: readonly Migration[] = [
    END;`,
   `CREATE INDEX idx_active_card_audit_path_dedupe ON active_card_audit(path, dedupe, id);`,
   deliveryHistoryTables,
+  // A second Oracle type, a session per card: its settings, the sessions Work Board started, and a release trigger that
+  // looks only at the values of the type in use. Local to this database: never exported.
+  `ALTER TABLE oracle_settings ADD COLUMN session_type TEXT NOT NULL DEFAULT 'permanent' CHECK (session_type IN ('permanent','card'));
+   ALTER TABLE oracle_settings ADD COLUMN card_project_id TEXT;
+   ALTER TABLE oracle_settings ADD COLUMN card_tier TEXT NOT NULL DEFAULT 'top';
+   ALTER TABLE oracle_settings ADD COLUMN card_reasoning TEXT NOT NULL DEFAULT 'high' CHECK (card_reasoning IN ('medium','high','xhigh'));
+   CREATE TABLE oracle_sessions (
+     thread_id TEXT PRIMARY KEY,
+     task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+     tracker_id TEXT NOT NULL,
+     bb_project_id TEXT NOT NULL,
+     UNIQUE(task_id, tracker_id, bb_project_id)
+   );
+   DROP TRIGGER oracle_settings_changed;
+   CREATE TRIGGER oracle_settings_changed AFTER UPDATE OF bb_project_id, thread_id, mode, session_type, card_project_id ON oracle_settings
+   WHEN OLD.mode IS NOT NEW.mode OR OLD.session_type IS NOT NEW.session_type
+     OR (NEW.session_type = 'permanent' AND (OLD.bb_project_id IS NOT NEW.bb_project_id OR OLD.thread_id IS NOT NEW.thread_id))
+     OR (NEW.session_type = 'card' AND OLD.card_project_id IS NOT NEW.card_project_id)
+   BEGIN
+     UPDATE oracle_settings SET generation = OLD.generation + 1 WHERE tracker_id = NEW.tracker_id;
+     UPDATE oracle_routes SET state = 'released', reason = 'settings_changed', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+       WHERE tracker_id = NEW.tracker_id AND state <> 'released';
+   END;`,
 ];
 
 /** Initialize a fresh database or open one already upgraded through 0.229.1. */

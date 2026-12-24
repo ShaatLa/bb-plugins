@@ -165,7 +165,7 @@ function fixture(mode: Mode, options: { oracleProject?: string } = {}) {
   const call = (method: string, input: unknown) => f.harness.callRpc(method, input) as Promise<any>;
   const answerAs = (cardId: string, questionId: string, revision: number, optionId: string) =>
     tool.execute({ cardId, questionId, revision, selectedOptionIds: [optionId] } as never, { threadId: ORACLE, projectId: oracleProject, signal: new AbortController().signal } as never) as Promise<{ isError?: boolean; content: Array<{ text: string }> }>;
-  const binding = () => ({ bb_project_id: oracleProject, thread_id: ORACLE, mode });
+  const binding = () => ({ bb_project_id: oracleProject, thread_id: ORACLE, mode, generation: 1, session_type: "permanent" as const, card_tier: "top", card_reasoning: "high" });
   const accepted = (id: string) => waitFor(() => expect(route(id)?.delivery).toBe("accepted"));
   const sentTexts = () => rows().map(row => threads.text(row));
   return { ...f, makeCard: f.card, threads, structured, tool, card, ask, revise, rows, blocks, route, call, answerAs, binding, accepted, sentTexts, oracleProject };
@@ -227,8 +227,9 @@ describe.each(["test", "autonomous"] as const)("one message per card (%s mode)",
     const sends = f.threads.sends;
     // A replay of revision 1 and of revision 2: both are already covered by the visible message.
     if (mode === "test") {
-      dispatchOracle(f.bb, { trackerId: f.tracker.id, binding: f.binding(), text: firstText });
-      dispatchOracle(f.bb, { trackerId: f.tracker.id, binding: f.binding(), text: latest });
+      const replay = { trackerId: f.tracker.id, taskId: f.card.id, questionId: question.id, binding: f.binding() };
+      dispatchOracle(f.bb, { ...replay, text: firstText });
+      dispatchOracle(f.bb, { ...replay, text: latest });
       await quiet();
       expect(f.threads.updates).toBe(1);
       expect(f.threads.sends).toBe(sends);

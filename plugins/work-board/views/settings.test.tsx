@@ -1090,7 +1090,7 @@ it("asks before Done closes the editor over an unadded status, and keeps the row
 });
 
 // State lines report or ask for something; every other muted text under a control is a short hint, the rest sits behind its ⓘ button.
-const STATE_LINES = [/^Without an approved plan a task stays in:/, /^Work Board could not confirm/, /^Enter the new rule's pattern/, /^Settings changed elsewhere/, /^Could not find a GitHub repository/];
+const STATE_LINES = [/^Without an approved plan a task stays in:/, /^Work Board could not confirm/, /^Enter the new rule's pattern/, /^Settings changed elsewhere/, /^Could not find a GitHub repository/, /^The Oracle gets a copy of each decision question\./];
 const HINT_WORDS = 12;
 
 it("keeps every visible settings hint to one short line; the explanations sit behind the ⓘ buttons", async () => {

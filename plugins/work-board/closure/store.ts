@@ -62,6 +62,11 @@ interface ClosureThreadRow {
   closed_at: string;
 }
 
+/** The origin of the row of a card's own Oracle: it has no `task_threads` link, and its binding ended with the close that wrote it. */
+export const ORACLE_ORIGIN = "oracle";
+export const isOracleRow = (entry: { linkId: string | null; linkOrigin: string | null }): boolean => entry.linkId === null && entry.linkOrigin === ORACLE_ORIGIN;
+const oracleRow = (alias = "") => `(${alias}link_id IS NULL AND ${alias}link_origin IS '${ORACLE_ORIGIN}')`;
+
 const SELECT_ROWS = `SELECT ct.*, c.task_id, c.closed_at FROM closure_threads ct JOIN task_closures c ON c.id = ct.closure_id`;
 
 /** The newest closure of its card, and not reopened. */
@@ -121,11 +126,19 @@ export function createClosureStore(db: Database) {
     watched ??= new Set(db.prepare<[], { thread_id: string }>("SELECT DISTINCT thread_id FROM closure_threads").all().map((entry) => entry.thread_id));
     return watched.has(threadId);
   };
-  const insertRow = (closureId: string, threadId: string, link: { id: string; liveStatus: string; origin: string | null; created: boolean }, action: ClosureAction, reason: string | null) => {
+  const insertRow = (closureId: string, threadId: string, link: { id: string | null; liveStatus: string; origin: string | null; created: boolean }, action: ClosureAction, reason: string | null) => {
     insertStatement.run(closureId, threadId, link.id, link.liveStatus, link.origin, link.created ? 1 : 0, action, reason);
     watching(threadId);
     watched!.add(threadId);
   };
+
+  /**
+   * The row that carries a card's own Oracle to its archive. It is stored as working, so an idle event that comes first can claim it;
+   * the real status is read before it is decided. A thread the closure already holds through a link keeps that row.
+   */
+  function addOracle(closureId: string, threadId: string): void {
+    if (!row(closureId, threadId)) insertRow(closureId, threadId, { id: null, liveStatus: "working", origin: ORACLE_ORIGIN, created: true }, "candidate", null);
+  }
 
   /**
    * Opens a closure inside the status transaction: one row per link of the card. Where the project archives, every
@@ -141,6 +154,14 @@ export function createClosureStore(db: Database) {
     for (const link of links) {
       const reason = !archiveOn ? REASON.off : link.link_origin === "parent" && link.role === null ? REASON.parentLink : null;
       insertRow(id, link.thread_id, { id: link.id, liveStatus: link.live_status, origin: link.link_origin, created: link.created_for_task === 1 }, reason ? "kept" : "candidate", reason);
+    }
+    // In autonomous mode the card's own Oracle ends here, whatever the project's archiving says; in test mode it stays bound.
+    const oracles = db.prepare<[string], { thread_id: string }>(
+      "SELECT o.thread_id FROM oracle_sessions o JOIN oracle_settings s ON s.tracker_id = o.tracker_id WHERE o.task_id = ? AND s.mode = 'autonomous'",
+    ).all(taskId);
+    for (const oracle of oracles) {
+      addOracle(id, oracle.thread_id);
+      db.prepare("DELETE FROM oracle_sessions WHERE thread_id = ?").run(oracle.thread_id);
     }
     return id;
   }
@@ -209,7 +230,8 @@ export function createClosureStore(db: Database) {
          reason = CASE WHEN action IN ('on_idle', 'candidate', 'evaluating') THEN '${REASON.newTurn}' ELSE reason END,
          action = CASE WHEN action IN ('on_idle', 'candidate', 'evaluating') THEN 'kept' ELSE action END
        WHERE thread_id = ? AND action NOT IN ('archiving', 'archived')${preserve.length ? ` AND closure_id NOT IN (${preserve.map(() => "?").join(",")})` : ""}
-         AND closure_id IN (SELECT c.id FROM task_closures c WHERE ${CURRENT_CLOSURE})
+         AND (closure_id IN (SELECT c.id FROM task_closures c WHERE ${CURRENT_CLOSURE}) OR (${oracleRow()} AND action = 'evaluating'))
+         AND NOT (${oracleRow()} AND action IN ('candidate', 'on_idle'))
        RETURNING *, (SELECT task_id FROM task_closures WHERE id = closure_id) AS task_id, (SELECT closed_at FROM task_closures WHERE id = closure_id) AS closed_at`,
     ).all(threadId, ...preserve);
     return found.map(fromRow).filter((entry) => entry.action === "kept");
@@ -293,7 +315,7 @@ export function createClosureStore(db: Database) {
     if (!watching(threadId)) return [];
     return db.prepare<[string], { closure_id: string }>(
       `SELECT ct.closure_id FROM closure_threads ct JOIN task_closures c ON c.id = ct.closure_id
-       WHERE ct.thread_id = ? AND ct.action = 'on_idle' AND ${CURRENT_CLOSURE}`,
+       WHERE ct.thread_id = ? AND ct.action = 'on_idle' AND (${oracleRow("ct.")} OR (${CURRENT_CLOSURE}))`,
     ).all(threadId).map((entry) => entry.closure_id);
   }
 
@@ -305,7 +327,7 @@ export function createClosureStore(db: Database) {
        WHERE thread_id = ? AND seen_active = 0
          AND (action = 'on_idle' OR (action = 'candidate' AND (live_status IN ('working', 'starting')
            OR closure_id IN (SELECT id FROM task_closures WHERE closed_by_thread = closure_threads.thread_id))))
-         AND closure_id IN (SELECT c.id FROM task_closures c WHERE ${CURRENT_CLOSURE})${preserve.length ? ` AND closure_id NOT IN (${preserve.map(() => "?").join(",")})` : ""}
+         AND (${oracleRow()} OR closure_id IN (SELECT c.id FROM task_closures c WHERE ${CURRENT_CLOSURE}))${preserve.length ? ` AND closure_id NOT IN (${preserve.map(() => "?").join(",")})` : ""}
        RETURNING closure_id`,
     ).all(threadId, ...preserve).map((entry) => entry.closure_id);
   }
@@ -344,6 +366,8 @@ export function createClosureStore(db: Database) {
 
   /** The link the row was snapshotted from: same id, thread, origin and provenance (a reattach or a manual upsert changes them). */
   function linkUnchanged(entry: ClosureThread): boolean {
+    // A card's own Oracle never had a link, so there is none that could have changed.
+    if (isOracleRow(entry)) return true;
     return entry.linkId !== null && db.prepare<[string, string, string, number, string | null], { one: number }>(
       "SELECT 1 AS one FROM task_threads WHERE id = ? AND task_id = ? AND thread_id = ? AND created_for_task = ? AND link_origin IS ?",
     ).get(entry.linkId, entry.taskId, entry.threadId, entry.linkCreated ? 1 : 0, entry.linkOrigin) !== undefined;
@@ -443,7 +467,7 @@ export function createClosureStore(db: Database) {
     return { unknownNotices: unknown };
   }
 
-  return { open, reopen, currentId, isCurrent, closedBy, rows, row, addLate, claim, markActive, setBaseline, takeTurn, abandonTurn, waitingOnIdle, recordWork, owedNotices, claimIdle, linkUnchanged, reviewCandidates, reviewCandidate, planApproved, holdsLink, ownArchive, holders, clearArchived, otherLinks, reviewsOpenFor, managesProject, queuedCard, claimNotice, finishNotice, finishNotices, openCards, retireWork, recoverOnStartup };
+  return { open, addOracle, reopen, currentId, isCurrent, closedBy, rows, row, addLate, claim, markActive, setBaseline, takeTurn, abandonTurn, waitingOnIdle, recordWork, owedNotices, claimIdle, linkUnchanged, reviewCandidates, reviewCandidate, planApproved, holdsLink, ownArchive, holders, clearArchived, otherLinks, reviewsOpenFor, managesProject, queuedCard, claimNotice, finishNotice, finishNotices, openCards, retireWork, recoverOnStartup };
 }
 
 export type ClosureStore = ReturnType<typeof createClosureStore>;

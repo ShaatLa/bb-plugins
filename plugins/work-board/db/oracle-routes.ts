@@ -9,6 +9,23 @@ export const ORACLE_AUTHOR = "Oracle";
 export const ORACLE_ANSWER_SOURCE_LINE = "Answer source: oracle";
 export const isReservedOracleName = (name: string | undefined | null) => typeof name === "string" && name.trim().toLowerCase() === "oracle";
 
+/**
+ * The one binding of each card, which every authority check reads: the settings' thread for the permanent type, the card's own session for
+ * the per-card type. A per-card binding without a session yet has an empty thread: a route waiting for its start holds the same, and no
+ * caller can match it.
+ */
+export const ORACLE_BINDINGS = `(SELECT t.id AS task_id, s.tracker_id,
+    CASE WHEN s.session_type='card' THEN s.card_project_id ELSE s.bb_project_id END AS bb_project_id,
+    CASE WHEN s.session_type='card' THEN COALESCE(os.thread_id, '') ELSE s.thread_id END AS thread_id,
+    s.mode, s.generation, s.session_type, s.card_tier, s.card_reasoning
+  FROM oracle_settings s JOIN tasks t ON t.project_id=s.tracker_id
+  LEFT JOIN oracle_sessions os ON s.session_type='card' AND os.task_id=t.id AND os.tracker_id=s.tracker_id AND os.bb_project_id=s.card_project_id)`;
+
+/** The card's own Oracle where the settings point now, for the card view. */
+export function cardOracleThread(db: Database, taskId: string): string | undefined {
+  return db.prepare<[string], { thread_id: string }>(`SELECT thread_id FROM ${ORACLE_BINDINGS} WHERE task_id=? AND session_type='card' AND thread_id<>''`).get(taskId)?.thread_id;
+}
+
 /** Open questions of a card whose exact current revision Oracle holds (delivery pending or assigned). */
 export function oracleHeldIds(db: Database, taskId: string): Set<string> {
   return new Set(db.prepare<[string], { id: string }>(`SELECT r.question_id AS id FROM oracle_routes r JOIN task_questions q ON q.id=r.question_id
@@ -36,12 +53,12 @@ export function oracleAnswerProven(db: Database, question: Pick<TaskQuestion, "i
 }
 
 /**
- * True when this session is the configured Oracle of a card's tracker and is still authorized for the question's current revision: it holds the open
+ * True when this session is the bound Oracle of a card and is still authorized for the question's current revision: it holds the open
  * question, or it saved the answer at this revision and the binding, mode, generation and card still stand. The CLI points such a session to the tool.
  */
 export function oracleHoldsFor(db: Database, threadId: string, questionId: string): boolean {
   return Boolean(db.prepare<[string, string], { one: number }>(`SELECT 1 AS one FROM oracle_routes r JOIN task_questions q ON q.id=r.question_id
-    JOIN oracle_settings s ON s.tracker_id=r.tracker_id AND s.thread_id=r.thread_id AND s.bb_project_id=r.bb_project_id AND s.mode='autonomous' AND s.generation=r.generation
+    JOIN ${ORACLE_BINDINGS} s ON s.task_id=r.task_id AND s.tracker_id=r.tracker_id AND s.thread_id=r.thread_id AND s.bb_project_id=r.bb_project_id AND s.mode='autonomous' AND s.generation=r.generation
     JOIN tasks t ON t.id=q.task_id AND t.project_id=r.tracker_id AND t.archived_at IS NULL
     JOIN projects pr ON pr.id=t.project_id AND NOT ${closedSql("t", "pr")}
     WHERE r.question_id=? AND r.thread_id=? AND r.revision=json_extract(q.payload,'$.revision')

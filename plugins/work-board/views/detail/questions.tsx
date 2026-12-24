@@ -550,6 +550,7 @@ function IterationAnswer({ question, decision, onSave, onError }: {
 
 export function QuestionsSection({
   taskId,
+  oracleThreadId,
   iteration,
   iterationError,
   onIterationChanged,
@@ -559,10 +560,12 @@ export function QuestionsSection({
   onError,
 }: {
   taskId: string;
+  /** The card's own Oracle session: its chat opens from here in both modes. */
+  oracleThreadId?: string;
   iteration?: PlanIterationDecision;
   iterationError?: string | null;
   onIterationChanged?: () => void;
-  query: ReturnType<typeof useTasksQuery<ListedQuestion[]>>;
+  query: Pick<ReturnType<typeof useTasksQuery<ListedQuestion[]>>, "data" | "error" | "refresh">;
   adding: boolean;
   onAddingChange: (adding: boolean) => void;
   onError: (message: string) => void;
@@ -770,6 +773,7 @@ export function QuestionsSection({
           </Button>
         ) : null}
       </div>
+      {oracleThreadId ? <p className="text-xs text-muted-foreground">Oracle: <ActorLabel name="Oracle" threadId={oracleThreadId} /></p> : null}
       {query.error ? (
         <div className="text-sm text-muted-foreground">
           Couldn't load questions.{" "}

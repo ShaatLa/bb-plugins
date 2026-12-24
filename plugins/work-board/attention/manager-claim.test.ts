@@ -46,11 +46,11 @@ it("binds an exact cross-project Oracle pair and preserves it on refused writes"
   const pair = { projectId: f.tracker.id, bbProjectId: PROJECT, threadId: "thr_oracle" };
   await f.harness.callRpc("updateOracleBinding", pair);
   const read = () => f.harness.callRpc("getOracleSettings", { projectId: f.tracker.id });
-  expect(await read()).toEqual({ bbProjectId: PROJECT, threadId: "thr_oracle", mode: "test" });
+  expect(await read()).toMatchObject({ bbProjectId: PROJECT, threadId: "thr_oracle", mode: "test" });
   for (const fields of [{ projectId: "proj_other" }, { archivedAt: 1 }, { deletedAt: 1 }, { status: "stopping" as const }, { originKind: "fork" as const, originPluginId: "side-chat", visibility: "hidden" as const }]) {
     f.read.mockResolvedValueOnce(f.thread("thr_other", fields));
     await expect(f.harness.callRpc("updateOracleBinding", { ...pair, threadId: "thr_other" })).rejects.toThrow();
-    expect(await read()).toEqual({ bbProjectId: PROJECT, threadId: "thr_oracle", mode: "test" });
+    expect(await read()).toMatchObject({ bbProjectId: PROJECT, threadId: "thr_oracle", mode: "test" });
   }
   await expect(f.harness.callRpc("updateOracleBinding", pair, { experimental_caller: { kind: "plugin", pluginId: "example-plugin" } })).rejects.toThrow(/by the project manager or the owner/);
   await expect(f.harness.callRpc("updateOracleMode", { projectId: f.tracker.id, mode: "unknown" })).rejects.toThrow();
@@ -58,7 +58,7 @@ it("binds an exact cross-project Oracle pair and preserves it on refused writes"
   await expect(f.harness.callRpc("config.set", { projectId: f.tracker.id, key: "oracleThreadId", value: "thr_other" })).rejects.toThrow();
   f.read.mockRejectedValueOnce(new Error("unavailable"));
   await f.harness.callRpc("updateOracleBinding", { ...pair, bbProjectId: null, threadId: null });
-  expect(await read()).toEqual({ bbProjectId: null, threadId: null, mode: "test" });
+  expect(await read()).toMatchObject({ bbProjectId: null, threadId: null, mode: "test" });
 });
 
 it("does not let a pending Oracle bind undo a later Clear", async () => {

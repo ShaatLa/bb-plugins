@@ -10,7 +10,7 @@ import { inWorkNow, isClosedStatus } from "../shared/workflow-policy";
 import { notifyThread } from "../steer";
 import { environmentFingerprint, otherActivity, SAMPLE_TIMEOUT_MS, uncommittedState } from "./environment";
 import { PENDING } from "./format";
-import { NOTICE_ATTEMPT_CAP, REASON, UNKNOWN_BASELINE, type ClosureAction, type ClosureThread, type NoticeState, type Recipient } from "./store";
+import { isOracleRow, NOTICE_ATTEMPT_CAP, REASON, UNKNOWN_BASELINE, type ClosureAction, type ClosureThread, type NoticeState, type Recipient } from "./store";
 
 const MAX_PARENT_HOPS = 5;
 /** How far up a session's parents are followed to find the linked sessions it is below. */
@@ -117,10 +117,13 @@ export function createClosureService(bb: BbPluginApi, tasks: TasksStore, closeNo
 
   /** The disqualifiers that do not depend on the turn: known at the close, and again just before the archive. */
   function eligibility(entry: ClosureThread): string | null {
-    const card = closedCard(entry.closureId, entry.taskId);
-    if (!card) return "card reopened";
-    if (card.project.archiveThreadsOnClose === "off") return REASON.off;
-    if (!closures.linkUnchanged(entry)) return "link changed";
+    // A card's own Oracle is archived whatever the project's archiving says, and even once the card is open again: its binding ended at the close.
+    if (!isOracleRow(entry)) {
+      const card = closedCard(entry.closureId, entry.taskId);
+      if (!card) return "card reopened";
+      if (card.project.archiveThreadsOnClose === "off") return REASON.off;
+      if (!closures.linkUnchanged(entry)) return "link changed";
+    }
     return otherWork(entry.threadId, entry.taskId);
   }
 
@@ -233,7 +236,7 @@ export function createClosureService(bb: BbPluginApi, tasks: TasksStore, closeNo
   function release(entry: ClosureThread, text: string, always = false): void {
     const linked = closures.linkUnchanged(entry);
     if (!linked && !always) return;
-    if (linked) tasks.retireTaskThread(entry.linkId!, "released");
+    if (linked && entry.linkId) tasks.retireTaskThread(entry.linkId, "released");
     tasks.createComment({ taskId: entry.taskId, threadId: entry.threadId, kind: "system", authorName: "Work Board", body: text });
     publish(entry.taskId, "threads:changed", "comments:changed");
   }
@@ -255,9 +258,11 @@ export function createClosureService(bb: BbPluginApi, tasks: TasksStore, closeNo
     const keep = async (reason: string, from: "evaluating" | "archiving") => {
       // The 0.59.3 release is only for the link this row was made for, on a card that is still closed.
       if (closures.claim(entry.closureId, entry.threadId, [from], "kept", { reason })) {
-        if (held && closedCard(entry.closureId, entry.taskId)) {
+        // A card's own Oracle has no link to detach: the card still says why it stayed, even once it is open again.
+        const oracle = isOracleRow(entry);
+        if (held && (oracle || closedCard(entry.closureId, entry.taskId))) {
           const what = held === "turn" ? `finished its turn after ${key} was closed` : `stayed after ${key} was closed`;
-          release(entry, `Thread detached (automatic): @thread:${entry.threadId} ${what}; not archived: ${reason}`);
+          release(entry, `Thread ${oracle ? "kept" : "detached"} (automatic): @thread:${entry.threadId} ${what}; not archived: ${reason}`, oracle);
         }
         await wakeAbove(entry.closureId, entry.threadId);
       }
@@ -293,7 +298,9 @@ export function createClosureService(bb: BbPluginApi, tasks: TasksStore, closeNo
     const entry = closures.row(closureId, threadId);
     if (!entry || entry.action !== "candidate" || parkOf(closureId, threadId)) return;
     const closer = closures.closedBy(closureId);
-    if (closer === threadId || entry.liveStatus === "working" || entry.liveStatus === "starting") {
+    // A card's own Oracle has no link to keep its status current, so it is read from the host.
+    const liveStatus = isOracleRow(entry) ? await oracleStatus(threadId) : entry.liveStatus;
+    if (closer === threadId || liveStatus === "working" || liveStatus === "starting") {
       // What is known now (other work, a pin) is said now, not after the agent was told to start fresh.
       // The local checks run again after the reads, which took time.
       let reason = eligibility(entry);
@@ -311,16 +318,31 @@ export function createClosureService(bb: BbPluginApi, tasks: TasksStore, closeNo
       if (reason && !waits) await keepRow(closureId, threadId, ["candidate"], reason);
       else if (fresh.seenActive) await keepRow(closureId, threadId, ["candidate"], REASON.newTurn);
       else closures.claim(closureId, threadId, ["candidate"], "on_idle", { reason: waits ? REASON.waiting : null });
-    } else if (entry.liveStatus === "idle") {
+    } else if (liveStatus === "idle") {
       if (closures.claim(closureId, threadId, ["candidate"], "evaluating")) await decide({ ...entry, action: "evaluating" }, null);
-    } else await keepRow(closureId, threadId, ["candidate"], `thread ${entry.liveStatus}`);
+    } else await keepRow(closureId, threadId, ["candidate"], `thread ${liveStatus}`);
+  }
+
+  /** `idle` or `failed` as the host says it; anything else, a failed read included, waits for the idle, whose checks read the thread again. */
+  async function oracleStatus(threadId: string): Promise<string> {
+    try {
+      const thread = await bb.sdk.threads.get({ threadId });
+      if (thread.status === "error") return "failed";
+      return thread.status === "idle" && thread.runtime.displayStatus === "idle" ? "idle" : "working";
+    } catch (error) {
+      bb.log.warn(`Could not read ${threadId} before archiving: ${errorMessage(error)}`);
+      return "working";
+    }
   }
 
   /** One comment naming each session the close did not archive, and why. */
   function reportLeft(rows: readonly ClosureThread[]): void {
-    const left = rows.filter((entry) => entry.action !== "archived" && entry.reason !== REASON.gone && entry.reason !== REASON.off);
+    let left = rows.filter((entry) => entry.action !== "archived" && entry.reason !== REASON.gone && entry.reason !== REASON.off);
     const card = left[0] && closedCard(left[0].closureId, left[0].taskId);
-    if (!card || card.project.archiveThreadsOnClose === "off") return;
+    if (!card) return;
+    // With the project's archiving off only a card's own Oracle was meant to be archived.
+    if (card.project.archiveThreadsOnClose === "off") left = left.filter(isOracleRow);
+    if (!left.length) return;
     const why = (entry: ClosureThread) =>
       entry.action === "kept" ? entry.reason : entry.action === "on_idle" ? entry.reason ?? "working: archived when its turn ends" : PENDING;
     tasks.createComment({ taskId: card.task.id, kind: "system", authorName: "Work Board", body: [`Not archived after ${card.task.key} was closed:`, ...left.map((entry) => `- @thread:${entry.threadId} — ${why(entry)}`)].join("\n") });
@@ -476,7 +498,14 @@ export function createClosureService(bb: BbPluginApi, tasks: TasksStore, closeNo
 
   /** A link written after the close: its row is added by the writer, and settled here. */
   async function lateLink(closureId: string | null, threadId: string): Promise<void> {
-    if (closureId) await settle(closureId, threadId).catch((error) => bb.log.warn(`Could not settle a late link: ${errorMessage(error)}`));
+    if (!closureId) return;
+    await settle(closureId, threadId).catch((error) => bb.log.warn(`Could not settle a late link: ${errorMessage(error)}`));
+    // The close's own report has already run: a card's Oracle kept now is named in a line of its own, also on a card opened again.
+    const row = closures.row(closureId, threadId);
+    if (row && isOracleRow(row) && row.action === "kept" && row.reason !== REASON.gone) {
+      const key = tasks.getTask(row.taskId)?.key ?? row.taskId;
+      try { release(row, `Not archived after ${key} was closed:\n- @thread:${threadId} — ${row.reason}`, true); } catch (error) { bb.log.warn(`Could not note a kept late Oracle: ${errorMessage(error)}`); }
+    }
   }
 
   /** The first live idle of a thread: the closure rows bound to its turn are claimed now, synchronously. */

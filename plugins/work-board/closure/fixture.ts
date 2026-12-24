@@ -41,6 +41,8 @@ export async function closureFixture(options: { projectSettings?: Record<string,
     gitCalls: [] as Array<{ method: string; environmentId: string; signal: unknown }>,
     /** The environment thread listing rejects. */
     listFail: false,
+    /** Answers Spawn Gate's calls; a test that starts no session leaves it unset. */
+    spawnGate: null as null | ((method: string, input: unknown) => unknown),
   };
   const host = createFakePluginHost({ pluginId: "work-board" });
   const { bb, harness } = host;
@@ -57,6 +59,7 @@ export async function closureFixture(options: { projectSettings?: Record<string,
   const commit = (threadId: string) => { const state = gitState(thread(threadId).environmentId!); state.head = (++revisions).toString(16).padStart(40, "0"); state.files.clear(); state.checkout = "branch"; };
   // Response shapes follow `bb plugin rpc inspect bb--git` (status and files).
   harness.sdk.stub("plugins.callRpc", async (args: { pluginId: string; method: string; input: { keys?: string[]; environmentId?: string }; outputSchema: { parse: (value: unknown) => unknown }; signal?: AbortSignal }) => {
+    if (args.pluginId === "spawn-gate" && world.spawnGate) return args.outputSchema.parse(await world.spawnGate(args.method, args.input));
     if (args.pluginId !== "bb--git") throw new Error(`unexpected plugin ${args.pluginId}`);
     const environmentId = args.input.environmentId ?? args.input.keys![0]!;
     world.gitCalls.push({ method: args.method, environmentId, signal: args.signal });

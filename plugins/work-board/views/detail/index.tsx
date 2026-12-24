@@ -346,7 +346,8 @@ function TaskDetail({
   const { roles: projectRoles } = useTaskStatuses(task.projectId);
   const { ref: layoutRef, wide } = useWideDetail();
   const questionsRef = useRef<HTMLDivElement>(null);
-  const questions = useTasksQuery(async client => (await client.call("listQuestions", { taskId: task.id })).questions, ["tasks:changed"], [task.id], { relevantTaskIds: [task.id] });
+  const listed = useTasksQuery(client => client.call("listQuestions", { taskId: task.id }), ["tasks:changed"], [task.id], { relevantTaskIds: [task.id] });
+  const questions = { ...listed, data: listed.data?.questions };
   const iteration = useTasksQuery(async client => client.call("getPlanIterationDecision", { taskId: task.id }),
     ["tasks:changed", "projects:changed"], [task.id], { enabled: Boolean(questions.data?.length), relevantTaskIds: [task.id] });
   const navigation = useTasksNavigation();
@@ -827,6 +828,7 @@ function TaskDetail({
               key={task.id}
               taskId={task.id}
               query={questions}
+              oracleThreadId={listed.data?.oracleThreadId}
               iteration={iteration.data}
               iterationError={iteration.error}
               onIterationChanged={iteration.refresh}

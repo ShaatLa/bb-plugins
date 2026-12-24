@@ -12,7 +12,7 @@ import { formatRelativeTime } from "./activity/time.js";
 import { useThreadName, useThreadNames } from "../components/thread-names.js";
 import { isSideChatShapedThread } from "../shared/side-chat.js";
 import { useOrderClock, useTasksQuery, useTasksRpc } from "../shell/data.js";
-import { InfoButton, SelectRow, SettingsCard, SwitchRow, useSaveStatus } from "./settings-card.js";
+import { ColumnRow, InfoButton, SelectRow, SettingsCard, SwitchRow, useSaveStatus } from "./settings-card.js";
 
 const SUMMARY = "Work Board watches for tasks that look stuck. Only a PR closed without merging reaches the manager; the other stale states show on the board:";
 const CONDITIONS = [
@@ -177,6 +177,53 @@ function ManagerControls({ projectId, save }: { projectId: string; save: ReturnT
 }
 
 const ORACLE_MODES = [["test", "Test"], ["autonomous", "Autonomous"]] as const;
+const ORACLE_SESSION_TYPES = [["permanent", "Permanent session"], ["card", "Session per card"]] as const;
+const ORACLE_REASONING = [["medium", "Medium"], ["high", "High"], ["xhigh", "Extra high"]] as const;
+const ORACLE_MODE_HINTS = {
+  permanent: {
+    test: "The Oracle gets a copy of each decision question. You answer on the card.",
+    autonomous: "The Oracle answers decision questions on the card. Checks, permissions and approvals stay with you.",
+  },
+  card: {
+    test: "You answer on the card. The Oracle replies in its own chat, which remains available after the card closes.",
+    autonomous: "The Oracle answers decision questions on the card. Its chat is archived when the card moves to Done or Canceled.",
+  },
+} as const;
+/** A tier target without its provider: `codex/model-example` reads as `model-example`. */
+const modelName = (target: string) => target.slice(target.indexOf("/") + 1);
+/** The select value of a per-card project that is not chosen yet. */
+const NO_PROJECT = "none";
+
+type OracleSettings = { cardProjectId: string | null; tier: string; reasoning: "medium" | "high" | "xhigh"; linkedBbProjectId: string | null };
+
+/** Where the card's own Oracle starts and on which models. */
+function OracleCardControls({ projectId, settings, save }: { projectId: string; settings: OracleSettings; save: (key: "cardProject" | "tier" | "reasoning", value: string) => void }) {
+  const projects = useTasksQuery(async client => (await client.call("listBbProjects")).bbProjects, ["projects:changed"], []);
+  const tiers = useTasksQuery(async client => (await client.call("listOracleTiers", { projectId })).tiers, ["projects:changed"], [projectId]);
+  const { tier, cardProjectId } = settings;
+  const offered = (projects.data ?? []).filter(project => project.id !== settings.linkedBbProjectId);
+  const projectOptions: (readonly [string, string])[] = [
+    ...(cardProjectId ? [] : [[NO_PROJECT, "Choose a project"] as const]),
+    ...offered.map(project => [project.id, project.name] as const),
+    // The saved project stays readable when the list cannot name it.
+    ...(cardProjectId && !offered.some(project => project.id === cardProjectId) ? [[cardProjectId, cardProjectId] as const] : []),
+  ];
+  const names = tiers.data?.map(entry => entry.name) ?? [];
+  const saved = tiers.data?.find(entry => entry.name === tier);
+  const tierHint = tiers.error ? "The model tiers could not be read from Spawn Gate."
+    : !tiers.data ? "Reading the model tiers from Spawn Gate…"
+    : saved ? `Spawn Gate starts the first available model: ${saved.models.map(modelName).join(", then ")}.`
+    : `Spawn Gate has no tier ${tier} for the linked bb project.`;
+  return <>
+    <SelectRow label="Oracle project" value={cardProjectId ?? NO_PROJECT} options={projectOptions} disabled={!projects.data} trailingSpace columns
+      hint="The first decision question starts the card’s Oracle in this bb project."
+      onChange={value => { if (value !== NO_PROJECT) save("cardProject", value); }} />
+    <SelectRow label="Model tier" ariaLabel="Oracle model tier" value={tier} options={(names.includes(tier) ? names : [tier, ...names]).map(name => [name, name] as const)} disabled={!tiers.data} trailingSpace columns
+      hint={tierHint} onChange={value => save("tier", value)} />
+    <SelectRow label="Reasoning" ariaLabel="Oracle reasoning" value={settings.reasoning} options={ORACLE_REASONING} disabled={false} trailingSpace columns
+      onChange={value => save("reasoning", value)} />
+  </>;
+}
 
 /** The Oracle session, picked from every BB project, and what it does with decision questions. */
 function OracleControls({ projectId }: { projectId: string }) {
@@ -204,26 +251,30 @@ function OracleControls({ projectId }: { projectId: string }) {
       if (latest.current === request) setPicked(undefined);
     }
   };
+  const sessionType = query.data?.sessionType ?? "permanent";
+  const mode = query.data?.mode ?? "test";
+  const saveSetting = (key: "sessionType" | "cardProject" | "tier" | "reasoning", value: string) => {
+    setError("");
+    void rpc.call("updateOracleCardSetting", { projectId, key, value }).then(() => query.refresh()).catch(e => failed(e, "Could not save the Oracle setting"));
+  };
   return <div className="space-y-3 rounded-lg border border-border px-4 py-3">
     <div className="space-y-1">
       <h4 className="text-sm font-medium">Oracle</h4>
       <p className="text-xs text-muted-foreground">A session that helps with decision questions.</p>
     </div>
-    <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
-      <span>Session</span>
-      <div className="flex w-full min-w-0 items-center gap-2 sm:w-auto">
+    <SelectRow label="Session type" ariaLabel="Oracle session type" value={sessionType} options={ORACLE_SESSION_TYPES} disabled={!query.data} trailingSpace columns
+      onChange={value => saveSetting("sessionType", value)} />
+    {query.data && sessionType === "card" ? <OracleCardControls projectId={projectId} settings={query.data} save={saveSetting} /> : <ColumnRow label={<span className="block">Session</span>}>
+      <div className="flex min-w-0 items-center gap-2">
         <ThreadPicker allProjects projectId={null} labelPrefix="Oracle session" emptyLabel="No session" searchPlaceholder="Search by session name"
-          className="flex-1 sm:w-48 sm:flex-none" value={threadId ?? ""} disabled={!query.data}
+          className="w-48 min-w-0" value={threadId ?? ""} disabled={!query.data}
           onChange={(id, _title, bbProjectId) => { if (bbProjectId) void save({ bbProjectId, threadId: id }); }} />
         {threadId ? <Button type="button" variant="ghost" size="icon" className="size-7 shrink-0 text-muted-foreground" aria-label="Remove Oracle session" onClick={() => void save(null)}><Icon name="Trash2" className="size-3.5" /></Button>
           : <span aria-hidden className="size-7 shrink-0" />}
       </div>
-    </div>
-    <SelectRow label="Mode" ariaLabel="Oracle mode" value={query.data?.mode ?? "test"} options={ORACLE_MODES} disabled={!query.data} trailingSpace
-      details={<>
-        <p><span className="font-medium">Test</span>: gets a copy of each decision question; you still decide.</p>
-        <p><span className="font-medium">Autonomous</span>: decision questions go to this session instead of you; it answers with the <code className="[overflow-wrap:anywhere]">work_board_answer_oracle_question</code> tool (not the CLI). Checks, permissions and approvals stay with you. A question it does not answer waits until you answer or take over.</p>
-      </>}
+    </ColumnRow>}
+    <SelectRow label="Mode" ariaLabel="Oracle mode" value={mode} options={ORACLE_MODES} disabled={!query.data} trailingSpace columns
+      hint={ORACLE_MODE_HINTS[sessionType][mode]}
       onChange={mode => { setError(""); void rpc.call("updateOracleMode", { projectId, mode }).then(() => query.refresh()).catch(e => failed(e, "Could not save Oracle mode")); }} />
     {problem ? <p role="alert" className="text-xs text-destructive">{problem}</p> : null}
   </div>;

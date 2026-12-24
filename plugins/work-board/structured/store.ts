@@ -18,7 +18,7 @@ import { touchAttention } from "../attention/ledger";
 import { endPauses } from "../pause/store";
 import { planningOn } from "../shared/project-settings";
 import { defaultTaskThreadId, deliverCommentToLatestAgent, notifyThread } from "../steer";
-import { answeredRoute, bindOracleHooks, captureOracle, dispatchOracle, isReservedOracleName, liveRoute, ORACLE_ANSWER_SOURCE_LINE, ORACLE_AUTHOR, oracleAnswerProven, oracleHeldIds, oracleView, OracleRefusal, rebuildSnapshot, recoverOracle, releaseQuestionRoutes, type OracleCaller, type OracleSnapshot } from "./oracle";
+import { answeredRoute, bindOracleHooks, captureOracle, dispatchOracle, isReservedOracleName, liveRoute, ORACLE_ANSWER_SOURCE_LINE, ORACLE_AUTHOR, ORACLE_BINDINGS, oracleAnswerProven, oracleHeldIds, oracleView, OracleRefusal, rebuildSnapshot, recoverOracle, releaseQuestionRoutes, type OracleCaller, type OracleSnapshot } from "./oracle";
 import { checkOutbox } from "./check-outbox";
 import { errorMessage } from "../shared/errors";
 import { planReviewThread, wakeReviewer } from "../plans/delivery";
@@ -27,6 +27,7 @@ import { planDebtService } from "../plan-debt/service";
 import { openPlanDebt, recordPlanDebtEvent } from "../plan-debt/store";
 import { planDebtCheckRefusal } from "../shared/plan-debt";
 import { createPlanStore } from "../plans/store";
+import { cardOracleThread } from "../db/oracle-routes";
 import { buildOwnerReviewSettledMessage, buildResultCopyMessage, buildReviewPausedMessage, buildReviewResumedMessage } from "../shared/plan-notes";
 import {
   questionSchema,
@@ -361,7 +362,10 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
   };
 
   // A return to the owner refreshes the card's counts, label and attention even though no revision changed.
-  bindOracleHooks(bb, (taskId) => { if (store.tasks.getTask(taskId)) store.transaction(() => syncDecisionLabel(taskId)); });
+  bindOracleHooks(bb, {
+    refresh: (taskId) => { if (store.tasks.getTask(taskId)) store.transaction(() => syncDecisionLabel(taskId)); },
+    lateOracle: async (closureId, threadId) => { store.tasks.closures.addOracle(closureId, threadId); await store.closures.lateLink(closureId, threadId); },
+  });
 
   /** The route follows the saved answer in the same write: the new revision is the one Oracle answered, and only an unbroken route can take it. */
   const markOracleAnswered = (next: TaskQuestion, fromRevision: number, generation: number) => {
@@ -381,7 +385,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
     if (task.archivedAt || isClosedStatus(project, task.status)) throw new OracleRefusal("The card is closed; the owner decides.");
     if ((current.kind ?? "decision") !== "decision" || current.spec) throw new OracleRefusal("This kind of question is answered by the owner.");
     if (current.withdrawnAt || current.supersededBy) throw new OracleRefusal("This question was withdrawn or replaced.");
-    const settings = db.prepare<[string], { mode: string; thread_id: string | null; bb_project_id: string | null; generation: number }>("SELECT mode, thread_id, bb_project_id, generation FROM oracle_settings WHERE tracker_id=?").get(task.projectId);
+    const settings = db.prepare<[string], { mode: string; thread_id: string | null; bb_project_id: string | null; generation: number }>(`SELECT mode, thread_id, bb_project_id, generation FROM ${ORACLE_BINDINGS} WHERE task_id=?`).get(task.id);
     if (!settings || settings.mode !== "autonomous" || settings.thread_id !== oracle.threadId || settings.bb_project_id !== oracle.projectId)
       throw new OracleRefusal("This session is not authorized to answer this question.");
     const ref = { questionId: current.id, revision: current.revision, generation: settings.generation };
@@ -670,14 +674,14 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
     | "setTemplate"
     | "deleteTemplate"
   > = {
-    listQuestions: ({ taskId }) => ({ questions: listQuestions(taskId).map(question => {
+    listQuestions: ({ taskId }) => { const oracleThreadId = cardOracleThread(db, taskId); return { ...(oracleThreadId ? { oracleThreadId } : {}), questions: listQuestions(taskId).map(question => {
       const commentId = answerCommentId(question);
       const supersedesTask = linkedTask(question, question.supersedes);
       const supersededByTask = linkedTask(question, question.supersededBy);
       const oracle = oracleView(db, question);
       return { ...question, ...(supersedesTask ? { supersedesTask } : {}), ...(supersededByTask ? { supersededByTask } : {}), ...(oracle ? { oracle } : {}), answerCommentId: commentId,
         answerAttachments: commentId ? store.tasks.listAttachmentsForComment(commentId).map(({ id, fileName, mime, sizeBytes }) => ({ id, fileName, mime, sizeBytes })) : [] };
-    }) }),
+    }) }; },
     questionCounts: ({ taskIds }) => ({
       counts: taskIds.length ? db.prepare<string[], { taskId: string; unanswered: number; decisions: number; checks: number; waitingOnOwner: number; planApproval: number; newestUnansweredAt: string | null }>(`
         SELECT t.id AS taskId,

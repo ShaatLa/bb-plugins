@@ -1450,7 +1450,8 @@ export const tasksRpcContract = {
       answerAttachments: z.array(z.object({ id: idSchema, fileName: z.string(), mime: z.string(), sizeBytes: z.number().int().nonnegative() }).strict()).optional(),
       /** Oracle's part in this revision (read side only, never stored or exported): holding the question, or the author of its saved answer. */
       oracle: z.object({ state: z.enum(["pending", "assigned", "answered"]), threadId: z.string() }).strict().optional(),
-    })) }).strict(),
+    })), /** The card's own Oracle session, when the per-card type has one: its chat is opened from the card. */
+      oracleThreadId: z.string().optional() }).strict(),
   },
   questionCounts: {
     input: z.object({ taskIds: z.array(idSchema).max(500) }).strict(),

@@ -236,7 +236,7 @@ it("says why the Oracle controls stay disabled when the settings cannot be read"
   } finally { cleanup(); await harness.dispose(); }
 });
 
-it("explains the Oracle modes behind the info button, saves Autonomous and reads it back", async () => {
+it("explains the Oracle mode in its hint, saves Autonomous and reads it back", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {
     const store = createStore(bb);
@@ -247,14 +247,57 @@ it("explains the Oracle modes behind the info button, saves Autonomous and reads
     const mode = await settings.findByRole("combobox", { name: "Oracle mode" });
     await waitFor(() => expect(mode).toHaveProperty("disabled", false));
     expect(mode.textContent).toBe("Test");
-    fireEvent.click(settings.getByRole("button", { name: "About Oracle mode" }));
-    const help = (await within(document.body).findByText(/decision questions go to this session/)).textContent;
-    expect(help).toContain("Autonomous");
-    expect(help).toContain("work_board_answer_oracle_question");
-    fireEvent.click(settings.getByRole("button", { name: "About Oracle mode" }));
+    expect(settings.getByText("The Oracle gets a copy of each decision question. You answer on the card.")).toBeTruthy();
     fireEvent.click(mode); fireEvent.click(await settings.findByRole("option", { name: "Autonomous" }));
     await waitFor(async () => expect(await harness.callRpc("getOracleSettings", { projectId: project.id })).toMatchObject({ mode: "autonomous" }));
     await waitFor(() => expect(mode.textContent).toBe("Autonomous"));
+    expect(settings.getByText("The Oracle answers decision questions on the card. Checks, permissions and approvals stay with you.")).toBeTruthy();
+  } finally { cleanup(); await harness.dispose(); }
+});
+
+it("shows the rows of the chosen Oracle session type and saves each on its own", async () => {
+  const tiers = { modelTiers: { top: ["codex/model-example-a", "claude-code/model-example-b"], fast: "codex/model-example-c" } };
+  const { bb, harness } = createFakePluginHost({ pluginId: "work-board", sdk: {
+    projects: { list: async () => [{ id: "proj_example", name: "Linked project" }, { id: "proj_oracle", name: "Oracle workspace" }] as never },
+    plugins: { callRpc: async () => tiers as never },
+  } });
+  try {
+    const store = createStore(bb);
+    registerTasksApi(bb, store);
+    const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue", linkedBbProjectId: "proj_example" });
+    bb.storage.database().prepare("INSERT INTO oracle_settings(tracker_id, bb_project_id, thread_id) VALUES (?, ?, ?)").run(project.id, "proj_other", "thr_oracle");
+    const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)]));
+    const thread = threadSummary({ id: "thr_oracle", projectId: "proj_other", title: "Oracle" });
+    const settings = renderSlot(app.settingsSections[0]!, {}, { rpc, sdk: { threads: { list: async () => [thread] } } });
+    const read = () => harness.callRpc("getOracleSettings", { projectId: project.id });
+    const choose = async (name: string, option: string) => {
+      const select = await settings.findByRole("combobox", { name });
+      await waitFor(() => expect(select).toHaveProperty("disabled", false));
+      fireEvent.click(select);
+      fireEvent.click(await settings.findByRole("option", { name: option }));
+    };
+    await settings.findByRole("button", { name: "Oracle session: Oracle" });
+    expect(settings.queryByRole("combobox", { name: "Oracle project" })).toBeNull();
+    await choose("Oracle session type", "Session per card");
+    await settings.findByRole("combobox", { name: "Oracle project" });
+    expect(settings.queryByRole("button", { name: /^Oracle session:/ })).toBeNull();
+    expect(await settings.findByText("Spawn Gate starts the first available model: model-example-a, then model-example-b.")).toBeTruthy();
+    const projects = settings.getByRole("combobox", { name: "Oracle project" });
+    await waitFor(() => expect(projects).toHaveProperty("disabled", false));
+    fireEvent.click(projects);
+    expect(await settings.findByRole("option", { name: "Oracle workspace" })).toBeTruthy();
+    expect(settings.queryByRole("option", { name: "Linked project" })).toBeNull();
+    fireEvent.click(settings.getByRole("option", { name: "Oracle workspace" }));
+    await waitFor(async () => expect(await read()).toMatchObject({ cardProjectId: "proj_oracle" }));
+    await choose("Oracle model tier", "fast");
+    expect(await settings.findByText("Spawn Gate starts the first available model: model-example-c.")).toBeTruthy();
+    await choose("Oracle reasoning", "Extra high");
+    await choose("Oracle mode", "Autonomous");
+    await waitFor(async () => expect(await read()).toMatchObject({ sessionType: "card", cardProjectId: "proj_oracle", tier: "fast", reasoning: "xhigh", mode: "autonomous" }));
+    expect(settings.getByText("The Oracle answers decision questions on the card. Its chat is archived when the card moves to Done or Canceled.")).toBeTruthy();
+    await choose("Oracle session type", "Permanent session");
+    expect(await settings.findByRole("button", { name: "Oracle session: Oracle" })).toBeTruthy();
+    expect(await read()).toMatchObject({ sessionType: "permanent", threadId: "thr_oracle" });
   } finally { cleanup(); await harness.dispose(); }
 });
 

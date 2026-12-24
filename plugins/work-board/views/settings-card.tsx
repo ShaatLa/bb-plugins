@@ -98,9 +98,21 @@ export function SettingsCard({ title, description, details, children, actions, s
   );
 }
 
+/** A label, with its hint under it, beside its control; one column on a viewport of 460px or less. */
+export function ColumnRow({ label, hint, children }: { label: ReactNode; hint?: ReactNode; children: ReactNode }) {
+  return (
+    <div className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-4 gap-y-2 text-sm max-[460px]:grid-cols-[minmax(0,1fr)] max-[460px]:gap-y-[5px]">
+      <div className="min-w-0 space-y-[3px] pt-[5px] max-[460px]:pt-0">{label}{hint}</div>
+      {children}
+    </div>
+  );
+}
+
 /** A bordered list with its visible label. `trailingSpace` lines it up with a row whose control has an icon button after it. */
-export function SelectRow<T extends string>({ label, ariaLabel = label, value, options, disabled, onChange, hint, details, trailingSpace, children }: {
-  label: string; ariaLabel?: string; value: T; options: readonly (readonly [T, string])[]; disabled: boolean; onChange: (value: T) => void; hint?: ReactNode; details?: ReactNode; trailingSpace?: boolean; children?: ReactNode;
+export function SelectRow<T extends string>({ label, ariaLabel = label, value, options, disabled, onChange, hint, details, trailingSpace, columns, children }: {
+  label: string; ariaLabel?: string; value: T; options: readonly (readonly [T, string])[]; disabled: boolean; onChange: (value: T) => void; hint?: ReactNode; details?: ReactNode; trailingSpace?: boolean;
+  /** Lays the row out as a `ColumnRow`: the hint sits under the label, not under the whole row. */
+  columns?: boolean; children?: ReactNode;
 }) {
   const id = useId();
   const select = (
@@ -111,13 +123,15 @@ export function SelectRow<T extends string>({ label, ariaLabel = label, value, o
       </SelectContent>
     </Select>
   );
+  const name = <span className="flex min-w-0 items-center gap-1">{label}{details ? <InfoButton label={ariaLabel}>{details}</InfoButton> : null}</span>;
+  const hintText = hint ? <p id={`${id}-hint`} className="text-xs text-muted-foreground">{hint}</p> : null;
+  const control = trailingSpace ? <div className="flex items-center gap-2">{select}<span aria-hidden className="size-7 shrink-0" /></div> : select;
   return (
     <div className="space-y-1">
-      <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
-        <span className="flex min-w-0 items-center gap-1">{label}{details ? <InfoButton label={ariaLabel}>{details}</InfoButton> : null}</span>
-        {trailingSpace ? <div className="flex items-center gap-2">{select}<span aria-hidden className="size-7 shrink-0" /></div> : select}
-      </div>
-      {hint ? <p id={`${id}-hint`} className="text-xs text-muted-foreground">{hint}</p> : null}
+      {columns ? <ColumnRow label={name} hint={hintText}>{control}</ColumnRow> : <>
+        <div className="flex flex-wrap items-center justify-between gap-2 text-sm">{name}{control}</div>
+        {hintText}
+      </>}
       {children}
     </div>
   );

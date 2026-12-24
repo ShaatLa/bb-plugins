@@ -75,6 +75,10 @@ const ROWS: { name: string; key: string; value: unknown; other: unknown; after?:
   { name: "sessionRoleInstructions", key: "sessionRoleInstructions", value: "Keep the report short", other: "Something else" },
   { name: "oracleMode", key: "oracleMode", value: "autonomous", other: "test" },
   { name: "oracleThread", key: "oracleThread", value: "thr_oracle", other: null },
+  { name: "oracleSessionType", key: "oracleSessionType", value: "card", other: "permanent" },
+  { name: "oracleCardProject", key: "oracleCardProject", value: "proj_oracle", other: null },
+  { name: "oracleTier", key: "oracleTier", value: "fast", other: "top" },
+  { name: "oracleReasoning", key: "oracleReasoning", value: "xhigh", other: "high" },
   { name: "status flag", key: "statusRequiresApprovedPlan.in_review", value: true, other: false },
 ];
 
@@ -178,6 +182,10 @@ it("refuses a plugin caller's closed write on every owner route and takes it on 
     ["updateAttentionMode", { mode: "live" }, "attentionMode", "live"],
     ["updateOracleMode", { mode: "autonomous" }, "oracleMode", "autonomous"],
     ["updateOracleBinding", { bbProjectId: BB_PROJECT, threadId: "thr_oracle" }, "oracleThread", "thr_oracle"],
+    ["updateOracleCardSetting", { key: "sessionType", value: "card" }, "oracleSessionType", "card"],
+    ["updateOracleCardSetting", { key: "cardProject", value: "proj_oracle" }, "oracleCardProject", "proj_oracle"],
+    ["updateOracleCardSetting", { key: "tier", value: "fast" }, "oracleTier", "fast"],
+    ["updateOracleCardSetting", { key: "reasoning", value: "medium" }, "oracleReasoning", "medium"],
     ["updateAttentionManager", { manager: "thr_next" }, "manager", "thr_next"],
   ];
   const all = async () => (await f.rpc("config.get", { projectId: f.id })).values;

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { oracleReasoningSchema, oracleSessionTypeSchema } from "./oracle";
 
 
 /** Why a manager session cannot receive notices; each cause has its own text and none is ever reported as another. */
@@ -67,7 +68,17 @@ const settingsSchema = z.object({
 export const attentionUiMethods = {
   getOracleSettings: {
     input: z.object({ projectId: trackerProjectId }).strict(),
-    output: z.object({ bbProjectId: z.string().nullable(), threadId: z.string().nullable(), mode: z.enum(["test", "autonomous"]) }).strict(),
+    output: z.object({ bbProjectId: z.string().nullable(), threadId: z.string().nullable(), mode: z.enum(["test", "autonomous"]), sessionType: oracleSessionTypeSchema, cardProjectId: z.string().nullable(), tier: z.string(), reasoning: oracleReasoningSchema, linkedBbProjectId: z.string().nullable() }).strict(),
+  },
+  /** One value of the per-card type, or the type itself. */
+  updateOracleCardSetting: {
+    input: z.object({ projectId: trackerProjectId, key: z.enum(["sessionType", "cardProject", "tier", "reasoning"]), value: z.string().max(100).nullable() }).strict(),
+    output: z.object({ ok: z.literal(true) }).strict(),
+  },
+  /** The model tiers of the linked bb project, as Spawn Gate holds them. */
+  listOracleTiers: {
+    input: z.object({ projectId: trackerProjectId }).strict(),
+    output: z.object({ tiers: z.array(z.object({ name: z.string(), models: z.array(z.string()) }).strict()) }).strict(),
   },
   updateOracleBinding: {
     input: z.object({ projectId: trackerProjectId, bbProjectId: z.string().regex(/^proj_[A-Za-z0-9_-]+$/).nullable(), threadId: z.string().regex(/^thr_[A-Za-z0-9_-]+$/).nullable() }).strict(),

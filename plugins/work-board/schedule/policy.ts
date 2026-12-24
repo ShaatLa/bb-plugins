@@ -54,6 +54,22 @@ export async function callStartV2(bb: BbPluginApi, input: { projectId: string; p
   return bb.sdk.plugins.callRpc({ pluginId: GATE_PLUGIN_ID, method: "start.v2", input, outputSchema: startV2Output });
 }
 
+const tierStartOutput = z.union([
+  z.object({ outcome: z.literal("success"), threadId: z.string() }).passthrough(),
+  z.object({ outcome: z.literal("refused"), reasonCode: z.string(), message: z.string() }).passthrough(),
+]);
+/** Spawn Gate's `tiers.start.v1`: a root session in `projectId` on the first available model of a tier of `tierProjectId`. */
+export async function callTierStart(bb: BbPluginApi, input: { projectId: string; tierProjectId: string; tier: string; title: string; brief: string; reasoningLevel: string; permissionMode: "auto" }) {
+  return bb.sdk.plugins.callRpc({ pluginId: GATE_PLUGIN_ID, method: "tiers.start.v1", input, outputSchema: tierStartOutput });
+}
+
+const tierConfig = z.object({ modelTiers: z.record(z.string(), z.union([z.string(), z.array(z.string())])).optional() }).passthrough();
+/** The model tiers of a bb project in Spawn Gate, each with its targets in order. */
+export async function readModelTiers(bb: BbPluginApi, bbProjectId: string): Promise<{ name: string; models: string[] }[]> {
+  const config = await bb.sdk.plugins.callRpc({ pluginId: GATE_PLUGIN_ID, method: "config.get", input: { projectId: bbProjectId, key: "modelTiers" }, outputSchema: tierConfig, signal: AbortSignal.timeout(READ_TIMEOUT_MS) });
+  return Object.entries(config.modelTiers ?? {}).map(([name, value]) => ({ name, models: Array.isArray(value) ? value : [value] }));
+}
+
 /** The code a builder wrote on the first line of its stderr, which Spawn Gate's error message carries. */
 export const reasonCodeOf = (message: string) => /"reasonCode"\s*:\s*"([a-z][a-z0-9_]{0,39})"/.exec(message)?.[1] ?? null;
 

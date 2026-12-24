@@ -7,7 +7,8 @@ import { writeAutoLimitSetting } from "../active-limit/auto";
 import { getAutoLimit } from "../active-limit/store";
 import { assignManager } from "../attention/manager-claim";
 import { configuredManager, getModeRow, kindState } from "../attention/modes";
-import { readOracleSettings, writeOracleBinding, writeOracleMode } from "../attention/oracle-settings";
+import { readOracleSettings, writeOracleBinding, writeOracleCardSetting, writeOracleMode } from "../attention/oracle-settings";
+import { ORACLE_CARD_CONFIG_SETTING, ORACLE_CARD_SETTINGS } from "../shared/oracle";
 import { attentionService } from "../attention/service";
 import { consumeManagerGrant, currentManagerGrantAuthority } from "../manager-grants/grants";
 import { pauseMode, setPauseMode } from "../pause/store";
@@ -47,6 +48,10 @@ const SETTINGS = {
   sessionRoleInstructions: { subject: "session role instructions are changed", schema: sessionRoleInstructionsSchema },
   oracleMode: { subject: "the Oracle mode is changed", schema: z.enum(["test", "autonomous"]) },
   oracleThread: { subject: "the Oracle thread is changed", schema: threadOrNull },
+  oracleSessionType: { subject: "the Oracle session type is changed", schema: ORACLE_CARD_SETTINGS.sessionType },
+  oracleCardProject: { subject: "the per-card Oracle project is changed", schema: ORACLE_CARD_SETTINGS.cardProject },
+  oracleTier: { subject: "the per-card Oracle model tier is changed", schema: ORACLE_CARD_SETTINGS.tier },
+  oracleReasoning: { subject: "the per-card Oracle reasoning level is changed", schema: ORACLE_CARD_SETTINGS.reasoning },
 } as const;
 const STATUS_FLAG = { subject: "which statuses need an approved plan is changed", schema: z.boolean() };
 
@@ -156,6 +161,11 @@ function priorOf(bb: BbPluginApi, store: TasksApiStore, projectId: string, key: 
     case "sessionRoleInstructions": return project.sessionRoleInstructions ?? null;
     case "oracleMode": { const { mode, generation } = readOracleSettings(db, projectId); return { mode, generation }; }
     case "oracleThread": { const { bbProjectId, threadId, generation } = readOracleSettings(db, projectId); return { bbProjectId, threadId, generation }; }
+    case "oracleSessionType": case "oracleCardProject": case "oracleTier": case "oracleReasoning": {
+      const settings = readOracleSettings(db, projectId);
+      const current = { sessionType: settings.sessionType, cardProject: settings.cardProjectId, tier: settings.tier, reasoning: settings.reasoning };
+      return { [key]: current[ORACLE_CARD_CONFIG_SETTING[key]!], generation: settings.generation };
+    }
   }
 }
 
@@ -210,6 +220,8 @@ export async function writeManagerSetting(bb: BbPluginApi, store: TasksApiStore,
     writeOracleMode(bb, projectId, value as "test" | "autonomous", authorize);
   } else if (key === "oracleThread") {
     await writeOracleBinding(bb, projectId, { threadId: value as string | null }, authorize);
+  } else if (Object.hasOwn(ORACLE_CARD_CONFIG_SETTING, key)) {
+    writeOracleCardSetting(bb, projectId, ORACLE_CARD_CONFIG_SETTING[key]!, value as string | null, authorize);
   } else {
     writeProjectUpdate(bb, store, { projectId, [key]: value }, authorize);
   }
