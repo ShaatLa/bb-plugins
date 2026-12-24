@@ -244,10 +244,17 @@ it("waits for a legacy directory lock, never removes it, and the sweep keeps loc
   await mkdir(base, { recursive: true }); await mkdir(`${w.mirror}.lock`);
   await writeFile(`${w.mirror}.flock`, ""); await utimes(`${w.mirror}.flock`, 1, 1);
   await mkdir(join(base, "0123456789abcdef")); await utimes(join(base, "0123456789abcdef"), 1, 1);
-  const a = w.start(`echo ran > "${w.dir}/ran"`);
-  await sleep(1500); expect(await exists(join(w.dir, "ran"))).toBe(false); expect(await exists(`${w.mirror}.lock`)).toBe(true);
-  await rm(`${w.mirror}.lock`, { recursive: true }); await exited(a);
-  expect(await exists(join(w.dir, "ran"))).toBe(true); expect(await exists(`${w.mirror}.lock`)).toBe(false);
+  const a = w.start(`pwd > "${w.dir}/ran"`, { LIVE_OUTPUT: "1" });
+  let waiting = false;
+  for (let i = 0; i < 2000 && !waiting && a.exitCode === null; i++) {
+    const logs = (await readdir(w.dir)).filter(f => f.startsWith("log.live."));
+    waiting = (await Promise.all(logs.map(f => readFile(join(w.dir, f), "utf8")))).some(s => s.includes("slots-run mirror-wait "));
+    if (!waiting) await sleep(10);
+  }
+  expect(waiting, "remote runner must reach the legacy lock").toBe(true);
+  expect(await exists(join(w.dir, "ran"))).toBe(false); expect(await exists(`${w.mirror}.lock`)).toBe(true);
+  await rm(`${w.mirror}.lock`, { recursive: true }); expect(await exited(a)).toBe(0);
+  expect((await readFile(join(w.dir, "ran"), "utf8")).trim()).toBe(w.mirror); expect(await exists(`${w.mirror}.lock`)).toBe(false);
   expect(await exists(`${w.mirror}.flock`)).toBe(true); expect(await exists(join(base, "0123456789abcdef"))).toBe(false);
 }, 30000);
 
