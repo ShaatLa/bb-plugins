@@ -10,7 +10,7 @@ import { ThreadPickerDialog } from "./thread-picker-dialog";
 import { debounce, useStatus } from "./use-status";
 import { Choice, Collapsible, Nested, NumberRow, ResetButton, Row, TextRow, errorClass, minutes } from "./settings-fields";
 
-type Contract = { [K in "settingsRead" | "settingsWrite"]: { input: StandardSchemaV1<RpcMethods[K]["input"]>; output: StandardSchemaV1<RpcMethods[K]["output"]> } };
+type Contract = { [K in "settingsRead" | "settingsWrite" | "observer"]: { input: StandardSchemaV1<RpcMethods[K]["input"]>; output: StandardSchemaV1<RpcMethods[K]["output"]> } };
 export const EVENTS = [
   ["warn", "Expiry warning", "An idle lease is approaching expiry."],
   ["expire", "Lease expired", "A lease expired and its slot was freed."],
@@ -43,6 +43,17 @@ export function SlotsSettings() {
   const [fieldErrors, setFieldErrors] = useState<Errors>({});
   const [busy, setBusy] = useState(false);
   const [picking, setPicking] = useState(false);
+  const [projects, setProjects] = useState<{ id: string; name: string }[]>([]);
+  const [effective, setEffective] = useState<RpcMethods["observer"]["output"] | null>(null);
+  const projectId = String(data?.values.observerProjectId ?? "");
+  useEffect(() => { let cancelled = false; void Promise.resolve().then(() => sdk.projects.list({ includePersonal: true })).then(async list => {
+    const choices = await Promise.all(list.map(async project => {
+      try { const result = await rpc.call("observer", { projectId: project.id }); return (result.ok && result.data.tracker) || project.id === projectId ? project : null; }
+      catch { return project.id === projectId ? project : null; }
+    }));
+    if (!cancelled) setProjects(choices.filter((project): project is NonNullable<typeof project> => project !== null));
+  }).catch(() => {}); return () => { cancelled = true; }; }, [sdk, rpc, projectId]);
+  useEffect(() => { let cancelled = false; if (projectId) void rpc.call("observer", {}).then(result => { if (!cancelled) setEffective(result); }).catch(() => { if (!cancelled) setEffective(null); }); else setEffective(null); return () => { cancelled = true; }; }, [rpc, projectId, data]);
   // What the lookups found for one observer id; it shows only while that id is still the saved observer.
   const [observerInfo, setObserverInfo] = useState<{ id: string; title: string; project: string | null } | null>(null);
   // Which machine the page shows: "this" or a host id. Page-local, never stored. The fields of the shown machine are keyed by it, so a draft, an error or a
@@ -192,7 +203,10 @@ export function SlotsSettings() {
         onClick={() => { const next = new Map(loadLimits); next.delete(id); void saveMap("remoteLoadMax", next, `remoteLoadMax:${id}`).then(() => restart(`load:${id}`)).catch(() => {}); }}>Use default</Button> : undefined}
       {...field(`remoteLoadMax:${id}`)} />
   </SettingsRowList>;
-  const observerSummary = `${observer ? `${observerTitle}${observerProject ? ` · ${observerProject}` : ""}` : "No observer"} · ${selected.length} of ${events.length} events on`;
+  const resolved = effective?.ok ? effective.data : null;
+  const managerActive = projectId && resolved?.projectId === projectId && resolved.source === "manager";
+  const trackerHint = !projectId ? "Use the current manager of the selected project's tracker." : resolved?.tracker ? `${resolved.tracker.name} · ${managerActive ? `Current manager: ${resolved.title ?? resolved.threadId}` : "Manager unavailable. Using the fallback thread."}` : "Manager unavailable. Using the fallback thread.";
+  const observerSummary = `${managerActive ? `${resolved?.title ?? resolved?.threadId} · ${resolved?.tracker?.name ?? "Work Board"}` : observer ? `${observerTitle}${projectId ? " · Fallback" : observerProject ? ` · ${observerProject}` : ""}` : "No observer"} · ${selected.length} of ${events.length} events on`;
   return <div className="max-w-2xl space-y-6">
     <p className="text-xs text-muted-foreground">Changes apply immediately.</p>
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
@@ -222,7 +236,13 @@ export function SlotsSettings() {
       </SettingsRowList></SettingsSection>
       {/* Open by default: per-event recipients are planned for this section. */}
       <Collapsible title="Observer and notifications" summary={observerSummary} open>
-        <Row label="Observer thread" description="Receives manager notifications. Any project's session on this BB server or on a listed machine." error={fieldErrors.observerThreadId} errorId="observerThreadId-error">
+        <Row label="Work Board tracker" description={trackerHint} error={fieldErrors.observerProjectId} errorId="observerProjectId-error">
+          <Select value={projectId || "none"} onValueChange={value => apply("observerProjectId", value === "none" ? "" : value)}>
+            <SelectTrigger className="w-auto max-w-full" data-setting="observerProjectId" aria-label="Choose tracker by bb project"><SelectValue placeholder="Choose project…" /></SelectTrigger>
+            <SelectContent><SelectItem value="none">Choose project…</SelectItem>{projects.map(project => <SelectItem key={project.id} value={project.id}>{project.name}</SelectItem>)}</SelectContent>
+          </Select>{projectId && <Button size="sm" variant="ghost" onClick={() => apply("observerProjectId", "")}>Clear</Button>}
+        </Row>
+        <Row label={projectId ? "Fallback thread" : "Observer thread"} description={projectId ? (managerActive || !observer ? "Receives notifications when Work Board cannot resolve a manager." : <span className="font-medium text-foreground">Currently receiving notifications.</span>) : "Receives manager notifications. Any project's session on this BB server or on a listed machine."} error={fieldErrors.observerThreadId} errorId="observerThreadId-error">
           {observer ? <Button variant="link" className="h-auto min-w-0 max-w-full whitespace-normal p-0 text-left [overflow-wrap:anywhere]" onClick={() => navigate.toThread(observer)}>{observerTitle}{observerProject ? ` · ${observerProject}` : ""}</Button> : <span className="text-sm text-muted-foreground">None</span>}
           <Button size="sm" variant="outline" data-setting="observerThreadId" aria-invalid={fieldErrors.observerThreadId ? true : undefined} aria-describedby={fieldErrors.observerThreadId ? "observerThreadId-error" : undefined} onClick={() => setPicking(true)}>Choose thread…</Button>{observer && <Button size="sm" variant="ghost" onClick={() => apply("observerThreadId", "")}>Clear</Button>}
         </Row>

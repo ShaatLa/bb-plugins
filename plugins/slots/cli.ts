@@ -94,7 +94,7 @@ function humanOutput(method: string, data: unknown): string {
     case "observer": {
       const view = data as ObserverView;
       const routes = Object.entries(view.eventThreads ?? {});
-      return `Observer ${view.threadId ? `${view.threadId} · ${line(view.title ?? view.threadId)}` : "none"} · events: ${view.events.join(", ") || "none"}${routes.length ? ` · by event: ${routes.map(([event, id]) => `${event}=${id}`).join(", ")}` : ""}`;
+      return `Observer ${view.threadId ? `${view.threadId} · ${line(view.title ?? view.threadId)}` : "none"}${view.projectId ? ` · ${view.source === "manager" ? "Work Board manager" : "fallback"} (${view.tracker?.name ?? view.projectId})` : ""} · events: ${view.events.join(", ") || "none"}${routes.length ? ` · by event: ${routes.map(([event, id]) => `${event}=${id}`).join(", ")}` : ""}`;
     }
     case "localModelReadiness": {
       const { state, reasonCode } = data as LocalModelReadiness;
@@ -270,8 +270,8 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
       { name: "recipient", description: "Thread ID, or none to send that kind to the observer again", required: false },
     ], options: {
       json, thread: { type: "string", description: "New observer thread ID" },
-      self: { type: "boolean", description: "Make the calling thread the observer" },
-      clear: { type: "boolean", description: "Clear the observer" },
+      self: { type: "boolean", description: "Set the calling thread as the fallback observer" },
+      clear: { type: "boolean", description: "Clear the fallback observer" },
       events: { type: "string", description: "Comma-separated observer event names (empty disables)" },
     }, async run(i, c) {
       if (i.positionals.operation !== undefined) {

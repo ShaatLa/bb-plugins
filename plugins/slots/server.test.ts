@@ -279,7 +279,8 @@ it("observer CLI and tool show, self, hand over, filter and clear through settin
   expect(h.send).toHaveBeenCalledWith(expect.objectContaining({ threadId: "b", input: [expect.objectContaining({ text: expect.stringContaining("Events: warn, expire") })] }));
   expect(h.send).toHaveBeenCalledWith(expect.objectContaining({ threadId: "a", input: [expect.objectContaining({ text: expect.stringContaining("Observer handed over to Title b") })] }));
   expect((await h.harness.behavior.runCli(["observer"])).stdout).toContain("b · Title b");
-  expect(JSON.parse(await h.harness.behavior.callAgentTool("slots_observer", { self: true }, { threadId: "a" }) as string)).toMatchObject({ ok: true, data: { threadId: "a" } });
+  expect(JSON.parse(await h.harness.behavior.callAgentTool("slots_observer", { self: true }, { threadId: "a" }) as string)).toMatchObject({ ok: false, error: { code: "forbidden" } });
+  expect(JSON.parse(await h.harness.behavior.callAgentTool("slots_observer", { toThreadId: "a" }, { threadId: "b" }) as string)).toMatchObject({ ok: true, data: { threadId: "a" } });
   expect(await h.invoke("observer", { events: "" })).toMatchObject({ ok: true, data: { events: [] } });
   expect((await h.harness.behavior.runCli(["observer", "--clear", "--json"])).exitCode).toBe(0);
   expect((await h.view()).hostSettings.local.observerThreadId).toBeNull();
@@ -468,8 +469,10 @@ it("config CLI and tool share validation, unset explicit keys, and preserve conf
   expect((await h.harness.behavior.runCli(["config", "set", "unknown", "1"])).exitCode).toBe(1);
   expect((await h.harness.behavior.runCli(["config", "unset", "heavyCapacity", "--json"])).stdout).toContain('"set":false');
   expect((await h.harness.behavior.runCli(["config", "get", "loadMax"])).stdout.trim()).toBe(`loadMax = ${(await h.view()).hostSettings.local.loadMax}`);
-  const response = await h.harness.behavior.callAgentTool("slots_config", { operation: "set", key: "loadMax", value: 12 });
+  await h.configure({ observerThreadId: "a" });
+  const response = await h.harness.behavior.callAgentTool("slots_config", { operation: "set", key: "loadMax", value: 12 }, { threadId: "a" });
   expect(JSON.parse(response as string)).toEqual({ ok: true, data: { key: "loadMax", value: 12, default: expect.any(Number), max: expect.any(Number), set: true } });
+  await h.invoke("config", { operation: "unset", key: "observerThreadId" });
   expect(await h.invoke("config", { operation: "get", key: "grantMode" })).toEqual({ ok: true, data: { key: "grantMode", value: "auto", default: "auto", set: false } });
   expect(await h.invoke("config", { operation: "show" })).toMatchObject({ ok: true, data: { values: { loadMax: 12 }, setKeys: ["loadMax"] } });
   vi.spyOn(h.runtime.store, "saveConfig").mockRejectedValueOnce(new Error("disk full"));
@@ -1947,6 +1950,31 @@ describe("Docker health of other machines", () => {
     dockerSample.mockImplementation(async () => ({ files: { used: 20, limit: 100 }, containers: null, unknown: { containers: "disabled" } }));
     for (cycles = 3; cycles <= 5; cycles++) await cycle();
     expect((await h.view()).dockerHosts![0]).toMatchObject({ holding: true, reasons: ["stale-container"], containers: { state: "unknown", code: "disabled" } });
+  });
+
+  it("routes an active Docker incident to the current project manager and drains to an eligible observer", async () => {
+    const dockerSample = vi.fn(async () => ({ files: { used: 80, limit: 100 }, containers: [] }));
+    const h = await setup(undefined, undefined, undefined, undefined, { settings: { dockerHealthMode: "hold", dockerHealthManagers: "proj_example=a" }, runtime: { dockerSample, dockerDesktopDescriptors: async () => null } });
+    for (const id of ["a", "b", "child"]) h.threads.set(id, makeThreadResponse({ id, title: id, projectId: "proj_example", environmentId: "env" }));
+    let manager = "a";
+    h.harness.sdk.stub("plugins.callRpc", async () => ({ status: "assigned", tracker: { id: "tracker_example", name: "Example", url: "/example" }, manager: { threadId: manager } }));
+    await h.configure({ observerProjectId: "proj_example" });
+    const lease = await h.grant("child"); h.send.mockClear();
+    let cycles = 0;
+    const cycle = async () => { h.advance(60_000); cycles++; const service = h.harness.behavior.runService("docker-health"); try { await vi.waitFor(() => expect(dockerSample).toHaveBeenCalledTimes(cycles)); await new Promise(resolve => setTimeout(resolve, 50)); } finally { service.controller.abort(); await service.done; } };
+    await cycle(); await cycle();
+    expect((await h.view()).dockerHosts![0]).toMatchObject({ mode: "hold", holding: true });
+    expect(h.send).toHaveBeenCalledWith(expect.objectContaining({ threadId: "a" }));
+    manager = "b"; h.send.mockClear(); await cycle();
+    expect(h.send).toHaveBeenCalledWith(expect.objectContaining({ threadId: "b" }));
+    expect(h.send).not.toHaveBeenCalledWith(expect.objectContaining({ threadId: "a" }));
+    await h.invoke("release", { threadId: "child", leaseId: lease.id }); h.send.mockClear(); await cycle();
+    expect(h.send).toHaveBeenCalledWith(expect.objectContaining({ threadId: "b" }));
+    expect(h.send).not.toHaveBeenCalledWith(expect.objectContaining({ threadId: "a" }));
+    h.harness.sdk.stub("plugins.callRpc", async () => { throw new Error("not installed"); });
+    h.send.mockClear(); await cycle();
+    expect(h.send).toHaveBeenCalledWith(expect.objectContaining({ threadId: "a" }));
+    expect(h.send).not.toHaveBeenCalledWith(expect.objectContaining({ threadId: "b" }));
   });
 
   it("reports a probe that does not answer within 5 seconds as a timeout and sends one request per machine per cycle", async () => {
@@ -3617,5 +3645,81 @@ describe("mirrorRecover (bb slots mirror recover)", () => {
     const plan = await h.invoke("mirrorRecover", { hostId: "local", mode: "plan", key: KEY });
     expect(plan).toMatchObject({ ok: true, data: { result: "refused", code: "no-baseline" } });
     expect(calls.map(c => [c.method, c.input, c.hostId])).toEqual([["mirrorRecover", { mode: "list" }, "local"], ["mirrorRecover", { mode: "plan", key: KEY }, "local"]]);
+  });
+});
+
+describe("Work Board observer", () => {
+  const tracker = { id: "tracker_example", name: "Example tracker", url: "/example" };
+  const installManager = (h: Awaited<ReturnType<typeof setup>>, current: () => string | null) => {
+    h.harness.sdk.stub("plugins.callRpc", async () => current() ? { status: "assigned", tracker, manager: { threadId: current() } } : { status: "unavailable", reason: "manager_not_set", tracker });
+  };
+  const configuredTools = async (h: Awaited<ReturnType<typeof setup>>, id: string) => (await h.harness.behavior.resolveAgentConfiguration(makePluginAgentConfigurationContext({ project: { id: "proj_example" }, thread: { id } }))).tools.map(t => t.name);
+
+  it("routes ordinary and verified watcher notices to the latest manager without a sampler refresh", async () => {
+    const cwd = await realpath(process.cwd());
+    const h: Awaited<ReturnType<typeof setup>> = await setup(undefined, undefined, { watchWindowSeconds: 60, observerEvents: "revoke,unleased-load" }, {
+      sample: async () => { const startAt = h.runtime.now(); h.advance(30_000); return { startAt, endAt: h.runtime.now(), valid: true, unknownCores: 0, perPid: [{ cwd, cores: 30 }], cwdChanged: [], stats: { psMs: 0, lsofMs: 0, lsofCalls: 0, cacheSize: 0 } }; },
+    });
+    let manager = "b"; installManager(h, () => manager);
+    await h.configure({ observerProjectId: "proj_example" });
+    const lease = await h.grant("child"); h.send.mockClear();
+    await h.invoke("revoke", { leaseId: lease.id, reason: "test" });
+    expect((await h.view()).deliveries).toEqual(expect.arrayContaining([expect.objectContaining({ delivery: { event: "revoke", recipient: "b", via: "general-observer", result: "sent" } })]));
+    manager = "a"; h.send.mockClear();
+    h.harness.sdk.stub("threads.list", async () => [h.threads.get("child")!]);
+    h.harness.sdk.stub("environments.get", async () => ({ hostId: "local", status: "ready", path: cwd }) as never);
+    const service = h.harness.behavior.runService("watcher");
+    try { await vi.waitFor(async () => expect((await h.view()).deliveries).toEqual(expect.arrayContaining([expect.objectContaining({ delivery: { event: "unleased-load", recipient: "a", via: "general-observer", result: "sent" } })]))); }
+    finally { service.controller.abort(); await service.done; }
+    expect(h.send).toHaveBeenCalledWith(expect.objectContaining({ threadId: "a" }));
+  });
+
+  it("deduplicates a manager who is also the participant and keeps explicit routes and disabled filters", async () => {
+    const h = await setup(); let manager = "a"; installManager(h, () => manager);
+    await h.configure({ observerProjectId: "proj_example", observerEvents: "revoke" });
+    const lease = await h.grant("a"); h.send.mockClear();
+    await h.invoke("revoke", { leaseId: lease.id, reason: "test" });
+    expect((h.send.mock.calls as unknown as [{ threadId: string }][]).filter(([call]) => call.threadId === "a")).toHaveLength(1);
+    expect((await h.view()).deliveries ?? []).toHaveLength(0);
+    manager = "b";
+    await h.configure({ observerEventThreads: "revoke=a" });
+    const next = await h.grant("child"); h.send.mockClear();
+    await h.invoke("revoke", { leaseId: next.id, reason: "test" });
+    expect((await h.view()).deliveries).toEqual(expect.arrayContaining([expect.objectContaining({ delivery: expect.objectContaining({ recipient: "a", via: "event-setting" }) })]));
+    await h.configure({ observerEvents: "" });
+    const last = await h.grant("child"); h.send.mockClear();
+    await h.invoke("revoke", { leaseId: last.id, reason: "test" });
+    expect((h.send.mock.calls as unknown as [{ threadId: string }][]).some(([call]) => call.threadId === "a" || call.threadId === "b")).toBe(false);
+  });
+
+  it("moves tools at refresh and refuses the former manager before refresh without side effects", async () => {
+    const h = await setup(); let manager = "a"; installManager(h, () => manager);
+    await h.configure({ observerProjectId: "proj_example" });
+    await vi.waitFor(async () => expect(await configuredTools(h, "a")).toContain("slots_setCapacity"));
+    const tool = h.harness.inspection.registrations.agentTools.find(t => t.name === "slots_setCapacity")!;
+    const act = async (threadId: string, capacity: number) => JSON.parse(String(await tool.execute({ hostId: "local", pool: "heavy", capacity } as never, { threadId } as never)));
+    manager = "b";
+    expect(await act("a", 2)).toMatchObject({ ok: false, error: { code: "forbidden" } });
+    expect(await h.invoke("config", { operation: "get", key: "heavyCapacity" })).toMatchObject({ ok: true, data: { value: 4 } });
+    expect(await act("b", 3)).toMatchObject({ ok: true });
+    await h.samplerPass(async () => (await configuredTools(h, "b")).includes("slots_setCapacity"));
+    expect(await configuredTools(h, "a")).not.toContain("slots_setCapacity");
+  });
+
+  it("keeps the fallback independently when Work Board is unavailable or the manager ends", async () => {
+    const h = await setup(); let manager: string | null = "a"; installManager(h, () => manager);
+    await h.configure({ observerThreadId: "b", observerProjectId: "proj_example" });
+    expect(await h.invoke("observer", {})).toMatchObject({ data: { threadId: "a", source: "manager", tracker } });
+    await h.harness.behavior.emitThreadEvent("thread.archived", { thread: h.threads.get("a")! });
+    manager = null;
+    expect(await h.invoke("observer", {})).toMatchObject({ data: { threadId: "b", source: "fallback" } });
+    expect(await h.invoke("config", { operation: "get", key: "observerThreadId" })).toMatchObject({ data: { value: "b" } });
+    h.harness.sdk.stub("plugins.callRpc", async () => { throw new Error("not installed"); });
+    await h.samplerPass(async () => (await configuredTools(h, "b")).includes("slots_setCapacity"));
+    expect(await h.invoke("observer", {})).toMatchObject({ data: { threadId: "b", source: "fallback" } });
+    await h.configure({ observerEvents: "revoke" });
+    const lease = await h.grant("child"); h.send.mockClear();
+    await h.invoke("revoke", { leaseId: lease.id, reason: "test" });
+    expect((await h.view()).deliveries).toEqual(expect.arrayContaining([expect.objectContaining({ delivery: expect.objectContaining({ event: "revoke", recipient: "b", result: "sent" }) })]));
   });
 });

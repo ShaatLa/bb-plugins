@@ -18,7 +18,7 @@ const status: StatusView = { at, localHostId: "laptop", hostSettings: { laptop: 
   gates: { laptop: { latest: { at, memFreePct: 40, load1: 2, passed: true }, streak: 1, awayStreak: 1, lastCountedAt: at } } };
 const defaults: Record<SettingKey, number | string> = {
   heavyCapacity: 4, heavyCapacityWithModel: 4, remoteHostsWithModel: "", deviceHosts: "", modelHoldMinutes: 60, localModelCapacity: 1, serviceCapacity: 8, memFreeMinPct: 20, diskFreeMinGb: 20, loadMax: 18,
-  gateSamples: 2, gateIntervalSeconds: 15, leaseTtlMinutes: 30, maxEstimateMinutes: 720, heartbeatIntervalMinutes: 10, observerThreadId: "", observerEventThreads: "", observerEvents: "warn,expire",
+  gateSamples: 2, gateIntervalSeconds: 15, leaseTtlMinutes: 30, maxEstimateMinutes: 720, heartbeatIntervalMinutes: 10, observerThreadId: "", observerProjectId: "", observerEventThreads: "", observerEvents: "warn,expire",
   portFrom: 41000, portTo: 41099, grantMode: "auto", watchPolicy: "warn", watchCores: 3, watchWindowSeconds: 120,
   idleLeaseMinutes: 30, remoteHosts: "", machineTools: "", heavyCapacityAway: 4, loadMaxAway: 18, remoteHostsAway: "", remoteLoadMax: 18, remoteLoadMaxAway: 18, awayMinutes: 10,
   dockerClockSkewLimitMs: 20, dockerClockResync: "on", inputTransport: "off", inputRoots: "",
@@ -37,7 +37,7 @@ function page(initial: Partial<Record<SettingKey, number | string>> = {}, refuse
     for (const key of change.unset ?? []) delete values[key];
     return { ok: true, data: form(values) };
   });
-  const slot = renderSlot(app.settingsSections[0], {}, { rpc: { settingsRead: () => ({ ok: true, data: form(values) }), settingsWrite: write, status: () => ({ ok: true, data: status }) }, sdk: sdk as never });
+  const slot = renderSlot(app.settingsSections[0], {}, { rpc: { settingsRead: () => ({ ok: true, data: form(values) }), settingsWrite: write, observer: (input: unknown) => ({ ok: true, data: { projectId: (input as { projectId?: string }).projectId ?? values.observerProjectId, source: "manager", tracker: { id: "tracker_example", name: "Example tracker", url: "/example" }, threadId: "thr_manager000001", title: "Manager", events: [], eventThreads: {} } }), status: () => ({ ok: true, data: status }) }, sdk: sdk as never });
   return { slot, write };
 }
 const machines = { remoteHosts: "host_a=2,host_b=3" };
@@ -248,6 +248,7 @@ test("a refused write shows at the field that wrote and keeps its draft; the top
   const heavy = field(slot, "Heavy jobs capacity");
   typed(heavy, "2"); await blur(heavy);
   expect(describedBy(heavy)).toBe("Not allowed now");
+  fireEvent.click(slot.getByText(/Events ·/));
   await act(async () => { fireEvent.click(slot.getByRole("switch", { name: "Lease revoked" })); });
   expect(slot.getByText("Event refused")).toBeTruthy();
   // The error goes when the user edits the field again.
@@ -272,6 +273,7 @@ test("an error beside a select or a switch is tied to that control", async () =>
   await pick(grant, "Manual (manager grants)");
   expect(grant.getAttribute("aria-invalid")).toBe("true");
   expect(describedBy(grant)).toBe("Grant mode refused");
+  fireEvent.click(slot.getByText(/Events ·/));
   const toggle = slot.getByRole("switch", { name: "Lease revoked" });
   await act(async () => { fireEvent.click(toggle); });
   expect(toggle.getAttribute("aria-invalid")).toBe("true");
@@ -355,7 +357,7 @@ test("a lost connection while saving shows a page-level error and keeps the draf
 const eventCount = EVENTS.length;
 const common: Record<string, number> = {
   modelHoldMinutes: 1, memFreeMinPct: 1, diskFreeMinGb: 1,
-  observerThreadId: 1, observerEvents: eventCount,
+  observerThreadId: 1, observerProjectId: 1, observerEvents: eventCount,
   leaseTtlMinutes: 1, heartbeatIntervalMinutes: 1, maxEstimateMinutes: 1, grantMode: 1,
   watchPolicy: 1, watchCores: 1, watchWindowSeconds: 1, idleLeaseMinutes: 1,
   dockerClockSkewLimitMs: 1, dockerClockResync: 1, inputTransport: 1, portFrom: 1, portTo: 1,
@@ -373,7 +375,7 @@ function bound(slot: ReturnType<typeof page>["slot"]) {
 }
 
 test("every setting has exactly its listed number of controls in each selection state, and the settings left off the page are listed", async () => {
-  expect(Object.keys(common).length + Object.keys(thisMacGroup).length + Object.keys(otherMachineGroup).length).toBe(30);
+  expect(Object.keys(common).length + Object.keys(thisMacGroup).length + Object.keys(otherMachineGroup).length).toBe(31);
   expect([...Object.keys(common), ...Object.keys(thisMacGroup), ...Object.keys(otherMachineGroup), ...offPage].sort()).toEqual([...SETTING_KEYS].sort());
   expect(offPage).toHaveLength(7);
   const { slot } = page(machines);
@@ -602,4 +604,34 @@ test("device names that are object property names are plain data: no false dupli
   // A real duplicate is still caught.
   typed(device, "GPU-2"); await blur(device);
   expect(describedBy(device)).toBe("Already used for Spare Mac.");
+});
+
+test("the tracker and fallback save and clear independently", async () => {
+  const sdk = { projects: { list: async () => [{ id: "proj_example", name: "Example project", updatedAt: 1 }], get: async () => ({ name: "Example project" }) }, threads: { get: async () => ({ title: "Fallback", projectId: "proj_example" }) } };
+  const { slot, write } = page({ observerThreadId: "thr_fallback00001" }, {}, sdk);
+  await slot.findByText("Fallback · Example project · 2 of 10 events on");
+  const selector = slot.getByRole("combobox", { name: "Choose tracker by bb project" });
+  await act(async () => { await pick(selector, "Example project"); });
+  expect(write).toHaveBeenLastCalledWith({ values: { observerProjectId: "proj_example" } });
+  await slot.findByText("Example tracker · Current manager: Manager");
+  expect(slot.getByText("Fallback thread")).toBeTruthy();
+  const row = slot.getByText("Fallback thread").closest(".\\@container")!;
+  await act(async () => { fireEvent.click(within(row as HTMLElement).getByRole("button", { name: "Clear" })); });
+  expect(write).toHaveBeenLastCalledWith({ values: { observerThreadId: "" } });
+  const trackerRow = slot.getByText("Work Board tracker").closest(".\\@container")!;
+  await act(async () => { fireEvent.click(within(trackerRow as HTMLElement).getByRole("button", { name: "Clear" })); });
+  expect(write).toHaveBeenLastCalledWith({ values: { observerProjectId: "" } });
+  expect(slot.getByText("Observer thread")).toBeTruthy();
+});
+
+test("an unavailable tracker manager displays the saved fallback", async () => {
+  const sdk = { projects: { list: async () => [], get: async () => ({ name: "Example project" }) }, threads: { get: async () => ({ title: "Operator", projectId: "proj_example" }) } };
+  const slot = renderSlot(app.settingsSections[0], {}, { rpc: {
+    settingsRead: () => ({ ok: true, data: form({ observerProjectId: "proj_example", observerThreadId: "thr_fallback00001" }) }),
+    observer: () => ({ ok: true, data: { projectId: "proj_example", source: "fallback", tracker: { id: "tracker_example", name: "Example tracker", url: "/example" }, threadId: "thr_fallback00001", title: "Operator", events: [], eventThreads: {} } }),
+    status: () => ({ ok: true, data: status }),
+  }, sdk: sdk as never });
+  expect(await slot.findByText("Example tracker · Manager unavailable. Using the fallback thread.")).toBeTruthy();
+  expect(await slot.findByText("Operator · Fallback · 2 of 10 events on")).toBeTruthy();
+  expect(slot.getByText("Currently receiving notifications.")).toBeTruthy();
 });

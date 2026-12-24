@@ -1378,3 +1378,9 @@ The command inherits file descriptor 7 holding the folder lock. A detached child
 If setup fails, the command runs with its original environment and reports `slots-run: per-run temp folder unavailable (setup failed); using the machine temp folder`.
 
 If a local launcher cannot record its process proof, Slots asks the host to bind the group. If the host call cannot be reached, the warning appears on stderr only; the registration cannot show the reason.
+
+### Work Board observer
+
+Set `observerProjectId` to a bb project to use the current manager of its linked Work Board tracker as the observer. `observerThreadId` remains the fallback when the project is unset or Work Board cannot resolve its manager. `bb slots observer --self` and `--clear` change the fallback independently. Docker project manager mappings also follow Work Board, falling back to their mapped threads.
+
+Observer tool visibility refreshes at startup, after a settings change and on the sampler tick; it takes effect when the next provider session is constructed. Admin actions check the current observer again at dispatch.

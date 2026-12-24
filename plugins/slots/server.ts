@@ -123,6 +123,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     leaseTtlMinutes: { type: "number", label: "Lease time", description: `Base lease time in minutes; estimates may extend it.`, default: 30, experimental_schema: z.number().int().min(2).max(10080) },
     maxEstimateMinutes: { type: "number", label: "Longest estimate", description: `Requests with a longer estimate are refused; also caps how far an estimate extends a lease.`, default: 720, experimental_schema: z.number().int().min(10).max(10080) },
     heartbeatIntervalMinutes: { type: "number", label: "Heartbeat interval", description: `Minutes before expiry to warn an idle holder; must be below lease time.`, default: 10, experimental_schema: z.number().int().min(1).max(10079) },
+    observerProjectId: { type: "string", label: "Observer project", description: "Use the Work Board manager of this bb project; empty uses the fallback thread.", default: "", experimental_schema: z.string().trim().max(200) },
     observerThreadId: { type: "string", label: "Observer", description: `Session receiving manager notifications; leave empty for none.`, default: "", experimental_schema: z.string().max(200) },
     observerEventThreads: { type: "string", label: "Observer recipients by event", description: `event=thread_id, comma-separated: a thread receiving that kind of notification instead of the observer; empty sends every kind to the observer.`, default: "", experimental_schema: observerEventThreadsSchema },
     observerEvents: { type: "string", label: "Observer events", description: `Comma-separated event names; empty disables notifications.`, default: DEFAULT_SETTINGS.observerEvents.join(","), experimental_schema: observerEventsSchema },
@@ -173,7 +174,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
   function effectiveValues() { return Object.fromEntries(SETTING_KEYS.map(key => [key, descriptors[key].default])) as {
     watchPolicy: "off" | "warn"; watchCores: number; watchWindowSeconds: number; idleLeaseMinutes: number;
     heavyCapacity: number; heavyCapacityWithModel: number; serviceCapacity: number; remoteHostsWithModel: string; deviceHosts: string; modelHoldMinutes: number; localModelCapacity: number; memFreeMinPct: number; diskFreeMinGb: number; loadMax: number; gateSamples: number;
-    gateIntervalSeconds: number; leaseTtlMinutes: number; maxEstimateMinutes: number; heartbeatIntervalMinutes: number; observerThreadId: string; observerEventThreads: string;
+    gateIntervalSeconds: number; leaseTtlMinutes: number; maxEstimateMinutes: number; heartbeatIntervalMinutes: number; observerThreadId: string; observerProjectId: string; observerEventThreads: string;
     observerEvents: string; portFrom: number; portTo: number; grantMode: string; remoteHosts: string; machineTools: string;
     heavyCapacityAway: number; loadMaxAway: number; remoteHostsAway: string; remoteLoadMax: string; remoteLoadMaxAway: string; awayMinutes: number; dockerClockSkewLimitMs: number; dockerClockResync: string;
     inputTransport: string; inputRoots: string;
@@ -186,7 +187,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
   }
   for (const key of SETTING_KEYS) if (explicit[key] !== undefined) validateField(key, explicit[key], true);
   /** Settings that only choose who is told about an event and when; saving them never re-evaluates the engine's runtime state. */
-  const NOTICE_ONLY_KEYS = new Set<string>(["observerThreadId", "observerEventThreads", "observerEvents"]);
+  const NOTICE_ONLY_KEYS = new Set<string>(["observerThreadId", "observerProjectId", "observerEventThreads", "observerEvents"]);
   async function persistConfig(patch: Partial<SettingValues>, unset: SettingKey[] = []) {
     const next = { ...explicit };
     for (const key of SETTING_KEYS) if (patch[key] !== undefined) next[key] = validateField(key, patch[key]);
@@ -211,6 +212,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     }
     explicit = next;
     settings = await getSettings();
+    if (initialized && (patch.observerProjectId !== undefined || unset.includes("observerProjectId") || patch.observerThreadId !== undefined || unset.includes("observerThreadId"))) void refreshObserver();
     // Who is told about an event changes no measurement: a gate streak, a watcher episode or an idle timer must survive such a write.
     const touched = [...Object.keys(patch), ...unset];
     if (initialized && !touched.every(key => NOTICE_ONLY_KEYS.has(key))) await transition({ type: "restored" });
@@ -316,6 +318,36 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     try { return await Promise.race([promise, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new DeadlineError("SDK call timed out")), ms); })]); }
     finally { clearTimeout(timer); }
   }
+  const managerSchema = z.discriminatedUnion("status", [
+    z.object({ status: z.literal("assigned"), tracker: z.object({ id: z.string(), name: z.string(), url: z.string() }), manager: z.object({ threadId: z.string().min(1) }) }),
+    z.object({ status: z.literal("unavailable"), reason: z.enum(["tracker_not_linked", "tracker_ambiguous", "manager_not_set", "manager_archived", "manager_deleted", "manager_other_project", "manager_unverified"]), tracker: z.object({ id: z.string(), name: z.string(), url: z.string() }).nullable() }),
+  ]);
+  async function projectManager(projectId: string) {
+    try { return await deadline(bb.sdk.plugins.callRpc({ pluginId: "work-board", method: "projectManager.v1", input: { bbProjectId: projectId }, outputSchema: managerSchema, signal: AbortSignal.timeout(2500) }), 2500); }
+    catch { return null; }
+  }
+  async function effectiveObserver() {
+    const projectId = readValues().observerProjectId.trim();
+    const fallback = settings.observerThreadId;
+    const result = projectId ? await projectManager(projectId) : null;
+    return { projectId, threadId: result?.status === "assigned" ? result.manager.threadId : fallback, source: result?.status === "assigned" ? "manager" as const : "fallback" as const, tracker: result?.tracker ?? null };
+  }
+  let observerSnapshot = settings.observerThreadId;
+  let observerRefresh = 0;
+  async function refreshObserver() {
+    const generation = ++observerRefresh;
+    const route = await effectiveObserver();
+    if (generation === observerRefresh && route.projectId === readValues().observerProjectId.trim()) observerSnapshot = route.threadId;
+  }
+  await refreshObserver();
+  const ADMIN_TOOLS = new Set<string>(["setCapacity", "grant", "revoke", "prioritize", "observer", "config", "clockRelease"]);
+  const noticeRoutes = new WeakMap<object, { settings: Settings; signature: string }>();
+  const routeSignature = () => JSON.stringify([readValues().observerProjectId, settings.observerThreadId, settings.observerEvents, settings.observerEventThreads]);
+  async function routingSettings() {
+    if (!readValues().observerProjectId.trim() || !settings.observerEvents.some(event => !settings.observerEventThreads?.[event])) return settings;
+    const route = await effectiveObserver();
+    return { ...settings, observerThreadId: route.threadId, hosts: Object.fromEntries(Object.entries(settings.hosts).map(([id, host]) => [id, { ...host, observerThreadId: route.threadId }])) };
+  }
   /** The last 50 copies sent to observer recipients, newest first; also in the audit files. */
   let deliveries: AuditEvent[] = [];
   async function recordDelivery(hostId: string, delivery: ObserverDelivery) {
@@ -327,7 +359,8 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
   async function sendNotification(effect: Extract<Effect, { type: "notify" }>) {
     let error: unknown;
     // An observer copy goes out only while its route still names this recipient; asked again right before the write, after the queue lookup.
-    const proceed = () => !effect.observer || observerRecipient(settingsFor(settings, effect.observer.hostId), effect.observer.event)?.threadId === effect.threadId;
+    const route = noticeRoutes.get(effect);
+    const proceed = () => !effect.observer || (route ? route.signature === routeSignature() && observerRecipient(settingsFor(route.settings, effect.observer.hostId), effect.observer.event)?.threadId === effect.threadId : observerRecipient(settingsFor(settings, effect.observer.hostId), effect.observer.event)?.threadId === effect.threadId);
     try {
       const text = formatNotification(effect);
       if (!await sendOrAppend(bb, { threadId: effect.threadId, text, guard: deadline, proceed })) return;
@@ -337,7 +370,9 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
   }
   async function transition(input: Input, manualSample = false, verified = new Set<string>(), pending: Extract<Effect, { type: "notify" }>[] = [], away?: Record<string, number>) {
     if (input.type === "threadEnded") titles.delete(input.threadId);
-    const change = apply(state, input, { now: runtime.now(), settings: manualSample ? { ...settings, grantMode: "manual" } : settings, hostNames: hostNames(), ...(away ? { away: { samples: away, clock: runtime.monotonic } } : {}) });
+    const routed = await routingSettings();
+    const signature = routeSignature();
+    const change = apply(state, input, { now: runtime.now(), settings: manualSample ? { ...routed, grantMode: "manual" } : routed, hostNames: hostNames(), ...(away ? { away: { samples: away, clock: runtime.monotonic } } : {}) });
     if (!change.result.ok) return change.result;
     const serialized = JSON.stringify(change.state);
     const changed = serialized !== store.lastSaved;
@@ -350,6 +385,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     let failure: unknown;
     const attempt = async (step: () => Promise<unknown>) => { try { await step(); } catch (error) { failure ??= error; bb.log.warn(`Slots transition step failed: ${String(error)}`); } };
     for (const effect of change.effects) {
+      if (effect.type === "notify" && effect.observer) noticeRoutes.set(effect, { settings: routed, signature });
       if (effect.type === "audit") {
         await attempt(async () => {
           await store.audit(effect.event);
@@ -624,7 +660,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     await persistConfig({ ...(previousThreadId !== threadId ? { observerThreadId: threadId ?? "" } : {}),
       ...(previousEvents.join(",") !== nextEvents.join(",") ? { observerEvents: nextEvents.join(",") } : {}) });
     settings = await getSettings();
-    await transition({ type: "observer", hostId: localHostId, previousThreadId, previousEvents, previousEnded, title: target?.title ?? threadId });
+    if ((await effectiveObserver()).source === "fallback") await transition({ type: "observer", hostId: localHostId, previousThreadId, previousEvents, previousEnded, title: target?.title ?? threadId });
   }
   /** Drops every recipient that is gone (the general observer and any kind's route) in one config write; one audit record names the kinds that lost theirs. */
   async function clearRecipients(gone: ReadonlySet<string>) {
@@ -637,7 +673,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     const none = changes.length > 0 && Object.keys(kept).length === 0;
     await persistConfig({ ...(generalGone ? { observerThreadId: "" } : {}), ...(changes.length && !none ? { observerEventThreads: formatObserverEventThreads(kept) } : {}) }, none ? ["observerEventThreads"] : []);
     settings = await getSettings();
-    if (generalGone) await transition({ type: "observer", hostId: localHostId, previousThreadId, previousEvents, previousEnded: true, title: null });
+    if (generalGone && (await effectiveObserver()).source === "fallback") await transition({ type: "observer", hostId: localHostId, previousThreadId, previousEvents, previousEnded: true, title: null });
     if (changes.length) await transition({ type: "observerRoutes", hostId: localHostId, cause: "ended", changes });
   }
   /** Changes one kind's recipient (`null` clears it) and nothing else: reads the current map under the queue, so two clients with an old view edit different kinds independently. */
@@ -724,6 +760,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     if (method === "orphansRefresh" || method === "windowCheck") return refreshRequest(method, raw, signal, caller);
     if (method === "mirrorRecover") return mirrorRecoverRequest(raw, signal);
     const result = await serial<Result<unknown>>(async () => {
+    if (caller && ADMIN_TOOLS.has(method) && (await effectiveObserver()).threadId !== caller) return { ok: false, error: { code: "forbidden", message: "Only the current observer may use this tool" } };
     await initialize(); settings = await getSettings();
     const parsed = inputs[method].safeParse(defaultHost ? { ...(raw as object), hostId: (raw as Record<string, unknown>).hostId || localHostId } : raw);
     if (!parsed.success) return invalid(parsed.error.message);
@@ -845,18 +882,25 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
         await persistConfig(patch, unset);
         const routeChanges = OBSERVER_EVENTS.flatMap(event => (previousRoutes[event] ?? null) === (settings.observerEventThreads?.[event] ?? null) ? [] : [{ event, from: previousRoutes[event] ?? null, to: settings.observerEventThreads?.[event] ?? null }]);
         if (routeChanges.length) await transition({ type: "observerRoutes", hostId: localHostId, cause: "set", changes: routeChanges });
-        if (previousThreadId !== settings.observerThreadId || previousEvents.join(",") !== settings.observerEvents.join(",")) {
+        if ((previousThreadId !== settings.observerThreadId || previousEvents.join(",") !== settings.observerEvents.join(",")) && (await effectiveObserver()).source === "fallback") {
           const target = settings.observerThreadId ? await lookup(settings.observerThreadId) : null;
           await transition({ type: "observer", hostId: localHostId, previousThreadId, previousEvents, title: target?.title ?? settings.observerThreadId });
         }
         return { ok: true, data: method === "config" ? settingView(p.key) : formView() };
       }
       if (method === "observer") {
+        if (p.projectId) {
+          const result = await projectManager(p.projectId);
+          const id = result?.status === "assigned" ? result.manager.threadId : null;
+          const thread = id ? await checkThread(id) : null;
+          return { ok: true, data: { projectId: p.projectId, threadId: id, title: thread?.title ?? null, source: id ? "manager" : "fallback", tracker: result?.tracker ?? null, events: settings.observerEvents, eventThreads: { ...(settings.observerEventThreads ?? {}) } } };
+        }
         const target = p.clear ? null : p.self ? p.threadId : p.toThreadId ?? settings.observerThreadId;
         if (p.event !== undefined) await setEventThread(p.event, p.eventThread && p.eventThread !== "none" ? p.eventThread : null);
         else if (p.clear || p.self || p.toThreadId || p.events !== undefined) await changeObserver(target, p.events ?? settings.observerEvents.join(","));
-        const thread = settings.observerThreadId ? await checkThread(settings.observerThreadId) : null;
-        return { ok: true, data: { threadId: settings.observerThreadId, title: thread?.title ?? null, events: settings.observerEvents, eventThreads: { ...(settings.observerEventThreads ?? {}) } } };
+        const effective = await effectiveObserver();
+        const thread = effective.threadId ? await checkThread(effective.threadId) : null;
+        return { ok: true, data: { threadId: effective.threadId, title: thread?.title ?? null, ...(effective.projectId ? { projectId: effective.projectId, source: effective.source, tracker: effective.tracker } : {}), events: settings.observerEvents, eventThreads: { ...(settings.observerEventThreads ?? {}) } } };
       }
       if (method === "status") {
         // This Mac first, then the configured machines, then any other host that still holds work.
@@ -1048,9 +1092,8 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     parameters: z.object({ key: z.enum(SETTING_KEYS).optional() }),
     async execute(params) { const key = (params as { key?: SettingKey }).key; return JSON.stringify(await invoke("config", { operation: key ? "get" : "show", ...(key ? { key } : {}) }, false)); } });
   // Admin tools go only to the observer (the manager); explicit is loaded before this runs, so a cold start already knows it.
-  const ADMIN_TOOLS = new Set<string>(["setCapacity", "grant", "revoke", "prioritize", "observer", "config", "clockRelease"]);
   bb.agents.configure(context => {
-    const admin = readValues().observerThreadId.trim() === context.thread.id && context.thread.id !== "";
+    const admin = observerSnapshot === context.thread.id && context.thread.id !== "";
     return { tools: admin ? agentMethods.map(m => `slots_${m}`) : [...agentMethods.filter(m => !ADMIN_TOOLS.has(m)).map(m => `slots_${m}`), "slots_configGet"], skills: ["slots"] };
   });
   for (const event of ["thread.archived", "thread.deleted"] as const) bb.events.on(event, ({ thread }) => serial(async () => {
@@ -1065,7 +1108,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
   }));
   const watcher = createWatcher({ sdk: bb.sdk, hostId: () => localHostId, dataDir: () => dataDir, enabled: () => initialized && settings.watchPolicy !== "off" && !disposed,
     now: runtime.now, collector: runtime.watchCollector, realpath: runtime.realpath, warn: error => bb.log.warn(`Slots watcher: ${String(error)}`),
-    preview: usage => serial(async () => apply(state, usage, { now: runtime.now(), settings }).effects),
+    preview: usage => serial(async () => apply(state, usage, { now: runtime.now(), settings: await routingSettings() }).effects),
     commit: async (usage, verified, signal) => {
       const pending: Extract<Effect, { type: "notify" }>[] = [];
       await serial(async () => transition(usage, false, verified, pending));
@@ -1106,13 +1149,21 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     };
     const owners = new Set([...leases.map(lease => lease.ownerThreadId), ...requests.map(request => request.threadId)]);
     const projects = await Promise.all([...owners].map(id => byId(id)));
-    const targets = new Set<string>(Object.keys(health.recipients));
+    const resolved = new Map(await Promise.all([...managers].map(async ([project, fallback]) => {
+      const result = await projectManager(project);
+      const id = result?.status === "assigned" ? result.manager.threadId : fallback;
+      return [project, (await byId(id))?.projectId === project ? id : null] as const;
+    })));
+    const general = (await effectiveObserver()).threadId;
+    const eligible = new Set([...resolved.values()].filter((id): id is string => id !== null));
+    if (general) eligible.add(general);
+    const targets = new Set<string>(Object.keys(health.recipients).filter(id => eligible.has(id)));
     await Promise.all(projects.map(async owner => {
       if (!owner?.projectId) return;
-      const manager = managers.get(owner.projectId);
+      const manager = resolved.get(owner.projectId);
       if (manager && (await byId(manager))?.projectId === owner.projectId) targets.add(manager);
     }));
-    if (!targets.size && settings.observerThreadId && await byId(settings.observerThreadId)) targets.add(settings.observerThreadId);
+    if (!targets.size && general && await byId(general)) targets.add(general);
     if (signal.aborted || !current()) return health;
     const now = runtime.now();
     const drained = leases.length === 0;
@@ -1209,7 +1260,8 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
       return;
     }
     const mode = target.requested;
-    const observer = settings.observerThreadId ? await lookup(settings.observerThreadId).catch(() => null) : null;
+    const observerId = (await effectiveObserver()).threadId;
+    const observer = observerId ? await lookup(observerId).catch(() => null) : null;
     const canHold = start.prior?.mode === "hold" || observer && !observer.archivedAt && !observer.deletedAt && observer.status !== "stopping";
     const effectiveMode = mode === "hold" && canHold ? "hold" : "observe";
     const result: DockerSample & { received?: boolean } = target.remote ? await remoteDockerSample(target, signal)
@@ -1324,6 +1376,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
       }
     };
     while (!signal.aborted) {
+      if (runtime.now() - lastTick >= 15000) await refreshObserver();
       // Outside the queue: an unreachable machine must not hold every call for the 5 s probe timeout.
       const probes = initialized && runtime.now() - lastTick >= 15000 ? probePresence() : undefined;
       /** Machines whose probe sample was already applied (without scheduling) the moment it arrived; the common pass leaves them out. */
