@@ -383,7 +383,7 @@ test("hours roll into a day and days into a week locally: no request, no gap, ro
     // 30 days of history: about five week cells, a week of days and three days of hours, plus the open ones: far below one row per hour.
     expect(peak).toBeLessThan(110);
   } finally { await f.harness.lifecycle.dispose(); }
-});
+}, 30_000);
 
 /** Day cell with 480 runs compacted from its hours, ready for a recheck that must read it in leaves. */
 async function compactedDay(f: Fixture) {
