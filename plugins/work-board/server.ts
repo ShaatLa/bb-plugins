@@ -120,6 +120,7 @@ export default async function plugin(bb: BbPluginApi) {
   // Reconciling every attached thread takes one SDK call each; doing it before load completes
   // made the plugin miss bb's 30 s load deadline on a busy server. Event handlers register synchronously.
   void registerLifecycle(bb, store).catch((error) => bb.log.warn(`Thread reconcile failed: ${String(error)}`));
+  bb.background.schedule("archive-finished-reviews", "* * * * *", () => store.closures.archiveFinishedReviews());
   bb.background.schedule("auto-archive-tasks", "0 * * * *", async () => {
     const count = autoArchiveTasks(bb, store);
     if (count) bb.log.info(`Automatically archived ${count} tasks`);

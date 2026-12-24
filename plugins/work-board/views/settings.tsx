@@ -567,10 +567,10 @@ function PlanningBlock({ project, updater }: { project: Project; updater: Projec
           </>} />
       ) : null}
       {planning !== "off" ? (
-        <SwitchRow label="Archive the plan reviewer after approval" checked={(project.archiveReviewerOnApproval ?? "on") === "on"} disabled={busy}
+        <SwitchRow label="Archive finished review and check sessions" checked={(project.archiveReviewerOnApproval ?? "on") === "on"} disabled={busy}
           onChange={(on) => void update({ archiveReviewerOnApproval: on ? "on" : "off" })}
-          hint="Archive a dedicated plan reviewer thread after approval."
-          details="A reviewer thread submitted with --dedicated-reviewer is archived after it approves a plan. A reused thread is never archived." />
+          hint="Plan reviewers after approval. Code reviewers and checkers after 30 minutes idle."
+          details="Work Board keeps sessions that are pinned, have queued input, have unarchived child sessions, have unsaved worktree changes, or are still attached to other open work. It also keeps sessions when it cannot verify these checks." />
       ) : null}
     </div>
   );

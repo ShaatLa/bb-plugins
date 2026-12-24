@@ -4,8 +4,9 @@ import type { ClosedThread } from "../shared/contract";
 import { deliveredTexts } from "../shared/delivered-texts";
 import { errorMessage } from "../shared/errors";
 import type { CloseNoticeHooks, CloseReservation } from "../plans/iteration-routing";
+import { planningOn } from "../shared/project-settings";
 import { statusLabel } from "../shared/statuses";
-import { isClosedStatus } from "../shared/workflow-policy";
+import { inWorkNow, isClosedStatus } from "../shared/workflow-policy";
 import { notifyThread } from "../steer";
 import { environmentFingerprint, otherActivity, SAMPLE_TIMEOUT_MS, uncommittedState } from "./environment";
 import { PENDING } from "./format";
@@ -498,40 +499,33 @@ export function createClosureService(bb: BbPluginApi, tasks: TasksStore, closeNo
     await Promise.all(claimed.map((entry) => decide(entry, "turn").catch((error) => bb.log.warn(`Could not decide ${entry.threadId}: ${errorMessage(error)}`))));
   }
 
-  /** The reviewer of an approved plan, archived on its first idle after the approving turn when it was dedicated. */
-  async function reviewerIdle(threadId: string): Promise<void> {
-    for (const review of closures.claimReviewerIdle(threadId)) {
-      if (!review.claimed) continue;
-      const keepReviewer = () => closures.setReviewerState(review.id, "archiving", "kept");
-      const guardReviewer = (): string | null => {
-        const project = tasks.getProject(tasks.getTask(review.taskId)?.projectId ?? "");
-        if (project?.archiveReviewerOnApproval !== "on") return "archiving off";
-        const latest = closures.latestReviewId(review.taskId);
-        if (latest !== review.id) return "a newer review attempt exists";
-        if (closures.reviewPending(threadId)) return "reviewer of another pending review";
-        if (closures.reviewerSeenActive(review.id)) return "new turn after approval";
-        if (closures.reviewsOpenFor(threadId)) return "reviewer of an open plan";
-        const standing = standingWork(threadId, review.taskId);
-        if (standing) return standing;
-        const own = closures.otherLinks(threadId, "").filter((link) => link.open);
-        // One review-only link to the reviewed card is the reviewer's own; any other open link is card work.
-        const work = own.filter((link) => !(link.task_id === review.taskId && link.link_origin === "discovery" && link.created_for_task === 0));
-        return work.length ? `linked to ${work[0]!.key}` : null;
-      };
-      try {
-        let reason = guardReviewer() ?? (await threadReason(threadId));
-        if (!reason) reason = guardReviewer();
-        if (reason || !(await archive(threadId))) {
-          keepReviewer();
-          continue;
+  /** Recheck the exact attachment and all synchronous policy before and after the SDK reads. */
+  function reviewEligible(entry: ReturnType<typeof closures.reviewCandidates>[number]): boolean {
+    const current = closures.reviewCandidate(entry.id);
+    if (!current || current.taskId !== entry.taskId || current.threadId !== entry.threadId || current.role !== entry.role || current.updatedAt !== entry.updatedAt) return false;
+    const task = tasks.getTask(entry.taskId);
+    const project = task && tasks.getProject(task.projectId);
+    if (!task || !project || task.archivedAt || !planningOn(project) || project.archiveReviewerOnApproval !== "on" || isClosedStatus(project, task.status)) return false;
+    if (otherWork(entry.threadId, entry.taskId)) return false;
+    if (entry.role === "plan-review") return closures.planApproved(entry.taskId);
+    const idleAt = Date.parse(entry.updatedAt);
+    return inWorkNow(project, task.status) && Number.isFinite(idleAt) && Date.now() - idleAt >= 30 * 60_000;
+  }
+
+  let reviewPass: Promise<void> | null = null;
+  function archiveFinishedReviews(): Promise<void> {
+    if (reviewPass) return reviewPass;
+    reviewPass = (async () => {
+      for (const entry of closures.reviewCandidates()) {
+        try {
+          if (!reviewEligible(entry) || await threadReason(entry.threadId) || !reviewEligible(entry)) continue;
+          if (await archive(entry.threadId)) bb.log.info(`Archived finished ${entry.role} session ${entry.threadId}`);
+        } catch (error) {
+          bb.log.warn(`Could not check review session ${entry.threadId}: ${errorMessage(error)}`);
         }
-        closures.setReviewerState(review.id, "archiving", "archived");
-        bb.log.info(`Archived plan reviewer ${threadId} after approval (review attempt ${review.id})`);
-      } catch (error) {
-        keepReviewer();
-        bb.log.warn(`Could not archive reviewer ${threadId}: ${errorMessage(error)}`);
       }
-    }
+    })().finally(() => { reviewPass = null; });
+    return reviewPass;
   }
 
   /** The nearest ancestor that is not archived or deleted; null when there is none or a read fails. */
@@ -728,7 +722,7 @@ export function createClosureService(bb: BbPluginApi, tasks: TasksStore, closeNo
     if (thread.parentThreadId) await deliver(thread, "parent", rows);
   }
 
-  return { onClosed, lateLink, claimIdle, markActive, wakeParents, noteLifecycle, parkedIdle, settleIdle, reviewerIdle, turnStarted, turnEnded, turnAbandoned, turnFailed, liveComparisons: () => comparisons.size };
+  return { onClosed, lateLink, claimIdle, markActive, wakeParents, noteLifecycle, parkedIdle, settleIdle, archiveFinishedReviews, turnStarted, turnEnded, turnAbandoned, turnFailed, liveComparisons: () => comparisons.size };
 }
 
 export type ClosureService = ReturnType<typeof createClosureService>;

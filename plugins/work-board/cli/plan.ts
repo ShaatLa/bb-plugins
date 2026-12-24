@@ -157,7 +157,7 @@ export function planCommands(deps: PlanCliDeps) {
         "  bb work-board plan restore KEY --version N --base-version N --summary TEXT",
         "  bb work-board plan log KEY",
         "  bb work-board plan diff KEY [--from N] [--to M]",
-        "  bb work-board plan submit KEY --reviewer owner|thr_x [--dedicated-reviewer]   (owner only when the user asked to approve the plan; spawn a fresh reviewer thread for the review and pass the flag, and it is archived after it approves)",
+        "  bb work-board plan submit KEY --reviewer owner|thr_x [--dedicated-reviewer]   (owner only when the user asked to approve the plan; the legacy flag has no effect on archiving)",
         "  bb work-board plan notes KEY [--all]",
         "  bb work-board plan reply KEY N1 --body TEXT [--addressed]",
         "  bb work-board plan reviews KEY",
@@ -367,7 +367,7 @@ export function planCommands(deps: PlanCliDeps) {
         },
         "dedicated-reviewer": {
           type: "boolean",
-          description: "The reviewer thread was spawned only for this review: it is archived after it approves the plan (when the project allows it). Pass it on every submit that should count; a reused thread is never archived",
+          description: "Legacy compatibility flag; it has no effect on archiving",
         },
         ...common,
       },
@@ -395,10 +395,7 @@ export function planCommands(deps: PlanCliDeps) {
           const warning = unanswered.length
             ? `\nWarning: ${unanswered.length} note${unanswered.length === 1 ? " is" : "s are"} still unanswered: ${unanswered.map((note) => noteLabel(note.number)).join(", ")}. Answer each with \`bb work-board plan reply ${task.key} N1 --body "…" --addressed\`.`
             : "";
-          const hint = result.plan.reviewer.kind === "thread" && result.outcome !== "resent" && !input.options["dedicated-reviewer"]
-            ? "\nTip: spawn a fresh reviewer thread for each review and pass --dedicated-reviewer; that reviewer is archived after it approves (a reused thread never is)."
-            : "";
-          return `${oneLine(headline)}\n${delivery}${warning}${hint}`;
+          return `${oneLine(headline)}\n${delivery}${warning}`;
         });
       },
     }),

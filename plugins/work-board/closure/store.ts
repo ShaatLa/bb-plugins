@@ -114,10 +114,9 @@ export function createClosureStore(db: Database) {
   const insertStatement = db.prepare(
     `INSERT INTO closure_threads (closure_id, thread_id, link_id, live_status, link_origin, link_created, action, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
   );
-  // Threads that have a closure row, and reviewers with a pending archive intent: a lifecycle event of any other
-  // thread costs no query here. Loaded once; a rolled-back insert only leaves a harmless extra entry.
+  // Threads that have a closure row: a lifecycle event of any other thread costs no query here.
+  // Loaded once; a rolled-back insert only leaves a harmless extra entry.
   let watched: Set<string> | null = null;
-  const reviewers = new Set<string>();
   const watching = (threadId: string): boolean => {
     watched ??= new Set(db.prepare<[], { thread_id: string }>("SELECT DISTINCT thread_id FROM closure_threads").all().map((entry) => entry.thread_id));
     return watched.has(threadId);
@@ -203,7 +202,6 @@ export function createClosureStore(db: Database) {
    * bound to `on_idle` is retired, and the rows that may still notify the thread are returned.
    */
   function markActive(threadId: string, preserve: readonly string[] = []): ClosureThread[] {
-    if (reviewers.has(threadId)) db.prepare("UPDATE task_plan_reviews SET archive_seen_active = 1 WHERE reviewer_thread = ? AND archive_state IN ('pending', 'archiving')").run(threadId);
     if (!watching(threadId)) return [];
     // A closure whose row waits for the notice it was told about keeps it through the notice's own turn; the idle checks that turn.
     const found = db.prepare<(string)[], ClosureThreadRow>(
@@ -363,33 +361,24 @@ export function createClosureStore(db: Database) {
     }));
   }
 
-  /** A reviewer's idle: a pending intent that saw a new turn is retired, the others are claimed for the archive check. */
-  function claimReviewerIdle(threadId: string): Array<{ id: number; taskId: string; claimed: boolean }> {
-    if (!reviewers.has(threadId)) return [];
-    // The reviewer stays watched until its final claim: a turn that starts during the checks must still be seen.
-    const claimed = db.prepare<[string], { id: number; task_id: string; archive_state: string }>(
-      `UPDATE task_plan_reviews SET archive_state = CASE WHEN archive_seen_active = 1 THEN 'kept' ELSE 'archiving' END
-       WHERE reviewer_thread = ? AND archive_state = 'pending' RETURNING id, task_id, archive_state`,
-    ).all(threadId);
-    if (claimed.length && !claimed.some((review) => review.archive_state === "archiving")) reviewers.delete(threadId);
-    return claimed.map((review) => ({ id: review.id, taskId: review.task_id, claimed: review.archive_state === "archiving" }));
+  /** Snapshot candidates; eligibility is evaluated again just before archiving. */
+  function reviewCandidates() {
+    return db.prepare<[], { id: string; taskId: string; threadId: string; role: string; updatedAt: string }>(
+      `SELECT id, task_id AS taskId, thread_id AS threadId, role, updated_at AS updatedAt
+       FROM task_threads WHERE live_status = 'idle' AND role IN ('plan-review', 'review', 'code-review', 'check')`,
+    ).all();
   }
 
-  function setReviewerState(id: number, from: "archiving", to: "archived" | "kept"): boolean {
-    const changed = db.prepare("UPDATE task_plan_reviews SET archive_state = ? WHERE id = ? AND archive_state = ?").run(to, id, from).changes > 0;
-    const thread = db.prepare<[number], { reviewer_thread: string | null }>("SELECT reviewer_thread FROM task_plan_reviews WHERE id = ?").get(id)?.reviewer_thread;
-    if (thread && !db.prepare<[string], { one: number }>("SELECT 1 AS one FROM task_plan_reviews WHERE reviewer_thread = ? AND archive_state IN ('pending', 'archiving') LIMIT 1").get(thread)) reviewers.delete(thread);
-    return changed;
+  function reviewCandidate(id: string) {
+    return db.prepare<[string], { id: string; taskId: string; threadId: string; role: string; updatedAt: string }>(
+      `SELECT id, task_id AS taskId, thread_id AS threadId, role, updated_at AS updatedAt
+       FROM task_threads WHERE id = ? AND live_status = 'idle' AND role IN ('plan-review', 'review', 'code-review', 'check')`,
+    ).get(id);
   }
 
-  const reviewerSeenActive = (id: number): boolean =>
-    db.prepare<[number], { seen: number }>("SELECT archive_seen_active AS seen FROM task_plan_reviews WHERE id = ?").get(id)?.seen === 1;
-
-  const latestReviewId = (taskId: string): number | null =>
-    db.prepare<[string], { id: number | null }>("SELECT MAX(id) AS id FROM task_plan_reviews WHERE task_id = ?").get(taskId)?.id ?? null;
-
-  const reviewPending = (threadId: string): boolean =>
-    db.prepare<[string], { one: number }>("SELECT 1 AS one FROM task_plan_reviews WHERE reviewer_thread = ? AND outcome = 'pending' LIMIT 1").get(threadId) !== undefined;
+  function planApproved(taskId: string): boolean {
+    return db.prepare<[string], { one: number }>("SELECT 1 AS one FROM task_plans WHERE task_id = ? AND state = 'approved'").get(taskId) !== undefined;
+  }
 
   /** `exceptTaskId` is a card being closed: its unapproved plan has no review left to wait for. */
   const closedRow = (card: { status: string; policy: string | null }): boolean =>
@@ -437,17 +426,6 @@ export function createClosureStore(db: Database) {
     db.transaction(() => { for (const entry of entries) finishNotice(entry.closureId, entry.threadId, who, state); })();
   }
 
-  /** Reviewer archive intents (plan §5). */
-  function reviewerIntent(taskId: string, reviewerThread: string): void {
-    const armed = db.prepare(
-      `UPDATE task_plan_reviews SET archive_state = 'pending', archive_seen_active = 0
-       WHERE id = (SELECT MAX(id) FROM task_plan_reviews WHERE task_id = ?) AND outcome = 'approved' AND dedicated_reviewer = 1 AND reviewer_thread = ?
-         AND (SELECT archive_reviewer_on_approval FROM projects WHERE id = (SELECT project_id FROM tasks WHERE id = ?)) = 'on'`,
-    ).run(taskId, reviewerThread, taskId).changes > 0;
-    // Only a reviewer whose intent was really armed is watched; an ordinary review or a switched-off project costs nothing.
-    if (armed) reviewers.add(reviewerThread);
-  }
-
   /** A restart cannot tell a missed idle from none: nothing pending survives it, and nothing is archived by it. */
   function recoverOnStartup(): { unknownNotices: number } {
     db.prepare(`UPDATE closure_threads SET action = 'kept', reason = ? WHERE action IN ('candidate', 'on_idle', 'evaluating')`).run(REASON.restart);
@@ -458,16 +436,14 @@ export function createClosureStore(db: Database) {
          parent_notice = CASE WHEN parent_notice = 'sending' THEN 'unknown' ELSE parent_notice END
        WHERE self_notice = 'sending' OR parent_notice = 'sending'`,
     ).run().changes;
-    db.prepare("UPDATE task_plan_reviews SET archive_state = 'kept' WHERE archive_state IN ('pending', 'archiving')").run();
     // An unfinished turn comparison may have missed its events: it is dropped, so a restart can miss a notice but never invent one.
     db.prepare("UPDATE closure_threads SET turn_baseline = NULL, turn_baseline_at = NULL WHERE turn_baseline IS NOT NULL").run();
-    reviewers.clear();
     watched = null;
     watching("");
     return { unknownNotices: unknown };
   }
 
-  return { open, reopen, currentId, isCurrent, closedBy, rows, row, addLate, claim, markActive, setBaseline, takeTurn, abandonTurn, waitingOnIdle, recordWork, owedNotices, claimIdle, linkUnchanged, claimReviewerIdle, setReviewerState, latestReviewId, reviewPending, reviewerSeenActive, holdsLink, ownArchive, holders, clearArchived, otherLinks, reviewsOpenFor, managesProject, queuedCard, claimNotice, finishNotice, finishNotices, openCards, retireWork, reviewerIntent, recoverOnStartup };
+  return { open, reopen, currentId, isCurrent, closedBy, rows, row, addLate, claim, markActive, setBaseline, takeTurn, abandonTurn, waitingOnIdle, recordWork, owedNotices, claimIdle, linkUnchanged, reviewCandidates, reviewCandidate, planApproved, holdsLink, ownArchive, holders, clearArchived, otherLinks, reviewsOpenFor, managesProject, queuedCard, claimNotice, finishNotice, finishNotices, openCards, retireWork, recoverOnStartup };
 }
 
 export type ClosureStore = ReturnType<typeof createClosureStore>;

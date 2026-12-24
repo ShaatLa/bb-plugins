@@ -838,11 +838,13 @@ from an earlier turn is withdrawn (not sent) when either rule now applies to it.
 logs its reason. Project settings, one key at a time with
 `bb work-board config get|set KEY VALUE --project PREFIX` or in Settings:
 `archiveThreadsOnClose` (on by default, Archiving) and
-`archiveReviewerOnApproval` (on by default, Planning). A plan reviewer is archived
-after it approves only when it was submitted with `plan submit KEY --reviewer thr_x
---dedicated-reviewer` (a reviewer spawned for that review; a reused thread never
-is) and has no other open work. Export format **v21** carries both settings; an
-import never changes an existing project's own and never archives anything.
+`archiveReviewerOnApproval` (on by default, Planning). When planning is enabled,
+Work Board archives idle plan-review sessions after plan approval and review,
+code-review and check sessions after 30 minutes idle. It checks for other open
+work, pins, queued input, child sessions and unsaved worktree changes, and keeps
+sessions when it cannot verify safety. The legacy `--dedicated-reviewer` flag
+has no effect. Export format **v21** carries both settings; an import never
+changes an existing project's own and never archives anything.
 
 ## Task mentions
 

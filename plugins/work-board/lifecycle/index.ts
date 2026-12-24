@@ -233,7 +233,6 @@ export async function registerLifecycle(
     transitionTrackedThread(bb, store, thread.id, "idle", "idle");
     await store.closures.settleIdle(claimed);
     await store.closures.parkedIdle(thread.id);
-    await store.closures.reviewerIdle(thread.id);
     await ended;
   });
   bb.events.on("thread.failed", async ({ thread }) => {

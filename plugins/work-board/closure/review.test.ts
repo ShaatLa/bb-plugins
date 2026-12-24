@@ -15,30 +15,6 @@ const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 const PLAN = "# Plan\n\n## Steps\nAdd the table.\n\n## Risks\nNone known.\n";
 
 describe("code review findings", () => {
-  it("C1.1: a reviewer's new turn during the queue and child checks keeps it", async () => {
-    const f = await setup();
-    f.bb.storage.database().prepare("UPDATE projects SET planning = 'optional'").run();
-    const task = f.card("Planned work");
-    const run = async (args: string[], threadId: string) => expect(await f.harness.runCli(args, { threadId })).toMatchObject({ exitCode: 0 });
-    await run(["plan", "set", "EXA-1", "--body", PLAN, "--base-version", "0", "--summary", "Initial"], "thr_author");
-    f.world.threads.set("thr_reviewer", { parentThreadId: "thr_author", title: "EXA-1 plan reviewer" });
-    await f.emit("thread.active", "thr_reviewer");
-    await run(["plan", "submit", "EXA-1", "--reviewer", "thr_reviewer", "--dedicated-reviewer"], "thr_author");
-    await run(["plan", "approve", "EXA-1", "--version", "1"], "thr_reviewer");
-    const hold = gate();
-    f.world.childGate = hold.promise;
-    const idle = f.emit("thread.idle", "thr_reviewer");
-    await tick();
-    await f.emit("thread.active", "thr_reviewer");
-    hold.open();
-    await idle;
-    expect(f.world.archived).toEqual([]);
-    // Kept for good: a later idle does not archive it either.
-    await f.emit("thread.idle", "thr_reviewer");
-    expect(f.world.archived).toEqual([]);
-    void task;
-  });
-
   it.each([
     ["the card is reopened", (f: ClosureFixture, task: { id: string }) => { f.store.tasks.updateTask(task.id, { status: "in_progress" }); }],
     ["a manual upsert reuses the link id", (f: ClosureFixture, task: { id: string }) => { f.link(task, "thr_a", { spawned: false, origin: "manual" }); }],
@@ -200,7 +176,7 @@ describe("code review findings", () => {
     expect(f.store.tasks.listTaskThreads(task.id)).toEqual([]);
   });
 
-  it("retires a dedicated reviewer even when an inert schedule names it", async () => {
+  it("archives a plan reviewer even when an inert schedule names it", async () => {
     const f = await setup();
     f.bb.storage.database().prepare("UPDATE projects SET planning = 'optional'").run();
     const task = f.card("Planned work");
@@ -212,7 +188,9 @@ describe("code review findings", () => {
     f.world.threads.set("thr_reviewer", { parentThreadId: "thr_author" });
     await run(["plan", "submit", "EXA-1", "--reviewer", "thr_reviewer", "--dedicated-reviewer"], "thr_author");
     await run(["plan", "approve", "EXA-1", "--version", "1"], "thr_reviewer");
-    await f.emit("thread.idle", "thr_reviewer");
+    f.link(task, "thr_reviewer", { spawned: false, origin: "manual" });
+    f.bb.storage.database().prepare("UPDATE task_threads SET role = 'plan-review' WHERE task_id = ? AND thread_id = ?").run(task.id, "thr_reviewer");
+    await f.store.closures.archiveFinishedReviews();
     expect(f.world.archived).toContain("thr_reviewer");
   });
 });

@@ -566,12 +566,12 @@ it("lets the owner pick each planning mode for the selected project, and the cho
     expect(settings.queryByRole("region", { name: "Activity and notifications" })).toBeNull();
     expect(mode().textContent).toContain("Off");
     // The reviewer switch is shown only while planning is not Off.
-    expect(region().queryByRole("switch", { name: "Archive the plan reviewer after approval" })).toBeNull();
+    expect(region().queryByRole("switch", { name: "Archive finished review and check sessions" })).toBeNull();
     for (const [label, value] of [["Optional", "optional"], ["Required", "required"], ["Off", "off"], ["Required", "required"]] as const) {
       fireEvent.click(mode());
       fireEvent.click(await settings.findByRole("option", { name: label }));
       await waitFor(() => expect(store.tasks.getProject(alpha.id)?.planning).toBe(value));
-      await waitFor(() => expect(region().queryByRole("switch", { name: "Archive the plan reviewer after approval" }) !== null).toBe(value !== "off"));
+      await waitFor(() => expect(region().queryByRole("switch", { name: "Archive finished review and check sessions" }) !== null).toBe(value !== "off"));
     }
     expect(store.tasks.getProject(beta.id)?.planning).toBe("off");
     // The mode has no "Changed … was …" line: the stored change time stays out of the page.
@@ -659,7 +659,7 @@ it("lets the owner switch the two thread-archive settings, each in its own secti
     const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)]));
     const settings = renderSlot(app.settingsSections[0]!, {}, { rpc });
     const archiveThreads = () => within(settings.getByRole("region", { name: "Archiving" })).getByRole("switch", { name: "Archive threads of closed tasks" });
-    const archiveReviewer = () => within(settings.getByRole("region", { name: "Planning" })).getByRole("switch", { name: "Archive the plan reviewer after approval" });
+    const archiveReviewer = () => within(settings.getByRole("region", { name: "Planning" })).getByRole("switch", { name: "Archive finished review and check sessions" });
     await settings.findByRole("combobox", { name: "Mode" });
     expect(archiveThreads().getAttribute("aria-checked")).toBe("true");
     expect(archiveReviewer().getAttribute("aria-checked")).toBe("true");

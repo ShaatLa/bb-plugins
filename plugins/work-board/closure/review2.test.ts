@@ -172,26 +172,3 @@ describe("C2.6: the archive event only bypasses reconciliation for the link the 
     expect(f.store.tasks.listTaskThreads(task.id)).toEqual([]);
   });
 });
-
-describe("C2.7: only a reviewer whose archive intent was armed is watched", () => {
-  it.each([
-    ["an ordinary review", { dedicated: false }],
-    ["a project with the setting off", { dedicated: true, setting: "off" }],
-  ])("costs no SQL on later events of %s", async (_name, options: { dedicated: boolean; setting?: string }) => {
-    const f = await setup(options.setting ? { projectSettings: { archiveReviewerOnApproval: options.setting } } : undefined);
-    f.bb.storage.database().prepare("UPDATE projects SET planning = 'optional'").run();
-    f.card("Planned work");
-    const run = async (args: string[], threadId: string) => expect(await f.harness.runCli(args, { threadId })).toMatchObject({ exitCode: 0 });
-    await run(["plan", "set", "EXA-1", "--body", PLAN, "--base-version", "0", "--summary", "Initial"], "thr_author");
-    f.world.threads.set("thr_reviewer", { parentThreadId: "thr_author" });
-    await run(["plan", "submit", "EXA-1", "--reviewer", "thr_reviewer", ...(options.dedicated ? ["--dedicated-reviewer"] : [])], "thr_author");
-    await run(["plan", "approve", "EXA-1", "--version", "1"], "thr_reviewer");
-    const statements: string[] = [];
-    const db = f.bb.storage.database();
-    const prepare = db.prepare.bind(db);
-    Object.defineProperty(db, "prepare", { configurable: true, writable: true, value(source: string) { statements.push(source); return prepare(source); } });
-    await f.emit("thread.active", "thr_reviewer");
-    await f.emit("thread.idle", "thr_reviewer");
-    expect(statements.filter((sql) => /task_plan_reviews|closure_threads/.test(sql))).toEqual([]);
-  });
-});

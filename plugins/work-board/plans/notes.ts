@@ -301,7 +301,6 @@ export function createPlanNoteStore(db: Database, tasks: TasksStore, head: (task
       // The owner review keeps the reviewer attempt's submitter, so the owner's decision reaches that session.
       const submitter = db.prepare<[string], { submitted_by_thread: string | null }>("SELECT submitted_by_thread FROM task_plan_reviews WHERE task_id = ? AND outcome = 'pending'").get(taskId)?.submitted_by_thread ?? null;
       closePendingReview(db, taskId, "approved", by.threadId!);
-      tasks.closures.reviewerIntent(taskId, by.threadId!);
       startReview(db, taskId, plan.version, null, submitter);
       syncPlanDebt(db, taskId);
       tasks.createComment({ taskId, kind: "system", authorName: by.name, body: `Plan v${plan.version}: approved by the reviewer ${by.name}; the card is critical, so it waits for the owner's approval${shown ? ` · note: ${shown}` : ""}` });
@@ -312,8 +311,6 @@ export function createPlanNoteStore(db: Database, tasks: TasksStore, head: (task
     db.prepare("UPDATE task_plans SET state = 'approved', updated_at = ?, approved_version = ?, approved_at = ?, scope_changed_at = NULL, first_approved_version = COALESCE(first_approved_version, ?) WHERE task_id = ?").run(now, plan.version, now, plan.version, taskId);
     syncPlanDebt(db, taskId);
     closePendingReview(db, taskId, "approved", reviewerVersion === undefined ? by.name : by.threadId!);
-    // A dedicated reviewer that approved is archived on its first idle after this turn (when the project allows it).
-    if (reviewerVersion !== undefined) tasks.closures.reviewerIntent(taskId, by.threadId!);
     tasks.createComment({ taskId, kind: "system", authorName: by.name, body: `Plan v${plan.version}: approved by ${by.name}${shown ? ` · note: ${shown}` : ""}` });
     return { plan: head(taskId)!, version: plan.version, taskKey: task.key, note: text ?? null, ownerPending: false };
   });
