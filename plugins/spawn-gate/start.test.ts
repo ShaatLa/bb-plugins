@@ -2393,3 +2393,31 @@ it("starts with a large non-ASCII plan and diff, replacing only what does not fi
     expect(brief.includes(`\`${read} diff EXA-1 --from 1 --to 2\`; this read is allowed.`)).toBe(!keptDiff);
   }
 }, 60_000);
+
+it("authorizes only the live linked manager for a cardless successor and rechecks before mint", async () => {
+  const f = await recapFixture("card", { requireCardParentRole: true }, true, true, "card={card}\n\n{task}");
+  f.harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => makeThreadResponse({ id: threadId, projectId: f.request.projectId, environmentId: "env_example" }));
+  f.harness.sdk.stub("environments.get", async () => ({ hostId: "host_example" }));
+  f.harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "work-board", enabled: true, version: "0.250.0" }] }));
+  let manager = "thr_parent", calls = 0, replace = false;
+  const rpc = vi.fn(async ({ method }: { method: string }) => {
+    if (method === "listProjects") return { projects: [{ id: "tracker_example", linkedBbProjectId: "proj_example" }] };
+    if (method === "config.get") { calls++; if (replace && calls > 1) manager = "thr_other"; return { projectId: "tracker_example", values: { manager } }; }
+    throw new Error(`Unexpected Work Board operation ${method}`);
+  });
+  f.harness.sdk.stub("plugins.callRpc", rpc);
+  const request = { ...f.request, args: ["--role", "manager", "--tier", "standard", "--effort", "medium", "--task", "Handle EXA-1"] };
+  const preview = await f.start({ ...request, dryRun: true }, undefined, true, "thr_parent");
+  expect(preview).toMatchObject({ dryRun: true, build: { brief: "Handle EXA-1\n", spawn: { title: "Project manager" } } });
+  expect(f.mint).not.toHaveBeenCalled();
+  expect(f.spawn).not.toHaveBeenCalled();
+  await expect(f.start(request, undefined, true)).rejects.toMatchObject({ reasonCode: "card_parent_role_unverified" });
+  await expect(f.start(request, undefined, true, "thr_other")).rejects.toMatchObject({ reasonCode: "card_parent_role_unverified" });
+  calls = 0; replace = true;
+  await expect(f.start(request, undefined, true, "thr_parent")).rejects.toMatchObject({ reasonCode: "card_parent_role_unverified" });
+  expect(f.mint).not.toHaveBeenCalled();
+  calls = 0; replace = false; manager = "thr_parent";
+  expect(await f.start(request, undefined, true, "thr_parent")).toMatchObject({ threadId: "thr_child" });
+  expect(f.mint).toHaveBeenCalledWith(expect.objectContaining({ verifiedManagerAdmission: true }));
+  expect(rpc.mock.calls.every(([arg]) => ["listProjects", "config.get"].includes(arg.method))).toBe(true);
+});

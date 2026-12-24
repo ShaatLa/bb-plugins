@@ -143,11 +143,11 @@ function readArguments(args: string[]) {
   }
   const read = {
     planPart: planPart?.trim(),
-    card: one("card", true)!, role: one("role", true)!, tier: one("tier", true)!, effort: one("effort", true)!, task: one("task", true)!,
+    card: one("card"), role: one("role", true)!, tier: one("tier", true)!, effort: one("effort", true)!, task: one("task", true)!,
     briefFile: one("brief-file"), consumers: one("consumers") ?? "", boundary: one("boundary") ?? "", reason: one("reason")?.trim() ?? "",
     environment: one("environment"), newEnvironment: one("new-environment"), baseBranch: one("base-branch"), permissionMode: one("permission-mode"),
   };
-  if (!cardKey.safeParse(read.card).success || !roleName.safeParse(read.role).success || !tierName.safeParse(read.tier).success
+  if ((!read.card && (read.role !== "manager" || read.planPart)) || (read.card && !cardKey.safeParse(read.card).success) || !roleName.safeParse(read.role).success || !tierName.safeParse(read.tier).success
     || !/^[a-z0-9_-]{1,32}$/.test(read.effort) || (read.newEnvironment !== undefined && read.newEnvironment !== "worktree")
     || (read.permissionMode !== undefined && !permissionMode.safeParse(read.permissionMode).success)) throw argumentsError();
   return read;
@@ -220,10 +220,10 @@ export async function buildFromCard(context: CardContext) {
     throw new StartRefusal("invalid_template", `${context.templateFile}: ${(error as Error).message}`);
   });
   const { rules, body } = parseTemplate(text, context.templateFile);
-  const lookup = async () => readCard(await context.showCard(args.card), args.card, context.projectId);
+  const lookup = async () => readCard(await context.showCard(args.card!), args.card!, context.projectId);
   let earlyCard: { card: Awaited<ReturnType<typeof lookup>> } | { error: unknown } | undefined;
   let arm: ExperimentAssignment["arm"] | undefined;
-  if (args.role === context.planPartExperimentRole) {
+  if (args.card && args.role === context.planPartExperimentRole) {
     earlyCard = await lookup().then(card => ({ card }), (error: unknown) => ({ error }));
     if ("card" in earlyCard && earlyCard.card.task.id && approvedVersion(earlyCard.card.plan) !== undefined) {
       arm = armForCard(earlyCard.card.task.id);
@@ -253,6 +253,18 @@ export async function buildFromCard(context: CardContext) {
   const task = args.briefFile && !treatment ? await readBriefFile(args.briefFile) : args.task;
   const required = rules.taskRoles?.find(rule => rule.role !== args.role && new RegExp(rule.pattern, "i").test(`${args.task}\n${task}`));
   if (required) throw new StartRefusal("role_required", `This task needs --role ${required.role}. Replace --role and start again.`);
+  const rolePath = rules.roleFile?.replaceAll("{role}", args.role);
+  const roleFile = rolePath && isProcessPath(rolePath) && await context.processFileExists(rolePath) ? join(context.processRoot, rolePath) : "";
+  if (!args.card) {
+    const brief = [args.task.trim(), args.briefFile && task.trim(), roleFile && `Role file: ${roleFile}`, args.consumers && `Consumers: ${args.consumers}`, args.boundary && `Boundary: ${args.boundary}`, args.reason && `Reason: ${args.reason}`].filter(Boolean).join("\n\n") + "\n";
+    const permission = args.permissionMode ?? provider?.permissionMode;
+    return { missingRoleGrants: undefined, managerSuccessor: true as const, build: {
+      version: 1 as const, brief, providerPolicy: { eligible: [{ providerId, tier: args.tier }] },
+      spawn: { parentThreadId: context.parentThreadId, tier: args.tier, reasoningLevel: args.effort, parentNotifications: rules.parentNotifications ?? "stuck", title: "Project manager",
+        ...(permission ? { permissionMode: permission } : {}),
+        ...(args.environment ? { environment: { type: "reuse" as const, environmentId: args.environment } } : worktree ? { environment: { type: "host" as const, workspace: { type: "managed-worktree" as const, baseBranch: args.baseBranch ? { kind: "named" as const, name: args.baseBranch } : { kind: "default" as const } } } } : {}) },
+    } };
+  }
   if (earlyCard && "error" in earlyCard) throw earlyCard.error;
   const card = earlyCard ? earlyCard.card : await lookup();
   await context.checkCard?.(card, args.role, rules.requireCardParentRole === true);
@@ -262,8 +274,6 @@ export async function buildFromCard(context: CardContext) {
   const planTask = treatment && reference ? reference + "\n\n## Routing\n" + args.task.trim() : undefined;
   const missing = missingSections(card.task.description ?? "", roleRules.requiredSections ?? []);
   if (missing.length) throw new StartRefusal("missing_sections", `${args.card} lacks sections a ${args.role} needs: ${missing.join(", ")}. Add them to the card description, then start again.`);
-  const rolePath = rules.roleFile?.replaceAll("{role}", args.role);
-  const roleFile = rolePath && isProcessPath(rolePath) && await context.processFileExists(rolePath) ? join(context.processRoot, rolePath) : "";
   const blockers = card.dependencies.blockedBy;
   const values: Record<string, string> = {
     card: args.card, role: args.role, tier: args.tier, Tier: args.tier[0].toUpperCase() + args.tier.slice(1), tierLevel: above ? "above" : "default",

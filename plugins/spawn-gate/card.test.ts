@@ -353,3 +353,14 @@ it("keeps the whole multi-line task in the brief while only the title is shorten
   expect(longer.spawn.title).toBe(prefix + "Read the change");
   expect(longer.brief).toContain("## Task\nLead EXA-1: Read the change\nSecond line");
 });
+
+it("builds a cardless manager from the task without the card template", async () => {
+  const args = ["--role", "manager", "--tier", "mid", "--effort", "medium", "--task", "Handle EXA-1", "--boundary", "Project scope"];
+  const result = await buildFromCard(context(args, { showCard: async () => { throw new Error("unexpected card lookup"); }, processFileExists: async () => true }));
+  expect(result.build.spawn.title).toBe("Project manager");
+  expect(result.build.brief).toContain("Handle EXA-1");
+  expect(result.build.brief).toContain("Role file: /srv/process/docs/roles/manager.md");
+  expect(result.build.brief).not.toContain("card=");
+  await refusal(buildFromCard(context([...args, "--plan-part", "Goal"])), "invalid_arguments", "Pass --card");
+  await refusal(buildFromCard(context(args.map(x => x === "manager" ? "executor" : x))), "invalid_arguments", "Pass --card");
+});

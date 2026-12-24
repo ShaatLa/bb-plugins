@@ -168,13 +168,15 @@ Use the configured workflow. Changing gate settings to get a child started chang
   const expiryBatch = "SELECT digest FROM tokens WHERE expires <= ? ORDER BY expires, digest LIMIT ?";
   const expireTokenArms = db.prepare(`DELETE FROM gate_token_arms WHERE digest IN (${expiryBatch})`);
   const expireTokenProofs = db.prepare(`DELETE FROM card_admission_proofs_v1 WHERE digest IN (${expiryBatch})`);
+  const expireManagerProofs = db.prepare(`DELETE FROM manager_admission_proofs_v1 WHERE digest IN (${expiryBatch})`);
   const expireTokenRows = db.prepare(`DELETE FROM tokens WHERE digest IN (${expiryBatch})`);
   const expireTokens = db.transaction((now: number, limit: number) => {
     expireTokenArms.run(now, limit);
     expireTokenProofs.run(now, limit);
+    expireManagerProofs.run(now, limit);
     return expireTokenRows.run(now, limit).changes;
   });
-  const insertToken = db.transaction((digest: string, project: string, parent: string, brief: string, expiresAt: number, experiment?: ExperimentAssignment, activeCardAttemptId?: string, verifiedCardAdmission = false) => {
+  const insertToken = db.transaction((digest: string, project: string, parent: string, brief: string, expiresAt: number, experiment?: ExperimentAssignment, activeCardAttemptId?: string, verifiedCardAdmission = false, verifiedManagerAdmission = false) => {
     const now = Date.now(), briefDigest = hash(brief);
     expireTokens(now, -1);
     proofs.removeOrphans();
@@ -184,16 +186,17 @@ Use the configured workflow. Changing gate settings to get a child started chang
       if (!activeCardAttemptId) throw cardAdmissionRequired();
       proofs.issue(digest, project, parent, briefDigest, activeCardAttemptId);
     }
+    if (verifiedManagerAdmission) proofs.issueManager(digest);
     if (experiment) db.prepare("INSERT INTO gate_token_arms VALUES (?, ?)").run(digest, experiment.arm);
   });
-  const mint = async ({ projectId, parentThreadId, brief, experiment, activeCardAttemptId, verifiedCardAdmission }: {
-    projectId: string; parentThreadId: string; brief: string; experiment?: ExperimentAssignment; activeCardAttemptId?: string; verifiedCardAdmission?: boolean;
+  const mint = async ({ projectId, parentThreadId, brief, experiment, activeCardAttemptId, verifiedCardAdmission, verifiedManagerAdmission }: {
+    projectId: string; parentThreadId: string; brief: string; experiment?: ExperimentAssignment; activeCardAttemptId?: string; verifiedCardAdmission?: boolean; verifiedManagerAdmission?: boolean;
   }, verifySource?: () => Promise<void>) => {
     const parent = await bb.sdk.threads.get({ threadId: parentThreadId });
     if (parent.projectId !== projectId) throw new Error("Use a parent thread in the requested project, or change projectId to match the parent");
     if (verifySource) await verifySource();
     const token = randomBytes(32).toString("hex"), expiresAt = Date.now() + policy(projectId).ttl;
-    insertToken(hash(token), projectId, parentThreadId, brief, expiresAt, experiment, activeCardAttemptId, verifiedCardAdmission);
+    insertToken(hash(token), projectId, parentThreadId, brief, expiresAt, experiment, activeCardAttemptId, verifiedCardAdmission, verifiedManagerAdmission);
     const lines = brief.split("\n");
     lines.splice(1, 0, `agent-admission v1 token=${token}`);
     return { token, expiresAt, prompt: lines.join("\n") };

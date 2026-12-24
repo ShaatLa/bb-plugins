@@ -86,6 +86,10 @@ export function createCardProofs(db: DB, ledger: Ledger) {
     digest TEXT PRIMARY KEY, project TEXT NOT NULL, card TEXT NOT NULL, role TEXT NOT NULL,
     parent TEXT NOT NULL, brief TEXT NOT NULL, attempt TEXT NOT NULL, local_id TEXT NOT NULL
   );`);
+  db.exec(`CREATE TABLE IF NOT EXISTS manager_admission_proofs_v1 (digest TEXT PRIMARY KEY);`);
+  const managerAdd = db.prepare("INSERT INTO manager_admission_proofs_v1 VALUES (?)");
+  const managerGet = db.prepare<[string]>("SELECT digest FROM manager_admission_proofs_v1 WHERE digest = ?");
+  const managerRemove = db.prepare<[string]>("DELETE FROM manager_admission_proofs_v1 WHERE digest = ?");
   const add = db.prepare("INSERT INTO card_admission_proofs_v1 VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
   const get = db.prepare<[string], Proof>(
     "SELECT digest, project, card, role, parent, brief, attempt, local_id AS localId FROM card_admission_proofs_v1 WHERE digest = ?");
@@ -94,6 +98,7 @@ export function createCardProofs(db: DB, ledger: Ledger) {
     WHERE digest NOT IN (SELECT digest FROM tokens)`);
 
   return {
+    issueManager: (digest: string) => managerAdd.run(digest),
     issue(digest: string, project: string, parent: string, brief: string, localId: string) {
       const row = ledger.get(localId);
       if (row?.phase !== "dispatching" || row.tokenDigest !== digest || row.bbProjectId !== project || row.parentThreadId !== parent) {
@@ -102,8 +107,9 @@ export function createCardProofs(db: DB, ledger: Ledger) {
       add.run(digest, project, row.cardKey, row.role, parent, brief, row.attemptId, localId);
     },
     /** A proof issued with the token makes its check strict, whatever the saved policy says now. */
-    exists: (digest: string) => get.get(digest) !== undefined,
+    exists: (digest: string) => get.get(digest) !== undefined || managerGet.get(digest) !== undefined,
     matches(digest: string, project: string, parent: string, brief: string, child: string) {
+      if (managerGet.get(digest)) return true;
       const proof = get.get(digest);
       if (!proof || proof.digest !== digest || proof.project !== project || proof.parent !== parent || proof.brief !== brief) return false;
       const row = ledger.get(proof.localId);
@@ -112,7 +118,7 @@ export function createCardProofs(db: DB, ledger: Ledger) {
         (row.childId === null || row.childId === child) &&
         (row.phase === "dispatching" || row.phase === "unknown" || row.phase === "child_confirmed" || row.phase === "attached");
     },
-    revoke: (digest: string) => remove.run(digest),
-    removeOrphans: () => removeOrphans.run(),
+    revoke: (digest: string) => { remove.run(digest); managerRemove.run(digest); },
+    removeOrphans: () => { removeOrphans.run(); db.prepare("DELETE FROM manager_admission_proofs_v1 WHERE digest NOT IN (SELECT digest FROM tokens)").run(); },
   };
 }

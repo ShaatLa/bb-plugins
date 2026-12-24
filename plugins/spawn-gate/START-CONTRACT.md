@@ -746,3 +746,9 @@ rejects the request, and the start is refused as
 `project_active_card_admission_unavailable` without a retry that drops them.
 That includes `unknown_method`: a request with recipient fields never uses the
 legacy limit fallback.
+
+### Cardless manager successor
+
+In Card mode, the linked tracker's current manager can use `bb agent-spawn-gate start --project proj_example -- --role manager --tier standard --effort medium --task "Manage the project"` without `--card`. The CLI-supplied thread context and the parent must both identify that manager; the context is caller-supplied, not authenticated process identity. RPC starts without that context are refused. `--dry-run` before `--` performs the same authority checks without minting or spawning. Work Board launch IDs and `--plan-part` are unavailable on this path. Assign the successor as manager in Work Board separately.
+
+The template's front matter supplies role and provider policy and spawn settings. Its title, body, role grants and required card sections apply to card-backed starts only; the successor receives the fixed title `Project manager` and a brief built from the supplied task, available role file and non-card context. Supplying a card follows the ordinary card path.

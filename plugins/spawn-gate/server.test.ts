@@ -847,3 +847,58 @@ it("keeps placement and selection holds retryable through the legacy start RPC",
   await expect(h.harness.behavior.callRpc("start", input)).rejects.toThrow(retryable);
   expect(await h.harness.behavior.callRpc("start.v2", input)).toMatchObject({ outcome: "refused", reasonCode: "capacity_unavailable", retryable: true });
 });
+
+it("consumes a manager marker only with the token's bound project, parent and brief", async () => {
+  const h = await setup();
+  const minted = await h.mint();
+  const digest = createHash("sha256").update(minted.token).digest("hex");
+  h.database().prepare("INSERT INTO manager_admission_proofs_v1 VALUES (?)").run(digest);
+  expect((await h.check({ input: { text: minted.prompt + " changed" } })).action).toBe("reject");
+  expect((await h.check({ parentThreadId: "thr_other", senderThreadId: "thr_other", input: { text: minted.prompt } })).action).toBe("reject");
+  expect((await h.check({ input: { text: minted.prompt } })).action).toBe("proceed");
+  expect(h.database().prepare("SELECT * FROM manager_admission_proofs_v1").all()).toEqual([]);
+});
+
+it("mints and consumes a cardless manager admission through the CLI", async () => {
+  const h = await setup();
+  const clonePath = await mkdtemp(join(tmpdir(), "spawn-manager-"));
+  cleanups.push(() => rm(clonePath, { recursive: true, force: true }));
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: clonePath, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  git("init", "-b", "main"); git("config", "user.name", "Test"); git("config", "user.email", "test@example.test");
+  await writeFile(join(clonePath, "brief.md"), `---\n${JSON.stringify({ version: 1, title: "{card} {role}", requireCardParentRole: true })}\n---\ncard={card}\n\n{task}\n`);
+  git("add", "brief.md"); git("commit", "-m", "Add template");
+  const head = git("rev-parse", "HEAD");
+  const cli = join(clonePath, "bb-fixture");
+  await writeFile(cli, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  vi.stubEnv("BB_CLI", cli);
+  h.harness.sdk.stub("plugins.list", async () => ({ plugins: [
+    { id: "project-instructions", enabled: true, version: "0.1.0" },
+    { id: "work-board", enabled: true, version: "0.250.0" },
+  ] }));
+  const calls = vi.fn(async ({ method }: { method: string }) => {
+    if (method === "source.get") return { projectId: PROJECT, configured: true, enabled: true, clonePath, branch: "main", head, originHead: head, state: "fresh", reason: null, fetchedAt: null };
+    if (method === "listProjects") return { projects: [{ id: "tracker_example", linkedBbProjectId: PROJECT }] };
+    if (method === "config.get") return { projectId: "tracker_example", values: { manager: "thr_parent" } };
+    throw new Error(`Unexpected Work Board operation ${method}`);
+  });
+  h.harness.sdk.stub("plugins.callRpc", calls);
+  h.harness.sdk.stub("projects.get", async () => ({ id: PROJECT, sources: [] }));
+  h.harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => makeThreadResponse({ id: threadId, projectId: PROJECT, environmentId: "env_example" }));
+  h.harness.sdk.stub("environments.get", async () => ({ hostId: "host_example" }));
+  h.harness.sdk.stub("providers.list", async () => []);
+  const spawn = vi.fn(async (_input: { prompt: string }) => makeThreadResponse({ id: "thr_child", projectId: PROJECT }));
+  h.harness.sdk.stub("threads.spawn", spawn);
+  h.harness.sdk.stub("providers.models", async () => ({ models: [{ id: "example-model" }] }));
+  await h.setSettings({ method_proj_sample: "card", templateFile_proj_sample: "brief.md", modelTiers_proj_sample: { standard: "codex/example-model" } });
+  const args = ["--role", "manager", "--tier", "standard", "--effort", "medium", "--task", "Handle EXA-1"];
+  const result = await h.harness.behavior.runCli(["start", "--project", PROJECT, "--parent-thread", "thr_parent", "--", ...args], { threadId: "thr_parent" });
+  expect(result.exitCode, result.stderr).toBe(0);
+  expect(spawn).toHaveBeenCalledOnce();
+  expect(h.database().prepare("SELECT COUNT(*) AS count FROM manager_admission_proofs_v1").get()).toEqual({ count: 1 });
+  expect(h.database().prepare("SELECT COUNT(*) AS count FROM active_card_launches_v1").get()).toEqual({ count: 0 });
+  const prompt = spawn.mock.calls[0]![0].prompt;
+  expect(prompt).not.toContain("card=");
+  expect(await h.check({ requestedExecution: { providerId: "codex", model: "example-model" }, input: { text: prompt } })).toEqual({ action: "proceed" });
+  expect(h.database().prepare("SELECT COUNT(*) AS count FROM manager_admission_proofs_v1").get()).toEqual({ count: 0 });
+  expect(calls.mock.calls.every(([arg]) => ["source.get", "listProjects", "config.get"].includes(arg.method))).toBe(true);
+});
