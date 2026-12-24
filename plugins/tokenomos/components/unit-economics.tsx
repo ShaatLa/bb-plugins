@@ -35,7 +35,7 @@ function Report({project,range}:{project:string;range:Range}) {
 
  type Stat=typeof c.medianDirectUsd;
  const value=(s:Stat,kind:'money'|'time')=>s.samples<5?'—':fmt(s.value,kind,s.partial,s.estimated);
- const tile=(label:string,hint:string,current:string,previous:string,sub?:string,change?:number|null,points=false,partial=false,good?:boolean)=><Card key={label}><Hint text={`${hint} ${w.previous}`}><span tabIndex={0} className="cursor-help border-b border-dotted text-xs text-muted-foreground">{label}</span></Hint><div className="text-2xl font-semibold tabular-nums">{current}</div>{partial&&<Muted>{w.incomplete}</Muted>}<Muted><span style={good?{color:'light-dark(#15803d, #4ade80)'}:undefined}>{change==null?'':`${change>=0?'+':''}${new Intl.NumberFormat(t.locale,{maximumFractionDigits:0}).format(change*100)}${points?` ${w.pp}`:'%'} · `}</span>{w.was} {previous}</Muted>{sub&&<Muted>{sub}</Muted>}</Card>;
+ const tile=(label:string,hint:string,current:string,previous:string,sub?:string,change?:number|null,points=false,partial=false,good?:boolean)=><Card key={label} className="p-2"><Hint text={`${hint} ${w.previous}`}><span tabIndex={0} className="block w-fit cursor-help border-b border-dotted text-xs text-muted-foreground">{label}</span></Hint><div className="text-2xl font-semibold tabular-nums">{current}</div>{partial&&<Muted>{w.incomplete}</Muted>}<Muted><span style={good?{color:'light-dark(#15803d, #4ade80)'}:undefined}>{change==null?'':`${change>=0?'+':''}${new Intl.NumberFormat(t.locale,{maximumFractionDigits:0}).format(change*100)}${points?` ${w.pp}`:'%'} · `}</span>{w.was} {previous}</Muted>{sub&&<Muted>{sub}</Muted>}</Card>;
 
  const rows=c.cards.filter(x=>x.type==='task'&&x.outcome==='done'&&x.closedAt!==null&&x.closedAt>=c.from&&x.closedAt<c.to).sort((a,b)=>(sort==='cost'?(b.directCost.usd??-1)-(a.directCost.usd??-1):(b.cycleMs??-1)-(a.cycleMs??-1)));
  const roles=[...c.roles].sort((a,b)=>(b.total.usd??-1)-(a.total.usd??-1));
@@ -44,7 +44,7 @@ function Report({project,range}:{project:string;range:Range}) {
  const cell='whitespace-nowrap border-t border-border px-3 py-2 text-right tabular-nums'; const th='whitespace-nowrap px-3 py-1 text-right text-xs font-normal text-muted-foreground';
  return <div className="space-y-4">
  {(c.projectSpend?.partial)&&<Muted>{w.partial}</Muted>}{c.projectSpend?.estimated&&<Muted>{w.estimated}</Muted>}
- <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-5">
+ <div className="grid gap-3" style={{gridTemplateColumns:'repeat(auto-fit, minmax(10rem, 1fr))'}}>
  {tile(w.full,w.fullHint,fmt(c.fullCostPerDoneCardUsd,'money',c.fullCostCoverage.partial,c.fullCostCoverage.estimated),fmt(p.fullCostPerDoneCardUsd,'money',p.fullCostCoverage.partial,p.fullCostCoverage.estimated),undefined,comparison.full,false,c.fullCostCoverage.partial,comparison.full!==null&&comparison.full<0)}
  {tile(w.direct,w.directHint,value(c.medianDirectUsd,'money'),value(p.medianDirectUsd,'money'),c.medianDirectUsd.samples<5?w.few:undefined,c.medianDirectUsd.samples>=5&&p.medianDirectUsd.samples>=5?comparison.direct:null,false,c.medianDirectUsd.samples>=5&&c.medianDirectUsd.partial,comparison.direct!==null&&comparison.direct<0)}
  {tile(w.cycle,`${w.cycleHint} ${w.work}: ${value(c.medianWorkMs,'time')}`,value(c.medianCycleMs,'time'),value(p.medianCycleMs,'time'),c.medianCycleMs.samples<5?w.few:undefined,c.medianCycleMs.samples>=5&&p.medianCycleMs.samples>=5?comparison.cycle:null,false,c.medianCycleMs.samples>=5&&c.medianCycleMs.partial,comparison.cycle!==null&&comparison.cycle<0)}
