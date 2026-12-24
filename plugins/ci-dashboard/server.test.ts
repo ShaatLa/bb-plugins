@@ -1924,11 +1924,11 @@ function ciScenario() {
   });
   return state;
 }
-function observerHost(settings: object = {}, threadsOverride: object = {}, scope = projectsOf()) {
+function observerHost(settings: object = {}, threadsOverride: object = {}, scope = projectsOf(), callRpc: (...args: any[]) => Promise<any> = async () => ({ ok: true })) {
   const send = vi.fn(async (_args: unknown) => ({}));
   const get = vi.fn(async ({ threadId }: { threadId: string }): Promise<{ id: string; projectId: string; archivedAt: number | null }> => ({ id: threadId, projectId: scope.projectOf(threadId), archivedAt: null }));
   const host = createFakePluginHost({ pluginId: "ci-dashboard", settings: { repository: "acme/widgets", importBbRepositories: false, observerThreads: "thr_observer", ...settings },
-    sdk: { threads: { send, get, ...threadsOverride } as never, projects: scope.projects as never, plugins: { callRpc: (async () => ({ ok: true })) as never } } });
+    sdk: { threads: { send, get, ...threadsOverride } as never, projects: scope.projects as never, plugins: { callRpc: callRpc as never } } });
   return { ...host, send, get, projects: scope.projects, remote: scope.remote };
 }
 const sentTo = (send: { mock: { calls: unknown[][] } }, threadId?: string) => send.mock.calls.map(([args]) => args as { threadId: string; mode: string; originPluginId: string; input: { text: string }[] }).filter((call) => !threadId || call.threadId === threadId).map((call) => {
@@ -3042,5 +3042,53 @@ test("timing incident closes when stored run durations recover and opens a new e
     const next = (await problemsOf(harness)).problems[0]!.id;
     expect(next).not.toBe(id);
     expect(sentTo(send).filter((text) => text.includes(next))).toHaveLength(1);
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("Work Board managers follow project and manager changes while manual observers remain subscribed", async () => {
+  const scenario = ciScenario();
+  let manager = "thr_old";
+  const scope = projectsOf();
+  Object.assign(scope.projects, { list: vi.fn(async () => [{ id: "proj_widgets", gitRemoteUrl: "https://github.com/acme/widgets.git" }, { id: "proj_other", gitRemoteUrl: "https://github.com/acme/other.git" }]) });
+  const { bb, harness, send } = observerHost({ observeWorkBoardManagers: true }, {}, scope, async (args) => ({ status: "assigned", manager: { threadId: args.input.bbProjectId === "proj_widgets" ? manager : "thr_other" } }));
+  try {
+    await plugin(bb);
+    await signalsPass(harness, 0);
+    manager = "thr_new";
+    scenario.running = [];
+    await signalsPass(harness);
+    expect(sentTo(send, "thr_new")).toHaveLength(2);
+    expect(sentTo(send, "thr_old")).toHaveLength(0);
+    expect(sentTo(send, "thr_other")).toHaveLength(0);
+    expect(sentTo(send, "thr_observer")).toHaveLength(3);
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("manual observers work when Work Board is unavailable", async () => {
+  const scenario = ciScenario();
+  const scope = projectsOf();
+  Object.assign(scope.projects, { list: vi.fn(async () => [{ id: "proj_widgets", gitRemoteUrl: "https://github.com/acme/widgets.git" }]) });
+  const { bb, harness, send } = observerHost({ observeWorkBoardManagers: true }, {}, scope, async () => { throw new Error("plugin not installed"); });
+  try {
+    await plugin(bb);
+    await signalsPass(harness, 0);
+    scenario.running = [];
+    await signalsPass(harness);
+    expect(sentTo(send, "thr_observer")).toHaveLength(3);
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("an observer archived after a pass is removed without receiving further events", async () => {
+  const scenario = ciScenario();
+  const { bb, harness, send, get } = observerHost();
+  try {
+    await plugin(bb);
+    await signalsPass(harness, 0);
+    get.mockResolvedValue({ id: "thr_observer", projectId: "proj_widgets", archivedAt: 1 });
+    scenario.running = [];
+    await signalsPass(harness);
+    expect(sentTo(send, "thr_observer")).toHaveLength(1);
+    expect(JSON.parse(await harness.behavior.callAgentTool("ci_dashboard_manage", { action: "list" }, { threadId: "thr_x" }) as string).observerThreads).toEqual([]);
+    expect(harness.inspection.logEntries.some((entry) => entry.message.includes("thr_observer removed") && entry.message.includes("archived"))).toBe(true);
   } finally { await harness.lifecycle.dispose(); }
 });

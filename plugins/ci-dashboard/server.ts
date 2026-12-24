@@ -97,7 +97,8 @@ export const settingDescriptors = {
     flakeSignatures: { type: "string", label: "Known flake signatures, one per line: <regex> => <label> (case-insensitive regex; the label, e.g. FLAKE-1, is shown as evidence; # starts a comment; blank = off)", default: "", experimental_multiline: true, experimental_schema: flakeSignaturesSchema },
     flakeArtifacts: { type: "string", label: "Run artifact names scanned for flake signatures (comma-separated globs with *, e.g. test-results-*; blank = never download artifacts)", default: "", experimental_schema: z.string().max(500) },
     investigateNotes: { type: "string", label: "Team notes appended to every Investigate prompt (rerun limits, incident links; free text)", default: "", experimental_multiline: true, experimental_schema: z.string().max(4000) },
-    observerThreads: { type: "string", label: "Observer threads: BB thread ids that receive CI event messages (comma-separated, thr_…; blank = off). Agents can also subscribe themselves with the ci_dashboard_manage tool", default: "", experimental_schema: observerThreadsSchema },
+    observerThreads: { type: "string", label: "Observer threads: BB thread ids that receive CI event messages (comma-separated, thr_…; blank = no manual subscribers). Agents can also subscribe themselves with the ci_dashboard_manage tool", default: "", experimental_schema: observerThreadsSchema },
+    observeWorkBoardManagers: { type: "boolean", label: "Observer recipients: managers of linked Work Board projects receive CI events for their repository", default: false },
     observeQueueRemoval: { type: "boolean", label: "Observer events: PR removed from the merge queue", default: true },
     observeRunnerLoss: { type: "boolean", label: "Observer events: runner lost on a merge queue or default-branch push run", default: true },
     observeDefaultRed: { type: "boolean", label: "Observer events: workflow red on the default branch", default: true },
@@ -800,37 +801,52 @@ export default async function plugin(bb: BbPluginApi) {
       if (threadGone.test(describe(error))) await removeObserver(threadId, "thread no longer available").catch((e) => logOnce(`CI observer: could not drop ${threadId}: ${describe(e)}`));
     }
   }
-  // An observer gets events only for the GitHub repository of its own bb project. A thread never changes project, so its project id is cached;
-  // the remote is read on every call, and any failure sends nothing (fail closed).
-  const observerProjects = new Map<string, string>();
+  // Check every pass: a thread may have been archived while the plugin was stopped.
   async function observerScope(threadId: string): Promise<string | null> {
-    let projectId = observerProjects.get(threadId);
-    if (!projectId) {
-      try {
-        const thread = await bb.sdk.threads.get({ threadId });
-        if (thread.archivedAt) { await removeObserver(threadId, "thread archived"); return null; }
-        projectId = thread.projectId;
-        observerProjects.set(threadId, projectId);
-      } catch (error) {
-        logOnce(`CI observer: no project for ${threadId}: ${describe(error)}`);
-        if (threadGone.test(describe(error))) await removeObserver(threadId, "thread no longer available").catch((e) => logOnce(`CI observer: could not drop ${threadId}: ${describe(e)}`));
-        return null;
-      }
+    let projectId: string;
+    try {
+      const thread = await bb.sdk.threads.get({ threadId });
+      if (thread.archivedAt || thread.deletedAt) { await removeObserver(threadId, thread.archivedAt ? "thread archived" : "thread deleted"); return null; }
+      projectId = thread.projectId;
+    } catch (error) {
+      logOnce(`CI observer: no project for ${threadId}: ${describe(error)}`);
+      if (threadGone.test(describe(error))) await removeObserver(threadId, "thread no longer available").catch((e) => logOnce(`CI observer: could not drop ${threadId}: ${describe(e)}`));
+      return null;
     }
     try { return githubRepository((await bb.sdk.projects.get({ projectId })).gitRemoteUrl)?.toLowerCase() ?? null; }
     catch (error) { logOnce(`CI observer: no project repository for ${threadId}: ${describe(error)}`); return null; }
   }
+  // Resolve each project at delivery time; missing or older Work Board leaves manual observers intact.
+  async function managerScopes(values: Values): Promise<Map<string, string>> {
+    const scopes = new Map<string, string>();
+    if (!values.observeWorkBoardManagers) return scopes;
+    try {
+      const projects = await bb.sdk.projects.list({ includePersonal: true, signal: controller.signal });
+      for (const project of projects) {
+        const repo = githubRepository(project.gitRemoteUrl)?.toLowerCase();
+        if (!repo) continue;
+        try {
+          const answer = await bb.sdk.plugins.callRpc({ pluginId: "work-board", method: "projectManager.v1", input: { bbProjectId: project.id }, outputSchema: z.object({ status: z.string(), manager: z.object({ threadId: z.string() }).optional() }), signal: controller.signal });
+          if (answer.status === "assigned" && answer.manager && isThreadId(answer.manager.threadId)) scopes.set(answer.manager.threadId, repo);
+        } catch { /* Work Board may be absent, old, or temporarily unavailable. */ }
+      }
+    } catch (error) { logOnce(`CI observer: could not list projects for Work Board managers: ${describe(error)}`); }
+    return scopes;
+  }
   /** One line to the observers of the problem's repository when a claim is dropped by the plugin (never when an agent or a person releases it, or when the problem resolves). */
   async function echoClaimDropped(values: Values, repo: string, title: string, id: string, reason: string) {
     const text = `${fit(`Claim dropped · ${title}`, undefined, ` · problem \`${id}\` · ${reason}`)}`;
-    for (const threadId of parseObserverThreads(values.observerThreads)) if (await observerScope(threadId) === repo.toLowerCase()) await notify(threadId, text);
+    const recipients = await managerScopes(values);
+    for (const threadId of parseObserverThreads(values.observerThreads)) { const scope = await observerScope(threadId); if (scope) recipients.set(threadId, scope); }
+    for (const [threadId, scope] of recipients) if (scope === repo.toLowerCase()) await notify(threadId, text);
   }
   /** Brings subscriptions and event-type start times in line with the settings; new subscribers get the one-line confirmation and no history. */
   function syncObservers(values: Values, repositories: string[]) {
     return serialObserver(async () => {
       if (!observerGlobal) { const stored = globalStateSchema.safeParse(await bb.storage.kv.get("observers")); observerGlobal = stored.success ? stored.data as ObserverGlobal : emptyGlobal(); }
       const before = JSON.stringify(observerGlobal), enabled = enabledEvents(values);
-      const added = syncGlobal(observerGlobal, parseObserverThreads(values.observerThreads), enabled, Date.now());
+      const manual = parseObserverThreads(values.observerThreads);
+      const added = syncGlobal(observerGlobal, values.observeWorkBoardManagers ? [...manual, "@work-board"] : manual, enabled, Date.now()).filter((id) => id !== "@work-board");
       if (JSON.stringify(observerGlobal) !== before) await bb.storage.kv.set("observers", observerGlobal);
       for (const id of added) {
         const scope = await observerScope(id);
@@ -860,8 +876,7 @@ export default async function plugin(bb: BbPluginApi) {
       }
     }
   }
-  async function observe(repo: string, rt: Runtime, values: Values, token: string | undefined, opened: Signal[], now: number, signal: AbortSignal, problems: Problems, scopes: ReadonlyMap<string, string | null>) {
-    const global = observerGlobal ?? emptyGlobal();
+  async function observe(repo: string, rt: Runtime, values: Values, token: string | undefined, opened: Signal[], now: number, signal: AbortSignal, problems: Problems, scopes: ReadonlyMap<string, string | null>, global: ObserverGlobal) {
     if (!Object.keys(global.threads).length) return;
     const enabled = enabledEvents(values), days = values.jobHistoryDays;
     const config = { enabled, quietMs: values.observerQuietMinutes * 60_000, batchMs: values.observerBatchMinutes * 60_000, historyMs: (days + 1) * 86_400_000, now };
@@ -939,7 +954,7 @@ export default async function plugin(bb: BbPluginApi) {
   }
   const REMOVED_FROM_QUEUE = "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){state timelineItems(itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT],last:20){nodes{... on RemovedFromMergeQueueEvent{createdAt reason beforeCommit{oid}}}}}}}";
   const removedFromQueueSchema = z.object({ data: z.object({ repository: z.object({ pullRequest: z.object({ state: z.string().optional(), timelineItems: z.object({ nodes: z.array(z.object({ createdAt: z.string(), reason: z.string().nullable().optional(), beforeCommit: z.object({ oid: z.string() }).nullable().optional() })) }) }).nullable() }).nullable() }) });
-  async function signalsRepository(repo: string, values: Values, token: string | undefined, signal: AbortSignal, scopes: ReadonlyMap<string, string | null>) {
+  async function signalsRepository(repo: string, values: Values, token: string | undefined, signal: AbortSignal, scopes: ReadonlyMap<string, string | null>, global: ObserverGlobal) {
     const rt = runtimeFor(repo);
     rt.signal = signal;
     const now = Date.now(), nowIso = new Date(now).toISOString(), days = values.jobHistoryDays;
@@ -1039,7 +1054,7 @@ export default async function plugin(bb: BbPluginApi) {
     // 4b. observer threads: classified events pushed to agents that watch CI.
     try { await observeTiming(repo, values, now, problems, scopes); }
     catch (error) { signal.throwIfAborted(); logOnce(`CI timing observer for ${repo} failed: ${describe(error)}`); }
-    try { await observe(repo, rt, values, token, opened, now, signal, problems, scopes); }
+    try { await observe(repo, rt, values, token, opened, now, signal, problems, scopes, global); }
     catch (error) { signal.throwIfAborted(); logOnce(`CI observer for ${repo} failed: ${describe(error)}`); }
     // Handled entries of problems that closed are dropped, but only once the source of that kind of problem is known.
     try {
@@ -1106,9 +1121,13 @@ export default async function plugin(bb: BbPluginApi) {
     // Each observer's repository is resolved once per pass, before any repository sends. One at a time: a lookup can drop a gone thread,
     // and two drops reading the same observerThreads list at once would restore each other's thread.
     const scopes = new Map<string, string | null>();
-    for (const id of Object.keys(global?.threads ?? {})) scopes.set(id, await observerScope(id));
+    for (const id of Object.keys(global?.threads ?? {})) if (id !== "@work-board") scopes.set(id, await observerScope(id));
+    const managers = await managerScopes(values);
+    const effective: ObserverGlobal = { types: { ...global?.types }, threads: { ...global?.threads } };
+    delete effective.threads["@work-board"];
+    for (const [id, repo] of managers) { scopes.set(id, repo); effective.threads[id] ??= 0; }
     for (const repo of names) {
-      try { await signalsRepository(repo, values, token, signal, scopes); }
+      try { await signalsRepository(repo, values, token, signal, scopes, effective); }
       catch (error) { signal.throwIfAborted(); logOnce(`CI signals for ${repo} failed: ${describe(error)}`); }
     }
     if (Date.now() >= nextPrune) {

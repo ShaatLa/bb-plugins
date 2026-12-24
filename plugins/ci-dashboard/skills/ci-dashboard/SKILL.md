@@ -60,7 +60,9 @@ CI events can be pushed to BB threads so an agent watching CI is told instead of
 
 An observer receives events, and "Claim dropped" lines, only for the GitHub repository of its own BB project (the project's `gitRemoteUrl`); a thread in a project without a GitHub remote receives none, and its confirmation line says "no repositories".
 
-How to set the observer: Settings → CI Dashboard → `observerThreads` (comma-separated `thr_…` ids; blank turns the feature off), or the agent tool **ci_dashboard_manage** (the one write tool; `ci_dashboard_metrics` is read-only):
+Enable `observeWorkBoardManagers` to deliver events to the current Work Board manager of each BB project with the matching repository. Manual subscriptions work independently, including when Work Board is unavailable.
+
+How to set the observer: Settings → CI Dashboard → `observerThreads` (comma-separated `thr_…` ids; blank means no manual subscribers), or the agent tool **ci_dashboard_manage** (the one write tool; `ci_dashboard_metrics` is read-only):
 
 ```json
 {"action":"subscribe"}
