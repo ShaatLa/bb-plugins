@@ -3567,6 +3567,18 @@ describe("reclaiming disk space on a held machine", () => {
     for (let i = 0; i < 3; i++) { h.advance(11 * 60_000); h.advanceMono(11 * 60_000); await h.samplerPass(async () => true); await h.request("a"); }
     expect(reclaimDisk).toHaveBeenCalledTimes(1);
   });
+  it("writes the free space before and after into the record of a reclaim that cleared the Go cache, and no such numbers otherwise", async () => {
+    const answers = [{ result: "ok" as const, removed: 0, freedBytes: 41 * GB, freeBefore: 12 * GB, freeAfter: 53 * GB }, { result: "ok" as const, removed: 2, freedBytes: 5 * GB }];
+    const reclaimDisk = vi.fn(async () => answers.shift()!);
+    const { h, pass } = await held(reclaimDisk);
+    const reasons = async () => ((await h.invoke("log", { limit: 100 })) as { data: { events: { type: string; reason?: string }[] } }).data.events.filter(e => e.type === "disk-reclaim").map(e => e.reason);
+    await pass(); await vi.waitFor(async () => expect(await reasons()).toHaveLength(1));
+    h.advance(10 * 60_000); await pass();
+    await vi.waitFor(async () => expect(await reasons()).toEqual([
+      "reclaim ok: Go build cache cleared, 0 mirror(s) removed, 41.0 GB freed (12.0 GB free before, 53.0 GB after)",
+      "reclaim ok: 2 mirror(s) removed, 5.0 GB freed",
+    ]));
+  });
   it("validates what the machine answers and records an older entry once per hold", async () => {
     const answers: unknown[] = [{ result: "ok", removed: -3, freedBytes: 1 }, { result: "deleted-everything", removed: 1, freedBytes: 1 }, "nonsense", Object.assign(new Error("no method"), { code: "unknown_method" }), Object.assign(new Error("no method"), { code: "unknown_method" })];
     const reclaimDisk = vi.fn(async () => { const next = answers.shift(); if (next instanceof Error) throw next; return next as never; });

@@ -65,7 +65,7 @@ export interface Runtime {
   /** One machine's removal of a use's carried input copy; defaults to this plugin's host entry on that machine. */
   inputCleanup?: (hostId: string, input: { useId: string }, signal: AbortSignal) => Promise<{ result: InputCleanupResult }>;
   /** One machine's removal of old work mirrors for free disk; defaults to this plugin's host entry on that machine. */
-  reclaimDisk?: (hostId: string, input: { minFreeBytes: number }, signal: AbortSignal) => Promise<{ result: DiskReclaimResult; removed: number; freedBytes: number }>;
+  reclaimDisk?: (hostId: string, input: { minFreeBytes: number }, signal: AbortSignal) => Promise<{ result: DiskReclaimResult; removed: number; freedBytes: number; freeBefore?: number; freeAfter?: number }>;
   /** One machine's recovery step for an unreturned work mirror; defaults to this plugin's host entry on that machine. */
   mirrorRecover?: (hostId: string, input: MirrorRecoverInput, signal: AbortSignal) => Promise<MirrorRecoverOutput>;
 }
@@ -495,11 +495,11 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
   }
   async function runReclaim(hostId: string, minFreeBytes: number, holdSince: number) {
     const controller = new AbortController();
-    let outcome: { result: DiskReclaimResult | "unavailable"; removed: number; freedBytes: number } = { result: "failed", removed: 0, freedBytes: 0 };
+    let outcome: { result: DiskReclaimResult | "unavailable"; removed: number; freedBytes: number; freeBefore?: number; freeAfter?: number } = { result: "failed", removed: 0, freedBytes: 0 };
     try {
       const answer = await deadline(reclaimCall(hostId, { minFreeBytes }, controller.signal), RECLAIM_DEADLINE_MS);
       const int = (n: unknown) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? n : undefined;
-      if ((DISK_RECLAIM_RESULTS as readonly string[]).includes(answer?.result) && int(answer.removed) !== undefined && int(answer.freedBytes) !== undefined) outcome = { result: answer.result, removed: answer.removed, freedBytes: answer.freedBytes };
+      if ((DISK_RECLAIM_RESULTS as readonly string[]).includes(answer?.result) && int(answer.removed) !== undefined && int(answer.freedBytes) !== undefined) outcome = { result: answer.result, removed: answer.removed, freedBytes: answer.freedBytes, freeBefore: int(answer.freeBefore), freeAfter: int(answer.freeAfter) };
     } catch (error) { if (classifyProbeError(error, controller.signal) === "unsupported-entry") outcome = { result: "unavailable", removed: 0, freedBytes: 0 }; }
     finally { controller.abort(); }
     await serial(async () => {

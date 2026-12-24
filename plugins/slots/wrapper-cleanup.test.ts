@@ -1047,3 +1047,48 @@ it.each([["packaging", false], ["packaging", true], ["transition", false]])("can
     expect(await size(join(w.home, "writing"))).toBe(before);
   } finally { if (pid && alive(pid)) try { process.kill(pid, "SIGKILL"); } catch { /* gone */ } }
 }, 90000);
+
+// --- The Go cache of Slots on the remote machine ---
+/** A package without imports, so its offline build is quick and needs nothing but the Go toolchain. */
+const GO_PACKAGE = { "gopkg/go.mod": "module example.test/gopkg\n\ngo 1.21\n", "gopkg/p.go": "package gopkg\n\nfunc F() {}\n" };
+const artifacts = async (cache: string) => (await readdir(cache, { recursive: true }).catch(() => [] as string[])).filter(f => /^[0-9a-f]{2}\/[0-9a-f]{64}-[ad]$/.test(f));
+it("a remote run builds Go into the Slots cache, a command with its own GOCACHE uses its own, and a local run keeps its inherited one", async () => {
+  const go = { GOPROXY: "off", GOTOOLCHAIN: "local", GOENV: "off", GOFLAGS: "", GO_TELEMETRY_CHILD: "2" };
+  for (const own of [false, true]) {
+    const w = await world(GO_PACKAGE), inherited = join(w.dir, "inherited"), mine = join(w.dir, "mine"), mod = join(w.dir, "modcache");
+    const slots = join(w.home, ".bb-slots", "work", ".gocache");
+    const r = await w.sh(`cd gopkg && ${own ? 'GOCACHE="$MINE" ' : ""}go build . && go env GOMODCACHE`, { ...go, GOCACHE: inherited, GOMODCACHE: mod, MINE: mine });
+    expect(r.status, r.stderr).toBe(0); expect(r.stdout).toContain(`${mod}\n`);
+    expect((await artifacts(own ? mine : slots)).length, `own=${own}`).toBeGreaterThan(0);
+    expect(await artifacts(own ? slots : mine)).toEqual([]); expect(await exists(inherited)).toBe(false);
+  }
+  const local = await run('case $2 in acquire) echo "use use-1 lease lease-2 renew 30 local-host host_local" ;; esac', 'printf %s "$GOCACHE"', "", [], { GOCACHE: "/nonexistent/inherited" });
+  expect(local.result.stdout).toBe("/nonexistent/inherited");
+}, 120000);
+it("keeps the Slots Go cache with enough space, with no minimum, when it holds another mount, and while a background child of a run lives", async () => {
+  const h = await plHelper(), home = join(h.root, "home"), work = join(home, ".bb-slots", "work"), cache = join(work, ".gocache"), stop = join(h.root, "stop");
+  await mkdir(join(cache, "mnt"), { recursive: true });
+  const low = { DF_MODE: "fixed", DF_KB: "1000", DF_WORK: work };
+  const reclaim = (env: Record<string, string> = low, min = String(20 * GB)) => h.perlEnv(env, "reap", work, "", "1", min, "reclaim", "cache");
+  expect(reclaim({ ...ROOMY, DF_WORK: work }).stdout).toBe("nothing 0 0\n"); expect(await exists(cache)).toBe(true);
+  expect(reclaim(low, "0").stdout).toBe("nothing 0 0\n"); expect(await exists(cache)).toBe(true);
+  expect(reclaim({ ...low, SLOTS_RUN_TEST_FOREIGN_DEV: "mnt" }).stdout).toBe("nothing 0 0\n"); expect(await exists(cache)).toBe(true);
+  try {
+    const exec = h.perlEnv({ HOME: home }, "exec", "sh", "-c", `[ "$GOCACHE" = "${cache}" ] || exit 9; { ${boundedWait(stop, { predicate: "-e" })}; } >/dev/null 2>&1 &`);
+    expect(exec.status, exec.stderr).toBe(0); // the supervisor is gone, the child still holds the lock
+    expect(reclaim().stdout).toBe("nothing 0 0\n"); expect(await exists(cache)).toBe(true);
+  } finally { await writeFile(stop, ""); }
+  for (let i = 0; i < 500 && await exists(cache); i++) { reclaim(); await sleep(20); }
+  expect(await exists(cache)).toBe(false);
+});
+it("the sweep of a starting run takes no mirror for space while the Go cache exists, and --reclaim-disk never clears it", async () => {
+  const h = await plHelper(), home = join(h.root, "home"), work = join(home, ".bb-slots", "work"), cache = join(work, ".gocache"), mirror = join(work, OLD);
+  await mkdir(cache, { recursive: true }); await mkdir(mirror);
+  const low = { DF_MODE: "fixed", DF_KB: "1000", DF_WORK: work };
+  const sweep = () => expect(h.perlEnv(low, "reap", work, OWN, "1", String(20 * GB)).status).toBe(0);
+  sweep(); expect(await exists(cache)).toBe(true); expect(await exists(mirror)).toBe(true);
+  const manual = spawnSync("sh", [join(import.meta.dirname, "slots-run.sh"), "--reclaim-disk", String(20 * GB)], { encoding: "utf8", env: { HOME: home, PATH: `${h.shim}:/usr/bin:/bin`, ...low } });
+  expect(manual.stdout).toBe("reclaim ok 1 0\n"); expect(await exists(cache)).toBe(true); expect(await exists(mirror)).toBe(false);
+  // without the cache the sweep takes mirrors for space as before
+  await rm(cache, { recursive: true }); await mkdir(mirror); sweep(); expect(await exists(mirror)).toBe(false);
+});

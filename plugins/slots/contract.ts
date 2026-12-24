@@ -502,7 +502,7 @@ export type Input =
   /** The threshold is off: lift the machine's hold at once, with no notice. */
   | { type: "diskClear"; hostId: string }
   /** One result of the idle-machine reclaim; recorded in the audit only. */
-  | { type: "diskReclaim"; hostId: string; result: DiskReclaimResult | "unavailable"; removed: number; freedBytes: number }
+  | { type: "diskReclaim"; hostId: string; result: DiskReclaimResult | "unavailable"; removed: number; freedBytes: number; freeBefore?: number; freeAfter?: number }
   | ({ type: "transfer"; isChild: boolean } & TransferParams)
   | { type: "portLease"; hostId: string; threadId: string; port: number }
   | ({ type: "prioritize" } & PrioritizeParams)

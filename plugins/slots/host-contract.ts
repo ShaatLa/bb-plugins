@@ -39,10 +39,10 @@ export const slotsHostContract = defineRpcContract({
     input: z.object({ useId: z.string().regex(/^use-\d{1,18}$/) }).strict(),
     output: z.object({ result: z.enum(INPUT_CLEANUP_RESULTS) }).strict(),
   },
-  /** Removes this machine's old work mirrors until its free disk reaches `minFreeBytes`, under the wrapper's own rules (never an active run's, never one with files not yet returned). The cleanup is fixed text bundled in the host entry; the call carries only the number. A host with an older entry answers "unknown method". */
+  /** Clears the Go cache of Slots, then removes this machine's work mirrors, until its free disk reaches `minFreeBytes`, under the wrapper's own rules (never an active run's, never one with files not yet returned). The cleanup is fixed text bundled in the host entry; the call carries only the number. A host with an older entry answers "unknown method". */
   reclaimDisk: {
     input: z.object({ minFreeBytes: z.number().int().positive().max(Number.MAX_SAFE_INTEGER) }).strict(),
-    output: z.object({ result: z.enum(DISK_RECLAIM_RESULTS), removed: int, freedBytes: int }).strict(),
+    output: z.object({ result: z.enum(DISK_RECLAIM_RESULTS), removed: int, freedBytes: int, freeBefore: int.optional(), freeAfter: int.optional() }).strict(),
   },
   /** The explicit recovery of an unreturned work mirror on this machine: `list` the markers, `plan` (read only) or `apply` (a verified backup first, then the markers go). The helper is fixed text bundled in the host entry; the call carries only the mode and a validated key. A host with an older entry answers "unknown method". */
   mirrorRecover: { input: mirrorRecoverInputSchema, output: mirrorRecoverOutputSchema },

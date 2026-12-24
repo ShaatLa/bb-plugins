@@ -241,6 +241,16 @@ sub list_dir {
   unless (@b && $a[0] == $b[0] && $a[1] == $b[1]) { closedir $d; return () }
   my @n = grep { $_ ne "." && $_ ne ".." } readdir $d; closedir $d; return @n;
 }
+# gocache_lock <verified work folder> <flock operation>: the open lock of the Slots Go cache, inherited by children, or undef.
+sub gocache_lock {
+  my ($work, $op) = @_;
+  my $p = "$work/.gocache.flock";
+  sysopen(my $f, $p, O_WRONLY|O_CREAT|O_APPEND|O_NOFOLLOW|O_NONBLOCK, 0600) or return undef;
+  my @a = stat($f); my @b = lstat($p);
+  return undef unless @a && @b && -f _ && !-l _ && $a[0] == $b[0] && $a[1] == $b[1];
+  return undef unless fcntl($f, F_SETFD, 0) && flock($f, $op);
+  return $f;
+}
 my $mode = shift @ARGV;
 # The temp root is only trusted when every component and its marker are owned and real.
 sub tmp_root {
@@ -427,7 +437,7 @@ if ($mode eq "takeover") {
   exit take_lock($ARGV[0]);
 }
 if ($mode eq "reap") {
-  # reap <work folder> <own key> <1 to reap other keys too> [<minimum free bytes> [reclaim]]: drops the expired unreturned markers of this key and, for
+  # reap <work folder> <own key> <1 to reap other keys too> [<minimum free bytes> [reclaim [cache]]]: drops the expired unreturned markers of this key and, for
   # every other checkout key whose mirror (or the metadata left from a cut-short removal) is 8 days old, removes it. A key is touched only under the
   # same non-blocking flock as the runner and its legacy directory lock, held until the end of the removal; an active, ambiguous or unreturned key is
   # skipped without waiting. With a positive minimum, and only when `df` shows less free space than that on the volume of the work folder, a second pass
@@ -435,17 +445,21 @@ if ($mode eq "reap") {
   # and stopping once enough is free; every other guard above still holds, and a key with any unreturned marker, old or not, is kept whole. In that low-space
   # state (or whenever `reclaim` is given) the age pass keeps marked keys whole too, and every removal stays on the volume of the work folder (a mirror holding another
   # mount is skipped). Without `df` readings nothing is removed early. With `reclaim` it prints `<result> <removed> <freed-kb>`.
-  my ($base, $own, $others, $minfree, $reclaim) = @ARGV;
+  # With `cache` (the reclaim of the host entry) there is no age pass: a short disk first clears the Go cache of Slots, unless a build holds it, and then
+  # takes mirrors until enough is free; after a clear the line ends with ` <free-kb before> <free-kb after>`. A sweep (no `reclaim`) takes no mirror for
+  # space while that cache exists.
+  my ($base, $own, $others, $minfree, $reclaim, $cache) = @ARGV;
   $own = "" unless defined $own;
   my $min = (defined $minfree && $minfree =~ /\A[0-9]{1,15}\z/) ? 0 + $minfree : 0;
-  my ($removed, $failed, $free0) = (0, 0, undef);
+  my ($removed, $failed, $cleared, $free0) = (0, 0, 0, undef);
   my $report = sub {
     return unless $reclaim;
     my ($freed) = (0);
     my $after = $min ? $_[0]->() : undef;
     $freed = int(($after - $free0) / 1024) if defined $after && defined $free0 && $after > $free0;
-    my $res = $min && !defined $free0 ? "skipped-df" : $removed ? "ok" : $failed ? "failed" : "nothing";
-    print "$res $removed $freed\n";
+    my $res = $min && !defined $free0 ? "skipped-df" : $removed || $cleared ? "ok" : $failed ? "failed" : "nothing";
+    my $space = $cleared && defined $after ? " " . int($free0 / 1024) . " " . int($after / 1024) : "";
+    print "$res $removed $freed$space\n";
   };
   # The work folder must be a real directory; a link there means nothing here is ours to remove.
   $base = managed_root($base, 0);
@@ -520,7 +534,7 @@ if ($mode eq "reap") {
     unlink "$lk/flock-owner"; rmdir $lk;
     return $gone;
   };
-  for my $key (sort keys %keys) {
+  for my $key ($cache ? () : sort keys %keys) {
     next if $key eq $own;
     my $dir = "$base/$key";
     # What may go now, in removal order; empty when the key is active-looking, unreturned or not old enough.
@@ -541,11 +555,22 @@ if ($mode eq "reap") {
   # One pressure pass per work folder at a time: a second one (the reclaim of the host entry next to the sweep of a runner) leaves the work to the first, which is already
   # freeing space, instead of deleting the next mirror on a reading taken before the first removal. The lock is held to the end, also by the removal child if this process is killed.
   my $pressure;
-  if ($min && defined $free0 && $free0 < $min) {
+  if ($min && defined $free0 && $free0 < $min && ($reclaim || !$isdir->("$base/.gocache"))) {
     my $pf;
     if (sysopen($pf, "$base/.pressure.flock", O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK)) {
       my @a = stat($pf); my @b = lstat("$base/.pressure.flock");
       if (@a && @b && -f _ && !-l _ && $a[0] == $b[0] && $a[1] == $b[1]) { fcntl($pf, F_SETFD, 0); $pressure = $pf if flock($pf, LOCK_EX | LOCK_NB) }
+    }
+  }
+  if ($pressure && $cache) {
+    my $go = "$base/.gocache";
+    my $now_free = $free->();
+    if (defined $now_free && $now_free < $min && $isdir->($go)) {
+      # Held exclusively until the removal ends, and by rm itself should this process be killed first.
+      my $lock = gocache_lock($base, LOCK_EX | LOCK_NB);
+      if ($lock && $one_volume->($go)) {
+        if (system("rm", "-rf", "--", $go) == 0 && !-e $go && !-l $go) { $cleared = 1 } else { $failed++ }
+      }
     }
   }
   if ($pressure) {
@@ -699,6 +724,14 @@ if ($mode eq "exec" || $mode eq "execreg" || $mode eq "postcancel") {
   }; }
   $ENV{GIT_PAGER} = "cat" unless exists $ENV{GIT_PAGER};
   $ENV{PAGER} = "cat" unless exists $ENV{PAGER};
+  # A remote command builds Go into the Slots cache, which the reclaim clears only while nobody holds this shared lock. The command
+  # inherits the lock, so a build left in the background keeps it. Without the lock the environment stays as it was.
+  my $gocache;
+  if ($mode ne "postcancel") {
+    my $work = managed_root("$ENV{HOME}/.bb-slots/work", 0);
+    $gocache = gocache_lock($work, LOCK_SH) if defined $work;
+    $ENV{GOCACHE} = "$work/.gocache" if $gocache;
+  }
   exit 130 if $got; # canceled before the command started
   require POSIX; require Time::HiRes;
   my $pid = $mode eq "postcancel" ? -1 : fork();

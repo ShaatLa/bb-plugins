@@ -795,7 +795,10 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
     }
     case "diskReclaim": {
       if (!Number.isSafeInteger(input.removed) || input.removed < 0 || !Number.isSafeInteger(input.freedBytes) || input.freedBytes < 0) return fail("invalid-input", "Invalid reclaim result");
-      audit("disk-reclaim", { hostId: input.hostId, outcome: input.result, files: input.removed, bytes: input.freedBytes, reason: `reclaim ${input.result}: ${input.removed} mirror(s) removed, ${gb(input.freedBytes)} GB freed` });
+      // Both readings come only from a reclaim that cleared the Go cache of Slots.
+      const { freeBefore, freeAfter } = input, cleared = freeBefore !== undefined && freeAfter !== undefined;
+      const space = cleared ? ` (${gb(freeBefore)} GB free before, ${gb(freeAfter)} GB after)` : "";
+      audit("disk-reclaim", { hostId: input.hostId, outcome: input.result, files: input.removed, bytes: input.freedBytes, reason: `reclaim ${input.result}: ${cleared ? "Go build cache cleared, " : ""}${input.removed} mirror(s) removed, ${gb(input.freedBytes)} GB freed${space}` });
       break;
     }
     case "gate": {
