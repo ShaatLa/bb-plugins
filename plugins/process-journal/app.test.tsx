@@ -978,3 +978,16 @@ it("opens Review runs directly for the configured project", async () => {
   expect(await screen.findByText("No review runs to show.")).toBeTruthy();
   expect(rpc["run.list"]).toHaveBeenCalledWith(expect.objectContaining({ projectId }));
 });
+
+it("shows the Work Board runner and loads its skill catalog while retaining the session switch", async () => {
+  const boardId = "thr_board";
+  const commands = vi.fn(async () => ({ commands: [] }));
+  const screen = renderSlot(app.settingsSections[0], {}, { experimental_rpcContract: rpcContract, rpc: {
+    projects: () => [{ ...project, boardManagerId: boardId, managers: [...project.managers, { id: boardId, name: "Board manager", reachable: true }] }],
+    "config.get": request => methods["config.get"].input.parse(request).key === "boardDisplay" ? { revision: 0, columns: null }
+      : configSchema.parse({ enabled: true, defaultManager: managerId, managers: [managerId] }),
+  }, sdk: { threads: { get: async ({ threadId }) => makeThreadResponse({ id: threadId, projectId, title: "Board manager", environmentId: "env_board", providerId: "codex" }) }, projects: { commands } } });
+  expect(await screen.findByText("Board manager · from Work Board")).toBeTruthy();
+  await waitFor(() => expect(commands).toHaveBeenCalledWith({ projectId, environmentId: "env_board", provider: "codex" }));
+  expect(screen.getByRole("switch", { name: "Use project's manager", checked: true })).toBeTruthy();
+});

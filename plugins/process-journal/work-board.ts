@@ -33,6 +33,10 @@ export function workBoardApi(bb: BbPluginApi) {
   const call = async <T extends z.ZodType>(method: string, input: Record<string, string | boolean | null>, outputSchema: T): Promise<z.output<T>> =>
     outputSchema.parse(await bb.sdk.plugins.callRpc({ pluginId: "work-board", method, input, outputSchema, signal: AbortSignal.timeout(10_000) }));
   return {
+    projectManager: (bbProjectId: string) => call("projectManager.v1", { bbProjectId }, z.discriminatedUnion("status", [
+      z.object({ status: z.literal("assigned"), tracker: z.object({ id: z.string() }), manager: z.object({ threadId: z.string().regex(/^thr_[A-Za-z0-9_-]{1,196}$/) }) }),
+      z.object({ status: z.literal("unavailable") }),
+    ])),
     projects: () => call("listProjects", {}, projectList),
     task: (id: string) => call("getTask", { taskId: id }, read),
     byKey: (key: string) => call("getTaskByKey", { taskKey: key }, read),
@@ -49,7 +53,7 @@ type Api = ReturnType<typeof workBoardApi>;
 type FixRequest = Input<"fix.link"> | Input<"fix.create">;
 
 export function createWorkBoard(
-  store: Store, api: Omit<Api, "executors">, verifyHypothesis: (p: Proposal) => Promise<ReviewIdentity | undefined>,
+  store: Store, api: Omit<Api, "executors" | "projectManager">, verifyHypothesis: (p: Proposal) => Promise<ReviewIdentity | undefined>,
 ) {
   function boardProject(cfg: Config) {
     requireCondition(cfg.boardProject, "board_unconfigured", "Configure a Work Board project first");

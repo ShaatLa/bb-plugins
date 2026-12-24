@@ -52,7 +52,7 @@ export function JournalSettings() {
     </div>
     <div key={project.id} className="space-y-4">
       <StatusEditor projectId={project.id} />
-      <ScheduleSettings projectId={project.id} managers={project.managers} />
+      <ScheduleSettings projectId={project.id} managers={project.managers} boardManagerId={project.boardManagerId} />
     </div>
   </div>;
 }

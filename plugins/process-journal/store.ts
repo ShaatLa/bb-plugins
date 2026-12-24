@@ -41,6 +41,8 @@ CREATE TABLE IF NOT EXISTS board_display (
 );
 `;
 
+export const boardManagerMigration = `CREATE TABLE board_managers (project TEXT PRIMARY KEY, board TEXT NOT NULL, manager TEXT NOT NULL);`;
+
 type Body = { body: string };
 const parse = <T>(row: unknown): T => JSON.parse((row as Body).body) as T;
 const json = JSON.stringify;
@@ -91,12 +93,16 @@ export function createStore(db: Database, now: () => number = Date.now) {
     .map(row => ({ projectId: row.project, config: parse<Config>(row) }));
   function setConfig(project: string, key: string, value: unknown) {
     assertNoSecretsInValue(value, "configuration");
-    const next = configSchema.parse({ ...config(project), [key]: value });
+    const previous = config(project);
+    const next = configSchema.parse({ ...previous, [key]: value });
     requireCondition(!next.defaultManager || next.managers.includes(next.defaultManager), "invalid_manager", "Default manager must be in Managers");
     requireCondition(!next.enabled || next.incidentOnly || next.defaultManager, "missing_default", "Set a default manager before enabling the journal");
-    requireCondition(!next.scheduleEnabled || next.scheduleSkill && (next.scheduleManager || next.defaultManager),
+    requireCondition(!next.scheduleEnabled || next.scheduleSkill && (next.scheduleManager || next.defaultManager || next.boardProject),
       "missing_schedule", "Set the scheduled skill and a manager before enabling the schedule");
-    db.prepare("INSERT INTO config VALUES (?,?) ON CONFLICT(project) DO UPDATE SET body=excluded.body").run(project, json(next));
+    db.transaction(() => {
+      db.prepare("INSERT INTO config VALUES (?,?) ON CONFLICT(project) DO UPDATE SET body=excluded.body").run(project, json(next));
+      if (previous.boardProject !== next.boardProject) db.prepare("DELETE FROM board_managers WHERE project=?").run(project);
+    })();
     if (["enabled", "incidentOnly", "scheduleEnabled", "scheduleTime", "scheduleCoveredThrough", "timeZone"].includes(key)) {
       db.prepare("DELETE FROM run_scans WHERE project=?").run(project);
     }
@@ -177,27 +183,27 @@ export function createStore(db: Database, now: () => number = Date.now) {
     JOIN links l ON l.project=p.project AND l.proposal=p.id WHERE p.project=?`).all(project).map(parse<Proposal>);
   const openProposals = (project: string) => db.prepare("SELECT body FROM proposals WHERE project=? AND state IN ('proposed','applied','measuring')")
     .all(project).map(parse<Proposal>);
-  function manager(project: string, id?: string) {
+  function manager(project: string, id?: string, boardManager?: string) {
     const c = config(project);
-    const resolved = id ?? c.defaultManager;
-    requireCondition(resolved && c.managers.includes(resolved), "invalid_manager", "Choose a configured manager for this project");
+    const resolved = id ?? boardManager ?? c.defaultManager;
+    requireCondition(resolved && (c.managers.includes(resolved) || resolved === boardManager), "invalid_manager", "Choose a configured manager for this project");
     return resolved;
   }
   function checkFuture(at: number) {
     requireCondition(at > now(), "invalid_deadline", "The deadline must be in the future");
   }
-  function requireCreator(project: string, actor: string) {
+  function requireCreator(project: string, actor: string, boardManager?: string) {
     const c = config(project);
-    requireCondition(!(c.enabled && c.incidentOnly) || c.managers.includes(actor), "invalid_actor",
+    requireCondition(!(c.enabled && c.incidentOnly) || c.managers.includes(actor) || actor === boardManager, "invalid_actor",
       "In an incident-only project, create records from a configured manager thread after discussing them with the owner");
   }
   // Re-read from config on every call: the proposal's own manager, still configured, in an enabled incident-only project.
-  function incidentManager(p: Proposal, actor: string) {
+  function incidentManager(p: Proposal, actor: string, boardManager?: string) {
     const c = config(p.projectId);
-    return c.enabled && c.incidentOnly && actor === p.managerId && c.managers.includes(actor);
+    return c.enabled && c.incidentOnly && actor === p.managerId && (c.managers.includes(actor) || actor === boardManager);
   }
-  function addProposal(project: string, entryId: string, data: Input<"proposal.add">["proposal"], actor: string, runId?: string) {
-    requireCreator(project, actor);
+  function addProposal(project: string, entryId: string, data: Input<"proposal.add">["proposal"], actor: string, runId?: string, boardManager?: string) {
+    requireCreator(project, actor, boardManager);
     entry(project, entryId);
     const { key, managerId, ...fields } = data;
     requireCondition(!runId || key, "missing_key", "Provide a stable proposal key for scheduled review submissions");
@@ -209,18 +215,18 @@ export function createStore(db: Database, now: () => number = Date.now) {
     assertNoSecretsInValue(data, "proposal");
     checkFuture(fields.deadlineAt);
     const at = now();
-    const p = save({ ...fields, projectId: project, entryId, id, managerId: manager(project, managerId),
+    const p = save({ ...fields, projectId: project, entryId, id, managerId: manager(project, managerId, boardManager),
       state: "proposed", revision: 1, obligation: 1, checkAt: null, createdAt: at, updatedAt: at });
     reviews.participant(p, actor);
     reviews.participant(p, p.managerId);
     event(project, id, { kind: "transition", actor, state: "proposed", deadlineAt: p.deadlineAt, message: "Proposal recorded" }, at);
     return p;
   }
-  const insertProposal = db.transaction((input: Input<"proposal.add">, actor: string) =>
-    addProposal(input.projectId, input.entryId, input.proposal, actor, input.runId));
-  const addEntry = db.transaction((input: Input<"entry.add">, actor: string) => {
+  const insertProposal = db.transaction((input: Input<"proposal.add">, actor: string, boardManager?: string) =>
+    addProposal(input.projectId, input.entryId, input.proposal, actor, input.runId, boardManager));
+  const addEntry = db.transaction((input: Input<"entry.add">, actor: string, boardManager?: string) => {
     const { projectId: project, key, proposal: first, ...fields } = input;
-    requireCreator(project, actor);
+    requireCreator(project, actor, boardManager);
     requireCondition(!input.runId || key, "missing_key", "Provide a stable entry key for scheduled review submissions");
     const id = key ? stableId(project, "entry", input.runId ?? "", key) : randomUUID();
     if (input.runId) requireCondition(run(project, input.runId).managerId === actor, "invalid_actor", "Only the scheduled manager can submit results");
@@ -234,7 +240,7 @@ export function createStore(db: Database, now: () => number = Date.now) {
     assertNoSecretsInValue(input, "entry");
     const e = { ...fields, id, projectId: project, revision: 1, createdAt: now(), createdBy: actor };
     db.prepare("INSERT INTO entries VALUES (?,?,?)").run(project, id, json(e));
-    return { entry: e, proposal: first ? addProposal(project, id, { ...first, key: first.key ?? "first" }, actor, input.runId) : null };
+    return { entry: e, proposal: first ? addProposal(project, id, { ...first, key: first.key ?? "first" }, actor, input.runId, boardManager) : null };
   });
   function saveEntry(e: Entry, audit: EntryEdit) {
     db.prepare("UPDATE entries SET body=? WHERE project=? AND id=?").run(json(e), e.projectId, e.id);
@@ -344,7 +350,7 @@ export function createStore(db: Database, now: () => number = Date.now) {
       return next;
     }) };
   });
-  function editProposal(i: Input<"proposal.update">, actor: string, managerVerified = false) {
+  function editProposal(i: Input<"proposal.update">, actor: string, managerVerified = false, boardManager?: string) {
     const p = proposal(i.projectId, i.proposalId, i.revision);
     const patch = i.patch;
     requireCondition(isOpen(p.state), "closed", "Closed proposals are read-only");
@@ -356,7 +362,7 @@ export function createStore(db: Database, now: () => number = Date.now) {
     }
     const next = { ...p, ...patch };
     requireCondition(next.checkAt === null || next.checkAt < next.deadlineAt, "invalid_deadline", "Check must be before the decision deadline");
-    if (patch.managerId !== undefined && !managerVerified) manager(p.projectId, patch.managerId);
+    if (patch.managerId !== undefined && !managerVerified) manager(p.projectId, patch.managerId, boardManager);
     const changed = Object.keys(patch).filter(key => json(p[key as keyof Proposal]) !== json(next[key as keyof Proposal]));
     if (!changed.length) return p;
     const obligationChanged = ["managerId", "deadlineAt", "checkAt", "metric"].some(key => changed.includes(key));
@@ -371,16 +377,28 @@ export function createStore(db: Database, now: () => number = Date.now) {
     reviews.proposalEdited(p, next, actor);
     return save({ ...next, revision: p.revision + 1, updatedAt: now() });
   }
-  const update = db.transaction((i: Input<"proposal.update">, actor: string) => editProposal(i, actor));
+  const update = db.transaction((i: Input<"proposal.update">, actor: string, boardManager?: string) => editProposal(i, actor, false, boardManager));
   const reassignFromNotice = (p: Proposal, managerId: string, actor: string) => editProposal({
     projectId: p.projectId, proposalId: p.id, revision: p.revision, patch: { managerId },
   }, actor, true);
+  const observeBoardManager = db.transaction((project: string, board: string, managerId: string) => {
+    const c = config(project);
+    if (!c.enabled || c.boardProject !== board) return;
+    const prior = db.prepare("SELECT board,manager FROM board_managers WHERE project=?").get(project) as { board: string; manager: string } | undefined;
+    if (prior?.board === board && prior.manager !== managerId) {
+      for (const p of openProposals(project)) if (p.managerId === prior.manager) {
+        editProposal({ projectId: project, proposalId: p.id, revision: p.revision, patch: { managerId } }, "Work Board", true);
+      }
+    }
+    db.prepare("INSERT INTO board_managers VALUES (?,?,?) ON CONFLICT(project) DO UPDATE SET board=excluded.board,manager=excluded.manager")
+      .run(project, board, managerId);
+  });
   function measured(project: string, id: string) {
     const p = proposal(project, id);
     return Boolean(db.prepare(`SELECT 1 FROM timeline WHERE project=? AND proposal=? AND kind LIKE 'measurement:%'
       AND json_extract(body,'$.measurementSpec')=? LIMIT 1`).get(project, id, metricIdentity(p)));
   }
-  function changeState(p: Proposal, transition: Transition, actor: string, identity?: ReviewIdentity, hypothesis?: ReviewIdentity) {
+  function changeState(p: Proposal, transition: Transition, actor: string, identity?: ReviewIdentity, hypothesis?: ReviewIdentity, boardManager?: string) {
     assertNoSecretsInValue(transition, "decision");
     const { state, reason } = transition;
     const allowed: Record<State, State[]> = {
@@ -392,7 +410,7 @@ export function createStore(db: Database, now: () => number = Date.now) {
     if ((state === "kept" || state === "reverted") && !emergency) {
       requireCondition(measured(p.projectId, p.id), "no_measurement", "Record a measurement before deciding");
     }
-    if ((state === "applied" || state === "kept") && incidentManager(p, actor)) reviews.requireTranslationResolved(p);
+    if ((state === "applied" || state === "kept") && incidentManager(p, actor, boardManager)) reviews.requireTranslationResolved(p);
     else {
       if (state === "applied") reviews.guard(p, "hypothesis", identity, actor);
       if (state === "kept") {
@@ -414,8 +432,8 @@ export function createStore(db: Database, now: () => number = Date.now) {
       message: emergency ? `Urgent rollback decision: ${reason}` : reason }, at);
     return save({ ...p, state, deadlineAt, checkAt, updatedAt: at, revision: p.revision + 1, obligation: p.obligation + 1 });
   }
-  const transition = db.transaction((i: Input<"proposal.transition">, actor: string, identity?: ReviewIdentity, hypothesis?: ReviewIdentity) =>
-    changeState(proposal(i.projectId, i.proposalId, i.revision), i.transition, actor, identity, hypothesis));
+  const transition = db.transaction((i: Input<"proposal.transition">, actor: string, identity?: ReviewIdentity, hypothesis?: ReviewIdentity, boardManager?: string) =>
+    changeState(proposal(i.projectId, i.proposalId, i.revision), i.transition, actor, identity, hypothesis, boardManager));
   function recordMeasurement(p: Proposal, observation: Observation, actor: string, source: "manual" | "script") {
     requireCondition(p.state === "measuring", "invalid_state", "Measurements require a proposal in Measuring");
     assertNoSecretsInValue(observation, "measurement");
@@ -575,7 +593,7 @@ export function createStore(db: Database, now: () => number = Date.now) {
   }
   const reviews = createReviewStore({ db, now, entry, reviewEntry, entryHashesEquivalent, proposal, links, event, metricIdentity });
   return {
-    db, now, reviews, notices: createNoticeStore(db), config, configuredProjects, setConfig, boardDisplay, setBoardDisplay: setBoardDisplay.immediate, entry, findProposal, proposal, openProposals, linkedProposals, addEntry, insertProposal, incidentManager, requireCreator,
+    db, now, reviews, notices: createNoticeStore(db), config, configuredProjects, setConfig, observeBoardManager, boardDisplay, setBoardDisplay: setBoardDisplay.immediate, entry, findProposal, proposal, openProposals, linkedProposals, addEntry, insertProposal, incidentManager, requireCreator,
     updateEntry: updateEntry.immediate, entryHistory, reviewableTranslation, reviewTranslations: reviewTranslations.immediate,
     update, reassignFromNotice, changeState, transition, measure, recordMeasurement, comment, measured, metricIdentity, event, events, list, listEntries, digest,
     links, saveLink, adjustCheck, waitingForHypothesis, queue, pending, inFlight, effect, claim, settle, discard, ack, acknowledged,

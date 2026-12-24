@@ -39,6 +39,11 @@ export type Transport = {
 };
 export function createSweep(store: Store, transport: Transport) {
   const actor = "Process Journal";
+  let boardManagers = new Map<string, { board: string; id: string }>();
+  const boardManager = (project: string, cfg: Config) => {
+    const row = boardManagers.get(project);
+    return row?.board === cfg.boardProject ? row.id : undefined;
+  };
   function mark(p: Proposal, kind: string, message: string) {
     store.event(p.projectId, p.id, { actor, kind, message });
   }
@@ -49,7 +54,7 @@ export function createSweep(store: Store, transport: Transport) {
     return p.state === "measuring" && p.checkAt !== null && !store.measured(p.projectId, p.id);
   }
   // In incident-only mode a proposal whose manager left the configuration is not reminded; its work waits for the manager to return.
-  const managerEligible = (cfg: Config, p: Proposal) => !cfg.incidentOnly || cfg.managers.includes(p.managerId);
+  const managerEligible = (cfg: Config, p: Proposal) => !cfg.incidentOnly || (cfg.managers.includes(p.managerId) || boardManager(p.projectId, cfg) === p.managerId);
   const stage = store.db.transaction((p: Proposal, cfg: Config, at: number) => {
     if (!managerEligible(cfg, p)) return;
     const check = checkPending(p);
@@ -194,7 +199,7 @@ export function createSweep(store: Store, transport: Transport) {
     const c = store.config(project);
     const r = store.run(project, runId);
     return r.status === "pending" && c.scheduleEnabled && effectAllowed(c, "run", "run")
-      && (!c.incidentOnly || r.managerId === (c.scheduleManager ?? c.defaultManager));
+      && (!c.incidentOnly || r.managerId === (c.scheduleManager ?? boardManager(project, c) ?? c.defaultManager));
   };
   async function dispatchRun(item: Effect, cfg: Config) {
     const run = store.run(item.project, item.subject);
@@ -225,12 +230,13 @@ export function createSweep(store: Store, transport: Transport) {
       store.settle(item.id, result === "unreachable" || result === "obsolete" ? "failed" : result);
     })();
   }
-  async function sweep() {
+  async function sweep(managers = new Map<string, { board: string; id: string }>()) {
+    boardManagers = managers;
     const at = store.now();
     for (const { projectId, config: cfg } of store.configuredProjects()) {
       if (!cfg.enabled) continue;
       for (const p of store.openProposals(projectId)) stage(p, cfg, at);
-      const manager = cfg.scheduleManager ?? cfg.defaultManager;
+      const manager = cfg.scheduleManager ?? boardManager(projectId, cfg) ?? cfg.defaultManager;
       if (cfg.scheduleEnabled && manager && cfg.scheduleSkill) {
         const day = occurrence(at, cfg);
         if (cfg.scheduleCoveredThrough !== null && day <= cfg.scheduleCoveredThrough) continue;

@@ -277,6 +277,10 @@ it("sends split incident-only instructions and creates records only from a confi
     threads: { get: async ({ threadId: id }) => makeThreadResponse({ id, projectId }) },
   } });
   harness.sdk.stub("projects.get", async ({ projectId: id }) => ({ id, name: "Example" }) as never);
+  harness.sdk.stub("plugins.callRpc", async ({ method }) => {
+    if (method === "listProjects") return { projects: [{ id: "board_example", linkedBbProjectId: projectId }] };
+    throw new Error("Unavailable");
+  });
   const add = { title: "Skipped check", failure: "A check was missed", gap: "Checklist had no owner" };
   const proposal = { title: "Assign owner", hypothesis: "Assignment helps", rollbackCondition: "Wrong owner",
     deadlineAt: Date.now() + 100_000, metric: { definition: "Count misses" } };
@@ -292,6 +296,9 @@ it("sends split incident-only instructions and creates records only from a confi
     await set("managers", [threadId]);
     expect(text(threadId)).toBe("Record Process Journal entries and goal proposals only after discussing them with the owner. Load the process-journal skill for commands.");
     expect(text(ordinary)).toBe("Do not write to Process Journal; report a process failure to your manager");
+    await set("boardProject", "board_example");
+    expect(text(threadId)).toBe("Record Process Journal entries and goal proposals only after discussing them with the owner. Load the process-journal skill for commands.");
+    expect(text(ordinary)).toBe("If you are the project's Work Board manager, record Process Journal entries and goal proposals only after discussing them with the owner. Load the process-journal skill for commands. Otherwise, do not write to Process Journal; report a process failure to your manager.");
     expect(harness.registrations.instructionProvider!({ projectId: "proj_other", threadId })).toBeNull();
     const cli = (input: object, actor?: string) => harness.runCli(["entry-add", "--input", JSON.stringify(input)],
       actor ? { projectId, threadId: actor } : { projectId });
@@ -309,7 +316,8 @@ it("sends split incident-only instructions and creates records only from a confi
     expect(listed.items).toHaveLength(1);
     await set("defaultManager", threadId);
     await set("incidentOnly", false);
-    expect(text(ordinary)).toBeNull();
+    expect(text(ordinary)).toContain("If you are the project's Work Board manager, record process failures");
+    expect(text(ordinary)).not.toContain("Otherwise");
     expect(text(threadId)).toBe("Record process failures in Process Journal in the same turn. Keep each proposal's manager, next deadline, and measurement evidence current. Load the process-journal skill for commands. Handle wake-ups for your proposals and acknowledge owner questions in the journal. Submit proposals and kept results for independent review.");
     await expect(harness.callRpc("entry.add", { projectId, ...add })).resolves.toBeTruthy();
   } finally { await harness.dispose(); }
@@ -400,4 +408,126 @@ it("lets BB hold a queued deadline notice behind recovery without sending it twi
     await harness.dispose();
     vi.useRealTimers();
   }
+});
+
+it("resolves live Work Board assignments, hands off on ticks, and falls back on unavailable or mismatched responses", async () => {
+  const projectId = "proj_example", local = "thr_local", first = "thr_first", second = "thr_second", board = "board_example";
+  let boardManager: string | null = first;
+  let returnedBoard = board;
+  let rejectBoard = false;
+  const { bb, harness } = createFakePluginHost({ pluginId: "process-journal", sdk: {
+    threads: { get: async ({ threadId }) => makeThreadResponse({ id: threadId, projectId, title: threadId }) },
+  } });
+  harness.sdk.stub("projects.get", async ({ projectId: id }) => ({ id, name: "Example" }) as never);
+  harness.sdk.stub("projects.list", async () => [{ id: projectId, name: "Example" }] as never);
+  harness.sdk.stub("plugins.callRpc", async ({ method }) => {
+    if (method === "listProjects") return { projects: [{ id: board, linkedBbProjectId: projectId }] };
+    if (method === "projectManager.v1" && rejectBoard) throw new Error("Plugin unavailable");
+    if (method === "projectManager.v1") return boardManager
+      ? { status: "assigned", tracker: { id: returnedBoard }, manager: { threadId: boardManager } }
+      : { status: "unavailable", reason: "manager_unverified", tracker: null };
+    throw new Error("Unavailable");
+  });
+  try {
+    plugin(bb);
+    const set = (key: string, value: unknown) => harness.callRpc("config.set", { projectId, key, value });
+    await set("managers", [local]);
+    await set("defaultManager", local);
+    await set("enabled", true);
+    await set("boardProject", board);
+    const proposal = { title: "Improve review", hypothesis: "Review catches gaps", rollbackCondition: "No benefit",
+      deadlineAt: Date.now() + 3600000, metric: { definition: "Missed checks" } };
+    const input = { projectId, title: "Missed review", failure: "A check was missed", gap: "No owner", key: "one", proposal };
+    const created = await harness.callRpc("entry.add", input) as { entry: Entry; proposal: Proposal };
+    expect(created.proposal.managerId).toBe(first);
+    await harness.runService("process-journal-startup").done;
+    boardManager = null;
+    await harness.runService("process-journal-startup").done;
+    boardManager = second;
+    await harness.runService("process-journal-startup").done;
+    expect(await harness.callRpc("proposal.detail", { projectId, proposalId: created.proposal.id })).toMatchObject({ proposal: { managerId: second } });
+    expect(await harness.callRpc("entry.add", input)).toMatchObject({ proposal: { managerId: second } });
+    const list = await harness.callRpc("projects", {}) as { boardManagerId?: string; managers: { id: string }[] }[];
+    expect(list[0]?.boardManagerId).toBe(second);
+    expect(list[0]?.managers.map(row => row.id)).toEqual([local, second]);
+    const cli = await harness.runCli(["proposal-add", "--input", JSON.stringify({ entryId: created.entry.id, proposal })], { projectId, threadId: second });
+    expect(cli.exitCode, cli.stdout).toBe(0);
+    expect(JSON.parse(cli.stdout!).managerId).toBe(second);
+    const explicit = await harness.callRpc("proposal.add", { projectId, entryId: created.entry.id, proposal: { ...proposal, managerId: local } }) as Proposal;
+    expect(explicit.managerId).toBe(local);
+    returnedBoard = "board_other";
+    const fallback = await harness.callRpc("proposal.add", { projectId, entryId: created.entry.id, proposal }) as Proposal;
+    expect(fallback.managerId).toBe(local);
+    boardManager = null;
+    expect((await harness.callRpc("proposal.add", { projectId, entryId: created.entry.id, proposal }) as Proposal).managerId).toBe(local);
+    rejectBoard = true;
+    expect((await harness.callRpc("proposal.add", { projectId, entryId: created.entry.id, proposal }) as Proposal).managerId).toBe(local);
+  } finally { await harness.dispose(); }
+});
+
+
+it("enables a linked incident-only schedule without a local default manager", async () => {
+  const projectId = "proj_example";
+  const { bb, harness } = createFakePluginHost({ pluginId: "process-journal", sdk: {
+    threads: { get: async ({ threadId }) => makeThreadResponse({ id: threadId, projectId }) },
+  } });
+  harness.sdk.stub("projects.get", async ({ projectId: id }) => ({ id, name: "Example" }) as never);
+  harness.sdk.stub("plugins.callRpc", async ({ method }) => {
+    if (method === "listProjects") return { projects: [{ id: "board_example", linkedBbProjectId: projectId }] };
+    throw new Error("Unavailable");
+  });
+  try {
+    plugin(bb);
+    const set = (key: string, value: unknown) => harness.callRpc("config.set", { projectId, key, value });
+    await set("incidentOnly", true);
+    await set("enabled", true);
+    await set("boardProject", "board_example");
+    await set("scheduleSkill", "review");
+    await expect(set("scheduleEnabled", true)).resolves.toBe(true);
+    await expect(set("scheduleManager", "thr_manual")).resolves.toBe("thr_manual");
+    await expect(set("scheduleManager", null)).resolves.toBeNull();
+    await harness.runService("process-journal-startup").done;
+    const runs = await harness.callRpc("run.list", { projectId }) as { items: unknown[] };
+    expect(runs.items).toHaveLength(0);
+  } finally { await harness.dispose(); }
+});
+
+it("routes successive scheduled occurrences after a Work Board manager rotation", async () => {
+  const projectId = "proj_example", local = "thr_local", first = "thr_first", second = "thr_second";
+  let boardManager = first;
+  const sent: string[] = [];
+  vi.setSystemTime(new Date("2026-10-30T12:00:00Z"));
+  const { bb, harness } = createFakePluginHost({ pluginId: "process-journal", sdk: {
+    threads: {
+      get: async ({ threadId }) => makeThreadResponse({ id: threadId, projectId }),
+      send: async ({ threadId }) => { sent.push(threadId); return {} as never; },
+    },
+  } });
+  harness.sdk.stub("projects.get", async ({ projectId: id }) => ({ id, name: "Example" }) as never);
+  harness.sdk.stub("plugins.callRpc", async ({ method }) => {
+    if (method === "listProjects") return { projects: [{ id: "board_example", linkedBbProjectId: projectId }] };
+    if (method === "projectManager.v1") return { status: "assigned", tracker: { id: "board_example" }, manager: { threadId: boardManager } };
+    throw new Error("Unavailable");
+  });
+  try {
+    plugin(bb);
+    const set = (key: string, value: unknown) => harness.callRpc("config.set", { projectId, key, value });
+    await set("incidentOnly", true);
+    await set("managers", [local]);
+    await set("defaultManager", local);
+    await set("enabled", true);
+    await set("boardProject", "board_example");
+    await set("scheduleSkill", "review");
+    await set("scheduleTime", "12:00");
+    await set("scheduleEnabled", true);
+    await harness.runService("process-journal-startup").done;
+    expect(sent).toContain(first);
+    const runs = await harness.callRpc("run.list", { projectId }) as { items: { id: string }[] };
+    const done = await harness.runCli(["run-finish", "--input", JSON.stringify({ runId: runs.items[0]!.id, status: "completed" })], { projectId, threadId: first });
+    expect(done.exitCode, done.stdout).toBe(0);
+    boardManager = second;
+    vi.setSystemTime(new Date("2026-10-31T12:00:00Z"));
+    await harness.runService("process-journal-startup").done;
+    expect(sent).toEqual([first, second]);
+  } finally { await harness.dispose(); vi.useRealTimers(); }
 });

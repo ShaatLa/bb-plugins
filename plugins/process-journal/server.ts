@@ -2,7 +2,7 @@ import { cliCommand, defineCli, experimental_PluginRpcRefusal, type BbPluginApi 
 import { z } from "zod";
 import { automationOn, isOpen, methods, rpcContract, type Config, type Input, type Proposal, type ReviewStage } from "./contract";
 import { SecretDetectedError } from "./secret-guard";
-import { boardDisplayMigration, createStore, entryEditMigration, JournalError, requireCondition, versionOne } from "./store";
+import { boardDisplayMigration, boardManagerMigration, createStore, entryEditMigration, JournalError, requireCondition, versionOne } from "./store";
 import { registerRecoveryWait } from "./recovery-wait";
 import { deliverReviews } from "./review-delivery";
 import { createNoticeActionHandler, noticeActionContract, ownerNoticeMigration, type ManagerStatus } from "./notice-actions";
@@ -19,10 +19,23 @@ const instructions = "Record process failures in Process Journal in the same tur
 
 export default function plugin(bb: BbPluginApi) {
   const db = bb.storage.database();
-  bb.storage.migrate(db, [versionOne, boardDisplayMigration, reviewMigration, ownerNoticeMigration, entryEditMigration]);
+  bb.storage.migrate(db, [versionOne, boardDisplayMigration, reviewMigration, ownerNoticeMigration, entryEditMigration, boardManagerMigration]);
   const store = createStore(db);
   const boardApi = workBoardApi(bb);
   const board = createWorkBoard(store, boardApi, p => verifyApproval(p, "hypothesis"));
+  async function resolveBoardManager(projectId: string) {
+    const board = store.config(projectId).boardProject;
+    if (!board) return undefined;
+    try {
+      const answer = await boardApi.projectManager(projectId);
+      if (answer.status === "assigned" && answer.tracker.id === board && store.config(projectId).boardProject === board)
+        return { board, id: answer.manager.threadId };
+    } catch { /* Local settings are the fallback for this decision. */ }
+    return undefined;
+  }
+  const currentBoardManager = (projectId: string, value: Awaited<ReturnType<typeof resolveBoardManager>>) =>
+    value && store.config(projectId).boardProject === value.board ? value.id : undefined;
+
   const publish = (projectId: string) => bb.realtime.publish(changed, { projectId });
   const settings = bb.settings.define({
     metricCommands: {
@@ -122,9 +135,20 @@ export default function plugin(bb: BbPluginApi) {
     const before = db.prepare("SELECT total_changes() AS count");
     try {
       const count = (before.get() as { count: number }).count;
+      const managers = new Map<string, { board: string; id: string }>();
+      for (const { projectId, config } of store.configuredProjects()) {
+        if (!config.enabled || !config.boardProject) continue;
+        try {
+          const manager = await resolveBoardManager(projectId);
+          if (manager) {
+            store.observeBoardManager(projectId, manager.board, manager.id);
+            managers.set(projectId, manager);
+          }
+        } catch { bb.log.warn("Process Journal manager handoff failed; it will retry"); }
+      }
       try { await deliverReviews(store, transport, managerReachable); }
       catch { bb.log.warn("Process Journal review delivery failed; it will retry"); }
-      try { await worker.sweep(); } catch { bb.log.warn("Process Journal sweep failed; it will retry"); }
+      try { await worker.sweep(managers); } catch { bb.log.warn("Process Journal sweep failed; it will retry"); }
       for (const { projectId, config } of store.configuredProjects()) {
         if (!automationOn(config) || !config.boardProject) continue;
         try { await board.reconcile(projectId, config); }
@@ -140,8 +164,12 @@ export default function plugin(bb: BbPluginApi) {
   bb.background.service("process-journal-startup", { start: async () => { await tick(); } });
   bb.agents.contributeInstructions(({ projectId, threadId }) => {
     const c = store.config(projectId);
-    if (c.enabled && c.incidentOnly) return c.managers.includes(threadId) ? managerIncidentInstructions : ordinaryIncidentInstructions;
-    return c.enabled && c.managers.includes(threadId) ? instructions + " Submit proposals and kept results for independent review." : null;
+    if (!c.enabled) return null;
+    const guidance = c.incidentOnly ? managerIncidentInstructions : instructions + " Submit proposals and kept results for independent review.";
+    if (c.managers.includes(threadId)) return guidance;
+    if (c.boardProject) return "If you are the project's Work Board manager, " + guidance[0]!.toLowerCase() + guidance.slice(1)
+      + (c.incidentOnly ? " Otherwise, " + ordinaryIncidentInstructions[0]!.toLowerCase() + ordinaryIncidentInstructions.slice(1) + "." : "");
+    return c.incidentOnly ? ordinaryIncidentInstructions : null;
   });
 
   function verifyProject(projectId: string) {
@@ -181,13 +209,19 @@ export default function plugin(bb: BbPluginApi) {
     projects: async (_: Input<"projects">) => {
       const projects = await bb.sdk.projects.list();
       const configured = store.configuredProjects().filter(row => row.config.enabled);
-      return Promise.all(configured.map(async ({ projectId: id, config: c }) => ({
-        id, name: projects.find(p => p.id === id)?.name ?? id, timeZone: c.timeZone,
-        managers: await Promise.all(c.managers.map(async manager => {
-          const t = await thread(manager).catch(() => null);
-          return { id: manager, name: t?.title ?? manager, reachable: t ? Boolean(reachable(t, id)) : false };
-        })),
-      })));
+      return Promise.all(configured.map(async ({ projectId: id }) => {
+        const board = await resolveBoardManager(id);
+        const c = store.config(id);
+        const boardManagerId = currentBoardManager(id, board);
+        return {
+          id, name: projects.find(p => p.id === id)?.name ?? id, timeZone: c.timeZone,
+          ...(boardManagerId ? { boardManagerId } : {}),
+          managers: await Promise.all([...new Set([...c.managers, ...(boardManagerId ? [boardManagerId] : [])])].map(async manager => {
+            const t = await thread(manager).catch(() => null);
+            return { id: manager, name: t?.title ?? manager, reachable: t ? Boolean(reachable(t, id)) : false };
+          })),
+        };
+      }));
     },
     "config.get": (i: Input<"config.get">) => {
       if (i.key === "boardDisplay") return store.boardDisplay(i.projectId);
@@ -220,12 +254,13 @@ export default function plugin(bb: BbPluginApi) {
       return result;
     },
     "entry.add": (i: Input<"entry.add">, caller: Caller) => write(i, caller, async actor => {
-      store.requireCreator(i.projectId, actor);
+      const board = await resolveBoardManager(i.projectId);
+      store.requireCreator(i.projectId, actor, currentBoardManager(i.projectId, board));
       if (i.proposal) {
-        await validManager(i.projectId, i.proposal.managerId ?? store.config(i.projectId).defaultManager);
+        await validManager(i.projectId, i.proposal.managerId ?? currentBoardManager(i.projectId, board) ?? store.config(i.projectId).defaultManager);
         await commandConfigured(i.proposal.metric);
       }
-      return store.addEntry(i, actor);
+      return store.addEntry(i, actor, currentBoardManager(i.projectId, board));
     }),
     "entry.list": (i: Input<"entry.list">) => store.listEntries(i),
     "entry.update": (i: Input<"entry.update">, caller: Caller) => write(i, caller, actor => store.updateEntry(i, actor)),
@@ -240,24 +275,27 @@ export default function plugin(bb: BbPluginApi) {
       return store.reviewTranslations(i, actor, new Map(verified));
     }),
     "proposal.add": (i: Input<"proposal.add">, caller: Caller) => write(i, caller, async actor => {
-      store.requireCreator(i.projectId, actor);
-      await validManager(i.projectId, i.proposal.managerId ?? store.config(i.projectId).defaultManager);
+      const board = await resolveBoardManager(i.projectId);
+      store.requireCreator(i.projectId, actor, currentBoardManager(i.projectId, board));
+      await validManager(i.projectId, i.proposal.managerId ?? currentBoardManager(i.projectId, board) ?? store.config(i.projectId).defaultManager);
       await commandConfigured(i.proposal.metric);
-      return store.insertProposal(i, actor);
+      return store.insertProposal(i, actor, currentBoardManager(i.projectId, board));
     }),
     "proposal.update": (i: Input<"proposal.update">, caller: Caller) => write(i, caller, async actor => {
+      const board = i.patch.managerId ? await resolveBoardManager(i.projectId) : undefined;
       await validManager(i.projectId, i.patch.managerId);
       await commandConfigured(i.patch.metric);
-      return store.update(i, actor);
+      return store.update(i, actor, currentBoardManager(i.projectId, board));
     }),
     "proposal.measure": (i: Input<"proposal.measure">, caller: Caller) => write(i, caller, actor => store.measure(i, actor)),
     "proposal.transition": (i: Input<"proposal.transition">, caller: Caller) => write(i, caller, async actor => {
       const p = store.proposal(i.projectId, i.proposalId, i.revision);
       const stage = i.transition.state === "applied" ? "hypothesis" : i.transition.state === "kept" ? "result" : null;
-      const bypass = store.incidentManager(p, actor);
+      const board = store.config(i.projectId).incidentOnly ? await resolveBoardManager(i.projectId) : undefined;
+      const bypass = store.incidentManager(p, actor, currentBoardManager(i.projectId, board));
       const identity = stage && !bypass ? await verifyApproval(p, stage) : undefined;
       const hypothesis = stage === "result" && identity ? await verifyApproval(p, "hypothesis") : undefined;
-      return store.transition(i, actor, identity, hypothesis);
+      return store.transition(i, actor, identity, hypothesis, currentBoardManager(i.projectId, board));
     }),
     "review.assign": (i: Input<"review.assign">, caller: Caller) => write(i, caller, async actor => {
       const p = store.proposal(i.projectId, i.proposalId, i.revision);

@@ -19,8 +19,8 @@ function ScheduleSwitch({ label, checked, disabled, onChange }: {
   </button>;
 }
 
-export function ScheduleSettings({ projectId, managers }: {
-  projectId: string; managers: { id: string; name: string }[];
+export function ScheduleSettings({ projectId, managers, boardManagerId }: {
+  projectId: string; managers: { id: string; name: string }[]; boardManagerId?: string;
 }) {
   const rpc = useRpc<typeof rpcContract>();
   const [config, setConfig] = useState<Config>();
@@ -31,7 +31,7 @@ export function ScheduleSettings({ projectId, managers }: {
   const [error, setError] = useState<{ key?: ScheduleKey; message: string }>();
   const [notice, setNotice] = useState("");
   const [attempt, setAttempt] = useState(0);
-  const runner = config?.scheduleManager ?? config?.defaultManager ?? null;
+  const runner = config?.scheduleManager ?? boardManagerId ?? config?.defaultManager ?? null;
   const catalog = useScheduleCatalog(projectId, runner);
   const sessionName = catalog?.title ?? managers.find(candidate => candidate.id === runner)?.name ?? runner;
   const skills = catalog?.skills;
@@ -144,7 +144,7 @@ export function ScheduleSettings({ projectId, managers }: {
         {config.scheduleManager || chooseSession
           ? <ScheduleThreadPicker projectId={projectId} label={config.scheduleManager ? sessionName ?? "Choose a session" : "Choose a session"}
               disabled={!!busy} onPick={id => void save("scheduleManager", id)} />
-          : <p className="text-xs text-muted-foreground">{sessionName ?? "No project manager configured."}</p>}
+          : <p className="text-xs text-muted-foreground">{sessionName ?? "No project manager configured."}{boardManagerId && runner === boardManagerId ? " · from Work Board" : ""}</p>}
         {chooseSession && !config.scheduleManager && <p className="text-xs text-muted-foreground">The project manager stays assigned until you choose a session.</p>}
         {fieldError("scheduleManager")}
       </div>

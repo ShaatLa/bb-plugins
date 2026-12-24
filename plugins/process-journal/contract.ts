@@ -139,7 +139,7 @@ export const historyRange = z.enum(["week", "month", "quarter"]);
 const action = <I extends z.ZodType, O extends z.ZodType>(input: I, output: O) => ({ input, output });
 export const methods = {
   projects: action(z.object({}).strict(), z.array(z.object({
-    id, name: z.string(), timeZone: timezone, managers: z.array(z.object({ id: managerId, name: z.string(), reachable: z.boolean() })),
+    id, name: z.string(), timeZone: timezone, boardManagerId: managerId.optional(), managers: z.array(z.object({ id: managerId, name: z.string(), reachable: z.boolean() })),
   }))),
   "config.get": action(scope.extend({ key: keyName.optional() }), z.unknown()),
   "config.set": action(scope.extend({ key: keyName, value: z.unknown() }), z.unknown()),

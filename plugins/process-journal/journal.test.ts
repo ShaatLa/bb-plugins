@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import Database from "better-sqlite3";
 import { afterEach, expect, it, vi } from "vitest";
 import { configSchema, methods, type Proposal } from "./contract";
-import { boardDisplayMigration, createStore, effectId, entryEditMigration, versionOne } from "./store";
+import { boardDisplayMigration, boardManagerMigration, createStore, effectId, entryEditMigration, versionOne } from "./store";
 import { entryFingerprint, reviewMigration } from "./reviews";
 import { deliverReviews } from "./review-delivery";
 import { createNoticeActionHandler, noticeActions, ownerNoticeMigration } from "./notice-actions";
@@ -59,6 +59,7 @@ function setup() {
   db.exec(reviewMigration);
   db.exec(ownerNoticeMigration);
   db.exec(entryEditMigration);
+  db.exec(boardManagerMigration);
   const store = createStore(db, () => clock);
   store.setConfig(projectId, "managers", [manager, other]);
   store.setConfig(projectId, "defaultManager", manager);
@@ -1033,6 +1034,7 @@ it("upgrades existing experiments without changing their proposal bodies or requ
     .run(db.prepare("SELECT * FROM proposals WHERE id=?").get(p.id));
   previous.exec(reviewMigration);
   previous.exec(entryEditMigration);
+  previous.exec(boardManagerMigration);
   const upgraded = createStore(previous, store.now);
   expect(display.ok).toBe(true);
   expect(upgraded.boardDisplay(projectId)).toMatchObject({ revision: 1, columns: expect.arrayContaining([
@@ -1534,4 +1536,55 @@ it("suppresses review delivery and refuses stale owner-notice actions in inciden
   store.setConfig(projectId, "incidentOnly", false);
   await deliverReviews(store, delivery, async () => true);
   expect(delivery.send).toHaveBeenCalledTimes(1);
+});
+
+it("hands open obligations to the newly observed board manager and preserves other assignments", async () => {
+  const { store, add, measuring, advance } = setup();
+  store.setConfig(projectId, "boardProject", "board_example");
+  const original = measuring(add());
+  const separate = add({ managerId: other });
+  const closed = add();
+  store.transition({ ...ref(closed), transition: { state: "withdrawn", reason: "No longer needed" } }, manager);
+  store.observeBoardManager(projectId, "board_example", manager);
+  store.observeBoardManager(projectId, "board_example", replacement);
+  store.observeBoardManager(projectId, "board_example", replacement);
+  const moved = store.proposal(projectId, original.id);
+  expect(moved).toMatchObject({ managerId: replacement, obligation: original.obligation + 1 });
+  expect(store.proposal(projectId, separate.id).managerId).toBe(other);
+  expect(store.proposal(projectId, closed.id).managerId).toBe(manager);
+  expect(store.events(projectId, original.id).events.filter(event => event.kind === "reassigned")).toHaveLength(1);
+  advance(9 * minute);
+  const delivery = transport();
+  await createSweep(store, delivery).sweep(new Map([[projectId, { board: "board_example", id: replacement }]]));
+  expect(delivery.send).toHaveBeenCalledWith(projectId, replacement, expect.stringContaining("check is due"), expect.any(Function));
+  expect(delivery.send).toHaveBeenCalledWith(projectId, replacement, expect.stringContaining("deadline has arrived"), expect.any(Function));
+  store.setConfig(projectId, "boardProject", null);
+  store.setConfig(projectId, "boardProject", "board_example");
+  store.observeBoardManager(projectId, "board_example", manager);
+  expect(store.proposal(projectId, original.id).managerId).toBe(replacement);
+});
+
+it("uses the board manager for incident-only scheduling unless a session was chosen", async () => {
+  const { store, setTime } = setup();
+  setTime(Date.parse("2026-10-30T12:00:00Z"));
+  store.setConfig(projectId, "incidentOnly", true);
+  store.setConfig(projectId, "boardProject", "board_example");
+  store.setConfig(projectId, "scheduleSkill", "review");
+  store.setConfig(projectId, "scheduleTime", "12:00");
+  store.setConfig(projectId, "scheduleEnabled", true);
+  const delivery = transport();
+  const sweep = createSweep(store, delivery);
+  await sweep.sweep(new Map([[projectId, { board: "board_example", id: manager }]]));
+  expect(delivery.send).toHaveBeenCalledWith(projectId, manager, expect.stringContaining("scheduled Process Journal review"), expect.any(Function));
+  const run = store.listRuns({ projectId, limit: 25, offset: 0 }).items[0]!;
+  store.finishRun({ projectId, runId: run.id, status: "completed" }, manager);
+  setTime(Date.parse("2026-10-31T12:00:00Z"));
+  await sweep.sweep(new Map([[projectId, { board: "board_example", id: replacement }]]));
+  expect(delivery.send).toHaveBeenCalledWith(projectId, replacement, expect.stringContaining("scheduled Process Journal review"), expect.any(Function));
+  const rotated = store.listRuns({ projectId, limit: 25, offset: 0 }).items.find(item => item.managerId === replacement)!;
+  store.finishRun({ projectId, runId: rotated.id, status: "completed" }, replacement);
+  store.setConfig(projectId, "scheduleManager", other);
+  setTime(Date.parse("2026-11-01T12:00:00Z"));
+  await sweep.sweep(new Map([[projectId, { board: "board_example", id: manager }]]));
+  expect(delivery.send).toHaveBeenCalledWith(projectId, other, expect.stringContaining("scheduled Process Journal review"), expect.any(Function));
 });
