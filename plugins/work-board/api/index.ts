@@ -1199,9 +1199,11 @@ export function registerHandlers(
       publishProjectsChanged(bb, projectId);
       return { mode };
     },
-    pauseTask: ({ taskId, reason, durationMs, actor }, trustedCliThread) => {
+    pauseTask: async ({ taskId, reason, durationMs, actor, untilMerged, untilDone, keepEvent }, trustedCliThread) => {
       assertNoSecrets(reason, "pause reason");
-      const row = startManualPause(bb.storage.database(), taskId, reason, durationMs, actor, typeof trustedCliThread === "string" ? trustedCliThread : undefined);
+      // Read before the pause is written, so a PR already merged holds no slot and a late answer cannot undo the pause.
+      await gitSyncService(bb, store).readForPause(taskId, untilMerged);
+      const row = startManualPause(bb.storage.database(), taskId, reason, durationMs, actor, typeof trustedCliThread === "string" ? trustedCliThread : undefined, { untilMerged, untilDone, keep: keepEvent });
       const task = store.tasks.getTask(taskId)!;
       publishTasksChanged(bb, taskId, task.projectId); publishCommentsChanged(bb, taskId);
       wakeReturns(bb, store, task.projectId);
@@ -1236,7 +1238,7 @@ export function registerHandlers(
           // A request made by this very call never waited: the card just takes a free slot, and is not named as a returning one.
           if (inserted) db.prepare<[string]>("DELETE FROM task_pause_resume_requests WHERE task_id=?").run(taskId);
           const now = new Date().toISOString();
-          overdue = !!db.prepare<[string, string]>("SELECT 1 FROM task_pauses WHERE task_id=? AND signal IN ('manual','background') AND until<=?").get(taskId, now);
+          overdue = !!db.prepare<[string, string]>("SELECT 1 FROM task_pauses WHERE task_id=? AND signal IN ('manual','background') AND until<=? AND NOT (signal='manual' AND cleared_at IS NOT NULL)").get(taskId, now);
           return { ended: resumePauses(db, taskId, actor, now, host), pending: false, diagnostic: null };
         })();
         if (!result) {
@@ -1254,7 +1256,12 @@ export function registerHandlers(
       const task = store.tasks.getTask(taskId);
       if (!task) throw new Error("Task not found");
       const automatic = pauseMode(db, task.projectId) === "off" ? "off in this project" : "on for this card";
-      const pauses = db.prepare<[string, string], PauseRow>("SELECT * FROM task_pauses WHERE task_id=? AND applied=1 AND (until IS NULL OR until>?) ORDER BY started_at").all(taskId, new Date().toISOString()).map(row => ({ id: row.id, source: row.source, signal: row.signal, threadId: row.thread_id, reason: row.reason, startedAt: row.started_at, until: row.until }));
+      const now = new Date().toISOString();
+      // A recorded event waits for a slot, also past the deadline: the row is still the card's pause, without the old deadline.
+      const pauses = db.prepare<[string, string], PauseRow>("SELECT * FROM task_pauses WHERE task_id=? AND applied=1 AND (until IS NULL OR until>? OR (signal='manual' AND cleared_at IS NOT NULL)) ORDER BY started_at").all(taskId, now).map(row => {
+        const happened = row.signal === "manual" && !!row.cleared_at;
+        return { id: row.id, source: row.source, signal: row.signal, threadId: row.thread_id, reason: row.reason, startedAt: row.started_at, until: happened ? null : row.until, ...(happened ? { eventHappened: true } : {}) };
+      });
       const pendingResume = !!db.prepare<[string]>("SELECT 1 FROM task_pause_resume_requests WHERE task_id=?").get(taskId);
       return { pauses, automatic, pendingResume };
     },
@@ -2126,9 +2133,9 @@ export function registerHandlers(
         `SELECT task_id, COUNT(*) AS count FROM attachments WHERE task_id IN (${ids.map(() => "?").join(",")}) GROUP BY task_id`,
       ).all(...ids).map((row) => [row.task_id, row.count]));
       const readAt = new Date().toISOString();
-      // A pause past its deadline is shown only while its requested resume waits for a slot; the old deadline is left out.
-      const pauses = bb.storage.database().prepare<(string | number)[], { task_id: string; signal: string; reason: string; until: string | null }>(`SELECT task_id,signal,reason,CASE WHEN until<=? THEN NULL ELSE until END AS until FROM task_pauses x WHERE task_id IN (${ids.map(() => "?").join(",")}) AND applied=1
-        AND (until IS NULL OR until>? OR (signal IN ('manual','background') AND EXISTS (SELECT 1 FROM task_pause_resume_requests r WHERE r.task_id=x.task_id)))`).all(readAt, ...ids, readAt);
+      // A pause past its deadline is shown only while its requested resume or recorded event waits for a slot. That deadline, and the one of a pause whose event happened, is left out.
+      const pauses = bb.storage.database().prepare<(string | number)[], { task_id: string; signal: string; reason: string; until: string | null; happened: number }>(`SELECT task_id,signal,reason,CASE WHEN until<=? OR (signal='manual' AND cleared_at IS NOT NULL) THEN NULL ELSE until END AS until,signal='manual' AND cleared_at IS NOT NULL AS happened FROM task_pauses x WHERE task_id IN (${ids.map(() => "?").join(",")}) AND applied=1
+        AND (until IS NULL OR until>? OR (signal='manual' AND cleared_at IS NOT NULL) OR (signal IN ('manual','background') AND EXISTS (SELECT 1 FROM task_pause_resume_requests r WHERE r.task_id=x.task_id)))`).all(readAt, ...ids, readAt);
       const pendingResumes = new Set(bb.storage.database().prepare<string[], { task_id: string }>(`SELECT task_id FROM task_pause_resume_requests WHERE task_id IN (${ids.map(() => "?").join(",")})`).all(...ids).map(row => row.task_id));
       const targets = pauseTargets(bb.storage.database(), [...new Set(pauses.filter(pause => pause.signal === "held").map(pause => pause.task_id))], [...new Set(pauses.filter(pause => pause.signal === "owner_question").map(pause => pause.task_id))]);
       const threads = new Map<string, TaskThread[]>();
@@ -2160,7 +2167,8 @@ export function registerHandlers(
           staleStatusFlags: flags.get(taskId) ?? [],
           ...(places.has(taskId) ? { queue: { ...places.get(taskId)!, ...(startWaiting.has(taskId) ? { waiting: startWaiting.get(taskId) } : {}) } } : {}),
           ...(starts.has(taskId) ? { scheduledStart: cardStartOf(starts.get(taskId)!) } : {}),
-          pauses: pauses.filter(pause => pause.task_id === taskId).map(({ signal, reason, until }) => ({ signal, reason, until,
+          pauses: pauses.filter(pause => pause.task_id === taskId).map(({ signal, reason, until, happened }) => ({ signal, reason, until,
+            ...(happened ? { eventHappened: true } : {}),
             ...(pendingResumes.has(taskId) && (signal === "manual" || signal === "background") ? { pendingResume: true } : {}),
             ...(signal === "held" || signal === "owner_question" ? { targets: targets[signal].get(taskId) ?? [] } : {}) })),
           activity: scopedActivity.get(taskId),

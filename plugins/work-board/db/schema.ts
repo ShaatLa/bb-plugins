@@ -310,6 +310,9 @@ export const MIGRATIONS: readonly Migration[] = [
     reason TEXT, started_at TEXT NOT NULL, expires_at TEXT NOT NULL, ended_at TEXT, ended_revision INTEGER
   );
   CREATE UNIQUE INDEX manager_rotations_active ON manager_rotations(tracker_id) WHERE state='active';`,
+  // What a manual pause waits for: a PR (its identity) or a card to be Done. No foreign key: a deleted card leaves an event pause that runs to its limit.
+  `ALTER TABLE task_pauses ADD COLUMN wait_pr TEXT;
+   ALTER TABLE task_pauses ADD COLUMN wait_task_id TEXT;`,
 ];
 
 /** Initialize a fresh database or open one already upgraded through 0.229.1. */

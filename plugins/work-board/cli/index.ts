@@ -104,6 +104,7 @@ import { rolelessLabel, rolelessSummary } from "../session-roles/guidance";
 import { assertPlanFlagsKept, managerSettingRefusal } from "../config/manager-settings";
 import { planningOn, planningRequired } from "../shared/project-settings";
 import { inWorkNow, planGatedStatuses } from "../shared/workflow-policy";
+import { EVENT_HAPPENED } from "../shared/pause";
 import { createPlanStore } from "../plans/store";
 import { iterationQuestion } from "../plans/iteration-limit";
 
@@ -1067,16 +1068,24 @@ export function registerTasksCli(
         }),
         pause: cliCommand({
           summary: "Pause an unfinished task while waiting",
-          description: "A turn on a thread linked to the card also ends the pause.",
+          description: "A turn on a thread linked to the card also ends the pause. With --until-merged or --until-done the card holds no slot while it waits and comes back by itself when that happens; --for is then the longest wait, and a turn that only carries PR messages does not end the pause.",
           positionals: [KEY_POSITIONAL],
-          options: { reason: { type: "string", required: true, description: "What the card is waiting for" }, for: { type: "string", required: true, description: "Duration, e.g. 30m, 2h or 3d (at least 1 minute)" }, json: JSON_OPTION },
+          options: {
+            reason: { type: "string", required: true, description: "What the card is waiting for" }, for: { type: "string", required: true, description: "Duration, e.g. 30m, 2h or 3d (at least 1 minute)" },
+            "until-merged": { type: "string", description: "Wait for this PR (URL) to be merged; its repository must be in the Git/PR sync settings" },
+            "until-done": { type: "string", description: "Wait for this card to be Done" },
+            json: JSON_OPTION,
+          },
           run(input, ctx) { return guard(async () => {
             const task = await resolveTask(domain, input.positionals["key-or-id"]);
             const match = /^(\d+)(m|h|d)$/.exec(input.options.for);
             if (!match) throw new CliError("Duration must use minutes, hours or days, e.g. 30m, 2h or 3d");
             const durationMs = Number(match[1]) * { m: 60_000, h: 3_600_000, d: 86_400_000 }[match[2] as "m" | "h" | "d"];
             const caller = ctx.threadId ?? process.env.BB_THREAD_ID;
-            const result = await domain.pauseTask({ taskId: task.id, reason: input.options.reason, durationMs, actor: caller ?? "owner" }, ctx.threadId);
+            const untilMerged = input.options["until-merged"], untilDone = input.options["until-done"];
+            if (untilMerged !== undefined && untilDone !== undefined) throw new CliError("Use --until-merged or --until-done, not both");
+            const event = untilMerged !== undefined ? { untilMerged } : untilDone !== undefined ? { untilDone: (await resolveTask(domain, untilDone)).id } : {};
+            const result = await domain.pauseTask({ taskId: task.id, reason: input.options.reason, durationMs, actor: caller ?? "owner", ...event }, ctx.threadId);
             // A plain read of the stored links (reconcile: false), the set a turn on a linked thread ends the pause for; a failed read never fails the pause.
             let ends: { threadId: string; title: string; caller: boolean }[] | null = null;
             try {
@@ -1086,7 +1095,8 @@ export function registerTasksCli(
             } catch { /* shortcut: the hint is dropped, the pause stands */ }
             if (input.options.json) return JSON.stringify(ends ? { ...result, endsOnTurnOf: ends } : result);
             const named = (ends ?? []).map(link => `${link.threadId}${link.caller ? " (you)" : ""}${link.title ? ` "${link.title}"` : ""}`);
-            return `Paused ${task.key} until ${result.until}${named.length ? `. It also ends when a linked thread starts a turn: ${named.join(", ")}.` : ends ? "" : " (could not list linked threads)"}`;
+            const waits = untilMerged !== undefined || untilDone !== undefined;
+            return `Paused ${task.key} until ${result.until}${waits ? " at the latest; it holds no slot and returns by itself when the awaited event happens" : ""}${named.length ? `. It also ends when a linked thread starts a turn${waits ? " (PR messages do not)" : ""}: ${named.join(", ")}.` : ends ? "" : " (could not list linked threads)"}`;
           }); },
         }),
         resume: cliCommand({
@@ -3425,7 +3435,7 @@ export function registerTasksCli(
                   ...(commitWatch ? [["Commit", commitWatchText(commitWatch)] as const] : []),
                   ...(cardMeta.queue ? [["Queue", cardMeta.queue.kind === "start" ? `Project queue #${cardMeta.queue.position}, no lead${cardMeta.queue.waiting ? `, ${cardMeta.queue.waiting.detail}` : ""}` : `${(cardMeta.queue.lanePosition ?? cardMeta.queue.position) === 1 ? `Current for ${cardMeta.queue.threadId}, project queue #${cardMeta.queue.position}` : `Project queue #${cardMeta.queue.position}, waiting behind the current card of ${cardMeta.queue.threadId}`}${cardMeta.queue.waiting ? `, ${cardMeta.queue.waiting.detail}` : ""}`] as const] : []),
                   ...(cardMeta.scheduledStart ? [["Start", `${cardMeta.scheduledStart.state === "launched" ? `Launched ${cardMeta.scheduledStart.threadId}` : `Start ${cardMeta.scheduledStart.state}${cardMeta.scheduledStart.error ? `: ${cardMeta.scheduledStart.error}` : ""}`}, ${cardMeta.scheduledStart.mode === "spawn_gate" ? "Spawn Gate" : cardMeta.scheduledStart.agent ? describeAgent(cardMeta.scheduledStart.agent) : "preset"}, set by ${cardMeta.scheduledStart.setter}`] as const] : []),
-                  ...pauses.map(pause => ["Paused", `${pause.reason}${pause.until ? `, until ${pause.until}` : ""}`] as const),
+                  ...pauses.map(pause => ["Paused", `${pause.reason}${pause.eventHappened ? `; ${EVENT_HAPPENED}` : pause.until ? `, until ${pause.until}` : ""}`] as const),
                   ["Blocked by", dependencies.blockedBy.map(blocker => `${blocker.key} (${blocker.status}${blocker.status === resolveRoles(project).done ? "; satisfied" : "; waiting for Done"})`).join(", ") || "-"],
                   ["Blocks", dependencies.blocks.map(dependent => `${dependent.key} (${dependent.status})`).join(", ") || "-"],
                   ["Related", dependencies.related.map(other => `${other.key} (${other.status})`).join(", ") || "-"],

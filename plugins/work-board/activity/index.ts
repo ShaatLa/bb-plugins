@@ -1,6 +1,7 @@
 import { parentAttachmentSql, workerAttachmentSql } from "./qualification";
 import { z } from "zod";
 import { dispatchedTask } from "./dispatch.js";
+import { prDeliveryTask } from "../git-sync/marker.js";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
 import { createActivityReads, MAX_SDK_READS, type AcceptedRecord, type AcceptedTurn, type ActivityReads, type BackgroundRow, type BackgroundRows, type SpawnInput, type ThreadObservation } from "./shared-reads.js";
@@ -11,6 +12,7 @@ import { evaluateTaskActivity, type TaskActivity, type TaskActivitySession } fro
 import { capacityWait } from "../attention/capacity-wait";
 import { advanceFocusRevision, focusRevision, lifecycleRevision } from "./lifecycle-revision";
 import type { TaskThread } from "../db";
+import { livePauseSql } from "../pause/live";
 
 type Thread = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["list"]>>[number];
 type Snapshot = { thread: Thread | null; known: boolean; turnId: string | null; claimKey: string | null; requestId: string | null; dispatchTaskId: string | null; interactionIds: string[]; dispatchUnavailable: boolean; dispatchMissing: boolean; pending: boolean; queue: Set<string>; capacity: string | null; complete: boolean };
@@ -76,7 +78,8 @@ export function activityService(bb: BbPluginApi, store: TasksApiStore) {
     // The up-to-50 large request events die here; callers cache only this task id or null.
     // A request that is not in the window proves nothing about markers: that is a retryable miss, never cached as a markerless one.
     if (!matching) throw new MissingRequest();
-    return dispatchedTask(matching.data, accepted.requestId);
+    // A PR message to a card's session is work on that card, also while the card waits under a pause.
+    return dispatchedTask(matching.data, accepted.requestId, (id) => prDeliveryTask(db, id));
   };
   // A shared accepted-turn read belongs to the lifecycle generation it began under: an event after it makes it unreachable, even while it is still in flight.
   const acceptedKey = (threadId: string) => JSON.stringify([threadId, lifecycleRevision(bb, threadId)]);
@@ -417,7 +420,7 @@ export function activityService(bb: BbPluginApi, store: TasksApiStore) {
       // The pauses that make a card Paused: applied, not run out, not a wait on a predecessor, and only on a card with no
       // open predecessor (the Blocked marker's rule): Blocked is its own state. The first reason explains the Paused state.
       const pauseReasons = new Map<string, string>();
-      for (const row of db.prepare<(string | number)[], { task_id: string; reason: string }>(`SELECT p.task_id, p.reason FROM task_pauses p WHERE p.task_id IN (${placeholders}) AND p.applied=1 AND (p.until IS NULL OR p.until>?) AND p.signal<>'held'
+      for (const row of db.prepare<(string | number)[], { task_id: string; reason: string }>(`SELECT p.task_id, p.reason FROM task_pauses p WHERE p.task_id IN (${placeholders}) AND p.applied=1 AND ${livePauseSql("p")} AND p.signal<>'held'
         AND NOT EXISTS (SELECT 1 FROM task_dependencies d JOIN tasks b ON b.id=d.blocking_task_id WHERE d.task_id=p.task_id AND NOT ${isDoneIn("b")})
         ORDER BY p.started_at DESC`).all(...ids, new Date().toISOString())) pauseReasons.set(row.task_id, row.reason);
       const focusedKeys = new Map<string, string | null>();

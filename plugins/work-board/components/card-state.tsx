@@ -80,7 +80,7 @@ export function cardState({ unanswered = 0, approvals = 0, activity, health, rep
   else if (report) state = { kind: "report", label: reportLabel(report.kind), report };
   else if (ownPauses.length) {
     const heading = pauseHeading(ownPauses, now), reason = pauseReasonText(ownPauses[0]!);
-    state = { kind: "paused", label: heading === "Paused" && reason ? `${heading} · ${reason}` : heading };
+    state = { kind: "paused", label: ownPauses.every((pause) => pause.eventHappened) ? "Paused · event happened" : heading === "Paused" && reason ? `${heading} · ${reason}` : heading };
   } else if (activity?.state === "working") state = { kind: "working", label: ACTIVITY_LABELS.working };
   else if (queued) state = { kind: waits ? "blocked" : "queue", label: queued };
 

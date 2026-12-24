@@ -8,12 +8,12 @@ import { recordAudit } from "../active-limit/store";
 import { errorMessage } from "../shared/errors";
 import { endPauses } from "../pause/store";
 import { focusRevision, lifecycleRevision } from "../activity/lifecycle-revision";
-import { isExpiryBody, supersededExpiry } from "../pause/expiry";
+import { isExpiryBody, noticeLead, supersededExpiry } from "../pause/expiry";
 import { resumeNoticeCurrent } from "../pause/resume-notice";
 import { standaloneEnvelope } from "../notices/envelope";
 import { commitNotice, withdrawCommitNotice } from "../git-sync/commit-watch";
+import { prDeliveryTask, prTurn } from "../git-sync/marker";
 import { EXECUTOR_MARKER_PREFIX, isCommitNotice, isExecutorReminderText, isResumeNotice, QUEUED_NOTICE_SEPARATOR, serialPerThread, withPluginHeader } from "../steer";
-import { taskMarkdownLink } from "../shared/task-link";
 import { isClosedStatus } from "../shared/workflow-policy";
 import { boundWaitDecision } from "../shared/wait-reason";
 import { capacityCandidates, checkCapacityCandidates } from "./capacity-wait";
@@ -25,6 +25,7 @@ import { resolveCardExecutor } from "../notices/card-executor";
 import { inspectQueuedDigest, isQueueDigest, markDigestsAdmitted } from "../queue/idle-reminder";
 import { inspectQueuedStartReminder, isStartReminder } from "../queue/start-queue";
 import { inspectQueuedWorkingNotStarted, isWorkingNotStartedReminder, markWorkingNotStartedAdmitted, markWorkingNotStartedWithdrawn } from "../working-not-started/service";
+import { livePauseSql } from "../pause/live";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 type QueuedRow = MessageDispatchHookContext["queuedMessages"][number];
@@ -71,7 +72,7 @@ export function reminderCard(db: Database, text: string): { valid: true; taskId:
   for (const id of occurrenceIds(text)) {
     const row = db.prepare<[string, string], { task_id: string; task_key: string; cleared_at: string | null; status: string | null; archived_at: string | null; workflow_policy: string | null; paused: number }>(
       `SELECT o.task_id, o.task_key, o.cleared_at, t.status, t.archived_at, p.workflow_policy,
-        EXISTS(SELECT 1 FROM task_pauses x WHERE x.task_id=o.task_id AND x.applied=1 AND x.signal IN ('manual','background') AND x.until > ?) AS paused
+        EXISTS(SELECT 1 FROM task_pauses x WHERE x.task_id=o.task_id AND x.applied=1 AND x.signal IN ('manual','background') AND ${livePauseSql("x")}) AS paused
        FROM manager_attention o LEFT JOIN tasks t ON t.id=o.task_id LEFT JOIN projects p ON p.id=t.project_id WHERE o.id=?`).get(now, id);
     if (!row) continue;
     key ||= row.task_key;
@@ -111,7 +112,7 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
   const batchId = (text: string, origin: string | null) => origin === bb.pluginId ? /<!-- work-board-attention:(\S+?) -->/.exec(text)?.[1] : undefined;
   const attemptFor = (batch: string) => db.prepare<[string], { attempt_id: string }>("SELECT attempt_id FROM attention_attempts WHERE batch_id=?").get(batch)?.attempt_id;
   const batchItems = (attempt: string) => db.prepare<[string, string], { id: string; task_id: string; signal: string; cleared_at: string | null; status: string | null; archived_at: string | null; workflow_policy: string | null; paused: number }>(`SELECT o.id,o.task_id,o.signal,o.cleared_at,t.status,t.archived_at,p.workflow_policy,
-    EXISTS(SELECT 1 FROM task_pauses x WHERE x.task_id=o.task_id AND x.applied=1 AND x.signal IN ('manual','background') AND x.until > ?) AS paused
+    EXISTS(SELECT 1 FROM task_pauses x WHERE x.task_id=o.task_id AND x.applied=1 AND x.signal IN ('manual','background') AND ${livePauseSql("x")}) AS paused
     FROM attention_attempt_items i JOIN manager_attention o ON o.id=i.occurrence_id LEFT JOIN tasks t ON t.id=o.task_id LEFT JOIN projects p ON p.id=t.project_id WHERE i.attempt_id=?`).all(new Date().toISOString(), attempt);
   const staleItem = (row: ReturnType<typeof batchItems>[number]) => row.cleared_at !== null || row.status === null || !!row.archived_at || !!row.paused || isClosedStatus({ workflowPolicy: row.workflow_policy ? JSON.parse(row.workflow_policy) : null }, row.status);
   const isLeadAttempt = (attempt: string) => !!db.prepare<[string]>("SELECT 1 FROM attention_attempts WHERE attempt_id=? AND kind='lead-idle'").get(attempt);
@@ -193,7 +194,7 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
       const footerOffset = offsets[index]! + footer.index;
       let match = matchingStarts.get(id);
       if (!match) {
-        const expected = `The manual pause on ${taskMarkdownLink(expiry.task_key)} expired at ${expiry.until}. It waited for: ${expiry.reason}. Set by ${expiry.setter} at ${expiry.started_at}.`;
+        const expected = noticeLead(expiry);
         const found: number[] = [];
         let at = text.indexOf(expected);
         while (at !== -1) {
@@ -445,13 +446,20 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
         const cards = linkedCards(db, threadId);
         // Before the pauses end: the trail of the returned slot is written by comparing the count without this hold.
         clearStarts(db, threadId, cards);
-        for (const taskId of cards) endPauses(db, taskId, "turn_started", threadId, undefined, note);
+        const keepEventWait = prTurn(started.flatMap((start) => start.messages), bb.pluginId) !== null;
+        for (const taskId of cards) endPauses(db, taskId, "turn_started", threadId, { keepEventWait }, note);
       })();
       // The claims count from here on: the handoffs of the background pauses that just ended are spent.
       const reporters = started.flatMap((start) => start.messages.flatMap((message) => message.senderThreadId ?? []));
       for (const taskId of started.flatMap((start) => start.taskIds)) consumeHandoff(db, taskId, reporters);
     } catch (error) { bb.log.warn(`The pauses of ${threadId} could not be ended at its turn start: ${errorMessage(error)}`); }
   }
+
+  /** The cards a turn of only PR messages is about, null for any other turn: the one classification for its admission and claim, as its start reads it. */
+  const prCardsOf = (start: StartAttempt): ReadonlySet<string> | null => {
+    const deliveries = prTurn(start.messages, bb.pluginId);
+    return deliveries && new Set(deliveries.flatMap((id) => prDeliveryTask(db, id) ?? []));
+  };
 
   /** Real input that starts a turn is admitted here; the pauses of the thread's cards end only once the turn has started. */
   async function admitFresh(ctx: MessageDispatchHookContext, real: boolean, digests: readonly { id: string; current?: () => boolean; reminder?: boolean }[] = []): Promise<MessageDispatchHookDecision> {
@@ -474,7 +482,8 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
       const marked = markedCards(db, ctx.thread.id, ctx.queuedMessages.map((row) => ({ id: row.id, createdAt: row.createdAt })));
       // The sessions the dispatch actually comes from: only a report from the session that ran a finished background command can take that command's handoff.
       const reporters = [...new Set((ctx.queuedMessages.length ? ctx.queuedMessages.map((row) => row.senderThreadId) : [ctx.senderThreadId]).filter((id): id is string => typeof id === "string"))];
-      const projects = turnProjects(db, ctx.thread.id, marked, reporters);
+      const prCards = prCardsOf(start);
+      const projects = turnProjects(db, ctx.thread.id, marked, reporters, prCards);
       const cachedDecision = () => {
         const reusable = new Map<string, TurnHoldSnapshot>();
         if (!owner) for (const projectId of projects) {
@@ -482,7 +491,7 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
           if (cached && Date.now() < cached.until && cached.generation === generation(cached.threads)) reusable.set(projectId, cached.snapshot);
         }
         if (!reusable.size) return null;
-        const held = db.transaction(() => cachedTurnHold(db, ctx.thread.id, reusable, markedCards(db, ctx.thread.id, ctx.queuedMessages.map((row) => ({ id: row.id, createdAt: row.createdAt }))), reporters))();
+        const held = db.transaction(() => cachedTurnHold(db, ctx.thread.id, reusable, markedCards(db, ctx.thread.id, ctx.queuedMessages.map((row) => ({ id: row.id, createdAt: row.createdAt }))), reporters, prCards))();
         return held ? { held, at: heldProjects.get(held.projectId)!.at } : null;
       };
       let cached = cachedDecision();
@@ -546,15 +555,15 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
               const snapshot = turnHoldSnapshot(db, projectId, hosts.get(projectId) ?? {}, Date.now());
               if (first.generation === generation(first.threads)) {
                 prepared = { projectId, snapshot, threads: first.threads, generation: first.generation, until: Math.min(readAt + 2_000, cacheDeadline()) };
-                hold = cachedTurnHold(db, ctx.thread.id, new Map([[projectId, snapshot]]), markedNow, reporters);
+                hold = cachedTurnHold(db, ctx.thread.id, new Map([[projectId, snapshot]]), markedNow, reporters, prCards);
               }
             }
           }
-          hold ??= turnStartCheck(db, ctx.thread.id, (projectId) => hosts.get(projectId) ?? {}, markedNow, reporters);
+          hold ??= turnStartCheck(db, ctx.thread.id, (projectId) => hosts.get(projectId) ?? {}, markedNow, reporters, prCards);
           if (hold) return;
         }
         for (const claim of claimsSeenAgain()) db.prepare<[number, string, string, string]>("UPDATE active_card_turn_claims SET baseline_seq=MAX(baseline_seq, ?), quiet_since=NULL WHERE task_id=? AND dispatch_key=? AND claimed_at=?").run(baseline, claim.task_id, claim.dispatch_key, claim.claimed_at);
-        claimedCards = claimTurnCards(db, ctx.thread.id, dispatchKey, baseline, markedNow, Date.now(), reporters);
+        claimedCards = claimTurnCards(db, ctx.thread.id, dispatchKey, baseline, markedNow, Date.now(), reporters, prCards);
       })();
       // The claims are committed: the handoffs of background pauses already gone are spent. A write that failed leaves the handoff intact for the retry.
       for (const taskId of claimedCards) consumeHandoff(db, taskId, reporters);
@@ -597,7 +606,7 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
       if (reminder) return { action: "wait", reason: "Work Board cannot check a reminder", sendAt: Date.now() + 30_000 };
       // A start-turn that could take a paused card back into a project with a limit is not let through unchecked: the capacity could not be read, so it waits like any other held turn.
       let limited = false;
-      try { limited = ctx.attempt === "start-turn" && turnProjects(db, ctx.thread.id, markedCards(db, ctx.thread.id, ctx.queuedMessages.map((row) => ({ id: row.id, createdAt: row.createdAt }))), (ctx.queuedMessages.length ? ctx.queuedMessages.map((row) => row.senderThreadId) : [ctx.senderThreadId]).filter((id): id is string => typeof id === "string")).length > 0; } catch { /* the database is unreadable: nothing says the thread is limited */ }
+      try { limited = ctx.attempt === "start-turn" && turnProjects(db, ctx.thread.id, markedCards(db, ctx.thread.id, ctx.queuedMessages.map((row) => ({ id: row.id, createdAt: row.createdAt }))), (ctx.queuedMessages.length ? ctx.queuedMessages.map((row) => row.senderThreadId) : [ctx.senderThreadId]).filter((id): id is string => typeof id === "string"), prCardsOf(startAttempt(ctx))).length > 0; } catch { /* the database is unreadable: nothing says the thread is limited */ }
       return limited ? { action: "wait", reason: "Work Board cannot check the project's active-card capacity", sendAt: Date.now() + 30_000 } : { action: "proceed" };
     }
   }

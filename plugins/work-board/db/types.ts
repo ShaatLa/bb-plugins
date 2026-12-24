@@ -250,6 +250,8 @@ export interface StatusLog {
 export interface UpdateTaskInput {
   /** Internal: admission already authorized in the surrounding transaction. */
   dodOverride?: { actor: string; reason: string };
+  /** Internal: the automatic move to review leaves a manual pause that waits for an event. */
+  keepEventWait?: boolean;
   /** The history entry for a status change; without it the entry names Work Board and no cause. */
   statusLog?: StatusLog;
   /** The thread that closes the card; it is archived after its closing turn instead of at once. */

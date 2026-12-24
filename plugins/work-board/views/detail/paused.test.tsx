@@ -131,3 +131,13 @@ it("says a requested resume is waiting for a slot", () => {
   rerender(<PausedBlock pauses={[{ ...pause, pendingResume: true }]} />);
   expect(screen.getByText("Resume requested; waiting for a project slot.")).toBeTruthy();
 });
+it("drops the countdown and Extend once the awaited event happened", () => {
+  time();
+  const { container } = render(<PausedBlock pauses={[{ ...pause, eventHappened: true }]} details={[row]} />);
+  expect(screen.getByText("Paused")).toBeTruthy();
+  expect(screen.getByText("The awaited event happened; waiting for a project slot.")).toBeTruthy();
+  expect(container.querySelector('section[aria-label="Paused"] time[datetime="' + until + '"]')).toBeNull();
+  expect(container.querySelector('[style*="width:"]')).toBeNull();
+  expect(screen.queryByText("Extend ▾")).toBeNull();
+  expect(screen.getByText("Resume now")).toBeTruthy();
+});

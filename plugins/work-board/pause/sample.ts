@@ -4,6 +4,7 @@ import { inPilotScope, projectPolicies } from "../attention/observe";
 import { UNANSWERED_QUESTION } from "../db/waiting-on-owner";
 import { isDoneIn } from "../db/status-sql";
 import { planningStatusOf } from "../shared/workflow-policy";
+import { livePauseSql } from "./live";
 
 /** A run marker records even a project with no cards, so the report can measure outages. */
 export function samplePauses(bb: BbPluginApi, nowMs = Date.now()): void {
@@ -24,7 +25,7 @@ export function samplePauses(bb: BbPluginApi, nowMs = Date.now()): void {
           EXISTS(SELECT 1 FROM task_labels tl JOIN labels l ON l.id=tl.label_id WHERE tl.task_id=t.id AND l.name='ongoing' AND t.type='epic') AS ongoing,
           EXISTS(SELECT 1 FROM task_dependencies d JOIN tasks b ON b.id=d.blocking_task_id WHERE d.task_id=t.id AND NOT ${isDoneIn("b")}) AS held,
           EXISTS(SELECT 1 FROM task_questions q WHERE q.task_id=t.id AND ${UNANSWERED_QUESTION}) AS waiting_owner,
-          EXISTS(SELECT 1 FROM task_pauses x WHERE x.task_id=t.id AND x.applied=1 AND x.signal IN ('manual','background') AND x.until>?) AS paused
+          EXISTS(SELECT 1 FROM task_pauses x WHERE x.task_id=t.id AND x.applied=1 AND x.signal IN ('manual','background') AND ${livePauseSql("x")}) AS paused
         FROM tasks t WHERE t.project_id=? AND t.archived_at IS NULL ORDER BY t.id`).all(now, project.project_id);
       for (const card of cards) {
         if (!inPilotScope(policy, card.status) && card.status !== planning) continue;

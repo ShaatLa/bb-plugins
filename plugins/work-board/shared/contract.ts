@@ -1240,7 +1240,8 @@ export const tasksRpcContract = {
     output: z.object({ ok: z.boolean(), mode: z.enum(["spawn_gate", "preset"]).optional(), error: z.string().optional(), reasonCode: z.string().optional() }).strict(),
   },
   pauseTask: {
-    input: z.object({ taskId: idSchema, reason: z.string().trim().min(1).max(300), durationMs: z.number().int().min(60000), actor: z.string().min(1) }).strict(),
+    /** At most one event: `untilMerged` is a PR URL, `untilDone` a task id. `keepEvent` carries the replaced pause's event over (Extend). */
+    input: z.object({ taskId: idSchema, reason: z.string().trim().min(1).max(300), durationMs: z.number().int().min(60000), actor: z.string().min(1), untilMerged: z.string().optional(), untilDone: idSchema.optional(), keepEvent: z.boolean().optional() }).strict(),
     output: z.object({ ok: z.literal(true), until: z.string() }).strict(),
   },
   resumeTask: {
@@ -1249,7 +1250,7 @@ export const tasksRpcContract = {
   },
   listPauses: {
     input: z.object({ taskId: idSchema }).strict(),
-    output: z.object({ pauses: z.array(z.object({ id: z.string(), source: z.string(), signal: z.string(), threadId: z.string(), reason: z.string(), startedAt: z.string(), until: z.string().nullable() }).strict()), automatic: z.string(), pendingResume: z.boolean() }).strict(),
+    output: z.object({ pauses: z.array(z.object({ id: z.string(), source: z.string(), signal: z.string(), threadId: z.string(), reason: z.string(), startedAt: z.string(), until: z.string().nullable(), eventHappened: z.boolean().optional() }).strict()), automatic: z.string(), pendingResume: z.boolean() }).strict(),
   },
   listPauseLog: {
     input: z.object({ taskId: idSchema.optional(), projectId: idSchema.optional(), since: z.string().datetime().optional(), cursor: z.number().int().positive().optional(), limit: z.number().int().min(1).max(200).default(50) }).strict(),

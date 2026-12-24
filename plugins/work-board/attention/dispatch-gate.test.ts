@@ -145,6 +145,20 @@ it("lets a current expiry through without clearing another pause", async () => {
   await f.dispose();
 });
 
+it("lets the message of an awaited event through like a current expiry", async () => {
+  const f = setup();
+  const task = f.card("Example"), awaited = f.card("Awaited");
+  f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: THREAD, title: "Worker", presetName: "Agent", liveStatus: "idle", linkOrigin: "manual" });
+  const old = startManualPause(f.db, task.id, "first", 3_600_000, THREAD, undefined, { untilDone: awaited.id });
+  f.db.transaction(() => { endPauses(f.db, task.id, "signal_cleared", "system", { signal: "manual", alone: true }); recordExpiredManualPause(f.db, old, new Date().toISOString()); })();
+  const body = expiryText(f, old.id);
+  expect(body).toContain("ended: the awaited event happened at ");
+  const g = gate(f);
+  expect(await g.inline(body, "work-board")).toEqual({ action: "proceed" });
+  expect(await g.queued([g.rowOf(f.threads.addRow(THREAD, body, "work-board"))])).toEqual({ action: "proceed" });
+  await f.dispose();
+});
+
 it("rechecks an expiry after the asynchronous recovery queue read", async () => {
   const f = setup();
   const task = f.card("Example");

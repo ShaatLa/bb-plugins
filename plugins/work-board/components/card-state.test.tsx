@@ -54,6 +54,12 @@ it("writes a report type as plain words", () => {
   expect(reportLabel("ready-close")).toBe("Ready close");
 });
 
+it("says the awaited event happened in the summary and the tooltip", () => {
+  const view = cardState({ pauses: [{ signal: "manual", reason: "Waiting", until: null, eventHappened: true }] }, NOW);
+  expect(view.state?.label).toBe("Paused · event happened");
+  expect(view.details).toEqual(["Paused: Waiting; the awaited event happened, waiting for a project slot"]);
+});
+
 it("gives a pause its time left, and leaves a wait on a predecessor to the blocking card", () => {
   const until = new Date(NOW + 4 * 3600000 + 1000).toISOString();
   expect(label({ pauses: [{ signal: "manual", reason: "Waiting", until }] })).toBe("Paused · 4 h left");

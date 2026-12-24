@@ -296,9 +296,11 @@ export function computeOccupancy(db: Database, projectId: string, facts?: WorkFa
     `SELECT task_id FROM scheduled_starts WHERE project_id=? AND (? IS NULL OR launch_id IS NOT ?) AND (state IN ('launching','unknown') OR (state='launched' AND attached=0))
      UNION SELECT task_id FROM queue_starts WHERE project_id=? AND (state IN ('sending','unknown') OR (state='sent' AND hold='open'))`).all(projectId, options.ignoreLaunchId ?? null, options.ignoreLaunchId ?? null, projectId), (row) => row.task_id);
   // `ignorePauses` are rows about to end (a what-if): they count as already gone.
-  const pauseRows = db.prepare<[string], { id: string; task_id: string; signal: string; until: string | null }>(`SELECT id, task_id, signal, until FROM task_pauses WHERE applied=1 AND signal<>'held' AND ${inProject}`).all(projectId)
+  const pauseRows = db.prepare<[string], { id: string; task_id: string; signal: string; until: string | null; event: number }>(`SELECT id, task_id, signal, until, signal='manual' AND (wait_pr IS NOT NULL OR wait_task_id IS NOT NULL) AS event FROM task_pauses WHERE applied=1 AND signal<>'held' AND ${inProject}`).all(projectId)
     .filter((row) => !options.ignorePauses?.has(row.id));
-  const paused = idSet(pauseRows.filter((row) => row.until === null || row.until > now), (row) => row.task_id);
+  // A manual pause that names an event holds its card out of the count for as long as the row is there, also past its deadline: the card takes a slot by being admitted back.
+  const eventWait = idSet(pauseRows.filter((row) => row.event), (row) => row.task_id);
+  const paused = idSet(pauseRows.filter((row) => row.event || row.until === null || row.until > now), (row) => row.task_id);
   // A background auto-pause the card's own session runs keeps the slot its lead would otherwise lose to that pause. The evidence is the pause row itself: applied, automatic, not past its deadline,
   // on a current nonterminal lead or worker link of the same card (never a manager, an inherited reference, a retired lead or a detached or finished link). A background row that is not evidence
   // (a manager's, say) gives no hold of its own and does not take one away. The card keeps the slot only when no other kind of pause is on it: a manual or owner-question pause keeps its ordinary
@@ -363,7 +365,7 @@ export function computeOccupancy(db: Database, projectId: string, facts?: WorkFa
       if (seen?.pendingDelivery && !reasons.includes("delivery")) reasons.push("delivery");
       if (options.working?.has(card.id) && !reasons.includes("work")) reasons.push("work");
       if (claimed.has(card.id) && (!isPaused || pending.has(card.id))) reasons.push("turn");
-      if (isPaused) { if (openPr.has(card.id)) reasons.push("open_pr"); }
+      if (isPaused) { if (openPr.has(card.id) && !eventWait.has(card.id)) reasons.push("open_pr"); }
       else if (lead && card.status !== BACKLOG && (!valid || !seen?.inactive.has(lead))) reasons.push("lead");
       // Owner input as the only thing outstanding releases an idle lead. The interaction signal counts only when the host read was complete.
       const ownerWait = waitingOwner.has(card.id) || Boolean(valid && seen?.complete && seen.interaction && !seen.working);

@@ -11,14 +11,20 @@ const markerOf = (pauseId: string) => `<!-- work-board-pause-expiry:${pauseId} -
 export function supersededExpiry(db: Database, row: Pick<PauseNoticeRow, "pause_id" | "task_id" | "started_at" | "reason" | "setter" | "until" | "expired_at">): boolean {
   return !!db.prepare<[string, string, string, string, string, string, string, string, string, string, string, string, string, string, string, string, string], { found: number }>(`SELECT 1 AS found WHERE EXISTS
     (SELECT 1 FROM task_pauses WHERE task_id=? AND signal='manual' AND id<>? AND started_at>=?) OR EXISTS
-    (SELECT 1 FROM pause_log WHERE task_id=? AND signal='manual' AND event='start' AND (at>? OR (at=? AND id>(SELECT id FROM pause_log WHERE task_id=? AND signal='manual' AND event='start' AND at=? AND thread_id=? AND detail=? AND until=? AND id<(SELECT id FROM pause_log WHERE task_id=? AND signal='manual' AND event='end' AND end_reason='expired' AND pause_started_at=? AND signal_thread_id=? AND detail=? AND until=? ORDER BY ABS(julianday(at)-julianday(?)), id LIMIT 1) ORDER BY id DESC LIMIT 1))))`)
+    (SELECT 1 FROM pause_log WHERE task_id=? AND signal='manual' AND event='start' AND (at>? OR (at=? AND id>(SELECT id FROM pause_log WHERE task_id=? AND signal='manual' AND event='start' AND at=? AND thread_id=? AND detail=? AND until=? AND id<(SELECT id FROM pause_log WHERE task_id=? AND signal='manual' AND event='end' AND end_reason IN ('expired','signal_cleared') AND pause_started_at=? AND signal_thread_id=? AND detail=? AND until=? ORDER BY ABS(julianday(at)-julianday(?)), id LIMIT 1) ORDER BY id DESC LIMIT 1))))`)
     .get(row.task_id, row.pause_id, row.started_at, row.task_id, row.started_at, row.started_at, row.task_id, row.started_at, row.setter, row.reason, row.until, row.task_id, row.started_at, row.setter, row.reason, row.until, row.expired_at);
+}
+
+/** The first sentence of the message the setter of a manual pause gets: a row recorded before its deadline tells of the awaited event, any other of the expiry. */
+export function noticeLead(row: PauseNoticeRow): string {
+  const ended = row.expired_at < row.until ? `ended: the awaited event happened at ${row.expired_at}` : `expired at ${row.until}`;
+  return `The manual pause on ${taskMarkdownLink(row.task_key)} ${ended}. It waited for: ${row.reason}. Set by ${row.setter} at ${row.started_at}.`;
 }
 
 export function noticeText(db: Database, row: PauseNoticeRow, why: Why): string {
   const others = [...new Set(db.prepare<[string], { signal: string }>("SELECT signal FROM task_pauses WHERE task_id=? AND applied=1").all(row.task_id).map(other => other.signal))];
   return [
-    `The manual pause on ${taskMarkdownLink(row.task_key)} expired at ${row.until}. It waited for: ${row.reason}. Set by ${row.setter} at ${row.started_at}.`,
+    noticeLead(row),
     others.length ? `Other pauses on the card are still active: ${others.join(", ")}.` : "",
     why === "archived" ? `You get this because ${row.setter} is archived or gone.` : why === "none" ? `You get this because ${row.setter} is archived or gone and no live parent was found.` : why === "owner" ? "You get this because the pause was set by the owner, not by a thread." : "",
   ].filter(Boolean).join(" ");
@@ -26,7 +32,7 @@ export function noticeText(db: Database, row: PauseNoticeRow, why: Why): string 
 
 /** Prove the immutable notice body, allowing only the optional lines the expiry sender itself writes. */
 export function isExpiryBody(row: PauseNoticeRow, body: string): boolean {
-  const first = `The manual pause on ${taskMarkdownLink(row.task_key)} expired at ${row.until}. It waited for: ${row.reason}. Set by ${row.setter} at ${row.started_at}.`;
+  const first = noticeLead(row);
   if (!body.startsWith(first)) return false;
   let rest = body.slice(first.length);
   const extra = /^ Other pauses on the card are still active: (?:manual|background|held|owner_question)(?:, (?:manual|background|held|owner_question))*\./.exec(rest)?.[0];

@@ -1830,11 +1830,14 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
       if (status !== current.status) {
         const actor = input.closerThreadId ?? "owner";
         const linked = actor === "owner" || Boolean(getTaskThreadByThreadId(id, actor)) || Boolean(db.prepare<[string, string]>("SELECT 1 FROM task_pauses WHERE task_id=? AND thread_id=? AND signal='manual'").get(id, actor));
-        endPauses(db, id, linked || isClosedStatus(requireProject(current.projectId), status) ? "status_change" : "takeover", actor);
+        endPauses(db, id, linked || isClosedStatus(requireProject(current.projectId), status) ? "status_change" : "takeover", actor, { keepEventWait: input.keepEventWait });
       }
       queueStatusGate(current, status, input.statusLog);
       trackClosure(current, status, input.closerThreadId, relocation?.source);
       const now = nowIso();
+      // The status guard refuses a change under an applied pause: the event pause the automatic move keeps is set aside for this one write.
+      const aside = (applied: 0 | 1) => { if (input.keepEventWait) db.prepare<[number, string]>("UPDATE task_pauses SET applied=? WHERE task_id=? AND signal='manual' AND (wait_pr IS NOT NULL OR wait_task_id IS NOT NULL)").run(applied, id); };
+      aside(0);
       db.prepare<
         [
           string,
@@ -1873,6 +1876,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
         now,
         id,
       );
+      aside(1);
       // A write without an author, such as the attachment-link cleanup, keeps the last edit's attribution.
       if (input.description !== undefined && input.description !== current.description && input.authorName !== undefined) {
         const approval = inWorkNow(requireProject(current.projectId), status)

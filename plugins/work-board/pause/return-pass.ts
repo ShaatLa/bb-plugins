@@ -21,6 +21,8 @@ async function verifyClearedSignals(bb: BbPluginApi, db: Database, projectId: st
   for (const row of rows) {
     const linked = db.prepare<[string, string]>("SELECT 1 FROM task_threads WHERE task_id=? AND thread_id=? AND live_status NOT IN ('completed','failed')").get(row.task_id, row.thread_id);
     // Only background work can start again on its own; without the link or the pause mode there is no signal left.
+    // An awaited event seen for the first time: an open card shows the return as waiting.
+    if (row.signal === "manual" && !clearConfirmed(db, row.id)) publishTasksChanged(bb, row.task_id, projectId);
     if (row.signal !== "background" || pauseMode(db, projectId) === "off" || !linked) { assessCleared(db, row.id, row.cleared_at, true, () => true); continue; }
     const unchangedFrom = (revision: number) => () => lifecycleRevision(bb, row.thread_id) === revision;
     let settled = false;
@@ -62,12 +64,17 @@ function dropStaleRequests(db: Database, projectId: string): void {
  * ended a pause still within its deadline.
  */
 function returnCard(db: Database, taskId: string, now: string, host: PauseHost): { ended: number; resumedBy?: string } {
-  const request = db.prepare<[string], { actor: string }>("SELECT actor FROM task_pause_resume_requests WHERE task_id=?").get(taskId);
+  const request = db.prepare<[string], { actor: string; requested_at: string }>("SELECT actor, requested_at FROM task_pause_resume_requests WHERE task_id=?").get(taskId);
   const rows = db.prepare<[string], PauseRow>("SELECT * FROM task_pauses WHERE task_id=?").all(taskId);
   const ready = new Map<string, PauseEnd>();
   for (const row of rows) {
     const ordinary = row.signal === "manual" || row.signal === "background";
-    if (ordinary && request) ready.set(row.id, { reason: "resume", actor: request.actor });
+    // The awaited event of a manual pause is its cause unless a resume was asked before it; its deadline came after the event.
+    const event = row.signal === "manual" && row.cleared_at != null;
+    if (event && !(request && request.requested_at <= row.cleared_at!)) {
+      if (!clearConfirmed(db, row.id)) return { ended: 0 };
+      ready.set(row.id, { reason: "signal_cleared", actor: "system" });
+    } else if (ordinary && request) ready.set(row.id, { reason: "resume", actor: request.actor });
     else if (ordinary && row.until !== null && row.until <= now) ready.set(row.id, { reason: "expired", actor: "system" });
     else if (row.cleared_at != null && clearConfirmed(db, row.id)) ready.set(row.id, { reason: "signal_cleared", actor: row.thread_id });
     else if (row.cleared_at != null && ordinary) return { ended: 0 };
@@ -78,9 +85,13 @@ function returnCard(db: Database, taskId: string, now: string, host: PauseHost):
   const ended = endPauses(db, taskId, first.reason, first.actor, { each: ready }, undefined, host);
   if (!ended) return { ended };
   let overdue = false;
-  for (const row of rows) if (row.until !== null && row.until <= now) {
-    if (row.signal === "manual") recordExpiredManualPause(db, row, now);
-    overdue ||= row.signal === "manual" || row.signal === "background";
+  // The setter is told once: at the recorded event, or that the pause ran out. A pause with a recorded event never expired, and its resume owes the setter nothing.
+  for (const row of rows) {
+    if (row.signal === "manual" && row.cleared_at != null) { if (ready.get(row.id)?.reason === "signal_cleared") recordExpiredManualPause(db, row, row.cleared_at); }
+    else if (row.until !== null && row.until <= now) {
+      if (row.signal === "manual") recordExpiredManualPause(db, row, now);
+      overdue ||= row.signal === "manual" || row.signal === "background";
+    }
   }
   return request && !overdue && [...ready.values()].some((end) => end.reason === "resume") ? { ended, resumedBy: request.actor } : { ended };
 }

@@ -12,12 +12,17 @@ import { getLimit, recordAudit } from "../active-limit/store";
 import { computeOccupancy, type OccupancyOptions, type WorkFacts } from "../active-limit/occupancy";
 import { forgetReturn, recordReturn, returnReason, type ReturnKind } from "./returners";
 import { pauseReason } from "./reason";
+import { createGitSyncStore } from "../git-sync/store";
+import { parsePrUrl, prIdentity } from "../shared/git-sync";
+import { isDoneIn } from "../db/status-sql";
+import { taskMarkdownLink } from "../shared/task-link";
+import { livePauseSql } from "./live";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 export type PauseEndReason = "resume" | "status_change" | "turn_started" | "takeover" | "signal_cleared" | "expired" | "replaced" | "mode_change";
 export interface PauseRow {
   id: string; task_id: string; source: string; signal: string; thread_id: string;
-  reason: string; started_at: string; until: string | null; applied: number; coverage_started_at?: string | null; cleared_at?: string | null;
+  reason: string; started_at: string; until: string | null; applied: number; coverage_started_at?: string | null; cleared_at?: string | null; wait_pr?: string | null; wait_task_id?: string | null;
 }
 /** Automatic pause in a project: On or Off. The A/B trial was ended, so a stored `ab` reads as `on`. */
 export function pauseMode(db: Database, projectId: string): "off" | "on" {
@@ -44,7 +49,7 @@ function endReturnWaits(db: Database, taskId: string, task: { project_id: string
 function returnedFrom(db: Database, taskId: string, projectId: string, rows: readonly PauseRow[], host?: { facts?: WorkFacts; verified?: boolean }): ReturnKind | null {
   const now = new Date().toISOString();
   const ending = new Set(rows.map(row => row.id));
-  if (db.prepare<[string, string], { id: string }>("SELECT id FROM task_pauses WHERE task_id=? AND applied=1 AND (until IS NULL OR until>?) AND signal<>'held'").all(taskId, now).some(row => !ending.has(row.id))) return null;
+  if (db.prepare<[string, string], { id: string }>(`SELECT id FROM task_pauses x WHERE x.task_id=? AND x.applied=1 AND ${livePauseSql("x")} AND x.signal<>'held'`).all(taskId, now).some(row => !ending.has(row.id))) return null;
   const request = db.prepare<[string], { requested_at: string }>("SELECT requested_at FROM task_pause_resume_requests WHERE task_id=?").get(taskId);
   const reason = returnReason(request?.requested_at, rows.filter(row => row.applied && row.signal !== "held").map(row => ({ ...row, cleared_at: row.cleared_at ?? null })), now, () => true);
   if (!reason || getLimit(db, projectId).limit === null) return null;
@@ -71,10 +76,10 @@ export interface PauseEnd { reason: PauseEndReason; actor: string }
  * Call inside the transaction of the action ending the pause. `each` names the rows of one combined end and how each is recorded; `alone` ends the rows now, whatever else the card
  * has that is ready.
  */
-export function endPauses(db: Database, taskId: string, reason: PauseEndReason, actor: string, filter?: { signal?: string; threadId?: string; autoOnly?: boolean; each?: ReadonlyMap<string, PauseEnd>; alone?: boolean; toPass?: boolean }, note?: string, host?: PauseHost): number {
+export function endPauses(db: Database, taskId: string, reason: PauseEndReason, actor: string, filter?: { signal?: string; threadId?: string; autoOnly?: boolean; each?: ReadonlyMap<string, PauseEnd>; alone?: boolean; toPass?: boolean; /** A manual pause that waits for an event stays. */ keepEventWait?: boolean }, note?: string, host?: PauseHost): number {
   const all = db.prepare<[string], PauseRow>("SELECT * FROM task_pauses WHERE task_id=?").all(taskId);
   const rows = filter?.each ? all.filter(row => filter.each!.has(row.id)) : all
-    .filter(row => (filter?.signal ? row.signal === filter.signal : filter?.autoOnly ? row.source === "auto" : row.signal === "manual" || row.signal === "background") && (!filter?.threadId || row.thread_id === filter.threadId));
+    .filter(row => (filter?.signal ? row.signal === filter.signal : filter?.autoOnly ? row.source === "auto" : row.signal === "manual" || row.signal === "background") && (!filter?.threadId || row.thread_id === filter.threadId) && !(filter?.keepEventWait && waitsForEvent(row)));
   if (!rows.length) return 0;
   // A clear is marked here, and by the hold below, so the return pass reads it.
   const markCleared = () => { for (const row of rows) db.prepare<[string, string]>("UPDATE task_pauses SET cleared_at=COALESCE(cleared_at, ?) WHERE id=?").run(new Date().toISOString(), row.id); };
@@ -113,13 +118,17 @@ export function endPauses(db: Database, taskId: string, reason: PauseEndReason, 
       // A manual end row describes its whole pause, so the report never needs the (prunable) start row.
       .run(task.project_id, taskId, task.key, at, row.source, row.signal, why, by, previous, "auto", row.applied, row.until, row.reason, row.thread_id, row.signal === "manual" ? row.started_at : null, row.signal === "manual" ? coverageOf(db, row) : null);
     // An automatic end is traced by its pause_log row only: a comment per turn grew a card past the export size limit.
-    if (row.applied && row.source !== "auto") comment(db, taskId, resumedBody(why, by, row.reason), at);
+    // A recorded event is the cause, also when a turn ended the pause before the return pass did.
+    const happened = row.signal === "manual" && row.cleared_at != null && (why === "signal_cleared" || why === "turn_started");
+    if (row.applied && row.source !== "auto") comment(db, taskId, happened ? `Resumed: the awaited event happened (pause: ${row.reason})` : resumedBody(why, by, row.reason), at);
   }
   if (!db.prepare<[string]>("SELECT 1 FROM task_pauses WHERE task_id=? AND signal IN ('manual','background') LIMIT 1").get(taskId)) endReturnWaits(db, taskId, task, reason, actor);
   if (back) recordReturn(db, task.project_id, taskId, back, at);
   touchAttention(db, [taskId]);
   return rows.length;
 }
+/** A manual pause that names an event: the card holds no slot while it waits, and a PR message does not end it. */
+export const waitsForEvent = (row: Pick<PauseRow, "signal" | "wait_pr" | "wait_task_id">): boolean => row.signal === "manual" && Boolean(row.wait_pr || row.wait_task_id);
 export function startSignalPause(db: Database, taskId: string, signal: "background" | "held" | "owner_question", threadId: string, reason: string, applied: boolean): void {
   const task = context(db, taskId);
   const at = new Date().toISOString();
@@ -156,14 +165,15 @@ export function recordExpiredManualPause(db: Database, pause: PauseRow, expiredA
 }
 /** A `resume`, asked now or remembered. A manual pause already past its deadline ends by expiry too, so the notice it owes is written with it. Call inside a transaction and drain the notices after the commit. */
 export function resumePauses(db: Database, taskId: string, actor: string, now: string, host?: { facts?: WorkFacts; verified?: boolean }): number {
-  const overdue = db.prepare<[string, string], PauseRow>("SELECT * FROM task_pauses WHERE task_id=? AND signal='manual' AND until<=?").all(taskId, now);
+  const overdue = db.prepare<[string, string], PauseRow>("SELECT * FROM task_pauses WHERE task_id=? AND signal='manual' AND until<=? AND cleared_at IS NULL").all(taskId, now);
   const ended = endPauses(db, taskId, "resume", actor, undefined, undefined, host);
   if (ended) for (const row of overdue) recordExpiredManualPause(db, row, now);
   return ended;
 }
 /** Ends the pauses whose deadline has passed (the sweep's rule), recording the notice a manual one owes. Call inside a transaction; `only` limits it to one card and some signals. */
 export function expireDuePauses(db: Database, now: string, only?: { taskId: string; signals: readonly string[] }, host?: (projectId: string) => { facts?: WorkFacts; verified?: boolean } | undefined, toPass?: boolean): void {
-  for (const row of db.prepare<[string], PauseRow>("SELECT * FROM task_pauses WHERE signal IN ('manual','background') AND until<=?").all(now)) {
+  // A manual pause with a recorded event is not expired: the event came first, and the return pass ends it.
+  for (const row of db.prepare<[string], PauseRow>("SELECT * FROM task_pauses WHERE signal IN ('manual','background') AND until<=? AND NOT (signal='manual' AND cleared_at IS NOT NULL)").all(now)) {
     if (only && (row.task_id !== only.taskId || !only.signals.includes(row.signal))) continue;
     // A caller that expires only the manual pause leaves the background one to run on, so there is nothing to wait for.
     const alone = only !== undefined && !only.signals.includes("background");
@@ -227,7 +237,27 @@ function inheritedCoverage(db: Database, taskId: string, nowMs: number): string 
   fillCoverage(spans);
   return new Date(last.coverage!).toISOString();
 }
-export function startManualPause(db: Database, taskId: string, reason: string, durationMs: number, actor: string, verifiedThread?: string): PauseRow {
+/** What a new manual pause waits for, at most one of the two; `keep` takes over the event of the pause it replaces (Extend). */
+export interface PauseWait { untilMerged?: string; untilDone?: string; keep?: boolean }
+type EventColumns = Pick<PauseRow, "wait_pr" | "wait_task_id" | "cleared_at">;
+/** The event of a new pause, checked against what is stored now, and the line its reason gets. */
+function eventOf(db: Database, projectId: string, wait: PauseWait): EventColumns & { line: string } {
+  if (wait.untilMerged && wait.untilDone) throw new Error("Name one event: a PR to merge or a card to be Done");
+  if (wait.untilDone) {
+    const awaited = context(db, wait.untilDone);
+    if (db.prepare<[string]>(`SELECT 1 FROM tasks w WHERE w.id=? AND ${isDoneIn("w")}`).get(wait.untilDone)) throw new Error(`${awaited.key} is already Done: the awaited event has happened`);
+    return { wait_task_id: wait.untilDone, line: `waits for ${taskMarkdownLink(awaited.key)} to be Done` };
+  }
+  const address = parsePrUrl(wait.untilMerged!);
+  const name = `${address.repository}#${address.number}`;
+  const data = createGitSyncStore(db), config = data.config(projectId);
+  // Nothing would ever read the PR.
+  if (!config.enabled) throw new Error("Git/PR sync is disabled for this project, so a merge would never be seen");
+  if (!config.repositories.includes(address.repository)) throw new Error(`Add ${address.repository} to the project's Git/PR sync settings first: a merge would never be seen`);
+  if (data.snapshot(projectId, address).snapshot?.state === "merged") throw new Error(`${name} is already merged: the awaited event has happened`);
+  return { wait_pr: prIdentity(address), line: `waits for [${name}](https://github.com/${address.repository}/pull/${address.number}) to merge` };
+}
+export function startManualPause(db: Database, taskId: string, reason: string, durationMs: number, actor: string, verifiedThread?: string, wait: PauseWait = {}): PauseRow {
   const clean = reason.trim();
   if (!clean || clean.length > 300) throw new Error("Pause reason must contain 1–300 characters");
   if (!Number.isInteger(durationMs) || durationMs < 60_000) throw new Error("Pause duration must be at least 1 minute");
@@ -240,16 +270,27 @@ export function startManualPause(db: Database, taskId: string, reason: string, d
     db.prepare<[string]>("DELETE FROM task_pause_resume_requests WHERE task_id=?").run(taskId);
     const at = new Date().toISOString();
     if (!(Date.parse(at) + durationMs < END_BOUND_MS)) throw new Error("Pause duration is too long: it must end before the year 10000");
+    let event: EventColumns = {};
+    let stated = clean;
+    if (wait.untilMerged || wait.untilDone) {
+      const { line, ...columns } = eventOf(db, task.project_id, wait);
+      event = columns;
+      stated = `${clean}; ${line}`;
+      if (stated.length > 300) throw new Error("Pause reason with its awaited event must fit in 300 characters: shorten the reason");
+    } else if (wait.keep) {
+      // Read before the replaced row goes; its reason names the event already.
+      event = db.prepare<[string], EventColumns>("SELECT wait_pr,wait_task_id,cleared_at FROM task_pauses WHERE task_id=? AND signal='manual'").get(taskId) ?? {};
+    }
     // A pause already past its deadline expired (and owes its notice) before this one is set, not when the sweep gets to it.
     expireDuePauses(db, at, { taskId, signals: ["manual"] });
     const inherited = inheritedCoverage(db, taskId, Date.parse(at));
     endPauses(db, taskId, "replaced", actor);
     forgetReturn(db, taskId);
     const until = new Date(Date.parse(at) + durationMs).toISOString();
-    const row: PauseRow = { id: randomUUID(), task_id: taskId, source: "manual", signal: "manual", thread_id: actor, reason: clean, started_at: at, until, applied: 1, coverage_started_at: inherited ?? at };
-    db.prepare<(string | number | null)[]>("INSERT INTO task_pauses(id,task_id,source,signal,thread_id,reason,started_at,until,applied,coverage_started_at) VALUES (?,?,?,?,?,?,?,?,?,?)").run(row.id, taskId, row.source, row.signal, row.thread_id, row.reason, row.started_at, row.until, row.applied, row.coverage_started_at!);
-    db.prepare<(string | number | null)[]>("INSERT INTO pause_log(project_id,task_id,task_key,at,event,source,signal,thread_id,arm,applied,until,detail,coverage_started_at) VALUES (?,?,?,?,'start','manual','manual',?,?,1,?,?,?)").run(task.project_id, taskId, task.key, at, actor, "auto", until, clean, row.coverage_started_at!);
-    comment(db, taskId, `Paused by ${actor}: ${clean}, until ${until}`, at);
+    const row: PauseRow = { id: randomUUID(), task_id: taskId, source: "manual", signal: "manual", thread_id: actor, reason: stated, started_at: at, until, applied: 1, coverage_started_at: inherited ?? at, wait_pr: event.wait_pr ?? null, wait_task_id: event.wait_task_id ?? null, cleared_at: event.cleared_at ?? null };
+    db.prepare<(string | number | null)[]>("INSERT INTO task_pauses(id,task_id,source,signal,thread_id,reason,started_at,until,applied,coverage_started_at,wait_pr,wait_task_id,cleared_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)").run(row.id, taskId, row.source, row.signal, row.thread_id, row.reason, row.started_at, row.until, row.applied, row.coverage_started_at!, row.wait_pr!, row.wait_task_id!, row.cleared_at!);
+    db.prepare<(string | number | null)[]>("INSERT INTO pause_log(project_id,task_id,task_key,at,event,source,signal,thread_id,arm,applied,until,detail,coverage_started_at) VALUES (?,?,?,?,'start','manual','manual',?,?,1,?,?,?)").run(task.project_id, taskId, task.key, at, actor, "auto", until, stated, row.coverage_started_at!);
+    comment(db, taskId, `Paused by ${actor}: ${stated}, until ${until}`, at);
     // The manager's pause answers a report as its decision does: the report leaves the card, the Current state stays.
     // `actor` is what the caller says and only attributes the pause; the report is dropped on the server's own caller.
     if (verifiedThread && verifiedThread === managerOf(db, task.project_id)) db.prepare<[string]>("UPDATE tasks SET pending_report_id=NULL WHERE id=?").run(taskId);

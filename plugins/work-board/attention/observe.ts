@@ -4,6 +4,7 @@ import { UNANSWERED_QUESTION } from "../db/waiting-on-owner";
 import { isDoneIn, notStartedSql } from "../db/status-sql";
 import { resolveRoles } from "../shared/status-roles";
 import { getWorkflowPolicy, isClosedStatus, startsFromStatus, type WorkflowPolicy } from "../shared/workflow-policy";
+import { livePauseSql } from "../pause/live";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
@@ -83,7 +84,7 @@ export function staleRows(db: Database, taskIds?: readonly string[], projectId?:
         EXISTS(SELECT 1 FROM task_threads x WHERE x.task_id=t.id AND x.live_status IN ('starting','working') AND ${workerAttachmentSql("x")}) AS active,
         EXISTS(SELECT 1 FROM task_dependencies d JOIN tasks b ON b.id=d.blocking_task_id WHERE d.task_id=t.id AND NOT ${isDoneIn("b")}) AS held,
         EXISTS(SELECT 1 FROM task_questions q WHERE q.task_id=t.id AND ${UNANSWERED_QUESTION}) AS waiting_owner,
-        EXISTS(SELECT 1 FROM task_pauses x WHERE x.task_id=t.id AND x.applied=1 AND x.signal IN ('manual','background') AND x.until > ?) AS paused,
+        EXISTS(SELECT 1 FROM task_pauses x WHERE x.task_id=t.id AND x.applied=1 AND x.signal IN ('manual','background') AND ${livePauseSql("x")}) AS paused,
         EXISTS(SELECT 1 FROM project_pr_history h WHERE h.project_id=t.project_id) AS project_uses_prs,
         EXISTS(SELECT 1 FROM task_pr_links l JOIN git_pr_snapshots s ON s.project_id=t.project_id AND s.identity=l.identity
           WHERE l.task_id=t.id AND COALESCE(json_extract(l.payload,'$.excluded'),0)=0 AND json_extract(s.payload,'$.state')='merged') AS merged_pr,

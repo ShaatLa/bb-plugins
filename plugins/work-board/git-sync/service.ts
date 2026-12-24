@@ -26,6 +26,7 @@ import {
 import { createGitSyncStore } from "./store";
 import { errorMessage } from "../shared/errors";
 import { pairRemoval, prEventService, prEventSettings, queueDeparture, recordPrEvents } from "./events";
+import { markPauseEvents } from "../pause/returners";
 import { planDebtService } from "../plan-debt/service";
 import { createCommitWatchService } from "./commit-watch";
 import { hasPlanDebtEvent } from "../plan-debt/store";
@@ -46,6 +47,8 @@ const SYNC_BUDGET_MS = SYNC_DEADLINE_MS - 60_000;
 const LEAD_MS = 15 * 60_000;
 // One budget per run for the post-merge sweep, shared by every project, so the next run's PR refresh is never held.
 const SWEEP_BUDGET_MS = 45_000;
+// How long a pause waits for the PR state read before it: past this it is set without the answer.
+const PAUSE_READ_MS = 10_000;
 // Snapshot reads of one project in flight at once; commits still happen in due order, one read per PR.
 const SNAPSHOT_READS = 4;
 
@@ -221,6 +224,8 @@ export function createGitSyncService(
       snapshot.coverage = previous.coverage.filter(({ workflow }) => config.postMergeWorkflows.includes(workflow));
     const delivers = store.transaction(() => {
       data.saveSnapshot(projectId, link, snapshot);
+      // A merge a pause waits for is on record before its own message can start a turn.
+      markPauseEvents(db, projectId);
       if (snapshot.repository !== link.repository) {
         config = data.setConfig(projectId, {
           ...config,
@@ -252,6 +257,19 @@ export function createGitSyncService(
       done();
     };
   }
+
+  /** The PRs the manual pauses of a project still wait for: no recorded event, the deadline ahead. */
+  const awaitedPrs = (projectId: string) => db.prepare<[string, string], { taskId: string; identity: string }>(
+    "SELECT x.task_id AS taskId, x.wait_pr AS identity FROM task_pauses x JOIN tasks t ON t.id=x.task_id WHERE t.project_id=? AND x.signal='manual' AND x.wait_pr IS NOT NULL AND x.cleared_at IS NULL AND x.until>?").all(projectId, new Date().toISOString())
+    .map((row) => {
+      const [repository = "", number] = row.identity.slice("github:github.com:".length).split("#");
+      return { ...row, repository, number: Number(number) };
+    });
+  /** A PR to read that no link of the card names. It is never stored. */
+  const unlinked = (taskId: string, repository: string, number: number): PrLink => {
+    const now = new Date().toISOString();
+    return prLinkSchema.parse({ repository, number, url: `https://github.com/${repository}/pull/${number}`, taskId, source: "manual", role: "related", part: null, confirmed: false, excluded: false, remoteId: null, createdAt: now, updatedAt: now });
+  };
 
   async function syncProject(
     projectId: string,
@@ -495,6 +513,11 @@ export function createGitSyncService(
         if (!eligibleLinks.every((item) => item.source === "title" && !item.confirmed)) continue;
         unique.delete(identity);
         pruned++;
+      }
+      // A PR a pause waits for is read although no card links it, or only an excluded link does; with no eligible link it sends nothing and moves no card.
+      for (const { taskId, identity, repository, number } of awaitedPrs(projectId)) {
+        if (unique.has(identity) || !config.repositories.includes(repository)) continue;
+        unique.set(identity, unlinked(taskId, repository, number));
       }
       eligible = unique.size;
       if (force) {
@@ -741,6 +764,8 @@ export function createGitSyncService(
     }
   }
   type RefreshResult = z.output<typeof tasksRpcContract.refreshCardPrs.output>;
+  const skipReasonOf = (config: Config, link: PrLink, awaited?: string) => link.excluded && prIdentity(link) !== awaited ? "Link is excluded" :
+    !config.repositories.includes(link.repository) ? "Repository is not configured" : null;
   const cardRefreshes = new Map<string, Promise<RefreshResult>>();
   function refreshCardPrs(taskId: string): Promise<RefreshResult> {
     const existing = cardRefreshes.get(taskId);
@@ -749,8 +774,7 @@ export function createGitSyncService(
     let config = data.config(projectId);
     if (!config.enabled) throw new Error("Git/PR sync is disabled for this project");
     const links = [...new Map(data.links(taskId).map((link) => [prIdentity(link), link])).values()];
-    const skipped = (link: PrLink) => link.excluded ? "Link is excluded" :
-      !config.repositories.includes(link.repository) ? "Repository is not configured" : null;
+    const skipped = (link: PrLink) => skipReasonOf(config, link);
     if (links.every(skipped))
       return Promise.resolve({ links: links.map((link) => ({ url: link.url, status: "skipped", reason: skipped(link)! })) });
     db.transaction(() => {
@@ -761,8 +785,17 @@ export function createGitSyncService(
       db.prepare<[string, number]>("INSERT INTO git_card_refreshes VALUES (?, ?) ON CONFLICT(task_id) DO UPDATE SET started_at=excluded.started_at").run(taskId, now);
     })();
 
+    const result = readLinks(taskId, projectId, config, links, 45_000).finally(() => cardRefreshes.delete(taskId));
+    cardRefreshes.set(taskId, result);
+    return result;
+  }
+
+  /** Reads these PRs now and stores what they answer. Past `deadlineMs` nothing is saved and no card is moved. */
+  function readLinks(taskId: string, projectId: string, initial: Config, links: readonly PrLink[], deadlineMs: number, awaited?: string): Promise<RefreshResult> {
+    let config = initial;
+    const skipped = (link: PrLink) => skipReasonOf(config, link, awaited);
     const run = new AbortController();
-    const timer = setTimeout(() => run.abort(), 45_000);
+    const timer = setTimeout(() => run.abort(), deadlineMs);
     const signal = AbortSignal.any([controller.signal, run.signal]);
     const reader = clientOverride ?? github.withSignal(signal, "foreground");
     const current = () => !signal.aborted && store.tasks.getTask(taskId)?.projectId === projectId &&
@@ -778,7 +811,7 @@ export function createGitSyncService(
       const { url } = link;
       const identity = prIdentity(link);
       const eligible = () => config.repositories.includes(link.repository) &&
-        data.links(taskId).some((item) => prIdentity(item) === identity && !item.excluded);
+        (identity === awaited || data.links(taskId).some((item) => prIdentity(item) === identity && !item.excluded));
       const skipReason = skipped(link);
       if (skipReason) return { url, status: "skipped", reason: skipReason };
       const key = targetKey(projectId, identity);
@@ -833,15 +866,40 @@ export function createGitSyncService(
         ordered[index] = await refresh(links[index]!);
       }
     };
-    const result = Promise.all(Array.from({ length: Math.min(links.length, snapshotReads) }, worker))
+    return Promise.all(Array.from({ length: Math.min(links.length, snapshotReads) }, worker))
       .then(() => ({ links: ordered }))
       .finally(() => {
         clearTimeout(timer);
         signal.removeEventListener("abort", stop);
-        cardRefreshes.delete(taskId);
       });
-    cardRefreshes.set(taskId, result);
-    return result;
+  }
+
+  /**
+   * The PR state a pause is judged by, read before it is written: the card's delivering PRs not yet stored as merged or closed, and the PR the pause is to wait for. It skips the refresh
+   * cooldown and joins no running refresh. It never fails the pause: what is not read in time, or fails, stays as stored.
+   */
+  async function readForPause(taskId: string, awaitedUrl?: string): Promise<void> {
+    const { projectId } = requireTask(taskId);
+    const config = data.config(projectId);
+    if (!config.enabled) return;
+    const open = new Map<string, PrLink>();
+    const unresolved = (link: Pick<PrLink, "repository" | "number">) => !["merged", "closed"].includes(data.snapshot(projectId, link).snapshot?.state ?? "");
+    for (const link of data.links(taskId))
+      if (link.confirmed && !link.excluded && link.role === "delivers" && config.repositories.includes(link.repository) && unresolved(link)) open.set(prIdentity(link), link);
+    let awaited: string | undefined;
+    if (awaitedUrl) {
+      const address = parsePrUrl(awaitedUrl);
+      if (config.repositories.includes(address.repository) && unresolved(address)) {
+        awaited = prIdentity(address);
+        open.set(awaited, unlinked(taskId, address.repository, address.number));
+      }
+    }
+    if (!open.size) return;
+    try {
+      await readLinks(taskId, projectId, config, [...open.values()], PAUSE_READ_MS, awaited);
+    } catch (error) {
+      bb.log.warn(`PR state could not be read before a pause: ${errorMessage(error)}`);
+    }
   }
 
   async function manualSync(projectId: string, callerKind: string, threadId: string | null = null) {
@@ -1074,6 +1132,7 @@ export function createGitSyncService(
     registerManagerTool,
     remember,
     syncProject,
+    readForPause,
     watchCommits,
     sweep,
     events,

@@ -59,7 +59,8 @@ export function moveCardsToReview(
     const committed = store.transaction(() => {
       const current = store.tasks.getTask(task.id);
       if (move && current && store.tasks.dodGate(current, policy.reviewStatus!)) return false;
-      if (move) store.tasks.updateTask(task.id, { status: policy.reviewStatus!, statusLog: { by: "Work Board", cause: `${snapshot.repository}#${snapshot.number} ready for review at ${head.slice(0, 7)}` } });
+      // A head on a waiting card's own PR moves the card; the event it waits for is still ahead.
+      if (move) store.tasks.updateTask(task.id, { status: policy.reviewStatus!, keepEventWait: true, statusLog: { by: "Work Board", cause: `${snapshot.repository}#${snapshot.number} ready for review at ${head.slice(0, 7)}` } });
       mark.run(task.id, identity, head);
       return true;
     });

@@ -11,7 +11,7 @@ export const pauseTargetSchema = z.discriminatedUnion("kind", [
 export type PauseTarget = z.infer<typeof pauseTargetSchema>;
 
 /** A pause as the card meta and the detail view read it. `targets` is set only for held and owner_question pauses. */
-export const cardPauseSchema = z.object({ signal: z.string(), reason: z.string(), until: z.string().nullable(), targets: z.array(pauseTargetSchema).optional(), pendingResume: z.boolean().optional() }).strict();
+export const cardPauseSchema = z.object({ signal: z.string(), reason: z.string(), until: z.string().nullable(), targets: z.array(pauseTargetSchema).optional(), pendingResume: z.boolean().optional(), /** The awaited event of a manual pause happened and the card waits for a slot. */ eventHappened: z.boolean().optional() }).strict();
 export type CardPause = z.infer<typeof cardPauseSchema>;
 
 /** Whom a question pause waits on, as the active assignees show it. */
@@ -55,7 +55,8 @@ export function formatUntil(iso: string, nowMs: number): string {
 }
 
 /** One pause for a tooltip or a CLI line. */
-export const pauseLineText = (pause: CardPause): string => `${pauseReasonText(pause)}${pause.until ? `, until ${new Date(pause.until).toLocaleString()}` : ""}`;
+export const EVENT_HAPPENED = "the awaited event happened, waiting for a project slot";
+export const pauseLineText = (pause: CardPause): string => `${pauseReasonText(pause)}${pause.eventHappened ? `; ${EVENT_HAPPENED}` : pause.until ? `, until ${new Date(pause.until).toLocaleString()}` : ""}`;
 
 /** The pauses a card shows as Paused: none while it is blocked (Blocked is its own state), and never a wait on a predecessor. */
 export function shownPauses(pauses: readonly CardPause[] | undefined, blockedBy: readonly unknown[] | undefined): CardPause[] {

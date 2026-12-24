@@ -11,6 +11,7 @@ import { asResumed, claimedAhead, forgetReturn, returnedHolders, returnQueue, ty
 import { isClosedIn } from "../db/status-sql";
 import { ACTIVE_CARD_LIMIT_CODE, OVER_LIMIT_ACTOR } from "../shared/active-limit";
 import { getLimit, insertReservation, openReservationOf, OVER_LIMIT_OVERAGE_CAUSE, OVER_LIMIT_PATH_HOLDER, OVER_LIMIT_PATH_NO_SLOT, OVER_LIMIT_PATH_UNVERIFIED, recordAudit, setOverage, settleAttempt, type Reservation } from "./store";
+import { livePauseSql } from "../pause/live";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
@@ -314,7 +315,7 @@ export function resumeHold(db: Database, taskId: string, ending: readonly string
   const now = new Date().toISOString();
   // A card that only waited for the owner's answer comes back at once, whatever the count says.
   if (reason === "signal_cleared" && ending.length && ending.every((id) => db.prepare<[string, string], { signal: string }>("SELECT signal FROM task_pauses WHERE id=? AND task_id=?").get(id, taskId)?.signal === "owner_question")) return null;
-  const others = db.prepare<[string, string], { id: string; signal: string }>("SELECT id, signal FROM task_pauses WHERE task_id=? AND applied=1 AND (until IS NULL OR until>?) AND signal<>'held'").all(taskId, now).filter((row) => !ending.includes(row.id));
+  const others = db.prepare<[string, string], { id: string; signal: string }>(`SELECT id, signal FROM task_pauses x WHERE x.task_id=? AND x.applied=1 AND ${livePauseSql("x")} AND x.signal<>'held'`).all(taskId, now).filter((row) => !ending.includes(row.id));
   if (others.some((row) => row.signal !== "background")) return null;
   if (others.length) {
     // Only background rows remain. Ending the others gives the card a slot only if those rows would keep one for it (the retention) and it does not hold one already: a new hold needs a free slot.
@@ -374,8 +375,9 @@ interface TurnCard { taskId: string; projectId: string; key: string; worker: boo
  * The cards of `threadId` that a new turn on it would take off a manual or background pause (the pauses `endPauses` ends for `turn_started`), in a project with a limit. Only links that do card work
  * qualify (`cardWorkLinkSql`: a current lead or a worker, never a manager, a bare inherited parent link or a retired lead); the dispatch gate's pause-ending loop uses the same qualification.
  * A card another applied pause keeps paused is not one; a card that only has an unapplied pause gives nothing back.
+ * `prCards` are the cards a turn of only PR messages is about, null for any other turn: such a turn ends no event pause, so a card waiting for an event takes a slot only if the turn is about it.
  */
-function turnCards(db: Database, threadId: string, markedIn: readonly string[] = [], reporters: readonly string[] = []): TurnCard[] {
+function turnCards(db: Database, threadId: string, markedIn: readonly string[] = [], reporters: readonly string[] = [], prCards: ReadonlySet<string> | null = null): TurnCard[] {
   const now = new Date().toISOString();
   // A card whose background handoff window is open is judged like a marked one even when the sweep already removed its pause: the report takes its normal durable claim.
   // Only an actual report from the session that ran the command, reaching the card's own current lead, takes the handoff over, and only while the origin link is still the one it was admitted under.
@@ -393,7 +395,9 @@ function turnCards(db: Database, threadId: string, markedIn: readonly string[] =
        AND EXISTS (SELECT 1 FROM task_pauses a WHERE a.task_id=t.id AND a.signal IN ('manual','background') AND a.applied=1)
        AND NOT EXISTS (SELECT 1 FROM task_pauses o WHERE o.task_id=t.id AND o.applied=1 AND (o.until IS NULL OR o.until>?) AND o.signal<>'held' AND o.signal NOT IN ('manual','background'))`)
     .all(threadId, now).map((row) => ({ taskId: row.task_id, projectId: row.project_id, key: row.key, worker: Boolean(row.worker) }));
-  if (!marked.length) return paused;
+  const waiting = prCards && new Set(db.prepare<[], { task_id: string }>("SELECT task_id FROM task_pauses WHERE applied=1 AND signal='manual' AND (wait_pr IS NOT NULL OR wait_task_id IS NOT NULL)").all().map((row) => row.task_id));
+  const taking = (cards: TurnCard[]) => (waiting ? cards.filter((card) => prCards!.has(card.taskId) || !waiting.has(card.taskId)) : cards);
+  if (!marked.length) return taking(paused);
   // A marked card (its claim was settled, and the dispatch that carried it is seen again) is judged like a return from a pause: it needs a slot if the count no longer holds it.
   const again = db.prepare<[string, string], { task_id: string; project_id: string; key: string }>(
     `SELECT t.id AS task_id, t.project_id, p.prefix || '-' || t.number AS key FROM tasks t JOIN projects p ON p.id=t.project_id JOIN project_active_card_limits l ON l.project_id=t.project_id AND l.card_limit IS NOT NULL
@@ -401,7 +405,7 @@ function turnCards(db: Database, threadId: string, markedIn: readonly string[] =
        AND EXISTS (SELECT 1 FROM task_threads x WHERE x.task_id=t.id AND x.thread_id=? AND ${cardWorkLinkSql("x")})`).all(JSON.stringify(marked), threadId)
     .map((row) => ({ taskId: row.task_id, projectId: row.project_id, key: row.key, worker: true }));
   const seen = new Set(paused.map((card) => card.taskId));
-  return [...paused, ...again.filter((card) => !seen.has(card.taskId))];
+  return taking([...paused, ...again.filter((card) => !seen.has(card.taskId))]);
 }
 
 /** How long after a claim settled a dispatch pass that was already running may still show its deferred row. */
@@ -423,7 +427,7 @@ export function markedCards(db: Database, threadId: string, rows: readonly { id:
 }
 
 /** The projects a turn on `threadId` could return cards to: the host facts are read for them before the transaction. */
-export const turnProjects = (db: Database, threadId: string, marked: readonly string[] = [], reporters: readonly string[] = []): string[] => [...new Set(turnCards(db, threadId, marked, reporters).map((card) => card.projectId))];
+export const turnProjects = (db: Database, threadId: string, marked: readonly string[] = [], reporters: readonly string[] = [], prCards: ReadonlySet<string> | null = null): string[] => [...new Set(turnCards(db, threadId, marked, reporters, prCards).map((card) => card.projectId))];
 
 /** The thread events that mark a turn as started or accepted: the baseline of a claim and the evidence that settles it. */
 export const TURN_EVENTS = ["turn/input/accepted", "turn/started"] as const;
@@ -440,9 +444,9 @@ export function turnHoldSnapshot(db: Database, projectId: string, host: { facts?
 }
 
 /** Derive only a full-limit refusal from the shared what-if. Uncertain and admissible turns go through the full check. */
-export function cachedTurnHold(db: Database, threadId: string, snapshots: ReadonlyMap<string, TurnHoldSnapshot>, marked: readonly string[], reporters: readonly string[]): TurnHold | null {
+export function cachedTurnHold(db: Database, threadId: string, snapshots: ReadonlyMap<string, TurnHoldSnapshot>, marked: readonly string[], reporters: readonly string[], prCards: ReadonlySet<string> | null = null): TurnHold | null {
   const projects = new Map<string, TurnCard[]>();
-  for (const card of turnCards(db, threadId, marked, reporters)) projects.set(card.projectId, [...(projects.get(card.projectId) ?? []), card]);
+  for (const card of turnCards(db, threadId, marked, reporters, prCards)) projects.set(card.projectId, [...(projects.get(card.projectId) ?? []), card]);
   for (const [projectId, cards] of projects) {
     const snapshot = snapshots.get(projectId);
     if (!snapshot || snapshot.limit === null) continue;
@@ -470,9 +474,9 @@ export function cachedTurnHold(db: Database, threadId: string, snapshots: Readon
  * the first one's cards. The card that already holds a slot (a working session, a reservation) is not new; the turn is held when the cards it newly returns would put a project over
  * its limit. Nothing is written.
  */
-export function turnStartCheck(db: Database, threadId: string, host: (projectId: string) => { facts?: WorkFacts | undefined; verified?: boolean | undefined } = () => ({}), marked: readonly string[] = [], reporters: readonly string[] = []): TurnHold | null {
+export function turnStartCheck(db: Database, threadId: string, host: (projectId: string) => { facts?: WorkFacts | undefined; verified?: boolean | undefined } = () => ({}), marked: readonly string[] = [], reporters: readonly string[] = [], prCards: ReadonlySet<string> | null = null): TurnHold | null {
   const byProject = new Map<string, TurnCard[]>();
-  for (const card of turnCards(db, threadId, marked, reporters)) byProject.set(card.projectId, [...(byProject.get(card.projectId) ?? []), card]);
+  for (const card of turnCards(db, threadId, marked, reporters, prCards)) byProject.set(card.projectId, [...(byProject.get(card.projectId) ?? []), card]);
   for (const [projectId, cards] of byProject) {
     const { facts, verified } = host(projectId);
     const own = new Set(cards.map((card) => card.taskId));
@@ -496,10 +500,10 @@ export function turnStartCheck(db: Database, threadId: string, host: (projectId:
  * before the dispatch. A second dispatch or a Spawn Gate reserve counts a claimed card even when the host snapshot does not show it (an inactive lead, a worker that is not the lead, a session
  * not started yet). Only `settleTurnClaims` removes it, on evidence.
  */
-export function claimTurnCards(db: Database, threadId: string, dispatchKey: string, baselineSeq: number, marked: readonly string[] = [], nowMs = Date.now(), reporters: readonly string[] = []): string[] {
+export function claimTurnCards(db: Database, threadId: string, dispatchKey: string, baselineSeq: number, marked: readonly string[] = [], nowMs = Date.now(), reporters: readonly string[] = [], prCards: ReadonlySet<string> | null = null): string[] {
   const at = new Date(nowMs).toISOString();
   const claimed: string[] = [];
-  for (const card of turnCards(db, threadId, marked, reporters)) {
+  for (const card of turnCards(db, threadId, marked, reporters, prCards)) {
     db.prepare<[string]>("DELETE FROM active_card_turn_marks WHERE task_id=?").run(card.taskId);
     db.prepare<[string, string, string, string, number, string]>("INSERT INTO active_card_turn_claims(task_id, project_id, thread_id, dispatch_key, baseline_seq, claimed_at) VALUES (?,?,?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET thread_id=excluded.thread_id, dispatch_key=excluded.dispatch_key, baseline_seq=excluded.baseline_seq, claimed_at=excluded.claimed_at, quiet_since=NULL WHERE active_card_turn_claims.dispatch_key<>excluded.dispatch_key OR active_card_turn_claims.thread_id<>excluded.thread_id")
       .run(card.taskId, card.projectId, threadId, dispatchKey, baselineSeq, at);
@@ -553,7 +557,7 @@ export function noteReturned(db: Database, taskId: string, ending: readonly stri
   const { limit } = getLimit(db, card.project_id);
   if (limit === null) return false;
   const now = new Date().toISOString();
-  const others = db.prepare<[string, string], { id: string }>("SELECT id FROM task_pauses WHERE task_id=? AND applied=1 AND (until IS NULL OR until>?) AND signal<>'held'").all(taskId, now).filter((row) => !ending.includes(row.id));
+  const others = db.prepare<[string, string], { id: string }>(`SELECT id FROM task_pauses x WHERE x.task_id=? AND x.applied=1 AND ${livePauseSql("x")} AND x.signal<>'held'`).all(taskId, now).filter((row) => !ending.includes(row.id));
   if (others.length) return false;
   const before = computeOccupancy(db, card.project_id, undefined, true, Date.now(), { paused: new Set([taskId]) });
   const after = computeOccupancy(db, card.project_id, undefined, true, Date.now(), { resumed: new Set([taskId]) });

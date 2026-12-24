@@ -1,5 +1,5 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { isClosedIn } from "../db/status-sql";
+import { isClosedIn, isDoneIn } from "../db/status-sql";
 import { workerAttachmentSql } from "../activity/qualification";
 import { computeOccupancy, type Occupancy, type WorkFacts } from "../active-limit/occupancy";
 import { getLimit } from "../active-limit/store";
@@ -19,10 +19,24 @@ export const clearConfirmed = (db: Database, pauseId: string): boolean => {
   return seen?.confirmed === true && seen.current();
 };
 /**
+ * Records the awaited events that have happened, as the `cleared_at` of their manual pauses: from there the pause is in the return line like any cleared signal. Only while the deadline is
+ * still ahead, so a manual row with `cleared_at` always means the event came first; one first seen later is left to expire. With nothing to record it writes nothing.
+ */
+export function markPauseEvents(db: Database, projectId: string, nowMs = Date.now()): void {
+  const now = new Date(nowMs).toISOString();
+  const happened = db.prepare<[string, string, string], { id: string }>(
+    `SELECT x.id FROM task_pauses x JOIN tasks t ON t.id=x.task_id WHERE t.project_id=? AND x.signal='manual' AND x.cleared_at IS NULL AND x.until>?
+     AND (EXISTS (SELECT 1 FROM tasks w WHERE w.id=x.wait_task_id AND ${isDoneIn("w")})
+       OR EXISTS (SELECT 1 FROM git_pr_snapshots s WHERE s.project_id=? AND s.identity=x.wait_pr AND json_extract(s.payload,'$.state')='merged'))`).all(projectId, now, projectId);
+  for (const { id } of happened) db.prepare<[string, string]>("UPDATE task_pauses SET cleared_at=? WHERE id=?").run(now, id);
+}
+
+/**
  * Whether a cleared signal of the project was marked, or its session did something, since a return pass last read it. Such a clear may put its card ahead of a new start, so no automatic
  * claim is made before the pass reads it. One that could not be read is not asked for again here: `returnQueue` with `presumeCleared` keeps its slot from new starts.
  */
 export function unreadClears(db: Database, projectId: string): boolean {
+  markPauseEvents(db, projectId);
   return db.prepare<[string], { id: string; cleared_at: string }>(
     `SELECT x.id, x.cleared_at FROM task_pauses x JOIN tasks t ON t.id=x.task_id
      WHERE t.project_id=? AND t.archived_at IS NULL AND t.type<>'epic' AND NOT ${isClosedIn("t")} AND x.applied=1 AND x.cleared_at IS NOT NULL AND x.signal NOT IN ('held','owner_question')`)
@@ -144,6 +158,7 @@ export function returnedHolders(db: Database, projectId: string, holders: Readon
 
 /** Whether a project has anything a return pass could act on; cheap, so a pass with nothing to do reads no host. */
 export function hasReturns(db: Database, projectId: string, nowMs = Date.now()): boolean {
+  markPauseEvents(db, projectId, nowMs);
   return Boolean(db.prepare<[string, string, string], { one: number }>(
     `SELECT 1 AS one FROM task_pause_resume_requests WHERE project_id=?
      UNION ALL SELECT 1 FROM task_pauses x JOIN tasks t ON t.id=x.task_id WHERE t.project_id=? AND x.applied=1 AND (x.cleared_at IS NOT NULL OR (x.signal IN ('manual','background') AND x.until<=?))

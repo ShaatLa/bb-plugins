@@ -15,6 +15,7 @@ import { createGitSyncStore } from "./store";
 import { createDependencyStore } from "../dependencies/store";
 import { createDod } from "../dod/store";
 import { getWorkflowPolicy } from "../shared/workflow-policy";
+import { computeOccupancy } from "../active-limit/occupancy";
 
 const hosts: ReturnType<typeof createFakePluginHost>[] = [];
 afterEach(async () => {
@@ -2159,4 +2160,60 @@ it("lets only the current manager read up to 50 manual sync starts for the selec
   expect(f.client.discover).not.toHaveBeenCalled();
   expect(f.client.snapshot).not.toHaveBeenCalled();
   expect(createGitSyncStore(db).config(f.project.id).enabled).toBe(false);
+});
+
+/** A card with an open delivering PR, stored as open, back in progress after the first sighting moved it to review. */
+async function delivering() {
+  const f = setup();
+  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ enabled: true, repositories: ["example/service"], titleDiscovery: false }) });
+  await f.service.handlers.linkPr({ taskId: f.task.id, url: "https://github.com/example/service/pull/42", role: "delivers", part: null });
+  await f.service.syncProject(f.project.id);
+  f.store.tasks.updateTask(f.task.id, { status: "in_progress" });
+  const db = f.bb.storage.database();
+  const data = createGitSyncStore(db);
+  const pause = () => f.harness.callRpc("pauseTask", { taskId: f.task.id, reason: "waits for a release", durationMs: 3_600_000, actor: "owner" });
+  const holders = () => computeOccupancy(db, f.project.id).holders;
+  const stored = () => data.snapshot(f.project.id, { repository: "example/service", number: 42 }).snapshot;
+  const row = () => db.prepare("SELECT * FROM task_pauses WHERE task_id=?").get(f.task.id);
+  // From here on a PR read is the pause's own.
+  f.client.snapshot.mockClear();
+  return { ...f, pause, holders, stored, row };
+}
+
+it("reads a merged PR at the pause, past the refresh cooldown, so the paused card holds no slot", async () => {
+  const f = await delivering();
+  await f.service.handlers.refreshCardPrs({ taskId: f.task.id });
+  f.client.snapshot.mockImplementation(async (repository, number) => ({ ...snapshot(repository, number), state: "merged" as const, mergedAt: new Date().toISOString(), mergeSha: b }));
+  await f.pause();
+  expect(f.client.snapshot).toHaveBeenCalledTimes(2);
+  expect(f.stored()?.state).toBe("merged");
+  expect(f.holders()).toEqual([]);
+});
+
+it("keeps the slot of a plain pause whose PR reads as still open", async () => {
+  const f = await delivering();
+  await f.pause();
+  expect(f.client.snapshot).toHaveBeenCalledTimes(1);
+  expect(f.stored()?.state).toBe("open");
+  expect(f.holders()).toEqual([expect.objectContaining({ taskId: f.task.id, reasons: ["open_pr"] })]);
+});
+
+it.each(["hangs", "fails", "answers late with a new head"])("sets a plain pause when the read before it %s, and no late answer changes it", async (how) => {
+  const f = await delivering();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  let answered = false;
+  f.client.snapshot.mockImplementation((repository, number) => how === "fails" ? Promise.reject(new Error("unavailable")) : new Promise((resolve) => {
+    if (how !== "hangs") setTimeout(() => { answered = true; resolve({ ...snapshot(repository, number), headSha: c }); }, 15_000);
+  }));
+  const pausing = f.pause();
+  await vi.advanceTimersByTimeAsync(10_000);
+  await pausing;
+  expect(f.client.snapshot).toHaveBeenCalledTimes(1);
+  const row = f.row();
+  expect(row).toBeDefined();
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(answered).toBe(how === "answers late with a new head");
+  expect(f.row()).toEqual(row);
+  expect(f.store.tasks.getTask(f.task.id)!.status).toBe("in_progress");
+  expect(f.stored()?.headSha).toBe(a);
 });

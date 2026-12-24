@@ -56,25 +56,28 @@ export function PausedBlock({ pauses, details, names, questions = [], resume, ex
   const [busy, setBusy] = useState(false);
   const [menu, setMenu] = useState(false);
   if (!pauses?.length) return null;
-  const manual = pauses.find(p => p.signal === "manual" && p.until);
+  // Once the awaited event happened the deadline no longer controls the return: no countdown and no Extend.
+  const timed = pauses.map(p => p.eventHappened ? { ...p, until: null } : p);
+  const manual = timed.find(p => p.signal === "manual" && p.until);
   const canResume = pauses.some(p => p.signal === "manual" || p.signal === "background");
   const remaining = manual?.until ? Math.max(0, Date.parse(manual.until) - now) : 0;
   const run = async (action: () => Promise<unknown>) => {
     setBusy(true);
     try { await action(); setMenu(false); } catch (error) { onError?.(error instanceof Error ? error.message : String(error)); } finally { setBusy(false); }
   };
-  const latestUntil = pauses.some(pause => !pause.until) ? null : pauses.map(pause => pause.until!).sort((x, y) => Date.parse(y) - Date.parse(x))[0] ?? null;
+  const latestUntil = timed.some(pause => !pause.until) ? null : timed.map(pause => pause.until!).sort((x, y) => Date.parse(y) - Date.parse(x))[0] ?? null;
   return <section aria-label="Paused" className="mb-2 rounded-md border border-border px-3 py-2 text-xs">
     <div className="mb-1 flex items-center gap-1 text-warning">
-      <HugeiconsIcon icon={PauseCircleIcon} aria-hidden className="size-3" />{pauseHeading(pauses, now)}
+      <HugeiconsIcon icon={PauseCircleIcon} aria-hidden className="size-3" />{pauseHeading(timed, now)}
       {/* The end time sits on the header's right edge; with several timed pauses, the latest one. */}
       {latestUntil && <span className="ml-auto text-muted-foreground">until <time dateTime={latestUntil} title={new Date(latestUntil).toLocaleString()}>{clock(latestUntil, now)}</time></span>}
     </div>
     {pauses.some(pause => pause.pendingResume) && <div className="mb-1 text-muted-foreground">Resume requested; waiting for a project slot.</div>}
+    {pauses.some(pause => pause.eventHappened) && <div className="mb-1 text-muted-foreground">The awaited event happened; waiting for a project slot.</div>}
     <ul className="space-y-2">{pauses.map((pause, index) => {
       const matches = details?.filter(row => row.signal === pause.signal && row.reason === pause.reason && (row.until === null || pause.until === null ? row.until === pause.until : Date.parse(row.until) === Date.parse(pause.until))) ?? [];
       const row = matches.length === 1 ? matches[0] : undefined;
-      const elapsed = row && pause.until ? Math.max(0, Math.min(100, (now - Date.parse(row.startedAt)) / (Date.parse(pause.until) - Date.parse(row.startedAt)) * 100)) : null;
+      const elapsed = row && pause.until && !pause.eventHappened ? Math.max(0, Math.min(100, (now - Date.parse(row.startedAt)) / (Date.parse(pause.until) - Date.parse(row.startedAt)) * 100)) : null;
       return <li key={`${pause.signal}-${index}`} className="break-words">
         {elapsed !== null && Number.isFinite(elapsed) && <div aria-hidden="true" className="mb-1 h-1 rounded bg-muted"><div className="h-full rounded bg-warning" style={{ width: `${elapsed}%` }} /></div>}
         <div><Reason pause={pause} questions={questions} /></div>

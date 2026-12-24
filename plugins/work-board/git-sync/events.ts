@@ -12,6 +12,8 @@ import { createAncestry } from "./ancestry";
 import { createRunShare, type RunShare } from "./run-share";
 import { GithubDeferred, wholeSecond, type DeployRun, type GithubClient, type QueueEvent, type QueueRemoval, type QueueTimeline } from "./github";
 import { createGitSyncStore } from "./store";
+import { prEventMarker } from "./marker";
+export { prEventMarker };
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 export type PrEventKind = "ci" | "queue_removed" | "merged" | "deployed" | "deploy_wait_ended";
@@ -38,7 +40,6 @@ const LISTING_LAG_MS = 60_000;
 export const deployBudgets = { pass: { pages: 4, compares: 10, rechecks: 10 }, final: { pages: 10, compares: 30, rechecks: 100 } };
 // Only these kinds stop at a closed card: merge and post-merge news is still due after review.
 const OPEN_CARD_KINDS: readonly PrEventKind[] = ["ci", "queue_removed"];
-export const prEventMarker = (deliveryId: string, attempt: number) => `<!-- work-board-pr-event:${deliveryId}:${attempt} -->`;
 
 type Payload = {
   number: number; head?: string; verdict?: "green" | "red"; failed?: string[]; reason?: string | null;
