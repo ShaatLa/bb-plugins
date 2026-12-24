@@ -5179,3 +5179,57 @@ it("carries the stopped-lead settings as v47 only when one differs from its defa
   await importProject(target.bb, target.store, plain, true);
   expect(target.store.tasks.getProject(source.project.id)).toMatchObject({ leadIdleNotices: "on", leadIdleMinutes: 10 });
 });
+
+it("compacts closed plan histories through the CLI and preserves markers on import", async () => {
+  const s = await seed();
+  const plans = createPlanStore(s.bb.storage.database(), s.store.tasks);
+  const author = { kind: "person" as const, threadId: null, name: "Owner" };
+  const make = (title: string, count: number, status: "done" | "canceled" | "todo") => {
+    const task = s.store.tasks.createTask({ projectId: s.project.id, title });
+    for (let i = 1; i <= count; i++) plans.save({ taskId: task.id, op: "replace", baseVersion: i - 1, body: `# Version ${i}\n\n${"Пример😀".repeat(800)}`, summary: `Edit ${i}`, author });
+    s.store.tasks.updateTask(task.id, { status });
+    return task;
+  };
+  const done = make("Closed", 7, "done");
+  const canceled = make("Canceled", 6, "canceled");
+  const open = make("Open", 7, "todo");
+  const one = make("One", 1, "done");
+  const two = make("Two", 2, "canceled");
+  s.bb.storage.database().prepare("UPDATE task_plans SET approved_version=2, first_approved_version=2, approved_at=? WHERE task_id=?").run("2026-01-01T00:00:00.000Z", done.id);
+  const comment = s.store.tasks.createComment({ taskId: done.id, kind: "agent", authorName: "Agent", body: "a".repeat(5000) });
+  const before = new Map([done, canceled, open, one, two].map(task => [task.id, plans.capture(task.id)!]));
+  const full = join(await directory(), "full");
+  await exportProject(s.bb, s.store, s.project.id, full);
+  const compact = join(await directory(), "compact");
+  const result = await s.harness.runCli(["export", "--out", compact, "--project", s.project.prefix, "--compact-plan-versions", "--task-record-headroom", "--json"]);
+  expect(result.exitCode, result.stderr).toBe(0);
+  expect(JSON.parse(result.stdout).taskRecordHeadroom.projection).toBe("compacted");
+  const archive = await readProjectArchive(s.bb, undefined, compact);
+  const fullArchive = await readProjectArchive(s.bb, undefined, full);
+  expect(archive.manifest.version).toBe(fullArchive.manifest.version);
+  const record = (id: string) => archive.records.find(r => r.task.id === id)!;
+  for (const task of [done, canceled, open, one, two]) {
+    const original = before.get(task.id)!;
+    const projected = record(task.id).plan!;
+    const retained = task.id === done.id ? [1, 2, 6, 7] : task.id === canceled.id ? [1, 5, 6] : original.versions.map(v => v.version);
+    expect(projected.versions).toEqual(original.versions.map(v => retained.includes(v.version) ? v : { ...v, body: `[compacted plan version: v${v.version}, originalBytes=${Buffer.byteLength(v.body)}, sha256=${createHash("sha256").update(v.body).digest("hex")}]` }));
+    expect(plans.capture(task.id)).toEqual(original);
+    expect({ ...projected, versions: original.versions }).toEqual(fullArchive.records.find(r => r.task.id === task.id)!.plan);
+  }
+  expect((await readFile(join(compact, "tasks", `${done.id}.json`))).length).toBeLessThan((await readFile(join(full, "tasks", `${done.id}.json`))).length);
+  expect(record(done.id).comments.find(c => c.id === comment.id)!.body).toBe(comment.body);
+  const both = join(await directory(), "both");
+  const combined = await s.harness.runCli(["export", "--out", both, "--project", s.project.prefix, "--compact-plan-versions", "--compact-agent-comments"]);
+  expect(combined.exitCode, combined.stderr).toBe(0);
+  const combinedArchive = await readProjectArchive(s.bb, undefined, both);
+  const combinedRecord = combinedArchive.records.find(r => r.task.id === done.id)!;
+  expect(combinedRecord.plan).toEqual(record(done.id).plan);
+  expect(combinedRecord.comments.find(c => c.id === comment.id)!.body).toContain("[compacted agent comment:");
+  const target = setup();
+  await importProject(target.bb, target.store, both, false);
+  expect(createPlanStore(target.bb.storage.database(), target.store.tasks).capture(done.id)!.versions).toEqual(combinedRecord.plan!.versions);
+  const again = join(await directory(), "again");
+  await exportProject(target.bb, target.store, s.project.id, again, undefined, { compactPlanVersions: true });
+  const repeated = await readProjectArchive(target.bb, undefined, again);
+  expect(repeated.records.find(r => r.task.id === done.id)!.plan!.versions).toEqual(combinedRecord.plan!.versions);
+});

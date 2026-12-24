@@ -12,6 +12,7 @@ const SCAN = /['"`](backlog|todo|in_progress|in_review|done|canceled)['"`]/;
 
 /** file → [line pattern, reason]. A line is allowed when a pattern of its file matches it. */
 const ALLOWED: Record<string, Array<[RegExp, string]>> = {
+  "archive/storage.ts": [[/record\.task\.status !== "done" && record\.task\.status !== "canceled"/, "opt-in plan export projection explicitly applies to these status ids"]],
   "active-limit/resolution/checks.ts": [[/const OPEN_ATTEMPT =/, "historical Staffing attempt states, not task statuses"]],
   "shared/status-roles.ts": [[/./, "the defaults of the roles a project leaves out: the one place that names the ids"]],
   "shared/statuses.ts": [[/./, "the default project statuses, their icons and the display fallbacks by id"]],

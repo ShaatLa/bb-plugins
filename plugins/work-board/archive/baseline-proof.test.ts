@@ -6,6 +6,7 @@ import { dirname, join, relative } from "node:path";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { expect, it, vi } from "vitest";
 import { createStore } from "../api";
+import { createPlanStore } from "../plans/store";
 import { exportProject } from ".";
 import { readDod, setDodChecked } from "../dod/store";
 import { registerAttachments, saveAttachmentFromBytes } from "../attachments";
@@ -28,6 +29,10 @@ it("keeps pinned-base bytes and versions without simple Definition of done", asy
     const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
     const task = store.tasks.createTask({ projectId: project.id, title: "Large", description: "x".repeat(1024 * 1024 + 8) });
     store.tasks.createComment({ taskId: task.id, kind: "user", authorName: "Owner", body: "Proof" });
+    store.tasks.updateProject(project.id, { planning: "optional" });
+    const plans = createPlanStore(bb.storage.database(), store.tasks);
+    for (let i = 0; i < 5; i++) plans.save({ taskId: task.id, op: "replace", baseVersion: i, body: `# Plan ${i + 1}\n\nExample`, summary: `Version ${i + 1}`, author: { kind: "person", threadId: null, name: "Owner" } });
+    store.tasks.updateTask(task.id, { status: "done" });
     const hashes = async (base: string) => { const result: Record<string, string> = {}; const walk = async (dir: string) => { for (const entry of await readdir(dir, { withFileTypes: true })) { const path = join(dir, entry.name); if (entry.isDirectory()) await walk(path); else result[relative(base, path).replace(task.id, "TASK")] = createHash("sha256").update(await readFile(path)).digest("hex"); } }; await walk(base); return result; };
     await exportProject(bb, store, project.id, join(root, "ordinary"));
     await exportProject(bb, store, project.id, join(root, "paged"), undefined, { pageLargeTaskRecords: true });
@@ -51,6 +56,6 @@ it("keeps pinned-base bytes and versions without simple Definition of done", asy
 });
 // Project manifests omit the retired local settings; task bytes remain pinned.
 const BASELINE = {
-  ordinary: { "project.json": "cdf264c49ebf424266dd667cc39affc49e06ffe144bde35b45a9959fdcaa6527", "tasks/TASK.json": "b8e91bafe296f6644c8ecfd0ae4f82e45ca3522e14ab78ee0c611f672162098d" },
-  paged: { "project.json": "863e907beb79f6487902856a1f2cecc97c8624fa2ebd8f9c0920cf8ce73dc14f", "task-pages/TASK/1.part": "a5437af44084f6330962305355f7dbe987b7e52628c885fb4701975fc8bcef76", "task-pages/TASK/2.part": "7212001c164a5b27413bfb6395f84317f458bfe996bdf555815a89323897103b", "tasks/TASK.json": "c69b0e322f1522d3cf64ac7a6415a3d6c34df3d201094f5ff85e76912fa98182" },
+  ordinary: { "project.json": "e4bade27d325b639b8fd8fb443046577d99f2ea1b8f70d541a22449bbc4ba365", "tasks/TASK.json": "55dc769c9fa4e85f328874fbe164455c245762b1aab1a649050571a462f613d3" },
+  paged: { "project.json": "16e543c1bfb0ce0d4733e122ea0d5604d4c10087c60aa4180db91e92ffe82d76", "task-pages/TASK/1.part": "a5437af44084f6330962305355f7dbe987b7e52628c885fb4701975fc8bcef76", "task-pages/TASK/2.part": "645151f6811faa84c46eef1a9d5db4129e146a8445b2ce60dcc838c27ff8662f", "tasks/TASK.json": "f5e6c9079c302e84ff19d1c7f08265fb74b98f9914403a9886a7c843aaf3974c" },
 };

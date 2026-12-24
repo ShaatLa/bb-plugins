@@ -83,7 +83,7 @@ export function captureProject(
   bb: BbPluginApi,
   store: TasksApiStore,
   projectId: string,
-  options: { compactAutoPauseComments?: boolean; compactAgentComments?: boolean; compactReviewComments?: boolean } = {},
+  options: { compactAutoPauseComments?: boolean; compactAgentComments?: boolean; compactReviewComments?: boolean; compactPlanVersions?: boolean } = {},
 ) {
   return store.transaction(() => {
     const structured = createStructuredStore(bb, store);
@@ -280,7 +280,20 @@ export function captureProject(
       try { assertNoSecretsInValue(record, "archive record"); }
       catch { throw new Error(`${record.task.key}: secret detected in archive record`); }
     }
-    return { manifest, records, omittedByTask };
+    const projected = options.compactPlanVersions ? records.map((record) => {
+      const plan = record.plan;
+      if (!plan || (record.task.status !== "done" && record.task.status !== "canceled")) return record;
+      const keep = new Set([1, plan.version, plan.version - 1, plan.approvedVersion]);
+      const versions = plan.versions.map((version) => {
+        if (keep.has(version.version)) return version;
+        const marker = /^\[compacted plan version: v([1-9]\d*), originalBytes=(0|[1-9]\d*), sha256=([a-f0-9]{64})\]$/.exec(version.body);
+        if (marker && Number(marker[1]) === version.version && Number.isSafeInteger(Number(marker[2]))) return version;
+        const bytes = Buffer.from(version.body, "utf8");
+        return { ...version, body: `[compacted plan version: v${version.version}, originalBytes=${bytes.length}, sha256=${sha256(bytes)}]` };
+      });
+      return { ...record, plan: { ...plan, versions } };
+    }) : records;
+    return { manifest, records: projected, omittedByTask };
   });
 }
 
