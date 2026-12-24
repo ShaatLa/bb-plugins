@@ -10,7 +10,7 @@ export const SERVICE_MAX = 64;
 export const LOCAL_MODEL_MAX = 16;
 export type PoolName = (typeof POOLS)[number];
 export type Priority = "urgent" | "high" | "normal";
-export const OBSERVER_EVENTS = ["warn", "expire", "revoke", "queue-wait", "gate-hold", "grant", "release", "transfer", "capacity", "unleased-load", "idle-lease", "avoidable-local", "clock-resync", "placement-digest"] as const;
+export const OBSERVER_EVENTS = ["warn", "expire", "revoke", "gate-hold", "grant", "release", "transfer", "capacity", "unleased-load", "idle-lease", "avoidable-local", "clock-resync", "placement-digest"] as const;
 export type ObserverEvent = (typeof OBSERVER_EVENTS)[number];
 export interface HostSettings {
   watchPolicy: "off" | "warn"; watchCores: number; watchWindowSeconds: number; idleLeaseMinutes: number;
@@ -35,8 +35,6 @@ export interface HostSettings {
   /** Own recipient per event kind; a kind without one goes to `observerThreadId`. Absent or empty = no routes. */
   observerEventThreads?: Partial<Record<ObserverEvent, string>>;
   observerEvents: ObserverEvent[];
-  observerQueueWaitMs: number;
-  observerGateHoldMs: number;
   portRange: { from: number; to: number };
   grantMode: "auto" | "manual";
   /** false on another bb machine from `remoteHosts`: its check is the latest probe reading (no streak), closed once older than a minute. */
@@ -56,9 +54,8 @@ export const DEFAULT_SETTINGS: Settings = {
   capacities: { heavy: 4, "local-model": 1, service: 8 },
   memFreeMinPct: 20, diskFreeMinGb: 20, loadMax: 18, gateSamples: 2, gateIntervalMs: 15_000,
   leaseTtlMs: 1_800_000, maxEstimateMs: 43_200_000, heartbeatIntervalMs: 600_000,
-  observerEvents: ["warn", "expire", "revoke", "queue-wait", "gate-hold", "unleased-load", "idle-lease", "clock-resync", "placement-digest"],
+  observerEvents: ["warn", "expire", "revoke", "gate-hold", "unleased-load", "idle-lease", "clock-resync", "placement-digest"],
   observerEventThreads: {},
-  observerQueueWaitMs: 1_200_000, observerGateHoldMs: 900_000,
   observerThreadId: null, portRange: { from: 41000, to: 41099 },
   grantMode: "auto", hosts: {},
 };
@@ -149,7 +146,7 @@ export interface SlotRequest {
   job: string; estMs: number; priority: Priority; createdAt: number;
   /** Origin machine for an explicitly targeted acquire; hostId is the physical target. */
   targetOriginHostId?: string;
-  queueWaitAlerted?: boolean; uses?: Use[]; autoRelease?: boolean; graceUntil?: number | null;
+  uses?: Use[]; autoRelease?: boolean; graceUntil?: number | null;
   /** The requesting thread's project when the request was accepted (plain requests: the run's own binding). */
   projectId?: string;
   /** local-model only: a registered device or `local` (this Mac) pins the request; absent takes the first free device, then this Mac. */
@@ -182,9 +179,9 @@ export interface GateReadings { memFreePct: number; load1: number; at: number }
 export interface GateState {
   latest: (GateReadings & { passed: boolean }) | null;
   streak: number; awayStreak: number; lastCountedAt: number | null;
-  failingSince?: number | null; holdAlerted?: boolean;
 }
 export interface PortLease { hostId: string; threadId: string; port: number; createdAt: number }
+/** `queue-wait` and `gate-hold` records come only from releases before 0.50.0; they stay readable. */
 export type AuditType = "request" | "grant" | "release" | "expire" | "warn" | "revoke" |
   "use-expired" | "use-dropped" | "unclaimed" | "transfer" | "gate" | "prioritize" | "capacity" | "port" | "port-release" | "queue-wait" | "gate-hold" | "observer" | "unleased-load" | "idle-lease" | "place" | "place-end" | "avoidable-local" | "clock-resync" | "placement-digest" | "local-override-ignored" | "docker-health" | "wrapper-refused" | "input" | "orphan" | "observer-delivery" | "disk-hold" | "disk-clear" | "disk-reclaim";
 export interface AuditEvent extends PlacementEvidence {
@@ -425,7 +422,7 @@ export interface ObserverView { threadId: string | null; title: string | null; e
 export type ObserverVia = "event-setting" | "general-observer";
 /** One copy sent to an observer recipient and how it ended; recorded where the message is sent. */
 export interface ObserverDelivery { event: ObserverEvent; recipient: string; via: ObserverVia; result: "sent" | "failed"; error?: string }
-export const SETTING_KEYS = ["heavyCapacity", "heavyCapacityWithModel", "remoteHostsWithModel", "deviceHosts", "modelHoldMinutes", "localModelCapacity", "memFreeMinPct", "diskFreeMinGb", "loadMax", "gateSamples", "gateIntervalSeconds", "leaseTtlMinutes", "maxEstimateMinutes", "heartbeatIntervalMinutes", "observerThreadId", "observerEventThreads", "observerEvents", "observerQueueWaitMinutes", "observerGateHoldMinutes", "portFrom", "portTo", "grantMode", "watchPolicy", "watchCores", "watchWindowSeconds", "idleLeaseMinutes", "remoteHosts", "machineTools", "heavyCapacityAway", "loadMaxAway", "remoteHostsAway", "remoteLoadMax", "remoteLoadMaxAway", "awayMinutes", "dockerClockSkewLimitMs", "dockerClockResync", "serviceCapacity", "inputTransport", "inputRoots"] as const;
+export const SETTING_KEYS = ["heavyCapacity", "heavyCapacityWithModel", "remoteHostsWithModel", "deviceHosts", "modelHoldMinutes", "localModelCapacity", "memFreeMinPct", "diskFreeMinGb", "loadMax", "gateSamples", "gateIntervalSeconds", "leaseTtlMinutes", "maxEstimateMinutes", "heartbeatIntervalMinutes", "observerThreadId", "observerEventThreads", "observerEvents", "portFrom", "portTo", "grantMode", "watchPolicy", "watchCores", "watchWindowSeconds", "idleLeaseMinutes", "remoteHosts", "machineTools", "heavyCapacityAway", "loadMaxAway", "remoteHostsAway", "remoteLoadMax", "remoteLoadMaxAway", "awayMinutes", "dockerClockSkewLimitMs", "dockerClockResync", "serviceCapacity", "inputTransport", "inputRoots"] as const;
 export type SettingKey = (typeof SETTING_KEYS)[number];
 export type SettingValues = Record<SettingKey, number | string>;
 export interface SettingsFormView { /** With `callerThreadId` from a thread on the BB server host: where BB keeps that thread storage (data folder, thread-storage, thread), for the wrapper to bind its export folder to. */ threadStorage?: string; values: SettingValues; defaults: SettingValues; maxima: Partial<Record<SettingKey, number>>; setKeys: SettingKey[]; cores: number; heavyDefault: number; hosts?: { id: string; name: string | null; connected: boolean }[] }

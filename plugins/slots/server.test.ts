@@ -235,23 +235,33 @@ it("renders short human CLI output while preserving JSON envelopes", async () =>
 
 it("validates and parses comma-separated observer settings, including empty and whitespace", async () => {
   const h = await setup();
-  await h.configure({ observerEvents: " grant, warn,grant ", observerQueueWaitMinutes: 3, observerGateHoldMinutes: 2 });
-  expect((await h.view()).hostSettings.local).toMatchObject({ observerEvents: ["grant", "warn"], observerQueueWaitMs: 180000, observerGateHoldMs: 120000 });
+  await h.configure({ observerEvents: " grant, warn,grant " });
+  expect((await h.view()).hostSettings.local).toMatchObject({ observerEvents: ["grant", "warn"] });
   await expect(h.configure({ observerEvents: "warn,unknown" })).rejects.toThrow();
   await expect(h.configure({ observerEvents: "warn," })).rejects.toThrow();
-  await expect(h.configure({ observerGateHoldMinutes: 0 })).rejects.toThrow();
-  await expect(h.configure({ observerQueueWaitMinutes: -1 })).rejects.toThrow();
+  await expect(h.configure({ observerEvents: "queue-wait" })).rejects.toThrow();
   await h.configure({ observerEvents: " " });
   expect((await h.view()).hostSettings.local.observerEvents).toEqual([]);
 });
-it("loads 0.1.0 state with default alert flags and retains leases, ports and queues", async () => {
+it("starts with settings that still name the removed notices and keeps the other events and recipients", async () => {
+  const h = await setup(undefined, undefined, { observerThreadId: "b", observerEvents: "warn,queue-wait,gate-hold", observerEventThreads: "queue-wait=gone,gate-hold=b", observerQueueWaitMinutes: 20, observerGateHoldMinutes: 15 });
+  const view = await h.view();
+  expect(view.hostSettings.local).toMatchObject({ observerThreadId: "b", observerEvents: ["warn", "gate-hold"], observerEventThreads: { "gate-hold": "b" } });
+  expect(view.settingsWarnings).toEqual([]);
+  await h.configure({ loadMax: 10 });
+  expect(JSON.parse(await readFile(join(h.path, "config.json"), "utf8")).values).toEqual({ observerThreadId: "b", observerEvents: "warn,gate-hold", observerEventThreads: "gate-hold=b", loadMax: 10 });
+});
+it("loads state and audit records written by earlier releases and retains leases, ports and queues", async () => {
   const h = await setup(); await h.grant(); await h.request("b"); await h.invoke("port", { threadId: "a", hostId: "local" });
   const saved = JSON.parse(await readFile(join(h.path, "state.json"), "utf8"));
-  for (const request of saved.requests) delete request.queueWaitAlerted;
-  for (const host of Object.values(saved.hosts) as any[]) { delete host.gate.failingSince; delete host.gate.holdAlerted; }
+  for (const request of saved.requests) request.queueWaitAlerted = true;
+  for (const host of Object.values(saved.hosts) as any[]) Object.assign(host.gate, { failingSince: 1, holdAlerted: true });
+  const old = ["queue-wait", "gate-hold"].map((type, i) => ({ seq: saved.nextAuditSeq + i, at: h.runtime.now(), type, hostId: "local" }));
+  saved.audit.push(...old); saved.nextAuditSeq += old.length;
   const parsed = stateSchema.parse(saved);
-  expect(parsed.requests[0].queueWaitAlerted).toBe(false);
-  expect(parsed.hosts.local.gate).toMatchObject({ failingSince: null, holdAlerted: false });
+  expect(parsed.requests[0]).not.toHaveProperty("queueWaitAlerted");
+  expect(parsed.hosts.local.gate).not.toHaveProperty("failingSince");
+  expect(parsed.audit.slice(-2).map(e => e.type)).toEqual(["queue-wait", "gate-hold"]);
   await writeFile(join(h.path, "state.json"), JSON.stringify(saved));
   const restored = await setup(h.path); const view = await restored.view();
   expect(view.pools[0].leases).toHaveLength(1); expect(view.pools[0].queue).toHaveLength(1); expect(view.ports).toHaveLength(1);
@@ -399,18 +409,12 @@ it("clamps saved values on smaller machines and surfaces warnings without rewrit
   expect(await invoke("status", {})).toMatchObject({ ok: true, data: { settingsWarnings: [], hostSettings: { local: { loadMax: 18, capacities: { heavy: 12 } } } } });
 });
 
-it("uses the resolved limit in gate CLI and observer hold messages", async () => {
+it("uses the resolved limit in the gate CLI", async () => {
   const h = await setup(undefined, { cores: 6, totalMemory: 64 * 1024 ** 3 });
-  await h.configure({ observerThreadId: "b", observerGateHoldMinutes: 1 });
   h.metrics.mockResolvedValue({ memFreePct: 75, load1: 25 });
   await h.request();
   const gate = await h.harness.behavior.runCli(["gate"], { threadId: "a" });
   expect(gate.stdout).toContain("(max 6)");
-  h.advance(60000);
-  const service = h.harness.behavior.runService("sampler");
-  try {
-    await vi.waitFor(() => expect(h.send).toHaveBeenCalledWith(expect.objectContaining({ threadId: "b", input: [expect.objectContaining({ text: expect.stringContaining("(max 6.0)") })] })));
-  } finally { service.controller.abort(); await service.done; }
 });
 
 it("settings RPC validates before saving, unsets defaults, and validates observer targets", async () => {
@@ -2832,7 +2836,7 @@ describe("per-event observer recipients", () => {
       () => h.invoke("observer", { event: "warn", eventThread: "c" }),
       () => h.invoke("settingsWrite", { values: { observerEventThreads: "warn=c,expire=d" } }),
       () => h.invoke("observer", { toThreadId: "d" }),
-      () => h.configure({ observerEvents: "warn,expire", observerQueueWaitMinutes: 5 }),
+      () => h.configure({ observerEvents: "warn,expire" }),
       () => h.harness.behavior.emitThreadEvent("thread.archived", { thread: h.threads.get("c")! }),
       () => h.invoke("observer", { event: "expire", eventThread: "none" }),
       () => h.harness.behavior.runCli(["config", "unset", "observerEventThreads"]),
@@ -2910,7 +2914,7 @@ describe("per-event observer recipients", () => {
   });
 
   describe("every rollout kind reaches its route through the real event", () => {
-    const KINDS = ["warn", "expire", "revoke", "queue-wait", "gate-hold", "idle-lease", "clock-resync"] as const;
+    const KINDS = ["warn", "expire", "revoke", "gate-hold", "idle-lease", "clock-resync"] as const;
     it.each(KINDS)("%s", async kind => {
       const cwd = await realpath(process.cwd());
       const h: Awaited<ReturnType<typeof setup>> = await setup(undefined, undefined, kind === "idle-lease" ? { watchWindowSeconds: 60, idleLeaseMinutes: 10 } : undefined, kind === "idle-lease" ? {
@@ -2927,12 +2931,9 @@ describe("per-event observer recipients", () => {
       } else if (kind === "revoke") {
         const lease = await h.grant("a");
         expect(await h.invoke("revoke", { leaseId: lease.id, reason: "test" })).toMatchObject({ ok: true });
-      } else if (kind === "queue-wait" || kind === "gate-hold") {
-        await h.configure({ observerQueueWaitMinutes: 1, observerGateHoldMinutes: 1 });
-        h.metrics.mockResolvedValue({ memFreePct: 5, load1: 99 });
+      } else if (kind === "gate-hold") {
+        h.metrics.mockResolvedValue({ memFreePct: 75, load1: 1, diskFreeBytes: 1e9 });
         await h.request("a");
-        await h.samplerPass(async () => h.metrics.mock.calls.length > 0);
-        h.advance(120_000);
         await h.samplerPass(delivered);
       } else if (kind === "idle-lease") {
         await h.grant("a");

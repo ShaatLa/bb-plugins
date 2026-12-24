@@ -16,7 +16,7 @@ function harness(overrides: Partial<Settings> = {}) {
   const lease = (threadId = "owner") => { send({ type: "request", threadId, hostId: "h", pool: "heavy", job: "suite", estMs: minute }); open(); return state.leases.find(l => l.ownerThreadId === threadId)!; };
   return { send, sample, open, usage, lease, settings, get state() { return state; }, get now() { return now; }, set now(n: number) { now = n; } };
 }
-const ROLLOUT_KINDS = ["warn", "expire", "revoke", "queue-wait", "gate-hold", "idle-lease", "clock-resync"] as const;
+const ROLLOUT_KINDS = ["warn", "expire", "revoke", "gate-hold", "idle-lease", "clock-resync"] as const;
 
 describe("observer recipient choice", () => {
   const base = (over: Partial<Settings> = {}) => ({ ...structuredClone(DEFAULT_SETTINGS), ...over });
@@ -28,7 +28,7 @@ describe("observer recipient choice", () => {
     expect(observerRecipient(base({ observerEventThreads: { warn: "thr_a" } }), "expire")).toBeNull();
     expect(observerRecipient(base({ observerEventThreads: { warn: "thr_a" } }), "warn")).toEqual({ threadId: "thr_a", via: "event-setting" });
   });
-  it("sends the seven rollout kinds to the project manager and the other two to the general observer", () => {
+  it("sends the six rollout kinds to the project manager and the other two to the general observer", () => {
     const settings = base({ observerThreadId: "general", observerEventThreads: Object.fromEntries(ROLLOUT_KINDS.map(event => [event, "thr_routed"])) });
     for (const event of ROLLOUT_KINDS) expect(observerRecipient(settings, event)).toEqual({ threadId: "thr_routed", via: "event-setting" });
     for (const event of ["unleased-load", "placement-digest"] as const) expect(observerRecipient(settings, event)).toEqual({ threadId: "general", via: "general-observer" });
@@ -109,14 +109,6 @@ describe("observer copies in the engine", () => {
     expect(summary(h.send({ type: "tick" }), "warn")).toEqual(["warn:owner"]);
     h.now = lease.expiresAt;
     expect(summary(h.send({ type: "tick" }), "expire").sort()).toEqual(["expire:owner", "expire:thr_b:event-setting"]);
-  });
-  it("sends queue-wait and gate-hold to the kind's route", () => {
-    const h = harness({ observerThreadId: "general", grantMode: "manual", observerEventThreads: { "queue-wait": "thr_q", "gate-hold": "thr_g" } });
-    h.sample(10, 30); h.send({ type: "request", threadId: "a", hostId: "h", pool: "heavy", job: "suite", estMs: minute });
-    h.now = 20 * minute; h.sample(9, 40);
-    const tick = h.send({ type: "tick" });
-    expect(summary(tick, "queue-wait")).toEqual(expect.arrayContaining(["queue-wait:thr_q:event-setting"]));
-    expect(summary(tick, "gate-hold")).toEqual(["gate-hold:thr_g:event-setting"]);
   });
   it("sends idle-lease through the same choice", () => {
     const h = harness({ observerThreadId: "general", observerEventThreads: { "idle-lease": "thr_i" } });

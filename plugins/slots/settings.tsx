@@ -15,8 +15,7 @@ export const EVENTS = [
   ["warn", "Expiry warning", "An idle lease is approaching expiry."],
   ["expire", "Lease expired", "A lease expired and its slot was freed."],
   ["revoke", "Lease revoked", "A manager revoked a lease."],
-  ["queue-wait", "Request waiting too long", "Queued work has exceeded the wait threshold."],
-  ["gate-hold", "Machine busy too long", "The machine check has failed for too long. Also: a machine's free disk fell below the minimum, and when it recovered."],
+  ["gate-hold", "Disk space", "When a machine's free disk fell below the minimum, and when it recovered."],
   ["grant", "Slot granted", "A thread received a slot."],
   ["release", "Slot released", "A thread freed its slot."],
   ["transfer", "Slot transferred", "A lease changed holders."],
@@ -227,14 +226,11 @@ export function SlotsSettings() {
           {observer ? <Button variant="link" className="h-auto min-w-0 max-w-full whitespace-normal p-0 text-left [overflow-wrap:anywhere]" onClick={() => navigate.toThread(observer)}>{observerTitle}{observerProject ? ` · ${observerProject}` : ""}</Button> : <span className="text-sm text-muted-foreground">None</span>}
           <Button size="sm" variant="outline" data-setting="observerThreadId" aria-invalid={fieldErrors.observerThreadId ? true : undefined} aria-describedby={fieldErrors.observerThreadId ? "observerThreadId-error" : undefined} onClick={() => setPicking(true)}>Choose thread…</Button>{observer && <Button size="sm" variant="ghost" onClick={() => apply("observerThreadId", "")}>Clear</Button>}
         </Row>
-        <Nested title={`Events · ${selected.length} of ${events.length} on`}>{events.map(([event, label, explanation]) => [
+        <Nested title={`Events · ${selected.length} of ${events.length} on`}>{events.map(([event, label, explanation]) =>
           <Row key={event} label={label} description={explanation} error={fieldErrors[`observerEvents:${event}`]} errorId={`observerEvents-${event}-error`}>
             <Switch data-setting="observerEvents" aria-label={label} aria-invalid={fieldErrors[`observerEvents:${event}`] ? true : undefined} aria-describedby={fieldErrors[`observerEvents:${event}`] ? `observerEvents-${event}-error` : undefined} checked={selected.includes(event)}
               onCheckedChange={checked => apply("observerEvents", (checked ? [...selected, event] : selected.filter(item => item !== event)).join(","), `observerEvents:${event}`)} />
-          </Row>,
-          event === "queue-wait" && number("observerQueueWaitMinutes", "Request wait threshold (minutes)", 1, 10080),
-          event === "gate-hold" && number("observerGateHoldMinutes", "Machine busy threshold (minutes)", 1, 10080),
-        ])}</Nested>
+          </Row>)}</Nested>
       </Collapsible>
       <SettingsSection title="Leases" description="How long a slot is held, how often a holder must check in, and who grants.">
         <SettingsRowList>

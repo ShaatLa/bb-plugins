@@ -133,8 +133,6 @@ export function activityLine(event: AuditEvent, view: StatusView): ActivityLine 
     case "revoke": return warn(`${title}'s place for ${what} was taken back by the manager`);
     case "idle-lease": return warn(`${title} is holding a place for heavy work without using it`);
     case "unleased-load": return warn(`${where} is busy with heavy work that nobody booked`);
-    case "queue-wait": return warn(`${title} has been waiting a long time for room for ${what}`);
-    case "gate-hold": return warn(`${where} has been too busy to start heavy work for a while`);
     case "clock-resync": { const result = event.clock?.result; return result && result in CLOCK_WARNING ? warn(where + CLOCK_WARNING[result as keyof typeof CLOCK_WARNING]) : undefined; }
     default: return undefined;
   }

@@ -34,8 +34,6 @@ export function validateSettings(settings: Settings): string | null {
     (s.observerThreadId === null || text(s.observerThreadId)) &&
     Array.isArray(s.observerEvents) && s.observerEvents.every(e => OBSERVER_EVENTS.includes(e)) &&
     (s.observerEventThreads === undefined || (typeof s.observerEventThreads === "object" && s.observerEventThreads !== null && Object.entries(s.observerEventThreads).every(([event, id]) => OBSERVER_EVENTS.includes(event as ObserverEvent) && text(id)))) &&
-    Number.isSafeInteger(s.observerQueueWaitMs) && s.observerQueueWaitMs > 0 &&
-    Number.isSafeInteger(s.observerGateHoldMs) && s.observerGateHoldMs > 0 &&
     ["off", "warn"].includes(s.watchPolicy) && Number.isFinite(s.watchCores) && s.watchCores >= 1 &&
     Number.isInteger(s.watchWindowSeconds) && s.watchWindowSeconds >= 60 && s.watchWindowSeconds <= 900 &&
     Number.isInteger(s.idleLeaseMinutes) && s.idleLeaseMinutes >= 10 && s.idleLeaseMinutes <= 240 &&
@@ -64,7 +62,7 @@ const rank = { urgent: 0, high: 1, normal: 2 };
 const sorted = (state: State) => state.requests.map((request, index) => ({ request, index }))
   .sort((a, b) => rank[a.request.priority] - rank[b.request.priority] ||
     a.request.createdAt - b.request.createdAt || a.index - b.index).map(x => x.request);
-const emptyGate = (): GateState => ({ latest: null, streak: 0, awayStreak: 0, lastCountedAt: null, failingSince: null, holdAlerted: false });
+const emptyGate = (): GateState => ({ latest: null, streak: 0, awayStreak: 0, lastCountedAt: null });
 const modelHost = (hostId: string, device: string | undefined, settings: Settings): string | undefined =>
   device === undefined ? hostId : settings.deviceHosts && Object.hasOwn(settings.deviceHosts, device) ? settings.deviceHosts[device] : undefined;
 const modelCandidates = (state: State, request: { hostId: string; device?: string }) =>
@@ -772,8 +770,6 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
       const passed = input.memFreePct >= settings.memFreeMinPct && input.load1 < (ctx.away && Object.hasOwn(ctx.away.samples, input.hostId) ? settings.loadMaxAway ?? settings.loadMax : settings.loadMax);
       gate.latest = { ...readings, passed };
       audit("gate", { hostId: input.hostId, readings });
-      if (passed) { gate.failingSince = null; gate.holdAlerted = false; }
-      else gate.failingSince ??= input.at;
       // `streak` counts only samples under the normal limit; `awayStreak` those under the limit in force (the away one with this tick's away reading), so an away pass never counts toward the normal gate.
       if (!(input.memFreePct >= settings.memFreeMinPct && input.load1 < settings.loadMax)) gate.streak = 0;
       if (!passed) reset(input.hostId);
@@ -1026,37 +1022,6 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
         }
       }
       schedule();
-      for (const request of sorted(state)) {
-        const settings = settingsFor(ctx.settings, request.hostId);
-        if (request.queueWaitAlerted || ctx.now - request.createdAt < settings.observerQueueWaitMs) continue;
-        request.queueWaitAlerted = true;
-        const reasons: string[] = [];
-        const devices = candidates(request);
-        if (group(request) !== undefined && !registered(request.hostId).includes(request.device!)) reasons.push("device not registered");
-        else if (!devices.length) reasons.push("no connected machine lists the tools");
-        else if (devices.every(c => state.leases.filter(l => same(l, c.hostId, request.pool, c.device)).length >= capacityFor(state, c.hostId, request.pool, ctx.settings, c.device))) reasons.push("no free slot");
-        if (devices.some(c => c.hostId === request.hostId && c.device === undefined) && !poolGateOpen(host(request.hostId).gate, settings, request.pool, false, ctx.now)) reasons.push("gate not open");
-        if (request.pool === "heavy" && devices.some(c => diskHeld(state.hosts[c.hostId]))) reasons.push("disk space low");
-        if (settings.grantMode === "manual") reasons.push("manual grant mode");
-        const specific = specificWaits(state, ctx, request);
-        // A missing tool is the whole story: a free slot or an open gate would not start the request.
-        if (request.pool === "heavy" && specific.length) reasons.splice(0, reasons.length, ...specific);
-        else reasons.push(...specific);
-        const position = sorted(state).filter(r => same(r, request.hostId, request.pool, group(request))).findIndex(r => r.id === request.id) + 1;
-        const message = `Request ${request.id} by ${request.threadId} on ${request.hostId}, ${request.pool}: ${request.job}; estimate ${minutes(request.estMs)}, waiting ${minutes(ctx.now - request.createdAt)}, position ${position}: ${reasons.join(" / ")}.`;
-        audit("queue-wait", { hostId: request.hostId, pool: request.pool, threadId: request.threadId, requestId: request.id, reason: message });
-        observer(request.hostId, "queue-wait", { title: "Request waiting too long", lines: [{ value: request.job }, { label: "Request", value: `\`${request.id}\` · ${request.pool} · \`${request.hostId}\`` }, { label: "Thread", value: `\`${request.threadId}\`` }, { label: "Queue", value: `estimate ${minutes(request.estMs)}, waiting ${minutes(ctx.now - request.createdAt)}, position ${position}` }, { label: "Reasons", value: reasons.join(" / ") }] });
-      }
-      for (const [hostId, { gate }] of Object.entries(state.hosts)) {
-        const settings = settingsFor(ctx.settings, hostId);
-        if (gate.latest?.passed !== false || gate.failingSince == null || gate.holdAlerted ||
-            ctx.now - gate.failingSince < settings.observerGateHoldMs || !state.requests.some(r => r.hostId === hostId && group(r) === undefined && !poolGateOpen(gate, settings, r.pool, false, ctx.now))) continue;
-        gate.holdAlerted = true;
-        const { memFreePct, load1, at } = gate.latest;
-        const message = `Gate on ${hostId} failing for ${minutes(ctx.now - gate.failingSince)}: memory free ${memFreePct.toFixed(0)}% (min ${settings.memFreeMinPct.toFixed(0)}%), load ${load1.toFixed(1)} (max ${settings.loadMax.toFixed(1)}), sampled ${new Date(at).toISOString().slice(11, 16)}Z.`;
-        audit("gate-hold", { hostId, readings: { memFreePct, load1, at }, reason: message });
-        observer(hostId, "gate-hold", { title: "Machine busy too long", lines: [{ value: `Gate failing for ${minutes(ctx.now - gate.failingSince)}.` }, { label: "Host", value: `\`${hostId}\`` }, { label: "Memory free", value: `${memFreePct.toFixed(0)}% (min ${settings.memFreeMinPct.toFixed(0)}%)` }, { label: "Load", value: `${load1.toFixed(1)} (max ${settings.loadMax.toFixed(1)})` }] });
-      }
       break;
     }
     case "observer": {

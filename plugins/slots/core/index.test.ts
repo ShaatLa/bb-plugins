@@ -581,49 +581,13 @@ it("empty filter preserves holder messages and suppresses every observer event",
   expect(observerCopies(h.send({ type: "tick" }))).toEqual([]);
   expect(observerCopies(h.send({ type: "setCapacity", hostId: "h", pool: "heavy", capacity: 0 }))).toEqual([]);
 });
-it.each(["gate", "capacity", "manual"])("queue-wait alerts once at the threshold across restore: %s", blocker => {
+it.each(["gate", "capacity", "manual"])("sends no notice for a request that waits long: %s", blocker => {
   const h = harness({ observerThreadId: "manager", grantMode: blocker === "manual" ? "manual" : "auto",
     capacities: { heavy: blocker === "capacity" ? 0 : 4, "local-model": 1 } });
-  h.request("a"); h.request("b", "urgent");
-  if (blocker !== "gate") h.open();
-  h.now = 20 * minute - 1; expect(observerCopies(h.send({ type: "tick" }), "queue-wait")).toEqual([]);
-  h.now++; const result = h.send({ type: "tick" });
-  const copies = observerCopies(result, "queue-wait"); expect(copies).toHaveLength(2);
-  expect(rendered(copies[1])).toContain("position 2");
-  expect(rendered(copies[1])).toContain("a tests\n");
-  expect(rendered(copies[1])).toContain("estimate 1m, waiting 20m");
-  expect(rendered(copies[1])).toContain(blocker === "gate" ? "gate not open" : blocker === "capacity" ? "no free slot" : "manual grant mode");
-  h.send({ type: "restored" }); h.now += minute;
-  expect(observerCopies(h.send({ type: "tick" }), "queue-wait")).toEqual([]);
-});
-it("gate-hold alerts only while queued, persists per hold, re-arms on any pass and carries latest readings", () => {
-  const h = harness({ observerThreadId: "manager", grantMode: "manual" });
-  h.sample(10, 30); h.now = 15 * minute;
-  expect(observerCopies(h.send({ type: "tick" }), "gate-hold")).toEqual([]);
-  h.request("a"); h.now -= 1;
-  expect(observerCopies(h.send({ type: "tick" }), "gate-hold")).toEqual([]);
-  h.now++; h.sample(9, 40);
-  const first = h.send({ type: "tick" }); expect(observerCopies(first, "gate-hold")).toHaveLength(1);
-  expect(first.state.audit.at(-1)).toMatchObject({ type: "gate-hold", readings: { memFreePct: 9, load1: 40, at: h.now }, reason: expect.stringContaining("min 20%") });
-  expect(rendered(observerCopies(first, "gate-hold")[0])).toContain("max 18");
-  h.send({ type: "restored" }); h.now += minute;
-  expect(observerCopies(h.send({ type: "tick" }), "gate-hold")).toEqual([]);
-  h.sample(50, 1); expect(h.state.hosts.h.gate.failingSince).toBeNull();
-  h.sample(0, 50); const start = h.now;
-  expect(h.state.hosts.h.gate.failingSince).toBe(start);
-  h.now += 15 * minute; expect(observerCopies(h.send({ type: "tick" }), "gate-hold")).toHaveLength(1);
-});
-
-it("rounds observer durations and gate readings for human messages", () => {
-  const h = harness({ observerThreadId: "manager", grantMode: "manual" });
-  h.send({ type: "request", hostId: "h", threadId: "a", pool: "heavy", job: "long tests", estMs: (65 * minute + 6000) });
-  h.sample(9.4, 40.1234); h.now = 20 * minute + 2000;
-  const first = h.send({ type: "tick" });
-  expect(rendered(observerCopies(first, "queue-wait")[0])).toContain("estimate 1h 5m, waiting 20m");
-  expect(rendered(observerCopies(first, "gate-hold")[0])).toContain("Memory free: 9% (min 20%)\n- Load: 40.1 (max 18.0)");
-  expect(rendered(observerCopies(first, "gate-hold")[0])).not.toContain("Sampled:");
-  h.sample(50, 1); h.sample(9.4, 40.1234); h.now += (65 * minute + 6000);
-  expect(rendered(observerCopies(h.send({ type: "tick" }), "gate-hold")[0])).toContain("failing for 1h 5m");
+  h.sample(10, 30); h.request("a");
+  h.now = 60 * minute; h.sample(9, 40);
+  expect(h.send({ type: "tick" }).effects.filter(e => e.type === "notify")).toEqual([]);
+  expect(h.state.requests).toHaveLength(1);
 });
 
 it("tracks independent uses through grant, renewal, completion and grace", () => {
@@ -1716,12 +1680,7 @@ describe("tools no machine of the request lists", () => {
     const ask = (threadId: string, needs: string[], extra: Record<string, unknown> = {}) =>
       h.send({ type: "acquire", threadId, hostId: "h", pool: "heavy", job: "browser", estMs: minute, needs, ...extra } as Input).result;
     const waits = () => statusSnapshot(h.state, { now: h.now, settings: h.settings }, ["h", "m"]).pools.flatMap(p => p.queue);
-    const notice = () => {
-      h.now += 20 * minute;
-      for (const use of h.state.requests.flatMap(r => r.uses ?? [])) use.expiresAt = h.now + minute;
-      return rendered(observerCopies(h.send({ type: "tick" }), "queue-wait")[0]);
-    };
-    return { h, ask, waits, notice };
+    return { h, ask, waits };
   };
   const refusal = (missing: string) => ({ ok: false, error: { code: "invalid-input", message: `Missing tool ${missing}: not listed in the machineTools setting` } });
 
@@ -1735,29 +1694,25 @@ describe("tools no machine of the request lists", () => {
   });
 
   it("queues while an offline machine lists the tools, and never grants a machine that does not", () => {
-    const { h, ask, waits, notice } = setup(["node"]);
+    const { h, ask, waits } = setup(["node"]);
     expect(ask("a", ["playwright"], { place: "auto" })).toMatchObject({ ok: true, data: { kind: "queued" } });
     expect(ask("b", ["playwright"], { targetHostId: "m" })).toMatchObject({ ok: true, data: { kind: "queued" } });
     h.open();
     expect(h.state.leases).toEqual([]);
     expect(h.send({ type: "grant", requestId: h.state.requests[0].id }).result).toMatchObject({ ok: false, error: { code: "capacity" } });
     expect(waits().map(r => r.blocked)).toEqual([undefined, undefined]);
-    expect(notice()).toContain("no connected machine lists the tools");
     h.settings.hosts.m.connected = true;
     h.settings.hosts.m.capacities.heavy = 2;
     h.sample(50, 1, "m");
     expect(h.state.leases.map(l => l.hostId)).toEqual(["m", "m"]);
   });
 
-  it("names the tool in status and in the queue-wait notice of a pinned run after the list changed", () => {
-    const { h, ask, waits, notice } = setup(["node"]);
+  it("names the tool in status for a pinned run after the list changed", () => {
+    const { h, ask, waits } = setup(["node"]);
     expect(ask("a", ["node"], { place: "local" })).toMatchObject({ ok: true, data: { kind: "queued" } });
     h.settings.machineTools = { h: [] };
     const reason = "Missing tool node on h: not listed in the machineTools setting";
     expect(waits()[0]).toMatchObject({ threadId: "a", blocked: reason });
-    const text = notice();
-    expect(text).toContain(reason);
-    expect(text).not.toContain("gate not open");
     h.open();
     expect(h.state.leases).toEqual([]);
   });
@@ -1771,8 +1726,6 @@ it("says which machine's heavy jobs a local-model request waits for, with the co
   h.request("model", "normal", "local-model");
   const reason = "heavy jobs on h: 2 running, needs at most 0";
   expect(statusSnapshot(h.state, { now: h.now, settings: h.settings }).pools.flatMap(p => p.queue)).toMatchObject([{ threadId: "model", blocked: reason }]);
-  h.now += 20 * minute;
-  expect(rendered(observerCopies(h.send({ type: "tick" }), "queue-wait")[0])).toContain(reason);
 });
 
 it("does not report heavy drain for a model candidate that has no free slot", () => {

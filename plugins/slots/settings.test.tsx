@@ -19,7 +19,7 @@ const status: StatusView = { at, localHostId: "laptop", hostSettings: { laptop: 
 const defaults: Record<SettingKey, number | string> = {
   heavyCapacity: 4, heavyCapacityWithModel: 4, remoteHostsWithModel: "", deviceHosts: "", modelHoldMinutes: 60, localModelCapacity: 1, serviceCapacity: 8, memFreeMinPct: 20, diskFreeMinGb: 20, loadMax: 18,
   gateSamples: 2, gateIntervalSeconds: 15, leaseTtlMinutes: 30, maxEstimateMinutes: 720, heartbeatIntervalMinutes: 10, observerThreadId: "", observerEventThreads: "", observerEvents: "warn,expire",
-  observerQueueWaitMinutes: 20, observerGateHoldMinutes: 15, portFrom: 41000, portTo: 41099, grantMode: "auto", watchPolicy: "warn", watchCores: 3, watchWindowSeconds: 120,
+  portFrom: 41000, portTo: 41099, grantMode: "auto", watchPolicy: "warn", watchCores: 3, watchWindowSeconds: 120,
   idleLeaseMinutes: 30, remoteHosts: "", machineTools: "", heavyCapacityAway: 4, loadMaxAway: 18, remoteHostsAway: "", remoteLoadMax: 18, remoteLoadMaxAway: 18, awayMinutes: 10,
   dockerClockSkewLimitMs: 20, dockerClockResync: "on", inputTransport: "off", inputRoots: "",
 };
@@ -355,7 +355,7 @@ test("a lost connection while saving shows a page-level error and keeps the draf
 const eventCount = EVENTS.length;
 const common: Record<string, number> = {
   modelHoldMinutes: 1, memFreeMinPct: 1, diskFreeMinGb: 1,
-  observerThreadId: 1, observerEvents: eventCount, observerQueueWaitMinutes: 1, observerGateHoldMinutes: 1,
+  observerThreadId: 1, observerEvents: eventCount,
   leaseTtlMinutes: 1, heartbeatIntervalMinutes: 1, maxEstimateMinutes: 1, grantMode: 1,
   watchPolicy: 1, watchCores: 1, watchWindowSeconds: 1, idleLeaseMinutes: 1,
   dockerClockSkewLimitMs: 1, dockerClockResync: 1, inputTransport: 1, portFrom: 1, portTo: 1,
@@ -373,7 +373,7 @@ function bound(slot: ReturnType<typeof page>["slot"]) {
 }
 
 test("every setting has exactly its listed number of controls in each selection state, and the settings left off the page are listed", async () => {
-  expect(Object.keys(common).length + Object.keys(thisMacGroup).length + Object.keys(otherMachineGroup).length).toBe(32);
+  expect(Object.keys(common).length + Object.keys(thisMacGroup).length + Object.keys(otherMachineGroup).length).toBe(30);
   expect([...Object.keys(common), ...Object.keys(thisMacGroup), ...Object.keys(otherMachineGroup), ...offPage].sort()).toEqual([...SETTING_KEYS].sort());
   expect(offPage).toHaveLength(7);
   const { slot } = page(machines);
@@ -487,18 +487,18 @@ test("the observer shows its title and project, and a session of another project
     threads: { list: async ({ projectId }: { projectId?: string }) => projectId === "proj_b" ? [other] : [], get: async () => ({ title: "Beta manager", projectId: "proj_b" }) },
   };
   const { slot, write } = page({}, {}, sdk);
-  await slot.findByText("No observer · 2 of 11 events on");
+  await slot.findByText("No observer · 2 of 10 events on");
   await act(async () => { fireEvent.click(slot.getByRole("button", { name: "Choose thread…" })); });
   await act(async () => { fireEvent.click(await slot.findByRole("button", { name: /Beta manager/ })); });
   expect(write).toHaveBeenLastCalledWith({ values: { observerThreadId: "manager_other" } });
-  expect(await slot.findByText("Beta manager · Beta Project · 2 of 11 events on")).toBeTruthy();
+  expect(await slot.findByText("Beta manager · Beta Project · 2 of 10 events on")).toBeTruthy();
 });
 
 test("a refused observer shows beside its row in the dialog, not on the page", async () => {
   const thread = { id: "far_thread", projectId: "proj_a", title: "Far session", status: "idle", deletedAt: null, archivedAt: null, visibility: "visible" };
   const sdk = { projects: { list: async () => [{ id: "proj_a", name: "Alpha Project", updatedAt: 1 }] }, threads: { list: async () => [thread], get: async () => ({ title: "x", projectId: "proj_a" }) } };
   const { slot } = page({}, { observerThreadId: "Slots leases only on the BB server host (local) and machines listed in the remoteHosts setting; thread far_thread is on host_example" }, sdk);
-  await slot.findByText("No observer · 2 of 11 events on");
+  await slot.findByText("No observer · 2 of 10 events on");
   await act(async () => { fireEvent.click(slot.getByRole("button", { name: "Choose thread…" })); });
   await act(async () => { fireEvent.click(await slot.findByRole("button", { name: /Far session/ })); });
   const dialog = slot.getByRole("dialog", { hidden: true });
@@ -540,12 +540,12 @@ test("the observer title and project show only for the observer they were looked
     },
   };
   const { slot } = page({ observerThreadId: "thr_first00000001" }, {}, sdk);
-  await slot.findByText("First session · Alpha Project · 2 of 11 events on");
+  await slot.findByText("First session · Alpha Project · 2 of 10 events on");
   await act(async () => { fireEvent.click(slot.getByRole("button", { name: "Choose thread…" })); });
   await act(async () => { fireEvent.click(await slot.findByRole("button", { name: /Second session/ })); });
   expect(slot.queryByText(/First session/)).toBeNull();
   await act(async () => { release(); });
-  expect(await slot.findByText("Second session · Alpha Project · 2 of 11 events on")).toBeTruthy();
+  expect(await slot.findByText("Second session · Alpha Project · 2 of 10 events on")).toBeTruthy();
 });
 
 test("number fields read decimal syntax only: radix literals, Infinity and separators are refused, signs and padded decimals still pass", async () => {

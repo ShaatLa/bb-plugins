@@ -14,7 +14,7 @@ import { DISK_RECLAIM_RESULTS, DEFAULT_SETTINGS, LOCAL_OVERRIDE_REASONS, SETUP_S
 import { apply, inputTransportSummary, capacityFor, deviceList, localModelReadiness, initialState, placementSummary, portCandidates, statusSnapshot, validateSettings, settingsFor, observerRecipient, voidedRuns, diskMinBytes, REMOTE_READING_MS } from "./core/index.js";
 import { decidePresence, presenceHostContract, type Presence, type RawPresence } from "./presence.js";
 import { placeKey, DiskStore, metrics, diskFreeBytes, probePort } from "./runtime.js";
-import { inputs, inputRecordSchema, inputRootsSchema, parseObserverEvents, parseObserverEventThreads, formatObserverEventThreads, observerEventThreadsSchema, parseRemoteHosts, parseDockerRemote, dockerRemoteSchema, remoteLoadSchema, parseDeviceHosts, deviceHostsSchema, observerEventsSchema, remoteHostsSchema, machineToolsSchema, parseMachineTools, rpcContract, stateSchema } from "./schemas.js";
+import { inputs, inputRecordSchema, inputRootsSchema, parseObserverEvents, parseObserverEventThreads, formatObserverEventThreads, observerEventThreadsSchema, parseRemoteHosts, parseDockerRemote, dockerRemoteSchema, remoteLoadSchema, parseDeviceHosts, deviceHostsSchema, observerEventsSchema, remoteHostsSchema, machineToolsSchema, parseMachineTools, dropRetiredSettings, rpcContract, stateSchema } from "./schemas.js";
 import { createWatcher } from "./watcher.js";
 import { createOrphanManager, type HostApi, type ProbeLock } from "./orphan-manager.js";
 import { decideWindow, type WindowResult } from "./window-check.js";
@@ -126,8 +126,6 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     observerThreadId: { type: "string", label: "Observer", description: `Session receiving manager notifications; leave empty for none.`, default: "", experimental_schema: z.string().max(200) },
     observerEventThreads: { type: "string", label: "Observer recipients by event", description: `event=thread_id, comma-separated: a thread receiving that kind of notification instead of the observer; empty sends every kind to the observer.`, default: "", experimental_schema: observerEventThreadsSchema },
     observerEvents: { type: "string", label: "Observer events", description: `Comma-separated event names; empty disables notifications.`, default: DEFAULT_SETTINGS.observerEvents.join(","), experimental_schema: observerEventsSchema },
-    observerQueueWaitMinutes: { type: "number", label: "Request wait threshold", description: `Minutes before alerting the manager about queued work.`, default: 20, experimental_schema: z.number().int().min(1).max(10080) },
-    observerGateHoldMinutes: { type: "number", label: "Machine busy threshold", description: `Minutes before alerting the manager about a failing machine check.`, default: 15, experimental_schema: z.number().int().min(1).max(10080) },
     portFrom: { type: "number", label: "Ports from", description: `First port available for development servers.`, default: 41000, experimental_schema: z.number().int().min(1).max(65535) },
     portTo: { type: "number", label: "Ports to", description: `Last port available; must be at least the first port.`, default: 41099, experimental_schema: z.number().int().min(1).max(65535) },
     remoteHosts: { type: "string", label: "Other machines", description: `bb host id=heavy capacity, comma-separated (e.g. host_example=4). Threads there may lease; \`slots-run --spill\` may run heavy work there. Its machine check is its latest presence probe (memory, load), closed when older than a minute; empty means this Mac only.`, default: "", experimental_schema: remoteHostsSchema },
@@ -170,13 +168,13 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
   const store = runtime.store ?? new DiskStore(dirname(bb.storage.database().name));
   const rawConfig = await store.loadConfig();
   const configSchema = z.object({ version: z.literal(1), values: z.partialRecord(z.enum(SETTING_KEYS), z.union([z.number(), z.string()])) }).strict();
-  let explicit = rawConfig === undefined ? {} : configSchema.parse(rawConfig).values;
+  let explicit = rawConfig === undefined ? {} : configSchema.parse(dropRetiredSettings(rawConfig)).values;
   const readValues = () => ({ ...defaults, ...explicit, machineTools: native.machineTools, dockerClockSkewLimitMs: native.dockerClockSkewLimitMs ?? dockerClockSkewLimitDefault, dockerClockResync: native.dockerClockResync ?? "on", diskFreeMinGb: native.diskFreeMinGb ?? (explicit.diskFreeMinGb as number | undefined) ?? defaults.diskFreeMinGb }) as Awaited<ReturnType<typeof effectiveValues>>;
   function effectiveValues() { return Object.fromEntries(SETTING_KEYS.map(key => [key, descriptors[key].default])) as {
     watchPolicy: "off" | "warn"; watchCores: number; watchWindowSeconds: number; idleLeaseMinutes: number;
     heavyCapacity: number; heavyCapacityWithModel: number; serviceCapacity: number; remoteHostsWithModel: string; deviceHosts: string; modelHoldMinutes: number; localModelCapacity: number; memFreeMinPct: number; diskFreeMinGb: number; loadMax: number; gateSamples: number;
     gateIntervalSeconds: number; leaseTtlMinutes: number; maxEstimateMinutes: number; heartbeatIntervalMinutes: number; observerThreadId: string; observerEventThreads: string;
-    observerEvents: string; observerQueueWaitMinutes: number; observerGateHoldMinutes: number; portFrom: number; portTo: number; grantMode: string; remoteHosts: string; machineTools: string;
+    observerEvents: string; portFrom: number; portTo: number; grantMode: string; remoteHosts: string; machineTools: string;
     heavyCapacityAway: number; loadMaxAway: number; remoteHostsAway: string; remoteLoadMax: string; remoteLoadMaxAway: string; awayMinutes: number; dockerClockSkewLimitMs: number; dockerClockResync: string;
     inputTransport: string; inputRoots: string;
   }; }
@@ -188,7 +186,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
   }
   for (const key of SETTING_KEYS) if (explicit[key] !== undefined) validateField(key, explicit[key], true);
   /** Settings that only choose who is told about an event and when; saving them never re-evaluates the engine's runtime state. */
-  const NOTICE_ONLY_KEYS = new Set<string>(["observerThreadId", "observerEventThreads", "observerEvents", "observerQueueWaitMinutes", "observerGateHoldMinutes"]);
+  const NOTICE_ONLY_KEYS = new Set<string>(["observerThreadId", "observerEventThreads", "observerEvents"]);
   async function persistConfig(patch: Partial<SettingValues>, unset: SettingKey[] = []) {
     const next = { ...explicit };
     for (const key of SETTING_KEYS) if (patch[key] !== undefined) next[key] = validateField(key, patch[key]);
@@ -229,7 +227,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
   }
   function formView(): SettingsFormView {
     return { values: { ...readValues(), heavyCapacity: settings.capacities.heavy, heavyCapacityWithModel: settings.withModel ?? settings.capacities.heavy, heavyCapacityAway: settings.heavyAway ?? settings.capacities.heavy, loadMax: settings.loadMax, loadMaxAway: settings.loadMaxAway ?? settings.loadMax, watchCores: settings.watchCores }, defaults: { ...defaults, heavyCapacityWithModel: settings.capacities.heavy, heavyCapacityAway: settings.capacities.heavy, loadMaxAway: settings.loadMax },
-      maxima: { watchCores: cores, heavyCapacityAway: cores, loadMaxAway: cores, awayMinutes: 1440, watchWindowSeconds: 900, idleLeaseMinutes: 240, heavyCapacity: cores, heavyCapacityWithModel: cores, modelHoldMinutes: 10080, loadMax: cores, localModelCapacity: LOCAL_MODEL_MAX, memFreeMinPct: 100, diskFreeMinGb: 10000, gateSamples: 100, gateIntervalSeconds: 3600, leaseTtlMinutes: 10080, maxEstimateMinutes: 10080, heartbeatIntervalMinutes: 10079, observerQueueWaitMinutes: 10080, observerGateHoldMinutes: 10080, portFrom: 65535, portTo: 65535, serviceCapacity: SERVICE_MAX }, setKeys: [...Object.keys(explicit), ...(native.dockerClockSkewLimitMs === undefined ? [] : ["dockerClockSkewLimitMs"]), ...(native.dockerClockResync === undefined ? [] : ["dockerClockResync"]), ...(native.diskFreeMinGb === undefined ? [] : ["diskFreeMinGb"])] as SettingKey[], cores, heavyDefault, hosts: knownHosts };
+      maxima: { watchCores: cores, heavyCapacityAway: cores, loadMaxAway: cores, awayMinutes: 1440, watchWindowSeconds: 900, idleLeaseMinutes: 240, heavyCapacity: cores, heavyCapacityWithModel: cores, modelHoldMinutes: 10080, loadMax: cores, localModelCapacity: LOCAL_MODEL_MAX, memFreeMinPct: 100, diskFreeMinGb: 10000, gateSamples: 100, gateIntervalSeconds: 3600, leaseTtlMinutes: 10080, maxEstimateMinutes: 10080, heartbeatIntervalMinutes: 10079, portFrom: 65535, portTo: 65535, serviceCapacity: SERVICE_MAX }, setKeys: [...Object.keys(explicit), ...(native.dockerClockSkewLimitMs === undefined ? [] : ["dockerClockSkewLimitMs"]), ...(native.dockerClockResync === undefined ? [] : ["dockerClockResync"]), ...(native.diskFreeMinGb === undefined ? [] : ["diskFreeMinGb"])] as SettingKey[], cores, heavyDefault, hosts: knownHosts };
   }
   const getSettings = async (): Promise<Settings> => {
     const current = readValues();
@@ -250,8 +248,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
       gateIntervalMs: values.gateIntervalSeconds * 1000, leaseTtlMs: values.leaseTtlMinutes * 60000, maxEstimateMs: values.maxEstimateMinutes * 60000,
       heartbeatIntervalMs: values.heartbeatIntervalMinutes * 60000, observerThreadId: values.observerThreadId.trim() || null,
       observerEventThreads: parseObserverEventThreads(values.observerEventThreads),
-      observerEvents: parseObserverEvents(values.observerEvents), observerQueueWaitMs: values.observerQueueWaitMinutes * 60000,
-      observerGateHoldMs: values.observerGateHoldMinutes * 60000,
+      observerEvents: parseObserverEvents(values.observerEvents),
       withModel: values.heavyCapacityWithModel < 0 ? Math.min(values.heavyCapacity, cores) : Math.min(values.heavyCapacityWithModel, cores),
       ...(values.heavyCapacityAway < 0 ? {} : { heavyAway: Math.min(values.heavyCapacityAway, cores) }), ...(values.loadMaxAway < 0 ? {} : { loadMaxAway: Math.min(values.loadMaxAway, cores) }), deviceHosts: parseDeviceHosts(values.deviceHosts), modelHoldMinutes: values.modelHoldMinutes,
       primaryHostId: localHostId || undefined, preferHost: native.preferHost.trim() || undefined, machineTools: parseMachineTools(values.machineTools),

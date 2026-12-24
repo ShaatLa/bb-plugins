@@ -170,13 +170,12 @@ test("formats activity lines and compact durations", async () => {
     ["warn", "QA checks stopped checking in; its place for heavy work will be freed soon"],
     ["expire", "QA checks stopped checking in, so its place for heavy work was freed"],
     ["revoke", "QA checks's place for heavy work was taken back by the manager"],
-    ["queue-wait", "QA checks has been waiting a long time for room for heavy work"],
     ["unleased-load", "This Mac is busy with heavy work that nobody booked"],
-    ["gate-hold", "This Mac has been too busy to start heavy work for a while"],
   ] as const) expect(line({ type })).toEqual({ text, warn: true });
   expect(line({ type: "idle-lease", threadId: undefined })?.text).toBe("A session is holding a place for heavy work without using it");
   expect(line({ type: "warn", pool: "local-model" })?.text).toBe("QA checks stopped checking in; its place for the local model will be freed soon");
-  expect(line({ type: "gate-hold", hostId: "host_example" })?.text).toBe("Studio has been too busy to start heavy work for a while");
+  // Records of the notices removed in 0.50.0 give no line.
+  for (const type of ["queue-wait", "gate-hold"] as const) expect(line({ type })).toBeUndefined();
   for (const [result, text] of [["still-skewed", "Studio's clock is still off after a fix"], ["failed", "Studio's clock could not be fixed"],
     ["unconfirmed", "Studio takes no heavy work until its clock fix is confirmed"], ["released", "Studio takes heavy work again after a clock check"]] as const)
     expect(line({ type: "clock-resync", hostId: "host_example", clock: { result } })).toEqual({ text, warn: true });
@@ -384,7 +383,7 @@ test("keeps summary values compact and shows clamped-setting warnings", async ()
 
 const settingValues = { heavyCapacity: 4, heavyCapacityWithModel: 4, remoteHostsWithModel: "", deviceHosts: "", modelHoldMinutes: 60, localModelCapacity: 1, serviceCapacity: 8, memFreeMinPct: 20, diskFreeMinGb: 20, loadMax: 18, gateSamples: 2,
   gateIntervalSeconds: 15, leaseTtlMinutes: 30, maxEstimateMinutes: 720, heartbeatIntervalMinutes: 10, observerThreadId: "", observerEvents: "warn,expire",
-  observerQueueWaitMinutes: 20, observerGateHoldMinutes: 15, portFrom: 41000, portTo: 41099, grantMode: "auto",
+  portFrom: 41000, portTo: 41099, grantMode: "auto",
   watchPolicy: "warn", watchCores: 3, watchWindowSeconds: 120, idleLeaseMinutes: 30, remoteHosts: "", dockerClockSkewLimitMs: 20, dockerClockResync: "on" };
 const form = (values: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
   ({ cores: 18, heavyDefault: 4, values, defaults: settingValues, maxima: { localModelCapacity: 16 }, setKeys: [], ...extra });
@@ -412,8 +411,8 @@ test("settings sections, collapsed summaries, bb selects, bounded steppers, even
   await slot.findByRole("heading", { name: "Machine" });
   expect(slot.getAllByRole("heading").map(heading => heading.textContent?.trim()).filter(text => ["Machine", "Shared limits", "Observer and notifications", "Leases", "Advanced"].includes(text ?? "")))
     .toEqual(["Machine", "Shared limits", "Observer and notifications", "Leases", "Advanced"]);
-  expect(slot.getByText("No observer · 2 of 11 events on").closest("details")?.open).toBe(true);
-  for (const text of ["Load watch warn · Docker resync on · ports 41000–41099", "Load watch · Warn · 3 cores for 120 s · idle notice 30 min", "Dev-server ports · 41000–41099", "Events · 2 of 11 on"])
+  expect(slot.getByText("No observer · 2 of 10 events on").closest("details")?.open).toBe(true);
+  for (const text of ["Load watch warn · Docker resync on · ports 41000–41099", "Load watch · Warn · 3 cores for 120 s · idle notice 30 min", "Dev-server ports · 41000–41099", "Events · 2 of 10 on"])
     expect(slot.getByText(text).closest("details")?.open).toBe(false);
   expect(slot.getByText("Local model capacity")).toBeTruthy();
   expect(slot.getByText("Default 1 · Local model runs on this Mac. max 16. Zero disables the pool.")).toBeTruthy();

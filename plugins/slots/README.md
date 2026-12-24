@@ -64,8 +64,8 @@ The page speaks to people, not to Slots: since 0.16.4 it uses no internal terms.
 - Recent activity shows up to 15 lines picked from the status's retained events (at most 50). Each heavy run gets one line: its thread, its machine and, when it stayed on this machine, why in everyday words. Warnings that need attention get one line each. Bookkeeping events stay in `bb slots log`.
 - A heavy job on this machine says why it runs here: one line, or one line per run when its runs had different reasons.
 
-Version 0.2.0 also adds a configurable observer event filter, one-shot queue-wait
-and gate-hold alerts, and `bb slots observer` for manager session handover.
+Version 0.2.0 also adds a configurable observer event filter and
+`bb slots observer` for manager session handover.
 
 ## Commands
 
@@ -85,7 +85,7 @@ bb slots gate
 bb slots local-model-readiness --host <server-host-id> --device <device|local> [--json]
 bb slots heartbeat
 bb slots config [show | set <key> <value> | unset <key>] [--json]
-bb slots observer [--self | --thread <id> | --clear] [--events warn,expire,revoke,queue-wait,gate-hold,unleased-load,idle-lease,clock-resync,placement-digest] [--json]
+bb slots observer [--self | --thread <id> | --clear] [--events warn,expire,revoke,gate-hold,unleased-load,idle-lease,clock-resync,placement-digest] [--json]
 bb slots observer route <event> <thread|none> [--json]
 bb slots release [lease-or-request] [--all]
 bb slots status
@@ -163,7 +163,7 @@ tool. When no machine its placement allows lists them (the named target; this ma
 for a run kept here; any configured one for an auto run), it is refused at once
 (`invalid-input`, naming the tool, the machine and the setting). A machine that lists
 them and is only offline is waited for. If the list changes while the request is
-queued, `bb slots status` and the queue-wait notice name the missing tool. Both also
+queued, `bb slots status` and the Slots page name the missing tool. Both also
 say which machine's heavy jobs a queued local-model request waits for, with the
 running count and the limit.
 
@@ -706,8 +706,7 @@ remain policy choices rather than machine-derived limits.
 | heartbeatIntervalMinutes | 10 | 1–10079 minutes, below TTL |
 | observerThreadId | empty | optional thread ID, maximum 200 characters |
 | observerEventThreads | empty | `event=thread_id,event=thread_id`: a thread receiving that kind of observer notice instead of `observerThreadId`; known events only, one thread per event, each a live thread on the server host or a configured machine (any project); empty sends every kind to the observer. Change one kind with `bb slots observer route <event> <thread\|none>`; `config set` writes the whole map and replaces it |
-| observerEvents | warn,expire,revoke,queue-wait,gate-hold,unleased-load,idle-lease,clock-resync,placement-digest | comma-separated allowed events; also grant,release,transfer,capacity; empty disables copies |
-| observerQueueWaitMinutes / observerGateHoldMinutes | 20 / 15 | 1–10080 minutes |
+| observerEvents | warn,expire,revoke,gate-hold,unleased-load,idle-lease,clock-resync,placement-digest | comma-separated allowed events; also grant,release,transfer,capacity; empty disables copies |
 | portFrom / portTo | 41000 / 41099 | 1–65535, first <= last |
 | grantMode | auto | auto / manual |
 | watchPolicy | warn | off / warn |
@@ -757,7 +756,7 @@ leases are restored or ended. Every copy sent to an observer recipient writes an
 `bb slots log`, and the last 50 appear as `deliveries` in `status`. A copy the load watch
 suppresses leaves no record. A route change or cleanup saves the setting without
 re-evaluating the engine: gate streaks, load-watch episodes and idle timers stay as they
-are (the same holds for `observerThreadId`, `observerEvents` and the two thresholds).
+are (the same holds for `observerThreadId` and `observerEvents`).
 A copy that waits (behind the holder's own message, or for the recipient's queue lookup)
 is written only if its route still names the same recipient right before the write; if the
 route changed, nothing is sent and no delivery record is made. A write that changes
@@ -771,11 +770,13 @@ for each routed kind.
 
 The load watch scans own-user processes every 30 seconds and reads only pid, start time, CPU time and cwd; it never reads environment or command lines. Its cwd heuristic is local-host only, may miss short-lived processes and does not cover containers. Approximate measured cost: ~0.03% of one core in-process, ~0.6% including `ps`/`lsof` children on a busy 18-core machine; inspect `bb slots status --json` diagnostics. A0 request/acquire timeout exits 75 and retains queue position for retry with the same command. The default observer filter copies warnings, expiry and revocation. Grant,
 release (including thread end), transfer/return and capacity copies are opt-in; unleased-load, idle-lease, clock-resync and placement-digest are on by default; avoidable-local can also be selected.
-Messages already addressed to the observer are never copied again. Queue-wait
-alerts include requester, job, estimate, elapsed wait, pool position and blockers.
-Gate-hold alerts require queued work and continuous failing samples; a passing
-sample re-arms them. Both alerts are audited and their one-shot flags persist
-across restart, with defaults for state saved by 0.1.0.
+Messages already addressed to the observer are never copied again. `gate-hold` carries
+only the two disk-space notices. A long wait and a busy machine send no notice; why a
+request waits is in `bb slots status` and on the Slots page.
+
+Releases before 0.50.0 also sent a notice about a long-waiting request and about a machine
+busy for too long. A saved `config.json` may still name the `queue-wait` event, its route
+and the two thresholds: they are skipped on load.
 
 ## Persistence and frontend contract
 
