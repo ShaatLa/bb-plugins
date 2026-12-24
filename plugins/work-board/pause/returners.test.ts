@@ -862,3 +862,36 @@ describe("migration", () => {
     expect(block).not.toContain("held_turns");
   });
 });
+
+
+describe("return queue scaling", () => {
+  it("reads occupancy once with many pending returns", () => {
+    const f = autoFixture();
+    f.limit(7);
+    for (let i = 0; i < 7; i++) active(f, `Holder ${i}`, `thr_holder_${i}`);
+    const cards = Array.from({ length: 40 }, (_, i) => {
+      const task = active(f, `Paused ${i}`, `thr_paused_${i}`);
+      pause(f, task.id);
+      return task;
+    });
+    const insert = f.db.prepare("INSERT INTO task_pause_resume_requests(task_id,project_id,actor,requested_at) VALUES (?,?,?,?)");
+    const requestCard = (i: number) => insert.run(cards[i]!.id, f.tracker.id, "owner", new Date(1700000000000 + i).toISOString());
+    requestCard(0);
+    const prepare = vi.spyOn(f.db, "prepare");
+    const startOne = performance.now();
+    expect(returnQueue(f.db, f.tracker.id).waiting).toHaveLength(1);
+    const oneMs = performance.now() - startOne;
+    const oneReads = prepare.mock.calls.length;
+    prepare.mockClear();
+    for (let i = 1; i < 20; i++) requestCard(i);
+    const startMany = performance.now();
+    const result = returnQueue(f.db, f.tracker.id);
+    const manyMs = performance.now() - startMany;
+    const manyReads = prepare.mock.calls.length;
+    prepare.mockRestore();
+    console.info(`return queue: 1 request ${oneReads} reads ${oneMs.toFixed(2)}ms; 20 requests ${manyReads} reads ${manyMs.toFixed(2)}ms`);
+    expect(result.waiting).toHaveLength(20);
+    expect(result.claimed).toHaveLength(0);
+    expect(manyReads).toBe(oneReads);
+  });
+});

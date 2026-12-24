@@ -229,7 +229,7 @@ export const linkSignature = (db: Database, taskId: string, threadId: string): s
  * What-if inputs: `paused` counts a card as paused, `resumed` counts it as not paused (its pauses are about to end), `working` counts it as doing card work
  * (a turn is about to start on a session of it). `ignorePauses` are pause rows about to end, counted as already gone. `ignoreLaunchId` is the start row a Spawn Gate attempt is being admitted for.
  */
-export interface OccupancyOptions { /** Facts-less callers that need proof: a card whose own records say a worker is starting or working, with no host read to attribute it, is unresolved. */ hintsUnresolved?: boolean; paused?: ReadonlySet<string>; resumed?: ReadonlySet<string>; working?: ReadonlySet<string>; ignoreLaunchId?: string; ignoreClaims?: boolean; ignorePauses?: ReadonlySet<string> }
+export interface OccupancyOptions { /** Facts-less callers that need proof: a card whose own records say a worker is starting or working, with no host read to attribute it, is unresolved. */ hintsUnresolved?: boolean; paused?: ReadonlySet<string>; resumed?: ReadonlySet<string>; working?: ReadonlySet<string>; ignoreLaunchId?: string; ignoreClaims?: boolean; ignorePauses?: ReadonlySet<string>; /** Capture which of these paused cards would hold a slot if resumed. */ resumeHolders?: Map<string, boolean> }
 
 const idSet = <T>(rows: T[], pick: (row: T) => string) => new Set(rows.map(pick));
 
@@ -312,17 +312,12 @@ export function computeOccupancy(db: Database, projectId: string, facts?: WorkFa
   let proofUnverified = facts !== undefined && facts.size === 0 && !verified;
   const proofTaskIds: string[] = [];
   for (const card of cards) {
-    const reasons: SlotReason[] = [];
-    if (reserved.has(card.id) || gateHeld.has(card.id)) reasons.push("reservation");
-    if (inFlight.has(card.id)) reasons.push("delivery");
     const seen = facts?.get(card.id);
     // Unknown never silently releases: without a complete host answer, the link's own working/starting state still counts.
     const valid = seen?.valid?.() ?? true;
     if (!valid) verified = false;
     // Only a session positively on this card's work counts. An attachment, an old link state or a session working elsewhere never does; a view that could not attribute a possibly executing session is
     // reported as unresolved (below) and credits no card.
-    if (valid && seen?.working) reasons.push("work");
-    if (seen?.pendingDelivery && !reasons.includes("delivery")) reasons.push("delivery");
     // A card the read did not cover (the host read failed, or it joined the tracker meanwhile), or whose facts failed final validation, may have a qualifying session nobody could check: possible, not counted.
     // With no host facts at all (a facts-less caller that asked for proof) only a link the records say is starting or working counts; with facts, any qualifying link of an invalid or unreadable view does.
     const hinted = (localWork.get(card.id) ?? []).some((link) => !hasNegative(db, link.id) && (facts !== undefined || link.live_status === "starting" || link.live_status === "working"));
@@ -330,23 +325,33 @@ export function computeOccupancy(db: Database, projectId: string, facts?: WorkFa
     const maybe = (facts !== undefined || options.hintsUnresolved === true) && (seen === undefined ? hinted : seen.unresolved === true || (!valid && hinted));
     const lead = leads.get(card.id);
     const isPaused = (paused.has(card.id) || Boolean(options.paused?.has(card.id))) && !options.resumed?.has(card.id);
-    if (options.working?.has(card.id) && !reasons.includes("work")) reasons.push("work");
-    if (claimed.has(card.id) && (!isPaused || pending.has(card.id))) reasons.push("turn");
-    if (isPaused) { if (openPr.has(card.id)) reasons.push("open_pr"); }
-    else if (lead && card.status !== BACKLOG && (!valid || !seen?.inactive.has(lead))) reasons.push("lead");
-    // Owner input as the only thing outstanding releases an idle lead. The interaction signal counts only when the host read was complete.
-    const ownerWait = waitingOwner.has(card.id) || Boolean(valid && seen?.complete && seen.interaction && !seen.working);
-    // An open delivery is outstanding work beside the owner's input: it keeps the slot.
-    const ownerReleases = ownerWait && !blocked.has(card.id) && !openPr.has(card.id) && !reasons.some((reason) => reason === "reservation" || reason === "delivery" || reason === "work" || reason === "turn");
-    if (ownerReleases) {
-      const index = reasons.indexOf("lead");
-      if (index >= 0) reasons.splice(index, 1);
-    }
-    // The pause alone took the lead's slot: it stays, once, under the existing `work` reason. The hypothetical resumed view drops it (the pauses it would end no longer hold the slot),
-    // and a lead that the ordinary rules would not count (unavailable, or released while only the owner is awaited) gives nothing.
-    // An origin the host confirms inactive (archived, deleted or gone: valid facts only) is an obsolete episode, not work; another live origin may still keep the hold. Without valid facts the local row stands.
-    if (isPaused && !reasons.includes("work") && lead && card.status !== BACKLOG && (!valid || !seen?.inactive.has(lead)) && !ownerReleases && (backgroundRetained.get(card.id) ?? []).some(({ rowId, origin }) => valid && seen ? episodeToken(db, rowId, nowMs) !== null && seen.backgroundHeld?.get(rowId) === episodeToken(db, rowId, nowMs) && !seen.inactive.has(origin) : episodeHeld(db, rowId, nowMs))) reasons.push("work");
-    if (isPaused && !reasons.includes("work") && (backgroundRetained.get(card.id) ?? []).some(({ rowId, origin }) => conservativeHeld(db, rowId, linkSignature(db, card.id, origin)) && (!valid || !facts || (seen?.backgroundConservative?.has(rowId) && !seen.inactive.has(origin))))) reasons.push("work");
+    const evaluate = (isPaused: boolean) => {
+      const reasons: SlotReason[] = [];
+      if (reserved.has(card.id) || gateHeld.has(card.id)) reasons.push("reservation");
+      if (inFlight.has(card.id)) reasons.push("delivery");
+      if (valid && seen?.working) reasons.push("work");
+      if (seen?.pendingDelivery && !reasons.includes("delivery")) reasons.push("delivery");
+      if (options.working?.has(card.id) && !reasons.includes("work")) reasons.push("work");
+      if (claimed.has(card.id) && (!isPaused || pending.has(card.id))) reasons.push("turn");
+      if (isPaused) { if (openPr.has(card.id)) reasons.push("open_pr"); }
+      else if (lead && card.status !== BACKLOG && (!valid || !seen?.inactive.has(lead))) reasons.push("lead");
+      // Owner input as the only thing outstanding releases an idle lead. The interaction signal counts only when the host read was complete.
+      const ownerWait = waitingOwner.has(card.id) || Boolean(valid && seen?.complete && seen.interaction && !seen.working);
+      // An open delivery is outstanding work beside the owner's input: it keeps the slot.
+      const ownerReleases = ownerWait && !blocked.has(card.id) && !openPr.has(card.id) && !reasons.some((reason) => reason === "reservation" || reason === "delivery" || reason === "work" || reason === "turn");
+      if (ownerReleases) {
+        const index = reasons.indexOf("lead");
+        if (index >= 0) reasons.splice(index, 1);
+      }
+      // The pause alone took the lead's slot: it stays, once, under the existing `work` reason. The hypothetical resumed view drops it (the pauses it would end no longer hold the slot),
+      // and a lead that the ordinary rules would not count (unavailable, or released while only the owner is awaited) gives nothing.
+      // An origin the host confirms inactive (archived, deleted or gone: valid facts only) is an obsolete episode, not work; another live origin may still keep the hold. Without valid facts the local row stands.
+      if (isPaused && !reasons.includes("work") && lead && card.status !== BACKLOG && (!valid || !seen?.inactive.has(lead)) && !ownerReleases && (backgroundRetained.get(card.id) ?? []).some(({ rowId, origin }) => valid && seen ? episodeToken(db, rowId, nowMs) !== null && seen.backgroundHeld?.get(rowId) === episodeToken(db, rowId, nowMs) && !seen.inactive.has(origin) : episodeHeld(db, rowId, nowMs))) reasons.push("work");
+      if (isPaused && !reasons.includes("work") && (backgroundRetained.get(card.id) ?? []).some(({ rowId, origin }) => conservativeHeld(db, rowId, linkSignature(db, card.id, origin)) && (!valid || !facts || (seen?.backgroundConservative?.has(rowId) && !seen.inactive.has(origin))))) reasons.push("work");
+      return { reasons, ownerReleases };
+    };
+    const { reasons, ownerReleases } = evaluate(isPaused);
+    if (options.resumeHolders?.has(card.id)) options.resumeHolders.set(card.id, evaluate(false).reasons.length > 0);
     if (!reasons.length && evidenceFailed && !ownerReleases) { proofUnverified = true; proofTaskIds.push(card.id); }
     if (reasons.length) holders.push({ taskId: card.id, key: card.key, title: card.title, status: card.status, reasons });
     else if (maybe && !ownerReleases) {

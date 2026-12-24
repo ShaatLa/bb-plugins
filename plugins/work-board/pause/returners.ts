@@ -95,15 +95,16 @@ export function returnQueue(db: Database, projectId: string, facts?: WorkFacts, 
   if (!candidates.length) return nothing;
 
   const paused = new Set([...expired, ...candidates.map(card => card.taskId)]);
-  const count = (cards: readonly Returner[]) => computeOccupancy(db, projectId, facts, verified, nowMs, { ...options, paused, ...asResumed(cards) });
-  const before = new Set(count([]).holders.map(holder => holder.taskId));
+  // Each card's pause affects only its own reasons. Evaluate all returners against the
+  // same database snapshot, then add one slot for each claim in queue order.
+  const resumeHolders = new Map(candidates.map(card => [card.taskId, false]));
+  const occupancy = computeOccupancy(db, projectId, facts, verified, nowMs, { ...options, paused, resumeHolders });
+  const before = new Set(occupancy.holders.map(holder => holder.taskId));
   const waiting: Returner[] = [], claimed: Returner[] = [];
   for (const card of candidates) {
-    if (before.has(card.taskId)) continue;
-    const after = count([...claimed, card]);
-    if (!after.holders.some(holder => holder.taskId === card.taskId)) continue;
+    if (before.has(card.taskId) || !resumeHolders.get(card.taskId)) continue;
     waiting.push(card);
-    if (after.count <= limit) claimed.push(card);
+    if (occupancy.count + claimed.length + 1 <= limit) claimed.push(card);
   }
   return { waiting, claimed, expired };
 }
