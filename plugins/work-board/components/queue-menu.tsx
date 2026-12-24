@@ -1,4 +1,7 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { closestCenter, DndContext, PointerSensor, useSensor, useSensors, type DragEndEvent, type Modifier } from "@dnd-kit/core";
+import { SortableContext, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
+import { CSS } from "@dnd-kit/utilities";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { useRealtime, useSdk } from "@get-bb/plugin-sdk/app";
@@ -7,22 +10,41 @@ import { useTasksQuery, useTasksRpc } from "../shell/data";
 import { useTasksNavigation } from "../shell/routes";
 import { useThreadName } from "./queue-chip";
 import { errorMessage } from "../shared/errors";
+import { isWaiting, readyPlace } from "../shared/queue-place";
 import { useTaskStatuses } from "../shell/task-statuses";
 import { StatusIcon } from "./status-icon";
 
 type QueueList = readonly { taskId: string; position: number }[];
-
-// A skipped card keeps its underlying rank; behind-head cards remain in launch order.
-function isWaiting(entry: { threadId: string | null; waiting?: { reason: string } }): boolean {
-  const reason = entry.waiting?.reason;
-  return (reason === "behind_head" && entry.threadId !== null) || reason === "blocked" || reason === "auto_skipped" || reason === "start_unresolved" || reason === "delivery_held";
-}
 
 function reasonText(waiting: { reason: string; detail: string }, next: boolean): string {
   const detail = waiting.detail.replace(/^not started automatically: /, "");
   if (/the card waits for (an owner |a )?decision/.test(detail)) return "Waits for your answer";
   if (waiting.reason === "project_limit") return `${next ? "Next. " : ""}Waits for a free place: ${detail.replace(/^project active-card limit: /, "").replace(" slots in use", " taken")}`;
   return detail;
+}
+
+/** The queue as the server orders it once it takes this move (`queueMove` puts the card at that project-wide rank). */
+function moved<T extends { taskId: string; position: number }>(entries: readonly T[], move: { taskId: string; position: number }): readonly T[] {
+  const card = entries.find((entry) => entry.taskId === move.taskId);
+  if (!card) return entries;
+  const order = entries.filter((entry) => entry !== card);
+  order.splice(move.position - 1, 0, card);
+  return order.map((entry, index) => ({ ...entry, position: index + 1 }));
+}
+
+// As in Agent Hub's message queue: a dragged row moves only up and down and stays inside the visible list, or it would add a scroll that is not there.
+const keepInList: Modifier = ({ transform, draggingNodeRect, scrollableAncestorRects }) => {
+  const box = scrollableAncestorRects[0];
+  if (!draggingNodeRect || !box) return { ...transform, x: 0 };
+  return { ...transform, x: 0, y: Math.min(Math.max(transform.y, box.top - draggingNodeRect.top), box.bottom - draggingNodeRect.bottom) };
+};
+
+type Handle = { ref: (node: HTMLElement | null) => void; props: Record<string, unknown> };
+
+/** A ready row under @dnd-kit sortable: it follows the pointer and the other rows slide apart. */
+function SortableRow({ id, disabled, children }: { id: string; disabled: boolean; children: (handle: Handle) => ReactNode }) {
+  const { attributes, listeners, isDragging, setActivatorNodeRef, setNodeRef, transform, transition } = useSortable({ id, disabled });
+  return <div ref={setNodeRef} style={{ transform: CSS.Translate.toString(transform), transition }} data-dragging={isDragging || undefined} className={`group/queue-row relative flex items-start gap-2 py-1 ${isDragging ? "z-20 rounded-md bg-popover shadow-md ring-1 ring-border" : ""}`}>{children({ ref: setActivatorNodeRef, props: { ...attributes, ...listeners } })}</div>;
 }
 
 /** Show ready and waiting cards in their project queue order. */
@@ -36,14 +58,27 @@ export function QueueMenu({ projectId }: { projectId: string }) {
   useRealtime("threads:changed", () => setThreadRevision((value) => value + 1));
   const [states, setStates] = useState<Record<string, boolean>>({});
   const [error, setError] = useState<string | null>(null);
-  const [drag, setDrag] = useState<{ taskId: string; position: number } | null>(null);
-  const [over, setOver] = useState<{ taskId: string; edge: "top" | "bottom" } | null>(null);
-  // Where focus goes after a keyboard change, consumed only by data that already shows the change (a stale read can land first).
+  // A move shows at once and stays until a read that follows the server's answer, so the dropped order never snaps back.
+  const [pending, setPending] = useState<{ taskId: string; position: number; confirmedOn?: unknown } | null>(null);
+  const latest = useRef(query.data);
+  latest.current = query.data;
+  // Moving rows in the DOM drops focus: the node a keyboard move started from takes it back.
+  const moveFocus = useRef<string | null>(null);
+  // Where focus goes after a removal, consumed only by data that already shows it (a stale read can land first).
   const focusTarget = useRef<{ taskId: string | null; settled: (entries: QueueList) => boolean } | null>(null);
+  const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 4 } }));
   const triggerRef = useRef<HTMLButtonElement>(null);
   const [boundary, setBoundary] = useState<Element>();
   const contentRef = useRef<HTMLDivElement>(null);
-  const entries = query.data ?? [];
+  const entries = pending ? moved(query.data ?? [], pending) : query.data ?? [];
+  useEffect(() => {
+    if (pending && "confirmedOn" in pending && query.data !== pending.confirmedOn) setPending(null);
+  }, [pending, query.data]);
+  useLayoutEffect(() => {
+    if (!moveFocus.current) return;
+    contentRef.current?.querySelector<HTMLElement>(moveFocus.current)?.focus();
+    moveFocus.current = null;
+  }, [pending]);
   const ids = [...new Set(entries.flatMap((entry) => (entry.threadId ? [entry.threadId] : [])))].join("\0");
   useEffect(() => {
     if (!ids) return;
@@ -69,6 +104,67 @@ export function QueueMenu({ projectId }: { projectId: string }) {
     setError(null);
     try { await action(); if (focus) focusTarget.current = focus; await query.refresh(); } catch (cause) { focusTarget.current = null; setError(errorMessage(cause)); }
   };
+  /** One move at a time. `focus` selects the node a keyboard move came from. */
+  const move = async (taskId: string, position: number, focus?: string) => {
+    if (pending) return;
+    setError(null);
+    moveFocus.current = focus ?? null;
+    setPending({ taskId, position });
+    try {
+      await rpc.call("queueMove", { taskId, position, actor: "owner" });
+      setPending((current) => current && { ...current, confirmedOn: latest.current });
+      await query.refresh();
+    } catch (cause) {
+      if (focus && document.activeElement === contentRef.current?.querySelector(focus)) moveFocus.current = focus;
+      setPending(null);
+      setError(errorMessage(cause));
+    }
+  };
+  const remove = (taskId: string) => () => rpc.call("queueRemove", { taskId, actor: "owner" });
+  const arrowTarget = (event: KeyboardEvent, index: number) => ready[index + (event.key === "ArrowUp" ? -1 : 1)];
+  const drop = ({ active, over }: DragEndEvent) => {
+    const target = ready.find((entry) => entry.taskId === over?.id);
+    if (target && target.taskId !== active.id) void move(String(active.id), target.position);
+  };
+  const renderRow = (entry: (typeof entries)[number], index: number, rows: typeof entries, isReady: boolean, handle?: Handle) => {
+    const showReason = !isReady || (entry.waiting?.reason !== "behind_head" && (index === 0 || entry.waiting?.reason === "auto_refused" || entry.waiting?.reason === "auto_retry_wait"));
+    const itemFocus = `[data-task-id="${entry.taskId}"]`, handleFocus = `[data-handle="${entry.taskId}"]`;
+    const takes = isReady ? "" : ` · Takes place ${readyPlace(entries, entry.taskId)!.place} when free`;
+    // The desktop menu cancels Tab and Up/Down walk the cards, so Left and Right step between a card and its handle.
+    const step = (event: KeyboardEvent, key: string, selector: string) => {
+      if (event.key !== key) return;
+      event.preventDefault();
+      event.currentTarget.parentElement?.querySelector<HTMLElement>(selector)?.focus();
+    };
+    return <>
+      {handle ? <button type="button" ref={handle.ref} {...handle.props} data-handle={entry.taskId} aria-label={`Reorder ${entry.key}`} className="relative inline-flex size-7 shrink-0 cursor-grab touch-none items-center justify-center rounded-md text-muted-foreground before:absolute before:-inset-1 hover:bg-state-hover hover:text-foreground focus-visible:bg-state-hover active:cursor-grabbing" data-vaul-no-drag="" onKeyDown={(event) => {
+        step(event, "ArrowRight", "[data-task-id]");
+        if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+        event.preventDefault(); event.stopPropagation();
+        const other = arrowTarget(event, index);
+        if (other) void move(entry.taskId, other.position, handleFocus);
+      }}><Icon name="DragDropVertical" aria-hidden className="size-3.5 opacity-60 group-hover/queue-row:opacity-100" /></button> : null}
+      {isReady ? <span className="flex min-w-4 shrink-0 items-center justify-end pt-1.5 tabular-nums text-muted-foreground">{index + 1}</span> : null}
+      <DropdownMenuItem data-task-id={entry.taskId} aria-keyshortcuts={`${handle ? "ArrowLeft " : ""}${isReady ? "Alt+ArrowUp Alt+ArrowDown Delete" : "Delete"}`} className="min-w-0 flex-1 whitespace-normal text-left max-md:hover:bg-state-hover" onSelect={() => navigation.go({ kind: "task", taskKey: entry.key })} onKeyDown={(event) => {
+        if (handle) step(event, "ArrowLeft", "[data-handle]");
+        const moves = isReady && event.altKey && (event.key === "ArrowUp" || event.key === "ArrowDown");
+        const removes = event.key === "Delete" || event.key === "Backspace";
+        if (!moves && !removes) return;
+        event.preventDefault(); event.stopPropagation();
+        if (moves) { const other = arrowTarget(event, index); if (other) void move(entry.taskId, other.position, itemFocus); }
+        else void act(remove(entry.taskId), { taskId: (rows[index + 1] ?? rows[index - 1])?.taskId ?? null, settled: (list) => !list.some((item) => item.taskId === entry.taskId) });
+      }}>
+        <div className="min-w-0 space-y-1 [overflow-wrap:anywhere]">
+          <div>{entry.key} · {entry.title}</div>
+          {entry.threadId || (showReason && entry.waiting) ? <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-muted-foreground">
+            {entry.threadId ? <LeadName threadId={entry.threadId} working={states[entry.threadId]} /> : null}
+            {showReason && entry.waiting?.blockers?.length ? <><span>Blocked by</span>{entry.waiting.blockers.map((blocker, at, all) => <span key={blocker.key} className="inline-flex min-w-0 items-center gap-1"><StatusIcon projectId={projectId} status={blocker.status} /><span>{blocker.key} · {statuses.label(blocker.status)}{at === all.length - 1 ? takes : ""}</span></span>)}</> : showReason && entry.waiting ? <span className="min-w-0">{reasonText(entry.waiting, isReady && index === 0)}{takes}</span> : null}
+          </div> : null}
+        </div>
+      </DropdownMenuItem>
+      <button type="button" tabIndex={-1} className="grid size-6 shrink-0 place-items-center" aria-label={`Remove ${entry.key} from the queue`} onClick={() => void act(remove(entry.taskId))}><Icon name="Trash2" className="size-3.5" /></button>
+    </>;
+  };
   return <DropdownMenu onOpenChange={(open) => { if (open) {
     setBoundary(triggerRef.current?.closest("[data-dialog-scope]") ?? undefined);
     void query.refresh();
@@ -85,34 +181,15 @@ export function QueueMenu({ projectId }: { projectId: string }) {
       {query.data === undefined && !query.error ? <p role="status" className="px-2 py-1 text-sm text-muted-foreground">Loading queue…</p> : null}
       {query.data && !query.error && !entries.length ? <p className="px-2 py-1 text-sm text-muted-foreground">Queue is empty</p> : null}
       {query.data && !query.error && entries.length ? ([{ title: "Ready to start", rows: ready }, { title: "Waiting", rows: waiting }] as const).map(({ title, rows }) => <section key={title} aria-label={title} className="mb-2 border-b border-border pb-2 text-xs last:border-0">
-        <div className="flex flex-wrap items-baseline gap-2 px-2 py-2"><strong className="text-sm">{title}</strong><span className="text-muted-foreground">{rows.length}</span>{title === "Waiting" ? <span className="text-muted-foreground">Each keeps its place and joins the list above once it is free</span> : null}</div>
+        <div className="flex flex-wrap items-baseline gap-2 px-2 py-2"><strong className="text-sm">{title}</strong><span className="text-muted-foreground">{rows.length}</span></div>
         {title === "Ready to start" && !rows.length ? <p className="px-2 pb-2 text-sm text-muted-foreground">Every card waits for something. A free place stays empty until one of them is free.</p> : null}
-        {rows.map((entry, index) => {
-          const isDragging = drag?.taskId === entry.taskId;
-          const dropEdge = over?.taskId === entry.taskId ? over.edge : null;
-          const dragState = isDragging ? "dragging" : dropEdge === "top" ? "drop-before" : dropEdge === "bottom" ? "drop-after" : undefined;
-          const showReason = title === "Waiting" || (entry.waiting?.reason !== "behind_head" && (index === 0 || entry.waiting?.reason === "auto_refused" || entry.waiting?.reason === "auto_retry_wait"));
-          return <div key={entry.taskId} draggable data-state={dragState} className={`relative flex items-start gap-2 py-1 ${isDragging ? "opacity-50" : ""}`} onDragStart={(event) => { event.dataTransfer.effectAllowed = "move"; setDrag({ taskId: entry.taskId, position: entry.position }); }} onDragEnd={() => { setDrag(null); setOver(null); }} onDragOver={(event) => { if (!drag || drag.taskId === entry.taskId || !rows.some((row) => row.taskId === drag.taskId)) { setOver(null); return; } event.preventDefault(); setOver({ taskId: entry.taskId, edge: drag.position > entry.position ? "top" : "bottom" }); }} onDrop={(event) => { event.preventDefault(); if (drag && drag.taskId !== entry.taskId && rows.some((row) => row.taskId === drag.taskId)) void act(() => rpc.call("queueMove", { taskId: drag.taskId, position: entry.position, actor: "owner" })); setDrag(null); setOver(null); }}>
-          {dropEdge ? <span aria-hidden className={`absolute inset-x-0 h-0.5 bg-primary ${dropEdge === "top" ? "top-0" : "bottom-0"}`} /> : null}
-          <span className="flex min-w-6 shrink-0 items-center justify-end pt-1.5 tabular-nums text-muted-foreground">{title === "Ready to start" ? index + 1 : <Icon name={entry.waiting?.reason === "blocked" ? "Lock" : "CircleHelp"} className="size-3" />}</span>
-          <DropdownMenuItem data-task-id={entry.taskId} aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown Delete" className="min-w-0 flex-1 whitespace-normal text-left max-md:hover:bg-state-hover" onSelect={() => navigation.go({ kind: "task", taskKey: entry.key })} onKeyDown={(event) => {
-            const move = event.altKey && (event.key === "ArrowUp" || event.key === "ArrowDown");
-            const remove = event.key === "Delete" || event.key === "Backspace";
-            if (!move && !remove) return;
-            event.preventDefault(); event.stopPropagation();
-            if (move) { const other = rows[index + (event.key === "ArrowUp" ? -1 : 1)]; if (!other) return; const position = other.position; void act(() => rpc.call("queueMove", { taskId: entry.taskId, position, actor: "owner" }), { taskId: entry.taskId, settled: (list) => list.some((item) => item.taskId === entry.taskId && item.position === position) }); }
-            else void act(() => rpc.call("queueRemove", { taskId: entry.taskId, actor: "owner" }), { taskId: (rows[index + 1] ?? rows[index - 1])?.taskId ?? null, settled: (list) => !list.some((item) => item.taskId === entry.taskId) });
-          }}>
-            <div className="min-w-0 space-y-1 [overflow-wrap:anywhere]">
-              <div>{entry.key} · {entry.title}</div>
-              {entry.threadId || (showReason && entry.waiting) ? <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-muted-foreground">
-                {entry.threadId ? <LeadName threadId={entry.threadId} working={states[entry.threadId]} /> : null}
-                {showReason && entry.waiting?.blockers?.length ? <><span>Blocked by</span>{entry.waiting.blockers.map((blocker) => <span key={blocker.key} className="inline-flex min-w-0 items-center gap-1"><StatusIcon projectId={projectId} status={blocker.status} /><span>{blocker.key} · {statuses.label(blocker.status)}</span></span>)}</> : showReason && entry.waiting ? <span className="min-w-0">{reasonText(entry.waiting, title === "Ready to start" && index === 0)}</span> : null}
-              </div> : null}
-            </div>
-          </DropdownMenuItem>
-          <button type="button" tabIndex={-1} className="grid size-6 shrink-0 place-items-center" aria-label={`Remove ${entry.key} from the queue`} onClick={() => void act(() => rpc.call("queueRemove", { taskId: entry.taskId, actor: "owner" }))}><Icon name="Trash2" className="size-3.5" /></button>
-        </div>; })}
+        {title === "Ready to start" && rows.length > 1
+          ? <DndContext sensors={sensors} collisionDetection={closestCenter} modifiers={[keepInList]} onDragEnd={drop} accessibility={{ screenReaderInstructions: { draggable: "Press the up or down arrow to move this card." } }}>
+              <SortableContext items={rows.map((entry) => entry.taskId)} strategy={verticalListSortingStrategy}>
+                <div>{rows.map((entry, index) => <SortableRow key={entry.taskId} id={entry.taskId} disabled={pending !== null}>{(handle) => renderRow(entry, index, rows, true, handle)}</SortableRow>)}</div>
+              </SortableContext>
+            </DndContext>
+          : rows.map((entry, index) => <div key={entry.taskId} className="relative flex items-start gap-2 py-1">{renderRow(entry, index, rows, title === "Ready to start")}</div>)}
       </section>) : null}
       {error ? <p role="alert" className="text-destructive">{error}</p> : null}
     </DropdownMenuContent>

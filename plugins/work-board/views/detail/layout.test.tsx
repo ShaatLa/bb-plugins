@@ -49,7 +49,7 @@ function render(surface: "main" | "side" = "main", withThread = false, queued = 
       listBbProjects: () => ({ bbProjects: [] }),
       listTaskCardMeta: () => ({ metadata: queued || pauses.length ? [{ taskId: task.id, taskThreads: [], ...(queued ? { queue: { threadId: "thr_example", position: 2 } } : {}), ...(pauses.length ? { pauses } : {}) }] : [] }),
       queueRemove: () => ({}),
-      projectQueueList: () => (queuesPending ? new Promise(() => {}) : { entries: [1, 2, 3, 4].map((position) => ({ position, threadId: "thr_example" })) }),
+      projectQueueList: () => (queuesPending ? new Promise(() => {}) : { entries: [1, 2, 3, 4].map((position) => ({ taskId: position === 2 ? task.id : `other-${position}`, position, threadId: "thr_example" })) }),
     },
   };
   return surface === "main"
@@ -125,10 +125,11 @@ describe("task view layout", () => {
     expect(within(sessions).queryByRole("button", { name: "Send to another thread" })).toBeNull();
     expect(within(sessions).queryByRole("button", { name: /^Unassign/ })).toBeNull();
   });
-  it("shows the queue place without the total while the queue loads", async () => {
+  it("shows the lead without a place while the queue loads", async () => {
     const slot = render("main", false, true, true);
     const queue = await slot.findByRole("region", { name: "Queue" });
-    await waitFor(() => expect(queue.textContent).toContain("#2 · Example worker"));
+    await waitFor(() => expect(queue.textContent).toContain("Example worker"));
+    expect(queue.textContent).not.toContain("#2");
     expect(callCount(slot, "projectQueueList")).toBeGreaterThan(0);
   });
   it.each([480, 640])("shows the queue position on one truncated line in the Queue section at %ipx", async (width) => {

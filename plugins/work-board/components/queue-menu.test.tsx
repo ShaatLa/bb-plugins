@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { QueueMenu } from "./queue-menu";
 const state = vi.hoisted(() => ({ queues: [] as any[] | undefined, calls: [] as any[], failure: false, error: "", refresh: vi.fn(), go: vi.fn(), gate: null as Promise<void> | null, reads: [] as any[] }));
@@ -33,7 +33,8 @@ it("separates skipped cards and numbers eligible cards in queue order", async ()
   expect(within(waiting).getAllByRole("menuitem")).toHaveLength(3);
   expect(within(waiting).getByText(/EXA-9/)).toBeTruthy();
   expect(within(waiting).getByText(/card is paused/)).toBeTruthy();
-  expect(within(waiting).getByText("Waits for your answer")).toBeTruthy();
+  expect(within(waiting).getByText(/^Waits for your answer/)).toBeTruthy();
+  expect(within(waiting).getAllByText(/ · Takes place 1 when free$/)).toHaveLength(3);
   expect(within(waiting).queryByText("No lead")).toBeNull();
 });
 it("does not show a behind-head reason for the first ready unassigned card", async () => {
@@ -71,18 +72,106 @@ it("moves to the adjacent member of its group using that card's underlying rank"
   fireEvent.click(screen.getByRole("button", { name: "Remove EXA-2 from the queue" }));
   await waitFor(() => expect(state.calls).toContainEqual(["queueRemove", { taskId: "task2", actor: "owner" }]));
 });
-it("only allows dragging onto a card in the same group", async () => {
-  state.queues = [entry(1, 1, null), { ...entry(2, 2, null), waiting: { reason: "auto_skipped", detail: "the card is paused" } }, entry(3, 3, null)];
-  render(<QueueMenu projectId="proj_example" />);
+const paused = { reason: "auto_skipped", detail: "not started automatically: the card is paused" };
+const openQueue = async () => {
+  const view = render(<QueueMenu projectId="proj_example" />);
   fireEvent.pointerDown(screen.getByRole("button", { name: /Queue: next/ }), { button: 0, ctrlKey: false });
-  const row = async (n: number) => (await screen.findByRole("menuitem", { name: new RegExp(`EXA-${n}`) })).closest("[draggable]")!;
-  const transfer = { effectAllowed: "move", setData: () => {}, getData: () => "" };
-  fireEvent.dragStart(await row(3), { dataTransfer: transfer });
-  fireEvent.drop(await row(2), { dataTransfer: transfer });
+  return { view, menu: await screen.findByRole("menu") };
+};
+const order = (menu: HTMLElement, region = "Ready to start") => within(within(menu).getByRole("region", { name: region })).getAllByRole("menuitem").map((item) => item.textContent!.match(/EXA-\d+/)![0]);
+/** Drags a ready row by its handle onto the place of another; jsdom has no layout, so each row is 40px tall in DOM order. */
+async function drag(menu: HTMLElement, from: number, to: number, releaseOver?: Element, past = 0) {
+  const rows = Array.from(menu.querySelectorAll("[data-handle]"), (handle) => handle.parentElement!);
+  rows.forEach((row, index) => { row.getBoundingClientRect = () => ({ top: index * 40, bottom: index * 40 + 40, height: 40, left: 0, right: 200, width: 200, x: 0, y: index * 40, toJSON: () => ({}) }); });
+  const handle = within(menu).getByRole("button", { name: `Reorder EXA-${from}` });
+  const source = rows.indexOf(handle.parentElement!) * 40, target = rows.indexOf(within(menu).getByRole("button", { name: `Reorder EXA-${to}` }).parentElement!) * 40;
+  fireEvent.pointerDown(handle, { button: 0, isPrimary: true, clientX: 5, clientY: source + 10 });
+  fireEvent.pointerMove(document, { isPrimary: true, clientX: 5, clientY: source + 20 });
+  await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+  fireEvent.pointerMove(document, { isPrimary: true, clientX: 5, clientY: target + 10 + past });
+  await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+  fireEvent.pointerUp(releaseOver ?? handle, { isPrimary: true, clientX: 5, clientY: target + 10 + past });
+}
+it("gives a waiting card no icon and no way to reorder it, and says which number it takes when free", async () => {
+  state.queues = [entry(1), { ...entry(2), waiting: paused }, entry(3), { ...entry(4), waiting: paused }, { ...entry(5), waiting: paused }];
+  const { menu } = await openQueue();
+  const waiting = within(menu).getByRole("region", { name: "Waiting" });
+  const items = within(waiting).getAllByRole("menuitem");
+  expect(items.map((item) => item.textContent!.match(/Takes place (\d+) when free/)![1])).toEqual(["2", "3", "3"]);
+  expect(waiting.querySelector("[data-handle], [draggable], svg[data-icon-root]")).toBeNull();
+  expect(within(waiting).queryByRole("button", { name: /Reorder/ })).toBeNull();
+  expect(within(waiting).queryByText(/keeps its place/)).toBeNull();
+  for (const item of items) { expect(item.getAttribute("aria-keyshortcuts")).toBe("Delete"); fireEvent.keyDown(item, { key: "ArrowUp", altKey: true }); fireEvent.keyDown(item, { key: "ArrowDown", altKey: true }); }
   expect(state.calls).toHaveLength(0);
-  fireEvent.dragStart(await row(3), { dataTransfer: transfer });
-  fireEvent.drop(await row(1), { dataTransfer: transfer });
-  await waitFor(() => expect(state.calls).toContainEqual(["queueMove", { taskId: "task3", position: 1, actor: "owner" }]));
+  fireEvent.keyDown(items[0]!, { key: "Delete" });
+  fireEvent.click(within(waiting).getByRole("button", { name: "Remove EXA-4 from the queue" }));
+  await waitFor(() => expect(state.calls).toEqual([["queueRemove", { taskId: "task2", actor: "owner" }], ["queueRemove", { taskId: "task4", actor: "owner" }]]));
+  fireEvent.click(items[2]!);
+  expect(state.go).toHaveBeenCalledWith({ kind: "task", taskKey: "EXA-5" });
+});
+it("drags a ready card by its handle and keeps the dropped order until the server's read shows it", async () => {
+  state.queues = [entry(1), { ...entry(2), waiting: paused }, entry(3), entry(4)];
+  const { view, menu } = await openQueue();
+  await drag(menu, 1, 4, within(menu).getByRole("menuitem", { name: /EXA-3 · Card 3/ }));
+  expect(order(menu)).toEqual(["EXA-3", "EXA-4", "EXA-1"]);
+  expect(state.calls).toEqual([["queueMove", { taskId: "task1", position: 4, actor: "owner" }]]);
+  // The release that ended the drag picked no card.
+  expect(state.go).not.toHaveBeenCalled();
+  await waitFor(() => expect(state.refresh).toHaveBeenCalledTimes(2));
+  view.rerender(<QueueMenu projectId="proj_example" />);
+  expect(order(menu)).toEqual(["EXA-3", "EXA-4", "EXA-1"]);
+  state.queues = [{ ...entry(2, 1), waiting: paused }, entry(3, 2), entry(4, 3), entry(1, 4)];
+  view.rerender(<QueueMenu projectId="proj_example" />);
+  expect(order(menu)).toEqual(["EXA-3", "EXA-4", "EXA-1"]);
+  // The read replaced the dropped order: a later one is shown as it is.
+  state.queues = [entry(1), entry(3, 2)];
+  view.rerender(<QueueMenu projectId="proj_example" />);
+  expect(order(menu)).toEqual(["EXA-1", "EXA-3"]);
+});
+it("drops a card dragged past the ready group at its end", async () => {
+  state.queues = [entry(1), entry(2), entry(3), { ...entry(4), waiting: paused }];
+  const { menu } = await openQueue();
+  // Far below the last ready row, over the Waiting group.
+  await drag(menu, 1, 3, undefined, 300);
+  expect(state.calls).toEqual([["queueMove", { taskId: "task1", position: 3, actor: "owner" }]]);
+});
+it("puts the order back with the server's error when it refuses the move", async () => {
+  state.queues = [entry(1), entry(2)];
+  state.failure = true;
+  let release!: () => void;
+  state.gate = new Promise((resolve) => { release = resolve; });
+  const { menu } = await openQueue();
+  await drag(menu, 2, 1);
+  expect(order(menu)).toEqual(["EXA-2", "EXA-1"]);
+  release();
+  expect((await within(menu).findByRole("alert")).textContent).toBe("Order refused");
+  expect(order(menu)).toEqual(["EXA-1", "EXA-2"]);
+});
+it("reaches a handle with keys from the Queue button, moves the card and keeps the focus there", async () => {
+  state.queues = [entry(1), { ...entry(2), waiting: paused }, entry(3)];
+  render(<QueueMenu projectId="proj_example" />);
+  const press = (key: string) => fireEvent.keyDown(document.activeElement!, { key });
+  screen.getByRole("button", { name: /Queue: next/ }).focus();
+  press("Enter");
+  const menu = await screen.findByRole("menu");
+  const item = (key: string) => within(menu).getByRole("menuitem", { name: new RegExp(`${key} ·`) });
+  const handle = () => within(menu).getByRole("button", { name: "Reorder EXA-3" });
+  await waitFor(() => expect(document.activeElement).toBe(item("EXA-1")));
+  press("ArrowDown");
+  await waitFor(() => expect(document.activeElement).toBe(item("EXA-3")));
+  press("ArrowLeft");
+  expect(document.activeElement).toBe(handle());
+  press("ArrowUp");
+  expect(order(menu)).toEqual(["EXA-3", "EXA-1"]);
+  expect(document.activeElement).toBe(handle());
+  await waitFor(() => expect(state.calls).toEqual([["queueMove", { taskId: "task3", position: 1, actor: "owner" }]]));
+  press("ArrowRight");
+  expect(document.activeElement).toBe(item("EXA-3"));
+});
+it("gives the only ready card no handle", async () => {
+  state.queues = [entry(1), { ...entry(2), waiting: paused }];
+  const { menu } = await openQueue();
+  expect(within(menu).queryByRole("button", { name: /Reorder/ })).toBeNull();
 });
 
 it("reads the project's one queue and opens a card, closing the menu", async () => {
@@ -124,7 +213,7 @@ it("restores focus after keyboard move and removal", async () => {
   state.queues = [entry(1), entry(2, 2)];
   view.rerender(<QueueMenu projectId="proj_example" />);
   expect(document.activeElement).toBe(item("EXA-2"));
-  expect(item("EXA-2").getAttribute("aria-keyshortcuts")).toBe("Alt+ArrowUp Alt+ArrowDown Delete");
+  expect(item("EXA-2").getAttribute("aria-keyshortcuts")).toBe("ArrowLeft Alt+ArrowUp Alt+ArrowDown Delete");
 });
 it("does not move focus after a refused keyboard move", async () => {
   state.queues = [entry(1), entry(2), entry(3)];
@@ -178,7 +267,7 @@ it("keeps Radix arrow navigation and Enter selection", async () => {
   items[2]!.focus();
   fireEvent.keyDown(items[2]!, { key: "ArrowDown", altKey: true });
   expect(state.calls).toHaveLength(0);
-  items.forEach((item) => expect(item.getAttribute("aria-keyshortcuts")).toBe("Alt+ArrowUp Alt+ArrowDown Delete"));
+  items.forEach((item) => expect(item.getAttribute("aria-keyshortcuts")).toBe("ArrowLeft Alt+ArrowUp Alt+ArrowDown Delete"));
   fireEvent.keyDown(items[2]!, { key: "Enter" });
   expect(state.go).toHaveBeenCalledWith({ kind: "task", taskKey: "EXA-3" });
   await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());

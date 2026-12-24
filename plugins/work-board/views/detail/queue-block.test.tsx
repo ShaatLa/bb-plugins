@@ -94,6 +94,48 @@ it("moves by the rank in the card's current metadata after other cards left the 
   // A removal elsewhere moved the card up; the refreshed metadata names the new rank, and Move up asks for the rank above it.
   handlers.projectQueueList = () => ({ entries: [entry("t1", 1, { threadId: "thr_exec" }), entry("t2", 2, { threadId: "thr_exec" })] });
   view.rerender(<QueueBlock taskId="t2" projectId="proj_t" queue={{ kind: "executor", threadId: "thr_exec", position: 2, lanePosition: 2 }} />);
+  await waitFor(() => expect(view.container.textContent).toContain("2 of 2"));
   fireEvent.click(screen.getByRole("button", { name: "Move up in the queue" }));
   await waitFor(() => expect(calls).toContainEqual(["queueMove", { taskId: "t2", position: 1, actor: "owner" }]));
+});
+
+const paused = { reason: "auto_skipped", detail: "not started automatically: the card is paused" };
+const button = (name: string) => screen.getByRole("button", { name }) as HTMLButtonElement;
+
+it("counts a ready card's place among the ready ones, as the queue window does, and moves it past the next ready card", async () => {
+  handlers.projectQueueList = () => ({ entries: [entry("t0", 1), entry("t1", 2, { waiting: paused }), entry("t2", 3), entry("t3", 4, { waiting: paused }), entry("t4", 5)] });
+  render(<QueueBlock taskId="t2" projectId="proj_t" queue={{ kind: "start", threadId: null, position: 3 }} />);
+  const section = await screen.findByRole("region", { name: "Queue" });
+  await waitFor(() => expect(section.textContent).toContain("Queue · 2 of 3 · No lead"));
+  expect(section.textContent).not.toContain("when free");
+  fireEvent.click(button("Move up in the queue"));
+  await waitFor(() => expect(calls).toContainEqual(["queueMove", { taskId: "t2", position: 1, actor: "owner" }]));
+  await waitFor(() => expect(button("Move down in the queue").disabled).toBe(false));
+  fireEvent.click(button("Move down in the queue"));
+  await waitFor(() => expect(calls).toContainEqual(["queueMove", { taskId: "t2", position: 5, actor: "owner" }]));
+});
+
+it("says which number a waiting card takes when free, and the arrows change it", async () => {
+  let entries = [entry("t0", 1), entry("t1", 2, { threadId: "thr_exec", waiting: paused }), entry("t2", 3)];
+  handlers.projectQueueList = () => ({ entries });
+  handlers.queueMove = ({ position }) => { entries = [entry("t1", 1, { threadId: "thr_exec", waiting: paused }), entry("t0", 2), entry("t2", 3)]; return { position }; };
+  render(<QueueBlock taskId="t1" projectId="proj_t" queue={{ kind: "executor", threadId: "thr_exec", position: 2 }} />);
+  const section = await screen.findByRole("region", { name: "Queue" });
+  await waitFor(() => expect(section.textContent).toContain("the card is paused · Takes place 2 when free"));
+  expect(section.textContent).not.toMatch(/\d of \d/);
+  fireEvent.click(button("Move up in the queue"));
+  await waitFor(() => expect(section.textContent).toContain("Takes place 1 when free"));
+  expect(calls).toContainEqual(["queueMove", { taskId: "t1", position: 1, actor: "owner" }]);
+  // No ready card is ahead of it now.
+  await waitFor(() => expect(button("Move down in the queue").disabled).toBe(false));
+  expect(button("Move up in the queue").disabled).toBe(true);
+});
+
+it("disables the arrow with no ready neighbour on its side", async () => {
+  handlers.projectQueueList = () => ({ entries: [entry("t0", 1, { waiting: paused }), entry("t1", 2), entry("t2", 3, { waiting: paused })] });
+  render(<QueueBlock taskId="t1" projectId="proj_t" queue={{ kind: "start", threadId: null, position: 2 }} />);
+  const section = await screen.findByRole("region", { name: "Queue" });
+  await waitFor(() => expect(section.textContent).toContain("1 of 1"));
+  expect(button("Move up in the queue").disabled).toBe(true);
+  expect(button("Move down in the queue").disabled).toBe(true);
 });
