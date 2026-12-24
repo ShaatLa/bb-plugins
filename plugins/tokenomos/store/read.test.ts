@@ -1,11 +1,11 @@
 import Database from 'better-sqlite3';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { MIGRATIONS } from './schema.js';
 import { fixture } from './fixture.js';
-import { rangeBounds, summary, threadCosts, costSum, costSumSpans, compactionEstimate, compactionsInRange, topThreads, type Effect } from './read.js';
+import { rangeBounds, shiftWindow, summary, threadCosts, costSum, costSumSpans, compactionEstimate, compactionsInRange, topThreads, type Effect } from './read.js';
 import { createStore } from './write.js';
 import { RECOVERED, ESTIMATED, type UsageRow } from '../contract.js';
 
@@ -151,6 +151,19 @@ it('keeps local tool usage free in mixed lifetime totals', () => {
   expect(s.cost).toMatchObject({ usd:0.00036,partial:false,tokens:{ freshIn:200 } });
   expect(threadCosts(db,['a'],false,overrides).threads[0].own).toEqual(s.cost);
 });
+describe('shiftWindow', () => {
+  afterEach(() => vi.unstubAllEnvs());
+  it('moves both ends by whole local days, across the October clock change too', () => {
+    vi.stubEnv('TZ', 'Europe/Nicosia');
+    const window = { from: +new Date(2026, 10, 1), to: +new Date(2026, 10, 1, 12) };
+    for (const [range, days] of [['day', 1], ['week', 7], ['month', 30], ['3m', 91]] as const) for (const k of [1, 2]) {
+      expect(shiftWindow(window, range, k), `${range} ${k}`).toEqual({ from: +new Date(2026, 10, 1 - k * days), to: +new Date(2026, 10, 1 - k * days, 12) });
+    }
+    // Clocks went back on 25 October: noon stays noon, so the distance is not a whole number of days.
+    expect(new Date(shiftWindow(window, 'week', 1).from).toISOString()).toBe('2026-10-24T21:00:00.000Z');
+  });
+});
+
 describe('costs.sum with spans', () => {
   const o = { overrides, now, rawRetentionDays: 30, rollupRetentionDays: 200 };
   const fresh = (r: ReturnType<typeof costSumSpans>) => r.cost.tokens.freshIn;

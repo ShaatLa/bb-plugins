@@ -46,6 +46,16 @@ export function rangeBounds(range: Range, now: number) {
   }
   return { from, to: now, previousFrom: from - (now - from), previousTo: from, starts };
 }
+/** The same stretch `k` periods earlier. Both ends move by local calendar days, so the time of day survives a clock change. */
+export function shiftWindow(window: { from: number; to: number }, range: Range, k: number) {
+  const days = k * { day: 1, week: 7, month: 30, '3m': 91 }[range];
+  const back = (at: number) => { const d = new Date(at); d.setDate(d.getDate() - days); return +d; };
+  return { from: back(window.from), to: back(window.to) };
+}
+/** The first hour with recorded usage, or `now` when nothing is recorded yet. */
+export function recordedFrom(db: Database, now: number): number {
+  return (db.prepare('SELECT MIN(hour) AS hour FROM usage_hourly').get() as { hour: number | null }).hour ?? now;
+}
 function flags(db: Database, from: number, to: number, outside: boolean, projectId?: string) {
   return db.prepare(`SELECT COALESCE(MAX((r.flags & ?) != 0 OR c.partial = 1),0) AS partial,
     COALESCE(MAX((r.flags & ?) != 0),0) AS estimated FROM usage_raw r LEFT JOIN thread_cov c ON c.thread_id=r.thread_id

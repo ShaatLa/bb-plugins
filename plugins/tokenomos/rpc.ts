@@ -17,7 +17,7 @@ import { rankProviders, wholeProviders } from './ingest/preferred.js';
 import { accountRef, forecastNeeds, isWeeklyGeneral, projectShares, weeklyForecast } from './store/forecast.js';
 import { accept, isUnset, sizeOf, update, type PriceState, type Sample } from './store/plan-alert.js';
 import { parseSizes } from './components/pool.js';
-import { economics, exportDelivery } from './delivery.js';
+import { economics, exportDelivery, trend } from './delivery.js';
 import { projectsSchema } from './delivery-contract.js';
 
 export type Settings = { rawRetentionDays: number; rollupRetentionDays: number; referenceModel: string; includeOutsideBb: boolean; priceOverrides: string; contextWatchTokens?:number; heavyModels?: string; heavyTargetPercent?: number; language?: string; planMultipliers?: string; alertActiveMinutes?: number; alertContextTokens?: number; alertRecipient?: string; alertTarget?: string };
@@ -323,9 +323,11 @@ export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHan
       return {projects:result.projects.map(p=>({id:p.id,name:p.name??p.prefix??p.id,linkedBbProjectId:p.linkedBbProjectId}))};
     },
     "delivery.page": async i => {
-      const o=await options(), {from,to}=read.rangeBounds(i.range,o.now);
-      return economics(db,sdk,{projectId:i.projectId,from:new Date(from).toISOString(),to:new Date(to).toISOString()},o);
+      const o=await options(), current=read.rangeBounds(i.range,o.now);
+      const report=await economics(db,sdk,{projectId:i.projectId,from:new Date(current.from).toISOString(),to:new Date(current.to).toISOString()},{...o,recordedFrom:read.recordedFrom(db,o.now)},read.shiftWindow(current,i.range,1));
+      return {...report,timeZone:Intl.DateTimeFormat().resolvedOptions().timeZone};
     },
+    "delivery.trend": async i => { const o=await options(); return trend(db,sdk,i,{...o,recordedFrom:read.recordedFrom(db,o.now)}); },
     watchlist: async () => {
       const o=await options(), threshold=o.contextWatchTokens ?? 300000, key=JSON.stringify([threshold,o.overrides]);
       if (!watched || o.now-watched.at>=30000 || watched.key!==key) watched={at:o.now,key,value:watchlist(db,o.now,threshold,o.overrides)};

@@ -1039,7 +1039,7 @@ describe.each(LANGS)('Unit economics (%s)', lang => {
     fireEvent.keyDown(trigger,{key:'Enter'});
     fireEvent.keyDown(await within(document.body).findByRole('option',{name:'Example'}),{key:'Enter'});
     await slot.findByText(lang==='ru'?'Данные неполные; фактические расходы могут быть больше.':'Data is incomplete; amounts may be lower than the actual cost.');
-    expect(slot.getAllByText(lang==='ru'?'Мало данных: нужно не менее пяти наблюдений.':'Not enough data: at least five samples are needed.').length).toBeGreaterThan(0);
+    expect(slot.getAllByText(lang==='ru'?'мало данных':'not enough data').length).toBeGreaterThan(0);
     expect(slot.getByText(lang==='ru'?'Исполнитель':'Executor')).toBeTruthy();
     const chart=slot.getByTitle(lang==='ru'?'Проверка':'Checker');
     expect(chart.getAttribute('style')).toContain('light-dark');
@@ -1085,10 +1085,10 @@ describe.each(LANGS)('Unit economics (%s)', lang => {
     fireEvent.mouseDown(slot.getByRole('tab',{name:'Unit economics'}),{button:0});
     const trigger=await slot.findByRole('combobox',{name:lang==='ru'?'Проект':'Project'});fireEvent.keyDown(trigger,{key:'Enter'});fireEvent.keyDown(await within(document.body).findByRole('option',{name:'Example'}),{key:'Enter'});
     const label=await slot.findByText(lang==='ru'?'Принято с первого ревью':'Accepted on first review');
-    const text=label.closest('div.rounded-lg')!.textContent!;
+    const text=label.closest('button')!.textContent!;
     expect(text).toContain('50'); expect(text).not.toContain('≥');expect(text).not.toContain(lang==='ru'?'неполные данные':'incomplete');
     expect(slot.queryByText(lang==='ru'?'Данные неполные; фактические расходы могут быть больше.':'Data is incomplete; amounts may be lower than the actual cost.')).toBeNull();
-    const direct=slot.getByText(lang==='ru'?'Прямая стоимость карточки':'Direct cost per task').closest('div.rounded-lg')!;
+    const direct=slot.getByText(lang==='ru'?'Прямая стоимость карточки':'Direct cost per task').closest('button')!;
     expect(direct.querySelector('.text-2xl')?.textContent).not.toContain(lang==='ru'?'Данные неполные':'Incomplete data');
     expect(direct.textContent).toContain(lang==='ru'?'Данные неполные':'Incomplete data');
   });
@@ -1096,5 +1096,179 @@ describe.each(LANGS)('Unit economics (%s)', lang => {
     const {slot}=await page('week/provider',{'delivery.projects':()=>{throw Error('offline');}},lang);
     fireEvent.mouseDown(slot.getByRole('tab',{name:'Unit economics'}),{button:0});
     await slot.findByText(lang==='ru'?/Вкладка «Расходы» работает без Work Board/:/The Expenses tab works without Work Board/);
+  });
+});
+
+describe.each(LANGS)('Unit economics trend window (%s)', lang => {
+  const ru = lang === 'ru';
+  const clean = { partial: false, reasons: [] as string[] };
+  const stat = (value: number | null, samples = 6, partial = false) => ({ value, samples, partial, estimated: false });
+  const none = stat(null, 0);
+  // The current cutoff is not noon.
+  const CUT = new Date(2026, 10, 29, 9, 17).toISOString();
+  const period = (week: number, over: Record<string, unknown> = {}) => ({
+    from: new Date(2026, 10, 23 - 7 * week).toISOString(), to: week ? new Date(2026, 10, 29 - 7 * week, 9, 17).toISOString() : CUT,
+    available: true, coverage: clean, fullCostPerDoneCardUsd: 10 + week, fullCostCoverage: { ...clean, estimated: false }, doneCards: 6,
+    medianDirectUsd: stat(4), medianCycleMs: stat(7_200_000), medianWorkMs: stat(3_600_000), medianPrUsd: stat(3), prCoverage: clean,
+    projectSpend: cost(20), directSpend: cost(12), coordination: cost(8), coordinationShare: { value: .4, partial: false, estimated: false },
+    reworkShare: { value: .1, partial: false, estimated: false }, spendGroups: [], cards: [], roles: [],
+    prs: [{ repository: 'owner/repo', number: 1, url: 'https://example.com/1', cost: cost(3), split: false, partial: false }],
+    quality: { firstApprovals: 3, reviewed: 6, withoutVerdict: 0, firstApprovalFraction: .5, rework: cost(1), coverage: clean }, ...over,
+  });
+  const past = (week: number, over: Record<string, unknown> = {}) => {
+    const { prs, ...p } = period(week, over);
+    return { prCount: prs.length, ...p };
+  };
+  const full = ru ? 'Полная стоимость карточки' : 'Full cost per task';
+  const usd = (n: string) => `$${ru ? n.replace('.', ',') : n}`;
+
+  async function open(current = period(0), previous = period(1), periods = [past(2), past(3), past(4)], timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone) {
+    const view = await page('week/provider', {
+      'delivery.projects': () => ({ projects: [{ id: 'tracker', name: 'Example', linkedBbProjectId: 'proj_example' }] }),
+      'delivery.page': () => ({ current, previous, timeZone }),
+      'delivery.trend': () => ({ periods }),
+    }, lang);
+    fireEvent.mouseDown(view.slot.getByRole('tab', { name: 'Unit economics' }), { button: 0 });
+    const trigger = await view.slot.findByRole('combobox', { name: ru ? 'Проект' : 'Project' });
+    fireEvent.keyDown(trigger, { key: 'Enter' });
+    fireEvent.keyDown(await within(document.body).findByRole('option', { name: 'Example' }), { key: 'Enter' });
+    await view.slot.findByText(full);
+    const tile = (label: string) => view.slot.getAllByText(label).map(e => e.closest('button')).find(Boolean)!;
+    const calls = () => view.slot.inspection.rpcCalls.filter(c => c.method === 'delivery.trend');
+    return { ...view, tile, calls };
+  }
+  const dialog = () => within(document.body).getByRole('dialog');
+  const columns = () => [...dialog().querySelectorAll<HTMLButtonElement>('[data-column]')];
+  const head = () => within(dialog()).getByTestId('trend-head').textContent!;
+  const ready = (n: number) => waitFor(() => expect(columns()).toHaveLength(n));
+
+  it('computes the series only on a click and agrees with the tile', async () => {
+    const user = userEvent.setup();
+    const { tile, calls } = await open();
+    expect(calls()).toHaveLength(0);
+    await user.click(tile(full));
+    await ready(5);
+    expect(calls()).toEqual([expect.objectContaining({ input: { projectId: 'tracker', range: 'week', to: CUT } })]);
+    // The last past column is the tile's "was".
+    expect(tile(full).textContent).toContain(`${ru ? 'было' : 'was'} ${usd('11.00')}`);
+    expect(columns()[3]!.getAttribute('aria-label')).toContain(usd('11.00'));
+    expect(columns()[4]!.getAttribute('aria-pressed')).toBe('true');
+    expect(document.activeElement).not.toBe(columns()[0]);
+    await waitFor(() => expect(document.activeElement).toBe(dialog()));
+    const time = new Intl.DateTimeFormat(ru ? 'ru-RU' : 'en-US', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date(CUT));
+    expect(time).not.toBe('12:00');
+    expect(dialog().textContent).toContain(ru ? `взят до ${time}` : `up to ${time}`);
+    expect(within(dialog()).getByTestId('trend-line')).toBeTruthy();
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(within(document.body).queryByRole('dialog')).toBeNull());
+    expect(document.activeElement).toBe(tile(full));
+    expect(calls()).toHaveLength(1);
+  });
+
+  it("names the days and the cutoff in the server's time zone, not the browser's", async () => {
+    const user = userEvent.setup();
+    // UTC+14: midnight and noon of 24 December there are both still 23 December in any browser west of it.
+    const today = period(0, { from: '2026-12-23T10:00:00.000Z', to: '2026-12-23T22:00:00.000Z' });
+    const yesterday = period(0, { from: '2026-12-22T10:00:00.000Z', to: '2026-12-22T22:00:00.000Z' });
+    const { tile } = await open(today, yesterday, [], 'Pacific/Kiritimati');
+    await user.click(tile(full));
+    await ready(2);
+    const date = new Intl.DateTimeFormat(ru ? 'ru-RU' : 'en-US', { day: '2-digit', month: '2-digit', timeZone: 'UTC' }).format(Date.UTC(2026, 11, 24));
+    // The mocked page serves the week range, so a column is named by both of its ends.
+    expect(columns()[1]!.getAttribute('aria-label')!.split(': ')[0]).toBe(`${date} – ${date}`);
+    expect(head()).toContain(`${date} – ${date}`);
+    expect(dialog().textContent).toContain(ru ? 'взят до 12:00' : 'up to 12:00');
+  });
+
+  it('selects an older column by focus and by touch', async () => {
+    const user = userEvent.setup();
+    const { tile } = await open();
+    await user.click(tile(full));
+    await ready(5);
+    const current = head();
+    fireEvent.focus(columns()[2]!);
+    expect(head()).toContain(usd('12.00'));
+    expect(head()).toContain('−8%');
+    await user.pointer({ keys: '[TouchA]', target: columns()[1]! });
+    expect(head()).toContain(usd('13.00'));
+    const dates = columns()[1]!.getAttribute('aria-label')!.split(': ')[0]!;
+    expect(head()).toContain(dates);
+    expect(current).not.toContain(dates);
+    expect(columns()[1]!.getAttribute('aria-pressed')).toBe('true');
+  });
+
+  it('opens with Enter and with touch, and shows the calculation hint on keyboard focus', async () => {
+    const user = userEvent.setup();
+    const { tile, slot } = await open();
+    expect(tile(full).querySelector('button, a, [tabindex]')).toBeNull();
+    fireEvent.keyDown(document.body, { key: 'Tab' });
+    tile(full).focus();
+    expect((await slot.findByRole('tooltip')).textContent).toContain(ru ? 'Все расходы проекта' : 'Project spend');
+    await user.keyboard('{Enter}');
+    await ready(5);
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(within(document.body).queryByRole('dialog')).toBeNull());
+    await user.pointer({ keys: '[TouchA]', target: tile(full) });
+    await ready(5);
+  });
+
+  it('opens as a sheet on a phone and computes nothing after closing', async () => {
+    window.matchMedia = ((query: string) => ({ matches: query === '(max-width: 767px)', media: query, addEventListener() {}, removeEventListener() {} })) as unknown as typeof window.matchMedia;
+    try {
+      const user = userEvent.setup();
+      const { tile, calls } = await open();
+      expect(calls()).toHaveLength(0);
+      await user.click(tile(full));
+      await ready(5);
+      expect(dialog().hasAttribute('data-persistent-drawer-content')).toBe(true);
+      await user.keyboard('{Escape}');
+      await waitFor(() => expect(tile(full).getAttribute('aria-expanded')).toBe('false'));
+      expect(calls()).toHaveLength(1);
+    } finally { delete (window as { matchMedia?: unknown }).matchMedia; }
+  });
+
+  it('shows the same words or number on the tile and in the chart', async () => {
+    const user = userEvent.setup();
+    const words = ru ? { noData: 'нет данных', noPrs: 'нет PR', few: 'мало данных', part: 'данные неполные', tile: 'Данные неполные' }
+      : { noData: 'no data', noPrs: 'no PRs', few: 'not enough data', part: 'incomplete data', tile: 'Incomplete data' };
+    const pr = ru ? 'Стоимость PR' : 'PR cost', closed = ru ? 'Закрыто задач' : 'Tasks closed';
+    const { tile } = await open(
+      period(0, { medianPrUsd: stat(3, 6, true), doneCards: 0, fullCostPerDoneCardUsd: null }),
+      period(1, { prs: [], medianPrUsd: none }),
+      [past(2, { prs: [], medianPrUsd: none, prCoverage: { partial: true, reasons: ['pr_state_unknown'] } }), past(3, { medianPrUsd: none }),
+        past(4, { medianPrUsd: stat(3, 2) }), past(5, { available: false, doneCards: null, prs: [], medianPrUsd: none })],
+    );
+    expect(tile(pr).textContent).toContain(usd('3.00'));
+    expect(tile(pr).textContent).toContain(words.tile);
+    expect(tile(pr).textContent).toContain(`${ru ? 'было' : 'was'} ${words.noPrs}`);
+    await user.click(tile(pr));
+    await ready(6);
+    const labels = () => columns().map(c => c.getAttribute('aria-label')!.replace(/^[^:]+: /, '').split(', ')[0]);
+    expect(labels()).toEqual([words.noData, words.few, words.noData, words.noData, words.noPrs, usd('3.00')]);
+    expect(columns()[5]!.getAttribute('aria-label')).toContain(words.part);
+    expect(head()).toContain(words.part);
+    expect(columns().map(c => !!c.querySelector('[data-bar]'))).toEqual([false, false, false, false, false, true]);
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(within(document.body).queryByRole('dialog')).toBeNull());
+    expect(tile(closed).querySelector('.text-2xl')!.textContent).toBe('0');
+    await user.click(tile(closed));
+    await ready(6);
+    expect(labels()).toEqual([words.noData, '6', '6', '6', '6', '0']);
+  });
+
+  it('keeps the two known periods when the series cannot be read', async () => {
+    const user = userEvent.setup();
+    const view = await page('week/provider', {
+      'delivery.projects': () => ({ projects: [{ id: 'tracker', name: 'Example', linkedBbProjectId: 'proj_example' }] }),
+      'delivery.page': () => ({ current: period(0), previous: period(1), timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone }),
+      'delivery.trend': () => { throw Error('offline'); },
+    }, lang);
+    fireEvent.mouseDown(view.slot.getByRole('tab', { name: 'Unit economics' }), { button: 0 });
+    const trigger = await view.slot.findByRole('combobox', { name: ru ? 'Проект' : 'Project' });
+    fireEvent.keyDown(trigger, { key: 'Enter' });
+    fireEvent.keyDown(await within(document.body).findByRole('option', { name: 'Example' }), { key: 'Enter' });
+    await user.click((await view.slot.findByText(full)).closest('button')!);
+    await within(document.body).findByText(ru ? 'Не удалось прочитать расходы за период.' : 'Could not read usage for this period.', {}, { timeout: 10_000 });
+    expect(columns()).toHaveLength(2);
   });
 });

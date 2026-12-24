@@ -160,11 +160,15 @@ it('page interval is exactly reproducible with the CLI',async()=>{
   const fake=createFakePluginHost({pluginId:'tokenomos',sdk:sdk()});const db=fake.bb.storage.database();fake.bb.storage.migrate(db,MIGRATIONS);
   const configured=fake.bb.settings.define({rawRetentionDays:{type:'number',default:30,label:'Raw'},rollupRetentionDays:{type:'number',default:200,label:'Rollup'},referenceModel:{type:'string',default:'claude-sonnet-5-5',label:'Reference'},includeOutsideBb:{type:'boolean',default:false,label:'Outside'},priceOverrides:{type:'string',default:'{}',label:'Overrides'}});
   registerCli(fake.bb,registerRpc(fake.bb,db,configured),()=>[]);
+  // Recording starts before the longest window the page compares with.
+  db.prepare("INSERT INTO usage_hourly(hour,provider,model,project_id,thread_id,calls,fresh_in) VALUES (?,?,?,?,?,?,?)").run(now-190*D,'claude-code','claude-sonnet-5-5','proj_other','thr_old',1,1);
+  // The task has usage: without any, the page leaves its cost unknown and the CLI keeps zero.
+  db.prepare('INSERT INTO usage_raw(key,ts,thread_id,project_id,provider,model,fresh_in) VALUES (?,?,?,?,?,?,?)').run('task',now-1.75*D,'thr_a','proj_example','claude-code','claude-sonnet-5-5',1_000_000);
   try {
     for(const range of ['day','week','month','3m']) {
       const page=await fake.harness.behavior.callRpc('delivery.page',{projectId:'tracker',range}) as {trackerId:string;current:{from:string;to:string}};
       const cli=await fake.harness.behavior.runCli(['delivery-economics','--project',page.trackerId,'--from',page.current.from,'--to',page.current.to,'--json']);
-      expect(cli.exitCode,`${range}: ${cli.stderr}`).toBe(0);expect(JSON.parse(cli.stdout)).toEqual(page);
+      expect(cli.exitCode,`${range}: ${cli.stderr}`).toBe(0);expect(JSON.parse(cli.stdout).current).toEqual(page.current);
     }
     // At local midnight Day is the empty interval [midnight, midnight); no
     // usage before or at the boundary belongs to that interval.
@@ -176,12 +180,13 @@ it('page interval is exactly reproducible with the CLI',async()=>{
     for(const elapsed of [0,1,12*3_600_000]) {
       clock.mockReturnValue(midnight+elapsed);
       const page=await fake.harness.behavior.callRpc('delivery.page',{projectId:'tracker',range:'day'}) as {trackerId:string;current:{from:string;to:string;projectSpend:{usd:number|null}};previous:{from:string;to:string}};
+      expect(page).toMatchObject({timeZone:Intl.DateTimeFormat().resolvedOptions().timeZone});
       expect(page.current.from).toBe(iso(midnight));expect(page.current.to).toBe(iso(midnight+elapsed));
-      expect(page.previous.to).toBe(page.current.from);
+      expect([page.previous.from,page.previous.to]).toEqual([iso(+new Date(2026,11,23)),iso(+new Date(2026,11,23)+elapsed)]);
       if(elapsed===0) { expect(page.current.projectSpend.usd).toBe(0); expect(page.previous.from).toBe(page.previous.to); }
       if(elapsed===1) expect(page.current.projectSpend.usd).not.toBe(0);
       const cli=await fake.harness.behavior.runCli(['delivery-economics','--project',page.trackerId,'--from',page.current.from,'--to',page.current.to,'--json']);
-      expect(cli.exitCode,`elapsed ${elapsed}: ${cli.stderr}`).toBe(0);expect(JSON.parse(cli.stdout)).toEqual(page);
+      expect(cli.exitCode,`elapsed ${elapsed}: ${cli.stderr}`).toBe(0);expect(JSON.parse(cli.stdout).current).toEqual(page.current);
     }
     const reversed=await fake.harness.behavior.runCli(['delivery-economics','--project','tracker','--from',iso(midnight+1),'--to',iso(midnight),'--json']);
     expect(reversed.exitCode).not.toBe(0);
@@ -223,4 +228,90 @@ it('keeps spend and task duration complete when a turn has no end',async()=>{
     expect(incomplete.current.cards[0].cycleCoverage.reasons).toContain('status_history_incomplete');
     expect(incomplete.current.medianCycleMs.partial).toBe(true);
   }finally{db.close();}
+});
+
+type Window={from:string;to:string;available:boolean};
+type Page={current:Window&{to:string;projectSpend:{usd:number|null};coverage:{reasons:string[]}};previous:Window&{projectSpend:{usd:number|null}|null}};
+type Past=Window&{fullCostCoverage:{partial:boolean;reasons:string[]}};
+/** The page and the series at a fixed local moment, with usage rows of 1M tokens each. */
+async function pageAt(moment:number,recorded:number|null,rows:number[],run:(page:(range:string)=>Promise<Page>,series:(range:string,to:string)=>Promise<{periods:Past[]}>)=>Promise<void>) {
+  const clock=vi.spyOn(Date,'now').mockReturnValue(moment);
+  const fake=createFakePluginHost({pluginId:'tokenomos',sdk:sdk()});const db=fake.bb.storage.database();fake.bb.storage.migrate(db,MIGRATIONS);
+  const configured=fake.bb.settings.define({rawRetentionDays:{type:'number',default:30,label:'Raw'},rollupRetentionDays:{type:'number',default:200,label:'Rollup'},referenceModel:{type:'string',default:'claude-sonnet-5-5',label:'Reference'},includeOutsideBb:{type:'boolean',default:false,label:'Outside'},priceOverrides:{type:'string',default:'{}',label:'Overrides'}});
+  registerCli(fake.bb,registerRpc(fake.bb,db,configured),()=>[]);
+  db.prepare('INSERT INTO cursor(name,value) VALUES (?,?)').run('backfill-progress',JSON.stringify({done:true,processedThreads:1,totalThreads:1,startedAt:moment}));
+  if(recorded!==null) db.prepare("INSERT INTO usage_hourly(hour,provider,model,project_id,thread_id,calls,fresh_in) VALUES (?,?,?,?,?,?,?)").run(recorded,'claude-code','claude-sonnet-5-5','proj_other','thr_old',1,1);
+  const insert=db.prepare('INSERT INTO usage_raw(key,ts,thread_id,project_id,provider,model,fresh_in) VALUES (?,?,?,?,?,?,?)');
+  rows.forEach((at,i)=>insert.run(`row-${i}`,at,'thr_a','proj_example','claude-code','claude-sonnet-5-5',1_000_000));
+  try {
+    await run(range=>fake.harness.behavior.callRpc('delivery.page',{projectId:'tracker',range}) as Promise<Page>,
+      (range,to)=>fake.harness.behavior.callRpc('delivery.trend',{projectId:'tracker',range,to}) as Promise<{periods:Past[]}>);
+  } finally {clock.mockRestore();await fake.harness.lifecycle.dispose();}
+}
+/** Local [midnight, 12:00 of the last day] of the current window, moved back by whole days. */
+const local=(month:number,day:number,hour=0)=>iso(+new Date(2026,month,day,hour));
+
+it('compares with past periods taken up to the same moment',async()=>{
+  const moment=+new Date(2026,11,23,12);
+  // Today and yesterday before the cut, and three times as much yesterday after it.
+  const rows=[+new Date(2026,11,23,11),+new Date(2026,11,22,11),...[13,14,15].map(h=>+new Date(2026,11,22,h))];
+  await pageAt(moment,moment-400*D,rows,async(page,series)=>{
+    for(const [range,length,days,count] of [['day',1,1,6],['week',7,7,6],['month',30,30,5],['3m',91,91,1]] as const) {
+      const r=await page(range), past=await series(range,r.current.to);
+      const start=23-(range==='day'?0:range==='week'?6:range==='month'?29:90);
+      expect([r.current.from,r.current.to],range).toEqual([local(11,start),local(11,23,12)]);
+      expect([r.previous.from,r.previous.to],range).toEqual([local(11,start-days),local(11,23-days,12)]);
+      expect([past.periods[0]!.from,past.periods[0]!.to],range).toEqual([local(11,start-2*days),local(11,23-2*days,12)]);
+      expect(past.periods,`${range} of ${length} days`).toHaveLength(count);
+    }
+    const day=await page('day');
+    expect(day.current.projectSpend.usd).toBeGreaterThan(0);
+    expect(day.previous.projectSpend?.usd).toBe(day.current.projectSpend.usd);
+    await expect(series('day',iso(moment+1))).rejects.toThrow('elapsed');
+  });
+});
+
+it('treats time before the first recorded hour as unknown, not as zero',async()=>{
+  const moment=+new Date(2026,11,23,12);
+  await pageAt(moment,+new Date(2026,11,20,6),[],async(page,series)=>{
+    const day=await page('day'), past=await series('day',day.current.to);
+    expect(past.periods.map(p=>p.from)).toEqual([local(11,21),local(11,20)]);
+    expect(past.periods.map(p=>p.fullCostCoverage.partial&&p.fullCostCoverage.reasons.includes('retention_expired'))).toEqual([false,true]);
+    const week=await page('week');
+    expect(week.current.coverage.reasons).toContain('retention_expired');
+    expect(week.previous).toMatchObject({available:false,projectSpend:null});
+    expect((await series('week',week.current.to)).periods).toEqual([]);
+  });
+  await pageAt(moment,null,[],async(page,series)=>{
+    for(const range of ['day','week','month','3m']) {
+      const r=await page(range);
+      expect(r.current,range).toMatchObject({available:false,coverage:{reasons:['retention_expired']}});
+      expect((await series(range,r.current.to)).periods,range).toEqual([]);
+    }
+  });
+});
+
+it('leaves a task or PR without a usage unit unknown in a window that straddles the first recorded hour',async()=>{
+  const db=new Database(':memory:'); for(const sql of MIGRATIONS) db.exec(sql);
+  const floor=now-10*D;
+  // Five tasks closed and merged before recording began, and one later whose session measured exactly zero.
+  const card=(n:number,at:number)=>({...c,key:`EXA-${n}`,closedAt:iso(at),reviews:[],gaps:[],
+    statuses:[{status:'todo',from:iso(at-3*D),to:iso(at-2*D)},{status:'planning',from:iso(at-2*D),to:iso(at)},{status:'done',from:iso(at),to:null}],
+    sessions:[{threadId:`thr_${n}`,role:'executor',spans:[{from:iso(at-D),to:iso(at)}]}],
+    prs:[{repository:'owner/repo',number:n,url:`https://example.com/${n}`,role:'delivers',state:'merged',mergedAt:iso(at)}]});
+  const cards=[...[1,2,3,4,5].map(n=>card(n,floor-D)),card(6,now-2*D)];
+  const insert=db.prepare('INSERT INTO usage_raw(key,ts,thread_id,project_id,provider,model,fresh_in) VALUES (?,?,?,?,?,?,?)');
+  insert.run('zero',now-2.5*D,'thr_6','proj_example','claude-code','claude-sonnet-5-5',0);
+  insert.run('later',now-5*D,'','proj_example','claude-code','claude-sonnet-5-5',1_000_000);
+  const source={callRpc:async({method}:{method:string})=>method==='listProjects'?{projects:[project]}:{cards,nextCursor:null}};
+  const month={projectId:'tracker',from:iso(now-30*D),to:iso(now)};
+  try {
+    const {current}=await economics(db,sdk(source),month,{...settings,recordedFrom:floor});
+    expect(current).toMatchObject({available:true,doneCards:6,medianDirectUsd:{value:0,samples:1,partial:true},medianPrUsd:{value:0,samples:1,partial:true}});
+    expect(current.cards.map(x=>x.directCost.usd)).toEqual([null,null,null,null,null,0]);
+    expect(current.prs.map(x=>x.cost.usd)).toEqual([null,null,null,null,null,0]);
+    // The public report has no recorded start and answers as before.
+    const report=await economics(db,sdk(source),month,settings);
+    expect(report.current).toMatchObject({medianDirectUsd:{value:0,samples:6},medianPrUsd:{value:0,samples:6}});
+  } finally { db.close(); }
 });

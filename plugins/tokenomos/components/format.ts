@@ -59,9 +59,10 @@ export function fmtBytes(bytes: number, t: T): string {
 }
 
 const pad = (n: number) => String(n).padStart(2, "0");
-const hhmm = (d: Date, t: T) => df(t, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(d);
-const ddmm = (d: Date, t: T) => df(t, { day: "2-digit", month: "2-digit" }).format(d);
-const weekday = (d: Date, t: T) => df(t, { weekday: "short" }).format(d);
+// Without `timeZone` the browser's zone is used.
+export const hhmm = (d: Date, t: T, timeZone?: string) => df(t, { hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZone }).format(d);
+export const ddmm = (d: Date, t: T, timeZone?: string) => df(t, { day: "2-digit", month: "2-digit", timeZone }).format(d);
+export const weekday = (d: Date, t: T, timeZone?: string) => df(t, { weekday: "short", timeZone }).format(d);
 
 /** Axis label: hours for a day, weekday for a week, date otherwise. */
 export function bucketLabel(range: Range, start: number, t: T): string {

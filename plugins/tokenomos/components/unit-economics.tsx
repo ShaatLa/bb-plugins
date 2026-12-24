@@ -1,8 +1,12 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { experimental_useRpcQuery as useQuery } from '@get-bb/plugin-sdk/app';
 import { rpcContract, type Range } from '../contract';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './ui/select';
 import { Button } from './ui/button';
+import { Popover, PopoverContent, PopoverTrigger } from './ui/popover';
+import { useIsCompactViewport } from './ui/hooks/use-compact-viewport';
+import { asTrendPeriod, change, changeText, METRICS, valueText, type Metric, type TrendPeriod } from './unit-series';
+import { GOOD, UnitTrend } from './unit-trend';
 import { Card, Hint, Muted, SkeletonBlock } from './shared';
 import { useT, UNIT_WORDS } from './i18n';
 import { fmtSpan, fmtTokens, fmtUsd, fmtPercent, fmtInt } from './format';
@@ -22,12 +26,34 @@ export function UnitEconomics({range,project}:{range:Range;project:string}) {
  return project===ALL?<Card><Muted>{w.choose}</Muted></Card>:<Report project={project} range={range}/>;
 }
 
+/** One number with its previous value; a click opens its trend window. */
+function Tile({metric,label,hint,project,range,timeZone,current,previous}:{metric:Metric;label:string;hint:string;project:string;range:Range;timeZone:string;current:TrendPeriod;previous:TrendPeriod}) {
+ const t=useT(), w=UNIT_WORDS[t.lang], compact=useIsCompactViewport();
+ const [open,setOpen]=useState(false), content=useRef<HTMLDivElement>(null);
+ const now=metric.read(current), before=metric.read(previous), moved=change(metric,now,before);
+ return <Popover open={open} onOpenChange={setOpen}>
+  <Hint text={`${hint} ${w.previous}`}><PopoverTrigger asChild><button type="button" className="flex min-w-0 flex-[1_1_10rem] cursor-pointer flex-col items-start rounded-lg border border-border bg-card p-2 text-left text-card-foreground hover:bg-muted/45 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring aria-expanded:border-ring">
+   <span className="w-fit cursor-help border-b border-dotted text-xs text-muted-foreground">{label}</span>
+   <span className="text-2xl font-semibold tabular-nums">{now.word?'—':valueText(metric,now,w,t)}</span>
+   {now.incomplete&&<span className="text-xs text-muted-foreground">{w.incomplete}</span>}
+   <span className="text-xs text-muted-foreground">{moved&&<><span style={moved.good?GOOD:undefined}>{changeText(metric,moved.delta,w.pp,t)}</span> · </>}{w.was} {valueText(metric,before,w,t)}</span>
+   {now.sub&&<span className="text-xs text-muted-foreground">{now.sub}</span>}
+   {now.word&&<span className="text-xs text-muted-foreground">{w[now.word]}</span>}
+  </button></PopoverTrigger></Hint>
+  {/* The window itself takes the focus: the first column would take it otherwise, and a focused column is selected. */}
+  <PopoverContent ref={content} autoFocusRef={content} tabIndex={-1} align="start" collisionPadding={8} aria-label={label} mobileTitle={label}
+   className={compact?'text-[13px]':'w-[23rem] max-w-[calc(100vw-16px)] rounded-lg border-border/50 bg-background px-2.5 py-1.5 text-xs text-foreground shadow-xl'}>
+   <UnitTrend open={open} metric={metric} title={label} hint={hint} projectId={project} range={range} timeZone={timeZone} current={current} previous={previous}/>
+  </PopoverContent>
+ </Popover>;
+}
+
 function Report({project,range}:{project:string;range:Range}) {
  const t=useT(), w=UNIT_WORDS[t.lang], [sort,setSort]=useState<'cost'|'duration'>('cost'), [limit,setLimit]=useState(20);
  const q=useQuery({contract:rpcContract,method:'delivery.page',input:{projectId:project,range}});
  if(q.error) return <Card><Muted>{w.unavailable} {w.expensesWork}</Muted></Card>;
  if(!q.data) return <SkeletonBlock rows={5}/>;
- const {current:c,previous:p,comparison}=q.data;
+ const {current:c,previous:p,timeZone}=q.data;
  if(!c.available) return <Card><Muted>{c.coverage.reasons.includes('project_link_missing')?w.noLink:c.coverage.reasons.includes('retention_expired')?w.noRetained:c.coverage.reasons.includes('usage_read_failed')?w.readFailed:c.coverage.reasons.includes('tracker_not_found')?w.trackerMissing:`${w.unavailable} ${w.expensesWork}`}</Muted></Card>;
  const fmt=(n:number|null,kind:'money'|'time'|'percent'|'number'|'tokens'='number',partial=false,estimated=false,sum=false)=>n===null?'—':`${partial&&sum?'≥ ':estimated?'~ ':''}${kind==='money'?fmtUsd(n,t):kind==='time'?fmtSpan(n,t):kind==='percent'?fmtPercent(n,t):kind==='tokens'?fmtTokens(n,t):fmtInt(n,t)}`;
  const roleName=(id:string)=>id==='unknown'?w.unknown:id==='other'?w.other:id==='coordination'?w.coordination:(w.rolesMap as Record<string,string>)[id]??id;
@@ -35,7 +61,9 @@ function Report({project,range}:{project:string;range:Range}) {
 
  type Stat=typeof c.medianDirectUsd;
  const value=(s:Stat,kind:'money'|'time')=>s.samples<5?'—':fmt(s.value,kind,s.partial,s.estimated);
- const tile=(label:string,hint:string,current:string,previous:string,sub?:string,change?:number|null,points=false,partial=false,good?:boolean)=><Card key={label} className="min-w-0 flex-[1_1_10rem] p-2"><Hint text={`${hint} ${w.previous}`}><span tabIndex={0} className="block w-fit cursor-help border-b border-dotted text-xs text-muted-foreground">{label}</span></Hint><div className="text-2xl font-semibold tabular-nums">{current}</div>{partial&&<Muted>{w.incomplete}</Muted>}<Muted><span style={good?{color:'light-dark(#15803d, #4ade80)'}:undefined}>{change==null?'':`${change>=0?'+':''}${new Intl.NumberFormat(t.locale,{maximumFractionDigits:0}).format(change*100)}${points?` ${w.pp}`:'%'} · `}</span>{w.was} {previous}</Muted>{sub&&<Muted>{sub}</Muted>}</Card>;
+ const cur=asTrendPeriod(c), prev=asTrendPeriod(p);
+ const metrics=METRICS.filter(m=>m.id!=='pr'||c.prs.length>0||p.prs.length>0);
+ const hints:Record<Metric['id'],string>={full:w.fullHint,direct:w.directHint,cycle:`${w.cycleHint} ${w.work}: ${value(c.medianWorkMs,'time')}`,quality:w.qualityHint,closed:w.closedHint,pr:w.prHint};
 
  const rows=c.cards.filter(x=>x.type==='task'&&x.outcome==='done'&&x.closedAt!==null&&x.closedAt>=c.from&&x.closedAt<c.to).sort((a,b)=>(sort==='cost'?(b.directCost.usd??-1)-(a.directCost.usd??-1):(b.cycleMs??-1)-(a.cycleMs??-1)));
  const roles=[...c.roles].sort((a,b)=>(b.total.usd??-1)-(a.total.usd??-1));
@@ -44,13 +72,9 @@ function Report({project,range}:{project:string;range:Range}) {
  const cell='whitespace-nowrap border-t border-border px-3 py-2 text-right tabular-nums'; const th='whitespace-nowrap px-3 py-1 text-right text-xs font-normal text-muted-foreground';
  return <div className="space-y-4">
  {(c.projectSpend?.partial)&&<Muted>{w.partial}</Muted>}{c.projectSpend?.estimated&&<Muted>{w.estimated}</Muted>}
- <div className="flex flex-wrap gap-3">
- {tile(w.full,w.fullHint,fmt(c.fullCostPerDoneCardUsd,'money',c.fullCostCoverage.partial,c.fullCostCoverage.estimated),fmt(p.fullCostPerDoneCardUsd,'money',p.fullCostCoverage.partial,p.fullCostCoverage.estimated),undefined,comparison.full,false,c.fullCostCoverage.partial,comparison.full!==null&&comparison.full<0)}
- {tile(w.direct,w.directHint,value(c.medianDirectUsd,'money'),value(p.medianDirectUsd,'money'),c.medianDirectUsd.samples<5?w.few:undefined,c.medianDirectUsd.samples>=5&&p.medianDirectUsd.samples>=5?comparison.direct:null,false,c.medianDirectUsd.samples>=5&&c.medianDirectUsd.partial,comparison.direct!==null&&comparison.direct<0)}
- {tile(w.cycle,`${w.cycleHint} ${w.work}: ${value(c.medianWorkMs,'time')}`,value(c.medianCycleMs,'time'),value(p.medianCycleMs,'time'),c.medianCycleMs.samples<5?w.few:undefined,c.medianCycleMs.samples>=5&&p.medianCycleMs.samples>=5?comparison.cycle:null,false,c.medianCycleMs.samples>=5&&c.medianCycleMs.partial,comparison.cycle!==null&&comparison.cycle<0)}
- {tile(w.quality,w.qualityHint,fmt(c.quality.firstApprovalFraction,'percent'),fmt(p.quality.firstApprovalFraction,'percent'),`${c.quality.firstApprovals??'—'} / ${c.quality.reviewed??'—'}`,comparison.quality,true,false,comparison.quality!==null&&comparison.quality>0)}
- {tile(w.closed,w.closedHint,fmt(c.doneCards),fmt(p.doneCards),undefined,comparison.closed,false,false,comparison.closed!==null&&comparison.closed>0)}
- {(c.prs.length>0||p.prs.length>0)&&tile(w.pr,w.prHint,value(c.medianPrUsd,'money'),value(p.medianPrUsd,'money'),c.medianPrUsd.samples<5?w.few:undefined,c.medianPrUsd.samples>=5&&p.medianPrUsd.samples>=5?comparison.pr:null,false,c.medianPrUsd.samples>=5&&c.medianPrUsd.partial,comparison.pr!==null&&comparison.pr<0)}
+ {/* The key closes an open window when the project or the range changes. */}
+ <div key={`${project}:${range}`} className="flex flex-wrap gap-3">
+ {metrics.map(m=><Tile key={m.id} metric={m} label={w[m.id]} hint={hints[m.id]} project={project} range={range} timeZone={timeZone} current={cur} previous={prev}/>)}
  </div>
  <Card><h2 className="mb-3 text-sm font-semibold">{w.spend}: {fmt(c.projectSpend?.usd??null,'money',c.projectSpend?.partial,c.projectSpend?.estimated,true)}</h2><div className="flex h-6 overflow-hidden rounded">{pieces.map(x=><div key={x.role} style={{flex:Math.max(0,x.total.usd??0),background:x.color}} title={x.name}/>)}</div><div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">{pieces.map(x=><div key={x.role} className="flex justify-between gap-3 text-sm"><span className="flex items-center gap-2"><span aria-hidden className="inline-block size-2.5 rounded-sm" style={{background:x.color}} />{x.role==='coordination'?<Hint text={w.coordHint}><span tabIndex={0} className="border-b border-dotted">{x.name}</span></Hint>:x.name}</span><span>{fmt(x.total.usd,'money',x.total.partial,x.total.estimated,true)} · {mark(fmt(x.share.value,'percent'),x.share.partial)}</span></div>)}</div><div className="mt-3 border-t border-border pt-3 text-sm"><Hint text={w.reworkHint}><span tabIndex={0} className="border-b border-dotted">{w.rework}</span></Hint>: {fmt(c.quality.rework?.usd??null,'money',c.quality.rework?.partial,c.quality.rework?.estimated,true)} · {mark(fmt(c.reworkShare.value,'percent'),c.reworkShare.partial)}; {w.previous}: {fmt(p.quality.rework?.usd??null,'money',p.quality.rework?.partial,p.quality.rework?.estimated,true)} · {mark(fmt(p.reworkShare.value,'percent'),p.reworkShare.partial)}</div></Card>
  <Card><Hint text={w.roleHint}><h2 tabIndex={0} className="mb-3 w-fit cursor-help border-b border-dotted text-sm font-semibold">{w.roles}</h2></Hint><div className="overflow-x-auto"><table className="w-full text-sm"><thead><tr>{[w.role,w.sessions,w.total,w.median,w.p90,w.work,w.lifetime,w.tokens].map((x,i)=><th key={x} className={cn(th,i===0&&'text-left')}>{x}</th>)}</tr></thead><tbody>{roles.map(r=><tr key={r.role}><td className={cn(cell,'text-left')}>{roleName(r.role)}</td><td className={cell}>{fmt(r.sessions)}</td><td className={cell}>{fmt(r.total.usd,'money',r.total.partial,r.total.estimated,true)}</td><td className={cell}>{mark(fmt(r.medianUsd.value,'money'),r.medianUsd.partial)}</td><td className={cell}>{mark(fmt(r.p90Usd.value,'money'),r.p90Usd.partial)}</td><td className={cell}>{mark(fmt(r.medianWorkMs.value,'time'),r.medianWorkMs.partial)}</td><td className={cell}>{mark(fmt(r.medianLifetimeMs.value,'time'),r.medianLifetimeMs.partial)}</td><td className={cell}>{mark(fmt(r.medianTokens.value,'tokens'),r.medianTokens.partial)}</td></tr>)}</tbody></table></div></Card>
