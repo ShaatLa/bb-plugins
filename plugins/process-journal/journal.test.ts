@@ -7,7 +7,7 @@ import { entryFingerprint, reviewMigration } from "./reviews";
 import { deliverReviews } from "./review-delivery";
 import { createNoticeActionHandler, noticeActions, ownerNoticeMigration } from "./notice-actions";
 import { createSweep, measureCommand, type Transport } from "./sweep";
-import { createWorkBoard, type workBoardApi } from "./work-board";
+import { createWorkBoard, workBoardApi } from "./work-board";
 import { boardStates } from "./states";
 import { minute, occurrence, timeOn } from "./time";
 
@@ -74,6 +74,11 @@ function setup() {
     return store.transition({ ...ref(applied), transition: { state: "measuring", reason: "Check results", checkAt, deadlineAt } }, manager);
   };
   return { db, store, add, ref, measuring, advance: (ms: number) => { clock += ms; }, setTime: (ms: number) => { clock = ms; } };
+}
+
+function prLink(taskId: string, changes: Record<string, unknown> = {}) {
+  return { link: { taskId, confirmed: true, excluded: false, role: "delivers", source: "evidence" },
+    snapshot: { state: "merged", url: "https://github.com/example/repo/pull/1" }, stale: false, error: null, ...changes };
 }
 function transport(overrides: Partial<Transport> = {}) {
   return { send: vi.fn<Transport["send"]>().mockResolvedValue("sent"),
@@ -531,8 +536,8 @@ it("recovers a fix create after response loss and applies a proposal once on con
   const create = vi.fn<ReturnType<typeof workBoardApi>["create"]>()
     .mockRejectedValueOnce(new Error("response lost")).mockResolvedValue({ ok: true, task: card });
   const read = vi.fn().mockResolvedValue({ task: card });
-  const prs = vi.fn().mockResolvedValueOnce({ pullRequests: [], unavailableThreadIds: [manager] })
-    .mockResolvedValue({ pullRequests: [{ state: "merged", url: "https://example.com/pull/1" }], unavailableThreadIds: [] });
+  const prs = vi.fn().mockResolvedValueOnce({ links: [prLink(card.id, { snapshot: null, stale: true })] })
+    .mockResolvedValue({ links: [prLink(card.id)] });
   const board = createWorkBoard(store, { create, task: read, byKey: read, pullRequests: prs,
     projects: vi.fn().mockResolvedValue({ projects: [{ id: card.projectId, linkedBbProjectId: projectId, workflowPolicy: { doneStatus: null } }] }),
     updateDue: vi.fn() }, async proposal => hypothesisIdentity(store, proposal));
@@ -568,6 +573,56 @@ it("recovers a fix create after response loss and applies a proposal once on con
   await board.reconcile(projectId, store.config(projectId));
   expect(store.proposal(projectId, p.id).state).toBe("applied");
   expect(store.events(projectId, p.id).events.filter(e => e.state === "applied")).toHaveLength(1);
+});
+
+
+it("uses only confirmed card PR links when cards share a session", async () => {
+  const { store, add, ref } = setup();
+  store.setConfig(projectId, "boardProject", "board_example");
+  const first = add(), second = add();
+  const cards = ["task_one", "task_two"].map((id, i) => ({ id, key: `EXA-${i + 1}`,
+    projectId: "board_example", status: "todo", dueDate: null }));
+  let secondLinks: ReturnType<typeof prLink>[] = [];
+  const rpc = vi.fn(async ({ method, input }: { method: string; input: Record<string, string> }) => {
+    switch (method) {
+      case "listProjects": return { projects: [{ id: "board_example", linkedBbProjectId: projectId }] };
+      case "getTaskByKey": return { task: cards.find(card => card.key === input.taskKey) };
+      case "getTask": return { task: cards.find(card => card.id === input.taskId) };
+      case "listTaskThreads": return { taskThreads: [{ threadId: manager }] };
+      case "listTaskPullRequests": return { pullRequests: [{ state: "merged", url: "https://github.com/example/repo/pull/1" }], unavailableThreadIds: [] };
+      case "listPrLinks": return { links: input.taskId === cards[0]!.id ? [prLink(cards[0]!.id)] : secondLinks, overlaps: [] };
+      default: throw new Error(`Unexpected RPC: ${method}`);
+    }
+  });
+  const api = workBoardApi({ sdk: { plugins: { callRpc: rpc } } } as unknown as Parameters<typeof workBoardApi>[0]);
+  const board = createWorkBoard(store, api, async proposal => hypothesisIdentity(store, proposal));
+  await board.linkExisting({ ...ref(first), taskKey: cards[0]!.key, deadlineSource: true }, manager);
+  await board.linkExisting({ ...ref(second), taskKey: cards[1]!.key, deadlineSource: true }, manager);
+  approve(store, first, "hypothesis");
+  approve(store, second, "hypothesis");
+  const deadline = store.proposal(projectId, second.id).deadlineAt;
+  await board.reconcile(projectId, store.config(projectId));
+  await board.reconcile(projectId, store.config(projectId));
+  expect(rpc.mock.calls.filter(([call]) => call.method === "listPrLinks").map(([call]) => call.input.taskId))
+    .toEqual(expect.arrayContaining([cards[0]!.id, cards[1]!.id]));
+  expect(rpc.mock.calls.some(([call]) => call.method === "listTaskPullRequests")).toBe(false);
+  expect(store.links(projectId, first.id)[0]?.status).toBe("todo · PR merged");
+  expect(store.proposal(projectId, first.id).state).toBe("applied");
+  expect(store.events(projectId, first.id).events.filter(e => e.state === "applied")).toHaveLength(1);
+  expect(store.links(projectId, second.id)[0]?.status).toBe("todo");
+  expect(store.proposal(projectId, second.id)).toMatchObject({ state: "proposed", deadlineAt: deadline });
+  secondLinks = [prLink(cards[1]!.id, { link: { taskId: cards[1]!.id, confirmed: false, excluded: false, role: "delivers", source: "title" } }),
+    prLink(cards[1]!.id, { link: { taskId: cards[1]!.id, confirmed: true, excluded: true, role: "delivers", source: "manual" } }),
+    prLink(cards[0]!.id)];
+  await board.reconcile(projectId, store.config(projectId));
+  expect(store.links(projectId, second.id)[0]?.status).toBe("todo");
+  expect(store.proposal(projectId, second.id).state).toBe("proposed");
+  secondLinks = [prLink(cards[1]!.id, { stale: true, snapshot: { state: "open", url: "https://github.com/example/repo/pull/1" } })];
+  await board.reconcile(projectId, store.config(projectId));
+  expect(store.links(projectId, second.id)[0]?.status).toBe("todo");
+  secondLinks = [prLink(cards[1]!.id, { stale: true, error: "refresh failed", link: { taskId: cards[1]!.id, confirmed: true, excluded: false, role: "related", source: "manual" } })];
+  await board.reconcile(projectId, store.config(projectId));
+  expect(store.proposal(projectId, second.id).state).toBe("applied");
 });
 
 it("records a guarded due-date conflict and accepts explicit reconciliation", async () => {
@@ -720,7 +775,7 @@ it("uses the mapped Done status, keeps applied proposals on reopen, and rejects 
   const byKey = vi.fn(async () => ({ task: { ...card } }));
   byKey.mockResolvedValueOnce({ task: { ...card, projectId: "board_other" } });
   const board = createWorkBoard(store, { create: vi.fn(), task, byKey,
-    pullRequests: vi.fn().mockResolvedValue({ pullRequests: [], unavailableThreadIds: [] }),
+    pullRequests: vi.fn().mockResolvedValue({ links: [] }),
     projects: vi.fn().mockResolvedValue({ projects: [{ id: card.projectId, workflowPolicy: { doneStatus: "complete" } }] }),
     updateDue: vi.fn() }, async proposal => hypothesisIdentity(store, proposal));
   const link = { ...ref(p), taskKey: card.key, deadlineSource: true };

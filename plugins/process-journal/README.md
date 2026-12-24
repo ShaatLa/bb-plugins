@@ -31,7 +31,7 @@ bb process-journal config get --project proj_example
 | `managers`, `defaultManager` | Allowed manager threads and the default assignment. |
 | `timeZone`, `checkTime` | Project timezone and the local check time used for a date-only Work Board edit. |
 | `graceMinutes`, `appliedMinutes` | Time between escalations and the initial deadline after Work Board confirms a fix. |
-| `boardProject` | Optional Work Board project ID. Use a linked or unlinked board scoped to this project. Work Board 0.108.0 or newer supplies guarded writes. |
+| `boardProject` | Optional Work Board project ID. Use a linked or unlinked board scoped to this project. Work Board 0.257.0 or newer supplies guarded writes and card PR links. |
 | `scheduleManager`, `scheduleSkill`, `scheduleTime` | Active session in the same project (defaults to the project's manager), project skill, and local time of a review. |
 | `catchUpMinutes`, `scheduleEnabled` | Frequency for checking missed runs and the schedule's independent enable switch. |
 | `incidentOnly` | Default `false`. When `true`, the project records incidents only: see Incident-only mode. |
@@ -101,7 +101,7 @@ A proposal references `example-count` by name. Process Journal launches commands
 
 ### Work Board
 
-Link external evidence on the Entry or proposal. Use `fix-link` for an existing Work Board card or `fix-create` to create a fix card. Retry creation with the original key. A deleted or moved target needs review before you choose a new operation. When the next reconciliation sees both an approved hypothesis and completion of every linked fix card (Done or a confirmed PR merge), the proposal moves to Applied. If all the fixes finish while the proposal is still waiting for hypothesis approval, the journal alerts its manager through the normal reminder queue.
+Link external evidence on the Entry or proposal. Use `fix-link` for an existing Work Board card or `fix-create` to create a fix card. Retry creation with the original key. A deleted or moved target needs review before you choose a new operation. When the next reconciliation sees both an approved hypothesis and completion of every linked fix card (Done or a confirmed PR merge), the proposal moves to Applied. A merged PR counts only when the card has a confirmed, active Work Board link with the `delivers` role, or a confirmed manual link with another role. Link it with `bb work-board pr link EXA-1 --url https://github.com/example/repo/pull/1 --role delivers`. Work Board Git/PR sync supplies the merge status; an absent snapshot or a refresh error shows PR status unavailable unless a linked snapshot already proves the merge. A PR belonging only to an attached session’s environment does not count. Done completes the card independently of PR status. If all the fixes finish while the proposal is still waiting for hypothesis approval, the journal alerts its manager through the normal reminder queue.
 
 Choose at most one deadline-source card per proposal. Its date and the measuring check timestamp synchronize in project time. If both changed independently, choose a date in the proposal details or use `fix-resolve-deadline`. A card date must correspond to a check before the decision deadline.
 

@@ -22,8 +22,11 @@ const projectList = z.object({ projects: z.array(z.object({
   workflowPolicy: z.object({ doneStatus: z.string().nullable().optional() }).optional(),
 })) });
 const pullRequests = z.object({
-  pullRequests: z.array(z.object({ state: z.string(), url: z.url() })),
-  unavailableThreadIds: z.array(z.string()),
+  links: z.array(z.object({
+    link: z.object({ taskId: z.string(), confirmed: z.boolean(), excluded: z.boolean(), role: z.string(), source: z.string() }),
+    snapshot: z.object({ state: z.string(), url: z.url() }).nullable(),
+    error: z.string().nullable(),
+  })),
 });
 
 export function workBoardApi(bb: BbPluginApi) {
@@ -35,7 +38,7 @@ export function workBoardApi(bb: BbPluginApi) {
     byKey: (key: string) => call("getTaskByKey", { taskKey: key }, read),
     executors: (id: string) => call("listTaskThreads", { taskId: id, reconcile: false },
       z.object({ taskThreads: z.array(z.object({ threadId: z.string() })) })),
-    pullRequests: (id: string) => call("listTaskPullRequests", { taskId: id }, pullRequests),
+    pullRequests: (id: string) => call("listPrLinks", { taskId: id }, pullRequests),
     create: (input: { projectId: string; idempotencyKey: string; title: string; description: string; dueDate: string | null }) =>
       call("createTask", input, mutation),
     updateDue: (id: string, expectedDueDate: string | null, dueDate: string | null) =>
@@ -196,10 +199,12 @@ export function createWorkBoard(
         }
         const prs = done(card) ? null : await api.pullRequests(card.id);
         if (!fresh(p, cfg, link)) break;
-        const merged = prs?.pullRequests.find(pr => pr.state === "merged");
+        const qualifying = prs?.links.filter(({ link: pr }) => pr.taskId === card.id && pr.confirmed && !pr.excluded
+          && (pr.role === "delivers" || pr.source === "manual")) ?? [];
+        const merged = qualifying.find(pr => pr.snapshot?.state === "merged")?.snapshot;
         if (done(card) || merged) completed.push(merged ? `${card.key} merged (${merged.url})` : `${card.key} is Done`);
         const status = done(card) ? "Done" : merged ? `${card.status} · PR merged`
-          : prs?.unavailableThreadIds.length ? `${card.status} · PR status unavailable` : card.status;
+          : qualifying.some(pr => pr.error || !pr.snapshot) ? `${card.status} · PR status unavailable` : card.status;
         const updated = observed(p, link, { ...link, status, key: card.key });
         await due(p, updated, card, cfg);
       }

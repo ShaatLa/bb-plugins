@@ -83,7 +83,7 @@ it("shares config, authenticated CLI attribution, persisted state and RPC reads"
         { threadId, presetName: "Parent thread" },
         ...linkedExecutors.map(executor => ({ threadId: executor, presetName: executor === attached ? "Parent thread" : "Attached" })),
       ] };
-      case "listTaskPullRequests": return { pullRequests: [], unavailableThreadIds: [] };
+      case "listPrLinks": return { links: [], overlaps: [] };
       default: throw new Error(`Unexpected RPC: ${method}`);
     }
   });
