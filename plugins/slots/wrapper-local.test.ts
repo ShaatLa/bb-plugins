@@ -406,6 +406,14 @@ it.each([[false, "SIGTERM"], [true, "SIGTERM"], [false, "SIGINT"], [true, "SIGIN
   const code = await exited;
   expect(code).toBe(7); expect((await readFile(log, "utf8")).match(/slots done/g)).toHaveLength(1);
 });
+it("retries the identity check after ps is interrupted by a signal", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "slots-ps-interrupted-")); dirs.push(dir);
+  const seen = join(dir, "seen"), interrupted = join(dir, "interrupted");
+  await fakeExe(join(dir, "ps"), `#!/bin/sh\ncase "$*" in "-o lstart= -p "*) if [ -e "$SEEN" ] && [ ! -e "$INTERRUPTED" ]; then : > "$INTERRUPTED"; exit 143; fi; : > "$SEEN" ;; esac\nexec /bin/ps "$@"\n`);
+  const r = await run('case $2 in acquire) echo "use use-1 lease lease-2 renew 1 local-host host_local" ;; esac', waitLog(1), "", [], { PATH: `${dir}:${process.env.PATH}`, SEEN: seen, INTERRUPTED: interrupted });
+  expect(r.result.status).toBe(0); expect(await readFile(interrupted, "utf8")).toBe("");
+  expect(r.log).toContain("slots heartbeat"); expect(r.log.match(/slots done/g)).toHaveLength(1);
+});
 it("preserves a signal exit status", async () => {
   const r = await run('case $2 in acquire) echo "use use-1 lease lease-2 renew 30 local-host host_local" ;; esac', 'kill -TERM $$');
   expect(r.result.status).toBe(143); expect(r.log).toContain('slots done use-1');

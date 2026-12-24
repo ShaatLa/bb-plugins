@@ -3940,7 +3940,8 @@ start=$(ps -o lstart= -p "$$" 2>/dev/null) || start=
     done
     [ ! -e "$dir/stop" ] && kill -0 "$$" 2>/dev/null || exit
     if [ -n "$start" ]; then
-      current=$(ps -o lstart= -p "$$" 2>/dev/null) || exit
+      # A group signal can interrupt ps even though this loop ignores it. Retry the identity check before renewing.
+      current=$(ps -o lstart= -p "$$" 2>/dev/null) || { ps_status=$?; [ "$ps_status" -le 128 ] && exit; continue; }
       [ -n "$current" ] && [ "$current" = "$start" ] || exit
     fi
     bb slots heartbeat --use "$use" >/dev/null 2>&1 & hp=$!
