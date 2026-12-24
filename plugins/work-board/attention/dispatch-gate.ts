@@ -3,10 +3,11 @@ import { randomUUID } from "node:crypto";
 import type { TasksApiStore } from "../api";
 import { consumeHandoff } from "../active-limit/background-episodes";
 import { clearStarts, deferStart, recordStart, requestStarts, startsOf, type StartAttempt } from "../active-limit/pending-start";
-import { cardWorkLinkSql, claimTurnCards, isOwnerInput, markedCards, TURN_EVENTS, readFactsIfLimited, turnHoldText, turnProjects, turnStartCheck, type TurnHold } from "../active-limit/admission";
+import { cachedTurnHold, cardWorkLinkSql, claimTurnCards, isOwnerInput, markedCards, TURN_EVENTS, readFactsIfLimited, turnHoldSnapshot, turnHoldText, turnProjects, turnStartCheck, type TurnHold, type TurnHoldSnapshot } from "../active-limit/admission";
 import { recordAudit } from "../active-limit/store";
 import { errorMessage } from "../shared/errors";
 import { endPauses } from "../pause/store";
+import { focusRevision, lifecycleRevision } from "../activity/lifecycle-revision";
 import { isExpiryBody, supersededExpiry } from "../pause/expiry";
 import { standaloneEnvelope } from "../notices/envelope";
 import { commitNotice, withdrawCommitNotice } from "../git-sync/commit-watch";
@@ -95,6 +96,16 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
   const rounds = new Map<string, Round>();
   const store = createTasksStore(db);
   const recoveryWait = registerRecoveryWait(bb);
+  // A short project-wide what-if serves a burst of held turns. It is never used to admit a turn.
+  const heldProjects = new Map<string, { generation: string; threads: string[]; at: number; until: number; snapshot: TurnHoldSnapshot }>();
+  const heldFlights = new Map<string, Promise<void>>();
+  const projectThreads = (projectId: string) => db.prepare<[string], { thread_id: string }>("SELECT DISTINCT x.thread_id FROM task_threads x JOIN tasks t ON t.id=x.task_id WHERE t.project_id=? ORDER BY x.thread_id").all(projectId).map(row => row.thread_id);
+  const generation = (threads: readonly string[]) => JSON.stringify([db.prepare<[], { n: number }>("SELECT total_changes() AS n").get()!.n, db.pragma("data_version", { simple: true }), threads.map(id => [lifecycleRevision(bb, id), focusRevision(bb, id)])]);
+  const cacheDeadline = (): number => {
+    const now = new Date().toISOString();
+    const next = db.prepare<[string], { until: string | null }>("SELECT MIN(until) AS until FROM task_pauses WHERE applied=1 AND until>?").get(now)?.until;
+    return next ? Date.parse(next) : Number.POSITIVE_INFINITY;
+  };
   const batchId = (text: string, origin: string | null) => origin === bb.pluginId ? /<!-- work-board-attention:(\S+?) -->/.exec(text)?.[1] : undefined;
   const attemptFor = (batch: string) => db.prepare<[string], { attempt_id: string }>("SELECT attempt_id FROM attention_attempts WHERE batch_id=?").get(batch)?.attempt_id;
   const batchItems = (attempt: string) => db.prepare<[string, string], { id: string; task_id: string; signal: string; cleared_at: string | null; status: string | null; archived_at: string | null; workflow_policy: string | null; paused: number }>(`SELECT o.id,o.task_id,o.signal,o.cleared_at,t.status,t.archived_at,p.workflow_policy,
@@ -457,6 +468,39 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
       // The sessions the dispatch actually comes from: only a report from the session that ran a finished background command can take that command's handoff.
       const reporters = [...new Set((ctx.queuedMessages.length ? ctx.queuedMessages.map((row) => row.senderThreadId) : [ctx.senderThreadId]).filter((id): id is string => typeof id === "string"))];
       const projects = turnProjects(db, ctx.thread.id, marked, reporters);
+      const cachedDecision = () => {
+        const reusable = new Map<string, TurnHoldSnapshot>();
+        if (!owner) for (const projectId of projects) {
+          const cached = heldProjects.get(projectId);
+          if (cached && Date.now() < cached.until && cached.generation === generation(cached.threads)) reusable.set(projectId, cached.snapshot);
+        }
+        if (!reusable.size) return null;
+        const held = db.transaction(() => cachedTurnHold(db, ctx.thread.id, reusable, markedCards(db, ctx.thread.id, ctx.queuedMessages.map((row) => ({ id: row.id, createdAt: row.createdAt }))), reporters))();
+        return held ? { held, at: heldProjects.get(held.projectId)!.at } : null;
+      };
+      let cached = cachedDecision();
+      if (cached) { const held = cached.held; return refuse({ action: "wait", reason: turnHoldText(held), sendAt: cached.at + 30_000 }); }
+      let releaseFlight = () => {};
+      // One project read supplies a concurrent burst. Multi-project turns use the ordinary path, avoiding locks across projects.
+      if (!owner && hostStore && projects.length === 1) {
+        const projectId = projects[0]!;
+        for (;;) {
+          const running = heldFlights.get(projectId);
+          if (!running) {
+            let resolve!: () => void;
+            const flight = new Promise<void>(done => { resolve = done; });
+            heldFlights.set(projectId, flight);
+            releaseFlight = () => { if (heldFlights.get(projectId) === flight) heldFlights.delete(projectId); resolve(); };
+            break;
+          }
+          await running;
+          cached = cachedDecision();
+          if (cached) { const held = cached.held; return refuse({ action: "wait", reason: turnHoldText(held), sendAt: cached.at + 30_000 }); }
+        }
+      }
+      try {
+      const readAt = Date.now();
+      const initial = new Map(projects.map(projectId => { const threads = projectThreads(projectId); return [projectId, { threads, generation: generation(threads) }] as const; }));
       if (!owner && hostStore) for (const projectId of projects) hosts.set(projectId, await readFactsIfLimited(bb, hostStore, projectId));
       // A claim of this thread whose own dispatch is still being held (another hook keeps its rows queued) is refreshed by identity on every pass: the newest turn event is read before the
       // hook answers, so an unrelated turn that ran while the rows waited can never settle the claim. A queued claim matches its row ids; an inline claim that was deferred became a row created
@@ -480,11 +524,28 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
       // An inline dispatch has no id and is never replayed by the core, so each one is its own dispatch: it replaces an older claim of the card and brings its own baseline.
       const dispatchKey = ctx.queuedMessages.length ? `queued:${ctx.queuedMessages.map((row) => row.id).sort().join(",")}` : `inline:${ctx.thread.id}:${randomUUID()}`;
       let hold: TurnHold | null = null;
+      type Prepared = { projectId: string; snapshot: TurnHoldSnapshot; threads: string[]; generation: string; until: number };
+      let prepared: Prepared | null = null;
       let claimedCards: string[] = [];
       db.transaction(() => {
         // Marks and claims are read again here: a sweep may have released a claim while the events were being read, and a replay must not pass unchecked.
         const markedNow = markedCards(db, ctx.thread.id, ctx.queuedMessages.map((row) => ({ id: row.id, createdAt: row.createdAt })));
-        if (!owner && (hold = turnStartCheck(db, ctx.thread.id, (projectId) => hosts.get(projectId) ?? {}, markedNow, reporters))) return;
+        if (!owner) {
+          // A fresh project what-if can prove a refusal for this turn and the rest of the burst with one occupancy read.
+          if (hostStore && projects.length === 1) {
+            const projectId = projects[0]!;
+            const first = initial.get(projectId);
+            if (first && first.generation === generation(first.threads)) {
+              const snapshot = turnHoldSnapshot(db, projectId, hosts.get(projectId) ?? {}, Date.now());
+              if (first.generation === generation(first.threads)) {
+                prepared = { projectId, snapshot, threads: first.threads, generation: first.generation, until: Math.min(readAt + 2_000, cacheDeadline()) };
+                hold = cachedTurnHold(db, ctx.thread.id, new Map([[projectId, snapshot]]), markedNow, reporters);
+              }
+            }
+          }
+          hold ??= turnStartCheck(db, ctx.thread.id, (projectId) => hosts.get(projectId) ?? {}, markedNow, reporters);
+          if (hold) return;
+        }
         for (const claim of claimsSeenAgain()) db.prepare<[number, string, string, string]>("UPDATE active_card_turn_claims SET baseline_seq=MAX(baseline_seq, ?), quiet_since=NULL WHERE task_id=? AND dispatch_key=? AND claimed_at=?").run(baseline, claim.task_id, claim.dispatch_key, claim.claimed_at);
         claimedCards = claimTurnCards(db, ctx.thread.id, dispatchKey, baseline, markedNow, Date.now(), reporters);
       })();
@@ -494,11 +555,17 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
       if (held) {
         recordAudit(db, { projectId: held.projectId, taskKey: held.keys.join(", "), path: "turn start", actor: ctx.thread.id, outcome: "held", occupancy: held.occupied, limit: held.limit,
           cause: `a turn on ${ctx.thread.id} would return ${held.keys.join(", ")} to the count; ${held.blocker ? `${held.blocker.key} / ${held.blocker.threadId} [${held.blocker.reasonCode}]: ${held.blocker.reason}. ${held.blocker.recovery}` : "the message and the pause stay until a slot frees or the owner writes directly"}`, dedupe: `${held.keys.join(",")}:${held.occupied}:${held.limit}:${held.blocker?.taskId}:${held.blocker?.threadId}:${held.blocker?.reasonCode}` });
-        return refuse({ action: "wait", reason: turnHoldText(held), sendAt: Date.now() + 30_000 });
+        const ready = prepared as Prepared | null;
+        if (ready && ready.until > Date.now()) {
+          if (heldProjects.size >= 4096 && !heldProjects.has(ready.projectId)) heldProjects.delete(heldProjects.keys().next().value!);
+          heldProjects.set(ready.projectId, { ...ready, generation: generation(ready.threads), at: readAt });
+        }
+        return refuse({ action: "wait", reason: turnHoldText(held), sendAt: readAt + 30_000 });
       }
       // Recorded in the same synchronous step as the claim, so the next dispatch already counts it.
       const own = start.messages.every((message) => message.originPluginId === bb.pluginId);
       recordStart(db, start, resumes ? { ...start, proceed: true, deferred: false, taskIds: claimedCards, after, note: owner ? OWNER_NOTE : own ? OWN_NOTE : SESSION_NOTE } : null);
+      } finally { releaseFlight(); }
     }
     // Last, so that anything above that throws (the gate then answers wait) never leaves a digest marked admitted.
     if (digests.some((digest) => !digest.reminder)) markDigestsAdmitted(bb, digests.filter((digest) => !digest.reminder).map((digest) => digest.id));

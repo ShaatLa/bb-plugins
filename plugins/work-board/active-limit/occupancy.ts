@@ -15,6 +15,9 @@ import { getLimit } from "./store";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 type LinkRow = { id: string; task_id: string; thread_id: string; role: string | null; historical_lead: number; link_origin: string | null; preset_name: string; live_status: string; updated_at: string };
+type CheckedLink = { row: LinkRow; revision: number; focus: number };
+type ProjectSets = { blocked: Set<string>; waitingOwner: Set<string>; openPr: Set<string> };
+const factEvidence = new WeakMap<WorkFacts, { db: Database; host: BbPluginApi; projectId: string; checked: Map<string, CheckedLink[]>; sets?: { revision: string; value: ProjectSets } }>();
 const currentLink = (db: Database, id: string) => db.prepare<[string], LinkRow>("SELECT id, task_id, thread_id, role, historical_lead, link_origin, preset_name, live_status, updated_at FROM task_threads WHERE id=?").get(id);
 
 // Negative evidence is process-local, bounded, and invalidated by a later event or any link change.
@@ -105,7 +108,7 @@ export async function readWorkFacts(bb: BbPluginApi, store: TasksApiStore, proje
     const metadata = await activityService(bb, store).metadata(ids, true, links, samples);
     // A wholly failed host read is different from a successful empty response.
     if (samples.length > 0 && samples.every(sample => sample.readFailed)) return { facts: new Map(), verified: false };
-    const checked = new Map<string, { row: LinkRow; revision: number; focus: number }[]>();
+    const checked = new Map<string, CheckedLink[]>();
     const raced = new Set<string>();
     const unresolvedTasks = new Set<string>();
     const failedEvidence = new Set<string>();
@@ -202,6 +205,7 @@ export async function readWorkFacts(bb: BbPluginApi, store: TasksApiStore, proje
         valid: () => (checked.get(taskId) ?? []).every(({ row, revision, focus }) => lifecycleRevision(bb, row.thread_id) === revision && focusRevision(bb, row.thread_id) === focus && JSON.stringify(currentLink(db, row.id)) === JSON.stringify(row)) && (checked.get(taskId)?.length ?? 0) === (db.prepare<[string], { n: number }>("SELECT count(*) AS n FROM task_threads WHERE task_id=?").get(taskId)?.n ?? 0),
       });
     }
+    factEvidence.set(facts, { db, host: bb, projectId, checked });
     return { facts, verified };
   } catch (error) {
     bb.log.warn(`Active-card occupancy could not read the host: ${errorMessage(error)}`);
@@ -251,6 +255,23 @@ function backgroundEvidence(db: Database, projectId: string, now: string): { id:
  */
 export function computeOccupancy(db: Database, projectId: string, facts?: WorkFacts, verified = true, nowMs = Date.now(), options: OccupancyOptions = {}): Occupancy {
   const now = new Date(nowMs).toISOString();
+  // Validate one host sample with one link read, instead of re-reading every link and count for every card on each occupancy calculation.
+  const evidence = facts && factEvidence.get(facts);
+  const validity = new Map<string, boolean>();
+  if (evidence && evidence.db === db && evidence.projectId === projectId) {
+    const current = new Map<string, LinkRow[]>();
+    for (const row of db.prepare<[string], LinkRow>("SELECT id, task_id, thread_id, role, historical_lead, link_origin, preset_name, live_status, updated_at FROM task_threads WHERE task_id IN (SELECT id FROM tasks WHERE project_id=?)").all(projectId)) {
+      const links = current.get(row.task_id) ?? [];
+      links.push(row); current.set(row.task_id, links);
+    }
+    for (const taskId of facts!.keys()) {
+      const expected = evidence.checked.get(taskId) ?? [];
+      const links = current.get(taskId) ?? [];
+      const byId = new Map(links.map(row => [row.id, row]));
+      validity.set(taskId, expected.length === links.length && expected.every(({ row, revision, focus }) => lifecycleRevision(evidence.host, row.thread_id) === revision && focusRevision(evidence.host, row.thread_id) === focus && JSON.stringify(byId.get(row.id)) === JSON.stringify(row)));
+    }
+  }
+  const isValid = (taskId: string) => validity.get(taskId) ?? facts?.get(taskId)?.valid?.() ?? true;
   const cards = db.prepare<[string], { id: string; key: string; title: string; status: string }>(
     `SELECT t.id, p.prefix || '-' || t.number AS key, t.title, t.status FROM tasks t JOIN projects p ON p.id=t.project_id
      WHERE t.project_id=? AND t.archived_at IS NULL AND t.type<>'epic' AND NOT ${isClosedIn("t")} ORDER BY t.number`).all(projectId);
@@ -292,14 +313,23 @@ export function computeOccupancy(db: Database, projectId: string, facts?: WorkFa
       if (origin !== undefined && !vetoed.has(row.task_id)) backgroundRetained.set(row.task_id, [...(backgroundRetained.get(row.task_id) ?? []), { rowId: row.id, origin }]);
     }
   }
-  const blocked = idSet(db.prepare<[string], { task_id: string }>(`SELECT DISTINCT d.task_id FROM task_dependencies d JOIN tasks t ON t.id=d.task_id JOIN tasks b ON b.id=d.blocking_task_id WHERE t.project_id=? AND NOT ${isDoneIn("b")}`).all(projectId), (row) => row.task_id);
-  const waitingOwner = idSet(db.prepare<[string], { id: string }>(`SELECT t.id FROM tasks t WHERE t.project_id=? AND (EXISTS (SELECT 1 FROM task_questions q WHERE q.task_id=t.id AND ${UNANSWERED_QUESTION}) OR ${CRITICAL_WAITING})`).all(projectId), (row) => row.id);
+  const setsRevision = evidence && evidence.db === db && evidence.projectId === projectId
+    ? JSON.stringify([db.prepare<[], { n: number }>("SELECT total_changes() AS n").get()!.n, db.pragma("data_version", { simple: true })]) : null;
+  let sets = setsRevision !== null && evidence?.sets?.revision === setsRevision ? evidence.sets.value : undefined;
   // A delivery is a link the card confirmed as `delivers` and did not exclude (the link schema's own fields). A merged or closed PR is resolved; a PR whose state is
   // unavailable (no snapshot, or a failed refresh) stays open, since unknown data never releases a counted card. Related, design, unconfirmed and excluded links are not deliveries.
-  const openPr = idSet(db.prepare<[string], { task_id: string }>(
-    `SELECT DISTINCT l.task_id FROM task_pr_links l JOIN tasks t ON t.id=l.task_id LEFT JOIN git_pr_snapshots s ON s.project_id=t.project_id AND s.identity=l.identity
-     WHERE t.project_id=? AND json_extract(l.payload,'$.confirmed')=1 AND COALESCE(json_extract(l.payload,'$.excluded'),0)=0 AND json_extract(l.payload,'$.role')='delivers'
-       AND (s.payload IS NULL OR s.error IS NOT NULL OR json_extract(s.payload,'$.state') NOT IN ('merged','closed'))`).all(projectId), (row) => row.task_id);
+  if (!sets) {
+    const blocked = idSet(db.prepare<[string], { task_id: string }>(`SELECT DISTINCT d.task_id FROM task_dependencies d JOIN tasks t ON t.id=d.task_id JOIN tasks b ON b.id=d.blocking_task_id WHERE t.project_id=? AND NOT ${isDoneIn("b")}`).all(projectId), (row) => row.task_id);
+    const waitingOwner = idSet(db.prepare<[string], { id: string }>(`SELECT t.id FROM tasks t WHERE t.project_id=? AND (EXISTS (SELECT 1 FROM task_questions q WHERE q.task_id=t.id AND ${UNANSWERED_QUESTION}) OR ${CRITICAL_WAITING})`).all(projectId), (row) => row.id);
+    const openPr = idSet(db.prepare<[string], { task_id: string }>(
+      `SELECT DISTINCT l.task_id FROM task_pr_links l JOIN tasks t ON t.id=l.task_id LEFT JOIN git_pr_snapshots s ON s.project_id=t.project_id AND s.identity=l.identity
+       WHERE t.project_id=? AND json_extract(l.payload,'$.confirmed')=1 AND COALESCE(json_extract(l.payload,'$.excluded'),0)=0 AND json_extract(l.payload,'$.role')='delivers'
+         AND (s.payload IS NULL OR s.error IS NOT NULL OR json_extract(s.payload,'$.state') NOT IN ('merged','closed'))`).all(projectId), (row) => row.task_id);
+    sets = { blocked, waitingOwner, openPr };
+    // A write from another connection during the reads prevents reuse; the current calculation retains its normal snapshot semantics.
+    if (setsRevision !== null && evidence && setsRevision === JSON.stringify([db.prepare<[], { n: number }>("SELECT total_changes() AS n").get()!.n, db.pragma("data_version", { simple: true })])) evidence.sets = { revision: setsRevision, value: sets };
+  }
+  const { blocked, waitingOwner, openPr } = sets;
 
   // A turn the dispatch gate let through, whose session the host may not show yet: persisted when it was let through, so a second dispatch or a reserve sees it.
   const claimed = options.ignoreClaims ? new Set<string>() : idSet(db.prepare<[string], { task_id: string }>("SELECT task_id FROM active_card_turn_claims WHERE project_id=?").all(projectId), (row) => row.task_id);
@@ -314,7 +344,7 @@ export function computeOccupancy(db: Database, projectId: string, facts?: WorkFa
   for (const card of cards) {
     const seen = facts?.get(card.id);
     // Unknown never silently releases: without a complete host answer, the link's own working/starting state still counts.
-    const valid = seen?.valid?.() ?? true;
+    const valid = isValid(card.id);
     if (!valid) verified = false;
     // Only a session positively on this card's work counts. An attachment, an old link state or a session working elsewhere never does; a view that could not attribute a possibly executing session is
     // reported as unresolved (below) and credits no card.
@@ -364,7 +394,7 @@ export function computeOccupancy(db: Database, projectId: string, facts?: WorkFa
   }
   if (unresolvedTaskIds.length) verified = false;
   if (proofUnverified && !unresolved.length) {
-    const card = cards.find(item => facts?.get(item.id)?.evidenceUnverified === true || (facts !== undefined && !facts.has(item.id) && (localWork.get(item.id)?.length ?? 0) > 0) || facts?.get(item.id)?.valid?.() === false) ?? cards.find(item => (localWork.get(item.id)?.length ?? 0) > 0);
+    const card = cards.find(item => facts?.get(item.id)?.evidenceUnverified === true || (facts !== undefined && !facts.has(item.id) && (localWork.get(item.id)?.length ?? 0) > 0) || !isValid(item.id)) ?? cards.find(item => (localWork.get(item.id)?.length ?? 0) > 0);
     const link = card && localWork.get(card.id)?.[0];
     if (card && link) {
       const diagnostic = facts?.get(card.id)?.diagnostic;

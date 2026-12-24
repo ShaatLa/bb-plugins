@@ -14,6 +14,27 @@ afterEach(async () => { restoreAuto(); await Promise.all(fixtures.splice(0).map(
 const startThread = (f: ReturnType<typeof autoFixture>, task: { id: string }, actor = MANAGER) => f.call("startNow", { taskId: task.id, launch: { kind: "thread" }, actor });
 
 describe("the dispatcher with leads", () => {
+  it("reads the queue once and performs a linear number of queries as it grows", async () => {
+    const scan = async (size: number) => {
+      const f = autoFixture();
+      f.limit(1);
+      for (let index = 0; index < size; index++) {
+        const card = f.card(`Waiting ${index}`, "todo");
+        await f.addLeadless(card);
+        f.db.prepare("INSERT INTO task_pauses(id, task_id, source, signal, thread_id, reason, started_at, applied) VALUES (?, ?, 'manual', 'manual', 'owner', 'pause', ?, 1)").run(`pause-${index}`, card.id, new Date().toISOString());
+      }
+      f.auto(true);
+      const prepare = vi.spyOn(f.db, "prepare");
+      await f.dispatch();
+      const queries = prepare.mock.calls.map(([sql]) => String(sql));
+      prepare.mockRestore();
+      expect(queries.filter((sql) => sql.includes("SELECT * FROM task_queue WHERE project_id=? ORDER BY"))).toHaveLength(1);
+      return queries.length;
+    };
+    const small = await scan(10), large = await scan(30);
+    expect(large).toBeLessThanOrEqual(small * 3 + 30);
+  });
+
   it("sends a planless backlog card and moves it to Planning when planning is required", async () => {
     const f = autoFixture();
     f.store.tasks.updateProject(f.tracker.id, { planning: "required" });

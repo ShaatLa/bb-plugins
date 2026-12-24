@@ -682,6 +682,7 @@ describe("which background episodes keep a slot: only those the host attributes 
     expect(conservativeHeld(f.db, "pause-0", "link-0")).toBe(true);
   });
 
+
   it("clears a lead's ended background pause at capacity while its executor is working", async () => {
     const s = setup();
     const a = leadOf(s.f, "A");

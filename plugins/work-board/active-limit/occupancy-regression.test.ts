@@ -18,6 +18,35 @@ import { writeLimit } from "./store";
 import { dispatchMarker } from "../activity/dispatch";
 import { activeThread, stubTurns } from "./focus-fixture";
 
+it("validates a host sample with one link read and detects a later attachment", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+  try {
+    const store = createStore(bb);
+    const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
+    const cards = Array.from({ length: 10 }, (_, index) => {
+      const task = store.tasks.createTask({ projectId: project.id, title: `Card ${index}`, status: "in_progress" });
+      store.tasks.upsertTaskThread({ taskId: task.id, threadId: `thr_example_${index}`, title: "Worker", presetName: "Attached", liveStatus: "idle" });
+      return task;
+    });
+    harness.sdk.stub("threads.list", async ({ threadIds }: { threadIds?: string[] }) => (threadIds ?? []).map(id => makeThreadResponse({ id, status: "idle" })) as never);
+    const { facts, verified } = await readWorkFacts(bb, store, project.id);
+    const db = bb.storage.database();
+    const prepare = vi.spyOn(db, "prepare");
+    computeOccupancy(db, project.id, facts, verified);
+    computeOccupancy(db, project.id, facts, verified);
+    expect(prepare.mock.calls.filter(([sql]) => String(sql).includes("FROM task_threads WHERE task_id IN (SELECT id FROM tasks WHERE project_id=?)"))).toHaveLength(2);
+    const deliveryReads = () => prepare.mock.calls.filter(([sql]) => String(sql).includes("SELECT DISTINCT l.task_id FROM task_pr_links"));
+    expect(deliveryReads()).toHaveLength(1);
+    store.tasks.upsertTaskThread({ taskId: cards[0]!.id, threadId: "thr_new", title: "New", presetName: "Attached", liveStatus: "working" });
+    const bulk = computeOccupancy(db, project.id, facts, verified);
+    expect(deliveryReads()).toHaveLength(2);
+    prepare.mockRestore();
+    // Copying the map uses the original per-card validators, providing an independent comparison after the link change.
+    const individual = computeOccupancy(db, project.id, new Map(facts), verified);
+    expect({ holders: bulk.holders, unresolved: bulk.unresolvedTaskIds, verified: bulk.verified }).toEqual({ holders: individual.holders, unresolved: individual.unresolvedTaskIds, verified: individual.verified });
+  } finally { await harness.dispose(); }
+});
+
 it("does not count a known idle worker when a queue read fails, and reports an unknown worker as unresolved, not as work", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {

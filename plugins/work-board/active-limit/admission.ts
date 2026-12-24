@@ -7,7 +7,8 @@ import { computeOccupancy, factsCover, linkSignature, readWorkFacts, type Occupa
 import { openGateAttemptOf } from "./gate-store";
 import { unsettledQueueDelivery, unsettledText } from "../queue/queue-starts";
 import { dropEpisode, openHandoffs } from "./background-episodes";
-import { asResumed, claimedAhead, forgetReturn, returnedHolders, returnQueue, type Returner } from "../pause/returners";
+import { asResumed, claimedAhead, forgetReturn, returnedHolders, returnQueue, type Returner, type ReturnQueue } from "../pause/returners";
+import { isClosedIn } from "../db/status-sql";
 import { ACTIVE_CARD_LIMIT_CODE, OVER_LIMIT_ACTOR } from "../shared/active-limit";
 import { getLimit, insertReservation, openReservationOf, OVER_LIMIT_OVERAGE_CAUSE, OVER_LIMIT_PATH_HOLDER, OVER_LIMIT_PATH_NO_SLOT, OVER_LIMIT_PATH_UNVERIFIED, recordAudit, setOverage, settleAttempt, type Reservation } from "./store";
 
@@ -408,6 +409,41 @@ export const turnProjects = (db: Database, threadId: string, marked: readonly st
 export const TURN_EVENTS = ["turn/input/accepted", "turn/started"] as const;
 
 export interface TurnHold { projectId: string; occupied: number; limit: number; keys: string[]; /** The hold is for unattributed sessions, not for a full count. */ proof?: true; blocker?: UnresolvedDiagnostic }
+
+/** A project-wide what-if, shared only to refuse turns; a turn that can proceed always runs the ordinary transactional admission. */
+export interface TurnHoldSnapshot { queue: ReturnQueue; holders: Set<string>; resumed: Map<string, boolean>; limit: number | null }
+export function turnHoldSnapshot(db: Database, projectId: string, host: { facts?: WorkFacts; verified?: boolean }, nowMs: number): TurnHoldSnapshot {
+  const queue = returnQueue(db, projectId, host.facts, host.verified, {}, nowMs);
+  const resumed = new Map(db.prepare<[string], { id: string }>(`SELECT t.id FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.project_id=? AND t.archived_at IS NULL AND t.type<>'epic' AND NOT ${isClosedIn("t")}`).all(projectId).map(row => [row.id, false]));
+  const occupancy = computeOccupancy(db, projectId, host.facts, host.verified, nowMs, { paused: queue.expired, resumeHolders: resumed });
+  return { queue, holders: new Set(occupancy.holders.map(holder => holder.taskId)), resumed, limit: occupancy.limit };
+}
+
+/** Derive only a full-limit refusal from the shared what-if. Uncertain and admissible turns go through the full check. */
+export function cachedTurnHold(db: Database, threadId: string, snapshots: ReadonlyMap<string, TurnHoldSnapshot>, marked: readonly string[], reporters: readonly string[]): TurnHold | null {
+  const projects = new Map<string, TurnCard[]>();
+  for (const card of turnCards(db, threadId, marked, reporters)) projects.set(card.projectId, [...(projects.get(card.projectId) ?? []), card]);
+  for (const [projectId, cards] of projects) {
+    const snapshot = snapshots.get(projectId);
+    if (!snapshot || snapshot.limit === null) continue;
+    const before = new Set(snapshot.holders);
+    const apply = (taskId: string, worker = false) => {
+      const resumed = snapshot.resumed.get(taskId);
+      if (resumed === undefined) return;
+      if (resumed || worker) before.add(taskId); else before.delete(taskId);
+    };
+    for (const card of claimedAhead(snapshot.queue, cards.map(card => card.taskId))) apply(card.taskId);
+    const occupied = before.size;
+    const gained: string[] = [];
+    for (const card of cards) {
+      const had = before.has(card.taskId);
+      apply(card.taskId, card.worker);
+      if (!had && before.has(card.taskId)) gained.push(card.key);
+    }
+    if (gained.length && before.size > snapshot.limit) return { projectId, occupied, limit: snapshot.limit, keys: gained };
+  }
+  return null;
+}
 
 /**
  * Whether a new turn on `threadId` may return its paused cards to the count now. Read inside the transaction that would end the pauses, so a second turn for the last slot sees

@@ -39,8 +39,7 @@ const MAX_RESCANS = 4;
 
 /** One queue row as the pass saw it, with the stay it was in: the signature a claim compares again inside its transaction. */
 type Seen = { taskId: string; threadId: string; stay: string | null };
-const seenRows = (db: Database, projectId: string): Seen[] => projectRows(db, projectId).map((row) => ({ taskId: row.task_id, threadId: row.thread_id, stay: currentStay(db, row.task_id)?.stay ?? null }));
-const sameSeen = (now: readonly Seen[], before: readonly Seen[]) => before.every((row, index) => now[index]?.taskId === row.taskId && now[index]?.threadId === row.threadId && now[index]?.stay === row.stay);
+const queueRevision = (db: Database, projectId: string): number => db.prepare<[string], { revision: number }>("SELECT revision FROM task_queue_revisions WHERE project_id=?").get(projectId)?.revision ?? 0;
 
 type LeadState = "free" | "busy" | "unproven";
 
@@ -95,6 +94,10 @@ async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: 
   if (!autoDispatchEnabled(db, projectId)) return "none";
   const rows = projectRows(db, projectId);
   if (!rows.length) return "none";
+  const revision = queueRevision(db, projectId);
+  const before: Seen[] = rows.map((row) => ({ taskId: row.task_id, threadId: row.thread_id, stay: currentStay(db, row.task_id)?.stay ?? null }));
+  const fronts = new Map<string, string>();
+  for (const row of rows) if (!fronts.has(row.thread_id)) fronts.set(row.thread_id, row.task_id);
   const limit = probeLimit ?? getLimit(db, projectId).limit;
   const lookAhead = probeLimit === undefined ? {} : { atLimit: probeLimit };
   let host = await readWorkFacts(bb, store, projectId);
@@ -128,7 +131,7 @@ async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: 
     }
     return JSON.stringify([
       autoCardBlock(db, row.task_id),
-      [projectRows(db, projectId).find((other) => other.thread_id === row.thread_id)?.task_id === row.task_id, leadState(db, projectId, row.thread_id, row.task_id, host)],
+      [fronts.get(row.thread_id) === row.task_id, leadState(db, projectId, row.thread_id, row.task_id, host)],
     ]);
   };
 
@@ -159,7 +162,7 @@ async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: 
     if (proof.kind === "unknown") return { kind: "stop" };
     if (proof.kind !== "waiting") return { kind: "skip", why: "proof", valid: proof.current };
     if (!proof.current()) return { kind: "skip", why: "proof", valid: always };
-    if (projectRows(db, projectId).find((other) => other.thread_id === row.thread_id)?.task_id !== row.task_id) return { kind: "skip", why: "not-front", valid: always };
+    if (fronts.get(row.thread_id) !== row.task_id) return { kind: "skip", why: "not-front", valid: always };
     const revision = lifecycleRevision(bb, row.thread_id);
     const reachability = await live(row.thread_id);
     if (reachability === "unknown") return { kind: "stop" };
@@ -232,23 +235,23 @@ async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: 
     return null;
   };
 
-  const before = seenRows(db, projectId);
   let seenUnassignedHead = false;
   for (const [index, row] of rows.entries()) {
-    if (!sameSeen(seenRows(db, projectId).slice(0, index + 1), before.slice(0, index + 1))) return "retry";
+    if (queueRevision(db, projectId) !== revision) return "retry";
     const isUnassigned = row.thread_id === START_QUEUE;
     const behindHead = isUnassigned && seenUnassignedHead;
+    // The earlier unassigned head is already recorded and revalidated before any claim. Rows behind it cannot start while it remains the head.
+    if (behindHead) continue;
     if (skipped.has(row.task_id)) {
       if (isUnassigned && !behindHead && !unassignedCandidateSkip(db, row.task_id)) seenUnassignedHead = true;
       if (isUnassigned) higher.push({ taskId: row.task_id, threadId: row.thread_id, behindHead, evidence: skipEvidence(row, behindHead), why: "skipped-in-pass", valid: always });
       continue;
     }
-    const evidence = skipEvidence(row, behindHead);
     const verdict = isUnassigned ? await judgeUnassigned(row, behindHead) : await judgeLead(row);
     if (verdict.kind === "stop") return "none";
     if (verdict.kind === "skip") {
       if (isUnassigned && !behindHead && verdict.why.startsWith("unassigned-wait:")) seenUnassignedHead = true;
-      higher.push({ taskId: row.task_id, threadId: row.thread_id, behindHead, evidence, why: verdict.why, valid: verdict.valid });
+      higher.push({ taskId: row.task_id, threadId: row.thread_id, behindHead, evidence: skipEvidence(row, behindHead), why: verdict.why, valid: verdict.valid });
       continue;
     }
     // The concurrent lane only sends existing leads. A newly eligible unassigned
@@ -262,12 +265,11 @@ async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: 
       continue;
     }
 
-    const signature = before.slice(0, index + 1);
-    const stay = signature[index]!.stay;
+    const stay = before[index]!.stay;
     const skippedAbove = [...higher];
     const checkAboveSync = (): string | null => {
       if (!autoDispatchEnabled(db, projectId)) return "automatic start was switched off";
-      if (!sameSeen(seenRows(db, projectId).slice(0, index + 1), signature)) return "the queue changed";
+      if (queueRevision(db, projectId) !== revision) return "the queue changed";
       for (const above of skippedAbove) {
         if (skipEvidence({ task_id: above.taskId, thread_id: above.threadId }, above.behindHead) !== above.evidence) return "a higher-ranked card changed";
         if (!above.valid()) return "a higher-ranked card's host read is obsolete";

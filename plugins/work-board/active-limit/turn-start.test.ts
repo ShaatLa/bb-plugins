@@ -6,10 +6,11 @@ import { registerDispatchGate } from "../attention/dispatch-gate";
 import { endPauses, startManualPause } from "../pause/store";
 import { startTurn } from "../attention/fixtures";
 import { fixture as baseFixture, fixtures } from "../schedule/fixture";
-import { admit, admitRole, inspectAdmission } from "./admission";
+import { admit, admitRole, cachedTurnHold, inspectAdmission, turnHoldSnapshot, turnStartCheck } from "./admission";
 import { settleTurnClaims } from "./index";
 import { computeOccupancy, type CardWork } from "./occupancy";
 import { getLimit, listAudit } from "./store";
+import { advanceLifecycleRevision } from "../activity/lifecycle-revision";
 
 // Every decision of the real hook must leave through the one boundary; the spy runs the real function.
 vi.mock("../shared/wait-reason", async (importOriginal) => {
@@ -99,6 +100,78 @@ describe("the wait reason of a held turn fits the host's limit", () => {
 });
 
 describe("a turn that would take a paused card back into the count", () => {
+  it("reuses held decisions for an unchanged project and retries after a slot is freed", async () => {
+    let now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    const s = setup(1);
+    const occupied = lead(s.f, "Occupied");
+    const cards = Array.from({ length: 40 }, (_, index) => lead(s.f, `Waiting ${index}`));
+    await setLimit(s.f, 1);
+    for (const card of cards) pause(s.f, card.task.id);
+    const contexts = cards.map((card, index) => context(card.threadId, [agent(`queued-${index}`)]));
+    for (const ctx of contexts) expect(await s.hook(ctx as never)).toMatchObject({ action: "wait" });
+    now += 30_000;
+    s.f.store.tasks.updateTask(occupied.task.id, { title: "Renamed" });
+    advanceLifecycleRevision(s.f.bb, "thr_unrelated");
+    const prepare = vi.spyOn(s.f.db, "prepare");
+    const answers = await Promise.all(contexts.map(ctx => s.hook(ctx as never))) as { action: string; sendAt: number }[];
+    for (const answer of answers) {
+      expect(answer.action).toBe("wait");
+      expect(answer.sendAt).toBeLessThanOrEqual(Date.now() + 30_000);
+    }
+    const counts = prepare.mock.calls.filter(([sql]) => String(sql).includes("SELECT t.id, p.prefix || '-' || t.number AS key, t.title, t.status"));
+    expect(counts.length).toBeGreaterThan(0);
+    expect(counts.length).toBeLessThanOrEqual(3);
+    s.f.store.tasks.updateTask(occupied.task.id, { status: "done" });
+    expect(await s.hook(contexts[0] as never)).toEqual({ action: "proceed" });
+    prepare.mockRestore();
+    clock.mockRestore();
+  });
+
+  it("rechecks a held turn after a host lifecycle event", async () => {
+    const { f, hook, a, c } = await full();
+    const ctx = context(c.threadId, [agent()]);
+    expect(await hook(ctx as never)).toMatchObject({ action: "wait" });
+    const prepare = vi.spyOn(f.db, "prepare");
+    expect(await hook(ctx as never)).toMatchObject({ action: "wait" });
+    expect(prepare.mock.calls.some(([sql]) => String(sql).includes("SELECT t.id, p.prefix || '-' || t.number AS key, t.title, t.status"))).toBe(false);
+    advanceLifecycleRevision(f.bb, a.threadId);
+    expect(await hook(ctx as never)).toMatchObject({ action: "wait" });
+    expect(prepare.mock.calls.some(([sql]) => String(sql).includes("SELECT t.id, p.prefix || '-' || t.number AS key, t.title, t.status"))).toBe(true);
+    prepare.mockRestore();
+  });
+
+  it("does not cache a refusal overtaken by a host event during the read", async () => {
+    const { f, hook, a, c } = await full();
+    let fired = false;
+    f.harness.sdk.stub("threads.events.list", async () => {
+      if (!fired) { fired = true; advanceLifecycleRevision(f.bb, a.threadId); }
+      return [];
+    });
+    const ctx = context(c.threadId, [agent()]);
+    expect(await hook(ctx as never)).toMatchObject({ action: "wait" });
+    expect(fired).toBe(true);
+    const prepare = vi.spyOn(f.db, "prepare");
+    expect(await hook(ctx as never)).toMatchObject({ action: "wait" });
+    expect(prepare.mock.calls.some(([sql]) => String(sql).includes("SELECT t.id, p.prefix || '-' || t.number AS key, t.title, t.status"))).toBe(true);
+    prepare.mockRestore();
+  });
+
+  it("keeps earlier pause returns ahead in a shared project snapshot", async () => {
+    const s = setup(3);
+    lead(s.f, "A"); lead(s.f, "B");
+    const c = lead(s.f, "C"), d = lead(s.f, "D");
+    await setLimit(s.f, 3);
+    pause(s.f, c.task.id); pause(s.f, d.task.id);
+    const insert = s.f.db.prepare("INSERT INTO task_pause_resume_requests(task_id,project_id,actor,requested_at) VALUES (?,?,?,?)");
+    insert.run(d.task.id, s.f.tracker.id, "thr_manager", "2026-01-01T00:00:00.000Z");
+    insert.run(c.task.id, s.f.tracker.id, "thr_manager", "2026-01-01T00:00:01.000Z");
+    const snapshot = turnHoldSnapshot(s.f.db, s.f.tracker.id, {}, Date.now());
+    const expected = turnStartCheck(s.f.db, c.threadId);
+    expect(expected).toMatchObject({ projectId: s.f.tracker.id, occupied: 3, limit: 3, keys: [c.task.key] });
+    expect(cachedTurnHold(s.f.db, c.threadId, new Map([[s.f.tracker.id, snapshot]]), [], [])).toEqual(expected);
+  });
+
   it("waits for another session's queued message at a full limit, keeps the message's pause, and passes once a slot frees", async () => {
     const { f, hook, a, c } = await full();
     const first = await send(hook, c.threadId, [agent()]);

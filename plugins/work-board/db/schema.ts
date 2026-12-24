@@ -135,6 +135,19 @@ export const MIGRATIONS: readonly Migration[] = [
   ALTER TABLE tasks ADD COLUMN description_edited_after_approval TEXT;
   `,
   `ALTER TABLE projects ADD COLUMN max_agent_comment_kb INTEGER NOT NULL DEFAULT 8 CHECK (max_agent_comment_kb BETWEEN 1 AND 1024);`,
+  `CREATE INDEX idx_task_queue_log_stay ON task_queue_log(task_id, thread_id, id DESC) WHERE action='add';
+   CREATE TABLE task_queue_revisions (project_id TEXT PRIMARY KEY, revision INTEGER NOT NULL);
+   CREATE TRIGGER task_queue_revision_insert AFTER INSERT ON task_queue BEGIN
+     INSERT INTO task_queue_revisions VALUES (NEW.project_id, 1) ON CONFLICT(project_id) DO UPDATE SET revision=revision+1;
+   END;
+   CREATE TRIGGER task_queue_revision_delete AFTER DELETE ON task_queue BEGIN
+     INSERT INTO task_queue_revisions VALUES (OLD.project_id, 1) ON CONFLICT(project_id) DO UPDATE SET revision=revision+1;
+   END;
+   CREATE TRIGGER task_queue_revision_update AFTER UPDATE ON task_queue BEGIN
+     INSERT INTO task_queue_revisions VALUES (OLD.project_id, 1) ON CONFLICT(project_id) DO UPDATE SET revision=revision+1;
+     INSERT INTO task_queue_revisions SELECT NEW.project_id, 1 WHERE NEW.project_id<>OLD.project_id ON CONFLICT(project_id) DO UPDATE SET revision=revision+1;
+   END;`,
+  `CREATE INDEX idx_active_card_audit_path_dedupe ON active_card_audit(path, dedupe, id);`,
 ];
 
 /** Initialize a fresh database or open one already upgraded through 0.229.1. */
