@@ -53,23 +53,27 @@ it("warns with unknown when the status file cannot be written", async () => {
   expect(result.status).toBe(4); expect(result.stdout).toBe("ran\n");
   expect(result.stderr.match(/process proof not recorded \(unknown\)/g)).toHaveLength(1);
 });
-it("preserves a running command's successful SIGTERM status after host binding", async () => {
+it.each([0, 7, 127])("preserves a running command's exit %i after SIGTERM and host binding", async (status) => {
   const dir = await mkdtemp(join(tmpdir(), "slots-signal-")); dirs.push(dir);
   const bb = join(dir, "bb"), log = join(dir, "log"), ready = join(dir, "ready");
   await writeFile(join(dir, "ps"), "#!/bin/sh\nexit 1\n"); await chmod(join(dir, "ps"), 0o755);
   await writeFile(bb, `#!/bin/sh\nprintf '%s\\n' "$*" >> "$LOG"\ncase "$2" in acquire) echo "use use-1 lease lease-2 renew 30 local-host host_local" ;; run) case "$3" in register) echo "${REG_ID} host_local" ;; bind) exit 0 ;; esac ;; esac\n`); await chmod(bb, 0o755);
-  const child = launch(["./slots-run.sh", "--est", "1m", "--job", "test", "--", "sh", "-c", 'trap "exit 0" TERM; : > "$READY"; while :; do sleep 0.1; done'], { cwd: import.meta.dirname, stdio: "ignore", env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, HOME: dir, LOG: log, READY: ready, SLOTS_RUN_TEST_STEP: "0.01" } });
+  const child = launch(["./slots-run.sh", "--est", "1m", "--job", "test", "--", "sh", "-c", `trap "exit ${status}" TERM; : > "$READY"; while :; do sleep 0.1; done`], { cwd: import.meta.dirname, stdio: "ignore", env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, HOME: dir, LOG: log, READY: ready, SLOTS_RUN_TEST_STEP: "0.01" } });
   const exited = new Promise<number | null>(resolve => child.once("exit", code => resolve(code)));
-  try { await waitFor(ready); process.kill(child.pid!, "SIGTERM"); expect(await within(exited, 10000)).toBe(0); }
+  try { await waitFor(ready); process.kill(child.pid!, "SIGTERM"); expect(await within(exited, 10000)).toBe(status); }
   finally { await reap([child]); }
 });
-it("stops the helper and bind call when interrupted during the handshake", async () => {
+// pkill returns late: the helper is past its killed bind call before the wrapper goes on, and the command still must not start.
+// In the second case the supervisor has ended by then too, so the shell has reaped it before the wrapper asks for its status again.
+it.each([
+  ["", ""],
+  [", with the supervisor gone before the wrapper asks again", `kill -TERM $(sed -n 's/.* --pid \\([0-9]*\\) .*/\\1/p' "$LOG")\n`],
+])("stops the helper and bind call when interrupted during the handshake%s", async (_case, endSupervisor) => {
   const dir = await mkdtemp(join(tmpdir(), "slots-signal-")); dirs.push(dir);
   const bb = join(dir, "bb"), log = join(dir, "log"), pidfile = join(dir, "bindpid");
   await writeFile(join(dir, "ps"), "#!/bin/sh\nexit 1\n"); await chmod(join(dir, "ps"), 0o755);
   await writeFile(bb, `#!/bin/sh\nprintf '%s\\n' "$*" >> "$LOG"\ncase "$2" in acquire) echo "use use-1 lease lease-2 renew 30 local-host host_local" ;; run) case "$3" in register) echo "${REG_ID} host_local" ;; bind) echo $$ > "$BINDPID"; exec sleep 30 ;; esac ;; esac\n`); await chmod(bb, 0o755);
-  // pkill returns late: the helper is past its killed bind call before the wrapper goes on, and the command still must not start.
-  await writeFile(join(dir, "pkill"), `#!/bin/sh\nPATH=\${PATH#*:} pkill "$@"\nsleep 0.5\n`); await chmod(join(dir, "pkill"), 0o755);
+  await writeFile(join(dir, "pkill"), `#!/bin/sh\nPATH=\${PATH#*:} pkill "$@"\n${endSupervisor}sleep 0.5\n`); await chmod(join(dir, "pkill"), 0o755);
   const child = launch(["./slots-run.sh", "--est", "1m", "--job", "test", "--", "sh", "-c", ': > "$RAN"'], { cwd: import.meta.dirname, stdio: "ignore", env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, HOME: dir, LOG: log, RAN: join(dir, "ran"), BINDPID: pidfile, SLOTS_RUN_TEST_STEP: "0.01" } });
   const exited = new Promise<number | null>(resolve => child.once("exit", code => resolve(code)));
   let pid = 0;

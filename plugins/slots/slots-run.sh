@@ -3906,7 +3906,7 @@ run_grouped_launch() {
   gpid= gsig=
   proof_status=${SLOTS_RUN_TEST_PROOF_STATUS:-$dir/proof-status}
   # The handshake helper is signalled before its children: once its bind call is gone it would otherwise publish the answer and let the command start.
-  fwd_group() { [ -z "${hp:-}" ] || { kill "$hp" 2>/dev/null || :; pkill -P "$hp" 2>/dev/null || :; }; interrupted=1; [ -n "$gpid" ] || gsig=$1; [ -z "$gpid" ] || kill -s "$1" -- "-$gpid" 2>/dev/null || kill -s "$1" "$gpid" 2>/dev/null; }
+  fwd_group() { signalled=1; [ -z "${hp:-}" ] || { kill "$hp" 2>/dev/null || :; pkill -P "$hp" 2>/dev/null || :; }; interrupted=1; [ -n "$gpid" ] || gsig=$1; [ -z "$gpid" ] || kill -s "$1" -- "-$gpid" 2>/dev/null || kill -s "$1" "$gpid" 2>/dev/null; }
   trap "fwd_group HUP" HUP; trap "fwd_group INT" INT; trap "fwd_group TERM" TERM
   # A background command in some shells (dash) gets its fd 0 replaced before `<&0` is read, so the supervisor would see EOF. With an
   # open stdin it is copied to fd 9 first and the supervisor reads the copy, closed again in the child. Only this group holds the copy:
@@ -3942,8 +3942,14 @@ run_grouped_launch() {
   ) & hp=$!
   # A signal that came before the supervisor was known is passed on now.
   [ -z "$gsig" ] || { sig=$gsig; gsig=; fwd_group "$sig"; }
-  wait "$gpid"; grc=$?
-  while kill -0 "$gpid" 2>/dev/null; do wait "$gpid"; grc=$?; done
+  # A signal ends `wait` with 128+signal. Ask again after each one, not while `kill -0` finds the supervisor: the shell may have reaped it
+  # already (dash does so after any command), and it keeps the status until asked. The supervisor may itself exit 127.
+  grc=
+  while :; do
+    signalled=; wait "$gpid"; w=$?
+    grc=$w
+    [ -n "$signalled" ] || break
+  done
   n=0
   while kill -0 "$hp" 2>/dev/null && [ "$n" -lt 200 ]; do sleep 0.05; n=$((n + 1)); done
   if kill -0 "$hp" 2>/dev/null; then pkill -P "$hp" 2>/dev/null || :; kill "$hp" 2>/dev/null || :; fi

@@ -346,8 +346,8 @@ case "$1 $2" in
     done; shift
     # The BB Terminal boundary: an argument over 10000 characters or a command over 256 elements is refused with an HTTP 400 before anything starts.
     if [ "$#" -gt 256 ]; then echo "Error: HTTP 400: too many arguments" >&2; exit 1; fi
-    shape_max=0
-    for a; do len=$(printf %s "$a" | wc -c | tr -d ' '); [ "$len" -le "$shape_max" ] || shape_max=$len; done
+    # \${#a} counts bytes in the C locale (the subshell keeps it from the runner); a wc per argument is hundreds of processes a run.
+    shape_max=$(LC_ALL=C; m=0; for a; do [ \${#a} -le "$m" ] || m=\${#a}; done; echo "$m")
     echo "$# $shape_max" >> "$LOG.shape"
     if [ -n "$TERMINAL_REFUSE" ]; then echo "Error: HTTP 400: refused" >&2; exit 1; fi
     if [ "$shape_max" -gt 10000 ]; then echo "Error: HTTP 400: argument is longer than 10000 characters" >&2; exit 1; fi
@@ -410,11 +410,13 @@ export async function world(setup: Record<string, string> = {}, base = tmpdir())
   // How many entries and file bytes a forged archive holds: what an honest runner announces for it.
   await writeFile(join(bin, "tarcount.cjs"), `const z=require("zlib"),fs=require("fs");const b=z.gunzipSync(Buffer.from(fs.readFileSync(process.argv[2],"latin1"),"base64"));let o=0,c=0,t=0;while(o+512<=b.length&&!b.subarray(o,o+512).every(x=>x===0)){const ty=String.fromCharCode(b[o+156]||48);const sz=parseInt(b.toString("ascii",o+124,o+136).replace(/\\0.*$/s,"").trim()||"0",8);o+=512;if(ty!=="x"){c++;if(ty==="0")t+=sz}o+=Math.ceil(sz/512)*512}console.log(c+" "+t)\n`);
   // Shims: the date of the remote machine follows its test clock; rm, rmdir and mkdir log what they were asked (TRACE_FS), as "<HOME>\t<tool>\t<arguments>".
-  await fakeExe(join(bin, "date"), `#!/bin/sh\nif [ "$1" = "+%s" ] && [ -n "$SLOTS_RUN_TEST_CLOCK" ]; then cat "$SLOTS_RUN_TEST_CLOCK"; exit 0; fi\nexec /bin/date "$@"\n`);
-  for (const tool of ["rm", "rmdir", "mkdir"]) { await fakeExe(join(bin, tool), `#!/bin/sh\n[ -z "$TRACE_FS" ] || printf '%s\\t%s\\t%s\\n' "$HOME" "${tool}" "$*" >> "$TRACE_FS"\nexec /bin/${tool} "$@"\n`); }
+  // They are on PATH only for a run that sets one of the two: each call through a shim costs one more shell.
+  const shims = join(dir, "shims"); await mkdir(shims);
+  await fakeExe(join(shims, "date"), `#!/bin/sh\nif [ "$1" = "+%s" ] && [ -n "$SLOTS_RUN_TEST_CLOCK" ]; then cat "$SLOTS_RUN_TEST_CLOCK"; exit 0; fi\nexec /bin/date "$@"\n`);
+  for (const tool of ["rm", "rmdir", "mkdir"]) { await fakeExe(join(shims, tool), `#!/bin/sh\n[ -z "$TRACE_FS" ] || printf '%s\\t%s\\t%s\\n' "$HOME" "${tool}" "$*" >> "$TRACE_FS"\nexec /bin/${tool} "$@"\n`); }
   await fakeExe(join(bin, "trash"), `#!/bin/sh\nmkdir -p "${dir}/trash"; for a; do echo "$a" >> "${dir}/trashed"; mv "$a" "${dir}/trash/$(echo "$a" | tr / _)"; done\n`);
   const log = join(dir, "log");
-  const env = (extra: Record<string, string> = {}) => ({ ...process.env, HOME: local, PATH: `${bin}:${process.env.PATH}`, LOG: log, FAKE_HOME: home, REPO: repo, SLOTS_RUN_UPLOAD_DIR: dir,
+  const env = (extra: Record<string, string> = {}) => ({ ...process.env, HOME: local, PATH: `${bin}:${extra.SLOTS_RUN_TEST_CLOCK || extra.TRACE_FS ? `${shims}:` : ""}${process.env.PATH}`, LOG: log, FAKE_HOME: home, REPO: repo, SLOTS_RUN_UPLOAD_DIR: dir,
     SLOTS_RUN_TRASH: join(bin, "trash"), SLOTS_RUN_TEST_STEP: "0.01", ...extra });
   const args = (command: string, options: string[] = []) => [join(import.meta.dirname, "slots-run.sh"), "--anywhere", ...options, "--est", "1m", "--job", "t", "--", "sh", "-c", command];
   const sh = (command: string, extra: Record<string, string> = {}) => runSh(args(command), { cwd: repo, encoding: "utf8", timeout: 60000, env: env(extra) });

@@ -1,2 +1,2 @@
-// The wrapper tests mostly wait on the processes they start: four workers keep a four-core CI runner busy, where the default is three.
+// The wrapper tests are bound by the processes they start: four workers on a four-core CI runner, where the default is three.
 export default { test: { maxWorkers: 4 } };
