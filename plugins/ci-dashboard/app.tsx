@@ -111,9 +111,14 @@ export function Dashboard() {
       for (const field of ["deployments", "pullRequests", "ci", "reviewQueue", "production", "pullRequestsCreated", "commitActivity"] as const) {
         if (metrics.pending?.includes(field)) Object.assign(merged, { [field]: cached[field] });
       }
-      if (metrics.pending?.includes("ci")) {
+      if (metrics.pending?.includes("ci") || metrics.ci.error) {
         merged.ciOutcomes = cached.ciOutcomes;
         merged.ciInsights = cached.ciInsights;
+      }
+      if (metrics.ci.error && !metrics.pending?.includes("ci")) {
+        merged.ci = { ...cached.ci, error: metrics.ci.error };
+        merged.trends = cached.trends;
+        merged.updatedAt = cached.updatedAt;
       }
       // Keep the previous trend series of any source that is still loading.
       const retained = Object.entries(cached.trends ?? {}).filter(([name]) => (Object.entries(trendKeysBySource) as [string, readonly string[]][]).some(([source, names]) => metrics.pending?.includes(source) && names.includes(name)));
@@ -258,7 +263,7 @@ export function Dashboard() {
         {githubUsage.lowestCoreRemaining !== null && ` · Lowest REST core remaining ${githubUsage.lowestCoreRemaining}`}
         {githubUsage.reserveUntil && ` · REST reserve paused background requests until ${new Date(githubUsage.reserveUntil).toLocaleTimeString()}`}
         {githubUsage.backgroundPause && githubUsage.backgroundPause.reason !== "reserve" && ` · ${{
-          "hourly-cap": "Hourly cap reached", "live-headroom": "Capacity held for live polling", github: "GitHub throttling",
+          "hourly-cap": "Hourly cap reached", "live-headroom": "Capacity held for live polling", github: "GitHub throttling", capacity: "Insufficient capacity",
         }[githubUsage.backgroundPause.reason]} until ${new Date(githubUsage.backgroundPause.until).toLocaleTimeString()}`}
       </p>}
       {rangeError && <p role="alert" className="text-sm text-destructive-text">{rangeError}</p>}

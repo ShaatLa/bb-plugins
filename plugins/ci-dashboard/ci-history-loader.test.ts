@@ -3,6 +3,9 @@ import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { classify, cover, createSegmentStore, gridCells, gridZones, LEAF_MAX, pruneSegments, reach, recheckBounds, segmentMigrations, SETTLE, splitPoint } from "./ci-history-segments";
 import { createHistoryLoader, resetFutureEndFallback, type HistoryBudget } from "./ci-history-loader";
 import { QuotaDeferred } from "./github-usage";
+import { createGitHubQuota, quotaMigrations } from "./github-quota";
+import { githubRequest, revalidateHistory } from "./metrics";
+import { createHash } from "node:crypto";
 import { createdOf, createListing, createMeter, DAY, HOUR, pageOf, runAt } from "./ci-history-support";
 import type { Run } from "./ci-insights";
 
@@ -575,4 +578,74 @@ test("leaves of different repositories and configurations do not take each other
     pruneSegments(f.database, { active: ["acme/other"] });
     expect(store.list(start, Date.now()).leaves).toEqual([]);
   } finally { await f.harness.lifecycle.dispose(); }
+});
+
+test("an unsplittable dense cell records its true cost and does not waste probes", async () => {
+  const f = fixture(), store = f.store();
+  const second = Math.floor((T0 - 4 * HOUR) / HOUR) * HOUR;
+  const world = { runs: Array.from({ length: 701 }, (_, i) => runAt(i + 1, second)) };
+  let finish = second + HOUR - 1;
+  while (splitPoint(second, finish) !== null) {
+    store.putSplit(second, finish, 701, T0);
+    finish = splitPoint(second, finish)!;
+  }
+  let sent = 0, capacity = 7, free = 7;
+  const listing = createListing(world);
+  const request: typeof listing = async (...args) => { sent++; free--; return listing(...args); };
+  const budget: HistoryBudget = { capacity: () => capacity, fits: (n) => n <= free, freeAt: (n) => n <= free ? Date.now() : Date.now() + HOUR };
+  const loader = (forced = false) => createHistoryLoader({ repository: "acme/widgets", store, start: second, end: second, request, budget: forced ? undefined : budget });
+  try {
+    await expect(loader().run()).rejects.toMatchObject({ pause: { reason: "capacity" } });
+    expect(sent).toBe(1);
+    free = 7;
+    await expect(loader().run()).rejects.toMatchObject({ pause: { reason: "capacity" } });
+    expect(sent).toBe(1);
+    capacity = 8; free = 4;
+    await expect(loader().run()).rejects.toMatchObject({ pause: { reason: "live-headroom" } });
+    expect(sent).toBe(1);
+    free = 8;
+    await loader().run();
+    expect(sent).toBe(9);
+    expect(store.list(second, second).costs.size).toBe(0);
+    f.database.prepare("DELETE FROM ci_history_cells WHERE kind = 'leaf'").run();
+    store.putCost(second, finish, 701, T0);
+    free = 0;
+    await loader(true).run();
+    expect(sent).toBe(17);
+    expect(store.list(second, second).costs.size).toBe(0);
+    store.putCost(second, finish, 701, T0);
+    store.clear();
+    expect(store.list(second, second).costs.size).toBe(0);
+  } finally { await f.harness.lifecycle.dispose(); }
+});
+
+
+test("optional HTTP retries keep the next tail reservation free on every send", async () => {
+  vi.useFakeTimers(); vi.setSystemTime(T0);
+  const f = fixture(), store = f.store(), start = Math.floor(T0 / HOUR) * HOUR - 4 * HOUR, finish = start + HOUR - 1;
+  const rows = Array.from({ length: 250 }, (_, i) => runAt(i + 1, start + i * 1000));
+  const token = "example-token", credential = createHash("sha256").update(token).digest("hex");
+  f.database.exec(quotaMigrations.join(";"));
+  f.database.prepare("INSERT INTO github_core_quota VALUES (?, ?, ?, ?)").run(credential, 150, 150, T0 + HOUR);
+  f.database.prepare("INSERT INTO github_sends (sent, credential, traffic) VALUES (?, ?, 'background'), (?, ?, 'background')").run(T0, credential, T0, credential);
+  const quota = createGitHubQuota(f.database), budget: HistoryBudget = { fits: (n) => quota.slotsFreeAt(n, "background", token) <= Date.now(), freeAt: (n) => quota.slotsFreeAt(n, "background", token) };
+  const fetcher = vi.fn(async (url: string) => {
+    if (fetcher.mock.calls.length <= 2) return new Response(null, { status: 503 });
+    const page = Number(new URL(url).searchParams.get("page"));
+    return Response.json({ total_count: rows.length, workflow_runs: rows.slice((page - 1) * 100, page * 100) }, page < 3 ? { headers: { link: '<https://api.github.com/next>; rel="next"' } } : undefined);
+  });
+  vi.stubGlobal("fetch", fetcher);
+  const request = (path: string, init?: Pick<RequestInit, "method" | "body">, options?: { check?: () => void }) => githubRequest(path, token, new AbortController().signal, init, undefined, { ...options, quota });
+  try {
+    store.putLeaf(start, finish, T0 - 2 * HOUR, finish, rows);
+    const attempt = revalidateHistory({ repository: "acme/widgets", request, store, start, end: finish, budget, reservation: 12 });
+    const result = attempt.catch((error: unknown) => error);
+    await vi.runAllTimersAsync();
+    expect(await result).toBeUndefined();
+    expect(fetcher).toHaveBeenCalledTimes(4);
+    expect(budget.fits(12)).toBe(true);
+    store.clear();
+    await createHistoryLoader({ repository: "acme/widgets", request, store, start, end: finish, budget }).run();
+    expect(fetcher).toHaveBeenCalledTimes(7);
+  } finally { vi.unstubAllGlobals(); await f.harness.lifecycle.dispose(); }
 });

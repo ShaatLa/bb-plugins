@@ -1897,3 +1897,21 @@ test("slow CI health detail shows the value, limit and start time", async () => 
     expect(await slot.findByText(`Median of the last 20 runs is 14m 2s, the limit is 12m. Since ${timingDate(since)}.`)).toBeTruthy();
   } finally { slot.lifecycle.unmount(); }
 });
+
+test("a settled CI failure keeps the matching charts and workflow details visible", async () => {
+  vi.resetModules();
+  const isolated = await loadPluginApp(() => import("./app"));
+  const ciInsights = summarizeCi([{ id: 1, workflow_id: 42, name: "Unit tests", head_branch: "main", event: "push", conclusion: "success", created_at: "2026-10-20T01:00:00Z", run_started_at: "2026-10-20T01:00:00Z", updated_at: "2026-10-20T01:02:00Z" }], "main");
+  const good = { ...repo, ciInsights, trends: trendsFor(ciInsights) };
+  const slot = renderSlot(isolated.navPanels[0], { subPath: "" }, { rpc: { snapshot: () => null, metrics: () => ({ ...data, repositories: [good] }) }, settings: {} });
+  try {
+    await slot.findByRole("figure", { name: "CI pass rate over time" });
+    const failed = { ...good, ci: { ...metric, value: null, series: null, error: "GitHub unavailable" }, ciOutcomes: null, ciInsights: null, trends: {}, pending: [] };
+    await slot.behavior.emitRealtime("metrics-progress", { selection: JSON.stringify({ days: 7 }), startedAt: 1, metrics: failed });
+    expect(slot.getByRole("figure", { name: "CI pass rate over time" })).toBeTruthy();
+    expect(slot.getByRole("list", { name: "Workflow timings" }).textContent).toContain("Unit tests");
+    expect(slot.getAllByText("GitHub unavailable").length).toBeGreaterThan(0);
+    await slot.behavior.emitRealtime("metrics-progress", { selection: JSON.stringify({ days: 30 }), startedAt: 2, metrics: { ...failed, ci: { ...failed.ci, error: "wrong range" } } });
+    expect(slot.queryByText("wrong range")).toBeNull();
+  } finally { slot.lifecycle.unmount(); }
+});

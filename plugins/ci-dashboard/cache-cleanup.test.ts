@@ -181,3 +181,25 @@ test("trimming to the 90-day floor shortens coverage and records of text and com
     }
   } finally { await harness.lifecycle.dispose(); }
 });
+
+test("removing one repository preserves its neighbours' metrics, history and eviction time", async () => {
+  const { database, harness } = await setup();
+  try {
+    const records = { deployments: [], runs: [], commits: [], branch: "main", head: "head" };
+    const data = { repositories: [{ repository: "Example/Active", publishedAt: "2026-10-20T12:00:00Z" }, { repository: "example/removed" }] };
+    const insert = database.prepare("INSERT INTO dashboard_snapshots (selection, configuration, data, history, refreshed_at) VALUES (?, ?, ?, ?, ?)");
+    const at = Date.now() - 10_000;
+    insert.run("mixed", "config", JSON.stringify(data), compress(JSON.stringify({ "EXAMPLE/ACTIVE": records, "example/removed": records })), at);
+    insert.run("bad-history", "config", JSON.stringify(data), Buffer.from("bad gzip"), at);
+    insert.run("removed", "config", JSON.stringify({ repositories: [data.repositories[1]] }), null, at);
+    cleanupCache(database, ["example/active"]);
+    const rows = database.prepare("SELECT selection, data, history, refreshed_at FROM dashboard_snapshots ORDER BY selection").all() as { selection: string; data: string; history: Buffer | null; refreshed_at: number }[];
+    expect(rows.map((row) => row.selection)).toEqual(["bad-history", "mixed"]);
+    for (const row of rows) {
+      expect(JSON.parse(row.data).repositories).toEqual([data.repositories[0]]);
+      expect(row.refreshed_at).toBe(at);
+    }
+    expect(JSON.parse(decompress(rows[1]!.history!))).toEqual({ "EXAMPLE/ACTIVE": records });
+    expect(rows[0]!.history).toBeNull();
+  } finally { await harness.lifecycle.dispose(); }
+});

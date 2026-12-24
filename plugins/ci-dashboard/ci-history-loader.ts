@@ -13,6 +13,7 @@ export type HistoryBudget = {
   fits(sends: number): boolean;
   /** The instant `sends` requests in a row are admitted; Infinity when the budget can never hold them. */
   freeAt(sends: number): number;
+  capacity?(): number;
 };
 
 export type HistoryLoaderOptions = {
@@ -79,12 +80,15 @@ export function createHistoryLoader(o: HistoryLoaderOptions) {
   };
   const report = () => o.onProgress?.(summary());
 
-  async function page(start: number, finish: number, began: number, number: number) {
+  async function page(start: number, finish: number, began: number, number: number, level: Level) {
     // The cell's own end (even in the future) keeps the request, and so the cell, the same on every cycle.
     const end = clampFutureEnds && finish > began ? Math.floor(began / 1000) * 1000 : finish;
     const path = `/repos/${o.repository}/actions/runs?created=${encodeURIComponent(`${new Date(start).toISOString()}..${new Date(end).toISOString()}`)}&status=completed&per_page=100&page=${number}`;
     sends++;
-    return o.request(path, undefined, { volatile: finish >= began - 2 * SETTLE });
+    return o.request(path, undefined, { volatile: finish >= began - 2 * SETTLE, ...(level === "due" && o.budget ? { check: () => {
+      const required = 1 + (o.reservation ?? 0);
+      if (!o.budget!.fits(required)) { const until = o.budget!.freeAt(required); throw new QuotaDeferred({ reason: "live-headroom", until: Number.isFinite(until) ? until : clock() + 3_600_000 }); }
+    } } : {}) });
   }
   /** Whether a cell piece needs a read: not attested through the cutoff, or (when asked) a leaf past its recheck bound. */
   function needsRead(start: number, finish: number, level: Level) {
@@ -115,10 +119,16 @@ export function createHistoryLoader(o: HistoryLoaderOptions) {
     if (!retried && !admit(level)) return;
     // A retry is a new full read and must leave the same tail reservation intact.
     if (retried && level === "due" && o.budget && !o.budget.fits(UNIT_SENDS + (o.reservation ?? 0))) { stopped = true; return; }
+    const cost = listed.costs.get(key(start, finish));
+    if (level !== "force" && cost && clock() - cost.checkedAt < 86_400_000 && o.budget) {
+      const needed = Math.ceil(cost.total / 100), capacity = o.budget.capacity?.() ?? Infinity;
+      if (needed > capacity) throw new QuotaDeferred({ reason: "capacity", until: clock() + 3_600_000 }, needed);
+      if (!o.budget.fits(needed)) { const until = o.budget.freeAt(needed); throw new QuotaDeferred({ reason: "live-headroom", until: Number.isFinite(until) ? until : clock() + 3_600_000 }, needed); }
+    }
     const began = clock();
     const captured = [...o.finished ?? []];
     let first;
-    try { first = await page(start, finish, began, 1); }
+    try { first = await page(start, finish, began, 1, level); }
     catch (error) {
       // GitHub may refuse a range that ends in the future: ask again up to the read instant, here and from now on.
       if (!clampFutureEnds && finish > began && error instanceof Error && /\b422\b|unprocessable|validation failed/i.test(error.message)) { clampFutureEnds = true; return load(start, finish, level, true); }
@@ -137,7 +147,16 @@ export function createHistoryLoader(o: HistoryLoaderOptions) {
         return;
       }
     }
-    const pages = [first, ...await Promise.all(Array.from({ length: Math.max(0, Math.ceil(total / 100) - 1) }, (_, index) => page(start, finish, began, index + 2)))];
+    const needed = Math.ceil(total / 100);
+    if (needed > 1 && splitPoint(start, finish) === null && o.budget) {
+      const capacity = o.budget.capacity?.() ?? Infinity;
+      if (needed > capacity || !o.budget.fits(needed - 1)) {
+        o.store.putCost(start, finish, total, began);
+        const free = o.budget.freeAt(needed - 1);
+        throw new QuotaDeferred({ reason: needed > capacity ? "capacity" : "live-headroom", until: needed > capacity || !Number.isFinite(free) ? clock() + 3_600_000 : free }, needed);
+      }
+    }
+    const pages = [first, ...await Promise.all(Array.from({ length: Math.max(0, Math.ceil(total / 100) - 1) }, (_, index) => page(start, finish, began, index + 2, level)))];
     const rows = new Map<number, Run>();
     try {
       for (const item of pages) {

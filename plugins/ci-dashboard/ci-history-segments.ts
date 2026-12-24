@@ -137,7 +137,7 @@ export function createSegmentStore(database: Database, repository: string, confi
   const read = database.prepare("SELECT data FROM ci_history_cells WHERE repository = ? AND configuration = ? AND kind = 'leaf' AND start = ? AND finish = ?");
   const write = database.prepare("INSERT INTO ci_history_cells (repository, configuration, kind, start, finish, total, checked_at, attested_end, data) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(repository, configuration, kind, start, finish) DO UPDATE SET total = excluded.total, checked_at = excluded.checked_at, attested_end = excluded.attested_end, data = excluded.data");
   const supersede = database.prepare("DELETE FROM ci_history_cells WHERE repository = ? AND configuration = ? AND kind = 'leaf' AND start >= ? AND finish <= ? AND NOT (start = ? AND finish = ?) AND checked_at <= ? AND MIN(finish, attested_end) <= ?");
-  const dropMarkers = database.prepare("DELETE FROM ci_history_cells WHERE repository = ? AND configuration = ? AND kind = 'split' AND start >= ? AND finish <= ?");
+  const dropMarkers = database.prepare("DELETE FROM ci_history_cells WHERE repository = ? AND configuration = ? AND kind IN ('split', 'cost') AND start >= ? AND finish <= ?");
   const parentsOf = database.prepare("SELECT start, finish, checked_at, attested_end FROM ci_history_cells WHERE repository = ? AND configuration = ? AND kind = 'leaf' AND start <= ? AND finish >= ? AND NOT (start = ? AND finish = ?)");
   const kidsOf = database.prepare("SELECT start, finish, attested_end FROM ci_history_cells WHERE repository = ? AND configuration = ? AND kind = 'leaf' AND start >= ? AND finish <= ? AND NOT (start = ? AND finish = ?) AND checked_at > ?");
   const remove = database.prepare("DELETE FROM ci_history_cells WHERE repository = ? AND configuration = ? AND kind = 'leaf' AND start = ? AND finish = ?");
@@ -149,6 +149,7 @@ export function createSegmentStore(database: Database, repository: string, confi
       return {
         leaves: rows.filter((row) => row.kind === "leaf").map((row) => ({ start: row.start, finish: row.finish, checkedAt: row.checked_at, attestedEnd: row.attested_end, total: row.total, stored: !!row.stored })),
         splits: new Set(rows.filter((row) => row.kind === "split").map((row) => `${row.start}-${row.finish}`)),
+        costs: new Map(rows.filter((row) => row.kind === "cost").map((row) => [`${row.start}-${row.finish}`, { total: row.total, checkedAt: row.checked_at }])),
       };
     },
     rows(start: number, finish: number): Run[] | null {
@@ -165,6 +166,7 @@ export function createSegmentStore(database: Database, repository: string, confi
         write.run(repository, configuration, "leaf", start, finish, rows.length, checkedAt, attestedEnd, data);
         supersede.run(repository, configuration, start, finish, start, finish, checkedAt, end);
         if (rows.length <= LEAF_MAX) dropMarkers.run(repository, configuration, start, finish);
+        else database.prepare("DELETE FROM ci_history_cells WHERE repository = ? AND configuration = ? AND kind = 'cost' AND start = ? AND finish = ?").run(repository, configuration, start, finish);
         for (const parent of parentsOf.all(repository, configuration, start, finish, start, finish) as { start: number; finish: number; checked_at: number; attested_end: number }[]) {
           const kids = kidsOf.all(repository, configuration, parent.start, parent.finish, parent.start, parent.finish, parent.checked_at) as { start: number; finish: number; attested_end: number }[];
           if (continuous(kids.map((kid) => [kid.start, Math.min(kid.finish, kid.attested_end)]), parent.start, Math.min(parent.finish, parent.attested_end))) remove.run(repository, configuration, parent.start, parent.finish);
@@ -173,6 +175,7 @@ export function createSegmentStore(database: Database, repository: string, confi
     },
     /** Written beside whatever leaf is stored at the same bounds: that leaf keeps serving every stretch the halves do not attest yet. */
     putSplit(start: number, finish: number, total: number, checkedAt: number) { write.run(repository, configuration, "split", start, finish, total, checkedAt, finish, null); },
+    putCost(start: number, finish: number, total: number, checkedAt: number) { write.run(repository, configuration, "cost", start, finish, total, checkedAt, finish, null); },
     /** One leaf for a closed cell, made of the (complete) smaller rows inside it, which go in the same transaction. No request is involved. */
     compact(start: number, finish: number, checkedAt: number, rows: Run[]) {
       database.transaction(() => {
@@ -206,6 +209,7 @@ export function pruneSegments(database: Database, options: { active?: string[]; 
   // A leaf older than the widest mandatory bound (72 h) must be loaded again whatever its rows; split markers are tiny and only pile up as cells age out.
   database.prepare("DELETE FROM ci_history_cells WHERE kind = 'leaf' AND checked_at < ?").run(now - 5 * day);
   database.prepare("DELETE FROM ci_history_cells WHERE kind = 'split' AND checked_at < ?").run(now - 14 * day);
+  database.prepare("DELETE FROM ci_history_cells WHERE kind = 'cost' AND checked_at < ?").run(now - day);
 }
 
 export function clearSegments(database: Database) { database.prepare("DELETE FROM ci_history_cells").run(); }

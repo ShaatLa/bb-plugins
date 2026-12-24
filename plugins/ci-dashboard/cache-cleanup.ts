@@ -106,10 +106,25 @@ export function cleanupCache(database: Database, activeRepositories?: string[], 
       for (const row of database.prepare("SELECT rowid, repository FROM repository_history").all() as { rowid: number; repository: string }[]) {
         if (!active.has(row.repository.toLowerCase())) removed += database.prepare("DELETE FROM repository_history WHERE rowid = ?").run(row.rowid).changes;
       }
-      for (const row of database.prepare("SELECT rowid, data FROM dashboard_snapshots").all() as { rowid: number; data: string }[]) {
+      for (const row of database.prepare("SELECT rowid, data, history FROM dashboard_snapshots").all() as { rowid: number; data: string; history: string | Uint8Array | null }[]) {
         try {
-          const names = (JSON.parse(row.data).repositories as { repository: string }[]).map((repo) => repo.repository.toLowerCase());
-          if (!names.length || names.some((name) => !active.has(name))) removed += database.prepare("DELETE FROM dashboard_snapshots WHERE rowid = ?").run(row.rowid).changes;
+          const data = JSON.parse(row.data);
+          if (!Array.isArray(data.repositories)) throw new Error("Invalid snapshot");
+          const kept = data.repositories.filter((repo: unknown) => !!repo && typeof repo === "object" && typeof (repo as { repository?: unknown }).repository === "string" && active.has((repo as { repository: string }).repository.toLowerCase()));
+          if (!kept.length) { removed += database.prepare("DELETE FROM dashboard_snapshots WHERE rowid = ?").run(row.rowid).changes; continue; }
+          if (kept.length === data.repositories.length) continue;
+          data.repositories = kept;
+          const names = new Set(kept.map((repo: { repository: string }) => repo.repository.toLowerCase()));
+          let history: string | Uint8Array | null = null;
+          if (row.history) try {
+            const parsed = JSON.parse(decompress(row.history));
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+              const filtered = Object.fromEntries(Object.entries(parsed).filter(([name, records]) => names.has(name.toLowerCase()) && historicalRecordsSchema.safeParse(records).success));
+              const text = JSON.stringify(filtered);
+              history = typeof row.history === "string" ? text : compress(text);
+            }
+          } catch { /* Invalid history does not remove valid metrics. */ }
+          database.prepare("UPDATE dashboard_snapshots SET data = ?, history = ? WHERE rowid = ?").run(JSON.stringify(data), history, row.rowid);
         } catch { removed += database.prepare("DELETE FROM dashboard_snapshots WHERE rowid = ?").run(row.rowid).changes; }
       }
       for (const row of database.prepare("SELECT rowid, cache_key FROM github_responses").all() as { rowid: number; cache_key: string }[]) {

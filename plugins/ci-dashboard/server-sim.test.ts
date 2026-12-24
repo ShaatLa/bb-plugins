@@ -7,6 +7,12 @@ import { DAY, HOUR } from "./ci-history-support";
 import type { Metrics } from "./metrics";
 
 vi.mock("./auth", () => ({ resolveGithubToken: vi.fn() }));
+vi.mock("node:timers/promises", () => ({ setTimeout: (ms: number, _value: unknown, options: { signal: AbortSignal }) => new Promise<void>((resolve, reject) => {
+  const timer = setTimeout(() => { options.signal.removeEventListener("abort", abort); resolve(); }, ms);
+  const abort = () => { clearTimeout(timer); reject(options.signal.reason); };
+  options.signal.addEventListener("abort", abort, { once: true });
+  if (options.signal.aborted) abort();
+}) }));
 
 /**
  * The production path over a simulated day: the real service tick (`metrics` with the background selection), the real GitHub quota and gate, the optional revalidation, a fake
@@ -17,7 +23,7 @@ const interval = 300_000, t0 = Date.parse("2026-10-20T00:00:00Z"), start = t0 - 
 const replayHours = Number(process.env.CI_REPLAY_HOURS ?? 24);
 const fetchMock = vi.fn<(input: string, options?: RequestInit) => Promise<Response>>();
 beforeEach(() => {
-  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.useFakeTimers();
   vi.setSystemTime(new Date(t0 - 12 * HOUR));
   vi.stubGlobal("fetch", fetchMock);
   fetchMock.mockReset();
@@ -39,6 +45,7 @@ const label = (profile: Profile) => `${profile.name}-${cap(profile)}`;
 
 function traffic(profile: Profile) {
   const times = Array.from({ length: 400 }, (_, index) => start + (index + 1) * 1_080_000);
+  times.push(t0 - 61_000, t0 - 60_000, t0 - 59_000);
   if (profile.steadyPerHour) for (let at = t0 - 72 * HOUR; at <= t0 + replayHours * HOUR; at += HOUR / profile.steadyPerHour) times.push(at);
   if (profile.burstPerHour) for (let at = t0 + 8 * HOUR; at < t0 + 14 * HOUR; at += HOUR / profile.burstPerHour) times.push(at);
   return times.sort((a, b) => a - b).map((at, index) => ({ at, run: { id: index + 1, created_at: new Date(Math.floor(at / 1000) * 1000).toISOString(), conclusion: "success" } }));
@@ -85,26 +92,33 @@ async function replay(profile: Profile) {
     const database = bb.storage.database();
     const savedAt = () => (database.prepare("SELECT refreshed_at AS at FROM dashboard_snapshots").get() as { at: number } | undefined)?.at ?? 0;
     // Twelve hours at the profile's traffic bring the store and the schedule of rechecks to the steady state the comparison starts from (a quarter-hourly cadence there).
-    for (let at = t0 - 12 * HOUR; at < t0; at += 900_000) { vi.setSystemTime(new Date(at)); await harness.behavior.callRpc("metrics", null); }
+    const service = harness.behavior.runService("snapshot-refresh");
+    await vi.advanceTimersByTimeAsync(0);
+    for (let at = t0 - 12 * HOUR; at < t0 - interval; at += interval) await vi.advanceTimersByTimeAsync(interval);
     for (let index = 0; index <= replayHours * 12; index++) {
       const at = t0 + index * interval;
-      vi.setSystemTime(new Date(at));
       const before = fetchMock.mock.calls.length, saved = savedAt();
-      const result = (await harness.behavior.callRpc("metrics", null) as { repositories: (Metrics & { refresh?: { state: string; until: string | null } })[] }).repositories[0]!;
+      await vi.advanceTimersByTimeAsync(interval);
+      const row = database.prepare("SELECT data FROM dashboard_snapshots").get() as { data: string } | undefined;
+      expect(row).toBeDefined();
+      const result = (JSON.parse(row!.data) as { repositories: Metrics[] }).repositories[0]!;
       // A cycle publishes when the snapshot was saved at this very instant; one the gate held back shows the previous snapshot with its own time.
       const published = savedAt() === at && saved !== at;
       const sends = fetchMock.mock.calls.length - before;
       if (gateUntil > at) expect(sends, `gate at ${new Date(at).toISOString()}`).toBe(0);
-      gateUntil = result.refresh?.state === "waiting" && result.refresh.until ? Date.parse(result.refresh.until) : 0;
+      const wait = harness.inspection.logEntries.filter((entry) => entry.message.includes("waits for the GitHub budget")).at(-1)?.message;
+      gateUntil = wait ? Date.parse(/until (\S+)\./.exec(wait)?.[1] ?? "") : 0;
       if (published) {
         const cutoff = at - 60_000;
         const expected = lowerBound(events, cutoff + 1) - lowerBound(events, Date.parse(result.range.since));
-        expect(result.ciOutcomes?.success ?? 0, new Date(at).toISOString()).toBeGreaterThanOrEqual(expected);
+        expect(result.ciOutcomes?.success ?? 0, new Date(at).toISOString()).toBe(expected);
         expect(result.updatedAt).toBe(new Date(at).toISOString());
       } else expect(Date.parse(result.updatedAt)).toBeLessThan(at);
-      cycles.push({ at, published, sends, gated: result.refresh?.state === "waiting" || result.refresh?.state === "catching-up", expected: 0 });
+      cycles.push({ at, published, sends, gated: gateUntil > at, expected: 0 });
       fetchMock.mockClear();
     }
+    service.controller.abort();
+    await service.done;
   } finally { await harness.lifecycle.dispose(); }
   return { profile, cycles, published: cycles.filter((cycle) => cycle.published).length, sends: cycles.reduce((sum, cycle) => sum + cycle.sends, 0) };
 }
@@ -112,34 +126,35 @@ async function replay(profile: Profile) {
 const mean = (list: number[]) => list.reduce((sum, value) => sum + value, 0) / Math.max(1, list.length);
 const windows = (cycles: Cycle[]) => Array.from({ length: replayHours / 4 }, (_, index) => mean(cycles.slice(index * 48, index * 48 + 48).map((cycle) => cycle.sends)));
 
-test("production quota gate holds an attempt even after quota becomes available, then recovers", async () => {
+test("the scheduled service holds a tick during a pause and resumes at the first eligible tick", async () => {
   world(profiles[0]!);
   const { bb, harness } = createFakePluginHost({ pluginId: "ci-dashboard", settings: { repository: "acme/widgets", importBbRepositories: false } });
   try {
     await plugin(bb);
-    vi.setSystemTime(new Date(t0));
-    const read = async () => (await harness.behavior.callRpc("metrics", null) as { repositories: (Metrics & { refresh?: { state: string; until: string | null } })[] }).repositories[0]!;
-    const good = await read();
+    vi.setSystemTime(t0);
+    const service = harness.behavior.runService("snapshot-refresh");
+    await vi.advanceTimersByTimeAsync(0);
     const db = bb.storage.database(), credential = createHash("sha256").update("system-token").digest("hex");
+    const saved = () => (db.prepare("SELECT refreshed_at AS at FROM dashboard_snapshots").get() as { at: number }).at;
+    expect(saved()).toBe(t0);
     const insert = db.prepare("INSERT INTO github_sends (sent, credential, traffic) VALUES (?, ?, 'background')");
     db.transaction(() => { for (let i = 0; i < 600; i++) insert.run(Date.now(), credential); })();
-    vi.setSystemTime(new Date(t0 + interval));
-    const paused = await read();
-    expect(paused.refresh?.state).toBe("waiting");
-    expect(paused.updatedAt).toBe(good.updatedAt);
-    const until = Date.parse(paused.refresh!.until!);
+    await vi.advanceTimersByTimeAsync(interval);
+    expect(saved()).toBe(t0);
+    const wait = harness.inspection.logEntries.find((entry) => entry.message.includes("waits for the GitHub budget"));
+    const until = Date.parse(/until (\S+)\./.exec(wait!.message)![1]!);
     db.prepare("DELETE FROM github_sends").run();
     fetchMock.mockClear();
-    vi.setSystemTime(new Date(t0 + interval + 15_000));
-    const held = await read();
-    expect(held.refresh).toEqual(paused.refresh);
-    expect(held.updatedAt).toBe(good.updatedAt);
+    await vi.advanceTimersByTimeAsync(interval);
     expect(fetchMock).not.toHaveBeenCalled();
-    vi.setSystemTime(new Date(until + 1));
-    const recovered = await read();
-    expect(recovered.updatedAt).not.toBe(good.updatedAt);
-    expect(recovered.refresh?.state).not.toBe("waiting");
+    expect(saved()).toBe(t0);
+    while (Date.now() + interval < until) await vi.advanceTimersByTimeAsync(interval);
+    expect(fetchMock).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(interval);
+    expect(saved()).toBeGreaterThan(t0);
     expect(fetchMock).toHaveBeenCalled();
+    service.controller.abort();
+    await service.done;
   } finally { await harness.lifecycle.dispose(); }
 });
 
