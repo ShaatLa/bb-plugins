@@ -6,6 +6,10 @@ import { refusePluginWrite } from "../config/manager-settings";
 import { idleReport } from "./idle-reminder";
 import { workingNotStartedReport } from "../working-not-started/service";
 import { executorQueueWaiting, startQueueWaiting } from "./start-queue";
+import { autoDispatchEnabled } from "./auto-settings";
+import { autoCardBlock } from "./auto-eligibility";
+import { leadReachability, leadState } from "./auto-dispatch";
+import { readWorkFacts } from "../active-limit/occupancy";
 import { inspectStartEligibility } from "./start-eligibility";
 import { listProjectQueue, listQueue, queueAdd, queueMove, queueRemove, setQueueMode, type ProjectQueue, type QueueResult } from "./store";
 
@@ -37,7 +41,26 @@ export function queueHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<Plugi
       const entries = listProjectQueue(db, projectId);
       if (!entries.length) return { entries };
       const [leadless, lead] = await Promise.all([startQueueWaiting(bb, projectId, store), executorQueueWaiting(bb, projectId, store)]);
-      return { entries: entries.map((entry) => { const waiting = (entry.threadId === null ? leadless : lead).get(entry.taskId); return waiting ? { ...entry, waiting } : entry; }) };
+      const auto = autoDispatchEnabled(db, projectId);
+      const host = auto && entries.some((entry) => entry.threadId) ? await readWorkFacts(bb, store, projectId) : null;
+      return { entries: await Promise.all(entries.map(async (entry) => {
+        let waiting = (entry.threadId === null ? leadless : lead).get(entry.taskId);
+        // Unlike a lead's lane view, the project queue needs each skipped card's own reason.
+        // Keep structured predecessor/start details and the existing refusal semantics.
+        if ((entry.threadId || (!auto && !waiting?.reason.startsWith("auto_"))) && waiting?.reason !== "blocked" && waiting?.reason !== "start_unresolved" && waiting?.reason !== "delivery_held") {
+          const block = autoCardBlock(db, entry.taskId);
+          if (block) waiting = block.startsWith("the last automatic send")
+            ? { reason: "auto_refused", detail: block }
+            : { reason: "auto_skipped", detail: `not started automatically: ${block}` };
+        }
+        if (auto && host && entry.threadId && (!waiting || waiting.reason === "auto_start" || waiting.reason === "ready" || waiting.reason === "project_limit")) {
+          const reachable = await leadReachability(bb, entry.threadId);
+          const state = reachable === "yes" ? leadState(db, projectId, entry.threadId, entry.taskId, host) : null;
+          const detail = reachable === "no" ? "the lead is unavailable" : reachable === "unknown" ? "the lead's availability could not be verified" : state === "busy" ? "the lead is busy" : state === "unproven" ? "the lead's occupancy could not be verified" : null;
+          if (detail) waiting = { reason: "auto_skipped", detail };
+        }
+        return waiting ? { ...entry, waiting } : entry;
+      })) };
     },
     async queueAdd(input) {
       if (!input.threadId) {

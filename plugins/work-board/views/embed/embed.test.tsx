@@ -1376,7 +1376,7 @@ it("places the queue after the manager in the embedded board header", async () =
     sdk: { threads: { get: async () => makeThreadResponse({ id: "thr_example", projectId: "proj_thread" }), list: async () => [] } },
     rpc: { ...boardRpc(), getAttentionSettings: () => ({ manager: null, linkedBbProjectId: null }), projectQueueList: () => ({ entries: [{ taskId: "task_example", key: "EXA-1", title: "Example", status: "todo", position: 1, threadId: "thr_example" }] }) },
   });
-  const queue = await slot.findByRole("button", { name: "Queue: current EXA-1 Example" });
+  const queue = await slot.findByRole("button", { name: "Queue: next EXA-1 Example" });
   const header = queue.closest("header")!;
   expect((await within(header).findByText("Manager")).compareDocumentPosition(queue) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 });

@@ -58,6 +58,18 @@ export function leadState(db: Database, projectId: string, leadThread: string, t
   return host.verified ? "free" : "unproven";
 }
 
+/** Reachability uses the same conservative checks for dispatch and queue display. */
+export async function leadReachability(bb: BbPluginApi, threadId: string): Promise<"yes" | "no" | "unknown"> {
+  try {
+    const thread = await bb.sdk.threads.get({ threadId });
+    if (thread.deletedAt != null || thread.archivedAt != null || thread.status === "stopping") return "no";
+    try { await assertSessionDeliverable(bb, thread.id, thread); return "yes"; }
+    catch (error) { return error instanceof SessionEnvironmentGoneError ? "no" : "unknown"; }
+  } catch (error) {
+    return typeof error === "object" && error !== null && "code" in error && error.code === "thread_not_found" ? "no" : "unknown";
+  }
+}
+
 // Per-host serialization across projects so capacity checks and automatic unassigned launches on the same host never race each other.
 const hostLocks = new WeakMap<BbPluginApi, Map<string, Promise<void>>>();
 function withHostLock<T>(bb: BbPluginApi, hostId: string, fn: () => Promise<T>): Promise<T> {
@@ -91,14 +103,7 @@ async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: 
   const live = async (threadId: string): Promise<"yes" | "no" | "unknown"> => {
     const known = reachable.get(threadId);
     if (known !== undefined) return known;
-    let ok: "yes" | "no" | "unknown" = "unknown";
-    try {
-      const thread = await bb.sdk.threads.get({ threadId });
-      if (thread.deletedAt != null || thread.archivedAt != null || thread.status === "stopping") ok = "no";
-      else {
-        try { await assertSessionDeliverable(bb, thread.id, thread); ok = "yes"; } catch (error) { ok = error instanceof SessionEnvironmentGoneError ? "no" : "unknown"; }
-      }
-    } catch (error) { ok = typeof error === "object" && error !== null && "code" in error && error.code === "thread_not_found" ? "no" : "unknown"; }
+    const ok = await leadReachability(bb, threadId);
     reachable.set(threadId, ok);
     return ok;
   };

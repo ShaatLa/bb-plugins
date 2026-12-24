@@ -41,6 +41,43 @@ describe("the dispatcher with leads", () => {
     expect((await executorQueueWaiting(f.bb, f.tracker.id, f.store)).get(card.id)?.reason).not.toBe("auto_start");
   });
 
+  it("reports the actual skip reason for each lead card in the project queue", async () => {
+    const f = autoFixture();
+    f.limit(null);
+    const working = f.card("Working", "in_progress");
+    const paused = f.card("Paused", "todo");
+    const asked = f.card("Asked", "todo");
+    const blocker = f.card("Blocker", "todo");
+    const blocked = f.card("Blocked", "todo");
+    for (const card of [working, paused, asked, blocked]) await f.addLead(card, LEAD_A);
+    f.db.prepare("INSERT INTO task_pauses(id,task_id,source,signal,thread_id,reason,started_at,applied) VALUES ('p_skip',?,'manual','manual','owner','hold',?,1)").run(paused.id, new Date().toISOString());
+    await createStructuredStore(f.bb, f.store).handlers.createQuestion({ taskId: asked.id, kind: "decision", askedByThread: null, prompt: "Choose?", mode: "single", options: ["A", "B"] });
+    f.db.prepare("INSERT INTO task_dependencies(task_id, blocking_task_id) VALUES (?,?)").run(blocked.id, blocker.id);
+    f.auto(true);
+    const { entries } = await f.call("projectQueueList", { projectId: f.tracker.id });
+    const waiting = (id: string) => entries.find((entry: { taskId: string }) => entry.taskId === id).waiting;
+    expect(waiting(working.id)).toMatchObject({ reason: "auto_skipped", detail: expect.stringContaining("already in work") });
+    expect(waiting(paused.id)).toMatchObject({ reason: "auto_skipped", detail: expect.stringContaining("paused") });
+    expect(waiting(asked.id)).toMatchObject({ reason: "auto_skipped", detail: expect.stringContaining("owner decision") });
+    expect(waiting(blocked.id)).toMatchObject({ reason: "blocked", blockers: [{ key: blocker.key, status: "todo" }] });
+  });
+
+  it.each(["lead", "unassigned"] as const)("reports paused and questioned %s cards when automatic start is off", async (kind) => {
+    const f = autoFixture();
+    const paused = f.card("Paused", "todo"), asked = f.card("Asked", "todo"), free = f.card("Free", "todo");
+    for (const card of [paused, asked, free]) {
+      if (kind === "lead") await f.addLead(card, card === paused ? LEAD_A : LEAD_B);
+      else await f.addLeadless(card);
+    }
+    f.db.prepare("INSERT INTO task_pauses(id,task_id,source,signal,thread_id,reason,started_at,applied) VALUES ('p_manual',?,'manual','manual','owner','hold',?,1)").run(paused.id, new Date().toISOString());
+    await createStructuredStore(f.bb, f.store).handlers.createQuestion({ taskId: asked.id, kind: "decision", askedByThread: null, prompt: "Choose?", mode: "single", options: ["A", "B"] });
+    const entries = (await f.call("projectQueueList", { projectId: f.tracker.id })).entries;
+    const waiting = (id: string) => entries.find((entry: { taskId: string }) => entry.taskId === id).waiting;
+    expect(waiting(paused.id)).toMatchObject({ reason: "auto_skipped", detail: expect.stringContaining("paused") });
+    expect(waiting(asked.id)).toMatchObject({ reason: "auto_skipped", detail: expect.stringContaining("decision") });
+    expect(waiting(free.id)?.reason).not.toBe("auto_skipped");
+  });
+
   it("does nothing while the switch is off, and starts the first eligible card as soon as it is turned on with a slot already free", async () => {
     const f = autoFixture();
     f.limit(2);
@@ -71,12 +108,16 @@ describe("the dispatcher with leads", () => {
 
   it("takes the lowest-ranked eligible card and leaves a busy lead's card at the same rank and stay while the next card starts", async () => {
     const f = autoFixture();
-    f.limit(null);
+    f.limit(1);
     f.active("Active of A", LEAD_A);
     const [a, b, c] = ["A", "B", "C"].map((title) => f.card(title, "todo"));
     await f.addLead(a!, LEAD_A); await f.addLead(b!, LEAD_B); await f.addLead(c!, LEAD_A);
     const before = f.queued().map((row) => [row.task_id, currentStay(f.db, row.task_id)!.stay]);
     f.auto(true);
+    const listed = (await f.call("projectQueueList", { projectId: f.tracker.id })).entries;
+    expect(listed.find((entry: { taskId: string }) => entry.taskId === a!.id).waiting).toMatchObject({ reason: "auto_skipped", detail: "the lead is busy" });
+    expect(listed.find((entry: { taskId: string }) => entry.taskId === b!.id).waiting?.reason).not.toBe("auto_skipped");
+    f.limit(null);
     await f.sweep();
     expect(f.sentTo(LEAD_A)).toBe(0);
     expect(f.sentTo(LEAD_B)).toBe(1);
@@ -86,6 +127,21 @@ describe("the dispatcher with leads", () => {
     // A second pass changes nothing: lead A is still busy, and C is not its first card.
     await f.sweep();
     expect(f.sentTo(LEAD_A)).toBe(0);
+  });
+
+  it("shows an unavailable lead as waiting and starts the next lead", async () => {
+    const f = autoFixture();
+    f.limit(null);
+    const a = f.card("A", "todo"), b = f.card("B", "todo");
+    await f.addLead(a, LEAD_A); await f.addLead(b, LEAD_B);
+    f.hosts.set(LEAD_A, { archived: true });
+    f.auto(true);
+    const entries = (await f.call("projectQueueList", { projectId: f.tracker.id })).entries;
+    expect(entries.find((entry: { taskId: string }) => entry.taskId === a.id).waiting).toMatchObject({ reason: "auto_skipped", detail: "the lead is unavailable" });
+    expect(entries.find((entry: { taskId: string }) => entry.taskId === b.id).waiting?.reason).not.toBe("auto_skipped");
+    await f.dispatch();
+    expect(f.sentTo(LEAD_A)).toBe(0);
+    expect(f.sentTo(LEAD_B)).toBe(1);
   });
 
   it("does not take a parked idle Backlog card, a historical lead or an unrelated holder for a busy lead", async () => {
