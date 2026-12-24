@@ -267,6 +267,7 @@ case "$1 $2" in
         else echo "use use-1 lease lease-2 renew 30 local-host host_local"; fi ;;
       *) echo "use \${ACQUIRE_USE:-use-1} lease lease-2 renew 30 host host_example" ;;
     esac ;;
+  "slots run") [ -z "$REGISTER_REPLY" ] || echo "$REGISTER_REPLY" ;;
   "slots done")
     case " $* " in *" --setup-error "*) [ -z "$DONE_ERROR_FAIL" ] || exit 2 ;; esac
     case " $* " in *" --setup-step "*)
@@ -319,6 +320,8 @@ case "$1 $2" in
     [ -z "$READ_FAIL" ] || case $last in */ret.[0-9]*) exit 1 ;; esac
     cat "$last"; rc=$?; case $last in $CLOCK_READ_GLOB) [ -z "$CLOCK_READ_GLOB" ] || echo "$CLOCK_AFTER_READ" > "$SLOTS_RUN_TEST_CLOCK" ;; esac; exit $rc ;;
   "file remove") if [ -n "$REMOVE_FAIL" ]; then case $last in *.unreturned.*) exit 1 ;; esac; fi; rm -rf "$last" ;;
+  # TERMINAL_CLOSE: as the BB host daemon closes a terminal: HUP to the group of its root process, the runner, and KILL to that group 2 s later.
+  "terminal close") if [ -n "$TERMINAL_CLOSE" ] && p=$(cat "$LOG.term.$3" 2>/dev/null); then kill -s HUP -- "-$p" 2>/dev/null; sleep 2; kill -s KILL -- "-$p" 2>/dev/null; fi ;;
   "terminal show") if [ -n "$TARGET_SCROLL$FAKE_RECOVER" ]; then printf '{"exitCode":69}'; fi ;;
   "terminal output")
     # LIVE_OUTPUT: the scrollback of a running terminal; "locked" answers only once the runner holds its mirror, "never" not at all.
@@ -390,6 +393,10 @@ case "$1 $2" in
     [ -z "$CLOCK_AT_RUN" ] || echo "$CLOCK_AT_RUN" > "$SLOTS_RUN_TEST_CLOCK"
     if [ -n "$LIVE_OUTPUT" ]; then
       ${TRACK_COMMAND}HOME="$FAKE_HOME" "$@" >"$LOG.live.$id" 2>&1; rc=$?; cat "$LOG.live.$id"; echo "Terminal $id exited with code $rc."; exit "$rc"
+    fi
+    # The runner of a terminal that can be closed leads a group of its own, so it outlives a signal to the wrapper's group.
+    if [ -n "$TERMINAL_CLOSE" ]; then
+      ${TRACK_COMMAND}HOME="$FAKE_HOME" perl -e '$SIG{INT} = $SIG{QUIT} = "DEFAULT"; setpgrp(0, 0); open my $r, ">>", $ENV{SLOTS_TEST_REG} or die; print $r "$$ $$\\n"; close $r; my $f = shift; open my $h, ">", "$f.tmp" or die; print $h $$; close $h; rename "$f.tmp", $f; exec @ARGV' "$LOG.term.$id" "$@" & wait $!; rc=$?; echo "Terminal $id exited with code $rc."; exit "$rc"
     fi
     ${TRACK_COMMAND}HOME="$FAKE_HOME" "$@"; rc=$?; [ -z "$AFTER_RUN_CLOCK" ] || { : > "$LOG.ran"; [ -z "$JUMP_AT_END" ] || echo "$AFTER_RUN_CLOCK" > "$SLOTS_RUN_TEST_CLOCK"; }; echo "Terminal $id exited with code $rc."; exit "$rc" ;;
 esac

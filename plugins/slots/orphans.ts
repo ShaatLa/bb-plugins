@@ -23,7 +23,11 @@ export const PROOF_MISSING_MAX = 3;
 export type OrphanMode = "off" | "report";
 export interface ProcRow { pid: number; ppid: number; pgid: number; start: string; startedAt: number; sess?: string; cwd?: string }
 /** What the launcher wrote on its own host before the command ran. */
-export interface Proof { regId: string; uid: number; leaderPid: number; leaderStart: string; pgid: number; launcherPid: number; launcherStart: string; createdAt: number }
+export interface Proof {
+  regId: string; uid: number; leaderPid: number; leaderStart: string; pgid: number; launcherPid: number; launcherStart: string; createdAt: number;
+  /** Written by the supervisor of a canceled remote run: its processes outside the leader's group, by group, while each parent link still held. */
+  survivors?: { pgid: number; members: { pid: number; start: string }[] }[];
+}
 /** What reading one proof file found: a missing file is a fact about the run, an unreadable one is only a failed read. */
 export type ProofState = "ok" | "missing" | "unreadable" | "invalid";
 export interface ProcSnapshot {
@@ -104,6 +108,17 @@ export function evaluate(entry: RunEntry, snap: ProcSnapshot, others: RunEntry[]
   const foreignPgids = new Set<number>(foreignGroups.filter(aliveGroup).map(g => g.pgid));
   const foreignLeaders = new Map<number, string>(peerProofs.map(p => [p.leaderPid, p.leaderStart]));
   const known: RunGroup[] = [{ pgid: proof.pgid, origin: "launcher", leaderStart: proof.leaderStart, startedAt: started, members: [] }, ...entry.groups.filter(g => g.origin === "observed")];
+  // A canceled run's supervisor lists members the snapshot can no longer link to it; the proof on the host is newer than the stored one.
+  const survivors = (snap.proofs.find(p => p.regId === entry.regId) ?? proof).survivors ?? [];
+  const survived: RunGroup[] = [];
+  for (const s of survivors) {
+    const live = s.members.filter(m => snap.rows.some(r => same(r, m)));
+    if (s.pgid === proof.pgid || !live.length) continue;
+    const index = known.findIndex(g => g.pgid === s.pgid), old = known[index];
+    const group: RunGroup = { pgid: s.pgid, origin: "observed", leaderStart: old?.leaderStart ?? live.find(m => m.pid === s.pgid)?.start ?? null,
+      startedAt: Math.min(...live.map(m => parseStart(m.start)), ...(old ? [old.startedAt] : [])), members: [...(old?.members ?? []), ...live] };
+    if (old) known[index] = group; else { known.push(group); survived.push(group); }
+  }
   const verified = new Set<number>();
   const views: GroupView[] = [];
   const judge = (g: RunGroup, rows: ProcRow[], recorded: boolean): string | undefined => {
@@ -147,6 +162,7 @@ export function evaluate(entry: RunEntry, snap: ProcSnapshot, others: RunEntry[]
   }
   const launcherGone = !snap.rows.some(r => r.pid === proof.launcherPid && r.start === proof.launcherStart);
   const present = views.filter(v => v.members.length);
+  learned.push(...survived.filter(g => views.some(v => v.pgid === g.pgid && !v.conflict)));
   return { evaluation: present.length ? { kind: "present", groups: present, launcherGone } : { kind: "gone" }, proof, learned };
 }
 

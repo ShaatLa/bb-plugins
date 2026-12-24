@@ -1033,6 +1033,17 @@ describe("detached descendants", () => {
     await other.end(unrecorded); await other.advance(MIN);
     expect(unrecorded.entry()).toMatchObject({ phase: "clean", groupsLeft: 0 });
   });
+  it.each([["the listed process", 3000, { lastVerdict: "would-stop", groupsLeft: 1, membersLeft: 1 }, [100, 200]], ["another process under that pid", 9000, { phase: "clean", membersLeft: 0 }, [100]]])
+  ("a survivor listed by a canceled run's supervisor after the proof was stored: %s", async (_name, started, expected, groups) => {
+    const h = await harness(); const run = await h.start({ estMs: 5 * MIN });
+    await h.advance(5 * MIN); await h.manager.sync(); await h.advance(MIN);
+    h.status.set("thr_a", "archived");
+    run.host.rows = [row(200, 1, 200, T0 + started)];
+    run.host.proofs[0] = { ...run.host.proofs[0]!, survivors: [{ pgid: 200, members: [{ pid: 200, start: at(T0 + 3000) }] }] };
+    await h.end(run); await h.advance(MIN);
+    expect(run.entry()).toMatchObject(expected);
+    expect(run.entry().groups.map(g => g.pgid)).toEqual(groups);
+  });
   it("a detached group with a member nobody can link to the run is not recorded", async () => {
     const h = await harness(); const run = await h.start({ estMs: 5 * MIN });
     run.host.rows.push(row(200, 100, 200, T0 + 3000), row(201, 1, 200, T0 + 3500));

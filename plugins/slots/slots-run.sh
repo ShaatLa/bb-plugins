@@ -242,6 +242,14 @@ sub list_dir {
   my @n = grep { $_ ne "." && $_ ne ".." } readdir $d; closedir $d; return @n;
 }
 my $mode = shift @ARGV;
+# Darwin ps exposes sess as a redacted kernel pointer on recent macOS. getsid(2)
+# returns the actual numeric session ID; 310 is SYS_getsid on Darwin.
+if ($mode eq "session") {
+  exit 1 unless $^O eq "darwin" && defined $ARGV[0] && $ARGV[0] =~ /^[0-9]+$/;
+  my $sid = syscall(310, 0 + $ARGV[0]);
+  exit 1 if $sid <= 1;
+  print "$sid\n"; exit 0;
+}
 # The temp root is only trusted when every component and its marker are owned and real.
 sub tmp_root {
   my ($root) = @_;
@@ -663,26 +671,128 @@ if ($mode eq "execsup") {
   if ($sig) { $SIG{$_} = "DEFAULT" for keys %num; kill $sig, $$; sleep 1; exit 128 + $sig; }
   exit($st >> 8);
 }
-if ($mode eq "exec" || $mode eq "execreg") {
-  # execreg <registration id> <command>: the same, and the proof of a registered run is written first, on this machine,
-  # for the group this process now leads. A failure to write it just leaves the run unregistered; the command still runs.
-  my $reg = $mode eq "execreg" ? shift @ARGV : "";
+if ($mode eq "exec" || $mode eq "execreg" || $mode eq "postcancel") {
+  # exec <command> | execreg <registration id> <command>: the supervisor of a remote command. It leads a group of its own, apart from the
+  # group of the runner, so the KILL that closes a terminal does not reach it, and it holds the mirror lock (fd 9), which the command does
+  # not get. Without a cancel it ends with the command. A canceled run (a signal, or the runner is gone) is different: it lists every
+  # process of the run before any of them is signaled, follows them into other groups, ends them, and stays while one of them lives. A
+  # process that left the group and lost its parent before the cancel cannot be attributed to the run.
+  my ($reg, $seed, $session) = $mode eq "postcancel" ? splice(@ARGV, 0, 3) : ($mode eq "execreg" ? shift @ARGV : "", 0, 0);
+  my %num = (HUP => 1, INT => 2, QUIT => 3, TERM => 15);
+  my $got = "";
+  $SIG{$_} = sub { $got ||= $_[0] } for keys %num;
+  $SIG{CHLD} = sub { }; # only wakes the wait below
+  # A runner that is already gone started nothing, and nothing is started for it.
+  my $runner = getppid();
+  exit 1 if $runner == 1 && $mode ne "postcancel";
   setpgrp(0, 0);
-  if ($reg =~ /^reg-[a-z0-9]{24}$/) { eval {
+  # A failure to write the proof just leaves the run unregistered; the command still runs.
+  my ($proof, $file) = ("", "");
+  my $publish = sub {
+    open(my $o, ">", "$file.tmp") or return 0; print {$o} $_[0] or return 0; close $o or return 0;
+    return rename("$file.tmp", $file);
+  };
+  if ($mode eq "postcancel" && $reg =~ /^reg-[a-z0-9]{24}$/) {
+    $file = "$ENV{HOME}/.bb-slots/runs/$reg.json";
+    if (open(my $f, "<", $file)) { local $/; $proof = <$f> || ""; close $f; $proof =~ s/,"survivors":\[.*\]}/}/; }
+  }
+  if ($mode ne "postcancel" && $reg =~ /^reg-[a-z0-9]{24}$/) { eval {
     local $ENV{LC_ALL} = "C"; local $ENV{TZ} = "UTC"; # the host reads these start times as UTC
     my $lstart = sub { my $s = `ps -o lstart= -p $_[0] 2>/dev/null`; $s =~ s/^\s+|\s+$//g; $s =~ s/\s+/ /g; die "no start\n" unless length $s; $s };
-    my ($me, $up) = ($$, getppid());
     my $base = "$ENV{HOME}/.bb-slots"; my $runs = "$base/runs";
     mkdir $base, 0700; mkdir $runs, 0700;
-    my $json = sprintf("{\"regId\":\"%s\",\"uid\":%d,\"leaderPid\":%d,\"leaderStart\":\"%s\",\"pgid\":%d,\"launcherPid\":%d,\"launcherStart\":\"%s\",\"createdAt\":%d}", $reg, $<, $me, $lstart->($me), getpgrp(0), $up, $lstart->($up), time() * 1000);
-    open(my $o, ">", "$runs/$reg.json.tmp") or die "proof\n"; print {$o} $json; close $o or die "proof\n";
-    rename "$runs/$reg.json.tmp", "$runs/$reg.json" or die "proof\n";
+    my $json = sprintf("{\"regId\":\"%s\",\"uid\":%d,\"leaderPid\":%d,\"leaderStart\":\"%s\",\"pgid\":%d,\"launcherPid\":%d,\"launcherStart\":\"%s\",\"createdAt\":%d}", $reg, $<, $$, $lstart->($$), getpgrp(0), $runner, $lstart->($runner), time() * 1000);
+    $file = "$runs/$reg.json";
+    $proof = $json if $publish->($json);
   }; }
-  $SIG{INT} = "DEFAULT"; $SIG{QUIT} = "DEFAULT";
   $ENV{GIT_PAGER} = "cat" unless exists $ENV{GIT_PAGER};
   $ENV{PAGER} = "cat" unless exists $ENV{PAGER};
-  { no warnings; exec { $ARGV[0] } @ARGV; }
-  print STDERR "slots-run: cannot run ", safe_command($ARGV[0]), ": $!\n"; exit 127;
+  exit 130 if $got; # canceled before the command started
+  require POSIX; require Time::HiRes;
+  my $pid = $mode eq "postcancel" ? -1 : fork();
+  if (!defined $pid) { print STDERR "slots-run: cannot run ", safe_command($ARGV[0]), ": $!\n"; exit 127; }
+  if (!$pid) {
+    $SIG{$_} = "DEFAULT" for keys %num, "CHLD";
+    POSIX::close(9);
+    { no warnings; exec { $ARGV[0] } @ARGV; }
+    print STDERR "slots-run: cannot run ", safe_command($ARGV[0]), ": $!\n"; exit 127;
+  }
+  # The live processes of this user as pid => [ppid, pgid, start]; undef when the table cannot be read.
+  my $table = sub {
+    local $ENV{LC_ALL} = "C"; local $ENV{TZ} = "UTC";
+    my $ps = open(my $h, "-|", "ps", "-U", $<, "-o", "pid=,ppid=,pgid=,sess=,stat=,lstart=") or return undef;
+    my %rows;
+    while (my $l = <$h>) {
+      my ($p, $up, $group, $sess, $state, @start) = split " ", $l;
+      $rows{$p} = [$up, $group, "@start", $sess] if @start == 5 && $p != $ps && $state !~ /^Z/;
+    }
+    close $h or return undef;
+    if ($mode eq "postcancel" && $^O eq "darwin") {
+      # Only the original group needs the session check. A disappearing PID is
+      # an incomplete reading: preserve the identities and retry the scan.
+      for my $p (grep { $rows{$_}[1] == $seed } keys %rows) {
+        my $sid = syscall(310, 0 + $p);
+        return undef if $sid <= 1;
+        $rows{$p}[3] = $sid;
+      }
+    }
+    return $rows{$$} ? \%rows : undef;
+  };
+  # %run: the verified processes of the run as pid => start. %led: the groups that one of them led and that still have members.
+  my ($st, $deadline, %run, %led);
+  if ($mode eq "postcancel") { $st = 0; $got = "TERM"; }
+  my $recorded = "";
+  while (1) {
+    if (!defined $st) {
+      my $w = waitpid($pid, POSIX::WNOHANG());
+      if ($w == $pid) { $st = $?; } elsif ($w < 0) { $st = 255 << 8; }
+    }
+    if (!$got && getppid() == $runner) {
+      last if defined $st;
+      select(undef, undef, undef, 0.2);
+      next;
+    }
+    # A table that cannot be read verifies nothing: keep the lock and what is recorded, signal nothing, and read again.
+    if ($mode eq "postcancel" && ($seed !~ /^[0-9]+$/ || $session !~ /^[0-9]+$/ || $seed <= 1 || $session <= 1)) { select(undef, undef, undef, 1); next; }
+    if (my $rows = $table->()) {
+      for my $p (keys %run) { delete $run{$p} unless $rows->{$p} && $rows->{$p}[2] eq $run{$p}; }
+      my %live = map { $_->[1] => 1 } values %$rows;
+      delete @led{ grep { !$live{$_} } keys %led };
+      for (my $more = 1; $more;) {
+        $more = 0;
+        $led{$_} = 1 for grep { $rows->{$_}[1] == $_ } keys %run;
+        for my $p (keys %$rows) {
+          my ($up, $group, $start) = @{ $rows->{$p} };
+          # A direct child is the command, wherever it moved itself (setsid).
+          next if $p == $$ || $run{$p} || !($up == $$ || ($mode ne "postcancel" && $group == $$) || ($mode eq "postcancel" && $group == $seed && $rows->{$p}[3] == $session) || $led{$group} || $run{$up});
+          $run{$p} = $start; $more = 1;
+        }
+      }
+      # A process in another group may lose its parent here; the proof keeps it, so that the orphan report can still find it.
+      if ($proof) {
+        my %by;
+        for my $p (sort { $a <=> $b } keys %run) {
+          my $group = $rows->{$p}[1];
+          push @{ $by{$group} }, "{\"pid\":$p,\"start\":\"$run{$p}\"}" if $group != ($mode eq "postcancel" ? $seed : $$) && @{ $by{$group} || [] } < 64;
+        }
+        my @groups = sort { $a <=> $b } keys %by;
+        splice(@groups, 7) if @groups > 7;
+        my $list = join(",", map { "{\"pgid\":$_,\"members\":[" . join(",", @{ $by{$_} }) . "]}" } @groups);
+        if ($list ne $recorded && $publish->(substr($proof, 0, -1) . ",\"survivors\":[$list]}")) { $recorded = $list; }
+      }
+      my %spare;
+      if ($ENV{SLOTS_RUN_TEST_SPARE} && open(my $f, "<", $ENV{SLOTS_RUN_TEST_SPARE})) { %spare = map { $_ + 0 => 1 } <$f>; close $f; }
+      # The signal of the cancel goes out once, so that a cleanup it starts is not interrupted; KILL follows after the grace.
+      my @targets = grep { !$spare{$_} } keys %run;
+      if (!defined $deadline) { kill $got || "TERM", @targets; $deadline = Time::HiRes::time() + ($ENV{SLOTS_RUN_TEST_GRACE} || 3); }
+      elsif (Time::HiRes::time() >= $deadline) { kill "KILL", @targets; }
+      last if defined $st && !%run;
+    }
+    select(undef, undef, undef, defined $deadline && Time::HiRes::time() < $deadline + 2 ? 0.1 : 1);
+  }
+  my $sig = $st & 127;
+  if ($sig) { $SIG{$_} = "DEFAULT" for keys %num; kill $sig, $$; sleep 1; exit 128 + $sig; }
+  exit($st >> 8);
 }
 sub safe_command { my ($word) = @_; return length($word) <= 64 && $word =~ m{\A[A-Za-z0-9._+/-]+\z} ? $word : "the command"; }
 sub walk {
@@ -1676,15 +1786,24 @@ setup_step=
 # The mirror may stop matching its hash while the command runs; the hash comes back only if no uploaded file changed.
 rm -f "$m.hash"
 tmp_ready= tmp_created= tmp_launching=
-cmdpid= cancel_sig=
+cmdpid= cancel_sig= post_command= post_cleanup= packpid=
+if [ "$(uname -s)" = Darwin ]; then runner_session=$("$perl" -e "$pl" session "$$" 2>/dev/null)
+else runner_session=$(ps -o sess= -p "$$" 2>/dev/null | tr -d " "); fi
+post_cancel() {
+  [ -z "$post_cleanup" ] || return
+  post_cleanup=1
+  "$perl" -e "$pl" postcancel "$reg" "$cmdpid" "$runner_session" </dev/null >/dev/null 2>&1 &
+}
 fwd() {
+  cancel_sig=$1
+  if [ -n "$post_command" ]; then return; fi
   if [ -z "$cmdpid" ]; then
-    cancel_sig=$1
     # The only background job in the runner is the command below. If a trap
     # lands after its launch but before assignment, $! is already its pid.
     if [ -n "${tmp_launching:-}" ] && [ -n "$!" ]; then cmdpid=$!; else tmp_abort_setup; fi
   fi
-  kill -s "$1" -- "-$cmdpid" 2>/dev/null || kill -s "$1" "$cmdpid" 2>/dev/null || :
+  # Only the supervisor is signaled: it lists the processes of the run before it passes the signal on.
+  kill -s "$1" "$cmdpid" 2>/dev/null || :
 }
 tmp_abort_setup() {
   trap "" HUP INT TERM
@@ -1761,7 +1880,8 @@ tmp_start() {
     setup_step=remote-cwd; fail "the transfer budget of this attempt ended before the command could start"
   fi
   tmp_launching=1
-  tmp_launch "$@" </dev/null 9>&- &
+  # The supervisor keeps the mirror lock (fd 9) and closes it in the command.
+  tmp_launch "$@" </dev/null &
   cmdpid=$!
   tmp_launching=
   [ -z "$tmp_ready" ] || exec 7>&-
@@ -1790,7 +1910,18 @@ if [ -z "$tmp_opened" ]; then
 fi
 wait "$cmdpid"; rc=$?
 while kill -0 "$cmdpid" 2>/dev/null; do wait "$cmdpid"; rc=$?; done
-trap - HUP INT TERM
+if [ -n "${SLOTS_RUN_TEST_TRANSITION_READY:-}" ]; then
+  ( : > "$SLOTS_RUN_TEST_TRANSITION_READY"; while [ ! -e "$SLOTS_RUN_TEST_TRANSITION_RELEASE" ]; do sleep 0.1; done ) &
+  wait "$!"
+fi
+post_command=1
+[ -z "$cancel_sig" ] || { post_cancel; exit 130; }
+# Packaging runs as a shell job so wait is interruptible by the cancel trap.
+(
+if [ -n "${SLOTS_RUN_TEST_PACK_READY:-}" ]; then
+  : > "$SLOTS_RUN_TEST_PACK_READY"
+  while [ ! -e "$SLOTS_RUN_TEST_PACK_RELEASE" ]; do sleep 0.1; done
+fi
 [ -z "$tmp_ready" ] || "$perl" -e "$pl" tmprm "$tmp_root" "$tmp_name" >/dev/null 2>&1 || :
 # Before anything is cleaned: did the command change the input copy? Still under its lock.
 input=none
@@ -1823,6 +1954,12 @@ rm -rf "$ret.info" "$ret.list" "$ret.delraw" "$ret.tar" "$ret.tgz" "$ret".p.*
 printf "nonce=%s\nstatus=%s\ncount=%s\nbytes=%s\nparts=%s\ndel=%s\ndelcount=%s\ndelbytes=%s\ninput=%s\nended=%s\n" "$nonce" "$status" "$count" "$bytes" "$parts" "$del" "$delcount" "$delbytes" "$input" "$(rnow)" >"$ret.meta.tmp" && mv "$ret.meta.tmp" "$ret.meta"
 [ "$dirty" = 0 ] && printf %s "$hash" >"$m.hash"
 touch "$mark"
+) &
+packpid=$!
+[ -z "$cancel_sig" ] || { kill -TERM "$packpid" 2>/dev/null || :; post_cancel; exit 130; }
+wait "$packpid"
+trap "post_cancel; exit 130" HUP INT TERM
+[ -z "$cancel_sig" ] || { kill -TERM "$packpid" 2>/dev/null || :; post_cancel; exit 130; }
 exit "$rc"
 '
 # BB Terminal rejects an argument over 10000 characters and a command over 256 elements, and RUNNER and PL together are longer than one argument.

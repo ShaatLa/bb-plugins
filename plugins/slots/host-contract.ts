@@ -18,7 +18,8 @@ export type DockerProbe = z.infer<typeof dockerProbeSchema>;
 const int = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const regId = z.string().regex(REG_ID);
 export const procRowSchema = z.object({ pid: int, ppid: int, pgid: int, start: z.string().max(40), startedAt: int, sess: z.string().max(40).optional(), cwd: z.string().max(1024).optional() }).strict();
-export const proofSchema = z.object({ regId, uid: int, leaderPid: int, leaderStart: z.string().max(40), pgid: int, launcherPid: int, launcherStart: z.string().max(40), createdAt: int }).strict();
+export const proofSchema = z.object({ regId, uid: int, leaderPid: int, leaderStart: z.string().max(40), pgid: int, launcherPid: int, launcherStart: z.string().max(40), createdAt: int,
+  survivors: z.array(z.object({ pgid: int, members: z.array(z.object({ pid: int, start: z.string().max(40) }).strict()).max(64) }).strict()).max(7).optional() }).strict();
 /** One machine's process table slice for the registered runs asked about, plus the launcher proofs on disk. */
 export const procSnapshotSchema = z.object({ at: int, uid: int, complete: z.boolean(), cwdKnown: z.boolean(), selfChain: z.array(int).max(40), rows: z.array(procRowSchema).max(3000), proofs: z.array(proofSchema).max(64), proofStates: z.array(z.object({ regId, state: z.enum(["ok", "missing", "unreadable", "invalid"]) }).strict()).max(8).optional() }).strict();
 const finiteMs = z.number().min(0).max(1e13);

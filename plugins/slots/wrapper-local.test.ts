@@ -279,26 +279,26 @@ it("remote runner git diff uses pager defaults on a controlling pty", async () =
   expect(regression.status).not.toBe(0);
   expect(regression.stderr + regression.stdout).toContain("remote pty timed out");
 });
-it("registers a remote run for its lease's machine and starts the command as the leader of its own group with a proof on that machine", async () => {
+it("registers a remote run for its lease's machine and starts the command under a supervisor that leads its own group, with a proof on that machine", async () => {
   const w = await remoteWorld(`echo "${REG_ID} host_example"`);
-  const result = await w.run('echo $$; ps -o pgid= -p $$; exit 7');
-  const [pid, pgid] = result.stdout.trim().split(/\s+/);
-  expect(result.status).toBe(7); expect(pgid).toBe(pid);
+  const result = await w.run('echo $$ $PPID; ps -o pgid= -p $$; exit 7');
+  const [pid, supervisor, pgid] = result.stdout.trim().split(/\s+/);
+  expect(result.status).toBe(7); expect(pgid).toBe(supervisor); expect(pgid).not.toBe(pid);
   const log = await w.log();
   expect(log).toContain("slots run register --use use-1 --host host_example"); expect(log).not.toContain("slots run bind"); expect(log).toMatch(/slots acquire .*--place auto/);
   expect(result.stderr).toContain("running on");
   const proof = JSON.parse(await readFile(join(w.home, ".bb-slots", "runs", `${REG_ID}.json`), "utf8"));
-  expect(proof).toMatchObject({ regId: REG_ID, uid: process.getuid!(), leaderPid: Number(pid), pgid: Number(pid) });
-  expect(proof.launcherPid).toBeGreaterThan(1); expect(proof.launcherPid).not.toBe(Number(pid));
+  expect(proof).toMatchObject({ regId: REG_ID, uid: process.getuid!(), leaderPid: Number(supervisor), pgid: Number(supervisor) });
+  expect(proof.launcherPid).toBeGreaterThan(1); expect(proof.launcherPid).not.toBe(Number(supervisor));
   expect(JSON.stringify(proof)).not.toMatch(/argv|cwd|env/);
 });
 it.each([
   ["an unsupported Slots (no such command)", "exit 64"], ["a refused registration", 'echo "none host-mismatch"'], ["an unavailable Slots", "exit 1"], ["garbage output", 'echo "reg-short x"'], ["an empty answer", ":"],
 ])("remote registration failing with %s falls through to the normal remote run without a proof", async (_name, register) => {
   const w = await remoteWorld(register);
-  const result = await w.run("echo $$; ps -o pgid= -p $$; exit 7");
-  const [pid, pgid] = result.stdout.trim().split(/\s+/);
-  expect(result.status).toBe(7); expect(pgid).toBe(pid); // the runner's own setpgrp, as before
+  const result = await w.run("echo $PPID; ps -o pgid= -p $$; exit 7");
+  const [supervisor, pgid] = result.stdout.trim().split(/\s+/);
+  expect(result.status).toBe(7); expect(pgid).toBe(supervisor); // the supervisor's own group, registered or not
   expect(result.stderr).toContain("running on");
   expect((await w.log()).match(/slots done use-1/g)).toHaveLength(1);
   await expect(readdir(join(w.home, ".bb-slots", "runs"))).rejects.toThrow();
@@ -553,7 +553,7 @@ it.each([
     "terminal "*) case $2 in ${extra} esac ;;
   esac`;
   const { result, log } = await run(bb, 'echo replay', '', ['--anywhere']);
-  expect(result.status).toBe(expected);
+  expect(result.status, result.stderr).toBe(expected);
   expect(result.stdout + result.stderr).toContain(output);
   expect(result.stdout).not.toContain('Terminal term_');
   expect(log.match(/terminal run [^\n]*--timeout 12h/g)).toHaveLength(1);

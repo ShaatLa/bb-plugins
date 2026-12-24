@@ -4,7 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
-import { dirs, cleanupFixtures, removeTestHome, launch, registered, reap, within, runSh, boundedWait, run, dashPath, vanished, SUPERVISOR, world, exists, returnFiles, waitFor, exited, embeddedScript, DAY, agedBy, OLD, OLD2, OWN, DF_SHIM, plHelper, K3, K4, K5, K6 } from "./wrapper-harness.js";
+import { createOrphanManager, ProbeLock } from "./orphan-manager.js";
+import { realDeps, snapshot } from "./orphans-host.js";
+import { dirs, cleanupFixtures, removeTestHome, launch, registered, reap, within, runSh, boundedWait, run, dashPath, vanished, SUPERVISOR, world, exists, returnFiles, waitFor, exited, embeddedScript, DAY, agedBy, OLD, OLD2, OWN, DF_SHIM, plHelper, shim, K3, K4, K5, K6 } from "./wrapper-harness.js";
 
 // A remote-run test starts hundreds of processes: on a loaded Mac one takes 20 s and more, several times that under a busy suite. This limit only catches a hang.
 vi.setConfig({ testTimeout: 90000 });
@@ -439,7 +441,7 @@ describe("per-run temporary folders", () => {
     expect(await exists(join(root, `${name}.flock`))).toBe(true); await mkdir(join(root, name));
     expect(await exists(join(root, name))).toBe(true);
   });
-  it("keeps a remote command locked after the runner is killed", async () => {
+  it("keeps a remote command locked after its supervisor is killed", async () => {
     const w = await world(), ready = join(w.home, "ready");
     const child = w.start('echo x > "$TMPDIR/file"; echo "$TMPDIR $$ $PPID" > "$HOME/ready"; exec sleep 30');
     await waitFor(ready);
@@ -581,7 +583,7 @@ describe("temp cleanup review regressions", () => {
   it.each(["TERM", "INT", "HUP"])("does not start a remote command after %s during the temp sweep", async signal => {
     const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
     const script = await readFile(join(import.meta.dirname, "slots-run.sh"), "utf8");
-    const start = script.indexOf("cmdpid= cancel_sig=\nfwd()"), end = script.indexOf('wait "$cmdpid"; rc=$?', start);
+    const start = script.indexOf("cmdpid= cancel_sig= post_command= post_cleanup= packpid="), end = script.indexOf('wait "$cmdpid"; rc=$?', start);
     expect(start).toBeGreaterThan(0); expect(end).toBeGreaterThan(start);
     const fake = join(home, "perl"), marker = join(home, "started"), unreturned = join(home, "unreturned");
     await writeFile(unreturned, "attempt=term_aaaaaaaaaa\n");
@@ -710,7 +712,7 @@ describe("second review repros", () => {
   it.each(["TERM", "INT", "HUP", "cleanup", "none"])("handles expired deadline with cancellation=%s", async signal => {
     const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
     const script = await readFile(join(import.meta.dirname, "slots-run.sh"), "utf8");
-    const start = script.indexOf("cmdpid= cancel_sig=\nfwd()"), end = script.indexOf('wait "$cmdpid"; rc=$?', start);
+    const start = script.indexOf("cmdpid= cancel_sig= post_command= post_cleanup= packpid="), end = script.indexOf('wait "$cmdpid"; rc=$?', start);
     expect(start).toBeGreaterThan(0); expect(end).toBeGreaterThan(start);
     const fake = join(home, "perl"), marker = join(home, "started"), unreturned = join(home, "unreturned");
     await writeFile(unreturned, "attempt=term_aaaaaaaaaa\n"); await mkdir(join(home, ".bb-slots/tmp"), { recursive: true });
@@ -724,13 +726,13 @@ describe("second review repros", () => {
   it("does not reach launch when cancellation arrives after the deadline check", async () => {
     const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
     const script = await readFile(join(import.meta.dirname, "slots-run.sh"), "utf8");
-    const start = script.indexOf("cmdpid= cancel_sig=\nfwd()"), end = script.indexOf('wait "$cmdpid"; rc=$?', start);
+    const start = script.indexOf("cmdpid= cancel_sig= post_command= post_cleanup= packpid="), end = script.indexOf('wait "$cmdpid"; rc=$?', start);
     expect(start).toBeGreaterThan(0); expect(end).toBeGreaterThan(start);
     const fake = join(home, "perl"), hook = join(home, "hook"), reached = join(home, "reached"), unreturned = join(home, "unreturned");
     await writeFile(unreturned, "attempt=term_aaaaaaaaaa\n"); await mkdir(join(home, ".bb-slots/tmp"), { recursive: true });
     await writeFile(fake, '#!/bin/sh\ncase "$3" in tmpcreate) : > "$4/$5.flock" ;; tmprm) rm -rf "$4/$5"; rm -f "$4/$5.flock" ;; exec) shift 3; exec "$@" ;; esac\n', { mode: 0o755 });
     await writeFile(hook, '#!/bin/sh\nkill -TERM "$PPID"\n', { mode: 0o755 });
-    const launch = 'tmp_launch "$@" </dev/null 9>&- &';
+    const launch = 'tmp_launch "$@" </dev/null &';
     const block = script.slice(start, end).replace(launch, '"$HOOK"; : > "$REACHED"; ' + launch);
     expect(block).not.toBe(script.slice(start, end));
     const shell = `expired() { return 1; }; mark="$UNRETURNED"; perl="$FAKE"; pl=x; attempt=term_aaaaaaaaaa; nosweep=1; reg=; set -- sh -c 'exit 0';\n${block}\nwait "$cmdpid" 2>/dev/null || :\n`;
@@ -740,13 +742,13 @@ describe("second review repros", () => {
   it("forwards cancellation arriving after launch and before pid assignment", async () => {
     const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
     const script = await readFile(join(import.meta.dirname, "slots-run.sh"), "utf8");
-    const start = script.indexOf("cmdpid= cancel_sig=\nfwd()"), end = script.indexOf('wait "$cmdpid"; rc=$?', start);
+    const start = script.indexOf("cmdpid= cancel_sig= post_command= post_cleanup= packpid="), end = script.indexOf('wait "$cmdpid"; rc=$?', start);
     expect(start).toBeGreaterThan(0); expect(end).toBeGreaterThan(start);
     const fake = join(home, "perl"), hook = join(home, "hook"), started = join(home, "started"), retry = join(home, "retry"), unreturned = join(home, "unreturned");
     await writeFile(unreturned, "attempt=term_aaaaaaaaaa\n"); await mkdir(join(home, ".bb-slots/tmp"), { recursive: true });
     await writeFile(fake, '#!/bin/sh\ncase "$3" in tmpcreate) : > "$4/$5.flock" ;; tmprm) rm -rf "$4/$5"; rm -f "$4/$5.flock" ;; exec) shift 3; exec "$@" ;; esac\n', { mode: 0o755 });
     await writeFile(hook, `#!/bin/sh\n${boundedWait("$STARTED", { predicate: "-e", maxMs: 5000 })}\nkill -TERM "$PPID"\n`, { mode: 0o755 });
-    const launchLine = 'tmp_launch "$@" </dev/null 9>&- &';
+    const launchLine = 'tmp_launch "$@" </dev/null &';
     const block = script.slice(start, end).replace(launchLine, launchLine + '\n  "$HOOK"');
     expect(block).not.toBe(script.slice(start, end));
     const shell = `expired() { return 1; }; fail() { : > "$RETRY"; exit 69; }; mark="$UNRETURNED"; perl="$FAKE"; pl=x; attempt=term_aaaaaaaaaa; nosweep=1; reg=; set -- sh -c 'echo started > "$STARTED"; exec sleep 30';\n${block}\nwait "$cmdpid"; exit $?\n`;
@@ -830,3 +832,188 @@ describe("second review repros", () => {
   });
 
 });
+
+// --- A canceled remote run leaves no process behind, and one that survives keeps the mirror locked and is reported ---
+const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const lockFree = (file: string) => spawnSync("perl", ["-e", 'use Fcntl ":flock"; open my $f, ">>", $ARGV[0] or die; exit(flock($f, LOCK_EX|LOCK_NB) ? 0 : 1)', file]).status === 0;
+const size = async (p: string) => (await stat(p).catch(() => undefined))?.size ?? 0;
+const until = async (what: string, check: () => boolean | Promise<boolean>, ms = 20_000) => {
+  for (const end = Date.now() + ms; !(await check());) { if (Date.now() > end) throw new Error("timeout waiting for " + what); await sleep(20); }
+};
+/** A remote command with a background writer that ignores the signals and, under a node child, a writer in a group of its own with no inherited descriptors. */
+async function writers(w: Awaited<ReturnType<typeof world>>, ownSession = false) {
+  const writer = `process.on("SIGHUP",()=>{});process.on("SIGINT",()=>{});process.on("SIGTERM",()=>{});setInterval(()=>require("fs").appendFileSync(process.env.HOME+"/sep","."),50)`;
+  await writeFile(join(w.home, "spawner.cjs"), `const c=require("child_process").spawn(process.execPath,["-e",${JSON.stringify(writer)}],{detached:true,stdio:"ignore"});require("fs").writeFileSync(process.env.HOME+"/pid.sep",String(c.pid));setInterval(()=>{},1000);`);
+  const script = `echo $$ > "$HOME/pid.sh"; echo $PPID > "$HOME/pid.parent"; (trap "" HUP INT TERM; while :; do echo . >> "$HOME/bg"; sleep 0.05; done) & echo $! > "$HOME/pid.bg"; node "$HOME/spawner.cjs" & echo $! > "$HOME/pid.node"; wait`;
+  // ownSession: the foreground command itself leaves the supervisor's group, as one that calls setsid() does.
+  await writeFile(join(w.home, "command.sh"), script);
+  const command = ownSession ? `exec perl -MPOSIX -e 'POSIX::setsid() > 0 or die; exec @ARGV' sh "$HOME/command.sh"` : script;
+  const pids = async () => {
+    await until("the writers", async () => (await size(join(w.home, "bg"))) > 0 && (await size(join(w.home, "sep"))) > 0 && (await size(join(w.home, "pid.node"))) > 0);
+    const read = async (name: string) => Number((await readFile(join(w.home, `pid.${name}`), "utf8")).trim());
+    return { sh: await read("sh"), parent: await read("parent"), bg: await read("bg"), node: await read("node"), sep: await read("sep") };
+  };
+  const runner = async () => {
+    const name = (await readdir(w.dir)).find(f => f.startsWith("log.term.") && !f.endsWith(".tmp"))!;
+    return Number(await readFile(join(w.dir, name), "utf8"));
+  };
+  return { command, pids, runner };
+}
+const killAll = (pids: Record<string, number> | undefined) => { for (const pid of Object.values(pids ?? {})) if (pid > 1) try { process.kill(pid, "SIGKILL"); } catch { /* gone */ } };
+
+it.each([["in the supervisor's group", false], ["that calls setsid()", true]])("canceling a remote run of a command %s ends its background and detached processes, past the kill of the runner's group, and nothing else", async (_name, ownSession) => {
+  const w = await world(), { command, pids, runner } = await writers(w, ownSession);
+  const unrelated = spawn("sleep", ["60"], { detached: true, stdio: "ignore" });
+  let run: Awaited<ReturnType<typeof pids>> | undefined;
+  try {
+    const c = w.start(command, { TERMINAL_CLOSE: "1", SLOTS_RUN_TEST_GRACE: "6" });
+    run = await pids(); const root = await runner();
+    const group = Number(spawnSync("ps", ["-o", "pgid=", "-p", String(run.sh)], { encoding: "utf8" }).stdout.trim());
+    expect(group).toBe(ownSession ? run.sh : run.parent);
+    process.kill(-c.pid!, "SIGTERM");
+    expect(await exited(c)).toBe(130);
+    // The terminal is closed: the runner is gone, the writers that ignore the signals are not yet, and the mirror is still held.
+    await until("the runner", () => !alive(root), 5000);
+    expect([alive(run.parent), alive(run.bg), alive(run.sep), lockFree(`${w.mirror}.flock`)]).toEqual([true, true, true, false]);
+    for (const [name, pid] of Object.entries(run)) await until(`${name} to end`, () => !alive(pid));
+    const before = [await size(join(w.home, "bg")), await size(join(w.home, "sep"))];
+    await sleep(300);
+    expect([await size(join(w.home, "bg")), await size(join(w.home, "sep"))]).toEqual(before);
+    expect(lockFree(`${w.mirror}.flock`)).toBe(true);
+    expect(alive(unrelated.pid!)).toBe(true);
+  } finally { killAll(run); unrelated.kill("SIGKILL"); }
+}, 90000);
+
+it("a cancel while the process table cannot be read signals nothing and keeps the mirror, and ends the run once it can be read", async () => {
+  const w = await world(), { command, pids, runner } = await writers(w), blind = join(w.home, "no-ps");
+  await shim(w, "ps", '[ ! -e "$HOME/no-ps" ] || exit 1');
+  let run: Awaited<ReturnType<typeof pids>> | undefined;
+  try {
+    const c = w.start(command, { TERMINAL_CLOSE: "1", SLOTS_RUN_TEST_GRACE: "1" });
+    run = await pids(); const root = await runner();
+    await writeFile(blind, "");
+    process.kill(-c.pid!, "SIGTERM");
+    expect(await exited(c)).toBe(130);
+    await until("the runner", () => !alive(root), 5000);
+    await sleep(2000); // past the grace
+    expect([alive(run.parent), alive(run.sh), alive(run.node), alive(run.sep), lockFree(`${w.mirror}.flock`)]).toEqual([true, true, true, true, false]);
+    await rm(blind);
+    for (const [name, pid] of Object.entries(run)) await until(`${name} to end`, () => !alive(pid));
+    expect(lockFree(`${w.mirror}.flock`)).toBe(true);
+  } finally { killAll(run); }
+}, 90000);
+
+it("a process that survives the cancel is reported, not clean, and keeps the next run of the same mirror waiting", async () => {
+  const w = await world(), other = await world(), { command, pids, runner } = await writers(w);
+  await shim(w, "ps", 'if [ -e "$HOME/partial-ps" ] && [ "$1" = "-U" ]; then /bin/ps -p "$PPID" -o pid=,ppid=,pgid=,sess=,stat=,lstart=; exit 1; fi');
+  let skew = 0;
+  const now = () => Date.now() + skew;
+  const state = { leases: [{ id: "lease-2", hostId: "host_example", grantedAt: now(), estMs: 600_000, uses: [{ id: "use-1", threadId: "thr_example", expiresAt: now() + 1_800_000 }] }] as any[], requests: [] as any[] };
+  const host = { ...realDeps(), proofDir: join(w.home, ".bb-slots", "runs"), now };
+  const dir = await mkdtemp(join(tmpdir(), "slots-orphans-")); dirs.push(dir);
+  const manager = createOrphanManager({
+    dir, probeLock: new ProbeLock(), now, monotonic: () => performance.now(), sleep: ms => sleep(ms), mode: () => "report", state: () => state as never,
+    lookup: async () => ({ archivedAt: 1 }), host: { snapshot: (_id, input) => snapshot(host, input) }, cwdRoots: async () => ({}), audit: async () => {}, notify: async () => {}, publish: () => {}, warn: () => {},
+  });
+  await manager.load();
+  const { regId } = await manager.register("thr_example", "use-1");
+  let run: Awaited<ReturnType<typeof pids>> | undefined;
+  try {
+    const c = w.start(command, { TERMINAL_CLOSE: "1", REGISTER_REPLY: `${regId} host_example`, SLOTS_RUN_TEST_GRACE: "1", SLOTS_RUN_TEST_SPARE: join(w.home, "pid.sep") });
+    run = await pids(); const root = await runner();
+    process.kill(-c.pid!, "SIGTERM");
+    expect(await exited(c)).toBe(130);
+    state.leases = []; await manager.sync();
+    for (const name of ["sh", "bg", "node"] as const) await until(`${name} to end`, () => !alive(run![name]));
+    expect([alive(root), alive(run.sep), alive(run.parent)]).toEqual([false, true, true]);
+    const proof = join(w.home, ".bb-slots", "runs", `${regId}.json`);
+    await until("detached survivor proof", async () => (await readFile(proof, "utf8")).includes(`"pid":${run!.sep}`));
+    const recorded = await readFile(proof, "utf8");
+    await writeFile(join(w.home, "partial-ps"), "");
+    await sleep(2200);
+    expect(await readFile(proof, "utf8")).toBe(recorded);
+    expect([alive(run.sep), lockFree(`${w.mirror}.flock`)]).toEqual([true, false]);
+    await rm(join(w.home, "partial-ps"));
+
+    skew = 120_000; await manager.runDue();
+    expect(manager.find(regId!)).toMatchObject({ useId: "use-1", lastVerdict: "would-stop" });
+    const started = spawnSync("ps", ["-o", "lstart=", "-p", String(run.sep)], { encoding: "utf8", env: { ...process.env, LC_ALL: "C", TZ: "UTC" } }).stdout.trim().replace(/\s+/g, " ");
+    expect(manager.find(regId!)!.groups).toEqual(expect.arrayContaining([expect.objectContaining({ pgid: run.sep, members: [{ pid: run.sep, start: started }] })]));
+    const refreshed = await manager.refresh("host_example", performance.now(), async publish => publish());
+    const row = refreshed.preparedReport!.candidates.find(r => r.regId === regId)!;
+    expect(row).toMatchObject({ useId: "use-1", state: "present", verdict: "would-stop" });
+    // The supervisor (and at times the ps it runs) and the survivor, which its dead parent no longer links to the run.
+    expect(row.groupViews!.flatMap(g => g.members.map(m => m.pid))).toEqual(expect.arrayContaining([run.parent, run.sep]));
+
+    await writeFile(join(w.repo, "edit.txt"), "changed here");
+    let ended = false;
+    const second = w.sh('echo second > "$HOME/second"', { LIVE_OUTPUT: "1" }).finally(() => { ended = true; });
+    await until("the mirror wait", async () => (await Promise.all((await readdir(w.dir)).filter(f => f.startsWith("log.live.")).map(f => readFile(join(w.dir, f), "utf8")))).some(t => t.includes("slots-run mirror-wait ")));
+    await sleep(1000);
+    expect(ended).toBe(false);
+    expect([await readFile(join(w.mirror, "edit.txt"), "utf8"), await exists(join(w.home, "second")), await exists(join(w.local, "second"))]).toEqual(["orig", false, false]);
+    const elsewhere = await other.sh("echo other-mirror", { FAKE_HOME: w.home });
+    expect(elsewhere.status, elsewhere.stderr).toBe(0); expect(elsewhere.stderr).toContain("running on");
+
+    process.kill(run.sep, "SIGKILL");
+    await until("the supervisor", () => !alive(run!.parent));
+    const done = await second;
+    expect(done.status, done.stderr).toBe(0);
+    expect(done.stderr).toContain("waiting for the work mirror");
+    expect(done.stderr).toContain("an earlier run left files only in the mirror");
+    expect(await readFile(join(w.local, "second"), "utf8")).toBe("second\n");
+    skew = 3_600_000; await manager.runDue();
+    expect(manager.find(regId!)).toMatchObject({ phase: "clean", membersLeft: 0 });
+  } finally { await rm(join(w.home, "partial-ps"), { force: true }); killAll(run); }
+}, 90000);
+
+it.each([["packaging", false], ["packaging", true], ["transition", false]])("cancel during %s stops the writer and fences the mirror (survivor=%s)", async (stage, spare) => {
+  const w = await world(), other = await world();
+  const ready = join(w.home, "pack-ready"), release = join(w.home, "pack-release"), pidfile = join(w.home, "writer-pid");
+  let skew = 0;
+  const now = () => Date.now() + skew;
+  const state = { leases: [{ id: "lease-2", hostId: "host_example", grantedAt: now(), estMs: 600_000, uses: [{ id: "use-1", threadId: "thr_example", expiresAt: now() + 1_800_000 }] }] as any[], requests: [] as any[] };
+  const host = { ...realDeps(), proofDir: join(w.home, ".bb-slots", "runs"), now };
+  const dir = await mkdtemp(join(tmpdir(), "slots-orphans-")); dirs.push(dir);
+  const manager = createOrphanManager({
+    dir, probeLock: new ProbeLock(), now, monotonic: () => performance.now(), sleep: ms => sleep(ms), mode: () => "report", state: () => state as never,
+    lookup: async () => ({ archivedAt: 1 }), host: { snapshot: (_id, input) => snapshot(host, input) }, cwdRoots: async () => ({}), audit: async () => {}, notify: async () => {}, publish: () => {}, warn: () => {},
+  });
+  await manager.load();
+  const { regId } = await manager.register("thr_example", "use-1");
+  const writer = 'process.on("SIGHUP",()=>{});process.on("SIGTERM",()=>{});require("fs").writeFileSync(process.env.HOME+"/writer-ready","");setInterval(()=>require("fs").appendFileSync(process.env.HOME+"/writing","."),50)';
+  const command = `node -e '${writer}' >/dev/null 2>&1 & echo $! > "$HOME/writer-pid"; ${boundedWait("$HOME/writer-ready", { predicate: "-e" })}`;
+  let pid = 0;
+  try {
+    const c = w.start(command, { TERMINAL_CLOSE: "1", REGISTER_REPLY: `${regId} host_example`, SLOTS_RUN_TEST_GRACE: "1", ...(stage === "packaging" ? { SLOTS_RUN_TEST_PACK_READY: ready, SLOTS_RUN_TEST_PACK_RELEASE: release } : { SLOTS_RUN_TEST_TRANSITION_READY: ready, SLOTS_RUN_TEST_TRANSITION_RELEASE: release }), ...(spare ? { SLOTS_RUN_TEST_SPARE: pidfile } : {}) });
+    await until("packaging after foreground exit", () => exists(ready));
+    pid = Number(await readFile(pidfile, "utf8"));
+    expect(alive(pid)).toBe(true);
+    process.kill(-c.pid!, "SIGTERM");
+    expect(await exited(c)).toBe(130);
+    state.leases = []; await manager.sync();
+    if (spare) {
+      expect(alive(pid)).toBe(true); expect(lockFree(`${w.mirror}.flock`)).toBe(false);
+      skew = 120_000; await manager.runDue();
+      expect(manager.find(regId!)).toMatchObject({ useId: "use-1", lastVerdict: "would-stop" });
+      const refreshed = await manager.refresh("host_example", performance.now(), async publish => publish());
+      const row = refreshed.preparedReport!.candidates.find(r => r.regId === regId)!;
+      expect(row).toMatchObject({ state: "present", verdict: "would-stop" });
+      expect(row.groupViews!.flatMap(g => g.members.map(m => m.pid))).toContain(pid);
+      await writeFile(join(w.repo, "edit.txt"), "changed here");
+      let ended = false;
+      const next = w.sh('echo second > "$HOME/second"', { LIVE_OUTPUT: "1" }).finally(() => { ended = true; });
+      await until("mirror wait", async () => (await Promise.all((await readdir(w.dir)).filter(f => f.startsWith("log.live.")).map(f => readFile(join(w.dir, f), "utf8")))).some(t => t.includes("slots-run mirror-wait ")));
+      expect(ended).toBe(false);
+      expect([await readFile(join(w.mirror, "edit.txt"), "utf8"), await exists(join(w.home, "second"))]).toEqual(["orig", false]);
+      expect((await other.sh("true", { FAKE_HOME: w.home })).status).toBe(0);
+      process.kill(pid, "SIGKILL");
+      expect((await next).status).toBe(0);
+      skew = 3_600_000; await manager.runDue();
+      expect(manager.find(regId!)).toMatchObject({ phase: "clean", membersLeft: 0 });
+    } else await until("writer exit", () => !alive(pid));
+    await until("mirror unlocked", () => lockFree(`${w.mirror}.flock`));
+    const before = await size(join(w.home, "writing")); await sleep(300);
+    expect(await size(join(w.home, "writing"))).toBe(before);
+  } finally { if (pid && alive(pid)) try { process.kill(pid, "SIGKILL"); } catch { /* gone */ } }
+}, 90000);

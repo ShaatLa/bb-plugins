@@ -70,6 +70,10 @@ export async function snapshot(d: HostDeps, input: { regIds: string[]; peerRegId
   const keepPgids = new Set<number>([...wanted.map(p => p.pgid), ...input.pgids]);
   const seedPids = new Set<number>(wanted.map(p => p.leaderPid));
   const kept = new Set<number>();
+  // Processes a canceled run's supervisor listed: found by identity, for their parent may be gone.
+  const survivors = wanted.flatMap(p => p.survivors ?? []);
+  const listed = new Set(survivors.flatMap(s => s.members.map(m => `${m.pid} ${m.start}`)));
+  for (const r of all) if (listed.has(`${r.pid} ${r.start}`)) kept.add(r.pid);
   // The run's groups, everything descending from them and the whole group of each descendant (not the host's own).
   for (let again = true, round = 0; again && round < 8; round++) {
     again = false;
@@ -84,7 +88,7 @@ export async function snapshot(d: HostDeps, input: { regIds: string[]; peerRegId
   const ok = rows.length <= ROW_CAP;
   let cwdKnown = false;
   if (ok) {
-    const groups = new Set<number>([...wanted.map(p => p.pgid), ...input.pgids]);
+    const groups = new Set<number>([...wanted.map(p => p.pgid), ...input.pgids, ...survivors.map(s => s.pgid)]);
     const target = rows.filter(r => groups.has(r.pgid)).slice(0, CWD_CAP);
     try {
       if (target.length && d.platform === "darwin") {

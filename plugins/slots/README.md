@@ -367,7 +367,9 @@ per-run `avoidable-local` event is off by default and can be added to
 
 Add `--git` when a remote command reads Git HEAD, status or diffs against HEAD.
 
-A remote command has no interactive terminal. `GIT_PAGER=cat` and `PAGER=cat` are defaults when those variables are unset. A command that requests a terminal anyway, such as a prompt, editor or its own pager, can still stop; the runner does not end it automatically. On the remote machine, find the stopped process group with `ps` (state `T`) and send SIGKILL to the group, for example `kill -KILL -- -<pgid>`. The run then returns its files, releases the mirror and closes the lease with a signal-derived exit status.
+A remote command has no interactive terminal. `GIT_PAGER=cat` and `PAGER=cat` are defaults when those variables are unset. A command that requests a terminal anyway, such as a prompt, editor or its own pager, can still stop; the runner does not end it automatically. On the remote machine, find the stopped process group with `ps` (state `T`) and send SIGKILL to the group, for example `kill -KILL -- -<pgid>`. The group is that of the run's supervisor, which ends with it. The run then returns its files, releases the mirror and closes the lease with a signal-derived exit status.
+
+Canceling a remote run, or losing its runner, ends every process of its command, also background ones and those in groups of their own. A supervisor on that machine, outside the runner's group, lists them before passing the signal on, sends KILL after 3 seconds and holds the mirror until the last one is gone, so the next run of the worktree on that machine waits (`waiting for the work mirror`). While the process table (`ps`) cannot be read, it signals nothing, keeps the mirror and reads again. A process that left the run's group and lost its parent before the cancel cannot be attributed to the run.
 
 While a remote run starts, do not write non-ignored files in the worktree. Keep temporary results in an ignored folder or outside the worktree. If the worktree changes during copying, the wrapper retries twice, then stops before upload. The mirror honors committed `.gitignore`, `.git/info/exclude`, and global excludes. Git verification names the failed check and prints differing status paths to stderr.
 The mirror receives a detached checkout with all history reachable from `HEAD`
@@ -821,7 +823,7 @@ Status views return the newest 15 non-gate audit events, ordered by time and seq
 - The copy has a bound of 10 minutes. The markers are removed only when at least 30 seconds of it are left, otherwise the command refuses with `timeout-risk` (the backup is complete; run it again). More than 50 markers of one key are refused before any copy (`too-many-markers`; recover by hand). If the command still times out, or is killed between two removals, it says that the backup folder may be partial (a folder holding a `PARTIAL` file is not complete) and that markers may be partly removed: every marker that is gone has a verified backup. Run the dry run again to see what is left, then the command.
 - A machine whose Slots is older than this command answers that it runs an older Slots, and nothing is changed.
 
-*What "no writer is left" means.* The runner starts the command with the mirror lock closed, so a held lock proves only that a runner is alive, not that the command has stopped, and an interrupted run can leave a process that still writes. The check is evidence, not proof: the newest change time (`ctime`, which a user cannot set back, unlike the modification time) of the mirror, its folders, the result folders and the markers is read before the files are listed and hashed, after that, and again 5 seconds later (to the fraction of a second), must be the same every time, and must be at least 120 seconds old, so a write to a file that was already read cannot slip past a long scan; a listing of the processes of this user (`lsof`) must show no open file or working directory in the mirror or a result folder, and a missing, empty, header-only or unparsable answer, or an exit status other than 0 or 1, counts as "cannot tell" and refuses (the listing is read as a stream, so its size is no limit); a run that never stamped its end must have a marker older than 2 hours. **Residual risk:** a descendant of the interrupted run that has left the mirror as its working directory and keeps no file open between writes is caught only by the quiet period. When in doubt, stop the run's processes on that machine first.
+*What "no writer is left" means.* The runner starts the command with the mirror lock closed; its supervisor holds the lock, also after a cancel while a process it listed lives. A free lock still does not prove that nothing writes: a run that ended normally, an older wrapper or a killed supervisor can leave a process that does. The check is evidence, not proof: the newest change time (`ctime`, which a user cannot set back, unlike the modification time) of the mirror, its folders, the result folders and the markers is read before the files are listed and hashed, after that, and again 5 seconds later (to the fraction of a second), must be the same every time, and must be at least 120 seconds old, so a write to a file that was already read cannot slip past a long scan; a listing of the processes of this user (`lsof`) must show no open file or working directory in the mirror or a result folder, and a missing, empty, header-only or unparsable answer, or an exit status other than 0 or 1, counts as "cannot tell" and refuses (the listing is read as a stream, so its size is no limit); a run that never stamped its end must have a marker older than 2 hours. **Residual risk:** a descendant of the interrupted run that has left the mirror as its working directory and keeps no file open between writes is caught only by the quiet period. When in doubt, stop the run's processes on that machine first.
 
 *By hand.* When the command refuses with `too-large` or `no-baseline`, on the other machine: confirm that every writer has stopped, copy what you need from `~/.bb-slots/work/<key>` and from `~/.bb-slots/returns/<term>` (the marker's `attempt=` line names the term) into a private folder, compare, and only then remove `~/.bb-slots/work/<key>.unreturned.<nonce>`.
 
@@ -884,15 +886,17 @@ The refresh uses a current proof when available, otherwise a cached proof or rec
 
 `slots-run` asks Slots for a one-time registration id for its use (`bb slots run register --use <id>`). A run on another
 machine names that machine (`--host`), and Slots accepts it only if it is the machine of the use's lease and a host Slots
-leases on. The command then starts through a launcher (the runner's own `perl` on the remote machine, the wrapper's on this
-one) as the leader of its own process group, and the launcher first writes a small proof file on the machine that runs it
+leases on. The command then starts through a supervisor (the runner's own `perl` on the remote machine, the wrapper's on this
+one) that leads a process group of its own and runs the command as its child, and that first writes a small proof file on the
+machine that runs it
 (`~/.bb-slots/runs/<id>.json`: uid, leader pid and start time, group id, launcher pid and start time, all start times in UTC;
 no cwd, environment or arguments). One use has one registration; asking again returns the same one. Anything that stops the registration (an older Slots, the sweep off, an unsupported or unavailable machine, a
 refused or failed call, a proof that cannot be written) leaves the command running exactly as before; it is just never
 reported. Placement, the command's exit status and the signals it receives do not depend on a registration. A local command
-run from a terminal (stdin is a tty) is not given a group and is not registered. On this machine the launcher is a small
-supervisor that leads the group and runs the command as its child; it passes on the command's exit status or the signal that
-ended it, and the wrapper's HUP, INT and TERM reach the whole group as before. A registered command never outlives its
+run from a terminal (stdin is a tty) is not given a group and is not registered. The supervisor passes on the command's exit
+status or the signal that ended it. On another machine a cancel is handled as described above, and the proof then also lists the
+processes outside the supervisor's group (pid and start time, by group), so that a survivor is reported even when its parent is
+gone. On this machine the wrapper's HUP, INT and TERM reach the whole group as before. A registered command never outlives its
 wrapper: if the wrapper is killed outright (for example a SIGKILL to its own process group, which does not reach the
 command's group) the supervisor notices within about a second, sends TERM to its group and KILL three seconds later. It
 signals only the group it leads, and a wrapper that is already gone when the supervisor starts means the command is never
@@ -929,7 +933,8 @@ counted only if it was recorded while its parent was alive. A live thread gets o
 `orphanMode` is `report` (default) or `off` (no registrations or checks). Decisions are audited as `orphan` events (host,
 thread, bounded identifiers, stage, result; 14 days, `bb slots log`).
 
-What the report can and cannot see. It sees the registered group (the command's own process group), and a descendant that
+What the report can and cannot see. It sees the registered group (that of the run's supervisor), the processes a canceled remote
+run listed in its proof, and a descendant that
 moved into another group (setsid, setpgrp) only if a check recorded that group while its parent was still alive in the
 same process snapshot; it is then reported with the run. A descendant that left the group and was never recorded, a process
 reparented to init before any check, and any process without a registration (a manual worktree, spill folders) never

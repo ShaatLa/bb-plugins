@@ -230,8 +230,8 @@ it("runs two runs from one worktree one after the other and releases the lock wh
   const b = w.start(`echo b-start >> "${mark}"`);
   await Promise.all([exited(a), exited(b)]);
   expect((await readFile(mark, "utf8")).trim().split("\n")).toEqual(["a-start", "a-end", "b-start"]);
-  // A runner killed with SIGKILL and a daemon left by its command do not hold the lock.
-  const c = w.start(`echo $PPID > "${w.dir}/runner"; echo $$ > "${w.dir}/cmd"; (sleep 30 & echo $! > "${w.dir}/daemon"); sleep 30`);
+  // A runner killed with SIGKILL takes its command and the daemon it left along, and the lock is free.
+  const c = w.start(`ps -o ppid= -p $PPID > "${w.dir}/runner"; echo $$ > "${w.dir}/cmd"; (sleep 30 & echo $! > "${w.dir}/daemon"); sleep 30`);
   await waitFor(join(w.dir, "daemon"));
   process.kill(Number((await readFile(join(w.dir, "runner"), "utf8")).trim()), "SIGKILL");
   await exited(c);
@@ -257,9 +257,10 @@ it("forwards an interrupt to the command's process group and returns nothing", a
   await waitFor(ready); process.kill(-c.pid!, "SIGTERM");
   expect(await exited(c)).toBe(130);
   await waitFor(got);
-  for (let i = 0; i < 500 && !(await returnFiles(w)).some(f => f.endsWith("/ret.meta")); i++) await sleep(10); // the runner outlives the wrapper
-  expect((await returnFiles(w)).some(f => f.endsWith("/ret.meta"))).toBe(true); expect(await exists(join(w.repo, "partial.txt"))).toBe(false);
   const next = await w.sh("echo free"); expect(next.stdout).toMatch(/free\n$/); // the lock is released
+  expect((await returnFiles(w)).some(f => f.endsWith("/ret.meta"))).toBe(false);
+  expect((await readdir(join(w.home, ".bb-slots", "work"))).some(f => f.startsWith(`${w.key}.unreturned.`))).toBe(true);
+  expect(await exists(join(w.repo, "partial.txt"))).toBe(false);
 }, 60000);
 
 it("tells acquire why a heavy run stays local", async () => {

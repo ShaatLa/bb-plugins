@@ -44,6 +44,13 @@ describe("process table", () => {
     expect(snap.selfChain).toEqual([9002, 9001, 9000]);
     expect(snap.proofs.map(p => p.regId)).toEqual([REG]);
   });
+  it("keeps the survivors a canceled run's supervisor listed, by identity and with their groups, though their parent is gone", async () => {
+    const survivors = [{ pgid: 500, members: [{ pid: 500, start: L(30) }] }, { pgid: 600, members: [{ pid: 600, start: L(40) }] }];
+    const h = await host([...base, [500, 1, 500, L(30)], [501, 500, 500, L(31)], [600, 1, 600, L(32)]], [{ survivors }]);
+    const snap = await snapshot(h.deps, ask());
+    expect(snap.rows.map(r => r.pid).sort((a, b) => a - b)).toEqual([50, 100, 101, 500, 501, 9000, 9001, 9002]);
+    expect(snap.proofs[0]!.survivors).toEqual(survivors);
+  });
   it("is incomplete when ps fails", async () => {
     const h = await host(base, [{}]); h.deps.exec = async () => { throw new Error("ps failed"); };
     expect(await snapshot(h.deps, ask())).toMatchObject({ complete: false, rows: [] });
