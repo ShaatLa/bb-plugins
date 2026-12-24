@@ -7,6 +7,113 @@ type PluginDatabase = ReturnType<BbPluginApi["storage"]["database"]>;
 type Log = (message: string) => void;
 type Migration = string | ((db: PluginDatabase, log: Log) => void);
 
+/**
+ * What delivery reports read after the source is gone: the last role of each session on a card, and who managed each tracker.
+ * Triggers keep the roles, because not every removal of a link goes through the store (card close, archive import).
+ */
+export function deliveryHistoryTables(db: PluginDatabase): void {
+  db.exec(`
+    CREATE TABLE task_session_roles (
+      task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      thread_id TEXT NOT NULL,
+      role TEXT NOT NULL,
+      saved_at TEXT NOT NULL,
+      PRIMARY KEY (task_id, thread_id)
+    );
+    CREATE TRIGGER task_session_roles_link_deleted AFTER DELETE ON task_threads
+    WHEN OLD.role IS NOT NULL AND EXISTS (SELECT 1 FROM tasks WHERE id = OLD.task_id) BEGIN
+      INSERT INTO task_session_roles (task_id, thread_id, role, saved_at) VALUES (OLD.task_id, OLD.thread_id, OLD.role, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+      ON CONFLICT (task_id, thread_id) DO UPDATE SET role = excluded.role, saved_at = excluded.saved_at;
+    END;
+    -- A role leaves a link when it is cleared, or when an import gives the link to another card or session.
+    CREATE TRIGGER task_session_roles_link_changed AFTER UPDATE OF role, task_id, thread_id ON task_threads
+    WHEN OLD.role IS NOT NULL AND (NEW.role IS NULL OR NEW.task_id <> OLD.task_id OR NEW.thread_id <> OLD.thread_id) BEGIN
+      INSERT INTO task_session_roles (task_id, thread_id, role, saved_at) VALUES (OLD.task_id, OLD.thread_id, OLD.role, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+      ON CONFLICT (task_id, thread_id) DO UPDATE SET role = excluded.role, saved_at = excluded.saved_at;
+    END;
+    CREATE TRIGGER task_session_roles_retired AFTER INSERT ON task_retired_leads BEGIN
+      INSERT INTO task_session_roles (task_id, thread_id, role, saved_at) VALUES (NEW.task_id, NEW.thread_id, 'lead', NEW.retired_at)
+      ON CONFLICT (task_id, thread_id) DO UPDATE SET role = excluded.role, saved_at = excluded.saved_at WHERE julianday(excluded.saved_at) > julianday(task_session_roles.saved_at);
+    END;
+    CREATE TRIGGER task_session_roles_retired_again AFTER UPDATE ON task_retired_leads BEGIN
+      INSERT INTO task_session_roles (task_id, thread_id, role, saved_at) VALUES (NEW.task_id, NEW.thread_id, 'lead', NEW.retired_at)
+      ON CONFLICT (task_id, thread_id) DO UPDATE SET role = excluded.role, saved_at = excluded.saved_at WHERE julianday(excluded.saved_at) > julianday(task_session_roles.saved_at);
+    END;
+    INSERT INTO task_session_roles (task_id, thread_id, role, saved_at)
+      SELECT task_id, thread_id, 'lead', retired_at FROM task_retired_leads;
+    INSERT INTO task_session_roles (task_id, thread_id, role, saved_at)
+      SELECT task_id, thread_id, role, captured_at FROM task_role_restorations WHERE true
+      ON CONFLICT (task_id, thread_id) DO UPDATE SET role = excluded.role, saved_at = excluded.saved_at WHERE julianday(excluded.saved_at) >= julianday(task_session_roles.saved_at);
+
+    CREATE TABLE manager_history (
+      id INTEGER PRIMARY KEY,
+      tracker_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      thread_id TEXT,
+      candidates TEXT,
+      started_at TEXT,
+      ended_at TEXT
+    );
+    CREATE UNIQUE INDEX manager_history_open ON manager_history(tracker_id) WHERE ended_at IS NULL;
+  `);
+  moveManagerHistory(db);
+}
+
+/** A recorded change of manager. */
+type Handover = { at: string; from: string | null; to: string | null; revision: number };
+/** A null `from` is an unknown start; a null `thread` is a stretch whose manager is not known, with the sessions the records name in `candidates`. */
+type Stretch = { thread: string | null; candidates: string[] | null; from: string | null; to: string | null };
+
+/** The stretches that the recorded handovers of one tracker prove. Every manager write adds 1 to the revision, so a jump is an unrecorded change. */
+function managerStretches(handovers: Handover[]): Stretch[] {
+  const stretches: Stretch[] = [];
+  let open: Stretch | undefined;
+  let previous: Handover | undefined;
+  const start = (thread: string, from: string | null) => stretches.push(open = { thread, candidates: null, from, to: null });
+  for (const handover of handovers.sort((a, b) => a.revision - b.revision)) {
+    if (!previous) {
+      if (handover.from !== null) start(handover.from, null);
+    } else if (handover.revision - previous.revision > 1 || handover.from !== (open?.thread ?? null)) {
+      const candidates = [...new Set([open?.thread, handover.from])].filter((id): id is string => !!id);
+      if (open) {
+        if (open.from === previous.at) stretches.splice(stretches.indexOf(open), 1);
+        else open.to = previous.at;
+        open = undefined;
+      }
+      if (candidates.length) stretches.push({ thread: null, candidates, from: previous.at, to: handover.at });
+    }
+    if (handover.to !== (open?.thread ?? null)) {
+      if (open) open.to = handover.at;
+      open = undefined;
+      if (handover.to !== null) start(handover.to, handover.at);
+    }
+    previous = handover;
+  }
+  return stretches;
+}
+
+/** Past managers, from the current assignment and the claims with their reverts. */
+function moveManagerHistory(db: PluginDatabase): void {
+  const claims = db.prepare<[string], { claimed_at: string; previous_manager: string | null; manager: string; revision: number; reverted_at: string | null; revert_revision: number | null }>(
+    "SELECT claimed_at, previous_manager, manager, revision, reverted_at, revert_revision FROM attention_manager_claims WHERE tracker_id = ?",
+  );
+  const insert = db.prepare("INSERT INTO manager_history (tracker_id, thread_id, candidates, started_at, ended_at) VALUES (?, ?, ?, ?, ?)");
+  const rows = db.prepare<[], { tracker_id: string; manager: string | null; previous: string | null; changed_at: string | null; revision: number }>(
+    "SELECT tracker_id, manager, previous, changed_at, revision FROM attention_manager",
+  ).all();
+  for (const row of rows) {
+    const handovers = claims.all(row.tracker_id).flatMap((claim): Handover[] => [
+      { at: claim.claimed_at, from: claim.previous_manager, to: claim.manager, revision: claim.revision },
+      ...(claim.reverted_at === null ? [] : [{ at: claim.reverted_at, from: claim.manager, to: claim.previous_manager, revision: claim.revert_revision! }]),
+    ]);
+    if (row.changed_at !== null && !handovers.some((handover) => handover.revision === row.revision))
+      handovers.push({ at: row.changed_at, from: row.previous, to: row.manager, revision: row.revision });
+    const stretches = handovers.length ? managerStretches(handovers)
+      : row.manager === null ? [] : [{ thread: row.manager, candidates: null, from: null, to: null }];
+    for (const { thread, candidates, from, to } of stretches)
+      insert.run(row.tracker_id, thread, candidates && JSON.stringify(candidates), from, to);
+  }
+}
+
 /** Appended migrations start at version 143; the baseline is immutable. */
 export const MIGRATIONS: readonly Migration[] = [
   `CREATE TABLE report_type_guidance (project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, kind TEXT NOT NULL, sender TEXT, action TEXT, sender_set INTEGER NOT NULL DEFAULT 0, action_set INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(project_id,kind));`,
@@ -148,6 +255,7 @@ export const MIGRATIONS: readonly Migration[] = [
      INSERT INTO task_queue_revisions SELECT NEW.project_id, 1 WHERE NEW.project_id<>OLD.project_id ON CONFLICT(project_id) DO UPDATE SET revision=revision+1;
    END;`,
   `CREATE INDEX idx_active_card_audit_path_dedupe ON active_card_audit(path, dedupe, id);`,
+  deliveryHistoryTables,
 ];
 
 /** Initialize a fresh database or open one already upgraded through 0.229.1. */

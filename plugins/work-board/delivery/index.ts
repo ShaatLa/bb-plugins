@@ -147,14 +147,13 @@ function details(db: Db, page: History[]): Card[] {
   const spansByTask = group(spans, (span) => span.taskId);
   const unsureByTask = group(unsure, (pair) => pair.taskId);
   const roles = new Map<string, Map<string, string>>();
-  // Later sources win: a retired lead, then a saved role, then the current link's.
-  for (const row of db.prepare<[string, string, string], { task_id: string; thread_id: string; role: string }>(`
+  // The current link's role wins over the last one saved for reports.
+  for (const row of db.prepare<[string, string], { task_id: string; thread_id: string; role: string }>(`
     SELECT task_id, thread_id, role FROM (
-      SELECT 0 AS rank, task_id, thread_id, 'lead' AS role FROM task_retired_leads WHERE task_id ${onPage}
-      UNION ALL SELECT 1, task_id, thread_id, role FROM task_role_restorations WHERE task_id ${onPage}
-      UNION ALL SELECT 2, task_id, thread_id, role FROM task_threads WHERE task_id ${onPage} AND role IS NOT NULL
+      SELECT 0 AS rank, task_id, thread_id, role FROM task_session_roles WHERE task_id ${onPage}
+      UNION ALL SELECT 1, task_id, thread_id, role FROM task_threads WHERE task_id ${onPage} AND role IS NOT NULL
     ) ORDER BY rank
-  `).all(ids, ids, ids)) roles.set(row.task_id, (roles.get(row.task_id) ?? new Map<string, string>()).set(row.thread_id, row.role));
+  `).all(ids, ids)) roles.set(row.task_id, (roles.get(row.task_id) ?? new Map<string, string>()).set(row.thread_id, row.role));
 
   const code = db.prepare<[string], { id: string; task_id: string; created_at: string; evidence: string }>(
     `SELECT id, task_id, created_at, evidence FROM comments WHERE task_id ${onPage} AND evidence IS NOT NULL`,
@@ -219,7 +218,22 @@ function details(db: Db, page: History[]): Card[] {
   });
 }
 
-/** Cards closed or in work in the period, with their statuses, sessions, review verdicts and PRs. Reads only. */
+/** The managers of these trackers whose time overlaps the period, whole and oldest first. */
+function managerHistory(db: Db, projectIds: string, from: number, to: number): Output["managers"] {
+  return db.prepare<[string], { tracker_id: string; thread_id: string | null; candidates: string | null; started_at: string | null; ended_at: string | null }>(
+    "SELECT tracker_id, thread_id, candidates, started_at, ended_at FROM manager_history WHERE tracker_id IN (SELECT value FROM json_each(?)) ORDER BY id",
+  ).all(projectIds)
+    .filter((row) => (row.started_at === null || Date.parse(row.started_at) < to) && (row.ended_at === null || Date.parse(row.ended_at) > from))
+    .map((row) => ({
+      trackerId: row.tracker_id,
+      threadId: row.thread_id,
+      ...(row.candidates === null ? {} : { candidates: JSON.parse(row.candidates) as string[] }),
+      from: row.started_at,
+      to: row.ended_at,
+    }));
+}
+
+/** Cards closed or in work in the period, with their statuses, sessions, review verdicts and PRs, and the trackers' managers. Reads only. */
 export function deliveryHistory(db: Db, store: TasksStore, input: Input): Output {
   const own = store.getProject(input.projectId);
   const projects = own ? [own] : store.listProjects().filter((project) => project.linkedBbProjectId === input.projectId);
@@ -267,5 +281,5 @@ export function deliveryHistory(db: Db, store: TasksStore, input: Input): Output
     if (found.length > limit) break;
   }
   const page = found.slice(0, limit);
-  return { cards: details(db, page), nextCursor: found.length > limit ? page.at(-1)!.card.id : null };
+  return { cards: details(db, page), managers: managerHistory(db, projectIds, from, to), nextCursor: found.length > limit ? page.at(-1)!.card.id : null };
 }

@@ -41,6 +41,11 @@ function writeManager(db: Database, trackerId: string, manager: string | null, b
   db.prepare(`INSERT INTO attention_manager(tracker_id, manager, changed_at, previous, revision) VALUES (?, ?, ?, ?, ?)
     ON CONFLICT(tracker_id) DO UPDATE SET manager=excluded.manager, changed_at=excluded.changed_at, previous=excluded.previous, revision=excluded.revision`)
     .run(trackerId, manager, at, before?.manager ?? null, revision);
+  // The history delivery reports read: the same manager chosen again keeps its interval.
+  if (manager !== before?.manager) {
+    db.prepare("UPDATE manager_history SET ended_at=? WHERE tracker_id=? AND ended_at IS NULL").run(at, trackerId);
+    if (manager !== null) db.prepare("INSERT INTO manager_history(tracker_id, thread_id, started_at) VALUES (?, ?, ?)").run(trackerId, manager, at);
+  }
   return revision;
 }
 

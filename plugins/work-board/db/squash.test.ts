@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
+import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import Database from "better-sqlite3";
 import { describe, expect, it } from "vitest";
 import { BASELINE_SQL, BASELINE_VERSION } from "./baseline";
-import { initializeTasksSchema, MIGRATIONS } from "./schema";
+import { createStore } from "../api";
+import { deliveryHistoryTables, initializeTasksSchema, MIGRATIONS } from "./schema";
 
 const open = (db: Database.Database) => initializeTasksSchema(db as never);
 const versions = (db: Database.Database) => db.prepare("SELECT * FROM schema_version ORDER BY version").all();
@@ -106,5 +108,81 @@ describe("squashed schema", () => {
     expect(() => initializeTasksSchema(wrapper as never)).toThrow("injected failure");
     expect(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").all()).toEqual([]);
     db.close();
+  });
+});
+
+describe("delivery history migration", () => {
+  /** A database as the release before this migration left it, filled by `seed`, then upgraded. */
+  async function upgraded(seed: (store: ReturnType<typeof createStore>, db: Database.Database) => void) {
+    const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+    const db = bb.storage.database();
+    const migrations = MIGRATIONS as Array<(typeof MIGRATIONS)[number]>;
+    const later = migrations.splice(migrations.indexOf(deliveryHistoryTables));
+    let store: ReturnType<typeof createStore>;
+    try {
+      store = createStore(bb);
+      seed(store, db as never);
+    } finally { migrations.push(...later); }
+    open(db as never);
+    return { db, store, harness };
+  }
+
+  it("fills the saved roles from retired leads and archived sessions", async () => {
+    let taskId = "";
+    const link = (store: ReturnType<typeof createStore>, threadId: string) => store.tasks.upsertTaskThread({ taskId, threadId, presetName: "Attached", title: threadId, liveStatus: "idle" });
+    const f = await upgraded((store, db) => {
+      const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
+      taskId = store.tasks.createTask({ projectId: project.id, title: "Work" }).id;
+      for (const [threadId, role, reason] of [["thr_lead", "lead", "released"], ["thr_reviewer", "review", "archived"]] as const) {
+        const { id } = link(store, threadId);
+        db.prepare("UPDATE task_threads SET role = ? WHERE id = ?").run(role, id);
+        store.tasks.retireTaskThread(id, reason);
+      }
+      // Both records name one session; the archived role is half a second later, written with another precision.
+      db.prepare("INSERT INTO task_retired_leads (id, task_id, thread_id, preset_name, title, attached_at, retired_at, reason) VALUES ('retired', ?, 'thr_both', 'Attached', 'Both', ?, '2026-10-11T12:00:00Z', 'released')").run(taskId, "2026-10-11T11:00:00Z");
+      db.prepare("INSERT INTO task_role_restorations (task_id, thread_id, role, captured_at, episode, project_id) VALUES (?, 'thr_both', 'executor', '2026-10-11T12:00:00.500Z', 'episode', 'project')").run(taskId);
+    });
+    f.store.tasks.deleteTaskThread(link(f.store, "thr_lead").id);
+    expect(f.db.prepare("SELECT thread_id, role FROM task_session_roles ORDER BY thread_id").all()).toEqual([
+      { thread_id: "thr_both", role: "executor" }, { thread_id: "thr_lead", role: "lead" }, { thread_id: "thr_reviewer", role: "review" },
+    ]);
+    await f.harness.dispose();
+  });
+
+  it("moves the past managers that the records prove", async () => {
+    const at = (hour: number) => `2026-10-11T${hour}:00:00.000Z`;
+    const trackers: Record<string, string> = {};
+    type Row = [manager: string | null, previous: string | null, changedAt: string | null, revision: number];
+    type Claim = [previous: string | null, manager: string, claimedAt: string, revision: number, revertedAt?: string, revertRevision?: number];
+    const cases: Record<string, { row: Row; claims: Claim[] }> = {
+      CLM: { row: ["thr_a", null, at(10), 1], claims: [[null, "thr_a", at(10), 1]] },
+      REV: { row: ["thr_old", "thr_b", at(11), 2], claims: [["thr_old", "thr_b", at(10), 1, at(11), 2]] },
+      SET: { row: ["thr_c", "thr_a", at(11), 2], claims: [[null, "thr_a", at(10), 1]] },
+      RPT: { row: ["thr_a", "thr_a", at(11), 2], claims: [[null, "thr_a", at(10), 1]] },
+      OLD: { row: ["thr_x", null, null, 0], claims: [] },
+      OFF: { row: [null, "thr_x", at(10), 1], claims: [] },
+      GAP: { row: ["thr_c", "thr_b", at(12), 3], claims: [[null, "thr_a", at(10), 1]] },
+    };
+    const f = await upgraded((store, db) => {
+      for (const [prefix, { row, claims }] of Object.entries(cases)) {
+        const id = trackers[prefix] = store.tasks.createProject({ name: prefix, prefix, color: "blue" }).id;
+        db.prepare("INSERT INTO attention_manager (tracker_id, manager, previous, changed_at, revision) VALUES (?, ?, ?, ?, ?)").run(id, ...row);
+        for (const [previous, manager, claimedAt, revision, revertedAt, revertRevision] of claims)
+          db.prepare(`INSERT INTO attention_manager_claims (id, tracker_id, bb_project_id, actor, previous_manager, manager, cause, claimed_at, revision, reverted_at, revert_revision)
+            VALUES (?, ?, 'proj_example', ?, ?, ?, 'none', ?, ?, ?, ?)`).run(`${prefix}-${revision}`, id, manager, previous, manager, claimedAt, revision, revertedAt ?? null, revertRevision ?? null);
+      }
+    });
+    const history = (prefix: string) => f.db.prepare<[string], { thread_id: string | null; candidates: string | null; started_at: string | null; ended_at: string | null }>(
+      "SELECT thread_id, candidates, started_at, ended_at FROM manager_history WHERE tracker_id = ? ORDER BY id",
+    ).all(trackers[prefix]!).map((row) => [row.thread_id ?? JSON.parse(row.candidates!), row.started_at, row.ended_at]);
+
+    expect(history("CLM")).toEqual([["thr_a", at(10), null]]);
+    expect(history("REV")).toEqual([["thr_old", null, at(10)], ["thr_b", at(10), at(11)], ["thr_old", at(11), null]]);
+    expect(history("SET")).toEqual([["thr_a", at(10), at(11)], ["thr_c", at(11), null]]);
+    expect(history("RPT")).toEqual([["thr_a", at(10), null]]);
+    expect(history("OLD")).toEqual([["thr_x", null, null]]);
+    expect(history("OFF")).toEqual([["thr_x", null, at(10)]]);
+    expect(history("GAP")).toEqual([[["thr_a", "thr_b"], at(10), at(12)], ["thr_c", at(12), null]]);
+    await f.harness.dispose();
   });
 });

@@ -92,7 +92,15 @@ export const publicRpcContract = defineRpcContract({
       })
       .strict()
       .refine((input) => Date.parse(input.from) < Date.parse(input.to), "from must be before to"),
-    output: z.object({ cards: z.array(deliveryCard), nextCursor: z.string().nullable() }),
+    output: z.object({
+      cards: z.array(deliveryCard),
+      /**
+       * Who managed the requested trackers in the period, each tracker's rows oldest first, the same on every page. Null `from`: the start is not known;
+       * null `to`: still the manager. Null `threadId`: the manager is not known; `candidates` are the sessions the available records name, and others may have managed.
+       */
+      managers: z.array(z.object({ trackerId: z.string(), threadId: z.string().nullable(), candidates: z.array(z.string()).optional(), from: z.string().nullable(), to: z.string().nullable() })),
+      nextCursor: z.string().nullable(),
+    }),
   },
   threadBoard: {
     input: z.object({ threadId: z.string().regex(/^thr_[A-Za-z0-9_-]+$/) }),

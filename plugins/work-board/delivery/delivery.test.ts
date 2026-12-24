@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createPlanReviewFlow, createStore, registerTasksApi } from "../api";
 import { archiveTaskSchema } from "../archive/contract";
 import { captureProject, restoreProject } from "../archive/storage";
+import { assignManager } from "../attention/manager-claim";
 import { closureFixture } from "../closure/fixture";
 import { taskCostSpans } from "../costs";
 import { createPlanStore } from "../plans/store";
@@ -401,16 +402,135 @@ describe("delivery history", () => {
     const archived = f.attach(task.id, "thr_archived", t(11, 10), "review");
     const lead = f.attach(task.id, "thr_lead", t(11, 11), "lead");
     const manual = f.attach(task.id, "thr_manual", t(11, 12), "executor");
+    const released = f.attach(task.id, "thr_released", t(11, 12), "critic");
+    f.db.prepare("UPDATE task_threads SET historical_lead = 1 WHERE thread_id = 'thr_lead'").run();
+    // A lead made by hand from a parent fallback: closing the card deletes its link in the database, past the store.
+    f.attach(task.id, "thr_parent", t(11, 12), "lead");
+    f.db.prepare("UPDATE task_threads SET preset_name = 'Parent thread' WHERE thread_id = 'thr_parent'").run();
     f.detach(archived, t(11, 13), "archived");
     f.detach(lead, t(11, 14), "released");
     f.detach(manual, t(11, 15), "manual");
+    f.detach(released, t(11, 15), "released");
     f.move(task.id, "done", t(11, 16));
+    expect(f.store.tasks.listTaskThreads(task.id)).toEqual([]);
     f.db.prepare("UPDATE tasks SET archived_at = ? WHERE id = ?").run(t(11, 17), task.id);
 
     const card = await f.one(task.id);
     expect(card.archived).toBe(true);
-    expect(card.sessions.map((session) => [session.threadId, session.role])).toEqual([["thr_archived", "review"], ["thr_lead", "lead"], ["thr_manual", null]]);
-    expect(card.gaps).toContain("role_unknown");
+    expect(Object.fromEntries(card.sessions.map((session) => [session.threadId, session.role]))).toEqual({
+      thr_archived: "review", thr_lead: "lead", thr_manual: "executor", thr_released: "critic", thr_parent: "lead",
+    });
+    expect(card.gaps).not.toContain("role_unknown");
+  });
+
+  it("keeps the last role of a session, through a reattachment and a cleared role", async () => {
+    at(t(11, 9));
+    const f = await closureFixture();
+    disposers.push(() => f.harness.dispose());
+    const task = f.card("Work");
+    const link = () => f.link(task, "thr_worker", { origin: "manual", spawned: false });
+    const setRole = (role: string) => f.bb.storage.database().prepare("UPDATE task_threads SET role = ? WHERE thread_id = 'thr_worker'").run(role);
+    const detach = () => f.store.tasks.deleteTaskThread(f.store.tasks.getTaskThreadByThreadId(task.id, "thr_worker")!.id);
+    const role = () => deliveryHistory(f.bb.storage.database(), f.store.tasks, { projectId: "proj_example", from: FROM, to: TO }).cards[0]!.sessions.find((session) => session.threadId === "thr_worker")!.role;
+    f.world.threads.set("thr_worker", {});
+    link();
+    setRole("planner");
+    detach();
+    link();
+    setRole("executor");
+    at(t(11, 13));
+    await f.harness.callRpc("updateTaskThreadRole", { taskId: task.id, threadId: "thr_worker", role: null, expected: { role: "executor", historicalLead: false } });
+    expect(f.store.tasks.getTaskThreadByThreadId(task.id, "thr_worker")!.role).toBeNull();
+    expect(role()).toBe("executor");
+    detach();
+    expect(role()).toBe("executor");
+  });
+
+  it("keeps the role of an imported retired lead, unless a newer role is saved", async () => {
+    const f = setup();
+    at(t(11, 9));
+    const task = f.card("in_progress");
+    f.detach(f.attach(task.id, "thr_lead", t(11, 10), "lead"), t(11, 11), "released");
+    const capture = captureProject(f.bb, f.store, f.project.id);
+    const restore = (retiredAt: string) => {
+      const records = capture.records.map((record) => archiveTaskSchema.parse(record));
+      for (const lead of records.flatMap((record) => record.retiredLeads ?? [])) lead.retiredAt = retiredAt;
+      f.db.prepare("DELETE FROM task_retired_leads").run();
+      restoreProject(f.bb, f.store, { manifest: capture.manifest, records }, new Map(), true);
+    };
+    const role = async () => (await f.one(task.id)).sessions.find((session) => session.threadId === "thr_lead")!.role;
+    const reattach = (time: string, as?: string) => f.detach(f.attach(task.id, "thr_lead", time, as), time, "manual");
+
+    f.db.prepare("DELETE FROM task_session_roles").run();
+    restore(t(11, 11));
+    expect(await role()).toBe("lead");
+    const link = f.attach(task.id, "thr_lead", t(11, 12));
+    expect(f.store.tasks.listRetiredLeads(task.id)).toEqual([]);
+    expect(await role()).toBe("lead");
+    f.detach(link, t(11, 13), "manual");
+    expect(await role()).toBe("lead");
+
+    reattach(t(11, 14), "executor");
+    restore("2000-01-01T00:00:00.000Z");
+    expect(f.store.tasks.listRetiredLeads(task.id)).toHaveLength(1);
+    expect(await role()).toBe("executor");
+    restore("2100-01-01T00:00:00.000Z");
+    expect(await role()).toBe("lead");
+
+    // An archive may leave the milliseconds out: times are compared as times, not as text.
+    f.db.prepare("UPDATE task_session_roles SET role = 'executor', saved_at = '2100-01-02T12:00:00.500Z'").run();
+    restore("2100-01-02T12:00:00Z");
+    expect(await role()).toBe("executor");
+    restore("2100-01-02T12:00:01Z");
+    expect(await role()).toBe("lead");
+  });
+
+  it("keeps the role of a session whose link an import gives to another session", async () => {
+    const f = setup();
+    at(t(11, 9));
+    const task = f.card("in_progress");
+    f.attach(task.id, "thr_first", t(11, 10), "planner");
+    const capture = captureProject(f.bb, f.store, f.project.id);
+    const records = capture.records.map((record) => archiveTaskSchema.parse(record));
+    Object.assign(records[0]!.threads[0]!, { threadId: "thr_next", role: "executor" });
+    restoreProject(f.bb, f.store, { manifest: capture.manifest, records }, new Map(), true);
+
+    expect(f.store.tasks.listTaskThreads(task.id).map((link) => [link.threadId, link.role])).toEqual([["thr_next", "executor"]]);
+    expect(Object.fromEntries((await f.one(task.id)).sessions.map((session) => [session.threadId, session.role]))).toEqual({ thr_first: "planner", thr_next: "executor" });
+  });
+
+  it("names the managers of the period, for every board of a bb project", async () => {
+    const f = setup();
+    const second = f.store.tasks.createProject({ name: "Second", prefix: "SEC", color: "blue", linkedBbProjectId: "proj_example" });
+    const appoint = (trackerId: string, manager: string | null, time: string) => {
+      at(time);
+      assignManager(f.bb, trackerId, manager);
+    };
+    appoint(f.project.id, "thr_old", t(2));
+    appoint(f.project.id, "thr_first", t(5));
+    appoint(f.project.id, "thr_second", t(15));
+    appoint(second.id, "thr_other", t(12));
+    appoint(f.project.id, "thr_late", t(25));
+
+    const first = { trackerId: f.project.id, threadId: "thr_first", from: t(5), to: t(15) };
+    const next = { trackerId: f.project.id, threadId: "thr_second", from: t(15), to: t(25) };
+    expect((await f.history()).managers).toEqual([first, next]);
+    expect((await f.history({ projectId: "proj_example" })).managers).toEqual([first, next, { trackerId: second.id, threadId: "thr_other", from: t(12), to: null }]);
+  });
+
+  it("returns a stretch with an unknown manager as such", async () => {
+    const f = setup();
+    const insert = f.db.prepare("INSERT INTO manager_history (tracker_id, thread_id, candidates, started_at, ended_at) VALUES (?, ?, ?, ?, ?)");
+    insert.run(f.project.id, null, JSON.stringify(["thr_a", "thr_b"]), t(11, 10), t(11, 12));
+    insert.run(f.project.id, "thr_c", null, t(11, 12), null);
+    const unknown = { trackerId: f.project.id, threadId: null, candidates: ["thr_a", "thr_b"], from: t(11, 10), to: t(11, 12) };
+    const known = { trackerId: f.project.id, threadId: "thr_c", from: t(11, 12), to: null };
+    const managers = async (from: string, to: string) => (await f.history({ from, to })).managers;
+
+    expect(await managers(t(11, 8), t(11, 10))).toEqual([]);
+    expect(await managers("2026-10-11T11:15:00Z", "2026-10-11T11:45:00Z")).toEqual([unknown]);
+    expect(await managers(t(11, 12), t(11, 14))).toEqual([known]);
+    expect(await managers("2026-10-11T11:30:00Z", "2026-10-11T12:30:00Z")).toEqual([unknown, known]);
   });
 
   it("marks a PR without a current state and leaves an excluded one out", async () => {

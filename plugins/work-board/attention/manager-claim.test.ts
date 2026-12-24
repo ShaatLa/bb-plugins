@@ -74,6 +74,38 @@ it("does not let a pending Oracle bind undo a later Clear", async () => {
   expect(await f.harness.callRpc("getOracleSettings", { projectId: f.tracker.id })).toMatchObject({ bbProjectId: null, threadId: null });
 });
 
+it("records each change of manager once, and keeps the history until the tracker goes", async () => {
+  const f = fixture(null);
+  const history = () => f.db.prepare("SELECT thread_id, started_at, ended_at FROM manager_history ORDER BY id").all();
+  const at = (hour: number) => `2026-10-11T${hour}:00:00.000Z`;
+  const row = (thread_id: string, from: number, to: number | null) => ({ thread_id, started_at: at(from), ended_at: to === null ? null : at(to) });
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    vi.setSystemTime(new Date(at(10)));
+    await f.setManager(OLD);
+    vi.setSystemTime(new Date(at(11)));
+    await f.setManager(OLD);
+    expect(history()).toEqual([row(OLD, 10, null)]);
+    f.read.mockImplementation(async ({ threadId }) => f.thread(threadId, { archivedAt: threadId === OLD ? 1 : null }));
+    vi.setSystemTime(new Date(at(12)));
+    expect(await f.claim()).toMatch(assigned);
+    expect(history()).toEqual([row(OLD, 10, 12), row(NEW, 12, null)]);
+    vi.setSystemTime(new Date(at(13)));
+    await f.revert((f.audit()[0] as { id: string }).id);
+    const reverted = [row(OLD, 10, 12), row(NEW, 12, 13), row(OLD, 13, null)];
+    expect(history()).toEqual(reverted);
+    await f.harness.emitThreadEvent("thread.archived", { thread: f.thread(OLD, { archivedAt: 1 }) as never });
+    expect(history()).toEqual(reverted);
+    vi.setSystemTime(new Date(at(14)));
+    await f.setManager(null);
+    expect(history()).toEqual([row(OLD, 10, 12), row(NEW, 12, 13), row(OLD, 13, 14)]);
+    expect(f.store.tasks.deleteProject(f.tracker.id)).toBe(true);
+    expect(history()).toEqual([]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("keeps Oracle settings out of archives and deletes them with the tracker", () => {
   const f = fixture(null);
   f.db.prepare("INSERT INTO oracle_settings(tracker_id, bb_project_id, thread_id) VALUES (?, ?, ?)").run(f.tracker.id, "proj_example", "thr_oracle");

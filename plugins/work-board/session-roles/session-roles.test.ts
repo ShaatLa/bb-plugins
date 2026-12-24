@@ -139,6 +139,25 @@ describe("session roles", () => {
     await f.harness.dispose();
   });
 
+  it("gives a lead detached by hand neither role nor rights when it is attached again, while delivery keeps the role", async () => {
+    const f = await setup();
+    const id = f.taskId("EXA-1");
+    const assign = (role: string) => f.harness.callAgentTool("work_board_set_card_session_role", { key: "EXA-1", threadId: "thr_target", role }, { threadId: "thr_lead" } as never);
+    await f.call("taskThreadsAttach", { taskId: id, threadId: "thr_lead", role: "lead" }, GATE);
+    await f.call("taskThreadsAttach", { taskId: id, threadId: "thr_target" });
+    expect(text(await assign("scout"))).toBe("thr_target now has role scout on EXA-1");
+
+    await f.call("taskThreadsDetach", { taskId: id, threadId: "thr_lead" });
+    await f.call("taskThreadsAttach", { taskId: id, threadId: "thr_lead" });
+    const denied = await assign("executor");
+    expect(refused(denied)).toBe(true);
+    expect(text(denied)).toContain("Only the current lead can assign a role to another attachment");
+    expect(f.roles("EXA-1")).toEqual([{ thread_id: "thr_lead", role: null }, { thread_id: "thr_target", role: "scout" }]);
+    expect(f.db.prepare("SELECT * FROM task_role_restorations").all()).toEqual([]);
+    const { cards } = await f.call("deliveryHistory", { projectId: f.projectId, from: "2000-01-01T00:00:00Z", to: "2100-01-01T00:00:00Z" });
+    expect(cards.find((card: { key: string }) => card.key === "EXA-1").sessions).toContainEqual(expect.objectContaining({ threadId: "thr_lead", role: "lead" }));
+  });
+
   it("lets several sessions hold the same non-lead role on one card, with one current lead", async () => {
     const f = await setup();
     const taskId = f.taskId("EXA-1");
