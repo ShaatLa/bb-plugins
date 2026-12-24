@@ -45,7 +45,7 @@ export function registerGateCli(bb: BbPluginApi, { start, report, configGet, con
     config: [
       configUsage,
       "Omitting --project uses the current project. Pass it once. Read or change one field at a time.",
-      "Fields: planPartExperimentRole (exact Card-mode executor role, empty to disable), enabled (true|false), method (script|instruction|card), script (repository-relative path), templateFile (clone-relative brief template for card mode), remote (HTTPS or SSH Git remote, empty to use the project remote), branch (Git branch name, empty to use the remote default), instruction (legacy text), instructionFile (clone-relative path with Project Instructions), ttlMinutes (integer 1–60), modelTiers.<tier> (<providerId>/<modelId> listed by bb provider models, empty to remove; read all with config get modelTiers).",
+      "Fields: planPartExperimentRole (exact Card-mode executor role, empty to disable), enabled (true|false), method (script|instruction|card), script (repository-relative path), templateFile (clone-relative brief template for card mode), remote (HTTPS or SSH Git remote, empty to use the project remote), branch (Git branch name, empty to use the remote default), instruction (legacy text), instructionFile (clone-relative path with Project Instructions), ttlMinutes (integer 1–60), modelTiers.<tier> (<providerId>/<modelId> or JSON array of targets listed by bb provider models, empty to remove; read all with config get modelTiers).",
       "Field machine accepts an enrolled machine ID or an unambiguous name. Set it to an empty string to restore normal placement.",
       "Example: bb agent-spawn-gate config set ttlMinutes 15 --project proj_example",
     ].join("\n"),
@@ -111,7 +111,7 @@ export function registerGateCli(bb: BbPluginApi, { start, report, configGet, con
           if (action === "set" && positionals.length === 3) {
             if (key === "enabled" && rawValue !== "true" && rawValue !== "false") throw new Error("Set enabled to true or false");
             if (key === "ttlMinutes" && !/^(?:[1-9]|[1-5][0-9]|60)$/.test(rawValue)) throw new Error("Set ttlMinutes to a whole number from 1 to 60");
-            const value = key === "enabled" ? rawValue === "true" : key === "ttlMinutes" ? Number(rawValue) : rawValue;
+            const value = key === "enabled" ? rawValue === "true" : key === "ttlMinutes" ? Number(rawValue) : key.startsWith("modelTiers.") && rawValue.trimStart().startsWith("[") ? JSON.parse(rawValue) : rawValue;
             return { exitCode: 0, stdout: JSON.stringify(await configSet({ projectId, key, value })) };
           }
           throw new Error(configUsage);

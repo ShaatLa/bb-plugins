@@ -12,7 +12,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from ".
 import { SettingsSection, SettingsWithControl } from "./components/ui/settings-section";
 import { invalidRemote, isBuilderRemote } from "./remote";
 
-type Values = { enabled: boolean; method: "script" | "instruction" | "card"; instruction: string; instructionFile: string; templateFile: string; script: string; remote: string; branch: string; machine: string; ttlMinutes: number; modelTiers?: Record<string, string>; planPartExperimentRole?: string; catalogManagerThreadId?: string };
+type Values = { enabled: boolean; method: "script" | "instruction" | "card"; instruction: string; instructionFile: string; templateFile: string; script: string; remote: string; branch: string; machine: string; ttlMinutes: number; modelTiers?: Record<string, string | string[]>; planPartExperimentRole?: string; catalogManagerThreadId?: string };
 type Project = { id: string; name: string; values: Values };
 
 type LaunchValues = Omit<Values, "enabled">;

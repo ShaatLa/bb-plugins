@@ -56,7 +56,7 @@ it("registers none of the removed staffing, profile or strength surfaces", async
   const registered = h.harness.registrations;
   // The registered inventory is exactly the ordinary surface.
   expect(registered.experimental_publishedRpcMethods.map(entry => entry.method)).toEqual([
-    "settings.read", "settings.write", "config.get", "config.set", "start", "activeCards.capabilities.v1", "activeCards.reconcile.v1",
+    "settings.read", "settings.write", "config.get", "config.set", "tiers.start.v1", "start", "activeCards.capabilities.v1", "activeCards.reconcile.v1",
     "activeCards.operatorClose.v1", "activeCards.operatorCloseGrant.v1", "start.v2", "report", "mint",
   ]);
   expect(registered.agentTools).toEqual([]);
@@ -912,4 +912,72 @@ it("mints and consumes a cardless manager admission through the CLI", async () =
   expect(await h.check({ requestedExecution: { providerId: "codex", model: "example-model" }, input: { text: prompt } })).toEqual({ action: "proceed" });
   expect(h.database().prepare("SELECT COUNT(*) AS count FROM manager_admission_proofs_v1").get()).toEqual({ count: 0 });
   expect(calls.mock.calls.every(([arg]) => ["source.get", "projectManager.v1"].includes(arg.method))).toBe(true);
+});
+
+it("round trips ordered tiers via CLI and RPC and preserves settings on failed validation", async () => {
+  const h = await setup(false);
+  h.harness.sdk.stub("providers.models", async ({ providerId }) => ({ modelLoadError: null, models: [{ id: providerId === "codex" ? "model-a" : "model-b" }] }));
+  const order = ["codex/model-a", "claude-code/model-b"];
+  const result = await h.harness.behavior.runCli(["config", "set", "modelTiers.top", JSON.stringify(order), "--project", PROJECT]);
+  expect(result.exitCode).toBe(0);
+  expect(JSON.parse(result.stdout)).toEqual({ modelTiers: { top: order } });
+  await expect(h.harness.behavior.callRpc("config.set", { projectId: PROJECT, key: "modelTiers.top", value: [order[0], "codex/missing"] })).rejects.toThrow();
+  expect(await h.harness.behavior.callRpc("config.get", { projectId: PROJECT, key: "modelTiers" })).toEqual({ modelTiers: { top: order } });
+  const legacy = await h.harness.behavior.callRpc("settings.write", { projectId: PROJECT, values: { modelTiers: { top: order, simple: order[0] } } });
+  expect(legacy).toMatchObject({ modelTiers: { top: order, simple: order[0] } });
+});
+
+it("discovers a tier in one project and starts a root in another, refusing governed destinations", async () => {
+  const h = await setup(false);
+  h.harness.sdk.stub("providers.models", async () => ({ modelLoadError: null, models: [{ id: "model-a", reasoningDiscovery: "known", supportedReasoningEfforts: [] }] }));
+  const order = ["codex/model-a"];
+  await h.harness.behavior.callRpc("config.set", { projectId: PROJECT, key: "modelTiers.top", value: order });
+  expect(await h.harness.behavior.callRpc("config.get", { projectId: PROJECT, key: "modelTiers" })).toEqual({ modelTiers: { top: order } });
+  h.harness.sdk.stub("projects.get", async () => ({ id: "proj_other", kind: "standard", sources: [{ hostId: "host_example", path: "/example", isDefault: true }] }));
+  h.harness.sdk.stub("projects.branches", async () => ({ checkout: { kind: "branch", headSha: "abc" } }));
+  h.harness.sdk.stub("system.config", async () => ({ primaryHostId: "host_example" }));
+  h.harness.sdk.stub("system.providerStates", async () => ({ providers: [{ providerId: "codex", status: "ready" }] }));
+  const spawn = vi.fn(async () => makeThreadResponse({ id: "thr_result", projectId: "proj_other" }));
+  h.harness.sdk.stub("threads.spawn", spawn);
+  const request = { projectId: "proj_other", tierProjectId: PROJECT, tier: "top", title: "Example", brief: "Example task", permissionMode: "full" };
+  // The form saves every launch field even when only the lifetime changed.
+  await h.harness.behavior.callRpc("settings.write", { projectId: "proj_other", values: {
+    method: "instruction", instruction: "", instructionFile: "", templateFile: "", script: "spawn.py", remote: "", branch: "", machine: "", ttlMinutes: 11,
+  } });
+  let sourceState = "fresh";
+  h.harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "project-instructions" }] }));
+  const calls = vi.fn(async (call: { pluginId: string }) => {
+    if (call.pluginId === "project-instructions") return { configured: true, enabled: true, state: sourceState };
+    throw new Error("quota unavailable");
+  });
+  h.harness.sdk.stub("plugins.callRpc", calls);
+  for (sourceState of ["fresh", "stale"]) {
+    expect(await h.harness.behavior.callRpc("tiers.start.v1", request)).toMatchObject({ outcome: "success", threadId: "thr_result", hostId: "host_example", providerId: "codex", model: "model-a" });
+  }
+  expect(calls.mock.calls.every(([call]) => call.pluginId !== "project-instructions")).toBe(true);
+  for (const values of [
+    { method: "script", instruction: "", instructionFile: "" },
+    { method: "card", instruction: "", instructionFile: "" },
+    { method: "instruction", instruction: "Follow the workflow", instructionFile: "" },
+    { method: "instruction", instruction: "", instructionFile: "launch.md" },
+  ]) {
+    await h.harness.behavior.callRpc("settings.write", { projectId: "proj_other", values });
+    expect(await h.harness.behavior.callRpc("tiers.start.v1", request)).toMatchObject({ outcome: "success", providerId: "codex" });
+  }
+  expect(spawn).toHaveBeenCalledWith(expect.objectContaining({ projectId: "proj_other", permissionMode: "full", environment: { type: "host", hostId: "host_example", workspace: { type: "managed-worktree", baseBranch: { kind: "default" } } } }));
+  spawn.mockClear();
+  await h.harness.behavior.callRpc("config.set", { projectId: "proj_other", key: "enabled", value: true });
+  expect(await h.harness.behavior.callRpc("tiers.start.v1", request)).toMatchObject({ outcome: "refused", reasonCode: "governed_destination" });
+  expect(spawn).not.toHaveBeenCalled();
+});
+
+it("does not enforce an ordered-only map at dispatch", async () => {
+  const h = await setup();
+  h.harness.sdk.stub("providers.models", async () => ({ modelLoadError: null, models: [{ id: "model-a" }, { id: "model-b" }] }));
+  await h.harness.behavior.callRpc("config.set", { projectId: PROJECT, key: "modelTiers.top", value: ["codex/model-a", "codex/model-b"] });
+  const { prompt } = await h.mint();
+  const decision = await h.check({ input: { text: prompt }, requestedExecution: { providerId: "codex", model: "direct-model", reasoningLevel: null, serviceTier: null, permissionMode: null } });
+  expect(decision.action).toBe("proceed");
+  const instructions = h.harness.registrations.instructionProvider!({ projectId: PROJECT, threadId: "thr_parent" });
+  expect(instructions).not.toContain("never a model ID");
 });

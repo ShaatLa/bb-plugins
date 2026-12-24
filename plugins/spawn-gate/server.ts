@@ -16,10 +16,11 @@ import { createRetention } from "./retention";
 import { createProcessSourceResolver, isProcessPath, type ProcessSource } from "./process-source";
 import { invalidRemote, isBuilderRemote } from "./remote";
 import { briefInput, createStart, machineSetting, readProcessInstructions, startInput, startOutput, startV2, startV2Input, startV2Output } from "./start";
-import { modelRefusal, modelTiers, splitTarget, tierTarget, type ModelTiers } from "./tiers";
+import { hasAllowlist, modelRefusal, modelTiers, splitTarget, tierValue, type ModelTiers } from "./tiers";
 import { createStaffing } from "./staffing";
 import { createStaffingV2 } from "./staffing-v2";
 import { createFamilyNotices } from "./family-notices";
+import { createTierStart, tierStartInput, tierStartOutput } from "./tier-start";
 
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
 const admission = /^agent-admission v1 token=([a-f0-9]{64})$/;
@@ -46,13 +47,14 @@ const configSetInput = z.union([z.discriminatedUnion("key", [
   fieldInput("remote"), fieldInput("branch"), fieldInput("machine"), fieldInput("ttlMinutes"),
 ]), z.object({
   projectId: z.string(), key: z.string().regex(/^modelTiers\.[a-z][a-z0-9-]{0,31}$/, "Use modelTiers.<tier>, for example modelTiers.example"),
-  value: z.union([tierTarget, z.literal("")]),
+  value: z.union([tierValue, z.literal("")]),
 }).strict()]);
 export const rpcContract = defineRpcContract({
   "settings.read": { experimental_description: "Legacy settings read for all projects. To read one field, call config.get with projectId and key.", input: z.null(), output: z.object({ projects: z.array(z.object({ id: z.string(), name: z.string(), values: projectValues })) }) },
   "settings.write": { experimental_description: "Legacy partial settings write for one project. For one field, call config.set with projectId, key and value.", input: z.object({ projectId: z.string(), values: writableProjectValues }).strict(), output: projectValues },
   "config.get": { experimental_description: 'Read a project setting, e.g. {"projectId":"proj_example","key":"enabled"}. Omit key to read all fields for that project.', input: configGetInput, output: projectValues.partial() },
   "config.set": { experimental_description: 'Change one project setting, e.g. {"projectId":"proj_example","key":"ttlMinutes","value":15}. Set or remove one model tier with {"projectId":"proj_example","key":"modelTiers.example","value":"codex/model-example"} or value "".', input: configSetInput, output: projectValues.partial() },
+  "tiers.start.v1": { experimental_description: "Start a root session using the first available model in a named tier from a registry project.", input: tierStartInput, output: tierStartOutput },
   start: { experimental_description: 'Run the project builder in Script mode, or build the launch from a card in Card mode. Set dryRun explicitly to validate without minting or launching, e.g. {"projectId":"proj_example","parentThreadId":"thr_example","args":[],"dryRun":true}.', input: startInput, output: startOutput },
   "activeCards.capabilities.v1": { input: z.object({}).strict(), output: z.object({ protocol: z.literal(1), cardStarts: z.literal("required") }).strict() },
   "activeCards.reconcile.v1": { input: reconcileInput, output: reconcileOutput },
@@ -105,9 +107,9 @@ Call RPC mint with {"projectId":"${projectId}","parentThreadId":"${parent}","bri
   bb.agents.contributeInstructions(({ projectId, threadId }) => {
     const rules = policy(projectId);
     if (!rules.enabled) return null;
-    const tiers = Object.keys(rules.modelTiers).sort();
+    const tiers = Object.entries(rules.modelTiers).filter(([, value]) => typeof value === "string").map(([name]) => name).sort();
     return `Spawn Gate requires an admission for every new agent or CLI start in ${projectId}.
-${launchInstructions(rules, projectId, threadId)}${tiers.length ? `
+${launchInstructions(rules, projectId, threadId)}${hasAllowlist(rules.modelTiers) ? `
 Name a model tier (${tiers.join(", ")}), never a model ID: Spawn Gate starts the tier's current model and refuses other model IDs.` : ""}
 Use the configured workflow. Changing gate settings to get a child started changes the policy for every start in the project.`;
   });
@@ -235,7 +237,9 @@ Use the configured workflow. Changing gate settings to get a child started chang
       if (values.modelTiers) {
         const current = policy(projectId).modelTiers;
         for (const [tier, target] of Object.entries(modelTiers.parse(values.modelTiers))) {
-          if (current[tier] !== target) await requireCatalogModel(projectId, target);
+          const previous = current[tier];
+          const known = new Set(previous === undefined ? [] : Array.isArray(previous) ? previous : [previous]);
+          for (const item of Array.isArray(target) ? target : [target]) if (!known.has(item)) await requireCatalogModel(projectId, item);
         }
       }
       const next = { ...config };
@@ -260,7 +264,7 @@ Use the configured workflow. Changing gate settings to get a child started chang
   const configSet = async (input: unknown) => {
     const parsed = configSetInput.parse(input);
     if (parsed.key.startsWith("modelTiers.")) {
-      const tier = parsed.key.slice("modelTiers.".length), value = parsed.value as string;
+      const tier = parsed.key.slice("modelTiers.".length), value = parsed.value as string | string[];
       const values = await writeProject(parsed.projectId, ({ modelTiers: { [tier]: _, ...rest } }) => ({ modelTiers: value ? { ...rest, [tier]: value } : rest }));
       return { modelTiers: values.modelTiers };
     }
@@ -339,6 +343,7 @@ Use the configured workflow. Changing gate settings to get a child started chang
     "settings.write": ({ projectId, values }) => writeProject(projectId, values),
     "config.get": configGet,
     "config.set": configSet,
+    "tiers.start.v1": (input, context) => createTierStart(bb, policy)(input, context.experimental_signal),
     mint: (input, context) => mint(input, async () => {
       const rules = policy(input.projectId);
       const source = await enrollment.resolve(input.projectId, { signal: context.experimental_signal, sync: true });
@@ -447,7 +452,7 @@ Use the configured workflow. Changing gate settings to get a child started chang
       return { action: "reject", message: "Spawn Gate (existing_thread_not_started): An admission starts a new thread. This thread exists but has not started, so it cannot use one." };
     }
     // Checked before the admission is consumed, so a refused start can retry with a tier.
-    const refusal = Object.keys(rules.modelTiers).length
+    const refusal = hasAllowlist(rules.modelTiers)
       ? modelRefusal(rules.modelTiers, ctx.requestedExecution.providerId, ctx.requestedExecution.model) : null;
     if (refusal) {
       metrics.record(ctx.project.id, "dispatch", refusal.reasonCode, { parentThreadId: ctx.parentThreadId });

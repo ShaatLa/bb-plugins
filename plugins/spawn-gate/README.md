@@ -120,24 +120,25 @@ Set `machine` to an empty string to restore normal placement.
 
 ## Model tiers
 
-Name tiers, not model IDs. Map each tier to its current model once per
-project, and change only that setting when models change:
+Map a tier to a current `providerId/modelId`, or to an ordered JSON array of
+1–32 distinct targets. Change the setting when models change:
 
 ```sh
 bb agent-spawn-gate config set modelTiers.sol codex/model-example --project proj_example
+bb agent-spawn-gate config set modelTiers.top '["codex/model-example-a","claude-code/model-example-b"]' --project proj_example
 bb agent-spawn-gate config get modelTiers --project proj_example
 bb agent-spawn-gate config set modelTiers.sol '' --project proj_example
 ```
 
-The model must be listed by `bb provider models <providerId>` on the bb server.
-The default empty map turns the rule off. With tiers configured, Spawn Gate
-resolves a builder's `spawn.tier` to the current model and refuses every
-other provider and model pair. It checks `start` before minting. With
-enforcement on, it also checks every non-exempt agent or CLI start before its
-admission is used, including `mint` followed by `bb thread spawn`. Human window
-starts are exempt. A project with enforcement off checks only `start`.
-Agents see the tier names, never model IDs. See
-[START-CONTRACT.md](START-CONTRACT.md#model-tiers) for the fields and codes.
+Each target must be listed by `bb provider models <providerId>` on the bb server.
+A scalar tier resolves in Script and Card starts. An ordered tier is selected
+through `tiers.start.v1`, which tries ready models in configuration order; its
+registry and destination can be different projects. An ordered-only map leaves
+direct model starts unrestricted. If at least one tier is scalar, the map is an
+allowlist of all its scalar and ordered targets: `start` checks it before minting,
+and an enforced project also checks non-exempt agent and CLI starts. Human window
+starts are exempt. See [START-CONTRACT.md](START-CONTRACT.md#ordered-model-tiers-and-root-launches)
+for discovery, the RPC request, placement and refusals.
 
 ## Work Board Recap approval
 

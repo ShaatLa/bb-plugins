@@ -50,13 +50,15 @@ is restored.
 
 ## Model tiers
 
-When a project configures model tiers, name a tier (for example `sol`), never
-a model ID. Spawn Gate starts the tier's current model and refuses any other
-provider and model pair, on every path: `start`, `mint` followed by
-`bb thread spawn`, and direct starts in an enforced project. A refusal names
-the current model of the matching tier; pass that tier, not the ID. List the
-tiers with `bb agent-spawn-gate config get modelTiers --project proj_example`.
-A builder emits `spawn.tier` instead of `spawn.model`.
+A scalar tier (for example `sol`) names its current model for Script and Card
+starts. When at least one scalar tier is configured, the map allows only its
+scalar and ordered targets on `start` and, in an enforced project, on non-exempt
+agent or CLI starts. List tiers with `bb agent-spawn-gate config get modelTiers
+--project proj_example`. A builder emits `spawn.tier` instead of `spawn.model`.
+
+An ordered tier is an array of 1–32 targets; use `tiers.start.v1` for ordered
+selection. An ordered-only map does not restrict direct model IDs. See
+`START-CONTRACT.md` for discovery, the launch request and destination policy.
 
 ## Card mode
 
@@ -130,7 +132,7 @@ bb agent-spawn-gate report --project proj_example --from 2025-01-01 --to 2025-01
 ```
 
 Settings keys are `enabled`, `method` (`script`, `instruction` or `card`), `templateFile`, `script`, `remote`, `branch`, `machine`, `instruction`, `instructionFile` and `ttlMinutes`
-(1–60, default 10), plus `modelTiers.<tier>` (`<providerId>/<modelId>`, empty to remove). A new project defaults to disabled. Config defaults to the
+(1–60, default 10), plus `modelTiers.<tier>` (`<providerId>/<modelId>` or a JSON array of targets, empty to remove). A new project defaults to disabled. Config defaults to the
 current project if the flag is omitted. Report defaults to all projects and
 seven inclusive UTC days ending at `--to` (today if omitted).
 An empty `remote` uses the project's Git remote. An explicit `remote` must be

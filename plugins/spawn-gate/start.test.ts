@@ -63,7 +63,7 @@ async function fixture(resolveSource: ResolveProcessSource = async () => null, e
   // This fixture uses the real process/git runner with a plugin-owned temporary database location.
   const scoped = Object.create(bb);
   Object.defineProperty(scoped, "storage", { value: { database: () => ({ name: join(root, "data.db") }) } });
-  const policy = { method: "script", script: "builder.py", remote: "", branch: "", machine: "", modelTiers: {} as Record<string, string>, templateFile: "" };
+  const policy = { method: "script", script: "builder.py", remote: "", branch: "", machine: "", modelTiers: {} as Record<string, string | string[]>, templateFile: "" };
   const revoke = vi.fn();
   const metrics = await createMetrics(bb, bb.storage.database());
   const ledger = enforceActiveCards ? createActiveCardLedger(bb.storage.database(), metrics.recordStaffedSuccess) : undefined;
@@ -1195,6 +1195,16 @@ it("resolves model tiers and refuses every other provider and model pair before 
   const reasons = (await f.report({})).projects[0]?.refusals.map(({ reason }) => reason);
   expect(reasons).toEqual(expect.arrayContaining(["unknown_tier", "model_not_current", "tier_required", "invalid_builder_output"]));
 }, 15_000);
+
+it("keeps direct Script starts with ordered tiers and directs tier names to the RPC", async () => {
+  const f = await fixture();
+  f.policy.modelTiers = { top: ["codex/model-a", "claude-code/model-b"] };
+  await f.write("first", undefined, undefined, false, { model: "direct-model" });
+  await f.start(f.request);
+  expect(f.spawn).toHaveBeenCalledWith(expect.objectContaining({ providerId: "codex", model: "direct-model" }));
+  await f.write("first", undefined, undefined, false, { tier: "top" });
+  expect(await f.v2()).toMatchObject({ outcome: "refused", reasonCode: "ordered_tier_requires_rpc", message: expect.stringContaining("tiers.start.v1") });
+});
 
 it("resolves eligible tiers before the pinned provider check", async () => {
   const f = await fixture();

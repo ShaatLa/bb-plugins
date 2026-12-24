@@ -364,3 +364,7 @@ it("builds a cardless manager from the task without the card template", async ()
   await refusal(buildFromCard(context([...args, "--plan-part", "Goal"])), "invalid_arguments", "Pass --card");
   await refusal(buildFromCard(context(args.map(x => x === "manager" ? "executor" : x))), "invalid_arguments", "Pass --card");
 });
+
+it("directs ordered tier requests to the tier launch RPC", async () => {
+  await refusal(buildFromCard(context(base, { tiers: { mid: ["codex/model-a", "claude-code/model-b"] } })), "ordered_tier_requires_rpc", "tiers.start.v1");
+});

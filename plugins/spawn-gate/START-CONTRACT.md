@@ -127,10 +127,39 @@ start result (CLI always prints this same JSON):
 Existing mint input/output remains unchanged: {projectId,parentThreadId,brief} -> {token,expiresAt,prompt}.
 Enforcement is not changed by installation or start. Enable each project explicitly after its builder integration is ready.
 
+## Ordered model tiers and root launches
+
+A tier may contain one target string or an ordered JSON array of 1–32 distinct
+`providerId/modelId` targets. Set an array with `bb agent-spawn-gate config set
+modelTiers.top '["codex/model-example-a","claude-code/model-example-b"]' --project proj_registry`.
+Every target is checked against the registry project's provider catalog. Read
+it from another plugin with `config.get {"projectId":"proj_registry","key":"modelTiers"}`.
+A map containing only arrays leaves direct model starts unrestricted. If at
+least one scalar tier exists, the map remains an allowlist and includes all
+scalar and array targets. Script and Card launches accept scalar tiers; ordered
+tiers require `tiers.start.v1`.
+
+Call `tiers.start.v1` with `{"projectId":"proj_destination","tierProjectId":"proj_registry","tier":"top","title":"Example task","brief":"Review this task.","reasoningLevel":"high","permissionMode":"auto"}`.
+The destination supplies the root environment and policy; the registry supplies
+only the ordered tier. For a separate worker project, use the originating
+tracker's linked project as `tierProjectId`. Both projects must exist. The
+RPC refuses destinations with enforcement enabled and when it cannot verify
+placement. Project Instructions independently supplies root files and skills.
+The destination allowlist applies when present. The first ready, available model wins; only fresh exact-host quota
+exhaustion skips a ready model. Unknown quota does not reorder candidates.
+No weaker model is substituted. A successful response is
+`{"outcome":"success","threadId":"thr_example","hostId":"host_example","providerId":"codex","model":"model-example-a"}`.
+A refusal reports `outcome`, `tier`, `reasonCode`, `message`, `retryable`, and
+`skipped` entries with provider, model and reason. A single-model tier is also
+accepted. Refusal codes are `unknown_project` (either project does not exist),
+`governed_destination` (enforcement enabled), `unknown_tier` (the registry has
+no such tier), `placement_unavailable` (the root host or workspace cannot be
+verified), and `tier_unavailable` (no candidate can run).
+
 ## Model tiers
 
-The per-project setting `modelTiers` maps a tier name to the current model as
-`<providerId>/<modelId>`, split at the first `/`. The default `{}` turns the
+The per-project setting `modelTiers` maps a tier name to a target string or an
+ordered array of targets in `<providerId>/<modelId>` form, split at the first `/`. The default `{}` turns the
 rule off. Tier names match `^[a-z][a-z0-9-]{0,31}$`; a project has at most 32.
 
 - Change one tier with `bb agent-spawn-gate config set modelTiers.<tier> <providerId>/<modelId>`
@@ -138,14 +167,14 @@ rule off. Tier names match `^[a-z][a-z0-9-]{0,31}$`; a project has at most 32.
   value removes the tier. Read the map with `config get modelTiers`.
 - A write is refused unless `providers.models` on the bb server lists the
   model. An empty list, a `modelLoadError` or a failed call also refuses it.
-- A builder may emit `spawn.tier` instead of `spawn.model`, and `tier`
+- A builder may emit a scalar `spawn.tier` instead of `spawn.model`, and `tier`
   instead of `model` in a `providerPolicy.eligible` entry. Spawn Gate sets the
   tier's `providerId` and `model` and removes `tier` before spawning. A tier
   with a model, or with a different `providerId`, is `invalid_builder_output`.
   Builder stdin and environment are unchanged; a builder that needs the map
   reads it with `bb agent-spawn-gate config get modelTiers`.
 
-With a non-empty map, the only allowed pairs are the tiers' current
+When at least one tier is a scalar, the only allowed pairs are the tiers' current
 `(providerId, model)` pairs. The rule applies to `spawn` and every eligible
 entry in `start`, before minting. A model without `providerId` is
 `invalid_builder_output`. With enforcement enabled, the `message.dispatch` hook
