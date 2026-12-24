@@ -2,7 +2,7 @@ import { z } from 'zod';
 const costSchema = z.object({ usd:z.number().nullable(), tokens:z.object({freshIn:z.number(),cacheRead:z.number(),cacheWrite:z.number(),output:z.number()}), partial:z.boolean(), estimated:z.boolean() });
 
 const iso = z.iso.datetime({ offset: true });
-export const deliveryInput = z.object({ projectId: z.string().min(1), from: iso, to: iso }).refine(x => Date.parse(x.from) < Date.parse(x.to), 'from must precede to');
+export const deliveryInput = z.object({ projectId: z.string().min(1), from: iso, to: iso }).refine(x => Date.parse(x.from) <= Date.parse(x.to), 'from must not follow to');
 const span = z.object({ from: iso, to: iso.nullable() });
 export const cardSchema = z.object({ key: z.string(), title: z.string(), type: z.enum(['task','epic']), closedAt: iso.nullable(), outcome: z.enum(['done','canceled']).nullable(), statuses: z.array(z.object({ status: z.string().nullable(), from: iso, to: iso.nullable() })), sessions: z.array(z.object({ threadId: z.string(), role: z.string().nullable(), spans: z.array(span) })), reviews: z.array(z.object({ kind: z.enum(['code','plan']), verdict: z.enum(['approve','changes']), at: iso })), prs: z.array(z.object({ repository: z.string(), number: z.number(), url: z.string(), role: z.string(), state: z.string().nullable(), mergedAt: iso.nullable() })), gaps: z.array(z.string()) });
 export const historySchema = z.object({ cards: z.array(cardSchema), nextCursor: z.string().nullable() });

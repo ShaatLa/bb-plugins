@@ -164,8 +164,27 @@ it('page interval is exactly reproducible with the CLI',async()=>{
     for(const range of ['day','week','month','3m']) {
       const page=await fake.harness.behavior.callRpc('delivery.page',{projectId:'tracker',range}) as {trackerId:string;current:{from:string;to:string}};
       const cli=await fake.harness.behavior.runCli(['delivery-economics','--project',page.trackerId,'--from',page.current.from,'--to',page.current.to,'--json']);
-      expect(cli.exitCode).toBe(0);expect(JSON.parse(cli.stdout)).toEqual(page);
+      expect(cli.exitCode,`${range}: ${cli.stderr}`).toBe(0);expect(JSON.parse(cli.stdout)).toEqual(page);
     }
+    // At local midnight Day is the empty interval [midnight, midnight); no
+    // usage before or at the boundary belongs to that interval.
+    const midnight=+new Date(2026,11,24);
+    db.prepare('INSERT INTO cursor(name,value) VALUES (?,?)').run('backfill-progress',JSON.stringify({done:true,processedThreads:1,totalThreads:1,startedAt:midnight}));
+    const insert=db.prepare('INSERT INTO usage_raw(key,ts,thread_id,project_id,provider,model,fresh_in) VALUES (?,?,?,?,?,?,?)');
+    insert.run('before-midnight',midnight-1,'thr_a','proj_example','claude-code','claude-sonnet-5-5',1_000_000);
+    insert.run('at-midnight',midnight,'thr_a','proj_example','claude-code','claude-sonnet-5-5',1_000_000);
+    for(const elapsed of [0,1,12*3_600_000]) {
+      clock.mockReturnValue(midnight+elapsed);
+      const page=await fake.harness.behavior.callRpc('delivery.page',{projectId:'tracker',range:'day'}) as {trackerId:string;current:{from:string;to:string;projectSpend:{usd:number|null}};previous:{from:string;to:string}};
+      expect(page.current.from).toBe(iso(midnight));expect(page.current.to).toBe(iso(midnight+elapsed));
+      expect(page.previous.to).toBe(page.current.from);
+      if(elapsed===0) { expect(page.current.projectSpend.usd).toBe(0); expect(page.previous.from).toBe(page.previous.to); }
+      if(elapsed===1) expect(page.current.projectSpend.usd).not.toBe(0);
+      const cli=await fake.harness.behavior.runCli(['delivery-economics','--project',page.trackerId,'--from',page.current.from,'--to',page.current.to,'--json']);
+      expect(cli.exitCode,`elapsed ${elapsed}: ${cli.stderr}`).toBe(0);expect(JSON.parse(cli.stdout)).toEqual(page);
+    }
+    const reversed=await fake.harness.behavior.runCli(['delivery-economics','--project','tracker','--from',iso(midnight+1),'--to',iso(midnight),'--json']);
+    expect(reversed.exitCode).not.toBe(0);
   } finally {clock.mockRestore();await fake.harness.lifecycle.dispose();}
 });
 
