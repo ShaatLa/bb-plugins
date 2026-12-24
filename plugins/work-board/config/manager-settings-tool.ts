@@ -37,7 +37,7 @@ export function registerProjectSettingAuthorizeTool(bb: BbPluginApi, store: Task
         const value = normalizeManagerSetting(key, rest.value);
         if (expected !== undefined) {
           const { revision } = getLimit(db, project.id);
-          if (revision !== expected) return refuse(`the active-card limit is at revision ${revision}, not ${expected}; read it again with config get activeCardLimit`);
+          if (revision !== expected) return refuse(`the active-card limit is at revision ${revision}, not ${expected}; read it again with config get activeCardLimitRevision`);
         }
         const grant = issueManagerGrant(db, caller, project.id, "project_setting_", settingGrantRequest(bb, store, project.id, key, value, expected));
         const revision = expected === undefined ? "" : ` --expected-revision ${expected}`;

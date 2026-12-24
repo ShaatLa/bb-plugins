@@ -1,3 +1,4 @@
+import { useQueuePlaces } from "../../shell/queue-places";
 import { waitingOrder } from "../../shared/waiting-on-owner";
 import { usePrSummaries } from "../../components/pr-summary";
 import { usePlanIterationHolds } from "../plan/data.js";
@@ -216,6 +217,7 @@ export function ListView({ projectId, activeOnly = false }: ListViewProps) {
   if (displayTasks !== undefined) settledMetaRows.current = { scope: metaScope, tasks: displayTasks };
   const metaRows = displayTasks ?? (settledMetaRows.current.scope === metaScope ? settledMetaRows.current.tasks : []);
   const meta = useTaskListMeta(projectId, metaRows);
+  const queuePlaces = useQueuePlaces(projectId ? [projectId] : metaRows.map((task) => task.projectId));
   const groups = useMemo(
     () => groupTasksByStatus(filters.unansweredOnly && sort === "manual" ? [...(displayTasks ?? [])].sort((a, b) => waitingOrder(a, b, questionCounts.details)) : sortTasks(displayTasks ?? [], sort), statusIds),
     [displayTasks, sort, statusIds, filters.unansweredOnly, questionCounts.details],
@@ -362,6 +364,7 @@ export function ListView({ projectId, activeOnly = false }: ListViewProps) {
               key={task.id}
               task={task}
               meta={meta.data?.get(task.id)}
+              queue={queuePlaces?.get(task.id)}
               prSummary={prSummaries.data?.get(task.id)}
               planIterationHold={iterations.data?.get(task.id)}
               unansweredQuestions={questionCounts.data?.get(task.id)}

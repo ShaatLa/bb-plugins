@@ -1,3 +1,4 @@
+import { sharePercentages } from "../shared/active-limit.js";
 import type { BbPluginApi, ExperimentalPluginRpcHandlerContext } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import type { TasksApiStore } from "../api";
@@ -104,8 +105,9 @@ async function adjust(bb: BbPluginApi, store: TasksApiStore, projectId: string, 
     : forecastPercent < RAISE_BELOW && share <= usual && limit < settings.max ? 1 : 0;
   if (!step || (step > 0 && !(await anotherSlotUsable(bb, store, projectId, limit)))) return;
   const change = { at: new Date(nowMs).toISOString(), from: limit, to: limit + step, forecast: forecastPercent, share, usual };
+  const [shareText, usualText] = sharePercentages(share, usual);
   const written = await writeActiveCardLimit(bb, store, { projectId, limit: change.to, expectedRevision: revision }, undefined, {
-    step: { cause: `forecast ${Math.round(forecastPercent)}%, share of the last 7 days ${Math.round(share)}%, usual ${Math.round(usual)}%` },
+    step: { cause: `forecast ${Math.round(forecastPercent)}%, share of the last 7 days ${shareText}, usual ${usualText}` },
     // A settings change or another step made while the host was read drops this one.
     current: () => sameSettings(getAutoLimit(db, projectId), settings),
     save: () => saveAutoChange(db, projectId, change),

@@ -5,7 +5,7 @@ import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
-import { ACTIVE_CARD_LIMIT_MAX, OVER_LIMIT_ACTOR, type AutoLimitKey } from "../shared/active-limit.js";
+import { ACTIVE_CARD_LIMIT_MAX, OVER_LIMIT_ACTOR, sharePercentages, type AutoLimitKey } from "../shared/active-limit.js";
 import { errorMessage } from "../shared/errors.js";
 import { useTasksQuery, useTasksRpc } from "../shell/data.js";
 import { useTasksNavigation } from "../shell/routes.js";
@@ -92,6 +92,7 @@ function BoundInput({ label, value, other, upper, save }: { label: string; value
 function AutoReason({ data }: { data: Data }) {
   const { min, max, change } = data.auto;
   const percent = (value: number) => `${Math.round(value)}%`;
+  const [share, usual] = change ? sharePercentages(change.share, change.usual) : ["", ""];
   return (
     <div data-testid="auto-limit-reason" className="space-y-1 border-t border-border pt-2 leading-relaxed">
       {min === null || max === null ? <p>Set both bounds to start.</p> : null}
@@ -99,8 +100,8 @@ function AutoReason({ data }: { data: Data }) {
         <p>
           <span className="font-medium">{change.to > change.from ? "Raised" : "Lowered"} from {change.from} to {change.to} at {changeTime(change.at)}.</span>{" "}
           {change.to > change.from
-            ? `${percent(100 - change.forecast)} of the subscriptions would be left at the reset, and this project used ${percent(change.share)} of the spend in the last 7 days, within its usual ${percent(change.usual)}.`
-            : `At this pace the subscriptions run out before their reset, and this project used ${percent(change.share)} of the spend in the last 7 days. Its usual share is ${percent(change.usual)}, the average of the 4 weeks before.`}
+            ? `${percent(100 - change.forecast)} of the subscriptions would be left at the reset, and this project used ${share} of the spend in the last 7 days, within its usual ${usual}.`
+            : `At this pace the subscriptions run out before their reset, and this project used ${share} of the spend in the last 7 days. Its usual share is ${usual}, the average of the 4 weeks before.`}
         </p>
         <p className="text-muted-foreground">Next change not before {changeTime(change.nextAt)}.</p>
       </> : <p className="text-muted-foreground">No automatic change yet.</p>}

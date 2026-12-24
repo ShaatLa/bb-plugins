@@ -57,11 +57,11 @@ function report(frame: HTMLIFrameElement, height: number) {
 
 // jsdom has no layout, so the document's height is modelled as a function of the
 // viewport, and the reported height becomes the next viewport, as on the card.
-function bridge(contentHeight: (viewport: number) => number) {
+function bridge(contentHeight: (viewport: number) => number, html = "") {
   let viewport = 600;
   let tick = () => {};
   const reports: number[] = [];
-  const dom = new JSDOM(pageDocument("", "", ""), {
+  const dom = new JSDOM(pageDocument(html, "", ""), {
     runScripts: "dangerously",
     beforeParse(page: Window & typeof globalThis) {
       Object.defineProperty(page, "innerHeight", { get: () => viewport });
@@ -70,7 +70,7 @@ function bridge(contentHeight: (viewport: number) => number) {
       Object.defineProperty(root, "clientHeight", { get: () => viewport });
       root.getBoundingClientRect = () => ({ height: contentHeight(viewport) }) as DOMRect;
       page.setInterval = ((run: () => void) => { tick = run; return 0; }) as unknown as typeof page.setInterval;
-      page.postMessage = ((message: { height: number }) => { reports.push(message.height); }) as typeof page.postMessage;
+      Object.defineProperty(page, "parent", { configurable: true, writable: true, value: { postMessage: (message: { height: number }) => reports.push(message.height) } });
     },
   });
   const settle = () => {
@@ -84,6 +84,17 @@ function bridge(contentHeight: (viewport: number) => number) {
 }
 
 describe("HTML attachment bridge", () => {
+  it("reports height when the page defines a global parent and exposes Show all", async () => {
+    const page = bridge(() => 11_222, "<script>var parent = {};</script>");
+    const height = page.settle();
+    expect(height).toBe(11_222);
+    const screen = grid(attachment());
+    const frame = await frameOf(screen);
+    report(frame, height);
+    expect(screen.getByRole("button", { name: "Show all" })).toBeTruthy();
+    page.close();
+  });
+
   it("reports content that overflows later without resizing the root box", () => {
     let content = 80;
     const page = bridge(() => content);

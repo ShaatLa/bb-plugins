@@ -1,3 +1,4 @@
+import { readyPlace } from "../../shared/queue-place";
 // @vitest-environment jsdom
 import { cleanup, fireEvent, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
@@ -33,7 +34,7 @@ afterEach(async () => {
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 300));
 
-async function mount(options: { day?: boolean } = {}) {
+async function mount(options: { day?: boolean; view?: "board" | "list" } = {}) {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board", sdk: { threads: { get: async ({ threadId }) => makeThreadResponse({ id: threadId, projectId: "proj_example" }) } } });
   harnesses.push(harness);
   const store = createStore(bb);
@@ -66,7 +67,9 @@ async function mount(options: { day?: boolean } = {}) {
     storeListPreference(scope, { ...preference, filters: { ...preference.filters, transitionDay: "today" } });
   }
   const sdk = { threads: { get: async () => makeThreadResponse({ id: "thr_example", projectId: "proj_example" }), list: async () => [] } };
-  const slot = renderSlot(taskTab(app), { threadId: "thr_example", environment: null }, { rpc, sdk });
+  const slot = options.view
+    ? renderSlot(app.navPanels[0]!, { subPath: `${project.id}?view=${options.view}` }, { rpc, sdk })
+    : renderSlot(taskTab(app), { threadId: "thr_example", environment: null }, { rpc, sdk });
   await slot.findByText("Parent card");
   await settle();
   const card = (key: string) => slot.container.querySelector<HTMLElement>(`[data-task-key="${key}"]`)!;
@@ -164,10 +167,10 @@ it("renders only the enqueued card, with its place in the queue", async () => {
   const appended = await enqueue(second);
   expect(appended.published).toContain(first.id);
   expect(appended.rendered).toEqual(new Set(["high"]));
-  slot.getByText("#2 in queue");
+  slot.getByText(`waiting behind ${first.key}`);
   // No card shows the length of the queue, so the one ahead stays as it is.
   expect((await enqueue(parent)).rendered).toEqual(new Set(["medium"]));
-  slot.getByText("#3 in queue");
+  expect(slot.getAllByText(`waiting behind ${first.key}`)).toHaveLength(2);
 });
 
 it("renders only the renamed card, not the predecessors published with it", async () => {
@@ -207,4 +210,49 @@ it("keeps the board still when another project's highlight goes, and follows its
   await slot.emitRealtime("projects:changed", { projectId: other.id });
   await slot.findByText("Foreign card");
   await waitFor(() => expect(card(foreign.key).dataset.state).toContain("highlighted"));
+});
+
+
+it.each(["board", "list"] as const)("matches the window when a queued lead is already working on the %s", async (view) => {
+  const { slot, store, harness, project, first, second, parent, published } = await mount({ view });
+  await published(() => harness.callRpc("queueAdd", { taskId: first.id, threadId: "thr_lead", actor: "owner" }));
+  await published(() => harness.callRpc("queueAdd", { taskId: second.id, threadId: "thr_other", actor: "owner" }));
+  await published(() => harness.callRpc("queueAdd", { taskId: parent.id, start: true, actor: "owner" }));
+  store.tasks.updateTask(first.id, { status: "in_progress" });
+  await slot.emitRealtime("tasks:changed", { taskId: first.id, projectId: project.id });
+  const entries = tasksRpcContract.projectQueueList.output.parse(await harness.callRpc("projectQueueList", { projectId: project.id })).entries;
+  expect(entries.find((entry: { taskId: string }) => entry.taskId === first.id)?.waiting?.reason).toBe("auto_skipped");
+  const metadata = tasksRpcContract.listTaskCardMeta.output.parse(await harness.callRpc("listTaskCardMeta", { taskIds: [first.id] })).metadata[0]!;
+  expect(metadata.queue?.waiting).toBeUndefined();
+  await waitFor(() => {
+    const card = slot.container.querySelector(`[data-task-key="${first.key}"]`)!;
+    const target = view === "board" ? card : card.querySelector('button[aria-label^="Open "]')!;
+    expect(card.querySelector("[data-card-state]")).toBeNull();
+    expect(target.getAttribute("title")).toContain("Current card of its queue");
+    expect(target.getAttribute("title")).not.toContain("not started automatically");
+  });
+  for (const task of [second, parent]) {
+    const expected = readyPlace(entries, task.id)!;
+    expect(expected.waiting).toBe(false);
+    await waitFor(() => expect(slot.container.querySelector(`[data-task-key="${task.key}"] [data-card-state]`)?.textContent).toBe(`#${expected.place} in queue`));
+  }
+});
+
+it.each(["board", "list"] as const)("refreshes numbers behind a dependency that becomes Done on the %s", async (view) => {
+  const { slot, store, harness, project, first, second, parent, published } = await mount({ view });
+  const predecessor = store.tasks.createTask({ projectId: project.id, title: "Predecessor", status: "todo" });
+  await published(() => harness.callRpc("addTaskDependency", { taskId: first.id, blockingTaskId: predecessor.id }));
+  for (const task of [first, second, parent]) await published(() => harness.callRpc("queueAdd", { taskId: task.id, start: true, actor: "owner" }));
+  const read = async () => tasksRpcContract.projectQueueList.output.parse(await harness.callRpc("projectQueueList", { projectId: project.id })).entries;
+  let entries = await read();
+  expect(readyPlace(entries, first.id)?.waiting).toBe(true);
+  await waitFor(() => expect(slot.container.querySelector(`[data-task-key="${second.key}"] [data-card-state]`)?.textContent).toBe(`#${readyPlace(entries, second.id)!.place} in queue`));
+  store.tasks.updateTask(predecessor.id, { status: "done" });
+  await slot.emitRealtime("tasks:changed", { taskId: predecessor.id, projectId: project.id });
+  await slot.emitRealtime("tasks:changed", { taskId: first.id, projectId: project.id });
+  entries = await read();
+  for (const task of [first, second, parent]) {
+    expect(readyPlace(entries, task.id)?.waiting).toBe(false);
+    await waitFor(() => expect(slot.container.querySelector(`[data-task-key="${task.key}"] [data-card-state]`)?.textContent).toBe(`#${readyPlace(entries, task.id)!.place} in queue`));
+  }
 });

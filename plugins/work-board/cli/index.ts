@@ -3438,7 +3438,7 @@ export function registerTasksCli(
                     labels.map((label) => label.name).join(", ") || "-",
                   ],
                   ["Plan", taskPlan ? `v${taskPlan.version} · ${taskPlan.state}${taskPlan.paused ? (taskPlan.pausedOnOracle ? " · waiting for Oracle" : " · waiting for the owner's decision") : ""}${taskPlan.noteCounts.open ? ` · ${taskPlan.noteCounts.open} open note${taskPlan.noteCounts.open === 1 ? "" : "s"}` : ""} · reviewer ${taskPlan.reviewer.threadId ?? "owner"} · bb work-board plan show ${task.key}` : planning === "off" ? "planning is off for this project" : "-"],
-                  ...(descriptionChanged ? [["Description", `описание изменено после утверждения плана v${descriptionChanged.approvedVersion} · ${descriptionChanged.editedBy} · ${descriptionChanged.editedAt}`] as const] : []),
+                  ...(descriptionChanged ? [["Description", `description edited after plan approval v${descriptionChanged.approvedVersion} · ${descriptionChanged.editedBy} · ${descriptionChanged.editedAt}`] as const] : []),
                   ...(triage ? [["Triage", triageLine(triage, task.planExemption?.active === true)] as const] : []),
                   ...(task.planExemption ? [["Plan exemption", `${task.planExemption.active ? "active" : "inactive"} · ${task.planExemption.reason} · @thread:${task.planExemption.byThreadId} · ${task.planExemption.at}`] as const] : []),
                   ["Created", task.createdAt],
@@ -3507,7 +3507,7 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
                 `Questions\n${questionText}`,
                 brief ? `Evidence: ${evidence.records.length} record(s); \`bb work-board evidence ${task.key}\` lists them` : `Evidence\n${evidenceText(evidence)}`,
                 !brief && input.options.comments === undefined
-                  ? `Comments: ${comments.length}\nLatest comment: ${latestCommentId ?? "(none)"}\nRead with \`bb work-board comment list ${task.key}\` or \`bb work-board comment show <comment-id>\``
+                  ? `Comments: ${comments.length}\nLatest comment: ${latestCommentId ?? "(none)"}\nRead with \`bb work-board comment list ${task.key} --preview --limit 20\` or \`bb work-board comment show <comment-id>\``
                   : `Comments\nLatest comment: ${latestCommentId ?? "(none)"}\n${commentsTable(shownComments)}${omittedComments ? `\n${omittedComments} of ${comments.length} comment(s) not shown; read them with \`bb work-board comment list ${task.key} --kind user --kind agent --kind system\`` : ""}`,
                 ...Object.entries(more).filter(([part]) => part !== "comments").map(([part, command]) => `${part} omitted; read with \`${command}\``),
                 ...(hint ? [`Next step\n${hint}`] : []),

@@ -494,7 +494,7 @@ describe("bb work-board CLI", () => {
       const shown = stdout(await harness.runCli(["show", "COM-1"]));
       expect(shown).toContain("Comments: 100");
       expect(shown).toContain(`Latest comment: ${comments[99]!.id}`);
-      expect(shown).toContain("bb work-board comment list COM-1");
+      expect(shown).toContain("bb work-board comment list COM-1 --preview --limit 20");
       expect(shown).toContain("bb work-board comment show <comment-id>");
       for (const comment of comments) expect(shown).not.toContain(comment.body);
       const limited = stdout(await harness.runCli(["show", "COM-1", "--comments", "5"]));

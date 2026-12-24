@@ -1,3 +1,4 @@
+import { isWaiting } from "../shared/queue-place";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { HugeiconsIcon } from "@hugeicons/react";
 import Loading03Icon from "@hugeicons/core-free-icons/Loading03Icon";
@@ -18,6 +19,8 @@ import { isCurrent, useThreadName } from "./queue-chip.js";
 
 export type CardStateKind = "waiting-owner" | "error" | "report" | "paused" | "working" | "queue" | "blocked";
 
+export type CardStateQueue = CardQueue & { readyPlace?: number };
+
 export interface CardStateInput {
   /** Open questions and plan approvals the owner is waited on for; 0 on a closed card. */
   unanswered?: number;
@@ -28,7 +31,9 @@ export interface CardStateInput {
   report?: { kind: string; icon: StatusIconName; color: StatusColor };
   pauses?: readonly CardPause[];
   blockedBy?: readonly DependencyTask[];
-  queue?: CardQueue;
+  queue?: CardStateQueue;
+  /** The card metadata says whether its current lead has already started it. */
+  queueMetadata?: CardQueue;
   /** The name of the lead whose queue the card is in. */
   queueOwner?: string;
   scheduledStart?: CardScheduledStart;
@@ -53,7 +58,7 @@ function scheduleText(start: CardScheduledStart): string | null {
 export const reportLabel = (kind: string) => kind.charAt(0).toUpperCase() + kind.slice(1).replaceAll("-", " ");
 
 /** The one state a board card or list row shows: the first that applies, in this order. */
-export function cardState({ unanswered = 0, approvals = 0, activity, health, report, pauses, blockedBy, queue, queueOwner, scheduledStart, advisories, note }: CardStateInput, now: number): CardStateView {
+export function cardState({ unanswered = 0, approvals = 0, activity, health, report, pauses, blockedBy, queue, queueMetadata, queueOwner, scheduledStart, advisories, note }: CardStateInput, now: number): CardStateView {
   const sessions = activity?.sessions ?? [];
   const askedInSession = sessions.some((session) => session.state === "waiting-owner");
   const failed = health?.failed ?? [];
@@ -61,9 +66,13 @@ export function cardState({ unanswered = 0, approvals = 0, activity, health, rep
   const ownPauses = (pauses ?? []).filter((pause) => pause.signal !== "held");
   const scheduled = scheduledStart ? scheduleText(scheduledStart) : null;
   // A lead's first card is its current one and waits for no queue, unless the queue says why it has not started.
-  const place = queue && (queue.kind === "start" || queue.waiting || !isCurrent(queue)) ? `#${queue.position} in queue` : null;
+  const started = queue?.kind === "executor" && isCurrent(queue) && queue.waiting?.reason === "auto_skipped"
+    && queueMetadata?.kind === "executor" && queueMetadata.threadId === queue.threadId
+    && isCurrent(queueMetadata) && !queueMetadata.waiting;
+  const waiting = !started && queue ? isWaiting({ ...queue, taskId: "" }) : false;
+  const place = queue && !started && !waiting && queue.readyPlace !== undefined && (queue.kind === "start" || queue.waiting || !isCurrent(queue)) ? `#${queue.readyPlace} in queue` : null;
   const waits = blockedBy?.length ? `Waits for ${blockedBy[0]!.key}${blockedBy.length > 1 ? ` +${blockedBy.length - 1}` : ""}` : null;
-  const queued = waits ?? place ?? (activity?.state === "queued" ? ACTIVITY_LABELS.queued : null);
+  const queued = waits ?? (waiting ? queue?.waiting?.detail : null) ?? place ?? (activity?.state === "queued" ? ACTIVITY_LABELS.queued : null);
 
   let state: CardStateView["state"] = null;
   if (unanswered > 0 || askedInSession) state = { kind: "waiting-owner", label: `Waiting for you${unanswered > 1 ? ` · ${unanswered}` : ""}` };
@@ -86,7 +95,7 @@ export function cardState({ unanswered = 0, approvals = 0, activity, health, rep
     ...sessions.map((session) => `${session.title || session.threadId} (${session.role === "parent" ? "Parent thread" : "Worker"}): ${ACTIVITY_LABELS[session.state]}`),
     ...(blockedBy?.length ? [`Waiting for Done: ${blockedBy.map((task) => `${task.key} · ${task.title} (${task.status})`).join("; ")}`] : []),
     ...(scheduled ? [`${scheduled} · set by ${scheduledStart!.setter}${scheduledStart!.error ? ` · ${scheduledStart!.error}` : ""}`] : []),
-    ...(place ? [`${place}${queue!.waiting ? ` · ${queue!.waiting.detail}` : ""}`] : queue ? [`Current card of its queue (#${queue.position})`] : []),
+    ...(waiting ? [queue!.waiting!.detail] : place ? [`${place}${queue!.waiting ? ` · ${queue!.waiting.detail}` : ""}`] : queue ? [`Current card of its queue${started || queue.readyPlace === undefined ? "" : ` (#${queue.readyPlace})`}`] : []),
     ...(queueOwner ? [`Queue of ${queueOwner}`] : []),
     ...(advisories ?? []).filter((item) => Date.parse(item.validUntil) > now - 60_000).map(advisoryText),
     ...(activity?.terminalWarning ? ["Warning: work continues on a done or canceled card"] : []),

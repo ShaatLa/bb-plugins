@@ -73,3 +73,10 @@ export const activeLimitMethods = {
     output: z.object({ released: z.number().int().min(0) }).strict(),
   },
 } as const;
+
+/** Preserve the distinction between shares when whole percentages coincide. */
+export function sharePercentages(share: number, usual: number): [string, string] {
+  const decimal = Math.round(share) === Math.round(usual);
+  const format = (value: number) => decimal ? value.toFixed(1) : String(Math.round(value));
+  return [`${format(share)}%`, `${format(usual)}%`];
+}

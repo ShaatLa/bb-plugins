@@ -18,3 +18,11 @@ export function readyPlace<T extends Queued>(entries: readonly T[], taskId: stri
   const before = entries.slice(0, index).filter(ready);
   return { place: before.length + 1, total: entries.filter(ready).length, waiting: isWaiting(entries[index]!), earlier: before.at(-1), later: entries.slice(index + 1).find(ready) };
 }
+
+/** Ready numbers for a complete project queue, computed in one pass. */
+export function readyPlaces<T extends Queued>(entries: readonly T[]): Map<string, number> {
+  const result = new Map<string, number>();
+  let place = 0;
+  for (const entry of entries) if (!isWaiting(entry)) result.set(entry.taskId, ++place);
+  return result;
+}

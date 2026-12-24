@@ -157,12 +157,13 @@ const BASE_CSS =
 // viewport, and following it would never end. CSS vh units are already fixed; this
 // still stops sizes set from innerHeight or placed against the viewport.
 const BRIDGE = `(function(){
+const host = window.parent;
 var theme=document.getElementById("bb-theme"),sent,seenHeight,seenView;
-addEventListener("message",function(e){if(e.source===parent&&e.data&&e.data.type==="bb-theme")theme.textContent=String(e.data.css);});
+addEventListener("message",function(e){if(e.source===host&&e.data&&e.data.type==="bb-theme")theme.textContent=String(e.data.css);});
 document.addEventListener("click",function(e){var a=e.target.closest&&e.target.closest("a[href]");if(!a)return;e.preventDefault();var h=a.getAttribute("href");if(h.charAt(0)==="#")location.hash=h;});
 function report(){var r=document.documentElement,v=innerHeight,h=Math.ceil(r.scrollHeight>r.clientHeight?r.scrollHeight:r.getBoundingClientRect().height);
 if(!h)return;
-if(h!==sent){if(!(v>seenView&&h-seenHeight>=v-seenView))parent.postMessage({type:"bb-page-height",height:h},"*");sent=h;}
+if(h!==sent){if(!(v>seenView&&h-seenHeight>=v-seenView))host.postMessage({type:"bb-page-height",height:h},"*");sent=h;}
 seenHeight=h;seenView=v;}
 addEventListener("load",report);
 setInterval(report,200);

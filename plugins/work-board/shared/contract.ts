@@ -371,7 +371,7 @@ export const projectSchema = z
     planFreeze: archiveSettingSchema.optional(),
     maxPlanIterations: maxPlanIterationsSchema.optional(),
     ownerLanguage: ownerLanguageSchema.optional(),
-    /** v21: archive a dedicated plan reviewer after approval (default on). */
+    /** v21: archive plan reviewers after approval and reviewers and checkers after 30 minutes idle (default on). */
     archiveReviewerOnApproval: archiveSettingSchema.optional(),
     /** Steer a reviewer's verdict into its lead's running turn instead of queueing it (absent means off). */
     steerReviewerVerdicts: archiveSettingSchema.optional(),
@@ -715,7 +715,7 @@ const updateProjectInputSchema = z
     planFreeze: archiveSettingSchema.optional(),
     maxPlanIterations: maxPlanIterationsSchema.optional(),
     ownerLanguage: ownerLanguageSchema.optional(),
-    /** v21: archive a dedicated plan reviewer after approval (default on). */
+    /** v21: archive plan reviewers after approval and reviewers and checkers after 30 minutes idle (default on). */
     archiveReviewerOnApproval: archiveSettingSchema.optional(),
     /** Steer a reviewer's verdict into its lead's running turn instead of queueing it (absent means off). */
     steerReviewerVerdicts: archiveSettingSchema.optional(),

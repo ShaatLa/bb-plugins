@@ -271,7 +271,7 @@ it("validates values with one validator and keeps the authorization when the wri
     expect(refused.ref, key).toBeUndefined();
   }
   expect((await f.tool({ key: "activeCardLimit", value: 2 })).text).toMatch(/pass expected/);
-  expect((await f.tool({ key: "activeCardLimit", value: 2, expected: 4 })).text).toMatch(/at revision 0, not 4/);
+  expect((await f.tool({ key: "activeCardLimit", value: 2, expected: 4 })).text).toMatch(/at revision 0, not 4.*config get activeCardLimitRevision/);
   expect((await f.tool({ key: "planning", value: "required", expected: 0 })).text).toMatch(/does not accept expected/);
   expect(f.grants()).toBe(0);
   await expect(f.set("autoPause", "ab")).rejects.toThrow(/trial was ended/);

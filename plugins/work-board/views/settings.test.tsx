@@ -604,7 +604,7 @@ it("lets the owner turn Plan freeze on and off", async () => {
     fireEvent.click(await settings.findByRole("option", { name: "Русский" }));
     await waitFor(() => expect(store.tasks.getProject(alpha.id)?.ownerLanguage).toBe("ru"));
     const limit = await planning.findByRole("spinbutton", { name: "Max plan iterations" });
-    expect(planning.getByText("Saved versions count from first. No limit disables the planning pipeline.")).toBeTruthy();
+    expect(planning.getByText("Saved versions count from the first version. No limit disables the planning pipeline.")).toBeTruthy();
     expect(limit).toHaveProperty("value", "3");
     expect(planning.queryByRole("button", { name: "Save limit" })).toBeNull();
     fireEvent.change(limit, { target: { value: "2.5" } });

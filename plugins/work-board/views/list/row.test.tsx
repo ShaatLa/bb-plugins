@@ -64,6 +64,7 @@ function task(overrides: Partial<Task> & Pick<Task, "id" | "number">): Task {
 interface Options {
   projects?: Project[];
   listTaskCardMeta?: () => unknown;
+  projectQueueList?: () => unknown;
   moveTaskToProject?: (input: Record<string, unknown>) => TaskMutationResult;
   updateTask?: (input: Record<string, unknown>) => TaskMutationResult;
 }
@@ -85,6 +86,7 @@ function renderList(tasks: Task[], options: Options = {}) {
         listComments: () => ({ comments: [] }),
         listAttachments: () => ({ attachments: [] }),
         ...(options.listTaskCardMeta ? { listTaskCardMeta: options.listTaskCardMeta } : {}),
+        ...(options.projectQueueList ? { projectQueueList: options.projectQueueList } : {}),
         moveTaskToProject: (raw) => {
           if (!options.moveTaskToProject) throw new Error("Unexpected move");
           return options.moveTaskToProject(rpcInput(raw));
@@ -123,10 +125,10 @@ describe("inline row editing", () => {
 
   it("opens the row from the state line that lies over it", async () => {
     const slot = renderList([task({ id: "01HZT1", number: 1 })], {
-      listTaskCardMeta: () => ({ metadata: [{ taskId: "01HZT1", attachmentCount: 0, taskThreads: [], threadHealth: { failed: [] }, queue: { kind: "start", threadId: null, position: 4 } }] }),
+      projectQueueList: () => ({ entries: [{ taskId: "01HZT1", threadId: null, position: 1 }] }),
     });
     const row = await rowFor(slot, "TSK-1");
-    fireEvent.click(await within(row).findByRole("button", { name: /^#4 in queue/ }));
+    fireEvent.click(await within(row).findByRole("button", { name: /^#1 in queue/ }));
     expect(slot.navigateCalls).toContainEqual({
       method: "toPluginPanel",
       path: "work-board",

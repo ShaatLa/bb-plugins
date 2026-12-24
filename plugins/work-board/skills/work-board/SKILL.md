@@ -67,3 +67,6 @@ Set a type’s card appearance one field at a time with `reportIcon.TYPE` and `r
 The old `reportDeliveryMode` key is retired: reads return null, writes use `reportDeliveryModes.<kind>`. Bare config reads include the active-type map; new and recreated types default to queue.
 
 Discover your project's configured report types and guidance with `bb work-board report-types --project PREFIX` (add `--json` for structured output). `show KEY --brief` also lists sender guidance and recipients. Configure one field at a time with `reportWhen.TYPE` and `reportAction.TYPE`; stage sender guidance before adding a custom type.
+
+
+For a missing contract in an approved plan, the current development lead or assigned code reviewer calls `work_board_report_plan_defect {key, version, missed, failure}` with the approved version, omitted contract and observed failure. It returns the card to planning and stops development sessions. End the turn after the call.

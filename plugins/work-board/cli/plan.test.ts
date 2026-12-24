@@ -338,6 +338,7 @@ it("exposes Context Pack history to the builder and omits payload from ordinary 
   const { file, ok, run, harness } = await setup();
   const pack = { scope: ["src"], files: [{ path: "src/index.ts", mode: "change", contracts: [{ name: "run", consumers: [{ path: "other/use.ts", line: 9 }] }] }], uiComponents: [], sources: ["src/index.ts"] };
   expect(JSON.parse(await ok(["show", "EXA-1", "--with-plan", "--json"])).contextPack).toBeNull();
+  const marker = await file(".git", "gitdir: elsewhere");
   const path = await file("context.json", JSON.stringify(pack));
   const absent = await file("absent.json", JSON.stringify({ ...pack, files: [{ path: "srcindex.ts", mode: "read", contracts: [] }] }));
   await file("src/index.ts", "");
@@ -356,7 +357,6 @@ it("exposes Context Pack history to the builder and omits payload from ordinary 
   const preflight = await harness.runCli(["preflight", "EXA-1", "--json"]);
   expect(preflight.stdout).not.toContain("description");
   // The paths are relative to the repository root, also for a caller in one of its folders with no environment.
-  const marker = await file(".git", "gitdir: elsewhere");
   const inside = await harness.runCli(["context-pack", "set", "EXA-1", "--file", path], { cwd: join(dirname(marker), "src") });
   expect(inside.exitCode, inside.stderr).toBe(0);
 });

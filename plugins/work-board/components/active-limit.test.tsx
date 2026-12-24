@@ -189,3 +189,10 @@ it("shows an automatic change and its log entry at the same time, in the viewer'
   expect(entry).toContain(` ${clock} · limit_changed`);
   expect(clock).not.toBe(changed.at.slice(11, 16));
 });
+
+
+it("shows decimal shares when their rounded values coincide", () => {
+  Object.assign(state, { auto: { enabled: true, min: 1, max: 10, change: { ...change(3, 2, 112, 22.4), usual: 22.1 } } });
+  render(<ActiveLimitSettings projectId="project_example" />);
+  expect(screen.getByTestId("auto-limit-reason").textContent).toContain("used 22.4% of the spend in the last 7 days. Its usual share is 22.1%");
+});

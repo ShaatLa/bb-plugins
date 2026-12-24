@@ -1,3 +1,5 @@
+import { useQueuePlaces } from "../../shell/queue-places";
+import type { CardStateQueue } from "../../components/card-state";
 import { sortTasks } from "../../shared/sort";
 import { waitingOrder } from "../../shared/waiting-on-owner";
 import { displayName } from "../../shared/display-name.js";
@@ -169,6 +171,7 @@ interface TaskCardProps {
   task: Task;
   labelsById: Map<string, Label>;
   meta: BoardCardMeta;
+  queue?: CardStateQueue;
   ghost?: boolean;
   dragging?: boolean;
   onElement?: (taskId: string, element: HTMLDivElement | null) => void;
@@ -223,6 +226,7 @@ const TaskCard = memo(function TaskCard({
   task,
   labelsById,
   meta,
+  queue,
   ghost = false,
   dragging = false,
   onElement,
@@ -273,7 +277,8 @@ const TaskCard = memo(function TaskCard({
     report: meta.report,
     pauses: meta.pauses,
     blockedBy: meta.blockedBy,
-    queue: meta.queue,
+    queue,
+    queueMetadata: meta.queue,
     scheduledStart: meta.scheduledStart,
     advisories: meta.advisories,
   });
@@ -503,6 +508,7 @@ export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
   const labelQuery = useLabels([projectId]);
   // With a day a moved sub-task is a card of its own, so it needs its metadata too.
   const dayCards = dayActive ? (board.data?.subtasks ?? []).filter((task) => transitions.ids?.has(task.id)) : [];
+  const queuePlaces = useQueuePlaces([projectId]);
   const metadata = useBoardMetadata([...(board.data?.tasks ?? []), ...dayCards], projectId, !board.isFetching && board.data !== undefined);
   const labelsById = useMemo(() => new Map((labelQuery.data ?? []).map((label) => [label.id, label])), [labelQuery.data]);
   const metaByTaskId = useMemo(() => {
@@ -938,6 +944,7 @@ export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
           statusLabel={statusLabel}
           labelsById={labelsById}
           meta={metaByTaskId.get(task.id) ?? EMPTY_META}
+          queue={queuePlaces?.get(task.id)}
           prSummary={prSummaries.data?.get(task.id)}
           subtasks={subtasksByParent.get(task.id)}
           separateSubtasks={dayActive}
@@ -1049,6 +1056,7 @@ export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
               task={ghostTask}
               labelsById={labelsById}
               meta={metaByTaskId.get(ghostTask.id) ?? EMPTY_META}
+              queue={queuePlaces?.get(ghostTask.id)}
               questionCounts={questionCounts.data}
               questionKinds={questionCounts.details}
               subtasks={subtasksByParent.get(ghostTask.id)}

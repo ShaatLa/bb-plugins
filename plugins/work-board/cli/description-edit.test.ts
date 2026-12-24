@@ -68,7 +68,7 @@ async function setup() {
   const advisory = async () => {
     const json = await show();
     const text = await ok(["show", "EXA-1"]);
-    const line = text.split("\n").find((entry) => entry.includes("описание изменено после утверждения плана"));
+    const line = text.split("\n").find((entry) => entry.includes("description edited after plan approval"));
     expect(Boolean(line)).toBe("descriptionChangedAfterApproval" in json);
     return { json: json.descriptionChangedAfterApproval, line };
   };
@@ -92,7 +92,7 @@ describe("description edited after plan approval", () => {
     await edit("Second");
     const { json, line } = await advisory();
     expect(json).toEqual({ approvedVersion: 1, editedBy: `agent (${AGENT})`, editedAt: new Date().toISOString() });
-    expect(line).toContain(`описание изменено после утверждения плана v1 · agent (${AGENT}) · ${new Date().toISOString()}`);
+    expect(line).toContain(`description edited after plan approval v1 · agent (${AGENT}) · ${new Date().toISOString()}`);
   });
 
   it("attributes an editor edit to its default author and keeps it over writes that change no text or have no author", async () => {

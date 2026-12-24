@@ -130,16 +130,15 @@ it.each(["board", "list"])("shows a report on the %s only when its type reaches 
 
 it.each(["board", "list"])("names the lead whose queue a card waits in, on the %s", async (view) => {
   const { project, idleTask, rpc, sdk } = setup();
-  const original = rpc.listTaskCardMeta!;
-  rpc.listTaskCardMeta = async (input: unknown) => {
-    const result = await original(input) as { metadata: Array<{ taskId: string }> };
-    return { metadata: result.metadata.map((row) => row.taskId === idleTask.id ? { ...row, queue: { kind: "executor", threadId: "thr_queue_lead", position: 7, lanePosition: 2 } } : row) };
-  };
+  rpc.projectQueueList = async () => ({ entries: [
+    { taskId: "first", threadId: "thr_queue_lead", position: 1 },
+    { taskId: idleTask.id, threadId: "thr_queue_lead", position: 2, waiting: { reason: "behind_head", detail: "waiting behind HLT-9" } },
+  ] });
   const get = async () => makeThreadResponse({ id: "thr_queue_lead", title: "HLT-1 lead: reports" });
-  const slot = renderSlot(app.navPanels[0]!, { subPath: `${project.id}?view=${view}` }, { rpc, sdk: { threads: { ...sdk.threads, get } } });
+  const slot = renderSlot(app.navPanels[0]!, { subPath: `${project.id}?view=${view}` }, { rpc, sdk: { threads: { ...sdk.threads, get, list: async () => [] } } });
   const state = () => slot.container.querySelector(`[data-task-key="${idleTask.key}"] [data-card-state]`);
   await waitFor(() => expect(state()?.getAttribute("aria-label")).toContain("Queue of HLT-1 lead: reports"));
-  expect(state()?.textContent).toBe("#7 in queue");
+  expect(state()?.textContent).toBe("waiting behind HLT-9");
 });
 
 it.each(["board", "list"])("refreshes report appearance on the %s after its project changes, even without a session", async view => {

@@ -1,5 +1,5 @@
 import { useWaitingOnOwner } from "../../shell/task-statuses.js";
-import { CardStateLine, useCardState } from "../../components/card-state";
+import { CardStateLine, useCardState, type CardStateQueue } from "../../components/card-state";
 import { PullRequestSummary, type PrSummary } from "../../components/pr-summary";
 import { memo, useState, type CSSProperties } from "react";
 import type {
@@ -85,6 +85,7 @@ interface TaskRowProps {
   planApproval?: boolean;
   task: Task;
   meta: TaskRowMeta | undefined;
+  queue?: CardStateQueue;
   project: Project | undefined;
   showProject: boolean;
   labelsById: Map<string, Label>;
@@ -105,6 +106,7 @@ export const TaskRow = memo(function TaskRow({
   planApproval,
   task,
   meta,
+  queue,
   project,
   showProject,
   labelsById,
@@ -129,7 +131,8 @@ export const TaskRow = memo(function TaskRow({
     report: meta?.report,
     pauses: meta?.pauses,
     blockedBy: meta?.blockedBy,
-    queue: meta?.queue,
+    queue,
+    queueMetadata: meta?.queue,
     scheduledStart: meta?.scheduledStart,
     advisories: meta?.advisories,
     note: planIterationHold ? `Split or allow more revisions: ${planIterationHold.used}/${planIterationHold.limit} versions after approval` : undefined,

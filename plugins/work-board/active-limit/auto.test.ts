@@ -47,6 +47,14 @@ async function full(f: AutoFixture, { dispatch = true } = {}) {
 }
 
 describe("the sweep", () => {
+  it("keeps one decimal when whole shares coincide", async () => {
+    const f = setup();
+    automatic(f, 3);
+    forecast(f, 112, 22.4, 22.1);
+    await sweep(f);
+    expect(log(f)[0]!.cause).toContain("share of the last 7 days 22.4%, usual 22.1%");
+  });
+
   it("lowers by one above 100% for a project over its usual share, at most once in six hours and not below the lower bound", async () => {
     const f = setup();
     automatic(f, 3, 1, 5);
