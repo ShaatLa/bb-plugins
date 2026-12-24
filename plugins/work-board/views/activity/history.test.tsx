@@ -31,6 +31,11 @@ const detached = "Thread detached: @thread:thr_example";
 it("folds session events with counts and expands their original records", async () => {
   const slot = historySlot([attached, attached, detached, 'Thread "Worker" failed · thr_example']);
   const group = await slot.findByRole("button", { name: /Sessions changed: 2 attached, 1 detached, 1 failed/ });
+  const time = group.querySelector("time")!;
+  const last = new Date(Date.UTC(2026, 0, 1, 0, 3)).toISOString();
+  expect(time.dateTime).toBe(last);
+  expect(time.title).toBe(new Date(last).toLocaleString());
+  expect(time.textContent).toMatch(/(?:ago|just now)$/);
   expect(slot.queryByText(/Thread detached:/)).toBeNull();
   fireEvent.click(group);
   expect(slot.getByText(/Thread detached:/)).toBeTruthy();

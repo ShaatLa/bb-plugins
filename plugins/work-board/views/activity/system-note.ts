@@ -12,7 +12,7 @@ export interface SystemNote {
   done?: boolean;
   evidence?: { href: string } | { commentId: string };
   /** The block under the line. */
-  lines?: { text: string; removed?: boolean; muted?: boolean }[];
+  lines?: { text: string; removed?: boolean }[];
   /** Text that stays closed until asked for. */
   details?: string;
 }
@@ -71,7 +71,7 @@ export function systemNote(comment: Pick<DisplayComment, "body" | "subject" | "a
   if (withdrawn) return {
     text: `Question withdrawn: «${firstWords(withdrawn[2]!)}»`,
     actor: withdrawn[1]!,
-    lines: [{ text: withdrawn[3]!, muted: true }, ...(withdrawn[4] ? [{ text: "An owner decision replaced the check; the check answer was retained.", muted: true }] : [])],
+    lines: [{ text: withdrawn[3]! }, ...(withdrawn[4] ? [{ text: "An owner decision replaced the check; the check answer was retained." }] : [])],
   };
   const smoke = parseSmokeNote(body, subject);
   if (smoke) {
@@ -88,14 +88,6 @@ export function systemNote(comment: Pick<DisplayComment, "body" | "subject" | "a
 export function systemText(body: string): string {
   if (!body.startsWith("Scope change saved ")) return body;
   return body.replace(/ Manager: none · (?:none|disabled \([^()]*\))$/, "");
-}
-
-/** `16:33` today, the date with the time on other days; a 24-hour clock in every locale. */
-export function noteTime(iso: string, nowMs: number, locale: string | string[] = []): string {
-  const then = new Date(iso);
-  if (Number.isNaN(then.getTime())) return "";
-  const clock = { hour: "2-digit", minute: "2-digit", hourCycle: "h23" } as const;
-  return then.toDateString() === new Date(nowMs).toDateString() ? then.toLocaleTimeString(locale, clock) : then.toLocaleString(locale, { year: "numeric", month: "2-digit", day: "2-digit", ...clock });
 }
 
 const SESSION_REF = /@thread:(thr_[A-Za-z0-9_-]+)(?:#msg=\d+)?|agent \((thr_[A-Za-z0-9_-]+)\)|\b(thr_[A-Za-z0-9_-]+)/g;

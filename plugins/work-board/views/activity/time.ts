@@ -31,31 +31,11 @@ export function formatRelativeTime(iso: string, nowMs: number): string {
   return `${Math.round(hours / 24)}d ago`;
 }
 
-interface SystemBodySegment {
-  text: string;
-  bold: boolean;
-}
-
 export function threadLinkKind(body: string): "attached" | "detached" | "failed" | null {
   if (body.startsWith("Thread attached")) return "attached";
   if (body.startsWith("Thread detached")) return "detached";
   if (/^Thread ".*" failed · thr_\S+$/.test(body)) return "failed";
   return null;
-}
-
-export function splitSystemBody(
-  body: string,
-  authorName: string,
-): SystemBodySegment[] {
-  const suffix = `by ${authorName}`;
-  if (authorName.trim() !== "" && body.endsWith(suffix)) {
-    const prefix = body.slice(0, body.length - authorName.length);
-    return [
-      { text: prefix, bold: false },
-      { text: authorName, bold: true },
-    ];
-  }
-  return [{ text: body, bold: false }];
 }
 
 export function formatFileSize(sizeBytes: number): string {

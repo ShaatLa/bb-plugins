@@ -619,6 +619,25 @@ describe("DoD system journal", () => {
   });
 });
 
+describe("system event presentation", () => {
+  it.each([
+    "Definition of done add by You: item 2 itemid \"Second\"",
+    "Dependency added by You",
+  ])("uses muted text and a relative timestamp for %s", (body) => {
+    const createdAt = "2026-07-15T00:00:00.000Z";
+    const { container } = render(<SystemEvent comment={{ ...comment("system"), body, createdAt }} nowMs={Date.parse(createdAt) + 360000} />);
+    const row = container.querySelector("[data-comment-id]")!;
+    expect(row.className).toContain("text-xs");
+    expect(row.className).toContain("text-muted-foreground");
+    expect(row.querySelector(".font-medium")).toBeNull();
+    const time = row.querySelector("time")!;
+    expect(time.textContent).toBe("6m ago");
+    expect(time.title).toBe(new Date(createdAt).toLocaleString());
+    expect(time.parentElement?.className).not.toContain("text-muted-foreground/70");
+    if (body.startsWith("Definition")) expect(screen.getByText("Second").parentElement?.className).toContain("text-foreground");
+  });
+});
+
 describe("short system notes", () => {
   const row = (body: string, authorName = "You") => render(<SystemEvent comment={{ ...comment("system"), authorName, body }} nowMs={Date.parse("2026-07-15T00:01:00.000Z")} />);
 

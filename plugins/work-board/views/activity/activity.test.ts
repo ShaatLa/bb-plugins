@@ -4,7 +4,6 @@ import {
   commentByline,
   formatFileSize,
   formatRelativeTime,
-  splitSystemBody,
 } from "./time.js";
 
 const NOW = Date.parse("2026-07-15T12:00:00.000Z");
@@ -65,27 +64,6 @@ describe("formatRelativeTime", () => {
 
   it("returns empty for an unparseable timestamp", () => {
     expect(formatRelativeTime("not-a-date", NOW)).toBe("");
-  });
-});
-
-describe("splitSystemBody", () => {
-  it("bolds the trailing author of a server system comment", () => {
-    expect(splitSystemBody("Status changed to Done by You", "You")).toEqual([
-      { text: "Status changed to Done by ", bold: false },
-      { text: "You", bold: true },
-    ]);
-  });
-
-  it("leaves bodies without the by-author suffix untouched", () => {
-    expect(splitSystemBody("Task attached to thread", "You")).toEqual([
-      { text: "Task attached to thread", bold: false },
-    ]);
-  });
-
-  it("does not bold when the author only appears mid-sentence", () => {
-    expect(splitSystemBody("You changed the status", "You")).toEqual([
-      { text: "You changed the status", bold: false },
-    ]);
   });
 });
 

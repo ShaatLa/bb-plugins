@@ -46,7 +46,6 @@ import { hasNativeThreadReference, withNativeThreadMentions } from "../../shared
 import {
   formatFileSize,
   formatRelativeTime,
-  splitSystemBody,
   threadLinkKind,
   useNowTick,
 } from "./time.js";
@@ -57,7 +56,7 @@ import { useOpenThread } from "../../components/open-thread";
 import { BbLink } from "../../components/bb-link";
 import { useThreadNames } from "../../components/thread-names";
 import { truncateTitle } from "../../shared/first-words.js";
-import { noteTime, sessionSegments, systemNote, systemText } from "./system-note.js";
+import { sessionSegments, systemNote, systemText } from "./system-note.js";
 import { THREAD_NAME_MAX } from "./thread-label.js";
 
 interface FeedEntry {
@@ -349,6 +348,10 @@ function SessionText({ text, titles, open }: { text: string; titles: ReadonlyMap
 
 const noteLink = "underline decoration-subtle-foreground underline-offset-[3px]";
 
+function SystemTime({ createdAt, nowMs }: { createdAt: string; nowMs: number }) {
+  return <time dateTime={createdAt} title={new Date(createdAt).toLocaleString()}>{formatRelativeTime(createdAt, nowMs)}</time>;
+}
+
 export function SystemEvent({ comment, nowMs, commentIds, onShowComment }: {
   comment: DisplayComment;
   nowMs: number;
@@ -362,12 +365,12 @@ export function SystemEvent({ comment, nowMs, commentIds, onShowComment }: {
   const shown = (text: string) => <SessionText text={text} titles={titles} open={openThread} />;
   const note = systemNote(comment);
   const dod = comment.body.startsWith("Definition of done ");
-  const dot = <span aria-hidden className={cn("mx-[7px] size-2 shrink-0 rounded-full border-2 border-muted bg-card", note && "mt-1.5")} />;
+  const dot = <span aria-hidden className={cn("mx-[7px] size-2 shrink-0 rounded-full border-2 border-muted bg-card", note && "mt-[5px]")} />;
   if (note) {
     const { evidence } = note;
     const muted = "text-muted-foreground";
     return (
-      <div data-comment-id={comment.id} className="relative z-[1] my-2 flex items-start gap-2 text-[0.875rem] leading-[1.45]">
+      <div data-comment-id={comment.id} className="relative z-[1] my-2 flex items-start gap-2 text-xs leading-[1.45] text-muted-foreground">
         {dot}
         <div className="min-w-0 [overflow-wrap:anywhere]">
           <div>
@@ -384,14 +387,14 @@ export function SystemEvent({ comment, nowMs, commentIds, onShowComment }: {
               <span className={muted}> · </span>
               <button type="button" aria-expanded={detailsOpen} className={noteLink} onClick={() => setDetailsOpen(!detailsOpen)}>details</button>
             </> : null}
-            <span className={muted}> · <time dateTime={comment.createdAt}>{noteTime(comment.createdAt, nowMs)}</time></span>
+            <span className={muted}> · <SystemTime createdAt={comment.createdAt} nowMs={nowMs} /></span>
           </div>
-          {note.lines ? <div className="mt-1 space-y-[3px] border-l-2 border-border pl-3">
+          {note.lines ? <div className="mt-1 space-y-[3px] border-l-2 border-border pl-3 text-foreground">
             {note.lines.map((line, index) => line.removed
-              ? <div key={index}><del className={cn(muted, "decoration-subtle-foreground")}>{shown(line.text)}</del></div>
-              : <div key={index} className={cn("whitespace-pre-wrap", line.muted && muted)}>{shown(line.text)}</div>)}
+              ? <div key={index}><del className="decoration-subtle-foreground">{shown(line.text)}</del></div>
+              : <div key={index} className="whitespace-pre-wrap">{shown(line.text)}</div>)}
           </div> : null}
-          {detailsOpen && note.details !== undefined ? <div className="mt-1 whitespace-pre-wrap border-l-2 border-border pl-3">{shown(note.details)}</div> : null}
+          {detailsOpen && note.details !== undefined ? <div className="mt-1 whitespace-pre-wrap border-l-2 border-border pl-3 text-foreground">{shown(note.details)}</div> : null}
         </div>
       </div>
     );
@@ -400,19 +403,10 @@ export function SystemEvent({ comment, nowMs, commentIds, onShowComment }: {
     <div data-comment-id={comment.id} className="relative z-[1] my-2 flex items-center gap-2 text-xs text-muted-foreground">
       {dot}
       <span className={cn("min-w-0", dod ? "whitespace-pre-wrap break-all" : "truncate")}>
-        {splitSystemBody(systemText(comment.body), comment.authorName).map(
-          (segment, index) =>
-            segment.bold ? (
-              <span key={index} className="font-medium text-foreground/80">
-                {shown(segment.text)}
-              </span>
-            ) : (
-              <span key={index}>{shown(segment.text)}</span>
-            ),
-        )}
-        <span className="text-muted-foreground/70">
+        {shown(systemText(comment.body))}
+        <span>
           {" · "}
-          {dod ? <time dateTime={comment.createdAt}>{new Date(comment.createdAt).toLocaleString()}</time> : formatRelativeTime(comment.createdAt, nowMs)}
+          <SystemTime createdAt={comment.createdAt} nowMs={nowMs} />
         </span>
       </span>
     </div>
@@ -797,7 +791,7 @@ export function TaskActivity({ taskId, pullRequests }: TaskActivityProps) {
           return <div key={id}>
             <button type="button" aria-expanded={open} className="relative z-[1] my-2 flex items-center gap-2 text-xs text-muted-foreground" onClick={() => setExpanded({ taskId, ids: open ? expandedIds.filter((value) => !members.includes(value)) : [...expandedIds, id] })}>
               <span aria-hidden className="mx-[7px] size-2 shrink-0 rounded-full border-2 border-muted bg-card" />
-              <span>{open ? "⌄" : "›"} Sessions changed: {counts.map(({ kind, count }) => `${count} ${kind}`).join(", ")} · {formatRelativeTime(group[group.length - 1].comment.createdAt, nowMs)}</span>
+              <span>{open ? "⌄" : "›"} Sessions changed: {counts.map(({ kind, count }) => `${count} ${kind}`).join(", ")} · <SystemTime createdAt={group[group.length - 1].comment.createdAt} nowMs={nowMs} /></span>
             </button>
             {open ? group.map((item) => systemEvent(item.comment)) : null}
           </div>;

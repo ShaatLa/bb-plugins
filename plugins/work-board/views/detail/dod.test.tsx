@@ -507,11 +507,15 @@ it('places the accessible handle before the checkbox and keeps it visible', asyn
   expect(document.activeElement).toBe(handle);
 });
 
-it('keeps the row actions out of the text width', async () => {
+it('reserves a square row action column after the item text', async () => {
   const slot = renderSlot({ component: () => <TasksRefreshProvider><DefinitionOfDone task={task} editable session={false} /></TasksRefreshProvider> }, {}, { rpc: { dodShow: () => ({ dod: { frozen: false, items: [{ id: 'a', text: 'First', checked: false }] } }) } });
   const actions = await slot.findByRole('button', { name: 'Actions for First' });
-  expect(actions.parentElement!.classList).toContain('absolute');
-  expect(actions.closest('li')!.classList).toContain('relative');
+  expect(actions.classList).toContain('size-5');
+  expect(actions.classList).toContain('focus-visible:bg-state-hover');
+  expect(actions.classList).toContain('before:-inset-1');
+  expect(actions.parentElement!.classList).toContain('shrink-0');
+  expect(actions.parentElement!.classList).not.toContain('absolute');
+  expect(actions.closest('li')!.textContent).toContain('First');
   fireEvent.pointerDown(actions, { button: 0, ctrlKey: false });
   expect(await slot.findByRole('menuitem', { name: 'Edit' })).toBeTruthy();
   expect(slot.getByRole('menuitem', { name: 'Remove' })).toBeTruthy();

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { noteTime, sessionSegments, systemNote, systemText } from "./system-note";
+import { sessionSegments, systemNote, systemText } from "./system-note";
 
 const a = { id: "11111111-1111-4111-8111-111111111111", text: "First", checked: false };
 const b = { id: "22222222-2222-4222-8222-222222222222", text: "Second", checked: false };
@@ -30,7 +30,7 @@ const rows: Array<[string, string, string, string | undefined, object]> = [
   ["question revised", "Question revised (revision 2): Which share?\nA new decision is required; the previous answer is retained in question history.", "Question revised (revision 2): Which share?", undefined,
     { text: "Question revised, revision 2: «Which share?»", actor: "You" }],
   ["question withdrawn", "Question withdrawn by You: Which share? — Reason: Replaced", "Question withdrawn by You (revision 2): Which share? — Reason: Replaced", undefined,
-    { text: "Question withdrawn: «Which share?»", actor: "You", lines: [{ text: "Replaced", muted: true }] }],
+    { text: "Question withdrawn: «Which share?»", actor: "You", lines: [{ text: "Replaced" }] }],
   ["smoke test", `Smoke test for check 01ABC rev 1 (${prompt}): PASS: opened.`, "Smoke test for check 01ABC rev 1: PASS: opened.", prompt,
     { text: `Smoke test of the check «${prompt}» passed`, details: "PASS: opened." }],
 ];
@@ -78,12 +78,6 @@ describe("system notes", () => {
     expect(verdict("PASS/FAIL: FAIL, panel never opened.")).toBe("Smoke test of a check");
     expect(verdict("PASS / FAIL: FAIL, panel never opened.")).toBe("Smoke test of a check");
     expect(verdict("PASS: the panel opened.")).toBe("Smoke test of a check passed");
-  });
-
-  it("uses a 24-hour clock in a 12-hour locale, today and on other days", () => {
-    const at = new Date(2026, 6, 15, 16, 33).toISOString();
-    expect(noteTime(at, new Date(2026, 6, 15, 18).getTime(), "en-US")).toBe("16:33");
-    expect(noteTime(at, new Date(2026, 6, 17).getTime(), "en-US")).toBe("07/15/2026, 16:33");
   });
 
   it("names a mark by its number without a subject", () => {
