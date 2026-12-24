@@ -219,6 +219,43 @@ describe("steps", () => {
     expect(f.launches()).toHaveLength(2);
   });
 
+  it.each(["between sweeps", "while the refusal is in flight"])("tells the manager about a refused description, starts the next card and retries after an edit %s", async (when) => {
+    const f = await setup();
+    const other = f.card("Small change", "todo");
+    await f.addLeadless(other);
+    const launch = f.world.startV2!;
+    const edit = async () => {
+      // Later than the claim of the refused launch.
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      await f.call("updateTask", { taskId: f.task.id, description: "Scope: plugins/a/" });
+    };
+    let refused = false;
+    f.world.startV2 = async (input) => {
+      if (refused || !input.args.includes(f.task.key)) return launch(input);
+      refused = true;
+      if (when === "while the refusal is in flight") await edit();
+      return { outcome: "refused", reasonCode: "builder:invalid_scope", retryable: false, message: "Add one card line such as Scope: plugins/example/." };
+    };
+    const told = () => f.sendBodies(MANAGER).filter((body) => body.includes("Add one card line such as Scope"));
+    await f.tick(3);
+    expect(told()).toHaveLength(1);
+    expect(await f.open()).toEqual([]);
+    expect(f.roles()).toContain("lead");
+    if (when === "between sweeps") {
+      expect(f.roles()).toEqual(["lead"]);
+      expect(f.queued()).toEqual([{ task_id: f.task.id, thread_id: START_QUEUE }]);
+      await f.tick(3);
+      expect(f.launches()).toHaveLength(2);
+      await edit();
+      await f.tick(2);
+    }
+    // The same step, with no queue move, answer or manual start.
+    expect(f.roles().sort()).toEqual(["discovery", "lead"]);
+    expect(f.launches()).toHaveLength(3);
+    expect(told()).toHaveLength(1);
+    expect(await f.open()).toEqual([]);
+  });
+
   it("does not hold the next card while a step is at work", async () => {
     const f = await setup();
     const other = f.card("Small change", "todo");
@@ -732,12 +769,20 @@ describe("development plan defects", () => {
     const call = (caller: string, version = 2) => f.harness.callAgentTool("work_board_report_plan_defect", { key: f.task.key, version, missed: "Missing contract", failure: "The transition fails" }, { threadId: caller } as never);
     expect(await call("thr_other")).toMatchObject({ isError: true });
     expect(await call(lead, 1)).toMatchObject({ isError: true });
+    const waiting = f.card("Waiting", "todo");
+    await f.addLeadless(waiting);
+    const told = () => f.sendBodies(MANAGER).filter(body => body.includes("The transition fails"));
     const response = await call(reporter === "lead" ? lead : reviewer);
     expect((response as { isError?: boolean }).isError, JSON.stringify(response)).toBeFalsy();
     expect(stopped.sort()).toEqual([lead, impl].sort());
     expect(f.status(f.task)).toBe("planning");
     expect(f.planVersion()).toEqual({ version: 2, state: "changes_requested" });
-    expect(f.queuedRow()).toMatchObject({ thread_id: START_QUEUE });
+    // First in the queue, ahead of the card nobody started, and the manager is told why once.
+    expect(f.queued()).toEqual([{ task_id: f.task.id, thread_id: START_QUEUE }, { task_id: waiting.id, thread_id: START_QUEUE }]);
+    expect(await call(reporter === "lead" ? lead : reviewer)).toMatchObject({ isError: true });
+    expect(told()).toHaveLength(1);
+    expect(told()[0]).toContain(f.task.key);
+    expect(told()[0]).toContain("Missing contract");
     expect(f.store.tasks.listTaskThreads(f.task.id).find(x => x.threadId === lead)).toMatchObject({ historicalLead: true });
     const show = await f.harness.runCli(["show", f.task.key, "--with-plan", "--json"]);
     expect(show.exitCode, show.stderr).toBe(0);

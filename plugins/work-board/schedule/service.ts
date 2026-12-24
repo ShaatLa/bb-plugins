@@ -18,7 +18,7 @@ import { firstReachable, searchAttentionMarker } from "../steer";
 import { StartRefusal, checkAgent } from "./agent";
 import { callStart, callStartV2, isDefiniteRefusal, isRetryableRefusal, reasonCodeOf, resolveMode } from "./policy";
 import {
-  AUTO_UNASSIGNED_ORIGIN, SCHEDULES_REMOVED, activeStart, assertMayEdit, cardFacts, claimManualStart, currentStart, getStart, markAttached, markerOf, recordOutcome,
+  AUTO_UNASSIGNED_ORIGIN, CARD_REFUSED_NOTICE, SCHEDULES_REMOVED, activeStart, assertMayEdit, cardFacts, claimManualStart, currentStart, getStart, markAttached, markerOf, recordOutcome,
   queueStayMoved, resolveCommand, resolveStart, setLaunchParent, settleAutoNotLaunched, toStart, unfinishedPredecessors, type Launch, type ScheduledStart,
 } from "./store";
 import { splitArgs, withoutFinalPeriod } from "./when";
@@ -41,13 +41,14 @@ const fillKey = (args: string[], key: string) => args.map((arg) => arg.replaceAl
 type StartNoticeRow = NoticeRow & { notice_id: string; start_id: string; kind: string; detail: string; created_at: string };
 function noticeText(_db: Database, row: StartNoticeRow, why: Why): string {
   const link = taskMarkdownLink(row.task_key);
+  if (row.kind === CARD_REFUSED_NOTICE) return `The start of ${link} was refused and nothing was started: ${withoutFinalPeriod(row.detail)}. Only an edit of the card's description can fix this; Work Board starts it again by itself after the edit. The cards behind it are not held.`;
   return [
     row.kind === "refused" ? `The start of ${link} was refused and nothing was started: ${withoutFinalPeriod(row.detail)}.` : `The start of ${link} has an unknown outcome: ${withoutFinalPeriod(row.detail)}. A session may exist; the start is not retried. Check the project's threads, then run: ${resolveCommand(row.task_key)}.`,
     `Started by ${row.setter}.`,
     why === "archived" ? `You get this because ${row.setter} is archived or gone.` : why === "none" ? `You get this because ${row.setter} is archived or gone and no live parent was found.` : why === "owner" ? "You get this because the start was made by the owner, not by a thread." : "",
   ].filter(Boolean).join(" ");
 }
-export const drainStartNotices = createOnceNotices<StartNoticeRow>({ table: "scheduled_start_notices", key: "notice_id", order: "created_at", label: "Start notice", marker: (row) => `<!-- work-board-scheduled-start-notice:${row.notice_id} -->`, text: noticeText });
+export const drainStartNotices = createOnceNotices<StartNoticeRow>({ table: "scheduled_start_notices", key: "notice_id", order: "created_at", label: "Start notice", marker: (row) => `<!-- work-board-scheduled-start-notice:${row.notice_id} -->`, text: noticeText, managerOnly: (row) => row.kind === CARD_REFUSED_NOTICE });
 
 // --- Resolving what a start needs ---
 

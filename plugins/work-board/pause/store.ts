@@ -3,6 +3,7 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { notifyAttentionChanged, touchAttention } from "../attention/ledger";
 import { isClosedStatus } from "../shared/workflow-policy";
 import { createUlid } from "../db/store";
+import { managerOf } from "../queue/store";
 import { transitionExecutors } from "./executor";
 import { MAX_PAUSE_MS } from "../shared/pause";
 import { noteResume, noteReturned, resumeHold } from "../active-limit/admission";
@@ -219,7 +220,7 @@ function inheritedCoverage(db: Database, taskId: string, nowMs: number): string 
   fillCoverage(spans);
   return new Date(last.coverage!).toISOString();
 }
-export function startManualPause(db: Database, taskId: string, reason: string, durationMs: number, actor: string): PauseRow {
+export function startManualPause(db: Database, taskId: string, reason: string, durationMs: number, actor: string, verifiedThread?: string): PauseRow {
   const clean = reason.trim();
   if (!clean || clean.length > 300) throw new Error("Pause reason must contain 1–300 characters");
   if (!Number.isInteger(durationMs) || durationMs < 60_000) throw new Error("Pause duration must be at least 1 minute");
@@ -242,6 +243,9 @@ export function startManualPause(db: Database, taskId: string, reason: string, d
     db.prepare<(string | number | null)[]>("INSERT INTO task_pauses(id,task_id,source,signal,thread_id,reason,started_at,until,applied,coverage_started_at) VALUES (?,?,?,?,?,?,?,?,?,?)").run(row.id, taskId, row.source, row.signal, row.thread_id, row.reason, row.started_at, row.until, row.applied, row.coverage_started_at!);
     db.prepare<(string | number | null)[]>("INSERT INTO pause_log(project_id,task_id,task_key,at,event,source,signal,thread_id,arm,applied,until,detail,coverage_started_at) VALUES (?,?,?,?,'start','manual','manual',?,?,1,?,?,?)").run(task.project_id, taskId, task.key, at, actor, "auto", until, clean, row.coverage_started_at!);
     comment(db, taskId, `Paused by ${actor}: ${clean}, until ${until}`, at);
+    // The manager's pause answers a report as its decision does: the report leaves the card, the Current state stays.
+    // `actor` is what the caller says and only attributes the pause; the report is dropped on the server's own caller.
+    if (verifiedThread && verifiedThread === managerOf(db, task.project_id)) db.prepare<[string]>("UPDATE tasks SET pending_report_id=NULL WHERE id=?").run(taskId);
     touchAttention(db, [taskId]);
     return row;
   })();

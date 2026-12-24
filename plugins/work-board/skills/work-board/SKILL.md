@@ -28,6 +28,8 @@ In a project with `triage=on`, `preflight` and `show` may print a `Triage:` line
 
 A triaged card may be planned by the planning pipeline, one fresh session per step (discovery, planner, critic). In a step session do only your step: discovery saves the Context Pack, the planner saves the plan, the critic reviews it; then end your turn. Work Board submits the plan to the critic. A planner asks the owner with `question add` and ends; if the card is too large for one plan, it runs `bb work-board plan decompose KEY --file PATH` with 2–4 `{title, description, dod: [text], dependsOn: [index]}` instead.
 
+A reported plan defect puts the card first in the queue for a new planner and tells the manager once. When the builder refuses a card's description (`builder:invalid_scope`, for example no usable `Scope:` line), the manager is told and the owner is not asked: the manager edits the description, the queue skips the card until then and starts it by itself afterwards. `bb work-board pause` run from the manager's thread takes the report off the card; the Current state keeps its text.
+
 ## Work and handoff
 
 Replace Current state at milestones with `bb work-board update KEY --progress "…"` (4 KB). Include results, next step, blockers and evidence links. Keep history in comments. Post one `bb work-board comment KEY --body "…"` per meaningful result with validation and remaining risks. Attach long reports (8 KB comment limit). Never include secrets.

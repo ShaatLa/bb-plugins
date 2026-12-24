@@ -219,9 +219,15 @@ export function queueNewTask(db: Database, taskId: string, actor: string): Queue
   return add(db, { taskId, start: true, actor }, true);
 }
 
-/** Work Board returns a card to the leadless queue after an internally authorized transition. */
+/**
+ * Work Board returns a card to the queue after an internally authorized transition: a new stay with no lead, first in the project's order,
+ * so started work does not wait behind cards nobody started.
+ */
 export function queueReturnToPlanning(db: Database, taskId: string): QueueResult {
-  return add(db, { taskId, start: true, actor: "Work Board" }, true);
+  return db.transaction(() => {
+    leaveQueue(db, taskId, { cause: "plan defect", actor: "Work Board" });
+    return add(db, { taskId, start: true, position: 1, actor: "Work Board" }, true);
+  })();
 }
 
 function add(db: Database, input: { taskId: string; threadId?: string | undefined; start?: boolean | undefined; position?: number | undefined; actor: string }, internal: boolean): QueueResult {

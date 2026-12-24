@@ -213,3 +213,36 @@ it("traces automatic pauses in the log only, and keeps the comments of a manual 
   expect(systemComments()).toEqual([expect.stringMatching(/^Paused by thr_example: Waiting, until /), "Resumed: resume by owner (pause: Waiting)"]);
   await harness.dispose();
 });
+
+it("takes the report off a card when the project's manager pauses it, and keeps it under an automatic pause", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+  const store = createStore(bb);
+  const { registerTasksCli } = await import("../cli");
+  registerTasksApi(bb, store);
+  registerTasksCli(bb, store, { name: "Work Board", version: "test" });
+  const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
+  const db = bb.storage.database();
+  db.prepare("INSERT INTO attention_manager(tracker_id, manager, changed_at, previous) VALUES (?, 'thr_manager', ?, NULL)").run(project.id, new Date().toISOString());
+  // A report the manager receives is the kind a card shows.
+  db.prepare("INSERT INTO report_type_routes(project_id,kind,route) VALUES (?,'blocked','manager')").run(project.id);
+  const reported = (title: string) => {
+    const task = store.tasks.createTask({ projectId: project.id, title, status: "in_progress" });
+    db.prepare("UPDATE tasks SET progress_note='Waits for a release', progress_kind='blocked', pending_report_id='report' WHERE id=?").run(task.id);
+    return task;
+  };
+  const [manual, claimed, automatic] = [reported("Manual"), reported("Claimed"), reported("Automatic")];
+  const meta = async (taskId: string) => ((await harness.callRpc("listTaskCardMeta", { taskIds: [taskId] })) as { metadata: Array<{ report?: { kind: string }; pauses: Array<{ signal: string }> }> }).metadata[0]!;
+  expect((await meta(manual.id)).report?.kind).toBe("blocked");
+  const paused = await harness.runCli(["pause", manual.key, "--reason", "Waits for a release", "--for", "1h"], { threadId: "thr_manager" });
+  expect(paused.exitCode, paused.stderr).toBe(0);
+  // The RPC's actor is only a claim: the pause stands and the report stays.
+  await harness.callRpc("pauseTask", { taskId: claimed.id, reason: "Waits for a release", durationMs: 60_000, actor: "thr_manager" });
+  startSignalPause(db, automatic.id, "background", "thr_example", "Running", true);
+  expect((await meta(manual.id)).report).toBeUndefined();
+  expect((await meta(manual.id)).pauses.map((pause) => pause.signal)).toEqual(["manual"]);
+  expect(store.tasks.getTask(manual.id)!.progressNote).toBe("Waits for a release");
+  expect((await meta(claimed.id)).pauses.map((pause) => pause.signal)).toEqual(["manual"]);
+  expect((await meta(claimed.id)).report?.kind).toBe("blocked");
+  expect((await meta(automatic.id)).report?.kind).toBe("blocked");
+  await harness.dispose();
+});

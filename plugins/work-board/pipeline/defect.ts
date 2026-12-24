@@ -2,13 +2,17 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import type { TasksApiStore } from "../api";
 import { publishCommentsChanged, publishTasksChanged } from "../api";
+import { liveManager } from "../notices/once";
 import { removeExemption } from "../plan-exemption/record";
 import { syncPlanDebt } from "../plan-debt/store";
 import { ensurePlanIterationHold } from "../plans/iteration-limit";
 import { autoDispatchEnabled } from "../queue/auto-settings";
-import { leaveQueue, queueReturnToPlanning, rowOf, START_QUEUE } from "../queue/store";
+import { queueReturnToPlanning } from "../queue/store";
 import { retireLead } from "../session-roles/service";
+import { errorMessage } from "../shared/errors";
+import { taskMarkdownLink } from "../shared/task-link";
 import { isClosedStatus, isCriticalWork, planningStatusOf } from "../shared/workflow-policy";
+import { deliverReport } from "../steer";
 import { dispatchOracle, type OracleSnapshot } from "../structured/oracle";
 import { triageEnabled, writeTriage } from "../triage/store";
 import { openQuestion, pipelineRun, stepStarts } from "./state";
@@ -41,9 +45,7 @@ export function returnDefect(db: Database, store: TasksApiStore, input: Input, s
     writeTriage(db, task.id, { route: "planning", critical: old?.critical === 1, reason: "plan defect", byThreadId: input.caller, at });
     db.prepare("UPDATE task_triage SET run_at=?,outcome=NULL,question_id=NULL,owes=NULL,defect_comment_id=? WHERE task_id=?").run(at, report.id, task.id);
     store.tasks.updateTask(task.id, { status: planning, statusLog: { by: "Work Board", cause: "plan defect" } });
-    const queued = rowOf(db, task.id);
-    if (queued && queued.thread_id !== START_QUEUE) leaveQueue(db, task.id, { actor: "Work Board", cause: "plan defect" });
-    if (rowOf(db, task.id)?.thread_id !== START_QUEUE) queueReturnToPlanning(db, task.id);
+    queueReturnToPlanning(db, task.id);
     if (!pipelineRun(db, task.id)) throw new Error("the project does not meet the planning pipeline prerequisites");
     syncPlanDebt(db, task.id);
     ensurePlanIterationHold(db, store.tasks, task.id, snapshots);
@@ -55,6 +57,17 @@ export function returnDefect(db: Database, store: TasksApiStore, input: Input, s
 export function defectReport(db: Database, taskId: string): { text: string } | null {
   const row = db.prepare<[string], { body: string }>("SELECT c.body FROM task_triage tr JOIN comments c ON c.id=tr.defect_comment_id AND c.task_id=tr.task_id WHERE tr.task_id=?").get(taskId);
   return row ? { text: row.body } : null;
+}
+
+/** Tells the project's manager once that a card came back; the defect comment stays the record when nobody can be told. */
+async function tellManager(bb: BbPluginApi, task: { projectId: string; key: string }, input: z.infer<typeof parameters>): Promise<void> {
+  try {
+    const manager = await liveManager(bb, bb.storage.database(), task.projectId);
+    if (manager.state !== "live") return;
+    const text = `${taskMarkdownLink(task.key)} returned to planning, first in the queue: plan defect in approved v${input.version}.\n\nMissed: ${input.missed}\n\nFailure: ${input.failure}`;
+    const outcome = await deliverReport(bb, manager.threadId!, text, false, () => true);
+    if (outcome !== "sent") bb.log.warn(`The manager was not confirmed told about the plan defect of ${task.key}: ${outcome}`);
+  } catch (error) { bb.log.warn(`The manager was not told about the plan defect of ${task.key}: ${errorMessage(error)}`); }
 }
 
 export function registerPlanDefectTool(bb: BbPluginApi, store: TasksApiStore): void {
@@ -80,6 +93,8 @@ export function registerPlanDefectTool(bb: BbPluginApi, store: TasksApiStore): v
       for (const snapshot of snapshots) dispatchOracle(bb, snapshot);
       publishTasksChanged(bb, task.id, task.projectId);
       publishCommentsChanged(bb, task.id);
+      // Before the stops: one of them may end the caller's own turn.
+      await tellManager(bb, result.task, parsed.data);
       const targets = [...new Set([...impl, result.lead])].sort((a, b) => Number(a === caller) - Number(b === caller));
       const failures: string[] = [];
       for (const threadId of targets) {

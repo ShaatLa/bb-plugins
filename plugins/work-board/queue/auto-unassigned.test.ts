@@ -720,6 +720,86 @@ describe("authenticated reservation, attachment guards, recovery and resolution"
   });
 });
 
+describe("a refusal only an edit of the card can fix", () => {
+  const refusal = { outcome: "refused" as const, reasonCode: "builder:invalid_scope", retryable: false, message: "Add one card line such as Scope: plugins/example/." };
+  const told = (f: F) => f.sendBodies(MANAGER).filter((body) => body.includes(refusal.message.slice(0, -1)));
+  const notices = (f: F) => f.db.prepare<[], { n: number }>("SELECT count(*) AS n FROM scheduled_start_notices").get()!.n;
+  const edit = async (f: F, taskId: string) => {
+    // Later than the claim of the refused launch.
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    await f.call("updateTask", { taskId, description: "Scope: plugins/example/" });
+  };
+
+  it("tells the manager once, starts the next card and retries after the description is edited", async () => {
+    const f = autoFixture(); setupUnassigned(f); wireStartV2(f);
+    const [bad, next] = [f.card("No scope", "todo"), f.card("Next", "todo")];
+    await f.addLeadless(bad); await f.addLeadless(next); f.auto(true);
+    const launch = f.world.startV2!;
+    let refuse = true;
+    f.world.startV2 = async (input) => refuse && input.args.includes(bad.key) ? refusal : launch(input);
+    await f.dispatch();
+    // The next card started; the refused one keeps its rank and says why.
+    expect(f.launches()).toHaveLength(2);
+    expect(f.queued()).toEqual([{ task_id: bad.id, thread_id: START_QUEUE }]);
+    const held = f.card("Behind", "todo"); await f.addLeadless(held);
+    expect((await startQueueWaiting(f.bb, f.tracker.id, f.store)).get(bad.id)).toMatchObject({ reason: "auto_skipped", detail: expect.stringContaining(refusal.message) });
+    expect((await startQueueWaiting(f.bb, f.tracker.id, f.store)).get(held.id)?.reason).toBe("auto_start");
+    await f.call("queueRemove", { taskId: held.id, actor: MANAGER });
+    await f.sweep(); await f.sweep();
+    expect(f.launches()).toHaveLength(2);
+    expect(told(f)).toHaveLength(1);
+    expect(notices(f)).toBe(1);
+
+    refuse = false;
+    await edit(f, bad.id);
+    await f.sweep();
+    expect(f.launches()).toHaveLength(3);
+    expect(f.launches()[2]!.args).toContain(bad.key);
+    expect(f.queued()).toEqual([]);
+    expect(told(f)).toHaveLength(1);
+  });
+
+  it("skips the card and names the reason code when the refusal has no message", async () => {
+    const f = autoFixture(); setupUnassigned(f); wireStartV2(f);
+    const card = f.card("No scope", "todo"); await f.addLeadless(card); f.auto(true);
+    f.world.startV2 = async () => ({ ...refusal, message: "" });
+    await f.dispatch();
+    await f.sweep();
+    expect(f.launches()).toHaveLength(1);
+    expect((await startQueueWaiting(f.bb, f.tracker.id, f.store)).get(card.id)).toMatchObject({ reason: "auto_skipped", detail: expect.stringContaining(refusal.reasonCode) });
+    expect(f.sendBodies(MANAGER).filter((body) => body.includes(refusal.reasonCode))).toHaveLength(1);
+  });
+
+  it("retries at once when the description was edited while the refusal was in flight", async () => {
+    const f = autoFixture(); setupUnassigned(f); wireStartV2(f);
+    const card = f.card("No scope", "todo"); await f.addLeadless(card); f.auto(true);
+    const launch = f.world.startV2!;
+    let calls = 0;
+    f.world.startV2 = async (input) => {
+      if (++calls > 1) return launch(input);
+      await edit(f, card.id);
+      return refusal;
+    };
+    await f.dispatch();
+    expect(f.launches()).toHaveLength(2);
+    expect(f.queued()).toEqual([]);
+  });
+
+  it("tells the manager when an unresolved attempt is confirmed as no-start", async () => {
+    const f = autoFixture(); setupUnassigned(f);
+    const card = f.card("Late", "todo"); await f.addLeadless(card); f.auto(true);
+    let receipt: any;
+    wireStartV2(f, async (_input, { reserve }) => { receipt = await reserve(); return refusal; });
+    await f.dispatch();
+    expect(notices(f)).toBe(0);
+    await f.gateCall("activeCards.settle.v1", { attemptId: receipt.attemptId, reservationId: receipt.reservationId, outcome: "no_start" });
+    expect(notices(f)).toBe(1);
+    await f.sweep(); await f.sweep();
+    expect(told(f)).toHaveLength(1);
+    expect(f.launches()).toHaveLength(1);
+  });
+});
+
 describe("retryable quota/provider refusals, permanent refusals and reminder/digest suppression", () => {
   it("retries retryable refusals with fresh UUID after cooldown and restart, isolates stays, and skips chips/notices", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });

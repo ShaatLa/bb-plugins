@@ -43,6 +43,12 @@ interface Row {
   attached: number; error: string | null; reason_code: string | null; manual: number; queue_stay: string | null;
   origin: string | null; step: PipelineStep | null; retry_after: string | null; auto_attach_blocked: string | null; created_at: string; updated_at: string;
 }
+/** The notice of such a refusal; it goes to the project's manager only. */
+export const CARD_REFUSED_NOTICE = "card_refused";
+/** A childless, permanent refusal the builder gave for the card's description: only an edit of the description can fix it. */
+export const needsCardEdit = (start: { state: string; threadId: string | null; retryAfter: string | null; reasonCode: string | null }): boolean =>
+  start.state === "refused" && !start.threadId && start.retryAfter === null && start.reasonCode === "builder:invalid_scope";
+
 export const markerOf = (launchId: string) => `<!-- work-board-scheduled-start:${launchId} -->`;
 
 export const toStart = (row: Row): ScheduledStart => ({
@@ -208,6 +214,11 @@ export function recordOutcome(db: Database, id: string, from: "launching" | "unk
     if (!quiet) cardComment(db, start.taskId, OUTCOME_COMMENT(key, outcome), at);
     if (outcome.state === "launched") { if (!isAuto) leaveStartedQueue(db, start); }
     else notifyQueueChanged(start.projectId);
+    if (isAuto && needsCardEdit(start)) {
+      // Keyed by the launch: one refused launch is told once.
+      db.prepare<string[]>("INSERT OR IGNORE INTO scheduled_start_notices(notice_id,start_id,project_id,task_id,task_key,setter,kind,detail,created_at,state) VALUES (?,?,?,?,?,?,?,?,?,'pending')")
+        .run(start.launchId ?? id, id, start.projectId, start.taskId, key, start.setter, CARD_REFUSED_NOTICE, start.error || start.reasonCode!, at);
+    }
     if (NOTICE_KINDS.has(outcome.state) && !quiet) {
       db.prepare<string[]>("INSERT INTO scheduled_start_notices(notice_id,start_id,project_id,task_id,task_key,setter,kind,detail,created_at,state) VALUES (?,?,?,?,?,?,?,?,?,'pending')")
         .run(randomUUID(), id, start.projectId, start.taskId, key, start.setter, outcome.state, (outcome as { error: string }).error, at);

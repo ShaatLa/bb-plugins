@@ -58,7 +58,7 @@ bb work-board start EXA-1 --agent codex/gpt-5 --reasoning high   # a project wit
 `queueDispatchMode` is `remind` by default or `auto`: use `bb work-board config get queueDispatchMode --project P` and `config set queueDispatchMode auto --project P`. The compatibility alias `queueAutoDispatch` maps true to `auto` and false to `remind`. Automatic dispatch also requires `queueMode=on`.
 
 - Work Board sends eligible cards to existing leads and starts the first eligible unassigned head through Spawn Gate as `--card KEY --role lead`, subject to project and machine capacity. A waiting unassigned head retains its place; existing leads below it can proceed.
-- Retryable refusals wait at least one minute; permanent refusals and unknown outcomes hold the stay. Inspect the queue's waiting line. Resolve only the exact authenticated child, using `--stopped` after positive host proof when attachment cannot finish. A `--stopped` on a child that is still live does not block it: Spawn Gate's next report attaches it.
+- Retryable refusals wait at least one minute; permanent refusals and unknown outcomes hold the stay. A refused description (`builder:invalid_scope`) does not: the manager is told, the card is skipped until its description is edited, then starts by itself. Inspect the queue's waiting line. Resolve only the exact authenticated child, using `--stopped` after positive host proof when attachment cannot finish. A `--stopped` on a child that is still live does not block it: Spawn Gate's next report attaches it.
 - A card whose lead already has an active card (or an earlier send to it still in flight or held)
   keeps its place and the next eligible card starts. A card with a pause, an open owner question, a
   blocker or an unresolved start is skipped.

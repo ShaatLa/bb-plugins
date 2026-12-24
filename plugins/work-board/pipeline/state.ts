@@ -36,13 +36,13 @@ export function pipelineRun(db: Database, taskId: string): Run | null {
   return { at: row.run_at ?? row.at, outcome: row.outcome, questionId: row.question_id, owes: row.owes };
 }
 
-export type StepStart = { id: string; step: PipelineStep; threadId: string | null; state: string; createdAt: string; afterAttach: string | null; retryAfter: string | null };
+export type StepStart = { id: string; step: PipelineStep; threadId: string | null; state: string; createdAt: string; afterAttach: string | null; retryAfter: string | null; reasonCode: string | null };
 
 /** Every step launch of the card, oldest first. */
 export const stepStarts = (db: Database, taskId: string): StepStart[] =>
-  db.prepare<[string], { id: string; step: PipelineStep; thread_id: string | null; state: string; created_at: string; after_attach: string | null; retry_after: string | null }>(
-    "SELECT id, step, thread_id, state, created_at, after_attach, retry_after FROM scheduled_starts WHERE task_id=? AND step IS NOT NULL ORDER BY created_at, rowid",
-  ).all(taskId).map((row) => ({ id: row.id, step: row.step, threadId: row.thread_id, state: row.state, createdAt: row.created_at, afterAttach: row.after_attach, retryAfter: row.retry_after }));
+  db.prepare<[string], { id: string; step: PipelineStep; thread_id: string | null; state: string; created_at: string; after_attach: string | null; retry_after: string | null; reason_code: string | null }>(
+    "SELECT id, step, thread_id, state, created_at, after_attach, retry_after, reason_code FROM scheduled_starts WHERE task_id=? AND step IS NOT NULL ORDER BY created_at, rowid",
+  ).all(taskId).map((row) => ({ id: row.id, step: row.step, threadId: row.thread_id, state: row.state, createdAt: row.created_at, afterAttach: row.after_attach, retryAfter: row.retry_after, reasonCode: row.reason_code }));
 
 /** The sessions the pipeline started on this card. They never count as the card's executor. */
 export const stepThreads = (db: Database, taskId: string): string[] => stepStarts(db, taskId).flatMap((row) => (row.threadId ? [row.threadId] : []));

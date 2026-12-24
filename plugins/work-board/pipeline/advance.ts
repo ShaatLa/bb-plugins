@@ -3,7 +3,7 @@
  * owner when a step ends without its output, end a run Ready for Dev or Blocked, start the next run and archive the sessions that are done.
  */
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import type { PipelineStep } from "../schedule/store";
+import { needsCardEdit, type PipelineStep } from "../schedule/store";
 import type { TasksApiStore } from "../api";
 import { publishCommentsChanged, publishTasksChanged, registerHandlers } from "../api";
 import { reconcileTaskThreads } from "../lifecycle/thread-links";
@@ -196,10 +196,11 @@ async function askOwner(bb: BbPluginApi, store: TasksApiStore, task: Task, step:
 async function stalled(bb: BbPluginApi, store: TasksApiStore, task: Task, run: Run, starts: readonly StepStart[]): Promise<void> {
   const db = bb.storage.database();
   if (openQuestion(db, task.id)) return;
-  // A launch refused for good would otherwise stay at the head of the queue and hold the cards behind it.
+  // A launch refused for good would otherwise stay at the head of the queue and hold the cards behind it. One the manager can fix by editing
+  // the card is not the owner's question: the card is skipped and the same step starts after the edit.
   const next = nextStep(db, task.id);
   const last = next?.kind === "step" ? starts.filter((row) => row.step === next.step && row.createdAt >= run.at).at(-1) : undefined;
-  if (last && last.state === "refused" && !last.threadId && last.retryAfter === null) {
+  if (last && last.state === "refused" && !last.threadId && last.retryAfter === null && !needsCardEdit(last)) {
     const reason = db.prepare<[string], { error: string | null }>("SELECT error FROM scheduled_starts WHERE id=?").get(last.id)?.error;
     await askOwner(bb, store, task, last.step, "refused", `the ${last.step} session could not be started${reason ? ` (${reason.slice(0, 200)})` : ""}`);
     return;

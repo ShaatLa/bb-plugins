@@ -1076,7 +1076,7 @@ export function registerTasksCli(
             if (!match) throw new CliError("Duration must use minutes, hours or days, e.g. 30m, 2h or 3d");
             const durationMs = Number(match[1]) * { m: 60_000, h: 3_600_000, d: 86_400_000 }[match[2] as "m" | "h" | "d"];
             const caller = ctx.threadId ?? process.env.BB_THREAD_ID;
-            const result = await domain.pauseTask({ taskId: task.id, reason: input.options.reason, durationMs, actor: caller ?? "owner" });
+            const result = await domain.pauseTask({ taskId: task.id, reason: input.options.reason, durationMs, actor: caller ?? "owner" }, ctx.threadId);
             // A plain read of the stored links (reconcile: false), the set a turn on a linked thread ends the pause for; a failed read never fails the pause.
             let ends: { threadId: string; title: string; caller: boolean }[] | null = null;
             try {

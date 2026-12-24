@@ -1122,7 +1122,8 @@ export function registerHandlers(
   bb: BbPluginApi,
   store: TasksApiStore,
   structured = createStructuredStore(bb, store),
-): Omit<PluginRpcHandlers<typeof tasksRpcContract>, "createTask" | "listReportTypes"> & {
+): Omit<PluginRpcHandlers<typeof tasksRpcContract>, "createTask" | "pauseTask" | "listReportTypes"> & {
+  pauseTask: (input: Parameters<PluginRpcHandlers<typeof tasksRpcContract>["pauseTask"]>[0], trustedCliThread?: string | import("@get-bb/plugin-sdk").ExperimentalPluginRpcHandlerContext) => ReturnType<PluginRpcHandlers<typeof tasksRpcContract>["pauseTask"]>;
   createTask: (input: Parameters<PluginRpcHandlers<typeof tasksRpcContract>["createTask"]>[0], trustedCliThread?: string | import("@get-bb/plugin-sdk").ExperimentalPluginRpcHandlerContext) => ReturnType<PluginRpcHandlers<typeof tasksRpcContract>["createTask"]>;
 } {
   const contextPacks = createContextPackStore(bb, store);
@@ -1192,9 +1193,9 @@ export function registerHandlers(
       publishProjectsChanged(bb, projectId);
       return { mode };
     },
-    pauseTask: ({ taskId, reason, durationMs, actor }) => {
+    pauseTask: ({ taskId, reason, durationMs, actor }, trustedCliThread) => {
       assertNoSecrets(reason, "pause reason");
-      const row = startManualPause(bb.storage.database(), taskId, reason, durationMs, actor);
+      const row = startManualPause(bb.storage.database(), taskId, reason, durationMs, actor, typeof trustedCliThread === "string" ? trustedCliThread : undefined);
       const task = store.tasks.getTask(taskId)!;
       publishTasksChanged(bb, taskId, task.projectId); publishCommentsChanged(bb, taskId);
       wakeReturns(bb, store, task.projectId);
