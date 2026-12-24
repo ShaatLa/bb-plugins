@@ -82,3 +82,18 @@ it("reads and writes deployment base branches as one project setting", async () 
     expect(await set(key, [])).toMatchObject({ value: [] });
   } finally { await harness.dispose(); }
 });
+
+it("reads and writes the agent comment limit as one project setting", async () => {
+  const { harness, project, set, store } = setup();
+  const other = store.tasks.createProject({ name: "Other", prefix: "OTH", color: "blue" });
+  const key = "maxAgentCommentKb";
+  const get = (projectId = project.id) => harness.callRpc("config.get", { projectId, key });
+  try {
+    expect(await get()).toEqual({ projectId: project.id, values: { [key]: 8 } });
+    expect(await set(key, 2)).toMatchObject({ value: 2 });
+    expect(await set(key, "1024")).toMatchObject({ value: 1024 });
+    for (const bad of [0, 1025, 1.5, true, "", " ", null]) await expect(set(key, bad)).rejects.toThrow();
+    expect(await get()).toMatchObject({ values: { [key]: 1024 } });
+    expect(await get(other.id)).toMatchObject({ values: { [key]: 8 } });
+  } finally { await harness.dispose(); }
+});

@@ -70,8 +70,10 @@ Create a card at the end of the project queue without a lead with `bb work-board
    attached worker) comments on it; a sub-session reports to the configured card roles
    and the responsible session folds its result into its own
    milestone comment. Keep a comment to the outcome, evidence and next step:
-   agent comments over 8 KB are refused, so attach a long report as a file
-   (`attachment add`, step 4) and comment a short summary that points to it:
+   an agent comment over the project setting `maxAgentCommentKb` (default 8 KB)
+   is refused; `--kind` evidence comments are not limited. Record decisions in
+   the description or plan, attach long material as a file (`attachment add`,
+   step 4) and comment a short summary that points to it:
 
    ```sh
    bb work-board comment ABC-12 --body "Implemented the change; focused validation now passes."

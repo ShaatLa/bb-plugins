@@ -37,6 +37,7 @@ export interface Project {
   autoArchiveAfterDays?: ProjectContract["autoArchiveAfterDays"];
   leadIdleNotices?: ProjectContract["leadIdleNotices"];
   leadIdleMinutes?: ProjectContract["leadIdleMinutes"];
+  maxAgentCommentKb?: ProjectContract["maxAgentCommentKb"];
   archiveThreadsOnClose?: ProjectContract["archiveThreadsOnClose"];
   strictPlanning?: ProjectContract["strictPlanning"];
   planFreeze?: ProjectContract["planFreeze"];
@@ -199,6 +200,7 @@ export interface UpdateProjectInput {
   autoArchiveAfterDays?: ProjectContract["autoArchiveAfterDays"];
   leadIdleNotices?: ProjectContract["leadIdleNotices"];
   leadIdleMinutes?: ProjectContract["leadIdleMinutes"];
+  maxAgentCommentKb?: ProjectContract["maxAgentCommentKb"];
   archiveThreadsOnClose?: ProjectContract["archiveThreadsOnClose"];
   strictPlanning?: ProjectContract["strictPlanning"];
   planFreeze?: ProjectContract["planFreeze"];

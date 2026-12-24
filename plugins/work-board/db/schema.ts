@@ -134,6 +134,7 @@ export const MIGRATIONS: readonly Migration[] = [
   ALTER TABLE tasks ADD COLUMN description_edited_by TEXT;
   ALTER TABLE tasks ADD COLUMN description_edited_after_approval TEXT;
   `,
+  `ALTER TABLE projects ADD COLUMN max_agent_comment_kb INTEGER NOT NULL DEFAULT 8 CHECK (max_agent_comment_kb BETWEEN 1 AND 1024);`,
 ];
 
 /** Initialize a fresh database or open one already upgraded through 0.229.1. */

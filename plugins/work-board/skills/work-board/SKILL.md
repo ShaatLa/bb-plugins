@@ -32,7 +32,7 @@ A reported plan defect puts the card first in the queue for a new planner and te
 
 ## Work and handoff
 
-Replace Current state at milestones with `bb work-board update KEY --progress "…"` (4 KB). Include results, next step, blockers and evidence links. Keep history in comments. Post one `bb work-board comment KEY --body "…"` per meaningful result with validation and remaining risks. Attach long reports (8 KB comment limit). Never include secrets.
+Replace Current state at milestones with `bb work-board update KEY --progress "…"` (4 KB). Include results, next step, blockers and evidence links. Keep history in comments. Post one `bb work-board comment KEY --body "…"` per meaningful result with validation and remaining risks. Attach long reports: the project setting `maxAgentCommentKb` limits an agent comment (default 8 KB; `--kind` evidence comments are not limited). Never include secrets.
 
 For a decision that changes or constrains work, the project manager prepares a one-use grant with `work_board_authorize_decision`, then runs `bb work-board decision create KEY --body TEXT --authorization REF` (or `--body-file PATH`), `decision mark KEY --comment ID --authorization REF`, or `decision unmark KEY --comment ID --authorization REF`. Read marked decisions with `decision list KEY --json`, or the latest decision and owner answer with `decision context KEY --json`. Old `Resolution:` text is not automatically marked. The card interface also offers decision controls. The owner-facing RPC methods reject plugin callers, but the host cannot distinguish a direct client RPC call by an agent from the owner UI; client identity is unverified. Manager CLI and manager RPC writes require a verified manager grant.
 

@@ -23,7 +23,7 @@ import { closeTaskOccurrences, markTrackerDirty, touchAttention } from "../atten
 import { endPauses } from "../pause/store";
 import { assertLinkChangeAllowed } from "../attention/modes";
 import { exemptionViews, planExemptionActive, removeExemption, type PlanExemptionView } from "../plan-exemption/record.js";
-import { sessionRoleInstructionsSchema, archiveSettingSchema, maxPlanIterationsSchema, ownerLanguageSchema, autoArchiveAfterDaysSchema, planExemptionPolicySchema, planningSchema, leadIdleMinutesSchema, planningOn } from "../shared/project-settings";
+import { sessionRoleInstructionsSchema, archiveSettingSchema, maxPlanIterationsSchema, ownerLanguageSchema, autoArchiveAfterDaysSchema, planExemptionPolicySchema, planningSchema, leadIdleMinutesSchema, maxAgentCommentKbSchema, planningOn } from "../shared/project-settings";
 import { syncLeadMode } from "../attention/lead-idle-mode";
 import { taskDateFiltersSchema } from "../shared/task-dates.js";
 import {
@@ -110,6 +110,7 @@ interface ProjectRow {
   auto_archive_after_days: string | null;
   lead_idle_notices: string;
   lead_idle_minutes: number;
+  max_agent_comment_kb: number;
   archive_threads_on_close: string;
   strict_planning: string;
   max_plan_iterations: number | null;
@@ -434,6 +435,7 @@ function projectFromRow(row: ProjectRow): Project {
     autoArchiveAfterDays: autoArchiveAfterDaysSchema.parse(row.auto_archive_after_days ?? "off"),
     leadIdleNotices: archiveSettingSchema.parse(row.lead_idle_notices),
     leadIdleMinutes: leadIdleMinutesSchema.parse(row.lead_idle_minutes),
+    maxAgentCommentKb: maxAgentCommentKbSchema.parse(row.max_agent_comment_kb),
     archiveThreadsOnClose: archiveSettingSchema.parse(row.archive_threads_on_close),
     strictPlanning: archiveSettingSchema.parse(row.strict_planning),
     planFreeze: archiveSettingSchema.parse(row.strict_planning),
@@ -1012,6 +1014,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
       );
       if (input.dodEnabled !== undefined) db.prepare("UPDATE projects SET dod_enabled=? WHERE id=?").run(archiveSettingSchema.parse(input.dodEnabled) === "on" ? 1 : 0, id);
       if (input.leadIdleMinutes !== undefined) db.prepare<[number, string]>("UPDATE projects SET lead_idle_minutes = ? WHERE id = ?").run(leadIdleMinutesSchema.parse(input.leadIdleMinutes), id);
+      if (input.maxAgentCommentKb !== undefined) db.prepare<[number, string]>("UPDATE projects SET max_agent_comment_kb = ? WHERE id = ?").run(maxAgentCommentKbSchema.parse(input.maxAgentCommentKb), id);
       if (input.leadIdleNotices !== undefined) {
         db.prepare<[string, string]>("UPDATE projects SET lead_idle_notices = ? WHERE id = ?").run(archiveSettingSchema.parse(input.leadIdleNotices), id);
         syncLeadMode(db, id);

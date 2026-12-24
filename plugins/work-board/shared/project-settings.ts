@@ -8,6 +8,8 @@ export const sessionRoleInstructionsSchema = z.string()
 export const autoArchiveAfterDaysSchema = z.enum(["off", "3", "7", "14", "30"]);
 /** Minutes a card's stopped lead may stay idle before the reminder, and again before the manager is told. */
 export const leadIdleMinutesSchema = z.number().int().min(1).max(1440);
+/** Size limit of an ordinary (not evidence) agent comment, in KB; 8 by default. */
+export const maxAgentCommentKbSchema = z.number().int().min(1).max(1024);
 /**
  * How plans apply to a project; off is the default for new projects. `optional` is plans and review without any
  * refusal; `required` also keeps a card out of In progress until its plan is approved. The owner or the project manager changes it.

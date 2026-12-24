@@ -13,7 +13,7 @@ import { RECAP_NOTE_KINDS } from "./recap-notes";
 import { PLAN_NOTE_BODY_MAX, PLAN_NOTE_CONTEXT_MAX, PLAN_NOTE_HEADING_MAX, PLAN_NOTE_KINDS, PLAN_NOTE_QUOTE_MAX, PLAN_NOTE_STATES } from "./plan-notes";
 import type { PluginRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { sessionRoleInstructionsSchema, archiveSettingSchema, maxPlanIterationsSchema, ownerLanguageSchema, autoArchiveAfterDaysSchema, planExemptionPolicySchema, planningSchema, boardPreferencesSchema, leadIdleMinutesSchema } from "./project-settings";
+import { sessionRoleInstructionsSchema, archiveSettingSchema, maxPlanIterationsSchema, ownerLanguageSchema, autoArchiveAfterDaysSchema, planExemptionPolicySchema, planningSchema, boardPreferencesSchema, leadIdleMinutesSchema, maxAgentCommentKbSchema } from "./project-settings";
 import {
   TASK_SORTS,
   TASKS_PAGE_DEFAULT_LIMIT,
@@ -363,6 +363,7 @@ export const projectSchema = z
     /** Remind a card's lead that stopped with nothing to wake it, then the manager (default on). */
     leadIdleNotices: archiveSettingSchema.optional(),
     leadIdleMinutes: leadIdleMinutesSchema.optional(),
+    maxAgentCommentKb: maxAgentCommentKbSchema.optional(),
     /** v21: archive the sessions linked to a card when it closes (default on). */
     archiveThreadsOnClose: archiveSettingSchema.optional(),
     /** v28: the spec-confirmation gate and the approved-plan freeze (default off). */
@@ -709,6 +710,7 @@ const updateProjectInputSchema = z
     /** Remind a card's lead that stopped with nothing to wake it, then the manager (default on). */
     leadIdleNotices: archiveSettingSchema.optional(),
     leadIdleMinutes: leadIdleMinutesSchema.optional(),
+    maxAgentCommentKb: maxAgentCommentKbSchema.optional(),
     archiveThreadsOnClose: archiveSettingSchema.optional(),
     /** v28: the spec-confirmation gate and the approved-plan freeze (default off). */
     strictPlanning: archiveSettingSchema.optional(),
@@ -738,6 +740,7 @@ const updateProjectInputSchema = z
       input.autoArchiveAfterDays !== undefined ||
       input.leadIdleNotices !== undefined ||
       input.leadIdleMinutes !== undefined ||
+      input.maxAgentCommentKb !== undefined ||
       input.archiveThreadsOnClose !== undefined ||
       input.strictPlanning !== undefined ||
       input.planFreeze !== undefined ||

@@ -28,7 +28,7 @@ import { sessionRoleCatalog } from "../session-roles/catalog";
 import { replaceCatalog } from "../session-roles/service";
 import { PR_EVENT_KEYS, prEventSettings, setPrEventSetting } from "../git-sync/events";
 import { REPORT_KEYS, reportEnabled, setReportEnabled, reportRoute, reportTypes, setReportRoute, reportDeliveryMode, setReportDeliveryMode, reportGuidance, setReportGuidance, reportAppearance, setReportAppearance, type ReportSettingKey } from "./report-notifications";
-import { archiveSettingSchema, maxPlanIterationsSchema, ownerLanguageSchema, autoArchiveAfterDaysSchema, planExemptionPolicySchema, planningSchema, leadIdleMinutesSchema } from "../shared/project-settings";
+import { archiveSettingSchema, maxPlanIterationsSchema, ownerLanguageSchema, autoArchiveAfterDaysSchema, planExemptionPolicySchema, planningSchema, leadIdleMinutesSchema, maxAgentCommentKbSchema } from "../shared/project-settings";
 import { isRetiredProjectConfigKey } from "../shared/retired-config";
 import { DEFAULT_TASK_STATUSES } from "../shared/statuses";
 import { STATUS_FLAG_PREFIX, isManagerSetting, managerSettingRefusal, openToAgents, writeManagerSetting } from "./manager-settings";
@@ -38,6 +38,8 @@ const PROJECT_KEYS = {
   autoArchiveAfterDays: autoArchiveAfterDaysSchema,
   leadIdleNotices: archiveSettingSchema,
   leadIdleMinutes: z.coerce.number().pipe(leadIdleMinutesSchema),
+  // Not coerced: true or a blank value is a mistake, not 1 or 0.
+  maxAgentCommentKb: z.string().regex(/^\d+$/, "Use a whole number of KB").transform(Number).pipe(maxAgentCommentKbSchema),
   archiveThreadsOnClose: archiveSettingSchema,
   archiveReviewerOnApproval: archiveSettingSchema,
   notifyManagerOnPlanScopeChange: archiveSettingSchema,
