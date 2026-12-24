@@ -126,6 +126,30 @@ export async function githubRequest(path: string, token: string | undefined, sig
   }
 }
 
+/** Refresh current PR metadata independently of historical collection. */
+export async function currentPullRequests(repository: string, request: GitHubRequest, freshMs?: number) {
+  const query = encodeURIComponent(`repo:${repository} is:pr is:open`);
+  const { body } = await request(`/search/issues?q=${query}&per_page=1`, undefined, { freshMs });
+  const result = searchSchema.parse(body);
+  if (result.incomplete_results) throw new Error("GitHub returned an incomplete PR count; try again.");
+  return { value: result.total_count, detail: "Open now · includes drafts", error: null, series: null, seriesError: null };
+}
+export async function currentReviewQueue(repository: string, request: GitHubRequest, freshMs?: number) {
+  const query = encodeURIComponent(`repo:${repository} is:pr is:open draft:false review:none`);
+  const { body } = await request(`/search/issues?q=${query}&sort=created&order=asc&per_page=5`, undefined, { freshMs });
+  const result = reviewSearchSchema.parse(body);
+  if (result.incomplete_results) throw new Error("GitHub returned an incomplete review queue; try again.");
+  return { total: result.total_count, error: null, items: result.items.map((item) => ({
+    number: item.number, title: item.title, createdAt: item.created_at, url: `https://github.com/${repository}/pull/${item.number}`,
+  })) };
+}
+/** Keep the original load time across repeated carry operations, including older stored labels. */
+export function carriedDetail(detail: string, asOf: number, current = false): string {
+  const clean = detail.replace(/ · As of [^·]+/g, "").replace(/ · carried from \d{4}-\d{2}-\d{2}/g, "").replace(/^As of [^·]+ · /, "");
+  const time = new Date(asOf).toISOString().replace("T", " ").slice(0, 16) + " UTC";
+  return current ? `As of ${time} · ${clean.replace(/^Open now · /, "")}` : `${clean} · As of ${time}`;
+}
+
 export type LoadOptions = {
   draftRules?: DraftRules; request?: GitHubRequest; historyRange?: DateRange; previous?: HistoricalRecords;
   localOnly?: boolean; partitionCi?: boolean; onProgress?: (metrics: Metrics) => void;
@@ -252,24 +276,17 @@ export async function loadMetrics(repository: string, token: string | undefined,
     }
   }
   async function pullRequests(created = false) {
-    if (cached && !created) return cached.metrics.pullRequests;
-    if (cached && created && options.localOnly) return cached.metrics.range.since === since && cached.metrics.range.until === range.until
+    if (!created) return cached ? cached.metrics.pullRequests : currentPullRequests(repository, request);
+    if (cached && options.localOnly) return cached.metrics.range.since === since && cached.metrics.range.until === range.until
       ? cached.metrics.pullRequestsCreated : { value: null, detail: "Loading created PR count…", error: null, series: null, seriesError: null };
-    const query = encodeURIComponent(`repo:${repository} is:pr ${created ? `created:${since}..${range.until}` : "is:open"}`);
-    const { body } = await request(`/search/issues?q=${query}&per_page=1`, undefined, { volatile: created });
+    const query = encodeURIComponent(`repo:${repository} is:pr created:${since}..${range.until}`);
+    const { body } = await request(`/search/issues?q=${query}&per_page=1`, undefined, { volatile: true });
     const result = searchSchema.parse(body);
     if (result.incomplete_results) throw new Error("GitHub returned an incomplete PR count; try again.");
-    return { value: result.total_count, detail: created ? `Created · ${range.label} · all states, includes drafts` : "Open now · includes drafts", error: null, series: null, seriesError: null };
+    return { value: result.total_count, detail: `Created · ${range.label} · all states, includes drafts`, error: null, series: null, seriesError: null };
   }
   async function reviews() {
-    if (cached) return cached.metrics.reviewQueue;
-    const query = encodeURIComponent(`repo:${repository} is:pr is:open draft:false review:none`);
-    const { body } = await request(`/search/issues?q=${query}&sort=created&order=asc&per_page=5`);
-    const result = reviewSearchSchema.parse(body);
-    if (result.incomplete_results) throw new Error("GitHub returned an incomplete review queue; try again.");
-    return { total: result.total_count, error: null, items: result.items.map((item) => ({
-      number: item.number, title: item.title, createdAt: item.created_at, url: `https://github.com/${repository}/pull/${item.number}`,
-    })) };
+    return cached ? cached.metrics.reviewQueue : currentReviewQueue(repository, request);
   }
   async function production() {
     if (cached) return cached.metrics.production;
@@ -475,11 +492,10 @@ export async function loadMetrics(repository: string, token: string | undefined,
     const asOf = carry.carried[source] ?? carry.asOf;
     return now.getTime() - asOf <= carryMaxAge ? asOf : null;
   };
-  const dateText = (time: number) => new Date(time).toISOString().slice(0, 10);
   const bucketStart = (index: number) => (calendarDay ? cutoff : anchor) + index * range.bucketMs;
   /** Buckets that start after `asOf` hold no data of that source: null, never zero. */
   const nullAfter = <T extends { date: string; value: number | null }>(series: T[] | null | undefined, asOf: number) => series?.map((point, index) => bucketStart(index) >= asOf ? { date: point.date, value: null } : point) ?? null;
-  const carriedMetric = <T extends { detail: string; series: { date: string; value: number | null }[] | null }>(metric: T, asOf: number): T => ({ ...metric, detail: `${metric.detail} · carried from ${dateText(asOf)}`, series: nullAfter(metric.series, asOf) });
+  const carriedMetric = <T extends { detail: string; series: { date: string; value: number | null }[] | null }>(metric: T, asOf: number, current = false): T => ({ ...metric, detail: carriedDetail(metric.detail, asOf, current), series: nullAfter(metric.series, asOf) });
   /** The failure handler of one source: carried from the last published history when the quota deferred it and the carry is allowed, otherwise `fallback`. */
   function carrying(source: CarriedSource, build: (asOf: number) => Partial<Metrics> | Promise<Partial<Metrics>>, fallback: (reason: unknown) => Partial<Metrics>) {
     return async (reason: unknown) => {
@@ -505,7 +521,7 @@ export async function loadMetrics(repository: string, token: string | undefined,
   };
   const others = () => [
     settle("deployments", guarded("deployments", () => deployments()).then((deployments) => ({ deployments })), carrying("deployments", async (asOf) => ({ deployments: carriedMetric(await deployments(carry!.records.deployments), asOf) }), (reason) => ({ deployments: failedMetric("deployments", reason) }))),
-    settle("pullRequests", guarded("pullRequests", () => pullRequests()).then((pullRequests) => ({ pullRequests })), carrying("pullRequests", (asOf) => ({ pullRequests: carriedMetric(carry!.metrics.pullRequests, asOf) }), (reason) => ({ pullRequests: failedMetric("pullRequests", reason) }))),
+    settle("pullRequests", guarded("pullRequests", () => pullRequests()).then((pullRequests) => ({ pullRequests })), carrying("pullRequests", (asOf) => ({ pullRequests: carriedMetric(carry!.metrics.pullRequests, asOf, true) }), (reason) => ({ pullRequests: failedMetric("pullRequests", reason) }))),
     settle("reviewQueue", guarded("reviewQueue", () => reviews()).then((reviewQueue) => ({ reviewQueue })), carrying("reviewQueue", () => ({ reviewQueue: carry!.metrics.reviewQueue }), (reason) => ({ reviewQueue: { total: null, items: [], error: errorMessage(reason) } }))),
     settle("production", guarded("production", () => production()).then((production) => ({ production })), carrying("production", () => ({ production: carry!.metrics.production }), (reason) => ({ production: { deployment: null, error: errorMessage(reason) } }))),
     settle("pullRequestsCreated", guarded("pullRequestsCreated", () => pullRequests(true)).then((pullRequestsCreated) => ({ pullRequestsCreated })), carrying("pullRequestsCreated", () => ({
@@ -528,7 +544,7 @@ export async function loadMetrics(repository: string, token: string | undefined,
   if (deferred && (blocked || !carry)) throw deferred;
   if (deferred) options.onDeferred?.(deferred, "other");
   const nullSources = (sources: Record<string, number>) => {
-    if (sources.deployments !== undefined) result.deployments = { ...result.deployments, series: nullAfter(result.deployments.series, sources.deployments) };
+    if (sources.deployments !== undefined) result.deployments = carriedMetric(result.deployments, sources.deployments);
     if (sources.commitActivity !== undefined && result.trends) result.trends = { ...result.trends, commits: nullAfter(result.trends.commits, sources.commitActivity) ?? undefined, lines: nullAfter(result.trends.lines, sources.commitActivity) ?? undefined };
   };
   if (cached) { if (options.carriedSources) nullSources(options.carriedSources); if (cached.metrics.quality) result.quality = cached.metrics.quality; }

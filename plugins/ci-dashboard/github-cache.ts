@@ -19,8 +19,8 @@ function pullRequestNumbers(row: unknown) {
 export function createGitHubCache(database: ReturnType<BbPluginApi["storage"]["database"]>, quota?: GitHubQuota) {
   const pending = new Map<string, Promise<GitHubResponse>>();
   let inserts = 0;
-  return (configuration: string, token: string | undefined, signal: AbortSignal, ttl: number, force: boolean, canWrite: () => boolean): GitHubRequest => async (path, init, options) => {
-    const requestOptions = { ...options, quota, traffic: force ? "foreground" as const : "background" as const };
+  return (configuration: string, token: string | undefined, signal: AbortSignal, ttl: number, force: boolean, canWrite: () => boolean, traffic: "background" | "live" = "background"): GitHubRequest => async (path, init, options) => {
+    const requestOptions = { ...options, quota, traffic: force ? "foreground" as const : traffic };
     if (init?.method && init.method !== "GET") return githubRequest(path, token, signal, init, undefined, requestOptions);
     const key = JSON.stringify([path.includes("/actions/runs?") ? `${configuration}:ci-metadata-v3` : configuration, path]);
     const row = options?.volatile ? undefined : database.prepare("SELECT data, checked_at, last_used_at FROM github_responses WHERE cache_key = ?").get(key) as { data: string; checked_at: number; last_used_at: number } | undefined;

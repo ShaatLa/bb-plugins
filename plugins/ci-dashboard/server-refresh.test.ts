@@ -142,6 +142,37 @@ test("required source failures preserve the snapshot and back off", async () => 
   }
 });
 
+test("a failed history refresh keeps newly read open PRs and review queue", async () => {
+  world({ perDay: 5 });
+  const { bb, harness } = host();
+  try {
+    await plugin(bb);
+    const read = async () => (await harness.behavior.callRpc("metrics", { days: 7 }) as Dashboard).repositories[0]!;
+    const before = await read();
+    expect(before.pullRequests.value).toBe(5);
+    expect(before.reviewQueue.total).toBe(1);
+    const currentSearches = fetchMock.mock.calls.map(([url]) => new URL(url)).filter((url) => url.pathname === "/search/issues" && !url.searchParams.get("q")?.includes("created:"));
+    expect(currentSearches).toHaveLength(2);
+    expect(currentSearches.filter((url) => url.searchParams.get("q")?.includes("review:none"))).toHaveLength(1);
+    const normal = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input, options) => {
+      const url = new URL(input);
+      if (url.pathname.endsWith("/actions/runs")) return new Response(null, { status: 500 });
+      if (url.pathname === "/search/issues" && !url.searchParams.get("q")?.includes("created:"))
+        return url.searchParams.get("q")?.includes("review:none")
+          ? Response.json({ total_count: 2, incomplete_results: false, items: [] })
+          : Response.json({ total_count: 6, incomplete_results: false });
+      return normal(input, options);
+    });
+    vi.setSystemTime(T0 + 301_000);
+    const after = await read();
+    expect(after.updatedAt).toBe(before.updatedAt);
+    expect(after.ci.value).toBe(before.ci.value);
+    expect(after.pullRequests).toMatchObject({ value: 6, detail: "Open now · includes drafts" });
+    expect(after.reviewQueue).toMatchObject({ total: 2, items: [] });
+  } finally { await harness.lifecycle.dispose(); }
+});
+
 test("a required source failure on the first attempt does not save an incomplete snapshot", async () => {
   world({ perDay: 5 });
   const { bb, harness } = host();
@@ -169,11 +200,11 @@ test("a history larger than the background budget reaches a snapshot over severa
     expect(database.prepare("SELECT COUNT(*) AS n FROM dashboard_snapshots").get()).toEqual({ n: 0 });
     expect(segmentCount(bb)).toBeGreaterThan(0);
     expect(fetchMock.mock.calls.length).toBeLessThanOrEqual(49);
-    // Inside the pause nothing is started: a read costs no request however often it repeats.
+    // During the history pause, only current PR metadata is refreshed at its interval.
     const calls = fetchMock.mock.calls.length;
     vi.setSystemTime(new Date(Date.now() + 600_000));
     expect((await read()).repositories[0]!.refresh).toMatchObject({ state: "catching-up" });
-    expect(fetchMock.mock.calls.length).toBe(calls);
+    expect(fetchMock.mock.calls.slice(calls).map(([url]) => new URL(url).pathname)).toEqual(["/search/issues", "/search/issues"]);
     // The agent report says why it is stale.
     const report = ciReportSchema.parse(await harness.behavior.callRpc("ci", { repository: "acme/widgets", selection: { days: 14 } }));
     expect(report.repositories[0]).toMatchObject({ stale: true, refresh: { state: "catching-up" }, staleReason: expect.stringContaining("catching up") });
@@ -184,7 +215,7 @@ test("a history larger than the background budget reaches a snapshot over severa
       vi.setSystemTime(new Date(Date.now() + HOUR + 1000));
       const before = fetchMock.mock.calls.length;
       const result = (await read()).repositories[0]!;
-      expect(fetchMock.mock.calls.length - before).toBeLessThanOrEqual(49);
+      expect(fetchMock.mock.calls.length - before).toBeLessThanOrEqual(51);
       if (result.refresh?.state !== "catching-up") published = result;
     }
     expect(published, "published within a day").toBeDefined();
@@ -212,9 +243,11 @@ test("an attempt the budget stops leaves the stored snapshot untouched and says 
     vi.setSystemTime(new Date(Date.now() + 301_000));
     fetchMock.mockClear();
     const waiting = await read();
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(fetchMock.mock.calls.map(([url]) => new URL(url).pathname)).toEqual(["/search/issues", "/search/issues"]);
     expect(waiting.updatedAt).toBe(stored.updatedAt);
     expect((database.prepare("SELECT refreshed_at AS at FROM dashboard_snapshots").get() as { at: number }).at).toBe(row.at);
+    expect(waiting.deployments.detail).toContain("As of");
+    fetchMock.mockClear();
     expect(waiting.refresh).toMatchObject({ state: "waiting", reason: "live-headroom" });
     expect(Date.parse(waiting.refresh!.until!)).toBeGreaterThanOrEqual(Date.now() + 300_000);
     const report = ciReportSchema.parse(await harness.behavior.callRpc("ci", { repository: "acme/widgets" }));
@@ -301,7 +334,7 @@ test("upgrade: a nine-day-old history and a budget for Actions only publish a de
     // The other sources stopped at the reservation: only Actions cells were asked, and the snapshot published with carried values.
     const requested = fetchMock.mock.calls.map(([url]) => new URL(url).pathname);
     expect(requested.length).toBeGreaterThan(0);
-    expect(requested.every((path) => path.endsWith("/actions/runs"))).toBe(true);
+    expect(requested.every((path) => path.endsWith("/actions/runs") || path === "/search/issues")).toBe(true);
     expect(result.refresh).toMatchObject({ state: "degraded" });
     const history = unpack((bb.storage.database().prepare("SELECT data FROM repository_history").get() as { data: Buffer }).data);
     expect(history.carried).toEqual(Object.fromEntries(result.quality!.staleSources.map((item) => [item.source, old.checkedAt])));
@@ -315,7 +348,7 @@ test("upgrade: a nine-day-old history and a budget for Actions only publish a de
     fetchMock.mockClear();
     vi.setSystemTime(new Date(Date.now() + 301_000));
     const again = (await harness.behavior.callRpc("metrics", { days: 7 }) as Dashboard).repositories[0]!;
-    expect(fetchMock.mock.calls.every(([url]) => new URL(url).pathname.endsWith("/actions/runs"))).toBe(true);
+    expect(fetchMock.mock.calls.every(([url]) => new URL(url).pathname.endsWith("/actions/runs") || new URL(url).pathname === "/search/issues")).toBe(true);
     expect(again.quality!.staleSources.map((item) => item.asOf)).toEqual(result.quality!.staleSources.map((item) => item.asOf));
     // A later publication keeps the label and the marker (the larger value wins), and a short gap sets none of its own.
     vi.setSystemTime(new Date(Date.now() + 2 * HOUR));
@@ -412,7 +445,9 @@ test("the first GitHub throttle keeps the last good snapshot and its times, sets
     expect(waiting.ci.value).toBe(100);
     expect(waiting.refresh).toMatchObject({ state: "waiting", reason: "github" });
     expect(Date.parse(waiting.refresh!.until!)).toBeGreaterThanOrEqual(T0 + 301_000 + 1_800_000);
-    expect(database.prepare("SELECT data, refreshed_at AS at FROM dashboard_snapshots").get()).toEqual(row);
+    const saved = database.prepare("SELECT data, refreshed_at AS at FROM dashboard_snapshots").get() as { data: string; at: number };
+    expect(saved.at).toBe(row.at);
+    expect(JSON.parse(saved.data).repositories[0].deployments.detail).toContain("As of");
     expect((database.prepare("SELECT data FROM repository_history").get() as { data: Buffer }).data.equals(history)).toBe(true);
     // Inside the wait nothing is sent; afterwards the attempt succeeds again.
     throttled = false;
@@ -713,13 +748,13 @@ test("a pause in the other sources' stage gates only that stage: the Actions tai
     expect(second.quality).toMatchObject({ state: "degraded" });
     expect(second.refresh).toMatchObject({ state: "degraded" });
     expect(actionsCalls()).toBeGreaterThan(0);
-    expect(fetchMock.mock.calls.every(([url]) => new URL(url).pathname.endsWith("/actions/runs"))).toBe(true);
+    expect(fetchMock.mock.calls.every(([url]) => new URL(url).pathname.endsWith("/actions/runs") || new URL(url).pathname === "/search/issues")).toBe(true);
     // The next tick does not ask the other sources again while their stage waits, and publishes again.
     vi.setSystemTime(new Date(Date.now() + 301_000));
     fetchMock.mockClear();
     const third = await read();
     expect(Date.parse(third.updatedAt)).toBeGreaterThan(Date.parse(second.updatedAt));
-    expect(fetchMock.mock.calls.every(([url]) => new URL(url).pathname.endsWith("/actions/runs"))).toBe(true);
+    expect(fetchMock.mock.calls.every(([url]) => new URL(url).pathname.endsWith("/actions/runs") || new URL(url).pathname === "/search/issues")).toBe(true);
   } finally { await harness.lifecycle.dispose(); }
 });
 
@@ -738,7 +773,7 @@ test("a budget that can never hold one unit of Actions work is a configuration f
     await read();
     vi.setSystemTime(new Date(Date.now() + 301_000));
     await read();
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(fetchMock.mock.calls.every(([url]) => new URL(url).pathname === "/search/issues")).toBe(true);
   } finally { await harness.lifecycle.dispose(); }
 });
 

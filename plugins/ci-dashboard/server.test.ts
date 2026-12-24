@@ -3119,6 +3119,103 @@ function exhaustBackground(bb: { storage: { database(): ReturnType<ReturnType<ty
   const credential = createHash("sha256").update("system-token").digest("hex");
   database.transaction(() => { for (let index = 0; index < 550; index++) insert.run(Date.now(), credential); })();
 }
+test("current PR metadata refreshes while the history budget and its gate are exhausted", async () => {
+  const { bb, harness } = createFakePluginHost({ settings: { repository: "acme/widgets", importBbRepositories: false } });
+  try {
+    await plugin(bb);
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    exhaustBackground(bb);
+    const normal = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input, options) => {
+      const url = new URL(input);
+      if (url.pathname === "/search/issues" && !url.searchParams.get("q")?.includes("created:")) {
+        return url.searchParams.get("q")?.includes("review:none")
+          ? Response.json({ total_count: 2, incomplete_results: false, items: [] })
+          : Response.json({ total_count: 6, incomplete_results: false });
+      }
+      return normal(input, options);
+    });
+    for (const minute of [6, 12]) {
+      vi.setSystemTime(new Date(`2026-10-20T12:${minute.toString().padStart(2, "0")}:00Z`));
+      fetchMock.mockClear();
+      const result = await harness.behavior.callRpc("metrics", { days: 7 }) as { repositories: Metrics[] };
+      expect(result.repositories[0]!.pullRequests.value).toBe(6);
+      expect(result.repositories[0]!.reviewQueue.total).toBe(2);
+      expect(fetchMock.mock.calls.filter(([url]) => url.includes("/search/issues"))).toHaveLength(2);
+      expect(await harness.behavior.callRpc("snapshot", { days: 7 })).toMatchObject({ repositories: [{ pullRequests: { value: 6 }, reviewQueue: { total: 2 } }] });
+    }
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("current PR freshness starts when the GitHub response arrives", async () => {
+  const { bb, harness } = createFakePluginHost({ settings: { repository: "acme/widgets", importBbRepositories: false } });
+  try {
+    await plugin(bb);
+    const normal = fetchMock.getMockImplementation()!;
+    const start = Date.parse("2026-10-20T12:00:00Z");
+    let value = 14, first = true;
+    fetchMock.mockImplementation(async (input, options) => {
+      const url = new URL(input), query = url.searchParams.get("q") ?? "";
+      if (url.pathname === "/search/issues" && query.includes("is:open") && !query.includes("review:none")) {
+        if (first) { first = false; vi.setSystemTime(start + 1000); }
+        return Response.json({ total_count: value, incomplete_results: false });
+      }
+      return normal(input, options);
+    });
+    const read = async () => (await harness.behavior.callRpc("metrics", { days: 7 }) as { repositories: Metrics[] }).repositories[0]!;
+    expect((await read()).pullRequests.value).toBe(14);
+    exhaustBackground(bb);
+    value = 6;
+    vi.setSystemTime(start + 300_200);
+    expect((await read()).pullRequests.value).toBe(14);
+    vi.setSystemTime(start + 301_500);
+    expect((await read()).pullRequests.value).toBe(6);
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("a failed refresh pairs the latest cached PR count with its own load time across ranges", async () => {
+  const { bb, harness } = createFakePluginHost({ settings: { repository: "acme/widgets", importBbRepositories: false } });
+  try {
+    await plugin(bb);
+    const normal = fetchMock.getMockImplementation()!;
+    const start = Date.parse("2026-10-20T12:00:00Z");
+    let value = 14, failed = false;
+    fetchMock.mockImplementation(async (input, options) => {
+      const url = new URL(input), query = url.searchParams.get("q") ?? "";
+      if (url.pathname === "/search/issues" && query.includes("is:open") && !query.includes("review:none"))
+        return failed ? new Response(null, { status: 403 }) : Response.json({ total_count: value, incomplete_results: false });
+      return normal(input, options);
+    });
+    const read = async (days: 7 | 14) => (await harness.behavior.callRpc("metrics", { days }) as { repositories: Metrics[] }).repositories[0]!;
+    expect((await read(14)).pullRequests.value).toBe(14);
+    vi.setSystemTime(start + 3 * 3_600_000);
+    value = 6;
+    expect((await read(7)).pullRequests.value).toBe(6);
+    vi.setSystemTime(start + 3 * 3_600_000 + 301_000);
+    failed = true;
+    expect((await read(14)).pullRequests).toMatchObject({ value: 6, detail: "As of 2026-10-20 15:00 UTC · includes drafts" });
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("failed current PR refresh keeps its load time through five intervals", async () => {
+  const { bb, harness } = createFakePluginHost({ settings: { repository: "acme/widgets", importBbRepositories: false } });
+  try {
+    await plugin(bb);
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    const normal = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input, options) => {
+      const url = new URL(input);
+      if (url.pathname === "/search/issues" && !url.searchParams.get("q")?.includes("created:")) return new Response(null, { status: 403 });
+      return normal(input, options);
+    });
+    for (let cycle = 1; cycle <= 5; cycle++) {
+      vi.setSystemTime(new Date(Date.parse("2026-10-20T12:00:00Z") + cycle * 301_000));
+      const shown = (await harness.behavior.callRpc("metrics", { days: 7 }) as { repositories: Metrics[] }).repositories[0]!;
+      expect(shown.pullRequests.detail).toBe("As of 2026-10-20 12:00 UTC · includes drafts");
+    }
+  } finally { await harness.lifecycle.dispose(); }
+});
+
 type Shown = { repositories: { ciOutcomes: Record<string, number> | null; refresh?: { state: string; reason: string | null } }[] };
 /** A refresh past the refresh interval finds the history load waiting for the live headroom. */
 async function expectWaiting(harness: ReturnType<typeof signalsHost>["harness"], days = 7) {
@@ -3345,7 +3442,7 @@ test("a run completed after a Today bucket boundary extends the CI range during 
 test("Today rolls over during a pause: the new day shows its confirmed runs and keeps the verified read time", async () => {
   const { add, finish } = hourBoundary();
   const { bb, harness } = signalsHost();
-  type View = { repositories: { updatedAt: string; range: { since: string }; ciOutcomes: Record<string, number>; refresh?: { state: string } }[] };
+  type View = { repositories: { updatedAt: string; range: { since: string }; pullRequests: { value: number | null }; ciOutcomes: Record<string, number>; refresh?: { state: string } }[] };
   const today = async (method: "metrics" | "snapshot") => (await harness.behavior.callRpc(method, { days: 1 }) as View).repositories[0]!;
   try {
     at("23:50:00");
@@ -3353,6 +3450,7 @@ test("Today rolls over during a pause: the new day shows its confirmed runs and 
     await plugin(bb);
     await harness.behavior.callRpc("metrics", { days: 7 });
     const before = await today("snapshot");
+    expect(before.pullRequests.value).not.toBeNull();
     await onePass(harness);
     at("23:56:00");
     exhaustBackground(bb);
@@ -3361,7 +3459,7 @@ test("Today rolls over during a pause: the new day shows its confirmed runs and 
     at("2026-10-21T00:05:00");
     await onePass(harness);
     for (const method of ["snapshot", "metrics"] as const) {
-      expect(await today(method)).toMatchObject({ updatedAt: before.updatedAt, range: { since: "2026-10-21T00:00:00.000Z" }, ciOutcomes: { failure: 1 }, refresh: { state: "catching-up" } });
+      expect(await today(method)).toMatchObject({ updatedAt: before.updatedAt, range: { since: "2026-10-21T00:00:00.000Z" }, pullRequests: { value: before.pullRequests.value }, ciOutcomes: { failure: 1 }, refresh: { state: "catching-up" } });
     }
     // Yesterday's stored selection did not take the run of the new day.
     const row = bb.storage.database().prepare("SELECT data FROM dashboard_snapshots WHERE selection LIKE '%calendar-day%'").get() as { data: string };

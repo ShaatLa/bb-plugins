@@ -83,7 +83,7 @@ test("a source the budget cannot reload after the Actions history is carried wit
     expect(published!.carried).toEqual({ deployments: T0 - 9 * DAY, production: T0 - 9 * DAY });
     // Every bucket of the current range starts after the load the numbers came from: null, never zero.
     expect(metrics.deployments.series!.every((point) => point.value === null)).toBe(true);
-    expect(metrics.deployments.detail).toContain("carried from 2026-10-11");
+    expect(metrics.deployments.detail).toContain("As of 2026-10-11 12:00 UTC");
     expect(metrics.pullRequests.value).toBe(stored.metrics.pullRequests.value);
     expect(deferred).toHaveLength(1);
     // The pause stops the attempt: the sources that were still waiting to start never sent a request.
@@ -97,11 +97,12 @@ test("the carried time survives any number of publications; a real load of the s
   try {
     let stored = await installed(f);
     const asOf = T0 - 9 * DAY;
-    for (let cycle = 0; cycle < 3; cycle++) {
+    for (let cycle = 0; cycle < 5; cycle++) {
       vi.setSystemTime(new Date(T0 + cycle * 300_000));
       const { metrics, published } = await attempt(f.store, github({ defer: sources.deployments }), stored);
       expect(metrics.quality!.staleSources).toEqual([{ source: "deployments", asOf: new Date(asOf).toISOString() }, { source: "production", asOf: new Date(asOf).toISOString() }]);
       expect(published!.carried).toEqual({ deployments: asOf, production: asOf });
+      expect(metrics.deployments.detail.match(/As of/g)).toHaveLength(1);
       stored = published!;
     }
     vi.setSystemTime(new Date(T0 + 3_600_000));
@@ -109,6 +110,25 @@ test("the carried time survives any number of publications; a real load of the s
     expect(metrics.quality).toMatchObject({ staleSources: [] });
     expect(published!.carried).toEqual({});
     expect(metrics.deployments.detail).not.toContain("carried");
+  } finally { await f.harness.lifecycle.dispose(); }
+});
+
+test("cached views preserve the carried deployment load time", async () => {
+  const f = fixture();
+  try {
+    const stored = await installed(f);
+    const { metrics, published } = await attempt(f.store, github({ defer: sources.deployments }), stored);
+    const cached = { metrics, records: published!.records };
+    for (const days of [7, 3] as const) {
+      const reread = await loadMetrics(REPO, "token", new AbortController().signal, resolveRange({ days }), cached, undefined, {
+        request: github(), localOnly: true, carriedSources: published!.carried,
+      });
+      expect(reread.deployments.detail).toContain("As of 2026-10-11 12:00 UTC");
+      expect(reread.deployments.detail.match(/As of/g)).toHaveLength(1);
+      expect(reread.deployments.series!.every((point) => point.value === null)).toBe(true);
+    }
+    const fresh = await loadMetrics(REPO, "token", new AbortController().signal, resolveRange({ days: 7 }), cached, undefined, { request: github(), localOnly: true });
+    expect(fresh.deployments.detail).not.toContain("As of");
   } finally { await f.harness.lifecycle.dispose(); }
 });
 
@@ -128,6 +148,19 @@ test("commit activity, the open PR count and the created PR count are carried th
     const range = stored.metrics.range;
     const same = await attempt(f.store, github({ defer: sources.counts }), stored, range);
     expect(same.metrics.pullRequestsCreated.value).toBe(stored.metrics.pullRequestsCreated.value);
+  } finally { await f.harness.lifecycle.dispose(); }
+});
+
+test("a PR count carried five times keeps one original timestamp without Open now", async () => {
+  const f = fixture();
+  try {
+    let stored = await installed(f);
+    for (let cycle = 0; cycle < 5; cycle++) {
+      vi.setSystemTime(new Date(T0 + cycle * 300_000));
+      const { metrics, published } = await attempt(f.store, github({ defer: sources.counts }), stored);
+      expect(metrics.pullRequests.detail).toBe("As of 2026-10-11 12:00 UTC · includes drafts");
+      stored = published!;
+    }
   } finally { await f.harness.lifecycle.dispose(); }
 });
 

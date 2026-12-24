@@ -145,11 +145,18 @@ test("the scheduled service holds a tick during a pause and resumes at the first
     const until = Date.parse(/until (\S+)\./.exec(wait!.message)![1]!);
     db.prepare("DELETE FROM github_sends").run();
     fetchMock.mockClear();
+    const expectOnlyCurrentSearches = () => {
+      for (const [input] of fetchMock.mock.calls) {
+        const url = new URL(input);
+        expect(url.pathname).toBe("/search/issues");
+        expect(["repo:acme/widgets is:pr is:open", "repo:acme/widgets is:pr is:open draft:false review:none"]).toContain(url.searchParams.get("q"));
+      }
+    };
     await vi.advanceTimersByTimeAsync(interval);
-    expect(fetchMock).not.toHaveBeenCalled();
+    expectOnlyCurrentSearches();
     expect(saved()).toBe(t0);
     while (Date.now() + interval < until) await vi.advanceTimersByTimeAsync(interval);
-    expect(fetchMock).not.toHaveBeenCalled();
+    expectOnlyCurrentSearches();
     await vi.advanceTimersByTimeAsync(interval);
     expect(saved()).toBeGreaterThan(t0);
     expect(fetchMock).toHaveBeenCalled();

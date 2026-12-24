@@ -10,7 +10,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { cliCommand, defineCli, defineRpcContract, type BbPluginApi, type PluginRpcHandlers, type PluginSettingDescriptors } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { minimumDate, rangeInputSchema, rangeSchema, resolveRange, type RangeInput, type DateRange } from "./date-range";
-import { githubRequest, historicalRecordsSchema, loadMetrics, metricsSchema, repositorySchema, revalidateHistory, type GitHubRequest, type GitHubResponse, type HistoricalRecords, type Metrics, type Quality, type Refresh } from "./metrics";
+import { githubRequest, historicalRecordsSchema, loadMetrics, currentPullRequests, currentReviewQueue, carriedDetail, metricsSchema, repositorySchema, revalidateHistory, type GitHubRequest, type GitHubResponse, type HistoricalRecords, type Metrics, type Quality, type Refresh } from "./metrics";
 import { clearSegments, createSegmentStore, pruneSegments, segmentMigrations, SETTLE, UNIT_SENDS } from "./ci-history-segments";
 import { joinFinished, type HistoryBudget } from "./ci-history-loader";
 import type { GitHubPause } from "./github-usage";
@@ -429,7 +429,7 @@ export default async function plugin(bb: BbPluginApi) {
       // A Today view of an earlier day gives way to the new day once that day has confirmed runs; it keeps the time of the verified read.
       if (repo.range.label === "today" && Date.parse(repo.range.since) < Date.parse(today.since)) {
         const { ciRange: _ciRange, ciInsights: _ciInsights, trends: _trends, ...kept } = repo;
-        const blank = { ...kept, ...placeholderMetrics(repo.repository, today), updatedAt: repo.updatedAt, reviewQueue: repo.reviewQueue, production: repo.production };
+        const blank = { ...kept, ...placeholderMetrics(repo.repository, today), updatedAt: repo.updatedAt, pullRequests: repo.pullRequests, reviewQueue: repo.reviewQueue, production: repo.production };
         const next = await confirmedMetrics(blank, values);
         if (next !== blank) { view = next; rolled = true; }
       }
@@ -474,7 +474,11 @@ export default async function plugin(bb: BbPluginApi) {
       }
       if (!force && result.repositories.some(failedRequired)) {
         const saved = await snapshotRead(input, false);
-        if (saved) return { ...result, repositories: result.repositories.map((repo) => failedRequired(repo) ? saved.repositories.find((item) => item.repository === repo.repository) ?? repo : repo) };
+        if (saved) return { ...result, repositories: result.repositories.map((repo) => {
+          if (!failedRequired(repo)) return repo;
+          const previous = saved.repositories.find((item) => item.repository === repo.repository);
+          return previous ? { ...previous, pullRequests: repo.pullRequests, reviewQueue: repo.reviewQueue } : repo;
+        }) };
       }
       return result;
     });
@@ -524,15 +528,85 @@ export default async function plugin(bb: BbPluginApi) {
     return {
       repositories: await Promise.all(names.map(async (repo) => {
         const projectName = projectNames.get(repo.toLowerCase()) ?? null;
+        const config = configuration(values);
+        let old: Metrics | undefined;
+        let count: PromiseSettledResult<Awaited<ReturnType<typeof currentPullRequests>>> | undefined;
+        let reviews: PromiseSettledResult<Awaited<ReturnType<typeof currentReviewQueue>>> | undefined;
+        let cachedCount: { metric: Awaited<ReturnType<typeof currentPullRequests>>; checkedAt: number } | undefined;
+        if (!force) {
+          const cacheKey = JSON.stringify([config, createHash("sha256").update(token ?? "").digest("hex")]);
+          const query = encodeURIComponent(`repo:${repo} is:pr is:open`);
+          const row = database.prepare("SELECT data, checked_at FROM github_responses WHERE cache_key = ?").get(JSON.stringify([cacheKey, `/search/issues?q=${query}&per_page=1`])) as { data: string; checked_at: number } | undefined;
+          if (row) {
+            try {
+              const response = JSON.parse(row.data);
+              const metric = await currentPullRequests(repo, async () => response);
+              cachedCount = { metric, checkedAt: row.checked_at };
+            } catch { /* Invalid cached response cannot supply a value or its time. */ }
+          }
+          const live = cachedRequest(cacheKey, token, controller.signal, 0, false, () => version === generation && !controller.signal.aborted, "live");
+          [count, reviews] = await Promise.allSettled([currentPullRequests(repo, live, values.refreshSeconds * 1000), currentReviewQueue(repo, live, values.refreshSeconds * 1000)]);
+          if (count.status === "rejected" || reviews.status === "rejected") {
+            const row = database.prepare("SELECT data FROM dashboard_snapshots WHERE selection = ? AND configuration = ?").get(selectionKey(input), config) as { data: string } | undefined;
+            try { if (row) old = parseStoredDashboard(row.data).repositories.find((item) => item.repository === repo); } catch { /* Invalid older row. */ }
+          }
+        }
+        const current = (metrics: Metrics, carried?: Record<string, number>): Metrics => {
+          let result = metrics;
+          if (count?.status === "fulfilled") result = { ...result, pullRequests: count.value };
+          else if (count?.status === "rejected") {
+            const previous = cachedCount?.metric ?? (old?.pullRequests.value != null ? old.pullRequests : result.pullRequests);
+            if (previous.value != null) {
+              const existing = /^As of (\d{4}-\d{2}-\d{2} \d{2}:\d{2}) UTC/.exec(previous.detail);
+              const asOf = cachedCount?.checkedAt ?? (existing ? Date.parse(existing[1]!.replace(" ", "T") + ":00Z") : Date.parse(old?.updatedAt ?? result.updatedAt));
+              result = { ...result, pullRequests: { ...previous, detail: carriedDetail(previous.detail, asOf, true) } };
+            }
+          }
+          if (reviews?.status === "fulfilled") result = { ...result, reviewQueue: reviews.value };
+          else if (reviews?.status === "rejected" && old?.reviewQueue.total != null) result = { ...result, reviewQueue: old.reviewQueue };
+          const refreshed = new Set<string>();
+          if (count?.status === "fulfilled") refreshed.add("pullRequests");
+          if (reviews?.status === "fulfilled") refreshed.add("reviewQueue");
+          for (const source of refreshed) if (carried) delete carried[source];
+          if (result.quality && refreshed.size) {
+            const staleSources = result.quality.staleSources.filter((item) => !refreshed.has(item.source));
+            const state = result.quality.staleWindows || staleSources.length || result.quality.uncheckedDrafts ? "degraded" : "ok";
+            result = { ...result, quality: { ...result.quality, staleSources, state } };
+          }
+          return result;
+        };
         try {
-          return { ...await collectRepository(repo, input, range, values, token, force, version, projectName, source, (records) => { histories[repo] = records; }, (metrics, records, published) => commit(metrics, records, published, projectName, source, discoveryError), names), projectName };
+          const loaded = await collectRepository(repo, input, range, values, token, force, version, projectName, source, (records) => { histories[repo] = records; }, (metrics, records, published) => commit(metrics, records, published, projectName, source, discoveryError), names, current);
+          return { ...current(loaded), projectName };
         } catch (error) {
-          // One repository waiting for budget must not hold back the others: it keeps its stored numbers (or, on a first run, a placeholder).
           if (!(error instanceof QuotaDeferred)) throw error;
-          const stored = (await snapshotRead(input, false))?.repositories.find((item) => item.repository === repo);
-          if (stored) return stored;
-          outcome.placeholders.add(repo);
-          return { ...placeholderMetrics(repo, range), projectName };
+          old ??= (await snapshotRead(input, false))?.repositories.find((item) => item.repository === repo);
+          if (!old) outcome.placeholders.add(repo);
+          let loaded = old ?? placeholderMetrics(repo, range);
+          if (loaded.deployments.value != null) {
+            const previousTime = /As of (\d{4}-\d{2}-\d{2} \d{2}:\d{2}) UTC/.exec(loaded.deployments.detail);
+            const asOf = previousTime ? Date.parse(previousTime[1]!.replace(" ", "T") + ":00Z") : Date.parse(loaded.updatedAt);
+            loaded = { ...loaded, deployments: { ...loaded.deployments, detail: carriedDetail(loaded.deployments.detail, asOf) } };
+          }
+          loaded = current(loaded);
+          // A PR-only update must not replace the historical records or move their publication time.
+          if (old && version === generation && !controller.signal.aborted) {
+            const row = database.prepare("SELECT data FROM dashboard_snapshots WHERE selection = ? AND configuration = ?").get(selectionKey(input), config) as { data: string } | undefined;
+            if (row) {
+              try {
+                const snapshot = parseStoredDashboard(row.data);
+                const index = snapshot.repositories.findIndex((item) => item.repository === repo);
+                if (index >= 0) {
+                  const saved = snapshot.repositories[index]!;
+                  if (JSON.stringify(saved.pullRequests) !== JSON.stringify(loaded.pullRequests) || JSON.stringify(saved.reviewQueue) !== JSON.stringify(loaded.reviewQueue) || saved.deployments.detail !== loaded.deployments.detail || JSON.stringify(saved.quality) !== JSON.stringify(loaded.quality)) {
+                    snapshot.repositories[index] = { ...saved, pullRequests: loaded.pullRequests, reviewQueue: loaded.reviewQueue, deployments: loaded.deployments, ...(loaded.quality ? { quality: loaded.quality } : {}) };
+                    database.prepare("UPDATE dashboard_snapshots SET data = ? WHERE selection = ? AND configuration = ? AND data = ?").run(JSON.stringify(snapshot), selectionKey(input), config, row.data);
+                  }
+                }
+              } catch { /* Invalid older row is left for the next complete publication. */ }
+            }
+          }
+          return { ...loaded, projectName };
         }
       })),
       authSource: source,
@@ -606,7 +680,7 @@ export default async function plugin(bb: BbPluginApi) {
    * One attempt per repository, cache path included: a selection that arrives while another runs waits for it and looks again when it settles, and only the one that
    * finds no flight registers its own, synchronously, before anything else awaits. Everything after (gate, stored state, plan, requests) runs under that flight.
    */
-  async function collectRepository(repository: string, input: RangeInput, range: DateRange, values: Awaited<ReturnType<typeof settings.get>>, token: string | undefined, force: boolean, version: number, projectName: string | null, authSource: DashboardData["authSource"], onHistory: (records: HistoricalRecords) => void, onComplete: (metrics: Metrics, records: HistoricalRecords, published: boolean) => void, order: string[]): Promise<Metrics> {
+  async function collectRepository(repository: string, input: RangeInput, range: DateRange, values: Awaited<ReturnType<typeof settings.get>>, token: string | undefined, force: boolean, version: number, projectName: string | null, authSource: DashboardData["authSource"], onHistory: (records: HistoricalRecords) => void, onComplete: (metrics: Metrics, records: HistoricalRecords, published: boolean) => void, order: string[], current: (metrics: Metrics, carried?: Record<string, number>) => Metrics): Promise<Metrics> {
     const key = JSON.stringify([version, configuration(values), repository]);
     for (let running = repositoryPending.get(key); running; running = repositoryPending.get(key)) await running.catch((error) => { if (!(error instanceof QuotaDeferred)) throw error; });
     let settleFlight!: { resolve: (metrics: Metrics) => void; reject: (error: unknown) => void };
@@ -614,7 +688,7 @@ export default async function plugin(bb: BbPluginApi) {
     flight.catch(() => { /* Waiting selections read the outcome themselves. */ });
     repositoryPending.set(key, flight);
     try {
-      const metrics = await collectRepositoryLocked(repository, input, range, values, token, force, version, projectName, authSource, onHistory, onComplete, order);
+      const metrics = await collectRepositoryLocked(repository, input, range, values, token, force, version, projectName, authSource, onHistory, onComplete, order, current);
       settleFlight.resolve(metrics);
       return metrics;
     } catch (error) {
@@ -622,7 +696,7 @@ export default async function plugin(bb: BbPluginApi) {
       throw error;
     } finally { if (repositoryPending.get(key) === flight) repositoryPending.delete(key); }
   }
-  async function collectRepositoryLocked(repository: string, input: RangeInput, range: DateRange, values: Awaited<ReturnType<typeof settings.get>>, token: string | undefined, force: boolean, version: number, projectName: string | null, authSource: DashboardData["authSource"], onHistory: (records: HistoricalRecords) => void, onComplete: (metrics: Metrics, records: HistoricalRecords, published: boolean) => void, order: string[]): Promise<Metrics> {
+  async function collectRepositoryLocked(repository: string, input: RangeInput, range: DateRange, values: Awaited<ReturnType<typeof settings.get>>, token: string | undefined, force: boolean, version: number, projectName: string | null, authSource: DashboardData["authSource"], onHistory: (records: HistoricalRecords) => void, onComplete: (metrics: Metrics, records: HistoricalRecords, published: boolean) => void, order: string[], current: (metrics: Metrics, carried?: Record<string, number>) => Metrics): Promise<Metrics> {
     const config = configuration(values);
     const gateId = gateKey(config, repository);
     const ttl = values.refreshSeconds * 1000;
@@ -662,6 +736,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (storedRow && canWrite() && classified() !== before) database.prepare("UPDATE repository_history SET data = ? WHERE repository = ? AND configuration = ? AND data = ?").run(compress(JSON.stringify(source)), repository, config, storedRow.data);
       const end = selectionEnd({ ...asOf, until: range.until }), confirmed = runsBeyond(source.records, asOf.until, end);
       if (confirmed) metrics = await recomputeCi(repository, metrics, source.records, end, values);
+      metrics = current(metrics);
       onComplete(metrics, rangeRecords(source.records, confirmed ? { ...asOf, until: new Date(end).toISOString() } : asOf), false);
       return metrics;
     }
@@ -700,7 +775,7 @@ export default async function plugin(bb: BbPluginApi) {
         onFailure: (error) => { failure ??= error; },
         onProgress: progress, onWarning: (message) => { if (canWrite()) bb.log.warn(`Dashboard metrics for ${repository}: ${message}`); },
       }).then(async (loaded) => {
-        let metrics = loaded;
+        let metrics = current(loaded, carried);
         if (failure && !force && canWrite()) setErrorGate(gateId, repository, failure);
         if (records && canWrite()) {
           // Runs confirmed while this load ran, or created past its cutoff, stay in what it publishes.
