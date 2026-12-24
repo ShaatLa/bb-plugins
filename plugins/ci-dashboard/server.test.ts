@@ -3517,3 +3517,178 @@ test("the observer deployment list is asked at most every five minutes while the
     expect(asked("/deployments")).toBe(2);
   } finally { await harness.lifecycle.dispose(); }
 });
+
+// --- buildTimes.v1: build and queue time from stored attempt totals ---
+const commit = (c: string) => c.repeat(40);
+const buildRun = (id: number, sha: string, pr: number, over: object = {}) => ({ id, created_at: recent, status: "completed", conclusion: "success", name: "CI", event: "pull_request", workflow_id: 42, head_branch: "feature", head_sha: commit(sha), run_attempt: 1, pull_requests: [{ number: pr }], ...over });
+const buildJob = (id: number, created: number, started: number, ended: number) => {
+  const time = (minute: number) => new Date(Date.parse("2026-10-19T11:00:00Z") + minute * 60_000).toISOString();
+  return { id, name: "Unit tests", status: "completed", conclusion: "success", created_at: time(created), started_at: time(started), completed_at: time(ended), labels: ["self-hosted"], runner_name: "runner-1", runner_group_name: null, steps: [] };
+};
+type BuildAnswer = { repository: string; checkedAt: string | null; stale: boolean; coveredSince: string | null; items: { ref: string; status: string; buildMs: number | null; queueMs: number | null; reruns: number | null; measuredAttempts: number; missingAttempts: number }[] };
+function buildWorld(runs: ReturnType<typeof buildRun>[]) {
+  const world = { runs, queued: [] as object[], moreLiveJobs: false, jobs: { "1/1": [buildJob(11, 0, 1, 10)], "2/1": [buildJob(21, 5, 7, 20)] } as Record<string, object[]> };
+  const normal = fetchMock.getMockImplementation()!;
+  fetchMock.mockImplementation(async (input: string, options?: RequestInit) => {
+    const url = new URL(input), status = url.searchParams.get("status");
+    const path = url.pathname.replace("/repos/acme/widgets/actions/runs", "");
+    let found: RegExpMatchArray | null;
+    if (path === "") {
+      if (status === "queued" || status === "in_progress") return Response.json({ workflow_runs: status === "queued" ? world.queued : [] });
+      const [since = -Infinity, until = Infinity] = url.searchParams.get("created")?.split("..").map(Date.parse) ?? [];
+      const listed = world.runs.filter((run) => Date.parse(run.created_at) >= since && Date.parse(run.created_at) <= until && (!status || status === "completed" || run.conclusion === status));
+      return Response.json({ total_count: listed.length, workflow_runs: listed });
+    }
+    if ((found = path.match(/^\/(\d+)\/attempts\/(\d+)\/jobs$/))) {
+      const jobs = world.jobs[`${found[1]}/${found[2]}`] ?? [];
+      return Response.json({ total_count: jobs.length, jobs });
+    }
+    if (/^\/\d+\/jobs$/.test(path)) return Response.json({ jobs: [] }, world.moreLiveJobs ? { headers: { link: '<https://api.github.com/next>; rel="next"' } } : undefined);
+    if (url.pathname.endsWith("/annotations")) return Response.json([]);
+    return normal(input, options);
+  });
+  const buildTimes = async (harness: ReturnType<typeof signalsHost>["harness"], ...refs: string[]) => await harness.behavior.callRpc("buildTimes.v1", { repository: "ACME/widgets", refs }) as BuildAnswer;
+  return { world, buildTimes };
+}
+
+test("buildTimes.v1 answers from stored totals without GitHub requests and says when they are stale", async () => {
+  const { buildTimes } = buildWorld([buildRun(1, "a", 7), buildRun(2, "b", 7)]);
+  const { bb, harness } = signalsHost();
+  try {
+    await plugin(bb);
+    expect(await buildTimes(harness, "pr:7")).toMatchObject({ checkedAt: null, stale: true, coveredSince: null, items: [{ status: "none", buildMs: null }] });
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    expect(await buildTimes(harness, "pr:7")).toMatchObject({ checkedAt: null, stale: true, items: [{ status: "none", missingAttempts: 2 }] });
+    await onePass(harness);
+    fetchMock.mockClear();
+    const answer = await buildTimes(harness, "pr:7", `sha:${commit("b")}`);
+    expect(answer).toMatchObject({ repository: "acme/widgets", stale: false, checkedAt: expect.any(String), coveredSince: expect.any(String), items: [
+      { ref: "pr:7", status: "complete", buildMs: 20 * 60_000, queueMs: 3 * 60_000, reruns: 0, measuredAttempts: 2, missingAttempts: 0 },
+      { ref: `sha:${commit("b")}`, status: "complete", buildMs: 15 * 60_000, queueMs: 2 * 60_000 },
+    ] });
+    bb.storage.database().prepare("UPDATE ci_attempt_coverage SET stale_windows = 1").run();
+    expect((await buildTimes(harness, "pr:7")).stale).toBe(true);
+    bb.storage.database().prepare("UPDATE ci_attempt_coverage SET stale_windows = 0").run();
+    vi.setSystemTime(new Date(Date.now() + 11 * 60_000));
+    expect((await buildTimes(harness, "pr:7")).stale).toBe(true);
+    await expect(harness.behavior.callRpc("buildTimes.v1", { repository: "acme/unknown", refs: ["pr:7"] })).rejects.toThrow("not configured");
+    expect(fetchMock).not.toHaveBeenCalled();
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("buildTimes.v1 is stale after a live poll whose job listing GitHub cut", async () => {
+  const { world, buildTimes } = buildWorld([buildRun(1, "a", 7)]);
+  const { bb, harness } = signalsHost();
+  try {
+    await plugin(bb);
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    await onePass(harness);
+    expect((await buildTimes(harness, "pr:7")).stale).toBe(false);
+    // One page of runs, more than one of its jobs.
+    world.queued = [{ ...world.runs[0], status: "queued", conclusion: null, run_attempt: 2 }];
+    world.moreLiveJobs = true;
+    vi.setSystemTime(new Date(Date.now() + 61_000));
+    await onePass(harness);
+    expect((await buildTimes(harness, "pr:7")).stale).toBe(true);
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("buildTimes.v1 marks attempts that the live poll or the history know and no totals cover", async () => {
+  const deferred = buildRun(3, "c", 9, { name: "Verification", conclusion: "failure", run_attempt: 2 });
+  const { world, buildTimes } = buildWorld([buildRun(1, "a", 7), buildRun(2, "b", 8), deferred]);
+  world.jobs["3/2"] = [{ id: 32, name: "Gate", conclusion: "failure", steps: [{ name: "Draft guard", conclusion: "failure" }] }];
+  const { bb, harness } = createFakePluginHost({ pluginId: "ci-dashboard", settings: { repository: "acme/widgets", importBbRepositories: false, draftWorkflow: "Verification", draftJob: "Gate", draftStep: "Draft guard" } });
+  const item = async (ref: string) => (await buildTimes(harness, ref)).items[0];
+  try {
+    await plugin(bb);
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    await onePass(harness);
+    expect([await item("pr:7"), await item("pr:8")]).toMatchObject([{ status: "complete" }, { status: "complete" }]);
+    // The deferral is about attempt 2 alone: attempt 1 was never collected and stays missing.
+    expect(await item("pr:9")).toMatchObject({ status: "none", reruns: null, measuredAttempts: 0, missingAttempts: 1 });
+
+    // A queued rerun with no jobs yet.
+    world.queued = [{ ...world.runs[1], status: "queued", conclusion: null, run_attempt: 2 }];
+    vi.setSystemTime(new Date(Date.now() + 61_000));
+    await onePass(harness);
+    expect(await item("pr:8")).toMatchObject({ status: "partial", buildMs: 15 * 60_000, reruns: 1, measuredAttempts: 1, missingAttempts: 1 });
+
+    // A run confirmed by the poll after the last history load.
+    world.queued = [];
+    vi.setSystemTime(new Date(Date.now() + 301_000));
+    world.runs.push(buildRun(4, "d", 7, { created_at: new Date(Date.now() - 120_000).toISOString() }));
+    world.jobs["4/1"] = [buildJob(41, 30, 31, 35)];
+    await onePass(harness);
+    expect(await item("pr:7")).toMatchObject({ status: "partial", buildMs: 10 * 60_000, measuredAttempts: 1, missingAttempts: 1 });
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    vi.setSystemTime(new Date(Date.now() + 301_000));
+    await onePass(harness);
+    expect(await item("pr:7")).toMatchObject({ status: "complete", buildMs: 15 * 60_000, queueMs: 2 * 60_000, measuredAttempts: 2 });
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("buildTimes.v1 keeps a draft-deferred attempt out after the completed poll lists it again and its jobs are stored", async () => {
+  // Recent enough for the completed listing to hold it at every poll below.
+  const run = buildRun(1, "a", 7, { name: "Verification", created_at: new Date(Date.now() - 8 * 60_000).toISOString() });
+  const { world, buildTimes } = buildWorld([run]);
+  const { bb, harness } = createFakePluginHost({ pluginId: "ci-dashboard", settings: { repository: "acme/widgets", importBbRepositories: false, draftWorkflow: "Verification", draftJob: "Gate", draftStep: "Draft guard" } });
+  const item = async () => (await buildTimes(harness, "pr:7")).items[0];
+  const counted = { status: "complete", buildMs: 10 * 60_000, queueMs: 60_000, reruns: 0, measuredAttempts: 1, missingAttempts: 0 };
+  try {
+    await plugin(bb);
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    await onePass(harness);
+    expect(await item()).toMatchObject(counted);
+    // The rerun is a draft deferral, and the history is what says so.
+    Object.assign(run, { run_attempt: 2, conclusion: "failure" });
+    world.jobs["1/2"] = [{ ...buildJob(12, 20, 21, 23), name: "Gate", conclusion: "failure", steps: [{ name: "Draft guard", conclusion: "failure" }] }];
+    vi.setSystemTime(new Date(Date.now() + 301_000));
+    await harness.behavior.callRpc("metrics", { selection: { days: 7 }, force: true });
+    expect(await item()).toMatchObject(counted);
+    vi.setSystemTime(new Date(Date.now() + 301_000));
+    await onePass(harness);
+    await onePass(harness);
+    expect(bb.storage.database().prepare("SELECT measured FROM ci_attempt_times WHERE attempt = 2").get()).toEqual({ measured: 1 });
+    expect(await item()).toMatchObject(counted);
+    // Turning the rule off does not return the dropped attempt, and neither does a successful rerun under it.
+    await harness.behavior.setSettings({ draftWorkflow: "" });
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    expect(await item()).toMatchObject(counted);
+    Object.assign(run, { run_attempt: 3, conclusion: "success" });
+    world.jobs["1/3"] = [buildJob(13, 40, 41, 45)];
+    vi.setSystemTime(new Date(Date.now() + 301_000));
+    await onePass(harness);
+    await onePass(harness);
+    const rerun = { status: "complete", buildMs: 15 * 60_000, queueMs: 2 * 60_000, reruns: 1, measuredAttempts: 2, missingAttempts: 0 };
+    expect(await item()).toMatchObject(rerun);
+    await harness.behavior.setSettings({ draftWorkflow: "Verification" });
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    await onePass(harness);
+    expect(await item()).toMatchObject(rerun);
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("a draft deferral confirmed by a cached load reaches build times", async () => {
+  const run = buildRun(1, "a", 7, { name: "Verification", created_at: new Date(Date.now() - 8 * 60_000).toISOString() });
+  const { world, buildTimes } = buildWorld([run]);
+  // A long refresh interval keeps the stored history fresh: the second view is served from it.
+  const { bb, harness } = createFakePluginHost({ pluginId: "ci-dashboard", settings: { repository: "acme/widgets", importBbRepositories: false, refreshSeconds: 3600, draftWorkflow: "Verification", draftJob: "Gate", draftStep: "Draft guard" } });
+  const item = async () => (await buildTimes(harness, "pr:7")).items[0];
+  try {
+    await plugin(bb);
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    await onePass(harness);
+    Object.assign(run, { run_attempt: 2, conclusion: "failure" });
+    world.jobs["1/2"] = [{ ...buildJob(12, 20, 21, 23), name: "Gate", conclusion: "failure", steps: [{ name: "Draft guard", conclusion: "failure" }] }];
+    vi.setSystemTime(new Date(Date.now() + 301_000));
+    await onePass(harness);
+    await onePass(harness);
+    // The poll has written the rerun into the history; nothing has said yet that it is a deferral.
+    expect(await item()).toMatchObject({ reruns: 1, measuredAttempts: 2 });
+    const coveredUntil = () => bb.storage.database().prepare("SELECT until FROM ci_attempt_coverage").get();
+    const before = coveredUntil();
+    await harness.behavior.callRpc("metrics", { days: 1 });
+    await vi.waitFor(async () => expect(await item()).toMatchObject({ status: "complete", buildMs: 10 * 60_000, queueMs: 60_000, reruns: 0, measuredAttempts: 1, missingAttempts: 0 }));
+    expect(coveredUntil()).toEqual(before);
+  } finally { await harness.lifecycle.dispose(); }
+});

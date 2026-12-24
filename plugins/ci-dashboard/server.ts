@@ -25,6 +25,7 @@ import { inspect, relatedRefs, type InspectInput } from "./ci-inspect";
 import { classifyJobs, detectMassCancel, laneTimings, queueOnlyJobs, runnerLosses, summarizeReruns, timingSamples, type MassCancel, type TimingSample } from "./ci-classify";
 import { createArtifactFetcher, createBackfill, createJobStore, createLogFetcher, jobMigrations, normalizeJob, type FlakeConfig } from "./ci-jobs";
 import { flakeSettings, flakeSignaturesSchema } from "./flake-signatures";
+import { buildTimeMigrations, buildTimesInputSchema, buildTimesOutputSchema, createBuildTimes } from "./build-times";
 import type { ClassifiedJob, JobRecord, PoolQueueState, RerunSummary, Signal } from "./ci-jobs-types";
 import { createIncidentTracker, detectStalls, fetchCompletedRuns, fetchLiveJobs, fetchRunsByConclusion, finishedRuns, poolQueueStates } from "./ci-live";
 import { buildSignals, shouldPush, sortSignals, summarizeAnalysis } from "./ci-signals";
@@ -137,6 +138,7 @@ export default async function plugin(bb: BbPluginApi) {
   let quota: ReturnType<typeof createGitHubQuota>;
   let cachedRequest: ReturnType<typeof createGitHubCache>;
   let jobStore: ReturnType<typeof createJobStore>;
+  let buildTimes: ReturnType<typeof createBuildTimes>;
   function initialize() {
     database = bb.storage.database();
     bb.storage.migrate(database, [
@@ -150,6 +152,7 @@ export default async function plugin(bb: BbPluginApi) {
       ...quotaMigrations,
       ...segmentMigrations,
       "CREATE TABLE ci_timing_limits (repository TEXT NOT NULL, workflow_id INTEGER NOT NULL, event TEXT NOT NULL, metric TEXT NOT NULL DEFAULT 'median', workflow_name TEXT, minutes REAL, episode TEXT, since TEXT, notified_at INTEGER, count INTEGER NOT NULL DEFAULT 0, value REAL, PRIMARY KEY(repository, workflow_id, event))",
+      ...buildTimeMigrations,
     ]);
     database.prepare("UPDATE github_responses SET last_used_at = checked_at WHERE last_used_at = 0").run();
     database.prepare("UPDATE repository_history SET last_used_at = ? WHERE last_used_at = 0").run(Date.now());
@@ -160,6 +163,7 @@ export default async function plugin(bb: BbPluginApi) {
     quota = createGitHubQuota(database);
     cachedRequest = createGitHubCache(database, quota);
     jobStore = createJobStore(database);
+    buildTimes = createBuildTimes(database);
     clean(true);
   }
   const repositoryPending = new Map<string, Promise<Metrics>>();
@@ -733,7 +737,10 @@ export default async function plugin(bb: BbPluginApi) {
       const storedRow = database.prepare("SELECT data FROM repository_history WHERE repository = ? AND configuration = ?").get(repository, config) as { data: string | Uint8Array } | undefined;
       let metrics = await loadMetrics(repository, token, controller.signal, asOf, { metrics: source.metrics, records: source.records }, undefined, { request, draftRules: draftRules(values), carriedSources: source.carried, onProgress: progress, onWarning: (message) => { if (canWrite()) bb.log.warn(`Dashboard metrics for ${repository}: ${message}`); } });
       // Not over a row written meanwhile: it may hold completed runs this one does not.
-      if (storedRow && canWrite() && classified() !== before) database.prepare("UPDATE repository_history SET data = ? WHERE repository = ? AND configuration = ? AND data = ?").run(compress(JSON.stringify(source)), repository, config, storedRow.data);
+      // Build times learn the classifications with that write: coverage does not move, so nothing would ingest this history later.
+      if (storedRow && canWrite() && classified() !== before) database.transaction(() => {
+        if (database.prepare("UPDATE repository_history SET data = ? WHERE repository = ? AND configuration = ? AND data = ?").run(compress(JSON.stringify(source)), repository, config, storedRow.data).changes) buildTimes.note(repository, source.records.runs);
+      })();
       const end = selectionEnd({ ...asOf, until: range.until }), confirmed = runsBeyond(source.records, asOf.until, end);
       if (confirmed) metrics = await recomputeCi(repository, metrics, source.records, end, values);
       metrics = current(metrics);
@@ -799,6 +806,7 @@ export default async function plugin(bb: BbPluginApi) {
               database.prepare("INSERT INTO repository_history (repository, configuration, data, last_used_at) VALUES (?, ?, ?, ?) ON CONFLICT(repository, configuration) DO UPDATE SET data = excluded.data, last_used_at = excluded.last_used_at").run(repository, config, compress(JSON.stringify(result)), Date.now());
               // The published history now holds the runs of the leaves it covers; other ranges' leaves are left alone.
               segments.published(historyBounds.start, historyBounds.end);
+              buildTimes.ingest(repository, result);
             })();
             // The signals take it at once: an alert this history closes is not shown or announced until their next periodic read.
             const rt = runtimes.get(repository);
@@ -1173,6 +1181,8 @@ export default async function plugin(bb: BbPluginApi) {
       }));
       const starts = jobStore.listJobs({ repository: repo, since: new Date(now - 3 * 3_600_000).toISOString(), until: nowIso }).flatMap((job) => job.startedAt ? [{ pool: job.pool, startedAt: job.startedAt }] : []);
       rt.pools = poolQueueStates(state.jobs, starts, now); rt.liveJobs = state.jobs;
+      // Before polledAt: what the answer calls checked includes these attempts.
+      buildTimes.note(repo, state.runs);
       for (const id of finishedRuns(rt.liveRunIds, { runIds: state.runIds, truncated: state.runsTruncated }, rt.runsTruncated)) rt.finished.add(id);
       // shortcut: at most 200 runs wait for their fetch; a burst beyond that falls back to the periodic history refresh.
       while (rt.finished.size > 200) rt.finished.delete(rt.finished.values().next().value!);
@@ -1184,6 +1194,7 @@ export default async function plugin(bb: BbPluginApi) {
     const completed = (run: Run) => {
       const held = rt.completed.get(run.id);
       if (held && (held.run_attempt ?? 1) >= (run.run_attempt ?? 1)) return;
+      buildTimes.note(repo, [run]);
       rt.completed.set(run.id, run);
       added = true;
     };
@@ -1252,6 +1263,7 @@ export default async function plugin(bb: BbPluginApi) {
         const history = !backfill.enqueued || now - rt.historyReadAt >= 300_000 ? readHistory(repo, configuration(values)) : undefined;
         if (history) {
           rt.historyReadAt = now;
+          buildTimes.ingestIfNewer(repo, history);
           applyHistory(rt, history);
           const stamp = `${history.checkedAt}:${days}`;
           // Runs stored before 0.2.0 lack head_sha and PR numbers; every job response carries its own head_sha, so they are still backfilled.
@@ -1702,6 +1714,14 @@ export default async function plugin(bb: BbPluginApi) {
   bb.rpc.register(ciRpcContract, { ci: readCi }, {
     experimental_discoverable: true,
     experimental_description: "Read-only CI Dashboard summaries: pass rates, outcomes, workflow health, estimated elapsed timings and job-level signals (runner pool stalls, runner losses, reruns, flakes). Pass view=stall|losses|failures|reruns|signals for one job-level slice only (also view=problems|lanes), or ref=<job:ID|run:ID|queue:RUN:ATTEMPT|pool:NAME|pr:N|sha:SHA|problem id> for one drill-down. Cached by default; timestamps and staleness are explicit.",
+  });
+  bb.rpc.register(defineRpcContract({ "buildTimes.v1": { input: buildTimesInputSchema, output: buildTimesOutputSchema } }), { "buildTimes.v1": async ({ repository, refs }) => {
+    requireReady();
+    const values = await settings.get(), repo = await configuredRepository(repository, values), rt = runtimes.get(repo);
+    return buildTimes.report(repo, refs, { polledAt: rt?.polledAt ?? null, truncated: rt?.truncated ?? false }, values.refreshSeconds, Date.now());
+  } }, {
+    experimental_discoverable: true,
+    experimental_description: "Read-only build time, machine-queue time and rerun count for up to 200 PRs (pr:<number>) or commits (sha:<40 hex>) of one repository, from stored data only. status none or partial marks missing data; check stale and coveredSince.",
   });
   bb.agents.registerTool({
     name: "ci_dashboard_metrics",

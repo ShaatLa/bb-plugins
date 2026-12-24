@@ -1,23 +1,25 @@
 import type { GitHubRequest } from "./metrics";
 import type { JobRecord, PoolQueueState, Signal } from "./ci-jobs-types";
 import { ciRunSchema, type Run } from "./ci-insights";
+import type { NotedRun } from "./build-times";
 
 /** `truncated`: some rows are missing from this poll; `runsTruncated`: some of the runs themselves are, not only jobs of a listed run. */
-export async function fetchLiveJobs(request: GitHubRequest, repository: string, normalize: (raw: unknown, ctx: { run: any; attempt: number }) => JobRecord): Promise<{ jobs: JobRecord[]; runIds: number[]; truncated: boolean; runsTruncated: boolean }> {
-  const jobs: JobRecord[] = [], runIds: number[] = []; let truncated = false, runsTruncated = false;
+export async function fetchLiveJobs(request: GitHubRequest, repository: string, normalize: (raw: unknown, ctx: { run: any; attempt: number }) => JobRecord): Promise<{ jobs: JobRecord[]; runIds: number[]; runs: NotedRun[]; truncated: boolean; runsTruncated: boolean }> {
+  const jobs: JobRecord[] = [], runIds: number[] = [], runs: NotedRun[] = []; let truncated = false, runsTruncated = false;
   for (const status of ["queued", "in_progress"]) {
     const page = await request(`/repos/${repository}/actions/runs?status=${status}&per_page=100`);
     const body = page.body as { workflow_runs?: any[] };
     runsTruncated ||= page.hasNext;
     for (const run of body.workflow_runs ?? []) {
       runIds.push(run.id);
+      runs.push(run);
       const result = await request(`/repos/${repository}/actions/runs/${run.id}/jobs?filter=latest&per_page=100`);
       truncated ||= result.hasNext;
       const rows = (result.body as { jobs?: unknown[] }).jobs ?? [];
       jobs.push(...rows.map((job) => normalize(job, { run, attempt: run.run_attempt ?? 1 })));
     }
   }
-  return { jobs, runIds, truncated: truncated || runsTruncated, runsTruncated };
+  return { jobs, runIds, runs, truncated: truncated || runsTruncated, runsTruncated };
 }
 
 /**

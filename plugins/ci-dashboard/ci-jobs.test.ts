@@ -6,13 +6,14 @@ import { classifyJobs } from "./ci-classify";
 import type { JobRecord, Signal } from "./ci-jobs-types";
 import { queueRemovalEvents } from "./ci-observer";
 import { createArtifactFetcher, createBackfill, createLogFetcher, createJobStore, fetchAttemptJobs, jobMigrations, logExcerpt } from "./ci-jobs";
+import { buildTimeMigrations, createBuildTimes } from "./build-times";
 import type { GitHubRequest } from "./metrics";
 import { finishedRuns } from "./ci-live";
 import { at, failed, fakeGithub, job, LOSS, REPO, runContext, syntheticRun, zip, SHA } from "./test-support";
 
 function setup() {
   const data = syntheticRun(), db = createFakePluginHost().bb.storage.database();
-  for (const sql of jobMigrations) db.prepare(sql).run();
+  for (const sql of [...jobMigrations, ...buildTimeMigrations]) db.prepare(sql).run();
   return { data, ...fakeGithub(data), store: createJobStore(db), context: (attempt: number) => runContext(data, attempt) };
 }
 const signal = () => new AbortController().signal;
@@ -103,7 +104,7 @@ test("log streaming stops at the first error and keeps 30 lines", async () => {
 });
 
 // --- storage: slim rows, no skipped jobs, retention ---
-const fresh = () => { const db = createFakePluginHost().bb.storage.database(); for (const sql of jobMigrations) db.prepare(sql).run(); return { db, store: createJobStore(db) }; };
+const fresh = () => { const db = createFakePluginHost().bb.storage.database(); for (const sql of [...jobMigrations, ...buildTimeMigrations]) db.prepare(sql).run(); return { db, store: createJobStore(db) }; };
 const rows = (db: ReturnType<typeof fresh>["db"]) => db.prepare("SELECT job_id, length(data) AS bytes FROM ci_jobs ORDER BY job_id").all() as { job_id: number; bytes: number }[];
 
 test("commit lookups use the (repository, head_sha) index", () => {
@@ -274,7 +275,7 @@ const sha = (c: string) => c.repeat(40);
 const group = (pr: number, runId: number, head: string, over: Partial<JobRecord> = {}, minute = 5) => failed({ event: "merge_group", headBranch: `gh-readonly-queue/main/pr-${pr}-${head.slice(0, 7)}`, runId, jobId: runId * 10, headSha: head, buildFailure: BUILD, ...over }, minute);
 function inheritance(jobs: JobRecord[], parents: Record<string, string>, options: { budgetPerHour?: number; now?: () => number } = {}) {
   const db = createFakePluginHost().bb.storage.database();
-  for (const sql of jobMigrations) db.prepare(sql).run();
+  for (const sql of [...jobMigrations, ...buildTimeMigrations]) db.prepare(sql).run();
   const store = createJobStore(db), calls: string[] = [];
   for (const j of jobs) store.saveAttempt(REPO, j.runId, j.attempt, [j], true);
   // The default branch commit the queue starts from has its own push run, which ends the walk.
@@ -378,4 +379,63 @@ test("deployment lookup identifies a PR from its merge group", () => {
   expect(store.landedPullRequest(repository, "landing")).toBe(12);
   expect(store.landedPullRequest(repository, "unknown")).toBeNull();
 
+});
+
+// --- per-attempt build times outlive the job rows ---
+const buildTimes = (db: ReturnType<typeof fresh>["db"], refs: string[] = [`sha:${SHA}`]) => createBuildTimes(db).report(REPO, refs, { polledAt: null, truncated: false }, 300, 0).items;
+/** Attempt 1 ran 10:00–10:05; attempt 2 repeats its job and reruns one 11:00–11:03, a minute of each waiting. */
+const first = () => [job({ jobId: 1, createdAt: at(0), startedAt: at(1), completedAt: at(5) })];
+const second = () => [job({ jobId: 2, attempt: 2, createdAt: at(0), startedAt: at(1), completedAt: at(5) }), job({ jobId: 3, attempt: 2, jobName: "Integration", createdAt: at(60), startedAt: at(61), completedAt: at(63) })];
+const both = { ref: `sha:${SHA}`, status: "complete", buildMs: 8 * 60_000, queueMs: 2 * 60_000, reruns: 1, measuredAttempts: 2, missingAttempts: 0 };
+
+test("build times are the same after prune and after the size cap deleted the job rows", () => {
+  for (const drop of [(store: ReturnType<typeof fresh>["store"]) => store.prune("2030"), (store: ReturnType<typeof fresh>["store"]) => { store.capBytes(0); }]) {
+    const { db, store } = fresh();
+    store.saveAttempt(REPO, 1, 1, first(), true);
+    store.saveAttempt(REPO, 1, 2, second(), true);
+    const before = buildTimes(db);
+    expect(before).toEqual([both]);
+    drop(store);
+    expect(store.listJobs({ repository: REPO, since: "2020", until: "2030" })).toEqual([]);
+    expect(buildTimes(db)).toEqual(before);
+  }
+});
+
+test("attempts stored before the update get totals, unless the size cap already took part of their jobs, whatever was backfilled since", () => {
+  const { db, store } = fresh();
+  const day = (d: number, minute: number) => `2026-10-0${d}T10:0${minute}:00Z`;
+  const on = (d: number, jobId: number, headSha: string) => job({ jobId, headSha, createdAt: day(d, 0), startedAt: day(d, 1), completedAt: day(d, 2) });
+  store.saveAttempt(REPO, 1, 1, [on(1, 1, "a".repeat(40)), on(2, 2, "a".repeat(40))], true);
+  store.saveAttempt(REPO, 2, 1, [on(3, 3, "b".repeat(40))], true);
+  db.prepare("DELETE FROM ci_attempt_times").run();
+  expect(store.capBytes(store.bytes() - 1)).toMatchObject({ removedDays: 1 });
+  // A backfill then stores a job older than everything the cut attempt has left.
+  store.saveAttempt(REPO, 3, 1, [on(1, 4, "c".repeat(40))], true);
+  createJobStore(db);
+  expect(buildTimes(db, [`sha:${"a".repeat(40)}`, `sha:${"b".repeat(40)}`, `sha:${"c".repeat(40)}`]).map((item) => item.status)).toEqual(["none", "complete", "complete"]);
+});
+
+test("a rerun stored after its predecessor's rows were pruned counts only its own jobs, and totals are final", () => {
+  const { db, store } = fresh();
+  store.saveAttempt(REPO, 1, 1, first(), true);
+  store.prune("2030");
+  store.saveAttempt(REPO, 1, 2, second(), true);
+  expect(buildTimes(db)).toEqual([both]);
+  store.saveAttempt(REPO, 1, 1, [job({ jobId: 1, createdAt: at(0), startedAt: at(30), completedAt: at(50) })], true);
+  expect(buildTimes(db)).toEqual([both]);
+  store.saveAttempt(REPO, 2, 1, [job({ jobId: 4, runId: 2, headSha: "c".repeat(40), completedAt: null })], true);
+  store.saveAttempt(REPO, 2, 2, [job({ jobId: 5, runId: 2, attempt: 2, headSha: "c".repeat(40) })], true);
+  expect(buildTimes(db, [`sha:${"c".repeat(40)}`])).toMatchObject([{ status: "none", measuredAttempts: 0, missingAttempts: 2 }]);
+});
+
+test("a rerun stored before its predecessor gets its totals as soon as the predecessor arrives", () => {
+  const { db, store } = fresh();
+  store.saveAttempt(REPO, 1, 2, second(), true);
+  expect(buildTimes(db)).toMatchObject([{ status: "none" }]);
+  store.saveAttempt(REPO, 1, 1, first(), true);
+  const before = buildTimes(db);
+  expect(before).toEqual([both]);
+  store.prune("2030");
+  expect(store.listJobs({ repository: REPO, since: "2020", until: "2030" })).toEqual([]);
+  expect(buildTimes(db)).toEqual(before);
 });

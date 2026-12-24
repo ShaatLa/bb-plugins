@@ -8,6 +8,7 @@ import { BAD, BUILD_REASON, classifyJobs, INHERIT_WAIT_MS, inheritable, PASS_REA
 import { annotationHit, buildFailureLine, matchLine, MAX_ARTIFACT_BYTES, type FlakeRule, type SignatureHit } from "./flake-signatures";
 import { failedTestEntries, scanZip, zipTextEntries, type ZipEvidence } from "./flake-artifacts";
 import { ciRunSchema, type Run as HistoryRun } from "./ci-insights";
+import { createBuildTimes } from "./build-times";
 
 const level = z.enum(["failure", "warning", "notice"]);
 const annotation = z.object({ level, title: z.string(), message: z.string() });
@@ -56,9 +57,31 @@ const columns = "repository, run_id, attempt, job_id, created_at, pool, conclusi
 export function createJobStore(database: ReturnType<BbPluginApi["storage"]["database"]>) {
   // Skipped jobs are no longer stored (nothing reads them); drop the ones earlier versions kept.
   database.prepare("DELETE FROM ci_jobs WHERE conclusion = 'skipped'").run();
+  const times = createBuildTimes(database);
+  const attemptJobs = (repository: string, runId: number, attempt: number) => (database.prepare(`SELECT ${columns} FROM ci_jobs WHERE repository = ? AND run_id = ? AND attempt = ?`).all(repository, runId, attempt) as Columns[]).map(toRecord);
+  /**
+   * Totals from the stored rows of an attempt, unless the size cap took some. An attempt's created_at is that of its oldest job, skipped ones included,
+   * and capBytes drops whole oldest days: a row of that day is left only when all are. (prune removes the attempt row with its jobs.)
+   */
+  function saveStored(repository: string, runId: number, attempt: number, createdAt: string | null): boolean {
+    const jobs = attemptJobs(repository, runId, attempt);
+    return !!createdAt && jobs.some((j) => j.createdAt.startsWith(createdAt.slice(0, 10))) && times.save(repository, runId, attempt, jobs);
+  }
+  /** An attempt that just got its totals may unblock the next ones, stored before it. */
+  function measureFollowing(repository: string, runId: number, attempt: number) {
+    for (let next = attempt + 1; ; next++) {
+      const row = database.prepare("SELECT created_at FROM ci_attempts WHERE repository = ? AND run_id = ? AND attempt = ? AND completed = 1").get(repository, runId, next) as { created_at: string | null } | undefined;
+      if (!row || !saveStored(repository, runId, next, row.created_at)) return;
+    }
+  }
+  // Attempts stored before they had totals get them now, ahead of the first prune.
+  database.transaction(() => {
+    const unmeasured = database.prepare("SELECT a.repository, a.run_id, a.attempt, a.created_at FROM ci_attempts a LEFT JOIN ci_attempt_times t ON t.repository = lower(a.repository) AND t.run_id = a.run_id AND t.attempt = a.attempt WHERE a.completed = 1 AND coalesce(t.measured, 0) = 0 ORDER BY a.repository, a.run_id, a.attempt").all() as { repository: string; run_id: number; attempt: number; created_at: string | null }[];
+    for (const row of unmeasured) saveStored(row.repository, row.run_id, row.attempt, row.created_at);
+  })();
   return {
     saveAttempt(repository: string, runId: number, attempt: number, jobs: JobRecord[], completed: boolean) {
-      const previous = (database.prepare(`SELECT ${columns} FROM ci_jobs WHERE repository = ? AND run_id = ? AND attempt = ?`).all(repository, runId, attempt - 1) as Columns[]).map(toRecord);
+      const previous = attemptJobs(repository, runId, attempt - 1);
       markCarried([previous, jobs]);
       const createdAt = jobs.reduce((min, j) => j.createdAt < min ? j.createdAt : min, new Date().toISOString());
       database.prepare("BEGIN").run();
@@ -66,6 +89,8 @@ export function createJobStore(database: ReturnType<BbPluginApi["storage"]["data
         database.prepare("DELETE FROM ci_jobs WHERE repository = ? AND run_id = ? AND attempt = ?").run(repository, runId, attempt);
         for (const j of jobs) if (j.conclusion !== "skipped") database.prepare("INSERT INTO ci_jobs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").run(repository, runId, attempt, j.jobId, j.createdAt, j.pool, j.conclusion, j.headSha, slim(j));
         database.prepare("INSERT OR REPLACE INTO ci_attempts (repository, run_id, attempt, completed, fetched_at, created_at) VALUES (?, ?, ?, ?, ?, ?)").run(repository, runId, attempt, completed ? 1 : 0, Date.now(), createdAt);
+        // Totals are stored with the rows they come from, so no cleanup can reach the rows first.
+        if (completed && times.save(repository, runId, attempt, jobs)) measureFollowing(repository, runId, attempt);
         database.prepare("COMMIT").run();
       } catch (error) { database.prepare("ROLLBACK").run(); throw error; }
     },

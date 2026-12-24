@@ -150,6 +150,25 @@ Omit repository for all configured dashboard repositories; a `ref` drill-down re
 
 The read-only `ci` RPC is discoverable via `bb plugin rpc inspect ci-dashboard ci`. It accepts the same JSON input and can be called by other plugins or agents with `bb plugin rpc call ci-dashboard ci --input-file query.json --json`. This interface does not dispatch deployments or expose authorization tokens, settings, raw commit history or unused API payloads. Existing UI RPC methods remain private to discovery.
 
+#### Build times for many PRs and commits
+
+The read-only `buildTimes.v1` RPC is discoverable and answers from stored data only, without GitHub requests. Input: `{"repository":"acme/app","refs":["pr:12","sha:0123456789abcdef0123456789abcdef01234567"]}` with 1–200 refs, each `pr:<number>` or `sha:<full 40-character SHA>`.
+
+```sh
+bb plugin rpc call ci-dashboard buildTimes.v1 --input-file query.json --json
+```
+
+The answer is `{repository, checkedAt, stale, coveredSince, items}`; each item is `{ref, status, buildMs, queueMs, reruns, measuredAttempts, missingAttempts}`, in the order of `refs`.
+
+- `buildMs` is the wall-clock time covered by the measured run attempts, waiting for a machine included: parallel workflows count once. `queueMs` is the time of that spent waiting for a machine, so it never exceeds `buildMs`. A rerun counts only the jobs it ran itself.
+- `reruns` counts the known attempts after the first one of each run, measured or not.
+- `status`: `complete` when every known attempt is measured; `partial` when some are not, and the times cover the measured ones only; `none` when nothing is measured, and all three numbers are `null`. `buildMs` `0` means that the measured attempts had no job that ran or waited, `queueMs` `0` that none of their jobs waited for a machine, and `reruns` `0` that no attempt after the first one is known.
+- `checkedAt` is the older of the loaded run history and the last live poll. `stale` is true without it, when it is older than twice the refresh interval (at least 10 minutes), when history windows are past their fresh bound or when the last live poll got only part of the queued or in-progress run listings or of those runs' job listings.
+- `coveredSince` is the start of the continuously noted run history. The plugin does not know when a PR was opened: treat a PR older than this as incomplete.
+- A `pr:` ref finds the runs GitHub linked to the PR and its merge-queue runs; a `sha:` ref finds runs by head commit.
+
+The totals are kept with no term, one small row per run attempt (about 170 a day for a busy repository), and survive the deletion of the job rows. An attempt that GitHub no longer returns, or whose job times are incomplete, stays missing. An attempt the run history confirms as a draft deferral is in no number, even if it was counted before that. It stays out for good: turning the draft rule setting off or changing it does not return runs already dropped.
+
 New native tools become available when BB next constructs the provider session; an existing agent can use the CLI/RPC immediately after reload.
 
 ## CI timing limits
@@ -200,7 +219,7 @@ When an agent takes a CI problem into work, the CI health status changes without
 
 ## Storage
 
-The plugin keeps only what the UI or the agent tool can still show; the rest is deleted automatically (hourly), and nothing grows without bound.
+The plugin keeps only what the UI or the agent tool can still show; the rest is deleted automatically (hourly). The one exception to bounded storage is the build-time totals behind `buildTimes.v1`: one small row per run attempt, kept with no term and left in place when job rows or a repository are dropped.
 
 - Job rows: `skipped` jobs are not stored; rows hold only fields not already in columns. Rows and their attempts are removed after "Days of job history" + 1 day, immediately when a repository is no longer configured, and oldest days first above a hard 64 MB ceiling.
 - Cached GitHub pages, snapshots and run history: removed after 7 days without use, outside the 1-year boundary, for unconfigured repositories, and above a 64 MB cap. Run history deeper than 90 days (the largest preset) is trimmed back to 90 days when no older range was requested for 7 days.

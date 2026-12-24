@@ -2,6 +2,7 @@ import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { describe, expect, it, vi } from "vitest";
 import { classifyJobs } from "./ci-classify";
 import { createBackfill, createJobStore, createLogFetcher, fetchAttemptJobs, jobMigrations, type FlakeConfig, type LogScan } from "./ci-jobs";
+import { buildTimeMigrations } from "./build-times";
 import type { JobRecord } from "./ci-jobs-types";
 import { buildSignals } from "./ci-signals";
 import { flakeSettings, flakeSignaturesSchema, parseFlakeRules } from "./flake-signatures";
@@ -352,7 +353,7 @@ describe("re-scan of stored jobs", () => {
   const signal = () => new AbortController().signal;
   function storeWith(...jobs: JobRecord[]) {
     const db = createFakePluginHost().bb.storage.database();
-    for (const sql of jobMigrations) db.prepare(sql).run();
+    for (const sql of [...jobMigrations, ...buildTimeMigrations]) db.prepare(sql).run();
     const store = createJobStore(db);
     // Jobs of one run attempt are saved together: saving an attempt replaces its jobs.
     for (const j of jobs) store.saveAttempt(j.repository, j.runId, j.attempt, jobs.filter((x) => x.runId === j.runId && x.attempt === j.attempt), true);

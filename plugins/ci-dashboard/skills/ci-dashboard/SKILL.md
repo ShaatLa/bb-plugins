@@ -54,6 +54,25 @@ New native tools become available when BB next constructs the provider session; 
 
 `ci_dashboard_metrics` never writes to GitHub: it triggers no deployments, reruns, cancellations or other writes. All writes live in `ci_dashboard_manage`, which writes only plugin state and the `observerThreads` setting. Inspect `errors` too, next to the freshness fields above. Signals are deploy-agnostic: they come from run and job facts only, not from deployment tooling. A merge_group failure row with `queueOnly` passed on the PR and fails only in the merge queue. Job-level data comes from a local store filled by a budgeted backfill of job history, so you must check `backfill.remaining` and `backfill.coveredSince` before concluding something did not happen.
 
+## Build times for many PRs and commits
+
+The read-only `buildTimes.v1` RPC is discoverable and answers from stored data only, without GitHub requests. Input: `{"repository":"acme/app","refs":["pr:12","sha:0123456789abcdef0123456789abcdef01234567"]}` with 1–200 refs, each `pr:<number>` or `sha:<full 40-character SHA>`.
+
+```sh
+bb plugin rpc call ci-dashboard buildTimes.v1 --input-file query.json --json
+```
+
+The answer is `{repository, checkedAt, stale, coveredSince, items}`; each item is `{ref, status, buildMs, queueMs, reruns, measuredAttempts, missingAttempts}`, in the order of `refs`.
+
+- `buildMs` is the wall-clock time covered by the measured run attempts, waiting for a machine included: parallel workflows count once. `queueMs` is the time of that spent waiting for a machine, so it never exceeds `buildMs`. A rerun counts only the jobs it ran itself.
+- `reruns` counts the known attempts after the first one of each run, measured or not.
+- `status`: `complete` when every known attempt is measured; `partial` when some are not, and the times cover the measured ones only; `none` when nothing is measured, and all three numbers are `null`. `buildMs` `0` means that the measured attempts had no job that ran or waited, `queueMs` `0` that none of their jobs waited for a machine, and `reruns` `0` that no attempt after the first one is known.
+- `checkedAt` is the older of the loaded run history and the last live poll. `stale` is true without it, when it is older than twice the refresh interval (at least 10 minutes), when history windows are past their fresh bound or when the last live poll got only part of the queued or in-progress run listings or of those runs' job listings.
+- `coveredSince` is the start of the continuously noted run history. The plugin does not know when a PR was opened: treat a PR older than this as incomplete.
+- A `pr:` ref finds the runs GitHub linked to the PR and its merge-queue runs; a `sha:` ref finds runs by head commit.
+
+The totals are kept with no term, one small row per run attempt (about 170 a day for a busy repository), and survive the deletion of the job rows. An attempt that GitHub no longer returns, or whose job times are incomplete, stays missing. An attempt the run history confirms as a draft deferral is in no number, even if it was counted before that. It stays out for good: turning the draft rule setting off or changing it does not return runs already dropped.
+
 ## Observer threads
 
 CI events can be pushed to BB threads so an agent watching CI is told instead of polling. Each message is one short Markdown line starting with **CI Dashboard** (bold); refs, problem ids and shas are inline code, and the GitHub link is a short `[run N]`/`[job N]` link, with ids and a GitHub link, sent with `threads.send` in `queue-if-active` mode: a busy agent gets it after its current turn, an idle agent wakes up. Green runs never produce messages.
