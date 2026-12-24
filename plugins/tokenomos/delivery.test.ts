@@ -379,3 +379,266 @@ it('excludes manager spend from rework in the past trend periods',async()=>{
     expect(r.periods[0].quality.rework?.usd).toBe(0);
   }finally{db.close();}
 });
+
+// Losses and models by role. The first recorded hour is set by one hourly row of another project.
+const A='claude-sonnet-5-5', B='claude-opus-5-5';
+function ledger(recorded=now-100*D) {
+  const db=new Database(':memory:'); for(const sql of MIGRATIONS) db.exec(sql);
+  return {db,...fill(db,recorded)};
+}
+function fill(db:Database.Database,recorded:number) {
+  db.prepare('INSERT INTO cursor(name,value) VALUES (?,?)').run('backfill-progress',JSON.stringify({done:true,processedThreads:1,totalThreads:1,startedAt:now}));
+  db.prepare("INSERT INTO usage_hourly(hour,provider,model,project_id,thread_id,calls,fresh_in) VALUES (?,?,?,?,?,?,?)").run(recorded,'claude-code',A,'proj_other','thr_old',1,1);
+  let rows=0;
+  const insert=db.prepare('INSERT INTO usage_raw(key,ts,thread_id,project_id,provider,model,fresh_in) VALUES (?,?,?,?,?,?,?)');
+  const use=(threadId:string,at:number,model=A,tokens=1_000_000)=>{insert.run(`row-${rows++}`,at,threadId,'proj_example','claude-code',model,tokens);};
+  const turn=(threadId:string,from:number,to:number)=>{db.prepare('INSERT INTO turns(thread_id,turn_id,started_at,completed_at) VALUES (?,?,?,?)').run(threadId,`turn-${rows++}`,from,to);};
+  return {use,turn};
+}
+type Session=[threadId:string,role:string,from:number,to:number|null];
+/** A task closed at `at` with the given outcome, or still open. */
+function card(key:string,outcome:'done'|'canceled'|null,at:number,sessions:Session[],reviews:[number,'approve'|'changes'][]=[]) {
+  const planning={status:'planning',from:iso(now-60*D),to:outcome?iso(at):null};
+  return {key,title:'Example',type:'task' as string,closedAt:outcome?iso(at):null,outcome,
+    statuses:[{status:'todo',from:iso(now-61*D),to:iso(now-60*D)},planning,...outcome?[{status:outcome,from:iso(at),to:null}]:[]],
+    sessions:sessions.map(([threadId,role,from,to])=>({threadId,role,spans:[{from:iso(from),to:to===null?null:iso(to)}]})),
+    reviews:reviews.map(([when,verdict])=>({kind:'code',verdict,at:iso(when)})),prs:[],gaps:[] as string[]};
+}
+type ListArgs={threadIds:string[]};
+/** bb answers every card thread as idle, unless it failed or was deleted. */
+function bbWith(cards:ReturnType<typeof card>[],{failed={},gone=[],offline=false,calls=[]}:{failed?:Record<string,number>;gone?:string[];offline?:boolean;calls?:unknown[]}={}) {
+  const list=async(args:ListArgs)=>{calls.push(args); if(offline) throw Error('offline'); return args.threadIds.filter(id=>!gone.includes(id)).map(id=>({id,status:id in failed?'error':'idle',latestAttentionAt:failed[id]??now}));};
+  return {...sdk({callRpc:async({method}:{method:string})=>method==='listProjects'?{projects:[project]}:{cards,nextCursor:null}}) as object,threads:{list}} as never;
+}
+const report=async(db:Database.Database,source:never,window=input)=>economics(db,source,window,settings);
+
+it('counts the whole-life cost of canceled tasks that spent something',async()=>{
+  const {db,use}=ledger(); try {
+    use('thr_1',now-2*D); use('thr_1',now-.75*D); use('thr_3',now-.75*D); use('thr_4',now-.75*D);
+    const cards=[card('EXA-1','canceled',now-.5*D,[['thr_1','executor',now-3*D,null]]),
+      card('EXA-2','canceled',now-.5*D,[['thr_2','executor',now-D,null]]),
+      {...card('EXA-3','canceled',now-.5*D,[['thr_3','lead',now-D,null]]),type:'epic'},
+      card('EXA-4','done',now-.5*D,[['thr_4','executor',now-D,null]])];
+    const r=await report(db,bbWith(cards));
+    expect(r.current.losses?.canceled).toMatchObject({cards:1,cost:{usd:4,partial:false}});
+    expect(r.previous.losses?.canceled).toMatchObject({cards:0,cost:{usd:0,partial:false}});
+  } finally {db.close();}
+});
+
+it('counts a failed session once, on its last card, in the period where it failed',async()=>{
+  const {db,use,turn}=ledger(); try {
+    use('thr_err',now-.8*D); use('thr_err',now-.5*D,A,500_000); use('thr_idle',now-.5*D); use('thr_before',now-1.7*D);
+    // A turn completed in the previous window and a last turn without a local end: neither dates the failure.
+    turn('thr_err',now-1.5*D,now-1.4*D); turn('thr_err',now-.5*D,0);
+    const cards=[card('EXA-1',null,0,[['thr_err','executor',now-1.6*D,now-.7*D]]),
+      card('EXA-2',null,0,[['thr_err','executor',now-.6*D,now-.4*D],['thr_idle','executor',now-D,null]]),
+      card('EXA-3',null,0,[['thr_before','review',now-1.8*D,now-1.6*D]])];
+    const calls:unknown[]=[];
+    const r=await report(db,bbWith(cards,{failed:{thr_err:now-.3*D,thr_before:now-1.5*D},calls}));
+    expect(r.current.losses?.failed).toMatchObject({sessions:1,cost:{usd:1,partial:false}});
+    expect(r.previous.losses?.failed).toMatchObject({sessions:1,cost:{usd:2,partial:false}});
+    // One read for both windows; without `archived` it returns archived threads too.
+    expect(calls).toEqual([{threadIds:['thr_err','thr_idle','thr_before'],includeHidden:true,limit:200,signal:expect.any(AbortSignal)}]);
+  } finally {db.close();}
+});
+
+it('asks bb for thread states in batches of 200',async()=>{
+  const {db}=ledger(); try {
+    const calls:ListArgs[]=[];
+    const cards=[card('EXA-1',null,0,Array.from({length:201},(_,i):Session=>[`thr_${i}`,'executor',now-D,null]))];
+    await report(db,bbWith(cards,{calls}));
+    expect(calls.map(x=>x.threadIds.length)).toEqual([200,1]);
+  } finally {db.close();}
+});
+
+it('does not count the spend of a failed session twice with its canceled card',async()=>{
+  for(const [spentAfterClose,usd,sessions] of [[true,1,1],[false,0,0]] as const) {
+    const {db,use}=ledger(); try {
+      use('thr_a',now-.75*D); if(spentAfterClose) use('thr_a',now-.3*D,A,500_000);
+      const cards=[card('EXA-1','canceled',now-.5*D,[['thr_a','executor',now-.9*D,null]])];
+      const r=await report(db,bbWith(cards,{failed:{thr_a:now-.2*D}}));
+      expect(r.current.losses?.canceled).toMatchObject({cards:1,cost:{usd:2}});
+      expect(r.current.losses?.failed).toMatchObject({sessions,cost:{usd,partial:false}});
+    } finally {db.close();}
+  }
+  // A card canceled in an earlier period excludes nothing.
+  const {db,use}=ledger(); try {
+    use('thr_a',now-1.75*D); use('thr_a',now-.3*D,A,500_000);
+    const cards=[card('EXA-1','canceled',now-1.5*D,[['thr_a','executor',now-1.9*D,null]])];
+    const r=await report(db,bbWith(cards,{failed:{thr_a:now-.2*D}}));
+    expect(r.current.losses?.canceled).toMatchObject({cards:0,cost:{usd:0}});
+    expect(r.current.losses?.failed).toMatchObject({sessions:1,cost:{usd:3}});
+  } finally {db.close();}
+});
+
+it('asks only the spend after the canceled subtotal to be recorded',async()=>{
+  // The session started before the first recorded hour; its card closed after it and nothing was spent since.
+  const {db,use}=ledger(now-.8*D); try {
+    use('thr_a',now-.75*D);
+    const cards=[card('EXA-1','canceled',now-.5*D,[['thr_a','executor',now-.9*D,null]])];
+    const r=await report(db,bbWith(cards,{failed:{thr_a:now-.2*D}}));
+    expect(r.current.losses?.canceled.cost.partial).toBe(true);
+    expect(r.current.losses?.failed).toMatchObject({sessions:0,cost:{usd:0,partial:false}});
+  } finally {db.close();}
+});
+
+it('counts a canceled card and a failed session whose spend has no price',async()=>{
+  const {db,use}=ledger(); try {
+    use('thr_c',now-.75*D,'example-unpriced'); use('thr_f',now-.75*D,'example-unpriced');
+    const cards=[card('EXA-1','canceled',now-.5*D,[['thr_c','executor',now-.9*D,null]]),card('EXA-2',null,0,[['thr_f','executor',now-.9*D,null]])];
+    const r=await report(db,bbWith(cards,{failed:{thr_f:now-.2*D}}));
+    expect(r.current.losses?.canceled).toMatchObject({cards:1,cost:{usd:null,partial:true}});
+    expect(r.current.losses?.failed).toMatchObject({sessions:1,cost:{usd:null,partial:true}});
+  } finally {db.close();}
+});
+
+it('keeps failed sessions unknown when bb does not answer or leaves a thread out',async()=>{
+  const {db,use}=ledger(); try {
+    use('thr_a',now-.75*D); use('thr_gone',now-.75*D);
+    const cards=[card('EXA-1','canceled',now-.5*D,[['thr_a','executor',now-.9*D,null]]),card('EXA-2',null,0,[['thr_gone','executor',now-.9*D,null]])];
+    const offline=await report(db,bbWith(cards,{offline:true}));
+    expect(offline.current.available).toBe(true);
+    expect(offline.current.losses?.failed).toBeNull();
+    expect(offline.current.losses?.canceled).toMatchObject({cards:1,cost:{usd:2,partial:false}});
+    const gone=await report(db,bbWith(cards,{gone:['thr_gone']}));
+    expect(gone.current.losses?.failed).toMatchObject({sessions:0,cost:{usd:null,partial:true}});
+    // Its spans do not reach the previous window, so that one stays a measured zero.
+    expect(gone.previous.losses?.failed).toMatchObject({sessions:0,cost:{usd:0,partial:false}});
+    const counted=await report(db,bbWith(cards,{gone:['thr_gone'],failed:{thr_a:now-.2*D}}));
+    expect(counted.current.losses?.failed?.cost.partial).toBe(true);
+  } finally {db.close();}
+});
+
+it('gives the page, the command and the export the same losses and models from the first recorded hour',async()=>{
+  const {mkdtemp,readFile,rm}=await import('node:fs/promises');
+  const {tmpdir}=await import('node:os');
+  const {join}=await import('node:path');
+  const clock=vi.spyOn(Date,'now').mockReturnValue(now);
+  const dir=await mkdtemp(join(tmpdir(),'tokenomos-losses-'));
+  try {
+    for(const spent of [true,false]) {
+      const cards=[card('EXA-1','canceled',now-D,[['thr_c','executor',now-4*D,now-D]]),...spent?[card('EXA-2',null,0,[['thr_f','executor',now-4*D,null]])]:[]];
+      const fake=createFakePluginHost({pluginId:'tokenomos',sdk:bbWith(cards,{failed:{thr_f:now-D}})});const db=fake.bb.storage.database();fake.bb.storage.migrate(db,MIGRATIONS);
+      const {use}=fill(db,now-3*D); if(spent) { use('thr_c',now-2*D); use('thr_f',now-2*D); }
+      const configured=fake.bb.settings.define({rawRetentionDays:{type:'number',default:30,label:'Raw'},rollupRetentionDays:{type:'number',default:200,label:'Rollup'},referenceModel:{type:'string',default:A,label:'Reference'},includeOutsideBb:{type:'boolean',default:false,label:'Outside'},priceOverrides:{type:'string',default:'{}',label:'Overrides'}});
+      registerCli(fake.bb,registerRpc(fake.bb,db,configured),()=>[]);
+      try {
+        const page=await fake.harness.behavior.callRpc('delivery.page',{projectId:'tracker',range:'week'}) as {current:{from:string;to:string;losses:{canceled:{cards:number;cost:{usd:number|null;partial:boolean}};failed:{cost:{partial:boolean}}};models:unknown[]}};
+        const {from,to,losses,models}=page.current, window=['--project','tracker','--from',from,'--to',to];
+        const cli=JSON.parse((await fake.harness.behavior.runCli(['delivery-economics',...window,'--json'])).stdout).current;
+        const out=join(dir,String(spent));
+        expect((await fake.harness.behavior.runCli(['delivery-export',...window,'--out',out])).exitCode).toBe(0);
+        const manifest=JSON.parse(await readFile(join(out,'manifest.json'),'utf8'));
+        for(const other of [cli,manifest]) { expect(other.losses).toEqual(losses); expect(other.models).toEqual(models); }
+        const text=(await fake.harness.behavior.runCli(['delivery-economics',...window])).stdout;
+        if(spent) {
+          expect(losses.canceled).toMatchObject({cards:1,cost:{partial:true}}); expect(losses.canceled.cost.usd).not.toBeNull(); expect(losses.failed.cost.partial).toBe(true);
+          expect(text).toMatch(/Losses: canceled cards \$\d+\.\d{4} \(partial\).*; cards 1/);
+          expect(text).toMatch(/Losses: failed sessions \$\d+\.\d{4} \(partial\).*; sessions 1/);
+          expect(text).toContain(`Model executor ${A}: sessions 2; reviewed tasks 0; not enough data`);
+        } else {
+          expect(losses.canceled).toMatchObject({cards:0,cost:{usd:null,partial:true}});
+          expect(text).toContain('Losses: canceled cards ? (partial); cards 0');
+        }
+      } finally {await fake.harness.lifecycle.dispose();}
+    }
+  } finally {clock.mockRestore();await rm(dir,{recursive:true,force:true});}
+});
+
+/** `count` executor sessions of one model, each on its own Done task; `reviews(i)` are that task's code reviews. */
+function tasks(prefix:string,count:number,model:string,use:(threadId:string,at:number,model:string)=>void,reviews:(i:number)=>[number,'approve'|'changes'][]) {
+  return Array.from({length:count},(_,i)=>{use(`thr_${prefix}${i}`,now-.6*D,model); return card(`${prefix}-${i}`,'done',now-.3*D,[[`thr_${prefix}${i}`,'executor',now-.9*D,now-.4*D]],reviews(i));});
+}
+
+it('compares models only from ten sessions and, for the executor, ten reviewed tasks',async()=>{
+  for(const reviewedTasks of [10,9]) {
+    const {db,use,turn}=ledger(); try {
+      // Four first approvals; task 4 is approved only after a change, which does not count.
+      const cards=[...tasks('A',10,A,use,i=>i>=reviewedTasks?[]:i===4?[[now-.55*D,'changes'],[now-.45*D,'approve']]:[[now-.5*D,i<4?'approve':'changes']]),...tasks('B',9,B,use,()=>[])];
+      for(let i=0;i<10;i++) turn(`thr_A${i}`,now-.8*D,now-.7*D);
+      const rows=(await report(db,bbWith(cards))).current.models;
+      expect(rows.map(r=>[r.role,r.model,r.sessions])).toEqual([['executor',A,10],['executor',B,9]]);
+      expect(rows[1]).toMatchObject({reviewed:0,medianUsd:null,medianWorkMs:null,firstApprovals:null,firstApprovalFraction:null});
+      if(reviewedTasks===10) expect(rows[0]).toMatchObject({reviewed:10,firstApprovals:4,firstApprovalFraction:.4,medianUsd:{value:2,samples:10,partial:false},medianWorkMs:{value:expect.closeTo(.1*D),samples:10}});
+      else expect(rows[0]).toMatchObject({reviewed:9,medianUsd:null,medianWorkMs:null,firstApprovals:null,firstApprovalFraction:null});
+    } finally {db.close();}
+  }
+});
+
+it('marks a model median estimated when a session owns part of a recorded hour',async()=>{
+  const {db}=ledger(); try {
+    // Older than the raw events are kept: only the hourly total is left.
+    const hour=Math.floor((now-50*D)/3_600_000)*3_600_000, window={...input,from:iso(now-51*D),to:iso(now-49*D)};
+    const hourly=db.prepare('INSERT INTO usage_hourly(hour,provider,model,project_id,thread_id,calls,fresh_in) VALUES (?,?,?,?,?,?,?)');
+    const cards=[card('EXA-1',null,0,Array.from({length:10},(_,i):Session=>{hourly.run(hour,'claude-code',A,'proj_example',`thr_${i}`,1,1_000_000);return [`thr_${i}`,'review',hour+1_800_000,hour+3_600_000];}))];
+    const [row]=(await report(db,bbWith(cards),window)).current.models;
+    expect(row!.medianUsd).toMatchObject({samples:10,estimated:true});
+  } finally {db.close();}
+});
+
+it('leaves out a task whose executor work before the review began before the first recorded hour',async()=>{
+  const {db,use}=ledger(now-D); try {
+    const cards=tasks('A',10,A,use,()=>[[now-.5*D,'approve']]);
+    // The first task's span starts before anything was recorded: who else wrote it is unknown.
+    cards[0]!.sessions[0]!.spans[0]!.from=iso(now-1.5*D);
+    const [row]=(await report(db,bbWith(cards))).current.models;
+    expect(row).toMatchObject({sessions:10,reviewed:9,medianUsd:null,firstApprovalFraction:null});
+  } finally {db.close();}
+});
+
+it('prints each period under its own heading, with the comparison caveat above the models',async()=>{
+  const clock=vi.spyOn(Date,'now').mockReturnValue(now);
+  try {
+    const cards=[card('EXA-1','canceled',now-D,[['thr_now','executor',now-4*D,now-D]]),card('EXA-2','canceled',now-9*D,[['thr_before','executor',now-12*D,now-9*D]])];
+    const fake=createFakePluginHost({pluginId:'tokenomos',sdk:bbWith(cards)});const db=fake.bb.storage.database();fake.bb.storage.migrate(db,MIGRATIONS);
+    const {use}=fill(db,now-100*D); use('thr_now',now-2*D); use('thr_before',now-10*D,A,3_000_000);
+    const configured=fake.bb.settings.define({rawRetentionDays:{type:'number',default:30,label:'Raw'},rollupRetentionDays:{type:'number',default:200,label:'Rollup'},referenceModel:{type:'string',default:A,label:'Reference'},includeOutsideBb:{type:'boolean',default:false,label:'Outside'},priceOverrides:{type:'string',default:'{}',label:'Overrides'}});
+    registerCli(fake.bb,registerRpc(fake.bb,db,configured),()=>[]);
+    try {
+      const window=['--project','tracker','--from',iso(now-7*D),'--to',iso(now)];
+      const {current,previous}=JSON.parse((await fake.harness.behavior.runCli(['delivery-economics',...window,'--json'])).stdout);
+      const usd=(p:typeof current)=>`Losses: canceled cards $${p.losses.canceled.cost.usd.toFixed(4)}`;
+      expect(usd(current)).not.toBe(usd(previous));
+      const text=(await fake.harness.behavior.runCli(['delivery-economics',...window])).stdout;
+      const at=[`${current.from} – ${current.to}`,usd(current),'The model comparison is not direct',`Model executor ${A}`,`${previous.from} – ${previous.to}`,usd(previous)].map(x=>text.indexOf(x));
+      expect(at[0]).toBeGreaterThan(0);
+      expect(at).toEqual([...at].sort((a,b)=>a-b));
+    } finally {await fake.harness.lifecycle.dispose();}
+  } finally {clock.mockRestore();}
+});
+
+it('gives a task to the only model that wrote it before its first review',async()=>{
+  const {db,use}=ledger(); try {
+    // Two models in one session before the review: left out.
+    use('thr_two',now-.8*D); use('thr_two',now-.7*D,B,500_000);
+    // A helper Codex runs itself does not count as a second model.
+    use('thr_helper',now-.8*D); use('thr_helper',now-.7*D,'codex-auto-review',1000);
+    // Written by A before the window, reworked by B inside it.
+    use('thr_old',now-2.5*D); use('thr_rework',now-.5*D,B);
+    const cards=[card('EXA-1','done',now-.3*D,[['thr_two','executor',now-.9*D,now-.4*D]],[[now-.6*D,'approve']]),
+      card('EXA-2','done',now-.3*D,[['thr_helper','executor',now-.9*D,now-.4*D]],[[now-.6*D,'approve']]),
+      card('EXA-3','done',now-.3*D,[['thr_old','executor',now-3*D,now-2*D],['thr_rework','impl',now-.6*D,now-.4*D]],[[now-2*D,'changes'],[now-.4*D,'approve']])];
+    const rows=(await report(db,bbWith(cards))).current.models;
+    expect(Object.fromEntries(rows.map(r=>[r.model,[r.sessions,r.reviewed]]))).toEqual({[A]:[2,2],[B]:[1,0]});
+  } finally {db.close();}
+});
+
+it('merges the names of a role and measures quality only for the executor',async()=>{
+  const {db,use}=ledger(); try {
+    const spans=(threadId:string,role:string):Session=>{use(threadId,now-.6*D);return [threadId,role,now-.9*D,now-.4*D];};
+    const cards=[card('EXA-1',null,0,[spans('thr_i','impl'),spans('thr_e','executor'),spans('thr_c','critic'),spans('thr_p','plan-review'),spans('thr_l','lead'),
+      ...Array.from({length:10},(_,i)=>spans(`thr_r${i}`,i%2?'review':'reviewer'))])];
+    const rows=(await report(db,bbWith(cards))).current.models;
+    expect(rows.map(r=>[r.role,r.sessions])).toEqual([['executor',2],['review',10],['plan-review',1],['critic',1]]);
+    expect(rows[1]).toMatchObject({medianUsd:{value:2},reviewed:null,firstApprovals:null,firstApprovalFraction:null});
+  } finally {db.close();}
+});
+
+it('says nothing about losses or models before the first recorded hour',async()=>{
+  const {db,use}=ledger(now-.5*D); try {
+    use('thr_a',now-.25*D);
+    const r=await report(db,bbWith([card('EXA-1',null,0,[['thr_a','executor',now-3*D,null]])]));
+    expect(r.previous).toMatchObject({available:true,losses:null,models:[]});
+    expect(r.current.losses).not.toBeNull(); expect(r.current.models).toHaveLength(1);
+  } finally {db.close();}
+});

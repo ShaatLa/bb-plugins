@@ -1,10 +1,13 @@
-import { useRef, useState } from 'react';
+import { useRef, useState, type ReactNode } from 'react';
+import type { z } from 'zod';
+import type { periodSchema } from '../delivery-contract';
 import { experimental_useRpcQuery as useQuery } from '@get-bb/plugin-sdk/app';
 import { rpcContract, type Range } from '../contract';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './ui/select';
 import { Button } from './ui/button';
 import { Popover, PopoverContent, PopoverTrigger } from './ui/popover';
 import { useIsCompactViewport } from './ui/hooks/use-compact-viewport';
+import { WARN } from './limits';
 import { asTrendPeriod, change, changeText, METRICS, valueText, type Metric, type TrendPeriod } from './unit-series';
 import { GOOD, UnitTrend } from './unit-trend';
 import { Card, Hint, Muted, SkeletonBlock } from './shared';
@@ -14,6 +17,7 @@ import { seriesColor } from './colors';
 import { cn } from '../lib/utils';
 
 const ALL='__all__';
+type ModelRows=z.infer<typeof periodSchema>['models'];
 export function UnitProjectSelect({project,onProjectChange}:{project:string;onProjectChange:(project:string)=>void}) {
  const t=useT(), w=UNIT_WORDS[t.lang];
  const q=useQuery({contract:rpcContract,method:'delivery.projects',input:{}});
@@ -48,6 +52,42 @@ function Tile({metric,label,hint,project,range,timeZone,current,previous}:{metri
  </Popover>;
 }
 
+type Loss={cost:{usd:number|null;partial:boolean;estimated:boolean};count:number};
+/** One loss amount with what it covers and the previous period. `now` is null when bb did not answer. */
+function LossAmount({label,hint,now,before,unit,none,missing,range}:{label:string;hint:string;now:Loss|null|undefined;before:Loss|null|undefined;unit:'losses.cards'|'losses.sessions';none:string;missing:string;range:Range}) {
+ const t=useT(), w=UNIT_WORDS[t.lang];
+ const money=(x:Loss['cost'])=>`${x.partial?'≥ ':x.estimated?'~ ':''}${fmtUsd(x.usd!,t)}`;
+ // An unpriced amount still has a known number of cards or sessions.
+ const unpriced=(x:Loss)=>x.count?`${w.incomplete}. ${t(unit,{n:x.count})}`:w.incomplete;
+ const earlier=before&&before.cost.usd!==null?`${w.earlier[range]} ${money(before.cost)} ${w.and} ${fmtInt(before.count,t)}`:before?.count?`${w.earlier[range]}: —. ${unpriced(before)}`:`${w.earlier[range]}: ${w.noData}`;
+ return <div className="min-w-0">
+  <Hint text={hint}><span tabIndex={0} className="cursor-help border-b border-dotted text-xs text-muted-foreground">{label}</span></Hint>
+  <div className="text-xl font-semibold tabular-nums">{!now||now.cost.usd===null?'—':money(now.cost)}</div>
+  {!now?<p className="text-xs" style={{color:WARN}}>{missing}</p>:<Muted>{now.cost.usd===null?unpriced(now):now.count===0?none:t(unit,{n:now.count})}. {earlier}</Muted>}
+ </div>;
+}
+
+/** Price is never shown without the session count and, for the executor, the quality next to it. */
+function Models({rows,roleName,mark,fmt}:{rows:ModelRows;roleName:(id:string)=>string;mark:(text:string,partial:boolean)=>ReactNode;fmt:(n:number|null,kind?:'money'|'time'|'percent'|'number',partial?:boolean,estimated?:boolean)=>string}) {
+ const t=useT(), w=UNIT_WORDS[t.lang];
+ const cell='whitespace-nowrap border-t border-border px-3 py-2 text-right tabular-nums', th='whitespace-nowrap px-3 py-1 text-right text-xs font-normal text-muted-foreground';
+ return <Card><h2 className="text-sm font-semibold">{w.models}</h2>
+  {rows.length===0?<><p className="mt-2 text-sm font-medium">{w.nothing}</p><Muted>{w.nothingHint}</Muted></>:<>
+  <p className="mb-3 mt-1 text-xs text-muted-foreground">{w.notDirect}</p>
+  <div className="overflow-x-auto"><table className="w-full text-sm"><thead><tr><th className={cn(th,'text-left')}>{w.model}</th><th className={th}>{w.sessions}</th><th className={th}><Hint text={w.firstReviewHint}><span tabIndex={0} className="cursor-help border-b border-dotted">{w.quality}</span></Hint></th><th className={th}>{w.median}</th><th className={th}>{w.work}</th></tr></thead>
+  {[...new Set(rows.map(r=>r.role))].map(role=><tbody key={role}><tr><th colSpan={5} scope="rowgroup" className="border-t border-border bg-muted px-3 py-1.5 text-left font-medium">{roleName(role)}</th></tr>
+   {rows.filter(r=>r.role===role).map(r=><tr key={r.model}><td className={cn(cell,'text-left')}>{r.model}</td><td className={cell}>{fmt(r.sessions)}</td>
+    {!r.medianUsd?<td colSpan={3} className={cn(cell,'whitespace-normal text-left text-muted-foreground')}>{w.notEnough}</td>:<>
+     <td className={cell}>{r.role==='executor'?`${fmt(r.firstApprovalFraction,'percent')} (${fmt(r.firstApprovals)} ${w.of} ${fmt(r.reviewed)})`:<span className="text-xs text-muted-foreground">{w.notMeasured}</span>}</td>
+     <td className={cell}>{mark(fmt(r.medianUsd.value,'money',false,r.medianUsd.estimated),r.medianUsd.partial)}</td>
+     <td className={cell}>{mark(fmt(r.medianWorkMs?.value??null,'time'),!!r.medianWorkMs?.partial)}</td></>}
+   </tr>)}
+  </tbody>)}
+  </table></div>
+  <p className="mt-2 text-xs text-muted-foreground">{w.modelsFoot}</p></>}
+ </Card>;
+}
+
 function Report({project,range}:{project:string;range:Range}) {
  const t=useT(), w=UNIT_WORDS[t.lang], [sort,setSort]=useState<'cost'|'duration'>('cost'), [limit,setLimit]=useState(20);
  const q=useQuery({contract:rpcContract,method:'delivery.page',input:{projectId:project,range}});
@@ -69,6 +109,9 @@ function Report({project,range}:{project:string;range:Range}) {
  const roles=[...c.roles].sort((a,b)=>(b.total.usd??-1)-(a.total.usd??-1));
  const pieces=c.spendGroups.map((x,i)=>({...x,name:roleName(x.role),color:x.role==='unknown'?'var(--border)':x.role==='coordination'?'light-dark(#0891b2, #22d3ee)':seriesColor(i+1)}));
 
+ const canceled=(x:typeof c)=>x.losses&&{cost:x.losses.canceled.cost,count:x.losses.canceled.cards};
+ const failed=(x:typeof c)=>x.losses?.failed&&{cost:x.losses.failed.cost,count:x.losses.failed.sessions};
+
  const cell='whitespace-nowrap border-t border-border px-3 py-2 text-right tabular-nums'; const th='whitespace-nowrap px-3 py-1 text-right text-xs font-normal text-muted-foreground';
  return <div className="space-y-4">
  {(c.projectSpend?.partial)&&<Muted>{w.partial}</Muted>}{c.projectSpend?.estimated&&<Muted>{w.estimated}</Muted>}
@@ -77,7 +120,12 @@ function Report({project,range}:{project:string;range:Range}) {
  {metrics.map(m=><Tile key={m.id} metric={m} label={w[m.id]} hint={hints[m.id]} project={project} range={range} timeZone={timeZone} current={cur} previous={prev}/>)}
  </div>
  <Card><h2 className="mb-3 text-sm font-semibold">{w.spend}: {fmt(c.projectSpend?.usd??null,'money',c.projectSpend?.partial,c.projectSpend?.estimated,true)}</h2><div className="flex h-6 overflow-hidden rounded">{pieces.map(x=><div key={x.role} style={{flex:Math.max(0,x.total.usd??0),background:x.color}} title={x.name}/>)}</div><div className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">{pieces.map(x=><div key={x.role} className="flex justify-between gap-3 text-sm"><span className="flex items-center gap-2"><span aria-hidden className="inline-block size-2.5 rounded-sm" style={{background:x.color}} />{x.role==='coordination'?<Hint text={w.coordHint}><span tabIndex={0} className="border-b border-dotted">{x.name}</span></Hint>:x.name}</span><span>{fmt(x.total.usd,'money',x.total.partial,x.total.estimated,true)} · {mark(fmt(x.share.value,'percent'),x.share.partial)}</span></div>)}</div><div className="mt-3 border-t border-border pt-3 text-sm"><Hint text={w.reworkHint}><span tabIndex={0} className="border-b border-dotted">{w.rework}</span></Hint>: {fmt(c.quality.rework?.usd??null,'money',c.quality.rework?.partial,c.quality.rework?.estimated,true)} · {mark(fmt(c.reworkShare.value,'percent'),c.reworkShare.partial)}; {w.previous}: {fmt(p.quality.rework?.usd??null,'money',p.quality.rework?.partial,p.quality.rework?.estimated,true)} · {mark(fmt(p.reworkShare.value,'percent'),p.reworkShare.partial)}</div></Card>
+ <Card><h2 className="mb-3 text-sm font-semibold">{w.losses}</h2><div className="grid gap-x-7 gap-y-3 md:grid-cols-2">
+  <LossAmount range={range} label={w.canceledCards} hint={w.canceledHint} unit="losses.cards" none={w.noCanceled} missing={w.noData} now={canceled(c)} before={canceled(p)}/>
+  <LossAmount range={range} label={w.failedSessions} hint={w.failedHint} unit="losses.sessions" none={w.noFailed} missing={w.noStates} now={failed(c)} before={failed(p)}/>
+ </div></Card>
  <Card><Hint text={w.roleHint}><h2 tabIndex={0} className="mb-3 w-fit cursor-help border-b border-dotted text-sm font-semibold">{w.roles}</h2></Hint><div className="overflow-x-auto"><table className="w-full text-sm"><thead><tr>{[w.role,w.sessions,w.total,w.median,w.p90,w.work,w.lifetime,w.tokens].map((x,i)=><th key={x} className={cn(th,i===0&&'text-left')}>{x}</th>)}</tr></thead><tbody>{roles.map(r=><tr key={r.role}><td className={cn(cell,'text-left')}>{roleName(r.role)}</td><td className={cell}>{fmt(r.sessions)}</td><td className={cell}>{fmt(r.total.usd,'money',r.total.partial,r.total.estimated,true)}</td><td className={cell}>{mark(fmt(r.medianUsd.value,'money'),r.medianUsd.partial)}</td><td className={cell}>{mark(fmt(r.p90Usd.value,'money'),r.p90Usd.partial)}</td><td className={cell}>{mark(fmt(r.medianWorkMs.value,'time'),r.medianWorkMs.partial)}</td><td className={cell}>{mark(fmt(r.medianLifetimeMs.value,'time'),r.medianLifetimeMs.partial)}</td><td className={cell}>{mark(fmt(r.medianTokens.value,'tokens'),r.medianTokens.partial)}</td></tr>)}</tbody></table></div></Card>
+ <Models rows={c.models} roleName={roleName} mark={mark} fmt={fmt}/>
  <Card><Hint text={w.cardsHint}><h2 tabIndex={0} className="mb-3 w-fit cursor-help border-b border-dotted text-sm font-semibold">{w.cards}</h2></Hint>{rows.length===0?<Muted>{w.empty}</Muted>:<div className="overflow-x-auto"><table className="w-full text-sm"><thead><tr><th className={cn(th,'text-left')}>{w.card}</th>{(['cost','duration'] as const).map(x=><th key={x} className={th}><button onClick={()=>setSort(x)}>{w[x]}{sort===x?' ↓':''}</button></th>)}{[w.work,w.sessions,w.reviews].map(x=><th className={th} key={x}>{x}</th>)}</tr></thead><tbody>{rows.slice(0,limit).map(r=><tr key={r.key}><td className={cn(cell,'whitespace-normal text-left')}><a className="hover:underline" href={`/plugins/work-board/work-board/task/${encodeURIComponent(r.key)}`}><span className="text-muted-foreground">{r.key}</span> {r.title}</a></td><td className={cell}>{fmt(r.directCost.usd,'money',r.directCost.partial,r.directCost.estimated,true)}</td><td className={cell}>{mark(fmt(r.cycleMs,'time'),r.cycleCoverage.partial)}</td><td className={cell}>{mark(fmt(r.workMs,'time'),r.coverage.partial)}</td><td className={cell}>{fmt(r.sessionCount)}</td><td className={cell}>{fmt(r.reviewCount)}</td></tr>)}</tbody></table>{rows.length>limit&&<Button variant="ghost" onClick={()=>setLimit(limit+20)}>{w.more} {rows.length-limit}</Button>}</div>}</Card>
  </div>;
 }

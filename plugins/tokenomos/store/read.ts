@@ -384,7 +384,7 @@ export async function deliveryUsage(db: Database, projectId: string, from: numbe
   type Row = Group & { thread_id: string; at: number; flags: number; cov: number };
   const columns = 'provider,model,tier,band,fresh_in,cache_read,cache_write_short,cache_write_long,output';
   const price = priceContext(o.overrides);
-  const units: { threadId:string; from:number; to:number; hourly:boolean; cost:Cost }[] = [];
+  const units: { threadId:string; model:string; from:number; to:number; hourly:boolean; cost:Cost }[] = [];
   for (const [table, timeColumn, lo, hi, isHourly] of [
     ['usage_raw','ts',Math.max(start,rawFloor),to,false],
     ['usage_hourly','hour',Math.floor(start/HOUR)*HOUR,Math.min(to,rawFloor),true],
@@ -395,7 +395,7 @@ export async function deliveryUsage(db: Database, projectId: string, from: numbe
       const rows=stmt.all(projectId,lastAt,hi,lastAt,lastAt,lastId) as (Row & {rid:number})[];
       for (const row of rows) {
         const cost=price(row); cost.partial ||= !!row.cov || !!(row.flags & RECOVERED); cost.estimated ||= !!(row.flags & ESTIMATED);
-        units.push({threadId:row.thread_id,from:row.at,to:isHourly?row.at+HOUR:row.at,hourly:isHourly,cost});
+        units.push({threadId:row.thread_id,model:row.model,from:row.at,to:isHourly?row.at+HOUR:row.at,hourly:isHourly,cost});
       }
       if (rows.length<1000) break;
       const last=rows[rows.length-1]!; lastAt=last.at; lastId=last.rid;
