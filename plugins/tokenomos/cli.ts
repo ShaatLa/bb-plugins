@@ -1,15 +1,34 @@
+import { mkdir, writeFile } from 'node:fs/promises';
+import { isAbsolute, join } from 'node:path';
+import { declarations, example } from './export-artifacts.js';
 import { cliCommand, defineCli, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { rangeSchema, type Cost } from './contract.js';
 import { deliveryInput } from './delivery-contract.js';
 import type { registerRpc } from './rpc.js';
 import type { JournalEntry } from './alerts/run.js';
 
-export function registerCli(bb: BbPluginApi, api: Pick<ReturnType<typeof registerRpc>, 'status' | 'summary' | 'wakeCost' | 'limits' | 'limits.preferred.v1' | 'delivery.economics.v1'>, alerts: (limit: number) => JournalEntry[]) {
+export function registerCli(bb: BbPluginApi, api: Pick<ReturnType<typeof registerRpc>, 'status' | 'summary' | 'wakeCost' | 'limits' | 'limits.preferred.v1' | 'delivery.economics.v1' | 'deliveryExport'>, alerts: (limit: number) => JournalEntry[]) {
   const pct = (v: number | null) => (v === null ? '?' : `${Math.round(v * 100)}%`);
   const when = (ms: number | null) => (ms === null ? '?' : `${new Date(ms).toISOString().slice(0, 16).replace('T', ' ')} UTC`);
   const money = (c: Cost) => `${c.usd === null ? '?' : '$'+c.usd.toFixed(4)}${c.partial ? ' (partial)' : ''}${c.estimated ? ' ~' : ''}`;
   const clean = (s: string) => s.replace(/\s+/g,' ').slice(0,160);
   bb.cli.register(defineCli({ name: 'tokenomos', summary: 'Token usage and API-equivalent costs', commands: {
+    'delivery-export': cliCommand({ summary: 'Export delivery data for local scripts', options: { project:{type:'string',required:true,description:'Work Board tracker ID'}, from:{type:'string',required:true,description:'Start timestamp'}, to:{type:'string',required:true,description:'Exclusive end timestamp'}, out:{type:'string',required:true,description:'New absolute output directory'} }, async run(i) {
+      const out=i.options.out as string;
+      if(!isAbsolute(out)) throw new Error('Output directory must be absolute');
+      const input=deliveryInput.parse({projectId:i.options.project,from:i.options.from,to:i.options.to});
+      const result=await api.deliveryExport(input);
+      await mkdir(out);
+      for(const [name,rows] of Object.entries({cards:result.cards,sessions:result.sessions,prs:result.prs,spend:result.spend})) {
+        const chunks:string[]=[];
+        for(let n=0;n<rows.length;n+=200) { chunks.push(rows.slice(n,n+200).map(row=>JSON.stringify(row)+'\n').join('')); await new Promise<void>(resolve=>setImmediate(resolve)); }
+        await writeFile(join(out,name+'.jsonl'),chunks.join(''));
+      }
+      await writeFile(join(out,'types.d.ts'),declarations);
+      await writeFile(join(out,'example.ts'),example);
+      await writeFile(join(out,'manifest.json'),JSON.stringify(result.manifest,null,2)+'\n');
+      return {exitCode:0,stdout:out};
+    } }),
     'delivery-economics': cliCommand({ summary: 'Delivery economics for a Work Board tracker', options: { project:{type:'string',required:true,description:'Work Board tracker ID'}, from:{type:'string',required:true,description:'Start timestamp'}, to:{type:'string',required:true,description:'Exclusive end timestamp'}, json:{type:'boolean',description:'Return JSON'} }, async run(i) {
       const input=deliveryInput.parse({projectId:i.options.project,from:i.options.from,to:i.options.to});
       const r=await api['delivery.economics.v1'](input);

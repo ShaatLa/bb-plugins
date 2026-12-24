@@ -111,3 +111,14 @@ Before sending work to a thread idle longer than its cache TTL, run `bb tokenomo
 ## Delivery economics
 
 Run `bb tokenomos delivery-economics --project TRACKER_ID --from ISO --to ISO --json` for an elapsed period and its predecessor. `TRACKER_ID` is the Work Board tracker, not the linked bb project. Other plugins can call public `delivery.economics.v1` with `{ projectId, from, to }`. The answer includes card and PR costs, role statistics, quality, project spend and coordination. Respect coverage, `partial`, `estimated` and null amounts. Work Board omits cards that never left Backlog or Todo; their session spend is coordination.
+
+Use `delivery-economics` for built-in card, PR, role and quality aggregates. Use `delivery-export` for custom cohorts, joins and comparisons:
+
+```sh
+bb tokenomos delivery-export --project TRACKER_ID --from 2026-01-01T00:00:00Z --to 2026-01-08T00:00:00Z --out /absolute/export
+node --experimental-strip-types /absolute/export/example.ts
+```
+
+Run both on the Tokenomos host with Node 22. The directory must be new and its parent must exist. `manifest.json` is written last; if it is absent, use a fresh path. The example prints only the summary of cards with three recorded code verdicts. For another question, write and run a local script using `types.d.ts`, and return only its summary with the manifest coverage and cost flags.
+
+Join cards to sessions by `key`/`cardKey`, PRs by `cardKeys`, and spend to sessions by `threadId` and overlapping spans. Session spans and spend are clipped to the window; raw events are counted once per matching role and hourly overlap is capped at one per role and unit. Hourly fractions are estimates. Card economics is whole-card cost for the report cohort, not window spend; null economics means the card is relevant but outside that cohort. Spend includes unmatched coordination. The export contains no message, plan or comment text. Check coverage, unknown prices and estimated flags before comparing results.

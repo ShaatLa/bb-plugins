@@ -17,7 +17,7 @@ import { rankProviders, wholeProviders } from './ingest/preferred.js';
 import { accountRef, forecastNeeds, isWeeklyGeneral, projectShares, weeklyForecast } from './store/forecast.js';
 import { accept, isUnset, sizeOf, update, type PriceState, type Sample } from './store/plan-alert.js';
 import { parseSizes } from './components/pool.js';
-import { economics } from './delivery.js';
+import { economics, exportDelivery } from './delivery.js';
 
 export type Settings = { rawRetentionDays: number; rollupRetentionDays: number; referenceModel: string; includeOutsideBb: boolean; priceOverrides: string; contextWatchTokens?:number; heavyModels?: string; heavyTargetPercent?: number; language?: string; planMultipliers?: string; alertActiveMinutes?: number; alertContextTokens?: number; alertRecipient?: string; alertTarget?: string };
 export type SettingsHandle = { get(): Promise<Settings>; experimental_set(values: Partial<Settings>): Promise<unknown> };
@@ -420,7 +420,7 @@ export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHan
     prune: async () => { const o = await options(); const deletedRows = prune(db,o); bb.rpc.experimental_invalidate(['usage']); return { deletedRows }; },
   };
   bb.rpc.register(rpcContract,guardPublic(handlers));
-  return handlers;
+  return Object.assign(handlers, { deliveryExport: async (input: z.infer<typeof import('./delivery-contract.js').deliveryInput>) => exportDelivery(db, sdk, input, await options()) });
 }
 
 /** The only methods other plugins may call; the rest belong to the Tokenomos page and CLI and may change at any time. */

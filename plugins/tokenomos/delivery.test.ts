@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import Database from 'better-sqlite3';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { MIGRATIONS } from './store/schema.js';
-import { economics } from './delivery.js';
+import { economics, exportDelivery } from './delivery.js';
 import { registerRpc } from './rpc.js';
 import { registerCli } from './cli.js';
 
@@ -78,4 +78,62 @@ describe('delivery economics',()=>{
   }finally{db.close();}});
   it('yields to other work while processing a normal set of cards',async()=>{const db=fixture();try {let progressed=false;const cards=Array.from({length:60},(_,i)=>({...c,key:`EXA-${i+1}`}));const source={callRpc:async({method}:{method:string})=>method==='listProjects'?{projects:[project]}:{cards,nextCursor:null}};setImmediate(()=>{progressed=true;});const result=await economics(db,sdk(source),input,settings);expect(progressed).toBe(true);expect(result.current.cards).toHaveLength(60);}finally{db.close();}});
   it('gives plugin callers and CLI the same result',async()=>{ const fake=createFakePluginHost({pluginId:'tokenomos',sdk:sdk()});const db=fake.bb.storage.database();fake.bb.storage.migrate(db,MIGRATIONS);const configured=fake.bb.settings.define({rawRetentionDays:{type:'number',default:30,label:'Raw'},rollupRetentionDays:{type:'number',default:200,label:'Rollup'},referenceModel:{type:'string',default:'claude-sonnet-5-5',label:'Reference'},includeOutsideBb:{type:'boolean',default:false,label:'Outside'},priceOverrides:{type:'string',default:'{}',label:'Overrides'}});registerCli(fake.bb,registerRpc(fake.bb,db,configured),()=>[]);try {const result=await fake.harness.behavior.callRpc('delivery.economics.v1',input,{experimental_caller:{kind:'plugin',pluginId:'other'}});const cli=await fake.harness.behavior.runCli(['delivery-economics','--project','tracker','--from',input.from,'--to',input.to,'--json']);expect(JSON.parse(cli.stdout)).toEqual(result);const reversed=await fake.harness.behavior.runCli(['delivery-economics','--project','tracker','--from',input.to,'--to',input.from,'--json']);expect(reversed.exitCode).not.toBe(0);}finally{await fake.harness.lifecycle.dispose();} });
+});
+
+it('exports allowlisted rows through the CLI and runs the bundled example', async()=>{
+  const { mkdtemp, readFile, rm, writeFile } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { execFileSync } = await import('node:child_process');
+  const marker='FORBIDDEN_PAYLOAD_MARKER';
+  const card={...c,title:marker,reviews:[...c.reviews,{kind:'code',verdict:'approve',at:iso(now-D*.75),text:marker},{kind:'code',verdict:'changes',at:iso(now-D*.7),comment:marker},{kind:'code',verdict:'approve',at:iso(now),text:marker}],sessions:[{...c.sessions[0],message:marker}],prs:c.prs.map(p=>({...p,comment:marker}))};
+  const other={...card,key:'EXA-2',sessions:[],prs:[card.prs[0]],reviews:[]};
+  const source=sdk({callRpc:async({method,input:args}:{method:string;input:{cursor?:string}})=>method==='listProjects'?{projects:[project]}:args.cursor?{cards:[other],nextCursor:null}:{cards:[card],nextCursor:'two'}});
+  const fake=createFakePluginHost({pluginId:'tokenomos',sdk:source});const db=fake.bb.storage.database();fake.bb.storage.migrate(db,MIGRATIONS);
+  db.prepare('INSERT INTO cursor(name,value) VALUES (?,?)').run('backfill-progress',JSON.stringify({processedThreads:1,totalThreads:1,done:true,startedAt:now}));
+  const insert=db.prepare('INSERT INTO usage_raw(key,ts,thread_id,project_id,provider,model,fresh_in) VALUES (?,?,?,?,?,?,?)');
+  insert.run('card',now-D*.75,'thr_a','proj_example','claude-code','claude-sonnet-5-5',1_000_000);
+  insert.run('coord',now-D*.25,'thr_coord','proj_example','claude-code','unknown-model',1_000_000);
+  insert.run('edge',now,'thr_a','proj_example','claude-code','claude-sonnet-5-5',1_000_000);
+  const configured=fake.bb.settings.define({rawRetentionDays:{type:'number',default:30,label:'Raw'},rollupRetentionDays:{type:'number',default:200,label:'Rollup'},referenceModel:{type:'string',default:'claude-sonnet-5-5',label:'Reference'},includeOutsideBb:{type:'boolean',default:false,label:'Outside'},priceOverrides:{type:'string',default:'{}',label:'Overrides'}});
+  registerCli(fake.bb,registerRpc(fake.bb,db,configured),()=>[]);
+  const dir=await mkdtemp(join(tmpdir(),'tokenomos-export-'));const out=join(dir,'export');
+  try {
+    const args=['delivery-export','--project','tracker','--from',input.from,'--to',input.to,'--out',out];
+    const result=await fake.harness.behavior.runCli(args);expect(result.exitCode).toBe(0);expect(result.stdout).toBe(out);
+    const files=['manifest.json','cards.jsonl','sessions.jsonl','prs.jsonl','spend.jsonl','types.d.ts','example.ts'];
+    const content=Object.fromEntries(await Promise.all(files.map(async name=>[name,await readFile(join(out,name),'utf8')])));
+    for(const text of Object.values(content)) expect(text).not.toContain(marker);
+    const rows=(name:string)=>content[name].trim().split('\n').filter(Boolean).map((line:string)=>JSON.parse(line));
+    const cards=rows('cards.jsonl'),sessions=rows('sessions.jsonl'),prs=rows('prs.jsonl'),spend=rows('spend.jsonl');
+    expect(cards).toHaveLength(2);expect(cards[0].reviews.filter((r:{kind:string})=>r.kind==='code')).toHaveLength(3);
+    expect(Object.keys(cards[0]).sort()).toEqual(['economics','gaps','key','outcome','reviews','type']);
+    expect(Object.keys(sessions[0]).sort()).toEqual(['cardKey','role','spans','threadId']);
+    expect(Object.keys(prs[0]).sort()).toEqual(['cardKeys','cost','number','partial','repository','split']);
+    expect(Object.keys(spend[0]).sort()).toEqual(['cost','from','hourly','threadId','to']);
+    expect(prs.find((p:{number:number})=>p.number===1).cardKeys).toEqual(['EXA-1','EXA-2']);
+    expect(spend).toHaveLength(2);expect(spend.find((u:{threadId:string})=>u.threadId==='thr_coord').cost.usd).toBeNull();
+    const report=JSON.parse((await fake.harness.behavior.runCli(['delivery-economics','--project','tracker','--from',input.from,'--to',input.to,'--json'])).stdout);
+    expect(cards[0].economics.directCost).toEqual(report.current.cards[0].directCost);
+    expect(prs[0].cost).toEqual(report.current.prs[0].cost);
+    expect(JSON.parse(content['manifest.json']).coverage).toEqual(report.current.coverage);
+    const summary=JSON.parse(execFileSync(process.execPath,['--experimental-strip-types',join(out,'example.ts')],{encoding:'utf8'}));expect(summary.cards).toHaveLength(1);
+    await writeFile(join(out,'sentinel'),'preserve');expect((await fake.harness.behavior.runCli(args)).exitCode).not.toBe(0);expect(await readFile(join(out,'sentinel'),'utf8')).toBe('preserve');
+  } finally {await fake.harness.lifecycle.dispose();await rm(dir,{recursive:true,force:true});}
+});
+
+it('exports clipped hourly units and preserves unknown or empty windows',async()=>{
+  const db=fixture();try {
+    db.exec('DELETE FROM usage_raw; DELETE FROM turns'); const hour=now-40*D;
+    db.prepare("INSERT INTO usage_hourly(hour,provider,model,project_id,thread_id,calls,fresh_in) VALUES (?,?,?,?,?,?,?)").run(hour,'claude-code','claude-sonnet-5-5','proj_example','thr_a',1,1_000_000);
+    const card={...c,statuses:[{status:'planning',from:iso(hour-D),to:null}],sessions:[{threadId:'thr_a',role:'impl',spans:[{from:iso(hour),to:iso(hour+3_600_000)}]}],prs:[]};
+    const source=sdk({callRpc:async({method}:{method:string})=>method==='listProjects'?{projects:[project]}:{cards:[card],nextCursor:null}});
+    const window={projectId:'tracker',from:iso(hour+1_800_000),to:iso(hour+3_600_000)};
+    const result=await exportDelivery(db,source,window,settings);const report=await economics(db,source,window,settings);
+    expect(result.spend).toHaveLength(1);expect(result.spend[0]).toMatchObject({from:hour+1_800_000,to:hour+3_600_000,hourly:true,cost:{usd:1,estimated:true}});
+    expect(result.spend[0].cost.usd).toBe(report.current.projectSpend?.usd);expect(result.sessions[0].spans[0]).toEqual({from:window.from,to:window.to});
+    db.exec('DELETE FROM usage_hourly');const emptySource=sdk({callRpc:async({method}:{method:string})=>method==='listProjects'?{projects:[project]}:{cards:[],nextCursor:null}});
+    const empty=await exportDelivery(db,emptySource,window,settings);expect([empty.cards,empty.sessions,empty.prs,empty.spend]).toEqual([[],[],[],[]]);
+    await expect(exportDelivery(db,emptySource,{projectId:'tracker',from:iso(now-202*D),to:iso(now-201*D)},settings)).rejects.toThrow('retention_expired');
+  }finally{db.close();}
 });

@@ -13,3 +13,15 @@ const estimateCoverage = coverage.extend({ estimated:z.boolean() });
 const stat = z.object({ value: nullable, samples: z.number(), partial: z.boolean() });
 export const periodSchema = z.object({ from: z.string(), to: z.string(), available: z.boolean(), coverage, projectSpend: costSchema.nullable(), directSpend: costSchema.nullable(), coordination: costSchema.nullable(), doneCards: z.number().nullable(), fullCostPerDoneCardUsd: nullable, fullCostCoverage: estimateCoverage, cards: z.array(z.object({ key:z.string(), title:z.string(), outcome:z.string().nullable(), directCost:costSchema, cycleMs:nullable, workMs:nullable, sessionCount:nullable, coverage })), prs: z.array(z.object({ repository:z.string(), number:z.number(), url:z.string(), cost:costSchema, split:z.boolean(), partial:z.boolean() })), prCoverage: coverage, roles: z.array(z.object({ role:z.string(), total:costSchema, sessions:z.number(), medianUsd:stat, p90Usd:stat, medianWorkMs:stat, medianLifetimeMs:stat, medianTokens:stat })), quality: z.object({ firstApprovals:z.number().nullable(), reviewed:z.number().nullable(), withoutVerdict:z.number().nullable(), firstApprovalFraction:nullable, rework:costSchema.nullable(), coverage }) });
 export const deliveryOutput = z.object({ version:z.literal(1), trackerId:z.string(), bbProjectId:z.string().nullable(), sharedSpendPool:z.boolean().nullable(), priceVersion:z.string(), current:periodSchema, previous:periodSchema, differencesCoverage:estimateCoverage, differences:z.object({ projectSpendUsd:nullable, directSpendUsd:nullable, coordinationUsd:nullable, doneCards:nullable, fullCostPerDoneCardUsd:nullable, firstApprovalFraction:nullable, reworkUsd:nullable }) });
+
+// Export contracts are projections of the same history and report schemas.
+export const exportCardSchema = cardSchema.pick({key:true,type:true,gaps:true,reviews:true}).extend({outcome:periodSchema.shape.cards.element.shape.outcome,economics:periodSchema.shape.cards.element.omit({title:true}).nullable()});
+export const exportSessionSchema = cardSchema.shape.sessions.element.extend({cardKey:cardSchema.shape.key});
+export const exportPrSchema = periodSchema.shape.prs.element.omit({url:true}).extend({cardKeys:z.array(cardSchema.shape.key)});
+export const exportSpendSchema = z.object({threadId:cardSchema.shape.sessions.element.shape.threadId,from:z.number(),to:z.number(),hourly:z.boolean(),cost:periodSchema.shape.projectSpend.unwrap()});
+export const exportManifestSchema = deliveryOutput.pick({version:true,trackerId:true,bbProjectId:true,sharedSpendPool:true,priceVersion:true}).extend({bbProjectId:z.string(),sharedSpendPool:z.boolean(),from:periodSchema.shape.from,to:periodSchema.shape.to,coverage:periodSchema.shape.coverage,prCoverage:periodSchema.shape.prCoverage});
+export type ExportCard = z.infer<typeof exportCardSchema>;
+export type ExportSession = z.infer<typeof exportSessionSchema>;
+export type ExportPr = z.infer<typeof exportPrSchema>;
+export type ExportSpend = z.infer<typeof exportSpendSchema>;
+export type ExportManifest = z.infer<typeof exportManifestSchema>;
