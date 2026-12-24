@@ -440,7 +440,7 @@ function assertNoOpenOwnerQuestions(
   agentThreadId: string | null | undefined,
 ): void {
   const project = store.tasks.getProject(task.projectId);
-  if (!agentThreadId || !targetStatus || !project || !isClosedStatus(project, targetStatus) || isClosedStatus(project, task.status)) return;
+  if (!agentThreadId || !targetStatus || !project || targetStatus === resolveRoles(project).canceled || !isClosedStatus(project, targetStatus) || isClosedStatus(project, task.status)) return;
   const open = bb.storage.database().prepare<[string], { payload: string }>(
     `SELECT q.payload FROM task_questions q WHERE q.task_id = ? AND ${NOT_ITERATION_QUESTION} AND ${OPEN_QUESTION_SQL} ORDER BY q.id`,
   ).all(task.id).map((row) => JSON.parse(row.payload) as { id: string; revision: number; kind?: string; prompt: string });

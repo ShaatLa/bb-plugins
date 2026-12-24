@@ -306,11 +306,18 @@ it("opens a new decision when a raised limit is used after Split and does not ob
   await f.call("updateProject", { projectId: f.project.id, maxPlanIterations: 4 });
   expect(await f.write(3, "Use the higher limit")).toMatchObject({ ok: true });
   expect(await f.write(4, "Held at the new limit")).toMatchObject({ error: { code: "plan_iteration_limit" } });
-  expect(await f.questions()).toHaveLength(2);
+  const beforeCancel = await f.questions();
+  expect(beforeCancel).toHaveLength(2);
   expect(f.noticeRows()).toHaveLength(2);
   await f.call("updateTask", { taskId: f.task.id, status: "canceled", agentThreadId: agent.threadId });
   expect(f.store.tasks.getTask(f.task.id)?.status).toBe("canceled");
+  expect((await f.questions()).find(q => q.id === beforeCancel[1]!.id)).toMatchObject({ withdrawnAt: expect.any(String), withdrawReason: "Card canceled" });
   expect(await f.holds()).toEqual({ holds: [] });
+  await f.call("updateTask", { taskId: f.task.id, status: "backlog" });
+  expect(await f.write(4, "Retry after cancellation")).toMatchObject({ error: { code: "plan_iteration_limit" } });
+  const afterReopen = await f.questions();
+  expect(afterReopen).toHaveLength(3);
+  expect(afterReopen[2]!.id).not.toBe(beforeCancel[1]!.id);
 });
 
 it.each(["close", "archive", "move", "disable limit"] as const)("keeps past decisions read-only after %s", async (action) => {

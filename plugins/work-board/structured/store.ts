@@ -1031,6 +1031,27 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
     bb.log.info(`oracle_returned_to_owner question=${result.id} revision=${result.revision} reason=cannot_decide`);
     return { questionId: result.id, revision: result.revision };
   };
+  // Called inside the status transaction, after a successful move to the canceled role.
+  const withdrawForCancellation = (taskId: string) => {
+    const open = db.prepare<[string], { payload: string }>("SELECT payload FROM task_questions WHERE task_id = ? ORDER BY id").all(taskId)
+      .map(row => questionSchema.parse(JSON.parse(row.payload))).filter(isQuestionOpen);
+    const task = store.tasks.getTask(taskId)!;
+    const reason = store.tasks.getProject(task.projectId)?.ownerLanguage === "ru" ? "карточка отменена" : "Card canceled";
+    for (const current of open) {
+      const next = questionSchema.parse({ ...current, withdrawnAt: new Date().toISOString(), withdrawnBy: "Work Board", withdrawReason: reason });
+      db.prepare<[string, string]>("UPDATE task_questions SET payload = ? WHERE id = ?").run(JSON.stringify(next), next.id);
+      releaseQuestionRoutes(db, next.id, "withdrawn");
+      // A reopened card must ask a fresh iteration decision rather than reuse this withdrawn one.
+      db.prepare("UPDATE plan_iteration_holds SET terminal_outcome='cancel' WHERE question_id=? AND choice IS NULL AND terminal_outcome IS NULL").run(next.id);
+      db.prepare("UPDATE plan_iteration_notices SET state='canceled', next_at=NULL WHERE hold_id IN (SELECT id FROM plan_iteration_holds WHERE question_id=? AND terminal_outcome='cancel') AND state='pending'").run(next.id);
+      store.tasks.createComment({ taskId, kind: "system", authorName: "Work Board", body: `Question withdrawn by Work Board (revision ${next.revision}): ${firstWords(next.prompt)} — Reason: ${reason}` });
+    }
+    if (open.length) syncDecisionLabel(taskId);
+    return open.length;
+  };
+  store.tasks.onCancellation((taskId) => {
+    if (withdrawForCancellation(taskId)) queueMicrotask(() => outbox.kick());
+  });
   /** Once per activation: submits what was never sent and reads the assigned thread of every still-open route. */
   const recoverOracleRoutes = () => recoverOracle(bb, (questionId) => { const question = findQuestion(questionId); return question ? rebuildSnapshot(db, question) : undefined; });
   return { handlers, answerAsOracle, declineAsOracle, recoverOracleRoutes, answerQuestionFromSession, listQuestions, listQuestionsForProject, listTemplates, applyTemplate, reconcileRetirements };

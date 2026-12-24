@@ -628,6 +628,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
   // Closures written by the current writes. They are handed to the listener only after the outermost commit; a rollback
   // drops the ones added inside it, and a closure row a raw rollback took with it is found missing by the listener.
   const pendingClosures: string[] = [];
+  let cancellationListener: ((taskId: string) => void) | null = null;
   let closureListener: ((closureId: string) => void) | null = null;
   let closureScopes = 0;
   function drainClosures(): void {
@@ -1888,6 +1889,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
           .run(input.progressNote, input.progressNote === null ? null : nowIso(), input.progressNote === null ? null : input.authorName ?? "You", id);
       }
       const updated = requireTask(id);
+      if (status !== current.status && status === resolveRoles(requireProject(current.projectId)).canceled) cancellationListener?.(id);
       if (status !== current.status) writeStatusEntry(current, status, input.statusLog, relocation?.fromLabel);
       if (input.dodOverride) createComment({ taskId: id, kind: "system", authorName: input.dodOverride.actor, body: `Definition of done override by ${input.dodOverride.actor}: ${input.dodOverride.reason}` });
       syncPlanDebt(db, id);
@@ -2161,6 +2163,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
       `,
       ).run(input.status, position, nowIso(), id);
       const moved = requireTask(id);
+      if (input.status !== task.status && input.status === resolveRoles(requireProject(task.projectId)).canceled) cancellationListener?.(id);
       if (input.status !== task.status) writeStatusEntry(task, input.status, input.statusLog);
       syncPlanDebt(db, id);
       advanceEpicFor(moved, task);
@@ -3119,6 +3122,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     updateTask: updateTaskHooked,
     closures,
     closureScope,
+    onCancellation: (listener: (taskId: string) => void) => { cancellationListener = listener; },
     onClosure: (listener: (closureId: string) => void) => { closureListener = listener; },
     onEpicMoved: (listener: (move: { epicId: string; commentId: string; projectId: string }) => void) => { epicMoveListener = listener; },
     planGate,

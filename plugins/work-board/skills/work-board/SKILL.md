@@ -42,7 +42,7 @@ If blocked, record why and what would unblock you. A child reports blockers to t
 
 Stay attached and explain the need in Current state. Read [questions](references/questions.md) first. Use this flow for task decisions and checks instead of chat. Use `bb work-board question add KEY --kind decision` for a choice or `--kind check` for validation. Ask one thing in one or two short sentences. Put each action in its own `--step`. Use at most one link to the product or design server. Use links for acceptance, put evidence in comments, and never send screenshots or image pairs for approval.
 
-Edit an open check, reopen an unchanged answered one, or supersede it if its link or steps changed. Begin the replacement with what changed. Withdraw obsolete questions with a reason. Never answer your own question. Resolve open questions before Done or Canceled.
+Edit an open check, reopen an unchanged answered one, or supersede it if its link or steps changed. Begin the replacement with what changed. Withdraw obsolete questions with a reason. Never answer your own question. Resolve open questions before Done. Canceling a card withdraws its open questions with the reason "Card canceled".
 
 ## Links and commands
 

@@ -195,8 +195,8 @@ describe("check answers batched for the agent", () => {
     const { store, ask, answer, sent, rows, task } = setup();
     const [one, two] = [await ask("Does reload work?"), await ask("Does save work?")];
     await answer(one, "Approve");
-    // Only a done or canceled card is archived.
-    store.tasks.updateTask(task.id, { status: "canceled" });
+    // A done card can be archived without withdrawing the open check.
+    store.tasks.updateTask(task.id, { status: "done" });
     store.tasks.setTaskArchived(task.id, true);
     expect(rows().map((row) => row.state)).toEqual(["held"]);
     expect((await answer(two, "Approve")).notification).toBe("sent");
@@ -279,6 +279,18 @@ describe("check answers batched for the agent", () => {
     await answer(four, "Approve");
     expect(sent()).toHaveLength(2);
     expect(sent()[1]).not.toContain("confirmed the last open check");
+  });
+
+  it("does not suggest continuing work when cancellation releases a held approval", async () => {
+    const { ask, answer, sent, structured, task, store, outbox } = setup();
+    const one = (await structured.handlers.createQuestion({ taskId: task.id, kind: "check", askedByThread: "thr_example", prompt: "Does reload work?", mode: "single", options: [], smoke: "Opened the form and saved a draft." })).question;
+    await ask("Does save work?");
+    await answer(one, "Approve");
+    store.tasks.updateTask(task.id, { status: "canceled" });
+    await outbox.drain();
+    expect(sent()).toHaveLength(1);
+    expect(sent()[0]).toContain("1 of 1 check approved");
+    expect(sent()[0]).not.toContain("confirmed the last open check");
   });
 
   it("sends nothing for a held Approve whose check was replaced when it was alone", async () => {

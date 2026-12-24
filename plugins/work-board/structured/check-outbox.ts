@@ -4,6 +4,7 @@ import { createUlid } from "../db/store";
 import { verdictOf, type CheckVerdict } from "../shared/check-flow";
 import { questionSchema, type TaskQuestion } from "../shared/contract";
 import { isQuestionOpen } from "../shared/questions";
+import { isClosedStatus } from "../shared/workflow-policy";
 import { defaultTaskThreadId, deliverCommentToLatestAgent } from "../steer";
 import { errorMessage } from "../shared/errors";
 
@@ -158,10 +159,12 @@ export function checkOutbox(bb: BbPluginApi, store: TasksApiStore) {
       ].join("\n\n");
     });
     const newest = payloads.at(-1)!;
+    const task = store.tasks.getTask(taskId);
+    const project = task && store.tasks.getProject(task.projectId);
     return [
       summary,
       ...blocks,
-      ...(newest.hintable && !openCheck(taskId) ? [LAST_CHECK_HINT] : []),
+      ...(newest.hintable && task && project && !isClosedStatus(project, task.status) && !openCheck(taskId) ? [LAST_CHECK_HINT] : []),
       `Read the current saved decision with \`bb work-board question list ${key} --json\` before continuing.`,
     ].join("\n\n");
   }

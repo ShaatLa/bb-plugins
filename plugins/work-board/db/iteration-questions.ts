@@ -6,7 +6,7 @@ export const NOT_ITERATION_QUESTION = `NOT EXISTS (SELECT 1 FROM plan_iteration_
  * Answered questions are history. The caller aliases task_questions as q.
  */
 export const VISIBLE_ITERATION_QUESTION = `NOT EXISTS (
-  SELECT 1 FROM plan_iteration_holds h WHERE h.question_id=q.id AND h.choice IS NULL AND h.terminal_outcome IS NULL AND h.retired=0
+  SELECT 1 FROM plan_iteration_holds h WHERE h.question_id=q.id AND json_extract(q.payload, '$.withdrawnAt') IS NULL AND h.choice IS NULL AND h.terminal_outcome IS NULL AND h.retired=0
   AND NOT EXISTS (
     SELECT 1 FROM tasks t JOIN projects p ON p.id=t.project_id JOIN task_plans plan ON plan.task_id=t.id
     WHERE t.id=h.task_id AND t.project_id=h.project_id AND t.archived_at IS NULL AND NOT ${isClosedIn("t")}
