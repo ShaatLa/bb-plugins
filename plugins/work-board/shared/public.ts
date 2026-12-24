@@ -6,6 +6,38 @@ import { decisionContextSchema, tasksRpcContract } from "./contract";
  * Discoverable read API for other plugins (`bb plugin rpc list work-board`).
  * Keep it backward compatible: add optional fields, never rename or remove.
  */
+const deliveryCard = z.object({
+  key: z.string(),
+  title: z.string(),
+  type: z.enum(["task", "epic"]),
+  epicKey: z.string().nullable(),
+  archived: z.boolean(),
+  createdAt: z.string(),
+  /** First entry into the project's In progress role; null when it did not happen or is not known. */
+  startedAt: z.string().nullable(),
+  /** Start of the current close; null when the card is open or the time is not known. */
+  closedAt: z.string().nullable(),
+  outcome: z.enum(["done", "canceled"]).nullable(),
+  /** Status segments, oldest first; `status` is null when the recorded name matches no status. */
+  statuses: z.array(z.object({ status: z.string().nullable(), name: z.string().nullable(), from: z.string(), to: z.string().nullable() })),
+  /** Sessions and when their time belonged to this card. */
+  sessions: z.array(z.object({ threadId: z.string(), role: z.string().nullable(), spans: z.array(z.object({ from: z.string(), to: z.string().nullable() })) })),
+  /** Code and plan review verdicts, oldest first; `threadId` is null for the owner. */
+  reviews: z.array(
+    z.object({
+      kind: z.enum(["code", "plan"]),
+      verdict: z.enum(["approve", "changes"]),
+      at: z.string(),
+      threadId: z.string().nullable(),
+      head: z.string().optional(),
+      version: z.number().int().optional(),
+    }),
+  ),
+  prs: z.array(z.object({ repository: z.string(), number: z.number().int(), url: z.string(), role: z.string(), state: z.string().nullable(), mergedAt: z.string().nullable() })),
+  /** Codes of what is missing; new codes may appear. */
+  gaps: z.array(z.string()),
+});
+
 const publicStatus = z.object({
   id: z.string(),
   name: z.string(),
@@ -46,6 +78,22 @@ export type ProjectManagerAnswer = z.infer<typeof projectManagerAnswer>;
 export const publicRpcContract = defineRpcContract({
   listReportTypes: tasksRpcContract.listReportTypes,
   getDecisionContext: { input: z.object({ taskId: z.string() }).strict(), output: decisionContextSchema },
+  deliveryHistory: {
+    input: z
+      .object({
+        /** A Work Board project id, or the id of a linked bb project (all its boards). */
+        projectId: z.string(),
+        /** The period is `[from, to)`. */
+        from: z.iso.datetime(),
+        to: z.iso.datetime(),
+        /** `nextCursor` of the previous page. */
+        cursor: z.string().optional(),
+        limit: z.number().int().min(1).max(200).optional(),
+      })
+      .strict()
+      .refine((input) => Date.parse(input.from) < Date.parse(input.to), "from must be before to"),
+    output: z.object({ cards: z.array(deliveryCard), nextCursor: z.string().nullable() }),
+  },
   threadBoard: {
     input: z.object({ threadId: z.string().regex(/^thr_[A-Za-z0-9_-]+$/) }),
     output: z.object({

@@ -29,6 +29,8 @@ const ALLOWED: Record<string, Array<[RegExp, string]>> = {
   "test-fixtures.ts": [[/./, "fixture"]],
   "shared/scheduled.ts": [[/canceled/, "schedule-run states, not task statuses"]],
   "shared/plan.ts": [[/in_review/, "plan states"]],
+  "shared/public.ts": [[/outcome: z\.enum\(\["done", "canceled"\]\)/, "delivery outcome values, not task statuses"]],
+  "delivery/index.ts": [[/\? "done" : "canceled"/, "delivery outcome values, not task statuses"]],
   "shared/contract.ts": [[/SETTABLE_PLAN_STATES/, "plan states"], [/"launching"/, "scheduled-start states"]],
   "schedule/store.ts": [[/canceled/, "scheduled-start states and events, not task statuses"]],
   "schedule/service.ts": [[/state !== "canceled"|state: "canceled"/, "scheduled-start state, not a task status"]],

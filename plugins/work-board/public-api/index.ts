@@ -3,6 +3,7 @@ import type { TasksStore } from "../db";
 import { publicRpcContract, type ProjectManagerAnswer, type ProjectManagerReason } from "../shared/public";
 import { configuredManager } from "../attention/modes";
 import { decisionContext } from "../decision/context";
+import { deliveryHistory } from "../delivery";
 import { listReportTypes } from "../config/report-notifications";
 import { DEFAULT_TASK_STATUSES, type TaskStatusDefinition, STATUS_ICON_NAME_PREFIX, statusCssColor, statusGlyph } from "../shared/statuses";
 
@@ -109,6 +110,7 @@ export function registerPublicApi(bb: BbPluginApi, store: TasksStore): void {
     },
     getDecisionContext: (input) => decisionContext(bb, { tasks: store }, input.taskId),
     "projectManager.v1": (input) => projectManager(bb, store, input.bbProjectId),
+    deliveryHistory: (input) => deliveryHistory(bb.storage.database(), store, input),
     threadTasks: (input) => threadTasks(store, input.threadId),
     threadBoard: async (input) => {
       const bbProjectId = await bb.sdk.threads.get({ threadId: input.threadId }).then((thread) => thread.projectId, () => null);
@@ -116,6 +118,6 @@ export function registerPublicApi(bb: BbPluginApi, store: TasksStore): void {
     },
   }, {
     experimental_discoverable: true,
-    experimental_description: "Work Board tasks linked to a thread, the board of the thread's project, and the manager of a bb project's tracker.",
+    experimental_description: "Work Board tasks linked to a thread, the board of the thread's project, the manager of a bb project's tracker, and the delivery history of a project's cards: statuses, sessions by role, review verdicts and PRs.",
   });
 }

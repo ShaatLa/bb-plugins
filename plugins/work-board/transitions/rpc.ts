@@ -12,6 +12,10 @@ const DELETED = " (status deleted)";
 const IMPORT_AUTHOR = "Work Board";
 const IMPORT_CAUSE = " (archive import)";
 
+/** The entry an archive restore writes: it records a restore, not a move. */
+export const isImportEntry = (body: string, authorName: string) =>
+  authorName === IMPORT_AUTHOR && body.startsWith(CHANGED) && body.endsWith(`${IMPORT_AUTHOR}${IMPORT_CAUSE}`);
+
 const hasCause = (rest: string) => rest === "" || (rest.startsWith(" (") && rest.endsWith(")"));
 function* indexesOf(text: string, needle: string, from: number) {
   for (let at = text.indexOf(needle, from); at >= 0; at = text.indexOf(needle, at + 1)) yield at;
@@ -25,7 +29,7 @@ function* indexesOf(text: string, needle: string, from: number) {
 export function readStatusEntry(body: string, authorName: string, statuses: readonly TaskStatusDefinition[]): { confirmed: boolean; destination: string | null } {
   const found = new Set<string | null>();
   if (body.startsWith(CHANGED)) {
-    if (authorName === IMPORT_AUTHOR && body.endsWith(`${IMPORT_AUTHOR}${IMPORT_CAUSE}`)) return { confirmed: false, destination: null };
+    if (isImportEntry(body, authorName)) return { confirmed: false, destination: null };
     const by = ` by ${authorName}`;
     for (const at of indexesOf(body, by, CHANGED.length + 1)) {
       if (!hasCause(body.slice(at + by.length))) continue;
