@@ -34,7 +34,9 @@ Create a card at the end of the project queue without a lead with `bb work-board
    or `--clear-progress`. The note is limited to 4 KB UTF-8 and secret-guarded;
    saving changes neither status nor comment history.
 
-   Read comments newest page first:
+   Ordinary `show ABC-12` displays the comment count and latest ID without comment bodies.
+   Add `--comments N` to include the latest N; `show --json` still includes all
+   comments by default. Read comments newest page first:
    ```sh
    bb work-board comment list ABC-12 --preview --limit 20
    bb work-board comment show <comment-id>

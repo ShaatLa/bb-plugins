@@ -3219,7 +3219,7 @@ export function registerTasksCli(
           positionals: [KEY_POSITIONAL],
           options: {
             brief: { type: "boolean", description: "Leave out comments, evidence records, question history and per-check PR details; counts stay" },
-            comments: { type: "integer", min: 0, max: COMMENTS_PAGE_MAX, description: "Include only the latest N comments (default: all, or none with --brief)" },
+            comments: { type: "integer", min: 0, max: COMMENTS_PAGE_MAX, description: "Include only the latest N comments (default: none in text, all in JSON, or none with --brief)" },
             "role-guidance": { type: "boolean", description: "Print role guidance again for this session (human output only)" },
             "with-plan": { type: "boolean", description: "Print the full task plan after the description (JSON: plan.body); without it show lists only the plan's version and state" },
             json: JSON_OPTION,
@@ -3276,7 +3276,7 @@ export function registerTasksCli(
                 comments,
               );
               const brief = input.options.brief === true;
-              const keep = input.options.comments ?? (brief ? 0 : comments.length);
+              const keep = input.options.comments ?? (brief || !input.options.json ? 0 : comments.length);
               const shownComments = keep ? comments.slice(-keep) : [];
               const omittedComments = comments.length - shownComments.length;
               const shownQuestions = brief ? questions.map(({ history: _history, ...question }) => !isQuestionOpen(question) ? {
@@ -3494,7 +3494,9 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
                 }`,
                 `Questions\n${questionText}`,
                 brief ? `Evidence: ${evidence.records.length} record(s); \`bb work-board evidence ${task.key}\` lists them` : `Evidence\n${evidenceText(evidence)}`,
-                `Comments\nLatest comment: ${latestCommentId ?? "(none)"}\n${commentsTable(shownComments)}${omittedComments ? `\n${omittedComments} of ${comments.length} comment(s) not shown; read them with \`bb work-board comment list ${task.key} --kind user --kind agent --kind system\`` : ""}`,
+                !brief && input.options.comments === undefined
+                  ? `Comments: ${comments.length}\nLatest comment: ${latestCommentId ?? "(none)"}\nRead with \`bb work-board comment list ${task.key}\` or \`bb work-board comment show <comment-id>\``
+                  : `Comments\nLatest comment: ${latestCommentId ?? "(none)"}\n${commentsTable(shownComments)}${omittedComments ? `\n${omittedComments} of ${comments.length} comment(s) not shown; read them with \`bb work-board comment list ${task.key} --kind user --kind agent --kind system\`` : ""}`,
                 ...Object.entries(more).filter(([part]) => part !== "comments").map(([part, command]) => `${part} omitted; read with \`${command}\``),
                 ...(hint ? [`Next step\n${hint}`] : []),
               ].join("\n\n");

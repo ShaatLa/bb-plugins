@@ -726,7 +726,7 @@ machine; pass `--machine <id-or-name>` to target another enrolled machine.
 | `bb work-board folder create\|list\|update\|delete` | Organize tracker projects into nested folders. Deleting a folder moves its projects and subfolders to the top level; no tasks are deleted. |
 | `bb work-board create`                              | Create a task with description, priority, labels, due date, optional parent, and file attachments (repeatable `--attach <path>`).          |
 | `bb work-board list`                                | Page/filter tasks by project, status, priority, label, active agents, or search text; supports `--sort`, `--limit`, and `--cursor`.        |
-| `bb work-board show <key-or-id>`                    | Show the complete task record, including comments, attachments, subtasks, and attached threads.                                            |
+| `bb work-board show <key-or-id>`                    | Show task details, including attachments, subtasks, attached threads, and the comment count and latest ID. Use `--comments N` to include the latest N comments. JSON still includes all comments by default. |
 | `bb work-board update <key-or-id>`                  | Update status, priority, title, description, due date, or labels.                                                                          |
 | `bb work-board move <key-or-id>`                    | Move a task and its sub-tasks to `--project`. Moved tasks get new keys; old keys keep resolving, and labels are matched by name.           |
 | `bb work-board comment <key-or-id>`                 | Add a Markdown comment from inline text or a file; optionally notify the latest responding task agent.                                     |

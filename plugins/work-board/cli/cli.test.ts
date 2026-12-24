@@ -480,6 +480,35 @@ describe("bb work-board CLI", () => {
     } finally { vi.unstubAllEnvs(); await harness.dispose(); }
   });
 
+  it("summarizes comments in ordinary show while preserving explicit, brief and JSON views", async () => {
+    const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+    await plugin(bb);
+    try {
+      await harness.runCli(["project", "create", "--name", "Comments", "--prefix", "COM"]);
+      await harness.runCli(["create", "--project", "COM", "--title", "Card"]);
+      const store = createStore(bb);
+      const task = store.tasks.getTaskByKey("COM-1")!;
+      const comments = Array.from({ length: 100 }, (_, i) => store.tasks.createComment({
+        taskId: task.id, kind: "user", authorName: "Reader", body: `Unique comment body ${i.toString().padStart(3, "0")}`,
+      }));
+      const shown = stdout(await harness.runCli(["show", "COM-1"]));
+      expect(shown).toContain("Comments: 100");
+      expect(shown).toContain(`Latest comment: ${comments[99]!.id}`);
+      expect(shown).toContain("bb work-board comment list COM-1");
+      expect(shown).toContain("bb work-board comment show <comment-id>");
+      for (const comment of comments) expect(shown).not.toContain(comment.body);
+      const limited = stdout(await harness.runCli(["show", "COM-1", "--comments", "5"]));
+      for (const comment of comments.slice(-5)) expect(limited).toContain(comment.body);
+      expect(limited).not.toContain(comments[94]!.body);
+      const brief = stdout(await harness.runCli(["show", "COM-1", "--brief"]));
+      expect(brief).toContain("100 of 100 comment(s) not shown");
+      expect(brief).not.toContain(comments[99]!.body);
+      const json = JSON.parse(stdout(await harness.runCli(["show", "COM-1", "--json"])));
+      expect(json.comments.map((comment: { body: string }) => comment.body)).toEqual(comments.map(comment => comment.body));
+      expect(json.commentCount).toBe(100);
+    } finally { await harness.dispose(); }
+  });
+
   it("shows a brief task and pages its comments newest first", async () => {
     const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
     await plugin(bb);
@@ -668,7 +697,7 @@ describe("bb work-board CLI", () => {
     );
 
     const updatedShowTable = stdout(
-      await harness.runCli(["show", createPayload.task.id]),
+      await harness.runCli(["show", createPayload.task.id, "--comments", "5"]),
     );
     expect(updatedShowTable).toContain(
       "TIME                      KIND    AUTHOR               PROVIDER  BODY",
