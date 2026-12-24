@@ -291,7 +291,41 @@ describe("task questions", () => {
     bb.storage.database().prepare("INSERT INTO task_plans (task_id, format, version, body, state, updated_at, author_kind, author_thread, author_name) VALUES (?, 'markdown', 1, '# Plan', 'in_review', ?, 'agent', NULL, 'agent')").run(task.id, now);
     await expect(ask("Do you accept the plan so I can start?")).rejects.toThrow(/Plan approval is not an owner question/);
     await expect(ask("Принимаете план от 19.11?")).rejects.toThrow(/plan submit/);
+    await expect(ask("Одобряете план?")).rejects.toThrow(/rephrase it and put the context in a comment/);
+    await expect(ask("Accept the plan?")).rejects.toThrow(/plan submit/);
+    await expect(ask("План одобрен?")).rejects.toThrow(/plan submit/);
+    await expect(ask("Plan is approved?")).rejects.toThrow(/plan submit/);
+    for (const prompt of [
+      "Подтверждаете план?", "Утверждаете план?", "Одобрите план", "Одобряем план?",
+      "Согласны с планом?", "Согласны ли вы с планом?", "План одобряете?", "План принимаете?",
+      "Одобряете новый план?", "Одобряете предложенный план?", "Одобряете ли вы план?", "Одобряете мой план?",
+      "Is the plan approved?", "Approve my plan?", "Approve the updated plan?",
+      "Do you approve this implementation plan?", "Do you approve of the plan?",
+      "Одобряете обновлённый план?", "Одобряете исправленный план?", "Согласны с обновлённым планом?",
+      "Одобряете вторую версию плана?", "Одобряете версию 2 плана?",
+      "Do you approve the revised plan?", "Do you approve version 2 of the plan?",
+      "Approve the final plan?", "Approve the attached plan?", "Approve the EXA-1 plan?",
+      "Do you approve the migration plan?", "Approve v2 of the plan?",
+      "План готов, одобряете?", "План v2 одобряете?",
+    ]) await expect(ask(prompt)).rejects.toThrow(/plan submit/);
     await expect(ask("Can I start step 1?", ["Approve the plan first"])).rejects.toThrow(/plan submit/);
+    await ask("После третьего ревью перенести одобрение на другой текст плана или исправить код?");
+    await ask("Для будущей работы оставить исключение из планирования или вести формальный план с одним ревьюером для плана и одобрения кода?");
+    await ask("Нужно одобрение, чтобы планировщик мог планировать работу?");
+    await ask("Should we approve the code after reviewing the plan?");
+    for (const prompt of [
+      "План принят. Какую базу выбрать для шага 2?",
+      "План уже принят, но ревью кода нашло пробел: сузить объём или разделить карточку?",
+      "План одобрен. Какую базу выбрать для шага 2?",
+      "The plan is approved. Which database should step 2 use?",
+      "The plan is approved, so which database should we use?",
+      "Accept the plan limit of 3 versions or raise it?",
+      "Сейчас исключение из плана не позволяет запускать QA и дизайнера; утверждение плана требует отдельного критика.",
+      "Одобрение плана остаётся в силе. Как поступить с кодом после третьего ревью?",
+      "Нужно ли одобрение плана для небольших карточек в будущем?",
+      "Утвердить отступление от плана?", "Принять отступление от плана и выпустить?",
+      "Принять код без плана?", "Одобряете отступление от плана?", "Одобрить код вне плана?",
+    ]) await ask(prompt);
     await ask("Which database should step 2 use?");
   });
 

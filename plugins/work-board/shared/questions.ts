@@ -128,12 +128,17 @@ export function assertReopenKeepsScope(previous: TaskQuestion, next: { prompt: s
 }
 
 const PLAN_LINK = /\/plugins\/work-board\/work-board\/task\/[^/\s)]+\/plan(?![\w-])/;
-// "accept/approve … plan" either way round, English and Russian, within one sentence.
+// Match approval of the plan itself, not unrelated approval and planning in the same sentence.
 const PLAN_APPROVAL = [
-  /\b(?:accept|approve|sign[ -]?off|confirm)\w*\b[^.?!\n]{0,60}\bplan\b/i,
-  /\bplan\b[^.?!\n]{0,60}\b(?:accept|approve|sign[ -]?off|confirm)\w*/i,
-  /(?:принима|приним|одобр|соглас|утвержд|подтвержд)[а-яё]*[^.?!\n]{0,60}план/i,
-  /план[а-яё]*[^.?!\n]{0,60}(?:принима|одобр|соглас|утвержд|подтвержд)/i,
+  /\b(?:accept|approve|confirm|sign[ -]?off on)\s+(?:of\s+)?(?:(?!(?:from|to|in|without|outside|after|before)\s)[\w-]+\s+){0,5}plan\b(?!\s+limit\b)/i,
+  /\bplan\s+(?:(?:is|was|be|been|should be|can be)\s+)(?:accepted|approved|confirmed|signed off)\s*\?/i,
+  /\b(?:is|was)\s+(?:(?:the|this|our|my|current|new|updated|proposed)\s+)*plan\s+(?:accepted|approved|confirmed|signed off)\s*\?/i,
+  /(?<![а-яё])(?:одобр(?:ить|и(?:те|м|шь|т)|я(?:ю|ем|ете|ешь|ет|ют))|соглас(?:овать|у(?:ю|ем|ете|ешь|ет|ют))|утвержд(?:ать|а(?:ю|ем|ете|ешь|ет|ют))|утверд(?:ить|ите|им|ишь|ит|ят)|подтвержд(?:ать|а(?:ю|ем|ете|ешь|ет|ют))|подтверд(?:ить|ите|им|ишь|ит|ят)|приним(?:ать|а(?:ю|ем|ете|ешь|ет|ют))|принять)(?:\s+ли(?:\s+вы)?)?\s+(?:(?!(?:от|вне|без|в|из|для|по|до|после)\s)[а-яё\d]+\s+){0,3}план(?:а)?(?![а-яё])/iu,
+  /(?<![а-яё])согласн(?:ы|а|ен)\s+(?:ли\s+вы\s+)?с\s+(?:[а-яё\d]+\s+){0,3}планом(?![а-яё])/iu,
+  /(?<![а-яё])план\s+(?:ли\s+вы\s+)?(?:одобр(?:я(?:ете|ешь|ем|ет|ют)|ите|им)|согласу(?:ете|ешь|ем|ет|ют)|утвержда(?:ете|ешь|ем|ет|ют)|подтвержда(?:ете|ешь|ем|ет|ют)|принима(?:ете|ешь|ем|ет|ют))(?![а-яё])/iu,
+  /(?<![а-яё])план(?![а-яё])[^.?!\n]{0,40}\s(?:одобря|согласу|утвержда|подтвержда|принима)(?:ете|ешь|ем)\s*\?/iu,
+  /(?<![а-яё])план\s+(?:(?:уже|можно|нужно|следует)\s+)?(?:одобрен|согласован|утвержд[её]н|подтвержд[её]н|принят)\s*\?/iu,
+  /(?<![а-яё])план\s+(?:можно|нужно|следует)\s+(?:одобрить|согласовать|утвердить|подтвердить|принять)(?![а-яё])/iu,
 ];
 
 /**
@@ -143,7 +148,7 @@ const PLAN_APPROVAL = [
 export function assertNotPlanApproval(prompt: string, steps: readonly string[], taskKey: string, taskHasPlan: boolean): void {
   const text = [prompt, ...steps].join("\n");
   if (PLAN_LINK.test(text) || (taskHasPlan && PLAN_APPROVAL.some((pattern) => pattern.test(text))))
-    throw new Error(`Plan approval is not an owner question: run \`bb work-board plan submit ${taskKey} --reviewer <reviewer thread, or owner only when the user asked to approve the plan>\` and wait. The reviewer approves the plan or sends notes, and you get a message either way. Ask questions only for decisions inside the work.`);
+    throw new Error(`Plan approval is not an owner question: run \`bb work-board plan submit ${taskKey} --reviewer <reviewer thread, or owner only when the user asked to approve the plan>\` and wait. The reviewer approves the plan or sends notes, and you get a message either way. If the question is not about plan approval, rephrase it and put the context in a comment.`);
 }
 
 export const STEP_SPLIT_HINT =
