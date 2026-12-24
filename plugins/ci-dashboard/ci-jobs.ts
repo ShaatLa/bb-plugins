@@ -319,27 +319,29 @@ export function createBackfill({ store, request, fetchText, fetchArtifact, budge
     // Newest first across enqueues: a deep-history backlog must not starve runs that just finished.
     queue.sort((a, b) => Number(!!b.urgent) - Number(!!a.urgent) || b.createdAt.localeCompare(a.createdAt));
   }
+  /** Completed runs that did not end well are queued ahead of the backlog; returns how many there are. */
+  function enqueueFinished(repository: string, runs: HistoryRun[]) {
+    const bad = runs.filter((run) => run.conclusion && run.conclusion !== "success" && run.conclusion !== "skipped");
+    enqueue(repository, bad.map((run) => ({ id: run.id, run_attempt: run.run_attempt ?? 1, status: "completed", conclusion: run.conclusion, name: run.name ?? null, event: run.event ?? "", head_branch: run.head_branch ?? null, head_sha: run.head_sha ?? "", pull_requests: run.pull_requests ?? [], created_at: run.created_at })), true);
+    return bad.length;
+  }
   return {
-    enqueue, spend,
+    enqueue, spend, enqueueFinished,
     /**
      * Fast path: runs the live poll saw in progress and no longer sees. One request each; a run that finished unsuccessfully is queued ahead of the backlog.
      * Handled ids leave `ids`; ids left when the budget or a rate limit stops the loop are retried by the next call.
-     * Every completed run, passed ones too, is handed to `completed` for the run history.
+     * Every completed run, passed ones too, is handed to `completed` for the run history. `read` replaces the request on the backfill budget.
      */
-    async resolveFinished(repository: string, ids: Set<number>, signal: AbortSignal, completed?: (run: HistoryRun) => void): Promise<number> {
+    async resolveFinished(repository: string, ids: Set<number>, signal: AbortSignal, completed?: (run: HistoryRun) => void, read: GitHubRequest = (path) => spend(signal, () => request(path))): Promise<number> {
       let enqueued = 0;
       // At most one step's share of requests per call: a burst of finished runs must not drain the budget in one loop.
       for (const id of [...ids].slice(0, maxPerStep)) {
         try {
-          const { body } = await spend(signal, () => request(`/repos/${repository}/actions/runs/${id}`)), run = runRow.parse(body);
+          const { body } = await read(`/repos/${repository}/actions/runs/${id}`), run = runRow.parse(body);
           ids.delete(id);
           if (run.status === "completed" && run.conclusion) {
             const row = ciRunSchema.safeParse(body);
-            if (row.success) completed?.(row.data);
-          }
-          if (run.status === "completed" && run.conclusion && run.conclusion !== "success" && run.conclusion !== "skipped") {
-            enqueue(repository, [{ id: run.id, run_attempt: run.run_attempt ?? 1, status: "completed", conclusion: run.conclusion, name: run.name ?? null, event: run.event ?? "", head_branch: run.head_branch ?? null, head_sha: run.head_sha ?? "", pull_requests: run.pull_requests ?? [], created_at: run.created_at }], true);
-            enqueued++;
+            if (row.success) { completed?.(row.data); enqueued += enqueueFinished(repository, [row.data]); }
           }
         } catch (error) {
           if (signal.aborted) throw error;

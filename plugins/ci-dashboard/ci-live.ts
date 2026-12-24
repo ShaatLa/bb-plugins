@@ -1,12 +1,14 @@
 import type { GitHubRequest } from "./metrics";
 import type { JobRecord, PoolQueueState, Signal } from "./ci-jobs-types";
+import { ciRunSchema, type Run } from "./ci-insights";
 
-export async function fetchLiveJobs(request: GitHubRequest, repository: string, normalize: (raw: unknown, ctx: { run: any; attempt: number }) => JobRecord): Promise<{ jobs: JobRecord[]; runIds: number[]; truncated: boolean }> {
-  const jobs: JobRecord[] = [], runIds: number[] = []; let truncated = false;
+/** `truncated`: some rows are missing from this poll; `runsTruncated`: some of the runs themselves are, not only jobs of a listed run. */
+export async function fetchLiveJobs(request: GitHubRequest, repository: string, normalize: (raw: unknown, ctx: { run: any; attempt: number }) => JobRecord): Promise<{ jobs: JobRecord[]; runIds: number[]; truncated: boolean; runsTruncated: boolean }> {
+  const jobs: JobRecord[] = [], runIds: number[] = []; let truncated = false, runsTruncated = false;
   for (const status of ["queued", "in_progress"]) {
     const page = await request(`/repos/${repository}/actions/runs?status=${status}&per_page=100`);
     const body = page.body as { workflow_runs?: any[] };
-    truncated ||= page.hasNext;
+    runsTruncated ||= page.hasNext;
     for (const run of body.workflow_runs ?? []) {
       runIds.push(run.id);
       const result = await request(`/repos/${repository}/actions/runs/${run.id}/jobs?filter=latest&per_page=100`);
@@ -15,7 +17,7 @@ export async function fetchLiveJobs(request: GitHubRequest, repository: string, 
       jobs.push(...rows.map((job) => normalize(job, { run, attempt: run.run_attempt ?? 1 })));
     }
   }
-  return { jobs, runIds, truncated };
+  return { jobs, runIds, truncated: truncated || runsTruncated, runsTruncated };
 }
 
 /**
@@ -26,6 +28,34 @@ export function finishedRuns(previous: ReadonlySet<number> | undefined, current:
   if (!previous || current.truncated || previousTruncated) return [];
   const now = new Set(current.runIds);
   return [...previous].filter((id) => !now.has(id));
+}
+
+/** A listed row, or null unless it says itself that the run is completed; the parsed run drops the status. */
+const completedRow = (raw: unknown) => (raw as { status?: unknown }).status === "completed" ? ciRunSchema.safeParse(raw) : null;
+
+/** Completed runs created in [since, now], newest first, at most three pages: runs that started and finished between two live polls are found here. */
+export async function fetchCompletedRuns(request: GitHubRequest, repository: string, since: number, now: number): Promise<Run[]> {
+  const runs: Run[] = [], created = encodeURIComponent(`${new Date(since).toISOString()}..${new Date(now).toISOString()}`);
+  for (let page = 1; page <= 3; page++) {
+    const { body, hasNext } = await request(`/repos/${repository}/actions/runs?created=${created}&status=completed&per_page=100&page=${page}`);
+    for (const raw of (body as { workflow_runs?: unknown[] }).workflow_runs ?? []) {
+      const row = completedRow(raw);
+      if (row?.success && row.data.conclusion) runs.push(row.data);
+    }
+    if (!hasNext) break;
+  }
+  return runs;
+}
+
+/** The newest runs with a conclusion, by creation. A run known with it, created after `since` and missing here no longer has it: a rerun keeps the creation time, so no listing by creation shows its later attempt. */
+export async function fetchRunsByConclusion(request: GitHubRequest, repository: string, conclusion: string): Promise<{ runs: Map<number, Run>; since: number }> {
+  const { body, hasNext } = await request(`/repos/${repository}/actions/runs?status=${conclusion}&per_page=100`);
+  const runs = new Map<number, Run>(); let oldest = Infinity;
+  for (const raw of (body as { workflow_runs?: unknown[] }).workflow_runs ?? []) {
+    const row = completedRow(raw);
+    if (row?.success) { runs.set(row.data.id, row.data); oldest = Math.min(oldest, Date.parse(row.data.created_at)); }
+  }
+  return { runs, since: hasNext ? oldest : -Infinity };
 }
 
 export function poolQueueStates(jobs: JobRecord[], recentStarts: Array<{ pool: string | null; startedAt: string }>, now: number): PoolQueueState[] {

@@ -30,8 +30,8 @@ export function createGitHubCache(database: ReturnType<BbPluginApi["storage"]["d
     if (row) {
       try { previous = responseSchema.parse(JSON.parse(row.data)); } catch { /* Invalid cache entries are refetched. */ }
     }
-    const metadata = path.startsWith("/search/issues?") || path.includes("/statuses?");
-    if (!force && metadata && previous && row && Date.now() - row.checked_at >= 0 && Date.now() - row.checked_at < ttl * 2) return previous;
+    const freshMs = options?.freshMs ?? (path.startsWith("/search/issues?") || path.includes("/statuses?") ? ttl * 2 : 0);
+    if (!force && previous && row && Date.now() - row.checked_at >= 0 && Date.now() - row.checked_at < freshMs) return previous;
     const pendingKey = JSON.stringify([key, force]);
     if (pending.has(pendingKey)) return pending.get(pendingKey)!;
     const slim = (result: GitHubResponse): GitHubResponse => {

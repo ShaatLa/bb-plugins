@@ -44,6 +44,8 @@ export const metricsSchema = z.object({
   quality: qualitySchema.optional(),
   refresh: refreshSchema.optional(),
   range: rangeSchema,
+  /** Set when the CI figures reach past `range.until`: completed runs were added after the verified read. */
+  ciRange: rangeSchema.optional(),
   pending: z.array(z.string()).optional(),
   /** CI run-history listing progress while `ci` is pending; absent otherwise (older snapshots omit it). */
   loading: z.object({ runs: z.number().int().nonnegative(), done: z.number().int().nonnegative(), total: z.number().int().nonnegative() }).nullable().optional(),

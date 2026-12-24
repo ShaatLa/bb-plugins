@@ -25,7 +25,7 @@ const unpack = (data: string | Uint8Array) => JSON.parse(typeof data === "string
 
 /**
  * A GitHub whose answers follow the fake clock: `perDay` runs a day since 40 days before T0 (only those created by now exist), a deployment and a commit a day ago.
- * `limit` adds GitHub's rate-limit headers, which sets the shared budget: `limit / 5` sends an hour, 60% of it for background work.
+ * `limit` adds GitHub's rate-limit headers, which sets the shared budget: `limit / 5` sends an hour, 55% of it for background work.
  */
 function world(options: { perDay?: number; limit?: number } = {}) {
   const perDay = options.perDay ?? 400, step = DAY / perDay, first = T0 - 40 * DAY;
@@ -292,7 +292,7 @@ test("upgrade: a nine-day-old history and a budget for Actions only publish a de
     const old = await installedHistory(bb, harness);
     expect(old.catchUpBefore).toBeUndefined();
     // Room for the Actions cells (64 requests for this history) and a few more, but less than the other sources need above the tail reservation.
-    consume(bb, 530);
+    consume(bb, 480);
     fetchMock.mockClear();
     const result = (await harness.behavior.callRpc("metrics", { days: 7 }) as Dashboard).repositories[0]!;
     expect(result.quality).toMatchObject({ state: "degraded" });
@@ -340,7 +340,7 @@ test("upgrade from a saved snapshot only: the snapshot's own time labels the car
     database.prepare("DELETE FROM repository_history").run();
     database.prepare("DELETE FROM ci_history_cells").run();
     expect(database.prepare("SELECT COUNT(*) AS n FROM dashboard_snapshots WHERE history IS NOT NULL").get()).toEqual({ n: 1 });
-    consume(bb, 530);
+    consume(bb, 480);
     fetchMock.mockClear();
     const result = (await harness.behavior.callRpc("metrics", { days: 7 }) as Dashboard).repositories[0]!;
     expect(result.quality).toMatchObject({ state: "degraded" });
@@ -381,7 +381,7 @@ test("two ranges of one repository carry their own quality in their own snapshot
     await harness.behavior.callRpc("metrics", { days: 7 });
     // Five days later the three-day range is read with a budget for Actions only: its row is degraded, the seven-day row stays as it was published.
     vi.setSystemTime(new Date(T0 + 5 * DAY));
-    consume(bb, 530);
+    consume(bb, 480);
     await harness.behavior.callRpc("metrics", { days: 3 });
     const rows = (database.prepare("SELECT selection, data FROM dashboard_snapshots").all() as { selection: string; data: string }[])
       .map((row) => ({ days: (JSON.parse(row.selection).days ?? JSON.parse(row.selection)[1].days) as number, quality: JSON.parse(row.data).repositories[0].quality as Metrics["quality"] }));
@@ -429,7 +429,7 @@ test("the first GitHub throttle keeps the last good snapshot and its times, sets
 });
 
 test("two repositories and a backfill that keeps taking slots both reach a snapshot over the hours, each from its own stored progress", async () => {
-  // limit 1750: 210 background sends an hour, of which the backfill takes 20 first every hour.
+  // limit 1750: 192 background sends an hour, of which the backfill takes 20 first every hour.
   world({ perDay: 400, limit: 1000 });
   const { bb, harness } = host({ repository: "acme/widgets, acme/gadgets" });
   try {
@@ -580,7 +580,7 @@ test("a degraded snapshot with no shared history row keeps its carried-source ti
     await plugin(bb);
     const old = await installedHistory(bb, harness);
     const database = bb.storage.database();
-    consume(bb, 530);
+    consume(bb, 480);
     const degraded = (await harness.behavior.callRpc("metrics", { days: 7 }) as Dashboard).repositories[0]!;
     expect(degraded.quality!.staleSources.length).toBeGreaterThan(0);
     // The shared history row is gone; the saved snapshot (with its history) is all that is left.
@@ -593,7 +593,7 @@ test("a degraded snapshot with no shared history row keeps its carried-source ti
     // The next carry (still refused) keeps the time of the original complete load, not the snapshot's newer update time.
     database.prepare("DELETE FROM github_sends").run();
     vi.setSystemTime(new Date(Date.now() + 3_601_000));
-    consume(bb, 530);
+    consume(bb, 480);
     const again = (await harness.behavior.callRpc("metrics", { days: 7 }) as Dashboard).repositories[0]!;
     expect(again.quality!.staleSources.length).toBeGreaterThan(0);
     for (const item of again.quality!.staleSources) expect(item.asOf).toBe(new Date(old.checkedAt).toISOString());
@@ -601,7 +601,7 @@ test("a degraded snapshot with no shared history row keeps its carried-source ti
 });
 
 test("a cold repository still waiting for budget does not hide another repository's completed snapshot: it is stored and read on its own, and the waiting one is shown as a placeholder", async () => {
-  // limit 1750: 210 background sends an hour. acme/widgets is tiny and completes (about 70 cells and sources); acme/gadgets is dense and does not fit.
+  // limit 1750: 192 background sends an hour. acme/widgets is tiny and completes (about 70 cells and sources); acme/gadgets is dense and does not fit.
   world({ perDay: 5, limit: 1750 });
   const inner = fetchMock.getMockImplementation()!;
   const step = DAY / 1500, dense = Array.from({ length: Math.floor((50 * DAY) / step) }, (_, index) => ({ id: index + 1, created_at: new Date(Math.floor((T0 - 40 * DAY + index * step) / 1000) * 1000).toISOString(), conclusion: "success" }));
@@ -705,7 +705,7 @@ test("a pause in the other sources' stage gates only that stage: the Actions tai
     const read = async () => (await harness.behavior.callRpc("metrics", { days: 7 }) as Dashboard).repositories[0]!;
     const first = await read();
     // Little budget is left: enough for the open cell of the tail, less than the other sources need above the tail reservation.
-    consume(bb, 524);
+    consume(bb, 474);
     vi.setSystemTime(new Date(Date.now() + 301_000));
     fetchMock.mockClear();
     const second = await read();
@@ -1028,7 +1028,7 @@ test("carried sources retain their times and unknown buckets for two repositorie
   try {
     await plugin(bb);
     await installedHistory(bb, harness);
-    consume(bb, 450);
+    consume(bb, 400);
     const degraded = await harness.behavior.callRpc("metrics", { days: 7 }) as Dashboard;
     expect(degraded.repositories.some((repo) => (repo.quality?.staleSources.length ?? 0) > 0)).toBe(true);
     bb.storage.database().prepare("DELETE FROM repository_history").run();

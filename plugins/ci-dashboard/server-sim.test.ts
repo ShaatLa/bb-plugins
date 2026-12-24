@@ -32,7 +32,7 @@ beforeEach(() => {
 afterEach(() => { vi.unstubAllGlobals(); vi.useRealTimers(); });
 
 type Profile = { name: string; limit: number; steadyPerHour: number; burstPerHour: number };
-const cap = (profile: Profile) => Math.floor(Math.min(1000, Math.floor(profile.limit / 5)) * 0.6);
+const cap = (profile: Profile) => Math.floor(Math.min(1000, Math.floor(profile.limit / 5)) * 11 / 20);
 const profiles: Profile[] = [
   { name: "light", limit: 5000, steadyPerHour: 0, burstPerHour: 0 },
   { name: "busy", limit: 5000, steadyPerHour: 240, burstPerHour: 0 },

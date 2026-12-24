@@ -626,7 +626,7 @@ test("optional HTTP retries keep the next tail reservation free on every send", 
   const rows = Array.from({ length: 250 }, (_, i) => runAt(i + 1, start + i * 1000));
   const token = "example-token", credential = createHash("sha256").update(token).digest("hex");
   f.database.exec(quotaMigrations.join(";"));
-  f.database.prepare("INSERT INTO github_core_quota VALUES (?, ?, ?, ?)").run(credential, 150, 150, T0 + HOUR);
+  f.database.prepare("INSERT INTO github_core_quota VALUES (?, ?, ?, ?)").run(credential, 165, 165, T0 + HOUR);
   f.database.prepare("INSERT INTO github_sends (sent, credential, traffic) VALUES (?, ?, 'background'), (?, ?, 'background')").run(T0, credential, T0, credential);
   const quota = createGitHubQuota(f.database), budget: HistoryBudget = { fits: (n) => quota.slotsFreeAt(n, "background", token) <= Date.now(), freeAt: (n) => quota.slotsFreeAt(n, "background", token) };
   const fetcher = vi.fn(async (url: string) => {

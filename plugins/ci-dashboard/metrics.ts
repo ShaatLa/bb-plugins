@@ -53,7 +53,7 @@ async function limitedRequest<T>(operation: () => Promise<T>, interactive = fals
 
 export type GitHubResponse = { body: unknown; hasNext: boolean; etag?: string };
 /** `options.check` runs inside the request slot and throws to drop a request whose load already failed. */
-export type GitHubRequest = (path: string, init?: Pick<RequestInit, "method" | "body">, options?: { check?: () => void; volatile?: boolean }) => Promise<GitHubResponse>;
+export type GitHubRequest = (path: string, init?: Pick<RequestInit, "method" | "body">, options?: { check?: () => void; volatile?: boolean; /** The response cache answers from a copy at most this old, without asking GitHub. */ freshMs?: number }) => Promise<GitHubResponse>;
 let blockedUntil = 0;
 const transportFailure = (error: unknown): boolean => {
   if (!(error instanceof Error)) return false;

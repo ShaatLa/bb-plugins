@@ -27,12 +27,12 @@ test("usage counts the rolling classes without writing and follows the effective
     await send("background", 5000);
     await send("live", 5000);
     await send("foreground", 5000);
-    expect(quota.usage()).toMatchObject({ requestsLastHour: 3, byKind: { background: 1, live: 1, foreground: 1 }, backgroundCap: 600 });
+    expect(quota.usage()).toMatchObject({ requestsLastHour: 3, byKind: { background: 1, live: 1, foreground: 1 }, backgroundCap: 550 });
     const before = f.db.prepare("SELECT COUNT(*) AS n FROM github_sends").get();
     expect(quota.usage().backgroundCap).toBe(quota.backgroundCapacity());
     expect(f.db.prepare("SELECT COUNT(*) AS n FROM github_sends").get()).toEqual(before);
     await send("foreground", 60);
-    expect(quota.usage()).toMatchObject({ requestsLastHour: 4, backgroundCap: 7 });
+    expect(quota.usage()).toMatchObject({ requestsLastHour: 4, backgroundCap: 6 });
     expect(quota.usage().backgroundCap).toBe(quota.backgroundCapacity());
     f.advance(hour);
     await send("foreground", 20);
@@ -99,6 +99,18 @@ test("throttling blocks foreground sends until GitHub's retry time", async () =>
   } finally { await f.harness.lifecycle.dispose(); }
 });
 
+test("background traffic stops at 55% of the ceiling and live traffic gets the rest up to the shared cap", async () => {
+  const f = fixture();
+  try {
+    const quota = f.quota(), signal = new AbortController().signal;
+    const send = (traffic: GitHubTraffic) => quota.request("/repos/acme/widgets", "token", traffic, signal, async () => f.headers(4000, 5000, start + hour));
+    for (let index = 0; index < 550; index++) await send("background");
+    await expect(send("background")).rejects.toMatchObject({ pause: { reason: "live-headroom" } });
+    for (let index = 0; index < 450; index++) await send("live");
+    await expect(send("live")).rejects.toMatchObject({ pause: { reason: "hourly-cap" } });
+  } finally { await f.harness.lifecycle.dispose(); }
+});
+
 test("aborting a request queued behind the first core probe does not send it", async () => {
   const f = fixture();
   try {
@@ -139,22 +151,22 @@ test("counts retries and download entry points but excludes signed storage hops"
 test("slotsFreeAt reads the actual send times: n slots in a row free when enough of the oldest sends have left the hour, whatever their spacing", async () => {
   const f = fixture();
   try {
-    // limit 100: a shared ceiling of 20 sends an hour, 12 of them for background work.
+    // limit 100: a shared ceiling of 20 sends an hour, 11 of them for background work.
     const quota = f.quota(), signal = new AbortController().signal;
     const send = (traffic: GitHubTraffic) => quota.request("/repos/acme/widgets", "token", traffic, signal, async () => f.headers(90, 100, start + hour));
     await send("background");
-    expect(quota.backgroundCapacity("token")).toBe(12);
-    // Uneven release: one send at +0, five at +10 min, six at +40 min.
+    expect(quota.backgroundCapacity("token")).toBe(11);
+    // Uneven release: one send at +0, five at +10 min, five at +40 min.
     const first = start;
     f.advance(10 * 60_000); for (let index = 0; index < 5; index++) await send("background");
-    f.advance(30 * 60_000); for (let index = 0; index < 6; index++) await send("background");
+    f.advance(30 * 60_000); for (let index = 0; index < 5; index++) await send("background");
     expect(quota.usage().backgroundPause).toMatchObject({ reason: "live-headroom" });
-    // Twelve rows: one slot frees when the first leaves, four when the first and four of the second batch have, and so on.
+    // Eleven rows: one slot frees when the first leaves, four when the first and four of the second batch have, and so on.
     expect(quota.slotsFreeAt(1, "background", "token")).toBe(first + hour);
     expect(quota.slotsFreeAt(2, "background", "token")).toBe(first + 10 * 60_000 + hour);
     expect(quota.slotsFreeAt(4, "background", "token")).toBe(first + 10 * 60_000 + hour);
     expect(quota.slotsFreeAt(7, "background", "token")).toBe(first + 40 * 60_000 + hour);
-    expect(quota.slotsFreeAt(13, "background", "token")).toBe(Infinity);
+    expect(quota.slotsFreeAt(12, "background", "token")).toBe(Infinity);
     // A unit that fits right now is free now; live traffic is limited by the whole ceiling only.
     f.advance(hour);
     expect(quota.slotsFreeAt(4, "background", "token")).toBe(start + 40 * 60_000 + hour);

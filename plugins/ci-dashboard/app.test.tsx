@@ -907,6 +907,20 @@ test("the quota summary displays the reserve without making settings reloads for
   } finally { slot.lifecycle.unmount(); }
 });
 
+test("completed runs written into the stored view are read again without a GitHub collection", async () => {
+  vi.resetModules();
+  const isolated = await loadPluginApp(() => import("./app"));
+  const metrics = vi.fn(async (_input: unknown) => data);
+  const snapshot = vi.fn().mockResolvedValueOnce(null).mockResolvedValue({ ...data, repositories: [{ ...repo, ci: { ...metric, value: 37 } }] });
+  const slot = renderSlot(isolated.navPanels[0], { subPath: "" }, { rpc: { metrics, snapshot, githubUsage: () => ({ requestsLastHour: 0, lowestCoreRemaining: null, backgroundPause: null, reserveUntil: null }) }, settings: {} });
+  try {
+    expect(await slot.findByText("12.0%")).toBeTruthy();
+    await slot.behavior.emitRealtime("history-changed", { repository: "acme/widgets" });
+    expect(await slot.findByText("37.0%")).toBeTruthy();
+    expect(metrics).toHaveBeenCalledTimes(1);
+  } finally { slot.lifecycle.unmount(); }
+});
+
 test("fresh range snapshots skip GitHub collection until expiry while Refresh forces collection", async () => {
   vi.resetModules();
   vi.useFakeTimers();
@@ -1939,5 +1953,19 @@ test("a settled CI failure keeps the matching charts and workflow details visibl
     expect(slot.getAllByText("GitHub unavailable").length).toBeGreaterThan(0);
     await slot.behavior.emitRealtime("metrics-progress", { selection: JSON.stringify({ days: 30 }), startedAt: 2, metrics: { ...failed, ci: { ...failed.ci, error: "wrong range" } } });
     expect(slot.queryByText("wrong range")).toBeNull();
+  } finally { slot.lifecycle.unmount(); }
+});
+
+test("the CI chart reaches completed runs added after the verified read; the other charts keep its end", async () => {
+  vi.resetModules();
+  const isolated = await loadPluginApp(() => import("./app"));
+  const range = resolveRange({ days: 1 }, new Date("2026-10-20T11:58:00Z"));
+  const series = Array.from({ length: 6 }, (_, index) => ({ date: new Date(Date.parse(range.since) + (index + 1) * range.bucketMs).toISOString(), value: index === 3 ? 100 : null }));
+  const today = { ...repo, range, ciRange: { ...range, until: "2026-10-20T12:01:00.000Z" }, ci: { ...metric, series }, deployments: { ...metric, series } };
+  const slot = renderSlot(isolated.navPanels[0], { subPath: "" }, { rpc: { snapshot: () => null, metrics: () => ({ ...data, repositories: [today] }) }, settings: {} });
+  try {
+    const bucket = async (title: string) => await slot.findByRole("button", { name: new RegExp(`^${title} · 12:00`) }) as HTMLButtonElement;
+    expect((await bucket("CI pass rate over time")).disabled).toBe(false);
+    expect((await bucket("Deployment throughput")).disabled).toBe(true);
   } finally { slot.lifecycle.unmount(); }
 });

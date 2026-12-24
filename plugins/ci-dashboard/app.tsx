@@ -117,6 +117,7 @@ export function Dashboard() {
       }
       if (metrics.ci.error && !metrics.pending?.includes("ci")) {
         merged.ci = { ...cached.ci, error: metrics.ci.error };
+        merged.ciRange = cached.ciRange;
         merged.trends = cached.trends;
         merged.updatedAt = cached.updatedAt;
       }
@@ -133,6 +134,21 @@ export function Dashboard() {
     rememberSnapshot(entry);
     lastSnapshot = entry;
     setData(entry);
+  });
+  const shownSelection = useRef(selection);
+  shownSelection.current = selection;
+  // Completed runs were written into the stored views: read the current one again from the server, without GitHub requests.
+  useRealtime("history-changed", () => {
+    if (isLoading) return;
+    snapshots.clear();
+    const generation = cacheGeneration;
+    void rpc.call("snapshot", range).then((result) => {
+      if (!result || generation !== cacheGeneration || shownSelection.current !== selection) return;
+      const entry = { configuration, selection, result };
+      rememberSnapshot(entry);
+      lastSnapshot = entry;
+      setData(entry);
+    }, () => { /* The next poll reads it. */ });
   });
   useRealtime("configuration-changed", () => {
     cacheGeneration++;
@@ -188,7 +204,7 @@ export function Dashboard() {
         }
         if (disposed) return;
         const available = snapshots.get(key);
-        if (!force && available && available.result.repositories.length > 0 && available.result.repositories.every((repo) => !repo.pending?.length)) {
+        if (!force && available && available.result.repositories.length > 0 && available.result.repositories.every((repo) => !repo.pending?.length && repo.refresh?.state !== "catching-up")) {
           const checkedAt = Math.min(...available.result.repositories.map((repo) => Date.parse(repo.updatedAt)));
           const age = Date.now() - checkedAt;
           const sameDay = !range || !("days" in range) || range.days !== 1 || available.result.repositories.every((repo) => repo.range.since === resolveRange(range).since);

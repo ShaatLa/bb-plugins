@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { JobRecord, Signal } from "./ci-jobs-types";
-import { createIncidentTracker, detectStalls, fetchLiveJobs, poolQueueStates } from "./ci-live";
+import { createIncidentTracker, detectStalls, fetchCompletedRuns, fetchLiveJobs, fetchRunsByConclusion, poolQueueStates } from "./ci-live";
 
 const base = (pool: string, runId: number, status: string, createdAt = "2026-11-05T09:50:00Z", startedAt: string | null = null): JobRecord => ({
   repository: "acme/widgets", runId, attempt: 1, jobId: runId, workflowName: "CI", jobName: "test", event: "push",
@@ -51,4 +51,11 @@ describe("live runner pools", () => {
     expect(result).toMatchObject({ truncated: true, jobs: [{ jobId: 70, attempt: 2 }, { jobId: 70, attempt: 2 }] });
     expect(paths).toContain("/repos/acme/widgets/actions/runs/7/jobs?filter=latest&per_page=100");
   });
+});
+
+it("the listing readers take only rows that say they are completed", async () => {
+  const row = (id: number, status: string) => ({ id, status, conclusion: "failure", created_at: "2026-10-20T12:00:00Z" });
+  const request = async () => ({ body: { workflow_runs: [row(1, "completed"), row(2, "in_progress")] }, hasNext: false });
+  expect((await fetchCompletedRuns(request as never, "acme/widgets", 0, 1)).map((run) => run.id)).toEqual([1]);
+  expect([...(await fetchRunsByConclusion(request as never, "acme/widgets", "failure")).runs.keys()]).toEqual([1]);
 });

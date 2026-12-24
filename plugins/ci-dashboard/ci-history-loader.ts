@@ -35,6 +35,16 @@ export type HistoryLoaderOptions = {
   onProgress?: (state: { stored: number; total: number; runs: number }) => void;
 };
 
+/** Completed runs confirmed outside a listing join its rows by id: one it does not hold, or a newer attempt of it. Returns how many joined. */
+export function joinFinished(rows: Map<number, Run>, finished: Iterable<Run>, start: number, end: number): number {
+  let joined = 0;
+  for (const row of finished) {
+    const time = Date.parse(row.created_at), held = rows.get(row.id);
+    if (time >= start && time <= end && (!held || (held.run_attempt ?? 1) < (row.run_attempt ?? 1))) { rows.set(row.id, { ...row }); joined++; }
+  }
+  return joined;
+}
+
 /** Failures that mean "the response is inconsistent, read the unit again once". */
 const inconsistent = new Set(["Run counts changed during pagination", "Incomplete run history"]);
 /** Set once GitHub rejects a `created=` range that ends in the future: open cells are then requested up to the read instant. */
@@ -292,10 +302,7 @@ export function createHistoryLoader(o: HistoryLoaderOptions) {
         }
       }
       // A cell read while a run was still going does not list it until its recheck: the row the live poll fetched stands in, unless the listing holds that attempt.
-      for (const row of o.finished?.values() ?? []) {
-        const time = Date.parse(row.created_at), held = combined.get(row.id);
-        if (time >= o.start && time <= o.end && (!held || (held.run_attempt ?? 1) < (row.run_attempt ?? 1))) combined.set(row.id, { ...row });
-      }
+      joinFinished(combined, o.finished?.values() ?? [], o.start, o.end);
       return { rows: combined, staleWindows, oldestDataAt: Number.isFinite(oldest) ? oldest : null, windows: { stored: all.length, total: all.length } };
     },
   };

@@ -5,6 +5,8 @@ import { GitHubThrottled, QuotaDeferred, type githubUsageSchema, type GitHubPaus
 
 const hour = 3_600_000;
 const share = (limit: number) => Math.min(1000, Math.floor(limit / 5));
+/** The part of the shared ceiling background traffic may fill; the rest stays free for live polling and completion reads. */
+const backgroundShare = (cap: number) => Math.floor(cap * 11 / 20);
 type Traffic = "foreground" | "live" | "background";
 type Window = { limit: number; remaining: number; reset: number };
 const resourceFor = (path: string) => path === "/graphql" ? "graphql" : path.startsWith("/search/") ? "search" : "core";
@@ -57,7 +59,7 @@ export function createGitHubQuota(db: ReturnType<BbPluginApi["storage"]["databas
     if (reserve) pauses.push({ reason: "reserve", until: reserve });
     // The limit may shrink while this window still contains sends admitted under the old limit.
     if (rows.length >= cap) pauses.push({ reason: "hourly-cap", until: (rows[Math.max(0, rows.length - cap)]?.sent ?? at) + hour });
-    const nonLiveCap = Math.floor(cap * 0.6);
+    const nonLiveCap = backgroundShare(cap);
     if (traffic === "background" && other.length >= nonLiveCap) pauses.push({ reason: "live-headroom", until: (other[Math.max(0, other.length - nonLiveCap)]?.sent ?? at) + hour });
     return pauses.reduce<Pause | null>((latest, item) => !latest || item.until > latest.until ? item : latest, null);
   }
@@ -153,7 +155,7 @@ export function createGitHubQuota(db: ReturnType<BbPluginApi["storage"]["databas
       return excess <= 0 ? at : list[excess - 1]!.sent + hour;
     };
     const waits = [at, reserveUntil(key, at) ?? at, Math.max(throttles.get(key) ?? 0, throttles.get(`${key}:core`) ?? 0), room(rows, cap)];
-    if (traffic === "background") waits.push(room(rows.filter((row) => row.traffic === "background"), Math.floor(cap * 0.6)));
+    if (traffic === "background") waits.push(room(rows.filter((row) => row.traffic === "background"), backgroundShare(cap)));
     return Math.max(...waits);
   }
   /** The largest unit (in sends) background traffic can ever admit, so a unit above it can never be scheduled. */
@@ -161,7 +163,7 @@ export function createGitHubQuota(db: ReturnType<BbPluginApi["storage"]["databas
     const at = now();
     const key = token !== undefined ? credentialKey(token) : (latest.get() as { credential: string } | undefined)?.credential ?? credentialKey(token);
     const rows = recent.all(at - hour) as { credential: string }[];
-    return Math.floor(share(Math.min(...Array.from(new Set([key, ...rows.map((row) => row.credential)]), limitFor))) * 0.6);
+    return backgroundShare(share(Math.min(...Array.from(new Set([key, ...rows.map((row) => row.credential)]), limitFor))));
   }
   return { request, usage, slotsFreeAt, backgroundCapacity };
 }

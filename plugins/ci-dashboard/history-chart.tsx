@@ -178,7 +178,8 @@ export function HistoryChart({ chart, filter, options, selectLabel, onChange, re
 }) {
   const headingId = useId();
   const { title, format: formatValue, note, fixedMax, unit, parts, sample } = CHARTS[chart];
-  const range = repo.range;
+  // Run-based charts reach the runs added after the verified read.
+  const range = chart === "deployments" || CHARTS[chart].source === "commitActivity" ? repo.range : repo.ciRange ?? repo.range;
   const { series: raw, loading, message, events, event } = resolve(chart, repo, filter);
   const calendarDay = range.label === "today";
   const series = raw?.map((point, index) => calendarDay && Date.parse(range.since) + index * range.bucketMs > Date.parse(range.until)

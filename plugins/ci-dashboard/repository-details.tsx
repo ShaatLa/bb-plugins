@@ -121,7 +121,7 @@ export function CiOutcomes({ repo, showDetails = false }: { repo: Metrics; showD
 }
 
 function CiHealth({ repo }: { repo: Metrics }) {
-  return <CiOutcomesCard repo={repo} signals={useRepositorySignals(repo.repository, repo.range)} />;
+  return <CiOutcomesCard repo={repo} signals={useRepositorySignals(repo.repository, repo.ciRange ?? repo.range)} />;
 }
 
 function CiOutcomesCard({ repo, signals }: { repo: Metrics; signals?: JobSignals }) {
@@ -131,6 +131,7 @@ function CiOutcomesCard({ repo, signals }: { repo: Metrics; signals?: JobSignals
       <dd className={`text-lg font-semibold tabular-nums ${state === "success" ? "text-diff-added" : state === "failure" || state === "timed_out" ? "text-destructive-text" : ""}`}>{count.toLocaleString()}</dd>
     </div>)}
   </dl> : <p className="text-sm text-muted-foreground">{repo.ci.error || repo.ci.seriesError || "Outcome breakdown is unavailable."}</p>;
+  const range = repo.ciRange ?? repo.range;
   if (!signals) return <Card role="region" aria-label="CI outcomes" className="space-y-4 p-4"><div><h4 className="text-sm font-medium">CI outcomes</h4></div>{outcomes}</Card>;
   const failing = !repo.pending?.includes("ci") && repo.ciInsights?.workflows.filter((workflow) => workflow.failed > 0).sort((a, b) => b.failed - a.failed).slice(0, 3);
   const overview = <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-2">
@@ -155,7 +156,7 @@ function CiOutcomesCard({ repo, signals }: { repo: Metrics; signals?: JobSignals
           </p>)}
         </Disclosure>}
         <CiJobCauses repo={repo} signals={signals} part="details" />
-        <CardDetailsView key={`${repo.repository}:${repo.range.since}:${repo.range.until}`} input={{ kind: "ci", repository: repo.repository, since: repo.range.since, until: repo.range.until }} />
+        <CardDetailsView key={`${repo.repository}:${range.since}:${range.until}`} input={{ kind: "ci", repository: repo.repository, since: range.since, until: range.until }} />
       </div>
     </details>
   </Card>;

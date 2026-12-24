@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
@@ -2666,21 +2667,26 @@ test("observer catch-up: a pool stall is live data and still reaches the observe
 // --- a finished run enters the history at the next refresh, not at the recheck of its hour ---
 /** GitHub as it is around an hour boundary: the listing holds completed runs only, the live poll the rest; every run is on main. */
 function hourBoundary() {
-  type Row = { id: number; created_at: string; status: string; conclusion: string | null; workflow_id?: number; name?: string };
-  const world = { runs: [] as Row[], jobsHeld: null as Promise<void> | null, jobsAsked: 0 };
-  const row = (run: Row) => ({ workflow_id: 7, name: "CI", ...run, event: "push", head_branch: "main", head_sha: `sha${run.id}`, run_attempt: 1, pull_requests: [], run_started_at: run.created_at, updated_at: run.created_at });
+  type Row = { id: number; created_at: string; status: string; conclusion: string | null; workflow_id?: number; name?: string; run_attempt?: number };
+  const world = { runs: [] as Row[], jobsHeld: null as Promise<void> | null, jobsAsked: 0, listingHeld: null as Promise<void> | null, listingsHeld: 0, denied: false, manyJobs: new Set<number>() };
+  const row = (run: Row) => ({ workflow_id: 7, name: "CI", ...run, event: "push", head_branch: "main", head_sha: `sha${run.id}`, run_attempt: run.run_attempt ?? 1, pull_requests: [], run_started_at: run.created_at, updated_at: run.created_at });
   const normal = fetchMock.getMockImplementation()!;
   fetchMock.mockImplementation(async (input: string, options?: RequestInit) => {
     const url = new URL(input), path = url.pathname.replace("/repos/acme/widgets", ""), status = url.searchParams.get("status");
     const found = path.match(/^\/actions\/runs\/(\d+)(\/.*)?$/), run = found && world.runs.find((item) => item.id === Number(found[1]));
+    if (world.denied && url.pathname.startsWith("/repos/")) return Response.json({ message: "Not Found" }, { status: 404 });
+    if (url.pathname === "/repos/acme/widgets") return Response.json({ default_branch: "main" });
     if (path === "/actions/runs") {
       const [since, until] = url.searchParams.get("created")?.split("..").map(Date.parse) ?? [-Infinity, Infinity];
-      const listed = world.runs.filter((item) => status === "queued" || status === "in_progress" ? item.status === status : item.status === "completed" && Date.parse(item.created_at) >= since && Date.parse(item.created_at) <= until).map(row);
+      const listed = world.runs.filter((item) => status === "queued" || status === "in_progress" ? item.status === status : item.status === "completed" && (status === "completed" || item.conclusion === status) && Date.parse(item.created_at) >= since && Date.parse(item.created_at) <= until).map(row);
+      if (status === "completed" && world.listingHeld) { world.listingsHeld++; await world.listingHeld; }
       // With the rate limit headers the quota knows its budget and does not hold other requests behind the one in flight.
-      return Response.json({ total_count: listed.length, workflow_runs: listed }, { headers: { "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "4000", "x-ratelimit-reset": String(Date.parse("2026-10-20T18:00:00Z") / 1000) } });
+      // A listing by conclusion answers with one page, newest first.
+      const paged = !url.searchParams.has("created") && listed.length > 100;
+      return Response.json({ total_count: listed.length, workflow_runs: paged ? listed.sort((a, b) => b.created_at.localeCompare(a.created_at)).slice(0, 100) : listed }, { headers: { "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "4000", "x-ratelimit-reset": String(Date.parse("2026-10-20T18:00:00Z") / 1000), ...paged ? { link: '<https://api.github.com/runs?page=2>; rel="next"' } : {} } });
     }
     if (run && !found![2]) return Response.json(row(run));
-    if (run && found![2] === "/jobs") return Response.json({ jobs: [] });
+    if (run && found![2] === "/jobs") return Response.json({ jobs: [] }, world.manyJobs.has(run.id) ? { headers: { link: '<https://api.github.com/jobs?page=2>; rel="next"' } } : undefined);
     if (run && found![2] === "/attempts/1/jobs") {
       world.jobsAsked++;
       await world.jobsHeld;
@@ -2689,11 +2695,13 @@ function hourBoundary() {
     if (path.startsWith("/check-runs/")) return Response.json([]);
     return normal(input, options);
   });
-  const add = (id: number, time: string) => world.runs.push({ id, created_at: `2026-10-20T${time}Z`, status: "in_progress", conclusion: null });
+  const add = (id: number, time: string) => world.runs.push({ id, created_at: onTestDay(time), status: "in_progress", conclusion: null });
   const finish = (id: number, conclusion: string) => Object.assign(world.runs.find((item) => item.id === id)!, { status: "completed", conclusion });
   return { world, add, finish };
 }
-const at = (time: string) => vi.setSystemTime(new Date(`2026-10-20T${time}Z`));
+/** A time of the test day, or a full instant for another day. */
+const onTestDay = (time: string) => time.includes("T") ? `${time}Z` : `2026-10-20T${time}Z`;
+const at = (time: string) => vi.setSystemTime(new Date(onTestDay(time)));
 const storedRuns = (bb: { storage: { database(): ReturnType<ReturnType<typeof createFakePluginHost>["bb"]["storage"]["database"]> } }) =>
   (unpack((bb.storage.database().prepare("SELECT data FROM repository_history").get() as { data: Buffer }).data).records.runs as { id: number; conclusion: string }[]).map((run) => [run.id, run.conclusion]).sort();
 /** Listing reads of completed runs whose range touches the hour 14:00-15:00. */
@@ -2739,7 +2747,7 @@ test("runs that finish after their hour was read are in the history at the next 
   } finally { await harness.lifecycle.dispose(); }
 });
 
-test("a passed run closes the failed default branch alert at the next refresh, and the red message is not sent after it", async () => {
+test("a passed run closes the failed default branch alert in the live pass that sees it, and the red message is not sent after it", async () => {
   const { world, add, finish } = hourBoundary();
   const { bb, harness, send } = observerHost();
   type Problems = { repositories: { problems: { id: string }[] }[] };
@@ -2755,12 +2763,13 @@ test("a passed run closes the failed default branch alert at the next refresh, a
     await harness.behavior.callRpc("metrics", { days: 7 });
     at("15:06:00");
     finish(2, "success");
-    // This pass reads the history with the alert open, sees run 2 finished and then waits for the jobs of run 1; the refresh lands meanwhile.
+    expect(await problems()).toContain("run:main:1");
+    // This pass sees run 2 finished, writes it into the history and then waits for the jobs of run 1; the refresh lands meanwhile.
     let release!: () => void;
     world.jobsHeld = new Promise<void>((resolve) => { release = resolve; });
     const service = harness.behavior.runService("ci-signals");
     await vi.waitFor(() => expect(world.jobsAsked).toBeGreaterThan(0));
-    expect(await problems()).toContain("run:main:1");
+    expect(await problems()).not.toContain("run:main:1");
     at("15:10:10");
     await harness.behavior.callRpc("metrics", { days: 7 });
     expect(await problems()).not.toContain("run:main:1");
@@ -3100,5 +3109,313 @@ test("an observer archived after a pass is removed without receiving further eve
     expect(sentTo(send, "thr_observer")).toHaveLength(1);
     expect(JSON.parse(await harness.behavior.callAgentTool("ci_dashboard_manage", { action: "list" }, { threadId: "thr_x" }) as string).observerThreads).toEqual([]);
     expect(harness.inspection.logEntries.some((entry) => entry.message.includes("thr_observer removed") && entry.message.includes("archived"))).toBe(true);
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+// --- completed runs while the history load waits for the GitHub budget ---
+/** Fills the background share of the rolling hour, as the job backfill would: history loads and backfill wait, live traffic goes on. */
+function exhaustBackground(bb: { storage: { database(): ReturnType<ReturnType<typeof createFakePluginHost>["bb"]["storage"]["database"]> } }) {
+  const database = bb.storage.database(), insert = database.prepare("INSERT INTO github_sends (sent, credential, traffic) VALUES (?, ?, 'background')");
+  const credential = createHash("sha256").update("system-token").digest("hex");
+  database.transaction(() => { for (let index = 0; index < 550; index++) insert.run(Date.now(), credential); })();
+}
+type Shown = { repositories: { ciOutcomes: Record<string, number> | null; refresh?: { state: string; reason: string | null } }[] };
+/** A refresh past the refresh interval finds the history load waiting for the live headroom. */
+async function expectWaiting(harness: ReturnType<typeof signalsHost>["harness"], days = 7) {
+  const shown = (await harness.behavior.callRpc("metrics", { days }) as Shown).repositories[0]!;
+  expect(shown.refresh).toMatchObject({ state: "waiting", reason: "live-headroom" });
+}
+const storedHistoryRow = (bb: { storage: { database(): ReturnType<ReturnType<typeof createFakePluginHost>["bb"]["storage"]["database"]> } }) =>
+  unpack((bb.storage.database().prepare("SELECT data FROM repository_history").get() as { data: Buffer }).data) as { coverage: { until: string }; checkedAt: number; records: { runs: { id: number; conclusion: string }[] } };
+
+test("with the background budget spent, runs created after the published cutoff are in the history and found by ref within ten minutes", async () => {
+  const { world, add, finish } = hourBoundary();
+  const { bb, harness } = signalsHost();
+  try {
+    at("15:05:00");
+    add(1, "14:50:00"); finish(1, "success");
+    // A matrix run older than any completion listing, with more jobs than one page holds.
+    add(5, "14:30:00"); world.manyJobs.add(5);
+    await plugin(bb);
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    await harness.behavior.callRpc("metrics", { days: 3 });
+    await onePass(harness);
+    const published = storedHistoryRow(bb);
+    at("15:11:00");
+    exhaustBackground(bb);
+    for (const days of [7, 3]) await expectWaiting(harness, days);
+    add(2, "15:11:30"); add(4, "15:11:40");
+    at("15:12:00");
+    await onePass(harness);
+    // Run 3 starts and finishes between two polls; run 4 is still going.
+    add(3, "15:12:10"); finish(3, "success"); finish(2, "failure"); finish(5, "success");
+    at("15:13:00");
+    await onePass(harness);
+    at("15:17:00");
+    await onePass(harness);
+    at("15:21:00");
+    for (const days of [7, 3] as const) {
+      const shown = (await harness.behavior.callRpc("metrics", { days }) as Shown).repositories[0]!;
+      expect(shown.refresh?.state).toBe("waiting");
+      expect(shown.ciOutcomes).toEqual({ success: 3, failure: 1 });
+    }
+    expect(storedRuns(bb)).toEqual([[1, "success"], [2, "failure"], [3, "success"], [5, "success"]]);
+    // The verified read is where it was: only the completed rows were added.
+    expect(storedHistoryRow(bb)).toMatchObject({ checkedAt: published.checkedAt, coverage: published.coverage });
+    for (const [id, conclusion] of [[2, "failure"], [3, "success"], [5, "success"]] as const) {
+      expect(JSON.parse(await harness.behavior.callAgentTool("ci_dashboard_metrics", { ref: `run:${id}` }) as string)).toMatchObject({ ref: `run:${id}`, facts: { conclusion } });
+    }
+    expect(harness.inspection.realtimeSignals.some((signal) => signal.channel === "history-changed")).toBe(true);
+    // The hour has passed and the budget is back: a verified publication holds one row per run.
+    at("16:20:00");
+    finish(4, "success");
+    await onePass(harness);
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    expect(storedRuns(bb)).toEqual([[1, "success"], [2, "failure"], [3, "success"], [4, "success"], [5, "success"]]);
+    expect(Date.parse(storedHistoryRow(bb).coverage.until)).toBeGreaterThan(Date.parse(published.coverage.until));
+    expect(world.runs).toHaveLength(5);
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("a later passed run closes the default branch problem and drops the held red line while the history load waits", async () => {
+  const { world, add, finish } = hourBoundary();
+  const { bb, harness, send } = observerHost({ observerBatchMinutes: 30 });
+  type Problems = { repositories: { problems: { id: string }[] }[] };
+  const problems = async () => ((await harness.behavior.callRpc("signals", null)) as Problems).repositories[0]!.problems.map((problem) => problem.id);
+  try {
+    at("14:55:00");
+    add(1, "14:50:00"); add(3, "14:51:00");
+    Object.assign(world.runs[1]!, { workflow_id: 8, name: "Lint" });
+    await plugin(bb);
+    await onePass(harness);
+    at("14:57:00");
+    finish(1, "failure"); finish(3, "failure");
+    at("15:05:00");
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    at("15:06:00");
+    await onePass(harness);
+    expect(await problems()).toContain("run:main:1");
+    const published = storedHistoryRow(bb);
+    at("15:11:00");
+    exhaustBackground(bb);
+    await expectWaiting(harness);
+    add(2, "15:11:30"); finish(2, "success");
+    at("15:12:00");
+    await onePass(harness);
+    expect(await problems()).not.toContain("run:main:1");
+    expect(await problems()).toContain("run:main:3");
+    at("15:40:00");
+    await onePass(harness);
+    expect(sentTo(send).filter((line) => /red on main/.test(line))).toEqual([expect.stringMatching(/^Lint red on main/)]);
+    await expectWaiting(harness);
+    expect(storedHistoryRow(bb)).toMatchObject({ checkedAt: published.checkedAt, coverage: published.coverage });
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("a repository added while the background budget is spent shows its confirmed runs before the first history load", async () => {
+  const { add, finish } = hourBoundary();
+  const { bb, harness } = signalsHost();
+  const problems = async () => ((await harness.behavior.callRpc("signals", null)) as { repositories: { problems: { id: string }[] }[] }).repositories[0]!.problems.map((problem) => problem.id);
+  type View = { repositories: { ciOutcomes: Record<string, number> | null; publishedAt?: string | null; ci: { detail: string }; refresh?: { state: string } }[] } | null;
+  const read = async (method: "metrics" | "snapshot") => (await harness.behavior.callRpc(method, { days: 7 }) as View)!.repositories[0]!;
+  try {
+    at("15:05:00");
+    await plugin(bb);
+    exhaustBackground(bb);
+    expect(await read("metrics")).toMatchObject({ ciOutcomes: null, refresh: { state: "catching-up" } });
+    expect(await harness.behavior.callRpc("snapshot", { days: 7 })).toBeNull();
+    add(1, "15:05:30"); add(2, "15:05:40"); finish(1, "success"); finish(2, "failure");
+    at("15:07:00");
+    await onePass(harness);
+    for (const method of ["metrics", "snapshot"] as const) {
+      const shown = await read(method);
+      expect(shown).toMatchObject({ ciOutcomes: { success: 1, failure: 1 }, refresh: { state: "catching-up" } });
+      expect(shown.ci.detail).toContain("history is still loading");
+      expect(shown.publishedAt).toBeUndefined();
+    }
+    expect(harness.inspection.realtimeSignals.some((signal) => signal.channel === "history-changed")).toBe(true);
+    // The failure on the default branch is a problem already, and a later success closes it.
+    expect(await problems()).toContain("run:main:2");
+    add(3, "15:08:00"); finish(3, "success");
+    at("15:12:00");
+    await onePass(harness);
+    expect(await problems()).not.toContain("run:main:2");
+    expect((await read("snapshot")).refresh?.state).toBe("catching-up");
+    // Nothing is stored: coverage and check time stay unset until a verified read.
+    for (const table of ["repository_history", "dashboard_snapshots"]) expect(bb.storage.database().prepare(`SELECT COUNT(*) AS rows FROM ${table}`).get()).toEqual({ rows: 0 });
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("a short later attempt of an old failed run is found while the history load waits", async () => {
+  const { world, add, finish } = hourBoundary();
+  const { bb, harness } = signalsHost();
+  try {
+    at("15:05:00");
+    add(1, "14:00:00"); finish(1, "failure");
+    await plugin(bb);
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    await onePass(harness);
+    exhaustBackground(bb);
+    at("15:20:00");
+    await onePass(harness);
+    // The rerun starts and finishes between two polls and keeps the creation time of the run.
+    Object.assign(world.runs[0]!, { run_attempt: 2, conclusion: "success" });
+    at("15:28:00");
+    await onePass(harness);
+    expect(storedRuns(bb)).toEqual([[1, "success"]]);
+    expect(JSON.parse(await harness.behavior.callAgentTool("ci_dashboard_metrics", { ref: "run:1" }) as string)).toMatchObject({ facts: { conclusion: "success" } });
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("short later attempts of cancelled, timed-out and startup-failed runs are found while the history load waits", async () => {
+  const { world, add, finish } = hourBoundary();
+  const { bb, harness } = signalsHost();
+  try {
+    at("15:05:00");
+    for (const [id, conclusion] of [[1, "cancelled"], [2, "timed_out"], [3, "startup_failure"], [4, "cancelled"]] as const) { add(id, `14:0${id}:00`); finish(id, conclusion); }
+    await plugin(bb);
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    await onePass(harness);
+    at("15:11:00");
+    exhaustBackground(bb);
+    await expectWaiting(harness);
+    at("15:20:00");
+    await onePass(harness);
+    // Each rerun starts and finishes between two polls; run 4 is not rerun.
+    for (const [index, conclusion] of [[0, "failure"], [1, "success"], [2, "success"]] as const) Object.assign(world.runs[index]!, { run_attempt: 2, conclusion });
+    at("15:28:00");
+    await onePass(harness);
+    expect(storedRuns(bb)).toEqual([[1, "failure"], [2, "success"], [3, "success"], [4, "cancelled"]]);
+    expect(JSON.parse(await harness.behavior.callAgentTool("ci_dashboard_metrics", { ref: "run:1" }) as string)).toMatchObject({ facts: { conclusion: "failure" } });
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("a short rerun of a timed-out run past its listing's page is found while its problem is open", async () => {
+  const { world, add, finish } = hourBoundary();
+  const { bb, harness } = signalsHost();
+  try {
+    at("15:05:00");
+    add(1, "14:00:00"); finish(1, "timed_out");
+    // Another workflow has more newer timeouts than one page holds.
+    for (let id = 2; id <= 102; id++) {
+      add(id, `14:0${1 + Math.floor(id / 60)}:${String(id % 60).padStart(2, "0")}`); finish(id, "timed_out");
+      Object.assign(world.runs.at(-1)!, { workflow_id: 8, name: "Nightly" });
+    }
+    await plugin(bb);
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    await onePass(harness);
+    at("15:11:00");
+    exhaustBackground(bb);
+    await expectWaiting(harness);
+    at("15:20:00");
+    await onePass(harness);
+    Object.assign(world.runs[0]!, { run_attempt: 2, conclusion: "success" });
+    at("15:28:00");
+    await onePass(harness);
+    expect(storedRuns(bb)).toContainEqual([1, "success"]);
+    expect(JSON.parse(await harness.behavior.callAgentTool("ci_dashboard_metrics", { ref: "run:1" }) as string)).toMatchObject({ facts: { conclusion: "success" } });
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("a run completed after a Today bucket boundary extends the CI range during a pause, not the verified one", async () => {
+  const { add, finish } = hourBoundary();
+  const { bb, harness } = signalsHost();
+  type Range = { until: string };
+  type View = { repositories: { range: Range; ciRange?: Range; ciOutcomes: Record<string, number>; trends: { runs: { value: number | null }[] } }[] };
+  try {
+    at("15:58:00");
+    add(1, "15:00:00"); finish(1, "success");
+    await plugin(bb);
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    // Today is cut from the stored history: the fixture's commits are older than today.
+    await harness.behavior.callRpc("snapshot", { days: 1 });
+    await onePass(harness);
+    exhaustBackground(bb);
+    add(2, "16:01:00"); finish(2, "success");
+    at("16:05:00");
+    await onePass(harness);
+    const shown = (await harness.behavior.callRpc("snapshot", { days: 1 }) as View).repositories[0]!;
+    expect(shown.ciOutcomes).toEqual({ success: 2 });
+    expect(Date.parse(shown.range.until)).toBeLessThan(Date.parse("2026-10-20T16:00:00Z"));
+    expect(shown.ciRange?.until).toBe("2026-10-20T16:01:00.000Z");
+    expect(shown.trends.runs.slice(3, 5).map((point) => point.value)).toEqual([1, 1]);
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("Today rolls over during a pause: the new day shows its confirmed runs and keeps the verified read time", async () => {
+  const { add, finish } = hourBoundary();
+  const { bb, harness } = signalsHost();
+  type View = { repositories: { updatedAt: string; range: { since: string }; ciOutcomes: Record<string, number>; refresh?: { state: string } }[] };
+  const today = async (method: "metrics" | "snapshot") => (await harness.behavior.callRpc(method, { days: 1 }) as View).repositories[0]!;
+  try {
+    at("23:50:00");
+    add(1, "23:40:00"); finish(1, "success");
+    await plugin(bb);
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    const before = await today("snapshot");
+    await onePass(harness);
+    at("23:56:00");
+    exhaustBackground(bb);
+    await expectWaiting(harness);
+    add(2, "2026-10-21T00:01:00"); finish(2, "failure");
+    at("2026-10-21T00:05:00");
+    await onePass(harness);
+    for (const method of ["snapshot", "metrics"] as const) {
+      expect(await today(method)).toMatchObject({ updatedAt: before.updatedAt, range: { since: "2026-10-21T00:00:00.000Z" }, ciOutcomes: { failure: 1 }, refresh: { state: "catching-up" } });
+    }
+    // Yesterday's stored selection did not take the run of the new day.
+    const row = bb.storage.database().prepare("SELECT data FROM dashboard_snapshots WHERE selection LIKE '%calendar-day%'").get() as { data: string };
+    expect(JSON.parse(row.data).repositories[0].ciOutcomes).toEqual({ success: 1 });
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("a new token drops the completed runs read with the old one, the ones still in flight too", async () => {
+  const { world, add, finish } = hourBoundary();
+  const { bb, harness } = signalsHost();
+  const ref = async (id: number) => await harness.behavior.callAgentTool("ci_dashboard_metrics", { ref: `run:${id}` }) as string;
+  try {
+    at("15:05:00");
+    await plugin(bb);
+    exhaustBackground(bb);
+    add(1, "15:05:30"); finish(1, "failure");
+    at("15:07:00");
+    await onePass(harness);
+    expect(await ref(1)).toContain("sha1");
+    let release!: () => void;
+    world.listingHeld = new Promise((resolve) => { release = resolve; });
+    add(2, "15:08:00"); finish(2, "failure");
+    at("15:12:00");
+    const service = harness.behavior.runService("ci-signals");
+    await vi.waitFor(() => expect(world.listingsHeld).toBe(1));
+    world.denied = true;
+    await harness.behavior.setSettings({ token: "token-without-access" });
+    const before = await updatedAt(harness);
+    release();
+    await vi.waitFor(async () => expect(await updatedAt(harness)).not.toBe(before));
+    service.controller.abort(); await service.done;
+    expect(await harness.behavior.callRpc("snapshot", { days: 7 })).toBeNull();
+    for (const id of [1, 2]) await expect(ref(id)).rejects.toThrow("not known");
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("the observer deployment list is asked at most every five minutes while the known deployment's status is checked on every pass", async () => {
+  const scenario = ciScenario();
+  scenario.running = [];
+  scenario.deployments = [{ id: 31, environment: "staging", sha: "deadbeefcafe", created_at: "2026-10-20T11:59:00Z" }];
+  scenario.deploymentStatus = [{ state: "in_progress", created_at: "2026-10-20T11:59:30Z" }];
+  const { bb, harness, send } = observerHost();
+  const asked = (end: string) => fetchMock.mock.calls.filter(([url]) => new URL(url).pathname.endsWith(end)).length;
+  try {
+    await plugin(bb);
+    await signalsPass(harness, 0);
+    await signalsPass(harness);
+    await signalsPass(harness);
+    expect(asked("/deployments")).toBe(1);
+    expect(asked("/deployments/31/statuses")).toBe(3);
+    scenario.deploymentStatus = [{ state: "failure", created_at: "2026-10-20T12:03:00Z" }];
+    await signalsPass(harness);
+    expect(sentTo(send).some((line) => /staging/.test(line))).toBe(true);
+    await signalsPass(harness, 301_000);
+    expect(asked("/deployments")).toBe(2);
   } finally { await harness.lifecycle.dispose(); }
 });
