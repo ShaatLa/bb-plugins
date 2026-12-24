@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { MIGRATIONS } from './store/schema.js';
-import { economics, exportDelivery } from './delivery.js';
+import { economics, exportDelivery, trend } from './delivery.js';
 import { registerRpc } from './rpc.js';
 import { registerCli } from './cli.js';
 
@@ -314,4 +314,64 @@ it('leaves a task or PR without a usage unit unknown in a window that straddles 
     const report=await economics(db,sdk(source),month,settings);
     expect(report.current).toMatchObject({medianDirectUsd:{value:0,samples:6},medianPrUsd:{value:0,samples:6}});
   } finally { db.close(); }
+});
+
+it('attributes manager time separately from card and coordination, including hourly splits',async()=>{
+  const db=fixture();try {
+    db.exec('DELETE FROM usage_raw; DELETE FROM usage_hourly');
+    const hour=now-40*D;
+    db.prepare("INSERT INTO usage_hourly(hour,provider,model,project_id,thread_id,calls,fresh_in) VALUES (?,?,?,?,?,?,?)").run(hour,'claude-code','claude-sonnet-5-5','proj_example','thr_a',1,1_000_000);
+    db.prepare("INSERT INTO usage_hourly(hour,provider,model,project_id,thread_id,calls,fresh_in) VALUES (?,?,?,?,?,?,?)").run(hour,'claude-code','claude-sonnet-5-5','proj_example','thr_manager',1,1_000_000);
+    const card={...c,closedAt:null,outcome:null,statuses:[{status:'planning',from:iso(hour-D),to:null}],sessions:[{threadId:'thr_a',role:'impl',spans:[{from:iso(hour),to:iso(hour+3_600_000)}]}],prs:[],reviews:[]};
+    const managers=[{trackerId:'tracker',threadId:'thr_a',from:iso(hour+1_800_000),to:null},{trackerId:'tracker',threadId:'thr_manager',from:iso(hour),to:null}];
+    const source=sdk({callRpc:async({method}:{method:string})=>method==='listProjects'?{projects:[project]}:{cards:[card],managers,nextCursor:null}});
+    const window={projectId:'tracker',from:iso(hour),to:iso(hour+3_600_000)};
+    const r=await economics(db,source,window,settings);
+    expect(r.current.projectSpend?.usd).toBe(4);expect(r.current.directSpend?.usd).toBe(1);expect(r.current.coordination?.usd).toBe(0);
+    expect(r.current.roles.find(x=>x.role==='manager')).toMatchObject({sessions:2,total:{usd:3,estimated:true}});
+    expect(r.current.roles.find(x=>x.role==='impl')?.total.usd).toBe(1);
+    expect(r.current.cards[0].directCost.usd).toBe(1);
+    expect(r.current.roles.reduce((n,x)=>n+(x.total.usd??0),0)+(r.current.coordination?.usd??0)).toBe(r.current.projectSpend?.usd);
+    expect(r.current.spendGroups.find(x=>x.role==='manager')?.total.usd).toBe(3);
+    const exported=await exportDelivery(db,source,window,settings);expect(exported.managers).toEqual(managers);expect(exported.cards[0].economics?.directCost.usd).toBe(1);
+  }finally{db.close();}
+});
+
+it('assigns raw events to the manager from the change instant and keeps the remaining coordination',async()=>{
+  const db=fixture();try {
+    const managers=[{trackerId:'tracker',threadId:'thr_a',from:iso(now-D*.8),to:null},{trackerId:'tracker',threadId:'thr_unattached',from:iso(now-D),to:null}];
+    db.prepare("INSERT INTO usage_raw(key,ts,thread_id,project_id,provider,model,fresh_in) VALUES (?,?,?,?,?,?,?)").run('manager',now-D*.2,'thr_unattached','proj_example','claude-code','claude-sonnet-5-5',500_000);
+    const source=sdk({callRpc:async({method}:{method:string})=>method==='listProjects'?{projects:[project]}:{cards:[c],managers,nextCursor:null}});
+    const r=await economics(db,source,input,settings);
+    expect(r.current.projectSpend?.usd).toBe(5);expect(r.current.directSpend?.usd).toBe(0);expect(r.current.coordination?.usd).toBe(2);
+    expect(r.current.roles.find(x=>x.role==='manager')).toMatchObject({sessions:2,total:{usd:3}});
+    expect(r.current.cards[0].directCost.usd).toBe(2);
+    expect(r.current.roles.reduce((n,x)=>n+(x.total.usd??0),0)+(r.current.coordination?.usd??0)).toBe(5);
+  }finally{db.close();}
+});
+
+it('unions overlapping card spans before allocating an hour split with a manager',async()=>{
+  const db=fixture();try {
+    db.exec('DELETE FROM usage_raw; DELETE FROM usage_hourly');const hour=now-40*D;
+    db.prepare("INSERT INTO usage_hourly(hour,provider,model,project_id,thread_id,calls,fresh_in) VALUES (?,?,?,?,?,?,?)").run(hour,'claude-code','claude-sonnet-5-5','proj_example','thr_a',1,1_000_000);
+    const card={...c,closedAt:null,outcome:null,statuses:[{status:'planning',from:iso(hour-D),to:null}],sessions:[{threadId:'thr_a',role:'impl',spans:[{from:iso(hour),to:iso(hour+3_600_000)}]}],prs:[],reviews:[]};
+    const managers=[{trackerId:'tracker',threadId:'thr_a',from:iso(hour+1_800_000),to:null}];
+    const source=sdk({callRpc:async({method}:{method:string})=>method==='listProjects'?{projects:[project]}:{cards:[card,{...card,key:'EXA-2'}],managers,nextCursor:null}});
+    const r=await economics(db,source,{projectId:'tracker',from:iso(hour),to:iso(hour+3_600_000)},settings);
+    expect(r.current.projectSpend?.usd).toBe(2);expect(r.current.directSpend?.usd).toBe(1);expect(r.current.coordination?.usd).toBe(0);
+    expect(r.current.roles.find(x=>x.role==='impl')?.total.usd).toBe(1);expect(r.current.roles.find(x=>x.role==='manager')?.total.usd).toBe(1);
+  }finally{db.close();}
+});
+
+
+it('excludes manager spend from rework in the past trend periods',async()=>{
+  const db=fixture();try {
+    db.exec('DELETE FROM usage_raw');
+    const moment=+new Date(2026,11,23,12), event=+new Date(2026,11,21,11), start=+new Date(2026,11,21,0);
+    db.prepare("INSERT INTO usage_raw(key,ts,thread_id,project_id,provider,model,fresh_in) VALUES (?,?,?,?,?,?,?)").run('trend',event,'thr_a','proj_example','claude-code','claude-sonnet-5-5',1_000_000);
+    const card={...c,closedAt:null,outcome:null,statuses:[{status:'planning',from:iso(start),to:null}],sessions:[{threadId:'thr_a',role:'impl',spans:[{from:iso(start),to:null}]}],reviews:[{kind:'code',verdict:'changes',at:iso(start)}],prs:[]};
+    const source=sdk({callRpc:async({method}:{method:string})=>method==='listProjects'?{projects:[project]}:{cards:[card],managers:[{trackerId:'tracker',threadId:'thr_a',from:iso(start),to:null}],nextCursor:null}});
+    const r=await trend(db,source,{projectId:'tracker',range:'day',to:iso(moment)},settings);
+    expect(r.periods[0].quality.rework?.usd).toBe(0);
+  }finally{db.close();}
 });

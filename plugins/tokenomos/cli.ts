@@ -19,7 +19,7 @@ export function registerCli(bb: BbPluginApi, api: Pick<ReturnType<typeof registe
       const input=deliveryInput.parse({projectId:i.options.project,from:i.options.from,to:i.options.to});
       const result=await api.deliveryExport(input);
       await mkdir(out);
-      for(const [name,rows] of Object.entries({cards:result.cards,sessions:result.sessions,prs:result.prs,spend:result.spend})) {
+      for(const [name,rows] of Object.entries({cards:result.cards,sessions:result.sessions,managers:result.managers,prs:result.prs,spend:result.spend})) {
         const chunks:string[]=[];
         for(let n=0;n<rows.length;n+=200) { chunks.push(rows.slice(n,n+200).map(row=>JSON.stringify(row)+'\n').join('')); await new Promise<void>(resolve=>setImmediate(resolve)); }
         await writeFile(join(out,name+'.jsonl'),chunks.join(''));

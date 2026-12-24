@@ -1032,7 +1032,7 @@ describe.each(LANGS)('Unit economics (%s)', lang => {
     const stat=(value:number|null,samples=6,partial=false)=>({value,samples,partial,estimated:false});
     const cov={partial:false,reasons:[]};
     const mkrow=(key:string,usd:number,cycleMs:number,type='task')=>({key,title:'Example',type,closedAt:'2026-11-02T00:00:00.000Z',outcome:'done',reviewCount:2,directCost:cost(usd),cycleMs,cycleCoverage:cov,workMs:3600000,sessionCount:2,coverage:cov});
-    const period={from:'2026-11-01T00:00:00.000Z',to:'2026-11-04T00:00:00.000Z',available:true,coverage:{partial:true,reasons:['partial']},projectSpend:cost(20,1000,8000,500,{partial:true}),spendGroups:[{role:'check',total:cost(12),share:{value:.6,partial:false,estimated:false}},{role:'coordination',total:cost(8),share:{value:.4,partial:false,estimated:false}}],directSpend:cost(12),coordination:cost(8),doneCards:2,fullCostPerDoneCardUsd:10,fullCostCoverage:{...cov,estimated:false},medianDirectUsd:stat(4,2),medianCycleMs:stat(7200000,2),medianWorkMs:stat(3600000,2),medianPrUsd:stat(null,0),coordinationShare:{value:.4,partial:false,estimated:false},reworkShare:{value:.05,partial:false,estimated:false},cards:[mkrow('EXA-1',4,7200000),mkrow('EXA-2',8,3600000),mkrow('EXA-3',100,100,'epic')],prs:[],prCoverage:cov,roles:[{role:'impl',total:cost(9),share:{value:.45,partial:false,estimated:false},sessions:2,medianUsd:stat(1,2,true),p90Usd:stat(2),medianWorkMs:stat(120000),medianLifetimeMs:stat(240000),medianTokens:stat(12000000)}],quality:{firstApprovals:1,reviewed:2,withoutVerdict:0,firstApprovalFraction:.5,rework:cost(1),coverage:cov}};
+    const period={from:'2026-11-01T00:00:00.000Z',to:'2026-11-04T00:00:00.000Z',available:true,coverage:{partial:true,reasons:['partial']},projectSpend:cost(20,1000,8000,500,{partial:true}),spendGroups:['check','impl','review','lead','manager','other','coordination'].map(role=>({role,total:cost(2),share:{value:.1,partial:false,estimated:false}})),directSpend:cost(12),coordination:cost(8),doneCards:2,fullCostPerDoneCardUsd:10,fullCostCoverage:{...cov,estimated:false},medianDirectUsd:stat(4,2),medianCycleMs:stat(7200000,2),medianWorkMs:stat(3600000,2),medianPrUsd:stat(null,0),coordinationShare:{value:.4,partial:false,estimated:false},reworkShare:{value:.05,partial:false,estimated:false},cards:[mkrow('EXA-1',4,7200000),mkrow('EXA-2',8,3600000),mkrow('EXA-3',100,100,'epic')],prs:[],prCoverage:cov,roles:[{role:'impl',total:cost(9),share:{value:.45,partial:false,estimated:false},sessions:2,medianUsd:stat(1,2,true),p90Usd:stat(2),medianWorkMs:stat(120000),medianLifetimeMs:stat(240000),medianTokens:stat(12000000)}],quality:{firstApprovals:1,reviewed:2,withoutVerdict:0,firstApprovalFraction:.5,rework:cost(1),coverage:cov}};
     const {slot}=await page('week/provider',{'delivery.projects':()=>({projects:[{id:'tracker',name:'Example',linkedBbProjectId:'proj_example'}]}),'delivery.page':()=>({version:1,trackerId:'tracker',bbProjectId:'proj_example',sharedSpendPool:false,priceVersion:'1',current:period,previous:period,comparison:{full:0,direct:0,cycle:0,quality:0,closed:0,pr:null},differencesCoverage:{...cov,estimated:false},differences:{projectSpendUsd:0,directSpendUsd:0,coordinationUsd:0,doneCards:0,fullCostPerDoneCardUsd:0,firstApprovalFraction:0,reworkUsd:0}})},lang);
     fireEvent.mouseDown(slot.getByRole('tab',{name:'Unit economics'}),{button:0});
     const trigger=await slot.findByRole('combobox',{name:lang==='ru'?'Проект':'Project'});
@@ -1040,11 +1040,16 @@ describe.each(LANGS)('Unit economics (%s)', lang => {
     fireEvent.keyDown(await within(document.body).findByRole('option',{name:'Example'}),{key:'Enter'});
     await slot.findByText(lang==='ru'?'Данные неполные; фактические расходы могут быть больше.':'Data is incomplete; amounts may be lower than the actual cost.');
     expect(slot.getAllByText(lang==='ru'?'мало данных':'not enough data').length).toBeGreaterThan(0);
-    expect(slot.getByText(lang==='ru'?'Исполнитель':'Executor')).toBeTruthy();
+    expect(slot.getAllByText(lang==='ru'?'Исполнитель':'Executor').length).toBeGreaterThan(0);
     const chart=slot.getByTitle(lang==='ru'?'Проверка':'Checker');
     expect(chart.getAttribute('style')).toContain('light-dark');
     const coord=slot.getByTitle(lang==='ru'?'Координация':'Coordination');
     expect(coord.getAttribute('style')).toContain('light-dark');
+    for(const name of [lang==='ru'?'Менеджер':'Manager',lang==='ru'?'Остальные роли':'Other roles']) {
+      const segment=slot.getByTitle(name);
+      expect(segment.getAttribute('style')).toContain('light-dark');
+      expect(slot.getByText(name).querySelector('span')?.getAttribute('style')).toContain('light-dark');
+    }
     expect(trigger.parentElement).toBe(slot.getByRole('tab',{name:lang==='ru'?'Неделя':'Week'}).closest('div.flex.flex-wrap'));
 
     expect(slot.getByText(/12M/)).toBeTruthy();

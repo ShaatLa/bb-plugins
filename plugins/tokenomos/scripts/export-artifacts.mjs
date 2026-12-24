@@ -7,7 +7,7 @@ const file = resolve(root, 'delivery-contract.ts');
 const program = ts.createProgram([file], { strict: true, skipLibCheck: true, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler, target: ts.ScriptTarget.ES2022 });
 const checker = program.getTypeChecker();
 const source = program.getSourceFile(file);
-const names = ['ExportCard','ExportSession','ExportPr','ExportSpend','ExportManifest'];
+const names = ['ExportCard','ExportSession','ExportManager','ExportPr','ExportSpend','ExportManifest'];
 const printer = ts.createPrinter({ newLine: ts.NewLineKind.LineFeed });
 const declarations = names.map(name => {
   const node = source.statements.find(s => ts.isTypeAliasDeclaration(s) && s.name.text === name);

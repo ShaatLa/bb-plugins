@@ -4,8 +4,9 @@ import type { PluginBbSdk } from '@get-bb/plugin-sdk';
 import type { Cost, Range } from './contract.js';
 import { deliveryTurns, deliveryUsage, rangeBounds, shiftWindow } from './store/read.js';
 import { PRICE_TABLE_VERSION, type Overrides } from './pricing/price.js';
-import { cardSchema, historySchema, projectsSchema, periodSchema, trendPeriodSchema, deliveryInput } from './delivery-contract.js';
+import { cardSchema, managerSchema, historySchema, projectsSchema, periodSchema, trendPeriodSchema, deliveryInput } from './delivery-contract.js';
 type Card = z.infer<typeof cardSchema>;
+type Manager = z.infer<typeof managerSchema>;
 type Project = z.infer<typeof projectsSchema>['projects'][number];
 type Period = z.infer<typeof periodSchema>;
 type Options = { now:number; rawRetentionDays:number; rollupRetentionDays:number; overrides:Overrides; priceOverridesError?:string|null; recordedFrom?:number };
@@ -16,6 +17,12 @@ function add(a:Cost,b:Cost, weight=1) { if (weight <= 0) return; a.usd = b.usd =
 const ms = (s:string) => Date.parse(s);
 const overlap = (a:number,b:number,c:number,d:number) => Math.max(0,Math.min(b,d)-Math.max(a,c));
 const unique = (xs:string[]) => [...new Set(xs)];
+function covered(spans:{from:number;to:number}[],lo:number,hi:number) {
+  const ranges=spans.map(s=>({from:Math.max(lo,s.from),to:Math.min(hi,s.to)})).filter(s=>s.from<s.to).sort((a,b)=>a.from-b.from);
+  let length=0,end=-Infinity;
+  for(const s of ranges) { length+=Math.max(0,s.to-Math.max(s.from,end)); end=Math.max(end,s.to); }
+  return length;
+}
 const cov = (reasons:string[]) => ({ partial:reasons.length>0, reasons:unique(reasons) });
 function statOf(values:number[], partial:boolean, p90=false, estimated=false) { values.sort((a,b)=>a-b); const n=values.length, mid=Math.floor(n/2); return { value:n ? p90 ? values[Math.floor(.9*(n-1))] : n%2 ? values[mid] : (values[mid-1]+values[mid])/2 : null, samples:n, partial, estimated }; }
 function unavailable(from:number,to:number,reason:string):Period { return { from:new Date(from).toISOString(),to:new Date(to).toISOString(),available:false,coverage:cov([reason]),projectSpend:null,directSpend:null,coordination:null,doneCards:null,fullCostPerDoneCardUsd:null,fullCostCoverage:{...cov([reason]),estimated:false},medianDirectUsd:statOf([],true),medianCycleMs:statOf([],true),medianWorkMs:statOf([],true),medianPrUsd:statOf([],true),coordinationShare:{value:null,partial:true,estimated:false},reworkShare:{value:null,partial:true,estimated:false},spendGroups:[],cards:[],prs:[],prCoverage:cov([reason]),roles:[],quality:{ firstApprovals:null,reviewed:null,withoutVerdict:null,firstApprovalFraction:null,rework:null,coverage:cov([reason]) } }; }
@@ -24,20 +31,27 @@ type Unit = Awaited<ReturnType<typeof deliveryUsage>>['units'][number];
 type Turn = ReturnType<typeof deliveryTurns>[number];
 type Data = { usage: Awaited<ReturnType<typeof deliveryUsage>>; units: Map<string, Unit[]>; turns: Map<string, Turn[]> };
 const yieldLoop = () => new Promise<void>(resolve => setImmediate(resolve));
-async function loadData(db:Database, cards:Card[], bbProjectId:string, from:number,to:number,o:Options):Promise<Data> {
+async function loadData(db:Database, cards:Card[], managers:Manager[], bbProjectId:string, from:number,to:number,o:Options):Promise<Data> {
   const spans=cards.flatMap(c=>c.sessions.flatMap(s=>s.spans));
   const start=spans.reduce((min,s)=>Math.min(min,ms(s.from)),from);
   const usage=await deliveryUsage(db,bbProjectId,start,to,o);
   const units=new Map<string,Unit[]>(),turns=new Map<string,Turn[]>();
   let unitNo=0;
   for(const u of usage.units) { if(++unitNo%2000===0) await yieldLoop(); const rows=units.get(u.threadId)??[]; rows.push(u); units.set(u.threadId,rows); }
-  for(const t of deliveryTurns(db,unique(cards.flatMap(c=>c.sessions.map(s=>s.threadId))))) { const rows=turns.get(t.threadId)??[]; rows.push(t); turns.set(t.threadId,rows); }
+  for(const t of deliveryTurns(db,unique([...cards.flatMap(c=>c.sessions.map(s=>s.threadId)),...managers.flatMap(m=>m.threadId?[m.threadId]:[])]))) { const rows=turns.get(t.threadId)??[]; rows.push(t); turns.set(t.threadId,rows); }
   return {usage,units,turns};
 }
-async function period(cards:Card[], project:Project, from:number,to:number,o:Options,data:Data, capture?: { relevant: {c:Card; outcome:string|null}[] }):Promise<Period> {
+async function period(cards:Card[], managers:Manager[], project:Project, from:number,to:number,o:Options,data:Data, capture?: { relevant: {c:Card; outcome:string|null}[] }):Promise<Period> {
   const roles=roleSets(project), floor=floorOf(o);
   if (to <= floor) return unavailable(from,to,'retention_expired');
-  const allSpans=cards.flatMap(c=>c.sessions.flatMap(s=>s.spans.map(x=>({ card:c,threadId:s.threadId,role:s.role,from:ms(x.from),to:x.to===null?o.now:ms(x.to) }))));
+  const managerSpans=managers.flatMap(m=>m.threadId ? [{threadId:m.threadId,from:m.from===null?-Infinity:ms(m.from),to:m.to===null?o.now:ms(m.to)}] : []);
+  const allSpans=cards.flatMap(c=>c.sessions.flatMap(s=>s.spans.flatMap(x=>{
+    let parts=[{from:ms(x.from),to:x.to===null?o.now:ms(x.to)}];
+    for(const m of managerSpans.filter(m=>m.threadId===s.threadId)) parts=parts.flatMap(p=>m.to<=p.from||m.from>=p.to?[p]:[{from:p.from,to:Math.min(p.to,m.from)},{from:Math.max(p.from,m.to),to:p.to}].filter(y=>y.from<y.to));
+    return parts.map(p=>({card:c,threadId:s.threadId,role:s.role,...p}));
+  })));
+  const managerCard={gaps:[]} as unknown as Card;
+  const managerRoleSpans=managerSpans.map(m=>({card:managerCard,role:'manager' as string|null,...m}));
   const {usage,units:unitIndex,turns:turnIndex}=data;
   const baseReasons=usage.reasons.filter(r=>r!=='retention_expired'); if(from<floor) baseReasons.push('retention_expired');
   type S = typeof allSpans[number]; type U = typeof usage.units[number];
@@ -47,7 +61,7 @@ async function period(cards:Card[], project:Project, from:number,to:number,o:Opt
     for(const s of spans) if(only===undefined || only===s.threadId) { const list=grouped.get(s.threadId)??[]; list.push(s); grouped.set(s.threadId,list); }
     for(const [threadId,owned] of grouped) for(const unit of unitIndex.get(threadId)??[]) {
       if (!unit.hourly) { if(unit.from>=lo && unit.from<hi && owned.some(s=>s.from<=unit.from && unit.from<s.to)) { seen=true; add(result,unit.cost); } }
-      else { let length=0; for(const s of owned) length+=overlap(unit.from,unit.to,Math.max(lo,s.from),Math.min(hi,s.to)); const weight=Math.min(1,length/(unit.to-unit.from)); if(weight) { seen=true; add(result,unit.cost,weight); if(weight<1) result.estimated=true; } }
+      else { const length=covered(owned,Math.max(lo,unit.from),Math.min(hi,unit.to)); const weight=Math.min(1,length/(unit.to-unit.from)); if(weight) { seen=true; add(result,unit.cost,weight); if(weight<1) result.estimated=true; } }
     }
     return {cost:result,seen};
   }
@@ -64,11 +78,13 @@ async function period(cards:Card[], project:Project, from:number,to:number,o:Opt
     const inWindow=unit.hourly?overlap(unit.from,unit.to,from,to)/(unit.to-unit.from):Number(unit.from>=from&&unit.from<to);
     if(!inWindow) continue;
     const spans=spansByThread.get(unit.threadId)??[];
-    let owned=unit.hourly ? spans.reduce((n,s)=>n+overlap(unit.from,unit.to,Math.max(from,s.from),Math.min(to,s.to)),0)/(unit.to-unit.from) : Number(spans.some(s=>s.from<=unit.from&&unit.from<s.to));
-    owned=Math.min(inWindow,owned); add(projectSpend,unit.cost,inWindow); add(directSpend,unit.cost,owned); add(coordination,unit.cost,inWindow-owned);
+    let owned=unit.hourly ? covered(spans,Math.max(from,unit.from),Math.min(to,unit.to))/(unit.to-unit.from) : Number(spans.some(s=>s.from<=unit.from&&unit.from<s.to));
+    owned=Math.min(inWindow,owned);
+    const manager=unit.hourly ? Math.min(inWindow,covered(managerSpans.filter(m=>m.threadId===unit.threadId),Math.max(from,unit.from),Math.min(to,unit.to))/(unit.to-unit.from)) : Number(managerSpans.some(m=>m.threadId===unit.threadId&&m.from<=unit.from&&unit.from<m.to));
+    add(projectSpend,unit.cost,inWindow); add(directSpend,unit.cost,owned); add(coordination,unit.cost,Math.max(0,inWindow-owned-manager));
     if(unit.hourly && inWindow<1) projectSpend.estimated=true;
     if(unit.hourly && owned>0 && owned<1) directSpend.estimated=true;
-    if(unit.hourly && inWindow-owned>0 && inWindow-owned<1) coordination.estimated=true;
+    if(unit.hourly && inWindow-owned-manager>0 && inWindow-owned-manager<1) coordination.estimated=true;
   }
   const outcomes = cards.map(c=>{ const active=c.statuses.find(s=>ms(s.from)<to && (s.to===null||ms(s.to)>=to)); const status=active?.status??null; let close:number|null=null; if(status && roles.closed.includes(status)) { const index=c.statuses.indexOf(active!); let i=index; while(i>0 && c.statuses[i-1].status!==null && roles.closed.includes(c.statuses[i-1].status!)) i--; close= i>0 ? ms(c.statuses[i].from) : null; if(c.closedAt && ms(c.closedAt)<to && c.outcome && index===c.statuses.length-1) close=ms(c.closedAt); } const outcome=status && roles.closed.includes(status) ? status===roles.canceled?'canceled':'done' : null; return { c,close,outcome }; });
   const chosen=outcomes.filter(({c,close})=> (close!==null&&close>=from&&close<to) || c.statuses.some(s=>s.status!==null&&!roles.closed.includes(s.status)&&!roles.notStarted.includes(s.status)&&overlap(ms(s.from),s.to===null?to:ms(s.to),from,to)>0));
@@ -97,7 +113,7 @@ async function period(cards:Card[], project:Project, from:number,to:number,o:Opt
   const prs=new Map<string,{ repository:string;number:number;url:string;cost:Cost;split:boolean;partial:boolean }>(); let prPartial=false;
   for(const [index,{c,close}] of outcomes.entries()) { if(index%20===0) await yieldLoop(); const merged=c.prs.filter(p=>p.role==='delivers' && p.mergedAt!==null && ms(p.mergedAt)<to); const uncertain=c.gaps.includes('pr_state_unknown') && c.prs.some(p=>p.role==='delivers'); prPartial ||= uncertain && relevant.some(x=>x.c.key===c.key); const inPeriod=merged.filter(p=>ms(p.mergedAt!)>=from); if(!inPeriod.length) continue; const ss=(spansByCard.get(c.key)??[]).filter(s=>s.from<(close??to)), cost=spent(ss,close??to); cost.partial ||= uncertain||c.gaps.includes('session_times_incomplete')||usage.reasons.some(r=>r!=='retention_expired')||ss.some(s=>s.from<floor); if(!ss.length&&c.gaps.includes('session_times_incomplete')) cost.usd=null; for(const p of inPeriod) { const id=`${p.repository}\0${p.number}`, row=prs.get(id)??{repository:p.repository,number:p.number,url:p.url,cost:blank(),split:false,partial:false}; add(row.cost,cost,1/merged.length); row.split ||= merged.length>1; row.partial ||= cost.partial; prs.set(id,row); } }
   const roleGroups=new Map<string,Map<string,S[]>>();
-  for(const s of allSpans) {
+  for(const s of [...allSpans,...managerRoleSpans]) {
     if(overlap(s.from,s.to,from,to)<=0) continue;
     const role=s.role??'unknown', threads=roleGroups.get(role)??new Map<string,S[]>(), owned=threads.get(s.threadId)??[];
     owned.push(s); threads.set(s.threadId,owned); roleGroups.set(role,threads);
@@ -129,8 +145,10 @@ async function period(cards:Card[], project:Project, from:number,to:number,o:Opt
   const medianCycleMs=statOf(doneRows.flatMap(c=>c.cycleMs===null?[]:[c.cycleMs]),doneRows.some(c=>c.cycleCoverage.partial));
   const medianWorkMs=statOf(doneRows.flatMap(c=>c.workMs===null?[]:[c.workMs]),doneRows.some(c=>c.coverage.partial));
   const medianPrUsd=statOf([...prs.values()].flatMap(p=>p.cost.usd===null?[]:[p.cost.usd]),prPartial||[...prs.values()].some(p=>p.cost.partial||p.cost.usd===null),false,[...prs.values()].some(p=>p.cost.estimated));
-  const sortedRoles=rolesRows.filter(r=>r.role!=='unknown').sort((a,b)=>(b.total.usd??-1)-(a.total.usd??-1));
+  const managerRow=rolesRows.find(r=>r.role==='manager');
+  const sortedRoles=rolesRows.filter(r=>r.role!=='unknown'&&r.role!=='manager').sort((a,b)=>(b.total.usd??-1)-(a.total.usd??-1));
   const spendGroups=sortedRoles.slice(0,4).map(r=>({role:r.role,total:r.total,share:r.share}));
+  if(managerRow) spendGroups.push({role:managerRow.role,total:managerRow.total,share:managerRow.share});
   if(sortedRoles.length>4) {
     const other=blank(); for(const r of sortedRoles.slice(4)) add(other,r.total);
     spendGroups.push({role:'other',total:other,share:{value:projectSpend.usd&&other.usd!==null?other.usd/projectSpend.usd:null,partial:other.partial||projectSpend.partial,estimated:other.estimated||projectSpend.estimated}});
@@ -143,18 +161,18 @@ async function period(cards:Card[], project:Project, from:number,to:number,o:Opt
 async function history(sdk:PluginBbSdk,input:z.infer<typeof deliveryInput>,to:number) {
   const signal=AbortSignal.timeout(15_000); const list=await sdk.plugins.list({signal}); const wb=list.plugins.find(p=>p.id==='work-board'); if(!wb) throw Error('work_board_missing'); if(!wb.enabled) throw Error('work_board_disabled'); const match=/^(\d+)\.(\d+)\.(\d+)(?:$|\+)/.exec(wb.version); if(!match || Number(match[1])===0 && (Number(match[2])<257)) throw Error('work_board_outdated');
     const projects=projectsSchema.parse(await sdk.plugins.callRpc({pluginId:'work-board',method:'listProjects',input:{},outputSchema:projectsSchema,signal})).projects; const p=projects.find(p=>p.id===input.projectId); if(!p) throw Error('tracker_not_found'); if(!p.linkedBbProjectId) throw Error('project_link_missing'); const bbProjectId=p.linkedBbProjectId; const sharedSpendPool=projects.filter(x=>x.linkedBbProjectId===bbProjectId).length>1;
-    const cards:Card[]=[]; let cursor:string|undefined; const seen=new Set<string>(); do { const page=historySchema.parse(await sdk.plugins.callRpc({pluginId:'work-board',method:'deliveryHistory',input:{projectId:input.projectId,from:'1970-01-01T00:00:00.000Z',to:new Date(to).toISOString(),limit:200,...cursor?{cursor}:{}},outputSchema:historySchema,signal})); cards.push(...page.cards); if(page.nextCursor && seen.has(page.nextCursor)) throw Error('history_cursor_repeated'); cursor=page.nextCursor??undefined; if(cursor) seen.add(cursor); } while(cursor);
-  return {p,bbProjectId,sharedSpendPool,cards};
+    const cards:Card[]=[]; let managers:Manager[]=[]; let cursor:string|undefined; const seen=new Set<string>(); do { const page=historySchema.parse(await sdk.plugins.callRpc({pluginId:'work-board',method:'deliveryHistory',input:{projectId:input.projectId,from:'1970-01-01T00:00:00.000Z',to:new Date(to).toISOString(),limit:200,...cursor?{cursor}:{}},outputSchema:historySchema,signal})); cards.push(...page.cards); if(!cursor) managers=(page.managers??[]).filter(m=>m.trackerId===input.projectId); if(page.nextCursor && seen.has(page.nextCursor)) throw Error('history_cursor_repeated'); cursor=page.nextCursor??undefined; if(cursor) seen.add(cursor); } while(cursor);
+  return {p,bbProjectId,sharedSpendPool,cards,managers};
 }
 export async function economics(db:Database,sdk:PluginBbSdk,input:z.infer<typeof deliveryInput>,o:Options,earlier?:{from:number;to:number}) {
   const from=ms(input.from),to=ms(input.to); if(to>o.now) throw new Error('The reporting window must have elapsed');
   const {from:previousFrom,to:previousTo}=earlier??{from:from-(to-from),to:from}, currentEmpty=(reason:string)=>unavailable(from,to,reason), previousEmpty=(reason:string)=>unavailable(previousFrom,previousTo,reason);
   let current:Period,previous:Period,bbProjectId:string|null=null,sharedSpendPool:boolean|null=null;
-  try { const resolved=await history(sdk,input,to); const {p,cards}=resolved; bbProjectId=resolved.bbProjectId; sharedSpendPool=resolved.sharedSpendPool;
+  try { const resolved=await history(sdk,input,to); const {p,cards,managers}=resolved; bbProjectId=resolved.bbProjectId; sharedSpendPool=resolved.sharedSpendPool;
     let data:Data|undefined;
-    try { data=await loadData(db,cards,bbProjectId,previousFrom,to,o); } catch { /* Retry each window independently. */ }
-    try { current=await period(cards,p,from,to,o,data??await loadData(db,cards,bbProjectId,from,to,o)); } catch { current=currentEmpty('usage_read_failed'); }
-    try { previous=await period(cards,p,previousFrom,previousTo,o,data??await loadData(db,cards,bbProjectId,previousFrom,previousTo,o)); } catch { previous=previousEmpty('usage_read_failed'); }
+    try { data=await loadData(db,cards,managers,bbProjectId,previousFrom,to,o); } catch { /* Retry each window independently. */ }
+    try { current=await period(cards,managers,p,from,to,o,data??await loadData(db,cards,managers,bbProjectId,from,to,o)); } catch { current=currentEmpty('usage_read_failed'); }
+    try { previous=await period(cards,managers,p,previousFrom,previousTo,o,data??await loadData(db,cards,managers,bbProjectId,previousFrom,previousTo,o)); } catch { previous=previousEmpty('usage_read_failed'); }
   } catch(e) { const reason=e instanceof Error && /^(work_board_|tracker_not_found|project_link_missing|history_cursor_repeated)/.test(e.message)?e.message:'work_board_incompatible_or_history_failed'; current=currentEmpty(reason);previous=previousEmpty(reason); }
   const diff=(a:number|null|undefined,b:number|null|undefined)=>a==null||b==null?null:a-b;
   const change=(a:number|null,b:number|null)=>a===null||b===null||b===0?null:(a-b)/b;
@@ -168,10 +186,10 @@ export async function trend(db:Database,sdk:PluginBbSdk,input:{projectId:string;
   const current=rangeBounds(input.range,to), floor=floorOf(o), windows:{from:number;to:number}[]=[];
   for(let k=2;k<=7;k++) { const past=shiftWindow(current,input.range,k); if(past.to<=floor) break; windows.push(past); }
   if(!windows.length) return {periods:[]};
-  const {p,bbProjectId,cards}=await history(sdk,{projectId:input.projectId,from:input.to,to:input.to},to);
-  const data=await loadData(db,cards,bbProjectId,windows.at(-1)!.from,windows[0]!.to,o);
+  const {p,bbProjectId,cards,managers}=await history(sdk,{projectId:input.projectId,from:input.to,to:input.to},to);
+  const data=await loadData(db,cards,managers,bbProjectId,windows.at(-1)!.from,windows[0]!.to,o);
   const periods=[];
-  for(const past of windows) { const full=await period(cards,p,past.from,past.to,o,data); periods.push(trendPeriodSchema.parse({...full,prCount:full.prs.length})); }
+  for(const past of windows) { const full=await period(cards,managers,p,past.from,past.to,o,data); periods.push(trendPeriodSchema.parse({...full,prCount:full.prs.length})); }
   return {periods};
 }
 
@@ -179,10 +197,10 @@ export async function trend(db:Database,sdk:PluginBbSdk,input:{projectId:string;
 export async function exportDelivery(db:Database,sdk:PluginBbSdk,input:z.infer<typeof deliveryInput>,o:Options) {
   const from=ms(input.from), to=ms(input.to);
   if(to>o.now) throw new Error('The reporting window must have elapsed');
-  const {p,bbProjectId,sharedSpendPool,cards}=await history(sdk,input,to);
-  const data=await loadData(db,cards,bbProjectId,from,to,o);
+  const {p,bbProjectId,sharedSpendPool,cards,managers}=await history(sdk,input,to);
+  const data=await loadData(db,cards,managers,bbProjectId,from,to,o);
   const capture:{relevant:{c:Card;outcome:string|null}[]}={relevant:[]};
-  const report=await period(cards,p,from,to,o,data,capture);
+  const report=await period(cards,managers,p,from,to,o,data,capture);
   if(!report.available) throw new Error(report.coverage.reasons.join(', '));
   const reportCards=new Map(report.cards.map(c=>[c.key,c]));
   const cardRows=capture.relevant.map(({c,outcome})=>({key:c.key,type:c.type,outcome,gaps:c.gaps,reviews:c.reviews.filter(r=>ms(r.at)<to),economics:reportCards.has(c.key) ? (({title:_title,...row})=>row)(reportCards.get(c.key)!) : null}));
@@ -203,5 +221,5 @@ export async function exportDelivery(db:Database,sdk:PluginBbSdk,input:z.infer<t
     const cost:Cost={...u.cost,usd:u.cost.usd===null?null:u.cost.usd*weight,tokens:{freshIn:u.cost.tokens.freshIn*weight,cacheRead:u.cost.tokens.cacheRead*weight,cacheWrite:u.cost.tokens.cacheWrite*weight,output:u.cost.tokens.output*weight},estimated:u.cost.estimated||weight<1};
     return [{threadId:u.threadId,from:a,to:b,hourly:u.hourly,cost}];
   });
-  return {manifest:{version:1 as const,trackerId:input.projectId,bbProjectId,sharedSpendPool,priceVersion:PRICE_TABLE_VERSION,from:report.from,to:report.to,coverage:report.coverage,prCoverage:report.prCoverage},cards:cardRows,sessions,prs,spend};
+  return {manifest:{version:1 as const,trackerId:input.projectId,bbProjectId,sharedSpendPool,priceVersion:PRICE_TABLE_VERSION,from:report.from,to:report.to,coverage:report.coverage,prCoverage:report.prCoverage},cards:cardRows,sessions,managers,prs,spend};
 }
