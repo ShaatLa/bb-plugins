@@ -33,7 +33,23 @@ const deliveryCard = z.object({
       version: z.number().int().optional(),
     }),
   ),
-  prs: z.array(z.object({ repository: z.string(), number: z.number().int(), url: z.string(), role: z.string(), state: z.string().nullable(), mergedAt: z.string().nullable() })),
+  prs: z.array(
+    z.object({
+      repository: z.string(),
+      number: z.number().int(),
+      url: z.string(),
+      role: z.string(),
+      state: z.string().nullable(),
+      mergedAt: z.string().nullable(),
+      /** When the PR was opened, and its size; null when not known, absent from an older Work Board. */
+      openedAt: z.string().nullable().optional(),
+      additions: z.number().int().nullable().optional(),
+      deletions: z.number().int().nullable().optional(),
+      changedFiles: z.number().int().nullable().optional(),
+    }),
+  ),
+  /** Recorded pauses, oldest first; they may overlap, `to` is null while one runs. Absent from an older Work Board. */
+  pauses: z.array(z.object({ reason: z.enum(["owner_question", "manual", "other"]), from: z.string(), to: z.string().nullable() })).optional(),
   /** Codes of what is missing; new codes may appear. */
   gaps: z.array(z.string()),
 });

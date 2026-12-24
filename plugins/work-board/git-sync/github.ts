@@ -34,6 +34,13 @@ const pull = z.object({
     repo: z.object({ full_name: z.string(), id: z.number(), default_branch: z.string().optional() }),
   }),
 });
+// Only the single-PR response carries these, so the list and the CI wait read `pull`.
+const pullDetail = pull.extend({
+  created_at: z.string().optional(),
+  additions: z.number().int().nonnegative().optional(),
+  deletions: z.number().int().nonnegative().optional(),
+  changed_files: z.number().int().nonnegative().optional(),
+});
 const workflowRun = z.object({
   id: z.number(),
   workflow_id: z.number(),
@@ -85,7 +92,8 @@ const MEMORY_CACHE_BYTES = 8 * 1024 * 1024;
 const CACHE_VARY = new Set(["x-github-otp", "accept", "accept-encoding", "authorization", "cookie", "user-agent", "x-github-api-version", "x-requested-with"]);
 
 const persistableResponses: readonly [RegExp, z.ZodType][] = [
-  [/^\/repos\/[^/]+\/[^/]+\/pulls\/\d+$/, pull],
+  // With the open time and size: a body saved without them is read again, or a 304 would keep them unknown.
+  [/^\/repos\/[^/]+\/[^/]+\/pulls\/\d+$/, pullDetail.required({ created_at: true, additions: true, deletions: true, changed_files: true })],
   [/^\/repos\/[^/]+\/[^/]+\/pulls$/, z.array(pull)],
   // With the suite, which keeps same-named checks of separate runs apart.
   [/^\/repos\/[^/]+\/[^/]+\/commits\/[a-f0-9]{40}\/check-runs$/i, z.object({ check_runs: z.array(rawCheckRun.required({ check_suite: true })) })],
@@ -755,7 +763,7 @@ export function createGithubClient(options: {
     config: GitSyncConfig,
     previous?: PrSnapshot | null,
   ): Promise<PrSnapshot> {
-    const pr = pull.parse(
+    const pr = pullDetail.parse(
       await request(`/repos/${repository}/pulls/${number}`),
     );
     const repo = pr.base.repo.full_name;
@@ -937,6 +945,10 @@ export function createGithubClient(options: {
       baseSha: pr.base.sha,
       mergeSha: pr.merged_at ? pr.merge_commit_sha : null,
       mergedAt: pr.merged_at ?? null,
+      openedAt: pr.created_at,
+      additions: pr.additions,
+      deletions: pr.deletions,
+      changedFiles: pr.changed_files,
       baseBranch: pr.base.ref,
       updatedAt: pr.updated_at,
       observedAt: new Date().toISOString(),

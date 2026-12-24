@@ -3,7 +3,9 @@ import type { z } from "zod";
 import { ownedSpans } from "../costs";
 import type { TasksStore } from "../db";
 import type { Project } from "../db/types";
+import { pauseReason } from "../pause/reason";
 import type { publicRpcContract } from "../shared/public";
+import type { PrSnapshot } from "../shared/git-sync";
 import { isClosed, isClosedAsDone, resolveRoles } from "../shared/status-roles";
 import { DEFAULT_TASK_STATUSES, statusLabel } from "../shared/statuses";
 import { effectiveInProgressStatus } from "../shared/workflow-policy";
@@ -14,6 +16,7 @@ type Input = z.output<(typeof publicRpcContract)["deliveryHistory"]["input"]>;
 type Output = z.output<(typeof publicRpcContract)["deliveryHistory"]["output"]>;
 type Card = Output["cards"][number];
 type Review = Card["reviews"][number];
+type Pause = NonNullable<Card["pauses"]>[number];
 
 const DEFAULT_LIMIT = 100;
 const PLAN_VERDICT = /^Plan v(\d+):? (approved|changes requested) by /;
@@ -138,7 +141,7 @@ function group<T>(rows: T[], key: (row: T) => string): Map<string, T[]> {
 
 const iso = (at: number) => new Date(at).toISOString();
 
-/** Cards of the page, with their sessions, reviews and PRs. */
+/** Cards of the page, with their sessions, reviews, PRs and pauses. */
 function details(db: Db, page: History[]): Card[] {
   const ids = JSON.stringify(page.map(({ card }) => card.id));
   const onPage = "IN (SELECT value FROM json_each(?))";
@@ -180,6 +183,14 @@ function details(db: Db, page: History[]): Card[] {
      WHERE l.task_id ${onPage} ORDER BY l.task_id, l.identity`,
   ).all(ids), (row) => row.task_id);
 
+  const ended = db.prepare<[string], { task_id: string } & Pause>(
+    `SELECT task_id, reason, started_at AS "from", ended_at AS "to" FROM task_pause_spans WHERE task_id ${onPage}`,
+  ).all(ids);
+  const running = db.prepare<[string], { task_id: string; signal: string; reason: string; started_at: string }>(
+    `SELECT task_id, signal, reason, started_at FROM task_pauses WHERE applied = 1 AND task_id ${onPage}`,
+  ).all(ids).map((row) => ({ task_id: row.task_id, reason: pauseReason(row.signal, row.reason), from: row.started_at, to: null }));
+  const pausesByTask = group([...ended, ...running].sort((a, b) => a.from.localeCompare(b.from) || a.reason.localeCompare(b.reason)), (row) => row.task_id);
+
   return page.map(({ card, project, segments, startedAt, closedAt, gaps }) => {
     const spansByThread = group(spansByTask.get(card.id) ?? [], (span) => span.threadId);
     const known = roles.get(card.id);
@@ -195,9 +206,10 @@ function details(db: Db, page: History[]): Card[] {
     const prs = (prsByTask.get(card.id) ?? []).flatMap((row) => {
       const link = JSON.parse(row.link) as { repository: string; number: number; url: string; role?: string; excluded?: boolean };
       if (link.excluded) return [];
-      const snapshot = row.snapshot === null ? null : (JSON.parse(row.snapshot) as { state?: string; mergedAt?: string | null });
+      const snapshot = row.snapshot === null ? null : (JSON.parse(row.snapshot) as Partial<PrSnapshot>);
       if (!snapshot || row.error !== null) gaps.add("pr_state_unknown");
-      return [{ repository: link.repository, number: link.number, url: link.url, role: link.role ?? "related", state: snapshot?.state ?? null, mergedAt: snapshot?.mergedAt ?? null }];
+      return [{ repository: link.repository, number: link.number, url: link.url, role: link.role ?? "related", state: snapshot?.state ?? null, mergedAt: snapshot?.mergedAt ?? null,
+        openedAt: snapshot?.openedAt ?? null, additions: snapshot?.additions ?? null, deletions: snapshot?.deletions ?? null, changedFiles: snapshot?.changedFiles ?? null }];
     });
     return {
       key: card.key,
@@ -213,6 +225,7 @@ function details(db: Db, page: History[]): Card[] {
       sessions,
       reviews: (reviewsByTask.get(card.id) ?? []).map((row) => row.review),
       prs,
+      pauses: (pausesByTask.get(card.id) ?? []).map(({ reason, from, to }) => ({ reason, from, to })),
       gaps: [...gaps],
     };
   });

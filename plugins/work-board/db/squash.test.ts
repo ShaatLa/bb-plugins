@@ -4,7 +4,7 @@ import Database from "better-sqlite3";
 import { describe, expect, it } from "vitest";
 import { BASELINE_SQL, BASELINE_VERSION } from "./baseline";
 import { createStore } from "../api";
-import { deliveryHistoryTables, initializeTasksSchema, MIGRATIONS } from "./schema";
+import { deliveryHistoryTables, initializeTasksSchema, MIGRATIONS, pauseSpansTable } from "./schema";
 
 const open = (db: Database.Database) => initializeTasksSchema(db as never);
 const versions = (db: Database.Database) => db.prepare("SELECT * FROM schema_version ORDER BY version").all();
@@ -96,6 +96,44 @@ describe("squashed schema", () => {
       }
       fresh.close();
     } finally { migrations.pop(); existing.close(); }
+  });
+
+  it("copies the ended pauses of the journal into lasting spans, once", () => {
+    const db = new Database(":memory:");
+    const migrations = MIGRATIONS as Array<(typeof MIGRATIONS)[number]>;
+    const later = migrations.splice(migrations.indexOf(pauseSpansTable));
+    try { open(db); } finally { migrations.push(...later); }
+    db.pragma("foreign_keys = OFF");
+    db.prepare("INSERT INTO projects(id,name,prefix,color,created_at) VALUES ('p','Example','EXA','blue','t')").run();
+    db.prepare("INSERT INTO tasks(id,project_id,number,title,status,priority,position,created_at,updated_at) VALUES ('card','p',1,'Work','todo','none',1,'t','t')").run();
+    db.pragma("foreign_keys = ON");
+    const log = (event: "start" | "end", at: string, signal: string, more: { thread?: string; detail?: string; applied?: number; started?: string; task?: string } = {}) =>
+      db.prepare("INSERT INTO pause_log(project_id,task_id,at,event,signal,signal_thread_id,detail,applied,pause_started_at) VALUES ('p',?,?,?,?,?,?,?,?)")
+        .run(more.task ?? "card", at, event, signal, more.thread ?? null, more.detail ?? null, more.applied ?? 1, more.started ?? null);
+    log("start", "01", "manual");
+    log("end", "02", "manual", { thread: "owner", started: "01" });
+    log("start", "03", "manual");
+    log("end", "04", "manual", { thread: "owner" });
+    log("start", "05", "background", { thread: "thr_a" });
+    log("start", "06", "background", { thread: "thr_b" });
+    log("end", "07", "background", { thread: "thr_a" });
+    log("end", "08", "background", { thread: "thr_b" });
+    log("start", "09", "owner_question", { thread: "system", detail: "waiting on owner question q_example" });
+    log("end", "10", "owner_question", { thread: "system", detail: "waiting on owner question q_example" });
+    log("start", "11", "owner_question", { thread: "system", detail: "waiting on Oracle question q_other" });
+    log("end", "12", "owner_question", { thread: "system", detail: "waiting on Oracle question q_other" });
+    log("start", "13", "held", { thread: "system", applied: 0 });
+    log("end", "14", "held", { thread: "system", applied: 0 });
+    log("end", "15", "held", { thread: "system" });
+    log("start", "16", "held", { thread: "system", task: "gone" });
+    log("end", "17", "held", { thread: "system", task: "gone" });
+    log("start", "18", "background", { thread: "thr_a" });
+
+    open(db); open(db);
+    expect(db.prepare("SELECT task_id, reason, started_at, ended_at FROM task_pause_spans ORDER BY started_at").all()).toEqual(
+      [["manual", "01", "02"], ["manual", "03", "04"], ["other", "05", "07"], ["other", "06", "08"], ["owner_question", "09", "10"], ["other", "11", "12"]]
+        .map(([reason, started_at, ended_at]) => ({ task_id: "card", reason, started_at, ended_at })));
+    db.close();
   });
 
   it("rolls back the baseline when initialization fails", () => {

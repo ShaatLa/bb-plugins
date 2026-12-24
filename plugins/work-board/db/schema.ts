@@ -1,6 +1,7 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { BASELINE_SQL, BASELINE_VERSION } from "./baseline";
 import { resolveRoles } from "../shared/status-roles";
+import { pauseReason } from "../pause/reason";
 import { randomUUID } from "node:crypto";
 
 type PluginDatabase = ReturnType<BbPluginApi["storage"]["database"]>;
@@ -111,6 +112,29 @@ function moveManagerHistory(db: PluginDatabase): void {
       : row.manager === null ? [] : [{ thread: row.manager, candidates: null, from: null, to: null }];
     for (const { thread, candidates, from, to } of stretches)
       insert.run(row.tracker_id, thread, candidates && JSON.stringify(candidates), from, to);
+  }
+}
+
+/** Lasting pause spans. `pause_log` is cleaned after 90 days, so the ended pauses it still holds are copied once. */
+export function pauseSpansTable(db: PluginDatabase): void {
+  db.exec(`CREATE TABLE task_pause_spans (
+      task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      reason TEXT NOT NULL CHECK (reason IN ('owner_question','manual','other')),
+      started_at TEXT NOT NULL,
+      ended_at TEXT NOT NULL
+    );
+    CREATE INDEX idx_task_pause_spans_task ON task_pause_spans(task_id, started_at);`);
+  const rows = db.prepare<[], { task_id: string; at: string; event: string; signal: string; signal_thread_id: string | null; detail: string | null; pause_started_at: string | null }>(
+    "SELECT task_id,at,event,signal,signal_thread_id,detail,pause_started_at FROM pause_log WHERE event IN ('start','end') AND applied IS NOT 0 AND task_id IN (SELECT id FROM tasks) ORDER BY id").all();
+  const add = db.prepare<[string, string, string, string]>("INSERT INTO task_pause_spans(task_id,reason,started_at,ended_at) VALUES (?,?,?,?)");
+  const started = new Map<string, string>();
+  for (const row of rows) {
+    // A manual start row names no signal thread.
+    const key = JSON.stringify([row.task_id, row.signal, row.signal === "manual" ? null : row.signal_thread_id]);
+    if (row.event === "start") { started.set(key, row.at); continue; }
+    const start = row.pause_started_at ?? started.get(key);
+    started.delete(key);
+    if (start !== undefined) add.run(row.task_id, pauseReason(row.signal, row.detail), start, row.at);
   }
 }
 
@@ -279,6 +303,7 @@ export const MIGRATIONS: readonly Migration[] = [
      UPDATE oracle_routes SET state = 'released', reason = 'settings_changed', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
        WHERE tracker_id = NEW.tracker_id AND state <> 'released';
    END;`,
+  pauseSpansTable,
 ];
 
 /** Initialize a fresh database or open one already upgraded through 0.229.1. */

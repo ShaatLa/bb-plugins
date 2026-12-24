@@ -11,6 +11,7 @@ import { resumedBody } from "./auto-comments";
 import { getLimit, recordAudit } from "../active-limit/store";
 import { computeOccupancy, type OccupancyOptions, type WorkFacts } from "../active-limit/occupancy";
 import { forgetReturn, recordReturn, returnReason, type ReturnKind } from "./returners";
+import { pauseReason } from "./reason";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 export type PauseEndReason = "resume" | "status_change" | "turn_started" | "takeover" | "signal_cleared" | "expired" | "replaced" | "mode_change";
@@ -97,6 +98,8 @@ export function endPauses(db: Database, taskId: string, reason: PauseEndReason, 
   for (const row of rows) {
     const { reason: why, actor: by } = filter?.each?.get(row.id) ?? { reason, actor };
     db.prepare<[string]>("DELETE FROM task_pauses WHERE id=?").run(row.id);
+    // Kept for good: `pause_log` is cleaned after 90 days. A pause that was only logged held nothing.
+    if (row.applied) db.prepare<[string, string, string, string]>("INSERT INTO task_pause_spans(task_id,reason,started_at,ended_at) VALUES (?,?,?,?)").run(taskId, pauseReason(row.signal, row.reason), row.started_at, at);
     if (row.signal === "background" && why !== "signal_cleared" && why !== "mode_change") {
       const release = why === "turn_started" || why === "status_change" ? "idle" : "cleared";
       db.prepare<[string, string, string]>("INSERT INTO pause_latches(task_id, thread_id, release_on) VALUES (?, ?, ?) ON CONFLICT(task_id, thread_id) DO UPDATE SET release_on=excluded.release_on").run(taskId, row.thread_id, release);

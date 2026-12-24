@@ -6,8 +6,11 @@ import { captureProject, restoreProject } from "../archive/storage";
 import { assignManager } from "../attention/manager-claim";
 import { closureFixture } from "../closure/fixture";
 import { taskCostSpans } from "../costs";
+import { endPauses, startManualPause, startSignalPause } from "../pause/store";
+import { samplePauses } from "../pause/sample";
 import { createPlanStore } from "../plans/store";
 import type { PlanAuthor } from "../shared/contract";
+import { publicRpcContract } from "../shared/public";
 import { DEFAULT_TASK_STATUSES } from "../shared/statuses";
 import { deliveryHistory } from ".";
 
@@ -127,7 +130,8 @@ describe("delivery history", () => {
         { kind: "code", verdict: "changes", at: t(11, 13), threadId: "thr_review", head: "a".repeat(40) },
         { kind: "code", verdict: "approve", at: t(11, 15), threadId: "thr_review", head: "a".repeat(40) },
       ],
-      prs: [{ repository: "owner/repo", number: 7, url: "https://github.com/owner/repo/pull/7", role: "delivers", state: "merged", mergedAt: t(11, 16) }],
+      prs: [{ repository: "owner/repo", number: 7, url: "https://github.com/owner/repo/pull/7", role: "delivers", state: "merged", mergedAt: t(11, 16), openedAt: null, additions: null, deletions: null, changedFiles: null }],
+      pauses: [],
       gaps: ["initial_status_unknown"],
     });
   });
@@ -543,6 +547,77 @@ describe("delivery history", () => {
     const card = await f.one(task.id);
     expect(card.prs.map((pr) => [pr.number, pr.state])).toEqual([[1, null], [3, "open"]]);
     expect(card.gaps).toEqual(["pr_state_unknown"]);
+  });
+
+  it("returns a PR's open time and size, and null while they are not known", async () => {
+    const f = setup();
+    at(t(11));
+    const task = f.card("in_progress");
+    f.pr(task.id, 1, { state: "open", mergedAt: null, openedAt: t(10), additions: 12, deletions: 0, changedFiles: 3 });
+    // Saved before the fields were read.
+    f.pr(task.id, 2, { state: "merged", mergedAt: t(11) });
+    f.pr(task.id, 3, null);
+
+    expect((await f.one(task.id)).prs.map((pr) => [pr.number, pr.openedAt, pr.additions, pr.deletions, pr.changedFiles])).toEqual([
+      [1, t(10), 12, 0, 3],
+      [2, null, null, null, null],
+      [3, null, null, null, null],
+    ]);
+  });
+
+  it("returns each pause with its reason, while it runs and after it ends", async () => {
+    const f = setup();
+    at(t(11, 8));
+    const task = f.card("in_progress");
+    const quiet = f.card("in_progress");
+    const signal = (kind: "background" | "held" | "owner_question", reason: string, hour: number, applied = true) => {
+      at(t(11, hour));
+      f.db.transaction(() => startSignalPause(f.db, task.id, kind, `thr_${hour}`, reason, applied))();
+    };
+    at(t(11, 9));
+    startManualPause(f.db, task.id, "Lunch", 24 * 3_600_000, "owner");
+    signal("owner_question", "waiting on owner question q_example", 10);
+    signal("owner_question", "waiting on Oracle question q_other", 11);
+    signal("background", "background work", 12);
+    signal("held", "waiting on EXA-9", 13);
+    // Only logged: it never paused the card.
+    signal("held", "waiting on EXA-8", 14, false);
+    const pauses = (to: string | null) => [
+      { reason: "manual", from: t(11, 9), to },
+      { reason: "owner_question", from: t(11, 10), to },
+      { reason: "other", from: t(11, 11), to },
+      { reason: "other", from: t(11, 12), to },
+      { reason: "other", from: t(11, 13), to },
+    ];
+
+    expect((await f.one(task.id)).pauses).toEqual(pauses(null));
+    at(t(11, 15));
+    f.db.transaction(() => {
+      for (const kind of ["manual", "owner_question", "background", "held"]) endPauses(f.db, task.id, "resume", "owner", { signal: kind });
+    })();
+    expect((await f.one(task.id)).pauses).toEqual(pauses(t(11, 15)));
+    expect((await f.one(quiet.id)).pauses).toEqual([]);
+  });
+
+  it("keeps a pause after the pause journal is cleaned", async () => {
+    const f = setup();
+    at(t(11, 9));
+    const task = f.card("in_progress");
+    startManualPause(f.db, task.id, "Lunch", 3_600_000, "owner");
+    at(t(11, 10));
+    f.db.transaction(() => endPauses(f.db, task.id, "resume", "owner"))();
+    // 91 days later.
+    at("2027-01-10T12:00:00.000Z");
+    samplePauses(f.bb);
+
+    expect(f.db.prepare("SELECT count(*) AS n FROM pause_log WHERE task_id = ?").get(task.id)).toEqual({ n: 0 });
+    expect((await f.one(task.id)).pauses).toEqual([{ reason: "manual", from: t(11, 9), to: t(11, 10) }]);
+  });
+
+  it("describes a reply of an older Work Board, without pauses and PR size", () => {
+    const card = { key: "EXA-1", title: "Work", type: "task", epicKey: null, archived: false, createdAt: t(11), startedAt: null, closedAt: null, outcome: null, statuses: [], sessions: [], reviews: [], gaps: [],
+      prs: [{ repository: "owner/repo", number: 1, url: "https://github.com/owner/repo/pull/1", role: "delivers", state: "open", mergedAt: null }] };
+    expect(publicRpcContract.deliveryHistory.output.shape.cards.parse([card])).toEqual([card]);
   });
 
   it("splits one session's time between cards without overlap, across projects and pages", async () => {

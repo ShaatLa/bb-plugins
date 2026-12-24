@@ -2,6 +2,7 @@ import { createFakePluginHost, makeMessageDispatchHookContext, makeThreadRespons
 import { expect, it } from "vitest";
 import { createStore, registerTasksApi } from "../api";
 import { registerDispatchGate } from "../attention/dispatch-gate";
+import { pauseReason } from "./reason";
 import { setPauseMode } from "./store";
 import { sweepPauseSignals } from "./signals";
 
@@ -205,5 +206,27 @@ it("ends the owner-question pause in the last answer transaction", async () => {
   expect((await harness.callRpc("listPauses", { taskId: task.id }) as { pauses: unknown[] }).pauses).toHaveLength(0);
   const logEntries = (await harness.callRpc("listPauseLog", { taskId: task.id, limit: 10 }) as { entries: Record<string, unknown>[] }).entries;
   expect(logEntries.find((entry) => entry.event === "end")).toMatchObject({ end_reason: "signal_cleared", thread_id: "system" });
+  await harness.dispose();
+});
+
+it("reads its own question pause as an Oracle wait or an owner wait", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+  const store = createStore(bb);
+  registerTasksApi(bb, store);
+  const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
+  const db = bb.storage.database();
+  setPauseMode(db, project.id, "on");
+  harness.sdk.stub("threads.list", async () => []);
+  const [oracle, owner] = ["oracle", "owner"].map((holder) => {
+    const task = store.tasks.createTask({ projectId: project.id, title: holder, status: "in_progress" });
+    const id = `q_${holder}`;
+    db.prepare("INSERT INTO task_questions(id,task_id,payload) VALUES (?,?,?)").run(id, task.id, JSON.stringify({ id, taskId: task.id, kind: "decision", state: "open", revision: 1, createdAt: new Date().toISOString() }));
+    if (holder === "oracle") db.prepare("INSERT INTO oracle_routes(question_id,task_id,tracker_id,bb_project_id,thread_id,generation,revision,state,updated_at) VALUES (?,?,?,'proj_example','thr_oracle',1,1,'pending','t')").run(id, task.id, project.id);
+    return task;
+  });
+  await sweepPauseSignals(bb);
+  const reasons = (taskId: string) => db.prepare<[string], { signal: string; reason: string }>("SELECT signal, reason FROM task_pauses WHERE task_id=?").all(taskId).map((row) => pauseReason(row.signal, row.reason));
+  expect(reasons(oracle!.id)).toEqual(["other"]);
+  expect(reasons(owner!.id)).toEqual(["owner_question"]);
   await harness.dispose();
 });

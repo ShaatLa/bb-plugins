@@ -316,6 +316,10 @@ function githubFixture(
     if (url.pathname.endsWith("/pulls/42"))
       value = {
         ...rawPull(),
+        created_at: "2026-10-24T12:00:00Z",
+        additions: 12,
+        deletions: 0,
+        changed_files: 3,
         head: { sha: options.headSha ?? a },
         base: { ...rawPull().base, sha: options.baseSha ?? a },
         ...(options.merged
@@ -454,6 +458,20 @@ function githubFixture(
     setMergedAt: (value: string) => { mergedAt = value; },
   };
 }
+it("reads a PR's open time and size without one more request", async () => {
+  const f = githubFixture();
+  const value = await f.client.snapshot("example/service", 42, gitSyncConfigSchema.parse({}));
+  expect(value).toMatchObject({ openedAt: "2026-10-24T12:00:00Z", additions: 12, deletions: 0, changedFiles: 3 });
+  expect(f.requests).toEqual([
+    "GET /repos/example/service/pulls/42",
+    "GET /repos/example/service/pulls/42/files?per_page=100&page=1",
+    `GET /repos/example/service/commits/${a}/check-runs?filter=latest&per_page=100&page=1`,
+    `GET /repos/example/service/commits/${a}/statuses?per_page=100&page=1`,
+    "GET /repos/example/service/branches/trunk/protection/required_status_checks",
+    "GET /repos/example/service/rules/branches/trunk?per_page=100&page=1",
+    "POST /graphql",
+  ]);
+});
 it("shares branch rule requests briefly per credential and refreshes them", async () => {
   vi.useFakeTimers();
   const f = githubFixture();

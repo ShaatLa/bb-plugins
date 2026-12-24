@@ -173,6 +173,11 @@ export const prSnapshotSchema = z
     baseSha: z.string().regex(/^[a-f0-9]{40}$/i).optional(),
     mergeSha: z.string().nullable(),
     mergedAt: z.string().nullable(),
+    // Open time and size; absent in a snapshot saved before 0.263.0, until the PR is read again.
+    openedAt: z.string().optional(),
+    additions: z.number().int().nonnegative().optional(),
+    deletions: z.number().int().nonnegative().optional(),
+    changedFiles: z.number().int().nonnegative().optional(),
     baseBranch: z.string(),
     updatedAt: z.string(),
     observedAt: z.iso.datetime({ precision: 3 }),

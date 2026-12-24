@@ -14,6 +14,7 @@ const repo = "example/service";
 const pull = (number = 1, title = "Change the sample") => ({
   number, title, body: "Markdown stays out of SQLite", node_id: `PR_${number}`, html_url: `https://github.com/${repo}/pull/${number}`,
   state: "closed", draft: false, merge_commit_sha: null, mergeable: true, mergeable_state: "clean", updated_at: "2026-10-25T12:00:00.000Z",
+  created_at: "2026-10-24T12:00:00.000Z", additions: 12, deletions: 3, changed_files: 2,
   head: { sha: SHA, ref: "topic" }, base: { ref: "main", sha: SHA, repo: { id: 1, full_name: repo } },
 });
 const githubVary = "Accept, Authorization, Cookie, X-GitHub-OTP, Accept-Encoding, Accept, X-Requested-With";
@@ -213,6 +214,31 @@ it.each([
     return new Response(null, { status: 304, headers: ok({}, '"v1"', extra).headers });
   }).workflowRunById(repo, 2);
   expect(rows()).toHaveLength(0);
+});
+
+it("never replays a pull body saved without the open time and size", async () => {
+  const { db, client } = fixture();
+  const config = gitSyncConfigSchema.parse({});
+  const pulls: (string | null)[] = [];
+  const fetcher: typeof fetch = async (target, init) => {
+    const path = new URL(String(target)).pathname;
+    if (path.endsWith("/pulls/1")) pulls.push(conditional(init));
+    if (conditional(init)) return new Response(null, { status: 304, headers: ok({}).headers });
+    if (path.endsWith("/pulls/1")) return ok(pull());
+    if (path.endsWith("check-runs")) return ok({ check_runs: [] });
+    if (path.endsWith("statuses")) return ok([]);
+    return new Response("Not found", { status: 404 });
+  };
+  const read = () => client(fetcher).snapshot(repo, 1, config);
+  await read();
+  // What a release that did not read these fields saved.
+  const { created_at, additions, deletions, changed_files, ...old } = pull();
+  expect(db.prepare("UPDATE github_rest_cache SET body = ? WHERE body LIKE '%PR_1%'").run(JSON.stringify(old)).changes).toBe(1);
+  pulls.length = 0;
+  expect(await read()).toMatchObject({ openedAt: created_at, additions, deletions, changedFiles: changed_files });
+  expect(pulls).toEqual([null]);
+  expect(await read()).toMatchObject({ openedAt: created_at, changedFiles: changed_files });
+  expect(pulls).toEqual([null, '"v1"']);
 });
 
 it("never revalidates a pull response saved without the default branch", async () => {
