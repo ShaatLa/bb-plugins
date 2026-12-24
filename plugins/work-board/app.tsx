@@ -6,8 +6,7 @@ import { TasksNavigationPanel } from "./shell/navigation-panel.js";
 import { KanbanGlyph, KANBAN_ICON } from "./shell/kanban-icon.js";
 import { PLAN_NAV_TAB, PLAN_THREAD_TAB } from "./views/plan/open.js";
 import { PlanTabPanel, ThreadPlanTabPanel } from "./views/plan/tab.js";
-import { PageTaskDetailTab, TASK_DETAIL_TAB, TaskDetailTab } from "./views/embed/task-tab.js";
-import { PAGE_CARD_TAB } from "./components/card-tab.js";
+import { TASK_DETAIL_TAB, TaskDetailTab } from "./views/embed/task-tab.js";
 import { useThreadPanelRegistration } from "./components/thread-panel-controller.js";
 import { TaskLinkMarker } from "./components/task-link-interceptor.js";
 import { TaskDirectiveCard } from "./views/embed/index.js";
@@ -47,7 +46,6 @@ export default definePluginApp((app) => {
   app.slots.experimental_tab({ ...PLAN_NAV_TAB, title: "Plan", icon: "FileText", component: PlanTabPanel, layout: "flush" });
   app.slots.experimental_tab({ ...PLAN_THREAD_TAB, title: "Plan", icon: "FileText", component: ThreadPlanTabPanel, layout: "flush" });
   app.slots.experimental_tab({ ...TASK_DETAIL_TAB, title: "Task", icon: "ListTodo", component: TaskDetailTab, layout: "flush" });
-  app.slots.experimental_tab({ ...PAGE_CARD_TAB, title: "Task", icon: "ListTodo", component: PageTaskDetailTab, layout: "flush" });
   app.slots.experimental_threadContextSegment({ id: "thread-panel-controller", title: "Work Board", group: "9_work-board", summary: () => null, useVisible: useThreadPanelRegistration });
   app.slots.experimental_messageMetadata({ id: "task-links", component: TaskLinkMarker });
   app.slots.messageDirective({ id: "task", component: TaskDirectiveCard });

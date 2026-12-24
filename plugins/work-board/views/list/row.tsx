@@ -2,7 +2,6 @@ import { useWaitingOnOwner } from "../../shell/task-statuses.js";
 import { CardStateLine, useCardState } from "../../components/card-state";
 import { PullRequestSummary, type PrSummary } from "../../components/pr-summary";
 import { memo, useState, type CSSProperties } from "react";
-import type { ClickKeys } from "../../components/card-tab.js";
 import type {
   Label,
   Project,
@@ -93,7 +92,7 @@ interface TaskRowProps {
   projects: readonly Project[];
   onEdit: EditFn;
   onMoveToProject: (task: Task, projectId: string) => void;
-  onOpen: (taskKey: string, click?: ClickKeys) => void;
+  onOpen: (taskKey: string) => void;
   pending: boolean;
   /** Longest visible key length, so the wide-layout key column fits every key. */
   keyChars?: number;
@@ -158,7 +157,7 @@ export const TaskRow = memo(function TaskRow({
           aria-label={`Open ${task.key}: ${task.title}`}
           title={!cardView.state && cardView.details.length ? cardView.details.join("\n") : undefined}
           data-state={isWaitingOnOwner ? "warning" : undefined}
-          onClick={(event) => onOpen(task.key, event)}
+          onClick={() => onOpen(task.key)}
           onKeyDown={(event) => {
             if (!isBareKey(event)) return;
             const key = event.key.toLowerCase();
@@ -197,7 +196,7 @@ export const TaskRow = memo(function TaskRow({
         </span>
         <span className="col-start-3 row-start-2 flex min-w-0 items-center gap-1.5 justify-self-end whitespace-nowrap text-xs text-subtle-foreground @max-md:justify-self-stretch @max-md:flex-wrap @max-md:justify-end @md:shrink-0">
           {/* First in the rail, so a narrow row keeps it on the key's line when the rest wraps. */}
-          <CardStateLine view={cardView} onClick={(event) => onOpen(task.key, event)} className="relative max-w-full @max-md:h-5 @md:max-w-56" />
+          <CardStateLine view={cardView} onClick={() => onOpen(task.key)} className="relative max-w-full @max-md:h-5 @md:max-w-56" />
           {task.type === "epic" ? (
             <span className={RAIL_CHIP_CLASS}>
               <Icon name="Zap" className="size-3" />

@@ -1053,8 +1053,6 @@ Create a project sequence with `bb work-board seq create registry_version --proj
 
 A task link or `::task` card in thread chat opens a task-only tab titled with its key in that thread's right panel. A plan link opens a separate `Plan · KEY` tab. Repeating an open selects the existing tab. The Work Board page retains its Navigation and Plan tabs.
 
-While the page's side panel is open, a card picked on the board, in the list or in the queue menu opens in a **Task** tab of that panel, and the main view stays. The next card replaces it, and related cards and plans picked inside it open in the panel too. A card opened from the panel's **Plan** tab goes to the **Task** tab the same way. With the panel closed, on a click with a modifier key, or on a phone-width window, the card opens in the main view.
-
 In bb chat responses, task links use standard Markdown syntax `[EXA-12](/plugins/work-board/work-board/task/EXA-12)`. Modified clicks and links outside a thread retain normal navigation. The `bb work-board show` and `create` commands output the link, and mentioning a task via `@` passes it to the agent. The plugin adds guidance about task and plan links to agent instructions for connected bb projects.
 
 PRs from worker environments are read via the built-in GitHub PR Status plugin (`bb--github-pr-status`) in a single batch request: in bb 0.48, `bb.sdk.environments.pullRequest` no longer exists. If the GitHub PR Status plugin is disabled, such PRs are marked as unavailable; explicit PR links and Git synchronization continue to work as before.

@@ -4,7 +4,7 @@ import { Icon } from "@/components/ui/icon";
 import { useRealtime, useSdk } from "@get-bb/plugin-sdk/app";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
 import { useTasksQuery, useTasksRpc } from "../shell/data";
-import { useOpenCard, type ClickKeys } from "./card-tab";
+import { useTasksNavigation } from "../shell/routes";
 import { useThreadName } from "./queue-chip";
 import { errorMessage } from "../shared/errors";
 import { useTaskStatuses } from "../shell/task-statuses";
@@ -16,9 +16,7 @@ type QueueList = readonly { taskId: string; position: number }[];
 export function QueueMenu({ projectId }: { projectId: string }) {
   const sdk = useSdk();
   const rpc = useTasksRpc();
-  const openCard = useOpenCard();
-  // Radix's select event carries no modifier keys; the click that precedes it does.
-  const click = useRef<ClickKeys | undefined>(undefined);
+  const navigation = useTasksNavigation();
   const statuses = useTaskStatuses(projectId);
   const query = useTasksQuery(async (client) => (await client.call("projectQueueList", { projectId })).entries, ["tasks:changed"], [projectId]);
   const [threadRevision, setThreadRevision] = useState(0);
@@ -84,7 +82,7 @@ export function QueueMenu({ projectId }: { projectId: string }) {
           return <div key={entry.taskId} draggable data-state={dragState} className={`relative flex items-center gap-2 py-1 ${isDragging ? "opacity-50" : ""}`} onDragStart={(event) => { event.dataTransfer.effectAllowed = "move"; setDrag({ taskId: entry.taskId, position: entry.position }); }} onDragEnd={() => { setDrag(null); setOver(null); }} onDragOver={(event) => { if (!drag || drag.taskId === entry.taskId) { setOver(null); return; } event.preventDefault(); setOver({ taskId: entry.taskId, edge: drag.position > entry.position ? "top" : "bottom" }); }} onDrop={(event) => { event.preventDefault(); if (drag && drag.taskId !== entry.taskId) void act(() => rpc.call("queueMove", { taskId: drag.taskId, position: entry.position, actor: "owner" })); setDrag(null); setOver(null); }}>
           {dropEdge ? <span aria-hidden className={`absolute inset-x-0 h-0.5 bg-primary ${dropEdge === "top" ? "top-0" : "bottom-0"}`} /> : null}
           <span className="flex min-w-6 shrink-0 items-center justify-end gap-0.5 tabular-nums">{currentOf.has(entry.taskId) ? <Icon name="Play" className="size-3" aria-label="Current card" /> : null}{entry.position}</span>
-          <DropdownMenuItem data-task-id={entry.taskId} aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown Delete" className="min-w-0 flex-1 whitespace-normal text-left max-md:hover:bg-state-hover" onClick={(event) => { click.current = event; }} onSelect={() => { openCard(entry.key, click.current); click.current = undefined; }} onKeyDown={(event) => {
+          <DropdownMenuItem data-task-id={entry.taskId} aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown Delete" className="min-w-0 flex-1 whitespace-normal text-left max-md:hover:bg-state-hover" onSelect={() => navigation.go({ kind: "task", taskKey: entry.key })} onKeyDown={(event) => {
             const move = event.altKey && (event.key === "ArrowUp" || event.key === "ArrowDown");
             const remove = event.key === "Delete" || event.key === "Backspace";
             if (!move && !remove) return;

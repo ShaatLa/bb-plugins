@@ -4,7 +4,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { QueueMenu } from "./queue-menu";
 const state = vi.hoisted(() => ({ queues: [] as any[] | undefined, calls: [] as any[], failure: false, error: "", refresh: vi.fn(), go: vi.fn(), gate: null as Promise<void> | null, reads: [] as any[] }));
 const sdk = { threads: { get: async ({ threadId }: { threadId: string }) => ({ title: threadId }), list: async () => [] } };
-vi.mock("@get-bb/plugin-sdk/app", async (actual) => ({ ...await actual<object>(), useSdk: () => sdk, useRealtime: () => {}, experimental_useAppPanel: () => ({ getTabs: () => ({ open: false, selectedKey: null, tabs: [] }) }) }));
+vi.mock("@get-bb/plugin-sdk/app", async (actual) => ({ ...await actual<object>(), useSdk: () => sdk, useRealtime: () => {} }));
 vi.mock("../shell/data", () => ({
   useTasksQuery: (read: (client: unknown) => Promise<unknown>, _events: unknown, deps: unknown) => { state.reads.push([read, deps]); return { data: state.queues, error: state.error, refresh: state.refresh }; },
   useTasksRpc: () => ({ call: async (method: string, input: unknown) => { state.calls.push([method, input]); if (state.gate) await state.gate; if (state.failure) throw new Error("Order refused"); } }),
