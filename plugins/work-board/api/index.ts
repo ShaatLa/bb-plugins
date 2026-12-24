@@ -13,6 +13,7 @@ import { dispatchOracle, type OracleSnapshot } from "../structured/oracle";
 import { planIterationDecision, projectIterationHolds } from "../plans/iteration-limit";
 import { pauseMode, resumePauses, setPauseMode, startManualPause, type PauseRow } from "../pause/store";
 import { drainPauseExpiryNotices } from "../pause/expiry";
+import { notifyResumedLead } from "../pause/resume-notice";
 import { pauseTargets } from "../pause/targets";
 import { assertNoSecrets } from "../shared/secret-guard";
 import { createHash, randomUUID } from "node:crypto";
@@ -1213,6 +1214,8 @@ export function registerHandlers(
         const task = store.tasks.getTask(taskId);
         if (!task) throw new Error("Task not found");
         const host = await readFactsIfLimited(bb, store, task.projectId);
+        // A pause past its deadline ends as an expired one, which tells its own story.
+        let overdue = false;
         // The slot check and the end share one transaction, so a slot taken meanwhile cannot be overshot.
         const result = db.transaction(() => {
           if (store.tasks.getTask(taskId)?.projectId !== task.projectId) return null;
@@ -1232,12 +1235,15 @@ export function registerHandlers(
           }
           // A request made by this very call never waited: the card just takes a free slot, and is not named as a returning one.
           if (inserted) db.prepare<[string]>("DELETE FROM task_pause_resume_requests WHERE task_id=?").run(taskId);
-          return { ended: resumePauses(db, taskId, actor, new Date().toISOString(), host), pending: false, diagnostic: null };
+          const now = new Date().toISOString();
+          overdue = !!db.prepare<[string, string]>("SELECT 1 FROM task_pauses WHERE task_id=? AND signal IN ('manual','background') AND until<=?").get(taskId, now);
+          return { ended: resumePauses(db, taskId, actor, now, host), pending: false, diagnostic: null };
         })();
         if (!result) {
           if (attempt < 3) continue;
           throw new Error(`${task.key} moved between trackers each time its resume was checked; nothing was changed. Run it again`);
         }
+        if (result.ended && !overdue) void notifyResumedLead(bb, { taskId, actor, host });
         if (result.ended || result.pending) { publishTasksChanged(bb, taskId, task.projectId); publishCommentsChanged(bb, taskId); }
         if (result.ended) void drainPauseExpiryNotices(bb);
         return result;

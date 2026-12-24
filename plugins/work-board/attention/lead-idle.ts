@@ -14,6 +14,7 @@ import { UNANSWERED_QUESTION } from "../db/waiting-on-owner";
 import { COMMIT_WATCH } from "../git-sync/commit-watch";
 import { isClosedIn, isDoneIn } from "../db/status-sql";
 import { LEAD_MANAGER_TAIL, LEAD_REMINDER_TAIL } from "../notices/lead-idle-text";
+import { resumeWakePending } from "../pause/resume-notice";
 import { errorMessage } from "../shared/errors";
 import { deliverWithReceipt, type Receipt } from "../steer";
 import { DEFAULT_TASK_STATUSES } from "../shared/statuses";
@@ -69,7 +70,7 @@ export function leadCards(db: Database, trackerId: string, nowMs = Date.now()): 
   const queued = queuedWaiting(db, facts);
   const ongoing = new Set(facts.filter((fact) => fact.ongoing).map((fact) => fact.id));
   const inWork = epicTasksInWork(db, rows.filter((row) => row.type === "epic").map((row) => row.id));
-  return rows.filter((row) => !queued.has(row.id) && !ongoing.has(row.id) && !inWork.has(row.id)).map((row) => {
+  return rows.filter((row) => !queued.has(row.id) && !ongoing.has(row.id) && !inWork.has(row.id) && !resumeWakePending(db, row.id)).map((row) => {
     const statuses = row.statuses ? JSON.parse(row.statuses) as { id: string; name: string }[] : [];
     const name = (statuses.length ? statuses : DEFAULT_TASK_STATUSES).find((status) => status.id === row.status)?.name ?? row.status;
     return { id: row.id, key: row.key, lead: row.lead, statusName: name.replace(/\s+/g, " ") };

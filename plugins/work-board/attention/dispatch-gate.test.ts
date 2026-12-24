@@ -6,7 +6,7 @@ import { makeMessageDispatchHookContext, makeThreadResponse } from "@get-bb/plug
 import { registerLifecycle } from "../lifecycle";
 import { endPauses, recordExpiredManualPause, setPauseMode, startManualPause } from "../pause/store";
 import { drainPauseExpiryNotices, noticeText } from "../pause/expiry";
-import { deliverWithReceipt, notifyThread } from "../steer";
+import { deliverReport, deliverWithReceipt, notifyThread } from "../steer";
 import { goLive, setup, startTurn } from "./fixtures";
 import { registerDispatchGate } from "./dispatch-gate";
 import { syncCapacityWaits } from "./capacity-wait";
@@ -1057,5 +1057,59 @@ it("does not reuse a single-batch proof for a dispatch with two batches", async 
   await vi.waitFor(() => expect(f.harness.recheckCount).toBeGreaterThan(1));
   expect(await hook(context([row, second]))).toMatchObject({ action: "wait", reason: "removing a stale Work Board notice" });
   await vi.waitFor(() => expect(f.threads.rows).not.toContain(row));
+  await f.dispose();
+});
+
+/** A lead with two paused cards, one resumed by the manager: the message waits in its queue. */
+async function resumed(f: Fixture) {
+  f.harness.sdk.stub("threads.list", async () => [{ ...makeThreadResponse({ id: THREAD, status: "idle" }), runtime: { displayStatus: "idle" } }]);
+  const [first, second] = ["First", "Second"].map((title) => {
+    const task = f.card(title);
+    f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: THREAD, title: "Lead", presetName: "Agent", liveStatus: "idle", linkOrigin: "manual" });
+    f.db.prepare("UPDATE task_threads SET role='lead' WHERE task_id=?").run(task.id);
+    startManualPause(f.db, task.id, "waits for a release", 3_600_000, "thr_manager");
+    return task;
+  });
+  f.threads.sendMode = "queue";
+  await f.call("resumeTask", { taskId: first!.id, actor: "thr_manager" });
+  await vi.waitFor(() => expect(f.threads.rows).toHaveLength(1));
+  return { first: first!, second: second!, row: f.threads.rows[0]! };
+}
+
+it("lets a resume notice start a turn without ending another card's pause", async () => {
+  const f = setup();
+  const { second, row } = await resumed(f);
+  const g = gate(f);
+  expect(await g.queued([g.rowOf(row)])).toEqual({ action: "proceed" });
+  await g.start();
+  expect(f.db.prepare("SELECT task_id FROM task_pauses").all()).toEqual([{ task_id: second.id }]);
+  await f.dispose();
+});
+
+it("merges nothing into a queued resume notice", async () => {
+  const f = setup();
+  const { row } = await resumed(f);
+  const text = row.content[0]!.text;
+  for (const deliver of [
+    () => notifyThread(f.bb, THREAD, "a card notice"),
+    () => deliverReport(f.bb, THREAD, "a report", false, () => true),
+    () => deliverWithReceipt(f.bb, THREAD, "a batch", "<!-- example-marker -->"),
+  ]) {
+    await deliver();
+    expect(f.threads.rows).toHaveLength(2);
+    f.threads.rows.pop();
+  }
+  expect(row.content[0]!.text).toBe(text);
+  await f.dispose();
+});
+
+it.each(["is paused again", "was paused again and that pause ended"])("removes a resume notice when the card %s", async (change) => {
+  const f = setup();
+  const { first, row } = await resumed(f);
+  startManualPause(f.db, first.id, "waits again", 3_600_000, "thr_manager");
+  if (change !== "is paused again") endPauses(f.db, first.id, "resume", THREAD);
+  const g = gate(f);
+  expect(await g.queued([g.rowOf(row)])).toMatchObject(wait());
+  await vi.waitFor(() => expect(f.threads.rows).toEqual([]));
   await f.dispose();
 });

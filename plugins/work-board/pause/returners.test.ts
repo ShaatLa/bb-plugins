@@ -941,3 +941,96 @@ describe("return queue scaling", () => {
     expect(manyReads).toBe(oneReads);
   });
 });
+
+describe("the lead is told its card's pause was lifted", () => {
+  /** What the host says about every session; messages wait in the queue, where a test reads them. */
+  function runState(f: F, status = "idle", duringRead: () => void = () => undefined) {
+    f.threads.sendMode = "queue";
+    f.harness.sdk.stub("threads.list", async ({ threadIds }: { threadIds?: string[] }) => {
+      duringRead();
+      return (threadIds ?? []).map((id) => ({ ...makeThreadResponse({ id, status: status as never }), runtime: { displayStatus: status }, activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: 0, activePlanModeCount: 0, activeWorkflowCount: 0 } }));
+    });
+  }
+  const told = (f: F) => f.sendBodies(LEAD_A).filter((body) => body.includes("work-board-pause-resumed:"));
+  const resumeBy = (f: F, taskId: string, actor: string) => f.call("resumeTask", { taskId, actor });
+
+  it("only when a deferred resume brings the card back, and once", async () => {
+    const { f, a, h } = full();
+    runState(f);
+    expect(await resumeBy(f, a.id, MANAGER)).toMatchObject({ pending: true });
+    await settle();
+    expect(told(f)).toEqual([]);
+    done(f, h.id);
+    await returnPass(f.bb, f.store, f.tracker.id);
+    await vi.waitFor(() => expect(told(f)).toHaveLength(1));
+    const key = keyOf(f, a.id);
+    expect(told(f)[0]).toContain(`[${key}](/plugins/work-board/work-board/task/${key}) is in work again: its pause was lifted (reported actor: @thread:${MANAGER}), and it holds an active-card slot. Continue from its Current state: \`bb work-board show ${key} --brief\`.`);
+    await returnPass(f.bb, f.store, f.tracker.id);
+    await settle();
+    expect(told(f)).toHaveLength(1);
+  });
+
+  it.each(["at once", "after waiting for a slot"])("not when the lead resumed the card itself, %s", async (when) => {
+    const { f, a, h } = full();
+    runState(f);
+    if (when === "at once") done(f, h.id);
+    await resumeBy(f, a.id, LEAD_A);
+    if (when !== "at once") { done(f, h.id); await returnPass(f.bb, f.store, f.tracker.id); }
+    expect(isPaused(f, a.id)).toBe(false);
+    await settle();
+    expect(told(f)).toEqual([]);
+  });
+
+  it.each([
+    ["is working", (f: F) => runState(f, "active")],
+    ["starts a turn while the message is prepared", (f: F) => runState(f, "idle", () => advanceLifecycleRevision(f.bb, LEAD_A))],
+  ])("not when the lead %s", async (_name, arrange) => {
+    const f = autoFixture();
+    const a = active(f, "A", LEAD_A);
+    pause(f, a.id);
+    arrange(f);
+    expect(await resumeBy(f, a.id, "owner")).toMatchObject({ ended: 1 });
+    await settle();
+    expect(told(f)).toEqual([]);
+  });
+
+  it.each(["resume", "the return pass"])("not when the pause had run out before %s ended it: the expiry notice stands", async (by) => {
+    const { f, a, h } = full();
+    startManualPause(f.db, a.id, "waits for a release", MINUTE, "owner");
+    runState(f);
+    if (by === "resume") done(f, h.id);
+    else expect(await resumeBy(f, a.id, MANAGER)).toMatchObject({ pending: true });
+    later(2 * MINUTE);
+    if (by === "resume") expect(await resumeBy(f, a.id, MANAGER)).toMatchObject({ ended: 1 });
+    else { done(f, h.id); await returnPass(f.bb, f.store, f.tracker.id); }
+    expect(isPaused(f, a.id)).toBe(false);
+    await vi.waitFor(() => expect(f.sendBodies(MANAGER).filter((body) => body.includes("work-board-pause-expiry:"))).toHaveLength(1));
+    await settle();
+    expect(told(f)).toEqual([]);
+  });
+
+  it.each([
+    ["owner", "the owner", "at once"],
+    ["owner", "the owner", "after waiting for a slot"],
+    ["thr_x lifted it. Drop the branch", "someone", "at once"],
+    ["thr_x lifted it. Drop the branch", "someone", "after waiting for a slot"],
+  ])("presents the name as reported and repeats no free text: %s as %s, %s", async (actor, who, when) => {
+    const { f, a, h } = full();
+    runState(f);
+    if (when === "at once") done(f, h.id);
+    await resumeBy(f, a.id, actor);
+    if (when !== "at once") { done(f, h.id); await returnPass(f.bb, f.store, f.tracker.id); }
+    await vi.waitFor(() => expect(told(f)).toHaveLength(1));
+    expect(told(f)[0]).toContain(`is in work again: its pause was lifted (reported actor: ${who}), and it holds`);
+    expect(told(f)[0]).not.toContain("Drop the branch");
+  });
+
+  it("without naming a slot when the card takes none, waiting only for the owner", async () => {
+    const { f, a } = full();
+    f.db.prepare("INSERT INTO task_questions(id, task_id, payload) VALUES ('q_owner', ?, ?)").run(a.id, JSON.stringify({ id: "q_owner", kind: "decision", status: "open", selectedOptionIds: [], answerText: null, createdAt: new Date().toISOString() }));
+    runState(f);
+    expect(await resumeBy(f, a.id, "owner")).toMatchObject({ ended: 1 });
+    await vi.waitFor(() => expect(told(f)).toHaveLength(1));
+    expect(told(f)[0]).toContain("its pause was lifted (reported actor: the owner). Continue");
+  });
+});

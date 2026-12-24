@@ -2,6 +2,7 @@ import { createFakePluginHost, makeMessageDispatchHookContext, makeThreadRespons
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createStore, registerTasksApi } from "../api";
 import { createDependencyStore } from "../dependencies/store";
+import { startManualPause } from "../pause/store";
 import { LEAD_MANAGER_TAIL, LEAD_REMINDER_TAIL } from "../notices/lead-idle-text";
 import { standaloneEnvelope } from "../notices/envelope";
 import { notifyThread } from "../steer";
@@ -40,6 +41,8 @@ function createWorld() {
     sendFails: false,
     eventsFail: false,
     childrenFail: false,
+    /** The next list of the lead by id waits for this. */
+    leadListGate: undefined as Promise<void> | undefined,
     /** Rows the host has claimed for a dispatch: the queue list leaves them out. */
     claimed: new Set<string>(),
   };
@@ -86,6 +89,7 @@ function createWorld() {
       },
       list: async ({ threadIds, parentThreadId, limit = 200, offset = 0 }: { threadIds?: string[]; parentThreadId?: string; limit?: number; offset?: number }) => {
         world.reads.push(threadIds ? `list:${threadIds.join(",")}` : `children:${parentThreadId}`);
+        if (world.leadListGate && threadIds?.includes(LEAD)) { const gate = world.leadListGate; world.leadListGate = undefined; await gate; }
         if (parentThreadId && world.childrenFail) throw new Error("list unavailable");
         const ids = [...world.threads.keys()].filter((id) => threadIds ? threadIds.includes(id) && !world.omitted.has(id) : world.threads.get(id)!.parent === parentThreadId);
         return ids.slice(offset, offset + limit).map(listed);
@@ -998,5 +1002,87 @@ describe("the bound on the sessions a walk asks about", () => {
     await f.observe();
     await f.at(11);
     expect(f.world.sends).toEqual([]);
+  });
+});
+
+describe("a lifted pause", () => {
+  const pause = (f: ReturnType<typeof setup>, taskId: string) => startManualPause(f.db, taskId, "waits for a release", 24 * 60 * MINUTE, MANAGER);
+  const resume = (f: ReturnType<typeof setup>, taskId: string) => f.harness.callRpc("resumeTask", { taskId, actor: MANAGER });
+  const resumeNotices = (f: ReturnType<typeof setup>) => f.sent(LEAD).filter((message) => message.text.includes("work-board-pause-resumed:"));
+
+  /** An idle lead's card, paused for longer than the reminder's threshold. */
+  async function paused() {
+    const f = setup();
+    const task = f.card("Example");
+    await f.observe();
+    pause(f, task.id);
+    await f.at(30);
+    expect(f.world.sends).toEqual([]);
+    return { f, task };
+  }
+
+  /** Holds the resume notice at its read of the lead, right after the resume is committed. */
+  async function held(f: ReturnType<typeof setup>, taskId: string) {
+    let release!: () => void;
+    f.world.leadListGate = new Promise<void>((resolve) => { release = resolve; });
+    await resume(f, taskId);
+    await vi.waitFor(() => expect(f.world.leadListGate).toBeUndefined());
+    return release;
+  }
+
+  it("is told to the idle lead once, and that stop is not reminded", async () => {
+    const { f, task } = await paused();
+    await resume(f, task.id);
+    await vi.waitFor(() => expect(f.sent(LEAD)).toHaveLength(1));
+    const text = f.sent(LEAD)[0]!.text;
+    expect(text).toContain(`[LEA-${task.number}](/plugins/work-board/work-board/task/LEA-${task.number}) is in work again: its pause was lifted (reported actor: @thread:${MANAGER}).`);
+    expect(text).toContain("Continue from its Current state");
+    await f.at(31);
+    await f.at(39);
+    expect(f.sent(LEAD)).toHaveLength(1);
+    // A new threshold after the turn the message started: the ordinary rules apply again.
+    await f.at(41);
+    expect(f.sent(LEAD)[1]!.text).toContain(LEAD_REMINDER_TAIL);
+  });
+
+  it("lets no reminder through a sweep while the message is being sent", async () => {
+    const { f, task } = await paused();
+    const release = await held(f, task.id);
+    await f.at(31);
+    expect(f.world.sends).toEqual([]);
+    release();
+    await vi.waitFor(() => expect(resumeNotices(f)).toHaveLength(1));
+    expect(f.sent(LEAD)).toHaveLength(1);
+  });
+
+  it("withdraws an older queued reminder that reaches the gate while the message is being sent", async () => {
+    const f = setup();
+    const task = f.card("Example");
+    await f.observe();
+    await f.at(11);
+    registerDispatchGate(f.bb);
+    const hook = f.harness.registrations.hooks["message.dispatch"]!;
+    const reminder = f.queued(LEAD)[0]!;
+    const dispatch = () => hook(makeMessageDispatchHookContext({ thread: { id: LEAD }, attempt: "start-turn", queuedMessages: [claimed(reminder)] }));
+    pause(f, task.id);
+    const release = await held(f, task.id);
+    expect(await dispatch()).toMatchObject({ reason: "checking linked sessions" });
+    await vi.waitFor(() => expect(f.harness.recheckCount).toBeGreaterThan(0));
+    expect(await dispatch()).toMatchObject({ action: "wait", reason: "removing a stale Work Board reminder" });
+    release();
+    await vi.waitFor(() => expect(resumeNotices(f)).toHaveLength(1));
+    await vi.waitFor(() => expect(f.queued(LEAD)).toEqual([]));
+  });
+
+  it("leaves the stopped-lead reminder in place when the send fails", async () => {
+    const { f, task } = await paused();
+    const warn = vi.spyOn(f.bb.log, "warn");
+    f.world.sendFails = true;
+    await resume(f, task.id);
+    await vi.waitFor(() => expect(warn).toHaveBeenCalledWith(expect.stringContaining("Resume notice of")));
+    f.world.sendFails = false;
+    await f.at(31);
+    expect(f.sent(LEAD)).toHaveLength(1);
+    expect(f.sent(LEAD)[0]!.text).toContain(LEAD_REMINDER_TAIL);
   });
 });

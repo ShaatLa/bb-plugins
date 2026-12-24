@@ -9,9 +9,10 @@ import { errorMessage } from "../shared/errors";
 import { endPauses } from "../pause/store";
 import { focusRevision, lifecycleRevision } from "../activity/lifecycle-revision";
 import { isExpiryBody, supersededExpiry } from "../pause/expiry";
+import { resumeNoticeCurrent } from "../pause/resume-notice";
 import { standaloneEnvelope } from "../notices/envelope";
 import { commitNotice, withdrawCommitNotice } from "../git-sync/commit-watch";
-import { EXECUTOR_MARKER_PREFIX, isCommitNotice, isExecutorReminderText, QUEUED_NOTICE_SEPARATOR, serialPerThread, withPluginHeader } from "../steer";
+import { EXECUTOR_MARKER_PREFIX, isCommitNotice, isExecutorReminderText, isResumeNotice, QUEUED_NOTICE_SEPARATOR, serialPerThread, withPluginHeader } from "../steer";
 import { taskMarkdownLink } from "../shared/task-link";
 import { isClosedStatus } from "../shared/workflow-policy";
 import { boundWaitDecision } from "../shared/wait-reason";
@@ -356,6 +357,11 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
         const notice = commitNotice(db, text, ctx.thread.id);
         return { state: notice.current() ? "valid" : "stale", key: notice.key, current: notice.current };
       }
+      if (originPluginId === bb.pluginId) {
+        // A resume notice is never real input either: its turn ends no pause of the lead's other cards.
+        const resumed = resumeNoticeCurrent(db, text, ctx.thread.id);
+        if (resumed !== undefined) return { state: resumed ? "valid" : "stale", key: "", current: () => resumeNoticeCurrent(db, text, ctx.thread.id) === true };
+      }
       if (isReminder(text, originPluginId)) return reminder(text);
       if (originPluginId === bb.pluginId && isStartReminder(text)) {
         const start = await inspectQueuedStartReminder(bb, text);
@@ -373,7 +379,7 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
     };
     const cannotCheck = { action: "wait", reason: "Work Board cannot check the reminder recipient", sendAt: Date.now() + 30_000 } as const;
     if (ctx.queuedMessages.length === 0) {
-      if (ctx.originPluginId !== bb.pluginId || (!isExecutorReminderText(ctx.input.text) && !isStartReminder(ctx.input.text) && !isQueueDigest(ctx.input.text) && !isWorkingNotStartedReminder(ctx.input.text) && !isCommitNotice(ctx.input.text) && !expiryFooter.test(ctx.input.text) && !batchFooter.test(ctx.input.text)))
+      if (ctx.originPluginId !== bb.pluginId || (!isExecutorReminderText(ctx.input.text) && !isStartReminder(ctx.input.text) && !isQueueDigest(ctx.input.text) && !isWorkingNotStartedReminder(ctx.input.text) && !isCommitNotice(ctx.input.text) && !isResumeNotice(ctx.input.text) && !expiryFooter.test(ctx.input.text) && !batchFooter.test(ctx.input.text)))
         return admitFresh(ctx, true);
       const { state, key, current, digestId, workingNotStartedId } = await classify(ctx.input.text, ctx.originPluginId);
       if (state === "real") return admitFresh(ctx, true);
@@ -584,7 +590,7 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
       // so an attempt carrying one waits (never delivered unjudged); anything else goes through.
       bb.log.warn(`Dispatch gate failed for ${ctx.thread.id}: ${errorMessage(error)}`);
       const protectedNotice = (text: string, origin: string | null) =>
-        isReminder(text, origin) || !!batchId(text, origin) || (origin === bb.pluginId && (expiryFooter.test(text) || isStartReminder(text) || isQueueDigest(text) || isWorkingNotStartedReminder(text) || isCommitNotice(text)));
+        isReminder(text, origin) || !!batchId(text, origin) || (origin === bb.pluginId && (expiryFooter.test(text) || isStartReminder(text) || isQueueDigest(text) || isWorkingNotStartedReminder(text) || isCommitNotice(text) || isResumeNotice(text)));
       const reminder = ctx.queuedMessages.length
         ? ctx.queuedMessages.some((row) => protectedNotice(rowText(row), row.originPluginId))
         : protectedNotice(ctx.input.text, ctx.originPluginId);

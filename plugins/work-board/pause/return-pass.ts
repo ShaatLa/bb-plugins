@@ -4,6 +4,7 @@ import { judgeReturns, readFactsIfLimited } from "../active-limit/admission";
 import { lifecycleRevision } from "../activity/lifecycle-revision";
 import { errorMessage } from "../shared/errors";
 import { drainPauseExpiryNotices } from "./expiry";
+import { notifyResumedLead } from "./resume-notice";
 import { assessCleared, clearConfirmed, hasReturns } from "./returners";
 import { endPauses, pauseMode, recordExpiredManualPause, type PauseEnd, type PauseHost, type PauseRow } from "./store";
 
@@ -57,9 +58,10 @@ function dropStaleRequests(db: Database, projectId: string): void {
 
 /**
  * Ends the ready pauses of one card as far as the limit lets it. They are admitted as one: the card's place in line is the earliest of them, which ending them one by one would lose.
- * For the same reason a card with a clear that is not settled yet waits and comes back whole.
+ * For the same reason a card with a clear that is not settled yet waits and comes back whole. `resumedBy` names who asked for a resume that
+ * ended a pause still within its deadline.
  */
-function returnCard(db: Database, taskId: string, now: string, host: PauseHost): number {
+function returnCard(db: Database, taskId: string, now: string, host: PauseHost): { ended: number; resumedBy?: string } {
   const request = db.prepare<[string], { actor: string }>("SELECT actor FROM task_pause_resume_requests WHERE task_id=?").get(taskId);
   const rows = db.prepare<[string], PauseRow>("SELECT * FROM task_pauses WHERE task_id=?").all(taskId);
   const ready = new Map<string, PauseEnd>();
@@ -68,14 +70,19 @@ function returnCard(db: Database, taskId: string, now: string, host: PauseHost):
     if (ordinary && request) ready.set(row.id, { reason: "resume", actor: request.actor });
     else if (ordinary && row.until !== null && row.until <= now) ready.set(row.id, { reason: "expired", actor: "system" });
     else if (row.cleared_at != null && clearConfirmed(db, row.id)) ready.set(row.id, { reason: "signal_cleared", actor: row.thread_id });
-    else if (row.cleared_at != null && ordinary) return 0;
+    else if (row.cleared_at != null && ordinary) return { ended: 0 };
   }
   const ends = [...ready.values()];
   const first = ends.find((end) => end.reason !== "signal_cleared") ?? ends[0];
-  if (!first) return 0;
+  if (!first) return { ended: 0 };
   const ended = endPauses(db, taskId, first.reason, first.actor, { each: ready }, undefined, host);
-  if (ended) for (const row of rows) if (row.signal === "manual" && row.until !== null && row.until <= now) recordExpiredManualPause(db, row, now);
-  return ended;
+  if (!ended) return { ended };
+  let overdue = false;
+  for (const row of rows) if (row.until !== null && row.until <= now) {
+    if (row.signal === "manual") recordExpiredManualPause(db, row, now);
+    overdue ||= row.signal === "manual" || row.signal === "background";
+  }
+  return request && !overdue && [...ready.values()].some((end) => end.reason === "resume") ? { ended, resumedBy: request.actor } : { ended };
 }
 
 /** Brings back the paused cards of a project that are ready and fit: pending resumes, pauses past their deadline and cleared signals are ended here. The queue starts only after this. */
@@ -85,6 +92,7 @@ export async function returnPass(bb: BbPluginApi, store: TasksApiStore, projectI
   await verifyClearedSignals(bb, db, projectId);
   const host = await readFactsIfLimited(bb, store, projectId);
   const returned: string[] = [];
+  const resumed: { taskId: string; actor: string }[] = [];
   db.transaction(() => {
     dropStaleRequests(db, projectId);
     const now = new Date().toISOString();
@@ -93,8 +101,14 @@ export async function returnPass(bb: BbPluginApi, store: TasksApiStore, projectI
     const others = db.prepare<[string, string, string], { task_id: string }>(
       `SELECT task_id FROM task_pause_resume_requests WHERE project_id=?
        UNION SELECT x.task_id FROM task_pauses x JOIN tasks t ON t.id=x.task_id WHERE t.project_id=? AND (x.cleared_at IS NOT NULL OR (x.signal IN ('manual','background') AND x.until<=?))`).all(projectId, projectId, now);
-    for (const taskId of new Set([...judged.keys(), ...others.map((row) => row.task_id)])) if (returnCard(db, taskId, now, { ...host, judged })) returned.push(taskId);
+    for (const taskId of new Set([...judged.keys(), ...others.map((row) => row.task_id)])) {
+      const { ended, resumedBy } = returnCard(db, taskId, now, { ...host, judged });
+      if (ended) returned.push(taskId);
+      if (resumedBy !== undefined) resumed.push({ taskId, actor: resumedBy });
+    }
   })();
+  // In the same tick as the commit: no reminder may pass between them.
+  for (const card of resumed) void notifyResumedLead(bb, { ...card, host });
   for (const taskId of returned) { publishTasksChanged(bb, taskId, projectId); publishCommentsChanged(bb, taskId); }
   if (returned.length) void drainPauseExpiryNotices(bb);
 }
