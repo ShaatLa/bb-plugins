@@ -258,7 +258,7 @@ export async function buildFromCard(context: CardContext) {
   if (!args.card) {
     const brief = [args.task.trim(), args.briefFile && task.trim(), roleFile && `Role file: ${roleFile}`, args.consumers && `Consumers: ${args.consumers}`, args.boundary && `Boundary: ${args.boundary}`, args.reason && `Reason: ${args.reason}`].filter(Boolean).join("\n\n") + "\n";
     const permission = args.permissionMode ?? provider?.permissionMode;
-    return { missingRoleGrants: undefined, managerSuccessor: true as const, build: {
+    return { missingRoleGrants: undefined, rolePath: roleFile ? rolePath : undefined, managerSuccessor: true as const, build: {
       version: 1 as const, brief, providerPolicy: { eligible: [{ providerId, tier: args.tier }] },
       spawn: { parentThreadId: context.parentThreadId, tier: args.tier, reasoningLevel: args.effort, parentNotifications: rules.parentNotifications ?? "stuck", title: "Project manager",
         ...(permission ? { permissionMode: permission } : {}),
@@ -299,6 +299,7 @@ export async function buildFromCard(context: CardContext) {
   const permission = args.permissionMode ?? provider?.permissionMode;
   return {
     missingRoleGrants,
+    rolePath: roleFile ? rolePath : undefined,
     build: {
       version: 1 as const,
       brief,

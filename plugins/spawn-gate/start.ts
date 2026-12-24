@@ -150,15 +150,29 @@ export async function processFileExists(source: ProcessSource, path: string, sig
   return /^100(?:644|755) blob\n?$/.test(entry);
 }
 
+/** The text of a regular file at the pinned commit. */
+export async function readProcessBlob(source: ProcessSource, path: string, signal: AbortSignal) {
+  const git = (...args: string[]) => run("git", ["--no-replace-objects", "--literal-pathspecs", ...args], source.clonePath, signal);
+  const entry = await git("ls-tree", "--full-tree", "--format=%(objectmode) %(objecttype) %(objectname)", source.commit, "--", path);
+  const blob = /^100(?:644|755) blob ([a-f0-9]{40,64})\n?$/.exec(entry)?.[1];
+  if (!blob) throw new Error("Not a regular file");
+  return git("cat-file", "blob", blob);
+}
+
+/** Whether the runner's lenient decoding replaced no byte: only then does the text hash back to the committed blob. */
+export async function isExactText(source: ProcessSource, path: string, text: string, signal: AbortSignal) {
+  const [committed, decoded] = await Promise.all([
+    run("git", ["--no-replace-objects", "rev-parse", `${source.commit}:${path}`], source.clonePath, signal),
+    run("git", ["hash-object", "--stdin"], source.clonePath, signal, text),
+  ]);
+  return committed === decoded;
+}
+
 export async function readProcessInstructions(source: ProcessSource, path: string, signal = new AbortController().signal, field = "instructionFile") {
   if (!isProcessPath(path)) throw new Error(`Set ${field} to a file relative to the Project Instructions clone.`);
   let text: string;
   try {
-    const git = (...args: string[]) => run("git", ["--no-replace-objects", "--literal-pathspecs", ...args], source.clonePath, signal);
-    const entry = await git("ls-tree", "--full-tree", "--format=%(objectmode) %(objecttype) %(objectname)", source.commit, "--", path);
-    const blob = /^100(?:644|755) blob ([a-f0-9]{40,64})\n?$/.exec(entry)?.[1];
-    if (!blob) throw new Error("Not a regular file");
-    text = await git("cat-file", "blob", blob);
+    text = await readProcessBlob(source, path, signal);
   } catch {
     signal.throwIfAborted();
     throw new Error(`Publish ${field} as a regular file on the Project Instructions branch ${source.branch}, then update the process checkout.`);
@@ -167,14 +181,28 @@ export async function readProcessInstructions(source: ProcessSource, path: strin
   return text;
 }
 
-export function createStart(bb: BbPluginApi, mint: (request: { projectId: string; parentThreadId: string; brief: string; experiment?: ExperimentAssignment; activeCardAttemptId?: string; verifiedCardAdmission?: boolean; verifiedManagerAdmission?: boolean }) => Promise<{ prompt: string; token: string }>, policy: (id: string) => { method: string; script: string; remote: string; branch: string; machine: string; modelTiers: ModelTiers; templateFile: string; planPartExperimentRole?: string }, revoke: (token: string) => void, { record, recordRoleGrantEvent, recordSelection }: Pick<Awaited<ReturnType<typeof createMetrics>>, "record" | "recordRoleGrantEvent" | "recordSelection">, resolveSource: ResolveProcessSource, _legacyThreshold?: () => Promise<number>, ledger?: ReturnType<typeof createActiveCardLedger>) {
+/** What a brief preview reads out of a dry run. Only the plugin's own preview passes one, and that run writes nothing to the report. */
+export type StartPreview = {
+  brief?: string;
+  source?: { branch: string; commit: string };
+  processSource?: ProcessSource | null;
+  rolePath?: string;
+  /** The card's plan as handed to the bundled Work Board builder. */
+  plan?: unknown;
+  scriptError?: string;
+};
+export const wrongModeMessage = "start requires Script or Card mode. In Instruction mode, follow the configured instructions and call the spawn-gate mint RPC";
+const unrecorded = { record: () => {}, recordRoleGrantEvent: () => {}, recordSelection: () => {} };
+
+export function createStart(bb: BbPluginApi, mint: (request: { projectId: string; parentThreadId: string; brief: string; experiment?: ExperimentAssignment; activeCardAttemptId?: string; verifiedCardAdmission?: boolean; verifiedManagerAdmission?: boolean }) => Promise<{ prompt: string; token: string }>, policy: (id: string) => { method: string; script: string; remote: string; branch: string; machine: string; modelTiers: ModelTiers; templateFile: string; planPartExperimentRole?: string }, revoke: (token: string) => void, metrics: Pick<Awaited<ReturnType<typeof createMetrics>>, "record" | "recordRoleGrantEvent" | "recordSelection">, resolveSource: ResolveProcessSource, _legacyThreshold?: () => Promise<number>, ledger?: ReturnType<typeof createActiveCardLedger>) {
   const activeCards = createActiveCards(bb.sdk);
   const controller = new AbortController();
   bb.onDispose(() => controller.abort());
   const queues = new Map<string, Promise<unknown>>();
-  return async (raw: Request, signal = controller.signal, structured = false, callerThreadId?: string) => {
+  return async (raw: Request, signal = controller.signal, structured = false, callerThreadId?: string, preview?: StartPreview) => {
     signal = AbortSignal.any([controller.signal, signal]);
-    const request = startV2Input.parse(raw);
+    const request = startV2Input.parse(preview ? { ...raw, dryRun: true } : raw);
+    const { record, recordRoleGrantEvent, recordSelection } = preview ? unrecorded : metrics;
     // The second element stays in the encoding so that an earlier launch replays under the same digest.
     const requestDigest = createHash("sha256").update(JSON.stringify([request, null])).digest("hex");
     const scheduledAttemptId = request.workBoardLaunchId && `scheduled-${request.workBoardLaunchId}`;
@@ -217,7 +245,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
       }
       tracked = true;
       const rules = selectedPolicy;
-      if (rules.method !== "script" && rules.method !== "card") throw new StartRefusal("wrong_mode", "start requires Script or Card mode. In Instruction mode, follow the configured instructions and call the spawn-gate mint RPC");
+      if (rules.method !== "script" && rules.method !== "card") throw new StartRefusal("wrong_mode", wrongModeMessage);
       const machineTarget = request.machine ?? rules.machine;
       reason = "host_error";
       const host = machineTarget ? await resolveMachine(bb.sdk, machineTarget, signal) : undefined;
@@ -225,6 +253,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
       reason = "checkout_error";
       const project = await bb.sdk.projects.get({ projectId: request.projectId });
       const source = await resolveSource(request.projectId, { signal, sync: true });
+      if (preview) preview.processSource = source;
       let attachment: Awaited<ReturnType<typeof prepareRoleAttachment>>;
       let cardScope: { taskId: string; workBoardProjectId: string; bbProjectId: string; role: string; cardKey: string } | undefined;
       let refreshCard: ((readSignal?: AbortSignal) => Promise<void>) | undefined;
@@ -257,7 +286,15 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
       };
       let sourceBranch: string, build: Build;
       let missingRoleGrants: Awaited<ReturnType<typeof buildFromCard>>["missingRoleGrants"];
+      // Called as soon as the build is valid, so that a later refusal does not hide the brief from a preview.
+      const capture = (plan?: unknown) => {
+        if (preview) Object.assign(preview, { brief: build.brief, source: { branch: sourceBranch, commit: sourceCommit }, ...(plan === undefined ? {} : { plan }) });
+      };
       if (rules.method === "card") {
+        // Card mode copies this server file into the brief, and a preview's parent is no proof of who asks.
+        if (preview && request.args.some(arg => arg === "--brief-file" || arg.startsWith("--brief-file="))) {
+          throw new StartRefusal("preview_brief_file", "The preview does not read --brief-file in Card mode. Remove it from the arguments.");
+        }
         if (!source || !rules.templateFile) throw new StartRefusal("invalid_builder_config", "Card mode reads templateFile from the Project Instructions clone. Enable Project Instructions for this project and set templateFile.");
         if (!Object.keys(rules.modelTiers).length) throw new StartRefusal("invalid_builder_config", "Card mode needs model tiers. Set them with bb agent-spawn-gate config set modelTiers.<tier> <providerId>/<modelId>.");
         sourceBranch = source.branch;
@@ -286,6 +323,8 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         const validated = buildSchema.safeParse(card.build);
         if (!validated.success) throw new StartRefusal("invalid_builder_output", validated.error.message);
         build = validated.data;
+        capture();
+        if (preview) preview.rolePath = card.rolePath;
         missingRoleGrants = card.missingRoleGrants;
         managerSuccessor = "managerSuccessor" in card && card.managerSuccessor === true;
         if (managerSuccessor) {
@@ -402,6 +441,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
           throw new StartRefusal("invalid_builder_output", validated.error.message);
         }
         build = validated.data;
+        capture(verifiedBuilder?.card.plan);
         try {
           const selectedCard = scriptCardSelectors(request.args);
           if (selectedCard && !scriptParentGuard) {
@@ -535,7 +575,10 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
             state: "selected", reasonCode: "author_pin", selectionReason: pinReason,
             selected: { providerId: selected, modelId: build.spawn.model ?? "", hostId: hostId ?? null, device: null, reasoningLevel: build.spawn.reasoningLevel ?? null } });
         }
-        if (selectionNote) build.brief = briefInput.parse(`${build.brief}${selectionNote}`);
+        if (selectionNote) {
+          build.brief = briefInput.parse(`${build.brief}${selectionNote}`);
+          capture();
+        }
       }
       if (host) {
         reason = "host_error";
@@ -684,6 +727,11 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
       } : undefined);
       return result;
     } catch (failure) {
+      // Only the builder run sets an exit code; its leading reason line is for programs, not for the preview.
+      if (preview && diagnostics.exitCode) {
+        const [first = "", ...rest] = diagnostics.stderr.split("\n");
+        preview.scriptError = (readBuilderRefusal(first) ? rest.join("\n") : diagnostics.stderr).trim().slice(-16_000) || undefined;
+      }
       const error = ledger && failure instanceof WorkBoardReadError ? admissionUnavailable() : failure;
       if (error instanceof StartRefusal && (error.reasonCode.startsWith("project_active_card_") || error.reasonCode === "reason_required")) reason = error.reasonCode;
       const authorityRefusal = error instanceof StartRefusal && (isCardParentRefusal(error) || isCardAdmissionRefusal(error));

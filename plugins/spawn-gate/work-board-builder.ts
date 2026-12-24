@@ -4,7 +4,7 @@ import { StartRefusal } from "./refusal";
 import { cardKey, parentAttachments, readCard, readLinkedProjectManager, readLinkedTracker, readRequiredWorkBoard, readWorkBoard, requireOpenCard, scriptCardSelectors, WorkBoardReadError } from "./work-board";
 
 const scopeLine = /^Scope: plugins\/([a-z0-9][a-z0-9_-]*)\/?$/;
-const selectorRole = z.enum(["lead", "impl", "docs", "review", "check", "plan-review", "discovery", "planner", "critic"]);
+export const selectorRole = z.enum(["lead", "impl", "docs", "review", "check", "plan-review", "discovery", "planner", "critic"]);
 
 export async function readBuilderAuthority(
   bb: BbPluginApi, projectId: string, parentThreadId: string, args: string[],

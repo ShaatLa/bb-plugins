@@ -12,6 +12,7 @@ const settingsSlot = (rpc: Record<string, (input: any) => unknown>, sdk = {}) =>
     sdk: { providers: { list: async () => [] }, ...sdk },
   });
 
+const noOptions = () => ({ cards: [], roles: [], bundledBuilder: false });
 it("renders one project form and saves only the selected project", async () => {
   const defaults = { enabled: false, method: "instruction", instruction: "Review the task.", instructionFile: "", script: "spawn.py", remote: "", branch: "", machine: "", ttlMinutes: 10 };
   const projects = [
@@ -113,7 +114,7 @@ it("uses the sidebar's project and UTC period for activity and edits that same p
   const panel = app.navPanels[0]!;
   expect(panel.title).toBe("Spawn Gate");
   const slot = renderSlot(panel, { subPath: "" }, {
-    rpc: { "settings.read": () => ({ projects }), report, "settings.write": write },
+    rpc: { "settings.read": () => ({ projects }), report, "settings.write": write, "preview.options": noOptions },
   });
   expect(await slot.findByRole("cell", { name: "missing_admission" })).toBeTruthy();
   const initial = report.mock.calls[0]![0];
@@ -159,6 +160,7 @@ it("shows the single project without an active selector and links to plugin sett
   const slot = renderSlot(app.navPanels[0]!, { subPath: "" }, {
     rpc: {
       "settings.read": () => ({ projects }),
+      "preview.options": noOptions,
       report: () => ({
         from: "2025-01-01", to: "2025-01-01", coverageStartedAt: "2025-01-01T00:00:00.000Z",
         projects: [{ projectId: "proj_sample", name: "Sample", starts: 0, dryRuns: 0, blockedStarts: 0, refusals: [] }],
@@ -195,4 +197,125 @@ it("shows the brief template field in Card mode and saves it", async () => {
   expect(slot.queryByLabelText("Launch instructions")).toBeNull();
   await act(async () => { fireEvent.change(template, { target: { value: "process/brief.md" } }); });
   expect(write).toHaveBeenLastCalledWith({ projectId: "proj_sample", values: expect.objectContaining({ templateFile: "process/brief.md" }) });
+});
+
+const previewSlot = (values: Record<string, unknown>, options: object, preview: (input: any) => unknown) => {
+  const projects = [{ id: "proj_sample", name: "Sample", values: {
+    enabled: true, method: "script", instruction: "", script: "spawn.py", remote: "", branch: "", machine: "", ttlMinutes: 10, ...values,
+  } }];
+  return renderSlot(app.navPanels[0]!, { subPath: "" }, { rpc: {
+    "settings.read": () => ({ projects }),
+    report: () => ({ from: "2025-01-01", to: "2025-01-01", coverageStartedAt: "2025-01-01T00:00:00.000Z",
+      projects: [{ projectId: "proj_sample", name: "Sample", starts: 0, dryRuns: 0, blockedStarts: 0, refusals: [] }] }),
+    "preview.options": () => options,
+    preview,
+  } });
+};
+const answer = {
+  parent: "current lead of EXA-1, thr_lead",
+  root: { note: "Project Instructions is off for this project, so it adds nothing." },
+  roleFile: { source: "The session reads this file itself · /process/roles/executor.md at 4f2a91c", text: "# Executor" },
+  brief: { source: "Script spawn.py, main at 4f2a91c · card EXA-1", text: "b".repeat(1234) },
+  gate: { source: "Spawn Gate · a session sees its own ID instead of <parent-thread-id>", text: "Spawn Gate requires an admission." },
+  refusal: { message: "Work Board active-card limit: 6 of 6 slots in use.", reasonCode: "project_active_card_limit" },
+};
+
+it("shows each part with its source and size, and the refusal beside the brief", async () => {
+  const preview = vi.fn(() => answer);
+  const slot = previewSlot({}, { cards: [{ key: "EXA-1", title: "Example" }], roles: ["lead", "impl", "review"], bundledBuilder: true }, preview);
+  const show = await slot.findByRole("button", { name: "Show brief" });
+  await waitFor(() => expect((show as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.change(slot.getByLabelText("Card"), { target: { value: "EXA-1 · Example" } });
+  expect(preview).not.toHaveBeenCalled();
+  expect(slot.queryByLabelText("Script arguments")).toBeNull();
+  await act(async () => { fireEvent.click(show); });
+  expect(preview).toHaveBeenCalledWith({ projectId: "proj_sample", args: ["--card", "EXA-1", "--role", "impl"] });
+  const brief = slot.getByRole("region", { name: "Brief" });
+  expect(brief.textContent).toContain("1,234 characters");
+  expect(brief.textContent).toContain(answer.brief.source);
+  expect(brief.querySelector("pre")!.textContent).toBe(answer.brief.text);
+  const role = slot.getByRole("region", { name: "Role file" });
+  expect(role.textContent).toContain("The session reads this file itself");
+  expect(role.textContent).toContain("10 characters");
+  expect(slot.getByRole("region", { name: "Spawn Gate instructions" }).textContent).toContain(answer.gate.source);
+  expect(slot.getByRole("region", { name: "Project root rules" }).textContent).toContain(answer.root.note);
+  expect(slot.getByText(answer.refusal.message).closest("[role=alert]")!.textContent).toContain("A launch would be refused now");
+  expect(slot.getByText("Parent: current lead of EXA-1, thr_lead")).toBeTruthy();
+  fireEvent.change(slot.getByLabelText("Parent session"), { target: { value: "thr_other" } });
+  expect(slot.queryByRole("region", { name: "Brief" })).toBeNull();
+});
+
+it("turns script arguments into argv line by line and ignores an answer that an edit overtook", async () => {
+  let finish!: (value: typeof answer) => void;
+  const preview = vi.fn(() => new Promise(resolve => { finish = resolve; }));
+  const slot = previewSlot({}, { cards: [], roles: ["executor"], bundledBuilder: false }, preview);
+  const script = await slot.findByLabelText("Script arguments") as HTMLTextAreaElement;
+  fireEvent.change(slot.getByLabelText("Card"), { target: { value: "EXA-1" } });
+  fireEvent.change(script, { target: { value: "--card={card}\n--role\n{role}\n--note\ntwo words\n--empty\n\n--blank\n  \n" } });
+  fireEvent.change(slot.getByLabelText("Parent session"), { target: { value: " thr_lead " } });
+  await act(async () => { fireEvent.click(slot.getByRole("button", { name: "Show brief" })); });
+  expect(preview).toHaveBeenCalledWith({ projectId: "proj_sample", parentThreadId: "thr_lead",
+    args: ["--card=EXA-1", "--role", "executor", "--note", "two words", "--empty", "", "--blank", "  "] });
+  expect(slot.getByRole("button", { name: "Building…" })).toBeTruthy();
+  fireEvent.change(slot.getByLabelText("Card"), { target: { value: "EXA-2" } });
+  await act(async () => { finish(answer); });
+  expect(slot.queryByRole("region", { name: "Brief" })).toBeNull();
+});
+
+it("adds the launch fields that a Card project needs", async () => {
+  const preview = vi.fn(() => answer);
+  const slot = previewSlot({ method: "card", modelTiers: { standard: "codex/example-model", ordered: ["codex/a", "codex/b"] } },
+    { cards: [], roles: ["executor"], bundledBuilder: false }, preview);
+  const show = await slot.findByRole("button", { name: "Show brief" });
+  await waitFor(() => expect((show as HTMLButtonElement).disabled).toBe(false));
+  expect(slot.queryByLabelText("Script arguments")).toBeNull();
+  fireEvent.change(slot.getByLabelText("Card"), { target: { value: "EXA-1" } });
+  fireEvent.change(slot.getByLabelText("Task"), { target: { value: "- Build the export." } });
+  await act(async () => { fireEvent.click(show); });
+  expect(preview).toHaveBeenCalledWith({ projectId: "proj_sample",
+    args: ["--card", "EXA-1", "--role", "executor", "--tier", "standard", "--effort", "medium", "--task=- Build the export."] });
+});
+
+it("still previews typed values after the lists fail to load", async () => {
+  const preview = vi.fn(() => answer);
+  const failed = renderSlot(app.navPanels[0]!, { subPath: "" }, { rpc: {
+    "settings.read": () => ({ projects: [{ id: "proj_sample", name: "Sample", values: { enabled: true, method: "script", instruction: "", script: "spawn.py", remote: "", branch: "", machine: "", ttlMinutes: 10 } }] }),
+    report: () => ({ from: "2025-01-01", to: "2025-01-01", coverageStartedAt: "2025-01-01T00:00:00.000Z", projects: [] }),
+    "preview.options": () => { throw new Error("Offline"); },
+    preview,
+  } });
+  expect((await failed.findByText("Could not list cards and roles: Offline")).getAttribute("role")).toBe("alert");
+  fireEvent.change(failed.getByLabelText("Role"), { target: { value: "impl" } });
+  const show = failed.getByRole("button", { name: "Show brief" }) as HTMLButtonElement;
+  expect(show.disabled).toBe(false);
+  await act(async () => { fireEvent.click(show); });
+  expect(preview).toHaveBeenCalledOnce();
+});
+
+it("suggests open cards under a Card field that takes any key", async () => {
+  const preview = vi.fn(() => answer);
+  const slot = previewSlot({}, { cards: [{ key: "EXA-1", title: "Export" }, { key: "EXA-2", title: "Import" }], roles: ["impl"], bundledBuilder: true }, preview);
+  const show = await slot.findByRole("button", { name: "Show brief" });
+  await waitFor(() => expect((show as HTMLButtonElement).disabled).toBe(false));
+  const card = slot.getByRole("combobox", { name: "Card" }) as HTMLInputElement;
+  const options = () => slot.queryAllByRole("option").map(option => option.textContent);
+  expect(options()).toEqual([]);
+  act(() => card.focus());
+  expect(options()).toEqual(["EXA-1 · Export", "EXA-2 · Import"]);
+  fireEvent.keyDown(card, { key: "ArrowDown" });
+  expect(document.activeElement!.textContent).toBe("EXA-1 · Export");
+  fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+  expect(document.activeElement).toBe(card);
+  expect(options()).toEqual([]);
+  fireEvent.change(card, { target: { value: "imp" } });
+  expect(options()).toEqual(["EXA-2 · Import"]);
+  fireEvent.click(slot.getByRole("option", { name: "EXA-2 · Import" }));
+  expect(card.value).toBe("EXA-2 · Import");
+  expect(options()).toEqual([]);
+  await act(async () => { fireEvent.click(show); });
+  expect(preview).toHaveBeenLastCalledWith({ projectId: "proj_sample", args: ["--card", "EXA-2", "--role", "impl"] });
+  fireEvent.change(card, { target: { value: "EXA-99" } });
+  expect(options()).toEqual([]);
+  await act(async () => { fireEvent.click(show); });
+  expect(preview).toHaveBeenLastCalledWith({ projectId: "proj_sample", args: ["--card", "EXA-99", "--role", "impl"] });
 });

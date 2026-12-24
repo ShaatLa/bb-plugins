@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { definePluginApp, UrlLink, useRpc } from "@get-bb/plugin-sdk/app";
 import type { rpcContract } from "./server";
 import { GateActivity } from "./activity";
+import { BriefPreview } from "./brief-preview";
 import { invalidBranch, isBuilderBranch } from "./branch";
 import { Button } from "./components/ui/button";
 import { Icon } from "./components/ui/icon";
@@ -154,6 +155,9 @@ function GateProjectView({ showActivity = false }: { showActivity?: boolean }) {
     <p role="alert" className="text-xs text-destructive empty:hidden">{saveError}</p>
     {showActivity ? <>
       <GateActivity key={selected} projectId={selected} days={days} onDaysChange={setDays} />
+      {/* The form depends on how the project launches, so a changed method or script starts it afresh. */}
+      <BriefPreview key={JSON.stringify([selected, project.values.method, project.values.script])} projectId={selected} method={project.values.method}
+        tiers={Object.entries(project.values.modelTiers ?? {}).filter(([, value]) => typeof value === "string").map(([name]) => name)} />
       <details className="group">
         <Button asChild variant="outline" className="w-full cursor-pointer list-none justify-between px-3 font-normal [&::-webkit-details-marker]:hidden">
           <summary>

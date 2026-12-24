@@ -13,6 +13,7 @@ import type { ExperimentAssignment } from "./experiment";
 import { registerGateCli } from "./cli";
 import { createMetrics, reportContract } from "./metrics";
 import { createRetention } from "./retention";
+import { createPreview, previewContract } from "./preview";
 import { createProcessSourceResolver, isProcessPath, type ProcessSource } from "./process-source";
 import { invalidRemote, isBuilderRemote } from "./remote";
 import { briefInput, createStart, machineSetting, readProcessInstructions, startInput, startOutput, startV2, startV2Input, startV2Output } from "./start";
@@ -62,6 +63,7 @@ export const rpcContract = defineRpcContract({
   "activeCards.operatorCloseGrant.v1": { input: operatorCloseGrantInput, output: operatorCloseGrantOutput },
   "start.v2": { experimental_description: "Run the project builder and return a launch result or a confirmed pre-mint refusal.", input: startV2Input, output: startV2Output },
   ...reportContract,
+  ...previewContract,
   mint: {
     experimental_description: 'After following the configured workflow, mint one admission for the same project, parent and exact brief, e.g. {"projectId":"proj_example","parentThreadId":"thr_example","brief":"Review the proposed change."}. Submit the returned prompt verbatim once. In Script and Card mode, start handles minting.',
     input: z.object({ projectId: z.string().regex(/^proj_[a-z0-9]+$/), parentThreadId: z.string().regex(/^thr_[a-z0-9]+$/), brief: briefInput }).strict(),
@@ -104,7 +106,7 @@ export default async function plugin(bb: BbPluginApi) {
     return `Read and follow the current launch instructions with bb agent-spawn-gate instructions --project ${projectId}.
 Call RPC mint with {"projectId":"${projectId}","parentThreadId":"${parent}","brief":"Review the proposed change."}. Save your actual request to request.json and run bb plugin rpc call ${bb.pluginId} mint --input-file request.json --json. Save the returned prompt verbatim to prompt.txt and submit it once with bb thread spawn --project ${projectId} --parent-thread ${parent} --prompt-file prompt.txt. If the prompt changes or the admission expires, mint again.`;
   };
-  bb.agents.contributeInstructions(({ projectId, threadId }) => {
+  const spawnInstructions = (projectId: string, threadId: string | null) => {
     const rules = policy(projectId);
     if (!rules.enabled) return null;
     const tiers = Object.entries(rules.modelTiers).filter(([, value]) => typeof value === "string").map(([name]) => name).sort();
@@ -112,7 +114,8 @@ Call RPC mint with {"projectId":"${projectId}","parentThreadId":"${parent}","bri
 ${launchInstructions(rules, projectId, threadId)}${hasAllowlist(rules.modelTiers) ? `
 Name a model tier (${tiers.join(", ")}), never a model ID: Spawn Gate starts the tier's current model and refuses other model IDs.` : ""}
 Use the configured workflow. Changing gate settings to get a child started changes the policy for every start in the project.`;
-  });
+  };
+  bb.agents.contributeInstructions(({ projectId, threadId }) => spawnInstructions(projectId, threadId));
   const db = bb.storage.database();
   db.exec(`CREATE TABLE IF NOT EXISTS admissions (thread TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS tokens (digest TEXT PRIMARY KEY, project TEXT NOT NULL, parent TEXT NOT NULL, brief TEXT NOT NULL, expires INTEGER NOT NULL);
@@ -336,6 +339,7 @@ Use the configured workflow. Changing gate settings to get a child started chang
   void recoverOutstanding().catch(() => undefined);
   createRetention(bb, db, expireTokens, metrics.invalidateReports).schedule();
   registerGateCli(bb, { start, report: metrics.report, configGet, configSet, readInstructions });
+  const briefPreview = createPreview(bb, start, policy, spawnInstructions);
   bb.rpc.register(rpcContract, {
     async "settings.read"() {
       return { projects: (await bb.sdk.projects.list()).map(project => ({ id: project.id, name: project.name, values: view(project.id) })) };
@@ -343,6 +347,8 @@ Use the configured workflow. Changing gate settings to get a child started chang
     "settings.write": ({ projectId, values }) => writeProject(projectId, values),
     "config.get": configGet,
     "config.set": configSet,
+    "preview.options": ({ projectId }, context) => briefPreview.options(projectId, context.experimental_signal),
+    preview: (input, context) => briefPreview.preview(input, context.experimental_signal),
     "tiers.start.v1": (input, context) => createTierStart(bb, policy)(input, context.experimental_signal),
     mint: (input, context) => mint(input, async () => {
       const rules = policy(input.projectId);

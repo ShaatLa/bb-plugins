@@ -361,6 +361,21 @@ over-pace pinned launches and their caller-supplied reasons. Events and totals
 have no automatic expiry.
 Earlier counts are preserved without reconstructing missing events.
 
+## Brief preview
+
+The **Spawn Gate** page shows what a new session would start with before anything
+is launched: the project root rules from Project Instructions, the role file
+that a Card brief names, the brief itself and the lines Spawn Gate adds to the
+session's instructions, each with its source and size. Pick a card and a role;
+a custom builder also takes its argv, one argument per line. The brief is the one
+a dry run builds with the same parent and arguments. A preview mints no
+admission, starts nothing and adds nothing to the activity report, and it stays
+visible when a later check, such as the active-card limit, would refuse the
+launch. RPC `preview` takes `{projectId,args,parentThreadId?}`. `args` is the same
+argv as `start` takes, except that in Card mode the preview refuses the
+`--brief-file` option. In Script mode the arguments reach the builder unchanged.
+bb's own system text and what other plugins add are not shown.
+
 ## Mint RPC
 
 After following the configured workflow, call:
