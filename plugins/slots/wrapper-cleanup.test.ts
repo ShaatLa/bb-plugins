@@ -133,6 +133,14 @@ it.each([
   expect(Object.values(await returnStates(w))).toEqual([expect.stringContaining(`\nresult=${result}\n`)]);
   expect(await unreturned(w)).toHaveLength(1);
 }, 60000);
+it("says folder-left, not complete, when the result folder could not be removed", async () => {
+  const w = await world();
+  const r = await w.sh("mkdir -p out; echo remote > out/x.txt", { REMOVE_RESULT_FAIL: "1" });
+  expect(r.status, r.stderr).toBe(0); expect(r.stderr).toContain("could not be removed and expire there");
+  expect(Object.values(await returnStates(w))).toEqual([expect.stringMatching(/\nresult=folder-left\n$/)]);
+  expect(await w.read("out/x.txt")).toBe("remote\n"); expect(await unreturned(w)).toEqual([]);
+  expect((await returnFiles(w)).some(f => f.endsWith("/ret.meta"))).toBe(true);
+}, 60000);
 it("counts kept files and deletions that already hold what came back as returned", async () => {
   const w = await world();
   const r = await w.sh('echo new > edit.txt; rm pkg/a.txt; echo new > "$REPO/edit.txt"; rm "$REPO/pkg/a.txt"');
@@ -180,6 +188,7 @@ it("a second run of the worktree while the first return is being applied leaves 
 }, 90000);
 it.each([
   ["has returned it", "pid=1\nresult=complete\n", /use=use-7 \(run term_abcdefghij\) has since come back, nothing is lost/],
+  ["has returned it and left the result folder", "pid=1\nresult=folder-left\n", /use=use-7 \(run term_abcdefghij\) has since come back, nothing is lost/],
   ["was killed", "pid=GONE\n", /\(use=use-7, run term_abcdefghij\) did not confirm/],
   ["ended with a part kept", "pid=1\nresult=partial\n", /\(use=use-7, run term_abcdefghij\) did not confirm/],
   ["is not of this machine", undefined, /\(use=use-7, run term_abcdefghij\) did not confirm/],
@@ -901,6 +910,27 @@ it("a cancel while the process table cannot be read signals nothing and keeps th
     for (const [name, pid] of Object.entries(run)) await until(`${name} to end`, () => !alive(pid));
     expect(lockFree(`${w.mirror}.flock`)).toBe(true);
   } finally { killAll(run); }
+}, 90000);
+
+it("a cancel during packaging ends the writer once the process table can be read, though it never could before", async () => {
+  const w = await world(), ready = join(w.home, "pack-ready"), blind = join(w.home, "no-ps"), pidfile = join(w.home, "writer-pid");
+  await shim(w, "ps", '[ ! -e "$HOME/no-ps" ] || exit 1');
+  await writeFile(blind, "");
+  const writer = 'process.on("SIGHUP",()=>{});process.on("SIGTERM",()=>{});require("fs").writeFileSync(process.env.HOME+"/writer-ready","");setInterval(()=>{},1000)';
+  const command = `node -e '${writer}' >/dev/null 2>&1 & echo $! > "$HOME/writer-pid"; ${boundedWait("$HOME/writer-ready", { predicate: "-e" })}`;
+  let pid = 0;
+  try {
+    const c = w.start(command, { TERMINAL_CLOSE: "1", SLOTS_RUN_TEST_GRACE: "1", SLOTS_RUN_TEST_PACK_READY: ready, SLOTS_RUN_TEST_PACK_RELEASE: join(w.home, "pack-release") });
+    await until("packaging after foreground exit", () => exists(ready));
+    pid = Number(await readFile(pidfile, "utf8"));
+    process.kill(-c.pid!, "SIGTERM");
+    expect(await exited(c)).toBe(130);
+    await sleep(3000); // past the grace
+    expect([alive(pid), lockFree(`${w.mirror}.flock`)]).toEqual([true, false]);
+    await rm(blind);
+    await until("writer exit", () => !alive(pid));
+    await until("mirror unlocked", () => lockFree(`${w.mirror}.flock`));
+  } finally { if (pid && alive(pid)) try { process.kill(pid, "SIGKILL"); } catch { /* gone */ } }
 }, 90000);
 
 it("a process that survives the cancel is reported, not clean, and keeps the next run of the same mirror waiting", async () => {

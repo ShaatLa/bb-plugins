@@ -161,13 +161,14 @@ none: release the lease yourself after the child reports.
 Manager commands: `prioritize <req> --priority high|urgent|normal`,
 `revoke <lease> --reason "..."`, `grant <req>` (no force),
 `capacity --pool heavy 4`. Only the manager or owner runs them; other agents must
-not, and ask the manager instead. The tools do not check the caller in v1.
+not, and ask the manager instead. The admin agent tools refuse a caller that is
+not the current observer; the `bb slots` CLI does not check who calls it.
 Anyone may inspect `status` and `log --since 2h --limit 100`. V1 supports only
 the BB server host.
 
-On start, a manager session runs `bb slots observer --self`. The manager (observer) session alone gets the admin tools (`slots_setCapacity`, `slots_grant`, `slots_revoke`, `slots_prioritize`, `slots_observer`, `slots_config`); after becoming observer, start a new turn, and if they are still missing, restart the session. The `bb slots` CLI works meanwhile.
+With no Work Board tracker selected (`observerProjectId` unset), a manager session runs `bb slots observer --self` on start. With one selected, the tracker's current manager is the observer, and that command changes only the fallback thread. The manager (observer) session alone gets the admin tools (`slots_setCapacity`, `slots_grant`, `slots_revoke`, `slots_prioritize`, `slots_observer`, `slots_config`); after becoming observer, start a new turn, and if they are still missing, restart the session. The `bb slots` CLI works meanwhile.
 
-The manager can send one kind of notice to a different thread: `bb slots observer route <event> <thread|none>` (setting `observerEventThreads`, `event=thread_id,...`). A kind without a route goes to the observer; `none` removes a route. `bb slots log` shows each copy as `<event> → <thread> (event-setting|general-observer), sent|failed`. Before installing an older Slots release, clear the routes (`bb slots config unset observerEventThreads`, or `observer route <event> none` for each kind): the older release rejects the key at start.
+The manager can send one kind of notice to a different thread: `bb slots observer route <event> <thread|none>` (setting `observerEventThreads`, `event=thread_id,...`). A kind without a route goes to the observer; `none` removes a route. `bb slots log` shows each copy as `<event> → <thread> (event-setting|general-observer), sent|failed`. Before installing an older Slots release, clear the routes (`bb slots config unset observerEventThreads`, or `observer route <event> none` for each kind): the older release rejects the key at start. Before installing a release older than 0.51.0, which does not know `observerProjectId`, also run `bb slots config unset observerProjectId`.
 
 Configuration: read and change one key at a time. `bb slots config get <key>`
 returns that key only; `bb slots config set <key> <value>` and

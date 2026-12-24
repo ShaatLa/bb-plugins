@@ -635,3 +635,63 @@ test("an unavailable tracker manager displays the saved fallback", async () => {
   expect(await slot.findByText("Operator · Fallback · 2 of 10 events on")).toBeTruthy();
   expect(slot.getByText("Currently receiving notifications.")).toBeTruthy();
 });
+
+/** A page with tracker A selected, whose answers about the current observer wait until the test gives them. */
+function trackerPage({ list, check }: { list?: () => Promise<unknown>; check?: () => Promise<unknown> } = {}) {
+  let values: Partial<Record<SettingKey, number | string>> = { observerProjectId: "proj_a", observerThreadId: "thr_fallback00001" };
+  const held: { answer: () => void; reject: () => void }[] = [];
+  const answerFor = (projectId: string) => ({ ok: true, data: { projectId, source: "manager", tracker: { id: `tracker_${projectId}`, name: `Tracker ${projectId}`, url: "/example" }, threadId: "thr_manager000001", title: `Manager ${projectId}`, events: [], eventThreads: {} } });
+  const projects = [{ id: "proj_a", name: "Project A" }, { id: "proj_b", name: "Project B" }];
+  const slot = renderSlot(app.settingsSections[0], {}, { rpc: {
+    settingsRead: () => ({ ok: true, data: form(values) }),
+    settingsWrite: (input: unknown) => { values = { ...values, ...(input as { values: typeof values }).values }; return { ok: true, data: form(values) }; },
+    observer: (input: unknown) => {
+      const { projectId } = input as { projectId?: string };
+      if (projectId) return check ? check() : answerFor(projectId);
+      const asked = String(values.observerProjectId);
+      return new Promise((resolve, reject) => { held.push({ answer: () => resolve(answerFor(asked)), reject: () => reject(new Error("no answer")) }); });
+    },
+    status: () => ({ ok: true, data: status }),
+  }, sdk: { projects: { list: list ?? (async () => projects), get: async () => ({ name: "Example project" }) }, threads: { get: async () => ({ title: "Fallback", projectId: "proj_a" }) } } as never });
+  const give = async (how: "answer" | "reject" = "answer") => { await act(async () => { for (const one of held.splice(0)) one[how](); }); };
+  const selector = () => slot.getByRole("combobox", { name: "Choose tracker by bb project" });
+  return { slot, give, selector, held };
+}
+const unconfirmed = (slot: ReturnType<typeof trackerPage>["slot"]) => {
+  expect(slot.getByText("Observer status unconfirmed")).toBeTruthy();
+  expect(slot.getByText("Observer status unconfirmed · 2 of 10 events on")).toBeTruthy();
+  expect(slot.queryByText(/Manager unavailable/)).toBeNull();
+  expect(slot.queryByText(/Current manager/)).toBeNull();
+  expect(slot.queryByText("Currently receiving notifications.")).toBeNull();
+};
+
+test("before the first observer answer the status is unconfirmed, and the saved project already shows by name", async () => {
+  // The per-project tracker checks never end.
+  const { slot, give, selector, held } = trackerPage({ check: () => new Promise(() => {}) });
+  await vi.waitFor(() => expect(held.length).toBeGreaterThan(0));
+  unconfirmed(slot);
+  await vi.waitFor(() => expect(selector().textContent).toContain("Project A"));
+  await give();
+  expect(await slot.findByText("Tracker proj_a · Current manager: Manager proj_a")).toBeTruthy();
+});
+
+test("another tracker selection never shows an earlier answer", async () => {
+  const { slot, give, selector, held } = trackerPage();
+  await vi.waitFor(() => expect(held.length).toBeGreaterThan(0));
+  await give();
+  await slot.findByText("Tracker proj_a · Current manager: Manager proj_a");
+  await act(async () => { await pick(selector(), "Project B"); });
+  unconfirmed(slot);
+  await act(async () => { await pick(selector(), "Project A"); });
+  unconfirmed(slot);
+  await give();
+  expect(await slot.findByText("Tracker proj_a · Current manager: Manager proj_a")).toBeTruthy();
+});
+
+test("a rejected observer call stays unconfirmed, and the saved project shows by its ID without the project list", async () => {
+  const { slot, give, selector, held } = trackerPage({ list: async () => { throw new Error("no projects"); } });
+  await vi.waitFor(() => expect(held.length).toBeGreaterThan(0));
+  await give("reject");
+  unconfirmed(slot);
+  expect(selector().textContent).toContain("proj_a");
+});

@@ -275,6 +275,8 @@ case "$1 $2" in
       [ -z "$DONE_STEP_HANG" ] || exec sleep 20 ;;
     esac ;;
   "slots heartbeat")
+    # MIRROR_CLEAR_FAIL: the first report that the mirror wait ended does not arrive.
+    case " $* " in *" --mirror-wait 0 "*) if [ -n "$MIRROR_CLEAR_FAIL" ] && [ ! -e "$LOG.clear-failed" ]; then : > "$LOG.clear-failed"; exit 1; fi ;; esac
     if [ -n "$GRANT_TRACE" ]; then
       if grep -q '^slots-run: grant use use-11 lease lease-12 host host_example$' "$GRANT_TRACE"; then
         echo "target-order heartbeat-after-grant" >> "$LOG"
@@ -319,7 +321,7 @@ case "$1 $2" in
     fi
     [ -z "$READ_FAIL" ] || case $last in */ret.[0-9]*) exit 1 ;; esac
     cat "$last"; rc=$?; case $last in $CLOCK_READ_GLOB) [ -z "$CLOCK_READ_GLOB" ] || echo "$CLOCK_AFTER_READ" > "$SLOTS_RUN_TEST_CLOCK" ;; esac; exit $rc ;;
-  "file remove") if [ -n "$REMOVE_FAIL" ]; then case $last in *.unreturned.*) exit 1 ;; esac; fi; rm -rf "$last" ;;
+  "file remove") if [ -n "$REMOVE_FAIL" ]; then case $last in *.unreturned.*) exit 1 ;; esac; fi; if [ -n "$REMOVE_RESULT_FAIL" ]; then case $last in */returns/*) exit 1 ;; esac; fi; rm -rf "$last" ;;
   # TERMINAL_CLOSE: as the BB host daemon closes a terminal: HUP to the group of its root process, the runner, and KILL to that group 2 s later.
   "terminal close") if [ -n "$TERMINAL_CLOSE" ] && p=$(cat "$LOG.term.$3" 2>/dev/null); then kill -s HUP -- "-$p" 2>/dev/null; sleep 2; kill -s KILL -- "-$p" 2>/dev/null; fi ;;
   "terminal show") if [ -n "$TARGET_SCROLL$FAKE_RECOVER" ]; then printf '{"exitCode":69}'; fi ;;

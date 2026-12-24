@@ -46,7 +46,7 @@ return_state_open() {
 return_state_close() {
   [ -n "${rs_file:-}" ] || return 0
   # What was already applied stays the answer; anything else an interrupt cut short is an interrupt.
-  case $rs_result in complete|marker-left|partial) ;; *) [ -z "$interrupted" ] || rs_result=interrupted ;; esac
+  case $rs_result in complete|marker-left|folder-left|partial) ;; *) [ -z "$interrupted" ] || rs_result=interrupted ;; esac
   { printf 'result=%s\n' "$rs_result"; [ "$rs_result" != partial ] || cat "$dir/apply-names"; } 2>/dev/null >>"$rs_file"
 }
 # An earlier run's warning in the captured output is reworded when its state file on this machine says that its wrapper is still returning the
@@ -57,7 +57,7 @@ calm_returns() {
     cr_file=$HOME/.bb-slots/return-state/$cr_term
     [ -f "$cr_file" ] || continue
     case $(sed -n 's/^result=//p' "$cr_file" 2>/dev/null) in
-      complete) cr_text='has since come back' ;;
+      complete|folder-left) cr_text='has since come back' ;;
       "") cr_pid=$(sed -n 's/^pid=//p' "$cr_file" 2>/dev/null)
         case ${cr_pid:-x} in *[!0-9]*) continue ;; esac
         kill -0 "$cr_pid" 2>/dev/null || continue
@@ -242,14 +242,6 @@ sub list_dir {
   my @n = grep { $_ ne "." && $_ ne ".." } readdir $d; closedir $d; return @n;
 }
 my $mode = shift @ARGV;
-# Darwin ps exposes sess as a redacted kernel pointer on recent macOS. getsid(2)
-# returns the actual numeric session ID; 310 is SYS_getsid on Darwin.
-if ($mode eq "session") {
-  exit 1 unless $^O eq "darwin" && defined $ARGV[0] && $ARGV[0] =~ /^[0-9]+$/;
-  my $sid = syscall(310, 0 + $ARGV[0]);
-  exit 1 if $sid <= 1;
-  print "$sid\n"; exit 0;
-}
 # The temp root is only trusted when every component and its marker are owned and real.
 sub tmp_root {
   my ($root) = @_;
@@ -677,7 +669,7 @@ if ($mode eq "exec" || $mode eq "execreg" || $mode eq "postcancel") {
   # not get. Without a cancel it ends with the command. A canceled run (a signal, or the runner is gone) is different: it lists every
   # process of the run before any of them is signaled, follows them into other groups, ends them, and stays while one of them lives. A
   # process that left the group and lost its parent before the cancel cannot be attributed to the run.
-  my ($reg, $seed, $session) = $mode eq "postcancel" ? splice(@ARGV, 0, 3) : ($mode eq "execreg" ? shift @ARGV : "", 0, 0);
+  my ($reg, $seed) = $mode eq "postcancel" ? splice(@ARGV, 0, 2) : ($mode eq "execreg" ? shift @ARGV : "", 0);
   my %num = (HUP => 1, INT => 2, QUIT => 3, TERM => 15);
   my $got = "";
   $SIG{$_} = sub { $got ||= $_[0] } for keys %num;
@@ -727,16 +719,21 @@ if ($mode eq "exec" || $mode eq "execreg" || $mode eq "postcancel") {
       $rows{$p} = [$up, $group, "@start", $sess] if @start == 5 && $p != $ps && $state !~ /^Z/;
     }
     close $h or return undef;
-    if ($mode eq "postcancel" && $^O eq "darwin") {
-      # Only the original group needs the session check. A disappearing PID is
-      # an incomplete reading: preserve the identities and retry the scan.
-      for my $p (grep { $rows{$_}[1] == $seed } keys %rows) {
-        my $sid = syscall(310, 0 + $p);
-        return undef if $sid <= 1;
-        $rows{$p}[3] = $sid;
+    return undef unless $rows{$$};
+    if ($mode eq "postcancel") {
+      # This process stays in the session of the runner, so its own row names that session. Only the original group needs the check.
+      if ($^O eq "darwin") {
+        # Darwin ps exposes sess as a redacted kernel pointer on recent macOS; getsid(2) returns the numeric ID (310 is SYS_getsid).
+        # A disappearing PID is an incomplete reading: preserve the identities and retry the scan.
+        for my $p ($$, grep { $rows{$_}[1] == $seed } keys %rows) {
+          my $sid = syscall(310, 0 + $p);
+          return undef if $sid <= 1;
+          $rows{$p}[3] = $sid;
+        }
       }
+      return undef unless $rows{$$}[3] =~ /^[0-9]+$/ && $rows{$$}[3] > 1;
     }
-    return $rows{$$} ? \%rows : undef;
+    return \%rows;
   };
   # %run: the verified processes of the run as pid => start. %led: the groups that one of them led and that still have members.
   my ($st, $deadline, %run, %led);
@@ -753,7 +750,7 @@ if ($mode eq "exec" || $mode eq "execreg" || $mode eq "postcancel") {
       next;
     }
     # A table that cannot be read verifies nothing: keep the lock and what is recorded, signal nothing, and read again.
-    if ($mode eq "postcancel" && ($seed !~ /^[0-9]+$/ || $session !~ /^[0-9]+$/ || $seed <= 1 || $session <= 1)) { select(undef, undef, undef, 1); next; }
+    if ($mode eq "postcancel" && ($seed !~ /^[0-9]+$/ || $seed <= 1)) { select(undef, undef, undef, 1); next; }
     if (my $rows = $table->()) {
       for my $p (keys %run) { delete $run{$p} unless $rows->{$p} && $rows->{$p}[2] eq $run{$p}; }
       my %live = map { $_->[1] => 1 } values %$rows;
@@ -764,7 +761,7 @@ if ($mode eq "exec" || $mode eq "execreg" || $mode eq "postcancel") {
         for my $p (keys %$rows) {
           my ($up, $group, $start) = @{ $rows->{$p} };
           # A direct child is the command, wherever it moved itself (setsid).
-          next if $p == $$ || $run{$p} || !($up == $$ || ($mode ne "postcancel" && $group == $$) || ($mode eq "postcancel" && $group == $seed && $rows->{$p}[3] == $session) || $led{$group} || $run{$up});
+          next if $p == $$ || $run{$p} || !($up == $$ || ($mode ne "postcancel" && $group == $$) || ($mode eq "postcancel" && $group == $seed && $rows->{$p}[3] == $rows->{$$}[3]) || $led{$group} || $run{$up});
           $run{$p} = $start; $more = 1;
         }
       }
@@ -1582,8 +1579,8 @@ mkdir -p "$base" || fail "cannot create $base"
 ( : >>"$m.flock" ) 2>/dev/null || fail "could not open the mirror lock file $m.flock"
 exec 9>>"$m.flock"
 # Another run from this worktree holds the mirror for its whole run. The wrapper is told on stderr that this one waits, and since when.
-lock_from=$(rnow) waited=
-mirror_wait() { [ -n "$waited" ] || { waited=1; echo "slots-run mirror-wait $nonce $lock_from" >&2; }; }
+lock_from= waited=
+mirror_wait() { [ -n "$waited" ] || { waited=1; lock_from=$(rnow); echo "slots-run mirror-wait $nonce $lock_from" >&2; }; }
 # First without blocking (status 2: another run holds it), so that the wait can be told.
 "$perl" -e "use Fcntl q(:flock); open(F, q(>&=9)) or exit 1; exit(flock(F, LOCK_EX|LOCK_NB) ? 0 : 2)" 2>/dev/null
 [ $? -ne 2 ] || mirror_wait
@@ -1604,8 +1601,8 @@ while ! mkdir "$m.lock" 2>/dev/null; do
 done
 : >"$m.lock/flock-owner"; legacy=1
 echo "slots-run mirror-locked $nonce" >&2
-# Waiting for another run is not part of the transfer: the deadline moves by the time the locks took.
-updead=$((updead + $(rnow) - lock_from))
+# Waiting for another run is not part of the transfer: the deadline moves by the time of a wait, and only of a wait.
+[ -z "$waited" ] || updead=$((updead + $(rnow) - lock_from))
 # The mirror is created only under both locks, so a cleaner never finds a half-made one it may remove. A budget that was over before the
 # wait began ends the attempt before the first change here.
 ! expired || fail "the transfer budget of this attempt ended while waiting for the mirror"
@@ -1787,12 +1784,10 @@ setup_step=
 rm -f "$m.hash"
 tmp_ready= tmp_created= tmp_launching=
 cmdpid= cancel_sig= post_command= post_cleanup= packpid=
-if [ "$(uname -s)" = Darwin ]; then runner_session=$("$perl" -e "$pl" session "$$" 2>/dev/null)
-else runner_session=$(ps -o sess= -p "$$" 2>/dev/null | tr -d " "); fi
 post_cancel() {
   [ -z "$post_cleanup" ] || return
   post_cleanup=1
-  "$perl" -e "$pl" postcancel "$reg" "$cmdpid" "$runner_session" </dev/null >/dev/null 2>&1 &
+  "$perl" -e "$pl" postcancel "$reg" "$cmdpid" </dev/null >/dev/null 2>&1 &
 }
 fwd() {
   cancel_sig=$1
@@ -2774,10 +2769,10 @@ bring_back() {
     rs_result=marker-left
     echo "slots-run: the files from ${name:-$host} are applied here, but the unreturned marker on that machine could not be removed; the copies stay in $recover (kept 8 days) and the marker ~/.bb-slots/work/$key.unreturned.$nonce there goes with them" >&2; return
   fi
-  rs_result=complete
+  rs_result=folder-left
   if [ -n "$interrupted" ]; then echo "slots-run: the files from ${name:-$host} are applied here, but the copies in $recover on that machine were not removed (kept 8 days)" >&2; return; fi
-  bounded_for 60 bb file remove --yes --recursive --host "$host" "$rhome/.bb-slots/returns/$term" >/dev/null 2>&1 ||
-    echo "slots-run: the files from ${name:-$host} are applied here; the copies in $recover on that machine could not be removed and expire there after 8 days" >&2
+  if bounded_for 60 bb file remove --yes --recursive --host "$host" "$rhome/.bb-slots/returns/$term" >/dev/null 2>&1; then rs_result=complete
+  else echo "slots-run: the files from ${name:-$host} are applied here; the copies in $recover on that machine could not be removed and expire there after 8 days" >&2; fi
 }
 # Copy the Git worktree to the leased machine and run the command there.
 git_snapshot() (
@@ -3382,7 +3377,7 @@ mirror_notice() {
 }
 clear_mirror_wait() {
   [ -f "$dir/mirror-reported" ] || return 0
-  bounded_for 10 bb slots heartbeat --use "$use" --mirror-wait 0 >/dev/null 2>&1 || :
+  bounded_for 10 bb slots heartbeat --use "$use" --mirror-wait 0 >/dev/null 2>&1 || return
   rm -f "$dir/mirror-reported"
 }
 # watch_mirror: while the wrapper follows the terminal, reads its output for those lines. A wait is said on stderr (again every 5 minutes)
@@ -3410,14 +3405,17 @@ EOF_SEEN
       bounded_for 20 bb slots heartbeat --use "$use" --mirror-wait "$since" >/dev/null 2>&1
       step=15
     done
-    clear_mirror_wait
+    # The command may run long after the lock: a report that did not arrive is sent again, so that the wait does not stay shown.
+    n=0
+    while [ "$n" -lt 15 ] && ! clear_mirror_wait; do n=$((n + 1)); sleep "$interval" >/dev/null 2>&1; done
     # Stays until stop_mirror_watch ends it, so its process ID never goes to another process.
     while kill -0 "$$" 2>/dev/null; do sleep "$interval" >/dev/null 2>&1; done
   ) & mirror_loop=$!
 }
 stop_mirror_watch() {
   [ -n "$mirror_loop" ] || return 0
-  pkill -KILL -P "$mirror_loop" 2>/dev/null; kill -KILL "$mirror_loop" 2>/dev/null; wait "$mirror_loop" 2>/dev/null; mirror_loop=
+  # Stopped first, so that the shell of the loop cannot report the child that is killed under it.
+  kill -STOP "$mirror_loop" 2>/dev/null; pkill -KILL -P "$mirror_loop" 2>/dev/null; kill -KILL "$mirror_loop" 2>/dev/null; wait "$mirror_loop" 2>/dev/null; mirror_loop=
   clear_mirror_wait
 }
 # take_marks: removes the mirror lines from the captured output. A wait that no read saw is still said.
@@ -3941,7 +3939,7 @@ start=$(ps -o lstart= -p "$$" 2>/dev/null) || start=
     [ ! -e "$dir/stop" ] && kill -0 "$$" 2>/dev/null || exit
     if [ -n "$start" ]; then
       # A group signal can interrupt ps even though this loop ignores it. Retry the identity check before renewing.
-      current=$(ps -o lstart= -p "$$" 2>/dev/null) || { ps_status=$?; [ "$ps_status" -le 128 ] && exit; continue; }
+      current=$(ps -o lstart= -p "$$" 2>/dev/null) || continue
       [ -n "$current" ] && [ "$current" = "$start" ] || exit
     fi
     bb slots heartbeat --use "$use" >/dev/null 2>&1 & hp=$!
@@ -4080,13 +4078,12 @@ run_grouped_launch() {
   ) & hp=$!
   # A signal that came before the supervisor was known is passed on now.
   [ -z "$gsig" ] || { sig=$gsig; gsig=; fwd_group "$sig"; }
-  # A signal ends `wait` with 128+signal. Ask again after each one, not while `kill -0` finds the supervisor: the shell may have reaped it
-  # already (dash does so after any command), and it keeps the status until asked. The supervisor may itself exit 127.
-  grc=
+  # A signal ends `wait` with 128+signal. Ask again after such a status, not while `kill -0` finds the supervisor: the shell may have reaped it
+  # already (dash does so after any command), and it keeps the status until asked. A status up to 128 is the one of the supervisor, even when a
+  # signal came right after `wait` returned: asking again would lose it. The supervisor may itself exit 127.
   while :; do
-    signalled=; wait "$gpid"; w=$?
-    grc=$w
-    [ -n "$signalled" ] || break
+    signalled=; wait "$gpid"; grc=$?
+    [ -n "$signalled" ] && [ "$grc" -gt 128 ] || break
   done
   n=0
   while kill -0 "$hp" 2>/dev/null && [ "$n" -lt 200 ]; do sleep 0.05; n=$((n + 1)); done

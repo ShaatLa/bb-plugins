@@ -98,11 +98,13 @@ const waitReports = (log: string) => log.split("\n").filter(line => line.include
 it("says that a second run from the same worktree waits for the mirror, and runs it after the first with the same result", async () => {
   const w = await world(), first = join(w.dir, "release-first"), second = join(w.dir, "started");
   const command = `echo start >> "${second}"; ${boundedWait(first, { predicate: "-e" })}; echo out; exit 3`;
-  const one = watched(w, command, { LIVE_OUTPUT: "1" });
+  // A long interval: the watch of the wait is then inside its sleep when it is stopped, which is when the shell would report the kill.
+  const watching = { LIVE_OUTPUT: "1", SLOTS_RUN_TEST_STEP: "0.3" };
+  const one = watched(w, command, watching);
   let two: ReturnType<typeof watched> | undefined;
   try {
     await until(() => exists(second), "the first command");
-    two = watched(w, command, { LIVE_OUTPUT: "1" });
+    two = watched(w, command, watching);
     await until(() => notices(two!.seen.err).length > 0, "the waiting line");
     await until(async () => waitReports(await w.log()).length > 0, "the report to Slots");
     expect(await readFile(second, "utf8")).toBe("start\n"); // the second command has not started
@@ -114,6 +116,7 @@ it("says that a second run from the same worktree waits for the mirror, and runs
   const own = (text: string) => text.split("\n").filter(line => !line.startsWith("slots-run: ")).join("\n");
   expect(own(two.seen.out)).toBe(own(one.seen.out)); expect(own(one.seen.out)).toBe("out\n");
   expect(notices(one.seen.err)).toEqual([]); expect(notices(two.seen.err)).toHaveLength(1);
+  expect(one.seen.err + two.seen.err).not.toContain("Killed"); // the watch of the wait ends without a shell message
   expect(notices(two.seen.err)[0]).toMatch(/ since \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/);
   for (const text of [one.seen.out, one.seen.err, two.seen.out, two.seen.err]) expect(text).not.toContain("slots-run mirror-");
   const reports = waitReports(await w.log());
@@ -134,6 +137,32 @@ it("runs on the other machine after waiting for the mirror longer than its trans
   } finally { holder.kill("SIGKILL"); run.child.kill("SIGKILL"); }
   expect(run.seen.out).toContain("ran-remote"); expect(run.seen.err).not.toContain("retrying locally");
   expect(await w.log()).not.toContain("--retry-of");
+}, 60000);
+it("does not extend the transfer budget when the mirror lock was free", async () => {
+  const w = await world(), clock = join(w.dir, "clock"); await writeFile(clock, "1000000");
+  // The budget ends while the free directory lock is taken: nothing was waited for.
+  await shim(w, "mkdir", `case "$1" in *.lock) echo ${1_000_000 + 7300} > "$SLOTS_RUN_TEST_CLOCK" ;; esac`);
+  const r = await w.sh('if [ "$HOME" = "$FAKE_HOME" ]; then echo ran-remote; else echo ran-local; fi', { SLOTS_RUN_TEST_CLOCK: clock });
+  expect(r.status, r.stderr).toBe(0); expect(r.stdout).toContain("ran-local"); expect(r.stdout).not.toContain("ran-remote");
+  expect(r.stdout).toContain("the transfer budget of this attempt ended"); expect(r.stderr).toContain("retrying locally");
+}, 60000);
+it("reports the end of a mirror wait again when the report did not arrive, while the command still runs", async () => {
+  const w = await world(), work = join(w.home, ".bb-slots", "work"), finish = join(w.dir, "finish");
+  await mkdir(work, { recursive: true });
+  const holder = await holdMirror(join(work, `${w.key}.flock`));
+  const run = watched(w, `${boundedWait(finish, { predicate: "-e" })}; echo done-here`, { LIVE_OUTPUT: "1", MIRROR_CLEAR_FAIL: "1" });
+  const reports = async () => waitReports(await w.log().catch(() => "")); // the log appears with the first call
+  const cleared = async () => (await reports()).filter(line => line.endsWith("--mirror-wait 0")).length;
+  try {
+    await until(async () => (await reports()).length > 0, "the report to Slots");
+    holder.stdin.end();
+    await until(async () => await cleared() === 2, "the second report");
+    await sleep(500); // many intervals
+    expect(await cleared()).toBe(2); expect(run.child.exitCode).toBeNull();
+    await writeFile(finish, "");
+    expect(await run.done).toBe(0);
+  } finally { holder.kill("SIGKILL"); run.child.kill("SIGKILL"); }
+  expect(await cleared()).toBe(2);
 }, 60000);
 it.each([
   ["one read that already holds the locked line", "locked"],

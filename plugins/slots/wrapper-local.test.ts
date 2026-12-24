@@ -63,6 +63,20 @@ it.each([0, 7, 127])("preserves a running command's exit %i after SIGTERM and ho
   try { await waitFor(ready); process.kill(child.pid!, "SIGTERM"); expect(await within(exited, 10000)).toBe(status); }
   finally { await reap([child]); }
 });
+it("keeps the exit status of a command when a signal comes right after the wait for it returned", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "slots-signal-")); dirs.push(dir);
+  const bb = join(dir, "bb"), copy = join(dir, "slots-run.sh"), signalled = join(dir, "signalled");
+  await writeFile(bb, `#!/bin/sh\n${registering(`${REG_ID} host_local`)}\n`); await chmod(bb, 0o755);
+  const source = await readFile(join(import.meta.dirname, "slots-run.sh"), "utf8");
+  const waited = /signalled=; wait "\$gpid"; \w+=\$\?/;
+  expect(source).toMatch(waited);
+  await writeFile(copy, source.replace(waited, found => `${found}; [ -e "$SIGNALLED" ] || { : > "$SIGNALLED"; kill -TERM $$; }`));
+  const result = await runSh([copy, "--est", "1m", "--job", "test", "--", "sh", "-c", "exit 7"], {
+    cwd: import.meta.dirname, env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, HOME: dir, SIGNALLED: signalled, SLOTS_RUN_TEST_STEP: "0.01" }, timeout: 30000,
+  });
+  expect(await readFile(signalled, "utf8")).toBe(""); // the signal was sent
+  expect(result.status, result.stderr).toBe(7);
+});
 // pkill returns late: the helper is past its killed bind call before the wrapper goes on, and the command still must not start.
 // In the second case the supervisor has ended by then too, so the shell has reaped it before the wrapper asks for its status again.
 it.each([
@@ -406,10 +420,10 @@ it.each([[false, "SIGTERM"], [true, "SIGTERM"], [false, "SIGINT"], [true, "SIGIN
   const code = await exited;
   expect(code).toBe(7); expect((await readFile(log, "utf8")).match(/slots done/g)).toHaveLength(1);
 });
-it("retries the identity check after ps is interrupted by a signal", async () => {
+it.each([143, 1])("retries the identity check after ps is interrupted by a signal (exit %i)", async status => {
   const dir = await mkdtemp(join(tmpdir(), "slots-ps-interrupted-")); dirs.push(dir);
   const seen = join(dir, "seen"), interrupted = join(dir, "interrupted");
-  await fakeExe(join(dir, "ps"), `#!/bin/sh\ncase "$*" in "-o lstart= -p "*) if [ -e "$SEEN" ] && [ ! -e "$INTERRUPTED" ]; then : > "$INTERRUPTED"; exit 143; fi; : > "$SEEN" ;; esac\nexec /bin/ps "$@"\n`);
+  await fakeExe(join(dir, "ps"), `#!/bin/sh\ncase "$*" in "-o lstart= -p "*) if [ -e "$SEEN" ] && [ ! -e "$INTERRUPTED" ]; then : > "$INTERRUPTED"; exit ${status}; fi; : > "$SEEN" ;; esac\nexec /bin/ps "$@"\n`);
   const r = await run('case $2 in acquire) echo "use use-1 lease lease-2 renew 1 local-host host_local" ;; esac', waitLog(1), "", [], { PATH: `${dir}:${process.env.PATH}`, SEEN: seen, INTERRUPTED: interrupted });
   expect(r.result.status).toBe(0); expect(await readFile(interrupted, "utf8")).toBe("");
   expect(r.log).toContain("slots heartbeat"); expect(r.log.match(/slots done/g)).toHaveLength(1);

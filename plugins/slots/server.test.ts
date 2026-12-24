@@ -468,6 +468,9 @@ it("config CLI and tool share validation, unset explicit keys, and preserve conf
   expect((await h.harness.behavior.runCli(["config", "set", "portFrom", "42000"])).exitCode).toBe(1);
   expect((await h.harness.behavior.runCli(["config", "set", "unknown", "1"])).exitCode).toBe(1);
   expect((await h.harness.behavior.runCli(["config", "unset", "heavyCapacity", "--json"])).stdout).toContain('"set":false');
+  // The command the README and the skill give before a downgrade.
+  expect((await h.harness.behavior.runCli(["config", "set", "observerProjectId", "proj_example"])).exitCode).toBe(0);
+  expect((await h.harness.behavior.runCli(["config", "unset", "observerProjectId", "--json"])).stdout).toContain('"set":false');
   expect((await h.harness.behavior.runCli(["config", "get", "loadMax"])).stdout.trim()).toBe(`loadMax = ${(await h.view()).hostSettings.local.loadMax}`);
   await h.configure({ observerThreadId: "a" });
   const response = await h.harness.behavior.callAgentTool("slots_config", { operation: "set", key: "loadMax", value: 12 }, { threadId: "a" });

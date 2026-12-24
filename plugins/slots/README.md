@@ -466,7 +466,7 @@ never transferred to a child on another machine; that child leases its own.
 
 **Cleanup on the other machine.** Do not interrupt a remote run while its result returns: an interruption can leave an unreturned marker and files only in the mirror. Recover them with `bb slots mirror recover --host <machine> --worktree <path> --dry-run` (it shows what would happen and changes nothing), then the same command without `--dry-run` (see *Recovering an unreturned mirror* below). Nothing under `~/.bb-slots/recovery` is ever cleaned by Slots: the Slots operator deletes a backup folder once the files are safe.
 
-**Return state.** To see why a return did not finish, read `~/.bb-slots/return-state/<run id>` on the machine where `slots-run` ran (the run id is the `term_…` name in the result folder and the warning). It holds `pid=`, `use=`, `key=` and `host=` of the run and, once the wrapper has exited, `result=`: `complete` (applied and the marker removed), `marker-left` (applied, the marker could not be removed), `partial` (followed by `kept=`, `skipped=` and `skipped-deletion=` lines, one JSON string per path), `interrupted`, or the step that failed (`not-started`, `no-exit-code`, `remote-home`, `meta-unreadable`, `deadline`, `part-missing`, `over-limit`, `pack-failed`, `no-baseline`, `rejected`). A file without `result=` whose `pid` is gone belongs to a wrapper that was killed. A kept path whose returned content is already in your worktree (same kind, bytes and permission bits, or a deletion that is already done) does not count as kept. A state file older than 8 days is removed when a later remote run creates its own.
+**Return state.** To see why a return did not finish, read `~/.bb-slots/return-state/<run id>` on the machine where `slots-run` ran (the run id is the `term_…` name in the result folder and the warning). It holds `pid=`, `use=`, `key=` and `host=` of the run and, once the wrapper has exited, `result=`: `complete` (applied, and the marker and the result folder removed), `folder-left` (applied and the marker removed, but the result folder is still there: its removal failed or was interrupted; it expires after 8 days), `marker-left` (applied, the marker could not be removed), `partial` (followed by `kept=`, `skipped=` and `skipped-deletion=` lines, one JSON string per path), `interrupted`, or the step that failed (`not-started`, `no-exit-code`, `remote-home`, `meta-unreadable`, `deadline`, `part-missing`, `over-limit`, `pack-failed`, `no-baseline`, `rejected`). A file without `result=` whose `pid` is gone belongs to a wrapper that was killed. A kept path whose returned content is already in your worktree (same kind, bytes and permission bits, or a deletion that is already done) does not count as kept. A state file older than 8 days is removed when a later remote run creates its own.
 
 A remote run removes only what nobody can still be using,
 and never touches anything a live run or an unfinished transfer holds:
@@ -704,8 +704,9 @@ remain policy choices rather than machine-derived limits.
 | leaseTtlMinutes | 30 | 2–10080 minutes |
 | maxEstimateMinutes | 720 | 10–10080 minutes; longer estimates are refused |
 | heartbeatIntervalMinutes | 10 | 1–10079 minutes, below TTL |
-| observerThreadId | empty | optional thread ID, maximum 200 characters |
-| observerEventThreads | empty | `event=thread_id,event=thread_id`: a thread receiving that kind of observer notice instead of `observerThreadId`; known events only, one thread per event, each a live thread on the server host or a configured machine (any project); empty sends every kind to the observer. Change one kind with `bb slots observer route <event> <thread\|none>`; `config set` writes the whole map and replaces it |
+| observerThreadId | empty | optional thread ID, maximum 200 characters; with `observerProjectId` set it is the fallback |
+| observerProjectId | empty | optional bb project ID, maximum 200 characters: the current manager of that project's Work Board tracker is the observer |
+| observerEventThreads | empty | `event=thread_id,event=thread_id`: a thread receiving that kind of observer notice instead of the current observer (the tracker's manager, or the fallback); known events only, one thread per event, each a live thread on the server host or a configured machine (any project); empty sends every kind to the observer. Change one kind with `bb slots observer route <event> <thread\|none>`; `config set` writes the whole map and replaces it |
 | observerEvents | warn,expire,revoke,gate-hold,unleased-load,idle-lease,clock-resync,placement-digest | comma-separated allowed events; also grant,release,transfer,capacity; empty disables copies |
 | portFrom / portTo | 41000 / 41099 | 1–65535, first <= last |
 | grantMode | auto | auto / manual |
@@ -766,7 +767,8 @@ leaves configured.
 Downgrading: a release without this setting rejects `observerEventThreads` in
 `config.json` at start. Before installing an older release, clear it with
 `bb slots config unset observerEventThreads`, or run `bb slots observer route <event> none`
-for each routed kind.
+for each routed kind. Before installing a release older than 0.51.0, which does not know
+`observerProjectId`, also run `bb slots config unset observerProjectId`.
 
 The load watch scans own-user processes every 30 seconds and reads only pid, start time, CPU time and cwd; it never reads environment or command lines. Its cwd heuristic is local-host only, may miss short-lived processes and does not cover containers. Approximate measured cost: ~0.03% of one core in-process, ~0.6% including `ps`/`lsof` children on a busy 18-core machine; inspect `bb slots status --json` diagnostics. A0 request/acquire timeout exits 75 and retains queue position for retry with the same command. The default observer filter copies warnings, expiry and revocation. Grant,
 release (including thread end), transfer/return and capacity copies are opt-in; unleased-load, idle-lease, clock-resync and placement-digest are on by default; avoidable-local can also be selected.
@@ -1097,8 +1099,9 @@ clears Docker health holds at the next check.
   two consecutive observations without active heavy or service leases or any
   grants between samples are required. Continuous activity can delay detection.
 - `dockerHealthManagers` is a comma-separated mapping such as
-  `proj_example=thr_example`. An incident goes to the managers of the affected
-  projects. The configured Slots observer handles incidents without a project
+  `proj_example=thr_example`. Each mapped project uses its current Work Board
+  manager, and the mapped thread is the fallback. An incident goes to the managers of
+  the affected projects. The configured Slots observer handles incidents without a project
   recipient. `bb slots status --json` exposes the current state in
   `dockerHealth[hostId]`. `bb slots log --json` carries the sample, reasons and
   delivery outcome.
