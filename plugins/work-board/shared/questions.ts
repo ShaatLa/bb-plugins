@@ -185,7 +185,7 @@ export function assertStepsAtomic(steps: readonly string[], kept: readonly strin
 
 const ACTION = String.raw`(?:press|click|tap|open|close|select|choose|type|enter|scroll|drag|wait|check|verify|confirm|go|switch|reload|нажм|нажи|закро|закры|откро|откры|выбер|выбра|введ|введ|прокру|перетащ|подожд|дожд|провер|убед|перейд|переключ|обнов)`;
 // Actions chained inside one sentence: "then", or a comma or "and" followed by another action verb.
-const CHAINED = new RegExp(String.raw`\b(?:then|after that|afterwards)\b|затем|потом|после чего|,\s*(?:and\s+|и\s+)?${ACTION}|\s(?:and|и)\s+${ACTION}`, "iu");
+const CHAINED = new RegExp(String.raw`\b(?:then|after that|afterwards)\b|(?<!\p{L})(?:затем|потом|после чего)(?!\p{L})|,\s*(?:and\s+|и\s+)?${ACTION}|\s(?:and|и)\s+${ACTION}`, "iu");
 
 /** Each new or changed step is one action: a step that chains actions ("then", or a comma or "and" before another verb) is refused. Steps in `kept` are not checked, once each. */
 export function assertStepsSingleAction(steps: readonly string[], kept: readonly string[] = []): void {

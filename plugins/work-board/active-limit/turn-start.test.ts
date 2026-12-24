@@ -189,6 +189,45 @@ describe("a turn that would take a paused card back into the count", () => {
     expect(audit(f).filter((row) => row.outcome === "resumed")).toHaveLength(1);
   });
 
+  it.each(["a queued row", "an inline message the host queued"])("ends the pause when %s is sent past the gate, over the limit", async (kind) => {
+    const { f, hook, c } = await full();
+    const entry = makeQueueEntry({ id: "q1", threadId: c.threadId, content: text("continue"), originPluginId: null, senderThreadId: "thr_manager", waitingOn: { kind: "plugin", pluginId: "work-board", reason: "project_active_card_limit" } });
+    if (kind === "a queued row") expect(await send(hook, c.threadId, [agent()])).toMatchObject({ action: "wait" });
+    else {
+      expect(await hook(makeMessageDispatchHookContext({ thread: { id: c.threadId }, attempt: "start-turn", input: { text: "continue" }, initiator: "agent", senderThreadId: "thr_manager" }) as never)).toMatchObject({ action: "wait" });
+      await f.harness.emitThreadEvent("message.queued", { entry });
+    }
+    // Send now runs no hook pass: the dispatched row names the input, and the turn starts after it.
+    await f.harness.emitThreadEvent("message.dispatched", { entry });
+    expect(paused(f, c.task.id)).toBe(true);
+    expect(count(f)).toBe(2);
+    await begin(f, c.threadId, [agent()]);
+    expect(paused(f, c.task.id)).toBe(false);
+    expect(count(f)).toBe(3);
+  });
+
+  it("ends the pause when one row of a refused group is sent alone", async () => {
+    const { f, hook, c } = await full();
+    const first: Row = { ...agent("q1"), body: "first" };
+    expect(await send(hook, c.threadId, [first, { ...agent("q2"), body: "second" }])).toMatchObject({ action: "wait" });
+    await f.harness.emitThreadEvent("message.dispatched", { entry: makeQueueEntry({ id: "q1", threadId: c.threadId, content: text("first"), originPluginId: null, senderThreadId: "thr_manager" }) });
+    expect(paused(f, c.task.id)).toBe(true);
+    await begin(f, c.threadId, [first]);
+    expect(paused(f, c.task.id)).toBe(false);
+    expect(count(f)).toBe(3);
+  });
+
+  it("leaves the pause until the turn starts when the dispatched row passed the gate", async () => {
+    const { f, hook, a, c } = await full();
+    expect(await send(hook, c.threadId, [agent()])).toMatchObject({ action: "wait" });
+    f.store.tasks.updateTask(a.task.id, { status: "done" });
+    expect(await send(hook, c.threadId, [agent()])).toEqual({ action: "proceed" });
+    await f.harness.emitThreadEvent("message.dispatched", { entry: makeQueueEntry({ id: "q1", threadId: c.threadId, content: text("continue"), originPluginId: null, senderThreadId: "thr_manager" }) });
+    expect(paused(f, c.task.id)).toBe(true);
+    await begin(f, c.threadId, [agent()]);
+    expect(paused(f, c.task.id)).toBe(false);
+  });
+
   it("lets through only one of two turns for the last slot", async () => {
     const s = setup(3);
     const a = lead(s.f, "A"), b = lead(s.f, "B"), c = lead(s.f, "C"), d = lead(s.f, "D");

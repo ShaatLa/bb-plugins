@@ -19,8 +19,10 @@ export async function sweepPauseSignals(bb: BbPluginApi, store?: TasksApiStore):
   // Ready cards come back first: expiry below goes row by row, and must see each cleared card's place in line as it is now.
   if (store && returnProjects(db).length) await sweepReturns(bb, store);
   if (store) for (const { project_id } of db.prepare<[], { project_id: string }>("SELECT DISTINCT t.project_id FROM task_pauses x JOIN tasks t ON t.id=x.task_id").all()) hosts.set(project_id, await readFactsIfLimited(bb, store, project_id));
+  // With a store a return pass follows each write below: in a limited project it, not the row by row ends here, brings a card back.
+  const toPass = store !== undefined;
   db.transaction(() => {
-    expireDuePauses(db, new Date().toISOString(), undefined, projectId => hosts.get(projectId));
+    expireDuePauses(db, new Date().toISOString(), undefined, projectId => hosts.get(projectId), toPass);
   })();
   // After the commit, and without holding up the signal sweep below.
   void drainPauseExpiryNotices(bb);
@@ -74,7 +76,7 @@ export async function sweepPauseSignals(bb: BbPluginApi, store?: TasksApiStore):
         if (!running) {
           db.prepare<[string, string]>("DELETE FROM pause_latches WHERE task_id=? AND thread_id=? AND release_on='cleared'").run(card.id, link.thread_id);
           // The command is gone: an admitted episode ends here and keeps its handoff window for the report that follows, whatever happens to the pause row.
-          if (existing) { beginHandoff(db, existing.id); endPauses(db, card.id, "signal_cleared", link.thread_id, { signal: "background", threadId: link.thread_id }, undefined, hosts.get(card.project_id)); }
+          if (existing) { beginHandoff(db, existing.id); endPauses(db, card.id, "signal_cleared", link.thread_id, { signal: "background", threadId: link.thread_id, toPass }, undefined, hosts.get(card.project_id)); }
         } else if (thread?.status === "idle" && !existing && db.prepare<[string, string]>("SELECT 1 FROM task_threads WHERE task_id=? AND thread_id=? AND live_status='idle'").get(card.id, link.thread_id) && !db.prepare<[string, string]>("SELECT 1 FROM pause_latches WHERE task_id=? AND thread_id=?").get(card.id, link.thread_id)) {
           startSignalPause(db, card.id, "background", link.thread_id, `background work in @thread:${link.thread_id}`, applied);
         }
@@ -82,8 +84,10 @@ export async function sweepPauseSignals(bb: BbPluginApi, store?: TasksApiStore):
     }
     // A removed or terminal link cannot keep its old background episode alive.
     for (const row of db.prepare<[], PauseRow>("SELECT * FROM task_pauses WHERE source='auto'").all()) {
-      if (!ids.includes(row.task_id) || (row.signal === "background" && !db.prepare<[string, string]>("SELECT 1 FROM task_threads WHERE task_id=? AND thread_id=? AND live_status NOT IN ('completed','failed')").get(row.task_id, row.thread_id)))
-        endPauses(db, row.task_id, "signal_cleared", row.thread_id, { signal: row.signal, threadId: row.thread_id }, undefined, hosts.get(db.prepare<[string], { project_id: string }>("SELECT project_id FROM tasks WHERE id=?").get(row.task_id)?.project_id ?? ""));
+      // A card outside the pilot is cleaned up here: the return pass would keep its pause for as long as the background work runs.
+      const eligible = ids.includes(row.task_id);
+      if (!eligible || (row.signal === "background" && !db.prepare<[string, string]>("SELECT 1 FROM task_threads WHERE task_id=? AND thread_id=? AND live_status NOT IN ('completed','failed')").get(row.task_id, row.thread_id)))
+        endPauses(db, row.task_id, "signal_cleared", row.thread_id, { signal: row.signal, threadId: row.thread_id, toPass: toPass && eligible }, undefined, hosts.get(db.prepare<[string], { project_id: string }>("SELECT project_id FROM tasks WHERE id=?").get(row.task_id)?.project_id ?? ""));
     }
   })();
   // A signal that cleared just now may free its card, or put it in line for a slot.

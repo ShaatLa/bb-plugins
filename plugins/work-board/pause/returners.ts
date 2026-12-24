@@ -1,7 +1,7 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { isClosedIn } from "../db/status-sql";
 import { workerAttachmentSql } from "../activity/qualification";
-import { computeOccupancy, type WorkFacts } from "../active-limit/occupancy";
+import { computeOccupancy, type Occupancy, type WorkFacts } from "../active-limit/occupancy";
 import { getLimit } from "../active-limit/store";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
@@ -41,6 +41,10 @@ export interface ReturnQueue {
   claimed: Returner[];
   /** Cards with a manual or background pause past its deadline that has not ended: they wait for a slot and do not count against each other. */
   expired: ReadonlySet<string>;
+  /** The slots held once every claim has come back: what a waiting card without a claim is told is in use. */
+  occupied: number;
+  /** The count behind the line; absent when nothing waits. */
+  occupancy?: Occupancy;
 }
 
 interface ReasonRow { id: string; signal: string; until: string | null; cleared_at: string | null }
@@ -66,11 +70,11 @@ const expiredPauses = (db: Database, projectId: string, now: string) => new Set(
  * The paused cards that are ready to come back and would take a new active-card slot, ordered by the time they became ready. Read from Work Board's records and the host facts the caller
  * read before; it writes nothing, so the queue's display, its admission and the return itself share one answer.
  */
-export function returnQueue(db: Database, projectId: string, facts?: WorkFacts, verified = true, options: { ignoreLaunchId?: string; presumeCleared?: boolean; atLimit?: number } = {}, nowMs = Date.now()): ReturnQueue {
+export function returnQueue(db: Database, projectId: string, facts?: WorkFacts, verified = true, options: { ignoreLaunchId?: string; presumeCleared?: boolean; atLimit?: number; hintsUnresolved?: boolean } = {}, nowMs = Date.now()): ReturnQueue {
   const now = new Date(nowMs).toISOString();
   const expired = expiredPauses(db, projectId, now);
   const limit = options.atLimit ?? getLimit(db, projectId).limit;
-  const nothing: ReturnQueue = { waiting: [], claimed: [], expired };
+  const nothing: ReturnQueue = { waiting: [], claimed: [], expired, occupied: 0 };
   if (limit === null) return nothing;
   const rows = db.prepare<[string], PauseSeen>(
     `SELECT x.id, x.task_id, p.prefix || '-' || t.number AS key, x.signal, x.until, x.cleared_at FROM task_pauses x JOIN tasks t ON t.id=x.task_id JOIN projects p ON p.id=t.project_id
@@ -106,7 +110,7 @@ export function returnQueue(db: Database, projectId: string, facts?: WorkFacts, 
     waiting.push(card);
     if (occupancy.count + claimed.length + 1 <= limit) claimed.push(card);
   }
-  return { waiting, claimed, expired };
+  return { waiting, claimed, expired, occupied: occupancy.count + claimed.length, occupancy };
 }
 
 /** What-if occupancy of cards coming back. */

@@ -285,6 +285,10 @@ describe("a stopped lead", () => {
     const paused = f.card("Paused");
     f.db.prepare("INSERT INTO task_pauses(id,task_id,source,signal,thread_id,reason,started_at,until,applied) VALUES ('p1',?,'manual','manual',?,'waits',?,?,1)")
       .run(paused.id, LEAD, new Date(T0).toISOString(), new Date(T0 + 24 * 60 * MINUTE).toISOString());
+    // Past its deadline and still there: it waits for a free slot.
+    const overdue = f.card("Overdue pause");
+    f.db.prepare("INSERT INTO task_pauses(id,task_id,source,signal,thread_id,reason,started_at,until,applied) VALUES ('p2',?,'manual','manual',?,'waits',?,?,1)")
+      .run(overdue.id, LEAD, new Date(T0 - 2 * MINUTE).toISOString(), new Date(T0 - MINUTE).toISOString());
     const inReview = f.card("Owner plan review");
     const sessionReview = f.card("Session plan review");
     for (const [task, kind] of [[inReview, "owner"], [sessionReview, "thread"]] as const)

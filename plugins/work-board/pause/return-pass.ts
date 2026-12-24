@@ -1,11 +1,11 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { publishCommentsChanged, publishTasksChanged, type TasksApiStore } from "../api";
-import { readFactsIfLimited } from "../active-limit/admission";
+import { judgeReturns, readFactsIfLimited } from "../active-limit/admission";
 import { lifecycleRevision } from "../activity/lifecycle-revision";
 import { errorMessage } from "../shared/errors";
 import { drainPauseExpiryNotices } from "./expiry";
-import { assessCleared, clearConfirmed, hasReturns, returnQueue } from "./returners";
-import { endPauses, pauseMode, recordExpiredManualPause, type PauseEnd, type PauseRow } from "./store";
+import { assessCleared, clearConfirmed, hasReturns } from "./returners";
+import { endPauses, pauseMode, recordExpiredManualPause, type PauseEnd, type PauseHost, type PauseRow } from "./store";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 /** How many times one pass reads a session that fails to answer or changes under its own read. */
@@ -59,7 +59,7 @@ function dropStaleRequests(db: Database, projectId: string): void {
  * Ends the ready pauses of one card as far as the limit lets it. They are admitted as one: the card's place in line is the earliest of them, which ending them one by one would lose.
  * For the same reason a card with a clear that is not settled yet waits and comes back whole.
  */
-function returnCard(db: Database, taskId: string, now: string, host: Awaited<ReturnType<typeof readFactsIfLimited>>): number {
+function returnCard(db: Database, taskId: string, now: string, host: PauseHost): number {
   const request = db.prepare<[string], { actor: string }>("SELECT actor FROM task_pause_resume_requests WHERE task_id=?").get(taskId);
   const rows = db.prepare<[string], PauseRow>("SELECT * FROM task_pauses WHERE task_id=?").all(taskId);
   const ready = new Map<string, PauseEnd>();
@@ -88,12 +88,12 @@ export async function returnPass(bb: BbPluginApi, store: TasksApiStore, projectI
   db.transaction(() => {
     dropStaleRequests(db, projectId);
     const now = new Date().toISOString();
-    const ready = returnQueue(db, projectId, host.facts, host.verified).waiting.map((card) => card.taskId);
+    const judged = judgeReturns(db, projectId, host, Date.parse(now));
     // A card that takes no new slot is not in that order, and comes back whenever the ordinary rules let it.
     const others = db.prepare<[string, string, string], { task_id: string }>(
       `SELECT task_id FROM task_pause_resume_requests WHERE project_id=?
        UNION SELECT x.task_id FROM task_pauses x JOIN tasks t ON t.id=x.task_id WHERE t.project_id=? AND (x.cleared_at IS NOT NULL OR (x.signal IN ('manual','background') AND x.until<=?))`).all(projectId, projectId, now);
-    for (const taskId of new Set([...ready, ...others.map((row) => row.task_id)])) if (returnCard(db, taskId, now, host)) returned.push(taskId);
+    for (const taskId of new Set([...judged.keys(), ...others.map((row) => row.task_id)])) if (returnCard(db, taskId, now, { ...host, judged })) returned.push(taskId);
   })();
   for (const taskId of returned) { publishTasksChanged(bb, taskId, projectId); publishCommentsChanged(bb, taskId); }
   if (returned.length) void drainPauseExpiryNotices(bb);

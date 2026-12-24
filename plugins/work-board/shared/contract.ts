@@ -373,8 +373,6 @@ export const projectSchema = z
     ownerLanguage: ownerLanguageSchema.optional(),
     /** v21: archive a dedicated plan reviewer after approval (default on). */
     archiveReviewerOnApproval: archiveSettingSchema.optional(),
-    /** Tell the project manager about a saved scope change of an approved plan (absent means on). */
-    notifyManagerOnPlanScopeChange: archiveSettingSchema.optional(),
     /** Steer a reviewer's verdict into its lead's running turn instead of queueing it (absent means off). */
     steerReviewerVerdicts: archiveSettingSchema.optional(),
     /** Who may record a plan exemption on a card (absent means off); local to this machine, never in a snapshot. */
@@ -719,8 +717,6 @@ const updateProjectInputSchema = z
     ownerLanguage: ownerLanguageSchema.optional(),
     /** v21: archive a dedicated plan reviewer after approval (default on). */
     archiveReviewerOnApproval: archiveSettingSchema.optional(),
-    /** Tell the project manager about a saved scope change of an approved plan (absent means on). */
-    notifyManagerOnPlanScopeChange: archiveSettingSchema.optional(),
     /** Steer a reviewer's verdict into its lead's running turn instead of queueing it (absent means off). */
     steerReviewerVerdicts: archiveSettingSchema.optional(),
     /** Who may record a plan exemption on a card (absent means off); local to this machine, never in a snapshot. */
@@ -747,7 +743,6 @@ const updateProjectInputSchema = z
       input.maxPlanIterations !== undefined ||
       input.ownerLanguage !== undefined ||
       input.archiveReviewerOnApproval !== undefined ||
-      input.notifyManagerOnPlanScopeChange !== undefined ||
       input.steerReviewerVerdicts !== undefined ||
       input.dodEnabled !== undefined ||
       input.planExemptionPolicy !== undefined ||
@@ -896,11 +891,6 @@ export const planReviewSchema = z
   })
   .strict();
 const planErrorCodes = ["planning_off", "plan_conflict", "plan_no_change", "plan_invalid", "plan_archived", "plan_state", "secret_detected", "plan_frozen", "plan_iteration_limit"] as const;
-/** What happened to the notice of a saved scope change: told, failed (with the reason), or no live manager (`gone`: it is archived or deleted; `none`: the project has none), or `disabled` (the project turned these notices off: no manager was looked up and nothing was sent). */
-export const scopeNoticeSchema = z
-  .object({ recipient: z.string().nullable(), outcome: z.enum(["told", "failed", "gone", "none", "disabled"]), reason: z.string().optional() })
-  .strict();
-export type ScopeNotice = z.infer<typeof scopeNoticeSchema>;
 const planErrorSchema = z
   .object({
     code: z.enum(planErrorCodes),
@@ -1697,8 +1687,8 @@ export const tasksRpcContract = {
           movedTo: z.object({ status: z.string(), label: z.string() }).strict().nullable().default(null),
           /** Set when an agent saved a `defect` fix of a frozen plan: the approved version it goes back to review against. */
           defectFixOf: z.number().int().min(1).nullable().default(null),
-          /** Set when an agent saved a `scope` change of a frozen plan; the notice is the manager's. */
-          scopeChange: z.object({ notice: scopeNoticeSchema }).strict().nullable().default(null),
+          /** Set when an agent saved a `scope` change of a frozen plan: the approved version it changes. */
+          scopeChange: z.object({ approved: z.number().int().min(1) }).strict().nullable().default(null),
         })
         .strict(),
       z.object({ ok: z.literal(false), error: planErrorSchema }).strict(),

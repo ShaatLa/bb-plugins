@@ -43,7 +43,6 @@ const PROJECT_KEYS = {
   maxAgentCommentKb: z.string().regex(/^\d+$/, "Use a whole number of KB").transform(Number).pipe(maxAgentCommentKbSchema),
   archiveThreadsOnClose: archiveSettingSchema,
   archiveReviewerOnApproval: archiveSettingSchema,
-  notifyManagerOnPlanScopeChange: archiveSettingSchema,
   steerReviewerVerdicts: archiveSettingSchema,
   strictPlanning: archiveSettingSchema,
   planFreeze: archiveSettingSchema,

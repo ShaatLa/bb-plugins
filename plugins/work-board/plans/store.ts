@@ -521,7 +521,11 @@ export function createPlanStore(db: Database, tasks: TasksStore) {
     if (state === "in_review") startReview(db, taskId, row.version, null, by.threadId);
     else closePendingReview(db, taskId, state, by.name);
     if (state === "approved") db.prepare("UPDATE task_dod SET frozen=1 WHERE task_id=?").run(taskId);
-    if (state === "approved") db.prepare("UPDATE task_plans SET approved_version = ?, approved_at = ?, scope_changed_at = NULL, first_approved_version = COALESCE(first_approved_version, ?) WHERE task_id = ?").run(row.version, new Date().toISOString(), row.version, taskId);
+    if (state === "approved") {
+      // Only a version past the reported one answers a plan defect. Runs before the update below moves `approved_version`.
+      db.prepare("UPDATE task_triage SET defect_comment_id = NULL WHERE task_id = ? AND (SELECT approved_version FROM task_plans WHERE task_id = task_triage.task_id) < ?").run(taskId, row.version);
+      db.prepare("UPDATE task_plans SET approved_version = ?, approved_at = ?, scope_changed_at = NULL, first_approved_version = COALESCE(first_approved_version, ?) WHERE task_id = ?").run(row.version, new Date().toISOString(), row.version, taskId);
+    }
     if (state === "changes_requested") ensurePlanIterationHold(db, tasks, taskId, snapshots);
     return { ...changeState(taskId, state, by, text), changed: true };
   });

@@ -425,6 +425,17 @@ describe("session roles", () => {
     await f.harness.dispose();
   });
 
+  it("attaches a first session with a role in one command under an active-card limit", async () => {
+    const f = await setup();
+    f.harness.sdk.stub("threads.list", async () => []);
+    f.harness.sdk.stub("threads.events.list", async () => []);
+    expect(await f.call("updateActiveCardLimit", { projectId: f.projectId, limit: 3, expectedRevision: 0 })).toMatchObject({ status: "saved" });
+    const grant = await f.authorize({ kind: "attach", key: "EXA-1", threadId: "thr_lead", role: "lead" });
+    await f.ok("attach", "EXA-1", "--thread", "thr_lead", "--role", "lead", "--authorization", grant.reference!);
+    expect(f.roles("EXA-1")).toEqual([{ thread_id: "thr_lead", role: "lead" }]);
+    await f.harness.dispose();
+  });
+
   it("authorizes a manager attach with a role, a lead conflict spends nothing, and an explicit empty catalog stays empty", async () => {
     const f = await setup();
     const id = f.taskId("EXA-1");

@@ -113,7 +113,7 @@ async function setup(options: { triage?: boolean; planFreeze?: "on" | "off"; max
     const [question] = await open();
     await f.call("answerQuestion", { questionId: question!.id, revision: question!.revision, selectedOptionIds: [question!.options[option]!.id] });
   };
-  const ask = async (threadId: string) => questionStore.handlers.createQuestion({ taskId: card.id, kind: "decision", askedByThread: threadId, prompt: "Which way?", mode: "single", options: ["A", "B"] });
+  const ask = async (threadId: string, kind: "decision" | "check" = "decision") => questionStore.handlers.createQuestion({ taskId: card.id, kind, askedByThread: threadId, prompt: "Which way?", mode: "single", options: kind === "check" ? [] : ["A", "B"], ...(kind === "check" ? { steps: ["Open the mockup"] } : {}) });
   const comments = () => f.store.tasks.listComments(card.id).filter((comment) => comment.kind === "system" && comment.body.startsWith("Planning:")).map((comment) => comment.body);
   const archived = () => started.filter((row) => f.hosts.get(row.threadId)?.archived).map((row) => row.role);
   const queuedRow = (taskId = card.id) => f.queued().find((row) => row.task_id === taskId);
@@ -581,14 +581,14 @@ describe("Blocked", () => {
     expect(await f.open()).toEqual([]);
   });
 
-  it("ends the sessions on the planner's question and plans again after the answer without telling the manager", async () => {
+  it.each(["decision", "check"] as const)("ends the sessions on the planner's %s and plans again after the answer without telling the manager", async (kind) => {
     const f = await setup();
     await f.tick();
     await f.savePack();
     f.end(f.thread("discovery"));
     await f.tick(2);
     const planner = f.thread("planner");
-    await f.ask(planner);
+    await f.ask(planner, kind);
     f.end(planner);
     await f.tick(3);
     expect(f.archived()).toEqual(["discovery", "planner"]);
@@ -767,6 +767,11 @@ describe("development plan defects", () => {
     f.harness.sdk.stub("threads.stop", async ({ threadId }: { threadId: string }) => { stopped.push(threadId); f.end(threadId); return { ok: true }; });
     registerPlanDefectTool(f.bb, f.store);
     const call = (caller: string, version = 2) => f.harness.callAgentTool("work_board_report_plan_defect", { key: f.task.key, version, missed: "Missing contract", failure: "The transition fails" }, { threadId: caller } as never);
+    // Development often starts with the card left in Planning, and a question of its own may be open.
+    if (reporter === "lead") {
+      f.store.tasks.updateTask(f.task.id, { status: "planning" });
+      await f.ask(lead);
+    }
     expect(await call("thr_other")).toMatchObject({ isError: true });
     expect(await call(lead, 1)).toMatchObject({ isError: true });
     const waiting = f.card("Waiting", "todo");
@@ -791,6 +796,12 @@ describe("development plan defects", () => {
     expect(data.defectReport.text).toContain("Missing contract");
     expect(data.defectReport.text).toContain("The transition fails");
     await f.tick(3);
+    // The pipeline still waits for an open question's answer before it starts the planner.
+    if (reporter === "lead") {
+      expect(f.roles().filter(role => role === "planner")).toHaveLength(1);
+      await f.answer();
+      await f.tick(3);
+    }
     expect(f.roles().filter(role => role === "planner")).toHaveLength(2);
     expect(f.queuedRow()).toMatchObject({ thread_id: START_QUEUE });
     expect(f.sendBodies(f.thread("planner")).join("\n")).toContain("--kind defect");
@@ -799,6 +810,20 @@ describe("development plan defects", () => {
     await f.tick(3);
     expect(f.planVersion()).toEqual({ version: 3, state: "in_review" });
     expect(f.roles().filter(role => role === "critic")).toHaveLength(2);
+    await f.approve();
+    expect(f.db.prepare("SELECT defect_comment_id FROM task_triage WHERE task_id=?").get(f.task.id)).toEqual({ defect_comment_id: null });
+  });
+
+  it("keeps the plan defect when the reported version is approved again", async () => {
+    const f = await setup();
+    await f.toReview();
+    await f.approve();
+    await f.tick(3);
+    f.harness.sdk.stub("threads.stop", async ({ threadId }: { threadId: string }) => { f.end(threadId); return { ok: true }; });
+    registerPlanDefectTool(f.bb, f.store);
+    await f.harness.callAgentTool("work_board_report_plan_defect", { key: f.task.key, version: 1, missed: "Missing contract", failure: "Transition fails" }, { threadId: f.thread("lead") } as never);
+    expect(await f.call("approvePlan", { taskId: f.task.id, author: owner })).toMatchObject({ ok: true });
+    expect(f.db.prepare("SELECT defect_comment_id FROM task_triage WHERE task_id=?").get(f.task.id)).toEqual({ defect_comment_id: expect.any(String) });
   });
 
   it("holds an exhausted plan until the owner's decision and resumes with a new planner", async () => {

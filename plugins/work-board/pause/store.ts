@@ -6,7 +6,7 @@ import { createUlid } from "../db/store";
 import { managerOf } from "../queue/store";
 import { transitionExecutors } from "./executor";
 import { MAX_PAUSE_MS } from "../shared/pause";
-import { noteResume, noteReturned, resumeHold } from "../active-limit/admission";
+import { noteResume, noteReturned, resumeHold, type ReturnVerdict } from "../active-limit/admission";
 import { resumedBody } from "./auto-comments";
 import { getLimit, recordAudit } from "../active-limit/store";
 import { computeOccupancy, type OccupancyOptions, type WorkFacts } from "../active-limit/occupancy";
@@ -53,34 +53,38 @@ function returnedFrom(db: Database, taskId: string, projectId: string, rows: rea
 }
 /**
  * The pause sweeps end one row at a time, while a card's place in line is the earliest of its ready rows. With another row that is past its deadline or cleared, ending these alone could
- * move the card behind a later return, so it is left to the return pass, which ends them together.
+ * move the card behind a later return, so it is left to the return pass, which ends them together. A sweep (`toPass`) runs that pass right after and leaves it every such row, so the
+ * slots are counted once for all the cards and not once for each.
  */
-function returnsWhole(db: Database, projectId: string, all: readonly PauseRow[], rows: readonly PauseRow[]): boolean {
+function returnsWhole(db: Database, projectId: string, all: readonly PauseRow[], rows: readonly PauseRow[], toPass = false): boolean {
   if (getLimit(db, projectId).limit === null) return false;
   const now = new Date().toISOString();
   const ending = new Set(rows.map(row => row.id));
   const ordinary = (row: PauseRow) => row.applied && (row.signal === "manual" || row.signal === "background");
-  return rows.some(ordinary) && all.some(row => !ending.has(row.id) && ordinary(row) && (row.cleared_at != null || (row.until !== null && row.until <= now)));
+  return rows.some(ordinary) && (toPass || all.some(row => !ending.has(row.id) && ordinary(row) && (row.cleared_at != null || (row.until !== null && row.until <= now))));
 }
+/** The host facts read before the write. `judged` is what a return pass already decided for the cards in line: they are not counted again. */
+export interface PauseHost { facts?: WorkFacts; verified?: boolean; judged?: ReadonlyMap<string, ReturnVerdict> }
 /** How one row of a combined end is recorded. */
 export interface PauseEnd { reason: PauseEndReason; actor: string }
 /**
  * Call inside the transaction of the action ending the pause. `each` names the rows of one combined end and how each is recorded; `alone` ends the rows now, whatever else the card
  * has that is ready.
  */
-export function endPauses(db: Database, taskId: string, reason: PauseEndReason, actor: string, filter?: { signal?: string; threadId?: string; autoOnly?: boolean; each?: ReadonlyMap<string, PauseEnd>; alone?: boolean }, note?: string, host?: { facts?: WorkFacts; verified?: boolean }): number {
+export function endPauses(db: Database, taskId: string, reason: PauseEndReason, actor: string, filter?: { signal?: string; threadId?: string; autoOnly?: boolean; each?: ReadonlyMap<string, PauseEnd>; alone?: boolean; toPass?: boolean }, note?: string, host?: PauseHost): number {
   const all = db.prepare<[string], PauseRow>("SELECT * FROM task_pauses WHERE task_id=?").all(taskId);
   const rows = filter?.each ? all.filter(row => filter.each!.has(row.id)) : all
     .filter(row => (filter?.signal ? row.signal === filter.signal : filter?.autoOnly ? row.source === "auto" : row.signal === "manual" || row.signal === "background") && (!filter?.threadId || row.thread_id === filter.threadId));
   if (!rows.length) return 0;
   // A clear is marked here, and by the hold below, so the return pass reads it.
   const markCleared = () => { for (const row of rows) db.prepare<[string, string]>("UPDATE task_pauses SET cleared_at=COALESCE(cleared_at, ?) WHERE id=?").run(new Date().toISOString(), row.id); };
-  if ((reason === "expired" || reason === "signal_cleared") && !filter?.each && !filter?.alone && returnsWhole(db, context(db, taskId).project_id, all, rows)) {
+  if ((reason === "expired" || reason === "signal_cleared") && !filter?.each && !filter?.alone && returnsWhole(db, context(db, taskId).project_id, all, rows, filter?.toPass)) {
     if (reason === "signal_cleared") markCleared();
     return 0;
   }
   // A card that would resume without a free project slot stays paused until ordinary admission (a manual resume is remembered by its caller).
-  const hold = rows.some(row => row.applied && row.signal !== "held") ? resumeHold(db, taskId, rows.map(row => row.id), reason, host) : null;
+  const judged = host?.judged?.get(taskId);
+  const hold = !rows.some(row => row.applied && row.signal !== "held") ? null : judged ? judged.hold : resumeHold(db, taskId, rows.map(row => row.id), reason, host);
   if (hold) {
     // The signal is gone but the card waits for a slot: it is in line for one from now.
     if (reason === "signal_cleared" || reason === "mode_change") markCleared();
@@ -93,7 +97,7 @@ export function endPauses(db: Database, taskId: string, reason: PauseEndReason, 
   const task = context(db, taskId);
   const at = new Date().toISOString();
   // Read while the pause rows and the request still say why the card waited.
-  const back = reason === "status_change" || reason === "replaced" ? null : returnedFrom(db, taskId, task.project_id, rows, host);
+  const back = reason === "status_change" || reason === "replaced" ? null : judged ? judged.back : returnedFrom(db, taskId, task.project_id, rows, host);
   const threads = db.prepare<[string, string], { thread_id: string }>("SELECT thread_id FROM task_threads WHERE task_id=? AND thread_id<>? AND live_status NOT IN ('completed','failed')").all(taskId, actor).map(row => row.thread_id);
   for (const row of rows) {
     const { reason: why, actor: by } = filter?.each?.get(row.id) ?? { reason, actor };
@@ -158,12 +162,12 @@ export function resumePauses(db: Database, taskId: string, actor: string, now: s
   return ended;
 }
 /** Ends the pauses whose deadline has passed (the sweep's rule), recording the notice a manual one owes. Call inside a transaction; `only` limits it to one card and some signals. */
-export function expireDuePauses(db: Database, now: string, only?: { taskId: string; signals: readonly string[] }, host?: (projectId: string) => { facts?: WorkFacts; verified?: boolean } | undefined): void {
+export function expireDuePauses(db: Database, now: string, only?: { taskId: string; signals: readonly string[] }, host?: (projectId: string) => { facts?: WorkFacts; verified?: boolean } | undefined, toPass?: boolean): void {
   for (const row of db.prepare<[string], PauseRow>("SELECT * FROM task_pauses WHERE signal IN ('manual','background') AND until<=?").all(now)) {
     if (only && (row.task_id !== only.taskId || !only.signals.includes(row.signal))) continue;
     // A caller that expires only the manual pause leaves the background one to run on, so there is nothing to wait for.
     const alone = only !== undefined && !only.signals.includes("background");
-    if (endPauses(db, row.task_id, "expired", "system", { signal: row.signal, threadId: row.thread_id, alone }, undefined, host?.(context(db, row.task_id).project_id)) && row.signal === "manual") recordExpiredManualPause(db, row, now);
+    if (endPauses(db, row.task_id, "expired", "system", { signal: row.signal, threadId: row.thread_id, alone, ...(toPass ? { toPass } : {}) }, undefined, host?.(context(db, row.task_id).project_id)) && row.signal === "manual") recordExpiredManualPause(db, row, now);
   }
 }
 

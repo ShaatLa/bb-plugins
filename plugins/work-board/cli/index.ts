@@ -1424,7 +1424,7 @@ export function registerTasksCli(
         ...templateReadCommands,
         ...lockCommands(domain),
         ...planCommands({ bb, domain, review: createPlanReviewFlow(bb, store), guard, resolveTask, resolveClientHostId, readTextOption, taskAuthor, keyPositional: KEY_POSITIONAL, jsonOption: JSON_OPTION, machineOption: MACHINE_OPTION, decompose }),
-        ...contextPackCommands({ bb, domain, review: createPlanReviewFlow(bb, store), guard, resolveTask, resolveClientHostId, readTextOption, taskAuthor, keyPositional: KEY_POSITIONAL, jsonOption: JSON_OPTION, machineOption: MACHINE_OPTION, decompose }),
+        ...contextPackCommands({ bb, domain, review: createPlanReviewFlow(bb, store), guard, resolveTask, resolveClientHostId, readTextOption, taskAuthor, keyPositional: KEY_POSITIONAL, jsonOption: JSON_OPTION, machineOption: MACHINE_OPTION, decompose }, isMissingClientFileError),
         dod: groupCommand("dod", "Manage Definition of done", [["show", "Show items"], ["add", "Add an item"], ["edit", "Edit an item"], ["remove", "Remove an item"], ["reorder", "Reorder items"], ["check", "Check an item"], ["uncheck", "Uncheck an item"], ["setting", "Change project enrollment"]]),
         "dod show": cliCommand({ summary: "Show Definition of done", positionals: [KEY_POSITIONAL], options: { json: JSON_OPTION }, run(input) { return guard(async () => {
           const task = await resolveTask(domain, input.positionals["key-or-id"]);

@@ -174,7 +174,7 @@ export function registerCreatedCardTools(bb: BbPluginApi, store: TasksApiStore):
             tasks.upsertTaskThread({ taskId: target.id, threadId: caller, presetName: MANUAL_PRESET_NAME, title: truncateToWidth(thread.title ?? thread.titleFallback ?? target.key, 120), liveStatus: taskThreadLiveStatus(thread), linkOrigin: "manual" });
             recordThreadLink(tasks, target.id, caller, `Thread attached: @thread:${caller}`);
           }
-          applyRoleOnAttach(db, target, caller, LEAD_ROLE, { store: tasks, path: "created-card claim", actor: caller, host: facts });
+          applyRoleOnAttach(db, target, caller, LEAD_ROLE, { store: tasks, path: "created-card claim", actor: caller, admitted: true });
           const tenure = leadTenure(db, target.id)!;
           db.prepare<[string, string, string, string]>("UPDATE card_provenance SET claim_thread_id = ?, claim_tenure = ?, claimed_at = ? WHERE id = ?").run(caller, tenure.tenure, new Date().toISOString(), provenance.id);
           tasks.createComment({ taskId: target.id, threadId: caller, kind: "system", authorName: "Work Board", body: `Session role on ${target.key}: @thread:${caller} changed from ${now.link?.role ?? "none"} to lead (by ${caller}, created-card claim; source ${source.key}, relationship ${provenance.id})` });
@@ -240,7 +240,7 @@ export function registerCreatedCardTools(bb: BbPluginApi, store: TasksApiStore):
             tasks.upsertTaskThread({ taskId: target.id, threadId, presetName: MANUAL_PRESET_NAME, title: truncateToWidth(child.title ?? child.titleFallback ?? target.key, 120), liveStatus: taskThreadLiveStatus(child), linkOrigin: "manual" });
             recordThreadLink(tasks, target.id, threadId, `Thread attached: @thread:${threadId}`);
           }
-          applyRoleOnAttach(db, target, threadId, role, { store: tasks, path: "created-card attach", actor: caller, host: facts });
+          applyRoleOnAttach(db, target, threadId, role, { store: tasks, path: "created-card attach", actor: caller, admitted: true });
           tasks.createComment({ taskId: target.id, threadId: caller, kind: "system", authorName: "Work Board", body: `Session role on ${target.key}: @thread:${threadId} changed from ${now.link?.role ?? "none"} to ${role} (by ${caller}, created-card attach; source ${source.key}, relationship ${provenance.id})` });
           return { target, changed: true };
         });

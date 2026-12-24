@@ -116,7 +116,6 @@ interface ProjectRow {
   max_plan_iterations: number | null;
   owner_language: string;
   archive_reviewer_on_approval: string;
-  notify_manager_on_plan_scope_change: string;
   steer_reviewer_verdicts: string;
   plan_exemption_policy: string;
   session_role_instructions: string | null;
@@ -442,7 +441,6 @@ function projectFromRow(row: ProjectRow): Project {
     maxPlanIterations: maxPlanIterationsSchema.parse(row.max_plan_iterations),
     ownerLanguage: ownerLanguageSchema.parse(row.owner_language),
     archiveReviewerOnApproval: archiveSettingSchema.parse(row.archive_reviewer_on_approval),
-    notifyManagerOnPlanScopeChange: archiveSettingSchema.parse(row.notify_manager_on_plan_scope_change),
     steerReviewerVerdicts: archiveSettingSchema.parse(row.steer_reviewer_verdicts),
     planExemptionPolicy: planExemptionPolicySchema.parse(row.plan_exemption_policy ?? "off"),
     ...(row.session_role_instructions == null ? {} : { sessionRoleInstructions: row.session_role_instructions }),
@@ -977,12 +975,12 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
       // A tracker bound to manager attention keeps its BB project link; a bound BB project takes no second tracker.
       if (input.linkedBbProjectId !== undefined) assertLinkChangeAllowed(db, id, current.linkedBbProjectId ?? null, validateLinkedBbProjectId(input.linkedBbProjectId));
       db.prepare<
-        [string, string, string, string | null, string | null, string, string | null, string, string, string, string, string, string, string, number, string | null, string | null, string]
+        [string, string, string, string | null, string | null, string, string | null, string, string, string, string, string, string, number, string | null, string | null, string]
       >(
         `
       UPDATE projects
       SET name = ?, prefix = ?, color = ?, folder_id = ?, linked_bb_project_id = ?, statuses = ?, workflow_policy = ?,
-          auto_archive_after_days = ?, archive_threads_on_close = ?, archive_reviewer_on_approval = ?, notify_manager_on_plan_scope_change = ?, steer_reviewer_verdicts = ?, strict_planning = ?, planning = ?, plan_flags_initialized = ?, planning_changed_at = ?, planning_previous = ?
+          auto_archive_after_days = ?, archive_threads_on_close = ?, archive_reviewer_on_approval = ?, steer_reviewer_verdicts = ?, strict_planning = ?, planning = ?, plan_flags_initialized = ?, planning_changed_at = ?, planning_previous = ?
       WHERE id = ?
     `,
       ).run(
@@ -1004,7 +1002,6 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
         autoArchiveAfterDaysSchema.parse(input.autoArchiveAfterDays ?? current.autoArchiveAfterDays ?? "off"),
         archiveSettingSchema.parse(input.archiveThreadsOnClose ?? current.archiveThreadsOnClose ?? "on"),
         archiveSettingSchema.parse(input.archiveReviewerOnApproval ?? current.archiveReviewerOnApproval ?? "on"),
-        archiveSettingSchema.parse(input.notifyManagerOnPlanScopeChange ?? current.notifyManagerOnPlanScopeChange ?? "on"),
         archiveSettingSchema.parse(input.steerReviewerVerdicts ?? current.steerReviewerVerdicts ?? "off"),
         archiveSettingSchema.parse(input.planFreeze ?? input.strictPlanning ?? current.strictPlanning ?? "off"),
         nextPlanning,

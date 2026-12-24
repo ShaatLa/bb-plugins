@@ -44,7 +44,6 @@ export interface Project {
   maxPlanIterations?: ProjectContract["maxPlanIterations"];
   ownerLanguage?: ProjectContract["ownerLanguage"];
   archiveReviewerOnApproval?: ProjectContract["archiveReviewerOnApproval"];
-  notifyManagerOnPlanScopeChange?: ProjectContract["notifyManagerOnPlanScopeChange"];
   steerReviewerVerdicts?: ProjectContract["steerReviewerVerdicts"];
   planExemptionPolicy?: ProjectContract["planExemptionPolicy"];
   sessionRoleInstructions?: ProjectContract["sessionRoleInstructions"];
@@ -207,7 +206,6 @@ export interface UpdateProjectInput {
   maxPlanIterations?: ProjectContract["maxPlanIterations"];
   ownerLanguage?: ProjectContract["ownerLanguage"];
   archiveReviewerOnApproval?: ProjectContract["archiveReviewerOnApproval"];
-  notifyManagerOnPlanScopeChange?: ProjectContract["notifyManagerOnPlanScopeChange"];
   steerReviewerVerdicts?: ProjectContract["steerReviewerVerdicts"];
   dodEnabled?: "on" | "off";
   planExemptionPolicy?: ProjectContract["planExemptionPolicy"];

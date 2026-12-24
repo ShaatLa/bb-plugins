@@ -21,7 +21,9 @@ export type RolePath = "owner app" | "manager CLI" | "manager RPC" | "Spawn Gate
 /** A lead handed over inside one write: the incumbent stays on the card as a former lead. */
 export type LeadTransfer = { taskId: string; taskKey: string; previousThreadId: string; successorThreadId: string };
 /** `host` is what the host said about the project's cards, read before the transaction; the slot check in the write uses it. */
-export type RoleWriteContext = { store: TasksStore; path: RolePath; actor: string; host?: { facts?: WorkFacts | undefined; verified?: boolean | undefined } | undefined; overLimit?: boolean; keepStatus?: boolean };
+export type RoleWriteContext = { store: TasksStore; path: RolePath; actor: string; host?: { facts?: WorkFacts | undefined; verified?: boolean | undefined } | undefined; overLimit?: boolean; keepStatus?: boolean;
+  /** The caller already ran `admitRole` for this write, before it wrote the link: asked again, the new link is work the host facts never saw. */
+  admitted?: boolean };
 /** What one role write did: the lead it handed over, and whether it was admitted above the limit by the owner's confirmed exception. */
 export type RoleWrite = { transfer: LeadTransfer | null; exception: boolean };
 
@@ -53,7 +55,7 @@ export function retireLead(db: Database, taskId: string, threadId: string): void
  */
 function writeRole(db: Database, task: Pick<Task, "id" | "key">, threadId: string, role: string | null, context: RoleWriteContext, previous?: string | null): RoleWrite {
   // Taking a role that starts work needs the card's project slot; a card that already holds one keeps it.
-  const exception = admitRole(db, { taskId: task.id, role, path: context.path, actor: context.actor, host: context.host, overLimit: context.overLimit });
+  const exception = context.admitted ? null : admitRole(db, { taskId: task.id, role, path: context.path, actor: context.actor, host: context.host, overLimit: context.overLimit });
   const actor = exception ? OVER_LIMIT_ACTOR : context.actor;
   const incumbent = role === LEAD_ROLE
     ? db.prepare<[string, string], { id: string; thread_id: string }>("SELECT id, thread_id FROM task_threads WHERE task_id = ? AND role = 'lead' AND historical_lead = 0 AND thread_id <> ?").get(task.id, threadId)

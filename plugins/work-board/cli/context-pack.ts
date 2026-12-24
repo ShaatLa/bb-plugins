@@ -1,7 +1,29 @@
 import { cliCommand, PluginCliError, type PluginCliContext } from "@get-bb/plugin-sdk";
+import { dirname, join, resolve } from "node:path";
+import { validatePack, type ContextPack } from "../context-pack/contract";
 import type { PlanCliDeps } from "./plan";
 
-export function contextPackCommands(deps: PlanCliDeps) {
+/** The first folder at or above `from` with a `.git`, a folder in a clone and a file in a worktree; `from` itself outside a repository. */
+async function repositoryRoot(read: (path: string) => Promise<unknown>, from: string): Promise<string> {
+  for (let dir = resolve(from); ; dir = dirname(dir)) {
+    if (await read(join(dir, ".git", "HEAD")).catch(() => read(join(dir, ".git"))).then(() => true, () => false)) return dir;
+    if (dir === dirname(dir)) return resolve(from);
+  }
+}
+
+/** The pack's file paths, relative to the repository root, that are not files in the caller's working copy: its environment's, or the one of the invoking directory. */
+async function missingFiles(bb: PlanCliDeps["bb"], ctx: PluginCliContext, hostId: string | undefined, pack: ContextPack, isMissing: (error: unknown) => boolean): Promise<string[]> {
+  const environmentId = ctx.threadId ? (await bb.sdk.threads.get({ threadId: ctx.threadId })).environmentId : null;
+  const environment = environmentId ? await bb.sdk.environments.get({ environmentId }) : null;
+  const read = (path: string) => bb.sdk.files.read({ ...(hostId ? { hostId } : {}), path });
+  const root = await repositoryRoot(read, environment?.path && environment.hostId === hostId ? environment.path : ctx.cwd ?? process.cwd());
+  const paths = [...new Set(pack.files.flatMap((file) => [file.path, ...file.contracts.flatMap((contract) => contract.consumers.map((consumer) => consumer.path))]))];
+  const missing = await Promise.all(paths.map((path) => read(resolve(root, path))
+    .then(() => null, (error: unknown) => { if (isMissing(error)) return path; throw error; })));
+  return missing.filter((path) => path !== null);
+}
+
+export function contextPackCommands(deps: PlanCliDeps, isMissing: (error: unknown) => boolean) {
   const { domain, guard, resolveTask, bb, resolveClientHostId, readTextOption, taskAuthor } = deps;
   const author = (ctx: PluginCliContext) => {
     const threadId = ctx.threadId ?? process.env.BB_THREAD_ID ?? null;
@@ -13,7 +35,10 @@ export function contextPackCommands(deps: PlanCliDeps) {
       const task = await resolveTask(domain, input.positionals["key-or-id"]);
       const hostId = await resolveClientHostId(bb, domain, input.options.machine, ctx);
       const text = await readTextOption(bb, ctx, hostId, undefined, input.options.file);
-      const result = await domain.saveContextPack({ taskId: task.id, pack: JSON.parse(text ?? ""), author: author(ctx) });
+      const pack = validatePack(JSON.parse(text ?? ""));
+      const missing = await missingFiles(bb, ctx, hostId, pack, isMissing);
+      if (missing.length) throw new PluginCliError(`Context Pack not saved: not in the working copy: ${missing.join(", ")}`, { code: "context_pack_missing_files" });
+      const result = await domain.saveContextPack({ taskId: task.id, pack, author: author(ctx) });
       return input.options.json ? JSON.stringify(result) : `Saved ${task.key} Context Pack v${result.contextPack.version}`;
     }); } }),
     "context-pack show": cliCommand({ summary: "Show a Context Pack version", positionals: [deps.keyPositional], options: { version: { type: "integer", min: 1, max: 1000000, description: "Version (default latest)" }, json: deps.jsonOption }, run(input) { return guard(async () => {

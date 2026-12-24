@@ -46,14 +46,15 @@ export interface LeadCard {
 /** The cards whose lead could be reminded, judged from the database alone: switch, status, lead link and card waits. */
 export function leadCards(db: Database, trackerId: string, nowMs = Date.now()): LeadCard[] {
   const waitFloor = new Date(nowMs - COMMIT_WATCH.deadlineMs).toISOString();
-  const rows = db.prepare<[string, string, string, string], { id: string; key: string; lead: string; status: string; type: string; statuses: string | null }>(
+  const rows = db.prepare<[string, string, string], { id: string; key: string; lead: string; status: string; type: string; statuses: string | null }>(
     `SELECT t.id, t.type, t.status, p.statuses, p.prefix || '-' || t.number AS key, x.thread_id AS lead
      FROM tasks t JOIN projects p ON p.id=t.project_id JOIN task_threads x ON x.task_id=t.id AND x.role='lead' AND x.historical_lead=0
      WHERE t.project_id=? AND p.lead_idle_notices='on' AND t.archived_at IS NULL AND t.status<>'${BACKLOG_STATUS}' AND NOT ${isClosedIn("t")}
        AND (t.pending_report_id IS NULL OR COALESCE(t.progress_kind,'') NOT IN (${WAITING_REPORTS.map((kind) => `'${kind}'`).join(", ")}))
        AND NOT EXISTS (SELECT 1 FROM task_questions q WHERE q.task_id=t.id AND ${UNANSWERED_QUESTION})
        AND NOT EXISTS (SELECT 1 FROM task_dependencies d JOIN tasks b ON b.id=d.blocking_task_id WHERE d.task_id=t.id AND NOT ${isDoneIn("b")})
-       AND NOT EXISTS (SELECT 1 FROM task_pauses w WHERE w.task_id=t.id AND w.applied=1 AND (w.until IS NULL OR w.until > ?))
+       -- A pause past its deadline that is still there waits for a slot, so it still counts.
+       AND NOT EXISTS (SELECT 1 FROM task_pauses w WHERE w.task_id=t.id AND w.applied=1)
        AND NOT EXISTS (SELECT 1 FROM task_plans pl WHERE pl.task_id=t.id AND pl.state='in_review' AND COALESCE(pl.reviewer_kind,'owner')='owner')
        AND NOT EXISTS (SELECT 1 FROM commit_watches c WHERE c.task_id=t.id AND c.stopped IS NULL AND c.reported IS NULL AND c.registered_at > ?)
        -- A running check of a linked open PR wakes the lead when it ends. An old snapshot and a required check that never reported are not one.
@@ -62,7 +63,7 @@ export function leadCards(db: Database, trackerId: string, nowMs = Date.now()): 
            AND json_extract(k.value,'$.state')='pending' AND json_extract(k.value,'$.app')<>'required'
            AND json_extract(k.value,'$.name') NOT IN (SELECT i.value FROM git_sync_projects g, json_each(g.payload,'$.prWaitIgnoredChecks') i WHERE g.project_id=t.project_id))
      ORDER BY t.number`,
-  ).all(trackerId, new Date(nowMs).toISOString(), waitFloor, waitFloor);
+  ).all(trackerId, waitFloor, waitFloor);
   if (!rows.length) return [];
   const facts = staleRows(db, rows.map((row) => row.id), undefined, nowMs);
   const queued = queuedWaiting(db, facts);

@@ -15,7 +15,7 @@ import { isClosedStatus, isCriticalWork, planningStatusOf } from "../shared/work
 import { deliverReport } from "../steer";
 import { dispatchOracle, type OracleSnapshot } from "../structured/oracle";
 import { triageEnabled, writeTriage } from "../triage/store";
-import { openQuestion, pipelineRun, stepStarts } from "./state";
+import { pipelineRun, stepStarts } from "./state";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 const parameters = z.strictObject({ key: z.string().min(1), version: z.number().int().positive(), missed: z.string().trim().min(1).max(4000), failure: z.string().trim().min(1).max(4000) });
@@ -34,8 +34,9 @@ export function returnDefect(db: Database, store: TasksApiStore, input: Input, s
     const plan = db.prepare<[string], { version: number; state: string; approved_version: number | null }>("SELECT version,state,approved_version FROM task_plans WHERE task_id=?").get(task.id);
     if (!plan || plan.state !== "approved" || plan.version !== input.version || plan.approved_version !== input.version) throw new Error("the reported version is not the current approved plan");
     const planning = planningStatusOf(project);
-    if (!planning || !isCriticalWork(project, task.status) || !triageEnabled(db, project.id) || !autoDispatchEnabled(db, project.id)) throw new Error("the card is not in development or the planning pipeline is not enabled");
-    if (openQuestion(db, task.id)) throw new Error("the card already waits for an owner decision");
+    if (!planning || !triageEnabled(db, project.id) || !autoDispatchEnabled(db, project.id)) throw new Error("the planning pipeline is not enabled in this project");
+    // A lead often starts development without moving the card out of the planning status.
+    if (task.status !== planning && !isCriticalWork(project, task.status)) throw new Error(`the card is in the ${task.status} status, which is not a working status; move it to ${planning} or a development status`);
     const old = db.prepare<[string], { critical: number }>("SELECT critical FROM task_triage WHERE task_id=?").get(task.id);
     const at = new Date(Math.max(Date.now(), ...stepStarts(db, task.id).map(row => Date.parse(row.createdAt) + 1))).toISOString();
     const report = store.tasks.createComment({ taskId: task.id, threadId: input.caller, kind: "agent", authorName: "Agent", body: `Plan defect in approved v${input.version}\n\nMissed: ${input.missed}\n\nFailure: ${input.failure}` });

@@ -101,7 +101,7 @@ export function captureProject(
       .listTasks({ projectId })
       .sort((a, b) => a.id.localeCompare(b.id));
     // Local project preferences stay on this machine and are not part of the snapshot.
-    const { planFreeze: _localFreezeAlias, maxPlanIterations: _localIterations, ownerLanguage: _localOwnerLanguage, notifyManagerOnPlanScopeChange: _localNotice, steerReviewerVerdicts: _localSteer, planExemptionPolicy: _localPolicy, sessionRoleInstructions: _localRoleInstructions, maxAgentCommentKb: _localCommentLimit, leadIdleNotices = LEAD_IDLE_DEFAULTS.leadIdleNotices, leadIdleMinutes = LEAD_IDLE_DEFAULTS.leadIdleMinutes, ...archiveProject } = project;
+    const { planFreeze: _localFreezeAlias, maxPlanIterations: _localIterations, ownerLanguage: _localOwnerLanguage, steerReviewerVerdicts: _localSteer, planExemptionPolicy: _localPolicy, sessionRoleInstructions: _localRoleInstructions, maxAgentCommentKb: _localCommentLimit, leadIdleNotices = LEAD_IDLE_DEFAULTS.leadIdleNotices, leadIdleMinutes = LEAD_IDLE_DEFAULTS.leadIdleMinutes, ...archiveProject } = project;
     // The stopped-lead settings need v47 and are written only when one differs from its default, so other snapshots keep their version.
     const leadIdle = leadIdleNotices !== LEAD_IDLE_DEFAULTS.leadIdleNotices || leadIdleMinutes !== LEAD_IDLE_DEFAULTS.leadIdleMinutes ? { leadIdleNotices, leadIdleMinutes } : null;
     // A check replaced across cards needs both ends in the archive and the v31 format; every other snapshot stays on v30.

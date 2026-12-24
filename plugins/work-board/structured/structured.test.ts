@@ -380,6 +380,9 @@ describe("task questions", () => {
     const joined = ["Press Retry, close the message and press Reload", "Check that the list appears", "Нажмите Retry, затем закройте окно"];
     expect(() => assertStepsSingleAction(joined)).toThrow(/^Steps 1, 3 may join several actions.*Nothing was saved\..*separate --step values, in order/);
     expect(() => assertStepsSingleAction(["Open Settings and Storage", "Check the list"])).not.toThrow();
+    // Only whole words chain actions: «потому» is not «потом».
+    expect(() => assertStepsSingleAction(["Проверьте, что кнопка серая, потому что список пуст"])).not.toThrow();
+    expect(() => assertStepsSingleAction(["Нажмите Retry потом Reload"])).toThrow(/may join/);
     expect(() => assertStepsSingleAction(joined, [joined[0]!, joined[2]!])).not.toThrow();
     // Each kept entry covers one occurrence: a second copy of a legacy step is new.
     expect(() => assertStepsSingleAction([joined[0]!, joined[0]!], [joined[0]!])).toThrow(/^Step 2 may join/);

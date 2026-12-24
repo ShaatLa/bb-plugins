@@ -7,6 +7,7 @@ import type { CloseNoticeHooks, CloseReservation } from "../plans/iteration-rout
 import { planningOn } from "../shared/project-settings";
 import { statusLabel } from "../shared/statuses";
 import { inWorkNow, isClosedStatus } from "../shared/workflow-policy";
+import { BACKLOG_STATUS } from "../shared/status-roles";
 import { notifyThread } from "../steer";
 import { environmentFingerprint, otherActivity, SAMPLE_TIMEOUT_MS, uncommittedState } from "./environment";
 import { PENDING } from "./format";
@@ -109,7 +110,8 @@ export function createClosureService(bb: BbPluginApi, tasks: TasksStore, closeNo
 
   /** What the thread's other work says about archiving it at a card's close. */
   function otherWork(threadId: string, exceptTaskId: string): string | null {
-    const open = closures.otherLinks(threadId, exceptTaskId).find((link) => link.open);
+    // A link with no role to a parked card is a mention of it, not work on it.
+    const open = closures.otherLinks(threadId, exceptTaskId).find((link) => link.open && !(link.role === null && link.status === BACKLOG_STATUS));
     if (open) return `linked to ${open.key}`;
     if (closures.reviewsOpenFor(threadId, exceptTaskId)) return "reviewer of an open plan";
     return standingWork(threadId, exceptTaskId);

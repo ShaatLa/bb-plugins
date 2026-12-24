@@ -517,7 +517,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
       syncDecisionLabel(next.taskId);
       wake = decisionTransition(next.taskId, before);
       const answer = answerOf(next), previous = answerOf(current);
-      const taken = (next.kind ?? "decision") === "decision" ? takePipelineAnswer(db, next) : null;
+      const taken = takePipelineAnswer(db, next);
       pipelineOwned = taken !== null;
       if (taken?.blocked) store.tasks.createComment({ taskId: next.taskId, kind: "system", authorName: "Work Board", body: BLOCKED_ON_QUESTION });
       // A saved, non-empty answer to a decision is a plan-debt trigger of the card's open episode.
@@ -549,7 +549,9 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
         "UPDATE attachments SET task_id = NULL, comment_id = ? WHERE id = ?",
       ).run(comment.id, id);
       // A check answer goes through the outbox, written with the answer; a decision is sent directly below.
-      if (next.kind === "check") {
+      // A pipeline step's check is answered to nobody; it only stops counting as open for the answers held on the card.
+      if (next.kind === "check" && pipelineOwned) outbox.release(next.taskId);
+      else if (next.kind === "check") {
         const attachmentLines = store.tasks.listAttachmentsForComment(comment.id).map(a => `Attachment: ${a.fileName} (${a.sizeBytes} bytes) — \`bb work-board attachment get ${a.id} --out <path>\``);
         outcome = outbox.record({ question: next, previous: current, commentId: comment.id, authorName, block: notice, attachmentLines });
       }

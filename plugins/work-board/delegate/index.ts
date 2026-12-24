@@ -390,7 +390,7 @@ export function writeAttach(bb: BbPluginApi, store: TasksApiStore, input: { task
   // Before the link is written: a roleless link of a working session would already count as the card's hold.
   if (authorized && role !== undefined) admitRole(db, { taskId: task.id, role, path, actor: authorized.actor, host: input.host });
   store.tasks.upsertTaskThread({ taskId: task.id, threadId: thread.id, presetName: MANUAL_PRESET_NAME, title, liveStatus: taskThreadLiveStatus(thread), linkOrigin: "manual" });
-  const transfer = authorized && role !== undefined ? applyRoleOnAttach(db, task, thread.id, role, { store: store.tasks, actor: authorized.actor, host: input.host, path }) : null;
+  const transfer = authorized && role !== undefined ? applyRoleOnAttach(db, task, thread.id, role, { store: store.tasks, actor: authorized.actor, host: input.host, path, admitted: true }) : null;
   if (!existing) recordThreadLink(store.tasks, task.id, thread.id, `Thread attached: @thread:${thread.id}`);
   return { transfer, existing };
 }

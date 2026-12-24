@@ -7,7 +7,7 @@ import { computeOccupancy, factsCover, linkSignature, readWorkFacts, type Occupa
 import { openGateAttemptOf } from "./gate-store";
 import { unsettledQueueDelivery, unsettledText } from "../queue/queue-starts";
 import { dropEpisode, openHandoffs } from "./background-episodes";
-import { asResumed, claimedAhead, forgetReturn, returnedHolders, returnQueue, type Returner, type ReturnQueue } from "../pause/returners";
+import { asResumed, claimedAhead, forgetReturn, returnedHolders, returnQueue, type Returner, type ReturnQueue, type ReturnKind } from "../pause/returners";
 import { isClosedIn } from "../db/status-sql";
 import { ACTIVE_CARD_LIMIT_CODE, OVER_LIMIT_ACTOR } from "../shared/active-limit";
 import { getLimit, insertReservation, openReservationOf, OVER_LIMIT_OVERAGE_CAUSE, OVER_LIMIT_PATH_HOLDER, OVER_LIMIT_PATH_NO_SLOT, OVER_LIMIT_PATH_UNVERIFIED, recordAudit, setOverage, settleAttempt, type Reservation } from "./store";
@@ -281,6 +281,26 @@ export function recordRoleException(db: Database, exception: RoleException, inpu
  * earlier, by `turnStartCheck`, before it starts, and what gets through is recorded by `noteReturned`.
  */
 const RESUME_REASONS = new Set(["resume", "expired", "signal_cleared", "mode_change", "takeover"]);
+
+/** What a return pass decided for a card in line: `resumeHold`'s answer for it, and what brought it there. */
+export interface ReturnVerdict { hold: ReturnType<typeof resumeHold>; back: ReturnKind }
+
+/** Judges every card in line from one count of the project, in the order of the line; the host-proof rules are `resumeHold`'s. */
+export function judgeReturns(db: Database, projectId: string, host: { facts?: WorkFacts; verified?: boolean }, nowMs: number): ReadonlyMap<string, ReturnVerdict> {
+  const queue = returnQueue(db, projectId, host.facts, host.verified, { hintsUnresolved: true }, nowMs);
+  const { limit } = getLimit(db, projectId);
+  const { occupancy } = queue;
+  if (limit === null || !occupancy) return new Map();
+  const claimed = queue.claimed.map((card) => card.taskId);
+  const blind = host.facts !== undefined && host.facts.size === 0 && host.verified === false;
+  return new Map(queue.waiting.map((card): [string, ReturnVerdict] => {
+    const ahead = claimed.indexOf(card.taskId);
+    if (ahead < 0) return [card.taskId, { back: card.kind, hold: { occupied: queue.occupied, limit } }];
+    const doubted = [...occupancy.proofTaskIds, ...occupancy.unresolvedTaskIds].some((id) => id !== card.taskId);
+    const hold = blind || doubted ? { occupied: occupancy.count + ahead, limit, unproven: true as const, blocker: occupancy.unresolved.find((item) => item.taskId !== card.taskId) ?? occupancy.unresolved[0] } : null;
+    return [card.taskId, { back: card.kind, hold }];
+  }));
+}
 
 /**
  * A paused card that would resume without a slot stays paused until ordinary admission, unless it still holds a confirmed delivery slot. `ending` are the pauses about

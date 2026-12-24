@@ -2,7 +2,7 @@ import type { BbPluginApi, MessageDispatchHookContext, MessageDispatchHookDecisi
 import { randomUUID } from "node:crypto";
 import type { TasksApiStore } from "../api";
 import { consumeHandoff } from "../active-limit/background-episodes";
-import { clearStarts, deferStart, recordStart, requestStarts, startsOf, type StartAttempt } from "../active-limit/pending-start";
+import { clearStarts, deferStart, dropRefused, passRefused, recordStart, requestStarts, startsOf, type StartAttempt } from "../active-limit/pending-start";
 import { cachedTurnHold, cardWorkLinkSql, claimTurnCards, isOwnerInput, markedCards, TURN_EVENTS, readFactsIfLimited, turnHoldSnapshot, turnHoldText, turnProjects, turnStartCheck, type TurnHold, type TurnHoldSnapshot } from "../active-limit/admission";
 import { recordAudit } from "../active-limit/store";
 import { errorMessage } from "../shared/errors";
@@ -38,6 +38,7 @@ const MARKER = new RegExp(`${EXECUTOR_MARKER_PREFIX}(\\S+?) -->`, "g");
 
 const rowText = (row: QueuedRow) => row.content.map((part) => (part.type === "text" ? part.text : "")).join("\n");
 const textParts = (content: QueuedRow["content"] | MessageDispatchHookContext["input"]["blocks"]) => content.flatMap((part) => (part.type === "text" ? [part.text] : []));
+const startMessage = (row: Pick<QueuedRow, "content" | "originPluginId" | "senderThreadId">) => ({ texts: textParts(row.content), originPluginId: row.originPluginId, senderThreadId: row.senderThreadId });
 
 const OWNER_NOTE = "the owner's own input";
 const SESSION_NOTE = "input from another session";
@@ -567,6 +568,7 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
       recordStart(db, start, resumes ? { ...start, proceed: true, deferred: false, taskIds: claimedCards, after, note: owner ? OWNER_NOTE : own ? OWN_NOTE : SESSION_NOTE } : null);
       } finally { releaseFlight(); }
     }
+    if (!start) dropRefused(db, startAttempt(ctx));
     // Last, so that anything above that throws (the gate then answers wait) never leaves a digest marked admitted.
     if (digests.some((digest) => !digest.reminder)) markDigestsAdmitted(bb, digests.filter((digest) => !digest.reminder).map((digest) => digest.id));
     if (digests.some((digest) => digest.reminder)) markWorkingNotStartedAdmitted(bb, digests.filter((digest) => digest.reminder).map((digest) => digest.id));
@@ -598,7 +600,9 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
   bb.experimental_hooks.on("message.dispatch", async (ctx) => boundWaitDecision(await answer(ctx)));
   // Only a hook pass produces a plugin wait; a core wait (thread busy, turn starting, time) says nothing about the attempt.
   bb.events.on("message.queued", ({ entry }) => {
-    if (entry.waitingOn?.kind === "plugin") deferStart(db, entry.threadId, entry.id, { texts: textParts(entry.content), originPluginId: entry.originPluginId, senderThreadId: entry.senderThreadId });
+    if (entry.waitingOn?.kind === "plugin") deferStart(db, entry.threadId, entry.id, startMessage(entry));
   });
+  // The user's "Send now" skips plugin hooks, so a refused row is dispatched with no `proceed`. The turn starts after this event, and the pause ends there.
+  bb.events.on("message.dispatched", ({ entry }) => passRefused(db, entry.threadId, entry.id, startMessage(entry), entry.originPluginId === bb.pluginId ? OWN_NOTE : SESSION_NOTE));
   bb.events.on("thread.active", ({ thread }) => turnStarted(thread.id));
 }

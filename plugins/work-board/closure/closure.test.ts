@@ -62,6 +62,22 @@ describe("which linked sessions a close archives", () => {
   });
 });
 
+it.each([
+  ["a role-less link to a Backlog card", "backlog", null, "archived"],
+  ["a role on a Backlog card", "backlog", "lead", "kept"],
+  ["a role-less link to a card in work", "in_progress", null, "kept"],
+] as const)("judges %s at a close", async (_name, status, role, action) => {
+  const f = await setup();
+  const task = f.card();
+  f.link(task, "thr_a");
+  const other = f.card("Second");
+  f.store.tasks.updateTask(other.id, { status });
+  f.link(other, "thr_a", { spawned: false });
+  f.bb.storage.database().prepare("UPDATE task_threads SET role=? WHERE task_id=?").run(role, other.id);
+  const { out } = await f.close(task);
+  expect(out).toEqual([{ threadId: "thr_a", action, reason: action === "kept" ? "linked to EXA-2" : null }]);
+});
+
 describe("pre-archive re-check keeps the thread on any doubt", () => {
   const cases: Array<[string, string, (f: ClosureFixture, task: { id: string }) => void | Promise<void>]> = [
     ["a live grandchild under an archived child", "has live child threads", (f) => { f.world.children.set("thr_a", 1); }],

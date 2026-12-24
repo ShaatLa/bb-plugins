@@ -218,76 +218,24 @@ describe("approved plan freeze", () => {
 describe("scope change on an approved plan", () => {
   const scope = (summary = "Add the report", base = "1", text = "A new report.") => ["plan", "edit", "EXA-1", "--section", "Risks", "--body", `## Risks\n${text}\n`, "--base-version", base, "--summary", summary, "--kind", "scope"];
 
-  it("saves it, returns the plan to draft, notes the manager and logs the cause on the card", async () => {
+  it("saves it, returns the plan to draft, logs the change on the card and messages nobody", async () => {
     const { run, approved, plan, comments, db, projectId, sentTo } = await setup();
     await approved();
     db.prepare("INSERT INTO attention_manager(tracker_id, manager) VALUES (?, ?)").run(projectId, MANAGER);
     const saved = await run(scope(), AUTHOR);
     expect(saved).toMatchObject({ exitCode: 0, stderr: "" });
     expect(saved.stdout).toContain("EXA-1 plan saved as v2");
-    expect(saved.stdout).toContain("Scope change of approved v1 saved. It needs a full review: bb work-board plan submit EXA-1 [--reviewer <thread>]. The project manager thr_manager was told.");
+    expect(saved.stdout).toContain("Scope change of approved v1 saved. It needs a full review: bb work-board plan submit EXA-1 [--reviewer <thread>].");
     expect(await plan()).toMatchObject({ version: 2, state: "draft", approvedVersion: 1, scopeChangedAt: expect.any(String) });
-    const log = comments();
-    expect(log.some((body) => body.includes("scope change of approved v1") && body.includes("state approved → draft"))).toBe(true);
-    expect(log.at(-1)).toBe(`Scope change saved on approved plan v1 by ${AUTHOR}: Add the report (section, Risks). Manager: ${MANAGER} · told`);
-    expect(sentTo(MANAGER)).toHaveLength(1);
-    expect(sentTo(MANAGER)[0]).toContain("a scope change of the approved plan v1 was saved");
-    expect(sentTo(MANAGER)[0]).toContain("the review is a full one");
-    // Every scope change moves scopeChangedAt to the latest one, and each sends its own notice.
+    expect(comments().some((body) => body.includes("scope change of approved v1") && body.includes("state approved → draft"))).toBe(true);
+    expect(comments().at(-1)).toBe(`Scope change saved on approved plan v1 by ${AUTHOR}: Add the report (section, Risks).`);
+    // Every scope change moves scopeChangedAt to the latest one.
     const first = (await plan()).scopeChangedAt!;
     await pause();
-    await run(scope("Another", "2", "Another new report."), AUTHOR);
+    const json = JSON.parse((await run([...scope("Another", "2", "Another new report."), "--json"], AUTHOR)).stdout);
+    expect(json).toMatchObject({ approvedVersion: 1, version: { version: 3 }, scopeChange: { approved: 1 } });
     expect((await plan()).scopeChangedAt! > first).toBe(true);
-    expect(sentTo(MANAGER)).toHaveLength(2);
-  });
-
-  it("reports the notice in --json, and states a failed delivery and a missing manager", async () => {
-    const failing = await setup({ send: async ({ threadId }) => { if (threadId === MANAGER) throw Object.assign(new Error("thread is gone"), { code: "thread_not_found" }); return { delivery: "queued", queuedMessage: { id: "q" } }; } });
-    await failing.approved();
-    failing.db.prepare("INSERT INTO attention_manager(tracker_id, manager) VALUES (?, ?)").run(failing.projectId, MANAGER);
-    const failed = await failing.run(scope(), AUTHOR);
-    expect(failed.stdout).toMatch(/Telling the project manager thr_manager failed \(.+\); the change is logged on the card\.$/m);
-    expect(failing.comments().at(-1)).toMatch(/^Scope change saved on approved plan v1 by thr_author: Add the report \(section, Risks\)\. Manager: thr_manager · failed: .+$/);
-
-    const lonely = await setup();
-    await lonely.approved();
-    const json = JSON.parse((await lonely.run([...scope(), "--json"], AUTHOR)).stdout);
-    expect(json).toMatchObject({ approvedVersion: 1, version: { version: 2 }, notice: { outcome: "none", recipient: null } });
-    expect(lonely.comments().at(-1)).toBe(`Scope change saved on approved plan v1 by ${AUTHOR}: Add the report (section, Risks).`);
-    expect(lonely.sentTo(MANAGER)).toEqual([]);
-  });
-
-  it("tells the manager by default, and with the project switch off logs the change without a lookup or a delivery, until it is turned on again", async () => {
-    const { ok, run, approved, plan, comments, db, projectId, sentTo, harness } = await setup();
-    await approved();
-    await harness.callRpc("updateProject", { projectId, maxPlanIterations: null });
-    db.prepare("INSERT INTO attention_manager(tracker_id, manager) VALUES (?, ?)").run(projectId, MANAGER);
-    const setting = async () => JSON.parse(await ok(["config", "get", "notifyManagerOnPlanScopeChange", "--project", "EXA", "--json"])).values.notifyManagerOnPlanScopeChange;
-    // Absent configuration reads as on; an explicit on behaves alike.
-    expect(await setting()).toBe("on");
-    await ok(["config", "set", "notifyManagerOnPlanScopeChange", "on", "--project", "EXA"], AUTHOR);
-    await ok(scope(), AUTHOR);
-    expect(sentTo(MANAGER)).toHaveLength(1);
-    // A defect fix is no scope change: no notice either way.
-    await ok(["config", "set", "notifyManagerOnPlanScopeChange", "off", "--project", "EXA"], AUTHOR);
-    expect(await setting()).toBe("off");
-    expect((await run(["plan", "edit", "EXA-1", "--section", "Risks", "--body", "## Risks\nstale base\n", "--base-version", "1", "--summary", "Stale", "--kind", "scope"], AUTHOR)).exitCode).not.toBe(0);
-    expect(comments().some((body) => body.includes("Scope change saved") && body.includes("Stale"))).toBe(false);
-    const lookups = () => harness.sdk.callsTo("threads.get").length + harness.sdk.callsTo("threads.send").length;
-    const asked = lookups();
-    const off = await run(scope("Third", "2", "A third part."), AUTHOR);
-    expect(off).toMatchObject({ exitCode: 0, stderr: "" });
-    expect(off.stdout).toContain("The manager was not told: the project turned these notices off; the change is logged on the card.");
-    expect(await plan()).toMatchObject({ version: 3, state: "draft", scopeChangedAt: expect.any(String) });
-    expect(comments().at(-1)).toBe(`Scope change saved on approved plan v1 by ${AUTHOR}: Third (section, Risks).`);
-    expect(sentTo(MANAGER)).toHaveLength(1);
-    expect(lookups()).toBe(asked);
-    const json = JSON.parse((await run([...scope("Fourth", "3", "A fourth part."), "--json"], AUTHOR)).stdout);
-    expect(json.notice).toEqual({ recipient: null, outcome: "disabled" });
-    expect(sentTo(MANAGER)).toHaveLength(1);
-    await ok(["config", "set", "notifyManagerOnPlanScopeChange", "on", "--project", "EXA"], AUTHOR);
-    await ok(scope("Fifth", "4", "A fifth part."), AUTHOR);
-    expect(sentTo(MANAGER)).toHaveLength(2);
+    expect(sentTo(MANAGER)).toEqual([]);
   });
 
   it("goes to review as a full review, and the approval clears scopeChangedAt so the next defect fix gets the defect line", async () => {
@@ -312,7 +260,7 @@ describe("batch edit of an approved plan", () => {
     { op: "section", section: "Risks", body: "## Risks\nA new report.\n" },
     { op: "fragment", find: "Add the table.", replace: "Add the table and the report." },
   ];
-  type Saved = { ok: boolean; error?: { code: string; message: string }; version?: { version: number; added: number; removed: number }; defectFixOf?: number | null; scopeChange?: { notice: { outcome: string } } };
+  type Saved = { ok: boolean; error?: { code: string; message: string }; version?: { version: number; added: number; removed: number }; defectFixOf?: number | null; scopeChange?: { approved: number } | null };
   const batch = async (ctx: Awaited<ReturnType<typeof setup>>, extra: Record<string, unknown> = {}, list: unknown[] = edits) =>
     (await ctx.harness.callRpc("saveTaskPlan", { taskId: ctx.taskId, op: "batch", baseVersion: 1, summary: "One round", author, edits: list, ...extra })) as Saved;
 
@@ -337,31 +285,18 @@ describe("batch edit of an approved plan", () => {
     expect(await ctx.ok(["plan", "log", "EXA-1"])).toContain("replace");
   });
 
-  it("saves a scope batch once: one version, one scope time, one notice, and none for a refused batch", async () => {
+  it("saves a scope batch once: one version, one scope time, one card record, and none for a refused batch", async () => {
     const ctx = await setup();
     await ctx.approved();
-    ctx.db.prepare("INSERT INTO attention_manager(tracker_id, manager) VALUES (?, ?)").run(ctx.projectId, MANAGER);
     const refused = await batch(ctx, { editKind: "scope" }, [edits[0], { op: "fragment", find: "not in the plan", replace: "x" }]);
     expect(refused).toMatchObject({ ok: false, error: { code: "plan_invalid" } });
     expect(await ctx.plan()).toMatchObject({ version: 1, state: "approved", scopeChangedAt: null });
-    expect(ctx.sentTo(MANAGER)).toEqual([]);
+    expect(ctx.comments().some((body) => body.startsWith("Scope change saved"))).toBe(false);
     const saved = await batch(ctx, { editKind: "scope" });
-    expect(saved).toMatchObject({ ok: true, version: { version: 2 }, scopeChange: { notice: { outcome: "told" } } });
+    expect(saved).toMatchObject({ ok: true, version: { version: 2 }, scopeChange: { approved: 1 } });
     expect(await ctx.plan()).toMatchObject({ version: 2, state: "draft", approvedVersion: 1, scopeChangedAt: expect.any(String) });
-    expect(ctx.sentTo(MANAGER)).toHaveLength(1);
-    expect(ctx.sentTo(MANAGER)[0]).toContain("One round (batch, 2 edits)");
-    expect(ctx.sentTo(MANAGER)[0]).not.toContain("the report");
-    expect(ctx.comments().at(-1)).toBe(`Scope change saved on approved plan v1 by ${AUTHOR}: One round (batch, 2 edits). Manager: ${MANAGER} · told`);
+    expect(ctx.comments().at(-1)).toBe(`Scope change saved on approved plan v1 by ${AUTHOR}: One round (batch, 2 edits).`);
     expect(ctx.comments().at(-2)).toContain("batch edit (2 edits) · scope change of approved v1");
-  });
-
-  it("logs a scope batch without a delivery when the project turned the notices off", async () => {
-    const ctx = await setup();
-    await ctx.approved();
-    ctx.db.prepare("INSERT INTO attention_manager(tracker_id, manager) VALUES (?, ?)").run(ctx.projectId, MANAGER);
-    await ctx.ok(["config", "set", "notifyManagerOnPlanScopeChange", "off", "--project", "EXA"], AUTHOR);
-    expect(await batch(ctx, { editKind: "scope" })).toMatchObject({ ok: true, scopeChange: { notice: { outcome: "disabled" } } });
-    expect(ctx.sentTo(MANAGER)).toEqual([]);
   });
 
   it("supersedes the review of a plan in review", async () => {

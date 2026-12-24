@@ -43,14 +43,35 @@ const sameMessage = (a: StartMessage, b: StartMessage) => a.originPluginId === b
  * thread has a paused card.
  */
 export function recordStart(db: Database, attempt: StartAttempt, next: PendingStart | null): void {
+  replaceStarts(db, attempt.threadId, (start) => start.deferred || carries(attempt, start), next);
+}
+
+/** Whether a pass carries the messages of an earlier attempt: the same rows, or an inline one that is now a row. */
+const carries = (attempt: StartAttempt, start: PendingStart) => attempt.rowIds !== null && (start.rowIds
+  ? [...start.rowIds].some((id) => attempt.rowIds!.has(id))
+  : attempt.messages.some((message) => sameMessage(message, start.messages[0]!)));
+
+function replaceStarts(db: Database, threadId: string, replaced: (start: PendingStart) => boolean, next: PendingStart | null): void {
   const map = byThread(db);
-  const replaced = (start: PendingStart) => start.deferred || (attempt.rowIds !== null && (start.rowIds
-    ? [...start.rowIds].some((id) => attempt.rowIds!.has(id))
-    : attempt.messages.some((message) => sameMessage(message, start.messages[0]!))));
-  const kept = (map.get(attempt.threadId) ?? []).filter((start) => !replaced(start));
+  const kept = (map.get(threadId) ?? []).filter((start) => !replaced(start));
   if (next) kept.push(next);
-  if (kept.length) map.set(attempt.threadId, kept);
-  else map.delete(attempt.threadId);
+  if (kept.length) map.set(threadId, kept);
+  else map.delete(threadId);
+}
+
+/** A pass that lets messages through without an attempt of its own (a reminder, a steer) ends the refusal of those messages. */
+export function dropRefused(db: Database, attempt: StartAttempt): void {
+  replaceStarts(db, attempt.threadId, (start) => !start.proceed && carries(attempt, start), null);
+}
+
+/**
+ * A queued row the gate refused was dispatched anyway, as by the user's "Send now": it goes alone, so it waits for its turn as an attempt of its own, like a let-through one, under `note`.
+ * It names no cards, so it holds no slot. The other rows of the refused attempt stay refused.
+ */
+export function passRefused(db: Database, threadId: string, rowId: string, message: StartMessage, note: string): void {
+  const list = byThread(db).get(threadId);
+  if (list?.some((start) => !start.proceed && (start.rowIds ? start.rowIds.has(rowId) : start.deferred && sameMessage(start.messages[0]!, message))))
+    list.push({ threadId, rowIds: new Set([rowId]), messages: [message], proceed: true, deferred: false, taskIds: [], after: 0, note });
 }
 
 /** A hook pass queued this row: exactly one matching attempt stops holding a slot, one that was answered `wait` first. */

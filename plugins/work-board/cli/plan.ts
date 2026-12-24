@@ -2,7 +2,6 @@ import { PluginCliError, cliCommand, type BbPluginApi, type PluginCliContext, ty
 import type { createPlanReviewFlow, registerHandlers } from "../api";
 import { PLAN_BATCH_MAX_BYTES, PLAN_EDIT_KINDS, planBatchEditsSchema, planReviewerInputSchema, tasksRpcContract, type PlanAuthor, type SaveTaskPlanInput, type Task } from "../shared/contract";
 import { getSection } from "../shared/plan";
-import { noticeSentence } from "../plans/scope-notice";
 import { PLAN_MECHANICAL_HINT } from "../plans/iteration-limit";
 import { iterationHoldInstruction, buildFeedbackBody, noteLabel, orderNotes, parseNoteNumber, PLAN_NOTE_KINDS, renderNote } from "../shared/plan-notes";
 import { taskPlanMarkdownLink } from "../shared/task-link";
@@ -112,8 +111,8 @@ export function planCommands(deps: PlanCliDeps) {
     // A defect fix of a frozen plan goes back to review as the diff from its approved version.
     const defect = result.defectFixOf === null ? "" : `\nSubmit it for review of the diff from v${result.defectFixOf}: bb work-board plan submit ${task.key} [--reviewer <thread>]`;
     // A scope change is saved; the review is a full one.
-    const scope = result.scopeChange ? `\nScope change of approved v${result.plan.approvedVersion} saved. It needs a full review: bb work-board plan submit ${task.key} [--reviewer <thread>]. ${noticeSentence(result.scopeChange.notice)}` : "";
-    return input.options.json ? JSON.stringify({ plan: result.plan, version, movedTo: result.movedTo, approvedVersion: result.plan.approvedVersion, ...(result.scopeChange ? { notice: result.scopeChange.notice } : {}) }) : `${result.movedTo ? `${summary}\n${task.key} moved to ${result.movedTo.label}` : summary}${defect}${scope}`;
+    const scope = result.scopeChange ? `\nScope change of approved v${result.plan.approvedVersion} saved. It needs a full review: bb work-board plan submit ${task.key} [--reviewer <thread>].` : "";
+    return input.options.json ? JSON.stringify({ plan: result.plan, version, movedTo: result.movedTo, approvedVersion: result.plan.approvedVersion, ...(result.scopeChange ? { scopeChange: result.scopeChange } : {}) }) : `${result.movedTo ? `${summary}\n${task.key} moved to ${result.movedTo.label}` : summary}${defect}${scope}`;
   }
 
   /** Text from a file on the calling machine, or inline when no file is given. */

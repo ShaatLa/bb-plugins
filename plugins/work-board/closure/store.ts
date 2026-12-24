@@ -375,8 +375,8 @@ export function createClosureStore(db: Database) {
 
   /** The other cards a thread is linked to, with their status and policy, for the "other open work" check. */
   function otherLinks(threadId: string, exceptTaskId: string) {
-    return db.prepare<[string, string], { id: string; task_id: string; key: string; status: string; policy: string | null; created_for_task: number; link_origin: string | null }>(
-      `SELECT tt.id, tt.task_id, p.prefix || '-' || t.number AS key, t.status, p.workflow_policy AS policy, tt.created_for_task, tt.link_origin
+    return db.prepare<[string, string], { id: string; task_id: string; key: string; status: string; policy: string | null; role: string | null; created_for_task: number; link_origin: string | null }>(
+      `SELECT tt.id, tt.role, tt.task_id, p.prefix || '-' || t.number AS key, t.status, p.workflow_policy AS policy, tt.created_for_task, tt.link_origin
        FROM task_threads tt JOIN tasks t ON t.id = tt.task_id JOIN projects p ON p.id = t.project_id
        WHERE tt.thread_id = ? AND tt.task_id <> ?`,
     ).all(threadId, exceptTaskId).map((link) => ({

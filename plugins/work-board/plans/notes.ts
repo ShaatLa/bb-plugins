@@ -308,6 +308,8 @@ export function createPlanNoteStore(db: Database, tasks: TasksStore, head: (task
     }
     const now = new Date().toISOString();
     db.prepare("UPDATE task_dod SET frozen=1 WHERE task_id=?").run(taskId);
+    // Only a version past the reported one answers a plan defect. Runs before the update below moves `approved_version`.
+    db.prepare("UPDATE task_triage SET defect_comment_id = NULL WHERE task_id = ? AND (SELECT approved_version FROM task_plans WHERE task_id = task_triage.task_id) < ?").run(taskId, plan.version);
     db.prepare("UPDATE task_plans SET state = 'approved', updated_at = ?, approved_version = ?, approved_at = ?, scope_changed_at = NULL, first_approved_version = COALESCE(first_approved_version, ?) WHERE task_id = ?").run(now, plan.version, now, plan.version, taskId);
     syncPlanDebt(db, taskId);
     closePendingReview(db, taskId, "approved", reviewerVersion === undefined ? by.name : by.threadId!);

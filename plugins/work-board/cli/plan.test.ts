@@ -1,7 +1,7 @@
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { isUtf8 } from "node:buffer";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { afterEach, describe, expect, it } from "vitest";
 import plugin from "../server";
@@ -37,10 +37,11 @@ async function setup() {
   await harness.runCli(["create", "--project", "EXA", "--title", "Planned work"]);
   const file = async (name: string, content: string) => {
     const path = join(dir, name);
+    await mkdir(dirname(path), { recursive: true });
     await writeFile(path, content);
     return path;
   };
-  const run = (args: string[], threadId?: string) => harness.runCli(args, threadId ? { threadId } : undefined);
+  const run = (args: string[], threadId?: string) => harness.runCli(args, { cwd: dir, ...(threadId ? { threadId } : {}) });
   const ok = async (args: string[], threadId?: string) => {
     const result = await run(args, threadId);
     expect(result, result.stderr).toMatchObject({ exitCode: 0, stderr: "" });
@@ -334,10 +335,16 @@ describe("bb work-board plan", () => {
 });
 
 it("exposes Context Pack history to the builder and omits payload from ordinary show", async () => {
-  const { file, ok, harness } = await setup();
+  const { file, ok, run, harness } = await setup();
   const pack = { scope: ["src"], files: [{ path: "src/index.ts", mode: "change", contracts: [{ name: "run", consumers: [{ path: "other/use.ts", line: 9 }] }] }], uiComponents: [], sources: ["src/index.ts"] };
   expect(JSON.parse(await ok(["show", "EXA-1", "--with-plan", "--json"])).contextPack).toBeNull();
   const path = await file("context.json", JSON.stringify(pack));
+  const absent = await file("absent.json", JSON.stringify({ ...pack, files: [{ path: "srcindex.ts", mode: "read", contracts: [] }] }));
+  await file("src/index.ts", "");
+  await file("other/use.ts", "");
+  const refused = await run(["context-pack", "set", "EXA-1", "--file", absent], "thr_example");
+  expect(refused.exitCode).not.toBe(0);
+  expect(refused.stderr).toContain("not in the working copy: srcindex.ts");
   const saved = JSON.parse(await ok(["context-pack", "set", "EXA-1", "--file", path, "--json"], "thr_example"));
   expect(saved.contextPack.version).toBe(1);
   expect(JSON.parse(await ok(["context-pack", "show", "EXA-1", "--json"])).contextPack.pack).toEqual(pack);
@@ -348,4 +355,8 @@ it("exposes Context Pack history to the builder and omits payload from ordinary 
   expect(ordinary.contextPack).not.toHaveProperty("briefText");
   const preflight = await harness.runCli(["preflight", "EXA-1", "--json"]);
   expect(preflight.stdout).not.toContain("description");
+  // The paths are relative to the repository root, also for a caller in one of its folders with no environment.
+  const marker = await file(".git", "gitdir: elsewhere");
+  const inside = await harness.runCli(["context-pack", "set", "EXA-1", "--file", path], { cwd: join(dirname(marker), "src") });
+  expect(inside.exitCode, inside.stderr).toBe(0);
 });

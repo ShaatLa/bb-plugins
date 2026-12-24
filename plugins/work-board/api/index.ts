@@ -34,7 +34,7 @@ import { createPlanNoteStore } from "../plans/notes";
 import { isPastStep, isStepThread } from "../pipeline/state";
 import { deliverPlanReview, reviewerProblem, wakeReviewer } from "../plans/delivery";
 import { cardInWork, noticeLeftApproved } from "../plans/notice";
-import { noticeScopeChange } from "../plans/scope-notice";
+import { recordScopeChange } from "../plans/scope-record";
 import { iterationHoldInstruction, actorLabel, buildApprovalMessage, buildOwnerPendingMessage, buildFeedbackMessage, buildResultCopyMessage, buildStateChangeMessage, buildReviewRequestMessage, orderNotes, type PlanNoteKind } from "../shared/plan-notes";
 import { storageService } from "../storage";
 import { gitSyncService } from "../git-sync/service";
@@ -1305,9 +1305,8 @@ export function registerHandlers(
       if (before === "approved")
         await noticeLeftApproved(bb, store.tasks, { taskId: input.taskId, version: saved.plan.version, state: saved.plan.state, reason: "a new version was saved", changedBy: input.author.threadId });
       if (!scopeFrom) return saved;
-      // The scope change is saved; the manager is told what happened.
-      const notice = await noticeScopeChange(bb, store, input, { approved: scopeFrom.approved });
-      return { ...saved, scopeChange: { notice } };
+      recordScopeChange(bb, store, input, scopeFrom.approved);
+      return { ...saved, scopeChange: { approved: scopeFrom.approved } };
     },
     async setTaskPlanExemption({ taskId, enabled, reason, authorization }) {
       const task = store.tasks.getTask(taskId);

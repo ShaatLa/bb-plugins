@@ -203,6 +203,42 @@ describe("a returning card takes the free slot before the queue", () => {
     expect(isPaused(f, c.id)).toBe(false);
   });
 
+  /** Six cards past their pause's deadline, one card holding a slot, and how often `run` reads the project's cards to count them. */
+  async function counting(limit: number, run: (f: F) => Promise<void>) {
+    const f = autoFixture();
+    active(f, "H", HOLDER);
+    const waiting = Array.from({ length: 6 }, (_, index) => active(f, `W${index}`, `thr_waiting_${index}`));
+    for (const card of waiting) pause(f, card.id, MINUTE);
+    f.limit(limit);
+    later(5 * MINUTE);
+    const prepare = vi.spyOn(f.db, "prepare");
+    await run(f);
+    const counts = prepare.mock.calls.filter(([sql]) => String(sql).includes("SELECT t.id, p.prefix || '-' || t.number AS key, t.title, t.status")).length;
+    prepare.mockRestore();
+    return { f, waiting, counts };
+  }
+
+  it("counts the slots once for all the cards that keep waiting", async () => {
+    const { f, waiting, counts } = await counting(1, (f) => returnPass(f.bb, f.store, f.tracker.id));
+    expect(counts).toBe(1);
+    for (const card of waiting) expect(isPaused(f, card.id)).toBe(true);
+    expect(audit(f).filter((row) => row.path === "resume").map((row) => [row.outcome, row.occupancy, row.limit])).toEqual(waiting.map(() => ["held", 1, 1]));
+  });
+
+  it("counts the slots once for a pass that brings cards back", async () => {
+    const { f, waiting, counts } = await counting(3, (f) => returnPass(f.bb, f.store, f.tracker.id));
+    expect(counts).toBe(1);
+    expect(waiting.filter((card) => !isPaused(f, card.id))).toHaveLength(2);
+    expect(recorded(f).map((row) => row.kind)).toEqual(["expired pause", "expired pause"]);
+  });
+
+  it.each([[1, 0], [3, 2]])("counts once per return pass of the scheduled sweep, however many cards wait (limit %i)", async (limit, back) => {
+    const { f, waiting, counts } = await counting(limit, (f) => sweepPauseSignals(f.bb, f.store));
+    // The sweep runs the return pass three times; its row by row ends count nothing.
+    expect(counts).toBe(3);
+    expect(waiting.filter((card) => !isPaused(f, card.id))).toHaveLength(back);
+  });
+
   it("keeps the order of the requests: a later resume waits behind an earlier one", async () => {
     const f = autoFixture();
     const a = active(f, "A", LEAD_A), c = active(f, "C", LEAD_C), h = active(f, "H", HOLDER);
@@ -549,6 +585,16 @@ function clearAtCapacityThenFree(f: F, taskId: string, wake = true) {
   done(f, h.id);
   if (wake) void f.dispatch();
 }
+
+describe("a background pause on a card that left the pilot", () => {
+  it("is ended by the sweep while the background work still runs", async () => {
+    const { f, a } = backgroundPaused();
+    backgroundWork(f, 1);
+    f.store.tasks.updateProject(f.tracker.id, { workflowPolicy: { pilotStatuses: ["in_review"] } as never });
+    await sweepPauseSignals(f.bb, f.store);
+    expect(isPaused(f, a.id)).toBe(false);
+  });
+});
 
 /** A leadless card queued, with the automatic launch able to run; `during` runs at the host read made just before its claim. */
 async function leadless(during: (f: F, taskId: string) => void) {
