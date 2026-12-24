@@ -9,9 +9,9 @@ type Card = z.infer<typeof cardSchema>;
 type Manager = z.infer<typeof managerSchema>;
 type Project = z.infer<typeof projectsSchema>['projects'][number];
 type Period = z.infer<typeof periodSchema>;
-type Options = { now:number; rawRetentionDays:number; rollupRetentionDays:number; overrides:Overrides; priceOverridesError?:string|null; recordedFrom?:number };
-/** Nothing before this is known: it is past retention, or older than the first recorded hour. */
-const floorOf = (o:Options) => Math.max(o.now-o.rollupRetentionDays*86_400_000, o.recordedFrom ?? -Infinity);
+type Options = { now:number; rawRetentionDays:number; overrides:Overrides; priceOverridesError?:string|null; recordedFrom?:number };
+/** Nothing before the first recorded hour is known. */
+const floorOf = (o:Options) => o.recordedFrom ?? -Infinity;
 const blank = (): Cost => ({ usd:0, tokens:{freshIn:0,cacheRead:0,cacheWrite:0,output:0}, partial:false, estimated:false });
 function add(a:Cost,b:Cost, weight=1) { if (weight <= 0) return; a.usd = b.usd === null ? (a.usd === 0 ? null : a.usd) : (a.usd ?? 0)+b.usd*weight; for (const k of Object.keys(a.tokens) as (keyof Cost['tokens'])[]) a.tokens[k]+=b.tokens[k]*weight; a.partial ||= b.partial; a.estimated ||= b.estimated; }
 const ms = (s:string) => Date.parse(s);

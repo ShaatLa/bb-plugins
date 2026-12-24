@@ -20,7 +20,7 @@ import { parseSizes } from './components/pool.js';
 import { economics, exportDelivery, trend } from './delivery.js';
 import { projectsSchema } from './delivery-contract.js';
 
-export type Settings = { rawRetentionDays: number; rollupRetentionDays: number; referenceModel: string; includeOutsideBb: boolean; priceOverrides: string; contextWatchTokens?:number; heavyModels?: string; heavyTargetPercent?: number; language?: string; planMultipliers?: string; alertActiveMinutes?: number; alertContextTokens?: number; alertRecipient?: string; alertTarget?: string };
+export type Settings = { rawRetentionDays: number; referenceModel: string; includeOutsideBb: boolean; priceOverrides: string; contextWatchTokens?:number; heavyModels?: string; heavyTargetPercent?: number; language?: string; planMultipliers?: string; alertActiveMinutes?: number; alertContextTokens?: number; alertRecipient?: string; alertTarget?: string };
 export type SettingsHandle = { get(): Promise<Settings>; experimental_set(values: Partial<Settings>): Promise<unknown> };
 export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHandle, sdk: PluginBbSdk = bb.sdk, loop?: () => { p99Ms: number; maxMs: number }, watchlistState?: (active:boolean)=>void) {
   const options = async () => {
@@ -403,9 +403,9 @@ export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHan
     topThreads: async i => { const o = await options(); return read.topThreads(db,i.range,i.offset,i.limit,o.overrides,o.now,i.projectId,await projectNames()); },
     compactions: async i => { const o = await options(); return read.compactionsInRange(db,i.range,o.overrides,o.now,i.projectId); },
     projects: async () => {
-      const o = await options(), names = await projectNames();
-      const ids = db.prepare('SELECT DISTINCT project_id FROM usage_hourly WHERE hour>=? ORDER BY project_id')
-        .all(o.now-o.rollupRetentionDays*86_400_000) as { project_id: string }[];
+      const names = await projectNames();
+      const ids = db.prepare('SELECT DISTINCT project_id FROM usage_hourly ORDER BY project_id')
+        .all() as { project_id: string }[];
       return { items: ids.map(p => ({ projectId: p.project_id, name: names.get(p.project_id) ?? p.project_id })) };
     },
     status: async () => {

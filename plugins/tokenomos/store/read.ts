@@ -290,7 +290,7 @@ function merge(list: Interval[]): Interval[] {
  * uses the union of its roots' spans). Whole hours come from hourly rollups; an hour cut by a span
  * edge is counted per call while raw rows are kept, and whole (marking the result estimated) after.
  */
-export function costSumSpans(db: Database, spans: Span[], includeDescendants: boolean, o: { overrides?: Overrides; now: number; rawRetentionDays: number; rollupRetentionDays: number; breakdown?: boolean }) {
+export function costSumSpans(db: Database, spans: Span[], includeDescendants: boolean, o: { overrides?: Overrides; now: number; rawRetentionDays: number; breakdown?: boolean }) {
   const split = o.breakdown ? breakdown(db) : undefined;
   const rootSpans = new Map<string, Interval[]>();
   for (const s of spans) {
@@ -302,7 +302,7 @@ export function costSumSpans(db: Database, spans: Span[], includeDescendants: bo
   const edges = tree(db, [...rootSpans.keys()], includeDescendants);
   const perThread = new Map<string, Interval[]>();
   for (const e of edges) perThread.set(e.id, [...(perThread.get(e.id) ?? []), ...rootSpans.get(e.root)!]);
-  const rawFloor = Math.ceil((o.now - o.rawRetentionDays * 86_400_000) / HOUR) * HOUR, rollupFloor = o.now - o.rollupRetentionDays * 86_400_000;
+  const rawFloor = Math.ceil((o.now - o.rawRetentionDays * 86_400_000) / HOUR) * HOUR;
   const groupCols = `provider,model,tier,band,SUM(fresh_in) AS fresh_in,SUM(cache_read) AS cache_read,SUM(cache_write_short) AS cache_write_short,SUM(cache_write_long) AS cache_write_long,SUM(output) AS output`;
   const rawStmt = db.prepare(`SELECT ${groupCols},COUNT(*) AS calls,MAX(ts) AS last FROM usage_raw WHERE thread_id=? AND ts>=? AND ts<? GROUP BY provider,model,tier,band`);
   const hourStmt = db.prepare(`SELECT ${groupCols},SUM(calls) AS calls,MAX(hour) AS last FROM usage_hourly WHERE thread_id=? AND hour>=? AND hour<? GROUP BY provider,model,tier,band`);
@@ -315,7 +315,6 @@ export function costSumSpans(db: Database, spans: Span[], includeDescendants: bo
     const intervals = merge(list), hours: Interval[] = [];
     const rows: (Group & { last: number })[] = [];
     for (const [a, b] of intervals) {
-      if (a < rollupFloor) cost.partial = true;
       // Whole hours come from the hourly rollup; only the cut hours at the edges need per-call rows.
       const A = Math.ceil(a / HOUR) * HOUR, B = Math.floor(b / HOUR) * HOUR;
       if (A < B) hours.push([A, B]);
@@ -379,10 +378,9 @@ export function status(db: Database) {
 }
 
 /** A priced, project-scoped unit. Old hourly units are divided by time only at allocation. */
-export async function deliveryUsage(db: Database, projectId: string, from: number, to: number, o: { now: number; rawRetentionDays: number; rollupRetentionDays: number; overrides: Overrides; priceOverridesError?: string | null }) {
+export async function deliveryUsage(db: Database, projectId: string, from: number, to: number, o: { now: number; rawRetentionDays: number; overrides: Overrides; priceOverridesError?: string | null }) {
   const rawFloor = Math.ceil((o.now - o.rawRetentionDays * 86_400_000) / HOUR) * HOUR;
-  const rollupFloor = o.now - o.rollupRetentionDays * 86_400_000;
-  const start = Math.max(from, rollupFloor);
+  const start = from;
   type Row = Group & { thread_id: string; at: number; flags: number; cov: number };
   const columns = 'provider,model,tier,band,fresh_in,cache_read,cache_write_short,cache_write_long,output';
   const price = priceContext(o.overrides);
@@ -405,8 +403,8 @@ export async function deliveryUsage(db: Database, projectId: string, from: numbe
     }
   }
   const health = status(db);
-  const reasons = [from < rollupFloor ? 'retention_expired' : '', !health.backfill.done ? 'backfill_incomplete' : '', health.sources.some(s => s.state === 'error' || s.state === 'degraded') ? 'ingestion_incomplete' : '', o.priceOverridesError ? 'price_overrides_invalid' : ''].filter(Boolean);
-  return { units, reasons, retainedFrom: rollupFloor };
+  const reasons = [!health.backfill.done ? 'backfill_incomplete' : '', health.sources.some(s => s.state === 'error' || s.state === 'degraded') ? 'ingestion_incomplete' : '', o.priceOverridesError ? 'price_overrides_invalid' : ''].filter(Boolean);
+  return { units, reasons };
 }
 
 export function deliveryTurns(db: Database, ids: string[]) {

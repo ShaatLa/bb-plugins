@@ -19,7 +19,7 @@ const GROUPS = [
   { id: "limits", keys: ["heavyTargetPercent", "heavyModels"] },
   { id: "longSessions", keys: ["contextWatchTokens", "alertRecipient", "alertTarget", "alertContextTokens", "alertActiveMinutes"] },
   { id: "savings", keys: ["referenceModel", "priceOverrides"] },
-  { id: "data", keys: ["includeOutsideBb", "rawRetentionDays", "rollupRetentionDays"] },
+  { id: "data", keys: ["includeOutsideBb", "rawRetentionDays"] },
 ] as const satisfies readonly { id: string; keys: readonly SettingKey[] }[];
 
 /** One setting, saved on its own through `config.set` (selects and switches at once, text fields on blur). */

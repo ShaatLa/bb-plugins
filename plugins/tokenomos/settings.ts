@@ -19,7 +19,6 @@ export const SETTINGS = {
   language: { type: "select", label: "Language", options: ["en", "ru"], experimental_optionLabels: { en: "English", ru: "Русский" }, default: "en", experimental_schema: z.enum(["en", "ru"]) },
   defaultGrouping: { type: "select", label: "Default chart grouping", options: ["provider", "model"], experimental_optionLabels: { provider: "By provider", model: "By model" }, default: "provider", experimental_schema: z.enum(["provider", "model"]) },
   rawRetentionDays: { type: "number", label: "Keep raw records, days (7–60)", default: 30, experimental_schema: int(7, 60) },
-  rollupRetentionDays: { type: "number", label: "Keep hourly rollups, days (184–400)", default: 200, experimental_schema: int(184, 400) },
   // Any model the price table knows can price the savings; the UI offers the ones bb's providers list.
   referenceModel: { type: "string", label: "Reference model for savings", default: "claude-sonnet-5-6", experimental_schema: z.string().refine((m) => resolveModel(m) !== null, "Expected a model from the price table") },
   includeOutsideBb: { type: "boolean", label: "Count usage outside BB", default: false, experimental_schema: z.boolean() },

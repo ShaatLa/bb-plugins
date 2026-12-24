@@ -192,7 +192,7 @@ describe('RPC and CLI', () => {
   });
 });
 
-it('lists only retained usage projects, resolves names, and coalesces the five-minute name cache',async()=>{
+it('lists all usage projects, resolves names, and coalesces the five-minute name cache',async()=>{
   vi.useFakeTimers();
   const {harness,db}=setup();
   const list=vi.fn(async()=>[{id:'p',name:'Project P'}]);
@@ -204,13 +204,13 @@ it('lists only retained usage projects, resolves names, and coalesces the five-m
   try {
     const [a,b]=await Promise.all([harness.behavior.callRpc('projects',{}),harness.behavior.callRpc('projects',{})]);
     expect(a).toEqual(b);
-    expect(a).toEqual({items:[{projectId:'p',name:'Project P'},{projectId:'unknown',name:'unknown'},
+    expect(a).toEqual({items:[{projectId:'expired',name:'expired'},{projectId:'p',name:'Project P'},{projectId:'unknown',name:'unknown'},
       {projectId:'~local-calls',name:'Local calls'},{projectId:'~outside',name:'Outside bb'}]});
     expect(list).toHaveBeenCalledTimes(1); expect(list).toHaveBeenCalledWith({includePersonal:true});
     vi.advanceTimersByTime(299999); await harness.behavior.callRpc('projects',{}); expect(list).toHaveBeenCalledTimes(1);
     vi.advanceTimersByTime(1); await harness.behavior.callRpc('projects',{}); expect(list).toHaveBeenCalledTimes(2);
     db.exec("DELETE FROM usage_hourly WHERE project_id LIKE '~%'");
-    expect((await harness.behavior.callRpc('projects',{}) as {items:{projectId:string}[]}).items.map(p=>p.projectId)).toEqual(['p','unknown']);
+    expect((await harness.behavior.callRpc('projects',{}) as {items:{projectId:string}[]}).items.map(p=>p.projectId)).toEqual(['expired','p','unknown']);
     // Verify optional filters survive the validated RPC boundary.
     for(const method of ['summary','topThreads','compactions']) {
       const input=method==='summary' ? {range:'day',by:'provider',projectId:'none'} : method==='topThreads' ? {range:'day',offset:0,limit:50,projectId:'none'} : {range:'day',projectId:'none'};

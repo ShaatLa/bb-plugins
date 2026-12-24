@@ -188,7 +188,7 @@ describe('costs.sum with spans', () => {
     db.prepare('DELETE FROM usage_raw').run();
     expect(costSumSpans(db,[{ threadId:'a',from:old,to:old+HOUR }],false,o)).toMatchObject({ threadCount:1,cost:{ estimated:false } });
     expect(costSumSpans(db,[{ threadId:'a',from:old+30*60_000,to:old+HOUR }],false,o)).toMatchObject({ threadCount:1,cost:{ estimated:true } });
-    expect(costSumSpans(db,[{ threadId:'a',from:now-300*86_400_000,to:old+HOUR }],false,o).cost.partial).toBe(true);
+    expect(costSumSpans(db,[{ threadId:'a',from:now-300*86_400_000,to:old+HOUR }],false,o).cost.partial).toBe(false);
   });
   it('breaks the total down per thread (descendants included) and per model, both forms', () => {
     note('r'); note('c','r');

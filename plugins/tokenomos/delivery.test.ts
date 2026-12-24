@@ -28,7 +28,11 @@ describe('delivery economics',()=>{
     const r=await economics(db,source,{projectId:'tracker',from:iso(hour+1_800_000),to:iso(hour+3_600_000)},settings);
     expect(r.current.projectSpend?.usd).toBeCloseTo(1); expect(r.current.directSpend?.usd).toBeCloseTo(.5); expect(r.current.coordination?.usd).toBeCloseTo(.5); expect(r.previous.directSpend?.usd).toBeCloseTo(1); expect(r.current.projectSpend?.estimated).toBe(true);
   } finally {db.close();} });
-  it('marks periods outside retained usage as unavailable',async()=>{const db=fixture();try {const r=await economics(db,sdk(),{projectId:'tracker',from:iso(now-202*D),to:iso(now-201*D)},settings);expect(r.current.projectSpend).toBeNull();expect(r.current.coverage.reasons).toContain('retention_expired');}finally{db.close();}});
+  it('calculates usage older than 400 days despite a legacy retention setting',async()=>{const db=fixture();try {
+    const hour=now-501*D; db.prepare("INSERT INTO usage_hourly(hour,provider,model,project_id,thread_id,calls,fresh_in) VALUES (?,?,?,?,?,?,?)").run(hour,'claude-code','claude-sonnet-5-5','proj_example','thr_a',1,1_000_000);
+    const r=await economics(db,sdk(),{projectId:'tracker',from:iso(hour),to:iso(hour+D)},settings);
+    expect(r.current.available).toBe(true);expect(r.current.projectSpend?.usd).toBe(2);expect(r.current.coverage.reasons).not.toContain('retention_expired');
+  }finally{db.close();}});
   it('preserves unknown for missing, old, or broken Work Board',async()=>{ const db=fixture();try { for(const extra of [{list:async()=>({plugins:[]})},{list:async()=>({plugins:[{id:'work-board',enabled:true,version:'0.256.0'}]})},{callRpc:async()=>{throw Error('offline');}}]) {const r=await economics(db,sdk(extra),input,settings);expect(r.current.available).toBe(false);expect(r.current.projectSpend).toBeNull();expect(r.previous.projectSpend).toBeNull();} } finally {db.close();} });
   it('does not turn a failed later history page into an empty result',async()=>{const db=fixture();try {const other={callRpc:async({method,input}:{method:string;input:{cursor?:string}})=>{if(method==='listProjects') return {projects:[project]};if(input.cursor) throw Error('page failed');return {cards:[c],nextCursor:'page2'};}};const r=await economics(db,sdk(other),input,settings);expect(r.current.projectSpend).toBeNull();expect(r.previous.projectSpend).toBeNull();}finally{db.close();}});
   it('marks missing turn endpoints and unknown ownership',async()=>{const db=fixture();try {db.prepare('UPDATE turns SET completed_at=0').run();const incomplete={...c,gaps:['initial_status_unknown','session_times_incomplete']};const source={callRpc:async({method}:{method:string})=>method==='listProjects'?{projects:[project]}:{cards:[incomplete],nextCursor:null}};const r=await economics(db,sdk(source),input,settings);expect(r.current.cards[0].workMs).toBeNull();expect(r.current.cards[0].coverage.reasons).toContain('turn_times_incomplete');expect(r.current.directSpend?.partial).toBe(true);}finally{db.close();}});
@@ -65,10 +69,10 @@ describe('delivery economics',()=>{
     const source={callRpc:async({method}:{method:string})=>method==='listProjects'?{projects:[project]}:{cards:[earlier,later],nextCursor:null}};const r=await economics(db,sdk(source),input,settings);
     expect(r.current.directSpend?.usd).toBe(3);expect(r.previous.directSpend?.usd).toBe(2);expect(r.current.cards.find(x=>x.key==='EXA-1')?.directCost.usd).toBe(3);expect(r.current.cards.find(x=>x.key==='EXA-1')?.sessionCount).toBe(2);expect(r.previous.cards.find(x=>x.key==='EXA-2')?.directCost.usd).toBe(2);
   }finally{db.close();}});
-  it('marks empty backfill as unknown and keeps an expired previous window separate',async()=>{const db=fixture();try {
+  it('marks empty backfill as unknown across old windows',async()=>{const db=fixture();try {
     db.exec('DELETE FROM usage_raw; DELETE FROM cursor');const r=await economics(db,sdk(),input,settings);expect(r.current.projectSpend).toMatchObject({usd:null,partial:true});expect(r.current.coverage.reasons).toContain('backfill_incomplete');
     const edge=await economics(db,sdk(),{projectId:'tracker',from:iso(now-199*D),to:iso(now-198*D)},settings);expect(edge.current.available).toBe(true);expect(edge.previous.available).toBe(true);
-    const earlier=await economics(db,sdk(),{projectId:'tracker',from:iso(now-200*D),to:iso(now-199*D)},settings);expect(earlier.current.available).toBe(true);expect(earlier.previous.available).toBe(false);expect(earlier.differences.projectSpendUsd).toBeNull();
+    const earlier=await economics(db,sdk(),{projectId:'tracker',from:iso(now-200*D),to:iso(now-199*D)},settings);expect(earlier.current.available).toBe(true);expect(earlier.previous.available).toBe(true);expect(earlier.differences.projectSpendUsd).toBeNull();
   }finally{db.close();}});
   it('reports a clean push-only period with no fabricated PR price',async()=>{const db=fixture();try {const card={...c,prs:[]};const source={callRpc:async({method}:{method:string})=>method==='listProjects'?{projects:[project]}:{cards:[card],nextCursor:null}};const r=await economics(db,sdk(source),input,settings);expect(r.current.prs).toEqual([]);expect(r.current.prCoverage.partial).toBe(false);}finally{db.close();}});
   it('keeps unpriced coordination unknown and marks fully lost card sessions',async()=>{const db=fixture();try {
@@ -134,7 +138,7 @@ it('exports clipped hourly units and preserves unknown or empty windows',async()
     expect(result.spend[0].cost.usd).toBe(report.current.projectSpend?.usd);expect(result.sessions[0].spans[0]).toEqual({from:window.from,to:window.to});
     db.exec('DELETE FROM usage_hourly');const emptySource=sdk({callRpc:async({method}:{method:string})=>method==='listProjects'?{projects:[project]}:{cards:[],nextCursor:null}});
     const empty=await exportDelivery(db,emptySource,window,settings);expect([empty.cards,empty.sessions,empty.prs,empty.spend]).toEqual([[],[],[],[]]);
-    await expect(exportDelivery(db,emptySource,{projectId:'tracker',from:iso(now-202*D),to:iso(now-201*D)},settings)).rejects.toThrow('retention_expired');
+    expect((await exportDelivery(db,emptySource,{projectId:'tracker',from:iso(now-502*D),to:iso(now-501*D)},settings)).spend).toEqual([]);
   }finally{db.close();}
 });
 
@@ -256,7 +260,7 @@ it('compares with past periods taken up to the same moment',async()=>{
   // Today and yesterday before the cut, and three times as much yesterday after it.
   const rows=[+new Date(2026,11,23,11),+new Date(2026,11,22,11),...[13,14,15].map(h=>+new Date(2026,11,22,h))];
   await pageAt(moment,moment-400*D,rows,async(page,series)=>{
-    for(const [range,length,days,count] of [['day',1,1,6],['week',7,7,6],['month',30,30,5],['3m',91,91,1]] as const) {
+    for(const [range,length,days,count] of [['day',1,1,6],['week',7,7,6],['month',30,30,6],['3m',91,91,3]] as const) {
       const r=await page(range), past=await series(range,r.current.to);
       const start=23-(range==='day'?0:range==='week'?6:range==='month'?29:90);
       expect([r.current.from,r.current.to],range).toEqual([local(11,start),local(11,23,12)]);

@@ -367,7 +367,7 @@ export function createScheduler(o: {
       lastOutside=Date.now();
       const known = new Set((db.prepare('SELECT provider_thread_id FROM provider_session').all() as {provider_thread_id:string}[]).map(r=>r.provider_thread_id));
       for (const id of ['claude-file','codex-file'] as const) try {
-        const batch = await o.files[id].scanOutside(known,Date.now()-settings.rollupRetentionDays*86_400_000, signal);
+        const batch = await o.files[id].scanOutside(known,Date.now()-200*86_400_000, signal);
         await apply([batch], signal); status(id);
       } catch (e) { if (!signal.aborted) fail(id,e); }
     }

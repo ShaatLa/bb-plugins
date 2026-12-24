@@ -20,7 +20,7 @@ describe("prune", () => {
     for (const sql of MIGRATIONS) db.exec(sql);
     createStore(db).applyRows([
       row("fresh", NOW - 29 * DAY), row("old", NOW - 31 * DAY),
-      row("rollup-old", NOW - 201 * DAY), // expired raw, and its hourly row is past rollup retention too
+      row("rollup-old", NOW - 501 * DAY),
     ]);
     db.prepare("INSERT INTO requests (request_id, at) VALUES ('r-old', ?), ('r-new', ?)").run(NOW - 25 * 3_600_000, NOW - 3_600_000);
     db.prepare("INSERT INTO ext_pending (id, at) VALUES ('e-old', ?), ('e-new', ?)").run(NOW - 25 * 3_600_000, NOW - 3_600_000);
@@ -29,11 +29,11 @@ describe("prune", () => {
     cand("c-new", NOW - 3_600_000);
     db.prepare("INSERT INTO compaction_seen (key, at) VALUES ('s-old', ?), ('s-new', ?)").run(NOW - 31 * DAY, NOW - 29 * DAY);
 
-    // raw: old + rollup-old (2); hourly: rollup-old (1); requests/bb_candidate/compaction_seen: 1 each (3); ext_pending is never pruned
-    expect(prune(db, { rawRetentionDays: 30, rollupRetentionDays: 200, now: NOW })).toBe(6);
+    // raw: old + rollup-old (2); requests/bb_candidate/compaction_seen: 1 each (3); ext_pending is never pruned
+    expect(prune(db, { rawRetentionDays: 30, rollupRetentionDays: 200, now: NOW })).toBe(5);
 
     expect(db.prepare("SELECT key FROM usage_raw").all()).toEqual([{ key: "fresh" }]);
-    expect(db.prepare("SELECT COUNT(*) AS n FROM usage_hourly").get()).toEqual({ n: 2 });
+    expect(db.prepare("SELECT COUNT(*) AS n FROM usage_hourly").get()).toEqual({ n: 3 });
     expect(db.prepare("SELECT request_id FROM requests").all()).toEqual([{ request_id: "r-new" }]);
     expect(db.prepare("SELECT id FROM ext_pending ORDER BY id").all()).toEqual([{ id: "e-new" }, { id: "e-old" }]);
     expect(db.prepare("SELECT key FROM bb_candidate").all()).toEqual([{ key: "c-new" }]);

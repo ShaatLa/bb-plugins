@@ -49,8 +49,8 @@ export default function plugin(bb: BbPluginApi) {
   bb.onDispose(() => alerts.dispose());
 
   bb.background.schedule("prune", "17 4 * * *", async () => {
-    const { rawRetentionDays, rollupRetentionDays } = await settings.get();
-    const deleted = prune(db, { rawRetentionDays, rollupRetentionDays, now: Date.now() });
+    const { rawRetentionDays } = await settings.get();
+    const deleted = prune(db, { rawRetentionDays, now: Date.now() });
     if (deleted) bb.log.info(`Tokenomos prune removed ${deleted} rows`);
   });
 }

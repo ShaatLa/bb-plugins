@@ -5,17 +5,16 @@ const SHORT_LIVED_MS = 24 * 3_600_000;
 /** Longer than any push may take. */
 const PUSH_SETTLE_MS = 60_000;
 
-export type PruneOptions = { rawRetentionDays: number; rollupRetentionDays: number; now: number };
+export type PruneOptions = { rawRetentionDays: number; rollupRetentionDays?: number; now: number };
 
-/** Deletes expired rows (raw, hourly, short-lived join tables), returns space to the file, and reports the row count. */
-export function prune(db: Database, { rawRetentionDays, rollupRetentionDays, now }: PruneOptions): number {
+/** Deletes expired rows (raw and short-lived join tables), returns space to the file, and reports the row count. */
+export function prune(db: Database, { rawRetentionDays, now }: PruneOptions): number {
   const shortCutoff = now - SHORT_LIVED_MS;
   const run = (sql: string, cutoff: number) => db.prepare(sql).run(cutoff).changes;
   const deleted = db.transaction(() =>
     run(`DELETE FROM usage_raw WHERE ts < ?`, now - rawRetentionDays * DAY_MS) +
     // Replay guard for compaction effects; it lives as long as the raw rows it deduplicates.
     run(`DELETE FROM compaction_seen WHERE at < ?`, now - rawRetentionDays * DAY_MS) +
-    run(`DELETE FROM usage_hourly WHERE hour < ?`, now - rollupRetentionDays * DAY_MS) +
     run(`DELETE FROM requests WHERE at < ?`, shortCutoff) +
     // ext_pending is not pruned here: ingest/ext.ts deletes an entry only after its row is durable.
     run(`DELETE FROM bb_candidate WHERE ts < ?`, shortCutoff) +
@@ -24,8 +23,8 @@ export function prune(db: Database, { rawRetentionDays, rollupRetentionDays, now
       SELECT MAX(l.id) FROM alert_log l
       JOIN alert_episode e ON e.id = l.episode_id AND e.delivery = 'pending'
       JOIN alert_latch a ON a.thread_id = l.thread_id AND a.criterion = l.criterion
-      GROUP BY l.episode_id, l.criterion)`).run(now - rollupRetentionDays * DAY_MS, now - PUSH_SETTLE_MS).changes +
-    run(`DELETE FROM alert_episode WHERE closed_at > 0 AND closed_at < ?`, now - rollupRetentionDays * DAY_MS),
+      GROUP BY l.episode_id, l.criterion)`).run(now - 200 * DAY_MS, now - PUSH_SETTLE_MS).changes +
+    run(`DELETE FROM alert_episode WHERE closed_at > 0 AND closed_at < ?`, now - 200 * DAY_MS),
   )();
   db.pragma("incremental_vacuum");
   return deleted;
