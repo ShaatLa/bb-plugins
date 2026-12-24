@@ -18,6 +18,7 @@ import { accountRef, forecastNeeds, isWeeklyGeneral, projectShares, weeklyForeca
 import { accept, isUnset, sizeOf, update, type PriceState, type Sample } from './store/plan-alert.js';
 import { parseSizes } from './components/pool.js';
 import { economics, exportDelivery } from './delivery.js';
+import { projectsSchema } from './delivery-contract.js';
 
 export type Settings = { rawRetentionDays: number; rollupRetentionDays: number; referenceModel: string; includeOutsideBb: boolean; priceOverrides: string; contextWatchTokens?:number; heavyModels?: string; heavyTargetPercent?: number; language?: string; planMultipliers?: string; alertActiveMinutes?: number; alertContextTokens?: number; alertRecipient?: string; alertTarget?: string };
 export type SettingsHandle = { get(): Promise<Settings>; experimental_set(values: Partial<Settings>): Promise<unknown> };
@@ -317,6 +318,14 @@ export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHan
   let watched: {at:number;key:string;value:ReturnType<typeof watchlist>}|undefined;
   const handlers: PluginRpcHandlers<typeof rpcContract> = {
     "delivery.economics.v1": async i => economics(db, sdk, i, await options()),
+    "delivery.projects": async () => {
+      const result = projectsSchema.parse(await sdk.plugins.callRpc({pluginId:'work-board',method:'listProjects',input:{},outputSchema:projectsSchema}));
+      return {projects:result.projects.map(p=>({id:p.id,name:p.name??p.prefix??p.id,linkedBbProjectId:p.linkedBbProjectId}))};
+    },
+    "delivery.page": async i => {
+      const o=await options(), {from,to}=read.rangeBounds(i.range,o.now);
+      return economics(db,sdk,{projectId:i.projectId,from:new Date(from).toISOString(),to:new Date(to).toISOString()},o);
+    },
     watchlist: async () => {
       const o=await options(), threshold=o.contextWatchTokens ?? 300000, key=JSON.stringify([threshold,o.overrides]);
       if (!watched || o.now-watched.at>=30000 || watched.key!==key) watched={at:o.now,key,value:watchlist(db,o.now,threshold,o.overrides)};

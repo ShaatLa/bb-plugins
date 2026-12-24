@@ -261,7 +261,7 @@ describe.each(LANGS)("page (%s)", (lang) => {
   it("starts with the range tabs and shows no limits when no plugin reports them", async () => {
     const { slot } = await open("week/provider", { limits: () => ({ heavyModels: ["opus"], heavyTarget: 0.5, accounts: [] }) });
     await slot.findByText(x.money);
-    expect(slot.getAllByRole("tab")[0]!.textContent).toBe(x.tabs[0]);
+    expect(slot.getAllByRole("tab")[2]!.textContent).toBe(x.tabs[0]);
     await waitFor(() => expect(slot.inspection.rpcCalls.some((c) => c.method === "limits")).toBe(true));
     expect(slot.queryByRole("meter")).toBeNull();
   });
@@ -498,7 +498,7 @@ describe.each(LANGS)("page (%s)", (lang) => {
   it("offers exactly four ranges and writes range and grouping to the URL", async () => {
     const { slot } = await open();
     await slot.findByText(x.money);
-    expect(slot.getAllByRole("tab").map((t) => t.textContent)).toEqual(x.tabs);
+    expect(slot.getAllByRole("tab").slice(2).map((t) => t.textContent)).toEqual(x.tabs);
     fireEvent.mouseDown(slot.getByRole("tab", { name: x.month }), { button: 0 });
     fireEvent.mouseDown(slot.getByRole("tab", { name: x.byModel }), { button: 0 });
     // Radix fires on both mouse-down and focus, so check membership rather than the exact log.
@@ -1024,5 +1024,77 @@ describe.each(LANGS)("plan size alert (%s)", (lang) => {
     expect(slot.queryByRole("alert")).toBeNull();
     fireEvent.blur(field);
     await waitFor(() => expect(writes(slot, "config.set")).toEqual([{ key: "planMultipliers", value: "antigravity=5" }]));
+  });
+});
+
+describe.each(LANGS)('Unit economics (%s)', lang => {
+  it('selects a tracker, shows sample and partial states, and sorts task rows', async () => {
+    const stat=(value:number|null,samples=6,partial=false)=>({value,samples,partial,estimated:false});
+    const cov={partial:false,reasons:[]};
+    const mkrow=(key:string,usd:number,cycleMs:number,type='task')=>({key,title:'Example',type,closedAt:'2026-11-02T00:00:00.000Z',outcome:'done',reviewCount:2,directCost:cost(usd),cycleMs,cycleCoverage:cov,workMs:3600000,sessionCount:2,coverage:cov});
+    const period={from:'2026-11-01T00:00:00.000Z',to:'2026-11-04T00:00:00.000Z',available:true,coverage:{partial:true,reasons:['partial']},projectSpend:cost(20,1000,8000,500,{partial:true}),spendGroups:[{role:'check',total:cost(12),share:{value:.6,partial:false,estimated:false}},{role:'coordination',total:cost(8),share:{value:.4,partial:false,estimated:false}}],directSpend:cost(12),coordination:cost(8),doneCards:2,fullCostPerDoneCardUsd:10,fullCostCoverage:{...cov,estimated:false},medianDirectUsd:stat(4,2),medianCycleMs:stat(7200000,2),medianWorkMs:stat(3600000,2),medianPrUsd:stat(null,0),coordinationShare:{value:.4,partial:false,estimated:false},reworkShare:{value:.05,partial:false,estimated:false},cards:[mkrow('EXA-1',4,7200000),mkrow('EXA-2',8,3600000),mkrow('EXA-3',100,100,'epic')],prs:[],prCoverage:cov,roles:[{role:'impl',total:cost(9),share:{value:.45,partial:false,estimated:false},sessions:2,medianUsd:stat(1,2,true),p90Usd:stat(2),medianWorkMs:stat(120000),medianLifetimeMs:stat(240000),medianTokens:stat(12000000)}],quality:{firstApprovals:1,reviewed:2,withoutVerdict:0,firstApprovalFraction:.5,rework:cost(1),coverage:cov}};
+    const {slot}=await page('week/provider',{'delivery.projects':()=>({projects:[{id:'tracker',name:'Example',linkedBbProjectId:'proj_example'}]}),'delivery.page':()=>({version:1,trackerId:'tracker',bbProjectId:'proj_example',sharedSpendPool:false,priceVersion:'1',current:period,previous:period,comparison:{full:0,direct:0,cycle:0,quality:0,closed:0,pr:null},differencesCoverage:{...cov,estimated:false},differences:{projectSpendUsd:0,directSpendUsd:0,coordinationUsd:0,doneCards:0,fullCostPerDoneCardUsd:0,firstApprovalFraction:0,reworkUsd:0}})},lang);
+    fireEvent.mouseDown(slot.getByRole('tab',{name:'Unit economics'}),{button:0});
+    const trigger=await slot.findByRole('combobox',{name:lang==='ru'?'Проект':'Project'});
+    fireEvent.keyDown(trigger,{key:'Enter'});
+    fireEvent.keyDown(await within(document.body).findByRole('option',{name:'Example'}),{key:'Enter'});
+    await slot.findByText(lang==='ru'?'Данные неполные; фактические расходы могут быть больше.':'Data is incomplete; amounts may be lower than the actual cost.');
+    expect(slot.getAllByText(lang==='ru'?'Мало данных: нужно не менее пяти наблюдений.':'Not enough data: at least five samples are needed.').length).toBeGreaterThan(0);
+    expect(slot.getByText(lang==='ru'?'Исполнитель':'Executor')).toBeTruthy();
+    const chart=slot.getByTitle(lang==='ru'?'Проверка':'Checker');
+    expect(chart.getAttribute('style')).toContain('light-dark');
+    const coord=slot.getByTitle(lang==='ru'?'Координация':'Coordination');
+    expect(coord.getAttribute('style')).toContain('light-dark');
+    expect(trigger.parentElement).toBe(slot.getByRole('tab',{name:lang==='ru'?'Неделя':'Week'}).closest('div.flex.flex-wrap'));
+
+    expect(slot.getByText(/12M/)).toBeTruthy();
+    expect(slot.getByText(lang==='ru'?'2 мин':'2 min')).toBeTruthy();
+    expect(slot.getAllByLabelText(lang==='ru'?'Данные неполные':'Incomplete data').length).toBeGreaterThan(0);
+    expect(slot.queryByText(/EXA-3/)).toBeNull();
+    expect(slot.getByRole('link',{name:/EXA-1/}).getAttribute('href')).toBe('/plugins/work-board/work-board/task/EXA-1');
+    const cardLink=slot.getByRole('link',{name:/EXA-1/});
+    expect(cardLink.closest('td')?.className).toContain('whitespace-normal');
+    expect(cardLink.closest('td')?.className).not.toContain('whitespace-nowrap');
+    expect(cardLink.closest('td')?.className).not.toContain('text-right');
+    const table=cardLink.closest('table')!;
+    expect(within(table).getAllByRole('row')[1].textContent).toContain('EXA-2');
+    fireEvent.click(within(table).getByRole('button',{name:lang==='ru'?'Срок':'Duration'}));
+    expect(within(table).getAllByRole('row')[1].textContent).toContain('EXA-1');
+    expect(slot.inspection.rpcCalls).toContainEqual(expect.objectContaining({method:'delivery.page',input:{projectId:'tracker',range:'week'}}));
+    fireEvent.mouseDown(slot.getByRole('tab',{name:lang==='ru'?'Расходы':'Expenses'}),{button:0});
+    fireEvent.mouseDown(slot.getByRole('tab',{name:'Unit economics'}),{button:0});
+    await waitFor(()=>expect(slot.getByRole('combobox',{name:lang==='ru'?'Проект':'Project'}).textContent).toBe('Example'));
+  });
+  it('explains missing links and expired retention by reason',async()=>{
+    const {slot}=await page('week/provider',{
+      'delivery.projects':()=>({projects:[{id:'missing',name:'Missing',linkedBbProjectId:null},{id:'old',name:'Old',linkedBbProjectId:'proj_example'}]}),
+      'delivery.page':({projectId}:{projectId:string})=>({current:{available:false,coverage:{reasons:[projectId==='missing'?'project_link_missing':'retention_expired']}}}),
+    },lang);
+    fireEvent.mouseDown(slot.getByRole('tab',{name:'Unit economics'}),{button:0});
+    const trigger=await slot.findByRole('combobox',{name:lang==='ru'?'Проект':'Project'});
+    for(const [name,message] of [['Missing',lang==='ru'?'У проекта нет связанного проекта bb.':'This tracker has no linked bb project.'],['Old',lang==='ru'?'Данные за этот период не сохранились.':'No data retained for this period.']]) {
+      fireEvent.keyDown(trigger,{key:'Enter'});
+      fireEvent.keyDown(await within(document.body).findByRole('option',{name}),{key:'Enter'});
+      await slot.findByText(message);
+    }
+  });
+  it('does not mark complete approval rates or spend as partial for an unknown role',async()=>{
+    const stat={value:4,samples:6,partial:false,estimated:false},cov={partial:true,reasons:['role_unknown']},clean={partial:false,reasons:[]},share={value:.5,partial:false,estimated:false};
+    const period={from:'2026-11-01T00:00:00.000Z',to:'2026-11-04T00:00:00.000Z',available:true,coverage:cov,projectSpend:cost(20),directSpend:cost(12),coordination:cost(8),doneCards:6,fullCostPerDoneCardUsd:3,fullCostCoverage:{...clean,estimated:false},medianDirectUsd:{...stat,partial:true},medianCycleMs:stat,medianWorkMs:stat,medianPrUsd:stat,coordinationShare:share,reworkShare:share,spendGroups:[],cards:[],prs:[],prCoverage:clean,roles:[],quality:{firstApprovals:2,reviewed:4,withoutVerdict:2,firstApprovalFraction:.5,rework:cost(1),coverage:cov}};
+    const {slot}=await page('week/provider',{'delivery.projects':()=>({projects:[{id:'tracker',name:'Example',linkedBbProjectId:'proj_example'}]}),'delivery.page':()=>({current:period,previous:period,comparison:{full:0,direct:0,cycle:0,quality:0,closed:0,pr:0}})},lang);
+    fireEvent.mouseDown(slot.getByRole('tab',{name:'Unit economics'}),{button:0});
+    const trigger=await slot.findByRole('combobox',{name:lang==='ru'?'Проект':'Project'});fireEvent.keyDown(trigger,{key:'Enter'});fireEvent.keyDown(await within(document.body).findByRole('option',{name:'Example'}),{key:'Enter'});
+    const label=await slot.findByText(lang==='ru'?'Принято с первого ревью':'Accepted on first review');
+    const text=label.closest('div.rounded-lg')!.textContent!;
+    expect(text).toContain('50'); expect(text).not.toContain('≥');expect(text).not.toContain(lang==='ru'?'неполные данные':'incomplete');
+    expect(slot.queryByText(lang==='ru'?'Данные неполные; фактические расходы могут быть больше.':'Data is incomplete; amounts may be lower than the actual cost.')).toBeNull();
+    const direct=slot.getByText(lang==='ru'?'Прямая стоимость карточки':'Direct cost per task').closest('div.rounded-lg')!;
+    expect(direct.querySelector('.text-2xl')?.textContent).not.toContain(lang==='ru'?'Данные неполные':'Incomplete data');
+    expect(direct.textContent).toContain(lang==='ru'?'Данные неполные':'Incomplete data');
+  });
+  it('explains unavailable Work Board',async()=>{
+    const {slot}=await page('week/provider',{'delivery.projects':()=>{throw Error('offline');}},lang);
+    fireEvent.mouseDown(slot.getByRole('tab',{name:'Unit economics'}),{button:0});
+    await slot.findByText(lang==='ru'?/Вкладка «Расходы» работает без Work Board/:/The Expenses tab works without Work Board/);
   });
 });

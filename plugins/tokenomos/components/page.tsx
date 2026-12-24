@@ -17,7 +17,7 @@ const readRange = (): Range => {
 };
 import { ActivityHeatmap } from "./activity";
 import { BackfillBanner, useBackfilling } from "./backfill";
-import { useT } from "./i18n";
+import { useT, UNIT_WORDS } from "./i18n";
 import { Kpis } from "./kpis";
 import { TokenMix } from "./mix";
 import { Card, Muted, SkeletonBlock, scope, useHeld } from "./shared";
@@ -25,6 +25,7 @@ import { Compactions, Threads } from "./tables";
 import { Watchlist } from "./watchlist";
 import { Limits } from "./limits";
 import { UsageChart } from "./usage-chart";
+import { UnitEconomics, UnitProjectSelect } from "./unit-economics";
 
 // Radix Select forbids an empty item value, so "all projects" gets a sentinel.
 const ALL = "__all__";
@@ -50,6 +51,8 @@ export function TokenomosPage({ subPath }: { subPath: string }) {
   const nav = useBbNavigate();
   const t = useT();
   const backfill = useBackfilling();
+  const [section, setSection] = useState("expenses");
+  const [tracker, setTracker] = useState("__all__");
   // The metric is remembered in this browser too.
   const [metric, setMetricState] = useState<Metric>(readMetric);
   const setMetric = (m: Metric) => { setMetricState(m); remember(METRIC_KEY, m); };
@@ -67,10 +70,12 @@ export function TokenomosPage({ subPath }: { subPath: string }) {
     <div className="h-full overflow-y-auto p-4 md:p-5">
       <div className="mx-auto w-full max-w-6xl space-y-4">
         <div className="flex flex-wrap items-center gap-3">
+          <Tabs value={section} onValueChange={setSection}><TabsList aria-label={UNIT_WORDS[t.lang].section}><TabsTrigger value="expenses">{UNIT_WORDS[t.lang].expenses}</TabsTrigger><TabsTrigger value="unit">Unit economics</TabsTrigger></TabsList></Tabs>
           <Tabs value={range} onValueChange={(v) => go(v as typeof range, by, project)}>
             <TabsList aria-label={t("range.label")}>{RANGE_SEGMENTS.map((r) => <TabsTrigger key={r} value={r}>{t(`range.${r}`)}</TabsTrigger>)}</TabsList>
           </Tabs>
-          <Tabs value={metric} onValueChange={(v) => setMetric(v as Metric)}>
+          {section === "unit" && <UnitProjectSelect project={tracker} onProjectChange={setTracker} />}
+          {section === "expenses" && <><Tabs value={metric} onValueChange={(v) => setMetric(v as Metric)}>
             <TabsList aria-label={t("metric.label")}>{METRICS.map((m) => <TabsTrigger key={m} value={m}>{t(`metric.${m}`)}</TabsTrigger>)}</TabsList>
           </Tabs>
           <ProjectSelect value={project} onChange={(p) => go(range, by, p)} />
@@ -80,12 +85,14 @@ export function TokenomosPage({ subPath }: { subPath: string }) {
               <TabsTrigger value="model">{t("by.model")}</TabsTrigger>
             </TabsList>
           </Tabs>
+          </>}
           <Button asChild variant="ghost" size="icon" className="ml-auto size-8 text-muted-foreground hover:text-foreground">
             <a href="/settings/plugins/tokenomos" aria-label={t("settings.open")} title={t("settings.open")}>
               <Icon name="Settings" className="size-4" aria-hidden />
             </a>
           </Button>
         </div>
+        {section === "unit" ? <UnitEconomics range={range} project={tracker} /> : <>
         {!summary ? (query.error ? <Card><Muted>{t("loadError")}</Muted></Card> : <SkeletonBlock rows={5} />) : (
           <div className={stale ? "space-y-4 opacity-60 transition-opacity" : "space-y-4 transition-opacity"}>
             <Kpis summary={summary} incomplete={!!backfill} />
@@ -104,6 +111,7 @@ export function TokenomosPage({ subPath }: { subPath: string }) {
         <Threads range={range} project={project} />
         <Compactions range={range} project={project} />
         <BackfillBanner backfill={backfill} />
+        </>}
       </div>
     </div>
   );

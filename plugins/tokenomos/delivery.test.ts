@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import Database from 'better-sqlite3';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { MIGRATIONS } from './store/schema.js';
@@ -135,5 +135,73 @@ it('exports clipped hourly units and preserves unknown or empty windows',async()
     db.exec('DELETE FROM usage_hourly');const emptySource=sdk({callRpc:async({method}:{method:string})=>method==='listProjects'?{projects:[project]}:{cards:[],nextCursor:null}});
     const empty=await exportDelivery(db,emptySource,window,settings);expect([empty.cards,empty.sessions,empty.prs,empty.spend]).toEqual([[],[],[],[]]);
     await expect(exportDelivery(db,emptySource,{projectId:'tracker',from:iso(now-202*D),to:iso(now-201*D)},settings)).rejects.toThrow('retention_expired');
+  }finally{db.close();}
+});
+
+it('reports card summaries and includes unknown roles but not sessions without usage',async()=>{
+  const db=fixture();try {
+    db.prepare("INSERT INTO usage_raw(key,ts,thread_id,project_id,provider,model,fresh_in) VALUES (?,?,?,?,?,?,?)").run('unknown-role',now-D*.6,'thr_unknown','proj_example','claude-code','claude-sonnet-5-5',500_000);
+    const card={...c,sessions:[...c.sessions,{threadId:'thr_unused',role:'executor',spans:[{from:iso(now-D),to:iso(now-D*.5)}]},{threadId:'thr_unknown',role:null,spans:[{from:iso(now-D),to:iso(now-D*.5)}]}]};
+    const source=sdk({callRpc:async({method}:{method:string})=>method==='listProjects'?{projects:[{...project,statuses:project.statuses.filter(s=>s.id!=='todo')}]}:{cards:[card],nextCursor:null}});
+    const r=await economics(db,source,input,settings);
+    expect(r.current.cards[0]).toMatchObject({type:'task',reviewCount:1,closedAt:c.closedAt,cycleMs:D*1.5});
+    expect(r.current.roles.find(x=>x.role==='executor')).toMatchObject({sessions:1,medianUsd:{value:2,samples:1}});
+    expect(r.current.roles.find(x=>x.role==='unknown')).toMatchObject({sessions:1,total:{usd:1}});
+    expect(r.current.medianDirectUsd).toMatchObject({value:5,samples:1});
+    expect(r.current.medianCycleMs).toMatchObject({value:D*1.5,samples:1});
+    expect(r.current.medianPrUsd).toMatchObject({value:2.5,samples:2});
+    expect(r.previous.medianDirectUsd.samples).toBe(0);
+  }finally{db.close();}
+});
+
+
+it('page interval is exactly reproducible with the CLI',async()=>{
+  const clock=vi.spyOn(Date,'now').mockReturnValue(now);
+  const fake=createFakePluginHost({pluginId:'tokenomos',sdk:sdk()});const db=fake.bb.storage.database();fake.bb.storage.migrate(db,MIGRATIONS);
+  const configured=fake.bb.settings.define({rawRetentionDays:{type:'number',default:30,label:'Raw'},rollupRetentionDays:{type:'number',default:200,label:'Rollup'},referenceModel:{type:'string',default:'claude-sonnet-5-5',label:'Reference'},includeOutsideBb:{type:'boolean',default:false,label:'Outside'},priceOverrides:{type:'string',default:'{}',label:'Overrides'}});
+  registerCli(fake.bb,registerRpc(fake.bb,db,configured),()=>[]);
+  try {
+    for(const range of ['day','week','month','3m']) {
+      const page=await fake.harness.behavior.callRpc('delivery.page',{projectId:'tracker',range}) as {trackerId:string;current:{from:string;to:string}};
+      const cli=await fake.harness.behavior.runCli(['delivery-economics','--project',page.trackerId,'--from',page.current.from,'--to',page.current.to,'--json']);
+      expect(cli.exitCode).toBe(0);expect(JSON.parse(cli.stdout)).toEqual(page);
+    }
+  } finally {clock.mockRestore();await fake.harness.lifecycle.dispose();}
+});
+
+it('paginates tied usage timestamps without skipping or duplicating another project',async()=>{
+  const db=fixture();try {
+    db.exec('DELETE FROM usage_raw');
+    const insert=db.prepare('INSERT INTO usage_raw(key,ts,thread_id,project_id,provider,model,fresh_in) VALUES (?,?,?,?,?,?,?)');
+    db.transaction(()=>{for(let i=0;i<2400;i++) insert.run(`row-${i}`,now-D*.75,'thr_a',i%2?'proj_other':'proj_example','claude-code','claude-sonnet-5-5',1000);})();
+    const r=await economics(db,sdk(),input,settings);
+    expect(r.current.projectSpend?.usd).toBeCloseTo(2.4);
+    expect(r.current.directSpend?.usd).toBeCloseTo(2.4);
+    expect(r.current.roles[0].sessions).toBe(1);
+  }finally{db.close();}
+});
+
+it('keeps spend and task duration complete when a turn has no end',async()=>{
+  const db=fixture();try {
+    db.prepare('UPDATE turns SET completed_at=0').run();
+    const r=await economics(db,sdk(),input,settings);
+    for(const period of [r.current,r.previous]) {
+      const role=period.roles.find(x=>x.role==='executor')!;
+      expect(role.total.partial).toBe(false);
+      expect(role.share.partial).toBe(false);
+      expect(role.medianUsd.partial).toBe(false);
+      expect(role.p90Usd.partial).toBe(false);
+      expect(role.medianTokens.partial).toBe(false);
+      expect(role.medianWorkMs.partial).toBe(true);
+      expect(role.medianLifetimeMs.partial).toBe(true);
+    }
+    expect(r.current.cards[0].coverage.reasons).toContain('turn_times_incomplete');
+    expect(r.current.cards[0].cycleCoverage.partial).toBe(false);
+    expect(r.current.medianCycleMs).toMatchObject({value:D*1.5,partial:false});
+    const card={...c,gaps:['status_history_incomplete']};
+    const source=sdk({callRpc:async({method}:{method:string})=>method==='listProjects'?{projects:[project]}:{cards:[card],nextCursor:null}});
+    const incomplete=await economics(db,source,input,settings);
+    expect(incomplete.current.cards[0].cycleCoverage.reasons).toContain('status_history_incomplete');
+    expect(incomplete.current.medianCycleMs.partial).toBe(true);
   }finally{db.close();}
 });

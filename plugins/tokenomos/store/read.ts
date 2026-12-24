@@ -369,19 +369,31 @@ export function status(db: Database) {
 }
 
 /** A priced, project-scoped unit. Old hourly units are divided by time only at allocation. */
-export function deliveryUsage(db: Database, projectId: string, from: number, to: number, o: { now: number; rawRetentionDays: number; rollupRetentionDays: number; overrides: Overrides; priceOverridesError?: string | null }) {
+export async function deliveryUsage(db: Database, projectId: string, from: number, to: number, o: { now: number; rawRetentionDays: number; rollupRetentionDays: number; overrides: Overrides; priceOverridesError?: string | null }) {
   const rawFloor = Math.ceil((o.now - o.rawRetentionDays * 86_400_000) / HOUR) * HOUR;
   const rollupFloor = o.now - o.rollupRetentionDays * 86_400_000;
   const start = Math.max(from, rollupFloor);
   type Row = Group & { thread_id: string; at: number; flags: number; cov: number };
   const columns = 'provider,model,tier,band,fresh_in,cache_read,cache_write_short,cache_write_long,output';
-  const raw = db.prepare(`SELECT r.thread_id,r.ts AS at,${columns.split(',').map(c => 'r.' + c).join(',')},1 AS calls,r.flags,COALESCE(c.partial,0) AS cov FROM usage_raw r LEFT JOIN thread_cov c ON c.thread_id=r.thread_id WHERE r.project_id=? AND r.ts>=? AND r.ts<?`).all(projectId, Math.max(start, rawFloor), to) as Row[];
-  const hourly = db.prepare(`SELECT r.thread_id,r.hour AS at,${columns.split(',').map(c => 'r.' + c).join(',')},r.calls,0 AS flags,COALESCE(c.partial,0) AS cov FROM usage_hourly r LEFT JOIN thread_cov c ON c.thread_id=r.thread_id WHERE r.project_id=? AND r.hour>=? AND r.hour<?`).all(projectId, Math.floor(start / HOUR) * HOUR, Math.min(to, rawFloor)) as Row[];
   const price = priceContext(o.overrides);
-  const units = [...raw.map(row => ({ row, hourly: false })), ...hourly.map(row => ({ row, hourly: true }))].map(({ row, hourly }) => {
-    const cost = price(row); cost.partial ||= !!row.cov || !!(row.flags & RECOVERED); cost.estimated ||= !!(row.flags & ESTIMATED);
-    return { threadId: row.thread_id, from: row.at, to: hourly ? row.at + HOUR : row.at, hourly, cost };
-  });
+  const units: { threadId:string; from:number; to:number; hourly:boolean; cost:Cost }[] = [];
+  for (const [table, timeColumn, lo, hi, isHourly] of [
+    ['usage_raw','ts',Math.max(start,rawFloor),to,false],
+    ['usage_hourly','hour',Math.floor(start/HOUR)*HOUR,Math.min(to,rawFloor),true],
+  ] as const) {
+    const stmt=db.prepare(`SELECT r.rowid AS rid,r.thread_id,r.${timeColumn} AS at,${columns.split(',').map(c=>'r.'+c).join(',')},${isHourly?'r.calls':'1'} AS calls,${isHourly?'0':'r.flags'} AS flags,COALESCE(c.partial,0) AS cov FROM ${table} r LEFT JOIN thread_cov c ON c.thread_id=r.thread_id WHERE r.project_id=? AND r.${timeColumn}>=? AND r.${timeColumn}<? AND (r.${timeColumn}>? OR (r.${timeColumn}=? AND r.rowid>?)) ORDER BY r.${timeColumn},r.rowid LIMIT 1000`);
+    let lastAt=lo,lastId=0;
+    for (;;) {
+      const rows=stmt.all(projectId,lastAt,hi,lastAt,lastAt,lastId) as (Row & {rid:number})[];
+      for (const row of rows) {
+        const cost=price(row); cost.partial ||= !!row.cov || !!(row.flags & RECOVERED); cost.estimated ||= !!(row.flags & ESTIMATED);
+        units.push({threadId:row.thread_id,from:row.at,to:isHourly?row.at+HOUR:row.at,hourly:isHourly,cost});
+      }
+      if (rows.length<1000) break;
+      const last=rows[rows.length-1]!; lastAt=last.at; lastId=last.rid;
+      await new Promise<void>(resolve=>setImmediate(resolve));
+    }
+  }
   const health = status(db);
   const reasons = [from < rollupFloor ? 'retention_expired' : '', !health.backfill.done ? 'backfill_incomplete' : '', health.sources.some(s => s.state === 'error' || s.state === 'degraded') ? 'ingestion_incomplete' : '', o.priceOverridesError ? 'price_overrides_invalid' : ''].filter(Boolean);
   return { units, reasons, retainedFrom: rollupFloor };

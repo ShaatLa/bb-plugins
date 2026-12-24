@@ -266,6 +266,8 @@ export const forecastSchema = z.discriminatedUnion('state', [
 
 export const rpcContract = defineRpcContract({
   "delivery.economics.v1": { tags, input: deliveryInput, output: deliveryOutput },
+  "delivery.projects": { input:z.object({}), output:z.object({ projects:z.array(z.object({id:z.string(),name:z.string(),linkedBbProjectId:z.string().nullable()})) }) },
+  "delivery.page": { input:z.object({projectId:z.string().min(1),range:rangeSchema}), output:deliveryOutput },
   limits:{tags,input:z.object({}),output:limitsSchema},
   'limits.get': { tags, input: limitsGetInput, output: limitsGetSchema },
   'limits.room.v2': { tags, input: roomV2Input, output: roomV2Schema },
