@@ -12,7 +12,7 @@ import { WAITING_ON_OWNER, NEWEST_UNANSWERED } from "./waiting-on-owner";
 import { criticalHold, removeTriage } from "../triage/store";
 import { ARRAY_ROLES, isNotStarted, resolveRoles, SINGLE_ROLES } from "../shared/status-roles.js";
 import { roleIsNullable, rolesPointingTo } from "../shared/status-delete.js";
-import { effectiveInProgressStatus, ensurePlanningStatus, getWorkflowPolicy, inPositionZone, inWorkZone, isClosedStatus, isCriticalWork, planningStatusOf, settlePlanFlags, usableStartTarget, withPlanningStatus, workflowPolicySchema, type WorkflowPolicy } from "../shared/workflow-policy.js";
+import { effectiveInProgressStatus, ensurePlanningStatus, getWorkflowPolicy, inPositionZone, inWorkNow, inWorkZone, isClosedStatus, isCriticalWork, planningStatusOf, settlePlanFlags, usableStartTarget, withPlanningStatus, workflowPolicySchema, type WorkflowPolicy } from "../shared/workflow-policy.js";
 import { recordPlanDebtEvent, syncPlanDebt, syncProjectPlanDebt } from "../plan-debt/store";
 import { prIdentity, prLinkSchema } from "../shared/git-sync";
 import { createClosureStore } from "../closure/store";
@@ -1833,6 +1833,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
       }
       queueStatusGate(current, status, input.statusLog);
       trackClosure(current, status, input.closerThreadId, relocation?.source);
+      const now = nowIso();
       db.prepare<
         [
           string,
@@ -1868,9 +1869,17 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
         type,
         epicId,
         position,
-        nowIso(),
+        now,
         id,
       );
+      // A write without an author, such as the attachment-link cleanup, keeps the last edit's attribution.
+      if (input.description !== undefined && input.description !== current.description && input.authorName !== undefined) {
+        const approval = inWorkNow(requireProject(current.projectId), status)
+          ? db.prepare<[string], { approved_at: string | null }>("SELECT approved_at FROM task_plans WHERE task_id=? AND approved_version IS NOT NULL").get(id)?.approved_at
+          : null;
+        db.prepare("UPDATE tasks SET description_edited_at=?, description_edited_by=?, description_edited_after_approval=? WHERE id=?")
+          .run(now, input.authorName, approval ?? null, id);
+      }
       if (input.progressNote !== undefined) {
         db.prepare("UPDATE tasks SET progress_note=?, progress_updated_at=?, progress_updated_by=?, progress_kind=NULL, pending_report_id=NULL, progress_revision=progress_revision+1 WHERE id=?")
           .run(input.progressNote, input.progressNote === null ? null : nowIso(), input.progressNote === null ? null : input.authorName ?? "You", id);
@@ -1887,6 +1896,13 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
       return updated;
     },
   );
+
+  /** The latest attributed description edit; `followedApproval` is the approval time it came after, if made in work. */
+  function getDescriptionEdit(id: string): { editedAt: string; editedBy: string; followedApproval: string | null } | null {
+    return db.prepare<[string], { editedAt: string; editedBy: string; followedApproval: string | null }>(
+      "SELECT description_edited_at AS editedAt, description_edited_by AS editedBy, description_edited_after_approval AS followedApproval FROM tasks WHERE id=? AND description_edited_at IS NOT NULL",
+    ).get(id) ?? null;
+  }
 
   function updateTask(id: string, input: UpdateTaskInput): Task {
     assertNoSecrets(input.title, "title");
@@ -3090,6 +3106,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     deleteProject,
     createTask: createTaskHooked,
     getTask,
+    getDescriptionEdit,
     getTaskByKey,
     listTasksPage,
     staleStatusFlags,

@@ -941,7 +941,9 @@ export function restoreProject(
         if (current && (current.body !== row.body || current.decision !== row.decision)) db.prepare("DELETE FROM decision_deliveries WHERE comment_id=?").run(row.id!);
       }
       if (table === "tasks" && typeof row.id === "string" && typeof row.status === "string") {
-        const current = db.prepare<[string], { status: string }>("SELECT status FROM tasks WHERE id=?").get(row.id);
+        const current = db.prepare<[string], { status: string; description: string }>("SELECT status,description FROM tasks WHERE id=?").get(row.id);
+        // The local edit attribution belongs to the description it wrote, not to the imported one.
+        if (current && current.description !== row.description) db.prepare("UPDATE tasks SET description_edited_at=NULL, description_edited_by=NULL, description_edited_after_approval=NULL WHERE id=?").run(row.id);
         if (current && current.status !== row.status) {
           endPauses(db, row.id, "status_change", "import");
           statusChanges.push({ taskId: row.id, status: row.status });

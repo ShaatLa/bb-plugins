@@ -128,6 +128,12 @@ export const MIGRATIONS: readonly Migration[] = [
       if (!resolveRoles(project).closed.includes(row.status)) set.run(randomUUID(), row.id);
     }
   },
+  // The latest description edit, and the plan approval it followed while the card was in work. Local to this database.
+  `
+  ALTER TABLE tasks ADD COLUMN description_edited_at TEXT;
+  ALTER TABLE tasks ADD COLUMN description_edited_by TEXT;
+  ALTER TABLE tasks ADD COLUMN description_edited_after_approval TEXT;
+  `,
 ];
 
 /** Initialize a fresh database or open one already upgraded through 0.229.1. */

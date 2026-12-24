@@ -2,7 +2,8 @@ import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/tes
 import { expect, it } from "vitest";
 import plugin from "../server";
 import { createStore } from "../api";
-import { initializeTasksSchema } from "../db/schema";
+import { BASELINE_VERSION } from "../db/baseline";
+import { initializeTasksSchema, MIGRATIONS } from "../db/schema";
 import { getWorkflowPolicy } from "../shared/workflow-policy";
 import { reportRoute, setReportRoute, setReportGuidance } from "./report-notifications";
 
@@ -268,7 +269,8 @@ it("backfills only open reports without a later delivered decision on upgrade", 
       db.prepare("UPDATE comments SET decision=1,created_at='2026-01-02T00:00:00.000Z' WHERE id=?").run(comment.id);
       db.prepare("INSERT INTO decision_deliveries(comment_id,attempt,payload) VALUES (?,?,?)").run(comment.id, "attempt", JSON.stringify({outcome}));
     }
-    db.prepare("DELETE FROM schema_version WHERE version=(SELECT MAX(version) FROM schema_version)").run();
+    const reportMigration = BASELINE_VERSION + 1 + MIGRATIONS.findIndex(migration => String(migration).includes("report_type_appearance"));
+    db.prepare("DELETE FROM schema_version WHERE version=?").run(reportMigration);
     db.exec("DROP TABLE report_type_appearance; ALTER TABLE tasks DROP COLUMN pending_report_id");
     initializeTasksSchema(db);
     const state = (id: string) => db.prepare<[string], {pending_report_id: string | null; progress_note: string}>("SELECT pending_report_id,progress_note FROM tasks WHERE id=?").get(id)!;

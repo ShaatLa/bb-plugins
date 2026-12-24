@@ -103,7 +103,7 @@ import { startHint } from "../shared/start-hint";
 import { rolelessLabel, rolelessSummary } from "../session-roles/guidance";
 import { assertPlanFlagsKept, managerSettingRefusal } from "../config/manager-settings";
 import { planningOn, planningRequired } from "../shared/project-settings";
-import { planGatedStatuses } from "../shared/workflow-policy";
+import { inWorkNow, planGatedStatuses } from "../shared/workflow-policy";
 import { createPlanStore } from "../plans/store";
 import { iterationQuestion } from "../plans/iteration-limit";
 
@@ -3327,6 +3327,11 @@ export function registerTasksCli(
               const triage = activeTriage(bb.storage.database(), task.id);
               // A critical card's plan in owner review waits on the owner.
               const planWaits = triage?.critical === true && taskPlan?.state === "in_review" && taskPlan.reviewer.kind === "owner";
+              // Advisory only: a new approval has a new time, so it no longer matches the edit's.
+              const edit = store.tasks.getDescriptionEdit(task.id);
+              const descriptionChanged = taskPlan && taskPlan.approvedVersion !== null && edit?.followedApproval && edit.followedApproval === taskPlan.approvedAt && inWorkNow(project, task.status)
+                ? { approvedVersion: taskPlan.approvedVersion, editedBy: edit.editedBy, editedAt: edit.editedAt }
+                : null;
               const selectedPack = (await domain.getContextPack({ taskId: task.id })).contextPack;
               const contextPack = selectedPack ? { version: selectedPack.version, createdAt: selectedPack.createdAt, author: selectedPack.author, counts: contextPackCounts(selectedPack.pack), ...(withPlan && !brief && input.options.comments === undefined && !input.options["role-guidance"] ? { pack: selectedPack.pack, briefText: contextPackBrief(selectedPack.pack) } : {}) } : null;
               // A sub-task has no epic of its own: its parent's counts.
@@ -3358,6 +3363,7 @@ export function registerTasksCli(
                   planning,
                   ...(planning !== "off" ? { planWarning: planAdvisory(taskPlan, planningRequired(project) && task.type !== "epic") } : {}),
                   contextPack,
+                  ...(descriptionChanged ? { descriptionChangedAfterApproval: descriptionChanged } : {}),
                   ...(withPlan ? { defectReport: defectReport(bb.storage.database(), task.id) } : {}),
                   plan: taskPlan ? { version: taskPlan.version, state: taskPlan.state, approvedVersion: taskPlan.approvedVersion, approvedAt: taskPlan.approvedAt, scopeChangedAt: taskPlan.scopeChangedAt, firstApprovedVersion: taskPlan.firstApprovedVersion, reviewer: taskPlan.reviewer, review: { paused: taskPlan.paused }, noteCounts: taskPlan.noteCounts, updatedAt: taskPlan.updatedAt, updatedBy: taskPlan.updatedBy.name, ...(withPlan ? { body: taskPlan.requested.body } : {}) } : null,
                   project: machineProject,
@@ -3432,6 +3438,7 @@ export function registerTasksCli(
                     labels.map((label) => label.name).join(", ") || "-",
                   ],
                   ["Plan", taskPlan ? `v${taskPlan.version} · ${taskPlan.state}${taskPlan.paused ? (taskPlan.pausedOnOracle ? " · waiting for Oracle" : " · waiting for the owner's decision") : ""}${taskPlan.noteCounts.open ? ` · ${taskPlan.noteCounts.open} open note${taskPlan.noteCounts.open === 1 ? "" : "s"}` : ""} · reviewer ${taskPlan.reviewer.threadId ?? "owner"} · bb work-board plan show ${task.key}` : planning === "off" ? "planning is off for this project" : "-"],
+                  ...(descriptionChanged ? [["Description", `описание изменено после утверждения плана v${descriptionChanged.approvedVersion} · ${descriptionChanged.editedBy} · ${descriptionChanged.editedAt}`] as const] : []),
                   ...(triage ? [["Triage", triageLine(triage, task.planExemption?.active === true)] as const] : []),
                   ...(task.planExemption ? [["Plan exemption", `${task.planExemption.active ? "active" : "inactive"} · ${task.planExemption.reason} · @thread:${task.planExemption.byThreadId} · ${task.planExemption.at}`] as const] : []),
                   ["Created", task.createdAt],
