@@ -276,7 +276,7 @@ export function costSum(db: Database, threadIds: string[], includeDescendants: b
   return { priceVersion: PRICE_TABLE_VERSION, cost, threadCount: ids.length, updatedAt: Math.max(0,...[...data.values()].map(d => d.updatedAt)), ...split?.result() };
 }
 export type Span = { threadId: string; from: number; to: number | null };
-type Interval = [number, number];
+export type Interval = [number, number];
 function merge(list: Interval[]): Interval[] {
   const out: Interval[] = [];
   for (const [a, b] of [...list].sort((x, y) => x[0] - y[0])) {
@@ -377,11 +377,21 @@ export function status(db: Database) {
     degradedThreads: (db.prepare("SELECT COUNT(*) AS n FROM thread_source WHERE state='degraded'").get() as { n: number }).n, disk: diskStats(db) };
 }
 
-/** A priced, project-scoped unit. Old hourly units are divided by time only at allocation. */
-export async function deliveryUsage(db: Database, projectId: string, from: number, to: number, o: { now: number; rawRetentionDays: number; overrides: Overrides; priceOverridesError?: string | null }) {
+/** A part of a cost that is spread evenly over time. */
+export function fraction(cost: Cost, weight: number): Cost {
+  const t = cost.tokens;
+  return { usd: cost.usd === null ? null : cost.usd * weight, tokens: { freshIn: t.freshIn * weight, cacheRead: t.cacheRead * weight, cacheWrite: t.cacheWrite * weight, output: t.output * weight }, partial: cost.partial, estimated: cost.estimated || weight < 1 };
+}
+
+/**
+ * Priced units of the project. A card session in another bb project adds only what it spent while it belonged to a card
+ * (`sessions` holds those spans), so no other spend of that project gets in. Old hourly units are divided by time only at allocation.
+ */
+export async function deliveryUsage(db: Database, projectId: string, sessions: Map<string, Interval[]>, from: number, to: number, o: { now: number; rawRetentionDays: number; overrides: Overrides; priceOverridesError?: string | null }) {
   const rawFloor = Math.ceil((o.now - o.rawRetentionDays * 86_400_000) / HOUR) * HOUR;
   const start = from;
-  type Row = Group & { thread_id: string; at: number; flags: number; cov: number };
+  type Row = Group & { thread_id: string; at: number; flags: number; cov: number; own: number };
+  const ids = JSON.stringify([...sessions.keys()]);
   const columns = 'provider,model,tier,band,fresh_in,cache_read,cache_write_short,cache_write_long,output';
   const price = priceContext(o.overrides);
   const units: { threadId:string; model:string; from:number; to:number; hourly:boolean; cost:Cost }[] = [];
@@ -389,13 +399,20 @@ export async function deliveryUsage(db: Database, projectId: string, from: numbe
     ['usage_raw','ts',Math.max(start,rawFloor),to,false],
     ['usage_hourly','hour',Math.floor(start/HOUR)*HOUR,Math.min(to,rawFloor),true],
   ] as const) {
-    const stmt=db.prepare(`SELECT r.rowid AS rid,r.thread_id,r.${timeColumn} AS at,${columns.split(',').map(c=>'r.'+c).join(',')},${isHourly?'r.calls':'1'} AS calls,${isHourly?'0':'r.flags'} AS flags,COALESCE(c.partial,0) AS cov FROM ${table} r LEFT JOIN thread_cov c ON c.thread_id=r.thread_id WHERE r.project_id=? AND r.${timeColumn}>=? AND r.${timeColumn}<? AND (r.${timeColumn}>? OR (r.${timeColumn}=? AND r.rowid>?)) ORDER BY r.${timeColumn},r.rowid LIMIT 1000`);
+    const stmt=db.prepare(`SELECT r.rowid AS rid,r.thread_id,r.${timeColumn} AS at,${columns.split(',').map(c=>'r.'+c).join(',')},${isHourly?'r.calls':'1'} AS calls,${isHourly?'0':'r.flags'} AS flags,COALESCE(c.partial,0) AS cov,r.project_id=? AS own FROM ${table} r LEFT JOIN thread_cov c ON c.thread_id=r.thread_id WHERE (r.project_id=? OR r.thread_id IN (SELECT value FROM json_each(?))) AND r.${timeColumn}>=? AND r.${timeColumn}<? AND (r.${timeColumn}>? OR (r.${timeColumn}=? AND r.rowid>?)) ORDER BY r.${timeColumn},r.rowid LIMIT 1000`);
     let lastAt=lo,lastId=0;
     for (;;) {
-      const rows=stmt.all(projectId,lastAt,hi,lastAt,lastAt,lastId) as (Row & {rid:number})[];
+      const rows=stmt.all(projectId,projectId,ids,lastAt,hi,lastAt,lastAt,lastId) as (Row & {rid:number})[];
       for (const row of rows) {
         const cost=price(row); cost.partial ||= !!row.cov || !!(row.flags & RECOVERED); cost.estimated ||= !!(row.flags & ESTIMATED);
-        units.push({threadId:row.thread_id,model:row.model,from:row.at,to:isHourly?row.at+HOUR:row.at,hourly:isHourly,cost});
+        const unit={threadId:row.thread_id,model:row.model,from:row.at,to:isHourly?row.at+HOUR:row.at,hourly:isHourly,cost};
+        if (row.own) { units.push(unit); continue; }
+        const spans=sessions.get(row.thread_id)!;
+        if (!isHourly) { if (spans.some(([a,b])=>a<=row.at && row.at<b)) units.push(unit); }
+        else {
+          const inside=spans.map(([a,b]): Interval=>[Math.max(a,unit.from),Math.min(b,unit.to)]).filter(([a,b])=>a<b);
+          for (const [a,b] of merge(inside)) units.push({...unit,from:a,to:b,cost:fraction(cost,(b-a)/HOUR)});
+        }
       }
       if (rows.length<1000) break;
       const last=rows[rows.length-1]!; lastAt=last.at; lastId=last.rid;

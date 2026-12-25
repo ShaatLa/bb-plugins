@@ -197,16 +197,60 @@ it('page interval is exactly reproducible with the CLI',async()=>{
   } finally {clock.mockRestore();await fake.harness.lifecycle.dispose();}
 });
 
-it('paginates tied usage timestamps without skipping or duplicating another project',async()=>{
+it('paginates tied usage timestamps across projects without skipping or duplicating a row',async()=>{
   const db=fixture();try {
     db.exec('DELETE FROM usage_raw');
     const insert=db.prepare('INSERT INTO usage_raw(key,ts,thread_id,project_id,provider,model,fresh_in) VALUES (?,?,?,?,?,?,?)');
-    db.transaction(()=>{for(let i=0;i<2400;i++) insert.run(`row-${i}`,now-D*.75,'thr_a',i%2?'proj_other':'proj_example','claude-code','claude-sonnet-5-5',1000);})();
+    db.transaction(()=>{for(let i=0;i<2400;i++) insert.run(`row-${i}`,now-D*.75,i%4===1?'thr_stranger':'thr_a',i%2?'proj_other':'proj_example','claude-code','claude-sonnet-5-5',1000);})();
     const r=await economics(db,sdk(),input,settings);
-    expect(r.current.projectSpend?.usd).toBeCloseTo(2.4);
-    expect(r.current.directSpend?.usd).toBeCloseTo(2.4);
+    expect(r.current.projectSpend?.usd).toBeCloseTo(3.6);
+    expect(r.current.directSpend?.usd).toBeCloseTo(3.6);
     expect(r.current.roles[0].sessions).toBe(1);
   }finally{db.close();}
+});
+
+/** Usage in another bb project: a card session on and off its card, and a session of no card. */
+function elsewhere(db:Database.Database) {
+  const raw=db.prepare("INSERT INTO usage_raw(key,ts,thread_id,project_id,provider,model,fresh_in) VALUES (?,?,?,'proj_elsewhere','claude-code','claude-sonnet-5-5',?)");
+  raw.run('oracle-on',now-D*.7,'thr_oracle',500_000); raw.run('oracle-off',now-D*.2,'thr_oracle',8_000_000); raw.run('stranger',now-D*.7,'thr_stranger',8_000_000);
+}
+const oracle={threadId:'thr_oracle',role:'oracle',spans:[{from:iso(now-D*.8),to:iso(now-D*.6)}]};
+
+it('counts a card session in another bb project only for the time of its card',async()=>{
+  const db=fixture();try {
+    elsewhere(db);
+    const card={...c,sessions:[...c.sessions,oracle]};
+    const source=sdk({callRpc:async({method}:{method:string})=>method==='listProjects'?{projects:[project]}:{cards:[card],nextCursor:null}});
+    const r=await economics(db,source,input,settings);
+    expect(r.current.projectSpend?.usd).toBe(5);expect(r.current.directSpend?.usd).toBe(3);expect(r.current.coordination?.usd).toBe(2);
+    expect(r.current.cards[0]).toMatchObject({directCost:{usd:5},sessionCount:2});
+    expect(r.current.roles.find(x=>x.role==='oracle')).toMatchObject({sessions:1,total:{usd:1}});
+    const exported=await exportDelivery(db,source,input,settings);
+    expect(exported.spend.filter(x=>x.threadId==='thr_oracle').map(x=>x.cost.usd)).toEqual([1]);
+    expect(exported.spend.some(x=>x.threadId==='thr_stranger')).toBe(false);
+  }finally{db.close();}
+});
+
+it('cuts an hourly unit of another bb project to the card spans',async()=>{
+  const db=fixture();try {
+    db.exec('DELETE FROM usage_raw; DELETE FROM turns');
+    const hour=now-40*D, hourly=db.prepare("INSERT INTO usage_hourly(hour,provider,model,project_id,thread_id,calls,fresh_in) VALUES (?,'claude-code','claude-sonnet-5-5','proj_elsewhere',?,1,1000000)");
+    hourly.run(hour,'thr_oracle'); hourly.run(hour,'thr_stranger');
+    const spans=[[0,900_000],[600_000,1_200_000],[1_800_000,2_700_000]].map(([a,b])=>({from:iso(hour+a!),to:iso(hour+b!)}));
+    const card={...c,prs:[],reviews:[],sessions:[{...oracle,spans}]};
+    const source=sdk({callRpc:async({method}:{method:string})=>method==='listProjects'?{projects:[project]}:{cards:[card],nextCursor:null}});
+    const r=await economics(db,source,{projectId:'tracker',from:iso(hour),to:iso(hour+3_600_000)},settings);
+    expect(r.current.projectSpend?.usd).toBeCloseTo(2*35/60);expect(r.current.directSpend?.usd).toBeCloseTo(2*35/60);expect(r.current.coordination?.usd).toBeCloseTo(0);
+    expect(r.current.projectSpend?.estimated).toBe(true);expect(r.current.roles[0]!.total.usd).toBeCloseTo(2*35/60);
+  }finally{db.close();}
+});
+
+it('keeps the numbers of a project whose cards have no session elsewhere',async()=>{
+  const db=fixture(), other=fixture();try {
+    elsewhere(other);
+    expect(await economics(other,sdk(),input,settings)).toEqual(await economics(db,sdk(),input,settings));
+    expect((await exportDelivery(other,sdk(),input,settings)).spend).toEqual((await exportDelivery(db,sdk(),input,settings)).spend);
+  }finally{db.close();other.close();}
 });
 
 it('keeps spend and task duration complete when a turn has no end',async()=>{

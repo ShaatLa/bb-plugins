@@ -2,7 +2,7 @@ import { z } from 'zod';
 import type { Database } from 'better-sqlite3';
 import type { PluginBbSdk } from '@get-bb/plugin-sdk';
 import type { Cost, Range } from './contract.js';
-import { deliveryTurns, deliveryUsage, rangeBounds, recordedFrom, shiftWindow } from './store/read.js';
+import { deliveryTurns, deliveryUsage, fraction, rangeBounds, recordedFrom, shiftWindow, type Interval } from './store/read.js';
 import { PRICE_TABLE_VERSION, type Overrides } from './pricing/price.js';
 import { cardSchema, managerSchema, historySchema, projectsSchema, periodSchema, trendPeriodSchema, deliveryInput, buildTimesSchema } from './delivery-contract.js';
 type Card = z.infer<typeof cardSchema>;
@@ -72,9 +72,13 @@ type Data = { usage: Awaited<ReturnType<typeof deliveryUsage>>; units: Map<strin
 type ThreadStates = { failedAt: Map<string, number>; missing: Set<string> };
 const yieldLoop = () => new Promise<void>(resolve => setImmediate(resolve));
 async function loadData(db:Database, cards:Card[], managers:Manager[], bbProjectId:string, from:number,to:number,o:Options):Promise<Data> {
-  const spans=cards.flatMap(c=>c.sessions.flatMap(s=>s.spans));
-  const start=spans.reduce((min,s)=>Math.min(min,ms(s.from)),from);
-  const usage=await deliveryUsage(db,bbProjectId,start,to,o);
+  const sessions=new Map<string,Interval[]>();
+  let start=from;
+  for(const c of cards) for(const s of c.sessions) {
+    const spans=sessions.get(s.threadId)??[]; sessions.set(s.threadId,spans);
+    for(const x of s.spans) { spans.push([ms(x.from),x.to===null?o.now:ms(x.to)]); start=Math.min(start,ms(x.from)); }
+  }
+  const usage=await deliveryUsage(db,bbProjectId,sessions,start,to,o);
   const units=new Map<string,Unit[]>(),turns=new Map<string,Turn[]>();
   let unitNo=0;
   for(const u of usage.units) { if(++unitNo%2000===0) await yieldLoop(); const rows=units.get(u.threadId)??[]; rows.push(u); units.set(u.threadId,rows); }
@@ -418,9 +422,7 @@ export async function exportDelivery(db:Database,sdk:PluginBbSdk,input:z.infer<t
   const spend=data.usage.units.flatMap(u=>{
     const a=u.hourly?Math.max(u.from,from):u.from,b=u.hourly?Math.min(u.to,to):u.to;
     if(u.hourly?a>=b:a<from||a>=to) return [];
-    const weight=u.hourly?(b-a)/(u.to-u.from):1;
-    const cost:Cost={...u.cost,usd:u.cost.usd===null?null:u.cost.usd*weight,tokens:{freshIn:u.cost.tokens.freshIn*weight,cacheRead:u.cost.tokens.cacheRead*weight,cacheWrite:u.cost.tokens.cacheWrite*weight,output:u.cost.tokens.output*weight},estimated:u.cost.estimated||weight<1};
-    return [{threadId:u.threadId,from:a,to:b,hourly:u.hourly,cost}];
+    return [{threadId:u.threadId,from:a,to:b,hourly:u.hourly,cost:fraction(u.cost,u.hourly?(b-a)/(u.to-u.from):1)}];
   });
   return {manifest:{version:1 as const,trackerId:input.projectId,bbProjectId,sharedSpendPool,priceVersion:PRICE_TABLE_VERSION,from:report.from,to:report.to,coverage:report.coverage,cardTime:report.cardTime,prSummary:report.prSummary,prCoverage:report.prCoverage,losses:report.losses,models:report.models},cards:cardRows,sessions,managers,prs,spend};
 }
