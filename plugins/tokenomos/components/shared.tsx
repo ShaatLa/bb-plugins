@@ -66,6 +66,11 @@ export const SkeletonBlock = ({ rows = 3, className }: { rows?: number; classNam
   </div>
 );
 
+/** A text line to come: as tall as a line of text with the same classes. */
+export const SkeletonLine = ({ className, width = "w-24" }: { className?: string; width?: string }) => (
+  <div className={cn("flex items-center", className)}>{"\u200b"}<Skeleton className={cn("h-[0.75em] max-w-full", width)} /></div>
+);
+
 /**
  * Keeps the last value while a new input loads, so a range switch dims the page
  * instead of dropping back to skeletons; `stale` marks the held value.

@@ -18,13 +18,13 @@ const readRange = (): Range => {
 import { ActivityHeatmap } from "./activity";
 import { BackfillBanner, useBackfilling } from "./backfill";
 import { useT, UNIT_WORDS } from "./i18n";
-import { Kpis } from "./kpis";
+import { Kpis, KpisSkeleton } from "./kpis";
 import { TokenMix } from "./mix";
-import { Card, Muted, SkeletonBlock, scope, useHeld } from "./shared";
+import { Card, Muted, scope, useHeld } from "./shared";
 import { Compactions, Threads } from "./tables";
 import { Watchlist } from "./watchlist";
 import { Limits } from "./limits";
-import { UsageChart } from "./usage-chart";
+import { UsageChart, UsageChartSkeleton } from "./usage-chart";
 import { UnitEconomics, UnitProjectSelect } from "./unit-economics";
 
 // Radix Select forbids an empty item value, so "all projects" gets a sentinel.
@@ -93,7 +93,12 @@ export function TokenomosPage({ subPath }: { subPath: string }) {
           </Button>
         </div>
         {section === "unit" ? <UnitEconomics range={range} project={tracker} /> : <>
-        {!summary ? (query.error ? <Card><Muted>{t("loadError")}</Muted></Card> : <SkeletonBlock rows={5} />) : (
+        {!summary ? (query.error ? <Card><Muted>{t("loadError")}</Muted></Card> : (
+          <div className="space-y-4" aria-busy="true" data-testid="skeleton">
+            <KpisSkeleton />
+            <UsageChartSkeleton />
+          </div>
+        )) : (
           <div className={stale ? "space-y-4 opacity-60 transition-opacity" : "space-y-4 transition-opacity"}>
             <Kpis summary={summary} incomplete={!!backfill} />
             <UsageChart summary={summary} by={key.split("/")[1] === "model" ? "model" : "provider"} metric={metric} stale={false} />

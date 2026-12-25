@@ -8,7 +8,8 @@ import { cn } from "../lib/utils";
 import { fmtCost, fmtInt, fmtMetric, fmtTokens, fmtUsd, totalTokens, type By, type Metric, type Shown } from "./format";
 import { buildChart, tipOrder, type ChartModel, type Row, type Slot } from "./series";
 import { useT, type T } from "./i18n";
-import { Card, Muted } from "./shared";
+import { Card, Muted, SkeletonLine } from "./shared";
+import { Skeleton } from "./ui/skeleton";
 import type { SummaryOutput } from "./types";
 
 // Whole dollars on the money axis: "$1.2K" reads like a token count.
@@ -264,6 +265,22 @@ function DataTable({ model, summary, t }: { model: ChartModel; summary: SummaryO
   );
 }
 
+// The skeleton is laid out with the same classes.
+const FRAME = "space-y-3", HEAD = "flex flex-wrap items-center justify-between gap-2", PLOT = "h-80 w-full";
+
+/** The legend, the table button and the plot while the summary loads. */
+export function UsageChartSkeleton() {
+  return (
+    <Card className={FRAME}>
+      <div className={HEAD}>
+        <SkeletonLine className="text-xs" width="w-48" />
+        <Skeleton className="h-8 w-16" />
+      </div>
+      <Skeleton className={PLOT} />
+    </Card>
+  );
+}
+
 export function UsageChart({ summary, by, metric, stale }: { summary: SummaryOutput; by: By; metric: Metric; stale: boolean }) {
   const t = useT();
   const [asTable, setAsTable] = useState(false);
@@ -283,14 +300,14 @@ export function UsageChart({ summary, by, metric, stale }: { summary: SummaryOut
   const empty = model.rows.every((r) => r.total === 0);
   const interval = range === "day" ? 2 : range === "month" ? 4 : 0;
   return (
-    <Card className={cn("space-y-3 transition-opacity", stale && "opacity-60")}>
-      <div className="flex flex-wrap items-center justify-between gap-2">
+    <Card className={cn(FRAME, "transition-opacity", stale && "opacity-60")}>
+      <div className={HEAD}>
         {model.slots.length > 0 ? <Legend slots={model.slots} /> : <span className="text-xs text-muted-foreground">{heading(model.metric, t)}</span>}
         <Button variant="ghost" size="sm" aria-pressed={asTable} onClick={() => setAsTable((v) => !v)}>{t("chart.table")}</Button>
       </div>
       {empty ? <Muted>{t("chart.empty")}</Muted> : asTable ? <DataTable model={model} summary={summary} t={t} /> : (
         <div className="relative">
-        <ChartContainer config={config} className="aspect-auto h-80 w-full" role="img" aria-label={t("chart.aria", { n: model.rows.length })} data-bucket-count={model.rows.length}>
+        <ChartContainer config={config} className={cn("aspect-auto", PLOT)} role="img" aria-label={t("chart.aria", { n: model.rows.length })} data-bucket-count={model.rows.length}>
           <BarChart accessibilityLayer={false} data={model.rows} margin={{ top: 4, right: 4, bottom: 0, left: 0 }} barCategoryGap="14%">
             <CartesianGrid vertical={false} />
             <XAxis dataKey="label" tickLine={false} axisLine={false} interval={interval} tickMargin={6} />

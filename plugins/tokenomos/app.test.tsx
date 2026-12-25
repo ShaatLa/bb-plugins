@@ -1435,3 +1435,58 @@ describe.each(LANGS)('Unit economics trend window (%s)', lang => {
     expect(columns()).toHaveLength(2);
   });
 });
+
+// The Unit economics case: blocks that come and go with the data (notes, PR path) stay out of the skeleton.
+describe("loading skeleton", () => {
+  const gated = <T,>(value: () => T) => {
+    let release = () => {};
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    return { release: () => release(), handler: async () => { await gate; return value(); } };
+  };
+  // What places a block: its own classes and those of the grids and wrapping rows in it.
+  const layout = (root: Element) => [...root.children].map((block) => ({
+    block: block.className.replace(" transition-opacity", ""),
+    grids: [block, ...block.querySelectorAll(".grid, .flex-wrap")].filter((el) => el.matches(".grid, .flex-wrap")).map((el) => el.className),
+  }));
+
+  it("repeats the tiles and the chart of Expenses", async () => {
+    const data = gated(() => summary({ range: "week", by: "provider" }));
+    const { slot } = await page("week/provider", { summary: data.handler });
+    const skeleton = (await slot.findByTestId("skeleton"));
+    const before = layout(skeleton), tiles = skeleton.querySelector(".grid")!.children.length;
+    data.release();
+    const money = await slot.findByText(L.en.money);
+    const loaded = money.closest(".space-y-4")!;
+    // The chart's legend row wraps in both; the loaded one also holds the legend lists.
+    expect(before.map((b) => b.block)).toEqual(layout(loaded).map((b) => b.block));
+    expect(before[0]).toEqual(layout(loaded)[0]);
+    expect(before[1]!.grids[0]).toBe(layout(loaded)[1]!.grids[0]);
+    expect(loaded.querySelector(".grid")!.children).toHaveLength(tiles);
+  });
+
+  it("repeats the blocks of Unit economics", async () => {
+    const clean = { partial: false, reasons: [] as string[] };
+    const stat = { value: 4, samples: 6, partial: false, estimated: false };
+    const share = { value: .4, partial: false, estimated: false };
+    const period = {
+      from: "2026-11-01T00:00:00.000Z", to: "2026-11-08T00:00:00.000Z", available: true, coverage: clean, fullCostPerDoneCardUsd: 10, fullCostCoverage: { ...clean, estimated: false }, doneCards: 6,
+      medianDirectUsd: stat, medianCycleMs: stat, medianWorkMs: stat, medianPrUsd: stat, prCoverage: clean, projectSpend: cost(20), directSpend: cost(12), coordination: cost(8), coordinationShare: share,
+      reworkShare: share, spendGroups: [], roles: [], losses: null, models: [], cards: [], prs: [], cardTime: { shares: { work: .5, ownerWait: .1, pause: .1, other: .3 }, samples: 6, coverage: clean },
+      quality: { firstApprovals: 3, reviewed: 6, withoutVerdict: 0, firstApprovalFraction: .5, rework: cost(1), coverage: clean },
+    };
+    const data = gated(() => ({ current: period, previous: period }));
+    const { slot } = await page("week/provider", {
+      "delivery.projects": () => ({ projects: [{ id: "tracker", name: "Example", linkedBbProjectId: "proj_example" }] }),
+      "delivery.page": data.handler,
+    });
+    fireEvent.mouseDown(slot.getByRole("tab", { name: "Unit economics" }), { button: 0 });
+    fireEvent.keyDown(await slot.findByRole("combobox", { name: "Project" }), { key: "Enter" });
+    fireEvent.keyDown(await within(document.body).findByRole("option", { name: "Example" }), { key: "Enter" });
+    const skeleton = await slot.findByTestId("skeleton");
+    const before = layout(skeleton), tiles = skeleton.firstElementChild!.children.length;
+    data.release();
+    const loaded = (await slot.findByText("Losses")).closest(".space-y-4")!;
+    expect(before).toEqual(layout(loaded));
+    expect(loaded.firstElementChild!.children).toHaveLength(tiles);
+  });
+});

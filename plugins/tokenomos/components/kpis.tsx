@@ -1,15 +1,18 @@
 import type { Cost, Saving } from "../contract";
 import { fmtCost, fmtInt, fmtPercent, fmtSaving, fmtTokens, fmtUsd, pctChange, totalTokens } from "./format";
 import { useT, type T } from "./i18n";
-import { Card } from "./shared";
+import { Card, SkeletonLine } from "./shared";
 import type { SummaryOutput } from "./types";
+
+// The skeleton is laid out with the same classes.
+const STACK = "space-y-1.5", GRID = "grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4", TILE = "space-y-1", NOTES = "space-y-0.5 text-xs text-muted-foreground";
 
 function Tile({ label, value, children }: { label: string; value: string; children?: React.ReactNode }) {
   return (
-    <Card className="space-y-1">
+    <Card className={TILE}>
       <div className="text-xs text-muted-foreground">{label}</div>
       <div className="text-2xl font-semibold tabular-nums">{value}</div>
-      <div className="space-y-0.5 text-xs text-muted-foreground">{children}</div>
+      <div className={NOTES}>{children}</div>
     </Card>
   );
 }
@@ -46,8 +49,8 @@ export function Kpis({ summary, incomplete = false }: { summary: SummaryOutput; 
   const noMoney = (n: number) => t("tokShort", { value: fmtTokens(n, t) });
   const spend = fmtCost({ usd: kpis.spendUsd, estimated: kpis.estimated || incomplete, partial: kpis.partial }, t);
   return (
-    <div className="space-y-1.5">
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+    <div className={STACK}>
+      <div className={GRID}>
         <Tile label={t("kpi.spend")} value={spend ?? noMoney(totalTokens(totals.tokens))}>
           {spend === null && <div>{t("noPrice")}</div>}
           <div>{delta(totals, previous, t) ?? t("kpi.noPrevious")}</div>
@@ -66,6 +69,27 @@ export function Kpis({ summary, incomplete = false }: { summary: SummaryOutput; 
         </Tile>
       </div>
       <p className="text-xs text-muted-foreground">{t("kpi.footnote")}</p>
+    </div>
+  );
+}
+
+/** The eight tiles and the footnote while the summary loads; the last tile (local models) has two lines of notes. */
+export function KpisSkeleton() {
+  return (
+    <div className={STACK}>
+      <div className={GRID}>
+        {Array.from({ length: 8 }, (_, i) => (
+          <Card key={i} className={TILE}>
+            <SkeletonLine className="text-xs" />
+            <SkeletonLine className="text-2xl" width="w-20" />
+            <div className={NOTES}>
+              <SkeletonLine width="w-32" />
+              {i === 7 && <SkeletonLine width="w-24" />}
+            </div>
+          </Card>
+        ))}
+      </div>
+      <SkeletonLine className="text-xs" width="w-48" />
     </div>
   );
 }
