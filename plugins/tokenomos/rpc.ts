@@ -20,7 +20,7 @@ import { parseSizes } from './components/pool.js';
 import { economics, exportDelivery, trend } from './delivery.js';
 import { projectsSchema } from './delivery-contract.js';
 
-export type Settings = { rawRetentionDays: number; referenceModel: string; includeOutsideBb: boolean; priceOverrides: string; contextWatchTokens?:number; heavyModels?: string; heavyTargetPercent?: number; language?: string; planMultipliers?: string; alertActiveMinutes?: number; alertContextTokens?: number; alertRecipient?: string; alertTarget?: string };
+export type Settings = { rawRetentionDays: number; referenceModel: string; includeOutsideBb: boolean; priceOverrides: string; contextWatchTokens?:number; heavyModels?: string; heavyTargetPercent?: number; language?: string; planMultipliers?: string };
 export type SettingsHandle = { get(): Promise<Settings>; experimental_set(values: Partial<Settings>): Promise<unknown> };
 export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHandle, sdk: PluginBbSdk = bb.sdk, loop?: () => { p99Ms: number; maxMs: number }, watchlistState?: (active:boolean)=>void) {
   const options = async () => {

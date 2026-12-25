@@ -32,6 +32,5 @@ it('prunes raw records on schedule and by RPC while preserving old hourly totals
     await harness.behavior.callRpc('prune',{});
     expect(db.prepare('SELECT key FROM usage_raw').all()).toEqual([{key:'fresh'}]);
     expect(db.prepare('SELECT COUNT(*) AS n FROM usage_hourly').get()).toEqual({n:1});
-    expect((await harness.behavior.callRpc('config.get',{}) as {values:Record<string,unknown>}).values).not.toHaveProperty('rollupRetentionDays');
   } finally {await harness.lifecycle.dispose();}
 });

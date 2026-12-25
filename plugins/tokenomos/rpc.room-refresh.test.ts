@@ -58,7 +58,7 @@ async function world(resources: Res[], o: { pool?: unknown[]; seed?: (db: { prep
     plugins: { experimental_discoverRpc: async () => [...new Set(resources.map(r => r.plugin))].map(pluginId => ({ pluginId })), callRpc: rpc } } as never });
   const db = bb.storage.database(); bb.storage.migrate(db, MIGRATIONS);
   o.seed?.(db);
-  const settings = bb.settings.define({ rawRetentionDays: { type: 'number', default: 30, label: 'Raw' }, rollupRetentionDays: { type: 'number', default: 200, label: 'Rollups' }, referenceModel: { type: 'string', default: 'claude-sonnet-5-5', label: 'Reference' }, includeOutsideBb: { type: 'boolean', default: false, label: 'Outside' }, priceOverrides: { type: 'string', default: '{}', label: 'Overrides' } });
+  const settings = bb.settings.define({ rawRetentionDays: { type: 'number', default: 30, label: 'Raw' }, referenceModel: { type: 'string', default: 'claude-sonnet-5-5', label: 'Reference' }, includeOutsideBb: { type: 'boolean', default: false, label: 'Outside' }, priceOverrides: { type: 'string', default: '{}', label: 'Overrides' } });
   registerRpc(bb, db, settings);
   const get = async (roomFor?: (typeof direct | typeof pooled)[]) => await harness.behavior.callRpc('limits.get', { hostId, ...roomFor && { roomFor } }, asPlugin) as Limits;
   const t: World = { reads, get, forced: () => reads.filter(r => r.refresh).map(r => r.id), close: async () => { await harness.lifecycle.dispose(); vi.useRealTimers(); } };

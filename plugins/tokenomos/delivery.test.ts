@@ -7,7 +7,7 @@ import { registerRpc } from './rpc.js';
 import { registerCli } from './cli.js';
 
 const D=86_400_000, now=Date.parse('2026-12-24T00:00:00Z'), iso=(n:number)=>new Date(n).toISOString();
-const settings={now,rawRetentionDays:30,rollupRetentionDays:200,overrides:{'claude-sonnet-5-5':{input:2}}};
+const settings={now,rawRetentionDays:30,overrides:{'claude-sonnet-5-5':{input:2}}};
 const c={key:'EXA-1',title:'Example',type:'task',closedAt:iso(now-D/2),outcome:'done',statuses:[{status:'todo',from:iso(now-3*D),to:iso(now-2*D)},{status:'planning',from:iso(now-2*D),to:iso(now-D/2)},{status:'done',from:iso(now-D/2),to:null}],sessions:[{threadId:'thr_a',role:'executor',spans:[{from:iso(now-2*D),to:iso(now-D/2)}]}],reviews:[{kind:'plan',verdict:'approve',at:iso(now-2*D)},{kind:'code',verdict:'changes',at:iso(now-D*1.5)}],prs:[{repository:'owner/repo',number:1,url:'https://example.com/1',role:'delivers',state:'merged',mergedAt:iso(now-D/4)},{repository:'owner/repo',number:2,url:'https://example.com/2',role:'delivers',state:'merged',mergedAt:iso(now-D/4)}],gaps:['initial_status_unknown']};
 function fixture() { const db=new Database(':memory:'); for(const sql of MIGRATIONS) db.exec(sql); db.prepare('INSERT INTO cursor(name,value) VALUES (?,?)').run('backfill-progress',JSON.stringify({processedThreads:1,totalThreads:1,done:true,startedAt:now}));
   const insert=db.prepare("INSERT INTO usage_raw(key,ts,thread_id,project_id,provider,model,fresh_in) VALUES (?,?,?,?,?,?,?)");
@@ -81,7 +81,7 @@ describe('delivery economics',()=>{
     expect(r.current.coordination?.usd).toBeNull();expect(r.current.cards[0]).toMatchObject({directCost:{usd:null,partial:true},workMs:null,sessionCount:null});expect(r.current.prs[0].cost.usd).toBeNull();expect(r.current.fullCostCoverage.partial).toBe(true);expect(r.differencesCoverage.partial).toBe(true);
   }finally{db.close();}});
   it('yields to other work while processing a normal set of cards',async()=>{const db=fixture();try {let progressed=false;const cards=Array.from({length:60},(_,i)=>({...c,key:`EXA-${i+1}`}));const source={callRpc:async({method}:{method:string})=>method==='listProjects'?{projects:[project]}:{cards,nextCursor:null}};setImmediate(()=>{progressed=true;});const result=await economics(db,sdk(source),input,settings);expect(progressed).toBe(true);expect(result.current.cards).toHaveLength(60);}finally{db.close();}});
-  it('gives plugin callers and CLI the same result',async()=>{ const fake=createFakePluginHost({pluginId:'tokenomos',sdk:sdk()});const db=fake.bb.storage.database();fake.bb.storage.migrate(db,MIGRATIONS);const configured=fake.bb.settings.define({rawRetentionDays:{type:'number',default:30,label:'Raw'},rollupRetentionDays:{type:'number',default:200,label:'Rollup'},referenceModel:{type:'string',default:'claude-sonnet-5-5',label:'Reference'},includeOutsideBb:{type:'boolean',default:false,label:'Outside'},priceOverrides:{type:'string',default:'{}',label:'Overrides'}});registerCli(fake.bb,registerRpc(fake.bb,db,configured),()=>[]);try {const result=await fake.harness.behavior.callRpc('delivery.economics.v1',input,{experimental_caller:{kind:'plugin',pluginId:'other'}});const cli=await fake.harness.behavior.runCli(['delivery-economics','--project','tracker','--from',input.from,'--to',input.to,'--json']);expect(JSON.parse(cli.stdout)).toEqual(result);const reversed=await fake.harness.behavior.runCli(['delivery-economics','--project','tracker','--from',input.to,'--to',input.from,'--json']);expect(reversed.exitCode).not.toBe(0);}finally{await fake.harness.lifecycle.dispose();} });
+  it('gives plugin callers and CLI the same result',async()=>{ const fake=createFakePluginHost({pluginId:'tokenomos',sdk:sdk()});const db=fake.bb.storage.database();fake.bb.storage.migrate(db,MIGRATIONS);const configured=fake.bb.settings.define({rawRetentionDays:{type:'number',default:30,label:'Raw'},referenceModel:{type:'string',default:'claude-sonnet-5-5',label:'Reference'},includeOutsideBb:{type:'boolean',default:false,label:'Outside'},priceOverrides:{type:'string',default:'{}',label:'Overrides'}});registerCli(fake.bb,registerRpc(fake.bb,db,configured));try {const result=await fake.harness.behavior.callRpc('delivery.economics.v1',input,{experimental_caller:{kind:'plugin',pluginId:'other'}});const cli=await fake.harness.behavior.runCli(['delivery-economics','--project','tracker','--from',input.from,'--to',input.to,'--json']);expect(JSON.parse(cli.stdout)).toEqual(result);const reversed=await fake.harness.behavior.runCli(['delivery-economics','--project','tracker','--from',input.to,'--to',input.from,'--json']);expect(reversed.exitCode).not.toBe(0);}finally{await fake.harness.lifecycle.dispose();} });
 });
 
 it('exports allowlisted rows through the CLI and runs the bundled example', async()=>{
@@ -99,8 +99,8 @@ it('exports allowlisted rows through the CLI and runs the bundled example', asyn
   insert.run('card',now-D*.75,'thr_a','proj_example','claude-code','claude-sonnet-5-5',1_000_000);
   insert.run('coord',now-D*.25,'thr_coord','proj_example','claude-code','unknown-model',1_000_000);
   insert.run('edge',now,'thr_a','proj_example','claude-code','claude-sonnet-5-5',1_000_000);
-  const configured=fake.bb.settings.define({rawRetentionDays:{type:'number',default:30,label:'Raw'},rollupRetentionDays:{type:'number',default:200,label:'Rollup'},referenceModel:{type:'string',default:'claude-sonnet-5-5',label:'Reference'},includeOutsideBb:{type:'boolean',default:false,label:'Outside'},priceOverrides:{type:'string',default:'{}',label:'Overrides'}});
-  registerCli(fake.bb,registerRpc(fake.bb,db,configured),()=>[]);
+  const configured=fake.bb.settings.define({rawRetentionDays:{type:'number',default:30,label:'Raw'},referenceModel:{type:'string',default:'claude-sonnet-5-5',label:'Reference'},includeOutsideBb:{type:'boolean',default:false,label:'Outside'},priceOverrides:{type:'string',default:'{}',label:'Overrides'}});
+  registerCli(fake.bb,registerRpc(fake.bb,db,configured));
   const dir=await mkdtemp(join(tmpdir(),'tokenomos-export-'));const out=join(dir,'export');
   try {
     const args=['delivery-export','--project','tracker','--from',input.from,'--to',input.to,'--out',out];
@@ -162,8 +162,8 @@ it('reports card summaries and includes unknown roles but not sessions without u
 it('page interval is exactly reproducible with the CLI',async()=>{
   const clock=vi.spyOn(Date,'now').mockReturnValue(now);
   const fake=createFakePluginHost({pluginId:'tokenomos',sdk:sdk()});const db=fake.bb.storage.database();fake.bb.storage.migrate(db,MIGRATIONS);
-  const configured=fake.bb.settings.define({rawRetentionDays:{type:'number',default:30,label:'Raw'},rollupRetentionDays:{type:'number',default:200,label:'Rollup'},referenceModel:{type:'string',default:'claude-sonnet-5-5',label:'Reference'},includeOutsideBb:{type:'boolean',default:false,label:'Outside'},priceOverrides:{type:'string',default:'{}',label:'Overrides'}});
-  registerCli(fake.bb,registerRpc(fake.bb,db,configured),()=>[]);
+  const configured=fake.bb.settings.define({rawRetentionDays:{type:'number',default:30,label:'Raw'},referenceModel:{type:'string',default:'claude-sonnet-5-5',label:'Reference'},includeOutsideBb:{type:'boolean',default:false,label:'Outside'},priceOverrides:{type:'string',default:'{}',label:'Overrides'}});
+  registerCli(fake.bb,registerRpc(fake.bb,db,configured));
   // Recording starts before the longest window the page compares with.
   db.prepare("INSERT INTO usage_hourly(hour,provider,model,project_id,thread_id,calls,fresh_in) VALUES (?,?,?,?,?,?,?)").run(now-190*D,'claude-code','claude-sonnet-5-5','proj_other','thr_old',1,1);
   // The task has usage: without any, the page leaves its cost unknown and the CLI keeps zero.
@@ -285,8 +285,8 @@ type Past=Window&{fullCostCoverage:{partial:boolean;reasons:string[]}};
 async function pageAt(moment:number,recorded:number|null,rows:number[],run:(page:(range:string)=>Promise<Page>,series:(range:string,to:string)=>Promise<{periods:Past[]}>)=>Promise<void>) {
   const clock=vi.spyOn(Date,'now').mockReturnValue(moment);
   const fake=createFakePluginHost({pluginId:'tokenomos',sdk:sdk()});const db=fake.bb.storage.database();fake.bb.storage.migrate(db,MIGRATIONS);
-  const configured=fake.bb.settings.define({rawRetentionDays:{type:'number',default:30,label:'Raw'},rollupRetentionDays:{type:'number',default:200,label:'Rollup'},referenceModel:{type:'string',default:'claude-sonnet-5-5',label:'Reference'},includeOutsideBb:{type:'boolean',default:false,label:'Outside'},priceOverrides:{type:'string',default:'{}',label:'Overrides'}});
-  registerCli(fake.bb,registerRpc(fake.bb,db,configured),()=>[]);
+  const configured=fake.bb.settings.define({rawRetentionDays:{type:'number',default:30,label:'Raw'},referenceModel:{type:'string',default:'claude-sonnet-5-5',label:'Reference'},includeOutsideBb:{type:'boolean',default:false,label:'Outside'},priceOverrides:{type:'string',default:'{}',label:'Overrides'}});
+  registerCli(fake.bb,registerRpc(fake.bb,db,configured));
   db.prepare('INSERT INTO cursor(name,value) VALUES (?,?)').run('backfill-progress',JSON.stringify({done:true,processedThreads:1,totalThreads:1,startedAt:moment}));
   if(recorded!==null) db.prepare("INSERT INTO usage_hourly(hour,provider,model,project_id,thread_id,calls,fresh_in) VALUES (?,?,?,?,?,?,?)").run(recorded,'claude-code','claude-sonnet-5-5','proj_other','thr_old',1,1);
   const insert=db.prepare('INSERT INTO usage_raw(key,ts,thread_id,project_id,provider,model,fresh_in) VALUES (?,?,?,?,?,?,?)');
@@ -564,8 +564,8 @@ it('gives the page, the command and the export the same losses and models from t
       const cards=[card('EXA-1','canceled',now-D,[['thr_c','executor',now-4*D,now-D]]),...spent?[card('EXA-2',null,0,[['thr_f','executor',now-4*D,null]])]:[]];
       const fake=createFakePluginHost({pluginId:'tokenomos',sdk:bbWith(cards,{failed:{thr_f:now-D}})});const db=fake.bb.storage.database();fake.bb.storage.migrate(db,MIGRATIONS);
       const {use}=fill(db,now-3*D); if(spent) { use('thr_c',now-2*D); use('thr_f',now-2*D); }
-      const configured=fake.bb.settings.define({rawRetentionDays:{type:'number',default:30,label:'Raw'},rollupRetentionDays:{type:'number',default:200,label:'Rollup'},referenceModel:{type:'string',default:A,label:'Reference'},includeOutsideBb:{type:'boolean',default:false,label:'Outside'},priceOverrides:{type:'string',default:'{}',label:'Overrides'}});
-      registerCli(fake.bb,registerRpc(fake.bb,db,configured),()=>[]);
+      const configured=fake.bb.settings.define({rawRetentionDays:{type:'number',default:30,label:'Raw'},referenceModel:{type:'string',default:A,label:'Reference'},includeOutsideBb:{type:'boolean',default:false,label:'Outside'},priceOverrides:{type:'string',default:'{}',label:'Overrides'}});
+      registerCli(fake.bb,registerRpc(fake.bb,db,configured));
       try {
         const page=await fake.harness.behavior.callRpc('delivery.page',{projectId:'tracker',range:'week'}) as {current:{from:string;to:string;losses:{canceled:{cards:number;cost:{usd:number|null;partial:boolean}};failed:{cost:{partial:boolean}}};models:unknown[]}};
         const {from,to,losses,models}=page.current, window=['--project','tracker','--from',from,'--to',to];
@@ -636,8 +636,8 @@ it('prints each period under its own heading, with the comparison caveat above t
     const cards=[card('EXA-1','canceled',now-D,[['thr_now','executor',now-4*D,now-D]]),card('EXA-2','canceled',now-9*D,[['thr_before','executor',now-12*D,now-9*D]])];
     const fake=createFakePluginHost({pluginId:'tokenomos',sdk:bbWith(cards)});const db=fake.bb.storage.database();fake.bb.storage.migrate(db,MIGRATIONS);
     const {use}=fill(db,now-100*D); use('thr_now',now-2*D); use('thr_before',now-10*D,A,3_000_000);
-    const configured=fake.bb.settings.define({rawRetentionDays:{type:'number',default:30,label:'Raw'},rollupRetentionDays:{type:'number',default:200,label:'Rollup'},referenceModel:{type:'string',default:A,label:'Reference'},includeOutsideBb:{type:'boolean',default:false,label:'Outside'},priceOverrides:{type:'string',default:'{}',label:'Overrides'}});
-    registerCli(fake.bb,registerRpc(fake.bb,db,configured),()=>[]);
+    const configured=fake.bb.settings.define({rawRetentionDays:{type:'number',default:30,label:'Raw'},referenceModel:{type:'string',default:A,label:'Reference'},includeOutsideBb:{type:'boolean',default:false,label:'Outside'},priceOverrides:{type:'string',default:'{}',label:'Overrides'}});
+    registerCli(fake.bb,registerRpc(fake.bb,db,configured));
     try {
       const window=['--project','tracker','--from',iso(now-7*D),'--to',iso(now)];
       const {current,previous}=JSON.parse((await fake.harness.behavior.runCli(['delivery-economics',...window,'--json'])).stdout);
@@ -807,8 +807,8 @@ it('gives the page, the CLI and the export the same waits and PR path',async()=>
   const calls:string[]=[];
   const source=history([card],i=>{calls.push(i.repository);return answer(i.refs,ref=>built(ref));});
   const fake=createFakePluginHost({pluginId:'tokenomos',sdk:source});const db=fake.bb.storage.database();fake.bb.storage.migrate(db,MIGRATIONS);
-  const configured=fake.bb.settings.define({rawRetentionDays:{type:'number',default:30,label:'Raw'},rollupRetentionDays:{type:'number',default:200,label:'Rollup'},referenceModel:{type:'string',default:'claude-sonnet-5-5',label:'Reference'},includeOutsideBb:{type:'boolean',default:false,label:'Outside'},priceOverrides:{type:'string',default:'{}',label:'Overrides'}});
-  registerCli(fake.bb,registerRpc(fake.bb,db,configured),()=>[]);
+  const configured=fake.bb.settings.define({rawRetentionDays:{type:'number',default:30,label:'Raw'},referenceModel:{type:'string',default:'claude-sonnet-5-5',label:'Reference'},includeOutsideBb:{type:'boolean',default:false,label:'Outside'},priceOverrides:{type:'string',default:'{}',label:'Overrides'}});
+  registerCli(fake.bb,registerRpc(fake.bb,db,configured));
   db.prepare("INSERT INTO usage_hourly(hour,provider,model,project_id,thread_id,calls,fresh_in) VALUES (?,?,?,?,?,?,?)").run(now-190*D,'claude-code','claude-sonnet-5-5','proj_other','thr_old',1,1);
   db.prepare('INSERT INTO turns(thread_id,turn_id,started_at,completed_at) VALUES (?,?,?,?)').run('thr_a','t',at(0),at(40));
   // Without any usage the page leaves a task's cost unknown and the CLI keeps zero.
@@ -847,8 +847,8 @@ it.each([
   const card=task('EXA-1',100,[['thr_a',-20,100]],{statuses:[{status:'todo',from:iso(at(-5000)),to:iso(at(-4000))},{status:'planning',from:iso(at(-20)),to:iso(at(100))},{status:'done',from:iso(at(100)),to:null}],pauses:[pause('owner_question',60,80)]});
   const source=history([card]);
   const fake=createFakePluginHost({pluginId:'tokenomos',sdk:source});const db=fake.bb.storage.database();fake.bb.storage.migrate(db,MIGRATIONS);
-  const configured=fake.bb.settings.define({rawRetentionDays:{type:'number',default:30,label:'Raw'},rollupRetentionDays:{type:'number',default:200,label:'Rollup'},referenceModel:{type:'string',default:'claude-sonnet-5-5',label:'Reference'},includeOutsideBb:{type:'boolean',default:false,label:'Outside'},priceOverrides:{type:'string',default:'{}',label:'Overrides'}});
-  registerCli(fake.bb,registerRpc(fake.bb,db,configured),()=>[]);
+  const configured=fake.bb.settings.define({rawRetentionDays:{type:'number',default:30,label:'Raw'},referenceModel:{type:'string',default:'claude-sonnet-5-5',label:'Reference'},includeOutsideBb:{type:'boolean',default:false,label:'Outside'},priceOverrides:{type:'string',default:'{}',label:'Overrides'}});
+  registerCli(fake.bb,registerRpc(fake.bb,db,configured));
   db.prepare("INSERT INTO usage_hourly(hour,provider,model,project_id,thread_id,calls,fresh_in) VALUES (?,?,?,?,?,?,?)").run(base,'claude-code','claude-sonnet-5-5','proj_other','thr_old',1,1);
   db.prepare('INSERT INTO usage_raw(key,ts,thread_id,project_id,provider,model,fresh_in) VALUES (?,?,?,?,?,?,?)').run('task',at(1),'thr_a','proj_example','claude-code','claude-sonnet-5-5',1_000_000);
   db.prepare('INSERT INTO turns(thread_id,turn_id,started_at,completed_at) VALUES (?,?,?,?)').run('thr_a','t',at(turn[0]),at(turn[1]));

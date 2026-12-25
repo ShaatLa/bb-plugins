@@ -9,8 +9,8 @@ import { roomV2ResultSchema, roomV2Schema, type limitsGetSchema, type preferredS
 function setup() {
     const { bb,harness }=createFakePluginHost({ pluginId:'tokenomos',sdk:{ projects:{ list: async () => [] } } });
   const db=bb.storage.database(); bb.storage.migrate(db,MIGRATIONS);
-  const settings=bb.settings.define({ rawRetentionDays:{ type:'number',default:30,label:'Raw' }, rollupRetentionDays:{ type:'number',default:200,label:'Rollups' }, referenceModel:{ type:'string',default:'claude-sonnet-5-5',label:'Reference' }, includeOutsideBb:{ type:'boolean',default:false,label:'Outside' }, priceOverrides:{ type:'string',default:'{}',label:'Overrides' } });
-  const handlers=registerRpc(bb,db,settings); registerCli(bb,handlers,()=>[]);
+  const settings=bb.settings.define({ rawRetentionDays:{ type:'number',default:30,label:'Raw' }, referenceModel:{ type:'string',default:'claude-sonnet-5-5',label:'Reference' }, includeOutsideBb:{ type:'boolean',default:false,label:'Outside' }, priceOverrides:{ type:'string',default:'{}',label:'Overrides' } });
+  const handlers=registerRpc(bb,db,settings); registerCli(bb,handlers);
   return { bb,harness,db,settings };
 }
 describe('RPC and CLI', () => {
@@ -60,8 +60,8 @@ describe('RPC and CLI', () => {
     const { bb,harness }=createFakePluginHost({ pluginId:'tokenomos',sdk:{ projects:{ list: async () => [] },
       plugins:{ experimental_discoverRpc: async () => [{ pluginId:'provider-claude-code' }],callRpc: rpc } } as never });
     const db=bb.storage.database(); bb.storage.migrate(db,MIGRATIONS);
-    const settings=bb.settings.define({ rawRetentionDays:{ type:'number',default:30,label:'Raw' },rollupRetentionDays:{ type:'number',default:200,label:'Rollups' },referenceModel:{ type:'string',default:'claude-sonnet-5-5',label:'Reference' },includeOutsideBb:{ type:'boolean',default:false,label:'Outside' },priceOverrides:{ type:'string',default:'{}',label:'Overrides' },heavyTargetPercent:{ type:'number',default:50,label:'Target' } });
-    registerCli(bb,registerRpc(bb,db,settings),()=>[]);
+    const settings=bb.settings.define({ rawRetentionDays:{ type:'number',default:30,label:'Raw' },referenceModel:{ type:'string',default:'claude-sonnet-5-5',label:'Reference' },includeOutsideBb:{ type:'boolean',default:false,label:'Outside' },priceOverrides:{ type:'string',default:'{}',label:'Overrides' },heavyTargetPercent:{ type:'number',default:50,label:'Target' } });
+    registerCli(bb,registerRpc(bb,db,settings));
     try {
       const r=await harness.behavior.callRpc('limits',{}) as { heavyModels:string[];accounts:{ windows:{ elapsedShare:number;runsOutAt:number|null;usage:unknown }[] }[] };
       expect(r.heavyModels).toContain('opus');
@@ -98,7 +98,7 @@ describe('RPC and CLI', () => {
     const { bb,harness }=createFakePluginHost({ pluginId:'tokenomos',sdk:{ projects:{ list: async () => [] },
       providers:{ list: async () => Object.keys(models).map(id => ({ id })),models: async ({ providerId }: { providerId:string }) => ({ models:models[providerId]!.map(model => ({ model,displayName:model.toUpperCase() })),modelLoadError:null }) } } as never });
     const db=bb.storage.database(); bb.storage.migrate(db,MIGRATIONS);
-    const settings=bb.settings.define({ rawRetentionDays:{ type:'number',default:30,label:'Raw' },rollupRetentionDays:{ type:'number',default:200,label:'Rollups' },referenceModel:{ type:'string',default:'claude-sonnet-5-5',label:'Reference' },includeOutsideBb:{ type:'boolean',default:false,label:'Outside' },priceOverrides:{ type:'string',default:'{}',label:'Overrides' } });
+    const settings=bb.settings.define({ rawRetentionDays:{ type:'number',default:30,label:'Raw' },referenceModel:{ type:'string',default:'claude-sonnet-5-5',label:'Reference' },includeOutsideBb:{ type:'boolean',default:false,label:'Outside' },priceOverrides:{ type:'string',default:'{}',label:'Overrides' } });
     registerRpc(bb,db,settings);
     try {
       const r=await harness.behavior.callRpc('config.options',{}) as { referenceModels:{ model:string;provider:string|null }[] };
@@ -136,7 +136,7 @@ describe('RPC and CLI', () => {
     // A window whose reset has passed belongs to a period that is over: dropped, not shown with old numbers.
     const over={ id:'w',label:'5h',kind:'session',usedPercent:80,resetsAt:1000,model:null };
     db.prepare("INSERT INTO cursor(name,value) VALUES ('limits-last',?)").run(JSON.stringify({ at:1,accounts:[{ ...account,windows:[over] }] }));
-    const settings=bb.settings.define({ rawRetentionDays:{ type:'number',default:30,label:'Raw' },rollupRetentionDays:{ type:'number',default:200,label:'Rollups' },referenceModel:{ type:'string',default:'claude-sonnet-5-5',label:'Reference' },includeOutsideBb:{ type:'boolean',default:false,label:'Outside' },priceOverrides:{ type:'string',default:'{}',label:'Overrides' } });
+    const settings=bb.settings.define({ rawRetentionDays:{ type:'number',default:30,label:'Raw' },referenceModel:{ type:'string',default:'claude-sonnet-5-5',label:'Reference' },includeOutsideBb:{ type:'boolean',default:false,label:'Outside' },priceOverrides:{ type:'string',default:'{}',label:'Overrides' } });
     registerRpc(bb,db,settings);
     try { expect((await harness.behavior.callRpc('limits',{}) as { accounts:unknown[] }).accounts).toEqual([{ ...account,message:'reset, no fresh report yet',stale:true,sizeAlert:null }]); }
     finally { await harness.lifecycle.dispose(); }
@@ -290,8 +290,8 @@ describe('public limits.get', () => {
       plugins:{ experimental_discoverRpc: async () => o.none ? [] : [{ pluginId:'account-pool' },{ pluginId:'provider-claude-code' }],callRpc: rpc } } as never });
     const db=bb.storage.database(); bb.storage.migrate(db,MIGRATIONS);
     if (o.seedLast) db.prepare("INSERT INTO cursor(name,value) VALUES ('limits-last',?)").run(JSON.stringify(o.seedLast));
-    const settings=bb.settings.define({ rawRetentionDays:{ type:'number',default:30,label:'Raw' },rollupRetentionDays:{ type:'number',default:200,label:'Rollups' },referenceModel:{ type:'string',default:'claude-sonnet-5-5',label:'Reference' },includeOutsideBb:{ type:'boolean',default:o.outside ?? false,label:'Outside' },priceOverrides:{ type:'string',default:'{}',label:'Overrides' } });
-    registerCli(bb,registerRpc(bb,db,settings),()=>[]);
+    const settings=bb.settings.define({ rawRetentionDays:{ type:'number',default:30,label:'Raw' },referenceModel:{ type:'string',default:'claude-sonnet-5-5',label:'Reference' },includeOutsideBb:{ type:'boolean',default:o.outside ?? false,label:'Outside' },priceOverrides:{ type:'string',default:'{}',label:'Overrides' } });
+    registerCli(bb,registerRpc(bb,db,settings));
     const get=async (input:{ hostId?:string; roomFor?: (typeof direct | typeof pooled)[] }={}) => await harness.behavior.callRpc('limits.get',input,asPlugin) as z.infer<typeof limitsGetSchema>;
     const room=async (candidates:unknown[],host=hostId) => await harness.behavior.callRpc('limits.room.v2',{ hostId:host,candidates },asPlugin) as z.infer<typeof roomV2Schema>;
     const preferred=async (input:{ hostId?:string }={}) => await harness.behavior.callRpc('limits.preferred.v1',input,asPlugin) as z.infer<typeof preferredSchema>;

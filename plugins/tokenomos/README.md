@@ -45,14 +45,10 @@ The "Tokenomos" section in BB settings shows them in groups (General, Provider l
 | --- | --- | --- | --- |
 | Language | `en` | `en` (English), `ru` (Russian) | Interface language for the page and settings section; numbers, dates, and times are formatted according to the selected language. The labels for the settings themselves in BB are predefined and do not switch: they are always in English. |
 | Default chart grouping | `provider` | `provider`, `model` | What the page opens with when the link names no grouping; the toggle above the chart still switches it. |
-| Keep raw records, days | 30 | 7–60 | Retention period for line-level records. Hourly aggregates are kept longer. |
+| Keep raw records, days | 30 | 7–60 | Retention period for line-level records. Hourly aggregates are kept indefinitely. |
 | Reference model for cost savings | `claude-sonnet-5-6` | any model in the price table; the picker lists the priced models bb's providers offer, asked afresh each time the settings open; when they cannot be reached, the last list they gave, or a built-in list before the first answer | Model whose prices are used to calculate the savings of local models. |
 | Track usage outside BB | off | on / off | Claude Code and Codex sessions in the same directories that are not linked to any BB thread go into a separate "Outside BB" group. Directories are scanned every 5 minutes. These entries are not included in thread totals. |
 | Watchlist context threshold | 300000 | 50000–1000000 | Threads with high current context and calls within the last hour. |
-| Alert: turn running, minutes | 90 | 0–1440 | A session whose current turn has run this long raises the [alert](#long-running-session-alert). `0` turns this criterion off. |
-| Alert: context, tokens | 400000 | 0–2000000 | A session whose current context is at least this large raises the alert. `0` turns this criterion off. |
-| Alert recipient | `owner` | `owner`, `off` | The "Notify about long sessions" switch: on is `owner`, off is `off`, which only journals the signals. Who is told when it is on: `alertTarget`. |
-| Alert target | `owner` | `owner`, `manager` | "Who to tell": the owner (push notification) or the manager of the long session's project (a queued message to its session). |
 | Pool subscriptions of one provider (experimental) | on | on / off | Two or more subscriptions of one provider show as one pool in the limits section and the sidebar widget: what is left in all of them (capacity estimated from the provider's spend per 1% of each window), whether it lasts until the next reset, and which subscription to spend first. Each subscription opens under the pool; in the widget, an unfolded pool shows only its subscriptions. Display only. |
 | Plan sizes for the pool | empty | `plan=multiplier` pairs | Plan sizes for providers that do not report one (`plan.multiplier` in provider-usage), such as `pro=20, plus=1`; the plan id is the subscription's plan in lower case. With a size for every subscription of a provider, the pool weighs them by size; otherwise their capacity is estimated from spend. |
 | Heavy model target, % | 50 | 0–100 | Ceiling for the heavy-model share of a limit window's API-equivalent cost: above it the share turns orange and the hints name the target. `0` turns the target off; the share is still shown. |
@@ -60,17 +56,6 @@ The "Tokenomos" section in BB settings shows them in groups (General, Provider l
 | Custom prices ($/MTok, JSON) | `{}` | JSON object; values are validated against the schema | Override model rates (`input`, `output`, `cacheRead`, `cacheWriteShort`, `cacheWriteLong`, $/MTok). Only changes the rates and applies to the entire history at once. |
 
 Additionally, the settings section shows the status of each source, disk volume, and row count, a **Clear old data** button, and a versioned price table. Background cleanup runs daily at 04:17 according to the BB schedule.
-
-## Long-running session alert
-
-Once a minute Tokenomos checks the unarchived sessions, hidden ones included. A session that works too long or carries too large a context sends one notification with a link to the thread, the reason, the value and the limit: to the owner as a push notification through the Push notifications plugin, or to the project manager (`alertTarget`). Nothing is done to the session.
-
-- **Turn running.** The current turn of an active session has run at least the set minutes. Time the session waits for your answer or approval is not counted (to the precision of one check). It does not depend on usage records, so a turn hanging on a long command is seen.
-- **Context.** The current context is at least the set tokens, for a session that is active or had a call in the last 15 minutes. An idle old session with a large context raises nothing.
-- **One notification per episode.** An episode lasts while a session holds any reason: the turn still running, or the context not yet compacted or cleared. A reason that starts during a reported episode is journaled and not sent. So a session already reported for its context does not notify again for a long turn until it is compacted.
-- **Project manager.** With `alertTarget` `manager`, the manager set in Work Board for the session's project gets a message (in English) that queues behind its current turn. The owner gets the push instead when the project has no manager, the manager is archived or deleted, Work Board cannot be reached, bb rejects the message, or the long session is the manager's.
-- **Delivery.** A notification that reaches no channel is retried every minute with the reasons that hold then; if they all end first, the signal stays in the journal as not delivered. A message to the manager whose outcome is unknown is not sent again and stays in the journal as `unconfirmed`.
-- **Journal.** Every signal is kept with its reason, the outcome of its delivery and who was told, as long as the hourly aggregates: `bb tokenomos alerts`.
 
 ## Integrations with Work Board and Agent Hub
 
@@ -254,14 +239,12 @@ bb tokenomos status [--json]
 bb tokenomos summary [--range day|week|month|3m] [--json]
 bb tokenomos limits [--json]
 bb tokenomos preferred [--host <id>] [--json]
-bb tokenomos alerts [--limit N] [--json]
 ```
 
 - `status` — sources (id, number of rows, status `ok` / `degraded` / `no-data`, last import time), number of failed threads, and disk usage.
 - `summary` — results by provider and model for the selected range; defaults to `week`. Without `--json`, it outputs a summary and breakdown string; with `--json`, it returns a `{ providers, models }` object. Other members appear as indented lines (bounded in text) and in full in JSON.
 - `limits` — provider limit windows with pace, forecast, ~$ per 1% and the heavy-model share of cost; for a coordinating agent that distributes work across providers.
 - `preferred` — the provider to prefer now on this machine (or `--host`), then every provider it sees ranked with its state; see `limits.preferred.v1`.
-- `alerts` — the journal of the long-running session alert, newest first (20 records by default): time, thread, reason, value, limit, the outcome of the delivery and who was told.
 
 ## Privacy
 

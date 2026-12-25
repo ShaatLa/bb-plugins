@@ -59,7 +59,7 @@ async function world(resources: Res[], o: { sizes?: string; pool?: unknown[]; st
       return [...new Set(resources.map(r => r.plugin))].map(pluginId => ({ pluginId }));
     }, callRpc: rpc } } as never });
   const db = bb.storage.database(); bb.storage.migrate(db, MIGRATIONS);
-  const settings = bb.settings.define({ rawRetentionDays: { type: 'number', default: 30, label: 'Raw' }, rollupRetentionDays: { type: 'number', default: 200, label: 'Rollups' }, referenceModel: { type: 'string', default: 'claude-sonnet-5-5', label: 'Reference' }, includeOutsideBb: { type: 'boolean', default: o.outside ?? false, label: 'Outside' }, priceOverrides: { type: 'string', default: '{}', label: 'Overrides' }, planMultipliers: { type: 'string', default: o.sizes ?? 'pro=5', label: 'Sizes' } });
+  const settings = bb.settings.define({ rawRetentionDays: { type: 'number', default: 30, label: 'Raw' }, referenceModel: { type: 'string', default: 'claude-sonnet-5-5', label: 'Reference' }, includeOutsideBb: { type: 'boolean', default: o.outside ?? false, label: 'Outside' }, priceOverrides: { type: 'string', default: '{}', label: 'Overrides' }, planMultipliers: { type: 'string', default: o.sizes ?? 'pro=5', label: 'Sizes' } });
   registerRpc(bb, db, settings);
   close.push(async () => { await harness.lifecycle.dispose(); vi.useRealTimers(); });
   /** Starts a call and lets the fake time of the targeted reads' budget pass. */

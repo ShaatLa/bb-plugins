@@ -17,7 +17,7 @@ type Value = string | number | boolean;
 const GROUPS = [
   { id: "general", keys: ["language", "defaultGrouping"] },
   { id: "limits", keys: ["heavyTargetPercent", "heavyModels"] },
-  { id: "longSessions", keys: ["contextWatchTokens", "alertRecipient", "alertTarget", "alertContextTokens", "alertActiveMinutes"] },
+  { id: "longSessions", keys: ["contextWatchTokens"] },
   { id: "savings", keys: ["referenceModel", "priceOverrides"] },
   { id: "data", keys: ["includeOutsideBb", "rawRetentionDays"] },
 ] as const satisfies readonly { id: string; keys: readonly SettingKey[] }[];
@@ -40,12 +40,9 @@ function Field({ k, value, save, options }: { k: SettingKey; value: Value | unde
   };
   let control;
   if (def.type === "boolean") control = <Switch aria-label={label} checked={Boolean(shown)} onCheckedChange={(v) => void save(k, v)} />;
-  // The on/off switch, stored as `owner` or `off`; `alertTarget` says who is told.
-  else if (k === "alertRecipient") control = <Switch aria-label={label} checked={shown === "owner"} onCheckedChange={(v) => void save(k, v ? "owner" : "off")} />;
   else if (options || def.type === "select") {
     // Option names follow the interface language where we have them; otherwise the declared labels.
     const labels: Record<string, string> = k === "defaultGrouping" ? { provider: t("by.provider"), model: t("by.model") }
-      : k === "alertTarget" ? { owner: t("cfg.alertTarget.owner"), manager: t("cfg.alertTarget.manager") }
       : "experimental_optionLabels" in def ? def.experimental_optionLabels : {};
     const list: Option[] = options ?? ("options" in def ? def.options.map((o) => ({ value: o, label: labels[o] ?? o })) : []);
     // The saved value stays selectable even when the current list no longer offers it.

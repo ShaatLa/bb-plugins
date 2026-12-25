@@ -580,16 +580,13 @@ describe.each(LANGS)("settings (%s)", (lang) => {
     const threshold = slot.getByLabelText(lang === "en" ? "Show in Watchlist from, tokens" : "Показывать в списке «Под наблюдением» от, токенов");
     fireEvent.change(threshold, { target: { value: "400000" } });
     fireEvent.blur(threshold);
-    const minutes = slot.getByLabelText(lang === "en" ? "Notify when a turn runs longer than, minutes" : "Уведомлять, если ход идёт дольше, минут");
-    fireEvent.change(minutes, { target: { value: "45" } });
-    fireEvent.blur(minutes);
     await waitFor(() => expect(slot.inspection.rpcCalls.filter((c) => c.method === "config.set").map((c) => c.input)).toEqual([
-      { key: "includeOutsideBb", value: true }, { key: "contextWatchTokens", value: 400000 }, { key: "alertActiveMinutes", value: 45 },
+      { key: "includeOutsideBb", value: true }, { key: "contextWatchTokens", value: 400000 },
     ]));
     native.remove();
   });
 
-  it.each(lang === "en" ? ["Notify when a turn runs longer than, minutes", "Notify at a context of, tokens", "Heavy model target, %"] : ["Уведомлять, если ход идёт дольше, минут", "Уведомлять при контексте от, токенов", "Цель для тяжёлых моделей, %"])("keeps the saved value when %s is cleared, and saves an explicit 0", async (label) => {
+  it.each(lang === "en" ? ["Heavy model target, %"] : ["Цель для тяжёлых моделей, %"])("keeps the saved value when %s is cleared, and saves an explicit 0", async (label) => {
     const app = await loadPluginApp(() => import("./app"));
     const slot = renderSlot(app.settingsSections![0]!, {}, {
       settings: settingsFor(lang),
@@ -604,31 +601,6 @@ describe.each(LANGS)("settings (%s)", (lang) => {
     fireEvent.change(field, { target: { value: "0" } });
     fireEvent.blur(field);
     await waitFor(() => expect(writes()).toEqual([0]));
-  });
-
-  it.each([["owner", "true", "off"], ["off", "false", "owner"]])("shows the notification switch for %s and saves the other value", async (saved, checked, next) => {
-    const app = await loadPluginApp(() => import("./app"));
-    const slot = renderSlot(app.settingsSections![0]!, {}, {
-      settings: { ...settingsFor(lang), alertRecipient: saved },
-      rpc: { "config.set": () => ({ ok: true }), status: () => ({ sources: [], degradedThreads: 0, disk: { bytes: 0, pages: 0, freePages: 0, rows: {} } }), prices: () => ({ version: "v1", entries: [] }) },
-    });
-    const toggle = await slot.findByRole("switch", { name: lang === "en" ? "Notify about long sessions" : "Уведомлять о долгих сессиях" });
-    expect(toggle.getAttribute("aria-checked")).toBe(checked);
-    fireEvent.click(toggle);
-    await waitFor(() => expect(slot.inspection.rpcCalls.filter((c) => c.method === "config.set").map((c) => c.input)).toEqual([{ key: "alertRecipient", value: next }]));
-  });
-
-  it("saves who to tell on its own", async () => {
-    const app = await loadPluginApp(() => import("./app"));
-    const slot = renderSlot(app.settingsSections![0]!, {}, {
-      settings: settingsFor(lang),
-      rpc: { "config.set": () => ({ ok: true }), status: () => ({ sources: [], degradedThreads: 0, disk: { bytes: 0, pages: 0, freePages: 0, rows: {} } }), prices: () => ({ version: "v1", entries: [] }) },
-    });
-    const select = await slot.findByRole("combobox", { name: lang === "en" ? "Who to tell" : "Кому сообщать" });
-    expect(select.textContent).toBe(lang === "en" ? "Owner" : "Владельцу");
-    fireEvent.keyDown(select, { key: "ArrowDown" });
-    fireEvent.keyDown(await slot.findByRole("option", { name: lang === "en" ? "Project manager" : "Менеджеру проекта" }), { key: "Enter" });
-    await waitFor(() => expect(slot.inspection.rpcCalls.filter((c) => c.method === "config.set").map((c) => c.input)).toEqual([{ key: "alertTarget", value: "manager" }]));
   });
 
   it("renders sources and saves or resets a price override", async () => {

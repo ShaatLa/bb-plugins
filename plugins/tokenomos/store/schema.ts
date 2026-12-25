@@ -240,4 +240,9 @@ export const MIGRATIONS: string[] = [
   `CREATE TABLE alert_log(id INTEGER PRIMARY KEY,episode_id INTEGER NOT NULL,at INTEGER NOT NULL,thread_id TEXT NOT NULL,title TEXT NOT NULL DEFAULT '',criterion TEXT NOT NULL,value INTEGER NOT NULL,threshold INTEGER NOT NULL,in_push INTEGER NOT NULL DEFAULT 0,carried_at INTEGER NOT NULL DEFAULT 0) STRICT`,
   `CREATE INDEX alert_log_at ON alert_log(at)`,
   `CREATE INDEX alert_log_episode ON alert_log(episode_id)`,
+  // The long-running session alert was removed, with its journal.
+  `DROP TABLE alert_latch`,
+  `DROP TABLE alert_episode`,
+  `DROP TABLE alert_wait`,
+  `DROP TABLE alert_log`,
 ];

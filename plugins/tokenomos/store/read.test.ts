@@ -165,7 +165,7 @@ describe('shiftWindow', () => {
 });
 
 describe('costs.sum with spans', () => {
-  const o = { overrides, now, rawRetentionDays: 30, rollupRetentionDays: 200 };
+  const o = { overrides, now, rawRetentionDays: 30 };
   const fresh = (r: ReturnType<typeof costSumSpans>) => r.cost.tokens.freshIn;
   it('counts only calls inside the spans, each once across overlapping spans', () => {
     note('a');

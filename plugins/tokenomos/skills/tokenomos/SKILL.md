@@ -1,6 +1,6 @@
 ---
 name: tokenomos
-description: Read token usage and API-equivalent cost of BB threads (spend by provider and model, savings estimates, provider limit pace and heavy-model share) with the tokenomos CLI, explain the long-running session alert and read its journal, and call the costs.sum, costs.threads, limits.get, limits.room.v2, limits.preferred.v1 and limits.forecast.v1 RPCs from other plugins.
+description: Read token usage and API-equivalent cost of BB threads (spend by provider and model, savings estimates, provider limit pace and heavy-model share) with the tokenomos CLI, and call the costs.sum, costs.threads, limits.get, limits.room.v2, limits.preferred.v1 and limits.forecast.v1 RPCs from other plugins.
 ---
 
 # Tokenomos
@@ -12,7 +12,6 @@ Tokenomos counts tokens and API-equivalent spend across BB threads: what the sam
 - The user asks what a period cost, which model used their limit, or what compaction or local models saved: run `bb tokenomos summary`.
 - You coordinate work across providers, or the user asks whether a limit will last or whether heavy models are overused: run `bb tokenomos limits`. To pick the provider for new work now, run `bb tokenomos preferred`.
 - Numbers look wrong or stale, or you need to know which source covers a thread: run `bb tokenomos status`.
-- The user got a long-running session notification, or asks which sessions ran too long or why one was or was not signaled: run `bb tokenomos alerts`.
 - Another plugin needs the cost of some threads: call `costs.sum` or `costs.threads`.
 
 ## CLI
@@ -23,7 +22,6 @@ bb tokenomos status [--json]
 bb tokenomos summary [--range day|week|month|3m] [--json]
 bb tokenomos limits [--json]
 bb tokenomos preferred [--host <id>] [--json]
-bb tokenomos alerts [--limit <n>] [--json]
 ```
 
 `status` (plain output):
@@ -52,12 +50,6 @@ bb tokenomos alerts [--limit <n>] [--json]
 `preferred` (plain output): `Preferred: <providerId> (<route>, score <n>)` or `Preferred: none, no provider has confirmed room now.`, then one line per provider in rank order with its state (`ready, score <n>, valid until <time>`, `exhausted, room again <time>` or `unknown (<reasonCode>)`). `--json` is the `limits.preferred.v1` answer.
 
 Cost shape everywhere: `{ usd: number | null, tokens: { freshIn, cacheRead, cacheWrite, output }, estimated: boolean, partial: boolean }`.
-
-## Long-running session alert
-
-Once a minute Tokenomos sends one notification about a session whose current turn has run too long (setting `alertActiveMinutes`, default 90; owner waits are not counted) or whose context is too large (`alertContextTokens`, default 400000; an active session or one called in the last 15 minutes). `0` turns a criterion off; `alertRecipient` `off` journals without sending. `alertTarget` says who is told: `owner` (default, a push notification) or `manager`, the manager set in Work Board for the session's project (a queued message to its session). The owner is told instead when there is no reachable manager, the message is rejected or the long session is the manager's. It takes no action on the session. One session gives one notification while it holds any reason; later reasons are only journaled.
-
-`alerts` (plain output, newest first, `--limit` 1–1000, default 20): `<time> UTC  <threadId>  <title>: turn running <min> min (limit <min>)` or `context <tokens> tokens (limit <tokens>)`, then `; push <pending|sent|failed|off>` (`message` in place of `push` for a manager), for `sent` and `unconfirmed` `to <owner|manager>`, and for `sent` whether this reason was in the notification. `unconfirmed` is a manager message whose outcome is unknown; it is not sent again. `No alerts yet.` when empty. `--json`: an array of `{ at, threadId, title, criterion: "duration"|"context", value, threshold, inPush, episodeId, delivery, recipient, sentTitle, sentBody, error, deliveredAt }`.
 
 ## Public RPCs (plugin id `tokenomos`)
 

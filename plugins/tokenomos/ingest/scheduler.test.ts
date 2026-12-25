@@ -10,7 +10,7 @@ import type { UsageRow } from '../contract';
 vi.mock('node:timers/promises', () => ({ setImmediate: vi.fn(async (_value?: unknown, options?: { signal?: AbortSignal }) => { options?.signal?.throwIfAborted(); }) }));
 
 const row = (o: Partial<UsageRow> = {}): UsageRow => ({key:'r',ts:1_000_000,threadId:'t',projectId:'p',provider:'claude-code',model:'claude-sonnet-5-5',tier:'standard',tierRaw:'',promptTokens:100,band:0,conv:'',freshIn:100,cacheRead:0,cacheWriteShort:0,cacheWriteLong:0,output:0,reasoning:0,turnId:null,source:'claude-file',flags:0,...o});
-const settingsValue = {rawRetentionDays:30,rollupRetentionDays:200,referenceModel:'claude-sonnet-5-5',priceOverrides:'{}',includeOutsideBb:false};
+const settingsValue = {rawRetentionDays:30,referenceModel:'claude-sonnet-5-5',priceOverrides:'{}',includeOutsideBb:false};
 let dispose: (()=>Promise<void>) | undefined;
 beforeEach(()=> {vi.useFakeTimers();vi.setSystemTime(1_000_000);});
 afterEach(async()=> {await dispose?.();dispose=undefined;vi.useRealTimers();});
@@ -21,7 +21,7 @@ function setup(provider='claude-code', found=true, available=true, realEvents?:T
   const {bb,harness} = createFakePluginHost({pluginId:'tokenomos',sdk:{threads:{list,get:async args=>listed?.find(t=>t.id===args.threadId)??thread,events:{list:async a=>(realEvents??[]).filter(e=>e.seq>Number(a.afterSeq)).slice(0,100)}}}});
   dispose=()=>harness.lifecycle.dispose();
   const db=bb.storage.database();bb.storage.migrate(db,MIGRATIONS);const store=createStore(db);
-  const settings=bb.settings.define({rawRetentionDays:{type:'number',label:'raw',default:30},rollupRetentionDays:{type:'number',label:'rollup',default:200},referenceModel:{type:'string',label:'ref',default:settingsValue.referenceModel},priceOverrides:{type:'string',label:'price',default:'{}'},includeOutsideBb:{type:'boolean',label:'outside',default:false}});
+  const settings=bb.settings.define({rawRetentionDays:{type:'number',label:'raw',default:30},referenceModel:{type:'string',label:'ref',default:settingsValue.referenceModel},priceOverrides:{type:'string',label:'price',default:'{}'},includeOutsideBb:{type:'boolean',label:'outside',default:false}});
   const file={locate:vi.fn(async()=>found),flushThread:vi.fn(async(_info?: unknown, _signal?: AbortSignal)=>({rows:[] as UsageRow[],parseErrors:0,commit:vi.fn(),more:undefined as boolean | undefined})),scanOutside:vi.fn(async()=>({rows:[],commit:vi.fn()}))};
   const events={flushThread:vi.fn(async(_id?:string,_fallback?:boolean)=>({rows:[] as UsageRow[],candidates:[] as UsageRow[],touched:false,...({} as {more?:boolean})})),coverage:vi.fn(async()=>({uncoveredStreak:0,firstUncoveredStart:null as number|null,lastCoveredTurnStart:null as number|null})),onRowsApplied:vi.fn()};
   const ext={pollUsage:vi.fn(async()=>({rows:[] as UsageRow[],available})),pollCompactions:vi.fn(async()=>({matched:0,available:true}))};
