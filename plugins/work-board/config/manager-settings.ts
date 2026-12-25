@@ -7,8 +7,8 @@ import { writeAutoLimitSetting } from "../active-limit/auto";
 import { getAutoLimit } from "../active-limit/store";
 import { assignManager } from "../attention/manager-claim";
 import { configuredManager, getModeRow, kindState } from "../attention/modes";
-import { readOracleSettings, writeOracleBinding, writeOracleCardSetting, writeOracleMode } from "../attention/oracle-settings";
-import { ORACLE_CARD_CONFIG_SETTING, ORACLE_CARD_SETTINGS } from "../shared/oracle";
+import { readOracleSettings, uiOracleEnabled, writeOracleBinding, writeOracleCardSetting, writeOracleMode, writeUiOracleEnabled } from "../attention/oracle-settings";
+import { ORACLE_CARD_SETTINGS, oracleSettingOf, type OracleCardSetting } from "../shared/oracle";
 import { attentionService } from "../attention/service";
 import { consumeManagerGrant, currentManagerGrantAuthority } from "../manager-grants/grants";
 import { pauseMode, setPauseMode } from "../pause/store";
@@ -52,6 +52,13 @@ const SETTINGS = {
   oracleCardProject: { subject: "the per-card Oracle project is changed", schema: ORACLE_CARD_SETTINGS.cardProject },
   oracleTier: { subject: "the per-card Oracle model tier is changed", schema: ORACLE_CARD_SETTINGS.tier },
   oracleReasoning: { subject: "the per-card Oracle reasoning level is changed", schema: ORACLE_CARD_SETTINGS.reasoning },
+  uiOracleEnabled: { subject: "the UI Oracle is turned on or off", schema: archiveSettingSchema },
+  uiOracleMode: { subject: "the UI Oracle mode is changed", schema: z.enum(["test", "autonomous"]) },
+  uiOracleThread: { subject: "the UI Oracle thread is changed", schema: threadOrNull },
+  uiOracleSessionType: { subject: "the UI Oracle session type is changed", schema: ORACLE_CARD_SETTINGS.sessionType },
+  uiOracleCardProject: { subject: "the per-card UI Oracle project is changed", schema: ORACLE_CARD_SETTINGS.cardProject },
+  uiOracleTier: { subject: "the per-card UI Oracle model tier is changed", schema: ORACLE_CARD_SETTINGS.tier },
+  uiOracleReasoning: { subject: "the per-card UI Oracle reasoning level is changed", schema: ORACLE_CARD_SETTINGS.reasoning },
 } as const;
 const STATUS_FLAG = { subject: "which statuses need an approved plan is changed", schema: z.boolean() };
 
@@ -139,11 +146,21 @@ function statusOf(store: TasksApiStore, projectId: string, key: string) {
 function priorOf(bb: BbPluginApi, store: TasksApiStore, projectId: string, key: string, expected: unknown): unknown {
   const db = bb.storage.database();
   const project = requireProject(store, projectId);
+  const oracle = oracleSettingOf(key);
+  if (oracle) {
+    const settings = readOracleSettings(db, projectId, oracle.audience);
+    const { mode, generation, bbProjectId, threadId } = settings;
+    if (oracle.setting === "enabled") return { enabled: uiOracleEnabled(db, projectId) ? "on" : "off", generation };
+    if (oracle.setting === "mode") return { mode, generation };
+    if (oracle.setting === "thread") return { bbProjectId, threadId, generation };
+    const current = { sessionType: settings.sessionType, cardProject: settings.cardProjectId, tier: settings.tier, reasoning: settings.reasoning };
+    return { [key]: current[oracle.setting as OracleCardSetting], generation };
+  }
   if (key.startsWith(STATUS_FLAG_PREFIX)) {
     const { status } = statusOf(store, projectId, key);
     return { id: status.id, name: status.name, flag: status.requiresApprovedPlan === true };
   }
-  switch (key as keyof typeof SETTINGS) {
+  switch (key as Exclude<keyof typeof SETTINGS, `oracle${string}` | `uiOracle${string}`>) {
     case "activeCardLimit": return { revision: expected };
     case "activeCardLimitAuto": return getAutoLimit(db, projectId).auto ? "on" : "off";
     case "activeCardLimitMin": return getAutoLimit(db, projectId).min;
@@ -159,13 +176,6 @@ function priorOf(bb: BbPluginApi, store: TasksApiStore, projectId: string, key: 
     case "attentionMode": return { mode: kindState(db, projectId).effective.mode, generation: getModeRow(db, projectId).effective_generation, manager: configuredManager(db, projectId) };
     case "manager": return configuredManager(db, projectId);
     case "sessionRoleInstructions": return project.sessionRoleInstructions ?? null;
-    case "oracleMode": { const { mode, generation } = readOracleSettings(db, projectId); return { mode, generation }; }
-    case "oracleThread": { const { bbProjectId, threadId, generation } = readOracleSettings(db, projectId); return { bbProjectId, threadId, generation }; }
-    case "oracleSessionType": case "oracleCardProject": case "oracleTier": case "oracleReasoning": {
-      const settings = readOracleSettings(db, projectId);
-      const current = { sessionType: settings.sessionType, cardProject: settings.cardProjectId, tier: settings.tier, reasoning: settings.reasoning };
-      return { [key]: current[ORACLE_CARD_CONFIG_SETTING[key]!], generation: settings.generation };
-    }
   }
 }
 
@@ -216,12 +226,12 @@ export async function writeManagerSetting(bb: BbPluginApi, store: TasksApiStore,
       if (lookup.status !== "usable") throw new Error(managerProblemText(lookup) ?? "That thread cannot be the manager");
     }
     assignManager(bb, projectId, value as string | null, authorize);
-  } else if (key === "oracleMode") {
-    writeOracleMode(bb, projectId, value as "test" | "autonomous", authorize);
-  } else if (key === "oracleThread") {
-    await writeOracleBinding(bb, projectId, { threadId: value as string | null }, authorize);
-  } else if (Object.hasOwn(ORACLE_CARD_CONFIG_SETTING, key)) {
-    writeOracleCardSetting(bb, projectId, ORACLE_CARD_CONFIG_SETTING[key]!, value as string | null, authorize);
+  } else if (oracleSettingOf(key)) {
+    const { audience, setting } = oracleSettingOf(key)!;
+    if (setting === "enabled") writeUiOracleEnabled(bb, projectId, value === "on", authorize);
+    else if (setting === "mode") writeOracleMode(bb, projectId, value as "test" | "autonomous", authorize, audience);
+    else if (setting === "thread") await writeOracleBinding(bb, projectId, { threadId: value as string | null }, authorize, audience);
+    else writeOracleCardSetting(bb, projectId, setting as OracleCardSetting, value as string | null, authorize, audience);
   } else {
     writeProjectUpdate(bb, store, { projectId, [key]: value }, authorize);
   }

@@ -2,6 +2,7 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
 import { createUlid } from "../db/store";
 import { verdictOf, type CheckVerdict } from "../shared/check-flow";
+import { isOracleName } from "../shared/oracle";
 import { questionSchema, type TaskQuestion } from "../shared/contract";
 import { isQuestionOpen } from "../shared/questions";
 import { isClosedStatus } from "../shared/workflow-policy";
@@ -113,7 +114,8 @@ export function checkOutbox(bb: BbPluginApi, store: TasksApiStore) {
       kind, verdict, block: input.block, attachments: input.attachmentLines, questionId: question.id, authorName: input.authorName,
       previousAnswer: answerOf(previous),
       // Confirmed alone, as the first answer of a check: it may have a smoke test or `beyondDesign` (older checks).
-      hintable: Boolean(question.kind === "check" && (question.beyondDesign || hasSmoke(question)) && verdict === "confirmed" && isQuestionOpen(previous)),
+      // The hint speaks of the owner, so an Oracle's approval never carries it.
+      hintable: Boolean(question.kind === "check" && !isOracleName(input.authorName) && (question.beyondDesign || hasSmoke(question)) && verdict === "confirmed" && isQuestionOpen(previous)),
     };
     const hold = verdict === "confirmed" && openCheck(question.taskId);
     const now = new Date().toISOString();

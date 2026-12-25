@@ -43,7 +43,7 @@ import { projectConfigHandlers } from "../config";
 import { writeProjectUpdate } from "../config/project-update";
 import { assertPlanFlagsKept, refusePluginWrite, statusFlagWrites } from "../config/manager-settings";
 import { replaceCatalog } from "../session-roles/service";
-import { ORACLE_ROLE, sessionRoleCatalog } from "../session-roles/catalog";
+import { sessionRoleCatalog } from "../session-roles/catalog";
 import { queueHandlers } from "../queue/rpc";
 import { transitionHandlers } from "../transitions/rpc";
 import { scheduleHandlers } from "../schedule/service";
@@ -2191,9 +2191,9 @@ export function registerHandlers(
       const { links, availability } = input.reconcile === false
         ? { links: store.tasks.listTaskThreads(input.taskId), availability: {} }
         : await reconcileTaskThreadsWithAvailability(bb, store.tasks, input.taskId);
-      const oracle = input.role === undefined || input.role === ORACLE_ROLE ? cardOracleHistory(bb.storage.database(), input.taskId) : [];
+      const oracle = cardOracleHistory(bb.storage.database(), input.taskId).filter((session) => input.role === undefined || input.role === session.role);
       return {
-        ...(oracle.length ? { oracleSessions: oracle.map((session) => ({ ...session, role: ORACLE_ROLE })) } : {}),
+        ...(oracle.length ? { oracleSessions: oracle } : {}),
         ...(input.roleAvailability ? { roleAvailability: availability } : {}),
         taskThreads: input.role === undefined ? links : links.filter((link) => link.role === input.role),
         retiredLeads: input.role === undefined || input.role === "lead" ? store.tasks.listRetiredLeads(input.taskId) : [],

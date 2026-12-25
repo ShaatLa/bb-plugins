@@ -829,6 +829,7 @@ function TaskDetail({
               taskId={task.id}
               query={questions}
               oracleThreadId={listed.data?.oracleThreadId}
+              uiOracleThreadId={listed.data?.uiOracleThreadId}
               iteration={iteration.data}
               iterationError={iteration.error}
               onIterationChanged={iteration.refresh}

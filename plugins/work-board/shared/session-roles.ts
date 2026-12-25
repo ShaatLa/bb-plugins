@@ -6,6 +6,9 @@ export const MAX_SESSION_ROLES = 32;
 export const LEAD_ROLE = "lead";
 /** The card's own Oracle: only Work Board gives this role, so no project catalog can assign it. */
 export const ORACLE_ROLE = "oracle";
+/** The card's own UI Oracle, given only by Work Board too. */
+export const UI_ORACLE_ROLE = "ui-oracle";
+export const isOracleRole = (key: string): boolean => key === ORACLE_ROLE || key === UI_ORACLE_ROLE;
 
 /** A stable, lowercase ASCII slug; a label may change, a key never does. */
 export const roleKeySchema = z.string().regex(/^[a-z][a-z0-9-]{0,31}$/, "a role key is 1-32 lowercase letters, digits or hyphens, starting with a letter");

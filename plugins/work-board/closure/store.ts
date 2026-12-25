@@ -157,7 +157,7 @@ export function createClosureStore(db: Database) {
     }
     // In autonomous mode the card's own Oracle ends here, whatever the project's archiving says; in test mode it stays bound.
     const oracles = db.prepare<[string], { thread_id: string }>(
-      "SELECT o.thread_id FROM oracle_sessions o JOIN oracle_settings s ON s.tracker_id = o.tracker_id WHERE o.task_id = ? AND s.mode = 'autonomous'",
+      "SELECT o.thread_id FROM oracle_sessions o JOIN oracle_settings s ON s.tracker_id = o.tracker_id WHERE o.task_id = ? AND CASE o.audience WHEN 'ui' THEN s.ui_mode ELSE s.mode END = 'autonomous'",
     ).all(taskId);
     for (const oracle of oracles) {
       addOracle(id, oracle.thread_id);

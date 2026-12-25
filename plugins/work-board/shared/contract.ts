@@ -23,7 +23,7 @@ import {
 import { taskStatusSchema, taskStatusesSchema, statusIconSchema, statusColorSchema } from "./statuses.js";
 import { BADGE_CRITERIA } from "./badge.js";
 import { globalSettingsPatchSchema } from "./global-settings";
-import { ORACLE_ROLE, roleKeySchema, sessionRoleCatalogSchema, sessionRoleSchema } from "./session-roles";
+import { ORACLE_ROLE, UI_ORACLE_ROLE, roleKeySchema, sessionRoleCatalogSchema, sessionRoleSchema } from "./session-roles";
 import { cardPauseSchema } from "./pause";
 export { TASK_STATUSES } from "./statuses.js";
 export type { TaskStatusDefinition } from "./statuses.js";
@@ -316,8 +316,8 @@ export const questionSchema = questionStateSchema
 export type TaskQuestion = z.infer<typeof questionSchema> & {
   answerCommentId?: string | null;
   answerAttachments?: { id: string; fileName: string; mime: string; sizeBytes: number }[];
-  /** Oracle's part in this revision, read side only: the session holding the question, or the one whose answer is saved. */
-  oracle?: { state: "pending" | "assigned" | "answered"; threadId: string };
+  /** Oracle's part in this revision, read side only: the session holding the question, or the one whose answer is saved; `audience` marks the UI Oracle. */
+  oracle?: { state: "pending" | "assigned" | "answered"; threadId: string; audience?: "ui" };
 };
 export const templateSchema = z
   .object({
@@ -514,7 +514,7 @@ export const taskThreadSchema = z
 
 // The card's own Oracle session: listed and counted, never a worker of the card. `endedAt` is null until it is archived or deleted.
 export const oracleSessionSchema = z
-  .object({ threadId: z.string().startsWith("thr_"), role: z.literal(ORACLE_ROLE), startedAt: z.string(), endedAt: z.string().nullable() })
+  .object({ threadId: z.string().startsWith("thr_"), role: z.enum([ORACLE_ROLE, UI_ORACLE_ROLE]), startedAt: z.string(), endedAt: z.string().nullable() })
   .strict();
 
 export const RETIRED_LEAD_REASONS = ["archived", "deleted", "missing", "released"] as const;
@@ -1451,9 +1451,9 @@ export const tasksRpcContract = {
       answerCommentId: idSchema.nullable().optional(),
       answerAttachments: z.array(z.object({ id: idSchema, fileName: z.string(), mime: z.string(), sizeBytes: z.number().int().nonnegative() }).strict()).optional(),
       /** Oracle's part in this revision (read side only, never stored or exported): holding the question, or the author of its saved answer. */
-      oracle: z.object({ state: z.enum(["pending", "assigned", "answered"]), threadId: z.string() }).strict().optional(),
+      oracle: z.object({ state: z.enum(["pending", "assigned", "answered"]), threadId: z.string(), audience: z.literal("ui").optional() }).strict().optional(),
     })), /** The card's own Oracle session, when the per-card type has one: its chat is opened from the card. */
-      oracleThreadId: z.string().optional() }).strict(),
+      oracleThreadId: z.string().optional(), uiOracleThreadId: z.string().optional() }).strict(),
   },
   questionCounts: {
     input: z.object({ taskIds: z.array(idSchema).max(500) }).strict(),
@@ -1501,6 +1501,10 @@ export const tasksRpcContract = {
           /** The card that holds the replaced check, when it is not the card that gets the new one; it must be linked to it. */
           taskId: idSchema.optional(),
         }).strict().optional(),
+        /** The question is about the interface: it goes to the UI Oracle while that is turned on. */
+        ui: z.boolean().optional(),
+        /** The attachment of this card the UI Oracle looks at; its ID names the exact file. */
+        mockup: idSchema.optional(),
       })
       .strict(),
     output: z.object({ question: questionSchema, planWake: planWakeSchema.optional(), warnings: z.array(z.string()).optional() }).strict(),
@@ -1549,6 +1553,8 @@ export const tasksRpcContract = {
         /** The thread reopening an answered question becomes its asker. */
         askedByThread: evidenceThreadSchema.optional(),
         authorName: nonBlankStringSchema.default("You"),
+        /** The new mockup of a question asked with `ui`; omitted keeps the previous one. */
+        mockup: idSchema.optional(),
       })
       .strict(),
     output: z.object({ question: questionSchema, planWake: planWakeSchema.optional(), warnings: z.array(z.string()).optional() }).strict(),

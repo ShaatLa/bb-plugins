@@ -909,7 +909,7 @@ it("refreshes only the attention getter on a settings signal, whichever tracker 
     expect(await burst("settings:changed", store.tasks.listProjects()[0]!.id, ["getAttentionSettings"])).toEqual(["getAttentionSettings"]);
     // A signal naming another tracker still refreshes attention.
     expect(await burst("settings:changed", "tracker_other", ["getAttentionSettings"])).toEqual(["getAttentionSettings"]);
-    expect(await burst("projects:changed", null, ["config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "getActiveCardLimit", "getAttentionSettings", "getGitSyncConfig", "getOracleSettings", "getSessionRoles", "listProjects", "listReportTypes"])).toEqual(["config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "getActiveCardLimit", "getAttentionSettings", "getGitSyncConfig", "getOracleSettings", "getSessionRoles", "listProjects", "listReportTypes"]);
+    expect(await burst("projects:changed", null, ["config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "getActiveCardLimit", "getAttentionSettings", "getGitSyncConfig", "getOracleSettings", "getOracleSettings", "getSessionRoles", "listProjects", "listReportTypes"])).toEqual(["config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "getActiveCardLimit", "getAttentionSettings", "getGitSyncConfig", "getOracleSettings", "getOracleSettings", "getSessionRoles", "listProjects", "listReportTypes"]);
   } finally { cleanup(); await harness.dispose(); }
 });
 
@@ -1093,7 +1093,8 @@ it("asks before Done closes the editor over an unadded status, and keeps the row
 const STATE_LINES = [/^Without an approved plan a task stays in:/, /^Work Board could not confirm/, /^Enter the new rule's pattern/, /^Settings changed elsewhere/, /^Could not find a GitHub repository/, /^The Oracle gets a copy of each decision question\./];
 const HINT_WORDS = 12;
 // The wording the owner approved on the screen mockup.
-const APPROVED_HINTS = ["Cap how many cards hold a slot at once, and choose which card gets the next free slot."];
+const APPROVED_HINTS = ["Cap how many cards hold a slot at once, and choose which card gets the next free slot.",
+  "A second session for mockup checks and interface decisions. Off: mockup checks stay with you, and interface decisions go to the Oracle."];
 
 it("keeps every visible settings hint to one short line; the explanations sit behind the ⓘ buttons", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });

@@ -335,6 +335,59 @@ export const MIGRATIONS: readonly Migration[] = [
    ALTER TABLE project_auto_limits ADD COLUMN last_check TEXT;
    CREATE TABLE slots_queue_samples (at TEXT PRIMARY KEY, waiting INTEGER NOT NULL);`,
   `CREATE TABLE project_slot_order_modes (project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE, mode TEXT NOT NULL, changed_at TEXT NOT NULL);`,
+  // The UI Oracle: the same routes and sessions with an audience, its own settings, and the marker of the questions meant for it.
+  // Each Oracle's settings release only its own routes. Local to this database: never exported.
+  `ALTER TABLE oracle_settings ADD COLUMN ui_enabled INTEGER NOT NULL DEFAULT 0 CHECK (ui_enabled IN (0,1));
+   ALTER TABLE oracle_settings ADD COLUMN ui_bb_project_id TEXT;
+   ALTER TABLE oracle_settings ADD COLUMN ui_thread_id TEXT;
+   ALTER TABLE oracle_settings ADD COLUMN ui_mode TEXT NOT NULL DEFAULT 'test' CHECK (ui_mode IN ('test','autonomous'));
+   ALTER TABLE oracle_settings ADD COLUMN ui_generation INTEGER NOT NULL DEFAULT 1;
+   ALTER TABLE oracle_settings ADD COLUMN ui_session_type TEXT NOT NULL DEFAULT 'permanent' CHECK (ui_session_type IN ('permanent','card'));
+   ALTER TABLE oracle_settings ADD COLUMN ui_card_project_id TEXT;
+   ALTER TABLE oracle_settings ADD COLUMN ui_card_tier TEXT NOT NULL DEFAULT 'top';
+   ALTER TABLE oracle_settings ADD COLUMN ui_card_reasoning TEXT NOT NULL DEFAULT 'high' CHECK (ui_card_reasoning IN ('medium','high','xhigh'));
+   ALTER TABLE oracle_routes ADD COLUMN audience TEXT NOT NULL DEFAULT 'decision' CHECK (audience IN ('decision','ui'));
+   ALTER TABLE card_oracle_history ADD COLUMN audience TEXT NOT NULL DEFAULT 'decision' CHECK (audience IN ('decision','ui'));
+   CREATE TABLE oracle_sessions_by_audience (
+     thread_id TEXT PRIMARY KEY,
+     task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+     tracker_id TEXT NOT NULL,
+     bb_project_id TEXT NOT NULL,
+     audience TEXT NOT NULL DEFAULT 'decision' CHECK (audience IN ('decision','ui')),
+     UNIQUE(task_id, tracker_id, bb_project_id, audience)
+   );
+   INSERT INTO oracle_sessions_by_audience (thread_id, task_id, tracker_id, bb_project_id)
+     SELECT thread_id, task_id, tracker_id, bb_project_id FROM oracle_sessions;
+   DROP TABLE oracle_sessions;
+   ALTER TABLE oracle_sessions_by_audience RENAME TO oracle_sessions;
+   DROP TRIGGER oracle_settings_changed;
+   CREATE TRIGGER oracle_settings_changed AFTER UPDATE OF bb_project_id, thread_id, mode, session_type, card_project_id ON oracle_settings
+   WHEN OLD.mode IS NOT NEW.mode OR OLD.session_type IS NOT NEW.session_type
+     OR (NEW.session_type = 'permanent' AND (OLD.bb_project_id IS NOT NEW.bb_project_id OR OLD.thread_id IS NOT NEW.thread_id))
+     OR (NEW.session_type = 'card' AND OLD.card_project_id IS NOT NEW.card_project_id)
+   BEGIN
+     UPDATE oracle_settings SET generation = OLD.generation + 1 WHERE tracker_id = NEW.tracker_id;
+     UPDATE oracle_routes SET state = 'released', reason = 'settings_changed', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+       WHERE tracker_id = NEW.tracker_id AND state <> 'released' AND audience = 'decision';
+   END;
+   CREATE TRIGGER ui_oracle_settings_changed AFTER UPDATE OF ui_enabled, ui_bb_project_id, ui_thread_id, ui_mode, ui_session_type, ui_card_project_id ON oracle_settings
+   WHEN OLD.ui_enabled IS NOT NEW.ui_enabled OR OLD.ui_mode IS NOT NEW.ui_mode OR OLD.ui_session_type IS NOT NEW.ui_session_type
+     OR (NEW.ui_session_type = 'permanent' AND (OLD.ui_bb_project_id IS NOT NEW.ui_bb_project_id OR OLD.ui_thread_id IS NOT NEW.ui_thread_id))
+     OR (NEW.ui_session_type = 'card' AND OLD.ui_card_project_id IS NOT NEW.ui_card_project_id)
+   BEGIN
+     UPDATE oracle_settings SET ui_generation = OLD.ui_generation + 1 WHERE tracker_id = NEW.tracker_id;
+     UPDATE oracle_routes SET state = 'released', reason = 'settings_changed', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+       WHERE tracker_id = NEW.tracker_id AND state <> 'released' AND audience = 'ui';
+   END;
+   CREATE TABLE ui_questions (
+     question_id TEXT NOT NULL,
+     revision INTEGER NOT NULL,
+     attachment_id TEXT,
+     PRIMARY KEY (question_id, revision)
+   );
+   CREATE TRIGGER ui_question_deleted AFTER DELETE ON task_questions BEGIN
+     DELETE FROM ui_questions WHERE question_id = OLD.id;
+   END;`,
 ];
 
 /** Initialize a fresh database or open one already upgraded through 0.229.1. */

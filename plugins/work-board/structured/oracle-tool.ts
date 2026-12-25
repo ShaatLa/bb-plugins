@@ -28,7 +28,7 @@ export function registerOracleAnswerTool(bb: BbPluginApi, store: TasksApiStore):
   const structured = createStructuredStore(bb, store);
   bb.agents.registerTool({
     name: ORACLE_ANSWER_TOOL,
-    description: "Answer a Work Board decision question that was routed to you as the project's Oracle (autonomous mode). Use only the cardId, questionId and revision from that message. Give selectedOptionIds, answerText, or both for a multiple-choice question, or cannotDecide: true to hand the question back to the owner. Revise your own answer with the revision this tool returned. A rejection changes nothing: read it and stop.",
+    description: "Answer a Work Board question that was routed to you as the project's Oracle or UI Oracle (autonomous mode): a decision, or for the UI Oracle also a mockup check. Use only the cardId, questionId and revision from that message. Give selectedOptionIds, answerText, or both for a multiple-choice question, or cannotDecide: true to hand the question back to the owner. A check takes exactly one option, and a Reject needs your remarks in answerText. Revise your own answer with the revision this tool returned. A rejection changes nothing: read it and stop.",
     parameters,
     async execute(raw, ctx) {
       const threadId = typeof ctx?.threadId === "string" ? ctx.threadId : "";

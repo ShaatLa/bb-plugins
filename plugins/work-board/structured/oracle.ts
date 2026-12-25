@@ -6,20 +6,21 @@ import { closedSql } from "../db/status-sql";
 import { isDefiniteSendFailure } from "../steer";
 import { callTierStart, reasonCodeOf } from "../schedule/policy";
 import { errorMessage } from "../shared/errors";
-import type { OracleSessionType } from "../shared/oracle";
+import { ORACLE_NAMES, type OracleAudience, type OracleSessionType } from "../shared/oracle";
 import { ORACLE_ANSWER_INSTRUCTIONS, ORACLE_ANSWER_TOOL, ORACLE_PREFIX } from "./oracle-batch";
 import { packageOracleCopy } from "./oracle-queue";
+import { uiOracleText } from "./oracle-ui-message";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 export type OracleMode = "test" | "autonomous";
 /** `bb_project_id` is null only for a per-card type with no project chosen; `thread_id` is empty while the card's session is not started. */
-type Binding = { bb_project_id: string | null; thread_id: string; mode: OracleMode; generation: number; session_type: OracleSessionType; card_tier: string; card_reasoning: string };
+type Binding = { audience: OracleAudience; bb_project_id: string | null; thread_id: string; mode: OracleMode; generation: number; session_type: OracleSessionType; card_tier: string; card_reasoning: string };
 /** The exact routed revision a decision was handed to Oracle as: what every later write is fenced on. */
 export type OracleRouteRef = { questionId: string; revision: number; generation: number };
 export type OracleSnapshot = { trackerId: string; taskId: string; questionId: string; binding: Binding; text: string; route?: OracleRouteRef };
 export type RouteRow = {
   question_id: string; task_id: string; tracker_id: string; bb_project_id: string; thread_id: string; generation: number;
-  revision: number; state: "pending" | "assigned" | "answered" | "released"; delivery: "queued" | "in_flight" | "accepted"; answered_revision: number | null; reason: string | null;
+  audience: OracleAudience; revision: number; state: "pending" | "assigned" | "answered" | "released"; delivery: "queued" | "in_flight" | "accepted"; answered_revision: number | null; reason: string | null;
 };
 
 const chains = new Map<string, Promise<void>>();
@@ -31,7 +32,7 @@ export class OracleRefusal extends Error {}
 /** The host-attested caller of the answer tool and the card it names. */
 export type OracleCaller = { threadId: string; projectId: string; cardId: string };
 export { isReservedOracleName, ORACLE_ANSWER_SOURCE_LINE, ORACLE_AUTHOR, ORACLE_BINDINGS, oracleAnswerProven, oracleHeldIds, oracleHoldsFor, oracleView } from "../db/oracle-routes";
-import { insertOracleHistory, openOracleHistoryThreads, ORACLE_AUTHOR, ORACLE_BINDINGS, settleOracleHistory, type OracleHostTimes } from "../db/oracle-routes";
+import { insertOracleHistory, mockupFile, openOracleHistoryThreads, ORACLE_BINDINGS, settleOracleHistory, uiMark, type OracleHostTimes } from "../db/oracle-routes";
 
 /**
  * Per-plugin hooks the structured store registers: a return to the owner refreshes its counts, label and attention, and a session whose
@@ -45,41 +46,54 @@ export const refreshOracleCard = (bb: BbPluginApi, taskId: string) => { hooks.ge
 
 const nowIso = () => new Date().toISOString();
 
-/** The saved decision revision as the wire text; shared by the first send and a recovery send. */
+/** The saved revision as the wire text of its Oracle; shared by the first send and a recovery send. */
+function textOf(db: Database, audience: OracleAudience, card: { id: string; title: string; key: string }, question: TaskQuestion, mode: OracleMode): string {
+  return audience === "ui" ? uiOracleText(db, card, question, mode) : wireText(card, question, mode);
+}
+
+/** The decision Oracle's message of one decision. */
 function wireText(card: { id: string; title: string; key: string }, question: TaskQuestion, mode: OracleMode): string {
   return ORACLE_PREFIX + JSON.stringify({ cardId: card.id, cardKey: card.key, cardTitle: card.title, questionId: question.id, revision: question.revision, askedByThread: question.askedByThread ?? null, mode, prompt: question.prompt, steps: question.steps, selectionMode: question.mode, allowOther: question.allowOther, options: question.options.map(o => ({ id: o.id, label: o.label, recommended: o.recommended ?? false })), answerInstructions: mode === "autonomous" ? ORACLE_ANSWER_INSTRUCTIONS : null });
 }
 
 /**
- * Called inside the question's own write, after the revision is saved. In test mode it only builds the copy; in autonomous mode it also
+ * Called inside the question's own write, after the revision is saved. A question marked for the UI Oracle goes to it alone while it is
+ * turned on; any other decision goes to the decision Oracle. In test mode it only builds the copy; in autonomous mode it also
  * assigns the route in the same transaction, so a reader sees the question held by Oracle from the first commit.
  */
 export function captureOracle(db: Database, question: TaskQuestion): OracleSnapshot | undefined {
   try {
-  if (question.kind !== "decision" || question.answeredBy || question.withdrawnAt || question.supersededBy) return;
+  if (question.answeredBy || question.withdrawnAt || question.supersededBy) return;
   const card = db.prepare<[string], { id: string; title: string; trackerId: string; key: string; archived: number; closed?: number }>(
     `SELECT t.id, t.title, t.project_id AS trackerId, p.prefix || '-' || t.number AS key, CASE WHEN t.archived_at IS NULL THEN 0 ELSE 1 END AS archived, ${closedSql("t", "p")} AS closed FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=?`
   ).get(question.taskId);
   if (!card) return;
-  const binding = db.prepare<[string], Binding>(`SELECT * FROM ${ORACLE_BINDINGS} WHERE task_id=?`).get(card.id);
+  const bound = db.prepare<[string, string], Binding>(`SELECT * FROM ${ORACLE_BINDINGS} WHERE task_id=? AND audience=?`);
+  const mark = uiMark(db, question.id, question.revision);
+  const ui = mark ? bound.get(card.id, "ui") : undefined;
+  if (!ui && question.kind !== "decision") return;
+  const binding = ui ?? bound.get(card.id, "decision");
   // The permanent type with no session stays silent. A per-card type with no project goes on: its dispatch says why nothing starts.
   if (!binding || (binding.session_type === "permanent" && !binding.thread_id)) return;
+  // A removed mockup leaves nothing to look at: the owner answers.
+  if (ui && mark?.attachmentId && !mockupFile(db, card.id, mark.attachmentId)) return;
+  const { audience } = binding;
   const snapshot = { trackerId: card.trackerId, taskId: card.id, questionId: question.id, binding };
   if (binding.mode === "autonomous") {
     // A closed or archived card is never routed: the owner decides there.
     const refused = card.archived === 1 || Boolean(card.closed) || Boolean(question.spec);
     if (refused) { releaseQuestionRoutes(db, question.id, "not_routable"); return; }
     // Without a project there is no route to write: the question stays with the owner.
-    if (!binding.bb_project_id) return { ...snapshot, text: wireText(card, question, "autonomous") };
+    if (!binding.bb_project_id) return { ...snapshot, text: textOf(db, audience, card, question, "autonomous") };
     const generation = binding.generation;
-    db.prepare(`INSERT INTO oracle_routes (question_id, task_id, tracker_id, bb_project_id, thread_id, generation, revision, state, delivery, answered_revision, reason, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 'queued', NULL, NULL, ?)
+    db.prepare(`INSERT INTO oracle_routes (question_id, task_id, tracker_id, bb_project_id, thread_id, generation, revision, state, delivery, answered_revision, reason, updated_at, audience)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', 'queued', NULL, NULL, ?, ?)
       ON CONFLICT(question_id) DO UPDATE SET task_id=excluded.task_id, tracker_id=excluded.tracker_id, bb_project_id=excluded.bb_project_id, thread_id=excluded.thread_id,
-        generation=excluded.generation, revision=excluded.revision, state='pending', delivery='queued', answered_revision=NULL, reason=NULL, updated_at=excluded.updated_at`)
-      .run(question.id, card.id, card.trackerId, binding.bb_project_id, binding.thread_id, generation, question.revision, nowIso());
-    return { ...snapshot, text: wireText(card, question, "autonomous"), route: { questionId: question.id, revision: question.revision, generation } };
+        generation=excluded.generation, revision=excluded.revision, state='pending', delivery='queued', answered_revision=NULL, reason=NULL, updated_at=excluded.updated_at, audience=excluded.audience`)
+      .run(question.id, card.id, card.trackerId, binding.bb_project_id, binding.thread_id, generation, question.revision, nowIso(), audience);
+    return { ...snapshot, text: textOf(db, audience, card, question, "autonomous"), route: { questionId: question.id, revision: question.revision, generation } };
   }
-  return { ...snapshot, text: wireText(card, question, "test") };
+  return { ...snapshot, text: textOf(db, audience, card, question, "test") };
   } catch { console.warn(`oracle_capture_failed question=${question.id}`); return undefined; }
 }
 
@@ -90,7 +104,7 @@ export function releaseQuestionRoutes(db: Database, questionId: string, reason: 
 
 /** Open only while the card is open too: a route over a closed card is never live, at assignment, at the send boundary or for an answer. */
 const LIVE = `SELECT r.* FROM oracle_routes r
-  JOIN ${ORACLE_BINDINGS} s ON s.task_id=r.task_id AND s.tracker_id=r.tracker_id AND s.thread_id=r.thread_id AND s.bb_project_id=r.bb_project_id AND s.mode='autonomous' AND s.generation=r.generation
+  JOIN ${ORACLE_BINDINGS} s ON s.task_id=r.task_id AND s.tracker_id=r.tracker_id AND s.audience=r.audience AND s.thread_id=r.thread_id AND s.bb_project_id=r.bb_project_id AND s.mode='autonomous' AND s.generation=r.generation
   JOIN task_questions q ON q.id=r.question_id
   JOIN tasks t ON t.id=q.task_id AND t.project_id=r.tracker_id AND t.archived_at IS NULL
   JOIN projects pr ON pr.id=t.project_id AND NOT ${closedSql("t", "pr")}
@@ -243,7 +257,7 @@ function deliver(bb: BbPluginApi, snapshot: OracleSnapshot): void {
       if (!thread || thread.id !== binding.thread_id || thread.projectId !== binding.bb_project_id || thread.deletedAt != null || thread.archivedAt != null || thread.status === "stopping" || isSideChatShapedThread(thread)) { bb.log.warn(`oracle_lookup_unusable tracker=${trackerId} thread=${binding.thread_id}`); return; }
       // Read again at each write boundary: the binding and mode may change while the queue or the host is being read.
       const bound = () => {
-        const current = bb.storage.database().prepare<[string, string], Binding>(`SELECT * FROM ${ORACLE_BINDINGS} WHERE task_id=? AND tracker_id=?`).get(taskId, trackerId);
+        const current = bb.storage.database().prepare<[string, string, string], Binding>(`SELECT * FROM ${ORACLE_BINDINGS} WHERE task_id=? AND tracker_id=? AND audience=?`).get(taskId, trackerId, binding.audience);
         return Boolean(current && current.thread_id === binding.thread_id && current.bb_project_id === binding.bb_project_id && current.mode === binding.mode);
       };
       if (!bound()) return;
@@ -272,7 +286,7 @@ async function dispatchCard(bb: BbPluginApi, snapshot: OracleSnapshot): Promise<
       const db = bb.storage.database();
       // The open period the start belongs to: a card closed and opened again gets a session of its own. A test binding outlives a close.
       const closed = db.prepare<[string], { id: string }>("SELECT id FROM task_closures WHERE task_id=? ORDER BY rowid DESC LIMIT 1").get(taskId)?.id ?? "";
-      const key = [taskId, trackerId, binding.generation, binding.mode === "autonomous" ? closed : ""].join("\u0000");
+      const key = [taskId, trackerId, binding.audience, binding.generation, binding.mode === "autonomous" ? closed : ""].join("\u0000");
       let running = starts.get(bb);
       if (!running) starts.set(bb, running = new Map());
       let start = running.get(key);
@@ -315,8 +329,11 @@ async function startSession(bb: BbPluginApi, first: OracleSnapshot, closedBefore
     startedAt = nowIso();
     const result = await callTierStart(bb, {
       projectId, tierProjectId: card.linked, tier: binding.card_tier, reasoningLevel: binding.card_reasoning, permissionMode: "auto",
-      title: `Oracle · ${card.key}`,
-      brief: `You are the Oracle of card ${card.key}. Its decision questions will come to you as Work Board messages; wait for them.`,
+      title: `${ORACLE_NAMES[binding.audience]} · ${card.key}`,
+      // The UI Oracle's project starts sessions as the decision Oracle, so its brief names its own role file.
+      brief: binding.audience === "ui"
+        ? `You are the UI Oracle of card ${card.key}, not the decision Oracle. Read instructions/ui/role.md and follow it. Mockup checks and interface decisions of this card will come to you as Work Board messages; wait for them.`
+        : `You are the Oracle of card ${card.key}. Its decision questions will come to you as Work Board messages; wait for them.`,
     });
     if (result.outcome === "refused") { startFailed(bb, joined, result.reasonCode); return; }
     threadId = result.threadId;
@@ -326,16 +343,16 @@ async function startSession(bb: BbPluginApi, first: OracleSnapshot, closedBefore
   }
 
   const accepted = db().transaction((): { closureId: string } | "discarded" | "bound" => {
-    insertOracleHistory(db(), threadId, taskId, startedAt);
+    insertOracleHistory(db(), threadId, taskId, startedAt, binding.audience);
     if (binding.mode === "autonomous") {
       // Closed since the start began, even if open again: the session belongs to the period that close ended.
       const ended = db().prepare<[string, string], { id: string }>(
         "SELECT id FROM task_closures WHERE task_id=? AND rowid > COALESCE((SELECT rowid FROM task_closures WHERE id=?), 0) ORDER BY rowid LIMIT 1").get(taskId, closedBefore);
       if (ended) return { closureId: ended.id };
     }
-    const current = db().prepare<[string], Binding & { tracker_id: string }>(`SELECT * FROM ${ORACLE_BINDINGS} WHERE task_id=?`).get(taskId);
+    const current = db().prepare<[string, string], Binding & { tracker_id: string }>(`SELECT * FROM ${ORACLE_BINDINGS} WHERE task_id=? AND audience=?`).get(taskId, binding.audience);
     if (!current || current.tracker_id !== trackerId || current.generation !== binding.generation) return "discarded";
-    db().prepare("INSERT INTO oracle_sessions (thread_id, task_id, tracker_id, bb_project_id) VALUES (?, ?, ?, ?)").run(threadId, taskId, trackerId, binding.bb_project_id);
+    db().prepare("INSERT INTO oracle_sessions (thread_id, task_id, tracker_id, bb_project_id, audience) VALUES (?, ?, ?, ?, ?)").run(threadId, taskId, trackerId, binding.bb_project_id, binding.audience);
     const assign = db().prepare("UPDATE oracle_routes SET thread_id=?, updated_at=? WHERE question_id=? AND revision=? AND generation=? AND state='pending' AND thread_id=''");
     for (const { route } of joined) if (route) assign.run(threadId, nowIso(), route.questionId, route.revision, route.generation);
     return "bound";
@@ -424,7 +441,7 @@ export function rebuildSnapshot(db: Database, question: TaskQuestion): OracleSna
   if (!row || row.revision !== question.revision || row.state !== "pending") return undefined;
   const card = db.prepare<[string], { id: string; title: string; key: string }>("SELECT t.id, t.title, p.prefix || '-' || t.number AS key FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=?").get(question.taskId);
   if (!card) return undefined;
-  const binding = db.prepare<[string], Binding>(`SELECT * FROM ${ORACLE_BINDINGS} WHERE task_id=?`).get(question.taskId);
+  const binding = db.prepare<[string, string], Binding>(`SELECT * FROM ${ORACLE_BINDINGS} WHERE task_id=? AND audience=?`).get(question.taskId, row.audience);
   if (!binding) return undefined;
-  return { trackerId: row.tracker_id, taskId: question.taskId, questionId: question.id, binding: { ...binding, bb_project_id: row.bb_project_id, thread_id: row.thread_id, mode: "autonomous", generation: row.generation }, text: wireText(card, question, "autonomous"), route: refOf(row) };
+  return { trackerId: row.tracker_id, taskId: question.taskId, questionId: question.id, binding: { ...binding, bb_project_id: row.bb_project_id, thread_id: row.thread_id, mode: "autonomous", generation: row.generation }, text: textOf(db, row.audience, card, question, "autonomous"), route: refOf(row) };
 }

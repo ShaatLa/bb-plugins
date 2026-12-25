@@ -231,7 +231,8 @@ it("says why the Oracle controls stay disabled when the settings cannot be read"
     const rpc: Record<string, (input: unknown) => unknown> = Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)]));
     rpc.getOracleSettings = async () => { throw new Error("Settings unavailable"); };
     const settings = renderSlot(app.settingsSections[0]!, {}, { rpc, sdk: { threads: { list: async () => [] } } });
-    expect((await settings.findByRole("alert")).textContent).toContain("Settings unavailable");
+    // Each Oracle block reads its own settings and says so.
+    expect((await settings.findAllByRole("alert")).map((alert) => alert.textContent)).toEqual(["Settings unavailable", "Settings unavailable"]);
     expect(settings.getByRole("button", { name: /^Oracle session:/ })).toHaveProperty("disabled", true);
   } finally { cleanup(); await harness.dispose(); }
 });
@@ -298,6 +299,38 @@ it("shows the rows of the chosen Oracle session type and saves each on its own",
     await choose("Oracle session type", "Permanent session");
     expect(await settings.findByRole("button", { name: "Oracle session: Oracle" })).toBeTruthy();
     expect(await read()).toMatchObject({ sessionType: "permanent", threadId: "thr_oracle" });
+  } finally { cleanup(); await harness.dispose(); }
+});
+
+it("shows the UI Oracle rows once it is turned on and corrects the Oracle hint while it answers", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+  try {
+    const store = createStore(bb);
+    registerTasksApi(bb, store);
+    const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
+    bb.storage.database().prepare("INSERT INTO oracle_settings(tracker_id, mode) VALUES (?, 'autonomous')").run(project.id);
+    const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)]));
+    const settings = renderSlot(app.settingsSections[0]!, {}, { rpc, sdk: { threads: { list: async () => [] } } });
+    const enabled = await settings.findByRole("switch", { name: "UI Oracle" });
+    await waitFor(() => expect(enabled).toHaveProperty("disabled", false));
+    expect(enabled.getAttribute("aria-checked")).toBe("false");
+    expect(settings.queryByRole("combobox", { name: "UI Oracle mode" })).toBeNull();
+    const plain = "The Oracle answers decision questions on the card. Checks, permissions and approvals stay with you.";
+    const corrected = "The Oracle answers decision questions on the card. Mockup checks and interface decisions go to the UI Oracle; other checks, permissions and approvals stay with you.";
+    expect(await settings.findByText(plain)).toBeTruthy();
+    fireEvent.click(enabled);
+    const mode = await settings.findByRole("combobox", { name: "UI Oracle mode" });
+    await waitFor(() => expect(mode).toHaveProperty("disabled", false));
+    expect(mode.textContent).toBe("Test");
+    expect(settings.getByText(plain)).toBeTruthy();
+    fireEvent.click(mode); fireEvent.click(await settings.findByRole("option", { name: "Autonomous" }));
+    expect(await settings.findByText(corrected)).toBeTruthy();
+    expect(settings.queryByText(plain)).toBeNull();
+    expect(await harness.callRpc("getOracleSettings", { projectId: project.id })).toMatchObject({ mode: "autonomous" });
+    expect(await harness.callRpc("getOracleSettings", { projectId: project.id, audience: "ui" })).toMatchObject({ mode: "autonomous", enabled: true });
+    fireEvent.click(enabled);
+    await waitFor(() => expect(settings.queryByRole("combobox", { name: "UI Oracle mode" })).toBeNull());
+    expect(await settings.findByText(plain)).toBeTruthy();
   } finally { cleanup(); await harness.dispose(); }
 });
 

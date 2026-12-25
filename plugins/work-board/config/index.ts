@@ -9,8 +9,8 @@ import { publishProjectsChanged, publishTasksChanged } from "../api";
 import { gitSyncService } from "../git-sync/service";
 import { createGitSyncStore } from "../git-sync/store";
 import { STALE_GIT_CONFIG, gitSyncConfigSchema, overlapEnabled } from "../shared/git-sync";
-import { readOracleSettings } from "../attention/oracle-settings";
-import { ORACLE_CARD_CONFIG_KEYS } from "../shared/oracle";
+import { readOracleSettings, uiOracleEnabled } from "../attention/oracle-settings";
+import { ORACLE_CONFIG_KEYS } from "../shared/oracle";
 import { pauseMode, setPauseMode } from "../pause/store";
 import { notifyQueueChanged, queueMode } from "../queue/store";
 import { AUTO_DISPATCH_KEY, QUEUE_DISPATCH_MODE_KEY, autoDispatchSetting, freedSlotMode, queueDispatchMode, setAutoDispatch, setFreedSlotMode, setQueueDispatchMode } from "../queue/auto-settings";
@@ -56,8 +56,8 @@ type ProjectKey = keyof typeof PROJECT_KEYS;
 const GIT_KEYS = Object.keys(gitSyncConfigSchema.shape) as (keyof z.infer<typeof gitSyncConfigSchema>)[];
 // Keys read from their own stores rather than the project row; the closed ones among them take a manager authorization (manager-settings.ts).
 const ATTENTION_KEYS = ["attentionMode", "manager", "autoPause", "queueMode"];
-// The Oracle binding and mode; the project follows the thread.
-const ORACLE_KEYS = ["oracleMode", "oracleThread", "oracleProject", ...Object.values(ORACLE_CARD_CONFIG_KEYS)];
+// Each Oracle's binding and mode; the project follows the thread.
+const ORACLE_KEYS: string[] = [...Object.values(ORACLE_CONFIG_KEYS.decision), ...Object.values(ORACLE_CONFIG_KEYS.ui)];
 // The builder arguments Start now and automatic dispatch launch Spawn Gate with, `{key}` replaced by the card key.
 const START_ARGS_KEY = "scheduledStartArgs";
 // The project's limit on active cards (null is Off) and the revision a write is checked against.
@@ -111,7 +111,12 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       [`${ACTIVE_LIMIT_KEY}Revision`]: getLimit(bb.storage.database(), projectId).revision,
       ...(({ auto, min, max }) => ({ activeCardLimitAuto: auto ? "on" : "off", activeCardLimitMin: min, activeCardLimitMax: max }))(getAutoLimit(bb.storage.database(), projectId)),
       prEvents: prEventSettings(bb.storage.database(), projectId).events,
-      ...(({ mode, threadId, bbProjectId, sessionType, cardProjectId, tier, reasoning }) => ({ oracleMode: mode, oracleThread: threadId, oracleProject: bbProjectId, oracleSessionType: sessionType, oracleCardProject: cardProjectId, oracleTier: tier, oracleReasoning: reasoning }))(readOracleSettings(bb.storage.database(), projectId)),
+      ...Object.fromEntries((["decision", "ui"] as const).flatMap((audience) => {
+        const { mode, threadId, bbProjectId, sessionType, cardProjectId, tier, reasoning } = readOracleSettings(bb.storage.database(), projectId, audience);
+        const keys = ORACLE_CONFIG_KEYS[audience];
+        return [[keys.mode, mode], [keys.thread, threadId], [keys.project, bbProjectId], [keys.sessionType, sessionType], [keys.cardProject, cardProjectId], [keys.tier, tier], [keys.reasoning, reasoning]] as [string, unknown][];
+      })),
+      [ORACLE_CONFIG_KEYS.ui.enabled]: uiOracleEnabled(bb.storage.database(), projectId) ? "on" : "off",
       ...Object.fromEntries((project.statuses?.length ? project.statuses : DEFAULT_TASK_STATUSES).map((status) => [`${STATUS_FLAG_PREFIX}${status.id}`, "requiresApprovedPlan" in status && status.requiresApprovedPlan === true])),
       manager: bb.storage.database().prepare<[string], { manager: string | null }>("SELECT manager FROM attention_manager WHERE tracker_id=?").get(projectId)?.manager ?? null,
     };
@@ -176,6 +181,7 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
         return { projectId, key, value: enabled ? "on" : "off" };
       }
       if (key === "oracleProject") throw new Error("oracleProject is read-only; it follows oracleThread");
+      if (key === "uiOracleProject") throw new Error("uiOracleProject is read-only; it follows uiOracleThread");
       if (isManagerSetting(key)) {
         if (key === "autoPause" && value === "ab") throw new Error("the A/B trial was ended; choose on or off");
         // The authorization is the authority here, whoever carries it: only the manager's own tool call can prepare one.

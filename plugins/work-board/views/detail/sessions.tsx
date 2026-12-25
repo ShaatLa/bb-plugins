@@ -20,7 +20,8 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 
 import { rolelessLabel, rolelessSummary, type RoleAvailability } from "../../session-roles/guidance";
-import { ORACLE_ROLE } from "../../shared/session-roles.js";
+import { isOracleRole, UI_ORACLE_ROLE } from "../../shared/session-roles.js";
+import { ORACLE_NAMES } from "../../shared/oracle.js";
 
 const REACTIVATE = "__reactivate-lead";
 const roleLabel = (thread: TaskThread, label: string) => (thread.role === "lead" ? (thread.historicalLead ? "Former lead" : "Active lead") : label);
@@ -85,7 +86,7 @@ function RolePicker({ task, thread, roles, onError }: { task: Task; thread: Task
       {retired ? <option value={thread.role!}>{roleLabel(thread, thread.role!)} (removed)</option> : null}
       {/* The slot's holder reads Active lead and a replaced lead Former lead, from the stored fact: there is no second, plain Lead badge. */}
       {/* A catalog may still list Work Board's own `oracle`: it is not a choice. */}
-      {roles.filter((role) => role.key !== ORACLE_ROLE || role.key === thread.role).map((role) => <option key={role.key} value={role.key}>{role.key === thread.role ? roleLabel(thread, role.label) : role.label}</option>)}
+      {roles.filter((role) => !isOracleRole(role.key) || role.key === thread.role).map((role) => <option key={role.key} value={role.key}>{role.key === thread.role ? roleLabel(thread, role.label) : role.label}</option>)}
       {thread.role === "lead" && thread.historicalLead ? <option value={REACTIVATE}>Make active lead</option> : null}
     </select>
   );
@@ -211,10 +212,11 @@ function SessionRow({ thread, ctx, current, nested }: { thread: LinkedThread; ct
 /** The card's own Oracle: not a worker, so it has no role picker and no live status, only its chat and when it began or ended. */
 function OracleRow({ session, taskKey }: { session: OracleSession; taskKey: string }) {
   const openThread = useOpenThread();
-  const title = `Oracle · ${taskKey}`;
+  const name = ORACLE_NAMES[session.role === UI_ORACLE_ROLE ? "ui" : "decision"];
+  const title = `${name} · ${taskKey}`;
   return (
     <div data-oracle-session={session.threadId} className="flex min-w-0 items-center gap-1.5 py-1.5">
-      <span className="shrink-0 text-muted-foreground">Oracle</span>
+      <span className="shrink-0 text-muted-foreground">{name}</span>
       <button type="button" aria-label={`Open thread ${title}`} className="min-w-0 flex-auto truncate text-left font-medium hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring" onClick={() => openThread(session.threadId)}>{title}</button>
       <span className="shrink-0 whitespace-nowrap text-muted-foreground">{session.endedAt === null ? "started" : "ended"} {formatRelativeTime(session.endedAt ?? session.startedAt)}</span>
     </div>

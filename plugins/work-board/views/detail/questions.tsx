@@ -3,6 +3,7 @@ import { checkFlow, verdictLabels, type CheckChain } from "../../shared/check-fl
 import { DisclosureSummary } from "../../components/disclosure";
 import { ActorLabel } from "../../components/thread-chip";
 import { delegatedAnswerThread } from "../../shared/thread-ref";
+import { isOracleName, ORACLE_NAMES } from "../../shared/oracle";
 import { createContext, useContext, useEffect, useId, useMemo, useState, useRef, type ReactNode } from "react";
 import { experimental_ImageLightbox as ImageLightbox } from "@get-bb/plugin-sdk/app";
 import { cn } from "@/lib/utils";
@@ -260,6 +261,8 @@ function SupersededQuestion({ question, successor, targetId, replacement }: {
  * A check that is no longer waiting for the owner: a failed one in the live list, or a confirmed, answered one in Earlier.
  * It reads the verdict and the comment; "Change answer" opens the usual answer form under it.
  */
+const oracleNameOf = (oracle: { audience?: "ui" }) => ORACLE_NAMES[oracle.audience ?? "decision"];
+
 function AnswerAuthor({ name }: { name: string }) {
   const threadId = delegatedAnswerThread(name);
   return threadId ? <><ActorLabel name={name} threadId={threadId} /> for the owner</> : <ActorLabel name={name} />;
@@ -280,7 +283,7 @@ function CompactCheck({ question, heading, tone, form, changeable }: {
         <div className="break-words"><LinkedText text={question.prompt} /></div>
         {chosen.length ? <p className="break-words text-xs text-muted-foreground">{chosen.join("; ")}</p> : null}
         {question.answerText ? <div className="whitespace-pre-wrap break-words text-xs"><LinkedText text={question.answerText} /></div> : null}
-        {question.answeredBy && delegatedAnswerThread(question.answeredBy) ? <p className="text-xs text-muted-foreground">Answered by <AnswerAuthor name={question.answeredBy} /></p> : null}
+        {question.answeredBy && (delegatedAnswerThread(question.answeredBy) || isOracleName(question.answeredBy)) ? <p className="text-xs text-muted-foreground">Answered by <AnswerAuthor name={question.answeredBy} /></p> : null}
         {question.answerCommentId ? <AnswerAttachments commentId={question.answerCommentId} /> : null}
         {changeable ? <Button size="sm" variant="ghost" className="h-6 px-1 text-xs" onClick={() => setChanging(!changing)}>{changing ? "Keep answer" : "Change answer"}</Button> : null}
       </div>
@@ -342,7 +345,7 @@ function QuestionAnswer({
       JSON.stringify([...question.selectedOptionIds].sort()) &&
     answerText === question.answerText;
   // Oracle's saved answer can be kept as it is and taken over: the same choice is saved again under the owner's name.
-  const takeover = question.answeredBy === "Oracle";
+  const takeover = isOracleName(question.answeredBy);
   return (
     <div className="space-y-2 rounded-md border border-border p-3">
     {replacement}
@@ -431,7 +434,7 @@ function QuestionAnswer({
       ) : null}
       {!question.answeredBy && question.oracle && question.oracle.state !== "answered" ? (
         <p className="text-xs text-muted-foreground" role="status">
-          {question.oracle.state === "pending" ? "Being sent to Oracle" : "Waiting for Oracle"} · <ActorLabel name="Oracle" threadId={question.oracle.threadId} />. It is off your list; answer here at any time and your answer wins.
+          {question.oracle.state === "pending" ? "Being sent to" : "Waiting for"} {oracleNameOf(question.oracle)} · <ActorLabel name={oracleNameOf(question.oracle)} threadId={question.oracle.threadId} />. It is off your list; answer here at any time and your answer wins.
         </p>
       ) : null}
       {!question.answeredBy &&
@@ -511,7 +514,7 @@ function IterationAnswer({ question, decision, onSave, onError }: {
 }) {
   const [selected, setSelected] = useState(question.selectedOptionIds[0]);
   const [saving, setSaving] = useState(false);
-  const byOracle = question.answeredBy === "Oracle";
+  const byOracle = isOracleName(question.answeredBy);
   const takeOver = async (option: string) => {
     setSaving(true);
     try { await onSave(option); } catch (error) { onError(errorMessage(error)); }
@@ -522,7 +525,7 @@ function IterationAnswer({ question, decision, onSave, onError }: {
       <p className="text-sm font-medium"><LinkedText text={question.prompt} /></p>
       {!question.answeredBy && question.oracle && question.oracle.state !== "answered" ? (
         <p className="text-xs text-muted-foreground" role="status">
-          {question.oracle.state === "pending" ? "Being sent to Oracle" : "Waiting for Oracle"} · <ActorLabel name="Oracle" threadId={question.oracle.threadId} />. It is off your list; answer here at any time and your answer wins.
+          {question.oracle.state === "pending" ? "Being sent to" : "Waiting for"} {oracleNameOf(question.oracle)} · <ActorLabel name={oracleNameOf(question.oracle)} threadId={question.oracle.threadId} />. It is off your list; answer here at any time and your answer wins.
         </p>
       ) : null}
       {question.answeredBy ? <p className="text-xs text-muted-foreground">Answered by <AnswerAuthor name={question.answeredBy} />{byOracle ? " · it stays as it is until you take it over" : null}</p> : null}
@@ -551,6 +554,7 @@ function IterationAnswer({ question, decision, onSave, onError }: {
 export function QuestionsSection({
   taskId,
   oracleThreadId,
+  uiOracleThreadId,
   iteration,
   iterationError,
   onIterationChanged,
@@ -560,8 +564,9 @@ export function QuestionsSection({
   onError,
 }: {
   taskId: string;
-  /** The card's own Oracle session: its chat opens from here in both modes. */
+  /** The card's own Oracle sessions: their chats open from here in both modes. */
   oracleThreadId?: string;
+  uiOracleThreadId?: string;
   iteration?: PlanIterationDecision;
   iterationError?: string | null;
   onIterationChanged?: () => void;
@@ -774,6 +779,7 @@ export function QuestionsSection({
         ) : null}
       </div>
       {oracleThreadId ? <p className="text-xs text-muted-foreground">Oracle: <ActorLabel name="Oracle" threadId={oracleThreadId} /></p> : null}
+      {uiOracleThreadId ? <p className="text-xs text-muted-foreground">UI Oracle: <ActorLabel name="UI Oracle" threadId={uiOracleThreadId} /></p> : null}
       {query.error ? (
         <div className="text-sm text-muted-foreground">
           Couldn't load questions.{" "}

@@ -1,0 +1,334 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { writeOracleBinding, writeOracleCardSetting, writeOracleMode, writeUiOracleEnabled } from "../attention/oracle-settings";
+import { closureFixture } from "../closure/fixture";
+import { getTaskCostSpans } from "../costs";
+import { deliveryHistory } from "../delivery";
+import { onThreadGone } from "./oracle";
+import { registerOracleAnswerTool } from "./oracle-tool";
+import { UI_ORACLE_ANSWER_INSTRUCTIONS, UI_ORACLE_PREFIX } from "./oracle-ui-message";
+
+const ORACLE_PROJECT = "proj_oracle";
+const ORACLE = "thr_oracle";
+const UI = "thr_ui_oracle";
+const ASKER = "thr_asker";
+const disposers: Array<() => Promise<void>> = [];
+afterEach(async () => { await Promise.all(disposers.splice(0).map((dispose) => dispose())); });
+
+type Mode = "test" | "autonomous";
+type Question = { id: string; revision: number; options: { id: string; label: string }[] };
+type StartInput = { projectId: string; title: string; brief: string };
+const pause = () => new Promise((resolve) => setTimeout(resolve, 50));
+
+/** The decision Oracle is autonomous and permanent; `ui` is how the UI Oracle is set, or off. */
+async function setup(options: { ui?: Mode | "off"; perCard?: boolean; start?: "refused" } = {}) {
+  const f = await closureFixture();
+  disposers.push(() => f.harness.dispose());
+  const db = f.bb.storage.database();
+  const starts: StartInput[] = [];
+  f.world.spawnGate = async (_method, input) => {
+    starts.push(input as StartInput);
+    if (options.start === "refused") return { outcome: "refused", tier: "top", reasonCode: "tier_unavailable", message: "No model", retryable: false, skipped: [] };
+    const threadId = `thr_card_oracle_${starts.length}`;
+    f.world.threads.set(threadId, { projectId: (input as StartInput).projectId });
+    return { outcome: "success", threadId, hostId: "host_example", providerId: "codex", model: "model-example" };
+  };
+  const structured = registerOracleAnswerTool(f.bb, f.store);
+  const tool = f.harness.inspection.registrations.agentTools.find(({ name }) => name === "work_board_answer_oracle_question")!;
+  for (const id of [ORACLE, UI]) f.world.threads.set(id, { projectId: ORACLE_PROJECT });
+  await writeOracleBinding(f.bb, f.project.id, { threadId: ORACLE });
+  writeOracleMode(f.bb, f.project.id, "autonomous");
+  const ui = options.ui ?? "autonomous";
+  if (ui !== "off") {
+    writeUiOracleEnabled(f.bb, f.project.id, true);
+    await writeOracleBinding(f.bb, f.project.id, { threadId: UI }, undefined, "ui");
+    writeOracleMode(f.bb, f.project.id, ui, undefined, "ui");
+  }
+  if (options.perCard) {
+    for (const audience of ["decision", "ui"] as const) {
+      writeOracleCardSetting(f.bb, f.project.id, "sessionType", "card", undefined, audience);
+      writeOracleCardSetting(f.bb, f.project.id, "cardProject", ORACLE_PROJECT, undefined, audience);
+    }
+  }
+  const card = f.card();
+  const attach = (fileName = "mockup.html", taskId = card.id) =>
+    f.store.tasks.createAttachment({ taskId, fileName, mime: "text/html", sizeBytes: 10, blobPath: `blob-${fileName}-${Math.random()}`, isImage: false }).id;
+  const create = async (input: Record<string, unknown>) =>
+    await structured.handlers.createQuestion({ taskId: card.id, kind: "decision", askedByThread: ASKER, prompt: "Which layout?", mode: "single", options: ["Compact", "Spacious"], ...input } as never);
+  const ask = async (input: Record<string, unknown> = {}) => (await create(input)).question;
+  const check = (input: Record<string, unknown> = {}) => ask({ kind: "check", prompt: "Is the mockup right?", options: ["Approve", "Reject"], ...input });
+  const update = async (question: Question, input: Record<string, unknown>) => await structured.handlers.updateQuestion({
+    questionId: question.id, revision: question.revision, prompt: "Is the mockup right?", mode: "single", options: question.options, reopen: true, authorName: "Lead", ...input,
+  } as never);
+  const sent = (threadId: string) => f.world.sent.filter((message) => message.threadId === threadId).map((message) => message.text);
+  const uiBlocks = (threadId = UI) => sent(threadId).filter((text) => text.startsWith(UI_ORACLE_PREFIX)).map((text) => JSON.parse(text.slice(UI_ORACLE_PREFIX.length)));
+  const recipients = (questionId: string) => [ORACLE, UI].filter((threadId) => sent(threadId).some((text) => text.includes(`"questionId":"${questionId}"`)));
+  const route = (questionId: string) => db.prepare<[string], { audience: string; state: string; delivery: string; reason: string | null }>("SELECT audience, state, delivery, reason FROM oracle_routes WHERE question_id=?").get(questionId);
+  const delivered = (questionId: string) => vi.waitFor(() => expect(route(questionId)?.delivery).toBe("accepted"));
+  const saved = (questionId: string) => structured.listQuestions(card.id).find((question) => question.id === questionId)!;
+  const answer = (threadId: string, question: Question, option: number | null, extra: Record<string, unknown> = {}) =>
+    tool.execute({ cardId: card.id, questionId: question.id, revision: question.revision, ...(option === null ? {} : { selectedOptionIds: [question.options[option]!.id] }), ...extra } as never,
+      { threadId, projectId: ORACLE_PROJECT, signal: new AbortController().signal } as never) as Promise<{ content: Array<{ text: string }>; isError?: boolean }>;
+  const ownerAnswer = async (questionId: string, option: number) => {
+    const current = saved(questionId);
+    return await structured.handlers.answerQuestion({ questionId, revision: current.revision, selectedOptionIds: [current.options[option]!.id], answerText: current.answerText, authorName: "You" } as never);
+  };
+  const owned = async () => ((await f.harness.callRpc("questionCounts", { taskIds: [card.id] })) as { counts: { unanswered: number }[] }).counts[0]!.unanswered;
+  return { ...f, db, starts, structured, card, newCard: f.card, attach, create, ask, check, update, sent, uiBlocks, recipients, route, delivered, saved, answer, ownerAnswer, owned };
+}
+
+describe("which Oracle gets a question", () => {
+  it.each([
+    ["off", { uiDecision: [ORACLE], uiCheck: [], decision: [ORACLE], check: [] }],
+    ["test", { uiDecision: [UI], uiCheck: [UI], decision: [ORACLE], check: [] }],
+    ["autonomous", { uiDecision: [UI], uiCheck: [UI], decision: [ORACLE], check: [] }],
+  ] as const)("sends each question to one recipient with the UI Oracle %s", async (ui, expected) => {
+    const f = await setup({ ui });
+    const mockup = f.attach();
+    const questions = {
+      uiDecision: await f.ask({ ui: true, prompt: "Which button look?" }),
+      uiCheck: await f.check({ ui: true, mockup }),
+      decision: await f.ask({ prompt: "Which store?" }),
+      check: await f.check({ prompt: "Is the release right?" }),
+    };
+    for (const [name, question] of Object.entries(questions)) {
+      const want = expected[name as keyof typeof expected];
+      await vi.waitFor(() => expect(f.recipients(question.id)).toEqual(want));
+    }
+    await pause();
+    for (const [name, question] of Object.entries(questions)) expect(f.recipients(question.id)).toEqual(expected[name as keyof typeof expected]);
+    // A test copy is never a route: the owner answers.
+    if (ui === "test") expect(f.route(questions.uiCheck.id)).toBeUndefined();
+  });
+
+  it("leaves the question with the owner when the UI Oracle has no session", async () => {
+    const f = await setup();
+    await writeOracleBinding(f.bb, f.project.id, { threadId: null }, undefined, "ui");
+    const question = await f.ask({ ui: true });
+    await pause();
+    expect(f.recipients(question.id)).toEqual([]);
+    expect(f.route(question.id)).toBeUndefined();
+    expect(await f.owned()).toBe(1);
+  });
+});
+
+describe("a mockup check of the UI Oracle", () => {
+  it("carries the file, takes a Reject with remarks once, and comes back with them after the fix", async () => {
+    const f = await setup();
+    const mockup = f.attach("mockup.html");
+    const question = await f.check({ ui: true, mockup });
+    await f.delivered(question.id);
+    expect(f.uiBlocks()).toEqual([expect.objectContaining({
+      cardId: f.card.id, cardKey: "EXA-1", questionId: question.id, revision: 1, mode: "autonomous", kind: "check",
+      mockup: expect.objectContaining({ attachmentId: mockup, fileName: "mockup.html", mime: "text/html", sizeBytes: 10 }),
+      previous: null, answerInstructions: UI_ORACLE_ANSWER_INSTRUCTIONS,
+    })]);
+    expect(await f.owned()).toBe(0);
+
+    expect((await f.answer(ORACLE, question, 0)).content[0]!.text).toContain("not authorized");
+    expect((await f.answer(UI, question, 1)).content[0]!.text).toContain("A Reject needs your remarks");
+    expect((await f.answer(UI, question, null, { answerText: "Looks fine" })).content[0]!.text).toContain("exactly one listed option");
+    expect((await f.answer(UI, question, 1, { answerText: "The switch is missing" })).isError).toBeUndefined();
+    await vi.waitFor(() => expect(f.sent(ASKER)).toHaveLength(1));
+    expect(f.sent(ASKER)[0]).toContain("Answered by UI Oracle (autonomous mode)");
+    expect(f.sent(ASKER)[0]).toContain("The switch is missing");
+    expect(f.saved(question.id).answeredBy).toBe("UI Oracle");
+
+    const fixed = f.attach("mockup.html");
+    const reopened = (await f.update(f.saved(question.id), { mockup: fixed })).question;
+    await vi.waitFor(() => expect(f.uiBlocks()).toHaveLength(2));
+    expect(f.uiBlocks()[1]).toMatchObject({
+      questionId: question.id, revision: reopened.revision, mockup: { attachmentId: fixed },
+      previous: { questionId: question.id, answer: "Reject", remarks: "The switch is missing", answeredBy: "UI Oracle", mockupAttachmentId: mockup },
+    });
+
+    await f.delivered(question.id);
+    expect((await f.answer(UI, reopened, 1, { answerText: "Still missing on a phone" })).isError).toBeUndefined();
+    const next = f.attach("mockup.html");
+    const unmarked = await f.create({ kind: "check", prompt: "Changed: is it right now?", options: ["Approve", "Reject"], supersedes: { questionId: question.id, revision: f.saved(question.id).revision } });
+    expect(unmarked.warnings?.join("\n")).toContain("pass --ui --mockup");
+    const replacement = await f.check({ ui: true, mockup: next, prompt: "Changed: is the new one right?", supersedes: { questionId: unmarked.question.id, revision: 1 } });
+    await f.delivered(replacement.id);
+    // The unmarked link in between was never answered, so there is no round to carry from it.
+    expect(f.uiBlocks().at(-1)).toMatchObject({ questionId: replacement.id, previous: null });
+  });
+
+  it("carries the replaced check's remarks, and releases the route of the check it replaces", async () => {
+    const f = await setup();
+    const first = await f.check({ ui: true, mockup: f.attach("a.html") });
+    await f.delivered(first.id);
+    await f.answer(UI, first, 1, { answerText: "Too wide" });
+    const next = await f.check({ ui: true, mockup: f.attach("b.html"), prompt: "Changed: is it narrow enough?", supersedes: { questionId: first.id, revision: f.saved(first.id).revision } });
+    await f.delivered(next.id);
+    expect(f.uiBlocks().at(-1)).toMatchObject({ questionId: next.id, previous: { questionId: first.id, remarks: "Too wide" } });
+
+    const last = await f.check({ prompt: "Changed: check the release", supersedes: { questionId: next.id, revision: 1 } });
+    expect(f.route(next.id)).toMatchObject({ state: "released", reason: "superseded" });
+    expect((await f.answer(UI, next, 0)).isError).toBe(true);
+    expect(f.route(last.id)).toBeUndefined();
+  });
+
+  it("delivers an Approve once, and the owner's takeover with the same choice sends nothing again", async () => {
+    const f = await setup();
+    const question = await f.check({ ui: true, mockup: f.attach() });
+    await f.delivered(question.id);
+    expect((await f.answer(UI, question, 0)).isError).toBeUndefined();
+    await vi.waitFor(() => expect(f.sent(ASKER)).toHaveLength(1));
+    expect(f.sent(ASKER)[0]).toContain("1 of 1 check approved");
+    expect(f.sent(ASKER)[0]).not.toContain("The owner confirmed");
+    await f.ownerAnswer(question.id, 0);
+    await pause();
+    expect(f.saved(question.id).answeredBy).toBe("You");
+    expect(f.sent(ASKER)).toHaveLength(1);
+    // The newest answer wins and is sent; the Oracle can no longer change it.
+    await f.ownerAnswer(question.id, 1);
+    await vi.waitFor(() => expect(f.sent(ASKER)).toHaveLength(2));
+    expect(f.sent(ASKER)[1]).toContain("rejected");
+    expect((await f.answer(UI, f.saved(question.id), 0)).isError).toBe(true);
+  });
+
+  it("answers a UI decision with a listed option, which the decision Oracle cannot", async () => {
+    const f = await setup();
+    const ui = await f.ask({ ui: true });
+    const plain = await f.ask({ prompt: "Which store?" });
+    await f.delivered(ui.id);
+    await f.delivered(plain.id);
+    expect((await f.answer(ORACLE, ui, 0)).isError).toBe(true);
+    expect((await f.answer(UI, plain, 0)).isError).toBe(true);
+    expect((await f.answer(UI, ui, 1)).isError).toBeUndefined();
+    await vi.waitFor(() => expect(f.sent(ASKER)).toHaveLength(1));
+    expect(f.sent(ASKER)[0]).toContain("Spacious");
+    expect(f.saved(ui.id).answeredBy).toBe("UI Oracle");
+    const listed = (await f.structured.handlers.listQuestions({ taskId: f.card.id })).questions.find((question) => question.id === ui.id) as unknown as { oracle: unknown };
+    expect(listed.oracle).toEqual({ state: "answered", threadId: UI, audience: "ui" });
+  });
+});
+
+describe("back to the owner", () => {
+  const open = (f: Awaited<ReturnType<typeof setup>>, id: string) => expect(f.saved(id)).toMatchObject({ answeredBy: null, selectedOptionIds: [] });
+
+  it("returns a check it cannot decide, one of an archived session and one of a turned-off Oracle, without a verdict", async () => {
+    const f = await setup();
+    const check = () => f.check({ ui: true, mockup: f.attach() });
+    const declined = await check();
+    await f.delivered(declined.id);
+    expect((await f.answer(UI, declined, null, { cannotDecide: true })).isError).toBeUndefined();
+    expect(f.route(declined.id)).toMatchObject({ state: "released", reason: "cannot_decide" });
+    open(f, declined.id);
+
+    const archived = await check();
+    await f.delivered(archived.id);
+    onThreadGone(f.bb, { id: UI }, "archived");
+    expect(f.route(archived.id)).toMatchObject({ state: "released", reason: "thread_archived" });
+    open(f, archived.id);
+
+    const off = await check();
+    await f.delivered(off.id);
+    writeUiOracleEnabled(f.bb, f.project.id, false);
+    expect(f.route(off.id)).toMatchObject({ state: "released", reason: "settings_changed" });
+    open(f, off.id);
+    expect(await f.owned()).toBe(3);
+    expect(f.sent(ASKER)).toEqual([]);
+  });
+
+  it("changes of one Oracle keep the other's held questions", async () => {
+    const f = await setup();
+    const ui = await f.check({ ui: true, mockup: f.attach() });
+    const plain = await f.ask({ prompt: "Which store?" });
+    await f.delivered(ui.id);
+    await f.delivered(plain.id);
+    writeOracleMode(f.bb, f.project.id, "test");
+    expect(f.route(plain.id)).toMatchObject({ state: "released" });
+    expect(f.route(ui.id)).toMatchObject({ state: "assigned" });
+    writeOracleMode(f.bb, f.project.id, "autonomous");
+    const again = await f.ask({ prompt: "Which queue?" });
+    await f.delivered(again.id);
+    writeOracleMode(f.bb, f.project.id, "test", undefined, "ui");
+    expect(f.route(ui.id)).toMatchObject({ state: "released", reason: "settings_changed" });
+    expect(f.route(again.id)).toMatchObject({ state: "assigned" });
+  });
+
+  it("keeps a check whose mockup was removed, and says so", async () => {
+    const f = await setup();
+    const mockup = f.attach();
+    const question = await f.check({ ui: true, mockup });
+    await f.delivered(question.id);
+    await f.answer(UI, question, 1, { answerText: "Too wide" });
+    f.store.tasks.deleteAttachment(mockup);
+    const result = await f.update(f.saved(question.id), {});
+    expect(result.warnings?.join("\n")).toContain("pass --mockup");
+    expect(f.route(question.id)).toMatchObject({ state: "released" });
+    open(f, question.id);
+    expect(await f.owned()).toBe(1);
+  });
+
+  it("returns a question whose card session does not start", async () => {
+    const f = await setup({ perCard: true, start: "refused" });
+    const question = await f.check({ ui: true, mockup: f.attach() });
+    await vi.waitFor(() => expect(f.route(question.id)).toMatchObject({ state: "released", reason: "start_failed" }));
+    open(f, question.id);
+  });
+});
+
+describe("one UI Oracle session per card", () => {
+  it("is separate from the decision Oracle's, with its own role, time and close", async () => {
+    const f = await setup({ perCard: true });
+    const plain = await f.ask({ prompt: "Which store?" });
+    await f.delivered(plain.id);
+    const ui = await f.check({ ui: true, mockup: f.attach() });
+    await f.delivered(ui.id);
+    expect(f.starts.map(({ title, brief }) => [title, brief.split(".")[0]])).toEqual([
+      ["Oracle · EXA-1", "You are the Oracle of card EXA-1"],
+      ["UI Oracle · EXA-1", "You are the UI Oracle of card EXA-1, not the decision Oracle"],
+    ]);
+    expect(f.starts[1]!.brief).toContain("instructions/ui/role.md");
+    expect(f.uiBlocks("thr_card_oracle_2")).toHaveLength(1);
+    const view = await f.structured.handlers.listQuestions({ taskId: f.card.id });
+    expect(view).toMatchObject({ oracleThreadId: "thr_card_oracle_1", uiOracleThreadId: "thr_card_oracle_2" });
+
+    const listed = async (role?: string) => ((await f.harness.callRpc("listTaskThreads", { taskId: f.card.id, reconcile: false, ...(role ? { role } : {}) })) as { oracleSessions?: { threadId: string; role: string }[] }).oracleSessions?.map(({ threadId, role }) => [threadId, role]);
+    expect(await listed()).toEqual([["thr_card_oracle_1", "oracle"], ["thr_card_oracle_2", "ui-oracle"]]);
+    expect(await listed("ui-oracle")).toEqual([["thr_card_oracle_2", "ui-oracle"]]);
+    expect(getTaskCostSpans(f.db, f.card.id).spans.map((span) => span.threadId)).toEqual(["thr_card_oracle_1", "thr_card_oracle_2"]);
+    const reported = deliveryHistory(f.db, f.store.tasks, { projectId: "proj_example", from: "2000-01-01T00:00:00.000Z", to: "2100-01-01T00:00:00.000Z" }).cards[0]!;
+    expect(reported.sessions.map(({ threadId, role }) => [threadId, role]).sort()).toEqual([["thr_card_oracle_1", "oracle"], ["thr_card_oracle_2", "ui-oracle"]]);
+
+    await f.close(f.card);
+    await vi.waitFor(() => expect([...f.world.archived].sort()).toEqual(["thr_card_oracle_1", "thr_card_oracle_2"]));
+  });
+});
+
+describe("asking and settings", () => {
+  it("refuses a check without a mockup, a foreign or unmarked mockup, one session for both and the reserved name", async () => {
+    const f = await setup();
+    const other = f.newCard("Other");
+    const mockup = f.attach();
+    await expect(f.check({ ui: true })).rejects.toThrow(/needs --mockup/);
+    await expect(f.check({ mockup })).rejects.toThrow("--mockup requires --ui");
+    await expect(f.check({ ui: true, mockup: f.attach("other.html", other.id) })).rejects.toThrow(/is not on EXA-1/);
+    const comment = f.store.tasks.createComment({ taskId: f.card.id, kind: "agent", authorName: "Lead", body: "Mockup" });
+    const onComment = f.store.tasks.createAttachment({ commentId: comment.id, fileName: "c.html", mime: "text/html", sizeBytes: 1, blobPath: "blob-comment", isImage: false }).id;
+    await expect(f.check({ ui: true, mockup: onComment })).resolves.toBeDefined();
+    const plain = await f.ask({ prompt: "Which store?" });
+    await expect(f.update(plain, { mockup, prompt: "Which store?", reopen: false })).rejects.toThrow(/asked with --ui/);
+    await expect(writeOracleBinding(f.bb, f.project.id, { threadId: ORACLE }, undefined, "ui")).rejects.toThrow(/both/);
+    await expect(writeOracleBinding(f.bb, f.project.id, { threadId: UI })).rejects.toThrow(/both/);
+    await expect(f.harness.callRpc("answerQuestion", { questionId: plain.id, revision: 1, selectedOptionIds: [plain.options[0]!.id], authorName: "ui oracle" })).rejects.toThrow("The author name UI Oracle is reserved");
+  });
+
+  it("asks from the CLI with --ui and --mockup and lists the UI Oracle's session by name", async () => {
+    const f = await setup({ perCard: true });
+    const added = await f.harness.runCli(["question", "add", "EXA-1", "--kind", "check", "--ui", "--mockup", f.attach(), "--prompt", "Is it right?"]);
+    expect(added.exitCode, added.stderr).toBe(0);
+    await vi.waitFor(() => expect(f.uiBlocks("thr_card_oracle_1")).toHaveLength(1));
+    await vi.waitFor(async () => expect((await f.harness.runCli(["threads", "EXA-1"])).stdout).toContain("UI Oracle · EXA-1"));
+  });
+
+  it("reports the UI Oracle's keys, off by default", async () => {
+    const f = await setup({ ui: "off" });
+    expect(((await f.harness.callRpc("config.get", { projectId: f.project.id })) as { values: Record<string, unknown> }).values).toMatchObject({
+      uiOracleEnabled: "off", uiOracleMode: "test", uiOracleThread: null, uiOracleProject: null, uiOracleSessionType: "permanent", oracleThread: ORACLE, oracleMode: "autonomous",
+    });
+    await expect(f.harness.callRpc("config.set", { projectId: f.project.id, key: "uiOracleProject", value: "proj_oracle" })).rejects.toThrow(/read-only/);
+    await expect(f.harness.callRpc("config.set", { projectId: f.project.id, key: "uiOracleEnabled", value: "on" })).rejects.toThrow(/project manager/);
+  });
+});

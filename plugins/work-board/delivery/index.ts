@@ -10,7 +10,7 @@ import { isClosed, isClosedAsDone, resolveRoles } from "../shared/status-roles";
 import { DEFAULT_TASK_STATUSES, statusLabel } from "../shared/statuses";
 import { effectiveInProgressStatus } from "../shared/workflow-policy";
 import { isImportEntry } from "../transitions/rpc";
-import { ORACLE_ROLE } from "../shared/session-roles";
+import { ORACLE_HISTORY_ROLE } from "../db/oracle-routes";
 
 type Db = ReturnType<BbPluginApi["storage"]["database"]>;
 type Input = z.output<(typeof publicRpcContract)["deliveryHistory"]["input"]>;
@@ -156,7 +156,7 @@ function details(db: Db, page: History[]): Card[] {
     SELECT task_id, thread_id, role FROM (
       SELECT 0 AS rank, task_id, thread_id, role FROM task_session_roles WHERE task_id ${onPage}
       UNION ALL SELECT 1, task_id, thread_id, role FROM task_threads WHERE task_id ${onPage} AND role IS NOT NULL
-      UNION ALL SELECT 2, task_id, thread_id, '${ORACLE_ROLE}' FROM card_oracle_history WHERE task_id ${onPage}
+      UNION ALL SELECT 2, task_id, thread_id, ${ORACLE_HISTORY_ROLE} FROM card_oracle_history WHERE task_id ${onPage}
     ) ORDER BY rank
   `).all(ids, ids, ids)) roles.set(row.task_id, (roles.get(row.task_id) ?? new Map<string, string>()).set(row.thread_id, row.role));
 

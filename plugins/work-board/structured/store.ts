@@ -19,6 +19,8 @@ import { endPauses } from "../pause/store";
 import { planningOn } from "../shared/project-settings";
 import { defaultTaskThreadId, deliverCommentToLatestAgent, notifyThread } from "../steer";
 import { answeredRoute, bindOracleHooks, captureOracle, dispatchOracle, isReservedOracleName, liveRoute, ORACLE_ANSWER_SOURCE_LINE, ORACLE_AUTHOR, ORACLE_BINDINGS, oracleAnswerProven, oracleHeldIds, oracleView, OracleRefusal, rebuildSnapshot, recoverOracle, releaseQuestionRoutes, type OracleCaller, type OracleSnapshot } from "./oracle";
+import { cardOracleThread, mockupFile, saveUiMark, uiMark } from "../db/oracle-routes";
+import { isOracleName, ORACLE_NAMES, type OracleAudience } from "../shared/oracle";
 import { checkOutbox } from "./check-outbox";
 import { errorMessage } from "../shared/errors";
 import { planReviewThread, wakeReviewer } from "../plans/delivery";
@@ -27,7 +29,6 @@ import { planDebtService } from "../plan-debt/service";
 import { openPlanDebt, recordPlanDebtEvent } from "../plan-debt/store";
 import { planDebtCheckRefusal } from "../shared/plan-debt";
 import { createPlanStore } from "../plans/store";
-import { cardOracleThread } from "../db/oracle-routes";
 import { buildOwnerReviewSettledMessage, buildResultCopyMessage, buildReviewPausedMessage, buildReviewResumedMessage } from "../shared/plan-notes";
 import {
   questionSchema,
@@ -230,6 +231,10 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
     const task = other && other.task_id !== question.taskId ? store.tasks.getTask(other.task_id) : undefined;
     return task ? { taskId: task.id, key: task.key, archived: Boolean(task.archivedAt) } : undefined;
   };
+  const assertMockup = (taskId: string, attachmentId: string) => {
+    if (!mockupFile(db, taskId, attachmentId))
+      throw new Error(`Attachment ${attachmentId} is not on ${taskKey(taskId)}; --mockup names a file attached to this card or to one of its comments.`);
+  };
   const listQuestions = (taskId: string): TaskQuestion[] =>
     db
       .prepare<[string], { payload: string }>(
@@ -378,14 +383,16 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
    * `initial` answers an open revision Oracle holds; `change` revises Oracle's own answer on its current revision with the assignment unbroken.
    * Every failure leaves the question, route, comments and notifications untouched, and none names the binding.
    */
-  const authorizeOracle = (current: TaskQuestion, input: AnswerInput, oracle: OracleCaller): { mode: "initial" | "change"; generation: number } => {
+  const authorizeOracle = (current: TaskQuestion, input: AnswerInput, oracle: OracleCaller): { mode: "initial" | "change"; generation: number; audience: OracleAudience } => {
     const task = store.tasks.getTask(current.taskId);
     const project = task && store.tasks.getProject(task.projectId);
     if (!task || !project || task.id !== oracle.cardId) throw new OracleRefusal("This question is not on that card.");
     if (task.archivedAt || isClosedStatus(project, task.status)) throw new OracleRefusal("The card is closed; the owner decides.");
-    if ((current.kind ?? "decision") !== "decision" || current.spec) throw new OracleRefusal("This kind of question is answered by the owner.");
+    // The route says which Oracle holds the question; only the UI Oracle's routes may hold a check.
+    const audience = db.prepare<[string], { audience: OracleAudience }>("SELECT audience FROM oracle_routes WHERE question_id=?").get(current.id)?.audience ?? "decision";
+    if (((current.kind ?? "decision") !== "decision" && audience !== "ui") || current.spec) throw new OracleRefusal("This kind of question is answered by the owner.");
     if (current.withdrawnAt || current.supersededBy) throw new OracleRefusal("This question was withdrawn or replaced.");
-    const settings = db.prepare<[string], { mode: string; thread_id: string | null; bb_project_id: string | null; generation: number }>(`SELECT mode, thread_id, bb_project_id, generation FROM ${ORACLE_BINDINGS} WHERE task_id=?`).get(task.id);
+    const settings = db.prepare<[string, string], { mode: string; thread_id: string | null; bb_project_id: string | null; generation: number }>(`SELECT mode, thread_id, bb_project_id, generation FROM ${ORACLE_BINDINGS} WHERE task_id=? AND audience=?`).get(task.id, audience);
     if (!settings || settings.mode !== "autonomous" || settings.thread_id !== oracle.threadId || settings.bb_project_id !== oracle.projectId)
       throw new OracleRefusal("This session is not authorized to answer this question.");
     const ref = { questionId: current.id, revision: current.revision, generation: settings.generation };
@@ -394,16 +401,16 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
       const route = liveRoute(db, ref);
       if (!route || route.thread_id !== oracle.threadId || route.bb_project_id !== oracle.projectId || route.delivery === "queued")
         throw new OracleRefusal("This question is not assigned to this session.");
-      return { mode: "initial", generation: settings.generation };
+      return { mode: "initial", generation: settings.generation, audience };
     }
     const route = answeredRoute(db, ref);
-    if (!route || route.answered_revision !== current.revision || route.thread_id !== oracle.threadId || route.bb_project_id !== oracle.projectId || current.answeredBy !== ORACLE_AUTHOR)
+    if (!route || route.answered_revision !== current.revision || route.thread_id !== oracle.threadId || route.bb_project_id !== oracle.projectId || current.answeredBy !== ORACLE_NAMES[audience])
       throw new OracleRefusal("This answer can no longer be changed by this session.");
-    return { mode: "change", generation: settings.generation };
+    return { mode: "change", generation: settings.generation, audience };
   };
 
   async function answerQuestion(input: AnswerInput, delegation?: { threadId: string; request: string }, peer = false, oracle?: OracleCaller): Promise<Awaited<ReturnType<AnswerHandler>> & { effects?: Promise<OracleEffects> }> {
-    if (!oracle && isReservedOracleName(input.authorName)) throw new Error("The author name Oracle is reserved for verified Oracle answers");
+    if (!oracle && isReservedOracleName(input.authorName)) throw new Error(`The author name ${input.authorName!.trim().toLowerCase() === "oracle" ? ORACLE_NAMES.decision : ORACLE_NAMES.ui} is reserved for verified Oracle answers`);
     const iteration = iterationQuestion(db, input.questionId);
     if (iteration) {
       if (!oracle && (delegation || input.agentAnswer || peer)) throw new Error("Only the owner app answers a plan iteration decision");
@@ -444,8 +451,9 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
       }).then(() => effects) };
     }
     if (!delegation && !oracle && delegatedAnswerThread(input.authorName)) throw new Error("Use the manager's session CLI to answer for the owner");
-    const authorName = oracle ? ORACLE_AUTHOR : delegation ? `agent (${delegation.threadId}) for the owner` : input.authorName;
-    const attribution = oracle ? "Answered by Oracle (autonomous mode)" : delegation ? `Answered by @thread:${delegation.threadId} for the owner` : null;
+    // An Oracle answer takes the name of the Oracle that holds the question, known once it is authorized inside the write.
+    let authorName = delegation ? `agent (${delegation.threadId}) for the owner` : input.authorName;
+    let attribution = delegation ? `Answered by @thread:${delegation.threadId} for the owner` : null;
     let withdrawn = false;
     let debtEvent = false, sameAnswer = false, takeover = false;
     let notice = "";
@@ -456,6 +464,10 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
     const question = store.transaction(() => {
       const current = getQuestion(input.questionId);
       const granted = oracle ? authorizeOracle(current, input, oracle) : undefined;
+      if (granted) {
+        authorName = ORACLE_NAMES[granted.audience];
+        attribution = `Answered by ${authorName} (autonomous mode)`;
+      }
       assertQuestionCurrent(current);
       const before = openDecisionIds(db, current.taskId).length;
       const attachmentIds = input.attachmentIds ?? [];
@@ -474,6 +486,11 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
         throw new Error("Question changed; reload it before answering");
       const clearing = !input.selectedOptionIds.length && !input.answerText?.trim();
       if (oracle && clearing) throw new OracleRefusal("Oracle cannot clear an answer.");
+      if (granted && current.kind === "check") {
+        if (input.selectedOptionIds.length !== 1) throw new OracleRefusal("A check takes exactly one listed option in selectedOptionIds.");
+        if (!input.answerText?.trim() && verdictOf({ options: current.options, selectedOptionIds: input.selectedOptionIds, answerText: null }) === "problem")
+          throw new OracleRefusal("A Reject needs your remarks in answerText.");
+      }
       if (delegation) {
         const task = store.tasks.getTask(current.taskId)!;
         if (configuredManager(db, task.projectId) !== delegation.threadId)
@@ -505,7 +522,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
       // Attachments make a save a change, but only options and text make it a new answer.
       sameAnswer = JSON.stringify([...current.selectedOptionIds].sort()) === JSON.stringify([...next.selectedOptionIds].sort()) && current.answerText === next.answerText;
       // The owner replacing Oracle's answer with the same choice is a deliberate takeover: its own attribution is saved, and no effect is repeated.
-      takeover = !oracle && !delegation && sameAnswer && !clearing && current.answeredBy === ORACLE_AUTHOR;
+      takeover = !oracle && !delegation && sameAnswer && !clearing && isOracleName(current.answeredBy);
       if (sameAnswer && oracle) throw new OracleRefusal("That answer is already saved.");
       if (sameAnswer && !attachmentIds.length && !takeover) return current;
       next.history = [...current.history, questionSnapshot(current)];
@@ -550,7 +567,8 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
       ).run(comment.id, id);
       // A check answer goes through the outbox, written with the answer; a decision is sent directly below.
       // A pipeline step's check is answered to nobody; it only stops counting as open for the answers held on the card.
-      if (next.kind === "check" && pipelineOwned) outbox.release(next.taskId);
+      // A takeover of a check with the same choice and no files says nothing new: the Oracle's answer, sent or still held, stands.
+      if (next.kind === "check" && (pipelineOwned || (takeover && !attachmentIds.length))) outbox.release(next.taskId);
       else if (next.kind === "check") {
         const attachmentLines = store.tasks.listAttachmentsForComment(comment.id).map(a => `Attachment: ${a.fileName} (${a.sizeBytes} bytes) — \`bb work-board attachment get ${a.id} --out <path>\``);
         outcome = outbox.record({ question: next, previous: current, commentId: comment.id, authorName, block: notice, attachmentLines });
@@ -590,7 +608,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
         const live = findQuestion(question.id);
         if (!live || live.withdrawnAt || isQuestionOpen(live)) return false;
         if (live.revision === question.revision) return true;
-        return live.revision === question.revision + 1 && live.answeredBy !== ORACLE_AUTHOR
+        return live.revision === question.revision + 1 && !isOracleName(live.answeredBy)
           && JSON.stringify([...live.selectedOptionIds].sort()) === JSON.stringify([...question.selectedOptionIds].sort()) && live.answerText === question.answerText
           && quietTakeover(live);
       };
@@ -676,7 +694,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
     | "setTemplate"
     | "deleteTemplate"
   > = {
-    listQuestions: ({ taskId }) => { const oracleThreadId = cardOracleThread(db, taskId); return { ...(oracleThreadId ? { oracleThreadId } : {}), questions: listQuestions(taskId).map(question => {
+    listQuestions: ({ taskId }) => { const oracleThreadId = cardOracleThread(db, taskId), uiOracleThreadId = cardOracleThread(db, taskId, "ui"); return { ...(oracleThreadId ? { oracleThreadId } : {}), ...(uiOracleThreadId ? { uiOracleThreadId } : {}), questions: listQuestions(taskId).map(question => {
       const commentId = answerCommentId(question);
       const supersedesTask = linkedTask(question, question.supersedes);
       const supersededByTask = linkedTask(question, question.supersededBy);
@@ -704,6 +722,10 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
       assertNotPlanQuestion(input.taskId, input.prompt, input.steps ?? []);
       if (input.supersedes && input.kind !== "check")
         throw new Error("--supersedes replaces an owner check, so the new question must be --kind check; ask a decision without --supersedes.");
+      if (input.mockup && !input.ui) throw new Error("--mockup requires --ui");
+      if (input.ui && input.kind === "check" && !input.mockup)
+        throw new Error("A --ui check needs --mockup ATTACHMENT_ID, the file the UI Oracle looks at. Acceptance of the installed product stays with the owner: ask it without --ui.");
+      if (input.mockup) assertMockup(input.taskId, input.mockup);
       const now = new Date().toISOString();
       const question = questionSchema.parse({
         id: createUlid(),
@@ -733,6 +755,8 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
       if (input.supersedes && !cross && (!predecessor || predecessor.taskId !== input.taskId))
         throw new Error(`Question ${input.supersedes.questionId} is not on ${taskKey(input.taskId)}; --supersedes names a check on the same card (see \`bb work-board question list ${taskKey(input.taskId)}\`).`);
       const warnings: string[] = [];
+      if (input.supersedes && !input.ui && predecessor && uiMark(db, predecessor.id, predecessor.revision))
+        warnings.push(`Check ${predecessor.id} was asked with --ui; this one goes to the owner. To send it to the UI Oracle, pass --ui --mockup ATTACHMENT_ID.`);
       let sourceTaskId: string | undefined;
       let oracleSnapshot: OracleSnapshot | undefined;
       const wake = store.transaction(() => {
@@ -745,6 +769,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
           db.prepare<[string, string]>("UPDATE task_questions SET payload = ? WHERE id = ?")
             .run(JSON.stringify(questionSchema.parse({ ...target, supersededBy: question.id, supersededAt: now })), target.id);
           outbox.dropUnsent(target.id);
+          releaseQuestionRoutes(db, target.id, "superseded");
         } else if (input.supersedes) {
           // Read and linked in the same write as the insert, so of two replacements of one check only one wins.
           const { questionId, revision } = input.supersedes;
@@ -762,6 +787,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
             .run(JSON.stringify(questionSchema.parse({ ...target, supersededBy: question.id, supersededAt: now })), target.id);
           // The agent never saw an answer that was still waiting to be sent; the replacement is asked in its place.
           outbox.dropUnsent(target.id);
+          releaseQuestionRoutes(db, target.id, "superseded");
         } else if (question.kind === "check") {
           // Two checks may share a prompt and differ in their step targets, so a duplicate is saved and only warned about.
           const prompt = normalizedPrompt(question.prompt);
@@ -775,6 +801,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
           "INSERT INTO task_questions (id, task_id, payload) VALUES (?, ?, ?)",
         ).run(question.id, question.taskId, JSON.stringify(question));
         recordReadiness(question, input);
+        if (input.ui) saveUiMark(db, question.id, question.revision, input.mockup ?? null);
         // Routed in the same write as the question, so no reader sees it as the owner's before it is Oracle's.
         oracleSnapshot = captureOracle(db, question);
         syncDecisionLabel(question.taskId);
@@ -796,6 +823,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
       if (iterationQuestion(db, previous.id)) throw new Error("This plan iteration decision cannot be edited or reopened");
       let wake: Wake = null;
       let oracleSnapshot: OracleSnapshot | undefined;
+      const warnings: string[] = [];
       const question = store.transaction(() => {
         const current = getQuestion(input.questionId);
         assertQuestionCurrent(current);
@@ -828,7 +856,13 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
             JSON.stringify(value) ===
             JSON.stringify(current[key as keyof typeof content]),
         );
-        if (unchanged && !input.reopen) return current;
+        const mark = uiMark(db, current.id, current.revision);
+        if (input.mockup) {
+          if (!mark) throw new Error("--mockup applies to a question asked with --ui; ask a new question with --ui --mockup");
+          assertMockup(current.taskId, input.mockup);
+        }
+        const newMockup = input.mockup !== undefined && input.mockup !== mark?.attachmentId;
+        if (unchanged && !input.reopen && !newMockup) return current;
         if (current.answeredBy && !input.reopen)
           throw new Error(
             "Question has an answer; confirm reopen to clear it and request a new decision",
@@ -858,6 +892,11 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
           "UPDATE task_questions SET payload = ? WHERE id = ?",
         ).run(JSON.stringify(next), next.id);
         outbox.dropUnsent(next.id);
+        if (mark) {
+          const mockup = input.mockup ?? mark.attachmentId;
+          saveUiMark(db, next.id, next.revision, mockup);
+          if (mockup && !mockupFile(db, next.taskId, mockup)) warnings.push(`The mockup ${mockup} is no longer on ${taskKey(next.taskId)}, so this question stays with the owner. To send it to the UI Oracle, pass --mockup ATTACHMENT_ID.`);
+        }
         // A new revision ends the earlier assignment; it is assigned again from scratch when the mode and binding allow.
         releaseQuestionRoutes(db, next.id, "reissued");
         oracleSnapshot = captureOracle(db, next);
@@ -876,7 +915,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
       bb.realtime.publish("comments:changed", { taskId: question.taskId });
       outbox.kick();
       const planWake = await announce(wake);
-      return { question, ...(planWake ? { planWake } : {}) };
+      return { question, ...(planWake ? { planWake } : {}), ...(warnings.length ? { warnings } : {}) };
     },
     async withdrawQuestion(input) {
       if (iterationQuestion(db, input.questionId)) throw new Error("Use the card question to change this plan iteration decision");

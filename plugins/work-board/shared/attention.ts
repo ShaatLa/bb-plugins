@@ -31,6 +31,8 @@ export function managerProblemText(lookup: ManagerLookup, mode: "off" | "live" =
 }
 
 const trackerProjectId = z.string().regex(/^[0-7][0-9A-HJKMNP-TV-Z]{25}$/);
+/** Which Oracle a settings call reads or writes; without it, the decision Oracle. */
+const oracleAudience = z.enum(["decision", "ui"]).optional();
 
 export const attentionKindStateSchema = z.object({
   effective: z.object({ mode: z.enum(["off", "live"]), generation: z.number().int() }).strict(),
@@ -68,12 +70,17 @@ const settingsSchema = z.object({
 /** The owner's settings calls; they join the app's tasks contract, since the settings UI cannot carry a plugin caller. */
 export const attentionUiMethods = {
   getOracleSettings: {
-    input: z.object({ projectId: trackerProjectId }).strict(),
-    output: z.object({ bbProjectId: z.string().nullable(), threadId: z.string().nullable(), mode: z.enum(["test", "autonomous"]), sessionType: oracleSessionTypeSchema, cardProjectId: z.string().nullable(), tier: z.string(), reasoning: oracleReasoningSchema, linkedBbProjectId: z.string().nullable() }).strict(),
+    input: z.object({ projectId: trackerProjectId, audience: oracleAudience }).strict(),
+    /** `enabled` is reported for the UI Oracle only: the decision Oracle has no switch. */
+    output: z.object({ bbProjectId: z.string().nullable(), threadId: z.string().nullable(), mode: z.enum(["test", "autonomous"]), sessionType: oracleSessionTypeSchema, cardProjectId: z.string().nullable(), tier: z.string(), reasoning: oracleReasoningSchema, linkedBbProjectId: z.string().nullable(), enabled: z.boolean().optional() }).strict(),
   },
   /** One value of the per-card type, or the type itself. */
   updateOracleCardSetting: {
-    input: z.object({ projectId: trackerProjectId, key: z.enum(["sessionType", "cardProject", "tier", "reasoning"]), value: z.string().max(100).nullable() }).strict(),
+    input: z.object({ projectId: trackerProjectId, key: z.enum(["sessionType", "cardProject", "tier", "reasoning"]), value: z.string().max(100).nullable(), audience: oracleAudience }).strict(),
+    output: z.object({ ok: z.literal(true) }).strict(),
+  },
+  updateUiOracleEnabled: {
+    input: z.object({ projectId: trackerProjectId, enabled: z.boolean() }).strict(),
     output: z.object({ ok: z.literal(true) }).strict(),
   },
   /** The model tiers of the linked bb project, as Spawn Gate holds them. */
@@ -82,11 +89,11 @@ export const attentionUiMethods = {
     output: z.object({ tiers: z.array(z.object({ name: z.string(), models: z.array(z.string()) }).strict()) }).strict(),
   },
   updateOracleBinding: {
-    input: z.object({ projectId: trackerProjectId, bbProjectId: z.string().regex(/^proj_[A-Za-z0-9_-]+$/).nullable(), threadId: z.string().regex(/^thr_[A-Za-z0-9_-]+$/).nullable() }).strict(),
+    input: z.object({ projectId: trackerProjectId, bbProjectId: z.string().regex(/^proj_[A-Za-z0-9_-]+$/).nullable(), threadId: z.string().regex(/^thr_[A-Za-z0-9_-]+$/).nullable(), audience: oracleAudience }).strict(),
     output: z.object({ ok: z.literal(true) }).strict(),
   },
   updateOracleMode: {
-    input: z.object({ projectId: trackerProjectId, mode: z.enum(["test", "autonomous"]) }).strict(),
+    input: z.object({ projectId: trackerProjectId, mode: z.enum(["test", "autonomous"]), audience: oracleAudience }).strict(),
     output: z.object({ ok: z.literal(true) }).strict(),
   },
   getAttentionSettings: {

@@ -79,6 +79,13 @@ const ROWS: { name: string; key: string; value: unknown; other: unknown; after?:
   { name: "oracleCardProject", key: "oracleCardProject", value: "proj_oracle", other: null },
   { name: "oracleTier", key: "oracleTier", value: "fast", other: "top" },
   { name: "oracleReasoning", key: "oracleReasoning", value: "xhigh", other: "high" },
+  { name: "uiOracleEnabled", key: "uiOracleEnabled", value: "on", other: "off" },
+  { name: "uiOracleMode", key: "uiOracleMode", value: "autonomous", other: "test" },
+  { name: "uiOracleThread", key: "uiOracleThread", value: "thr_ui_oracle", other: null },
+  { name: "uiOracleSessionType", key: "uiOracleSessionType", value: "card", other: "permanent" },
+  { name: "uiOracleCardProject", key: "uiOracleCardProject", value: "proj_oracle", other: null },
+  { name: "uiOracleTier", key: "uiOracleTier", value: "fast", other: "top" },
+  { name: "uiOracleReasoning", key: "uiOracleReasoning", value: "xhigh", other: "high" },
   { name: "status flag", key: "statusRequiresApprovedPlan.in_review", value: true, other: false },
 ];
 

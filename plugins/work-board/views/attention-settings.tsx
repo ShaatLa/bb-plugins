@@ -11,6 +11,7 @@ import { DisclosureSummary } from "../components/disclosure.js";
 import { formatRelativeTime } from "./activity/time.js";
 import { useThreadName, useThreadNames } from "../components/thread-names.js";
 import { isSideChatShapedThread } from "../shared/side-chat.js";
+import { ORACLE_NAMES, type OracleAudience } from "../shared/oracle.js";
 import { useOrderClock, useTasksQuery, useTasksRpc } from "../shell/data.js";
 import { ColumnRow, InfoButton, SelectRow, SettingsCard, SwitchRow, useSaveStatus } from "./settings-card.js";
 
@@ -162,7 +163,7 @@ function ManagerControls({ projectId, save }: { projectId: string; save: ReturnT
   const query = useTasksQuery((client) => { const readAt = stamp(); return client.call("config.get", { projectId }).then((data) => ({ ...data, readAt })); }, ["projects:changed"], [projectId]);
   return (
     <div className="space-y-3">
-      <OracleControls projectId={projectId} />
+      <Oracles projectId={projectId} />
       <StoppedLeads projectId={projectId} save={save} value={query.data?.values.leadIdleNotices} minutes={query.data?.values.leadIdleMinutes} refresh={query.refresh} />
       <AutomaticPause projectId={projectId} save={save} value={query.data?.values.autoPause} refresh={query.refresh} />
       <WorkQueueMode projectId={projectId} save={save} value={query.data?.values.queueMode} refresh={query.refresh} />
@@ -179,14 +180,32 @@ const ORACLE_MODES = [["test", "Test"], ["autonomous", "Autonomous"]] as const;
 const ORACLE_SESSION_TYPES = [["permanent", "Permanent session"], ["card", "Session per card"]] as const;
 const ORACLE_REASONING = [["medium", "Medium"], ["high", "High"], ["xhigh", "Extra high"]] as const;
 const ORACLE_MODE_HINTS = {
-  permanent: {
-    test: "The Oracle gets a copy of each decision question. You answer on the card.",
-    autonomous: "The Oracle answers decision questions on the card. Checks, permissions and approvals stay with you.",
+  decision: {
+    permanent: {
+      test: "The Oracle gets a copy of each decision question. You answer on the card.",
+      autonomous: "The Oracle answers decision questions on the card. Checks, permissions and approvals stay with you.",
+    },
+    card: {
+      test: "You answer on the card. The Oracle replies in its own chat, which remains available after the card closes.",
+      autonomous: "The Oracle answers decision questions on the card. Its chat is archived when the card moves to Done or Canceled.",
+    },
   },
-  card: {
-    test: "You answer on the card. The Oracle replies in its own chat, which remains available after the card closes.",
-    autonomous: "The Oracle answers decision questions on the card. Its chat is archived when the card moves to Done or Canceled.",
+  ui: {
+    permanent: {
+      test: "The UI Oracle gets a copy of each mockup check and interface decision. You answer on the card.",
+      autonomous: "The UI Oracle answers mockup checks and interface decisions on the card. Acceptance of the installed product, permissions and approvals stay with you.",
+    },
+    card: {
+      test: "You answer on the card. The UI Oracle replies in its own chat, which remains available after the card closes.",
+      autonomous: "The UI Oracle answers mockup checks and interface decisions on the card. Its chat is archived when the card moves to Done or Canceled.",
+    },
   },
+} as const;
+/** With an autonomous UI Oracle some checks are no longer yours, so the permanent decision Oracle's hint says so. */
+const HINT_WITH_UI_ANSWERS = "The Oracle answers decision questions on the card. Mockup checks and interface decisions go to the UI Oracle; other checks, permissions and approvals stay with you.";
+const PROJECT_HINTS = {
+  decision: "The first decision question starts the card’s Oracle in this bb project.",
+  ui: "The first mockup check or interface question starts the card’s UI Oracle in this bb project.",
 } as const;
 /** A tier target without its provider: `codex/model-example` reads as `model-example`. */
 const modelName = (target: string) => target.slice(target.indexOf("/") + 1);
@@ -196,7 +215,8 @@ const NO_PROJECT = "none";
 type OracleSettings = { cardProjectId: string | null; tier: string; reasoning: "medium" | "high" | "xhigh"; linkedBbProjectId: string | null };
 
 /** Where the card's own Oracle starts and on which models. */
-function OracleCardControls({ projectId, settings, save }: { projectId: string; settings: OracleSettings; save: (key: "cardProject" | "tier" | "reasoning", value: string) => void }) {
+function OracleCardControls({ projectId, audience, settings, save }: { projectId: string; audience: OracleAudience; settings: OracleSettings; save: (key: "cardProject" | "tier" | "reasoning", value: string) => void }) {
+  const name = ORACLE_NAMES[audience];
   const projects = useTasksQuery(async client => (await client.call("listBbProjects")).bbProjects, ["projects:changed"], []);
   const tiers = useTasksQuery(async client => (await client.call("listOracleTiers", { projectId })).tiers, ["projects:changed"], [projectId]);
   const { tier, cardProjectId } = settings;
@@ -214,20 +234,34 @@ function OracleCardControls({ projectId, settings, save }: { projectId: string; 
     : saved ? `Spawn Gate starts the first available model: ${saved.models.map(modelName).join(", then ")}.`
     : `Spawn Gate has no tier ${tier} for the linked bb project.`;
   return <>
-    <SelectRow label="Oracle project" value={cardProjectId ?? NO_PROJECT} options={projectOptions} disabled={!projects.data} trailingSpace columns
-      hint="The first decision question starts the card’s Oracle in this bb project."
+    <SelectRow label={`${name} project`} value={cardProjectId ?? NO_PROJECT} options={projectOptions} disabled={!projects.data} trailingSpace columns
+      hint={PROJECT_HINTS[audience]}
       onChange={value => { if (value !== NO_PROJECT) save("cardProject", value); }} />
-    <SelectRow label="Model tier" ariaLabel="Oracle model tier" value={tier} options={(names.includes(tier) ? names : [tier, ...names]).map(name => [name, name] as const)} disabled={!tiers.data} trailingSpace columns
+    <SelectRow label="Model tier" ariaLabel={`${name} model tier`} value={tier} options={(names.includes(tier) ? names : [tier, ...names]).map(name => [name, name] as const)} disabled={!tiers.data} trailingSpace columns
       hint={tierHint} onChange={value => save("tier", value)} />
-    <SelectRow label="Reasoning" ariaLabel="Oracle reasoning" value={settings.reasoning} options={ORACLE_REASONING} disabled={false} trailingSpace columns
+    <SelectRow label="Reasoning" ariaLabel={`${name} reasoning`} value={settings.reasoning} options={ORACLE_REASONING} disabled={false} trailingSpace columns
       onChange={value => save("reasoning", value)} />
   </>;
 }
 
-/** The Oracle session, picked from every BB project, and what it does with decision questions. */
-function OracleControls({ projectId }: { projectId: string }) {
+/** The decision Oracle and the UI Oracle, each with its own settings. */
+function Oracles({ projectId }: { projectId: string }) {
+  const decision = useTasksQuery(client => client.call("getOracleSettings", { projectId }), ["projects:changed"], [projectId]);
+  const ui = useTasksQuery(client => client.call("getOracleSettings", { projectId, audience: "ui" }), ["projects:changed"], [projectId]);
+  return <>
+    <OracleControls projectId={projectId} audience="decision" query={decision} uiAnswers={Boolean(ui.data?.enabled && ui.data.mode === "autonomous")} />
+    <OracleControls projectId={projectId} audience="ui" query={ui} />
+  </>;
+}
+
+type OracleRead = OracleSettings & { bbProjectId: string | null; threadId: string | null; mode: "test" | "autonomous"; sessionType: "permanent" | "card"; enabled?: boolean };
+
+/** One Oracle's session, picked from every BB project, and what it does with its questions. Only the UI Oracle has a switch. */
+function OracleControls({ projectId, audience, query, uiAnswers = false }: {
+  projectId: string; audience: OracleAudience; query: Pick<ReturnType<typeof useTasksQuery<OracleRead>>, "data" | "error" | "refresh">; uiAnswers?: boolean;
+}) {
   const rpc = useTasksRpc();
-  const query = useTasksQuery(client => client.call("getOracleSettings", { projectId }), ["projects:changed"], [projectId]);
+  const name = ORACLE_NAMES[audience];
   // The session being saved, shown until the settings read it back.
   const [picked, setPicked] = useState<{ threadId: string | null }>();
   const latest = useRef(0);
@@ -242,39 +276,54 @@ function OracleControls({ projectId }: { projectId: string }) {
     setPicked({ threadId: next?.threadId ?? null });
     setError("");
     try {
-      await rpc.call("updateOracleBinding", { projectId, bbProjectId: next?.bbProjectId ?? null, threadId: next?.threadId ?? null });
+      await rpc.call("updateOracleBinding", { projectId, audience, bbProjectId: next?.bbProjectId ?? null, threadId: next?.threadId ?? null });
       await query.refresh();
     } catch (e) {
-      if (latest.current === request) failed(e, "Could not save Oracle session");
+      if (latest.current === request) failed(e, `Could not save ${name} session`);
     } finally {
       if (latest.current === request) setPicked(undefined);
     }
   };
+  const write = (action: () => Promise<unknown>, fallback: string) => {
+    setError("");
+    void action().then(() => query.refresh()).catch(e => failed(e, fallback));
+  };
   const sessionType = query.data?.sessionType ?? "permanent";
   const mode = query.data?.mode ?? "test";
-  const saveSetting = (key: "sessionType" | "cardProject" | "tier" | "reasoning", value: string) => {
-    setError("");
-    void rpc.call("updateOracleCardSetting", { projectId, key, value }).then(() => query.refresh()).catch(e => failed(e, "Could not save the Oracle setting"));
-  };
+  const enabled = audience === "decision" || query.data?.enabled === true;
+  const saveSetting = (key: "sessionType" | "cardProject" | "tier" | "reasoning", value: string) =>
+    write(() => rpc.call("updateOracleCardSetting", { projectId, audience, key, value }), `Could not save the ${name} setting`);
   return <div className="space-y-3 rounded-lg border border-border px-4 py-3">
     <div className="space-y-1">
-      <h4 className="text-sm font-medium">Oracle</h4>
-      <p className="text-xs text-muted-foreground">A session that helps with decision questions.</p>
+      {audience === "decision" ? <>
+        <h4 className="text-sm font-medium">{name}</h4>
+        <p className="text-xs text-muted-foreground">A session that helps with decision questions.</p>
+      </> : <>
+        <div className="flex items-center justify-between gap-2">
+          <h4 className="text-sm font-medium">{name}</h4>
+          <Switch aria-label={name} checked={query.data?.enabled === true} disabled={!query.data}
+            onCheckedChange={enabled => write(() => rpc.call("updateUiOracleEnabled", { projectId, enabled }), "Could not turn the UI Oracle on or off")} />
+        </div>
+        <p className="text-xs text-muted-foreground">{enabled ? "A second session that looks at mockups and answers interface questions."
+          : "A second session for mockup checks and interface decisions. Off: mockup checks stay with you, and interface decisions go to the Oracle."}</p>
+      </>}
     </div>
-    <SelectRow label="Session type" ariaLabel="Oracle session type" value={sessionType} options={ORACLE_SESSION_TYPES} disabled={!query.data} trailingSpace columns
-      onChange={value => saveSetting("sessionType", value)} />
-    {query.data && sessionType === "card" ? <OracleCardControls projectId={projectId} settings={query.data} save={saveSetting} /> : <ColumnRow label={<span className="block">Session</span>}>
-      <div className="flex min-w-0 items-center gap-2">
-        <ThreadPicker allProjects projectId={null} labelPrefix="Oracle session" emptyLabel="No session" searchPlaceholder="Search by session name"
-          className="w-48 min-w-0" value={threadId ?? ""} disabled={!query.data}
-          onChange={(id, _title, bbProjectId) => { if (bbProjectId) void save({ bbProjectId, threadId: id }); }} />
-        {threadId ? <Button type="button" variant="ghost" size="icon" className="size-7 shrink-0 text-muted-foreground" aria-label="Remove Oracle session" onClick={() => void save(null)}><Icon name="Trash2" className="size-3.5" /></Button>
-          : <span aria-hidden className="size-7 shrink-0" />}
-      </div>
-    </ColumnRow>}
-    <SelectRow label="Mode" ariaLabel="Oracle mode" value={mode} options={ORACLE_MODES} disabled={!query.data} trailingSpace columns
-      hint={ORACLE_MODE_HINTS[sessionType][mode]}
-      onChange={mode => { setError(""); void rpc.call("updateOracleMode", { projectId, mode }).then(() => query.refresh()).catch(e => failed(e, "Could not save Oracle mode")); }} />
+    {enabled ? <>
+      <SelectRow label="Session type" ariaLabel={`${name} session type`} value={sessionType} options={ORACLE_SESSION_TYPES} disabled={!query.data} trailingSpace columns
+        onChange={value => saveSetting("sessionType", value)} />
+      {query.data && sessionType === "card" ? <OracleCardControls projectId={projectId} audience={audience} settings={query.data} save={saveSetting} /> : <ColumnRow label={<span className="block">Session</span>}>
+        <div className="flex min-w-0 items-center gap-2">
+          <ThreadPicker allProjects projectId={null} labelPrefix={`${name} session`} emptyLabel="No session" searchPlaceholder="Search by session name"
+            className="w-48 min-w-0" value={threadId ?? ""} disabled={!query.data}
+            onChange={(id, _title, bbProjectId) => { if (bbProjectId) void save({ bbProjectId, threadId: id }); }} />
+          {threadId ? <Button type="button" variant="ghost" size="icon" className="size-7 shrink-0 text-muted-foreground" aria-label={`Remove ${name} session`} onClick={() => void save(null)}><Icon name="Trash2" className="size-3.5" /></Button>
+            : <span aria-hidden className="size-7 shrink-0" />}
+        </div>
+      </ColumnRow>}
+      <SelectRow label="Mode" ariaLabel={`${name} mode`} value={mode} options={ORACLE_MODES} disabled={!query.data} trailingSpace columns
+        hint={uiAnswers && sessionType === "permanent" && mode === "autonomous" ? HINT_WITH_UI_ANSWERS : ORACLE_MODE_HINTS[audience][sessionType][mode]}
+        onChange={mode => write(() => rpc.call("updateOracleMode", { projectId, audience, mode }), `Could not save ${name} mode`)} />
+    </> : null}
     {problem ? <p role="alert" className="text-xs text-destructive">{problem}</p> : null}
   </div>;
 }

@@ -4,8 +4,8 @@ import { assertNoSecretsInValue } from "../shared/secret-guard";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
-export { DEFAULT_SESSION_ROLES, LEAD_ROLE, MAX_SESSION_ROLES, ORACLE_ROLE, SESSION_ROLES_KEY, roleKeySchema, sessionRoleSchema, type SessionRole } from "../shared/session-roles";
-import { DEFAULT_SESSION_ROLES, MAX_SESSION_ROLES, ORACLE_ROLE, SESSION_ROLES_KEY, sessionRoleSchema, type SessionRole } from "../shared/session-roles";
+export { DEFAULT_SESSION_ROLES, LEAD_ROLE, MAX_SESSION_ROLES, ORACLE_ROLE, SESSION_ROLES_KEY, isOracleRole, roleKeySchema, sessionRoleSchema, type SessionRole } from "../shared/session-roles";
+import { DEFAULT_SESSION_ROLES, MAX_SESSION_ROLES, SESSION_ROLES_KEY, isOracleRole, sessionRoleSchema, type SessionRole } from "../shared/session-roles";
 
 export type SessionRoleCatalog = { roles: SessionRole[]; revision: number; explicit: boolean };
 
@@ -16,8 +16,8 @@ export function sessionRoleCatalog(db: Database, projectId: string): SessionRole
   return { roles: z.array(sessionRoleSchema).parse(JSON.parse(row.roles)), revision: row.revision, explicit: true };
 }
 
-/** Whether a session may be given this role; never the system's own `oracle`, even from a catalog that lists it. */
-export const isActiveRole = (catalog: SessionRoleCatalog, key: string) => key !== ORACLE_ROLE && catalog.roles.some((role) => role.key === key);
+/** Whether a session may be given this role; never the system's own Oracle roles, even from a catalog that lists one. */
+export const isActiveRole = (catalog: SessionRoleCatalog, key: string) => !isOracleRole(key) && catalog.roles.some((role) => role.key === key);
 
 /** The catalog an owner or manager wants: validated, unique, secret-free; the order is kept. */
 export function normalizeCatalog(value: unknown): SessionRole[] {

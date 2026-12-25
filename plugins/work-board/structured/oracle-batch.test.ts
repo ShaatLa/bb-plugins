@@ -165,7 +165,7 @@ function fixture(mode: Mode, options: { oracleProject?: string } = {}) {
   const call = (method: string, input: unknown) => f.harness.callRpc(method, input) as Promise<any>;
   const answerAs = (cardId: string, questionId: string, revision: number, optionId: string) =>
     tool.execute({ cardId, questionId, revision, selectedOptionIds: [optionId] } as never, { threadId: ORACLE, projectId: oracleProject, signal: new AbortController().signal } as never) as Promise<{ isError?: boolean; content: Array<{ text: string }> }>;
-  const binding = () => ({ bb_project_id: oracleProject, thread_id: ORACLE, mode, generation: 1, session_type: "permanent" as const, card_tier: "top", card_reasoning: "high" });
+  const binding = () => ({ audience: "decision" as const, bb_project_id: oracleProject, thread_id: ORACLE, mode, generation: 1, session_type: "permanent" as const, card_tier: "top", card_reasoning: "high" });
   const accepted = (id: string) => waitFor(() => expect(route(id)?.delivery).toBe("accepted"));
   const sentTexts = () => rows().map(row => threads.text(row));
   return { ...f, makeCard: f.card, threads, structured, tool, card, ask, revise, rows, blocks, route, call, answerAs, binding, accepted, sentTexts, oracleProject };

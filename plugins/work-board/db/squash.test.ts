@@ -158,13 +158,35 @@ describe("squashed schema", () => {
     open(db); open(db);
     expect(db.prepare("SELECT thread_id FROM task_threads").all()).toEqual([{ thread_id: "thr_worker" }]);
     expect(db.prepare("SELECT thread_id, role FROM task_session_roles").all()).toEqual([{ thread_id: "thr_oracle", role: "lead" }]);
-    expect(db.prepare("SELECT * FROM card_oracle_history").all()).toEqual([{ thread_id: "thr_oracle", task_id: "card", started_at: "2026-01-01T00:00:00.000Z", ended_at: null }]);
+    expect(db.prepare("SELECT * FROM card_oracle_history").all()).toEqual([{ thread_id: "thr_oracle", task_id: "card", started_at: "2026-01-01T00:00:00.000Z", ended_at: null, audience: "decision" }]);
     const spans = () => ["card", "other"].map((id) => ownedSpans(db as never, [id]));
     const own = { taskId: "card", threadId: "thr_oracle", from: Date.parse("2026-01-01T00:00:00.000Z"), to: null };
     expect(spans()).toEqual([{ spans: [own], unsure: [] }, { spans: [], unsure: [] }]);
     const archivedAt = Date.parse("2026-01-01T01:00:00.000Z");
     settleOracleHistory(db as never, "thr_oracle", { archivedAt }, true, "2026-01-01T02:00:00.000Z");
     expect(spans()).toEqual([{ spans: [{ ...own, to: archivedAt }], unsure: [] }, { spans: [], unsure: [] }]);
+    db.close();
+  });
+
+  it("adds the UI Oracle off and keeps the saved Oracle settings, routes and card sessions as the decision Oracle's", () => {
+    const db = new Database(":memory:");
+    const migrations = MIGRATIONS as Array<(typeof MIGRATIONS)[number]>;
+    const later = migrations.splice(migrations.findIndex((migration) => typeof migration === "string" && migration.includes("CREATE TABLE ui_questions")));
+    try { open(db); } finally { migrations.push(...later); }
+    db.prepare("INSERT INTO projects(id,name,prefix,color,created_at) VALUES ('p','Example','EXA','blue','t')").run();
+    db.prepare("INSERT INTO tasks(id,project_id,number,title,status,priority,position,created_at,updated_at) VALUES ('card','p',1,'Work','todo','none',1,'t','t')").run();
+    db.prepare("INSERT INTO oracle_settings (tracker_id, bb_project_id, thread_id, mode, session_type, card_project_id) VALUES ('p','proj_oracle','thr_oracle','autonomous','card','proj_oracle')").run();
+    db.prepare("INSERT INTO oracle_sessions (thread_id, task_id, tracker_id, bb_project_id) VALUES ('thr_card', 'card', 'p', 'proj_oracle')").run();
+    const settings = db.prepare("SELECT * FROM oracle_settings").get() as Record<string, unknown>;
+    const columns = (db.prepare("PRAGMA table_info(oracle_routes)").all() as Array<{ name: string; notnull: number; dflt_value: unknown; type: string }>);
+    const route: Record<string, unknown> = Object.fromEntries(columns.filter((column) => column.notnull && column.dflt_value === null).map((column) => [column.name, column.type === "INTEGER" ? 1 : "x"]));
+    Object.assign(route, { question_id: "q", task_id: "card", tracker_id: "p", state: "assigned", delivery: "accepted" });
+    db.prepare(`INSERT INTO oracle_routes (${Object.keys(route).join(",")}) VALUES (${Object.keys(route).map(() => "?").join(",")})`).run(...Object.values(route));
+
+    open(db); open(db);
+    expect(db.prepare("SELECT * FROM oracle_settings").get()).toEqual({ ...settings, ui_enabled: 0, ui_bb_project_id: null, ui_thread_id: null, ui_mode: "test", ui_generation: 1, ui_session_type: "permanent", ui_card_project_id: null, ui_card_tier: "top", ui_card_reasoning: "high" });
+    expect(db.prepare("SELECT question_id, state, audience FROM oracle_routes").all()).toEqual([{ question_id: "q", state: "assigned", audience: "decision" }]);
+    expect(db.prepare("SELECT thread_id, task_id, audience FROM oracle_sessions").all()).toEqual([{ thread_id: "thr_card", task_id: "card", audience: "decision" }]);
     db.close();
   });
 

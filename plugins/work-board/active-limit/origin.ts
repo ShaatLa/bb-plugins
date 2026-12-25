@@ -28,7 +28,7 @@ function windowOf(db: Database, projectId: string, taskId: string, from: string,
   // Only an answer to a question that was already open at the previous read can have released the card at that read and given the slot back now.
   // A verified Oracle answer (the route that recorded it agrees with the saved revision) is named as such; its cause is neutral about who decided.
   const answers = db.prepare<[string, string, string, string], { at: string; oracle: number }>(
-    `SELECT json_extract(q.payload,'$.updatedAt') AS at, (json_extract(q.payload,'$.answeredBy')='Oracle' AND EXISTS (SELECT 1 FROM oracle_routes r WHERE r.question_id=q.id AND r.answered_revision=json_extract(q.payload,'$.revision'))) AS oracle
+    `SELECT json_extract(q.payload,'$.updatedAt') AS at, (json_extract(q.payload,'$.answeredBy') IN ('Oracle','UI Oracle') AND EXISTS (SELECT 1 FROM oracle_routes r WHERE r.question_id=q.id AND r.answered_revision=json_extract(q.payload,'$.revision'))) AS oracle
      FROM task_questions q WHERE q.task_id=? AND ${live} AND ${answered} AND json_extract(q.payload,'$.updatedAt')>=? AND json_extract(q.payload,'$.updatedAt')<=? AND json_extract(q.payload,'$.createdAt')<?`)
     .all(taskId, from, to, from).map((answer) => answer.oracle
       ? { path: "Oracle answer", at: answer.at, cause: "the question the card was waiting on was answered, so it counts again; no admission is involved" }

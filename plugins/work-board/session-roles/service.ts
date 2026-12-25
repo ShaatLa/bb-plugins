@@ -6,7 +6,7 @@ import type { WorkFacts } from "../active-limit/occupancy";
 import { consumeGrant } from "./grants";
 import { applyLeadStart } from "./lead-start";
 import { revokeDodCheckGrants } from "../dod/grants";
-import { LEAD_ROLE, ORACLE_ROLE, isActiveRole, normalizeCatalog, sessionRoleCatalog, writeCatalog, type SessionRoleCatalog } from "./catalog";
+import { LEAD_ROLE, isActiveRole, isOracleRole, normalizeCatalog, sessionRoleCatalog, writeCatalog, type SessionRoleCatalog } from "./catalog";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
@@ -169,9 +169,9 @@ export function correctRoleWrite(db: Database, input: { task: Pick<Task, "id" | 
 export function replaceCatalog(db: Database, input: { projectId: string; roles: unknown; expectedRevision: number; actor: { kind: "owner" } | { kind: "manager"; authorization: string } }): SessionRoleCatalog {
   const roles = normalizeCatalog(input.roles);
   // Only a new entry is refused: a catalog that already lists the key stays readable and editable.
-  const listsOracle = (list: readonly { key: string }[]) => list.some((role) => role.key === ORACLE_ROLE);
-  if (listsOracle(roles) && !listsOracle(sessionRoleCatalog(db, input.projectId).roles))
-    throw new Error(`Invalid sessionRoles: the key ${ORACLE_ROLE} is reserved for Work Board's own Oracle`);
+  const listed = new Set(sessionRoleCatalog(db, input.projectId).roles.map((role) => role.key));
+  const reserved = roles.find((role) => isOracleRole(role.key) && !listed.has(role.key));
+  if (reserved) throw new Error(`Invalid sessionRoles: the key ${reserved.key} is reserved for Work Board's own Oracle`);
   if (input.actor.kind === "manager") consumeGrant(db, input.actor.authorization, input.projectId, { kind: "catalog", projectId: input.projectId, roles, expectedRevision: input.expectedRevision });
   return writeCatalog(db, input.projectId, roles, input.expectedRevision);
 }
