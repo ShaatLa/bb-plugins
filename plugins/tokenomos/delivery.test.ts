@@ -113,7 +113,7 @@ it('exports allowlisted rows through the CLI and runs the bundled example', asyn
     expect(cards).toHaveLength(2);expect(cards[0].reviews.filter((r:{kind:string})=>r.kind==='code')).toHaveLength(3);
     expect(Object.keys(cards[0]).sort()).toEqual(['economics','gaps','key','outcome','reviews','type']);
     expect(Object.keys(sessions[0]).sort()).toEqual(['cardKey','role','spans','threadId']);
-    expect(Object.keys(prs[0]).sort()).toEqual(['cardKeys','cost','number','partial','repository','split']);
+    expect(Object.keys(prs[0]).sort()).toEqual(['additions','buildMs','cardKeys','changedFiles','ciPartial','cost','deletions','number','openToMergeMs','partial','queueMs','repository','reruns','split']);
     expect(Object.keys(spend[0]).sort()).toEqual(['cost','from','hourly','threadId','to']);
     expect(prs.find((p:{number:number})=>p.number===1).cardKeys).toEqual(['EXA-1','EXA-2']);
     expect(spend).toHaveLength(2);expect(spend.find((u:{threadId:string})=>u.threadId==='thr_coord').cost.usd).toBeNull();
@@ -641,4 +641,187 @@ it('says nothing about losses or models before the first recorded hour',async()=
     expect(r.previous).toMatchObject({available:true,losses:null,models:[]});
     expect(r.current.losses).not.toBeNull(); expect(r.current.models).toHaveLength(1);
   } finally {db.close();}
+});
+
+/** Card times are offsets in seconds from a moment inside the current window. */
+const base=now-D/2, at=(n:number)=>base+n*1000;
+type Span=[thread:string,from:number,to:number];
+function task(key:string,length:number,spans:Span[],extra:Record<string,unknown>={}) {
+  return {...c,key,closedAt:iso(at(length)),statuses:[{status:'todo',from:iso(at(-5000)),to:iso(at(-4000))},{status:'planning',from:iso(at(0)),to:iso(at(length))},{status:'done',from:iso(at(length)),to:null}],
+    sessions:spans.map(([threadId,from,to])=>({threadId,role:'executor',spans:[{from:iso(at(from)),to:iso(at(to))}]})),reviews:[],prs:[] as unknown[],pauses:[] as unknown[]|undefined,gaps:[] as string[],...extra};
+}
+const pause=(reason:string,from:number,to:number|null)=>({reason,from:iso(at(from)),to:to===null?null:iso(at(to))});
+function withTurns(turns:[thread:string,from:number,to:number|null][]) {
+  const db=fixture(); db.exec('DELETE FROM turns');
+  // Recording began long before the tasks of these tests.
+  db.prepare("INSERT INTO usage_hourly(hour,provider,model,project_id,thread_id,calls,fresh_in) VALUES (?,?,?,?,?,?,?)").run(now-190*D,'claude-code','claude-sonnet-5-5','proj_other','thr_old',1,1);
+  const insert=db.prepare('INSERT INTO turns(thread_id,turn_id,started_at,completed_at) VALUES (?,?,?,?)');
+  turns.forEach(([thread,from,to],i)=>insert.run(thread,`t${i}`,at(from),to===null?0:at(to)));
+  return db;
+}
+const history=(cards:unknown[],ci?:(input:{repository:string;refs:string[]})=>unknown)=>sdk({callRpc:async({method,input}:{method:string;input:{repository:string;refs:string[]}})=>{
+  if(method==='listProjects') return {projects:[project]};
+  if(method==='buildTimes.v1') { if(!ci) throw Error('plugin_missing'); return ci(input); }
+  return {cards,nextCursor:null};
+}});
+
+it('splits each task cycle into parts that never overlap and weighs tasks equally',async()=>{
+  const db=withTurns([['thr_a',-5,20],['thr_b',10,35],['thr_a',90,110],['thr_c',0,200]]);try {
+    const first=task('EXA-1',100,[['thr_a',-10,150],['thr_b',-10,150]],{pauses:[pause('owner_question',30,60),pause('other',50,80)]});
+    const r=await economics(db,history([first]),input,settings);
+    expect(r.current.cards[0]).toMatchObject({workMs:45_000,timeSplit:{ownerWaitMs:25_000,pauseMs:20_000,otherMs:10_000,coverage:{partial:false}}});
+    expect(r.current.cardTime).toEqual({shares:{work:.45,ownerWait:.25,pause:.2,other:.1},samples:1,coverage:{partial:false,reasons:[]}});
+    expect(r.current.medianWorkMs).toMatchObject({value:45_000,partial:false});
+    const two=await economics(db,history([first,task('EXA-2',200,[['thr_c',0,200]])]),input,settings);
+    expect(two.current.cardTime.samples).toBe(2);
+    expect(two.current.cardTime.shares!.work).toBeCloseTo(.725);
+    expect(two.current.cardTime.shares!.ownerWait).toBeCloseTo(.125);
+  }finally{db.close();}
+});
+
+it('clips work to assignment spans and pauses to the cycle',async()=>{
+  const db=withTurns([['thr_a',-50,100]]);try {
+    const run=async(card:unknown)=>(await economics(db,history([card]),input,settings)).current;
+    const assigned=await run(task('EXA-1',100,[['thr_a',10,30]],{pauses:[pause('manual',-20,5),pause('manual',60,null)]}));
+    expect(assigned.cards[0]).toMatchObject({workMs:20_000,timeSplit:{ownerWaitMs:0,pauseMs:45_000,otherMs:35_000}});
+    const unrecorded=await run(task('EXA-1',100,[['thr_a',10,30]],{pauses:undefined}));
+    expect(unrecorded.cards[0].timeSplit).toMatchObject({pauseMs:0,otherMs:80_000,coverage:{partial:true,reasons:['pauses_unavailable']}});
+    expect(unrecorded.cardTime).toMatchObject({samples:1,coverage:{partial:true,reasons:['pauses_unavailable']}});
+    const instant=await run(task('EXA-1',0,[['thr_a',-10,0]]));
+    expect(instant.cards[0]).toMatchObject({cycleMs:0,workMs:0,timeSplit:{ownerWaitMs:0,pauseMs:0,otherMs:0,shares:null}});
+    expect(instant.cardTime).toEqual({shares:null,samples:0,coverage:{partial:false,reasons:[]}});
+    const noStart=task('EXA-1',100,[['thr_a',0,100]],{statuses:[{status:'planning',from:iso(at(0)),to:iso(at(100))},{status:'done',from:iso(at(100)),to:null}]});
+    const unknown=await run(noStart);
+    expect(unknown.cards[0].timeSplit).toBeNull();
+    expect(unknown.cardTime).toMatchObject({shares:null,samples:0,coverage:{partial:true,reasons:['start_unknown']}});
+  }finally{db.close();}
+});
+
+it('tells unknown work from a known zero',async()=>{
+  // thr_ok has its turns outside the cycle, thr_open has one unfinished turn, thr_half a measured and an unfinished one.
+  const db=withTurns([['thr_ok',-500,-400],['thr_open',10,null],['thr_half',0,40],['thr_half',50,null]]);try {
+    const run=async(cards:unknown[])=>(await economics(db,history(cards),input,settings)).current;
+    const lost=await run([task('EXA-1',100,[],{sessions:[{threadId:'thr_lost',role:'executor',spans:[]}],gaps:['session_times_incomplete']})]);
+    expect(lost.cards[0]).toMatchObject({workMs:null,timeSplit:null});
+    expect(lost.cardTime).toMatchObject({shares:null,samples:0,coverage:{partial:true,reasons:['session_times_incomplete']}});
+    const open=await run([task('EXA-1',100,[['thr_open',0,100]]),task('EXA-2',100,[['thr_ok',-600,100]])]);
+    expect(open.cards.find(x=>x.key==='EXA-1')).toMatchObject({workMs:null,timeSplit:null});
+    expect(open.cards.find(x=>x.key==='EXA-2')).toMatchObject({workMs:0,timeSplit:{otherMs:100_000,coverage:{partial:false}}});
+    expect(open.cardTime).toMatchObject({shares:{work:0,other:1},samples:1,coverage:{partial:true,reasons:['turn_times_incomplete']}});
+    const half=await run([task('EXA-1',100,[['thr_half',0,100]])]);
+    expect(half.cards[0]).toMatchObject({workMs:40_000,timeSplit:{otherMs:60_000,coverage:{partial:true,reasons:['turn_times_incomplete']}}});
+    expect(half.cardTime).toMatchObject({samples:1,coverage:{partial:true}});
+  }finally{db.close();}
+});
+
+const merged=(repository:string,number:number,extra:Record<string,unknown>={})=>({repository,number,url:`https://example.com/${number}`,role:'delivers',state:'merged',openedAt:iso(at(-100)),mergedAt:iso(at(100)),additions:10,deletions:5,changedFiles:2,...extra});
+const built=(ref:string,extra:Record<string,unknown>={})=>({ref,status:'complete',buildMs:600_000,queueMs:180_000,reruns:2,measuredAttempts:3,missingAttempts:0,...extra});
+const answer=(refs:string[],item:(ref:string)=>unknown,extra:Record<string,unknown>={})=>({repository:'owner/repo',checkedAt:iso(at(500)),stale:false,coveredSince:iso(now-30*D),items:refs.map(item),...extra});
+
+it('reports the path of merged PRs with one CI lookup for each batch of a repository',async()=>{
+  const db=fixture();try {
+    const many=Array.from({length:201},(_,i)=>merged('owner/repo',i+1));
+    const before=merged('owner/repo',900,{openedAt:iso(at(-90_000)),mergedAt:iso(at(-86_000))});
+    const card=task('EXA-1',100,[['thr_a',0,100]],{prs:[...many,before,merged('owner/other',1)]});
+    const linked=task('EXA-2',100,[['thr_b',0,100]],{prs:[merged('owner/repo',1)]});
+    const calls:{repository:string;refs:string[]}[]=[];
+    const r=await economics(db,history([card,linked],i=>{calls.push(i);return answer(i.refs,ref=>built(ref,ref==='pr:2'?{buildMs:0,queueMs:0,reruns:0}:{}));}),input,settings);
+    expect(calls.map(x=>[x.repository,x.refs.length])).toEqual([['owner/repo',200],['owner/repo',2],['owner/other',1]]);
+    expect(r.current.prs).toHaveLength(202);
+    expect(r.previous.prs.map(p=>p.number)).toEqual([900]);
+    expect(r.current.prs[0]).toMatchObject({cards:[{key:'EXA-1',title:'Example'},{key:'EXA-2',title:'Example'}],openToMergeMs:200_000,additions:10,deletions:5,changedFiles:2,buildMs:600_000,queueMs:180_000,reruns:2,ciPartial:false});
+    expect(r.current.prs[1]).toMatchObject({buildMs:0,queueMs:0,reruns:0,ciPartial:false});
+    expect(r.current.prSummary).toMatchObject({merged:202,openToMergeMs:{value:200_000,partial:false},changedLines:{value:15},changedFiles:{value:2},buildMs:{value:600_000,partial:false},queueMs:{value:180_000},reruns:{total:402,prs:201,samples:202,partial:false}});
+  }finally{db.close();}
+});
+
+it('keeps unknown PR values null and marks incomplete CI history',async()=>{
+  const db=fixture();try {
+    const prs=[merged('owner/repo',1,{openedAt:null,additions:null,deletions:null,changedFiles:null}),merged('owner/repo',2),merged('owner/repo',3),merged('owner/repo',4,{additions:0,deletions:0,changedFiles:0})];
+    const card=task('EXA-1',200,[['thr_a',0,100]],{prs});
+    const run=async(ci?:Parameters<typeof history>[1])=>(await economics(db,history([card],ci),input,settings)).current;
+    const none=await run();
+    expect(none.prs[0]).toMatchObject({openToMergeMs:null,additions:null,buildMs:null,queueMs:null,reruns:null,ciPartial:false});
+    expect(none.prs[3]).toMatchObject({openToMergeMs:200_000,additions:0,changedFiles:0});
+    expect(none.prSummary).toMatchObject({merged:4,openToMergeMs:{value:200_000,samples:3,partial:true},changedLines:{value:15,samples:3,partial:true},buildMs:{value:null,samples:0,partial:true},reruns:{total:null,prs:null,samples:0,partial:true}});
+    expect(none.cards[0].cycleMs).toBe(200_000);
+    const mixed=await run(i=>answer(i.refs,ref=>ref==='pr:2'?built(ref,{status:'partial'}):ref==='pr:3'?built(ref,{status:'none',buildMs:null,queueMs:null,reruns:null}):built(ref)));
+    // PR 1 has no open time, so its history cannot be shown to cover it.
+    expect(mixed.prs.map(p=>[p.buildMs,p.ciPartial])).toEqual([[600_000,true],[600_000,true],[null,false],[600_000,false]]);
+    expect(mixed.prSummary).toMatchObject({buildMs:{value:600_000,samples:3,partial:true},reruns:{total:6,prs:3,samples:3,partial:true}});
+    for(const extra of [{stale:true},{checkedAt:iso(at(50))},{checkedAt:null},{coveredSince:iso(at(0))},{coveredSince:null}]) {
+      const r=await run(i=>answer(i.refs,ref=>built(ref),extra));
+      expect(r.prs[3].ciPartial,JSON.stringify(extra)).toBe(true);
+      expect(r.prSummary.buildMs.partial).toBe(true);
+    }
+  }finally{db.close();}
+});
+
+it('gives the page, the CLI and the export the same waits and PR path',async()=>{
+  const clock=vi.spyOn(Date,'now').mockReturnValue(now);
+  const card=task('EXA-1',100,[['thr_a',0,100]],{pauses:[pause('owner_question',30,60)],prs:[merged('owner/repo',7)]});
+  const calls:string[]=[];
+  const source=history([card],i=>{calls.push(i.repository);return answer(i.refs,ref=>built(ref));});
+  const fake=createFakePluginHost({pluginId:'tokenomos',sdk:source});const db=fake.bb.storage.database();fake.bb.storage.migrate(db,MIGRATIONS);
+  const configured=fake.bb.settings.define({rawRetentionDays:{type:'number',default:30,label:'Raw'},rollupRetentionDays:{type:'number',default:200,label:'Rollup'},referenceModel:{type:'string',default:'claude-sonnet-5-5',label:'Reference'},includeOutsideBb:{type:'boolean',default:false,label:'Outside'},priceOverrides:{type:'string',default:'{}',label:'Overrides'}});
+  registerCli(fake.bb,registerRpc(fake.bb,db,configured),()=>[]);
+  db.prepare("INSERT INTO usage_hourly(hour,provider,model,project_id,thread_id,calls,fresh_in) VALUES (?,?,?,?,?,?,?)").run(now-190*D,'claude-code','claude-sonnet-5-5','proj_other','thr_old',1,1);
+  db.prepare('INSERT INTO turns(thread_id,turn_id,started_at,completed_at) VALUES (?,?,?,?)').run('thr_a','t',at(0),at(40));
+  // Without any usage the page leaves a task's cost unknown and the CLI keeps zero.
+  db.prepare('INSERT INTO usage_raw(key,ts,thread_id,project_id,provider,model,fresh_in) VALUES (?,?,?,?,?,?,?)').run('task',at(1),'thr_a','proj_example','claude-code','claude-sonnet-5-5',1_000_000);
+  try {
+    const page=await fake.harness.behavior.callRpc('delivery.page',{projectId:'tracker',range:'week'}) as Awaited<ReturnType<typeof economics>>;
+    expect(page.current.cardTime.shares).toEqual({work:.4,ownerWait:.2,pause:0,other:.4});
+    expect(page.current.prSummary.merged).toBe(1);
+    const args=['delivery-economics','--project','tracker','--from',page.current.from,'--to',page.current.to];
+    const json=await fake.harness.behavior.runCli([...args,'--json']);
+    expect(JSON.parse(json.stdout!).current).toEqual(page.current);
+    const text=(await fake.harness.behavior.runCli(args)).stdout!;
+    expect(text).toContain('Card time: agent work 40%; owner wait 20%; pause 0%; other 40%; tasks 1');
+    expect(text).toContain('work 40000 ms; owner wait 20000 ms; pause 0 ms; other 40000 ms');
+    expect(text).toContain('PR path: merged 1; median open to merge 200000 ms; changed lines 15; files 2; CI builds 600000 ms; machine wait 180000 ms; CI reruns 2 in 1 of 1 PRs');
+    expect(text).toContain('PR owner/repo#7 [EXA-1]: ');
+    expect(text).toContain('open to merge 200000 ms; +10 -5, files 2; CI builds 600000 ms; machine wait 180000 ms; reruns 2');
+    const window={projectId:'tracker',from:page.current.from,to:page.current.to};
+    const exported=await exportDelivery(db,source,window,{...settings,now});
+    expect(exported.manifest).toMatchObject({cardTime:page.current.cardTime,prSummary:page.current.prSummary});
+    expect(exported.cards[0].economics).toMatchObject({workMs:page.current.cards[0].workMs,timeSplit:page.current.cards[0].timeSplit});
+    const {url:_url,cards:_cards,...row}=page.current.prs[0];
+    expect(exported.prs).toEqual([{...row,cardKeys:['EXA-1']}]);
+    calls.length=0;
+    await trend(db,source,{projectId:'tracker',range:'week',to:page.current.to},{...settings,now});
+    expect(calls).toEqual([]);
+  }finally{clock.mockRestore();await fake.harness.lifecycle.dispose();}
+});
+
+it.each([
+  ['measured work',[0,40] as const,40_000],
+  ['no measured work',[-600,-500] as const,null],
+])('gives the page, the CLI and the export one timing coverage for a task older than the first usage hour, with %s',async(_name,turn,workMs)=>{
+  const clock=vi.spyOn(Date,'now').mockReturnValue(now);
+  // The task starts 20 seconds before the first recorded hour.
+  const card=task('EXA-1',100,[['thr_a',-20,100]],{statuses:[{status:'todo',from:iso(at(-5000)),to:iso(at(-4000))},{status:'planning',from:iso(at(-20)),to:iso(at(100))},{status:'done',from:iso(at(100)),to:null}],pauses:[pause('owner_question',60,80)]});
+  const source=history([card]);
+  const fake=createFakePluginHost({pluginId:'tokenomos',sdk:source});const db=fake.bb.storage.database();fake.bb.storage.migrate(db,MIGRATIONS);
+  const configured=fake.bb.settings.define({rawRetentionDays:{type:'number',default:30,label:'Raw'},rollupRetentionDays:{type:'number',default:200,label:'Rollup'},referenceModel:{type:'string',default:'claude-sonnet-5-5',label:'Reference'},includeOutsideBb:{type:'boolean',default:false,label:'Outside'},priceOverrides:{type:'string',default:'{}',label:'Overrides'}});
+  registerCli(fake.bb,registerRpc(fake.bb,db,configured),()=>[]);
+  db.prepare("INSERT INTO usage_hourly(hour,provider,model,project_id,thread_id,calls,fresh_in) VALUES (?,?,?,?,?,?,?)").run(base,'claude-code','claude-sonnet-5-5','proj_other','thr_old',1,1);
+  db.prepare('INSERT INTO usage_raw(key,ts,thread_id,project_id,provider,model,fresh_in) VALUES (?,?,?,?,?,?,?)').run('task',at(1),'thr_a','proj_example','claude-code','claude-sonnet-5-5',1_000_000);
+  db.prepare('INSERT INTO turns(thread_id,turn_id,started_at,completed_at) VALUES (?,?,?,?)').run('thr_a','t',at(turn[0]),at(turn[1]));
+  try {
+    const page=await fake.harness.behavior.callRpc('delivery.page',{projectId:'tracker',range:'week'}) as Awaited<ReturnType<typeof economics>>;
+    const window={projectId:'tracker',from:page.current.from,to:page.current.to};
+    const json=await fake.harness.behavior.runCli(['delivery-economics','--project','tracker','--from',window.from,'--to',window.to,'--json']);
+    const cli=(JSON.parse(json.stdout!) as typeof page).current;
+    const exported=await exportDelivery(db,source,window,{...settings,now});
+    expect(page.current.cards[0].workMs).toBe(workMs);
+    expect(page.current.cardTime.coverage.reasons).toContain('retention_expired');
+    for(const other of [cli.cards[0],exported.cards[0].economics!]) {
+      expect(other.workMs).toBe(workMs);
+      expect(other.timeSplit).toEqual(page.current.cards[0].timeSplit);
+    }
+    expect(cli.cardTime).toEqual(page.current.cardTime);
+    expect(exported.manifest.cardTime).toEqual(page.current.cardTime);
+    expect(cli.medianWorkMs).toEqual(page.current.medianWorkMs);
+  }finally{clock.mockRestore();await fake.harness.lifecycle.dispose();}
 });

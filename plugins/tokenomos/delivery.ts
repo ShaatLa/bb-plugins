@@ -4,7 +4,7 @@ import type { PluginBbSdk } from '@get-bb/plugin-sdk';
 import type { Cost, Range } from './contract.js';
 import { deliveryTurns, deliveryUsage, rangeBounds, recordedFrom, shiftWindow } from './store/read.js';
 import { PRICE_TABLE_VERSION, type Overrides } from './pricing/price.js';
-import { cardSchema, managerSchema, historySchema, projectsSchema, periodSchema, trendPeriodSchema, deliveryInput } from './delivery-contract.js';
+import { cardSchema, managerSchema, historySchema, projectsSchema, periodSchema, trendPeriodSchema, deliveryInput, buildTimesSchema } from './delivery-contract.js';
 type Card = z.infer<typeof cardSchema>;
 type Manager = z.infer<typeof managerSchema>;
 type Project = z.infer<typeof projectsSchema>['projects'][number];
@@ -21,6 +21,7 @@ function add(a:Cost,b:Cost, weight=1) { if (weight <= 0) return; a.usd = b.usd =
 const ms = (s:string) => Date.parse(s);
 const overlap = (a:number,b:number,c:number,d:number) => Math.max(0,Math.min(b,d)-Math.max(a,c));
 const unique = (xs:string[]) => [...new Set(xs)];
+/** The length of the union of the spans inside [lo, hi). */
 function covered(spans:{from:number;to:number}[],lo:number,hi:number) {
   const ranges=spans.map(s=>({from:Math.max(lo,s.from),to:Math.min(hi,s.to)})).filter(s=>s.from<s.to).sort((a,b)=>a.from-b.from);
   let length=0,end=-Infinity;
@@ -29,12 +30,43 @@ function covered(spans:{from:number;to:number}[],lo:number,hi:number) {
 }
 const cov = (reasons:string[]) => ({ partial:reasons.length>0, reasons:unique(reasons) });
 function statOf(values:number[], partial:boolean, p90=false, estimated=false) { values.sort((a,b)=>a-b); const n=values.length, mid=Math.floor(n/2); return { value:n ? p90 ? values[Math.floor(.9*(n-1))] : n%2 ? values[mid] : (values[mid-1]+values[mid])/2 : null, samples:n, partial, estimated }; }
-function unavailable(from:number,to:number,reason:string):Period { return { from:new Date(from).toISOString(),to:new Date(to).toISOString(),available:false,coverage:cov([reason]),projectSpend:null,directSpend:null,coordination:null,doneCards:null,fullCostPerDoneCardUsd:null,fullCostCoverage:{...cov([reason]),estimated:false},medianDirectUsd:statOf([],true),medianCycleMs:statOf([],true),medianWorkMs:statOf([],true),medianPrUsd:statOf([],true),coordinationShare:{value:null,partial:true,estimated:false},reworkShare:{value:null,partial:true,estimated:false},spendGroups:[],cards:[],prs:[],prCoverage:cov([reason]),roles:[],quality:{ firstApprovals:null,reviewed:null,withoutVerdict:null,firstApprovalFraction:null,rework:null,coverage:cov([reason]) },losses:null,models:[] }; }
+function unavailable(from:number,to:number,reason:string):Period { return { from:new Date(from).toISOString(),to:new Date(to).toISOString(),available:false,coverage:cov([reason]),projectSpend:null,directSpend:null,coordination:null,doneCards:null,fullCostPerDoneCardUsd:null,fullCostCoverage:{...cov([reason]),estimated:false},medianDirectUsd:statOf([],true),medianCycleMs:statOf([],true),medianWorkMs:statOf([],true),medianPrUsd:statOf([],true),coordinationShare:{value:null,partial:true,estimated:false},reworkShare:{value:null,partial:true,estimated:false},spendGroups:[],cards:[],cardTime:{shares:null,samples:0,coverage:cov([reason])},prs:[],prSummary:prSummaryOf([],true),prCoverage:cov([reason]),roles:[],quality:{ firstApprovals:null,reviewed:null,withoutVerdict:null,firstApprovalFraction:null,rework:null,coverage:cov([reason]) },losses:null,models:[] }; }
+type Pr = Period['prs'][number];
+function prSummaryOf(prs:Pr[],unsure:boolean):Period['prSummary'] {
+  const known=(read:(p:Pr)=>number|null)=>prs.flatMap(p=>{const v=read(p);return v===null?[]:[v];});
+  const median=(read:(p:Pr)=>number|null,partial=false)=>{const values=known(read);return statOf(values,unsure||partial||values.length<prs.length);};
+  const ciPartial=prs.some(p=>p.ciPartial), reruns=known(p=>p.reruns);
+  return { merged:prs.length, openToMergeMs:median(p=>p.openToMergeMs), changedLines:median(p=>p.additions===null||p.deletions===null?null:p.additions+p.deletions), changedFiles:median(p=>p.changedFiles), buildMs:median(p=>p.buildMs,ciPartial), queueMs:median(p=>p.queueMs,ciPartial),
+    reruns:{ total:reruns.length?reruns.reduce((a,b)=>a+b,0):null, prs:reruns.length?reruns.filter(n=>n>0).length:null, samples:reruns.length, partial:unsure||ciPartial||reruns.length<prs.length } };
+}
+const prId = (repository:string,number:number) => `${repository}\0${number}`;
+type CiItem = z.infer<typeof buildTimesSchema>['items'][number] & Pick<z.infer<typeof buildTimesSchema>,'checkedAt'|'stale'|'coveredSince'>;
+/** CI Dashboard's stored build times of the PRs merged in the windows. A batch that fails leaves its PRs out. */
+async function ciTimes(sdk:PluginBbSdk,cards:Card[],windows:{from:number;to:number}[]) {
+  const repositories=new Map<string,Set<number>>();
+  for(const c of cards) for(const p of c.prs) {
+    if(p.role!=='delivers'||p.mergedAt===null) continue;
+    const at=ms(p.mergedAt); if(!windows.some(w=>at>=w.from&&at<w.to)) continue;
+    repositories.set(p.repository,(repositories.get(p.repository)??new Set<number>()).add(p.number));
+  }
+  const times=new Map<string,CiItem>(); if(!repositories.size) return times;
+  const signal=AbortSignal.timeout(15_000);
+  for(const [repository,numbers] of repositories) {
+    const refs=[...numbers].map(n=>`pr:${n}`);
+    for(let i=0;i<refs.length;i+=200) {
+      try {
+        const {items,checkedAt,stale,coveredSince}=buildTimesSchema.parse(await sdk.plugins.callRpc({pluginId:'ci-dashboard',method:'buildTimes.v1',input:{repository,refs:refs.slice(i,i+200)},outputSchema:buildTimesSchema,signal}));
+        for(const item of items) times.set(prId(repository,Number(item.ref.slice(3))),{...item,checkedAt,stale,coveredSince});
+      } catch { /* CI Dashboard is off, older or does not track the repository: these PRs have no CI times. */ }
+    }
+  }
+  return times;
+}
 function roleSets(p:Project) { const w=p.workflowPolicy; const done=w?.doneStatus===undefined?'done':w.doneStatus, canceled=w?.canceledStatus===undefined?'canceled':w.canceledStatus; return { notStarted:w?.notStartedStatuses??['backlog','todo'], closed:unique([...(w?.closedStatuses??['done','canceled']),...[done,canceled].filter((x):x is string=>x!==null)]), canceled }; }
 type Unit = Awaited<ReturnType<typeof deliveryUsage>>['units'][number];
 type Turn = ReturnType<typeof deliveryTurns>[number];
 type Data = { usage: Awaited<ReturnType<typeof deliveryUsage>>; units: Map<string, Unit[]>; turns: Map<string, Turn[]>;
-  /** The real first recorded hour, whatever floor the entry point uses. Only losses and models read it. */
+  /** The real first recorded hour, whatever floor the entry point uses. Losses, models and task timing read it. */
   recorded: number };
 /** When each card session now in `error` failed, and the ids bb left out (deleted threads). */
 type ThreadStates = { failedAt: Map<string, number>; missing: Set<string> };
@@ -49,7 +81,7 @@ async function loadData(db:Database, cards:Card[], managers:Manager[], bbProject
   for(const t of deliveryTurns(db,unique([...cards.flatMap(c=>c.sessions.map(s=>s.threadId)),...managers.flatMap(m=>m.threadId?[m.threadId]:[])]))) { const rows=turns.get(t.threadId)??[]; rows.push(t); turns.set(t.threadId,rows); }
   return {usage,units,turns,recorded:recordedFrom(db,o.now)};
 }
-async function period(cards:Card[], managers:Manager[], project:Project, from:number,to:number,o:Options,data:Data, states:ThreadStates|null, capture?: { relevant: {c:Card; outcome:string|null}[] }):Promise<Period> {
+async function period(cards:Card[], managers:Manager[], project:Project, from:number,to:number,o:Options,data:Data, states:ThreadStates|null, ci:Map<string,CiItem>, capture?: { relevant: {c:Card; outcome:string|null}[] }):Promise<Period> {
   const roles=roleSets(project), floor=floorOf(o);
   if (to <= floor) return unavailable(from,to,'retention_expired');
   const managerSpans=managers.flatMap(m=>m.threadId ? [{threadId:m.threadId,from:m.from===null?-Infinity:ms(m.from),to:m.to===null?o.now:ms(m.to)}] : []);
@@ -77,7 +109,7 @@ async function period(cards:Card[], managers:Manager[], project:Project, from:nu
   // The page and the trend pass `recordedFrom`: there a task or PR without a single usage unit is unknown, not free.
   // The public report, the CLI and the export keep their zero.
   function spent(spans:S[],hi:number) { const {cost,seen}=amount(usage.units,spans,-Infinity,hi); if(!seen && o.recordedFrom!==undefined) cost.usd=null; return cost; }
-  function timing(spans:S[],lo:number,hi:number) { let work=0,first=Infinity,last=-Infinity,missing=false; for(const s of spans) for(const t of turnIndex.get(s.threadId)??[]) { if(t.startedAt && t.startedAt>=Math.min(s.to,hi)) continue; if(!t.startedAt||!t.completedAt||t.completedAt<t.startedAt) { missing=true; continue; } const a=Math.max(s.from,lo,t.startedAt),b=Math.min(s.to,hi,t.completedAt); if(a<b) { work+=b-a;first=Math.min(first,a);last=Math.max(last,b); } } return { work, lifetime:first===Infinity?null:last-first, missing }; }
+  function timing(spans:S[],lo:number,hi:number) { let work=0,first=Infinity,last=-Infinity,missing=false; const intervals:{from:number;to:number}[]=[]; for(const s of spans) for(const t of turnIndex.get(s.threadId)??[]) { if(t.startedAt && t.startedAt>=Math.min(s.to,hi)) continue; if(!t.startedAt||!t.completedAt||t.completedAt<t.startedAt) { missing=true; continue; } const a=Math.max(s.from,lo,t.startedAt),b=Math.min(s.to,hi,t.completedAt); if(a<b) { work+=b-a;intervals.push({from:a,to:b});first=Math.min(first,a);last=Math.max(last,b); } } return { work, intervals, lifetime:first===Infinity?null:last-first, missing }; }
   const projectSpend=blank(), directSpend=blank(), coordination=blank();
   const spansByThread=new Map<string,S[]>(), spansByCard=new Map<string,S[]>();
   for(const s of allSpans) { const t=spansByThread.get(s.threadId)??[]; t.push(s); spansByThread.set(s.threadId,t); const c=spansByCard.get(s.card.key)??[]; c.push(s); spansByCard.set(s.card.key,c); }
@@ -106,7 +138,33 @@ async function period(cards:Card[], managers:Manager[], project:Project, from:nu
   if(relevantGaps.length && directSpend.usd===0) directSpend.usd=null;
   for(const cost of [projectSpend,directSpend,coordination]) { cost.partial ||= (cost===projectSpend ? baseReasons : ledgerReasons).length>0; if (cost.partial && cost.usd === 0 && !usage.units.some(u => u.hourly ? overlap(u.from,u.to,from,to)>0 : u.from>=from && u.from<to)) cost.usd=null; }
   const done=chosen.filter(x=>x.c.type==='task'&&x.outcome==='done'&&x.close!==null&&x.close>=from&&x.close<to);
+  const doneKeys=new Set(done.map(x=>x.c.key));
   const cardRows:Period['cards']=[];
+  /** Why a closed task is left out of the average time split, or counted with incomplete data. */
+  const timeGaps:string[]=[];
+  /** Closed tasks whose work time is unknown or may be incomplete. Pricing has no say in it. */
+  const workGaps=new Set<string>();
+  /**
+   * Splits [start, close) of one task into agent work, owner waits, other pauses and the rest, in that order of precedence.
+   * A null split means incomplete turn data with no work measured: the work is unknown, not zero.
+   */
+  function splitTime(c:Card,spans:S[],start:number,close:number,cycleReasons:string[]) {
+    const within=spans.filter(s=>s.to>start&&s.from<close), turns=timing(within,start,close);
+    const reasons=[
+      ...(turns.missing||within.some(s=>!turnIndex.has(s.threadId))?['turn_times_incomplete']:[]),
+      ...(c.gaps.includes('session_times_incomplete')?['session_times_incomplete']:[]),
+      ...(within.some(s=>s.from<data.recorded)?['retention_expired']:[]),
+    ];
+    const work=covered(turns.intervals,start,close);
+    if(reasons.length||cycleReasons.length) workGaps.add(c.key);
+    if(!work&&reasons.length) return { workMs:null, timeSplit:null, reasons };
+    const pauses=(c.pauses??[]).map(p=>({reason:p.reason,from:ms(p.from),to:p.to===null?close:ms(p.to)}));
+    const asked=covered([...turns.intervals,...pauses.filter(p=>p.reason==='owner_question')],start,close), stopped=covered([...turns.intervals,...pauses],start,close);
+    const length=close-start, ownerWaitMs=asked-work, pauseMs=stopped-asked, otherMs=length-stopped;
+    reasons.push(...cycleReasons,...(c.pauses===undefined?['pauses_unavailable']:[]));
+    const shares=length?{work:work/length,ownerWait:ownerWaitMs/length,pause:pauseMs/length,other:otherMs/length}:null;
+    return { workMs:work, timeSplit:{ownerWaitMs,pauseMs,otherMs,shares,coverage:cov(reasons)}, reasons };
+  }
   for(const [index,{c,close,outcome}] of chosen.entries()) {
     if(index%20===0) await yieldLoop();
     const end=close??to, ss=(spansByCard.get(c.key)??[]).filter(s=>s.from<end);
@@ -117,10 +175,34 @@ async function period(cards:Card[], managers:Manager[], project:Project, from:nu
     if(ss.some(s=>s.from<floor)) reasons.push('retention_expired'); if(tm.missing) reasons.push('turn_times_incomplete'); if(outcome && close===null) reasons.push('close_unknown'); if(start===null) reasons.push('start_unknown');
     own.partial ||= c.gaps.includes('session_times_incomplete')||ss.some(s=>s.from<floor)||usage.reasons.some(r=>r!=='retention_expired');
     const lost=!ss.length&&c.gaps.includes('session_times_incomplete'); if(lost) own.usd=null;
-    cardRows.push({key:c.key,title:c.title,type:c.type,reviewCount:c.reviews.filter(r=>r.kind==='code'&&ms(r.at)<=(close??to)).length,closedAt:close===null?null:new Date(close).toISOString(),outcome,directCost:own,cycleMs:start!==null&&close!==null?close-start:null,cycleCoverage:cov([...(c.gaps.includes('status_history_incomplete')?['status_history_incomplete']:[]),...(start===null?['start_unknown']:[]),...(outcome&&close===null?['close_unknown']:[])]),workMs:lost||tm.missing&&tm.work===0?null:tm.work,sessionCount:lost?null:new Set(ss.map(s=>s.threadId)).size,coverage:cov([...reasons,...usage.reasons.filter(r=>r!=='retention_expired')])});
+    const historyGaps=c.gaps.includes('status_history_incomplete')?['status_history_incomplete']:[];
+    const cycleCoverage=cov([...historyGaps,...(start===null?['start_unknown']:[]),...(outcome&&close===null?['close_unknown']:[])]);
+    let workMs=lost||tm.missing&&tm.work===0?null:tm.work, timeSplit:Period['cards'][number]['timeSplit']=null;
+    if(doneKeys.has(c.key)) {
+      // Without both ends of the cycle there is nothing to split.
+      if(start===null||close===null||close<start) { timeGaps.push(...cycleCoverage.reasons,'start_unknown'); workGaps.add(c.key); }
+      else { const parts=splitTime(c,ss,start,close,historyGaps); workMs=parts.workMs; timeSplit=parts.timeSplit; timeGaps.push(...parts.reasons); }
+    }
+    cardRows.push({key:c.key,title:c.title,type:c.type,reviewCount:c.reviews.filter(r=>r.kind==='code'&&ms(r.at)<=(close??to)).length,closedAt:close===null?null:new Date(close).toISOString(),outcome,directCost:own,cycleMs:start!==null&&close!==null?close-start:null,cycleCoverage,workMs,timeSplit,sessionCount:lost?null:new Set(ss.map(s=>s.threadId)).size,coverage:cov([...reasons,...usage.reasons.filter(r=>r!=='retention_expired')])});
   }
-  const prs=new Map<string,{ repository:string;number:number;url:string;cost:Cost;split:boolean;partial:boolean }>(); let prPartial=false;
-  for(const [index,{c,close}] of outcomes.entries()) { if(index%20===0) await yieldLoop(); const merged=c.prs.filter(p=>p.role==='delivers' && p.mergedAt!==null && ms(p.mergedAt)<to); const uncertain=c.gaps.includes('pr_state_unknown') && c.prs.some(p=>p.role==='delivers'); prPartial ||= uncertain && relevant.some(x=>x.c.key===c.key); const inPeriod=merged.filter(p=>ms(p.mergedAt!)>=from); if(!inPeriod.length) continue; const ss=(spansByCard.get(c.key)??[]).filter(s=>s.from<(close??to)), cost=spent(ss,close??to); cost.partial ||= uncertain||c.gaps.includes('session_times_incomplete')||usage.reasons.some(r=>r!=='retention_expired')||ss.some(s=>s.from<floor); if(!ss.length&&c.gaps.includes('session_times_incomplete')) cost.usd=null; for(const p of inPeriod) { const id=`${p.repository}\0${p.number}`, row=prs.get(id)??{repository:p.repository,number:p.number,url:p.url,cost:blank(),split:false,partial:false}; add(row.cost,cost,1/merged.length); row.split ||= merged.length>1; row.partial ||= cost.partial; prs.set(id,row); } }
+  const prs=new Map<string,Pr>(), prTimes=new Map<string,{opened:number;merged:number}>(); let prPartial=false;
+  for(const [index,{c,close}] of outcomes.entries()) { if(index%20===0) await yieldLoop(); const merged=c.prs.filter(p=>p.role==='delivers' && p.mergedAt!==null && ms(p.mergedAt)<to); const uncertain=c.gaps.includes('pr_state_unknown') && c.prs.some(p=>p.role==='delivers'); prPartial ||= uncertain && relevant.some(x=>x.c.key===c.key); const inPeriod=merged.filter(p=>ms(p.mergedAt!)>=from); if(!inPeriod.length) continue; const ss=(spansByCard.get(c.key)??[]).filter(s=>s.from<(close??to)), cost=spent(ss,close??to); cost.partial ||= uncertain||c.gaps.includes('session_times_incomplete')||usage.reasons.some(r=>r!=='retention_expired')||ss.some(s=>s.from<floor); if(!ss.length&&c.gaps.includes('session_times_incomplete')) cost.usd=null; for(const p of inPeriod) {
+    const id=prId(p.repository,p.number), row:Pr=prs.get(id)??{repository:p.repository,number:p.number,url:p.url,cost:blank(),split:false,partial:false,cards:[],openToMergeMs:null,additions:null,deletions:null,changedFiles:null,buildMs:null,queueMs:null,reruns:null,ciPartial:false};
+    add(row.cost,cost,1/merged.length); row.split ||= merged.length>1; row.partial ||= cost.partial;
+    if(!row.cards.some(x=>x.key===c.key)) row.cards.push({key:c.key,title:c.title});
+    row.additions ??= p.additions??null; row.deletions ??= p.deletions??null; row.changedFiles ??= p.changedFiles??null;
+    const opened=p.openedAt?ms(p.openedAt):NaN, at=ms(p.mergedAt!);
+    if(!prTimes.has(id)||Number.isNaN(prTimes.get(id)!.opened)) prTimes.set(id,{opened,merged:at});
+    prs.set(id,row);
+  } }
+  for(const [id,row] of prs) {
+    const {opened,merged}=prTimes.get(id)!, times=ci.get(id);
+    if(merged>=opened) row.openToMergeMs=merged-opened;
+    if(!times) continue;
+    row.buildMs=times.buildMs; row.queueMs=times.queueMs; row.reruns=times.reruns;
+    // Complete only when the history reaches from before the PR opened to after its merge.
+    row.ciPartial=times.buildMs!==null&&(times.status!=='complete'||times.stale||!(times.coveredSince!==null&&ms(times.coveredSince)<=opened)||!(times.checkedAt!==null&&ms(times.checkedAt)>=merged));
+  }
   const roleGroups=new Map<string,Map<string,S[]>>();
   for(const s of [...allSpans,...managerRoleSpans]) {
     if(overlap(s.from,s.to,from,to)<=0) continue;
@@ -236,11 +318,15 @@ async function period(cards:Card[], managers:Manager[], project:Project, from:nu
   }
   const missingRoles=relevant.some(({c})=>c.gaps.includes('role_unknown')) || allSpans.some(s=>!s.role&&overlap(s.from,s.to,from,to)>0); const reviewed=firstReviews.map(x=>x.review); const approvals=reviewed.filter(r=>r.verdict==='approve').length;
   const rework=blank(); for(const [index,{c,close}] of relevant.entries()) { if(index%20===0) await yieldLoop(); const reject=c.reviews.filter(r=>r.kind==='code'&&r.verdict==='changes'&&ms(r.at)<(close??to)).sort((a,b)=>ms(a.at)-ms(b.at))[0]; if(reject) add(rework,amount(usage.units,allSpans.filter(s=>s.card.key===c.key&&(s.role==='executor'||s.role==='impl'||s.role==='review'||s.role==='reviewer')),Math.max(from,ms(reject.at)),Math.min(to,close??to)).cost); }
-  const doneKeys=new Set(done.map(x=>x.c.key));
   const doneRows=cardRows.filter(c=>doneKeys.has(c.key));
+  // Every task weighs the same, and all four parts come from the same tasks.
+  const splits=doneRows.flatMap(c=>c.timeSplit?.shares?[c.timeSplit.shares]:[]);
+  const mean=(part:keyof typeof splits[number])=>splits.reduce((sum,s)=>sum+s[part],0)/splits.length;
+  const cardTime:Period['cardTime']={shares:splits.length?{work:mean('work'),ownerWait:mean('ownerWait'),pause:mean('pause'),other:mean('other')}:null,samples:splits.length,coverage:cov(timeGaps)};
   const medianDirectUsd=statOf(doneRows.flatMap(c=>c.directCost.usd===null?[]:[c.directCost.usd]),doneRows.some(c=>c.directCost.partial||c.directCost.usd===null),false,doneRows.some(c=>c.directCost.estimated));
   const medianCycleMs=statOf(doneRows.flatMap(c=>c.cycleMs===null?[]:[c.cycleMs]),doneRows.some(c=>c.cycleCoverage.partial));
-  const medianWorkMs=statOf(doneRows.flatMap(c=>c.workMs===null?[]:[c.workMs]),doneRows.some(c=>c.coverage.partial));
+  // Only a task with both ends of its cycle has work counted once across its sessions.
+  const medianWorkMs=statOf(doneRows.flatMap(c=>c.cycleMs===null||c.workMs===null?[]:[c.workMs]),doneRows.some(c=>workGaps.has(c.key)));
   const medianPrUsd=statOf([...prs.values()].flatMap(p=>p.cost.usd===null?[]:[p.cost.usd]),prPartial||[...prs.values()].some(p=>p.cost.partial||p.cost.usd===null),false,[...prs.values()].some(p=>p.cost.estimated));
   const managerRow=rolesRows.find(r=>r.role==='manager');
   const sortedRoles=rolesRows.filter(r=>r.role!=='unknown'&&r.role!=='manager').sort((a,b)=>(b.total.usd??-1)-(a.total.usd??-1));
@@ -253,7 +339,7 @@ async function period(cards:Card[], managers:Manager[], project:Project, from:nu
   const unknown=rolesRows.find(r=>r.role==='unknown'); if(unknown) spendGroups.push({role:unknown.role,total:unknown.total,share:unknown.share});
   spendGroups.push({role:'coordination',total:coordination,share:{value:projectSpend.usd&&coordination.usd!==null?coordination.usd/projectSpend.usd:null,partial:coordination.partial||projectSpend.partial,estimated:coordination.estimated||projectSpend.estimated}});
   const qualityReasons=[...ledgerReasons,...(missingRoles?['role_unknown']:[])]; rework.partial ||= qualityReasons.length>0;
-  return {from:new Date(from).toISOString(),to:new Date(to).toISOString(),available:true,coverage:cov([...ledgerReasons,...(missingRoles?['role_unknown']:[])]),projectSpend,directSpend,coordination,doneCards:done.length,fullCostPerDoneCardUsd:done.length&&projectSpend.usd!==null?projectSpend.usd/done.length:null,fullCostCoverage:{...cov([...usage.reasons.filter(r=>r!=='retention_expired'),...(from<floor?['retention_expired']:[]),...(projectSpend.partial?['project_spend_partial']:[])]),estimated:projectSpend.estimated},medianDirectUsd,medianCycleMs,medianWorkMs,medianPrUsd,coordinationShare:{value:projectSpend.usd&&coordination.usd!==null?coordination.usd/projectSpend.usd:null,partial:coordination.partial||projectSpend.partial,estimated:coordination.estimated||projectSpend.estimated},reworkShare:{value:projectSpend.usd&&rework.usd!==null?rework.usd/projectSpend.usd:null,partial:rework.partial||projectSpend.partial,estimated:rework.estimated||projectSpend.estimated},spendGroups,cards:cardRows,prs:[...prs.values()],prCoverage:cov(prPartial?['pr_state_unknown']:[]),roles:rolesRows,quality:{firstApprovals:approvals,reviewed:reviewed.length,withoutVerdict:done.length-reviewed.length,firstApprovalFraction:reviewed.length?approvals/reviewed.length:null,rework,coverage:cov(qualityReasons)},losses,models};
+  return {from:new Date(from).toISOString(),to:new Date(to).toISOString(),available:true,coverage:cov([...ledgerReasons,...(missingRoles?['role_unknown']:[])]),projectSpend,directSpend,coordination,doneCards:done.length,fullCostPerDoneCardUsd:done.length&&projectSpend.usd!==null?projectSpend.usd/done.length:null,fullCostCoverage:{...cov([...usage.reasons.filter(r=>r!=='retention_expired'),...(from<floor?['retention_expired']:[]),...(projectSpend.partial?['project_spend_partial']:[])]),estimated:projectSpend.estimated},medianDirectUsd,medianCycleMs,medianWorkMs,medianPrUsd,coordinationShare:{value:projectSpend.usd&&coordination.usd!==null?coordination.usd/projectSpend.usd:null,partial:coordination.partial||projectSpend.partial,estimated:coordination.estimated||projectSpend.estimated},reworkShare:{value:projectSpend.usd&&rework.usd!==null?rework.usd/projectSpend.usd:null,partial:rework.partial||projectSpend.partial,estimated:rework.estimated||projectSpend.estimated},spendGroups,cards:cardRows,cardTime,prs:[...prs.values()],prSummary:prSummaryOf([...prs.values()],prPartial),prCoverage:cov(prPartial?['pr_state_unknown']:[]),roles:rolesRows,quality:{firstApprovals:approvals,reviewed:reviewed.length,withoutVerdict:done.length-reviewed.length,firstApprovalFraction:reviewed.length?approvals/reviewed.length:null,rework,coverage:cov(qualityReasons)},losses,models};
 }
 async function history(sdk:PluginBbSdk,input:z.infer<typeof deliveryInput>,to:number) {
   const signal=AbortSignal.timeout(15_000); const list=await sdk.plugins.list({signal}); const wb=list.plugins.find(p=>p.id==='work-board'); if(!wb) throw Error('work_board_missing'); if(!wb.enabled) throw Error('work_board_disabled'); const match=/^(\d+)\.(\d+)\.(\d+)(?:$|\+)/.exec(wb.version); if(!match || Number(match[1])===0 && (Number(match[2])<257)) throw Error('work_board_outdated');
@@ -283,10 +369,11 @@ export async function economics(db:Database,sdk:PluginBbSdk,input:z.infer<typeof
   let current:Period,previous:Period,bbProjectId:string|null=null,sharedSpendPool:boolean|null=null;
   try { const resolved=await history(sdk,input,to); const {p,cards,managers}=resolved; bbProjectId=resolved.bbProjectId; sharedSpendPool=resolved.sharedSpendPool;
     const states=await threadStates(sdk,cards,to);
+    const ci=await ciTimes(sdk,cards,[{from,to},{from:previousFrom,to:previousTo}]);
     let data:Data|undefined;
     try { data=await loadData(db,cards,managers,bbProjectId,previousFrom,to,o); } catch { /* Retry each window independently. */ }
-    try { current=await period(cards,managers,p,from,to,o,data??await loadData(db,cards,managers,bbProjectId,from,to,o),states); } catch { current=currentEmpty('usage_read_failed'); }
-    try { previous=await period(cards,managers,p,previousFrom,previousTo,o,data??await loadData(db,cards,managers,bbProjectId,previousFrom,previousTo,o),states); } catch { previous=previousEmpty('usage_read_failed'); }
+    try { current=await period(cards,managers,p,from,to,o,data??await loadData(db,cards,managers,bbProjectId,from,to,o),states,ci); } catch { current=currentEmpty('usage_read_failed'); }
+    try { previous=await period(cards,managers,p,previousFrom,previousTo,o,data??await loadData(db,cards,managers,bbProjectId,previousFrom,previousTo,o),states,ci); } catch { previous=previousEmpty('usage_read_failed'); }
   } catch(e) { const reason=e instanceof Error && /^(work_board_|tracker_not_found|project_link_missing|history_cursor_repeated)/.test(e.message)?e.message:'work_board_incompatible_or_history_failed'; current=currentEmpty(reason);previous=previousEmpty(reason); }
   const diff=(a:number|null|undefined,b:number|null|undefined)=>a==null||b==null?null:a-b;
   const change=(a:number|null,b:number|null)=>a===null||b===null||b===0?null:(a-b)/b;
@@ -303,7 +390,7 @@ export async function trend(db:Database,sdk:PluginBbSdk,input:{projectId:string;
   const {p,bbProjectId,cards,managers}=await history(sdk,{projectId:input.projectId,from:input.to,to:input.to},to);
   const data=await loadData(db,cards,managers,bbProjectId,windows.at(-1)!.from,windows[0]!.to,o);
   const periods=[];
-  for(const past of windows) { const full=await period(cards,managers,p,past.from,past.to,o,data,null); periods.push(trendPeriodSchema.parse({...full,prCount:full.prs.length})); }
+  for(const past of windows) { const full=await period(cards,managers,p,past.from,past.to,o,data,null,new Map()); periods.push(trendPeriodSchema.parse({...full,prCount:full.prs.length})); }
   return {periods};
 }
 
@@ -314,7 +401,7 @@ export async function exportDelivery(db:Database,sdk:PluginBbSdk,input:z.infer<t
   const {p,bbProjectId,sharedSpendPool,cards,managers}=await history(sdk,input,to);
   const data=await loadData(db,cards,managers,bbProjectId,from,to,o);
   const capture:{relevant:{c:Card;outcome:string|null}[]}={relevant:[]};
-  const report=await period(cards,managers,p,from,to,o,data,await threadStates(sdk,cards,to),capture);
+  const report=await period(cards,managers,p,from,to,o,data,await threadStates(sdk,cards,to),await ciTimes(sdk,cards,[{from,to}]),capture);
   if(!report.available) throw new Error(report.coverage.reasons.join(', '));
   const reportCards=new Map(report.cards.map(c=>[c.key,c]));
   const cardRows=capture.relevant.map(({c,outcome})=>({key:c.key,type:c.type,outcome,gaps:c.gaps,reviews:c.reviews.filter(r=>ms(r.at)<to),economics:reportCards.has(c.key) ? (({title:_title,...row})=>row)(reportCards.get(c.key)!) : null}));
@@ -327,7 +414,7 @@ export async function exportDelivery(db:Database,sdk:PluginBbSdk,input:z.infer<t
     row.spans.push(...spans); sessionRows.set(key,row);
   }
   const sessions=[...sessionRows.values()];
-  const prs=report.prs.map(({url:_url,...row})=>({...row,cardKeys:capture.relevant.filter(({c})=>c.prs.some(pr=>pr.role==='delivers'&&pr.repository===row.repository&&pr.number===row.number&&pr.mergedAt!==null&&ms(pr.mergedAt)>=from&&ms(pr.mergedAt)<to)).map(({c})=>c.key)}));
+  const prs=report.prs.map(({url:_url,cards:_cards,...row})=>({...row,cardKeys:capture.relevant.filter(({c})=>c.prs.some(pr=>pr.role==='delivers'&&pr.repository===row.repository&&pr.number===row.number&&pr.mergedAt!==null&&ms(pr.mergedAt)>=from&&ms(pr.mergedAt)<to)).map(({c})=>c.key)}));
   const spend=data.usage.units.flatMap(u=>{
     const a=u.hourly?Math.max(u.from,from):u.from,b=u.hourly?Math.min(u.to,to):u.to;
     if(u.hourly?a>=b:a<from||a>=to) return [];
@@ -335,5 +422,5 @@ export async function exportDelivery(db:Database,sdk:PluginBbSdk,input:z.infer<t
     const cost:Cost={...u.cost,usd:u.cost.usd===null?null:u.cost.usd*weight,tokens:{freshIn:u.cost.tokens.freshIn*weight,cacheRead:u.cost.tokens.cacheRead*weight,cacheWrite:u.cost.tokens.cacheWrite*weight,output:u.cost.tokens.output*weight},estimated:u.cost.estimated||weight<1};
     return [{threadId:u.threadId,from:a,to:b,hourly:u.hourly,cost}];
   });
-  return {manifest:{version:1 as const,trackerId:input.projectId,bbProjectId,sharedSpendPool,priceVersion:PRICE_TABLE_VERSION,from:report.from,to:report.to,coverage:report.coverage,prCoverage:report.prCoverage,losses:report.losses,models:report.models},cards:cardRows,sessions,managers,prs,spend};
+  return {manifest:{version:1 as const,trackerId:input.projectId,bbProjectId,sharedSpendPool,priceVersion:PRICE_TABLE_VERSION,from:report.from,to:report.to,coverage:report.coverage,cardTime:report.cardTime,prSummary:report.prSummary,prCoverage:report.prCoverage,losses:report.losses,models:report.models},cards:cardRows,sessions,managers,prs,spend};
 }

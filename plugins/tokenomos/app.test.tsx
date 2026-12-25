@@ -1027,12 +1027,15 @@ describe.each(LANGS)("plan size alert (%s)", (lang) => {
   });
 });
 
+const noStat={value:null,samples:0,partial:false,estimated:false};
+const noWaits={cardTime:{shares:null,samples:0,coverage:{partial:false,reasons:[]}},prSummary:{merged:0,openToMergeMs:noStat,changedLines:noStat,changedFiles:noStat,buildMs:noStat,queueMs:noStat,reruns:{total:null,prs:null,samples:0,partial:false}}};
+
 describe.each(LANGS)('Unit economics (%s)', lang => {
   it('selects a tracker, shows sample and partial states, and sorts task rows', async () => {
     const stat=(value:number|null,samples=6,partial=false)=>({value,samples,partial,estimated:false});
     const cov={partial:false,reasons:[]};
-    const mkrow=(key:string,usd:number,cycleMs:number,type='task')=>({key,title:'Example',type,closedAt:'2026-11-02T00:00:00.000Z',outcome:'done',reviewCount:2,directCost:cost(usd),cycleMs,cycleCoverage:cov,workMs:3600000,sessionCount:2,coverage:cov});
-    const period={from:'2026-11-01T00:00:00.000Z',to:'2026-11-04T00:00:00.000Z',available:true,coverage:{partial:true,reasons:['partial']},projectSpend:cost(20,1000,8000,500,{partial:true}),spendGroups:['check','impl','review','lead','manager','other','coordination'].map(role=>({role,total:cost(2),share:{value:.1,partial:false,estimated:false}})),directSpend:cost(12),coordination:cost(8),doneCards:2,fullCostPerDoneCardUsd:10,fullCostCoverage:{...cov,estimated:false},medianDirectUsd:stat(4,2),medianCycleMs:stat(7200000,2),medianWorkMs:stat(3600000,2),medianPrUsd:stat(null,0),coordinationShare:{value:.4,partial:false,estimated:false},reworkShare:{value:.05,partial:false,estimated:false},cards:[mkrow('EXA-1',4,7200000),mkrow('EXA-2',8,3600000),mkrow('EXA-3',100,100,'epic')],prs:[],prCoverage:cov,roles:[{role:'impl',total:cost(9),share:{value:.45,partial:false,estimated:false},sessions:2,medianUsd:stat(1,2,true),p90Usd:stat(2),medianWorkMs:stat(120000),medianLifetimeMs:stat(240000),medianTokens:stat(12000000)}],quality:{firstApprovals:1,reviewed:2,withoutVerdict:0,firstApprovalFraction:.5,rework:cost(1),coverage:cov},losses:null,models:[]};
+    const mkrow=(key:string,usd:number,cycleMs:number,type='task')=>({key,title:'Example',type,closedAt:'2026-11-02T00:00:00.000Z',outcome:'done',reviewCount:2,directCost:cost(usd),cycleMs,cycleCoverage:cov,workMs:3600000,sessionCount:2,coverage:cov,timeSplit:null});
+    const period={from:'2026-11-01T00:00:00.000Z',to:'2026-11-04T00:00:00.000Z',available:true,coverage:{partial:true,reasons:['partial']},projectSpend:cost(20,1000,8000,500,{partial:true}),spendGroups:['check','impl','review','lead','manager','other','coordination'].map(role=>({role,total:cost(2),share:{value:.1,partial:false,estimated:false}})),directSpend:cost(12),coordination:cost(8),doneCards:2,fullCostPerDoneCardUsd:10,fullCostCoverage:{...cov,estimated:false},medianDirectUsd:stat(4,2),medianCycleMs:stat(7200000,2),medianWorkMs:stat(3600000,2),medianPrUsd:stat(null,0),coordinationShare:{value:.4,partial:false,estimated:false},reworkShare:{value:.05,partial:false,estimated:false},cards:[mkrow('EXA-1',4,7200000),mkrow('EXA-2',8,3600000),mkrow('EXA-3',100,100,'epic')],...noWaits,prs:[],prCoverage:cov,roles:[{role:'impl',total:cost(9),share:{value:.45,partial:false,estimated:false},sessions:2,medianUsd:stat(1,2,true),p90Usd:stat(2),medianWorkMs:stat(120000),medianLifetimeMs:stat(240000),medianTokens:stat(12000000)}],quality:{firstApprovals:1,reviewed:2,withoutVerdict:0,firstApprovalFraction:.5,rework:cost(1),coverage:cov},losses:null,models:[]};
     const {slot}=await page('week/provider',{'delivery.projects':()=>({projects:[{id:'tracker',name:'Example',linkedBbProjectId:'proj_example'}]}),'delivery.page':()=>({version:1,trackerId:'tracker',bbProjectId:'proj_example',sharedSpendPool:false,priceVersion:'1',current:period,previous:period,comparison:{full:0,direct:0,cycle:0,quality:0,closed:0,pr:null},differencesCoverage:{...cov,estimated:false},differences:{projectSpendUsd:0,directSpendUsd:0,coordinationUsd:0,doneCards:0,fullCostPerDoneCardUsd:0,firstApprovalFraction:0,reworkUsd:0}})},lang);
     fireEvent.mouseDown(slot.getByRole('tab',{name:'Unit economics'}),{button:0});
     const trigger=await slot.findByRole('combobox',{name:lang==='ru'?'Проект':'Project'});
@@ -1085,7 +1088,7 @@ describe.each(LANGS)('Unit economics (%s)', lang => {
   });
   it('does not mark complete approval rates or spend as partial for an unknown role',async()=>{
     const stat={value:4,samples:6,partial:false,estimated:false},cov={partial:true,reasons:['role_unknown']},clean={partial:false,reasons:[]},share={value:.5,partial:false,estimated:false};
-    const period={from:'2026-11-01T00:00:00.000Z',to:'2026-11-04T00:00:00.000Z',available:true,coverage:cov,projectSpend:cost(20),directSpend:cost(12),coordination:cost(8),doneCards:6,fullCostPerDoneCardUsd:3,fullCostCoverage:{...clean,estimated:false},medianDirectUsd:{...stat,partial:true},medianCycleMs:stat,medianWorkMs:stat,medianPrUsd:stat,coordinationShare:share,reworkShare:share,spendGroups:[],cards:[],prs:[],prCoverage:clean,roles:[],quality:{firstApprovals:2,reviewed:4,withoutVerdict:2,firstApprovalFraction:.5,rework:cost(1),coverage:cov},losses:null,models:[]};
+    const period={from:'2026-11-01T00:00:00.000Z',to:'2026-11-04T00:00:00.000Z',available:true,coverage:cov,projectSpend:cost(20),directSpend:cost(12),coordination:cost(8),doneCards:6,fullCostPerDoneCardUsd:3,fullCostCoverage:{...clean,estimated:false},medianDirectUsd:{...stat,partial:true},medianCycleMs:stat,medianWorkMs:stat,medianPrUsd:stat,coordinationShare:share,reworkShare:share,spendGroups:[],cards:[],...noWaits,prs:[],prCoverage:clean,roles:[],quality:{firstApprovals:2,reviewed:4,withoutVerdict:2,firstApprovalFraction:.5,rework:cost(1),coverage:cov},losses:null,models:[]};
     const {slot}=await page('week/provider',{'delivery.projects':()=>({projects:[{id:'tracker',name:'Example',linkedBbProjectId:'proj_example'}]}),'delivery.page':()=>({current:period,previous:period,comparison:{full:0,direct:0,cycle:0,quality:0,closed:0,pr:0}})},lang);
     fireEvent.mouseDown(slot.getByRole('tab',{name:'Unit economics'}),{button:0});
     const trigger=await slot.findByRole('combobox',{name:lang==='ru'?'Проект':'Project'});fireEvent.keyDown(trigger,{key:'Enter'});fireEvent.keyDown(await within(document.body).findByRole('option',{name:'Example'}),{key:'Enter'});
@@ -1104,6 +1107,81 @@ describe.each(LANGS)('Unit economics (%s)', lang => {
   });
 });
 
+describe.each(LANGS)('Unit economics waits and PR path (%s)', lang => {
+  const ru = lang === 'ru';
+  const clean = { partial: false, reasons: [] as string[] };
+  const gap = { partial: true, reasons: ['turn_times_incomplete'] };
+  const stat = (value: number | null, partial = false) => ({ value, samples: value === null ? 0 : 6, partial, estimated: false });
+  const shares = (work: number) => ({ work, ownerWait: .03, pause: .07, other: .9 - work });
+  const split = (ownerWaitMs: number, pauseMs: number, otherMs: number) => ({ ownerWaitMs, pauseMs, otherMs, shares: null, coverage: clean });
+  const row = (key: string, workMs: number | null, timeSplit: ReturnType<typeof split> | null) => ({ key, title: 'Example', type: 'task', closedAt: '2026-11-02T00:00:00.000Z', outcome: 'done', reviewCount: 1, directCost: cost(1), cycleMs: 7_200_000, cycleCoverage: clean, workMs, sessionCount: 1, coverage: clean, timeSplit });
+  const pr = (number: number, over: Record<string, unknown> = {}) => ({ repository: 'owner/repo', number, url: `https://example.com/${number}`, cost: cost(4), split: false, partial: false, cards: [{ key: 'EXA-7', title: 'Search by name' }], openToMergeMs: 18_720_000, additions: 412, deletions: 57, changedFiles: 9, buildMs: 720_000, queueMs: 180_000, reruns: 1, ciPartial: false, ...over });
+  const summary = (over: Record<string, unknown> = {}) => ({ merged: 2, openToMergeMs: stat(4_680_000), changedLines: stat(429), changedFiles: stat(10), buildMs: stat(600_000), queueMs: stat(180_000), reruns: { total: 3, prs: 1, samples: 2, partial: false }, ...over });
+  const period = (over: Record<string, unknown> = {}) => ({
+    from: '2026-11-01T00:00:00.000Z', to: '2026-11-08T00:00:00.000Z', available: true, coverage: clean, fullCostPerDoneCardUsd: 10, fullCostCoverage: { ...clean, estimated: false }, doneCards: 6,
+    medianDirectUsd: stat(4), medianCycleMs: stat(7_200_000), medianWorkMs: stat(3_600_000), medianPrUsd: stat(3), prCoverage: clean,
+    projectSpend: cost(20), directSpend: cost(12), coordination: cost(8), coordinationShare: { value: .4, partial: false, estimated: false },
+    reworkShare: { value: .1, partial: false, estimated: false }, spendGroups: [], roles: [], losses: null, models: [],
+    quality: { firstApprovals: 3, reviewed: 6, withoutVerdict: 0, firstApprovalFraction: .5, rework: cost(1), coverage: clean },
+    cards: [], cardTime: { shares: shares(.46), samples: 6, coverage: clean }, prs: [], prSummary: summary({ merged: 0 }), ...over,
+  });
+  async function open(current: ReturnType<typeof period>, previous = period()) {
+    const { slot } = await page('week/provider', {
+      'delivery.projects': () => ({ projects: [{ id: 'tracker', name: 'Example', linkedBbProjectId: 'proj_example' }] }),
+      'delivery.page': () => ({ current, previous }),
+    }, lang);
+    fireEvent.mouseDown(slot.getByRole('tab', { name: 'Unit economics' }), { button: 0 });
+    fireEvent.keyDown(await slot.findByRole('combobox', { name: ru ? 'Проект' : 'Project' }), { key: 'Enter' });
+    fireEvent.keyDown(await within(document.body).findByRole('option', { name: 'Example' }), { key: 'Enter' });
+    await slot.findByText(ru ? 'Куда уходит срок карточки' : 'Where task time goes');
+    return slot;
+  }
+  const percent = (n: number) => new RegExp(`${n}\\s?%`);
+  const lessThanMinute = ru ? '<1 мин' : '<1 min';
+
+  it('shows four parts, the earlier work share and the waits of each task, without a PR section', async () => {
+    const slot = await open(period({ cards: [row('EXA-1', 0, split(30_000, 0, 3_600_000)), row('EXA-2', null, null)] }), period({ cardTime: { shares: shares(.39), samples: 5, coverage: clean } }));
+    for (const [part, label, n] of [['work', ru ? 'Работа агентов' : 'Agent work', 46], ['ownerWait', ru ? 'Ответ владельца' : 'Owner answer', 3], ['pause', ru ? 'Пауза' : 'Pause', 7], ['other', ru ? 'Остальное' : 'Other', 44]] as const) {
+      const text = slot.getByTestId(`time-${part}`).textContent!;
+      expect(text).toContain(label);
+      expect(text).toMatch(percent(n));
+    }
+    expect(slot.getByTestId('work-share').textContent).toMatch(ru ? /Агенты работают 46\s?% срока карточки, неделей раньше было 39\s?%\./ : /Agents work 46\s?% of task time, a week earlier it was 39\s?%\./);
+    const cells = (key: string) => [...slot.getByRole('link', { name: new RegExp(key) }).closest('tr')!.querySelectorAll('td')].slice(3, 7).map(td => td.textContent);
+    expect(cells('EXA-1')).toEqual(['0', lessThanMinute, '0', ru ? '1 ч' : '1 h']);
+    expect(cells('EXA-2')).toEqual(['—', '—', '—', '—']);
+    expect(slot.queryByText(ru ? 'Путь PR' : 'PR path')).toBeNull();
+  });
+
+  it('marks a partial split and says when nothing earlier or current is known', async () => {
+    const slot = await open(period({ cardTime: { shares: shares(.46), samples: 2, coverage: gap } }), period({ cardTime: { shares: null, samples: 0, coverage: gap } }));
+    expect(within(slot.getByTestId('time-work')).getByLabelText(ru ? 'Данные неполные' : 'Incomplete data')).toBeTruthy();
+    expect(slot.getByTestId('work-share').textContent).toContain(ru ? 'Неделей раньше: нет данных' : 'A week earlier: no data');
+    slot.getByText(ru ? 'Часть работы или пауз могла попасть в «остальное».' : 'Some work or pauses may have ended up in Other.');
+  });
+
+  it('shows the PR summary and one row for each merged PR', async () => {
+    const slot = await open(period({ prs: [pr(402, { openToMergeMs: null, additions: null, deletions: null, changedFiles: null, buildMs: null, queueMs: null, reruns: null }), pr(421), pr(425, { openToMergeMs: 30_000, buildMs: 0, reruns: 0, ciPartial: true })], prSummary: summary() }));
+    slot.getByText(ru ? 'Путь PR' : 'PR path');
+    expect(slot.getByTestId('pr-open').textContent).toContain(ru ? '1 ч 18 мин' : '1 h 18 min');
+    expect(slot.getByTestId('pr-size').textContent).toContain(ru ? '429 строк10 файлов' : '429 lines10 files');
+    expect(slot.getByTestId('pr-ci').textContent).toContain(ru ? 'из них 3 мин ждали машину' : 'of which 3 min waiting for a machine');
+    expect(slot.getByTestId('pr-reruns').textContent).toContain(ru ? '3у 1 PR из 2' : '3in 1 of 2 PRs');
+    const cells = (n: number) => [...slot.getByRole('link', { name: `#${n}` }).closest('tr')!.querySelectorAll('td')].map(td => td.textContent);
+    expect(cells(421)).toEqual(['#421EXA-7 Search by name', ru ? '5 ч 12 мин' : '5 h 12 min', `+412 −57 · 9 ${ru ? 'файлов' : 'files'}`, ru ? '12 мин' : '12 min', '1', ru ? '$4,00' : '$4.00']);
+    expect(cells(425).slice(1, 5)).toEqual([lessThanMinute, expect.any(String), '0*', '0*']);
+    expect(cells(402).slice(1, 5)).toEqual(['—', '—', '—', '—']);
+  });
+
+  it('keeps the rest of the PR path when there are no build times', async () => {
+    const slot = await open(period({ prs: [pr(421, { buildMs: null, queueMs: null, reruns: null })], prSummary: summary({ merged: 1, buildMs: stat(null, true), queueMs: stat(null, true), reruns: { total: null, prs: null, samples: 0, partial: true } }) }));
+    expect(slot.getByTestId('pr-ci').textContent).toContain(ru ? 'нет данных' : 'no data');
+    expect(slot.getByTestId('pr-ci').textContent).toContain(ru ? 'CI Dashboard выключен' : 'CI Dashboard is off');
+    expect(slot.getByTestId('pr-reruns').textContent).toContain('—');
+    expect(slot.getByTestId('pr-open').textContent).toContain(ru ? '1 ч 18 мин' : '1 h 18 min');
+  });
+});
+
 describe.each(LANGS)('Unit economics losses and models (%s)', lang => {
   const ru = lang === 'ru';
   const clean = { partial: false, reasons: [] as string[] };
@@ -1119,7 +1197,7 @@ describe.each(LANGS)('Unit economics losses and models (%s)', lang => {
     from: '2026-11-01T00:00:00.000Z', to: '2026-11-08T00:00:00.000Z', available: true, coverage: clean, fullCostPerDoneCardUsd: 10, fullCostCoverage: { ...clean, estimated: false }, doneCards: 6,
     medianDirectUsd: stat(4), medianCycleMs: stat(7_200_000), medianWorkMs: stat(3_600_000), medianPrUsd: stat(3), prCoverage: clean,
     projectSpend: cost(20), directSpend: cost(12), coordination: cost(8), coordinationShare: { value: .4, partial: false, estimated: false },
-    reworkShare: { value: .1, partial: false, estimated: false }, spendGroups: [], cards: [], roles: [], prs: [],
+    reworkShare: { value: .1, partial: false, estimated: false }, spendGroups: [], cards: [], roles: [], ...noWaits, prs: [],
     quality: { firstApprovals: 3, reviewed: 6, withoutVerdict: 0, firstApprovalFraction: .5, rework: cost(1), coverage: clean }, losses: null, models: [], ...over,
   });
   async function open(current: ReturnType<typeof period>, previous: ReturnType<typeof period>) {
@@ -1196,8 +1274,8 @@ describe.each(LANGS)('Unit economics trend window (%s)', lang => {
     available: true, coverage: clean, fullCostPerDoneCardUsd: 10 + week, fullCostCoverage: { ...clean, estimated: false }, doneCards: 6,
     medianDirectUsd: stat(4), medianCycleMs: stat(7_200_000), medianWorkMs: stat(3_600_000), medianPrUsd: stat(3), prCoverage: clean,
     projectSpend: cost(20), directSpend: cost(12), coordination: cost(8), coordinationShare: { value: .4, partial: false, estimated: false },
-    reworkShare: { value: .1, partial: false, estimated: false }, spendGroups: [], cards: [], roles: [], losses: null, models: [],
-    prs: [{ repository: 'owner/repo', number: 1, url: 'https://example.com/1', cost: cost(3), split: false, partial: false }],
+    reworkShare: { value: .1, partial: false, estimated: false }, spendGroups: [], cards: [], roles: [], losses: null, models: [], ...noWaits,
+    prs: [{ repository: 'owner/repo', number: 1, url: 'https://example.com/1', cost: cost(3), split: false, partial: false, cards: [], openToMergeMs: null, additions: null, deletions: null, changedFiles: null, buildMs: null, queueMs: null, reruns: null, ciPartial: false }],
     quality: { firstApprovals: 3, reviewed: 6, withoutVerdict: 0, firstApprovalFraction: .5, rework: cost(1), coverage: clean }, ...over,
   });
   const past = (week: number, over: Record<string, unknown> = {}) => {
