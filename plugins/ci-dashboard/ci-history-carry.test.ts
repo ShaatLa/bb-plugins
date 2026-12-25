@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { createSegmentStore, segmentMigrations } from "./ci-history-segments";
 import { QuotaDeferred } from "./github-usage";
-import { loadMetrics, type GitHubRequest, type HistoricalRecords, type LoadOptions, type Metrics } from "./metrics";
+import { carriedDetail, loadMetrics, type GitHubRequest, type HistoricalRecords, type LoadOptions, type Metrics } from "./metrics";
 import { resolveRange, type DateRange } from "./date-range";
 import type { Run } from "./ci-insights";
 
@@ -83,7 +83,8 @@ test("a source the budget cannot reload after the Actions history is carried wit
     expect(published!.carried).toEqual({ deployments: T0 - 9 * DAY, production: T0 - 9 * DAY });
     // Every bucket of the current range starts after the load the numbers came from: null, never zero.
     expect(metrics.deployments.series!.every((point) => point.value === null)).toBe(true);
-    expect(metrics.deployments.detail).toContain("As of 2026-10-11 12:00 UTC");
+    expect(metrics.deployments.detail).toBe(carriedDetail("0 deployments · all environments", T0 - 9 * DAY));
+    expect(metrics.deployments.detail).not.toContain("UTC");
     expect(metrics.pullRequests.value).toBe(stored.metrics.pullRequests.value);
     expect(deferred).toHaveLength(1);
     // The pause stops the attempt: the sources that were still waiting to start never sent a request.
@@ -123,7 +124,7 @@ test("cached views preserve the carried deployment load time", async () => {
       const reread = await loadMetrics(REPO, "token", new AbortController().signal, resolveRange({ days }), cached, undefined, {
         request: github(), localOnly: true, carriedSources: published!.carried,
       });
-      expect(reread.deployments.detail).toContain("As of 2026-10-11 12:00 UTC");
+      expect(reread.deployments.detail).toBe(carriedDetail("0 deployments · all environments", T0 - 9 * DAY));
       expect(reread.deployments.detail.match(/As of/g)).toHaveLength(1);
       expect(reread.deployments.series!.every((point) => point.value === null)).toBe(true);
     }
@@ -158,7 +159,7 @@ test("a PR count carried five times keeps one original timestamp without Open no
     for (let cycle = 0; cycle < 5; cycle++) {
       vi.setSystemTime(new Date(T0 + cycle * 300_000));
       const { metrics, published } = await attempt(f.store, github({ defer: sources.counts }), stored);
-      expect(metrics.pullRequests.detail).toBe("As of 2026-10-11 12:00 UTC · includes drafts");
+      expect(metrics.pullRequests.detail).toBe(carriedDetail("Open now · includes drafts", T0 - 9 * DAY, true));
       stored = published!;
     }
   } finally { await f.harness.lifecycle.dispose(); }
@@ -296,4 +297,17 @@ test("a source that delays publication does not make the snapshot claim more tha
     expect(metrics.ciOutcomes).not.toBeNull();
     expect(Date.parse(published!.coverage.until)).toBe(started - 60_000);
   } finally { await f.harness.lifecycle.dispose(); }
+});
+
+test("carriedDetail uses local HH:MM when today, adds the date when not today, and replaces prior As of labels", () => {
+  vi.setSystemTime(new Date(2026, 9, 20, 15, 0));
+  const sameDay = new Date(2026, 9, 20, 9, 5).getTime();
+  expect(carriedDetail("Open now · includes drafts", sameDay, true)).toBe("As of 09:05 · includes drafts");
+  expect(carriedDetail("All environments and outcomes", sameDay)).toBe("All environments and outcomes · As of 09:05");
+  expect(carriedDetail("As of 2026-10-20 07:00 UTC · includes drafts", sameDay, true)).toBe("As of 09:05 · includes drafts");
+  const earlierDay = new Date(2026, 9, 11, 9, 5).getTime();
+  expect(carriedDetail("As of 09:05 · includes drafts", earlierDay, true)).toBe("As of 11 Oct, 09:05 · includes drafts");
+  expect(carriedDetail("All environments and outcomes · As of 09:05", earlierDay)).toBe("All environments and outcomes · As of 11 Oct, 09:05");
+  const priorYear = new Date(2025, 11, 31, 23, 45).getTime();
+  expect(carriedDetail("Open now · includes drafts", priorYear, true)).toBe("As of 31 Dec 2025, 23:45 · includes drafts");
 });

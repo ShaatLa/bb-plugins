@@ -561,8 +561,9 @@ export default async function plugin(bb: BbPluginApi) {
           else if (count?.status === "rejected") {
             const previous = cachedCount?.metric ?? (old?.pullRequests.value != null ? old.pullRequests : result.pullRequests);
             if (previous.value != null) {
+              const staleAsOf = old?.quality?.staleSources.find((item) => item.source === "pullRequests")?.asOf;
               const existing = /^As of (\d{4}-\d{2}-\d{2} \d{2}:\d{2}) UTC/.exec(previous.detail);
-              const asOf = cachedCount?.checkedAt ?? (existing ? Date.parse(existing[1]!.replace(" ", "T") + ":00Z") : Date.parse(old?.updatedAt ?? result.updatedAt));
+              const asOf = cachedCount?.checkedAt ?? (staleAsOf ? Date.parse(staleAsOf) : existing ? Date.parse(existing[1]!.replace(" ", "T") + ":00Z") : Date.parse(old?.updatedAt ?? result.updatedAt));
               result = { ...result, pullRequests: { ...previous, detail: carriedDetail(previous.detail, asOf, true) } };
             }
           }
@@ -588,8 +589,9 @@ export default async function plugin(bb: BbPluginApi) {
           if (!old) outcome.placeholders.add(repo);
           let loaded = old ?? placeholderMetrics(repo, range);
           if (loaded.deployments.value != null) {
+            const staleAsOf = loaded.quality?.staleSources.find((item) => item.source === "deployments")?.asOf;
             const previousTime = /As of (\d{4}-\d{2}-\d{2} \d{2}:\d{2}) UTC/.exec(loaded.deployments.detail);
-            const asOf = previousTime ? Date.parse(previousTime[1]!.replace(" ", "T") + ":00Z") : Date.parse(loaded.updatedAt);
+            const asOf = staleAsOf ? Date.parse(staleAsOf) : previousTime ? Date.parse(previousTime[1]!.replace(" ", "T") + ":00Z") : Date.parse(loaded.updatedAt);
             loaded = { ...loaded, deployments: { ...loaded.deployments, detail: carriedDetail(loaded.deployments.detail, asOf) } };
           }
           loaded = current(loaded);

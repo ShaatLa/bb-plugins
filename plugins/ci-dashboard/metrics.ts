@@ -143,10 +143,13 @@ export async function currentReviewQueue(repository: string, request: GitHubRequ
     number: item.number, title: item.title, createdAt: item.created_at, url: `https://github.com/${repository}/pull/${item.number}`,
   })) };
 }
-/** Keep the original load time across repeated carry operations, including older stored labels. */
+/** Keep the original load time across repeated carry operations, including older stored labels, in local time (date omitted when today). */
 export function carriedDetail(detail: string, asOf: number, current = false): string {
-  const clean = detail.replace(/ · As of [^·]+/g, "").replace(/ · carried from \d{4}-\d{2}-\d{2}/g, "").replace(/^As of [^·]+ · /, "");
-  const time = new Date(asOf).toISOString().replace("T", " ").slice(0, 16) + " UTC";
+  const clean = detail.replace(/ · As of [^·]+/g, "").replace(/ · carried from \d{4}-\d{2}-\d{2}/g, "").replace(/^As of [^·]+(?: · |$)/, "");
+  const date = new Date(asOf), today = new Date();
+  const hm = `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
+  const sameDay = date.getFullYear() === today.getFullYear() && date.getMonth() === today.getMonth() && date.getDate() === today.getDate();
+  const time = sameDay ? hm : `${date.toLocaleDateString("en-GB", { day: "numeric", month: "short", ...(date.getFullYear() !== today.getFullYear() ? { year: "numeric" } : {}) })}, ${hm}`;
   return current ? `As of ${time} · ${clean.replace(/^Open now · /, "")}` : `${clean} · As of ${time}`;
 }
 

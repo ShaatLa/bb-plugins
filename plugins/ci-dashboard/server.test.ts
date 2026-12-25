@@ -7,7 +7,7 @@ import { createFakePluginHost, experimental_scanPublicSdkOnly, makePluginAgentCo
 import plugin from "./server";
 import { compress } from "./cache-cleanup";
 import { ciReportSchema } from "./agent-ci";
-import { loadMetrics, type HistoricalRecords, type LoadOptions, type Metrics } from "./metrics";
+import { carriedDetail, loadMetrics, type HistoricalRecords, type LoadOptions, type Metrics } from "./metrics";
 import { createSegmentStore, segmentMigrations, type SegmentStore } from "./ci-history-segments";
 import { resolveGithubToken } from "./auth";
 import { githubRepository, repositoriesSettingSchema } from "./repositories";
@@ -3193,7 +3193,7 @@ test("a failed refresh pairs the latest cached PR count with its own load time a
     expect((await read(7)).pullRequests.value).toBe(6);
     vi.setSystemTime(start + 3 * 3_600_000 + 301_000);
     failed = true;
-    expect((await read(14)).pullRequests).toMatchObject({ value: 6, detail: "As of 2026-10-20 15:00 UTC · includes drafts" });
+    expect((await read(14)).pullRequests).toMatchObject({ value: 6, detail: carriedDetail("Open now · includes drafts", start + 3 * 3_600_000, true) });
   } finally { await harness.lifecycle.dispose(); }
 });
 
@@ -3211,7 +3211,7 @@ test("failed current PR refresh keeps its load time through five intervals", asy
     for (let cycle = 1; cycle <= 5; cycle++) {
       vi.setSystemTime(new Date(Date.parse("2026-10-20T12:00:00Z") + cycle * 301_000));
       const shown = (await harness.behavior.callRpc("metrics", { days: 7 }) as { repositories: Metrics[] }).repositories[0]!;
-      expect(shown.pullRequests.detail).toBe("As of 2026-10-20 12:00 UTC · includes drafts");
+      expect(shown.pullRequests.detail).toBe(carriedDetail("Open now · includes drafts", Date.parse("2026-10-20T12:00:00Z"), true));
     }
   } finally { await harness.lifecycle.dispose(); }
 });
