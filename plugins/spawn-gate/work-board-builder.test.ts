@@ -148,7 +148,7 @@ it("gives the lead the report commands and each role its notification lines", as
     expect(brief).not.toContain("bb thread tell");
     expect(brief).not.toContain("@thread:thr_parent");
     expect(brief).toContain("Leave your result on the card, then end your turn.");
-    expect(brief).toContain("ask the owner on the card with `bb work-board question add EXA-1 --kind decision`, then end your turn.");
+    expect(brief).toContain("ask the owner on the card with `bb work-board question add EXA-1 --kind decision --prompt TEXT --option TEXT --option TEXT`, then end your turn.");
   }
 });
 
@@ -189,7 +189,7 @@ it("tells the planner how to save a first plan and an amendment", async () => {
   expect(first).toContain("`bb work-board plan set EXA-1 --file PATH --base-version 0 --summary TEXT`");
   expect(first).not.toContain("--kind defect");
   for (const brief of [amendment, first]) {
-    expect(brief).toContain('`[{"title":"…","description":"…","dod":["…"],"dependsOn":[0]}]` with 2 to 4 subcards, where `dependsOn` holds indexes in that array');
+    expect(brief).toContain('`[{"title":"…","description":"…","dod":["…"],"dependsOn":[]},{"title":"…","description":"…","dod":["…"],"dependsOn":[0]}]` with 2 to 4 subcards, where `dependsOn` holds indexes in that array');
     expect(brief).toContain("`bb work-board plan decompose EXA-1 --file PATH`");
   }
 });

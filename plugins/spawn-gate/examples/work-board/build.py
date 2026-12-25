@@ -245,11 +245,12 @@ def role_instructions(card, role, exempt):
         kind = " --kind defect" if plan and plan.get("approvedVersion") else ""
         amendment = " Use `--kind scope` instead only for a new or changed part the owner decided." if kind else ""
         return (
-            f"{rule}\nAsk with `bb work-board question add {key} --kind decision`.\n"
+            f"{rule}\nAsk with `bb work-board question add {key} --kind decision --prompt TEXT --option TEXT --option TEXT`.\n"
             f"Save the plan with `bb work-board plan set {key} --file PATH --base-version {plan['version'] if plan else 0} --summary TEXT{kind}`.{amendment}\n"
             f"On a version conflict, read the current plan once with `bb work-board plan show {key}`, reapply your change and retry with that version.\n"
             "If the card is too large for one plan, split it instead: write a JSON file "
-            '`[{"title":"…","description":"…","dod":["…"],"dependsOn":[0]}]` with 2 to 4 subcards, where `dependsOn` holds indexes in that array, '
+            '`[{"title":"…","description":"…","dod":["…"],"dependsOn":[]},{"title":"…","description":"…","dod":["…"],"dependsOn":[0]}]` '
+            "with 2 to 4 subcards, where `dependsOn` holds indexes in that array, "
             f"and run `bb work-board plan decompose {key} --file PATH`."
         )
     if role in PLAN_REVIEWERS:
@@ -309,7 +310,7 @@ def assemble(card, config, request, role, provider, model, reason, scope):
     if role in PLANNING_ROLES:
         notification = (
             "Send the parent no message: Work Board follows the planning steps itself. Leave your result on the card, then end your turn.\n"
-            f"If something stops you, ask the owner on the card with `bb work-board question add {key} --kind decision`, then end your turn."
+            f"If something stops you, ask the owner on the card with `bb work-board question add {key} --kind decision --prompt TEXT --option TEXT --option TEXT`, then end your turn."
         )
     elif role == "plan-review":
         notification = f"If blocked by a concrete problem, such as a failing command or missing plan, notify @thread:{parent} with `bb thread tell {parent} '<blocker>'`."

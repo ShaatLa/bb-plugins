@@ -244,7 +244,8 @@ Arguments after `--`, each at most once:
 The role is one word (`^[a-z][a-z0-9-]{0,31}$`). `--model` and `--provider` are
 refused: the tier sets both. `--brief-file` is an absolute path on the bb
 server to a UTF-8 file of at most 100 KB; its text replaces `--task` in the
-brief.
+brief. Without `--card` (a [cardless manager successor](#cardless-manager-successor)),
+its text is added after `--task` and does not replace it.
 
 The template starts with a `---` line, a strict JSON object and another `---`
 line; the brief template follows. See [examples/card/brief.md](examples/card/brief.md).

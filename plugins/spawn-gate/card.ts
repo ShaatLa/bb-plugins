@@ -119,7 +119,7 @@ export function missingSections(description: string, headings: string[]) {
   }));
 }
 
-const usage = "Pass --card KEY --role ROLE --tier TIER --effort LEVEL --task TEXT, each once, and optionally --brief-file, --consumers, --boundary, --reason, --environment or --new-environment worktree [--base-branch], --permission-mode, --plan-part.";
+const usage = "Pass --card KEY --role ROLE --tier TIER --effort LEVEL --task TEXT, each once, and optionally --brief-file, --consumers, --boundary, --reason, --environment or --new-environment worktree [--base-branch], --permission-mode, --plan-part. Only a manager successor omits --card (--role manager --tier TIER --effort LEVEL --task TEXT); there --brief-file adds to --task instead of replacing it.";
 const argumentsError = (message = usage) => new StartRefusal("invalid_arguments", message);
 function readArguments(args: string[]) {
   const names = ["card", "role", "tier", "effort", "task", "brief-file", "consumers", "boundary", "reason", "environment", "new-environment", "base-branch", "permission-mode", "plan-part", "model", "provider"] as const;
