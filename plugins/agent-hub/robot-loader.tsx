@@ -2,7 +2,7 @@ import { usePreferences } from './use-preferences';
 import type { Wait } from './wait';
 import { usePointerCoarse } from './components/ui/hooks/use-pointer-coarse';
 import { usePrefersReducedMotion } from './components/ui/hooks/use-media-query';
-import { createContext, useContext, useEffect, useRef, useState, type AnimationEvent, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type AnimationEvent, type ReactNode } from 'react';
 
 // A small line-art robot that shows what the agent is doing. Each scene is one CSS loop on a shared figure:
 // think — walks, stops facing front with a thought bubble (the default); write — sits at a desktop computer, typing;
@@ -404,20 +404,30 @@ export function RobotLoader({ className = 'h-5', label = 'Still working', activi
   const current = useContext(ActivityContext), shown = activity ?? current;
   // The fix scene picks its tool once per robot, at random.
   const [fix] = useState<'hammer' | 'wrench'>(() => Math.random() < .5 ? 'hammer' : 'wrench');
-  // bb hides a chat you left with display:none. CSS loops stop there, SVG ones (<animate>) do not and keep the window
-  // drawing a frame at every refresh, so the robot's SVG clock is paused while it is not shown.
-  const svg = useRef<SVGSVGElement>(null);
+  // KeptChat hides inactive chats under React <Activity mode="hidden"> (cleaning up effects before IntersectionObserver
+  // sees display:none and deferring effects on initial hidden mount), while voice-busy tabs and collapsed or scrolled
+  // panels hide via display:none/viewport without cleanup. Pause on cleanup, unpause on setup, keep IntersectionObserver
+  // for hiding without cleanup, and activate scene markup in useLayoutEffect (deferred while hidden, synchronous
+  // before paint once visible) so hidden-mounted robots stay still and visible mounts never flash the standing pose.
+  const svg = useRef<SVGSVGElement>(null), [mounted, setMounted] = useState(false);
+  useLayoutEffect(() => { setMounted(true); }, []);
   useEffect(() => {
     const node = svg.current;
-    if (!node || typeof IntersectionObserver === 'undefined') return;
-    const observer = new IntersectionObserver(entries => entries.at(-1)!.isIntersecting ? node.unpauseAnimations?.() : node.pauseAnimations?.());
-    observer.observe(node);
-    return () => observer.disconnect();
+    if (!node) return;
+    node.unpauseAnimations?.();
+    const observer = typeof IntersectionObserver !== 'undefined'
+      ? new IntersectionObserver(entries => entries.at(-1)!.isIntersecting ? node.unpauseAnimations?.() : node.pauseAnimations?.())
+      : null;
+    observer?.observe(node);
+    return () => {
+      observer?.disconnect();
+      node.pauseAnimations?.();
+    };
   }, []);
   // Blink lays SVG transforms out, so each animation frame would lay out the whole page; a sized block with
   // contain: strict is its own layout root and keeps that work to the robot. Leave room for the thought bubble at the end of the walk.
   return <span role="img" aria-label={label} data-activity={shown} data-animated={animated} className={`block aspect-[48/28] [contain:strict] ${className}`}>
     <svg ref={svg} aria-hidden viewBox="-10 -6 48 28" className="size-full overflow-visible" fill="none" stroke="currentColor" strokeWidth=".9" strokeLinecap="round" strokeLinejoin="round">
-      {animated ? <><style>{css}</style><Scene activity={shown} fix={fix} /></> : <g>{front}</g>}
+      {animated && mounted ? <><style>{css}</style><Scene activity={shown} fix={fix} /></> : <g>{front}</g>}
     </svg></span>;
 }
