@@ -20,7 +20,7 @@ import { PlanError, type PlanStore, type ReviewGuard } from "./store";
 export const VALIDATOR_TIMEOUT_MS = 60_000;
 const GIT_TIMEOUT_MS = 15_000;
 const SOURCE_TIMEOUT_MS = 12_000;
-const PROVIDER = "project-instructions";
+const PROVIDER = "spawn-gate";
 export const registryPath = () => join(os.homedir(), ".bb", "work-board-plan-validators.json");
 
 const registration = z.object({
@@ -75,11 +75,11 @@ async function pinnedSource(bb: BbPluginApi, projectId: string): Promise<Source>
   let source: z.infer<typeof sourceResult>;
   try {
     source = await bb.sdk.plugins.callRpc({ pluginId: PROVIDER, method: "source.get", input: { projectId, sync: false }, outputSchema: sourceResult, signal: AbortSignal.timeout(SOURCE_TIMEOUT_MS) });
-  } catch { throw new ValidatorUnavailable("Project Instructions did not answer source.get"); }
-  if (source.projectId !== projectId) throw new ValidatorUnavailable("Project Instructions answered for another project");
-  if (!source.enabled || !source.configured || source.state !== "fresh") throw new ValidatorUnavailable(`the process clone is not usable (Project Instructions state: ${source.state.replace(/[^a-z_]/g, "").slice(0, 30)})`);
+  } catch { throw new ValidatorUnavailable("Spawn Gate did not answer source.get"); }
+  if (source.projectId !== projectId) throw new ValidatorUnavailable("Spawn Gate answered for another project");
+  if (!source.enabled || !source.configured || source.state !== "fresh") throw new ValidatorUnavailable(`the process clone is not usable (Spawn Gate state: ${source.state.replace(/[^a-z_]/g, "").slice(0, 30)})`);
   if (!source.clonePath || !isAbsolute(source.clonePath) || !source.head || !sha.test(source.head) || source.head !== source.originHead)
-    throw new ValidatorUnavailable("Project Instructions returned an incomplete or unverified source");
+    throw new ValidatorUnavailable("Spawn Gate returned an incomplete or unverified source");
   return { clonePath: source.clonePath, commit: source.head };
 }
 

@@ -63,7 +63,7 @@ function setup() {
   store.tasks.updateProject(project.id, { planning: "optional" });
   const plans = createPlanStore(host.bb.storage.database(), store.tasks);
   host.harness.sdk.stub("plugins.callRpc", async (args: { pluginId: string; method: string; outputSchema: { parse: (value: unknown) => unknown } }) => {
-    if (args.pluginId !== "project-instructions" || args.method !== "source.get") throw new Error(`unexpected call ${args.pluginId}.${args.method}`);
+    if (args.pluginId !== "spawn-gate" || args.method !== "source.get") throw new Error(`unexpected call ${args.pluginId}.${args.method}`);
     world.onSource?.(++world.calls);
     const head = world.head ?? git("rev-parse", "HEAD");
     return args.outputSchema.parse({ projectId: "proj_example", configured: true, enabled: true, clonePath: repo, head, originHead: head, state: world.state });
@@ -251,7 +251,8 @@ describe("plan validator at review entry", () => {
 
   it.each([
     ["a different digest", (t: ReturnType<typeof setup>) => t.install(script(t.marker), { digest: "0".repeat(64) }), /does not match the approved SHA-256/],
-    ["a source that is not fresh", (t: ReturnType<typeof setup>) => { t.install(script(t.marker)); t.world.state = "dirty"; }, /process clone is not usable \(Project Instructions state: dirty\)/],
+    ["a source that is not fresh", (t: ReturnType<typeof setup>) => { t.install(script(t.marker)); t.world.state = "dirty"; }, /process clone is not usable \(Spawn Gate state: dirty\)/],
+    ["a source that does not answer", (t: ReturnType<typeof setup>) => { t.install(script(t.marker)); t.world.onSource = () => { throw new Error("unavailable"); }; }, /Spawn Gate did not answer source\.get/],
     ["another bb project", (t: ReturnType<typeof setup>) => { t.install(script(t.marker)); t.register({ project: "proj_other", script: "checks/plan.py", sha256: createHash("sha256").update(script(t.marker)).digest("hex") }); }, /names another bb project/],
     ["a path that is absent from the commit", (t: ReturnType<typeof setup>) => { t.install(script(t.marker)); t.register({ project: "proj_example", script: "checks/absent.py", sha256: "0".repeat(64) }); }, /not a regular file of the pinned commit/],
     ["a symlink", (t: ReturnType<typeof setup>) => { t.install(script(t.marker)); symlinkSync("plan.py", join(t.repo, "checks/link.py")); t.git("add", "-A"); t.git("commit", "-q", "-m", "link"); t.register({ project: "proj_example", script: "checks/link.py", sha256: createHash("sha256").update(script(t.marker)).digest("hex") }); }, /not a regular file of the pinned commit/],
