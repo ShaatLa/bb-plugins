@@ -45,6 +45,24 @@ func TestName(t *testing.T) {
 	}
 	fmt.Printf("NAME=%s\\nARG0=%s\\n", strings.TrimSpace(string(out)), os.Args[0])
 }
+
+// Starts itself again through os.Args[0], as many Go tests do.
+func TestAgain(t *testing.T) {
+	if os.Getenv("PROBE_CHILD") != "" {
+		fmt.Println("CHILD=ran")
+		return
+	}
+	if _, err := os.Stat(os.Args[0]); err != nil {
+		t.Fatal(err)
+	}
+	child := exec.Command(os.Args[0], "-test.run=^TestAgain$")
+	child.Env = append(os.Environ(), "PROBE_CHILD=1")
+	out, err := child.CombinedOutput()
+	if err != nil {
+		t.Fatal(err, string(out))
+	}
+	fmt.Print(string(out))
+}
 `;
 let goCache: string | undefined;
 /** A module with one test package, and the environment that keeps Go away from the developer's settings and the network. */
@@ -66,15 +84,17 @@ withGo("a Go test run through slots-run with the real go", { timeout: 60_000 }, 
     const result = await run(["sh", "-c", "go test -v -count=1 ./persistence"], m.env, m.dir);
     expect(result.status, result.stdout + result.stderr).toBe(0);
     // ps shows 15 characters on Linux and 16 on macOS.
-    expect(/NAME=(.*)/.exec(result.stdout)?.[1]?.slice(0, 15)).toBe("EXA-12 persistence".slice(0, 15));
-    expect(/ARG0=(.*)/.exec(result.stdout)?.[1]).toMatch(/\/persistence\.test$/);
+    expect(/NAME=(.*)/.exec(result.stdout)?.[1]?.slice(0, 15)).toBe("EXA-12_persistence.test".slice(0, 15));
+    // argv[0] is the named link: a .test path without a space. TestAgain checks that it exists and starts it again.
+    expect(/ARG0=(.*)/.exec(result.stdout)?.[1]).toMatch(/^\S+\/EXA-12_persistence\.test$/);
+    expect(result.stdout).toContain("CHILD=ran");
   });
 
   it("names a go test given to slots-run directly", async () => {
     const { run } = await bin(), m = await goModule();
     const result = await run(["go", "test", "-v", "-count=1", "./persistence"], m.env, m.dir);
     expect(result.status, result.stdout + result.stderr).toBe(0);
-    expect(result.stdout).toContain("NAME=EXA-12 persist");
+    expect(result.stdout).toContain("NAME=EXA-12_persist");
   });
 
   it.each([["from the module", ["go", "test", "./persistence"], false], ["from a bash script", ["bash", "-c", "go test ./persistence"], false], ["with -C", ["go", "-C", "MODULE", "test", "./persistence"], true]])(
@@ -96,7 +116,7 @@ withGo("a Go test run through slots-run with the real go", { timeout: 60_000 }, 
       const command = ["go", ...words.map(word => word === "MODULE" ? m.dir : word), "-v", "-count=1", "./persistence"];
       const result = await run(command, { ...m.env, GOTOOLCHAIN: "auto" }, dir);
       expect(result.status, result.stdout + result.stderr).toBe(0);
-      expect(result.stdout).toContain("NAME=EXA-12 persist");
+      expect(result.stdout).toContain("NAME=EXA-12_persist");
     });
 
   it("leaves -count=1 that is the value of -run alone, so that run is cached", async () => {
@@ -208,7 +228,7 @@ describe("the go shim", () => {
     const child = spawn(helper, [binary], { stdio: "ignore" });
     const ended = new Promise<NodeJS.Signals | null>(resolve => child.once("exit", (_code, signal) => resolve(signal)));
     await waitFor(ready);
-    expect(await exists(join(dir, "EXA-12 pkg"))).toBe(true);
+    expect(await exists(join(dir, "EXA-12_pkg.test"))).toBe(true);
     child.kill("SIGTERM");
     expect(await ended).toBe("SIGTERM");
   });

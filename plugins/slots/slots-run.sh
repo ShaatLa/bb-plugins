@@ -1504,7 +1504,7 @@ if ($mode eq "recover") {
 }
 if ($mode eq "goshim") {
   # goshim <per-run temp folder> <card key>: writes <folder>/.slots-go/go and its exec helper. With that folder first in PATH, the binary of a
-  # "go test -count=1" runs as "<card> <package>". Any failure exits 1 and the command runs as without it.
+  # "go test -count=1" runs as "<card>_<package>.test". Any failure exits 1 and the command runs as without it.
   my ($tmp, $card) = @ARGV;
   exit 1 unless defined $card && $card =~ /\A[A-Z0-9-]+\z/ && defined $tmp && $tmp =~ m{\A/} && $tmp !~ /[\s:"\x27]/;
   exit 1 unless grep { length && !m{/\.slots-go/*\z} && -f "$_/go" && -x _ } split /:/, ($ENV{PATH} // ""), -1;
@@ -1518,12 +1518,13 @@ if ($mode eq "goshim") {
     chmod 0700, "$dir/$name" or exit 1;
   };
   $put->("slots-go-exec", "my \$card = \"$card\";\n" . <<\END);
-# go test -exec helper: <this> <test binary> <arguments>. Same process id, and argv[0] stays the path of the binary.
+# go test -exec helper: <this> <test binary> <arguments>. Same process id. argv[0] is the path of the named link, because
+# Activity Monitor can take the name from it; the .test suffix and no space keep tests that read or restart os.Args[0] working.
 $SIG{FPE} = "DEFAULT"; # perl ignores it
 my $bin = shift @ARGV;
 if ($bin =~ m{\A(.*)/([^/]+)\.test\z}s) {
-  my $link = "$1/$card $2";
-  if (link $bin, $link) { exec { $link } $bin, @ARGV }
+  my $link = "$1/${card}_$2.test";
+  if (link $bin, $link) { exec { $link } $link, @ARGV }
 }
 exec { $bin } $bin, @ARGV;
 print STDERR "slots-go-exec: cannot run $bin: $!\n";
