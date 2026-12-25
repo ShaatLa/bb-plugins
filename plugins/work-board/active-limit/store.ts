@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { OVER_LIMIT_ACTOR } from "../shared/active-limit";
+import { OVER_LIMIT_ACTOR, type AutoCheck } from "../shared/active-limit";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
@@ -38,30 +38,47 @@ export function setOverage(db: Database, projectId: string, overage: { since: st
 // --- The automatic limit ---
 
 export interface AutoChange { at: string; from: number; to: number; forecast: number; share: number; usual: number }
-export interface AutoLimit { auto: boolean; min: number | null; max: number | null; change: AutoChange | null }
+export interface AutoLimit {
+  auto: boolean; min: number | null; max: number | null; change: AutoChange | null;
+  /** The cards the Slots queue takes off now: the limit in force plus this is what the subscriptions allow. */
+  slotsCut: number; slotsDownAt: string | null; slotsUpAt: string | null;
+  /** What the last check of the sweep said; read it only while its revision is the limit's. */
+  check: AutoCheck | null;
+}
 
 /** A project without a row is Manual, with no bounds and no automatic change. */
 export function getAutoLimit(db: Database, projectId: string): AutoLimit {
-  const row = db.prepare<[string], { auto: number; min: number | null; max: number | null; changed_at: string | null; changed_from: number; changed_to: number; forecast: number; share: number; usual: number }>(
-    "SELECT auto, min, max, changed_at, changed_from, changed_to, forecast, share, usual FROM project_auto_limits WHERE project_id=?").get(projectId);
-  if (!row) return { auto: false, min: null, max: null, change: null };
+  const row = db.prepare<[string], { auto: number; min: number | null; max: number | null; changed_at: string | null; changed_from: number; changed_to: number; forecast: number; share: number; usual: number; slots_cut: number; slots_down_at: string | null; slots_up_at: string | null; last_check: string | null }>(
+    "SELECT auto, min, max, changed_at, changed_from, changed_to, forecast, share, usual, slots_cut, slots_down_at, slots_up_at, last_check FROM project_auto_limits WHERE project_id=?").get(projectId);
+  if (!row) return { auto: false, min: null, max: null, change: null, slotsCut: 0, slotsDownAt: null, slotsUpAt: null, check: null };
   const change = row.changed_at === null ? null : { at: row.changed_at, from: row.changed_from, to: row.changed_to, forecast: row.forecast, share: row.share, usual: row.usual };
-  return { auto: row.auto === 1, min: row.min, max: row.max, change };
+  return { auto: row.auto === 1, min: row.min, max: row.max, change, slotsCut: row.slots_cut, slotsDownAt: row.slots_down_at, slotsUpAt: row.slots_up_at, check: row.last_check === null ? null : JSON.parse(row.last_check) as AutoCheck };
 }
 
 /** The admission log's path of the automatic limit: its changes, and why it left a limit as it was. */
 export const AUTO_LIMIT_PATH = "automatic limit";
 
-export function saveAutoSettings(db: Database, projectId: string, { auto, min, max }: Pick<AutoLimit, "auto" | "min" | "max">): void {
-  db.prepare<[string, number, number | null, number | null]>(
-    "INSERT INTO project_auto_limits(project_id, auto, min, max) VALUES (?,?,?,?) ON CONFLICT(project_id) DO UPDATE SET auto=excluded.auto, min=excluded.min, max=excluded.max",
-  ).run(projectId, auto ? 1 : 0, min, max);
+/** A settings write drops the last check: its text was written for other settings. */
+export function saveAutoSettings(db: Database, projectId: string, { auto, min, max, slotsCut }: Pick<AutoLimit, "auto" | "min" | "max" | "slotsCut">): void {
+  db.prepare<[string, number, number | null, number | null, number]>(
+    "INSERT INTO project_auto_limits(project_id, auto, min, max, slots_cut) VALUES (?,?,?,?,?) ON CONFLICT(project_id) DO UPDATE SET auto=excluded.auto, min=excluded.min, max=excluded.max, slots_cut=excluded.slots_cut, last_check=NULL",
+  ).run(projectId, auto ? 1 : 0, min, max, slotsCut);
 }
 
-/** Only an automatic step records a change; it is what the six-hour pause and the reason shown are read from. */
+/** Only a step of the subscriptions records a change, in their own numbers; the six-hour pause is read from it. */
 export function saveAutoChange(db: Database, projectId: string, change: AutoChange): void {
   db.prepare<[string, number, number, number, number, number, string]>("UPDATE project_auto_limits SET changed_at=?, changed_from=?, changed_to=?, forecast=?, share=?, usual=? WHERE project_id=?")
     .run(change.at, change.from, change.to, change.forecast, change.share, change.usual, projectId);
+}
+
+/** The Slots reduction; `down` or `up` is the time of a step of the queue's own, which the hourly wait is read from. */
+export function saveSlotsCut(db: Database, projectId: string, slotsCut: number, step: { down?: string; up?: string } = {}): void {
+  db.prepare<[number, string | null, string | null, string]>("UPDATE project_auto_limits SET slots_cut=?, slots_down_at=COALESCE(?, slots_down_at), slots_up_at=COALESCE(?, slots_up_at) WHERE project_id=?")
+    .run(slotsCut, step.down ?? null, step.up ?? null, projectId);
+}
+
+export function saveAutoCheck(db: Database, projectId: string, check: AutoCheck): void {
+  db.prepare<[string, string]>("UPDATE project_auto_limits SET last_check=? WHERE project_id=?").run(JSON.stringify(check), projectId);
 }
 
 // --- The audit ---

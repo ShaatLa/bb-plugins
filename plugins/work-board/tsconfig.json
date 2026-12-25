@@ -17,6 +17,7 @@
     ],
     "paths": {
       "@get-bb/plugin-sdk": ["./node_modules/@get-bb/plugin-sdk"],
+      "gray-matter": ["./node_modules/gray-matter"],
       "zod": ["./node_modules/zod"],
       "@/*": [
         "./ui/*"

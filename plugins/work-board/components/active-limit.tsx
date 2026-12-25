@@ -5,7 +5,7 @@ import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
-import { ACTIVE_CARD_LIMIT_MAX, OVER_LIMIT_ACTOR, sharePercentages, type AutoLimitKey } from "../shared/active-limit.js";
+import { ACTIVE_CARD_LIMIT_MAX, OVER_LIMIT_ACTOR, type AutoLimitKey, type AutoReason as Reason } from "../shared/active-limit.js";
 import { errorMessage } from "../shared/errors.js";
 import { useTasksQuery, useTasksRpc } from "../shell/data.js";
 import { useTasksNavigation } from "../shell/routes.js";
@@ -55,14 +55,14 @@ type Data = NonNullable<ReturnType<typeof useActiveLimit>["data"]>;
 
 type SaveAuto = ReturnType<typeof useActiveLimit>["saveAuto"];
 
-/** The time of an automatic change: the clock alone today, with the date otherwise. */
+/** A time of the automatic limit: the clock alone today, with the date otherwise. */
 function changeTime(iso: string): string {
   const at = new Date(iso);
   const clock = at.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
   return at.toDateString() === new Date().toDateString() ? clock : `${at.toLocaleDateString("en-US", { month: "short", day: "numeric" })}, ${clock}`;
 }
 
-/** `2026-12-23 14:05` of a log entry, in the viewer's time zone like the reason of an automatic change. */
+/** `2026-12-23 14:05` of a log entry, in the viewer's time zone like the times of the automatic limit. */
 const logTime = (iso: string) => new Date(iso).toLocaleString("sv-SE").slice(0, 16);
 
 function BoundInput({ label, value, other, upper, save }: { label: string; value: number | null; other: number | null; upper: boolean; save: (value: number | null) => Promise<void> }) {
@@ -88,23 +88,31 @@ function BoundInput({ label, value, other, upper, save }: { label: string; value
   );
 }
 
-/** When and why the automatic limit last changed, and when it may change again. */
-function AutoReason({ data }: { data: Data }) {
-  const { min, max, change } = data.auto;
-  const percent = (value: number) => `${Math.round(value)}%`;
-  const [share, usual] = change ? sharePercentages(change.share, change.usual) : ["", ""];
+/** One part of the automatic limit: its number, and why it is as it is at the last check. */
+function AutoPart({ label, value, reason }: { label: string; value: string; reason?: Reason | null }) {
   return (
-    <div data-testid="auto-limit-reason" className="space-y-1 border-t border-border pt-2 leading-relaxed">
-      {min === null || max === null ? <p>Set both bounds to start.</p> : null}
-      {change ? <>
-        <p>
-          <span className="font-medium">{change.to > change.from ? "Raised" : "Lowered"} from {change.from} to {change.to} at {changeTime(change.at)}.</span>{" "}
-          {change.to > change.from
-            ? `${percent(100 - change.forecast)} of the subscriptions would be left at the reset, and this project used ${share} of the spend in the last 7 days, within its usual ${usual}.`
-            : `At this pace the subscriptions run out before their reset, and this project used ${share} of the spend in the last 7 days. Its usual share is ${usual}, the average of the 4 weeks before.`}
-        </p>
-        <p className="text-muted-foreground">Next change not before {changeTime(change.nextAt)}.</p>
-      </> : <p className="text-muted-foreground">No automatic change yet.</p>}
+    <div>
+      <p className="flex justify-between gap-3 font-medium"><span>{label}</span><span>{value}</span></p>
+      {reason ? <p className="text-muted-foreground">{reason.text}{reason.until ? ` Next step not before ${changeTime(reason.until)}.` : ""}</p> : null}
+    </div>
+  );
+}
+
+/** What the limit is made of: what the subscriptions allow, what the Slots queue takes off, and why neither moves. */
+function AutoReason({ data }: { data: Data }) {
+  const { min, max, slotsCut, check } = data.auto;
+  const bounded = min !== null && max !== null;
+  const shown = bounded && data.limit !== null ? check : null;
+  return (
+    <div data-testid="auto-limit-reason" className="space-y-2 border-t border-border pt-2 leading-relaxed">
+      {!bounded ? <p>Set both bounds to start.</p> : !shown ? <p>Not checked yet. The first check is within 10 minutes.</p> : null}
+      {/* A settings change drops the check's words and time, not what the queue has taken off. */}
+      {data.limit !== null && (shown || slotsCut > 0) ? <>
+        <AutoPart label="Subscriptions" value={String(data.limit + slotsCut)} reason={shown?.subscriptions} />
+        {slotsCut > 0 || shown?.slots ? <AutoPart label="Slots queue" value={slotsCut ? `−${slotsCut}` : "0"} reason={shown?.slots} /> : null}
+      </> : null}
+      <p className="flex justify-between gap-3 border-t border-border pt-1.5 font-semibold"><span>Limit now</span><span>{data.limit ?? "Off"}</span></p>
+      {shown ? <p className="text-muted-foreground">Checked at {changeTime(shown.at)}.</p> : null}
     </div>
   );
 }
@@ -175,9 +183,8 @@ export function ActiveLimitMenu({ projectId, labelClassName }: { projectId: stri
   const [open, setOpen] = useState(false);
   if (!data) return null;
   const pending = data.pending ? ` (${data.pending} starting)` : "";
-  // The direction of the automatic change that set the limit shown.
-  const { enabled, change } = data.auto;
-  const arrow = enabled && change && change.to === data.limit ? (change.to > change.from ? " ↑" : " ↓") : "";
+  // Part of the limit is taken off because of the Slots queue.
+  const arrow = data.auto.slotsCut > 0 ? " ↓" : "";
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <span className="ml-2 flex shrink-0 items-center gap-1.5">
@@ -222,7 +229,7 @@ export function ActiveLimitSettings({ projectId }: { projectId: string }) {
   };
   return (
     <SettingsCard title="Active cards" description="Cap how many cards hold a slot at once."
-      details={<p>A card holds a slot while it has an available current lead (even idle in Planning, In Review or In Testing), a working session, a start in flight, or a paused state with an open delivery PR. Epics, closed cards and cards that only wait on you hold none. A new start, attach or promotion that needs a slot is refused at the limit; the start queue starts or reminds when one frees. Lowering the limit never stops anything. In Automatic mode Work Board moves the limit by one from the Tokenomos forecast of the subscriptions, inside your bounds and at most once in six hours. The machine's thread capacity is a separate limit.</p>}>
+      details={<p>A card holds a slot while it has an available current lead (even idle in Planning, In Review or In Testing), a working session, a start in flight, or a paused state with an open delivery PR. Epics, closed cards and cards that only wait on you hold none. A new start, attach or promotion that needs a slot is refused at the limit; the start queue starts or reminds when one frees. Lowering the limit never stops anything. In Automatic mode the limit is what the subscriptions allow minus what the Slots queue takes off, inside your bounds. Subscriptions: one step at most every six hours, from the Tokenomos forecast. Slots queue, the average number of heavy runs waiting longer than a minute over the last hour: from 3 the limit does not grow; from 7 it goes down by 1 every hour; below 3 the reduction comes off by 1 every hour. Without Slots only the subscriptions decide. The machine's thread capacity is a separate limit.</p>}>
       {!data ? <p className="text-xs text-muted-foreground">{query.error ?? "Loading…"}</p> : (
         <div className="space-y-3">
           <p className="text-xs text-muted-foreground">{summary(data)}{data.overLimit ? " — above the limit" : ""}</p>

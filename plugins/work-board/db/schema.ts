@@ -328,6 +328,12 @@ export const MIGRATIONS: readonly Migration[] = [
      SELECT s.thread_id, s.task_id, t.created_at FROM oracle_sessions s JOIN tasks t ON t.id = s.task_id;
    -- A bound session attached by hand stops being a worker; the delete triggers keep its saved role.
    DELETE FROM task_threads WHERE thread_id IN (SELECT thread_id FROM card_oracle_history);`,
+  // The Slots queue's part of the automatic limit: the cards it takes off, its hourly steps, the last check for the screen and an hour of queue readings.
+  `ALTER TABLE project_auto_limits ADD COLUMN slots_cut INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE project_auto_limits ADD COLUMN slots_down_at TEXT;
+   ALTER TABLE project_auto_limits ADD COLUMN slots_up_at TEXT;
+   ALTER TABLE project_auto_limits ADD COLUMN last_check TEXT;
+   CREATE TABLE slots_queue_samples (at TEXT PRIMARY KEY, waiting INTEGER NOT NULL);`,
 ];
 
 /** Initialize a fresh database or open one already upgraded through 0.229.1. */

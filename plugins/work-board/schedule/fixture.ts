@@ -28,6 +28,9 @@ export function fixture() {
     reconcile: undefined as ((input: { attemptId: string; reservationId: string }) => Promise<unknown>) | undefined,
     /** Tokenomos `limits.forecast.v1`: not installed while undefined; an Error is thrown. */
     forecast: undefined as unknown,
+    /** The Slots `status` answer: not installed while undefined; an Error is thrown. */
+    slots: undefined as unknown,
+    slotsEnabled: true,
     /** Replaces Spawn Gate's start answer; throws to simulate a failure. */
     start: undefined as ((input: StartInput) => Promise<unknown>) | undefined,
     spawned: [] as ({ prompt: string; parentThreadId?: string } & Record<string, unknown>)[],
@@ -45,13 +48,17 @@ export function fixture() {
   };
   f.harness.sdk.stub("plugins.list", async () => {
     if (world.listFail) throw new Error("plugin list unavailable");
-    return { plugins: world.installed ? [{ id: "spawn-gate", enabled: true }] : [] };
+    return { plugins: [...(world.installed ? [{ id: "spawn-gate", enabled: true }] : []), ...(world.slots === undefined ? [] : [{ id: "slots", enabled: world.slotsEnabled }])] };
   });
   f.harness.sdk.stub("plugins.callRpc", async (args: { pluginId: string; method: string; input: never; outputSchema: { parse: (value: unknown) => unknown } }) => {
     if (args.pluginId === "tokenomos" && args.method === "limits.forecast.v1") {
       if (world.forecast === undefined) throw rpcError("plugin_not_found", "no such plugin");
       if (world.forecast instanceof Error) throw world.forecast;
       return args.outputSchema.parse(world.forecast);
+    }
+    if (args.pluginId === "slots" && args.method === "status") {
+      if (world.slots instanceof Error) throw world.slots;
+      return args.outputSchema.parse(world.slots);
     }
     if (args.pluginId !== "spawn-gate") throw new Error(`unexpected plugin ${args.pluginId}`);
     if (args.method === "config.get") {

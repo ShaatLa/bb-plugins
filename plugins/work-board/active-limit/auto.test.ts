@@ -415,3 +415,283 @@ describe("the settings", () => {
     expect(values).toMatchObject({ activeCardLimitAuto: "on", activeCardLimitMin: 2, activeCardLimitMax: null });
   });
 });
+
+const MINUTE = 60_000;
+/** A Slots `status` answer: `waiting` heavy runs have waited two minutes, split between two machines. */
+function slotsStatus(waiting: number) {
+  const at = 10_000_000;
+  const pool = (hostId: string, name: string, ages: number[]) => ({ hostId, pool: name, capacity: 2, leases: [], queue: ages.map((age) => ({ createdAt: at - age })) });
+  const half = Math.ceil(waiting / 2);
+  return { ok: true, data: { at, pools: [
+    // Never counted: a run that has waited a minute or less, and the queue of another pool.
+    pool("host_a", "heavy", [...Array<number>(half).fill(2 * MINUTE), MINUTE, 0]),
+    pool("host_b", "heavy", Array<number>(waiting - half).fill(2 * MINUTE)),
+    pool("host_a", "local-model", [HOUR, HOUR]),
+  ] } };
+}
+
+/** Earlier readings, newest first, ten minutes apart before `at`. */
+function readings(f: AutoFixture, at: number, earlier: number[]) {
+  f.db.prepare("DELETE FROM slots_queue_samples").run();
+  earlier.forEach((waiting, index) => f.db.prepare("INSERT INTO slots_queue_samples(at, waiting) VALUES (?,?)").run(new Date(at - (index + 1) * 10 * MINUTE).toISOString(), waiting));
+}
+
+/** A check at `at` with the same count in every reading of the hour, so that it is the mean. */
+async function queueSweep(f: AutoFixture, at: number, waiting: number) {
+  readings(f, at, Array<number>(5).fill(waiting));
+  f.world.slots = slotsStatus(waiting);
+  await sweep(f, at);
+}
+
+const autoOf = (f: AutoFixture) => getAutoLimit(f.db, f.tracker.id);
+const parts = (f: AutoFixture) => ({ limit: limitOf(f), cut: autoOf(f).slotsCut });
+const checkOf = (f: AutoFixture) => autoOf(f).check!;
+const takeOff = (f: AutoFixture, cut: number) => f.db.prepare("UPDATE project_auto_limits SET slots_cut=? WHERE project_id=?").run(cut, f.tracker.id);
+const QUEUE = (mean: string) => `On average ${mean} heavy runs waited longer than a minute in the last hour. `;
+const ROOM = "The subscriptions have room (forecast 50%), and this project is within its usual share of the spend (10%, usually 22%).";
+const OVER = "At this pace the subscriptions run out before their reset (forecast 112%), and this project used 45% of the spend in the last 7 days, above its usual 22%.";
+const NO_READING = "No current reading of the Slots queue: the limit does not grow, and the reduction stays.";
+const later = (at: number, wait: number) => new Date(at + wait).toISOString();
+
+describe("the Slots queue", () => {
+  it("holds a raise from a mean of 3 and lets it pass below", async () => {
+    const f = setup();
+    await full(f);
+    forecast(f, 50, 10);
+    const start = Date.now();
+    await queueSweep(f, start, 3);
+    expect(parts(f)).toEqual({ limit: 1, cut: 0 });
+    expect(checkOf(f)).toEqual({ at: later(start, 0), revision: getLimit(f.db, f.tracker.id).revision,
+      subscriptions: { text: `${ROOM} The Slots queue holds the growth.` }, slots: { text: `${QUEUE("3.0")}From 3 the limit does not grow.` } });
+    // 17 runs over six readings: 2.8 on average.
+    readings(f, start, [3, 3, 3, 3, 3]);
+    f.world.slots = slotsStatus(2);
+    await sweep(f, start);
+    expect(limitOf(f)).toBe(2);
+    expect(checkOf(f).slots).toEqual({ text: `${QUEUE("2.8")}Below 3 it changes nothing.` });
+    await f.dispatch();
+  });
+
+  it("counts heavy runs of every machine that waited over a minute, over the newest six readings of the hour", async () => {
+    const f = setup();
+    automatic(f, 3);
+    forecast(f, 95, 22);
+    const at = Date.now();
+    // Six readings count, the seventh and one of more than an hour ago do not: (5 + 5 × 2) / 6.
+    readings(f, at, [2, 2, 2, 2, 2]);
+    f.db.prepare("INSERT INTO slots_queue_samples(at, waiting) VALUES (?,90), (?,90)").run(later(at, -59 * MINUTE), later(at, -HOUR));
+    f.world.slots = slotsStatus(5);
+    await sweep(f, at);
+    expect(checkOf(f).slots).toEqual({ text: `${QUEUE("2.5")}Below 3 it changes nothing.` });
+    // The reading of an hour ago is deleted.
+    expect(f.db.prepare("SELECT COUNT(*) AS n FROM slots_queue_samples").get()).toEqual({ n: 7 });
+  });
+
+  it("takes one card off every hour from a mean of 7, down to the lower bound, and gives them back below 3 before the limit can grow", async () => {
+    const f = setup();
+    automatic(f, 4, 2, 6);
+    // No forecast: the queue's steps do not depend on it.
+    const start = Date.now();
+    await queueSweep(f, start, 7);
+    expect(parts(f)).toEqual({ limit: 3, cut: 1 });
+    expect(log(f)[0]).toMatchObject({ outcome: "limit_changed", cause: "limit 4 → 3; Slots queue 7.0 on average over the last hour" });
+    expect(log(f)).toContainEqual(expect.objectContaining({ outcome: "held", cause: "subscriptions' allowance unchanged: Tokenomos is not installed or did not answer (no such plugin)" }));
+    expect(checkOf(f)).toMatchObject({ subscriptions: { text: "The subscriptions' allowance stays: Tokenomos is not installed or did not answer (no such plugin)." },
+      slots: { text: `${QUEUE("7.0")}From 7 the limit goes down by 1 every hour.`, until: later(start, HOUR) } });
+    await queueSweep(f, start + HOUR - 1, 7);
+    expect(parts(f)).toEqual({ limit: 3, cut: 1 });
+    await queueSweep(f, start + HOUR, 7);
+    expect(parts(f)).toEqual({ limit: 2, cut: 2 });
+    await queueSweep(f, start + 2 * HOUR, 8);
+    expect(parts(f)).toEqual({ limit: 2, cut: 2 });
+    expect(checkOf(f).slots).toEqual({ text: `${QUEUE("8.0")}The limit is at your lower bound, so the queue takes off no more.` });
+    // From 3 to 7 nothing comes back.
+    await queueSweep(f, start + 3 * HOUR, 3);
+    expect(parts(f)).toEqual({ limit: 2, cut: 2 });
+    forecast(f, 50, 10);
+    const back = start + 4 * HOUR;
+    await queueSweep(f, back, 2);
+    expect(parts(f)).toEqual({ limit: 3, cut: 1 });
+    expect(checkOf(f)).toMatchObject({ subscriptions: { text: `${ROOM} The Slots reduction comes off first.` },
+      slots: { text: `${QUEUE("2.0")}Below 3 the reduction comes off by 1 every hour.`, until: later(back, HOUR) } });
+    await queueSweep(f, back + HOUR - 1, 2);
+    expect(parts(f)).toEqual({ limit: 3, cut: 1 });
+    // A long queue right after a return cuts at once.
+    await queueSweep(f, back + HOUR - 1, 7);
+    expect(parts(f)).toEqual({ limit: 2, cut: 2 });
+    await queueSweep(f, back + 3 * HOUR, 2);
+    await queueSweep(f, back + 4 * HOUR, 2);
+    expect(parts(f)).toEqual({ limit: 4, cut: 0 });
+    expect(checkOf(f)).toMatchObject({ subscriptions: { text: `${ROOM} The Slots reduction came off at this check; the next check can consider growth.` },
+      slots: { text: `${QUEUE("2.0")}Below 3 the reduction comes off: the last card came back at this check.` } });
+    // Nothing is taken off any more: the subscriptions may grow it, for a card that waits.
+    await queueSweep(f, back + 5 * HOUR, 2);
+    expect(checkOf(f).subscriptions).toEqual({ text: `${ROOM} No card is waiting for one more slot.` });
+    expect(autoOf(f).change).toBeNull();
+  });
+
+  it("cuts during the six-hour pause, which only the subscriptions' steps start", async () => {
+    const f = setup();
+    automatic(f, 5, 1, 6);
+    forecast(f, 112, 45);
+    const start = Date.now();
+    await queueSweep(f, start, 7);
+    // The subscriptions' step is first; the queue's waits for the next check.
+    expect(parts(f)).toEqual({ limit: 4, cut: 0 });
+    expect(checkOf(f)).toMatchObject({ subscriptions: { text: OVER, until: later(start, 6 * HOUR) }, slots: { text: `${QUEUE("7.0")}From 7 the limit goes down by 1 every hour.` } });
+    await queueSweep(f, start + 10 * MINUTE, 7);
+    expect(parts(f)).toEqual({ limit: 3, cut: 1 });
+    expect(autoOf(f).change).toMatchObject({ at: later(start, 0), from: 5, to: 4 });
+  });
+
+  it("lowers what the subscriptions allow at the lower bound too, and recovery ends there", async () => {
+    const f = setup();
+    automatic(f, 2, 2, 6);
+    takeOff(f, 2);
+    forecast(f, 112, 45);
+    const start = Date.now();
+    await queueSweep(f, start, 8);
+    expect(parts(f)).toEqual({ limit: 2, cut: 1 });
+    expect(autoOf(f).change).toMatchObject({ from: 4, to: 3 });
+    expect(log(f)).toEqual([expect.objectContaining({ outcome: "held", cause: "subscriptions 4 → 3; forecast 112%, share of the last 7 days 45%, usual 22%" })]);
+    forecast(f, 95, 22);
+    await queueSweep(f, start + HOUR, 1);
+    await queueSweep(f, start + 2 * HOUR, 1);
+    expect(parts(f)).toEqual({ limit: 3, cut: 0 });
+  });
+
+  it("neither raises nor gives back without a reading, while the subscriptions still go down", async () => {
+    const f = setup();
+    await full(f);
+    takeOff(f, 1);
+    forecast(f, 50, 10);
+    const start = Date.now();
+    f.world.slots = new Error("timed out");
+    await sweep(f, start);
+    expect(parts(f)).toEqual({ limit: 1, cut: 1 });
+    expect(checkOf(f)).toMatchObject({ subscriptions: { text: `${ROOM} The Slots queue holds the growth.` }, slots: { text: NO_READING } });
+    // Two readings are too few, whatever they say.
+    takeOff(f, 0);
+    f.world.slots = slotsStatus(0);
+    readings(f, start, [0]);
+    await sweep(f, start);
+    expect(parts(f)).toEqual({ limit: 1, cut: 0 });
+    expect(checkOf(f).slots).toEqual({ text: NO_READING });
+    // A decrease that would take some of the reduction back waits for a reading.
+    automatic(f, 2, 2, 6);
+    takeOff(f, 2);
+    forecast(f, 112, 45);
+    f.world.slots = new Error("timed out");
+    await sweep(f, start);
+    expect(parts(f)).toEqual({ limit: 2, cut: 2 });
+    expect(autoOf(f).change).toBeNull();
+    expect(checkOf(f)).toMatchObject({ subscriptions: { text: `${OVER} The decrease waits for a reading of the Slots queue.` }, slots: { text: NO_READING } });
+    takeOff(f, 0);
+    automatic(f, 3);
+    forecast(f, 112, 45);
+    f.world.slots = new Error("timed out");
+    await sweep(f, start);
+    expect(parts(f)).toEqual({ limit: 2, cut: 0 });
+    await f.dispatch();
+  });
+
+  it("returns the whole reduction in one write once Slots is turned off, and then lets the subscriptions step", async () => {
+    const f = setup();
+    automatic(f, 2, 1, 8);
+    takeOff(f, 3);
+    forecast(f, 112, 45);
+    f.world.slots = slotsStatus(9);
+    f.world.slotsEnabled = false;
+    const start = Date.now();
+    await sweep(f, start);
+    expect(parts(f)).toEqual({ limit: 5, cut: 0 });
+    expect(log(f)).toEqual([expect.objectContaining({ outcome: "limit_changed", cause: "limit 2 → 5; Slots is not installed or is turned off" })]);
+    expect(checkOf(f)).toMatchObject({ subscriptions: { text: OVER }, slots: null });
+    await sweep(f, start + 10 * MINUTE);
+    expect(parts(f)).toEqual({ limit: 4, cut: 0 });
+  });
+
+  it("keeps the reduction when the return is refused, and says why", async () => {
+    const f = setup();
+    automatic(f, 2, 1, 8);
+    takeOff(f, 1);
+    forecast(f, 95, 22);
+    f.world.capability = "absent";
+    const start = Date.now();
+    await queueSweep(f, start, 2);
+    expect(parts(f)).toEqual({ limit: 2, cut: 1 });
+    expect(checkOf(f).slots!.text).toMatch(new RegExp(`^${QUEUE("2.0")}The reduction could not come off: Spawn Gate .*here\\. The next check tries again\\.$`));
+  });
+});
+
+describe("what the check says", () => {
+  it.each([
+    ["at the upper bound", 5, 50, 10, `${ROOM} They are at your upper bound.`],
+    ["at the lower bound", 1, 112, 45, `${OVER} They are at your lower bound.`],
+    ["between the thresholds", 3, 95, 22, "The forecast is 95%, between 90% and 100%, so the subscriptions ask for no step. This project used 22.0% of the spend in the last 7 days, usually 22.0%."],
+    ["over the pace within the usual share", 3, 112, 10, "At this pace the subscriptions run out before their reset (forecast 112%), but this project is within its usual share of the spend (10%, usually 22%)."],
+    ["with room over the usual share", 3, 50, 45, "The subscriptions have room (forecast 50%), but this project is above its usual share of the spend (45%, usually 22%)."],
+  ])("about the subscriptions %s", async (_name, limit, percent, share, text) => {
+    const f = setup();
+    automatic(f, limit, 1, 5);
+    forecast(f, percent, share);
+    await sweep(f);
+    expect(checkOf(f)).toMatchObject({ subscriptions: { text }, slots: null });
+    expect(checkOf(f).subscriptions.until).toBeUndefined();
+    expect(limitOf(f)).toBe(limit);
+  });
+
+  it("names a refused raise", async () => {
+    const f = setup();
+    await full(f);
+    forecast(f, 50, 10);
+    f.world.capability = "absent";
+    await sweep(f);
+    expect(checkOf(f).subscriptions.text).toContain(`${ROOM} The raise was refused: Spawn Gate`);
+    await f.dispatch();
+  });
+
+  const write = (f: AutoFixture, key: string, value: unknown) => f.call("updateActiveCardAuto", { projectId: f.tracker.id, key, value });
+  const view = async (f: AutoFixture) => await f.call("getActiveCardLimit", { projectId: f.tracker.id }) as { limit: number; auto: { slotsCut: number; check: { slots: { text: string } | null } | null } };
+
+  it("is dropped by every settings write, and Manual forgets the reduction", async () => {
+    const f = setup();
+    automatic(f, 4, 2, 6);
+    await queueSweep(f, Date.now(), 7);
+    expect((await view(f)).auto).toMatchObject({ slotsCut: 1, check: { slots: { text: expect.stringContaining("From 7") } } });
+    // A bounds change keeps the limit at what the subscriptions allow minus the reduction.
+    await write(f, "activeCardLimitMax", 8);
+    expect(await view(f)).toMatchObject({ limit: 3, auto: { slotsCut: 1, check: null } });
+    await write(f, "activeCardLimitMax", 3);
+    expect(parts(f)).toEqual({ limit: 2, cut: 1 });
+    await write(f, "activeCardLimitAuto", "off");
+    expect(parts(f)).toEqual({ limit: 2, cut: 0 });
+    await f.call("updateActiveCardLimit", { projectId: f.tracker.id, limit: 8, expectedRevision: getLimit(f.db, f.tracker.id).revision });
+    await write(f, "activeCardLimitMax", 9);
+    await write(f, "activeCardLimitAuto", "on");
+    expect(await view(f)).toMatchObject({ limit: 8, auto: { slotsCut: 0, check: null } });
+  });
+
+  it("is not shown for a limit written after it, and is read together with the limit", async () => {
+    const f = setup();
+    automatic(f, 4, 2, 6);
+    const start = Date.now();
+    await queueSweep(f, start, 2);
+    expect((await view(f)).auto.check).not.toBeNull();
+    f.limit(5);
+    expect((await view(f)).auto.check).toBeNull();
+    // A check that lands while the view waits for Spawn Gate's answer: the limit, the reduction and the text are all its.
+    f.world.method = "script";
+    f.world.capability = "present";
+    let swept = false;
+    f.world.configFail = false;
+    const lists = f.harness.sdk;
+    lists.stub("plugins.list", async () => {
+      if (!swept) { swept = true; await queueSweep(f, start + HOUR, 7); }
+      return { plugins: [{ id: "spawn-gate", enabled: true }, { id: "slots", enabled: true }] };
+    });
+    const seen = await view(f);
+    expect(swept).toBe(true);
+    expect(seen).toMatchObject({ limit: 4, auto: { slotsCut: 1, check: { slots: { text: expect.stringContaining("From 7") } } } });
+  });
+});

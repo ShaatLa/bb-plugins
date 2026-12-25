@@ -18,9 +18,16 @@ export const AUTO_LIMIT_KEYS = { activeCardLimitAuto: "auto", activeCardLimitMin
 export type AutoLimitKey = keyof typeof AUTO_LIMIT_KEYS;
 export const isAutoLimitKey = (key: string): key is AutoLimitKey => Object.hasOwn(AUTO_LIMIT_KEYS, key);
 
+/** Why a part of the automatic limit is as it is; `until` is the time before which it takes no step. */
+const autoReasonSchema = z.object({ text: z.string(), until: z.string().optional() }).strict();
+export type AutoReason = z.infer<typeof autoReasonSchema>;
+/** One check of the sweep, for the limit's `revision`. `slots` is null without Slots and with nothing taken off. */
+const autoCheckSchema = z.object({ at: z.string(), revision: z.number().int(), subscriptions: autoReasonSchema, slots: autoReasonSchema.nullable() }).strict();
+export type AutoCheck = z.infer<typeof autoCheckSchema>;
+
 const autoLimitViewSchema = z.object({
   enabled: z.boolean(), min: activeCardLimitSchema, max: activeCardLimitSchema,
-  change: z.object({ at: z.string(), from: z.number().int(), to: z.number().int(), forecast: z.number(), share: z.number(), usual: z.number(), nextAt: z.string() }).strict().nullable(),
+  slotsCut: z.number().int().min(0), check: autoCheckSchema.nullable(),
 }).strict();
 
 const holderSchema = z.object({

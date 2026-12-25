@@ -129,6 +129,22 @@ describe("tasks storage", () => {
     }
   });
 
+  it("gives an automatic limit saved before the Slots queue counted no reduction and no check", async () => {
+    const { db, harness } = setup();
+    try {
+      const store = createTasksStore(db);
+      const project = store.createProject({ name: "Kept", prefix: "KEPT", color: "blue" });
+      const version = BASELINE_VERSION + 1 + MIGRATIONS.findIndex((migration) => String(migration).includes("slots_queue_samples"));
+      db.prepare("DELETE FROM schema_version WHERE version=?").run(version);
+      db.exec("DROP TABLE slots_queue_samples; ALTER TABLE project_auto_limits DROP COLUMN slots_cut; ALTER TABLE project_auto_limits DROP COLUMN slots_down_at; ALTER TABLE project_auto_limits DROP COLUMN slots_up_at; ALTER TABLE project_auto_limits DROP COLUMN last_check;");
+      db.prepare("INSERT INTO project_auto_limits(project_id,auto,min,max) VALUES (?,1,2,5)").run(project.id);
+      createTasksStore(db);
+      expect(db.prepare("SELECT auto, min, max, slots_cut, slots_down_at, slots_up_at, last_check FROM project_auto_limits").get())
+        .toEqual({ auto: 1, min: 2, max: 5, slots_cut: 0, slots_down_at: null, slots_up_at: null, last_check: null });
+      expect(db.prepare("SELECT COUNT(*) AS n FROM slots_queue_samples").get()).toEqual({ n: 0 });
+    } finally { await harness.dispose(); }
+  });
+
   it("preserves related rows when setting a 3-day auto-archive", async () => {
     const { db, harness } = setup();
     try {

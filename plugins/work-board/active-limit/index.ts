@@ -12,7 +12,7 @@ import { holdText } from "./admission";
 import { readGateCapability } from "./gate";
 import { listUnresolvedGateAttempts } from "./gate-store";
 import { gateReconcileOutput, GATE_PLUGIN } from "../shared/active-gate";
-import { AUTO_LIMIT_PAUSE_MS, OVER_LIMIT_ACTOR } from "../shared/active-limit";
+import { OVER_LIMIT_ACTOR } from "../shared/active-limit";
 import { computeOccupancy, readWorkFacts, type WorkFacts } from "./occupancy";
 import { TURN_EVENTS } from "./admission";
 import { isClosedIn } from "../db/status-sql";
@@ -117,8 +117,9 @@ export async function writeActiveCardLimit(bb: BbPluginApi, store: TasksApiStore
 }
 
 function autoLimitView(db: Database, projectId: string) {
-  const { auto, min, max, change } = getAutoLimit(db, projectId);
-  return { enabled: auto, min, max, change: change ? { ...change, nextAt: new Date(Date.parse(change.at) + AUTO_LIMIT_PAUSE_MS).toISOString() } : null };
+  const { auto, min, max, slotsCut, check } = getAutoLimit(db, projectId);
+  // A check says nothing about a limit that was written after it.
+  return { enabled: auto, min, max, slotsCut, check: check && check.revision === getLimit(db, projectId).revision ? check : null };
 }
 
 export function activeLimitHandlers(bb: BbPluginApi, store: TasksApiStore) {
@@ -130,6 +131,8 @@ export function activeLimitHandlers(bb: BbPluginApi, store: TasksApiStore) {
     async getActiveCardLimit({ projectId }: { projectId: string }) {
       requireProject(projectId);
       const { facts, verified } = await readWorkFacts(bb, store, projectId);
+      // The last read that waits: the limit, the Slots reduction and the automatic limit's text below come from one moment.
+      const allowed = await enablement(bb, store, projectId);
       const occupancy = computeOccupancy(db, projectId, facts, verified);
       const reservations = new Map(db.prepare<[string], { id: string; task_id: string; state: "reserved" | "unknown" }>("SELECT id, task_id, state FROM active_card_reservations WHERE project_id=? AND state IN ('reserved','unknown')").all(projectId).map((row) => [row.task_id, row] as const));
       const origins = observeHolds(db, projectId, occupancy.holders, occupancy.verified);
@@ -139,7 +142,7 @@ export function activeLimitHandlers(bb: BbPluginApi, store: TasksApiStore) {
       return {
         limit: occupancy.limit, revision: occupancy.revision, count: occupancy.count, pending: occupancy.pending, overLimit: occupancy.overLimit, verified: occupancy.verified, readAt: occupancy.readAt, unresolved: occupancy.unresolved,
         holders: occupancy.holders.map((holder) => ({ ...holder, origin: origins.get(holder.taskId) ?? null, ...(assigned.has(holder.taskId) ? { overLimitAssignedAt: assigned.get(holder.taskId)! } : {}), ...(turnClaims.has(holder.taskId) ? { turnClaim: turnClaims.get(holder.taskId)! } : {}), ...(reservations.has(holder.taskId) ? { reservation: reservations.get(holder.taskId)!.state, reservationId: reservations.get(holder.taskId)!.id } : {}) })),
-        enablement: await enablement(bb, store, projectId),
+        enablement: allowed,
         gateAttempts: listUnresolvedGateAttempts(db, projectId).map((attempt) => ({ attemptId: attempt.attemptId, reservationId: attempt.reservationId, taskId: attempt.taskId, key: attempt.taskKey, state: attempt.state as "reserved" | "unknown" | "attachment_pending", slot: attempt.slot, threadId: attempt.threadId, pendingReason: attempt.pendingReason, createdAt: attempt.createdAt })),
         audit: listAudit(db, projectId, 20),
         auto: autoLimitView(db, projectId),

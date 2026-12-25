@@ -4,8 +4,9 @@ import { afterEach, expect, it, vi } from "vitest";
 import { CompactViewportOverrideProvider } from "@/components/ui/hooks/use-compact-viewport";
 import { ActiveLimitMenu, ActiveLimitSettings } from "./active-limit";
 
-type Auto = { enabled: boolean; min: number | null; max: number | null; change: { at: string; from: number; to: number; forecast: number; share: number; usual: number; nextAt: string } | null };
-const state = vi.hoisted(() => ({ auto: { enabled: false, min: null, max: null, change: null } as Auto, call: vi.fn(async (_method: string, _input: unknown) => ({ status: "saved" })), limit: 5 as number | null, overLimit: true, pending: 2, go: vi.fn(), origin: null as { path: string; at: string; cause: string } | null, assigned: undefined as string | undefined, unresolved: [] as { taskId: string; key: string; threadId: string; reasonCode: string; reason: string; recovery: string }[], audit: [] as { id: number; at: string; outcome: string; taskKey: string | null; path: string; cause: string }[] }));
+type Reason = { text: string; until?: string };
+type Auto = { enabled: boolean; min: number | null; max: number | null; slotsCut: number; check: { at: string; revision: number; subscriptions: Reason; slots: Reason | null } | null };
+const state = vi.hoisted(() => ({ auto: { enabled: false, min: null, max: null, slotsCut: 0, check: null } as Auto, call: vi.fn(async (_method: string, _input: unknown) => ({ status: "saved" })), limit: 5 as number | null, overLimit: true, pending: 2, go: vi.fn(), origin: null as { path: string; at: string; cause: string } | null, assigned: undefined as string | undefined, unresolved: [] as { taskId: string; key: string; threadId: string; reasonCode: string; reason: string; recovery: string }[], audit: [] as { id: number; at: string; outcome: string; taskKey: string | null; path: string; cause: string }[] }));
 vi.mock("../shell/data", () => ({
   useTasksQuery: () => ({ data: {
     count: 6, limit: state.limit, overLimit: state.overLimit, pending: state.pending, verified: true,
@@ -19,7 +20,7 @@ vi.mock("../shell/routes", () => ({ useTasksNavigation: () => ({ go: state.go })
 
 afterEach(() => {
   cleanup();
-  Object.assign(state, { auto: { enabled: false, min: null, max: null, change: null }, limit: 5, overLimit: true, pending: 2, origin: null, assigned: undefined, unresolved: [], audit: [] });
+  Object.assign(state, { auto: { enabled: false, min: null, max: null, slotsCut: 0, check: null }, limit: 5, overLimit: true, pending: 2, origin: null, assigned: undefined, unresolved: [], audit: [] });
   vi.unstubAllEnvs();
   state.go.mockClear();
   state.call.mockClear();
@@ -137,7 +138,9 @@ const openMenu = async () => {
   fireEvent.click(screen.getByRole("button", { name: /Active cards:/ }));
   return screen.findByRole("dialog");
 };
-const change = (from: number, to: number, forecast: number, share: number) => ({ at: new Date().toISOString(), from, to, forecast, share, usual: 22, nextAt: new Date().toISOString() });
+const automatic = (auto: Partial<Auto> = {}): Auto => ({ enabled: true, min: 2, max: 9, slotsCut: 0, check: null, ...auto });
+const check = (subscriptions: Reason, slots: Reason | null, at = new Date().toISOString()) => ({ at, revision: 1, subscriptions, slots });
+const clock = (iso: string) => new Date(iso).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
 
 it("shows only the chosen mode's fields and saves the mode when the other one is picked", async () => {
   render(<ActiveLimitMenu projectId="project_example" />);
@@ -149,10 +152,10 @@ it("shows only the chosen mode's fields and saves the mode when the other one is
 });
 
 it("asks for both bounds before anything changes, and saves each bound on blur or Enter", async () => {
-  state.auto = { enabled: true, min: 3, max: null, change: null };
+  state.auto = automatic({ min: 3, max: null });
   render(<ActiveLimitSettings projectId="project_example" />);
   expect(screen.queryByRole("spinbutton", { name: "Cards" })).toBeNull();
-  expect(screen.getByTestId("auto-limit-reason").textContent).toBe("Set both bounds to start.No automatic change yet.");
+  expect(screen.getByTestId("auto-limit-reason").textContent).toBe("Set both bounds to start.Limit now5");
   const [lower, upper] = [screen.getByRole("spinbutton", { name: "Lower bound" }), screen.getByRole("spinbutton", { name: "Upper bound" })] as HTMLInputElement[];
   expect([lower!.value, upper!.value]).toEqual(["3", ""]);
   fireEvent.change(upper!, { target: { value: "2" } });
@@ -164,35 +167,58 @@ it("asks for both bounds before anything changes, and saves each bound on blur o
   await waitFor(() => expect(state.call).toHaveBeenCalledWith("updateActiveCardAuto", { projectId: "project_example", key: "activeCardLimitMax", value: 10 }));
 });
 
-it("says when and why the limit was last lowered or raised, with an arrow on the trigger", async () => {
-  Object.assign(state, { limit: 7, overLimit: false, pending: 0, auto: { enabled: true, min: 3, max: 10, change: change(8, 7, 112, 45) } });
+it("shows what each part gives and why it stays, in the menu and in the settings", async () => {
+  const now = new Date();
+  const [at, next] = [now.toISOString(), now.toISOString()];
+  Object.assign(state, { limit: 4, overLimit: false, pending: 0, auto: automatic({ slotsCut: 2, check: check({ text: "The subscriptions run out.", until: next }, { text: "From 7 the limit goes down by 1 every hour.", until: next }, at) }) });
+  const expected = `Subscriptions6The subscriptions run out. Next step not before ${clock(next)}.Slots queue−2From 7 the limit goes down by 1 every hour. Next step not before ${clock(next)}.Limit now4Checked at ${clock(at)}.`;
   render(<ActiveLimitMenu projectId="project_example" />);
-  expect(screen.getByRole("button", { name: /Active cards:/ }).textContent).toBe("6 of 7 ↓");
-  const reason = within(await openMenu()).getByTestId("auto-limit-reason").textContent;
-  expect(reason).toContain("Lowered from 8 to 7 at ");
-  expect(reason).toContain("this project used 45% of the spend in the last 7 days. Its usual share is 22%");
-  expect(reason).toContain("Next change not before ");
+  expect(screen.getByRole("button", { name: /Active cards:/ }).textContent).toBe("6 of 4 ↓");
+  expect(within(await openMenu()).getByTestId("auto-limit-reason").textContent).toBe(expected);
   cleanup();
-  Object.assign(state, { limit: 8, auto: { enabled: true, min: 3, max: 10, change: change(7, 8, 82, 14) } });
-  render(<ActiveLimitMenu projectId="project_example" />);
-  expect(screen.getByRole("button", { name: /Active cards:/ }).textContent).toBe("6 of 8 ↑");
-  expect(within(await openMenu()).getByTestId("auto-limit-reason").textContent).toContain("18% of the subscriptions would be left at the reset, and this project used 14% of the spend in the last 7 days, within its usual 22%.");
+  render(<ActiveLimitSettings projectId="project_example" />);
+  expect(screen.getByTestId("auto-limit-reason").textContent).toBe(expected);
+  expect(document.body.textContent).not.toMatch(/Lowered from|Raised from|Next change not before|No automatic change/);
 });
 
-it("shows an automatic change and its log entry at the same time, in the viewer's time zone", () => {
+it("shows a zero for a queue that takes nothing off, and no arrow", async () => {
+  Object.assign(state, { limit: 6, overLimit: false, pending: 0, auto: automatic({ check: check({ text: "The subscriptions have room. The Slots queue holds the growth." }, { text: "From 3 the limit does not grow." }) }) });
+  render(<ActiveLimitMenu projectId="project_example" />);
+  expect(screen.getByRole("button", { name: /Active cards:/ }).textContent).toBe("6 of 6");
+  const reason = within(await openMenu()).getByTestId("auto-limit-reason").textContent;
+  expect(reason).toContain("Subscriptions6The subscriptions have room. The Slots queue holds the growth.Slots queue0From 3 the limit does not grow.Limit now6");
+  expect(reason).not.toContain("Next step not before");
+});
+
+it("has no queue row without Slots", () => {
+  Object.assign(state, { limit: 6, auto: automatic({ check: check({ text: "The subscriptions' allowance stays: Tokenomos has no forecast (not_fresh)." }, null) }) });
+  render(<ActiveLimitSettings projectId="project_example" />);
+  const reason = screen.getByTestId("auto-limit-reason").textContent;
+  expect(reason).toContain("Subscriptions6The subscriptions' allowance stays: Tokenomos has no forecast (not_fresh).Limit now6");
+  expect(reason).not.toContain("Slots queue");
+});
+
+it("says it has not been checked after a change, keeping the amounts while something is taken off", async () => {
+  Object.assign(state, { limit: 8, overLimit: false, pending: 0, auto: automatic({ slotsCut: 1 }) });
+  const expected = "Not checked yet. The first check is within 10 minutes.Subscriptions9Slots queue−1Limit now8";
+  render(<ActiveLimitMenu projectId="project_example" />);
+  expect(within(await openMenu()).getByTestId("auto-limit-reason").textContent).toBe(expected);
+  cleanup();
+  render(<ActiveLimitSettings projectId="project_example" />);
+  expect(screen.getByTestId("auto-limit-reason").textContent).toBe(expected);
+  cleanup();
+  state.auto = automatic();
+  render(<ActiveLimitSettings projectId="project_example" />);
+  expect(screen.getByTestId("auto-limit-reason").textContent).toBe("Not checked yet. The first check is within 10 minutes.Limit now8");
+});
+
+it("shows the time of a check and of its log entry in the viewer's time zone", () => {
   vi.stubEnv("TZ", "Asia/Tokyo");
-  const changed = change(8, 7, 112, 45);
-  Object.assign(state, { auto: { enabled: true, min: 3, max: 10, change: changed }, audit: [{ id: 1, at: changed.at, outcome: "limit_changed", taskKey: null, path: "automatic limit", cause: "limit 8 → 7" }] });
+  const at = new Date().toISOString();
+  Object.assign(state, { auto: automatic({ check: check({ text: "Reason." }, null, at) }), audit: [{ id: 1, at, outcome: "limit_changed", taskKey: null, path: "automatic limit", cause: "limit 8 → 7" }] });
   render(<ActiveLimitSettings projectId="project_example" />);
   const entry = within(screen.getByRole("list", { name: "Admission log" })).getByRole("listitem").textContent!;
-  const clock = /at (\d\d:\d\d)\./.exec(screen.getByTestId("auto-limit-reason").textContent!)![1]!;
-  expect(entry).toContain(` ${clock} · limit_changed`);
-  expect(clock).not.toBe(changed.at.slice(11, 16));
-});
-
-
-it("shows decimal shares when their rounded values coincide", () => {
-  Object.assign(state, { auto: { enabled: true, min: 1, max: 10, change: { ...change(3, 2, 112, 22.4), usual: 22.1 } } });
-  render(<ActiveLimitSettings projectId="project_example" />);
-  expect(screen.getByTestId("auto-limit-reason").textContent).toContain("used 22.4% of the spend in the last 7 days. Its usual share is 22.1%");
+  const shown = /Checked at (\d\d:\d\d)\./.exec(screen.getByTestId("auto-limit-reason").textContent!)![1]!;
+  expect(entry).toContain(` ${shown} · limit_changed`);
+  expect(shown).not.toBe(at.slice(11, 16));
 });
