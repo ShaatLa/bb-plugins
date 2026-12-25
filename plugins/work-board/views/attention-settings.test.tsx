@@ -243,6 +243,7 @@ it("explains the Oracle mode in its hint, saves Autonomous and reads it back", a
     const store = createStore(bb);
     registerTasksApi(bb, store);
     const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
+    bb.storage.database().prepare("INSERT INTO oracle_settings(tracker_id, bb_project_id, thread_id) VALUES (?, 'proj_other', 'thr_oracle')").run(project.id);
     const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)]));
     const settings = renderSlot(app.settingsSections[0]!, {}, { rpc, sdk: { threads: { list: async () => [] } } });
     const mode = await settings.findByRole("combobox", { name: "Oracle mode" });
@@ -308,7 +309,7 @@ it("shows the UI Oracle rows once it is turned on and corrects the Oracle hint w
     const store = createStore(bb);
     registerTasksApi(bb, store);
     const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
-    bb.storage.database().prepare("INSERT INTO oracle_settings(tracker_id, mode) VALUES (?, 'autonomous')").run(project.id);
+    bb.storage.database().prepare("INSERT INTO oracle_settings(tracker_id, mode, bb_project_id, thread_id, ui_bb_project_id, ui_thread_id) VALUES (?, 'autonomous', 'proj_other', 'thr_oracle', 'proj_other', 'thr_ui')").run(project.id);
     const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)]));
     const settings = renderSlot(app.settingsSections[0]!, {}, { rpc, sdk: { threads: { list: async () => [] } } });
     const enabled = await settings.findByRole("switch", { name: "UI Oracle" });
@@ -331,6 +332,60 @@ it("shows the UI Oracle rows once it is turned on and corrects the Oracle hint w
     fireEvent.click(enabled);
     await waitFor(() => expect(settings.queryByRole("combobox", { name: "UI Oracle mode" })).toBeNull());
     expect(await settings.findByText(plain)).toBeTruthy();
+  } finally { cleanup(); await harness.dispose(); }
+});
+
+it("promises no Oracle answers while no session or project is selected", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "work-board", sdk: { projects: { list: async () => [] }, plugins: { callRpc: async () => ({ modelTiers: {} }) as never } } });
+  try {
+    const store = createStore(bb);
+    registerTasksApi(bb, store);
+    const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
+    harness.sdk.stub("threads.get", async ({ threadId }) => makeThreadResponse({ id: threadId, projectId: "proj_other" }));
+    const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)]));
+    const session = threadSummary({ id: "thr_ui", projectId: "proj_other", title: "Reviewer" });
+    const settings = renderSlot(app.settingsSections[0]!, {}, { rpc, sdk: { threads: { list: async () => [session] }, projects: { list: async () => [] } } });
+    const choose = async (name: string, option: string) => {
+      const select = await settings.findByRole("combobox", { name });
+      await waitFor(() => expect(select).toHaveProperty("disabled", false));
+      fireEvent.click(select);
+      fireEvent.click(await settings.findByRole("option", { name: option }));
+    };
+    const noSession = "No session selected. Decision questions stay with you.";
+    const noUiSession = "No session selected. Mockup checks and interface decisions stay with you.";
+    expect(await settings.findByText(noSession)).toBeTruthy();
+    expect(settings.getByText("A second session for mockup checks and interface decisions.")).toBeTruthy();
+    const enabled = settings.getByRole("switch", { name: "UI Oracle" });
+    await waitFor(() => expect(enabled).toHaveProperty("disabled", false));
+    fireEvent.click(enabled);
+    expect(await settings.findByText(noUiSession)).toBeTruthy();
+    await choose("Oracle mode", "Autonomous");
+    await choose("UI Oracle mode", "Autonomous");
+    await waitFor(() => expect(settings.getByRole("combobox", { name: "UI Oracle mode" }).textContent).toBe("Autonomous"));
+    expect(settings.getByText(noSession)).toBeTruthy();
+    expect(settings.getByText(noUiSession)).toBeTruthy();
+
+    // With a decision session but no UI one, interface decisions go to neither.
+    await harness.callRpc("updateOracleBinding", { projectId: project.id, bbProjectId: "proj_other", threadId: "thr_oracle" });
+    await settings.behavior.emitRealtime("projects:changed", {});
+    const stays = "The Oracle answers decision questions on the card. Interface decisions, checks, permissions and approvals stay with you.";
+    expect(await settings.findByText(stays)).toBeTruthy();
+
+    fireEvent.click(settings.getByRole("button", { name: /^UI Oracle session:/ }));
+    fireEvent.click(await within(document.body).findByText("Reviewer"));
+    expect(await settings.findByText("The Oracle answers decision questions on the card. Mockup checks and interface decisions go to the UI Oracle; other checks, permissions and approvals stay with you.")).toBeTruthy();
+    expect(settings.queryByText(noUiSession)).toBeNull();
+    fireEvent.click(settings.getByRole("button", { name: "Remove UI Oracle session" }));
+    expect(await settings.findByText(noUiSession)).toBeTruthy();
+    expect(await settings.findByText(stays)).toBeTruthy();
+
+    const noProject = "No project selected. Decision questions stay with you.";
+    await choose("Oracle session type", "Session per card");
+    expect(await settings.findByText(noProject)).toBeTruthy();
+    await choose("UI Oracle session type", "Session per card");
+    expect(await settings.findByText("No project selected. Mockup checks and interface decisions stay with you.")).toBeTruthy();
+    await choose("Oracle mode", "Test");
+    expect(settings.getByText(noProject)).toBeTruthy();
   } finally { cleanup(); await harness.dispose(); }
 });
 

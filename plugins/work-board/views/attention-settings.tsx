@@ -201,8 +201,12 @@ const ORACLE_MODE_HINTS = {
     },
   },
 } as const;
-/** With an autonomous UI Oracle some checks are no longer yours, so the permanent decision Oracle's hint says so. */
-const HINT_WITH_UI_ANSWERS = "The Oracle answers decision questions on the card. Mockup checks and interface decisions go to the UI Oracle; other checks, permissions and approvals stay with you.";
+/** A UI Oracle that is on takes interface decisions from the decision Oracle, so the permanent autonomous hint says where they end up. */
+const HINTS_BESIDE_UI = {
+  answers: "The Oracle answers decision questions on the card. Mockup checks and interface decisions go to the UI Oracle; other checks, permissions and approvals stay with you.",
+  missing: "The Oracle answers decision questions on the card. Interface decisions, checks, permissions and approvals stay with you.",
+} as const;
+const OWN_QUESTIONS = { decision: "Decision questions", ui: "Mockup checks and interface decisions" } as const;
 const PROJECT_HINTS = {
   decision: "The first decision question starts the card’s Oracle in this bb project.",
   ui: "The first mockup check or interface question starts the card’s UI Oracle in this bb project.",
@@ -244,21 +248,27 @@ function OracleCardControls({ projectId, audience, settings, save }: { projectId
   </>;
 }
 
+/** What an Oracle still needs before it can get anything: until then its questions stay with the owner. */
+const missingFor = ({ sessionType, cardProjectId }: OracleRead, threadId: string | null) =>
+  sessionType === "card" ? (cardProjectId ? undefined : "project") : (threadId ? undefined : "session");
+
 /** The decision Oracle and the UI Oracle, each with its own settings. */
 function Oracles({ projectId }: { projectId: string }) {
   const decision = useTasksQuery(client => client.call("getOracleSettings", { projectId }), ["projects:changed"], [projectId]);
   const ui = useTasksQuery(client => client.call("getOracleSettings", { projectId, audience: "ui" }), ["projects:changed"], [projectId]);
+  const uiOracle = !ui.data?.enabled ? undefined : missingFor(ui.data, ui.data.threadId) ? "missing" : ui.data.mode === "autonomous" ? "answers" : undefined;
   return <>
-    <OracleControls projectId={projectId} audience="decision" query={decision} uiAnswers={Boolean(ui.data?.enabled && ui.data.mode === "autonomous")} />
-    <OracleControls projectId={projectId} audience="ui" query={ui} />
+    <OracleControls projectId={projectId} audience="decision" query={decision} uiOracle={uiOracle} />
+    <OracleControls projectId={projectId} audience="ui" query={ui} oracleMissing={Boolean(decision.data && missingFor(decision.data, decision.data.threadId))} />
   </>;
 }
 
 type OracleRead = OracleSettings & { bbProjectId: string | null; threadId: string | null; mode: "test" | "autonomous"; sessionType: "permanent" | "card"; enabled?: boolean };
 
 /** One Oracle's session, picked from every BB project, and what it does with its questions. Only the UI Oracle has a switch. */
-function OracleControls({ projectId, audience, query, uiAnswers = false }: {
-  projectId: string; audience: OracleAudience; query: Pick<ReturnType<typeof useTasksQuery<OracleRead>>, "data" | "error" | "refresh">; uiAnswers?: boolean;
+function OracleControls({ projectId, audience, query, uiOracle, oracleMissing }: {
+  projectId: string; audience: OracleAudience; query: Pick<ReturnType<typeof useTasksQuery<OracleRead>>, "data" | "error" | "refresh">;
+  uiOracle?: keyof typeof HINTS_BESIDE_UI; oracleMissing?: boolean;
 }) {
   const rpc = useTasksRpc();
   const name = ORACLE_NAMES[audience];
@@ -291,6 +301,10 @@ function OracleControls({ projectId, audience, query, uiAnswers = false }: {
   const sessionType = query.data?.sessionType ?? "permanent";
   const mode = query.data?.mode ?? "test";
   const enabled = audience === "decision" || query.data?.enabled === true;
+  const missing = query.data && missingFor(query.data, threadId);
+  const modeHint = missing ? `No ${missing} selected. ${OWN_QUESTIONS[audience]} stay with you.`
+    : uiOracle && sessionType === "permanent" && mode === "autonomous" ? HINTS_BESIDE_UI[uiOracle]
+    : ORACLE_MODE_HINTS[audience][sessionType][mode];
   const saveSetting = (key: "sessionType" | "cardProject" | "tier" | "reasoning", value: string) =>
     write(() => rpc.call("updateOracleCardSetting", { projectId, audience, key, value }), `Could not save the ${name} setting`);
   return <div className="space-y-3 rounded-lg border border-border px-4 py-3">
@@ -305,6 +319,7 @@ function OracleControls({ projectId, audience, query, uiAnswers = false }: {
             onCheckedChange={enabled => write(() => rpc.call("updateUiOracleEnabled", { projectId, enabled }), "Could not turn the UI Oracle on or off")} />
         </div>
         <p className="text-xs text-muted-foreground">{enabled ? "A second session that looks at mockups and answers interface questions."
+          : oracleMissing ? "A second session for mockup checks and interface decisions."
           : "A second session for mockup checks and interface decisions. Off: mockup checks stay with you, and interface decisions go to the Oracle."}</p>
       </>}
     </div>
@@ -321,7 +336,7 @@ function OracleControls({ projectId, audience, query, uiAnswers = false }: {
         </div>
       </ColumnRow>}
       <SelectRow label="Mode" ariaLabel={`${name} mode`} value={mode} options={ORACLE_MODES} disabled={!query.data} trailingSpace columns
-        hint={uiAnswers && sessionType === "permanent" && mode === "autonomous" ? HINT_WITH_UI_ANSWERS : ORACLE_MODE_HINTS[audience][sessionType][mode]}
+        hint={modeHint}
         onChange={mode => write(() => rpc.call("updateOracleMode", { projectId, audience, mode }), `Could not save ${name} mode`)} />
     </> : null}
     {problem ? <p role="alert" className="text-xs text-destructive">{problem}</p> : null}
