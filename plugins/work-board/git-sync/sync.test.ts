@@ -2198,6 +2198,17 @@ it("keeps the slot of a plain pause whose PR reads as still open", async () => {
   expect(f.holders()).toEqual([expect.objectContaining({ taskId: f.task.id, reasons: ["open_pr"] })]);
 });
 
+it.each(["merged", "closed", "open", "never read"] as const)("after a failed refresh of a PR stored as %s, only a merged one frees the paused card's slot", async (state) => {
+  const f = await delivering();
+  await f.pause();
+  const db = f.bb.storage.database();
+  const data = createGitSyncStore(db);
+  if (state === "never read") db.prepare("DELETE FROM git_pr_snapshots").run();
+  else db.prepare("UPDATE git_pr_snapshots SET payload=json_set(payload,'$.state',?)").run(state);
+  data.fail(f.project.id, data.links(f.task.id)[0]!, "GitHub unavailable");
+  expect(f.holders()).toEqual(state === "merged" ? [] : [expect.objectContaining({ taskId: f.task.id, reasons: ["open_pr"] })]);
+});
+
 it.each(["hangs", "fails", "answers late with a new head"])("sets a plain pause when the read before it %s, and no late answer changes it", async (how) => {
   const f = await delivering();
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });

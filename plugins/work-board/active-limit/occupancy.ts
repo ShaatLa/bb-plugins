@@ -319,14 +319,15 @@ export function computeOccupancy(db: Database, projectId: string, facts?: WorkFa
     ? JSON.stringify([db.prepare<[], { n: number }>("SELECT total_changes() AS n").get()!.n, db.pragma("data_version", { simple: true })]) : null;
   let sets = setsRevision !== null && evidence?.sets?.revision === setsRevision ? evidence.sets.value : undefined;
   // A delivery is a link the card confirmed as `delivers` and did not exclude (the link schema's own fields). A merged or closed PR is resolved; a PR whose state is
-  // unavailable (no snapshot, or a failed refresh) stays open, since unknown data never releases a counted card. Related, design, unconfirmed and excluded links are not deliveries.
+  // unavailable (no snapshot, or a failed refresh) stays open, since unknown data never releases a counted card. A stored `merged` is final, so a later failed refresh
+  // does not reopen it; a closed PR can be reopened. Related, design, unconfirmed and excluded links are not deliveries.
   if (!sets) {
     const blocked = idSet(db.prepare<[string], { task_id: string }>(`SELECT DISTINCT d.task_id FROM task_dependencies d JOIN tasks t ON t.id=d.task_id JOIN tasks b ON b.id=d.blocking_task_id WHERE t.project_id=? AND NOT ${isDoneIn("b")}`).all(projectId), (row) => row.task_id);
     const waitingOwner = idSet(db.prepare<[string], { id: string }>(`SELECT t.id FROM tasks t WHERE t.project_id=? AND (EXISTS (SELECT 1 FROM task_questions q WHERE q.task_id=t.id AND ${UNANSWERED_QUESTION}) OR ${CRITICAL_WAITING})`).all(projectId), (row) => row.id);
     const openPr = idSet(db.prepare<[string], { task_id: string }>(
       `SELECT DISTINCT l.task_id FROM task_pr_links l JOIN tasks t ON t.id=l.task_id LEFT JOIN git_pr_snapshots s ON s.project_id=t.project_id AND s.identity=l.identity
        WHERE t.project_id=? AND json_extract(l.payload,'$.confirmed')=1 AND COALESCE(json_extract(l.payload,'$.excluded'),0)=0 AND json_extract(l.payload,'$.role')='delivers'
-         AND (s.payload IS NULL OR s.error IS NOT NULL OR json_extract(s.payload,'$.state') NOT IN ('merged','closed'))`).all(projectId), (row) => row.task_id);
+         AND (s.payload IS NULL OR (COALESCE(json_extract(s.payload,'$.state'),'') <> 'merged' AND (s.error IS NOT NULL OR json_extract(s.payload,'$.state') NOT IN ('merged','closed'))))`).all(projectId), (row) => row.task_id);
     sets = { blocked, waitingOwner, openPr };
     // A write from another connection during the reads prevents reuse; the current calculation retains its normal snapshot semantics.
     if (setsRevision !== null && evidence && setsRevision === JSON.stringify([db.prepare<[], { n: number }>("SELECT total_changes() AS n").get()!.n, db.pragma("data_version", { simple: true })])) evidence.sets = { revision: setsRevision, value: sets };
