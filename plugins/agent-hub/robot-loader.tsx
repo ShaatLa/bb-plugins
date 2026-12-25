@@ -404,10 +404,20 @@ export function RobotLoader({ className = 'h-5', label = 'Still working', activi
   const current = useContext(ActivityContext), shown = activity ?? current;
   // The fix scene picks its tool once per robot, at random.
   const [fix] = useState<'hammer' | 'wrench'>(() => Math.random() < .5 ? 'hammer' : 'wrench');
+  // bb hides a chat you left with display:none. CSS loops stop there, SVG ones (<animate>) do not and keep the window
+  // drawing a frame at every refresh, so the robot's SVG clock is paused while it is not shown.
+  const svg = useRef<SVGSVGElement>(null);
+  useEffect(() => {
+    const node = svg.current;
+    if (!node || typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(entries => entries.at(-1)!.isIntersecting ? node.unpauseAnimations?.() : node.pauseAnimations?.());
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
   // Blink lays SVG transforms out, so each animation frame would lay out the whole page; a sized block with
   // contain: strict is its own layout root and keeps that work to the robot. Leave room for the thought bubble at the end of the walk.
   return <span role="img" aria-label={label} data-activity={shown} data-animated={animated} className={`block aspect-[48/28] [contain:strict] ${className}`}>
-    <svg aria-hidden viewBox="-10 -6 48 28" className="size-full overflow-visible" fill="none" stroke="currentColor" strokeWidth=".9" strokeLinecap="round" strokeLinejoin="round">
+    <svg ref={svg} aria-hidden viewBox="-10 -6 48 28" className="size-full overflow-visible" fill="none" stroke="currentColor" strokeWidth=".9" strokeLinecap="round" strokeLinejoin="round">
       {animated ? <><style>{css}</style><Scene activity={shown} fix={fix} /></> : <g>{front}</g>}
     </svg></span>;
 }

@@ -44,6 +44,19 @@ it.each([
  if(!animated) expect(slot.container.querySelector('[class^="ar-"]')).toBeNull();
  vi.unstubAllGlobals();
 });
+// bb keeps a left chat in the page with display:none, where SVG animations would go on drawing a frame at every refresh.
+it('the robot\'s SVG animations stop while it is not shown and go on when it is shown again', () => {
+  let report = (_shown: boolean) => {}; const watched: Element[] = [], disconnect = vi.fn(), pause = vi.fn(), unpause = vi.fn();
+  vi.stubGlobal('IntersectionObserver', class { constructor(callback: (entries: { isIntersecting: boolean }[]) => void) { report = shown => callback([{ isIntersecting: !shown }, { isIntersecting: shown }]); } observe(node: Element) { watched.push(node); } disconnect = disconnect; });
+  Object.assign(SVGElement.prototype, { pauseAnimations: pause, unpauseAnimations: unpause });
+  const slot = renderSlot({ component: () => <RobotLoader activity="compact" /> }, {});
+  expect(watched).toEqual([slot.container.querySelector('svg')]);
+  report(false); expect(pause).toHaveBeenCalledTimes(1); expect(unpause).not.toHaveBeenCalled();
+  report(true); expect(unpause).toHaveBeenCalledTimes(1); expect(pause).toHaveBeenCalledTimes(1);
+  slot.unmount(); expect(disconnect).toHaveBeenCalled();
+  delete (SVGElement.prototype as any).pauseAnimations; delete (SVGElement.prototype as any).unpauseAnimations;
+  vi.unstubAllGlobals();
+});
 // Without its own layout root the robot's frames lay out the whole page (measured: several times the CPU).
 it('the robot is its own layout root, sized on the wrapper', () => {
  const slot = renderSlot({ component: () => <RobotLoader className="h-8" label="Working" activity="wait" /> }, {});
