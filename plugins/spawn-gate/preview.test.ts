@@ -219,7 +219,8 @@ it("names the card's plan for the bundled builder and sends a lead preview to th
   expect((await f.preview(["--card", "EXA-1", "--role", "lead"])).parent).toBe("project manager, thr_manager");
   expect(await f.rpc("preview.options", { projectId: PROJECT })).toEqual({
     cards: [{ key: "EXA-1", title: "Example" }], bundledBuilder: true,
-    roles: ["lead", "impl", "docs", "review", "check", "plan-review", "discovery", "planner", "critic"],
+    // The builder config of this test configures one role.
+    roles: ["critic"],
   });
 }, 30_000);
 

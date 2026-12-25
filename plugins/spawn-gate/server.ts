@@ -13,6 +13,7 @@ import { roleName } from "./card";
 import { registerGateCli } from "./cli";
 import { createMetrics, reportContract } from "./metrics";
 import { createRetention } from "./retention";
+import { createRoles, rolesContract } from "./roles";
 import { createPreview, previewContract } from "./preview";
 import { createProcessSourceResolver, isProcessPath, type ProcessSource } from "./process-source";
 import { invalidRemote, isBuilderRemote } from "./remote";
@@ -46,6 +47,7 @@ const projectValues = z.object({
   sourceEnabled: z.boolean(), sourceClonePath: z.union([unset, sourceFields.clonePath]), sourceBranch: z.union([unset, sourceFields.branch]),
   sourceRootFile: z.union([unset, sourceFields.rootFile]), sourceSkillsDir: z.union([unset, sourceFields.skillsDir]), sourceAllowSync: z.boolean(),
   rolesEnabled: z.boolean(), roleFiles: roleFilesSchema,
+  roleWrites: z.boolean(), rolePushAccount: z.string().regex(/^[A-Za-z0-9-]{0,39}$/, "Use a gh account name, or leave it empty"),
 }).strict();
 type ProjectValues = z.infer<typeof projectValues>;
 const writableProjectValues = projectValues.omit({ catalogManagerThreadId: true }).partial().strict();
@@ -59,6 +61,7 @@ const configSetInput = z.union([z.discriminatedUnion("key", [
   fieldInput("remote"), fieldInput("branch"), fieldInput("machine"), fieldInput("ttlMinutes"),
   fieldInput("sourceEnabled"), fieldInput("sourceClonePath"), fieldInput("sourceBranch"), fieldInput("sourceRootFile"),
   fieldInput("sourceSkillsDir"), fieldInput("sourceAllowSync"), fieldInput("rolesEnabled"),
+  fieldInput("roleWrites"), fieldInput("rolePushAccount"),
 ]), z.object({
   projectId: z.string(), key: z.string().regex(/^modelTiers\.[a-z][a-z0-9-]{0,31}$/, "Use modelTiers.<tier>, for example modelTiers.example"),
   value: z.union([tierValue, z.literal("")]),
@@ -120,6 +123,8 @@ export default async function plugin(bb: BbPluginApi, env: RulesEnv = {}) {
     modelTiers: storedTiers(config[`modelTiers_${projectId}`]),
     rolesEnabled: config[`rolesEnabled_${projectId}`] === true,
     roleFiles: storedRoleFiles(config[`roleFiles_${projectId}`]),
+    roleWrites: config[`roleWrites_${projectId}`] === true,
+    rolePushAccount: String(config[`rolePushAccount_${projectId}`] ?? ""),
     ...(typeof config[`catalogManagerThreadId_${projectId}`] === "string"
       ? { catalogManagerThreadId: config[`catalogManagerThreadId_${projectId}`] as string } : {}),
   });
@@ -150,20 +155,26 @@ ${launchInstructions(rules, projectId, threadId)}${hasAllowlist(rules.modelTiers
 Name a model tier (${tiers.join(", ")}), never a model ID: Spawn Gate starts the tier's current model and refuses other model IDs.` : ""}
 Use the configured workflow. Changing gate settings to get a child started changes the policy for every start in the project.`;
   };
+  const roleSlot = (projectId: string, role: string, file: string) => {
+    const src = sourceConfig(projectId);
+    const path = src.clonePath ? resolve(src.clonePath, file) : file;
+    const dir = src.clonePath ? resolve(path, "..") : dirname(file);
+    return { src, path, header: `Your role is ${role}. Its file ${path} follows in full; do not open it again. Relative links in it resolve from ${dir}.` };
+  };
+  /** The characters left for a role file's text after the root, the gate text and the file's header. */
+  const roleRoom = (projectId: string, header: string) => {
+    let root: string | null = null;
+    try { root = ownRules.instructions(projectId); } catch { /* measured without failed root */ }
+    const gate = spawnInstructions(projectId, null);
+    return INSTRUCTIONS_CAP - (root !== null ? root.length + 2 : 0) - (gate !== null ? gate.length + 2 : 0) - (header.length + 2);
+  };
   const rolePart = (projectId: string, role: string, { ignoreEnabled = false } = {}): RolePartResult | null => {
     const rules = policy(projectId);
     if (!ignoreEnabled && (!rules.enabled || !rules.rolesEnabled)) return null;
     if (!Object.hasOwn(rules.roleFiles, role)) return null;
     const file = rules.roleFiles[role]!;
-    const src = sourceConfig(projectId);
-    const path = src.clonePath ? resolve(src.clonePath, file) : file;
-    const dir = src.clonePath ? resolve(path, "..") : dirname(file);
-    const header = `Your role is ${role}. Its file ${path} follows in full; do not open it again. Relative links in it resolve from ${dir}.`;
-    let root: string | null = null;
-    try { root = ownRules.instructions(projectId); } catch { /* measured without failed root */ }
-    const gate = spawnInstructions(projectId, null);
-    const room = INSTRUCTIONS_CAP - (root !== null ? root.length + 2 : 0) - (gate !== null ? gate.length + 2 : 0) - (header.length + 2);
-    const st = roleStatus(src, file, room);
+    const { src, header } = roleSlot(projectId, role, file);
+    const st = roleStatus(src, file, roleRoom(projectId, header));
     if (st.ok) {
       return { ok: true, path: st.path, fullText: `${header}\n\n${st.text}`, length: st.text.length };
     }
@@ -350,6 +361,11 @@ Use the configured workflow. Changing gate settings to get a child started chang
     const values = await writeProject(projectId, { [key]: value });
     return { [key]: values[key] };
   };
+  const roles = createRoles(bb, {
+    policy, source: projectId => sourceConfig(projectId), requireProject, rolePart,
+    setRoleFiles: (projectId, update) => writeProject(projectId, ({ roleFiles }) => ({ roleFiles: update(roleFiles) })),
+    room: (projectId, role, file) => roleRoom(projectId, roleSlot(projectId, role, file).header),
+  });
   const start = createStart(bb, mint, policy, revoke, metrics, enrollment.resolve, undefined, ledger);
   await ownRules.load();
   bb.agents.configure(({ project }) => ({ skills: ["spawn-gate", ...ownRules.skills(project.id)], tools: [] }));
@@ -537,6 +553,27 @@ Use the configured workflow. Changing gate settings to get a child started chang
     },
     report: metrics.report,
   }, { experimental_discoverable: true });
+  // Another plugin may read the roles, but only the page changes them.
+  const requireOwnerApp = (caller: { kind: string }) => {
+    if (caller.kind === "plugin") throw Object.assign(new Error("Roles are changed on the Spawn Gate page, not by a plugin."), { code: "forbidden" });
+  };
+  bb.rpc.register(rolesContract, {
+    "roles.list": ({ projectId }, context) => roles.list(projectId, context.experimental_signal),
+    "roles.read": ({ projectId, role, commit }, context) => roles.read(projectId, role, commit, context.experimental_signal),
+    "roles.history": ({ projectId, role }, context) => roles.history(projectId, role, context.experimental_signal),
+    "roles.save": ({ projectId, role, text, expected }, context) => {
+      requireOwnerApp(context.experimental_caller);
+      return roles.save(projectId, role, text, expected, context.experimental_signal);
+    },
+    "roles.add": (input, context) => {
+      requireOwnerApp(context.experimental_caller);
+      return roles.add(input, context.experimental_signal);
+    },
+    "roles.delete": ({ projectId, role }, context) => {
+      requireOwnerApp(context.experimental_caller);
+      return roles.delete(projectId, role, context.experimental_signal);
+    },
+  });
   // The host decides within 10 seconds and refuses the start when a hook is late, so this handler reads only
   // local state: its saved policy check, its own database and, for a thread with history, the host's local
   // event log within a short limit. It never reads the process source, Git or a provider.

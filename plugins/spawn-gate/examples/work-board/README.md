@@ -105,6 +105,11 @@ An active Work Board plan exemption stands in for an approved plan for
 `impl`, `docs`, `review`, and `check`. A `plan-review` or `critic` still requires a
 saved plan. `discovery` and `planner` need no plan.
 
+Any key listed under `roles` in the config is a role; another key is refused as
+`unknown_role`. A role with no opening line of its own, such as one added on the
+Spawn Gate page, is told to do the work its role file describes and follows the
+rules of `impl`. The built-in ones are:
+
 - `impl` implements the approved plan.
 - `docs` edits documentation only, following the card instructions, and hands
   over one commit on fresh `origin/main`. It checks the

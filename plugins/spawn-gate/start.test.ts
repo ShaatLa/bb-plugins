@@ -525,7 +525,7 @@ fi
   expect(await launch("plan-review")).toMatchObject({ build: { spawn: { providerId: "claude-code" } } });
   await expect(launch("impl")).rejects.toThrow('{"reasonCode": "no_approved_plan"}');
   await expect(launch("docs")).rejects.toThrow('{"reasonCode": "no_approved_plan"}');
-  await expect(launch("unrecognized")).rejects.toThrow('Choose lead, impl, docs, review, check, plan-review, discovery, planner or critic.');
+  await expect(launch("unrecognized")).rejects.toThrow('Choose one of: ');
   task.status = "done"; await saveCard();
   await expect(launch("check")).rejects.toThrow('{"reasonCode": "card_closed"}');
   task.status = "in_progress"; task.type = "epic"; await saveCard();

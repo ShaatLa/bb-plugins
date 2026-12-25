@@ -1,10 +1,10 @@
 import { dirname, join, posix } from "node:path";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { readBuilderConfig } from "./builder-config";
 import { StartRefusal } from "./refusal";
 import { rootText, type RolePartResult, type RulesSource } from "./rules-source";
 import { createStart, isExactText, readProcessBlob, wrongModeMessage, type StartPreview } from "./start";
-import { selectorRole } from "./work-board-builder";
 import { cardKey, parentAttachments, readLinkedProjectManager, readLinkedTracker, workBoardBuilderPath } from "./work-board";
 
 const projectId = z.string().regex(/^proj_[a-z0-9]+$/);
@@ -51,6 +51,11 @@ const message = (error: unknown) => error instanceof Error ? error.message : Str
 
 type Rules = { enabled: boolean; rolesEnabled: boolean; method: string; script: string; templateFile: string };
 type Parent = { threadId: string; label: string } | { missing: string };
+
+/** The roles the bundled builder can launch; none when its config cannot be read. */
+function builderRoles(projectId: string) {
+  try { return Object.keys(readBuilderConfig(projectId)?.config.roles ?? {}); } catch { return []; }
+}
 
 /** The last value of an option in a launch argv, up to the first `--`. */
 function argument(args: string[], name: string) {
@@ -187,7 +192,7 @@ export function createPreview(bb: BbPluginApi, start: ReturnType<typeof createSt
         tracker ? workBoard("listTasks", { projectId: tracker, omitBodies: true, excludeStatuses: ["done", "canceled"], limit: 500 }, openCards, signal)
           .then(value => value.tasks.map(({ key, title }) => ({ key, title }))).catch(optional) : [],
         // The bundled builder has its own roles: its discovery role is not a catalog key.
-        builder ? [...selectorRole.options] : tracker ? workBoard("config.get", { projectId: tracker, key: "sessionRoles" }, roleCatalog, signal)
+        builder ? builderRoles(id) : tracker ? workBoard("config.get", { projectId: tracker, key: "sessionRoles" }, roleCatalog, signal)
           .then(value => value.values.sessionRoles.map(role => role.key)).catch(optional) : [],
       ]);
       return { cards, roles, bundledBuilder: builder };

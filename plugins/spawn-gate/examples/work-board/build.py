@@ -23,7 +23,7 @@ ROLE_RULES = {
 }
 PLAN_REVIEWERS = ("plan-review", "critic")
 PLANNING_ROLES = ("discovery", "planner", "critic")
-ROLE_CHOICES = f"Choose {', '.join(list(ROLE_RULES)[:-1])} or {list(ROLE_RULES)[-1]}."
+CUSTOM_ROLE_RULE = "Do the work your role file describes for this card."
 OUTPUT_LIMIT = 1_000_000
 RULES_LIMIT = 20_000
 NEIGHBORS_LIMIT = 2_000
@@ -278,7 +278,7 @@ def neighbors(card):
 
 def role_instructions(card, role, exempt):
     task, plan = card["task"], card.get("plan")
-    key, rule = task["key"], ROLE_RULES[role]
+    key, rule = task["key"], ROLE_RULES.get(role, CUSTOM_ROLE_RULE)
     if not plan and exempt:
         rule = rule.replace("the approved plan", "the card instructions")
     if role == "lead":
@@ -486,8 +486,6 @@ def main():
     if len(args.card) != 1 or len(args.role) != 1 or not TASK_KEY.fullmatch(args.card[0]):
         parser.error(None)
     role = args.role[0]
-    if role not in ROLE_RULES:
-        raise Refusal("unknown_role", ROLE_CHOICES)
     try:
         request = json.loads(sys.stdin.buffer.read().decode("utf-8"))
     except ValueError:
@@ -499,6 +497,9 @@ def main():
         raise Refusal("invalid_request", "Run through Spawn Gate with a project and parent thread.")
     card, scope = verified_card(request, args.card[0], role)
     config = read_config(request["projectId"])
+    if role not in config["roles"]:
+        known = ", ".join(config["roles"])
+        raise Refusal("unknown_role", f"Choose one of: {known}." if known else "No roles are configured in the builder config.")
     sys.stdout.buffer.write(assemble(card, config, request, role, provider, model, reason, scope) + b"\n")
 
 

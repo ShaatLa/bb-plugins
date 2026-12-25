@@ -4,6 +4,8 @@ import type { rpcContract } from "./server";
 import { GateActivity } from "./activity";
 import { BriefPreview } from "./brief-preview";
 import { ProjectRules, RulesSourceSettings, type SourceValues } from "./project-rules";
+import type { RoleList, rolesContract } from "./roles";
+import { RolesSection } from "./roles-section";
 import type { RolesDetail, SourceDetail, Supplier } from "./rules-source";
 import { invalidBranch, isBuilderBranch } from "./branch";
 import { Button } from "./components/ui/button";
@@ -30,7 +32,7 @@ function ProjectForm({ project, supplier, onSave, children }: {
   // Autosave sends the whole form, so leave out tiers and the rules source, which change one field at a time.
   const { enabled, modelTiers, catalogManagerThreadId,
     sourceEnabled, sourceClonePath, sourceBranch, sourceRootFile, sourceSkillsDir, sourceAllowSync,
-    rolesEnabled, roleFiles, ...settings } = project.values;
+    rolesEnabled, roleFiles, roleWrites, rolePushAccount, ...settings } = project.values;
   const sourced = isSourced(supplier), unsourced = supplier === "none";
   const [value, setValue] = useState(settings);
   const form = useRef<HTMLFormElement>(null);
@@ -104,6 +106,10 @@ function GateProjectView({ showActivity = false }: { showActivity?: boolean }) {
   const [rules, setRules] = useState<Rules | null>(null);
   const [revision, setRevision] = useState(0);
   const refreshRules = useCallback(() => setRevision(value => value + 1), []);
+  const rolesRpc = useRpc<typeof rolesContract>();
+  const [roles, setRoles] = useState<{ projectId: string; list?: RoleList; error?: string } | null>(null);
+  const [rolesRevision, setRolesRevision] = useState(0);
+  const refreshRoles = useCallback(() => setRolesRevision(value => value + 1), []);
   const sourceSaved = useCallback((projectId: string, values: SourceValues) => {
     setProjects(current => current!.map(p => p.id === projectId ? { ...p, values: { ...p.values, ...values } } : p));
     refreshRules();
@@ -115,11 +121,11 @@ function GateProjectView({ showActivity = false }: { showActivity?: boolean }) {
     setSaveError("");
     // Keep edits in order and show the gate state only after it is saved.
     writes.current = writes.current.then(() => rpc.call("settings.write", { projectId, values })).then(
-      () => { if (toggling) { update(); refreshRules(); } },
+      () => { if (toggling) { update(); refreshRules(); } refreshRoles(); },
       error => { setSaveError(`Could not save settings: ${error instanceof Error ? error.message : String(error)}. Edit the setting to retry.`); },
     );
     return writes.current;
-  }, [rpc, refreshRules]);
+  }, [rpc, refreshRules, refreshRoles]);
   useEffect(() => {
     let active = true;
     rpc.call("settings.read", null).then(result => {
@@ -138,6 +144,17 @@ function GateProjectView({ showActivity = false }: { showActivity?: boolean }) {
     );
     return () => { active = false; };
   }, [rpc, selected, revision]);
+  // The roles also depend on the launch method and script, which the launch form saves.
+  useEffect(() => {
+    if (!showActivity || !selected) return;
+    let active = true;
+    rolesRpc.call("roles.list", { projectId: selected }).then(
+      list => { if (active) setRoles({ projectId: selected, list }); },
+      failure => { if (active) setRoles({ projectId: selected, error: failure instanceof Error ? failure.message : String(failure) }); },
+    );
+    return () => { active = false; };
+  }, [rolesRpc, selected, revision, rolesRevision, showActivity]);
+  const currentRoles = roles?.projectId === selected ? roles : undefined;
   const project = projects?.find(p => p.id === selected);
   const current = rules?.projectId === selected ? rules : undefined;
   const supplier = current?.answer?.supplier;
@@ -189,6 +206,7 @@ function GateProjectView({ showActivity = false }: { showActivity?: boolean }) {
     <p role="alert" className="text-xs text-destructive empty:hidden">{saveError}</p>
     {showActivity ? <>
       <ProjectRules answer={current?.answer} error={current?.error} gateEnabled={project.values.enabled} onRefresh={refreshRules} />
+      <RolesSection key={`roles-${selected}`} projectId={selected} list={currentRoles?.list} error={currentRoles?.error} onChanged={refreshRules} />
       <GateActivity key={selected} projectId={selected} days={days} onDaysChange={setDays} />
       {/* The form depends on how the project launches, so a changed method or script starts it afresh. */}
       <BriefPreview key={JSON.stringify([selected, project.values.method, project.values.script])} projectId={selected} method={project.values.method}
@@ -202,7 +220,7 @@ function GateProjectView({ showActivity = false }: { showActivity?: boolean }) {
         </Button>
         <div className="@container/settings rounded-md border border-border p-4 mt-2">
           <ProjectForm key={selected} project={project} supplier={supplier} onSave={save}>
-            <RulesSourceSettings key={selected} projectId={selected} values={project.values} roles={current?.answer?.roles} gateEnabled={project.values.enabled} onSaved={sourceSaved} />
+            <RulesSourceSettings key={selected} projectId={selected} values={project.values} bundledBuilder={currentRoles?.list?.bundledBuilder} gateEnabled={project.values.enabled} onSaved={sourceSaved} />
           </ProjectForm>
         </div>
       </details>

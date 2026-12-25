@@ -330,7 +330,8 @@ const sourceDetail = {
 function sourcePage(values: Record<string, unknown>, rpc: Record<string, (input: any) => unknown>, slot: "page" | "settings" = "page") {
   const all = { "settings.read": () => ({ projects: [{ id: "proj_sample", name: "Sample", values: { ...launchValues, ...sourceValues, ...values } }] }),
     report: () => ({ from: "2025-01-01", to: "2025-01-01", coverageStartedAt: "2025-01-01T00:00:00.000Z", projects: [] }),
-    "preview.options": noOptions, ...rpc };
+    "preview.options": noOptions,
+    "roles.list": () => ({ editable: false, reason: "role writes are off", catalogAvailable: true, bundledBuilder: false, room: 0, roles: [] }), ...rpc };
   return slot === "settings" ? settingsSlot(all) : renderSlot(app.navPanels[0]!, { subPath: "" }, { rpc: all });
 }
 
@@ -453,103 +454,142 @@ it("shows the own source's rules, skills and skip reasons", async () => {
   expect(page.getByText("/example/other").parentElement!.textContent).toBe("/example/other · branch release");
 });
 
-it("shows missing role-file reasons with sourceEnabled off and detail null, for role files off and on, and manages role file rows", async () => {
-  const missingReason = "/example/process/roles/reviewer.md cannot be read";
-  const rolesCatalog = [
-    { key: "lead", label: "Lead" },
-    { key: "review", label: "Reviewer" },
-    { key: "critic", label: "Critic" },
-  ];
-  const makeRoles = (enabled: boolean, gateEnabled = true, files = [
-    { role: "lead", label: "Lead", file: "roles/lead.md", ok: true, length: 16_276, reason: null },
-    { role: "review", label: "Reviewer", file: "roles/reviewer.md", ok: false, length: null, reason: missingReason },
-  ]) => ({ enabled, gateEnabled, catalogAvailable: true, catalog: rolesCatalog, files });
+const listedRole = (key: string, label: string, over: Record<string, unknown> = {}) =>
+  ({ key, label, source: "none", file: null, length: null, problem: null, models: [], ...over });
+const roleList = (over: Record<string, unknown> = {}) => ({ editable: true, reason: null, catalogAvailable: true, bundledBuilder: true, room: 30_400, roles: [
+  listedRole("impl", "Implementer", { source: "config", length: 40, models: ["codex · example-model · high", "claude-code · example-model"] }),
+  listedRole("review", "Reviewer", { source: "file", file: "roles/reviewer.md", length: 2_045 }),
+  listedRole("critic", "Critic", { source: "file", file: "roles/critic.md", length: 1_916 }),
+  listedRole("plan-review", "Plan reviewer", { source: "file", file: "roles/critic.md", length: 1_916 }),
+  listedRole("qa", "QA"),
+], ...over });
+const open = async (element: HTMLElement) => { await act(async () => { fireEvent.click(element); }); };
 
-  let rolesState = makeRoles(false);
-  const set = vi.fn(async ({ key, value }) => {
-    if (key === "rolesEnabled") {
-      rolesState = makeRoles(Boolean(value));
-      return { rolesEnabled: Boolean(value) };
-    }
-    if (key === "roleFiles.critic") {
-      const nextFiles = value ? [...rolesState.files, { role: "critic", label: "Critic", file: value, ok: true, length: 500, reason: null }] : rolesState.files;
-      rolesState = { ...rolesState, files: nextFiles };
-      return { roleFiles: Object.fromEntries(nextFiles.map(f => [f.role, f.file])) };
-    }
-    if (key === "roleFiles.review" && value === "") {
-      const nextFiles = rolesState.files.filter(f => f.role !== "review");
-      rolesState = { ...rolesState, files: nextFiles };
-      return { roleFiles: Object.fromEntries(nextFiles.map(f => [f.role, f.file])) };
-    }
-    return { [key]: value };
-  });
+it("sums up role files that cannot be added, with sourceEnabled off, and keeps role settings out of the launch form's save", async () => {
+  let gate = true;
+  const roles = () => ({ enabled: true, gateEnabled: gate, catalogAvailable: true, catalog: [], files: [
+    { role: "review", label: "Reviewer", file: "roles/reviewer.md", ok: false, length: null, reason: "/example/process/roles/reviewer.md cannot be read" },
+  ] });
   const write = vi.fn(async ({ values }) => values);
-
-  const page = sourcePage({
-    enabled: true, sourceEnabled: false, sourceClonePath: "/example/process", sourceBranch: "main",
-    rolesEnabled: false, roleFiles: { lead: "roles/lead.md", review: "roles/reviewer.md" },
-  }, {
-    "source.detail": () => ({ supplier: "none", detail: null, roles: rolesState }),
-    "config.set": set,
+  const page = sourcePage({ enabled: true, sourceClonePath: "/example/process", sourceBranch: "main", rolesEnabled: true, roleWrites: true, rolePushAccount: "example",
+    roleFiles: { review: "roles/reviewer.md" } }, {
+    "source.detail": () => ({ supplier: "none", detail: null, roles: roles() }),
     "settings.write": write,
   });
-
-  // With own source off, Root file shows "Not set" placeholder while Skills folder and Update from the server stay hidden.
-  const rootFile = await page.findByLabelText("Root file") as HTMLInputElement;
-  expect(rootFile.placeholder).toBe("Not set");
-  expect(page.queryByLabelText("Skills folder")).toBeNull();
-  expect(page.queryByLabelText("Update from the server")).toBeNull();
-  expect(await page.findByText(/sessions get no root rules or skills/)).toBeTruthy();
-  // Missing-file reason shows even while Role files is off, and Project rules hides the role summary line.
-  expect(await page.findByText(`Not added: ${missingReason}. Sessions get the path and this reason instead.`)).toBeTruthy();
-  expect(page.getByText("16,276 characters")).toBeTruthy();
-  expect(page.queryByText(/Role files:/)).toBeNull();
-
-  // Turn Role files on: missing-file reason still shows in settings, Refresh stays hidden without own source, and Project rules summarizes the error.
-  await act(async () => { fireEvent.click(page.getByRole("switch", { name: "Role files" })); });
-  expect(set).toHaveBeenCalledWith({ projectId: "proj_sample", key: "rolesEnabled", value: true });
-  expect(await page.findByText("Role files: 1 of 2 cannot be added. See Role files in Project settings.")).toBeTruthy();
+  expect(await page.findByText("Role files: 1 of 1 cannot be added. See Roles below.")).toBeTruthy();
+  expect(page.queryByRole("combobox", { name: "Add role file" })).toBeNull();
   expect(page.queryByRole("button", { name: "Refresh" })).toBeNull();
-  expect(page.getByText(`Not added: ${missingReason}. Sessions get the path and this reason instead.`)).toBeTruthy();
-
-  // Add a draft row, type a path, and click ×: mousedown prevents blur so it discards without saving.
-  fireEvent.keyDown(page.getByRole("combobox", { name: "Add role file" }), { key: "Enter" });
-  const discardOption = await page.findByRole("option", { name: "Critic" });
-  await act(async () => { fireEvent.keyDown(discardOption, { key: "Enter" }); });
-  const draftInput = await page.findByLabelText("Critic file") as HTMLInputElement;
-  const removeDraft = page.getByRole("button", { name: "Remove Critic file" });
-  expect(removeDraft.getAttribute("title")).toBe("Remove");
-  expect(removeDraft.className).toContain("text-[18px]");
-  await act(async () => { fireEvent.change(draftInput, { target: { value: "roles/crit" } }); });
-  const callsBeforeDiscard = set.mock.calls.length;
-  expect(fireEvent.mouseDown(removeDraft)).toBe(false);
-  await act(async () => { fireEvent.click(removeDraft); });
-  expect(set).toHaveBeenCalledTimes(callsBeforeDiscard);
-  expect(page.queryByLabelText("Critic file")).toBeNull();
-
-  // Add a role file from the catalog, move focus from the input to × (e.g. via Tab) so it saves, then remove the broken row.
-  fireEvent.keyDown(page.getByRole("combobox", { name: "Add role file" }), { key: "Enter" });
-  const criticOption = await page.findByRole("option", { name: "Critic" });
-  await act(async () => { fireEvent.keyDown(criticOption, { key: "Enter" }); });
-  const criticInput = await page.findByLabelText("Critic file");
-  const removeCritic = page.getByRole("button", { name: "Remove Critic file" });
-  await act(async () => { fireEvent.change(criticInput, { target: { value: "roles/critic.md" } }); });
-  await act(async () => { fireEvent.blur(criticInput, { relatedTarget: removeCritic }); });
-  expect(set).toHaveBeenLastCalledWith({ projectId: "proj_sample", key: "roleFiles.critic", value: "roles/critic.md" });
-
-  await act(async () => { fireEvent.click(page.getByRole("button", { name: "Remove Reviewer file" })); });
-  expect(set).toHaveBeenLastCalledWith({ projectId: "proj_sample", key: "roleFiles.review", value: "" });
-  expect(await page.findByText("Role files: 2 set. A session gets the file of its role in its instructions.")).toBeTruthy();
-
-  // Toggling gate off warns in both Project rules and Role files settings.
-  rolesState = { ...rolesState, gateEnabled: false };
-  await act(async () => { fireEvent.click(page.getByRole("switch", { name: "Enable spawn gate for this project" })); });
+  gate = false;
+  await open(page.getByRole("switch", { name: "Enable spawn gate for this project" }));
   expect(await page.findByText("Role files are not added while Spawn Gate is off.")).toBeTruthy();
   expect(page.getByText("Spawn Gate is off for this project, so role files are not added.")).toBeTruthy();
 
-  // Launch form autosaves leave rolesEnabled and roleFiles out.
   await act(async () => { fireEvent.change(page.getByLabelText("Launch script"), { target: { value: "tools/spawn.py" } }); });
   const sent = write.mock.lastCall![0].values;
-  expect(sent).not.toHaveProperty("rolesEnabled");
-  expect(sent).not.toHaveProperty("roleFiles");
+  for (const key of ["rolesEnabled", "roleFiles", "roleWrites", "rolePushAccount"]) expect(sent).not.toHaveProperty(key);
+});
+
+it("offers the write switches only where they can enable editing and saves the push account alone", async () => {
+  const none = () => ({ supplier: "none", detail: null });
+  const set = vi.fn(async ({ key, value }) => ({ [key]: value }));
+  const folder = { sourceClonePath: "/example/process", sourceBranch: "main" };
+  const off = sourcePage({ ...folder, rolesEnabled: false }, { "source.detail": none, "roles.list": () => roleList({ editable: false, reason: "role files are off" }) });
+  await off.findByRole("switch", { name: "Role files" });
+  await off.findByText("Read-only: role files are off");
+  expect(off.queryByRole("switch", { name: "Role writes" })).toBeNull();
+  cleanup();
+  const other = sourcePage({ ...folder, rolesEnabled: true }, { "source.detail": none, "roles.list": () => roleList({ editable: false, reason: "not bundled", bundledBuilder: false }) });
+  await other.findByText("Read-only: not bundled");
+  expect(other.queryByRole("switch", { name: "Role writes" })).toBeNull();
+  cleanup();
+
+  const page = sourcePage({ ...folder, rolesEnabled: true }, { "source.detail": none, "roles.list": () => roleList(), "config.set": set });
+  const writes = await page.findByRole("switch", { name: "Role writes" });
+  expect(page.queryByLabelText("Push account")).toBeNull();
+  await open(writes);
+  expect(set).toHaveBeenLastCalledWith({ projectId: "proj_sample", key: "roleWrites", value: true });
+  const account = await page.findByLabelText("Push account");
+  await act(async () => { fireEvent.change(account, { target: { value: "not an account" } }); });
+  await act(async () => { fireEvent.blur(account); });
+  expect(page.getByText("Push account must be a gh account name").getAttribute("role")).toBe("alert");
+  await act(async () => { fireEvent.change(account, { target: { value: "example" } }); });
+  await act(async () => { fireEvent.blur(account); });
+  expect(set).toHaveBeenLastCalledWith({ projectId: "proj_sample", key: "rolePushAccount", value: "example" });
+});
+
+it("shows the roles read-only with the reason", async () => {
+  const read = vi.fn(() => ({ text: "Review the change.", hash: "h1", room: 30_400 }));
+  const page = sourcePage({}, { "source.detail": () => ({ supplier: "none", detail: null }), "roles.read": read,
+    "roles.list": () => roleList({ editable: false, reason: "role writes are off for this project." }) });
+  expect(await page.findByText("Read-only: role writes are off for this project.")).toBeTruthy();
+  expect(page.getByRole("group", { name: "Reviewer" }).textContent).toContain("roles/reviewer.md2,045No launch entry");
+  expect(page.getByRole("group", { name: "Implementer" }).textContent).toContain("Text in builder config");
+  expect(page.queryByRole("button", { name: "Add role" })).toBeNull();
+  expect(page.queryByRole("button", { name: "Edit Reviewer" })).toBeNull();
+  expect(page.queryByRole("button", { name: "Delete Reviewer" })).toBeNull();
+  await open(page.getByRole("button", { name: "View Reviewer" }));
+  const text = await page.findByLabelText("Text") as HTMLTextAreaElement;
+  expect(text.value).toBe("Review the change.");
+  expect(text.readOnly).toBe(true);
+  expect(page.queryByRole("button", { name: "Save" })).toBeNull();
+});
+
+it("saves a role from an earlier text, adds one, and names the sessions that refuse a delete", async () => {
+  const read = vi.fn(({ commit }) => ({ text: commit ? "Old text." : "New text.", hash: commit ? "h0" : "h1", room: 30_400 }));
+  const versions = [{ commit: "b".repeat(40), date: "2026-01-02T00:00:00Z", subject: "roles: edit critic" }, { commit: "a".repeat(40), date: "2026-01-01T00:00:00Z", subject: "Start the rules" }];
+  const save = vi.fn(() => ({}));
+  const add = vi.fn(() => ({}));
+  const remove = vi.fn(() => ({ blockedBy: [{ card: "EXA-1", threadId: "thr_example", title: "EXA-1 review" }] }));
+  const list = vi.fn(() => roleList());
+  const page = sourcePage({}, { "source.detail": () => ({ supplier: "none", detail: null }), "roles.list": list, "roles.read": read,
+    "roles.history": () => ({ versions }), "roles.save": save, "roles.add": add, "roles.delete": remove });
+
+  await open(await page.findByRole("button", { name: "Edit Critic" }));
+  expect(page.getByText(/Plan reviewer uses the same file. A change applies to both./)).toBeTruthy();
+  const choose = async (name: RegExp) => {
+    fireEvent.keyDown(await page.findByRole("combobox", { name: "History" }), { key: "Enter" });
+    const option = await page.findByRole("option", { name });
+    await act(async () => { fireEvent.keyDown(option, { key: "Enter" }); });
+  };
+  const saveButton = () => page.getByRole("button", { name: "Save" }) as HTMLButtonElement;
+  // Save waits for the chosen text: not while it is read, and not after a failed read.
+  read.mockImplementationOnce(() => { throw new Error("read failed"); });
+  await choose(/Start the rules/);
+  expect(page.getByRole("alert").textContent).toBe("read failed");
+  expect(saveButton().disabled).toBe(true);
+  await choose(/Current text/);
+  expect(saveButton().disabled).toBe(false);
+  let answer!: (value: { text: string; hash: string; room: number }) => void;
+  read.mockImplementationOnce(() => new Promise(resolve => { answer = resolve; }) as never);
+  await choose(/Start the rules/);
+  expect(saveButton().disabled).toBe(true);
+  await act(async () => { answer({ text: "Old text.", hash: "h0", room: 30_400 }); });
+  expect(saveButton().disabled).toBe(false);
+  expect((page.getByLabelText("Text") as HTMLTextAreaElement).value).toBe("Old text.");
+  expect(save).not.toHaveBeenCalled();
+  const listed = list.mock.calls.length;
+  await open(page.getByRole("button", { name: "Save" }));
+  // The expected hash is the current text's, not the earlier one's.
+  expect(save).toHaveBeenCalledWith({ projectId: "proj_sample", role: "critic", text: "Old text.", expected: "h1" });
+  expect(page.queryByRole("dialog")).toBeNull();
+  expect(list.mock.calls.length).toBeGreaterThan(listed);
+
+  await open(page.getByRole("button", { name: "Edit Implementer" }));
+  expect(page.getByRole("dialog").textContent).toContain("Saving moves it to roles/impl.md");
+  await open(page.getByRole("button", { name: "Cancel" }));
+
+  await open(page.getByRole("button", { name: "Add role" }));
+  await act(async () => { fireEvent.change(page.getByLabelText("Key"), { target: { value: "security" } }); });
+  await act(async () => { fireEvent.change(page.getByLabelText("Label"), { target: { value: "Security" } }); });
+  await act(async () => { fireEvent.change(page.getByLabelText("Text"), { target: { value: "Look for holes." } }); });
+  const dialog = page.getByRole("dialog");
+  expect(dialog.textContent).toContain("codex · example-model · high, then claude-code · example-model");
+  await open([...dialog.querySelectorAll("button")].find(button => button.textContent === "Add role")!);
+  expect(add).toHaveBeenCalledWith({ projectId: "proj_sample", key: "security", label: "Security", text: "Look for holes.", modelsFrom: "impl" });
+
+  await open(page.getByRole("button", { name: "Delete Reviewer" }));
+  await open(page.getByRole("button", { name: "Delete role" }));
+  expect(await page.findByText("Not deleted: 1 session works with this role.")).toBeTruthy();
+  expect(page.getByRole("dialog").textContent).toContain("EXA-1 · EXA-1 review · thr_example");
+  expect(page.queryByRole("button", { name: "Delete role" })).toBeNull();
 });

@@ -72,6 +72,8 @@ is on for the project (`sourceEnabled`, off by default):
 | `sourceAllowSync` | Let a launch fast-forward a clean clone that is behind; default `false` |
 | `rolesEnabled` | Add configured role files to card session instructions when the gate is on; default `false` |
 | `roleFiles` | Map from Work Board role key to clone-relative file path (`roleFiles.<role>` sets one entry, `""` removes it) |
+| `roleWrites` | Let the page's **Roles** list add, edit and delete roles; default `false` |
+| `rolePushAccount` | `gh` account that fetches and pushes the clone for those writes; empty uses Git's own credentials. With an account, a GitHub SSH `origin` is reached over HTTPS for these calls |
 
 Set them on the Spawn Gate page under **Project settings**, or one at a time with
 `bb agent-spawn-gate config set <key> <value> --project <id>`. Turning the source
@@ -118,6 +120,38 @@ does not truncate the text: the session receives the path and one line with the
 reason. `rolesEnabled` cannot be turned on without `sourceClonePath` and
 `sourceBranch`.
 
+### Roles on the page
+
+The **Roles** list on the Spawn Gate page joins what three places know about a
+role: its key and label in Work Board's `sessionRoles`, its launch models and
+`roleRules` text in the bundled builder's config, and its `roleFiles.<role>`
+file. The builder's `discovery` and Work Board's `scout` are one role.
+
+Every project sees the list. It can be edited only when `roleWrites` and
+`rolesEnabled` are on, the clone path and branch are set, and the project
+launches with the bundled Work Board builder in Script mode; otherwise the page
+says which of these is missing. A read-only page shows the local file, tracked
+or not.
+
+- **Save** writes the role's file, commits it alone and pushes it to the branch.
+  A role without a file gets `roles/<key>.md`, and its `roleRules` text moves
+  there; that earlier text is committed first, so **History** has it. Earlier
+  texts of the file can be chosen there and saved again. A file that is also the root rules file (`sourceRootFile`) or the brief
+  template (`templateFile`) is not edited here.
+- **Add role** adds the key and label to the catalog, gives the role the launch
+  models of another role, and creates its file. It is launchable at once.
+- **Delete** removes the role from the catalog, the builder config, the setting
+  and the clone; a file that another role, the root rules or the brief template
+  also uses stays. It is refused while a
+  session on an open card holds the role, and the sessions are named. The page
+  cannot restore a deleted role.
+
+A write first fast-forwards a clean clone to the remote branch, and is refused
+when the clone has uncommitted or unpushed changes. When one of the places cannot
+be written, the others are put back, and a commit that could not be pushed is
+removed. A crash between two writes is not repaired. Other plugins can read the
+roles (`roles.list`, `roles.read`, `roles.history`) but not change them.
+
 ### Switching from Project Instructions
 
 1. With `sourceEnabled` off, set the path, branch, root file and skills folder.
@@ -149,7 +183,7 @@ bb plugin rpc call spawn-gate settings.write --input-file settings.json --json
 `settings.write` takes `{projectId,values}`, where values is a partial object
 with `enabled`, `method` (`script|instruction|card`), `instruction`, `templateFile`, `script`,
 `remote`, `branch`, `machine`,
-`ttlMinutes`, the six `source*` keys, `rolesEnabled`, `roleFiles` and `modelTiers` (the whole map). It returns the saved project's complete values. Writes are
+`ttlMinutes`, the six `source*` keys, `rolesEnabled`, `roleFiles`, `roleWrites`, `rolePushAccount` and `modelTiers` (the whole map). It returns the saved project's complete values. Writes are
 serialized to preserve simultaneous project updates.
 
 `source.get` takes `{projectId,sync?}` and returns the launch source that

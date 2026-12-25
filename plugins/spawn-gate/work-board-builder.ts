@@ -1,10 +1,10 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { roleName } from "./card";
 import { StartRefusal } from "./refusal";
 import { cardKey, parentAttachments, readCard, readLinkedProjectManager, readLinkedTracker, readRequiredWorkBoard, readWorkBoard, requireOpenCard, scriptCardSelectors, WorkBoardReadError } from "./work-board";
 
 const scopeLine = /^Scope: plugins\/([a-z0-9][a-z0-9_-]*)\/?$/;
-export const selectorRole = z.enum(["lead", "impl", "docs", "review", "check", "plan-review", "discovery", "planner", "critic"]);
 
 export async function readBuilderAuthority(
   bb: BbPluginApi, projectId: string, parentThreadId: string, args: string[],
@@ -12,7 +12,8 @@ export async function readBuilderAuthority(
 ) {
   const selectors = scriptCardSelectors(args, true);
   if (!selectors || !cardKey.safeParse(selectors.key).success) throw new StartRefusal("invalid_arguments", "Pass --card KEY and --role ROLE for the Work Board builder.");
-  if (!selectorRole.safeParse(selectors.role).success) throw new StartRefusal("builder:unknown_role", "Choose lead, impl, docs, review, check, plan-review, discovery, planner or critic.");
+  // Which roles exist is the builder config's answer; here only the shape is checked.
+  if (!roleName.safeParse(selectors.role).success) throw new StartRefusal("builder:unknown_role", "Use a one-word role of lowercase letters, digits and hyphens.");
   const unverified = (cause?: unknown) => new StartRefusal("card_parent_role_unverified",
     `${selectors.key}: Cannot verify the card parent's authority. Retry when Work Board is available.${cause instanceof Error ? ` ${cause.message}` : ""}`, true);
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);

@@ -14,6 +14,7 @@ export function textConfigSchemas(isAbsolute: (path: string) => boolean, isRelat
     branch: z.string().regex(/^[A-Za-z0-9._][A-Za-z0-9._/-]{0,200}$/, "must be a plain branch name"),
     rootFile: relativePath,
     skillsDir: relativePath,
+    account: z.string().regex(/^[A-Za-z0-9-]{0,39}$/, "must be a gh account name"),
     roleFile: z.string().min(1).max(500).refine(path => isRelativeProcessPath(path, isAbsolute), "must be a file path relative to the folder"),
   };
 }

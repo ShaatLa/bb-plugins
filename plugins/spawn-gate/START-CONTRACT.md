@@ -395,6 +395,12 @@ note when the gate is off, the launch was refused before accepting the role, or
 the file could not be added. `source.detail` returns `roles` alongside
 `supplier` and `detail` for every supplier.
 
+The bundled builder can launch any role its config lists under `roles`; a role
+it does not list is refused as `builder:unknown_role`. A role without a built-in
+opening line is told to do the work its role file describes. The page's
+**Roles** list keeps that config, the Work Board catalog and the role files
+together; see the README.
+
 ## Card lifecycle before admission
 
 Card mode and Script starts that declare both `--card` and `--role` check

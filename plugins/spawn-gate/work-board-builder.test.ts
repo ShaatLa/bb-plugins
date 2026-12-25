@@ -292,3 +292,15 @@ it("builds every existing role from a previous server's bundle", async () => {
     expect(brief.includes("## Definition of done")).toBe(role === "lead");
   }
 });
+
+it("launches a role the config names, with the default rule, and refuses one it does not name", async () => {
+  const f = await fixture();
+  f.config.roles = { ...routes, security: [{ providerId: "codex", model: "security-codex" }] };
+  const { brief, spawn } = await f.built("security");
+  expect(brief).toContain("Do the work your role file describes for this card.");
+  expect(spawn).toMatchObject({ model: "security-codex", environment: { type: "host" } });
+  f.config.roles = { lead: routes.lead, impl: routes.impl };
+  expect(await f.run("security")).toMatchObject({ refused: "unknown_role", stderr: expect.stringContaining("Choose one of: lead, impl.") });
+  f.config.roles = {};
+  expect(await f.run("lead")).toMatchObject({ refused: "unknown_role", stderr: expect.stringContaining("No roles are configured") });
+});
