@@ -68,7 +68,7 @@ async function fixture(resolveSource: ResolveProcessSource = async () => null, e
   const metrics = await createMetrics(bb, bb.storage.database());
   const ledger = enforceActiveCards ? createActiveCardLedger(bb.storage.database(), metrics.recordStaffedSuccess) : undefined;
   const start = createStart(scoped, mint, () => policy, revoke, metrics, resolveSource, undefined, ledger);
-  registerGateCli(scoped, { start, report: metrics.report, configGet: vi.fn(), configSet: vi.fn(), readInstructions: vi.fn() });
+  registerGateCli(scoped, { start, report: metrics.report, configGet: vi.fn(), configSet: vi.fn(), readInstructions: vi.fn(), checkSource: vi.fn(), getSource: vi.fn() });
   const request = { projectId: "proj_example", parentThreadId: "thr_parent", args: [] };
   const v2 = (overrides: Partial<Parameters<typeof start>[0]> = {}) => startV2(start, { ...request, ...overrides });
   return { root, repo, git, write, first, start, v2, request, mint, spawn, revoke, policy, bb, harness, ledger, report: metrics.report };
@@ -92,7 +92,7 @@ it("loads the verified commit from a real process clone even after its checkout 
   source.commit = second;
   expect(await dryRun()).toMatchObject({ sourceBranch: "main", sourceCommit: second, build: { brief: "second" } });
   source.commit = "0".repeat(40);
-  await expect(f.start(f.request)).rejects.toThrow("Could not load the verified Project Instructions commit");
+  await expect(f.start(f.request)).rejects.toThrow("Could not load the verified rules source commit");
   expect(await f.v2()).toMatchObject({ outcome: "refused", reasonCode: "builder_unavailable", retryable: false });
   source.commit = second;
   f.policy.script = "../builder.py";

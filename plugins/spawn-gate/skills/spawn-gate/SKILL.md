@@ -97,11 +97,11 @@ Read and follow the current launch instructions first:
 bb agent-spawn-gate instructions --project proj_example
 ```
 
-When Project Instructions is enabled, `script` and `instructionFile` resolve
-from the project's verified process clone. Start and mint request a
-fast-forward if Project Instructions `allowSync` is enabled. Reading
-`instructions` is read-only. For a stale clone with `allowSync` enabled, run
-`bb project-instructions source --project proj_example --sync` before reading.
+With a rules source, `script` and `instructionFile` resolve from the project's
+verified process clone. Start and mint request a fast-forward if the source
+allows sync. Reading `instructions` is read-only. For a stale clone with sync
+allowed, run `bb agent-spawn-gate source --project proj_example --sync` before
+reading (with `sourceEnabled` off, `bb project-instructions source` works too).
 Otherwise wait for the updater or ask the project owner to repair the clone.
 Save the mint request as `request.json`, using a parent in the target project
 and a nonempty task brief without any `agent-admission ` line.
@@ -120,6 +120,15 @@ command. Use a prompt once, before `expiresAt`. Mint again if the brief, project
 or parent changes, or the admission expires or was used. A token binds those
 inputs. Compliance with the workflow remains the caller's responsibility.
 
+## Project rules and skills
+
+A project's root rules and skills come from one rules source: Project
+Instructions, or Spawn Gate's own when `sourceEnabled` is on. A session that
+lacks them: run `bb agent-spawn-gate check --project proj_example` (own source)
+for the root status and each skipped skill with its reason. The root is added
+only when the clone is on its branch and the file is at most 4,096 characters;
+a skill changed in the last 10 seconds waits for a later session.
+
 ## Settings and reports
 
 Read or change one project field at a time. Use the configured workflow when
@@ -131,8 +140,9 @@ bb agent-spawn-gate config set ttlMinutes 15 --project proj_example
 bb agent-spawn-gate report --project proj_example --from 2025-01-01 --to 2025-01-07 --events
 ```
 
-Settings keys are `enabled`, `method` (`script`, `instruction` or `card`), `templateFile`, `script`, `remote`, `branch`, `machine`, `instruction`, `instructionFile` and `ttlMinutes`
-(1–60, default 10), plus `modelTiers.<tier>` (`<providerId>/<modelId>` or a JSON array of targets, empty to remove). A new project defaults to disabled. Config defaults to the
+Settings keys are `enabled`, `method` (`script`, `instruction` or `card`), `templateFile`, `script`, `remote`, `branch`, `machine`, `instruction`, `instructionFile`, `ttlMinutes`
+(1–60, default 10), the rules source keys `sourceEnabled`, `sourceClonePath`, `sourceBranch`,
+`sourceRootFile`, `sourceSkillsDir` and `sourceAllowSync`, plus `modelTiers.<tier>` (`<providerId>/<modelId>` or a JSON array of targets, empty to remove). A new project defaults to disabled. Config defaults to the
 current project if the flag is omitted. Report defaults to all projects and
 seven inclusive UTC days ending at `--to` (today if omitted).
 An empty `remote` uses the project's Git remote. An explicit `remote` must be

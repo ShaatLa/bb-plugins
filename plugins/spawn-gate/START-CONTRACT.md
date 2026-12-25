@@ -12,9 +12,10 @@ The same start implementation serves CLI and RPC. The plugin validates the paren
 
 Builder execution:
 
-- Start and mint call Project Instructions `source.get` with `sync: true` and
-  a 60-second deadline. Project Instructions can fast-forward a clean, behind
-  clone only if its project setting `allowSync` is enabled. The `instructions`
+- Start and mint ask the rules source with `sync: true` and a 60-second
+  deadline: Spawn Gate's own when `sourceEnabled` is on, else Project
+  Instructions `source.get`. A clean, behind clone is fast-forwarded only if
+  `sourceAllowSync` (or Project Instructions `allowSync`) is enabled. The `instructions`
   command calls the read-only RPC path. A start dry-run may update the shared
   clone when sync is enabled. It still creates no admission or child thread.
 - With a fresh shared source, Spawn Gate fetches the reported commit from the
@@ -144,7 +145,7 @@ The destination supplies the root environment and policy; the registry supplies
 only the ordered tier. For a separate worker project, use the originating
 tracker's linked project as `tierProjectId`. Both projects must exist. The
 RPC refuses destinations with enforcement enabled and when it cannot verify
-placement. Project Instructions independently supplies root files and skills.
+placement. The rules source independently supplies root files and skills.
 The destination allowlist applies when present. The first ready, available model wins; only fresh exact-host quota
 exhaustion skips a ready model. Unknown quota does not reorder candidates.
 No weaker model is substituted. A successful response is
@@ -250,7 +251,7 @@ Instructions clone (read at the verified commit, at most 20,000 characters) and
 at least one `modelTiers` entry. The result is the same v1 build a Script
 builder prints, and the rest of `start` is unchanged: tier resolution,
 placement, selection, mint and spawn. `sourceBranch` and `sourceCommit` name the
-Project Instructions branch and commit.
+rules source branch and commit.
 
 Arguments after `--`, each at most once:
 
@@ -300,7 +301,7 @@ own line or below, before the next Markdown heading or configured heading.
 Rendering is a single pass, so argument text is never expanded again. `{{` and
 `}}` are literal braces. Any other `{name}` (a letter or `_`, then letters,
 digits, `_` or `-`) is refused. `{roleFile}` and `{processRoot}` point into the
-live process clone: start reads it only when Project Instructions reports it
+live process clone: start reads it only when the rules source reports it
 clean at the verified commit, and it can move on afterwards like any process
 document. A blank-line block whose
 `{consumers}`, `{boundary}`, `{reason}`, `{roleFile}` or `{roleGrants}` is empty is dropped. No
@@ -406,7 +407,7 @@ its one `success` event.
 
 | reasonCode | retryable | When |
 | --- | --- | --- |
-| `invalid_builder_config` | false | No Project Instructions source, no `templateFile` or no model tiers |
+| `invalid_builder_config` | false | No rules source, no `templateFile` or no model tiers |
 | `invalid_arguments` | false | Usage, `--model` or `--provider` |
 | `invalid_template` | false | Missing file, front matter, unknown key or placeholder, bad pattern |
 | `card_not_found` / `wrong_project` | false | Unknown card / board project not linked to the launch project |

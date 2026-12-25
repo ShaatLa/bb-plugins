@@ -1,8 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { definePluginApp, UrlLink, useRpc } from "@get-bb/plugin-sdk/app";
 import type { rpcContract } from "./server";
 import { GateActivity } from "./activity";
 import { BriefPreview } from "./brief-preview";
+import { ProjectRules, RulesSourceSettings, type SourceValues } from "./project-rules";
+import type { SourceDetail, Supplier } from "./rules-source";
 import { invalidBranch, isBuilderBranch } from "./branch";
 import { Button } from "./components/ui/button";
 import { Icon } from "./components/ui/icon";
@@ -13,14 +15,22 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from ".
 import { SettingsSection, SettingsWithControl } from "./components/ui/settings-section";
 import { invalidRemote, isBuilderRemote } from "./remote";
 
-type Values = { enabled: boolean; method: "script" | "instruction" | "card"; instruction: string; instructionFile: string; templateFile: string; script: string; remote: string; branch: string; machine: string; ttlMinutes: number; modelTiers?: Record<string, string | string[]>; planPartExperimentRole?: string; catalogManagerThreadId?: string };
+type Values = { enabled: boolean; method: "script" | "instruction" | "card"; instruction: string; instructionFile: string; templateFile: string; script: string; remote: string; branch: string; machine: string; ttlMinutes: number; modelTiers?: Record<string, string | string[]>; planPartExperimentRole?: string; catalogManagerThreadId?: string } & SourceValues;
 type Project = { id: string; name: string; values: Values };
 
-type LaunchValues = Omit<Values, "enabled">;
+type LaunchValues = Omit<Values, "enabled" | keyof SourceValues>;
+type Rules = { projectId: string; answer?: { supplier: Supplier; detail: SourceDetail | null }; error?: string };
 
-function ProjectForm({ project, onSave }: { project: Project; onSave: (projectId: string, value: LaunchValues) => void }) {
-  // Autosave sends the whole form, so leave out tiers that agents change one at a time.
-  const { enabled, modelTiers, planPartExperimentRole, catalogManagerThreadId, ...settings } = project.values;
+// With a rules source the launch reads files from it, and without one it reads the typed settings. Unknown is neither.
+const isSourced = (supplier?: Supplier) => supplier === "own" || supplier === "project-instructions";
+
+function ProjectForm({ project, supplier, onSave, children }: {
+  project: Project; supplier?: Supplier; onSave: (projectId: string, value: LaunchValues) => void; children?: ReactNode;
+}) {
+  // Autosave sends the whole form, so leave out tiers and the rules source, which change one field at a time.
+  const { enabled, modelTiers, planPartExperimentRole, catalogManagerThreadId,
+    sourceEnabled, sourceClonePath, sourceBranch, sourceRootFile, sourceSkillsDir, sourceAllowSync, ...settings } = project.values;
+  const sourced = isSourced(supplier), unsourced = supplier === "none";
   const [value, setValue] = useState(settings);
   const form = useRef<HTMLFormElement>(null);
   const lastChange = useRef(value);
@@ -34,7 +44,8 @@ function ProjectForm({ project, onSave }: { project: Project; onSave: (projectId
     setInvalid(!valid);
     if (valid) onSave(project.id, value);
   }, [value, project.id, onSave]);
-  return <form ref={form} onSubmit={event => event.preventDefault()} className="space-y-5">
+  return <div className="space-y-5">
+    <form ref={form} onSubmit={event => event.preventDefault()} className="space-y-5">
       <SettingsWithControl label="Launch method">
         <Select value={value.method} onValueChange={method => update({ method: method as Values["method"] })}>
           <SelectTrigger aria-label="Launch method" className="h-8 text-xs @min-[36rem]/settings:w-56"><SelectValue /></SelectTrigger>
@@ -42,19 +53,19 @@ function ProjectForm({ project, onSave }: { project: Project; onSave: (projectId
         </Select>
       </SettingsWithControl>
       {value.method === "card" ? <>
-        <SettingsWithControl label="Brief template file" description="Path relative to the Project Instructions clone. Card mode also needs model tiers (bb agent-spawn-gate config set modelTiers.<tier>)." controlPlacement="below">
+        <SettingsWithControl label="Brief template file" description="Path inside the rules source folder. Card mode also needs model tiers (bb agent-spawn-gate config set modelTiers.<tier>)." controlPlacement="below">
           <Input className="h-8" aria-label="Brief template file" maxLength={500} value={value.templateFile ?? ""} onChange={e => update({ templateFile: e.target.value })} />
         </SettingsWithControl>
         <SettingsWithControl label="Execution machine" description="Machine ID or name for child sessions. Leave blank to use normal placement." controlPlacement="below">
           <Input className="h-8" aria-label="Execution machine" value={value.machine} maxLength={200} onChange={e => update({ machine: e.target.value })} />
         </SettingsWithControl>
       </> : value.method === "script" ? <>
-        <SettingsWithControl label="Builder repository" description="For projects without enabled Project Instructions. Leave blank to use the project's Git remote." controlPlacement="below">
+        {!sourced && <><SettingsWithControl label="Builder repository" description="Leave blank to use the project's Git remote." controlPlacement="below">
           <Input className="h-8" aria-label="Builder repository" value={value.remote} maxLength={2000} onChange={e => update({ remote: e.target.value })} />
         </SettingsWithControl>
-        <SettingsWithControl label="Builder branch" description="For projects without enabled Project Instructions. Leave blank to use the remote default branch." controlPlacement="below">
+        <SettingsWithControl label="Builder branch" description="Leave blank to use the remote default branch." controlPlacement="below">
           <Input className="h-8" aria-label="Builder branch" value={value.branch} maxLength={1024} onChange={e => update({ branch: e.target.value })} />
-        </SettingsWithControl>
+        </SettingsWithControl></>}
         <SettingsWithControl label="Execution machine" description="Machine ID or name for child sessions. Leave blank to use normal placement." controlPlacement="below">
           <Input className="h-8" aria-label="Execution machine" value={value.machine} maxLength={200} onChange={e => update({ machine: e.target.value })} />
         </SettingsWithControl>
@@ -62,20 +73,22 @@ function ProjectForm({ project, onSave }: { project: Project; onSave: (projectId
           <Input className="h-8" aria-label="Launch script" value={value.script} required maxLength={500} onChange={e => update({ script: e.target.value })} />
         </SettingsWithControl>
       </> : <>
-        <SettingsWithControl label="Launch instruction file" description="Path relative to the process clone when Project Instructions is enabled." controlPlacement="below">
-          <Input className="h-8" aria-label="Launch instruction file" maxLength={500} value={value.instructionFile ?? ""} onChange={e => update({ instructionFile: e.target.value })} />
-        </SettingsWithControl>
-        <SettingsWithControl label="Launch instructions" description="Instruction text for projects without enabled Project Instructions." controlPlacement="below">
-          <Textarea aria-label="Launch instructions" rows={6} maxLength={20_000} required={enabled && !value.instructionFile?.trim()} value={value.instruction} onChange={e => update({ instruction: e.target.value, method: "instruction" })} />
-        </SettingsWithControl>
+        {!unsourced && <SettingsWithControl label="Launch instruction file" description="Path inside the rules source folder." controlPlacement="below">
+          <Input className="h-8" aria-label="Launch instruction file" maxLength={500} required={enabled && sourced} value={value.instructionFile ?? ""} onChange={e => update({ instructionFile: e.target.value })} />
+        </SettingsWithControl>}
+        {!sourced && <SettingsWithControl label="Launch instructions" description="Text that a session reads before it launches another one." controlPlacement="below">
+          <Textarea aria-label="Launch instructions" rows={6} maxLength={20_000} required={enabled && (unsourced || !value.instructionFile?.trim())} value={value.instruction} onChange={e => update({ instruction: e.target.value, method: "instruction" })} />
+        </SettingsWithControl>}
       </>}
       <SettingsWithControl label="Admission lifetime, minutes" description="Time to use a newly issued one-use admission before it expires (1–60 minutes).">
         <Input aria-label="Admission lifetime, minutes" className="h-8 w-24" type="number" min={1} max={60} required value={Number.isNaN(value.ttlMinutes) ? "" : value.ttlMinutes} onChange={e => update({ ttlMinutes: e.target.valueAsNumber })} />
       </SettingsWithControl>
-      <p role="status" className="min-h-4 text-xs text-muted-foreground">{!isBuilderRemote(value.remote) ? invalidRemote
-        : !isBuilderBranch(value.branch) ? invalidBranch
-        : invalid ? "Enter valid values to save these changes." : "Changes are saved automatically for the selected project."}</p>
-  </form>;
+    </form>
+    {children}
+    <p role="status" className="min-h-4 text-xs text-muted-foreground">{!isBuilderRemote(value.remote) ? invalidRemote
+      : !isBuilderBranch(value.branch) ? invalidBranch
+      : invalid ? "Enter valid values to save these changes." : "Changes are saved automatically for the selected project."}</p>
+  </div>;
 }
 
 function GateProjectView({ showActivity = false }: { showActivity?: boolean }) {
@@ -87,6 +100,13 @@ function GateProjectView({ showActivity = false }: { showActivity?: boolean }) {
   const [saveError, setSaveError] = useState("");
   const [savingGate, setSavingGate] = useState(false);
   const writes = useRef(Promise.resolve());
+  const [rules, setRules] = useState<Rules | null>(null);
+  const [revision, setRevision] = useState(0);
+  const refreshRules = useCallback(() => setRevision(value => value + 1), []);
+  const sourceSaved = useCallback((projectId: string, values: SourceValues) => {
+    setProjects(current => current!.map(p => p.id === projectId ? { ...p, values: { ...p.values, ...values } } : p));
+    refreshRules();
+  }, [refreshRules]);
   const save = useCallback((projectId: string, values: Partial<Values>) => {
     const update = () => setProjects(current => current!.map(p => p.id === projectId ? { ...p, values: { ...p.values, ...values } } : p));
     const toggling = values.enabled !== undefined;
@@ -108,7 +128,18 @@ function GateProjectView({ showActivity = false }: { showActivity?: boolean }) {
     }, error => { if (active) setError(String(error)); });
     return () => { active = false; };
   }, [rpc]);
+  useEffect(() => {
+    if (!selected) return;
+    let active = true;
+    rpc.call("source.detail", { projectId: selected }).then(
+      answer => { if (active) setRules({ projectId: selected, answer }); },
+      failure => { if (active) setRules({ projectId: selected, error: failure instanceof Error ? failure.message : String(failure) }); },
+    );
+    return () => { active = false; };
+  }, [rpc, selected, revision]);
   const project = projects?.find(p => p.id === selected);
+  const current = rules?.projectId === selected ? rules : undefined;
+  const supplier = current?.answer?.supplier;
   const projectSelect = project && projects && (
     <Select value={selected} onValueChange={setSelected} disabled={projects.length === 1}>
       <SelectTrigger aria-label="Project" className="h-8 w-56 max-w-full text-xs">
@@ -123,8 +154,10 @@ function GateProjectView({ showActivity = false }: { showActivity?: boolean }) {
       checked={project.values.enabled}
       disabled={savingGate}
       onCheckedChange={async enabled => {
-        if (enabled && project.values.method === "instruction" && !project.values.instruction.trim() && !project.values.instructionFile?.trim()) {
-          setSaveError("Add launch instructions before enabling Spawn Gate.");
+        const file = !!project.values.instructionFile?.trim(), text = !!project.values.instruction.trim();
+        const ready = isSourced(supplier) ? file : supplier === "none" ? text : file || text;
+        if (enabled && project.values.method === "instruction" && !ready) {
+          setSaveError(isSourced(supplier) ? "Set the launch instruction file before enabling Spawn Gate." : "Add launch instructions before enabling Spawn Gate.");
           return;
         }
         setSavingGate(true);
@@ -154,6 +187,7 @@ function GateProjectView({ showActivity = false }: { showActivity?: boolean }) {
     </SettingsSection>
     <p role="alert" className="text-xs text-destructive empty:hidden">{saveError}</p>
     {showActivity ? <>
+      <ProjectRules answer={current?.answer} error={current?.error} onRefresh={refreshRules} />
       <GateActivity key={selected} projectId={selected} days={days} onDaysChange={setDays} />
       {/* The form depends on how the project launches, so a changed method or script starts it afresh. */}
       <BriefPreview key={JSON.stringify([selected, project.values.method, project.values.script])} projectId={selected} method={project.values.method}
@@ -166,12 +200,14 @@ function GateProjectView({ showActivity = false }: { showActivity?: boolean }) {
           </summary>
         </Button>
         <div className="@container/settings rounded-md border border-border p-4 mt-2">
-          <ProjectForm key={selected} project={project} onSave={save} />
+          <ProjectForm key={selected} project={project} supplier={supplier} onSave={save}>
+            <RulesSourceSettings key={selected} projectId={selected} values={project.values} onSaved={sourceSaved} />
+          </ProjectForm>
         </div>
       </details>
     </> : <SettingsSection title="Session launches" bodyClassName="space-y-5">
       <SettingsWithControl label="Enable Spawn Gate">{gateSwitch}</SettingsWithControl>
-      <ProjectForm key={selected} project={project} onSave={save} />
+      <ProjectForm key={selected} project={project} supplier={supplier} onSave={save} />
     </SettingsSection>}
   </div>;
 }

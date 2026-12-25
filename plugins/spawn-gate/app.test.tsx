@@ -139,14 +139,14 @@ it("uses the sidebar's project and UTC period for activity and edits that same p
   await slot.findByText("6");
   expect(slot.queryByRole("table", { name: "Refusals by reason" })).toBeNull();
   expect(slot.queryByText("No refusals recorded in this period.")).toBeNull();
-  expect(slot.getByRole("switch").closest("section")?.getAttribute("data-settings-anchor")).toBe("Project");
+  expect(slot.getByRole("switch", { name: "Enable spawn gate for this project" }).closest("section")?.getAttribute("data-settings-anchor")).toBe("Project");
   expect(slot.getByRole("combobox", { name: "Period" }).closest("section")?.getAttribute("data-settings-anchor")).toBe("Activity");
   write.mockRejectedValueOnce(new Error("Offline"));
-  await act(async () => { fireEvent.click(slot.getByRole("switch")); });
-  expect(slot.getByRole("switch").getAttribute("aria-checked")).toBe("false");
+  await act(async () => { fireEvent.click(slot.getByRole("switch", { name: "Enable spawn gate for this project" })); });
+  expect(slot.getByRole("switch", { name: "Enable spawn gate for this project" }).getAttribute("aria-checked")).toBe("false");
   expect(slot.getByRole("alert").textContent).toContain("Offline");
-  await act(async () => { fireEvent.click(slot.getByRole("switch")); });
-  expect(slot.getByRole("switch").getAttribute("aria-checked")).toBe("true");
+  await act(async () => { fireEvent.click(slot.getByRole("switch", { name: "Enable spawn gate for this project" })); });
+  expect(slot.getByRole("switch", { name: "Enable spawn gate for this project" }).getAttribute("aria-checked")).toBe("true");
   expect(write).toHaveBeenCalledWith({ projectId: "proj_other", values: { enabled: true } });
   fireEvent.click(slot.getByText("Project settings"));
   await act(async () => { fireEvent.change(slot.getByLabelText("Launch instructions"), { target: { value: "Follow the launch checklist." } }); });
@@ -214,6 +214,7 @@ const previewSlot = (values: Record<string, unknown>, options: object, preview: 
 const answer = {
   parent: "current lead of EXA-1, thr_lead",
   root: { note: "Project Instructions is off for this project, so it adds nothing." },
+  skills: { note: "No rules source is on for this project." },
   roleFile: { source: "The session reads this file itself · /process/roles/executor.md at 4f2a91c", text: "# Executor" },
   brief: { source: "Script spawn.py, main at 4f2a91c · card EXA-1", text: "b".repeat(1234) },
   gate: { source: "Spawn Gate · a session sees its own ID instead of <parent-thread-id>", text: "Spawn Gate requires an admission." },
@@ -318,4 +319,125 @@ it("suggests open cards under a Card field that takes any key", async () => {
   expect(options()).toEqual([]);
   await act(async () => { fireEvent.click(show); });
   expect(preview).toHaveBeenLastCalledWith({ projectId: "proj_sample", args: ["--card", "EXA-99", "--role", "impl"] });
+});
+
+const sourceValues = { sourceEnabled: false, sourceClonePath: "", sourceBranch: "", sourceRootFile: "", sourceSkillsDir: ".bb/skills", sourceAllowSync: false };
+const launchValues = { enabled: false, method: "script", instruction: "Review the task.", instructionFile: "", script: "spawn.py", remote: "", branch: "", machine: "", ttlMinutes: 10 };
+const sourceDetail = {
+  enabled: true, allowSync: true, clonePath: "/example/process", branch: "main", rootFile: "ROOT.md", preview: "# Project process", sync: null,
+  source: { ok: true, rootPath: "/example/process/ROOT.md", rootLength: 17, cap: 4096, branch: "main" },
+  skills: { selectable: ["release-check"], skipped: [{ name: "draft-skill", reason: "not linked yet" }], moreSkipped: 0 },
+};
+function sourcePage(values: Record<string, unknown>, rpc: Record<string, (input: any) => unknown>, slot: "page" | "settings" = "page") {
+  const all = { "settings.read": () => ({ projects: [{ id: "proj_sample", name: "Sample", values: { ...launchValues, ...sourceValues, ...values } }] }),
+    report: () => ({ from: "2025-01-01", to: "2025-01-01", coverageStartedAt: "2025-01-01T00:00:00.000Z", projects: [] }),
+    "preview.options": noOptions, ...rpc };
+  return slot === "settings" ? settingsSlot(all) : renderSlot(app.navPanels[0]!, { subPath: "" }, { rpc: all });
+}
+
+it("has the source settings on the page and not in the plugin settings", async () => {
+  const none = () => ({ supplier: "none", detail: null });
+  const page = sourcePage({}, { "source.detail": none });
+  expect(await page.findByRole("switch", { name: "Own rules source" })).toBeTruthy();
+  expect(await page.findByText(/This project has no rules source/)).toBeTruthy();
+  cleanup();
+  const settings = sourcePage({}, { "source.detail": none }, "settings");
+  await settings.findByLabelText("Launch script");
+  expect(settings.queryByLabelText("Own rules source")).toBeNull();
+  expect(settings.queryByLabelText("Folder")).toBeNull();
+});
+
+it("saves each source field alone, shows a refusal, and keeps them out of the launch form's save", async () => {
+  const set = vi.fn(async ({ key, value }) => {
+    if (key === "sourceEnabled") throw new Error("Not enabled: skills also in another enabled project: review (proj_other)");
+    return { [key]: value };
+  });
+  const write = vi.fn(async ({ values }) => values);
+  const detail = vi.fn(() => ({ supplier: "none", detail: null }));
+  const page = sourcePage({}, { "source.detail": detail, "config.set": set, "settings.write": write });
+  const folder = await page.findByLabelText("Folder") as HTMLInputElement;
+  await act(async () => { fireEvent.change(folder, { target: { value: "relative" } }); });
+  await act(async () => { fireEvent.blur(folder); });
+  expect(set).not.toHaveBeenCalled();
+  expect(page.getByText("Folder must be an absolute path")).toBeTruthy();
+  expect(folder.value).toBe("relative");
+  await act(async () => { fireEvent.change(folder, { target: { value: "/example/process" } }); });
+  await act(async () => { fireEvent.keyDown(folder, { key: "Enter" }); });
+  expect(set).toHaveBeenCalledExactlyOnceWith({ projectId: "proj_sample", key: "sourceClonePath", value: "/example/process" });
+  expect(detail).toHaveBeenCalledTimes(2);
+  await act(async () => { fireEvent.click(page.getByRole("switch", { name: "Own rules source" })); });
+  expect(set).toHaveBeenLastCalledWith({ projectId: "proj_sample", key: "sourceEnabled", value: true });
+  expect(page.getByText(/Not enabled: skills also in another enabled project/)).toBeTruthy();
+  expect(page.getByRole("switch", { name: "Own rules source" }).getAttribute("aria-checked")).toBe("false");
+  await act(async () => { fireEvent.change(page.getByLabelText("Launch script"), { target: { value: "tools/spawn.py" } }); });
+  const sent = write.mock.lastCall![0].values;
+  expect(sent.script).toBe("tools/spawn.py");
+  for (const key of Object.keys(sourceValues)) expect(sent).not.toHaveProperty(key);
+});
+
+it.each([
+  ["own", "script", ["Launch script", "Execution machine"], ["Builder repository", "Builder branch"]],
+  ["project-instructions", "script", ["Launch script"], ["Builder repository", "Builder branch"]],
+  ["none", "script", ["Builder repository", "Builder branch", "Launch script"], []],
+  ["own", "instruction", ["Launch instruction file"], ["Launch instructions"]],
+  ["project-instructions", "instruction", ["Launch instruction file"], ["Launch instructions"]],
+  ["none", "instruction", ["Launch instructions"], ["Launch instruction file"]],
+])("shows the launch rows that a %s source makes effective in %s mode", async (supplier, method, shown, hidden) => {
+  for (const slot of ["page", "settings"] as const) {
+    const view = sourcePage({ method }, { "source.detail": () => ({ supplier, detail: supplier === "own" ? sourceDetail : null }) }, slot);
+    await view.findByLabelText("Launch method");
+    await waitFor(() => expect(hidden.filter(label => view.queryByLabelText(label))).toEqual([]));
+    for (const label of shown) expect(view.getByLabelText(label)).toBeTruthy();
+    cleanup();
+  }
+});
+
+it.each([
+  ["own", { instruction: "Review the task.", instructionFile: "" }, false],
+  ["own", { instruction: "", instructionFile: "docs/launch.md" }, true],
+  ["project-instructions", { instruction: "Review the task.", instructionFile: "" }, false],
+  ["none", { instruction: "", instructionFile: "docs/launch.md" }, false],
+  ["none", { instruction: "Review the task.", instructionFile: "" }, true],
+  [undefined, { instruction: "Review the task.", instructionFile: "" }, true],
+  [undefined, { instruction: "", instructionFile: "docs/launch.md" }, true],
+])("enables a %s-source project only with the instruction field its launch reads: %o", async (supplier, values, allowed) => {
+  const write = vi.fn(async ({ values }) => values);
+  const page = sourcePage({ method: "instruction", ...values }, {
+    "source.detail": () => { if (!supplier) throw new Error("unavailable"); return { supplier, detail: supplier === "own" ? sourceDetail : null }; },
+    "settings.write": write,
+  });
+  await page.findByText(!supplier ? /Could not read the rules source/ : supplier === "own" ? "release-check"
+    : supplier === "none" ? /This project has no rules source/ : /come from Project Instructions/);
+  await act(async () => { fireEvent.click(page.getByRole("switch", { name: "Enable spawn gate for this project" })); });
+  expect(write).toHaveBeenCalledTimes(allowed ? 1 : 0);
+  expect(!!page.queryByText(/before enabling Spawn Gate/)).toBe(!allowed);
+});
+
+it.each([
+  ["own", "Launch instruction file", { instruction: "Review the task.", instructionFile: "docs/launch.md" }],
+  ["none", "Launch instructions", { instruction: "Review the task.", instructionFile: "docs/launch.md" }],
+])("does not save an enabled %s-source project with an empty %s", async (supplier, label, values) => {
+  const write = vi.fn(async ({ values }) => values);
+  const page = sourcePage({ enabled: true, method: "instruction", ...values },
+    { "source.detail": () => ({ supplier, detail: supplier === "own" ? sourceDetail : null }), "settings.write": write });
+  await page.findByText(supplier === "own" ? "release-check" : /This project has no rules source/);
+  await act(async () => { fireEvent.change(page.getByLabelText(label), { target: { value: "" } }); });
+  expect(write).not.toHaveBeenCalled();
+});
+
+it("shows the own source's rules, skills and skip reasons", async () => {
+  let answer = sourceDetail;
+  const detail = vi.fn(() => ({ supplier: "own", detail: answer }));
+  const page = sourcePage({ sourceEnabled: true, sourceClonePath: "/example/process", sourceBranch: "main" }, { "source.detail": detail });
+  const root = await page.findByRole("region", { name: "Root file" });
+  expect(root.textContent).toContain("17 / 4,096 characters");
+  expect(root.querySelector("pre")!.textContent).toBe("# Project process");
+  expect(page.getByText("/example/process")).toBeTruthy();
+  expect(page.getByText("release-check")).toBeTruthy();
+  expect(page.getByRole("region", { name: "Skipped skills" }).textContent).toContain("draft-skill · not linked yet");
+  // Folder and branch come from the same answer as the rest, not from the settings read on opening.
+  answer = { ...sourceDetail, clonePath: "/example/other", branch: "release" };
+  await act(async () => { fireEvent.click(page.getByRole("button", { name: "Refresh" })); });
+  expect(detail).toHaveBeenCalledTimes(2);
+  expect(page.getByText("/example/other").parentElement!.textContent).toBe("/example/other · branch release");
 });

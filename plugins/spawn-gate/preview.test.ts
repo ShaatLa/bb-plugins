@@ -88,7 +88,8 @@ async function setup() {
     if (method === "activeCards.inspect.v1") return { ...scope, status: "ok", limit: 6, occupied: peers.full ? 6 : 0, revision: 1, verified: true, admission: peers.full ? "full" : "available" };
     throw new Error(`unexpected ${method} ${JSON.stringify(input)}`);
   });
-  await plugin(bb);
+  // The own source links skills here, never into the plugin's folder; a fresh link needs no wait in a test.
+  await plugin(bb, { linkedDir: join(root, "linked-skills"), graceMs: -1 });
   cleanups.push(() => harness.lifecycle.dispose());
   const rpc = harness.behavior.callRpc.bind(harness.behavior);
   const set = (values: Record<string, unknown>) => rpc("settings.write", { projectId: PROJECT, values });
@@ -293,3 +294,38 @@ it("keeps the brief at the card limit and leaves no session, admission or report
   expect(f.harness.sdk.callsTo("threads.spawn")).toEqual([]);
   expect(f.calls).not.toContain("activeCards.reserve.v1");
 }, 30_000);
+
+it("shows the own source's rules as a session gets them, and its skills, without asking Project Instructions", async () => {
+  const f = await setup();
+  const git = (...args: string[]) => execFileSync("git", ["-C", f.repo, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  const origin = join(f.repo, "..", "origin.git");
+  execFileSync("git", ["init", "-q", "--bare", origin]);
+  const skill = async (name: string, description: string) => {
+    await mkdir(join(f.repo, ".bb/skills", name), { recursive: true });
+    await writeFile(join(f.repo, ".bb/skills", name, "SKILL.md"), `---\nname: ${name}\n${description}---\n\nBody.\n`);
+  };
+  await skill("release-check", "description: Check a release.\n");
+  await skill("draft-skill", "");
+  await writeFile(join(f.repo, "ROOT.md"), "# Project process\n");
+  await f.builder(f.output('"Review the change"'));
+  git("remote", "add", "origin", origin); git("push", "-q", "origin", "main");
+  for (const [key, value] of [["sourceClonePath", f.repo], ["sourceBranch", "main"], ["sourceRootFile", "ROOT.md"], ["sourceEnabled", true]] as const) {
+    await f.rpc("config.set", { projectId: PROJECT, key, value });
+  }
+  f.peers.instructions = true;
+
+  const shown = await f.preview(["--card", "EXA-1", "--role", "executor"]);
+  expect(shown.refusal).toBeNull();
+  const session = f.harness.registrations.instructionProvider!({ projectId: PROJECT, threadId: "thr_example" })!;
+  expect(session.startsWith(`${text(shown.root)}\n\nSpawn Gate requires`)).toBe(true);
+  expect(source(shown.root)).toBe(`${join(f.repo, "ROOT.md")} on branch main`);
+  expect(shown.skills).toEqual({ source: join(f.repo, ".bb/skills"), summary: "1 selected, 1 skipped",
+    text: "release-check\n\nSkipped:\ndraft-skill · invalid: description is missing or over 1,024 characters" });
+  expect(f.calls).not.toContain("source.get");
+  expect(f.calls).not.toContain("status.detail");
+
+  await f.rpc("config.set", { projectId: PROJECT, key: "sourceRootFile", value: "NOPE.md" });
+  const broken = await f.preview(["--card", "EXA-1", "--role", "executor"]);
+  expect(note(broken.root)).toBe(`The rules could not be added: ${join(f.repo, "NOPE.md")} cannot be read. The session gets this reason instead.`);
+  expect(note(broken.skills)).toBe("No project skills: the root rules problem must be fixed first.");
+});

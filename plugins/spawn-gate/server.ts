@@ -5,6 +5,7 @@ import { createActiveCardRecovery } from "./active-card-recovery";
 import { createActiveCardLedger } from "./active-card-ledger";
 import { createOperatorClose, operatorCloseGrantInput, operatorCloseGrantOutput, operatorCloseInput, operatorCloseOutput } from "./active-card-operator-close";
 import { createHash, randomBytes } from "node:crypto";
+import { isAbsolute } from "node:path";
 import { defineRpcContract, experimental_PluginRpcRefusal, type BbPluginApi, type MessageDispatchHookContext } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { invalidBranch, isBuilderBranch } from "./branch";
@@ -16,6 +17,9 @@ import { createRetention } from "./retention";
 import { createPreview, previewContract } from "./preview";
 import { createProcessSourceResolver, isProcessPath, type ProcessSource } from "./process-source";
 import { invalidRemote, isBuilderRemote } from "./remote";
+import { textConfigSchemas } from "./config-fields";
+import { DEFAULT_SKILLS_DIR, sourceOf, type ProjectConfig } from "./rules-core";
+import { createRulesSource, sourceContract, sourceResult, type RulesEnv } from "./rules-source";
 import { briefInput, createStart, machineSetting, readProcessInstructions, startInput, startOutput, startV2, startV2Input, startV2Output } from "./start";
 import { hasAllowlist, modelRefusal, modelTiers, splitTarget, tierValue, type ModelTiers } from "./tiers";
 import { createStaffing } from "./staffing";
@@ -25,6 +29,8 @@ import { createTierStart, tierStartInput, tierStartOutput } from "./tier-start";
 
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
 const admission = /^agent-admission v1 token=([a-f0-9]{64})$/;
+const sourceFields = textConfigSchemas(isAbsolute, path => !isAbsolute(path));
+const unset = z.literal("");
 const projectValues = z.object({
   enabled: z.boolean(), method: z.enum(["script", "instruction", "card"]), instruction: z.string().max(20_000),
   instructionFile: z.string().max(500).refine(path => !path || isProcessPath(path), "Use a file path relative to the process clone"),
@@ -35,6 +41,8 @@ const projectValues = z.object({
   planPartExperimentRole: z.union([roleName, z.literal("")]),
   ttlMinutes: z.number().int().min(1).max(60), modelTiers,
   catalogManagerThreadId: z.string().regex(/^(?:thr_[a-z0-9]+)?$/).optional(),
+  sourceEnabled: z.boolean(), sourceClonePath: z.union([unset, sourceFields.clonePath]), sourceBranch: z.union([unset, sourceFields.branch]),
+  sourceRootFile: z.union([unset, sourceFields.rootFile]), sourceSkillsDir: z.union([unset, sourceFields.skillsDir]), sourceAllowSync: z.boolean(),
 }).strict();
 type ProjectValues = z.infer<typeof projectValues>;
 const writableProjectValues = projectValues.omit({ catalogManagerThreadId: true }).partial().strict();
@@ -46,6 +54,8 @@ const configSetInput = z.union([z.discriminatedUnion("key", [
   fieldInput("enabled"), fieldInput("method"), fieldInput("instruction"), fieldInput("script"),
   fieldInput("instructionFile"), fieldInput("templateFile"), fieldInput("planPartExperimentRole"),
   fieldInput("remote"), fieldInput("branch"), fieldInput("machine"), fieldInput("ttlMinutes"),
+  fieldInput("sourceEnabled"), fieldInput("sourceClonePath"), fieldInput("sourceBranch"), fieldInput("sourceRootFile"),
+  fieldInput("sourceSkillsDir"), fieldInput("sourceAllowSync"),
 ]), z.object({
   projectId: z.string(), key: z.string().regex(/^modelTiers\.[a-z][a-z0-9-]{0,31}$/, "Use modelTiers.<tier>, for example modelTiers.example"),
   value: z.union([tierValue, z.literal("")]),
@@ -64,6 +74,7 @@ export const rpcContract = defineRpcContract({
   "start.v2": { experimental_description: "Run the project builder and return a launch result or a confirmed pre-mint refusal.", input: startV2Input, output: startV2Output },
   ...reportContract,
   ...previewContract,
+  ...sourceContract,
   mint: {
     experimental_description: 'After following the configured workflow, mint one admission for the same project, parent and exact brief, e.g. {"projectId":"proj_example","parentThreadId":"thr_example","brief":"Review the proposed change."}. Submit the returned prompt verbatim once. In Script and Card mode, start handles minting.',
     input: z.object({ projectId: z.string().regex(/^proj_[a-z0-9]+$/), parentThreadId: z.string().regex(/^thr_[a-z0-9]+$/), brief: briefInput }).strict(),
@@ -71,11 +82,22 @@ export const rpcContract = defineRpcContract({
   },
 });
 
-export default async function plugin(bb: BbPluginApi) {
+export default async function plugin(bb: BbPluginApi, env: RulesEnv = {}) {
   let config = await bb.storage.kv.get<Record<string, string | number | boolean>>("project-settings-v1") ?? {};
   // Writes validate the map, so only a hand-edited store can fail to parse; the rule is then off for that project.
   const storedTiers = (raw: unknown): ModelTiers => { try { return modelTiers.parse(JSON.parse(String(raw ?? "{}"))); } catch { return {}; } };
-  const resolveSource = createProcessSourceResolver(bb);
+  const sourceConfig = (projectId: string, from = config): ProjectConfig => {
+    const text = (key: string) => String(from[`${key}_${projectId}`] ?? "") || undefined;
+    return {
+      clonePath: text("sourceClonePath"), branch: text("sourceBranch"), rootFile: text("sourceRootFile"), skillsDir: text("sourceSkillsDir"),
+      enabled: from[`sourceEnabled_${projectId}`] === true, allowSync: from[`sourceAllowSync_${projectId}`] === true,
+    };
+  };
+  const ownRules = createRulesSource(bb, {
+    projects: () => Object.keys(config).flatMap(key => key.startsWith("sourceEnabled_") ? [key.slice("sourceEnabled_".length)] : []),
+    config: projectId => sourceConfig(projectId),
+  }, env);
+  const resolveSource = createProcessSourceResolver(bb, ownRules);
   const methodOf = (value: unknown): "script" | "instruction" | "card" => value === "script" || value === "card" ? value : "instruction";
   const policy = (projectId: string) => ({
     enabled: config[`enabled_${projectId}`] === true,
@@ -93,7 +115,12 @@ export default async function plugin(bb: BbPluginApi) {
     ...(typeof config[`catalogManagerThreadId_${projectId}`] === "string"
       ? { catalogManagerThreadId: config[`catalogManagerThreadId_${projectId}`] as string } : {}),
   });
-  const view = (projectId: string) => { const { ttl, ...values } = policy(projectId); return { ...values, ttlMinutes: ttl / 60_000 }; };
+  const view = (projectId: string) => {
+    const { ttl, ...values } = policy(projectId), source = sourceConfig(projectId);
+    return { ...values, ttlMinutes: ttl / 60_000, sourceEnabled: source.enabled === true,
+      sourceClonePath: source.clonePath ?? "", sourceBranch: source.branch ?? "", sourceRootFile: source.rootFile ?? "",
+      sourceSkillsDir: source.skillsDir ?? DEFAULT_SKILLS_DIR, sourceAllowSync: source.allowSync === true };
+  };
   let writes = Promise.resolve();
   const launchInstructions = (rules: ReturnType<typeof policy>, projectId: string, parentThreadId: string | null) => {
     const parent = parentThreadId ?? "<parent-thread-id>";
@@ -115,7 +142,14 @@ ${launchInstructions(rules, projectId, threadId)}${hasAllowlist(rules.modelTiers
 Name a model tier (${tiers.join(", ")}), never a model ID: Spawn Gate starts the tier's current model and refuses other model IDs.` : ""}
 Use the configured workflow. Changing gate settings to get a child started changes the policy for every start in the project.`;
   };
-  bb.agents.contributeInstructions(({ projectId, threadId }) => spawnInstructions(projectId, threadId));
+  // bb keeps one instruction provider per plugin and cuts its text at 32,768 characters, so the root goes first.
+  bb.agents.contributeInstructions(({ projectId, threadId }) => {
+    const parts = [() => ownRules.instructions(projectId), () => spawnInstructions(projectId, threadId)].flatMap(part => {
+      try { return part() ?? []; }
+      catch (error) { bb.log.warn(`Project ${projectId}: ${error instanceof Error ? error.message : error}`); return []; }
+    });
+    return parts.length ? parts.join("\n\n") : null;
+  });
   const db = bb.storage.database();
   db.exec(`CREATE TABLE IF NOT EXISTS admissions (thread TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS tokens (digest TEXT PRIMARY KEY, project TEXT NOT NULL, parent TEXT NOT NULL, brief TEXT NOT NULL, expires INTEGER NOT NULL);
@@ -249,8 +283,19 @@ Use the configured workflow. Changing gate settings to get a child started chang
       for (const [key, value] of Object.entries(values)) {
         next[`${key === "ttlMinutes" ? "ttl" : key}_${projectId}`] = key === "modelTiers" ? JSON.stringify(value) : value as string | number | boolean;
       }
+      const sourceKeys = Object.keys(values).filter(key => key.startsWith("source"));
+      const previous = sourceConfig(projectId), proposed = sourceConfig(projectId, next);
+      if (sourceKeys.length && proposed.enabled) {
+        if (!sourceOf(proposed)) throw new Error("Set sourceClonePath, sourceBranch and sourceRootFile before turning sourceEnabled on; they cannot be emptied while it is on");
+        const clashes = previous.enabled ? null : ownRules.clashes(projectId, proposed);
+        if (clashes?.size) throw new Error("Not enabled: skills also in another enabled project: " + [...clashes].map(([n, p]) => `${n} (${p})`).join(", "));
+      }
       await bb.storage.kv.set("project-settings-v1", next);
       config = next;
+      if (sourceKeys.length) {
+        for (const key of sourceKeys) bb.log.info(`Project ${projectId}: ${key} set to ${JSON.stringify(values[key as keyof WritableProjectValues])}`);
+        ownRules.changed(projectId, previous);
+      }
       return view(projectId);
     });
     writes = write.then(() => {}, () => {});
@@ -276,7 +321,26 @@ Use the configured workflow. Changing gate settings to get a child started chang
     return { [key]: values[key] };
   };
   const start = createStart(bb, mint, policy, revoke, metrics, enrollment.resolve, undefined, ledger);
-  bb.agents.configure(() => ({ skills: ["spawn-gate"], tools: [] }));
+  await ownRules.load();
+  bb.agents.configure(({ project }) => ({ skills: ["spawn-gate", ...ownRules.skills(project.id)], tools: [] }));
+  /** `source.get`: the own source when it is on, else Project Instructions' answer as it is. */
+  const getSource = (input: { projectId: string; sync?: boolean }, signal?: AbortSignal) => {
+    if (ownRules.enabled(input.projectId)) return ownRules.get(input);
+    const deadline = AbortSignal.timeout(input.sync ? 60_000 : 12_000);
+    return bb.sdk.plugins.callRpc({ pluginId: "project-instructions", method: "source.get",
+      input: { projectId: input.projectId, ...(input.sync === undefined ? {} : { sync: input.sync }) },
+      outputSchema: sourceResult, signal: signal ? AbortSignal.any([signal, deadline]) : deadline });
+  };
+  const sourceDetail = async (projectId: string, signal: AbortSignal) => {
+    await requireProject(projectId);
+    if (ownRules.enabled(projectId)) return { supplier: "own" as const, detail: ownRules.detail(projectId).detail };
+    const probe = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
+    const { plugins } = await bb.sdk.plugins.list({ signal: probe });
+    if (!plugins.some(plugin => plugin.id === "project-instructions" && plugin.enabled)) return { supplier: "none" as const, detail: null };
+    const outputSchema = z.object({ enabled: z.boolean() });
+    const status = outputSchema.parse(await bb.sdk.plugins.callRpc({ pluginId: "project-instructions", method: "status.detail", input: { projectId }, outputSchema, signal: probe }));
+    return { supplier: status.enabled ? "project-instructions" as const : "none" as const, detail: null };
+  };
   // A prior activation can have persisted admission without claiming dispatch.
   // This compare-and-set fences that attempt even if another process is still preparing it.
   for (const row of ledger.preDispatch()) ledger.transition(row.localId, row.phase, "no_start");
@@ -338,8 +402,8 @@ Use the configured workflow. Changing gate settings to get a child started chang
   bb.onDispose(() => { recoveryStop.abort(); clearInterval(recoveryTimer); });
   void recoverOutstanding().catch(() => undefined);
   createRetention(bb, db, expireTokens, metrics.invalidateReports).schedule();
-  registerGateCli(bb, { start, report: metrics.report, configGet, configSet, readInstructions });
-  const briefPreview = createPreview(bb, start, policy, spawnInstructions);
+  registerGateCli(bb, { start, report: metrics.report, configGet, configSet, readInstructions, checkSource: ownRules.report, getSource });
+  const briefPreview = createPreview(bb, start, policy, spawnInstructions, ownRules);
   bb.rpc.register(rpcContract, {
     async "settings.read"() {
       return { projects: (await bb.sdk.projects.list()).map(project => ({ id: project.id, name: project.name, values: view(project.id) })) };
@@ -347,6 +411,8 @@ Use the configured workflow. Changing gate settings to get a child started chang
     "settings.write": ({ projectId, values }) => writeProject(projectId, values),
     "config.get": configGet,
     "config.set": configSet,
+    "source.get": (input, context) => getSource(input, context.experimental_signal),
+    "source.detail": ({ projectId }, context) => sourceDetail(projectId, context.experimental_signal),
     "preview.options": ({ projectId }, context) => briefPreview.options(projectId, context.experimental_signal),
     preview: (input, context) => briefPreview.preview(input, context.experimental_signal),
     "tiers.start.v1": (input, context) => createTierStart(bb, policy)(input, context.experimental_signal),

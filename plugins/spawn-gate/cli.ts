@@ -4,6 +4,7 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { createMetrics } from "./metrics";
 import { roleName } from "./card";
 import { findSessionsByRole } from "./session-roles";
+import { checkText, sourceText, type RulesSource } from "./rules-source";
 import { builderEnvironment, type createStart } from "./start";
 import { cardKey, readCard, showWorkBoardCard } from "./work-board";
 
@@ -12,17 +13,21 @@ function oneSelection(flag: string, values?: string[]) {
   return values?.[0];
 }
 
-export function registerGateCli(bb: BbPluginApi, { start, report, configGet, configSet, readInstructions }: {
+export function registerGateCli(bb: BbPluginApi, { start, report, configGet, configSet, readInstructions, checkSource, getSource }: {
   start: ReturnType<typeof createStart>;
   report: Awaited<ReturnType<typeof createMetrics>>["report"];
   configGet: (input: unknown) => Promise<unknown>;
   configSet: (input: unknown) => Promise<unknown>;
   readInstructions: (projectId: string, signal?: AbortSignal) => Promise<{ instruction: string; sourceBranch?: string; sourceCommit?: string }>;
+  checkSource: (projectId: string) => ReturnType<RulesSource["report"]>;
+  getSource: (input: { projectId: string; sync?: boolean }, signal?: AbortSignal) => ReturnType<RulesSource["get"]>;
 }) {
   const usage = "bb agent-spawn-gate start [--project <id>] [--parent-thread <id>] [--machine <id-or-name>] [--requires-heavy-lease] [--dry-run] -- <builder args...>";
   const sessionsUsage = "bb agent-spawn-gate sessions [--project <id>] --card <key> --role <role>";
   const reportUsage = "bb agent-spawn-gate report [--project <id>] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--events] [--json]";
   const instructionsUsage = "bb agent-spawn-gate instructions [--project <id>] [--json]";
+  const checkUsage = "bb agent-spawn-gate check [--project <id>] [--json]";
+  const sourceUsage = "bb agent-spawn-gate source [--project <id>] [--sync] [--json]";
   const configUsage = [
     "bb agent-spawn-gate config get [<key>] [--project <id>]",
     "bb agent-spawn-gate config set <key> <value> [--project <id>]",
@@ -42,10 +47,12 @@ export function registerGateCli(bb: BbPluginApi, { start, report, configGet, con
       "Example: bb agent-spawn-gate report --project proj_example --from 2025-01-01 --to 2025-01-07 --events",
     ].join("\n"),
     instructions: [instructionsUsage, "Read current launch instructions for an Instruction-mode project."].join("\n"),
+    check: [checkUsage, "Show the state of the project's own rules source, the skills selectable now and each skipped skill with its reason. Works before sourceEnabled is on."].join("\n"),
+    source: [sourceUsage, "Show the launch source that source.get returns: clone, branch, verified origin tip and state. --sync first fast-forwards a clean clone that is behind (needs sourceAllowSync). With sourceEnabled off, Project Instructions answers."].join("\n"),
     config: [
       configUsage,
       "Omitting --project uses the current project. Pass it once. Read or change one field at a time.",
-      "Fields: planPartExperimentRole (exact Card-mode executor role, empty to disable), enabled (true|false), method (script|instruction|card), script (repository-relative path), templateFile (clone-relative brief template for card mode), remote (HTTPS or SSH Git remote, empty to use the project remote), branch (Git branch name, empty to use the remote default), instruction (legacy text), instructionFile (clone-relative path with Project Instructions), ttlMinutes (integer 1–60), modelTiers.<tier> (<providerId>/<modelId> or JSON array of targets listed by bb provider models, empty to remove; read all with config get modelTiers).",
+      "Fields: planPartExperimentRole (exact Card-mode executor role, empty to disable), enabled (true|false), method (script|instruction|card), script (repository-relative path), templateFile (clone-relative brief template for card mode), remote (HTTPS or SSH Git remote, empty to use the project remote), branch (Git branch name, empty to use the remote default), instruction (legacy text), instructionFile (clone-relative path with a rules source), ttlMinutes (integer 1–60), sourceEnabled (true|false, Spawn Gate supplies root rules, skills and launch source itself), sourceClonePath (absolute path of a local Git clone), sourceBranch, sourceRootFile (clone-relative, at most 4,096 characters), sourceSkillsDir (clone-relative, default .bb/skills), sourceAllowSync (true|false), modelTiers.<tier> (<providerId>/<modelId> or JSON array of targets listed by bb provider models, empty to remove; read all with config get modelTiers).",
       "Field machine accepts an enrolled machine ID or an unambiguous name. Set it to an empty string to restore normal placement.",
       "Example: bb agent-spawn-gate config set ttlMinutes 15 --project proj_example",
     ].join("\n"),
@@ -56,6 +63,8 @@ export function registerGateCli(bb: BbPluginApi, { start, report, configGet, con
       { name: "sessions", summary: "Find Work Board card sessions by attachment role", usage: sessionsUsage },
       { name: "report", summary: "Report gate activity over an inclusive UTC date window", usage: reportUsage },
       { name: "instructions", summary: "Read the current launch instructions", usage: instructionsUsage },
+      { name: "check", summary: "Check the project's own rules source", usage: checkUsage },
+      { name: "source", summary: "Show the launch source", usage: sourceUsage },
       { name: "config", summary: "Read or change per-project settings", usage: configUsage },
     ],
     async run(argv, ctx) {
@@ -64,8 +73,8 @@ export function registerGateCli(bb: BbPluginApi, { start, report, configGet, con
         const options = argv.slice(1, separator < 0 ? undefined : separator);
         if (!argv.length || argv[0] === "--help" || options.includes("--help")) {
           const command = argv[0];
-          const stdout = command === "start" || command === "sessions" || command === "report" || command === "config" || command === "instructions"
-            ? help[command] : [usage, sessionsUsage, reportUsage, instructionsUsage, configUsage].join("\n");
+          const stdout = command && Object.hasOwn(help, command)
+            ? help[command as keyof typeof help] : [usage, sessionsUsage, reportUsage, instructionsUsage, checkUsage, sourceUsage, configUsage].join("\n");
           return { exitCode: 0, stdout };
         }
         if (argv[0] === "instructions") {
@@ -76,6 +85,19 @@ export function registerGateCli(bb: BbPluginApi, { start, report, configGet, con
           if (!projectId) throw new Error("Supply --project when no bb project context is available");
           const result = await readInstructions(projectId, ctx.signal);
           return { exitCode: 0, stdout: values.json ? JSON.stringify(result) : result.instruction };
+        }
+        if (argv[0] === "check" || argv[0] === "source") {
+          const { values } = parseArgs({ args: argv.slice(1), options: {
+            project: { type: "string", multiple: true }, json: { type: "boolean" }, ...(argv[0] === "source" ? { sync: { type: "boolean" as const } } : {}),
+          } });
+          const projectId = oneSelection("--project", values.project) ?? ctx.projectId;
+          if (!projectId) throw new Error("Supply --project when no bb project context is available");
+          if (argv[0] === "check") {
+            const result = checkSource(projectId);
+            return { exitCode: 0, stdout: values.json ? JSON.stringify(result) : checkText(result) };
+          }
+          const result = await getSource({ projectId, sync: "sync" in values && values.sync === true }, ctx.signal);
+          return { exitCode: 0, stdout: values.json ? JSON.stringify(result) : sourceText(result) };
         }
         if (argv[0] === "sessions") {
           const { values } = parseArgs({ args: argv.slice(1), options: {
@@ -109,9 +131,10 @@ export function registerGateCli(bb: BbPluginApi, { start, report, configGet, con
             return { exitCode: 0, stdout: JSON.stringify(await configGet({ projectId, key })) };
           }
           if (action === "set" && positionals.length === 3) {
-            if (key === "enabled" && rawValue !== "true" && rawValue !== "false") throw new Error("Set enabled to true or false");
+            const flag = key === "enabled" || key === "sourceEnabled" || key === "sourceAllowSync";
+            if (flag && rawValue !== "true" && rawValue !== "false") throw new Error(`Set ${key} to true or false`);
             if (key === "ttlMinutes" && !/^(?:[1-9]|[1-5][0-9]|60)$/.test(rawValue)) throw new Error("Set ttlMinutes to a whole number from 1 to 60");
-            const value = key === "enabled" ? rawValue === "true" : key === "ttlMinutes" ? Number(rawValue) : key.startsWith("modelTiers.") && rawValue.trimStart().startsWith("[") ? JSON.parse(rawValue) : rawValue;
+            const value = flag ? rawValue === "true" : key === "ttlMinutes" ? Number(rawValue) : key.startsWith("modelTiers.") && rawValue.trimStart().startsWith("[") ? JSON.parse(rawValue) : rawValue;
             return { exitCode: 0, stdout: JSON.stringify(await configSet({ projectId, key, value })) };
           }
           throw new Error(configUsage);

@@ -169,13 +169,13 @@ export async function isExactText(source: ProcessSource, path: string, text: str
 }
 
 export async function readProcessInstructions(source: ProcessSource, path: string, signal = new AbortController().signal, field = "instructionFile") {
-  if (!isProcessPath(path)) throw new Error(`Set ${field} to a file relative to the Project Instructions clone.`);
+  if (!isProcessPath(path)) throw new Error(`Set ${field} to a file relative to the rules source clone.`);
   let text: string;
   try {
     text = await readProcessBlob(source, path, signal);
   } catch {
     signal.throwIfAborted();
-    throw new Error(`Publish ${field} as a regular file on the Project Instructions branch ${source.branch}, then update the process checkout.`);
+    throw new Error(`Publish ${field} as a regular file on the rules source branch ${source.branch}, then update the process checkout.`);
   }
   if (!text.trim() || text.includes("\u0000") || text.length > 20_000) throw new Error(`Set ${field} to a nonempty text file with at most 20,000 characters.`);
   return text;
@@ -295,7 +295,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         if (preview && request.args.some(arg => arg === "--brief-file" || arg.startsWith("--brief-file="))) {
           throw new StartRefusal("preview_brief_file", "The preview does not read --brief-file in Card mode. Remove it from the arguments.");
         }
-        if (!source || !rules.templateFile) throw new StartRefusal("invalid_builder_config", "Card mode reads templateFile from the Project Instructions clone. Enable Project Instructions for this project and set templateFile.");
+        if (!source || !rules.templateFile) throw new StartRefusal("invalid_builder_config", "Card mode reads templateFile from the rules source clone. Turn on a rules source for this project and set templateFile.");
         if (!Object.keys(rules.modelTiers).length) throw new StartRefusal("invalid_builder_config", "Card mode needs model tiers. Set them with bb agent-spawn-gate config set modelTiers.<tier> <providerId>/<modelId>.");
         sourceBranch = source.branch;
         sourceCommit = source.commit;
@@ -352,7 +352,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
           const card = readCard(await showWorkBoardCard(env, selectors.key, signal), selectors.key, request.projectId);
           await checkCard(card, selectors.role, env, true);
         }
-        if (source && !isProcessPath(rules.script)) throw new StartRefusal("invalid_builder_config", "Set script to a file relative to the Project Instructions clone.");
+        if (source && !isProcessPath(rules.script)) throw new StartRefusal("invalid_builder_config", "Set script to a file relative to the rules source clone.");
         if (!source && !isBuilderRemote(rules.remote)) throw new StartRefusal("invalid_builder_config", invalidRemote);
         if (!source && !isBuilderBranch(rules.branch)) throw new StartRefusal("invalid_builder_config", invalidBranch);
         const remote = source?.clonePath ?? (rules.remote || project.gitRemoteUrl);
@@ -379,10 +379,10 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         } catch (error) {
           signal.throwIfAborted();
           if (!source) throw error;
-          throw new StartRefusal("builder_unavailable", `Could not load the verified Project Instructions commit ${source.commit} from the local clone. Restore the process checkout and retry.`);
+          throw new StartRefusal("builder_unavailable", `Could not load the verified rules source commit ${source.commit} from the local clone. Restore the process checkout and retry.`);
         }
         sourceCommit = (await git(["rev-parse", "FETCH_HEAD"])).trim();
-        if (source && sourceCommit !== source.commit) throw new StartRefusal("builder_unavailable", "The fetched commit differs from the verified Project Instructions commit. Refresh the process checkout and retry.");
+        if (source && sourceCommit !== source.commit) throw new StartRefusal("builder_unavailable", "The fetched commit differs from the verified rules source commit. Refresh the process checkout and retry.");
         await git(["checkout", "--force", "--detach", sourceCommit]);
         await git(["clean", "-ffdx"]);
         const candidate = join(root, rules.script), lexical = relative(root, candidate);
@@ -393,7 +393,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         });
         const inside = relative(await realpath(root), script);
         if (isAbsolute(rules.script) || inside === ".." || inside.startsWith("../") || isAbsolute(inside)) throw new StartRefusal("invalid_builder_config", "Set a repository-relative launch script inside the checkout");
-        if (source && !isProcessPath(inside)) throw new StartRefusal("invalid_builder_config", "Set script to a tracked file inside the Project Instructions checkout.");
+        if (source && !isProcessPath(inside)) throw new StartRefusal("invalid_builder_config", "Set script to a tracked file inside the rules source checkout.");
         reason = "builder_error";
         const env = {
           ...await builderEnvironment(), BB_PROJECT_ID: request.projectId, BB_THREAD_ID: request.parentThreadId,

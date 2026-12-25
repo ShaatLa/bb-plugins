@@ -56,7 +56,7 @@ function CardField({ value, cards, onChange }: { value: string; cards: PreviewOp
   </div>;
 }
 
-function ResultPart({ title, part, open }: { title: string; part: Part; open?: boolean }) {
+export function ResultPart({ title, part, open }: { title: string; part: Part; open?: boolean }) {
   if ("note" in part) return <section aria-label={title} className="rounded-lg border border-border px-3.5 py-2.5">
     <h3 className="text-sm font-medium">{title}</h3>
     <p className="mt-0.5 break-words text-xs text-muted-foreground">{part.note}</p>
@@ -65,7 +65,7 @@ function ResultPart({ title, part, open }: { title: string; part: Part; open?: b
     <details className="group rounded-lg border border-border bg-card" open={open}>
       <summary className="grid cursor-pointer list-none grid-cols-[1fr_auto_auto] items-center gap-x-3 gap-y-0.5 px-3.5 py-2.5 [&::-webkit-details-marker]:hidden">
         <h3 className="text-sm font-medium">{title}</h3>
-        <span className="text-xs tabular-nums text-muted-foreground">{part.text.length.toLocaleString("en-US")} characters</span>
+        <span className="text-xs tabular-nums text-muted-foreground">{part.summary ?? `${part.text.length.toLocaleString("en-US")} characters`}</span>
         <Icon name="ChevronRight" className="size-4 text-muted-foreground group-open:rotate-90" />
         <span className="col-span-full break-words text-xs text-muted-foreground">{part.source}</span>
       </summary>
@@ -172,6 +172,7 @@ export function BriefPreview({ projectId, method, tiers }: { projectId: string; 
         </div>}
         {result.parent && <p className="break-words text-xs text-muted-foreground">Parent: {result.parent}</p>}
         <ResultPart title="Project root rules" part={result.root} />
+        <ResultPart title="Project skills" part={result.skills} />
         <ResultPart title="Role file" part={result.roleFile} />
         <ResultPart title="Brief" part={result.brief} open />
         <ResultPart title="Spawn Gate instructions" part={result.gate} />

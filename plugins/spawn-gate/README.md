@@ -30,11 +30,14 @@ the dropdown. Every project offers the same settings:
 - **Execution machine:** optional machine ID or name for child sessions.
   Leave it blank to keep normal placement.
 - **Launch script:** repository-relative path, shown in Script mode.
-- **Launch instruction file:** clone-relative path in Instruction mode when
-  Project Instructions is enabled.
-- **Launch instructions:** typed text for Instruction mode in other projects.
+- **Launch instruction file:** path inside the rules source, in Instruction mode.
+- **Launch instructions:** typed text for Instruction mode without a rules source.
 - **Admission lifetime:** 1–60 minutes to use a newly minted token. It does not
   limit the session's duration.
+
+With a rules source, the builder repository and branch are hidden. Without one,
+the instruction file is hidden. The page also has the settings of Spawn Gate's
+own [rules source](#project-rules-and-skills).
 
 Valid edits save automatically, in order, without disabling or remounting the
 controls. Invalid fields remain editable until corrected. Errors are shown in
@@ -49,28 +52,67 @@ Refusals also show how to use the selected workflow. In Script mode, start
 executes the configured builder from the selected source. In Instruction mode,
 read the current text with `bb agent-spawn-gate instructions` before minting.
 
-## Shared project process source
+## Project rules and skills
 
-When Project Instructions is enabled for the project, Spawn Gate resolves its
-server-local process clone through `source.get`. In Script mode, set `script`
-relative to that clone. In Instruction mode, set `instructionFile` relative to
-the clone. For example:
+A project can have one rules source: a local Git clone with a root file of at
+most 4,096 characters and a skills folder. Every new session of the project gets
+the root file in its instructions and the valid skills as native skills, also
+when the gate is off and for sessions that a person opened.
+
+Spawn Gate takes the source from the Project Instructions plugin unless its own
+is on for the project (`sourceEnabled`, off by default):
+
+| Key | Meaning |
+| --- | --- |
+| `sourceEnabled` | Spawn Gate supplies root rules, skills and launch source itself |
+| `sourceClonePath` | Absolute path of a local Git clone |
+| `sourceBranch` | The branch the clone must be on; a detached clone at or behind `origin/<branch>` also counts |
+| `sourceRootFile` | Root file, relative to the clone |
+| `sourceSkillsDir` | Skills folder, relative to the clone; default `.bb/skills` |
+| `sourceAllowSync` | Let a launch fast-forward a clean clone that is behind; default `false` |
+
+Set them on the Spawn Gate page under **Project settings**, or one at a time with
+`bb agent-spawn-gate config set <key> <value> --project <id>`. Turning the source
+on needs the clone path, branch and root file, and is refused when a skill name
+is also in another enabled project.
 
 ```sh
-bb agent-spawn-gate config set instructionFile docs/launch.md --project proj_example
-bb agent-spawn-gate instructions --project proj_example
+bb agent-spawn-gate check --project proj_example
+bb agent-spawn-gate source --project proj_example --sync
 ```
 
-Spawn Gate uses the exact commit verified by Project Instructions. Start
-(including dry-run) and mint request on-demand sync. With Project Instructions
-`allowSync` enabled, it can fast-forward a clean clone that is behind origin.
-Stop the clone's external updater before enabling `allowSync`. While it is off,
-keep the existing updater running. The gate refuses stale, missing, wrong-branch,
-dirty or unverifiable enabled clones. The `instructions` command reads only. To
-refresh a stale Instruction source on demand when `allowSync` is enabled, run
-`bb project-instructions source --project proj_example --sync` before reading it.
-A disabled or unconfigured project continues using its existing `remote` and
-`branch` or its typed `instruction`.
+`check` shows the root status, the skills a new session would get and each
+skipped skill with its reason; it works before the source is on. `source` (RPC
+`source.get`) shows the launch source: clone, branch, HEAD, the origin tip read
+live and a state. With the own source off, Project Instructions answers it.
+
+The root is added only when the clone is on the branch and the file is within
+the cap; otherwise the session gets one line with the reason and no project
+skill. Nothing is cut. A skill that changed in the last 10 seconds waits for a
+later session. The names `project-instructions` and `spawn-gate` are reserved. A
+skill name in two enabled projects is offered to neither.
+
+For launches, Spawn Gate uses the exact commit the source verified. In Script
+mode `script` is relative to the clone, and in Instruction mode
+`instructionFile` is. Start (including dry-run) and mint request on-demand sync.
+Stop the clone's other updaters before enabling `sourceAllowSync`: the clone may
+have only one writer. The gate refuses stale, missing, wrong-branch, dirty or
+unverifiable sources. The `instructions` command reads only. A project without a
+source uses its `remote` and `branch` or its typed `instruction`.
+
+### Switching from Project Instructions
+
+1. With `sourceEnabled` off, set the path, branch, root file and skills folder.
+   `check` must show the root; valid skills say "not linked yet".
+2. Run `bb project-instructions source --project <id> --sync`, then set
+   `sourceEnabled true` here and `enabled false` in Project Instructions for that
+   project, one right after the other. Do not disable the Project Instructions
+   plugin: it still answers for other projects.
+3. After 60 seconds set `sourceAllowSync true`.
+
+To go back: `sourceAllowSync false` and Project Instructions `allowSync false`;
+Project Instructions `enabled true`, then `sourceEnabled false`; after 60 seconds
+Project Instructions `allowSync true`.
 
 ## Settings RPC
 
@@ -89,8 +131,13 @@ bb plugin rpc call spawn-gate settings.write --input-file settings.json --json
 `settings.write` takes `{projectId,values}`, where values is a partial object
 with `enabled`, `method` (`script|instruction|card`), `instruction`, `templateFile`, `script`,
 `remote`, `branch`, `machine`,
-`ttlMinutes` and `modelTiers` (the whole map). It returns the saved project's complete values. Writes are
+`ttlMinutes`, the six `source*` keys and `modelTiers` (the whole map). It returns the saved project's complete values. Writes are
 serialized to preserve simultaneous project updates.
+
+`source.get` takes `{projectId,sync?}` and returns the launch source that
+Project Instructions' method of the same name returns. `source.detail` takes
+`{projectId}` and returns `{supplier,detail}`: who supplies the rules (`own`,
+`project-instructions` or `none`) and, for the own source, its local state.
 
 Example settings.json (use an existing bb project ID):
 
@@ -184,7 +231,7 @@ in Work Board. See the [start contract](START-CONTRACT.md#work-board-session-rol
 
 Card mode replaces a project builder script. Spawn Gate itself builds the
 launch from a Work Board card, the project's model tiers and one Markdown
-template in the Project Instructions clone. The template's JSON front matter
+template in the rules source. The template's JSON front matter
 holds the project's rules (title, role file, worktree roles, allowed tiers,
 above-default tiers, provider limits, task patterns, required card sections
 ), and its body is the brief with fixed placeholders.
@@ -364,8 +411,8 @@ Earlier counts are preserved without reconstructing missing events.
 ## Brief preview
 
 The **Spawn Gate** page shows what a new session would start with before anything
-is launched: the project root rules from Project Instructions, the role file
-that a Card brief names, the brief itself and the lines Spawn Gate adds to the
+is launched: the project root rules, the project skills with the reasons of the
+skipped ones, the role file that a Card brief names, the brief itself and the lines Spawn Gate adds to the
 session's instructions, each with its source and size. Pick a card and a role;
 a custom builder also takes its argv, one argument per line. The brief is the one
 a dry run builds with the same parent and arguments. A preview mints no
