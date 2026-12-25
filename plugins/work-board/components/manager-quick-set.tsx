@@ -1,4 +1,6 @@
 import { useState } from "react";
+import { HugeiconsIcon } from "@hugeicons/react";
+import Refresh04Icon from "@hugeicons/core-free-icons/Refresh04Icon";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
@@ -81,7 +83,7 @@ export function ManagerQuickSet({ projectId, className }: { projectId: string; c
           <span className="shrink-0 whitespace-nowrap text-xs text-muted-foreground @[0px]:hidden @[480px]:inline">Manager</span>
         </span>
         <TooltipProvider delayDuration={300}><Tooltip><TooltipTrigger asChild><span className="ml-1 inline-flex shrink-0" tabIndex={disabledReason || rotatingNow ? 0 : undefined}><Button type="button" size="sm" variant="ghost" className={cn("h-6 w-6 shrink-0 p-0 text-muted-foreground", rotatingNow && "disabled:opacity-100")} aria-label="Rotate manager" disabled={busy || !!disabledReason || rotatingNow} onClick={() => setRotating(true)}>
-          <Icon name="ArrowReloadHorizontal" className={cn("size-3.5", rotatingNow && "animate-spin")} />
+          <HugeiconsIcon icon={Refresh04Icon} aria-hidden className={cn("size-3.5", rotatingNow && "animate-spin")} />
         </Button></span></TooltipTrigger><TooltipContent side="bottom">{rotationHint}</TooltipContent></Tooltip></TooltipProvider>
         {rotation?.state === "failed" ? <Popover><PopoverTrigger asChild><Button type="button" variant="ghost" size="sm" className="ml-1 h-6 min-w-3.5 max-w-[200px] shrink overflow-hidden gap-1 px-0 text-destructive" aria-label="Rotation failed"><Icon name="AlertTriangle" className="size-3.5 shrink-0" /><span className="hidden min-w-0 truncate @[1280px]:inline">Rotation failed: {rotation.reason}</span></Button></PopoverTrigger><PopoverContent className="w-80 space-y-2 text-sm"><p className="font-medium">Rotation failed</p><p>{rotation.reason}</p><p>{name || "The current session"} stays the manager.</p>{rotation.successor ? <p>Still open: <ThreadChip threadId={rotation.successor} /></p> : null}</PopoverContent></Popover> : null}
       </span>

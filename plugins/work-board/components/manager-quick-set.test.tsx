@@ -121,6 +121,33 @@ it("is disabled with a hint when the project is not linked to a BB project", asy
 });
 
 
+it("renders the circular Refresh04 icon at rest and spins the same icon during rotation", async () => {
+  const resting = await setup({ manager: "thr_example" });
+  let restPaths: string[] = [];
+  try {
+    const button = await resting.slot.findByRole("button", { name: "Rotate manager" });
+    expect(button).toHaveProperty("disabled", false);
+    const svg = button.querySelector("svg");
+    expect(svg).toBeTruthy();
+    expect(svg?.getAttribute("viewBox")).toBe("0 0 24 24");
+    expect(svg?.classList.contains("size-3.5")).toBe(true);
+    expect(button.querySelector(".animate-spin")).toBeNull();
+    expect(button.querySelector("[data-icon='ArrowReloadHorizontal']")).toBeNull();
+    restPaths = Array.from(svg!.querySelectorAll("path")).map((path) => path.getAttribute("d") ?? "");
+    expect(restPaths).toHaveLength(3);
+  } finally { await resting.dispose(); }
+
+  const active = await setup({ manager: "thr_example", activeRotation: true });
+  try {
+    const button = await active.slot.findByRole("button", { name: "Rotate manager" });
+    expect(button).toHaveProperty("disabled", true);
+    const svg = button.querySelector("svg");
+    expect(svg).toBeTruthy();
+    expect(svg?.classList.contains("animate-spin")).toBe(true);
+    expect(Array.from(svg!.querySelectorAll("path")).map((path) => path.getAttribute("d") ?? "")).toEqual(restPaths);
+  } finally { await active.dispose(); }
+});
+
 it("shows a persisted rotation as disabled and spinning on mount", async () => {
   const t = await setup({ manager: "thr_example", activeRotation: true });
   try {
