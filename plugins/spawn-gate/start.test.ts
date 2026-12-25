@@ -66,7 +66,7 @@ async function fixture(resolveSource: ResolveProcessSource = async () => null, e
   const policy = { method: "script", script: "builder.py", remote: "", branch: "", machine: "", modelTiers: {} as Record<string, string | string[]>, templateFile: "" };
   const revoke = vi.fn();
   const metrics = await createMetrics(bb, bb.storage.database());
-  const ledger = enforceActiveCards ? createActiveCardLedger(bb.storage.database(), metrics.recordStaffedSuccess) : undefined;
+  const ledger = enforceActiveCards ? createActiveCardLedger(bb.storage.database()) : undefined;
   const start = createStart(scoped, mint, () => policy, revoke, metrics, resolveSource, undefined, ledger);
   registerGateCli(scoped, { start, report: metrics.report, configGet: vi.fn(), configSet: vi.fn(), readInstructions: vi.fn(), checkSource: vi.fn(), getSource: vi.fn() });
   const request = { projectId: "proj_example", parentThreadId: "thr_parent", args: [] };
@@ -709,7 +709,7 @@ fi
 }, 90_000);
 
 it("settles an admitted lead start with the exact attached role", async () => {
-  const f = await recapFixture("script", {}, true);
+  const f = await cardFixture("script", {}, true);
   const call = vi.fn(async ({ method, input }: { method: string; input: { attemptId: string; threadId?: string } }) => {
     if (method === "config.get") return roleCatalog("lead");
     const scope = { attemptId: input.attemptId, taskId: f.card.task.id, workBoardProjectId: f.card.project.id,
@@ -1266,16 +1266,9 @@ if [ "$3" = EXA-404 ]; then printf '%s' '{"ok":false,"error":{"code":"task_not_f
   expect(brief).toContain(`marker v2 card=EXA-1 role=reader tier=terra effort=medium parent=thr_parent\n\nRole: ${join(f.repo, "docs/roles/reader.md")}\n\n## Dependencies\n- EXA-0: in_progress (not done: this work waits on it)`);
   expect(brief).not.toContain("terra-current");
 
-  Object.assign(f.policy, { planPartExperimentRole: "reader" });
   const planned = [...args, "--plan-part", "Build"];
-  expect(await f.start({ ...f.request, args: planned, dryRun: true })).toMatchObject({
-    dryRun: true, experimentArm: "B", build: { brief: expect.stringContaining("## Routing\nRead the change") },
-  });
-  expect(await f.start({ ...f.request, args: planned })).toMatchObject({ experimentArm: "B", threadId: "thr_child" });
-  expect(f.mint).toHaveBeenLastCalledWith(expect.objectContaining({
-    experiment: { arm: "B", card: "EXA-1", planPartRequested: true },
-  }));
-  expect(await f.start({ ...f.request, args })).toMatchObject({ experimentArm: "B", threadId: "thr_child" });
+  expect(await f.start({ ...f.request, args: planned })).toMatchObject({ threadId: "thr_child" });
+  expect(f.mint.mock.lastCall![0].brief).toContain("## Approved plan part");
 
   used = 96;
   expect(await f.v2({ args: planned, dryRun: true })).toMatchObject({ outcome: "success" });
@@ -1302,7 +1295,7 @@ if [ "$3" = EXA-404 ]; then printf '%s' '{"ok":false,"error":{"code":"task_not_f
   expect(await f.start({ ...f.request, args })).toMatchObject({ threadId: "thr_child" });
 });
 
-async function recapFixture(mode: "script" | "card", templateRules: Record<string, unknown> = {}, enforceActiveCards = false, cardAdmissionRequired = false, templateBody = "{task}\n") {
+async function cardFixture(mode: "script" | "card", templateRules: Record<string, unknown> = {}, enforceActiveCards = false, cardAdmissionRequired = false, templateBody = "{task}\n") {
   let source: ProcessSource | null = null;
   const f = await fixture(async () => source, enforceActiveCards);
   const card = {
@@ -1331,7 +1324,7 @@ printf '%s' '${JSON.stringify(result)}'
     f.git("add", "brief.md");
     f.git("commit", "-m", "Add launch template");
     source = { clonePath: f.repo, branch: "main", commit: f.git("rev-parse", "HEAD"), cardAdmissionRequired };
-    Object.assign(f.policy, { method: mode, templateFile: "brief.md", modelTiers: { standard: "codex/example-model" }, planPartExperimentRole: "executor" });
+    Object.assign(f.policy, { method: mode, templateFile: "brief.md", modelTiers: { standard: "codex/example-model" } });
   }
   const argsFor = (role: string, part = false) => [
     "--card=EXA-1", "--role", role,
@@ -1350,14 +1343,11 @@ it.each([
   { grants: undefined, usePlaceholder: false, missing: false, escaped: true },
 ])("reports missing role grants only for opted-in launches ($grants, $usePlaceholder, $escaped)", async ({ grants, usePlaceholder, missing, escaped }) => {
   const body = "{task}" + (usePlaceholder ? "\n\n## Grants\n{roleGrants}" : escaped ? "\n\n{{roleGrants}}" : "");
-  const f = await recapFixture("card", { roles: { executor: { grants } } }, false, false, body);
+  const f = await cardFixture("card", { roles: { executor: { grants } } }, false, false, body);
   f.harness.sdk.stub("projects.list", async () => [
     { id: f.request.projectId, name: "Example" }, { id: "proj_other", name: "Other" },
   ]);
   f.harness.sdk.stub("plugins.callRpc", async ({ method }: { method: string }) => {
-    if (method === "getTaskPlan") {
-      return { recapGate: { enabled: false, blocked: false, reason: "off", recapRevision: null, approvedRecapRevision: null } };
-    }
     if (method === "config.get") throw oldRoleCatalog();
     return { threadId: "thr_child" };
   });
@@ -1388,132 +1378,8 @@ it.each([
   expect(await f.report({ projectId: f.request.projectId })).not.toHaveProperty("roleGrantEvents");
 });
 
-const pendingRecap = {
-  enabled: true, blocked: true, reason: "recap_not_approved", recapRevision: 3, approvedRecapRevision: 2,
-};
-
-it.each(["script", "card"] as const)("checks exact Recap roles in %s mode with and without a plan part", async mode => {
-  const f = await recapFixture(mode);
-  let recapGate = pendingRecap;
-  const call = vi.fn(async ({ method }: { method: string }) => method === "config.get"
-    ? roleCatalog("executor", "designer", "qa", "planner", "critic", "scout", "executor-alt") : { plan: null, recapGate });
-  f.harness.sdk.stub("plugins.callRpc", call);
-
-  for (const [role, part, dryRun] of [
-    ["executor", false, false],
-    ["executor", true, true],
-    ["designer", true, false],
-    ["qa", false, true],
-  ] as const) {
-    expect(await f.v2({ args: f.argsFor(role, part), dryRun })).toEqual({
-      outcome: "refused", reasonCode: "recap_approval_required", retryable: false,
-      message: "EXA-1: Recap revision 3. The owner must press Approve on this Recap before starting.",
-    });
-  }
-  expect(call).toHaveBeenCalledTimes(4);
-  expect(call).toHaveBeenCalledWith(expect.objectContaining({
-    pluginId: "work-board", method: "getTaskPlan", input: { taskId: "task_a" }, signal: expect.any(AbortSignal),
-  }));
-
-  for (const role of ["planner", "critic", "scout", "executor-alt"]) {
-    expect(await f.v2({ args: f.argsFor(role), dryRun: true })).toMatchObject({ outcome: "success" });
-  }
-  expect(call.mock.calls.filter(([rpc]) => rpc.method === "getTaskPlan")).toHaveLength(4);
-  expect(f.mint).not.toHaveBeenCalled();
-  expect(f.spawn).not.toHaveBeenCalled();
-
-  for (const reason of ["approved", "fast_path", "planning_not_required", "off"]) {
-    recapGate = {
-      enabled: reason !== "off", blocked: false, reason, recapRevision: 3,
-      approvedRecapRevision: reason === "approved" ? 3 : 2,
-    };
-    expect(await f.v2({ args: f.argsFor("executor", reason === "approved"), dryRun: true })).toMatchObject({ outcome: "success" });
-  }
-});
-
-it("uses the current Recap prerequisite and refuses an unfamiliar blocked reason", async () => {
-  const f = await recapFixture("card");
-  let recapGate: Record<string, unknown> = pendingRecap;
-  f.harness.sdk.stub("plugins.callRpc", async () => ({ plan: null, recapGate }));
-  for (const [reason, revision, message] of [
-    ["plan_not_approved", null, "EXA-1: no current Recap revision. The card needs an approved plan. The owner must press Approve on the current Recap once it is ready."],
-    ["recap_refresh_required", 3, "EXA-1: Recap revision 3. Refresh the Recap after the scope change. The owner must press Approve on the refreshed Recap."],
-    ["recap_missing", null, "EXA-1: no current Recap revision. Add the current Recap. The owner must press Approve once it is available."],
-    ["recap_changes_requested", 3, "EXA-1: Recap revision 3. Address the requested changes. The owner must press Approve on the updated Recap."],
-    ["recap_not_approved", null, "EXA-1: no current Recap revision. The owner must press Approve on the current Recap once it is available."],
-    ["future_reason", 3, "EXA-1: Recap revision 3. The owner must press Approve on the current Recap once it is ready."],
-  ] as const) {
-    recapGate = { ...pendingRecap, reason, recapRevision: revision };
-    expect(await f.v2({ args: f.argsFor("executor") })).toEqual({
-      outcome: "refused", reasonCode: "recap_approval_required", retryable: false, message,
-    });
-  }
-});
-
-it("needs confirmed off or legacy config after a failed or inconsistent Recap read", async () => {
-  const f = await recapFixture("script");
-  // Diagnostic emitted by the Work Board handler predating the Recap approval setting.
-  const legacyDiagnostic = "Unknown setting requireRecapApproval; known: autoArchiveAfterDays, staleIdleMinutes, statusNotifications, archiveThreadsOnClose, archiveReviewerOnApproval, notifyManagerOnPlanScopeChange, steerReviewerVerdicts, checkReceipt, checkReadiness, doneRequiresReview, doneFromStatuses, strictPlanning, planning, attentionMode, manager, autoPause, queueMode, scheduledStartArgs, queueReminderRepeat, queueReminderIntervalMinutes, workingNotStartedMode, executorHolderRoles, prEvents, git.overlapRules, git.overlapEnabled, git.enabled, git.repositories, git.pollMinutes, git.lookbackDays, git.titleDiscovery, git.requiredChecks, git.prWaitIgnoredChecks, git.postMergeWorkflows, git.postMergeDays, checks.enabled, checks.remote, checks.branch, checks.script, checks.args, checks.intervalMinutes, checks.reminderHours, checks.snapshots";
-  let recapGate: unknown;
-  let planError: Error | undefined;
-  let config: unknown = { projectId: "tracker_example", values: { requireRecapApproval: "on" } };
-  const call = vi.fn(async ({ method, input }: { method: string; input: { key?: string } }) => {
-    if (method === "getTaskPlan") {
-      if (planError) throw planError;
-      return { plan: null, recapGate };
-    }
-    if (input.key === "sessionRoles") return roleCatalog("executor");
-    if (config instanceof Error) throw config;
-    return config;
-  });
-  f.harness.sdk.stub("plugins.callRpc", call);
-  const args = ["--card", "EXA-1", "--role=executor"];
-  const refused = {
-    outcome: "refused", reasonCode: "recap_gate_unavailable", retryable: true,
-    message: "EXA-1: Work Board could not verify Recap approval. Restore Work Board access and retry.",
-  };
-  for (const malformed of [
-    undefined,
-    { ...pendingRecap, enabled: false },
-    { ...pendingRecap, blocked: false },
-    { ...pendingRecap, reason: "approved" },
-    { ...pendingRecap, reason: "approved", blocked: false },
-    { ...pendingRecap, reason: "approved", blocked: false, recapRevision: null, approvedRecapRevision: null },
-    { ...pendingRecap, recapRevision: "3" },
-  ]) {
-    recapGate = malformed;
-    expect(await f.v2({ args })).toEqual(refused);
-  }
-  expect(call).toHaveBeenLastCalledWith(expect.objectContaining({
-    pluginId: "work-board", method: "config.get", input: { projectId: "tracker_example", key: "requireRecapApproval" },
-  }));
-
-  planError = Object.assign(new Error("Work Board method unavailable"), { code: "unknown_method" });
-  for (const unavailable of [
-    Object.assign(new Error("config method unavailable"), { code: "unknown_method" }),
-    new Error("Work Board is offline"),
-    Object.assign(new Error("Unknown setting unrelated; known: planning"), { code: "handler_error" }),
-    new Error(legacyDiagnostic),
-    { projectId: "tracker_other", values: { requireRecapApproval: "off" } },
-  ]) {
-    config = unavailable;
-    expect(await f.v2({ args })).toEqual(refused);
-  }
-  expect(f.mint).not.toHaveBeenCalled();
-  expect(f.spawn).not.toHaveBeenCalled();
-  for (const offOrLegacy of [
-    { projectId: "tracker_example", values: { requireRecapApproval: "off" } },
-    { projectId: "tracker_example", values: { requireRecapApproval: null } },
-    { projectId: "tracker_example", values: {} },
-    Object.assign(new Error(`HTTP 500: ${legacyDiagnostic}`), { code: "handler_error" }),
-  ]) {
-    config = offOrLegacy;
-    expect(await f.v2({ args, dryRun: true })).toMatchObject({ outcome: "success" });
-  }
-});
-
 it("preserves ordinary Script starts and rejects ambiguous or unverified Work Board cards", async () => {
-  const f = await recapFixture("script");
+  const f = await cardFixture("script");
   const call = vi.fn();
   f.harness.sdk.stub("plugins.callRpc", call);
   expect(await f.v2({ args: ["--role=executor"], dryRun: true })).toMatchObject({ outcome: "success" });
@@ -1540,7 +1406,7 @@ it("preserves ordinary Script starts and rejects ambiguous or unverified Work Bo
 });
 
 it.each(["script", "card"] as const)("rejects closed or unverifiable cards in %s mode before admission", async mode => {
-  const f = await recapFixture(mode);
+  const f = await cardFixture(mode);
   const call = vi.fn();
   f.harness.sdk.stub("plugins.callRpc", call);
   const args = f.argsFor("observer");
@@ -1576,7 +1442,7 @@ it.each(["script", "card"] as const)("rejects closed or unverifiable cards in %s
 });
 
 it.each(["script", "card"] as const)("refreshes card lifecycle immediately before mint in %s mode", async mode => {
-  const f = await recapFixture(mode);
+  const f = await cardFixture(mode);
   const call = vi.fn(async () => {
     await f.setCard({ ...f.card, task: { ...f.card.task, status: "done" } });
     return roleCatalog("observer");
@@ -1591,7 +1457,7 @@ it.each(["script", "card"] as const)("refreshes card lifecycle immediately befor
 });
 
 it.each(["script", "card"] as const)("validates the catalog and attaches the started %s session with its exact role", async mode => {
-  const f = await recapFixture(mode);
+  const f = await cardFixture(mode);
   let config: unknown = roleCatalog("lead", "observer");
   const call = vi.fn(async ({ method, input }: { method: string; input: { threadId?: string } }) => {
     if (method === "taskThreadsAttach") {
@@ -1640,7 +1506,7 @@ it.each(["script", "card"] as const)("validates the catalog and attaches the sta
 });
 
 it.each(["failed write", "wrong reply", "caller cancelled"] as const)("returns the existing child for a role attachment with %s", async failure => {
-  const f = await recapFixture("script");
+  const f = await cardFixture("script");
   const controller = new AbortController();
   if (failure === "caller cancelled") {
     f.harness.sdk.stub("threads.spawn", async () => {
@@ -1669,7 +1535,7 @@ it.each(["failed write", "wrong reply", "caller cancelled"] as const)("returns t
 });
 
 it("finds sessions by exact attachment role, including retired roles and the unavailable current lead", async () => {
-  const f = await recapFixture("script");
+  const f = await cardFixture("script");
   let config: unknown = roleCatalog("lead");
   let links: unknown = [
     { threadId: "thr_historical", role: "lead", historicalLead: true, title: "Current lead" },
@@ -1708,7 +1574,7 @@ it("finds sessions by exact attachment role, including retired roles and the una
 });
 
 it("holds an Off-project transport failure before mint and retries the exact active-card attempt", async () => {
-  const f = await recapFixture("script", {}, true);
+  const f = await cardFixture("script", {}, true);
   const attempts: string[] = [];
   f.harness.sdk.stub("plugins.callRpc", async ({ method, input }: {
     method: string; input: { attemptId: string; threadId?: string };
@@ -1739,7 +1605,7 @@ it.each([
   [{ status: 404, code: "handler_error" }, false],
   [{ status: 500, code: "unknown_method" }, false],
 ] as const)("only uses verified legacy Off for a genuine unknown method (%j)", async (failure, succeeds) => {
-  const f = await recapFixture("script", {}, true);
+  const f = await cardFixture("script", {}, true);
   f.harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "work-board", enabled: true, version: "0.157.1" }] }));
   const call = vi.fn(async ({ method, input }: { method: string; input: { threadId?: string } }) => {
     if (method === "config.get") return roleCatalog("executor");
@@ -1761,7 +1627,7 @@ it.each([
 });
 
 it("replays a correlated child after a lost capped settlement without minting a second time", async () => {
-  const f = await recapFixture("card", { requireCardParentRole: true }, true, true, "{task}\n\n{roleGrants}");
+  const f = await cardFixture("card", { requireCardParentRole: true }, true, true, "{task}\n\n{roleGrants}");
   let parentRole = "lead";
   f.harness.sdk.stub("threads.get", async () => makeThreadResponse({
     id: f.request.parentThreadId, projectId: f.request.projectId, parentThreadId: "thr_ancestor", environmentId: "env_example",
@@ -1796,7 +1662,7 @@ it("replays a correlated child after a lost capped settlement without minting a 
 });
 
 it.each(["cap held", "lost reply"] as const)("reuses reserve-pending identity after %s and a source update", async failure => {
-  const f = await recapFixture("script", {}, true);
+  const f = await cardFixture("script", {}, true);
   const attempts: string[] = [];
   f.harness.sdk.stub("plugins.callRpc", async ({ method, input }: {
     method: string; input: { attemptId: string; threadId?: string };
@@ -1832,7 +1698,7 @@ it.each([
   { kind: "ordinary", workBoardLaunchId: undefined, digest: "52d6917aa520fdd71e9001a2b411b1a7de32322e4e860ff2c9597d8819dd6681" },
   { kind: "schedule", workBoardLaunchId: "9d1d5837-9e6d-4335-be89-75771ad796bf", digest: "b9a6a8eed0290f332c2e96a4ab146cac9025c385bef38d42413d561d1399acef" },
 ])("keeps the request digest of a $kind start", async ({ kind, workBoardLaunchId, digest }) => {
-  const f = await recapFixture("script", {}, true);
+  const f = await cardFixture("script", {}, true);
   f.harness.sdk.stub("plugins.callRpc", async ({ method, input }: {
     method: string; input: { attemptId: string; threadId?: string };
   }) => {
@@ -1848,7 +1714,7 @@ it.each([
 });
 
 it("requires a verified Card parent only for a project that opts in", async () => {
-  const f = await recapFixture("card", { requireCardParentRole: true });
+  const f = await cardFixture("card", { requireCardParentRole: true });
   let ancestor: string | null = "thr_ancestor";
   let role: string | null = "executor";
   let historicalLead = false;
@@ -1920,7 +1786,7 @@ it("requires a verified Card parent only for a project that opts in", async () =
 });
 
 it.each(["lead", "manager"] as const)("releases a scheduled reservation when parent loses %s authority before mint", async authority => {
-  const f = await recapFixture("card", { requireCardParentRole: true }, true);
+  const f = await cardFixture("card", { requireCardParentRole: true }, true);
   let role = authority === "lead" ? "lead" : "executor";
   let manager = authority === "manager" ? f.request.parentThreadId : null;
   const settled = vi.fn();
@@ -1958,7 +1824,7 @@ it.each(["lead", "manager"] as const)("releases a scheduled reservation when par
 });
 
 it("refuses an enrolled Script launch without a declared card before mint", async () => {
-  const f = await recapFixture("card", { requireCardParentRole: true }, true, true);
+  const f = await cardFixture("card", { requireCardParentRole: true }, true, true);
   f.policy.method = "script";
   for (const dryRun of [false, true]) {
     expect(await f.v2({ args: [], dryRun })).toMatchObject({
@@ -1972,7 +1838,7 @@ it("refuses an enrolled Script launch without a declared card before mint", asyn
 // The A/B task IDs: task_a falls in group B and task_b in group A.
 // An ordinary start and a record left by a removed staffed launch of the same card stay apart.
 it("leaves an earlier staffed launch record alone and starts under its own ordinary key", async () => {
-  const f = await recapFixture("script", {}, true);
+  const f = await cardFixture("script", {}, true);
   const db = f.bb.storage.database();
   const old = { local_id: "staffing:attempt_old", attempt_id: "attempt_old", task_id: f.card.task.id, bb_project_id: f.request.projectId,
     parent_thread_id: f.request.parentThreadId, role: "executor", request_digest: "digest-old", card_key: f.card.task.key,
@@ -1998,7 +1864,7 @@ it("leaves an earlier staffed launch record alone and starts under its own ordin
 });
 
 it("closes an approved unknown launch in the same activation after a real start was refused by the card's fence", async () => {
-  const f = await recapFixture("script", {}, true);
+  const f = await cardFixture("script", {}, true);
   f.harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "work-board", enabled: true, version: "0.185.0" }] }));
   const db = f.bb.storage.database();
   const child = "thr_gonechild";
@@ -2036,7 +1902,7 @@ it("closes an approved unknown launch in the same activation after a real start 
 });
 
 it("keeps a same-card start of another task id from reaching reserve while an approved close awaits its settle, and lets an ordinary start proceed after a definitive refusal", async () => {
-  const f = await recapFixture("script", {}, true);
+  const f = await cardFixture("script", {}, true);
   f.harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "work-board", enabled: true, version: "0.185.0" }] }));
   const db = f.bb.storage.database();
   db.exec("CREATE TABLE IF NOT EXISTS tokens (digest TEXT PRIMARY KEY, project TEXT NOT NULL, parent TEXT NOT NULL, brief TEXT NOT NULL, expires INTEGER NOT NULL)");
@@ -2090,7 +1956,7 @@ it("keeps a same-card start of another task id from reaching reserve while an ap
 });
 
 it("lets an ordinary start of the same card key reach reserve after an approved close completed", async () => {
-  const f = await recapFixture("script", {}, true);
+  const f = await cardFixture("script", {}, true);
   f.harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "work-board", enabled: true, version: "0.185.0" }] }));
   const db = f.bb.storage.database();
   db.exec("CREATE TABLE IF NOT EXISTS tokens (digest TEXT PRIMARY KEY, project TEXT NOT NULL, parent TEXT NOT NULL, brief TEXT NOT NULL, expires INTEGER NOT NULL)");
@@ -2125,7 +1991,7 @@ it("lets an ordinary start of the same card key reach reserve after an approved 
 });
 
 async function recipientFixture(mode: "script" | "card", parentState: Record<string, unknown> = {}) {
-  const f = await recapFixture(mode, {}, true);
+  const f = await cardFixture(mode, {}, true);
   const parent = f.request.parentThreadId;
   f.harness.sdk.stub("threads.get", async () => makeThreadResponse({
     id: parent, projectId: f.request.projectId, archivedAt: null, deletedAt: null, environmentId: "env_example", ...parentState,
@@ -2413,7 +2279,7 @@ it("starts with a large non-ASCII plan and diff, replacing only what does not fi
 }, 60_000);
 
 it("authorizes only the live linked manager for a cardless successor and rechecks before mint", async () => {
-  const f = await recapFixture("card", { requireCardParentRole: true }, true, true, "card={card}\n\n{task}");
+  const f = await cardFixture("card", { requireCardParentRole: true }, true, true, "card={card}\n\n{task}");
   f.harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => makeThreadResponse({ id: threadId, projectId: f.request.projectId, environmentId: "env_example" }));
   f.harness.sdk.stub("environments.get", async () => ({ hostId: "host_example" }));
   f.harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "work-board", enabled: true, version: "0.250.0" }] }));

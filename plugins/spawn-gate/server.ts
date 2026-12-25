@@ -10,7 +10,6 @@ import { defineRpcContract, experimental_PluginRpcRefusal, type BbPluginApi, typ
 import { z } from "zod";
 import { invalidBranch, isBuilderBranch } from "./branch";
 import { roleName } from "./card";
-import type { ExperimentAssignment } from "./experiment";
 import { registerGateCli } from "./cli";
 import { createMetrics, reportContract } from "./metrics";
 import { createRetention } from "./retention";
@@ -38,7 +37,6 @@ const projectValues = z.object({
   script: z.string().min(1).max(500), remote: z.string().max(2000).refine(isBuilderRemote, invalidRemote),
   branch: z.string().max(1024).refine(isBuilderBranch, invalidBranch),
   machine: machineSetting,
-  planPartExperimentRole: z.union([roleName, z.literal("")]),
   ttlMinutes: z.number().int().min(1).max(60), modelTiers,
   catalogManagerThreadId: z.string().regex(/^(?:thr_[a-z0-9]+)?$/).optional(),
   sourceEnabled: z.boolean(), sourceClonePath: z.union([unset, sourceFields.clonePath]), sourceBranch: z.union([unset, sourceFields.branch]),
@@ -52,7 +50,7 @@ const fieldInput = <K extends keyof ProjectValues>(key: K) =>
   z.object({ projectId: z.string(), key: z.literal(key), value: projectValues.shape[key] }).strict();
 const configSetInput = z.union([z.discriminatedUnion("key", [
   fieldInput("enabled"), fieldInput("method"), fieldInput("instruction"), fieldInput("script"),
-  fieldInput("instructionFile"), fieldInput("templateFile"), fieldInput("planPartExperimentRole"),
+  fieldInput("instructionFile"), fieldInput("templateFile"),
   fieldInput("remote"), fieldInput("branch"), fieldInput("machine"), fieldInput("ttlMinutes"),
   fieldInput("sourceEnabled"), fieldInput("sourceClonePath"), fieldInput("sourceBranch"), fieldInput("sourceRootFile"),
   fieldInput("sourceSkillsDir"), fieldInput("sourceAllowSync"),
@@ -110,7 +108,6 @@ export default async function plugin(bb: BbPluginApi, env: RulesEnv = {}) {
     branch: String(config[`branch_${projectId}`] ?? ""),
     machine: String(config[`machine_${projectId}`] ?? ""),
     ttl: Number(config[`ttl_${projectId}`] ?? 10) * 60_000,
-    planPartExperimentRole: String(config[`planPartExperimentRole_${projectId}`] ?? ""),
     modelTiers: storedTiers(config[`modelTiers_${projectId}`]),
     ...(typeof config[`catalogManagerThreadId_${projectId}`] === "string"
       ? { catalogManagerThreadId: config[`catalogManagerThreadId_${projectId}`] as string } : {}),
@@ -156,21 +153,7 @@ Use the configured workflow. Changing gate settings to get a child started chang
     CREATE TABLE IF NOT EXISTS gate_token_arms (digest TEXT PRIMARY KEY, arm TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS gate_admission_arms (thread TEXT PRIMARY KEY, arm TEXT NOT NULL);`);
   const metrics = await createMetrics(bb, db);
-  // A launch ended by the operator close is not a staffed success: its child never became a working session.
-  const staffedSuccess = (key: string, childId: string, at?: string | null) => {
-    if (!ledger.operatorClosed(key)) metrics.recordStaffedSuccess(key, childId, at);
-  };
-  const ledger = createActiveCardLedger(db, staffedSuccess);
-  // A child the ledger bound but whose staffed event never landed (a swallowed write failure) gets it here.
-  const staffedChildren = db.prepare<[], { key: string; childId: string; at: string | null }>(`
-    SELECT m.attempt_key AS key, l.child_id AS childId, l.child_at AS at
-    FROM gate_staffed_experiment_v1 m JOIN active_card_launches_v1 l ON l.local_id = m.attempt_key
-    WHERE m.recordedAt IS NULL AND l.child_id IS NOT NULL
-      AND NOT EXISTS (SELECT 1 FROM active_card_operator_close_v1 c WHERE c.local_id = l.local_id AND c.state = 'closed') ORDER BY m.rowid LIMIT 200`);
-  const recoverStaffedEvents = () => {
-    try { for (const { key, childId, at } of staffedChildren.all()) staffedSuccess(key, childId, at); }
-    catch { bb.log.warn("Could not recover staffed experiment events"); }
-  };
+  const ledger = createActiveCardLedger(db);
   const enrollment = createCardEnrollment(db, resolveSource, policy);
   const proofs = createCardProofs(db, ledger);
   const recovery = createActiveCardRecovery(bb, ledger);
@@ -182,12 +165,10 @@ Use the configured workflow. Changing gate settings to get a child started chang
   const admitted = db.prepare("SELECT 1 FROM admissions WHERE thread = ?");
   const remember = db.prepare("INSERT OR IGNORE INTO admissions VALUES (?)");
   const removeToken = db.prepare("DELETE FROM tokens WHERE digest = ?");
-  const removeTokenArm = db.prepare("DELETE FROM gate_token_arms WHERE digest = ?");
   const revoke = db.transaction((token: string) => {
     const digest = hash(token);
     proofs.revoke(digest);
     removeToken.run(digest);
-    removeTokenArm.run(digest);
   });
   const consume = db.transaction((token: string, project: string, parent: string, brief: string, thread: string, cardRequired: boolean) => {
     const digest = hash(token), briefDigest = hash(brief);
@@ -199,23 +180,19 @@ Use the configured workflow. Changing gate settings to get a child started chang
     proofs.revoke(digest);
     ledger.consume(digest, thread);
     remember.run(thread);
-    db.prepare("INSERT OR IGNORE INTO gate_admission_arms SELECT ?, arm FROM gate_token_arms WHERE digest = ?").run(thread, digest);
-    removeTokenArm.run(digest);
     return true;
   });
   db.exec("CREATE INDEX IF NOT EXISTS gate_tokens_expires ON tokens(expires)");
   const expiryBatch = "SELECT digest FROM tokens WHERE expires <= ? ORDER BY expires, digest LIMIT ?";
-  const expireTokenArms = db.prepare(`DELETE FROM gate_token_arms WHERE digest IN (${expiryBatch})`);
   const expireTokenProofs = db.prepare(`DELETE FROM card_admission_proofs_v1 WHERE digest IN (${expiryBatch})`);
   const expireManagerProofs = db.prepare(`DELETE FROM manager_admission_proofs_v1 WHERE digest IN (${expiryBatch})`);
   const expireTokenRows = db.prepare(`DELETE FROM tokens WHERE digest IN (${expiryBatch})`);
   const expireTokens = db.transaction((now: number, limit: number) => {
-    expireTokenArms.run(now, limit);
     expireTokenProofs.run(now, limit);
     expireManagerProofs.run(now, limit);
     return expireTokenRows.run(now, limit).changes;
   });
-  const insertToken = db.transaction((digest: string, project: string, parent: string, brief: string, expiresAt: number, experiment?: ExperimentAssignment, activeCardAttemptId?: string, verifiedCardAdmission = false, verifiedManagerAdmission = false) => {
+  const insertToken = db.transaction((digest: string, project: string, parent: string, brief: string, expiresAt: number, activeCardAttemptId?: string, verifiedCardAdmission = false, verifiedManagerAdmission = false) => {
     const now = Date.now(), briefDigest = hash(brief);
     expireTokens(now, -1);
     proofs.removeOrphans();
@@ -226,16 +203,15 @@ Use the configured workflow. Changing gate settings to get a child started chang
       proofs.issue(digest, project, parent, briefDigest, activeCardAttemptId);
     }
     if (verifiedManagerAdmission) proofs.issueManager(digest);
-    if (experiment) db.prepare("INSERT INTO gate_token_arms VALUES (?, ?)").run(digest, experiment.arm);
   });
-  const mint = async ({ projectId, parentThreadId, brief, experiment, activeCardAttemptId, verifiedCardAdmission, verifiedManagerAdmission }: {
-    projectId: string; parentThreadId: string; brief: string; experiment?: ExperimentAssignment; activeCardAttemptId?: string; verifiedCardAdmission?: boolean; verifiedManagerAdmission?: boolean;
+  const mint = async ({ projectId, parentThreadId, brief, activeCardAttemptId, verifiedCardAdmission, verifiedManagerAdmission }: {
+    projectId: string; parentThreadId: string; brief: string; activeCardAttemptId?: string; verifiedCardAdmission?: boolean; verifiedManagerAdmission?: boolean;
   }, verifySource?: () => Promise<void>) => {
     const parent = await bb.sdk.threads.get({ threadId: parentThreadId });
     if (parent.projectId !== projectId) throw new Error("Use a parent thread in the requested project, or change projectId to match the parent");
     if (verifySource) await verifySource();
     const token = randomBytes(32).toString("hex"), expiresAt = Date.now() + policy(projectId).ttl;
-    insertToken(hash(token), projectId, parentThreadId, brief, expiresAt, experiment, activeCardAttemptId, verifiedCardAdmission, verifiedManagerAdmission);
+    insertToken(hash(token), projectId, parentThreadId, brief, expiresAt, activeCardAttemptId, verifiedCardAdmission, verifiedManagerAdmission);
     const lines = brief.split("\n");
     lines.splice(1, 0, `agent-admission v1 token=${token}`);
     return { token, expiresAt, prompt: lines.join("\n") };
@@ -373,7 +349,6 @@ Use the configured workflow. Changing gate settings to get a child started chang
   const recoveryStop = new AbortController();
   let scanning = false;
   async function recoverOutstanding() {
-    recoverStaffedEvents();
     if (scanning || recoveryStop.signal.aborted) return;
     scanning = true;
     try {

@@ -191,34 +191,13 @@ Spawn Gate never writes a model ID into a brief or the injected instructions.
 | `model_not_current` | Any other pair, including a stale or unknown ID or a provider with no tier. The message names the current model of the tier whose name is a token of the ID, or lists the provider's tiers. |
 | `tier_required` | No tier and no model, or a blank provider at dispatch. |
 
-## Work Board Recap approval
-
-Work Board owns the optional project setting `requireRecapApproval`. When a
-Work Board card starts with the exact role key `executor`, `designer` or
-`qa`, Spawn Gate uses the current `recapGate` decision from `getTaskPlan`
-before a start can mint an admission. The same check applies in dry runs and
-with `--plan-part`. Work Board determines fast-path and planning exemptions.
-
-In Script mode, this applies to builders invoked with both `--card` and
-`--role` before the argument terminator. Both split and equals forms work.
-The check runs after a successful builder result and requires a card in the
-linked Work Board project. Builders using other selectors, implicit roles,
-or different role keys are outside this convention. In Card mode, Spawn Gate
-uses the validated card and role directly. A Work Board change after the check
-can take effect on the next start.
-
-When the gate response is unavailable, Spawn Gate checks the Work Board
-setting. A confirmed off setting or a Work Board version that reports the
-setting as unknown preserves legacy behavior. A Work Board outage or other
-unverified policy refuses a governed launch.
-
 ## Work Board session roles
 
 Spawn Gate reads the linked Work Board project's `sessionRoles` catalog for
 Card starts and Script starts with both explicit `--card` and `--role` before
 the argument terminator. Split and equals forms work in Script mode. The
 launch role must be an active key in that catalog, including in dry runs.
-Launch policies and the Recap check still apply. An older Work Board that
+Launch policies still apply. An older Work Board that
 reports the setting as unknown preserves legacy launch behavior.
 
 On a confirmed real start, Spawn Gate requests a Work Board attachment with
@@ -369,41 +348,8 @@ the brief:
 The command uses the canonical key and POSIX shell quoting for the selector.
 A selector starting with a dash uses `--section='…'`.
 
-Set `planPartExperimentRole` to the exact executor role to opt in per
-project. An empty string (the default) disables assignment. Card mode assigns
-eligible cards with a current approved plan by the parity of the first
-SHA-256 byte of the stable Work Board task ID (even A, odd B).
-
-- A validates the selector and keeps the existing brief.
-- B puts the generated reference and caller's `--task` text under separate
-  headings, `Approved plan part` and `Routing`. They replace `{task}` or
-  are appended if the template omits that content. Caller-supplied brief file,
-  consumers, boundary and reason content are omitted from the B brief.
-- Other Card-mode starts with the flag append the reference. Starts without the
-  flag keep the existing brief, including when an arm is assigned.
-
-Assigned starts and dry runs include `experimentArm` in the result. The
-arm follows the token into the consumed admission without changing the
-prompt marker. The report's per-project `experimentArms` groups real launch
-counts by `arm` and `planPartRequested`, with `starts` and `refusals` counts.
-For the comparison, use rows with `planPartRequested: true`.
-`report --events` adds `experimentEvents` with `timestamp`, `projectId`,
-`arm`, `card`, `planPartRequested`, `reason` and `childThreadId`.
-A successful start has `reason: "success"` and its child's thread ID.
-Failures after assignment have a reason and a null child ID. Dry runs and
-refusals before assignment are excluded from the experiment counts and events.
-
-#### Earlier staffed launches in the experiment
-
-Work Board staffing launches no longer exist: nothing assigns them a group.
-Events that earlier staffing launches wrote keep `launchKind: "staffed"`, and
-each of their group B events carries `inlineBriefBytes`, the UTF-8 length of
-the claim's inline brief (0 when there was none); the text itself was never
-stored. Direct launches and older events have neither field. Reports read
-these events unchanged, and `experimentArms` stays the shared daily total of
-every launch. To compare direct launches only, select events without a
-`launchKind`. An earlier attempt whose child is confirmed later still writes
-its one `success` event.
+Card-mode starts with the flag append the reference when the template's output
+does not already contain it. Starts without the flag keep the existing brief.
 
 | reasonCode | retryable | When |
 | --- | --- | --- |
@@ -513,8 +459,6 @@ regardless of the hint value.
 | Tier missing from the map; pair not a current tier model; no tier and no model (see Model tiers) | unknown_tier / model_not_current / tier_required | false |
 | The launch role is absent from the active Work Board sessionRoles catalog | `session_role_not_in_catalog` | false |
 | Spawn Gate could not verify the Work Board sessionRoles catalog | `session_roles_unavailable` | true |
-| A linked Work Board card still needs Recap approval | `recap_approval_required` | false |
-| Spawn Gate could not verify the Recap gate or establish that it is off | `recap_gate_unavailable` | true |
 | Script-mode Work Board selectors are ambiguous, the card is missing or it belongs to another tracker | `invalid_arguments`, `card_not_found`, `wrong_project` | false |
 | Script-mode Work Board card lookup is unavailable | `board_unavailable` | true |
 | Card-mode argument, template, card, role, environment, brief file or quota refusal (see Card mode) | listed in Card mode | `board_unavailable` and `plan_unavailable` true, others false |
@@ -544,7 +488,7 @@ re-dispatches a `staffing:` or `staffing-v2:` record.
 
 What earlier staffing launches wrote stays, with its handling unchanged:
 
-- Receipts, admitted tuples and experiment event keys stay on disk. Startup
+- Receipts and admitted tuples stay on disk. Startup
   settles a receipt that a restart interrupted. No new receipt is written.
 - The periodic recovery scan and `activeCards.reconcile.v1` still bind a
   confirmed child to its ledger row and recover its receipt to `started`. They
@@ -726,7 +670,7 @@ operator writes a local grant.
 - **`verify` stays read-only on shifting evidence.** A fresh or refused `verify` evaluates the row and the Staffing evidence
   before the host reads and again after them, answers positively only if both agree, and answers the validated dispatch
   marker; any shift is a final hold with nothing written.
-- **Never.** No role attachment, no `no_start`, no start, no staffed-success event for a closed child (immediate or
+- **Never.** No role attachment, no `no_start`, no start for a closed child (immediate or
   recovered; an unfinished approval that lost to an ordinary resolution does not suppress that resolution's event), no
   change to another launch or to the settle format.
 - **Staffing v1 launch only.** Before the approval is spent, before the settle and again when the row is released, the

@@ -447,21 +447,7 @@ it("configures card mode one field at a time and tells agents how to start a car
   expect(read.projects[0].values).toMatchObject({ method: "card", templateFile: ".bb/brief.md" });
 });
 
-it("sets the experiment role on one project and preserves it across unrelated writes", async () => {
-  const { harness } = await setup(false);
-  const key = "planPartExperimentRole";
-  const get = (projectId = PROJECT) => harness.behavior.callRpc("config.get", { projectId, key });
-  expect(await get()).toEqual({ [key]: "" });
-  const result = await harness.behavior.runCli(["config", "set", key, "executor", "--project", PROJECT]);
-  expect(JSON.parse(result.stdout)).toEqual({ [key]: "executor" });
-  await expect(harness.behavior.callRpc("config.set", { projectId: PROJECT, key, value: "invalid role" })).rejects.toThrow();
-  await harness.behavior.callRpc("settings.write", { projectId: PROJECT, values: { ttlMinutes: 20 } });
-  expect(await get()).toEqual({ [key]: "executor" });
-  expect(await get("proj_other")).toEqual({ [key]: "" });
-  expect(await harness.behavior.callRpc("config.set", { projectId: PROJECT, key, value: "" })).toEqual({ [key]: "" });
-});
-
-it("consumes tokens from the existing schema and transfers new arm data atomically", async () => {
+it("consumes tokens from the existing schema", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "spawn-gate", sdk: {
     threads: { events: { list: async () => [] } },
   } });
@@ -473,11 +459,10 @@ it("consumes tokens from the existing schema and transfers new arm data atomical
   const hash = (value: string) => createHash("sha256").update(value).digest("hex");
   const save = (token: string) => db.prepare("INSERT INTO tokens VALUES (?, ?, ?, ?, ?)")
     .run(hash(token), PROJECT, "thr_parent", hash(brief), Date.now() + TTL);
-  const legacyToken = "a".repeat(64), armedToken = "b".repeat(64);
+  const legacyToken = "a".repeat(64), newToken = "b".repeat(64);
   save(legacyToken);
   await plugin(bb);
-  save(armedToken);
-  db.prepare("INSERT INTO gate_token_arms VALUES (?, ?)").run(hash(armedToken), "B");
+  save(newToken);
   const dispatch = (id: string, token: string, suffix = "") =>
     harness.registrations.hooks["message.dispatch"]!(makeMessageDispatchHookContext({
       project: { id: PROJECT }, thread: { id, projectId: PROJECT }, initiator: "agent",
@@ -486,11 +471,9 @@ it("consumes tokens from the existing schema and transfers new arm data atomical
     }));
   expect((await dispatch("thr_existing", "")).action).toBe("proceed");
   expect((await dispatch("thr_legacy", legacyToken)).action).toBe("proceed");
-  expect((await dispatch("thr_wrong", armedToken, " edited")).action).toBe("reject");
-  expect((await dispatch("thr_new", armedToken)).action).toBe("proceed");
-  expect((await dispatch("thr_replay", armedToken)).action).toBe("reject");
-  expect(db.prepare("SELECT thread, arm FROM gate_admission_arms").all()).toEqual([{ thread: "thr_new", arm: "B" }]);
-  expect(db.prepare("SELECT * FROM gate_token_arms").all()).toEqual([]);
+  expect((await dispatch("thr_wrong", newToken, " edited")).action).toBe("reject");
+  expect((await dispatch("thr_new", newToken)).action).toBe("proceed");
+  expect((await dispatch("thr_replay", newToken)).action).toBe("reject");
 });
 
 it("blocks bare and old admissions for a verified card policy and persists its clone across restart", async () => {
@@ -668,59 +651,40 @@ it("blocks bare and old admissions for a verified card policy and persists its c
   expect(await h.check({ thread: { id: "thr_legacy", projectId: PROJECT }, requestedExecution, input: { text: old.prompt } })).toEqual({ action: "proceed" });
 });
 
-it("retains daily A/B totals and admission evidence across scheduled cleanup and reload", async () => {
+it("retains daily totals and admission evidence across scheduled cleanup and reload", async () => {
   vi.useFakeTimers({ now: new Date("2026-12-07T08:00:00.000Z") });
   const h = await setup();
   const db = h.database();
-  const addEvent = db.prepare(`INSERT INTO gate_experiment_events (timestamp, projectId, arm, card, planPartRequested, reason, childThreadId)
-    VALUES (?, ?, 'A', 'TEST-1', 1, 'success', 'thr_child')`);
-  // Simulate the existing schema before the projection was introduced.
-  db.exec("DROP TRIGGER gate_experiment_daily_insert; DROP TABLE gate_experiment_daily; DELETE FROM gate_metrics_migrations;");
-  addEvent.run("2026-11-07T07:59:59.999Z", PROJECT);
-  addEvent.run("2026-11-07T08:00:00.000Z", PROJECT);
-  addEvent.run("2026-11-07T08:00:00.001Z", PROJECT);
-  addEvent.run("2026-11-07T08:00:00.000Z", "proj_other");
+  // Rows the removed plan-part experiment left behind still age out.
+  const addEvent = db.prepare(`INSERT INTO gate_experiment_events (timestamp, projectId, arm, card, planPartRequested, reason)
+    VALUES (?, '${PROJECT}', 'A', 'TEST-1', 1, 'success')`);
+  addEvent.run("2026-11-07T07:59:59.999Z");
+  addEvent.run("2026-11-07T08:00:00.000Z");
   const addDaily = db.prepare("INSERT INTO gate_daily_metrics VALUES (?, ?, 'start', 'success', 1)");
   const now = Date.now(), day = 86_400_000;
   addDaily.run(new Date(now - 180 * day).toISOString().slice(0, 10), PROJECT);
   addDaily.run(new Date(now - 179 * day).toISOString().slice(0, 10), PROJECT);
-  addEvent.run(new Date(now - 180 * day).toISOString(), PROJECT);
   db.exec(`INSERT INTO admissions VALUES ('thr_child');
-    INSERT INTO gate_admission_arms VALUES ('thr_child', 'A');
     INSERT INTO tokens VALUES ('expired', '${PROJECT}', 'thr_parent', 'brief', ${now}),
       ('live', '${PROJECT}', 'thr_parent', 'brief', ${now + 1});
-    INSERT INTO gate_token_arms VALUES ('expired', 'A'), ('live', 'B');
     INSERT INTO card_admission_proofs_v1 VALUES
       ('expired', '${PROJECT}', 'TEST-1', 'executor', 'thr_parent', 'brief', 'a', 'a'),
       ('live', '${PROJECT}', 'TEST-1', 'executor', 'thr_parent', 'brief', 'b', 'b');`);
   await h.reload();
   await vi.advanceTimersByTimeAsync(1);
-  const read = (events: boolean) => h.harness.behavior.callRpc("report", {
-    projectId: PROJECT, from: "2026-06-01", to: "2026-12-07", events,
-  });
-  const projection = {
-    projects: [{ starts: 1, experimentArms: [{ arm: "A", planPartRequested: true, starts: 3, refusals: 0 }] }],
-  };
-  expect(await read(false)).toMatchObject(projection);
-  const report = await read(true);
-  expect(report).toMatchObject({
-    ...projection,
-    experimentEvents: [{ timestamp: "2026-11-07T08:00:00.001Z" }, { timestamp: "2026-11-07T08:00:00.000Z" }],
-  });
+  const read = () => h.harness.behavior.callRpc("report", { projectId: PROJECT, from: "2026-06-01", to: "2026-12-07" });
+  const projection = { projects: [{ starts: 1 }] };
+  expect(await read()).toMatchObject(projection);
   const saved = h.database();
-  expect(saved.prepare("SELECT thread, arm FROM admissions JOIN gate_admission_arms USING(thread)").all())
-    .toEqual([{ thread: "thr_child", arm: "A" }]);
-  for (const table of ["tokens", "gate_token_arms", "card_admission_proofs_v1"]) {
+  expect(saved.prepare("SELECT timestamp FROM gate_experiment_events").all()).toEqual([{ timestamp: "2026-11-07T08:00:00.000Z" }]);
+  for (const table of ["tokens", "card_admission_proofs_v1"]) {
     expect(saved.prepare(`SELECT digest FROM ${table}`).all()).toEqual([{ digest: "live" }]);
   }
   expect(saved.prepare("SELECT raw_cutoff, daily_cutoff, admissions_kept FROM gate_retention_status").get())
     .toEqual({ raw_cutoff: "2026-11-07T08:00:00.000Z", daily_cutoff: "2026-06-11", admissions_kept: 1 });
   await h.reload();
   await vi.advanceTimersByTimeAsync(1);
-  expect(await read(true)).toMatchObject({
-    ...projection,
-    experimentEvents: [{ timestamp: "2026-11-07T08:00:00.001Z" }],
-  });
+  expect(await read()).toMatchObject(projection);
 });
 
 it("resumes a batched retention pass after a failure without replacing its last success", async () => {
@@ -743,36 +707,6 @@ it("resumes a batched retention pass after a failure without replacing its last 
   await vi.advanceTimersByTimeAsync(86_400_000);
   expect(db.prepare("SELECT count(*) AS count FROM gate_refusal_events").get()).toEqual({ count: 0 });
   expect(status()).toMatchObject({ deleted: expect.stringContaining('"gate_refusal_events":1') });
-});
-
-it("writes the staffed success a swallowed write missed, once, at the time the ledger saw the child", async () => {
-  const h = await setup();
-  const db = h.database();
-  const seen = "2026-12-01T10:00:00.000Z";
-  // A child the ledger bound before its event was written: one with a first-seen time, one from before the column existed.
-  const launch = db.prepare(`INSERT INTO active_card_launches_v1
-    (local_id, attempt_id, task_id, bb_project_id, parent_thread_id, role, request_digest, card_key, source_branch, source_commit, phase, child_id, child_at)
-    VALUES (?, ?, 'task_one', ?, 'thr_parent', 'executor', 'digest', 'EXA-1', 'main', ?, 'attached', ?, ?)`);
-  const marker = db.prepare("INSERT INTO gate_staffed_experiment_v1 VALUES (?, ?, ?, 'EXA-1', 1, ?, NULL)");
-  launch.run("staffing:seen", "seen", PROJECT, "a".repeat(40), "thr_seen", seen);
-  launch.run("staffing-v2:old", "old", PROJECT, "a".repeat(40), "thr_old", null);
-  marker.run("staffing:seen", PROJECT, "B", 7);
-  marker.run("staffing-v2:old", PROJECT, "A", null);
-  marker.run("staffing:held", PROJECT, "A", null);
-  const read = () => h.harness.behavior.callRpc("report", { projectId: PROJECT, from: "2026-01-01", to: "2099-01-01", events: true }) as Promise<{
-    experimentEvents?: { timestamp: string; childThreadId: string | null; arm: string; inlineBriefBytes?: number }[];
-    projects: { experimentArms?: unknown[] }[];
-  }>;
-  await h.reload();
-  const report = await read();
-  const events = report.experimentEvents!;
-  expect(events.map(event => [event.childThreadId, event.arm])).toEqual([["thr_old", "A"], ["thr_seen", "B"]]);
-  expect(events.find(event => event.childThreadId === "thr_seen")).toMatchObject({ timestamp: seen, inlineBriefBytes: 7, launchKind: "staffed" });
-  expect(events.find(event => event.childThreadId === "thr_old")!.timestamp).not.toBe(seen);
-  // An attempt with no child is untouched, and a second pass adds nothing.
-  await h.reload();
-  expect((await read()).experimentEvents).toHaveLength(2);
-  expect(h.database().prepare("SELECT attempt_key FROM gate_staffed_experiment_v1 WHERE recordedAt IS NULL").all()).toEqual([{ attempt_key: "staffing:held" }]);
 });
 
 it("recovers an earlier v2 attempt after a restart and sends its family notice without launching", async () => {

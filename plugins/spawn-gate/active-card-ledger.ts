@@ -57,12 +57,7 @@ export interface ActiveCardRecord {
   childAt: string | null;
 }
 
-/**
- * `onChild` runs in the same transaction as the child binding, with the time the ledger first saw the child.
- * It must be idempotent and never block the ledger: a failure leaves the child bound, and the caller's
- * recovery pass over `childEvidence` writes whatever the callback missed.
- */
-export function createActiveCardLedger(db: Database, onChild: (localId: string, childId: string, at: string | null) => void = () => {}) {
+export function createActiveCardLedger(db: Database) {
   db.exec(`CREATE TABLE IF NOT EXISTS active_card_launches_v1 (
     local_id TEXT PRIMARY KEY, attempt_id TEXT NOT NULL, task_id TEXT NOT NULL, bb_project_id TEXT NOT NULL,
     parent_thread_id TEXT NOT NULL, role TEXT NOT NULL, work_board_launch_id TEXT UNIQUE,
@@ -114,14 +109,7 @@ export function createActiveCardLedger(db: Database, onChild: (localId: string, 
     WHERE local_id = ? AND phase IN ('dispatching', 'unknown', 'child_confirmed')
       AND (child_id IS NULL OR child_id = ?)
       AND NOT EXISTS (SELECT 1 FROM active_card_operator_close_v1 c WHERE c.local_id = active_card_launches_v1.local_id AND c.state = 'authorized')`);
-  const notify = (localId: string, childId: string) => {
-    try { onChild(localId, childId, get.get(localId)?.childAt ?? null); } catch { /* Telemetry never blocks a launch. */ }
-  };
-  const bindChild = db.transaction((localId: string, childId: string) => {
-    const changed = child.run(childId, new Date().toISOString(), localId, childId).changes === 1;
-    if (changed) notify(localId, childId);
-    return changed;
-  });
+  const bindChild = (localId: string, childId: string) => child.run(childId, new Date().toISOString(), localId, childId).changes === 1;
   const unknown = db.prepare(`UPDATE active_card_launches_v1 SET phase = 'unknown'
     WHERE local_id = ? AND phase = 'dispatching'`);
   const byToken = db.prepare<[string], ActiveCardRecord>(`${select} WHERE token_digest = ?`);
@@ -150,7 +138,6 @@ export function createActiveCardLedger(db: Database, onChild: (localId: string, 
     parent_thread_id AS parentThreadId, role, child_id AS childId, facts, observed, staffing, authorized_at AS authorizedAt,
     closed_at AS closedAt, resumed, dispatch_at AS dispatchAt, settle_sent AS settleSent, history, evidence_seq AS evidenceSeq, refused_at AS refusedAt FROM active_card_operator_close_v1 WHERE attempt_id = ? AND reservation_id = ?`);
   const noteResumed = db.prepare("UPDATE active_card_operator_close_v1 SET resumed = ? WHERE attempt_id = ? AND reservation_id = ? AND state <> 'closed'");
-  const operatorClosed = db.prepare<[string], { one: number }>("SELECT 1 AS one FROM active_card_operator_close_v1 WHERE local_id = ? AND state = 'closed'");
   const authorize = db.prepare(`INSERT INTO active_card_operator_close_v1
     (attempt_id, reservation_id, local_id, state, decision_id, decision_revision, option_id, operator, task_id, card_key,
       work_board_project_id, bb_project_id, parent_thread_id, role, child_id, facts, observed, staffing, authorized_at, dispatch_at)
@@ -233,7 +220,6 @@ export function createActiveCardLedger(db: Database, onChild: (localId: string, 
     },
     installOperatorGrant: (grant: OperatorGrant) => installGrant(grant),
     operatorClose: (attemptId: string, reservationId: string) => operatorClose.get(attemptId, reservationId),
-    operatorClosed: (localId: string) => operatorClosed.get(localId) !== undefined,
     authorizeOperatorClose: (record: Omit<OperatorCloseRecord, "state" | "closedAt" | "resumed" | "settleSent" | "history" | "evidenceSeq" | "refusedAt">) => {
       authorize.run(record.attemptId, record.reservationId, record.localId, record.decisionId, record.decisionRevision,
         record.optionId, record.operator, record.taskId, record.cardKey, record.workBoardProjectId, record.bbProjectId,

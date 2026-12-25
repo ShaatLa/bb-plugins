@@ -189,7 +189,7 @@ const planCard = (id = "task_a", plan: unknown = approvedPlan) =>
 const showPlanPart = async (_key: string, version: number, section: string) =>
   JSON.stringify({ requested: { version }, section, body: "Private section text" });
 
-it("pins and quotes the selected plan heading even with the experiment disabled", async () => {
+it("pins and quotes the selected plan heading", async () => {
   const part = "Build > Reviewer's checks";
   const { build } = await buildFromCard(context([...base, "--plan-part", part], {
     showCard: async () => planCard(),
@@ -218,43 +218,6 @@ it("refuses unknown, unapproved and unverifiable plan parts with fixed codes", a
   for (const selector of ["two\nlines", "heading\u0000", "h".repeat(501)]) {
     await refusal(buildFromCard(context([...base, "--plan-part", selector])), "invalid_arguments", "one line");
   }
-});
-
-it("assigns by canonical task ID and applies B routing only for opted-in plan-part starts", async () => {
-  const assignments: unknown[] = [];
-  const options = { planPartExperimentRole: "reader", showCard: async () => planCard(), showPlanPart,
-    onAssignment: (assignment: unknown) => assignments.push(assignment) };
-  const expected = (await buildFromCard(context(base))).build.brief;
-  expect((await buildFromCard(context(base, options))).build.brief).toBe(expected);
-  const a = await buildFromCard(context([...base, "--plan-part", "Build"], { ...options, showCard: async () => planCard("task_b") }));
-  expect(a.build.brief).toBe(expected);
-  const b = await buildFromCard(context(
-    ["--card", "OLD-1", ...base.slice(2), "--plan-part", "Build", "--brief-file", "unread", "--boundary", "Unused boundary"],
-    options,
-  ));
-  expect(b.build.brief).toContain("bb work-board plan show EXA-1 --version 3 --section 'Build'\n\n## Routing\nRead the change");
-  expect(b.build.brief).not.toContain("Unused boundary");
-  const grantRules = { ...rules, roles: { ...rules.roles, reader: { ...rules.roles.reader, grants: "Review {card}." } } };
-  for (const taskId of ["task_a", "task_b"]) {
-    const { build } = await buildFromCard(context([...base, "--plan-part", "Build"], {
-      ...options, onAssignment: undefined, showCard: async () => planCard(taskId),
-      readTemplate: async () => template(grantRules, "{task}\n\n{roleGrants}"),
-    }));
-    expect(build.brief).toContain("Review EXA-1.");
-  }
-  expect(assignments).toEqual([
-    { arm: "B", card: "EXA-1", planPartRequested: false },
-    { arm: "A", card: "EXA-1", planPartRequested: true },
-    { arm: "B", card: "EXA-1", planPartRequested: true },
-  ]);
-  const fallback = await buildFromCard(context([...base, "--plan-part", "Build"], {
-    ...options, planPartExperimentRole: "executor", readTemplate: async () => template(rules, "marker"),
-  }));
-  expect(fallback.build.brief).toMatch(/^marker\n\n## Approved plan part/);
-  expect(assignments).toHaveLength(3);
-  await refusal(buildFromCard(context([...base, "--brief-file", "relative"], {
-    ...options, showCard: async () => '{"ok":false,"error":{"code":"task_not_found"}}',
-  })), "invalid_brief_path", "absolute path");
 });
 
 const titleFor = async (task: string, role = "lead", front: Record<string, unknown> = rules) => (await buildFromCard(context(

@@ -187,21 +187,6 @@ and an enforced project also checks non-exempt agent and CLI starts. Human windo
 starts are exempt. See [START-CONTRACT.md](START-CONTRACT.md#ordered-model-tiers-and-root-launches)
 for discovery, the RPC request, placement and refusals.
 
-## Work Board Recap approval
-
-Projects can turn on `requireRecapApproval` in Work Board. Spawn Gate checks
-the current card before minting an admission for `executor`, `designer`, and
-`qa`. It applies the same check in dry runs and with `--plan-part`. Work Board
-determines which cards are exempt. A blocked start names the card and the Recap
-revision when one exists.
-
-In Script mode this applies when the builder receives both `--card` and
-`--role` before any argument terminator. Builders with different selectors,
-implicit roles, or different role keys keep their own behavior. An unreachable
-Work Board blocks these card starts when Spawn Gate cannot verify the policy.
-Confirmed off and older Work Board versions that report the setting as unknown
-keep the existing behavior. See [the start contract](START-CONTRACT.md#work-board-recap-approval).
-
 ## Work Board session roles
 
 When a start names a Work Board card and role, Spawn Gate verifies that the
@@ -266,31 +251,7 @@ the brief. See
 
 Use `--plan-part "Build > Checks"` to select a section of the current
 approved Work Board plan. Spawn Gate validates it and pins the version in the
-child's brief. A project can opt its executor role into the experiment:
-
-```sh
-bb agent-spawn-gate config set planPartExperimentRole executor --project proj_example
-bb agent-spawn-gate report --project proj_example --events
-```
-
-Pass the flag on every launch in the comparison. A validates the selector
-and keeps the existing brief. B includes the pinned reference and the
-`--task` routing text. The report groups real starts and refusals by arm
-and whether the flag was supplied. Set the role to `''` to turn assignment off.
-
-Only direct launches join the experiment. Work Board staffing launches no
-longer exist and write no new groups. Events that earlier staffing launches
-wrote keep `launchKind: "staffed"` and, for group B, `inlineBriefBytes`.
-Reports read them unchanged, and direct launches and older events have neither
-field. Compare direct launches on events without a `launchKind`, and mark the
-start of a run by the UTC time you install this version: events
-before that time belong to the earlier direct-launch pilot. When a window
-starts or ends inside a UTC day, filter the events from `report --events
---json` by `timestamp` over the exact half-open interval, and check the totals
-by `arm` and `planPartRequested`. Raw events live 30 days, so export them
-after the 14 days end and within 30 days of the run's start. Round that
-deadline down to the start of the first UTC day of the query when the boundary
-days must be complete.
+child's brief.
 
 ## Start command and RPC
 
@@ -538,15 +499,12 @@ gives the install order with Work Board.
 
 At startup and once a day, Spawn Gate removes raw report events older than
 30 days and keeps daily totals for the current UTC day and the previous 179
-days. The plan-part experiment summary uses those daily totals.
+days.
 `report --events` includes the individual events still within raw retention.
 `coverageStartedAt` is the original start of metric collection.
 
-The per-attempt group and one-time event key of an earlier staffed launch are
-kept, so a recovery after cleanup cannot add its event again.
-
 The same pass removes expired tokens and their token metadata. Thread
-admissions, their experiment arms, and launch and staffing replay records
+admissions, and launch and staffing replay records
 are preserved. The server logs each successful pass with its cutoffs and
 deletion counts. The local SQLite row in `gate_retention_status` records the
 last successful pass. SQLite can reuse freed pages within the existing file.

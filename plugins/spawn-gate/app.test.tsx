@@ -175,7 +175,7 @@ it("shows the single project without an active selector and links to plugin sett
 
 it("leaves separately managed settings out of autosaves", async () => {
   const projects = [{ id: "proj_sample", name: "Sample", values: {
-    enabled: false, method: "card", instruction: "", instructionFile: "", templateFile: ".bb/brief.md", script: "spawn.py", remote: "", branch: "", machine: "", ttlMinutes: 10, modelTiers: { example: "codex/model-example" }, planPartExperimentRole: "executor",
+    enabled: false, method: "card", instruction: "", instructionFile: "", templateFile: ".bb/brief.md", script: "spawn.py", remote: "", branch: "", machine: "", ttlMinutes: 10, modelTiers: { example: "codex/model-example" },
   } }];
   const write = vi.fn(async ({ values }) => ({ ...projects[0].values, ...values }));
   const slot = settingsSlot({ "settings.read": () => ({ projects }), "settings.write": write });
@@ -183,7 +183,6 @@ it("leaves separately managed settings out of autosaves", async () => {
   await act(async () => { fireEvent.change(template, { target: { value: ".bb/new-brief.md" } }); });
   expect(write).toHaveBeenLastCalledWith({ projectId: "proj_sample", values: expect.objectContaining({ templateFile: ".bb/new-brief.md" }) });
   expect(write.mock.lastCall?.[0].values).not.toHaveProperty("modelTiers");
-  expect(write.mock.lastCall?.[0].values).not.toHaveProperty("planPartExperimentRole");
 });
 
 it("shows the brief template field in Card mode and saves it", async () => {

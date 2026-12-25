@@ -34,7 +34,7 @@ export function showWorkBoardCard(env: Parameters<typeof readWorkBoard>[0], key:
   return readWorkBoard(env, ["show", key, "--json", "--comments", "0"], signal);
 }
 
-export function legacyWorkBoardSetting(error: unknown, key: "sessionRoles" | "requireRecapApproval") {
+export function legacyWorkBoardSetting(error: unknown, key: "sessionRoles") {
   if (!(error instanceof Error) || !("code" in error) || error.code !== "handler_error") return false;
   const message = error.message.replace(/^HTTP 500: /, "");
   const prefix = `Unknown setting ${key}; known: `;

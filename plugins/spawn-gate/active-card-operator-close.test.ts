@@ -537,36 +537,6 @@ it("rolls the release back as one unit when the staffing receipt cannot be recov
   expect(h.receipt(pairs[1])).toMatchObject({ threadId: "thr_other" });
 });
 
-it("never records the closed child as a staffed success, immediately or in recovery, and keeps historical rows", async () => {
-  const h = await setup();
-  seedPair(h.db(), pairs[1]);
-  seedStaffing(h.db(), pairs[1]);
-  const key = localIdOf(pairs[1]);
-  h.db().prepare("INSERT INTO gate_staffed_experiment_v1 VALUES (?, ?, 'treatment', ?, 0, NULL, NULL)").run(key, PROJECT, pairs[1].cardKey);
-  h.db().prepare("INSERT INTO gate_staffed_experiment_v1 VALUES ('staffing:historic', ?, 'control', 'EXA-1', 0, NULL, '2026-01-01T00:00:00.000Z')").run(PROJECT);
-  // A real bound child waits in the same recovery pass, so the pass is known to have run before the closed one is checked.
-  seedRow(h.db(), "staffing:witness", { task_id: "task_w", card_key: "EXA-8", phase: "child_confirmed", child_id: "thr_witness", child_at: "2026-01-02T10:00:00.000Z", reservation_id: "r-w" });
-  h.db().prepare("INSERT INTO gate_staffed_experiment_v1 VALUES ('staffing:witness', ?, 'treatment', 'EXA-8', 0, NULL, NULL)").run(PROJECT);
-  const events = () => h.db().prepare("SELECT COUNT(*) AS n FROM gate_experiment_events").get() as { n: number };
-  const before = events().n;
-  expect(await h.close(pairs[1])).toMatchObject({ status: "closed" });
-  await h.reload();
-  await vi.waitFor(() => expect(h.db().prepare("SELECT recordedAt FROM gate_staffed_experiment_v1 WHERE attempt_key = 'staffing:witness'").get()).toEqual({ recordedAt: expect.any(String) }));
-  expect(events().n).toBe(before + 1);
-  expect(h.db().prepare("SELECT recordedAt FROM gate_staffed_experiment_v1 WHERE attempt_key = ?").get(key)).toEqual({ recordedAt: null });
-  expect(h.db().prepare("SELECT recordedAt FROM gate_staffed_experiment_v1 WHERE attempt_key = 'staffing:historic'").get()).toEqual({ recordedAt: "2026-01-01T00:00:00.000Z" });
-});
-
-it("still records the staffed success of an ordinary bound child after the change", async () => {
-  const h = await setup();
-  seedRow(h.db(), "staffing:ordinary-child", { task_id: "task_z", card_key: "EXA-7", phase: "child_confirmed", child_id: "thr_real", child_at: "2026-01-02T10:00:00.000Z", reservation_id: "r-z" });
-  h.db().prepare("INSERT INTO gate_staffed_experiment_v1 VALUES ('staffing:ordinary-child', ?, 'treatment', 'EXA-7', 0, NULL, NULL)").run(PROJECT);
-  await h.reload();
-  await vi.waitFor(() => {
-    expect(h.db().prepare("SELECT recordedAt FROM gate_staffed_experiment_v1 WHERE attempt_key = 'staffing:ordinary-child'").get()).toEqual({ recordedAt: expect.any(String) });
-  });
-});
-
 it("creates no new launch, role attachment, spawn or no_start from a close", async () => {
   const h = await setup();
   for (const pair of pairs) seedPair(h.db(), pair);
@@ -866,21 +836,6 @@ it("refuses a foreign receipt and a started receipt that differs from the origin
     expect(snapshot(h), name).toBe(state);
     expect(h.settleCalls(), name).toBe(0);
   }
-});
-
-it("keeps the staffed success of an ordinary resolution that won over an unfinished approval, and none for a finished close", async () => {
-  const h = await setup();
-  seedPair(h.db(), pairs[1]);
-  seedStaffing(h.db(), pairs[1]);
-  h.db().prepare("INSERT INTO gate_staffed_experiment_v1 VALUES (?, ?, 'treatment', ?, 0, NULL, NULL)").run(localIdOf(pairs[1]), PROJECT, pairs[1].cardKey);
-  h.harness.sdk.stub("plugins.callRpc", async () => { throw new Error("reply lost"); });
-  expect(await h.close(pairs[1])).toMatchObject({ status: "held", retryable: true });
-  expect(h.record(pairs[1])).toMatchObject({ state: "authorized" });
-  // A genuine ordinary resolution binds a child and confirms the launch.
-  h.db().prepare("UPDATE active_card_launches_v1 SET phase = 'child_confirmed', child_id = 'thr_ordinarychild', child_at = ? WHERE attempt_id = ?")
-    .run("2026-01-02T10:00:00.000Z", pairs[1].attemptId);
-  await h.reload();
-  await vi.waitFor(() => expect(h.db().prepare("SELECT recordedAt FROM gate_staffed_experiment_v1 WHERE attempt_key = ?").get(localIdOf(pairs[1]))).toEqual({ recordedAt: expect.any(String) }));
 });
 
 it.each([

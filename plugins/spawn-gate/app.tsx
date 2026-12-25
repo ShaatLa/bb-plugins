@@ -15,7 +15,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from ".
 import { SettingsSection, SettingsWithControl } from "./components/ui/settings-section";
 import { invalidRemote, isBuilderRemote } from "./remote";
 
-type Values = { enabled: boolean; method: "script" | "instruction" | "card"; instruction: string; instructionFile: string; templateFile: string; script: string; remote: string; branch: string; machine: string; ttlMinutes: number; modelTiers?: Record<string, string | string[]>; planPartExperimentRole?: string; catalogManagerThreadId?: string } & SourceValues;
+type Values = { enabled: boolean; method: "script" | "instruction" | "card"; instruction: string; instructionFile: string; templateFile: string; script: string; remote: string; branch: string; machine: string; ttlMinutes: number; modelTiers?: Record<string, string | string[]>; catalogManagerThreadId?: string } & SourceValues;
 type Project = { id: string; name: string; values: Values };
 
 type LaunchValues = Omit<Values, "enabled" | keyof SourceValues>;
@@ -28,7 +28,7 @@ function ProjectForm({ project, supplier, onSave, children }: {
   project: Project; supplier?: Supplier; onSave: (projectId: string, value: LaunchValues) => void; children?: ReactNode;
 }) {
   // Autosave sends the whole form, so leave out tiers and the rules source, which change one field at a time.
-  const { enabled, modelTiers, planPartExperimentRole, catalogManagerThreadId,
+  const { enabled, modelTiers, catalogManagerThreadId,
     sourceEnabled, sourceClonePath, sourceBranch, sourceRootFile, sourceSkillsDir, sourceAllowSync, ...settings } = project.values;
   const sourced = isSourced(supplier), unsourced = supplier === "none";
   const [value, setValue] = useState(settings);

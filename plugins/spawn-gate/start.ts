@@ -8,13 +8,11 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { invalidBranch, isBuilderBranch } from "./branch";
 import { buildFromCard, parseTemplate } from "./card";
-import { experimentArm, type ExperimentAssignment } from "./experiment";
 import type { createMetrics } from "./metrics";
 import { paceReport, providerPolicy } from "./pace";
 import { selectCandidate } from "./selection";
 import { cloudFamily, localModelIdentity, localProvider } from "./model-families";
 import { placeOnMachine, requireHeavySlots, requireProviderReady, resolveMachine } from "./placement";
-import { requireRecapApproval } from "./recap-gate";
 import { attachStartedThread, attachmentResult, prepareRoleAttachment } from "./session-roles";
 import { readBuilderAuthority } from "./work-board-builder";
 import { readCard, readWorkBoard, readLinkedProjectManager, requireCardParent, requireOpenCard, scriptCardSelectors, showWorkBoardCard, workBoardBuilderPath, WorkBoardReadError, type WorkBoardCard } from "./work-board";
@@ -55,7 +53,7 @@ export const startInput = z.object({
 }).strict();
 export const startV2Input = startInput.extend({ workBoardLaunchId: z.uuid().optional() });
 const resultFields = { projectId, parentThreadId, sourceBranch: z.string().min(1), sourceCommit: z.string().regex(/^[a-f0-9]{40,64}$/),
-  hostId: text.optional(), experimentArm: experimentArm.optional(), providerPace: paceReport.optional() };
+  hostId: text.optional(), providerPace: paceReport.optional() };
 export const startOutput = z.discriminatedUnion("dryRun", [
   z.object({ dryRun: z.literal(true), ...resultFields, build: buildSchema }).strict(),
   z.object({ dryRun: z.literal(false), ...resultFields, threadId: text, attachment: attachmentResult.optional() }).strict(),
@@ -194,7 +192,7 @@ export type StartPreview = {
 export const wrongModeMessage = "start requires Script or Card mode. In Instruction mode, follow the configured instructions and call the spawn-gate mint RPC";
 const unrecorded = { record: () => {}, recordRoleGrantEvent: () => {}, recordSelection: () => {} };
 
-export function createStart(bb: BbPluginApi, mint: (request: { projectId: string; parentThreadId: string; brief: string; experiment?: ExperimentAssignment; activeCardAttemptId?: string; verifiedCardAdmission?: boolean; verifiedManagerAdmission?: boolean }) => Promise<{ prompt: string; token: string }>, policy: (id: string) => { method: string; script: string; remote: string; branch: string; machine: string; modelTiers: ModelTiers; templateFile: string; planPartExperimentRole?: string }, revoke: (token: string) => void, metrics: Pick<Awaited<ReturnType<typeof createMetrics>>, "record" | "recordRoleGrantEvent" | "recordSelection">, resolveSource: ResolveProcessSource, _legacyThreshold?: () => Promise<number>, ledger?: ReturnType<typeof createActiveCardLedger>) {
+export function createStart(bb: BbPluginApi, mint: (request: { projectId: string; parentThreadId: string; brief: string; activeCardAttemptId?: string; verifiedCardAdmission?: boolean; verifiedManagerAdmission?: boolean }) => Promise<{ prompt: string; token: string }>, policy: (id: string) => { method: string; script: string; remote: string; branch: string; machine: string; modelTiers: ModelTiers; templateFile: string }, revoke: (token: string) => void, metrics: Pick<Awaited<ReturnType<typeof createMetrics>>, "record" | "recordRoleGrantEvent" | "recordSelection">, resolveSource: ResolveProcessSource, _legacyThreshold?: () => Promise<number>, ledger?: ReturnType<typeof createActiveCardLedger>) {
   const activeCards = createActiveCards(bb.sdk);
   const controller = new AbortController();
   bb.onDispose(() => controller.abort());
@@ -209,7 +207,6 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
     const mode = request.dryRun ? "dry-run" : "start";
     let tracked = false, enteredMint = false, reason = "request_error";
     let sourceCommit: string | null = null;
-    let experiment: ExperimentAssignment | undefined;
     let attemptId: string | undefined;
     const diagnostics: { stderr: string; exitCode?: number | null } = { stderr: "" };
     const operation = async () => {
@@ -269,7 +266,6 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
           refreshParentRole = () => requireCardParent(bb.sdk, card, request.projectId, request.parentThreadId, signal);
           await refreshParentRole();
         }
-        await requireRecapApproval(bb.sdk, card, role, signal);
         if (ledger) {
           if (!card.task.id || !card.project.id) throw admissionUnavailable();
           cardScope = { taskId: card.task.id, workBoardProjectId: card.project.id, bbProjectId: request.projectId, role, cardKey: card.task.key };
@@ -312,8 +308,6 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
             showCard: key => showWorkBoardCard(env, key, signal),
             checkCard: (card, role, required) => checkCard(card, role, env, required),
             showPlanPart: (key, version, part) => readWorkBoard(env, ["plan", "show", key, "--version", String(version), "--section=" + part, "--json"], signal),
-            planPartExperimentRole: rules.planPartExperimentRole,
-            onAssignment: assignment => { experiment = assignment; },
           });
         } catch (error) {
           if (error instanceof StartRefusal) reason = error.reasonCode;
@@ -586,8 +580,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
       }
       signal.throwIfAborted();
       const common = { projectId: request.projectId, parentThreadId: request.parentThreadId, sourceBranch, sourceCommit,
-        ...(host ? { hostId: host.id } : {}), ...(providerPace ? { providerPace } : {}),
-        ...(experiment ? { experimentArm: experiment.arm } : {}) };
+        ...(host ? { hostId: host.id } : {}), ...(providerPace ? { providerPace } : {}) };
       const recordMissingRoleGrants = () => {
         if (missingRoleGrants) recordRoleGrantEvent({
           ...missingRoleGrants, projectId: request.projectId, operation: mode, sourceCommit: common.sourceCommit,
@@ -670,7 +663,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
       const admission = await mint({
         projectId: request.projectId, parentThreadId: request.parentThreadId,
         brief: marker ? `${build.brief}\n\n${marker}` : build.brief,
-        ...(attemptId ? { activeCardAttemptId: attemptId } : {}), ...(experiment ? { experiment } : {}),
+        ...(attemptId ? { activeCardAttemptId: attemptId } : {}),
         ...(source?.cardAdmissionRequired ? (managerSuccessor ? { verifiedManagerAdmission: true } : { verifiedCardAdmission: true }) : {}),
       }).catch(async error => {
         await settleNoStart("dispatching");
@@ -718,11 +711,10 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
     try {
       const result = await next;
       const pace = result.dryRun ? undefined : result.providerPace;
-      record(request.projectId, mode, "success", pace || experiment ? {
-        fallback: pace?.fallback, override: pace?.override,
-        ...(!result.dryRun && pace?.notice ? { paceNotice: { ...pace.notice, childThreadId: result.threadId } } : {}),
-        paceReadings: pace?.providers.flatMap(({ providerId, sourceKind }) => sourceKind ? [{ providerId, sourceKind }] : []),
-        ...(experiment && !result.dryRun ? { experiment, childThreadId: result.threadId } : {}),
+      record(request.projectId, mode, "success", pace ? {
+        fallback: pace.fallback, override: pace.override,
+        ...(!result.dryRun && pace.notice ? { paceNotice: { ...pace.notice, childThreadId: result.threadId } } : {}),
+        paceReadings: pace.providers.flatMap(({ providerId, sourceKind }) => sourceKind ? [{ providerId, sourceKind }] : []),
         parentThreadId: request.parentThreadId, sourceCommit, card: builderCard(request.args),
       } : undefined);
       return result;
@@ -746,7 +738,6 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         record(request.projectId, mode, signal.aborted ? "cancelled" : reason, {
           parentThreadId: request.parentThreadId, sourceCommit, card: builderCard(request.args),
           stderr: firstCode ? JSON.stringify({ reasonCode: firstCode }) : null,
-          ...(experiment && !request.dryRun ? { experiment } : {}),
         });
       }
       if (authorityRefusal && !enteredMint && !signal.aborted) throw error;
