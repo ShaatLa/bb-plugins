@@ -30,7 +30,9 @@ async function fixture() {
     task: { id: "task_a", key: "EXA-1", title: "Example", status: "in_progress", archivedAt: null, type: "task",
       description: "Scope: plugins/example/", progressNote: "Plan approved.\nNext: implement.", progressKind: "working",
       progressUpdatedAt: "2026-01-02T03:04:05.000Z" },
-    project: { id: "tracker_example", linkedBbProjectId: "proj_example" },
+    project: { id: "tracker_example", linkedBbProjectId: "proj_example",
+      statuses: ["backlog", "in_progress", "in_review", "done"].map(id => ({ id })),
+      workflowPolicy: { inProgressStatus: "in_progress", reviewStatus: "in_review", testingStatus: "in_testing", bugfixStatus: "in_progress" } },
     dependencies: { blockedBy: [] },
     plan: { state: "approved", version: 2, approvedVersion: 2, body: "Example plan", updatedBy: "agent (thr_author)" },
     contextPack: { version: 4, briefText: "Context Pack\nread: plugins/example/a.ts" },
@@ -150,6 +152,55 @@ it("gives the lead the report commands and each role its notification lines", as
     expect(brief).toContain("Leave your result on the card, then end your turn.");
     expect(brief).toContain("ask the owner on the card with `bb work-board question add EXA-1 --kind decision --prompt TEXT --option TEXT --option TEXT`, then end your turn.");
   }
+});
+
+it("tells the lead which other cards are in work, their leads and open PRs", async () => {
+  const f = await fixture();
+  const section = async () => /## Other cards in work\n([\s\S]*?)\n\n/.exec((await f.built("lead")).brief)?.[1];
+  const own = { id: "task_a", key: "EXA-1", title: "Example" };
+  await f.set("list", { tasks: [own] });
+  expect(await section()).toBeUndefined();
+
+  const pr = (number: number, state: string, names: string[], excluded = false) => ({
+    link: { repository: "example/repo", excluded },
+    snapshot: { number, state, files: { entries: names.map(filename => ({ filename })), truncated: false } },
+  });
+  const tasks = [own, { id: "task_b", key: "EXA-2", title: "Second  card" }, { id: "task_c", key: "EXA-3", title: "Third" }];
+  await f.set("list", { tasks });
+  await f.set("threads-task_b", { taskThreads: [
+    { threadId: "thr_old", role: "lead", historicalLead: true }, { threadId: "thr_impl", role: "impl", historicalLead: false },
+    { threadId: "thr_second", role: "lead", historicalLead: false },
+  ] });
+  await f.set("pr-EXA-2", { links: [
+    pr(7, "open", ["plugins/one/a.ts", "plugins/one/lib/b.ts", "plugins/two/c.ts", "README.md"]),
+    pr(5, "merged", ["docs/a.md"]), pr(6, "open", ["docs/b.md"], true),
+  ] });
+  await f.set("threads-task_c", { taskThreads: [] });
+  await f.set("pr-EXA-3", { links: [{ link: { repository: "example/repo", excluded: false }, snapshot: null }] });
+  expect(await section()).toBe(
+    "- EXA-2 Second card · lead thr_second · PR example/repo#7 [., plugins/one, plugins/two]\n- EXA-3 Third · no lead · no open PR");
+  expect(await f.calls()).toContain("work-board list --project tracker_example --type task --status in_progress,in_review --json");
+  expect(await f.calls()).not.toContain("work-board show");
+
+  for (const role of childRoles) expect((await f.built(role)).brief).not.toContain("## Other cards in work");
+
+  await f.set("pr-EXA-3", { ok: false });
+  expect(await section()).toBeUndefined();
+  await f.set("list", { ok: false });
+  expect(await section()).toBeUndefined();
+});
+
+it("limits the length of the list of other cards", async () => {
+  const f = await fixture();
+  const tasks = Array.from({ length: 40 }, (_, index) => ({ id: `task_n${index}`, key: `EXA-${index + 2}`, title: "Long title ".repeat(20) }));
+  await f.set("list", { tasks });
+  for (const task of tasks) {
+    await f.set(`threads-${task.id}`, { taskThreads: [] });
+    await f.set(`pr-${task.key}`, { links: [] });
+  }
+  const lines = (await f.built("lead")).brief.split("## Other cards in work\n")[1]!.split("\n\n")[0]!.split("\n");
+  expect(lines.join("\n").length).toBeLessThan(2_100);
+  expect(lines.at(-1)).toBe(`- ${40 - (lines.length - 1)} more: \`bb work-board list --project EXA --status in_progress,in_review\``);
 });
 
 it("starts the lead of a card with an approved plan on the executor", async () => {

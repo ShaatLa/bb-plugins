@@ -154,6 +154,11 @@ diff from the approved version. If the builder output would exceed 1,000,000
 bytes, the diff, and then also the plan body, is replaced by the command that
 reads it.
 
+A `lead` brief also lists the project's other cards in work, one line each: key,
+title, lead thread, open PRs and the folders they change. It comes from Work
+Board's stored data (`list`, the `listTaskThreads` RPC and `pr list`), is cut at
+2,000 characters and is left out when no other card is in work or a read fails.
+
 `roleRules` is optional. Each entry is text, or `{ "file": "<absolute path>" }`
 read on the server, and goes only into that role's brief. An entry that is
 malformed, names a missing or unreadable file, is empty, is longer than 20,000

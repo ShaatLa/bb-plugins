@@ -26,6 +26,9 @@ PLANNING_ROLES = ("discovery", "planner", "critic")
 ROLE_CHOICES = f"Choose {', '.join(list(ROLE_RULES)[:-1])} or {list(ROLE_RULES)[-1]}."
 OUTPUT_LIMIT = 1_000_000
 RULES_LIMIT = 20_000
+NEIGHBORS_LIMIT = 2_000
+FOLDERS_LIMIT = 4
+IN_WORK_ROLES = ("inProgressStatus", "reviewStatus", "testingStatus", "bugfixStatus")
 TASK_KEY = re.compile(r"[A-Z][A-Z0-9]{0,9}-[0-9]{1,12}")
 PLUGIN = re.compile(r"[a-z0-9][a-z0-9_-]*")
 REVIEW_RANGE = re.compile(r"Review range: ([0-9a-f]{40})\.\.([0-9a-f]{40})(?=\s|$)")
@@ -46,11 +49,11 @@ def board_unavailable():
     return Refusal("board_unavailable", "Check that the BB server is reachable and Work Board is 0.231.0 or later.")
 
 
-def bb(*args):
+def bb(*args, stdin=None):
     try:
         result = subprocess.run(
             [os.environ.get("BB_CLI", "bb"), *args, "--json"],
-            capture_output=True, encoding="utf-8", timeout=15,
+            input=stdin, capture_output=True, encoding="utf-8", timeout=15,
         )
         data = json.loads(result.stdout)
     except (OSError, ValueError, subprocess.TimeoutExpired):
@@ -217,6 +220,62 @@ def report_commands(key):
     )
 
 
+def folders(files):
+    """Name the folders a PR changes, at most two levels deep."""
+    names = sorted({"/".join(item["filename"].split("/")[:-1][:2]) or "." for item in files["entries"]})
+    more = len(names) - FOLDERS_LIMIT
+    shown = ", ".join(names[:FOLDERS_LIMIT]) + (f" +{more} more" if more > 0 else "")
+    return shown + (" (file list truncated)" if files["truncated"] else "")
+
+
+def neighbor_line(task):
+    """One line for a card in work, from Work Board's stored reads only."""
+    query = json.dumps({"taskId": task["id"], "reconcile": False})
+    threads = bb("plugin", "rpc", "call", "work-board", "listTaskThreads", "--input-file", "/dev/stdin", stdin=query)["taskThreads"]
+    lead = next((row["threadId"] for row in threads if row["role"] == "lead" and not row["historicalLead"]), None)
+    prs = []
+    for entry in bb("work-board", "pr", "list", task["key"])["links"]:
+        snapshot = entry["snapshot"]
+        if entry["link"]["excluded"] or not snapshot or snapshot["state"] not in ("open", "draft"):
+            continue
+        files = snapshot.get("files")
+        changed = f" [{folders(files)}]" if files and files["entries"] else ""
+        prs.append(f"PR {entry['link']['repository']}#{snapshot['number']}{changed}")
+    title = " ".join(task["title"].split())
+    if len(title) > 60:
+        title = f"{title[:59]}…"
+    parts = [f"- {task['key']} {title}", f"lead {lead}" if lead else "no lead", "; ".join(prs) or "no open PR"]
+    return " · ".join(parts)
+
+
+def neighbors(card):
+    """List the project's other cards in work. The list only informs, so a failed read drops it."""
+    try:
+        project = card["project"]
+        # The policy can name statuses the project does not have, and `list` refuses those.
+        roles = {project["workflowPolicy"].get(name) for name in IN_WORK_ROLES}
+        statuses = [item["id"] for item in project["statuses"] if item["id"] in roles]
+        if not statuses:
+            return None
+        tasks = bb(
+            "work-board", "list", "--project", project["id"], "--type", "task",
+            "--status", ",".join(statuses),
+        )["tasks"]
+        others = [task for task in tasks if task["key"] != card["task"]["key"]]
+        lines, size = [], 0
+        for task in others:
+            line = neighbor_line(task)
+            size += len(line) + 1
+            if size > NEIGHBORS_LIMIT:
+                prefix = card["task"]["key"].rsplit("-", 1)[0]
+                lines.append(f"- {len(others) - len(lines)} more: `bb work-board list --project {prefix} --status {','.join(statuses)}`")
+                break
+            lines.append(line)
+    except (Refusal, TypeError, AttributeError, KeyError):
+        return None
+    return "\n".join(lines) or None
+
+
 def role_instructions(card, role, exempt):
     task, plan = card["task"], card.get("plan")
     key, rule = task["key"], ROLE_RULES[role]
@@ -336,6 +395,9 @@ def assemble(card, config, request, role, provider, model, reason, scope):
             for item in open_predecessors
         )
         sections.append(f"## Open predecessors\n{entries}")
+    others = neighbors(card) if role == "lead" else None
+    if others:
+        sections.append(f"## Other cards in work\n{others}")
     description = quote(task.get("description") or "")
     if role == "lead":
         description = f"{quote(task['title'])}\n\n{description}"
