@@ -113,6 +113,8 @@ describe("status gate in a project that requires planning", () => {
     const task = card("Work", { status: "in_progress" });
     const other = card("Other", { status: "in_progress" });
     store.tasks.updateProject(project.id, { planning: "required" });
+    // Without a Planning status a card that loses approval has nowhere to return to, so it stays in work.
+    store.tasks.updateProject(project.id, { workflowPolicy: workflowPolicySchema.parse({ ...store.tasks.getProject(project.id)!.workflowPolicy, planningStatus: null }) });
     withPlan(task.id, "approved");
     // The plan loses approval with a new version: the card is not pushed out and keeps moving.
     store.tasks.updateTask(task.id, { title: "Edited while unapproved" });
@@ -436,7 +438,9 @@ describe("notice to executors", () => {
     expect(f.sent().map((entry) => entry[0].threadId)).toEqual(["thr_executor"]);
     expect(f.sent()[0]![0].input[0]!.text).toContain("EXA-1 · plan v2 is draft (a new version was saved); it is no longer approved");
     // Owner feedback: the decision-message recipients (the version's author) get no extra notice.
+    // The lost approval returned the card to Planning; a card without a lead goes back into work by hand.
     f.plans.setState(task.id, "approved", owner);
+    f.store.tasks.updateTask(task.id, { status: "in_progress" });
     await f.call("createPlanNote", { taskId: task.id, kind: "general", body: "Stop." });
     const before = f.sent().length;
     await f.call("sendPlanFeedback", { taskId: task.id, author: owner });
@@ -445,6 +449,7 @@ describe("notice to executors", () => {
     // setTaskPlanState out of approved.
     f.plans.save({ taskId: task.id, op: "replace", baseVersion: 2, body: `${PLAN}Three.\n`, summary: "x", author });
     f.plans.setState(task.id, "approved", owner);
+    f.store.tasks.updateTask(task.id, { status: "in_progress" });
     const sentBefore = f.sent().length;
     await f.call("setTaskPlanState", { taskId: task.id, state: "changes_requested", author: owner });
     expect(f.sent().slice(sentBefore).map((entry) => entry[0].threadId)).toEqual(["thr_author", "thr_executor"]);

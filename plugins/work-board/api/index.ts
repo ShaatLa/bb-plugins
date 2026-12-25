@@ -1043,13 +1043,13 @@ export function createPlanReviewFlow(bb: BbPluginApi, store: TasksApiStore) {
   return {
     sendFeedback: async (taskId: string, by: PlanAuthor, reviewerVersion?: number) => {
       const before = plans.head(taskId)?.state;
+      // Eligibility for the executor notice is read before the write, which may move the card back to Planning.
+      const inWork = before === "approved" && cardInWork(store.tasks, taskId);
       const snapshots: OracleSnapshot[] = [];
       const outcome = runNoteWrite(bb, store, () => ({ taskId, ...notes.sendFeedback(taskId, by, reviewerVersion, snapshots) }), { comments: true });
       if (!outcome.ok) return outcome;
       snapshots.forEach(snapshot => dispatchOracle(bb, snapshot));
       const { plan, version, body, taskKey, notes: sent, reviewer } = outcome.result;
-      // Eligibility for the executor notice is read at the commit, before the delivery below can take any time.
-      const inWork = before === "approved" && cardInWork(store.tasks, taskId);
       // The feedback is saved above; delivery only wakes the author, and its failure is reported, not undone.
       const text = () => buildFeedbackMessage({ taskKey, version, notes: orderNotes(sent, body), by: reviewerVersion === undefined ? "the owner" : actorLabel(by), reviewer, holdInstruction: iterationHoldInstruction(planIterationDecision(bb.storage.database(), store.tasks, taskId).decision) });
       const recipients = plans.resultRecipients(taskId, version);
@@ -1305,6 +1305,7 @@ export function registerHandlers(
     getPlanIterationDecision: ({ taskId }) => planIterationDecision(bb.storage.database(), store.tasks, taskId),
     saveTaskPlan: async (input) => {
       const before = plans.head(input.taskId)?.state;
+      const inWork = before === "approved" && cardInWork(store.tasks, input.taskId);
       const snapshots: OracleSnapshot[] = [];
       const result = planWrite(() => {
         const saved = store.transaction(() => plans.saveAttempt(input, snapshots));
@@ -1319,7 +1320,7 @@ export function registerHandlers(
       if (!result.ok) return result;
       const { scopeFrom, ...saved } = result;
       if (before === "approved")
-        await noticeLeftApproved(bb, store.tasks, { taskId: input.taskId, version: saved.plan.version, state: saved.plan.state, reason: "a new version was saved", changedBy: input.author.threadId });
+        await noticeLeftApproved(bb, store.tasks, { taskId: input.taskId, version: saved.plan.version, state: saved.plan.state, reason: "a new version was saved", changedBy: input.author.threadId, inWork });
       if (!scopeFrom) return saved;
       recordScopeChange(bb, store, input, scopeFrom.approved);
       return { ...saved, scopeChange: { approved: scopeFrom.approved } };
@@ -1381,6 +1382,7 @@ export function registerHandlers(
     },
     setTaskPlanState: async ({ taskId, state, author }) => {
       const before = plans.head(taskId)?.state;
+      const inWork = before === "approved" && cardInWork(store.tasks, taskId);
       const snapshots: OracleSnapshot[] = [];
       const write = () => planWrite(() => plans.setState(taskId, state, author, undefined, snapshots));
       // The entry into review is validated like a submit, one step per card; a repeat of the state only snapshots the plan.
@@ -1399,7 +1401,6 @@ export function registerHandlers(
       snapshots.forEach(snapshot => dispatchOracle(bb, snapshot));
       // A repeated state changed nothing and sends nothing. An approval or a request for changes reaches the waiting
       // author like the dedicated owner commands do, and the outcome is returned.
-      const inWork = before === "approved" && cardInWork(store.tasks, taskId);
       let deliveries: Awaited<ReturnType<typeof deliverPlanReview>>["deliveries"] = [];
       if (result.changed && (state === "approved" || state === "changes_requested")) {
         const task = store.tasks.getTask(taskId)!;

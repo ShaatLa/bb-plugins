@@ -4,7 +4,8 @@ import { threadUnavailable } from "../lifecycle/thread-links";
 import { managerOf } from "../queue/store";
 import { consumeGrant, type GrantRequest } from "../session-roles/grants";
 import { isClosedStatus } from "../shared/workflow-policy";
-import { hasPlan, normalizeExemptionReason, readExemption, removeExemption, writeExemption } from "./record";
+import { activeLeadOf, hasPlan, normalizeExemptionReason, planExemptionActive, readExemption, removeExemption, writeExemption } from "./record";
+import { followPlan } from "../plans/status-follow";
 import { syncPlanDebt } from "../plan-debt/store";
 import { criticalHold } from "../triage/store";
 
@@ -18,9 +19,7 @@ export const sessionAvailable = async (bb: BbPluginApi, threadId: string): Promi
 
 export type Authority = "manager" | "lead";
 
-/** The card's one current lead: the exact non-historical lead slot, or null. A former lead and a retired one hold nothing. */
-export const activeLeadOf = (db: Database, taskId: string): string | null =>
-  db.prepare<[string], { thread_id: string }>("SELECT thread_id FROM task_threads WHERE task_id = ? AND role = 'lead' AND historical_lead = 0").get(taskId)?.thread_id ?? null;
+export { activeLeadOf };
 
 /**
  * Which authority `caller` has over this card under the project's policy, or why it has none. The manager may always act (including clearing a
@@ -85,6 +84,7 @@ export function setPlanExemption(db: Database, input: SetExemptionInput): { hold
   if (input.enabled) {
     writeExemption(db, task.id, { reason, byThreadId: holder, at: new Date().toISOString() });
     input.store.createComment({ taskId: task.id, kind: "system", authorName: "Work Board", body: `Plan exemption set on ${task.key} by @thread:${holder} (${authority}): ${reason}` });
+    if (planExemptionActive(db, task, project)) followPlan(db, input.store, task.id, "exempted", "plan exemption recorded");
   } else {
     removeExemption(db, task.id);
     input.store.createComment({ taskId: task.id, kind: "system", authorName: "Work Board", body: `Plan exemption cleared on ${task.key} by @thread:${holder} (${authority}): ${reason}` });

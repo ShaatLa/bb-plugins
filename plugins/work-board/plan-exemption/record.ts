@@ -13,6 +13,10 @@ export type PlanExemptionRecord = { reason: string; byThreadId: string; at: stri
 /** The record as a read shows it; `active` says whether it exempts the card now (see `planExemptionActive`). */
 export type PlanExemptionView = PlanExemptionRecord & { active: boolean };
 
+/** The card's one current lead: the exact non-historical lead slot, or null. A former lead and a retired one hold nothing. */
+export const activeLeadOf = (db: Database, taskId: string): string | null =>
+  db.prepare<[string], { thread_id: string }>("SELECT thread_id FROM task_threads WHERE task_id = ? AND role = 'lead' AND historical_lead = 0").get(taskId)?.thread_id ?? null;
+
 /** The reason a person gave: trimmed, one line, at most 512 UTF-8 bytes, and free of secrets (nothing is echoed back on refusal). */
 export function normalizeExemptionReason(value: unknown, subject = "plan exemption"): string {
   if (typeof value !== "string" || !value.trim()) throw new Error(`A ${subject} needs a reason`);

@@ -10,6 +10,7 @@ import { prLinkSchema, prSnapshotSchema } from "../shared/git-sync";
 import { planDebtService } from "./service";
 import { dropManagerCopies, openPlanDebt, repairExemptPlanDebt, syncPlanDebt } from "./store";
 import { writeExemption } from "../plan-exemption/record";
+import { getWorkflowPolicy } from "../shared/workflow-policy";
 
 const owner: PlanAuthor = { kind: "person", threadId: null, name: "Owner" };
 const author: PlanAuthor = { kind: "agent", threadId: "thr_author", name: "agent (thr_author)" };
@@ -48,6 +49,8 @@ function setupDebt() {
   };
   const card = (title: string, status = "in_progress") => store.tasks.createTask({ projectId: tracker.id, title, status });
   const require = () => store.tasks.updateProject(tracker.id, { planning: "required" });
+  /** A card that loses approval then has no Planning status to return to, so it stays in work and in debt. */
+  const noPlanningStatus = () => store.tasks.updateProject(tracker.id, { workflowPolicy: getWorkflowPolicy({ workflowPolicy: { ...store.tasks.getProject(tracker.id)!.workflowPolicy, planningStatus: null } }) });
   const executor = (taskId: string, threadId = "thr_worker", parent?: string) => {
     store.tasks.upsertTaskThread({ taskId, threadId, presetName: "Worker", title: "W", liveStatus: "working", linkOrigin: parent ? "discovery" : "manual" });
     threads.threads.set(threadId, { status: "active", ...(parent ? { parent } : {}) });
@@ -69,7 +72,7 @@ function setupDebt() {
   const ask = (taskId: string, extra: Record<string, unknown> = {}) => call("createQuestion", { taskId, kind: "decision", prompt: "Which one?", options: ["A", "B"], mode: "single", ...extra });
   const answer = (question: { id: string; revision: number; options: { id: string }[] }, pick = true) => call("answerQuestion", { questionId: question.id, revision: question.revision, selectedOptionIds: pick ? [question.options[0]!.id] : [], authorName: "Owner" });
   const allowRepository = () => call("setGitSyncConfig", { projectId: tracker.id, config: { repositories: ["owner/repo"] } });
-  const result = { ...f, plans, service, card, require, executor, withPlan, episodes, open, age, notices, to, reminders, call, cli, ask, answer, allowRepository, failSendsTo };
+  const result = { ...f, plans, service, card, require, noPlanningStatus, executor, withPlan, episodes, open, age, notices, to, reminders, call, cli, ask, answer, allowRepository, failSendsTo };
   fixtures.push(result);
   return result;
 }
@@ -133,6 +136,7 @@ describe("episodes", () => {
     const task = f.card("Debt");
     f.withPlan(task.id, "approved");
     f.require();
+    f.noPlanningStatus();
     expect(f.episodes(task.id)).toEqual([]);
     f.plans.save({ taskId: task.id, op: "replace", baseVersion: 1, body: "# Plan v2\n", summary: "Edit", author });
     f.plans.setState(task.id, "approved", owner);
@@ -312,6 +316,7 @@ describe("the 24 h reminder", () => {
     const task = f.card("Debt");
     f.executor(task.id);
     f.require();
+    f.noPlanningStatus();
     f.age(25);
     await f.service.scan();
     f.plans.save({ taskId: task.id, op: "replace", baseVersion: 0, body: "# Plan\n", summary: "Plan", author });
@@ -536,6 +541,7 @@ describe("reminder delivery", () => {
     const task = f.card("Debt");
     f.executor(task.id);
     f.require();
+    f.noPlanningStatus();
     f.age(25);
     let release!: () => void;
     f.threads.sendGate = new Promise<void>((resolve) => { release = resolve; });

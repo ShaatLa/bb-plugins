@@ -13,6 +13,7 @@ import { refreshIterationQuestionCopy } from "./iteration-question-copy";
 import type { OracleSnapshot } from "../structured/oracle";
 import { PLAN_MECHANICAL_HINT, refusePlanIteration, ensurePlanIterationHold } from "./iteration-limit";
 import { syncPlanDebt } from "../plan-debt/store";
+import { followPlan } from "./status-follow";
 import { countPlanChanges, diffPlanBodies, type PlanDiff } from "../shared/plan-diff";
 import {
   applyPlanEdits,
@@ -388,7 +389,6 @@ export function createPlanStore(db: Database, tasks: TasksStore) {
     if (exemption) comment(input.taskId, by, `Plan exemption cleared: the first plan (v1) was saved (recorded by @thread:${exemption.byThreadId}: ${exemption.reason})`);
     // Every scope change moves scope_changed_at to the latest one.
     if (scopeChange) db.prepare("UPDATE task_plans SET scope_changed_at = ? WHERE task_id = ?").run(createdAt, input.taskId);
-    syncPlanDebt(db, input.taskId);
     if (current) refreshIterationQuestionCopy(db, { taskId: input.taskId }, snapshots);
 
     closePendingReview(db, input.taskId, "superseded", by.name);
@@ -414,6 +414,9 @@ export function createPlanStore(db: Database, tasks: TasksStore) {
       tasks.updateTask(task.id, { status: planning, statusLog: { by: "Work Board", cause: "plan v1 written" } });
       movedTo = { status: planning, label: statusLabel(planning, project!.statuses) };
     }
+    if (current?.state === "approved") movedTo = followPlan(db, tasks, task.id, "left", `plan v${version} saved`);
+    // After the move: debt opened for a card that is about to leave the work zone would close again at once.
+    syncPlanDebt(db, input.taskId);
     return { plan: headOf(planRow(input.taskId)!), version: versionOf(versionRow(input.taskId, version)!), movedTo, defectFixOf: defectOf, scopeFrom: scopeChange ? { approved: approvedFrom! } : null };
   });
 
@@ -427,8 +430,10 @@ export function createPlanStore(db: Database, tasks: TasksStore) {
     const row = planRow(taskId)!;
     const updatedAt = new Date().toISOString();
     db.prepare("UPDATE task_plans SET state = ?, updated_at = ? WHERE task_id = ?").run(state, updatedAt, taskId);
-    syncPlanDebt(db, taskId);
     comment(taskId, by, `Plan v${row.version} ${text} by ${by.name}`);
+    if (state === "approved") followPlan(db, tasks, taskId, "approved", `plan v${row.version} approved`);
+    else if (state === "changes_requested" && row.state === "approved") followPlan(db, tasks, taskId, "left", `changes requested on plan v${row.version}`);
+    syncPlanDebt(db, taskId);
     return { plan: headOf(planRow(taskId)!), version: null };
   }
 

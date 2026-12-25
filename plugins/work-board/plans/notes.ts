@@ -10,6 +10,7 @@ import { findSection, getSection } from "../shared/plan";
 import { assertNoSecrets } from "../shared/secret-guard.js";
 import { reviewerRefusal } from "./pause";
 import { syncPlanDebt } from "../plan-debt/store";
+import { followPlan } from "./status-follow";
 import { assertPlanning, closePendingReview, PlanError, startReview } from "./store";
 import { criticalHold } from "../triage/store";
 import { ensurePlanIterationHold } from "./iteration-limit";
@@ -266,9 +267,10 @@ export function createPlanNoteStore(db: Database, tasks: TasksStore, head: (task
     db.prepare(`UPDATE task_plan_notes SET state = 'sent', sent_in_version = ?, sent_at = ?, updated_at = ? WHERE id IN (${ids.map(() => "?").join(", ")})`).run(plan.version, now, now, ...ids);
     db.prepare("UPDATE task_plans SET state = 'changes_requested', updated_at = ? WHERE task_id = ?").run(now, taskId);
     ensurePlanIterationHold(db, tasks, taskId, snapshots);
-    syncPlanDebt(db, taskId);
     closePendingReview(db, taskId, "changes_requested", reviewerVersion === undefined ? by.name : by.threadId!);
     tasks.createComment({ taskId, kind: "system", authorName: by.name, body: `Plan v${plan.version}: changes requested by ${by.name} · ${plural(drafts.length, "note")}` });
+    if (plan.state === "approved") followPlan(db, tasks, taskId, "left", `changes requested on plan v${plan.version}`);
+    syncPlanDebt(db, taskId);
     return { plan: head(taskId)!, version: plan.version, body: plan.body, taskKey: task.key, notes: drafts.map((row) => fresh(row.id)), reviewer: reviewerOf(plan) };
   });
 
@@ -311,9 +313,10 @@ export function createPlanNoteStore(db: Database, tasks: TasksStore, head: (task
     // Only a version past the reported one answers a plan defect. Runs before the update below moves `approved_version`.
     db.prepare("UPDATE task_triage SET defect_comment_id = NULL WHERE task_id = ? AND (SELECT approved_version FROM task_plans WHERE task_id = task_triage.task_id) < ?").run(taskId, plan.version);
     db.prepare("UPDATE task_plans SET state = 'approved', updated_at = ?, approved_version = ?, approved_at = ?, scope_changed_at = NULL, first_approved_version = COALESCE(first_approved_version, ?) WHERE task_id = ?").run(now, plan.version, now, plan.version, taskId);
-    syncPlanDebt(db, taskId);
     closePendingReview(db, taskId, "approved", reviewerVersion === undefined ? by.name : by.threadId!);
     tasks.createComment({ taskId, kind: "system", authorName: by.name, body: `Plan v${plan.version}: approved by ${by.name}${shown ? ` · note: ${shown}` : ""}` });
+    followPlan(db, tasks, taskId, "approved", `plan v${plan.version} approved`);
+    syncPlanDebt(db, taskId);
     return { plan: head(taskId)!, version: plan.version, taskKey: task.key, note: text ?? null, ownerPending: false };
   });
 
