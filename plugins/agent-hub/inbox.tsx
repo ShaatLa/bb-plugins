@@ -506,7 +506,7 @@ export const History = memo(function History({ threadId, groups, autoOpenKeys, l
   const asks = groups.flatMap(({ group }) => group).filter(item => item.kind === 'for_me').map(item => item.question);
   return <AskQuestionsContext.Provider value={asks}><ul className="divide-y divide-border-seam pl-4 pr-[max(0px,calc(1rem-var(--scrollbar,0px)))] [&>:has(+[data-new])]:border-b-0 [&>:has(+[data-paired])]:border-b-0" aria-label="History">{launchBrief && <li data-spawn-brief className="space-y-1 py-3">
     <div className="text-xs text-muted-foreground">From Spawn Gate</div>
-    <div className="break-words text-sm text-foreground"><Markdown content={launchBrief} /></div>
+    <div className="break-words text-sm text-foreground"><InlineCommentText threadId={threadId!} text={launchBrief} /></div>
   </li>}{groups.map(({ group, part, updates, late, paired }, i) => { const ids = [...group.map(member => part === 'answer' ? `${member.id}:answer` : member.id), ...(late ?? []).map(member => `${member.id}:answer`)], lit = flash !== null && ids.includes(flash); const row = <HistoryRow key={keys[i]} {...{ group, part, updates, late, paired, lit, settled, onJump }} live={i === groups.length - 1} reveal={lit ? flash : null} autoOpen={!!updates && !!autoOpenKeys?.has(group[0]!.id)} isNew={part !== 'question' && group.some(member => member.id === markId)} />; if (i > lastSeen && group.at(-1)!.kind !== 'mine') animated.current.add(keys[i]!); return animated.current.has(keys[i]!) ? <Reveal key={keys[i]} show>{row}</Reveal> : row; })}</ul></AskQuestionsContext.Provider>;
 });
 // Compact relative time, like chat lists: now, 5m, 3h, 2d.

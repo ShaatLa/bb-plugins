@@ -1,8 +1,9 @@
-import { Fragment, useEffect, useId, useRef, useState } from 'react';
+import { Fragment, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { Markdown, UrlLink, experimental_Icon as Icon, experimental_ImageLightbox as ImageLightbox, experimental_useRpcQuery as useQuery, useBbNavigate, useSdk } from '@get-bb/plugin-sdk/app';
 import { z } from 'zod';
 import { rpcContract } from './contract';
 import { linkTaskKeys, useWorkBoard } from './task-links';
+import { sentMarkdown } from './sent-markdown';
 
 // bb's chat shows inline-vis pages (an ::inline-vis{file="…"} directive, or an ```inline-vis fenced page) through the
 // built-in inline-vis plugin, but the Markdown bb lends plugins leaves them as text. The chat here splits them out and
@@ -12,8 +13,9 @@ export type Segment = { kind: 'markdown'; text: string } | { kind: 'file'; file:
 
 const DIRECTIVE = /^::inline-vis\{([^}\n]*)\}\s*$/, TASK = /^::task\{key="([A-Za-z][A-Za-z0-9]*-\d+)"\}\s*$/, FENCE = /^ {0,3}(`{3,}|~{3,})\s*([^\s`]*)/;
 
-/** Splits a message into Markdown runs, directive pages and fenced pages; directives inside other fences stay text. */
-export function splitInlineVis(text: string): Segment[] {
+/** Splits a message into Markdown runs, directive pages and fenced pages; directives inside other fences stay text.
+    With `tasksOnly` the pages stay text too. */
+export function splitInlineVis(text: string, tasksOnly = false): Segment[] {
   const segments: Segment[] = [], lines = text.split('\n');
   let markdown: string[] = [], fence: { marker: string; page: string[] | null } | null = null;
   const flush = () => { if (markdown.join('\n').trim()) segments.push({ kind: 'markdown', text: markdown.join('\n') }); markdown = []; };
@@ -24,10 +26,10 @@ export function splitInlineVis(text: string): Segment[] {
       markdown.push(line); if (close) fence = null; continue;
     }
     const open = FENCE.exec(line);
-    if (open) { const page = open[2]!.toLowerCase() === 'inline-vis'; if (page) flush(); else markdown.push(line); fence = { marker: open[1]!, page: page ? [] : null }; continue; }
+    if (open) { const page = !tasksOnly && open[2]!.toLowerCase() === 'inline-vis'; if (page) flush(); else markdown.push(line); fence = { marker: open[1]!, page: page ? [] : null }; continue; }
     // Work Board's ::task card, which bb's chat draws and the lent Markdown leaves as text.
     const task = TASK.exec(line.trim()); if (task) { flush(); segments.push({ kind: 'task', key: task[1]!.toUpperCase() }); continue; }
-    const directive = DIRECTIVE.exec(line.trim());
+    const directive = !tasksOnly && DIRECTIVE.exec(line.trim());
     if (directive) {
       const attrs = Object.fromEntries([...directive[1]!.matchAll(/([\w-]+)="([^"]*)"/g)].map(m => [m[1]!, m[2]!]));
       if (attrs.file) { flush(); segments.push({ kind: 'file', file: attrs.file, source: attrs.source === 'thread-storage' ? 'thread-storage' : 'workspace' }); continue; }
@@ -154,10 +156,17 @@ export function TaskCard({ taskKey }: { taskKey: string }) {
   </UrlLink>;
 }
 
-export function AgentMarkdown({ content, threadId }: { content: string; threadId: string }) {
+// A sent message keeps the single line breaks people type without Markdown; bb's renderer folds them into one paragraph.
+// Its hard breaks come as a <br> plus that same line break, so the <br> goes. A list item holding blocks is left out: the
+// line break after its last block would show as an empty line.
+const SENT = '[&_p]:whitespace-pre-wrap [&_li:not(:has(>p,>ul,>ol,>pre,>div,>blockquote))]:whitespace-pre-line [&_br]:hidden';
+/** A message in the Markdown of an agent's reply. A sent one (the owner's, another session's, a plugin's) also keeps its line
+    breaks, and its HTML and inline-vis pages stay text. */
+export function AgentMarkdown({ content, threadId, sent, className }: { content: string; threadId: string; sent?: boolean; className?: string }) {
   const env = useThreadEnv(threadId);
   const doc = env?.path ? { threadId, rootPath: env.path, target: { kind: 'workspace' as const, environmentId: env.id, path: 'index.md' } } : undefined;
-  const prefixes = useWorkBoard()?.projects.map(p => p.prefix) ?? [], markdown = (text: string) => <Markdown content={linkTaskKeys(text, prefixes)} experimental_document={doc} />;
-  if (!content.includes('inline-vis') && !content.includes('::task{')) return <LocalLinks threadId={threadId}>{markdown(content)}</LocalLinks>;
-  return <LocalLinks threadId={threadId}>{splitInlineVis(content).map((segment, i) => <Fragment key={i}>{segment.kind === 'markdown' ? markdown(segment.text) : segment.kind === 'page' ? <Page html={segment.html} /> : segment.kind === 'task' ? <TaskCard taskKey={segment.key} /> : <FilePage threadId={threadId} file={segment.file} source={segment.source} />}</Fragment>)}</LocalLinks>;
+  const source = useMemo(() => sent ? sentMarkdown(content) : content, [content, sent]);
+  const prefixes = useWorkBoard()?.projects.map(p => p.prefix) ?? [], markdown = (text: string) => <Markdown content={linkTaskKeys(text, prefixes)} className={sent ? `${SENT} ${className ?? ''}` : className} experimental_document={doc} />;
+  if (!source.includes('::task{') && (sent || !source.includes('inline-vis'))) return <LocalLinks threadId={threadId}>{markdown(source)}</LocalLinks>;
+  return <LocalLinks threadId={threadId}>{splitInlineVis(source, sent).map((segment, i) => <Fragment key={i}>{segment.kind === 'markdown' ? markdown(segment.text) : segment.kind === 'page' ? <Page html={segment.html} /> : segment.kind === 'task' ? <TaskCard taskKey={segment.key} /> : <FilePage threadId={threadId} file={segment.file} source={segment.source} />}</Fragment>)}</LocalLinks>;
 }

@@ -72,14 +72,14 @@ it('draws thread mentions in a deferred answer note', () => {
   const slot = renderSlot({ component:ItemCard }, { item:{ ...base, status:'deferred', answer:null, answerSeq:null, note:'Worker @thread:thr_worker is on it' } }, { sdk } as any);
   expect(Array.from(slot.container.querySelectorAll('[data-testid="bb-markdown"]')).map(m => m.textContent)).toContain('@thread:thr_worker');
 });
-it('keeps Markdown in queue rows and quoted text, as bb renders them', async () => {
+it('keeps Markdown in queue rows and sent quotes, as bb renders them', async () => {
   const text = '**EXA-1 · READY** from a lead';
   const row = { id:'q1', threadId:'thr_inline', content:[{ type:'text', text, mentions:[] }], updatedAt:1 };
   const slot = renderSlot({ component:Inbox }, {}, { rpc:{ recipients:() => ({ recipients:[{ threadId:'thr_inline', projectId:'p', threadTitle:'Inline', unread:1, lastAt:1, preview:'Done' }] }), list:() => ({ items:[item], nextCursor:null }), owed:() => ({ items:[] }) }, sdk:{ ...sdk, threads:{ ...sdk.threads, queuedMessages:{ list:async () => [row] } } } } as any);
   fireEvent.click(await slot.findByRole('option'));
   await waitFor(() => expect(slot.container.querySelector('[data-queue-row] [data-testid="bb-markdown"]')?.textContent).toBe(text));
   const quote = renderSlot({ component:InlineCommentText }, { text:'> **bold** quote\n\nreply', threadId:'thr_inline' }, { sdk } as any);
-  expect(quote.container.querySelector('[data-testid="bb-markdown"]')?.textContent).toBe('**bold** quote');
+  expect(quote.container.querySelector('[data-testid="bb-markdown"]')?.textContent).toBe('> **bold** quote\n\nreply');
 });
 it('keeps the card end in place when the group closes from its bottom bar, and the header when it closes from the top', () => {
   const items = [{ ...item, id:'ans_a', answer:'First' }, { ...item, id:'ans_b', answer:'Second' }];

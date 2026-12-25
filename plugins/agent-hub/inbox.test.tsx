@@ -1402,8 +1402,8 @@ describe('an answer waiting in the queue', () => {
         message = answerMessage; await refresh();
         expect(await history(slot).findByText(/Yes edited/)).toBeTruthy();
         // Still waiting for the server's word: the only "Ship it?" is the quote inside the answer message, not a question of its own.
-        const quoted = history(slot).getAllByText('Ship it?');
-        expect(quoted).toHaveLength(1); expect(quoted[0]!.closest('li')?.textContent).toContain('Yes edited');
+        const quoted = history(slot).getAllByText(/Ship it\?/);
+        expect(quoted).toHaveLength(1); expect(quoted[0]!.textContent).toContain('Yes edited');
         item = delivered; await refresh();
       }
       // The question is its own entry once delivered, so the answer message no longer quotes it.

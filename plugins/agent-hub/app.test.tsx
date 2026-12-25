@@ -125,8 +125,7 @@ describe('Answers app', () => {
     });
     it('keeps the quote of an ordinary quote reply', async () => {
       const slot = await render(quoted('Some other passage', 'My note'));
-      expect(slot.getByText('My note')).toBeTruthy();
-      expect(slot.getByText('Some other passage')).toBeTruthy();
+      expect(slot.getByTestId('bb-markdown').textContent).toBe('> Some other passage\n\nMy note');
     });
     it('renders an attachment-only reply without the quote', async () => {
       const slot = await render(quoted(ask, ''), [{ name: 'shot.png', mimeType: 'image/png', size: 1, path: '/tmp/shot.png' } as any]);
@@ -814,19 +813,17 @@ it('snoozes for the four local menu deadlines', async () => {
 });
 it('renders thread mentions in user questions through bb markdown', async () => {
   const { slot } = await setup({ list: () => ({ items: [item, { ...item, id: 'ans_mention', question: 'Send @thread:thr_abc123 the rules\nnow' }], nextCursor: null }) });
-  const chip = (await slot.findAllByTestId('bb-markdown')).find(node => node.textContent === '@thread:thr_abc123');
-  expect(chip).toBeTruthy();
-  expect(chip!.parentElement!.textContent).toBe('Send @thread:thr_abc123 the rules\nnow');
+  // bb's renderer makes the mention a chip inside the message, whose line break stays.
+  expect((await slot.findAllByTestId('bb-markdown')).map(node => node.textContent)).toContain('Send @thread:thr_abc123 the rules\nnow');
 });
 it('shows a pasted bb thread link as that thread\'s mention pill', async () => {
   const { slot } = await setup({ list: () => ({ items: [item, { ...item, id: 'ans_link', question: 'See http://127.0.0.1:38886/projects/proj_x/threads/thr_abc123 please' }], nextCursor: null }) });
-  await waitFor(() => expect(slot.getAllByTestId('bb-markdown').map(node => node.textContent)).toContain('@thread:thr_abc123'));
+  await waitFor(() => expect(slot.getAllByTestId('bb-markdown').map(node => node.textContent)).toContain('See @thread:thr_abc123 please'));
   expect(slot.container.textContent).not.toContain('127.0.0.1');
 });
 it('links task keys of known Work Board projects in user questions', async () => {
   const { slot } = await setup({ workBoardProjects: () => ({ available: true, projects: [{ id: 'p', name: 'Acme', prefix: 'ACM' }] }), list: () => ({ items: [item, { ...item, id: 'ans_task', question: 'See ACM-5, not GPT-6 or XACM-7, and [ACM-9](/plugins/work-board/work-board/task/ACM-9)' }], nextCursor: null }) });
-  await waitFor(() => expect(slot.getAllByTestId('bb-markdown').map(node => node.textContent)).toContain('[ACM-5](/plugins/work-board/work-board/task/ACM-5)'));
-  expect(slot.getAllByTestId('bb-markdown').map(node => node.textContent).filter(text => /ACM|GPT/.test(text!))).toEqual(['[ACM-5](/plugins/work-board/work-board/task/ACM-5)', '[ACM-9](/plugins/work-board/work-board/task/ACM-9)']);
+  await waitFor(() => expect(slot.getAllByTestId('bb-markdown').map(node => node.textContent)).toContain('See [ACM-5](/plugins/work-board/work-board/task/ACM-5), not GPT-6 or XACM-7, and [ACM-9](/plugins/work-board/work-board/task/ACM-9)'));
 });
 it('links task keys of connected Work Board projects in an agent question, but not in code or an existing link', async () => {
   const { ItemCard } = await import('./app');

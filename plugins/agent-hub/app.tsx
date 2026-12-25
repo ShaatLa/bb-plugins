@@ -504,11 +504,11 @@ export function ItemCard({ item, members, late, live = true, chat = false, marka
       {chat && (clamped || expanded) && <Button variant="ghost" size="sm" className="px-2" data-preserve-message-top aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? 'Collapse question' : 'Expand question'}</Button>}
     </div> : item.kind === 'update' ? <><IncomingHeader item={item} time={chat ? time : null} />
       {/* The quote has no header text: bb's [bb message from …] header, a notice's own line and a sender's leading [tag] are already in the header. */}
-      {quoteText && <div data-agent-message className="ml-3 mr-2 border-l-2 sm:ml-8 border-border-seam pl-3 text-sm text-muted-foreground"><div ref={question} className={`break-words ${expanded ? '' : '[&_p]:my-0 line-clamp-3'}`}><AgentMarkdown content={quoteText} threadId={item.threadId} /></div></div>}
+      {quoteText && <div data-agent-message className="ml-3 mr-2 border-l-2 sm:ml-8 border-border-seam pl-3 text-sm text-muted-foreground"><div ref={question} className={`break-words ${expanded ? '' : '[&_p]:my-0 line-clamp-3'}`}><AgentMarkdown sent content={quoteText} threadId={item.threadId} /></div></div>}
       {chat && hasQuote && <div className={`flex items-center gap-0.5 px-1 ${rowFade}`}>{!hasHeader && bare && <span className="pr-1">{time}</span>}{expandButton}{wholeReply(quoteText || item.question, item.id, item.questionSeq)}{!placeholder && <MessageCopy small link text={messageLink(item.projectId, item.threadId, item.questionSeq)} />}</div>}
     </> : part === 'answer' ? <div className="ml-auto flex w-fit min-w-0 max-w-[85%] sm:max-w-[70%] flex-col items-end gap-1">{group.map(echo)}</div> : <div className={`ml-auto flex ${inEdit ? 'w-full' : 'w-fit'} max-w-[85%] sm:max-w-[70%] flex-col items-end gap-1`}>
       {late?.map(echo)}
-      {group.map(member => inEdit && member === item ? <div key={member.id} data-sent-message-inline-editor className="w-full"><SentEditor /></div> : <div key={member.id} className={`${userBubble} ${saved && member === item ? 'opacity-70' : ''}`}>{(shown => <>{shown.text && <div ref={member === item ? question : undefined} className={`whitespace-pre-wrap break-words ${expanded ? '' : 'line-clamp-6'}`}><InlineCommentText threadId={member.threadId} text={shown.text} prefixes={workBoard?.projects.map(p => p.prefix)} /></div>}{shown.files.length > 0 && <ItemAttachments attachments={[...shown.files]} projectId={member.projectId} />}</>)(saved && member === item ? { text: saved.text, files: saved.files } : { text: ownText(member.question), files: member.attachments })}</div>)}
+      {group.map(member => inEdit && member === item ? <div key={member.id} data-sent-message-inline-editor className="w-full"><SentEditor /></div> : <div key={member.id} className={`${userBubble} ${saved && member === item ? 'opacity-70' : ''}`}>{(shown => <>{shown.text && <div ref={member === item ? question : undefined} className={`break-words ${expanded ? '' : 'line-clamp-6 [&_blockquote]:line-clamp-3'}`}><InlineCommentText threadId={member.threadId} text={shown.text} /></div>}{shown.files.length > 0 && <ItemAttachments attachments={[...shown.files]} projectId={member.projectId} />}</>)(saved && member === item ? { text: saved.text, files: saved.files } : { text: ownText(member.question), files: member.attachments })}</div>)}
       {saved && <div role="status" data-sent-edit-state className="flex items-center gap-2 text-xs text-muted-foreground">{saved.state === 'late' ? <>Saved, not shown yet<Button type="button" size="sm" variant="ghost" className="h-6 px-2 text-xs" onClick={saved.refresh}>Refresh</Button></> : 'Saving…'}</div>}
       {/* bb's row under the owner's own message: time, then Copy and Save, shown on hover (always on touch screens). */}
       {chat && <div className="flex items-center gap-[13px] text-muted-foreground">{time}<span className="flex items-center gap-0.5 opacity-60 transition-opacity hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100">
@@ -530,7 +530,7 @@ export function ItemCard({ item, members, late, live = true, chat = false, marka
     {part !== 'question' && item.answer && <>{/* An agent's question carries its asking turn, but the owner's reply has no work behind it. */}{chat && item.turnId && item.kind !== 'for_me' && <div className="px-2"><WorkLog threadId={item.threadId} turnId={item.turnId} sourceSeqStart={item.questionSeq} sourceSeqEnd={item.answerSeq} startedAt={item.createdAt} completedAt={item.answeredAt ?? item.updatedAt} answerSeq={item.answerSeq} answer={item.answer} /></div>}{item.kind !== 'for_me' ? <>{agentBody(fullText ?? item.answer, item.answerSeq)}{fullButton}</>
       /* The owner's reply goes into the chat as their own message (the question quoted), so the conversation shows that one
          bubble; elsewhere it stands under the question on the owner's side, as bb draws the owner's messages. */
-      : !chat || compact ? <div className="ml-auto w-fit min-w-0 max-w-[85%] sm:max-w-[70%]"><div className={userBubble}><div className="whitespace-pre-wrap break-words"><InlineCommentText threadId={item.threadId} text={item.answer} prefixes={workBoard?.projects.map(p => p.prefix)} /></div></div></div> : null}</>}
+      : !chat || compact ? <div className="ml-auto w-fit min-w-0 max-w-[85%] sm:max-w-[70%]"><div className={userBubble}><div className="break-words"><InlineCommentText threadId={item.threadId} text={item.answer} /></div></div></div> : null}</>}
     {!answeredHere && <>{interimReply}</>}
     {part !== 'question' && <>{item.likelyInterim && item.status === 'answered' && <div className="flex flex-wrap items-center gap-2 px-2 text-xs text-muted-foreground"><span>Looks like an interim reply</span><Button size="sm" variant="ghost" onClick={() => void act(() => rpc.call('keepWaiting', { id: last.id }))}>Keep waiting</Button><Button size="sm" variant="ghost" onClick={() => void act(() => rpc.call('setInterim', { id: last.id, value: false }))}>It's the answer</Button></div>}
     {item.interruptedAt != null && <div className="px-2 text-xs text-muted-foreground">Turn interrupted</div>}
@@ -684,18 +684,28 @@ const viewOptions: ViewOption[] = [
   { value: 'all', label: 'History', hint: 'Every question and answer, searchable', icon: 'LayoutList' },
 ];
 
-// User text stays plain (no Markdown reflow); only thread mentions go through bb's renderer to become chips.
-// Thread mentions and Markdown links (the composer stores task chips as links) render through bb as a whole.
+// One-line previews and short labels stay plain text; a sent message is drawn whole by InlineCommentText. In plain text,
+// thread mentions and Markdown links (the composer stores task chips as links) render through bb as a whole.
 const THREAD_URL = /\bhttps?:\/\/[^\s/]+(?:\/projects\/[\w-]+)?\/threads\/(thr_[A-Za-z0-9_-]+)(?:\?msg=(\d+))?(?![\w/])/g;
 const MENTION = /(@thread:thr_[A-Za-z0-9_-]+(?:#msg=\d+)?|\[[^\]\n]+\]\([^)\s]+\))/;
-export function InlineCommentText({ text, prefixes, threadId }: { text: string; prefixes?: string[]; threadId?: string }) {
+export function InlineCommentText({ text, threadId }: { text: string; threadId: string }) {
   const parsed = parseInlineComments(text);
   return <div className="space-y-2">{parsed.comments.map((entry, index) => <div key={index}>
-    {entry.passage && <div className="border-l-2 border-border-seam pl-2 text-muted-foreground"><div className="line-clamp-3"><UserText text={entry.passage} prefixes={prefixes} threadId={threadId} /></div></div>}
-    {entry.comment && <div><UserText text={entry.comment} prefixes={prefixes} threadId={threadId} /></div>}
-  </div>)}{quoteSegments(parsed.text).map((part, index) => part.quote
-    ? <div key={`q${index}`} className="border-l-2 border-border-seam pl-2 text-muted-foreground [&_p]:m-0"><div className="line-clamp-3"><Markdown content={part.text} /></div></div>
-    : <div key={`t${index}`}><UserText text={part.text} prefixes={prefixes} threadId={threadId} /></div>)}</div>;
+    {entry.passage && <div className="border-l-2 border-border-seam pl-2 text-muted-foreground"><div className="line-clamp-3"><SentText text={entry.passage} threadId={threadId} /></div></div>}
+    {entry.comment && <SentText text={entry.comment} threadId={threadId} />}
+  </div>)}{parsed.text.trim() && <SentText text={parsed.text} threadId={threadId} />}</div>;
+}
+// A leading command or skill keeps its pill, which bb's renderer cannot draw; text on the command's line follows the pill.
+function SentText({ text, threadId }: { text: string; threadId: string }) {
+  const commands = useThreadCommands(threadId);
+  const match = /^\s*([/$])([^\s]+)/.exec(text), command = match && commands.find(c => c.name === match[2]);
+  if (!match || !command) return <AgentMarkdown sent content={text} threadId={threadId} />;
+  const rest = text.slice(match[0].length), ownLine = /^[^\S\n]*\n/.test(rest);
+  return <div><CommandPill command={command} sigil={match[1] as '/' | '$'} />{' '}<AgentMarkdown sent content={rest} threadId={threadId} className={ownLine ? undefined : 'inline [&>p:first-child]:inline'} /></div>;
+}
+function CommandPill({ command, sigil }: { command: Parameters<typeof commandMention>[0]; sigil: '/' | '$' }) {
+  const mention = commandMention(command, sigil), look = experimental_describePromptMention(mention);
+  return <span title={look.title} aria-label={look.text} className={`${look.className} bg-surface-raised/50 font-normal no-underline hover:no-underline cursor-default whitespace-nowrap`}>{command.source === 'skill' ? <Icon name="Zap" aria-hidden className="size-3.5 shrink-0 self-center text-muted-foreground" /> : <PromptMentionIcon mention={mention} className="size-3.5 shrink-0 self-center text-muted-foreground" />}<span className="truncate">{mention.label}</span></span>;
 }
 // One line for a question's echo: the owner's own words (before any quote they replied to, or their inline comment), without
 // block and emphasis marks; mentions, links and task keys stay for UserText to draw as in the full bubble.
@@ -704,7 +714,7 @@ export function echoLine(text: string) {
   const lines = own.split('\n').filter(line => line.trim() && !/^\s*(?:`{3,}|~{3,})/.test(line)), line = lines.find(l => !/^\s*>/.test(l)) ?? lines[0]?.replace(/^\s*(?:>\s?)+/, '') ?? '';
   return line.replace(/^\s*(?:#{1,6}|[-*+]|\d+[.)])\s+/, '').replace(/(\*\*|__|~~|`)(.+?)\1/g, '$2').replace(/(^|[^*\w])[*_]([^*_\n]+)[*_](?=[^*\w]|$)/g, '$1$2').trim();
 }
-// Pool replies and quote replies are Markdown with '> ' quote lines; show those as quote bars, the rest as plain text.
+// Pool replies and quote replies are Markdown with '> ' quote lines; a queued row shows those apart from the reply.
 export function quoteSegments(text: string) {
   const parts: { quote: boolean; text: string }[] = [];
   for (const line of text.split('\n')) {
@@ -722,8 +732,7 @@ export function UserText({ text, prefixes, threadId }: { text: string; prefixes?
   const plain = (text: string, start: boolean) => text.split(/((?:^|\s)[/$][^\s]+)/).map((part, i) => {
     const match = /^(\s*)([/$])([^\s]+)$/.exec(part), command = match && commands.find(c => c.name === match[3]);
     if (!match || !command || (!start && !match[1])) return part;
-    const mention = commandMention(command, match[2] as '/' | '$'), look = experimental_describePromptMention(mention);
-    return <Fragment key={i}>{match[1]}<span title={look.title} aria-label={look.text} className={`${look.className} bg-surface-raised/50 font-normal no-underline hover:no-underline cursor-default whitespace-nowrap`}>{command.source === 'skill' ? <Icon name="Zap" aria-hidden className="size-3.5 shrink-0 self-center text-muted-foreground" /> : <PromptMentionIcon mention={mention} className="size-3.5 shrink-0 self-center text-muted-foreground" />}<span className="truncate">{mention.label}</span></span></Fragment>;
+    return <Fragment key={i}>{match[1]}<CommandPill command={command} sigil={match[2] as '/' | '$'} /></Fragment>;
   });
   const inline = (content: string, key: string) => <Markdown key={key} content={content} className="inline-block align-baseline [&_p]:m-0" />;
   // A pasted bb thread link reads as that thread's mention pill, as bb's composer turns it into one.
