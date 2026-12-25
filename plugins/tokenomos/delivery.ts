@@ -4,7 +4,7 @@ import type { PluginBbSdk } from '@get-bb/plugin-sdk';
 import type { Cost, Range } from './contract.js';
 import { deliveryTurns, deliveryUsage, fraction, rangeBounds, recordedFrom, shiftWindow, type Interval } from './store/read.js';
 import { PRICE_TABLE_VERSION, type Overrides } from './pricing/price.js';
-import { cardSchema, managerSchema, historySchema, projectsSchema, periodSchema, trendPeriodSchema, deliveryInput, buildTimesSchema } from './delivery-contract.js';
+import { cardSchema, managerSchema, historySchema, projectsSchema, periodSchema, trendPeriodSchema, deliveryInput, buildTimesSchema, type ExportCard, type ExportSession, type ExportPr, type ExportSpend, type ExportManifest } from './delivery-contract.js';
 type Card = z.infer<typeof cardSchema>;
 type Manager = z.infer<typeof managerSchema>;
 type Project = z.infer<typeof projectsSchema>['projects'][number];
@@ -30,7 +30,7 @@ function covered(spans:{from:number;to:number}[],lo:number,hi:number) {
 }
 const cov = (reasons:string[]) => ({ partial:reasons.length>0, reasons:unique(reasons) });
 function statOf(values:number[], partial:boolean, p90=false, estimated=false) { values.sort((a,b)=>a-b); const n=values.length, mid=Math.floor(n/2); return { value:n ? p90 ? values[Math.floor(.9*(n-1))] : n%2 ? values[mid] : (values[mid-1]+values[mid])/2 : null, samples:n, partial, estimated }; }
-function unavailable(from:number,to:number,reason:string):Period { return { from:new Date(from).toISOString(),to:new Date(to).toISOString(),available:false,coverage:cov([reason]),projectSpend:null,directSpend:null,coordination:null,doneCards:null,fullCostPerDoneCardUsd:null,fullCostCoverage:{...cov([reason]),estimated:false},medianDirectUsd:statOf([],true),medianCycleMs:statOf([],true),medianWorkMs:statOf([],true),medianPrUsd:statOf([],true),coordinationShare:{value:null,partial:true,estimated:false},reworkShare:{value:null,partial:true,estimated:false},spendGroups:[],cards:[],cardTime:{shares:null,samples:0,coverage:cov([reason])},prs:[],prSummary:prSummaryOf([],true),prCoverage:cov([reason]),roles:[],quality:{ firstApprovals:null,reviewed:null,withoutVerdict:null,firstApprovalFraction:null,rework:null,coverage:cov([reason]) },losses:null,models:[] }; }
+function unavailable(from:number,to:number,reason:string):Period { return { from:new Date(from).toISOString(),to:new Date(to).toISOString(),available:false,coverage:cov([reason]),projectSpend:null,directSpend:null,coordination:null,doneCards:null,fullCostPerDoneCardUsd:null,fullCostCoverage:{...cov([reason]),estimated:false},medianDirectUsd:statOf([],true),medianCycleMs:statOf([],true),medianWorkMs:statOf([],true),medianPrUsd:statOf([],true),reworkShare:{value:null,partial:true,estimated:false},spendGroups:[],cards:[],cardTime:{shares:null,samples:0,coverage:cov([reason])},prs:[],prSummary:prSummaryOf([],true),prCoverage:cov([reason]),roles:[],quality:{ firstApprovals:null,reviewed:null,withoutVerdict:null,firstApprovalFraction:null,rework:null,coverage:cov([reason]) },codeRejections:null,losses:null,models:[] }; }
 type Pr = Period['prs'][number];
 function prSummaryOf(prs:Pr[],unsure:boolean):Period['prSummary'] {
   const known=(read:(p:Pr)=>number|null)=>prs.flatMap(p=>{const v=read(p);return v===null?[]:[v];});
@@ -100,7 +100,7 @@ async function period(cards:Card[], managers:Manager[], project:Project, from:nu
   const baseReasons=usage.reasons.filter(r=>r!=='retention_expired'); if(from<floor) baseReasons.push('retention_expired');
   type S = typeof allSpans[number]; type U = typeof usage.units[number];
   /** `seen` tells whether any usage unit was counted: without one a zero is not a measurement. */
-  function amount(_units:U[], spans:S[], lo:number,hi:number, only?:string) {
+  function amount(spans:S[], lo:number,hi:number, only?:string) {
     let seen=false; const result=blank(), grouped=new Map<string,S[]>(), models=new Map<string,number>();
     const take=(unit:U,weight=1)=>{ seen=true; add(result,unit.cost,weight); const tokens=tokensOf(unit.cost)*weight; if(tokens>0) models.set(unit.model,(models.get(unit.model)??0)+tokens); };
     for(const s of spans) if(only===undefined || only===s.threadId) { const list=grouped.get(s.threadId)??[]; list.push(s); grouped.set(s.threadId,list); }
@@ -112,7 +112,7 @@ async function period(cards:Card[], managers:Manager[], project:Project, from:nu
   }
   // The page and the trend pass `recordedFrom`: there a task or PR without a single usage unit is unknown, not free.
   // The public report, the CLI and the export keep their zero.
-  function spent(spans:S[],hi:number) { const {cost,seen}=amount(usage.units,spans,-Infinity,hi); if(!seen && o.recordedFrom!==undefined) cost.usd=null; return cost; }
+  function spent(spans:S[],hi:number) { const {cost,seen}=amount(spans,-Infinity,hi); if(!seen && o.recordedFrom!==undefined) cost.usd=null; return cost; }
   function timing(spans:S[],lo:number,hi:number) { let work=0,first=Infinity,last=-Infinity,missing=false; const intervals:{from:number;to:number}[]=[]; for(const s of spans) for(const t of turnIndex.get(s.threadId)??[]) { if(t.startedAt && t.startedAt>=Math.min(s.to,hi)) continue; if(!t.startedAt||!t.completedAt||t.completedAt<t.startedAt) { missing=true; continue; } const a=Math.max(s.from,lo,t.startedAt),b=Math.min(s.to,hi,t.completedAt); if(a<b) { work+=b-a;intervals.push({from:a,to:b});first=Math.min(first,a);last=Math.max(last,b); } } return { work, intervals, lifetime:first===Infinity?null:last-first, missing }; }
   const projectSpend=blank(), directSpend=blank(), coordination=blank();
   const spansByThread=new Map<string,S[]>(), spansByCard=new Map<string,S[]>();
@@ -216,7 +216,7 @@ async function period(cards:Card[], managers:Manager[], project:Project, from:nu
   function sessionSample(id:string,spans:S[]) {
     const used=(unitIndex.get(id)??[]).some(u=>u.hourly ? spans.some(s=>overlap(u.from,u.to,Math.max(from,s.from),Math.min(to,s.to))>0) : u.from>=from&&u.from<to&&spans.some(s=>s.from<=u.from&&u.from<s.to));
     if(!used) return null;
-    const {cost:own,models}=amount(usage.units,spans,from,to,id), time=timing(spans,from,to);
+    const {cost:own,models}=amount(spans,from,to,id), time=timing(spans,from,to);
     if(!turnIndex.has(id)) time.missing=true;
     return {own,time,models,tokens:tokensOf(own)};
   }
@@ -249,7 +249,7 @@ async function period(cards:Card[], managers:Manager[], project:Project, from:nu
     const canceled=blank(), counted=new Map<string,number>(); canceled.partial=unread;
     for(const {c,close,outcome} of chosen) {
       if(c.type!=='task'||outcome!=='canceled'||close===null||close<from||close>=to) continue;
-      const spans=(spansByCard.get(c.key)??[]).filter(s=>s.from<close), {cost}=amount(usage.units,spans,-Infinity,close);
+      const spans=(spansByCard.get(c.key)??[]).filter(s=>s.from<close), {cost}=amount(spans,-Infinity,close);
       canceled.partial ||= cost.partial||lacks(c,spans);
       if(!tokensOf(cost)) continue;
       add(canceled,cost); counted.set(c.key,close);
@@ -266,7 +266,7 @@ async function period(cards:Card[], managers:Manager[], project:Project, from:nu
         if(!last) continue;
         const own=spans.filter(s=>s.card.key===last.card.key&&s.from<to);
         // What the canceled subtotal already holds ends at the card's close.
-        const since=counted.get(last.card.key)??-Infinity, {cost:spentOnCard}=amount(usage.units,own,since,to);
+        const since=counted.get(last.card.key)??-Infinity, {cost:spentOnCard}=amount(own,since,to);
         cost.partial ||= spentOnCard.partial||lacks(last.card,own,since);
         if(!tokensOf(spentOnCard)) continue;
         add(cost,spentOnCard); sessions++;
@@ -284,7 +284,7 @@ async function period(cards:Card[], managers:Manager[], project:Project, from:nu
       // Another model may have worked before recording began: the only visible one is not proven to be the author.
       if(spans.some(s=>s.from<Math.min(recorded,ms(review.at)))) continue;
       // codex-auto-review is a helper Codex runs itself: nobody chose it for the role.
-      const wrote=[...amount(usage.units,spans,-Infinity,ms(review.at)).models.keys()].filter(m=>m!=='codex-auto-review');
+      const wrote=[...amount(spans,-Infinity,ms(review.at)).models.keys()].filter(m=>m!=='codex-auto-review');
       if(wrote.length!==1) continue;
       const row=quality.get(wrote[0]!)??{reviewed:0,approvals:0};
       row.reviewed++; if(review.verdict==='approve') row.approvals++;
@@ -321,7 +321,8 @@ async function period(cards:Card[], managers:Manager[], project:Project, from:nu
     }
   }
   const missingRoles=relevant.some(({c})=>c.gaps.includes('role_unknown')) || allSpans.some(s=>!s.role&&overlap(s.from,s.to,from,to)>0); const reviewed=firstReviews.map(x=>x.review); const approvals=reviewed.filter(r=>r.verdict==='approve').length;
-  const rework=blank(); for(const [index,{c,close}] of relevant.entries()) { if(index%20===0) await yieldLoop(); const reject=c.reviews.filter(r=>r.kind==='code'&&r.verdict==='changes'&&ms(r.at)<(close??to)).sort((a,b)=>ms(a.at)-ms(b.at))[0]; if(reject) add(rework,amount(usage.units,allSpans.filter(s=>s.card.key===c.key&&(s.role==='executor'||s.role==='impl'||s.role==='review'||s.role==='reviewer')),Math.max(from,ms(reject.at)),Math.min(to,close??to)).cost); }
+  const rework=blank(); for(const [index,{c,close}] of relevant.entries()) { if(index%20===0) await yieldLoop(); const reject=c.reviews.filter(r=>r.kind==='code'&&r.verdict==='changes'&&ms(r.at)<(close??to)).sort((a,b)=>ms(a.at)-ms(b.at))[0]; if(reject) add(rework,amount(allSpans.filter(s=>s.card.key===c.key&&(s.role==='executor'||s.role==='impl'||s.role==='review'||s.role==='reviewer')),Math.max(from,ms(reject.at)),Math.min(to,close??to)).cost); }
+  const codeRejections=cards.flatMap(c=>c.reviews).filter(r=>r.kind==='code'&&r.verdict==='changes'&&ms(r.at)>=from&&ms(r.at)<to).length;
   const doneRows=cardRows.filter(c=>doneKeys.has(c.key));
   // Every task weighs the same, and all four parts come from the same tasks.
   const splits=doneRows.flatMap(c=>c.timeSplit?.shares?[c.timeSplit.shares]:[]);
@@ -343,7 +344,7 @@ async function period(cards:Card[], managers:Manager[], project:Project, from:nu
   const unknown=rolesRows.find(r=>r.role==='unknown'); if(unknown) spendGroups.push({role:unknown.role,total:unknown.total,share:unknown.share});
   spendGroups.push({role:'coordination',total:coordination,share:{value:projectSpend.usd&&coordination.usd!==null?coordination.usd/projectSpend.usd:null,partial:coordination.partial||projectSpend.partial,estimated:coordination.estimated||projectSpend.estimated}});
   const qualityReasons=[...ledgerReasons,...(missingRoles?['role_unknown']:[])]; rework.partial ||= qualityReasons.length>0;
-  return {from:new Date(from).toISOString(),to:new Date(to).toISOString(),available:true,coverage:cov([...ledgerReasons,...(missingRoles?['role_unknown']:[])]),projectSpend,directSpend,coordination,doneCards:done.length,fullCostPerDoneCardUsd:done.length&&projectSpend.usd!==null?projectSpend.usd/done.length:null,fullCostCoverage:{...cov([...usage.reasons.filter(r=>r!=='retention_expired'),...(from<floor?['retention_expired']:[]),...(projectSpend.partial?['project_spend_partial']:[])]),estimated:projectSpend.estimated},medianDirectUsd,medianCycleMs,medianWorkMs,medianPrUsd,coordinationShare:{value:projectSpend.usd&&coordination.usd!==null?coordination.usd/projectSpend.usd:null,partial:coordination.partial||projectSpend.partial,estimated:coordination.estimated||projectSpend.estimated},reworkShare:{value:projectSpend.usd&&rework.usd!==null?rework.usd/projectSpend.usd:null,partial:rework.partial||projectSpend.partial,estimated:rework.estimated||projectSpend.estimated},spendGroups,cards:cardRows,cardTime,prs:[...prs.values()],prSummary:prSummaryOf([...prs.values()],prPartial),prCoverage:cov(prPartial?['pr_state_unknown']:[]),roles:rolesRows,quality:{firstApprovals:approvals,reviewed:reviewed.length,withoutVerdict:done.length-reviewed.length,firstApprovalFraction:reviewed.length?approvals/reviewed.length:null,rework,coverage:cov(qualityReasons)},losses,models};
+  return {from:new Date(from).toISOString(),to:new Date(to).toISOString(),available:true,coverage:cov([...ledgerReasons,...(missingRoles?['role_unknown']:[])]),projectSpend,directSpend,coordination,doneCards:done.length,fullCostPerDoneCardUsd:done.length&&projectSpend.usd!==null?projectSpend.usd/done.length:null,fullCostCoverage:{...cov([...usage.reasons.filter(r=>r!=='retention_expired'),...(from<floor?['retention_expired']:[]),...(projectSpend.partial?['project_spend_partial']:[])]),estimated:projectSpend.estimated},medianDirectUsd,medianCycleMs,medianWorkMs,medianPrUsd,reworkShare:{value:projectSpend.usd&&rework.usd!==null?rework.usd/projectSpend.usd:null,partial:rework.partial||projectSpend.partial,estimated:rework.estimated||projectSpend.estimated},spendGroups,cards:cardRows,cardTime,prs:[...prs.values()],prSummary:prSummaryOf([...prs.values()],prPartial),prCoverage:cov(prPartial?['pr_state_unknown']:[]),roles:rolesRows,quality:{firstApprovals:approvals,reviewed:reviewed.length,withoutVerdict:done.length-reviewed.length,firstApprovalFraction:reviewed.length?approvals/reviewed.length:null,rework,coverage:cov(qualityReasons)},codeRejections,losses,models};
 }
 async function history(sdk:PluginBbSdk,input:z.infer<typeof deliveryInput>,to:number) {
   const signal=AbortSignal.timeout(15_000); const list=await sdk.plugins.list({signal}); const wb=list.plugins.find(p=>p.id==='work-board'); if(!wb) throw Error('work_board_missing'); if(!wb.enabled) throw Error('work_board_disabled'); const match=/^(\d+)\.(\d+)\.(\d+)(?:$|\+)/.exec(wb.version); if(!match || Number(match[1])===0 && (Number(match[2])<257)) throw Error('work_board_outdated');
@@ -408,8 +409,8 @@ export async function exportDelivery(db:Database,sdk:PluginBbSdk,input:z.infer<t
   const report=await period(cards,managers,p,from,to,o,data,await threadStates(sdk,cards,to),await ciTimes(sdk,cards,[{from,to}]),capture);
   if(!report.available) throw new Error(report.coverage.reasons.join(', '));
   const reportCards=new Map(report.cards.map(c=>[c.key,c]));
-  const cardRows=capture.relevant.map(({c,outcome})=>({key:c.key,type:c.type,outcome,gaps:c.gaps,reviews:c.reviews.filter(r=>ms(r.at)<to),economics:reportCards.has(c.key) ? (({title:_title,...row})=>row)(reportCards.get(c.key)!) : null}));
-  const sessionRows=new Map<string,{cardKey:string;threadId:string;role:string|null;spans:{from:string;to:string}[]}>();
+  const cardRows=capture.relevant.map(({c,outcome}):ExportCard=>({key:c.key,type:c.type,outcome,gaps:c.gaps,reviews:c.reviews.filter(r=>ms(r.at)<to),economics:reportCards.has(c.key) ? (({title:_title,...row})=>row)(reportCards.get(c.key)!) : null}));
+  const sessionRows=new Map<string,ExportSession>();
   for(const {c} of capture.relevant) for(const s of c.sessions) {
     const spans=s.spans.flatMap(x=>{const a=Math.max(from,ms(x.from)),b=Math.min(to,x.to===null?to:ms(x.to));return a<b?[{from:new Date(a).toISOString(),to:new Date(b).toISOString()}]:[];});
     if(!spans.length && s.spans.length) continue;
@@ -418,11 +419,12 @@ export async function exportDelivery(db:Database,sdk:PluginBbSdk,input:z.infer<t
     row.spans.push(...spans); sessionRows.set(key,row);
   }
   const sessions=[...sessionRows.values()];
-  const prs=report.prs.map(({url:_url,cards:_cards,...row})=>({...row,cardKeys:capture.relevant.filter(({c})=>c.prs.some(pr=>pr.role==='delivers'&&pr.repository===row.repository&&pr.number===row.number&&pr.mergedAt!==null&&ms(pr.mergedAt)>=from&&ms(pr.mergedAt)<to)).map(({c})=>c.key)}));
-  const spend=data.usage.units.flatMap(u=>{
+  const prs=report.prs.map(({url:_url,cards:_cards,...row}):ExportPr=>({...row,cardKeys:capture.relevant.filter(({c})=>c.prs.some(pr=>pr.role==='delivers'&&pr.repository===row.repository&&pr.number===row.number&&pr.mergedAt!==null&&ms(pr.mergedAt)>=from&&ms(pr.mergedAt)<to)).map(({c})=>c.key)}));
+  const spend=data.usage.units.flatMap((u):ExportSpend[]=>{
     const a=u.hourly?Math.max(u.from,from):u.from,b=u.hourly?Math.min(u.to,to):u.to;
     if(u.hourly?a>=b:a<from||a>=to) return [];
     return [{threadId:u.threadId,from:a,to:b,hourly:u.hourly,cost:fraction(u.cost,u.hourly?(b-a)/(u.to-u.from):1)}];
   });
-  return {manifest:{version:1 as const,trackerId:input.projectId,bbProjectId,sharedSpendPool,priceVersion:PRICE_TABLE_VERSION,from:report.from,to:report.to,coverage:report.coverage,cardTime:report.cardTime,prSummary:report.prSummary,prCoverage:report.prCoverage,losses:report.losses,models:report.models},cards:cardRows,sessions,managers,prs,spend};
+  const manifest:ExportManifest={version:1,trackerId:input.projectId,bbProjectId,sharedSpendPool,priceVersion:PRICE_TABLE_VERSION,from:report.from,to:report.to,coverage:report.coverage,cardTime:report.cardTime,prSummary:report.prSummary,prCoverage:report.prCoverage,losses:report.losses,models:report.models};
+  return {manifest,cards:cardRows,sessions,managers,prs,spend};
 }

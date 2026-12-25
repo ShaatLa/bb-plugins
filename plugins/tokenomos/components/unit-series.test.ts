@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { axis, change, changeText, METRICS, trendLine, valueText, type MetricId, type TrendPeriod, type Word } from './unit-series';
+import { pctChange } from './format';
 import { makeT } from './i18n';
 
 const t = makeT('en');
@@ -40,6 +41,7 @@ describe('a number or the words for it', () => {
   it('keeps the incomplete and estimated marks of a number', () => {
     expect(metric('direct').read(period({ medianDirectUsd: { ...stat(4, 6, true), estimated: true } }))).toMatchObject({ incomplete: true, estimated: true });
     expect(read('full', { fullCostCoverage: { ...clean, estimated: true } })).toBe('~ $10.00');
+    expect(read('full', { fullCostCoverage: { partial: true, reasons: ['project_spend_partial'], estimated: true } })).toBe('≥ $10.00');
   });
 });
 
@@ -50,6 +52,10 @@ describe('change between two periods', () => {
     expect([changeText(metric('direct'), cost.delta, 'pp', t), cost.good]).toEqual(['−25%', true]);
     const share = change(metric('quality'), value('quality'), value('quality', { quality: { ...period().quality, firstApprovalFraction: 0 } }))!;
     expect([changeText(metric('quality'), share.delta, 'pp', t), share.good]).toEqual(['+50 pp', true]);
+  });
+  it('prints a relative change like the rest of the page', () => {
+    const ru = makeT('ru');
+    expect(changeText(metric('direct'), -25, 'pp', ru)).toBe(pctChange(3, 4, ru));
   });
   it('is absent against words or a zero', () => {
     expect(change(metric('direct'), value('direct'), value('direct', { available: false }))).toBeNull();

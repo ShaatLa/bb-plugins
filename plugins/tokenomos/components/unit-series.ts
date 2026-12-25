@@ -43,7 +43,9 @@ export function formatNumber(kind: Metric['kind'], n: number, t: T): string {
   return kind === 'money' ? fmtUsd(n, t) : kind === 'time' ? fmtSpan(n, t) : kind === 'percent' ? fmtPercent(n, t) : fmtInt(n, t);
 }
 export function valueText(metric: Metric, v: Value, words: Record<Word, string>, t: T): string {
-  return v.word ? words[v.word] : `${v.estimated ? '~ ' : ''}${formatNumber(metric.kind, v.n!, t)}`;
+  // Full cost is a sum divided by a count: an incomplete one is a lower bound.
+  const mark = metric.id === 'full' && v.incomplete ? '≥ ' : v.estimated ? '~ ' : '';
+  return v.word ? words[v.word] : `${mark}${formatNumber(metric.kind, v.n!, t)}`;
 }
 
 /** Change from `before` to `now`: percentage points for a share, percent otherwise; null when there is nothing to compare. */
@@ -54,8 +56,8 @@ export function change(metric: Metric, now: Value, before: Value | undefined): {
   return { delta, good: delta * metric.good > 0 };
 }
 export function changeText(metric: Metric, delta: number, pp: string, t: T): string {
-  const size = new Intl.NumberFormat(t.locale, { maximumFractionDigits: 0 }).format(Math.abs(delta));
-  return `${delta > 0 ? '+' : delta < 0 ? '−' : ''}${size}${metric.kind === 'percent' ? ` ${pp}` : '%'}`;
+  const size = metric.kind === 'percent' ? `${fmtInt(Math.abs(delta), t)} ${pp}` : fmtPercent(Math.abs(delta) / 100, t);
+  return `${delta > 0 ? '+' : delta < 0 ? '−' : ''}${size}`;
 }
 
 /** Median of the three nearest periods that have a value, oldest first; empty below three values. */

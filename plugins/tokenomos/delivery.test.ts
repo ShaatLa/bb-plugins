@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
 import { createFakePluginHost } from '@get-bb/plugin-sdk/testing';
 import { MIGRATIONS } from './store/schema.js';
@@ -20,6 +22,14 @@ function sdk(extra:Record<string,unknown>={}) { return {plugins:{list:async()=>(
 const input={projectId:'tracker',from:iso(now-D),to:iso(now)};
 describe('delivery economics',()=>{
   it('paginates, attributes project and whole-card spend, splits PRs, and excludes pre-window rework',async()=>{ const db=fixture(); try {const r=await economics(db,sdk(),input,settings); expect(r.current.available).toBe(true); expect(r.current.projectSpend?.usd).toBe(4); expect(r.current.directSpend?.usd).toBe(2); expect(r.current.coordination?.usd).toBe(2); expect(r.current.cards[0]).toMatchObject({cycleMs:D*1.5,sessionCount:1,directCost:{usd:4},coverage:{partial:false}}); expect(r.current.prs.map(p=>p.cost.usd)).toEqual([2,2]); expect(r.current.quality).toMatchObject({reviewed:1,firstApprovals:0,rework:{usd:2}}); expect(r.current.roles[0]).toMatchObject({role:'executor',total:{usd:2}}); expect(r.previous.projectSpend?.usd).toBe(2); expect(r.current.fullCostPerDoneCardUsd).toBe(4); } finally {db.close();} });
+  it('counts the rejections of a window apart from the rework spent in it',async()=>{ const db=fixture(); try {
+    const card={...c,reviews:[{kind:'code',verdict:'changes',at:iso(now-D*2.5)}],prs:[]};
+    const source={callRpc:async({method}:{method:string})=>method==='listProjects'?{projects:[project]}:{cards:[card],nextCursor:null}};
+    const r=await economics(db,sdk(source),input,settings);
+    expect(r.previous.quality.rework?.usd).toBe(2); expect(r.previous.codeRejections).toBe(0);
+    const earlier=await economics(db,sdk(source),{...input,from:iso(now-3*D),to:iso(now-2*D)},settings);
+    expect(earlier.current.codeRejections).toBe(1);
+  } finally {db.close();} });
   it('allocates an older billed hour across a period edge and two owned spans',async()=>{ const db=fixture(); try {
     db.exec('DELETE FROM usage_raw; DELETE FROM turns'); const hour=now-40*D; db.prepare("INSERT INTO usage_hourly(hour,provider,model,project_id,thread_id,calls,fresh_in) VALUES (?,?,?,?,?,?,?)").run(hour,'claude-code','claude-sonnet-5-5','proj_example','thr_a',1,1_000_000);
     const a={...c,key:'EXA-2',closedAt:null,outcome:null,statuses:[{status:'todo',from:iso(hour-D),to:iso(hour-1000)},{status:'planning',from:iso(hour-1000),to:null}],sessions:[{threadId:'thr_a',role:'executor',spans:[{from:iso(hour),to:iso(hour+900_000)}]}],prs:[],reviews:[]};
@@ -88,7 +98,6 @@ it('exports allowlisted rows through the CLI and runs the bundled example', asyn
   const { mkdtemp, readFile, rm, writeFile } = await import('node:fs/promises');
   const { tmpdir } = await import('node:os');
   const { join } = await import('node:path');
-  const { execFileSync } = await import('node:child_process');
   const marker='FORBIDDEN_PAYLOAD_MARKER';
   const card={...c,title:marker,reviews:[...c.reviews,{kind:'code',verdict:'approve',at:iso(now-D*.75),text:marker},{kind:'code',verdict:'changes',at:iso(now-D*.7),comment:marker},{kind:'code',verdict:'approve',at:iso(now),text:marker}],sessions:[{...c.sessions[0],message:marker}],prs:c.prs.map(p=>({...p,comment:marker}))};
   const other={...card,key:'EXA-2',sessions:[],prs:[card.prs[0]],reviews:[]};
@@ -105,7 +114,7 @@ it('exports allowlisted rows through the CLI and runs the bundled example', asyn
   try {
     const args=['delivery-export','--project','tracker','--from',input.from,'--to',input.to,'--out',out];
     const result=await fake.harness.behavior.runCli(args);expect(result.exitCode).toBe(0);expect(result.stdout).toBe(out);
-    const files=['manifest.json','cards.jsonl','sessions.jsonl','prs.jsonl','spend.jsonl','types.d.ts','example.ts'];
+    const files=['manifest.json','cards.jsonl','sessions.jsonl','prs.jsonl','spend.jsonl','types.d.ts','example.mts'];
     const content=Object.fromEntries(await Promise.all(files.map(async name=>[name,await readFile(join(out,name),'utf8')])));
     for(const text of Object.values(content)) expect(text).not.toContain(marker);
     const rows=(name:string)=>content[name].trim().split('\n').filter(Boolean).map((line:string)=>JSON.parse(line));
@@ -121,9 +130,15 @@ it('exports allowlisted rows through the CLI and runs the bundled example', asyn
     expect(cards[0].economics.directCost).toEqual(report.current.cards[0].directCost);
     expect(prs[0].cost).toEqual(report.current.prs[0].cost);
     expect(JSON.parse(content['manifest.json']).coverage).toEqual(report.current.coverage);
-    const summary=JSON.parse(execFileSync(process.execPath,['--experimental-strip-types',join(out,'example.ts')],{encoding:'utf8'}));expect(summary.cards).toHaveLength(1);
+    // The example must run under a parent project of either module type.
+    await writeFile(join(dir,'package.json'),'{"type":"commonjs"}');
+    const summary=JSON.parse(execFileSync(process.execPath,['--experimental-strip-types',join(out,'example.mts')],{encoding:'utf8'}));expect(summary.cards).toHaveLength(1);
     await writeFile(join(out,'sentinel'),'preserve');expect((await fake.harness.behavior.runCli(args)).exitCode).not.toBe(0);expect(await readFile(join(out,'sentinel'),'utf8')).toBe('preserve');
   } finally {await fake.harness.lifecycle.dispose();await rm(dir,{recursive:true,force:true});}
+});
+
+it('keeps the generated export files current',()=>{
+  execFileSync(process.execPath,[fileURLToPath(new URL('./scripts/export-artifacts.mjs',import.meta.url)),'--check'],{stdio:'pipe'});
 });
 
 it('exports clipped hourly units and preserves unknown or empty windows',async()=>{
@@ -577,8 +592,8 @@ it('gives the page, the command and the export the same losses and models from t
         const text=(await fake.harness.behavior.runCli(['delivery-economics',...window])).stdout;
         if(spent) {
           expect(losses.canceled).toMatchObject({cards:1,cost:{partial:true}}); expect(losses.canceled.cost.usd).not.toBeNull(); expect(losses.failed.cost.partial).toBe(true);
-          expect(text).toMatch(/Losses: canceled cards \$\d+\.\d{4} \(partial\).*; cards 1/);
-          expect(text).toMatch(/Losses: failed sessions \$\d+\.\d{4} \(partial\).*; sessions 1/);
+          expect(text).toMatch(/Losses: canceled cards \$\d+\.\d{2} \(partial\).*; cards 1/);
+          expect(text).toMatch(/Losses: failed sessions \$\d+\.\d{2} \(partial\).*; sessions 1/);
           expect(text).toContain(`Model executor ${A}: sessions 2; reviewed tasks 0; not enough data`);
         } else {
           expect(losses.canceled).toMatchObject({cards:0,cost:{usd:null,partial:true}});
@@ -641,7 +656,7 @@ it('prints each period under its own heading, with the comparison caveat above t
     try {
       const window=['--project','tracker','--from',iso(now-7*D),'--to',iso(now)];
       const {current,previous}=JSON.parse((await fake.harness.behavior.runCli(['delivery-economics',...window,'--json'])).stdout);
-      const usd=(p:typeof current)=>`Losses: canceled cards $${p.losses.canceled.cost.usd.toFixed(4)}`;
+      const usd=(p:typeof current)=>`Losses: canceled cards $${p.losses.canceled.cost.usd.toFixed(2)}`;
       expect(usd(current)).not.toBe(usd(previous));
       const text=(await fake.harness.behavior.runCli(['delivery-economics',...window])).stdout;
       const at=[`${current.from} – ${current.to}`,usd(current),'The model comparison is not direct',`Model executor ${A}`,`${previous.from} – ${previous.to}`,usd(previous)].map(x=>text.indexOf(x));
@@ -822,10 +837,12 @@ it('gives the page, the CLI and the export the same waits and PR path',async()=>
     expect(JSON.parse(json.stdout!).current).toEqual(page.current);
     const text=(await fake.harness.behavior.runCli(args)).stdout!;
     expect(text).toContain('Card time: agent work 40%; owner wait 20%; pause 0%; other 40%; tasks 1');
-    expect(text).toContain('work 40000 ms; owner wait 20000 ms; pause 0 ms; other 40000 ms');
-    expect(text).toContain('PR path: merged 1; median open to merge 200000 ms; changed lines 15; files 2; CI builds 600000 ms; machine wait 180000 ms; CI reruns 2 in 1 of 1 PRs');
+    expect(text).toContain('work <1 min; owner wait <1 min; pause 0 min; other <1 min');
+    expect(text).toContain('PR path: merged 1; median open to merge 3 min; changed lines 15; files 2; CI builds 10 min; machine wait 3 min; CI reruns 2 in 1 of 1 PRs');
     expect(text).toContain('PR owner/repo#7 [EXA-1]: ');
-    expect(text).toContain('open to merge 200000 ms; +10 -5, files 2; CI builds 600000 ms; machine wait 180000 ms; reruns 2');
+    // Money has cents and time has no raw milliseconds.
+    expect(text).not.toMatch(/\$\d+\.(\d(?!\d)|\d{3})| ms\b/);
+    expect(text).toContain('open to merge 3 min; +10 -5, files 2; CI builds 10 min; machine wait 3 min; reruns 2');
     const window={projectId:'tracker',from:page.current.from,to:page.current.to};
     const exported=await exportDelivery(db,source,window,{...settings,now});
     expect(exported.manifest).toMatchObject({cardTime:page.current.cardTime,prSummary:page.current.prSummary});

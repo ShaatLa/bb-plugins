@@ -112,9 +112,11 @@ Use `delivery-economics` for built-in card, PR, role and quality aggregates. Use
 
 ```sh
 bb tokenomos delivery-export --project TRACKER_ID --from 2026-01-01T00:00:00Z --to 2026-01-08T00:00:00Z --out /absolute/export
-node --experimental-strip-types /absolute/export/example.ts
+node --experimental-strip-types /absolute/export/example.mts
 ```
+
+An export holds one window and no predecessor: to compare two periods, export each window.
 
 Run both on the Tokenomos host with Node 22. The directory must be new and its parent must exist. `manifest.json` is written last; if it is absent, use a fresh path. The example prints only the summary of cards with three recorded code verdicts. For another question, write and run a local script using `types.d.ts`, and return only its summary with the manifest coverage and cost flags.
 
-Join cards to sessions by `key`/`cardKey`, PRs by `cardKeys`, and spend to sessions by `threadId` and overlapping spans. Use `managers.jsonl` to allocate manager intervals before card sessions; a null start means its start is unknown and a null thread identifies an unknown manager. Session spans and spend are clipped to the window; raw events are counted once per matching role and overlapping spans of the same session and role are merged before calculating each hourly overlap. Hourly fractions are estimates. Card economics is whole-card cost for the report cohort, not window spend; null economics means the card is relevant but outside that cohort. Spend includes unmatched coordination. The export contains no message, plan or comment text. Check coverage, unknown prices and estimated flags before comparing results.
+Join cards to sessions by `key`/`cardKey`, PRs by `cardKeys`, and spend to sessions by `threadId` and overlapping spans. Use `managers.jsonl` to allocate manager intervals before card sessions; a null start means its start is unknown and a null thread identifies an unknown manager. Session spans and spend are clipped to the window; raw events are counted once per matching role and overlapping spans of the same session and role are merged before calculating each hourly overlap. Hourly fractions are estimates. Card economics is whole-card cost for the report cohort, not window spend; null economics means the card is relevant but outside that cohort. PR cost in `prs.jsonl` is whole-card too, split across the card's merged PRs, not window spend. Spend includes unmatched coordination. The export contains no message, plan or comment text. Check coverage, unknown prices and estimated flags before comparing results.

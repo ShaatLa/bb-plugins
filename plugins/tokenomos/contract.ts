@@ -266,7 +266,7 @@ export const forecastSchema = z.discriminatedUnion('state', [
 
 export const rpcContract = defineRpcContract({
   "delivery.economics.v1": { tags, input: deliveryInput, output: deliveryOutput },
-  "delivery.projects": { input:z.object({}), output:z.object({ projects:z.array(z.object({id:z.string(),name:z.string(),linkedBbProjectId:z.string().nullable()})) }) },
+  "delivery.projects": { input:z.object({}), output:z.object({ projects:z.array(z.object({id:z.string(),name:z.string()})) }) },
   // `timeZone` is the server's: the windows are cut in it, so the page names their days in it.
   "delivery.page": { input:z.object({projectId:z.string().min(1),range:rangeSchema}), output:deliveryOutput.extend({timeZone:z.string()}) },
   "delivery.trend": { input:z.object({projectId:z.string().min(1),range:rangeSchema,to:z.iso.datetime({offset:true})}), output:z.object({periods:z.array(trendPeriodSchema)}) },

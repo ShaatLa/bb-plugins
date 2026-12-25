@@ -320,7 +320,7 @@ export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHan
     "delivery.economics.v1": async i => economics(db, sdk, i, await options()),
     "delivery.projects": async () => {
       const result = projectsSchema.parse(await sdk.plugins.callRpc({pluginId:'work-board',method:'listProjects',input:{},outputSchema:projectsSchema}));
-      return {projects:result.projects.map(p=>({id:p.id,name:p.name??p.prefix??p.id,linkedBbProjectId:p.linkedBbProjectId}))};
+      return {projects:result.projects.map(p=>({id:p.id,name:p.name??p.prefix??p.id}))};
     },
     "delivery.page": async i => {
       const o=await options(), current=read.rangeBounds(i.range,o.now);
