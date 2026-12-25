@@ -1730,12 +1730,13 @@ it('asks inline-vis for a page with exactly the input preparePreview takes',asyn
 it('lists the queued Slots requests with their machine and place, and nothing without Slots', async () => {
   const { harness } = setup();
   const request = (threadId: string) => ({ threadId, createdAt: 5 });
-  harness.sdk.stub('plugins.callRpc', async () => ({ ok: true, data: { localHostId: 'host_one', leaseHosts: { host_two: { name: 'Studio', pools: [] } }, pools: [
+  harness.sdk.stub('plugins.callRpc', async () => ({ ok: true, data: { at: 9, localHostId: 'host_one', leaseHosts: { host_two: { name: 'Studio', pools: [] } }, pools: [
     { hostId: 'host_one', pool: 'heavy', capacity: 1, queue: [request('thr_a'), request('thr_b')] },
     { hostId: 'host_two', pool: 'heavy', queue: [request('thr_c')] },
     { hostId: 'host_one', pool: 'local-model', device: 'laptop', queue: [request('thr_d')] },
     { hostId: 'host_one', pool: 'service', queue: [request('thr_e')] },
   ] } }));
+  expect(await harness.behavior.callRpc('slotQueue', {})).toMatchObject({ at: 9 });
   expect((await harness.behavior.callRpc('slotQueue', {}) as any).queued.map((r: any) => `${r.threadId} ${r.machine} ${r.place}`)).toEqual(['thr_a This Mac 1', 'thr_b This Mac 2', 'thr_c Studio 1', 'thr_d laptop 1']);
   harness.sdk.stub('plugins.callRpc', async () => { throw new Error('Plugin slots is not installed'); });
   expect(await harness.behavior.callRpc('slotQueue', {})).toEqual({ queued: [] });

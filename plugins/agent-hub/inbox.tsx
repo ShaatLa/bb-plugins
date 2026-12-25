@@ -520,6 +520,12 @@ export function Avatar({ id, title, provider }: { id: string; title: string | nu
 }
 // The page owns search state; desktop header controls portal into its toolbar.
 type InboxProps = { contactsHidden?: boolean; onBulkRead?: (result: { batch: string | null; count: number }) => void; bbChat?: boolean; search?: boolean; onSearch?: (open: boolean) => void; onChat?: (open: boolean) => void; toolbarTargets?: { title: HTMLElement | null; search: HTMLElement | null; actions: HTMLElement | null } };
+// Whether the window has the wide layout, where the contacts column and the chat sit side by side.
+function useDesktop() {
+  const [desktop, setDesktop] = useState(() => window.matchMedia?.('(min-width: 640px)').matches ?? true);
+  useEffect(() => { const media = window.matchMedia?.('(min-width: 640px)'); if (!media) return; const change = () => setDesktop(media.matches); media.addEventListener('change', change); return () => media.removeEventListener('change', change); }, []);
+  return desktop;
+}
 export function Inbox(props: InboxProps) {
   const { selected, select } = useContactSelection(), contacts = useContacts(selected);
   // Only a touch screen loses the keyboard to a tap elsewhere; desktop focus is left as it is.
@@ -531,7 +537,7 @@ export function Inbox(props: InboxProps) {
   if (next.join('\n') !== kept.join('\n')) setKept(next);
   const grid = useRef<HTMLDivElement>(null), [contactsWidth, setContactsWidth] = useStoredState('bb-plugin-answers:page:contacts-width', CONTACTS_DEFAULT);
   const resize = (width: number) => setContactsWidth(Math.round(Math.max(CONTACTS_MIN, Math.min(CONTACTS_MAX, (grid.current?.clientWidth || Infinity) - 320, width))));
-  const { contactsHidden = false, onBulkRead } = props;
+  const { contactsHidden = false, onBulkRead } = props, desktop = useDesktop();
   useEffect(() => { props.onChat?.(!!selected); }, [selected, props.onChat]);
   return <div ref={grid} className={`relative grid h-full grid-cols-[minmax(0,1fr)] ${contactsHidden ? '' : 'min-[640px]:grid-cols-[var(--contacts-width)_minmax(0,1fr)]'}`} style={{ '--contacts-width': `${contactsWidth}px` } as CSSProperties}>
     <div role="separator" aria-orientation="vertical" aria-label="Resize contacts" aria-valuenow={contactsWidth} aria-valuemin={CONTACTS_MIN} aria-valuemax={CONTACTS_MAX} tabIndex={0} title="Drag to resize; double-click to reset"
@@ -539,7 +545,7 @@ export function Inbox(props: InboxProps) {
       onPointerDown={event => { event.preventDefault(); const handle = event.currentTarget, left = grid.current!.getBoundingClientRect().left; handle.setPointerCapture(event.pointerId); const move = (e: PointerEvent) => resize(e.clientX - left); const up = () => { handle.removeEventListener('pointermove', move); handle.removeEventListener('pointerup', up); }; handle.addEventListener('pointermove', move); handle.addEventListener('pointerup', up); }}
       onKeyDown={event => { if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') { event.preventDefault(); resize(contactsWidth + (event.key === 'ArrowLeft' ? -16 : 16)); } }}
       onDoubleClick={() => setContactsWidth(CONTACTS_DEFAULT)} />
-    <div data-contacts-column className={`flex min-h-0 min-w-0 flex-col ${contactsHidden ? 'min-[640px]:hidden' : ''} min-[640px]:border-r min-[640px]:border-border-seam ${selected ? 'max-[639px]:hidden' : ''}`}><ContactsList model={contacts} selected={selected} onSelect={select} onBulkRead={onBulkRead} /></div>
+    <div data-contacts-column className={`flex min-h-0 min-w-0 flex-col ${contactsHidden ? 'min-[640px]:hidden' : ''} min-[640px]:border-r min-[640px]:border-border-seam ${selected ? 'max-[639px]:hidden' : ''}`}><ContactsList model={contacts} selected={selected} hidden={desktop ? contactsHidden : !!selected} onSelect={select} onBulkRead={onBulkRead} /></div>
     <div className={`relative min-h-0 min-w-0 ${selected ? '' : 'max-[639px]:hidden'}`}>
       {warm && !next.includes(warm.threadId) && <WarmChat key={warm.threadId} {...warm} />}
       {!selected && <InboxChat {...props} contactsHidden threadId={undefined} />}
@@ -1540,8 +1546,7 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
   const openUnread = (current?.unread || recipients?.subUnread?.[selected ?? '']) ?? 0;
   // bb's chat has no per-message read marks, so an open conversation counts as read.
   useEffect(() => { if (bbChat && selected && openUnread) void rpc.call('markThreadRead', { threadId: selected }).catch(() => {}); }, [bbChat, selected, openUnread]);
-  const [desktop, setDesktop] = useState(() => window.matchMedia?.('(min-width: 640px)').matches ?? true);
-  useEffect(() => { const media = window.matchMedia?.('(min-width: 640px)'); if (!media) return; const change = () => setDesktop(media.matches); media.addEventListener('change', change); return () => media.removeEventListener('change', change); }, []);
+  const desktop = useDesktop();
   const mergedHeader = desktop && toolbarTargets?.title && toolbarTargets.search && toolbarTargets.actions;
   const headerRef = useRef<HTMLDivElement>(null);
   const [headerHeight, setHeaderHeight] = useState(57);

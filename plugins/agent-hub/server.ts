@@ -534,10 +534,10 @@ function start(bb: BbPluginApi, migrationError: string | null) {
     },
     // Who waits in the Slots queue, and where; fail-soft, so without Slots nothing changes.
     async slotQueue() {
-      const outputSchema=z.object({ok:z.literal(true),data:z.object({localHostId:z.string(),leaseHosts:z.record(z.string(),z.object({name:z.string().nullable()})).optional(),pools:z.array(z.object({hostId:z.string(),pool:z.string(),device:z.string().optional(),queue:z.array(z.object({threadId:z.string(),createdAt:z.number()}))}))})});
+      const outputSchema=z.object({ok:z.literal(true),data:z.object({at:z.number(),localHostId:z.string(),leaseHosts:z.record(z.string(),z.object({name:z.string().nullable()})).optional(),pools:z.array(z.object({hostId:z.string(),pool:z.string(),device:z.string().optional(),queue:z.array(z.object({threadId:z.string(),createdAt:z.number()}))}))})});
       try {
         const {data}=outputSchema.parse(await bb.sdk.plugins.callRpc({pluginId:'slots',method:'status',input:{},outputSchema,signal:AbortSignal.timeout(3000)}));
-        return {queued:data.pools.filter(pool=>pool.pool!=='service').flatMap(pool=>pool.queue.map((request,i)=>({threadId:request.threadId,pool:pool.pool,createdAt:request.createdAt,machine:pool.device ?? (pool.hostId===data.localHostId ? 'This Mac' : data.leaseHosts?.[pool.hostId]?.name ?? pool.hostId),place:i+1})))};
+        return {at:data.at,queued:data.pools.filter(pool=>pool.pool!=='service').flatMap(pool=>pool.queue.map((request,i)=>({threadId:request.threadId,pool:pool.pool,createdAt:request.createdAt,machine:pool.device ?? (pool.hostId===data.localHostId ? 'This Mac' : data.leaseHosts?.[pool.hostId]?.name ?? pool.hostId),place:i+1})))};
       } catch { return {queued:[]}; }
     },
     // Tokenomos' cost of a thread and its sub-threads; fail-soft, so Agent Hub works the same without it.

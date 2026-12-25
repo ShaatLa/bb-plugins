@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, waitFor, within } from '@testing-library/react';
 import { renderSlot } from '@get-bb/plugin-sdk/testing/app';
 import { beginContactDrag, selectContact } from './open-chat';
 import { AgentHubContacts, ContactsList, useContacts } from './contacts';
@@ -18,6 +18,32 @@ function setup(open = false, sidebar = false, selected = parent, asking: string[
   const slot = renderSlot({ component: sidebar ? AgentHubContacts : Contacts }, { activeThreadId: active, activeProjectId: null, isCompactViewport: false, searchQuery: '', onNavigate }, { rpc: { recipients: () => ({ asking, subUnread, recipients: [{ threadId: parent, threadTitle: 'Parent', projectId: null, projectName: null, unread: parentUnread, lastAt: 1, preview: '' }] }), markThreadRead }, sidebarThreads: { threads: [{ ...idle, id: parent, title: 'Parent' }, { ...idle, id: child, title: 'Child', parentThreadId: parent, ...childFields }, { ...idle, id: 'thr_example_quiet', title: 'Quiet', parentThreadId: parent }, ...extra], projects: [] } } as any);
   return { slot, onSelect, onNavigate, markThreadRead };
 }
+const working = { status: 'active', runtimeStatus: 'active', indicator: 'runtime' };
+function watching(childFields: object, extra: object[]) {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const at = Date.now(), slotQueue = vi.fn(() => ({ queued: [{ threadId: child, pool: 'heavy', createdAt: at, machine: 'This Mac', place: 1 }] }));
+  const events = { list: async () => [{ type: 'item/started', createdAt: at, data: { item: { id: 'item_one', type: 'commandExecution', command: 'slots-run --job check -- npm test' } } }] };
+  function Contacts() { return <ContactsList model={useContacts(undefined)} onSelect={() => {}} />; }
+  const slot = renderSlot({ component: Contacts }, {}, { rpc: { recipients: () => ({ recipients: [{ threadId: parent, threadTitle: 'Parent', projectId: null, projectName: null, unread: 0, lastAt: 1, preview: '' }] }), slotQueue }, sdk: { threads: { events } }, sidebarThreads: { threads: [{ ...idle, id: parent, title: 'Parent' }, { ...idle, id: child, title: 'Child', parentThreadId: parent, ...childFields }, ...extra], projects: [] } } as any);
+  return { slot, slotQueue, pass: (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); }) };
+}
+it('counts a sub-session that waits for a slot apart from the working ones', async () => {
+  const { slot, pass } = watching(working, [{ ...idle, ...working, id: 'thr_example_busy', title: 'Busy', parentThreadId: parent }]);
+  try {
+    expect(await slot.findByText('2 sub · 2 working')).toBeTruthy();
+    await pass(12000);
+    expect(slot.getByText('2 sub · 1 working · 1 waiting')).toBeTruthy();
+  } finally { vi.useRealTimers(); }
+});
+it('does not read the Slots queue for working threads the list does not show', async () => {
+  const unlisted = { ...idle, ...working, id: 'thr_example_other', title: 'Other' };
+  const { slot, slotQueue, pass } = watching({}, [unlisted, { ...unlisted, id: 'thr_example_other_child', parentThreadId: 'thr_example_other' }]);
+  try {
+    await slot.findByRole('option', { name: /Parent/ });
+    await pass(12000);
+    expect(slotQueue).not.toHaveBeenCalled();
+  } finally { vi.useRealTimers(); }
+});
 it('toggles and stores sub-sessions only through a separate chevron button', async () => {
   const { slot, onSelect, onNavigate, markThreadRead } = setup();
   const chevron = await slot.findByRole('button', { name: 'Show sub-sessions' });

@@ -111,7 +111,7 @@ export const rpcContract=defineRpcContract({
  keepWaiting:{input:inputs.keepWaiting,output:ok},setInterim:{input:inputs.setInterim,output:ok},
  snooze:{input:inputs.snooze,output:ok},retryTurn:{input:inputs.retryTurn,output:ok},
  setPreferences:{input:inputs.setPreferences,output:z.object({ok:z.literal(true)})},
- slotQueue:{input:z.object({}).strict(),output:z.object({queued:z.array(queuedRequestSchema)})},
+ slotQueue:{input:z.object({}).strict(),output:z.object({at:z.number().optional(),queued:z.array(queuedRequestSchema)})},
  threadCost:{input:inputs.threadCost,output:z.object({available:z.boolean(),own:costSchema.nullable(),total:costSchema.nullable(),descendantCount:z.number()})},
  threadCostDetails:{input:inputs.threadCostDetails,output:z.object({available:z.boolean(),today:costSchema.nullable(),week:costSchema.nullable(),models:z.array(z.object({provider:z.string(),model:z.string(),cost:costSchema,calls:z.number()}))})},
  workBoardProjects:{input:inputs.workBoardProjects,output:z.object({available:z.boolean(),projects:z.array(z.object({id:z.string(),name:z.string(),prefix:z.string()}))})},

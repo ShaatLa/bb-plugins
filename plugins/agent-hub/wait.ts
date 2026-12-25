@@ -6,7 +6,7 @@ import type { QueuedRequest } from './contract';
 export const WAIT_SHOWN_MS = 10_000;
 export type Wait = { reason: 'slot' | 'model' | 'approval'; since: number; title: string; detail: string };
 export type Interaction = Awaited<ReturnType<ReturnType<typeof useSdk>['threads']['interactions']['list']>>[number];
-export type WaitInput = { threadId: string; providerId?: string; events: Row[]; queued: QueuedRequest[]; interactions: Interaction[] };
+export type WaitInput = { threadId: string; providerId?: string; events: Row[]; queued: QueuedRequest[]; queuedAt?: number; interactions: Interaction[] };
 
 export function interactionTitle(row: Interaction) {
   const payload = row.payload;
@@ -64,5 +64,6 @@ function itemWait({ threadId, providerId, events, queued }: WaitInput): Wait | u
 /** What a session waits for, if anything, once the wait is long enough to show. */
 export function waitOf(input: WaitInput, now: number): Wait | undefined {
   const wait = approvalOf(input.interactions) ?? itemWait(input);
-  return wait && now - wait.since >= WAIT_SHOWN_MS ? wait : undefined;
+  // A queue place is as old as Slots' sample of it, not as the reply that brought it: it may have been granted in transit.
+  return wait && (wait.reason === 'slot' ? input.queuedAt ?? now : now) - wait.since >= WAIT_SHOWN_MS ? wait : undefined;
 }

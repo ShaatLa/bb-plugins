@@ -15,6 +15,11 @@ it('shows a slot wait of an open slots-run command after ten seconds, counted fr
   expect(of(input, NOW - 20_000)).toEqual({ reason: 'slot', since: NOW - 30_000, title: 'Waiting for a free slot', detail: 'This Mac · 2nd in line' });
   for (const [place, words] of [[1, '1st'], [3, '3rd'], [4, '4th'], [11, '11th'], [22, '22nd']] as const) expect(of({ ...input, queued: [queued(NOW - 30_000, { place })] })?.detail).toBe(`This Mac · ${words} in line`);
 });
+it('times a slot wait by the Slots sample, not by when its reply arrived', () => {
+  const input = { events: [started(shell())], queued: [queued()] };
+  expect(of({ ...input, queuedAt: NOW - 20_001 })).toBeUndefined();
+  expect(of({ ...input, queuedAt: NOW - 20_000 })?.reason).toBe('slot');
+});
 it('recognises the other calls that wait for a slot: bb slots, the local model tool and the lease row', () => {
   for (const item of [shell('bb slots acquire --job check'), shell('bb slots request --job check'), { type: 'toolCall', server: 'bb-bridge', tool: 'local_models_ask' }])
     expect(of({ events: [started(item)], queued: [queued()] })?.reason).toBe('slot');

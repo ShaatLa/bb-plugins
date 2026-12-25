@@ -32,12 +32,12 @@ export function useContacts(selected: string | undefined) {
   const drafts = useDraftThreads();
   const statusOf = (thread: typeof sidebarThreads[number]) => resolveThreadStatus({ thread, hiddenThreads: [], hasUnsubmittedDraft: drafts.has(thread.id), rowStatus: null });
   const ownWorking = (thread: typeof sidebarThreads[number]) => statusOf(thread).isWorking;
-  // A contact with sub-sessions previews their tally instead of the last message: direct and deeper ones, working and idle.
-  const subTally = (id: string) => {
+  // A contact with sub-sessions previews their tally instead of the last message: direct and deeper ones, working, waiting and idle.
+  const subTally = (id: string, waits: (id: string) => boolean) => {
     const direct = children.get(id)?.length ?? 0, all = descendants(id);
     if (!all.length) return null;
-    const working = all.filter(ownWorking).length;
-    return [`${direct} sub${all.length > direct ? ` + ${all.length - direct} nested` : ''}`, working && `${working} working`, all.length > working && `${all.length - working} idle`].filter(Boolean).join(' · ');
+    const active = all.filter(ownWorking), waiting = active.filter(t => waits(t.id)).length, working = active.length - waiting, idle = all.length - active.length;
+    return [`${direct} sub${all.length > direct ? ` + ${all.length - direct} nested` : ''}`, working && `${working} working`, waiting && `${waiting} waiting`, idle && `${idle} idle`].filter(Boolean).join(' · ');
   };
   type SidebarThread = typeof sidebarThreads[number];
   // rails[k]: whether the node on this row's path at depth k+1 has a later sibling, so the guide line of that level runs on.
@@ -120,7 +120,7 @@ export const WARM_CHAT = 'agent-hub:warm-chat';
 // The Pinned group's key among the project keys (project ids, '' for no project, null without grouping).
 const PINNED = '\u0000pinned';
 const onWarm = (threadId: string, unread: number) => window.dispatchEvent(new CustomEvent(WARM_CHAT, { detail: { threadId, unread } }));
-export function ContactsList({ model, selected, activeThreadId, onSelect, onBulkRead, onNavigate }: { model: ReturnType<typeof useContacts>; selected?: string; activeThreadId?: string | null; onSelect: (id: string) => void; onBulkRead?: (result: { batch: string | null; count: number }) => void; onNavigate?: () => void }) {
+export function ContactsList({ model, selected, activeThreadId, hidden, onSelect, onBulkRead, onNavigate }: { model: ReturnType<typeof useContacts>; selected?: string; activeThreadId?: string | null; hidden?: boolean; onSelect: (id: string) => void; onBulkRead?: (result: { batch: string | null; count: number }) => void; onNavigate?: () => void }) {
   const hover = useRef(0); useEffect(() => () => clearTimeout(hover.current), []);
   const rpc = useRpc<AgentHubRpcContract>(), navigate = useBbNavigate();
   const { sidebarThreads, providers, recipients, recipientsError, statusOf, ownWorking, subTally, subTree, descendants, openSubs, setOpenSubs, closedSubs, setClosedSubs, groups, byProject, order, drag, setDrag, moveProject, error, setError } = model;
@@ -133,7 +133,9 @@ export function ContactsList({ model, selected, activeThreadId, onSelect, onBulk
   const ghostProvider = reparent.dragged?.providerId ? providers.find(p => p.id === reparent.dragged!.providerId) ?? { id: reparent.dragged.providerId } : null;
   const list = useRef<HTMLDivElement>(null); useFlip(list);
   // A clock replaces the working glyph of a session that waits for a slot or a model; an approval keeps "Asking you".
-  const waits = useWaits(sidebarThreads.filter(ownWorking).map(t => ({ id: t.id, providerId: t.providerId, working: true })));
+  // Watched are the listed contacts and their sub-sessions (rows, or counted in the tally); a hidden list watches nothing.
+  const shown = new Set((hidden ? [] : groups).flatMap(([, list]) => list.flatMap(r => [r.threadId, ...descendants(r.threadId).map(t => t.id)])));
+  const waits = useWaits(sidebarThreads.filter(t => shown.has(t.id) && ownWorking(t)).map(t => ({ id: t.id, providerId: t.providerId, working: true })));
   const waitingFor = (id: string) => { const wait = waits.get(id); return wait && wait.reason !== 'approval' ? wait.title : undefined; };
   // A sub-session asking the owner (an Agent Hub question or bb's own question or approval) stays visible under a collapsed parent.
   // Unread replies to the owner in sub-sessions: each on its own row, and all of a contact's under it on the contact's badge.
@@ -152,7 +154,7 @@ export function ContactsList({ model, selected, activeThreadId, onSelect, onBulk
         {group === PINNED ? <p className="px-2 pb-0.5 pt-2 text-xs font-medium text-muted-foreground">Pinned</p> : group !== null && <div data-flip={`group:${group}`} data-reparent-key={`group:${group}`} data-reparent-top={group} className={`group/project flex items-end rounded-md pr-1 ${reparent.mark(`group:${group}`)}`}><p draggable={movable} title={movable ? 'Drag to reorder projects' : undefined} className={`min-w-0 flex-1 truncate px-2 pb-0.5 pt-2 text-xs font-medium text-muted-foreground ${movable ? 'cursor-grab active:cursor-grabbing' : ''}`}
           onDragStart={event => { event.dataTransfer.effectAllowed = 'move'; event.dataTransfer.setData('text/plain', group); setDrag({ id: group }); }} onDragEnd={() => setDrag(null)}>{list[0]?.projectName ?? 'No project'}</p>
           {/* bb's sidebar project header action: hover-revealed, always shown on touch. */}
-          {group && <button type="button" aria-label={`New thread in ${list[0]?.projectName ?? 'project'}`} title={`New thread in ${list[0]?.projectName ?? 'project'}`} className="flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground opacity-0 hover:bg-state-hover hover:text-foreground focus-visible:opacity-100 group-hover/project:opacity-100 pointer-coarse:opacity-100" onClick={() => { onNavigate?.(); navigate.toCompose({ projectId: group, focusPrompt: true }); }}><Icon name="MessageSquarePlus" className="size-4" /></button>}</div>}{list.map(recipient => { const thread = sidebarThreads.find(t => t.id === recipient.threadId), status = thread ? statusOf(thread) : null, tally = subTally(recipient.threadId), busy = !!status && (status.isWorking || status.indicator === 'waiting-for-input'); // Agent Hub shows unread counts on the avatar; use bb's activity priority without the success dot.
+          {group && <button type="button" aria-label={`New thread in ${list[0]?.projectName ?? 'project'}`} title={`New thread in ${list[0]?.projectName ?? 'project'}`} className="flex size-6 shrink-0 items-center justify-center rounded-md text-muted-foreground opacity-0 hover:bg-state-hover hover:text-foreground focus-visible:opacity-100 group-hover/project:opacity-100 pointer-coarse:opacity-100" onClick={() => { onNavigate?.(); navigate.toCompose({ projectId: group, focusPrompt: true }); }}><Icon name="MessageSquarePlus" className="size-4" /></button>}</div>}{list.map(recipient => { const thread = sidebarThreads.find(t => t.id === recipient.threadId), status = thread ? statusOf(thread) : null, tally = subTally(recipient.threadId, id => !!waitingFor(id)), busy = !!status && (status.isWorking || status.indicator === 'waiting-for-input'); // Agent Hub shows unread counts on the avatar; use bb's activity priority without the success dot.
         const indicator = busy && status?.indicator === 'unread-success' && thread
           ? statusOf({ ...thread, isUnread: false }).indicator
           : status?.indicator;

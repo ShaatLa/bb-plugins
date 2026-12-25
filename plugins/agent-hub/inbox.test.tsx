@@ -1785,6 +1785,8 @@ it('keeps settled older pages without refetching them on item invalidation', asy
   await slot.findByText('Old question');
   const olderCalls = () => list.mock.calls.filter(([input]) => input.cursor === '1|ans_one').length;
   expect(olderCalls()).toBe(1);
+  // The page stops its query in an effect that may still be pending when its text appears: flush it before invalidating.
+  await act(async () => {});
   await act(async () => { await slot.behavior.experimental_invalidateRpc(['answers:items']); });
   expect(olderCalls()).toBe(1);
   expect(slot.getByText('Old question')).toBeTruthy();
@@ -4028,6 +4030,17 @@ it.each(pendingCards)('draws one waiting row and one robot under %s', async (_, 
   expect(slot.queryByRole('button', { name:/Waiting for a free slot/ })).toBeNull();
   expect(robots()).toHaveLength(1);
   expect(slot.getByRole('img', { name:robot })).toBeTruthy();
+});
+it('does not show a slot wait sampled by Slots under ten seconds, however late the reply', async () => {
+  let reply: object = { queued:[] };
+  const { slot, at, pass } = await openWaiting({ rpc:{ slotQueue: () => reply } });
+  const queued = [{ threadId:'thr_one', pool:'heavy', createdAt:at, machine:'This Mac', place:1 }];
+  reply = { at:at + 9999, queued };
+  await pass(16000);
+  expect(slot.queryByRole('img', { name:'Waiting for a free slot' })).toBeNull();
+  reply = { at:at + 10000, queued };
+  await pass(6000);
+  expect(slot.getByRole('img', { name:'Waiting for a free slot' })).toBeTruthy();
 });
 it('does not show a slot wait from a read older than ten seconds after the request', async () => {
   let queued: object[] = [];
