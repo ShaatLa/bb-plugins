@@ -106,5 +106,11 @@ export async function registerGlobalSettings(bb: BbPluginApi, onChange: () => vo
     }
     await bb.storage.kv.set("global-settings:native", true);
   }
+  // The "unanswered questions" badge item was removed, and whoever counted only it must keep a badge. bb reads a stored
+  // value only through a declared field, so every profile with nothing on gets "waiting on you", once.
+  if (!(await bb.storage.kv.get("badge:needs-answer-removed"))) {
+    if (!(await getBadgeCriteria(bb)).length) await setBadgeCriteria(bb, ["waiting_on_owner"]);
+    await bb.storage.kv.set("badge:needs-answer-removed", true);
+  }
   settings.onChange(onChange);
 }

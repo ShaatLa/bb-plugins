@@ -17,16 +17,16 @@ describe("navigation badge", () => {
       .prepare("INSERT INTO task_questions (id, task_id, payload) VALUES (?, ?, ?)")
       .run("q1", owner.id, JSON.stringify({ selectedOptionIds: [], answerText: "" }));
 
-    const picked = navigationBadgeCounts(bb, ["needs_answer", "waiting_on_owner", "in_review"]);
-    expect(picked).toEqual({ count: 2, counts: { needs_answer: 1, waiting_on_owner: 1, in_review: 1 } });
+    const picked = navigationBadgeCounts(bb, ["waiting_on_owner", "in_review"]);
+    expect(picked).toEqual({ count: 2, counts: { waiting_on_owner: 1, in_review: 1 } });
     expect(navigationBadgeCounts(bb, ["open"])).toEqual({ count: 3, counts: { open: 3 } });
     await harness.dispose();
   });
 
   it("describes one or several criteria", () => {
     expect(badgeLabel(1, { waiting_on_owner: 1 }, ["waiting_on_owner"])).toBe("1 task waiting on you");
-    expect(badgeLabel(2, { needs_answer: 1, waiting_on_owner: 1, in_review: 0 }, ["needs_answer", "waiting_on_owner", "in_review"])).toBe(
-      "2 tasks: 1 with unanswered questions, 1 waiting on you",
+    expect(badgeLabel(2, { open: 1, waiting_on_owner: 1, in_review: 0 }, ["open", "waiting_on_owner", "in_review"])).toBe(
+      "2 tasks: 1 open, 1 waiting on you",
     );
   });
 

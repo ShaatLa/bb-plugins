@@ -655,13 +655,14 @@ describe("readers", () => {
     const listed = async (waitingOnOwner: boolean) => ((await f.call("listTasks", { waitingOnOwner, projectId: f.project.id })).tasks as Array<{ id: string }>).map(task => task.id);
     expect(await listed(true)).toEqual([]);
     expect(await listed(false)).toEqual([f.task.id]);
-    const badge = navigationBadgeCounts(f.bb, ["waiting_on_owner", "needs_answer"]);
-    expect(badge.counts).toEqual({ waiting_on_owner: 0, needs_answer: 1 });
+    // The badge counts as many cards as the "Waiting on me" filter lists: none while the Oracle holds the question.
+    const badge = () => navigationBadgeCounts(f.bb, ["waiting_on_owner"]).count;
+    expect(badge()).toBe((await listed(true)).length);
     // The owner takes it over: the same card reappears on the owner's list.
     await f.call("answerQuestion", { questionId: question.id, revision: 1, selectedOptionIds: [], answerText: null, authorName: "You" }).catch(() => undefined);
     await f.call("updateOracleBinding", { projectId: f.project.id, bbProjectId: null, threadId: null });
     expect(await listed(true)).toEqual([f.task.id]);
-    expect(navigationBadgeCounts(f.bb, ["waiting_on_owner", "needs_answer"]).counts).toEqual({ waiting_on_owner: 1, needs_answer: 1 });
+    expect(badge()).toBe(1);
   });
 
   it("holds an automatic start and the active-card wait for an Oracle decision, with its own wording", async () => {

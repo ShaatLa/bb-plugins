@@ -42,7 +42,7 @@ describe("an agent cannot close a card while an owner question is open", () => {
     const check = await f.ask("check", "Does it work?");
     const answered = await f.ask("decision", "Which color?");
     await f.structured.handlers.answerQuestion({ questionId: answered.id, revision: 1, selectedOptionIds: [answered.options[0]!.id], authorName: "Owner" });
-    expect(navigationBadgeCounts(f.bb, ["needs_answer", "waiting_on_owner"]).counts).toEqual({ needs_answer: 1, waiting_on_owner: 1 });
+    expect(navigationBadgeCounts(f.bb, ["waiting_on_owner"]).counts).toEqual({ waiting_on_owner: 1 });
     await f.harness.callRpc(method, { ...f.agent, status: "canceled" });
     expect(f.status()).toBe("canceled");
     const questions = (await f.structured.handlers.listQuestions({ taskId: f.task.id })).questions;
@@ -51,7 +51,7 @@ describe("an agent cannot close a card while an owner question is open", () => {
       await expect(f.structured.handlers.answerQuestion({ questionId: q.id, revision: 1, selectedOptionIds: [q.options[0]!.id], authorName: "Owner" })).rejects.toThrow(/withdrawn/);
     }
     expect(questions.find(item => item.id === answered.id)).toMatchObject({ answeredBy: "Owner", selectedOptionIds: [answered.options[0]!.id] });
-    expect(navigationBadgeCounts(f.bb, ["needs_answer", "waiting_on_owner"]).counts).toEqual({ needs_answer: 0, waiting_on_owner: 0 });
+    expect(navigationBadgeCounts(f.bb, ["waiting_on_owner"]).counts).toEqual({ waiting_on_owner: 0 });
     expect(await f.structured.handlers.questionCounts({ taskIds: [f.task.id] })).toMatchObject({ counts: [{ unanswered: 0, waitingOnOwner: false }] });
     expect(f.store.tasks.listTasks({ waitingOnOwner: true })).toEqual([]);
     expect(f.store.tasks.listComments(f.task.id).filter(c => c.body.includes("Reason: Card canceled"))).toHaveLength(2);
@@ -108,13 +108,13 @@ describe("an agent cannot close a card while an owner question is open", () => {
     expect(f.status()).toBe("done");
   });
 
-  it("clears Waiting on me and the needs-answer badge after a decision is withdrawn", async () => {
+  it("clears Waiting on me and its badge after a decision is withdrawn", async () => {
     const f = setup();
     const decision = await f.ask("decision");
-    const badges = () => navigationBadgeCounts(f.bb, ["needs_answer", "waiting_on_owner"]).counts;
-    expect(badges()).toEqual({ needs_answer: 1, waiting_on_owner: 1 });
+    const badges = () => navigationBadgeCounts(f.bb, ["waiting_on_owner"]).counts;
+    expect(badges()).toEqual({ waiting_on_owner: 1 });
     await f.structured.handlers.withdrawQuestion({ taskId: f.task.id, questionId: decision.id, revision: 1, reason: "Review canceled", authorName: "Agent" });
-    expect(badges()).toEqual({ needs_answer: 0, waiting_on_owner: 0 });
+    expect(badges()).toEqual({ waiting_on_owner: 0 });
     expect(await f.structured.handlers.questionCounts({ taskIds: [f.task.id] })).toMatchObject({ counts: [{ unanswered: 0, decisions: 0, waitingOnOwner: false }] });
   });
 

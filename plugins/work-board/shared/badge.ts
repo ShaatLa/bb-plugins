@@ -3,7 +3,6 @@ export const BADGE_CRITERIA = [
   "open",
   "waiting_on_owner",
   "in_review",
-  "needs_answer",
   "failed_thread",
 ] as const;
 export type BadgeCriterion = (typeof BADGE_CRITERIA)[number];
@@ -15,7 +14,6 @@ export const BADGE_CRITERION_LABELS: Record<BadgeCriterion, string> = {
   open: "Open tasks",
   waiting_on_owner: "Tasks waiting on you",
   in_review: "Tasks in review",
-  needs_answer: "Tasks with unanswered questions",
   failed_thread: "Tasks with a failed thread",
 };
 
@@ -23,13 +21,12 @@ const PHRASES: Record<BadgeCriterion, string> = {
   open: "open",
   waiting_on_owner: "waiting on you",
   in_review: "in review",
-  needs_answer: "with unanswered questions",
   failed_thread: "with a failed thread",
 };
 
 const tasks = (count: number) => `${count} ${count === 1 ? "task" : "tasks"}`;
 
-/** Tooltip text, e.g. "3 tasks: 2 with unanswered questions, 1 for the owner". */
+/** Tooltip text, e.g. "3 tasks: 2 waiting on you, 1 in review". */
 export function badgeLabel(
   count: number,
   counts: Partial<Record<BadgeCriterion, number>>,

@@ -164,12 +164,12 @@ describe("what waits on the owner", () => {
     const waiting = async () => ({
       stale: Boolean(staleRows(db, [task.id])[0]!.waiting_owner),
       filter: store.tasks.listTasks({ waitingOnOwner: true }).some((item) => item.id === task.id),
-      badge: navigationBadgeCounts(bb, ["waiting_on_owner", "needs_answer"]).counts,
+      badge: navigationBadgeCounts(bb, ["waiting_on_owner"]).counts,
       counts: (await structured.handlers.questionCounts({ taskIds: [task.id] })).counts[0]!,
     });
-    expect(await waiting()).toMatchObject({ stale: true, filter: true, badge: { waiting_on_owner: 1, needs_answer: 1 }, counts: { unanswered: 2, checks: 2, waitingOnOwner: true } });
+    expect(await waiting()).toMatchObject({ stale: true, filter: true, badge: { waiting_on_owner: 1 }, counts: { unanswered: 2, checks: 2, waitingOnOwner: true } });
     await answer(one, [], "broken");
-    expect(await waiting()).toMatchObject({ stale: false, filter: false, badge: { waiting_on_owner: 0, needs_answer: 0 }, counts: { unanswered: 0, checks: 0, waitingOnOwner: false } });
+    expect(await waiting()).toMatchObject({ stale: false, filter: false, badge: { waiting_on_owner: 0 }, counts: { unanswered: 0, checks: 0, waitingOnOwner: false } });
     // The plan-review pause counts open decisions only, so held checks never touch it.
     expect(openDecisionIds(db, task.id)).toEqual([]);
     const current = structured.listQuestions(task.id).find((question) => question.id === one.id)!;
