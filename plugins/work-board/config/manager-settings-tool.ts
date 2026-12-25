@@ -3,6 +3,7 @@ import { z } from "zod";
 import type { TasksApiStore } from "../api";
 import { currentManagerGrantAuthority, issueManagerGrant } from "../manager-grants/grants";
 import { getLimit } from "../active-limit/store";
+import { isAutoLimitKey } from "../shared/active-limit";
 import { AUTHORIZE_SETTING_TOOL, checkExpected, normalizeManagerSetting, settingGrantRequest } from "./manager-settings";
 
 export const parameters = z.strictObject({
@@ -32,7 +33,8 @@ export function registerProjectSettingAuthorizeTool(bb: BbPluginApi, store: Task
         const project = store.tasks.listProjects().find((entry) => entry.id === address || entry.prefix.toLowerCase() === address.toLowerCase());
         if (!project) return refuse(`project ${address} not found`);
         const authority = currentManagerGrantAuthority(db, project.id);
-        if (authority?.manager !== caller) return refuse("this thread is not the manager of the project; nothing was authorized. The owner changes this setting in the project settings");
+        const ownerWhere = key === "activeCardLimit" || isAutoLimitKey(key) ? "in the Active cards menu on the board" : "in the project settings";
+        if (authority?.manager !== caller) return refuse(`this thread is not the manager of the project; nothing was authorized. The owner changes this setting ${ownerWhere}`);
         checkExpected(key, expected);
         const value = normalizeManagerSetting(key, rest.value);
         if (expected !== undefined) {

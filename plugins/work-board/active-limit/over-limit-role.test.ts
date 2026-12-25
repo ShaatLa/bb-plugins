@@ -134,7 +134,7 @@ describe("an owner-app role assigned above a full active-card limit", () => {
     expect([menu.count, menu.holders.map((entry: { key: string }) => entry.key)]).toEqual([1, [held.task.key]]);
     expect(await holder(f, target.id)).toBeUndefined();
     expect(exceptions(f)).toEqual([expect.objectContaining({ outcome: "admitted", path: OVER_LIMIT_PATH_NO_SLOT, taskKey: target.key, occupancy: 1, cause: expect.stringContaining("1 of 1 after it, and the card holds no slot") })]);
-    expect(menu.audit.some((row: { actor: string }) => row.actor === OVER_LIMIT_ACTOR)).toBe(true);
+    expect(menu).not.toHaveProperty("audit");
     expect(history(f, target.id)).toEqual([expect.stringContaining("role executor assigned to @thread:thr_target above the limit")]);
     expect(getLimit(f.db, f.tracker.id).overageSince).toBeNull();
   });

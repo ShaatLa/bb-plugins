@@ -54,7 +54,7 @@ async function mount(options: { day?: boolean; view?: "board" | "list" } = {}) {
   );
   Object.assign(rpc, {
     threadTasks: () => ({ tasks: linked.keys.map((key) => ({ key })) }),
-    getActiveCardLimit: () => ({ auto: { enabled: false, min: null, max: null, change: null }, count: 0, limit: null, pending: 0, overLimit: false, verified: true, revision: 1, enablement: { allowed: true }, holders: [] }),
+    getActiveCardLimit: () => ({ auto: { enabled: false, min: null, max: null, change: null }, count: 0, limit: null, pending: 0, overLimit: false, verified: true, revision: 1, enablement: { allowed: true }, holders: [], gateAttempts: [] }),
     listStatusTransitions: () => ({ taskIds: [first.id, second.id, parent.id] }),
     listTaskCardMeta: async (input: unknown) => {
       const result = await harness.callRpc("listTaskCardMeta", input) as { metadata: { taskId: string; attachmentCount: number }[] };

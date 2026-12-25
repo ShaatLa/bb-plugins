@@ -73,7 +73,7 @@ afterEach(() => {
   window.localStorage.clear();
 });
 
-it("edits the project-wide limit from settings and from the board top bar", async () => {
+it("edits the project-wide limit from the board top bar and omits Active cards from settings", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {
     const store = createStore(bb);
@@ -82,35 +82,67 @@ it("edits the project-wide limit from settings and from the board top bar", asyn
     await harness.callRpc("updateActiveCardLimit", { projectId: project.id, limit: 5, expectedRevision: 0 });
     const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)]));
     const settings = renderSlot(app.settingsSections[0]!, {}, { rpc });
-    const section = within(await settings.findByRole("region", { name: "Active cards" }));
-    const settingsLimit = await section.findByRole<HTMLInputElement>("spinbutton", { name: "Cards" });
-    expect(settingsLimit.value).toBe("5");
+    await settings.findByRole("region", { name: "Statuses" });
+    expect(settings.queryByRole("region", { name: "Active cards" })).toBeNull();
     expect(settings.queryByRole("region", { name: "Card types — preparation" })).toBeNull();
-    expect(section.queryByText(/Process cards/i)).toBeNull();
-    expect(section.queryByRole("button", { name: "Add process card" })).toBeNull();
-    expect(section.queryByRole("button", { name: "Save limit" })).toBeNull();
-    fireEvent.change(settingsLimit, { target: { value: "0" } });
-    fireEvent.blur(settingsLimit);
-    expect(section.getByRole("alert").textContent).toContain("Use a whole number");
-    expect(await harness.callRpc("getActiveCardLimit", { projectId: project.id })).toMatchObject({ limit: 5, revision: 1 });
-    fireEvent.change(settingsLimit, { target: { value: "4" } });
-    fireEvent.blur(settingsLimit);
-    await waitFor(async () => expect(await harness.callRpc("getActiveCardLimit", { projectId: project.id })).toMatchObject({ limit: 4, revision: 2 }));
+    expect(settings.rpcCalls.some(call => call.method === "getActiveCardLimit")).toBe(false);
     settings.lifecycle.unmount();
 
     const board = renderSlot(app.navPanels[0]!, { subPath: project.id }, { rpc, sdk: { threads: { list: async () => [] } } });
-    fireEvent.click(await board.findByRole("button", { name: "Active cards: 0 of 4 active" }));
-    const boardLimit = await board.findByRole("spinbutton", { name: "Cards" });
-    expect(boardLimit).toHaveProperty("value", "4");
-    fireEvent.change(boardLimit, { target: { value: "" } });
-    fireEvent.keyDown(boardLimit, { key: "Enter" });
+    fireEvent.click(await board.findByRole("button", { name: "Active cards: 0 of 5 active" }));
+    const boardLimit = await board.findByRole("spinbutton", { name: "Cards" }) as HTMLInputElement;
+    expect(boardLimit.value).toBe("5");
+    expect(board.queryByRole("button", { name: "Save limit" })).toBeNull();
+    fireEvent.change(boardLimit, { target: { value: "0" } });
     fireEvent.blur(boardLimit);
+    expect((await board.findByRole("alert")).textContent).toContain("Use a whole number");
+    expect(await harness.callRpc("getActiveCardLimit", { projectId: project.id })).toMatchObject({ limit: 5, revision: 1 });
+    fireEvent.change(boardLimit, { target: { value: "4" } });
+    fireEvent.blur(boardLimit);
+    await board.findByRole("button", { name: "Active cards: 0 of 4 active" });
+    expect(await harness.callRpc("getActiveCardLimit", { projectId: project.id })).toMatchObject({ limit: 4, revision: 2 });
+    const refreshedLimit = await board.findByRole("spinbutton", { name: "Cards" }) as HTMLInputElement;
+    fireEvent.change(refreshedLimit, { target: { value: "" } });
+    fireEvent.keyDown(refreshedLimit, { key: "Enter" });
+    fireEvent.blur(refreshedLimit);
     await board.findByRole("button", { name: "Active cards: 0 active" });
     expect(await harness.callRpc("getActiveCardLimit", { projectId: project.id })).toMatchObject({ limit: null, revision: 3 });
     for (const method of ["getTypePreparation", "saveTypePreparation"]) {
       expect(tasksRpcContract).not.toHaveProperty(method);
       await expect(harness.callRpc(method, { projectId: project.id })).rejects.toMatchObject({ code: "unknown_method" });
     }
+  } finally { cleanup(); await harness.dispose(); }
+});
+
+it("releases an unknown launch and an unconfirmed turn claim from the board Active cards menu", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+  try {
+    const store = createStore(bb);
+    registerTasksApi(bb, store);
+    const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
+    const unknownCard = store.tasks.createTask({ projectId: project.id, title: "Unknown launch", status: "todo" });
+    const turnCard = store.tasks.createTask({ projectId: project.id, title: "Turn launch", status: "todo" });
+    const db = bb.storage.database();
+    const now = new Date().toISOString();
+    db.prepare("INSERT INTO active_card_reservations(id, project_id, task_id, path, actor, state, thread_id, created_at, updated_at, expires_at) VALUES (?,?,?,?,?,?,?,?,?,?)")
+      .run("res_unknown_1", project.id, unknownCard.id, "manual start", "owner", "unknown", null, now, now, now);
+    db.prepare("INSERT INTO active_card_turn_claims(task_id, project_id, thread_id, dispatch_key, claimed_at, baseline_seq) VALUES (?,?,?,?,?,?)")
+      .run(turnCard.id, project.id, "thr_turn_1", "queued:msg_1", now, 1);
+
+    const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)]));
+    const board = renderSlot(app.navPanels[0]!, { subPath: project.id }, { rpc, sdk: { threads: { list: async () => [] } } });
+    fireEvent.click(await board.findByRole("button", { name: "Active cards: 2 active (1 starting)" }));
+    const dialog = await board.findByRole("dialog");
+    expect(within(dialog).getByText(`${unknownCard.key}: a launch has an unknown outcome and keeps its slot.`)).toBeTruthy();
+    expect(within(dialog).getByText(`${turnCard.key}: a turn was let through and keeps its slot until the host shows it.`)).toBeTruthy();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: `Release ${unknownCard.key}` }));
+    await board.findByRole("button", { name: "Active cards: 1 active" });
+    expect(db.prepare("SELECT state FROM active_card_reservations WHERE id=?").get("res_unknown_1")).toEqual({ state: "released" });
+
+    fireEvent.click(within(dialog).getByRole("button", { name: `Release ${turnCard.key}` }));
+    await board.findByRole("button", { name: "Active cards: 0 active" });
+    expect(db.prepare("SELECT COUNT(*) AS n FROM active_card_turn_claims WHERE task_id=?").get(turnCard.id)).toEqual({ n: 0 });
   } finally { cleanup(); await harness.dispose(); }
 });
 
@@ -546,7 +578,6 @@ it("lets the owner pick each planning mode for the selected project, and the cho
       /manager/i,
       /^notifications$/i,
       /session roles/i,
-      /active cards/i,
       /archiving/i,
     ];
     const projectCards = cards("Project");
@@ -800,7 +831,7 @@ it.each([false, true])("offers Manage labels and presets above the project secti
     if (hasProject) await settings.findByRole("region", { name: "Planning" });
     else await settings.findByText("Create a project to configure its workflow.");
     const sections = settings.queryByTestId("project-settings");
-    expect(sections ? within(sections).getAllByRole("heading", { level: 3 }) : []).toHaveLength(hasProject ? 9 : 0);
+    expect(sections ? within(sections).getAllByRole("heading", { level: 3 }) : []).toHaveLength(hasProject ? 8 : 0);
     if (sections) expect(manage.compareDocumentPosition(sections) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     fireEvent.click(manage);
     expect(settings.navigateCalls).toContainEqual({ method: "toPluginPanel", path: "work-board", options: { subPath: "manage" } });
@@ -909,7 +940,7 @@ it("refreshes only the attention getter on a settings signal, whichever tracker 
     expect(await burst("settings:changed", store.tasks.listProjects()[0]!.id, ["getAttentionSettings"])).toEqual(["getAttentionSettings"]);
     // A signal naming another tracker still refreshes attention.
     expect(await burst("settings:changed", "tracker_other", ["getAttentionSettings"])).toEqual(["getAttentionSettings"]);
-    expect(await burst("projects:changed", null, ["config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "getActiveCardLimit", "getAttentionSettings", "getGitSyncConfig", "getOracleSettings", "getOracleSettings", "getSessionRoles", "listProjects", "listReportTypes"])).toEqual(["config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "getActiveCardLimit", "getAttentionSettings", "getGitSyncConfig", "getOracleSettings", "getOracleSettings", "getSessionRoles", "listProjects", "listReportTypes"]);
+    expect(await burst("projects:changed", null, ["config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "getAttentionSettings", "getGitSyncConfig", "getOracleSettings", "getOracleSettings", "getSessionRoles", "listProjects", "listReportTypes"])).toEqual(["config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "getAttentionSettings", "getGitSyncConfig", "getOracleSettings", "getOracleSettings", "getSessionRoles", "listProjects", "listReportTypes"]);
   } finally { cleanup(); await harness.dispose(); }
 });
 
@@ -1093,8 +1124,7 @@ it("asks before Done closes the editor over an unadded status, and keeps the row
 const STATE_LINES = [/^Without an approved plan a task stays in:/, /^Work Board could not confirm/, /^Enter the new rule's pattern/, /^Settings changed elsewhere/, /^Could not find a GitHub repository/, /^The Oracle gets a copy of each decision question\./];
 const HINT_WORDS = 12;
 // The wording the owner approved on the screen mockup.
-const APPROVED_HINTS = ["Cap how many cards hold a slot at once, and choose which card gets the next free slot.",
-  "A second session for mockup checks and interface decisions. Off: mockup checks stay with you, and interface decisions go to the Oracle."];
+const APPROVED_HINTS = ["A second session for mockup checks and interface decisions. Off: mockup checks stay with you, and interface decisions go to the Oracle."];
 
 it("keeps every visible settings hint to one short line; the explanations sit behind the ⓘ buttons", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });

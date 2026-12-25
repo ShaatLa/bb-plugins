@@ -950,6 +950,18 @@ describe("the five-minute hold of a turn claim", () => {
     expect(claimRows(f)).toHaveLength(0);
   });
 
+  it("hides turnClaim from getActiveCardLimit once the 5-minute quiet clock starts", async () => {
+    const { f, d } = await waiting();
+    expect((await holder(f, d.task.id)).turnClaim).toBeTruthy();
+    host(f, d.threadId, { rows: [], status: "idle" });
+    await tick(f, 0);
+    await tick(f, 1);
+    expect(quiet(f)).not.toBeNull();
+    const afterQuiet = await holder(f, d.task.id);
+    expect(afterQuiet.reasons).toContain("turn");
+    expect(afterQuiet.turnClaim).toBeUndefined();
+  });
+
   it("re-reads the marks inside the transaction: a sweep that releases the claim while the gate reads the events cannot let a replay through", async () => {
     const { f, hook, d } = await waiting();
     f.harness.sdk.stub("threads.events.list", async () => {

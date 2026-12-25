@@ -402,6 +402,8 @@ describe("starts at the limit", () => {
     await expect(f.call("releaseActiveCardReservation", { projectId: f.tracker.id, taskId: card.id, reservationId: id })).rejects.toThrow(/still in flight/);
     expect(await reservation(f, card)).toEqual({ state: "reserved", id });
     f.db.prepare("UPDATE active_card_reservations SET state='unknown' WHERE id=?").run(id);
+    const limitSnapshot = await f.call("getActiveCardLimit", { projectId: f.tracker.id });
+    expect(limitSnapshot).not.toHaveProperty("audit");
     await f.call("releaseActiveCardReservation", { projectId: f.tracker.id, taskId: card.id, reservationId: id });
     await expect(f.call("releaseActiveCardReservation", { projectId: f.tracker.id, taskId: card.id, reservationId: id })).rejects.toThrow(/already released/);
     f.world.spawnFail = undefined;

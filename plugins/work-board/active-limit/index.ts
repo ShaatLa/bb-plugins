@@ -19,7 +19,7 @@ import { isClosedIn } from "../db/status-sql";
 import { observeHolds } from "./origin";
 import { startCap } from "./started";
 import { searchAttentionMarker } from "../steer";
-import { AUTO_LIMIT_PATH, bindReservation, expireReservation, getAutoLimit, getLimit, lastOverLimitAssignments, listAudit, recordAudit, resolveUnknown, setOverage, slotMarker, writeLimit } from "./store";
+import { AUTO_LIMIT_PATH, bindReservation, expireReservation, getAutoLimit, getLimit, lastOverLimitAssignments, recordAudit, resolveUnknown, setOverage, slotMarker, writeLimit } from "./store";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
@@ -140,19 +140,19 @@ export function activeLimitHandlers(bb: BbPluginApi, store: TasksApiStore) {
       const capped = startCap(db, projectId, occupancy.holders);
       // History only: when a role was last assigned to the card above the limit in this tracker. It never gives a card a slot.
       const assigned = lastOverLimitAssignments(db, projectId, occupancy.holders.map((holder) => holder.taskId));
-      const turnClaims = new Map(db.prepare<[string], { task_id: string; dispatch_key: string; claimed_at: string }>("SELECT task_id, dispatch_key, claimed_at FROM active_card_turn_claims WHERE project_id=?").all(projectId).map((row) => [row.task_id, { dispatchKey: row.dispatch_key, claimedAt: row.claimed_at }] as const));
+      // A claim whose 5-minute quiet clock is already running settles on its own and is not offered for manual release.
+      const turnClaims = new Map(db.prepare<[string], { task_id: string; dispatch_key: string; claimed_at: string }>("SELECT task_id, dispatch_key, claimed_at FROM active_card_turn_claims WHERE project_id=? AND quiet_since IS NULL").all(projectId).map((row) => [row.task_id, { dispatchKey: row.dispatch_key, claimedAt: row.claimed_at }] as const));
       return {
         limit: occupancy.limit, revision: occupancy.revision, count: occupancy.count, pending: occupancy.pending, overLimit: occupancy.overLimit, verified: occupancy.verified, readAt: occupancy.readAt, unresolved: occupancy.unresolved,
         holders: occupancy.holders.map((holder) => ({ ...holder, origin: origins.get(holder.taskId) ?? null, ...(assigned.has(holder.taskId) ? { overLimitAssignedAt: assigned.get(holder.taskId)! } : {}), ...(turnClaims.has(holder.taskId) ? { turnClaim: turnClaims.get(holder.taskId)! } : {}), ...(reservations.has(holder.taskId) ? { reservation: reservations.get(holder.taskId)!.state, reservationId: reservations.get(holder.taskId)!.id } : {}) })),
         enablement: allowed,
         gateAttempts: listUnresolvedGateAttempts(db, projectId).map((attempt) => ({ attemptId: attempt.attemptId, reservationId: attempt.reservationId, taskId: attempt.taskId, key: attempt.taskKey, state: attempt.state as "reserved" | "unknown" | "attachment_pending", slot: attempt.slot, threadId: attempt.threadId, pendingReason: attempt.pendingReason, createdAt: attempt.createdAt })),
-        audit: listAudit(db, projectId, 20),
         auto: autoLimitView(db, projectId),
         freedSlotMode: freedSlotMode(db, projectId),
         startCap: { started: capped.started.size, cap: capped.cap, datePaused: capped.datePaused },
       };
     },
-    /** The owner's write from the settings page or the top bar. */
+    /** The owner's write from the board's Active cards menu. */
     async updateActiveCardLimit(input: { projectId: string; limit: number | null; expectedRevision: number }, context?: ExperimentalPluginRpcHandlerContext) {
       requireProject(input.projectId);
       refusePluginWrite(context, { activeCardLimit: input.limit });

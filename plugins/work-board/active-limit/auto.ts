@@ -68,7 +68,7 @@ export async function writeAutoLimitSetting(bb: BbPluginApi, store: TasksApiStor
 
 export function autoLimitHandlers(bb: BbPluginApi, store: TasksApiStore) {
   return {
-    /** The owner's write from the settings page or the top bar. */
+    /** The owner's write from the board's Active cards menu. */
     async updateActiveCardAuto(input: { projectId: string; key: AutoLimitKey; value: unknown }, context?: ExperimentalPluginRpcHandlerContext) {
       if (!store.tasks.getProject(input.projectId)) throw new Error(`Project not found: ${input.projectId}`);
       refusePluginWrite(context, { [input.key]: input.value });

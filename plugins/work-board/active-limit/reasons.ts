@@ -1,7 +1,7 @@
 import { AUTO_LIMIT_PAUSE_MS, sharePercentages, type AutoReason } from "../shared/active-limit";
 import { CUT_QUEUE, HOLD_QUEUE, type SlotsQueue } from "./slots-queue";
 
-// The words the menu and the settings show for each part of the automatic limit: what it did at the last check and why it stays.
+// The words the Active cards menu shows for each part of the automatic limit: what it did at the last check and why it stays.
 
 /** Above this forecast (percent of the subscriptions spent by their reset) the limit goes down; below `RAISE_BELOW` it goes up. */
 export const LOWER_ABOVE = 100;

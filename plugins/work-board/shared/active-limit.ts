@@ -62,7 +62,6 @@ export const activeLimitMethods = {
       unresolved: z.array(z.object({ taskId: ulid, key: z.string(), threadId: z.string(), reasonCode: z.string(), reason: z.string(), recovery: z.string() }).strict()).optional(),
       enablement: z.object({ allowed: z.boolean(), reason: z.string().optional() }).strict(),
       gateAttempts: z.array(unresolvedAttemptSchema),
-      audit: z.array(z.object({ id: z.number(), at: z.string(), path: z.string(), actor: z.string(), outcome: z.string(), taskKey: z.string().nullable(), occupancy: z.number().nullable(), limit: z.number().nullable(), cause: z.string() }).strict()),
       auto: autoLimitViewSchema,
       freedSlotMode: z.enum(FREED_SLOT_MODES),
       /** Started, unfinished cards against their cap (null with the limit off); `datePaused` wait only for a date and are not counted. */
@@ -74,7 +73,7 @@ export const activeLimitMethods = {
     input: z.object({ projectId: ulid, key: z.enum(["activeCardLimitAuto", "activeCardLimitMin", "activeCardLimitMax"]), value: z.union([z.enum(["on", "off"]), activeCardLimitSchema]) }).strict(),
     output: z.object({ status: z.enum(["saved", "refused"]), message: z.string().optional() }).strict(),
   },
-  // The owner's write (settings page and top bar). It is checked against the revision it was read at; a stale one writes nothing and answers with the current value.
+  // The owner's write from the board's Active cards menu. It is checked against the revision it was read at; a stale one writes nothing and answers with the current value.
   updateActiveCardLimit: {
     input: z.object({ projectId: ulid, limit: activeCardLimitSchema, expectedRevision: z.number().int().min(0) }).strict(),
     output: z.object({ status: z.enum(["saved", "conflict", "refused"]), limit: activeCardLimitSchema, revision: z.number().int().min(0), message: z.string().optional() }).strict(),

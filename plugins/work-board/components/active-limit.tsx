@@ -9,12 +9,11 @@ import { ACTIVE_CARD_LIMIT_MAX, FREED_SLOT_MODES, FREED_SLOT_MODE_KEY, FREED_SLO
 import { errorMessage } from "../shared/errors.js";
 import { useTasksQuery, useTasksRpc } from "../shell/data.js";
 import { useTasksNavigation } from "../shell/routes.js";
-import { SettingsCard } from "../views/settings-card.js";
 import { LimitInputRow } from "./limit-input-row";
 
 const REASON_TEXT = { lead: "lead", work: "working", reservation: "start reserved", delivery: "start in flight", open_pr: "open PR", turn: "turn starting" } as const;
 
-/** The server's count, holders and the one write the settings page and the top bar share; the write is checked against the revision it was read at. */
+/** The server's count, holders and writes for the board's Active cards menu; the limit write is checked against the revision it was read at. */
 function useActiveLimit(projectId: string) {
   const rpc = useTasksRpc();
   const query = useTasksQuery((client) => client.call("getActiveCardLimit", { projectId }), ["tasks:changed", "projects:changed"], [projectId], { projectId });
@@ -55,7 +54,7 @@ function useActiveLimit(projectId: string) {
       await query.refresh();
     } catch (error) { setMessage(errorMessage(error)); }
   };
-  return { query, data, save, saveAuto, saveSlotMode, busy, message, setMessage, rpc };
+  return { query, data, save, saveAuto, saveSlotMode, busy, message, setMessage };
 }
 
 type Data = NonNullable<ReturnType<typeof useActiveLimit>["data"]>;
@@ -68,9 +67,6 @@ function changeTime(iso: string): string {
   const clock = at.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
   return at.toDateString() === new Date().toDateString() ? clock : `${at.toLocaleDateString("en-US", { month: "short", day: "numeric" })}, ${clock}`;
 }
-
-/** `2026-12-23 14:05` of a log entry, in the viewer's time zone like the times of the automatic limit. */
-const logTime = (iso: string) => new Date(iso).toLocaleString("sv-SE").slice(0, 16);
 
 function BoundInput({ label, value, other, upper, save }: { label: string; value: number | null; other: number | null; upper: boolean; save: (value: number | null) => Promise<void> }) {
   const [draft, setDraft] = useState({ text: value === null ? "" : String(value), badInput: false });
@@ -197,23 +193,20 @@ function RuleTag({ rule }: { rule: SlotRule }) {
   return <span className={cn("mr-1 inline-block rounded border px-1 text-[11px] font-medium", RULE_TAG[rule])}>{rule}</span>;
 }
 
-function Holders({ data, onOpenCard }: { data: Data; onOpenCard?: (key: string) => void }) {
+function Holders({ data, onOpenCard }: { data: Data; onOpenCard: (key: string) => void }) {
   if (!data.holders.length) return <p className="text-xs text-muted-foreground">No card holds a slot.</p>;
-  const row = "flex flex-wrap items-center justify-between gap-x-2 px-2 py-1";
   return (
     <ul aria-label="Cards holding a slot" className="divide-y divide-border rounded-md border border-border text-xs">
       {data.holders.map((holder) => {
         const rule = ruleOf(holder.origin?.cause);
-        const content = <>
-          <span className="min-w-0 flex-1 basis-0"><span className="block truncate"><span className="font-medium">{holder.key}</span> <span className="text-muted-foreground">{holder.title}</span></span>
-            <span className="block text-muted-foreground" title={holder.origin?.cause}>{rule ? <RuleTag rule={rule} /> : null}{holder.origin ? `${holder.origin.path}, ${changeTime(holder.origin.at)}` : "Path unknown"}</span></span>
-          <span className="shrink-0 text-muted-foreground">{holder.reasons.map((reason) => REASON_TEXT[reason]).join(", ")}</span>
-          {/* History, on a row of its own: a long line beside the reasons would push the card's key and title out of the popover and the drawer. */}
-          {holder.overLimitAssignedAt ? <span data-testid="over-limit-assignment" className="basis-full break-words pb-0.5 text-muted-foreground" title="A role was assigned to this card above the limit. This is history; it does not keep the slot.">Latest over-limit assignment by {OVER_LIMIT_ACTOR}: {new Date(holder.overLimitAssignedAt).toLocaleString()}</span> : null}
-        </>;
         return <li key={holder.taskId}>
-          {onOpenCard ? <button type="button" className={cn(row, "w-full cursor-pointer text-left hover:bg-state-hover focus-visible:outline focus-visible:-outline-offset-1 focus-visible:outline-ring")} onClick={() => onOpenCard(holder.key)}>{content}</button>
-            : <div className={row}>{content}</div>}
+          <button type="button" className="flex w-full cursor-pointer flex-wrap items-center justify-between gap-x-2 px-2 py-1 text-left hover:bg-state-hover focus-visible:outline focus-visible:-outline-offset-1 focus-visible:outline-ring" onClick={() => onOpenCard(holder.key)}>
+            <span className="min-w-0 flex-1 basis-0"><span className="block truncate"><span className="font-medium">{holder.key}</span> <span className="text-muted-foreground">{holder.title}</span></span>
+              <span className="block text-muted-foreground" title={holder.origin?.cause}>{rule ? <RuleTag rule={rule} /> : null}{holder.origin ? `${holder.origin.path}, ${changeTime(holder.origin.at)}` : "Path unknown"}</span></span>
+            <span className="shrink-0 text-muted-foreground">{holder.reasons.map((reason) => REASON_TEXT[reason]).join(", ")}</span>
+            {/* History, on a row of its own: a long line beside the reasons would push the card's key and title out of the popover and the drawer. */}
+            {holder.overLimitAssignedAt ? <span data-testid="over-limit-assignment" className="basis-full break-words pb-0.5 text-muted-foreground" title="A role was assigned to this card above the limit. This is history; it does not keep the slot.">Latest over-limit assignment by {OVER_LIMIT_ACTOR}: {new Date(holder.overLimitAssignedAt).toLocaleString()}</span> : null}
+          </button>
         </li>;
       })}
     </ul>
@@ -226,9 +219,82 @@ function Unresolved({ data }: { data: Data }) {
 
 const summary = (data: Data) => `${data.count}${data.limit === null ? "" : ` of ${data.limit}`} active`;
 
+/** Recovery actions for stuck launches or unconfirmed turns; hidden when none is present. */
+function StuckLaunches({ projectId, data, onRefresh, onError }: { projectId: string; data: Data; onRefresh: () => Promise<unknown>; onError: (message: string | null) => void }) {
+  const rpc = useTasksRpc();
+  const [reason, setReason] = useState("");
+  const [reconcileNote, setReconcileNote] = useState<string | null>(null);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const unknownHolders = data.holders.filter((holder) => holder.reservation === "unknown" && holder.reservationId);
+  const turnHolders = data.holders.filter((holder) => holder.reasons.includes("turn") && !holder.reasons.includes("work") && holder.turnClaim);
+  const gateAttempts = data.gateAttempts.filter((attempt) => attempt.state !== "reserved");
+  if (!unknownHolders.length && !turnHolders.length && !gateAttempts.length && !reconcileNote) return null;
+
+  const release = async (key: string, call: () => Promise<unknown>) => {
+    setBusyKey(key);
+    onError(null);
+    try {
+      await call();
+      await onRefresh();
+    } catch (error) { onError(errorMessage(error)); }
+    finally { setBusyKey(null); }
+  };
+
+  /** The owner's request, with its reason, that Spawn Gate settle one launch from its own evidence. Nothing is released from here. */
+  const reconcile = async (taskId: string, reservationId: string) => {
+    setBusyKey(`gate:${reservationId}`);
+    setReconcileNote(null);
+    try {
+      const answer = await rpc.call("requestGateReconciliation", { projectId, taskId, reservationId, reason });
+      setReconcileNote(answer.message);
+      await onRefresh();
+    } catch (error) { setReconcileNote(errorMessage(error)); }
+    finally { setBusyKey(null); }
+  };
+
+  return (
+    <div data-testid="stuck-launches" className="space-y-2 border-t border-border pt-2">
+      {unknownHolders.map((holder) => (
+        <div key={holder.taskId} className="flex items-center justify-between gap-2 text-xs">
+          <span className="min-w-0">{holder.key}: a launch has an unknown outcome and keeps its slot.</span>
+          <Button type="button" size="sm" variant="outline" className="h-6 shrink-0" disabled={busyKey !== null}
+            onClick={() => void release(`res:${holder.reservationId}`, () => rpc.call("releaseActiveCardReservation", { projectId, taskId: holder.taskId, reservationId: holder.reservationId! }))}>
+            Release {holder.key}
+          </Button>
+        </div>
+      ))}
+      {turnHolders.map((holder) => (
+        <div key={`turn-${holder.taskId}`} className="flex items-center justify-between gap-2 text-xs">
+          <span className="min-w-0">{holder.key}: a turn was let through and keeps its slot until the host shows it.</span>
+          <Button type="button" size="sm" variant="outline" className="h-6 shrink-0" disabled={busyKey !== null}
+            onClick={() => void release(`turn:${holder.taskId}`, () => rpc.call("releaseTurnClaim", { projectId, taskId: holder.taskId, dispatchKey: holder.turnClaim!.dispatchKey, claimedAt: holder.turnClaim!.claimedAt }))}>
+            Release {holder.key}
+          </Button>
+        </div>
+      ))}
+      {gateAttempts.length ? (
+        <div className="space-y-1.5">
+          <p className="font-medium">Spawn Gate launches not yet settled</p>
+          <ul aria-label="Unsettled Spawn Gate launches" className="space-y-1">
+            {gateAttempts.map((attempt) => (
+              <li key={attempt.reservationId} className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
+                <span className="min-w-0"><span className="font-medium">{attempt.key}</span> <span className="text-muted-foreground">{attempt.state.replaceAll("_", " ")}{attempt.pendingReason ? `: ${attempt.pendingReason}` : ""}</span></span>
+                <Button type="button" size="sm" variant="outline" className="h-6 shrink-0" disabled={!reason.trim() || busyKey !== null} onClick={() => void reconcile(attempt.taskId, attempt.reservationId)}>Ask Spawn Gate to reconcile</Button>
+              </li>
+            ))}
+          </ul>
+          <Input aria-label="Reconciliation reason" placeholder="Why (recorded in the log)" className="h-7 text-xs" maxLength={300} value={reason} onChange={(event) => setReason(event.target.value)} />
+          <p className="text-muted-foreground">The slot stays held until Spawn Gate settles the launch from its own evidence; this request frees nothing by itself.</p>
+        </div>
+      ) : null}
+      {reconcileNote ? <p role="status" className="text-muted-foreground">{reconcileNote}</p> : null}
+    </div>
+  );
+}
+
 /** The top bar's section for a project: how many cards hold a slot, who they are, and the limit itself. */
 export function ActiveLimitMenu({ projectId, labelClassName }: { projectId: string; labelClassName?: string }) {
-  const { data, save, saveAuto, saveSlotMode, busy, message } = useActiveLimit(projectId);
+  const { data, save, saveAuto, saveSlotMode, busy, message, setMessage, query } = useActiveLimit(projectId);
   const navigation = useTasksNavigation();
   const [open, setOpen] = useState(false);
   if (!data) return null;
@@ -247,7 +313,7 @@ export function ActiveLimitMenu({ projectId, labelClassName }: { projectId: stri
           </Button>
         </PopoverTrigger>
       </span>
-      <PopoverContent align="start" className="w-96 space-y-2 p-3 text-xs">
+      <PopoverContent align="start" className="max-h-[min(85vh,var(--radix-popover-content-available-height,85vh))] w-96 space-y-2 overflow-y-auto p-3 text-xs">
         <p className="text-sm font-medium">Active cards</p>
         <Summary data={data} />
         <Holders data={data} onOpenCard={(taskKey) => {
@@ -258,78 +324,9 @@ export function ActiveLimitMenu({ projectId, labelClassName }: { projectId: stri
         <LimitControl data={data} busy={busy} save={save} saveAuto={saveAuto} />
         {data.limit !== null && !data.enablement.allowed ? <p className="text-muted-foreground">Starts through Spawn Gate are held while Spawn Gate does not support slot reservation.</p> : null}
         <FreedSlot data={data} save={saveSlotMode} />
+        <StuckLaunches projectId={projectId} data={data} onRefresh={() => query.refresh()} onError={setMessage} />
         {message ? <p role="alert" className="text-destructive">{message}</p> : null}
       </PopoverContent>
     </Popover>
-  );
-}
-
-/** The project settings section: the same limit, the cards holding slots, and the latest admission decisions. */
-export function ActiveLimitSettings({ projectId }: { projectId: string }) {
-  const { data, save, saveAuto, saveSlotMode, busy, message, query, rpc } = useActiveLimit(projectId);
-  const [reason, setReason] = useState("");
-  const [reconcileNote, setReconcileNote] = useState<string | null>(null);
-  /** The owner's request, with its reason, that Spawn Gate settle one launch from its own evidence. Nothing is released from here. */
-  const reconcile = async (taskId: string, reservationId: string) => {
-    setReconcileNote(null);
-    try {
-      const answer = await rpc.call("requestGateReconciliation", { projectId, taskId, reservationId, reason });
-      setReconcileNote(answer.message);
-      await query.refresh();
-    } catch (error) { setReconcileNote(errorMessage(error)); }
-  };
-  return (
-    <SettingsCard title="Active cards" description="Cap how many cards hold a slot at once, and choose which card gets the next free slot."
-      details={<><p>A card holds a slot while it has an available current lead (even idle in Planning, In Review or In Testing), a working session, a start in flight, or a paused state with an open delivery PR. Epics, closed cards and cards that only wait on you hold none. A new start, attach or promotion that needs a slot is refused at the limit; the start queue starts or reminds when one frees. Lowering the limit never stops anything. In Automatic mode the limit is what the subscriptions allow minus what the Slots queue takes off, inside your bounds. Subscriptions: one step at most every six hours, from the Tokenomos forecast. Slots queue, the average number of heavy runs waiting longer than a minute over the last hour: from 3 the limit does not grow; from 7 it goes down by 1 every hour; below 3 the reduction comes off by 1 every hour. Without Slots only the subscriptions decide. The machine's thread capacity is a separate limit.</p>
-        <p><strong>Freed slot:</strong> Urgent cards (priority Urgent) always take the next free slot first. In <em>Finish first</em>, last-step cards (In Review / In Testing) come next, then other returning started cards, then new queue cards. In <em>Start more</em>, returning started cards go oldest-first, then new queue cards. The active-card limit stays strict (no +1 overage).</p>
-        <p><strong>Started cap:</strong> automatically set to 2× the active-card limit. Cards paused only until a date (without waiting for a PR or another card) are not counted. When the started cap is reached, the queue stops starting new cards until one finishes; Urgent cards are exempt.</p></>}>
-      {!data ? <p className="text-xs text-muted-foreground">{query.error ?? "Loading…"}</p> : (
-        <div className="space-y-3">
-          <div className="text-xs"><Summary data={data} /></div>
-          <LimitControl data={data} busy={busy} save={save} saveAuto={saveAuto} />
-          {data.limit !== null && !data.enablement.allowed ? <p className="text-xs text-muted-foreground">Starts through Spawn Gate are held while Spawn Gate does not support slot reservation.</p> : null}
-          <FreedSlot data={data} save={saveSlotMode} />
-          {message ? <p role="alert" className="text-xs text-destructive">{message}</p> : null}
-          <Holders data={data} />
-          <Unresolved data={data} />
-          {data.holders.filter((holder) => holder.reservation === "unknown" && holder.reservationId).map((holder) => (
-            <div key={holder.taskId} className="flex items-center justify-between gap-2 text-xs">
-              <span>{holder.key}: a launch has an unknown outcome and keeps its slot.</span>
-              <Button size="sm" variant="outline" className="h-6" onClick={() => void rpc.call("releaseActiveCardReservation", { projectId, taskId: holder.taskId, reservationId: holder.reservationId! }).then(() => query.refresh())}>Release {holder.key}</Button>
-            </div>
-          ))}
-          {data.holders.filter((holder) => holder.reasons.includes("turn") && holder.turnClaim).map((holder) => (
-            <div key={`turn-${holder.taskId}`} className="flex items-center justify-between gap-2 text-xs">
-              <span>{holder.key}: a turn was let through and keeps its slot until the host shows it.</span>
-              <Button size="sm" variant="outline" className="h-6" onClick={() => void rpc.call("releaseTurnClaim", { projectId, taskId: holder.taskId, dispatchKey: holder.turnClaim!.dispatchKey, claimedAt: holder.turnClaim!.claimedAt }).then(() => query.refresh())}>Release {holder.key}</Button>
-            </div>
-          ))}
-          {data.gateAttempts.length ? (
-            <div className="space-y-1">
-              <p className="text-xs font-medium">Spawn Gate launches not yet settled</p>
-              <ul aria-label="Unsettled Spawn Gate launches" className="space-y-1 text-xs">
-                {data.gateAttempts.map((attempt) => (
-                  <li key={attempt.reservationId} className="flex items-center justify-between gap-2">
-                    <span className="min-w-0 truncate"><span className="font-medium">{attempt.key}</span> <span className="text-muted-foreground">{attempt.state.replace("_", " ")}{attempt.pendingReason ? `: ${attempt.pendingReason}` : ""}</span></span>
-                    <Button size="sm" variant="outline" className="h-6" disabled={!reason.trim()} onClick={() => void reconcile(attempt.taskId, attempt.reservationId)}>Ask Spawn Gate to reconcile</Button>
-                  </li>
-                ))}
-              </ul>
-              <Input aria-label="Reconciliation reason" placeholder="Why (recorded in the log)" className="h-7 text-xs" maxLength={300} value={reason} onChange={(event) => setReason(event.target.value)} />
-              <p className="text-muted-foreground">The slot stays held until Spawn Gate settles the launch from its own evidence; this request frees nothing by itself.</p>
-              {reconcileNote ? <p role="status" className="text-muted-foreground">{reconcileNote}</p> : null}
-            </div>
-          ) : null}
-          {data.audit.length ? (
-            <div className="space-y-1">
-              <p className="text-xs font-medium">Latest decisions</p>
-              <ul aria-label="Admission log" className="space-y-0.5 text-xs text-muted-foreground">
-                {data.audit.slice(0, 8).map((entry) => <li key={entry.id}>{logTime(entry.at)} · {entry.outcome}{entry.taskKey ? ` ${entry.taskKey}` : ""} · {entry.path} · {entry.cause}</li>)}
-              </ul>
-            </div>
-          ) : null}
-        </div>
-      )}
-    </SettingsCard>
   );
 }
