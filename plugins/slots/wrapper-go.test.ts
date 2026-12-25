@@ -59,7 +59,8 @@ async function goModule(source = GO_TEST) {
 }
 afterAll(async () => { if (goCache) await rm(goCache, { recursive: true, force: true }); });
 
-withGo("a Go test run through slots-run with the real go", () => {
+// The first build fills an empty Go cache with the standard library, which takes far longer than the default 5 s on a CI runner.
+withGo("a Go test run through slots-run with the real go", { timeout: 60_000 }, () => {
   it.each([["plain", "none off"], ["registered", `${REG_ID} host_local`]])("runs the test binary under the card and package (%s local path)", async (_path, reply) => {
     const { run } = await bin("EXA-12", reply), m = await goModule();
     const result = await run(["sh", "-c", "go test -v -count=1 ./persistence"], m.env, m.dir);
