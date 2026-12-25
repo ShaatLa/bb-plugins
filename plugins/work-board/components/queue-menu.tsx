@@ -170,11 +170,12 @@ export function QueueMenu({ projectId }: { projectId: string }) {
     void query.refresh();
   } }}>
     {/* Shares the room the project name leaves with the manager control, as that control does, so the name is never cut. */}
-    <span className={`ml-2 flex min-w-16 grow basis-0 max-w-max items-center gap-1.5 ${first && others ? "@[0px]:min-w-16" : "@[0px]:min-w-14"} @[480px]:min-w-16`}>
-      <span className="min-w-0 truncate text-xs text-muted-foreground @[0px]:hidden @[480px]:inline">Queue</span>
-      <DropdownMenuTrigger asChild><Button ref={triggerRef} type="button" size="sm" variant="outline" className={`h-6 ${first && others ? "min-w-16" : "min-w-14"} max-w-56 shrink-[20] gap-1.5 overflow-hidden rounded-md px-2 text-xs font-normal shadow-none`} aria-label={first ? `Queue: next ${first.key} ${first.title}${others ? `, ${others} more cards` : ""}` : query.data && !query.error && entries.length ? `Queue: nothing to start, ${waiting.length} waiting` : `Queue: ${queueStatus.toLowerCase()}`}>
+    <span className="-my-0.5 ml-2 flex h-7 min-w-16 grow basis-0 max-w-max flex-row-reverse flex-wrap items-center justify-end gap-1.5 overflow-y-clip py-0.5 @[0px]:min-w-14 @[480px]:min-w-16">
+      <span className="flex min-w-14 max-w-max grow basis-14"><DropdownMenuTrigger asChild><Button ref={triggerRef} type="button" size="sm" variant="outline" className="h-6 min-w-0 max-w-56 grow gap-1.5 overflow-hidden rounded-md px-2 text-xs font-normal shadow-none" aria-label={first ? `Queue: next ${first.key} ${first.title}${others ? `, ${others} more cards` : ""}` : query.data && !query.error && entries.length ? `Queue: nothing to start, ${waiting.length} waiting` : `Queue: ${queueStatus.toLowerCase()}`}>
         <span className="min-w-0 truncate">{first ? `${first.key} · ${first.title}` : query.data && !query.error && entries.length ? "Nothing to start" : queueStatus}{!first && query.data && !query.error && entries.length ? <span className="text-muted-foreground"> {waiting.length} waiting</span> : null}</span>{first && others ? <span className="shrink-0 text-muted-foreground">+{others}</span> : null}<Icon name="ChevronDown" className="size-3 shrink-0 text-muted-foreground" />
-      </Button></DropdownMenuTrigger>
+      </Button></DropdownMenuTrigger></span>
+      {/* After the button, so that with no room for all of it the label wraps below and is clipped, as the manager's does. */}
+      <span className="shrink-0 whitespace-nowrap text-xs text-muted-foreground @[0px]:hidden @[480px]:inline">Queue</span>
     </span>
     <DropdownMenuContent ref={contentRef} align="start" collisionBoundary={boundary} collisionPadding={8} mobileTitle="Queue" className="max-h-[min(24rem,var(--radix-dropdown-menu-content-available-height,24rem))] w-max min-w-0 max-w-[min(48rem,var(--radix-dropdown-menu-content-available-width,100%))] overflow-x-hidden overflow-y-auto p-2">
       {query.error ? <p role="alert" className="text-destructive">{query.error}</p> : null}

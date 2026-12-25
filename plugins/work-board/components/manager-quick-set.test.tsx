@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it } from "vitest";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
@@ -127,7 +127,11 @@ it("shows a persisted rotation as disabled and spinning on mount", async () => {
     const button = await t.slot.findByRole("button", { name: "Rotate manager" });
     expect(button).toHaveProperty("disabled", true);
     expect(button.querySelector(".animate-spin")).toBeTruthy();
-    expect(button.parentElement?.getAttribute("title")).toBe("Rotating the manager…");
+    // One hint only: no native title on or around the button, or it would show beside the tooltip.
+    expect(button.closest("[title]")).toBeNull();
+    fireEvent.keyDown(document.body, { key: "Tab" });
+    act(() => button.parentElement!.focus());
+    expect((await t.slot.findByRole("tooltip")).textContent).toBe("Rotating the manager…");
     expect(button.className).toContain("disabled:opacity-100");
   } finally { await t.dispose(); }
 });

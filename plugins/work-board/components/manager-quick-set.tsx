@@ -68,16 +68,19 @@ export function ManagerQuickSet({ projectId, className }: { projectId: string; c
   };
   return (
     <>
-      <span className={cn("flex min-w-[84px] grow basis-0 max-w-max items-center @[0px]:min-w-[72px] @[480px]:min-w-[84px]", rotation?.state === "failed" && "min-w-[102px] @[0px]:min-w-[90px] @[480px]:min-w-[102px]", className)} title={linked ? name || undefined : UNLINKED}>
-        <span className="flex min-w-0 grow basis-0 items-center gap-1.5">
-          <span className="min-w-0 truncate text-xs text-muted-foreground @[0px]:hidden @[480px]:inline">Manager</span>
-          <Button type="button" size="sm" variant="outline" className="h-6 min-w-11 max-w-56 shrink-[20] gap-1.5 overflow-hidden rounded-md px-2 text-xs font-normal shadow-none"
-            disabled={busy || !linked} aria-label={current ? `Manager: ${name}` : "Set manager"} onClick={() => setChoosing(true)}>
-            <span className={cn("min-w-0 truncate", current ? "text-foreground" : "text-muted-foreground")}>{current ? name : "Set manager"}</span>
-            <Icon name="ChevronDown" className="size-3 shrink-0 text-muted-foreground" />
-          </Button>
+      <span className={cn("flex min-w-[100px] grow basis-0 max-w-max items-center @[0px]:min-w-[72px] @[480px]:min-w-[100px]", rotation?.state === "failed" && "min-w-[118px] @[0px]:min-w-[90px] @[480px]:min-w-[118px]", className)}>
+        {/* A label with no room for all of it wraps below the button and is clipped, so it is never cut to a few letters. Hence the button comes first. */}
+        <span className="-my-0.5 flex h-7 min-w-0 grow basis-0 flex-row-reverse flex-wrap items-center justify-end gap-1.5 overflow-y-clip py-0.5" title={linked ? name || undefined : UNLINKED}>
+          <span className="flex min-w-11 max-w-max grow basis-11 @[480px]:min-w-[72px] @[480px]:basis-[72px]">
+            <Button type="button" size="sm" variant="outline" className="h-6 min-w-0 max-w-56 grow gap-1.5 overflow-hidden rounded-md px-2 text-xs font-normal shadow-none"
+              disabled={busy || !linked} aria-label={current ? `Manager: ${name}` : "Set manager"} onClick={() => setChoosing(true)}>
+              <span className={cn("min-w-0 truncate", current ? "text-foreground" : "text-muted-foreground")}>{current ? name : "Set manager"}</span>
+              <Icon name="ChevronDown" className="size-3 shrink-0 text-muted-foreground" />
+            </Button>
+          </span>
+          <span className="shrink-0 whitespace-nowrap text-xs text-muted-foreground @[0px]:hidden @[480px]:inline">Manager</span>
         </span>
-        <TooltipProvider delayDuration={300}><Tooltip><TooltipTrigger asChild><span className="ml-1 inline-flex shrink-0" title={rotationHint} tabIndex={disabledReason || rotatingNow ? 0 : undefined}><Button type="button" size="sm" variant="ghost" className={cn("h-6 w-6 shrink-0 p-0 text-muted-foreground", rotatingNow && "disabled:opacity-100")} aria-label="Rotate manager" disabled={busy || !!disabledReason || rotatingNow} onClick={() => setRotating(true)}>
+        <TooltipProvider delayDuration={300}><Tooltip><TooltipTrigger asChild><span className="ml-1 inline-flex shrink-0" tabIndex={disabledReason || rotatingNow ? 0 : undefined}><Button type="button" size="sm" variant="ghost" className={cn("h-6 w-6 shrink-0 p-0 text-muted-foreground", rotatingNow && "disabled:opacity-100")} aria-label="Rotate manager" disabled={busy || !!disabledReason || rotatingNow} onClick={() => setRotating(true)}>
           <Icon name="ArrowReloadHorizontal" className={cn("size-3.5", rotatingNow && "animate-spin")} />
         </Button></span></TooltipTrigger><TooltipContent side="bottom">{rotationHint}</TooltipContent></Tooltip></TooltipProvider>
         {rotation?.state === "failed" ? <Popover><PopoverTrigger asChild><Button type="button" variant="ghost" size="sm" className="ml-1 h-6 min-w-3.5 max-w-[200px] shrink overflow-hidden gap-1 px-0 text-destructive" aria-label="Rotation failed"><Icon name="AlertTriangle" className="size-3.5 shrink-0" /><span className="hidden min-w-0 truncate @[1280px]:inline">Rotation failed: {rotation.reason}</span></Button></PopoverTrigger><PopoverContent className="w-80 space-y-2 text-sm"><p className="font-medium">Rotation failed</p><p>{rotation.reason}</p><p>{name || "The current session"} stays the manager.</p>{rotation.successor ? <p>Still open: <ThreadChip threadId={rotation.successor} /></p> : null}</PopoverContent></Popover> : null}

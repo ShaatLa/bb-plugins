@@ -63,7 +63,6 @@ it("keeps the waiting count truncatable and the ready count separate while expos
   const readyCount = within(readyButton).getByText("+1");
   expect(readyCount.className).toContain("shrink-0");
   expect(readyCount.parentElement).toBe(readyButton);
-  expect(readyButton.className).toContain("min-w-16");
 });
 it("shows an empty queue without a waiting count", async () => {
   state.queues = [];
