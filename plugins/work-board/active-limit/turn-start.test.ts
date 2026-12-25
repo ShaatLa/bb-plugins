@@ -3,7 +3,7 @@ import { hostAccepts } from "../attention/host-wait-contract";
 import { boundWaitDecision } from "../shared/wait-reason";
 import { makeMessageDispatchHookContext, makeQueueEntry, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { registerDispatchGate } from "../attention/dispatch-gate";
-import { endPauses, startManualPause } from "../pause/store";
+import { endPauses, startManualPause, startSignalPause } from "../pause/store";
 import { startTurn } from "../attention/fixtures";
 import { fixture as baseFixture, fixtures } from "../schedule/fixture";
 import { admit, admitRole, cachedTurnHold, inspectAdmission, turnHoldSnapshot, turnStartCheck } from "./admission";
@@ -109,7 +109,13 @@ describe("a turn that would take a paused card back into the count", () => {
     await setLimit(s.f, 1);
     for (const card of cards) pause(s.f, card.task.id);
     const contexts = cards.map((card, index) => context(card.threadId, [agent(`queued-${index}`)]));
+    const occupancyReads = (spy: { mock: { calls: unknown[][] } }) => spy.mock.calls.filter(([sql]) => String(sql).includes("SELECT t.id, p.prefix || '-' || t.number AS key, t.title, t.status")).length;
+    const burst = vi.spyOn(s.f.db, "prepare");
     for (const ctx of contexts) expect(await s.hook(ctx as never)).toMatchObject({ action: "wait" });
+    // Every refusal of the burst asks for its card, and those writes leave the shared snapshot in use.
+    expect(occupancyReads(burst)).toBeLessThanOrEqual(3);
+    expect(s.f.db.prepare("SELECT COUNT(*) AS n FROM task_pause_resume_requests").get()).toEqual({ n: 40 });
+    burst.mockRestore();
     now += 30_000;
     s.f.store.tasks.updateTask(occupied.task.id, { title: "Renamed" });
     advanceLifecycleRevision(s.f.bb, "thr_unrelated");
@@ -187,6 +193,33 @@ describe("a turn that would take a paused card back into the count", () => {
     expect(paused(f, c.task.id)).toBe(false);
     expect(count(f)).toBe(2);
     expect(audit(f).filter((row) => row.outcome === "resumed")).toHaveLength(1);
+  });
+
+  it("fills the free slot from the line when a turn's cards only partly fit", async () => {
+    const s = setup(3);
+    lead(s.f, "A"); lead(s.f, "B");
+    const c = lead(s.f, "C", "thr_lead_two"), d = lead(s.f, "D", "thr_lead_two");
+    await setLimit(s.f, 3);
+    pause(s.f, c.task.id); pause(s.f, d.task.id);
+    expect(await send(s.hook, "thr_lead_two", [agent()])).toMatchObject({ action: "wait" });
+    const [first, second] = [c.task.id, d.task.id].sort();
+    await vi.waitFor(() => expect(paused(s.f, first!)).toBe(false));
+    expect(paused(s.f, second!)).toBe(true);
+    expect(s.f.db.prepare("SELECT task_id FROM task_pause_resume_requests").all()).toEqual([{ task_id: second }]);
+  });
+
+  it("asks only for the cards its recipient leads, one the owner's question also holds included, and not for the owner's input", async () => {
+    const { f, hook, c } = await full();
+    const asked = lead(f, "D", c.threadId), questioned = lead(f, "E", c.threadId), worked = lead(f, "F", c.threadId);
+    for (const card of [asked, questioned, worked]) pause(f, card.task.id);
+    startSignalPause(f.db, questioned.task.id, "owner_question", "system", "waiting on an owner question", true);
+    f.db.prepare("UPDATE task_threads SET role='executor' WHERE task_id=?").run(worked.task.id);
+    const requests = () => f.db.prepare<[], { task_id: string }>("SELECT task_id FROM task_pause_resume_requests ORDER BY task_id").all().map((row) => row.task_id);
+    expect(await send(hook, c.threadId, [agent()])).toMatchObject({ action: "wait" });
+    expect(requests()).toEqual([c.task.id, asked.task.id, questioned.task.id].sort());
+    f.db.prepare("DELETE FROM task_pause_resume_requests").run();
+    expect(await send(hook, c.threadId, [owner()])).toEqual({ action: "proceed" });
+    expect(requests()).toEqual([]);
   });
 
   it.each(["a queued row", "an inline message the host queued"])("ends the pause when %s is sent past the gate, over the limit", async (kind) => {

@@ -1218,6 +1218,8 @@ export function registerHandlers(
         const host = await readFactsIfLimited(bb, store, task.projectId);
         // A pause past its deadline ends as an expired one, which tells its own story.
         let overdue = false;
+        // A lead whose held message asked for this return hears of it from that message.
+        let messaged = false;
         // The slot check and the end share one transaction, so a slot taken meanwhile cannot be overshot.
         const result = db.transaction(() => {
           if (store.tasks.getTask(taskId)?.projectId !== task.projectId) return null;
@@ -1239,13 +1241,14 @@ export function registerHandlers(
           if (inserted) db.prepare<[string]>("DELETE FROM task_pause_resume_requests WHERE task_id=?").run(taskId);
           const now = new Date().toISOString();
           overdue = !!db.prepare<[string, string]>("SELECT 1 FROM task_pauses WHERE task_id=? AND signal IN ('manual','background') AND until<=? AND NOT (signal='manual' AND cleared_at IS NOT NULL)").get(taskId, now);
+          messaged = !!db.prepare<[string]>("SELECT 1 FROM task_pause_resume_requests WHERE task_id=? AND held_message=1").get(taskId);
           return { ended: resumePauses(db, taskId, actor, now, host), pending: false, diagnostic: null };
         })();
         if (!result) {
           if (attempt < 3) continue;
           throw new Error(`${task.key} moved between trackers each time its resume was checked; nothing was changed. Run it again`);
         }
-        if (result.ended && !overdue) void notifyResumedLead(bb, { taskId, actor, host });
+        if (result.ended && !overdue && !messaged) void notifyResumedLead(bb, { taskId, actor, host });
         if (result.ended || result.pending) { publishTasksChanged(bb, taskId, task.projectId); publishCommentsChanged(bb, taskId); }
         if (result.ended) void drainPauseExpiryNotices(bb);
         return result;

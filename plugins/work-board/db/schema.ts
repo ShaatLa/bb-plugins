@@ -313,6 +313,8 @@ export const MIGRATIONS: readonly Migration[] = [
   // What a manual pause waits for: a PR (its identity) or a card to be Done. No foreign key: a deleted card leaves an event pause that runs to its limit.
   `ALTER TABLE task_pauses ADD COLUMN wait_pr TEXT;
    ALTER TABLE task_pauses ADD COLUMN wait_task_id TEXT;`,
+  // A lead message the active-card limit holds asked for this return: that message brings the lead the news, so no resume notice does.
+  `ALTER TABLE task_pause_resume_requests ADD COLUMN held_message INTEGER NOT NULL DEFAULT 0;`,
 ];
 
 /** Initialize a fresh database or open one already upgraded through 0.229.1. */

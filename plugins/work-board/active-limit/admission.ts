@@ -371,6 +371,9 @@ export const cardWorkLinkSql = (alias: string) => `((${alias}.role='lead' AND ${
 
 interface TurnCard { taskId: string; projectId: string; key: string; worker: boolean }
 
+/** The cards with an applied pause that waits for an event: a turn of only PR messages does not end it. */
+const eventWaits = (db: Database) => new Set(db.prepare<[], { task_id: string }>("SELECT task_id FROM task_pauses WHERE applied=1 AND signal='manual' AND (wait_pr IS NOT NULL OR wait_task_id IS NOT NULL)").all().map((row) => row.task_id));
+
 /**
  * The cards of `threadId` that a new turn on it would take off a manual or background pause (the pauses `endPauses` ends for `turn_started`), in a project with a limit. Only links that do card work
  * qualify (`cardWorkLinkSql`: a current lead or a worker, never a manager, a bare inherited parent link or a retired lead); the dispatch gate's pause-ending loop uses the same qualification.
@@ -395,7 +398,7 @@ function turnCards(db: Database, threadId: string, markedIn: readonly string[] =
        AND EXISTS (SELECT 1 FROM task_pauses a WHERE a.task_id=t.id AND a.signal IN ('manual','background') AND a.applied=1)
        AND NOT EXISTS (SELECT 1 FROM task_pauses o WHERE o.task_id=t.id AND o.applied=1 AND (o.until IS NULL OR o.until>?) AND o.signal<>'held' AND o.signal NOT IN ('manual','background'))`)
     .all(threadId, now).map((row) => ({ taskId: row.task_id, projectId: row.project_id, key: row.key, worker: Boolean(row.worker) }));
-  const waiting = prCards && new Set(db.prepare<[], { task_id: string }>("SELECT task_id FROM task_pauses WHERE applied=1 AND signal='manual' AND (wait_pr IS NOT NULL OR wait_task_id IS NOT NULL)").all().map((row) => row.task_id));
+  const waiting = prCards && eventWaits(db);
   const taking = (cards: TurnCard[]) => (waiting ? cards.filter((card) => prCards!.has(card.taskId) || !waiting.has(card.taskId)) : cards);
   if (!marked.length) return taking(paused);
   // A marked card (its claim was settled, and the dispatch that carried it is seen again) is judged like a return from a pause: it needs a slot if the count no longer holds it.
@@ -514,10 +517,28 @@ export function claimTurnCards(db: Database, threadId: string, dispatchKey: stri
 }
 
 /**
+ * A message the count holds asks, as a `resume` does, for each paused card its recipient leads to come back, so the return no longer depends on the message. Call inside the
+ * transaction that judged the hold. A request that already waits keeps its place and is only marked. Returns the cards whose request this call made or marked.
+ * Who is asked for is the lead link and the pause the message's turn would end, not who takes a slot: a card in a tracker with the limit off, an epic and a card another pause also
+ * keeps paused are asked for too.
+ * A turn of only PR messages may take a slot for a card that waits for an event, but asks for no return of it: the return would end the wait before its event.
+ */
+export function requestHeldReturns(db: Database, threadId: string, prCards: ReadonlySet<string> | null): { taskId: string; projectId: string }[] {
+  const paused = db.prepare<[string], { taskId: string; projectId: string }>(
+    `SELECT DISTINCT x.task_id AS taskId, t.project_id AS projectId FROM task_threads x JOIN tasks t ON t.id=x.task_id
+     WHERE x.thread_id=? AND x.role='lead' AND x.historical_lead=0 AND t.archived_at IS NULL
+       AND EXISTS (SELECT 1 FROM task_pauses a WHERE a.task_id=t.id AND a.signal IN ('manual','background') AND a.applied=1)`).all(threadId);
+  const ask = db.prepare<[string, string, string]>("INSERT INTO task_pause_resume_requests(task_id,project_id,actor,requested_at,held_message) VALUES (?,?,'Work Board',?,1) ON CONFLICT(task_id) DO UPDATE SET held_message=1 WHERE held_message=0");
+  const at = new Date().toISOString();
+  const waiting = prCards ? eventWaits(db) : null;
+  return paused.filter(({ taskId, projectId }) => !waiting?.has(taskId) && ask.run(taskId, projectId, at).changes > 0);
+}
+
+/**
  * The text a held turn shows as its wait reason. The host accepts at most `WAIT_REASON_MAX_LENGTH` UTF-16 code units and drops a longer reason (the message then fails instead of waiting), so the
  * text is a fixed short sentence plus as many leading card keys as fit with a " +N" for the rest. The list is read forward, once, only as far as the budget reaches, so its size does not matter,
- * and the reason is built once from the keys chosen. The audit row of the hold carries the whole explanation and every key. The message and the pause stay; the same attempt is judged again when it
- * is retried.
+ * and the reason is built once from the keys chosen. The audit row of the hold carries the whole explanation and every key. The message stays and the same attempt is judged again when it is retried;
+ * a return the hold asked for does not wait for it.
  */
 export const turnHoldText = (hold: TurnHold) => {
   if (hold.proof && hold.blocker) {
@@ -530,7 +551,7 @@ export const turnHoldText = (hold: TurnHold) => {
   }
   const total = hold.keys.length;
   const countOf = (n: number) => `${n} card${n === 1 ? "" : "s"}`;
-  const sentence = (cards: string) => `${LIMIT_CODE}: ${cards} would take a new slot; ${hold.occupied} of ${hold.limit} in use${hold.proof ? " and some running sessions could not be attributed yet" : ""}. The message stays queued, the card stays paused`;
+  const sentence = (cards: string) => `${LIMIT_CODE}: ${cards} would take a new slot; ${hold.occupied} of ${hold.limit} in use${hold.proof ? " and some running sessions could not be attributed yet" : ""}. The message stays queued; card returns do not wait for it`;
   const budget = WAIT_REASON_MAX_LENGTH - sentence("").length;
   // The most keys whose list, with the " +N" that counts the rest, fits the budget (the suffix grows or shrinks with N, so each prefix is judged with its own).
   let used = 0;

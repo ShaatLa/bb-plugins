@@ -64,7 +64,7 @@ function dropStaleRequests(db: Database, projectId: string): void {
  * ended a pause still within its deadline.
  */
 function returnCard(db: Database, taskId: string, now: string, host: PauseHost): { ended: number; resumedBy?: string } {
-  const request = db.prepare<[string], { actor: string; requested_at: string }>("SELECT actor, requested_at FROM task_pause_resume_requests WHERE task_id=?").get(taskId);
+  const request = db.prepare<[string], { actor: string; requested_at: string; held_message: number }>("SELECT actor, requested_at, held_message FROM task_pause_resume_requests WHERE task_id=?").get(taskId);
   const rows = db.prepare<[string], PauseRow>("SELECT * FROM task_pauses WHERE task_id=?").all(taskId);
   const ready = new Map<string, PauseEnd>();
   for (const row of rows) {
@@ -93,7 +93,7 @@ function returnCard(db: Database, taskId: string, now: string, host: PauseHost):
       overdue ||= row.signal === "manual" || row.signal === "background";
     }
   }
-  return request && !overdue && [...ready.values()].some((end) => end.reason === "resume") ? { ended, resumedBy: request.actor } : { ended };
+  return request && !request.held_message && !overdue && [...ready.values()].some((end) => end.reason === "resume") ? { ended, resumedBy: request.actor } : { ended };
 }
 
 /** Brings back the paused cards of a project that are ready and fit: pending resumes, pauses past their deadline and cleared signals are ended here. The queue starts only after this. */

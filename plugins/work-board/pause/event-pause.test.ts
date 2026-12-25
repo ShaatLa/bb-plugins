@@ -263,6 +263,10 @@ describe("a PR message and a pause that waits for an event", () => {
     const holder = active(f, "Holder", HOLDER);
     expect(await hook(context())).toMatchObject({ action: "wait" });
     done(f, holder.id);
+    // The held PR message asks for no return, so the pass before its delivery leaves both waits.
+    await f.dispatch();
+    expect(f.db.prepare("SELECT task_id FROM task_pause_resume_requests").all()).toEqual([]);
+    expect([row(f, a.id), row(f, b.id)]).not.toContain(undefined);
     expect(await hook(context())).toMatchObject({ action: "proceed" });
     expect(f.db.prepare("SELECT task_id FROM active_card_turn_claims").all()).toEqual([{ task_id: a.id }]);
     expect(holders(f)).toEqual([a.id]);

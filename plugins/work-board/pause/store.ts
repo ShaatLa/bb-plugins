@@ -37,11 +37,14 @@ function context(db: Database, taskId: string) {
 function comment(db: Database, taskId: string, body: string, at: string) {
   db.prepare<[string, string, string, string]>("INSERT INTO comments(id, task_id, kind, author_name, body, created_at) VALUES (?, ?, 'system', 'Work Board', ?, ?)").run(createUlid(), taskId, body, at);
 }
-/** No manual or background pause is left: nothing waits for this card to come back. A resume that had to wait is recorded once it goes through; a close or a replacement only drops it. */
-function endReturnWaits(db: Database, taskId: string, task: { project_id: string; key: string }, reason: PauseEndReason, actor: string): void {
-  const request = db.prepare<[string], { diagnostic: string | null }>("SELECT diagnostic FROM task_pause_resume_requests WHERE task_id=?").get(taskId);
+/**
+ * No manual or background pause is left: nothing waits for this card to come back. A resume that had to wait is recorded once it goes through; a close or a replacement only drops it.
+ * A held message's request is recorded only when the card `returned` from the line into a new slot: it is also made for a card that needs none.
+ */
+function endReturnWaits(db: Database, taskId: string, task: { project_id: string; key: string }, reason: PauseEndReason, actor: string, returned: boolean): void {
+  const request = db.prepare<[string], { diagnostic: string | null; held_message: number }>("SELECT diagnostic, held_message FROM task_pause_resume_requests WHERE task_id=?").get(taskId);
   db.prepare<[string]>("DELETE FROM task_pause_resume_requests WHERE task_id=?").run(taskId);
-  if (!request?.diagnostic || reason === "status_change" || reason === "replaced") return;
+  if (!(request?.diagnostic || (request?.held_message && returned)) || reason === "status_change" || reason === "replaced") return;
   const last = db.prepare<[string], { outcome: string }>("SELECT outcome FROM active_card_audit WHERE task_id=? ORDER BY id DESC LIMIT 1").get(taskId);
   if (last?.outcome !== "resumed") recordAudit(db, { projectId: task.project_id, taskId, taskKey: task.key, path: "resume", actor, outcome: "resumed", occupancy: null, limit: getLimit(db, task.project_id).limit, cause: "a slot freed: the requested resume went through" });
 }
@@ -122,7 +125,7 @@ export function endPauses(db: Database, taskId: string, reason: PauseEndReason, 
     const happened = row.signal === "manual" && row.cleared_at != null && (why === "signal_cleared" || why === "turn_started");
     if (row.applied && row.source !== "auto") comment(db, taskId, happened ? `Resumed: the awaited event happened (pause: ${row.reason})` : resumedBody(why, by, row.reason), at);
   }
-  if (!db.prepare<[string]>("SELECT 1 FROM task_pauses WHERE task_id=? AND signal IN ('manual','background') LIMIT 1").get(taskId)) endReturnWaits(db, taskId, task, reason, actor);
+  if (!db.prepare<[string]>("SELECT 1 FROM task_pauses WHERE task_id=? AND signal IN ('manual','background') LIMIT 1").get(taskId)) endReturnWaits(db, taskId, task, reason, actor, back !== null);
   if (back) recordReturn(db, task.project_id, taskId, back, at);
   touchAttention(db, [taskId]);
   return rows.length;

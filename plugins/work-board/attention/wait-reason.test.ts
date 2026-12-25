@@ -91,7 +91,7 @@ describe("the reason of a held turn", () => {
     expect(named).toEqual(keys.slice(0, named.length));
     expect(named.length + rest).toBe(keys.length);
     // One more key would not have fit.
-    const naive = `${LIMIT_CODE}: ${keys.slice(0, named.length + 1).join(", ")} +${rest - 1} would take a new slot; 3 of 3 in use. The message stays queued, the card stays paused`;
+    const naive = `${LIMIT_CODE}: ${keys.slice(0, named.length + 1).join(", ")} +${rest - 1} would take a new slot; 3 of 3 in use. The message stays queued; card returns do not wait for it`;
     expect(naive.length).toBeGreaterThan(HOST_MAX);
   });
 
@@ -104,7 +104,7 @@ describe("the reason of a held turn", () => {
 
   // The reason a reader would build by trying every prefix, independently of the implementation: the longest list of leading keys that fits, with its own " +N".
   const expected = (keys: string[], occupied: number, limit: number) => {
-    const sentence = (cards: string) => `${LIMIT_CODE}: ${cards} would take a new slot; ${occupied} of ${limit} in use. The message stays queued, the card stays paused`;
+    const sentence = (cards: string) => `${LIMIT_CODE}: ${cards} would take a new slot; ${occupied} of ${limit} in use. The message stays queued; card returns do not wait for it`;
     if (keys.length <= HOST_MAX) {
       const all = sentence(keys.join(", "));
       if (all.length <= HOST_MAX) return all;

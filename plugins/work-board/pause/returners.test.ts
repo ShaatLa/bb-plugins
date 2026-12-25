@@ -467,7 +467,7 @@ describe("a turn that would take an expired card back", () => {
   });
 });
 
-describe("a lead message waits for a slot and takes none from a returning card", () => {
+describe("a lead message held at a full limit waits behind earlier returns and joins the line", () => {
   it("does not take the free slot an earlier resume is waiting for", async () => {
     const s = turnSetup();
     const { f } = s;
@@ -486,22 +486,145 @@ describe("a lead message waits for a slot and takes none from a returning card",
     expect(await s.send(LEAD_C, message.id)).toEqual({ action: "proceed" });
     await s.begin(LEAD_C, message.id);
     expect(isPaused(f, c.id)).toBe(false);
-    expect(recorded(f).map((entry) => entry.task_id)).not.toContain(c.id);
+    // C waited in line too, so its slot is named as a return.
+    expect(recorded(f)).toContainEqual({ task_id: c.id, kind: "pending resume" });
   });
 
-  it("holds no place in line for its own card: the queue may use the freed slot", async () => {
+  const notices = (f: F, thread: string) => f.sendBodies(thread).filter((body) => body.includes("in work again"));
+
+  it("puts its own card in line: the card takes the freed slot before a queued card, and the queue names it", async () => {
     const s = turnSetup();
     const { f } = s;
     const a = active(f, "A", LEAD_A), h = active(f, "H", HOLDER);
     pause(f, a.id);
     f.limit(1);
+    const card = await queued(f);
     expect(await s.send(LEAD_A, s.row(LEAD_A).id)).toMatchObject({ action: "wait" });
-    await queued(f);
-    done(f, h.id);
-    f.auto(true);
-    await f.dispatch();
-    expect(f.sentTo(LEAD_B)).toBe(1);
+    expect(request(f, a.id)).toBeDefined();
     expect(isPaused(f, a.id)).toBe(true);
+    done(f, h.id);
+    const expected = { reason: "project_limit", detail: expect.stringContaining(`held for returning ${keyOf(f, a.id)} (pending resume)`) };
+    const shown = async () => {
+      expect((await executorQueueWaiting(f.bb, f.tracker.id, f.store)).get(card.id)).toMatchObject(expected);
+      expect((await f.call("listTaskCardMeta", { taskIds: [card.id] })).metadata[0].queue.waiting).toMatchObject(expected);
+    };
+    await shown();
+    f.auto(true);
+    // The held message is not delivered: the queue's own pass brings the card back.
+    await f.dispatch();
+    expect(isPaused(f, a.id)).toBe(false);
+    expect(f.sentTo(LEAD_B)).toBe(0);
+    await shown();
+    expect(audit(f).filter((row) => row.path === "resume").map((row) => row.outcome)).toEqual(["resumed"]);
+  });
+
+  it("asks for every paused card of its recipient, in each project, and each returns under its own limit", async () => {
+    const s = turnSetup();
+    const { f } = s;
+    const other = f.store.tasks.createProject({ name: "Second", prefix: "SEC", color: "blue", linkedBbProjectId: BB_PROJECT });
+    f.store.tasks.updateProject(other.id, { statuses: f.store.tasks.getProject(f.tracker.id)!.statuses });
+    f.db.prepare("INSERT INTO project_active_card_limits(project_id,card_limit,revision,updated_at) VALUES (?,1,1,?)").run(other.id, new Date().toISOString());
+    const open = f.store.tasks.createProject({ name: "Unlimited", prefix: "OFF", color: "blue", linkedBbProjectId: BB_PROJECT });
+    f.store.tasks.updateProject(open.id, { statuses: f.store.tasks.getProject(f.tracker.id)!.statuses });
+    const elsewhere = (title: string, thread: string, projectId = other.id) => {
+      f.hosts.set(thread, { parent: null });
+      const task = f.store.tasks.createTask({ projectId, title, status: "in_progress" });
+      f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: thread, presetName: "Existing thread", title, liveStatus: "idle", linkOrigin: "manual" });
+      f.db.prepare("UPDATE task_threads SET role='lead' WHERE task_id=?").run(task.id);
+      return task;
+    };
+    const a = active(f, "A", LEAD_A), c = active(f, "C", LEAD_A), h = active(f, "H", HOLDER);
+    const d = elsewhere("D", LEAD_A), g = elsewhere("G", LEAD_C), e = elsewhere("E", LEAD_A, open.id);
+    for (const card of [a, c, d, e]) pause(f, card.id);
+    f.limit(1);
+    // A request the owner made keeps its time, its author and its diagnostic, and is only marked.
+    await resume(f, a.id);
+    const stored = (taskId: string) => f.db.prepare<[string], { actor: string; requested_at: string; diagnostic: string; held_message: number }>("SELECT actor, requested_at, diagnostic, held_message FROM task_pause_resume_requests WHERE task_id=?").get(taskId);
+    const asked = stored(a.id)!;
+    const message = s.row(LEAD_A);
+    expect(await s.send(LEAD_A, message.id)).toMatchObject({ action: "wait" });
+    // The tracker with the limit off has no slot to wait for: its card comes back at once.
+    await settle();
+    expect(isPaused(f, e.id)).toBe(false);
+    expect(stored(a.id)).toEqual({ ...asked, held_message: 1 });
+    const first = [stored(c.id)!, stored(d.id)!];
+    expect(first.map((row) => row.held_message)).toEqual([1, 1]);
+    later(MINUTE);
+    expect(await s.send(LEAD_A, message.id)).toMatchObject({ action: "wait" });
+    expect([stored(c.id), stored(d.id)]).toEqual(first);
+    done(f, g.id);
+    await dispatchProject(f.bb, f.store, other.id);
+    expect(isPaused(f, d.id)).toBe(false);
+    expect([isPaused(f, a.id), isPaused(f, c.id)]).toEqual([true, true]);
+    done(f, h.id);
+    await f.dispatch();
+    // The older request goes first.
+    expect([isPaused(f, a.id), isPaused(f, c.id)]).toEqual([false, true]);
+    expect(stored(c.id)).toEqual(first[0]);
+    await settle();
+    expect(notices(f, LEAD_A)).toEqual([]);
+  });
+
+  it("asks for the paused cards that would take no slot: an epic, and a card the owner's question also holds", async () => {
+    const s = turnSetup();
+    const { f } = s;
+    const a = active(f, "A", LEAD_A), epic = active(f, "Epic", LEAD_A), q = active(f, "Q", LEAD_A), h = active(f, "H", HOLDER);
+    f.db.prepare("UPDATE tasks SET type='epic' WHERE id=?").run(epic.id);
+    for (const card of [a, epic, q]) pause(f, card.id);
+    startSignalPause(f.db, q.id, "owner_question", "system", "waiting on owner question q_example", true);
+    f.limit(1);
+    const message = s.row(LEAD_A);
+    expect(await s.send(LEAD_A, message.id)).toMatchObject({ action: "wait" });
+    f.threads.rows.splice(f.threads.rows.indexOf(message), 1);
+    await f.dispatch();
+    await settle();
+    expect(isPaused(f, epic.id)).toBe(false);
+    expect(f.db.prepare("SELECT signal FROM task_pauses WHERE task_id=?").all(q.id)).toEqual([{ signal: "owner_question" }]);
+    expect(isPaused(f, a.id)).toBe(true);
+    // Neither took a slot, so no return into one is written down.
+    expect(audit(f).filter((row) => row.path === "resume")).toEqual([]);
+    expect(notices(f, LEAD_A)).toEqual([]);
+    done(f, h.id);
+    await f.dispatch();
+    expect(isPaused(f, a.id)).toBe(false);
+  });
+
+  it("records a freed slot only for the card that takes one, not for one its open delivery PR already counts", async () => {
+    const s = turnSetup();
+    const { f } = s;
+    const a = active(f, "A", LEAD_A), b = active(f, "B", LEAD_A);
+    for (const card of [a, b]) pause(f, card.id);
+    f.db.prepare("INSERT INTO task_pr_links(task_id, identity, payload) VALUES (?,'owner/repo#1',?)").run(b.id, JSON.stringify({ taskId: b.id, role: "delivers", confirmed: true, excluded: false }));
+    f.db.prepare("INSERT INTO git_pr_snapshots(project_id, identity, payload) VALUES (?,'owner/repo#1',?)").run(f.tracker.id, JSON.stringify({ state: "open" }));
+    f.limit(1);
+    expect(await s.send(LEAD_A, s.row(LEAD_A).id)).toMatchObject({ action: "wait" });
+    const returns = () => audit(f).filter((row) => row.path === "resume" && row.outcome === "resumed").map((row) => row.taskKey);
+    await f.dispatch();
+    expect([isPaused(f, a.id), isPaused(f, b.id)]).toEqual([true, false]);
+    expect(returns()).toEqual([]);
+    done(f, b.id);
+    await f.dispatch();
+    expect(isPaused(f, a.id)).toBe(false);
+    expect(returns()).toEqual([keyOf(f, a.id)]);
+  });
+
+  it.each(["the pass, after the message was deleted", "the pass, with the message still queued", "an explicit resume"])("returns the card with no resume notice by %s", async (by) => {
+    const s = turnSetup();
+    const { f } = s;
+    const a = active(f, "A", LEAD_A), h = active(f, "H", HOLDER);
+    pause(f, a.id);
+    f.limit(1);
+    const message = s.row(LEAD_A);
+    expect(await s.send(LEAD_A, message.id)).toMatchObject({ action: "wait" });
+    if (by === "the pass, after the message was deleted") f.threads.rows.splice(f.threads.rows.indexOf(message), 1);
+    done(f, h.id);
+    if (by === "an explicit resume") expect(await resume(f, a.id)).toMatchObject({ ended: 1, pending: false });
+    else await f.dispatch();
+    await settle();
+    expect(isPaused(f, a.id)).toBe(false);
+    expect(request(f, a.id)).toBeUndefined();
+    expect(notices(f, LEAD_A)).toEqual([]);
+    if (by === "the pass, with the message still queued") expect(await s.send(LEAD_A, message.id)).toEqual({ action: "proceed" });
   });
 });
 

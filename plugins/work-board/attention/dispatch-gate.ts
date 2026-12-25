@@ -1,9 +1,9 @@
 import type { BbPluginApi, MessageDispatchHookContext, MessageDispatchHookDecision } from "@get-bb/plugin-sdk";
 import { randomUUID } from "node:crypto";
-import type { TasksApiStore } from "../api";
+import { publishTasksChanged, type TasksApiStore } from "../api";
 import { consumeHandoff } from "../active-limit/background-episodes";
 import { clearStarts, deferStart, dropRefused, passRefused, recordStart, requestStarts, startsOf, type StartAttempt } from "../active-limit/pending-start";
-import { cachedTurnHold, cardWorkLinkSql, claimTurnCards, isOwnerInput, markedCards, TURN_EVENTS, readFactsIfLimited, turnHoldSnapshot, turnHoldText, turnProjects, turnStartCheck, type TurnHold, type TurnHoldSnapshot } from "../active-limit/admission";
+import { cachedTurnHold, cardWorkLinkSql, claimTurnCards, isOwnerInput, markedCards, TURN_EVENTS, readFactsIfLimited, requestHeldReturns, turnHoldSnapshot, turnHoldText, turnProjects, turnStartCheck, type TurnHold, type TurnHoldSnapshot } from "../active-limit/admission";
 import { recordAudit } from "../active-limit/store";
 import { errorMessage } from "../shared/errors";
 import { endPauses } from "../pause/store";
@@ -24,6 +24,7 @@ import { isLeadIdleText, isLeadReminderText } from "../notices/lead-idle-text";
 import { resolveCardExecutor } from "../notices/card-executor";
 import { inspectQueuedDigest, isQueueDigest, markDigestsAdmitted } from "../queue/idle-reminder";
 import { inspectQueuedStartReminder, isStartReminder } from "../queue/start-queue";
+import { wakeReturns } from "../queue/auto-dispatch";
 import { inspectQueuedWorkingNotStarted, isWorkingNotStartedReminder, markWorkingNotStartedAdmitted, markWorkingNotStartedWithdrawn } from "../working-not-started/service";
 import { livePauseSql } from "../pause/live";
 
@@ -102,6 +103,12 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
   // A short project-wide what-if serves a burst of held turns. It is never used to admit a turn.
   const heldProjects = new Map<string, { generation: string; threads: string[]; at: number; until: number; snapshot: TurnHoldSnapshot }>();
   const heldFlights = new Map<string, Promise<void>>();
+  /** After the commit of a hold's return requests: the cards are shown, and a project that may have room looks at its return line at once. */
+  const announceReturns = (held: TurnHold, asked: ReturnType<typeof requestHeldReturns>) => {
+    for (const card of asked) publishTasksChanged(bb, card.taskId, card.projectId);
+    if (!hostStore) return;
+    for (const projectId of new Set(asked.map((card) => card.projectId))) if (projectId !== held.projectId || held.occupied < held.limit) wakeReturns(bb, hostStore, projectId);
+  };
   const projectThreads = (projectId: string) => db.prepare<[string], { thread_id: string }>("SELECT DISTINCT x.thread_id FROM task_threads x JOIN tasks t ON t.id=x.task_id WHERE t.project_id=? ORDER BY x.thread_id").all(projectId).map(row => row.thread_id);
   const generation = (threads: readonly string[]) => JSON.stringify([db.prepare<[], { n: number }>("SELECT total_changes() AS n").get()!.n, db.pragma("data_version", { simple: true }), threads.map(id => [lifecycleRevision(bb, id), focusRevision(bb, id)])]);
   const cacheDeadline = (): number => {
@@ -484,18 +491,27 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
       const reporters = [...new Set((ctx.queuedMessages.length ? ctx.queuedMessages.map((row) => row.senderThreadId) : [ctx.senderThreadId]).filter((id): id is string => typeof id === "string"))];
       const prCards = prCardsOf(start);
       const projects = turnProjects(db, ctx.thread.id, marked, reporters, prCards);
-      const cachedDecision = () => {
+      const cachedRefusal = (): MessageDispatchHookDecision | null => {
         const reusable = new Map<string, TurnHoldSnapshot>();
         if (!owner) for (const projectId of projects) {
           const cached = heldProjects.get(projectId);
           if (cached && Date.now() < cached.until && cached.generation === generation(cached.threads)) reusable.set(projectId, cached.snapshot);
         }
         if (!reusable.size) return null;
-        const held = db.transaction(() => cachedTurnHold(db, ctx.thread.id, reusable, markedCards(db, ctx.thread.id, ctx.queuedMessages.map((row) => ({ id: row.id, createdAt: row.createdAt }))), reporters, prCards))();
-        return held ? { held, at: heldProjects.get(held.projectId)!.at } : null;
+        const judged = db.transaction(() => {
+          const held = cachedTurnHold(db, ctx.thread.id, reusable, markedCards(db, ctx.thread.id, ctx.queuedMessages.map((row) => ({ id: row.id, createdAt: row.createdAt }))), reporters, prCards);
+          return held && { held, asked: requestHeldReturns(db, ctx.thread.id, prCards) };
+        })();
+        if (!judged) return null;
+        const { held, asked } = judged;
+        const entry = heldProjects.get(held.projectId)!;
+        // A request made at a full count joins the back of the line and claims nothing, so the snapshot still holds. With room left it may claim: the stale generation drops the snapshot.
+        if (asked.length && held.occupied >= held.limit) entry.generation = generation(entry.threads);
+        announceReturns(held, asked);
+        return refuse({ action: "wait", reason: turnHoldText(held), sendAt: entry.at + 30_000 });
       };
-      let cached = cachedDecision();
-      if (cached) { const held = cached.held; return refuse({ action: "wait", reason: turnHoldText(held), sendAt: cached.at + 30_000 }); }
+      let cached = cachedRefusal();
+      if (cached) return cached;
       let releaseFlight = () => {};
       // One project read supplies a concurrent burst. Multi-project turns use the ordinary path, avoiding locks across projects.
       if (!owner && hostStore && projects.length === 1) {
@@ -510,8 +526,8 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
             break;
           }
           await running;
-          cached = cachedDecision();
-          if (cached) { const held = cached.held; return refuse({ action: "wait", reason: turnHoldText(held), sendAt: cached.at + 30_000 }); }
+          cached = cachedRefusal();
+          if (cached) return cached;
         }
       }
       try {
@@ -543,6 +559,7 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
       type Prepared = { projectId: string; snapshot: TurnHoldSnapshot; threads: string[]; generation: string; until: number };
       let prepared: Prepared | null = null;
       let claimedCards: string[] = [];
+      let asked: ReturnType<typeof requestHeldReturns> = [];
       db.transaction(() => {
         // Marks and claims are read again here: a sweep may have released a claim while the events were being read, and a replay must not pass unchecked.
         const markedNow = markedCards(db, ctx.thread.id, ctx.queuedMessages.map((row) => ({ id: row.id, createdAt: row.createdAt })));
@@ -560,7 +577,11 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
             }
           }
           hold ??= turnStartCheck(db, ctx.thread.id, (projectId) => hosts.get(projectId) ?? {}, markedNow, reporters, prCards);
-          if (hold) return;
+          if (hold) {
+            // A turn held only for want of proof asks for nothing.
+            if (!hold.proof) asked = requestHeldReturns(db, ctx.thread.id, prCards);
+            return;
+          }
         }
         for (const claim of claimsSeenAgain()) db.prepare<[number, string, string, string]>("UPDATE active_card_turn_claims SET baseline_seq=MAX(baseline_seq, ?), quiet_since=NULL WHERE task_id=? AND dispatch_key=? AND claimed_at=?").run(baseline, claim.task_id, claim.dispatch_key, claim.claimed_at);
         claimedCards = claimTurnCards(db, ctx.thread.id, dispatchKey, baseline, markedNow, Date.now(), reporters, prCards);
@@ -570,12 +591,13 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
       const held = hold as TurnHold | null;
       if (held) {
         recordAudit(db, { projectId: held.projectId, taskKey: held.keys.join(", "), path: "turn start", actor: ctx.thread.id, outcome: "held", occupancy: held.occupied, limit: held.limit,
-          cause: `a turn on ${ctx.thread.id} would return ${held.keys.join(", ")} to the count; ${held.blocker ? `${held.blocker.key} / ${held.blocker.threadId} [${held.blocker.reasonCode}]: ${held.blocker.reason}. ${held.blocker.recovery}` : "the message and the pause stay until a slot frees or the owner writes directly"}`, dedupe: `${held.keys.join(",")}:${held.occupied}:${held.limit}:${held.blocker?.taskId}:${held.blocker?.threadId}:${held.blocker?.reasonCode}` });
+          cause: `a turn on ${ctx.thread.id} would return ${held.keys.join(", ")} to the count; ${held.blocker ? `${held.blocker.key} / ${held.blocker.threadId} [${held.blocker.reasonCode}]: ${held.blocker.reason}. ${held.blocker.recovery}` : "the message waits until a slot frees or the owner writes directly; a card's return in line does not wait for it"}`, dedupe: `${held.keys.join(",")}:${held.occupied}:${held.limit}:${held.blocker?.taskId}:${held.blocker?.threadId}:${held.blocker?.reasonCode}` });
         const ready = prepared as Prepared | null;
-        if (ready && ready.until > Date.now()) {
+        if (ready && ready.until > Date.now() && !(asked.length && held.occupied < held.limit)) {
           if (heldProjects.size >= 4096 && !heldProjects.has(ready.projectId)) heldProjects.delete(heldProjects.keys().next().value!);
           heldProjects.set(ready.projectId, { ...ready, generation: generation(ready.threads), at: readAt });
         }
+        announceReturns(held, asked);
         return refuse({ action: "wait", reason: turnHoldText(held), sendAt: readAt + 30_000 });
       }
       // Recorded in the same synchronous step as the claim, so the next dispatch already counts it.
