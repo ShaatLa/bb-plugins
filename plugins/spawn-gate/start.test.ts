@@ -1835,7 +1835,6 @@ it("refuses an enrolled Script launch without a declared card before mint", asyn
   expect(f.spawn).not.toHaveBeenCalled();
 });
 
-// The A/B task IDs: task_a falls in group B and task_b in group A.
 // An ordinary start and a record left by a removed staffed launch of the same card stay apart.
 it("leaves an earlier staffed launch record alone and starts under its own ordinary key", async () => {
   const f = await cardFixture("script", {}, true);
@@ -2296,9 +2295,19 @@ it("authorizes only the live linked manager for a cardless successor and recheck
   expect(f.mint).not.toHaveBeenCalled();
   expect(f.spawn).not.toHaveBeenCalled();
   await expect(f.start(request, undefined, true)).rejects.toMatchObject({ reasonCode: "card_parent_role_unverified" });
-  await expect(f.start(request, undefined, true, "thr_other")).rejects.toMatchObject({ reasonCode: "card_parent_role_unverified" });
+  await expect(f.start(request, undefined, true, "thr_other")).rejects.toMatchObject({ reasonCode: "card_parent_role_forbidden", retryable: false });
   calls = 0; replace = true;
-  await expect(f.start(request, undefined, true, "thr_parent")).rejects.toMatchObject({ reasonCode: "card_parent_role_unverified" });
+  await expect(f.start(request, undefined, true, "thr_parent")).rejects.toMatchObject({ reasonCode: "card_parent_role_forbidden" });
+  replace = false;
+  for (const [answer, expected] of [
+    [{ status: "unavailable", reason: "manager_not_set", tracker: { id: "tracker_example", name: "Sample", url: "/tracker" } }, { reasonCode: "card_parent_role_forbidden", message: expect.stringContaining("manager_not_set") }],
+    [{ status: "unavailable", reason: "manager_archived", tracker: null }, { reasonCode: "card_parent_role_unverified", message: expect.stringContaining("manager_archived") }],
+    [new Error("unknown method"), { reasonCode: "card_parent_role_unverified", message: expect.stringMatching(/0\.256\.0.*unknown method/) }],
+  ] as const) {
+    f.harness.sdk.stub("plugins.callRpc", async () => { if (answer instanceof Error) throw answer; return answer; });
+    await expect(f.start(request, undefined, true, "thr_parent")).rejects.toMatchObject(expected);
+  }
+  f.harness.sdk.stub("plugins.callRpc", rpc);
   expect(f.mint).not.toHaveBeenCalled();
   calls = 0; replace = false; manager = "thr_parent";
   expect(await f.start(request, undefined, true, "thr_parent")).toMatchObject({ threadId: "thr_child" });

@@ -692,8 +692,7 @@ operator writes a local grant.
   before the host reads and again after them, answers positively only if both agree, and answers the validated dispatch
   marker; any shift is a final hold with nothing written.
 - **Never.** No role attachment, no `no_start`, no start for a closed child (immediate or
-  recovered; an unfinished approval that lost to an ordinary resolution does not suppress that resolution's event), no
-  change to another launch or to the settle format.
+  recovered), no change to another launch or to the settle format.
 - **Staffing v1 launch only.** Before the approval is spent, before the settle and again when the row is released, the
   original admitted tuple and the settled receipt (with its binding digest) are read and compared with the digests pinned at authorization. The
   receipt must name this attempt and be `unknown`, or `started` for this child with the admitted fields of the
@@ -745,6 +744,6 @@ legacy limit fallback.
 
 ### Cardless manager successor
 
-In Card mode, the linked tracker's current manager can use `bb agent-spawn-gate start --project proj_example -- --role manager --tier standard --effort medium --task "Manage the project"` without `--card`. The CLI-supplied thread context and the parent must both identify that manager; the context is caller-supplied, not authenticated process identity. RPC starts without that context are refused. `--dry-run` before `--` performs the same authority checks without minting or spawning. Work Board launch IDs and `--plan-part` are unavailable on this path. Assign the successor as manager in Work Board separately.
+In Card mode, the linked tracker's current manager can use `bb agent-spawn-gate start --project proj_example -- --role manager --tier standard --effort medium --task "Manage the project"` without `--card`. The CLI-supplied thread context and the parent must both identify that manager; the context is caller-supplied, not authenticated process identity. RPC starts without that context are refused. Another session, or any session while no manager is set, gets `card_parent_role_forbidden`; missing context or an unreadable manager gets `card_parent_role_unverified`. `--dry-run` before `--` performs the same authority checks without minting or spawning. Work Board launch IDs and `--plan-part` are unavailable on this path. Assign the successor as manager in Work Board separately.
 
 The template's front matter supplies role and provider policy and spawn settings. Its title, body, role grants and required card sections apply to card-backed starts only; the successor receives the fixed title `Project manager` and a brief built from the supplied task, available role file and non-card context. Supplying a card follows the ordinary card path.

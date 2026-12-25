@@ -44,5 +44,10 @@ it("distinguishes an unavailable authority from a verified different manager", a
       answer = result;
       await expect(check()).rejects.toMatchObject({ reasonCode: "card_parent_role_unverified" });
     }
+    harness.sdk.stub("plugins.callRpc", async ({ method }: { method: string }) => {
+      if (method === "listTaskThreads") return { taskThreads: [] };
+      throw new Error("unknown method");
+    });
+    await expect(check()).rejects.toMatchObject({ message: expect.stringMatching(/0\.256\.0.*unknown method/) });
   } finally { await harness.lifecycle.dispose(); }
 });

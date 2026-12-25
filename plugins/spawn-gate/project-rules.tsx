@@ -94,7 +94,7 @@ const fields = textConfigSchemas(path => path.startsWith("/"), path => !path.sta
 
 /** Saves on blur or Enter once valid. An unsaved edit stays in the field with its error. */
 function SourceText({ label, description, placeholder, field, value, save }: {
-  label: string; description?: string; placeholder?: string; field: TextConfigKey; value: string; save: (value: string) => Promise<void>;
+  label: string; description?: string; placeholder?: string; field: TextConfigKey; value: string; save: (value: string) => Promise<unknown>;
 }) {
   const [draft, setDraft] = useState(value);
   const [error, setError] = useState("");
@@ -108,7 +108,11 @@ function SourceText({ label, description, placeholder, field, value, save }: {
     if (draft === value) return setError("");
     const invalid = draft && fields[field].safeParse(draft).error;
     if (invalid) return setError(`${label} ${invalid.issues[0]!.message}`);
-    save(draft).then(() => setError(""), failure => setError(message(failure)));
+    save(draft).then(stored => {
+      setError("");
+      // The server can store another value, such as a default, that equals the one already shown before the edit.
+      if (typeof stored === "string") setDraft(current => current === draft ? stored : current);
+    }, failure => setError(message(failure)));
   };
   return <SettingsWithControl label={label} description={description} controlPlacement="below">
     <Input className="h-8" aria-label={label} placeholder={placeholder} value={draft} aria-invalid={error ? true : undefined}
@@ -118,7 +122,7 @@ function SourceText({ label, description, placeholder, field, value, save }: {
   </SettingsWithControl>;
 }
 
-function SourceSwitch({ label, description, checked, save }: { label: string; description: string; checked: boolean; save: (value: boolean) => Promise<void> }) {
+function SourceSwitch({ label, description, checked, save }: { label: string; description: string; checked: boolean; save: (value: boolean) => Promise<unknown> }) {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   return <div>
@@ -189,8 +193,9 @@ export function RulesSourceSettings({ projectId, values, roles, gateEnabled, onS
   const rpc = useRpc<typeof rpcContract>();
   const [draftRoles, setDraftRoles] = useState<string[]>([]);
   const save = (key: keyof SourceValues) => async (value: string | boolean) => {
-    const result = await rpc.call("config.set", { projectId, key, value } as never);
-    onSaved(projectId, result as SourceValues);
+    const result = await rpc.call("config.set", { projectId, key, value } as never) as SourceValues;
+    onSaved(projectId, result);
+    return result[key];
   };
   const saveRoleFile = (role: string) => async (value: string) => {
     const result = await rpc.call("config.set", { projectId, key: `roleFiles.${role}`, value } as never);

@@ -37,7 +37,7 @@ async function launcher({ policyRequired = false, method = "card" } = {}) {
 
   const state = { source: "ok" as "ok" | "hang", sourceCalls: 0, reservations: 0, history: [] as HistoryEvent[],
     // Which history read misbehaves: 1 is the identity read, 2 the turn read.
-    historyFault: null as null | { read: 1 | 2; kind: "hang" | "fail" }, identityDelayMs: 0, historySignals: [] as AbortSignal[] };
+    historyFault: null as null | { read: 1 | 2; kind: "hang" | "fail" }, identityDelayMs: 0, historySignals: [] as AbortSignal[], historyRequests: [] as object[] };
   const wb: { method: string }[] = [];
   const spawn = vi.fn(async (_request: { prompt: string }) => makeThreadResponse({ id: "thr_child", projectId: PROJECT }));
   const { bb, harness } = createFakePluginHost({ pluginId: "spawn-gate", agentSkillIds: ["spawn-gate"],
@@ -66,8 +66,10 @@ async function launcher({ policyRequired = false, method = "card" } = {}) {
     throw new Error(`Unexpected call ${rpc}`);
   });
   harness.sdk.stub("threads.get", async () => makeThreadResponse({ id: PARENT, projectId: PROJECT, parentThreadId: null, environmentId: "env_example" }));
-  harness.sdk.stub("threads.events.list", async ({ types, afterSeq, order, limit, signal }:
+  harness.sdk.stub("threads.events.list", async (request:
     { types?: string[]; afterSeq?: string; order?: "asc" | "desc"; limit?: string; signal?: AbortSignal }) => {
+    const { types, afterSeq, order, limit, signal } = request;
+    state.historyRequests.push(request);
     if (signal) state.historySignals.push(signal);
     const read = types?.includes("turn/started") ? 2 : 1;
     if (state.historyFault?.read === read) {
@@ -284,6 +286,7 @@ it.each([
   ["claude-code", startedHistory],
   ["antigravity", history("thread/identity", "item/completed", "turn/started")],
   ["local-models", history("thread/identity", "turn/started", "turn/started")],
+  ["resumed", history("thread/identity", "turn/started", "thread/identity")],
 ])("remembers an idle %s session that predates the gate and reads its history only once", async (_provider, events) => {
   const h = await launcher();
   h.state.history = events;
@@ -291,6 +294,8 @@ it.each([
   expect(await h.check(message)).toEqual({ action: "proceed" });
   const reads = h.state.historySignals.length;
   expect(reads).toBe(2);
+  // The first identity decides: a later one must not hide the turns before it.
+  expect(h.state.historyRequests[0]).toEqual({ threadId: idleThread.id, types: ["thread/identity"], order: "asc", limit: "1", signal: expect.any(AbortSignal) });
   h.state.historyFault = { read: 1, kind: "fail" };
   expect(await h.check(message)).toEqual({ action: "proceed" });
   expect(h.state.historySignals).toHaveLength(reads);

@@ -49,10 +49,11 @@ builder tests, set `BB_SPAWN_GATE_WORK_BOARD_CONFIG` to a private fixture path.
 }
 ```
 
-Work Board must be enabled at version 0.231.0 or later and have exactly one
+Work Board must be enabled at version 0.256.0 or later and have exactly one
 tracker linked to the BB project. The builder reads the latest decision and
 owner answer (0.229.0) and the report types (0.231.0); a failed read refuses
-with `board_unavailable`. The live parent must be the current card Lead
+with `board_unavailable`. Reading the project manager, which a manager parent
+needs, requires 0.256.0. The live parent must be the current card Lead
 or the configured project manager. Spawn Gate verifies that authority before
 and after building the brief. Existing configuration files may contain legacy
 fields; the builder ignores them.

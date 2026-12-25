@@ -13,7 +13,8 @@ export async function readBuilderAuthority(
   const selectors = scriptCardSelectors(args, true);
   if (!selectors || !cardKey.safeParse(selectors.key).success) throw new StartRefusal("invalid_arguments", "Pass --card KEY and --role ROLE for the Work Board builder.");
   if (!selectorRole.safeParse(selectors.role).success) throw new StartRefusal("builder:unknown_role", "Choose lead, impl, docs, review, check, plan-review, discovery, planner or critic.");
-  const unverified = () => new StartRefusal("card_parent_role_unverified", `${selectors.key}: Cannot verify the card parent's authority. Retry when Work Board is available.`, true);
+  const unverified = (cause?: unknown) => new StartRefusal("card_parent_role_unverified",
+    `${selectors.key}: Cannot verify the card parent's authority. Retry when Work Board is available.${cause instanceof Error ? ` ${cause.message}` : ""}`, true);
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
   const card = await readWorkBoard(env, ["show", selectors.key, "--with-plan", "--json"], signal)
     .then(output => readCard(output, selectors.key, projectId));
@@ -38,13 +39,14 @@ export async function readBuilderAuthority(
     throw new StartRefusal("card_lead_occupied", `${card.task.key}: The card already has a lead.`);
   }
   if (selectors.role !== "lead" && verified && rows?.[0]?.role === "lead" && !rows[0].historicalLead) {
-    const linked = await readLinkedTracker(bb.sdk, projectId, deadline).catch(() => { signal.throwIfAborted(); throw unverified(); });
+    const linked = await readLinkedTracker(bb.sdk, projectId, deadline).catch((error: unknown) => { signal.throwIfAborted(); throw unverified(error); });
     if (linked !== trackerId) throw unverified();
     parentAuthority = "lead";
   } else {
-    const manager = await readLinkedProjectManager(bb.sdk, projectId, deadline).catch(() => null);
+    const manager = await readLinkedProjectManager(bb.sdk, projectId, deadline)
+      .catch((error: unknown) => { signal.throwIfAborted(); throw unverified(error); });
     signal.throwIfAborted();
-    if (!manager || manager.tracker?.id !== trackerId) throw unverified();
+    if (manager.tracker?.id !== trackerId) throw unverified();
     if (manager.status === "assigned" && manager.manager.threadId === parentThreadId) parentAuthority = "manager";
     else if (manager.status === "unavailable" && manager.reason !== "manager_not_set") throw unverified();
     else if (!verified) throw unverified();

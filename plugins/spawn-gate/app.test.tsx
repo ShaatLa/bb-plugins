@@ -374,6 +374,18 @@ it("saves each source field alone, shows a refusal, and keeps them out of the la
   for (const key of Object.keys(sourceValues)) expect(sent).not.toHaveProperty(key);
 });
 
+it("shows the Skills folder that the server stored after the field is cleared", async () => {
+  const set = vi.fn(async ({ key }) => ({ [key]: ".bb/skills" }));
+  const page = sourcePage({ sourceEnabled: true, sourceSkillsDir: ".bb/skills" },
+    { "source.detail": () => ({ supplier: "none", detail: null }), "config.set": set });
+  const skills = await page.findByLabelText("Skills folder") as HTMLInputElement;
+  await act(async () => { fireEvent.change(skills, { target: { value: "" } }); });
+  await act(async () => { fireEvent.blur(skills); });
+  expect(skills.value).toBe(".bb/skills");
+  await act(async () => { fireEvent.blur(skills); });
+  expect(set).toHaveBeenCalledExactlyOnceWith({ projectId: "proj_sample", key: "sourceSkillsDir", value: "" });
+});
+
 it.each([
   ["own", "script", ["Launch script", "Execution machine"], ["Builder repository", "Builder branch"]],
   ["project-instructions", "script", ["Launch script"], ["Builder repository", "Builder branch"]],

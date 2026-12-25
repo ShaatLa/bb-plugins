@@ -126,9 +126,12 @@ const projectManager = z.discriminatedUnion("status", [
   z.object({ status: z.literal("unavailable"), reason: z.enum(["tracker_not_linked", "tracker_ambiguous", "manager_not_set", "manager_archived", "manager_deleted", "manager_other_project", "manager_unverified"]), tracker: trackerRef.nullable() }),
 ]);
 
+const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
+
 export async function readLinkedProjectManager(sdk: BbPluginApi["sdk"], projectId: string, signal: AbortSignal) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
-  const result = await sdk.plugins.callRpc({ pluginId: "work-board", method: "projectManager.v1", input: { bbProjectId: projectId }, outputSchema: projectManager, signal: deadline });
+  const result = await sdk.plugins.callRpc({ pluginId: "work-board", method: "projectManager.v1", input: { bbProjectId: projectId }, outputSchema: projectManager, signal: deadline })
+    .catch((error: unknown) => { throw new Error(`Reading the project manager needs Work Board 0.256.0 or later: ${errorText(error)}`); });
   deadline.throwIfAborted();
   return projectManager.parse(result);
 }
@@ -137,8 +140,8 @@ export async function requireCardParent(
   sdk: BbPluginApi["sdk"], card: WorkBoardCard, projectId: string, parentId: string, signal: AbortSignal,
 ) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
-  const unverified = () => new StartRefusal("card_parent_role_unverified",
-    `${card.task.key}: Cannot verify the card parent's authority. Retry when Work Board can verify the parent.`, true);
+  const unverified = (cause?: unknown) => new StartRefusal("card_parent_role_unverified",
+    `${card.task.key}: Cannot verify the card parent's authority. Retry when Work Board can verify the parent.${cause ? ` ${errorText(cause)}` : ""}`, true);
   const parent = await sdk.threads.get({ threadId: parentId, signal: deadline }).catch(() => null);
   if (!parent || parent.id !== parentId || parent.projectId !== projectId || parent.archivedAt != null || parent.deletedAt != null) {
     signal.throwIfAborted();
@@ -156,9 +159,10 @@ export async function requireCardParent(
   const verified = !!attachments && !!rows && rows.length <= 1 && attachments.taskThreads.every(row => row.taskId === taskId);
   const attachment = verified ? rows?.[0] : undefined;
   if (attachment?.role === "lead" && !attachment.historicalLead) return;
-  const manager = await readLinkedProjectManager(sdk, projectId, deadline).catch(() => null);
+  const manager = await readLinkedProjectManager(sdk, projectId, deadline)
+    .catch((error: unknown) => { signal.throwIfAborted(); throw unverified(error); });
   signal.throwIfAborted();
-  if (!manager || manager.tracker?.id !== trackerId) throw unverified();
+  if (manager.tracker?.id !== trackerId) throw unverified();
   if (manager.status === "assigned" && manager.manager.threadId === parentId) return;
   if (manager.status === "unavailable" && manager.reason !== "manager_not_set") throw unverified();
   if (!verified) throw unverified();
@@ -174,14 +178,14 @@ const catalogWorkBoardVersion = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9
 
 export async function readLinkedTracker(sdk: BbPluginApi["sdk"], projectId: string, signal: AbortSignal) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
-  const incompatible = () => new Error("Cannot verify catalog authority. Enable Work Board 0.169.0 or later with compatible project and manager reads, then retry.");
-  const plugins = await sdk.plugins.list({ signal: deadline }).catch(() => { throw incompatible(); });
+  const incompatible = (cause?: unknown) => new Error(`Cannot verify catalog authority. Enable Work Board 0.169.0 or later with compatible project and manager reads, then retry.${cause ? ` ${errorText(cause)}` : ""}`);
+  const plugins = await sdk.plugins.list({ signal: deadline }).catch((error: unknown) => { throw incompatible(error); });
   const peer = plugins.plugins.find(plugin => plugin.id === "work-board");
   const version = peer?.enabled && catalogWorkBoardVersion.exec(peer.version);
   if (!version || !(Number(version[1]) > 0 || Number(version[2]) > 169 ||
     (Number(version[2]) === 169 && (Number(version[3]) > 0 || !version[4])))) throw incompatible();
   const result = await sdk.plugins.callRpc({ pluginId: "work-board", method: "listProjects", input: {}, outputSchema: trackerLinks, signal: deadline })
-    .then(value => trackerLinks.parse(value)).catch(() => { throw incompatible(); });
+    .then(value => trackerLinks.parse(value)).catch((error: unknown) => { throw incompatible(error); });
   const matches = result.projects.filter(tracker => tracker.linkedBbProjectId === projectId);
   if (matches.length !== 1) throw new Error("Authority requires exactly one Work Board tracker linked to this BB project.");
   return matches[0].id;
