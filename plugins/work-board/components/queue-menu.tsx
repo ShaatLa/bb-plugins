@@ -10,15 +10,16 @@ import { useTasksQuery, useTasksRpc } from "../shell/data";
 import { useTasksNavigation } from "../shell/routes";
 import { useThreadName } from "./queue-chip";
 import { errorMessage } from "../shared/errors";
-import { isWaiting, readyPlace } from "../shared/queue-place";
+import { canTakePlace, isWaiting, readyPlace } from "../shared/queue-place";
 import { useTaskStatuses } from "../shell/task-statuses";
 import { StatusIcon } from "./status-icon";
 
 type QueueList = readonly { taskId: string; position: number }[];
 
-function reasonText(waiting: { reason: string; detail: string }, next: boolean): string {
+function reasonText(waiting: { reason: string; detail: string; cap?: boolean | undefined }, next: boolean): string {
   const detail = waiting.detail.replace(/^not started automatically: /, "");
   if (/the card waits for (an owner |a )?decision/.test(detail)) return "Waits for your answer";
+  if (waiting.reason === "project_limit" && waiting.cap) return `Waits for a card to finish: ${detail.replace(/^project started-card cap: /, "")}`;
   if (waiting.reason === "project_limit") return `${next ? "Next. " : ""}Waits for a free place: ${detail.replace(/^project active-card limit: /, "").replace(" slots in use", " taken")}`;
   return detail;
 }
@@ -98,7 +99,8 @@ export function QueueMenu({ projectId }: { projectId: string }) {
   const queueStatus = query.error ? "Unavailable" : query.data === undefined ? "Loading…" : "Empty";
   const ready = entries.filter((entry) => !isWaiting(entry));
   const waiting = entries.filter(isWaiting);
-  const first = ready[0];
+  // The card that takes the next free place need not be the first by rank, and there may be none.
+  const first = ready.find((entry) => entry.next) ?? ready.find(canTakePlace);
   const others = Math.max(0, entries.length - 1);
   const act = async (action: () => Promise<unknown>, focus?: { taskId: string | null; settled: (entries: QueueList) => boolean }) => {
     setError(null);
@@ -127,7 +129,8 @@ export function QueueMenu({ projectId }: { projectId: string }) {
     if (target && target.taskId !== active.id) void move(String(active.id), target.position);
   };
   const renderRow = (entry: (typeof entries)[number], index: number, rows: typeof entries, isReady: boolean, handle?: Handle) => {
-    const showReason = !isReady || (entry.waiting?.reason !== "behind_head" && (index === 0 || entry.waiting?.reason === "auto_refused" || entry.waiting?.reason === "auto_retry_wait"));
+    // The next card to get a place and a card the started cap holds say so at any rank.
+    const showReason = !isReady || entry.next || entry.waiting?.cap || (entry.waiting?.reason !== "behind_head" && (index === 0 || entry.waiting?.reason === "auto_refused" || entry.waiting?.reason === "auto_retry_wait"));
     const itemFocus = `[data-task-id="${entry.taskId}"]`, handleFocus = `[data-handle="${entry.taskId}"]`;
     const takes = isReady ? "" : ` · Takes place ${readyPlace(entries, entry.taskId)!.place} when free`;
     // The desktop menu cancels Tab and Up/Down walk the cards, so Left and Right step between a card and its handle.
@@ -155,10 +158,10 @@ export function QueueMenu({ projectId }: { projectId: string }) {
         else void act(remove(entry.taskId), { taskId: (rows[index + 1] ?? rows[index - 1])?.taskId ?? null, settled: (list) => !list.some((item) => item.taskId === entry.taskId) });
       }}>
         <div className="min-w-0 space-y-1 [overflow-wrap:anywhere]">
-          <div>{entry.key} · {entry.title}</div>
+          <div>{entry.key} · {entry.title}{entry.urgent ? <span className="ml-1.5 inline-block rounded border border-destructive px-1 text-[11px] font-medium text-destructive">Urgent</span> : null}</div>
           {entry.threadId || (showReason && entry.waiting) ? <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-muted-foreground">
             {entry.threadId ? <LeadName threadId={entry.threadId} working={states[entry.threadId]} /> : null}
-            {showReason && entry.waiting?.blockers?.length ? <><span>Blocked by</span>{entry.waiting.blockers.map((blocker, at, all) => <span key={blocker.key} className="inline-flex min-w-0 items-center gap-1"><StatusIcon projectId={projectId} status={blocker.status} /><span>{blocker.key} · {statuses.label(blocker.status)}{at === all.length - 1 ? takes : ""}</span></span>)}</> : showReason && entry.waiting ? <span className="min-w-0">{reasonText(entry.waiting, isReady && index === 0)}{takes}</span> : null}
+            {showReason && entry.waiting?.blockers?.length ? <><span>Blocked by</span>{entry.waiting.blockers.map((blocker, at, all) => <span key={blocker.key} className="inline-flex min-w-0 items-center gap-1"><StatusIcon projectId={projectId} status={blocker.status} /><span>{blocker.key} · {statuses.label(blocker.status)}{at === all.length - 1 ? takes : ""}</span></span>)}</> : showReason && entry.waiting ? <span className={entry.waiting.cap ? "min-w-0 text-warning" : "min-w-0"}>{reasonText(entry.waiting, isReady && Boolean(entry.next))}{takes}</span> : null}
           </div> : null}
         </div>
       </DropdownMenuItem>
@@ -171,8 +174,8 @@ export function QueueMenu({ projectId }: { projectId: string }) {
   } }}>
     {/* Shares the room the project name leaves with the manager control, as that control does, so the name is never cut. */}
     <span className="-my-0.5 ml-2 flex h-7 min-w-16 grow basis-0 max-w-max flex-row-reverse flex-wrap items-center justify-end gap-1.5 overflow-y-clip py-0.5 @[0px]:min-w-14 @[480px]:min-w-16">
-      <span className="flex min-w-14 max-w-max grow basis-14"><DropdownMenuTrigger asChild><Button ref={triggerRef} type="button" size="sm" variant="outline" className="h-6 min-w-0 max-w-56 grow gap-1.5 overflow-hidden rounded-md px-2 text-xs font-normal shadow-none" aria-label={first ? `Queue: next ${first.key} ${first.title}${others ? `, ${others} more cards` : ""}` : query.data && !query.error && entries.length ? `Queue: nothing to start, ${waiting.length} waiting` : `Queue: ${queueStatus.toLowerCase()}`}>
-        <span className="min-w-0 truncate">{first ? `${first.key} · ${first.title}` : query.data && !query.error && entries.length ? "Nothing to start" : queueStatus}{!first && query.data && !query.error && entries.length ? <span className="text-muted-foreground"> {waiting.length} waiting</span> : null}</span>{first && others ? <span className="shrink-0 text-muted-foreground">+{others}</span> : null}<Icon name="ChevronDown" className="size-3 shrink-0 text-muted-foreground" />
+      <span className="flex min-w-14 max-w-max grow basis-14"><DropdownMenuTrigger asChild><Button ref={triggerRef} type="button" size="sm" variant="outline" className="h-6 min-w-0 max-w-56 grow gap-1.5 overflow-hidden rounded-md px-2 text-xs font-normal shadow-none" aria-label={first ? `Queue: next ${first.key} ${first.title}${others ? `, ${others} more cards` : ""}` : query.data && !query.error && entries.length ? `Queue: nothing to start, ${entries.length} waiting` : `Queue: ${queueStatus.toLowerCase()}`}>
+        <span className="min-w-0 truncate">{first ? `${first.key} · ${first.title}` : query.data && !query.error && entries.length ? "Nothing to start" : queueStatus}{!first && query.data && !query.error && entries.length ? <span className="text-muted-foreground"> {entries.length} waiting</span> : null}</span>{first && others ? <span className="shrink-0 text-muted-foreground">+{others}</span> : null}<Icon name="ChevronDown" className="size-3 shrink-0 text-muted-foreground" />
       </Button></DropdownMenuTrigger></span>
       {/* After the button, so that with no room for all of it the label wraps below and is clipped, as the manager's does. */}
       <span className="shrink-0 whitespace-nowrap text-xs text-muted-foreground @[0px]:hidden @[480px]:inline">Queue</span>

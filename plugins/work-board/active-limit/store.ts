@@ -105,6 +105,10 @@ export function recordAudit(db: Database, entry: AuditEntry): boolean {
  * write, holds none, or the host read could not tell: only the first may be read as where a slot came from.
  */
 const OVER_LIMIT_PATH = `${OVER_LIMIT_ACTOR}: role assigned above the limit`;
+/** How the launch audit words an attempt of a card that already held its slot: it gave the card none, so it is not the slot's origin. */
+export const EXISTING_SLOT_CAUSE = "the card already holds a slot";
+/** The audit path of the start queue's holds and reminders: none of them gives a card a slot. */
+export const START_QUEUE_PATH = "start queue";
 export const OVER_LIMIT_PATH_HOLDER = `${OVER_LIMIT_PATH}, slot taken`;
 export const OVER_LIMIT_PATH_NO_SLOT = `${OVER_LIMIT_PATH}, no slot taken`;
 export const OVER_LIMIT_PATH_UNVERIFIED = `${OVER_LIMIT_PATH}, slot not verified`;

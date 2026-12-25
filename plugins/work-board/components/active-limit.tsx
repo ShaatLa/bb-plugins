@@ -5,7 +5,7 @@ import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
-import { ACTIVE_CARD_LIMIT_MAX, OVER_LIMIT_ACTOR, type AutoLimitKey, type AutoReason as Reason } from "../shared/active-limit.js";
+import { ACTIVE_CARD_LIMIT_MAX, FREED_SLOT_MODES, FREED_SLOT_MODE_KEY, FREED_SLOT_MODE_NAMES, OVER_LIMIT_ACTOR, SLOT_RULES, type AutoLimitKey, type AutoReason as Reason, type FreedSlotMode, type SlotRule } from "../shared/active-limit.js";
 import { errorMessage } from "../shared/errors.js";
 import { useTasksQuery, useTasksRpc } from "../shell/data.js";
 import { useTasksNavigation } from "../shell/routes.js";
@@ -48,7 +48,14 @@ function useActiveLimit(projectId: string) {
     });
     return writes.current;
   };
-  return { query, data, save, saveAuto, busy, message, setMessage, rpc };
+  const saveSlotMode = async (value: FreedSlotMode): Promise<void> => {
+    setMessage(null);
+    try {
+      await rpc.call("config.set", { projectId, key: FREED_SLOT_MODE_KEY, value });
+      await query.refresh();
+    } catch (error) { setMessage(errorMessage(error)); }
+  };
+  return { query, data, save, saveAuto, saveSlotMode, busy, message, setMessage, rpc };
 }
 
 type Data = NonNullable<ReturnType<typeof useActiveLimit>["data"]>;
@@ -148,15 +155,58 @@ function LimitControl({ data, busy, save, saveAuto }: { data: Data; busy: boolea
   );
 }
 
+/** Which card a freed slot goes to first, and what that order is. */
+function FreedSlot({ data, save }: { data: Data; save: (mode: FreedSlotMode) => Promise<void> }) {
+  const { freedSlotMode: mode, startCap: { cap } } = data;
+  const order = mode === "finish_first" ? "Urgent → Last step → Started → New" : "Urgent → Started (oldest first) → New";
+  return (
+    <Tabs value={mode} activationMode="manual" onValueChange={(value) => void save(value as FreedSlotMode)} className="space-y-2 border-t border-border pt-2">
+      <div className="flex items-center justify-between gap-3">
+        <span className="text-sm">Freed slot</span>
+        <TabsList aria-label="Freed slot mode" className="h-8">
+          {FREED_SLOT_MODES.map((value) => <TabsTrigger key={value} value={value} className="text-xs">{FREED_SLOT_MODE_NAMES[value]}</TabsTrigger>)}
+        </TabsList>
+      </div>
+      <p data-testid="freed-slot-hint" className="text-xs text-muted-foreground">Order: {order}.{cap === null ? "" : ` New starts stop at ${cap} started (2× limit; urgent exempt).`}</p>
+    </Tabs>
+  );
+}
+
+/** The counts above the holders: active against the limit, and started against its cap. */
+function Summary({ data }: { data: Data }) {
+  const { started, cap, datePaused } = data.startCap;
+  const full = cap !== null && started >= cap;
+  const unverified = data.verified ? "" : " The host could not be read for some cards, or could not show which card a running session works on; the count is unverified and may be short, so a new slot is not proof that one is free.";
+  const counts = `${started} of ${cap} started (2× limit)`;
+  return (
+    <p className="text-muted-foreground">
+      {summary(data)}
+      {data.limit === null ? ": no limit is set." : <>
+        {data.overLimit ? ": above the limit, nothing is stopped; new starts wait." : ""}
+        {cap === null ? (data.overLimit ? "" : ".") : <>{" · "}{full ? <><span className="font-medium text-warning">{counts}</span>: new starts wait until a card finishes; urgent still starts.</> : `${counts}.`}</>}
+        {datePaused ? ` ${datePaused} paused until a date not counted.` : ""}
+      </>}
+      {unverified}
+    </p>
+  );
+}
+
+const RULE_TAG: Record<SlotRule, string> = { Urgent: "border-destructive text-destructive", "Last step": "border-[var(--brand,#2563eb)] text-[var(--brand,#2563eb)]", Started: "border-border bg-muted text-foreground", New: "border-border bg-muted text-foreground" };
+const ruleOf = (cause: string | undefined) => SLOT_RULES.find((rule) => cause?.startsWith(`${rule}:`));
+function RuleTag({ rule }: { rule: SlotRule }) {
+  return <span className={cn("mr-1 inline-block rounded border px-1 text-[11px] font-medium", RULE_TAG[rule])}>{rule}</span>;
+}
+
 function Holders({ data, onOpenCard }: { data: Data; onOpenCard?: (key: string) => void }) {
   if (!data.holders.length) return <p className="text-xs text-muted-foreground">No card holds a slot.</p>;
   const row = "flex flex-wrap items-center justify-between gap-x-2 px-2 py-1";
   return (
     <ul aria-label="Cards holding a slot" className="divide-y divide-border rounded-md border border-border text-xs">
       {data.holders.map((holder) => {
+        const rule = ruleOf(holder.origin?.cause);
         const content = <>
           <span className="min-w-0 flex-1 basis-0"><span className="block truncate"><span className="font-medium">{holder.key}</span> <span className="text-muted-foreground">{holder.title}</span></span>
-            <span className="block text-muted-foreground" title={holder.origin?.cause}>{holder.origin ? `Slot taken: ${holder.origin.path}, ${new Date(holder.origin.at).toLocaleString()}` : "Path unknown"}</span></span>
+            <span className="block text-muted-foreground" title={holder.origin?.cause}>{rule ? <RuleTag rule={rule} /> : null}{holder.origin ? `${holder.origin.path}, ${changeTime(holder.origin.at)}` : "Path unknown"}</span></span>
           <span className="shrink-0 text-muted-foreground">{holder.reasons.map((reason) => REASON_TEXT[reason]).join(", ")}</span>
           {/* History, on a row of its own: a long line beside the reasons would push the card's key and title out of the popover and the drawer. */}
           {holder.overLimitAssignedAt ? <span data-testid="over-limit-assignment" className="basis-full break-words pb-0.5 text-muted-foreground" title="A role was assigned to this card above the limit. This is history; it does not keep the slot.">Latest over-limit assignment by {OVER_LIMIT_ACTOR}: {new Date(holder.overLimitAssignedAt).toLocaleString()}</span> : null}
@@ -178,7 +228,7 @@ const summary = (data: Data) => `${data.count}${data.limit === null ? "" : ` of 
 
 /** The top bar's section for a project: how many cards hold a slot, who they are, and the limit itself. */
 export function ActiveLimitMenu({ projectId, labelClassName }: { projectId: string; labelClassName?: string }) {
-  const { data, save, saveAuto, busy, message } = useActiveLimit(projectId);
+  const { data, save, saveAuto, saveSlotMode, busy, message } = useActiveLimit(projectId);
   const navigation = useTasksNavigation();
   const [open, setOpen] = useState(false);
   if (!data) return null;
@@ -199,7 +249,7 @@ export function ActiveLimitMenu({ projectId, labelClassName }: { projectId: stri
       </span>
       <PopoverContent align="start" className="w-96 space-y-2 p-3 text-xs">
         <p className="text-sm font-medium">Active cards</p>
-        <p className="text-muted-foreground">{summary(data)}{data.limit === null ? ": no limit is set." : data.overLimit ? ": above the limit, nothing is stopped; new starts wait." : "."}{data.verified ? "" : " The host could not be read for some cards, or could not show which card a running session works on; the count is unverified and may be short, so a new slot is not proof that one is free."}</p>
+        <Summary data={data} />
         <Holders data={data} onOpenCard={(taskKey) => {
           setOpen(false);
           navigation.go({ kind: "task", taskKey });
@@ -207,6 +257,7 @@ export function ActiveLimitMenu({ projectId, labelClassName }: { projectId: stri
         <Unresolved data={data} />
         <LimitControl data={data} busy={busy} save={save} saveAuto={saveAuto} />
         {data.limit !== null && !data.enablement.allowed ? <p className="text-muted-foreground">Starts through Spawn Gate are held while Spawn Gate does not support slot reservation.</p> : null}
+        <FreedSlot data={data} save={saveSlotMode} />
         {message ? <p role="alert" className="text-destructive">{message}</p> : null}
       </PopoverContent>
     </Popover>
@@ -215,7 +266,7 @@ export function ActiveLimitMenu({ projectId, labelClassName }: { projectId: stri
 
 /** The project settings section: the same limit, the cards holding slots, and the latest admission decisions. */
 export function ActiveLimitSettings({ projectId }: { projectId: string }) {
-  const { data, save, saveAuto, busy, message, query, rpc } = useActiveLimit(projectId);
+  const { data, save, saveAuto, saveSlotMode, busy, message, query, rpc } = useActiveLimit(projectId);
   const [reason, setReason] = useState("");
   const [reconcileNote, setReconcileNote] = useState<string | null>(null);
   /** The owner's request, with its reason, that Spawn Gate settle one launch from its own evidence. Nothing is released from here. */
@@ -228,13 +279,16 @@ export function ActiveLimitSettings({ projectId }: { projectId: string }) {
     } catch (error) { setReconcileNote(errorMessage(error)); }
   };
   return (
-    <SettingsCard title="Active cards" description="Cap how many cards hold a slot at once."
-      details={<p>A card holds a slot while it has an available current lead (even idle in Planning, In Review or In Testing), a working session, a start in flight, or a paused state with an open delivery PR. Epics, closed cards and cards that only wait on you hold none. A new start, attach or promotion that needs a slot is refused at the limit; the start queue starts or reminds when one frees. Lowering the limit never stops anything. In Automatic mode the limit is what the subscriptions allow minus what the Slots queue takes off, inside your bounds. Subscriptions: one step at most every six hours, from the Tokenomos forecast. Slots queue, the average number of heavy runs waiting longer than a minute over the last hour: from 3 the limit does not grow; from 7 it goes down by 1 every hour; below 3 the reduction comes off by 1 every hour. Without Slots only the subscriptions decide. The machine's thread capacity is a separate limit.</p>}>
+    <SettingsCard title="Active cards" description="Cap how many cards hold a slot at once, and choose which card gets the next free slot."
+      details={<><p>A card holds a slot while it has an available current lead (even idle in Planning, In Review or In Testing), a working session, a start in flight, or a paused state with an open delivery PR. Epics, closed cards and cards that only wait on you hold none. A new start, attach or promotion that needs a slot is refused at the limit; the start queue starts or reminds when one frees. Lowering the limit never stops anything. In Automatic mode the limit is what the subscriptions allow minus what the Slots queue takes off, inside your bounds. Subscriptions: one step at most every six hours, from the Tokenomos forecast. Slots queue, the average number of heavy runs waiting longer than a minute over the last hour: from 3 the limit does not grow; from 7 it goes down by 1 every hour; below 3 the reduction comes off by 1 every hour. Without Slots only the subscriptions decide. The machine's thread capacity is a separate limit.</p>
+        <p><strong>Freed slot:</strong> Urgent cards (priority Urgent) always take the next free slot first. In <em>Finish first</em>, last-step cards (In Review / In Testing) come next, then other returning started cards, then new queue cards. In <em>Start more</em>, returning started cards go oldest-first, then new queue cards. The active-card limit stays strict (no +1 overage).</p>
+        <p><strong>Started cap:</strong> automatically set to 2× the active-card limit. Cards paused only until a date (without waiting for a PR or another card) are not counted. When the started cap is reached, the queue stops starting new cards until one finishes; Urgent cards are exempt.</p></>}>
       {!data ? <p className="text-xs text-muted-foreground">{query.error ?? "Loading…"}</p> : (
         <div className="space-y-3">
-          <p className="text-xs text-muted-foreground">{summary(data)}{data.overLimit ? " — above the limit" : ""}</p>
+          <div className="text-xs"><Summary data={data} /></div>
           <LimitControl data={data} busy={busy} save={save} saveAuto={saveAuto} />
           {data.limit !== null && !data.enablement.allowed ? <p className="text-xs text-muted-foreground">Starts through Spawn Gate are held while Spawn Gate does not support slot reservation.</p> : null}
+          <FreedSlot data={data} save={saveSlotMode} />
           {message ? <p role="alert" className="text-xs text-destructive">{message}</p> : null}
           <Holders data={data} />
           <Unresolved data={data} />

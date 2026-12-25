@@ -1,7 +1,7 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { SlotHolder } from "./occupancy";
 import { OVER_LIMIT_ACTOR } from "../shared/active-limit";
-import { getLimit, OVER_LIMIT_PATH_HOLDER, OVER_LIMIT_PATH_NO_SLOT, OVER_LIMIT_PATH_UNVERIFIED } from "./store";
+import { EXISTING_SLOT_CAUSE, getLimit, OVER_LIMIT_PATH_HOLDER, OVER_LIMIT_PATH_NO_SLOT, OVER_LIMIT_PATH_UNVERIFIED, START_QUEUE_PATH } from "./store";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
@@ -20,7 +20,7 @@ function windowOf(db: Database, projectId: string, taskId: string, from: string,
    * A pause can release the slot and work or a resume take one again between two reads, and then the exception is history (the menu still dates it), not where this hold came from.
    */
   const pausedSince = (at: string) => count("SELECT COUNT(*) AS n FROM pause_log WHERE task_id=? AND event IN ('start','end') AND at>=?", taskId, at) || count("SELECT COUNT(*) AS n FROM task_pauses WHERE task_id=? AND started_at>=?", taskId, at);
-  const acquiring = db.prepare<[string, string, string, string, string, string, string], { at: string; path: string; cause: string; actor: string }>(`SELECT at, path, cause, actor FROM active_card_audit WHERE task_id=? AND project_id=? AND outcome IN ${ACQUIRING} AND NOT (actor=? AND path IN (?,?)) AND at>=? AND at<=? ORDER BY id`).all(taskId, projectId, OVER_LIMIT_ACTOR, OVER_LIMIT_PATH_NO_SLOT, OVER_LIMIT_PATH_UNVERIFIED, from, to)
+  const acquiring = db.prepare<[string, string, string, string, string, string, string, string, string], { at: string; path: string; cause: string; actor: string }>(`SELECT at, path, cause, actor FROM active_card_audit WHERE task_id=? AND project_id=? AND outcome IN ${ACQUIRING} AND instr(cause, ?)=0 AND path<>? AND NOT (actor=? AND path IN (?,?)) AND at>=? AND at<=? ORDER BY id`).all(taskId, projectId, EXISTING_SLOT_CAUSE, START_QUEUE_PATH, OVER_LIMIT_ACTOR, OVER_LIMIT_PATH_NO_SLOT, OVER_LIMIT_PATH_UNVERIFIED, from, to)
     .filter((entry) => entry.actor !== OVER_LIMIT_ACTOR || (entry.path === OVER_LIMIT_PATH_HOLDER && reasons.includes("lead") && !pausedSince(entry.at)))
     .map((entry) => ({ path: entry.path, at: entry.at, cause: entry.cause }));
   const answered = "(COALESCE(json_array_length(q.payload,'$.selectedOptionIds'),0)>0 OR COALESCE(json_extract(q.payload,'$.answerText'),'')<>'')";

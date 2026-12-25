@@ -9,12 +9,13 @@ import { noticeFormerLead } from "../session-roles/notice";
 import type { LeadTransfer } from "../session-roles/service";
 import { errorMessage } from "../shared/errors";
 import { gateCapabilitySchema, GATE_PLUGIN, OCCUPANCY_PROOF_HOLD_MESSAGE, type GateHeld, type GateHoldCode, type GateOff, type GateReceipt } from "../shared/active-gate";
-import { diagnosticText, holdText, inspectAdmission, OccupancyProofRefusal, ProjectLimitRefusal, queueAdmission, readFactsIfLimited } from "./admission";
+import { diagnosticText, holdText, inspectAdmission, OccupancyProofRefusal, ProjectLimitRefusal, queueAdmission, queueHoldText, readFactsIfLimited } from "./admission";
+import { slotRuling } from "./started";
 import { wakeReturns } from "../queue/auto-dispatch";
 import { forgetReturn, unreadClears } from "../pause/returners";
 import { computeOccupancy } from "./occupancy";
 import { getAttempt, getAttemptByLaunch, insertAttempt, isUnresolved, localLaunchBlocking, openGateAttemptOf, sameBinding, transition, type GateAttempt } from "./gate-store";
-import { getLimit, recordAudit } from "./store";
+import { EXISTING_SLOT_CAUSE, getLimit, recordAudit } from "./store";
 import { stepRole } from "../pipeline/state";
 import type { PipelineStep } from "../schedule/store";
 import { isClosedStatus, planningStatusOf, startsFromStatus } from "../shared/workflow-policy";
@@ -227,14 +228,18 @@ export function gateService(bb: BbPluginApi, store: TasksApiStore) {
         // An automatic start yields to a paused card that became ready after its claim; any other launch is judged as ever.
         const admission = (isAutoUnassigned ? queueAdmission : inspectAdmission)(db, input.taskId, host.facts, host.verified, ignore);
         if (admission.kind === "full") return { answer: held("project_active_card_limit", `project active-card limit: ${admission.occupancy.count} of ${admission.limit} slots in use`, true, { occupied: admission.occupancy.count, limit: admission.limit }), refusedAt: { occupied: admission.occupancy.count, limit: admission.limit, key: now.task.key } };
+        if (admission.kind === "started_cap") return { answer: held("project_active_card_limit", queueHoldText({ occupied: admission.started, limit: admission.cap, cap: { datePaused: admission.datePaused } }), true, { occupied: admission.started, limit: admission.cap }) };
         // Nothing is inserted or booked while the host cannot show which cards running sessions work on: the same request can be sent again.
         if (admission.kind === "unproven") return { answer: held("scope_mismatch", proofMessage(diagnosticText(admission.occupancy.unresolved[0])), true), proofHeldAt: { occupied: admission.occupancy.count, limit: admission.limit, key: now.task.key, detail: diagnosticText(admission.occupancy.unresolved[0]) } };
         // Decided at card level: a card that already holds its slot still gets an attempt of its own, and an epic gets the fence without a slot. The role does not change it.
         const slot = admission.kind === "exempt" ? "exempt" as const : admission.kind === "holds" ? "existing" as const : "new" as const;
+        // The rule of a new slot is read before the attempt is written.
+        const ruled = slot === "new" && admission.kind === "admitted" ? slotRuling(db, projectId, input.taskId, { ...ignore, holders: admission.occupancy.holders }) : null;
         const attempt = insertAttempt(db, { attemptId: input.attemptId, taskId: input.taskId, taskKey: now.task.key, projectId, bbProjectId: input.bbProjectId, parentThreadId: input.parentThreadId, role: input.role, launchId: input.workBoardLaunchId ?? null, slot });
         if (slot === "new") forgetReturn(db, input.taskId);
         const count = computeOccupancy(db, projectId, host.facts, host.verified ?? true).count;
-        recordAudit(db, { projectId, taskId: input.taskId, taskKey: attempt.taskKey, path: PATH, actor: ACTOR, outcome: "admitted", occupancy: count, limit, cause: `slot reserved for a Spawn Gate launch (${attempt.reservationId}, ${slot === "exempt" ? "exempt" : slot === "existing" ? "the card already holds a slot" : "a new slot"})` });
+        const cause = `slot reserved for a Spawn Gate launch (${attempt.reservationId}, ${slot === "exempt" ? "exempt" : slot === "existing" ? EXISTING_SLOT_CAUSE : "a new slot"})`;
+        recordAudit(db, { projectId, taskId: input.taskId, taskKey: attempt.taskKey, path: PATH, actor: ACTOR, outcome: "admitted", occupancy: count, limit, cause: ruled ? ruled(cause) : cause });
         return { answer: receiptOf(attempt) };
       });
       if (outcome.refusedAt) {

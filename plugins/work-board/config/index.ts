@@ -5,7 +5,7 @@ import { PluginCliError, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import type { TasksApiStore } from "../api";
 import { planGatedStatuses } from "../shared/workflow-policy";
-import { publishProjectsChanged } from "../api";
+import { publishProjectsChanged, publishTasksChanged } from "../api";
 import { gitSyncService } from "../git-sync/service";
 import { createGitSyncStore } from "../git-sync/store";
 import { STALE_GIT_CONFIG, gitSyncConfigSchema, overlapEnabled } from "../shared/git-sync";
@@ -13,7 +13,8 @@ import { readOracleSettings } from "../attention/oracle-settings";
 import { ORACLE_CARD_CONFIG_KEYS } from "../shared/oracle";
 import { pauseMode, setPauseMode } from "../pause/store";
 import { notifyQueueChanged, queueMode } from "../queue/store";
-import { AUTO_DISPATCH_KEY, QUEUE_DISPATCH_MODE_KEY, autoDispatchSetting, queueDispatchMode, setAutoDispatch, setQueueDispatchMode } from "../queue/auto-settings";
+import { AUTO_DISPATCH_KEY, QUEUE_DISPATCH_MODE_KEY, autoDispatchSetting, freedSlotMode, queueDispatchMode, setAutoDispatch, setFreedSlotMode, setQueueDispatchMode } from "../queue/auto-settings";
+import { wakeReturns } from "../queue/auto-dispatch";
 import { REMINDER_INTERVAL_KEY, REMINDER_KEYS, REMINDER_REPEAT_KEY, reminderSettings, setReminderInterval, setReminderRepeat } from "../queue/reminder-settings";
 import { startArgsSetting, DEFAULT_START_ARGS } from "../schedule/service";
 import { splitArgs } from "../schedule/when";
@@ -23,7 +24,7 @@ import { EXECUTOR_HOLDER_ROLES, executorHolderRoles, setExecutorHolderRoles } fr
 import { refreshIterationQuestionCopy } from "../plans/iteration-question-copy";
 import { dispatchOracle, type OracleSnapshot } from "../structured/oracle";
 import { getAutoLimit, getLimit } from "../active-limit/store";
-import { AUTO_LIMIT_KEYS } from "../shared/active-limit";
+import { AUTO_LIMIT_KEYS, FREED_SLOT_MODE_KEY } from "../shared/active-limit";
 import { SESSION_ROLES_KEY } from "../shared/session-roles";
 import { sessionRoleCatalog } from "../session-roles/catalog";
 import { replaceCatalog } from "../session-roles/service";
@@ -61,7 +62,7 @@ const ORACLE_KEYS = ["oracleMode", "oracleThread", "oracleProject", ...Object.va
 const START_ARGS_KEY = "scheduledStartArgs";
 // The project's limit on active cards (null is Off) and the revision a write is checked against.
 const ACTIVE_LIMIT_KEY = "activeCardLimit";
-export const PROJECT_CONFIG_KEYS = [...Object.keys(PROJECT_KEYS), ...Object.keys(REPORT_KEYS), "reportTypes", "reportDeliveryModes", "reportWhen", "reportAction", "reportIcon", "reportColor", "dodEnabled", TRIAGE_KEY, ...ATTENTION_KEYS, QUEUE_DISPATCH_MODE_KEY, AUTO_DISPATCH_KEY, "sessionRoleInstructions", START_ARGS_KEY, ...REMINDER_KEYS, WNS_MODE_KEY, EXECUTOR_HOLDER_ROLES, ...Object.keys(PR_EVENT_KEYS), SESSION_ROLES_KEY, `${SESSION_ROLES_KEY}Revision`, ACTIVE_LIMIT_KEY, `${ACTIVE_LIMIT_KEY}Revision`, ...Object.keys(AUTO_LIMIT_KEYS), ...ORACLE_KEYS, ...GIT_KEYS.map((key) => `git.${key}`)];
+export const PROJECT_CONFIG_KEYS = [...Object.keys(PROJECT_KEYS), ...Object.keys(REPORT_KEYS), "reportTypes", "reportDeliveryModes", "reportWhen", "reportAction", "reportIcon", "reportColor", "dodEnabled", TRIAGE_KEY, ...ATTENTION_KEYS, QUEUE_DISPATCH_MODE_KEY, AUTO_DISPATCH_KEY, FREED_SLOT_MODE_KEY, "sessionRoleInstructions", START_ARGS_KEY, ...REMINDER_KEYS, WNS_MODE_KEY, EXECUTOR_HOLDER_ROLES, ...Object.keys(PR_EVENT_KEYS), SESSION_ROLES_KEY, `${SESSION_ROLES_KEY}Revision`, ACTIVE_LIMIT_KEY, `${ACTIVE_LIMIT_KEY}Revision`, ...Object.keys(AUTO_LIMIT_KEYS), ...ORACLE_KEYS, ...GIT_KEYS.map((key) => `git.${key}`)];
 
 /** JSON with object keys sorted, so two values compare equal regardless of key order; array order is kept. */
 const structural = (value: unknown) => JSON.stringify(value, (_key, entry: unknown) =>
@@ -98,6 +99,7 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       queueMode: queueMode(bb.storage.database(), projectId),
       [QUEUE_DISPATCH_MODE_KEY]: queueDispatchMode(bb.storage.database(), projectId),
       [AUTO_DISPATCH_KEY]: autoDispatchSetting(bb.storage.database(), projectId),
+      [FREED_SLOT_MODE_KEY]: freedSlotMode(bb.storage.database(), projectId),
       [START_ARGS_KEY]: startArgsSetting(bb.storage.database(), projectId),
       [REMINDER_REPEAT_KEY]: reminderSettings(bb.storage.database(), projectId).repeat,
       [REMINDER_INTERVAL_KEY]: reminderSettings(bb.storage.database(), projectId).intervalMinutes,
@@ -193,6 +195,18 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
         publishProjectsChanged(bb, projectId);
         // Switching dispatch on or changing mode refreshes dispatch, waiting lines and queued reminders promptly.
         notifyQueueChanged(projectId);
+        return { projectId, key, value: stored };
+      }
+      if (key === FREED_SLOT_MODE_KEY) {
+        if (expected !== undefined) throw new Error(`${key} does not accept expected`);
+        requireProject(projectId);
+        const db = bb.storage.database();
+        const stored = setFreedSlotMode(db, projectId, value);
+        publishProjectsChanged(bb, projectId);
+        // The order of the line and of the queue changes at once, and so do the waiting lines.
+        for (const { task_id } of db.prepare<[string], { task_id: string }>("SELECT task_id FROM task_queue WHERE project_id=?").all(projectId)) publishTasksChanged(bb, task_id, projectId);
+        notifyQueueChanged(projectId);
+        wakeReturns(bb, store, projectId);
         return { projectId, key, value: stored };
       }
       if (expected !== undefined && !key.startsWith("git.") && key !== SESSION_ROLES_KEY) throw new Error(`expected applies to git.* keys only, not ${key}`);

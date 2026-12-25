@@ -5,13 +5,14 @@ import { CompactViewportOverrideProvider } from "@/components/ui/hooks/use-compa
 import { ActiveLimitMenu, ActiveLimitSettings } from "./active-limit";
 
 type Reason = { text: string; until?: string };
+type Cap = { started: number; cap: number | null; datePaused: number };
 type Auto = { enabled: boolean; min: number | null; max: number | null; slotsCut: number; check: { at: string; revision: number; subscriptions: Reason; slots: Reason | null } | null };
-const state = vi.hoisted(() => ({ auto: { enabled: false, min: null, max: null, slotsCut: 0, check: null } as Auto, call: vi.fn(async (_method: string, _input: unknown) => ({ status: "saved" })), limit: 5 as number | null, overLimit: true, pending: 2, go: vi.fn(), origin: null as { path: string; at: string; cause: string } | null, assigned: undefined as string | undefined, unresolved: [] as { taskId: string; key: string; threadId: string; reasonCode: string; reason: string; recovery: string }[], audit: [] as { id: number; at: string; outcome: string; taskKey: string | null; path: string; cause: string }[] }));
+const state = vi.hoisted(() => ({ auto: { enabled: false, min: null, max: null, slotsCut: 0, check: null } as Auto, call: vi.fn(async (_method: string, _input: unknown) => ({ status: "saved" })), limit: 5 as number | null, overLimit: true, pending: 2, go: vi.fn(), origin: null as { path: string; at: string; cause: string } | null, assigned: undefined as string | undefined, unresolved: [] as { taskId: string; key: string; threadId: string; reasonCode: string; reason: string; recovery: string }[], audit: [] as { id: number; at: string; outcome: string; taskKey: string | null; path: string; cause: string }[], mode: "finish_first", startCap: { started: 6, cap: 10, datePaused: 0 } as Cap }));
 vi.mock("../shell/data", () => ({
   useTasksQuery: () => ({ data: {
     count: 6, limit: state.limit, overLimit: state.overLimit, pending: state.pending, verified: true,
     revision: 1, unresolved: state.unresolved, gateAttempts: [], audit: state.audit, enablement: { allowed: true },
-    auto: state.auto,
+    auto: state.auto, freedSlotMode: state.mode, startCap: state.startCap,
     holders: [{ taskId: "task_example", key: "EXA-1", title: "Example card", reasons: ["lead"], origin: state.origin, ...(state.assigned ? { overLimitAssignedAt: state.assigned } : {}) }],
   }, refresh: async () => undefined }),
   useTasksRpc: () => ({ call: state.call }),
@@ -20,7 +21,7 @@ vi.mock("../shell/routes", () => ({ useTasksNavigation: () => ({ go: state.go })
 
 afterEach(() => {
   cleanup();
-  Object.assign(state, { auto: { enabled: false, min: null, max: null, slotsCut: 0, check: null }, limit: 5, overLimit: true, pending: 2, origin: null, assigned: undefined, unresolved: [], audit: [] });
+  Object.assign(state, { auto: { enabled: false, min: null, max: null, slotsCut: 0, check: null }, limit: 5, overLimit: true, pending: 2, origin: null, assigned: undefined, unresolved: [], audit: [], mode: "finish_first", startCap: { started: 6, cap: 10, datePaused: 0 } });
   vi.unstubAllEnvs();
   state.go.mockClear();
   state.call.mockClear();
@@ -69,6 +70,29 @@ it("shows only the count when the limit is off", () => {
   }
 });
 
+it("shows the started count, the freed-slot mode and the rule that gave each slot", async () => {
+  for (const [mode, started, hint] of [["finish_first", 12, "Order: Urgent → Last step → Started → New."], ["start_more", 14, "Order: Urgent → Started (oldest first) → New."]] as const) {
+    Object.assign(state, { mode, startCap: { started, cap: 14, datePaused: 5 }, origin: { path: "queue start", at: "2026-01-02T03:04:05.000Z", cause: "Last step: slot reserved (Finish first)" } });
+    render(<ActiveLimitMenu projectId="project_example" />);
+    fireEvent.click(screen.getByRole("button", { name: /Active cards:/ }));
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog.textContent).toContain(started < 14 ? "12 of 14 started (2× limit). 5 paused until a date not counted." : "14 of 14 started (2× limit): new starts wait until a card finishes; urgent still starts.");
+    expect(within(dialog).getByText("Last step")).toBeTruthy();
+    expect(within(dialog).getByTestId("freed-slot-hint").textContent).toBe(`${hint} New starts stop at 14 started (2× limit; urgent exempt).`);
+    const other = within(dialog).getByRole("tab", { name: mode === "finish_first" ? "Start more" : "Finish first" });
+    fireEvent.mouseDown(other, { button: 0, ctrlKey: false });
+    expect(state.call).toHaveBeenLastCalledWith("config.set", { projectId: "project_example", key: "freedSlotMode", value: mode === "finish_first" ? "start_more" : "finish_first" });
+    cleanup();
+  }
+});
+
+it("shows no started cap with the limit off", async () => {
+  Object.assign(state, { limit: null, overLimit: false, pending: 0, startCap: { started: 3, cap: null, datePaused: 0 } });
+  render(<ActiveLimitMenu projectId="project_example" />);
+  fireEvent.click(screen.getByRole("button", { name: /Active cards:/ }));
+  expect((await screen.findByRole("dialog")).textContent).not.toContain("started (2× limit");
+});
+
 it("shows where a held slot came from in both layouts", async () => {
   state.origin = { path: "turn started", at: "2026-01-02T03:04:05.000Z", cause: "a pause ended and the card took its slot back without a new admission" };
   for (const compact of [false, true]) {
@@ -79,7 +103,7 @@ it("shows where a held slot came from in both layouts", async () => {
     );
     fireEvent.click(screen.getByRole("button", { name: /Active cards:/ }));
     const dialog = await screen.findByRole("dialog");
-    expect(await within(dialog).findByText(/Slot taken: turn started/)).toBeTruthy();
+    expect(await within(dialog).findByText(/^turn started, /)).toBeTruthy();
     expect(within(dialog).queryByText("Path unknown")).toBeNull();
     cleanup();
   }

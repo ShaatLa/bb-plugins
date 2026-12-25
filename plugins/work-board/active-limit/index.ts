@@ -3,7 +3,7 @@ import type { TasksApiStore } from "../api";
 import { publishProjectsChanged, publishTasksChanged } from "../api";
 import { refusePluginWrite } from "../config/manager-settings";
 import { sweepStartQueues } from "../queue/start-queue";
-import { autoDispatchEnabled } from "../queue/auto-settings";
+import { autoDispatchEnabled, freedSlotMode } from "../queue/auto-settings";
 import { dispatchProject, sweepReturns } from "../queue/auto-dispatch";
 import { pruneReturns } from "../pause/returners";
 import { PolicyReadError, resolveMode } from "../schedule/policy";
@@ -17,6 +17,7 @@ import { computeOccupancy, readWorkFacts, type WorkFacts } from "./occupancy";
 import { TURN_EVENTS } from "./admission";
 import { isClosedIn } from "../db/status-sql";
 import { observeHolds } from "./origin";
+import { startCap } from "./started";
 import { searchAttentionMarker } from "../steer";
 import { AUTO_LIMIT_PATH, bindReservation, expireReservation, getAutoLimit, getLimit, lastOverLimitAssignments, listAudit, recordAudit, resolveUnknown, setOverage, slotMarker, writeLimit } from "./store";
 
@@ -136,6 +137,7 @@ export function activeLimitHandlers(bb: BbPluginApi, store: TasksApiStore) {
       const occupancy = computeOccupancy(db, projectId, facts, verified);
       const reservations = new Map(db.prepare<[string], { id: string; task_id: string; state: "reserved" | "unknown" }>("SELECT id, task_id, state FROM active_card_reservations WHERE project_id=? AND state IN ('reserved','unknown')").all(projectId).map((row) => [row.task_id, row] as const));
       const origins = observeHolds(db, projectId, occupancy.holders, occupancy.verified);
+      const capped = startCap(db, projectId, occupancy.holders);
       // History only: when a role was last assigned to the card above the limit in this tracker. It never gives a card a slot.
       const assigned = lastOverLimitAssignments(db, projectId, occupancy.holders.map((holder) => holder.taskId));
       const turnClaims = new Map(db.prepare<[string], { task_id: string; dispatch_key: string; claimed_at: string }>("SELECT task_id, dispatch_key, claimed_at FROM active_card_turn_claims WHERE project_id=?").all(projectId).map((row) => [row.task_id, { dispatchKey: row.dispatch_key, claimedAt: row.claimed_at }] as const));
@@ -146,6 +148,8 @@ export function activeLimitHandlers(bb: BbPluginApi, store: TasksApiStore) {
         gateAttempts: listUnresolvedGateAttempts(db, projectId).map((attempt) => ({ attemptId: attempt.attemptId, reservationId: attempt.reservationId, taskId: attempt.taskId, key: attempt.taskKey, state: attempt.state as "reserved" | "unknown" | "attachment_pending", slot: attempt.slot, threadId: attempt.threadId, pendingReason: attempt.pendingReason, createdAt: attempt.createdAt })),
         audit: listAudit(db, projectId, 20),
         auto: autoLimitView(db, projectId),
+        freedSlotMode: freedSlotMode(db, projectId),
+        startCap: { started: capped.started.size, cap: capped.cap, datePaused: capped.datePaused },
       };
     },
     /** The owner's write from the settings page or the top bar. */

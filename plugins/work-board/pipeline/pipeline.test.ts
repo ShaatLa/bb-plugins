@@ -283,6 +283,20 @@ describe("steps", () => {
   });
 });
 
+describe("an urgent planning launch", () => {
+  it("keeps its place in line while its own launch is admitted", async () => {
+    const f = await setup();
+    f.limit(1);
+    f.store.tasks.updateTask(f.task.id, { priority: "urgent" });
+    const other = f.card("Other", "todo");
+    f.store.tasks.updateTask(other.id, { priority: "urgent" });
+    await f.addLead(other, LEAD_A);
+    await f.tick();
+    // Spawn Gate admitted it into the one slot, although another urgent card waits below it.
+    expect(f.roles()).toEqual(["discovery"]);
+  });
+});
+
 describe("Ready for Dev", () => {
   it("freezes the approved plan, ends the sessions and starts the lead", async () => {
     const f = await setup();

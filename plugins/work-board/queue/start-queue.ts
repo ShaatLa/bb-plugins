@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
 import type { TasksApiStore } from "../api";
 import { projectHold, queueHoldText, readFactsIfLimited, startsOnlyAt, type QueueHold } from "../active-limit/admission";
-import type { WorkFacts } from "../active-limit/occupancy";
-import { recordAudit } from "../active-limit/store";
+import { computeOccupancy, type WorkFacts } from "../active-limit/occupancy";
+import { startCap } from "../active-limit/started";
+import { getLimit, recordAudit, START_QUEUE_PATH } from "../active-limit/store";
+import { dispatchOrder } from "../pause/returners";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { isDoneIn } from "../db/status-sql";
 import { createOnceNotices, liveManager, type NoticeRow } from "../notices/once";
@@ -46,7 +48,8 @@ export interface StartQueueCard {
 export const stayOf = (db: Database, taskId: string, owner: string = START_QUEUE): string | null =>
   db.prepare<[string, string], { change_id: string }>("SELECT change_id FROM task_queue_log WHERE task_id=? AND thread_id=? AND action='add' ORDER BY id DESC LIMIT 1").get(taskId, owner)?.change_id ?? null;
 
-export const startQueueCards = (db: Database, projectId: string): StartQueueCard[] => queueCards(db, projectId, START_QUEUE);
+/** The cards with no lead in dispatch order (urgent first, see `dispatchOrder`), so every choice of the head agrees; `position` stays the stored rank. */
+export const startQueueCards = (db: Database, projectId: string): StartQueueCard[] => dispatchOrder(db, projectId, queueCards(db, projectId, START_QUEUE), (card) => card.taskId);
 
 /** The cards of one destination in the project's order (the cards with no lead, or one lead's), with what blocks each; `position` is the project-wide rank. */
 export function queueCards(db: Database, projectId: string, owner: string): StartQueueCard[] {
@@ -65,11 +68,22 @@ export function queueCards(db: Database, projectId: string, owner: string): Star
 export const startQueueHead = (cards: readonly StartQueueCard[]) => cards.find((card) => !card.blockedBy.length && !card.startState);
 
 export type WaitingReason = "blocked" | "start_unresolved" | "behind_head" | "project_limit" | "capacity_full" | "capacity_unknown" | "no_manager" | "no_live_manager" | "ready" | "reminding" | "reminder_failed" | "reminded" | "reminder_unconfirmed" | "reminder_on_card" | "auto_start" | "auto_launching" | "auto_retry_wait" | "auto_refused" | "auto_reconcile" | "auto_manager_wait" | "auto_gate_wait" | "auto_skipped" | "delivery_held";
-export interface Waiting { reason: WaitingReason; detail: string; readAt?: string; blockers?: StartQueueCard["blockedBy"] }
+/** `cap`: the started cap holds the card, not the active limit. */
+export interface Waiting { reason: WaitingReason; detail: string; readAt?: string; blockers?: StartQueueCard["blockedBy"]; cap?: true }
 /** `atLimit`: a look ahead at that limit, where `ready` means a manual start would go through only under it. Reminders are not read: a sent one proves nothing about now. */
 export interface WaitingOptions { atLimit?: number }
 function blockedWaiting(blockers: StartQueueCard["blockedBy"]): Waiting {
   return { reason: "blocked", detail: `blocked by ${blockers.map((blocker) => `${blocker.key} (${blocker.status})`).join(", ")}`, blockers };
+}
+
+const limitWaiting = (hold: QueueHold): Waiting => ({ reason: "project_limit", detail: queueHoldText(hold), ...(hold.cap ? { cap: true as const } : {}) });
+
+/** The line of each card the started cap holds back, from one count of the project; none with the limit off. */
+function capLines(db: Database, projectId: string, host: Host): (taskId: string) => Waiting | undefined {
+  if (getLimit(db, projectId).limit === null) return () => undefined;
+  const { cap, started, datePaused, capped } = startCap(db, projectId, computeOccupancy(db, projectId, host.facts, host.verified).holders);
+  const readAt = new Date().toISOString();
+  return (taskId) => (capped(taskId) ? { ...limitWaiting({ occupied: started.size, limit: cap!, cap: { datePaused } }), readAt } : undefined);
 }
 
 function unresolvedWaiting(card: StartQueueCard): Waiting {
@@ -128,9 +142,13 @@ export async function startQueueWaiting(bb: BbPluginApi, projectId: string, stor
       }
     }
     const head = startQueueHead(cards);
+    const hostFacts = await hostOf(bb, store, projectId);
+    const capped = capLines(db, projectId, hostFacts);
     for (const card of cards) {
       if (result.has(card.taskId)) continue;
-      if (card.blockedBy.length) result.set(card.taskId, blockedWaiting(card.blockedBy));
+      const atCap = card.blockedBy.length || card.startState ? undefined : capped(card.taskId);
+      if (atCap) result.set(card.taskId, atCap);
+      else if (card.blockedBy.length) result.set(card.taskId, blockedWaiting(card.blockedBy));
       else if (card.startState) result.set(card.taskId, unresolvedWaiting(card));
       else if (head && card.taskId !== head.taskId) result.set(card.taskId, { reason: "behind_head", detail: `waiting behind ${head.key}` });
     }
@@ -152,10 +170,9 @@ export async function startQueueWaiting(bb: BbPluginApi, projectId: string, stor
     }
     // The project's active-card limit comes before the machine's thread capacity: they are different limits, and the head that needs a new slot waits for the project first,
     // reminded or not.
-    const hostFacts = await hostOf(bb, store, projectId);
     const projectLimit = projectHold(db, head.taskId, hostFacts.facts, hostFacts.verified, options.atLimit);
     if (projectLimit) {
-      if (proof.current() && stillQueued()) result.set(head.taskId, { reason: "project_limit", detail: queueHoldText(projectLimit), readAt: new Date().toISOString() });
+      if (proof.current() && stillQueued()) result.set(head.taskId, { ...limitWaiting(projectLimit), readAt: new Date().toISOString() });
       return result;
     }
     const capacity = await hostCapacity(bb, projectId);
@@ -183,6 +200,8 @@ export async function startQueueWaiting(bb: BbPluginApi, projectId: string, stor
   const nowMs = Date.now();
   let head: StartQueueCard | undefined;
   const candidateProofs = new Map<string, Extract<Awaited<ReturnType<typeof inspectStartEligibility>>, { kind: "waiting" }>>();
+  const hostFacts = await hostOf(bb, store, projectId);
+  const capped = capLines(db, projectId, hostFacts);
   for (const card of cards) {
     const skip = unassignedCandidateSkip(db, card.taskId, { nowMs });
     if (skip) {
@@ -195,6 +214,9 @@ export async function startQueueWaiting(bb: BbPluginApi, projectId: string, stor
       else if (hold?.kind === "reconcile") result.set(card.taskId, { reason: "auto_reconcile", detail: hold.detail });
       continue;
     }
+    // A capped card is never the head: the dispatcher passes it over.
+    const atCap = capped(card.taskId);
+    if (atCap) { result.set(card.taskId, atCap); continue; }
     if (!head) {
       const hold = unassignedHeadHold(db, card.taskId, card.stayId, nowMs);
       if (hold) {
@@ -231,10 +253,9 @@ export async function startQueueWaiting(bb: BbPluginApi, projectId: string, stor
     return result;
   }
 
-  const hostFacts = await hostOf(bb, store, projectId);
   const projectLimit = projectHold(db, head.taskId, hostFacts.facts, hostFacts.verified, options.atLimit);
   if (projectLimit) {
-    if (proof.current() && stillQueued()) result.set(head.taskId, { reason: "project_limit", detail: queueHoldText(projectLimit), readAt: new Date().toISOString() });
+    if (proof.current() && stillQueued()) result.set(head.taskId, { ...limitWaiting(projectLimit), readAt: new Date().toISOString() });
     return result;
   }
 
@@ -322,13 +343,13 @@ export async function executorQueueWaiting(bb: BbPluginApi, projectId: string, s
     if (autoDispatchEnabled(db, projectId) && store) {
       const block = autoCardBlock(db, head.taskId);
       const limited = block ? null : projectHold(db, head.taskId, host.facts, host.verified, options.atLimit);
-      if (limited) result.set(head.taskId, { reason: "project_limit", detail: queueHoldText(limited) });
+      if (limited) result.set(head.taskId, limitWaiting(limited));
       else if (!block) result.set(head.taskId, { reason: "auto_start", detail: "starts automatically when a slot is free and the lead has no other active card" });
       else result.set(head.taskId, { reason: "ready", detail: block });
       continue;
     }
     const projectLimit = projectHold(db, head.taskId, host.facts, host.verified, options.atLimit);
-    if (projectLimit) { result.set(head.taskId, { reason: "project_limit", detail: queueHoldText(projectLimit) }); continue; }
+    if (projectLimit) { result.set(head.taskId, limitWaiting(projectLimit)); continue; }
     if (options.atLimit !== undefined) {
       if (await canStartByHand(bb, projectId, head.taskId, threadId) && startsOnlyAt(db, head.taskId, host.facts, host.verified, options.atLimit)) result.set(head.taskId, { reason: "ready", detail: "ready" });
       continue;
@@ -452,14 +473,15 @@ function claimReminder(db: Database, projectId: string, card: StartQueueCard, ki
   })();
 }
 
-/** An automated hold at the project's limit is written once while its cause stays the same. */
-function recordHeld(db: Database, projectId: string, card: StartQueueCard, hold: QueueHold): void {
-  recordAudit(db, { projectId, taskId: card.taskId, taskKey: card.key, path: "start queue", actor: "Work Board", outcome: "held", occupancy: hold.occupied, limit: hold.limit, cause: `${queueHoldText(hold)}; the reminder waits for a free slot`, dedupe: hold.unproven ? `proof:${hold.limit}:${hold.occupied}` : `${hold.limit}` });
+/** An automated hold at the project's limit or started cap is written once while its cause stays the same. */
+export function recordHeld(db: Database, projectId: string, card: Pick<StartQueueCard, "taskId" | "key">, hold: QueueHold): void {
+  const cause = hold.cap ? `started cap reached: ${hold.occupied} of ${hold.limit} started (2× limit; ${hold.cap.datePaused} on date pause excluded); urgent exempt` : `${queueHoldText(hold)}; the reminder waits for a free slot`;
+  recordAudit(db, { projectId, taskId: card.taskId, taskKey: card.key, path: START_QUEUE_PATH, actor: "Work Board", outcome: "held", occupancy: hold.occupied, limit: hold.limit, cause, dedupe: hold.cap ? `cap:${hold.limit}` : hold.unproven ? `proof:${hold.limit}:${hold.occupied}` : `${hold.limit}` });
 }
 /** The first reminder after a hold is the automatic resume. */
 function recordResumed(db: Database, projectId: string, card: StartQueueCard): void {
   const last = db.prepare<[string], { outcome: string }>("SELECT outcome FROM active_card_audit WHERE task_id=? ORDER BY id DESC LIMIT 1").get(card.taskId);
-  if (last?.outcome === "held") recordAudit(db, { projectId, taskId: card.taskId, taskKey: card.key, path: "start queue", actor: "Work Board", outcome: "resumed", occupancy: null, limit: null, cause: "a slot freed: the queue head is reminded" });
+  if (last?.outcome === "held") recordAudit(db, { projectId, taskId: card.taskId, taskKey: card.key, path: START_QUEUE_PATH, actor: "Work Board", outcome: "resumed", occupancy: null, limit: null, cause: "a slot freed: the queue head is reminded" });
 }
 
 /** The card that left the first place among the lead's cards just before this card's stay, when it reached review or was closed: it is why the card can start now. */

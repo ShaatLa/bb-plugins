@@ -1092,6 +1092,8 @@ it("asks before Done closes the editor over an unadded status, and keeps the row
 // State lines report or ask for something; every other muted text under a control is a short hint, the rest sits behind its ⓘ button.
 const STATE_LINES = [/^Without an approved plan a task stays in:/, /^Work Board could not confirm/, /^Enter the new rule's pattern/, /^Settings changed elsewhere/, /^Could not find a GitHub repository/, /^The Oracle gets a copy of each decision question\./];
 const HINT_WORDS = 12;
+// The wording the owner approved on the screen mockup.
+const APPROVED_HINTS = ["Cap how many cards hold a slot at once, and choose which card gets the next free slot."];
 
 it("keeps every visible settings hint to one short line; the explanations sit behind the ⓘ buttons", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
@@ -1108,7 +1110,7 @@ it("keeps every visible settings hint to one short line; the explanations sit be
       .map((node) => (node.textContent ?? "").trim().replace(/\s+/g, " "))
       .filter((text) => text && !STATE_LINES.some((state) => state.test(text)));
     expect(hints.length).toBeGreaterThan(20);
-    expect(hints.filter((text) => text.split(" ").length > HINT_WORDS)).toEqual([]);
+    expect(hints.filter((text) => text.split(" ").length > HINT_WORDS && !APPROVED_HINTS.includes(text))).toEqual([]);
     // Every card's explanation is reachable: the ⓘ buttons exist and carry their subject.
     const infos = settings.getAllByRole("button", { name: /^About / }).map((node) => node.getAttribute("aria-label"));
     expect(infos.length).toBeGreaterThan(15);

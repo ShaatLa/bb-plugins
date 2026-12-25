@@ -10,6 +10,7 @@ import { noteResume, noteReturned, resumeHold, type ReturnVerdict } from "../act
 import { resumedBody } from "./auto-comments";
 import { getLimit, recordAudit } from "../active-limit/store";
 import { computeOccupancy, type OccupancyOptions, type WorkFacts } from "../active-limit/occupancy";
+import { slotRuling } from "../active-limit/started";
 import { forgetReturn, recordReturn, returnReason, type ReturnKind } from "./returners";
 import { pauseReason } from "./reason";
 import { createGitSyncStore } from "../git-sync/store";
@@ -46,18 +47,21 @@ function endReturnWaits(db: Database, taskId: string, task: { project_id: string
   db.prepare<[string]>("DELETE FROM task_pause_resume_requests WHERE task_id=?").run(taskId);
   if (!(request?.diagnostic || (request?.held_message && returned)) || reason === "status_change" || reason === "replaced") return;
   const last = db.prepare<[string], { outcome: string }>("SELECT outcome FROM active_card_audit WHERE task_id=? ORDER BY id DESC LIMIT 1").get(taskId);
-  if (last?.outcome !== "resumed") recordAudit(db, { projectId: task.project_id, taskId, taskKey: task.key, path: "resume", actor, outcome: "resumed", occupancy: null, limit: getLimit(db, task.project_id).limit, cause: "a slot freed: the requested resume went through" });
+  if (last?.outcome !== "resumed") recordAudit(db, { projectId: task.project_id, taskId, taskKey: task.key, path: "resume", actor, outcome: "resumed", occupancy: null, limit: getLimit(db, task.project_id).limit, cause: slotRuling(db, task.project_id, taskId)("a slot freed: the requested resume went through") });
+}
+/** Whether ending `rows` gives the card a slot it lacks under `before`: no other pause keeps it, and the project has a limit. */
+function slotAfter(db: Database, taskId: string, projectId: string, rows: readonly PauseRow[], before: OccupancyOptions, host?: { facts?: WorkFacts; verified?: boolean }): boolean {
+  const ending = new Set(rows.map(row => row.id));
+  if (db.prepare<[string, string], { id: string }>(`SELECT id FROM task_pauses x WHERE x.task_id=? AND x.applied=1 AND ${livePauseSql("x")} AND x.signal<>'held'`).all(taskId, new Date().toISOString()).some(row => !ending.has(row.id))) return false;
+  if (getLimit(db, projectId).limit === null) return false;
+  const holds = (options: OccupancyOptions) => computeOccupancy(db, projectId, host?.facts, host?.verified, Date.now(), options).holders.some(holder => holder.taskId === taskId);
+  return !holds(before) && holds({ resumed: new Set([taskId]) });
 }
 /** Why a card that ends `rows` comes back from the return line into a new slot, or null: it did not wait in that line, stays paused, or holds its slot already. */
 function returnedFrom(db: Database, taskId: string, projectId: string, rows: readonly PauseRow[], host?: { facts?: WorkFacts; verified?: boolean }): ReturnKind | null {
-  const now = new Date().toISOString();
-  const ending = new Set(rows.map(row => row.id));
-  if (db.prepare<[string, string], { id: string }>(`SELECT id FROM task_pauses x WHERE x.task_id=? AND x.applied=1 AND ${livePauseSql("x")} AND x.signal<>'held'`).all(taskId, now).some(row => !ending.has(row.id))) return null;
   const request = db.prepare<[string], { requested_at: string }>("SELECT requested_at FROM task_pause_resume_requests WHERE task_id=?").get(taskId);
-  const reason = returnReason(request?.requested_at, rows.filter(row => row.applied && row.signal !== "held").map(row => ({ ...row, cleared_at: row.cleared_at ?? null })), now, () => true);
-  if (!reason || getLimit(db, projectId).limit === null) return null;
-  const holds = (options: OccupancyOptions) => computeOccupancy(db, projectId, host?.facts, host?.verified, Date.now(), options).holders.some(holder => holder.taskId === taskId);
-  return !holds({ paused: new Set([taskId]) }) && holds({ resumed: new Set([taskId]) }) ? reason.kind : null;
+  const reason = returnReason(request?.requested_at, rows.filter(row => row.applied && row.signal !== "held").map(row => ({ ...row, cleared_at: row.cleared_at ?? null })), new Date().toISOString(), () => true);
+  return reason && slotAfter(db, taskId, projectId, rows, { paused: new Set([taskId]) }, host) ? reason.kind : null;
 }
 /**
  * The pause sweeps end one row at a time, while a card's place in line is the earliest of its ready rows. With another row that is past its deadline or cleared, ending these alone could
@@ -101,11 +105,17 @@ export function endPauses(db: Database, taskId: string, reason: PauseEndReason, 
   }
   // One trail entry for one return: a takeover that was held and now goes through is written once, by the return, not again as a resume.
   const returned = rows.some(row => row.applied && row.signal !== "held") && noteReturned(db, taskId, rows.map(row => row.id), reason, actor, note);
-  if (reason !== "resume" && !returned) noteResume(db, taskId, null);
   const task = context(db, taskId);
   const at = new Date().toISOString();
+  const leaves = reason === "status_change" || reason === "replaced";
   // Read while the pause rows and the request still say why the card waited.
-  const back = reason === "status_change" || reason === "replaced" ? null : judged ? judged.back : returnedFrom(db, taskId, task.project_id, rows, host);
+  const back = leaves ? null : judged ? judged.back : returnedFrom(db, taskId, task.project_id, rows, host);
+  // A resume into a free slot has no line to come from and takes a new slot all the same; a background pause may have kept it. The count is read only where the line does not
+  // already say so. `noteReturned` has written the ends that bypass admission.
+  if (!returned && !leaves && rows.some(row => row.applied && row.signal !== "held")) {
+    const kept = rows.some(row => row.signal === "background");
+    noteResume(db, taskId, null, (!kept && back !== null) || ((kept || !judged) && slotAfter(db, taskId, task.project_id, rows, {}, host)));
+  }
   const threads = db.prepare<[string, string], { thread_id: string }>("SELECT thread_id FROM task_threads WHERE task_id=? AND thread_id<>? AND live_status NOT IN ('completed','failed')").all(taskId, actor).map(row => row.thread_id);
   for (const row of rows) {
     const { reason: why, actor: by } = filter?.each?.get(row.id) ?? { reason, actor };

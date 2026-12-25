@@ -2,18 +2,19 @@ import { randomUUID } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
 import { publishTasksChanged } from "../api";
-import { OccupancyProofRefusal, ProjectLimitRefusal, cardWorkLinkSql, precheckGateStart, queueAdmission, startsOnlyAt } from "../active-limit/admission";
+import { OccupancyProofRefusal, ProjectLimitRefusal, cardWorkLinkSql, precheckGateStart, projectHold, queueAdmission, startsOnlyAt } from "../active-limit/admission";
+import { startCap, type StartCap } from "../active-limit/started";
 import { getAttemptByLaunch, isUnresolved, openGateAttemptOf } from "../active-limit/gate-store";
 import { computeOccupancy, readWorkFacts, type WorkFacts } from "../active-limit/occupancy";
 import { getLimit, openReservationOf } from "../active-limit/store";
 import { lifecycleRevision } from "../activity/lifecycle-revision";
 import { callStartV2, isDefiniteRefusal, isRetryableRefusal, reasonCodeOf } from "../schedule/policy";
 import { startArgsSetting } from "../schedule/service";
-import { activeStart, bindAutoChild, claimAutoUnassignedStart, getStartByLaunchId, latestAutoUnassignedForStay, recordOutcome } from "../schedule/store";
+import { activeStart, bindAutoChild, cardFacts, claimAutoUnassignedStart, getStartByLaunchId, latestAutoUnassignedForStay, recordOutcome } from "../schedule/store";
 import { nextStep } from "../pipeline/state";
 import { errorMessage } from "../shared/errors";
 import { returnPass } from "../pause/return-pass";
-import { hasReturns, returnProjects, unreadClears } from "../pause/returners";
+import { boosted, clearUnready, dispatchOrder, hasReturns, markUnready, returnProjects, unreadClears } from "../pause/returners";
 import { SessionEnvironmentGoneError, assertSessionDeliverable } from "../steer";
 import { autoDispatchEnabled } from "./auto-settings";
 import { AUTO_UNASSIGNED_RETRY_MS, autoCardBlock, hasCurrentLead, unassignedCandidateSkip, unassignedHeadHold } from "./auto-eligibility";
@@ -22,6 +23,7 @@ import { invalidateHostCapacity } from "./capacity";
 import { AutoSelectionChanged, UNREAD_CLEARS, startQueuedCard, type AutoStart } from "./executor-start";
 import { leadDeliveryHeld, unsettledQueueDelivery } from "./queue-starts";
 import { inspectStartEligibility } from "./start-eligibility";
+import { recordHeld } from "./start-queue";
 import { currentStay, managerOf, projectRows, START_QUEUE } from "./store";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
@@ -92,15 +94,28 @@ type UnassignedFlight = { taskId: string; stay: string | null; finished: boolean
 async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: string, skipped: Set<string>, flight?: UnassignedFlight, probeLimit?: number): Promise<Outcome> {
   const db = bb.storage.database();
   if (!autoDispatchEnabled(db, projectId)) return "none";
-  const rows = projectRows(db, projectId);
-  if (!rows.length) return "none";
+  const ranked = projectRows(db, projectId);
+  if (!ranked.length) return "none";
   const revision = queueRevision(db, projectId);
-  const before: Seen[] = rows.map((row) => ({ taskId: row.task_id, threadId: row.thread_id, stay: currentStay(db, row.task_id)?.stay ?? null }));
+  // Each lead's front card is its first by stored rank; the pass then takes the rows in dispatch order.
   const fronts = new Map<string, string>();
-  for (const row of rows) if (!fronts.has(row.thread_id)) fronts.set(row.thread_id, row.task_id);
+  for (const row of ranked) if (!fronts.has(row.thread_id)) fronts.set(row.thread_id, row.task_id);
+  const rows = dispatchOrder(db, projectId, ranked, (row) => row.task_id);
+  const before: Seen[] = rows.map((row) => ({ taskId: row.task_id, threadId: row.thread_id, stay: currentStay(db, row.task_id)?.stay ?? null }));
   const limit = probeLimit ?? getLimit(db, projectId).limit;
   const lookAhead = probeLimit === undefined ? {} : { atLimit: probeLimit };
   let host = await readWorkFacts(bb, store, projectId);
+  // One count for every row's cap check; read again whenever the skips above are judged again.
+  let cap: StartCap | undefined;
+  const capped = (taskId: string) => limit !== null && (cap ??= startCap(db, projectId, computeOccupancy(db, projectId, host.facts, host.verified).holders)).capped(taskId);
+  /** An urgent card this pass cannot start for its own reason gives up the urgent place: the round runs again with the card at its rank. */
+  const givesUp = (taskId: string): boolean => {
+    if (probeLimit !== undefined || !boosted(db, projectId, taskId)) return false;
+    markUnready(db, projectId, taskId);
+    const entry = running.get(bb)?.get(projectId);
+    if (entry) { entry.dirty = true; entry.wake?.(); }
+    return true;
+  };
 
   const reachable = new Map<string, "yes" | "no" | "unknown">();
   const live = async (threadId: string): Promise<"yes" | "no" | "unknown"> => {
@@ -148,9 +163,10 @@ async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: 
     hostId: string;
     planning: ReturnType<typeof planningStep>;
   };
+  // `unready`: the reason is the card's own, not the limit or another claim.
   type Verdict =
-    | { kind: "skip"; why: string; valid: () => boolean }
-    | { kind: "stop" }
+    | { kind: "skip"; why: string; valid: () => boolean; unready?: true }
+    | { kind: "stop"; unready?: true }
     | LeadCandidate
     | UnassignedCandidate;
   const always = () => true;
@@ -158,18 +174,19 @@ async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: 
   const judgeLead = async (row: { task_id: string; thread_id: string }): Promise<Verdict> => {
     const block = autoCardBlock(db, row.task_id);
     if (block) return { kind: "skip", why: `block:${block}`, valid: always };
+    if (capped(row.task_id)) return { kind: "skip", why: "started-cap", valid: always };
     const proof = await inspectStartEligibility(bb, row.task_id);
-    if (proof.kind === "unknown") return { kind: "stop" };
-    if (proof.kind !== "waiting") return { kind: "skip", why: "proof", valid: proof.current };
-    if (!proof.current()) return { kind: "skip", why: "proof", valid: always };
+    if (proof.kind === "unknown") return { kind: "stop", unready: true };
+    if (proof.kind !== "waiting") return { kind: "skip", why: "proof", valid: proof.current, unready: true };
+    if (!proof.current()) return { kind: "skip", why: "proof", valid: always, unready: true };
     if (fronts.get(row.thread_id) !== row.task_id) return { kind: "skip", why: "not-front", valid: always };
     const revision = lifecycleRevision(bb, row.thread_id);
     const reachability = await live(row.thread_id);
-    if (reachability === "unknown") return { kind: "stop" };
-    if (reachability === "no") return { kind: "skip", why: "lead-gone", valid: () => lifecycleRevision(bb, row.thread_id) === revision };
+    if (reachability === "unknown") return { kind: "stop", unready: true };
+    if (reachability === "no") return { kind: "skip", why: "lead-gone", valid: () => lifecycleRevision(bb, row.thread_id) === revision, unready: true };
     const state = leadState(db, projectId, row.thread_id, row.task_id, host);
-    if (state === "unproven") return limit === null && !host.verified ? { kind: "skip", why: "lead-unproven", valid: always } : { kind: "stop" };
-    if (state !== "free") return { kind: "skip", why: "lead-busy", valid: always };
+    if (state === "unproven") return limit === null && !host.verified ? { kind: "skip", why: "lead-unproven", valid: always, unready: true } : { kind: "stop", unready: true };
+    if (state !== "free") return { kind: "skip", why: "lead-busy", valid: always, unready: true };
     return { kind: "lead", proof };
   };
 
@@ -178,6 +195,8 @@ async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: 
     const skip = unassignedCandidateSkip(db, row.task_id, { nowMs });
     if (skip) return { kind: "skip", why: `unassigned-skip:${skip}`, valid: always };
     if (behindHead) return { kind: "skip", why: "unassigned-behind-head", valid: always };
+    // Not an `unassigned-wait:`: a capped card is never the head.
+    if (capped(row.task_id)) return { kind: "skip", why: "started-cap", valid: always };
     if (flight && !flight.finished && flight.taskId === row.task_id) return { kind: "skip", why: "unassigned-wait:in-flight", valid: () => !flight.finished };
     const stay = currentStay(db, row.task_id)?.stay ?? null;
     const hold = unassignedHeadHold(db, row.task_id, stay, nowMs);
@@ -189,10 +208,10 @@ async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: 
     }
     const proof = await inspectStartEligibility(bb, row.task_id);
     if (proof.kind === "started") {
-      return { kind: "skip", why: `unassigned-started:${proof.cause}`, valid: proof.current };
+      return { kind: "skip", why: `unassigned-started:${proof.cause}`, valid: proof.current, unready: true };
     }
     if (proof.kind === "unknown" || !proof.current()) {
-      return { kind: "skip", why: "unassigned-wait:eligibility-unknown", valid: always };
+      return { kind: "skip", why: "unassigned-wait:eligibility-unknown", valid: always, unready: true };
     }
     if (limit !== null) {
       const admission = queueAdmission(db, row.task_id, host.facts, host.verified, lookAhead);
@@ -208,15 +227,16 @@ async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: 
       return {
         kind: "skip",
         why: `unassigned-wait:manager:${manager.reason}`,
+        unready: true,
         valid: () => managerOf(db, projectId) === expectedManager && (!expectedManager || lifecycleRevision(bb, expectedManager) === rev),
       };
     }
     const planning = planningStep(db, row.task_id);
     const argsResult = prepareUnassignedBuilderArgs(db, projectId, db.prepare<[string], { key: string }>("SELECT p.prefix || '-' || t.number AS key FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=?").get(row.task_id)!.key, planning?.step);
-    if (!argsResult.ok) return { kind: "skip", why: `unassigned-wait:args:${argsResult.reason}`, valid: always };
+    if (!argsResult.ok) return { kind: "skip", why: `unassigned-wait:args:${argsResult.reason}`, valid: always, unready: true };
     const placement = await resolveAutoPlacement(bb, db, projectId, { fresh: true, nowMs });
     if (placement.kind !== "ready") {
-      return { kind: "skip", why: `unassigned-wait:${placement.kind}:${"reason" in placement ? placement.reason : "full"}`, valid: always };
+      return { kind: "skip", why: `unassigned-wait:${placement.kind}:${"reason" in placement ? placement.reason : "full"}`, valid: always, unready: true };
     }
     return { kind: "unassigned", proof, manager: manager.manager, args: argsResult.args, bbProjectId: placement.bbProjectId, hostId: placement.hostId, planning };
   };
@@ -224,6 +244,7 @@ async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: 
   /** Re-reads every higher-ranked skip from the host with nothing cached; a change means we rescan. */
   const revalidateHigher = async (above: readonly Skipped[]): Promise<{ reason: string; stop: boolean } | null> => {
     reachable.clear();
+    cap = undefined;
     for (const entry of above) {
       const verdict = entry.threadId === START_QUEUE
         ? await judgeUnassigned({ task_id: entry.taskId, thread_id: entry.threadId }, entry.behindHead)
@@ -235,7 +256,7 @@ async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: 
     return null;
   };
 
-  let seenUnassignedHead = false;
+  let seenUnassignedHead = false, capRecorded = false;
   for (const [index, row] of rows.entries()) {
     if (queueRevision(db, projectId) !== revision) return "retry";
     const isUnassigned = row.thread_id === START_QUEUE;
@@ -248,8 +269,15 @@ async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: 
       continue;
     }
     const verdict = isUnassigned ? await judgeUnassigned(row, behindHead) : await judgeLead(row);
+    if ((verdict.kind === "stop" || verdict.kind === "skip") && verdict.unready && givesUp(row.task_id)) return "none";
     if (verdict.kind === "stop") return "none";
     if (verdict.kind === "skip") {
+      // The first card the cap holds back is written down, once while the cap stays the same.
+      if (verdict.why === "started-cap" && !capRecorded && probeLimit === undefined) {
+        capRecorded = true;
+        const hold = projectHold(db, row.task_id, host.facts, host.verified);
+        if (hold?.cap) recordHeld(db, projectId, { taskId: row.task_id, key: cardFacts(db, row.task_id)!.key }, hold);
+      }
       if (isUnassigned && !behindHead && verdict.why.startsWith("unassigned-wait:")) seenUnassignedHead = true;
       higher.push({ taskId: row.task_id, threadId: row.thread_id, behindHead, evidence: skipEvidence(row, behindHead), why: verdict.why, valid: verdict.valid });
       continue;
@@ -292,6 +320,7 @@ async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: 
       };
       if (limit !== null) {
         const admission = queueAdmission(db, row.task_id, host.facts, host.verified);
+        if (admission.kind === "started_cap") return "retry";
         if (admission.kind === "full" || admission.kind === "unproven" || reservedForHigherFlight()) return "none";
       }
       const recheck = (): string | null => {
@@ -313,7 +342,7 @@ async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: 
         if (error instanceof ProjectLimitRefusal || error instanceof OccupancyProofRefusal) return "none";
         bb.log.warn(`Automatic start of ${row.task_id} was not made: ${errorMessage(error)}`);
         skipped.add(row.task_id);
-        return "retry";
+        return givesUp(row.task_id) ? "none" : "retry";
       }
     }
 
@@ -350,14 +379,18 @@ async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: 
           }
           if (limit !== null) {
             if (unreadClears(db, projectId)) throw new AutoSelectionChanged(UNREAD_CLEARS, true);
-            precheckGateStart(db, { taskId: row.task_id, facts: host.facts, verified: host.verified });
-            if (queueAdmission(db, row.task_id, host.facts, host.verified).kind === "full") throw new AutoSelectionChanged("a paused card is coming back into the free slot", true);
+            const admission = queueAdmission(db, row.task_id, host.facts, host.verified);
+            if (admission.kind === "started_cap") throw new AutoSelectionChanged("the project's started-card cap is reached");
+            if (admission.kind === "full" && admission.returning.length) throw new AutoSelectionChanged("a paused card is coming back into the free slot", true);
+            precheckGateStart(db, { taskId: row.task_id, facts: host.facts, verified: host.verified, queue: admission.queue });
           }
           return claimAutoUnassignedStart(db, {
             taskId: row.task_id, args: freshArgs.args, setter: AUTO_ACTOR, parentThreadId: manager.manager, launchId, stay, step: verdict.planning?.step ?? null,
           });
         });
         publishTasksChanged(bb, row.task_id, projectId);
+        // Read before any refusal is recorded: the refusal itself takes the urgent place away.
+        const urgentPlace = boosted(db, projectId, row.task_id, launchId);
 
         const retryAtIso = () => new Date(Date.now() + AUTO_UNASSIGNED_RETRY_MS).toISOString();
         try {
@@ -427,6 +460,9 @@ async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: 
           }
           return "retry";
         } finally {
+          // A refused urgent launch leaves the line at once: another round of this dispatch gives the slot it was keeping to the next return.
+          const entry = running.get(bb)?.get(projectId);
+          if (urgentPlace && entry && getStartByLaunchId(db, launchId)?.state === "refused") { entry.dirty = true; entry.wake?.(); }
           publishTasksChanged(bb, claimed.taskId, projectId);
         }
       });
@@ -435,7 +471,7 @@ async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: 
       if (error instanceof ProjectLimitRefusal || error instanceof OccupancyProofRefusal) return "retry";
       bb.log.warn(`Automatic unassigned start of ${row.task_id} was not made: ${errorMessage(error)}`);
       skipped.add(row.task_id);
-      return "retry";
+      return givesUp(row.task_id) ? "none" : "retry";
     }
     };
     const inFlight: UnassignedFlight = { taskId: row.task_id, stay, finished: false };
@@ -484,6 +520,8 @@ type Running = { dirty: boolean; promise: Promise<void>; wake?: () => void };
 const running = new WeakMap<BbPluginApi, Map<string, Running>>();
 
 export function dispatchProject(bb: BbPluginApi, store: TasksApiStore, projectId: string): Promise<void> {
+  // Each call gives an urgent card the first try at a freed slot again.
+  clearUnready(bb.storage.database(), projectId);
   const byProject = running.get(bb) ?? running.set(bb, new Map()).get(bb)!;
   const existing = byProject.get(projectId);
   if (existing) { existing.dirty = true; existing.wake?.(); return existing.promise; }

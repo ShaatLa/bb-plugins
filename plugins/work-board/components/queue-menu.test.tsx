@@ -22,7 +22,7 @@ it("separates skipped cards and numbers eligible cards in queue order", async ()
     { ...entry(5, 5, null), waiting: { reason: "behind_head", detail: "waiting behind EXA-4" } },
   ];
   render(<QueueMenu projectId="proj_example" />);
-  fireEvent.pointerDown(screen.getByRole("button", { name: /Queue: next EXA-4/ }), { button: 0, ctrlKey: false });
+  fireEvent.pointerDown(screen.getByRole("button", { name: "Queue: nothing to start, 5 waiting" }), { button: 0, ctrlKey: false });
   const ready = await screen.findByRole("region", { name: "Ready to start" });
   const waiting = screen.getByRole("region", { name: "Waiting" });
   expect(within(ready).getAllByRole("menuitem").map((item) => item.textContent)).toEqual([expect.stringContaining("EXA-4"), expect.stringContaining("EXA-5")]);
@@ -40,7 +40,7 @@ it("separates skipped cards and numbers eligible cards in queue order", async ()
 it("does not show a behind-head reason for the first ready unassigned card", async () => {
   state.queues = [{ ...entry(1), waiting: { reason: "auto_skipped", detail: "the card is paused" } }, { ...entry(2), waiting: { reason: "behind_head", detail: "waiting behind EXA-1" } }];
   render(<QueueMenu projectId="proj_example" />);
-  fireEvent.pointerDown(screen.getByRole("button", { name: /Queue: next EXA-2/ }), { button: 0, ctrlKey: false });
+  fireEvent.pointerDown(screen.getByRole("button", { name: "Queue: nothing to start, 2 waiting" }), { button: 0, ctrlKey: false });
   expect(await screen.findByRole("region", { name: "Ready to start" })).toBeTruthy();
   expect(screen.queryByText(/waiting behind/)).toBeNull();
 });
@@ -49,6 +49,11 @@ it("shows nothing to start and the waiting count", async () => {
   render(<QueueMenu projectId="proj_example" />);
   fireEvent.pointerDown(screen.getByRole("button", { name: "Queue: nothing to start, 1 waiting" }), { button: 0, ctrlKey: false });
   expect(await screen.findByText(/Every card waits/)).toBeTruthy();
+});
+it.each(["auto_refused", "auto_retry_wait"])("names no next card when the only card is held (%s)", (reason) => {
+  state.queues = [{ ...entry(1), waiting: { reason, detail: "automatic start refused: example" } }];
+  render(<QueueMenu projectId="proj_example" />);
+  expect(screen.getByRole("button", { name: "Queue: nothing to start, 1 waiting" })).toBeTruthy();
 });
 it("keeps the waiting count truncatable and the ready count separate while exposing the full queue description", () => {
   state.queues = Array.from({ length: 5 }, (_, i) => ({ ...entry(i + 1), waiting: { reason: "auto_skipped", detail: "the card is paused" } }));
@@ -71,10 +76,24 @@ it("shows an empty queue without a waiting count", async () => {
   expect(await screen.findByText("Queue is empty")).toBeTruthy();
 });
 it("formats the first limit reason", async () => {
-  state.queues = [{ ...entry(2, 2, null), waiting: { reason: "project_limit", detail: "project active-card limit: 7 of 7 slots in use" } }];
+  state.queues = [{ ...entry(2, 2, null), next: true, waiting: { reason: "project_limit", detail: "project active-card limit: 7 of 7 slots in use" } }];
   render(<QueueMenu projectId="proj_example" />);
   fireEvent.pointerDown(screen.getByRole("button", { name: /Queue: next EXA-2/ }), { button: 0, ctrlKey: false });
   expect(await screen.findByText("Next. Waits for a free place: 7 of 7 taken")).toBeTruthy();
+});
+it("tags urgent cards, names the next one in the trigger and keeps a capped card among the waiting", async () => {
+  const capped = { reason: "project_limit", cap: true, detail: "project started-card cap: 14 of 14 started (2× limit; 5 on date pause not counted)" };
+  const full = { reason: "project_limit", detail: "project active-card limit: 7 of 7 slots in use" };
+  state.queues = [{ ...entry(1, 1, null), waiting: capped }, { ...entry(2, 2, null), waiting: { reason: "behind_head", detail: "waiting behind EXA-3" } }, { ...entry(3, 3, null), urgent: true, next: true, waiting: { ...full, detail: `${full.detail} (Urgent — takes the next free place)` } }];
+  render(<QueueMenu projectId="proj_example" />);
+  fireEvent.pointerDown(screen.getByRole("button", { name: "Queue: next EXA-3 Card 3, 2 more cards" }), { button: 0, ctrlKey: false });
+  const menu = await screen.findByRole("menu");
+  expect(order(menu)).toEqual(["EXA-2", "EXA-3"]);
+  expect(order(menu, "Waiting")).toEqual(["EXA-1"]);
+  const cap = within(menu).getByText(/^Waits for a card to finish: 14 of 14 started \(2× limit; 5 on date pause not counted\)/);
+  expect(cap.className).toMatch(/\btext-warning\b/);
+  expect(within(menu).getByText("Next. Waits for a free place: 7 of 7 taken (Urgent — takes the next free place)")).toBeTruthy();
+  expect(within(menu).getAllByText("Urgent")).toHaveLength(1);
 });
 it("moves to the adjacent member of its group using that card's underlying rank", async () => {
   state.queues = [entry(1, 1, null), { ...entry(2, 2, null), waiting: { reason: "auto_skipped", detail: "the card is paused" } }, entry(3, 3, null)];

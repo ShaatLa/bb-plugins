@@ -73,12 +73,15 @@ function claim(db: Database, input: { taskId: string; actor: string; expect?: St
     if (stopped) throw new AutoSelectionChanged(stopped);
     // The claimed row is the card's hold: a card that needs a new project slot is refused here, before the row exists.
     // An automatic start never takes the slot a paused card is coming back into.
+    let queue: Parameters<typeof admit>[1]["queue"];
     if (input.auto) {
       if (getLimit(db, card.projectId).limit !== null && unreadClears(db, card.projectId)) throw new AutoSelectionChanged(UNREAD_CLEARS, true);
       const admission = queueAdmission(db, card.id, limited.facts, limited.verified);
+      if (admission.kind === "started_cap") throw new AutoSelectionChanged("the project's started-card cap is reached");
       if (admission.kind === "full" && admission.returning.length) throw new ProjectLimitRefusal(card.key, admission.occupancy.count, admission.limit);
+      queue = admission.queue;
     }
-    admit(db, { taskId: card.id, path: "queue start", actor: input.actor, ...limited });
+    admit(db, { taskId: card.id, path: "queue start", actor: input.actor, ...limited, queue });
     const stay = currentStay(db, card.id)!.stay;
     const id = randomUUID(), at = new Date().toISOString();
     try {

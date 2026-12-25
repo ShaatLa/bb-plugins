@@ -1089,11 +1089,17 @@ export const queueWaitingSchema = z.object({
   reason: z.enum(["blocked", "start_unresolved", "behind_head", "project_limit", "capacity_full", "capacity_unknown", "no_manager", "no_live_manager", "ready", "reminding", "reminder_failed", "reminded", "reminder_unconfirmed", "reminder_on_card", "auto_start", "auto_launching", "auto_retry_wait", "auto_refused", "auto_reconcile", "auto_manager_wait", "auto_gate_wait", "auto_skipped", "delivery_held"]),
   detail: z.string(), readAt: z.string().optional(),
   blockers: z.array(z.object({ key: z.string(), status: z.string() }).strict()).optional(),
+  /** The started cap holds the card, not the active limit. */
+  cap: z.boolean().optional(),
 }).strict();
 const queueKindSchema = z.enum(["executor", "start"]);
 const queueEntrySchema = z.object({ taskId: idSchema, key: z.string(), title: z.string(), status: z.string(), position: z.number().int().positive(), addedBy: z.string(), addedAt: z.string(), waiting: queueWaitingSchema.optional(), route: z.enum(["fast_track", "planning"]).optional() }).strict();
 /** One card of the project's single queue; `threadId` is the lead it is queued for (null: no lead). */
-const projectQueueEntrySchema = queueEntrySchema.extend({ threadId: z.string().nullable() }).strict();
+const projectQueueEntrySchema = queueEntrySchema.extend({
+  threadId: z.string().nullable(),
+  /** Priority Urgent. `next` marks the card that takes the next free place. */
+  urgent: z.boolean().optional(), next: z.boolean().optional(),
+}).strict();
 /** A read-only group of the cards queued for one lead (`threadId`), or for none (null); positions are the project-wide ranks. */
 const queueSchema = z.object({ projectId: idSchema, kind: queueKindSchema, threadId: z.string().nullable(), entries: z.array(queueEntrySchema) }).strict();
 const queueResultSchema = z.object({ changeId: z.string(), taskId: idSchema, kind: queueKindSchema, threadId: z.string().nullable(), projectId: idSchema, position: z.number().int().positive() }).strict();

@@ -229,9 +229,10 @@ describe("start queue store", () => {
     const [a, b] = [f.card("A", "todo"), f.card("B", "todo")];
     await startAdd(f, a); await startAdd(f, b);
     f.store.tasks.updateTask(b.id, { status: "in_progress", statusLog: { by: "Owner" } });
-    expect(keys(f)).toEqual([a.key, b.key]);
+    // "Finish first": a started card is named ahead of a new one; the stored ranks stay.
+    expect(keys(f)).toEqual([b.key, a.key]);
     f.store.tasks.updateTask(a.id, { status: "backlog", statusLog: { by: "Owner" } });
-    expect(keys(f)).toEqual([a.key, b.key]);
+    expect(keys(f)).toEqual([b.key, a.key]);
     f.store.tasks.updateTask(a.id, { status: "in_progress", statusLog: { by: "Work Board", cause: "PR opened" } });
     expect(keys(f)).toEqual([a.key, b.key]);
     f.store.tasks.updateTask(a.id, { status: "done", statusLog: { by: "Owner" } });

@@ -12,6 +12,7 @@ import { isClosedIn } from "../db/status-sql";
 import { ACTIVE_CARD_LIMIT_CODE, OVER_LIMIT_ACTOR } from "../shared/active-limit";
 import { getLimit, insertReservation, openReservationOf, OVER_LIMIT_OVERAGE_CAUSE, OVER_LIMIT_PATH_HOLDER, OVER_LIMIT_PATH_NO_SLOT, OVER_LIMIT_PATH_UNVERIFIED, recordAudit, setOverage, settleAttempt, type Reservation } from "./store";
 import { livePauseSql } from "../pause/live";
+import { slotRuling, startCap } from "./started";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
@@ -100,7 +101,7 @@ export function inspectAdmission(db: Database, taskId: string, facts?: WorkFacts
  * enclosing transaction has unwound, so a rollback never erases it. `tolerate` is for a session that already exists (Spawn Gate's attach): it is admitted
  * and the overage is left to the sweep to record.
  */
-export function admit(db: Database, input: { taskId: string; path: AdmissionPath; actor: string; threadId?: string; facts?: WorkFacts | undefined; verified?: boolean | undefined; reserve?: boolean; tolerate?: boolean; exceptQueueStart?: string | undefined }): Admission {
+export function admit(db: Database, input: { queue?: OccupancyOptions | undefined; taskId: string; path: AdmissionPath; actor: string; threadId?: string; facts?: WorkFacts | undefined; verified?: boolean | undefined; reserve?: boolean; tolerate?: boolean; exceptQueueStart?: string | undefined }): Admission {
   const card = cardOf(db, input.taskId)!;
   // A fresh launch never reuses or settles another launch's reservation: no call carries a durable attempt id, so the same card, path or session proves nothing.
   // Both hold stores are checked: a Work Board start never begins beside an unresolved Spawn Gate attempt of the card, and the reverse holds in the gate's own admission.
@@ -114,11 +115,11 @@ export function admit(db: Database, input: { taskId: string; path: AdmissionPath
     queueMicrotask(() => { try { recordAudit(db, { projectId: card.project_id, taskId: input.taskId, taskKey: card.key, path: input.path, actor: input.actor, outcome: "refused", occupancy: null, limit: getLimit(db, card.project_id).limit, cause: `a launch of this card is ${unresolved.state} (${unresolved.id}); the new launch was refused`, dedupe: `unresolved:${unresolved.id}:${unresolved.state}` }); } catch { /* the database may be closed */ } });
     throw new LaunchUnresolvedRefusal(card.key, unresolved.state);
   }
-  const result = inspectAdmission(db, input.taskId, input.facts, input.verified);
+  const result = inspectAdmission(db, input.taskId, input.facts, input.verified, input.queue);
   if (result.kind === "full") {
     // A session that already exists cannot be refused, so a card it newly puts over the limit is recorded: the slot's origin is then this attach.
     if (input.tolerate) {
-      recordAudit(db, { projectId: card.project_id, taskId: input.taskId, taskKey: card.key, path: "attach", actor: input.actor, outcome: "admitted", occupancy: result.occupancy.count + 1, limit: result.limit, cause: `a session that already exists was attached over the limit (${holdText(result.occupancy.count, result.limit)}); it cannot be refused` });
+      recordAudit(db, { projectId: card.project_id, taskId: input.taskId, taskKey: card.key, path: "attach", actor: input.actor, outcome: "admitted", occupancy: result.occupancy.count + 1, limit: result.limit, cause: slotRuling(db, card.project_id, input.taskId)(`a session that already exists was attached over the limit (${holdText(result.occupancy.count, result.limit)}); it cannot be refused`) });
       return { kind: "admitted", occupancy: result.occupancy, reservation: null };
     }
     const { occupancy, limit } = result;
@@ -136,8 +137,10 @@ export function admit(db: Database, input: { taskId: string; path: AdmissionPath
   if (result.kind !== "admitted") return result;
   // The card takes a new slot by this start, whatever an earlier return left.
   forgetReturn(db, input.taskId);
+  // The rule is read before the reservation is written.
+  const ruled = slotRuling(db, card.project_id, input.taskId, { holders: result.occupancy.holders });
   const reservation = input.reserve ? insertReservation(db, { projectId: card.project_id, taskId: input.taskId, path: input.path, actor: input.actor, threadId: input.threadId }) : null;
-  recordAudit(db, { projectId: card.project_id, taskId: input.taskId, taskKey: card.key, path: input.path, actor: input.actor, outcome: "admitted", occupancy: result.occupancy.count + 1, limit: getLimit(db, card.project_id).limit, cause: reservation ? `slot reserved (${reservation.id})` : "slot taken by the start" });
+  recordAudit(db, { projectId: card.project_id, taskId: input.taskId, taskKey: card.key, path: input.path, actor: input.actor, outcome: "admitted", occupancy: result.occupancy.count + 1, limit: getLimit(db, card.project_id).limit, cause: ruled(reservation ? `slot reserved (${reservation.id})` : "slot taken by the start") });
   return { ...result, reservation };
 }
 
@@ -171,28 +174,52 @@ export async function readFactsIfLimited(bb: BbPluginApi, store: TasksApiStore, 
   return readWorkFacts(bb, store, projectId);
 }
 
+/** A new start the queue holds back because the project has its cap of started, unfinished cards; a manual start does not ask. */
+export interface StartedCapHold { kind: "started_cap"; occupancy: Occupancy; started: number; cap: number; datePaused: number }
+
 /**
- * `inspectAdmission` for a new start from the queue: paused cards that are ready, or may be ready by a clear not yet settled, hold the slots they would take, so the queue never overtakes them.
- * A manual start does not ask this. `atLimit` asks as if that were the project's limit; only a look ahead passes it.
+ * `inspectAdmission` for a new start from the queue: the cards ahead of it in the line for a slot (paused cards that are ready, or may be ready by a clear not yet settled, and urgent
+ * starts) hold the slots they would take, so the queue never overtakes them; a card not yet started also waits at the started cap. A manual start does not ask this.
+ * `atLimit` asks as if that were the project's limit; only a look ahead passes it, and it does not raise the started cap. `queue` is the what-if count this answer was
+ * judged by: the automatic start's own claim and reservation must count the same way.
  */
-export function queueAdmission(db: Database, taskId: string, facts?: WorkFacts, verified?: boolean, options: { ignoreLaunchId?: string; atLimit?: number } = {}): Admission & { returning: Returner[] } {
+export function queueAdmission(db: Database, taskId: string, facts?: WorkFacts, verified?: boolean, options: { ignoreLaunchId?: string; atLimit?: number } = {}): (Admission | StartedCapHold) & { returning: Returner[]; queue: OccupancyOptions } {
   const card = cardOf(db, taskId);
   const queue = card ? returnQueue(db, card.project_id, facts, verified, { ...options, presumeCleared: true }) : undefined;
-  const returning = queue?.claimed.filter((entry) => entry.taskId !== taskId) ?? [];
-  const result = inspectAdmission(db, taskId, facts, verified, queue ? { ...options, paused: queue.expired, ...asResumed(returning) } : options);
-  return { ...result, returning };
+  const returning = queue ? claimedAhead(queue, [taskId]) : [];
+  const what = asResumed(returning);
+  const counted = queue ? { ...options, paused: queue.expired, ...what } : options;
+  const result = inspectAdmission(db, taskId, facts, verified, counted);
+  if (card && (result.kind === "admitted" || result.kind === "full" || result.kind === "unproven")) {
+    const cap = startCap(db, card.project_id, result.occupancy.holders, { ignoreLaunchId: options.ignoreLaunchId, notHolding: what.working });
+    if (cap.capped(taskId)) return { kind: "started_cap", occupancy: result.occupancy, started: cap.started.size, cap: cap.cap!, datePaused: cap.datePaused, returning, queue: counted };
+  }
+  return { ...result, returning, queue: counted };
 }
 
-export interface QueueHold { occupied: number; limit: number; unproven?: true; returning?: Returner[] }
+export interface QueueHold {
+  occupied: number; limit: number; unproven?: true; returning?: Returner[];
+  /** The hold is the started cap, not the active limit: `occupied` of `limit` cards are started. */
+  cap?: { datePaused: number };
+  /** The held card is urgent; `exempt` is the started cap it is past. */
+  urgent?: { exempt: number | null };
+}
 
 /** Display only (the queue's waiting line, the reminder gate): the card needs a new slot and none is free for the queue. It reserves nothing; the start's own admission checks again. */
 export function projectHold(db: Database, taskId: string, facts?: WorkFacts, verified?: boolean, atLimit?: number): QueueHold | null {
   const result = queueAdmission(db, taskId, facts, verified, atLimit === undefined ? {} : { atLimit });
+  if (result.kind === "started_cap") return { occupied: result.started, limit: result.cap, cap: { datePaused: result.datePaused } };
   if (result.kind !== "full" && result.kind !== "unproven") return null;
+  const projectId = cardOf(db, taskId)!.project_id;
   // A return that already committed holds its slot as an ordinary card; the line keeps naming it.
-  const returned = result.kind === "full" ? returnedHolders(db, cardOf(db, taskId)!.project_id, new Set(result.occupancy.holders.map((holder) => holder.taskId))) : [];
+  const returned = result.kind === "full" ? returnedHolders(db, projectId, new Set(result.occupancy.holders.map((holder) => holder.taskId))) : [];
   const returning = [...result.returning, ...returned.filter((entry) => entry.taskId !== taskId && !result.returning.some((card) => card.taskId === entry.taskId))];
-  return { occupied: result.occupancy.count, limit: result.limit, ...(result.kind === "unproven" ? { unproven: true as const } : {}), ...(returning.length ? { returning } : {}) };
+  let urgent: QueueHold["urgent"];
+  if (db.prepare<[string], { priority: string }>("SELECT priority FROM tasks WHERE id=?").get(taskId)?.priority === "urgent") {
+    const { cap, started } = startCap(db, projectId, result.occupancy.holders);
+    urgent = { exempt: cap !== null && started.size >= cap && !started.has(taskId) ? cap : null };
+  }
+  return { occupied: result.occupancy.count, limit: result.limit, ...(result.kind === "unproven" ? { unproven: true as const } : {}), ...(returning.length ? { returning } : {}), ...(urgent ? { urgent } : {}) };
 }
 
 /**
@@ -202,11 +229,15 @@ export function projectHold(db: Database, taskId: string, facts?: WorkFacts, ver
 export const startsOnlyAt = (db: Database, taskId: string, facts: WorkFacts | undefined, verified: boolean | undefined, atLimit: number): boolean =>
   queueAdmission(db, taskId, facts, verified, { atLimit }).kind === "admitted" && projectHold(db, taskId, facts, verified) !== null;
 
-/** A queue hold's text: when a returning card has the slot, it is named. */
+/** A queue hold's text: the started cap, or the active limit with the card the slot is held for. */
 export function queueHoldText(hold: QueueHold): string {
-  const base = holdText(hold.occupied, hold.limit, hold.unproven);
+  if (hold.cap) return `project started-card cap: ${hold.occupied} of ${hold.limit} started (2× limit; ${hold.cap.datePaused} on date pause not counted)`;
+  const urgent = hold.urgent ? ` (Urgent — ${hold.urgent.exempt === null ? "takes the next free place" : `exempt from ${hold.urgent.exempt}-started cap`})` : "";
+  const base = `${holdText(hold.occupied, hold.limit, hold.unproven)}${urgent}`;
   const [first, ...rest] = hold.returning ?? [];
-  return first ? `${base}; held for returning ${first.key} (${first.kind})${rest.length ? ` +${rest.length}` : ""}` : base;
+  if (!first) return base;
+  const held = first.kind === "urgent start" ? `urgent start ${first.key}` : `returning ${first.key} (${first.kind})`;
+  return `${base}; held for ${held}${rest.length ? ` +${rest.length}` : ""}`;
 }
 
 /** The roles that start work on a card: the lead, the builder roles, and the roles the project names as executor holders. */
@@ -294,7 +325,9 @@ export function judgeReturns(db: Database, projectId: string, host: { facts?: Wo
   if (limit === null || !occupancy) return new Map();
   const claimed = queue.claimed.map((card) => card.taskId);
   const blind = host.facts !== undefined && host.facts.size === 0 && host.verified === false;
-  return new Map(queue.waiting.map((card): [string, ReturnVerdict] => {
+  // An urgent start is in line but has no pause to end: dispatch starts it.
+  const returns = queue.waiting.filter((card): card is Returner<ReturnKind> => card.kind !== "urgent start");
+  return new Map(returns.map((card): [string, ReturnVerdict] => {
     const ahead = claimed.indexOf(card.taskId);
     if (ahead < 0) return [card.taskId, { back: card.kind, hold: { occupied: queue.occupied, limit } }];
     const doubted = [...occupancy.proofTaskIds, ...occupancy.unresolvedTaskIds].some((id) => id !== card.taskId);
@@ -335,26 +368,30 @@ export function resumeHold(db: Database, taskId: string, ending: readonly string
   return result.kind === "unproven" && ((host?.facts !== undefined && host.facts.size === 0 && host.verified === false) || result.occupancy.proofTaskIds.some((id) => id !== taskId) || result.occupancy.unresolvedTaskIds.some((id) => id !== taskId)) ? { occupied: result.occupancy.count, limit: result.limit, unproven: true, blocker: result.occupancy.unresolved.find(item => item.taskId !== taskId) ?? result.occupancy.unresolved[0] } : null;
 }
 
-/** An automatic resume held for want of a slot is written once; the pass that finally lets it through is the automatic resume. */
-export function noteResume(db: Database, taskId: string, hold: { occupied: number; limit: number; unproven?: true; blocker?: UnresolvedDiagnostic } | null): void {
+/**
+ * An automatic resume held for want of a slot is written once; the pass that finally lets it through is the automatic resume. A return that takes a new slot (`takes`) is
+ * written whether or not it waited, with the rule that gave it the slot; call before the pause rows are deleted.
+ */
+export function noteResume(db: Database, taskId: string, hold: { occupied: number; limit: number; unproven?: true; blocker?: UnresolvedDiagnostic } | null, takes = false): void {
   const card = cardOf(db, taskId);
   if (!card) return;
   const base = { projectId: card.project_id, taskId, taskKey: card.key, path: "resume", actor: "Work Board" };
   if (hold) { recordAudit(db, { ...base, outcome: "held", occupancy: hold.occupied, limit: hold.limit, cause: `${holdText(hold.occupied, hold.limit, hold.unproven)}; ${hold.unproven ? diagnosticText(hold.blocker) : "the card stays paused until a slot frees"}`, dedupe: hold.unproven ? `resume-proof:${hold.limit}:${hold.occupied}:${hold.blocker?.taskId}:${hold.blocker?.threadId}:${hold.blocker?.reasonCode}` : `resume:${hold.limit}` }); return; }
   const last = db.prepare<[string], { outcome: string; path: string }>("SELECT outcome, path FROM active_card_audit WHERE task_id=? ORDER BY id DESC LIMIT 1").get(taskId);
-  if (last?.outcome === "held" && last.path === "resume") recordAudit(db, { ...base, outcome: "resumed", occupancy: null, limit: getLimit(db, card.project_id).limit, cause: "a slot freed: the paused card resumed" });
+  const waited = last?.outcome === "held" && last.path === "resume";
+  if (waited || takes) recordAudit(db, { ...base, outcome: "resumed", occupancy: null, limit: getLimit(db, card.project_id).limit, cause: slotRuling(db, card.project_id, taskId)(waited ? "a slot freed: the paused card resumed" : "the paused card took a free slot") });
 }
 
 /**
  * The read-only look before a Work Board start that Spawn Gate will admit (the slot is Spawn Gate's to reserve, never Work Board's): the card has no unresolved launch and a new
  * slot is free. Throws what `admit` would, but writes and audits nothing; the gate's own reserve arbitrates the race.
  */
-export function precheckGateStart(db: Database, input: { taskId: string; facts?: WorkFacts | undefined; verified?: boolean | undefined }): void {
+export function precheckGateStart(db: Database, input: { queue?: OccupancyOptions | undefined; taskId: string; facts?: WorkFacts | undefined; verified?: boolean | undefined }): void {
   const card = cardOf(db, input.taskId);
   if (!card) return;
   const unresolved = openGateAttemptOf(db, input.taskId) ?? openReservationOf(db, input.taskId);
   if (unresolved) throw new LaunchUnresolvedRefusal(card.key, unresolved.state as "reserved" | "unknown" | "attachment_pending");
-  const result = inspectAdmission(db, input.taskId, input.facts, input.verified);
+  const result = inspectAdmission(db, input.taskId, input.facts, input.verified, input.queue);
   if (result.kind === "full") throw new ProjectLimitRefusal(card.key, result.occupancy.count, result.limit);
   if (result.kind === "unproven") throw new OccupancyProofRefusal(card.key, result.occupancy.count, result.limit, result.occupancy.unresolved[0]);
 }
@@ -459,7 +496,7 @@ export function cachedTurnHold(db: Database, threadId: string, snapshots: Readon
       if (resumed === undefined) return;
       if (resumed || worker) before.add(taskId); else before.delete(taskId);
     };
-    for (const card of claimedAhead(snapshot.queue, cards.map(card => card.taskId))) apply(card.taskId);
+    for (const card of claimedAhead(snapshot.queue, cards.map(card => card.taskId))) apply(card.taskId, card.kind === "urgent start");
     const occupied = before.size;
     const gained: string[] = [];
     for (const card of cards) {
@@ -487,7 +524,7 @@ export function turnStartCheck(db: Database, threadId: string, host: (projectId:
     const queue = returnQueue(db, projectId, facts, verified);
     const ahead = asResumed(claimedAhead(queue, [...own]));
     const before = computeOccupancy(db, projectId, facts, verified, Date.now(), { paused: queue.expired, ...ahead });
-    const after = computeOccupancy(db, projectId, facts, verified, Date.now(), { paused: queue.expired, resumed: new Set([...ahead.resumed, ...own]), working: new Set(cards.filter((card) => card.worker).map((card) => card.taskId)) });
+    const after = computeOccupancy(db, projectId, facts, verified, Date.now(), { paused: queue.expired, resumed: new Set([...ahead.resumed, ...own]), working: new Set([...ahead.working, ...cards.filter((card) => card.worker).map((card) => card.taskId)]) });
     const held = new Set(before.holders.map((holder) => holder.taskId));
     const gained = after.holders.filter((holder) => !held.has(holder.taskId) && own.has(holder.taskId));
     if (gained.length && after.limit !== null && after.count > after.limit) return { projectId, occupied: before.count, limit: after.limit, keys: gained.map((holder) => holder.key) };
@@ -584,5 +621,5 @@ export function noteReturned(db: Database, taskId: string, ending: readonly stri
   const after = computeOccupancy(db, card.project_id, undefined, true, Date.now(), { resumed: new Set([taskId]) });
   if (before.holders.some((holder) => holder.taskId === taskId) || !after.holders.some((holder) => holder.taskId === taskId)) return false;
   return recordAudit(db, { projectId: card.project_id, taskId, taskKey: card.key, path: reason.replace(/_/g, " "), actor, outcome: "resumed", occupancy: after.count, limit,
-    cause: `a pause ended (${reason.replace(/_/g, " ")}${note ? `, ${note}` : ""}) and the card took its slot back without a new admission${after.count > limit ? `; ${holdText(after.count, limit)}` : ""}` });
+    cause: slotRuling(db, card.project_id, taskId)(`a pause ended (${reason.replace(/_/g, " ")}${note ? `, ${note}` : ""}) and the card took its slot back without a new admission${after.count > limit ? `; ${holdText(after.count, limit)}` : ""}`) });
 }

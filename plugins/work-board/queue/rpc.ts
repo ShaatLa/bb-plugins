@@ -8,6 +8,8 @@ import { workingNotStartedReport } from "../working-not-started/service";
 import { executorQueueWaiting, startQueueWaiting } from "./start-queue";
 import { autoDispatchEnabled } from "./auto-settings";
 import { autoCardBlock } from "./auto-eligibility";
+import { dispatchOrder } from "../pause/returners";
+import { canTakePlace } from "../shared/queue-place";
 import { leadReachability, leadState } from "./auto-dispatch";
 import { readWorkFacts } from "../active-limit/occupancy";
 import { inspectStartEligibility } from "./start-eligibility";
@@ -43,7 +45,7 @@ export function queueHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<Plugi
       const [leadless, lead] = await Promise.all([startQueueWaiting(bb, projectId, store), executorQueueWaiting(bb, projectId, store)]);
       const auto = autoDispatchEnabled(db, projectId);
       const host = auto && entries.some((entry) => entry.threadId) ? await readWorkFacts(bb, store, projectId) : null;
-      return { entries: await Promise.all(entries.map(async (entry) => {
+      const listed = await Promise.all(entries.map(async (entry) => {
         let waiting = (entry.threadId === null ? leadless : lead).get(entry.taskId);
         // Unlike a lead's lane view, the project queue needs each skipped card's own reason.
         // Keep structured predecessor/start details and the existing refusal semantics.
@@ -53,14 +55,19 @@ export function queueHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<Plugi
             ? { reason: "auto_refused", detail: block }
             : { reason: "auto_skipped", detail: `not started automatically: ${block}` };
         }
-        if (auto && host && entry.threadId && (!waiting || waiting.reason === "auto_start" || waiting.reason === "ready" || waiting.reason === "project_limit")) {
+        // The started cap is what holds a capped card, whatever its lead is doing.
+        if (auto && host && entry.threadId && !waiting?.cap && (!waiting || waiting.reason === "auto_start" || waiting.reason === "ready" || waiting.reason === "project_limit")) {
           const reachable = await leadReachability(bb, entry.threadId);
           const state = reachable === "yes" ? leadState(db, projectId, entry.threadId, entry.taskId, host) : null;
           const detail = reachable === "no" ? "the lead is unavailable" : reachable === "unknown" ? "the lead's availability could not be verified" : state === "busy" ? "the lead is busy" : state === "unproven" ? "the lead's occupancy could not be verified" : null;
           if (detail) waiting = { reason: "auto_skipped", detail };
         }
         return waiting ? { ...entry, waiting } : entry;
-      })) };
+      }));
+      const urgent = new Set(db.prepare<[string], { id: string }>("SELECT id FROM tasks WHERE project_id=? AND priority='urgent'").all(projectId).map((row) => row.id));
+      // The card that takes the next free place, held for one or ready for it, which need not be the first by rank.
+      const next = dispatchOrder(db, projectId, listed, (entry) => entry.taskId).find((entry) => "waiting" in entry && entry.waiting !== undefined && canTakePlace(entry));
+      return { entries: listed.map((entry) => ({ ...entry, ...(urgent.has(entry.taskId) ? { urgent: true as const } : {}), ...(entry === next ? { next: true as const } : {}) })) };
     },
     async queueAdd(input) {
       if (!input.threadId) {

@@ -334,6 +334,7 @@ export const MIGRATIONS: readonly Migration[] = [
    ALTER TABLE project_auto_limits ADD COLUMN slots_up_at TEXT;
    ALTER TABLE project_auto_limits ADD COLUMN last_check TEXT;
    CREATE TABLE slots_queue_samples (at TEXT PRIMARY KEY, waiting INTEGER NOT NULL);`,
+  `CREATE TABLE project_slot_order_modes (project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE, mode TEXT NOT NULL, changed_at TEXT NOT NULL);`,
 ];
 
 /** Initialize a fresh database or open one already upgraded through 0.229.1. */

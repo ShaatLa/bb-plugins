@@ -3,6 +3,11 @@ import { isClosedIn, isDoneIn } from "../db/status-sql";
 import { workerAttachmentSql } from "../activity/qualification";
 import { computeOccupancy, type Occupancy, type WorkFacts } from "../active-limit/occupancy";
 import { getLimit } from "../active-limit/store";
+import { cardStates, lastStepOf } from "../active-limit/started";
+import { autoCardBlock, unassignedCandidateSkip, unassignedHeadHold } from "../queue/auto-eligibility";
+import { autoDispatchEnabled, freedSlotMode } from "../queue/auto-settings";
+import { currentStay, rowOf, START_QUEUE } from "../queue/store";
+import { getStartByLaunchId } from "../schedule/store";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
@@ -47,11 +52,12 @@ export function unreadClears(db: Database, projectId: string): boolean {
 }
 
 export type ReturnKind = "pending resume" | "expired pause" | "cleared signal";
-export interface Returner { taskId: string; key: string; kind: ReturnKind; readyAt: string }
+/** A card in line for a freed slot: a return, or (`urgent start`) a queued urgent card that automatic dispatch can start. */
+export interface Returner<Kind extends string = ReturnKind | "urgent start"> { taskId: string; key: string; kind: Kind; readyAt: string }
 export interface ReturnQueue {
-  /** Every return that needs a new slot, first come first. */
+  /** Every card that needs a new slot, in the order of the line: urgent, then by the project's mode, then first come first. */
   waiting: Returner[];
-  /** The waiting cards that fit the free slots, first come first: those slots are theirs before any new automatic start. */
+  /** The waiting cards that fit the free slots, in the same order: those slots are theirs before any new automatic start. */
   claimed: Returner[];
   /** Cards with a manual or background pause past its deadline that has not ended: they wait for a slot and do not count against each other. */
   expired: ReadonlySet<string>;
@@ -59,6 +65,64 @@ export interface ReturnQueue {
   occupied: number;
   /** The count behind the line; absent when nothing waits. */
   occupancy?: Occupancy;
+  /** Where a card stands among the classes of the line, lower first. A card with no pause and no urgent place is a new start, behind every return. */
+  classOf(taskId: string): number;
+}
+
+/** The classes of the line. "Start more" has no last step of its own: every return is `STARTED`. */
+const URGENT = 0, LAST_STEP = 1, STARTED = 2, NEW = 3;
+
+// --- The urgent place ---
+
+/** The urgent cards the running dispatch could not start for a reason of their own: they keep their queue rank and give up the urgent place until the next dispatch call. */
+const unready = new WeakMap<Database, Map<string, Set<string>>>();
+export function markUnready(db: Database, projectId: string, taskId: string): void {
+  const projects = unready.get(db) ?? new Map<string, Set<string>>();
+  unready.set(db, projects.set(projectId, (projects.get(projectId) ?? new Set<string>()).add(taskId)));
+}
+export const clearUnready = (db: Database, projectId: string): void => { unready.get(db)?.delete(projectId); };
+
+const isUrgent = (db: Database, taskId: string) => db.prepare<[string], { priority: string }>("SELECT priority FROM tasks WHERE id=?").get(taskId)?.priority === "urgent";
+
+/**
+ * Whether the card has the urgent place, in the line and in the dispatch order: priority Urgent, not marked unready, and for a card with no lead no launch that holds it
+ * (`ignoreLaunchId`: the launch being admitted is not one).
+ */
+export function boosted(db: Database, projectId: string, taskId: string, ignoreLaunchId?: string): boolean {
+  if (!isUrgent(db, taskId) || unready.get(db)?.get(projectId)?.has(taskId)) return false;
+  if (rowOf(db, taskId)?.thread_id !== START_QUEUE) return true;
+  const hold = unassignedHeadHold(db, taskId, currentStay(db, taskId)?.stay ?? null);
+  return !hold || (hold.kind === "launching" && ignoreLaunchId !== undefined && hold.launchId === ignoreLaunchId);
+}
+
+/** The order queued cards are dispatched and named in: urgent first, then in "Finish first" started before new, then the given (rank) order. Stored ranks do not change. */
+export function dispatchOrder<T>(db: Database, projectId: string, cards: readonly T[], idOf: (card: T) => string): T[] {
+  if (cards.length < 2) return [...cards];
+  const states = freedSlotMode(db, projectId) === "finish_first" ? cardStates(db, projectId) : null;
+  const weight = new Map(cards.map((card) => [card, boosted(db, projectId, idOf(card)) ? URGENT : states && !states.get(idOf(card))?.started ? STARTED : LAST_STEP]));
+  return [...cards].sort((a, b) => weight.get(a)! - weight.get(b)!);
+}
+
+/** The urgent queued cards that are in line beside the returns: each lead's front card that can start, and at most one card with no lead. */
+function urgentStarts(db: Database, projectId: string, ignoreLaunchId: string | undefined, nowMs: number): Returner<"urgent start">[] {
+  if (!autoDispatchEnabled(db, projectId)) return [];
+  const rows = db.prepare<[string], { task_id: string; thread_id: string; key: string; priority: string }>(
+    `SELECT q.task_id, q.thread_id, p.prefix || '-' || t.number AS key, t.priority FROM task_queue q JOIN tasks t ON t.id=q.task_id JOIN projects p ON p.id=t.project_id
+     WHERE q.project_id=? ORDER BY q.position, q.added_at, q.task_id`).all(projectId);
+  // The card whose launch is being admitted was checked when it was claimed; its own launch row must not take it out of the line.
+  const own = ignoreLaunchId === undefined ? undefined : getStartByLaunchId(db, ignoreLaunchId)?.taskId;
+  const lanes = new Set<string>(), line: Returner<"urgent start">[] = [];
+  let unassigned = false;
+  for (const row of rows) {
+    const leadless = row.thread_id === START_QUEUE;
+    const front = !lanes.has(row.thread_id);
+    lanes.add(row.thread_id);
+    if (row.priority !== "urgent" || (leadless ? unassigned : !front) || !boosted(db, projectId, row.task_id, ignoreLaunchId)) continue;
+    if (row.task_id !== own && (leadless ? unassignedCandidateSkip(db, row.task_id, { nowMs }) : autoCardBlock(db, row.task_id, { nowMs }))) continue;
+    unassigned ||= leadless;
+    line.push({ taskId: row.task_id, key: row.key, kind: "urgent start", readyAt: "" });
+  }
+  return line;
 }
 
 interface ReasonRow { id: string; signal: string; until: string | null; cleared_at: string | null }
@@ -81,26 +145,39 @@ const expiredPauses = (db: Database, projectId: string, now: string) => new Set(
   "SELECT DISTINCT x.task_id FROM task_pauses x JOIN tasks t ON t.id=x.task_id WHERE t.project_id=? AND x.applied=1 AND x.signal IN ('manual','background') AND x.until<=?").all(projectId, now).map(row => row.task_id));
 
 /**
- * The paused cards that are ready to come back and would take a new active-card slot, ordered by the time they became ready. Read from Work Board's records and the host facts the caller
- * read before; it writes nothing, so the queue's display, its admission and the return itself share one answer.
+ * The cards in line for a new active-card slot: the paused cards that are ready to come back and, with automatic dispatch, the urgent queued ones. Read from Work Board's records and the
+ * host facts the caller read before; it writes nothing, so the queue's display, its admission and the return itself share one answer.
  */
 export function returnQueue(db: Database, projectId: string, facts?: WorkFacts, verified = true, options: { ignoreLaunchId?: string; presumeCleared?: boolean; atLimit?: number; hintsUnresolved?: boolean } = {}, nowMs = Date.now()): ReturnQueue {
   const now = new Date(nowMs).toISOString();
   const expired = expiredPauses(db, projectId, now);
   const limit = options.atLimit ?? getLimit(db, projectId).limit;
-  const nothing: ReturnQueue = { waiting: [], claimed: [], expired, occupied: 0 };
-  if (limit === null) return nothing;
+  if (limit === null) return { waiting: [], claimed: [], expired, occupied: 0, classOf: () => NEW };
   const rows = db.prepare<[string], PauseSeen>(
     `SELECT x.id, x.task_id, p.prefix || '-' || t.number AS key, x.signal, x.until, x.cleared_at FROM task_pauses x JOIN tasks t ON t.id=x.task_id JOIN projects p ON p.id=t.project_id
      WHERE t.project_id=? AND t.archived_at IS NULL AND t.type<>'epic' AND NOT ${isClosedIn("t")} AND x.applied=1 AND x.signal<>'held'`).all(projectId);
-  if (!rows.length) return nothing;
-  const requests = new Map(db.prepare<[string], { task_id: string; requested_at: string }>("SELECT task_id, requested_at FROM task_pause_resume_requests WHERE project_id=?").all(projectId).map(row => [row.task_id, row.requested_at]));
   const byTask = new Map<string, PauseSeen[]>();
   for (const row of rows) byTask.set(row.task_id, [...(byTask.get(row.task_id) ?? []), row]);
+  const finishFirst = freedSlotMode(db, projectId) === "finish_first";
+  // Read once for the whole line: its cost does not grow with the number of cards in it.
+  let cards: Map<string, { priority: string; status: string }> | undefined;
+  let lastStep: ((status: string) => boolean) | undefined;
+  const classOf = (taskId: string) => {
+    cards ??= new Map(db.prepare<[string], { id: string; priority: string; status: string }>("SELECT id, priority, status FROM tasks WHERE project_id=?").all(projectId).map(row => [row.id, row]));
+    const card = cards.get(taskId);
+    if (card?.priority === "urgent" && boosted(db, projectId, taskId, options.ignoreLaunchId)) return URGENT;
+    if (!card || !byTask.has(taskId)) return NEW;
+    lastStep ??= finishFirst ? lastStepOf(db, projectId) : () => false;
+    return lastStep(card.status) ? LAST_STEP : STARTED;
+  };
+  const starts = urgentStarts(db, projectId, options.ignoreLaunchId, nowMs);
+  const nothing: ReturnQueue = { waiting: [], claimed: [], expired, occupied: 0, classOf };
+  if (!rows.length && !starts.length) return nothing;
+  const requests = new Map(db.prepare<[string], { task_id: string; requested_at: string }>("SELECT task_id, requested_at FROM task_pause_resume_requests WHERE project_id=?").all(projectId).map(row => [row.task_id, row.requested_at]));
 
   // Work seen running again takes the mark away, so a mark still here is confirmed or not settled yet; a new start must wait for either.
   const cleared = (row: ReasonRow) => options.presumeCleared === true || clearConfirmed(db, row.id);
-  const candidates: Returner[] = [];
+  const candidates: Returner<ReturnKind>[] = [];
   for (const [taskId, pauses] of byTask) {
     const request = requests.get(taskId);
     const ending = (row: PauseSeen) => (ordinary(row) && (request !== undefined || (row.until !== null && row.until <= now))) || (row.cleared_at !== null && row.signal !== "owner_question" && cleared(row));
@@ -109,8 +186,11 @@ export function returnQueue(db: Database, projectId: string, facts?: WorkFacts, 
     const reason = returnReason(request, pauses, now, cleared);
     if (reason) candidates.push({ taskId, key: pauses[0]!.key, kind: reason.kind, readyAt: reason.at });
   }
-  candidates.sort((a, b) => a.readyAt.localeCompare(b.readyAt) || a.taskId.localeCompare(b.taskId));
-  if (!candidates.length) return nothing;
+  if (!candidates.length && !starts.length) return nothing;
+  const classes = new Map(candidates.map(card => [card.taskId, classOf(card.taskId)]));
+  candidates.sort((a, b) => classes.get(a.taskId)! - classes.get(b.taskId)! || a.readyAt.localeCompare(b.readyAt) || a.taskId.localeCompare(b.taskId));
+  const urgent = candidates.filter(card => classes.get(card.taskId) === URGENT).length;
+  const line: Returner[] = [...candidates.slice(0, urgent), ...starts, ...candidates.slice(urgent)];
 
   const paused = new Set([...expired, ...candidates.map(card => card.taskId)]);
   // Each card's pause affects only its own reasons. Evaluate all returners against the
@@ -119,21 +199,26 @@ export function returnQueue(db: Database, projectId: string, facts?: WorkFacts, 
   const occupancy = computeOccupancy(db, projectId, facts, verified, nowMs, { ...options, paused, resumeHolders });
   const before = new Set(occupancy.holders.map(holder => holder.taskId));
   const waiting: Returner[] = [], claimed: Returner[] = [];
-  for (const card of candidates) {
-    if (before.has(card.taskId) || !resumeHolders.get(card.taskId)) continue;
+  for (const card of line) {
+    // A queued card that already holds its slot (a lead's card in Planning) claims no second one.
+    if (before.has(card.taskId) || (card.kind !== "urgent start" && !resumeHolders.get(card.taskId))) continue;
     waiting.push(card);
     if (occupancy.count + claimed.length + 1 <= limit) claimed.push(card);
   }
-  return { waiting, claimed, expired, occupied: occupancy.count + claimed.length, occupancy };
+  return { waiting, claimed, expired, occupied: occupancy.count + claimed.length, occupancy, classOf };
 }
 
-/** What-if occupancy of cards coming back. */
-export const asResumed = (cards: readonly Returner[]) => ({ resumed: new Set(cards.map(card => card.taskId)) });
+/** What-if occupancy of the cards in line taking their slots: a return resumes, an urgent start works. */
+export const asResumed = (cards: readonly Returner[]) => ({
+  resumed: new Set(cards.filter(card => card.kind !== "urgent start").map(card => card.taskId)),
+  working: new Set(cards.filter(card => card.kind === "urgent start").map(card => card.taskId)),
+});
 
-/** The claimed cards that come before every one of `taskIds`; all of them when none of `taskIds` is ready yet. */
+/** The claimed cards that come before every one of `taskIds`; a card not in line yet counts as the latest of its own class. */
 export function claimedAhead(queue: ReturnQueue, taskIds: readonly string[]): Returner[] {
   const own = new Set(taskIds);
-  const at = queue.waiting.findIndex(card => own.has(card.taskId));
+  const best = Math.min(...taskIds.filter(taskId => !queue.waiting.some(card => card.taskId === taskId)).map(taskId => queue.classOf(taskId)));
+  const at = queue.waiting.findIndex(card => own.has(card.taskId) || queue.classOf(card.taskId) > best);
   const ahead = new Set((at < 0 ? queue.waiting : queue.waiting.slice(0, at)).map(card => card.taskId));
   return queue.claimed.filter(card => ahead.has(card.taskId) && !own.has(card.taskId));
 }
@@ -149,7 +234,7 @@ export function pruneReturns(db: Database, projectId: string, holders: ReadonlyS
   for (const { task_id } of db.prepare<[string], { task_id: string }>("SELECT task_id FROM task_pause_returns WHERE project_id=?").all(projectId)) if (!holders.has(task_id)) forgetReturn(db, task_id);
 }
 /** The cards among `holders` whose slot came from a return, the latest return first. */
-export function returnedHolders(db: Database, projectId: string, holders: ReadonlySet<string>): Returner[] {
+export function returnedHolders(db: Database, projectId: string, holders: ReadonlySet<string>): Returner<ReturnKind>[] {
   return db.prepare<[string], { task_id: string; key: string; kind: ReturnKind; returned_at: string }>(
     `SELECT r.task_id, p.prefix || '-' || t.number AS key, r.kind, r.returned_at FROM task_pause_returns r JOIN tasks t ON t.id=r.task_id JOIN projects p ON p.id=t.project_id
      WHERE r.project_id=? ORDER BY r.returned_at DESC, r.task_id`).all(projectId)
