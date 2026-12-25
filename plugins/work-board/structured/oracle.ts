@@ -31,7 +31,7 @@ export class OracleRefusal extends Error {}
 /** The host-attested caller of the answer tool and the card it names. */
 export type OracleCaller = { threadId: string; projectId: string; cardId: string };
 export { isReservedOracleName, ORACLE_ANSWER_SOURCE_LINE, ORACLE_AUTHOR, ORACLE_BINDINGS, oracleAnswerProven, oracleHeldIds, oracleHoldsFor, oracleView } from "../db/oracle-routes";
-import { ORACLE_AUTHOR, ORACLE_BINDINGS } from "../db/oracle-routes";
+import { insertOracleHistory, openOracleHistoryThreads, ORACLE_AUTHOR, ORACLE_BINDINGS, settleOracleHistory, type OracleHostTimes } from "../db/oracle-routes";
 
 /**
  * Per-plugin hooks the structured store registers: a return to the owner refreshes its counts, label and attention, and a session whose
@@ -125,7 +125,7 @@ export function returnToOwner(bb: BbPluginApi, ref: OracleRouteRef, reason: stri
   return moved;
 }
 
-type Evidence = { kind: "usable" } | { kind: "absent"; reason: string } | { kind: "inconclusive"; reason: string };
+type Evidence = { kind: "usable" } | { kind: "absent"; reason: string; thread?: OracleHostTimes & { id: string } } | { kind: "inconclusive"; reason: string };
 /** What one host read proves about the assigned thread; only a definitive read of the host is evidence, anything else is inconclusive. */
 export function evidenceOf(read: { thread: Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["get"]>> } | { error: unknown }, route: { thread_id: string; bb_project_id: string }): Evidence {
   if ("error" in read) {
@@ -135,8 +135,8 @@ export function evidenceOf(read: { thread: Awaited<ReturnType<BbPluginApi["sdk"]
   }
   const thread = read.thread;
   if (!thread || thread.id !== route.thread_id) return { kind: "inconclusive", reason: "lookup_mismatch" };
-  if (thread.deletedAt != null) return { kind: "absent", reason: "deleted" };
-  if (thread.archivedAt != null) return { kind: "absent", reason: "archived" };
+  if (thread.deletedAt != null) return { kind: "absent", reason: "deleted", thread };
+  if (thread.archivedAt != null) return { kind: "absent", reason: "archived", thread };
   if (thread.projectId !== route.bb_project_id) return { kind: "absent", reason: "wrong_project" };
   if (isSideChatShapedThread(thread)) return { kind: "absent", reason: "wrong_target" };
   if (thread.status === "stopping") return { kind: "inconclusive", reason: "stopping" };
@@ -144,9 +144,9 @@ export function evidenceOf(read: { thread: Awaited<ReturnType<BbPluginApi["sdk"]
 }
 
 /** Returns a revision whose session a read proved unusable; a session proved gone is also forgotten. */
-function dropRoute(bb: BbPluginApi, ref: OracleRouteRef, threadId: string, reason: string): void {
-  returnToOwner(bb, ref, `thread_${reason}`);
-  if (GONE.includes(reason)) onThreadGone(bb, { id: threadId }, reason);
+function dropRoute(bb: BbPluginApi, ref: OracleRouteRef, threadId: string, absent: Extract<Evidence, { kind: "absent" }>): void {
+  returnToOwner(bb, ref, `thread_${absent.reason}`);
+  if (GONE.includes(absent.reason)) onThreadGone(bb, absent.thread ?? { id: threadId }, absent.reason);
 }
 
 async function readThread(bb: BbPluginApi, threadId: string) {
@@ -190,7 +190,7 @@ async function dispatchAutonomous(bb: BbPluginApi, snapshot: OracleSnapshot): Pr
     if (!route || route.state !== "pending" || route.delivery !== "queued") return;
     const evidence = evidenceOf(await readThread(bb, binding.thread_id), route);
     if (evidence.kind === "inconclusive") { bb.log.warn(`oracle_lookup_inconclusive tracker=${trackerId} question=${ref.questionId} cause=${evidence.reason}`); return; }
-    if (evidence.kind === "absent") { dropRoute(bb, ref, binding.thread_id, evidence.reason); return; }
+    if (evidence.kind === "absent") { dropRoute(bb, ref, binding.thread_id, evidence); return; }
     const packaged = await packageOracleCopy(bb, {
       threadId: binding.thread_id, text,
       authorize: () => claimInFlight(bb, ref, binding.thread_id),
@@ -303,6 +303,8 @@ async function startSession(bb: BbPluginApi, first: OracleSnapshot, closedBefore
   const { binding, taskId, trackerId } = first;
   const db = () => bb.storage.database();
   let threadId: string;
+  // The history's provisional start: the first turn begins during the start call, and the host's own time replaces it.
+  let startedAt: string;
   try {
     const projectId = binding.bb_project_id;
     if (!projectId) { startFailed(bb, joined, "no_project"); return; }
@@ -310,6 +312,7 @@ async function startSession(bb: BbPluginApi, first: OracleSnapshot, closedBefore
       "SELECT p.prefix || '-' || t.number AS key, p.linked_bb_project_id AS linked FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=?").get(taskId);
     if (!card?.linked) { startFailed(bb, joined, "no_linked_project"); return; }
     if (card.linked === projectId) { startFailed(bb, joined, "linked_project"); return; }
+    startedAt = nowIso();
     const result = await callTierStart(bb, {
       projectId, tierProjectId: card.linked, tier: binding.card_tier, reasoningLevel: binding.card_reasoning, permissionMode: "auto",
       title: `Oracle · ${card.key}`,
@@ -323,6 +326,7 @@ async function startSession(bb: BbPluginApi, first: OracleSnapshot, closedBefore
   }
 
   const accepted = db().transaction((): { closureId: string } | "discarded" | "bound" => {
+    insertOracleHistory(db(), threadId, taskId, startedAt);
     if (binding.mode === "autonomous") {
       // Closed since the start began, even if open again: the session belongs to the period that close ended.
       const ended = db().prepare<[string, string], { id: string }>(
@@ -336,6 +340,8 @@ async function startSession(bb: BbPluginApi, first: OracleSnapshot, closedBefore
     for (const { route } of joined) if (route) assign.run(threadId, nowIso(), route.questionId, route.revision, route.generation);
     return "bound";
   })();
+  bb.realtime.publish("threads:changed", { taskId });
+  void readOracleHistory(bb, threadId);
   if (accepted === "bound") {
     bb.realtime.publish("tasks:changed", { taskId, projectId: trackerId });
     return threadId;
@@ -352,13 +358,29 @@ const refOf = (row: RouteRow): OracleRouteRef => ({ questionId: row.question_id,
 /** The host reads that prove a session no longer exists; its event may have been missed. */
 const GONE = ["archived", "deleted", "not_found"];
 
+function noteOracleHistory(bb: BbPluginApi, threadId: string, host: OracleHostTimes, gone: boolean): void {
+  const taskId = settleOracleHistory(bb.storage.database(), threadId, host, gone, nowIso());
+  if (taskId) bb.realtime.publish("threads:changed", { taskId });
+}
+
+/** One host read for a session's history; a failed read changes nothing, a session unknown to the host has ended. */
+async function readOracleHistory(bb: BbPluginApi, threadId: string): Promise<void> {
+  try {
+    const read = await readThread(bb, threadId);
+    if ("thread" in read) { if (read.thread?.id === threadId) noteOracleHistory(bb, threadId, read.thread, false); return; }
+    if (typeof read.error === "object" && read.error !== null && "code" in read.error && read.error.code === "thread_not_found") noteOracleHistory(bb, threadId, {}, true);
+  } catch { bb.log.warn(`oracle_history_read_failed thread=${threadId}`); }
+}
+
 /** The host says the assigned thread is archived, deleted or unknown: each still-open routed revision of it goes back to the owner. */
-export function onThreadGone(bb: BbPluginApi, thread: { id: string; projectId?: string }, reason: string): void {
+export function onThreadGone(bb: BbPluginApi, thread: OracleHostTimes & { id: string; projectId?: string }, reason: string): void {
   const db = bb.storage.database();
   for (const row of liveRoutesOf(db, thread.id)) returnToOwner(bb, refOf(row), `thread_${reason}`);
   // A card's own session that is gone is forgotten: the next question starts another.
   const bound = db.prepare<[string], { task_id: string; tracker_id: string }>("DELETE FROM oracle_sessions WHERE thread_id=? RETURNING task_id, tracker_id").get(thread.id);
   if (bound) bb.realtime.publish("tasks:changed", { taskId: bound.task_id, projectId: bound.tracker_id });
+  // Also after a close, when the binding is already gone.
+  noteOracleHistory(bb, thread.id, thread, true);
 }
 
 /**
@@ -373,13 +395,14 @@ export function onThreadFailed(bb: BbPluginApi, thread: Lifecycle): void {
 }
 
 /**
- * Once per plugin activation: sends again what was never submitted, and reads the assigned thread once for every still-open assigned or in-flight
- * revision. Definitive evidence returns the revision to the owner; an inconclusive read keeps it and says so. Nothing here resends an in-flight row.
+ * Once per plugin activation: reads each Oracle session whose history has no end, sends again what was never submitted, and reads the assigned
+ * thread once for every still-open assigned or in-flight revision. Definitive evidence returns the revision to the owner; an inconclusive read keeps it and says so. Nothing here resends an in-flight row.
  */
 export async function recoverOracle(bb: BbPluginApi, snapshotOf: (questionId: string) => OracleSnapshot | undefined): Promise<void> {
   const db = bb.storage.database();
   const rows = db.prepare<[], RouteRow>("SELECT * FROM oracle_routes WHERE state IN ('pending','assigned')").all();
-  await Promise.all(rows.map(async row => {
+  const history = openOracleHistoryThreads(db).map(threadId => readOracleHistory(bb, threadId));
+  await Promise.all([...history, ...rows.map(async row => {
     const ref = refOf(row);
     if (!liveRoute(db, ref)) return;
     // A restart during the start of the card's session: it returns to the owner and is never started twice.
@@ -390,9 +413,9 @@ export async function recoverOracle(bb: BbPluginApi, snapshotOf: (questionId: st
       return;
     }
     const evidence = evidenceOf(await readThread(bb, row.thread_id), row);
-    if (evidence.kind === "absent") dropRoute(bb, ref, row.thread_id, evidence.reason);
+    if (evidence.kind === "absent") dropRoute(bb, ref, row.thread_id, evidence);
     else if (evidence.kind === "inconclusive") bb.log.warn(`oracle_recovery_inconclusive question=${row.question_id} revision=${row.revision} cause=${evidence.reason}`);
-  }));
+  })]);
 }
 
 /** The snapshot of a stored routed revision, rebuilt from the saved question; undefined when the route is not the question's current revision. */

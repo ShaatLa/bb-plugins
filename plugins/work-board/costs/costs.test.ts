@@ -23,6 +23,13 @@ function setup() {
 }
 
 describe("task cost", () => {
+  it("keeps the interval of an Oracle that ended at its start bounded", () => {
+    const { db, task } = setup();
+    const at = "2026-10-26T09:00:00.000Z";
+    db.prepare("INSERT INTO card_oracle_history (thread_id, task_id, started_at, ended_at) VALUES ('thr_oracle', ?, ?, ?)").run(task.id, at, at);
+    expect(getTaskCostSpans(db, task.id).spans).toEqual([{ threadId: "thr_oracle", from: Date.parse(at), to: Date.parse(at) + 1 }]);
+  });
+
   it("builds one span per attachment and none for commenters or parent fallbacks", () => {
     const { db, store, task, system } = setup();
     const at = (comment: { id: string }, iso: string) =>

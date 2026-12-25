@@ -5039,7 +5039,7 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
                   }),
                 ),
               );
-              if (input.options.json) return JSON.stringify({ task, taskThreads: result.taskThreads, retiredLeads: result.retiredLeads });
+              if (input.options.json) return JSON.stringify({ task, taskThreads: result.taskThreads, retiredLeads: result.retiredLeads, ...(result.oracleSessions ? { oracleSessions: result.oracleSessions } : {}) });
               const catalog = sessionRoleCatalog(bb.storage.database(), task.projectId);
               // The slot's holder and a replaced lead are named from the stored fact, never from a title; a key the catalog dropped says so separately.
               const roleText = (thread: { role: string | null; historicalLead: boolean; threadId: string }) => {
@@ -5053,6 +5053,7 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
                 [
                   ...result.taskThreads.map((thread) => [thread.threadId, roleText(thread), thread.liveStatus, thread.presetName, thread.title]),
                   ...result.retiredLeads.map(retiredLeadRow),
+                  ...(result.oracleSessions ?? []).map((session) => [session.threadId, "Oracle", session.endedAt === null ? "open" : "ended", "-", `Oracle · ${task.key}`]),
                 ],
                 input.options.role !== undefined ? `No attached threads with the role ${input.options.role}.` : "No attached threads.",
               );

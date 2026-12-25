@@ -23,7 +23,7 @@ import {
 import { taskStatusSchema, taskStatusesSchema, statusIconSchema, statusColorSchema } from "./statuses.js";
 import { BADGE_CRITERIA } from "./badge.js";
 import { globalSettingsPatchSchema } from "./global-settings";
-import { roleKeySchema, sessionRoleCatalogSchema, sessionRoleSchema } from "./session-roles";
+import { ORACLE_ROLE, roleKeySchema, sessionRoleCatalogSchema, sessionRoleSchema } from "./session-roles";
 import { cardPauseSchema } from "./pause";
 export { TASK_STATUSES } from "./statuses.js";
 export type { TaskStatusDefinition } from "./statuses.js";
@@ -510,6 +510,11 @@ export const taskThreadSchema = z
     // True on a lead another session replaced (role stays `lead`); the card's current lead is role lead with historicalLead false.
     historicalLead: z.boolean(),
   })
+  .strict();
+
+// The card's own Oracle session: listed and counted, never a worker of the card. `endedAt` is null until it is archived or deleted.
+export const oracleSessionSchema = z
+  .object({ threadId: z.string().startsWith("thr_"), role: z.literal(ORACLE_ROLE), startedAt: z.string(), endedAt: z.string().nullable() })
   .strict();
 
 export const RETIRED_LEAD_REASONS = ["archived", "deleted", "missing", "released"] as const;
@@ -1907,7 +1912,8 @@ export const tasksRpcContract = {
     // `role`: only the attachments holding exactly this role key, a removed one included.
     input: z.object({ taskId: idSchema, reconcile: z.boolean().optional(), role: roleKeySchema.optional(), roleAvailability: z.boolean().optional() }).strict(),
     // `retiredLeads`: leads whose link cleanup removed (they read as former leads); they are listed when no role is asked for or `lead` is.
-    output: z.object({ taskThreads: z.array(taskThreadSchema), retiredLeads: z.array(retiredLeadSchema), roleAvailability: z.record(z.string(), z.enum(["live", "unavailable", "unknown"])).optional() }).strict(),
+    // `oracleSessions`: present when the card has had its own Oracle and no role is asked for or `oracle` is.
+    output: z.object({ taskThreads: z.array(taskThreadSchema), retiredLeads: z.array(retiredLeadSchema), oracleSessions: z.array(oracleSessionSchema).optional(), roleAvailability: z.record(z.string(), z.enum(["live", "unavailable", "unknown"])).optional() }).strict(),
   },
   setTaskActivity: {
     input: z.object({ taskId: idSchema, threadId: z.string().startsWith("thr_"), active: z.boolean() }).strict(),
@@ -2112,6 +2118,7 @@ export type CreatePlanNoteInput = z.input<typeof createPlanNoteInputSchema>;
 export type RecapNote = z.infer<typeof recapNoteSchema>;
 export type SaveTaskPlanInput = z.infer<typeof savePlanInputSchema>;
 export type TaskThread = z.infer<typeof taskThreadSchema>;
+export type OracleSession = z.infer<typeof oracleSessionSchema>;
 export type ThreadHealth = z.infer<typeof threadHealthSchema>;
 export type TaskPullRequest = z.infer<typeof taskPullRequestSchema>;
 export type Preset = z.infer<typeof presetSchema>;

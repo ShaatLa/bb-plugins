@@ -1,11 +1,16 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { writeOracleBinding, writeOracleCardSetting, writeOracleMode } from "../attention/oracle-settings";
 import { closureFixture, gate } from "../closure/fixture";
+import { getTaskCostSpans } from "../costs";
+import { deliveryHistory } from "../delivery";
 import { onThreadGone } from "./oracle";
 import { registerOracleAnswerTool } from "./oracle-tool";
 
 const ORACLE_PROJECT = "proj_oracle";
 const OTHER_PROJECT = "proj_other";
+/** What the host says about the Oracle session: when it was created and archived. */
+const STARTED = "2026-01-02T10:00:00.000Z";
+const ARCHIVED = "2026-01-02T11:00:00.000Z";
 const disposers: Array<() => Promise<void>> = [];
 afterEach(async () => { await Promise.all(disposers.splice(0).map((dispose) => dispose())); });
 
@@ -26,7 +31,7 @@ async function setup(options: { mode?: "test" | "autonomous"; project?: string |
     if (hold) await hold;
     if (outcome === "thrown") throw new Error("connection lost");
     if (outcome === "refused") return { outcome: "refused", tier: "top", reasonCode: "tier_unavailable", message: "No model", retryable: false, skipped: [] };
-    f.world.threads.set(threadId, { projectId: (input as StartInput).projectId, status, runtime: { displayStatus: status } });
+    f.world.threads.set(threadId, { projectId: (input as StartInput).projectId, status, runtime: { displayStatus: status }, createdAt: Date.parse(STARTED) });
     return { outcome: "success", threadId, hostId: "host_example", providerId: "codex", model: "model-example" };
   };
   const structured = registerOracleAnswerTool(f.bb, f.store);
@@ -48,7 +53,22 @@ async function setup(options: { mode?: "test" | "autonomous"; project?: string |
   const logged = (text: string) => f.harness.logEntries.filter((entry) => entry.message.includes(text));
   /** Waits until a closed card's Oracle reached its end: archived, or kept with a reason. */
   const archived = (threadId: string) => vi.waitFor(() => expect(f.world.archived).toContain(threadId));
-  return { ...f, db, starts, start, structured, ask, route, sent, delivered, sessions, answer, answeredBy, logged, archived };
+  const history = (threadId: string) => db.prepare<[string], { started_at: string; ended_at: string | null }>("SELECT started_at, ended_at FROM card_oracle_history WHERE thread_id=?").get(threadId);
+  const times = (threadId: string, startedAt: string, endedAt: string | null) => vi.waitFor(() => expect(history(threadId)).toEqual({ started_at: startedAt, ended_at: endedAt }));
+  /** The archive as the server's event handler gets it, with the thread as the host has it. */
+  const archiveEvent = (threadId: string) => {
+    f.world.threads.set(threadId, { ...f.world.threads.get(threadId), createdAt: Date.parse(STARTED), archivedAt: Date.parse(ARCHIVED) });
+    onThreadGone(f.bb, f.thread(threadId), "archived");
+  };
+  const listed = (task: { id: string }, role?: string) => f.harness.callRpc("listTaskThreads", { taskId: task.id, reconcile: false, ...(role ? { role } : {}) }) as Promise<{ taskThreads: unknown[]; oracleSessions?: unknown[] }>;
+  const cost = (task: { id: string }) => getTaskCostSpans(db, task.id).spans;
+  /** The card as delivery reports read it: its sessions, and the gap codes that concern them. */
+  const reported = (task: { id: string }) => {
+    const card = deliveryHistory(db, f.store.tasks, { projectId: "proj_example", from: "2000-01-01T00:00:00.000Z", to: "2100-01-01T00:00:00.000Z" })
+      .cards.find((entry) => entry.key === f.store.tasks.getTask(task.id)!.key)!;
+    return { sessions: card.sessions, gaps: card.gaps.filter((gap) => gap === "session_times_incomplete" || gap === "role_unknown") };
+  };
+  return { ...f, db, starts, start, structured, ask, route, sent, delivered, sessions, answer, answeredBy, logged, archived, history, times, archiveEvent, listed, cost, reported };
 }
 
 describe("one Oracle session per card", () => {
@@ -99,6 +119,8 @@ describe("one Oracle session per card", () => {
     expect(f.sessions()).toEqual([]);
     expect(f.sent("thr_oracle_1")).toEqual([]);
     expect(f.route(early.id)).toMatchObject({ state: "released" });
+    // It really started, so its time is the card's even though it was never bound.
+    expect(f.history("thr_oracle_1")).toBeDefined();
     await f.delivered((await f.ask(moved, "After the move?")).id);
     expect(f.starts.at(-1)).toMatchObject({ projectId: OTHER_PROJECT, tierProjectId: "proj_elsewhere" });
 
@@ -125,6 +147,145 @@ describe("one Oracle session per card", () => {
     expect(f.sessions()).toEqual([]);
     await f.delivered((await f.ask(card, "Next?")).id);
     expect(f.starts).toHaveLength(2);
+  });
+});
+
+describe("the per-card Oracle's listing, cost and time", () => {
+  it("lists, prices and reports the session with the role oracle, while the card is open and after it closes", async () => {
+    const f = await setup({ archive: "off" });
+    const slots = async () => ((await f.harness.callRpc("getActiveCardLimit", { projectId: f.project.id })) as { count: number }).count;
+    const card = f.card();
+    const before = await slots();
+    const held = gate();
+    f.start.hold = held.promise;
+    const question = await f.ask(card);
+    expect(f.cost(card)).toEqual([]);
+    held.open();
+    await f.delivered(question.id);
+    await f.times("thr_oracle_1", STARTED, null);
+
+    const session = { threadId: "thr_oracle_1", role: "oracle", startedAt: STARTED, endedAt: null as string | null };
+    expect(await f.listed(card)).toMatchObject({ taskThreads: [], oracleSessions: [session] });
+    expect((await f.listed(card, "oracle")).oracleSessions).toEqual([session]);
+    expect((await f.listed(card, "lead")).oracleSessions).toBeUndefined();
+    expect(f.cost(card)).toEqual([{ threadId: "thr_oracle_1", from: Date.parse(STARTED), to: null }]);
+    expect(f.reported(card)).toEqual({ sessions: [{ threadId: "thr_oracle_1", role: "oracle", spans: [{ from: STARTED, to: null }] }], gaps: [] });
+    // Not a worker: no link, no lead, no slot.
+    expect(f.store.tasks.listTaskThreads(card.id)).toEqual([]);
+    expect(await slots()).toBe(before);
+
+    await f.answer("thr_oracle_1", card, question);
+    await f.close(card);
+    await f.archived("thr_oracle_1");
+    f.archiveEvent("thr_oracle_1");
+    // The close writes "Thread archived" for this session; the record alone bounds its time.
+    expect(f.comments(card).join("\n")).toContain("Thread archived (automatic): @thread:thr_oracle_1");
+    expect((await f.listed(card)).oracleSessions).toEqual([{ ...session, endedAt: ARCHIVED }]);
+    expect(f.cost(card)).toEqual([{ threadId: "thr_oracle_1", from: Date.parse(STARTED), to: Date.parse(ARCHIVED) }]);
+    expect(f.reported(card)).toEqual({ sessions: [{ threadId: "thr_oracle_1", role: "oracle", spans: [{ from: STARTED, to: ARCHIVED }] }], gaps: [] });
+  });
+
+  it("ends once: an archive corrects a provisional end, and archiving the restored chat adds no time", async () => {
+    const f = await setup();
+    const card = f.card();
+    await f.delivered((await f.ask(card)).id);
+    await f.times("thr_oracle_1", STARTED, null);
+    onThreadGone(f.bb, { id: "thr_oracle_1" }, "not_found");
+    expect(f.history("thr_oracle_1")!.ended_at).toEqual(expect.any(String));
+    f.archiveEvent("thr_oracle_1");
+    expect(f.history("thr_oracle_1")).toEqual({ started_at: STARTED, ended_at: ARCHIVED });
+    onThreadGone(f.bb, { id: "thr_oracle_1", createdAt: Date.parse(STARTED), archivedAt: Date.parse("2026-01-02T14:00:00.000Z") }, "archived");
+    expect(f.history("thr_oracle_1")).toEqual({ started_at: STARTED, ended_at: ARCHIVED });
+  });
+
+  it("cannot be attached, assigned or sent to its own card or another", async () => {
+    const f = await setup();
+    const card = f.card("Own");
+    const other = f.card("Other");
+    await f.delivered((await f.ask(card)).id);
+    const sent = f.sent("thr_oracle_1").length;
+    const refused = /is a card's own Oracle/;
+    for (const task of [card, other]) {
+      const input = { taskId: task.id, threadId: "thr_oracle_1" };
+      await expect(f.harness.callRpc("taskThreadsAttach", input)).rejects.toThrow(refused);
+      await expect(f.harness.callRpc("delegateToThread", input)).rejects.toThrow(refused);
+      expect(f.store.tasks.listTaskThreads(task.id)).toEqual([]);
+    }
+    expect(f.sent("thr_oracle_1")).toHaveLength(sent);
+  });
+
+  it.each(["archived by hand", "started after the close"] as const)("reports the whole time of a session %s", async (how) => {
+    const f = await setup();
+    const card = f.card();
+    if (how === "archived by hand") {
+      await f.delivered((await f.ask(card)).id);
+    } else {
+      const held = gate();
+      f.start.hold = held.promise;
+      await f.ask(card);
+      await f.close(card, undefined, "canceled");
+      held.open();
+      await f.archived("thr_oracle_1");
+    }
+    await f.times("thr_oracle_1", STARTED, null);
+    f.archiveEvent("thr_oracle_1");
+    expect(f.reported(card)).toEqual({ sessions: [{ threadId: "thr_oracle_1", role: "oracle", spans: [{ from: STARTED, to: ARCHIVED }] }], gaps: [] });
+  });
+
+  it("takes the host's times on activation, also for a session archived while the plugin was down or unknown to the host", async () => {
+    const f = await setup();
+    const card = f.card();
+    const question = await f.ask(card);
+    await f.delivered(question.id);
+    await f.answer("thr_oracle_1", card, question);
+    await f.times("thr_oracle_1", STARTED, null);
+    // As the update backfills a bound session: from the card's creation.
+    const provisional = f.store.tasks.getTask(card.id)!.createdAt;
+    const backfill = () => f.db.prepare("UPDATE card_oracle_history SET started_at=?, ended_at=NULL").run(provisional);
+    backfill();
+    await f.structured.recoverOracleRoutes();
+    expect(f.history("thr_oracle_1")).toEqual({ started_at: STARTED, ended_at: null });
+
+    backfill();
+    f.world.threads.set("thr_oracle_1", { projectId: ORACLE_PROJECT, status: "idle", createdAt: Date.parse(STARTED), archivedAt: Date.parse(ARCHIVED) });
+    await f.structured.recoverOracleRoutes();
+    expect(f.history("thr_oracle_1")).toEqual({ started_at: STARTED, ended_at: ARCHIVED });
+
+    backfill();
+    f.harness.sdk.stub("threads.get", async () => { throw Object.assign(new Error("gone"), { code: "thread_not_found" }); });
+    await f.structured.recoverOracleRoutes();
+    expect(f.history("thr_oracle_1")).toEqual({ started_at: provisional, ended_at: expect.any(String) });
+  });
+
+  it("keeps a provisional start when the read after the start fails, until the archive event corrects it", async () => {
+    const f = await setup();
+    const held = gate();
+    f.start.hold = held.promise;
+    f.world.failGet = true;
+    const card = f.card();
+    await f.ask(card);
+    const asked = new Date().toISOString();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    held.open();
+    await vi.waitFor(() => expect(f.logged("oracle_lookup_inconclusive")).toHaveLength(1));
+    // The start is taken before the start call, during which the first turn begins.
+    expect(f.history("thr_oracle_1")!.started_at <= asked).toBe(true);
+    expect(f.history("thr_oracle_1")!.ended_at).toBeNull();
+    f.world.failGet = false;
+    f.archiveEvent("thr_oracle_1");
+    expect(f.history("thr_oracle_1")).toEqual({ started_at: STARTED, ended_at: ARCHIVED });
+  });
+
+  it.each(["delivery", "recovery"] as const)("saves the host's times when %s finds the session archived before the event", async (finder) => {
+    const f = await setup();
+    const card = f.card();
+    const question = await f.ask(card);
+    await f.delivered(question.id);
+    await f.times("thr_oracle_1", STARTED, null);
+    f.world.threads.set("thr_oracle_1", { projectId: ORACLE_PROJECT, status: "idle", createdAt: Date.parse(STARTED), archivedAt: Date.parse(ARCHIVED) });
+    if (finder === "delivery") await f.ask(card, "Second question?");
+    else await f.structured.recoverOracleRoutes();
+    await f.times("thr_oracle_1", STARTED, ARCHIVED);
   });
 });
 

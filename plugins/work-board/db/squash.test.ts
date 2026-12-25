@@ -4,6 +4,8 @@ import Database from "better-sqlite3";
 import { describe, expect, it } from "vitest";
 import { BASELINE_SQL, BASELINE_VERSION } from "./baseline";
 import { createStore } from "../api";
+import { ownedSpans } from "../costs";
+import { settleOracleHistory } from "./oracle-routes";
 import { deliveryHistoryTables, initializeTasksSchema, MIGRATIONS, pauseSpansTable } from "./schema";
 
 const open = (db: Database.Database) => initializeTasksSchema(db as never);
@@ -136,6 +138,36 @@ describe("squashed schema", () => {
     db.close();
   });
 
+  it("records the Oracle sessions bound at the update, from their card's creation", () => {
+    const db = new Database(":memory:");
+    const migrations = MIGRATIONS as Array<(typeof MIGRATIONS)[number]>;
+    const later = migrations.splice(migrations.findIndex((migration) => typeof migration === "string" && migration.includes("CREATE TABLE card_oracle_history")));
+    try { open(db); } finally { migrations.push(...later); }
+    db.prepare("INSERT INTO projects(id,name,prefix,color,created_at) VALUES ('p','Example','EXA','blue','t')").run();
+    db.prepare("INSERT INTO tasks(id,project_id,number,title,status,priority,position,created_at,updated_at) VALUES ('card','p',1,'Work','todo','none',1,'2026-01-01T00:00:00.000Z','t')").run();
+    db.prepare("INSERT INTO oracle_sessions (thread_id, task_id, tracker_id, bb_project_id) VALUES ('thr_oracle', 'card', 'p', 'proj_oracle')").run();
+    // The Oracle attached by hand before the update, next to an ordinary session.
+    const attach = db.prepare("INSERT INTO task_threads (id, task_id, thread_id, preset_name, title, live_status, attached_at, updated_at, role) VALUES (?, 'card', ?, 'Attached', 'Session', 'idle', 't', 't', ?)");
+    attach.run("link_oracle", "thr_oracle", "lead");
+    attach.run("link_worker", "thr_worker", "executor");
+    // And by the attach command to a second card, which leaves an entry there.
+    db.prepare("INSERT INTO tasks(id,project_id,number,title,status,priority,position,created_at,updated_at) VALUES ('other','p',2,'Other','todo','none',2,'2026-01-01T00:00:00.000Z','t')").run();
+    db.prepare("INSERT INTO task_threads (id, task_id, thread_id, preset_name, title, live_status, attached_at, updated_at) VALUES ('link_other', 'other', 'thr_oracle', 'Attached', 'Session', 'idle', '2026-01-01T00:30:00.000Z', 't')").run();
+    db.prepare("INSERT INTO comments (id, task_id, kind, author_name, thread_id, body, created_at) VALUES ('attached', 'other', 'system', 'Work Board', 'thr_oracle', 'Thread attached: @thread:thr_oracle', '2026-01-01T00:30:00.000Z')").run();
+
+    open(db); open(db);
+    expect(db.prepare("SELECT thread_id FROM task_threads").all()).toEqual([{ thread_id: "thr_worker" }]);
+    expect(db.prepare("SELECT thread_id, role FROM task_session_roles").all()).toEqual([{ thread_id: "thr_oracle", role: "lead" }]);
+    expect(db.prepare("SELECT * FROM card_oracle_history").all()).toEqual([{ thread_id: "thr_oracle", task_id: "card", started_at: "2026-01-01T00:00:00.000Z", ended_at: null }]);
+    const spans = () => ["card", "other"].map((id) => ownedSpans(db as never, [id]));
+    const own = { taskId: "card", threadId: "thr_oracle", from: Date.parse("2026-01-01T00:00:00.000Z"), to: null };
+    expect(spans()).toEqual([{ spans: [own], unsure: [] }, { spans: [], unsure: [] }]);
+    const archivedAt = Date.parse("2026-01-01T01:00:00.000Z");
+    settleOracleHistory(db as never, "thr_oracle", { archivedAt }, true, "2026-01-01T02:00:00.000Z");
+    expect(spans()).toEqual([{ spans: [{ ...own, to: archivedAt }], unsure: [] }, { spans: [], unsure: [] }]);
+    db.close();
+  });
+
   it("rolls back the baseline when initialization fails", () => {
     const db = new Database(":memory:");
     const wrapper = new Proxy(db, { get(target, property) {
@@ -172,8 +204,9 @@ describe("delivery history migration", () => {
       const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
       taskId = store.tasks.createTask({ projectId: project.id, title: "Work" }).id;
       for (const [threadId, role, reason] of [["thr_lead", "lead", "released"], ["thr_reviewer", "review", "archived"]] as const) {
-        const { id } = link(store, threadId);
-        db.prepare("UPDATE task_threads SET role = ? WHERE id = ?").run(role, id);
+        // Plain SQL: today's link write reads tables this old schema does not have.
+        const id = `link_${threadId}`, at = new Date().toISOString();
+        db.prepare("INSERT INTO task_threads (id, task_id, thread_id, preset_name, title, live_status, attached_at, updated_at, role) VALUES (?, ?, ?, 'Attached', ?, 'idle', ?, ?, ?)").run(id, taskId, threadId, threadId, at, at, role);
         store.tasks.retireTaskThread(id, reason);
       }
       // Both records name one session; the archived role is half a second later, written with another precision.

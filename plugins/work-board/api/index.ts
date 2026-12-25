@@ -19,7 +19,7 @@ import { assertNoSecrets } from "../shared/secret-guard";
 import { createHash, randomUUID } from "node:crypto";
 import { ORACLE_HELD, UNANSWERED_QUESTION } from "../db/waiting-on-owner";
 import { pausedOnOracle } from "../plans/pause";
-import { oracleHeldIds } from "../db/oracle-routes";
+import { cardOracleHistory, oracleHeldIds } from "../db/oracle-routes";
 import { OPEN_QUESTION_SQL } from "../shared/questions";
 import { NOT_ITERATION_QUESTION } from "../db/iteration-questions";
 import { isClosedStatus } from "../shared/workflow-policy";
@@ -43,7 +43,7 @@ import { projectConfigHandlers } from "../config";
 import { writeProjectUpdate } from "../config/project-update";
 import { assertPlanFlagsKept, refusePluginWrite, statusFlagWrites } from "../config/manager-settings";
 import { replaceCatalog } from "../session-roles/service";
-import { sessionRoleCatalog } from "../session-roles/catalog";
+import { ORACLE_ROLE, sessionRoleCatalog } from "../session-roles/catalog";
 import { queueHandlers } from "../queue/rpc";
 import { transitionHandlers } from "../transitions/rpc";
 import { scheduleHandlers } from "../schedule/service";
@@ -2191,7 +2191,9 @@ export function registerHandlers(
       const { links, availability } = input.reconcile === false
         ? { links: store.tasks.listTaskThreads(input.taskId), availability: {} }
         : await reconcileTaskThreadsWithAvailability(bb, store.tasks, input.taskId);
+      const oracle = input.role === undefined || input.role === ORACLE_ROLE ? cardOracleHistory(bb.storage.database(), input.taskId) : [];
       return {
+        ...(oracle.length ? { oracleSessions: oracle.map((session) => ({ ...session, role: ORACLE_ROLE })) } : {}),
         ...(input.roleAvailability ? { roleAvailability: availability } : {}),
         taskThreads: input.role === undefined ? links : links.filter((link) => link.role === input.role),
         retiredLeads: input.role === undefined || input.role === "lead" ? store.tasks.listRetiredLeads(input.taskId) : [],

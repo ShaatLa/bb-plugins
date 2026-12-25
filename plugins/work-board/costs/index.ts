@@ -43,6 +43,8 @@ export type OwnedSpan = { taskId: string; threadId: string; from: number; to: nu
  * (a manager, a reviewer) and parent-fallback links (an orchestrator stands in for a finished worker) never own time. Spans
  * come grouped by thread, oldest first, and merge only within one task. `unsure` lists the (task, thread) pairs whose bounds
  * the rows do not establish: an end with no recorded start, or a start with neither an end nor a surviving link.
+ * A card's own Oracle has no link: its history record alone gives the start and end, and no card's entries about that
+ * thread are read.
  */
 export function ownedSpans(db: Db, taskIds: readonly string[]): { spans: OwnedSpan[]; unsure: { taskId: string; threadId: string }[] } {
   const wanted = new Set(taskIds);
@@ -50,11 +52,12 @@ export function ownedSpans(db: Db, taskIds: readonly string[]): { spans: OwnedSp
   const opens = "(c.body LIKE 'Thread attached%' OR c.body LIKE 'Dispatched to %')";
   const closes = "(c.body LIKE 'Thread detached%' OR c.body LIKE 'Thread archived (automatic):%')";
   // Every attachment of every thread that touched the tasks, on any task: needed to see where it moved on.
-  const rows = db.prepare<[string, string], Event>(`
+  const rows = db.prepare<[string, string, string], Event>(`
     WITH threads(id) AS (
       SELECT c.thread_id FROM comments c WHERE c.task_id IN (SELECT value FROM json_each(?)) AND c.kind = 'system'
         AND c.thread_id LIKE 'thr_%' AND (${opens} OR ${closes})
       UNION SELECT thread_id FROM task_threads WHERE task_id IN (SELECT value FROM json_each(?)) AND preset_name != 'Parent thread'
+      UNION SELECT thread_id FROM card_oracle_history WHERE task_id IN (SELECT value FROM json_each(?))
     )
     SELECT c.task_id, c.thread_id, c.created_at AS at, t.created_at AS created,
       CASE WHEN c.body LIKE 'Thread attached (parent fallback):%' THEN 'fallback'
@@ -62,11 +65,19 @@ export function ownedSpans(db: Db, taskIds: readonly string[]): { spans: OwnedSp
       c.body LIKE 'Dispatched to %' AS dispatch
     FROM comments c JOIN tasks t ON t.id = c.task_id
     WHERE c.kind = 'system' AND c.thread_id IN (SELECT id FROM threads) AND (${opens} OR ${closes})
+      AND NOT EXISTS (SELECT 1 FROM card_oracle_history h WHERE h.thread_id = c.thread_id)
     UNION ALL
     SELECT l.task_id, l.thread_id, l.attached_at, t.created_at, 'link', 0
     FROM task_threads l JOIN tasks t ON t.id = l.task_id
     WHERE l.thread_id IN (SELECT id FROM threads) AND l.preset_name != 'Parent thread'
-  `).all(wantedJson, wantedJson);
+    UNION ALL
+    SELECT h.task_id, h.thread_id, h.started_at, t.created_at, 'link', 0
+    FROM card_oracle_history h JOIN tasks t ON t.id = h.task_id WHERE h.thread_id IN (SELECT id FROM threads)
+    UNION ALL
+    -- An end at the start itself still sorts after it: the interval stays bounded.
+    SELECT h.task_id, h.thread_id, CASE WHEN h.ended_at <= h.started_at THEN strftime('%Y-%m-%dT%H:%M:%fZ', h.started_at, '+0.001 seconds') ELSE h.ended_at END, t.created_at, 'detach', 0
+    FROM card_oracle_history h JOIN tasks t ON t.id = h.task_id WHERE h.thread_id IN (SELECT id FROM threads) AND h.ended_at IS NOT NULL
+  `).all(wantedJson, wantedJson, wantedJson);
   // Chronological; a link sorts after an event at the same instant (it mirrors the attach). The task id settles two
   // attachments at the same instant the same way whichever tasks are asked for.
   rows.sort((x, y) => x.at.localeCompare(y.at) || Number(x.event === "link") - Number(y.event === "link") || x.task_id.localeCompare(y.task_id));

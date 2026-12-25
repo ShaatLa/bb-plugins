@@ -42,6 +42,7 @@ import {
 import { evidenceSchema } from "../shared/contract.js";
 import { noPlanCreateRefusal, noPlanGateRefusal, planGateRefusal, type PlanState } from "../shared/plan.js";
 import { initializeTasksSchema } from "./schema";
+import { assertNotOracleSession } from "./oracle-routes";
 import {
   TASK_SORTS,
   TASKS_PAGE_DEFAULT_LIMIT,
@@ -2672,6 +2673,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     requireTask(input.taskId);
     const previous = getTaskThreadByThreadId(input.taskId, input.threadId);
     if (!previous) {
+      assertNotOracleSession(db, input.threadId);
       endPauses(db, input.taskId, "takeover", input.threadId);
       // A session attached again is live again; its retired record would be a second line for the same session.
       db.prepare<[string, string]>("DELETE FROM task_retired_leads WHERE task_id = ? AND thread_id = ?").run(input.taskId, input.threadId);

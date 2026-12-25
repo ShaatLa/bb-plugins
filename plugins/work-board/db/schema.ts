@@ -315,6 +315,19 @@ export const MIGRATIONS: readonly Migration[] = [
    ALTER TABLE task_pauses ADD COLUMN wait_task_id TEXT;`,
   // A lead message the active-card limit holds asked for this return: that message brings the lead the news, so no resume notice does.
   `ALTER TABLE task_pause_resume_requests ADD COLUMN held_message INTEGER NOT NULL DEFAULT 0;`,
+  // Every card's own Oracle session, for its cost, time and listing: the binding in oracle_sessions ends before the session does.
+  // A session bound at the update starts at its card's creation until the host says when. Local to this database: never exported.
+  `CREATE TABLE card_oracle_history (
+     thread_id TEXT PRIMARY KEY,
+     task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+     started_at TEXT NOT NULL,
+     ended_at TEXT
+   );
+   CREATE INDEX idx_card_oracle_history_task ON card_oracle_history(task_id);
+   INSERT INTO card_oracle_history (thread_id, task_id, started_at)
+     SELECT s.thread_id, s.task_id, t.created_at FROM oracle_sessions s JOIN tasks t ON t.id = s.task_id;
+   -- A bound session attached by hand stops being a worker; the delete triggers keep its saved role.
+   DELETE FROM task_threads WHERE thread_id IN (SELECT thread_id FROM card_oracle_history);`,
 ];
 
 /** Initialize a fresh database or open one already upgraded through 0.229.1. */

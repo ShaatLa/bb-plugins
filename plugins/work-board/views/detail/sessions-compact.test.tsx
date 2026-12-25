@@ -25,12 +25,12 @@ const pullRequest = { url: "https://github.com/acme/bb/pull/12", number: 12, tit
 function Sessions({ threads, retired = [], current = task, pullRequests }: { threads: Link[]; retired?: object[]; current?: typeof task; pullRequests?: (typeof pullRequest)[] }) {
   return <TasksRefreshProvider><TaskSessions task={current} threads={threads} pullRequests={pullRequests} unavailableThreadIds={[]} /><span data-retired={retired.length} /><button type="button">After</button></TasksRefreshProvider>;
 }
-const mount = (threads: Link[], options: { retired?: object[]; task?: typeof task; pullRequests?: (typeof pullRequest)[]; rolesLoading?: boolean; defaults?: (args: { threadId: string; signal?: AbortSignal }) => unknown } = {}) => {
+const mount = (threads: Link[], options: { oracle?: object[]; retired?: object[]; task?: typeof task; pullRequests?: (typeof pullRequest)[]; rolesLoading?: boolean; defaults?: (args: { threadId: string; signal?: AbortSignal }) => unknown } = {}) => {
   const defaultExecutionOptions = vi.fn(options.defaults ?? (async ({ threadId }: { threadId: string }) => model(threadId)));
   const slot = renderSlot({ component: Sessions }, { threads, retired: options.retired, current: options.task, pullRequests: options.pullRequests }, {
     sdk: { threads: { defaultExecutionOptions } } as never,
     openUrl: () => true,
-    rpc: { getSessionRoles: () => (options.rolesLoading ? new Promise(() => {}) : catalog), listTaskThreads: () => ({ taskThreads: threads, retiredLeads: options.retired ?? [] }) },
+    rpc: { getSessionRoles: () => (options.rolesLoading ? new Promise(() => {}) : catalog), listTaskThreads: () => ({ taskThreads: threads, retiredLeads: options.retired ?? [], ...(options.oracle ? { oracleSessions: options.oracle } : {}) }) },
   });
   return { slot, defaultExecutionOptions };
 };
@@ -545,4 +545,26 @@ it("does not let a read from before working, idle, working vouch for the returne
   act(() => calls[1]!.resolve("newest"));
   await waitFor(() => expect(row.textContent).toContain("newest · high"));
   expect(calls).toHaveLength(2);
+});
+
+it.each([["started", null], ["ended", "2026-01-03T00:00:00.000Z"]] as const)("shows the card's Oracle, %s, with its chat and no role picker, outside the counted rest", async (word, endedAt) => {
+  const threads = [link(1, "A", "reader", "idle"), link(2, "B", "reader", "idle"), link(3, "C", "critic", "completed")];
+  const { slot } = mount(threads, { oracle: [{ threadId: "thr_oracle", role: "oracle", startedAt: "2026-01-01T00:00:00.000Z", endedAt }] });
+  const open = await slot.findByRole("button", { name: "Open thread Oracle · EXA-12" });
+  const row = open.closest("[data-oracle-session]") as HTMLElement;
+  expect(row.textContent).toMatch(new RegExp(`^Oracle.*${word} `));
+  expect(row.querySelector("select")).toBeNull();
+  expect(slot.getByRole("button", { name: /more sessions/ }).textContent).toContain("3 more sessions");
+  expect(within(slot.getByRole("region", { name: "Sessions" })).getByText("4 total")).toBeTruthy();
+  fireEvent.click(open);
+  await waitFor(() => expect(JSON.stringify(slot.navigateCalls)).toContain("thr_oracle"));
+});
+
+it("does not offer the oracle role, even from a catalog that lists it", async () => {
+  catalog.roles.push({ key: "oracle", label: "Oracle" });
+  try {
+    const { slot } = mount([link(1, "Alpha", "reader")]);
+    const picker = (await slot.findByLabelText("Role of Alpha")) as HTMLSelectElement;
+    expect([...picker.options].map((option) => option.value)).toEqual(["", "lead", "reader", "critic"]);
+  } finally { catalog.roles.pop(); }
 });

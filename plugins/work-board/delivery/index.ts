@@ -10,6 +10,7 @@ import { isClosed, isClosedAsDone, resolveRoles } from "../shared/status-roles";
 import { DEFAULT_TASK_STATUSES, statusLabel } from "../shared/statuses";
 import { effectiveInProgressStatus } from "../shared/workflow-policy";
 import { isImportEntry } from "../transitions/rpc";
+import { ORACLE_ROLE } from "../shared/session-roles";
 
 type Db = ReturnType<BbPluginApi["storage"]["database"]>;
 type Input = z.output<(typeof publicRpcContract)["deliveryHistory"]["input"]>;
@@ -150,13 +151,14 @@ function details(db: Db, page: History[]): Card[] {
   const spansByTask = group(spans, (span) => span.taskId);
   const unsureByTask = group(unsure, (pair) => pair.taskId);
   const roles = new Map<string, Map<string, string>>();
-  // The current link's role wins over the last one saved for reports.
-  for (const row of db.prepare<[string, string], { task_id: string; thread_id: string; role: string }>(`
+  // The current link's role wins over the last one saved for reports, and the card's Oracle history over both.
+  for (const row of db.prepare<[string, string, string], { task_id: string; thread_id: string; role: string }>(`
     SELECT task_id, thread_id, role FROM (
       SELECT 0 AS rank, task_id, thread_id, role FROM task_session_roles WHERE task_id ${onPage}
       UNION ALL SELECT 1, task_id, thread_id, role FROM task_threads WHERE task_id ${onPage} AND role IS NOT NULL
+      UNION ALL SELECT 2, task_id, thread_id, '${ORACLE_ROLE}' FROM card_oracle_history WHERE task_id ${onPage}
     ) ORDER BY rank
-  `).all(ids, ids)) roles.set(row.task_id, (roles.get(row.task_id) ?? new Map<string, string>()).set(row.thread_id, row.role));
+  `).all(ids, ids, ids)) roles.set(row.task_id, (roles.get(row.task_id) ?? new Map<string, string>()).set(row.thread_id, row.role));
 
   const code = db.prepare<[string], { id: string; task_id: string; created_at: string; evidence: string }>(
     `SELECT id, task_id, created_at, evidence FROM comments WHERE task_id ${onPage} AND evidence IS NOT NULL`,

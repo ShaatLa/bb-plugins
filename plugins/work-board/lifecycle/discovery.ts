@@ -3,6 +3,7 @@ import type { TasksApiStore } from "../api";
 import { errorMessage } from "../shared/errors";
 import { recordThreadLink, threadLiveStatus, threadUnavailable } from "./thread-links";
 import { isClosedStatus } from "../shared/workflow-policy";
+import { isOracleSession } from "../db/oracle-routes";
 import { KEY_GROUP_SOURCE, expandKeyGroup } from "../shared/thread-role";
 
 type Thread = Pick<Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["get"]>>,
@@ -28,6 +29,7 @@ export function attachNamedTaskThread(bb: BbPluginApi, store: TasksApiStore, thr
   const closed = (task: { projectId: string; status: string }) => isClosedStatus(projects.find((project) => project.id === task.projectId)!, task.status);
   const attached = new Set(store.tasks.listTaskThreadsByThreadId(thread.id).map((link) => link.taskId));
   const db = bb.storage.database();
+  if (isOracleSession(db, thread.id)) return;
   for (const key of keys) {
     const task = store.tasks.getTaskByKey(key);
     if (!task || !projectIds.has(task.projectId) || attached.has(task.id) || task.archivedAt || closed(task)) continue;

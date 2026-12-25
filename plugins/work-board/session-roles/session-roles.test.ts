@@ -197,6 +197,31 @@ describe("session roles", () => {
     await f.harness.dispose();
   });
 
+  it("never assigns the system's oracle role, even from a stored catalog that lists it", async () => {
+    const f = await setup();
+    const roles = [...DEFAULT_SESSION_ROLES, { key: "oracle", label: "Oracle" }];
+    f.db.prepare("INSERT INTO session_roles(project_id, roles, revision, updated_at) VALUES (?, ?, 1, '2026-01-01')").run(f.projectId, JSON.stringify(roles));
+    const taskId = f.taskId("EXA-1");
+    await expect(f.call("taskThreadsAttach", { taskId, threadId: "thr_a", role: "oracle" }, GATE)).rejects.toThrow(/not one of the project's session roles/);
+    await f.call("taskThreadsAttach", { taskId, threadId: "thr_a" });
+    await expect(owner(f, taskId, "thr_a", "oracle")).rejects.toThrow(/not one of the project's session roles/);
+    expect(f.roles("EXA-1")).toEqual([{ thread_id: "thr_a", role: null }]);
+    expect(JSON.parse(await f.ok("config", "get", "sessionRoles", "--project", "EXA", "--json")).values.sessionRoles).toEqual(roles);
+    await f.harness.dispose();
+  });
+
+  it("cannot add the oracle key to a catalog, and keeps one that already lists it editable", async () => {
+    const f = await setup();
+    const roles = [...DEFAULT_SESSION_ROLES, { key: "oracle", label: "Oracle" }];
+    const save = (next: unknown, expectedRevision: number) => f.call("updateSessionRoles", { projectId: f.projectId, roles: next, expectedRevision }, { kind: "client" });
+    await expect(save(roles, 0)).rejects.toThrow(/reserved/);
+    f.db.prepare("INSERT INTO session_roles(project_id, roles, revision, updated_at) VALUES (?, ?, 1, '2026-01-01')").run(f.projectId, JSON.stringify(roles));
+    await save([...roles].reverse(), 1);
+    await save(DEFAULT_SESSION_ROLES, 2);
+    await expect(save(roles, 3)).rejects.toThrow(/reserved/);
+    await f.harness.dispose();
+  });
+
   it("hands the lead slot to the newest lead, keeping the old one as a former lead", async () => {
     const f = await setup();
     const id = f.taskId("EXA-1");

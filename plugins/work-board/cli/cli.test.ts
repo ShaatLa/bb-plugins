@@ -359,6 +359,22 @@ describe("bb work-board CLI", () => {
     } finally { await harness.dispose(); }
   });
 
+  it("lists a card's own Oracle among its sessions", async () => {
+    const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+    await plugin(bb);
+    await harness.runCli(["project", "create", "--name", "Oracle", "--prefix", "ORA"]);
+    await harness.runCli(["create", "--project", "ORA", "--title", "Card"]);
+    const store = createStore(bb);
+    bb.storage.database().prepare("INSERT INTO card_oracle_history (thread_id, task_id, started_at) VALUES ('thr_oracle', ?, '2026-01-01T00:00:00.000Z')").run(store.tasks.getTaskByKey("ORA-1")!.id);
+    try {
+      expect(stdout(await harness.runCli(["threads", "ORA-1"]))).toMatch(/thr_oracle\s+Oracle\s+open\s+-\s+Oracle · ORA-1/);
+      expect(JSON.parse(stdout(await harness.runCli(["threads", "ORA-1", "--json"]))).oracleSessions).toEqual([{ threadId: "thr_oracle", role: "oracle", startedAt: "2026-01-01T00:00:00.000Z", endedAt: null }]);
+      bb.storage.database().prepare("UPDATE card_oracle_history SET ended_at = '2026-01-01T01:00:00.000Z'").run();
+      expect(stdout(await harness.runCli(["threads", "ORA-1", "--role", "oracle"]))).toMatch(/thr_oracle\s+Oracle\s+ended/);
+      expect(stdout(await harness.runCli(["threads", "ORA-1", "--role", "lead"]))).not.toContain("thr_oracle");
+    } finally { await harness.dispose(); }
+  });
+
   const noLeadHint = (key: string) => `${key} has no lead and this session has no role. To take the lead role, call work_board_set_card_session_role {"key":"${key}","role":"lead"} without threadId. If that tool is not available, the owner can set the role in the card's role picker.`;
 
   async function hintBoard() {

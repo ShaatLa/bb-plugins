@@ -5,6 +5,7 @@ import { errorMessage } from "../shared/errors";
 import { isClosedStatus } from "../shared/workflow-policy";
 import { reviewRoleOf } from "../shared/thread-role";
 import { isStepThread } from "../pipeline/state";
+import { isOracleSession } from "../db/oracle-routes";
 
 type SdkThread = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["get"]>>;
 /**
@@ -190,6 +191,7 @@ async function reconcile(
       if (
         parent &&
         removed &&
+        !isOracleSession(bb.storage.database(), parent.id) &&
         store.listTaskThreads(taskId).length === 0 &&
         // A finished task needs no responsible session; the fallback only keeps open work accountable.
         !parentCardClosed(store, taskId)

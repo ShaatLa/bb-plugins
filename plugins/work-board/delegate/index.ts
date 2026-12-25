@@ -17,6 +17,7 @@ import { noticeFormerLead } from "../session-roles/notice";
 import { applyLeadStart } from "../session-roles/lead-start";
 import { activeTriage } from "../triage/store";
 import { LEAD_ROLE } from "../session-roles/catalog";
+import { assertNotOracleSession } from "../db/oracle-routes";
 import { rowOf as queueRowOf, currentStay, queuedLaunch, statusRevision, type QueuedLaunch } from "../queue/store";
 import { BACKLOG_STATUS } from "../shared/status-roles";
 import { threadUnavailable } from "../lifecycle/thread-links";
@@ -645,6 +646,8 @@ export async function delegateToExistingThread(
       "Choose a thread that is not archived, deleted, or stopping",
     );
   }
+  // A card's own Oracle is refused before anything is sent to it.
+  assertNotOracleSession(bb.storage.database(), thread.id);
   // Before the prompt is built, any reservation or hook: a session whose environment is gone cannot take the card.
   await assertSessionDeliverable(bb, thread.id, thread);
   const comments = store.tasks.listComments(task.id);

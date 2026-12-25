@@ -9,7 +9,7 @@ import { Icon } from "@/components/ui/icon";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { entryId, entryThreads, needsAttention, planSessions, shortTitle, type HeldEntry, type SessionEntry } from "./session-list.js";
 import { useSessionModel, useSessionModelStore, type SessionModelStore } from "./session-model.js";
-import type { Task, TaskPullRequest, TaskThread } from "../../shared/contract.js";
+import type { OracleSession, Task, TaskPullRequest, TaskThread } from "../../shared/contract.js";
 import { useOpenThread } from "../../components/open-thread";
 import { useRpc } from "@get-bb/plugin-sdk/app";
 import type { DelegationRpcContract } from "../../delegate/contract.js";
@@ -20,6 +20,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 
 import { rolelessLabel, rolelessSummary, type RoleAvailability } from "../../session-roles/guidance";
+import { ORACLE_ROLE } from "../../shared/session-roles.js";
 
 const REACTIVATE = "__reactivate-lead";
 const roleLabel = (thread: TaskThread, label: string) => (thread.role === "lead" ? (thread.historicalLead ? "Former lead" : "Active lead") : label);
@@ -83,7 +84,8 @@ function RolePicker({ task, thread, roles, onError }: { task: Task; thread: Task
       <option value="">{noRoleLabel(thread.roleAvailability)}</option>
       {retired ? <option value={thread.role!}>{roleLabel(thread, thread.role!)} (removed)</option> : null}
       {/* The slot's holder reads Active lead and a replaced lead Former lead, from the stored fact: there is no second, plain Lead badge. */}
-      {roles.map((role) => <option key={role.key} value={role.key}>{role.key === thread.role ? roleLabel(thread, role.label) : role.label}</option>)}
+      {/* A catalog may still list Work Board's own `oracle`: it is not a choice. */}
+      {roles.filter((role) => role.key !== ORACLE_ROLE || role.key === thread.role).map((role) => <option key={role.key} value={role.key}>{role.key === thread.role ? roleLabel(thread, role.label) : role.label}</option>)}
       {thread.role === "lead" && thread.historicalLead ? <option value={REACTIVATE}>Make active lead</option> : null}
     </select>
   );
@@ -206,6 +208,19 @@ function SessionRow({ thread, ctx, current, nested }: { thread: LinkedThread; ct
   );
 }
 
+/** The card's own Oracle: not a worker, so it has no role picker and no live status, only its chat and when it began or ended. */
+function OracleRow({ session, taskKey }: { session: OracleSession; taskKey: string }) {
+  const openThread = useOpenThread();
+  const title = `Oracle · ${taskKey}`;
+  return (
+    <div data-oracle-session={session.threadId} className="flex min-w-0 items-center gap-1.5 py-1.5">
+      <span className="shrink-0 text-muted-foreground">Oracle</span>
+      <button type="button" aria-label={`Open thread ${title}`} className="min-w-0 flex-auto truncate text-left font-medium hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring" onClick={() => openThread(session.threadId)}>{title}</button>
+      <span className="shrink-0 whitespace-nowrap text-muted-foreground">{session.endedAt === null ? "started" : "ended"} {formatRelativeTime(session.endedAt ?? session.startedAt)}</span>
+    </div>
+  );
+}
+
 /** Sessions with the same role and the same original title, one expandable row; the members use the single-session row. */
 function GroupRow({ group, ctx, open, onToggle }: { group: Extract<SessionEntry<LinkedThread>, { type: "group" }>; ctx: RowContext; open: boolean; onToggle: () => void }) {
   const panel = useId();
@@ -241,10 +256,14 @@ export function TaskSessions({ task, threads, pullRequests, unavailableThreadIds
   const store = useSessionModelStore();
   const catalog = useTasksQuery((client) => client.call("getSessionRoles", { projectId: task.projectId }), ["projects:changed"], [task.projectId]);
   // History of leads whose link cleanup removed (archived, deleted, missing, released): a stored read, since the thread list above already reconciled.
-  const retired = useTasksQuery(async (client) => (await client.call("listTaskThreads", { taskId: task.id, reconcile: false })).retiredLeads ?? [], ["threads:changed"], [task.id], { relevantTaskIds: [task.id] });
+  const stored = useTasksQuery(async (client) => {
+    const { retiredLeads, oracleSessions } = await client.call("listTaskThreads", { taskId: task.id, reconcile: false });
+    return { retired: retiredLeads ?? [], oracle: oracleSessions ?? [] };
+  }, ["threads:changed"], [task.id], { relevantTaskIds: [task.id] });
   const needsRole = threads.filter((thread) => thread.role === null && thread.roleAvailability === "live").length;
   const plan = planSessions(threads, held);
-  const history = retired.data ?? [];
+  const history = stored.data?.retired ?? [];
+  const oracle = stored.data?.oracle ?? [];
   const hiddenCount = plan.hidden.reduce((sum, entry) => sum + entryThreads(entry).length, 0) + history.length;
   // A single hidden row is shown at once: a button for it would hide no more than it costs.
   // It stays shown while a row it would have hidden has focus: removing that row, or the one beside it, takes the focus away.
@@ -282,7 +301,7 @@ export function TaskSessions({ task, threads, pullRequests, unavailableThreadIds
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
         <span className="text-muted-foreground">Sessions</span>
         {/* The counts stay in the header when the list is collapsed; a leader's history is not counted. */}
-        <span className="text-muted-foreground">{plan.total} total</span>
+        <span className="text-muted-foreground">{plan.total + oracle.length} total</span>
         {plan.working ? <span className={THREAD_STATUS_META.working.textClassName}>{plan.working} working</span> : null}
         {plan.failed ? <span className={THREAD_STATUS_META.failed.textClassName}>{plan.failed} failed</span> : null}
         {needsRole ? <span className="text-muted-foreground">{rolelessSummary(needsRole)}</span> : null}
@@ -294,6 +313,7 @@ export function TaskSessions({ task, threads, pullRequests, unavailableThreadIds
       <div className="flex flex-col gap-1">
         {plan.lead ? <SessionRow thread={plan.lead} ctx={base} current /> : null}
         {plan.priority.map((entry) => renderEntry(entry, priorityCtx))}
+        {oracle.map((session) => <OracleRow key={session.threadId} session={session} taskKey={task.key} />)}
         {collapse ? (
           <div
             ref={disclosure}
@@ -309,7 +329,7 @@ export function TaskSessions({ task, threads, pullRequests, unavailableThreadIds
             </div>
           </div>
         ) : <>{plan.hidden.map((entry) => renderEntry(entry, hiddenCtx))}{historyRows}</>}
-        {!threads.length && !history.length ? <span className="inline-block py-1 text-muted-foreground">None</span> : null}
+        {!threads.length && !history.length && !oracle.length ? <span className="inline-block py-1 text-muted-foreground">None</span> : null}
       </div>
       {roleError ? <p role="alert" className="py-1 text-destructive">{roleError}</p> : null}
       {choosing ? <ThreadChooserDialog kind="task" taskId={task.id} projectId={task.projectId} onClose={() => setChoosing(false)} /> : null}
