@@ -14,9 +14,9 @@ export function rotationInstruction(input: RotationTextInput): string {
   const launch = method === "card"
     ? `Find your model's tier with bb agent-spawn-gate config get modelTiers --project ${project}. Replace <tier> and <effort> with your own values.\n${gate} --role manager --tier <tier> --effort <effort> --environment ${environment} --task "$(cat <<'EOF'\n<Write your handover here>\n\n${successor}\nEOF\n)"`
     : method === "script"
-      ? `${gate} --role manager\nSupply the remaining arguments required by the project's script. If it does not support the manager role, launch as the project's rules describe.`
+      ? `Launch as the project's rules describe. If the project's script has a manager role, you can use this command:\n${gate} --role manager\nSupply the remaining arguments required by the script.`
       : `bb thread spawn --project ${project} --parent-thread ${manager} --environment ${environment} --provider ${provider} --model <your model> --reasoning-level <yours> --prompt-file - <<'EOF'\n<Write your handover here>\n\n${successor}\nEOF`;
-  return `Rotate the Work Board manager for ${tracker}. Write the handover in the successor's task text, only information not already on cards; do not create a separate file. Paste this ready block unchanged:\n\n${successor}\n\nLaunch the successor in your folder and on your model:\n\n${launch}\n\nAfter launch, take no new work and do not archive yourself. End your turn. To decline, start nothing, give the reason in your last reply and end your turn.`;
+  return `Rotate the Work Board manager for ${tracker}. Write the handover in the successor's task text, only information not already on cards; do not keep the handover anywhere but in that task text. Paste this ready block unchanged:\n\n${successor}\n\nLaunch the successor in your folder and on your model:\n\n${launch}\n\nAfter launch, take no new work and do not archive yourself. End your turn. To decline, start nothing, give the reason in your last reply and end your turn.`;
 }
 
 export function successorInstruction(tracker: string, oldManager: string, successor: string, reports: string[]): string {

@@ -8,6 +8,7 @@ import { activeRotation, notifyFailure } from "./manager-rotation";
 import { successorInstruction } from "./manager-rotation-text";
 import { reportRoute } from "../config/report-notifications";
 import { resolveRoles } from "../shared/status-roles";
+import { livePauseSql } from "../pause/live";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 interface ManagerRow {
@@ -203,7 +204,8 @@ export function registerManagerClaim(bb: BbPluginApi): void {
         if (eligible) {
           const project = db.prepare<[string], { prefix: string; statuses: string | null; workflow_policy: string | null }>("SELECT prefix,statuses,workflow_policy FROM projects WHERE id=?").get(tracker)!;
           const closed = resolveRoles({ statuses: project.statuses ? JSON.parse(project.statuses) : null, workflowPolicy: project.workflow_policy ? JSON.parse(project.workflow_policy) : null }).closed;
-          const rows = db.prepare<[string], { id: string; number: number; status: string; progress_kind: string | null; progress_updated_by: string | null }>("SELECT id,number,status,progress_kind,progress_updated_by FROM tasks WHERE project_id=? AND archived_at IS NULL AND pending_report_id IS NOT NULL").all(tracker);
+          const rows = db.prepare<[string, string], { id: string; number: number; status: string; progress_kind: string | null; progress_updated_by: string | null }>(`SELECT id,number,status,progress_kind,progress_updated_by FROM tasks WHERE project_id=? AND archived_at IS NULL AND pending_report_id IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM task_pauses x WHERE x.task_id=tasks.id AND x.applied=1 AND x.signal<>'held' AND ${livePauseSql("x")})`).all(tracker, new Date().toISOString());
           const reports = rows.filter(row => {
             if (closed.includes(row.status)) return false;
             const route = row.progress_kind === null ? "manager" : reportRoute(db, tracker, row.progress_kind);

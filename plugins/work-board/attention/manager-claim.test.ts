@@ -363,6 +363,17 @@ it("lists unanswered manager reports in the successor instructions", async () =>
   const f = fixture();
   const pending = f.store.tasks.createTask({ projectId: f.tracker.id, title: "Pending" });
   const answered = f.store.tasks.createTask({ projectId: f.tracker.id, title: "Answered" });
+  const reported = (title: string, signal: string, until: string | null) => {
+    const task = f.store.tasks.createTask({ projectId: f.tracker.id, title });
+    f.db.prepare("UPDATE tasks SET pending_report_id=?, progress_kind=NULL WHERE id=?").run(`report_${task.id}`, task.id);
+    f.db.prepare("INSERT INTO task_pauses(id, task_id, source, signal, thread_id, reason, started_at, until, applied) VALUES (?, ?, 'manual', ?, 'thr_lead', 'Waiting', ?, ?, 1)")
+      .run(`pause_${task.id}`, task.id, signal, new Date(Date.now()-60_000).toISOString(), until);
+    return task;
+  };
+  const later = new Date(Date.now()+60_000).toISOString();
+  const paused = reported("Paused", "manual", later);
+  const expired = reported("Pause run out", "manual", new Date(Date.now()-1_000).toISOString());
+  const blocked = reported("Waits for a predecessor", "held", null);
   f.db.prepare("UPDATE tasks SET pending_report_id=?, progress_kind=NULL WHERE id=?").run("report_example", pending.id);
   f.db.prepare("UPDATE tasks SET pending_report_id=NULL, progress_kind=NULL WHERE id=?").run(answered.id);
   f.db.prepare("INSERT INTO manager_rotations(id, tracker_id, manager, state, started_at, expires_at) VALUES (?, ?, ?, 'active', ?, ?)").run("rotation_example", f.tracker.id, OLD, new Date(Date.now()-1000).toISOString(), new Date(Date.now()+60_000).toISOString());
@@ -371,6 +382,9 @@ it("lists unanswered manager reports in the successor instructions", async () =>
   const result = await f.claim();
   expect(result).toEqual(expect.stringContaining(pending.key));
   expect(result).not.toEqual(expect.stringContaining(answered.key));
+  const listed = /Review unanswered card reports: (.*)\./.exec(String(result))![1]!.split(", ");
+  expect(listed).not.toContain(paused.key);
+  expect(listed.sort()).toEqual([pending.key, expired.key, blocked.key].sort());
 });
 
 it("refuses an unrelated session even while a rotation is active", async () => {

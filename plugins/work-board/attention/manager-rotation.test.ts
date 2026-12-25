@@ -28,6 +28,9 @@ it.each(["card", "script", null] as const)("includes the right identifiers and l
   expect(text).toContain("work_board_claim_manager");
   if (method !== "script") expect(text).toContain("env_example");
   expect(successorInstruction("EXA", "thr_old", "thr_new", ["EXA-1"])).toContain("EXA-1");
+  expect(text).toContain("do not keep the handover anywhere but in that task text");
+  expect(text).not.toContain("separate file");
+  if (method === "script") expect(text.indexOf("project's rules describe")).toBeLessThan(text.indexOf("--role manager"));
 });
 it("stores active state and expires it on the next scheduler pass", async () => {
   const f = fixture();
