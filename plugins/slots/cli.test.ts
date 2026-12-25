@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
-import { orphanLines, renderResult, registerCli } from "./cli.js";
+import { cardKey, orphanLines, renderResult, registerCli } from "./cli.js";
 import type { Invoke } from "./server.js";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
@@ -164,6 +164,37 @@ it("polls a busy remote lease and times out without creating a use", async () =>
   expect(out.exitCode).toBe(75);
   expect(calls.filter(c => c === "acquire").length).toBeGreaterThan(1);
   expect(calls).not.toContain("done");
+});
+
+async function grant(options: { title?: string | null; lookup?: () => Promise<string | undefined>; queued?: boolean; extra?: string[]; pool?: string; wrapper?: boolean; homeHostId?: string }) {
+  const host = createFakePluginHost({ pluginId: "slots", sdk: { system: { config: async () => ({ primaryHostId: "local" }) } } });
+  const leased = { kind: "leased", useId: USE, lease: { ...leaseOf, hostId: "local", ...(options.homeHostId ? { homeHostId: options.homeHostId } : {}) } };
+  const invoke = vi.fn(async (method: string) => {
+    if (method === "acquire") return { ok: true, data: options.queued ? queuedOutcome : leased };
+    if (method === "status") return { ok: true, data: { hostSettings: { local: { heartbeatIntervalMs: 90_000 }, other: { heartbeatIntervalMs: 90_000 } }, pools: [{ leases: [leaseOf], queue: [] }] } };
+    if (method === "heartbeatUse") return { ok: true, data: leased };
+    return { ok: true, data: null };
+  });
+  registerCli(host.bb, invoke as unknown as Invoke, undefined, undefined, options.lookup ?? (async () => cardKey(options.title === undefined ? "EXA-12 impl: tidy up" : options.title)));
+  const out = await host.harness.behavior.runCli(["acquire", "--pool", options.pool ?? "heavy", "--job", "tests", "--est", "1m", ...(options.wrapper === false ? [] : ["--wrapper-version", "1.0.0"]), ...(options.extra ?? ["--grant-host"])], { threadId: "a" });
+  await host.harness.lifecycle.dispose();
+  return out;
+}
+it("names the card of the calling thread at the end of a wrapper's heavy grant", async () => {
+  const line = `use ${USE} lease lease-1 renew 30`;
+  expect((await grant({})).stdout).toBe(`${line} local-host local card EXA-12`);
+  expect((await grant({ queued: true })).stdout).toBe(`${line} local-host local card EXA-12`);
+  expect((await grant({ homeHostId: "other" })).stdout).toBe(`${line} host local card EXA-12`);
+  expect(JSON.parse((await grant({ extra: ["--target-host", "local", "--json"] })).stdout!).data.card).toBe("EXA-12");
+});
+it("adds no card for a title without one, a failed lookup, another pool or a caller without a wrapper", async () => {
+  const plain = `use ${USE} lease lease-1 renew 30 local-host local`;
+  for (const title of ["Tidy up EXA-12", "exa-12 impl", "EXA-12x", null]) expect((await grant({ title })).stdout, String(title)).toBe(plain);
+  expect((await grant({ lookup: async () => { throw new Error("no answer"); } })).stdout).toBe(plain);
+  expect((await grant({ pool: "service" })).stdout).toBe(plain);
+  expect((await grant({ wrapper: false })).stdout).toBe(plain);
+  expect(JSON.parse((await grant({ title: "Tidy up", extra: ["--target-host", "local", "--json"] })).stdout!).data).not.toHaveProperty("card");
+  expect([cardKey("EXA-12"), cardKey("EXA-12: fix"), cardKey("EXA-12 · fix")]).toEqual(["EXA-12", "EXA-12", "EXA-12"]);
 });
 
 it("passes a setup step to done only with the setup-failed outcome", async () => {

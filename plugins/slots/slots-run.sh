@@ -1502,6 +1502,81 @@ if ($mode eq "recover") {
   print rc_js($out), "\n";
   exit 0;
 }
+if ($mode eq "goshim") {
+  # goshim <per-run temp folder> <card key>: writes <folder>/.slots-go/go and its exec helper. With that folder first in PATH, the binary of a
+  # "go test -count=1" runs as "<card> <package>". Any failure exits 1 and the command runs as without it.
+  my ($tmp, $card) = @ARGV;
+  exit 1 unless defined $card && $card =~ /\A[A-Z0-9-]+\z/ && defined $tmp && $tmp =~ m{\A/} && $tmp !~ /[\s:"\x27]/;
+  exit 1 unless grep { length && !m{/\.slots-go/*\z} && -f "$_/go" && -x _ } split /:/, ($ENV{PATH} // ""), -1;
+  my $dir = "$tmp/.slots-go";
+  mkdir $dir, 0700 or exit 1;
+  my $put = sub {
+    my ($name, $body) = @_;
+    open(my $f, ">", "$dir/$name") or exit 1;
+    print {$f} "#!$^X\n", $body or exit 1;
+    close $f or exit 1;
+    chmod 0700, "$dir/$name" or exit 1;
+  };
+  $put->("slots-go-exec", "my \$card = \"$card\";\n" . <<\END);
+# go test -exec helper: <this> <test binary> <arguments>. Same process id, and argv[0] stays the path of the binary.
+$SIG{FPE} = "DEFAULT"; # perl ignores it
+my $bin = shift @ARGV;
+if ($bin =~ m{\A(.*)/([^/]+)\.test\z}s) {
+  my $link = "$1/$card $2";
+  if (link $bin, $link) { exec { $link } $bin, @ARGV }
+}
+exec { $bin } $bin, @ARGV;
+print STDERR "slots-go-exec: cannot run $bin: $!\n";
+exit 127;
+END
+  $put->("go", "my \$helper = \"" . quotemeta("$dir/slots-go-exec") . "\";\n" . <<\END);
+# The go of this run: adds -exec to "go test -count=1" and always ends as the real go. It prints nothing of its own.
+$SIG{FPE} = "DEFAULT"; # perl ignores it
+# The real go, its tests and everything they start see the PATH of the caller, so the result cache is kept from one run to the next.
+my @path = grep { !m{/\.slots-go/*\z} } split /:/, ($ENV{PATH} // ""), -1;
+$ENV{PATH} = join ":", @path;
+my ($go) = grep { -f && -x _ } map { (length ? $_ : ".") . "/go" } @path;
+unless (defined $go) { print STDERR "go: not found in PATH\n"; exit 127 }
+# bash names the script it started in _, a new path in every run: a test that reads it would never be cached.
+$ENV{_} = $go if ($ENV{_} // "") =~ m{/\.slots-go/go\z};
+my $i = @ARGV && $ARGV[0] =~ /\A--?C\z/ ? 2 : @ARGV && $ARGV[0] =~ /\A--?C=/ ? 1 : 0;
+if (($ARGV[$i] // "") eq "test" && !grep(/\A--?exec(?:=|\z)/, @ARGV)) {
+  # Only a command line where every count flag is surely a flag, and says 1: -count=1 is the value of -run in "-run -count=1".
+  my %bool = map { $_ => 1 } qw(-v -race -short -failfast -json -cover -benchmem -trimpath -x -a -work -fullpath);
+  my ($one, $doubt) = (0, 0);
+  for (my $j = $i + 1; $j < @ARGV; $j++) {
+    my $arg = $ARGV[$j];
+    last if $arg eq "-args" || $arg eq "--args" || $arg eq "--";
+    next unless $arg =~ /\A--?(?:test\.)?count(?:=(.*))?\z/s;
+    my ($before, $value) = ($ARGV[$j - 1], $1);
+    $value = $ARGV[++$j] // "" unless defined $value;
+    if ($value eq "1" && ($before !~ /\A-/ || $before =~ /=/ || $bool{$before})) { $one = 1 } else { $doubt = 1 }
+  }
+  if ($one && !$doubt) {
+    # The probe runs with the -C of the command: the module there can select another toolchain than the one of this directory.
+    my $next = $ARGV[$i + 1] // "";
+    my $after = $next =~ /\A--?C\z/ ? 2 : $next =~ /\A--?C=/ ? 1 : 0;
+    my @chdir = (@ARGV[0 .. $i - 1], @ARGV[$i + 1 .. $i + $after]);
+    # Includes what "go env -w" saved. A -exec of the caller and a cross build keep their own way to run the binary.
+    my @env;
+    my $pid = open(my $h, "-|");
+    if (defined $pid) {
+      if (!$pid) { open STDERR, ">", "/dev/null"; exec { $go } "go", @chdir, "env", qw(GOFLAGS GOOS GOARCH GOHOSTOS GOHOSTARCH); exit 1 }
+      chomp(@env = <$h>);
+      @env = () unless close $h;
+    }
+    if (@env == 5 && $env[0] !~ /(?:\A|[\s"\x27])--?exec(?:=|[\s"\x27]|\z)/ && $env[1] eq $env[3] && $env[2] eq $env[4]) {
+      # -C stays the first flag of the subcommand.
+      splice @ARGV, $i + 1 + $after, 0, "-exec", $helper;
+    }
+  }
+}
+exec { $go } "go", @ARGV;
+print STDERR "go: cannot run $go: $!\n";
+exit 126;
+END
+  exit 0;
+}
 die "unknown mode $mode\n";
 '
 # Runs on the other machine: lock the mirror for the whole run, refresh it, install dependencies when a lockfile changed,
@@ -1513,8 +1588,9 @@ key=$1 rel=$2 hash=$3 upload=$4 nonce=$5 retmax=$6 pl=$7 gitmode=$8 upload_parts
 iuse=$1 ilease=$2 itoken=$3 ifile=$4; shift 4
 # The id of this attempt, 1 to skip the sweeps of leftovers from other sessions, the upload age limit in minutes, the absolute time
 # (seconds since the epoch) after which this attempt may not start any more, and the minimum free disk in bytes for the early removal of
-# old mirrors (empty: none). All five come before the arguments of the command itself, so they are read before the shift.
-attempt=$1 nosweep=$2 upmin=$3 updead=$4 diskmin=$5; shift 5
+# old mirrors (empty: none), and the card key of the caller (empty: none). All six come before the arguments of the command itself, so they are
+# read before the shift.
+attempt=$1 nosweep=$2 upmin=$3 updead=$4 diskmin=$5 card=$6; shift 6
 base=$HOME/.bb-slots/work m=$HOME/.bb-slots/work/$key updir=${upload%/*}
 # The result files of this attempt live in their own folder, kept 8 days; the wrapper removes it once everything is applied.
 retdir=$HOME/.bb-slots/returns/$attempt ret=$HOME/.bb-slots/returns/$attempt/ret
@@ -1868,6 +1944,8 @@ tmp_restore_stderr() {
   eval "exec ${tmp_savefd}>&-"
 }
 tmp_launch() {
+  # Runs in a background subshell, so the PATH of the runner itself stays.
+  [ -z "$go_path" ] || PATH=$go_path:$PATH
   if [ -n "$tmp_ready" ]; then
     if [ -n "$reg" ]; then TMPDIR=$tmp_folder exec "$perl" -e "$pl" execreg "$reg" "$@"
     else TMPDIR=$tmp_folder exec "$perl" -e "$pl" exec "$@"; fi
@@ -1884,6 +1962,8 @@ tmp_start() {
     exit 130
   fi
   [ -n "$nosweep" ] || "$perl" -e "$pl" tmpsweep "$tmp_root" "$tmp_name" 7>&- >/dev/null 2>&1 || :
+  go_path=
+  if [ -n "$card" ] && [ -n "$tmp_ready" ] && "$perl" -e "$pl" goshim "$tmp_folder" "$card" </dev/null >/dev/null 2>&1 7>&-; then go_path=$tmp_folder/.slots-go; fi
   if [ -n "$cancel_sig" ]; then
     [ -z "$tmp_ready" ] || exec 7>&-
     [ -z "$tmp_ready" ] || "$perl" -e "$pl" tmprm "$tmp_root" "$tmp_name" >/dev/null 2>&1 || :
@@ -3237,10 +3317,10 @@ CLOCK_PROBE
 }
 
 # terminal_command_fits <chunk count> <command arguments...>: the command line BB Terminal gets is sh -c LOADER sh, 4 loader arguments, the chunks,
-# 17 fixed runner arguments and the command, which stays within 256 elements of at most 10000 characters. Sizes are counted in bytes, never less than characters.
+# 19 fixed runner arguments and the command, which stays within 256 elements of at most 10000 characters. Sizes are counted in bytes, never less than characters.
 terminal_command_fits() {
   chunk_total=$1; shift
-  elements=$((4 + 4 + chunk_total + 18 + $#))
+  elements=$((4 + 4 + chunk_total + 19 + $#))
   if [ "$elements" -gt "$TERMINAL_ARGS_MAX" ]; then
     echo "slots-run: the command has $# arguments; with the runner it would be $elements elements, over the $TERMINAL_ARGS_MAX the terminal on $host accepts" >&2
     return 1
@@ -3508,7 +3588,7 @@ remote_exec() {
   fi
   disk_min=$(disk_min_bytes)
   watch_mirror
-  bb terminal run --machine "$host" --id "$term" --timeout 12h --max-output-bytes 1048576 -- sh -c "$LOADER" sh "$runner_count" "$pl_count" "$runner_sum" "$pl_sum" $runner_chunks $pl_chunks "$key" "$rel" "$hash" "$upload" "$nonce" "${SLOTS_RUN_RETURN_MAX:-1073741824}" "$gitmode" "$upload_parts" "$reg" "$iuse" "$ilease" "$input_token" "$input_file" "$term" "$nosweep" "$up_min" "$up_deadline" "$disk_min" "$@" >"$dir/out" 2>&1
+  bb terminal run --machine "$host" --id "$term" --timeout 12h --max-output-bytes 1048576 -- sh -c "$LOADER" sh "$runner_count" "$pl_count" "$runner_sum" "$pl_sum" $runner_chunks $pl_chunks "$key" "$rel" "$hash" "$upload" "$nonce" "${SLOTS_RUN_RETURN_MAX:-1073741824}" "$gitmode" "$upload_parts" "$reg" "$iuse" "$ilease" "$input_token" "$input_file" "$term" "$nosweep" "$up_min" "$up_deadline" "$disk_min" "$card" "$@" >"$dir/out" 2>&1
   code=$?
   # The return window of 30 minutes starts when the runner answers, not when this wrapper gets to read it.
   ret_start=$(now)
@@ -3882,6 +3962,8 @@ grant_marker() {
   printf 'slots-run: grant use %s lease %s host %s\n' "$use" "$lease" "$1" >&2
 }
 acquire() {
+# The card key of the calling thread, when Slots knows one; it names Go test processes.
+card=
 if [ -n "$target_host" ]; then
   [ -z "$interrupted" ] || return 130
   # The foreground shell can handle a signal while waiting for this child.
@@ -3918,11 +4000,12 @@ if [ -n "$target_host" ]; then
         !Number.isSafeInteger(data.renewSeconds) || data.renewSeconds <= 0) {
         console.log(data.useId, "invalid");
       } else {
-        console.log(data.useId, lease.id, data.renewSeconds, lease.placement);
+        const card = typeof data.card === "string" && /^[A-Z0-9-]+$/.test(data.card) ? data.card : "";
+        console.log(data.useId, lease.id, data.renewSeconds, lease.placement, card);
       }
     } catch { process.exit(1); }
   ' "$target_host") || fields=
-  read -r use lease renew execution <<EOF_TARGET
+  read -r use lease renew execution card <<EOF_TARGET
 $fields
 EOF_TARGET
   if [ -n "$interrupted" ]; then return 130; fi
@@ -3946,7 +4029,13 @@ case $lease in lease-*) digits=${lease#lease-} ;; *) use=; exit 70 ;; esac
 case $digits in ''|*[!0-9]*) use=; exit 70 ;; esac
 case $renew in ''|*[!0-9]*|0) use=; exit 70 ;; esac
 [ "$renew" -gt 0 ] 2>/dev/null || { use=; exit 70; }
-[ "$label" = use ] && [ "$label2" = lease ] && [ "$label3" = renew ] && [ -z "$extra" ] || { use=; exit 70; }
+[ "$label" = use ] && [ "$label2" = lease ] && [ "$label3" = renew ] || { use=; exit 70; }
+case $extra in
+  '') ;;
+  'card '*) card=${extra#card } ;;
+  *) use=; exit 70 ;;
+esac
+case $card in *[!A-Z0-9-]*) use=; exit 70 ;; esac
 case $grant_host in ''|*[!A-Za-z0-9._-]*) return 70 ;; esac
 case $label4 in
   local-host) host= ;;
@@ -4046,6 +4135,8 @@ tmp_restore_stderr() {
   # The value comes only from the fixed numeric candidate list above.
   eval "exec ${tmp_savefd}>&-"
 }
+# go_shim: succeeds when this run has a card and its go shim was written into the per-run temp folder.
+go_shim() { [ -n "$card" ] && "$perl" -e "$PL" goshim "$tmp_folder" "$card" </dev/null >/dev/null 2>&1; }
 # A registered local command runs under a small supervisor (perl, mode execsup) that leads a process group of its own, so the
 # whole run can be told apart later. Signals sent to this wrapper are forwarded to that group; if this wrapper is killed
 # outright, the supervisor notices and ends the group. A terminal on stdin keeps the plain run: a background group could not read it.
@@ -4082,7 +4173,10 @@ run_grouped_launch() {
   # the redirection of the group is undone right after the PID is known, which also restores the caller's own fd 9. The cost: in this
   # registered path an fd 9 passed in by the caller is not visible to the command. A closed stdin keeps the earlier launch, no copy;
   # the probe copies to fd 9 because `<&0` onto fd 0 itself is never checked by a shell.
+  go_path=
+  if [ -n "$tmp_ready" ] && go_shim; then go_path=$tmp_folder/.slots-go; fi
   tmp_execsup() {
+    [ -z "$go_path" ] || PATH=$go_path:$PATH
     if [ -n "$tmp_ready" ]; then TMPDIR=$tmp_folder exec "$perl" -e "$PL" execsup "$reg" "$$" "$proof_status" "$@"
     else exec "$perl" -e "$PL" execsup "$reg" "$$" "$proof_status" "$@"; fi
   }
@@ -4141,7 +4235,8 @@ run_local() {
     tmp_opened=1
     if "$perl" -e "$PL" lock 7 "$tmp_lockfile" plain >/dev/null 2>&1 && mkdir -m 700 "$tmp_folder" 2>/dev/null; then
       tmp_sweep
-      TMPDIR=$tmp_folder "$@"; tmp_rc=$?
+      if go_shim; then PATH=$tmp_folder/.slots-go:$PATH TMPDIR=$tmp_folder "$@"; tmp_rc=$?
+      else TMPDIR=$tmp_folder "$@"; tmp_rc=$?; fi
     else
       tmp_name_to_cancel=$tmp_name; tmp_name=
       exec 7>&-

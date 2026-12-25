@@ -20,7 +20,7 @@ import { createOrphanManager, type HostApi, type ProbeLock } from "./orphan-mana
 import { decideWindow, type WindowResult } from "./window-check.js";
 import type { OrphanMode, OrphanReport } from "./orphans.js";
 import { realpath } from "node:fs/promises";
-import { registerCli } from "./cli.js";
+import { cardKey, registerCli } from "./cli.js";
 import { readCpuSample, type CpuReading } from "./cpu-sample.js";
 import { createCpuSampler } from "./cpu-sampler.js";
 import { CPU_HOST_ID } from "./cpu-series.js";
@@ -1086,7 +1086,8 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
       },
     });
   }
-  registerCli(bb, invoke, projectGet, projectSet);
+  // The card of a run is the key that starts the calling thread's title.
+  registerCli(bb, invoke, projectGet, projectSet, async threadId => cardKey((await deadline(lookup(threadId), 2500))?.title));
   registerRecoveryWait(bb);
   bb.agents.registerTool({ name: "slots_configGet", description: "Read one Slots setting, or all without key; changing settings is for the manager.",
     parameters: z.object({ key: z.enum(SETTING_KEYS).optional() }),

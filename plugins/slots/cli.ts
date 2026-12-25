@@ -221,7 +221,9 @@ function stoppedByPluginLifecycle(signal?: AbortSignal): boolean {
   return reason instanceof DOMException && reason.name === "AbortError";
 }
 
-export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: string) => Promise<{ placement: "auto" | "local" }>, projectSet?: (id: string, value: "auto" | "local") => Promise<{ placement: "auto" | "local" }>) {
+/** The card key that starts a thread title ("EXA-12 impl: …"). */
+export const cardKey = (title: string | null | undefined) => /^([A-Z][A-Z0-9]{0,9}-[0-9]{1,6})(?=[\s:·]|$)/.exec(title ?? "")?.[1];
+export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: string) => Promise<{ placement: "auto" | "local" }>, projectSet?: (id: string, value: "auto" | "local") => Promise<{ placement: "auto" | "local" }>, cardOf?: (threadId: string) => Promise<string | undefined>) {
   const json = { type: "boolean", description: "Return bounded JSON" } as const;
   const thread = { type: "string", description: "Caller thread when run outside a thread; inside a thread it must be your own" } as const;
   const pool = { type: "enum", values: ["heavy", "local-model", "service"], description: "Resource pool: heavy, local-model, or service (a long-lived server with a port on this Mac)", required: true } as const;
@@ -367,6 +369,8 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
       const params: Record<string, unknown> = { threadId: caller, pool: o.pool, job: o.job, estMs: o.est, ...(targetHostId === undefined ? {} : { targetHostId }), ...(o.priority ? { priority: o.priority } : {}), ...(o.device ? { device: o.device } : {}), ...(place ? { place } : {}), ...(localReason === undefined ? {} : { localReason }), ...(o.needs ? { needs: o.needs.split(",") } : {}), ...(o.why ? { why: o.why } : {}), ...(o["retry-of"] ? { retryOf: o["retry-of"] } : {}), ...(o["clock-check"] ? { clockCheck: true } : {}) };
       const client = { direct: o.direct, wrapperVersion: o["wrapper-version"], commandName: o["command-name"], trigger: o["path-trigger"], pathClass: o["path-class"] };
       const deadline = Date.now() + timeout;
+      // Only the wrapper of this Slots version reads the card; looked up beside the acquire, and a failed lookup changes nothing else.
+      const cardLookup = o.pool === "heavy" && o["wrapper-version"] !== undefined && caller ? cardOf?.(caller).catch(() => undefined) : undefined;
       let result = await call("acquire", params, c, true, client);
       const warning = result.ok ? result.warning : undefined;
       const withWarning = (output: PluginCliResult): PluginCliResult =>
@@ -380,10 +384,11 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
       const initial = result.data as Exclude<UseOutcome, { kind: "busy" }>, useId = initial.useId;
       const use = { threadId: caller, useId };
       let ttl: number | undefined;
-      const success = (outcome: AcquireGrant, interval: number) => {
-        const renewSeconds = Math.max(30, Math.floor(interval / 3000));
-        return withWarning({ exitCode: 0, stdout: o.json ? JSON.stringify({ ok: true, data: { ...outcome, renewSeconds }, warning })
-          : `use ${useId} lease ${outcome.lease.id} renew ${renewSeconds}${targetHostId !== undefined || outcome.lease.homeHostId ? ` host ${outcome.lease.hostId}` : o["grant-host"] ? ` local-host ${outcome.lease.hostId}` : ""}` });
+      const success = async (outcome: AcquireGrant, interval: number) => {
+        const renewSeconds = Math.max(30, Math.floor(interval / 3000)), card = await cardLookup;
+        const host = targetHostId !== undefined || outcome.lease.homeHostId ? ` host ${outcome.lease.hostId}` : o["grant-host"] ? ` local-host ${outcome.lease.hostId}` : "";
+        return withWarning({ exitCode: 0, stdout: o.json ? JSON.stringify({ ok: true, data: { ...outcome, renewSeconds, ...(card ? { card } : {}) }, warning })
+          : `use ${useId} lease ${outcome.lease.id} renew ${renewSeconds}${host}${host && card ? ` card ${card}` : ""}` });
       };
       const failUse = async (failure: Result<never>): Promise<PluginCliResult> => {
         await invoke("done", use);

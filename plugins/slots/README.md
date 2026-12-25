@@ -1383,6 +1383,21 @@ If setup fails, the command runs with its original environment and reports `slot
 
 If a local launcher cannot record its process proof, Slots asks the host to bind the group. If the host call cannot be reached, the warning appears on stderr only; the registration cannot show the reason.
 
+### Go test process names
+
+A Go test binary started by `go test -count=1` inside `slots-run` shows in the process list as `<card key> <package>`, for example `EXA-12 persistence`, so Activity Monitor tells which card loads the machine. The card key is the one that starts the calling thread's title (`EXA-12 impl: …`). `ps -o ucomm=` cuts the name to 16 characters (15 on Linux).
+
+For this the command gets a small `go` script first in its `PATH`, kept in the per-run `TMPDIR`, so it works from scripts, `make` and `sh -c`. It adds `-exec` to `go test -count=1` and always ends as the real `go`, which sees your own `PATH`. The binary is the same process with the same `os.Args[0]`; `os.Executable()` returns the path of the named link inside Go's work folder.
+
+The name is not given, and the run is as before, when:
+
+- `-count=1` is missing from the command line (also when it is only in `GOFLAGS`): the test result cache stays.
+- The command line has its own `-exec` (or `GOFLAGS` has one), is a cross `GOOS`/`GOARCH` run, or has a count flag that could be the value of another flag (`-run -count=1`).
+- `go` is called by absolute path, the script rebuilds `PATH` (a login shell), or `go test` is started by another `go` command (`go run`, `go generate`, `go tool`).
+- The thread title has no card key, the per-run temp folder is unavailable, `go` is not in `PATH` when the run starts, or the link cannot be made.
+
+Fuzz workers and tests that start themselves again use `os.Args[0]` and keep the `<package>.test` name.
+
 ### Work Board observer
 
 Set `observerProjectId` to a bb project to use the current manager of its linked Work Board tracker as the observer. `observerThreadId` remains the fallback when the project is unset or Work Board cannot resolve its manager. `bb slots observer --self` and `--clear` change the fallback independently. Docker project manager mappings also follow Work Board, falling back to their mapped threads.

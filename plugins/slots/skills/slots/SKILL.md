@@ -272,3 +272,5 @@ only heavy runs can be placed remotely.
 - Slots-generated runner errors show only short plain command names or paths; long or unusual command words are omitted. Shell or C library diagnostics for a local command, whether the file exists or is missing, are not redacted by Slots and may show the command word.
 
 Each `slots-run` command gets `TMPDIR` under `~/.bb-slots/tmp` on its execution machine, removed after the command and any child retaining descriptor 7 exits. A later run sweeps abandoned folders older than 24 hours, excluding active locks, mounts and untrusted roots; `--no-sweep` disables the sweep. The command can override `TMPDIR`; `GOTMPDIR`, `TMP`, `TEMP` and shared caches are unchanged. Daemons that close inherited descriptors can lose sockets in the folder. If setup fails, the original environment is used with `slots-run: per-run temp folder unavailable (setup failed); using the machine temp folder`.
+
+With a card key at the start of your thread title, the test binary of `go test -count=1` shows in the process list as `<KEY> <package>`; runs without `-count=1` are unchanged and keep the result cache.
