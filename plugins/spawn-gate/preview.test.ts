@@ -3,9 +3,10 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
+import { createFakePluginHost, makeMessageDispatchHookContext, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import plugin from "./server";
 import type { PreviewResult } from "./preview";
+import { INSTRUCTIONS_CAP } from "./rules-core";
 import { workBoardBuilderPath } from "./work-board";
 import { fakeBoard } from "./work-board-fake-bb";
 
@@ -86,6 +87,8 @@ async function setup() {
     }
     if (method === "config.get") return { projectId: "tracker_example", values: { sessionRoles: ["executor", "scout", "planner", "critic"].map(key => ({ key, label: key })) } };
     if (method === "activeCards.inspect.v1") return { ...scope, status: "ok", limit: 6, occupied: peers.full ? 6 : 0, revision: 1, verified: true, admission: peers.full ? "full" : "available" };
+    if (method === "activeCards.reserve.v1") return { ...scope, status: "off", attemptId: input.attemptId, revision: 1 };
+    if (method === "taskThreadsAttach") return { threadId: input.threadId };
     throw new Error(`unexpected ${method} ${JSON.stringify(input)}`);
   });
   // The own source links skills here, never into the plugin's folder; a fresh link needs no wait in a test.
@@ -117,9 +120,9 @@ async function setup() {
   const builder = (source: string) => commit({ "builder.py": `import json, sys\nc = json.load(sys.stdin)\n${source}\n` });
   const output = (brief: string, extra = "") =>
     `print(json.dumps({"version":1,"brief":${brief},"spawn":{"parentThreadId":c["parentThreadId"],"providerId":"codex"}${extra}}))`;
-  const useBundled = async () => {
+  const useBundled = async (roles: Record<string, unknown> = { critic: models }) => {
     const config = join(root, "builder-config.json");
-    await writeFile(config, JSON.stringify({ roles: { critic: models } }));
+    await writeFile(config, JSON.stringify({ roles }));
     vi.stubEnv("BB_SPAWN_GATE_WORK_BOARD_CONFIG", config);
     await commit({ [workBoardBuilderPath]: await readFile(new URL("./examples/work-board/build.py", import.meta.url)) });
     await set({ script: workBoardBuilderPath });
@@ -329,3 +332,83 @@ it("shows the own source's rules as a session gets them, and its skills, without
   expect(note(broken.root)).toBe(`The rules could not be added: ${join(f.repo, "NOPE.md")} cannot be read. The session gets this reason instead.`);
   expect(note(broken.skills)).toBe("No project skills: the root rules problem must be fixed first.");
 });
+
+it("shows the injected role file at exact-fit and over-limit, refuses unaccepted roles, and falls back when off", async () => {
+  const f = await setup();
+  const roleDir = join(f.repo, "roles");
+  await mkdir(roleDir, { recursive: true });
+  const roleFile = join(roleDir, "critic.md");
+  await writeFile(roleFile, "# Critic\nCheck everything.\n");
+  await f.builder(f.output('"Review the plan."'));
+  f.peers.instructions = true;
+
+  await f.rpc("config.set", { projectId: PROJECT, key: "sourceClonePath", value: f.repo });
+  await f.rpc("config.set", { projectId: PROJECT, key: "sourceBranch", value: "main" });
+  await f.rpc("config.set", { projectId: PROJECT, key: "roleFiles.critic", value: "roles/critic.md" });
+
+  // Roles off: today's part.
+  const rolesOff = await f.preview(["--card", "EXA-1", "--role", "critic"]);
+  expect(note(rolesOff.roleFile)).toBe("The project's script does not name a role file. Role rules that the script adds are inside the brief.");
+
+  // Roles on, gate off: explicit note.
+  await f.rpc("config.set", { projectId: PROJECT, key: "rolesEnabled", value: true });
+  await f.set({ enabled: false });
+  expect(note((await f.preview(["--card", "EXA-1", "--role", "critic"])).roleFile)).toBe("Not added: Spawn Gate is off for this project.");
+  await f.set({ enabled: true });
+
+  // Role refused by Work Board catalog: never shown as added.
+  const refused = await f.preview(["--card", "EXA-1", "--role", "unknown"]);
+  expect(refused.refusal?.reasonCode).toBe("session_role_not_in_catalog");
+  expect(note(refused.roleFile)).toBe("Not added: the role was not accepted because the launch was refused.");
+
+  // Role without configured file: today's part.
+  const noFile = await f.preview(["--card", "EXA-1", "--role", "executor"]);
+  expect(note(noFile.roleFile)).toBe("The project's script does not name a role file. Role rules that the script adds are inside the brief.");
+
+  // Exact-fit size: preview roleFile text equals the role section the provider gives a started session.
+  const header = `Your role is critic. Its file ${roleFile} follows in full; do not open it again. Relative links in it resolve from ${roleDir}.`;
+  const gatePlaceholder = text((await f.preview(["--card", "EXA-1", "--role", "critic"])).gate)!;
+  const exactRoom = INSTRUCTIONS_CAP - (gatePlaceholder.length + 2) - (header.length + 2);
+  await writeFile(roleFile, "a".repeat(exactRoom));
+
+  let spawnedPrompt = "";
+  let providerDuringSpawn: string | null = null;
+  f.harness.sdk.stub("threads.spawn", async ({ prompt }: { prompt: string }) => {
+    spawnedPrompt = prompt;
+    const verdict = await f.harness.registrations.hooks["message.dispatch"]!(makeMessageDispatchHookContext({
+      project: { id: PROJECT }, thread: { id: "thr_child_fit", projectId: PROJECT },
+      initiator: "agent", senderThreadId: "thr_lead", parentThreadId: "thr_lead", input: { text: prompt },
+    }));
+    expect(verdict.action).toBe("proceed");
+    providerDuringSpawn = f.harness.registrations.instructionProvider!({ projectId: PROJECT, threadId: "thr_child_fit" });
+    return makeThreadResponse({ id: "thr_child_fit", projectId: PROJECT });
+  });
+  await f.rpc("start", { projectId: PROJECT, parentThreadId: "thr_lead", args: ["--card", "EXA-1", "--role", "critic"] });
+  expect(spawnedPrompt).toContain("agent-admission v1 token=");
+
+  const exactPreview = await f.preview(["--card", "EXA-1", "--role", "critic"]);
+  expect(source(exactPreview.roleFile)).toBe(`Added to the session's instructions at the start · ${roleFile}`);
+  const gateActual = f.harness.registrations.instructionProvider!({ projectId: PROJECT, threadId: "thr_lead" })!
+    .replace(/^[\s\S]*?(?=Spawn Gate requires)/, "").replace("thr_lead", "thr_child_fit");
+  expect(providerDuringSpawn).toBe(`${text(exactPreview.roleFile)}\n\n${gateActual}`);
+
+  // One character over the room: neither preview nor provider adds the file text; both give the path and reason.
+  await writeFile(roleFile, "b".repeat(exactRoom + 1));
+  const overPreview = await f.preview(["--card", "EXA-1", "--role", "critic"]);
+  expect(note(overPreview.roleFile)).toBe(
+    `Not added: ${roleFile} is ${(exactRoom + 1).toLocaleString("en-US")} characters, over the ${exactRoom.toLocaleString("en-US")} limit. The session gets the path and this reason instead.`,
+  );
+  const overProvider = f.harness.registrations.instructionProvider!({ projectId: PROJECT, threadId: "thr_child_fit" })!;
+  expect(overProvider).toContain(`Your role is critic. Its file ${roleFile} was not added: ${roleFile} is ${(exactRoom + 1).toLocaleString("en-US")} characters, over the ${exactRoom.toLocaleString("en-US")} limit. Read it yourself before you start.`);
+  expect(overProvider).not.toContain("bbbb");
+
+  // Bundled builder maps discovery -> scout before checking roleFiles.
+  await f.useBundled({ critic: [{ providerId: "codex", model: "codex-model" }], discovery: [{ providerId: "codex", model: "codex-model" }] });
+  await writeFile(join(roleDir, "scout.md"), "# Scout role\n");
+  await f.rpc("config.set", { projectId: PROJECT, key: "roleFiles.scout", value: "roles/scout.md" });
+  const scoutPreview = await f.preview(["--card", "EXA-1", "--role", "discovery"]);
+  expect(scoutPreview.refusal).toBeNull();
+  expect(source(scoutPreview.roleFile)).toBe(`Added to the session's instructions at the start · ${join(roleDir, "scout.md")}`);
+  expect(text(scoutPreview.roleFile)).toContain("Your role is scout.");
+  expect(text(scoutPreview.roleFile)).toContain("# Scout role");
+}, 30_000);

@@ -52,7 +52,7 @@ export function registerGateCli(bb: BbPluginApi, { start, report, configGet, con
     config: [
       configUsage,
       "Omitting --project uses the current project. Pass it once. Read or change one field at a time.",
-      "Fields: enabled (true|false), method (script|instruction|card), script (repository-relative path), templateFile (clone-relative brief template for card mode), remote (HTTPS or SSH Git remote, empty to use the project remote), branch (Git branch name, empty to use the remote default), instruction (legacy text), instructionFile (clone-relative path with a rules source), ttlMinutes (integer 1–60), sourceEnabled (true|false, Spawn Gate supplies root rules, skills and launch source itself), sourceClonePath (absolute path of a local Git clone), sourceBranch, sourceRootFile (clone-relative, at most 4,096 characters), sourceSkillsDir (clone-relative, default .bb/skills), sourceAllowSync (true|false), modelTiers.<tier> (<providerId>/<modelId> or JSON array of targets listed by bb provider models, empty to remove; read all with config get modelTiers).",
+      "Fields: enabled (true|false), method (script|instruction|card), script (repository-relative path), templateFile (clone-relative brief template for card mode), remote (HTTPS or SSH Git remote, empty to use the project remote), branch (Git branch name, empty to use the remote default), instruction (legacy text), instructionFile (clone-relative path with a rules source), ttlMinutes (integer 1–60), sourceEnabled (true|false, Spawn Gate supplies root rules, skills and launch source itself), sourceClonePath (absolute path of a local Git clone), sourceBranch, sourceRootFile (clone-relative, at most 4,096 characters), sourceSkillsDir (clone-relative, default .bb/skills), sourceAllowSync (true|false), rolesEnabled (true|false, add configured role files to card session instructions), roleFiles.<role> (clone-relative path, empty to remove; read all with config get roleFiles), modelTiers.<tier> (<providerId>/<modelId> or JSON array of targets listed by bb provider models, empty to remove; read all with config get modelTiers).",
       "Field machine accepts an enrolled machine ID or an unambiguous name. Set it to an empty string to restore normal placement.",
       "Example: bb agent-spawn-gate config set ttlMinutes 15 --project proj_example",
     ].join("\n"),
@@ -131,7 +131,7 @@ export function registerGateCli(bb: BbPluginApi, { start, report, configGet, con
             return { exitCode: 0, stdout: JSON.stringify(await configGet({ projectId, key })) };
           }
           if (action === "set" && positionals.length === 3) {
-            const flag = key === "enabled" || key === "sourceEnabled" || key === "sourceAllowSync";
+            const flag = key === "enabled" || key === "sourceEnabled" || key === "sourceAllowSync" || key === "rolesEnabled";
             if (flag && rawValue !== "true" && rawValue !== "false") throw new Error(`Set ${key} to true or false`);
             if (key === "ttlMinutes" && !/^(?:[1-9]|[1-5][0-9]|60)$/.test(rawValue)) throw new Error("Set ttlMinutes to a whole number from 1 to 60");
             const value = flag ? rawValue === "true" : key === "ttlMinutes" ? Number(rawValue) : key.startsWith("modelTiers.") && rawValue.trimStart().startsWith("[") ? JSON.parse(rawValue) : rawValue;

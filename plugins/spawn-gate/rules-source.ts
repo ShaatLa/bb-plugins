@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { roleName } from "./card";
 import {
   DEFAULT_SKILLS_DIR, GRACE_MS, RESERVED_SKILLS, ROOT_CAP, SOURCE_STATES, STATUS_TTL_MS, computeStatus, evaluateSkills, newSyncState, realProbes, scanSkill, skillNames, skillsRootOf, sourceGet, sourceOf, syncLinks,
   type Limits, type ProjectConfig, type Probes, type Source, type SourceResult, type Status,
@@ -51,6 +52,28 @@ const sourceDetail = z.object({
 });
 export type SourceDetail = z.infer<typeof sourceDetail>;
 
+export const roleCatalogEntry = z.object({ key: roleName, label: z.string() }).strict();
+export const roleFileDetail = z.object({
+  role: roleName,
+  label: z.string(),
+  file: z.string(),
+  ok: z.boolean(),
+  length: z.number().nullable(),
+  reason: z.string().nullable(),
+}).strict();
+export const rolesDetail = z.object({
+  enabled: z.boolean(),
+  gateEnabled: z.boolean(),
+  catalogAvailable: z.boolean(),
+  catalog: z.array(roleCatalogEntry),
+  files: z.array(roleFileDetail),
+}).strict();
+export type RolesDetail = z.infer<typeof rolesDetail>;
+
+export type RolePartResult =
+  | { ok: true; path: string; fullText: string; length: number }
+  | { ok: false; path: string; fullText: string; reason: string; length?: number };
+
 /** Who gives a project its root rules, skills and launch source. */
 export const supplierValues = z.enum(["own", "project-instructions", "none"]);
 export type Supplier = z.infer<typeof supplierValues>;
@@ -61,9 +84,9 @@ export const sourceContract = defineRpcContract({
     input: sourceInput, output: sourceResult,
   },
   "source.detail": {
-    experimental_description: 'Who supplies a project\'s root rules and skills and, for the own source, its local state, e.g. {"projectId":"proj_example"}. Reads nothing from the network.',
+    experimental_description: 'Who supplies a project\'s root rules and skills, the own source\'s local state, and the project\'s configured role files, e.g. {"projectId":"proj_example"}. Reads nothing from the network.',
     input: z.object({ projectId }).strict(),
-    output: z.object({ supplier: supplierValues, detail: sourceDetail.nullable() }).strict(),
+    output: z.object({ supplier: supplierValues, detail: sourceDetail.nullable(), roles: rolesDetail }).strict(),
   },
 });
 

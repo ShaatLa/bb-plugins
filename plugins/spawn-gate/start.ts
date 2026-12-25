@@ -185,6 +185,8 @@ export type StartPreview = {
   source?: { branch: string; commit: string };
   processSource?: ProcessSource | null;
   rolePath?: string;
+  /** Verified Work Board role accepted for this launch (already mapped from discovery to scout). */
+  role?: string;
   /** The card's plan as handed to the bundled Work Board builder. */
   plan?: unknown;
   scriptError?: string;
@@ -271,6 +273,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
           cardScope = { taskId: card.task.id, workBoardProjectId: card.project.id, bbProjectId: request.projectId, role, cardKey: card.task.key };
         }
         attachment = await prepareRoleAttachment(bb.sdk, card, role, signal);
+        if (preview) preview.role = role;
         refreshCard = async (readSignal = signal) => {
           const key = card.task.key;
           const latest = readCard(await showWorkBoardCard(env, key, readSignal), key, request.projectId);

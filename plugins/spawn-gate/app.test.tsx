@@ -440,3 +440,104 @@ it("shows the own source's rules, skills and skip reasons", async () => {
   expect(detail).toHaveBeenCalledTimes(2);
   expect(page.getByText("/example/other").parentElement!.textContent).toBe("/example/other · branch release");
 });
+
+it("shows missing role-file reasons with sourceEnabled off and detail null, for role files off and on, and manages role file rows", async () => {
+  const missingReason = "/example/process/roles/reviewer.md cannot be read";
+  const rolesCatalog = [
+    { key: "lead", label: "Lead" },
+    { key: "review", label: "Reviewer" },
+    { key: "critic", label: "Critic" },
+  ];
+  const makeRoles = (enabled: boolean, gateEnabled = true, files = [
+    { role: "lead", label: "Lead", file: "roles/lead.md", ok: true, length: 16_276, reason: null },
+    { role: "review", label: "Reviewer", file: "roles/reviewer.md", ok: false, length: null, reason: missingReason },
+  ]) => ({ enabled, gateEnabled, catalogAvailable: true, catalog: rolesCatalog, files });
+
+  let rolesState = makeRoles(false);
+  const set = vi.fn(async ({ key, value }) => {
+    if (key === "rolesEnabled") {
+      rolesState = makeRoles(Boolean(value));
+      return { rolesEnabled: Boolean(value) };
+    }
+    if (key === "roleFiles.critic") {
+      const nextFiles = value ? [...rolesState.files, { role: "critic", label: "Critic", file: value, ok: true, length: 500, reason: null }] : rolesState.files;
+      rolesState = { ...rolesState, files: nextFiles };
+      return { roleFiles: Object.fromEntries(nextFiles.map(f => [f.role, f.file])) };
+    }
+    if (key === "roleFiles.review" && value === "") {
+      const nextFiles = rolesState.files.filter(f => f.role !== "review");
+      rolesState = { ...rolesState, files: nextFiles };
+      return { roleFiles: Object.fromEntries(nextFiles.map(f => [f.role, f.file])) };
+    }
+    return { [key]: value };
+  });
+  const write = vi.fn(async ({ values }) => values);
+
+  const page = sourcePage({
+    enabled: true, sourceEnabled: false, sourceClonePath: "/example/process", sourceBranch: "main",
+    rolesEnabled: false, roleFiles: { lead: "roles/lead.md", review: "roles/reviewer.md" },
+  }, {
+    "source.detail": () => ({ supplier: "none", detail: null, roles: rolesState }),
+    "config.set": set,
+    "settings.write": write,
+  });
+
+  // With own source off, Root file shows "Not set" placeholder while Skills folder and Update from the server stay hidden.
+  const rootFile = await page.findByLabelText("Root file") as HTMLInputElement;
+  expect(rootFile.placeholder).toBe("Not set");
+  expect(page.queryByLabelText("Skills folder")).toBeNull();
+  expect(page.queryByLabelText("Update from the server")).toBeNull();
+  expect(await page.findByText(/sessions get no root rules or skills/)).toBeTruthy();
+  // Missing-file reason shows even while Role files is off, and Project rules hides the role summary line.
+  expect(await page.findByText(`Not added: ${missingReason}. Sessions get the path and this reason instead.`)).toBeTruthy();
+  expect(page.getByText("16,276 characters")).toBeTruthy();
+  expect(page.queryByText(/Role files:/)).toBeNull();
+
+  // Turn Role files on: missing-file reason still shows in settings, Refresh stays hidden without own source, and Project rules summarizes the error.
+  await act(async () => { fireEvent.click(page.getByRole("switch", { name: "Role files" })); });
+  expect(set).toHaveBeenCalledWith({ projectId: "proj_sample", key: "rolesEnabled", value: true });
+  expect(await page.findByText("Role files: 1 of 2 cannot be added. See Role files in Project settings.")).toBeTruthy();
+  expect(page.queryByRole("button", { name: "Refresh" })).toBeNull();
+  expect(page.getByText(`Not added: ${missingReason}. Sessions get the path and this reason instead.`)).toBeTruthy();
+
+  // Add a draft row, type a path, and click ×: mousedown prevents blur so it discards without saving.
+  fireEvent.keyDown(page.getByRole("combobox", { name: "Add role file" }), { key: "Enter" });
+  const discardOption = await page.findByRole("option", { name: "Critic" });
+  await act(async () => { fireEvent.keyDown(discardOption, { key: "Enter" }); });
+  const draftInput = await page.findByLabelText("Critic file") as HTMLInputElement;
+  const removeDraft = page.getByRole("button", { name: "Remove Critic file" });
+  expect(removeDraft.getAttribute("title")).toBe("Remove");
+  expect(removeDraft.className).toContain("text-[18px]");
+  await act(async () => { fireEvent.change(draftInput, { target: { value: "roles/crit" } }); });
+  const callsBeforeDiscard = set.mock.calls.length;
+  expect(fireEvent.mouseDown(removeDraft)).toBe(false);
+  await act(async () => { fireEvent.click(removeDraft); });
+  expect(set).toHaveBeenCalledTimes(callsBeforeDiscard);
+  expect(page.queryByLabelText("Critic file")).toBeNull();
+
+  // Add a role file from the catalog, move focus from the input to × (e.g. via Tab) so it saves, then remove the broken row.
+  fireEvent.keyDown(page.getByRole("combobox", { name: "Add role file" }), { key: "Enter" });
+  const criticOption = await page.findByRole("option", { name: "Critic" });
+  await act(async () => { fireEvent.keyDown(criticOption, { key: "Enter" }); });
+  const criticInput = await page.findByLabelText("Critic file");
+  const removeCritic = page.getByRole("button", { name: "Remove Critic file" });
+  await act(async () => { fireEvent.change(criticInput, { target: { value: "roles/critic.md" } }); });
+  await act(async () => { fireEvent.blur(criticInput, { relatedTarget: removeCritic }); });
+  expect(set).toHaveBeenLastCalledWith({ projectId: "proj_sample", key: "roleFiles.critic", value: "roles/critic.md" });
+
+  await act(async () => { fireEvent.click(page.getByRole("button", { name: "Remove Reviewer file" })); });
+  expect(set).toHaveBeenLastCalledWith({ projectId: "proj_sample", key: "roleFiles.review", value: "" });
+  expect(await page.findByText("Role files: 2 set. A session gets the file of its role in its instructions.")).toBeTruthy();
+
+  // Toggling gate off warns in both Project rules and Role files settings.
+  rolesState = { ...rolesState, gateEnabled: false };
+  await act(async () => { fireEvent.click(page.getByRole("switch", { name: "Enable spawn gate for this project" })); });
+  expect(await page.findByText("Role files are not added while Spawn Gate is off.")).toBeTruthy();
+  expect(page.getByText("Spawn Gate is off for this project, so role files are not added.")).toBeTruthy();
+
+  // Launch form autosaves leave rolesEnabled and roleFiles out.
+  await act(async () => { fireEvent.change(page.getByLabelText("Launch script"), { target: { value: "tools/spawn.py" } }); });
+  const sent = write.mock.lastCall![0].values;
+  expect(sent).not.toHaveProperty("rolesEnabled");
+  expect(sent).not.toHaveProperty("roleFiles");
+});

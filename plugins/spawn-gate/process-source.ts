@@ -2,6 +2,7 @@ import { isAbsolute } from "node:path";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { isBuilderBranch } from "./branch";
+import { isRelativeProcessPath } from "./config-fields";
 import type { RulesSource } from "./rules-source";
 
 const provider = "project-instructions";
@@ -27,8 +28,7 @@ export class ProcessSourceError extends Error {
 export type ResolveProcessSource = (projectId: string, options?: { signal?: AbortSignal; sync?: boolean }) => Promise<ProcessSource | null>;
 
 export function isProcessPath(path: string) {
-  return path.trim().length > 0 && !isAbsolute(path) && !/[\\\u0000]/.test(path) &&
-    path.split("/").every(part => part && part !== "." && part !== ".." && part !== ".git");
+  return isRelativeProcessPath(path, isAbsolute);
 }
 
 /** Settles as `work` does, or rejects when `signal` aborts first. */

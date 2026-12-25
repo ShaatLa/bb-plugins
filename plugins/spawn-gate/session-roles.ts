@@ -4,9 +4,9 @@ import { roleName } from "./card";
 import { StartRefusal } from "./refusal";
 import { legacyWorkBoardSetting, type WorkBoardCard } from "./work-board";
 
-const catalog = z.array(z.object({ key: roleName, label: z.string().trim().min(1).max(64) })).max(32)
+export const roleCatalog = z.array(z.object({ key: roleName, label: z.string().trim().min(1).max(64) })).max(32)
   .refine(entries => new Set(entries.map(entry => entry.key)).size === entries.length);
-const catalogResponse = z.object({ projectId: z.string(), values: z.object({ sessionRoles: catalog }) });
+export const roleCatalogResponse = z.object({ projectId: z.string(), values: z.object({ sessionRoles: roleCatalog }) });
 const roleThreads = z.object({ taskThreads: z.array(z.object({
   threadId: z.string().min(1), role: roleName.nullable(), historicalLead: z.boolean(),
 })) });
@@ -24,11 +24,11 @@ async function readCatalog(sdk: BbPluginApi["sdk"], card: WorkBoardCard, signal:
   if (project.id) {
     const response = await sdk.plugins.callRpc({
       pluginId: "work-board", method: "config.get", input: { projectId: project.id, key: "sessionRoles" },
-      outputSchema: catalogResponse, signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
+      outputSchema: roleCatalogResponse, signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
     }).catch((error: unknown) => legacyWorkBoardSetting(error, "sessionRoles") ? "legacy" as const : undefined);
     signal.throwIfAborted();
     if (response === "legacy") return undefined;
-    const parsed = catalogResponse.safeParse(response);
+    const parsed = roleCatalogResponse.safeParse(response);
     if (parsed.success && parsed.data.projectId === project.id) return parsed.data.values.sessionRoles;
   }
   throw new StartRefusal("session_roles_unavailable", `${task.key}: Work Board could not read this project's sessionRoles catalog. Restore Work Board access and retry.`);

@@ -1669,9 +1669,15 @@ it("passes source.get through to Project Instructions while the own source is of
     { pluginId: "project-instructions", method: "source.get", input: { projectId: "proj_example" } },
     { pluginId: "project-instructions", method: "source.get", input: { projectId: "proj_example", sync: true } },
   ]);
-  expect(await h.rpc("source.detail", { projectId: "proj_example" })).toEqual({ supplier: "project-instructions", detail: null });
+  expect(await h.rpc("source.detail", { projectId: "proj_example" })).toEqual({
+    supplier: "project-instructions", detail: null,
+    roles: { enabled: false, gateEnabled: false, catalogAvailable: false, catalog: [], files: [] },
+  });
   h.host.harness.sdk.stub("plugins.list", async () => ({ plugins: [] }));
-  expect(await h.rpc("source.detail", { projectId: "proj_example" })).toEqual({ supplier: "none", detail: null });
+  expect(await h.rpc("source.detail", { projectId: "proj_example" })).toEqual({
+    supplier: "none", detail: null,
+    roles: { enabled: false, gateEnabled: false, catalogAvailable: false, catalog: [], files: [] },
+  });
 });
 
 it("launches from the own source without asking Project Instructions, and refuses a stale one", async () => {

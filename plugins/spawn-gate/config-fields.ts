@@ -1,5 +1,10 @@
 import { z } from "zod";
 
+export function isRelativeProcessPath(path: string, isAbsolute: (path: string) => boolean) {
+  return path.trim().length > 0 && !isAbsolute(path) && !/[\\\u0000]/.test(path) &&
+    path.split("/").every(part => part && part !== "." && part !== ".." && part !== ".git");
+}
+
 export function textConfigSchemas(isAbsolute: (path: string) => boolean, isRelative: (path: string) => boolean) {
   const relativePath = z.string().min(1).max(500)
     .refine(path => !isAbsolute(path) && !path.split(/[\\/]/).includes(".."), "must be a relative path without ..");
@@ -9,6 +14,7 @@ export function textConfigSchemas(isAbsolute: (path: string) => boolean, isRelat
     branch: z.string().regex(/^[A-Za-z0-9._][A-Za-z0-9._/-]{0,200}$/, "must be a plain branch name"),
     rootFile: relativePath,
     skillsDir: relativePath,
+    roleFile: z.string().min(1).max(500).refine(path => isRelativeProcessPath(path, isAbsolute), "must be a file path relative to the folder"),
   };
 }
 

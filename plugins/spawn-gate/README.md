@@ -70,6 +70,8 @@ is on for the project (`sourceEnabled`, off by default):
 | `sourceRootFile` | Root file, relative to the clone |
 | `sourceSkillsDir` | Skills folder, relative to the clone; default `.bb/skills` |
 | `sourceAllowSync` | Let a launch fast-forward a clean clone that is behind; default `false` |
+| `rolesEnabled` | Add configured role files to card session instructions when the gate is on; default `false` |
+| `roleFiles` | Map from Work Board role key to clone-relative file path (`roleFiles.<role>` sets one entry, `""` removes it) |
 
 Set them on the Spawn Gate page under **Project settings**, or one at a time with
 `bb agent-spawn-gate config set <key> <value> --project <id>`. Turning the source
@@ -99,6 +101,22 @@ Stop the clone's other updaters before enabling `sourceAllowSync`: the clone may
 have only one writer. The gate refuses stale, missing, wrong-branch, dirty or
 unverifiable sources. The `instructions` command reads only. A project without a
 source uses its `remote` and `branch` or its typed `instruction`.
+
+### Role files in session instructions
+
+When both `enabled` and `rolesEnabled` are true, a session started for a Work
+Board card receives the full text of its configured `roleFiles.<role>` file in
+its plugin instructions from the first turn, after the own root rules (if any)
+and before Spawn Gate's launch lines. Role files read the local `sourceClonePath`
+on `sourceBranch` without a root file or `sourceEnabled` and without network
+checks. Two roles may share one file; roles without an entry get nothing extra.
+
+If the branch does not match, the file is missing or not a regular file inside
+`sourceClonePath`, or the full instructions would exceed the 32,768-character
+plugin limit (measured with `<parent-thread-id>` for the gate lines), Spawn Gate
+does not truncate the text: the session receives the path and one line with the
+reason. `rolesEnabled` cannot be turned on without `sourceClonePath` and
+`sourceBranch`.
 
 ### Switching from Project Instructions
 
@@ -131,13 +149,14 @@ bb plugin rpc call spawn-gate settings.write --input-file settings.json --json
 `settings.write` takes `{projectId,values}`, where values is a partial object
 with `enabled`, `method` (`script|instruction|card`), `instruction`, `templateFile`, `script`,
 `remote`, `branch`, `machine`,
-`ttlMinutes`, the six `source*` keys and `modelTiers` (the whole map). It returns the saved project's complete values. Writes are
+`ttlMinutes`, the six `source*` keys, `rolesEnabled`, `roleFiles` and `modelTiers` (the whole map). It returns the saved project's complete values. Writes are
 serialized to preserve simultaneous project updates.
 
 `source.get` takes `{projectId,sync?}` and returns the launch source that
 Project Instructions' method of the same name returns. `source.detail` takes
-`{projectId}` and returns `{supplier,detail}`: who supplies the rules (`own`,
-`project-instructions` or `none`) and, for the own source, its local state.
+`{projectId}` and returns `{supplier,detail,roles}`: who supplies the rules (`own`,
+`project-instructions` or `none`), for the own source its local state, and the
+project's Work Board role catalog and local status of each configured role file.
 
 Example settings.json (use an existing bb project ID):
 

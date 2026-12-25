@@ -4,7 +4,7 @@ import type { rpcContract } from "./server";
 import { GateActivity } from "./activity";
 import { BriefPreview } from "./brief-preview";
 import { ProjectRules, RulesSourceSettings, type SourceValues } from "./project-rules";
-import type { SourceDetail, Supplier } from "./rules-source";
+import type { RolesDetail, SourceDetail, Supplier } from "./rules-source";
 import { invalidBranch, isBuilderBranch } from "./branch";
 import { Button } from "./components/ui/button";
 import { Icon } from "./components/ui/icon";
@@ -19,7 +19,7 @@ type Values = { enabled: boolean; method: "script" | "instruction" | "card"; ins
 type Project = { id: string; name: string; values: Values };
 
 type LaunchValues = Omit<Values, "enabled" | keyof SourceValues>;
-type Rules = { projectId: string; answer?: { supplier: Supplier; detail: SourceDetail | null }; error?: string };
+type Rules = { projectId: string; answer?: { supplier: Supplier; detail: SourceDetail | null; roles?: RolesDetail }; error?: string };
 
 // With a rules source the launch reads files from it, and without one it reads the typed settings. Unknown is neither.
 const isSourced = (supplier?: Supplier) => supplier === "own" || supplier === "project-instructions";
@@ -29,7 +29,8 @@ function ProjectForm({ project, supplier, onSave, children }: {
 }) {
   // Autosave sends the whole form, so leave out tiers and the rules source, which change one field at a time.
   const { enabled, modelTiers, catalogManagerThreadId,
-    sourceEnabled, sourceClonePath, sourceBranch, sourceRootFile, sourceSkillsDir, sourceAllowSync, ...settings } = project.values;
+    sourceEnabled, sourceClonePath, sourceBranch, sourceRootFile, sourceSkillsDir, sourceAllowSync,
+    rolesEnabled, roleFiles, ...settings } = project.values;
   const sourced = isSourced(supplier), unsourced = supplier === "none";
   const [value, setValue] = useState(settings);
   const form = useRef<HTMLFormElement>(null);
@@ -114,11 +115,11 @@ function GateProjectView({ showActivity = false }: { showActivity?: boolean }) {
     setSaveError("");
     // Keep edits in order and show the gate state only after it is saved.
     writes.current = writes.current.then(() => rpc.call("settings.write", { projectId, values })).then(
-      () => { if (toggling) update(); },
+      () => { if (toggling) { update(); refreshRules(); } },
       error => { setSaveError(`Could not save settings: ${error instanceof Error ? error.message : String(error)}. Edit the setting to retry.`); },
     );
     return writes.current;
-  }, [rpc]);
+  }, [rpc, refreshRules]);
   useEffect(() => {
     let active = true;
     rpc.call("settings.read", null).then(result => {
@@ -187,7 +188,7 @@ function GateProjectView({ showActivity = false }: { showActivity?: boolean }) {
     </SettingsSection>
     <p role="alert" className="text-xs text-destructive empty:hidden">{saveError}</p>
     {showActivity ? <>
-      <ProjectRules answer={current?.answer} error={current?.error} onRefresh={refreshRules} />
+      <ProjectRules answer={current?.answer} error={current?.error} gateEnabled={project.values.enabled} onRefresh={refreshRules} />
       <GateActivity key={selected} projectId={selected} days={days} onDaysChange={setDays} />
       {/* The form depends on how the project launches, so a changed method or script starts it afresh. */}
       <BriefPreview key={JSON.stringify([selected, project.values.method, project.values.script])} projectId={selected} method={project.values.method}
@@ -201,7 +202,7 @@ function GateProjectView({ showActivity = false }: { showActivity?: boolean }) {
         </Button>
         <div className="@container/settings rounded-md border border-border p-4 mt-2">
           <ProjectForm key={selected} project={project} supplier={supplier} onSave={save}>
-            <RulesSourceSettings key={selected} projectId={selected} values={project.values} onSaved={sourceSaved} />
+            <RulesSourceSettings key={selected} projectId={selected} values={project.values} roles={current?.answer?.roles} gateEnabled={project.values.enabled} onSaved={sourceSaved} />
           </ProjectForm>
         </div>
       </details>

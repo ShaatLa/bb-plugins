@@ -2,7 +2,7 @@ import { dirname, join, posix } from "node:path";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { StartRefusal } from "./refusal";
-import { rootText, type RulesSource } from "./rules-source";
+import { rootText, type RolePartResult, type RulesSource } from "./rules-source";
 import { createStart, isExactText, readProcessBlob, wrongModeMessage, type StartPreview } from "./start";
 import { selectorRole } from "./work-board-builder";
 import { cardKey, parentAttachments, readLinkedProjectManager, readLinkedTracker, workBoardBuilderPath } from "./work-board";
@@ -49,7 +49,7 @@ const taskByKey = z.object({ task: z.object({ id: z.string() }).nullable() });
 const roleCatalog = z.object({ values: z.object({ sessionRoles: z.array(z.object({ key: z.string() })) }) });
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 
-type Rules = { method: string; script: string; templateFile: string };
+type Rules = { enabled: boolean; rolesEnabled: boolean; method: string; script: string; templateFile: string };
 type Parent = { threadId: string; label: string } | { missing: string };
 
 /** The last value of an option in a launch argv, up to the first `--`. */
@@ -63,7 +63,8 @@ function argument(args: string[], name: string) {
 }
 
 export function createPreview(bb: BbPluginApi, start: ReturnType<typeof createStart>, policy: (projectId: string) => Rules,
-  spawnInstructions: (projectId: string, threadId: string | null) => string | null, ownRules: Pick<RulesSource, "enabled" | "detail" | "skillsRoot">) {
+  spawnInstructions: (projectId: string, threadId: string | null) => string | null, ownRules: Pick<RulesSource, "enabled" | "detail" | "skillsRoot">,
+  rolePart: (projectId: string, role: string) => RolePartResult | null) {
   const bundled = (rules: Rules) => rules.method === "script" && posix.normalize(rules.script) === workBoardBuilderPath;
   const workBoard = <T>(method: string, input: Record<string, string | number | boolean | string[]>, outputSchema: z.ZodType<T>, signal: AbortSignal) =>
     bb.sdk.plugins.callRpc({ pluginId: "work-board", method, input, outputSchema, signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]) })
@@ -131,7 +132,20 @@ export function createPreview(bb: BbPluginApi, start: ReturnType<typeof createSt
     }
   }
 
-  async function roleFile(rules: Rules, captured: StartPreview, signal: AbortSignal): Promise<Part> {
+  async function roleFile(id: string, rules: Rules, captured: StartPreview, refusal: PreviewResult["refusal"], signal: AbortSignal): Promise<Part> {
+    if (rules.rolesEnabled) {
+      if (!rules.enabled) return { note: "Not added: Spawn Gate is off for this project." };
+      if (!captured.role) {
+        if (refusal) return { note: "Not added: the role was not accepted because the launch was refused." };
+      } else {
+        const part = rolePart(id, captured.role);
+        if (part) {
+          if (part.ok) return { source: `Added to the session's instructions at the start · ${part.path}`, text: part.fullText };
+          const why = part.reason.includes(part.path) ? part.reason : `${part.path}: ${part.reason}`;
+          return { note: `Not added: ${why}. The session gets the path and this reason instead.` };
+        }
+      }
+    }
     if (rules.method === "script") return { note: "The project's script does not name a role file. Role rules that the script adds are inside the brief." };
     const { brief, processSource: source, rolePath } = captured;
     if (brief === undefined) return { note: "Shown together with the brief." };
@@ -208,7 +222,7 @@ export function createPreview(bb: BbPluginApi, start: ReturnType<typeof createSt
       return {
         parent: parent && "label" in parent ? parent.label : null,
         brief: briefPart(rules, args, captured, missingParent),
-        roleFile: await roleFile(rules, captured, signal),
+        roleFile: await roleFile(id, rules, captured, refusal, signal),
         root,
         skills,
         gate: gate === null ? { note: "Spawn Gate is off for this project, so it adds nothing." }

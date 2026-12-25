@@ -119,6 +119,13 @@ for the root status and each skipped skill with its reason. The root is added
 only when the clone is on its branch and the file is at most 4,096 characters;
 a skill changed in the last 10 seconds waits for a later session.
 
+With both `enabled` and `rolesEnabled` on, sessions started for a Work Board
+card also receive the configured `roleFiles.<role>` text from `sourceClonePath`
+on `sourceBranch` directly in their instructions (within the 32,768-character
+plugin limit shared with own root rules and gate lines). Missing, wrong-branch,
+non-regular, or oversized files are not truncated; the session receives the path
+and reason instead.
+
 ## Settings and reports
 
 Read or change one project field at a time. Use the configured workflow when
@@ -132,7 +139,7 @@ bb agent-spawn-gate report --project proj_example --from 2025-01-01 --to 2025-01
 
 Settings keys are `enabled`, `method` (`script`, `instruction` or `card`), `templateFile`, `script`, `remote`, `branch`, `machine`, `instruction`, `instructionFile`, `ttlMinutes`
 (1–60, default 10), the rules source keys `sourceEnabled`, `sourceClonePath`, `sourceBranch`,
-`sourceRootFile`, `sourceSkillsDir` and `sourceAllowSync`, plus `modelTiers.<tier>` (`<providerId>/<modelId>` or a JSON array of targets, empty to remove). A new project defaults to disabled. Config defaults to the
+`sourceRootFile`, `sourceSkillsDir` and `sourceAllowSync`, role instruction keys `rolesEnabled` and `roleFiles.<role>` (empty string to remove), plus `modelTiers.<tier>` (`<providerId>/<modelId>` or a JSON array of targets, empty to remove). A new project defaults to disabled. Config defaults to the
 current project if the flag is omitted. Report defaults to all projects and
 seven inclusive UTC days ending at `--to` (today if omitted).
 An empty `remote` uses the project's Git remote. An explicit `remote` must be

@@ -1,12 +1,14 @@
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { createFakePluginHost, makeMessageDispatchHookContext, makePluginAgentConfigurationContext, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import plugin from "./server";
+import { INSTRUCTIONS_CAP } from "./rules-core";
 import { workBoardBuilderPath } from "./work-board";
+import { fakeBoard } from "./work-board-fake-bb";
 const PROJECT = "proj_sample";
 const TTL = 600_000;
 
@@ -915,3 +917,195 @@ it("does not enforce an ordered-only map at dispatch", async () => {
   const instructions = h.harness.registrations.instructionProvider!({ projectId: PROJECT, threadId: "thr_parent" });
   expect(instructions).not.toContain("never a model ID");
 });
+
+it("validates rolesEnabled and roleFiles settings via RPC and CLI", async () => {
+  const h = await setup(false);
+  const rpc = (method: string, input: unknown) => h.harness.behavior.callRpc(method, input);
+  expect(await rpc("config.get", { projectId: PROJECT, key: "rolesEnabled" })).toEqual({ rolesEnabled: false });
+  expect(await rpc("config.get", { projectId: PROJECT, key: "roleFiles" })).toEqual({ roleFiles: {} });
+
+  await expect(rpc("config.set", { projectId: PROJECT, key: "rolesEnabled", value: true })).rejects.toThrow(/Set sourceClonePath and sourceBranch/);
+  await rpc("config.set", { projectId: PROJECT, key: "sourceClonePath", value: "/example/rules" });
+  await expect(rpc("config.set", { projectId: PROJECT, key: "rolesEnabled", value: true })).rejects.toThrow(/Set sourceClonePath and sourceBranch/);
+  await rpc("config.set", { projectId: PROJECT, key: "sourceBranch", value: "main" });
+  // No rootFile or sourceEnabled needed for rolesEnabled.
+  expect(await rpc("config.set", { projectId: PROJECT, key: "rolesEnabled", value: true })).toEqual({ rolesEnabled: true });
+
+  await expect(rpc("config.set", { projectId: PROJECT, key: "sourceClonePath", value: "" })).rejects.toThrow(/cannot be emptied while it is on/);
+  await expect(rpc("config.set", { projectId: PROJECT, key: "sourceBranch", value: "" })).rejects.toThrow(/cannot be emptied while it is on/);
+
+  await expect(rpc("config.set", { projectId: PROJECT, key: "roleFiles.BadRole", value: "roles/a.md" })).rejects.toThrow();
+  await expect(rpc("config.set", { projectId: PROJECT, key: "roleFiles.review", value: "/abs/a.md" })).rejects.toThrow();
+  await expect(rpc("config.set", { projectId: PROJECT, key: "roleFiles.review", value: "../a.md" })).rejects.toThrow();
+
+  expect(await rpc("config.set", { projectId: PROJECT, key: "roleFiles.review", value: "roles/reviewer.md" })).toEqual({ roleFiles: { review: "roles/reviewer.md" } });
+  // Two roles may share one file; unknown catalog keys are allowed on save.
+  const cliSet = await h.harness.behavior.runCli(["config", "set", "roleFiles.plan-review", "roles/critic.md", "--project", PROJECT]);
+  expect(cliSet.exitCode).toBe(0);
+  expect(await rpc("config.set", { projectId: PROJECT, key: "roleFiles.critic", value: "roles/critic.md" })).toEqual({
+    roleFiles: { review: "roles/reviewer.md", "plan-review": "roles/critic.md", critic: "roles/critic.md" },
+  });
+  expect(await rpc("config.set", { projectId: PROJECT, key: "roleFiles.plan-review", value: "" })).toEqual({
+    roleFiles: { review: "roles/reviewer.md", critic: "roles/critic.md" },
+  });
+  const cliFlag = await h.harness.behavior.runCli(["config", "set", "rolesEnabled", "false", "--project", PROJECT]);
+  expect(JSON.parse(cliFlag.stdout!)).toEqual({ rolesEnabled: false });
+  expect(await rpc("config.set", { projectId: PROJECT, key: "sourceBranch", value: "" })).toEqual({ sourceBranch: "" });
+});
+
+it("adds role files on card start before spawn returns, handles edits and failure cases, and enforces the 32,768 limit", async () => {
+  const h = await setup(true);
+  const root = await mkdtemp(join(tmpdir(), "spawn-role-files-"));
+  cleanups.push(() => rm(root, { recursive: true, force: true }));
+  const rulesDir = join(root, "rules");
+  await mkdir(join(rulesDir, "roles"), { recursive: true });
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  git(rulesDir, "init", "-b", "main");
+  git(rulesDir, "config", "user.name", "Test");
+  git(rulesDir, "config", "user.email", "test@example.test");
+  await writeFile(join(rulesDir, "ROOT.md"), "# Process root\n");
+  await writeFile(join(rulesDir, "roles", "reviewer.md"), "# Reviewer v1\nCheck diffs.\n");
+  git(rulesDir, "add", ".");
+  git(rulesDir, "commit", "-m", "Init");
+
+  const cardRepo = join(root, "card-repo");
+  await mkdir(cardRepo, { recursive: true });
+  git(cardRepo, "init", "-b", "main");
+  git(cardRepo, "config", "user.name", "Test");
+  git(cardRepo, "config", "user.email", "test@example.test");
+  await writeFile(join(cardRepo, "brief.md"), `---\n${JSON.stringify({ version: 1, title: "{card} {role}" })}\n---\nTask: {task}\n`);
+  await writeFile(join(cardRepo, "builder.py"), `import json, sys\nc = json.load(sys.stdin)\nprint(json.dumps({"version":1,"brief":"Review " + " ".join(sys.argv[1:]),"spawn":{"parentThreadId":c["parentThreadId"],"providerId":"codex","model":"example-model"}}))\n`);
+  git(cardRepo, "add", ".");
+  git(cardRepo, "commit", "-m", "Init builder");
+  const cardHead = git(cardRepo, "rev-parse", "HEAD");
+
+  const card = {
+    task: { id: "task_1", key: "EXA-1", title: "Example", status: "in_progress", archivedAt: null, type: "task",
+      description: "Scope: plugins/example/", progressNote: "Working.", progressKind: "working", progressUpdatedAt: "2026-01-02T00:00:00.000Z" },
+    project: { id: "tracker_example", linkedBbProjectId: PROJECT, statuses: [{ id: "in_progress" }] },
+    dependencies: { blockedBy: [] },
+  };
+  const cli = join(root, "bb");
+  await fakeBoard(cli, join(root, "board"), { show: card });
+  vi.stubEnv("BB_CLI", cli);
+
+  h.harness.sdk.stub("plugins.list", async () => ({ plugins: [
+    { id: "project-instructions", enabled: true, version: "0.1.0" },
+    { id: "work-board", enabled: true, version: "0.250.0" },
+  ] }));
+  h.harness.sdk.stub("plugins.callRpc", async ({ pluginId, method, input }: { pluginId: string; method: string; input: any }) => {
+    if (pluginId === "project-instructions") {
+      if (method === "source.get") return { projectId: PROJECT, configured: true, enabled: true, clonePath: cardRepo, branch: "main", head: cardHead, originHead: cardHead, state: "fresh", reason: null, fetchedAt: null };
+      if (method === "status.detail") return { enabled: false };
+    }
+    if (pluginId === "work-board") {
+      if (method === "listProjects") return { projects: [{ id: "tracker_example", linkedBbProjectId: PROJECT }] };
+      if (method === "config.get") return { projectId: "tracker_example", values: { sessionRoles: [
+        { key: "review", label: "Reviewer" },
+        { key: "impl", label: "Implementer" },
+      ] } };
+      if (method === "activeCards.reserve.v1") return {
+        taskId: "task_1", workBoardProjectId: "tracker_example", bbProjectId: PROJECT,
+        status: "off", attemptId: input.attemptId, revision: 1,
+      };
+      if (method === "taskThreadsAttach") return { threadId: input.threadId };
+    }
+    throw new Error(`Unexpected RPC ${pluginId}.${method}`);
+  });
+  h.harness.sdk.stub("projects.get", async () => ({ id: PROJECT, gitRemoteUrl: cardRepo, sources: [] }));
+  h.harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => makeThreadResponse({ id: threadId, projectId: PROJECT, environmentId: "env_example" }));
+  h.harness.sdk.stub("environments.get", async () => ({ hostId: "host_example" }));
+  h.harness.sdk.stub("providers.list", async () => []);
+
+  await h.harness.behavior.callRpc("settings.write", { projectId: PROJECT, values: {
+    enabled: true, method: "script", script: "builder.py",
+    sourceClonePath: rulesDir, sourceBranch: "main", sourceEnabled: false,
+    rolesEnabled: true, roleFiles: { review: "roles/reviewer.md" },
+  } });
+
+  const baselineNoRole = h.harness.registrations.instructionProvider!({ projectId: PROJECT, threadId: "thr_unstarted" });
+  expect(baselineNoRole).toContain("Spawn Gate requires an admission");
+  expect(baselineNoRole).not.toContain("Your role is");
+  expect(baselineNoRole).not.toContain("Process root");
+
+  let nextChild = "thr_child_1";
+  let duringSpawnInstructions: string | null = null;
+  h.harness.sdk.stub("threads.spawn", async ({ prompt }: { prompt: string }) => {
+    const childId = nextChild;
+    const verdict = await h.check({ thread: { id: childId, projectId: PROJECT }, input: { text: prompt } });
+    expect(verdict.action).toBe("proceed");
+    duringSpawnInstructions = h.harness.registrations.instructionProvider!({ projectId: PROJECT, threadId: childId });
+    return makeThreadResponse({ id: childId, projectId: PROJECT });
+  });
+
+  const startRes = await h.harness.behavior.callRpc("start", {
+    projectId: PROJECT, parentThreadId: "thr_parent", args: ["--card", "EXA-1", "--role", "review"],
+  }) as { dryRun: boolean; threadId: string };
+  expect(startRes).toMatchObject({ dryRun: false, threadId: "thr_child_1" });
+  const revPath = join(rulesDir, "roles", "reviewer.md");
+  const expectedHeader = `Your role is review. Its file ${revPath} follows in full; do not open it again. Relative links in it resolve from ${dirname(revPath)}.`;
+  expect(duringSpawnInstructions).toBe(`${expectedHeader}\n\n# Reviewer v1\nCheck diffs.\n\n\n${h.harness.registrations.instructionProvider!({ projectId: PROJECT, threadId: "thr_unstarted" })!.replace("thr_unstarted", "thr_child_1")}`);
+  expect(duringSpawnInstructions).not.toContain("# Process root");
+
+  // Edited file shows on the next call.
+  await writeFile(revPath, "# Reviewer v2\nUpdated rules.\n");
+  expect(h.harness.registrations.instructionProvider!({ projectId: PROJECT, threadId: "thr_child_1" })).toContain("# Reviewer v2\nUpdated rules.\n");
+
+  // Role without a file, roles off, and roles on with gate off all yield the exact old string.
+  nextChild = "thr_child_impl";
+  await h.harness.behavior.callRpc("start", {
+    projectId: PROJECT, parentThreadId: "thr_parent", args: ["--card", "EXA-1", "--role", "impl"],
+  });
+  expect(duringSpawnInstructions).toBe(h.harness.registrations.instructionProvider!({ projectId: PROJECT, threadId: "thr_unstarted" })!.replace("thr_unstarted", "thr_child_impl"));
+
+  await h.harness.behavior.callRpc("config.set", { projectId: PROJECT, key: "rolesEnabled", value: false });
+  expect(h.harness.registrations.instructionProvider!({ projectId: PROJECT, threadId: "thr_child_1" })).toBe(
+    h.harness.registrations.instructionProvider!({ projectId: PROJECT, threadId: "thr_unstarted" })!.replace("thr_unstarted", "thr_child_1"),
+  );
+
+  await h.harness.behavior.callRpc("config.set", { projectId: PROJECT, key: "rolesEnabled", value: true });
+  await h.harness.behavior.callRpc("config.set", { projectId: PROJECT, key: "enabled", value: false });
+  expect(h.harness.registrations.instructionProvider!({ projectId: PROJECT, threadId: "thr_child_1" })).toBeNull();
+  await h.harness.behavior.callRpc("config.set", { projectId: PROJECT, key: "enabled", value: true });
+
+  // Missing file, symlink outside folder, and wrong branch each return the path and reason without leaking file content.
+  await rm(revPath);
+  const missingOut = h.harness.registrations.instructionProvider!({ projectId: PROJECT, threadId: "thr_child_1" })!;
+  expect(missingOut).toContain(`Your role is review. Its file ${revPath} was not added: ${revPath} cannot be read. Read it yourself before you start.`);
+
+  const outsideSecret = join(root, "secret.txt");
+  await writeFile(outsideSecret, "SECRET_DO_NOT_READ");
+  await symlink(outsideSecret, revPath);
+  const symlinkOut = h.harness.registrations.instructionProvider!({ projectId: PROJECT, threadId: "thr_child_1" })!;
+  expect(symlinkOut).toContain(`Your role is review. Its file ${revPath} was not added: ${revPath} is not a regular file inside the folder. Read it yourself before you start.`);
+  expect(symlinkOut).not.toContain("SECRET_DO_NOT_READ");
+
+  await rm(revPath);
+  await writeFile(revPath, "VALID_TEXT");
+  git(rulesDir, "checkout", "-q", "-b", "other");
+  const branchOut = h.harness.registrations.instructionProvider!({ projectId: PROJECT, threadId: "thr_child_1" })!;
+  expect(branchOut).toContain(`Your role is review. Its file ${revPath} was not added:`);
+  expect(branchOut).toContain("not main");
+  expect(branchOut).not.toContain("VALID_TEXT");
+  git(rulesDir, "checkout", "-q", "main");
+
+  // Exact room boundary with sourceEnabled on (root + role + gate <= 32,768) and 1 char over.
+  await h.harness.behavior.callRpc("config.set", { projectId: PROJECT, key: "sourceRootFile", value: "ROOT.md" });
+  await h.harness.behavior.callRpc("config.set", { projectId: PROJECT, key: "sourceEnabled", value: true });
+  const rootPart = `Project process root, read from ${join(rulesDir, "ROOT.md")} on branch main. Relative links in it resolve from ${rulesDir}.\n\n# Process root\n`;
+  const gatePlaceholder = h.harness.registrations.instructionProvider!({ projectId: PROJECT, threadId: "thr_child_impl" })!.slice(rootPart.length + 2).replace("thr_child_impl", "<parent-thread-id>");
+  const exactRoom = INSTRUCTIONS_CAP - (rootPart.length + 2) - (gatePlaceholder.length + 2) - (expectedHeader.length + 2);
+  await writeFile(revPath, "x".repeat(exactRoom));
+  const exactOut = h.harness.registrations.instructionProvider!({ projectId: PROJECT, threadId: "thr_child_1" })!;
+  expect(exactOut.startsWith(`${rootPart}\n\n${expectedHeader}\n\n${"x".repeat(exactRoom)}\n\nSpawn Gate requires`)).toBe(true);
+  expect(exactOut.length).toBeLessThanOrEqual(INSTRUCTIONS_CAP);
+  expect(exactOut.length).toBe(INSTRUCTIONS_CAP - ("<parent-thread-id>".length - "thr_child_1".length));
+
+  await writeFile(revPath, "y".repeat(exactRoom + 1));
+  const overOut = h.harness.registrations.instructionProvider!({ projectId: PROJECT, threadId: "thr_child_1" })!;
+  expect(overOut).toContain(`Your role is review. Its file ${revPath} was not added:`);
+  expect(overOut).toContain(`over the ${exactRoom.toLocaleString("en-US")} limit`);
+  expect(overOut).not.toContain("yyyy");
+  expect(overOut).toContain(rootPart);
+  expect(overOut).toContain("Spawn Gate requires an admission");
+}, 30_000);

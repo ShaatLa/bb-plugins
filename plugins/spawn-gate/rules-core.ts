@@ -6,6 +6,7 @@ import { delimiter, dirname, isAbsolute, join, relative, resolve } from "node:pa
 import matter from "gray-matter";
 
 export const ROOT_CAP = 4096;
+export const INSTRUCTIONS_CAP = 32_768;
 export const GRACE_MS = 10_000;
 export const STATUS_TTL_MS = 2000;
 export const GIT_TIMEOUT_MS = 2000;
@@ -28,6 +29,10 @@ export const skillsRootOf = (s: Source) => resolve(s.clonePath, s.skillsDir);
 export type Status =
   | { ok: true; rootPath: string; rootDir: string; branch: string; text: string }
   | { ok: false; reason: string; rootPath?: string; length?: number };
+
+export type RoleStatus =
+  | { ok: true; path: string; dir: string; branch: string; text: string }
+  | { ok: false; path: string; reason: string; length?: number };
 
 export type GitResult = { code: number; out: string; err: string };
 const gitEnv = () => ({ ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" });
@@ -69,6 +74,33 @@ export function computeStatus(c: ProjectConfig): Status {
   const bad = branchIdentity(s.clonePath, s.branch);
   if (bad) return { ok: false, reason: bad, rootPath, length: text.length };
   return { ok: true, rootPath, rootDir: resolve(rootPath, ".."), branch: s.branch, text };
+}
+
+/** Checks branch identity, ensures `file` is a regular file strictly inside `clonePath`, then reads and checks against `room`. */
+export function roleStatus(c: Pick<ProjectConfig, "clonePath" | "branch">, file: string, room: number): RoleStatus {
+  const path = c.clonePath ? resolve(c.clonePath, file) : file;
+  if (!c.clonePath || !c.branch) return { ok: false, path, reason: "clonePath and branch are not both set" };
+  const bad = branchIdentity(c.clonePath, c.branch);
+  if (bad) return { ok: false, path, reason: bad };
+  let cloneReal: string;
+  try { cloneReal = realpathSync(c.clonePath); } catch { return { ok: false, path, reason: `${c.clonePath} cannot be read` }; }
+  const expected = resolve(cloneReal, file);
+  let stat: ReturnType<typeof lstatSync>;
+  try { stat = lstatSync(path); } catch { return { ok: false, path, reason: `${path} cannot be read` }; }
+  if (!stat.isFile()) return { ok: false, path, reason: `${path} is not a regular file inside the folder` };
+  let actual: string;
+  try { actual = realpathSync(path); } catch { return { ok: false, path, reason: `${path} is not a regular file inside the folder` }; }
+  if (actual !== expected) return { ok: false, path, reason: `${path} is not a regular file inside the folder` };
+  let text: string;
+  try { text = readFileSync(path, "utf8"); } catch { return { ok: false, path, reason: `${path} cannot be read` }; }
+  const cap = Math.max(0, room);
+  if (text.length > cap) {
+    return {
+      ok: false, path, length: text.length,
+      reason: `${path} is ${text.length.toLocaleString("en-US")} characters, over the ${cap.toLocaleString("en-US")} limit`,
+    };
+  }
+  return { ok: true, path, dir: resolve(path, ".."), branch: c.branch, text };
 }
 
 /**

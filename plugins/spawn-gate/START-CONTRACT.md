@@ -374,6 +374,26 @@ does not already contain it. Starts without the flag keep the existing brief.
 | `missing_sections` | false | A required section is absent or empty |
 | `capacity_unavailable` | true | No verified free local-model device is available. |
 
+## Role files in session instructions
+
+When a project has both `enabled` and `rolesEnabled` set to `true`, Spawn Gate
+injects the text of `roleFiles[role]` from `sourceClonePath` (verified locally on
+`sourceBranch`, regular file inside the folder, no network read) into the
+session's plugin instructions on the first turn, between the own root rules (if
+`sourceEnabled` is true) and Spawn Gate's launch lines. The role is read from
+the active-card ledger entry bound during `message.dispatch` (with `discovery`
+mapped to `scout` for the bundled Work Board builder).
+
+The available character budget is `32,768` minus the own root rules text, the
+gate lines measured with the `<parent-thread-id>` placeholder, the role header
+line, and section separators. If the branch fails, the file is missing or not a
+regular file inside the clone, or its text exceeds the remaining budget, the
+file is not truncated and the session receives one line with the path and reason.
+`preview` shows the exact role block when accepted and `rolesEnabled` is on, or a
+note when the gate is off, the launch was refused before accepting the role, or
+the file could not be added. `source.detail` returns `roles` alongside
+`supplier` and `detail` for every supplier.
+
 ## Card lifecycle before admission
 
 Card mode and Script starts that declare both `--card` and `--role` check

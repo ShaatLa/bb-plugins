@@ -67,6 +67,7 @@ export function createActiveCardLedger(db: Database) {
   if (!db.prepare<[], { name: string }>("PRAGMA table_info(active_card_launches_v1)").all().some(column => column.name === "child_at")) {
     db.exec("ALTER TABLE active_card_launches_v1 ADD COLUMN child_at TEXT");
   }
+  db.exec("CREATE INDEX IF NOT EXISTS active_card_launches_child ON active_card_launches_v1(bb_project_id, child_id)");
   // One audit record per pair: the grant of the operator close is spent by inserting it.
   db.exec(`CREATE TABLE IF NOT EXISTS active_card_operator_close_v1 (
     attempt_id TEXT NOT NULL, reservation_id TEXT NOT NULL, local_id TEXT NOT NULL, state TEXT NOT NULL,
@@ -201,8 +202,12 @@ export function createActiveCardLedger(db: Database) {
   // Rows up to this one were bound by an earlier process; a reserve call of that process cannot be awaited by this one.
   const opened = { rowid: db.prepare<[], { rowid: number }>("SELECT COALESCE(MAX(rowid), 0) AS rowid FROM active_card_launches_v1").get()!.rowid, at: Date.now() };
   const preDispatch = db.prepare<[], ActiveCardRecord>(`${select} WHERE phase IN ('reserved','off')`);
+  const childRole = db.prepare<[string, string], { role: string }>(
+    "SELECT role FROM active_card_launches_v1 WHERE bb_project_id = ? AND child_id = ? ORDER BY rowid DESC LIMIT 1",
+  );
   return {
     bind,
+    roleOf: (projectId: string, threadId: string) => childRole.get(projectId, threadId)?.role ?? null,
     byReservation: (attemptId: string, reservationId: string) => byReservation.get(attemptId, reservationId),
     preDispatch: () => preDispatch.all(),
     /** Every ledger row of one card (by task id, or by card key within the same project, like the start fence), with its insertion order. */
