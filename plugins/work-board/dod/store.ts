@@ -1,5 +1,5 @@
-import { randomUUID } from "node:crypto";
-import { revokeDodCheckGrants, revokeDodOverrideGrants } from "./grants";
+import { createHash, randomUUID } from "node:crypto";
+import { markDodCheckGrantsStale, revokeDodCheckGrants, revokeDodOverrideGrants } from "./grants";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksStore } from "../db";
 import type { Project, Task } from "../db/types";
@@ -7,7 +7,7 @@ import { planExemptionActive } from "../plan-exemption/record";
 import { isClosedStatus } from "../shared/workflow-policy";
 import { freezesDod } from "./lifecycle";
 import { normalizeDodItems, normalizeDodText } from "./text";
-import { dodChangeNote, dodMarkNote } from "./journal";
+import { dodChangeNote, dodMarkNote, parseDodNote } from "./journal";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 export type DodItem = { id: string; text: string; checked: boolean };
@@ -19,6 +19,21 @@ export function readDod(db: Database, taskId: string): DodView | null {
   if (!row) return null;
   const items = db.prepare<[string], { id: string; text: string; checked: number }>("SELECT id,text,checked FROM task_dod_items WHERE task_id=? ORDER BY position").all(taskId);
   return { frozen: !!row.frozen, items: items.map(item => ({ ...item, checked: !!item.checked })) };
+}
+
+/**
+ * The items with a version that follows each item's text and the number of its text edits and unchecks, so a revert does not
+ * restore an earlier version. Checking, reordering and changes of other items leave it.
+ */
+export function dodItemVersions(db: Database, taskId: string, items: readonly DodItem[]): (DodItem & { version: string })[] {
+  const changes = new Map<string, number>();
+  const count = (id: string) => changes.set(id, (changes.get(id) ?? 0) + 1);
+  for (const { body } of db.prepare<[string], { body: string }>("SELECT body FROM comments WHERE task_id=? AND kind='system' AND body LIKE 'Definition of done %'").all(taskId)) {
+    const note = parseDodNote(body);
+    if (note?.kind === "edit" || (note?.kind === "mark" && !note.checked)) count(note.id);
+    else if (note?.kind === "lists") for (const item of note.before) if (note.after.some(after => after.id === item.id && after.text !== item.text)) count(item.id);
+  }
+  return items.map(item => ({ ...item, version: createHash("sha256").update(JSON.stringify([item.id, item.text, changes.get(item.id) ?? 0])).digest("hex").slice(0, 16) }));
 }
 
 /** The card's journal notes in the order they were written, which their timestamps need not follow. */
@@ -96,13 +111,14 @@ export function changeDod(db: Database, store: TasksStore, taskId: string, chang
     if (change.operation === "remove") {
       if (items.length === 1) throw new Error("Cannot remove the final Definition of done item");
       items.splice(index, 1);
+      markDodCheckGrantsStale(db, taskId, change.id);
     } else {
       const text = normalizeDodText(change.text);
       if (text !== items[index]!.text) {
         const wasChecked = items[index]!.checked;
         items[index]!.text = text;
         items[index]!.checked = false;
-        revokeDodCheckGrants(db, taskId, { itemId: change.id });
+        markDodCheckGrantsStale(db, taskId, change.id);
         if (wasChecked) store.createComment({ taskId, kind: "system", authorName: actor, body: `Definition of done evidence invalidated by ${actor}: item ${change.id} text changed` });
       }
     }

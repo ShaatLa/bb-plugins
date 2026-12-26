@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { DOD_LIST_CHANGED } from "../dod/grants";
 import { managerOf } from "../queue/store";
 import { roleKeySchema, sessionRoleSchema } from "./catalog";
 
@@ -67,7 +68,12 @@ export function consumeGrant(db: Database, reference: string | undefined, projec
   // A grant for a manager change needs the same manager still; another kind judges its holder itself.
   const refusal = holderRefusal ? holderRefusal(row.manager) : managerOf(db, projectId) !== row.manager ? "The authorization was issued to a session that is no longer this project's manager; prepare a new one" : null;
   if (refusal) throw new Error(refusal);
-  if (row.request !== canonical(request)) throw new Error("The authorization was prepared for a different change; prepare one for exactly this change");
+  if (row.request !== canonical(request)) {
+    // A list edit grant that differs only in the list it was prepared against names that reason.
+    const stored = JSON.parse(row.request) as { kind: string; prior: string };
+    const listChanged = request.kind === "dod_change" && stored.kind === "dod_change" && canonical({ ...request, prior: stored.prior }) === row.request;
+    throw new Error(listChanged ? DOD_LIST_CHANGED : "The authorization was prepared for a different change; prepare one for exactly this change");
+  }
   db.prepare<[string]>("DELETE FROM session_role_grants WHERE digest = ?").run(digest);
   return row.manager;
 }

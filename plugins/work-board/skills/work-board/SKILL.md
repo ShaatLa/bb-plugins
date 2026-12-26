@@ -25,7 +25,7 @@ Fetch files with `bb work-board attachment get ID --out PATH`. Follow omission h
 - The responsible worker runs `bb work-board attach KEY` unless already delegated. Follow the start hint and project workflow. Check status IDs in `bb work-board project show PREFIX --json`. A tracker prefix or ID differs from a bb project ID.
 - Read [plans](references/plans.md) before planning or reviewing. When planning is required, enter planning first and wait for approval before implementation. Use `plan submit` with a reviewer. Select the owner only at their request. Use the plan review flow for approvals.
 - Sub-sessions report to the configured card roles. Leave attachment, comments and status to the responsible worker. Managers who only delegate stay unattached. Read [delegation](references/delegation.md) before dispatch or queue changes.
-- For an enrolled project, read [Definition of done](references/dod.md) before creation, edits or checks. Pass one to ten `--dod-item` values on new tasks, including subtasks. Epics are exempt. Inspect requirements with `bb work-board dod show KEY --json`. Use `work_board_authorize_dod` for changes and checks.
+- For an enrolled project, read [Definition of done](references/dod.md) before creation, edits or checks. Pass one to ten `--dod-item` values on new tasks, including subtasks. Epics are exempt. Inspect requirements with `bb work-board dod show KEY --json`. Use `work_board_authorize_dod` for changes and checks, or `work_board_check_dod` to check several items of one card in one call.
 
 ## Triage
 

@@ -335,7 +335,7 @@ describe("Definition of done editing", () => {
     await expect(f.call("dodChange", { key: task.key, change, authorization: grant.ref, agentThreadId: "thr_lead" })).rejects.toThrow(/no longer/);
     const manager = await f.tool({ kind: "change", key: task.key, change });
     await f.call("dodChange", { key: task.key, change: { operation: "edit", id: (await f.call("dodShow", { key: task.key })).dod.items[0].id, text: "changed" } });
-    await expect(f.call("dodChange", { key: task.key, change, authorization: manager.ref })).rejects.toThrow(/different change/);
+    await expect(f.call("dodChange", { key: task.key, change, authorization: manager.ref })).rejects.toThrow(/changed after this authorization/);
   });
 });
 
@@ -1132,7 +1132,7 @@ describe("adding Definition of done to a card without one", () => {
     expect(stale.ref).toBeTruthy();
     await f.call("dodChange", { key: card.key, change: { operation: "add", text: "In planning" } });
     expect((await f.call("dodShow", { key: card.key })).dod.frozen).toBe(false);
-    await expect(f.call("dodChange", { key: card.key, change: { operation: "add", text: "Concurrent" }, authorization: stale.ref })).rejects.toThrow(/different change/);
+    await expect(f.call("dodChange", { key: card.key, change: { operation: "add", text: "Concurrent" }, authorization: stale.ref })).rejects.toThrow(/changed after this authorization/);
 
     // Approving the plan freezes the newly created field.
     plans.setState(card.id, "in_review", owner);

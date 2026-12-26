@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import type { TasksApiStore } from "../api";
+import { publishCommentsChanged, publishTasksChanged, type TasksApiStore } from "../api";
 import { activeLeadOf, sessionAvailable } from "../plan-exemption/service";
 import { managerOf } from "../queue/store";
 import { consumeGrant, issueGrant } from "../session-roles/grants";
-import { assertDodChangeAllowed, changeDod, readDod, setDodChecked, type DodChange } from "./store";
+import { DOD_LIST_CHANGED } from "./grants";
+import { assertDodChangeAllowed, changeDod, dodItemVersions, readDod, setDodChecked, type DodChange } from "./store";
 import { normalizeDodText } from "./text";
 import { assertCardOrdinaryBudget } from "../archive/card-size";
 
@@ -22,6 +23,15 @@ export const dodChangeSchema = z.discriminatedUnion("operation", [
 export const normalizeChange = (change: DodChange): DodChange => change.operation === "add" || change.operation === "edit" ? { ...change, text: normalizeDodText(change.text) } : change;
 const payload = (change: DodChange) => JSON.stringify(normalizeChange(dodChangeSchema.parse(change)));
 const refuse = (text: string) => ({ content: [{ type: "text" as const, text }], isError: true });
+const reasonOf = (error: unknown) => error instanceof Error ? error.message : String(error);
+const checkManyParams = z.object({
+  key: z.string(),
+  items: z.array(z.object({
+    id: z.string(),
+    version: z.string().describe("The item's version from dod show --json"),
+    evidence: z.string().describe("HTTPS URL or a comment ID on this card"),
+  }).strict()).min(1).max(10),
+}).strict();
 
 export function dodService(bb: BbPluginApi, store: TasksApiStore) {
   const db = bb.storage.database();
@@ -84,7 +94,11 @@ export function dodService(bb: BbPluginApi, store: TasksApiStore) {
       if (!owner) {
         // The reference is opaque, but its holder is needed to reconstruct the bound role.
         const digest = createHash("sha256").update(authorization ?? "").digest("hex");
-        const row = db.prepare<[string], { manager: string }>("SELECT manager FROM session_role_grants WHERE digest=?").get(digest);
+        const row = db.prepare<[string], { manager: string; request: string; expires_at: string }>("SELECT manager,request,expires_at FROM session_role_grants WHERE digest=?").get(digest);
+        // Judged before the request is built, which a removed item no longer allows. Any other grant gets the ordinary checks.
+        const stored = row && JSON.parse(row.request) as { listChanged?: boolean; taskId?: string; id?: string; checked?: boolean };
+        if (stored?.listChanged && stored.taskId === current.id && stored.id === id && stored.checked === checked && Date.parse(row!.expires_at) > Date.now()
+          && roleAuthority(current.projectId, current.id, row!.manager, available)) throw new Error(DOD_LIST_CHANGED);
         const role = row ? holderRole(current.projectId, current.id, row.manager) : "";
         const holder = consumeGrant(db, authorization, current.projectId, request(current.id, id, checked, detail, role), undefined,
           who => roleAuthority(current.projectId, current.id, who, available) ? null : "Authorization holder is no longer an authorized available session");
@@ -95,13 +109,43 @@ export function dodService(bb: BbPluginApi, store: TasksApiStore) {
       return result;
     });
   }
+  /** Marks several items as the calling session, all or none. The caller's role is judged inside the write; each version binds its evidence to the item as read. */
+  async function checkMany(key: string, items: z.infer<typeof checkManyParams>["items"], caller: string) {
+    const task = taskOf(key);
+    const repeated = items.find((item, index) => items.findIndex(other => other.id === item.id) !== index);
+    if (repeated) throw new Error(`Item ${repeated.id}: repeated in this call`);
+    const available = new Set(await sessionAvailable(bb, caller) ? [caller] : []);
+    return store.transaction(() => {
+      const current = taskOf(task.id);
+      if (!roleAuthority(current.projectId, current.id, caller, available)) throw new Error("Only an authorized current card session or manager may check items");
+      const view = readDod(db, current.id);
+      if (!view) throw new Error("This card has no Definition of done field");
+      const versions = new Map(dodItemVersions(db, current.id, view.items).map(item => [item.id, item]));
+      const checked: string[] = [], already: string[] = [];
+      for (const { id, version, evidence } of items) {
+        try {
+          const detail = normalizeDodText(evidence);
+          const item = versions.get(id);
+          if (!item) throw new Error("Definition of done item not found");
+          if (item.version !== version) throw new DodItemStale();
+          setDodChecked(db, store.tasks, current.id, id, true, detail, `@thread:${caller}`);
+          (item.checked ? already : checked).push(id);
+        } catch (error) { throw new Error(`Item ${id}: ${reasonOf(error)}`); }
+      }
+      if (checked.length) {
+        try { assertCardOrdinaryBudget(bb, store, current.id); }
+        catch (error) { throw new Error(`Items ${checked.join(", ")}: ${reasonOf(error)}`); }
+      }
+      return { taskId: current.id, projectId: current.projectId, checked, already };
+    });
+  }
   function setting(projectId: string, enabled: boolean, authorization: string | undefined) {
     return store.transaction(() => {
       consumeGrant(db, authorization, projectId, { kind: "dod_setting", projectId, enabled });
       return store.tasks.updateProject(projectId, { dodEnabled: enabled ? "on" : "off" });
     });
   }
-  return { taskOf, authority, change, setting, roleAuthority, holderRole, request, overrideRequest, setChecked };
+  return { taskOf, authority, change, setting, roleAuthority, holderRole, request, overrideRequest, setChecked, checkMany };
 }
 
 export function registerDodTool(bb: BbPluginApi, store: TasksApiStore): void {
@@ -132,6 +176,21 @@ export function registerDodTool(bb: BbPluginApi, store: TasksApiStore): void {
     projectId: z.string().optional().describe("Required for setting"),
     enabled: z.boolean().optional().describe("Required for setting"),
   }).strict();
+  bb.agents.registerTool({
+    name: "work_board_check_dod",
+    description: "Check up to ten Definition of done items of one card in one call, all or none. No authorization is needed. Read each item's id and version with `bb work-board dod show KEY --json`.",
+    parameters: checkManyParams,
+    async execute(input, ctx) {
+      try {
+        const caller = ctx?.threadId;
+        if (!caller?.startsWith("thr_")) throw new Error("No verified calling thread");
+        const { key, items } = checkManyParams.parse(input);
+        const { taskId, projectId, checked, already } = await service.checkMany(key, items, caller);
+        if (checked.length) { publishCommentsChanged(bb, taskId); publishTasksChanged(bb, taskId, projectId); }
+        return JSON.stringify({ checked, already });
+      } catch (error) { return refuse(reasonOf(error)); }
+    },
+  });
   bb.agents.registerTool({
     name: "work_board_authorize_dod",
     description: "Prepare a one-use authorization for a Definition of done edit, check, override, or project setting change. For override provide key, target and reason. Pass the reference to the matching command.",
