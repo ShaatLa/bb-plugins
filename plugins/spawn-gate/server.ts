@@ -6,11 +6,12 @@ import { createActiveCardLedger } from "./active-card-ledger";
 import { createOperatorClose, operatorCloseGrantInput, operatorCloseGrantOutput, operatorCloseInput, operatorCloseOutput } from "./active-card-operator-close";
 import { createHash, randomBytes } from "node:crypto";
 import { dirname, isAbsolute, resolve } from "node:path";
-import { defineRpcContract, experimental_PluginRpcRefusal, type BbPluginApi, type MessageDispatchHookContext } from "@get-bb/plugin-sdk";
+import { defineRpcContract, experimental_PluginRpcRefusal, type BbPluginApi, type MessageDispatchHookContext, type MessageDispatchHookDecision } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { invalidBranch, isBuilderBranch } from "./branch";
 import { roleName } from "./card";
 import { registerGateCli } from "./cli";
+import { createLaunchActivity } from "./launch-activity";
 import { createMetrics, reportContract } from "./metrics";
 import { createRetention } from "./retention";
 import { createRoles, rolesContract } from "./roles";
@@ -191,6 +192,7 @@ Use the configured workflow. Changing gate settings to get a child started chang
     CREATE TABLE IF NOT EXISTS gate_admission_arms (thread TEXT PRIMARY KEY, arm TEXT NOT NULL);`);
   const metrics = await createMetrics(bb, db);
   const ledger = createActiveCardLedger(db);
+  const activity = createLaunchActivity(bb, db);
   // bb keeps one instruction provider per plugin and cuts its text at 32,768 characters, so the root goes first.
   bb.agents.contributeInstructions(({ projectId, threadId }) => {
     const role = threadId ? ledger.roleOf(projectId, threadId) : null;
@@ -366,7 +368,7 @@ Use the configured workflow. Changing gate settings to get a child started chang
     setRoleFiles: (projectId, update) => writeProject(projectId, ({ roleFiles }) => ({ roleFiles: update(roleFiles) })),
     room: (projectId, role, file) => roleRoom(projectId, roleSlot(projectId, role, file).header),
   });
-  const start = createStart(bb, mint, policy, revoke, metrics, enrollment.resolve, undefined, ledger);
+  const start = createStart(bb, mint, policy, revoke, metrics, enrollment.resolve, undefined, ledger, activity);
   await ownRules.load();
   bb.agents.configure(({ project }) => ({ skills: ["spawn-gate", ...ownRules.skills(project.id)], tools: [] }));
   const readRoleCatalog = async (projectId: string, signal: AbortSignal) => {
@@ -471,7 +473,11 @@ Use the configured workflow. Changing gate settings to get a child started chang
   bb.onDispose(() => { recoveryStop.abort(); clearInterval(recoveryTimer); });
   void recoverOutstanding().catch(() => undefined);
   createRetention(bb, db, expireTokens, metrics.invalidateReports).schedule();
-  registerGateCli(bb, { start, report: metrics.report, configGet, configSet, readInstructions, checkSource: ownRules.report, getSource: ownRules.get });
+  const readActivity = async (projectId: string, windowMs: number) => {
+    await requireProject(projectId);
+    return activity.read(projectId, windowMs, policy(projectId).enabled);
+  };
+  registerGateCli(bb, { start, activity: readActivity, report: metrics.report, configGet, configSet, readInstructions, checkSource: ownRules.report, getSource: ownRules.get });
   const briefPreview = createPreview(bb, start, policy, spawnInstructions, ownRules, rolePart);
   bb.rpc.register(rpcContract, {
     async "settings.read"() {
@@ -484,7 +490,7 @@ Use the configured workflow. Changing gate settings to get a child started chang
     "source.detail": ({ projectId }, context) => sourceDetail(projectId, context.experimental_signal),
     "preview.options": ({ projectId }, context) => briefPreview.options(projectId, context.experimental_signal),
     preview: (input, context) => briefPreview.preview(input, context.experimental_signal),
-    "tiers.start.v1": (input, context) => createTierStart(bb, policy)(input, context.experimental_signal),
+    "tiers.start.v1": (input, context) => createTierStart(bb, policy, activity)(input, context.experimental_signal),
     mint: (input, context) => mint(input, async () => {
       const rules = policy(input.projectId);
       const source = await enrollment.resolve(input.projectId, { signal: context.experimental_signal, sync: true });
@@ -586,7 +592,7 @@ Use the configured workflow. Changing gate settings to get a child started chang
     history_timeout: "The thread's history did not answer within one second.",
     history_unavailable: "The thread's history could not be read.",
   } as const;
-  bb.experimental_hooks.on("message.dispatch", async (ctx: MessageDispatchHookContext) => {
+  const gateDispatch = async (ctx: MessageDispatchHookContext): Promise<MessageDispatchHookDecision> => {
     const rules = policy(ctx.project.id);
     if (!rules.enabled || admitted.get(ctx.thread.id)) return { action: "proceed" };
     // Core labels agent CLI starts as user/no-sender; only non-CLI human windows are exempt, and before any history read.
@@ -650,5 +656,11 @@ Use the configured workflow. Changing gate settings to get a child started chang
       ? "Admission is invalid for this start. Obtain a fresh admission for this project, parent and exact brief."
       : "This start needs a fresh admission.";
     return { action: "reject", message: `Spawn Gate: ${problem} ${launchInstructions(rules, ctx.project.id, parent)}` };
+  };
+  bb.experimental_hooks.on("message.dispatch", async (ctx: MessageDispatchHookContext) => {
+    const decision = await gateDispatch(ctx);
+    // A pending thread's first start-turn is a new session, whoever started it.
+    if (decision.action === "proceed" && ctx.thread.status === "pending" && ctx.attempt === "start-turn") activity.dispatched(ctx.project.id);
+    return decision;
   });
 }

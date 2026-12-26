@@ -48,6 +48,20 @@ Done or canceled cards before admission. Restore or reopen the card, or choose
 another. If Work Board cannot verify the card's status, retry once its access
 is restored.
 
+## Launch activity
+
+```sh
+bb agent-spawn-gate activity --project proj_example --since 5m --json
+```
+
+Read this, not `report`, to learn whether a session start is in progress or was
+recently confirmed. Only `state: "idle"` means a complete, quiet window.
+`busy` is a queued or running start, or a confirmed one inside the window.
+`unknown` means the outcome or the history is unclear; never treat it as idle.
+History starts at each plugin activation; `mint` and external spawns are never
+confirmed; a spawn that threw keeps its project `unknown`. The command takes no
+lock and grants nothing. `--help` lists every `reason`.
+
 ## Model tiers
 
 A scalar tier (for example `sol`) names its current model for Script and Card

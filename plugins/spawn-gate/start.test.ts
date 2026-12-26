@@ -69,7 +69,7 @@ async function fixture(resolveSource: ResolveProcessSource = async () => null, e
   const metrics = await createMetrics(bb, bb.storage.database());
   const ledger = enforceActiveCards ? createActiveCardLedger(bb.storage.database()) : undefined;
   const start = createStart(scoped, mint, () => policy, revoke, metrics, resolveSource, undefined, ledger);
-  registerGateCli(scoped, { start, report: metrics.report, configGet: vi.fn(), configSet: vi.fn(), readInstructions: vi.fn(), checkSource: vi.fn(), getSource: vi.fn() });
+  registerGateCli(scoped, { start, activity: vi.fn(), report: metrics.report, configGet: vi.fn(), configSet: vi.fn(), readInstructions: vi.fn(), checkSource: vi.fn(), getSource: vi.fn() });
   const request = { projectId: "proj_example", parentThreadId: "thr_parent", args: [] };
   const v2 = (overrides: Partial<Parameters<typeof start>[0]> = {}) => startV2(start, { ...request, ...overrides });
   return { root, repo, git, write, first, start, v2, request, mint, spawn, revoke, policy, bb, harness, ledger, report: metrics.report };

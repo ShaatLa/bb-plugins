@@ -65,7 +65,7 @@ it("registers none of the removed staffing, profile or strength surfaces", async
     "activeCards.operatorClose.v1", "activeCards.operatorCloseGrant.v1", "start.v2", "report", "preview.options", "preview", "source.get", "source.detail", "mint",
   ]);
   expect(registered.agentTools).toEqual([]);
-  expect(registered.cli!.commands.map(command => command.name)).toEqual(["start", "sessions", "report", "instructions", "check", "source", "config"]);
+  expect(registered.cli!.commands.map(command => command.name)).toEqual(["start", "activity", "sessions", "report", "instructions", "check", "source", "config"]);
   expect(Object.keys(registered.settingsDescriptors)).toEqual([]);
   // Each removed method answers the host's exact unknown-method error, whatever its payload.
   for (const method of ["staffing.capabilities.v2", "staffing.catalog.v2", "staffing.start.v1", "staffing.start.v2",

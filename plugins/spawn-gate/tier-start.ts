@@ -1,5 +1,6 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import type { LaunchActivity } from "./launch-activity";
 import { briefInput } from "./start";
 import { hasAllowlist, modelRefusal, splitTarget, tierName, type ModelTiers } from "./tiers";
 
@@ -14,8 +15,8 @@ export const tierStartOutput = z.discriminatedUnion("outcome", [
   z.object({ outcome: z.literal("refused"), tier: tierName, reasonCode: z.string(), message: z.string(), retryable: z.boolean(), skipped: z.array(skip) }).strict(),
 ]);
 
-export function createTierStart(bb: BbPluginApi, policy: (id: string) => { enabled: boolean; modelTiers: ModelTiers }) {
-  return async (input: z.infer<typeof tierStartInput>, signal: AbortSignal) => {
+export function createTierStart(bb: BbPluginApi, policy: (id: string) => { enabled: boolean; modelTiers: ModelTiers }, activity?: LaunchActivity) {
+  const launch = async (input: z.infer<typeof tierStartInput>, signal: AbortSignal) => {
     const { projectId, tierProjectId, tier } = input;
     const refuse = (reasonCode: string, message: string, retryable = false, skipped: z.infer<typeof skip>[] = []) =>
       ({ outcome: "refused" as const, tier, reasonCode, message, retryable, skipped });
@@ -69,9 +70,17 @@ export function createTierStart(bb: BbPluginApi, policy: (id: string) => { enabl
     });
     if (!winner) return refuse("tier_unavailable", `No model in tier ${tier} is available.`, skipped.some(entry => entry.reason !== "destination allowlist"), skipped);
     signal.throwIfAborted();
+    const spawning = activity?.spawning(projectId);
     const child = await bb.sdk.threads.spawn({ projectId, title: input.title, prompt: input.brief, environment, providerId: winner.providerId, model: winner.model,
       ...(input.reasoningLevel ? { reasoningLevel: input.reasoningLevel as "low" | "medium" | "high" | "xhigh" } : {}), ...(input.permissionMode ? { permissionMode: input.permissionMode } : {}),
       executionInputSources: { providerId: "explicit", model: "explicit", ...(input.reasoningLevel ? { reasoningLevel: "explicit" } : {}), ...(input.permissionMode ? { permissionMode: "explicit" } : {}) } });
+    spawning?.confirmed();
     return { outcome: "success" as const, threadId: child.id, hostId, ...winner };
+  };
+  return async (input: z.infer<typeof tierStartInput>, signal: AbortSignal) => {
+    const flight = activity?.request(input.projectId);
+    flight?.run();
+    try { return await launch(input, signal); }
+    finally { flight?.done(); }
   };
 }

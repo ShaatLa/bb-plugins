@@ -8,6 +8,7 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { invalidBranch, isBuilderBranch } from "./branch";
 import { buildFromCard, parseTemplate } from "./card";
+import type { LaunchActivity } from "./launch-activity";
 import type { createMetrics } from "./metrics";
 import { paceReport, providerPolicy } from "./pace";
 import { selectCandidate } from "./selection";
@@ -194,7 +195,7 @@ export type StartPreview = {
 export const wrongModeMessage = "start requires Script or Card mode. In Instruction mode, follow the configured instructions and call the spawn-gate mint RPC";
 const unrecorded = { record: () => {}, recordRoleGrantEvent: () => {}, recordSelection: () => {} };
 
-export function createStart(bb: BbPluginApi, mint: (request: { projectId: string; parentThreadId: string; brief: string; activeCardAttemptId?: string; verifiedCardAdmission?: boolean; verifiedManagerAdmission?: boolean }) => Promise<{ prompt: string; token: string }>, policy: (id: string) => { method: string; script: string; remote: string; branch: string; machine: string; modelTiers: ModelTiers; templateFile: string }, revoke: (token: string) => void, metrics: Pick<Awaited<ReturnType<typeof createMetrics>>, "record" | "recordRoleGrantEvent" | "recordSelection">, resolveSource: ResolveProcessSource, _legacyThreshold?: () => Promise<number>, ledger?: ReturnType<typeof createActiveCardLedger>) {
+export function createStart(bb: BbPluginApi, mint: (request: { projectId: string; parentThreadId: string; brief: string; activeCardAttemptId?: string; verifiedCardAdmission?: boolean; verifiedManagerAdmission?: boolean }) => Promise<{ prompt: string; token: string }>, policy: (id: string) => { method: string; script: string; remote: string; branch: string; machine: string; modelTiers: ModelTiers; templateFile: string }, revoke: (token: string) => void, metrics: Pick<Awaited<ReturnType<typeof createMetrics>>, "record" | "recordRoleGrantEvent" | "recordSelection">, resolveSource: ResolveProcessSource, _legacyThreshold?: () => Promise<number>, ledger?: ReturnType<typeof createActiveCardLedger>, activity?: LaunchActivity) {
   const activeCards = createActiveCards(bb.sdk);
   const controller = new AbortController();
   bb.onDispose(() => controller.abort());
@@ -707,9 +708,11 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
       let threadId: string;
       try {
         reason = "spawn_error";
+        const spawning = activity?.spawning(request.projectId);
         const thread = await bb.sdk.threads.spawn({ ...build.spawn, projectId: request.projectId, prompt: admission.prompt,
           environment: build.spawn.environment ?? { type: "project-default" }, senderThreadId: request.parentThreadId });
         threadId = thread.id;
+        spawning?.confirmed();
       } catch (error) {
         if (attemptId && ledger) {
           ledger.markUnknown(attemptId);
@@ -736,7 +739,11 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
       }
       return { dryRun: false as const, ...common, threadId, ...(result ? { attachment: result } : {}) };
     };
-    const next = (queues.get(request.projectId) ?? Promise.resolve()).catch(() => {}).then(operation);
+    const flight = request.dryRun ? undefined : activity?.request(request.projectId);
+    const next = (queues.get(request.projectId) ?? Promise.resolve()).catch(() => {}).then(() => {
+      flight?.run();
+      return operation();
+    });
     queues.set(request.projectId, next);
     try {
       const result = await next;
@@ -775,6 +782,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         (!structured && !["provider_not_ready", "capacity_unavailable"].includes(error.reasonCode) && !error.reasonCode.startsWith("project_active_card_")))) throw new Error(error.message);
       throw error;
     } finally {
+      flight?.done();
       if (queues.get(request.projectId) === next) queues.delete(request.projectId);
     }
   };

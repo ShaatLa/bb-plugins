@@ -1,6 +1,7 @@
 import { isCardAdmissionRefusal, isCardParentRefusal, StartRefusal } from "./refusal";
 import { parseArgs } from "node:util";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { LaunchActivity } from "./launch-activity";
 import type { createMetrics } from "./metrics";
 import { roleName } from "./card";
 import { findSessionsByRole } from "./session-roles";
@@ -13,8 +14,9 @@ function oneSelection(flag: string, values?: string[]) {
   return values?.[0];
 }
 
-export function registerGateCli(bb: BbPluginApi, { start, report, configGet, configSet, readInstructions, checkSource, getSource }: {
+export function registerGateCli(bb: BbPluginApi, { start, activity, report, configGet, configSet, readInstructions, checkSource, getSource }: {
   start: ReturnType<typeof createStart>;
+  activity: (projectId: string, windowMs: number) => Promise<ReturnType<LaunchActivity["read"]>>;
   report: Awaited<ReturnType<typeof createMetrics>>["report"];
   configGet: (input: unknown) => Promise<unknown>;
   configSet: (input: unknown) => Promise<unknown>;
@@ -23,6 +25,7 @@ export function registerGateCli(bb: BbPluginApi, { start, report, configGet, con
   getSource: RulesSource["get"];
 }) {
   const usage = "bb agent-spawn-gate start [--project <id>] [--parent-thread <id>] [--machine <id-or-name>] [--requires-heavy-lease] [--dry-run] -- <builder args...>";
+  const activityUsage = "bb agent-spawn-gate activity [--project <id>] [--since 5m] [--json]";
   const sessionsUsage = "bb agent-spawn-gate sessions [--project <id>] --card <key> --role <role>";
   const reportUsage = "bb agent-spawn-gate report [--project <id>] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--events] [--json]";
   const instructionsUsage = "bb agent-spawn-gate instructions [--project <id>] [--json]";
@@ -39,6 +42,14 @@ export function registerGateCli(bb: BbPluginApi, { start, report, configGet, con
       "Use --dry-run before -- to run the builder without minting or spawning. Builder args follow --.",
       "Use --machine to override the project's execution machine. Use --requires-heavy-lease if the child will need a heavy Slots lease.",
       "Example: bb agent-spawn-gate start --project proj_example --parent-thread thr_example --dry-run -- --card EXA-1",
+    ].join("\n"),
+    activity: [
+      activityUsage,
+      "Print one JSON object: is a session start queued, running or recently confirmed in the project. --since takes <n>s, <n>m or <n>h and defaults to 5m. Omitted project uses the current one.",
+      "state is busy (a start is queued or running, or Spawn Gate's own threads.spawn returned a thread inside the window), unknown or idle. reason names the first cause.",
+      "unknown: history_incomplete (the plugin was activated inside the window), external_dispatch (the gate let a first dispatch proceed, which confirms no session), open_spawn (a spawn threw, never returned or was running at a reload; it can stay open for good), unused_admission (gate enabled and a minted admission is unexpired and unused), observation_failed (activity could not be recorded or read).",
+      "Limits: history starts at each plugin activation. mint alone and a separate external spawn are never confirmed. With the gate off, a spawn outside Spawn Gate's start paths is seen only at its first dispatch. idle describes the moment of the request: it locks, grants and installs nothing.",
+      "Example: bb agent-spawn-gate activity --project proj_example --since 5m --json",
     ].join("\n"),
     sessions: [sessionsUsage, "List Work Board sessions attached with the exact role. For lead, return the current assignment."].join("\n"),
     report: [
@@ -60,6 +71,7 @@ export function registerGateCli(bb: BbPluginApi, { start, report, configGet, con
   bb.cli.register({ name: "agent-spawn-gate", summary: "Start children with admission, configure projects, and report gate activity", rendersHelp: true,
     commands: [
       { name: "start", summary: "Refresh the builder, validate its JSON, mint and start", usage },
+      { name: "activity", summary: "Show whether a session start is in progress or recently confirmed", usage: activityUsage },
       { name: "sessions", summary: "Find Work Board card sessions by attachment role", usage: sessionsUsage },
       { name: "report", summary: "Report gate activity over an inclusive UTC date window", usage: reportUsage },
       { name: "instructions", summary: "Read the current launch instructions", usage: instructionsUsage },
@@ -74,8 +86,19 @@ export function registerGateCli(bb: BbPluginApi, { start, report, configGet, con
         if (!argv.length || argv[0] === "--help" || options.includes("--help")) {
           const command = argv[0];
           const stdout = command && Object.hasOwn(help, command)
-            ? help[command as keyof typeof help] : [usage, sessionsUsage, reportUsage, instructionsUsage, checkUsage, sourceUsage, configUsage].join("\n");
+            ? help[command as keyof typeof help] : [usage, activityUsage, sessionsUsage, reportUsage, instructionsUsage, checkUsage, sourceUsage, configUsage].join("\n");
           return { exitCode: 0, stdout };
+        }
+        if (argv[0] === "activity") {
+          const { values } = parseArgs({ args: argv.slice(1), options: {
+            project: { type: "string", multiple: true }, since: { type: "string", multiple: true }, json: { type: "boolean" },
+          } });
+          const projectId = oneSelection("--project", values.project) ?? ctx.projectId;
+          if (!projectId) throw new Error("Supply --project when no bb project context is available");
+          const window = /^([1-9]\d{0,5})([smh])$/.exec(oneSelection("--since", values.since) ?? "5m");
+          if (!window) throw new Error("Set --since to a positive duration such as 90s, 5m or 2h");
+          const result = await activity(projectId, Number(window[1]) * { s: 1_000, m: 60_000, h: 3_600_000 }[window[2] as "s" | "m" | "h"]);
+          return { exitCode: 0, stdout: JSON.stringify(result) };
         }
         if (argv[0] === "instructions") {
           const { values } = parseArgs({ args: argv.slice(1), options: {

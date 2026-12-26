@@ -385,6 +385,39 @@ Explicit pins require a nonblank reason. `orderedFallback` and legacy Card
 `paceThreshold` values have no effect. Historical pace reports remain readable.
 See [START-CONTRACT.md](START-CONTRACT.md) for the builder contract.
 
+## Launch activity
+
+```sh
+bb agent-spawn-gate activity --project proj_example --since 5m --json
+```
+
+One read-only call answers whether a session start is queued, running or recently
+confirmed in a project, without reading report history. `--since` takes `<n>s`,
+`<n>m` or `<n>h` (default `5m`). The result is one JSON object with `projectId`,
+`observedAt`, `since` (the window start), `queued`, `active`,
+`lastConfirmedStartAt`, `state` and `reason`. It covers the CLI `start`, RPC
+`start`, `start.v2` and `tiers.start.v1`, counted in the destination project.
+
+- `busy`: a start is `queued` or `active`, or a `recent_start` was confirmed
+  inside the window. A start is confirmed only when Spawn Gate's own
+  `threads.spawn` returns the thread.
+- `unknown`: do not treat the project as idle. `history_incomplete`: the plugin
+  was activated inside the window. `external_dispatch`: the gate let a first
+  dispatch proceed, which the host can still refuse. `open_spawn`: a spawn threw,
+  never returned or was still running when the plugin reloaded. Only that call
+  returning its thread, before any reload, closes it, so such a project can stay
+  `unknown` for good. `unused_admission`: the gate is enabled
+  and a minted admission is unexpired and unused. `observation_failed`: activity
+  could not be recorded or read.
+- `idle` (`no_activity`): a complete window with none of the above.
+
+Observation limits: history starts at each plugin activation. `mint` alone
+confirms nothing, and a separate external spawn is never confirmed. With the
+gate off, a spawn outside Spawn Gate's start paths is seen only at its first
+dispatch. Dry runs, previews, provider selection and refusals before the spawn
+are not starts. `idle` describes the moment of the request: the command locks,
+grants and installs nothing.
+
 ## Activity report
 
 Open **Spawn Gate** in the bb sidebar to filter activity by project and period,
