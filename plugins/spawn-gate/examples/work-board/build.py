@@ -17,12 +17,7 @@ ROLE_RULES = {
     "review": "Review the exact range below and report actionable findings. Leave the implementation unchanged.",
     "check": "Run the checks or captures in the approved plan. Record the result and supporting evidence on the card.",
     "plan-review": "Wait for the Work Board review assignment, then review the submitted plan version and record your decision on the card.",
-    "discovery": "Collect only facts about the code this card touches, using the project's code search tools. Propose no solution. End when the Context Pack is saved.",
-    "planner": "Write the plan for this card from the task and the Context Pack in this brief, and from the defect report when the brief has one. A defect report is optional. The plan must have `Validation Contract` and `Out of Scope` sections. Ask the owner on the card only if a required input, the task or the Context Pack, is missing. Do not implement.",
-    "critic": "Wait for the Work Board review assignment, then review the submitted plan version and record your decision on the card.",
 }
-PLAN_REVIEWERS = ("plan-review", "critic")
-PLANNING_ROLES = ("discovery", "planner", "critic")
 CUSTOM_ROLE_RULE = "Do the work your role file describes for this card."
 OUTPUT_LIMIT = 1_000_000
 RULES_LIMIT = 20_000
@@ -175,24 +170,6 @@ def project_rules(config, role):
     return entry.strip()
 
 
-def plan_author_provider(key, version):
-    """Return the provider of the agent that saved this plan version, or None for a person."""
-    requested = bb("work-board", "plan", "show", key, "--version", str(version)).get("requested")
-    if not isinstance(requested, dict) or requested.get("version") != version:
-        raise board_unavailable()
-    author = requested.get("author")
-    if not isinstance(author, dict) or author.get("kind") not in ("agent", "person"):
-        raise board_unavailable()
-    if author["kind"] == "person":
-        return None
-    if not author.get("threadId"):
-        raise board_unavailable()
-    thread = bb("thread", "show", author["threadId"]).get("thread")
-    if not isinstance(thread, dict) or not thread.get("providerId"):
-        raise board_unavailable()
-    return thread["providerId"]
-
-
 def current_state(task):
     note = task.get("progressNote")
     if not note:
@@ -294,25 +271,7 @@ def role_instructions(card, role, exempt):
             "Use Work Board for Current state, evidence, owner decisions and release/install handoff. Follow the project lead rules and Slots limits.\n"
             f"{report_commands(key)}"
         )
-    if role == "discovery":
-        return (
-            f"{rule}\nSave the pack with `bb work-board context-pack set {key} --file PATH`. The file is JSON with repository-relative paths:\n"
-            '{"scope":["plugins/example"],"files":[{"path":"plugins/example/a.ts","mode":"change","contracts":[{"name":"readThing","consumers":[{"path":"plugins/example/b.ts","line":1}]}]}],"uiComponents":[],"sources":[]}\n'
-            "`mode` is `change` or `read`."
-        )
-    if role == "planner":
-        kind = " --kind defect" if plan and plan.get("approvedVersion") else ""
-        amendment = " Use `--kind scope` instead only for a new or changed part the owner decided." if kind else ""
-        return (
-            f"{rule}\nAsk with `bb work-board question add {key} --kind decision --prompt TEXT --option TEXT --option TEXT`.\n"
-            f"Save the plan with `bb work-board plan set {key} --file PATH --base-version {plan['version'] if plan else 0} --summary TEXT{kind}`.{amendment}\n"
-            f"On a version conflict, read the current plan once with `bb work-board plan show {key}`, reapply your change and retry with that version.\n"
-            "If the card is too large for one plan, split it instead: write a JSON file "
-            '`[{"title":"…","description":"…","dod":["…"],"dependsOn":[]},{"title":"…","description":"…","dod":["…"],"dependsOn":[0]}]` '
-            "with 2 to 4 subcards, where `dependsOn` holds indexes in that array, "
-            f"and run `bb work-board plan decompose {key} --file PATH`."
-        )
-    if role in PLAN_REVIEWERS:
+    if role == "plan-review":
         return (
             f"{rule}\nIf the assignment or a resubmission names another version, read exactly that one with "
             f"`bb work-board plan show {key} --version N`, and the diff it names with `bb work-board plan diff {key} --from A --to N`. This read is allowed."
@@ -332,11 +291,11 @@ def assemble(card, config, request, role, provider, model, reason, scope):
     if task["type"] != "task":
         raise Refusal("unsupported_card_type", "Use the key of a Work Board task within the epic.")
     open_predecessors = [item for item in card["dependencies"]["blockedBy"] if item["status"] != "done"]
-    if open_predecessors and role not in ("plan-review", *PLANNING_ROLES):
+    if open_predecessors and role != "plan-review":
         raise Refusal("open_dependency", "Wait until all blocking Work Board tasks are Done.")
-    if role in PLAN_REVIEWERS and (not plan or not plan.get("body")):
+    if role == "plan-review" and (not plan or not plan.get("body")):
         raise Refusal("missing_plan", "Save the plan before launching its reviewer.")
-    if role not in ("lead", "plan-review", *PLANNING_ROLES) and not exempt and (not plan or plan["state"] != "approved"):
+    if role not in ("lead", "plan-review") and not exempt and (not plan or plan["state"] != "approved"):
         raise Refusal("no_approved_plan", "Get the current plan version approved before launching this role.")
     excluded, review = None, ""
     if role == "review":
@@ -361,17 +320,10 @@ def assemble(card, config, request, role, provider, model, reason, scope):
         raise Refusal("missing_parent_environment", "Launch from a parent thread with an attached BB environment.")
     rules = project_rules(config, role)
     key, title = task["key"], " ".join(task["title"].split())
-    if role == "critic":
-        excluded = plan_author_provider(key, plan["version"])
     execution, policy = role_route(config, role, excluded, provider, model, reason)
 
     notification = ""
-    if role in PLANNING_ROLES:
-        notification = (
-            "Send the parent no message: Work Board follows the planning steps itself. Leave your result on the card, then end your turn.\n"
-            f"If something stops you, ask the owner on the card with `bb work-board question add {key} --kind decision --prompt TEXT --option TEXT --option TEXT`, then end your turn."
-        )
-    elif role == "plan-review":
+    if role == "plan-review":
         notification = f"If blocked by a concrete problem, such as a failing command or missing plan, notify @thread:{parent} with `bb thread tell {parent} '<blocker>'`."
     elif role != "lead":
         notification = (
@@ -415,14 +367,12 @@ def assemble(card, config, request, role, provider, model, reason, scope):
         context["latestDecision"], context["earlierDecisionCount"], context["decisionHistoryCommand"], "No decision is recorded."))
     sections.append("## Latest owner answer\n" + recorded(
         context["latestOwnerAnswer"], context["earlierOwnerAnswerCount"], context["ownerAnswerHistoryCommand"], "No owner answer is recorded."))
-    pack = card.get("contextPack")
-    sections.append(f"## Context Pack v{pack['version']}\n{quote(pack['briefText'])}" if pack else "## Context Pack\nNo Context Pack is saved.")
     defect = card.get("defectReport")
     if defect and defect.get("text"):
         sections.append(f"## Defect report\n{quote(defect['text'])}")
 
     patch, approved = None, plan.get("approvedVersion") if plan else None
-    if role in PLAN_REVIEWERS and approved and approved < plan["version"]:
+    if role == "plan-review" and approved and approved < plan["version"]:
         patch = bb("work-board", "plan", "diff", key, "--from", str(approved), "--to", str(plan["version"])).get("patch")
         if not isinstance(patch, str):
             raise board_unavailable()
@@ -440,7 +390,7 @@ def assemble(card, config, request, role, provider, model, reason, scope):
     for full_body, full_patch in ((True, True), (True, False), (False, False)):
         parts = list(sections)
         if not plan:
-            parts.append("## Plan\nno plan: plan exemption active" if exempt and role not in ("lead", *PLANNING_ROLES)
+            parts.append("## Plan\nno plan: plan exemption active" if exempt and role != "lead"
                          else "## Plan\nNo plan has been saved.")
         else:
             body = quote(plan.get("body") or "") if full_body else (

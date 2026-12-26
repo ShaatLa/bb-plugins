@@ -45,8 +45,8 @@ async function setup({ rolesEnabled = true, roleWrites = true, method = "script"
   const configPath = join(root, "config", "builder.json");
   const configText = JSON.stringify({
     environment: "reuse-parent",
-    roles: Object.fromEntries(["lead", "impl", "review", "plan-review", "critic", "discovery"].map(role => [role, model(role)])),
-    roleRules: { impl: "Implement the plan.", discovery: "Collect facts." },
+    roles: Object.fromEntries(["lead", "impl", "review", "plan-review", "critic", "scout"].map(role => [role, model(role)])),
+    roleRules: { impl: "Implement the plan.", scout: "Collect facts." },
   });
   await writeFile(configPath, configText);
   vi.stubEnv("BB_SPAWN_GATE_WORK_BOARD_CONFIG", configPath);
@@ -210,7 +210,7 @@ it("moves a role's builder text into its file on the first save, and gives a rol
   const f = await setup();
   expect((await f.read("impl")).text).toBe("Implement the plan.");
   await f.save("impl", "Implement it well.\n");
-  expect((await f.config()).roleRules).toEqual({ discovery: "Collect facts." });
+  expect((await f.config()).roleRules).toEqual({ scout: "Collect facts." });
   expect(await f.roleFiles()).toMatchObject({ impl: "roles/impl.md" });
   expect(git(f.remote, "show", "main:roles/impl.md")).toBe("Implement it well.");
 
@@ -361,31 +361,11 @@ it("shows an untracked local role file where roles are read-only", async () => {
   expect((await f.read("qa")).text).toBe("Local text.\n");
 });
 
-it("joins the builder's discovery with Work Board's scout", async () => {
+it("refuses to add a reserved, taken or malformed key", async () => {
   const f = await setup();
-  const rows = (await f.list()).roles.filter(role => ["scout", "discovery"].includes(role.key));
-  expect(rows).toEqual([expect.objectContaining({ key: "scout", source: "config", models: ["codex · discovery-model · high", "claude-code · discovery-other"] })]);
-  await f.add("research", "scout");
-  expect((await f.config()).roles.research).toEqual(model("discovery"));
-  await expect(f.add("discovery")).rejects.toThrow("reserved");
   await expect(f.add("oracle")).rejects.toThrow("reserved");
   await expect(f.add("scout")).rejects.toThrow("already exists");
   await expect(f.add("Bad Key")).rejects.toThrow("lowercase letters");
-  await f.remove("scout");
-  const config = await f.config();
-  expect(config.roles).not.toHaveProperty("discovery");
-  expect(config.roleRules).toEqual({ impl: "Implement the plan." });
-
-  // Added again, Scout launches as discovery, and a second delete leaves nothing behind.
-  await f.add("scout", "impl");
-  const added = (await f.config()).roles;
-  expect(added.discovery).toEqual(model("impl"));
-  expect(added).not.toHaveProperty("scout");
-  expect((await f.list()).roles.find(role => role.key === "scout")).toMatchObject({ source: "file", models: ["codex · impl-model · high", "claude-code · impl-other"] });
-  await f.remove("scout");
-  expect((await f.config()).roles).not.toHaveProperty("discovery");
-  expect((await f.list()).roles.map(role => role.key)).not.toContain("scout");
-  await f.add("scout", "impl");
 });
 
 it.each([

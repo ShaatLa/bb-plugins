@@ -6,12 +6,11 @@ import { afterEach, expect, it } from "vitest";
 import { fakeBoard, noDecisions } from "./work-board-fake-bb";
 
 const builder = new URL("./examples/work-board/build.py", import.meta.url).pathname;
-const roles = ["lead", "impl", "docs", "review", "check", "plan-review", "discovery", "planner", "critic"];
+const roles = ["lead", "impl", "docs", "review", "check", "plan-review"];
 const childRoles = ["impl", "docs", "review", "check"];
 const routes = Object.fromEntries(roles.map(role => [role, [
   { providerId: "codex", model: `${role}-codex` }, { providerId: "claude-code", model: `${role}-claude` },
 ]]));
-const planningRoles = ["discovery", "planner", "critic"];
 const tell = "notify @thread:thr_parent with `bb thread tell thr_parent";
 const cleanups: string[] = [];
 afterEach(async () => { for (const dir of cleanups.splice(0)) await rm(dir, { recursive: true, force: true }); });
@@ -21,9 +20,7 @@ async function fixture() {
   cleanups.push(root);
   const cli = join(root, "bb"), configPath = join(root, "config.json");
   const set = await fakeBoard(cli, join(root, "board"), {
-    "plan-show": { requested: { version: 2, author: { kind: "agent", threadId: "thr_author", name: "agent (thr_author)" } } },
     "plan-diff": { patch: "-old step\n+new step" },
-    "thread-thr_author": { thread: { providerId: "codex" } },
     "thread-thr_parent": { thread: { providerId: "claude-code", environmentId: "env_example" } },
   });
   const card: Record<string, any> = {
@@ -35,7 +32,6 @@ async function fixture() {
       workflowPolicy: { inProgressStatus: "in_progress", reviewStatus: "in_review", testingStatus: "in_testing", bugfixStatus: "in_progress" } },
     dependencies: { blockedBy: [] },
     plan: { state: "approved", version: 2, approvedVersion: 2, body: "Example plan", updatedBy: "agent (thr_author)" },
-    contextPack: { version: 4, briefText: "Context Pack\nread: plugins/example/a.ts" },
     comments: [{ id: "comment_a", createdAt: "2026-01-01T00:00:00.000Z", kind: "agent", threadId: "thr_impl",
       body: `Review range: ${"a".repeat(40)}..${"b".repeat(40)}`, provider: { id: "codex" } }],
   };
@@ -61,46 +57,29 @@ async function fixture() {
   return { root, card, config, set, run, built, calls };
 }
 
-it("builds discovery, planner and critic from their own routes with the card material", async () => {
+it("gives the lead of a card returned from development the plan defect report", async () => {
   const f = await fixture();
-  f.card.defectReport = { text: "The second run fails." };
-  for (const role of ["discovery", "planner", "critic"]) {
-    const { brief, spawn } = await f.built(role);
-    expect(spawn.model).toBe(role === "critic" ? "critic-claude" : `${role}-codex`);
-    expect(spawn.environment).toEqual({ type: "host", workspace: { type: "managed-worktree", baseBranch: { kind: "default" } } });
-    expect(brief).toContain("## Context Pack v4\n> Context Pack\n> read: plugins/example/a.ts");
-    expect(brief).toContain("## Defect report\n> The second run fails.");
-    expect(brief).toContain("## Plan v2 (approved)\n> Example plan");
-  }
-  expect((await f.built("discovery")).brief).toContain("bb work-board context-pack set EXA-1 --file PATH");
+  Object.assign(f.card.plan, { state: "changes_requested" });
+  f.card.defectReport = { text: "Plan defect in approved v2\n\nMissed: the second run." };
+  const { brief } = await f.built("lead");
+  expect(brief).toContain("## Defect report\n> Plan defect in approved v2\n> \n> Missed: the second run.");
+  expect(brief).toContain("Prepare the plan and obtain independent plan review before implementation.");
+  expect(brief).toContain("## Plan v2 (changes_requested)\n> Example plan");
   delete f.card.defectReport;
-  f.card.contextPack = null;
-  const { brief } = await f.built("planner");
-  expect(brief).not.toContain("## Defect report");
-  expect(brief).toContain("No Context Pack is saved.");
-  f.card.plan = null;
-  expect((await f.run("critic"))).toMatchObject({ refused: "missing_plan" });
-  expect((await f.built("discovery")).brief).toContain("## Plan\nNo plan has been saved.");
-  f.card.dependencies.blockedBy = [{ key: "EXA-2", title: "Prepare", status: "in_progress" }];
-  expect((await f.built("planner")).brief).toContain("## Open predecessors\n- EXA-2 (in_progress) — Prepare");
-  expect(await f.run("impl")).toMatchObject({ refused: "open_dependency" });
+  expect((await f.built("lead")).brief).not.toContain("## Defect report");
 });
 
-it("excludes the plan author's provider for critic, whoever launches it", async () => {
+it("builds a plan review only for a saved plan, away from the caller's provider, whatever is still open", async () => {
   const f = await fixture();
-  const agent = await f.built("critic");
-  expect(agent.providerPolicy).toEqual({ eligible: [routes.critic![1], routes.critic![0]], reviewAuthorFallback: "codex" });
-  expect(await f.calls()).toContain("work-board plan show EXA-1 --version 2 --json");
-  expect(await f.calls()).not.toContain("thread show thr_parent");
-  await f.set("plan-show", { requested: { version: 2, author: { kind: "person", threadId: null, name: "You" } } });
-  expect((await f.built("critic")).providerPolicy).toEqual({ eligible: routes.critic });
-  for (const requested of [
-    { version: 1, author: { kind: "person" } }, { version: 2 }, { version: 2, author: { kind: "agent", threadId: null } },
-    { version: 2, author: { kind: "agent", threadId: "thr_gone" } },
-  ]) {
-    await f.set("plan-show", { requested });
-    expect(await f.run("critic")).toMatchObject({ refused: "board_unavailable" });
-  }
+  f.card.dependencies.blockedBy = [{ key: "EXA-2", title: "Prepare", status: "in_progress" }];
+  const review = await f.built("plan-review");
+  expect(review.brief).toContain("## Open predecessors\n- EXA-2 (in_progress) — Prepare");
+  expect(review.providerPolicy).toEqual({
+    eligible: [routes["plan-review"]![0], routes["plan-review"]![1]], reviewAuthorFallback: "claude-code",
+  });
+  expect(await f.run("impl")).toMatchObject({ refused: "open_dependency" });
+  f.card.plan = null;
+  expect(await f.run("plan-review")).toMatchObject({ refused: "missing_plan" });
 });
 
 it("carries Current state, the latest decision and owner answer, and the Definition of done", async () => {
@@ -117,7 +96,7 @@ it("carries Current state, the latest decision and owner answer, and the Definit
     expect(brief).toContain("## Latest owner answer\nOwner, 2026-01-04:\n> Option A\n\n");
     expect(brief).toContain("## Definition of done\n> [x] First check");
     expect(brief).toContain("do not reread the card at start");
-    const order = ["Keep work within", "## Card", "## Definition of done", "## Current state", "## Latest decision", "## Context Pack", "## Plan v2"]
+    const order = ["Keep work within", "## Card", "## Definition of done", "## Current state", "## Latest decision", "## Plan v2"]
       .map(part => brief.indexOf(part));
     expect(order).toEqual([...order].sort((a, b) => a - b));
   }
@@ -145,13 +124,6 @@ it("gives the lead the report commands and each role its notification lines", as
   expect(review).toContain(`Write results to the card.\nIf blocked by a concrete problem, such as a failing command or missing plan, ${tell} '<blocker>'\`.\n\n`);
   expect(review).not.toContain("When done or blocked");
   expect(review).not.toContain("a comment alone does not wake");
-  for (const role of planningRoles) {
-    const { brief } = await f.built(role);
-    expect(brief).not.toContain("bb thread tell");
-    expect(brief).not.toContain("@thread:thr_parent");
-    expect(brief).toContain("Leave your result on the card, then end your turn.");
-    expect(brief).toContain("ask the owner on the card with `bb work-board question add EXA-1 --kind decision --prompt TEXT --option TEXT --option TEXT`, then end your turn.");
-  }
 });
 
 it("tells the lead which other cards are in work, their leads and open PRs", async () => {
@@ -224,43 +196,18 @@ it("starts the lead of a card with an approved plan on the executor", async () =
   expect(exempt).not.toContain(prepare);
 });
 
-it("tells the planner how to save a first plan and an amendment", async () => {
-  const f = await fixture();
-  const amendment = (await f.built("planner")).brief;
-  expect(amendment).toContain("`bb work-board plan set EXA-1 --file PATH --base-version 2 --summary TEXT --kind defect`");
-  expect(amendment).toContain("`--kind scope` instead only for a new or changed part the owner decided");
-  expect(amendment).toContain("`Validation Contract` and `Out of Scope`");
-  f.card.plan = null;
-  const first = (await f.built("planner")).brief;
-  // A first plan normally has facts and no defect report, which must not prompt an owner question.
-  expect(first).toContain("## Context Pack v4\n> Context Pack");
-  expect(first).not.toContain("## Defect report");
-  expect(first).toContain("A defect report is optional.");
-  expect(first).toContain("Ask the owner on the card only if a required input, the task or the Context Pack, is missing.");
-  expect(first).toContain("`bb work-board plan set EXA-1 --file PATH --base-version 0 --summary TEXT`");
-  expect(first).not.toContain("--kind defect");
-  for (const brief of [amendment, first]) {
-    expect(brief).toContain('`[{"title":"…","description":"…","dod":["…"],"dependsOn":[]},{"title":"…","description":"…","dod":["…"],"dependsOn":[0]}]` with 2 to 4 subcards, where `dependsOn` holds indexes in that array');
-    expect(brief).toContain("`bb work-board plan decompose EXA-1 --file PATH`");
-  }
-});
-
 it("adds the diff to the review material only for an amendment of an approved plan", async () => {
   const f = await fixture();
   Object.assign(f.card.plan, { state: "draft", approvedVersion: null });
-  for (const role of ["plan-review", "critic"]) {
-    const { brief } = await f.built(role);
-    expect(brief).toContain("## Plan v2 (draft)\n> Example plan");
-    expect(brief).not.toContain("## Review diff");
-    expect(brief).toContain("read exactly that one with `bb work-board plan show EXA-1 --version N`");
-    expect(brief).toContain("`bb work-board plan diff EXA-1 --from A --to N`");
-  }
+  const { brief } = await f.built("plan-review");
+  expect(brief).toContain("## Plan v2 (draft)\n> Example plan");
+  expect(brief).not.toContain("## Review diff");
+  expect(brief).toContain("read exactly that one with `bb work-board plan show EXA-1 --version N`");
+  expect(brief).toContain("`bb work-board plan diff EXA-1 --from A --to N`");
   f.card.plan.approvedVersion = 1;
-  for (const role of ["plan-review", "critic"]) {
-    expect((await f.built(role)).brief).toContain("## Review diff v1 to v2\n> -old step\n> +new step");
-  }
+  expect((await f.built("plan-review")).brief).toContain("## Review diff v1 to v2\n> -old step\n> +new step");
   expect(await f.calls()).toContain("work-board plan diff EXA-1 --from 1 --to 2 --json");
-  expect((await f.built("planner")).brief).not.toContain("## Review diff");
+  expect((await f.built("lead")).brief).not.toContain("## Review diff");
 });
 
 it("takes project role rules from the config and refuses only the role with a broken entry", async () => {

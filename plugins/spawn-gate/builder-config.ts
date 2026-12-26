@@ -6,10 +6,6 @@ import { join } from "node:path";
 export const builderConfigPath = (projectId: string) =>
   process.env.BB_SPAWN_GATE_WORK_BOARD_CONFIG ?? join(homedir(), ".bb", "spawn-gate", "work-board", `${projectId}.json`);
 
-/** Work Board's role for the builder's discovery work is scout; every other key is the same in both. */
-export const toCatalogKey = (builderKey: string) => builderKey === "discovery" ? "scout" : builderKey;
-export const toBuilderKey = (catalogKey: string) => catalogKey === "scout" ? "discovery" : catalogKey;
-
 export type BuilderModel = { providerId: string; model: string; reasoningLevel?: string };
 export type BuilderConfig = { roles: Record<string, BuilderModel[]>; roleRules?: Record<string, unknown> } & Record<string, unknown>;
 

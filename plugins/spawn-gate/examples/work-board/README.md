@@ -34,12 +34,6 @@ builder tests, set `BB_SPAWN_GATE_WORK_BOARD_CONFIG` to a private fixture path.
     "plan-review": [
       { "providerId": "claude-code", "model": "claude-model" },
       { "providerId": "codex", "model": "codex-model" }
-    ],
-    "discovery": [{ "providerId": "codex", "model": "small-model", "reasoningLevel": "medium" }],
-    "planner": [{ "providerId": "claude-code", "model": "strong-model", "reasoningLevel": "high" }],
-    "critic": [
-      { "providerId": "claude-code", "model": "strong-model", "reasoningLevel": "high" },
-      { "providerId": "codex", "model": "strong-codex-model", "reasoningLevel": "high" }
     ]
   },
   "roleRules": {
@@ -88,8 +82,8 @@ It appears in the admitted brief and, for real starts, in `report --events`.
 
 The task must be open and its Work Board project must be linked to the
 launch project. The `impl`, `docs`, `check`, and `review` roles require all
-predecessors to be Done. A `plan-review`, `discovery`, `planner` or `critic`
-brief lists any open predecessors instead. Add one line to the description such as
+predecessors to be Done. A `plan-review` brief lists any open predecessors
+instead. Add one line to the description such as
 `Scope: plugins/example/`. Trailing whitespace on that line is allowed. The scope is required. Only the current card Lead or project manager can launch. An open
 epic returns `unsupported_card_type`; use a task key from the epic.
 
@@ -102,8 +96,8 @@ independent code review, with no plan. For a card with an approved plan, it
 names the plan version and asks for the executor at once, then code review.
 
 An active Work Board plan exemption stands in for an approved plan for
-`impl`, `docs`, `review`, and `check`. A `plan-review` or `critic` still requires a
-saved plan. `discovery` and `planner` need no plan.
+`impl`, `docs`, `review`, and `check`. A `plan-review` still requires a saved
+plan.
 
 Any key listed under `roles` in the config is a role; another key is refused as
 `unknown_role`. A role with no opening line of its own, such as one added on the
@@ -124,24 +118,12 @@ rules of `impl`. The built-in ones are:
 - `check` runs the checks or captures in the approved plan.
 - `plan-review` identifies the caller as the plan author.
   Save the draft, launch the reviewer, and submit the plan to its thread ID.
-- `discovery` collects facts about the code and saves them as a Context Pack.
-  Its card session role is Work Board's `scout`.
-- `planner` writes the plan from the task and Context Pack, and the defect report
-  if there is one, with `Validation Contract` and `Out of Scope` sections. The brief gives the exact
-  `plan set` command for a first plan or an amendment, and the
-  `plan decompose` command with its file format for a card too large for one
-  plan.
-- `critic` reviews a saved plan version. It identifies the author from the
-  revision's record, not the caller, and prefers another provider. A version
-  saved by a person excludes none.
 
 The `impl`, `docs`, `review` and `check` roles must message their parent when
 done or blocked, even if the result also appears in the final reply. For example,
 `bb thread tell thr_parent 'Reviewed the change. No blocking findings.'`.
 Results and evidence stay in a card comment, since a comment alone does not wake
-the lead. `plan-review` messages only on a blocker. `discovery`, `planner` and
-`critic` send no message: they leave the result on the card, ask the owner there
-if something stops them, and end their turn. The lead reports with
+the lead. `plan-review` messages only on a blocker. The lead reports with
 `bb work-board report`.
 
 ## Brief contents
@@ -150,11 +132,11 @@ A session starts from its brief and does not reread the card. Every brief has, i
 order: the role rule, the project rules, the scope and notification rules, the
 review range or open predecessors, the description, the Definition of done, the
 Current state with its report type and time, the latest decision and owner
-answer, the Context Pack, the defect report and the plan with its version and
-state. The defect report is the card snapshot's `defectReport.text`; the section
-is omitted when the snapshot has none.
+answer, the defect report and the plan with its version and state. The defect
+report is the card snapshot's `defectReport.text`; the section is omitted when
+the snapshot has none.
 
-For `plan-review` and `critic`, an amendment of an approved plan also carries the
+For `plan-review`, an amendment of an approved plan also carries the
 diff from the approved version. If the builder output would exceed 1,000,000
 bytes, the diff, and then also the plan body, is replaced by the command that
 reads it.
@@ -170,8 +152,8 @@ malformed, names a missing or unreadable file, is empty, is longer than 20,000
 characters or has an `agent-admission ` line refuses that role with
 `invalid_config`.
 
-The default `environment`, `managed-worktree`, gives `impl`, `docs`, `review`,
-`discovery`, `planner` and `critic` a fresh worktree. The BB project source on the execution machine must point at
+The default `environment`, `managed-worktree`, gives `impl`, `docs` and `review`
+a fresh worktree. The BB project source on the execution machine must point at
 the Git checkout for BB to provision it.
 
 Set `"environment": "reuse-parent"` to run every role in the calling thread's
@@ -183,7 +165,7 @@ Spawn Gate counts successful starts, dry-runs and builder refusals with
 enforcement disabled. In this mode, project instructions must tell agents how
 to use the card builder. Direct launches remain outside these metrics.
 
-For review, plan-review and critic, supported Spawn Gate servers place the author's
+For review and plan-review, supported Spawn Gate servers place the author's
 provider last among configured candidates. A different provider with confirmed
 readiness wins; the author is selected only when no other provider has confirmed
 readiness and the author does. Unknown quota is not confirmation. A pin to the

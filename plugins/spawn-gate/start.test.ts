@@ -2183,18 +2183,16 @@ async function builderStartFixture(enforceActiveCards = false) {
     project: { id: "tracker_example", linkedBbProjectId: f.request.projectId, statuses: [{ id: "in_progress" }] },
     dependencies: { blockedBy: [] },
     plan: { state: "approved", version: 2, approvedVersion: 2, body: "Example plan", updatedBy: "agent (thr_author)" },
-    contextPack: { version: 1, briefText: "Context Pack\nread: plugins/example/a.ts" },
   };
   const set = await fakeBoard(join(f.root, "bin", "bb"), join(f.root, "board"), {
     show: card,
     dod: { dod: { items: [{ text: "First check", checked: false }] } },
-    "plan-show": { requested: { version: 2, author: { kind: "agent", threadId: "thr_author", name: "agent (thr_author)" } } },
-    "thread-thr_author": { thread: { providerId: "codex" } },
+    "thread-thr_parent": { thread: { providerId: "codex" } },
   });
   const models = [{ providerId: "codex", model: "codex-model" }, { providerId: "claude-code", model: "claude-model" }];
   const configPath = join(f.root, "builder-config.json");
   await writeFile(configPath, JSON.stringify({ roles: {
-    discovery: [{ providerId: "codex", model: "codex-model" }], planner: [models[1]], critic: models,
+    impl: [models[0]], "plan-review": models,
   } }));
   vi.stubEnv("BB_SPAWN_GATE_WORK_BOARD_CONFIG", configPath);
   f.policy.script = workBoardBuilderPath;
@@ -2216,7 +2214,7 @@ async function builderStartFixture(enforceActiveCards = false) {
     const scope = { taskId: "task_a", workBoardProjectId: "tracker_example", bbProjectId: f.request.projectId };
     if (method === "listProjects") return { projects: [{ id: "tracker_example", linkedBbProjectId: f.request.projectId }] };
     if (method === "listTaskThreads") return { taskThreads: [{ taskId: "task_a", threadId: f.request.parentThreadId, role: "lead", historicalLead: false }] };
-    if (method === "config.get" && input.key === "sessionRoles") return roleCatalog("lead", "scout", "planner", "critic");
+    if (method === "config.get" && input.key === "sessionRoles") return roleCatalog("lead", "impl", "plan-review");
     if (method === "taskThreadsAttach") return { threadId: input.threadId };
     if (method === "activeCards.inspect.v1") return { ...scope, status: "ok", limit: null, occupied: 0, revision: 1, verified: true, admission: "available" };
     const receipt = { ...scope, attemptId: input.attemptId, reservationId: "reservation-example", slot: "new" };
@@ -2229,31 +2227,24 @@ async function builderStartFixture(enforceActiveCards = false) {
   return { ...f, card, set, call, ready, launch };
 }
 
-it("reserves, settles and dry-runs a discovery start under the scout session role", async () => {
+it("reserves, settles and dry-runs a builder start under its session role", async () => {
   const f = await builderStartFixture(true);
-  expect(await f.launch("discovery", true)).toMatchObject({ outcome: "success", result: {
-    build: { brief: expect.stringContaining("EXA-1 · discovery"), spawn: { model: "codex-model" } },
+  expect(await f.launch("impl", true)).toMatchObject({ outcome: "success", result: {
+    build: { brief: expect.stringContaining("EXA-1 · impl"), spawn: { model: "codex-model" } },
   } });
-  expect(await f.launch("discovery")).toMatchObject({ outcome: "success", result: {
-    threadId: "thr_child", attachment: { status: "attached", role: "scout" },
+  expect(await f.launch("impl")).toMatchObject({ outcome: "success", result: {
+    threadId: "thr_child", attachment: { status: "attached", role: "impl" },
   } });
-  expect(f.call).toHaveBeenCalledWith(expect.objectContaining({ method: "activeCards.reserve.v1", input: expect.objectContaining({ role: "scout" }) }));
+  expect(f.mint).toHaveBeenLastCalledWith(expect.objectContaining({ brief: expect.stringContaining("## Definition of done\n> [ ] First check") }));
+  expect(f.call).toHaveBeenCalledWith(expect.objectContaining({ method: "activeCards.reserve.v1", input: expect.objectContaining({ role: "impl" }) }));
   expect(f.call).toHaveBeenCalledWith(expect.objectContaining({ method: "activeCards.settle.v1", input: expect.objectContaining({ outcome: "child_confirmed" }) }));
 }, 30_000);
 
-it("attaches planner and critic under their own names", async () => {
+it("gives the plan reviewer the author's provider only when no other one is ready", async () => {
   const f = await builderStartFixture();
-  for (const role of ["planner", "critic"]) {
-    expect(await f.launch(role)).toMatchObject({ outcome: "success", result: { attachment: { status: "attached", role } } });
-  }
-  expect(f.mint).toHaveBeenLastCalledWith(expect.objectContaining({ brief: expect.stringContaining("## Definition of done\n> [ ] First check") }));
-}, 30_000);
-
-it("gives critic the plan author's provider only when no other one is ready", async () => {
-  const f = await builderStartFixture();
-  expect(await f.launch("critic", true)).toMatchObject({ outcome: "success", result: { build: { spawn: { providerId: "claude-code" } } } });
+  expect(await f.launch("plan-review", true)).toMatchObject({ outcome: "success", result: { build: { spawn: { providerId: "claude-code" } } } });
   f.ready.delete("claude-code");
-  expect(await f.launch("critic", true)).toMatchObject({ outcome: "success", result: { build: {
+  expect(await f.launch("plan-review", true)).toMatchObject({ outcome: "success", result: { build: {
     spawn: { providerId: "codex" }, brief: expect.stringContaining("Review author provider selected"),
   } } });
 }, 30_000);
@@ -2268,7 +2259,7 @@ it("starts with a large non-ASCII plan and diff, replacing only what does not fi
     Object.assign(f.card.plan, { body, version: 2, approvedVersion: 1 });
     await f.set("show", f.card);
     await f.set("plan-diff", { patch: `-${previous}\n+${body}` });
-    expect(await f.launch("critic")).toMatchObject({ outcome: "success" });
+    expect(await f.launch("plan-review")).toMatchObject({ outcome: "success" });
     const brief: string = f.mint.mock.lastCall![0].brief;
     expect(brief.includes(`## Plan v2 (approved)\n> ${body}`)).toBe(keptBody);
     expect(brief.includes(`## Review diff v1 to v2\n> -${previous}`)).toBe(keptDiff);

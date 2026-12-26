@@ -163,7 +163,7 @@ export function createPreview(bb: BbPluginApi, start: ReturnType<typeof createSt
       const [cards, roles] = await Promise.all([
         tracker ? workBoard("listTasks", { projectId: tracker, omitBodies: true, excludeStatuses: ["done", "canceled"], limit: 500 }, openCards, signal)
           .then(value => value.tasks.map(({ key, title }) => ({ key, title }))).catch(optional) : [],
-        // The bundled builder has its own roles: its discovery role is not a catalog key.
+        // The bundled builder launches the roles its config names.
         builder ? builderRoles(id) : tracker ? workBoard("config.get", { projectId: tracker, key: "sessionRoles" }, roleCatalog, signal)
           .then(value => value.values.sessionRoles.map(role => role.key)).catch(optional) : [],
       ]);

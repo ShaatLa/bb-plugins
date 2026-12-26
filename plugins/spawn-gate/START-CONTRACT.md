@@ -381,8 +381,7 @@ injects the text of `roleFiles[role]` from `sourceClonePath` (verified locally o
 `sourceBranch`, regular file inside the folder, no network read) into the
 session's plugin instructions on the first turn, between the own root rules (if
 `sourceEnabled` is true) and Spawn Gate's launch lines. The role is read from
-the active-card ledger entry bound during `message.dispatch` (with `discovery`
-mapped to `scout` for the bundled Work Board builder).
+the active-card ledger entry bound during `message.dispatch`.
 
 The available character budget is `32,768` minus the own root rules text, the
 gate lines measured with the `<parent-thread-id>` placeholder, the role header

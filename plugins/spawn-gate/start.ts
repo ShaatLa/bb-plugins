@@ -3,7 +3,7 @@ import { admissionUnavailable, createActiveCards } from "./active-cards";
 import type { createActiveCardLedger } from "./active-card-ledger";
 import { spawn } from "node:child_process";
 import { access, constants, mkdir, realpath, stat } from "node:fs/promises";
-import { delimiter, dirname, isAbsolute, join, posix, relative } from "node:path";
+import { delimiter, dirname, isAbsolute, join, relative } from "node:path";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { invalidBranch, isBuilderBranch } from "./branch";
@@ -185,7 +185,7 @@ export type StartPreview = {
   source?: { branch: string; commit: string };
   processSource?: ProcessSource | null;
   rolePath?: string;
-  /** Verified Work Board role accepted for this launch (already mapped from discovery to scout). */
+  /** Verified Work Board role accepted for this launch. */
   role?: string;
   /** The card's plan as handed to the bundled Work Board builder. */
   plan?: unknown;
@@ -259,10 +259,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
       let refreshParentRole: (() => Promise<void>) | undefined;
       let managerSuccessor = false;
       let refreshBuilderAuthority: (() => Promise<void>) | undefined;
-      let workBoardBuilder = rules.method === "script" && posix.normalize(rules.script) === workBoardBuilderPath;
-      const checkCard = async (card: WorkBoardCard, selector: string, env: Awaited<ReturnType<typeof builderEnvironment>>, requireParentRole = false) => {
-        // Work Board's session role for the builder's discovery work is scout.
-        const role = workBoardBuilder && selector === "discovery" ? "scout" : selector;
+      const checkCard = async (card: WorkBoardCard, role: string, env: Awaited<ReturnType<typeof builderEnvironment>>, requireParentRole = false) => {
         requireOpenCard(card);
         if (requireParentRole) {
           refreshParentRole = () => requireCardParent(bb.sdk, card, request.projectId, request.parentThreadId, signal);
@@ -409,7 +406,6 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         }
         let verifiedBuilder: Awaited<ReturnType<typeof readBuilderAuthority>> | undefined;
         if (inside === workBoardBuilderPath) {
-          workBoardBuilder = true;
           const readAuthority = (includeBrief = true) => readBuilderAuthority(bb, request.projectId, request.parentThreadId, request.args, env, signal, includeBrief);
           const initial = await readAuthority().catch(error => {
             if (error instanceof StartRefusal) reason = error.reasonCode;

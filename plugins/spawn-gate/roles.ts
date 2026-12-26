@@ -5,7 +5,7 @@ import { readFileSync, statSync } from "node:fs";
 import { posix, resolve } from "node:path";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { readBuilderConfig, toBuilderKey, toCatalogKey, writeBuilderConfig, type BuilderConfig } from "./builder-config";
+import { readBuilderConfig, writeBuilderConfig, type BuilderConfig } from "./builder-config";
 import { roleName } from "./card";
 import { historyOf, onDisk, prepare, showAt, type Repo } from "./roles-git";
 import { roleStatus, type ProjectConfig } from "./rules-core";
@@ -127,17 +127,17 @@ export function createRoles(bb: BbPluginApi, deps: Deps) {
   function keysOf(id: string, catalog: { key: string }[], config: BuilderConfig | undefined) {
     return [...new Set([
       ...catalog.map(entry => entry.key),
-      ...Object.keys(config?.roles ?? {}).map(toCatalogKey),
-      ...Object.keys(config?.roleRules ?? {}).map(toCatalogKey),
+      ...Object.keys(config?.roles ?? {}),
+      ...Object.keys(config?.roleRules ?? {}),
       ...Object.keys(deps.policy(id).roleFiles),
     ])];
   }
 
   /** The builder's own text for a role: a string, or the file it names. */
   function configText(config: BuilderConfig | undefined, role: string): string | null {
-    const key = toBuilderKey(role), rules = config?.roleRules;
-    if (!rules || !Object.hasOwn(rules, key)) return null;
-    const entry = rules[key];
+    const rules = config?.roleRules;
+    if (!rules || !Object.hasOwn(rules, role)) return null;
+    const entry = rules[role];
     if (typeof entry === "string") return entry;
     const file = (entry as { file?: unknown } | null)?.file;
     if (typeof file !== "string") return null;
@@ -239,7 +239,7 @@ export function createRoles(bb: BbPluginApi, deps: Deps) {
       const labels = new Map(catalog?.roles.map(entry => [entry.key, entry.label]));
       const roles = keysOf(id, catalog?.roles ?? [], config).map((key): ListedRole => {
         const file = rules.roleFiles[key] ?? null;
-        const candidates: unknown = config?.roles[toBuilderKey(key)];
+        const candidates: unknown = config?.roles[key];
         const models = Array.isArray(candidates) ? candidates.map(item =>
           [item?.providerId, item?.model, item?.reasoningLevel].filter(Boolean).join(" · ")) : [];
         const base = { key, label: labels.get(key) ?? key, file, models };
@@ -289,10 +289,10 @@ export function createRoles(bb: BbPluginApi, deps: Deps) {
         let earlier: string | null = null;
         if (!mapped) {
           if (onDisk(repo, file)) throw new Error(`${file} already exists and is not this role's file. Set it with config set roleFiles.${role}, or remove it.`);
-          const builder = builderOf(id), key = toBuilderKey(role);
+          const builder = builderOf(id);
           earlier = configText(builder?.config, role);
-          if (builder?.config.roleRules && Object.hasOwn(builder.config.roleRules, key)) {
-            steps.push(configStep(builder, config => { delete config.roleRules![key]; }));
+          if (builder?.config.roleRules && Object.hasOwn(builder.config.roleRules, role)) {
+            steps.push(configStep(builder, config => { delete config.roleRules![role]; }));
           }
           steps.push(settingStep(id, role, file));
         }
@@ -306,13 +306,13 @@ export function createRoles(bb: BbPluginApi, deps: Deps) {
     add({ projectId: id, key, label: name, text: value, modelsFrom }: z.infer<typeof rolesContract["roles.add"]["input"]>, signal: AbortSignal) {
       return write(id, async () => {
         if (!roleName.safeParse(key).success) throw new Error("Use a key of 1–32 lowercase letters, digits and hyphens that starts with a letter.");
-        if (key === "oracle" || key === "discovery") throw new Error(`The key ${key} is reserved.`);
+        if (key === "oracle") throw new Error(`The key ${key} is reserved.`);
         const catalog = await readCatalog(id, signal);
         if (!catalog) throw new Error("Work Board's role catalog cannot be read.");
         const builder = builderOf(id);
         if (keysOf(id, catalog.roles, builder?.config).includes(key)) throw new Error(`The role ${key} already exists.`);
         if (catalog.roles.length >= MAX_ROLES) throw new Error(`Work Board's role catalog is full: it holds ${MAX_ROLES} roles.`);
-        const models = builder?.config.roles[toBuilderKey(modelsFrom)];
+        const models = builder?.config.roles[modelsFrom];
         if (!builder || !Array.isArray(models) || !models.length) throw new Error(`The role ${modelsFrom} has no launch models in the builder config.`);
         const file = defaultFile(key);
         requireText(id, key, file, value);
@@ -321,7 +321,7 @@ export function createRoles(bb: BbPluginApi, deps: Deps) {
         if (onDisk(repo, file)) throw new Error(`${file} already exists. Remove it, or choose another key.`);
         await allOrNothing([
           catalogStep(catalog, [...catalog.roles, { key, label: name }], signal),
-          configStep(builder, config => { config.roles[toBuilderKey(key)] = structuredClone(models); }),
+          configStep(builder, config => { config.roles[key] = structuredClone(models); }),
           settingStep(id, key, file),
           { name: file, run: () => change.apply(file, value, `roles: add ${key}`) },
         ]);
@@ -343,13 +343,12 @@ export function createRoles(bb: BbPluginApi, deps: Deps) {
         const removable = file && !otherUse(id, file)
           && !Object.entries(files).some(([other, path]) => other !== role && sameFile(resolve(repo.clone, path), resolve(repo.clone, file)));
         const change = removable ? await prepare(repo, deps.policy(id).rolePushAccount) : null;
-        const key = toBuilderKey(role);
         const steps: Parameters<typeof allOrNothing>[0] = [];
         if (catalog.roles.some(entry => entry.key === role)) {
           steps.push(catalogStep(catalog, catalog.roles.filter(entry => entry.key !== role), signal));
         }
-        if (builder && (Object.hasOwn(builder.config.roles, key) || Object.hasOwn(builder.config.roleRules ?? {}, key))) {
-          steps.push(configStep(builder, config => { delete config.roles[key]; delete config.roleRules?.[key]; }));
+        if (builder && (Object.hasOwn(builder.config.roles, role) || Object.hasOwn(builder.config.roleRules ?? {}, role))) {
+          steps.push(configStep(builder, config => { delete config.roles[role]; delete config.roleRules?.[role]; }));
         }
         if (file) steps.push(settingStep(id, role, undefined));
         if (change) steps.push({ name: file!, run: () => change.apply(file!, null, `roles: delete ${role}`) });

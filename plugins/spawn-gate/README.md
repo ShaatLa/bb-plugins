@@ -124,7 +124,7 @@ reason. `rolesEnabled` cannot be turned on without `sourceClonePath` and
 The **Roles** list on the Spawn Gate page joins what three places know about a
 role: its key and label in Work Board's `sessionRoles`, its launch models and
 `roleRules` text in the bundled builder's config, and its `roleFiles.<role>`
-file. The builder's `discovery` and Work Board's `scout` are one role.
+file.
 
 Every project sees the list. It can be edited only when `roleWrites` and
 `rolesEnabled` are on, the clone path and branch are set, and the project

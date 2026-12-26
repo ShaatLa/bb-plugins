@@ -23,7 +23,6 @@ const card = {
   project: { id: "tracker_example", linkedBbProjectId: PROJECT, statuses: [{ id: "in_progress" }] },
   dependencies: { blockedBy: [] },
   plan: { state: "approved", version: 2, approvedVersion: 2, body: "Example plan", updatedBy: "agent (thr_author)" },
-  contextPack: { version: 1, briefText: "Context Pack\nread: plugins/example/a.ts" },
 };
 
 async function setup() {
@@ -119,7 +118,7 @@ async function setup() {
   const builder = (source: string) => commit({ "builder.py": `import json, sys\nc = json.load(sys.stdin)\n${source}\n` });
   const output = (brief: string, extra = "") =>
     `print(json.dumps({"version":1,"brief":${brief},"spawn":{"parentThreadId":c["parentThreadId"],"providerId":"codex"}${extra}}))`;
-  const useBundled = async (roles: Record<string, unknown> = { critic: models }) => {
+  const useBundled = async (roles: Record<string, unknown> = { executor: models }) => {
     const config = join(root, "builder-config.json");
     await writeFile(config, JSON.stringify({ roles }));
     vi.stubEnv("BB_SPAWN_GATE_WORK_BOARD_CONFIG", config);
@@ -209,7 +208,7 @@ it("passes the whole argv to a custom script and shows its refusal as its own te
 it("names the card's plan for the bundled builder and sends a lead preview to the manager", async () => {
   const f = await setup();
   await f.useBundled();
-  const args = ["--card", "EXA-1", "--role", "critic"];
+  const args = ["--card", "EXA-1", "--role", "executor"];
   const shown = await f.preview(args);
   expect(shown.refusal).toBeNull();
   expect(text(shown.brief)).toBe(await f.dryRun(args, "thr_lead"));
@@ -219,7 +218,7 @@ it("names the card's plan for the bundled builder and sends a lead preview to th
   expect(await f.rpc("preview.options", { projectId: PROJECT })).toEqual({
     cards: [{ key: "EXA-1", title: "Example" }], bundledBuilder: true,
     // The builder config of this test configures one role.
-    roles: ["critic"],
+    roles: ["executor"],
   });
 }, 30_000);
 
@@ -385,14 +384,4 @@ it("shows the injected role file at exact-fit and over-limit, refuses unaccepted
   const overProvider = f.harness.registrations.instructionProvider!({ projectId: PROJECT, threadId: "thr_child_fit" })!;
   expect(overProvider).toContain(`Your role is critic. Its file ${roleFile} was not added: ${roleFile} is ${(exactRoom + 1).toLocaleString("en-US")} characters, over the ${exactRoom.toLocaleString("en-US")} limit. Read it yourself before you start.`);
   expect(overProvider).not.toContain("bbbb");
-
-  // Bundled builder maps discovery -> scout before checking roleFiles.
-  await f.useBundled({ critic: [{ providerId: "codex", model: "codex-model" }], discovery: [{ providerId: "codex", model: "codex-model" }] });
-  await writeFile(join(roleDir, "scout.md"), "# Scout role\n");
-  await f.rpc("config.set", { projectId: PROJECT, key: "roleFiles.scout", value: "roles/scout.md" });
-  const scoutPreview = await f.preview(["--card", "EXA-1", "--role", "discovery"]);
-  expect(scoutPreview.refusal).toBeNull();
-  expect(source(scoutPreview.roleFile)).toBe(`Added to the session's instructions at the start · ${join(roleDir, "scout.md")}`);
-  expect(text(scoutPreview.roleFile)).toContain("Your role is scout.");
-  expect(text(scoutPreview.roleFile)).toContain("# Scout role");
 }, 30_000);
