@@ -6,6 +6,19 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import type { Page, rpcContract } from "./server";
 
+function SlackMark({ className }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 36 36" aria-hidden="true">
+      {["#36c5f0", "#2eb67d", "#ecb22e", "#e01e5a"].map((color, i) => (
+        <g key={color} fill={color} transform={`rotate(${90 * i} 18 18)`}>
+          <rect x="1" y="9.7" width="15.8" height="7.1" rx="3.55" />
+          <path d="M16.8 8.1h-3.55a3.55 3.55 0 1 1 3.55-3.55z" />
+        </g>
+      ))}
+    </svg>
+  );
+}
+
 function Picker({
   name,
   options,
@@ -75,7 +88,7 @@ export function SlackSettings({
     <div className="space-y-4 text-sm">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          <Icon name="MessagesSquare" className="size-5" />
+          <Icon name="slack/mark" className="size-5" />
           <div>
             <div className="font-medium">{page.workspace || "Slack workspace"}</div>
             <div className={hint}>Socket Mode</div>
@@ -143,7 +156,7 @@ export function SlackSettings({
             >
               <div className="min-w-0">
                 <div className="flex items-center gap-1.5 font-medium">
-                  <Icon name={c?.is_private ? "Lock" : "Hash"} className="size-4 text-muted-foreground" />
+                  <Icon name={c?.is_private ? "Lock" : "slack/channel"} className="size-4 text-muted-foreground" />
                   <span className="truncate">{c?.name || l.channel}</span>
                 </div>
                 <div className={hint + " pl-5"}>
@@ -164,16 +177,18 @@ export function SlackSettings({
                   change={(id) => void change(l.channel, id, true)}
                 />
               </div>
-              <Button
-                size="icon"
-                variant="ghost"
-                className="size-8 text-destructive"
-                aria-label={"Unlink " + (c?.name || l.channel)}
-                disabled={busy}
-                onClick={() => edit({ add: false, channel: l.channel, project: l.project })}
-              >
-                <Icon name="CircleMinus" />
-              </Button>
+              <span title="Unlink channel" className="inline-flex">
+                <Button
+                  size="icon"
+                  variant="ghost"
+                  className="size-8 text-destructive"
+                  aria-label={"Unlink " + (c?.name || l.channel)}
+                  disabled={busy}
+                  onClick={() => edit({ add: false, channel: l.channel, project: l.project })}
+                >
+                  <Icon name="slack/unlink" className="size-4" />
+                </Button>
+              </span>
             </div>
           );
         })}
@@ -314,5 +329,6 @@ function Settings() {
 }
 
 export default definePluginApp((app) => {
+  app.experimental_icons.register({ name: "slack/mark", component: SlackMark });
   app.slots.settingsSection({ id: "links", component: Settings });
 });

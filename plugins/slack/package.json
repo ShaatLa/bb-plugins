@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-slack",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "keywords": [
     "bb-plugin"
@@ -13,7 +13,11 @@
     "name": "Slack",
     "description": "Turn Slack requests into Work Board tasks and answer project questions in the same thread using Socket Mode.",
     "branding": {
-      "icon": "MessagesSquare"
+      "icon": "./assets/icon.svg",
+      "experimental_icons": {
+        "channel": "./assets/channel.svg",
+        "unlink": "./assets/unlink.svg"
+      }
     },
     "server": "./server.ts",
     "app": "./app.tsx"
