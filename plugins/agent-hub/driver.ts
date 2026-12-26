@@ -153,12 +153,14 @@ export function createDriver(bb: BbPluginApi, db: Database.Database, invalidate:
       try {
         const found = await bb.sdk.threads.list({threadIds:ids,includeHidden:true,limit:200,signal});
         const known = new Map(found.map(t=>[t.id,t]));
-        for (const t of found) db.prepare(t.archivedAt ? 'INSERT OR IGNORE INTO archived_threads VALUES (?)' : 'DELETE FROM archived_threads WHERE thread_id=?').run(t.id);
+        // The marks as they are now, one read per batch: most threads have not changed, so only differences are written.
+        const marks = new Map((db.prepare('SELECT value AS id,value IN (SELECT thread_id FROM archived_threads) AS archived,value IN (SELECT thread_id FROM sub_threads) AS sub FROM json_each(?)').all(JSON.stringify(ids)) as {id:string;archived:number;sub:number}[]).map(m=>[m.id,m]));
+        for (const t of found) if (!!t.archivedAt !== !!marks.get(t.id)!.archived) db.prepare(t.archivedAt ? 'INSERT OR IGNORE INTO archived_threads VALUES (?)' : 'DELETE FROM archived_threads WHERE thread_id=?').run(t.id);
         await Promise.all(tracked.slice(i,i+200).map(async row => {
           const id=row.thread_id; let thread: Thread|undefined=known.get(id);
           if (thread?.archivedAt) return;
           // A parent change need not move updatedAt, so a thread whose sub-session mark disagrees with bb is drained anyway.
-          if (thread && !row.last_error && row.ingested_thread_updated_at!==null && thread.updatedAt<=row.ingested_thread_updated_at && !!thread.parentThreadId===!!db.prepare('SELECT 1 FROM sub_threads WHERE thread_id=?').get(id)) return;
+          if (thread && !row.last_error && row.ingested_thread_updated_at!==null && thread.updatedAt<=row.ingested_thread_updated_at && !!thread.parentThreadId===!!marks.get(id)!.sub) return;
           if (!thread) {
             try {thread=await bb.sdk.threads.get({threadId:id,signal});}
             catch (e) {if (notFound(e)) await locked(id,async()=>remove(id)); return;}

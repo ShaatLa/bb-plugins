@@ -10,7 +10,7 @@ import { registerRecovery } from './recovery';
 import { landsInChat, visibleQueueText } from './queue-message';
 import { NOTICE_THREAD, rpcContract, inputs, itemSchema, ITEMS_TAG, COUNTS_TAG, RECIPIENTS_TAG, RECIPIENTS_THROTTLE_MS, POOLS_TAG, QUEUE_TAG, QUEUE_OUTCOME_MS, type QueueOutcome, CONTEXT_TAG, inlinePreviewSchema, tokenomosThreads, tokenomosSum, noticeCallbackOutput, noticeActionsSchema, type NoticeAction, type Item, type ListInput, type Counts, type Attachment, type SendOptions, type FormQuestion, YOUR_CALL, defaultAnswer } from './contract';
 import { migrations } from './schema';
-import { cap, ATTENTION_SQL, ACTIVE_THREAD_SQL, OWNER_ITEM_SQL, failRequest, turnRequest, answersStored, openingQuote, chatQuestion } from './ingest';
+import { cap, ATTENTION_SQL, ACTIVE_THREAD_SQL, OWNER_ITEM_SQL, OPEN_ITEM_SQL, failRequest, turnRequest, answersStored, openingQuote, chatQuestion } from './ingest';
 // The text of the chat-question warning Agent Hub sent until it stopped warning agents ([answers] before the rename).
 const LEGACY_CHAT_QUESTION_WARNING = /^\[(?:agent-hub|answers)\] Your last reply asks the owner a question in chat\./;
 import { createDriver, notFound } from './driver';
@@ -175,7 +175,7 @@ function start(bb: BbPluginApi, migrationError: string | null) {
       count(CASE WHEN kind='mine' AND status IN ('waiting','deferred') THEN 1 END) AS waiting,
       count(CASE WHEN kind='for_me' AND status='open' AND declined_at IS NULL THEN 1 END) AS forMe,
       count(CASE WHEN ${ATTENTION_SQL} THEN 1 END) AS inbox
-      FROM items WHERE dismissed_at IS NULL AND thread_deleted=0 AND ${ACTIVE_THREAD_SQL} AND ${OWNER_ITEM_SQL}`).get() as Counts;
+      FROM items INDEXED BY items_open WHERE ${OPEN_ITEM_SQL} AND ${ACTIVE_THREAD_SQL} AND ${OWNER_ITEM_SQL}`).get() as Counts;
   }
   // bb has no "thread read" event, so the badge would keep counting answers already read in bb's chat until the Agent Hub
   // page loads contacts. Counting first applies bb's lastReadAt to threads with unread answers (at most every 15 s).
@@ -186,22 +186,34 @@ function start(bb: BbPluginApi, migrationError: string | null) {
   // message it sends by itself when a turn ends, while nobody is looking; taking that as a read would hide the answer that
   // just arrived. So a lastReadAt that falls right on one of the owner's sends is not a read; only bb's real reads count.
   const sendReads = new Map<string, number>();
+  // What bb's lastReadAt covers. A notice is not in bb's chat, so it says nothing about one.
+  const BB_READABLE_SQL = `${OPEN_ITEM_SQL} AND ${ATTENTION_SQL} AND kind<>'for_me' AND ${NOT_NOTICE_SQL}`;
   async function applyBbRead(threadId: string, readAt: number) {
-    // A notice is not in bb's chat, so bb's lastReadAt says nothing about it.
-    const sql = `FROM items WHERE thread_id=? AND ${ATTENTION_SQL} AND kind<>'for_me' AND ${NOT_NOTICE_SQL} AND coalesce(answered_at,created_at)<=?`;
-    if (sendReads.get(threadId) === readAt || !(db.prepare(`SELECT count(*) AS n ${sql}`).get(threadId,readAt) as {n:number}).n) return 0;
     const sent = await bb.sdk.threads.events.list({threadId,types:['client/turn/requested'],order:'desc',limit:'5'}) as {createdAt:number;data?:{initiator?:string}}[];
     if (sent.some(e => e.data?.initiator === 'user' && readAt >= e.createdAt && readAt - e.createdAt < 1000)) { sendReads.set(threadId, readAt); return 0; }
-    return db.prepare(`UPDATE items SET read_at=? WHERE id IN (SELECT id ${sql})`).run(readAt,threadId,readAt).changes;
+    return db.prepare(`UPDATE items SET read_at=? WHERE id IN (SELECT id FROM items INDEXED BY items_open WHERE thread_id=? AND ${BB_READABLE_SQL} AND coalesce(answered_at,created_at)<=?)`).run(readAt,threadId,readAt).changes;
+  }
+  // Applies each thread's lastReadAt and returns how many rows it marked read there. One query picks the threads with
+  // something to mark, so the usual pass with nothing to do costs no query per thread.
+  async function applyBbReads(reads: Map<string,number>) {
+    const marked = new Map<string,number>();
+    const unseen = [...reads].filter(([threadId,readAt]) => sendReads.get(threadId) !== readAt);
+    if (!unseen.length) return marked;
+    const due = db.prepare(`SELECT DISTINCT items.thread_id FROM (SELECT key AS rt,value AS ra FROM json_each(?)) CROSS JOIN items INDEXED BY items_open
+      WHERE items.thread_id=rt AND ${BB_READABLE_SQL} AND coalesce(answered_at,created_at)<=ra`).all(JSON.stringify(Object.fromEntries(unseen))) as {thread_id:string}[];
+    for (const {thread_id} of due) {
+      try { const n = await applyBbRead(thread_id,reads.get(thread_id)!); if (n) marked.set(thread_id,n); }
+      catch (e) { bb.log.warn(`Agent Hub read sync: ${String(e)}`); }
+    }
+    return marked;
   }
   async function syncReadFromBb() {
     if (Date.now() - bbReadSyncedAt < 15000) return; bbReadSyncedAt = Date.now();
-    const ids = threadsOf(`${ATTENTION_SQL} AND kind<>'for_me' AND ${NOT_NOTICE_SQL} AND thread_deleted=0`);
+    const ids = (db.prepare(`SELECT DISTINCT thread_id FROM items INDEXED BY items_open WHERE ${BB_READABLE_SQL}`).all() as {thread_id:string}[]).map(r=>r.thread_id);
     if (!ids.length) return;
     try {
-      let n = 0;
-      for (const t of await listThreads(ids)) if (t.lastReadAt) n += await applyBbRead(t.id,t.lastReadAt);
-      if (n) invalidate();
+      const reads = new Map((await listThreads(ids)).flatMap(t => t.lastReadAt ? [[t.id,t.lastReadAt] as const] : []));
+      if ((await applyBbReads(reads)).size) invalidate();
     } catch (e) { bb.log.warn(`Agent Hub read sync: ${String(e)}`); }
   }
   async function list(raw: ListInput) {
@@ -230,19 +242,28 @@ function start(bb: BbPluginApi, migrationError: string | null) {
     if (p.query) {where.push("(instr(lower(question),lower(?))>0 OR instr(lower(coalesce(answer,'')),lower(?))>0)"); args.push(p.query,p.query);}
     // activity: conversations place an item at its latest activity, so a late answer pages in with its own time.
     const at = p.order === 'activity' ? 'coalesce(answered_at,created_at)' : 'created_at';
-    if ((p.anchor !== undefined || p.after) && (!p.threadId || p.view !== 'all' || p.order !== 'activity' || p.cursor || p.query)) throw new Error('Anchored history requires one thread and activity order');
+    // The rows on one side of (at,id), as conditions to read in turn. One chat in activity order has an index for this, and
+    // takes two ranges: the rows tied at that time, then the rest. One condition over both would walk the tied rows already passed.
+    type Range = {sql:string; args:(string | number)[]; tied?:boolean};
+    const past = (op: '<' | '>', time: number, id: string, idOp: '<' | '<=' | '>' = op): Range[] => p.threadId && p.order === 'activity'
+      ? [{sql:`${at}=? AND id${idOp}?`,args:[time,id],tied:true},{sql:`${at}${op}?`,args:[time]}]
+      : [{sql:`(${at}${op}? OR (${at}=? AND id${idOp}?))`,args:[time,time,id]}];
+    let ranges: Range[] = [{sql:'1',args:[]}];
+    if ((p.anchor !== undefined || p.after) && (!p.threadId || p.view !== 'all' || p.order !== 'activity' || p.cursor || p.query || (p.anchor !== undefined && p.after))) throw new Error('Anchored history requires one thread and activity order');
     if (p.anchor !== undefined) {
       const last = 'max(coalesce(question_seq,-1),coalesce(answer_seq,-1),coalesce(interim_seq,-1),coalesce(candidate_seq,-1))';
       // A message from another thread or plugin is stored under the agent's reply, not its own seq: land on the first item that ends at or after it.
       const target = db.prepare(`SELECT *,${at} AS list_at FROM items WHERE thread_id=? AND ${typeof p.anchor === 'number' ? `(question_seq=? OR answer_seq=? OR interim_seq=? OR candidate_seq=?)` : 'id=?'} LIMIT 1`).get(p.threadId, ...(typeof p.anchor === 'number' ? [p.anchor,p.anchor,p.anchor,p.anchor] : [p.anchor])) as Row | undefined
         ?? (typeof p.anchor === 'number' ? db.prepare(`SELECT *,${at} AS list_at FROM items WHERE thread_id=? AND ${last}>=? ORDER BY ${last} LIMIT 1`).get(p.threadId,p.anchor) as Row | undefined : undefined);
       if (!target) return {items:[],nextCursor:null,newerCursor:null};
-      where.push(`(${at}<? OR (${at}=? AND id<=?))`); args.push(target.list_at,target.list_at,target.id);
+      ranges = past('<',target.list_at,target.id,'<=');
     }
     const cursor = p.after ?? p.cursor;
-    if (cursor) {const [time,id]=cursor.split('|'), op=p.after ? '>' : '<'; where.push(`(${at}${op}? OR (${at}=? AND id${op}?))`); args.push(Number(time),Number(time),id);}
+    if (cursor) {const [time,id]=cursor.split('|'); ranges = past(p.after ? '>' : '<',Number(time),id!);}
     const limit = p.limit ?? 50, direction = p.after ? 'ASC' : 'DESC';
-    const rows = db.prepare(`SELECT *,${at} AS list_at FROM items WHERE ${where.join(' AND ')} ORDER BY ${at} ${direction},id ${direction} LIMIT ?`).all(...args,limit+1) as Row[];
+    const rows: Row[] = [];
+    // Tied rows are ordered by id alone: naming `at` too makes SQLite read and sort all of them.
+    for (const range of ranges) if (rows.length<=limit) rows.push(...db.prepare(`SELECT *,${at} AS list_at FROM items WHERE ${[...where,range.sql].join(' AND ')} ORDER BY ${range.tied ? '' : `${at} ${direction},`}id ${direction} LIMIT ?`).all(...args,...range.args,limit+1-rows.length) as Row[]);
     const more = rows.length>limit; rows.splice(limit); if (p.after) rows.reverse();
     const titles = new Map<string,string>();
     const ids = [...new Set(rows.filter(r=>!r.thread_deleted && r.thread_id!==NOTICE_THREAD).map(r=>r.thread_id as string))];
@@ -265,7 +286,7 @@ function start(bb: BbPluginApi, migrationError: string | null) {
       return itemSchema.parse({...value,notice:notices.get(row.id) ?? null,attachments:JSON.parse(row.attachments),snoozedUntil:row.snoozed_until,declinedAt:row.declined_at,failedAt:row.failed_at,failureReason:row.failure_reason,...(row.failure_title ? {failureTitle:row.failure_title} : {}),interruptedAt:row.interrupted_at,likelyInterim:!!row.likely_interim,asks:!!row.asks,chatAsked:!!row.chat_asked,options:row.options===null ? null : JSON.parse(row.options),questions:row.questions===null ? null : JSON.parse(row.questions),recommended:row.recommended,recommendReason:row.recommend_reason,taskKey:row.task_key,trigger:row.trigger_kind ? {kind:row.trigger_kind,sourceId:row.trigger_source,sourceTitle:sourceIds[index] ? titles.get(sourceIds[index]!) ?? null : null} : null,pinned:!!row.pinned,threadDeleted:!!row.thread_deleted,threadTitle:titles.get(row.thread_id) ?? null,projectName:names.get(row.project_id) ?? null});
     });
     const last = rows.at(-1);
-    const first = rows[0], newer = first && (p.anchor !== undefined || p.after) && db.prepare(`SELECT 1 FROM items WHERE thread_id=? AND (${at}>? OR (${at}=? AND id>?)) LIMIT 1`).get(p.threadId,first.list_at,first.list_at,first.id);
+    const first = rows[0], newer = first && (p.anchor !== undefined || p.after) && past('>',first.list_at,first.id).some(range => db.prepare(`SELECT 1 FROM items WHERE thread_id=? AND ${range.sql} LIMIT 1`).get(p.threadId,...range.args));
     return {items,nextCursor:more && last ? `${last.list_at}|${last.id}` : null,...(p.anchor !== undefined || p.after ? {newerCursor:newer ? `${first!.list_at}|${first!.id}` : null} : {})};
   }
   // Reading an archived chat's rows must stick (the chat shows them as unread), though they stay out of the counts.
@@ -592,6 +613,8 @@ function start(bb: BbPluginApi, migrationError: string | null) {
       const contactAttention = ATTENTION_SQL;
       const chosenAttention=contactAttention.replaceAll('thread_id NOT IN','chosen.thread_id NOT IN');
       // One conversation row per thread: counts, the time, and the item its preview shows; `where` and `tail` pick the threads.
+      // The preview item is read off an index: the latest that needs attention when there is one, else the latest.
+      const latest=(from:string,where:string)=>`(SELECT id FROM ${from} WHERE items.thread_id=grouped.thread_id AND thread_deleted=0${where} ORDER BY updated_at DESC,id DESC LIMIT 1)`;
       const contactRows=(where:string,tail:string,...params:string[])=>db.prepare(`WITH grouped AS (
         SELECT thread_id,sum(CASE WHEN ${contactAttention} THEN 1 ELSE 0 END) AS unread,sum(CASE WHEN ${contactAttention} AND kind='for_me' THEN 1 ELSE 0 END) AS questions,max(updated_at) AS last_at
         FROM items WHERE thread_deleted=0 AND thread_id<>'${NOTICE_THREAD}' AND ${ACTIVE_THREAD_SQL} AND ${where}
@@ -600,10 +623,9 @@ function start(bb: BbPluginApi, migrationError: string | null) {
         CASE WHEN ${chosenAttention} AND chosen.kind IN ('mine','update') AND chosen.status='answered' THEN chosen.answer
              WHEN ${chosenAttention} AND chosen.kind='mine' THEN 'Turn failed: '||chosen.question
              WHEN ${chosenAttention} THEN chosen.question ELSE coalesce(chosen.answer,chosen.question) END AS preview
-        FROM grouped JOIN items chosen ON chosen.id=(
-          SELECT id FROM items WHERE items.thread_id=grouped.thread_id AND thread_deleted=0
-          ORDER BY CASE WHEN ${contactAttention.replaceAll('thread_id NOT IN','items.thread_id NOT IN')} THEN 0 ELSE 1 END,updated_at DESC,id DESC LIMIT 1
-        )`).all(...params) as Row[];
+        FROM grouped JOIN items chosen ON chosen.id=CASE WHEN grouped.unread>0
+          THEN ${latest('items INDEXED BY items_open',` AND ${OPEN_ITEM_SQL} AND ${contactAttention}`)}
+          ELSE ${latest('items','')} END`).all(...params) as Row[];
       // shortcut: show at most 200 conversations; paginate when larger inboxes need it.
       // A thread with only agent questions lives in Questions; an open top-level chat stays listed.
       const rows=contactRows('thread_id NOT IN (SELECT thread_id FROM sub_threads)',"HAVING sum(kind<>'for_me')>0 OR thread_id=? ORDER BY (thread_id=?) DESC,(unread>0) DESC,last_at DESC,thread_id LIMIT 200",p.selected ?? '',p.selected ?? '');
@@ -621,17 +643,17 @@ function start(bb: BbPluginApi, migrationError: string | null) {
       const threadMap=new Map(threads.map(t=>[t.id,t]));
       // Reading a thread in bb counts as reading it here: what arrived before bb's lastReadAt was seen there.
       // Unread replies to the owner in sub-sessions: they badge the sub-session row and its contact, not a contact of their own.
-      const subRows=db.prepare(`SELECT thread_id,count(*) AS unread FROM items WHERE thread_id IN (SELECT thread_id FROM sub_threads) AND kind='mine' AND spawned=0 AND answers_ask=0 AND thread_deleted=0 AND ${ATTENTION_SQL} GROUP BY thread_id LIMIT 200`).all() as {thread_id:string;unread:number}[];
+      const subRows=db.prepare(`SELECT thread_id,count(*) AS unread FROM items INDEXED BY items_open WHERE thread_id IN (SELECT thread_id FROM sub_threads) AND kind='mine' AND spawned=0 AND answers_ask=0 AND ${OPEN_ITEM_SQL} AND ${ATTENTION_SQL} GROUP BY thread_id LIMIT 200`).all() as {thread_id:string;unread:number}[];
       const unreadIds=[...rows.filter(r=>r.unread>0).map(r=>r.thread_id as string),...subRows.map(r=>r.thread_id)].slice(0,200);
       const pinnedUnread=pinnedRows.filter(r=>r.unread>0 && !unreadIds.includes(r.thread_id)).map(r=>r.thread_id as string);
       const fresh=unreadIds.length || pinnedUnread.length ? await listThreads([...unreadIds,...pinnedUnread]) : [];
       const readTimes=new Map(fresh.map(t=>[t.id,t.lastReadAt]));
-      let seen=0;
       // A pinned thread may also be a main or sub-session row: the read is applied once and lowers both.
-      const applied=new Map<string,number>();
-      for (const r of [...rows,...subRows,...pinnedRows]) { const readAt=readTimes.get(r.thread_id); if (r.unread>0 && readAt) { let n=applied.get(r.thread_id); if (n===undefined) { n=await applyBbRead(r.thread_id,readAt).catch(()=>0); applied.set(r.thread_id,n); seen+=n; } r.unread=Math.max(0,r.unread-n); } }
+      const shown=[...rows,...subRows,...pinnedRows];
+      const marked=await applyBbReads(new Map(shown.flatMap(r=>{const readAt=readTimes.get(r.thread_id); return r.unread>0 && readAt ? [[r.thread_id as string,readAt] as const] : [];})));
+      for (const r of shown) r.unread=Math.max(0,r.unread-(marked.get(r.thread_id) ?? 0));
       const subUnread=Object.fromEntries(subRows.filter(r=>r.unread>0).map(r=>[r.thread_id,r.unread]));
-      if (seen) invalidate();
+      if (marked.size) invalidate();
       const projectMap=new Map(projects.map(p=>[p.id,p]));
       const mentioned=[...new Set([...rows,...pinnedRows].flatMap(r=>[...((r.preview ?? '') as string).matchAll(/(?:@thread:|^\[bb message from thread:)(thr_[A-Za-z0-9_-]+)/g)].map(m=>m[1]!)))].filter(id=>!threadMap.has(id)).slice(0,200);
       if (mentioned.length) threads.push(...await displayThreads(mentioned));

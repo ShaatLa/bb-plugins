@@ -8,6 +8,9 @@ export const QUIET_SQL = "length(trim(question))<=60 AND instr(question,'?')=0 A
 export const QUESTION_SQL = "(instr(question,'?')>0 OR instr(question,'？')>0)";
 // Archived threads leave the Inbox, counts and pushes; their items come back if the thread is unarchived.
 export const ACTIVE_THREAD_SQL = "thread_id NOT IN (SELECT thread_id FROM archived_threads)";
+// The only rows that can be counted or need attention. The partial index items_open (schema.ts) holds exactly these, so a
+// query that repeats this text and names the index reads them without walking the history of read replies.
+export const OPEN_ITEM_SQL = "dismissed_at IS NULL AND thread_deleted=0 AND (status IN ('waiting','deferred','open') OR (status='answered' AND read_at IS NULL))";
 // Explicit asks still reach the owner when a sub-agent calls agent_hub_ask.
 // In a sub-session the owner still gets explicit asks and replies to the owner's own messages (not the brief it was spawned with, nor a quoted answer to the agent's question); the rest there is background.
 export const OWNER_ITEM_SQL = "(thread_id NOT IN (SELECT thread_id FROM sub_threads) OR (kind='for_me' AND chat_asked=0) OR (kind='mine' AND spawned=0 AND answers_ask=0))";

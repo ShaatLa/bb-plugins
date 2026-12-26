@@ -219,4 +219,9 @@ CREATE INDEX items_owner_answer_queue ON items(thread_id, owner_answer_queue_id)
   `CREATE TABLE retention_status (id INTEGER PRIMARY KEY CHECK(id=1), completed_at INTEGER NOT NULL, cutoff INTEGER NOT NULL, deleted INTEGER NOT NULL);
 CREATE INDEX items_saved_anchor ON items(thread_id, question_seq) WHERE kind='saved' AND question_seq IS NOT NULL;
 CREATE INDEX pool_item ON pool_entries(item_id) WHERE item_id IS NOT NULL;`,
+  // A contact's preview reads its latest item straight off items_thread_recent. items_open holds the rows that can be
+  // counted or need attention (OPEN_ITEM_SQL in ingest.ts repeats its predicate).
+  `DROP INDEX items_thread_recent;
+CREATE INDEX items_thread_recent ON items(thread_id, updated_at, id);
+CREATE INDEX items_open ON items(thread_id, updated_at, id) WHERE dismissed_at IS NULL AND thread_deleted=0 AND (status IN ('waiting','deferred','open') OR (status='answered' AND read_at IS NULL));`,
 ];
