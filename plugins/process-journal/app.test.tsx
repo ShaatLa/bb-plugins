@@ -43,7 +43,7 @@ async function selectOption(trigger: HTMLElement, name: string) {
 const app = await loadPluginApp(() => import("./app"));
 const projectId = "proj_example", managerId = "thr_example", other = "thr_other";
 const now = Date.now();
-const project = { id: projectId, name: "Example project", timeZone: "UTC",
+const project = { id: projectId, name: "Example project", timeZone: "UTC", incidentOnly: false,
   managers: [{ id: managerId, name: "Release manager", reachable: true }, { id: other, name: "Quality manager", reachable: true }] };
 const entry: Entry = { id: "entry_example", projectId, title: "Missed approval", failure: "No approval before release",
   gap: "The checklist accepted a pending approval", links: [], revision: 1, createdAt: now, createdBy: managerId };
@@ -481,6 +481,58 @@ it("still opens the board when session storage is unavailable", async () => {
     expect(await screen.findByRole("region", { name: "Status columns" })).toBeTruthy();
     expect(screen.inspection.navigateCalls).toEqual([]);
   } finally { read.mockRestore(); }
+});
+
+it.each([
+  { incidentOnly: false, result: null, badge: "Result · Review required" },
+  { incidentOnly: false, result: "superseded", badge: "Result · Needs a new review" },
+  { incidentOnly: true, result: null, badge: null },
+  { incidentOnly: true, result: "superseded", badge: null },
+  { incidentOnly: true, result: "pending", badge: "Result · Awaiting reviewer" },
+] as const)("shows the board review status for incidentOnly=$incidentOnly and result $result", async ({ incidentOnly, result, badge }) => {
+  const rpc = { ...fixture(), projects: () => [{ ...project, incidentOnly }],
+    list: (raw: unknown) => {
+      const data = page(raw);
+      return { ...data, items: data.items.map(item => ({ ...item,
+        review: { ...review, result: result && { version: 1, status: result } } })) };
+    } };
+  const screen = renderSlot(app.navPanels[0], { subPath: projectId }, { experimental_rpcContract: rpcContract, rpc });
+  const card = await screen.findByRole("link", { name: /Require approval.*Missed approval/ });
+  if (badge) expect(within(card).getByText(badge)).toBeTruthy();
+  else expect(within(card).queryByText(/^(Hypothesis|Result) ·/)).toBeNull();
+});
+
+it.each([false, true])("states the legacy review requirement only outside incident-only mode (incidentOnly=%s)", async incidentOnly => {
+  const rpc = fixture();
+  const screen = renderSlot(app.navPanels[0], { subPath: `${projectId}/${proposal.id}` }, {
+    experimental_rpcContract: rpcContract, rpc: { ...rpc, projects: () => [{ ...project, incidentOnly }],
+      "proposal.detail": () => ({ ...rpc["proposal.detail"](), review: { ...review, legacy: true } }) },
+  });
+  const panel = within(await screen.findByRole("region", { name: "Independent review" }));
+  expect(panel.queryByText(/A result review is required/) === null).toBe(incidentOnly);
+});
+
+it.each([
+  { incidentOnly: false, label: "Needs a new review" },
+  { incidentOnly: true, label: "Superseded" },
+])("labels a superseded review on the proposal page for incidentOnly=$incidentOnly", async ({ incidentOnly, label }) => {
+  const rpc = fixture();
+  const round: ReviewRound = {
+    projectId, proposalId: proposal.id, version: 1, generation: 1, reviewerId: "thr_reviewer", submittedBy: managerId, submittedAt: now,
+    hash: "example-hash", status: "superseded", verdict: null, feedback: null, decidedAt: null, delivery: "sent",
+    snapshot: { stage: "result", hypothesisVersion: 1, hypothesisHash: "example-hash", conclusion: "Improved", observations: [{ seq: 1, at: now, observation: { note: "Checked" } }],
+      experiment: { title: proposal.title, links: [],
+        entry: { id: entry.id, title: entry.title, failure: entry.failure, gap: entry.gap, links: entry.links },
+        hypothesis: proposal.hypothesis, metric: proposal.metric, rollbackCondition: proposal.rollbackCondition } },
+  };
+  const screen = renderSlot(app.navPanels[0], { subPath: `${projectId}/${proposal.id}` }, {
+    experimental_rpcContract: rpcContract, rpc: { ...rpc, projects: () => [{ ...project, incidentOnly }],
+      "proposal.detail": () => ({ ...rpc["proposal.detail"](),
+        review: { ...review, result: { version: 1, status: "superseded" } }, reviewRounds: [round] }) },
+  });
+  const panel = within(await screen.findByRole("region", { name: "Independent review" }));
+  expect(panel.getByText(label)).toBeTruthy();
+  expect(panel.getByText(`Result v1 · ${label}`)).toBeTruthy();
 });
 
 it("shows five stable columns and pages only the selected status", async () => {

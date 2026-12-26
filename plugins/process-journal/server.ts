@@ -214,7 +214,7 @@ export default function plugin(bb: BbPluginApi) {
         const c = store.config(id);
         const boardManagerId = currentBoardManager(id, board);
         return {
-          id, name: projects.find(p => p.id === id)?.name ?? id, timeZone: c.timeZone,
+          id, name: projects.find(p => p.id === id)?.name ?? id, timeZone: c.timeZone, incidentOnly: c.incidentOnly,
           ...(boardManagerId ? { boardManagerId } : {}),
           managers: await Promise.all([...new Set([...c.managers, ...(boardManagerId ? [boardManagerId] : [])])].map(async manager => {
             const t = await thread(manager).catch(() => null);

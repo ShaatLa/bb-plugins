@@ -310,7 +310,7 @@ function Workspace({ project, projects, routeProposal, routeHidden, routeRuns, s
   const name = (threadId: string) => project.managers.find(m => m.id === threadId)?.name ?? threadId;
   function proposalCard(row: ProposalRow) {
     const p = row.proposal, late = row.overdue;
-    const review = reviewBadge(p, row.review);
+    const review = reviewBadge(p, row.review, project.incidentOnly);
     return <JournalLink key={p.id} projectId={project.id} proposalId={p.id} hidden={routeHidden} inRightPanel
       className={`${cardSurface} block text-left transition-colors hover:border-input hover:bg-state-hover focus-visible:outline focus-visible:outline-ring`}>
       <strong className="block break-words text-sm font-medium leading-snug">{p.title}</strong>
@@ -629,7 +629,7 @@ function ProposalDetail({ project, id, columns, stamp, refresh, onResume }: {
         </div>)}
       </section>
     </div>
-    {detail.review && <ReviewPanel className={detailPanel} summary={detail.review} rounds={detail.reviewRounds ?? []} date={date} />}
+    {detail.review && <ReviewPanel className={detailPanel} summary={detail.review} rounds={detail.reviewRounds ?? []} incidentOnly={project.incidentOnly} date={date} />}
     {(p.state === "measuring" || p.state === "applied") && <section className={detailPanel} aria-label="Decision">
       <h3 className={detailHeading}>Decision</h3>
       <form onSubmit={close}>

@@ -7,17 +7,20 @@ const labels: Record<ReviewRound["status"], string> = {
   pending: "Awaiting reviewer", approved: "Approved", changes_requested: "Changes requested", superseded: "Needs a new review",
 };
 
-export function reviewBadge(proposal: Proposal, summary: ReviewSummary | undefined) {
+export function reviewBadge(proposal: Proposal, summary: ReviewSummary | undefined, incidentOnly: boolean) {
   if (!summary || ["kept", "reverted", "withdrawn"].includes(proposal.state)) return;
   const stage = proposal.state === "proposed" || (!summary.legacy && summary.hypothesis?.status !== "approved")
     ? "hypothesis" : "result";
   const current = summary[stage];
+  // Review is optional in an incident-only project, so a missing or outdated one is not a status.
+  if (incidentOnly && (!current || current.status === "superseded")) return;
   return `${stageNames[stage]} · ${current ? labels[current.status] : "Review required"}`;
 }
 
-export function ReviewPanel({ className, summary, rounds, date }: {
-  className: string; summary: ReviewSummary; rounds: ReviewRound[]; date: (value: number) => string;
+export function ReviewPanel({ className, summary, rounds, incidentOnly, date }: {
+  className: string; summary: ReviewSummary; rounds: ReviewRound[]; incidentOnly: boolean; date: (value: number) => string;
 }) {
+  const label = (status: ReviewRound["status"]) => incidentOnly && status === "superseded" ? "Superseded" : labels[status];
   return <section className={className} aria-label="Independent review">
     <h3 className="text-base font-semibold">Independent review</h3>
     <dl className="flex flex-wrap gap-x-5 gap-y-2 text-sm">
@@ -26,10 +29,10 @@ export function ReviewPanel({ className, summary, rounds, date }: {
           ? <Markdown className="[&_p]:m-0" content={`@thread:${summary.reviewerId}`} /> : "Unassigned"}</dd></div>
       {(Object.keys(stageNames) as ReviewStage[]).map(stage => <div key={stage}>
         <dt className="text-xs text-muted-foreground">{stageNames[stage]}</dt>
-        <dd>{summary[stage] ? labels[summary[stage].status] : "Not submitted"}</dd>
+        <dd>{summary[stage] ? label(summary[stage].status) : "Not submitted"}</dd>
       </div>)}
     </dl>
-    {summary.legacy && <p className="text-sm text-muted-foreground">
+    {summary.legacy && !incidentOnly && <p className="text-sm text-muted-foreground">
       This experiment began before hypothesis reviews were introduced. A result review is required to keep it.
     </p>}
     {rounds.map(round => {
@@ -38,7 +41,7 @@ export function ReviewPanel({ className, summary, rounds, date }: {
       const status = current?.version === round.version ? current.status : round.status;
       return <details key={`${stage}:${round.version}`} className="group rounded-md border border-input bg-background">
         <summary className="flex min-h-8 cursor-pointer list-none items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-sm hover:bg-state-hover focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring [&::-webkit-details-marker]:hidden">
-          <span>{stageNames[stage]} v{round.version} · {labels[status]}</span>
+          <span>{stageNames[stage]} v{round.version} · {label(status)}</span>
           <Icon name="ChevronDown" aria-hidden className="size-3.5 shrink-0 text-muted-foreground motion-safe:transition-transform group-open:rotate-180" />
         </summary>
         <div className={`${tableBox} space-y-3 break-words border-t border-border-hairline p-3`}>

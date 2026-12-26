@@ -357,6 +357,8 @@ it("advances an own proposal in incident-only mode without verifying a reviewer"
     expect(requested).toContain(reviewerId);
     const incident = await approved("Incident mode");
     await set("incidentOnly", true);
+    harness.sdk.stub("projects.list", async () => []);
+    expect(await harness.callRpc("projects", {})).toMatchObject([{ id: projectId, incidentOnly: true }]);
     requested.length = 0;
     expect(await cli("proposal-transition", incident)).toMatchObject({ exitCode: 0, body: { state: "applied" } });
     expect(requested).not.toContain(reviewerId);
