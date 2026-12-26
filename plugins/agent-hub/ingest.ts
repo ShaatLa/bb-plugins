@@ -35,16 +35,6 @@ export function chatQuestion(text: string): string | null {
  }
  return null;
 }
-// An update seemingly asks the owner something when a '?' ends a phrase outside code, links, URLs and quotes ('?query=' does not).
-export function asksOwner(text: string) {
- const prose = text.replace(/(```|~~~)[\s\S]*?(?:\1|$)/g,' ').replace(/`[^`\n]*`/g,' ').replace(/^[ \t]*>.*$/gm,' ').replace(/\]\([^)\s]*\)/g,'] ').replace(/\b(?:https?|ftp):\/\/\S+|\bwww\.\S+/gi,' ');
- return prose.split(/(?<=[?？])(?=[\s)\]»"'”’*_!]|$)|[.!;\n]+/).some(sentence =>
-  !CHANNEL_RE.test(sentence) && (/[?？](?=[\s)\]»"'”’*_!]|$)/.test(sentence) || (HANDOFF_RE.test(sentence) && !CONDITION_RE.test(sentence)))
- );
-}
-const CONDITION_RE = /(?:^|[^а-яё])(?:когда|после|как только|если|потом)(?![а-яё])|\b(?:when|once|after|if)\b/i;
-// Work handed to the owner with no '?': "EXA-1 готова к вашей проверке", "снова у вас", "ваших решений ждут", "ready for your review".
-const HANDOFF_RE = /готов[аоы]? к ваш(?:ей|ему|им) (?:проверк|приёмк|приемк|ревью|решени|оценк)|(?:снова|теперь) у вас(?![а-яё])|жд[ёе]т ваш|ждут ваш|ваш(?:его|ей|их|е|и|у|а)?\s+(?:решени|ответ|провер|при[её]мк|оценк|ревью|команд|одобрени|подтвержд|выбор)[а-яё]*\s+(?:жд(?:[ёе]т|ут)|нужн)|жд[ёе]т вас(?![а-яё])|нужн[оаы]? ваш|на вашей стороне|поставил вас|перев[её]л[аи]? (?:её |его |их )?на вас|ready for your (?:review|acceptance|approval|decision|check)|(?:waiting|wait) (?:for|on) you|awaits? your|awaiting your|needs? your (?:review|approval|decision|input|answer|go-ahead|command|ok)|(?:back|over) to you|assigned (?:it |this )?to you|your call(?![a-z])/i;
 export const INTERIM_RE = /делегир|доложу|сообщу, когда|отпишусь|вернусь с (ответом|результат)|как (только )?(будет|закончит)|жду (результат|ответ|завершени)|delegat|will report back|i'll (get back|report|follow up)|once (it|they|the \w+) (finish|complete)|waiting (for|on) (the )?(child|sub-?agent|thread|result)/i;
 // One failed attempt can arrive twice (live turn.failed hook, then the persisted rejection); record it once.
 export function failRequest(db: Database.Database, threadId:string, requestId:string, at:number, live:boolean, onlyNew=false) {
@@ -196,8 +186,8 @@ export function applyEvents(db: Database.Database, threadId: string, events: Eve
     const warningTriggered = ['agent-hub','answers'].includes(update?.source_id ?? '') && /^\[(?:agent-hub|answers)\]/.test(update?.question ?? ''); // [answers] is the tag before the rename
     const asked = trackQuestions && update?.answer && !update.asked && (!warningTriggered || update.report) ? chatQuestion(update.answer) : null;
     if (asked) db.prepare(`INSERT OR IGNORE INTO items(id,kind,thread_id,project_id,status,question,question_seq,chat_asked,notify_state,created_at,updated_at) VALUES (?,'for_me',?,?,'open',?,?,1,?,?,?)`).run('ans_'+createHash('sha256').update(threadId+'|chat-question|'+update!.answer_seq).digest('hex'),threadId,projectId,asked,update!.answer_seq,Number(live),e.createdAt ?? now,now);
-    // Only an update that asks the owner something, or one the agent marked a report, is pushed; the rest collapse into a quiet group.
-    const asks = trackQuestions && !!update?.answer && (!!update.report || (!warningTriggered && asksOwner(update.answer)));
+    // Only an update the agent marked a report (agent_hub_report) is unread and pushed, whatever it says; the rest collapse into a quiet group.
+    const asks = trackQuestions && !!update?.answer && !!update.report;
     const early = turnUpdateId(threadId,turn), shown = !!db.prepare('SELECT 1 FROM items WHERE id=?').get(early), reply = update?.answer?.trim() && !db.prepare("SELECT 1 FROM items WHERE thread_id=? AND kind='mine' AND (turn_id=? OR resolve_turn_id=?) AND steer_seq IS NULL").get(threadId,turn,turn);
     // The message shown at acceptance takes the turn's reply; with nothing to report it stays a read caption.
     if (reply && shown) db.prepare(`UPDATE items SET status='answered',answer=?,answer_seq=?,answer_source='turn',answered_at=?,read_at=?,asks=?,notify_state=?,updated_at=? WHERE id=? AND status='waiting'`).run(update!.answer,update!.answer_seq,e.createdAt ?? now,asks ? null : e.createdAt ?? now,Number(asks),Number(live && asks),now,early);

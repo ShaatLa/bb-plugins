@@ -1,7 +1,7 @@
 import { afterEach, describe, it, expect } from 'vitest';
 import Database from 'better-sqlite3';
 import { migrations } from './schema';
-import { applyEvents, asksOwner, cap, chatQuestion, failRequest, type Event } from './ingest';
+import { applyEvents, cap, chatQuestion, failRequest, type Event } from './ingest';
 const databases: Database.Database[] = [];
 const setup = () => { const db = new Database(':memory:'); migrations.forEach(m => db.exec(m)); databases.push(db); return db; };
 afterEach(() => databases.splice(0).forEach(db => db.close()));
@@ -198,11 +198,16 @@ describe('updates',()=>{
   applyEvents(db,'t',[done(5)],'p',100,true,true);
   expect(updates(db)).toEqual([expect.objectContaining({answer:'Task done.',asks:1,read_at:null,notify_state:1})]);
  });
- it('marks an update that asks the owner, and pushes only that one when live',()=>{
-  const db=setup(); applyEvents(db,'t',[req(1,'a',system),start(2,'x'),accept(3,'a','x'),message(4,'Merge it now?','x'),done(5,'completed','x'),req(6,'b',system),start(7,'y'),accept(8,'b','y'),message(9,'Merged.','y'),done(10,'completed','y')],'p',100,true,true);
-  expect(updates(db).map(u=>[u.answer,u.asks,u.notify_state])).toEqual([['Merge it now?',1,1],['Merged.',0,0]]); expect(updates(db).map(u=>u.read_at===null)).toEqual([true,false]);
-  const replay=setup(); applyEvents(replay,'t',[req(1,'a',system),start(2,'x'),accept(3,'a','x'),message(4,'Merge it now?','x'),done(5,'completed','x')]);
-  expect(updates(replay).map(u=>[u.asks,u.notify_state])).toEqual([[1,0]]);
+ it.each(['EXA-1 ждёт вас.','По EXA-1 нужен ваш ответ.','EXA-1 is ready. Merge it now?'])('leaves %j read and unpushed until the turn calls agent_hub_report',text=>{
+  const run=(report:boolean,live:boolean)=>{
+   const db=setup(); applyEvents(db,'t',[req(1,'a',system),start(),accept(3,'a'),message(4,text)],'p',100,true,live);
+   if (report) db.prepare('UPDATE turn_updates SET report=1').run();
+   applyEvents(db,'t',[done(5)],'p',100,true,live);
+   return updates(db).map(u=>[u.asks,u.read_at===null,u.notify_state]);
+  };
+  expect(run(false,true)).toEqual([[0,false,0]]);
+  expect(run(true,true)).toEqual([[1,true,1]]);
+  expect(run(true,false)).toEqual([[1,true,0]]); // a replayed report is unread but not pushed again
  });
  it('still counts owner messages that open with a task link or a checkbox as questions',()=>{
   for (const t of ['[EXA-12](/plugins/work-board/work-board/task/EXA-12) ok?','[x] done','[]']) {const db=setup(); applyEvents(db,'t',[req(1,'r',{input:text(t)})]); expect(rows(db).map(r=>r.kind)).toEqual(['mine']);}
@@ -244,26 +249,6 @@ describe('updates',()=>{
   expect(applyEvents(db,'t',page)).toBe(true); expect(applyEvents(db,'t',page)).toBe(false);
   db.prepare('UPDATE threads_state SET last_seq=0').run(); applyEvents(db,'t',page);
   expect(updates(db)).toHaveLength(1);
- });
-});
-
-describe('asksOwner',()=>{
- it.each([
-  ['Should I merge it?',true],['Мержить? Жду ответа.',true],['Готово. Мержить?',true],['Ship it (or wait?)',true],['**Merge now?**',true],['Ready?\n\nDetails below.',true],['Готово？',true],
-  ['Done. See https://ci.example/run?id=4 for logs.',false],['Opened [the run](https://x.dev/r?id=1).',false],['Ran `git status?` fine.',false],
-  ['Logs:\n```\nok? yes\n```\nAll green.',false],['> Can you merge?\n\nMerged as asked.',false],['Use ?query=1 in the URL.',false],['Готово, всё смёржено.',false],
-  ['EXA-2 готова к вашей проверке. Пример собран.',true],['EXA-3 снова у вас.',true],['Ваших решений ждут две карточки: EXA-2 и EXA-3.',true],['Вашего ответа ждёт EXA-4.',true],['Ваше подтверждение нужно для EXA-5.',true],['Ваши правки ждут ревью у читателя.',false],['Исполнителем карточки поставил вас.',true],['PR is ready for your review.',true],
-  ['Для публикации примера нужна ваша команда «опубликовать пример».',true],['Макет проверяют. Когда проверка закончится, нужна ваша команда «показать пример».',false],['**После проверки нужна ваша команда «показать пример».**',false],['Ready for your review once CI passes.',false],['EXA-1 is back to you: CI is green.',true],['We need your go-ahead to publish the example.',true],['Awaiting your approval on EXA-1.',true],['I assigned it to you.',true],['Merging is your call.',true],['When both approve, I need your command to merge.',false],
-  ['Потом EXA-2 придёт к вам с вопросом о проверке. Пока пример готовится.',false],['Вашу приёмку EXA-3 я сверил по учебной карточке.',false],
-  ['Skipped the reminder. Awaiting your approval in Agent Hub.',false],['Skipped the reminder. Awaiting your approval.',true],
-  ['Still waiting for your answer in Agent Hub?',false],['Still waiting in Agent Hub? Should I merge it?',true],
-  ['Status line on the card? Ready for your review.',true],
- ] as const)('%j → %s',(text,expected)=>expect(asksOwner(text)).toBe(expected));
- it('keeps asks=1 when the agent explicitly reported a turn update despite CHANNEL_RE text',()=>{
-  const db=setup();
-  db.prepare("INSERT INTO turn_updates(thread_id,turn_id,answer,answer_seq,report) VALUES ('t','x','Awaiting your approval in Agent Hub.',4,1)").run();
-  applyEvents(db,'t',[req(1,'r',{originPluginId:'example-plugin',input:[{type:'text',text:'Notice'}]}),start(),accept(),message(4,'Awaiting your approval in Agent Hub.'),done(5)],'p',100,true,true);
-  expect(db.prepare("SELECT asks FROM items WHERE kind='update'").all()).toEqual([{asks:1}]);
  });
 });
 

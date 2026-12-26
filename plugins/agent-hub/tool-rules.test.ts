@@ -81,7 +81,7 @@ it('withdraw refuses an answered, withdrawn, foreign or user-message id and says
 });
 it('keeps the injected instructions short, with must-rules and one neutral tag example', () => {
  expect(INSTRUCTIONS).toMatch(/You must ask the owner a decision with agent_hub_ask/);
- expect(INSTRUCTIONS).toContain('you must call agent_hub_report when the owner awaits this turn\'s result or you hand work to the owner. A message from or to another session is not a report.');
+ expect(INSTRUCTIONS).toContain('you must call agent_hub_report when the owner awaits this turn\'s result or you hand them work: without it they see no mark. Session messages are not reports.');
  expect(INSTRUCTIONS).toMatch(/must start the text with a \[tag\], e\.g\. `\[example-watcher\] done`/);
  expect(INSTRUCTIONS).toContain('For messages to other threads, open with one short sentence');
  expect(INSTRUCTIONS).toContain('Put JSON objects in fenced json blocks. Leave blank lines between paragraphs and around code blocks.');
