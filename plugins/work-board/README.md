@@ -1378,7 +1378,7 @@ bb work-board question add KEY --ui --prompt 'Which layout?' --option Compact --
 bb work-board question update KEY --question ID --revision N --mockup NEW_ATTACHMENT_ID --reopen --prompt '...'
 ```
 
-`--mockup` needs `--ui`, a `--ui` check needs `--mockup`, and the attachment must be on the card or one of its comments. `question update --mockup` sets the mockup of the new revision and counts as a change; without it the previous mockup carries over. The mark stays with the question ID. A check that replaces another with `--supersedes` needs its own `--ui --mockup`.
+`--mockup` takes an attachment ID or an `http(s)` link (a local server, a test stand, a live site). It needs `--ui`, a `--ui` check needs `--mockup`, and an attachment must be on the card or one of its comments. Work Board never opens a link or saves the page: the UI Oracle opens it itself, and when it cannot (server off, sign-in required) the question stays with the owner. The question on the card shows the link. `question update --mockup` sets the mockup of the new revision and counts as a change; without it the previous mockup carries over. The mark stays with the question ID. A check that replaces another with `--supersedes` needs its own `--ui --mockup`.
 
 **Who gets a question.** A marked question goes only to the UI Oracle while it is on: in `test` mode the owner answers it and the UI Oracle gets a copy, even when the Oracle is autonomous; in `autonomous` mode the UI Oracle answers it. Every other decision goes to the Oracle as above. Unmarked checks stay with the owner. While the UI Oracle is off, a marked question is routed as an unmarked one. With no session, or with the mockup removed, it stays with the owner.
 
@@ -1390,8 +1390,8 @@ bb work-board question update KEY --question ID --revision N --mockup NEW_ATTACH
 | `questionId`, `revision`, `askedByThread` | what to answer and who asked |
 | `mode` | `test` or `autonomous` |
 | `kind`, `prompt`, `steps`, `selectionMode`, `allowOther`, `options` | the question; each option has `id`, `label` and `recommended` |
-| `mockup` | `{attachmentId, fileName, mime, sizeBytes, addedAt}`, or null for a decision without one; open it with `bb work-board attachment get ATTACHMENT_ID --out PATH` |
-| `previous` | the latest answered round of this question, or of the one it replaced: `{questionId, revision, answer, remarks, answeredBy, mockupAttachmentId}`, or null |
+| `mockup` | `{attachmentId, fileName, mime, sizeBytes, addedAt}` for a file, `{url}` for a link, or null for a decision without one; open a file with `bb work-board attachment get ATTACHMENT_ID --out PATH` |
+| `previous` | the latest answered round of this question, or of the one it replaced: `{questionId, revision, answer, remarks, answeredBy, mockupAttachmentId}`, or null; for a link `mockupAttachmentId` is null and `mockupUrl` holds it |
 | `answerInstructions` | null in `test` mode; in `autonomous` mode how to open the mockup and answer |
 
 **Answer.** The bound UI Oracle answers with `work_board_answer_oracle_question` and the `cardId`, `questionId` and `revision` of the message. A check takes exactly one listed option, and a Reject needs the remarks in `answerText`. `cannotDecide: true` hands the question back to the owner; use it when the mockup cannot be opened or data is missing. It is not a rejection. The answer is saved with the author `UI Oracle` (a reserved name), reaches the asking session like any answer and is never an owner's answer: the owner may change it, and the newest answer counts.

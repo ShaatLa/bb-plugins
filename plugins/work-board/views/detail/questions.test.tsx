@@ -81,6 +81,15 @@ it("does not restore answer files after the question view unmounts", async () =>
   expect(write).not.toHaveBeenCalled();
 });
 
+it("shows the mockup link of the current revision on the owner's check", async () => {
+  const { task, rpc, structured } = setup();
+  const { question } = await structured.handlers.createQuestion({ kind: "check", askedByThread: null, taskId: task.id, prompt: "Is the mockup right?", mode: "single", options: ["Approve", "Reject"], ui: true, mockup: "http://localhost:3000/settings" });
+  await structured.handlers.updateQuestion({ questionId: question.id, revision: 1, prompt: question.prompt, mode: "single", options: question.options, authorName: "Lead", mockup: "http://localhost:3000/settings?v=2" });
+  const slot = renderSlot(app.navPanels[0]!, { subPath: `task/${task.key}` }, { rpc });
+  const check = await slot.findByRole("group", { name: "Is the mockup right?" });
+  expect(within(check).getByRole("link", { name: "http://localhost:3000/settings?v=2" }).getAttribute("href")).toBe("http://localhost:3000/settings?v=2");
+});
+
 /** Opens Earlier and the answer form of its only confirmed or answered check. */
 async function changeAnswer(slot: ReturnType<typeof renderSlot>) {
   fireEvent.click(await slot.findByText(/^Earlier \(/));

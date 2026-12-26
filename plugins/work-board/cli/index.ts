@@ -1597,7 +1597,7 @@ export function registerTasksCli(
               description: "One or two short sentences, at most one link; evidence and history go in a task comment",
             },
             ui: { type: "boolean", description: "The question is about the interface (a mockup check, or a choice of look or behaviour): it goes to the UI Oracle while that is on. Not for acceptance of the installed product, permissions or a change of scope or policy" },
-            mockup: { type: "string", description: "Attachment ID of the mockup on this card or one of its comments, for --ui; required for a --ui check" },
+            mockup: { type: "string", description: "The mockup for --ui, required for a --ui check: the ID of an attachment on this card or one of its comments, or an http(s) link the UI Oracle opens itself" },
             step: {
               type: "string",
               repeatable: true,
@@ -1872,7 +1872,7 @@ export function registerTasksCli(
               description:
                 "Clear the existing answer and ask the same thing again; the reopening thread becomes the asker. An answered check must keep its ordered steps and prompt links exactly; any added, removed, reordered or changed step or link is a new state: replace the check with `question add --kind check --supersedes ID --supersedes-revision N`. An answered decision cannot gain steps or links; ask that as a fresh decision question with `question add --kind decision`",
             },
-            mockup: { type: "string", description: "Attachment ID of the new mockup of a question asked with --ui; omit to keep the current one" },
+            mockup: { type: "string", description: "Attachment ID or http(s) link of the new mockup of a question asked with --ui; omit to keep the current one" },
             machine: MACHINE_OPTION,
             json: JSON_OPTION,
           },

@@ -5,7 +5,7 @@ import { getTaskCostSpans } from "../costs";
 import { deliveryHistory } from "../delivery";
 import { onThreadGone } from "./oracle";
 import { registerOracleAnswerTool } from "./oracle-tool";
-import { UI_ORACLE_ANSWER_INSTRUCTIONS, UI_ORACLE_PREFIX } from "./oracle-ui-message";
+import { UI_ORACLE_ANSWER_INSTRUCTIONS, UI_ORACLE_LINK_ANSWER_INSTRUCTIONS, UI_ORACLE_PREFIX } from "./oracle-ui-message";
 
 const ORACLE_PROJECT = "proj_oracle";
 const ORACLE = "thr_oracle";
@@ -266,6 +266,56 @@ describe("back to the owner", () => {
     const question = await f.check({ ui: true, mockup: f.attach() });
     await vi.waitFor(() => expect(f.route(question.id)).toMatchObject({ state: "released", reason: "start_failed" }));
     open(f, question.id);
+  });
+});
+
+describe("a mockup check by link", () => {
+  const FIRST = "http://localhost:3000/settings";
+  const FIXED = "http://localhost:3000/settings?v=2";
+  const NEXT = "https://staging.example.com/settings";
+
+  it("gives the UI Oracle the link, and the new one with the remarks after a fix, a repeat and a replacement", async () => {
+    const f = await setup();
+    const question = await f.check({ ui: true, mockup: FIRST });
+    await f.delivered(question.id);
+    expect(f.uiBlocks()[0]).toMatchObject({ mockup: { url: FIRST }, previous: null, answerInstructions: UI_ORACLE_LINK_ANSWER_INSTRUCTIONS });
+    await f.answer(UI, question, 1, { answerText: "Too wide" });
+
+    await f.update(f.saved(question.id), { mockup: FIXED });
+    await vi.waitFor(() => expect(f.uiBlocks()).toHaveLength(2));
+    expect(f.uiBlocks()[1]).toMatchObject({ mockup: { url: FIXED }, previous: { remarks: "Too wide", mockupAttachmentId: null, mockupUrl: FIRST } });
+
+    // Asked again with no new mockup: the link carries over.
+    await f.update(f.saved(question.id), {});
+    await f.update(f.saved(question.id), { prompt: "Is it narrow now?" });
+    await vi.waitFor(() => expect(f.uiBlocks().at(-1)).toMatchObject({ prompt: "Is it narrow now?", mockup: { url: FIXED }, previous: { mockupUrl: FIRST } }));
+
+    const next = await f.check({ ui: true, mockup: NEXT, prompt: "Changed: is the new one right?", supersedes: { questionId: question.id, revision: f.saved(question.id).revision } });
+    await f.delivered(next.id);
+    expect(f.uiBlocks().at(-1)).toMatchObject({ questionId: next.id, mockup: { url: NEXT }, previous: { questionId: question.id, remarks: "Too wide", mockupUrl: FIRST } });
+  });
+
+  it("leaves a link that does not open with the owner, without a Reject", async () => {
+    const f = await setup();
+    const question = await f.check({ ui: true, mockup: FIRST });
+    await f.delivered(question.id);
+    expect((await f.answer(UI, question, null, { cannotDecide: true })).isError).toBeUndefined();
+    expect(f.route(question.id)).toMatchObject({ state: "released" });
+    expect(await f.owned()).toBe(1);
+    const { questions } = (await f.harness.callRpc("listQuestions", { taskId: f.card.id })) as { questions: unknown[] };
+    expect(questions).toEqual([expect.objectContaining({ id: question.id, mockupUrl: FIRST, answeredBy: null, selectedOptionIds: [] })]);
+  });
+
+  it("copies the link to the UI Oracle in test mode, and refuses other values", async () => {
+    const f = await setup({ ui: "test" });
+    const question = await f.check({ ui: true, mockup: FIRST });
+    await vi.waitFor(() => expect(f.uiBlocks()).toEqual([expect.objectContaining({ questionId: question.id, mockup: { url: FIRST }, answerInstructions: null })]));
+    expect(f.route(question.id)).toBeUndefined();
+    // Through the RPC contract, which the CLI uses: the raw handler would refuse these as missing attachments.
+    const call = (mockup: string) => f.harness.callRpc("createQuestion", { taskId: f.card.id, kind: "check", askedByThread: ASKER, prompt: "Is it right?", mode: "single", options: [], ui: true, mockup });
+    for (const mockup of ["file:///tmp/mockup.html", "localhost:3000/settings", "mockup.html"])
+      await expect(call(mockup)).rejects.toThrow("rpc input validation failed");
+    await expect(call(NEXT)).resolves.toMatchObject({ question: { kind: "check" } });
   });
 });
 

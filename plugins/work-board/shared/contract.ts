@@ -59,6 +59,8 @@ export const ISO_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
 
 export const idSchema = z.string().regex(ULID_PATTERN, "must be a ULID");
 const nonBlankStringSchema = z.string().trim().min(1, "must not be blank");
+/** The mockup of a `ui` question: an attachment of the card, or a link the UI Oracle opens itself. */
+const mockupRefSchema = z.union([idSchema, z.url({ protocol: /^https?$/ }).max(2000)], { error: "must be an attachment ID or an http(s) link" });
 export const presetReasoningLevelSchema = nonBlankStringSchema;
 export type PresetReasoningLevel = z.infer<typeof presetReasoningLevelSchema>;
 export const presetServiceTierSchema = nonBlankStringSchema;
@@ -318,6 +320,8 @@ export type TaskQuestion = z.infer<typeof questionSchema> & {
   answerAttachments?: { id: string; fileName: string; mime: string; sizeBytes: number }[];
   /** Oracle's part in this revision, read side only: the session holding the question, or the one whose answer is saved; `audience` marks the UI Oracle. */
   oracle?: { state: "pending" | "assigned" | "answered"; threadId: string; audience?: "ui" };
+  /** The mockup link of this revision, read side only: the card shows it, so the owner can open the page. */
+  mockupUrl?: string;
 };
 export const templateSchema = z
   .object({
@@ -1452,6 +1456,8 @@ export const tasksRpcContract = {
       answerAttachments: z.array(z.object({ id: idSchema, fileName: z.string(), mime: z.string(), sizeBytes: z.number().int().nonnegative() }).strict()).optional(),
       /** Oracle's part in this revision (read side only, never stored or exported): holding the question, or the author of its saved answer. */
       oracle: z.object({ state: z.enum(["pending", "assigned", "answered"]), threadId: z.string(), audience: z.literal("ui").optional() }).strict().optional(),
+      /** The mockup link of this revision (read side only); an attachment mockup is already on the card. */
+      mockupUrl: z.string().optional(),
     })), /** The card's own Oracle session, when the per-card type has one: its chat is opened from the card. */
       oracleThreadId: z.string().optional(), uiOracleThreadId: z.string().optional() }).strict(),
   },
@@ -1503,8 +1509,8 @@ export const tasksRpcContract = {
         }).strict().optional(),
         /** The question is about the interface: it goes to the UI Oracle while that is turned on. */
         ui: z.boolean().optional(),
-        /** The attachment of this card the UI Oracle looks at; its ID names the exact file. */
-        mockup: idSchema.optional(),
+        /** What the UI Oracle looks at: the ID of an attachment of this card names the exact file; a link is stored as written. */
+        mockup: mockupRefSchema.optional(),
       })
       .strict(),
     output: z.object({ question: questionSchema, planWake: planWakeSchema.optional(), warnings: z.array(z.string()).optional() }).strict(),
@@ -1554,7 +1560,7 @@ export const tasksRpcContract = {
         askedByThread: evidenceThreadSchema.optional(),
         authorName: nonBlankStringSchema.default("You"),
         /** The new mockup of a question asked with `ui`; omitted keeps the previous one. */
-        mockup: idSchema.optional(),
+        mockup: mockupRefSchema.optional(),
       })
       .strict(),
     output: z.object({ question: questionSchema, planWake: planWakeSchema.optional(), warnings: z.array(z.string()).optional() }).strict(),

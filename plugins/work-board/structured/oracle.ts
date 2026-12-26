@@ -32,7 +32,7 @@ export class OracleRefusal extends Error {}
 /** The host-attested caller of the answer tool and the card it names. */
 export type OracleCaller = { threadId: string; projectId: string; cardId: string };
 export { isReservedOracleName, ORACLE_ANSWER_SOURCE_LINE, ORACLE_AUTHOR, ORACLE_BINDINGS, oracleAnswerProven, oracleHeldIds, oracleHoldsFor, oracleView } from "../db/oracle-routes";
-import { insertOracleHistory, mockupFile, openOracleHistoryThreads, ORACLE_BINDINGS, settleOracleHistory, uiMark, type OracleHostTimes } from "../db/oracle-routes";
+import { insertOracleHistory, mockupSource, openOracleHistoryThreads, ORACLE_BINDINGS, settleOracleHistory, uiMark, type OracleHostTimes } from "../db/oracle-routes";
 
 /**
  * Per-plugin hooks the structured store registers: a return to the owner refreshes its counts, label and attention, and a session whose
@@ -76,7 +76,7 @@ export function captureOracle(db: Database, question: TaskQuestion): OracleSnaps
   // The permanent type with no session stays silent. A per-card type with no project goes on: its dispatch says why nothing starts.
   if (!binding || (binding.session_type === "permanent" && !binding.thread_id)) return;
   // A removed mockup leaves nothing to look at: the owner answers.
-  if (ui && mark?.attachmentId && !mockupFile(db, card.id, mark.attachmentId)) return;
+  if (ui && mark?.mockup && !mockupSource(db, card.id, mark.mockup)) return;
   const { audience } = binding;
   const snapshot = { trackerId: card.trackerId, taskId: card.id, questionId: question.id, binding };
   if (binding.mode === "autonomous") {

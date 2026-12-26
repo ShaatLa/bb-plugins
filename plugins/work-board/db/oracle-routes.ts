@@ -29,20 +29,31 @@ export function cardOracleThread(db: Database, taskId: string, audience: OracleA
   return db.prepare<[string, string], { thread_id: string }>(`SELECT thread_id FROM ${ORACLE_BINDINGS} WHERE task_id=? AND audience=? AND session_type='card' AND thread_id<>''`).get(taskId, audience)?.thread_id;
 }
 
-/** The marker of a question meant for the UI Oracle, as asked at or before this revision; the mockup is null for a text-only decision. */
-export function uiMark(db: Database, questionId: string, revision: number): { attachmentId: string | null } | undefined {
-  return db.prepare<[string, number], { attachmentId: string | null }>("SELECT attachment_id AS attachmentId FROM ui_questions WHERE question_id=? AND revision<=? ORDER BY revision DESC LIMIT 1").get(questionId, revision);
+/**
+ * The marker of a question meant for the UI Oracle, as asked at or before this revision. The mockup is an attachment ID or an http(s)
+ * link (both in the `attachment_id` column), or null for a text-only decision.
+ */
+export function uiMark(db: Database, questionId: string, revision: number): { mockup: string | null } | undefined {
+  return db.prepare<[string, number], { mockup: string | null }>("SELECT attachment_id AS mockup FROM ui_questions WHERE question_id=? AND revision<=? ORDER BY revision DESC LIMIT 1").get(questionId, revision);
 }
 
-export function saveUiMark(db: Database, questionId: string, revision: number, attachmentId: string | null): void {
-  db.prepare("INSERT INTO ui_questions (question_id, revision, attachment_id) VALUES (?, ?, ?)").run(questionId, revision, attachmentId);
+export function saveUiMark(db: Database, questionId: string, revision: number, mockup: string | null): void {
+  db.prepare("INSERT INTO ui_questions (question_id, revision, attachment_id) VALUES (?, ?, ?)").run(questionId, revision, mockup);
 }
+
+/** An attachment ID is a ULID, so it never starts like a link. */
+export const isMockupLink = (mockup: string): boolean => /^https?:/i.test(mockup);
 
 export type Mockup = { attachmentId: string; fileName: string; mime: string; sizeBytes: number; addedAt: string };
 /** The attachment as a file of this card, on the card itself or on one of its comments; an attachment's content never changes. */
 export function mockupFile(db: Database, taskId: string, attachmentId: string): Mockup | undefined {
   return db.prepare<[string, string], Mockup>(`SELECT a.id AS attachmentId, a.file_name AS fileName, a.mime, a.size_bytes AS sizeBytes, a.created_at AS addedAt
     FROM attachments a LEFT JOIN comments c ON c.id=a.comment_id WHERE a.id=? AND COALESCE(a.task_id, c.task_id)=?`).get(attachmentId, taskId);
+}
+
+/** What the UI Oracle is given to look at. Work Board never opens a link, so only a file can be missing. */
+export function mockupSource(db: Database, taskId: string, mockup: string): Mockup | { url: string } | undefined {
+  return isMockupLink(mockup) ? { url: mockup } : mockupFile(db, taskId, mockup);
 }
 
 /** When the host says a session began and ended, in epoch milliseconds. */

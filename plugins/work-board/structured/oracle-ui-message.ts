@@ -1,4 +1,4 @@
-import { mockupFile, uiMark } from "../db/oracle-routes";
+import { isMockupLink, mockupSource, uiMark } from "../db/oracle-routes";
 import { questionSchema, type TaskQuestion } from "../shared/contract";
 import { ORACLE_ANSWER_TOOL, ORACLE_HEADER } from "./oracle-batch";
 
@@ -7,7 +7,9 @@ import { ORACLE_ANSWER_TOOL, ORACLE_HEADER } from "./oracle-batch";
  * unchanged.
  */
 export const UI_ORACLE_PREFIX = `${ORACLE_HEADER}[work-board:ui-oracle-question:v1]\n`;
-export const UI_ORACLE_ANSWER_INSTRUCTIONS = `Open the mockup with \`bb work-board attachment get <mockup.attachmentId> --out <path>\`. Then call ${ORACLE_ANSWER_TOOL} with cardId, questionId and revision from this message. For a check, give exactly one option ID in selectedOptionIds; a Reject needs your remarks in answerText. For a decision, supply selectedOptionIds using the option IDs shown, answerText, or both for a multiple-choice question. If you cannot open the mockup or data is missing, supply cannotDecide: true instead; that is not a rejection. To revise your own answer, use the revision returned by the tool. If the tool rejects the request, stop and read its error. Do not retry an old revision.`;
+const answerInstructions = (open: string) => `${open} Then call ${ORACLE_ANSWER_TOOL} with cardId, questionId and revision from this message. For a check, give exactly one option ID in selectedOptionIds; a Reject needs your remarks in answerText. For a decision, supply selectedOptionIds using the option IDs shown, answerText, or both for a multiple-choice question. If you cannot open the mockup or data is missing, supply cannotDecide: true instead; that is not a rejection. To revise your own answer, use the revision returned by the tool. If the tool rejects the request, stop and read its error. Do not retry an old revision.`;
+export const UI_ORACLE_ANSWER_INSTRUCTIONS = answerInstructions("Open the mockup with `bb work-board attachment get <mockup.attachmentId> --out <path>`.");
+export const UI_ORACLE_LINK_ANSWER_INSTRUCTIONS = answerInstructions("Open the mockup at mockup.url yourself; a server that is off or a page that asks to sign in means you cannot open it.");
 
 type Database = Parameters<typeof uiMark>[0];
 type Card = { id: string; key: string; title: string };
@@ -22,22 +24,24 @@ function previousRound(db: Database, question: TaskQuestion) {
   }
   if (!round) return null;
   const { selectedOptionIds, options } = round;
+  const mockup = uiMark(db, source.id, round.revision)?.mockup ?? null;
   return {
     questionId: source.id, revision: round.revision,
     answer: options.filter(option => selectedOptionIds.includes(option.id)).map(option => option.label).join("; "),
     remarks: round.answerText ?? null, answeredBy: round.answeredBy,
-    mockupAttachmentId: uiMark(db, source.id, round.revision)?.attachmentId ?? null,
+    ...(mockup && isMockupLink(mockup) ? { mockupAttachmentId: null, mockupUrl: mockup } : { mockupAttachmentId: mockup }),
   };
 }
 
 export function uiOracleText(db: Database, card: Card, question: TaskQuestion, mode: "test" | "autonomous"): string {
-  const attachmentId = uiMark(db, question.id, question.revision)?.attachmentId;
+  const ref = uiMark(db, question.id, question.revision)?.mockup;
+  const mockup = (ref && mockupSource(db, card.id, ref)) || null;
   return UI_ORACLE_PREFIX + JSON.stringify({
     cardId: card.id, cardKey: card.key, cardTitle: card.title, questionId: question.id, revision: question.revision, askedByThread: question.askedByThread ?? null, mode,
     kind: question.kind ?? "decision", prompt: question.prompt, steps: question.steps, selectionMode: question.mode, allowOther: question.allowOther,
     options: question.options.map(o => ({ id: o.id, label: o.label, recommended: o.recommended ?? false })),
-    mockup: (attachmentId && mockupFile(db, card.id, attachmentId)) || null,
+    mockup,
     previous: previousRound(db, question),
-    answerInstructions: mode === "autonomous" ? UI_ORACLE_ANSWER_INSTRUCTIONS : null,
+    answerInstructions: mode !== "autonomous" ? null : mockup && "url" in mockup ? UI_ORACLE_LINK_ANSWER_INSTRUCTIONS : UI_ORACLE_ANSWER_INSTRUCTIONS,
   });
 }

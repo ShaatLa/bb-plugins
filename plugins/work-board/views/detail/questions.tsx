@@ -16,6 +16,8 @@ import type { PlanIterationDecision, QuestionLinkedTask, TaskQuestion } from "..
 import { taskHref } from "../../shared/task-link";
 import { errorMessage } from "../../shared/errors";
 import { LinkedText } from "../../components/linked-text";
+import { BbLink } from "../../components/bb-link";
+import { useMarkdownLinkClick } from "../../components/markdown-links";
 import { clearAnswerDraft, readAnswerDraft, readAnswerFiles, sweepAnswerDrafts, writeAnswerDraft, writeAnswerFiles } from "./answer-draft";
 
 import { uploadAttachment, Lightbox } from "./attachments";
@@ -346,6 +348,7 @@ function QuestionAnswer({
     answerText === question.answerText;
   // Oracle's saved answer can be kept as it is and taken over: the same choice is saved again under the owner's name.
   const takeover = isOracleName(question.answeredBy);
+  const openLink = useMarkdownLinkClick();
   return (
     <div className="space-y-2 rounded-md border border-border p-3">
     {replacement}
@@ -357,6 +360,11 @@ function QuestionAnswer({
       <div data-question-prompt="" className="max-w-full text-sm font-medium break-words">
         <LinkedText text={question.prompt} /> <span className="text-xs text-muted-foreground">{question.kind === "check" ? "Check" : "Decision"}</span>
       </div>
+      {question.mockupUrl ? (
+        <p className="text-sm [overflow-wrap:anywhere]">
+          Mockup: <BbLink href={question.mockupUrl} onClickCapture={openLink} onAuxClickCapture={openLink} target="_blank" rel="noopener" className="text-primary underline underline-offset-2">{question.mockupUrl}</BbLink>
+        </p>
+      ) : null}
       {question.steps.length ? (
         <ol aria-label="How to check" className="list-decimal space-y-1 pl-6 text-sm">
           {question.steps.map((step, index) => <li key={index} className="break-words"><LinkedText text={step} /></li>)}

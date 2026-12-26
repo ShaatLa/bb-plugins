@@ -19,7 +19,7 @@ import { endPauses } from "../pause/store";
 import { planningOn } from "../shared/project-settings";
 import { defaultTaskThreadId, deliverCommentToLatestAgent, notifyThread } from "../steer";
 import { answeredRoute, bindOracleHooks, captureOracle, dispatchOracle, isReservedOracleName, liveRoute, ORACLE_ANSWER_SOURCE_LINE, ORACLE_AUTHOR, ORACLE_BINDINGS, oracleAnswerProven, oracleHeldIds, oracleView, OracleRefusal, rebuildSnapshot, recoverOracle, releaseQuestionRoutes, type OracleCaller, type OracleSnapshot } from "./oracle";
-import { cardOracleThread, mockupFile, saveUiMark, uiMark } from "../db/oracle-routes";
+import { cardOracleThread, isMockupLink, mockupSource, saveUiMark, uiMark } from "../db/oracle-routes";
 import { isOracleName, ORACLE_NAMES, type OracleAudience } from "../shared/oracle";
 import { checkOutbox } from "./check-outbox";
 import { errorMessage } from "../shared/errors";
@@ -231,9 +231,10 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
     const task = other && other.task_id !== question.taskId ? store.tasks.getTask(other.task_id) : undefined;
     return task ? { taskId: task.id, key: task.key, archived: Boolean(task.archivedAt) } : undefined;
   };
-  const assertMockup = (taskId: string, attachmentId: string) => {
-    if (!mockupFile(db, taskId, attachmentId))
-      throw new Error(`Attachment ${attachmentId} is not on ${taskKey(taskId)}; --mockup names a file attached to this card or to one of its comments.`);
+  const assertMockup = (taskId: string, mockup: string) => {
+    assertNoSecretsInValue(mockup, "mockup");
+    if (!mockupSource(db, taskId, mockup))
+      throw new Error(`Attachment ${mockup} is not on ${taskKey(taskId)}; --mockup names a file attached to this card or to one of its comments, or an http(s) link.`);
   };
   const listQuestions = (taskId: string): TaskQuestion[] =>
     db
@@ -699,7 +700,8 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
       const supersedesTask = linkedTask(question, question.supersedes);
       const supersededByTask = linkedTask(question, question.supersededBy);
       const oracle = oracleView(db, question);
-      return { ...question, ...(supersedesTask ? { supersedesTask } : {}), ...(supersededByTask ? { supersededByTask } : {}), ...(oracle ? { oracle } : {}), answerCommentId: commentId,
+      const mockup = uiMark(db, question.id, question.revision)?.mockup;
+      return { ...question, ...(mockup && isMockupLink(mockup) ? { mockupUrl: mockup } : {}), ...(supersedesTask ? { supersedesTask } : {}), ...(supersededByTask ? { supersededByTask } : {}), ...(oracle ? { oracle } : {}), answerCommentId: commentId,
         answerAttachments: commentId ? store.tasks.listAttachmentsForComment(commentId).map(({ id, fileName, mime, sizeBytes }) => ({ id, fileName, mime, sizeBytes })) : [] };
     }) }; },
     questionCounts: ({ taskIds }) => ({
@@ -724,7 +726,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
         throw new Error("--supersedes replaces an owner check, so the new question must be --kind check; ask a decision without --supersedes.");
       if (input.mockup && !input.ui) throw new Error("--mockup requires --ui");
       if (input.ui && input.kind === "check" && !input.mockup)
-        throw new Error("A --ui check needs --mockup ATTACHMENT_ID, the file the UI Oracle looks at. Acceptance of the installed product stays with the owner: ask it without --ui.");
+        throw new Error("A --ui check needs --mockup ATTACHMENT_ID or an http(s) link, what the UI Oracle looks at. Acceptance of the installed product stays with the owner: ask it without --ui.");
       if (input.mockup) assertMockup(input.taskId, input.mockup);
       const now = new Date().toISOString();
       const question = questionSchema.parse({
@@ -756,7 +758,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
         throw new Error(`Question ${input.supersedes.questionId} is not on ${taskKey(input.taskId)}; --supersedes names a check on the same card (see \`bb work-board question list ${taskKey(input.taskId)}\`).`);
       const warnings: string[] = [];
       if (input.supersedes && !input.ui && predecessor && uiMark(db, predecessor.id, predecessor.revision))
-        warnings.push(`Check ${predecessor.id} was asked with --ui; this one goes to the owner. To send it to the UI Oracle, pass --ui --mockup ATTACHMENT_ID.`);
+        warnings.push(`Check ${predecessor.id} was asked with --ui; this one goes to the owner. To send it to the UI Oracle, pass --ui --mockup ATTACHMENT_ID or an http(s) link.`);
       let sourceTaskId: string | undefined;
       let oracleSnapshot: OracleSnapshot | undefined;
       const wake = store.transaction(() => {
@@ -861,7 +863,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
           if (!mark) throw new Error("--mockup applies to a question asked with --ui; ask a new question with --ui --mockup");
           assertMockup(current.taskId, input.mockup);
         }
-        const newMockup = input.mockup !== undefined && input.mockup !== mark?.attachmentId;
+        const newMockup = input.mockup !== undefined && input.mockup !== mark?.mockup;
         if (unchanged && !input.reopen && !newMockup) return current;
         if (current.answeredBy && !input.reopen)
           throw new Error(
@@ -893,9 +895,9 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
         ).run(JSON.stringify(next), next.id);
         outbox.dropUnsent(next.id);
         if (mark) {
-          const mockup = input.mockup ?? mark.attachmentId;
+          const mockup = input.mockup ?? mark.mockup;
           saveUiMark(db, next.id, next.revision, mockup);
-          if (mockup && !mockupFile(db, next.taskId, mockup)) warnings.push(`The mockup ${mockup} is no longer on ${taskKey(next.taskId)}, so this question stays with the owner. To send it to the UI Oracle, pass --mockup ATTACHMENT_ID.`);
+          if (mockup && !mockupSource(db, next.taskId, mockup)) warnings.push(`The mockup ${mockup} is no longer on ${taskKey(next.taskId)}, so this question stays with the owner. To send it to the UI Oracle, pass --mockup ATTACHMENT_ID or an http(s) link.`);
         }
         // A new revision ends the earlier assignment; it is assigned again from scratch when the mode and binding allow.
         releaseQuestionRoutes(db, next.id, "reissued");
