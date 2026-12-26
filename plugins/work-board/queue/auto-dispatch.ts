@@ -21,10 +21,11 @@ import { AUTO_UNASSIGNED_RETRY_MS, autoCardBlock, hasCurrentLead, unassignedCand
 import { prepareUnassignedBuilderArgs, resolveAutoPlacement, verifyAutoManager } from "./auto-unassigned";
 import { invalidateHostCapacity } from "./capacity";
 import { AutoSelectionChanged, UNREAD_CLEARS, startQueuedCard, type AutoStart } from "./executor-start";
+import { cardWait, parkedLead, readLeadRest, returnedParked } from "./parked-lead";
 import { leadDeliveryHeld, unsettledQueueDelivery } from "./queue-starts";
 import { inspectStartEligibility } from "./start-eligibility";
 import { recordHeld } from "./start-queue";
-import { currentStay, managerOf, projectRows, START_QUEUE } from "./store";
+import { currentStay, managerOf, projectRows, renewStay, START_QUEUE } from "./store";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 type Host = { facts: WorkFacts; verified: boolean };
@@ -96,10 +97,12 @@ async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: 
   if (!autoDispatchEnabled(db, projectId)) return "none";
   const ranked = projectRows(db, projectId);
   if (!ranked.length) return "none";
-  const revision = queueRevision(db, projectId);
   // Each lead's front card is its first by stored rank; the pass then takes the rows in dispatch order.
   const fronts = new Map<string, string>();
   for (const row of ranked) if (!fronts.has(row.thread_id)) fronts.set(row.thread_id, row.task_id);
+  // Before the pass reads the stays.
+  if (probeLimit === undefined) for (const taskId of fronts.values()) if (returnedParked(db, taskId)) renewStay(db, taskId, "returned to backlog");
+  const revision = queueRevision(db, projectId);
   const rows = dispatchOrder(db, projectId, ranked, (row) => row.task_id);
   const before: Seen[] = rows.map((row) => ({ taskId: row.task_id, threadId: row.thread_id, stay: currentStay(db, row.task_id)?.stay ?? null }));
   const limit = probeLimit ?? getLimit(db, projectId).limit;
@@ -187,6 +190,11 @@ async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: 
     const state = leadState(db, projectId, row.thread_id, row.task_id, host);
     if (state === "unproven") return limit === null && !host.verified ? { kind: "skip", why: "lead-unproven", valid: always, unready: true } : { kind: "stop", unready: true };
     if (state !== "free") return { kind: "skip", why: "lead-busy", valid: always, unready: true };
+    if (parkedLead(db, row.task_id) === row.thread_id) {
+      const rest = await readLeadRest(bb, row.task_id, row.thread_id);
+      const wait = rest.wait ?? cardWait(host.facts, row.task_id);
+      if (wait) return { kind: "skip", why: wait, valid: rest.valid, unready: true };
+    }
     return { kind: "lead", proof };
   };
 

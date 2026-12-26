@@ -290,8 +290,8 @@ describe("a returning card takes the free slot before the queue", () => {
     await resume(f, a.id);
     done(f, h.id);
     const key = f.store.tasks.getTask(a.id)!.key;
-    const expected = { reason: "project_limit", detail: expect.stringContaining(`held for returning ${key} (pending resume)`) };
-    const surfaces = async () => {
+    const surfaces = async (line: string) => {
+      const expected = { reason: "project_limit", detail: expect.stringContaining(`${line} ${key} (pending resume)`) };
       for (const auto of [true, false]) {
         f.auto(auto);
         expect((await executorQueueWaiting(f.bb, f.tracker.id, f.store)).get(forLead.id)).toMatchObject(expected);
@@ -299,12 +299,12 @@ describe("a returning card takes the free slot before the queue", () => {
       }
       expect((await f.call("listTaskCardMeta", { taskIds: [forLead.id] })).metadata[0].queue.waiting).toMatchObject(expected);
     };
-    await surfaces();
+    await surfaces("held for returning");
     f.auto(false);
     await f.dispatch();
     expect(isPaused(f, a.id)).toBe(false);
     expect(recorded(f)).toEqual([{ task_id: a.id, kind: "pending resume" }]);
-    await surfaces();
+    await surfaces("a slot is taken by returned");
     // In remind mode nothing is told it can start while the slot belongs to the returning card.
     f.auto(false);
     await sweepStartQueues(f.bb, () => undefined, Date.now, f.store);
@@ -325,6 +325,23 @@ describe("a returning card takes the free slot before the queue", () => {
     const card = await queued(f);
     f.auto(true);
     expect((await executorQueueWaiting(f.bb, f.tracker.id, f.store)).get(card.id)!.detail).toMatch(/held for returning \S+ \(pending resume\) \+1/);
+  });
+
+  it("says a slot is held for an urgent start that has claimed it, and names the returned card beside it", async () => {
+    const f = autoFixture();
+    const a = active(f, "A", LEAD_A);
+    pause(f, a.id, MINUTE);
+    f.limit(1);
+    const card = await queued(f);
+    later(2 * MINUTE);
+    await f.dispatch();
+    f.hosts.set(LEAD_C, { parent: null });
+    const urgent = await queued(f, "Urgent", LEAD_C);
+    f.db.prepare("UPDATE tasks SET priority='urgent' WHERE id=?").run(urgent.id);
+    f.limit(2);
+    f.auto(true);
+    const line = await waitingLine(f, card.id);
+    expect(line).toContain(`held for urgent start ${keyOf(f, urgent.id)}; a slot is taken by returned ${keyOf(f, a.id)} (expired pause)`);
   });
 
   it("an automatic send that was chosen before the return became ready is refused at its claim", async () => {
@@ -378,7 +395,7 @@ describe("cleared signals and owner questions", () => {
     await f.dispatch();
     expect(isPaused(f, a.id)).toBe(false);
     const card = await queued(f);
-    expect(await waitingLine(f, card.id)).toContain(`held for returning ${keyOf(f, a.id)} (cleared signal)`);
+    expect(await waitingLine(f, card.id)).toContain(`a slot is taken by returned ${keyOf(f, a.id)} (cleared signal)`);
   });
 });
 
@@ -503,18 +520,18 @@ describe("a lead message held at a full limit waits behind earlier returns and j
     expect(request(f, a.id)).toBeDefined();
     expect(isPaused(f, a.id)).toBe(true);
     done(f, h.id);
-    const expected = { reason: "project_limit", detail: expect.stringContaining(`held for returning ${keyOf(f, a.id)} (pending resume)`) };
-    const shown = async () => {
+    const shown = async (line: string) => {
+      const expected = { reason: "project_limit", detail: expect.stringContaining(`${line} ${keyOf(f, a.id)} (pending resume)`) };
       expect((await executorQueueWaiting(f.bb, f.tracker.id, f.store)).get(card.id)).toMatchObject(expected);
       expect((await f.call("listTaskCardMeta", { taskIds: [card.id] })).metadata[0].queue.waiting).toMatchObject(expected);
     };
-    await shown();
+    await shown("held for returning");
     f.auto(true);
     // The held message is not delivered: the queue's own pass brings the card back.
     await f.dispatch();
     expect(isPaused(f, a.id)).toBe(false);
     expect(f.sentTo(LEAD_B)).toBe(0);
-    await shown();
+    await shown("a slot is taken by returned");
     expect(audit(f).filter((row) => row.path === "resume").map((row) => row.outcome)).toEqual(["resumed"]);
   });
 
@@ -644,7 +661,7 @@ describe("the queue names a returned card only while that return holds its slot"
 
   it.each(["the queue's pass", "the pause sweep"] as const)("after %s ended the expired pause", async (by) => {
     const { f, a, card } = await returned(by);
-    expect(await waitingLine(f, card.id)).toContain(`held for returning ${keyOf(f, a.id)} (expired pause)`);
+    expect(await waitingLine(f, card.id)).toContain(`a slot is taken by returned ${keyOf(f, a.id)} (expired pause)`);
   });
 
   it("on a card reminded before the return took the slot", async () => {
@@ -657,7 +674,7 @@ describe("the queue names a returned card only while that return holds its slot"
     expect(f.db.prepare("SELECT 1 FROM task_start_reminders").all()).toHaveLength(1);
     later(2 * MINUTE);
     await f.dispatch();
-    expect(await waitingLine(f, card.id)).toContain(`held for returning ${keyOf(f, a.id)} (expired pause)`);
+    expect(await waitingLine(f, card.id)).toContain(`a slot is taken by returned ${keyOf(f, a.id)} (expired pause)`);
   });
 
   it("not for a card that came back into a free slot without waiting", async () => {

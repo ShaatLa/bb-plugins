@@ -1,6 +1,7 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { isLiveExecutorThread, resolveCardExecutor } from "../notices/card-executor";
 import { isClosedStatus } from "../shared/workflow-policy";
+import { parkedLead } from "./parked-lead";
 import { currentStay, leaveQueue, rowOf, START_QUEUE, zoneOf } from "./store";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
@@ -23,12 +24,14 @@ export async function inspectStartEligibility(bb: BbPluginApi, taskId: string): 
   const cause = departure(initial);
   if (cause) return { kind: "started", cause, current: () => departure(task.get(taskId)) === cause };
   const executor = initial?.has_links ? await resolveCardExecutor(bb, taskId, { liveOnly: true }) : undefined;
+  // The lead a parked card is queued for sits attached to it: that alone does not start it.
+  const lead = executor?.kind === "executor" && parkedLead(db, taskId) === executor.thread.id ? executor.thread.id : null;
   const current = () => {
     const row = task.get(taskId);
-    return departure(row) === null && (executor ? executor.kind !== "unknown" && executor.current() : !row?.has_links);
+    return departure(row) === null && (executor ? executor.kind !== "unknown" && executor.current() : !row?.has_links) && (!lead || parkedLead(db, taskId) === lead);
   };
   if (!current()) return { kind: "unknown" };
-  if (executor?.kind === "executor") return { kind: "started", cause: "started", current };
+  if (executor?.kind === "executor" && !lead) return { kind: "started", cause: "started", current };
 
   // Spawn Gate or core can return a thread id before Work Board finishes attaching it.
   // A live launch awaiting attachment suppresses another ready/start verdict, without ending this stay.

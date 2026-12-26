@@ -255,6 +255,10 @@ export function activityService(bb: BbPluginApi, store: TasksApiStore) {
       advanceFocusRevision(bb, threadId);
       invalidate(threadId);
     },
+    /** Drops the shared reads of these threads, so the next sample asks the host again. */
+    forget(threadIds: readonly string[]): void {
+      for (const threadId of threadIds) invalidate(threadId);
+    },
     queued(taskId: string, threadId: string, queueId: string): void {
       db.prepare("INSERT OR IGNORE INTO task_activity_queue(thread_id, queue_id, task_id) VALUES (?, ?, ?)").run(threadId, queueId, taskId);
       // A queue sample taken before this row existed must not be used to delete it.

@@ -13,6 +13,7 @@ import { canTakePlace } from "../shared/queue-place";
 import { leadReachability, leadState } from "./auto-dispatch";
 import { readWorkFacts } from "../active-limit/occupancy";
 import { inspectStartEligibility } from "./start-eligibility";
+import { PARKED_WAIT_TEXT, cardWait, parkedLead, readLeadRest } from "./parked-lead";
 import { listProjectQueue, listQueue, queueAdd, queueMove, queueRemove, setQueueMode, type ProjectQueue, type QueueResult } from "./store";
 
 type Names = "queueList" | "projectQueueList" | "queueAdd" | "queueMove" | "queueRemove" | "updateQueueMode" | "queueIdleReport" | "workingNotStartedReport";
@@ -59,7 +60,11 @@ export function queueHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<Plugi
         if (auto && host && entry.threadId && !waiting?.cap && (!waiting || waiting.reason === "auto_start" || waiting.reason === "ready" || waiting.reason === "project_limit")) {
           const reachable = await leadReachability(bb, entry.threadId);
           const state = reachable === "yes" ? leadState(db, projectId, entry.threadId, entry.taskId, host) : null;
-          const detail = reachable === "no" ? "the lead is unavailable" : reachable === "unknown" ? "the lead's availability could not be verified" : state === "busy" ? "the lead is busy" : state === "unproven" ? "the lead's occupancy could not be verified" : null;
+          let detail = reachable === "no" ? "the lead is unavailable" : reachable === "unknown" ? "the lead's availability could not be verified" : state === "busy" ? "the lead is busy" : state === "unproven" ? "the lead's occupancy could not be verified" : null;
+          if (!detail && parkedLead(db, entry.taskId) === entry.threadId) {
+            const wait = (await readLeadRest(bb, entry.taskId, entry.threadId)).wait ?? cardWait(host.facts, entry.taskId);
+            if (wait) detail = PARKED_WAIT_TEXT[wait];
+          }
           if (detail) waiting = { reason: "auto_skipped", detail };
         }
         return waiting ? { ...entry, waiting } : entry;

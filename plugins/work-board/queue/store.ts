@@ -123,6 +123,12 @@ export function currentStay(db: Database, taskId: string): { stay: string; threa
   return add ? { stay: add.change_id, threadId: row.thread_id } : undefined;
 }
 
+/** The queued card starts a new stay at the same rank, as if it left its queue and came back. */
+export function renewStay(db: Database, taskId: string, cause: string): void {
+  const row = rowOf(db, taskId);
+  if (row) logRow(db, { changeId: randomUUID(), at: nowIso(), projectId: row.project_id, actor: "Work Board" }, row.thread_id, taskId, "add", cause, row.position, row.position);
+}
+
 /** How many times the card's status changed, so a card moved and moved back still counts as moved. */
 export const statusRevision = (db: Database, taskId: string): number =>
   db.prepare<[string], { revision: number }>("SELECT revision FROM task_status_revisions WHERE task_id=?").get(taskId)?.revision ?? 0;

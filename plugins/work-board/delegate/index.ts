@@ -614,6 +614,8 @@ export function moveToInProgress(tasks: TasksStore, taskId: string, cause: strin
 export type DeliveryAnswer = { delivery?: string; queuedMessage?: { id: string } };
 /** What a caller of `delegateToExistingThread` can observe of the send: an error before `beforeSend` proves nothing was sent, one after `afterSend` that it was. */
 export interface ExistingThreadHooks {
+  /** Awaited once the slot is reserved, for the host reads `beforeSend` judges; a throw releases the reservation and sends nothing. */
+  prepareSend?(): Promise<void>;
   beforeSend?(): void;
   afterSend?(delivery: DeliveryAnswer): void;
   /** The queue attempt that is making this very send: the one delivery the same-card fence does not count against it. */
@@ -670,7 +672,7 @@ export async function delegateToExistingThread(
   });
   const reservation = await reserveSlot(bb, store, { taskId: task.id, path: "existing thread", actor: "rpc", threadId: thread.id, exceptQueueStart: hooks.queueStartId });
   // A refusal here (the caller's last check) leaves nothing sent and no reservation behind.
-  try { hooks.beforeSend?.(); } catch (error) { settle(bb.storage.database(), reservation, "released"); throw error; }
+  try { if (hooks.prepareSend) await hooks.prepareSend(); hooks.beforeSend?.(); } catch (error) { settle(bb.storage.database(), reservation, "released"); throw error; }
   // Read with nothing awaited before the send: what this start may still move when it settles.
   const launch = hooks.launch ?? queuedLaunch(bb.storage.database(), task.id, thread.id);
   const delivery = await bb.sdk.threads.send({

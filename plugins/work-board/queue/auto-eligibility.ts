@@ -5,6 +5,7 @@ import { OWNER_QUESTION, UNANSWERED_QUESTION } from "../db/waiting-on-owner";
 import { nextStep, pipelineRun } from "../pipeline/state";
 import { CRITICAL_WAITING } from "../triage/store";
 import { activeStart, cardFacts, latestAutoUnassignedForStay, needsCardEdit, unfinishedPredecessors } from "../schedule/store";
+import { returnedParked } from "./parked-lead";
 import { unsettledQueueDelivery } from "./queue-starts";
 import { currentStay, queuePhase, zoneOf } from "./store";
 import { livePauseSql } from "../pause/live";
@@ -107,8 +108,9 @@ export function unassignedHeadHold(db: Database, taskId: string, stay: string | 
 /**
  * Why a card may not be started automatically right now, from Work Board's own records; null when nothing holds it back. Every check here is one the manual Start makes (queue phase, closure,
  * blockers, an unresolved or already sent start) plus the two an automatic start adds: an applied pause and an open owner question.
+ * `renewable` looks past the send of a stay the dispatcher is about to renew, for the line of the freed slots, which is read before it does.
  */
-export function autoCardBlock(db: Database, taskId: string, options: { nowMs?: number } = {}): string | null {
+export function autoCardBlock(db: Database, taskId: string, options: { nowMs?: number; renewable?: boolean } = {}): string | null {
   const nowMs = options.nowMs ?? Date.now();
   const card = cardFacts(db, taskId);
   if (!card) return "the card does not exist";
@@ -121,9 +123,9 @@ export function autoCardBlock(db: Database, taskId: string, options: { nowMs?: n
   if (unsettledQueueDelivery(db, taskId)) return "a start of the card to a session is not settled";
   const stay = currentStay(db, taskId)?.stay;
   // A send of this very stay that definitely failed before anything was delivered is not tried again at once: it is tried again after a pause or in a new stay.
-  const failed = stay ? db.prepare<[string, string], { updated_at: string }>("SELECT updated_at FROM queue_starts WHERE task_id=? AND stay=? AND origin='auto' AND state='failed' ORDER BY created_at DESC, rowid DESC LIMIT 1").get(taskId, stay) : undefined;
-  if (failed && Date.parse(failed.updated_at) > nowMs - AUTO_RETRY_MS) return "the last automatic send of this stay failed; it is tried again after a pause";
-  if (stay && db.prepare<[string, string], { one: number }>("SELECT 1 AS one FROM queue_starts WHERE task_id=? AND stay=? AND state='sent'").get(taskId, stay)) return "the card was already started in this stay";
+  const failed = stay ? db.prepare<[string, string], { updated_at: string; error: string | null }>("SELECT updated_at, error FROM queue_starts WHERE task_id=? AND stay=? AND origin='auto' AND state='failed' ORDER BY created_at DESC, rowid DESC LIMIT 1").get(taskId, stay) : undefined;
+  if (failed && Date.parse(failed.updated_at) > nowMs - AUTO_RETRY_MS) return `the last automatic send of this stay failed${failed.error ? ` (${failed.error})` : ""}; it is tried again after a pause`;
+  if (stay && db.prepare<[string, string], { one: number }>("SELECT 1 AS one FROM queue_starts WHERE task_id=? AND stay=? AND state='sent'").get(taskId, stay) && !(options.renewable && returnedParked(db, taskId))) return "the card was already started in this stay";
   if (db.prepare<[string, string], { one: number }>(`SELECT 1 AS one FROM task_pauses x WHERE x.task_id=? AND x.applied=1 AND x.signal<>'held' AND ${livePauseSql("x")} LIMIT 1`).get(taskId, new Date(nowMs).toISOString())) return "the card is paused";
   if (db.prepare<[string], { one: number }>(`SELECT 1 AS one FROM tasks t WHERE t.id=? AND (EXISTS (SELECT 1 FROM task_questions q WHERE q.task_id=t.id AND ${OWNER_QUESTION}) OR ${CRITICAL_WAITING})`).get(taskId)) return "the card waits for an owner decision";
   // Pending but not the owner's: Oracle holds the open decision, and the start still waits for it.

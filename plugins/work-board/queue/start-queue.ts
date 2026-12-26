@@ -342,6 +342,14 @@ export async function executorQueueWaiting(bb: BbPluginApi, projectId: string, s
     if (!head) continue;
     if (autoDispatchEnabled(db, projectId) && store) {
       const block = autoCardBlock(db, head.taskId);
+      if (!block) {
+        // The card's own reason comes before the limit: the dispatcher would not send it even with a free slot.
+        const proof = await inspectStartEligibility(bb, head.taskId);
+        if (proof.kind !== "waiting") {
+          result.set(head.taskId, { reason: "auto_skipped", detail: `not started automatically: ${proof.kind === "started" ? "a session attached to the card already counts as its executor" : "the sessions attached to the card could not be verified"}` });
+          continue;
+        }
+      }
       const limited = block ? null : projectHold(db, head.taskId, host.facts, host.verified, options.atLimit);
       if (limited) result.set(head.taskId, limitWaiting(limited));
       else if (!block) result.set(head.taskId, { reason: "auto_start", detail: "starts automatically when a slot is free and the lead has no other active card" });

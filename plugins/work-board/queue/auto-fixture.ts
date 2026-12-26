@@ -40,6 +40,12 @@ export function autoFixture() {
   registerActiveCardGate(f.bb, f.store);
   const hosts = new Map<string, Host>([[MANAGER, { parent: null }], [LEAD_A, { parent: null }], [LEAD_B, { parent: null }], ["thr_setter", { parent: null }]]);
   const reads: string[] = [];
+  /** Called as each thread read begins, so a test can change the host or the card between two of Work Board's own reads. */
+  const hooks: { onRead?: (threadId: string) => void } = {};
+  const statusOf = (host: Host | undefined) => {
+    const status = host?.status ?? "idle";
+    return { status: status as never, ...(status === "active" ? { runtime: { displayStatus: "active" } } : {}) };
+  };
   /** Holds one read of a thread (after `skip` earlier reads of it) until released, so a test can change the queue during a start's own await. */
   const holdRead = { threadId: "", skip: 0, taken: false, release: () => undefined as void, promise: undefined as Promise<void> | undefined };
   const holdNextRead = (threadId: string, skip = 0) => {
@@ -49,18 +55,18 @@ export function autoFixture() {
   };
   f.harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => {
     reads.push(threadId);
+    hooks.onRead?.(threadId);
     // The answer is the host's state when the read began: a read held up and overtaken by a later change still returns the older snapshot.
-    const snapshot = hosts.get(threadId);
+    const host = hosts.get(threadId);
     if (holdRead.promise && threadId === holdRead.threadId) {
       if (holdRead.skip > 0) holdRead.skip--;
       else { holdRead.taken = true; const wait = holdRead.promise; holdRead.promise = undefined; await wait; }
     }
-    const host = snapshot;
     if (host?.fail) throw new Error("host unavailable");
     if (!host || host.missing) throw rpcError("thread_not_found", "no such thread");
-    return makeThreadResponse({ id: threadId, projectId: host.project ?? BB_PROJECT, parentThreadId: host.parent === undefined ? MANAGER : host.parent, status: (host.status ?? "idle") as never, ...(host.archived ? { archivedAt: 1 } : {}), ...(host.deleted ? { deletedAt: 1 } : {}) } as never);
+    return makeThreadResponse({ id: threadId, projectId: host.project ?? BB_PROJECT, parentThreadId: host.parent === undefined ? MANAGER : host.parent, ...statusOf(host), ...(host.archived ? { archivedAt: 1 } : {}), ...(host.deleted ? { deletedAt: 1 } : {}) } as never);
   });
-  f.harness.sdk.stub("threads.list", async ({ threadIds }: { threadIds?: string[] }) => (threadIds ?? []).map((id) => makeThreadResponse({ id, status: "idle" } as never)));
+  f.harness.sdk.stub("threads.list", async ({ threadIds }: { threadIds?: string[] }) => (threadIds ?? []).map((id) => makeThreadResponse({ id, parentThreadId: hosts.get(id)?.parent, ...statusOf(hosts.get(id)) } as never)));
   f.harness.sdk.stub("threads.update", async ({ threadId, parentThreadId }: { threadId: string; parentThreadId?: string | null }) => {
     hosts.set(threadId, { ...hosts.get(threadId), parent: parentThreadId });
     return makeThreadResponse({ id: threadId, parentThreadId } as never);
@@ -90,6 +96,6 @@ export function autoFixture() {
     f.db.prepare("UPDATE task_threads SET role='lead' WHERE task_id=? AND thread_id=?").run(task.id, thread);
     return task;
   };
-  return { ...f, hosts, reads, holdNextRead, gateCall, reserve, limit, auto, addLead, addLeadless, dispatch, sweep, sentTo, sendBodies, status, launches, queued, starts, active };
+  return { ...f, hosts, reads, hooks, holdNextRead, gateCall, reserve, limit, auto, addLead, addLeadless, dispatch, sweep, sentTo, sendBodies, status, launches, queued, starts, active };
 }
 export type AutoFixture = ReturnType<typeof autoFixture>;

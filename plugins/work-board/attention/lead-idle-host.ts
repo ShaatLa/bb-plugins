@@ -73,7 +73,7 @@ const gone = (thread: Pick<ListedThread, "archivedAt" | "deletedAt" | "originKin
 
 const resting = (status: string) => status === "idle" || status === "error";
 /** Whether the session is running or about to run; undefined when the host did not say. */
-export function busy(thread: ListedThread): boolean | undefined {
+export function busy(thread: Pick<ListedThread, "status" | "runtime">): boolean | undefined {
   const display = thread.runtime?.displayStatus;
   if (!thread.status || !display) return undefined;
   return !resting(thread.status) || !resting(display);

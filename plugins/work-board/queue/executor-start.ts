@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { ProjectLimitRefusal, admit, queueAdmission, readFactsIfLimited } from "../active-limit/admission";
-import type { WorkFacts } from "../active-limit/occupancy";
+import { readWorkFacts, type WorkFacts } from "../active-limit/occupancy";
+import { activityService } from "../activity";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
 import { publishCommentsChanged, publishTasksChanged } from "../api";
@@ -12,6 +13,7 @@ import { errorMessage } from "../shared/errors";
 import { isDefiniteSendFailure, searchAttentionMarker } from "../steer";
 import { heldQueueStart, inFlightQueueStart, queueStartMarker, unsettledQueueDelivery, unsettledText, type QueueStartRow } from "./queue-starts";
 import { autoDispatchEnabled } from "./auto-settings";
+import { PARKED_WAIT_TEXT, cardWait, parkedLead, readLeadRest, type LeadRest } from "./parked-lead";
 import { wakeReturnPass, wakeReturns } from "./auto-dispatch";
 import { unreadClears } from "../pause/returners";
 import { getLimit } from "../active-limit/store";
@@ -116,16 +118,34 @@ export async function startQueuedCard(bb: BbPluginApi, store: TasksApiStore, inp
   const stale = input.auto ? await input.auto.revalidate() : null;
   if (stale) throw new AutoSelectionChanged(stale.reason, stale.stop);
   const row = claim(db, { ...input, expect }, facts);
+  // Marked with nothing awaited since the claim: only an automatic send of a parked card is judged again for a working session.
+  const parked = Boolean(input.auto) && parkedLead(db, row.task_id) === row.thread_id;
+  let read: { facts: WorkFacts; rest: LeadRest } | undefined;
+  const parkedCheck = {
+    // The host is read afresh: a turn whose event has not arrived is in no shared read begun before this point.
+    prepareSend: async () => {
+      activityService(bb, store).forget(store.tasks.listTaskThreadsForTasks([row.task_id]).map((link) => link.threadId));
+      const [host, rest] = await Promise.all([readWorkFacts(bb, store, row.project_id), readLeadRest(bb, row.task_id, row.thread_id)]);
+      read = { facts: host.facts, rest };
+    },
+  };
+  const assertStillParked = () => {
+    if (parkedLead(db, row.task_id) !== row.thread_id) throw new Error(`the card is no longer in Backlog in the queue of its current lead ${row.thread_id}`);
+    const wait = !read ? "unverified" : read.rest.wait ?? cardWait(read.facts, row.task_id) ?? (read.rest.valid() ? null : "unverified");
+    if (wait) throw new Error(PARKED_WAIT_TEXT[wait]);
+  };
   publishTasksChanged(bb, row.task_id, row.project_id);
   const progress = { stage: "before" as "before" | "sending" | "sent" };
   try {
     await delegateToExistingThread(bb, store, { taskId: row.task_id, threadId: row.thread_id, extraInstructions: row.marker }, {
       queueStartId: row.id,
+      ...(parked ? parkedCheck : {}),
       // The last point before the transport, with nothing awaited between this check and the send: the claimed destination and stay must still stand.
       beforeSend: () => {
         if (!stillCurrent(db, row)) throw new Error(STALE_BEFORE_SEND(row.thread_id));
         // An automatic start the owner switched off before anything was written is definitely unsent; after an accepted write the ordinary confirmation stands whatever the switch says.
         if (row.origin === "auto" && !autoDispatchEnabled(db, row.project_id)) throw new Error(`automatic start was switched off before ${row.thread_id} was sent the card`);
+        if (parked) assertStillParked();
         progress.stage = "sending";
       },
       // The host's acknowledgment is written the moment it arrives, before and apart from the link and status write: if that write fails, the receipt (and the open hold) stay and the send is never called unsent.

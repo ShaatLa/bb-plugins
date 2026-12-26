@@ -118,7 +118,7 @@ function urgentStarts(db: Database, projectId: string, ignoreLaunchId: string | 
     const front = !lanes.has(row.thread_id);
     lanes.add(row.thread_id);
     if (row.priority !== "urgent" || (leadless ? unassigned : !front) || !boosted(db, projectId, row.task_id, ignoreLaunchId)) continue;
-    if (row.task_id !== own && (leadless ? unassignedCandidateSkip(db, row.task_id, { nowMs }) : autoCardBlock(db, row.task_id, { nowMs }))) continue;
+    if (row.task_id !== own && (leadless ? unassignedCandidateSkip(db, row.task_id, { nowMs }) : autoCardBlock(db, row.task_id, { nowMs, renewable: true }))) continue;
     unassigned ||= leadless;
     line.push({ taskId: row.task_id, key: row.key, kind: "urgent start", readyAt: "" });
   }

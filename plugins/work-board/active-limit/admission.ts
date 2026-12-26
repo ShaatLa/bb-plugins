@@ -198,7 +198,11 @@ export function queueAdmission(db: Database, taskId: string, facts?: WorkFacts, 
 }
 
 export interface QueueHold {
-  occupied: number; limit: number; unproven?: true; returning?: Returner[];
+  occupied: number; limit: number; unproven?: true;
+  /** The cards a free slot is held for. */
+  returning?: Returner[];
+  /** The cards that came back and hold a slot now. */
+  returned?: Returner[];
   /** The hold is the started cap, not the active limit: `occupied` of `limit` cards are started. */
   cap?: { datePaused: number };
   /** The held card is urgent; `exempt` is the started cap it is past. */
@@ -212,14 +216,14 @@ export function projectHold(db: Database, taskId: string, facts?: WorkFacts, ver
   if (result.kind !== "full" && result.kind !== "unproven") return null;
   const projectId = cardOf(db, taskId)!.project_id;
   // A return that already committed holds its slot as an ordinary card; the line keeps naming it.
-  const returned = result.kind === "full" ? returnedHolders(db, projectId, new Set(result.occupancy.holders.map((holder) => holder.taskId))) : [];
-  const returning = [...result.returning, ...returned.filter((entry) => entry.taskId !== taskId && !result.returning.some((card) => card.taskId === entry.taskId))];
+  const returned = (result.kind === "full" ? returnedHolders(db, projectId, new Set(result.occupancy.holders.map((holder) => holder.taskId))) : [])
+    .filter((entry) => entry.taskId !== taskId && !result.returning.some((card) => card.taskId === entry.taskId));
   let urgent: QueueHold["urgent"];
   if (db.prepare<[string], { priority: string }>("SELECT priority FROM tasks WHERE id=?").get(taskId)?.priority === "urgent") {
     const { cap, started } = startCap(db, projectId, result.occupancy.holders);
     urgent = { exempt: cap !== null && started.size >= cap && !started.has(taskId) ? cap : null };
   }
-  return { occupied: result.occupancy.count, limit: result.limit, ...(result.kind === "unproven" ? { unproven: true as const } : {}), ...(returning.length ? { returning } : {}), ...(urgent ? { urgent } : {}) };
+  return { occupied: result.occupancy.count, limit: result.limit, ...(result.kind === "unproven" ? { unproven: true as const } : {}), ...(result.returning.length ? { returning: result.returning } : {}), ...(returned.length ? { returned } : {}), ...(urgent ? { urgent } : {}) };
 }
 
 /**
@@ -229,15 +233,16 @@ export function projectHold(db: Database, taskId: string, facts?: WorkFacts, ver
 export const startsOnlyAt = (db: Database, taskId: string, facts: WorkFacts | undefined, verified: boolean | undefined, atLimit: number): boolean =>
   queueAdmission(db, taskId, facts, verified, { atLimit }).kind === "admitted" && projectHold(db, taskId, facts, verified) !== null;
 
-/** A queue hold's text: the started cap, or the active limit with the card the slot is held for. */
+/** A queue hold's text: the started cap, or the active limit with the card a slot is held for and the returned card that took one. */
 export function queueHoldText(hold: QueueHold): string {
   if (hold.cap) return `project started-card cap: ${hold.occupied} of ${hold.limit} started (2× limit; ${hold.cap.datePaused} on date pause not counted)`;
   const urgent = hold.urgent ? ` (Urgent — ${hold.urgent.exempt === null ? "takes the next free place" : `exempt from ${hold.urgent.exempt}-started cap`})` : "";
   const base = `${holdText(hold.occupied, hold.limit, hold.unproven)}${urgent}`;
-  const [first, ...rest] = hold.returning ?? [];
-  if (!first) return base;
-  const held = first.kind === "urgent start" ? `urgent start ${first.key}` : `returning ${first.key} (${first.kind})`;
-  return `${base}; held for ${held}${rest.length ? ` +${rest.length}` : ""}`;
+  const more = (cards: readonly Returner[]) => cards.length > 1 ? ` +${cards.length - 1}` : "";
+  const waiting = hold.returning ?? [], back = hold.returned ?? [];
+  const [first] = waiting, [taken] = back;
+  const held = first ? `; held for ${first.kind === "urgent start" ? `urgent start ${first.key}` : `returning ${first.key} (${first.kind})`}${more(waiting)}` : "";
+  return `${base}${held}${taken ? `; a slot is taken by returned ${taken.key} (${taken.kind})${more(back)}` : ""}`;
 }
 
 /** The roles that start work on a card: the lead, the builder roles, and the roles the project names as executor holders. */
