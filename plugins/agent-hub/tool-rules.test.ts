@@ -61,7 +61,7 @@ it('id-taking tools refuse a missing or malformed id with the fix', async () => 
  await expect(call('agent_hub_defer', {id: 'x'})).rejects.toThrow(/id: id must be an item id such as ans_… .*agent_hub_list/);
  await expect(call('agent_hub_withdraw', {id: 'ans_a'})).rejects.toThrow(/reason: reason is required: say in a few words why/);
  await expect(call('agent_hub_withdraw', {id: 'ans_a', reason: ' '})).rejects.toThrow(/reason: reason is empty/);
- await expect(call('agent_hub_list', {id: 'ans_a'})).rejects.toThrow(/unknown field "id"; agent_hub_list accepts no arguments/);
+ await expect(call('agent_hub_list', {id: 'ans_a'})).rejects.toThrow(/unknown field "id"; agent_hub_list accepts after/);
 });
 it('defer and resolve refuse an id that is not pending, answered, foreign or not a user message, and say what to do', async () => {
  const {call, seed, db} = setup(); seed('ans_done', 'mine', 'answered'); seed('ans_foreign', 'mine', 'waiting', 'other'); seed('ans_ask', 'for_me', 'open');

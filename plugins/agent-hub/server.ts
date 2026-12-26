@@ -8,6 +8,7 @@ import { z } from 'zod';
 import { deliveryError } from './delivery';
 import { registerRecovery } from './recovery';
 import { landsInChat, visibleQueueText } from './queue-message';
+import { LATE_ANSWER_MS, LIST_CURSOR, readList, renderList } from './agent-list';
 import { NOTICE_THREAD, rpcContract, inputs, itemSchema, ITEMS_TAG, COUNTS_TAG, RECIPIENTS_TAG, RECIPIENTS_THROTTLE_MS, POOLS_TAG, QUEUE_TAG, QUEUE_OUTCOME_MS, type QueueOutcome, CONTEXT_TAG, inlinePreviewSchema, tokenomosThreads, tokenomosSum, noticeCallbackOutput, noticeActionsSchema, type NoticeAction, type Item, type ListInput, type Counts, type Attachment, type SendOptions, type FormQuestion, YOUR_CALL, defaultAnswer } from './contract';
 import { migrations } from './schema';
 import { cap, ATTENTION_SQL, ACTIVE_THREAD_SQL, OWNER_ITEM_SQL, OPEN_ITEM_SQL, failRequest, turnRequest, answersStored, openingQuote, chatQuestion } from './ingest';
@@ -27,7 +28,6 @@ const NOTICE_PREVIEW = 20000;
 export const NOTICE_ANSWER_MS = 20000, NOTICE_ABORT_MS = 120000;
 type Pending = {action:string;value?:string;attemptId:string;at:number};
 type NoticeRow = {id:string;source:string;manager_thread_id:string|null;bytes:number;chars:number;actions:string|null;pending:string|null;settled_at:number|null;settled_by:string|null};
-const OWNER_QUEUE_HINT_DELAY_MS = 60_000;
 export const INSTRUCTIONS = [
   "Call agent_hub_defer for later answers. On arrival, call agent_hub_list, then agent_hub_resolve with the id. You must ask the owner a decision with agent_hub_ask, then end the turn. Keep the question out of chat. With no pending question, you must call agent_hub_report when the owner awaits this turn's result or you hand them work: without it they see no mark. Session messages are not reports.",
   "For messages to other threads, open with one short sentence with the request or result. Use short paragraphs or bullets, one point each. Use inline code for commands, IDs and fields. Put JSON objects in fenced json blocks. Leave blank lines between paragraphs and around code blocks.",
@@ -46,7 +46,7 @@ const OPTIONS_NEED='needs options; add options (1–6) that contain it, or drop 
 const INLINE_LIST='lists numbered items inside one paragraph; write the question in one short sentence, then put each item on its own line as a Markdown list ("1. …")';
 const inlineList=(text?:string)=>!!text && text.split('\n').some(line=>/(?:^|\s)\(?1[.)]\s/.test(line) && /\S\s+\(?2[.)]\s/.test(line));
 const toolInputs = {
-  list: strictInput('agent_hub_list',{}),
+  list: strictInput('agent_hub_list',{after:z.string({error:'after must be text'}).regex(LIST_CURSOR,'after must be copied exactly from a "more:" line of agent_hub_list, e.g. messages:ans_…; leave it out to read from the start').optional()}),
   defer: strictInput('agent_hub_defer',{id:toolId('copy it from agent_hub_list, or leave id out to defer this thread’s newest waiting message').optional(),note:z.string({error:'note must be text'}).max(2000,'note is longer than 2000 characters; shorten it').optional()}),
   resolve: strictInput('agent_hub_resolve',{id:toolId('call agent_hub_list and pass the id of the deferred question whose answer you now have')}),
   report: strictInput('agent_hub_report',{}),
@@ -920,64 +920,34 @@ function start(bb: BbPluginApi, migrationError: string | null) {
       return {...saved,created:saved.id===id};
     },
   };
-  function listOpenQuestions(threadId: string) {
-    const now = Date.now();
-    expireOwed(threadId);
-    const rows=db.prepare("SELECT id,question,note,created_at FROM items WHERE thread_id=? AND kind='mine' AND status IN ('waiting','deferred') AND dismissed_at IS NULL ORDER BY created_at DESC LIMIT 20").all(threadId) as Row[];
-    const asked=db.prepare("SELECT id,question,created_at FROM items WHERE thread_id=? AND kind='for_me' AND status='open' AND dismissed_at IS NULL ORDER BY created_at DESC LIMIT 20").all(threadId) as Row[];
-    const line=(r:Row)=>`${r.id} ${Math.max(0,Math.floor((now-r.created_at)/1000))}s ${r.question.slice(0,160)}${r.note ? ' — '+r.note : ''}`;
-    return [rows.length ? rows.map(line).join('\n') : 'No pending questions.',asked.length ? 'Your open questions to the user:\n'+asked.map(line).join('\n') : ''].filter(Boolean).join('\n');
-  }
   function hasLateOpenQuestion(threadId: string, now: number) {
     return !!db.prepare(`SELECT 1 FROM items
       WHERE thread_id=? AND kind='for_me' AND status='open' AND created_at<=?
-        AND dismissed_at IS NULL AND declined_at IS NULL AND thread_deleted=0 LIMIT 1`).get(threadId,now-OWNER_QUEUE_HINT_DELAY_MS);
+        AND dismissed_at IS NULL AND declined_at IS NULL AND thread_deleted=0 LIMIT 1`).get(threadId,now-LATE_ANSWER_MS);
   }
   function queueReadHint(threadId: string) {
     return `Check your queue: \`bb thread queue list ${threadId} --json\`. If Agent Hub shows a matching queue ID, read that reply. Otherwise keep waiting and check again later. Leave the queue unchanged.`;
   }
-  async function pendingOwnerAnswers(threadId: string, now: number) {
-    const where = "thread_id=? AND kind='for_me' AND status='replied' AND answer_source='user' AND owner_answer_queue_id IS NOT NULL AND dismissed_at IS NULL";
-    if (!db.prepare(`SELECT 1 FROM items WHERE ${where} LIMIT 1`).get(threadId)) return {text:'',late:false};
+  // null: the queue could not be read within a second, so nothing about delivery is known.
+  function readQueue(threadId: string) {
     const signal = AbortSignal.timeout(1000);
-    const queue = await Promise.race([
+    return Promise.race([
       Promise.resolve().then(() => bb.sdk.threads.queuedMessages.list({threadId,signal})).catch(() => null),
       new Promise<null>(resolve => signal.addEventListener('abort', () => resolve(null), {once:true})),
     ]);
-    const active = queue === null ? '' : ' AND owner_answer_queue_id IN (SELECT value FROM json_each(?))';
-    const args = queue === null ? [threadId] : [
-      threadId, JSON.stringify(queue.filter(row => row.threadId===threadId).map(row => row.id)),
-    ];
-    const rows = db.prepare(`SELECT id,question,answered_at,owner_answer_queue_id FROM items WHERE ${where}${active} ORDER BY answered_at DESC,id DESC LIMIT 20`).all(...args) as {
-      id:string; question:string; answered_at:number|null; owner_answer_queue_id:string;
-    }[];
-    if (!rows.length) return {text:'',late:false};
-    const label = queue === null ? 'Owner answered; delivery unconfirmed:' : 'Owner answered; delivery pending:';
-    const lines = rows.map(row => {
-      const match = queue === null ? '' : ` [queue ID: ${row.owner_answer_queue_id}]`;
-      return `${row.id}${match} ${row.question.slice(0,160)}`;
-    });
-    return {
-      text: [label,...lines].join('\n'),
-      late: rows.some(row => row.answered_at!==null && row.answered_at<=now-OWNER_QUEUE_HINT_DELAY_MS),
-    };
   }
   bb.rpc.register(rpcContract,handlers);
   for (const method of Object.keys(toolInputs) as (keyof typeof toolInputs)[]) {
     // Short on purpose: these load into every turn; the detail lives in the agent-hub skill, and bad input is refused with the fix.
-    bb.agents.registerTool({name:`agent_hub_${method}`,description:{list:'This thread’s pending owner messages (ids for agent_hub_defer and agent_hub_resolve), your open questions to the owner (ids for agent_hub_withdraw), and owner answers awaiting delivery. No arguments.',withdraw:'Withdraw your own unanswered question of this thread once it needs no answer. id and reason are required; it stays in the owner’s history.',defer:'Defer an owner message to a later turn, e.g. while delegated work runs. Without id: this thread’s newest waiting message.',resolve:'When a deferred answer arrives: call agent_hub_list, then this with the listed id. This turn’s final message becomes the answer.',report:'Show this turn’s final message in the user’s history as a report, not a background update: a result the owner awaits or work handed to them, when no question of theirs is pending. Without this call the user sees no mark on a reply to a message they did not send. Not for updates between sessions. No arguments.',ask:'Ask the owner. You must use this instead of asking in your reply; then end the turn. The answer arrives as a user message quoting the question. Pass options for known choices or outcomes (e.g. Done or Could not complete); omit options for a free-text answer. Use question for one ask or questions for 2–10 parts. Options: 1–6, multiSelect, recommended (one option), reason. Urgency: blocking, normal or low. deadlineMinutes auto-answers with recommended or Your call for a part without one. Details: agent-hub skill.'}[method],parameters:toolInputs[method],
+    bb.agents.registerTool({name:`agent_hub_${method}`,description:{list:'This thread’s pending owner messages (ids for agent_hub_defer and agent_hub_resolve), your open questions to the owner (ids for agent_hub_withdraw), and owner answers awaiting delivery, with the queued text of a late short reply. No arguments; to read on, pass after copied from a "more:" line.',withdraw:'Withdraw your own unanswered question of this thread once it needs no answer. id and reason are required; it stays in the owner’s history.',defer:'Defer an owner message to a later turn, e.g. while delegated work runs. Without id: this thread’s newest waiting message.',resolve:'When a deferred answer arrives: call agent_hub_list, then this with the listed id. This turn’s final message becomes the answer.',report:'Show this turn’s final message in the user’s history as a report, not a background update: a result the owner awaits or work handed to them, when no question of theirs is pending. Without this call the user sees no mark on a reply to a message they did not send. Not for updates between sessions. No arguments.',ask:'Ask the owner. You must use this instead of asking in your reply; then end the turn. The answer arrives as a user message quoting the question. Pass options for known choices or outcomes (e.g. Done or Could not complete); omit options for a free-text answer. Use question for one ask or questions for 2–10 parts. Options: 1–6, multiSelect, recommended (one option), reason. Urgency: blocking, normal or low. deadlineMinutes auto-answers with recommended or Your call for a part without one. Details: agent-hub skill.'}[method],parameters:toolInputs[method],
       async execute(raw,ctx) {
         if (migrationPending) throw new Error('Agent Hub migration failed; restart to retry before writing');
         const p=toolInputs[method].parse(raw);
         if (method==='list') {
-          const text = await driver.withThread(ctx.threadId, () => listOpenQuestions(ctx.threadId));
-          const now = Date.now();
-          const delivery = await pendingOwnerAnswers(ctx.threadId,now);
-          const hint = delivery.late || hasLateOpenQuestion(ctx.threadId,now) ? `\n\n${queueReadHint(ctx.threadId)}` : '';
-          const budget = 2000-hint.length;
-          if (!delivery.text) return cap(text,budget)+hint;
-          const questions = cap(text,Math.min(1500,budget-498));
-          return `${questions}\n\n${cap(delivery.text,budget-questions.length-2)}${hint}`;
+          const {after} = p as z.infer<typeof toolInputs.list>;
+          const page = await driver.withThread(ctx.threadId, () => { expireOwed(ctx.threadId); return readList(db,ctx.threadId,after); });
+          const queue = page.sections.some(s => s.name==='answers' && s.rows.length) ? await readQueue(ctx.threadId) : null;
+          return renderList(page,queue,ctx.threadId,Date.now());
         }
         return driver.withThread(ctx.threadId,() => {
           const now=Date.now();

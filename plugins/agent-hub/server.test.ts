@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
+import { createFakePluginHost, makeQueueEntry, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
 import plugin, { INSTRUCTIONS, buildReplyMessage } from './server';
 import { ITEMS_TAG, COUNTS_TAG, POOLS_TAG, QUEUE_TAG, RECIPIENTS_TAG, RECIPIENTS_THROTTLE_MS, inputs, rpcContract } from './contract';
 import { createDriver } from './driver';
@@ -216,7 +216,7 @@ describe('server',()=>{
   expect(send).toHaveBeenCalledTimes(1);
   expect(send.mock.calls[0][0]).toMatchObject({threadId:'t',mode:'queue-if-active',input:[{type:'text',text:'> Question\n\nresponse',mentions:[]}]});
  });
- it('suggests reading the current queue for an open question after one minute, including in ask', async({onTestFinished})=>{
+ it('suggests reading the queue for an open question after one minute only in ask, never in the list', async({onTestFinished})=>{
   const {harness,db} = setup();
   const now = 1_800_000_000_000;
   const time = vi.spyOn(Date,'now').mockReturnValue(now);
@@ -227,10 +227,12 @@ describe('server',()=>{
   const tool = (name:string, input:object = {}) => harness.behavior.callAgentTool(name,input,{threadId:'t'});
   expect(String(await tool('agent_hub_list'))).not.toContain('bb thread queue list');
   setTime.run(now-60_000);
+  const listQueue = vi.fn(async()=>[]);
+  harness.sdk.stub('threads.queuedMessages.list',listQueue);
   const open = String(await tool('agent_hub_list'));
-  expect(open).toContain('`bb thread queue list t --json`');
-  expect(open).toContain('Otherwise keep waiting and check again later. Leave the queue unchanged.');
-  expect(open).not.toContain('[queue ID:');
+  expect(open).toContain('ans_earlier open 60s Question');
+  expect(open).not.toContain('bb thread queue list');
+  expect(listQueue).not.toHaveBeenCalled();
   const ask = String(await tool('agent_hub_ask',{question:'One more question?'}));
   expect(ask.split('\n')[0]).toMatch(/^ans_[\w-]+$/);
   expect(ask).toContain('`bb thread queue list t --json`');
@@ -252,15 +254,17 @@ describe('server',()=>{
   expect(data.items[0].answeredAt).toBeGreaterThan(100);
   expect(data.items[0].answeredAt).toBe(data.items[0].updatedAt);
   expect(JSON.parse((await harness.behavior.runCli(['digest','--json'])).stdout).newAnswers.total).toBe(0);
-  const row = {id:'qmsg_direct',threadId:'t',originPluginId:null,updatedAt:acceptedAt,state:'waiting',waitingOn:{kind:'thread-busy'}};
+  const row = makeQueueEntry({id:'qmsg_direct',threadId:'t',content:[{type:'text',text:'> Question\n\nYes',mentions:[]}],waitingOn:{kind:'thread-busy'}});
   db.prepare("UPDATE items SET created_at=? WHERE id='ans_open'").run(acceptedAt+59_999);
   harness.sdk.stub('threads.queuedMessages.list',async()=>[row] as any);
   time.mockReturnValue(acceptedAt+59_999);
   const fresh = String(await list());
   expect(fresh).toContain('Owner answered; delivery pending:\nans_direct [queue ID: qmsg_direct]');
-  expect(fresh).not.toContain('bb thread queue list');
+  expect(fresh).not.toContain('reply waiting for delivery');
   time.mockReturnValue(acceptedAt+60_000);
-  expect(String(await list())).toContain('`bb thread queue list t --json`');
+  const late = String(await list());
+  expect(late).toContain('ans_direct [queue ID: qmsg_direct] Question\n  reply waiting for delivery: "Yes"');
+  expect(late).not.toContain('bb thread queue list');
   harness.sdk.stub('threads.queuedMessages.list',async()=>[{...row,id:'qmsg_other',originPluginId:'work-board'},{...row,threadId:'other'}] as any);
   const unrelated = String(await list());
   expect(unrelated).not.toContain('[queue ID:');
@@ -269,10 +273,13 @@ describe('server',()=>{
   const unavailable = String(await list());
   expect(unavailable).toContain('Owner answered; delivery unconfirmed:\nans_direct');
   expect(unavailable).toContain('Your open questions to the user:\nans_open');
-  expect(unavailable).toContain('`bb thread queue list t --json`');
+  expect(unavailable).not.toContain('bb thread queue list');
   expect(unavailable).not.toContain('[queue ID:');
+  expect(unavailable).not.toContain('Yes');
   harness.sdk.stub('threads.queuedMessages.list',async()=>[]);
-  expect(String(await list())).not.toContain('ans_direct');
+  const gone = String(await list());
+  expect(gone).toContain('Owner answered; no longer in the queue (delivered or removed):\nans_direct Question');
+  expect(gone).not.toContain('Yes');
   await harness.behavior.emitThreadEvent('message.cancelled',{entry:{id:'qmsg_direct',threadId:'t'}} as any);
   expect(db.prepare("SELECT owner_answer_queue_id FROM items WHERE id='ans_direct'").get()).toEqual({owner_answer_queue_id:null});
  });
@@ -1805,4 +1812,122 @@ it('lists the queued Slots requests with their machine and place, and nothing wi
   expect((await harness.behavior.callRpc('slotQueue', {}) as any).queued.map((r: any) => `${r.threadId} ${r.machine} ${r.place}`)).toEqual(['thr_a This Mac 1', 'thr_b This Mac 2', 'thr_c Studio 1', 'thr_d laptop 1']);
   harness.sdk.stub('plugins.callRpc', async () => { throw new Error('Plugin slots is not installed'); });
   expect(await harness.behavior.callRpc('slotQueue', {})).toEqual({ queued: [] });
+});
+describe('agent_hub_list',()=>{
+ const now=1_800_000_000_000;
+ const world=()=>{
+  vi.spyOn(Date,'now').mockReturnValue(now);
+  const host=setup();
+  const add=host.db.prepare('INSERT INTO items(id,kind,thread_id,status,question,note,answer,answer_source,answered_at,owner_answer_queue_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)');
+  const item=(id:string,kind:'mine'|'for_me',status:string,{thread='t',question='Question',note=null as string|null,created=now-5000}={})=>add.run(id,kind,thread,status,question,note,null,null,null,null,created,now);
+  const answered=(id:string,queueId:string,{age=90_000,question='Proceed?',thread='t'}={})=>add.run(id,'for_me',thread,'replied',question,null,'Stored answer','user',now-age,queueId,now-100_000,now);
+  const list=async(after?:string,threadId='t')=>String(await host.harness.behavior.callAgentTool('agent_hub_list',after ? {after} : {},{threadId}));
+  const queue=(rows:unknown[])=>{const read=vi.fn(async()=>rows as any); host.harness.sdk.stub('threads.queuedMessages.list',read); return read;};
+  return {...host,item,answered,list,queue};
+ };
+ const entry=(id:string,text:string,more:Parameters<typeof makeQueueEntry>[0]={})=>makeQueueEntry({id,threadId:'t',content:[{type:'text',text,mentions:[]}],waitingOn:{kind:'thread-busy'},...more});
+ const moreOf=(text:string)=>[...text.matchAll(/^\d+ more: agent_hub_list \{"after":"([^"]+)"\}$/gm)].map(m=>m[1]!);
+ afterEach(()=>{vi.restoreAllMocks();});
+
+ it('keeps every section visible when one note is as long as the limit',async()=>{
+  const {item,list}=world();
+  item('ans_recent','mine','deferred',{note:'n'.repeat(2000),created:now-2000});
+  item('ans_older','mine','waiting',{created:now-3000});
+  item('ans_question','for_me','open',{created:now-1000});
+  item('ans_foreign','mine','waiting',{thread:'other'});
+  const out=await list();
+  expect(out.length).toBeLessThanOrEqual(2000);
+  for (const line of ['ans_recent deferred 2s','ans_older waiting 3s','Your open questions to the user:\nans_question open 1s']) expect(out).toContain(line);
+  expect(out).not.toContain('ans_foreign');
+  expect(moreOf(out)).toEqual([]);
+ });
+
+ it('reads on to the last row of each section with no gap or repeat, rows of one instant ordered by id',async()=>{
+  const {item,answered,list,queue,db}=world();
+  const pad=(n:number)=>String(n).padStart(2,'0');
+  const messages=Array.from({length:45},(_,n)=>`ans_m${pad(n)}-1234-1234-1234-123456789012`), questions=Array.from({length:21},(_,n)=>`ans_q${pad(n)}-1234-1234-1234-123456789012`), replies=Array.from({length:23},(_,n)=>`ans_r${pad(n)}-1234-1234-1234-123456789012`);
+  for (const id of messages) item(id,'mine','waiting',{question:'long question\nans_not_a_row '+'q'.repeat(3000),note:'n'.repeat(2000)});
+  for (const id of questions) item(id,'for_me','open',{question:'w'.repeat(2000)});
+  for (const id of replies) answered(id,'qmsg_'+id);
+  queue(replies.map(id=>entry('qmsg_'+id,'r'.repeat(400))));
+  const before=db.prepare('SELECT * FROM items ORDER BY id').all();
+  const first=await list();
+  expect(moreOf(first).map(c=>c.split(':')[0])).toEqual(['messages','questions','answers']);
+  const seen:string[]=[]; let calls=0;
+  const read=(out:string)=>{calls++; expect(out.length).toBeLessThanOrEqual(2000); seen.push(...out.split('\n').flatMap(line=>/^(ans_[\w-]+) /.exec(line)?.[1] ?? [])); return moreOf(out);};
+  const pending=read(first);
+  while (pending.length) pending.push(...read(await list(pending.shift())));
+  expect([...seen].sort()).toEqual([...messages,...questions,...replies]);
+  expect(seen.filter(id=>id.startsWith('ans_m'))).toEqual([...messages].reverse());
+  expect(calls).toBeLessThan(20);
+  expect(db.prepare('SELECT * FROM items ORDER BY id').all()).toEqual(before);
+ });
+
+ it('reaches the 21st message in one continuation and refuses a continuation from another chat',async()=>{
+  const {item,list}=world();
+  for (let n=0;n<21;n++) item(`ans_m${n}`,'mine','waiting',{question:'Check',created:now-1000*(n+1)});
+  item('ans_other','mine','waiting',{thread:'other'});
+  const first=await list();
+  expect(first).not.toContain('ans_m20 ');
+  expect(moreOf(first)).toEqual(['messages:ans_m19']);
+  expect(await list('messages:ans_m19')).toBe('ans_m20 waiting 21s Check');
+  expect(await list('messages:ans_m20')).toBe('No more rows; call agent_hub_list without arguments to start over.');
+  await expect(list('messages:ans_other')).rejects.toThrow('after does not name a row of this thread');
+  await expect(list('questions:ans_m1')).rejects.toThrow('after does not name a row of this thread');
+  await expect(list('ans_m1')).rejects.toThrow('after must be copied exactly from a "more:" line');
+ });
+
+ it('shows the current queued text of a short reply after a minute, from that row only and with one read',async()=>{
+  const {answered,list,queue,db,send}=world();
+  const question='Proceed with the release?\n\n'+'Context. '.repeat(100);
+  answered('ans_late','qmsg_late',{age:60_000,question});
+  const quote=question.split('\n').map(line=>line ? '> '+line : '>').join('\n');
+  const rows=[...Array.from({length:8},(_,n)=>entry('qmsg_'+n,'Unrelated '+n)),entry('qmsg_late','x',{content:[{type:'text',text:quote+'\n\nWait until Monday.',mentions:[]},{type:'text',text:'hidden note',mentions:[],visibility:'agent-only'}]}),entry('qmsg_late','Foreign text',{threadId:'other'})];
+  const read=queue(rows);
+  const out=await list();
+  expect(out).toContain('Owner answered; delivery pending:\nans_late [queue ID: qmsg_late] Proceed with the release?');
+  expect(out).toContain('\n  reply waiting for delivery: "Wait until Monday."');
+  for (const hidden of ['Unrelated','hidden note','Foreign text','Stored answer','bb thread queue list']) expect(out).not.toContain(hidden);
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(send).not.toHaveBeenCalled();
+  expect(db.prepare("SELECT status,owner_answer_queue_id AS link FROM items WHERE id='ans_late'").get()).toEqual({status:'replied',link:'qmsg_late'});
+  queue([entry('qmsg_late','> Reworded quote\n\nWait.')]);
+  expect(await list()).toContain('reply waiting for delivery: "> Reworded quote\\n\\nWait."');
+  db.prepare("UPDATE items SET answered_at=? WHERE id='ans_late'").run(now-59_999);
+  const early=await list();
+  expect(early).toContain('ans_late [queue ID: qmsg_late]');
+  expect(early).not.toContain('Wait.');
+ });
+
+ it.each([
+  ['a long text',{},'r'.repeat(700),'too long',true],
+  ['attachments',{content:[{type:'text',text:'See file',mentions:[]},{type:'localFile',path:'/tmp/a.txt',name:'a.txt'}]},'','it has attachments',true],
+  ['a draft',{waitingOn:{kind:'plugin',pluginId:'agent-hub',reason:'Draft'}},'Secret','held as a draft or scheduled',false],
+  ['a scheduled reply',{state:'scheduled',sendAt:now+3_600_000,waitingOn:null},'Secret','held as a draft or scheduled',false],
+ ] as const)('does not show the text of %s',async(_name,more,text,why,readQueue)=>{
+  const {answered,list,queue}=world(); answered('ans_a','qmsg_a'); queue([entry('qmsg_a',text,more as any)]);
+  const out=await list();
+  expect(out).toContain(`ans_a [queue ID: qmsg_a] Proceed?\n  reply text not shown: ${why}`);
+  expect(out).not.toMatch(/Secret|See file|rrrr|Stored answer/);
+  expect(out.includes('bb thread queue list t --json')).toBe(readQueue);
+ });
+
+ it('does not bind the text of one reply that answers several questions to any of them',async()=>{
+  const {answered,list,queue}=world(); answered('ans_a','qmsg_pool'); answered('ans_b','qmsg_pool'); queue([entry('qmsg_pool','Both yes')]);
+  const out=await list();
+  for (const id of ['ans_a','ans_b']) expect(out).toContain(`${id} [queue ID: qmsg_pool] Proceed?\n  reply text not shown: one queued reply answers 2 questions`);
+  expect(out).not.toContain('Both yes');
+  expect(out).toContain('bb thread queue list t --json');
+ });
+
+ it('tells a row that left the queue from a queue it could not read, without any reply text',async()=>{
+  const {answered,list,queue,harness}=world(); answered('ans_a','qmsg_a'); answered('ans_foreign','qmsg_f',{thread:'other'});
+  queue([entry('qmsg_b','Someone else')]);
+  expect(await list()).toBe('No pending questions.\n\nOwner answered; no longer in the queue (delivered or removed):\nans_a Proceed?');
+  const unconfirmed='No pending questions.\n\nOwner answered; delivery unconfirmed:\nans_a Proceed?';
+  harness.sdk.stub('threads.queuedMessages.list',async()=>{throw new Error('offline');});
+  expect(await list()).toBe(unconfirmed);
+  harness.sdk.stub('threads.queuedMessages.list',()=>new Promise<never>(()=>{}));
+  expect(await list()).toBe(unconfirmed);
+ });
 });
