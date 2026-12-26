@@ -1,6 +1,3 @@
-import { archivePlanOf, createPlanStore, hasGateFacts } from "../plans/store";
-import { createPlanNoteStore } from "../plans/notes";
-import { contextPackHistory } from "../context-pack/store";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
 import { dodJournalIds, readDod } from "../dod/store";
@@ -17,7 +14,7 @@ import { normalizeDodItems } from "../dod/text";
 import { dodOrdinaryBytes } from "./legacy-normalization";
 
 /** Measure the ordinary record of this card only, inside its write transaction. */
-function cardRecord(bb: BbPluginApi, store: TasksApiStore, taskId: string, whole: boolean) {
+function cardRecord(bb: BbPluginApi, store: TasksApiStore, taskId: string) {
   const db = bb.storage.database();
   const task = store.tasks.getTask(taskId);
   if (!task) throw new Error("Cannot measure a missing card");
@@ -38,9 +35,6 @@ function cardRecord(bb: BbPluginApi, store: TasksApiStore, taskId: string, whole
   const ids = (sql: string) => db.prepare<[string], { id: string }>(sql).all(taskId).map(row => row.id);
   const aliases = db.prepare<[string], { prefix: string; number: number }>("SELECT prefix,number FROM task_key_aliases WHERE task_id=? ORDER BY prefix,number").all(taskId);
   const hasPlan = !!db.prepare<[string]>("SELECT 1 FROM task_plans WHERE task_id=?").get(taskId);
-  const plans = whole ? createPlanStore(db, store.tasks) : null;
-  const plan = plans?.capture(taskId) ?? null;
-  const packs = whole ? contextPackHistory(db, taskId) : [];
   const record = {
     activityHistory: !!db.prepare<[string]>("SELECT 1 FROM task_activity_history WHERE task_id=?").get(taskId),
     dependencies: ids("SELECT blocking_task_id AS id FROM task_dependencies WHERE task_id=? ORDER BY blocking_task_id"),
@@ -50,12 +44,7 @@ function cardRecord(bb: BbPluginApi, store: TasksApiStore, taskId: string, whole
     comments,
     ...(dod ? { definitionOfDone: { ...dod, journalIds } } : {}),
     questions,
-    ...(whole ? {
-      plan: archivePlanOf(plan ?? undefined, hasGateFacts(plan), true),
-      planNotes: createPlanNoteStore(db, store.tasks, plans!.head).capture(taskId),
-      planReviews: plans!.captureReviews(taskId),
-      ...(packs.length ? { contextPacks: packs } : {}),
-    } : !hasPlan ? { plan: null, planNotes: [], planReviews: [] } : {}),
+    ...(!hasPlan ? { plan: null, planNotes: [], planReviews: [] } : {}),
     ...(recapNotes.length ? { recapNotes } : {}),
     ...(staffing ? { staffing } : {}),
     attachments, threads,
@@ -74,15 +63,8 @@ function cardRecord(bb: BbPluginApi, store: TasksApiStore, taskId: string, whole
 }
 
 export function cardOrdinaryBytes(bb: BbPluginApi, store: TasksApiStore, taskId: string): number {
-  const parsed = cardRecord(bb, store, taskId, false);
+  const parsed = cardRecord(bb, store, taskId);
   return parsed.definitionOfDone ? dodOrdinaryBytes(parsed) : Buffer.byteLength(jsonText(parsed));
-}
-
-/** Measure only this card, in its write transaction, in canonical archive form. */
-export function assertContextPackRecordBudget(bb: BbPluginApi, store: TasksApiStore, taskId: string): void {
-  if (!bb.storage.database().prepare<[string]>("SELECT 1 FROM task_context_pack_versions WHERE task_id=? LIMIT 1").get(taskId)) return;
-  if (Buffer.byteLength(jsonText(cardRecord(bb, store, taskId, true))) > 8 * 1024 * 1024)
-    throw new Error("Context Pack would exceed the 8 MiB whole-record archive size limit");
 }
 
 export function assertCardOrdinaryBudget(bb: BbPluginApi, store: TasksApiStore, taskId: string): void {

@@ -169,7 +169,7 @@ async function readArchive(files: ArchiveFiles, root: string, retainedProofFor: 
       value = parseArchiveJson(text, manifest.version < 17, retainedProof);
     }
     const record = archiveTaskSchema.parse(value);
-    if (manifest.version >= 45 && record.contextPacks?.length && Buffer.byteLength(rawText) > PLAN_TASK_MAX_BYTES) throw new Error(`Context Pack whole record exceeds 8 MiB: ${id}`);
+    if (record.contextPacks !== undefined && Buffer.byteLength(rawText) > PLAN_TASK_MAX_BYTES) throw new Error(`Context Pack whole record exceeds 8 MiB: ${id}`);
     const raw = manifest.version >= 43 ? archiveTaskSchema.parse(JSON.parse(rawText)) : undefined;
     if (record.definitionOfDone && Math.max(raw ? ordinaryBytes(raw) : 0, dodOrdinaryBytes(record)) > 2 * 1024 * 1024) throw new Error(`Definition of done ordinary record exceeds its size limit: ${id}`);
     if (!paged && sizeChecked && exceedsTaskLimits(recordSizes(record, bytes.length))) {
@@ -319,7 +319,6 @@ export async function exportProject(
       const id = record.task.id;
       const path = join(staged, "tasks", `${id}.json`);
       const bytes = Buffer.from(jsonText(record));
-      if (record.contextPacks?.length && bytes.length > PLAN_TASK_MAX_BYTES) throw new Error(`Context Pack whole record exceeds 8 MiB: ${record.task.key}`);
       if (record.definitionOfDone && dodOrdinaryBytes(record) > 2 * 1024 * 1024) throw new Error(`Definition of done ordinary record exceeds its size limit: ${record.task.key}`);
       if (!limited && !options.pageLargeTaskRecords && !options.taskRecordHeadroom) return files.write(path, bytes);
       const projected = capture.manifest.version >= 43 ? normalizedArchiveTask(record) : record;

@@ -1,6 +1,5 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksStore } from "../db";
-import { BLOCKED_ON_QUESTION, markBlocked, pipelineRun } from "../pipeline/state";
 import { iterationDecisionCopy, iterationQuestionCopy } from "./iteration-question-copy";
 import { createUlid } from "../db/store";
 import { createOnceNotices, type NoticeRow } from "../notices/once";
@@ -33,20 +32,36 @@ export function iterationQuestion(db: Database, questionId: string): Hold | unde
   return db.prepare<[string], Hold>("SELECT * FROM plan_iteration_holds WHERE question_id=?").get(questionId);
 }
 
+/** The limit's arithmetic for one plan version: the versions spent since the last reduction and the hold they reached. */
+function spent(db: Database, taskId: string, projectId: string, ceiling: number, version: number) {
+  const reset = db.prepare<[string], { version: number | null }>("SELECT MAX(reset_version) AS version FROM plan_iteration_holds WHERE task_id=? AND terminal_outcome='reduce'").get(taskId)?.version;
+  const origin = reset ?? 0;
+  const hold = db.prepare<[string, string, number, number], Hold>(
+    "SELECT * FROM plan_iteration_holds WHERE task_id=? AND project_id=? AND retired=0 AND origin_version=? AND blocked_version<=? ORDER BY rowid DESC LIMIT 1",
+  ).get(taskId, projectId, origin, version);
+  const allowance = db.prepare<[string, string, number, number], { value: number | null }>(
+    "SELECT MAX(allowance) AS value FROM plan_iteration_holds WHERE task_id=? AND project_id=? AND retired=0 AND origin_version=? AND blocked_version<=?",
+  ).get(taskId, projectId, origin, version)?.value ?? 0;
+  return { hold, used: version - origin, limit: Math.max(ceiling, allowance), origin, reduced: reset != null };
+}
+
 function budget(db: Database, tasks: TasksStore, task: Task, plan: Plan) {
   const project = tasks.getProject(task.projectId);
   const ceiling = project?.maxPlanIterations;
   if (!project || project.planning === "off" || project.planFreeze !== "on" || ceiling == null ||
       task.archivedAt || isClosedStatus(project, task.status)) return null;
-  const reset = db.prepare<[string], { version: number | null }>("SELECT MAX(reset_version) AS version FROM plan_iteration_holds WHERE task_id=? AND terminal_outcome='reduce'").get(task.id)?.version;
-  const origin = reset ?? 0;
-  const hold = db.prepare<[string, string, number, number], Hold>(
-    "SELECT * FROM plan_iteration_holds WHERE task_id=? AND project_id=? AND retired=0 AND origin_version=? AND blocked_version<=? ORDER BY rowid DESC LIMIT 1",
-  ).get(task.id, task.projectId, origin, plan.version);
-  const allowance = db.prepare<[string, string, number, number], { value: number | null }>(
-    "SELECT MAX(allowance) AS value FROM plan_iteration_holds WHERE task_id=? AND project_id=? AND retired=0 AND origin_version=? AND blocked_version<=?",
-  ).get(task.id, task.projectId, origin, plan.version)?.value ?? 0;
-  return { language: project.ownerLanguage ?? ("en" as const), ceiling, hold, used: plan.version - origin, limit: Math.max(ceiling, allowance), origin, reduced: reset != null, canCancel: resolveRoles(project).canceled !== null };
+  return { language: project.ownerLanguage ?? ("en" as const), ceiling, ...spent(db, task.id, task.projectId, ceiling, plan.version), canCancel: resolveRoles(project).canceled !== null };
+}
+
+/** Whether the owner's Split still holds the card: the current decision is Split and `held`. For callers without the tasks store, which exclude closed and archived cards themselves. */
+export function splitHeld(db: Database, taskId: string): boolean {
+  const card = db.prepare<[string], { project_id: string; ceiling: number; version: number }>(
+    `SELECT t.project_id, p.max_plan_iterations AS ceiling, v.version FROM tasks t JOIN projects p ON p.id=t.project_id JOIN task_plans v ON v.task_id=t.id
+     WHERE t.id=? AND p.planning<>'off' AND p.strict_planning='on' AND p.max_plan_iterations IS NOT NULL`,
+  ).get(taskId);
+  if (!card) return false;
+  const { hold, used, limit } = spent(db, taskId, card.project_id, card.ceiling, card.version);
+  return hold?.choice === "split" && !hold.terminal_outcome && used >= limit;
 }
 
 const readPlan = (db: Database, taskId: string) =>
@@ -75,12 +90,9 @@ export function planIterationDecision(db: Database, tasks: TasksStore, taskId: s
   return { questionIds, decision: {
     questionId: current.hold.question_id, cutOptionId: current.hold.cut_option_id,
     choice: current.hold.choice, additionalVersions: current.ceiling, allowance: current.hold.allowance,
-    used: current.used, limit: current.limit, held: current.used >= current.limit && !pipelineSplit(db, taskId, current.hold),
+    used: current.used, limit: current.limit, held: current.used >= current.limit,
   } };
 }
-
-/** A split of a planning-pipeline card holds nothing: its planner does the split. */
-const pipelineSplit = (db: Database, taskId: string, hold: Hold) => hold.choice === "split" && pipelineRun(db, taskId) !== null;
 
 function readQuestion(db: Database, id: string) {
   const row = db.prepare<[string], { payload: string }>("SELECT payload FROM task_questions WHERE id=?").get(id);
@@ -117,7 +129,7 @@ export function refusePlanIteration(db: Database, tasks: TasksStore, task: Task,
     }
     const question = questionSchema.parse({
       id: questionId, taskId: task.id, kind: "decision", mode: "single",
-      ...iterationQuestionCopy({ ...current, key: task.key, cutId: cut, splitId: split, reduceId: reduce, cancelId: cancel, pipeline: pipelineRun(db, task.id) !== null }),
+      ...iterationQuestionCopy({ ...current, key: task.key, cutId: cut, splitId: split, reduceId: reduce, cancelId: cancel }),
       selectedOptionIds: [], answeredBy: null, revision: 1, createdAt: now, updatedAt: now,
     });
     db.prepare("INSERT INTO task_questions (id,task_id,payload) VALUES (?,?,?)").run(questionId, task.id, JSON.stringify(question));
@@ -145,7 +157,7 @@ export function projectIterationHolds(db: Database, tasks: TasksStore, projectId
   const rows = db.prepare<[string], { task_id: string }>("SELECT DISTINCT task_id FROM plan_iteration_holds WHERE project_id=?").all(projectId);
   return rows.flatMap(({ task_id }) => {
     const current = active(db, tasks, task_id);
-    return current?.hold.project_id === projectId && !pipelineSplit(db, task_id, current.hold) ? [{ taskId: task_id, used: current.used, limit: current.limit }] : [];
+    return current?.hold.project_id === projectId ? [{ taskId: task_id, used: current.used, limit: current.limit }] : [];
   });
 }
 
@@ -188,8 +200,6 @@ export function answerIterationQuestion(db: Database, tasks: TasksStore, hold: H
   });
   const decider = actor.oracle ? "oracle" : "owner";
   const terminal = option === hold.reduce_option_id ? "reduce" : option === hold.cancel_option_id ? "cancel" : null;
-  if (terminal !== "cancel" && pipelineRun(db, hold.task_id) && markBlocked(db, hold.task_id))
-    tasks.createComment({ taskId: hold.task_id, kind: "system", authorName: "Work Board", body: BLOCKED_ON_QUESTION });
   if (terminal) {
     const task = tasks.getTask(hold.task_id)!;
     const project = tasks.getProject(task.projectId)!;

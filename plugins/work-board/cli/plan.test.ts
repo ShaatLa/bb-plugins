@@ -333,30 +333,3 @@ describe("bb work-board plan", () => {
     });
   });
 });
-
-it("exposes Context Pack history to the builder and omits payload from ordinary show", async () => {
-  const { file, ok, run, harness } = await setup();
-  const pack = { scope: ["src"], files: [{ path: "src/index.ts", mode: "change", contracts: [{ name: "run", consumers: [{ path: "other/use.ts", line: 9 }] }] }], uiComponents: [], sources: ["src/index.ts"] };
-  expect(JSON.parse(await ok(["show", "EXA-1", "--with-plan", "--json"])).contextPack).toBeNull();
-  const marker = await file(".git", "gitdir: elsewhere");
-  const path = await file("context.json", JSON.stringify(pack));
-  const absent = await file("absent.json", JSON.stringify({ ...pack, files: [{ path: "srcindex.ts", mode: "read", contracts: [] }] }));
-  await file("src/index.ts", "");
-  await file("other/use.ts", "");
-  const refused = await run(["context-pack", "set", "EXA-1", "--file", absent], "thr_example");
-  expect(refused.exitCode).not.toBe(0);
-  expect(refused.stderr).toContain("not in the working copy: srcindex.ts");
-  const saved = JSON.parse(await ok(["context-pack", "set", "EXA-1", "--file", path, "--json"], "thr_example"));
-  expect(saved.contextPack.version).toBe(1);
-  expect(JSON.parse(await ok(["context-pack", "show", "EXA-1", "--json"])).contextPack.pack).toEqual(pack);
-  const snapshot = JSON.parse(await ok(["show", "EXA-1", "--with-plan", "--json"]));
-  expect(snapshot.contextPack).toMatchObject({ version: 1, pack, counts: { files: 1, contracts: 1, consumers: 1, outsideConsumers: 1 }, briefText: expect.stringContaining("other/use.ts:9") });
-  const ordinary = JSON.parse(await ok(["show", "EXA-1", "--json"]));
-  expect(ordinary.contextPack).not.toHaveProperty("pack");
-  expect(ordinary.contextPack).not.toHaveProperty("briefText");
-  const preflight = await harness.runCli(["preflight", "EXA-1", "--json"]);
-  expect(preflight.stdout).not.toContain("description");
-  // The paths are relative to the repository root, also for a caller in one of its folders with no environment.
-  const inside = await harness.runCli(["context-pack", "set", "EXA-1", "--file", path], { cwd: join(dirname(marker), "src") });
-  expect(inside.exitCode, inside.stderr).toBe(0);
-});

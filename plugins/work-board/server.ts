@@ -26,7 +26,7 @@ import { registerSessionRoleAuthorizeTool } from "./session-roles/tool";
 import { registerDecisionAuthorizeTool } from "./decision/tool";
 import { registerPlanExemptionAuthorizeTool } from "./plan-exemption/tool";
 import { registerTriageTool } from "./triage/tool";
-import { registerPlanDefectTool } from "./pipeline/defect";
+import { registerPlanDefectTool } from "./plans/defect";
 import { TASK_LINK_INSTRUCTIONS } from "./shared/task-link";
 import { registerMentions } from "./mentions";
 import { planDebtService } from "./plan-debt/service";

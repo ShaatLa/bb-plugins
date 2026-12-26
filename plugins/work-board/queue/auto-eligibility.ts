@@ -2,7 +2,7 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { openGateAttemptOf } from "../active-limit/gate-store";
 import { openReservationOf } from "../active-limit/store";
 import { OWNER_QUESTION, UNANSWERED_QUESTION } from "../db/waiting-on-owner";
-import { nextStep, pipelineRun } from "../pipeline/state";
+import { splitHeld } from "../plans/iteration-limit";
 import { CRITICAL_WAITING } from "../triage/store";
 import { activeStart, cardFacts, latestAutoUnassignedForStay, needsCardEdit, unfinishedPredecessors } from "../schedule/store";
 import { returnedParked } from "./parked-lead";
@@ -37,21 +37,18 @@ export function unassignedCandidateSkip(db: Database, taskId: string, options: {
   if (db.prepare<[string, string], { one: number }>(`SELECT 1 AS one FROM task_pauses x WHERE x.task_id=? AND x.applied=1 AND x.signal<>'held' AND ${livePauseSql("x")} LIMIT 1`).get(taskId, new Date(nowMs).toISOString())) return "the card is paused";
   if (db.prepare<[string], { one: number }>(`SELECT 1 AS one FROM task_questions q WHERE q.task_id=? AND ${UNANSWERED_QUESTION}`).get(taskId)) return "the card waits for a decision";
   if (db.prepare<[string], { one: number }>(`SELECT 1 AS one FROM tasks t WHERE t.id=? AND ${CRITICAL_WAITING}`).get(taskId)) return "the card waits for an owner decision";
-  // A card whose planning step is under way does not hold the rows behind it.
-  const planning = nextStep(db, taskId);
-  if (planning?.kind === "wait") return `planning: ${planning.why}`;
+  // A card returned with a plan defect has no lead; after the owner chose a split at the version limit it waits for the manager's split, not for a new one.
+  if (splitHeld(db, taskId)) return "the card waits for the manager's split";
   const refusal = refusedUntilEdit(db, taskId);
   if (refusal) return `the builder refused the card: ${refusal}. It starts again after its description is edited`;
   return null;
 }
 
-/** The builder's refusal of this stay (and pipeline run) that no later edit of the description has answered. */
+/** The builder's refusal of this stay that no later edit of the description has answered. */
 function refusedUntilEdit(db: Database, taskId: string): string | null {
   const stay = currentStay(db, taskId)?.stay;
   const last = stay ? latestAutoUnassignedForStay(db, taskId, stay) : undefined;
   if (!last || !needsCardEdit(last)) return null;
-  const run = last.step ? pipelineRun(db, taskId) : null;
-  if (last.step && (!run || last.createdAt < run.at)) return null;
   const edited = db.prepare<[string], { at: string | null }>("SELECT description_edited_at AS at FROM tasks WHERE id=?").get(taskId)?.at;
   // Compared with the claim time, so an edit made while the refusal was in flight counts.
   return edited && edited > last.createdAt ? null : last.error || last.reasonCode;
@@ -90,10 +87,8 @@ export function unassignedHeadHold(db: Database, taskId: string, stay: string | 
   }
   if (stay !== null) {
     const last = latestAutoUnassignedForStay(db, taskId, stay);
-    // A planning step whose session ran is the pipeline's to judge; one of an ended run, or of a card that left the pipeline, holds nothing.
-    const run = last?.step ? pipelineRun(db, taskId) : null;
     // A refusal that waits for an edit of the card never holds the head: the card is skipped instead.
-    if (last?.state === "refused" && !needsCardEdit(last) && !(last.step && (last.threadId || !run || last.createdAt < run.at))) {
+    if (last?.state === "refused" && !needsCardEdit(last)) {
       const reason = last.error ?? last.reasonCode ?? "refused";
       if (last.retryAfter === null) return { kind: "refused", reason };
       const retryAfterMs = Date.parse(last.retryAfter);

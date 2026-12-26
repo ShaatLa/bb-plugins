@@ -103,17 +103,6 @@ it("removes an archived predecessor, keeps its replacement and records history o
   expect(f.store.tasks.listComments(f.task.id)).toHaveLength(1);
 });
 
-it.each(["discovery", "planner", "critic"])("does not inherit the parent of an archived %s pipeline session", async (step) => {
-  const f = setup();
-  f.add("thr_step", true);
-  const now = new Date().toISOString();
-  f.bb.storage.database().prepare(`INSERT INTO scheduled_starts(id, task_id, project_id, start_at, mode, setter, state, thread_id, created_at, updated_at, step)
-    VALUES ('start', ?, ?, ?, 'spawn_gate', 'Work Board', 'launched', 'thr_step', ?, ?, ?)`)
-    .run(f.task.id, f.project.id, now, now, now, step);
-  expect(await reconcileTaskThreads(f.bb, f.store.tasks, f.task.id)).toEqual([]);
-  expect(f.store.tasks.listComments(f.task.id).map((comment) => comment.body)).not.toContain(expect.stringContaining("parent fallback"));
-});
-
 it("inherits the latest worker's nearest available BB ancestor and continues upward after it is archived", async () => {
   const f = setup();
   const older = f.add("thr_old", true, "thr_older_parent");

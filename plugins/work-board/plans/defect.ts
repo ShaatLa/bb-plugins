@@ -5,7 +5,7 @@ import { publishCommentsChanged, publishTasksChanged } from "../api";
 import { liveManager } from "../notices/once";
 import { removeExemption } from "../plan-exemption/record";
 import { syncPlanDebt } from "../plan-debt/store";
-import { ensurePlanIterationHold } from "../plans/iteration-limit";
+import { ensurePlanIterationHold } from "./iteration-limit";
 import { autoDispatchEnabled } from "../queue/auto-settings";
 import { queueReturnToPlanning } from "../queue/store";
 import { retireLead } from "../session-roles/service";
@@ -15,7 +15,6 @@ import { isClosedStatus, isCriticalWork, planningStatusOf } from "../shared/work
 import { deliverReport } from "../steer";
 import { dispatchOracle, type OracleSnapshot } from "../structured/oracle";
 import { triageEnabled, writeTriage } from "../triage/store";
-import { pipelineRun, stepStarts } from "./state";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 const parameters = z.strictObject({ key: z.string().min(1), version: z.number().int().positive(), missed: z.string().trim().min(1).max(4000), failure: z.string().trim().min(1).max(4000) });
@@ -34,20 +33,19 @@ export function returnDefect(db: Database, store: TasksApiStore, input: Input, s
     const plan = db.prepare<[string], { version: number; state: string; approved_version: number | null }>("SELECT version,state,approved_version FROM task_plans WHERE task_id=?").get(task.id);
     if (!plan || plan.state !== "approved" || plan.version !== input.version || plan.approved_version !== input.version) throw new Error("the reported version is not the current approved plan");
     const planning = planningStatusOf(project);
-    if (!planning || !triageEnabled(db, project.id) || !autoDispatchEnabled(db, project.id)) throw new Error("the planning pipeline is not enabled in this project");
+    if (!planning || !triageEnabled(db, project.id) || !autoDispatchEnabled(db, project.id)) throw new Error("planning, triage and automatic queue dispatch are not all on in this project, so no new lead would start");
     // A lead often starts development without moving the card out of the planning status.
     if (task.status !== planning && !isCriticalWork(project, task.status)) throw new Error(`the card is in the ${task.status} status, which is not a working status; move it to ${planning} or a development status`);
     const old = db.prepare<[string], { critical: number }>("SELECT critical FROM task_triage WHERE task_id=?").get(task.id);
-    const at = new Date(Math.max(Date.now(), ...stepStarts(db, task.id).map(row => Date.parse(row.createdAt) + 1))).toISOString();
+    const at = new Date().toISOString();
     const report = store.tasks.createComment({ taskId: task.id, threadId: input.caller, kind: "agent", authorName: "Agent", body: `Plan defect in approved v${input.version}\n\nMissed: ${input.missed}\n\nFailure: ${input.failure}` });
     db.prepare("UPDATE task_plans SET state='changes_requested', updated_at=? WHERE task_id=?").run(at, task.id);
     retireLead(db, task.id, lead);
     removeExemption(db, task.id);
     writeTriage(db, task.id, { route: "planning", critical: old?.critical === 1, reason: "plan defect", byThreadId: input.caller, at });
-    db.prepare("UPDATE task_triage SET run_at=?,outcome=NULL,question_id=NULL,owes=NULL,defect_comment_id=? WHERE task_id=?").run(at, report.id, task.id);
+    db.prepare("UPDATE task_triage SET defect_comment_id=? WHERE task_id=?").run(report.id, task.id);
     store.tasks.updateTask(task.id, { status: planning, statusLog: { by: "Work Board", cause: "plan defect" } });
     queueReturnToPlanning(db, task.id);
-    if (!pipelineRun(db, task.id)) throw new Error("the project does not meet the planning pipeline prerequisites");
     syncPlanDebt(db, task.id);
     ensurePlanIterationHold(db, store.tasks, task.id, snapshots);
     return { task, lead, report };

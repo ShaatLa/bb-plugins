@@ -26,9 +26,7 @@ Fetch files with `bb work-board attachment get ID --out PATH`. Follow omission h
 
 In a project with `triage=on`, `preflight` and `show` may print a `Triage:` line. Follow it: Fast Track has no plan, launch the executor directly; Planning needs an approved plan first, and a critical card also needs the owner's approval. The project manager triages an unstarted card with `work_board_triage_card {key, route, reason, critical?}`.
 
-A triaged card may be planned by the planning pipeline, one fresh session per step (discovery, planner, critic). In a step session do only your step: discovery saves the Context Pack, the planner saves the plan, the critic reviews it; then end your turn. Work Board submits the plan to the critic. A planner asks the owner with `question add` and ends; if the card is too large for one plan, it runs `bb work-board plan decompose KEY --file PATH` with 2–4 `{title, description, dod: [text], dependsOn: [index]}` instead.
-
-A reported plan defect puts the card first in the queue for a new planner and tells the manager once. When the builder refuses a card's description (`builder:invalid_scope`, for example no usable `Scope:` line), the manager is told and the owner is not asked: the manager edits the description, the queue skips the card until then and starts it by itself afterwards. `bb work-board pause` run from the manager's thread takes the report off the card; the Current state keeps its text.
+A reported plan defect puts the card first in the queue for a new lead and tells the manager once. When the builder refuses a card's description (`builder:invalid_scope`, for example no usable `Scope:` line), the manager is told and the owner is not asked: the manager edits the description, the queue skips the card until then and starts it by itself afterwards. `bb work-board pause` run from the manager's thread takes the report off the card; the Current state keeps its text.
 
 ## Work and handoff
 

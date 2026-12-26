@@ -5024,127 +5024,33 @@ it("ignores retired project settings for new and existing imports", async () => 
   expect(paged.store.tasks.getComment(evidence.id)?.body).toBe("Reviewed");
 });
 
-describe("Context Pack archive history", () => {
-  it("round trips a marked proof with a context pack in normal and paged archives", async () => {
-    const source = await seed();
-    const { createContextPackStore } = await import("../context-pack/store");
-    const pack = { scope: [], files: [{ path: "src/index.ts", mode: "change" as const, contracts: [] }], uiComponents: [], sources: ["source"] };
-    createContextPackStore(source.bb, source.store).save(source.task.id, pack, { kind: "person", threadId: null, name: "Owner" });
-    const db = source.bb.storage.database();
-    db.transaction(() => createDod(db, source.store.tasks, source.task.id, ["Deliver the result"], false, "Owner"))();
-    const proof = source.store.tasks.createComment({ taskId: source.task.id, kind: "user", authorName: "Owner", body: "Decision proof" });
-    db.transaction(() => setDodChecked(db, source.store.tasks, source.task.id, readDod(db, source.task.id)!.items[0]!.id, true, proof.id, "Owner"))();
-    db.prepare("UPDATE comments SET decision=1 WHERE id=?").run(proof.id);
-    for (const paged of [false, true]) {
-      if (paged) db.prepare("UPDATE tasks SET description=? WHERE id=?").run("x".repeat(1024 * 1024 + 8), source.task.id);
-      const root = join(await directory(), "archive");
-      await exportProject(source.bb, source.store, source.project.id, root, undefined, { pageLargeTaskRecords: paged });
-      const manifest = JSON.parse(await readFile(join(root, "project.json"), "utf8"));
-      expect(paged ? manifest.recordVersion : manifest.version).toBe(48);
-      const target = setup();
-      await importProject(target.bb, target.store, root, false);
-      expect(target.store.tasks.getComment(proof.id)?.decision).toBe(true);
-      expect(readDod(target.bb.storage.database(), source.task.id)?.items[0]?.checked).toBe(true);
-      expect(createContextPackStore(target.bb, target.store).get(source.task.id)?.pack).toEqual(pack);
-      await importProject(source.bb, source.store, root, false);
-    }
-  });
-  it("retains compatible histories and rejects conflicting versions even with overwrite", async () => {
-    const source = await seed();
-    const { createContextPackStore } = await import("../context-pack/store");
-    const packs = createContextPackStore(source.bb, source.store);
-    const author = { kind: "agent" as const, threadId: "thr_example", name: "Agent" };
-    const pack = { scope: [], files: [{ path: "src/index.ts", mode: "change" as const, contracts: [] }], uiComponents: [], sources: ["source"] };
-    const older = join(await directory(), "old");
-    await exportProject(source.bb, source.store, source.project.id, older);
-    packs.save(source.task.id, pack, author);
-    const first = join(await directory(), "first");
-    await exportProject(source.bb, source.store, source.project.id, first);
-    packs.save(source.task.id, { ...pack, sources: ["another"] }, author);
-    const second = join(await directory(), "second");
-    await exportProject(source.bb, source.store, source.project.id, second);
-    const target = setup();
-    await importProject(target.bb, target.store, first, false);
-    await importProject(target.bb, target.store, second, true);
-    await importProject(target.bb, target.store, first, true);
-    await importProject(target.bb, target.store, older, true);
-    const targetPacks = createContextPackStore(target.bb, target.store);
-    expect(targetPacks.list(source.task.id)).toHaveLength(2);
-    const recordPath = join(first, "tasks", `${source.task.id}.json`);
-    const record = JSON.parse(await readFile(recordPath, "utf8"));
-    record.contextPacks[0].author.name = "Other";
-    await writeFile(recordPath, jsonText(record));
-    await expect(importProject(target.bb, target.store, first, true)).rejects.toThrow(/Context Pack/);
-    expect(targetPacks.list(source.task.id)).toHaveLength(2);
-  });
-});
-
-it("exports, imports and reports on a DoD card with a large Context Pack history", async () => {
+it("imports a paged v45 archive whose inline card carries a Context Pack history, and drops the history", async () => {
   const source = await seed();
-  createDod(source.bb.storage.database(), source.store.tasks, source.task.id, ["Deliver the result"], false, "Owner");
   const db = source.bb.storage.database();
-  const author = { kind: "agent", threadId: "thr_example", name: "Agent" };
-  const pack = { scope: [], files: [{ path: "src/index.ts", mode: "change", contracts: [] }], uiComponents: [], sources: ["x".repeat(65000)] };
-  const insert = db.prepare("INSERT INTO task_context_pack_versions(task_id,version,created_at,author,payload) VALUES(?,?,?,?,?)");
-  for (let version = 1; version <= 115; version++) insert.run(source.task.id, version, "2026-01-01T00:00:00.000Z", JSON.stringify(author), JSON.stringify(pack));
-  db.prepare("INSERT INTO report_type_routes(project_id,kind,route) VALUES (?, ?, ?)").run(source.project.id, "ready", "none");
-  source.harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => makeThreadResponse({ id: threadId, status: "active" }));
-  const report = await source.harness.runCli(["report", source.task.key, "--kind", "ready", "--body", "The result is ready."], { threadId: "thr_saved_worker" });
-  expect(report.exitCode, JSON.stringify(report)).toBe(0);
-  const out = join(await directory(), "large");
-  await exportProject(source.bb, source.store, source.project.id, out);
+  db.transaction(() => createDod(db, source.store.tasks, source.task.id, ["Deliver the result"], false, "Owner"))();
+  // A paged archive holds at least one paged record: another card provides it.
+  db.prepare("UPDATE tasks SET description=? WHERE id=?").run("x".repeat(TASK_MAX_BYTES + 8), source.child.id);
+  const root = join(await directory(), "archive");
+  await exportProject(source.bb, source.store, source.project.id, root, undefined, { pageLargeTaskRecords: true });
+  const manifestPath = join(root, "project.json"), recordPath = join(root, "tasks", `${source.task.id}.json`);
+  const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+  expect(manifest.version).toBe(40);
+  manifest.recordVersion = 45;
+  await writeFile(manifestPath, jsonText(manifest));
+  const record = JSON.parse(await readFile(recordPath, "utf8"));
+  const pack = { scope: [], files: [], uiComponents: [], sources: ["x".repeat(65_000)] };
+  record.contextPacks = Array.from({ length: 40 }, (_, i) => ({ version: i + 1, createdAt: "2026-01-01T00:00:00.000Z", author: { kind: "agent", threadId: "thr_example", name: "Agent" }, pack }));
+  await writeFile(recordPath, jsonText(record));
+  expect((await readFile(recordPath)).length).toBeGreaterThan(2 * TASK_MAX_BYTES);
   const target = setup();
-  await importProject(target.bb, target.store, out, false);
-  const { createContextPackStore } = await import("../context-pack/store");
-  expect(createContextPackStore(target.bb, target.store).list(source.task.id)).toHaveLength(115);
+  await importProject(target.bb, target.store, root, false);
+  await importProject(target.bb, target.store, root, true);
+  expect(target.store.tasks.getTask(source.task.id)?.title).toBe(source.task.title);
   expect(readDod(target.bb.storage.database(), source.task.id)?.items).toHaveLength(1);
-});
-
-it("does not impose pack limits on unrelated cards or reject a large ordinary card when adding a pack", async () => {
-  const source = await seed();
-  const first = source.task, second = source.child;
-  const { createContextPackStore } = await import("../context-pack/store");
-  const packStore = createContextPackStore(source.bb, source.store);
-  const author = { kind: "agent" as const, threadId: "thr_example", name: "Agent" };
-  const pack = { scope: [], files: [], uiComponents: [], sources: ["source"] };
-  source.bb.storage.database().prepare("UPDATE tasks SET description=? WHERE id=?").run("x".repeat(1_300_000), first.id);
-  const out = join(await directory(), "out");
-  await exportProject(source.bb, source.store, source.project.id, out);
-  packStore.save(second.id, pack, author);
-  await exportProject(source.bb, source.store, source.project.id, out);
-  const target = setup();
-  await importProject(target.bb, target.store, out, false);
-  packStore.save(first.id, pack, author);
-  await exportProject(source.bb, source.store, source.project.id, out);
-  await importProject(target.bb, target.store, out, true);
-});
-
-it("does not scan unrelated DoD cards when saving a Context Pack", async () => {
-  const source = await seed();
-  createDod(source.bb.storage.database(), source.store.tasks, source.child.id, ["Done"], false, "Owner");
-  source.bb.storage.database().prepare("UPDATE tasks SET description=? WHERE id=?").run("-----BEGIN PRIVATE KEY-----", source.child.id);
-  const { createContextPackStore } = await import("../context-pack/store");
-  const packs = createContextPackStore(source.bb, source.store);
-  expect(() => packs.save(source.task.id, { scope: [], files: [], uiComponents: [], sources: ["source"] }, { kind: "person", threadId: null, name: "Owner" })).not.toThrow();
-});
-
-it("retains the two MiB ordinary allowance for DoD cards when packs exist", async () => {
-  const source = await seed();
-  createDod(source.bb.storage.database(), source.store.tasks, source.task.id, ["Done"], false, "Owner");
-  source.bb.storage.database().prepare("UPDATE tasks SET description=? WHERE id=?").run("x".repeat(1_300_000), source.task.id);
-  const { createContextPackStore } = await import("../context-pack/store");
-  const packs = createContextPackStore(source.bb, source.store);
-  const pack = { scope: [], files: [], uiComponents: [], sources: ["source"] };
-  const author = { kind: "person" as const, threadId: null, name: "Owner" };
-  const out = join(await directory(), "out");
-  await exportProject(source.bb, source.store, source.project.id, out);
-  packs.save(source.child.id, pack, author);
-  await exportProject(source.bb, source.store, source.project.id, out);
-  const target = setup();
-  await importProject(target.bb, target.store, out, false);
-  packs.save(source.task.id, pack, author);
-  await exportProject(source.bb, source.store, source.project.id, out);
-  await importProject(target.bb, target.store, out, true);
+  const again = join(await directory(), "again");
+  await exportProject(target.bb, target.store, source.project.id, again, undefined, { pageLargeTaskRecords: true });
+  expect(JSON.parse(await readFile(join(again, "project.json"), "utf8")).recordVersion).toBeLessThan(45);
+  expect(JSON.parse(await readFile(join(again, "tasks", `${source.task.id}.json`), "utf8"))).not.toHaveProperty("contextPacks");
 });
 
 it("carries the stopped-lead settings as v47 only when one differs from its default", async () => {

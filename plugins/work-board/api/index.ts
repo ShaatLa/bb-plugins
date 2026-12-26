@@ -1,8 +1,6 @@
 import { initializeTasksSchema } from "../db/schema";
-import { installPackWriteMonitor } from "../archive/write-monitor";
-import { createContextPackStore } from "../context-pack/store";
 import { workerAttachmentSql } from "../activity/qualification";
-import { assertCardOrdinaryBudget, assertContextPackRecordBudget } from "../archive/card-size";
+import { assertCardOrdinaryBudget } from "../archive/card-size";
 import { activeLimitHandlers } from "../active-limit";
 import { autoLimitHandlers } from "../active-limit/auto";
 import { diagnosticText, holdText, resumeHold, readFactsIfLimited } from "../active-limit/admission";
@@ -32,7 +30,6 @@ import { createDependencyStore } from "../dependencies/store";
 import { createPlanStore, PlanError } from "../plans/store";
 import { createPlanValidation } from "../plans/validator";
 import { createPlanNoteStore } from "../plans/notes";
-import { isPastStep, isStepThread } from "../pipeline/state";
 import { deliverPlanReview, reviewerProblem, wakeReviewer } from "../plans/delivery";
 import { cardInWork, noticeLeftApproved } from "../plans/notice";
 import { recordScopeChange } from "../plans/scope-record";
@@ -147,8 +144,6 @@ export interface TasksApiStore {
 export function createStore(bb: BbPluginApi): TasksApiStore {
   const database = bb.storage.database();
   initializeTasksSchema(database, (message) => bb.log.info(message));
-  let budgetStore: TasksApiStore | undefined;
-  installPackWriteMonitor(database, taskId => { if (budgetStore) assertContextPackRecordBudget(bb, budgetStore, taskId); });
   const tasks = createTasksStore(database, (message) => bb.log.info(message));
   const closures = createClosureService(bb, tasks, closeNoticeHooks(bb));
   // A closure is evaluated once, after the commit that wrote it; the RPC and CLI paths ask the same evaluation.
@@ -248,7 +243,6 @@ export function createStore(bb: BbPluginApi): TasksApiStore {
         }));
     },
   };
-  budgetStore = apiStore;
   tasks.setDodMeter(taskId => assertCardOrdinaryBudget(bb, apiStore, taskId));
   return apiStore;
 }
@@ -1023,8 +1017,6 @@ function runNoteWrite<T extends { taskId: string }>(bb: BbPluginApi, store: Task
   }
 }
 
-const NOTHING_TO_DELIVER: Awaited<ReturnType<typeof deliverPlanReview>> = { delivered: "sent", threadId: null, deliveries: [] };
-
 /**
  * Plan decisions: feedback and approval by the owner (RPC) or by the assigned reviewer thread (CLI only; `version` is
  * then the version the reviewer read), with the message to the session that waits on the review. Reviewer-only writes
@@ -1053,8 +1045,7 @@ export function createPlanReviewFlow(bb: BbPluginApi, store: TasksApiStore) {
       // The feedback is saved above; delivery only wakes the author, and its failure is reported, not undone.
       const text = () => buildFeedbackMessage({ taskKey, version, notes: orderNotes(sent, body), by: reviewerVersion === undefined ? "the owner" : actorLabel(by), reviewer, holdInstruction: iterationHoldInstruction(planIterationDecision(bb.storage.database(), store.tasks, taskId).decision) });
       const recipients = plans.resultRecipients(taskId, version);
-      // A planner of an ended run is archived; the next one reads the notes on the card.
-      const delivery = isPastStep(bb.storage.database(), taskId, recipients.actor) ? NOTHING_TO_DELIVER : await deliverPlanReview(bb, {
+      const delivery = await deliverPlanReview(bb, {
         taskId,
         recipients,
         text,
@@ -1073,8 +1064,7 @@ export function createPlanReviewFlow(bb: BbPluginApi, store: TasksApiStore) {
         ? buildOwnerPendingMessage({ taskKey, version, by: actorLabel(by), note: given })
         : buildApprovalMessage({ taskKey, version, by: reviewerVersion === undefined ? "the owner" : actorLabel(by), note: given });
       const recipients = plans.resultRecipients(taskId, version);
-      // A pipeline planner does no development: the lead starts on the approved plan, so the final approval is not sent to it.
-      const delivery = (!ownerPending && isStepThread(bb.storage.database(), taskId, recipients.actor)) || isPastStep(bb.storage.database(), taskId, recipients.actor) ? NOTHING_TO_DELIVER : await deliverPlanReview(bb, {
+      const delivery = await deliverPlanReview(bb, {
         taskId,
         recipients,
         text: message,
@@ -1132,7 +1122,6 @@ export function registerHandlers(
   pauseTask: (input: Parameters<PluginRpcHandlers<typeof tasksRpcContract>["pauseTask"]>[0], trustedCliThread?: string | import("@get-bb/plugin-sdk").ExperimentalPluginRpcHandlerContext) => ReturnType<PluginRpcHandlers<typeof tasksRpcContract>["pauseTask"]>;
   createTask: (input: Parameters<PluginRpcHandlers<typeof tasksRpcContract>["createTask"]>[0], trustedCliThread?: string | import("@get-bb/plugin-sdk").ExperimentalPluginRpcHandlerContext) => ReturnType<PluginRpcHandlers<typeof tasksRpcContract>["createTask"]>;
 } {
-  const contextPacks = createContextPackStore(bb, store);
   const dependencies = createDependencyStore(bb.storage.database(), store.tasks);
   const plans = createPlanStore(bb.storage.database(), store.tasks);
   // Plan writes report refusals as results; every success logs a system comment, so both feeds refresh.
@@ -1274,14 +1263,6 @@ export function registerHandlers(
       const page = rows.slice(0, limit);
       return { entries: page, nextCursor: rows.length > limit ? page.at(-1)!.id as number : null };
     },
-    getContextPack: ({ taskId, version }) => ({ contextPack: contextPacks.get(taskId, version) }),
-    listContextPacks: ({ taskId }) => ({ versions: contextPacks.list(taskId) }),
-    saveContextPack: ({ taskId, pack, author }) => {
-      const contextPack = contextPacks.save(taskId, pack, author);
-      const task = store.tasks.getTask(taskId)!;
-      publishTasksChanged(bb, taskId, task.projectId);
-      return { contextPack };
-    },
     getTaskPlan: ({ taskId, version }) => {
       const plan = plans.get(taskId, version);
       return { plan: plan && { ...plan, noteCounts: planNotes.counts(taskId) } };
@@ -1409,9 +1390,7 @@ export function registerHandlers(
           ? buildApprovalMessage({ taskKey: task.key, version, by: "the owner" })
           : () => buildStateChangeMessage({ taskKey: task.key, version, holdInstruction: iterationHoldInstruction(planIterationDecision(bb.storage.database(), store.tasks, taskId).decision), reviewer: result.plan.reviewer.kind === "thread" && result.plan.reviewer.threadId ? result.plan.reviewer.threadId : "owner" });
         const recipients = plans.resultRecipients(taskId, version);
-        // As in `approve` above: a pipeline planner is not told to start the work.
-        if (!(state === "approved" ? isStepThread : isPastStep)(bb.storage.database(), taskId, recipients.actor))
-          deliveries = (await deliverPlanReview(bb, { taskId, recipients, text, copyText: (actor) => buildResultCopyMessage({ taskKey: task.key, headline: (typeof text === "string" ? text : text()).split("\n")[0]!, actor }) })).deliveries;
+        deliveries = (await deliverPlanReview(bb, { taskId, recipients, text, copyText: (actor) => buildResultCopyMessage({ taskKey: task.key, headline: (typeof text === "string" ? text : text()).split("\n")[0]!, actor }) })).deliveries;
       }
       if (before === "approved" && state !== "approved")
         await noticeLeftApproved(bb, store.tasks, { taskId, version: result.plan.version, state, reason: "the owner changed its state", changedBy: author.threadId, inWork, exclude: deliveries.map((entry) => entry.threadId) });

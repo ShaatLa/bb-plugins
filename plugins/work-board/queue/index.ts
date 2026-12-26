@@ -1,7 +1,6 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
 import { publishTasksChanged } from "../api";
-import { advancePipelines } from "../pipeline/advance";
 import { sweepAutoDispatch } from "./auto-dispatch";
 import { sweepQueueStarts } from "./executor-start";
 import { drainQueueNotices, recoverQueueNotices, retireQueueNotices } from "./notices";
@@ -26,7 +25,7 @@ export function registerQueue(bb: BbPluginApi, store: TasksApiStore): () => void
     return drainQueueNotices(bb);
   });
   // The queues: each head is looked at again on every change and every minute (capacity has no events); a reminder is written at most once per stay.
-  const sweepStart = async () => { await sweepStartQueues(bb, (projectId, taskId) => publishTasksChanged(bb, taskId, projectId), Date.now, store); await sweepQueueStarts(bb, store); const planning = advancePipelines(bb, store); if (planning) await planning; await sweepAutoDispatch(bb, store); await sweepIdleReminders(bb, store); };
+  const sweepStart = async () => { await sweepStartQueues(bb, (projectId, taskId) => publishTasksChanged(bb, taskId, projectId), Date.now, store); await sweepQueueStarts(bb, store); await sweepAutoDispatch(bb, store); await sweepIdleReminders(bb, store); };
   const stopChanged = onQueueChanged(() => { void sweepStart(); });
   bb.onDispose(stopChanged);
   // A removal for any reason (closed, review, archived or deleted card or session, a launch) shifts the ranks of cards behind it, in every destination: they all refresh.
@@ -56,12 +55,6 @@ export function registerQueue(bb: BbPluginApi, store: TasksApiStore): () => void
   bb.onDispose(() => { stopAttachments(); clearTimeout(attachmentTimer); });
   bb.background.schedule("start-queue", "* * * * *", sweepStart);
   void sweepStart();
-  // A planning step's session that stops is what the pipeline waits for.
-  for (const type of ["thread.idle", "thread.failed"] as const) {
-    bb.events.on(type, ({ thread }) => {
-      if (db.prepare<[string], { one: number }>("SELECT 1 AS one FROM scheduled_starts WHERE step IS NOT NULL AND thread_id=? LIMIT 1").get(thread.id)) void sweepStart();
-    });
-  }
   // An executor thread that is archived or deleted leaves nobody to work its queue: the cards leave it.
   for (const type of ["thread.archived", "thread.deleted"] as const) {
     bb.events.on(type, ({ thread }) => {

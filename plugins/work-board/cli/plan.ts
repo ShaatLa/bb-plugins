@@ -27,8 +27,6 @@ export interface PlanCliDeps {
   ) => Promise<string | undefined>;
   taskAuthor: (ctx: PluginCliContext) => string;
   keyPositional: { readonly name: "key-or-id"; readonly description: string; readonly required: true };
-  /** Splits a planning-pipeline card; only its planner session may. */
-  decompose: (taskId: string, cards: unknown, callerThread: string | null) => string[];
   jsonOption: { type: "boolean"; description: string };
   machineOption: { type: "string"; placeholder: string; description: string };
 }
@@ -36,7 +34,7 @@ export interface PlanCliDeps {
 const MAX_VERSION = 1_000_000;
 const lines = (added: number, removed: number) => `+${added} −${removed} lines`;
 export function planCommands(deps: PlanCliDeps) {
-  const { bb, domain, review, guard, resolveTask, resolveClientHostId, readTextOption, taskAuthor, decompose } = deps;
+  const { bb, domain, review, guard, resolveTask, resolveClientHostId, readTextOption, taskAuthor } = deps;
   const common = { json: deps.jsonOption };
   const writeOptions = {
     "base-version": { type: "integer" as const, min: 0, max: MAX_VERSION, required: true as const, placeholder: "N", description: "Plan version you edited from (0 for the first version); `plan show` prints it" },
@@ -167,9 +165,8 @@ export function planCommands(deps: PlanCliDeps) {
         "  bb work-board plan resolve KEY N1 … --version N",
         "  bb work-board plan reopen KEY N1 … --version N",
         "  bb work-board plan approve KEY --version N [--note TEXT]",
-        "  bb work-board plan decompose KEY --file PATH",
       ].join("\n"),
-      positionals: [{ name: "subcommand", description: "show, set, edit, restore, log, diff, submit, notes, reply, reviews, note, feedback, dismiss, resolve, reopen, approve or decompose", variadic: true }],
+      positionals: [{ name: "subcommand", description: "show, set, edit, restore, log, diff, submit, notes, reply, reviews, note, feedback, dismiss, resolve, reopen or approve", variadic: true }],
       options: common,
       run(input) {
         const [subcommand] = input.positionals.subcommand;
@@ -540,21 +537,6 @@ export function planCommands(deps: PlanCliDeps) {
         }),
       ]),
     ),
-    "plan decompose": cliCommand({
-      summary: "Planning-pipeline planner: split the card into 2-4 subcards instead of planning it",
-      positionals: [deps.keyPositional],
-      options: { file: { type: "string", required: true, description: 'JSON array of 2-4 {title, description, dod: [text], dependsOn: [index]}' }, machine: deps.machineOption, json: deps.jsonOption },
-      run(input, ctx) {
-        return guard(async () => {
-          const task = await resolveTask(domain, input.positionals["key-or-id"]);
-          const text = await body(ctx, input.options.machine, input.options.file);
-          let cards: unknown;
-          try { cards = JSON.parse(text ?? ""); } catch { return fail("The file is not valid JSON", "invalid_value"); }
-          const keys = decompose(task.id, cards, ctx.threadId ?? null);
-          return input.options.json ? JSON.stringify({ keys }) : `${task.key} split into ${keys.join(", ")}. End your turn.`;
-        });
-      },
-    }),
     "plan approve": cliCommand({
       summary: "Reviewer: approve the plan; refused while any reviewer note is a draft or unresolved",
       positionals: [deps.keyPositional],

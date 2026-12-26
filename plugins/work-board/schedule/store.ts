@@ -10,7 +10,6 @@ import { formatStartTime, withoutFinalPeriod } from "./when";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 export type StartMode = "spawn_gate" | "preset";
-export type PipelineStep = "discovery" | "planner" | "critic";
 export type StartState = "launching" | "launched" | "refused" | "unknown" | "canceled";
 /** What a start launches. A Work Board launch is an agent; `preset` is the stored mode name of it. */
 export type Launch = { mode: "spawn_gate"; args: string[] } | { mode: "preset"; agent: StartAgent; brief?: string };
@@ -29,8 +28,6 @@ export interface ScheduledStart {
   queueStay: string | null;
   /** Non-null for Work Board automatic unassigned launches (`auto_unassigned`). */
   origin: string | null;
-  /** The planning pipeline step this automatic launch starts; null for a lead. */
-  step: PipelineStep | null;
   /** Earliest retry time for a retryable automatic refusal; null when permanent or not applicable. */
   retryAfter: string | null;
   /** Sticky structural attachment refusal reason; later callbacks cannot convert this child to lead. */
@@ -41,7 +38,7 @@ interface Row {
   id: string; task_id: string; project_id: string; start_at: string; mode: StartMode; builder_args: string | null; agent: string | null; extra_instructions: string | null;
   setter: string; state: StartState; launch_id: string | null; attempted_at: string | null; thread_id: string | null; parent_thread_id: string | null;
   attached: number; error: string | null; reason_code: string | null; manual: number; queue_stay: string | null;
-  origin: string | null; step: PipelineStep | null; retry_after: string | null; auto_attach_blocked: string | null; created_at: string; updated_at: string;
+  origin: string | null; retry_after: string | null; auto_attach_blocked: string | null; created_at: string; updated_at: string;
 }
 /** The notice of such a refusal; it goes to the project's manager only. */
 export const CARD_REFUSED_NOTICE = "card_refused";
@@ -56,7 +53,7 @@ export const toStart = (row: Row): ScheduledStart => ({
   builderArgs: row.builder_args ? (JSON.parse(row.builder_args) as string[]) : null, agent: row.agent ? (JSON.parse(row.agent) as StartAgent) : null, extraInstructions: row.extra_instructions,
   setter: row.setter, state: row.state, launchId: row.launch_id, attemptedAt: row.attempted_at,
   threadId: row.thread_id, parentThreadId: row.parent_thread_id, attached: row.attached === 1, error: row.error, reasonCode: row.reason_code, manual: row.manual === 1, queueStay: row.queue_stay,
-  origin: row.origin, step: row.step, retryAfter: row.retry_after, autoAttachBlocked: row.auto_attach_blocked,
+  origin: row.origin, retryAfter: row.retry_after, autoAttachBlocked: row.auto_attach_blocked,
   createdAt: row.created_at, updatedAt: row.updated_at,
 });
 
@@ -146,14 +143,14 @@ export function claimManualStart(db: Database, input: NewStart): ScheduledStart 
  * and a fresh `launchId`, sharing `one_active_start` with manual Start now.
  */
 export function claimAutoUnassignedStart(db: Database, input: {
-  taskId: string; args: string[]; setter: string; parentThreadId: string; launchId: string; stay: string; step?: PipelineStep | null;
+  taskId: string; args: string[]; setter: string; parentThreadId: string; launchId: string; stay: string;
 }): ScheduledStart {
   const card = cardFacts(db, input.taskId);
   if (!card) throw new Error("Task not found");
   const at = new Date().toISOString(), id = randomUUID();
   db.prepare<(string | null)[]>(
-    "INSERT INTO scheduled_starts(id,task_id,project_id,start_at,mode,builder_args,agent,extra_instructions,setter,state,launch_id,attempted_at,parent_thread_id,manual,queue_stay,origin,step,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,'launching',?,?,?,0,?,?,?,?,?)",
-  ).run(id, input.taskId, card.projectId, at, ...launchColumns({ mode: "spawn_gate", args: input.args }), input.setter, input.launchId, at, input.parentThreadId, input.stay, AUTO_UNASSIGNED_ORIGIN, input.step ?? null, at, at);
+    "INSERT INTO scheduled_starts(id,task_id,project_id,start_at,mode,builder_args,agent,extra_instructions,setter,state,launch_id,attempted_at,parent_thread_id,manual,queue_stay,origin,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,'launching',?,?,?,0,?,?,?,?)",
+  ).run(id, input.taskId, card.projectId, at, ...launchColumns({ mode: "spawn_gate", args: input.args }), input.setter, input.launchId, at, input.parentThreadId, input.stay, AUTO_UNASSIGNED_ORIGIN, at, at);
   return getStart(db, id)!;
 }
 

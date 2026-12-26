@@ -109,24 +109,3 @@ it.each(["mark-before-check", "check-before-mark"])("round trips a marked proof 
   }
   await source.harness.dispose();
 });
-
-it("round trips context packs and decision marks together in v46", async () => {
-  const source = createFakePluginHost({ pluginId: "work-board" });
-  const target = createFakePluginHost({ pluginId: "work-board" });
-  const store = createStore(source.bb), restored = createStore(target.bb);
-  const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
-  const task = store.tasks.createTask({ projectId: project.id, title: "Example" });
-  const { createContextPackStore } = await import("../context-pack/store");
-  const pack = { scope: ["plugins/example"], files: [], uiComponents: [], sources: [] };
-  createContextPackStore(source.bb, store).save(task.id, pack, { kind: "person", name: "Owner", threadId: null });
-  expect(captureProject(source.bb, store, project.id).manifest.version).toBe(45);
-  const comment = store.tasks.createComment({ taskId: task.id, kind: "user", authorName: "Owner", body: "Decision" });
-  source.bb.storage.database().prepare("UPDATE comments SET decision=1 WHERE id=?").run(comment.id);
-  const capture = captureProject(source.bb, store, project.id);
-  const archive = { manifest: capture.manifest, records: capture.records.map(r => archiveTaskSchema.parse(r)) };
-  expect(archive.manifest.version).toBe(46);
-  restoreProject(target.bb, restored, archive, new Map(), false);
-  expect(restored.tasks.getComment(comment.id)?.decision).toBe(true);
-  expect(createContextPackStore(target.bb, restored).get(task.id)?.pack).toEqual(pack);
-  await source.harness.dispose(); await target.harness.dispose();
-});

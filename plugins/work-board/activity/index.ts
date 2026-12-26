@@ -341,7 +341,7 @@ export function activityService(bb: BbPluginApi, store: TasksApiStore) {
       // Attached Spawn Gate attempts name the card a child was started for; only their original spawn request can attribute the child's first turn without a dispatch marker.
       const spawns = new Map<string, SpawnEvidence>();
       if (samples && threadIds.length) for (const row of db.prepare<string[], { task_id: string; thread_id: string; parent_thread_id: string; bb_project_id: string; detached_lead: number }>(`SELECT a.task_id, a.thread_id, a.parent_thread_id, a.bb_project_id,
-        CASE WHEN a.role='lead' AND s.origin='auto_unassigned' AND s.step IS NULL THEN 1 ELSE 0 END AS detached_lead
+        CASE WHEN a.role='lead' AND s.origin='auto_unassigned' THEN 1 ELSE 0 END AS detached_lead
         FROM active_card_gate_attempts a LEFT JOIN scheduled_starts s ON s.launch_id=a.launch_id
         WHERE a.state='attached' AND a.thread_id IN (${threadIds.map(() => "?").join(",")})`).all(...threadIds)) {
         const thread = snapshots.get(row.thread_id)?.thread;

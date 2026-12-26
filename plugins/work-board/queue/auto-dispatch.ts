@@ -11,7 +11,6 @@ import { lifecycleRevision } from "../activity/lifecycle-revision";
 import { callStartV2, isDefiniteRefusal, isRetryableRefusal, reasonCodeOf } from "../schedule/policy";
 import { startArgsSetting } from "../schedule/service";
 import { activeStart, bindAutoChild, cardFacts, claimAutoUnassignedStart, getStartByLaunchId, latestAutoUnassignedForStay, recordOutcome } from "../schedule/store";
-import { nextStep } from "../pipeline/state";
 import { errorMessage } from "../shared/errors";
 import { returnPass } from "../pause/return-pass";
 import { boosted, clearUnready, dispatchOrder, hasReturns, markUnready, returnProjects, unreadClears } from "../pause/returners";
@@ -29,12 +28,6 @@ import { currentStay, managerOf, projectRows, renewStay, START_QUEUE } from "./s
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 type Host = { facts: WorkFacts; verified: boolean };
-/** The planning step an unassigned start launches, with its run; null launches the lead. */
-const planningStep = (db: Database, taskId: string) => {
-  const next = nextStep(db, taskId);
-  return next?.kind === "step" ? { step: next.step, run: next.run } : null;
-};
-
 /** The actor an automatic start is recorded under. */
 export const AUTO_ACTOR = "Work Board";
 const MAX_STARTS_PER_PASS = 8;
@@ -164,7 +157,6 @@ async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: 
     args: string[];
     bbProjectId: string;
     hostId: string;
-    planning: ReturnType<typeof planningStep>;
   };
   // `unready`: the reason is the card's own, not the limit or another claim.
   type Verdict =
@@ -239,14 +231,13 @@ async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: 
         valid: () => managerOf(db, projectId) === expectedManager && (!expectedManager || lifecycleRevision(bb, expectedManager) === rev),
       };
     }
-    const planning = planningStep(db, row.task_id);
-    const argsResult = prepareUnassignedBuilderArgs(db, projectId, db.prepare<[string], { key: string }>("SELECT p.prefix || '-' || t.number AS key FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=?").get(row.task_id)!.key, planning?.step);
+    const argsResult = prepareUnassignedBuilderArgs(db, projectId, db.prepare<[string], { key: string }>("SELECT p.prefix || '-' || t.number AS key FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=?").get(row.task_id)!.key);
     if (!argsResult.ok) return { kind: "skip", why: `unassigned-wait:args:${argsResult.reason}`, valid: always, unready: true };
     const placement = await resolveAutoPlacement(bb, db, projectId, { fresh: true, nowMs });
     if (placement.kind !== "ready") {
       return { kind: "skip", why: `unassigned-wait:${placement.kind}:${"reason" in placement ? placement.reason : "full"}`, valid: always, unready: true };
     }
-    return { kind: "unassigned", proof, manager: manager.manager, args: argsResult.args, bbProjectId: placement.bbProjectId, hostId: placement.hostId, planning };
+    return { kind: "unassigned", proof, manager: manager.manager, args: argsResult.args, bbProjectId: placement.bbProjectId, hostId: placement.hostId };
   };
 
   /** Re-reads every higher-ranked skip from the host with nothing cached; a change means we rescan. */
@@ -367,7 +358,7 @@ async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: 
         if (limit !== null || skippedAbove.some((entry) => entry.why === "lead-unproven")) host = await readWorkFacts(bb, store, projectId);
         const stale = await revalidateHigher(skippedAbove);
         if (stale) return stale.stop ? "none" : "retry";
-        const freshArgs = prepareUnassignedBuilderArgs(db, projectId, db.prepare<[string], { key: string }>("SELECT p.prefix || '-' || t.number AS key FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=?").get(row.task_id)!.key, verdict.planning?.step);
+        const freshArgs = prepareUnassignedBuilderArgs(db, projectId, db.prepare<[string], { key: string }>("SELECT p.prefix || '-' || t.number AS key FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=?").get(row.task_id)!.key);
         if (!freshArgs.ok) return "retry";
 
         const launchId = randomUUID();
@@ -377,7 +368,6 @@ async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: 
           const skip = unassignedCandidateSkip(db, row.task_id, { nowMs });
           if (skip) throw new AutoSelectionChanged(skip);
           if (hasCurrentLead(db, row.task_id)) throw new AutoSelectionChanged("the card already has a lead");
-          if (JSON.stringify(planningStep(db, row.task_id)) !== JSON.stringify(verdict.planning)) throw new AutoSelectionChanged("the card's planning step changed");
           if (stay === null || currentStay(db, row.task_id)?.stay !== stay) throw new AutoSelectionChanged("the card's queue stay changed");
           if (unassignedHeadHold(db, row.task_id, stay, nowMs)) throw new AutoSelectionChanged("the card has an active launch or cooldown");
           if (!verdict.proof.current()) throw new AutoSelectionChanged("the card's start eligibility changed");
@@ -393,7 +383,7 @@ async function selectAndStart(bb: BbPluginApi, store: TasksApiStore, projectId: 
             precheckGateStart(db, { taskId: row.task_id, facts: host.facts, verified: host.verified, queue: admission.queue });
           }
           return claimAutoUnassignedStart(db, {
-            taskId: row.task_id, args: freshArgs.args, setter: AUTO_ACTOR, parentThreadId: manager.manager, launchId, stay, step: verdict.planning?.step ?? null,
+            taskId: row.task_id, args: freshArgs.args, setter: AUTO_ACTOR, parentThreadId: manager.manager, launchId, stay,
           });
         });
         publishTasksChanged(bb, row.task_id, projectId);

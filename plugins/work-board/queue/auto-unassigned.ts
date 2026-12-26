@@ -15,10 +15,10 @@ const HOST_READ_TIMEOUT_MS = 10_000;
 /**
  * Prepares builder arguments for an automatic unassigned lead launch:
  * substitutes `{key}`, strips well-formed `--role VALUE` / `--role=VALUE` and `--card VALUE` / `--card=VALUE`
- * in the option segment before any literal `--`, inserts `--card KEY --role ROLE` (lead, or a planning step), and preserves remaining args and suffix.
+ * in the option segment before any literal `--`, inserts `--card KEY --role lead`, and preserves remaining args and suffix.
  * Rejects malformed selector syntax locally.
  */
-export function prepareUnassignedBuilderArgs(db: Database, projectId: string, cardKey: string, role: string = "lead"): { ok: true; args: string[] } | { ok: false; reason: string } {
+export function prepareUnassignedBuilderArgs(db: Database, projectId: string, cardKey: string): { ok: true; args: string[] } | { ok: false; reason: string } {
   let raw: string[];
   try {
     raw = splitArgs(startArgsSetting(db, projectId)).map((arg) => arg.replaceAll("{key}", cardKey));
@@ -48,7 +48,7 @@ export function prepareUnassignedBuilderArgs(db: Database, projectId: string, ca
     }
     remaining.push(token);
   }
-  return { ok: true, args: ["--card", cardKey, "--role", role, ...remaining, ...tail] };
+  return { ok: true, args: ["--card", cardKey, "--role", "lead", ...remaining, ...tail] };
 }
 
 export type ManagerVerification =

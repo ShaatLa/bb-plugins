@@ -32,10 +32,9 @@ export function activeTriage(db: Database, taskId: string): TriageRecord | null 
   return row ? { route: row.route, critical: row.critical === 1, reason: row.reason, byThreadId: row.by_thread_id, at: row.at } : null;
 }
 
-/** Every triage starts a new planning run: the pipeline's earlier sessions and outcome no longer count. */
 export function writeTriage(db: Database, taskId: string, record: TriageRecord): void {
   db.prepare<[string, string, number, string, string, string]>(
-    "INSERT INTO task_triage (task_id, route, critical, reason, by_thread_id, at) VALUES (?,?,?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET route=excluded.route, critical=excluded.critical, reason=excluded.reason, by_thread_id=excluded.by_thread_id, at=excluded.at, run_at=NULL, outcome=NULL, question_id=NULL",
+    "INSERT INTO task_triage (task_id, route, critical, reason, by_thread_id, at) VALUES (?,?,?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET route=excluded.route, critical=excluded.critical, reason=excluded.reason, by_thread_id=excluded.by_thread_id, at=excluded.at",
   ).run(taskId, record.route, record.critical ? 1 : 0, record.reason, record.byThreadId, record.at);
 }
 

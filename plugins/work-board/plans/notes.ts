@@ -1,6 +1,5 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksStore } from "../db";
-import { ownerApprovalRefusal } from "../pipeline/state";
 import { createUlid } from "../db/store";
 import type { CreatePlanNoteInput, PlanAuthor, PlanNote, PlanNoteCounts, TaskPlanHead } from "../shared/contract";
 import type { PlanNoteKind, PlanNoteState } from "../shared/plan-notes";
@@ -285,8 +284,6 @@ export function createPlanNoteStore(db: Database, tasks: TasksStore, head: (task
     if (reviewerVersion === undefined) {
       const drafts = draftRows(taskId, "person").length;
       if (drafts > 0) throw new PlanError("plan_state", `${task.key} has ${plural(drafts, "draft note")} not sent yet; send them as feedback or delete them before approving`);
-      const refused = ownerApprovalRefusal(db, taskId);
-      if (refused) throw new PlanError("plan_state", refused);
     } else {
       const open = db.prepare<[string], { number: number; state: string }>("SELECT number, state FROM task_plan_notes WHERE task_id = ? AND author_kind = 'thread' AND state != 'resolved' ORDER BY number").all(taskId);
       if (open.length)

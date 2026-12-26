@@ -1,7 +1,4 @@
-import { contextPackCommands } from "./context-pack";
-import { decomposeCard } from "../pipeline/decompose";
 import { listReportTypes } from "../config/report-notifications";
-import { counts as contextPackCounts, briefText as contextPackBrief } from "../context-pack/contract";
 import { dodService } from "../dod/service";
 import { writeDecision } from "../decision/service";
 import { decisionContext } from "../decision/context";
@@ -958,7 +955,6 @@ export function registerTasksCli(
 ): void {
   const structured = createStructuredStore(bb, store);
   const domain = registerHandlers(bb, store, structured);
-  const decompose = (taskId: string, cards: unknown, callerThread: string | null) => decomposeCard(bb, store, { taskId, cards, callerThread });
   const summaries = createSummaries(bb.storage.database(), store.tasks, domain);
   // A session that took its card by message is never attached by title; its first report or state note attaches it.
   const attachCardSession = async (taskId: string, threadId: string): Promise<{ attached: boolean; warnings: string[] }> => {
@@ -1435,8 +1431,7 @@ export function registerTasksCli(
         }),
         ...templateReadCommands,
         ...lockCommands(domain),
-        ...planCommands({ bb, domain, review: createPlanReviewFlow(bb, store), guard, resolveTask, resolveClientHostId, readTextOption, taskAuthor, keyPositional: KEY_POSITIONAL, jsonOption: JSON_OPTION, machineOption: MACHINE_OPTION, decompose }),
-        ...contextPackCommands({ bb, domain, review: createPlanReviewFlow(bb, store), guard, resolveTask, resolveClientHostId, readTextOption, taskAuthor, keyPositional: KEY_POSITIONAL, jsonOption: JSON_OPTION, machineOption: MACHINE_OPTION, decompose }, isMissingClientFileError),
+        ...planCommands({ bb, domain, review: createPlanReviewFlow(bb, store), guard, resolveTask, resolveClientHostId, readTextOption, taskAuthor, keyPositional: KEY_POSITIONAL, jsonOption: JSON_OPTION, machineOption: MACHINE_OPTION }),
         dod: groupCommand("dod", "Manage Definition of done", [["show", "Show items"], ["add", "Add an item"], ["edit", "Edit an item"], ["remove", "Remove an item"], ["reorder", "Reorder items"], ["check", "Check an item"], ["uncheck", "Uncheck an item"], ["setting", "Change project enrollment"]]),
         "dod show": cliCommand({ summary: "Show Definition of done", positionals: [KEY_POSITIONAL], options: { json: JSON_OPTION }, run(input) { return guard(async () => {
           const task = await resolveTask(domain, input.positionals["key-or-id"]);
@@ -3350,8 +3345,6 @@ export function registerTasksCli(
               const descriptionChanged = taskPlan && taskPlan.approvedVersion !== null && edit?.followedApproval && edit.followedApproval === taskPlan.approvedAt && inWorkNow(project, task.status)
                 ? { approvedVersion: taskPlan.approvedVersion, editedBy: edit.editedBy, editedAt: edit.editedAt }
                 : null;
-              const selectedPack = (await domain.getContextPack({ taskId: task.id })).contextPack;
-              const contextPack = selectedPack ? { version: selectedPack.version, createdAt: selectedPack.createdAt, author: selectedPack.author, counts: contextPackCounts(selectedPack.pack), ...(withPlan && !brief && input.options.comments === undefined && !input.options["role-guidance"] ? { pack: selectedPack.pack, briefText: contextPackBrief(selectedPack.pack) } : {}) } : null;
               // A sub-task has no epic of its own: its parent's counts.
               const epicId = task.epicId ?? (task.parentTaskId ? (await resolveTask(domain, task.parentTaskId)).epicId : null);
               const epic = epicId ? await resolveTask(domain, epicId) : null;
@@ -3380,7 +3373,6 @@ export function registerTasksCli(
                   startHint: hint,
                   planning,
                   ...(planning !== "off" ? { planWarning: planAdvisory(taskPlan, planningRequired(project) && task.type !== "epic") } : {}),
-                  contextPack,
                   ...(descriptionChanged ? { descriptionChangedAfterApproval: descriptionChanged } : {}),
                   ...(withPlan ? { defectReport: defectReport(bb.storage.database(), task.id) } : {}),
                   plan: taskPlan ? { version: taskPlan.version, state: taskPlan.state, approvedVersion: taskPlan.approvedVersion, approvedAt: taskPlan.approvedAt, scopeChangedAt: taskPlan.scopeChangedAt, firstApprovedVersion: taskPlan.firstApprovedVersion, reviewer: taskPlan.reviewer, review: { paused: taskPlan.paused }, noteCounts: taskPlan.noteCounts, updatedAt: taskPlan.updatedAt, updatedBy: taskPlan.updatedBy.name, ...(withPlan ? { body: taskPlan.requested.body } : {}) } : null,
@@ -5142,4 +5134,4 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
     run: (argv, ctx) => cli.run(asksForSchedule(argv) ? ["schedule", ...(argv.includes("--json") ? ["--json"] : [])] : argv, ctx),
   });
 }
-import { defectReport } from "../pipeline/defect";
+import { defectReport } from "../plans/defect";

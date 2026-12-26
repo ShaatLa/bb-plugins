@@ -1,4 +1,3 @@
-import { contextPackVersionSchema } from "../context-pack/contract";
 import { archivedGitSyncConfigSchema, prLinkSchema, prIdentity } from "../shared/git-sync";
 import { isSafeExemptionRecord } from "../plan-exemption/record";
 import { DEFAULT_TASK_STATUSES } from "../shared/statuses.js";
@@ -199,7 +198,8 @@ export const archiveTaskSchema = z
     staffing: archiveStaffingSchema.optional(),
     /** v20: every review attempt of the plan, oldest first. */
     planReviews: z.array(planReviewSchema).optional(),
-    contextPacks: z.array(contextPackVersionSchema).min(1).optional(),
+    /** v45 to 0.271: Context Pack history. Read so that such an archive still opens, then dropped: nothing stores or exports it. */
+    contextPacks: z.unknown().optional(),
     attachments: z.array(
       attachmentSchema
         .extend({
@@ -339,11 +339,6 @@ export function validateArchive(archive: ProjectArchive): void {
   if (manifest.sessionRoles !== undefined) normalizeCatalog(manifest.sessionRoles);
   unique(records.flatMap(record => record.definitionOfDone?.items.map(item => item.id) ?? []), "Definition of done item ID");
   for (const record of records) {
-    if (record.contextPacks && manifest.version < 45) throw new Error("Context Pack requires archive v45");
-    for (const [index, item] of (record.contextPacks ?? []).entries()) {
-      if (item.version !== index + 1) throw new Error("Context Pack history has a gap");
-      if (Buffer.byteLength(JSON.stringify(item.pack), "utf8") > 64 * 1024) throw new Error("Context Pack exceeds 64 KiB");
-    }
     if (manifest.version < 44 && record.task.progressKind != null) throw new Error("Typed Current state requires archive v44");
     if (record.dod && manifest.version !== 42) throw new Error("Historical versioned DoD record requires archive v42");
     if (record.definitionOfDone && manifest.version < 43) throw new Error("Definition of done requires archive v43");

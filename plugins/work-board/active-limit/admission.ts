@@ -191,7 +191,7 @@ export function queueAdmission(db: Database, taskId: string, facts?: WorkFacts, 
   const counted = queue ? { ...options, paused: queue.expired, ...what } : options;
   const result = inspectAdmission(db, taskId, facts, verified, counted);
   if (card && (result.kind === "admitted" || result.kind === "full" || result.kind === "unproven")) {
-    const cap = startCap(db, card.project_id, result.occupancy.holders, { ignoreLaunchId: options.ignoreLaunchId, notHolding: what.working });
+    const cap = startCap(db, card.project_id, result.occupancy.holders, { notHolding: what.working });
     if (cap.capped(taskId)) return { kind: "started_cap", occupancy: result.occupancy, started: cap.started.size, cap: cap.cap!, datePaused: cap.datePaused, returning, queue: counted };
   }
   return { ...result, returning, queue: counted };

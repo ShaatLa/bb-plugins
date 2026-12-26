@@ -388,6 +388,8 @@ export const MIGRATIONS: readonly Migration[] = [
    CREATE TRIGGER ui_question_deleted AFTER DELETE ON task_questions BEGIN
      DELETE FROM ui_questions WHERE question_id = OLD.id;
    END;`,
+  // Context Pack is removed with the three-session planning pipeline; its versions are not kept.
+  `DROP TABLE task_context_pack_versions;`,
 ];
 
 /** Initialize a fresh database or open one already upgraded through 0.229.1. */
