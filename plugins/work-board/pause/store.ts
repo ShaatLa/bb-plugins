@@ -155,7 +155,7 @@ export function endPauses(db: Database, taskId: string, reason: PauseEndReason, 
   touchAttention(db, [taskId]);
   return rows.length;
 }
-/** A manual pause that names an event: the card holds no slot while it waits, and a PR message does not end it. */
+/** A manual pause that names an event: the card holds no slot while it waits. */
 export const waitsForEvent = (row: Pick<PauseRow, "signal" | "wait_pr" | "wait_task_id">): boolean => row.signal === "manual" && Boolean(row.wait_pr || row.wait_task_id);
 export function startSignalPause(db: Database, taskId: string, signal: "background" | "held" | "owner_question", threadId: string, reason: string, applied: boolean): string {
   const task = context(db, taskId);

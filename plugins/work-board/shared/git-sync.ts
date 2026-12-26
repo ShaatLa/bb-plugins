@@ -84,8 +84,6 @@ export const prLinkSchema = z
     source: z.enum(["manual", "title", "environment", "evidence"]),
     confirmed: z.boolean(),
     excluded: z.boolean().default(false),
-    // Set only by an explicit `pr link --owner`; discovery and relinks keep it. PR messages go to this session first.
-    ownerThreadId: z.string().regex(/^thr_/).optional(),
     createdAt: z.iso.datetime({ precision: 3 }),
     updatedAt: z.iso.datetime({ precision: 3 }),
   })
@@ -187,7 +185,7 @@ export const prSnapshotSchema = z
     inMergeQueue: z.boolean().nullable().default(null),
     // The merge queue entry id; null when the PR is not queued, absent when the queue could not be read.
     queueEntryId: z.string().nullable().optional(),
-    // When the current queue entry was enqueued; it names the entry's add event on the timeline.
+    // When the current queue entry was enqueued.
     queueEnqueuedAt: z.string().nullable().optional(),
     autoMerge: z.boolean().nullable().default(null),
     mergeState: z.string().nullable(),
@@ -219,7 +217,7 @@ const HOUR_MS = 3_600_000;
 const DAY_MS = 24 * HOUR_MS;
 const MERGED_BACKSTOP_MS = 6 * HOUR_MS;
 /** Freshness of a successful observation. Pending deployment work can make the scheduler check sooner. */
-export function observationTtl(value: Observation, config: FreshnessConfig, now: number, waitingForDeploy = false): number | null {
+export function observationTtl(value: Observation, config: FreshnessConfig, now: number): number | null {
   const poll = config.pollMinutes * 60_000;
   if (value.state === "merged" && value.mergedAt) {
     const cutoff = Date.parse(value.mergedAt) + config.postMergeDays * DAY_MS;
@@ -232,7 +230,7 @@ export function observationTtl(value: Observation, config: FreshnessConfig, now:
       config.postMergeWorkflows.every((workflow) => value.coverage.some((entry) =>
         entry.workflow === workflow && entry.state === "passed" && entry.runId !== null && entry.runId !== undefined &&
         typeof entry.sha === "string" && /^[a-f0-9]{40}$/i.test(entry.sha))));
-    const interval = !waitingForDeploy && complete && /^[a-f0-9]{40}$/i.test(value.mergeSha ?? "") ? MERGED_BACKSTOP_MS : HOUR_MS;
+    const interval = complete && /^[a-f0-9]{40}$/i.test(value.mergeSha ?? "") ? MERGED_BACKSTOP_MS : HOUR_MS;
     // Keep an in-window read before the cutoff even when the ordinary backstop is later.
     return Math.max(poll, Math.min(interval, cutoff - Date.parse(value.observedAt)));
   }
@@ -322,8 +320,6 @@ export const gitSyncMethods = {
         url: prUrlSchema,
         role: z.enum(["delivers", "design", "related"]).default("delivers"),
         part: z.string().nullable().default(null),
-        // The session that opened the PR; its lifecycle messages go there. Omitted keeps the current owner.
-        ownerThreadId: z.string().regex(/^thr_/).optional(),
       })
       .strict(),
     // `note` is set when the confirmed link reminded the card's executors that it works without an approved plan.
@@ -332,13 +328,6 @@ export const gitSyncMethods = {
   unlinkPr: {
     input: z.object({ taskId: z.string(), url: prUrlSchema }).strict(),
     output: z.object({ excluded: z.literal(true) }).strict(),
-  },
-  listPrEvents: {
-    input: z.object({ taskId: z.string(), limit: z.number().int().min(1).max(200).default(50) }).strict(),
-    output: z.object({ events: z.array(z.object({
-      deliveryId: z.string(), kind: z.string(), role: z.string(), state: z.string(), threadId: z.string().nullable(), attempts: z.number(),
-      error: z.string().nullable(), createdAt: z.string(), updatedAt: z.string(), pr: z.string(), text: z.string(),
-    }).strict()) }).strict(),
   },
   getCommitWatch: {
     input: z.object({ taskId: z.string() }).strict(),

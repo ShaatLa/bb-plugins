@@ -1,9 +1,5 @@
-import { makeMessageDispatchHookContext } from "@get-bb/plugin-sdk/testing";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { activeThread, idleThread } from "../active-limit/focus-fixture";
 import { computeOccupancy } from "../active-limit/occupancy";
-import { registerDispatchGate } from "../attention/dispatch-gate";
-import { startTurn } from "../attention/fixtures";
 import { staleRows } from "../attention/observe";
 import { createGitSyncService } from "../git-sync/service";
 import { createGitSyncStore } from "../git-sync/store";
@@ -15,7 +11,7 @@ import { sweepPauseSignals } from "./signals";
 import { startManualPause, type PauseWait } from "./store";
 
 const MINUTE = 60_000, HOUR = 60 * MINUTE;
-const HOLDER = "thr_holder", OTHER = "thr_other";
+const HOLDER = "thr_holder";
 const REPOSITORY = "example/service";
 const URL_7 = `https://github.com/${REPOSITORY}/pull/7`;
 const shaA = "a".repeat(40), shaB = "b".repeat(40);
@@ -184,7 +180,7 @@ describe("a pause that waits for an event", () => {
     expect(told(f)[0]).toContain(" expired at ");
   });
 
-  it.each(["no link", "only an excluded link"])("reads an awaited PR with %s, sends nothing on its CI and returns the card on the merge", async (kind) => {
+  it.each(["no link", "only an excluded link"])("reads an awaited PR with %s, keeps the pause on its CI and returns the card on the merge", async (kind) => {
     const f = autoFixture();
     const git = gitSync(f);
     const a = active(f, "A", LEAD_A);
@@ -195,120 +191,12 @@ describe("a pause that waits for an event", () => {
     git.answer.pr = ci("passed");
     await git.sync();
     expect(createGitSyncStore(f.db).snapshot(f.tracker.id, { repository: REPOSITORY, number: 7 }).snapshot?.ci).toBe("passing");
-    expect(f.db.prepare("SELECT count(*) AS n FROM pr_event_deliveries").get()).toEqual({ n: 0 });
     expect(row(f, a.id)).toMatchObject({ cleared_at: null });
     git.answer.pr = merged();
     await git.sync();
     await sweepPauseSignals(f.bb, f.store);
     expect(row(f, a.id)).toBeUndefined();
     expect(resumed(f, a.id)).toEqual([expect.stringContaining("the awaited event happened")]);
-  });
-});
-
-/** Card A waits (or just pauses) with its own open delivering PR, and the PR message of the next sync is queued for its lead. */
-async function withPrMessage(state: "passed" | "failed", wait: (f: F) => PauseWait) {
-  const f = autoFixture();
-  f.threads.sendMode = "queue";
-  const git = gitSync(f);
-  const a = active(f, "A", LEAD_A);
-  f.db.prepare("UPDATE tasks SET status='in_review' WHERE id=?").run(a.id);
-  link(f, a.id);
-  git.answer.pr = ci("pending");
-  await git.sync();
-  f.limit(2);
-  pause(f, a.id, wait(f));
-  git.answer.pr = ci(state);
-  await git.sync();
-  const message = await vi.waitFor(() => {
-    const found = f.threads.rows.find((candidate) => candidate.threadId === LEAD_A && candidate.content[0]!.text.includes("work-board-pr-event:"));
-    expect(found).toBeDefined();
-    return found!;
-  });
-  registerDispatchGate(f.bb);
-  const hook = f.harness.registrations.hooks["message.dispatch"]!;
-  const queuedRow = { id: message.id, content: message.content, originPluginId: message.originPluginId, senderThreadId: null };
-  const turn = async (extra: typeof queuedRow[] = []) => {
-    const context = makeMessageDispatchHookContext({ thread: { id: LEAD_A }, attempt: "start-turn", queuedMessages: [queuedRow, ...extra] });
-    expect(await hook(context)).toMatchObject({ action: "proceed" });
-    f.threads.rows.splice(f.threads.rows.indexOf(message), 1);
-    await startTurn(f, context);
-  };
-  return { f, git, a, turn, queuedRow };
-}
-
-describe("a PR message and a pause that waits for an event", () => {
-  it.each([["passed", "its merge"], ["failed", "its merge"], ["passed", "another card"]] as const)("leaves the pause after a turn on %s CI while waiting for %s", async (state, event) => {
-    let awaitedId = "";
-    const { f, git, a, turn } = await withPrMessage(state, (fx) => {
-      if (event === "its merge") return { untilMerged: URL_7 };
-      awaitedId = fx.card("Awaited", "todo").id;
-      return { untilDone: awaitedId };
-    });
-    await turn();
-    expect(row(f, a.id)).toBeDefined();
-    expect(holders(f)).toEqual([]);
-    if (event === "its merge") { git.answer.pr = merged(); await git.sync(); } else done(f, awaitedId);
-    await sweepPauseSignals(f.bb, f.store);
-    expect(row(f, a.id)).toBeUndefined();
-    expect(resumed(f, a.id)).toEqual([expect.stringContaining("the awaited event happened")]);
-  });
-
-  it("reserves only its own card's slot when the lead has another card waiting for an event", async () => {
-    const { f, a, queuedRow } = await withPrMessage("failed", () => ({ untilMerged: URL_7 }));
-    const awaited = f.card("Awaited", "todo"), b = active(f, "B", LEAD_A);
-    pause(f, b.id, { untilDone: awaited.id });
-    f.limit(1);
-    const hook = f.harness.registrations.hooks["message.dispatch"]!;
-    const context = () => makeMessageDispatchHookContext({ thread: { id: LEAD_A }, attempt: "start-turn", queuedMessages: [queuedRow] });
-    const holder = active(f, "Holder", HOLDER);
-    expect(await hook(context())).toMatchObject({ action: "wait" });
-    done(f, holder.id);
-    // The held PR message asks for no return, so the pass before its delivery leaves both waits.
-    await f.dispatch();
-    expect(f.db.prepare("SELECT task_id FROM task_pause_resume_requests").all()).toEqual([]);
-    expect([row(f, a.id), row(f, b.id)]).not.toContain(undefined);
-    expect(await hook(context())).toMatchObject({ action: "proceed" });
-    expect(f.db.prepare("SELECT task_id FROM active_card_turn_claims").all()).toEqual([{ task_id: a.id }]);
-    expect(holders(f)).toEqual([a.id]);
-    await startTurn(f, context());
-    expect(row(f, a.id)).toBeDefined();
-    expect(row(f, b.id)).toBeDefined();
-  });
-
-  it("holds the slot while the PR message turn runs and frees it on idle", async () => {
-    const { f, a, turn } = await withPrMessage("passed", () => ({ untilMerged: URL_7 }));
-    f.limit(1);
-    let running = true;
-    f.harness.sdk.stub("threads.interactions.list", async () => []);
-    f.harness.sdk.stub("threads.list", async ({ threadIds }: { threadIds?: string[] }) => (threadIds ?? []).map((id) => running && id === LEAD_A ? activeThread(id) : idleThread(id)));
-    await turn();
-    f.threads.acceptRequest(f.threads.requests.at(-1)!.requestId);
-    const c = await queued(f);
-    f.auto(true);
-    await f.dispatch();
-    expect(row(f, a.id)).toBeDefined();
-    expect(f.starts()).toEqual([]);
-    running = false;
-    // The host's thread answer is cached for a moment.
-    later(MINUTE);
-    await f.harness.emitThreadEvent("thread.idle", { thread: idleThread(LEAD_A), lastAssistantText: null });
-    await f.dispatch();
-    expect(f.starts()).toEqual([expect.objectContaining({ task_id: c.id })]);
-    expect(row(f, a.id)).toBeDefined();
-  });
-
-  it("ends a plain pause", async () => {
-    const { f, a, turn } = await withPrMessage("passed", () => ({}));
-    await turn();
-    expect(row(f, a.id)).toBeUndefined();
-    expect(resumed(f, a.id)).toEqual([expect.stringContaining("Resumed: turn started")]);
-  });
-
-  it("ends the pause when another session's message starts the same turn", async () => {
-    const { f, a, turn } = await withPrMessage("passed", () => ({ untilMerged: URL_7 }));
-    const report = { id: "qm_report", content: [{ type: "text" as const, text: "The build is ready", mentions: [] as [] }], originPluginId: null as never, senderThreadId: OTHER as never };
-    await turn([report]);
-    expect(row(f, a.id)).toBeUndefined();
   });
 });
 

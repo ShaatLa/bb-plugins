@@ -264,17 +264,6 @@ export async function reconcileTaskThreadsWithAvailability(bb: BbPluginApi, stor
   return { links: settled.links, availability };
 }
 
-/** As `reconcileTaskThreads`, but an incomplete run throws, also one it joined, instead of returning the stored links. */
-export async function reconcileTaskThreadsStrict(
-  bb: BbPluginApi,
-  store: TasksStore,
-  taskId: string,
-): Promise<TaskThread[]> {
-  const result = await reconcileShared(bb, store, taskId);
-  if ("error" in result) throw result.error;
-  return result.links;
-}
-
 async function reconcileShared(
   bb: BbPluginApi,
   store: TasksStore,

@@ -197,36 +197,6 @@ describe("a narrowed lookback", () => {
     expect(result.report).toMatchObject({ eligible: 2, pruned: 1 });
   });
 
-  it("keeps reading a merge whose SHA is still awaited when a shorter window excludes it, and leaves an armed deployment wait to its own sweep", async () => {
-    vi.useFakeTimers({ toFake: ["Date"] });
-    vi.setSystemTime(NOW);
-    const f = setup(1);
-    await f.configure({ lookbackDays: 1, postMergeDays: 1, enabled: true });
-    const db = f.host.bb.storage.database();
-    const merge = (number: number) => {
-      const link = f.seed(number);
-      f.data.saveSnapshot(f.project.id, link, { ...snap("example/service", number), state: "merged", mergedAt: new Date(NOW - 3 * DAY).toISOString(), mergeSha: sha, observedAt: new Date(NOW - 10 * DAY).toISOString() });
-    };
-    for (const number of [301, 302, 303, 304]) merge(number);
-    const remote = (number: number) => `PR_example/service_${number}`;
-    // 301 and 302: the merge SHA is not known yet ("?" and "!" are the two awaiting markers).
-    for (const [number, marker] of [[301, "?"], [302, "!"]] as const)
-      db.prepare("INSERT INTO pr_event_state(project_id, remote_id, initialized_at, merge_sha, merge_seen_at) VALUES (?, ?, ?, ?, ?)")
-        .run(f.project.id, remote(number), new Date(NOW - 3 * DAY).toISOString(), marker, new Date(NOW - 3 * DAY).toISOString());
-    // 303: a deployment wait armed under a 7-day postMergeDays, still waiting with its saved deadline.
-    db.prepare(`INSERT INTO pr_deploy_waits(project_id, remote_id, identity, repository, number, base_branch, merge_sha, merged_at, deadline, workflows, days, state)
-      VALUES (?, ?, ?, 'example/service', 303, 'trunk', ?, ?, ?, '["Deploy"]', 7, 'waiting')`)
-      .run(f.project.id, remote(303), prIdentity({ repository: "example/service", number: 303 }), sha, new Date(NOW - 3 * DAY).toISOString(), new Date(NOW + 4 * DAY).toISOString());
-    const wait = () => db.prepare("SELECT * FROM pr_deploy_waits WHERE project_id=?").all(f.project.id);
-    const before = wait();
-    const result = await f.service.syncProject(f.project.id, true);
-    // 304 has nothing pending; 303 is left to its sweep, which is the only thing that settles it.
-    expect(f.read().sort()).toEqual([301, 302]);
-    expect(result.report).toMatchObject({ eligible: 2, pruned: 2 });
-    expect(wait()).toEqual(before);
-    expect(wait()).toMatchObject([{ state: "waiting", days: 7 }]);
-  });
-
   it("lets a PR that became eligible join a resumed forced cohort, and drops a cohort that is an hour old", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(NOW);

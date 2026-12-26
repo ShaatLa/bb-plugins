@@ -179,7 +179,12 @@ export const archiveTaskSchema = z
     dependencies: z.array(idSchema).optional(),
     /** v15: related tasks stored on the pair's smaller task ID. */
     related: z.array(idSchema).optional(),
-    pullRequests: z.array(prLinkSchema).optional(),
+    // `ownerThreadId` was the recipient of the removed PR messages; it is read and ignored.
+    pullRequests: z.array(z.preprocess((link) => {
+      if (!link || typeof link !== "object") return link;
+      const { ownerThreadId: _owner, ...kept } = link as Record<string, unknown>;
+      return kept;
+    }, prLinkSchema)).optional(),
     comments: z.array(commentSchema),
     dod: archiveDodSchema.optional(),
     definitionOfDone: z.object({

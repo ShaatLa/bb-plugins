@@ -1,7 +1,7 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { isLeadIdleText } from "../notices/lead-idle-text";
 import type { TasksStore } from "../db";
-import { reconcileTaskThreads, reconcileTaskThreadsStrict, threadUnavailable } from "../lifecycle/thread-links";
+import { reconcileTaskThreads, threadUnavailable } from "../lifecycle/thread-links";
 import { errorMessage } from "../shared/errors";
 import { isSideChatShapedThread } from "../shared/side-chat";
 import { deliveredTexts } from "../shared/delivered-texts";
@@ -342,82 +342,6 @@ export async function firstReachable(bb: BbPluginApi, candidates: string[], at: 
     return threadId;
   }
   return undefined;
-}
-
-/**
- * The session a PR message goes to, `hold` when no single session can be told apart, undefined when the card has none. `linked` is
- * the sorted linked thread ids the choice was made from, unset when the owner was chosen.
- */
-export type PrRecipient = { threadId: string; linked?: string[] } | "hold" | undefined;
-
-/**
- * The session a PR message goes to: the card's lead, never through a parent. That is the explicitly designated owner when live, else the
- * card's only linked thread, else the one root of the card's session tree, else the one linked thread whose environment is on the PR
- * after a complete lookup. A thread counts only if it is live itself (an archived one does not hand over to its parent), and a link
- * that is only a parent fallback is no candidate. Anything else holds: a reviewer that checked out the branch, or a lookup that could
- * not finish, must not take the author's messages. `undefined` means no live lead: the message is not sent to anyone else. `onPr` returns
- * the linked threads on the PR, or null when the lookup is incomplete. Throws when a thread read or the reconcile fails, so the row backs off.
- */
-export async function resolvePrRecipient(
-  bb: BbPluginApi,
-  store: TasksStore,
-  taskId: string,
-  pr: { ownerThreadId?: string; onPr: (threadIds: string[]) => Promise<Set<string> | null> },
-): Promise<PrRecipient> {
-  if (pr.ownerThreadId) {
-    const owner = await firstReachable(bb, [pr.ownerThreadId], {}, true, false);
-    return owner ? { threadId: owner } : undefined;
-  }
-  // Reconciling first detaches archived threads (and attaches the parent fallback), so the count below is of live links.
-  const reachable = (await reconcileTaskThreadsStrict(bb, store, taskId)).map((link) => link.threadId);
-  const all = store.listTaskThreads(taskId).map((link) => link.threadId);
-  const fallback = store.parentFallbackThreadIds(taskId);
-  const linked = all.filter((threadId) => !fallback.has(threadId));
-  if (!linked.length) return undefined;
-  let chosen = linked.length === 1 ? linked[0] : await treeRoot(bb, linked);
-  if (!chosen) {
-    const on = await pr.onPr(linked);
-    if (on?.size === 1) chosen = [...on][0];
-  }
-  if (!chosen) return "hold";
-  // A stopping session is still the one the message belongs to, so the row waits for it instead of going elsewhere.
-  if (!reachable.includes(chosen)) throw new Error(`Thread ${chosen} is stopping`);
-  const threadId = await firstReachable(bb, [chosen], {}, true, false);
-  return threadId ? { threadId, linked: [...all].sort() } : undefined;
-}
-
-/**
- * The one linked thread with no other linked thread among its ancestors (unlinked threads in between do not count), or undefined
- * when there are several or none. Throws when a read fails, and when a linked thread is gone: the reconcile did not finish.
- */
-async function treeRoot(bb: BbPluginApi, linked: string[]): Promise<string | undefined> {
-  type Thread = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["get"]>>;
-  const reads = new Map<string, Promise<Thread | null>>();
-  const read = (threadId: string) => {
-    let thread = reads.get(threadId);
-    if (!thread) {
-      thread = bb.sdk.threads.get({ threadId }).catch((error: unknown) => {
-        if (typeof error === "object" && error !== null && "code" in error && error.code === "thread_not_found") return null;
-        throw error;
-      });
-      reads.set(threadId, thread);
-    }
-    return thread;
-  };
-  const roots: string[] = [];
-  for (const threadId of linked) {
-    const thread = await read(threadId);
-    if (!thread || threadUnavailable(thread)) throw new Error(`Thread ${threadId} is still linked after it became unavailable`);
-    const visited = new Set([threadId]);
-    let ancestorId: string | null | undefined = thread.parentThreadId, root = true;
-    while (ancestorId && !visited.has(ancestorId)) {
-      if (linked.includes(ancestorId)) { root = false; break; }
-      visited.add(ancestorId);
-      ancestorId = (await read(ancestorId))?.parentThreadId;
-    }
-    if (root) roots.push(threadId);
-  }
-  return roots.length === 1 ? roots[0] : undefined;
 }
 
 export type Receipt =

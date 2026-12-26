@@ -132,23 +132,15 @@ export function createGitSyncStore(db: Database) {
         "SELECT l.payload FROM task_pr_links l JOIN tasks t ON t.id=l.task_id WHERE t.project_id=? ORDER BY l.task_id, l.identity",
       ).all(projectId).map((row) => prLinkSchema.parse(JSON.parse(row.payload)));
     },
-    waitingDeployments(projectId: string) {
-      const rows = db.prepare<[string], { identity: string; remoteId: string }>(
-        "SELECT identity, remote_id AS remoteId FROM pr_deploy_waits WHERE project_id=? AND state='waiting'",
-      ).all(projectId);
-      const identities = new Set(rows.map(row => row.identity));
-      const remoteIds = new Set(rows.map(row => row.remoteId));
-      return (identity: string, remoteId: string | null | undefined) => identities.has(identity) || (remoteId != null && remoteIds.has(remoteId));
-    },
     /** Attempt bookkeeping plus the few observation fields a pass needs to skip or order a PR without parsing its payload. */
     attempts(projectId: string) {
       return new Map(db.prepare<[string], {
         identity: string; lastAttemptAt: number | null; failureCount: number; error: string | null;
         state: PrSnapshot["state"] | null; mergedAt: string | null; updatedAt: string | null; observedAt: string | null; coverage: string | null;
-        remoteId: string | null; mergeSha: string | null; baseBranch: string | null;
+        mergeSha: string | null; baseBranch: string | null;
       }>(
         `SELECT identity, last_attempt_at AS lastAttemptAt, failure_count AS failureCount, error,
-          json_extract(payload, '$.remoteId') AS remoteId, json_extract(payload, '$.mergeSha') AS mergeSha,
+          json_extract(payload, '$.mergeSha') AS mergeSha,
           json_extract(payload, '$.state') AS state, json_extract(payload, '$.mergedAt') AS mergedAt,
           json_extract(payload, '$.updatedAt') AS updatedAt, json_extract(payload, '$.observedAt') AS observedAt,
           json_extract(payload, '$.coverage') AS coverage, json_extract(payload, '$.baseBranch') AS baseBranch

@@ -1040,18 +1040,10 @@ it("reads a requested PR in the foreground to its last enrichment while the back
   // Every answer says 900 requests remain: inside the reserve, so a background request is refused after the first.
   const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = new URL(String(input)).pathname;
-    const query = init?.body ? String((JSON.parse(String(init.body)) as { query: string }).query) : "";
     let value: unknown = [];
     if (path.endsWith("/pulls/42")) value = rawPull();
     else if (path.endsWith("/check-runs")) value = { check_runs: [] };
     else if (path.endsWith("/required_status_checks")) return new Response("{}", { status: 404, headers: limits() });
-    else if (path === "/graphql" && query.includes("timelineItems"))
-      value = { data: { repository: { pullRequest: { timelineItems: { pageInfo: { hasPreviousPage: false }, nodes: [
-        { __typename: "AddedToMergeQueueEvent", id: "A1", createdAt: "2026-01-01T00:00:01Z" },
-        { __typename: "RemovedFromMergeQueueEvent", id: "R1", createdAt: "2026-01-01T00:10:00Z", reason: "FAILED_CHECKS", beforeCommit: { oid: a } },
-      ] } } } } };
-    else if (path === "/graphql" && query.includes("statusCheckRollup"))
-      value = { data: { repository: { object: { statusCheckRollup: { contexts: { pageInfo: { hasNextPage: false }, nodes: [{ __typename: "CheckRun", name: "lint", conclusion: "FAILURE" }] } } } } } };
     else if (path === "/graphql")
       value = { data: { repository: { pullRequest: { reviewDecision: null, mergeQueueEntry: queueEntry && { id: queueEntry, enqueuedAt: "2026-01-01T00:00:00Z" }, autoMergeRequest: null, mergeStateStatus: "CLEAN", reviewThreads: { nodes: [], pageInfo: { hasNextPage: false } } } } } };
     return new Response(JSON.stringify(value), { status: 200, headers: limits() });
@@ -1068,11 +1060,7 @@ it("reads a requested PR in the foreground to its last enrichment while the back
     queueEntry = null;
     data.fail(project.id, data.links(task.id)[0]!, "failed earlier");
     await service.handlers.linkPr({ taskId: task.id, url, role: "related", part: null });
-    const events = async () => (await service.handlers.listPrEvents({ taskId: task.id, limit: 50 })).events.filter((entry) => entry.kind === "queue_removed");
-    await vi.waitFor(async () => expect(await events()).toHaveLength(1));
-    // The timeline and the failed checks were read in the foreground too, so the removal carries its reason and checks.
-    expect((await events())[0]!.text).toMatch(/reason: FAILED CHECKS; failed: lint/);
-    expect(data.snapshot(project.id, data.links(task.id)[0]!)).toMatchObject({ error: null, snapshot: { queueEntryId: null } });
+    await vi.waitFor(() => expect(data.snapshot(project.id, data.links(task.id)[0]!)).toMatchObject({ error: null, snapshot: { queueEntryId: null } }));
   } finally {
     vi.unstubAllGlobals();
     vi.unstubAllEnvs();
@@ -1951,7 +1939,6 @@ it("refreshes merged PRs with excluded bases on the settled interval", () => {
   expect(observationTtl({ ...observation, baseBranch: "process" }, config, now)).toBe(21_600_000);
   expect(observationTtl({ ...observation, baseBranch: "main" }, config, now)).toBe(300_000);
   expect(observationTtl({ ...observation, baseBranch: "" }, config, now)).toBe(300_000);
-  expect(observationTtl({ ...observation, baseBranch: "process" }, config, now, true)).toBe(3_600_000);
   expect(observationTtl({ ...observation, mergeSha: null, baseBranch: "process" }, config, now)).toBe(3_600_000);
 });
 
@@ -2126,6 +2113,22 @@ it("reports ineligible links without spending a card's cooldown", async () => {
   expect(f.client.snapshot).not.toHaveBeenCalled();
   data.saveLink(link);
   await expect(f.service.handlers.refreshCardPrs({ taskId: f.task.id })).resolves.toMatchObject({ links: [{ status: "refreshed" }] });
+});
+
+it("saves nothing for a link excluded while GitHub was answering", async () => {
+  const f = setup();
+  const data = createGitSyncStore(f.bb.storage.database());
+  const config = gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false });
+  data.setConfig(f.project.id, config);
+  await linkAll(f, [42]);
+  const link = data.links(f.task.id)[0]!;
+  data.setConfig(f.project.id, { ...config, enabled: true });
+  f.client.snapshot.mockImplementation(async () => {
+    data.saveLink({ ...link, excluded: true });
+    return snapshot();
+  });
+  await expect(f.service.handlers.refreshCardPrs({ taskId: f.task.id })).resolves.toMatchObject({ links: [{ status: "skipped" }] });
+  expect(data.snapshot(f.project.id, link).snapshot).toBeFalsy();
 });
 
 it("lets only the current manager read up to 50 manual sync starts for the selected tracker", async () => {

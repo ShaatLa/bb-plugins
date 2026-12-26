@@ -1447,6 +1447,22 @@ describe("project archives", () => {
     const review = target.store.tasks.createTask({ projectId: source.project.id, title: "Review", status: "in_review" });
     expect(target.store.tasks.staleStatusFlags([review.id]).get(review.id)).toContain("no_open_pr");
   });
+  it("reads an archive whose PR link names the session of the removed PR messages", async () => {
+    const source = await seed();
+    const now = new Date().toISOString();
+    createGitSyncStore(source.bb.storage.database()).saveLink(prLinkSchema.parse({ repository: "owner/repo", number: 7, url: "https://github.com/owner/repo/pull/7", taskId: source.task.id, source: "manual", role: "delivers", part: null, confirmed: true, excluded: false, remoteId: null, createdAt: now, updatedAt: now }));
+    const out = join(await directory(), "snapshot");
+    await exportProject(source.bb, source.store, source.project.id, out);
+    const file = join(out, "tasks", `${source.task.id}.json`);
+    const record = JSON.parse(await readFile(file, "utf8"));
+    record.pullRequests[0].ownerThreadId = "thr_author";
+    await writeFile(file, jsonText(record));
+    const target = setup();
+    await importProject(target.bb, target.store, out, false);
+    const { payload } = target.bb.storage.database().prepare<[string], { payload: string }>("SELECT payload FROM task_pr_links WHERE task_id=?").get(source.task.id)!;
+    expect(JSON.parse(payload)).toMatchObject({ number: 7 });
+    expect(payload).not.toContain("ownerThreadId");
+  });
   it("ends a local pause when an import changes the status", async () => {
     const source = await seed();
     const out = join(await directory(), "snapshot");

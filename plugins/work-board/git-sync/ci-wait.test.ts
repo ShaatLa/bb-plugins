@@ -225,36 +225,31 @@ describe("configured required checks by base branch", () => {
     const client = createGithubClient({ token: async () => "t", signal: new AbortController().signal, fetcher: github(base, passed, rules) });
     const snapshot = await client.snapshot("o/r", 7, config);
     const wait = await client.ciState("o/r", 7, config.requiredChecks);
-    // Loaded late: a static import of events.ts runs into its import cycle with the api module.
-    const { ciVerdict } = await import("./events");
-    return { snapshot, wait, verdict: ciVerdict(snapshot, config), required: snapshot.checks.filter((check) => check.required).map((check) => check.name) };
+    return { snapshot, wait, required: snapshot.checks.filter((check) => check.required).map((check) => check.name) };
   }
 
   it("requires the configured names on the default branch, whatever its rules say", async () => {
-    const { snapshot, wait, required, verdict } = await read("main", ["CI complete"], ["build"]);
+    const { snapshot, wait, required } = await read("main", ["CI complete"], ["build"]);
     expect(required).toEqual(CONFIGURED);
     expect(wait.required?.map((rule) => rule.context)).toEqual(required);
     expect(snapshot.checks).toContainEqual(expect.objectContaining({ name: "PR metadata", app: "required", state: "pending" }));
     expect(snapshot.ci).toBe("pending");
-    expect(verdict).toBeNull();
   });
 
   it("uses the branch's own rules on another base, so a passed PR is green with no pending row", async () => {
-    const { snapshot, wait, required, verdict } = await read("release/next", ["build"], ["build"]);
+    const { snapshot, wait, required } = await read("release/next", ["build"], ["build"]);
     expect(required).toEqual(["build"]);
     expect(wait.required?.map((rule) => rule.context)).toEqual(required);
     expect(snapshot.checks.map((check) => check.name)).toEqual(["build"]);
     expect(snapshot.ci).toBe("passing");
-    expect(verdict).toMatchObject({ verdict: "green" });
     expect(judge(wait)).toMatchObject({ exitCode: CI_EXIT.green });
   });
 
   it("requires nothing on another base without required checks", async () => {
-    const { snapshot, wait, required, verdict } = await read("release/next", ["build"], []);
+    const { snapshot, wait, required } = await read("release/next", ["build"], []);
     expect(required).toEqual([]);
     expect(wait.required).toEqual([]);
     expect(snapshot.checks.map((check) => check.name)).toEqual(["build"]);
-    expect(verdict).toBeNull();
     expect(judge(wait)).toMatchObject({ exitCode: CI_EXIT.noVerdict, message: expect.stringContaining("requires no status checks") });
   });
 

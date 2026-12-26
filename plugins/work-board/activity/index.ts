@@ -1,7 +1,6 @@
 import { parentAttachmentSql, workerAttachmentSql } from "./qualification";
 import { z } from "zod";
 import { dispatchedTask } from "./dispatch.js";
-import { prDeliveryTask } from "../git-sync/marker.js";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
 import { createActivityReads, MAX_SDK_READS, type AcceptedRecord, type AcceptedTurn, type ActivityReads, type BackgroundRow, type BackgroundRows, type SpawnInput, type ThreadObservation } from "./shared-reads.js";
@@ -79,8 +78,7 @@ export function activityService(bb: BbPluginApi, store: TasksApiStore) {
     // The up-to-50 large request events die here; callers cache only this task id or null.
     // A request that is not in the window proves nothing about markers: that is a retryable miss, never cached as a markerless one.
     if (!matching) throw new MissingRequest();
-    // A PR message to a card's session is work on that card, also while the card waits under a pause.
-    return dispatchedTask(matching.data, accepted.requestId, (id) => prDeliveryTask(db, id));
+    return dispatchedTask(matching.data, accepted.requestId);
   };
   // A shared accepted-turn read belongs to the lifecycle generation it began under: an event after it makes it unreachable, even while it is still in flight.
   const acceptedKey = (threadId: string) => JSON.stringify([threadId, lifecycleRevision(bb, threadId)]);

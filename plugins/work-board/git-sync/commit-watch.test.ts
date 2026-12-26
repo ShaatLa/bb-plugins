@@ -134,9 +134,8 @@ describe("judgement", () => {
 });
 
 describe("results", () => {
-  it("reports a build finished before registration once, with PR messages off", async () => {
+  it("reports a build finished before registration once", async () => {
     const f = setup();
-    f.db.prepare("INSERT INTO pr_event_settings(project_id, events) VALUES (?, 'off')").run(f.tracker.id);
     const task = f.card();
     f.commits.watch(task.id, SHA);
     await f.pass(0);

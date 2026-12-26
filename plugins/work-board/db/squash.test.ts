@@ -138,6 +138,29 @@ describe("squashed schema", () => {
     db.close();
   });
 
+  it("drops the PR message tables and the recipient saved on PR links, keeping the links", () => {
+    const db = new Database(":memory:");
+    const migrations = MIGRATIONS as Array<(typeof MIGRATIONS)[number]>;
+    const later = migrations.splice(migrations.findIndex((migration) => typeof migration === "string" && migration.includes("DROP TABLE pr_event_deliveries")));
+    try { open(db); } finally { migrations.push(...later); }
+    db.prepare("INSERT INTO projects(id,name,prefix,color,created_at) VALUES ('p','Example','EXA','blue','t')").run();
+    db.prepare("INSERT INTO tasks(id,project_id,number,title,status,priority,position,created_at,updated_at) VALUES ('card','p',1,'Work','todo','none',1,'t','t')").run();
+    const link = db.prepare("INSERT INTO task_pr_links(task_id, identity, payload) VALUES ('card', ?, ?)");
+    link.run("github:github.com:owner/repo#7", JSON.stringify({ number: 7, ownerThreadId: "thr_author" }));
+    link.run("github:github.com:owner/repo#8", JSON.stringify({ number: 8 }));
+    db.prepare("INSERT INTO pr_event_settings(project_id, events) VALUES ('p','off')").run();
+    db.prepare("INSERT INTO pr_event_state(project_id, remote_id, initialized_at) VALUES ('p','PR_7','t')").run();
+    db.prepare("INSERT INTO pr_events(id, project_id, remote_id, identity, kind, once_key, payload, created_at) VALUES ('e','p','PR_7','i','merged','k','{}','t')").run();
+    db.prepare("INSERT INTO pr_event_deliveries(id, event_id, task_id, role, state, created_at, updated_at) VALUES ('d','e','card','session','sent','t','t')").run();
+    db.prepare("INSERT INTO pr_deploy_waits(project_id, remote_id, identity, repository, number, base_branch, merge_sha, merged_at, deadline, workflows, days, state) VALUES ('p','PR_7','i','owner/repo',7,'main','a','t','t','[]',7,'waiting')").run();
+
+    open(db); open(db);
+    expect(db.prepare("SELECT name FROM sqlite_master WHERE name GLOB 'pr_event*' OR name='pr_deploy_waits'").all()).toEqual([]);
+    expect(db.prepare("SELECT payload FROM task_pr_links ORDER BY identity").all()).toEqual([{ payload: '{"number":7}' }, { payload: '{"number":8}' }]);
+    expect(db.pragma("foreign_key_check")).toEqual([]);
+    db.close();
+  });
+
   it("records the Oracle sessions bound at the update, from their card's creation", () => {
     const db = new Database(":memory:");
     const migrations = MIGRATIONS as Array<(typeof MIGRATIONS)[number]>;

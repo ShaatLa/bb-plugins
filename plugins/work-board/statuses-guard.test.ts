@@ -58,7 +58,6 @@ const ALLOWED: Record<string, Array<[RegExp, string]>> = {
   "attention/dispatch-gate.ts": [[/withdrawals/, "withdrawal states"]],
   "pause/executor.ts": [[/withdrawals/, "withdrawal states"]],
   "steer/index.ts": [[/kind: "done"|"done"\)|=== "done"/, "append results"]],
-  "git-sync/events.ts": [[/"done"/, "event-claim outcomes"]],
   "git-sync/commit-watch.ts": [[/canceled/, "delivery-row states, not task statuses"]],
   "git-sync/commit-stop.ts": [[/canceled/, "delivery-row states, not task statuses"]],
   "components/task-search.tsx": [[/BodyStatus|BODY_DONE/, "body loading states"]],

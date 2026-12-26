@@ -28,7 +28,6 @@ import { AUTO_LIMIT_KEYS, FREED_SLOT_MODE_KEY } from "../shared/active-limit";
 import { SESSION_ROLES_KEY } from "../shared/session-roles";
 import { sessionRoleCatalog } from "../session-roles/catalog";
 import { replaceCatalog } from "../session-roles/service";
-import { PR_EVENT_KEYS, prEventSettings, setPrEventSetting } from "../git-sync/events";
 import { REPORT_KEYS, reportEnabled, setReportEnabled, reportRoute, reportTypes, setReportRoute, reportDeliveryMode, setReportDeliveryMode, reportGuidance, setReportGuidance, reportAppearance, setReportAppearance, type ReportSettingKey } from "./report-notifications";
 import { archiveSettingSchema, maxPlanIterationsSchema, ownerLanguageSchema, autoArchiveAfterDaysSchema, planExemptionPolicySchema, planningSchema, leadIdleMinutesSchema, maxAgentCommentKbSchema } from "../shared/project-settings";
 import { isRetiredProjectConfigKey } from "../shared/retired-config";
@@ -62,7 +61,7 @@ const ORACLE_KEYS: string[] = [...Object.values(ORACLE_CONFIG_KEYS.decision), ..
 const START_ARGS_KEY = "scheduledStartArgs";
 // The project's limit on active cards (null is Off) and the revision a write is checked against.
 const ACTIVE_LIMIT_KEY = "activeCardLimit";
-export const PROJECT_CONFIG_KEYS = [...Object.keys(PROJECT_KEYS), ...Object.keys(REPORT_KEYS), "reportTypes", "reportDeliveryModes", "reportWhen", "reportAction", "reportIcon", "reportColor", "dodEnabled", TRIAGE_KEY, ...ATTENTION_KEYS, QUEUE_DISPATCH_MODE_KEY, AUTO_DISPATCH_KEY, FREED_SLOT_MODE_KEY, "sessionRoleInstructions", START_ARGS_KEY, ...REMINDER_KEYS, WNS_MODE_KEY, EXECUTOR_HOLDER_ROLES, ...Object.keys(PR_EVENT_KEYS), SESSION_ROLES_KEY, `${SESSION_ROLES_KEY}Revision`, ACTIVE_LIMIT_KEY, `${ACTIVE_LIMIT_KEY}Revision`, ...Object.keys(AUTO_LIMIT_KEYS), ...ORACLE_KEYS, ...GIT_KEYS.map((key) => `git.${key}`)];
+export const PROJECT_CONFIG_KEYS = [...Object.keys(PROJECT_KEYS), ...Object.keys(REPORT_KEYS), "reportTypes", "reportDeliveryModes", "reportWhen", "reportAction", "reportIcon", "reportColor", "dodEnabled", TRIAGE_KEY, ...ATTENTION_KEYS, QUEUE_DISPATCH_MODE_KEY, AUTO_DISPATCH_KEY, FREED_SLOT_MODE_KEY, "sessionRoleInstructions", START_ARGS_KEY, ...REMINDER_KEYS, WNS_MODE_KEY, EXECUTOR_HOLDER_ROLES, SESSION_ROLES_KEY, `${SESSION_ROLES_KEY}Revision`, ACTIVE_LIMIT_KEY, `${ACTIVE_LIMIT_KEY}Revision`, ...Object.keys(AUTO_LIMIT_KEYS), ...ORACLE_KEYS, ...GIT_KEYS.map((key) => `git.${key}`)];
 
 /** JSON with object keys sorted, so two values compare equal regardless of key order; array order is kept. */
 const structural = (value: unknown) => JSON.stringify(value, (_key, entry: unknown) =>
@@ -110,7 +109,6 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       [ACTIVE_LIMIT_KEY]: getLimit(bb.storage.database(), projectId).limit,
       [`${ACTIVE_LIMIT_KEY}Revision`]: getLimit(bb.storage.database(), projectId).revision,
       ...(({ auto, min, max }) => ({ activeCardLimitAuto: auto ? "on" : "off", activeCardLimitMin: min, activeCardLimitMax: max }))(getAutoLimit(bb.storage.database(), projectId)),
-      prEvents: prEventSettings(bb.storage.database(), projectId).events,
       ...Object.fromEntries((["decision", "ui"] as const).flatMap((audience) => {
         const { mode, threadId, bbProjectId, sessionType, cardProjectId, tier, reasoning } = readOracleSettings(bb.storage.database(), projectId, audience);
         const keys = ORACLE_CONFIG_KEYS[audience];
@@ -189,7 +187,6 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
         if (!openToAgents(key, value)) throw managerSettingRefusal(key);
       }
       if (authorization !== undefined) throw new Error(`authorization applies to ${SESSION_ROLES_KEY}, dodEnabled or a manager-only setting, not ${key}`);
-      if (key === "prEventsManager") throw new Error("PR copies to the manager were removed");
       if (key === "reportDeliveryMode") throw new Error("reportDeliveryMode was retired; use reportDeliveryModes.<kind>");
       requireKey(key);
       if (key === QUEUE_DISPATCH_MODE_KEY || key === AUTO_DISPATCH_KEY) {
@@ -282,8 +279,6 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
         publishProjectsChanged(bb, projectId);
         return { projectId, key, value: startArgsSetting(db, projectId) };
       }
-      if (key in PR_EVENT_KEYS)
-        return { projectId, key, value: setPrEventSetting(bb.storage.database(), projectId, key as keyof typeof PR_EVENT_KEYS, value) };
       if (key.startsWith("git.")) {
         const field = key.slice(4);
         const current = createGitSyncStore(bb.storage.database()).config(projectId);

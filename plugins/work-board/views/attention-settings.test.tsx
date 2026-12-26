@@ -5,7 +5,6 @@ import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { createStore, registerTasksApi } from "../api";
 import { registerAttention } from "../attention/rpc";
-import { prEventSettings, setPrEventSetting } from "../git-sync/events";
 import { tasksRpcContract } from "../shared/contract";
 
 window.matchMedia ??= (media: string) => ({ matches: false, media, onchange: null, addListener() {}, removeListener() {}, addEventListener() {}, removeEventListener() {}, dispatchEvent: () => false });
@@ -742,13 +741,13 @@ it("keeps the picker locked until the refreshed manager lands, so a second pick 
   } finally { cleanup(); await harness.dispose(); }
 });
 
-it("keeps an acknowledged manager and PR value when the read after the write fails, so a replacement still asks first", async () => {
+it("keeps an acknowledged manager value when the read after the write fails, so a replacement still asks first", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {
     const store = createStore(bb);
     registerTasksApi(bb, store);
     registerAttention(bb);
-    const project = store.tasks.createProject({ name: "Alpha", prefix: "ALP", color: "blue", linkedBbProjectId: "proj_example" });
+    store.tasks.createProject({ name: "Alpha", prefix: "ALP", color: "blue", linkedBbProjectId: "proj_example" });
     const threads = [threadSummary({ id: "thr_example", title: "Release coordinator" }), threadSummary({ id: "thr_example_2", title: "Second coordinator" })];
     const rpc: Record<string, (input: unknown) => unknown> = Object.fromEntries(Object.keys(tasksRpcContract).map((method) => [method, (input: unknown) => harness.callRpc(method, input)]));
     let failReads = false;
@@ -760,11 +759,8 @@ it("keeps an acknowledged manager and PR value when the read after the write fai
     });
     const section = await settings.findByRole("region", { name: "Manager" });
     const picker = () => within(section).getByRole("button", { name: /^Manager thread:/ });
-    const git = await settings.findByRole("region", { name: "Git and pull requests" });
-    const lifecycle = () => within(git).getByRole("switch", { name: "PR lifecycle messages" });
     const menu = within(document.body);
     await waitFor(() => expect(picker().textContent).toContain("No manager"));
-    await waitFor(() => expect(lifecycle().hasAttribute("disabled")).toBe(false));
     failReads = true;
     fireEvent.click(picker());
     fireEvent.click(await menu.findByRole("option", { name: "Release coordinator" }));
@@ -775,10 +771,6 @@ it("keeps an acknowledged manager and PR value when the read after the write fai
     expect(await menu.findByRole("dialog", { name: "Replace the manager thread?" })).toBeTruthy();
     expect(settings.rpcCalls.filter((call) => call.method === "updateAttentionManager")).toHaveLength(1);
     fireEvent.click(menu.getByRole("button", { name: "Cancel" }));
-    fireEvent.click(lifecycle());
-    await waitFor(() => expect(prEventSettings(bb.storage.database(), project.id).events).toBe("off"));
-    await waitFor(() => expect(lifecycle().hasAttribute("disabled")).toBe(false));
-    expect(lifecycle().getAttribute("aria-checked")).toBe("false");
   } finally { cleanup(); await harness.dispose(); }
 });
 

@@ -390,6 +390,14 @@ export const MIGRATIONS: readonly Migration[] = [
    END;`,
   // Context Pack is removed with the three-session planning pipeline; its versions are not kept.
   `DROP TABLE task_context_pack_versions;`,
+  // The PR event messages are removed with their setting and their deployment waits. The session named to receive them is dropped
+  // from the stored links, whose schema no longer has it.
+  `DROP TABLE pr_event_deliveries;
+   DROP TABLE pr_events;
+   DROP TABLE pr_event_state;
+   DROP TABLE pr_event_settings;
+   DROP TABLE pr_deploy_waits;
+   UPDATE task_pr_links SET payload=json_remove(payload, '$.ownerThreadId') WHERE json_extract(payload, '$.ownerThreadId') IS NOT NULL;`,
 ];
 
 /** Initialize a fresh database or open one already upgraded through 0.229.1. */

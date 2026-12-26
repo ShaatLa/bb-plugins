@@ -62,13 +62,14 @@ it("replays pull, check-run, status and workflow pages after a client restart wi
     }
     if (url.pathname.endsWith("/statuses")) return ok([{ id: 1, context: "build", state: "success", target_url: null }]);
     if (url.pathname.endsWith("/actions/runs")) return ok({ total_count: 0, workflow_runs: [] });
+    if (url.pathname === `/repos/${repo}`) return ok({ default_branch: "main" });
     return new Response("Not found", { status: 404 });
   };
   const run = async (persistent: boolean) => {
     const github = client(fetcher, "test-token", persistent);
     const listed = await github.discover(repo, 90);
     const snapshot = await github.snapshot(repo, 1, config);
-    const workflow = await github.pushRuns(repo, "main", "2026-10-25..2026-10-26", 1);
+    const workflow = (await github.commitState(repo, SHA, [])).runs;
     return { listed: listed.map(item => item.number), checks: snapshot.checks.map(item => item.name), workflow, debits: github.quota.take().debits };
   };
   const baseline = await run(false);
@@ -108,23 +109,31 @@ it("separates credentials, resource URLs and the full reference-text representat
   expect(db.prepare<[], { body: string }>("SELECT body FROM github_rest_cache").all().every(row => !row.body.includes("Markdown stays out"))).toBe(true);
 });
 
+const checkRun = { id: 2, name: "Build", head_sha: SHA, status: "completed", conclusion: "success", html_url: null, started_at: null, completed_at: null, app: null, check_suite: { id: 1 } };
+const checkRuns = (extra: HeadersInit = {}) => ok({ check_runs: [checkRun] }, '"v1"', extra);
+const commit = (github: ReturnType<ReturnType<typeof fixture>["client"]>) => github.commitState(repo, SHA, ["Build"]);
+/** Answers the check runs with `first` and the statuses with an unchanged empty page. */
+const commitFetcher = (first: typeof fetch): typeof fetch => async (target, init) =>
+  new URL(String(target)).pathname.endsWith("/check-runs") ? first(target, init)
+    : conditional(init) ? new Response(null, { status: 304, headers: ok({}).headers }) : ok([]);
+
 it("retries an orphan 304 once without a validator and never forwards one over a redirect", async () => {
   const { db, client } = fixture();
-  const run = { workflow_id: 1, id: 2, name: "Build", head_sha: SHA, head_branch: "main", event: "push",
-    status: "completed", conclusion: "success", html_url: "https://github.com/example/service/actions/runs/2",
-    created_at: "2026-10-25T12:00:00.000Z", head_repository: null };
-  await client(async () => ok(run)).workflowRunById(repo, 2);
+  const rows = () => db.prepare<[], { n: number }>("SELECT count(*) AS n FROM github_rest_cache").get()!.n;
+  await commit(client(commitFetcher(async () => checkRuns())));
+  expect(rows()).toBe(2);
   const redirect = vi.fn<typeof fetch>()
-    .mockResolvedValueOnce(new Response(null, { status: 302, headers: { location: `/repos/${repo}/actions/runs/3` } }))
+    .mockResolvedValueOnce(new Response(null, { status: 302, headers: { location: `/repos/${repo}/commits/${SHA}/check-runs?page=1` } }))
     .mockResolvedValueOnce(new Response(null, { status: 304 }))
-    .mockResolvedValueOnce(ok({ ...run, id: 3 }));
-  const github = client(redirect);
-  await expect(github.workflowRunById(repo, 2)).resolves.toMatchObject({ id: 3 });
+    .mockResolvedValueOnce(checkRuns());
+  const github = client(commitFetcher(redirect));
+  await expect(commit(github)).resolves.toMatchObject({ checks: [{ name: "Build" }] });
   expect(redirect.mock.calls.map(([, init]) => conditional(init))).toEqual(['"v1"', null, null]);
   expect(github.quota.take().debits).toBe(3);
-  expect(db.prepare("SELECT key FROM github_rest_cache").all()).toHaveLength(0);
+  // The redirected page is dropped; the statuses page stays.
+  expect(rows()).toBe(1);
   const unavailable = vi.fn<typeof fetch>().mockImplementation(async () => new Response(null, { status: 304 }));
-  await expect(client(unavailable).workflowRunById(repo, 2)).rejects.toThrow("304 without a cached response");
+  await expect(commit(client(unavailable))).rejects.toThrow("304 without a cached response");
   expect(unavailable).toHaveBeenCalledTimes(2);
 });
 
@@ -200,19 +209,17 @@ it.each([
   ["unknown Vary", { vary: `${githubVary}, X-Unknown` }],
 ])("rejects and evicts responses with %s", async (_name, extra) => {
   const { db, client } = fixture();
-  const run = { workflow_id: 1, id: 2, name: "Build", head_sha: SHA, head_branch: "main", event: "push",
-    status: "completed", conclusion: "success", html_url: "https://github.com/example/service/actions/runs/2",
-    created_at: "2026-10-25T12:00:00.000Z", head_repository: null };
-  const rows = () => db.prepare("SELECT key FROM github_rest_cache").all();
-  await client(async () => ok(run, '"v1"', extra)).workflowRunById(repo, 2);
+  // Only the check-run page is counted: the statuses page beside it stays cacheable.
+  const rows = () => db.prepare("SELECT key FROM github_rest_cache WHERE body LIKE '%check_runs%'").all();
+  await commit(client(commitFetcher(async () => checkRuns(extra))));
   expect(rows()).toHaveLength(0);
-  await client(async () => ok(run)).workflowRunById(repo, 2);
+  await commit(client(commitFetcher(async () => checkRuns())));
   expect(rows()).toHaveLength(1);
-  await client(async (_target, init) => {
+  await commit(client(commitFetcher(async (_target, init) => {
     expect(conditional(init)).toBe('"v1"');
     expect(new Headers(init?.headers).has("X-GitHub-OTP")).toBe(false);
     return new Response(null, { status: 304, headers: ok({}, '"v1"', extra).headers });
-  }).workflowRunById(repo, 2);
+  })));
   expect(rows()).toHaveLength(0);
 });
 

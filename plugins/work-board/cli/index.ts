@@ -1066,7 +1066,7 @@ export function registerTasksCli(
         }),
         pause: cliCommand({
           summary: "Pause an unfinished task while waiting",
-          description: "A turn on a thread linked to the card also ends the pause. With --until-merged or --until-done the card holds no slot while it waits and comes back by itself when that happens; --for is then the longest wait, and a turn that only carries PR messages does not end the pause.",
+          description: "A turn on a thread linked to the card also ends the pause. With --until-merged or --until-done the card holds no slot while it waits and comes back by itself when that happens; --for is then the longest wait.",
           positionals: [KEY_POSITIONAL],
           options: {
             reason: { type: "string", required: true, description: "What the card is waiting for" }, for: { type: "string", required: true, description: "Duration, e.g. 30m, 2h or 3d (at least 1 minute)" },
@@ -1094,7 +1094,7 @@ export function registerTasksCli(
             if (input.options.json) return JSON.stringify(ends ? { ...result, endsOnTurnOf: ends } : result);
             const named = (ends ?? []).map(link => `${link.threadId}${link.caller ? " (you)" : ""}${link.title ? ` "${link.title}"` : ""}`);
             const waits = untilMerged !== undefined || untilDone !== undefined;
-            return `Paused ${task.key} until ${result.until}${waits ? " at the latest; it holds no slot and returns by itself when the awaited event happens" : ""}${named.length ? `. It also ends when a linked thread starts a turn${waits ? " (PR messages do not)" : ""}: ${named.join(", ")}.` : ends ? "" : " (could not list linked threads)"}`;
+            return `Paused ${task.key} until ${result.until}${waits ? " at the latest; it holds no slot and returns by itself when the awaited event happens" : ""}${named.length ? `. It also ends when a linked thread starts a turn: ${named.join(", ")}.` : ends ? "" : " (could not list linked threads)"}`;
           }); },
         }),
         resume: cliCommand({
@@ -1272,7 +1272,7 @@ export function registerTasksCli(
           },
         }),
         "git-config": cliCommand({ summary: "Show or replace project Git/PR configuration from JSON", options: { project: REQUIRED_PROJECT_OPTION, file: { type: "string", description: "JSON configuration file on the invoking machine" }, machine: MACHINE_OPTION, json: JSON_OPTION }, run(input, ctx) { return guard(async () => { const project = await requiredProject(domain, ctx, input.options.project); if (input.options.file) { const hostId = await resolveClientHostId(bb, domain, input.options.machine, ctx); const text = await readTextOption(bb, ctx, hostId, undefined, input.options.file); return JSON.stringify(await domain.setGitSyncConfig(tasksRpcContract.setGitSyncConfig.input.parse({ projectId: project.id, config: JSON.parse(text ?? "") }))); } return JSON.stringify(await domain.getGitSyncConfig({ projectId: project.id })); }); } }),
-        pr: groupCommand("pr", "Manage persistent task-to-PR links and wait for PR CI", [["link", "Link/confirm a PR"], ["list", "Show PR, CI and merge state"], ["refresh", "Refresh linked PR snapshots on a card"], ["unlink", "Exclude a PR from rediscovery"], ["events", "Show a card's PR lifecycle messages and their delivery"], ["wait --url URL", "Block until the PR head's required checks settle (exit 0 green, 1 red, 2 cancelled/superseded, 3 no verdict)"]]),
+        pr: groupCommand("pr", "Manage persistent task-to-PR links and wait for PR CI", [["link", "Link/confirm a PR"], ["list", "Show PR, CI and merge state"], ["refresh", "Refresh linked PR snapshots on a card"], ["unlink", "Exclude a PR from rediscovery"], ["wait --url URL", "Block until the PR head's required checks settle (exit 0 green, 1 red, 2 cancelled/superseded, 3 no verdict)"]]),
         commit: groupCommand("commit", "Wait for the build of a commit pushed without a PR", [["watch KEY --sha SHA", "Tell the card's lead once the commit's build finishes"], ["show KEY", "Show the watched commit and its build"], ["clear KEY", "Stop waiting"]]),
         "commit watch": cliCommand({
           summary: "Watch a pushed commit: the card's lead gets one message per build result, or when it does not start or finish in time",
@@ -1386,25 +1386,14 @@ export function registerTasksCli(
             };
           }); },
         }),
-        "pr events": cliCommand({
-          summary: "List a card's recent PR lifecycle messages (CI verdict, merge queue removal, merge, deployment) and their delivery state",
-          positionals: [KEY_POSITIONAL], options: { json: JSON_OPTION },
-          run(input) { return guard(async () => {
-            const task = await resolveTask(domain, input.positionals["key-or-id"]);
-            const { events } = await domain.listPrEvents({ taskId: task.id, limit: 50 });
-            return input.options.json ? JSON.stringify({ events }) : events.map((event) => `${event.createdAt} · ${event.pr} · ${event.kind} · ${event.role} · ${event.state}${event.threadId ? ` → ${event.threadId}` : ""}${event.error ? ` (${event.error})` : ""}\n  ${event.text}`).join("\n") || "No PR events.";
-          }); },
-        }),
         ...Object.fromEntries((["link", "list", "unlink"] as const).map(action => [`pr ${action}`, cliCommand({
           summary: action === "list" ? "List persistent PR links and their cached status" : action === "link" ? "Link or confirm a PR with an explicit role" : "Exclude a PR (survives discovery)",
-          positionals: [KEY_POSITIONAL], options: { json: JSON_OPTION, ...(action === "list" ? {} : { url: { type: "string" as const, required: true as const, description: "Full GitHub PR URL" } }), ...(action === "link" ? { role: { type: "enum" as const, values: ["delivers", "design", "related"] as const, default: "delivers" as const, description: "Relationship to task delivery" }, part: { type: "string" as const, description: "Delivery part k/m" }, owner: { type: "string" as const, description: "Session that opened the PR and gets its lifecycle messages: self or a thread id" } } : {}) },
-          run(input, ctx) { return guard(async () => {
+          positionals: [KEY_POSITIONAL], options: { json: JSON_OPTION, ...(action === "list" ? {} : { url: { type: "string" as const, required: true as const, description: "Full GitHub PR URL" } }), ...(action === "link" ? { role: { type: "enum" as const, values: ["delivers", "design", "related"] as const, default: "delivers" as const, description: "Relationship to task delivery" }, part: { type: "string" as const, description: "Delivery part k/m" } } : {}) },
+          run(input) { return guard(async () => {
             const task = await resolveTask(domain, input.positionals["key-or-id"]);
             if (action === "list") { const result = await domain.listPrLinks({ taskId: task.id }); return input.options.json ? JSON.stringify(result) : result.links.map(({ link, snapshot, stale }) => `${link.repository}#${link.number} · ${link.role}${link.part ? ` ${link.part}` : ""} · ${link.excluded ? "excluded" : link.confirmed ? "confirmed" : `suggested (${link.source})`} · ${snapshot?.state ?? "unknown"} · CI ${snapshot?.ci ?? "unknown"}${stale ? " · stale" : ""}`).join("\n") || "No PR links."; }
             if (action === "unlink") return JSON.stringify(await domain.unlinkPr(tasksRpcContract.unlinkPr.input.parse({ taskId: task.id, url: input.options.url })));
-            const owner = input.options.owner === "self" ? ctx.threadId ?? process.env.BB_THREAD_ID : input.options.owner;
-            if (input.options.owner === "self" && !owner) throw new CliError("--owner self needs a session; pass --owner thr_…");
-            return JSON.stringify(await domain.linkPr(tasksRpcContract.linkPr.input.parse({ taskId: task.id, url: input.options.url, role: input.options.role, part: input.options.part, ...(owner ? { ownerThreadId: owner } : {}) })));
+            return JSON.stringify(await domain.linkPr(tasksRpcContract.linkPr.input.parse({ taskId: task.id, url: input.options.url, role: input.options.role, part: input.options.part })));
           }); },
         })])),
         ...Object.fromEntries(["archive", "restore"].map(action => [action, cliCommand({
