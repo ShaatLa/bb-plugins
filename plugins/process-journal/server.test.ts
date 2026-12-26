@@ -533,3 +533,40 @@ it("routes successive scheduled occurrences after a Work Board manager rotation"
     expect(sent).toEqual([first, second]);
   } finally { await harness.dispose(); vi.useRealTimers(); }
 });
+
+it("sends a review reminder to the linked tracker's manager without a boardProject mapping", async () => {
+  const projectId = "proj_example", local = "thr_local", reviewerId = "thr_reviewer", boardManager = "thr_board";
+  const archived = new Set<string>();
+  const sent: { threadId: string; text: string }[] = [];
+  const { bb, harness } = createFakePluginHost({ pluginId: "process-journal", sdk: {
+    threads: {
+      get: async ({ threadId: id }) => makeThreadResponse({ id, projectId, archivedAt: archived.has(id) ? Date.now() : null }),
+      send: async ({ threadId, input }) => { sent.push({ threadId, text: JSON.stringify(input) }); return {} as never; },
+    },
+  } });
+  harness.sdk.stub("projects.get", async ({ projectId: id }) => ({ id, name: "Example" }) as never);
+  harness.sdk.stub("plugins.callRpc", async ({ method }) => {
+    if (method === "projectManager.v1") return { status: "assigned", tracker: { id: "board_linked" }, manager: { threadId: boardManager } };
+    throw new Error(`Unexpected RPC: ${method}`);
+  });
+  try {
+    plugin(bb);
+    for (const [key, value] of Object.entries({ managers: [local], defaultManager: local, enabled: true })) {
+      await harness.callRpc("config.set", { projectId, key, value });
+    }
+    const { proposal } = await harness.callRpc("entry.add", { projectId, title: "Missed check", failure: "Skipped", gap: "No owner",
+      proposal: { title: "Assign owner", hypothesis: "Assignment helps", rollbackCondition: "Wrong owner",
+        deadlineAt: Date.now() + 3600000, metric: { definition: "Count" } } }) as { proposal: Proposal };
+    const ref = { proposalId: proposal.id, revision: 1 };
+    for (const [command, input] of [
+      ["review-assign", { ...ref, reviewerId, generation: 0, reason: "Independent reviewer" }],
+      ["review-submit", { ...ref, generation: 1, baseVersion: 0, submission: { stage: "hypothesis" } }],
+    ] as const) {
+      const result = await harness.runCli([command, "--input", JSON.stringify(input)], { projectId, threadId: local });
+      expect(result.exitCode, result.stdout).toBe(0);
+    }
+    archived.add(local).add(reviewerId);
+    await harness.runService("process-journal-startup").done;
+    expect(sent).toEqual([{ threadId: boardManager, text: expect.stringContaining("Proposal reviewer needs attention") }]);
+  } finally { await harness.dispose(); }
+});

@@ -36,6 +36,16 @@ export default function plugin(bb: BbPluginApi) {
   const currentBoardManager = (projectId: string, value: Awaited<ReturnType<typeof resolveBoardManager>>) =>
     value && store.config(projectId).boardProject === value.board ? value.id : undefined;
 
+  // A linked tracker's manager also counts without a `boardProject` mapping; an explicit mapping must match it.
+  async function reviewFallbackManager(projectId: string) {
+    try {
+      const answer = await boardApi.projectManager(projectId);
+      const board = store.config(projectId).boardProject;
+      if (answer.status === "assigned" && (!board || answer.tracker.id === board)) return answer.manager.threadId;
+    } catch { /* The next sweep retries. */ }
+    return undefined;
+  }
+
   const publish = (projectId: string) => bb.realtime.publish(changed, { projectId });
   const settings = bb.settings.define({
     metricCommands: {
@@ -146,7 +156,7 @@ export default function plugin(bb: BbPluginApi) {
           }
         } catch { bb.log.warn("Process Journal manager handoff failed; it will retry"); }
       }
-      try { await deliverReviews(store, transport, managerReachable); }
+      try { await deliverReviews(store, transport, managerReachable, reviewFallbackManager); }
       catch { bb.log.warn("Process Journal review delivery failed; it will retry"); }
       try { await worker.sweep(managers); } catch { bb.log.warn("Process Journal sweep failed; it will retry"); }
       for (const { projectId, config } of store.configuredProjects()) {

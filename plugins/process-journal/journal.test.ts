@@ -981,7 +981,8 @@ it("sends pending review requests, retries known delivery failures and escalates
   const { store, add, advance } = setup();
   const p = add();
   const request = requestReview(store, p, "hypothesis");
-  const send = vi.fn<Transport["send"]>().mockResolvedValueOnce("retry").mockResolvedValueOnce("unreachable");
+  const send = vi.fn<Transport["send"]>().mockResolvedValue("sent")
+    .mockResolvedValueOnce("retry").mockResolvedValueOnce("unreachable");
   const wire = transport({ send });
   await deliverReviews(store, wire, async () => true);
   expect(store.reviews.latest(p, "hypothesis")?.delivery).toBe("queued");
@@ -991,14 +992,52 @@ it("sends pending review requests, retries known delivery failures and escalates
   await deliverReviews(store, wire, async () => false);
   await deliverReviews(store, wire, async () => false);
   expect(store.reviews.latest(p, "hypothesis")).toMatchObject({ delivery: "unreachable", status: "pending" });
-  expect(wire.notice).toHaveBeenCalledTimes(2);
-  expect(wire.notice).toHaveBeenCalledWith(expect.objectContaining({ threadId: manager, title: "Proposal review is overdue" }));
+  expect(wire.notice).not.toHaveBeenCalled();
+  const reminders = send.mock.calls.filter(([, thread]) => thread === manager).map(([, , message]) => message);
+  expect(reminders).toEqual([expect.stringMatching(/^Proposal reviewer needs attention\./),
+    expect.stringMatching(/^Proposal review is overdue\./)]);
   store.reviews.assign({ ...ref(p), reviewerId: replacement, generation: request.generation, reason: "Reviewer archived" },
     manager, identity(store, p, replacement));
   const active = transport();
   await deliverReviews(store, active, async () => true);
-  expect(active.send).toHaveBeenCalledTimes(1);
+  // The new request, then the overdue reminder of the new version to the manager.
+  expect(vi.mocked(active.send).mock.calls.map(([, thread]) => thread)).toEqual([replacement, manager]);
   expect(active.send).toHaveBeenCalledWith(projectId, replacement, expect.stringContaining("hypothesis v2"), expect.any(Function));
+});
+
+it("falls back to the Work Board manager for a review reminder and does not repeat it", async () => {
+  const { store, add, advance } = setup();
+  const p = add();
+  requestReview(store, p, "hypothesis");
+  await deliverReviews(store, transport(), async () => true);
+  advance(24 * 60 * minute);
+  const gone = transport({ send: vi.fn<Transport["send"]>(async (_project, thread) => thread === manager ? "unreachable" : "sent") });
+  await deliverReviews(store, gone, async () => true);
+  expect(gone.send).toHaveBeenCalledTimes(1);
+  await deliverReviews(store, gone, async () => true, async () => other);
+  await deliverReviews(store, gone, async () => true, async () => other);
+  expect(vi.mocked(gone.send).mock.calls.map(([, thread]) => thread)).toEqual([manager, manager, other]);
+  expect(gone.notice).not.toHaveBeenCalled();
+
+});
+
+it.each(["verdict", "version"] as const)("sends no review reminder when a new %s lands before delivery", async change => {
+  const { store, add, ref } = setup();
+  const p = add();
+  const round = requestReview(store, p, "hypothesis");
+  await deliverReviews(store, transport(), async () => true);
+  const delivered: string[] = [];
+  const late = transport({ send: vi.fn<Transport["send"]>(async (_project, thread, _message, wanted) => {
+    if (change === "verdict") approve(store, p, "hypothesis");
+    else store.reviews.assign({ ...ref(p), reviewerId: replacement, generation: round.generation, reason: "New reviewer" },
+      manager, identity(store, p, replacement));
+    if (!wanted()) return "obsolete";
+    delivered.push(thread);
+    return "sent";
+  }) });
+  await deliverReviews(store, late, async () => false);
+  expect(late.send).toHaveBeenCalledTimes(1);
+  expect(delivered).toEqual([]);
 });
 
 it("retires pending reviews on emergency revert and rejects a late verdict", () => {
@@ -1076,8 +1115,9 @@ it("ignores obsolete delivery callbacks and recovers an interrupted send without
   const next = transport();
   await deliverReviews(store, next, async () => true);
   expect(store.reviews.latest(p, "hypothesis")?.delivery).toBe("uncertain");
-  expect(next.send).not.toHaveBeenCalled();
-  expect(next.notice).toHaveBeenCalledTimes(1);
+  expect(next.send).toHaveBeenCalledExactlyOnceWith(projectId, manager,
+    expect.stringContaining("Proposal reviewer needs attention"), expect.any(Function));
+  expect(next.notice).not.toHaveBeenCalled();
 });
 
 it("withdraws obsolete review reminders and falls back to a notice when the linked fix is completed again", async () => {
@@ -1535,7 +1575,9 @@ it("suppresses review delivery and refuses stale owner-notice actions in inciden
   expect(store.proposal(projectId, p.id).state).toBe("proposed");
   store.setConfig(projectId, "incidentOnly", false);
   await deliverReviews(store, delivery, async () => true);
-  expect(delivery.send).toHaveBeenCalledTimes(1);
+  // The review request, then the overdue reminder to the manager.
+  expect(vi.mocked(delivery.send).mock.calls.map(([, thread]) => thread)).toEqual([reviewer, manager]);
+  expect(delivery.notice).not.toHaveBeenCalled();
 });
 
 it("hands open obligations to the newly observed board manager and preserves other assignments", async () => {

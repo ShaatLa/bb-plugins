@@ -1,11 +1,12 @@
 import { automationOn } from "./contract";
 import { proposalPath } from "./paths";
-import { stableId, type Store } from "./store";
+import type { Store } from "./store";
 import type { Transport } from "./sweep";
 import { minute } from "./time";
 
 export async function deliverReviews(
   store: Store, transport: Transport, reachable: (projectId: string, threadId: string) => Promise<boolean>,
+  boardManager: (projectId: string) => Promise<string | undefined> = async () => undefined,
 ) {
   const { reviews } = store;
   for (const item of reviews.pending()) {
@@ -17,15 +18,17 @@ export async function deliverReviews(
     if (!wanted()) continue;
     const link = `[Open proposal](${proposalPath(projectId, proposalId)})`;
     const reference = `Review ${stage} v${version} · ${proposalId}`;
+    // A message to the manager, never an owner notice. It goes to the Work Board manager when the proposal's session is gone.
     const notify = async (flag: number, title: string, text: string) => {
-      const tickId = stableId(projectId, proposalId, "proposal-review", stage, version, flag);
-      try {
-        await transport.notice({ projectId, threadId: store.proposal(projectId, proposalId).managerId, tickId,
-          source: "process-journal", title, markdown: `${reference}. ${text} ${link}` });
-        reviews.notified(round, flag);
-      } catch {
-        // The notice uses a stable delivery key and can be retried on the next sweep.
+      const message = `${title}. ${reference}. ${text} ${link}`;
+      const manager = store.proposal(projectId, proposalId).managerId;
+      let status = await transport.send(projectId, manager, message, wanted);
+      if (status === "unreachable") {
+        const fallback = await boardManager(projectId);
+        if (fallback && fallback !== manager) status = await transport.send(projectId, fallback, message, wanted);
       }
+      // An uncertain message may have arrived, so it is not repeated.
+      if (status === "sent" || status === "uncertain") reviews.notified(round, flag);
     };
 
     if (round.delivery === "queued" && item.next <= store.now()) {
