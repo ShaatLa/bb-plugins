@@ -88,7 +88,7 @@ export function SlackSettings({
     <div className="space-y-4 text-sm">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          <Icon name="slack/mark" className="size-5" />
+          <Icon name="slack/mark" className="size-[26px] @min-[461px]:size-[29px] @min-[601px]:size-[34px]" />
           <div>
             <div className="font-medium">{page.workspace || "Slack workspace"}</div>
             <div className={hint}>Socket Mode</div>
@@ -181,7 +181,7 @@ export function SlackSettings({
                 <Button
                   size="icon"
                   variant="ghost"
-                  className="size-8 text-destructive"
+                  className="size-8 text-destructive hover:bg-destructive/10 hover:text-destructive"
                   aria-label={"Unlink " + (c?.name || l.channel)}
                   disabled={busy}
                   onClick={() => edit({ add: false, channel: l.channel, project: l.project })}

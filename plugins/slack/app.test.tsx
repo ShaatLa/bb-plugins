@@ -9,7 +9,7 @@ Element.prototype.scrollIntoView ??= () => {};
 const app = await loadPluginApp(() => import("./app"));
 afterEach(cleanup);
 
-it("resolves the workspace, channel and unlink icons in linked settings", async () => {
+it("uses the registered workspace mark and bundled channel and unlink icons", async () => {
   const { branding } = JSON.parse(readFileSync("package.json", "utf8")).bb;
   const data: Page = {
     connected: true,
