@@ -13,16 +13,9 @@ import { errorMessage } from "../shared/errors";
 import { canTakePlace, isWaiting, readyPlace } from "../shared/queue-place";
 import { useTaskStatuses } from "../shell/task-statuses";
 import { StatusIcon } from "./status-icon";
+import { queueReason, ReasonIcon } from "./queue-reason";
 
 type QueueList = readonly { taskId: string; position: number }[];
-
-function reasonText(waiting: { reason: string; detail: string; cap?: boolean | undefined }, next: boolean): string {
-  const detail = waiting.detail.replace(/^not started automatically: /, "");
-  if (/the card waits for (an owner |a )?decision/.test(detail)) return "Waits for your answer";
-  if (waiting.reason === "project_limit" && waiting.cap) return `Waits for a card to finish: ${detail.replace(/^project started-card cap: /, "")}`;
-  if (waiting.reason === "project_limit") return `${next ? "Next. " : ""}Waits for a free place: ${detail.replace(/^project active-card limit: /, "").replace(" slots in use", " taken")}`;
-  return detail;
-}
 
 /** The queue as the server orders it once it takes this move (`queueMove` puts the card at that project-wide rank). */
 function moved<T extends { taskId: string; position: number }>(entries: readonly T[], move: { taskId: string; position: number }): readonly T[] {
@@ -133,6 +126,8 @@ export function QueueMenu({ projectId }: { projectId: string }) {
     const showReason = !isReady || entry.next || entry.waiting?.cap || (entry.waiting?.reason !== "behind_head" && (index === 0 || entry.waiting?.reason === "auto_refused" || entry.waiting?.reason === "auto_retry_wait"));
     const itemFocus = `[data-task-id="${entry.taskId}"]`, handleFocus = `[data-handle="${entry.taskId}"]`;
     const takes = isReady ? "" : ` · Takes place ${readyPlace(entries, entry.taskId)!.place} when free`;
+    const reason = showReason && entry.waiting ? queueReason(entry.waiting, isReady && Boolean(entry.next)) : null;
+    const tone = reason?.kind === "bad" ? "text-destructive" : reason?.kind === "ask" || (reason && entry.waiting?.cap) ? "text-warning" : "text-muted-foreground";
     // The desktop menu cancels Tab and Up/Down walk the cards, so Left and Right step between a card and its handle.
     const step = (event: KeyboardEvent, key: string, selector: string) => {
       if (event.key !== key) return;
@@ -157,11 +152,14 @@ export function QueueMenu({ projectId }: { projectId: string }) {
         if (moves) { const other = arrowTarget(event, index); if (other) void move(entry.taskId, other.position, itemFocus); }
         else void act(remove(entry.taskId), { taskId: (rows[index + 1] ?? rows[index - 1])?.taskId ?? null, settled: (list) => !list.some((item) => item.taskId === entry.taskId) });
       }}>
-        <div className="min-w-0 space-y-1 [overflow-wrap:anywhere]">
-          <div>{entry.key} · {entry.title}{entry.urgent ? <span className="ml-1.5 inline-block rounded border border-destructive px-1 text-[11px] font-medium text-destructive">Urgent</span> : null}</div>
-          {entry.threadId || (showReason && entry.waiting) ? <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-muted-foreground">
-            {entry.threadId ? <LeadName threadId={entry.threadId} working={states[entry.threadId]} /> : null}
-            {showReason && entry.waiting?.blockers?.length ? <><span>Blocked by</span>{entry.waiting.blockers.map((blocker, at, all) => <span key={blocker.key} className="inline-flex min-w-0 items-center gap-1"><StatusIcon projectId={projectId} status={blocker.status} /><span>{blocker.key} · {statuses.label(blocker.status)}{at === all.length - 1 ? takes : ""}</span></span>)}</> : showReason && entry.waiting ? <span className={entry.waiting.cap ? "min-w-0 text-warning" : "min-w-0"}>{reasonText(entry.waiting, isReady && Boolean(entry.next))}{takes}</span> : null}
+        <div className="min-w-0 [overflow-wrap:anywhere]">
+          <div className="text-[13px] font-medium leading-[18px]">{entry.key} · {entry.title}{entry.urgent ? <span className="ml-1.5 inline-block rounded border border-destructive px-1 text-[11px] font-medium text-destructive">Urgent</span> : null}</div>
+          {entry.threadId || reason ? <div className={`mt-1.5 flex items-start gap-1.5 text-[11px] leading-4 ${tone}`}>
+            {reason ? <ReasonIcon kind={reason.kind} /> : null}
+            <div className="flex min-w-0 flex-wrap items-center gap-x-2.5">
+              {entry.threadId ? <LeadName threadId={entry.threadId} working={states[entry.threadId]} /> : null}
+              {reason && entry.waiting?.blockers?.length ? <><span>Blocked by</span>{entry.waiting.blockers.map((blocker, at, all) => <span key={blocker.key} className="inline-flex min-w-0 items-center gap-1"><StatusIcon projectId={projectId} status={blocker.status} /><span>{blocker.key} · {statuses.label(blocker.status)}{at === all.length - 1 ? takes : ""}</span></span>)}</> : reason ? <span className="min-w-0">{reason.text}{takes}</span> : null}
+            </div>
           </div> : null}
         </div>
       </DropdownMenuItem>
@@ -201,5 +199,5 @@ export function QueueMenu({ projectId }: { projectId: string }) {
 }
 function LeadName({ threadId, working }: { threadId: string; working?: boolean | undefined }) {
   const name = useThreadName(threadId);
-  return <span className="min-w-0 font-medium">{name} · {working ? "working" : "idle"}</span>;
+  return <span className="min-w-0 font-medium text-foreground">{name} · {working ? "working" : "idle"}</span>;
 }
