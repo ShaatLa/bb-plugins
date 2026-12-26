@@ -83,7 +83,7 @@ import { bytes, commitWatchText, detail, oneLine, table } from "./format";
 import { allocatePrefix } from "./prefix";
 import { seedDemo } from "./seed";
 import { exportProject, importProject } from "../archive";
-import { evidenceFlags, evidenceIndex, evidenceText } from "../structured/evidence";
+import { evidenceFlags, evidenceIndex, evidenceText, matchesEvidence, reviewSummary, reviewSummaryText } from "../structured/evidence";
 import { createStructuredStore } from "../structured/store";
 import { ORACLE_ANSWER_TOOL, oracleHoldsFor } from "../structured/oracle";
 import { ORACLE_NAMES } from "../shared/oracle";
@@ -2049,6 +2049,11 @@ export function registerTasksCli(
               repeatable: true,
               description: "Evidence kind; repeat to include several",
             },
+            summary: {
+              type: "boolean",
+              description:
+                "Review verdicts without their texts: the card-wide count of changes and one entry per verdict",
+            },
             json: JSON_OPTION,
           },
           run(input) {
@@ -2057,21 +2062,29 @@ export function registerTasksCli(
                 domain,
                 input.positionals["key-or-id"],
               );
-              const { comments } = await domain.listComments({
-                taskId: task.id,
-              });
               if (
                 input.options.head &&
                 !/^[a-fA-F0-9]{40}$/.test(input.options.head)
               )
                 throw new CliError("head must be a full 40-character git SHA");
+              if (input.options.summary) {
+                if (input.options.kind.some((kind) => kind !== "review"))
+                  throw new CliError("--summary reads review verdicts only: use --kind review --summary");
+                const summary = reviewSummary(store.tasks.listEvidence(task.id), {
+                  pr: input.options.pr,
+                  head: input.options.head?.toLowerCase(),
+                });
+                return input.options.json
+                  ? JSON.stringify({ key: task.key, ...summary })
+                  : reviewSummaryText(task.key, summary);
+              }
+              const { comments } = await domain.listComments({
+                taskId: task.id,
+              });
               const index = evidenceIndex(comments);
               const records = index.records.filter(
                 (record) =>
-                  (input.options.pr === undefined ||
-                    record.indexedPr === input.options.pr) &&
-                  (input.options.head === undefined ||
-                    record.indexedHead === input.options.head.toLowerCase()) &&
+                  matchesEvidence(record, input.options) &&
                   (input.options.kind.length === 0 ||
                     input.options.kind.includes(record.kind)),
               );

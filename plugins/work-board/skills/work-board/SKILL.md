@@ -45,6 +45,7 @@ If blocked, record why and what would unblock you. A child reports blockers to t
 
 Your own: `work_board_review {key, head, verdict, body}` from a session attached to the card other than its lead (current or former), or `bb work-board comment KEY --kind review --head SHA --verdict approve --body-file PATH` without `--thread`.
 For another reviewer use the CLI with `--thread thr_…`.
+Before another review round, read `bb work-board evidence KEY --kind review --summary --json`: `card.changes` counts the returns of the whole card, and `--head SHA` or `--pr N` narrows only the list. Read one remark with `bb work-board comment show <commentId>`. Drop `--summary` only when you need every text.
 
 ## Ask the owner on the task
 

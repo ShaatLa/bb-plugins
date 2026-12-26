@@ -489,7 +489,10 @@ bb work-board comment EXA-8 --kind merge --pr 123 --head <full-sha> --merge <ful
 bb work-board comment EXA-8 --kind deploy --merge <full-sha> --run <ci-run-id-or-url> --env development --body 'Развёрнуто'
 bb work-board comment EXA-8 --kind exemption --row qa --reason 'Только документация' --owner-quote 'QA не требуется' --date 2026-10-23 --body 'Согласовано'
 bb work-board evidence EXA-8 --pr 123 --kind review --kind qa --json
+bb work-board evidence EXA-8 --kind review --summary --json
 ```
+
+`evidence --summary` выводит вердикты ревью без текстов: вердикт, полный SHA, время, ID комментария, ревьюера и записавшую сессию. `card` считает все вердикты и `changes` по карточке; `--head` и `--pr` сужают только список. Один текст читается через `comment show <ID>`.
 
 Для review обязательны PR, head, verdict и thread. Для qa — head, verdict и thread. Для merge — PR, head и merge. Для deploy — merge, run и env. Для exemption — row и reason; owner-quote и date передаются только вместе. Evidence находится над историей в карточке и над Comments в `show`; `--json` сохраняет полные SHA и все поля. Группировка идёт по PR и head, предыдущие heads отмечены superseded. Поздний carry-over verdict по уже встреченному head не объявляет его новым head. Deploy связывается с PR по сохранённому merge. Индекс ничего не решает о полноте проверок и не меняет статус. PR-ссылка появляется, когда её URL уже доступен среди связей карточки с PR; при отсутствии URL показывается номер.
 

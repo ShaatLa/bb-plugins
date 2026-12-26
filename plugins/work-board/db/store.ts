@@ -2404,6 +2404,22 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
       .map(commentFromRow);
   }
 
+  /** A card's evidence records without the comment texts, for readers that only count and cite them. */
+  function listEvidence(taskId: string): Pick<Comment, "id" | "taskId" | "threadId" | "createdAt" | "evidence">[] {
+    return db
+      .prepare<[string], Pick<CommentRow, "id" | "task_id" | "thread_id" | "created_at" | "evidence">>(
+        "SELECT id, task_id, thread_id, created_at, evidence FROM comments WHERE task_id = ? AND evidence IS NOT NULL",
+      )
+      .all(taskId)
+      .map((row) => ({
+        id: row.id,
+        taskId: row.task_id,
+        threadId: row.thread_id,
+        createdAt: row.created_at,
+        evidence: evidenceSchema.parse(JSON.parse(row.evidence!)),
+      }));
+  }
+
   function listCommentsForProject(projectId: string): Comment[] {
     return db
       .prepare<[string], CommentRow>(
@@ -3040,6 +3056,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     createComment: atomic(createComment),
     getComment,
     listComments,
+    listEvidence,
     listCommentsForProject,
     getLatestAgentComment,
     updateComment,

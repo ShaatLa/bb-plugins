@@ -1,3 +1,4 @@
+import type { TasksStore } from "../db/store";
 import type { Comment, Evidence, TaskPullRequest } from "../shared/contract";
 
 export type EvidenceEntry = Evidence & {
@@ -11,7 +12,9 @@ export type EvidenceEntry = Evidence & {
   superseded: boolean;
 };
 
-export function evidenceIndex(comments: readonly Comment[]) {
+type EvidenceSource = Pick<Comment, "id" | "taskId" | "createdAt" | "evidence" | "authorName" | "body">;
+
+export function evidenceIndex(comments: readonly EvidenceSource[]) {
   const ordered = [...comments]
     .filter((comment) => comment.evidence)
     .sort(
@@ -111,6 +114,76 @@ export function evidenceIndex(comments: readonly Comment[]) {
       b.commentId.localeCompare(a.commentId),
   );
   return { records, summary };
+}
+
+export type EvidenceFilter = { pr?: number | undefined; head?: string | undefined };
+
+export function matchesEvidence(record: EvidenceEntry, { pr, head }: EvidenceFilter): boolean {
+  return (
+    (pr === undefined || record.indexedPr === pr) &&
+    (head === undefined || record.indexedHead === head.toLowerCase())
+  );
+}
+
+/**
+ * Review verdicts of one card without their texts. `card` counts every verdict, whatever the filter, reviewer,
+ * head or recording session; the filter only narrows `verdicts`, which keep the order of the full listing.
+ */
+export function reviewSummary(
+  records: ReturnType<TasksStore["listEvidence"]>,
+  filter: EvidenceFilter,
+) {
+  const reviews = evidenceIndex(
+    records.map(({ threadId, evidence, ...record }) => ({
+      ...record,
+      // Records written before `recordedByThread` keep the recording session only on their comment.
+      evidence: evidence && evidence.recordedByThread === undefined ? { ...evidence, recordedByThread: threadId } : evidence,
+      authorName: "",
+      body: "",
+    })),
+  ).records.flatMap((record) => (record.kind === "review" ? [record] : []));
+  return {
+    card: {
+      changes: reviews.filter((record) => record.verdict === "changes").length,
+      verdicts: reviews.length,
+    },
+    ...(filter.pr !== undefined || filter.head !== undefined ? { filter } : {}),
+    verdicts: reviews
+      .filter((record) => matchesEvidence(record, filter))
+      .map((record) => ({
+        commentId: record.commentId,
+        createdAt: record.createdAt,
+        head: record.head,
+        verdict: record.verdict,
+        thread: record.thread,
+        recordedByThread: record.recordedByThread ?? null,
+        ...(record.pr === undefined ? {} : { pr: record.pr }),
+      })),
+  };
+}
+
+export function reviewSummaryText(key: string, summary: ReturnType<typeof reviewSummary>): string {
+  const { card, filter, verdicts } = summary;
+  return [
+    `${key} · card: ${card.changes} changes in ${card.verdicts} review verdicts`,
+    ...(filter
+      ? [`Filtered by ${[filter.pr === undefined ? "" : `PR #${filter.pr}`, filter.head ? `head ${filter.head}` : ""].filter(Boolean).join(", ")}: ${verdicts.length} of ${card.verdicts}`]
+      : []),
+    ...verdicts.map((record) =>
+      [
+        record.createdAt,
+        record.verdict,
+        record.head,
+        `comment ${record.commentId}`,
+        `reviewer @thread:${record.thread}`,
+        `recorded by ${record.recordedByThread ? `@thread:${record.recordedByThread}` : "unknown"}`,
+        record.pr ? `PR #${record.pr}` : "",
+      ]
+        .filter(Boolean)
+        .join(" · "),
+    ),
+    verdicts.length ? "Full text of one verdict: bb work-board comment show <comment-id>" : "(none)",
+  ].join("\n");
 }
 
 export function evidenceText(index: ReturnType<typeof evidenceIndex>): string {

@@ -498,7 +498,10 @@ bb work-board comment EXA-8 --kind merge --pr 123 --head <full-sha> --merge <ful
 bb work-board comment EXA-8 --kind deploy --merge <full-sha> --run <ci-run-id-or-url> --env development --body 'Deployed'
 bb work-board comment EXA-8 --kind exemption --row qa --reason 'Docs only' --owner-quote 'No QA needed' --date 2026-10-23 --body 'Approved'
 bb work-board evidence EXA-8 --pr 123 --kind review --kind qa --json
+bb work-board evidence EXA-8 --kind review --summary --json
 ```
+
+`evidence --summary` lists review verdicts without their texts: verdict, full SHA, time, comment ID, reviewer and recording session. `card` counts all verdicts and `changes` on the card; `--head` and `--pr` narrow only the list. Read one text with `comment show <ID>`.
 
 For review, PR, head, verdict, and thread are required. For qa — head, verdict, and thread. For merge — PR, head, and merge. For deploy — merge, run, and env. For exemption — row and reason; owner-quote and date are passed together. Evidence appears above the history in the card and above Comments in `show`; `--json` preserves full SHA hashes and all fields. Grouping is by PR and head, with previous heads marked as superseded. A late carry-over verdict for a previously seen head does not designate it as a new head. Deploy is linked to the PR via the saved merge. The index does not determine check completeness and does not change the status. The PR link appears when its URL is already available in the card's PR links; otherwise, only the number is displayed.
 
