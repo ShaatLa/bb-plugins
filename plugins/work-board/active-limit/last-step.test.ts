@@ -49,9 +49,10 @@ function link(f: F, task: Card, number: number, state: string | null, extra: Rec
   }));
   if (state) f.db.prepare("INSERT INTO git_pr_snapshots(project_id, identity, payload) VALUES (?,?,?)").run(f.tracker.id, identity, JSON.stringify({ state }));
 }
-function session(f: F, task: Card) {
+const qa = (f: F, task: Card, thread = CHECKER) => record(f, task, { kind: "qa", head: HEAD, verdict: "pass", thread });
+function session(f: F, task: Card, thread = CHECKER) {
   tick();
-  f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: CHECKER, presetName: "Existing thread", title: "Another session", liveStatus: "idle", linkOrigin: "manual" });
+  f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: thread, presetName: "Existing thread", title: "Another session", liveStatus: "idle", linkOrigin: "manual" });
 }
 function reopen(f: F, task: Card) {
   tick();
@@ -82,6 +83,7 @@ describe("the facts of a last step", () => {
     ["a deployment recorded after the approval", released],
     ["a passed commit watch registered after the approval", (f, task) => { review(f, task); watch(f, task); }],
     ["a session attached after the release", (f, task) => { released(f, task); session(f, task); }],
+    ["a session that recorded its check between approval and release", (f, task) => { review(f, task); session(f, task); qa(f, task); deploy(f, task); }],
     ["a later deployment, after a session that joined past the first", (f, task) => { released(f, task); session(f, task); deploy(f, task); }],
     ["every declared part merged", (f, task) => { merge(f, task, "1/2"); merge(f, task, "2/2", 2); released(f, task); }],
     ["a part declared on a merged delivering link", (f, task) => { merge(f, task, "1/2"); link(f, task, 2, "merged", { part: "2/2" }); released(f, task); }],
@@ -109,6 +111,8 @@ describe("the facts of a last step", () => {
     ["a plan defect reported after the release", (f, task) => { released(f, task); defect(f, task); }],
     ["a plan approved after the review", (f, task) => { released(f, task); approvePlan(f, task); }],
     ["a session attached between approval and release", (f, task) => { review(f, task); session(f, task); deploy(f, task); }],
+    ["a session that recorded its check only after the release", (f, task) => { review(f, task); session(f, task); deploy(f, task); qa(f, task); }],
+    ["a session beside another one's check", (f, task) => { review(f, task); session(f, task); session(f, task, "thr_next"); qa(f, task); deploy(f, task); }],
   ])("is none with %s", (_name, records) => {
     expect(factAfter(records)).toBeUndefined();
   });
@@ -139,6 +143,19 @@ describe("a freed slot and the last step", () => {
     const causes = listAudit(f.db, f.tracker.id, 100).filter((row) => row.taskKey === key(last) && (row.outcome === "admitted" || row.outcome === "resumed")).map((row) => row.cause);
     expect(causes).toEqual([expect.stringMatching(new RegExp(`^Last step: .* \\[${FACT}\\]$`))]);
   }
+
+  /** A session joins between the approval and the release, records `check` if any, and every role is then renamed or removed. */
+  it.each([["other-role"], [null]])("is read the same from a session's records with its role turned into %s", (role) => {
+    const after = (check: boolean) => factAfter((f, task) => {
+      review(f, task);
+      session(f, task);
+      if (check) qa(f, task);
+      deploy(f, task);
+      f.db.prepare("UPDATE task_threads SET role=?, historical_lead=0").run(role);
+    });
+    expect(after(true)).toBe(FACT);
+    expect(after(false)).toBeUndefined();
+  });
 
   it("goes to the released card ahead of an older started one, naming the rule and the fact", async () => {
     await expectFirst(await waiting());

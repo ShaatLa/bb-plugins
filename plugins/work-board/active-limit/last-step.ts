@@ -7,7 +7,7 @@ import { isClosedIn } from "../db/status-sql";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
-interface EvidenceRow { task_id: string; at: string; kind: "review" | "merge" | "deploy"; verdict: string | null; head: string | null; merge: string | null; part: string | null }
+interface EvidenceRow { task_id: string; at: string; kind: "review" | "qa" | "merge" | "deploy"; verdict: string | null; thread: string | null; head: string | null; merge: string | null; part: string | null }
 interface Link { role: string; confirmed: number; part: string | null; at: string; state: string | null }
 
 const short = (sha: string) => sha.slice(0, 7);
@@ -15,15 +15,15 @@ const short = (sha: string) => sha.slice(0, 7);
 /**
  * The cards on their last step, each with the fact that says so (`approved abc1234, release def5678`). All of these hold:
  * the newest review record approves; no linked PR is open or draft and every delivering one is merged; every part of the newest declared delivery is merged;
- * a release is recorded after that approval (a deployment, or a passed commit watch); no session joined between the two; and the approval is newer than the card's
- * latest reopening, plan defect and plan approval.
+ * a release is recorded after that approval (a deployment, or a passed commit watch); no session joined between the two, except one with its own `review` or `qa`
+ * record there (it only checked); and the approval is newer than the card's latest reopening, plan defect and plan approval.
  */
 export function lastStepFacts(db: Database, projectId: string): Map<string, string> {
   const records = db.prepare<[string], EvidenceRow>(
-    `SELECT c.task_id, c.created_at AS at, json_extract(c.evidence,'$.kind') AS kind, json_extract(c.evidence,'$.verdict') AS verdict,
+    `SELECT c.task_id, c.created_at AS at, json_extract(c.evidence,'$.kind') AS kind, json_extract(c.evidence,'$.verdict') AS verdict, json_extract(c.evidence,'$.thread') AS thread,
        json_extract(c.evidence,'$.head') AS head, json_extract(c.evidence,'$.merge') AS merge, json_extract(c.evidence,'$.part') AS part
      FROM tasks t JOIN comments c ON c.task_id=t.id
-     WHERE t.project_id=? AND t.archived_at IS NULL AND t.type<>'epic' AND NOT ${isClosedIn("t")} AND json_extract(c.evidence,'$.kind') IN ('review','merge','deploy')
+     WHERE t.project_id=? AND t.archived_at IS NULL AND t.type<>'epic' AND NOT ${isClosedIn("t")} AND json_extract(c.evidence,'$.kind') IN ('review','qa','merge','deploy')
      ORDER BY c.created_at, c.id`).all(projectId);
   const byTask = new Map<string, EvidenceRow[]>();
   for (const record of records) byTask.set(record.task_id, [...(byTask.get(record.task_id) ?? []), record]);
@@ -33,7 +33,7 @@ export function lastStepFacts(db: Database, projectId: string): Map<string, stri
     `SELECT 1 AS one FROM task_closures WHERE task_id=? AND reopened_at>=?
      UNION ALL SELECT 1 FROM task_triage r JOIN comments c ON c.id=r.defect_comment_id WHERE r.task_id=? AND c.created_at>=?
      UNION ALL SELECT 1 FROM task_plans WHERE task_id=? AND approved_at>=? LIMIT 1`);
-  const joined = db.prepare<[string, string, string], { one: number }>("SELECT 1 AS one FROM task_threads WHERE task_id=? AND attached_at>? AND attached_at<=? LIMIT 1");
+  const joined = db.prepare<[string, string, string], { thread: string }>("SELECT thread_id AS thread FROM task_threads WHERE task_id=? AND attached_at>? AND attached_at<=?");
   const linksOf = db.prepare<[string], Link>(
     `SELECT json_extract(l.payload,'$.role') AS role, json_extract(l.payload,'$.confirmed') AS confirmed, json_extract(l.payload,'$.part') AS part,
        json_extract(l.payload,'$.updatedAt') AS at, json_extract(s.payload,'$.state') AS state
@@ -50,7 +50,9 @@ export function lastStepFacts(db: Database, projectId: string): Map<string, stri
     const release = [...(deploy ? [{ sha: deploy.merge!, at: deploy.at }] : []), ...(watch ? [watch] : [])].sort((a, b) => a.at.localeCompare(b.at))[0];
     if (!release) continue;
     if (restarted.get(taskId, approval.at, taskId, approval.at, taskId, approval.at)) continue;
-    if (joined.get(taskId, approval.at, release.at)) continue;
+    // Told apart by the records, not the role: a session whose own check is on the card by the release started no further work.
+    const checkers = new Set(own.filter((record) => (record.kind === "review" || record.kind === "qa") && record.at >= approval.at && record.at <= release.at).map((record) => record.thread));
+    if (joined.all(taskId, approval.at, release.at).some((session) => !checkers.has(session.thread))) continue;
     const links = linksOf.all(taskId);
     const delivering = links.filter((link) => link.confirmed && link.role === "delivers");
     if (links.some((link) => link.state === "open" || link.state === "draft") || delivering.some((link) => link.state !== "merged")) continue;
