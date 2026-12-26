@@ -3,13 +3,16 @@ import type { Range } from "../contract";
 import { fmtMetric, fmtTokens, fmtUsd, hourLabel, weekdayName, type Metric, type Shown } from "./format";
 import { seriesColor } from "./colors";
 import { useT, type T } from "./i18n";
-import { Card, Muted } from "./shared";
+import { Card, Muted, SkeletonLine } from "./shared";
+import { Skeleton } from "./ui/skeleton";
 import type { SummaryOutput } from "./types";
 
 type Cell = SummaryOutput["heatmap"]["cells"][number];
 const LEVELS = 5;
 // Tint steps of the one sequential hue over the card surface, light to strong; step 0 is "no activity".
 const TINT = [14, 32, 50, 70, 92];
+// The skeleton is laid out with the same classes.
+const FRAME = "space-y-3", HEAD = "flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5";
 
 const valueOf = (c: Cell, m: Shown) => (m === "usd" ? (c.usd ?? 0) : m === "calls" ? c.calls : c.tokens);
 const level = (v: number, max: number) => (v <= 0 || max <= 0 ? -1 : Math.min(LEVELS - 1, Math.floor(Math.sqrt(v / max) * LEVELS - 1e-9)));
@@ -18,6 +21,24 @@ const tint = (lv: number) => (lv < 0 ? "var(--muted)" : `color-mix(in oklab, ${s
 function describe(c: Cell, t: T, estimated: boolean) {
   const money = c.usd === null ? t("noPrice") : `${estimated ? "~" : ""}${fmtUsd(c.usd, t)}`;
   return `${money} · ${t("tokShort", { value: fmtTokens(c.tokens, t) })} · ${t("calls.count", { n: c.calls })}`;
+}
+
+/** The title, the hour labels, one row per weekday and the legend while the summary loads. */
+export function ActivityHeatmapSkeleton({ range }: { range: Range }) {
+  return (
+    <Card className={FRAME}>
+      <div className={HEAD}>
+        <SkeletonLine className="text-sm" />
+        <SkeletonLine className="text-xs" width="w-40" />
+      </div>
+      <div className="space-y-0.5">
+        <SkeletonLine className="text-[10px] leading-none" width="w-full" />
+        {/* The day range spans at most two weekdays. */}
+        {Array.from({ length: range === "day" ? 2 : 7 }, (_, i) => <Skeleton key={i} data-row className="h-5 rounded-[2px]" />)}
+      </div>
+      <SkeletonLine className="justify-end text-xs" width="w-32" />
+    </Card>
+  );
 }
 
 /** Weekday × hour grid in one hue: tint = the chosen metric relative to the busiest cell. */
@@ -46,8 +67,8 @@ export function ActivityHeatmap({ summary, metric, range }: { summary: SummaryOu
   };
   const money = (v: number) => (shown === "usd" ? `${estimated ? "~" : ""}${fmtMetric(shown, v, t)}` : shown === "calls" ? t("calls.count", { n: v }) : fmtMetric(shown, v, t));
   return (
-    <Card className="space-y-3">
-      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5">
+    <Card className={FRAME}>
+      <div className={HEAD}>
         <h2 className="text-sm font-medium text-foreground">{t("activity.title")}</h2>
         {busiest && <span className="text-xs text-muted-foreground tabular-nums">{t("activity.busiest", { when: `${weekdayName(busiest.weekday, t)} ${hourLabel(busiest.hour)}`, value: money(valueOf(busiest, shown)) })}</span>}
       </div>

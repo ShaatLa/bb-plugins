@@ -1290,6 +1290,15 @@ describe.each(LANGS)('Unit economics trend window (%s)', lang => {
   const head = () => within(dialog()).getByTestId('trend-head').textContent!;
   const ready = (n: number) => waitFor(() => expect(columns()).toHaveLength(n));
 
+  // jsdom has no layout: the classes that hold the window inside a short page are what can be checked.
+  it('scrolls inside the height the page leaves it', async () => {
+    const user = userEvent.setup();
+    const { tile } = await open();
+    await user.click(tile(ru ? 'Стоимость PR' : 'PR cost'));
+    expect(dialog().className).toContain('max-h-[var(--radix-popover-content-available-height)]');
+    expect(dialog().className).toContain('overflow-y-auto');
+  });
+
   it('computes the series only on a click and agrees with the tile', async () => {
     const user = userEvent.setup();
     const { tile, calls } = await open();
@@ -1439,14 +1448,32 @@ describe("loading skeleton", () => {
     const { slot } = await page("week/provider", { summary: data.handler });
     const skeleton = (await slot.findByTestId("skeleton"));
     const before = layout(skeleton), tiles = skeleton.querySelector(".grid")!.children.length;
+    // Token mix and Activity stand below Limits, each in its own card.
+    const lower = slot.getByTestId("skeleton-lower");
+    const pair = lower.className, cards = [...lower.children].map((card) => card.className);
+    expect(cards).toHaveLength(2);
+    expect(lower.children[1]!.querySelectorAll("[data-row]")).toHaveLength(7);
     data.release();
     const money = await slot.findByText(L.en.money);
     const loaded = money.closest(".space-y-4")!;
+    const loadedPair = slot.getByRole("heading", { name: L.en.mixTitle }).closest(".grid")!;
+    expect(loadedPair.className).toBe(`${pair} transition-opacity`);
+    expect([...loadedPair.children].map((card) => card.className)).toEqual(cards);
     // The chart's legend row wraps in both; the loaded one also holds the legend lists.
     expect(before.map((b) => b.block)).toEqual(layout(loaded).map((b) => b.block));
     expect(before[0]).toEqual(layout(loaded)[0]);
     expect(before[1]!.grids[0]).toBe(layout(loaded)[1]!.grids[0]);
     expect(loaded.querySelector(".grid")!.children).toHaveLength(tiles);
+  });
+
+  it("draws two Activity rows for the day range and drops the placeholders when the read fails", async () => {
+    let fail = () => {};
+    const gate = new Promise<never>((_, reject) => { fail = () => reject(new Error("offline")); });
+    const { slot } = await page("day/provider", { summary: () => gate });
+    const lower = await slot.findByTestId("skeleton-lower");
+    expect(lower.children[1]!.querySelectorAll("[data-row]")).toHaveLength(2);
+    fail();
+    await waitFor(() => expect(slot.queryByTestId("skeleton-lower")).toBeNull());
   });
 
   it("repeats the blocks of Unit economics", async () => {

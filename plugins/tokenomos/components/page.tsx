@@ -15,17 +15,20 @@ const remember = (key: string, value: string) => { try { localStorage.setItem(ke
 const readRange = (): Range => {
   try { const r = localStorage.getItem(RANGE_KEY); return (RANGE_SEGMENTS as readonly string[]).includes(r ?? "") ? (r as Range) : "week"; } catch { return "week"; }
 };
-import { ActivityHeatmap } from "./activity";
+import { ActivityHeatmap, ActivityHeatmapSkeleton } from "./activity";
 import { BackfillBanner, useBackfilling } from "./backfill";
 import { useT, UNIT_WORDS } from "./i18n";
 import { Kpis, KpisSkeleton } from "./kpis";
-import { TokenMix } from "./mix";
+import { TokenMix, TokenMixSkeleton } from "./mix";
 import { Card, Muted, scope, useHeld } from "./shared";
 import { Compactions, Threads } from "./tables";
 import { Watchlist } from "./watchlist";
 import { Limits } from "./limits";
 import { UsageChart, UsageChartSkeleton } from "./usage-chart";
 import { UnitEconomics, UnitProjectSelect } from "./unit-economics";
+
+// Token mix and Activity, and their skeletons, stand in the same grid.
+const PAIR = "grid grid-cols-1 gap-4 lg:grid-cols-2";
 
 // Radix Select forbids an empty item value, so "all projects" gets a sentinel.
 const ALL = "__all__";
@@ -106,10 +109,15 @@ export function TokenomosPage({ subPath }: { subPath: string }) {
         )}
         {/* Limits matter more than the token mix and hours, and do not depend on the range, so they sit between. */}
         <Limits />
-        {summary && (
-          <div className={stale ? "grid grid-cols-1 gap-4 opacity-60 transition-opacity lg:grid-cols-2" : "grid grid-cols-1 gap-4 transition-opacity lg:grid-cols-2"}>
+        {summary ? (
+          <div className={`${PAIR} transition-opacity${stale ? " opacity-60" : ""}`}>
             <TokenMix summary={summary} />
             <ActivityHeatmap summary={summary} metric={metric} range={summary.range} />
+          </div>
+        ) : !query.error && (
+          <div className={PAIR} aria-busy="true" data-testid="skeleton-lower">
+            <TokenMixSkeleton />
+            <ActivityHeatmapSkeleton range={range} />
           </div>
         )}
         <Watchlist />

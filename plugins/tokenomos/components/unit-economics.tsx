@@ -57,7 +57,7 @@ function Tile({metric,label,hint,project,range,timeZone,current,previous}:{metri
   </button></PopoverTrigger></Hint>
   {/* The window itself takes the focus: the first column would take it otherwise, and a focused column is selected. */}
   <PopoverContent ref={content} autoFocusRef={content} tabIndex={-1} align="start" collisionPadding={8} aria-label={label} mobileTitle={label}
-   className={compact?'text-[13px]':'w-[23rem] max-w-[calc(100vw-16px)] rounded-lg border-border/50 bg-background px-2.5 py-1.5 text-xs text-foreground shadow-xl'}>
+   className={compact?'text-[13px]':'max-h-[var(--radix-popover-content-available-height)] w-[23rem] max-w-[calc(100vw-16px)] overflow-y-auto rounded-lg border-border/50 bg-background px-2.5 py-1.5 text-xs text-foreground shadow-xl'}>
    <UnitTrend open={open} metric={metric} title={label} hint={hint} projectId={project} range={range} timeZone={timeZone} current={current} previous={previous}/>
   </PopoverContent>
  </Popover>;
