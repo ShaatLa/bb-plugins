@@ -2,7 +2,6 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { createComment, type TasksApiStore } from "../api";
 import { evidenceSchema } from "../shared/contract";
-import { isActiveRole, sessionRoleCatalog } from "../session-roles/catalog";
 import { errorMessage } from "../shared/errors";
 
 export const REVIEW_TOOL = "work_board_review";
@@ -18,12 +17,11 @@ const parameters = z.strictObject({
 
 const refuse = (text: string) => ({ content: [{ type: "text" as const, text: `${text}; nothing was recorded` }], isError: true });
 
-/** A reviewer's own verdict. The author is the host's calling thread; no input can name another one. */
+/** A session's own verdict. The author is the host's calling thread; no input can name another one. */
 export function registerReviewTool(bb: BbPluginApi, store: TasksApiStore): void {
-  const db = bb.storage.database();
   bb.agents.registerTool({
     name: REVIEW_TOOL,
-    description: "Card reviewer: record your own review verdict. To record for another session use `bb work-board comment KEY --kind review --thread thr_…`.",
+    description: "Session attached to the card, not its current or former lead: record your own review verdict. To record for another session use `bb work-board comment KEY --kind review --thread thr_…`.",
     parameters,
     async execute(raw, ctx) {
       const caller = ctx?.threadId;
@@ -39,10 +37,10 @@ export function registerReviewTool(bb: BbPluginApi, store: TasksApiStore): void 
       try {
         const task = store.tasks.getTaskByKey(key) ?? store.tasks.getTask(key);
         if (!task) return refuse(`Card ${key} was not found`);
-        // Read on every call: a listed tool does not prove the role.
-        const role = store.tasks.getTaskThreadByThreadId(task.id, caller)?.role;
-        if ((role !== "review" && role !== "critic") || !isActiveRole(sessionRoleCatalog(db, task.projectId), role))
-          return refuse(`Only this card's reviewer (role review or critic) can use this tool; otherwise run \`bb work-board comment ${task.key} --kind review --head SHA --verdict approve|changes --body-file PATH\``);
+        // Read on every call: a listed tool does not prove the attachment. A former lead keeps the role `lead`.
+        const link = store.tasks.getTaskThreadByThreadId(task.id, caller);
+        if (!link || link.role === "lead")
+          return refuse(`Only a session attached to this card, other than its lead (current or former), can use this tool; otherwise run \`bb work-board comment ${task.key} --kind review --head SHA --verdict approve|changes --body-file PATH\``);
         const evidence = evidenceSchema.parse({ kind: "review", thread: caller, ...fields });
         if (evidence.kind === "review") head = evidence.head;
         await createComment(bb, store, {

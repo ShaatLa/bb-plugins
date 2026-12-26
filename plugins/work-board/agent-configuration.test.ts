@@ -101,15 +101,15 @@ it("uses full guidance for retired roles and compact guidance for active planner
     writeCatalog(db, trackerId, DEFAULT_SESSION_ROLES.filter(r => r.key !== "executor"), 0);
     expect(await catalog()).toEqual(full);
     await role("planner");
-    const planner = await catalog(worker, projectId, false);
+    const planner = await catalog();
     expect(planner).not.toEqual(full);
   } finally { await harness.dispose(); }
 });
 
-it.each([["critic", true], ["review", true], ["executor", true], ["lead", false], ["planner", false]] as const)("lists the review tool for a %s session: %s", async (name, listed) => {
+it.each([["critic", true], ["review", true], ["reviewer", true], ["executor", true], ["lead", false], ["planner", true]] as const)("lists the review tool for a %s session: %s", async (name, listed) => {
   const { harness, cli, role, catalog, db, trackerId } = await fixture();
   try {
-    writeCatalog(db, trackerId, [...DEFAULT_SESSION_ROLES, { key: "review", label: "Review" }], 0);
+    writeCatalog(db, trackerId, [...DEFAULT_SESSION_ROLES, { key: "review", label: "Review" }, { key: "reviewer", label: "Reviewer" }], 0);
     await cli("attach", "EXA-1", "--thread", worker);
     await role(name);
     expect((await catalog(worker, projectId, listed)).some(t => t.name === "work_board_review")).toBe(listed);

@@ -19,7 +19,7 @@ import { SESSION_ROLE_AUTHORIZE_TOOL, parameters as changeRole } from "./session
 import { TRIAGE_TOOL, parameters as triage } from "./triage/tool";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
-type Profile = "manager" | "lead" | "planner" | "worker" | "full";
+type Profile = "manager" | "lead" | "worker" | "full";
 
 // Only edit field documentation on a fresh projection. In particular, "description" can
 // itself be a property of the input. Never strip keys recursively or mutate the validator.
@@ -54,7 +54,7 @@ const leadTools = [
 function selection(profile: Profile) {
   // A session can gain authority before its provider rebuilds this catalog.
   // Always advertise all actions. Only the live handlers decide permissions.
-  // The review tool is the exception: only the full and worker profiles list it. Its handler checks the reviewer role.
+  // The review tool is the exception: the manager and lead profiles omit it. Its handler takes any attached session but the lead.
   const full = profile === "full";
   return [
     CARD_SESSION_ROLE_TOOL, PLAN_EXEMPTION_AUTHORIZE_TOOL, "work_board_report_plan_defect",
@@ -81,8 +81,7 @@ function profileFor(db: Database, project: string, thread: string): Profile {
   if (!role || !isActiveRole(sessionRoleCatalog(db, tracker.id), role)) return "full";
   switch (role) {
     case "lead": return "lead";
-    case "planner": return "planner";
-    case "executor": case "impl": case "qa": case "reader": case "critic": case "scout": case "designer": return "worker";
+    case "planner": case "executor": case "impl": case "qa": case "reader": case "critic": case "scout": case "designer": return "worker";
     default: return "full";
   }
 }

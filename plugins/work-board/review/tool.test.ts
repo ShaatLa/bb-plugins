@@ -37,6 +37,14 @@ describe("own review verdict", () => {
     expect(f.recorded()[1]!.evidence).toMatchObject({ head, verdict, thread: reviewer, recordedByThread: reviewer });
   });
 
+  it.each(["review", "reviewer", "auditor", "executor"])("records a verdict on the first call from an attached %s session", async (role) => {
+    const f = await fixture();
+    await f.setRole(reviewer, role);
+    expect(await f.run(f.review())).toEqual(expect.any(String));
+    expect(f.recorded()).toHaveLength(1);
+    expect(f.recorded()[0]).toMatchObject({ threadId: reviewer, evidence: { thread: reviewer, recordedByThread: reviewer } });
+  });
+
   it("creates nothing for invalid input, an extra caller field or a missing context", async () => {
     const f = await fixture();
     for (const input of [f.review({ head: "abc123" }), f.review({ verdict: "pass" }), f.review({ body: "  " }),
@@ -57,21 +65,20 @@ describe("own review verdict", () => {
     expect(f.recorded()).toEqual([]);
   });
 
-  it("refuses every session that is not a current reviewer, listed tool or not", async () => {
+  it("refuses the lead, current or former, and an unattached session, listed tool or not", async () => {
     const f = await fixture();
-    await f.attach("thr_critic0001", "critic");
-    await f.attach("thr_exec000001", "executor");
+    await f.attach("thr_former0001", "lead");
     await f.attach("thr_lead000001", "lead");
-    for (const thread of ["thr_exec000001", "thr_lead000001", "thr_unattached1"]) {
+    const links = f.tasks.listTaskThreads(f.task.id);
+    expect(links.find((link) => link.threadId === "thr_former0001")).toMatchObject({ role: "lead", historicalLead: true });
+    expect(links.find((link) => link.threadId === "thr_lead000001")).toMatchObject({ role: "lead", historicalLead: false });
+    for (const thread of ["thr_lead000001", "thr_former0001", "thr_unattached1"]) {
       const result = await f.run(f.review(), thread);
       expect(result).toMatchObject({ isError: true });
+      expect(JSON.stringify(result)).toContain("attached to this card, other than its lead");
       expect(JSON.stringify(result)).toContain("bb work-board comment EXA-1 --kind review");
     }
-    await f.setRole(reviewer, "executor");
-    expect(await f.run(f.review())).toMatchObject({ isError: true });
     expect(f.recorded()).toEqual([]);
-    expect(await f.run(f.review(), "thr_critic0001")).toEqual(expect.any(String));
-    expect(f.recorded()).toHaveLength(1);
   });
 
   it("keeps the reviewer and the recording session apart for an explicit --thread, with the same JSON keys", async () => {

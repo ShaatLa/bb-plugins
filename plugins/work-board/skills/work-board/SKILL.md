@@ -38,7 +38,7 @@ If blocked, record why and what would unblock you. A child reports blockers to t
 
 ## Record a review verdict
 
-Your own, as the card's `review` or `critic` session: `work_board_review {key, head, verdict, body}`, or `bb work-board comment KEY --kind review --head SHA --verdict approve --body-file PATH` without `--thread`.
+Your own: `work_board_review {key, head, verdict, body}` from a session attached to the card other than its lead (current or former), or `bb work-board comment KEY --kind review --head SHA --verdict approve --body-file PATH` without `--thread`.
 For another reviewer use the CLI with `--thread thr_…`.
 
 ## Ask the owner on the task

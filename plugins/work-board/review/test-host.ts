@@ -8,7 +8,7 @@ export const projectId = "proj_example";
 export const reviewer = "thr_review0001";
 export const head = "0123456789abcdef0123456789abcdef01234567";
 
-/** A card with a `review` role in the catalog, as a project that uses Spawn Gate reviewers has it. */
+/** A card whose catalog also holds project-chosen role names: `review`, `reviewer` and `auditor`. */
 export async function reviewHost() {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board", agentSkillIds: ["work-board", "work-board-oracle"] });
   harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => makeThreadResponse({ id: threadId, projectId }));
@@ -26,7 +26,7 @@ export async function reviewHost() {
   await cli(["create", "--project", "EXA", "--title", "Card"]);
   db.prepare("UPDATE projects SET linked_bb_project_id=? WHERE prefix='EXA'").run(projectId);
   const task = tasks.getTaskByKey("EXA-1")!;
-  writeCatalog(db, task.projectId, [...DEFAULT_SESSION_ROLES, { key: "review", label: "Review" }], 0);
+  writeCatalog(db, task.projectId, [...DEFAULT_SESSION_ROLES, { key: "review", label: "Review" }, { key: "reviewer", label: "Reviewer" }, { key: "auditor", label: "Auditor" }], 0);
   const attach = async (threadId: string, role: string) => {
     await cli(["attach", task.key, "--thread", threadId]);
     await setRole(threadId, role);
