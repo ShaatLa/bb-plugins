@@ -19,7 +19,9 @@ const CHANNEL_RE = /на карточк|в answers|через answers|agent_hub_
 export function chatQuestion(text: string): string | null {
  const blank = (m: string) => m.replace(/[^\n]/g, ' ');
  const mask = text.replace(/(```|~~~)[\s\S]*?(?:\1|$)/g, blank).replace(/`[^`\n]*`/g, blank).replace(/^[ \t]*>.*$/gm, blank).replace(/^[ \t]*\|.*\|[ \t]*$/gm, blank)
-  .replace(/«[^»\n]*»|"[^"\n]*"|“[^”\n]*”/g, blank).replace(/\]\([^)\s]*\)/g, m => ']' + blank(m.slice(1))).replace(/\b(?:https?|ftp):\/\/\S+|\bwww\.\S+/gi, blank);
+  .replace(/«[^»\n]*»|"[^"\n]*"|“[^”\n]*”/g, blank).replace(/\]\([^)\s]*\)/g, m => ']' + blank(m.slice(1))).replace(/\b(?:https?|ftp):\/\/\S+|\bwww\.\S+/gi, blank)
+  // A dot inside a number or a version (0.28.0) does not end a sentence.
+  .replace(/(?<=\d)\.(?=\d)/g, ' ');
  const sentences: [number, number][] = [];
  for (const m of mask.matchAll(/[?？](?=[\s)\]*_]|$)/g)) {
   const end = m.index! + 1, start = Math.max(...['.', '!', '?', '？', '…', '\n'].map(c => mask.lastIndexOf(c, m.index! - 1))) + 1;

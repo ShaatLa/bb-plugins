@@ -810,7 +810,7 @@ it('groups contacts under project headers when the setting is on', async () => {
   const slot = renderSlot({ component: Inbox }, {}, { rpc: { getPreferences: () => ({ groupByProject: true }), recipients: () => ({ recipients: rows }), list: () => ({ items:[], nextCursor:null }) } } as any);
   const list = slot.getByRole('listbox', { name:'Recipients' });
   await within(list).findAllByRole('option');
-  expect(Array.from(list.querySelectorAll('p, [role=option]')).map(node => node.tagName === 'P' ? node.textContent : node.querySelector('.truncate')!.textContent)).toEqual(['Acme', 'A', 'C', 'Plugins', 'B']);
+  expect(Array.from(list.querySelectorAll('button[aria-expanded], [role=option]')).map(node => node.tagName === 'BUTTON' && node.getAttribute('role') !== 'option' ? node.textContent : node.querySelector('.truncate')!.textContent)).toEqual(['Acme', 'A', 'C', 'Plugins', 'B']);
 });
 it('starts a new thread in a project from its header', async () => {
   const rows = [{ ...one, threadId:'thr_a', threadTitle:'A', projectId:'pa', projectName:'Acme' }];
@@ -837,7 +837,7 @@ it('orders project groups and saves a dragged order in plugin settings', async (
   const slot = renderSlot({ component: Inbox }, {}, { rpc: { getPreferences: () => ({ groupByProject: true, projectOrder: 'gone,pb' }), recipients: () => ({ recipients: rows }), list: () => ({ items:[], nextCursor:null }), setPreferences }, sidebarThreads: { threads: [], projects: [{ id:'personal', name:'Personal', isPersonal:true }, { id:'pb', name:'Plugins', isPersonal:false }, { id:'pa', name:'Acme', isPersonal:false }] } } as any);
   const list = slot.getByRole('listbox', { name:'Recipients' });
   await within(list).findAllByRole('option');
-  const headers = () => Array.from(list.querySelectorAll('p')).map(node => node.textContent);
+  const headers = () => Array.from(list.querySelectorAll('button[aria-expanded]')).map(node => node.textContent);
   expect(headers()).toEqual(['Plugins', 'Acme']);
   fireEvent.dragStart(within(list).getByText('Acme'), { dataTransfer: { setData: () => {}, effectAllowed: '' } });
   const plugins = within(list).getByRole('group', { name:'Plugins' });

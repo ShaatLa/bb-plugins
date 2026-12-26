@@ -63,6 +63,11 @@ describe('Won’t reply', () => {
     await callRpc('setDismissed', { id, dismissed: true });
     expect(((await callRpc('recipients', {})) as { asking: string[] }).asking).toEqual([]);
   });
+  it('counts the open questions of each thread, a declined one left out', async () => {
+    const { db, ask, callRpc } = setup(); db.prepare("INSERT INTO sub_threads VALUES ('sub')").run(); ask('ans_one', 'sub'); ask('ans_two', 'sub'); const declined = ask('ans_three', 'sub');
+    await callRpc('setDismissed', { id: declined, dismissed: true });
+    expect(await callRpc('recipients', {})).toMatchObject({ openQuestions: { sub: 2 } });
+  });
   it('keeps a declined question in the owner’s Questions list, and drops answered and withdrawn ones', async () => {
     const { ask, ownerList, callRpc, callAgentTool } = setup();
     const open = ask('ans_open'), declined = ask('ans_declined'), answered = ask('ans_answered'), withdrawn = ask('ans_withdrawn');
