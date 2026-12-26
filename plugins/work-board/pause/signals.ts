@@ -7,10 +7,12 @@ import { ORACLE_HELD, UNANSWERED_QUESTION } from "../db/waiting-on-owner";
 import { doneSql } from "../db/status-sql";
 import { drainPauseExpiryNotices } from "./expiry";
 import { ORACLE_WAIT } from "./reason";
-import { beginHandoff } from "../active-limit/background-episodes";
+import { beginHandoff, observeEpisode } from "../active-limit/background-episodes";
 import { readFactsIfLimited } from "../active-limit/admission";
+import { backgroundEvidence, linkSignature } from "../active-limit/occupancy";
+import { activityService, type BackgroundView } from "../activity";
 import type { TasksApiStore } from "../api";
-import { lifecycleRevision } from "../activity/lifecycle-revision";
+import { focusRevision, lifecycleRevision } from "../activity/lifecycle-revision";
 
 /** Reconcile a single snapshot in one transaction; a failed SDK read leaves signal state untouched. */
 export async function sweepPauseSignals(bb: BbPluginApi, store?: TasksApiStore): Promise<void> {
@@ -44,7 +46,19 @@ export async function sweepPauseSignals(bb: BbPluginApi, store?: TasksApiStore):
     bb.log.warn(`Pause signal read failed: ${String(error)}`);
     return;
   }
+  const running = (thread: NonNullable<ReturnType<typeof snapshots.get>>) => !thread.archivedAt && !thread.deletedAt && thread.activity.activeBackgroundCommandCount + thread.activity.activeBackgroundAgentCount + thread.activity.activeWorkflowCount > 0;
+  const pauseOf = (taskId: string, threadId: string) => db.prepare<[string, string], PauseRow>("SELECT * FROM task_pauses WHERE task_id=? AND signal='background' AND thread_id=?").get(taskId, threadId);
+  // May a background pause start on this link? Its session is idle with work running, and neither a pause nor a latch is there.
+  const startable = (taskId: string, threadId: string) => {
+    const thread = snapshots.get(threadId);
+    return Boolean(thread && thread.status === "idle" && running(thread) && !pauseOf(taskId, threadId)
+      && db.prepare<[string, string]>("SELECT 1 FROM task_threads WHERE task_id=? AND thread_id=? AND live_status='idle'").get(taskId, threadId)
+      && !db.prepare<[string, string]>("SELECT 1 FROM pause_latches WHERE task_id=? AND thread_id=?").get(taskId, threadId));
+  };
   if (store) for (const projectId of new Set(cards.map(card => card.project_id))) if (!hosts.has(projectId)) hosts.set(projectId, await readFactsIfLimited(bb, store, projectId));
+  // A new pause is written with the episode it was seen for, so a command that ends before the card is next counted still leaves its handoff.
+  const starting = links.filter(link => startable(link.task_id, link.thread_id)).map(link => link.thread_id);
+  const views = store && starting.length ? await activityService(bb, store).background(starting) : new Map<string, BackgroundView>();
   db.transaction(() => {
     const currentCards = new Map(staleRows(db, ids).map(card => [card.id, card]));
     for (const original of cards) {
@@ -70,15 +84,21 @@ export async function sweepPauseSignals(bb: BbPluginApi, store?: TasksApiStore):
         if (!db.prepare<[string, string]>("SELECT 1 FROM task_threads WHERE task_id=? AND thread_id=? AND live_status NOT IN ('completed','failed')").get(link.task_id, link.thread_id)) continue;
         const thread = snapshots.get(link.thread_id);
         if (!thread || lifecycleRevision(bb, link.thread_id) !== revisions.get(link.thread_id)) continue;
-        const running = Boolean(thread && !thread.archivedAt && !thread.deletedAt && (thread.activity.activeBackgroundCommandCount + thread.activity.activeBackgroundAgentCount + thread.activity.activeWorkflowCount > 0));
-        const existing = db.prepare<[string, string], PauseRow>("SELECT * FROM task_pauses WHERE task_id=? AND signal='background' AND thread_id=?").get(card.id, link.thread_id);
-        if (running && existing) db.prepare<[string]>("UPDATE task_pauses SET cleared_at=NULL WHERE id=?").run(existing.id);
-        if (!running) {
+        const busy = running(thread);
+        const existing = pauseOf(card.id, link.thread_id);
+        if (busy && existing) db.prepare<[string]>("UPDATE task_pauses SET cleared_at=NULL WHERE id=?").run(existing.id);
+        if (!busy) {
           db.prepare<[string, string]>("DELETE FROM pause_latches WHERE task_id=? AND thread_id=? AND release_on='cleared'").run(card.id, link.thread_id);
           // The command is gone: an admitted episode ends here and keeps its handoff window for the report that follows, whatever happens to the pause row.
           if (existing) { beginHandoff(db, existing.id); endPauses(db, card.id, "signal_cleared", link.thread_id, { signal: "background", threadId: link.thread_id, toPass }, undefined, hosts.get(card.project_id)); }
-        } else if (thread?.status === "idle" && !existing && db.prepare<[string, string]>("SELECT 1 FROM task_threads WHERE task_id=? AND thread_id=? AND live_status='idle'").get(card.id, link.thread_id) && !db.prepare<[string, string]>("SELECT 1 FROM pause_latches WHERE task_id=? AND thread_id=?").get(card.id, link.thread_id)) {
-          startSignalPause(db, card.id, "background", link.thread_id, `background work in @thread:${link.thread_id}`, applied);
+        } else if (startable(card.id, link.thread_id)) {
+          const seen = views.get(link.thread_id);
+          const view = seen?.readable && lifecycleRevision(bb, link.thread_id) === seen.revision && focusRevision(bb, link.thread_id) === seen.focusRevision ? seen : undefined;
+          // Nothing runs any more: the command ended since the list above was read.
+          if (view?.liveCount === 0) continue;
+          const pauseId = startSignalPause(db, card.id, "background", link.thread_id, `background work in @thread:${link.thread_id}`, applied);
+          if (view && backgroundEvidence(db, card.project_id, new Date().toISOString()).some(row => row.id === pauseId))
+            observeEpisode(db, { pauseId, projectId: card.project_id, taskId: card.id, threadId: link.thread_id, link: linkSignature(db, card.id, link.thread_id), view });
         }
       }
     }

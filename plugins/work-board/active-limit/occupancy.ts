@@ -241,7 +241,7 @@ const idSet = <T>(rows: T[], pick: (row: T) => string) => new Set(rows.map(pick)
  * The applied automatic background pauses that can be evidence: not past their deadline, on a current nonterminal lead or worker link of the same card (never a manager, an inherited reference,
  * a retired lead or a detached or finished link).
  */
-function backgroundEvidence(db: Database, projectId: string, now: string): { id: string; task_id: string; thread_id: string }[] {
+export function backgroundEvidence(db: Database, projectId: string, now: string): { id: string; task_id: string; thread_id: string }[] {
   return db.prepare<[string, string], { id: string; task_id: string; thread_id: string }>(
     `SELECT p.id, p.task_id, p.thread_id FROM task_pauses p JOIN task_threads x ON x.task_id=p.task_id AND x.thread_id=p.thread_id
      WHERE p.source='auto' AND p.signal='background' AND p.applied=1 AND (p.until IS NULL OR p.until>?) AND x.live_status NOT IN ('completed','failed')

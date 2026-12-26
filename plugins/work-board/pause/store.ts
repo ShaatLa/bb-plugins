@@ -77,6 +77,20 @@ function returnsWhole(db: Database, projectId: string, all: readonly PauseRow[],
 }
 /** The host facts read before the write. `judged` is what a return pass already decided for the cards in line: they are not counted again. */
 export interface PauseHost { facts?: WorkFacts; verified?: boolean; judged?: ReadonlyMap<string, ReturnVerdict> }
+/**
+ * The pause log otherwise shows a background pause's start and deadline only: one row per clear says the card now waits for a slot, and since when. A clear that did not come from the
+ * command ending (the session was detached, the automatic pause switched off) is worded as such: the command may still run.
+ */
+function logSlotWait(db: Database, taskId: string, cause: PauseEndReason): void {
+  const task = context(db, taskId);
+  for (const row of db.prepare<[string], PauseRow & { cleared_at: string }>("SELECT * FROM task_pauses WHERE task_id=? AND signal='background' AND applied=1 AND cleared_at IS NOT NULL").all(taskId)) {
+    // A mode change ends its pauses before it stores the new mode; a later return pass reads the stored one.
+    const ended = cause !== "mode_change" && pauseMode(db, task.project_id) !== "off" && db.prepare<[string, string]>("SELECT 1 FROM task_threads WHERE task_id=? AND thread_id=? AND live_status NOT IN ('completed','failed')").get(taskId, row.thread_id);
+    db.prepare<(string | null)[]>(`INSERT INTO pause_log(project_id,task_id,task_key,at,event,source,signal,thread_id,arm,applied,until,detail,signal_thread_id)
+      SELECT ?,?,?,?,'wait','auto','background',?,'auto',1,?,?,? WHERE NOT EXISTS (SELECT 1 FROM pause_log WHERE project_id=? AND at=? AND event='wait' AND task_id=? AND thread_id=?)`)
+      .run(task.project_id, taskId, task.key, row.cleared_at, row.thread_id, row.until, `${ended ? "background work ended" : "background pause cleared"}; waiting for a slot`, row.thread_id, task.project_id, row.cleared_at, taskId, row.thread_id);
+  }
+}
 /** How one row of a combined end is recorded. */
 export interface PauseEnd { reason: PauseEndReason; actor: string }
 /**
@@ -100,6 +114,7 @@ export function endPauses(db: Database, taskId: string, reason: PauseEndReason, 
   if (hold) {
     // The signal is gone but the card waits for a slot: it is in line for one from now.
     if (reason === "signal_cleared" || reason === "mode_change") markCleared();
+    if (!hold.unproven) logSlotWait(db, taskId, reason);
     if (reason !== "resume") noteResume(db, taskId, hold);
     return 0;
   }
@@ -142,16 +157,18 @@ export function endPauses(db: Database, taskId: string, reason: PauseEndReason, 
 }
 /** A manual pause that names an event: the card holds no slot while it waits, and a PR message does not end it. */
 export const waitsForEvent = (row: Pick<PauseRow, "signal" | "wait_pr" | "wait_task_id">): boolean => row.signal === "manual" && Boolean(row.wait_pr || row.wait_task_id);
-export function startSignalPause(db: Database, taskId: string, signal: "background" | "held" | "owner_question", threadId: string, reason: string, applied: boolean): void {
+export function startSignalPause(db: Database, taskId: string, signal: "background" | "held" | "owner_question", threadId: string, reason: string, applied: boolean): string {
   const task = context(db, taskId);
   const at = new Date().toISOString();
   if (applied && signal === "owner_question") forgetReturn(db, taskId);
   const until = signal === "background" ? new Date(Date.parse(at) + MAX_PAUSE_MS).toISOString() : null;
+  const id = randomUUID();
   db.prepare<(string | number | null)[]>("INSERT INTO task_pauses(id,task_id,source,signal,thread_id,reason,started_at,until,applied) VALUES (?,?,'auto',?,?,?,?,?,?)")
-    .run(randomUUID(), taskId, signal, threadId, reason, at, until, applied ? 1 : 0);
+    .run(id, taskId, signal, threadId, reason, at, until, applied ? 1 : 0);
   db.prepare<(string | number | null)[]>("INSERT INTO pause_log(project_id,task_id,task_key,at,event,source,signal,thread_id,arm,applied,until,detail,signal_thread_id) VALUES (?,?,?,?,'start','auto',?,?,?,?,?,?,?)")
     .run(task.project_id, taskId, task.key, at, signal, threadId, "auto", applied ? 1 : 0, until, reason, threadId);
   touchAttention(db, [taskId]);
+  return id;
 }
 /** `authorize` runs first inside the write transaction and names who the change is recorded as (the owner without it). */
 export function setPauseMode(db: Database, projectId: string, mode: "off" | "on", authorize?: () => string): void {

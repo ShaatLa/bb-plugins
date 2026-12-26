@@ -52,7 +52,7 @@ export type AcceptedTurn = { seq: number; turnId: string; claimKey: string | nul
 /** What a child's original `thread-start` request says about the turn now running: `match` (it is that turn's request), `terminal` (refused, already accepted into an earlier turn, or never made), `pending` (still outstanding) or `incomplete` (the history could not be read in full). */
 export type SpawnInput = "match" | "terminal" | "pending" | "pending-unconfirmed" | "incomplete";
 /** A background command or workflow the host lists as active, with the turn that started it. Only a row with a stable id and an origin turn is evidence. */
-export type BackgroundRow = { kind: "command" | "workflow"; id: string; turnId: string; itemId: string };
+export type BackgroundRow = { kind: "command" | "workflow"; id: string; turnId: string; itemId: string; startedAt?: number };
 /** The typed active rows of a thread, and whether the returned window covers the whole thread (no older segment exists): only then does a missing row prove an ended one. */
 export type BackgroundRows = { rows: BackgroundRow[]; complete: boolean };
 export type AcceptedRecord = { seq: number; turnId: string; requestId: string | null };

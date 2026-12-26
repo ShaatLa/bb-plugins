@@ -6,7 +6,7 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
 import { createActivityReads, MAX_SDK_READS, type AcceptedRecord, type AcceptedTurn, type ActivityReads, type BackgroundRow, type BackgroundRows, type SpawnInput, type ThreadObservation } from "./shared-reads.js";
 import { epicTasksInWork } from "../attention/observe";
-import { isDoneIn } from "../db/status-sql";
+import { isClosedIn, isDoneIn } from "../db/status-sql";
 import { isClosed } from "../shared/status-roles";
 import { evaluateTaskActivity, type TaskActivity, type TaskActivitySession } from "../shared/task-activity";
 import { capacityWait } from "../attention/capacity-wait";
@@ -25,7 +25,8 @@ export type LinkAttribution = "attributed" | "elsewhere" | "none" | "idle" | "un
 export type OccupancySample = { link: TaskThread; thread: Thread | null; revision: number; focusRevision: number; attribution: LinkAttribution; readFailed?: boolean; turnIdentifiable?: boolean };
 /**
  * What the host's typed background rows say about one thread: the active commands and workflows, each joined to its origin turn's card focus. `focus` is the card the origin turn was positively
- * on (an exact explicit claim for that turn, or the accepted request's dispatch marker), `null` when the turn is verified to name no card, `"unknown"` when that could not be read.
+ * on (an exact explicit claim for that turn, or the accepted request's dispatch marker; with neither, the one open card the thread was attached to when the row began), `null` when the turn
+ * is verified to name no card and no such attachment stands for it, `"unknown"` when that could not be read.
  */
 export type BackgroundView = {
   readable: boolean; revision: number; focusRevision: number;
@@ -38,9 +39,9 @@ export type BackgroundView = {
   terminal: ReadonlySet<string>;
   /**
    * `explicit`: the focus comes from a claim written for that very origin turn; `stopped`: that turn was explicitly stopped (a stop supersedes every earlier automatic attribution of the turn);
-   * otherwise the focus is the request's dispatch marker, or `null` when the request carries none.
+   * otherwise the focus is the request's dispatch marker, else the thread's sole attachment (above), else `null`.
    */
-  rows: { kind: BackgroundRow["kind"]; id: string; turnId: string; itemId: string; focus: string | null | "unknown"; explicit: boolean; stopped: boolean }[];
+  rows: { kind: BackgroundRow["kind"]; id: string; turnId: string; itemId: string; startedAt?: number; focus: string | null | "unknown"; explicit: boolean; stopped: boolean }[];
 };
 /** The child's spawn evidence: the attached attempts of a thread and what its original request says about the turn now running. */
 type SpawnEvidence = { tasks: Set<string>; input: SpawnInput | null };
@@ -101,7 +102,7 @@ export function activityService(bb: BbPluginApi, store: TasksApiStore) {
     }
     return records;
   };
-  const rowSchema = z.object({ id: z.string().min(1), itemId: z.string().min(1), turnId: z.string().min(1).nullable(), completedAt: z.number().nullable(), taskStatus: z.string() });
+  const rowSchema = z.object({ id: z.string().min(1), itemId: z.string().min(1), turnId: z.string().min(1).nullable(), startedAt: z.number().optional(), completedAt: z.number().nullable(), taskStatus: z.string() });
   const TERMINAL_STATES = ["completed", "failed", "killed", "stopped"];
   const readTerminalItems = async (threadId: string): Promise<string[]> => {
     const events = await bb.sdk.threads.events.list({ threadId, types: ["item/backgroundTask/completed"], order: "desc", limit: String(ACCEPTED_WINDOW) });
@@ -121,7 +122,7 @@ export function activityService(bb: BbPluginApi, store: TasksApiStore) {
         const parsed = rowSchema.safeParse(row);
         // A row with no stable id or no origin turn proves nothing, and neither does one that already ended.
         if (!parsed.success || parsed.data.turnId === null || parsed.data.completedAt !== null || !["pending", "running", "paused"].includes(parsed.data.taskStatus)) continue;
-        rows.push({ kind, id: parsed.data.id, turnId: parsed.data.turnId, itemId: parsed.data.itemId });
+        rows.push({ kind, id: parsed.data.id, turnId: parsed.data.turnId, itemId: parsed.data.itemId, startedAt: parsed.data.startedAt });
       }
     // Only a window with no older segment covers the whole thread.
     return { rows, complete: timeline.timelinePage?.olderCursor === null };
@@ -203,6 +204,14 @@ export function activityService(bb: BbPluginApi, store: TasksApiStore) {
                 resolved.push({ ...row, focus: dispatched, explicit: false, stopped: false });
               } catch { resolved.push({ ...row, focus: "unknown", explicit: false, stopped: false }); }
             }
+          }
+          // A turn with no card identity on a session attached to one open card is that card's work, for a command begun under that attachment. An unreadable origin stays unknown.
+          if (resolved.some((row) => row.focus === null && !row.stopped)) {
+            const attached = db.prepare<[string], { task_id: string; attached_at: string }>(`SELECT x.task_id, x.attached_at FROM task_threads x JOIN tasks t ON t.id=x.task_id
+              WHERE x.thread_id=? AND ${workerAttachmentSql("x")} AND t.archived_at IS NULL AND NOT ${isClosedIn("t")} LIMIT 2`).all(id);
+            const sole = attached.length === 1 ? attached[0]! : null;
+            if (sole) for (const row of resolved)
+              if (row.focus === null && !row.stopped && row.startedAt !== undefined && Date.parse(sole.attached_at) <= row.startedAt) row.focus = sole.task_id;
           }
           // Exact terminal evidence is read only when the window does not cover the thread: a row that dropped out of a bounded window is not thereby ended.
           let terminal: string[] = [];

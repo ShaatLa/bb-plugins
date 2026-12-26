@@ -31,23 +31,26 @@ function setup() {
   const running = new Map<string, number>();
   /** Threads the host reports archived; `readFails` makes the whole read fail (the host cannot be read). */
   const archived = new Set<string>();
-  const host = { readFails: false, timelineFails: false, bounded: false };
+  const host: { readFails: boolean; timelineFails: boolean; bounded: boolean; afterList?: () => void; afterTimeline?: () => void } = { readFails: false, timelineFails: false, bounded: false };
   /** The typed background rows the host lists per thread, and the turns (with their dispatch focus) the rows originate from. */
-  const rows = new Map<string, { id: string; turnId: string | null; kind?: "command" | "workflow"; ended?: boolean }[]>();
+  const rows = new Map<string, { id: string; turnId: string | null; kind?: "command" | "workflow"; ended?: boolean; startedAt?: number }[]>();
   const turns: Record<string, FixtureTurn> = {};
   f.harness.sdk.stub("threads.timeline", async ({ threadId }: { threadId: string }) => {
     if (host.timelineFails) throw new Error("timeline unavailable");
     const mine = rows.get(threadId) ?? [];
-    const row = (entry: (typeof mine)[number]) => ({ id: entry.id, itemId: `item_${entry.id}`, turnId: entry.turnId, completedAt: entry.ended ? 1 : null, taskStatus: entry.ended ? "completed" : "running" });
+    const row = (entry: (typeof mine)[number]) => ({ id: entry.id, itemId: `item_${entry.id}`, turnId: entry.turnId, startedAt: entry.startedAt, completedAt: entry.ended ? 1 : null, taskStatus: entry.ended ? "completed" : "running" });
+    host.afterTimeline?.();
     // `bounded`: older segments exist, so a row that is not listed may only be outside the returned window.
     return { activeBackgroundCommands: mine.filter((entry) => entry.kind !== "workflow").map(row), activeWorkflows: mine.filter((entry) => entry.kind === "workflow").map(row), timelinePage: { olderCursor: host.bounded ? { anchorId: "a", anchorSeq: 1 } : null } } as never;
   });
   stubTurns(f.harness, turns);
   f.harness.sdk.stub("threads.list", async ({ threadIds }: { threadIds?: string[] }) => {
     if (host.readFails) throw new Error("host unavailable");
-    return (threadIds ?? []).map((id) => {
+    const listed = (threadIds ?? []).map((id) => {
     return { ...makeThreadResponse({ id, status: "idle", ...(archived.has(id) ? { archivedAt: 1 } : {}) } as never), activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: running.get(id) ?? 0, activePlanModeCount: 0, activeWorkflowCount: 0 } } as never;
     });
+    host.afterList?.();
+    return listed;
   });
   registerDispatchGate(f.bb, f.store);
   setPauseMode(f.db, f.tracker.id, "on");
@@ -589,7 +592,8 @@ describe("which background episodes keep a slot: only those the host attributes 
     attach(s.f, a.task.id, "thr_exec_a");
     await setLimit(s.f, 5);
     backgroundOn(s, "thr_exec_a", a.task.id);
-    await sweepPauseSignals(s.f.bb, s.f.store);
+    // A pause no episode was admitted for, as after a plugin restart: the store-less sweep reads none.
+    await sweepPauseSignals(s.f.bb);
     s.host.readFails = true;
     lapse();
     const host = await readWorkFacts(s.f.bb, s.f.store, s.f.tracker.id);
@@ -625,7 +629,8 @@ describe("which background episodes keep a slot: only those the host attributes 
     attach(s.f, a.task.id, "thr_exec_a");
     await setLimit(s.f, 5);
     backgroundOn(s, "thr_exec_a", a.task.id);
-    await sweepPauseSignals(s.f.bb, s.f.store);
+    // A pause no episode was admitted for, as after a plugin restart: the store-less sweep reads none.
+    await sweepPauseSignals(s.f.bb);
     s.host.timelineFails = true;
     const value = await s.f.call("getActiveCardLimit", { projectId: s.f.tracker.id });
     expect(value.unresolved).toEqual(expect.arrayContaining([expect.objectContaining({ taskId: a.task.id, key: a.task.key, threadId: "thr_exec_a", reasonCode: "background_unreadable" })]));
@@ -1247,5 +1252,121 @@ describe("which background episodes keep a slot: only those the host attributes 
       lapse();
       expect((await read(f)).holders.some((holder) => holder.taskId === a.task.id)).toBe(false);
     });
+  });
+});
+
+describe("a command that outlives its turn keeps the slot and hands it over when it ends", () => {
+  /** An over-full board (limit 1, two lead cards): card A comes back from its pause only into the slot it kept. */
+  async function full() {
+    const s = setup();
+    const a = leadOf(s.f, "A");
+    attach(s.f, a.task.id, "thr_exec_a");
+    const b = leadOf(s.f, "B");
+    await setLimit(s.f, 1);
+    return { ...s, a, b };
+  }
+  type S = Awaited<ReturnType<typeof full>>;
+  const sweep = (s: S) => sweepPauseSignals(s.f.bb, s.f.store);
+  /** An executor turn carries no card marker; the host still says when the command began. */
+  const markerless = (s: S, startedAt = Date.now()) => {
+    backgroundOn(s, "thr_exec_a", null);
+    s.rows.set("thr_exec_a", [{ id: "bg1", turnId: "t_origin", startedAt }]);
+  };
+  const end = (s: S) => { s.running.set("thr_exec_a", 0); s.rows.set("thr_exec_a", []); };
+  const waits = (s: S) => s.f.db.prepare<[string], { at: string; detail: string }>("SELECT at, detail FROM pause_log WHERE task_id=? AND event='wait' ORDER BY id").all(s.a.task.id);
+  const heldResumes = (s: S) => audit(s.f).filter((row) => row.path === "resume" && row.outcome === "held");
+  async function handedOver(s: S) {
+    expect(pauses(s.f, s.a.task.id)).toEqual([]);
+    expect(heldResumes(s)).toEqual([]);
+    expect(waits(s)).toEqual([]);
+    expect(await send(s.hook, s.a.threadId, [report("thr_exec_a")])).toEqual({ action: "proceed" });
+    expect(claims(s.f)).toEqual([{ task_id: s.a.task.id, thread_id: s.a.threadId }]);
+  }
+
+  it("keeps and hands over the slot for a markerless command of a session attached to one card", async () => {
+    const s = await full();
+    markerless(s);
+    await sweep(s);
+    expect(pauses(s.f, s.a.task.id)).toEqual([{ signal: "background", thread_id: "thr_exec_a", applied: 1 }]);
+    await readWorkFacts(s.f.bb, s.f.store, s.f.tracker.id);
+    end(s);
+    await sweep(s);
+    expect(handoffTaskIds(s.f.db)).toEqual([s.a.task.id]);
+    await handedOver(s);
+  });
+
+  it("hands over when the command ends right after the pause was written, with no count in between", async () => {
+    const s = await full();
+    backgroundOn(s, "thr_exec_a", s.a.task.id);
+    await sweep(s);
+    end(s);
+    await sweep(s);
+    await handedOver(s);
+  });
+
+  it("hands over when the command ends between the sweep's host read and its thread list", async () => {
+    const s = await full();
+    backgroundOn(s, "thr_exec_a", s.a.task.id);
+    await sweep(s);
+    s.host.afterTimeline = () => { s.host.afterTimeline = undefined; end(s); };
+    await sweep(s);
+    expect(s.running.get("thr_exec_a")).toBe(0);
+    await handedOver(s);
+  });
+
+  it("starts no pause for a command that ended after the sweep listed its thread", async () => {
+    const s = await full();
+    backgroundOn(s, "thr_exec_a", s.a.task.id);
+    s.host.afterList = () => { s.host.afterList = undefined; end(s); };
+    await sweep(s);
+    expect(pauses(s.f, s.a.task.id)).toEqual([]);
+  });
+
+  it("does not report ended work when switching automatic pause off leaves a running command's card waiting", async () => {
+    const s = await full();
+    backgroundOn(s, "thr_exec_a", s.a.task.id);
+    // No episode is admitted by the store-less sweep, so ending the pause needs a new slot.
+    await sweepPauseSignals(s.f.bb);
+    setPauseMode(s.f.db, s.f.tracker.id, "off");
+    expect(s.running.get("thr_exec_a")).toBe(1);
+    expect(pauses(s.f, s.a.task.id)).toHaveLength(1);
+    expect(waits(s).map((row) => row.detail)).toEqual(["background pause cleared; waiting for a slot"]);
+  });
+
+  it.each<[string, (s: S) => void, "another card's"?]>([
+    ["a session attached to two cards", (s) => { attach(s.f, leadOf(s.f, "C").task.id, "thr_exec_a"); markerless(s); }],
+    ["a marker naming another card", (s) => { backgroundOn(s, "thr_exec_a", s.b.task.id); s.rows.set("thr_exec_a", [{ id: "bg1", turnId: "t_origin", startedAt: Date.now() }]); }, "another card's"],
+    ["a claim naming another card", (s) => { markerless(s); s.f.db.prepare("INSERT INTO task_activity_claims(thread_id, task_id, turn_id) VALUES ('thr_exec_a', ?, ?)").run(s.b.task.id, JSON.stringify(["t_origin", "r_origin"])); }, "another card's"],
+    ["a command begun before the attachment", (s) => markerless(s, Date.now() - HOUR)],
+    ["an unreadable origin", (s) => { markerless(s); s.turns.thr_exec_a = { ...s.turns.thr_exec_a!, accepted: [] }; }],
+  ])("opens no handoff for %s", async (_name, arrange, command) => {
+    const s = await full();
+    arrange(s);
+    await sweep(s);
+    const { facts } = await readWorkFacts(s.f.bb, s.f.store, s.f.tracker.id);
+    if (command) expect(occupancy(s.f, facts).holders.map((holder) => holder.taskId)).not.toContain(s.a.task.id);
+    end(s);
+    await sweep(s);
+    expect(handoffTaskIds(s.f.db)).toEqual([]);
+    expect(pauses(s.f, s.a.task.id)).toHaveLength(1);
+  });
+
+  it("logs once, with its start, that the ended work waits for a slot", async () => {
+    const s = await full();
+    markerless(s, Date.now() - HOUR);
+    await sweep(s);
+    end(s);
+    for (let pass = 0; pass < 3; pass++) await sweep(s);
+    const { cleared_at } = s.f.db.prepare<[string], { cleared_at: string }>("SELECT cleared_at FROM task_pauses WHERE task_id=?").get(s.a.task.id)!;
+    expect(waits(s)).toEqual([{ at: cleared_at, detail: "background work ended; waiting for a slot" }]);
+  });
+
+  it("does not report ended work when the session was detached", async () => {
+    const s = await full();
+    markerless(s, Date.now() - HOUR);
+    await sweep(s);
+    s.f.db.prepare("DELETE FROM task_threads WHERE task_id=? AND thread_id='thr_exec_a'").run(s.a.task.id);
+    await sweep(s);
+    expect(waits(s).map((row) => row.detail)).toEqual(["background pause cleared; waiting for a slot"]);
   });
 });
