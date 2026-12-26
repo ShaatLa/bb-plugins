@@ -1,0 +1,31 @@
+name: Slack CI
+
+on:
+  push:
+    paths:
+      - "plugins/slack/**"
+      - ".github/workflows/slack.yml"
+  pull_request:
+    paths:
+      - "plugins/slack/**"
+      - ".github/workflows/slack.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  slack:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: plugins/slack
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test -- --maxWorkers 4
+      - run: npm install --global bb-app@0.52.0
+      - run: npm run build

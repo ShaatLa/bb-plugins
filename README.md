@@ -12,6 +12,7 @@ A collection of independently installable [BB](https://getbb.app/) plugins maint
 | **Local models provider** | Local llama.cpp (OpenAI-compatible) models with a built-in agent loop, BB tools, a context indicator, optional Splash engine and unlimited usage. | `local-models` | [README](plugins/provider-local-models/README.md) |
 | **Process Journal** | Records process failures, tracks proposed fixes, and reviews their measured outcomes. | `process-journal` | [README](plugins/process-journal/README.md) |
 | **Machine Slots** | Advisory per-host pools, gate checks, transferable leases and dev-server ports. | `slots` | [README](plugins/slots/README.md) |
+| **Slack** | Route channel questions to the current project manager and create Work Board tasks for work requests over Socket Mode. | `slack` | [README](plugins/slack/README.md) |
 | **Tokenomos** | Token usage and API-equivalent cost across Claude Code, Codex, local-model and Antigravity threads: four ranges, project filter, token mix, hourly heatmap, compaction and local-model savings estimates, top threads, and a watchlist of large live contexts. | `tokenomos` | [README](plugins/tokenomos/README.md) |
 | **Work Board** | Tasks, epics, kanban, delegation to existing threads, owner actions, structured questions, evidence and Git-friendly project snapshots. | `work-board` | [README](plugins/work-board/README.md) |
 

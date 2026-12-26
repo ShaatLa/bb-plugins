@@ -1,0 +1,22 @@
+display_information:
+  name: Project Assistant
+features:
+  bot_user:
+    display_name: Project Assistant
+    always_online: false
+oauth_config:
+  scopes:
+    bot:
+      - channels:read
+      - channels:history
+      - groups:read
+      - groups:history
+      - chat:write
+settings:
+  socket_mode_enabled: true
+  interactivity:
+    is_enabled: true
+  event_subscriptions:
+    bot_events:
+      - message.channels
+      - message.groups

@@ -1,0 +1,94 @@
+import { z } from "zod";
+import type { Slack } from "./slack";
+import type { Row, Store } from "./store";
+import { credential } from "./routing";
+
+const plain = (text: string) => ({ type: "plain_text", text });
+const choice = {
+  question: "Задать вопрос",
+  task: "Создать задачу",
+  ignore: "Просто обсуждаем",
+  result: "Указать результат",
+};
+export function ask(store: Store, row: Row, kind: "result" | "choice") {
+  const text =
+    kind === "result"
+      ? "Что должно измениться, чтобы задачу можно было закрыть?"
+      : "Вы хотите задать вопрос или создать задачу?";
+  const actions = kind === "result" ? (["result"] as const) : (["question", "task", "ignore"] as const);
+  store.db.transaction(() => {
+    store.run("UPDATE inbox SET state=? WHERE id=?", kind, row.id);
+    store.post(row, kind + row.id, text, [
+      { type: "section", text: plain(text) },
+      {
+        type: "actions",
+        elements: actions.map((key) => ({ type: "button", text: plain(choice[key]), action_id: key, value: row.id })),
+      },
+    ]);
+  })();
+}
+
+const base = z.object({ team: z.object({ id: z.string() }), user: z.object({ id: z.string() }) });
+const button = base.extend({
+  type: z.literal("block_actions"),
+  channel: z.object({ id: z.string() }),
+  trigger_id: z.string(),
+  message: z.object({ thread_ts: z.string() }),
+  actions: z.array(z.object({ action_id: z.enum(["question", "task", "ignore", "result"]), value: z.string() })).length(1),
+});
+const view = base.extend({
+  type: z.literal("view_submission"),
+  view: z.object({
+    callback_id: z.literal("slack_result"),
+    private_metadata: z.string(),
+    state: z.object({ values: z.object({ result: z.object({ text: z.object({ value: z.string().nullable() }) }) }) }),
+  }),
+});
+
+export function interact(api: Slack, store: Store, team: string, payload: unknown, failed: () => void) {
+  const parsed = z.discriminatedUnion("type", [button, view]).safeParse(payload);
+  if (!parsed.success) return;
+  const data = parsed.data;
+  const row = store.row(data.type === "block_actions" ? data.actions[0].value : data.view.private_metadata);
+  const link = row && store.current(row.link);
+  if (!row || !link || row.user !== data.user.id || data.team.id !== team || link.team !== team) return;
+  if (data.type === "view_submission") {
+    if (row.state !== "result") return;
+    const value = data.view.state.values.result.text.value?.trim().replace(/\s+/g, " ");
+    if (!value || Buffer.byteLength(value) > 512 || credential(value)) {
+      return {
+        response_action: "errors",
+        errors: { result: "Укажите короткий ожидаемый результат без секретов (до 512 байт)." },
+      };
+    }
+    store.run("UPDATE inbox SET state='task', result=? WHERE id=?", value, row.id);
+    return;
+  }
+  if (data.channel.id !== link.channel || data.message.thread_ts !== row.root) return;
+  const action = data.actions[0].action_id;
+  if (row.state === "choice" && action !== "result") {
+    store.run("UPDATE inbox SET state=? WHERE id=?", action, row.id);
+  } else if (row.state === "result" && action === "result") {
+    void api
+      .call("views.open", {
+        trigger_id: data.trigger_id,
+        view: {
+          type: "modal",
+          callback_id: "slack_result",
+          private_metadata: row.id,
+          title: plain("Ожидаемый результат"),
+          submit: plain("Создать задачу"),
+          close: plain("Отмена"),
+          blocks: [
+            {
+              type: "input",
+              block_id: "result",
+              label: plain("Готово, когда"),
+              element: { type: "plain_text_input", action_id: "text", max_length: 512 },
+            },
+          ],
+        },
+      })
+      .catch(failed);
+  }
+}
