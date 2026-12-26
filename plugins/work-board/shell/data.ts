@@ -44,9 +44,9 @@ const readMethods = new Set<string>([
   "queueList", "projectQueueList", "listLocks", "listPauses", "listPrLinks", "getScheduledStart", "getTaskCostSpans", "getCommitWatch",
 ]);
 
-// Pure reads of the settings views: never shared between callers (a refresh after an event must not join a read that started
-// before it) and never clearing the shared read caches.
-const freshReads = new Set<string>(["getAttentionSettings", "config.get", "listReportTypes"]);
+// Pure reads of the settings views, and an attachment's preview: never shared between callers (a refresh after an event
+// must not join a read that started before it) and never clearing the shared read caches.
+const freshReads = new Set<string>(["getAttentionSettings", "config.get", "listReportTypes", "previewAttachment"]);
 
 export function useTasksRpc() {
   const rpc = useRpc<TasksRpcContract>();

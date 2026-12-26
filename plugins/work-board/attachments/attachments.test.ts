@@ -1,4 +1,4 @@
-import { readFile, stat, writeFile, rm } from "node:fs/promises";
+import { chmod, readFile, stat, writeFile, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { describe, expect, it, vi } from "vitest";
@@ -12,7 +12,7 @@ import {
   attachmentDownloadUrl,
   MAX_ATTACHMENT_SIZE_BYTES,
 } from "../shared/attachments";
-import { registerAttachments } from ".";
+import { deleteAttachmentById, registerAttachments, saveAttachmentFromBytes, writeAttachmentPreviewCopy } from ".";
 
 function setup(options?: Parameters<typeof registerAttachments>[2]) {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
@@ -51,6 +51,43 @@ async function upload(
 }
 
 describe("task attachments", () => {
+  it("previews a read-only copy of a text file, so nothing done to it reaches the stored attachment", async () => {
+    const { bb, harness, root, store, task } = setup();
+    try {
+      const saved = await saveAttachmentFromBytes(store, Buffer.from("# Report\n"), { taskId: task.id, fileName: "report.md" });
+      const blob = join(root, saved.blobPath);
+      const copy = (await writeAttachmentPreviewCopy(store, saved.id))!;
+      expect(copy).toBe(join(dirname(blob), ".preview", "report.md"));
+      expect((await stat(copy)).mode & 0o222).toBe(0);
+      // An editor that overrides the read-only bit still writes into the copy alone; the next open restores it.
+      await chmod(copy, 0o644);
+      await writeFile(copy, "changed");
+      expect(await readFile(blob, "utf8")).toBe("# Report\n");
+      expect(await writeAttachmentPreviewCopy(store, saved.id)).toBe(copy);
+      expect(await readFile(copy, "utf8")).toBe("# Report\n");
+      expect((await stat(copy)).mode & 0o222).toBe(0);
+      await deleteAttachmentById(bb, store, saved.id);
+      await expect(stat(copy)).rejects.toThrow();
+    } finally {
+      await harness.dispose();
+    }
+  });
+
+  it.each([
+    ["an archive", "bundle.zip", Buffer.from([0x50, 0x4b, 0x03, 0x04, 0, 0])],
+    ["bytes that are not text", "dump.bin", Buffer.from([0xff, 0xfe, 0x41])],
+    ["a picture", "diagram.svg", Buffer.from("<svg/>")],
+    ["an HTML page", "mockup.html", Buffer.from("<p>Page</p>")],
+  ])("gives no preview for %s", async (_name, fileName, bytes) => {
+    const { harness, store, task } = setup();
+    try {
+      const saved = await saveAttachmentFromBytes(store, bytes, { taskId: task.id, fileName });
+      expect(await writeAttachmentPreviewCopy(store, saved.id)).toBeNull();
+    } finally {
+      await harness.dispose();
+    }
+  });
+
   it("revalidates downloads without reading the body and detects replacement", async () => {
     const { bb, harness, root, store, task } = setup();
     try {

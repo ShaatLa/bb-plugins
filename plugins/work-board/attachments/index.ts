@@ -1,6 +1,7 @@
-import { createHash } from "node:crypto";
+import { isUtf8 } from "node:buffer";
+import { createHash, randomUUID } from "node:crypto";
 import { protectBlob } from "../storage/active-blobs";
-import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join, resolve, sep } from "node:path";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { Attachment, TasksStore } from "../db";
@@ -403,6 +404,33 @@ export async function readAttachmentContent(
   if (!attachment) throw new Error(`Attachment not found: ${attachmentId}`);
   const sourcePath = pathInside(requireStoreRoot(store), attachment.blobPath);
   return { attachment, content: await readFile(sourcePath) };
+}
+
+/**
+ * A read-only copy of a text attachment for bb's file preview, or null for a file that downloads instead: one bb
+ * cannot show, and pictures and HTML pages, which open on the card. The preview reads a file on the server's machine
+ * and can open it in an editor, so it never gets the stored blob. The copy lives beside the blob and goes with it.
+ */
+export async function writeAttachmentPreviewCopy(
+  store: TasksStore,
+  attachmentId: string,
+): Promise<string | null> {
+  const attachment = store.getAttachment(attachmentId);
+  if (!attachment) throw new Error(`Attachment not found: ${attachmentId}`);
+  if (attachment.mime.startsWith("image/") || /\.(html?|svg)$/i.test(attachment.fileName)) return null;
+  const source = pathInside(requireStoreRoot(store), attachment.blobPath);
+  const content = await readFile(source);
+  if (content.includes(0) || !isUtf8(content)) return null;
+  // A leading dot is stripped from every attachment name, so no blob can take this one.
+  const directory = join(dirname(source), ".preview");
+  // The blob of an imported attachment has no extension; the preview reads the file's type from its name.
+  const path = join(directory, sanitizeFileName(attachment.fileName));
+  const temporary = join(directory, `.${randomUUID()}`);
+  await mkdir(directory, { recursive: true });
+  await writeFile(temporary, content, { flag: "wx", mode: 0o444 });
+  await rm(path, { force: true });
+  await rename(temporary, path);
+  return path;
 }
 
 function errorResponse(context: PluginHttpContext, error: unknown): Response {

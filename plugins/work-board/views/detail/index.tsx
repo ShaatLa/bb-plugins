@@ -17,6 +17,7 @@ import { DependenciesSection } from "./dependencies";
 import { ClaimsLine } from "../../components/claims-line";
 import { TaskCostSection } from "../../components/task-cost";
 import { AttachmentLinkPreview, useAttachmentLinkPreview } from "../../components/markdown-links";
+import { useOpenAttachmentFile } from "../../components/open-attachment";
 import { PrLinksProvider, PullRequestsSection } from "../../components/pr-links";
 import { CommitWatchSection } from "../../components/commit-watch";
 import { ArchiveTaskControl } from "../../components/archive-task-control";
@@ -429,7 +430,13 @@ function TaskDetail({
     { relevantTaskIds: [task.id] },
   );
   const [linkedImage, setLinkedImage] = useState<Attachment | null>(null);
-  const previewLink = useAttachmentLinkPreview(attachments.data, setLinkedImage);
+  const previewImage = useAttachmentLinkPreview(attachments.data, setLinkedImage);
+  const openFile = useOpenAttachmentFile();
+  // The card's pictures open over the card; every other attachment click below opens the file or downloads it.
+  const previewLink = (id: string) => {
+    if (!previewImage(id)) void openFile(id);
+    return true;
+  };
   // Reloads that began with an attachment on screen; the PR follow-up reads the accepted result below.
   // Loads that begin without one (first load, first attachment) are covered by the PR query becoming enabled.
   const hasThreadsRef = useRef(false);

@@ -1,5 +1,6 @@
 import { experimental_saveFile } from "@get-bb/plugin-sdk/app";
-import { useEffect, useState } from "react";
+import { useContext, useEffect, useState } from "react";
+import { AttachmentLinkPreview } from "../../components/markdown-links";
 import { attachmentDownloadUrl } from "../../shared/attachments.js";
 import type { Attachment } from "../../shared/contract.js";
 import { errorMessage } from "../../shared/errors.js";
@@ -137,6 +138,7 @@ export function AttachmentsGrid({
   const [lightbox, setLightbox] = useState<Attachment | null>(null);
   const [confirm, setConfirm] = useState<Attachment | null>(null);
   const [pending, setPending] = useState<ReadonlySet<string>>(new Set());
+  const openFile = useContext(AttachmentLinkPreview);
 
   const requestRemove = (attachment: Attachment) => setConfirm(attachment);
 
@@ -202,7 +204,7 @@ export function AttachmentsGrid({
         download={attachment.fileName}
         onClick={(event) => {
           event.preventDefault();
-          save(attachment);
+          if (!openFile?.(attachment.id)) save(attachment);
         }}
         className="flex min-w-0 items-center gap-2 rounded-sm hover:bg-state-hover"
       >

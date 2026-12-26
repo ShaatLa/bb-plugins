@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import ArrowUp02Icon from "@hugeicons/core-free-icons/ArrowUp02Icon";
 import AttachmentIcon from "@hugeicons/core-free-icons/AttachmentIcon";
@@ -238,12 +238,14 @@ function UserAvatar({ name }: { name: string }) {
 }
 
 function FileAttachmentCard({ attachment }: { attachment: Attachment }) {
+  const openFile = useContext(AttachmentLinkPreview);
   return (
     <a
       href={attachmentDownloadUrl(attachment.id)}
       download={attachment.fileName}
       onClick={(event) => {
         event.preventDefault();
+        if (openFile?.(attachment.id)) return;
         void experimental_saveFile({
           url: attachmentDownloadUrl(attachment.id),
           fileName: attachment.fileName,

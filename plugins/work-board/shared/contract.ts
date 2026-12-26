@@ -1888,6 +1888,11 @@ export const tasksRpcContract = {
     ]),
     output: z.object({ attachments: z.array(attachmentSchema), revision: z.string().optional() }).strict(),
   },
+  previewAttachment: {
+    input: z.object({ attachmentId: idSchema }).strict(),
+    /** `target` is the file for bb's preview; null when the file downloads instead. */
+    output: z.object({ fileName: z.string(), isImage: z.boolean(), target: z.object({ hostId: z.string(), path: z.string() }).strict().nullable() }).strict(),
+  },
   deleteAttachment: {
     input: z
       .object({

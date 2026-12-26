@@ -69,6 +69,7 @@ import {
   AttachmentReferencedError,
   deleteAttachmentById,
   removeAttachmentBlobs,
+  writeAttachmentPreviewCopy,
 } from "../attachments";
 import { assertSessionDeliverable, deliverOrdinaryComment, notifyThread, deliverReport } from "../steer";
 import { writeDecision } from "../decision/service";
@@ -2035,6 +2036,13 @@ export function registerHandlers(
           : {}),
       };
     },
+    async previewAttachment({ attachmentId }) {
+      const path = await writeAttachmentPreviewCopy(store.tasks, attachmentId);
+      const { fileName, isImage } = store.tasks.getAttachment(attachmentId)!;
+      const hostId = path ? (await bb.sdk.system.config()).primaryHostId : null;
+      return { fileName, isImage, target: path && hostId ? { hostId, path } : null };
+    },
+
     async deleteAttachment(input) {
       try {
         const attachment = await deleteAttachmentById(
