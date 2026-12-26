@@ -85,7 +85,7 @@ const sum = await sdk.plugins.callRpc({
 
 Work Board calls `costs.sum` for a task's Cost section. Agent Hub calls `costs.threads` with `includeDescendants` for the cost label of the open chat: the session itself plus its sub-sessions.
 
-The other methods (`summary`, `limits`, `topThreads`, `compactions`, `projects`, `status`, `watchlist`, `wakeCost`, `prices`, `setPriceOverride`, `prune`, `config.*`) belong to the Tokenomos page and CLI, change without notice, and refuse plugin callers. For a period's spend from another plugin, call `costs.sum` with `spans` and `breakdown: true`; an agent runs `bb tokenomos summary --json`.
+The other methods (`summary`, `limits`, `topThreads`, `projects`, `backfill`, `status`, `watchlist`, `wakeCost`, `prices`, `setPriceOverride`, `prune`, `config.*`) belong to the Tokenomos page and CLI, change without notice, and refuse plugin callers. For a period's spend from another plugin, call `costs.sum` with `spans` and `breakdown: true`; an agent runs `bb tokenomos summary --json`.
 
 ## What "partial" and "estimated" mean
 

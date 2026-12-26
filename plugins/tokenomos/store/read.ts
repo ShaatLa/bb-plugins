@@ -1,5 +1,5 @@
 import type { Database } from 'better-sqlite3';
-import { ESTIMATED, RECOVERED, type Cost, type Range, type Saving } from '../contract.js';
+import { ESTIMATED, RECOVERED, type Cost, type Range, type Saving, type SourceId } from '../contract.js';
 import { costUsd, ratesFor, listPrices, resolveModel, PRICE_TABLE_VERSION, type Overrides } from '../pricing/price.js';
 import { diskStats } from './prune.js';
 
@@ -61,7 +61,7 @@ function flags(db: Database, from: number, to: number, outside: boolean, project
     COALESCE(MAX((r.flags & ?) != 0),0) AS estimated FROM usage_raw r LEFT JOIN thread_cov c ON c.thread_id=r.thread_id
     WHERE r.ts>=? AND r.ts<? ${outside ? '' : "AND r.project_id != '~outside'"} ${projectId === undefined ? '' : 'AND r.project_id=?'}`).get(RECOVERED, ESTIMATED, from, to, ...(projectId === undefined ? [] : [projectId])) as { partial: number; estimated: number };
 }
-export type SummaryOptions = { range: Range; by: 'provider' | 'model'; now: number; overrides: Overrides; referenceModel: string; includeOutsideBb: boolean; projectId?: string };
+export type SummaryOptions = { range: Range; by: 'provider' | 'model'; now: number; overrides: Overrides; referenceModel: string; includeOutsideBb: boolean; projectId?: string; compactions?: boolean };
 export function summary(db: Database, o: SummaryOptions) {
   const { from, to, previousFrom, previousTo, starts } = rangeBounds(o.range, o.now);
   const filter = `${o.includeOutsideBb ? '' : "AND project_id != '~outside'"} ${o.projectId === undefined ? '' : 'AND project_id=?'}`;
@@ -124,8 +124,8 @@ export function summary(db: Database, o: SummaryOptions) {
   const localRows = rows.filter(r => r.provider === 'local-models');
   const local = combine(localRows.map(r => ({ ...r, provider: '', model: o.referenceModel, tier: 'standard' })), o.overrides);
   const denominator = totals.tokens.freshIn + totals.tokens.cacheRead + totals.tokens.cacheWrite;
-  const savings = compactionsInRange(db, o.range, o.overrides, o.now, o.projectId).items.map(i => i.saving);
-  const compactionSavings = sumSavings(savings);
+  const compactions = compactionsInRange(db, o.range, o.overrides, o.now, o.projectId).items;
+  const compactionSavings = sumSavings(compactions.map(i => i.saving));
   const threadRows = db.prepare(`SELECT thread_id,provider,model,tier,band,${sums} FROM usage_hourly
     WHERE hour>=? AND hour<=? AND thread_id!='' ${filter} GROUP BY thread_id,provider,model,tier,band`).all(from,to,...params) as (Group & { thread_id: string })[];
   const threadSpend = new Map<string, Cost>();
@@ -163,7 +163,7 @@ export function summary(db: Database, o: SummaryOptions) {
     perCallUsd: calls && totals.usd !== null ? totals.usd/calls : null, cacheHitRate: denominator ? totals.tokens.cacheRead/denominator : null,
     estimated: totals.estimated, partial: totals.partial };
   return { range: o.range, from, to, buckets, totals, previous, kpis, mix: { rows: mixRows, reasoningTokens: rows.reduce((n,r) => n+r.reasoning,0) }, heatmap: { cells: heatCells, busiest }, cacheReadShare: denominator ? totals.tokens.cacheRead / denominator : null,
-    breakdown: [...breakdown.values()].map((b): typeof b & { members?: { model: string; cost: Cost; calls: number }[] } => b.key.startsWith('other:') && o.by === 'model' ? { ...b, members: [...members.entries()].filter(([id]) => id.startsWith(`${b.provider}\0`)).map(([,m]) => m).sort((a,b) => (b.cost.usd ?? -1)-(a.cost.usd ?? -1) || Object.values(b.cost.tokens).reduce((x,y)=>x+y,0)-Object.values(a.cost.tokens).reduce((x,y)=>x+y,0) || a.model.localeCompare(b.model)) } : b).sort((a,b) => (b.cost.usd ?? 0)-(a.cost.usd ?? 0)), compactionSavings,
+    breakdown: [...breakdown.values()].map((b): typeof b & { members?: { model: string; cost: Cost; calls: number }[] } => b.key.startsWith('other:') && o.by === 'model' ? { ...b, members: [...members.entries()].filter(([id]) => id.startsWith(`${b.provider}\0`)).map(([,m]) => m).sort((a,b) => (b.cost.usd ?? -1)-(a.cost.usd ?? -1) || Object.values(b.cost.tokens).reduce((x,y)=>x+y,0)-Object.values(a.cost.tokens).reduce((x,y)=>x+y,0) || a.model.localeCompare(b.model)) } : b).sort((a,b) => (b.cost.usd ?? 0)-(a.cost.usd ?? 0)), compactionSavings, ...(o.compactions ? { compactions } : {}),
     localSavings: { usd: local.usd, tokens: Object.values(local.tokens).reduce((a,b) => a+b,0), partial: local.partial, excludesOwnCost: false, referenceModel: o.referenceModel } };
 }
 
@@ -366,14 +366,26 @@ export function topThreads(db: Database, range: Range, offset: number, limit: nu
   return { items, hasMore: costs.size>offset+limit };
 }
 export function prices(overrides: Overrides = {}) { return { version: PRICE_TABLE_VERSION, entries: listPrices(overrides) }; }
+// Every value `usage_raw.source` can hold, so source checks need not read that table.
+const SOURCE_IDS: SourceId[] = ['claude-file','codex-file','local-log','agy-log','bb-events'];
+export function backfillProgress(db: Database) {
+  const saved = db.prepare("SELECT value FROM cursor WHERE name='backfill-progress'").get() as {value:string}|undefined;
+  return saved ? JSON.parse(saved.value) as {processedThreads:number;totalThreads:number;done:boolean;startedAt:number|null} : {processedThreads:0,totalThreads:0,done:false,startedAt:null};
+}
+/** A source's `source_status` row wins; without one its threads' state stands in. */
+function sourceHealth(db: Database) {
+  const states = db.prepare('SELECT source,MAX(state) AS state FROM thread_source GROUP BY source').all() as { source: string; state: string }[];
+  const health = db.prepare('SELECT source,last_ingest_at,last_error,state FROM source_status').all() as { source: string; last_ingest_at: number | null; last_error: string | null; state: string }[];
+  return (id: string) => {
+    const h = health.find(h => h.source === id);
+    return { lastIngestAt: h?.last_ingest_at, lastError: h?.last_error ?? null, state: h?.state ?? states.find(t => t.source===id)?.state };
+  };
+}
 export function status(db: Database) {
   const sources = db.prepare(`SELECT source AS id,MAX(ts) AS lastIngestAt,COUNT(*) AS rows FROM usage_raw GROUP BY source`).all() as { id: string; lastIngestAt: number | null; rows: number }[];
-  const states = db.prepare('SELECT source,MAX(state) AS state FROM thread_source GROUP BY source').all() as { source: string; state: string }[];
-  for (const id of ['claude-file','codex-file','local-log','agy-log','bb-events']) if (!sources.some(s => s.id===id)) sources.push({ id,lastIngestAt: null,rows: 0 });
-  const health = db.prepare('SELECT source,last_ingest_at,last_error,state FROM source_status').all() as { source: string; last_ingest_at: number | null; last_error: string | null; state: string }[];
-  const saved = db.prepare("SELECT value FROM cursor WHERE name='backfill-progress'").get() as {value:string}|undefined;
-  const backfill = saved ? JSON.parse(saved.value) as {processedThreads:number;totalThreads:number;done:boolean;startedAt:number|null} : {processedThreads:0,totalThreads:0,done:false,startedAt:null};
-  return { backfill, sources: sources.map(s => { const h = health.find(h => h.source === s.id); return { ...s, lastIngestAt: h?.last_ingest_at ?? s.lastIngestAt, lastError: h?.last_error ?? null, state: h?.state ?? states.find(t => t.source===s.id)?.state ?? (s.rows ? 'ok' : 'no-data') }; }),
+  for (const id of SOURCE_IDS) if (!sources.some(s => s.id===id)) sources.push({ id,lastIngestAt: null,rows: 0 });
+  const health = sourceHealth(db);
+  return { backfill: backfillProgress(db), sources: sources.map(s => { const h = health(s.id); return { ...s, lastIngestAt: h.lastIngestAt ?? s.lastIngestAt, lastError: h.lastError, state: h.state ?? (s.rows ? 'ok' : 'no-data') }; }),
     degradedThreads: (db.prepare("SELECT COUNT(*) AS n FROM thread_source WHERE state='degraded'").get() as { n: number }).n, disk: diskStats(db) };
 }
 
@@ -419,8 +431,9 @@ export async function deliveryUsage(db: Database, projectId: string, sessions: M
       await new Promise<void>(resolve=>setImmediate(resolve));
     }
   }
-  const health = status(db);
-  const reasons = [!health.backfill.done ? 'backfill_incomplete' : '', health.sources.some(s => s.state === 'error' || s.state === 'degraded') ? 'ingestion_incomplete' : '', o.priceOverridesError ? 'price_overrides_invalid' : ''].filter(Boolean);
+  const health = sourceHealth(db);
+  const failed = SOURCE_IDS.some(id => { const { state } = health(id); return state === 'error' || state === 'degraded'; });
+  const reasons = [!backfillProgress(db).done ? 'backfill_incomplete' : '', failed ? 'ingestion_incomplete' : '', o.priceOverridesError ? 'price_overrides_invalid' : ''].filter(Boolean);
   return { units, reasons };
 }
 

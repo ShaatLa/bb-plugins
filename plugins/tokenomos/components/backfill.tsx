@@ -2,18 +2,15 @@ import { experimental_useRpcQuery as useQuery } from "@get-bb/plugin-sdk/app";
 import { rpcContract } from "../contract";
 import { fmtInt } from "./format";
 import { useT } from "./i18n";
+import type { BackfillOutput } from "./types";
 
-/** Progress of the first-run history import; the server may omit it, and `usage` invalidation refreshes it. */
-export type Backfill = { processedThreads: number; totalThreads: number; done: boolean; startedAt?: number };
-
-/** True while the history import is still running, so money figures are incomplete. */
-export function useBackfilling(): Backfill | undefined {
-  const { data } = useQuery({ contract: rpcContract, method: "status", input: {} });
-  const backfill = (data as { backfill?: Backfill } | undefined)?.backfill;
-  return backfill && !backfill.done ? backfill : undefined;
+/** True while the history import is still running, so money figures are incomplete; `usage` invalidation refreshes it. */
+export function useBackfilling(): BackfillOutput | undefined {
+  const { data } = useQuery({ contract: rpcContract, method: "backfill", input: {} });
+  return data && !data.done ? data : undefined;
 }
 
-export function BackfillBanner({ backfill }: { backfill: Backfill | undefined }) {
+export function BackfillBanner({ backfill }: { backfill: BackfillOutput | undefined }) {
   const t = useT();
   if (!backfill) return null;
   return (

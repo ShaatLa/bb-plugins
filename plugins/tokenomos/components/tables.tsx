@@ -5,6 +5,7 @@ import { Button } from "./ui/button";
 import { Badge } from "./ui/badge";
 import { fmtCost, fmtInt, fmtSaving, fmtTokens, fmtWhen, providerName } from "./format";
 import { useT } from "./i18n";
+import type { CompactionItems } from "./types";
 import { Card, Muted, Section, SkeletonBlock, scope, useHeld } from "./shared";
 
 const num = "text-right tabular-nums";
@@ -72,17 +73,16 @@ function ThreadsBody({ range, project }: { range: Range; project?: string }) {
   );
 }
 
-export function Compactions({ range, project }: { range: Range; project?: string }) {
+/** `items` come with the period's summary, so the list and the overall saving are one calculation. */
+export function Compactions({ items, stale, loading }: { items?: CompactionItems; stale: boolean; loading: boolean }) {
   const { toThread } = useBbNavigate();
   const t = useT();
-  const query = useQuery({ contract: rpcContract, method: "compactions", input: { range, ...scope(project) } });
-  const { value: data, stale } = useHeld(query.data, `${range}/${project ?? ""}`);
   return (
-    <Section title={t("compactions.title")} collapseKey="compactions" action={data && data.items.length > 0 ? <CompactionTotal items={data.items} /> : null}>
-      {!data && query.isLoading ? <SkeletonBlock rows={2} /> : !data?.items.length ? <Card><Muted>{t("compactions.empty")}</Muted></Card> : (
+    <Section title={t("compactions.title")} collapseKey="compactions" action={items && items.length > 0 ? <CompactionTotal items={items} /> : null}>
+      {!items && loading ? <SkeletonBlock rows={2} /> : !items?.length ? <Card><Muted>{t("compactions.empty")}</Muted></Card> : (
         <Card className={stale ? "p-0 opacity-60" : "p-0"}>
           <ul className="divide-y divide-border">
-            {data.items.map((c) => {
+            {items.map((c) => {
               const net = fmtSaving(c.saving, t), none = !hasSaving(c.saving);
               return (
                 <li key={c.id}>

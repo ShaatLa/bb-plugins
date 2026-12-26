@@ -401,13 +401,13 @@ export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHan
     'costs.sum': async i => { const o = await options(); return 'spans' in i ? read.costSumSpans(db,i.spans,i.includeDescendants,{...o,breakdown:i.breakdown}) : read.costSum(db,i.threadIds,i.includeDescendants,o.overrides,i.breakdown); },
     summary: async i => read.summary(db,{ ...await options(), ...i }),
     topThreads: async i => { const o = await options(); return read.topThreads(db,i.range,i.offset,i.limit,o.overrides,o.now,i.projectId,await projectNames()); },
-    compactions: async i => { const o = await options(); return read.compactionsInRange(db,i.range,o.overrides,o.now,i.projectId); },
     projects: async () => {
       const names = await projectNames();
       const ids = db.prepare('SELECT DISTINCT project_id FROM usage_hourly ORDER BY project_id')
         .all() as { project_id: string }[];
       return { items: ids.map(p => ({ projectId: p.project_id, name: names.get(p.project_id) ?? p.project_id })) };
     },
+    backfill: async () => read.backfillProgress(db),
     status: async () => {
       const o = await options(), result = read.status(db);
       if (o.priceOverridesError) result.sources.push({ id: 'priceOverrides', lastIngestAt: null, rows: 0, lastError: o.priceOverridesError, state: 'error' });

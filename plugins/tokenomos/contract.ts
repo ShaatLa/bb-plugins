@@ -75,6 +75,12 @@ export type Cost = z.infer<typeof costSchema>;
 export const savingSchema = z.object({ usd: nullableNum, tokens: num, partial: z.boolean(), excludesOwnCost: z.boolean() });
 export type Saving = z.infer<typeof savingSchema>;
 
+export const backfillSchema = z.object({ processedThreads: count, totalThreads: count, done: z.boolean(), startedAt: nullableNum });
+export const compactionSchema = z.object({
+  id: z.string(), threadId: z.string(), title: z.string(), at: num, beforeTokens: num, afterTokens: num,
+  origin: z.enum(["bb", "idle-compact"]), saving: savingSchema,
+});
+
 export const ratesSchema = z.object({
   input: num.min(0), output: num.min(0), cacheRead: num.min(0), cacheWriteShort: num.min(0), cacheWriteLong: num.min(0),
 });
@@ -296,7 +302,8 @@ export const rpcContract = defineRpcContract({
   },
   summary: {
     tags,
-    input: z.object({ range: rangeSchema, by: z.enum(["provider", "model"]), projectId: z.string().optional() }),
+    // `compactions` adds the period's list, so the page shows it and `compactionSavings` from one read.
+    input: z.object({ range: rangeSchema, by: z.enum(["provider", "model"]), projectId: z.string().optional(), compactions: z.boolean().optional() }),
     output: z.object({
       range: rangeSchema, from: num, to: num,
       buckets: z.array(z.object({ start: num, series: z.record(z.string(), costSchema.extend({ calls: count })), localSavedUsd: num.optional() })),
@@ -318,6 +325,7 @@ export const rpcContract = defineRpcContract({
       cacheReadShare: nullableNum,
       breakdown: z.array(z.object({ key: z.string(), label: z.string(), provider: z.string(), cost: costSchema, calls: count, members: z.array(z.object({ model: z.string(), cost: costSchema, calls: count })).optional() })),
       compactionSavings: savingSchema,
+      compactions: z.array(compactionSchema).optional(),
       localSavings: savingSchema.extend({ referenceModel: z.string() }),
     }),
   },
@@ -326,21 +334,13 @@ export const rpcContract = defineRpcContract({
     input: z.object({ range: rangeSchema, offset: z.number().int().min(0), limit: z.number().int().min(1).max(50), projectId: z.string().optional() }),
     output: z.object({ items: z.array(topThreadItem), hasMore: z.boolean() }),
   },
-  compactions: {
-    tags,
-    input: z.object({ range: rangeSchema, projectId: z.string().optional() }),
-    output: z.object({
-      items: z.array(z.object({
-        id: z.string(), threadId: z.string(), title: z.string(), at: num, beforeTokens: num, afterTokens: num,
-        origin: z.enum(["bb", "idle-compact"]), saving: savingSchema,
-      })),
-    }),
-  },
   projects: {
     tags,
     input: z.object({}),
     output: z.object({ items: z.array(z.object({ projectId: z.string(), name: z.string() })) }),
   },
+  // The import banner alone: `status` also counts and groups whole tables.
+  backfill: { tags, input: z.object({}), output: backfillSchema },
   status: {
     tags,
     input: z.object({}),
@@ -349,7 +349,7 @@ export const rpcContract = defineRpcContract({
         id: z.string(), lastIngestAt: nullableNum, rows: count, lastError: z.string().nullable(), state: z.string(),
       })),
       loop: z.object({ p99Ms: num.nonnegative(), maxMs: num.nonnegative() }).optional(),
-      backfill: z.object({ processedThreads:count, totalThreads:count, done:z.boolean(), startedAt:nullableNum }),
+      backfill: backfillSchema,
       degradedThreads: count,
       disk: z.object({ bytes: num, pages: num, freePages: num, rows: z.record(z.string(), num) }),
     }),

@@ -25,7 +25,7 @@ const COUNTS = { day: 24, week: 7, month: 30, "3m": 13 } as const;
 const HOUR = 3_600_000;
 const STEP = { day: HOUR, week: 24 * HOUR, month: 24 * HOUR, "3m": 7 * 24 * HOUR } as const;
 
-type Input = { range: keyof typeof COUNTS; by: "provider" | "model" };
+type Input = { range: keyof typeof COUNTS; by: "provider" | "model"; projectId?: string };
 // Mon 09:00 is busy in calls, Sun 09:00 in dollars, Wed 14:00 in tokens; weekdays count from Monday = 0.
 const HEAT = [
   { weekday: 0, hour: 9, usd: 20, tokens: 1_000_000, calls: 50 },
@@ -59,6 +59,7 @@ function summary({ range, by }: Input, over: Record<string, unknown> = {}) {
     heatmap: { cells: HEAT, busiest: HEAT[1] },
     breakdown: keys.map((k) => ({ key: k, label: k === "claude-code" ? "Claude Code" : k, provider: k.startsWith("gpt") || k === "codex" ? "codex" : "claude-code", cost: cost(3), calls: 42 })),
     compactionSavings: { usd: 1.5, tokens: 340_000, partial: true, excludesOwnCost: true },
+    compactions: [compaction],
     localSavings: { usd: 0.8, tokens: 1_200_000, partial: false, excludesOwnCost: false, referenceModel: "claude-sonnet-4" },
     ...over,
   };
@@ -106,7 +107,6 @@ function handlers(over: Record<string, (input: any) => unknown> = {}): Record<st
   return {
     summary: (i: Input) => summary(i),
     topThreads: (i: { offset: number }) => (i.offset === 0 ? { items: Array.from({ length: 50 }, (_, n) => thread(`t${n}`)), hasMore: true } : { items: [thread("t-next")], hasMore: false }),
-    compactions: () => ({ items: [compaction] }),
     ...over,
   };
 }
@@ -344,7 +344,7 @@ describe.each(LANGS)("page (%s)", (lang) => {
     const { slot } = await open("week/model/p1", { projects: () => ({ items: [{ projectId: "p1", name: "Atlas" }, { projectId: "p2", name: "Borealis" }] }) });
     const trigger = await slot.findByRole("combobox", { name: x.projectLabel });
     await waitFor(() => expect(trigger.textContent).toBe("Atlas"));
-    await waitFor(() => expect(slot.inspection.rpcCalls.filter((c) => ["summary", "topThreads", "compactions"].includes(c.method)).every((c) => (c.input as { projectId?: string }).projectId === "p1")).toBe(true));
+    await waitFor(() => expect(slot.inspection.rpcCalls.filter((c) => ["summary", "topThreads"].includes(c.method)).every((c) => (c.input as { projectId?: string }).projectId === "p1")).toBe(true));
     const pick = async (name: string) => {
       fireEvent.keyDown(trigger, { key: "Enter" });
       fireEvent.keyDown(await within(document.body).findByRole("option", { name }), { key: "Enter" });
@@ -545,19 +545,83 @@ describe.each(LANGS)("page (%s)", (lang) => {
 
 describe.each(LANGS)("backfill banner (%s)", (lang) => {
   const banner = { en: "Loading history: 860 of 4,690 threads — numbers are incomplete", ru: "Загружается история: 860 из 4 690 тредов — цифры неполные" }[lang];
-  const status = (backfill?: object) => () => ({ sources: [], degradedThreads: 0, disk: { bytes: 1, pages: 1, freePages: 0, rows: {} }, ...(backfill ? { backfill } : {}) });
   const running = { processedThreads: 860, totalThreads: 4690, done: false, startedAt: 1 };
 
   it("shows progress and marks the KPI money with ~ while the import runs", async () => {
-    const { slot } = await page("week/provider", { status: status(running), summary: (i: Input) => summary(i, { kpis: kpis({ estimated: false }) }) }, lang);
+    const { slot } = await page("week/provider", { backfill: () => running, summary: (i: Input) => summary(i, { kpis: kpis({ estimated: false }) }) }, lang);
     expect(await slot.findByText(banner)).toBeTruthy();
     expect(await slot.findByText(L[lang].money)).toBeTruthy();
+    expect(slot.inspection.rpcCalls.map((c) => c.method)).not.toContain("status");
+  });
+
+  it("drops the banner once a usage refresh reports the import finished", async () => {
+    let done = false;
+    const { slot } = await page("week/provider", { backfill: () => ({ ...running, done }) }, lang);
+    expect(await slot.findByText(banner)).toBeTruthy();
+    done = true;
+    await slot.experimental_invalidateRpc(["usage"]);
+    await waitFor(() => expect(slot.queryByRole("status")).toBeNull());
   });
 
   it.each([["done", { ...running, done: true }], ["absent", undefined]])("hides the banner when the import is %s", async (_name, backfill) => {
-    const { slot } = await page("week/provider", { status: status(backfill), summary: (i: Input) => summary(i, { kpis: kpis({ estimated: false }) }) }, lang);
+    const { slot } = await page("week/provider", { ...(backfill ? { backfill: () => backfill } : {}), summary: (i: Input) => summary(i, { kpis: kpis({ estimated: false }) }) }, lang);
     expect(await slot.findByText(lang === "en" ? "$12.40" : "$12,40")).toBeTruthy();
     expect(slot.queryByRole("status")).toBeNull();
+  });
+});
+
+describe("expenses reads and the Unit economics section", () => {
+  it.each(["day", "week", "month", "3m"] as const)("stops the summary and import reads under Unit economics (%s) and refreshes them on return", async (range) => {
+    let processedThreads = 1;
+    const { app, slot } = await page(`${range}/model/p1`, {
+      backfill: () => ({ processedThreads, totalThreads: 9, done: false, startedAt: 1 }),
+      "delivery.projects": () => ({ projects: [] }),
+    });
+    const reads = (method: string) => slot.inspection.rpcCalls.filter((c) => c.method === method);
+    const counts = () => [reads("summary").length, reads("backfill").length];
+    const open = (name: string) => fireEvent.mouseDown(slot.getByRole("tab", { name }), { button: 0 });
+    await slot.findByText(/Loading history: 1 of 9 threads/);
+    expect(counts()).toEqual([1, 1]);
+    await slot.experimental_invalidateRpc(["usage"]);
+    await waitFor(() => expect(counts()).toEqual([2, 2]));
+
+    open("Unit economics");
+    await slot.experimental_invalidateRpc(["usage"]);
+    const next = range === "day" ? "week" : "day";
+    const Panel = app.navPanels[0]!.component;
+    slot.rerender(<Panel subPath={`${next}/model/p1`} />);
+    await slot.experimental_invalidateRpc(["usage"]);
+    expect(counts()).toEqual([2, 2]);
+
+    processedThreads = 7;
+    open("Expenses");
+    await slot.findByText(/Loading history: 7 of 9 threads/);
+    expect(counts()).toEqual([3, 3]);
+    expect(reads("summary").at(-1)!.input).toEqual({ range: next, by: "model", projectId: "p1", compactions: true });
+    await slot.experimental_invalidateRpc(["usage"]);
+    await waitFor(() => expect(counts()).toEqual([4, 4]));
+  });
+});
+
+describe("compaction list and total", () => {
+  const saving = (usd: number | null, partial = false) => ({ usd, tokens: 1000, partial, excludesOwnCost: false });
+  const of = (projectId?: string) => projectId === "p2"
+    ? [{ ...compaction, id: "z", title: "Other project", saving: saving(3) }]
+    : [{ ...compaction, id: "b", title: "Newest", saving: saving(1.25) }, { ...compaction, id: "a", title: "Unpriced", saving: saving(null, true) }, { ...compaction, id: "c", title: "Oldest", saving: saving(0.75, true) }];
+
+  it("follows the summary of the chosen project: order, total and the incomplete marks", async () => {
+    const { app, slot } = await page("week/provider/p1", { summary: (i: Input) => summary(i, { compactions: of(i.projectId) }) });
+    const header = await slot.findByText(/3 compactions/);
+    expect(norm(header)).toContain("saved ~$2.00*");
+    expect(norm(header)).toContain("1 without data");
+    const rows = () => slot.getAllByRole("button", { name: /Newest|Unpriced|Oldest|Other project/ }).map((b) => norm(b));
+    expect(rows()).toEqual([expect.stringContaining("Newest"), expect.stringContaining("Unpriced"), expect.stringContaining("Oldest")]);
+    expect(rows()[1]).toContain("partial");
+    expect(rows()[0]).not.toContain("partial");
+    const Panel = app.navPanels[0]!.component;
+    slot.rerender(<Panel subPath="week/provider/p2" />);
+    await waitFor(() => expect(norm(slot.getByText(/1 compaction/))).toContain("saved ~$3.00"));
+    expect(rows()).toEqual([expect.stringContaining("Other project")]);
   });
 });
 
@@ -868,7 +932,7 @@ describe("collapsible sections and compaction total", () => {
       { ...compaction, id: "b", saving: { usd: 0.75, tokens: 1, partial: false, excludesOwnCost: false } },
       { ...compaction, id: "c", saving: { usd: null, tokens: 0, partial: true, excludesOwnCost: true } },
     ];
-    const { slot } = await page("week/provider", { compactions: () => ({ items }) });
+    const { slot } = await page("week/provider", { summary: (i: Input) => summary(i, { compactions: items }) });
     const header = await slot.findByText(/3 compactions/);
     expect(norm(header)).toContain("saved ~$2.00");
     expect(norm(header)).toContain("1 without data");
@@ -1446,7 +1510,8 @@ describe("loading skeleton", () => {
   it("repeats the tiles and the chart of Expenses", async () => {
     const data = gated(() => summary({ range: "week", by: "provider" }));
     const { slot } = await page("week/provider", { summary: data.handler });
-    const skeleton = (await slot.findByTestId("skeleton"));
+    // The compaction block waits on the same summary and shows its own placeholder below.
+    const skeleton = (await slot.findAllByTestId("skeleton"))[0]!;
     const before = layout(skeleton), tiles = skeleton.querySelector(".grid")!.children.length;
     // Token mix and Activity stand below Limits, each in its own card.
     const lower = slot.getByTestId("skeleton-lower");

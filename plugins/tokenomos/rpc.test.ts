@@ -17,7 +17,7 @@ describe('RPC and CLI', () => {
   it('registers all contract methods, validates writes and rereads settings', async () => {
     const { harness,settings }=setup();
     try {
-      for (const [method,input] of Object.entries({ 'costs.threads':{ threadIds:['missing'],includeDescendants:true }, 'costs.sum':{ threadIds:['missing'],includeDescendants:true },summary:{ range:'week',by:'provider' },topThreads:{ range:'week',offset:0,limit:50 },compactions:{ range:'week' },status:{},prices:{},prune:{} })) await expect(harness.behavior.callRpc(method,input)).resolves.toBeDefined();
+      for (const [method,input] of Object.entries({ 'costs.threads':{ threadIds:['missing'],includeDescendants:true }, 'costs.sum':{ threadIds:['missing'],includeDescendants:true },summary:{ range:'week',by:'provider' },topThreads:{ range:'week',offset:0,limit:50 },backfill:{},status:{},prices:{},prune:{} })) await expect(harness.behavior.callRpc(method,input)).resolves.toBeDefined();
       await expect(harness.behavior.callRpc('costs.sum',{ spans:[{ threadId:'missing',from:0,to:null }],includeDescendants:true })).resolves.toMatchObject({ threadCount:0,cost:{ partial:true } });
       await expect(harness.behavior.callRpc('costs.sum',{ spans:[{ threadId:'x',from:5,to:1 }],includeDescendants:false })).rejects.toThrow();
       // Other plugins get the public methods only; the refusal names them.
@@ -41,7 +41,7 @@ describe('RPC and CLI', () => {
     try {
       for (const priceOverrides of ['not json','{"claude-sonnet-5-5":{"input":-1}}']) {
         await settings.experimental_set({ priceOverrides });
-        for (const [method,input] of Object.entries({ 'costs.threads':{ threadIds:['missing'],includeDescendants:true }, 'costs.sum':{ threadIds:['missing'],includeDescendants:true },summary:{ range:'day',by:'provider' },topThreads:{ range:'day',offset:0,limit:50 },compactions:{ range:'day' },prices:{},prune:{} })) await expect(harness.behavior.callRpc(method,input)).resolves.toBeDefined();
+        for (const [method,input] of Object.entries({ 'costs.threads':{ threadIds:['missing'],includeDescendants:true }, 'costs.sum':{ threadIds:['missing'],includeDescendants:true },summary:{ range:'day',by:'provider' },topThreads:{ range:'day',offset:0,limit:50 },backfill:{},prices:{},prune:{} })) await expect(harness.behavior.callRpc(method,input)).resolves.toBeDefined();
         const status=await harness.behavior.callRpc('status',{}) as { sources:{ id:string;lastError:string|null;state:string }[] };
         expect(status.sources.find(s => s.id==='priceOverrides')).toMatchObject({ state:'error',lastError:expect.stringContaining('Invalid priceOverrides:') });
         const prices=await harness.behavior.callRpc('prices',{}) as { entries:{ model:string;rates:{input:number};overridden:boolean }[] };
@@ -180,6 +180,17 @@ describe('RPC and CLI', () => {
       expect(text).toMatch(/and \d+ more models/);
     } finally { await harness.lifecycle.dispose(); }
   });
+  it('serves the import progress alone, while status and the CLI keep the database size and sources', async () => {
+    const { harness,db }=setup();
+    try {
+      db.prepare("INSERT INTO cursor VALUES ('backfill-progress',?)").run(JSON.stringify({ processedThreads:2,totalThreads:5,done:false,startedAt:1 }));
+      await expect(harness.behavior.callRpc('backfill',{})).resolves.toEqual({ processedThreads:2,totalThreads:5,done:false,startedAt:1 });
+      await expect(harness.behavior.callRpc('status',{})).resolves.toMatchObject({ backfill:{ processedThreads:2 },disk:{ rows:{ usage_raw:0 } },sources:expect.arrayContaining([expect.objectContaining({ id:'agy-log',state:'no-data' })]) });
+      expect((await harness.behavior.runCli(['status'])).stdout).toContain('Disk:');
+      const summary=JSON.parse((await harness.behavior.runCli(['summary','--json'])).stdout);
+      expect(summary.providers).not.toHaveProperty('compactions');
+    } finally { await harness.lifecycle.dispose(); }
+  });
   it('runs status and summary with JSON and bounded text output', async () => {
     const { harness }=setup();
     try {
@@ -212,10 +223,10 @@ it('lists all usage projects, resolves names, and coalesces the five-minute name
     db.exec("DELETE FROM usage_hourly WHERE project_id LIKE '~%'");
     expect((await harness.behavior.callRpc('projects',{}) as {items:{projectId:string}[]}).items.map(p=>p.projectId)).toEqual(['expired','p','unknown']);
     // Verify optional filters survive the validated RPC boundary.
-    for(const method of ['summary','topThreads','compactions']) {
-      const input=method==='summary' ? {range:'day',by:'provider',projectId:'none'} : method==='topThreads' ? {range:'day',offset:0,limit:50,projectId:'none'} : {range:'day',projectId:'none'};
+    for(const method of ['summary','topThreads']) {
+      const input=method==='summary' ? {range:'day',by:'provider',projectId:'none',compactions:true} : {range:'day',offset:0,limit:50,projectId:'none'};
       const value=await harness.behavior.callRpc(method,input);
-      expect(value).toMatchObject(method==='summary' ? {kpis:{calls:0}} : {items:[]});
+      expect(value).toMatchObject(method==='summary' ? {kpis:{calls:0},compactions:[]} : {items:[]});
     }
   } finally {vi.useRealTimers(); await harness.lifecycle.dispose();}
 });

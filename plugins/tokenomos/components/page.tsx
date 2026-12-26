@@ -50,10 +50,51 @@ function ProjectSelect({ value, onChange }: { value?: string; onChange: (project
   );
 }
 
+/** The expenses section. Its usage queries are here, so they run only while it is on screen. */
+function Expenses({ range, by, project, metric }: { range: Range; by: By; project?: string; metric: Metric }) {
+  const t = useT();
+  const backfill = useBackfilling();
+  const query = useQuery({ contract: rpcContract, method: "summary", input: { range, by, compactions: true, ...scope(project) } });
+  // Reads keep old data during refresh; a range switch dims the held page instead of showing skeletons.
+  const { value: summary, stale, key } = useHeld(query.data, `${range}/${by}/${project ?? ""}`);
+  return (
+    <>
+      {!summary ? (query.error ? <Card><Muted>{t("loadError")}</Muted></Card> : (
+        <div className="space-y-4" aria-busy="true" data-testid="skeleton">
+          <KpisSkeleton />
+          <UsageChartSkeleton />
+        </div>
+      )) : (
+        <div className={stale ? "space-y-4 opacity-60 transition-opacity" : "space-y-4 transition-opacity"}>
+          <Kpis summary={summary} incomplete={!!backfill} />
+          <UsageChart summary={summary} by={key.split("/")[1] === "model" ? "model" : "provider"} metric={metric} stale={false} />
+        </div>
+      )}
+      {/* Limits matter more than the token mix and hours, and do not depend on the range, so they sit between. */}
+      <Limits />
+      {summary ? (
+        <div className={`${PAIR} transition-opacity${stale ? " opacity-60" : ""}`}>
+          <TokenMix summary={summary} />
+          <ActivityHeatmap summary={summary} metric={metric} range={summary.range} />
+        </div>
+      ) : !query.error && (
+        <div className={PAIR} aria-busy="true" data-testid="skeleton-lower">
+          <TokenMixSkeleton />
+          <ActivityHeatmapSkeleton range={range} />
+        </div>
+      )}
+      <Watchlist />
+      <Threads range={range} project={project} />
+      {/* A failed read is not an empty list. */}
+      {(summary || !query.error) && <Compactions items={summary?.compactions} stale={stale} loading={query.isLoading} />}
+      <BackfillBanner backfill={backfill} />
+    </>
+  );
+}
+
 export function TokenomosPage({ subPath }: { subPath: string }) {
   const nav = useBbNavigate();
   const t = useT();
-  const backfill = useBackfilling();
   const [section, setSection] = useState("expenses");
   const [tracker, setTracker] = useState("__all__");
   // The metric is remembered in this browser too.
@@ -66,9 +107,6 @@ export function TokenomosPage({ subPath }: { subPath: string }) {
     remember(RANGE_KEY, r);
     nav.toPluginPanel("tokenomos", { subPath: toSubPath(r, b, p), replace: true });
   };
-  const query = useQuery({ contract: rpcContract, method: "summary", input: { range, by, ...scope(project) } });
-  // Reads keep old data during refresh; a range switch dims the held page instead of showing skeletons.
-  const { value: summary, stale, key } = useHeld(query.data, `${range}/${by}/${project ?? ""}`);
   return (
     <div className="h-full overflow-y-auto p-4 md:p-5">
       <div className="mx-auto w-full max-w-6xl space-y-4">
@@ -95,36 +133,7 @@ export function TokenomosPage({ subPath }: { subPath: string }) {
             </a>
           </Button>
         </div>
-        {section === "unit" ? <UnitEconomics range={range} project={tracker} /> : <>
-        {!summary ? (query.error ? <Card><Muted>{t("loadError")}</Muted></Card> : (
-          <div className="space-y-4" aria-busy="true" data-testid="skeleton">
-            <KpisSkeleton />
-            <UsageChartSkeleton />
-          </div>
-        )) : (
-          <div className={stale ? "space-y-4 opacity-60 transition-opacity" : "space-y-4 transition-opacity"}>
-            <Kpis summary={summary} incomplete={!!backfill} />
-            <UsageChart summary={summary} by={key.split("/")[1] === "model" ? "model" : "provider"} metric={metric} stale={false} />
-          </div>
-        )}
-        {/* Limits matter more than the token mix and hours, and do not depend on the range, so they sit between. */}
-        <Limits />
-        {summary ? (
-          <div className={`${PAIR} transition-opacity${stale ? " opacity-60" : ""}`}>
-            <TokenMix summary={summary} />
-            <ActivityHeatmap summary={summary} metric={metric} range={summary.range} />
-          </div>
-        ) : !query.error && (
-          <div className={PAIR} aria-busy="true" data-testid="skeleton-lower">
-            <TokenMixSkeleton />
-            <ActivityHeatmapSkeleton range={range} />
-          </div>
-        )}
-        <Watchlist />
-        <Threads range={range} project={project} />
-        <Compactions range={range} project={project} />
-        <BackfillBanner backfill={backfill} />
-        </>}
+        {section === "unit" ? <UnitEconomics range={range} project={tracker} /> : <Expenses range={range} by={by} project={project} metric={metric} />}
       </div>
     </div>
   );

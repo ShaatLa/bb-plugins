@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { MIGRATIONS } from './schema.js';
 import { fixture } from './fixture.js';
-import { rangeBounds, shiftWindow, summary, threadCosts, costSum, costSumSpans, compactionEstimate, compactionsInRange, topThreads, type Effect } from './read.js';
+import { rangeBounds, shiftWindow, summary, threadCosts, costSum, costSumSpans, compactionEstimate, compactionsInRange, topThreads, backfillProgress, deliveryUsage, status, type Effect } from './read.js';
 import { createStore } from './write.js';
 import { RECOVERED, ESTIMATED, type UsageRow } from '../contract.js';
 
@@ -308,4 +308,83 @@ it('prices mix by model, tier and long-context band and picks the most-called mo
   for(const [i,usd] of [[0,0.0018],[1,0.001105],[2,0.000045],[3,0.00035]] as const) expect(s.mix.rows[i].usd).toBeCloseTo(usd,10);
   expect(topThreads(db,'week',0,50,overrides,now).items[0]).toMatchObject({model:'gpt-6.1-sol',calls:3,tokens:555});
   expect(s.mix.rows.reduce((n,r)=>n+(r.usd??0),0)).toBeCloseTo(s.totals.usd!,10);
+});
+
+// Statements run by `read`, with the rows each returned.
+function trace<T>(read: () => T) {
+  const prepare=db.prepare.bind(db), seen: { sql: string; rows: number }[]=[];
+  const spy=vi.spyOn(db,'prepare').mockImplementation(((sql: string) => {
+    const statement=prepare(sql);
+    for (const method of ['all','get'] as const) {
+      const run=statement[method].bind(statement);
+      statement[method]=((...args: unknown[]) => { const out=run(...args); seen.push({ sql: sql.replace(/\s+/g,' '),rows: Array.isArray(out) ? out.length : Number(out!==undefined) }); return out; }) as never;
+    }
+    return statement;
+  }) as typeof db.prepare);
+  try { return { value: read(),seen }; } finally { spy.mockRestore(); }
+}
+const progress = (done: boolean,processedThreads=3) => db.prepare("INSERT OR REPLACE INTO cursor VALUES ('backfill-progress',?)").run(JSON.stringify({ processedThreads,totalThreads: 9,done,startedAt: 1 }));
+it('reads the import progress with one point read, whether absent, running or finished',()=>{
+  expect(backfillProgress(db)).toEqual({ processedThreads: 0,totalThreads: 0,done: false,startedAt: null });
+  progress(false);
+  const running=trace(() => backfillProgress(db));
+  expect(running.value).toEqual({ processedThreads: 3,totalThreads: 9,done: false,startedAt: 1 });
+  expect(running.seen.map(q => q.sql)).toEqual(["SELECT value FROM cursor WHERE name='backfill-progress'"]);
+  progress(true,9);
+  expect(backfillProgress(db)).toMatchObject({ processedThreads: 9,done: true });
+});
+it('derives delivery completeness from the progress and source states alone',async()=>{
+  createStore(db).applyRows([row('a')]);
+  const reasons=async(priceOverridesError?: string) => (await deliveryUsage(db,'p',new Map(),now-2*HOUR,now,{ now,rawRetentionDays: 30,overrides,priceOverridesError })).reasons;
+  expect(await reasons()).toEqual(['backfill_incomplete']);
+  progress(false); expect(await reasons()).toEqual(['backfill_incomplete']);
+  progress(true); expect(await reasons()).toEqual([]);
+  expect(await reasons('Invalid priceOverrides')).toEqual(['price_overrides_invalid']);
+  const source=(id: string,state: string) => db.prepare('INSERT OR REPLACE INTO source_status(source,state) VALUES (?,?)').run(id,state);
+  // Services that are not usage sources never counted.
+  source('compactions','error'); source('scheduler','error'); expect(await reasons()).toEqual([]);
+  // Without a source_status row the threads' state stands in; a row wins over it.
+  db.prepare("INSERT INTO thread_source(thread_id,source,state) VALUES ('a','claude-file','degraded')").run();
+  expect(await reasons()).toEqual(['ingestion_incomplete']);
+  source('claude-file','ok'); expect(await reasons()).toEqual([]);
+  source('agy-log','error'); expect(await reasons()).toEqual(['ingestion_incomplete']);
+  expect(status(db).sources.find(s => s.id==='agy-log')?.state).toBe('error');
+  source('agy-log','degraded'); expect(await reasons()).toEqual(['ingestion_incomplete']);
+  source('agy-log','partial'); expect(await reasons()).toEqual([]);
+  const statements: string[]=[];
+  const prepare=db.prepare.bind(db);
+  const spy=vi.spyOn(db,'prepare').mockImplementation(((sql: string) => { statements.push(sql.replace(/\s+/g,' ')); return prepare(sql); }) as typeof db.prepare);
+  await reasons(); spy.mockRestore();
+  expect(statements.filter(sql => /COUNT\(|GROUP BY source FROM usage_raw|FROM usage_raw GROUP BY/.test(sql))).toEqual([]);
+  // The two usage pages and three diagnostic reads.
+  expect(statements).toHaveLength(5);
+});
+it('returns the list behind the overall saving from one read of events and effects',()=>{
+  note('p1'); note('p2'); db.exec("UPDATE threads SET project_id=id");
+  const event=db.prepare('INSERT INTO compactions(id,thread_id,at,before_tokens,after_tokens,before_known,after_known,own_cost_known) VALUES (?,?,?,1000,200,1,1,1)');
+  const effect=db.prepare('INSERT INTO compaction_effect(compaction_id,model,calls_hit) VALUES (?,?,1)');
+  event.run('old','p1',now-2*HOUR); event.run('new','p1',now-HOUR); event.run('other','p2',now-HOUR); event.run('outside','p1',now-9*24*HOUR);
+  effect.run('old','claude-sonnet-5-5'); effect.run('other','claude-sonnet-5-5');
+  const read=(projectId?: string,prices=overrides) => summary(db,{ ...opts,overrides: prices,compactions: true,...(projectId ? { projectId } : {}) });
+  const first=trace(() => read('p1'));
+  const list=compactionsInRange(db,'week',overrides,now,'p1').items;
+  expect(first.value.compactions).toEqual(list);
+  expect(list.map(i => i.id)).toEqual(['new','old']);
+  const rows=(table: RegExp) => first.seen.filter(q => table.test(q.sql)).map(q => q.rows);
+  expect(rows(/^SELECT c\.\*/)).toEqual([2]);
+  expect(rows(/^SELECT e\.\* FROM compaction_effect/)).toEqual([1]);
+  expect(first.value.compactionSavings).toEqual({ usd: list.reduce((n,i) => n+(i.saving.usd ?? 0),0),tokens: 800,partial: false,excludesOwnCost: false });
+  // A late effect and new prices show on the next read; an unpriced model leaves the total incomplete.
+  effect.run('new','example-unknown-model');
+  const late=read('p1');
+  expect(late.compactions![0]!.saving).toMatchObject({ usd: null,tokens: 800,partial: true });
+  expect(late.compactionSavings).toMatchObject({ tokens: 1600,partial: true });
+  const dearer={ 'claude-sonnet-5-5': { ...overrides['claude-sonnet-5-5'],cacheRead: 0.2 } };
+  expect(read('p1',dearer).compactionSavings.usd).toBeCloseTo(first.value.compactionSavings.usd!*2);
+  expect(read('p2').compactions!.map(i => i.id)).toEqual(['other']);
+  expect(read().compactions).toHaveLength(3);
+  // The CLI asks for no list and gets the same total.
+  const plain=summary(db,{ ...opts,projectId: 'p1' });
+  expect(plain).not.toHaveProperty('compactions');
+  expect(plain.compactionSavings).toEqual(late.compactionSavings);
 });
