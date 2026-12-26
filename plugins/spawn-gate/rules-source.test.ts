@@ -32,7 +32,7 @@ function makeClone(root = "Root marker A. See [more](docs/more.md).\n", skills: 
 
 const sourceKeys: Record<string, string> = { clonePath: "sourceClonePath", branch: "sourceBranch", rootFile: "sourceRootFile", skillsDir: "sourceSkillsDir", enabled: "sourceEnabled", allowSync: "sourceAllowSync" };
 
-/** Spawn Gate with its own source, driven through the field names of Project Instructions. */
+/** Spawn Gate with its own source, driven through short field names. */
 async function setup(probes?: Probes, limits?: Partial<Limits>, graceMs?: number) {
   const linkedDir = join(tmp(), "linked-skills");
   let clock = Date.now();
@@ -74,10 +74,9 @@ async function setup(probes?: Probes, limits?: Partial<Limits>, graceMs?: number
   };
 }
 
-// Project Instructions answers this same folder with these same strings, apart from the plugin's own skill.
-it("gives a folder with every skip reason the root text, skills and reasons of Project Instructions", async () => {
+it("gives a folder with every skip reason its root text, skills and reasons", async () => {
   const h = await setup(undefined, undefined, 1000);
-  const clone = makeClone("Project rules fixture.\n", ["good", "project-instructions", "recent"]), other = makeClone("r");
+  const clone = makeClone("Project rules fixture.\n", ["good", "recent"]), other = makeClone("r");
   writeSkill(clone, "broken", fm("broken", null));
   await h.configure("proj_example", { clonePath: clone });
   await h.configure("proj_other", { clonePath: other });
@@ -94,7 +93,6 @@ it("gives a folder with every skip reason the root text, skills and reasons of P
   expect(report.source).toEqual({ ok: true, rootPath, rootLength: 23, cap: ROOT_CAP, branch: "main" });
   expect(report.skills).toEqual({ selectable: ["good"], moreSkipped: 0, skipped: [
     { name: "broken", reason: "invalid: description is missing or over 1,024 characters" },
-    { name: "project-instructions", reason: "reserved for the plugin's own skill" },
     { name: "recent", reason: "changed 0 s ago, waits 1 s" },
     { name: "shared", reason: "also a skill of another enabled project (proj_other)" },
     { name: "unlinked", reason: "not linked yet" },
@@ -1647,41 +1645,17 @@ it("saves the gate switch and the admission lifetime when a skill clash appears 
   await h.set("proj_example", "rootFile", "");
 });
 
-const fromProjectInstructions = {
-  projectId: "proj_example", configured: true, enabled: true, clonePath: "/example/process", branch: "main",
-  head: "a".repeat(40), originHead: "a".repeat(40), state: "fresh" as const, reason: null, fetchedAt: 1, synced: null,
-};
-function fakeProjectInstructions(h: Awaited<ReturnType<typeof setup>>) {
-  const calls: { pluginId: string; method: string; input: unknown }[] = [];
-  h.host.harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "project-instructions", enabled: true }] }));
-  h.host.harness.sdk.stub("plugins.callRpc", async ({ pluginId, method, input }: { pluginId: string; method: string; input: unknown }) => {
-    calls.push({ pluginId, method, input });
-    return method === "status.detail" ? { enabled: true } : fromProjectInstructions;
-  });
-  return calls;
-}
-
-it("passes source.get through to Project Instructions while the own source is off", async () => {
-  const h = await setup(), calls = fakeProjectInstructions(h);
-  expect(await h.rpc("source.get", { projectId: "proj_example" })).toEqual(fromProjectInstructions);
-  expect(await h.rpc("source.get", { projectId: "proj_example", sync: true })).toEqual(fromProjectInstructions);
-  expect(calls).toEqual([
-    { pluginId: "project-instructions", method: "source.get", input: { projectId: "proj_example" } },
-    { pluginId: "project-instructions", method: "source.get", input: { projectId: "proj_example", sync: true } },
-  ]);
-  expect(await h.rpc("source.detail", { projectId: "proj_example" })).toEqual({
-    supplier: "project-instructions", detail: null,
-    roles: { enabled: false, gateEnabled: false, catalogAvailable: false, catalog: [], files: [] },
-  });
-  h.host.harness.sdk.stub("plugins.list", async () => ({ plugins: [] }));
+it("answers not_configured while the own source is off, and names no supplier", async () => {
+  const h = await setup();
+  expect(await h.rpc("source.get", { projectId: "proj_example" })).toMatchObject({ state: "not_configured", enabled: false });
   expect(await h.rpc("source.detail", { projectId: "proj_example" })).toEqual({
     supplier: "none", detail: null,
     roles: { enabled: false, gateEnabled: false, catalogAvailable: false, catalog: [], files: [] },
   });
 });
 
-it("launches from the own source without asking Project Instructions, and refuses a stale one", async () => {
-  const h = await setup(), o = makeOrigin(), calls = fakeProjectInstructions(h);
+it("launches from the own source, and refuses a stale one", async () => {
+  const h = await setup(), o = makeOrigin();
   h.host.harness.sdk.stub("threads.get", async () => makeThreadResponse({ projectId: "proj_example" }));
   await h.configure("proj_example", { clonePath: o.clone, rootFile: "a.txt" });
   await gate(h, "instructionFile", "a.txt");
@@ -1700,5 +1674,4 @@ it("launches from the own source without asking Project Instructions, and refuse
   const synced = await h.host.harness.behavior.runCli(["source", "--project", "proj_example", "--sync"]);
   expect(synced.stdout).toContain(`Synced: ${tip} -> ${git(o.origin, "rev-parse", "main")}`);
   expect((await mint()).token).toEqual(expect.any(String));
-  expect(calls).toEqual([]);
 }, 20_000);

@@ -1,4 +1,4 @@
-import { dirname, join, posix } from "node:path";
+import { join, posix } from "node:path";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { readBuilderConfig } from "./builder-config";
@@ -35,15 +35,6 @@ export const previewContract = defineRpcContract({
   },
 });
 
-const provider = "project-instructions";
-const rootStatus = z.object({
-  enabled: z.boolean(),
-  source: z.discriminatedUnion("ok", [
-    z.object({ ok: z.literal(true), rootPath: z.string(), branch: z.string() }),
-    z.object({ ok: z.literal(false), reason: z.string() }),
-  ]),
-  preview: z.string().nullable(),
-});
 const openCards = z.object({ tasks: z.array(z.object({ key: z.string(), title: z.string() })) });
 const taskByKey = z.object({ task: z.object({ id: z.string() }).nullable() });
 const roleCatalog = z.object({ values: z.object({ sessionRoles: z.array(z.object({ key: z.string() })) }) });
@@ -110,31 +101,12 @@ export function createPreview(bb: BbPluginApi, start: ReturnType<typeof createSt
     };
   }
 
-  async function projectRules(id: string, signal: AbortSignal): Promise<{ root: Part; skills: Part }> {
+  function projectRules(id: string): { root: Part; skills: Part } {
     if (ownRules.enabled(id)) return ownProjectRules(id);
-    const root = await rootRules(id, signal);
-    return { root: root.part, skills: { note: root.on ? "The skills that Project Instructions offers." : "No rules source is on for this project." } };
-  }
-
-  /** The text Project Instructions adds to a session: its one-line header, then the root file. */
-  async function rootRules(id: string, signal: AbortSignal): Promise<{ part: Part; on: boolean }> {
-    const off = { part: { note: "Project Instructions is off for this project, so it adds nothing." }, on: false };
-    try {
-      const { plugins } = await bb.sdk.plugins.list({ signal });
-      if (!plugins.some(plugin => plugin.id === provider && plugin.enabled)) return off;
-      const status = rootStatus.parse(await bb.sdk.plugins.callRpc({ pluginId: provider, method: "status.detail",
-        input: { projectId: id }, outputSchema: rootStatus, signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]) }));
-      if (!status.enabled) return off;
-      if (!status.source.ok || status.preview === null) {
-        return { on: true, part: { note: `Project Instructions is on, but it could not add the rules: ${status.source.ok ? "the root file cannot be read" : status.source.reason}. The session gets this reason instead.` } };
-      }
-      const { rootPath, branch } = status.source;
-      return { on: true, part: { source: `Project Instructions · ${rootPath} on branch ${branch}`,
-        text: rootText({ ok: true, rootPath, rootDir: dirname(rootPath), branch, text: status.preview }) } };
-    } catch (error) {
-      signal.throwIfAborted();
-      return { on: true, part: { note: `The preview could not read Project Instructions: ${message(error)}` } };
-    }
+    return {
+      root: { note: "No rules source is on for this project, so nothing is added." },
+      skills: { note: "No rules source is on for this project." },
+    };
   }
 
   async function roleFile(id: string, rules: Rules, captured: StartPreview, refusal: PreviewResult["refusal"], signal: AbortSignal): Promise<Part> {
@@ -221,7 +193,7 @@ export function createPreview(bb: BbPluginApi, start: ReturnType<typeof createSt
         }
       }
       // Read after the dry run, which may have updated the process clone.
-      const { root, skills } = await projectRules(id, signal);
+      const { root, skills } = projectRules(id);
       const gate = spawnInstructions(id, null);
       const missingParent = parent !== null && "missing" in parent;
       return {

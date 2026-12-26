@@ -212,7 +212,7 @@ const previewSlot = (values: Record<string, unknown>, options: object, preview: 
 };
 const answer = {
   parent: "current lead of EXA-1, thr_lead",
-  root: { note: "Project Instructions is off for this project, so it adds nothing." },
+  root: { note: "No rules source is on for this project, so nothing is added." },
   skills: { note: "No rules source is on for this project." },
   roleFile: { source: "The session reads this file itself · /process/roles/executor.md at 4f2a91c", text: "# Executor" },
   brief: { source: "Script spawn.py, main at 4f2a91c · card EXA-1", text: "b".repeat(1234) },
@@ -389,10 +389,8 @@ it("shows the Skills folder that the server stored after the field is cleared", 
 
 it.each([
   ["own", "script", ["Launch script", "Execution machine"], ["Builder repository", "Builder branch"]],
-  ["project-instructions", "script", ["Launch script"], ["Builder repository", "Builder branch"]],
   ["none", "script", ["Builder repository", "Builder branch", "Launch script"], []],
   ["own", "instruction", ["Launch instruction file"], ["Launch instructions"]],
-  ["project-instructions", "instruction", ["Launch instruction file"], ["Launch instructions"]],
   ["none", "instruction", ["Launch instructions"], ["Launch instruction file"]],
 ])("shows the launch rows that a %s source makes effective in %s mode", async (supplier, method, shown, hidden) => {
   for (const slot of ["page", "settings"] as const) {
@@ -407,7 +405,6 @@ it.each([
 it.each([
   ["own", { instruction: "Review the task.", instructionFile: "" }, false],
   ["own", { instruction: "", instructionFile: "docs/launch.md" }, true],
-  ["project-instructions", { instruction: "Review the task.", instructionFile: "" }, false],
   ["none", { instruction: "", instructionFile: "docs/launch.md" }, false],
   ["none", { instruction: "Review the task.", instructionFile: "" }, true],
   [undefined, { instruction: "Review the task.", instructionFile: "" }, true],
@@ -419,7 +416,7 @@ it.each([
     "settings.write": write,
   });
   await page.findByText(!supplier ? /Could not read the rules source/ : supplier === "own" ? "release-check"
-    : supplier === "none" ? /This project has no rules source/ : /come from Project Instructions/);
+    : /This project has no rules source/);
   await act(async () => { fireEvent.click(page.getByRole("switch", { name: "Enable spawn gate for this project" })); });
   expect(write).toHaveBeenCalledTimes(allowed ? 1 : 0);
   expect(!!page.queryByText(/before enabling Spawn Gate/)).toBe(!allowed);

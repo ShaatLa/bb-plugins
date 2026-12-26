@@ -10,10 +10,9 @@ export const INSTRUCTIONS_CAP = 32_768;
 export const GRACE_MS = 10_000;
 export const STATUS_TTL_MS = 2000;
 export const GIT_TIMEOUT_MS = 2000;
-export const DOC_SKILL = "project-instructions";
 /** Spawn Gate's own bundled skill: bb rejects a plugin's whole skill selection on a duplicate name. */
 export const OWN_SKILL = "spawn-gate";
-export const RESERVED_SKILLS: readonly string[] = [DOC_SKILL, OWN_SKILL];
+export const RESERVED_SKILLS: readonly string[] = [OWN_SKILL];
 export const DEFAULT_SKILLS_DIR = ".bb/skills";
 const MAX_SKILL_ENTRIES = 2000;
 // The server's own skill-name rule, so a skill it would reject is never linked or selected.
@@ -418,7 +417,7 @@ export async function sourceGet(projectId: string, c: ProjectConfig, p: Probes =
   const r: SourceResult = { projectId, configured, enabled, clonePath: c.clonePath ?? null, branch: c.branch ?? null, head: null, originHead: null, state: "not_configured", reason: "clonePath and branch are not both set", fetchedAt: null, synced: null };
   if (!configured) return r;
   // Disabled projects keep their legacy launch source: answer before any filesystem or git probe.
-  if (!enabled) return { ...r, state: "disabled", reason: "Project Instructions is not enabled for this project" };
+  if (!enabled) return { ...r, state: "disabled", reason: "the own rules source is not enabled for this project" };
   const branch = c.branch!, ref = "refs/heads/" + branch, deadline = p.now() + L.deadline, log = o.log ?? (() => {});
   const done = (state: SourceResult["state"], reason: string | null): SourceResult => ({ ...r, state, reason });
   try {

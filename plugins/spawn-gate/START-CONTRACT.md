@@ -12,10 +12,9 @@ The same start implementation serves CLI and RPC. The plugin validates the paren
 
 Builder execution:
 
-- Start and mint ask the rules source with `sync: true` and a 60-second
-  deadline: Spawn Gate's own when `sourceEnabled` is on, else Project
-  Instructions `source.get`. A clean, behind clone is fast-forwarded only if
-  `sourceAllowSync` (or Project Instructions `allowSync`) is enabled. The `instructions`
+- When `sourceEnabled` is on, start and mint ask the rules source with `sync: true`
+  and a 60-second deadline. A clean, behind clone is fast-forwarded only if
+  `sourceAllowSync` is enabled. The `instructions`
   command calls the read-only RPC path. A start dry-run may update the shared
   clone when sync is enabled. It still creates no admission or child thread.
 - With a fresh shared source, Spawn Gate fetches the reported commit from the
@@ -225,8 +224,8 @@ lookup or older Work Board gives an actionable error.
 
 Card mode builds the launch inside Spawn Gate from a Work Board card, the
 arguments, the project's model tiers and one Markdown template. No project code
-runs. Set `method` to `card`, `templateFile` to a path in the Project
-Instructions clone (read at the verified commit, at most 20,000 characters) and
+runs. Set `method` to `card`, `templateFile` to a path in the rules source
+clone (read at the verified commit, at most 20,000 characters) and
 at least one `modelTiers` entry. The result is the same v1 build a Script
 builder prints, and the rest of `start` is unchanged: tier resolution,
 placement, selection, mint and spawn. `sourceBranch` and `sourceCommit` name the

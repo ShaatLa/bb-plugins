@@ -81,9 +81,7 @@ export function ProjectRules({ answer, error, gateEnabled, onRefresh }: {
       : !answer ? <p className={muted}>Checking the rules source…</p>
       : <>
         {answer.detail ? <OwnRules detail={answer.detail} />
-          : <p className={muted}>{answer.supplier === "project-instructions"
-            ? "The rules, skills and launch source of this project come from Project Instructions."
-            : "This project has no rules source, so sessions get no root rules or skills. Turn on Own rules source in Project settings."}</p>}
+          : <p className={muted}>This project has no rules source, so sessions get no root rules or skills. Turn on Own rules source in Project settings.</p>}
         <RoleFilesSummary roles={answer.roles} gateEnabled={gateEnabled} />
       </>}
   </SettingsSection>;
@@ -155,7 +153,7 @@ export function RulesSourceSettings({ projectId, values, gateEnabled, bundledBui
     <SourceText label="Folder" description="Absolute path of a local Git clone. Own rules source and Role files both read it." field="clonePath" value={values.sourceClonePath ?? ""} save={save("sourceClonePath")} />
     <SourceText label="Branch" field="branch" value={values.sourceBranch ?? ""} save={save("sourceBranch")} />
     <SourceSwitch label="Own rules source" checked={values.sourceEnabled ?? false} save={save("sourceEnabled")}
-      description="On: rules, skills and the launch source come from this folder. Off: Spawn Gate asks Project Instructions." />
+      description="On: rules, skills and the launch source come from this folder. Off: sessions get no root rules or skills." />
     <SourceText label="Root file" placeholder="Not set"
       description={values.sourceEnabled ? "Path inside the folder. At most 4,096 characters." : "Path inside the folder. At most 4,096 characters. Needed to turn on Own rules source."}
       field="rootFile" value={values.sourceRootFile ?? ""} save={save("sourceRootFile")} />

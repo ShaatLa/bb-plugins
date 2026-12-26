@@ -6,6 +6,9 @@ import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { createFakePluginHost, makeMessageDispatchHookContext, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import plugin from "./server";
+import { ownSettings, ownSource } from "./test-source";
+
+vi.mock("./rules-core", async original => (await import("./test-source")).rulesCoreWithAnswer(original));
 
 // Synthetic fixtures only. Every case drives the hook through the same `message.dispatch` registration the
 // installed plugin uses, with a process source that can stop answering after a token was issued.
@@ -15,7 +18,7 @@ const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 const requestedExecution = { providerId: "codex", model: "example-model", reasoningLevel: null, serviceTier: null, permissionMode: null };
 
 const cleanups: (() => Promise<unknown>)[] = [];
-afterEach(async () => { vi.useRealTimers(); vi.unstubAllEnvs(); for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
+afterEach(async () => { vi.useRealTimers(); vi.unstubAllEnvs(); ownSource.answer = undefined; for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
 type HistoryEvent = { type: string; seq: number };
 const history = (...types: string[]): HistoryEvent[] => types.map((type, index) => ({ type, seq: index + 1 }));
@@ -43,15 +46,14 @@ async function launcher({ policyRequired = false, method = "card" } = {}) {
   const { bb, harness } = createFakePluginHost({ pluginId: "spawn-gate", agentSkillIds: ["spawn-gate"],
     sdk: { projects: { list: async () => [{ id: PROJECT, name: "Sample" }] } } });
   const scope = { taskId: "task_example", workBoardProjectId: "tracker_example", bbProjectId: PROJECT };
-  harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "project-instructions" }] }));
+  ownSource.answer = () => {
+    state.sourceCalls++;
+    if (state.source === "hang") return new Promise(() => {});
+    return { projectId: PROJECT, configured: true, enabled: true, clonePath: clone, branch: "main",
+      head, originHead: head, state: "fresh", reason: null, fetchedAt: null };
+  };
   harness.sdk.stub("plugins.callRpc", async ({ method: rpc, input, outputSchema }: { method: string; input: Record<string, any>; outputSchema: { parse(value: unknown): unknown } }) => {
     wb.push({ method: rpc });
-    if (rpc === "source.get") {
-      state.sourceCalls++;
-      if (state.source === "hang") return new Promise(() => {});
-      return outputSchema.parse({ projectId: PROJECT, configured: true, enabled: true, clonePath: clone, branch: "main",
-        head, originHead: head, state: "fresh", reason: null, fetchedAt: null });
-    }
     if (rpc === "config.get") return outputSchema.parse({ projectId: "tracker_example", values: { sessionRoles: [{ key: "reader", label: "Reader" }] } });
     if (rpc === "listTaskThreads") return { taskThreads: [{ taskId: "task_example", threadId: PARENT, role: "lead", historicalLead: false }] };
     if (rpc === "activeCards.inspect.v1") return outputSchema.parse({ ...scope, status: "ok", limit: null, occupied: 0, revision: 0, verified: true, admission: "off" });
@@ -90,7 +92,7 @@ async function launcher({ policyRequired = false, method = "card" } = {}) {
   await plugin(bb);
   cleanups.push(() => harness.lifecycle.dispose());
   const settings = (values: Record<string, unknown>) => harness.behavior.callRpc("settings.write", { projectId: PROJECT, values });
-  await settings({ enabled: true, method, templateFile: "brief.md" });
+  await settings({ enabled: true, method, templateFile: "brief.md", ...ownSettings(clone) });
   await settings({ modelTiers: { standard: "codex/example-model" } });
   const args = ["--card", "EXA-1", "--role", "reader", "--tier", "standard", "--effort", "medium", "--task", "Read the change"];
   const db = () => bb.storage.database();

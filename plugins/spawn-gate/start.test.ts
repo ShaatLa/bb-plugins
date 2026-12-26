@@ -98,7 +98,7 @@ it("loads the verified commit from a real process clone even after its checkout 
   f.policy.script = "../builder.py";
   await expect(f.start(f.request)).rejects.toThrow("Set script to a file relative");
   expect(await f.v2()).toMatchObject({ outcome: "refused", reasonCode: "invalid_builder_config", retryable: false });
-  refusal = "Project Instructions launch source is stale";
+  refusal = "Spawn Gate launch source is stale";
   await expect(f.start(f.request)).rejects.toThrow(refusal);
   expect(f.mint).not.toHaveBeenCalled();
   expect(f.spawn).not.toHaveBeenCalled();

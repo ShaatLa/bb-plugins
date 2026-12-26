@@ -20,7 +20,7 @@ export function registerGateCli(bb: BbPluginApi, { start, report, configGet, con
   configSet: (input: unknown) => Promise<unknown>;
   readInstructions: (projectId: string, signal?: AbortSignal) => Promise<{ instruction: string; sourceBranch?: string; sourceCommit?: string }>;
   checkSource: (projectId: string) => ReturnType<RulesSource["report"]>;
-  getSource: (input: { projectId: string; sync?: boolean }, signal?: AbortSignal) => ReturnType<RulesSource["get"]>;
+  getSource: RulesSource["get"];
 }) {
   const usage = "bb agent-spawn-gate start [--project <id>] [--parent-thread <id>] [--machine <id-or-name>] [--requires-heavy-lease] [--dry-run] -- <builder args...>";
   const sessionsUsage = "bb agent-spawn-gate sessions [--project <id>] --card <key> --role <role>";
@@ -48,7 +48,7 @@ export function registerGateCli(bb: BbPluginApi, { start, report, configGet, con
     ].join("\n"),
     instructions: [instructionsUsage, "Read current launch instructions for an Instruction-mode project."].join("\n"),
     check: [checkUsage, "Show the state of the project's own rules source, the skills selectable now and each skipped skill with its reason. Works before sourceEnabled is on."].join("\n"),
-    source: [sourceUsage, "Show the launch source that source.get returns: clone, branch, verified origin tip and state. --sync first fast-forwards a clean clone that is behind (needs sourceAllowSync). With sourceEnabled off, Project Instructions answers."].join("\n"),
+    source: [sourceUsage, "Show the launch source that source.get returns: clone, branch, verified origin tip and state. --sync first fast-forwards a clean clone that is behind (needs sourceAllowSync). With sourceEnabled off, the state is disabled or not_configured."].join("\n"),
     config: [
       configUsage,
       "Omitting --project uses the current project. Pass it once. Read or change one field at a time.",
@@ -96,7 +96,7 @@ export function registerGateCli(bb: BbPluginApi, { start, report, configGet, con
             const result = checkSource(projectId);
             return { exitCode: 0, stdout: values.json ? JSON.stringify(result) : checkText(result) };
           }
-          const result = await getSource({ projectId, sync: "sync" in values && values.sync === true }, ctx.signal);
+          const result = await getSource({ projectId, sync: "sync" in values && values.sync === true });
           return { exitCode: 0, stdout: values.json ? JSON.stringify(result) : sourceText(result) };
         }
         if (argv[0] === "sessions") {

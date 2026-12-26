@@ -6,6 +6,9 @@ import { dirname, join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { createFakePluginHost, makeMessageDispatchHookContext, makePluginAgentConfigurationContext, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import plugin from "./server";
+import { ownSettings, ownSource } from "./test-source";
+
+vi.mock("./rules-core", async original => (await import("./test-source")).rulesCoreWithAnswer(original));
 import { INSTRUCTIONS_CAP } from "./rules-core";
 import { workBoardBuilderPath } from "./work-board";
 import { fakeBoard } from "./work-board-fake-bb";
@@ -13,7 +16,7 @@ const PROJECT = "proj_sample";
 const TTL = 600_000;
 
 const cleanups: (() => Promise<void>)[] = [];
-afterEach(async () => { vi.useRealTimers(); vi.unstubAllEnvs(); for (const cleanup of cleanups.splice(0)) await cleanup(); });
+afterEach(async () => { vi.useRealTimers(); vi.unstubAllEnvs(); ownSource.answer = undefined; for (const cleanup of cleanups.splice(0)) await cleanup(); });
 const brief = "Review the task.\nReply only OK.";
 async function setup(enabled = true, existing = false) {
   let { bb, harness } = createFakePluginHost({ pluginId: "spawn-gate", agentSkillIds: ["spawn-gate"], sdk: { projects: { list: async () => [{ id: PROJECT, name: "Sample" }, { id: "proj_other", name: "Other" }] }, threads: {
@@ -190,27 +193,27 @@ it("reads instruction files from the exact shared commit and refuses broken sour
     head, originHead: head, state: "fresh", reason: null as string | null, fetchedAt: null,
   };
   let synced: { from: string; to: string } | undefined;
-  const callSource = vi.fn(async ({ outputSchema }: { outputSchema: { parse(value: unknown): unknown } }) => outputSchema.parse({ ...source, synced }));
+  const callSource = vi.fn((_projectId: string, _sync: boolean): unknown => ({ ...source, synced }));
+  ownSource.answer = callSource;
   const timeout = vi.spyOn(AbortSignal, "timeout");
   cleanups.push(async () => { timeout.mockRestore(); });
-  h.harness.sdk.stub("plugins.callRpc", callSource);
-  h.harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "project-instructions" }] }));
   const read = () => h.harness.behavior.runCli(["instructions"], { projectId: PROJECT });
   await h.setSettings({ method_proj_sample: "instruction", instruction_proj_sample: "Legacy text." });
+  await h.harness.behavior.callRpc("settings.write", { projectId: PROJECT, values: ownSettings(clonePath) });
   await expect(h.mint()).rejects.toThrow("Set instructionFile");
   const setFile = (value: string) => h.harness.behavior.callRpc("config.set", { projectId: PROJECT, key: "instructionFile", value });
   await expect(setFile("../launch.md")).rejects.toThrow("rpc input validation failed");
   await setFile("launch.md");
   timeout.mockClear();
   expect((await read()).stdout).toBe("First guide.\n");
-  expect(callSource).toHaveBeenLastCalledWith(expect.objectContaining({ input: { projectId: PROJECT } }));
+  expect(callSource).toHaveBeenLastCalledWith(PROJECT, false);
   expect(timeout).toHaveBeenCalledWith(12_000);
   source.head = source.originHead = next;
   expect((await read()).stdout).toBe("Current guide.\n");
   synced = { from: head, to: next };
   timeout.mockClear();
   await expect(h.mint()).resolves.toMatchObject({ token: expect.any(String) });
-  expect(callSource).toHaveBeenLastCalledWith(expect.objectContaining({ input: { projectId: PROJECT, sync: true } }));
+  expect(callSource).toHaveBeenLastCalledWith(PROJECT, true);
   expect(timeout).toHaveBeenCalledWith(60_000);
   await setFile("absent.md");
   await expect(h.mint()).rejects.toThrow("Publish instructionFile");
@@ -221,14 +224,10 @@ it("reads instruction files from the exact shared commit and refuses broken sour
     expect(await read()).toMatchObject({ exitCode: 1, stderr: expect.stringContaining(state) });
     await expect(h.mint()).rejects.toThrow(state);
   }
-  source.enabled = false;
-  source.state = "disabled";
+  callSource.mockImplementationOnce(() => { throw new Error("Source unavailable"); });
+  await expect(h.mint()).rejects.toThrow("Spawn Gate launch source did not answer");
+  await h.harness.behavior.callRpc("config.set", { projectId: PROJECT, key: "sourceEnabled", value: false });
   expect((await read()).stdout).toBe("Legacy text.");
-  source.configured = false;
-  source.state = "not_configured";
-  expect((await read()).stdout).toBe("Legacy text.");
-  callSource.mockRejectedValueOnce(new Error("Source RPC unavailable"));
-  await expect(h.mint()).rejects.toThrow("Project Instructions launch source is unavailable");
   callSource.mockClear();
   h.harness.sdk.stub("threads.get", async () => makeThreadResponse({ projectId: "proj_other" }));
   await expect(h.mint()).rejects.toThrow("Use a parent thread in the requested project");
@@ -517,14 +516,17 @@ it("blocks bare and old admissions for a verified card policy and persists its c
         status: "off", revision: 0,
       });
       if (method === "taskThreadsAttach") return outputSchema.parse({ threadId: "thr_child" });
-      if (method !== "source.get" || busy) throw new Error("source unavailable");
-      return outputSchema.parse({ projectId: PROJECT, configured: true, enabled: true, clonePath, branch: "main",
-        head, originHead: head, state, reason: null, fetchedAt: null });
+      throw new Error("source unavailable");
     });
-    h.harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "project-instructions" }] }));
+    ownSource.answer = () => {
+      if (busy) throw new Error("source unavailable");
+      return { projectId: PROJECT, configured: true, enabled: true, clonePath, branch: "main",
+        head, originHead: head, state, reason: null, fetchedAt: null };
+    };
   };
   setSource();
   await h.setSettings({ method_proj_sample: "card", templateFile_proj_sample: "brief.md" });
+  await h.harness.behavior.callRpc("settings.write", { projectId: PROJECT, values: ownSettings(clonePath) });
   await expect(h.mint()).rejects.toMatchObject({
     code: "conflict", message: expect.stringContaining(`wrong_branch) in process clone ${clonePath}`),
   });
@@ -540,7 +542,6 @@ it("blocks bare and old admissions for a verified card policy and persists its c
   });
   await h.setSettings({ templateFile_proj_sample: "brief.md" });
   await h.reload();
-  h.harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "project-instructions" }] }));
   // The hook never reads the source: the saved Card verification still blocks a token without a proof.
   expect(await h.check({ input: { text: old.prompt } })).toMatchObject({
     action: "reject", message: expect.stringContaining("card_admission_required"),
@@ -819,12 +820,9 @@ it("mints and consumes a cardless manager admission through the CLI", async () =
   const cli = join(clonePath, "bb-fixture");
   await writeFile(cli, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
   vi.stubEnv("BB_CLI", cli);
-  h.harness.sdk.stub("plugins.list", async () => ({ plugins: [
-    { id: "project-instructions", enabled: true, version: "0.1.0" },
-    { id: "work-board", enabled: true, version: "0.250.0" },
-  ] }));
+  h.harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "work-board", enabled: true, version: "0.250.0" }] }));
+  ownSource.answer = () => ({ projectId: PROJECT, configured: true, enabled: true, clonePath, branch: "main", head, originHead: head, state: "fresh", reason: null, fetchedAt: null });
   const calls = vi.fn(async ({ method }: { method: string }) => {
-    if (method === "source.get") return { projectId: PROJECT, configured: true, enabled: true, clonePath, branch: "main", head, originHead: head, state: "fresh", reason: null, fetchedAt: null };
     if (method === "projectManager.v1") return { status: "assigned", tracker: { id: "tracker_example", name: "Example", url: "/example" }, manager: { threadId: "thr_parent" } };
     throw new Error(`Unexpected Work Board operation ${method}`);
   });
@@ -837,6 +835,7 @@ it("mints and consumes a cardless manager admission through the CLI", async () =
   h.harness.sdk.stub("threads.spawn", spawn);
   h.harness.sdk.stub("providers.models", async () => ({ models: [{ id: "example-model" }] }));
   await h.setSettings({ method_proj_sample: "card", templateFile_proj_sample: "brief.md", modelTiers_proj_sample: { standard: "codex/example-model" } });
+  await h.harness.behavior.callRpc("settings.write", { projectId: PROJECT, values: ownSettings(clonePath) });
   const args = ["--role", "manager", "--tier", "standard", "--effort", "medium", "--task", "Handle EXA-1"];
   const result = await h.harness.behavior.runCli(["start", "--project", PROJECT, "--parent-thread", "thr_parent", "--", ...args], { threadId: "thr_parent" });
   expect(result.exitCode, result.stderr).toBe(0);
@@ -847,7 +846,7 @@ it("mints and consumes a cardless manager admission through the CLI", async () =
   expect(prompt).not.toContain("card=");
   expect(await h.check({ requestedExecution: { providerId: "codex", model: "example-model" }, input: { text: prompt } })).toEqual({ action: "proceed" });
   expect(h.database().prepare("SELECT COUNT(*) AS count FROM manager_admission_proofs_v1").get()).toEqual({ count: 0 });
-  expect(calls.mock.calls.every(([arg]) => ["source.get", "projectManager.v1"].includes(arg.method))).toBe(true);
+  expect(calls.mock.calls.every(([arg]) => arg.method === "projectManager.v1")).toBe(true);
 });
 
 it("round trips ordered tiers via CLI and RPC and preserves settings on failed validation", async () => {
@@ -880,17 +879,8 @@ it("discovers a tier in one project and starts a root in another, refusing gover
   await h.harness.behavior.callRpc("settings.write", { projectId: "proj_other", values: {
     method: "instruction", instruction: "", instructionFile: "", templateFile: "", script: "spawn.py", remote: "", branch: "", machine: "", ttlMinutes: 11,
   } });
-  let sourceState = "fresh";
-  h.harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "project-instructions" }] }));
-  const calls = vi.fn(async (call: { pluginId: string }) => {
-    if (call.pluginId === "project-instructions") return { configured: true, enabled: true, state: sourceState };
-    throw new Error("quota unavailable");
-  });
-  h.harness.sdk.stub("plugins.callRpc", calls);
-  for (sourceState of ["fresh", "stale"]) {
-    expect(await h.harness.behavior.callRpc("tiers.start.v1", request)).toMatchObject({ outcome: "success", threadId: "thr_result", hostId: "host_example", providerId: "codex", model: "model-a" });
-  }
-  expect(calls.mock.calls.every(([call]) => call.pluginId !== "project-instructions")).toBe(true);
+  h.harness.sdk.stub("plugins.callRpc", async () => { throw new Error("quota unavailable"); });
+  expect(await h.harness.behavior.callRpc("tiers.start.v1", request)).toMatchObject({ outcome: "success", threadId: "thr_result", hostId: "host_example", providerId: "codex", model: "model-a" });
   for (const values of [
     { method: "script", instruction: "", instructionFile: "" },
     { method: "card", instruction: "", instructionFile: "" },
@@ -977,7 +967,6 @@ it("adds role files on card start before spawn returns, handles edits and failur
   await writeFile(join(cardRepo, "builder.py"), `import json, sys\nc = json.load(sys.stdin)\nprint(json.dumps({"version":1,"brief":"Review " + " ".join(sys.argv[1:]),"spawn":{"parentThreadId":c["parentThreadId"],"providerId":"codex","model":"example-model"}}))\n`);
   git(cardRepo, "add", ".");
   git(cardRepo, "commit", "-m", "Init builder");
-  const cardHead = git(cardRepo, "rev-parse", "HEAD");
 
   const card = {
     task: { id: "task_1", key: "EXA-1", title: "Example", status: "in_progress", archivedAt: null, type: "task",
@@ -989,15 +978,8 @@ it("adds role files on card start before spawn returns, handles edits and failur
   await fakeBoard(cli, join(root, "board"), { show: card });
   vi.stubEnv("BB_CLI", cli);
 
-  h.harness.sdk.stub("plugins.list", async () => ({ plugins: [
-    { id: "project-instructions", enabled: true, version: "0.1.0" },
-    { id: "work-board", enabled: true, version: "0.250.0" },
-  ] }));
+  h.harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "work-board", enabled: true, version: "0.250.0" }] }));
   h.harness.sdk.stub("plugins.callRpc", async ({ pluginId, method, input }: { pluginId: string; method: string; input: any }) => {
-    if (pluginId === "project-instructions") {
-      if (method === "source.get") return { projectId: PROJECT, configured: true, enabled: true, clonePath: cardRepo, branch: "main", head: cardHead, originHead: cardHead, state: "fresh", reason: null, fetchedAt: null };
-      if (method === "status.detail") return { enabled: false };
-    }
     if (pluginId === "work-board") {
       if (method === "listProjects") return { projects: [{ id: "tracker_example", linkedBbProjectId: PROJECT }] };
       if (method === "config.get") return { projectId: "tracker_example", values: { sessionRoles: [

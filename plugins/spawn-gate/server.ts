@@ -19,7 +19,7 @@ import { createProcessSourceResolver, isProcessPath, type ProcessSource } from "
 import { invalidRemote, isBuilderRemote } from "./remote";
 import { textConfigSchemas } from "./config-fields";
 import { DEFAULT_SKILLS_DIR, INSTRUCTIONS_CAP, roleStatus, sourceOf, type ProjectConfig } from "./rules-core";
-import { createRulesSource, sourceContract, sourceResult, type RolePartResult, type RulesEnv } from "./rules-source";
+import { createRulesSource, sourceContract, type RolePartResult, type RulesEnv } from "./rules-source";
 import { roleCatalogResponse } from "./session-roles";
 import { briefInput, createStart, machineSetting, readProcessInstructions, startInput, startOutput, startV2, startV2Input, startV2Output } from "./start";
 import { hasAllowlist, modelRefusal, modelTiers, splitTarget, tierValue, type ModelTiers } from "./tiers";
@@ -369,14 +369,6 @@ Use the configured workflow. Changing gate settings to get a child started chang
   const start = createStart(bb, mint, policy, revoke, metrics, enrollment.resolve, undefined, ledger);
   await ownRules.load();
   bb.agents.configure(({ project }) => ({ skills: ["spawn-gate", ...ownRules.skills(project.id)], tools: [] }));
-  /** `source.get`: the own source when it is on, else Project Instructions' answer as it is. */
-  const getSource = (input: { projectId: string; sync?: boolean }, signal?: AbortSignal) => {
-    if (ownRules.enabled(input.projectId)) return ownRules.get(input);
-    const deadline = AbortSignal.timeout(input.sync ? 60_000 : 12_000);
-    return bb.sdk.plugins.callRpc({ pluginId: "project-instructions", method: "source.get",
-      input: { projectId: input.projectId, ...(input.sync === undefined ? {} : { sync: input.sync }) },
-      outputSchema: sourceResult, signal: signal ? AbortSignal.any([signal, deadline]) : deadline });
-  };
   const readRoleCatalog = async (projectId: string, signal: AbortSignal) => {
     try {
       const tracker = await readLinkedTracker(bb.sdk, projectId, signal);
@@ -417,12 +409,7 @@ Use the configured workflow. Changing gate settings to get a child started chang
     await requireProject(projectId);
     const roles = await rolesInfo(projectId, signal);
     if (ownRules.enabled(projectId)) return { supplier: "own" as const, detail: ownRules.detail(projectId).detail, roles };
-    const probe = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
-    const { plugins } = await bb.sdk.plugins.list({ signal: probe });
-    if (!plugins.some(plugin => plugin.id === "project-instructions" && plugin.enabled)) return { supplier: "none" as const, detail: null, roles };
-    const outputSchema = z.object({ enabled: z.boolean() });
-    const status = outputSchema.parse(await bb.sdk.plugins.callRpc({ pluginId: "project-instructions", method: "status.detail", input: { projectId }, outputSchema, signal: probe }));
-    return { supplier: status.enabled ? "project-instructions" as const : "none" as const, detail: null, roles };
+    return { supplier: "none" as const, detail: null, roles };
   };
   // A prior activation can have persisted admission without claiming dispatch.
   // This compare-and-set fences that attempt even if another process is still preparing it.
@@ -484,7 +471,7 @@ Use the configured workflow. Changing gate settings to get a child started chang
   bb.onDispose(() => { recoveryStop.abort(); clearInterval(recoveryTimer); });
   void recoverOutstanding().catch(() => undefined);
   createRetention(bb, db, expireTokens, metrics.invalidateReports).schedule();
-  registerGateCli(bb, { start, report: metrics.report, configGet, configSet, readInstructions, checkSource: ownRules.report, getSource });
+  registerGateCli(bb, { start, report: metrics.report, configGet, configSet, readInstructions, checkSource: ownRules.report, getSource: ownRules.get });
   const briefPreview = createPreview(bb, start, policy, spawnInstructions, ownRules, rolePart);
   bb.rpc.register(rpcContract, {
     async "settings.read"() {
@@ -493,7 +480,7 @@ Use the configured workflow. Changing gate settings to get a child started chang
     "settings.write": ({ projectId, values }) => writeProject(projectId, values),
     "config.get": configGet,
     "config.set": configSet,
-    "source.get": (input, context) => getSource(input, context.experimental_signal),
+    "source.get": input => ownRules.get(input),
     "source.detail": ({ projectId }, context) => sourceDetail(projectId, context.experimental_signal),
     "preview.options": ({ projectId }, context) => briefPreview.options(projectId, context.experimental_signal),
     preview: (input, context) => briefPreview.preview(input, context.experimental_signal),

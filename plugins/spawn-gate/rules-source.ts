@@ -1,4 +1,4 @@
-// The logic of the Project Instructions server: one process root file and its skills from one local git clone.
+// A project's own rules source: one process root file and its skills from one local git clone.
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -75,7 +75,7 @@ export type RolePartResult =
   | { ok: false; path: string; fullText: string; reason: string; length?: number };
 
 /** Who gives a project its root rules, skills and launch source. */
-export const supplierValues = z.enum(["own", "project-instructions", "none"]);
+export const supplierValues = z.enum(["own", "none"]);
 export type Supplier = z.infer<typeof supplierValues>;
 
 export const sourceContract = defineRpcContract({
@@ -266,7 +266,7 @@ export function createRulesSource(bb: BbPluginApi, settings: Settings, env: Rule
 }
 export type RulesSource = ReturnType<typeof createRulesSource>;
 
-/** The `check` text, as Project Instructions prints it. */
+/** The `check` text. */
 export const checkText = (r: ReturnType<RulesSource["report"]>) => [
   `Project ${r.projectId}: ${r.enabled ? "enabled" : "not enabled"}, allowSync ${r.config.allowSync}`,
   r.source.ok ? `Root: ${r.source.rootPath} (${r.source.rootLength} of ${r.source.cap} characters, branch ${r.source.branch})` : `Root NOT injected: ${r.source.reason}`,
@@ -274,5 +274,5 @@ export const checkText = (r: ReturnType<RulesSource["report"]>) => [
   ...(r.note ? [r.note] : []),
 ].join("\n");
 
-/** The `source` text, as Project Instructions prints it. */
+/** The `source` text. */
 export const sourceText = (r: SourceResult) => [`Project ${r.projectId}: ${r.state}${r.reason ? ` (${r.reason})` : ""}`, `Clone: ${r.clonePath ?? "-"} on ${r.branch ?? "-"}`, `HEAD: ${r.head ?? "-"}`, `Origin tip: ${r.originHead ?? "-"}`, ...(r.synced ? [`Synced: ${r.synced.from} -> ${r.synced.to}`] : [])].join("\n");

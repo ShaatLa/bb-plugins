@@ -5,6 +5,9 @@ import { dirname, join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { createFakePluginHost, makeMessageDispatchHookContext, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import plugin from "./server";
+import { ownSettings, ownSource } from "./test-source";
+
+vi.mock("./rules-core", async original => (await import("./test-source")).rulesCoreWithAnswer(original));
 import type { PreviewResult } from "./preview";
 import { INSTRUCTIONS_CAP } from "./rules-core";
 import { workBoardBuilderPath } from "./work-board";
@@ -12,7 +15,7 @@ import { fakeBoard } from "./work-board-fake-bb";
 
 const PROJECT = "proj_example";
 const cleanups: (() => Promise<unknown>)[] = [];
-afterEach(async () => { vi.unstubAllEnvs(); for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
+afterEach(async () => { ownSource.answer = undefined; vi.unstubAllEnvs(); for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 
 const card = {
   task: { id: "task_a", key: "EXA-1", title: "Example", status: "in_progress", archivedAt: null, type: "task",
@@ -49,9 +52,7 @@ async function setup() {
   await commit({ "README.md": "Example" });
 
   const peers = {
-    instructions: false, lead: "thr_lead" as string | null, manager: "thr_manager" as string | null, full: false,
-    root: { enabled: true, source: { ok: true, rootPath: join(repo, "docs", "ROOT.md"), branch: "main" } as object, preview: "# Project rules\n" as string | null },
-    rootFails: false,
+    lead: "thr_lead" as string | null, manager: "thr_manager" as string | null, full: false,
   };
   const models = [{ providerId: "codex", model: "codex-model" }, { providerId: "claude-code", model: "claude-model" }];
   const { bb, harness } = createFakePluginHost({ pluginId: "spawn-gate", agentSkillIds: ["spawn-gate"], sdk: {
@@ -59,8 +60,7 @@ async function setup() {
     threads: { get: async ({ threadId }: { threadId: string }) => makeThreadResponse({ id: threadId, projectId: PROJECT, providerId: "antigravity", environmentId: "env_example" }) },
   } });
   harness.sdk.stub("environments.get", async () => ({ hostId: "host_example" }));
-  harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "work-board", enabled: true, version: "0.250.0" },
-    ...(peers.instructions ? [{ id: "project-instructions", enabled: true, version: "1.0.0" }] : [])] }));
+  harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "work-board", enabled: true, version: "0.250.0" }] }));
   harness.sdk.stub("system.config", async () => ({ primaryHostId: "host_example" }));
   harness.sdk.stub("system.providerStates", async () => ({ providers: models.map(({ providerId }) => ({ providerId, status: "ready" })) }));
   harness.sdk.stub("providers.models", async ({ providerId }: { providerId: string }) => ({
@@ -69,11 +69,6 @@ async function setup() {
   const calls: string[] = [];
   harness.sdk.stub("plugins.callRpc", async ({ pluginId, method, input }: { pluginId: string; method: string; input: any }) => {
     calls.push(method);
-    if (pluginId === "project-instructions" && peers.instructions) {
-      const head = git("rev-parse", "HEAD");
-      if (method === "source.get") return { projectId: PROJECT, configured: true, enabled: true, clonePath: repo, branch: "main", head, originHead: head, state: "fresh", reason: null, fetchedAt: null, synced: null };
-      if (method === "status.detail") { if (peers.rootFails) throw new Error("No answer"); return peers.root; }
-    }
     if (pluginId !== "work-board") throw new Error("not installed");
     const scope = { taskId: "task_a", workBoardProjectId: "tracker_example", bbProjectId: PROJECT };
     if (method === "listProjects") return { projects: [{ id: "tracker_example", linkedBbProjectId: PROJECT }] };
@@ -107,12 +102,16 @@ async function setup() {
 
   /** Card mode on a real template and role file in the pinned process clone. */
   const useCards = async (role: string | Buffer = "# Executor\n") => {
-    peers.instructions = true;
     const head = await commit({
+      "ROOT.md": "# Project rules\n",
       "roles/executor.md": role,
       "brief.md": `---\n${JSON.stringify({ version: 1, title: "{role} {card}", roleFile: "roles/{role}.md" })}\n---\nYou are the {role} for {card}.\n\nRead your role file: {roleFile}\n\n{task}\n`,
     });
-    await set({ method: "card", templateFile: "brief.md" });
+    ownSource.answer = () => {
+      const tip = execFileSync("git", ["-C", repo, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+      return { projectId: PROJECT, configured: true, enabled: true, clonePath: repo, branch: "main", head: tip, originHead: tip, state: "fresh", reason: null, fetchedAt: null, synced: null };
+    };
+    await set({ method: "card", templateFile: "brief.md", ...ownSettings(repo) });
     await rpc("config.set", { projectId: PROJECT, key: "modelTiers.standard", value: "codex/codex-model" });
     return head;
   };
@@ -245,26 +244,13 @@ it.each([
   expect(note(shown.roleFile)).toBe(`The session reads this file itself: ${join(f.repo, "roles/executor.md")}. The preview cannot show it: ${reason}.`);
 }, 30_000);
 
-it("shows the root rules as a session gets them, or why it gets none", async () => {
+it("says that a project without a rules source gets no root rules or skills", async () => {
   const f = await setup();
-  await f.useCards();
-  const { rootPath } = f.peers.root.source as { rootPath: string };
-  expect((await f.preview(f.cardArgs)).root).toEqual({
-    source: `Project Instructions · ${rootPath} on branch main`,
-    text: `Project process root, read from ${rootPath} on branch main. Relative links in it resolve from ${dirname(rootPath)}.\n\n# Project rules\n`,
-  });
-  f.peers.root = { enabled: true, source: { ok: false, reason: "ROOT.md cannot be read" }, preview: null };
-  expect(note((await f.preview(f.cardArgs)).root)).toBe("Project Instructions is on, but it could not add the rules: ROOT.md cannot be read. The session gets this reason instead.");
-  f.peers.rootFails = true;
-  expect(note((await f.preview(f.cardArgs)).root)).toBe("The preview could not read Project Instructions: No answer");
-  f.peers.rootFails = false;
-  f.peers.root = { ...f.peers.root, enabled: false };
-  expect(note((await f.preview(f.cardArgs)).root)).toBe("Project Instructions is off for this project, so it adds nothing.");
-  f.peers.instructions = false;
-  await f.set({ method: "script" });
   await f.builder(f.output('"Stage"'));
-  expect(note((await f.preview(["--card", "EXA-1", "--role", "executor"])).root)).toBe("Project Instructions is off for this project, so it adds nothing.");
-}, 30_000);
+  const shown = await f.preview(["--card", "EXA-1", "--role", "executor"]);
+  expect(note(shown.root)).toBe("No rules source is on for this project, so nothing is added.");
+  expect(note(shown.skills)).toBe("No rules source is on for this project.");
+});
 
 it("shows the lines Spawn Gate adds, with a placeholder for the session's ID", async () => {
   const f = await setup();
@@ -299,7 +285,7 @@ it("keeps the brief at the card limit and leaves no session, admission or report
   expect(f.calls).not.toContain("activeCards.reserve.v1");
 }, 30_000);
 
-it("shows the own source's rules as a session gets them, and its skills, without asking Project Instructions", async () => {
+it("shows the own source's rules as a session gets them, and its skills, without asking a peer plugin", async () => {
   const f = await setup();
   const git = (...args: string[]) => execFileSync("git", ["-C", f.repo, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
   const origin = join(f.repo, "..", "origin.git");
@@ -316,7 +302,6 @@ it("shows the own source's rules as a session gets them, and its skills, without
   for (const [key, value] of [["sourceClonePath", f.repo], ["sourceBranch", "main"], ["sourceRootFile", "ROOT.md"], ["sourceEnabled", true]] as const) {
     await f.rpc("config.set", { projectId: PROJECT, key, value });
   }
-  f.peers.instructions = true;
 
   const shown = await f.preview(["--card", "EXA-1", "--role", "executor"]);
   expect(shown.refusal).toBeNull();
@@ -326,7 +311,6 @@ it("shows the own source's rules as a session gets them, and its skills, without
   expect(shown.skills).toEqual({ source: join(f.repo, ".bb/skills"), summary: "1 selected, 1 skipped",
     text: "release-check\n\nSkipped:\ndraft-skill · invalid: description is missing or over 1,024 characters" });
   expect(f.calls).not.toContain("source.get");
-  expect(f.calls).not.toContain("status.detail");
 
   await f.rpc("config.set", { projectId: PROJECT, key: "sourceRootFile", value: "NOPE.md" });
   const broken = await f.preview(["--card", "EXA-1", "--role", "executor"]);
@@ -341,7 +325,6 @@ it("shows the injected role file at exact-fit and over-limit, refuses unaccepted
   const roleFile = join(roleDir, "critic.md");
   await writeFile(roleFile, "# Critic\nCheck everything.\n");
   await f.builder(f.output('"Review the plan."'));
-  f.peers.instructions = true;
 
   await f.rpc("config.set", { projectId: PROJECT, key: "sourceClonePath", value: f.repo });
   await f.rpc("config.set", { projectId: PROJECT, key: "sourceBranch", value: "main" });

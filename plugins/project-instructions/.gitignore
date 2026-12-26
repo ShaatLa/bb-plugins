@@ -1,5 +1,0 @@
-dist/
-node_modules/
-.npm-cache/
-linked-skills/*
-!linked-skills/.gitkeep

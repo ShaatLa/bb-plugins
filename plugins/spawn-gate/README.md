@@ -59,8 +59,7 @@ most 4,096 characters and a skills folder. Every new session of the project gets
 the root file in its instructions and the valid skills as native skills, also
 when the gate is off and for sessions that a person opened.
 
-Spawn Gate takes the source from the Project Instructions plugin unless its own
-is on for the project (`sourceEnabled`, off by default):
+The source is turned on per project (`sourceEnabled`, off by default):
 
 | Key | Meaning |
 | --- | --- |
@@ -88,12 +87,12 @@ bb agent-spawn-gate source --project proj_example --sync
 `check` shows the root status, the skills a new session would get and each
 skipped skill with its reason; it works before the source is on. `source` (RPC
 `source.get`) shows the launch source: clone, branch, HEAD, the origin tip read
-live and a state. With the own source off, Project Instructions answers it.
+live and a state. With the source off, the state is `disabled` or `not_configured`.
 
 The root is added only when the clone is on the branch and the file is within
 the cap; otherwise the session gets one line with the reason and no project
 skill. Nothing is cut. A skill that changed in the last 10 seconds waits for a
-later session. The names `project-instructions` and `spawn-gate` are reserved. A
+later session. The name `spawn-gate` is reserved. A
 skill name in two enabled projects is offered to neither.
 
 For launches, Spawn Gate uses the exact commit the source verified. In Script
@@ -152,20 +151,6 @@ be written, the others are put back, and a commit that could not be pushed is
 removed. A crash between two writes is not repaired. Other plugins can read the
 roles (`roles.list`, `roles.read`, `roles.history`) but not change them.
 
-### Switching from Project Instructions
-
-1. With `sourceEnabled` off, set the path, branch, root file and skills folder.
-   `check` must show the root; valid skills say "not linked yet".
-2. Run `bb project-instructions source --project <id> --sync`, then set
-   `sourceEnabled true` here and `enabled false` in Project Instructions for that
-   project, one right after the other. Do not disable the Project Instructions
-   plugin: it still answers for other projects.
-3. After 60 seconds set `sourceAllowSync true`.
-
-To go back: `sourceAllowSync false` and Project Instructions `allowSync false`;
-Project Instructions `enabled true`, then `sourceEnabled false`; after 60 seconds
-Project Instructions `allowSync true`.
-
 ## Settings RPC
 
 UI and CLI share the same schema-validated RPC and storage. Run
@@ -186,10 +171,10 @@ with `enabled`, `method` (`script|instruction|card`), `instruction`, `templateFi
 `ttlMinutes`, the six `source*` keys, `rolesEnabled`, `roleFiles`, `roleWrites`, `rolePushAccount` and `modelTiers` (the whole map). It returns the saved project's complete values. Writes are
 serialized to preserve simultaneous project updates.
 
-`source.get` takes `{projectId,sync?}` and returns the launch source that
-Project Instructions' method of the same name returns. `source.detail` takes
-`{projectId}` and returns `{supplier,detail,roles}`: who supplies the rules (`own`,
-`project-instructions` or `none`), for the own source its local state, and the
+`source.get` takes `{projectId,sync?}` and returns the project's launch source:
+clone, branch, HEAD, origin tip and state. `source.detail` takes
+`{projectId}` and returns `{supplier,detail,roles}`: who supplies the rules (`own`
+or `none`), for the own source its local state, and the
 project's Work Board role catalog and local status of each configured role file.
 
 Example settings.json (use an existing bb project ID):
@@ -483,7 +468,7 @@ The hook rejects dispatch before provider execution across providers. Thread
 creation itself is unhooked: a rejected start can leave an idle row to archive.
 
 The host gives the hook 10 seconds, so it reads only local state and never the
-process source, Git, Project Instructions or a provider. `start` and the public
+process source, Git or a provider. `start` and the public
 `mint` still verify the source afresh and save the result; the hook uses the
 check they last saved (`card_admission_enrollment_v1`), never compares the
 template setting and never writes it. A token is handled in this order:

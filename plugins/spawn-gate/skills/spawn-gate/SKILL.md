@@ -95,7 +95,7 @@ With a rules source, `script` and `instructionFile` resolve from the project's
 verified process clone. Start and mint request a fast-forward if the source
 allows sync. Reading `instructions` is read-only. For a stale clone with sync
 allowed, run `bb agent-spawn-gate source --project proj_example --sync` before
-reading (with `sourceEnabled` off, `bb project-instructions source` works too).
+reading.
 Otherwise wait for the updater or ask the project owner to repair the clone.
 Save the mint request as `request.json`, using a parent in the target project
 and a nonempty task brief without any `agent-admission ` line.
@@ -116,9 +116,9 @@ inputs. Compliance with the workflow remains the caller's responsibility.
 
 ## Project rules and skills
 
-A project's root rules and skills come from one rules source: Project
-Instructions, or Spawn Gate's own when `sourceEnabled` is on. A session that
-lacks them: run `bb agent-spawn-gate check --project proj_example` (own source)
+A project's root rules and skills come from Spawn Gate's rules source, on when
+`sourceEnabled` is. A session that lacks them: run
+`bb agent-spawn-gate check --project proj_example`
 for the root status and each skipped skill with its reason. The root is added
 only when the clone is on its branch and the file is at most 4,096 characters;
 a skill changed in the last 10 seconds waits for a later session.

@@ -24,7 +24,7 @@ type LaunchValues = Omit<Values, "enabled" | keyof SourceValues>;
 type Rules = { projectId: string; answer?: { supplier: Supplier; detail: SourceDetail | null; roles?: RolesDetail }; error?: string };
 
 // With a rules source the launch reads files from it, and without one it reads the typed settings. Unknown is neither.
-const isSourced = (supplier?: Supplier) => supplier === "own" || supplier === "project-instructions";
+const isSourced = (supplier?: Supplier) => supplier === "own";
 
 function ProjectForm({ project, supplier, onSave, children }: {
   project: Project; supplier?: Supplier; onSave: (projectId: string, value: LaunchValues) => void; children?: ReactNode;
