@@ -4,12 +4,13 @@ import { expect, it } from "vitest";
 import { createStore } from "./api";
 import { CREATE_FROM_SOURCE_TOOL } from "./created-cards/tools";
 import plugin from "./server";
+import { insertOracleHistory } from "./db/oracle-routes";
 import { DEFAULT_SESSION_ROLES, writeCatalog } from "./session-roles/catalog";
 
 const worker = "thr_example";
 const projectId = "proj_example";
 async function fixture() {
-  const { bb, harness } = createFakePluginHost({ pluginId: "work-board", agentSkillIds: ["work-board"] });
+  const { bb, harness } = createFakePluginHost({ pluginId: "work-board", agentSkillIds: ["work-board", "work-board-oracle"] });
   harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => makeThreadResponse({ id: threadId, projectId }));
   harness.sdk.stub("threads.queuedMessages.list", async () => []);
   harness.sdk.stub("threads.send", async () => undefined);
@@ -49,7 +50,7 @@ async function fixture() {
     }
     return tools;
   };
-  return { harness, cli, role, catalog, db, trackerId: task.projectId };
+  return { harness, cli, role, catalog, db, trackerId: task.projectId, taskId: task.id };
 }
 
 it("retains the complete skill and catalog across assignments, including a provider that never refreshes", async () => {
@@ -145,6 +146,52 @@ it("publishes and executes typed DoD authorizations through the resolved catalog
     expect((await harness.runCli(["dod", "add", task.key, "--text", "Second", "--authorization", add])).exitCode).toBe(0);
     expect((await read()).map((item: any) => item.text)).toEqual(["First", "Second"]);
   } finally { await harness.dispose(); }
+});
+
+it.each(["decision", "ui"] as const)("offers a card's own %s Oracle one tool and its short skill once it is recorded", async audience => {
+  const { harness, catalog, db, taskId } = await fixture();
+  try {
+    const thread = "thr_oracle";
+    const full = await catalog(thread);
+    insertOracleHistory(db, thread, taskId, new Date().toISOString(), audience);
+    const ctx = makePluginAgentConfigurationContext();
+    ctx.thread.id = thread;
+    ctx.project.id = "proj_oracle";
+    const { skills, tools } = await harness.resolveAgentConfiguration(ctx);
+    expect(skills).toEqual(["work-board-oracle"]);
+    const registered = harness.registrations.agentTools.find(t => t.name === "work_board_answer_oracle_question")!;
+    expect(tools.map(t => t.name)).toEqual([registered.name]);
+    expect(tools[0]!.inputSchema).toEqual(registered.inputSchema);
+    expect(await catalog("thr_other")).toEqual(full);
+  } finally { await harness.dispose(); }
+});
+
+it.each(["", "ui_"])("keeps the full set for a former card Oracle that the settings name in %sthread_id", async prefix => {
+  const { harness, catalog, db, taskId, trackerId } = await fixture();
+  try {
+    const thread = "thr_oracle";
+    const full = await catalog(thread);
+    insertOracleHistory(db, thread, taskId, new Date().toISOString(), "decision");
+    db.prepare(`INSERT INTO oracle_settings (tracker_id, ${prefix}bb_project_id, ${prefix}thread_id) VALUES (?, ?, ?)`).run(trackerId, "proj_oracle", thread);
+    expect(await catalog(thread)).toEqual(full);
+  } finally { await harness.dispose(); }
+});
+
+it("keeps the full set for a permanent Oracle", async () => {
+  const { harness, catalog, db, trackerId } = await fixture();
+  try {
+    const full = await catalog("thr_oracle");
+    db.prepare("INSERT INTO oracle_settings (tracker_id, bb_project_id, thread_id, ui_bb_project_id, ui_thread_id) VALUES (?, ?, ?, ?, ?)")
+      .run(trackerId, "proj_oracle", "thr_oracle", "proj_oracle", "thr_ui_oracle");
+    expect(await catalog("thr_oracle")).toEqual(full);
+    expect(await catalog("thr_ui_oracle")).toEqual(full);
+  } finally { await harness.dispose(); }
+});
+
+it("names the card Oracle skill after its folder and keeps its description readable as YAML", () => {
+  const skill = readFileSync(new URL("./skills/work-board-oracle/SKILL.md", import.meta.url), "utf8");
+  const frontmatter = /^---\nname: work-board-oracle\ndescription: "([^"\\\n]+)"\n---\n/.exec(skill);
+  expect(frontmatter).not.toBeNull();
 });
 
 it("registers the Oracle answer tool and rejects an unassigned caller", async () => {

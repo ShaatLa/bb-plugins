@@ -9,6 +9,7 @@ import {
 } from "./created-cards/tools";
 import { AUTHORIZE_SETTING_TOOL } from "./config/manager-settings";
 import { parameters as changeSetting } from "./config/manager-settings-tool";
+import { isOracleSession } from "./db/oracle-routes";
 import { PLAN_EXEMPTION_AUTHORIZE_TOOL } from "./plan-exemption/service";
 import { ORACLE_ANSWER_TOOL } from "./structured/oracle";
 import { isActiveRole, sessionRoleCatalog } from "./session-roles/catalog";
@@ -83,11 +84,23 @@ function profileFor(db: Database, project: string, thread: string): Profile {
   }
 }
 
+/**
+ * A card's own Oracle answers one tool call and starts with that tool alone. A session the settings name as a permanent Oracle keeps the
+ * full set, also when it once was a card's Oracle. No history row yet means the full set too.
+ */
+function isCardOracle(db: Database, thread: string): boolean {
+  return isOracleSession(db, thread)
+    && !db.prepare<[string, string], { one: number }>("SELECT 1 AS one FROM oracle_settings WHERE thread_id=? OR ui_thread_id=?").get(thread, thread);
+}
+
 export function configureAgents(bb: BbPluginApi) {
   const db = bb.storage.database();
   bb.agents.configure(({ project, thread }) => {
     let profile: Profile = "full";
-    try { profile = profileFor(db, project.id, thread.id); }
+    try {
+      if (isCardOracle(db, thread.id)) return { tools: [ORACLE_ANSWER_TOOL], skills: ["work-board-oracle"] };
+      profile = profileFor(db, project.id, thread.id);
+    }
     catch { bb.log.warn("Could not read agent roles. Retaining full Work Board tool guidance."); }
     return { tools: selection(profile), skills: ["work-board"] };
   });
