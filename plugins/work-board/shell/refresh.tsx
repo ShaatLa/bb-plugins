@@ -12,7 +12,6 @@ import { useRealtimeConnectionState } from "@get-bb/plugin-sdk/app";
 
 interface TasksRefreshState {
   generation: number;
-  isRefreshing: boolean;
   refresh: () => void;
   beginGenerationWork: () => void;
   endGenerationWork: () => void;
@@ -69,7 +68,7 @@ export function onRefreshRequested(hook: () => void) {
   refreshRequestHooks.add(hook);
 }
 
-/** A manual refresh while one is running is ignored (repeated clicks). */
+/** A requested refresh while one is running is ignored. */
 function requestRefresh() {
   if (sharedSnapshot.isRefreshing) return;
   advanceGeneration();
@@ -149,7 +148,6 @@ export function TasksRefreshProvider({ children }: { children: ReactNode }) {
   const value = useMemo(
     () => ({
       generation: snapshot.generation,
-      isRefreshing: snapshot.isRefreshing,
       refresh: requestRefresh,
       beginGenerationWork,
       endGenerationWork,

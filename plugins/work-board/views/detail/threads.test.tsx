@@ -435,7 +435,7 @@ describe("task detail pull request pills", () => {
     expect(lookups).toBe(1);
   });
 
-  it("one global Refresh tasks click costs one pull-request lookup on a task with a thread", async () => {
+  it("one reconnect refresh costs one pull-request lookup on a task with a thread", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     let slow = false;
     let lookups = 0;
@@ -451,13 +451,14 @@ describe("task detail pull request pills", () => {
     await waitUntil(() => expect(lookups).toBe(1));
     await tick(100);
     slow = true;
-    fireEvent.click(await waitUntil(() => slot.getByRole("button", { name: "Refresh tasks" })));
+    await slot.behavior.setRealtimeConnectionState("reconnecting");
+    await slot.behavior.setRealtimeConnectionState("connected");
     await waitUntil(() => expect(lookups).toBe(2));
     await tick(450);
     expect(lookups).toBe(2);
   });
 
-  it("one Refresh tasks click costs one lookup even while an older thread read is pending", async () => {
+  it("one reconnect refresh costs one lookup even while an older thread read is pending", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     let holds: Promise<void>[] = [];
     let calls = 0;
@@ -475,10 +476,11 @@ describe("task detail pull request pills", () => {
     await waitUntil(() => expect(lookups).toBe(1));
     await tick(100);
     holds = [0, 1].map(() => new Promise<void>((resolve) => { gates.push(resolve); }));
-    // An older thread read (event-driven) is pending when the global refresh starts its own read.
+    // An older thread read (event-driven) is pending when the reconnect refresh starts its own read.
     await slot.behavior.emitRealtime("threads:changed", { taskId: TASK_ID });
     await waitUntil(() => expect(calls).toBe(1));
-    fireEvent.click(await waitUntil(() => slot.getByRole("button", { name: "Refresh tasks" })));
+    await slot.behavior.setRealtimeConnectionState("reconnecting");
+    await slot.behavior.setRealtimeConnectionState("connected");
     await waitUntil(() => expect(calls).toBe(2));
     gates[0]!();
     await tick(50);
@@ -558,72 +560,18 @@ it("shows an epic's tasks and progress and creates a member without turning it i
   const epic = { ...task, type: "epic" as const };
   const member = makeTask({ id: "01HZZZZZZZZZZZZZZZZZZZZZT6", key: "TSK-6", title: "First epic task", epicId: task.id, status: "done" });
   const remaining = makeTask({ id: "01HZZZZZZZZZZZZZZZZZZZZZT7", key: "TSK-7", title: "Second epic task", epicId: task.id });
-  const creates: Record<string, unknown>[] = [];
   const slot = renderSlot(app.navPanels[0]!, { subPath: "task/TSK-5" }, {
     rpc: detailRpc({
       getTaskByKey: () => ({ task: epic }),
       listTasks: (raw: unknown) => ({ tasks: rpcInput(raw).epicId === epic.id ? [member, remaining] : [], nextCursor: null }),
-      createTask: (raw: unknown) => {
-        const input = rpcInput(raw);
-        creates.push(input);
-        return { ok: true, task: makeTask({ ...input, id: "01HZZZZZZZZZZZZZZZZZZZZZT8" }) };
-      },
     }),
   });
   await slot.findByRole("heading", { name: "Tasks in this epic" });
   expect(await slot.findByRole("button", { name: "1/2 tasks" })).toBeTruthy();
   expect(await slot.findByRole("button", { name: /First epic task/ })).toBeTruthy();
-  fireEvent.click(slot.getByRole("button", { name: "Add task" }));
-  await waitFor(() => expect(slot.rpcCalls).toContainEqual({ method: "config.get", input: { projectId: PROJECT_ID, key: "dodEnabled" } }));
-  const input = slot.getByPlaceholderText("Task in TSK-5…");
-  fireEvent.change(input, { target: { value: "New member" } });
-  fireEvent.keyDown(input, { key: "Enter" });
-  await waitFor(() => expect(creates).toHaveLength(1));
-  expect(creates[0]).toMatchObject({ projectId: PROJECT_ID, title: "New member", epicId: epic.id });
-  expect(creates[0]!.parentTaskId).toBeUndefined();
   remaining.status = "done";
   await slot.behavior.emitRealtime("tasks:changed", { taskId: remaining.id, projectId: PROJECT_ID });
   await slot.findByRole("button", { name: "2/2 tasks" });
-});
-
-it("retries a failed subtask enrollment read without losing the title", async () => {
-  let fails = true;
-  const creates: Record<string, unknown>[] = [];
-  const slot = renderSlot(app.navPanels[0]!, { subPath: "task/TSK-5" }, { rpc: detailRpc({
-    "config.get": () => { if (fails) throw new Error("Unavailable"); return { projectId: PROJECT_ID, values: { dodEnabled: "on" } }; },
-    createTask: (raw: unknown) => { const input = rpcInput(raw); creates.push(input); return { ok: true, task: makeTask({ title: String(input.title) }) }; },
-  }) });
-  fireEvent.click(await slot.findByRole("button", { name: "Add sub-task" }));
-  const title = slot.getByPlaceholderText("Sub-task of TSK-5…");
-  fireEvent.change(title, { target: { value: "Example child" } });
-  expect(await slot.findByText(/Could not load Definition of done setting/)).toBeTruthy();
-  fireEvent.keyDown(title, { key: "Enter" });
-  expect(creates).toHaveLength(0);
-  fails = false;
-  fireEvent.click(slot.getByRole("button", { name: "Retry" }));
-  fireEvent.change(await slot.findByLabelText("Item 1"), { target: { value: "Verify result" } });
-  fireEvent.click(slot.getByRole("button", { name: "Create" }));
-  await waitFor(() => expect(creates).toHaveLength(1));
-  expect(creates[0]).toMatchObject({ title: "Example child", dodItems: ["Verify result"] });
-});
-
-it("keeps an empty subtask composer open when focus moves to retry and checklist controls", async () => {
-  let fails = true;
-  const slot = renderSlot(app.navPanels[0]!, { subPath: "task/TSK-5" }, { rpc: detailRpc({
-    "config.get": () => { if (fails) throw new Error("Unavailable"); return { projectId: PROJECT_ID, values: { dodEnabled: "on" } }; },
-  }) });
-  fireEvent.click(await slot.findByRole("button", { name: "Add sub-task" }));
-  const title = slot.getByPlaceholderText("Sub-task of TSK-5…");
-  const retry = await slot.findByRole("button", { name: "Retry" });
-  fireEvent.blur(title, { relatedTarget: retry });
-  fails = false;
-  fireEvent.click(retry);
-  const item = await slot.findByLabelText("Item 1");
-  fireEvent.focus(title);
-  fireEvent.blur(title, { relatedTarget: item });
-  expect(slot.getByPlaceholderText("Sub-task of TSK-5…")).toBeTruthy();
-  fireEvent.change(item, { target: { value: "Review" } });
-  expect((item as HTMLInputElement).value).toBe("Review");
 });
 
 describe("copying the task link", () => {

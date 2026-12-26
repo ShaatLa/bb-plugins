@@ -1,5 +1,5 @@
 import { useTaskStatuses } from "./task-statuses.js";
-import { useCallback, useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import type { Project, Task } from "../shared/contract.js";
 import { groupTasksByStatus } from "../views/list/lib.js";
 import { patchTasks, useTasksQuery } from "./data.js";
@@ -17,12 +17,7 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import { useTasksRefresh } from "./refresh.js";
-import { LockChips } from "../components/lock-chips.js";
-import { WorkWindow } from "../components/work-window/index.js";
-import { ManagerQuickSet } from "../components/manager-quick-set.js";
-
-const REFRESH_TASKS_LABEL = "Refresh tasks";
+import { TopBar } from "../components/top-bar.js";
 
 interface PagerPosition {
   index: number;
@@ -120,7 +115,7 @@ function ViewToggle({
       onClick={() => onChange(mode)}
       aria-pressed={view === mode}
       className={cn(
-        "rounded-sm px-2.5 py-0.5 text-xs max-md:pointer-coarse:py-1.5",
+        "rounded-sm px-1.5 py-0.5 text-xs max-md:pointer-coarse:py-1.5 @[380px]:px-2 @[480px]:px-2.5",
         view === mode
           ? "bg-background text-foreground shadow-2xs"
           : "text-muted-foreground hover:text-foreground",
@@ -137,40 +132,6 @@ function ViewToggle({
   );
 }
 
-function RefreshTasksButton() {
-  const { refresh, isRefreshing } = useTasksRefresh();
-
-  const handleRefresh = useCallback(() => {
-    if (isRefreshing) return;
-    refresh();
-  }, [isRefreshing, refresh]);
-
-  return (
-    <TooltipProvider delayDuration={300}>
-      <Tooltip disableHoverableContent>
-        <TooltipTrigger asChild>
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            className="size-7 shrink-0 text-muted-foreground hover:text-foreground active:bg-state-active active:text-foreground max-md:pointer-coarse:size-9"
-            aria-label={REFRESH_TASKS_LABEL}
-            aria-busy={isRefreshing}
-            disabled={isRefreshing}
-            onClick={handleRefresh}
-          >
-            <Icon
-              name="RotateCcw"
-              className={cn("size-3.5", isRefreshing && "animate-spin")}
-            />
-          </Button>
-        </TooltipTrigger>
-        <TooltipContent side="bottom">{REFRESH_TASKS_LABEL}</TooltipContent>
-      </Tooltip>
-    </TooltipProvider>
-  );
-}
-
 interface TasksTopbarProps {
   route: ResolvedTasksRoute;
   projects: Project[] | undefined;
@@ -179,7 +140,6 @@ interface TasksTopbarProps {
   view: TaskViewMode;
   onViewChange: (view: TaskViewMode) => void;
   onNavigate: (route: TasksRoute) => void;
-  onNewTask: () => void;
 }
 
 export function TasksTopbar({
@@ -189,7 +149,6 @@ export function TasksTopbar({
   view,
   onViewChange,
   onNavigate,
-  onNewTask,
 }: TasksTopbarProps) {
   const project = useMemo(() => projectForRoute(route, projects), [route, projects]);
   // Manage has no sidebar entry, so its header carries the way back.
@@ -238,7 +197,8 @@ export function TasksTopbar({
               <button
                 type="button"
                 aria-label="Switch project"
-                className="flex min-w-[46px] max-w-full items-center gap-2 rounded-md px-1.5 py-0.5 hover:bg-state-hover"
+                title={route.kind === "project" ? project?.name : undefined}
+                className="-ml-1.5 flex min-w-0 max-w-60 items-center gap-1 @[380px]:gap-2 rounded-md px-1.5 py-0.5 hover:bg-state-hover @[480px]:mr-1.5"
               >
                 {project ? (
                   <span
@@ -311,13 +271,12 @@ export function TasksTopbar({
   })();
 
   return (
-    <header className={cn("@container flex min-h-11 shrink-0 items-center gap-2.5 border-b border-border-hairline bg-background px-3.5 text-sm max-md:pointer-coarse:min-h-12 max-md:pl-12 max-md:pointer-coarse:pl-14", route.kind === "project" && "@[0px]:flex-wrap @[0px]:justify-end @[0px]:py-1.5 @[768px]:flex-nowrap @[768px]:justify-start")}>
-      {/* Room on the left so hover backgrounds pulled out with negative margins are not clipped. */}
-      <div className={cn("-ml-2 flex min-w-0 flex-1 items-center overflow-hidden pl-2", route.kind === "project" && "flex-wrap gap-y-1 @[0px]:basis-full @[768px]:basis-0")}>
-        {breadcrumb}
-        {route.kind === "project" && project ? <><ManagerQuickSet projectId={project.id} className="ml-10 mr-2 @[0px]:ml-3 @[480px]:ml-10" /><WorkWindow key={project.id} projectId={project.id} /></> : null}
-      </div>
-      {route.kind === "project" && project ? <LockChips projectId={project.id} /> : null}
+    <TopBar
+      surface="page"
+      projectId={route.kind === "project" ? project?.id : undefined}
+      className="border-b border-border-hairline bg-background max-md:pointer-coarse:min-h-12"
+      name={breadcrumb}
+    >
       {route.kind === "task" &&
       (pagerScope !== null || projects !== undefined) ? (
         <TaskPager
@@ -329,7 +288,6 @@ export function TasksTopbar({
         />
       ) : null}
       {project ? <ViewToggle view={view} onChange={onViewChange} /> : null}
-      <RefreshTasksButton />
       <DropdownMenu>
         <TooltipProvider delayDuration={300}>
           <Tooltip>
@@ -339,7 +297,7 @@ export function TasksTopbar({
                   aria-label="Work Board settings"
                   variant="ghost"
                   size="icon"
-                  className="size-7 shrink-0 text-muted-foreground hover:text-foreground max-md:pointer-coarse:size-9"
+                  className="size-7 shrink-0 text-muted-foreground hover:text-foreground max-md:pointer-coarse:@[380px]:size-9"
                 >
                   <Icon name="Settings" className="size-3.5" />
                 </Button>
@@ -357,17 +315,6 @@ export function TasksTopbar({
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
-      {route.kind !== "task" && route.kind !== "manage" && route.kind !== "archive" ? (
-        <Button
-          size="sm"
-          className="h-7 gap-1.5 max-md:pointer-coarse:h-9"
-          aria-label="New task"
-          onClick={onNewTask}
-        >
-          <Icon name="Plus" className="size-3.5" />
-          <span className="hidden @lg:inline">New task</span>
-        </Button>
-      ) : null}
-    </header>
+    </TopBar>
   );
 }

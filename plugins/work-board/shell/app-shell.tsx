@@ -23,7 +23,6 @@ import { DetailView } from "../views/detail/index.js";
 import { PlanView } from "../views/plan/plan-view.js";
 import { retainPlanEditRequest } from "../views/plan/open.js";
 import { useTaskScrollResume } from "../views/detail/scroll-resume.js";
-import { NewTaskDialog } from "../views/manage/new-task-dialog.js";
 import { NewProjectDialog } from "../views/manage/new-project-dialog.js";
 import { ManagePanel } from "../views/manage/manage-panel.js";
 import { EmptyState } from "../components/empty-state.js";
@@ -157,7 +156,6 @@ function TasksAppShellContent({ subPath }: PluginNavPanelProps) {
     }),
     [tasksNavigation],
   );
-  const [newTaskOpen, setNewTaskOpen] = useState(false);
   const [newProjectOpen, setNewProjectOpen] = useState(false);
 
   // The List/Board toggle switches the main area.
@@ -191,22 +189,6 @@ function TasksAppShellContent({ subPath }: PluginNavPanelProps) {
   }, [onTaskRoute]);
 
   const noProjects = projects.data !== undefined && projects.data.length === 0;
-  const newTaskProjectId = route.kind === "project" ? route.projectId : null;
-
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "c" || event.metaKey || event.ctrlKey || event.altKey)
-        return;
-      if (event.defaultPrevented || event.repeat) return;
-      if (isEditableTarget(event.target)) return;
-      if (hasOpenOverlay()) return;
-      event.preventDefault();
-      setNewTaskOpen(true);
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
-
   return (
     <DialogScope className="relative flex h-full min-h-0 bg-background text-foreground">
       <main className="@container flex min-w-0 flex-1 flex-col">
@@ -226,7 +208,6 @@ function TasksAppShellContent({ subPath }: PluginNavPanelProps) {
           view={view}
           onViewChange={changeView}
           onNavigate={navigation.go}
-          onNewTask={() => setNewTaskOpen(true)}
         />
         <div ref={contentRef} className="min-h-0 flex-1 overflow-auto">
           {opening ? <p role="status" className="p-4 text-sm text-muted-foreground">Loading tasks…</p> : noProjects && route.kind !== "task" && route.kind !== "plan" && route.kind !== "manage" ? (
@@ -246,11 +227,6 @@ function TasksAppShellContent({ subPath }: PluginNavPanelProps) {
           )}
         </div>
       </main>
-      <NewTaskDialog
-        open={newTaskOpen}
-        onOpenChange={setNewTaskOpen}
-        projectId={newTaskProjectId}
-      />
       {newProjectOpen ? (
         <NewProjectDialog open onOpenChange={setNewProjectOpen} />
       ) : null}

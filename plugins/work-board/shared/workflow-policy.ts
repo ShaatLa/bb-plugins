@@ -21,7 +21,7 @@ export const workflowPolicySchema = z.object({
   notStartedStatuses: z.array(taskStatusSchema).optional(),
   /** The status of a new card made through the API and the CLI. */
   newCardStatus: taskStatusSchema.optional(),
-  /** The status the new-task dialog and a new subtask start in; null means the new-card status. */
+  /** The "ready" status of a new card; null means the new-card status. The interface creates no cards, so nothing reads it there. */
   readyStatus: taskStatusSchema.nullable().optional(),
   /** The statuses automatic pause covers. */
   pilotStatuses: z.array(taskStatusSchema).optional(),

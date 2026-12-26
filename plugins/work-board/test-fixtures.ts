@@ -1,5 +1,6 @@
 import { createElement, type ComponentType } from "react";
 import { experimental_useFixedTabTarget } from "@get-bb/plugin-sdk/app";
+import { waitFor } from "@testing-library/react";
 import { ThreadBoard } from "./views/embed/index.js";
 import type { ExperimentalThreadTabProps, PluginNavPanelProps } from "@get-bb/plugin-sdk/app";
 import type { Task } from "./shared/contract.js";
@@ -85,4 +86,11 @@ export function navTab(app: { tabs: readonly { id: string; context: { kind: stri
   const tab = app.tabs.find((candidate) => candidate.id === id && candidate.context.kind === "nav-panel");
   if (!tab) throw new Error(`Work Board page tab ${id} is not registered`);
   return tab as unknown as { component: ComponentType<PluginNavPanelProps>; layout?: "flush" | "padded" };
+}
+
+/** Waits until a rendered view shows the board's columns. */
+export function waitForBoard(slot: { container: HTMLElement }) {
+  return waitFor(() => {
+    if (!slot.container.querySelector('[data-board-column="todo"]')) throw new Error("The board is not shown yet");
+  });
 }

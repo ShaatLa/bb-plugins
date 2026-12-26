@@ -25,9 +25,7 @@ import {
   type TasksRoute,
 } from "../../shell/routes.js";
 import { QueuePanel } from "../../components/queue-panel.js";
-import { LockChips } from "../../components/lock-chips.js";
-import { WorkWindow } from "../../components/work-window/index.js";
-import { ManagerQuickSet } from "../../components/manager-quick-set.js";
+import { TopBar } from "../../components/top-bar.js";
 import { BoardView } from "../board/index.js";
 import { OpenInTasksButton } from "../../components/open-in-tasks-button.js";
 import { DetailView } from "../detail/index.js";
@@ -403,18 +401,18 @@ function ThreadBoardContent({ threadId, target = null }: { threadId: string; tar
         className="flex h-full min-h-0 flex-col"
       >
         {taskKey === null && route.kind !== "plan" ? (
-          <header className="@container flex min-h-10 shrink-0 flex-wrap items-center gap-2 border-b border-border px-3 py-1">
-            <div className="min-w-0 truncate text-sm font-medium">
-              {project?.name ?? "Project board"}
-            </div>
-            {project ? <><ManagerQuickSet projectId={project.id} className="ml-6 mr-4" /><WorkWindow key={project.id} projectId={project.id} /></> : null}
-            <span aria-hidden className="ml-auto" />
-            {project ? <LockChips projectId={project.id} /> : null}
+          <TopBar
+            surface="panel"
+            projectId={project?.id}
+            className="border-b border-border"
+            name={<div title={project?.name} className="min-w-0 max-w-60 truncate font-semibold @[480px]:mr-1.5">{project?.name ?? "Project board"}</div>}
+          >
             <OpenInTasksButton
               label="Open board in Tasks"
               subPath={boardRoute ? tasksRouteToSubPath(boardRoute) : undefined}
+              className="size-7"
             />
-          </header>
+          </TopBar>
         ) : null}
         {taskKey === null && route.kind !== "plan" ? <QueuePanel threadId={threadId} /> : null}
         {content}

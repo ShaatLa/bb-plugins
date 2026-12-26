@@ -27,7 +27,6 @@ import { samePolledMetadata } from "../../shell/activity-poll.js";
 import { signalTaskIds } from "../../shell/signal-scheduler.js";
 import { invalidateTaskDatasets } from "../../shell/task-dataset";
 import { useTasksNavigation } from "../../shell/routes.js";
-import { NewTaskDialog } from "../manage/new-task-dialog.js";
 import {
   applyBoardMove,
   BOARD_STATUSES,
@@ -605,7 +604,6 @@ export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
   visibleColumnsRef.current = visibleColumns;
 
   const [drag, setDrag] = useState<DragState | null>(null);
-  const [quickAddStatus, setQuickAddStatus] = useState<TaskStatus | null>(null);
   const boardRef = useRef<HTMLDivElement | null>(null);
   const columnRefs = useRef(new Map<TaskStatus, HTMLDivElement>());
   const cardRefs = useRef(new Map<string, HTMLDivElement>());
@@ -968,21 +966,12 @@ export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
         key={status}
         className="flex max-h-full min-w-[230px] flex-1 basis-[230px] flex-col"
       >
-        <div className="flex items-center gap-1.5 px-1 pb-2 text-sm font-semibold">
+        <div className="flex min-h-8 items-center gap-1.5 px-1 pb-2 text-sm font-semibold">
           <StatusIcon projectId={projectId} status={status} />
           <span>{statusLabel(status)}</span>
           <span className="font-normal text-muted-foreground">
             {cards.length}
           </span>
-          <Button
-            variant="ghost"
-            size="icon"
-            className="ml-auto size-6 text-muted-foreground"
-            aria-label={`New ${statusLabel(status)} task`}
-            onClick={() => setQuickAddStatus(status)}
-          >
-            <Icon name="Plus" className="size-3.5" />
-          </Button>
         </div>
         <div
           ref={(element) => {
@@ -1067,14 +1056,6 @@ export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
           </div>
         ) : null}
         <DetailToasts toasts={toasts} onDismiss={dismiss} />
-        <NewTaskDialog
-          open={quickAddStatus !== null}
-          onOpenChange={(open) => {
-            if (!open) setQuickAddStatus(null);
-          }}
-          projectId={projectId}
-          defaultStatus={quickAddStatus ?? undefined}
-        />
       </div>
     </div>
   );

@@ -2,7 +2,6 @@ import { shownPauses } from "../../shared/pause.js";
 import { CurrentState } from "./current-state";
 import { DefinitionOfDone } from "./dod";
 import { useDodRefusal } from "./dod-refusal";
-import { DodItemsInput, validDodItems } from "./dod-input";
 import { isClosedStatus } from "../../shared/workflow-policy";
 import { PlanCard } from "../plan/card.js";
 import { useActivityPoll, useAdvisoryRecheck } from "../../shell/activity-poll.js";
@@ -227,34 +226,15 @@ function SubTasksSection({
   ref,
   task,
   subtasks,
-  onCreate,
-  surfaceMode,
 }: {
   ref: React.Ref<HTMLElement>;
   task: Task;
   subtasks: Task[];
-  onCreate: (title: string, dodItems?: string[]) => Promise<boolean>;
-  surfaceMode: "owner" | "readonly" | "session";
 }) {
   const navigation = useTasksNavigation();
-  const taskStatuses = useTaskStatuses(task.projectId);
-  const { label: statusLabel } = taskStatuses;
+  const { label: statusLabel } = useTaskStatuses(task.projectId);
   const questionCounts = useQuestionCounts(subtasks);
-  const [adding, setAdding] = useState(false);
-  const [title, setTitle] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [dodItems, setDodItems] = useState<string[]>([""]);
-  const enrollment = useTasksQuery(client => client.call("config.get", { projectId: task.projectId, key: "dodEnabled" }), ["projects:changed"], [task.projectId], { enabled: adding });
-  const enabled = enrollment.data?.projectId === task.projectId ? enrollment.data.values.dodEnabled : undefined;
-
-  const submit = async () => {
-    const trimmed = title.trim();
-    if (surfaceMode !== "owner" || !trimmed || busy || enrollment.error || enrollment.isFetching || (enabled !== "on" && enabled !== "off") || (enabled === "on" && !validDodItems(dodItems))) return;
-    setBusy(true);
-    const created = await onCreate(trimmed, enabled === "on" ? dodItems.map(item => item.trim()) : undefined);
-    setBusy(false);
-    if (created) { setTitle(""); setDodItems([""]); }
-  };
+  if (subtasks.length === 0) return null;
 
   return (
     <section ref={ref} className="mt-5 border-t border-border pt-6">
@@ -278,41 +258,6 @@ function SubTasksSection({
           <QuestionCount count={questionCounts.data?.get(subtask.id)} />
         </button>
       ))}
-      {adding && surfaceMode === "owner" && !task.archivedAt ? (
-        <div className="border-b border-border-hairline px-0.5" onBlur={(event) => {
-          if (!title.trim() && !event.currentTarget.contains(event.relatedTarget as Node | null)) setAdding(false);
-        }}>
-          <div className="flex h-8 items-center gap-2">
-          <StatusIcon projectId={task.projectId} status={taskStatuses.roles.ready} className="opacity-60" />
-          <input
-            autoFocus
-            value={title}
-            placeholder={`${task.type === "epic" ? "Task in" : "Sub-task of"} ${task.key}…`}
-            className="h-full min-w-0 flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground"
-            onChange={(event) => setTitle(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") void submit();
-              if (event.key === "Escape") {
-                setAdding(false);
-                setTitle("");
-              }
-            }}
-          />
-          </div>
-          {enrollment.error ? <p role="alert">Could not load Definition of done setting: {enrollment.error} <button type="button" onClick={() => void enrollment.refresh()}>Retry</button></p> : enabled === undefined ? <p role="status">Loading Definition of done setting…</p> : null}
-          {enabled === "on" && <DodItemsInput items={dodItems} onChange={setDodItems} />}
-          {enabled === "on" && <button type="button" disabled={busy || !!enrollment.error || enrollment.isFetching || !title.trim() || !validDodItems(dodItems)} onClick={() => void submit()}>Create</button>}
-        </div>
-      ) : null}
-      <button
-        type="button"
-        className="flex items-center gap-1.5 py-1.5 text-xs font-medium text-muted-foreground hover:text-foreground"
-        hidden={Boolean(task.archivedAt) || surfaceMode !== "owner"}
-        onClick={() => setAdding(true)}
-      >
-        <Icon name="Plus" className="size-3" />
-        {task.type === "epic" ? "Add task" : "Add sub-task"}
-      </button>
     </section>
   );
 }
@@ -343,7 +288,6 @@ function TaskDetail({
 }) {
   const rpc = useTasksRpc();
   const sdk = useSdk();
-  const { roles: projectRoles } = useTaskStatuses(task.projectId);
   const { ref: layoutRef, wide } = useWideDetail();
   const questionsRef = useRef<HTMLDivElement>(null);
   const listed = useTasksQuery(client => client.call("listQuestions", { taskId: task.id }), ["tasks:changed"], [task.id], { relevantTaskIds: [task.id] });
@@ -441,7 +385,7 @@ function TaskDetail({
   // Loads that begin without one (first load, first attachment) are covered by the PR query becoming enabled.
   const hasThreadsRef = useRef(false);
   const reloadedWithThreads = useRef(new WeakSet<object>());
-  // A "Refresh tasks" generation reloads the PR query itself, so the thread reload it causes needs no follow-up.
+  // A refresh generation reloads the PR query itself, so the thread reload it causes needs no follow-up.
   const generationRef = useRef(generation);
   generationRef.current = generation;
   const threadsGeneration = useRef(generation);
@@ -607,30 +551,6 @@ function TaskDetail({
       }
     }
     attachments.refresh();
-  };
-
-  const createSubtask = async (title: string, dodItems?: string[]): Promise<boolean> => {
-    if (surfaceMode !== "owner") return false;
-    try {
-      const result = await rpc.call("createTask", {
-        projectId: task.projectId,
-        title,
-        ...(dodItems ? { dodItems } : {}),
-        ...(task.type === "epic"
-          ? { epicId: task.id }
-          : { parentTaskId: task.id }),
-        status: projectRoles.ready,
-      });
-      if (!result.ok) {
-        push(result.error.message);
-        return false;
-      }
-      subtasks.refresh();
-      return true;
-    } catch (error) {
-      push(errorMessage(error));
-      return false;
-    }
   };
 
   const mentionItems = useMentionItems();
@@ -823,8 +743,6 @@ function TaskDetail({
               ref={subtasksRef}
               task={task}
               subtasks={subtasks.data ?? []}
-              onCreate={createSubtask}
-              surfaceMode={surfaceMode}
             />
           ) : null}
 

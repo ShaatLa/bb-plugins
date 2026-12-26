@@ -8,12 +8,10 @@ import type { Label, Task } from "../../shared/contract.js";
 import { errorMessage } from "../../shared/errors.js";
 import { useProjects, useTasksQuery, useTasksRpc } from "../../shell/data.js";
 import { useTasksNavigation } from "../../shell/routes.js";
-import { NewTaskDialog } from "../manage/new-task-dialog.js";
 import { DetailToasts, useDetailToasts } from "../detail/toast.js";
 import { EmptyState } from "../../components/empty-state.js";
 import { Button } from "@/components/ui/button";
 import { DelayedLoading } from "@/components/ui/delayed-loading";
-import { Icon } from "@/components/ui/icon";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useLabels, useListTasks, useTaskListMeta } from "./data.js";
 import {
@@ -111,7 +109,6 @@ export function ListView({ projectId, activeOnly = false }: ListViewProps) {
       return updated;
     });
   };
-  const [newTaskOpen, setNewTaskOpen] = useState(false);
 
   const labelProjectIds = useMemo(
     () =>
@@ -328,13 +325,7 @@ export function ListView({ projectId, activeOnly = false }: ListViewProps) {
         <EmptyState
           icon="ListTodo"
           title="No tasks yet"
-          description="Create the first task to start tracking work."
-          action={
-            <Button size="sm" onClick={() => setNewTaskOpen(true)}>
-              <Icon name="Plus" className="size-3.5" />
-              New task
-            </Button>
-          }
+          description="Tasks that agents create show up here."
         />
       );
     }
@@ -414,11 +405,6 @@ export function ListView({ projectId, activeOnly = false }: ListViewProps) {
       >
         {body}
       </div>
-      <NewTaskDialog
-        open={newTaskOpen}
-        onOpenChange={setNewTaskOpen}
-        projectId={projectId}
-      />
       <DetailToasts toasts={toasts} onDismiss={dismiss} />
     </div>
   );

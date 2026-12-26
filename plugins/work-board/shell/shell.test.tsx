@@ -5,7 +5,7 @@ import { toast } from "sonner";
 import type { ExperimentalPanelTabs } from "@get-bb/plugin-sdk/app";
 import { z } from "zod";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
-import { makeTask, navTab } from "../test-fixtures.js";
+import { makeTask, navTab, waitForBoard } from "../test-fixtures.js";
 import type { Task } from "../shared/contract.js";
 
 const app = await loadPluginApp(() => import("../app"));
@@ -187,7 +187,7 @@ describe("project view preference", () => {
     listed.lifecycle.unmount();
 
     const reopened = openProject(PROJECT_ID, panelOptions(nativePanel("tab-navigation")));
-    await reopened.findByRole("button", { name: "New Todo task" });
+    await waitForBoard(reopened);
     expect(await pressed(reopened, "Board")).toBe("true");
     expect(reopened.inspection.experimental_panelCalls).toEqual([]);
   });
@@ -585,17 +585,11 @@ describe("tasks app shell", () => {
     expect(slot.queryByText("Recovered list title")).toBeNull();
     await slot.behavior.setRealtimeConnectionState("connected");
     await slot.findByText("Recovered list title");
-
-    title = "Manually refreshed list title";
-    fireEvent.click(slot.getByRole("button", { name: "Refresh tasks" }));
-    await slot.findByText("Manually refreshed list title");
   });
 
-  it("shares manual refresh across the page and right-panel queries", async () => {
+  it("shares one reconnect refresh across the page and right-panel queries", async () => {
     let listTaskCalls = 0;
     let listProjectCalls = 0;
-    let holdProjects = false;
-    let releaseProjects: (() => void) | undefined;
     const page = renderSlot(
       app.navPanels[0]!,
       { subPath: "all" },
@@ -613,28 +607,20 @@ describe("tasks app shell", () => {
       { subPath: "all" },
       {
         rpc: seededRpc({
-          listProjects: async () => {
+          listProjects: () => {
             listProjectCalls += 1;
-            if (holdProjects) {
-              await new Promise<void>((resolve) => {
-                releaseProjects = resolve;
-              });
-            }
             return { projects: [project] };
           },
         }),
       },
     );
-    await page.findByRole("button", { name: "Refresh tasks" });
+    await page.findByRole("button", { name: "Switch project" });
     await panel.findByText("Tasks Plugin");
     const initialTaskCalls = listTaskCalls;
     const initialProjectCalls = listProjectCalls;
 
-    holdProjects = true;
-    const refresh = page.getByRole("button", {
-      name: "Refresh tasks",
-    }) as HTMLButtonElement;
-    fireEvent.click(refresh);
+    await page.behavior.setRealtimeConnectionState("reconnecting");
+    await page.behavior.setRealtimeConnectionState("connected");
 
     await waitFor(() =>
       expect(listTaskCalls).toBeGreaterThan(initialTaskCalls),
@@ -642,126 +628,9 @@ describe("tasks app shell", () => {
     await waitFor(() =>
       expect(listProjectCalls).toBeGreaterThan(initialProjectCalls),
     );
-    expect(refresh.disabled).toBe(true);
-    const taskCallsWhilePanelPending = listTaskCalls;
-    fireEvent.click(refresh);
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(listTaskCalls).toBe(taskCallsWhilePanelPending);
-
-    releaseProjects?.();
-    await waitFor(() => expect(refresh.disabled).toBe(false));
   });
 
-  it("single-flights manual refresh against deferred RPCs and keeps geometry stable", async () => {
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-    const waitUntil = async <T,>(check: () => T, maxMs = 8_000): Promise<T> => {
-      let lastError: unknown;
-      for (let elapsed = 0; elapsed <= maxMs; elapsed += 50) {
-        try { return check(); } catch (error) { lastError = error; }
-        await act(async () => { await vi.advanceTimersByTimeAsync(50); });
-      }
-      throw lastError;
-    };
-    let listTasksCalls = 0;
-    let title = "Flight title A";
-    let holdListTasks = false;
-    const pendingResolvers: Array<() => void> = [];
-    const releaseAllPending = () => {
-      const resolvers = pendingResolvers.splice(0, pendingResolvers.length);
-      for (const resolve of resolvers) resolve();
-    };
-    const task = {
-      ...pagerTask("TSK-4", "todo", 1),
-      title,
-      description: "",
-      labelIds: [],
-    };
-    try {
-      const slot = renderSlot(
-        app.navPanels[0]!,
-        { subPath: "all" },
-        {
-          rpc: seededRpc({
-            listTasks: () => {
-              listTasksCalls += 1;
-              if (!holdListTasks) {
-                return { tasks: [{ ...task, title }] };
-              }
-              return new Promise((resolve) => {
-                pendingResolvers.push(() =>
-                  resolve({ tasks: [{ ...task, title }] }),
-                );
-              });
-            },
-            listLabels: () => ({ labels: [] }),
-            listAttachments: () => ({ attachments: [] }),
-            listTaskThreads: () => ({ taskThreads: [] }),
-            listQuestions: () => ({ questions: [] }),
-            listComments: () => ({ comments: [] }),
-          }),
-        },
-      );
-      await waitUntil(() => slot.getByText("Flight title A"));
-      const baselineCalls = listTasksCalls;
-      expect(baselineCalls).toBeGreaterThan(0);
-
-      const refresh = slot.getByRole("button", {
-        name: "Refresh tasks",
-      }) as HTMLButtonElement;
-      expect(refresh.getAttribute("aria-busy")).not.toBe("true");
-      expect(refresh.disabled).toBe(false);
-
-      holdListTasks = true;
-      title = "Flight title B";
-      fireEvent.click(refresh);
-      await waitUntil(() => expect(listTasksCalls).toBeGreaterThan(baselineCalls));
-      expect(refresh.disabled).toBe(true);
-      expect(refresh.getAttribute("aria-busy")).toBe("true");
-
-      const callsWhilePending = listTasksCalls;
-      fireEvent.click(refresh);
-      fireEvent.click(refresh);
-      refresh.focus();
-      fireEvent.click(refresh);
-      await act(async () => { await vi.advanceTimersByTimeAsync(50); });
-      expect(listTasksCalls).toBe(callsWhilePending);
-
-      await act(async () => { await vi.advanceTimersByTimeAsync(600); });
-      expect(refresh.disabled).toBe(true);
-      expect(listTasksCalls).toBe(callsWhilePending);
-
-      releaseAllPending();
-      await waitUntil(() => slot.getByText("Flight title B"));
-      await waitUntil(() => {
-        expect(
-          (
-            slot.getByRole("button", {
-              name: "Refresh tasks",
-            }) as HTMLButtonElement
-          ).disabled,
-        ).toBe(false);
-      });
-
-      title = "Flight title C";
-      fireEvent.click(slot.getByRole("button", { name: "Refresh tasks" }));
-      await waitUntil(() =>
-        expect(listTasksCalls).toBeGreaterThan(callsWhilePending),
-      );
-      releaseAllPending();
-      await waitUntil(() => slot.getByText("Flight title C"));
-      await waitUntil(() => {
-        const button = slot.getByRole("button", {
-          name: "Refresh tasks",
-        }) as HTMLButtonElement;
-        expect(button.disabled).toBe(false);
-        expect(button.getAttribute("aria-busy")).not.toBe("true");
-      });
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("retains stale list data when a manual refresh fails, then recovers", async () => {
+  it("retains stale list data when a reconnect refresh fails, then recovers", async () => {
     let shouldFail = false;
     let title = "Stable title";
     const task = {
@@ -790,22 +659,15 @@ describe("tasks app shell", () => {
     await slot.findByText("Stable title");
 
     shouldFail = true;
-    fireEvent.click(slot.getByRole("button", { name: "Refresh tasks" }));
+    await slot.behavior.setRealtimeConnectionState("reconnecting");
+    await slot.behavior.setRealtimeConnectionState("connected");
     await waitFor(() => expect(slot.getByText("Stable title")).toBeDefined());
-    await waitFor(() => {
-      expect(
-        (
-          slot.getByRole("button", {
-            name: "Refresh tasks",
-          }) as HTMLButtonElement
-        ).disabled,
-      ).toBe(false);
-    });
     expect(slot.getByText("Stable title")).toBeDefined();
 
     shouldFail = false;
     title = "Recovered after failure";
-    fireEvent.click(slot.getByRole("button", { name: "Refresh tasks" }));
+    await slot.behavior.setRealtimeConnectionState("reconnecting");
+    await slot.behavior.setRealtimeConnectionState("connected");
     await slot.findByText("Recovered after failure");
   });
 
@@ -1095,18 +957,6 @@ describe("tasks app shell", () => {
     expect(dialog.closest("[data-dialog-scope]")).not.toBeNull();
   });
 
-  it("keeps the new task modal inside the Work Board pane", async () => {
-    const slot = renderSlot(tasksRegistration, { subPath: `${PROJECT_ID}?view=list` }, {
-      rpc: seededRpc(),
-    });
-    await slot.findByText("Tasks Plugin");
-    fireEvent.keyDown(window, { key: "c" });
-    const dialog = await slot.findByRole("dialog");
-    expect(dialog.closest("[data-dialog-scope]")).not.toBeNull();
-    fireEvent.keyDown(dialog, { key: "Escape" });
-    await waitFor(() => expect(slot.queryByRole("dialog")).toBeNull());
-  });
-
   it("does not paint another scope's empty state while its own rows load", async () => {
     const tasks = [
       {
@@ -1144,7 +994,8 @@ describe("tasks app shell", () => {
     slot.lifecycle.rerender(<Panel subPath="all" />);
     await slot.findByText("Scope truth");
     expect(slot.queryByText(/no tasks/i)).toBeNull();
-    fireEvent.click(slot.getByRole("button", { name: "Refresh tasks" }));
+    await slot.behavior.setRealtimeConnectionState("reconnecting");
+    await slot.behavior.setRealtimeConnectionState("connected");
     await waitFor(() => expect(pendingAll.length).toBeGreaterThan(0));
     expect(slot.queryByText(/no tasks/i)).toBeNull();
     expect(slot.getByText("Scope truth")).toBeDefined();
@@ -1160,7 +1011,7 @@ describe("tasks app shell", () => {
       { subPath: `${PROJECT_ID}?view=board` },
       { rpc: seededRpc(), ...panelOptions(nativePanel("tab-navigation")) },
     );
-    await boardSlot.findByRole("button", { name: "New Todo task" });
+    await waitForBoard(boardSlot);
     expect(boardSlot.getByText("Tasks Plugin")).toBeDefined();
     expect(boardSlot.queryByRole("button", { name: /sidebar/i })).toBeNull();
     cleanup();
@@ -1272,19 +1123,16 @@ describe("tasks app shell", () => {
     await slot.findByRole("tab", { name: "Labels" });
   });
 
-  it("opens quick-create on bare 'c' but not from editable targets or dialogs", async () => {
+  it("offers no way to create a card: no button and nothing on 'c'", async () => {
     const slot = renderSlot(
       app.navPanels[0]!,
-      { subPath: "all" },
-      {
-        rpc: seededRpc(),
-      },
+      { subPath: `${PROJECT_ID}?view=board` },
+      { rpc: seededRpc() },
     );
-    await slot.findByText("All tasks");
+    await waitForBoard(slot);
     fireEvent.keyDown(window, { key: "c" });
-    await slot.findByRole("dialog");
-    fireEvent.keyDown(window, { key: "c" });
-    expect(slot.getAllByRole("dialog")).toHaveLength(1);
+    expect(slot.queryByRole("dialog")).toBeNull();
+    expect(slot.queryByRole("button", { name: /new .*task|refresh tasks/i })).toBeNull();
   });
 
   it("marks only new-worktree presets with the worktree hint", async () => {
@@ -1418,7 +1266,7 @@ describe("resuming the panel", () => {
     expect(slot.navigateCalls).not.toContainEqual(expect.objectContaining({ options: expect.objectContaining({ subPath: expect.stringContaining("GONE") }) }));
   });
 });
-it.each([false, true])("places the queue after the manager in the board header (has entries: %s)", async (hasEntries) => {
+it.each([false, true])("places the queue between the project and the manager in the board header (has entries: %s)", async (hasEntries) => {
   const entries = hasEntries ? [{ taskId: "task_example", key: "EXA-1", title: "Example", status: "todo", position: 1, threadId: null, next: true }] : [];
   const rpc = seededRpc({ getAttentionSettings: () => ({ manager: null, linkedBbProjectId: null }), projectQueueList: () => ({ entries }) });
   for (const registration of [tasksRegistration]) {
@@ -1426,7 +1274,7 @@ it.each([false, true])("places the queue after the manager in the board header (
     const queue = await slot.findByRole("button", { name: hasEntries ? /^Active cards .*, next EXA-1$/ : /^Active cards .*, queue empty$/ });
     const header = queue.closest("header")!;
     const manager = await within(header).findByText("Manager");
-    expect(manager.compareDocumentPosition(queue) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(queue.compareDocumentPosition(manager) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     slot.lifecycle.unmount();
   }
 });

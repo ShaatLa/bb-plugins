@@ -67,12 +67,13 @@ it("says every card waits when none is ready", async () => {
   await open("Active cards 4 of 4, 1 waiting");
   expect(screen.getByText(/Every card waits/)).toBeTruthy();
 });
-it("names the next card and counts the others in the button, and keeps its key truncatable", () => {
+it("names the next card and counts the others in the button, and never clips its values", () => {
   state.queues = [next(entry(1)), entry(2), { ...entry(3), waiting: paused }];
   render(<WorkWindow projectId="proj_example" />);
   const button = trigger("Active cards 4 of 4, next EXA-1");
   expect(button.textContent).toBe("Active4 of 4NextEXA-1+2");
-  expect(within(button).getByText("EXA-1").className).toContain("truncate");
+  expect(button.innerHTML).not.toMatch(/truncate|overflow-hidden/);
+  expect(button.parentElement!.title).toBe("Next: EXA-1 · Card 1");
 });
 it("shows an empty queue in the button and the window", async () => {
   state.queues = [];

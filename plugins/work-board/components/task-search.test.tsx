@@ -554,8 +554,9 @@ describe("task search", () => {
       const input = await waitUntil(() => slot.getByRole("combobox", { name: "Search tasks" }));
       fireEvent.change(input, { target: { value: "Acceptance criteria" } });
       await waitUntil(() => expect(held).toHaveLength(1));
-      // The topbar Refresh drops existing flights (shell/refresh.tsx), so the second read is a new request.
-      fireEvent.click(slot.getByRole("button", { name: "Refresh tasks" }));
+      // A reconnect refresh drops existing flights (shell/refresh.tsx), so the second read is a new request.
+      await slot.behavior.setRealtimeConnectionState("reconnecting");
+      await slot.behavior.setRealtimeConnectionState("connected");
       await waitUntil(() => expect(held).toHaveLength(2));
       if (order === "A rejects after B resolved") {
         held[1]!.resolve();

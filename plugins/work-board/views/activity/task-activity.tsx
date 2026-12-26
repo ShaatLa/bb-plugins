@@ -184,7 +184,7 @@ function useActivityFeed(taskId: string) {
   const state = useRef<FeedLoadState>({ cache: null, seq: 0, force: false });
   const taskIdRef = useRef(taskId);
   taskIdRef.current = taskId;
-  // A reconnect or manual refresh may follow a missed `comments:changed`: take a full load, not the token shortcut.
+  // A reconnect or a requested refresh may follow a missed `comments:changed`: take a full load, not the token shortcut.
   const { generation } = useTasksRefresh();
   const generationRef = useRef(generation);
   if (generationRef.current !== generation) {

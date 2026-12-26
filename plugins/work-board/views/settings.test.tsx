@@ -379,20 +379,8 @@ it("saves a project workflow in compact settings and uses it in the list, board 
     expect(board.container.querySelector('[data-status-icon="in_testing"][data-status-glyph="testing"]')).toBeTruthy();
     expect((board.container.querySelector('[data-status-icon="in_testing"]') as SVGElement).style.color).toBe("indianred");
     expect(
-      board.getByRole("button", { name: "New In testing task" }),
-    ).toBeTruthy();
-    expect(
-      board
-        .getAllByRole("button", { name: /^New .+ task$/ })
-        .map((button) => button.getAttribute("aria-label")),
-    ).toEqual([
-      "New Backlog task",
-      "New Todo task",
-      "New In Progress task",
-      "New In testing task",
-      "New In Review task",
-      "New Done task",
-    ]);
+      [...board.container.querySelectorAll("[data-board-column]")].map((column) => column.getAttribute("data-board-column")),
+    ).toEqual(["backlog", "todo", "in_progress", "in_testing", "in_review", "done"]);
     // A board card opens its task in the main area.
     fireEvent.click(board.getByText(task.title));
     expect(board.navigateCalls).toContainEqual(expect.objectContaining({ method: "toPluginPanel", path: "work-board", options: expect.objectContaining({ subPath: `task/${task.key}` }) }));

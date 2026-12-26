@@ -3,7 +3,7 @@ import { cleanup, fireEvent, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { makeThreadResponse } from "@get-bb/plugin-sdk/testing";
-import { makeTask, rpcInput, taskTab } from "../../test-fixtures.js";
+import { makeTask, rpcInput, taskTab, waitForBoard } from "../../test-fixtures.js";
 import { resetTaskDatasetCachesForTest, taskDatasetSnapshot } from "../../shell/task-dataset";
 import { claimQuerySnapshotRevision, writeQuerySnapshot } from "../../shell/query-snapshot";
 import * as planOpen from "../plan/open";
@@ -376,7 +376,7 @@ describe("Task embed panel", () => {
       rpc: boardRpc(),
     });
     await slot.findByText("Linked project board");
-    await slot.findByRole("button", { name: "New Todo task" });
+    await waitForBoard(slot);
     expect(getThread).toHaveBeenCalledWith({ threadId: "thr_1" });
     expect(slot.rpcCalls.filter((call) => call.method === "listTasks").every((call) => rpcInput(call.input).projectId === PROJECT_ID)).toBe(true);
     expect(slot.navigateCalls).toEqual([]);
@@ -402,7 +402,7 @@ describe("Task embed panel", () => {
     ).toBe(true);
     expect(slot.getAllByText(task.key)).toHaveLength(1);
     fireEvent.click(slot.getByRole("button", { name: "Back to project board" }));
-    await slot.findByRole("button", { name: "New Todo task" });
+    await waitForBoard(slot);
     expect(slot.navigateCalls).toEqual([]);
     fireEvent.click(slot.getByRole("button", { name: "Open board in Tasks" }));
     expect(slot.navigateCalls).toEqual([{ method: "toPluginPanel", path: "work-board", options: { subPath: `${PROJECT_ID}?view=board` } }]);
@@ -1070,32 +1070,7 @@ describe("Task embed panel", () => {
       rpc: boardRpc(), experimental_fixedTabTarget: { tabId: "task", target: { taskKey: task.key } } });
     await slot.findByRole("textbox", { name: "Task title" });
     fireEvent.click(slot.getByRole("button", { name: "Back to project board" }));
-    await slot.findByRole("button", { name: "New Todo task" });
-    expect(slot.navigateCalls).toEqual([]);
-  });
-
-  it("opens newly created tasks in this panel", async () => {
-    const creates: Record<string, unknown>[] = [];
-    const created = makeTask({ id: "01HZZZZZZZZZZZZZZZZZZZZZT9", key: "TSK-9", title: "Created in the thread board" });
-    const slot = renderSlot(taskTab(app), { threadId: "thr_1", environment: null }, {
-      sdk: { threads: { get: async () => makeThreadResponse({ id: "thr_1", projectId: "proj_thread" }) } },
-      rpc: {
-        ...boardRpc(),
-        createTask: (raw: unknown) => { creates.push(rpcInput(raw)); return { ok: true, task: created }; },
-        getTaskByKey: () => ({ task: created }),
-      },
-    });
-    fireEvent.click(await slot.findByRole("button", { name: "New Todo task" }));
-    expect((await slot.findByRole("dialog")).closest("[data-dialog-scope]")).toBeTruthy();
-    // The New task dialog opens on a kind chooser; pick plain Task.
-    fireEvent.click(await slot.findByRole("button", { name: "Task" }));
-    fireEvent.change(await slot.findByLabelText("Task title"), { target: { value: created.title } });
-    const submit = slot.getByRole("button", { name: "Create task" });
-    await waitFor(() => expect(submit).toHaveProperty("disabled", false));
-    fireEvent.click(submit);
-    await waitFor(() => expect(creates).toHaveLength(1));
-    expect(creates[0]).toMatchObject({ projectId: PROJECT_ID, title: created.title });
-    await slot.findByRole("button", { name: "Open TSK-9 in Tasks" });
+    await waitForBoard(slot);
     expect(slot.navigateCalls).toEqual([]);
   });
 
@@ -1122,7 +1097,7 @@ describe("Task embed panel", () => {
     expect((await slot.findByRole("alert")).textContent).toBe("Thread temporarily unavailable");
     failed = false;
     fireEvent.click(slot.getByRole("button", { name: "Retry" }));
-    await slot.findByRole("button", { name: "New Todo task" });
+    await waitForBoard(slot);
   });
 });
 
@@ -1372,12 +1347,12 @@ function boardRpc() {
     listBbProjects: () => ({ bbProjects: [] }),
   };
 }
-it("places the queue after the manager in the embedded board header", async () => {
+it("places the queue between the project and the manager in the embedded board header", async () => {
   const slot = renderSlot(taskTab(app), { threadId: "thr_example", environment: null }, {
     sdk: { threads: { get: async () => makeThreadResponse({ id: "thr_example", projectId: "proj_thread" }), list: async () => [] } },
     rpc: { ...boardRpc(), getAttentionSettings: () => ({ manager: null, linkedBbProjectId: null }), projectQueueList: () => ({ entries: [{ taskId: "task_example", key: "EXA-1", title: "Example", status: "todo", position: 1, threadId: "thr_example", next: true }] }) },
   });
   const queue = await slot.findByRole("button", { name: /^Active cards .*, next EXA-1$/ });
   const header = queue.closest("header")!;
-  expect((await within(header).findByText("Manager")).compareDocumentPosition(queue) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(queue.compareDocumentPosition(await within(header).findByText("Manager")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 });

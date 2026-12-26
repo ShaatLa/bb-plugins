@@ -54,22 +54,21 @@ export function WorkWindow({ projectId }: { projectId: string }) {
 
   return (
     <Popover open={open} onOpenChange={change}>
-      <span className="-my-0.5 ml-2 flex max-w-full shrink-0 items-center py-0.5">
+      <span className="flex shrink-0" title={next ? `Next: ${next.key} · ${next.title}` : undefined}>
         <PopoverTrigger asChild>
           <Button ref={triggerRef} type="button" size="sm" variant="outline"
             aria-label={`Active cards ${count}, ${next ? `next ${next.key}` : tail.toLowerCase()}`}
             onClick={(event) => { byKeyboard.current = event.detail === 0; }}
             onKeyDown={(event) => { if (event.key === "ArrowDown") { event.preventDefault(); byKeyboard.current = true; change(true); } }}
-            className={cn("h-6 min-w-0 max-w-full gap-1.5 overflow-hidden whitespace-nowrap rounded-md px-2 text-xs font-normal shadow-none", data?.overLimit && "border-warning")}>
-            {/* A narrow header keeps the numbers and the next key; the accessible name still says it. */}
-            <span className="hidden text-muted-foreground @sm:inline">Active</span>
+            className={cn("h-7 shrink-0 gap-[5px] whitespace-nowrap rounded-md pl-2 pr-1.5 text-xs font-normal shadow-none @[380px]:gap-1.5 @[380px]:pl-2.5 @[380px]:pr-2", data?.overLimit && "border-warning")}>
+            <span className="text-muted-foreground">Active</span>
             <span data-state={data?.overLimit ? "warning" : undefined} className={cn("font-medium tabular-nums", data?.overLimit && "text-warning")}>{count}{arrow}</span>
             <span aria-hidden className="h-3.5 w-px shrink-0 bg-border" />
             {next ? <>
               <span className="text-muted-foreground">Next</span>
-              <span className="min-w-0 truncate font-medium">{next.key}</span>
+              <span className="font-medium">{next.key}</span>
               {total > 1 ? <span className="text-muted-foreground">+{total - 1}</span> : null}
-            </> : <span className="min-w-0 truncate text-muted-foreground">{tail}</span>}
+            </> : <span className="text-muted-foreground">{tail}</span>}
             <Icon name="ChevronDown" className="size-3 shrink-0 text-muted-foreground" />
           </Button>
         </PopoverTrigger>
