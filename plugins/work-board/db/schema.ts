@@ -437,6 +437,8 @@ export const MIGRATIONS: readonly Migration[] = [
    UPDATE git_sync_projects SET payload=json_remove(payload, '$.overlapRules', '$.overlapEnabled', '$.prWaitIgnoredChecks');`,
   // Title discovery is always on. The other switches removed with it keep their columns and tables, which nothing reads any more.
   "UPDATE git_sync_projects SET payload=json_remove(payload, '$.titleDiscovery');",
+  // A Start now the owner confirmed above a full active-card limit: Spawn Gate's reserve for exactly this launch admits it.
+  "ALTER TABLE scheduled_starts ADD COLUMN over_limit INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /** Initialize a fresh database or open one already upgraded through 0.229.1. */

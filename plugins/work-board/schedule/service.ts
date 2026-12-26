@@ -3,7 +3,7 @@ import { readGateCapability, withExpectedGateChild } from "../active-limit/gate"
 import { getAttemptByLaunch, isUnresolved } from "../active-limit/gate-store";
 import { getLimit } from "../active-limit/store";
 import { gateReconcileOutput, GATE_PLUGIN } from "../shared/active-gate";
-import { PluginCliError, type BbPluginApi, type PluginRpcHandlers } from "@get-bb/plugin-sdk";
+import { PluginCliError, type BbPluginApi, type ExperimentalPluginRpcHandlerContext, type PluginRpcHandlers } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
 import { publishCommentsChanged, publishTasksChanged } from "../api";
 import { DelegationError, agentTarget, dispatchToTarget, attachThread, presetSpawnEnvironment, presetTarget, publishThreadsChanged, type DispatchTarget } from "../delegate";
@@ -88,13 +88,20 @@ export function scheduleHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<Pl
     if (!bbProjectId) throw new Error("The card's project is not linked to a bb project, so no session can be launched for it");
     return { card, bbProjectId, mode: await resolveMode(bb, bbProjectId) };
   }
-  /** Checks a launch against the mode (running Spawn Gate's builder dry) and returns it ready to store. */
-  async function prepare(input: LaunchInput, ctx: Awaited<ReturnType<typeof context>>, parentThreadId: string): Promise<Launch> {
+  /**
+   * Checks a launch against the mode (running Spawn Gate's builder dry) and returns it ready to store. With `overLimit` the dry run's refusal for the full limit is expected:
+   * it comes after the builder accepted the arguments, and `start.v2` names it by its code.
+   */
+  async function prepare(input: LaunchInput, ctx: Awaited<ReturnType<typeof context>>, parentThreadId: string, overLimit = false): Promise<Launch> {
     const { card, bbProjectId, mode } = ctx;
     if (input.kind === "gate") {
       if (mode !== "spawn_gate") throw new Error("This project does not launch through Spawn Gate's Script or Card mode: start with an agent instead");
       const args = fillKey(input.args?.length ? input.args : splitArgs(startArgsSetting(db, card.projectId)), card.key);
-      await callStart(bb, { projectId: bbProjectId, parentThreadId, args, dryRun: true }).catch((error: unknown) => {
+      const dry = { projectId: bbProjectId, parentThreadId, args, dryRun: true as const };
+      const dryRun = overLimit
+        ? callStartV2(bb, dry).then((answer) => { if (answer.outcome === "refused" && answer.reasonCode !== "project_active_card_limit") throw new Error(answer.message); })
+        : callStart(bb, dry);
+      await dryRun.catch((error: unknown) => {
         const message = errorMessage(error), code = reasonCodeOf(message);
         throw new Error(`The builder refuses these arguments${code ? ` (${code})` : ""}: ${message}`);
       });
@@ -114,7 +121,11 @@ export function scheduleHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<Pl
     changeScheduledStart: removed,
     cancelScheduledStart: removed,
     listScheduledStartLog: removed,
-    async startNow({ taskId, launch: input, actor }) {
+    async startNow({ taskId, launch: input, actor, overLimitConfirmation }, rpc?: ExperimentalPluginRpcHandlerContext) {
+      // The same rule as a role above the limit: only the owner app's confirmation is an exception, and a plugin is named by the host.
+      if (overLimitConfirmation && (rpc?.experimental_caller.kind === "plugin" || actor !== "owner")) throw new Error("An over-limit start is the owner app's own confirmation and is refused for anyone else; nothing was started");
+      if (overLimitConfirmation && cardFacts(db, taskId)?.projectId !== overLimitConfirmation.projectId) throw new Error(`${cardFacts(db, taskId)?.key ?? taskId} is not in the tracker whose full limit was confirmed; nothing was started. Start it again`);
+      const overLimit = overLimitConfirmation !== undefined;
       // The row the person chose decides the route: a card queued for a lead goes to that lead's session, any other card is launched by the builder or an agent.
       // The destination and stay are captured here, before anything is awaited, and carried to the write of the matching path.
       const queued = rowOf(db, taskId);
@@ -123,7 +134,7 @@ export function scheduleHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<Pl
       const executorStay = executor ? currentStay(db, taskId)?.stay ?? null : null;
       // A card queued for a lead goes to that session: no launch, no arguments, no scheduled-start row. A plain `gate` start
       // (what the CLI sends for `start KEY`) means the same for a card queued for a lead.
-      if (input.kind === "thread" || (executor && input.kind === "gate" && !input.args?.length)) return { queueStart: await startQueuedCard(bb, store, { taskId, actor, ...(executor ? { expect: { threadId: executor, stay: executorStay } } : {}) }) };
+      if (input.kind === "thread" || (executor && input.kind === "gate" && !input.args?.length)) return { queueStart: await startQueuedCard(bb, store, { taskId, actor, overLimit, ...(executor ? { expect: { threadId: executor, stay: executorStay } } : {}) }) };
       if (executor) throw new Error(`${cardFacts(db, taskId)?.key ?? taskId} is queued for ${executor}: the session already exists, so no builder arguments or agent apply. Start it with bb work-board start ${cardFacts(db, taskId)?.key ?? taskId}, or take it out of the queue first`);
       const ctx = await context(taskId);
       const { card } = ctx;
@@ -133,11 +144,13 @@ export function scheduleHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<Pl
       const blockers = unfinishedPredecessors(db, taskId);
       if (blockers.length) throw new Error(`${card.key} is blocked by ${blockers.map((blocker) => `${blocker.key} (${blocker.status})`).join(", ")}; only Done predecessors let it start`);
       const parentThreadId = await parentFor(actor, card.projectId);
-      // Nothing is stored before the builder or the agent catalog accepts the launch.
-      const launchSpec = await prepare(input, ctx, parentThreadId);
       // With a limit on, a Spawn Gate start needs Spawn Gate's fresh capability: the slot is reserved by Spawn Gate itself, never by Work Board.
-      const gated = launchSpec.mode === "spawn_gate" && getLimit(db, card.projectId).limit !== null;
+      const gated = input.kind === "gate" && ctx.mode === "spawn_gate" && getLimit(db, card.projectId).limit !== null;
       if (gated && !(await readGateCapability(bb)).ok) throw new PluginCliError(SPAWN_GATE_HOLD, { code: LIMIT_CODE });
+      // The full limit is answered in Work Board's own words and code, before Spawn Gate's dry run would answer it in the builder's.
+      if (gated && !overLimit) precheckGateStart(db, { taskId, ...(await readFactsIfLimited(bb, store, card.projectId)) });
+      // Nothing is stored before the builder or the agent catalog accepts the launch.
+      const launchSpec = await prepare(input, ctx, parentThreadId, gated && overLimit);
       const current = startQueueStay ? await requireWaitingForStart(bb, taskId) : undefined;
       const limited = await readFactsIfLimited(bb, store, card.projectId);
       const start = db.transaction(() => {
@@ -147,8 +160,9 @@ export function scheduleHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<Pl
         // A card that was in no queue when the start was chosen is not started on that choice once it has been queued for a lead.
         if (!queued && rowOf(db, taskId)) throw new Error(`${card.key} was queued while the start was prepared; try again`);
         // A card that needs a new project slot is refused here, in the transaction that would claim the start, before anything launches.
-        if (gated) precheckGateStart(db, { taskId, ...limited }); else admit(db, { taskId, path: "manual start", actor, ...limited });
-        return claimManualStart(db, { taskId, launch: launchSpec, setter: actor, parentThreadId });
+        const excepted = gated && precheckGateStart(db, { taskId, ...limited, overLimit });
+        if (!gated) admit(db, { taskId, path: "manual start", actor, ...limited, overLimit });
+        return claimManualStart(db, { taskId, launch: launchSpec, setter: actor, parentThreadId, overLimit: excepted });
       })();
       publish(taskId, start.projectId);
       try { await launch(bb, store, db, start); } catch (error) {

@@ -48,7 +48,7 @@ export interface AutoStart { recheck(): string | null; revalidate(): Promise<{ r
 export const UNREAD_CLEARS = "a cleared background signal has to be read again before a new start";
 
 /** The claim, in one transaction: the refusals are read again and the row is inserted `sending`; the indexes make a second claim fail whoever it comes from. */
-function claim(db: Database, input: { taskId: string; actor: string; expect?: StartExpectation | undefined; auto?: AutoStart | undefined }, limited: { facts?: WorkFacts; verified?: boolean } = {}): QueueStartRow {
+function claim(db: Database, input: { taskId: string; actor: string; expect?: StartExpectation | undefined; auto?: AutoStart | undefined; overLimit?: boolean | undefined }, limited: { facts?: WorkFacts; verified?: boolean } = {}): QueueStartRow {
   return db.transaction(() => {
     const card = cardFacts(db, input.taskId);
     if (!card) throw new Error("Task not found");
@@ -83,7 +83,7 @@ function claim(db: Database, input: { taskId: string; actor: string; expect?: St
       if (admission.kind === "full" && admission.returning.length) throw new ProjectLimitRefusal(card.key, admission.occupancy.count, admission.limit);
       queue = admission.queue;
     }
-    admit(db, { taskId: card.id, path: "queue start", actor: input.actor, ...limited, queue });
+    admit(db, { taskId: card.id, path: "queue start", actor: input.actor, ...limited, queue, overLimit: input.overLimit });
     const stay = currentStay(db, card.id)!.stay;
     const id = randomUUID(), at = new Date().toISOString();
     try {
@@ -103,7 +103,7 @@ const finish = (db: Database, id: string, from: readonly string[], state: "sent"
   db.prepare<(string | null)[]>(`UPDATE queue_starts SET state=?, error=?, updated_at=?, queued_message_id=COALESCE(?, queued_message_id), hold=CASE WHEN ?='failed' AND hold IS NOT NULL THEN 'closed' ELSE hold END WHERE id=? AND state IN (${from.map((value) => `'${value}'`).join(",")})`).run(state, error, new Date().toISOString(), queuedMessageId ?? null, state, id).changes > 0;
 
 /** Sends the card to the lead it is queued for, when it is that lead's first card. `failed` is a definite failure (a new start may try again); `unknown` is never resent by itself. */
-export async function startQueuedCard(bb: BbPluginApi, store: TasksApiStore, input: { taskId: string; actor: string; expect?: StartExpectation | undefined; auto?: AutoStart | undefined }): Promise<QueueStartInfo> {
+export async function startQueuedCard(bb: BbPluginApi, store: TasksApiStore, input: { taskId: string; actor: string; expect?: StartExpectation | undefined; auto?: AutoStart | undefined; overLimit?: boolean | undefined }): Promise<QueueStartInfo> {
   const db = bb.storage.database();
   const place = rowOf(db, input.taskId);
   // The destination and stay chosen now travel with the start to the claim, so a removal and a new add during the awaits below cannot redirect it.

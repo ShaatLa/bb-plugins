@@ -22,7 +22,7 @@ function holderTip(holder: Holder): string {
     holder.origin ? `Slot since ${changeTime(holder.origin.at)}, ${holder.origin.path}` : null,
     holder.origin?.cause,
     `Keeps the slot: ${holder.reasons.map((reason) => REASON_TEXT[reason]).join(", ")}`,
-    holder.overLimitAssignedAt ? `Latest over-limit assignment by ${OVER_LIMIT_ACTOR}: ${new Date(holder.overLimitAssignedAt).toLocaleString()}. This is history; it does not keep the slot.` : null,
+    holder.overLimitAssignedAt ? `Latest over-limit exception by ${OVER_LIMIT_ACTOR}: ${new Date(holder.overLimitAssignedAt).toLocaleString()}. This is history; it does not keep the slot.` : null,
   ].filter(Boolean).join("\n");
 }
 

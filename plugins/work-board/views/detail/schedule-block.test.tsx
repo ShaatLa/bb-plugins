@@ -169,3 +169,19 @@ it("shows a \"not now\" answer as a refused start the person can try again", asy
   expect((await screen.findByRole("status")).textContent).toMatch(/not now.*Provider pace/i);
   expect(screen.getByRole("button", { name: "Start now" })).toBeTruthy();
 });
+
+it("opens the limit window for a refused Start now and repeats the same launch above the limit on confirmation", async () => {
+  handlers.startNow = (input) => {
+    if (input.overLimitConfirmation) return { scheduledStart: info({ state: "launched", threadId: "thr_new", manual: true }) };
+    throw new Error("project_active_card_limit: EXA-1 cannot take a new active-card slot: 6 of 5 are in use in this project.");
+  };
+  handlers.getActiveCardLimit = () => ({ limit: 5, count: 6 });
+  block();
+  await openForm();
+  fireEvent.click(await enabled("Start now"));
+  const dialog = await screen.findByRole("dialog");
+  expect(dialog.textContent).toContain("6 of 5 active cards. Start EXA-1 above the limit?");
+  fireEvent.click(within(dialog).getByRole("button", { name: "Start above the limit" }));
+  await waitFor(() => expect(calls).toContainEqual(["startNow", { taskId: "t1", actor: "owner", launch: { kind: "gate" }, overLimitConfirmation: { allowOverLimit: true, projectId: "proj_t" } }]));
+  await waitFor(() => expect(document.querySelector("[data-start-later]")).toBeNull());
+});

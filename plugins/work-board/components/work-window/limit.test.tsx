@@ -137,14 +137,14 @@ it("shows no started cap with the limit off", async () => {
   expect((await openLimit()).textContent).not.toContain("started (2× limit");
 });
 
-it("puts where a held slot came from into the card's tooltip, with the latest over-limit assignment", async () => {
+it("puts where a held slot came from into the card's tooltip, with the latest over-limit exception", async () => {
   state.origin = { path: "turn started", at: "2026-01-02T03:04:05.000Z", cause: "a pause ended and the card took its slot back without a new admission" };
   state.assigned = "2026-01-02T03:04:05.000Z";
   render(<WorkWindow projectId="project_example" />);
   let dialog = await openMenu();
   expect(tip(dialog)).toContain("EXA-1 · Example card\nSlot since ");
   expect(tip(dialog)).toContain(", turn started\na pause ended and the card took its slot back without a new admission\nKeeps the slot: lead");
-  expect(tip(dialog)).toContain(`Latest over-limit assignment by owner-app route (caller unverified): ${new Date(state.assigned).toLocaleString()}. This is history; it does not keep the slot.`);
+  expect(tip(dialog)).toContain(`Latest over-limit exception by owner-app route (caller unverified): ${new Date(state.assigned).toLocaleString()}. This is history; it does not keep the slot.`);
   cleanup();
   state.origin = null;
   state.assigned = undefined;

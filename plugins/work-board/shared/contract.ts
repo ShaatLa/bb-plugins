@@ -1191,8 +1191,10 @@ export const tasksRpcContract = {
   cancelScheduledStart: { input: z.looseObject({}), output: z.never() },
   listScheduledStartLog: { input: z.looseObject({}), output: z.never() },
   // Start now: validates the launch, then launches at once; the answer is the start's final state.
+  // `overLimitConfirmation` is sent only to repeat a start the full active-card limit refused, after the owner app's window showed the count: `projectId` is the tracker whose count it showed.
+  // It starts the card above the limit; the route cannot prove who sent it, so every record of it says so.
   startNow: {
-    input: z.object({ taskId: idSchema, launch: startNowLaunchSchema, actor: z.string().min(1) }).strict(),
+    input: z.object({ taskId: idSchema, launch: startNowLaunchSchema, actor: z.string().min(1), overLimitConfirmation: z.object({ allowOverLimit: z.literal(true), projectId: idSchema }).strict().optional() }).strict(),
     output: z.union([scheduleResultSchema, z.object({ queueStart: queueStartSchema }).strict()]),
   },
   // The answer to a start to a session whose outcome is unknown: it arrived (`sent`) or it did not (`not-sent`).

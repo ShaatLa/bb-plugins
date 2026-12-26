@@ -10,9 +10,10 @@ import { dropEpisode, openHandoffs } from "./background-episodes";
 import { asResumed, claimedAhead, forgetReturn, returnedHolders, returnQueue, type Returner, type ReturnQueue, type ReturnKind } from "../pause/returners";
 import { isClosedIn } from "../db/status-sql";
 import { ACTIVE_CARD_LIMIT_CODE, OVER_LIMIT_ACTOR } from "../shared/active-limit";
-import { getLimit, insertReservation, openReservationOf, OVER_LIMIT_OVERAGE_CAUSE, OVER_LIMIT_PATH_HOLDER, OVER_LIMIT_PATH_NO_SLOT, OVER_LIMIT_PATH_UNVERIFIED, recordAudit, setOverage, settleAttempt, type Reservation } from "./store";
+import { getLimit, insertReservation, openReservationOf, OVER_LIMIT_OVERAGE_CAUSE, OVER_LIMIT_PATH_HOLDER, OVER_LIMIT_PATH_NO_SLOT, OVER_LIMIT_PATH_UNVERIFIED, OVER_LIMIT_START_OVERAGE_CAUSE, OVER_LIMIT_START_PATH, recordAudit, setOverage, settleAttempt, type Reservation } from "./store";
 import { livePauseSql } from "../pause/live";
 import { slotRuling, startCap } from "./started";
+import { cardComment } from "../notices/once";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
@@ -99,9 +100,9 @@ export function inspectAdmission(db: Database, taskId: string, facts?: WorkFacts
  * Takes a slot for `taskId`, inside the caller's transaction, or throws `ProjectLimitRefusal`. With `reserve` a new slot is held by a reservation (one per card and
  * path, so a retry of the same launch finds its own); without it the caller's own write (a link, a start row) is the hold. The refusal is audited after the
  * enclosing transaction has unwound, so a rollback never erases it. `tolerate` is for a session that already exists (Spawn Gate's attach): it is admitted
- * and the overage is left to the sweep to record.
+ * and the overage is left to the sweep to record. `overLimit` is the owner app's confirmed Start now: a full limit admits the card and records the exception.
  */
-export function admit(db: Database, input: { queue?: OccupancyOptions | undefined; taskId: string; path: AdmissionPath; actor: string; threadId?: string; facts?: WorkFacts | undefined; verified?: boolean | undefined; reserve?: boolean; tolerate?: boolean; exceptQueueStart?: string | undefined }): Admission {
+export function admit(db: Database, input: { queue?: OccupancyOptions | undefined; taskId: string; path: AdmissionPath; actor: string; threadId?: string; facts?: WorkFacts | undefined; verified?: boolean | undefined; reserve?: boolean; tolerate?: boolean; overLimit?: boolean | undefined; exceptQueueStart?: string | undefined }): Admission {
   const card = cardOf(db, input.taskId)!;
   // A fresh launch never reuses or settles another launch's reservation: no call carries a durable attempt id, so the same card, path or session proves nothing.
   // Both hold stores are checked: a Work Board start never begins beside an unresolved Spawn Gate attempt of the card, and the reverse holds in the gate's own admission.
@@ -123,6 +124,10 @@ export function admit(db: Database, input: { queue?: OccupancyOptions | undefine
       return { kind: "admitted", occupancy: result.occupancy, reservation: null };
     }
     const { occupancy, limit } = result;
+    if (input.overLimit) {
+      recordStartException(db, input.taskId, occupancy.count, limit);
+      return { kind: "admitted", occupancy, reservation: null };
+    }
     queueMicrotask(() => { try { recordAudit(db, { projectId: card.project_id, taskId: input.taskId, taskKey: card.key, path: input.path, actor: input.actor, outcome: "refused", occupancy: occupancy.count, limit, cause: holdText(occupancy.count, limit) }); } catch { /* the database may be closed */ } });
     throw new ProjectLimitRefusal(card.key, occupancy.count, limit);
   }
@@ -142,6 +147,23 @@ export function admit(db: Database, input: { queue?: OccupancyOptions | undefine
   const reservation = input.reserve ? insertReservation(db, { projectId: card.project_id, taskId: input.taskId, path: input.path, actor: input.actor, threadId: input.threadId }) : null;
   recordAudit(db, { projectId: card.project_id, taskId: input.taskId, taskKey: card.key, path: input.path, actor: input.actor, outcome: "admitted", occupancy: result.occupancy.count + 1, limit: getLimit(db, card.project_id).limit, cause: ruled(reservation ? `slot reserved (${reservation.id})` : "slot taken by the start") });
   return { ...result, reservation };
+}
+
+/**
+ * The card takes a slot above a full limit by the owner's confirmed Start now: one audit entry, the card comment and, when this start is what takes the project from at the limit
+ * to above it, the overage episode. Inside the transaction that claims the start, so a claim that fails records nothing.
+ */
+function recordStartException(db: Database, taskId: string, occupied: number, limit: number): void {
+  const { project_id: projectId, key } = cardOf(db, taskId)!;
+  const base = { projectId, taskId, taskKey: key, actor: OVER_LIMIT_ACTOR, limit };
+  const before = `${holdText(occupied, limit)} before this start`;
+  forgetReturn(db, taskId);
+  recordAudit(db, { ...base, path: OVER_LIMIT_START_PATH, outcome: "admitted", occupancy: occupied + 1, cause: `started above the limit by the owner-app route (caller unverified): ${before}; new starts wait while no slot is free` });
+  if (occupied === limit && getLimit(db, projectId).overageSince === null) {
+    setOverage(db, projectId, { since: new Date().toISOString(), cause: OVER_LIMIT_START_OVERAGE_CAUSE });
+    recordAudit(db, { ...base, path: "manual start", outcome: "overage", occupancy: occupied + 1, cause: `${OVER_LIMIT_START_OVERAGE_CAUSE}: ${holdText(occupied + 1, limit)}; later starts are held, nothing is stopped` });
+  }
+  cardComment(db, taskId, `Active-card limit exception on ${key}: started above the limit (${before}) by ${OVER_LIMIT_ACTOR}, Start now. New starts wait while no slot is free`, new Date().toISOString());
 }
 
 /**
@@ -389,16 +411,22 @@ export function noteResume(db: Database, taskId: string, hold: { occupied: numbe
 
 /**
  * The read-only look before a Work Board start that Spawn Gate will admit (the slot is Spawn Gate's to reserve, never Work Board's): the card has no unresolved launch and a new
- * slot is free. Throws what `admit` would, but writes and audits nothing; the gate's own reserve arbitrates the race.
+ * slot is free. Throws what `admit` would; the gate's own reserve arbitrates the race. It writes nothing, except with `overLimit` (the owner app's confirmed Start now) at a full
+ * limit: the exception is recorded and true says the launch must carry it to that reserve.
  */
-export function precheckGateStart(db: Database, input: { queue?: OccupancyOptions | undefined; taskId: string; facts?: WorkFacts | undefined; verified?: boolean | undefined }): void {
+export function precheckGateStart(db: Database, input: { queue?: OccupancyOptions | undefined; taskId: string; facts?: WorkFacts | undefined; verified?: boolean | undefined; overLimit?: boolean | undefined }): boolean {
   const card = cardOf(db, input.taskId);
-  if (!card) return;
+  if (!card) return false;
   const unresolved = openGateAttemptOf(db, input.taskId) ?? openReservationOf(db, input.taskId);
   if (unresolved) throw new LaunchUnresolvedRefusal(card.key, unresolved.state as "reserved" | "unknown" | "attachment_pending");
   const result = inspectAdmission(db, input.taskId, input.facts, input.verified, input.queue);
-  if (result.kind === "full") throw new ProjectLimitRefusal(card.key, result.occupancy.count, result.limit);
+  if (result.kind === "full") {
+    if (!input.overLimit) throw new ProjectLimitRefusal(card.key, result.occupancy.count, result.limit);
+    recordStartException(db, input.taskId, result.occupancy.count, result.limit);
+    return true;
+  }
   if (result.kind === "unproven") throw new OccupancyProofRefusal(card.key, result.occupancy.count, result.limit, result.occupancy.unresolved[0]);
+  return false;
 }
 
 /**

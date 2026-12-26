@@ -6,6 +6,7 @@ import { readyPlace } from "../../shared/queue-place";
 import type { CardQueue } from "../../shared/contract";
 import { useTasksQuery, useTasksRpc } from "../../shell/data";
 import { IconButton } from "./icon-button";
+import { useStartNow } from "./over-limit";
 import { ThreadChooserDialog } from "./thread-chooser-dialog";
 
 const REREAD_MS = 60_000;
@@ -17,7 +18,7 @@ const clock = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: "2-d
  * A card queued for a lead shows that thread; a card with no lead shows why it is not started yet (capacity changes without events, so it is read again every minute).
  * A lead's current card that can start has a Start now: it sends the card to that session (nothing starts by itself).
  */
-export function QueueBlock({ taskId, projectId, queue }: { taskId: string; projectId: string; queue?: CardQueue }) {
+export function QueueBlock({ taskId, projectId, taskKey, queue }: { taskId: string; projectId: string; taskKey: string; queue?: CardQueue }) {
   const rpc = useTasksRpc();
   const entries = useTasksQuery(async (client) => (await client.call("projectQueueList", { projectId })).entries, ["tasks:changed"], [projectId, queue?.threadId, queue?.kind, queue?.position], { enabled: !!queue });
   const [choosing, setChoosing] = useState(false);
@@ -33,6 +34,7 @@ export function QueueBlock({ taskId, projectId, queue }: { taskId: string; proje
     setBusy(true); setError(null);
     try { await action(); } catch (cause) { setError(errorMessage(cause)); } finally { setBusy(false); }
   };
+  const startNow = useStartNow({ taskId, projectId, taskKey, run: (call) => void act(call) });
   const spot = entries.data ? readyPlace(entries.data, taskId) : undefined;
   const takes = spot?.waiting ? `Takes place ${spot.place} when free` : null;
   const place = spot && !spot.waiting ? `${spot.place} of ${spot.total}` : null;
@@ -51,7 +53,7 @@ export function QueueBlock({ taskId, projectId, queue }: { taskId: string; proje
               <IconButton label="Move down in the queue" icon="ArrowDown" disabled={busy || !spot?.later} onClick={() => move(spot!.later!.position)} />
             </>
           ) : null}
-          {startsHere ? <IconButton label="Start now" icon="Play" disabled={busy} onClick={() => void act(() => rpc.call("startNow", { taskId, launch: { kind: "thread" }, actor: "owner" }))} /> : null}
+          {startsHere ? <IconButton label="Start now" icon="Play" disabled={busy || startNow.asking} onClick={() => startNow.start({ kind: "thread" })} /> : null}
           {queue ? (
             <IconButton label="Remove from queue" icon="Trash2" disabled={busy} onClick={() => void act(() => rpc.call("queueRemove", { taskId, actor: "owner" }))} />
           ) : (
@@ -76,6 +78,7 @@ export function QueueBlock({ taskId, projectId, queue }: { taskId: string; proje
         ) : <span className="text-muted-foreground">None</span>}
         {error ? <p role="alert" className="text-destructive [overflow-wrap:anywhere]">{error}</p> : null}
       </div>
+      {startNow.dialog}
       {choosing ? <ThreadChooserDialog kind="queue" taskId={taskId} projectId={projectId} onClose={() => setChoosing(false)} /> : null}
     </section>
   );

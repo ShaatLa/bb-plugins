@@ -15,9 +15,7 @@ import { useRpc } from "@get-bb/plugin-sdk/app";
 import type { DelegationRpcContract } from "../../delegate/contract.js";
 import { errorMessage } from "../../shared/errors.js";
 import { useTasksQuery, useTasksRpc } from "../../shell/data.js";
-import { ACTIVE_CARD_LIMIT_CODE } from "../../shared/active-limit.js";
-import { Button } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { OverLimitDialog, isLimitRefusal } from "./over-limit.js";
 
 import { rolelessLabel, rolelessSummary, type RoleAvailability } from "../../session-roles/guidance";
 import { isOracleRole, UI_ORACLE_ROLE } from "../../shared/session-roles.js";
@@ -30,8 +28,6 @@ const ROLE_BOX = "min-w-0 max-w-[65%] shrink";
 const noRoleLabel = (availability?: RoleAvailability) => availability ? rolelessLabel(availability) : "No role";
 
 type RoleRequest = z.infer<DelegationRpcContract["updateTaskThreadRole"]["input"]>;
-/** The refusal of a role that needs a slot at a full limit: its code when the client keeps it, otherwise its exact message prefix. */
-const isLimitRefusal = (error: unknown) => (typeof error === "object" && error !== null && "code" in error && error.code === ACTIVE_CARD_LIMIT_CODE) || errorMessage(error).startsWith(`${ACTIVE_CARD_LIMIT_CODE}:`);
 /** The exception the owner is asked to confirm: the request the full limit refused, and the count the question showed for the tracker it was read in. */
 interface OverLimitAsk { request: RoleRequest; projectId: string; count: number; limit: number; roleName: string }
 
@@ -90,21 +86,7 @@ function RolePicker({ task, thread, roles, onError }: { task: Task; thread: Task
       {thread.role === "lead" && thread.historicalLead ? <option value={REACTIVATE}>Make active lead</option> : null}
     </select>
   );
-  const dialog = ask ? (
-    <Dialog open onOpenChange={(open) => { if (!open) setAsk(null); }}>
-      <DialogContent>
-        <DialogHeader>
-          <DialogTitle>The active-card limit is full</DialogTitle>
-          <DialogDescription>{ask.count} of {ask.limit} active cards. Assign {ask.roleName} to {thread.title || thread.threadId} above the limit?</DialogDescription>
-        </DialogHeader>
-        <p className="text-sm text-muted-foreground">This is an exception to the limit, recorded on the card and in the active-card log. Nothing is stopped; new starts wait while no slot is free.</p>
-        <DialogFooter>
-          <Button type="button" variant="outline" onClick={() => setAsk(null)}>Cancel</Button>
-          <Button type="button" onClick={() => void confirm()}>Assign above the limit</Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  ) : null;
+  const dialog = ask ? <OverLimitDialog count={ask.count} limit={ask.limit} question={`Assign ${ask.roleName} to ${thread.title || thread.threadId} above the limit?`} confirmLabel="Assign above the limit" onConfirm={() => void confirm()} onCancel={() => setAsk(null)} /> : null;
   // An open list shows the full name when opened; a list that cannot change has no such way, so its name is in a tooltip.
   return <>{readOnly ? <FullRoleName text={selected}>{picker}</FullRoleName> : picker}{dialog}</>;
 }

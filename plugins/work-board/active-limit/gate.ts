@@ -224,7 +224,8 @@ export function gateService(bb: BbPluginApi, store: TasksApiStore) {
         const ignore = input.workBoardLaunchId === undefined ? {} : { ignoreLaunchId: input.workBoardLaunchId };
         // An automatic start yields to a paused card that became ready after its claim; any other launch is judged as ever.
         const admission = (isAutoUnassigned ? queueAdmission : inspectAdmission)(db, input.taskId, host.facts, host.verified, ignore);
-        if (admission.kind === "full") return { answer: held("project_active_card_limit", `project active-card limit: ${admission.occupancy.count} of ${admission.limit} slots in use`, true, { occupied: admission.occupancy.count, limit: admission.limit }), refusedAt: { occupied: admission.occupancy.count, limit: admission.limit, key: now.task.key } };
+        // The owner confirmed this launch above the full limit: the exception is already recorded with its claim, and it holds for this launch id only.
+        if (admission.kind === "full" && !launchRow?.overLimit) return { answer: held("project_active_card_limit", `project active-card limit: ${admission.occupancy.count} of ${admission.limit} slots in use`, true, { occupied: admission.occupancy.count, limit: admission.limit }), refusedAt: { occupied: admission.occupancy.count, limit: admission.limit, key: now.task.key } };
         if (admission.kind === "started_cap") return { answer: held("project_active_card_limit", queueHoldText({ occupied: admission.started, limit: admission.cap, cap: { datePaused: admission.datePaused } }), true, { occupied: admission.started, limit: admission.cap }) };
         // Nothing is inserted or booked while the host cannot show which cards running sessions work on: the same request can be sent again.
         if (admission.kind === "unproven") return { answer: held("scope_mismatch", proofMessage(diagnosticText(admission.occupancy.unresolved[0])), true), proofHeldAt: { occupied: admission.occupancy.count, limit: admission.limit, key: now.task.key, detail: diagnosticText(admission.occupancy.unresolved[0]) } };
@@ -235,7 +236,7 @@ export function gateService(bb: BbPluginApi, store: TasksApiStore) {
         const attempt = insertAttempt(db, { attemptId: input.attemptId, taskId: input.taskId, taskKey: now.task.key, projectId, bbProjectId: input.bbProjectId, parentThreadId: input.parentThreadId, role: input.role, launchId: input.workBoardLaunchId ?? null, slot });
         if (slot === "new") forgetReturn(db, input.taskId);
         const count = computeOccupancy(db, projectId, host.facts, host.verified ?? true).count;
-        const cause = `slot reserved for a Spawn Gate launch (${attempt.reservationId}, ${slot === "exempt" ? "exempt" : slot === "existing" ? EXISTING_SLOT_CAUSE : "a new slot"})`;
+        const cause = `slot reserved for a Spawn Gate launch (${attempt.reservationId}, ${slot === "exempt" ? "exempt" : slot === "existing" || admission.kind === "full" ? EXISTING_SLOT_CAUSE : "a new slot"})`;
         recordAudit(db, { projectId, taskId: input.taskId, taskKey: attempt.taskKey, path: PATH, actor: ACTOR, outcome: "admitted", occupancy: count, limit, cause: ruled ? ruled(cause) : cause });
         return { answer: receiptOf(attempt) };
       });

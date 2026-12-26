@@ -44,7 +44,7 @@ const holderSchema = z.object({
   origin: z.object({ path: z.string(), at: z.string(), cause: z.string() }).strict().nullable(),
   /** The identity of the turn claim holding the slot, for the owner's release. */
   turnClaim: z.object({ dispatchKey: z.string(), claimedAt: z.string() }).strict().optional(),
-  /** When a role was last assigned to this card above the limit through the owner-app route, in this tracker: history, not a reason the card holds its slot. */
+  /** When this card last got a role or a Start now above the limit through the owner-app route, in this tracker: history, not a reason the card holds its slot. */
   overLimitAssignedAt: z.string().optional(),
 }).strict();
 

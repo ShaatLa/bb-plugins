@@ -19,8 +19,9 @@ describe("a database written with the removed switches off", () => {
       db.prepare("INSERT INTO pause_modes(project_id,mode,changed_at) VALUES (?,'off',?)").run(project.id, at);
       db.prepare("INSERT INTO queue_modes(project_id,mode,changed_at) VALUES (?,'off',?)").run(project.id, at);
       db.prepare("INSERT INTO git_sync_projects(project_id,payload) VALUES (?,?)").run(project.id, JSON.stringify({ enabled: false, repositories: ["example/service"], titleDiscovery: false }));
-      // The last migration has not run on that database yet.
-      db.prepare("DELETE FROM schema_version WHERE version=?").run(BASELINE_VERSION + MIGRATIONS.length);
+      // The migration that drops the stored title discovery has not run on that database yet.
+      const dropsTitleDiscovery = MIGRATIONS.findIndex((migration) => typeof migration === "string" && migration.includes("$.titleDiscovery"));
+      db.prepare("DELETE FROM schema_version WHERE version=?").run(BASELINE_VERSION + dropsTitleDiscovery + 1);
 
       const store = createStore(bb);
       registerTasksApi(bb, store);

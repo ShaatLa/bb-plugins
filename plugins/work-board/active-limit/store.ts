@@ -105,6 +105,10 @@ export function recordAudit(db: Database, entry: AuditEntry): boolean {
  * write, holds none, or the host read could not tell: only the first may be read as where a slot came from.
  */
 const OVER_LIMIT_PATH = `${OVER_LIMIT_ACTOR}: role assigned above the limit`;
+/** The audit path of a Start now above the limit: the start took the card's slot. */
+export const OVER_LIMIT_START_PATH = `${OVER_LIMIT_ACTOR}: card started above the limit`;
+/** The cause of an overage episode that such a start opened. */
+export const OVER_LIMIT_START_OVERAGE_CAUSE = "owner_app_start_exception";
 /** How the launch audit words an attempt of a card that already held its slot: it gave the card none, so it is not the slot's origin. */
 export const EXISTING_SLOT_CAUSE = "the card already holds a slot";
 /** The audit path of the start queue's holds and reminders: none of them gives a card a slot. */
@@ -115,7 +119,7 @@ export const OVER_LIMIT_PATH_UNVERIFIED = `${OVER_LIMIT_PATH}, slot not verified
 /** The cause of an overage episode that this kind of assignment opened. */
 export const OVER_LIMIT_OVERAGE_CAUSE = "owner_app_role_exception";
 
-/** The latest over-limit assignment of each card in this tracker, read by id from the audit (not from its newest rows). */
+/** The latest over-limit assignment or start of each card in this tracker, read by id from the audit (not from its newest rows). */
 export function lastOverLimitAssignments(db: Database, projectId: string, taskIds: readonly string[]): Map<string, string> {
   if (!taskIds.length) return new Map();
   return new Map(db.prepare<[string, string, string], { task_id: string; at: string }>(

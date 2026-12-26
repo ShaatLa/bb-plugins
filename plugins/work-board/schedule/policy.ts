@@ -50,7 +50,7 @@ const startV2Output = z.union([
  * Spawn Gate's `start.v2` for a start of a project with an active-card limit: the same input as `start`, plus the id of the Work Board launch row it was claimed under, so
  * Spawn Gate maps one launch to one attempt. A refusal is confirmed before anything minted; anything thrown may have started a session.
  */
-export async function callStartV2(bb: BbPluginApi, input: { projectId: string; parentThreadId: string; args: string[]; dryRun: false; workBoardLaunchId: string; machine?: string }) {
+export async function callStartV2(bb: BbPluginApi, input: { projectId: string; parentThreadId: string; args: string[]; machine?: string } & ({ dryRun: false; workBoardLaunchId: string } | { dryRun: true })) {
   return bb.sdk.plugins.callRpc({ pluginId: GATE_PLUGIN_ID, method: "start.v2", input, outputSchema: startV2Output });
 }
 

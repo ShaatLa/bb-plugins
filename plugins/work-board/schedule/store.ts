@@ -32,13 +32,15 @@ export interface ScheduledStart {
   retryAfter: string | null;
   /** Sticky structural attachment refusal reason; later callbacks cannot convert this child to lead. */
   autoAttachBlocked: string | null;
+  /** The owner confirmed this start above a full active-card limit. */
+  overLimit: boolean;
   createdAt: string; updatedAt: string;
 }
 interface Row {
   id: string; task_id: string; project_id: string; start_at: string; mode: StartMode; builder_args: string | null; agent: string | null; extra_instructions: string | null;
   setter: string; state: StartState; launch_id: string | null; attempted_at: string | null; thread_id: string | null; parent_thread_id: string | null;
   attached: number; error: string | null; reason_code: string | null; manual: number; queue_stay: string | null;
-  origin: string | null; retry_after: string | null; auto_attach_blocked: string | null; created_at: string; updated_at: string;
+  origin: string | null; retry_after: string | null; auto_attach_blocked: string | null; over_limit: number; created_at: string; updated_at: string;
 }
 /** The notice of such a refusal; it goes to the project's manager only. */
 export const CARD_REFUSED_NOTICE = "card_refused";
@@ -53,7 +55,7 @@ export const toStart = (row: Row): ScheduledStart => ({
   builderArgs: row.builder_args ? (JSON.parse(row.builder_args) as string[]) : null, agent: row.agent ? (JSON.parse(row.agent) as StartAgent) : null, extraInstructions: row.extra_instructions,
   setter: row.setter, state: row.state, launchId: row.launch_id, attemptedAt: row.attempted_at,
   threadId: row.thread_id, parentThreadId: row.parent_thread_id, attached: row.attached === 1, error: row.error, reasonCode: row.reason_code, manual: row.manual === 1, queueStay: row.queue_stay,
-  origin: row.origin, retryAfter: row.retry_after, autoAttachBlocked: row.auto_attach_blocked,
+  origin: row.origin, retryAfter: row.retry_after, autoAttachBlocked: row.auto_attach_blocked, overLimit: row.over_limit === 1,
   createdAt: row.created_at, updatedAt: row.updated_at,
 });
 
@@ -103,7 +105,7 @@ export function assertMayEdit(db: Database, start: ScheduledStart, actor: string
   throw new Error(`Only the setter (${start.setter}), the project's manager or the owner may resolve this start`);
 }
 
-export interface NewStart { taskId: string; launch: Launch; setter: string; parentThreadId: string }
+export interface NewStart { taskId: string; launch: Launch; setter: string; parentThreadId: string; overLimit?: boolean }
 
 /** Predecessors of a card that are not Done (a canceled or reopened one still blocks), as keys with their statuses. */
 export function unfinishedPredecessors(db: Database, taskId: string): { key: string; status: string }[] {
@@ -127,8 +129,8 @@ export function claimManualStart(db: Database, input: NewStart): ScheduledStart 
     if (sending) throw new Error(`${unsettledText(sending, card.key)}; wait for it or resolve it first (bb work-board start ${card.key} --resolve sent|not-sent)`);
     const at = new Date().toISOString(), id = randomUUID();
     try {
-      db.prepare<(string | null)[]>("INSERT INTO scheduled_starts(id,task_id,project_id,start_at,mode,builder_args,agent,extra_instructions,setter,state,launch_id,attempted_at,parent_thread_id,manual,queue_stay,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,'launching',?,?,?,1,?,?,?)")
-        .run(id, input.taskId, card.projectId, at, ...launchColumns(input.launch), input.setter, randomUUID(), at, input.parentThreadId, currentStay(db, input.taskId)?.stay ?? "", at, at);
+      db.prepare<(string | number | null)[]>("INSERT INTO scheduled_starts(id,task_id,project_id,start_at,mode,builder_args,agent,extra_instructions,setter,state,launch_id,attempted_at,parent_thread_id,manual,queue_stay,over_limit,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,'launching',?,?,?,1,?,?,?,?)")
+        .run(id, input.taskId, card.projectId, at, ...launchColumns(input.launch), input.setter, randomUUID(), at, input.parentThreadId, currentStay(db, input.taskId)?.stay ?? "", input.overLimit ? 1 : 0, at, at);
     } catch (error) {
       if (/UNIQUE/.test(String(error))) throw new Error(`a start for ${card.key} is already in progress or unresolved`);
       throw error;

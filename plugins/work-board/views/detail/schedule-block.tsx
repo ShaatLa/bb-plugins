@@ -5,9 +5,10 @@ import { useThreadName } from "../../components/queue-chip";
 import { BLANK_START, StartLaterForm, hasLaunch, launchOf, type StartLaterValue } from "../../components/start-later-form";
 import type { CardScheduledStart, ScheduledStartInfo } from "../../shared/contract";
 import { errorMessage } from "../../shared/errors";
-import { useTasksQuery, useTasksRpc } from "../../shell/data";
+import { useTasksQuery } from "../../shell/data";
 import { Button } from "@/components/ui/button";
 import { IconButton } from "./icon-button";
+import { useStartNow } from "./over-limit";
 
 const local = (iso: string) => new Date(iso).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
 
@@ -38,7 +39,6 @@ function agentLine(start: ScheduledStartInfo, providers: ReturnType<typeof usePr
  * agent) and, while starting one, the form at full width. After a launch the body shows the session, or why the start did not happen.
  */
 export function ScheduleBlock({ taskId, projectId, taskKey, start, queuedForExecutor = false }: { taskId: string; projectId: string; taskKey: string; start?: CardScheduledStart; queuedForExecutor?: boolean }) {
-  const rpc = useTasksRpc();
   const open = useOpenThread();
   const { providers } = useProviders();
   const detail = useTasksQuery(async (client) => (await client.call("getScheduledStart", { taskId })).scheduledStart, ["tasks:changed"], [taskId, start?.state, start?.at], { relevantTaskIds: [taskId] });
@@ -49,12 +49,13 @@ export function ScheduleBlock({ taskId, projectId, taskKey, start, queuedForExec
   const [error, setError] = useState<string | null>(null);
   const current = detail.data ?? null;
   const launching = current?.state === "launching";
-  const canStart = !busy && mode !== null && hasLaunch(value, mode);
   // One request that validates and launches; the server refuses a start the builder rejects, so nothing is stored until it passes.
-  const startNow = async () => {
+  const act = async (action: () => Promise<void>) => {
     setBusy(true); setError(null);
-    try { await rpc.call("startNow", { taskId, launch: launchOf(value, mode!), actor: "owner" }); detail.refresh(); setEditing(false); } catch (cause) { setError(errorMessage(cause)); } finally { setBusy(false); }
+    try { await action(); } catch (cause) { setError(errorMessage(cause)); } finally { setBusy(false); }
   };
+  const startNow = useStartNow({ taskId, projectId, taskKey, run: (call) => void act(call), onStarted: () => { detail.refresh(); setEditing(false); } });
+  const canStart = !busy && !startNow.asking && mode !== null && hasLaunch(value, mode);
   const canAdd = !editing && !launching && current?.state !== "unknown";
   return (
     <section aria-label="Start" className="mb-2 rounded-md border border-border px-3 py-2 text-xs" data-schedule-block>
@@ -86,11 +87,12 @@ export function ScheduleBlock({ taskId, projectId, taskKey, start, queuedForExec
         <div className="grid gap-2 pb-1 pt-1">
           <StartLaterForm projectId={projectId} taskId={taskId} value={value} onChange={setValue} onReady={setMode} disabled={busy} />
           <div className="flex gap-2">
-            <Button size="sm" className="h-6 px-2 text-xs" disabled={!canStart} onClick={() => void startNow()}>Start now</Button>
+            <Button size="sm" className="h-6 px-2 text-xs" disabled={!canStart} onClick={() => startNow.start(launchOf(value, mode!))}>Start now</Button>
             <Button size="sm" variant="ghost" className="h-6 px-2 text-xs" disabled={busy} onClick={() => { setEditing(false); setError(null); }}>Cancel</Button>
           </div>
         </div>
       ) : null}
+      {startNow.dialog}
     </section>
   );
 }
