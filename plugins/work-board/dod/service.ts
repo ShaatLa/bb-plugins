@@ -5,7 +5,7 @@ import type { TasksApiStore } from "../api";
 import { activeLeadOf, sessionAvailable } from "../plan-exemption/service";
 import { managerOf } from "../queue/store";
 import { consumeGrant, issueGrant } from "../session-roles/grants";
-import { changeDod, readDod, setDodChecked, type DodChange } from "./store";
+import { assertDodChangeAllowed, changeDod, readDod, setDodChecked, type DodChange } from "./store";
 import { normalizeDodText } from "./text";
 import { assertCardOrdinaryBudget } from "../archive/card-size";
 
@@ -164,8 +164,10 @@ export function registerDodTool(bb: BbPluginApi, store: TasksApiStore): void {
         const lead = activeLeadOf(db, task.id);
         const confirmed = lead === caller && await sessionAvailable(bb, caller) ? caller : null;
         if (!service.authority(task.projectId, task.id, caller, confirmed)) throw new Error("Only the project manager or available current lead may authorize this change");
+        const project = store.tasks.getProject(task.projectId);
+        if (!project) throw new Error("Project not found");
         const prior = readDod(db, task.id);
-        if (!prior || prior.frozen) throw new Error("The field is absent or frozen");
+        assertDodChangeAllowed(db, task, project, prior, parsed.change.operation);
         const grant = issueGrant(db, caller, task.projectId, { kind: "dod_change", taskId: task.id, payload: payload(parsed.change), prior: JSON.stringify(prior) });
         return `Authorization ${grant.reference} expires ${grant.expiresAt}`;
       } catch (error) { return refuse(error instanceof Error ? error.message : String(error)); }

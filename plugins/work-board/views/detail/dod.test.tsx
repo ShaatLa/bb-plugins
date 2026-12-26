@@ -640,3 +640,13 @@ it('clears open menu visibility when editability is lost and regained', async ()
   expect(first.parentElement!.className).not.toContain('!opacity-100');
   expect(slot.getByRole('button', { name: 'Actions for Second' }).parentElement!.className).not.toContain('!opacity-100');
 });
+
+it('shows items added to a card that initially had no Definition of done field', async () => {
+  let dod: { frozen: boolean; items: { id: string; text: string; checked: boolean }[] } | null = null;
+  const slot = renderSlot({ component: () => <TasksRefreshProvider><DefinitionOfDone task={task} editable session={false} /></TasksRefreshProvider> }, {}, { rpc: { dodShow: () => ({ dod }) } });
+  await waitFor(() => expect(slot.queryByText('Loading Definition of done…')).toBeNull());
+  expect(slot.queryByLabelText('Definition of done')).toBeNull();
+  dod = { frozen: false, items: [{ id: 'a', text: 'Added later', checked: false }] };
+  await slot.behavior.emitRealtime('tasks:changed', { taskId: task.id });
+  expect(await slot.findByRole('checkbox', { name: 'Added later' })).toBeTruthy();
+});

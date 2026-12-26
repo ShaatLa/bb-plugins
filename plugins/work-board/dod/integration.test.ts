@@ -439,7 +439,7 @@ describe("Definition of done persistence", () => {
     store.tasks.updateProject(target.id, { dodEnabled: "on" });
     store.tasks.moveTaskToProject(legacy.id, target.id);
     expect((await f.call("dodShow", { key: legacy.id })).dod).toBeNull();
-    await expect(f.call("dodChange", { key: legacy.id, change: { operation: "add", text: "item" } })).rejects.toThrow(/no Definition/);
+    await expect(f.call("dodChange", { key: legacy.id, change: { operation: "edit", id: "missing", text: "item" } })).rejects.toThrow(/no Definition/);
   });
   it("rejects secret items atomically and refuses archived-card edits", async () => {
     const f = await setup();
@@ -1011,5 +1011,187 @@ describe("Definition of done notes", () => {
     // Other callers keep the plain response.
     const plain = await f.call("listComments", { taskId: f.task.id });
     expect(plain.comments.some((comment: object) => "subject" in comment)).toBe(false);
+  });
+});
+
+describe("adding Definition of done to a card without one", () => {
+  it("creates the field on a not-started card via dod add, adds a second item, and preserves completion/freeze/export", async () => {
+    const f = await setup();
+    const { createStore } = await import("../api");
+    const { archiveRecords, captureProject, restoreProject } = await import("../archive/storage");
+    const store = createStore(f.bb);
+    const card = store.tasks.createTask({ projectId: f.projectId, title: "Legacy card", status: "todo" });
+    const untouched = store.tasks.createTask({ projectId: f.projectId, title: "Untouched legacy", status: "todo" });
+    expect((await f.call("dodShow", { key: card.key })).dod).toBeNull();
+
+    // Non-add operations still refuse because there is no field yet.
+    expect((await f.tool({ kind: "change", key: card.key, change: { operation: "edit", id: "missing", text: "x" } })).ref).toBeUndefined();
+    await expect(f.call("dodChange", { key: card.key, change: { operation: "remove", id: "missing" } })).rejects.toThrow(/no Definition/);
+
+    // Lead adds the first item through work_board_authorize_dod + bb work-board dod add.
+    f.db.prepare("INSERT INTO task_threads(id,task_id,thread_id,preset_name,title,live_status,attached_at,updated_at,role,historical_lead) VALUES (?,?,?,?,?,?,?,?,?,0)").run(createUlid(), card.id, "thr_lead", "", "Lead", "idle", new Date().toISOString(), new Date().toISOString(), "lead");
+    const firstGrant = await f.tool({ kind: "change", key: card.key, change: { operation: "add", text: "  First criterion  " } }, "thr_lead");
+    expect(firstGrant.ref).toBeTruthy();
+    const firstCli = await f.harness.runCli(["dod", "add", card.key, "--text", "First criterion", "--authorization", firstGrant.ref!], { threadId: "thr_lead" });
+    expect(firstCli.exitCode, firstCli.stderr).toBe(0);
+    const afterFirst = (await f.call("dodShow", { key: card.key })).dod;
+    expect(afterFirst.frozen).toBe(false);
+    expect(afterFirst.items).toHaveLength(1);
+    expect(afterFirst.items[0].text).toBe("First criterion");
+    expect(afterFirst.items[0].checked).toBe(false);
+
+    // Second item is added the same way.
+    const secondGrant = await f.tool({ kind: "change", key: card.key, change: { operation: "add", text: "Second criterion" } }, "thr_lead");
+    expect(secondGrant.ref).toBeTruthy();
+    const secondCli = await f.harness.runCli(["dod", "add", card.key, "--text", "Second criterion", "--authorization", secondGrant.ref!], { threadId: "thr_lead" });
+    expect(secondCli.exitCode, secondCli.stderr).toBe(0);
+    const afterSecond = (await f.call("dodShow", { key: card.key })).dod;
+    expect(afterSecond.items.map((x: any) => x.text)).toEqual(["First criterion", "Second criterion"]);
+
+    const journal = (f.db.prepare("SELECT id FROM comments WHERE task_id=? AND body LIKE 'Definition of done %' ORDER BY dod_order").all(card.id) as { id: string }[]).map(row => store.tasks.getComment(row.id)!);
+    expect(journal.map(c => c.body)).toEqual([
+      'Definition of done created by @thread:thr_lead: ["First criterion"]',
+      expect.stringMatching(/^Definition of done add by @thread:thr_lead: item 2 \S+ "Second criterion"$/),
+    ]);
+    expect(() => validateDodJournal(journal, afterSecond.items)).not.toThrow();
+
+    // Freezes when entering work and unfreezes on return to not-started.
+    await f.call("updateTask", { taskId: card.id, status: "in_progress" });
+    expect((await f.call("dodShow", { key: card.key })).dod.frozen).toBe(true);
+    await expect(f.call("dodChange", { key: card.key, change: { operation: "add", text: "Third" } })).rejects.toThrow(/frozen/);
+    await f.call("updateTask", { taskId: card.id, status: "todo" });
+    expect((await f.call("dodShow", { key: card.key })).dod.frozen).toBe(false);
+
+    // Blocks closing while items are unchecked; closes once checked. Untouched legacy card closes as before.
+    await expect(f.call("updateTask", { taskId: card.id, status: "done" })).rejects.toThrow(/unchecked items/);
+    for (const item of afterSecond.items) {
+      await f.call("dodSetChecked", { key: card.key, id: item.id, checked: true, detail: "https://example.com/proof" });
+    }
+    await f.call("updateTask", { taskId: card.id, status: "done" });
+    expect(store.tasks.getTask(card.id)?.status).toBe("done");
+    await f.call("updateTask", { taskId: untouched.id, status: "done" });
+    expect(store.tasks.getTask(untouched.id)?.status).toBe("done");
+
+    // Exports and imports cleanly.
+    const captured = captureProject(f.bb, store, f.projectId);
+    const exportedCard = captured.records.find(r => r.task.id === card.id)!;
+    expect(exportedCard.definitionOfDone?.items.map(i => i.text)).toEqual(["First criterion", "Second criterion"]);
+    const { createFakePluginHost } = await import("@get-bb/plugin-sdk/testing");
+    const { default: plugin } = await import("../server");
+    const targetHost = createFakePluginHost({ pluginId: "work-board" });
+    await plugin(targetHost.bb);
+    const targetStore = (await import("../api")).createStore(targetHost.bb);
+    restoreProject(targetHost.bb, targetStore, { manifest: captured.manifest, records: await archiveRecords(store, captured, async () => {}) }, new Map(), true);
+    expect(((await targetHost.harness.callRpc("dodShow", { key: card.id })) as any).dod.items.map((x: any) => x.text)).toEqual(["First criterion", "Second criterion"]);
+  });
+
+  it("allows manager and owner to add the first item and refuses unauthorized callers", async () => {
+    const f = await setup();
+    const { createStore } = await import("../api");
+    const store = createStore(f.bb);
+    const managerCard = store.tasks.createTask({ projectId: f.projectId, title: "Manager card", status: "backlog" });
+    const ownerCard = store.tasks.createTask({ projectId: f.projectId, title: "Owner card", status: "backlog" });
+    for (const [thread, role] of [["thr_executor", "executor"], ["thr_qa", "qa"], ["thr_reader", "reader"], ["thr_former_lead", "lead"]]) {
+      f.db.prepare("INSERT INTO task_threads(id,task_id,thread_id,preset_name,title,live_status,attached_at,updated_at,role,historical_lead) VALUES (?,?,?,?,?,?,?,?,?,?)").run(createUlid(), managerCard.id, thread, "", "Session", "idle", new Date().toISOString(), new Date().toISOString(), role, role === "lead" ? 1 : 0);
+    }
+    for (const thread of ["thr_executor", "thr_qa", "thr_reader", "thr_former_lead", "thr_other"]) {
+      const denied = await f.tool({ kind: "change", key: managerCard.key, change: { operation: "add", text: "Nope" } }, thread);
+      expect(denied.ref).toBeUndefined();
+      expect(denied.text).toMatch(/Only the project manager or available current lead/);
+    }
+    expect((await f.harness.runCli(["dod", "add", managerCard.key, "--text", "Nope"], { threadId: "thr_manager" })).exitCode).not.toBe(0);
+    await expect(f.call("dodChange", { key: managerCard.key, change: { operation: "add", text: "Nope" } }, { kind: "plugin", pluginId: "example" })).rejects.toThrow(/Plugin callers/);
+    expect((await f.call("dodShow", { key: managerCard.key })).dod).toBeNull();
+
+    // Project manager succeeds via grant + CLI.
+    const grant = await f.tool({ kind: "change", key: managerCard.key, change: { operation: "add", text: "Manager item" } });
+    expect(grant.ref).toBeTruthy();
+    const res = await f.harness.runCli(["dod", "add", managerCard.key, "--text", "Manager item", "--authorization", grant.ref!], { threadId: "thr_manager" });
+    expect(res.exitCode, res.stderr).toBe(0);
+    expect((await f.call("dodShow", { key: managerCard.key })).dod.items.map((x: any) => x.text)).toEqual(["Manager item"]);
+
+    // Owner succeeds directly via RPC without a grant.
+    const ownerRes = await f.call("dodChange", { key: ownerCard.key, change: { operation: "add", text: "Owner item" } });
+    expect(ownerRes.dod.frozen).toBe(false);
+    expect(ownerRes.dod.items.map((x: any) => x.text)).toEqual(["Owner item"]);
+  });
+
+  it("allows creation in planning before approval, freezes on approval, and rejects stale grants", async () => {
+    const f = await setup();
+    const { createStore } = await import("../api");
+    const { createPlanStore } = await import("../plans/store");
+    const store = createStore(f.bb);
+    store.tasks.updateProject(f.projectId, { planning: "optional" });
+    const card = store.tasks.createTask({ projectId: f.projectId, title: "Planned card", status: "planning" });
+    const plans = createPlanStore(f.db, store.tasks);
+    const owner = { kind: "person" as const, threadId: null, name: "Owner" };
+    plans.save({ taskId: card.id, op: "replace", baseVersion: 0, body: "# Plan\n\n## Steps\nWork.\n", summary: "v1", author: owner });
+
+    // Stale grant prepared before another actor adds the first item is rejected.
+    const stale = await f.tool({ kind: "change", key: card.key, change: { operation: "add", text: "Concurrent" } });
+    expect(stale.ref).toBeTruthy();
+    await f.call("dodChange", { key: card.key, change: { operation: "add", text: "In planning" } });
+    expect((await f.call("dodShow", { key: card.key })).dod.frozen).toBe(false);
+    await expect(f.call("dodChange", { key: card.key, change: { operation: "add", text: "Concurrent" }, authorization: stale.ref })).rejects.toThrow(/different change/);
+
+    // Approving the plan freezes the newly created field.
+    plans.setState(card.id, "in_review", owner);
+    plans.setState(card.id, "approved", owner);
+    expect((await f.call("dodShow", { key: card.key })).dod.frozen).toBe(true);
+    await expect(f.call("dodChange", { key: card.key, change: { operation: "add", text: "After approval" } })).rejects.toThrow(/frozen/);
+  });
+
+  it("refuses creation with a named reason on started, closed, archived, approved-plan, exempted, and epic cards", async () => {
+    const f = await setup();
+    const { createStore } = await import("../api");
+    const { createPlanStore } = await import("../plans/store");
+    const { writeExemption } = await import("../plan-exemption/record");
+    const store = createStore(f.bb);
+    store.tasks.updateProject(f.projectId, { planning: "optional", planExemptionPolicy: "manager" });
+    const plans = createPlanStore(f.db, store.tasks);
+    const owner = { kind: "person" as const, threadId: null, name: "Owner" };
+
+    const started = store.tasks.createTask({ projectId: f.projectId, title: "Started", status: "in_progress" });
+    const closed = store.tasks.createTask({ projectId: f.projectId, title: "Closed", status: "done" });
+    const archived = store.tasks.createTask({ projectId: f.projectId, title: "Archived", status: "done" });
+    await f.call("archiveTask", { taskId: archived.id, archived: true });
+    const approved = store.tasks.createTask({ projectId: f.projectId, title: "Approved plan", status: "todo" });
+    plans.save({ taskId: approved.id, op: "replace", baseVersion: 0, body: "# Plan\n\n## Steps\nWork.\n", summary: "v1", author: owner });
+    plans.setState(approved.id, "in_review", owner);
+    plans.setState(approved.id, "approved", owner);
+    const postApprovalDraft = store.tasks.createTask({ projectId: f.projectId, title: "Post-approval draft", status: "todo" });
+    plans.save({ taskId: postApprovalDraft.id, op: "replace", baseVersion: 0, body: "# Plan\n\n## Steps\nWork.\n", summary: "v1", author: owner });
+    plans.setState(postApprovalDraft.id, "in_review", owner);
+    plans.setState(postApprovalDraft.id, "approved", owner);
+    plans.save({ taskId: postApprovalDraft.id, op: "replace", baseVersion: 1, body: "# Plan\n\n## Steps\nMore.\n", summary: "v2", author: owner });
+    const exempted = store.tasks.createTask({ projectId: f.projectId, title: "Exempted", status: "todo" });
+    writeExemption(f.db, exempted.id, { reason: "Small fix", byThreadId: "thr_manager", at: new Date().toISOString() });
+    const epic = store.tasks.createTask({ projectId: f.projectId, title: "Epic", type: "epic", status: "backlog" });
+
+    // Grant prepared while eligible still refuses and rolls back if card moves to started before execution.
+    const moved = store.tasks.createTask({ projectId: f.projectId, title: "Moved", status: "todo" });
+    const grantBeforeMove = await f.tool({ kind: "change", key: moved.key, change: { operation: "add", text: "Late" } });
+    expect(grantBeforeMove.ref).toBeTruthy();
+    await f.call("updateTask", { taskId: moved.id, status: "in_progress" });
+    const movedCli = await f.harness.runCli(["dod", "add", moved.key, "--text", "Late", "--authorization", grantBeforeMove.ref!], { threadId: "thr_manager" });
+    expect(movedCli.exitCode).not.toBe(0);
+    expect(movedCli.stderr).toMatch(/started/);
+    expect((await f.call("dodShow", { key: moved.key })).dod).toBeNull();
+
+    for (const [card, pattern] of [
+      [started, /started/],
+      [closed, /closed/],
+      [archived, /archived/],
+      [approved, /approved plan/],
+      [postApprovalDraft, /approved plan/],
+      [exempted, /plan exemption/],
+      [epic, /epic/i],
+    ] as const) {
+      const toolRes = await f.tool({ kind: "change", key: card.key, change: { operation: "add", text: "Item" } });
+      expect(toolRes.ref).toBeUndefined();
+      expect(toolRes.text).toMatch(pattern);
+      await expect(f.call("dodChange", { key: card.key, change: { operation: "add", text: "Item" } })).rejects.toThrow(pattern);
+      expect((await f.call("dodShow", { key: card.key })).dod).toBeNull();
+    }
   });
 });

@@ -2,7 +2,10 @@ import { randomUUID } from "node:crypto";
 import { revokeDodCheckGrants, revokeDodOverrideGrants } from "./grants";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksStore } from "../db";
+import type { Project, Task } from "../db/types";
+import { planExemptionActive } from "../plan-exemption/record";
 import { isClosedStatus } from "../shared/workflow-policy";
+import { freezesDod } from "./lifecycle";
 import { normalizeDodItems, normalizeDodText } from "./text";
 import { dodChangeNote, dodMarkNote } from "./journal";
 
@@ -32,16 +35,54 @@ export function createDod(db: Database, store: Pick<TasksStore, "createComment">
   store.createComment({ taskId, kind: "system", authorName: actor, body: `Definition of done created by ${actor}: ${JSON.stringify(items)}` });
 }
 
+/** Reason editing an existing Definition of done is refused regardless of frozen state, or null. */
+export function dodEditRefusal(task: Pick<Task, "archivedAt" | "status">, project: Project): string | null {
+  if (task.archivedAt) return "Cannot edit Definition of done on an archived card";
+  if (isClosedStatus(project, task.status)) return "Cannot edit Definition of done on a closed card";
+  return null;
+}
+
+/** Reason creating a Definition of done on a card without one is refused, or null. */
+export function dodCreationRefusal(db: Database, task: Pick<Task, "id" | "type" | "status" | "archivedAt">, project: Project): string | null {
+  if (task.type === "epic") return "Epics cannot have a Definition of done";
+  if (task.archivedAt) return "Cannot create Definition of done on an archived card";
+  if (isClosedStatus(project, task.status)) return "Cannot create Definition of done on a closed card";
+  if (freezesDod(project, task.status)) return "Cannot create Definition of done on a started card";
+  const plan = db.prepare<[string], { state: string; approved_version: number | null }>("SELECT state, approved_version FROM task_plans WHERE task_id=?").get(task.id);
+  if (plan && (plan.state === "approved" || plan.approved_version !== null)) return "Cannot create Definition of done on a card with an approved plan";
+  if (planExemptionActive(db, task, project)) return "Cannot create Definition of done on a card with a plan exemption";
+  return null;
+}
+
+/** Throw if creating or editing a Definition of done for `operation` on `task` is currently refused. */
+export function assertDodChangeAllowed(db: Database, task: Pick<Task, "id" | "type" | "status" | "archivedAt">, project: Project, prior: DodView | null, operation: DodChange["operation"]): void {
+  if (!prior) {
+    if (operation !== "add") {
+      const editRefusal = dodEditRefusal(task, project);
+      if (editRefusal) throw new Error(editRefusal);
+      throw new Error("This card has no Definition of done field");
+    }
+    const refusal = dodCreationRefusal(db, task, project);
+    if (refusal) throw new Error(refusal);
+    return;
+  }
+  const editRefusal = dodEditRefusal(task, project);
+  if (editRefusal) throw new Error(editRefusal);
+  if (prior.frozen) throw new Error("Definition of done is frozen");
+}
+
 /** Caller must provide verified actor and run in a transaction with authorization consumed there. */
 export function changeDod(db: Database, store: TasksStore, taskId: string, change: DodChange, actor: string): DodView {
   const task = store.getTask(taskId);
   if (!task) throw new Error("Task not found");
   const project = store.getProject(task.projectId);
   if (!project) throw new Error("Project not found");
-  if (task.archivedAt || isClosedStatus(project, task.status)) throw new Error("Cannot edit Definition of done on an archived or closed card");
   const before = readDod(db, taskId);
-  if (!before) throw new Error("This card has no Definition of done field");
-  if (before.frozen) throw new Error("Definition of done is frozen");
+  assertDodChangeAllowed(db, task, project, before, change.operation);
+  if (!before) {
+    createDod(db, store, taskId, [change.operation === "add" ? change.text : ""], false, actor);
+    return readDod(db, taskId)!;
+  }
   const items = before.items.map(item => ({ ...item }));
   if (change.operation === "add") {
     if (items.length >= 10) throw new Error("A card may have at most 10 Definition of done items; split the card");
@@ -82,7 +123,8 @@ export function setDodChecked(db: Database, store: TasksStore, taskId: string, i
   if (!task) throw new Error("Task not found");
   const project = store.getProject(task.projectId);
   if (!project) throw new Error("Project not found");
-  if (task.archivedAt || isClosedStatus(project, task.status)) throw new Error("Cannot edit Definition of done on an archived or closed card");
+  const editRefusal = dodEditRefusal(task, project);
+  if (editRefusal) throw new Error(editRefusal);
   const view = readDod(db, taskId);
   if (!view) throw new Error("This card has no Definition of done field");
   const item = view.items.find(item => item.id === id);
