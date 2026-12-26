@@ -4,6 +4,10 @@
   "name": "shaatla-bb-plugins",
   "plugins": [
     {
+      "name": "slack",
+      "source": "./plugins/slack"
+    },
+    {
       "name": "antigravity",
       "source": "./plugins/provider-antigravity"
     },
