@@ -310,13 +310,14 @@ describe("Task embed panel", () => {
   it("shows the linked project's active card limit in the thread board", async () => {
     const slot = renderSlot(taskTab(app), { threadId: "thr_limit", environment: null }, {
       sdk: { threads: { get: async () => makeThreadResponse({ id: "thr_limit", projectId: "proj_thread" }) } },
-      rpc: { ...boardRpc(), getActiveCardLimit: () => ({ startCap: { started: 1, cap: 10, datePaused: 0 }, auto: { enabled: false, min: null, max: null, change: null }, count: 1, limit: 5, pending: 0, overLimit: false, verified: true, revision: 1, enablement: { allowed: true }, holders: [{ taskId: task.id, key: task.key, title: task.title, reasons: ["lead"] }], gateAttempts: [] }) },
+      rpc: { ...boardRpc(), projectQueueList: () => ({ entries: [] }), getActiveCardLimit: () => ({ startCap: { started: 1, cap: 10, datePaused: 0 }, auto: { enabled: false, min: null, max: null, change: null }, count: 1, limit: 5, pending: 0, overLimit: false, verified: true, revision: 1, enablement: { allowed: true }, holders: [{ taskId: task.id, key: task.key, title: task.title, reasons: ["lead"] }], gateAttempts: [] }) },
     });
-    const trigger = await slot.findByRole("button", { name: "Active cards: 1 of 5 active" });
+    const trigger = await slot.findByRole("button", { name: "Active cards 1 of 5, queue empty" });
     expect(slot.rpcCalls).toContainEqual({ method: "getActiveCardLimit", input: { projectId: PROJECT_ID } });
     fireEvent.click(trigger);
     expect(await slot.findByRole("list", { name: "Cards holding a slot" })).toBeTruthy();
-    expect(slot.getByLabelText("Cards")).toBeTruthy();
+    fireEvent.click(slot.getByRole("button", { name: "Limit: manual" }));
+    expect(slot.getByRole("spinbutton", { name: "Cards" })).toBeTruthy();
   });
   it("remembers the panel's last task per thread instead of replaying the open request", async () => {
     sessionStorage.clear();
@@ -1374,9 +1375,9 @@ function boardRpc() {
 it("places the queue after the manager in the embedded board header", async () => {
   const slot = renderSlot(taskTab(app), { threadId: "thr_example", environment: null }, {
     sdk: { threads: { get: async () => makeThreadResponse({ id: "thr_example", projectId: "proj_thread" }), list: async () => [] } },
-    rpc: { ...boardRpc(), getAttentionSettings: () => ({ manager: null, linkedBbProjectId: null }), projectQueueList: () => ({ entries: [{ taskId: "task_example", key: "EXA-1", title: "Example", status: "todo", position: 1, threadId: "thr_example" }] }) },
+    rpc: { ...boardRpc(), getAttentionSettings: () => ({ manager: null, linkedBbProjectId: null }), projectQueueList: () => ({ entries: [{ taskId: "task_example", key: "EXA-1", title: "Example", status: "todo", position: 1, threadId: "thr_example", next: true }] }) },
   });
-  const queue = await slot.findByRole("button", { name: "Queue: next EXA-1 Example" });
+  const queue = await slot.findByRole("button", { name: /^Active cards .*, next EXA-1$/ });
   const header = queue.closest("header")!;
   expect((await within(header).findByText("Manager")).compareDocumentPosition(queue) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 });

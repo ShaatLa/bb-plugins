@@ -1094,6 +1094,8 @@ const projectQueueEntrySchema = queueEntrySchema.extend({
   /** Priority Urgent. `next` marks the card that takes the next free place. */
   urgent: z.boolean().optional(), next: z.boolean().optional(),
 }).strict();
+/** A paused card that is ready to come back and waits for a place: why it is back and since when. */
+const returningCardSchema = z.object({ taskId: idSchema, key: z.string(), title: z.string(), cause: z.enum(["pause_ended", "resume_requested", "background_ended", "event"]), at: z.string(), urgent: z.boolean().optional(), next: z.boolean().optional() }).strict();
 /** A read-only group of the cards queued for one lead (`threadId`), or for none (null); positions are the project-wide ranks. */
 const queueSchema = z.object({ projectId: idSchema, kind: queueKindSchema, threadId: z.string().nullable(), entries: z.array(queueEntrySchema) }).strict();
 const queueResultSchema = z.object({ changeId: z.string(), taskId: idSchema, kind: queueKindSchema, threadId: z.string().nullable(), projectId: idSchema, position: z.number().int().positive() }).strict();
@@ -1158,7 +1160,7 @@ export const tasksRpcContract = {
   // The project's one ordered queue of cards: each card names the lead it is queued for, or none. `queueList` is its read-only projection by lead.
   projectQueueList: {
     input: z.object({ projectId: idSchema }).strict(),
-    output: z.object({ entries: z.array(projectQueueEntrySchema) }).strict(),
+    output: z.object({ entries: z.array(projectQueueEntrySchema), returning: z.array(returningCardSchema) }).strict(),
   },
   // The cards grouped by the lead they are queued for (or the ones with no lead); positions are the project-wide ranks.
   queueList: {

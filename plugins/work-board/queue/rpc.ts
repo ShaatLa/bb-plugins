@@ -8,7 +8,8 @@ import { workingNotStartedReport } from "../working-not-started/service";
 import { executorQueueWaiting, startQueueWaiting } from "./start-queue";
 import { autoDispatchEnabled } from "./auto-settings";
 import { autoCardBlock } from "./auto-eligibility";
-import { dispatchOrder } from "../pause/returners";
+import { dispatchOrder, returnQueue, type Returner, type ReturnKind } from "../pause/returners";
+import { getLimit } from "../active-limit/store";
 import { canTakePlace } from "../shared/queue-place";
 import { leadReachability, leadState } from "./auto-dispatch";
 import { readWorkFacts } from "../active-limit/occupancy";
@@ -17,6 +18,14 @@ import { PARKED_WAIT_TEXT, cardWait, parkedLead, readLeadRest } from "./parked-l
 import { listProjectQueue, listQueue, queueAdd, queueMove, queueRemove, setQueueMode, type ProjectQueue, type QueueResult } from "./store";
 
 type Names = "queueList" | "projectQueueList" | "queueAdd" | "queueMove" | "queueRemove" | "updateQueueMode" | "queueIdleReport" | "workingNotStartedReport";
+
+function returnCause(db: ReturnType<BbPluginApi["storage"]["database"]>, card: Returner<ReturnKind>) {
+  if (card.kind === "expired pause") return "pause_ended" as const;
+  if (card.kind === "pending resume") return "resume_requested" as const;
+  // A cleared signal is either a session's background work or the card or PR a manual pause waited for.
+  const row = db.prepare<[string, string], { signal: string }>("SELECT signal FROM task_pauses WHERE task_id=? AND cleared_at=?").get(card.taskId, card.readyAt);
+  return row?.signal === "background" ? "background_ended" as const : "event" as const;
+}
 
 /** The queue calls of the CLI and the app. The caller's identity is the `actor` (a thread id, or `owner` from the app). */
 // shortcut: plugin RPC carries no caller identity in this SDK, so the `actor` here is trusted like every owner-only app call
@@ -42,10 +51,12 @@ export function queueHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<Plugi
     async projectQueueList({ projectId }) {
       if (!store.tasks.getProject(projectId)) throw new Error("Project not found");
       const entries = listProjectQueue(db, projectId);
-      if (!entries.length) return { entries };
-      const [leadless, lead] = await Promise.all([startQueueWaiting(bb, projectId, store), executorQueueWaiting(bb, projectId, store)]);
+      // Without a limit no card waits for a place, so there is no line of returns.
+      const limited = getLimit(db, projectId).limit !== null;
+      if (!entries.length && !limited) return { entries, returning: [] };
+      const [leadless, lead] = entries.length ? await Promise.all([startQueueWaiting(bb, projectId, store), executorQueueWaiting(bb, projectId, store)]) : [new Map<string, never>(), new Map<string, never>()];
       const auto = autoDispatchEnabled(db, projectId);
-      const host = auto && entries.some((entry) => entry.threadId) ? await readWorkFacts(bb, store, projectId) : null;
+      const host = limited || (auto && entries.some((entry) => entry.threadId)) ? await readWorkFacts(bb, store, projectId) : null;
       const listed = await Promise.all(entries.map(async (entry) => {
         let waiting = (entry.threadId === null ? leadless : lead).get(entry.taskId);
         // Unlike a lead's lane view, the project queue needs each skipped card's own reason.
@@ -70,9 +81,15 @@ export function queueHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<Plugi
         return waiting ? { ...entry, waiting } : entry;
       }));
       const urgent = new Set(db.prepare<[string], { id: string }>("SELECT id FROM tasks WHERE project_id=? AND priority='urgent'").all(projectId).map((row) => row.id));
-      // The card that takes the next free place, held for one or ready for it, which need not be the first by rank.
-      const next = dispatchOrder(db, projectId, listed, (entry) => entry.taskId).find((entry) => "waiting" in entry && entry.waiting !== undefined && canTakePlace(entry));
-      return { entries: listed.map((entry) => ({ ...entry, ...(urgent.has(entry.taskId) ? { urgent: true as const } : {}), ...(entry === next ? { next: true as const } : {}) })) };
+      // The line for a free place as admission and the return pass read it: returns and, among them, the urgent queued cards.
+      const line = returnQueue(db, projectId, host?.facts, host?.verified, { hintsUnresolved: true, presumeCleared: true }).waiting;
+      // The card that takes the next free place: the head of that line, else the first queued card the dispatcher can take, which need not be the first by rank.
+      const takes = new Set(listed.filter(canTakePlace).map((entry) => entry.taskId));
+      const next = line.find((card) => card.kind !== "urgent start" || takes.has(card.taskId))?.taskId
+        ?? dispatchOrder(db, projectId, listed, (entry) => entry.taskId).find((entry) => takes.has(entry.taskId))?.taskId;
+      const marks = (taskId: string) => ({ ...(urgent.has(taskId) ? { urgent: true as const } : {}), ...(taskId === next ? { next: true as const } : {}) });
+      const returning = line.filter((card): card is Returner<ReturnKind> => card.kind !== "urgent start").map((card) => ({ taskId: card.taskId, key: card.key, title: store.tasks.getTask(card.taskId)!.title, cause: returnCause(db, card), at: card.readyAt, ...marks(card.taskId) }));
+      return { entries: listed.map((entry) => ({ ...entry, ...marks(entry.taskId) })), returning };
     },
     async queueAdd(input) {
       if (!input.threadId) {

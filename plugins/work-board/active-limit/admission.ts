@@ -40,7 +40,7 @@ export const diagnosticText = (blocker?: UnresolvedDiagnostic) => blocker ? `${b
 /** A fresh launch while the card has a launch whose outcome is not settled: nothing was started, and the earlier launch keeps its reservation. */
 export class LaunchUnresolvedRefusal extends PluginCliError {
   constructor(readonly key: string, readonly state: "reserved" | "unknown" | "attachment_pending") {
-    super(`project_active_card_launch_unresolved: ${key} has a launch that is ${state === "reserved" ? "still in flight" : state === "unknown" ? "of unknown outcome" : "waiting for its session to be attached"}, so a new launch was not started. ${state === "reserved" ? "Wait for it to finish" : "Check the session it may have started; the owner resolves it from the Active cards menu on the board once its outcome is known"}`, { code: "project_active_card_launch_unresolved" });
+    super(`project_active_card_launch_unresolved: ${key} has a launch that is ${state === "reserved" ? "still in flight" : state === "unknown" ? "of unknown outcome" : "waiting for its session to be attached"}, so a new launch was not started. ${state === "reserved" ? "Wait for it to finish" : "Check the session it may have started; the owner resolves it from the cards window on the board once its outcome is known"}`, { code: "project_active_card_launch_unresolved" });
   }
 }
 
@@ -60,7 +60,7 @@ export function assertNoUnsettledDelivery(db: Database, taskId: string, exceptQu
 }
 
 /** A Spawn Gate start of a project with a limit waits while Spawn Gate does not advertise the slot-reservation protocol: held, never started unmediated. */
-export const SPAWN_GATE_HOLD = `${LIMIT_CODE}: this project has an active-card limit, and Spawn Gate does not currently advertise slot reservation, so starts through it are held. Update Spawn Gate, turn the limit off in the Active cards menu on the board, or use a start Work Board can admit`;
+export const SPAWN_GATE_HOLD = `${LIMIT_CODE}: this project has an active-card limit, and Spawn Gate does not currently advertise slot reservation, so starts through it are held. Update Spawn Gate, turn the limit off in the cards window on the board, or use a start Work Board can admit`;
 
 /** The text a held start or queue head shows; the machine's thread capacity is a different limit and has its own line. */
 export const holdText = (occupied: number, limit: number, unproven = false) => `project active-card limit: ${occupied} of ${limit} slots in use${unproven ? " (not all sessions could be attributed yet)" : ""}`;

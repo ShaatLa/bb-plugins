@@ -26,8 +26,7 @@ import {
 } from "../../shell/routes.js";
 import { QueuePanel } from "../../components/queue-panel.js";
 import { LockChips } from "../../components/lock-chips.js";
-import { QueueMenu } from "../../components/queue-menu.js";
-import { ActiveLimitMenu } from "../../components/active-limit.js";
+import { WorkWindow } from "../../components/work-window/index.js";
 import { ManagerQuickSet } from "../../components/manager-quick-set.js";
 import { BoardView } from "../board/index.js";
 import { OpenInTasksButton } from "../../components/open-in-tasks-button.js";
@@ -408,7 +407,7 @@ function ThreadBoardContent({ threadId, target = null }: { threadId: string; tar
             <div className="min-w-0 truncate text-sm font-medium">
               {project?.name ?? "Project board"}
             </div>
-            {project ? <><ManagerQuickSet projectId={project.id} className="ml-6 mr-4" /><QueueMenu projectId={project.id} /><ActiveLimitMenu key={project.id} projectId={project.id} labelClassName="sr-only" /></> : null}
+            {project ? <><ManagerQuickSet projectId={project.id} className="ml-6 mr-4" /><WorkWindow key={project.id} projectId={project.id} /></> : null}
             <span aria-hidden className="ml-auto" />
             {project ? <LockChips projectId={project.id} /> : null}
             <OpenInTasksButton

@@ -151,7 +151,7 @@ export function activeLimitHandlers(bb: BbPluginApi, store: TasksApiStore) {
         startCap: { started: capped.started.size, cap: capped.cap, datePaused: capped.datePaused },
       };
     },
-    /** The owner's write from the board's Active cards menu. */
+    /** The owner's write from the board's cards window. */
     async updateActiveCardLimit(input: { projectId: string; limit: number | null; expectedRevision: number }, context?: ExperimentalPluginRpcHandlerContext) {
       requireProject(input.projectId);
       refusePluginWrite(context, { activeCardLimit: input.limit });

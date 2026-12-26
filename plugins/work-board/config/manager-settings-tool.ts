@@ -33,7 +33,7 @@ export function registerProjectSettingAuthorizeTool(bb: BbPluginApi, store: Task
         const project = store.tasks.listProjects().find((entry) => entry.id === address || entry.prefix.toLowerCase() === address.toLowerCase());
         if (!project) return refuse(`project ${address} not found`);
         const authority = currentManagerGrantAuthority(db, project.id);
-        const ownerWhere = key === "activeCardLimit" || isAutoLimitKey(key) ? "in the Active cards menu on the board" : "in the project settings";
+        const ownerWhere = key === "activeCardLimit" || isAutoLimitKey(key) ? "in the limit of the cards window on the board" : "in the project settings";
         if (authority?.manager !== caller) return refuse(`this thread is not the manager of the project; nothing was authorized. The owner changes this setting ${ownerWhere}`);
         checkExpected(key, expected);
         const value = normalizeManagerSetting(key, rest.value);

@@ -58,10 +58,10 @@ describe.each(["board", "list"] as const)("a card picked in the %s", (view) => {
 
 it("opens a queued card in the main view with the side panel open", async () => {
   const { project, first, options } = setup();
-  const entry = { taskId: first.id, key: first.key, title: first.title, status: "todo", position: 1, threadId: null, addedBy: "owner", addedAt: "2026-01-01T00:00:00.000Z" };
+  const entry = { taskId: first.id, key: first.key, title: first.title, status: "todo", position: 1, threadId: null, addedBy: "owner", addedAt: "2026-01-01T00:00:00.000Z", next: true };
   const slot = renderSlot(app.navPanels[0]!, { subPath: `${project.id}?view=board` }, { ...options, rpc: { ...options.rpc, projectQueueList: () => ({ entries: [entry] }) }, ...panelOptions() });
-  fireEvent.pointerDown(await slot.findByRole("button", { name: new RegExp(`Queue: .*${first.key}`) }), { button: 0, ctrlKey: false });
-  fireEvent.click(await slot.findByRole("menuitem", { name: new RegExp(first.key) }));
+  fireEvent.click(await slot.findByRole("button", { name: new RegExp(`Active cards .*next ${first.key}`) }));
+  fireEvent.click(await slot.findByRole("button", { name: `${first.key} ${first.title}` }));
   await waitFor(() => expect(slot.navigateCalls).toMatchObject([{ method: "toPluginPanel", options: { subPath: `task/${first.key}` } }]));
   expect(slot.experimental_panelCalls).toEqual([]);
 });

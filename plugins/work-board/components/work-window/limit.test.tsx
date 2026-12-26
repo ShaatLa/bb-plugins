@@ -2,7 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { CompactViewportOverrideProvider } from "@/components/ui/hooks/use-compact-viewport";
-import { ActiveLimitMenu } from "./active-limit";
+import { WorkWindow } from "./index";
 
 type Reason = { text: string; until?: string };
 type Cap = { started: number; cap: number | null; datePaused: number };
@@ -32,9 +32,10 @@ const state = vi.hoisted(() => ({
   unresolved: [] as { taskId: string; key: string; threadId: string; reasonCode: string; reason: string; recovery: string }[],
   gateAttempts: [] as GateAttempt[],
   startCap: { started: 6, cap: 10, datePaused: 0 } as Cap,
+  entries: [] as { taskId: string; key: string; title: string; status: string; position: number; threadId: null }[],
 }));
-vi.mock("../shell/data", () => ({
-  useTasksQuery: () => ({ data: {
+vi.mock("../../shell/data", () => ({
+  useTasksQuery: (read: (client: unknown) => unknown) => read({ call: (method: string) => method }) === "projectQueueList" ? { data: { entries: state.entries, returning: [] }, error: null, refresh: async () => undefined } : ({ data: {
     count: 6, limit: state.limit, overLimit: state.overLimit, pending: state.pending, verified: true,
     revision: 1, unresolved: state.unresolved, gateAttempts: state.gateAttempts, enablement: { allowed: true },
     auto: state.auto, startCap: state.startCap,
@@ -42,155 +43,130 @@ vi.mock("../shell/data", () => ({
   }, refresh: async () => undefined }),
   useTasksRpc: () => ({ call: state.call }),
 }));
-vi.mock("../shell/routes", () => ({ useTasksNavigation: () => ({ go: state.go }) }));
+vi.mock("../../shell/routes", () => ({ useTasksNavigation: () => ({ go: state.go }) }));
+vi.mock("../../shell/task-statuses", () => ({ useTaskStatuses: () => ({ label: (status: string) => status }) }));
+vi.mock("@get-bb/plugin-sdk/app", async (actual) => ({ ...await actual<object>(), useSdk: () => ({ threads: { list: async () => [] } }), useRealtime: () => {} }));
 
 afterEach(() => {
   cleanup();
-  Object.assign(state, { auto: { enabled: false, min: null, max: null, slotsCut: 0, check: null }, limit: 5, overLimit: true, pending: 2, origin: null, assigned: undefined, holders: null, unresolved: [], gateAttempts: [], startCap: { started: 6, cap: 10, datePaused: 0 } });
+  Object.assign(state, { auto: { enabled: false, min: null, max: null, slotsCut: 0, check: null }, limit: 5, overLimit: true, pending: 2, origin: null, assigned: undefined, holders: null, unresolved: [], gateAttempts: [], entries: [], startCap: { started: 6, cap: 10, datePaused: 0 } });
   vi.unstubAllEnvs();
   state.go.mockClear();
   state.call.mockClear();
 });
 
-it("shows count, limit and pending starts, and opens an active card like the queue menu", async () => {
+const trigger = () => screen.getByRole("button", { name: /^Active cards/ });
+const openMenu = async () => {
+  fireEvent.click(trigger());
+  return screen.findByRole("dialog");
+};
+/** The limit is folded into the Active header. */
+const openLimit = async () => {
+  const dialog = await openMenu();
+  fireEvent.click(within(dialog).getByRole("button", { name: /^Limit: / }));
+  return dialog;
+};
+const tip = (dialog: HTMLElement) => within(dialog).getByRole("button", { name: /EXA-1 Example card/ }).getAttribute("title")!;
+
+it("shows the count in the button without the pending starts, and opens an active card, in the popover and in the drawer", async () => {
   for (const compact of [false, true]) {
     state.go.mockClear();
     render(
       <CompactViewportOverrideProvider isCompactViewport={compact}>
-        <ActiveLimitMenu projectId="project_example" />
+        <WorkWindow projectId="project_example" />
       </CompactViewportOverrideProvider>,
     );
-    expect(screen.getByText("Active cards")).toBeTruthy();
-    const trigger = screen.getByRole("button", { name: "Active cards: 6 of 5 active (2 starting)" });
-    expect(trigger.textContent).toBe("6 of 5 (2 starting)");
-    expect(trigger.getAttribute("data-state")).toBe("closed");
-    expect(trigger.querySelector('[data-state="warning"]')?.textContent).toBe("6 of 5 (2 starting)");
-    fireEvent.click(trigger);
-    await waitFor(() => expect(trigger.getAttribute("data-state")).toBe("open"));
-    const dialog = await screen.findByRole("dialog");
-    expect(await within(dialog).findByRole("spinbutton", { name: "Cards" })).toBeTruthy();
-    expect(within(dialog).queryByRole("button", { name: "Turn off" })).toBeNull();
-    expect(await within(dialog).findByText("Path unknown")).toBeTruthy();
+    const button = screen.getByRole("button", { name: "Active cards 6 of 5, queue empty" });
+    expect(button.textContent).toBe("Active6 of 5Queue empty");
+    expect(button.querySelector('[data-state="warning"]')?.textContent).toBe("6 of 5");
+    const dialog = await openMenu();
+    // The drawer mounts its content after it opens.
+    expect(await within(dialog).findByText("Above the limit: nothing is stopped, new starts wait.")).toBeTruthy();
+    expect(dialog.textContent).not.toContain("Path unknown");
+    expect(within(dialog).queryByRole("spinbutton")).toBeNull();
+    expect(within(within(dialog).getByRole("list", { name: "Cards holding a slot" })).getByText("idle")).toBeTruthy();
     fireEvent.click(within(dialog).getByRole("button", { name: /EXA-1 Example card/ }));
     expect(state.go).toHaveBeenCalledWith({ kind: "task", taskKey: "EXA-1" });
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-    expect(trigger.getAttribute("data-state")).toBe("closed");
     cleanup();
   }
 });
 
-it("shows only the count when the limit is off", () => {
+it("shows only the count when the limit is off", async () => {
   Object.assign(state, { limit: null, overLimit: false, pending: 0 });
-  for (const compact of [false, true]) {
-    render(
-      <CompactViewportOverrideProvider isCompactViewport={compact}>
-        <ActiveLimitMenu projectId="project_example" />
-      </CompactViewportOverrideProvider>,
-    );
-    const trigger = screen.getByRole("button", { name: "Active cards: 6 active" });
-    expect(trigger.textContent).toBe("6");
-    expect(trigger.getAttribute("data-state")).toBe("closed");
-    expect(trigger.querySelector('[data-state="warning"]')).toBeNull();
-    cleanup();
-  }
+  render(<WorkWindow projectId="project_example" />);
+  expect(screen.getByRole("button", { name: "Active cards 6, queue empty" }).querySelector('[data-state="warning"]')).toBeNull();
+  expect(within(await openMenu()).getByRole("button", { name: "Limit: off" })).toBeTruthy();
+});
+
+it("folds the limit into the header, names its bounds there and returns a scrolled window to it", async () => {
+  state.auto = automatic();
+  render(<WorkWindow projectId="project_example" />);
+  const dialog = await openMenu();
+  const toggle = within(dialog).getByRole("button", { name: "Limit: automatic, 2 to 9" });
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  dialog.scrollTop = 200;
+  fireEvent.click(toggle);
+  expect(dialog.scrollTop).toBe(0);
+  expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  expect((within(dialog).getByRole("spinbutton", { name: "Lower bound" }) as HTMLInputElement).value).toBe("2");
+  fireEvent.click(toggle);
+  expect(within(dialog).queryByTestId("limit-settings")).toBeNull();
 });
 
 it("shows the started count, the order of freed slots and the rule that gave each slot", async () => {
+  state.entries = [{ taskId: "task_queued", key: "EXA-9", title: "Queued card", status: "todo", position: 1, threadId: null }];
   for (const started of [12, 14]) {
     Object.assign(state, { startCap: { started, cap: 14, datePaused: 5 }, origin: { path: "queue start", at: "2026-01-02T03:04:05.000Z", cause: "Last step: slot reserved [approved abc1234, release def5678]" } });
-    render(<ActiveLimitMenu projectId="project_example" />);
-    fireEvent.click(screen.getByRole("button", { name: /Active cards:/ }));
-    const dialog = await screen.findByRole("dialog");
-    expect(dialog.textContent).toContain(started < 14 ? "12 of 14 started (2× limit). 5 paused until a date not counted." : "14 of 14 started (2× limit): new starts wait until a card finishes; urgent still starts.");
+    render(<WorkWindow projectId="project_example" />);
+    const dialog = await openLimit();
+    expect(within(dialog).getByTestId("limit-settings").textContent).toContain(`${started} of 14 started (2× limit). 5 paused until a date not counted.`);
+    if (started < 14) expect(within(dialog).queryByText(/new starts wait until a card finishes/)).toBeNull();
+    else expect(within(dialog).getByText("14 of 14 started (2× limit): new starts wait until a card finishes; urgent still starts.").closest("section")!.getAttribute("aria-label")).toBe("Ready to start");
     expect(within(dialog).getByText("Last step")).toBeTruthy();
-    expect(within(dialog).getByText(/· approved abc1234, release def5678$/)).toBeTruthy();
+    expect(tip(dialog)).toContain("Last step: slot reserved [approved abc1234, release def5678]");
     expect(within(dialog).getByTestId("freed-slot-order").textContent).toBe("Freed slot goes to: Urgent → Last step → Started → New.");
-    // The number of a limit the owner sets is in the Cards field only.
-    expect(within(dialog).queryByTestId("limit-now")).toBeNull();
+    expect(within(dialog).getByText("Last step: the card's work is approved and released, with no development since.")).toBeTruthy();
     cleanup();
   }
 });
 
 it("shows no started cap with the limit off", async () => {
   Object.assign(state, { limit: null, overLimit: false, pending: 0, startCap: { started: 3, cap: null, datePaused: 0 } });
-  render(<ActiveLimitMenu projectId="project_example" />);
-  fireEvent.click(screen.getByRole("button", { name: /Active cards:/ }));
-  expect((await screen.findByRole("dialog")).textContent).not.toContain("started (2× limit");
+  render(<WorkWindow projectId="project_example" />);
+  expect((await openLimit()).textContent).not.toContain("started (2× limit");
 });
 
-it("shows where a held slot came from in both layouts", async () => {
+it("puts where a held slot came from into the card's tooltip, with the latest over-limit assignment", async () => {
   state.origin = { path: "turn started", at: "2026-01-02T03:04:05.000Z", cause: "a pause ended and the card took its slot back without a new admission" };
-  for (const compact of [false, true]) {
-    render(
-      <CompactViewportOverrideProvider isCompactViewport={compact}>
-        <ActiveLimitMenu projectId="project_example" />
-      </CompactViewportOverrideProvider>,
-    );
-    fireEvent.click(screen.getByRole("button", { name: /Active cards:/ }));
-    const dialog = await screen.findByRole("dialog");
-    expect(await within(dialog).findByText(/^turn started, /)).toBeTruthy();
-    expect(within(dialog).queryByText("Path unknown")).toBeNull();
-    cleanup();
-  }
-});
-
-it("shows the time of the latest over-limit assignment on its own row under the card, in the popover and in the compact drawer", async () => {
   state.assigned = "2026-01-02T03:04:05.000Z";
-  state.origin = { path: "owner-app route (caller unverified): role assigned above the limit, slot taken", at: "2026-01-02T03:04:05.000Z", cause: "assigned over the limit" };
-  for (const compact of [false, true]) {
-    render(
-      <CompactViewportOverrideProvider isCompactViewport={compact}>
-        <ActiveLimitMenu projectId="project_example" />
-      </CompactViewportOverrideProvider>,
-    );
-    fireEvent.click(screen.getByRole("button", { name: /Active cards:/ }));
-    const dialog = await screen.findByRole("dialog");
-    const line = await within(dialog).findByTestId("over-limit-assignment");
-    expect(line.textContent).toBe(`Latest over-limit assignment by owner-app route (caller unverified): ${new Date(state.assigned).toLocaleString()}`);
-    const row = line.parentElement!;
-    // The card's key and title keep a column that may shrink and truncate; the reasons keep their own; the dated line takes the full width of its own wrapped row and wraps its text.
-    const [identity, reasons] = [...row.children] as HTMLElement[];
-    expect(identity!.textContent).toContain("EXA-1");
-    expect(identity!.textContent).toContain("Example card");
-    expect(identity!.className).toMatch(/\bmin-w-0\b/);
-    expect(identity!.className).toMatch(/\bflex-1\b/);
-    expect(identity!.querySelector(".truncate")?.textContent).toContain("EXA-1");
-    expect(reasons!.textContent).toBe("lead");
-    expect(reasons!.contains(line)).toBe(false);
-    expect(identity!.contains(line)).toBe(false);
-    expect(row.className).toMatch(/\bflex-wrap\b/);
-    expect(line.className).toMatch(/\bbasis-full\b/);
-    expect(line.className).toMatch(/\bbreak-words\b/);
-    expect(line.className).not.toMatch(/\bshrink-0\b|whitespace-nowrap/);
-    expect(within(dialog).getByRole("button", { name: /EXA-1 Example card/ })).toBe(row);
-    cleanup();
-  }
-  state.assigned = undefined;
+  render(<WorkWindow projectId="project_example" />);
+  let dialog = await openMenu();
+  expect(tip(dialog)).toContain("EXA-1 · Example card\nSlot since ");
+  expect(tip(dialog)).toContain(", turn started\na pause ended and the card took its slot back without a new admission\nKeeps the slot: lead");
+  expect(tip(dialog)).toContain(`Latest over-limit assignment by owner-app route (caller unverified): ${new Date(state.assigned).toLocaleString()}. This is history; it does not keep the slot.`);
+  cleanup();
   state.origin = null;
-  render(<ActiveLimitMenu projectId="project_example" />);
-  fireEvent.click(screen.getByRole("button", { name: /Active cards:/ }));
-  await within(await screen.findByRole("dialog")).findByText("Path unknown");
-  expect(screen.queryByText(/Latest over-limit assignment/)).toBeNull();
+  state.assigned = undefined;
+  render(<WorkWindow projectId="project_example" />);
+  dialog = await openMenu();
+  expect(tip(dialog)).toBe("EXA-1 · Example card\nKeeps the slot: lead");
 });
 
 it("shows unresolved evidence and recovery in the menu", async () => {
   state.unresolved = [{ taskId: "task_example", key: "EXA-2", threadId: "thr_example", reasonCode: "focus_unavailable", reason: "Focus unavailable", recovery: "Wait and retry." }];
-  render(<ActiveLimitMenu projectId="project_example" />);
-  fireEvent.click(screen.getByRole("button", { name: /Active cards:/ }));
+  render(<WorkWindow projectId="project_example" />);
+  await openMenu();
   expect(await screen.findByText(/EXA-2 · thr_example: Focus unavailable. Wait and retry/)).toBeTruthy();
 });
 
-const openMenu = async () => {
-  fireEvent.click(screen.getByRole("button", { name: /Active cards:/ }));
-  return screen.findByRole("dialog");
-};
 const automatic = (auto: Partial<Auto> = {}): Auto => ({ enabled: true, min: 2, max: 9, slotsCut: 0, check: null, ...auto });
 const check = (subscriptions: Reason, slots: Reason | null, at = new Date().toISOString()) => ({ at, revision: 1, subscriptions, slots });
 const clock = (iso: string) => new Date(iso).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
 
 it("shows only the chosen mode's fields and saves the mode when the other one is picked", async () => {
-  render(<ActiveLimitMenu projectId="project_example" />);
-  const dialog = await openMenu();
+  render(<WorkWindow projectId="project_example" />);
+  const dialog = await openLimit();
   expect(within(dialog).getByRole("spinbutton", { name: "Cards" })).toBeTruthy();
   expect(within(dialog).queryByRole("spinbutton", { name: "Lower bound" })).toBeNull();
   fireEvent.mouseDown(within(dialog).getByRole("tab", { name: "Automatic" }), { button: 0 });
@@ -199,11 +175,10 @@ it("shows only the chosen mode's fields and saves the mode when the other one is
 
 it("asks for both bounds before anything changes, and saves each bound on blur or Enter", async () => {
   state.auto = automatic({ min: 3, max: null });
-  render(<ActiveLimitMenu projectId="project_example" />);
-  const dialog = await openMenu();
+  render(<WorkWindow projectId="project_example" />);
+  const dialog = await openLimit();
   expect(within(dialog).queryByRole("spinbutton", { name: "Cards" })).toBeNull();
   expect(within(dialog).getByTestId("auto-limit-reason").textContent).toBe("Set both bounds to start.");
-  expect(within(dialog).getByTestId("limit-now").textContent).toBe("5");
   const [lower, upper] = [within(dialog).getByRole("spinbutton", { name: "Lower bound" }), within(dialog).getByRole("spinbutton", { name: "Upper bound" })] as HTMLInputElement[];
   expect([lower!.value, upper!.value]).toEqual(["3", ""]);
   fireEvent.change(upper!, { target: { value: "2" } });
@@ -220,25 +195,25 @@ it("shows what each part gives and why it stays in the menu", async () => {
   const [at, next] = [now.toISOString(), now.toISOString()];
   Object.assign(state, { limit: 4, overLimit: false, pending: 0, auto: automatic({ slotsCut: 2, check: check({ text: "The subscriptions run out.", until: next }, { text: "From 7 the limit goes down by 1 every hour.", until: next }, at) }) });
   const expected = `Subscriptions6The subscriptions run out. Next step not before ${clock(next)}.Slots queue−2From 7 the limit goes down by 1 every hour. Next step not before ${clock(next)}.Checked at ${clock(at)}.`;
-  render(<ActiveLimitMenu projectId="project_example" />);
-  expect(screen.getByRole("button", { name: /Active cards:/ }).textContent).toBe("6 of 4 ↓");
-  expect(within(await openMenu()).getByTestId("auto-limit-reason").textContent).toBe(expected);
+  render(<WorkWindow projectId="project_example" />);
+  expect(trigger().textContent).toBe("Active6 of 4 ↓Queue empty");
+  expect(within(await openLimit()).getByTestId("auto-limit-reason").textContent).toBe(expected);
   expect(document.body.textContent).not.toMatch(/Lowered from|Raised from|Next change not before|No automatic change/);
 });
 
 it("shows a zero for a queue that takes nothing off, and no arrow", async () => {
   Object.assign(state, { limit: 6, overLimit: false, pending: 0, auto: automatic({ check: check({ text: "The subscriptions have room. The Slots queue holds the growth." }, { text: "From 3 the limit does not grow." }) }) });
-  render(<ActiveLimitMenu projectId="project_example" />);
-  expect(screen.getByRole("button", { name: /Active cards:/ }).textContent).toBe("6 of 6");
-  const reason = within(await openMenu()).getByTestId("auto-limit-reason").textContent;
+  render(<WorkWindow projectId="project_example" />);
+  expect(trigger().textContent).toBe("Active6 of 6Queue empty");
+  const reason = within(await openLimit()).getByTestId("auto-limit-reason").textContent;
   expect(reason).toContain("Subscriptions6The subscriptions have room. The Slots queue holds the growth.Slots queue0From 3 the limit does not grow.");
   expect(reason).not.toContain("Next step not before");
 });
 
 it("has no queue row without Slots", async () => {
   Object.assign(state, { limit: 6, auto: automatic({ check: check({ text: "The subscriptions' allowance stays: Tokenomos has no forecast (not_fresh)." }, null) }) });
-  render(<ActiveLimitMenu projectId="project_example" />);
-  const reason = within(await openMenu()).getByTestId("auto-limit-reason").textContent;
+  render(<WorkWindow projectId="project_example" />);
+  const reason = within(await openLimit()).getByTestId("auto-limit-reason").textContent;
   expect(reason).toContain("Subscriptions6The subscriptions' allowance stays: Tokenomos has no forecast (not_fresh).");
   expect(reason).not.toContain("Slots queue");
 });
@@ -246,33 +221,35 @@ it("has no queue row without Slots", async () => {
 it("says it has not been checked after a change, keeping the amounts while something is taken off", async () => {
   Object.assign(state, { limit: 8, overLimit: false, pending: 0, auto: automatic({ slotsCut: 1 }) });
   const expected = "Not checked yet. The first check is within 10 minutes.Subscriptions9Slots queue−1";
-  render(<ActiveLimitMenu projectId="project_example" />);
-  expect(within(await openMenu()).getByTestId("auto-limit-reason").textContent).toBe(expected);
+  render(<WorkWindow projectId="project_example" />);
+  expect(within(await openLimit()).getByTestId("auto-limit-reason").textContent).toBe(expected);
   cleanup();
   state.auto = automatic();
-  render(<ActiveLimitMenu projectId="project_example" />);
-  expect(within(await openMenu()).getByTestId("auto-limit-reason").textContent).toBe("Not checked yet. The first check is within 10 minutes.");
+  render(<WorkWindow projectId="project_example" />);
+  expect(within(await openLimit()).getByTestId("auto-limit-reason").textContent).toBe("Not checked yet. The first check is within 10 minutes.");
 });
 
 it("shows the time of a check in the viewer's time zone without an admission log", async () => {
   vi.stubEnv("TZ", "Asia/Tokyo");
   const at = new Date().toISOString();
   Object.assign(state, { auto: automatic({ check: check({ text: "Reason." }, null, at) }) });
-  render(<ActiveLimitMenu projectId="project_example" />);
-  const dialog = await openMenu();
+  render(<WorkWindow projectId="project_example" />);
+  const dialog = await openLimit();
   const shown = /Checked at (\d\d:\d\d)\./.exec(within(dialog).getByTestId("auto-limit-reason").textContent!)![1]!;
   expect(shown).not.toBe(at.slice(11, 16));
   expect(within(dialog).queryByText("Latest decisions")).toBeNull();
   expect(within(dialog).queryByRole("list", { name: "Admission log" })).toBeNull();
 });
 
-it("hides stuck-launch recovery controls in the normal menu state", async () => {
-  render(<ActiveLimitMenu projectId="project_example" />);
+const rowOf = (dialog: HTMLElement, key: string) => within(dialog).getByRole("button", { name: new RegExp(`^${key}`) }).closest<HTMLElement>("[data-row]")!;
+
+it("hides stuck-launch recovery controls in the normal state", async () => {
+  render(<WorkWindow projectId="project_example" />);
   const dialog = await openMenu();
-  expect(within(dialog).queryByTestId("stuck-launches")).toBeNull();
+  expect(within(dialog).queryByTestId("stuck-launch")).toBeNull();
   expect(within(dialog).queryByRole("button", { name: /^Release / })).toBeNull();
   expect(within(dialog).queryByRole("button", { name: "Ask Spawn Gate to reconcile" })).toBeNull();
-  expect(within(dialog).queryByLabelText("Reconciliation reason")).toBeNull();
+  expect(within(dialog).queryByLabelText(/Reconciliation reason/)).toBeNull();
 });
 
 it("hides stuck-launch recovery for confirmed working turns and reserved gate launches", async () => {
@@ -283,41 +260,44 @@ it("hides stuck-launch recovery for confirmed working turns and reserved gate la
     attemptId: "att_reserved", reservationId: "res_reserved", taskId: "task_reserved", key: "EXA-6",
     state: "reserved", slot: "new", threadId: null, pendingReason: null, createdAt: "2026-01-02T03:04:05.000Z",
   }];
-  render(<ActiveLimitMenu projectId="project_example" />);
+  render(<WorkWindow projectId="project_example" />);
   const dialog = await openMenu();
-  expect(within(dialog).queryByTestId("stuck-launches")).toBeNull();
+  expect(within(dialog).getByText("working")).toBeTruthy();
+  expect(within(dialog).queryByTestId("stuck-launch")).toBeNull();
   expect(within(dialog).queryByRole("button", { name: /^Release / })).toBeNull();
   expect(within(dialog).queryByRole("button", { name: "Ask Spawn Gate to reconcile" })).toBeNull();
 });
 
-it("shows and runs release for an unknown-outcome launch and an unconfirmed turn claim in the menu", async () => {
+it("shows and runs release for an unknown-outcome launch and an unconfirmed turn claim in their own rows", async () => {
   state.holders = [
     { taskId: "task_unknown", key: "EXA-2", title: "Unknown card", reasons: ["reservation"], origin: null, reservation: "unknown", reservationId: "res_unknown" },
     { taskId: "task_turn", key: "EXA-3", title: "Turn card", reasons: ["turn"], origin: null, turnClaim: { dispatchKey: "queued:msg_1", claimedAt: "2026-01-02T03:04:05.000Z" } },
   ];
-  render(<ActiveLimitMenu projectId="project_example" />);
+  render(<WorkWindow projectId="project_example" />);
   const dialog = await openMenu();
-  expect(within(dialog).getByText("EXA-2: a launch has an unknown outcome and keeps its slot.")).toBeTruthy();
-  expect(within(dialog).getByText("EXA-3: a turn was let through and keeps its slot until the host shows it.")).toBeTruthy();
-  fireEvent.click(within(dialog).getByRole("button", { name: "Release EXA-2" }));
+  expect(within(rowOf(dialog, "EXA-2")).getByText("The launch has an unknown outcome and keeps its slot.")).toBeTruthy();
+  expect(within(rowOf(dialog, "EXA-3")).getByText("A turn was let through and keeps its slot until the host shows it.")).toBeTruthy();
+  expect(within(rowOf(dialog, "EXA-3")).getByText("starting")).toBeTruthy();
+  fireEvent.click(within(rowOf(dialog, "EXA-2")).getByRole("button", { name: "Release EXA-2" }));
   await waitFor(() => expect(state.call).toHaveBeenCalledWith("releaseActiveCardReservation", { projectId: "project_example", taskId: "task_unknown", reservationId: "res_unknown" }));
-  fireEvent.click(within(dialog).getByRole("button", { name: "Release EXA-3" }));
+  await waitFor(() => expect((within(dialog).getByRole("button", { name: "Release EXA-3" }) as HTMLButtonElement).disabled).toBe(false));
+  fireEvent.click(within(rowOf(dialog, "EXA-3")).getByRole("button", { name: "Release EXA-3" }));
   await waitFor(() => expect(state.call).toHaveBeenCalledWith("releaseTurnClaim", { projectId: "project_example", taskId: "task_turn", dispatchKey: "queued:msg_1", claimedAt: "2026-01-02T03:04:05.000Z" }));
 });
 
-it("shows unsettled Spawn Gate launches and sends reconciliation with a reason from the menu", async () => {
+it("shows an unsettled Spawn Gate launch in its card's row and sends reconciliation with a reason from there", async () => {
   state.gateAttempts = [{
     attemptId: "att_1", reservationId: "res_gate_1", taskId: "task_gate", key: "EXA-4",
     state: "attachment_pending", slot: "new", threadId: "thr_child", pendingReason: "link deferred", createdAt: "2026-01-02T03:04:05.000Z",
   }];
   state.call.mockResolvedValueOnce({ requested: true, state: "held", message: "Spawn Gate keeps the launch under review." });
-  render(<ActiveLimitMenu projectId="project_example" />);
+  render(<WorkWindow projectId="project_example" />);
   const dialog = await openMenu();
-  expect(within(dialog).getByText("Spawn Gate launches not yet settled")).toBeTruthy();
-  expect(within(dialog).getByText("attachment pending: link deferred")).toBeTruthy();
-  const askButton = within(dialog).getByRole("button", { name: "Ask Spawn Gate to reconcile" }) as HTMLButtonElement;
+  const row = rowOf(dialog, "EXA-4");
+  expect(within(row).getByText("Spawn Gate launch not yet settled: attachment pending: link deferred")).toBeTruthy();
+  const askButton = within(row).getByRole("button", { name: "Ask Spawn Gate to reconcile" }) as HTMLButtonElement;
   expect(askButton.disabled).toBe(true);
-  fireEvent.change(within(dialog).getByLabelText("Reconciliation reason"), { target: { value: "checked host: session never started" } });
+  fireEvent.change(within(row).getByLabelText("Reconciliation reason for EXA-4"), { target: { value: "checked host: session never started" } });
   expect(askButton.disabled).toBe(false);
   fireEvent.click(askButton);
   await waitFor(() => expect(state.call).toHaveBeenCalledWith("requestGateReconciliation", {

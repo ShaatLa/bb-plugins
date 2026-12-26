@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
 import { queueReason } from "./queue-reason";
 
-const say = (reason: string, detail: string, next = false, cap?: true) => queueReason({ reason, detail, cap }, next);
+const say = (reason: string, detail: string, cap?: true) => queueReason({ reason, detail, cap });
 
 it.each([
   ["auto_launching", "launching a new lead session", "run", "Launching a new lead session"],
@@ -24,8 +24,7 @@ it.each([
   expect(say(reason, detail)).toEqual({ kind, text });
 });
 
-it("marks the next card only when it waits for a place", () => {
-  expect(say("capacity_full", "machine capacity full on Example Mac (2 of 2 active threads)", true).text).toBe("Next. Waits for a free session: 2 of 2 taken on Example Mac");
-  expect(say("project_limit", "project active-card limit: 7 of 7 slots in use", true).text).toBe("Next. Waits for a free place: 7 of 7 taken");
-  expect(say("auto_launching", "launching a new lead session", true).text).toBe("Launching a new lead session");
+it("says nothing for a wait for a free place, but keeps the wait at the started cap", () => {
+  expect(say("project_limit", "project active-card limit: 7 of 7 slots in use")).toBeNull();
+  expect(say("project_limit", "project started-card cap: 8 of 8 started", true)).toEqual({ kind: "wait", text: "Waits for a card to finish: 8 of 8 started" });
 });

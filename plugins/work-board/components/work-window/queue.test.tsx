@@ -1,19 +1,35 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { QueueMenu } from "./queue-menu";
-const state = vi.hoisted(() => ({ queues: [] as any[] | undefined, calls: [] as any[], failure: false, error: "", refresh: vi.fn(), go: vi.fn(), gate: null as Promise<void> | null, reads: [] as any[] }));
+import { WorkWindow } from "./index";
+const state = vi.hoisted(() => ({ queues: [] as any[] | undefined, calls: [] as any[], failure: false, error: "", refresh: vi.fn(), go: vi.fn(), gate: null as Promise<void> | null, reads: [] as any[], returning: [] as any[] }));
 const sdk = { threads: { get: async ({ threadId }: { threadId: string }) => ({ title: threadId }), list: async () => [] } };
 vi.mock("@get-bb/plugin-sdk/app", async (actual) => ({ ...await actual<object>(), useSdk: () => sdk, useRealtime: () => {} }));
-vi.mock("../shell/data", () => ({
-  useTasksQuery: (read: (client: unknown) => Promise<unknown>, _events: unknown, deps: unknown) => { state.reads.push([read, deps]); return { data: state.queues, error: state.error, refresh: state.refresh }; },
+vi.mock("../../shell/data", () => ({
+  useTasksQuery: (read: (client: unknown) => unknown, _events: unknown, deps: unknown) => {
+    // The window reads the limit and the queue: the read names itself by the method it calls.
+    if (read({ call: (method: string) => method }) === "getActiveCardLimit") return { data: limit, error: "", refresh: async () => {} };
+    state.reads.push([read, deps]);
+    return { data: state.queues && { entries: state.queues, returning: state.returning }, error: state.error, refresh: state.refresh };
+  },
   useTasksRpc: () => ({ call: async (method: string, input: unknown) => { state.calls.push([method, input]); if (state.gate) await state.gate; if (state.failure) throw new Error("Order refused"); } }),
 }));
-vi.mock("../shell/routes", () => ({ useTasksNavigation: () => ({ go: state.go }) }));
-vi.mock("../shell/task-statuses", () => ({ useTaskStatuses: () => ({ label: (status: string) => new Map([["todo", "Ready to start"], ["in_progress", "Building"], ["in_testing", "Verifying"]]).get(status) ?? status, icon: () => undefined, color: () => undefined }) }));
+vi.mock("../../shell/routes", () => ({ useTasksNavigation: () => ({ go: state.go }) }));
+vi.mock("../../shell/task-statuses", () => ({ useTaskStatuses: () => ({ label: (status: string) => new Map([["todo", "Ready to start"], ["in_progress", "Building"], ["in_testing", "Verifying"]]).get(status) ?? status, icon: () => undefined, color: () => undefined }) }));
+const limit = { count: 4, limit: 4, overLimit: false, pending: 0, verified: true, revision: 1, unresolved: [], gateAttempts: [], enablement: { allowed: true }, auto: { enabled: false, min: null, max: null, slotsCut: 0, check: null }, startCap: { started: 5, cap: 8, datePaused: 0 }, holders: [] };
 const entry = (n: number, position = n, threadId: string | null = null) => ({ taskId: `task${n}`, key: `EXA-${n}`, title: `Card ${n}`, status: "todo", position, threadId });
 const paused = { reason: "auto_skipped", detail: "not started automatically: the card is paused" };
-afterEach(() => { cleanup(); state.queues = []; state.calls = []; state.failure = false; state.error = ""; state.refresh.mockReset(); state.go.mockReset(); state.gate = null; state.reads = []; });
+afterEach(async () => {
+  cleanup(); state.queues = []; state.calls = []; state.failure = false; state.error = ""; state.refresh.mockReset(); state.go.mockReset(); state.gate = null; state.reads = []; state.returning = [];
+  // @dnd-kit swallows clicks for 50ms after a drag.
+  await new Promise((resolve) => setTimeout(resolve, 60));
+});
+/** Marks the card the server names as the one to take the next free place. */
+const next = <T,>(card: T) => ({ ...card, next: true as const });
+const trigger = (name: string | RegExp = /^Active cards/) => screen.getByRole("button", { name });
+const open = async (name?: string | RegExp) => { fireEvent.click(trigger(name)); return screen.findByRole("dialog"); };
+const cards = (within_: HTMLElement) => Array.from(within_.querySelectorAll<HTMLElement>("[data-card]"));
+const card = (menu: HTMLElement, key: string) => cards(menu).find((node) => node.textContent!.startsWith(`${key} `))!;
 it("separates skipped cards and numbers eligible cards in queue order", async () => {
   state.queues = [
     { ...entry(1, 1, null), waiting: { reason: "blocked", detail: "blocked by EXA-9", blockers: [{ key: "EXA-9", status: "in_progress" }] } },
@@ -22,16 +38,16 @@ it("separates skipped cards and numbers eligible cards in queue order", async ()
     { ...entry(4, 4, null), waiting: { reason: "auto_refused", detail: "automatic start refused: example" } },
     { ...entry(5, 5, null), waiting: { reason: "behind_head", detail: "waiting behind EXA-4" } },
   ];
-  render(<QueueMenu projectId="proj_example" />);
-  fireEvent.pointerDown(screen.getByRole("button", { name: "Queue: nothing to start, 5 waiting" }), { button: 0, ctrlKey: false });
-  const ready = await screen.findByRole("region", { name: "Ready to start" });
+  render(<WorkWindow projectId="proj_example" />);
+  await open("Active cards 4 of 4, 5 waiting");
+  const ready = screen.getByRole("region", { name: "Ready to start" });
   const waiting = screen.getByRole("region", { name: "Waiting" });
-  expect(within(ready).getAllByRole("menuitem").map((item) => item.textContent)).toEqual([expect.stringContaining("EXA-4"), expect.stringContaining("EXA-5")]);
+  expect(cards(ready).map((item) => item.textContent)).toEqual(["EXA-4 Card 4", "EXA-5 Card 5"]);
   expect(within(ready).getByText("1")).toBeTruthy();
   expect(within(ready).getAllByText("2")).toHaveLength(2);
   expect(within(ready).getByText(/^Start refused/)).toBeTruthy();
   expect(within(ready).queryByText(/waits behind/i)).toBeNull();
-  expect(within(waiting).getAllByRole("menuitem")).toHaveLength(3);
+  expect(cards(waiting)).toHaveLength(3);
   expect(within(waiting).getByText(/EXA-9/)).toBeTruthy();
   expect(within(waiting).getByText(/card is paused/)).toBeTruthy();
   expect(within(waiting).getByText(/^Waits for your answer/)).toBeTruthy();
@@ -40,60 +56,65 @@ it("separates skipped cards and numbers eligible cards in queue order", async ()
 });
 it("does not show a behind-head reason for the first ready unassigned card", async () => {
   state.queues = [{ ...entry(1), waiting: { reason: "auto_skipped", detail: "the card is paused" } }, { ...entry(2), waiting: { reason: "behind_head", detail: "waiting behind EXA-1" } }];
-  render(<QueueMenu projectId="proj_example" />);
-  fireEvent.pointerDown(screen.getByRole("button", { name: "Queue: nothing to start, 2 waiting" }), { button: 0, ctrlKey: false });
-  expect(await screen.findByRole("region", { name: "Ready to start" })).toBeTruthy();
+  render(<WorkWindow projectId="proj_example" />);
+  await open("Active cards 4 of 4, 2 waiting");
+  expect(screen.getByRole("region", { name: "Ready to start" })).toBeTruthy();
   expect(screen.queryByText(/waits behind/i)).toBeNull();
 });
-it("shows nothing to start and the waiting count", async () => {
+it("says every card waits when none is ready", async () => {
   state.queues = [{ ...entry(1, 1, null), waiting: { reason: "auto_skipped", detail: "the card is paused" } }];
-  render(<QueueMenu projectId="proj_example" />);
-  fireEvent.pointerDown(screen.getByRole("button", { name: "Queue: nothing to start, 1 waiting" }), { button: 0, ctrlKey: false });
-  expect(await screen.findByText(/Every card waits/)).toBeTruthy();
+  render(<WorkWindow projectId="proj_example" />);
+  await open("Active cards 4 of 4, 1 waiting");
+  expect(screen.getByText(/Every card waits/)).toBeTruthy();
 });
-it.each(["auto_refused", "auto_retry_wait"])("names no next card when the only card is held (%s)", (reason) => {
-  state.queues = [{ ...entry(1), waiting: { reason, detail: "automatic start refused: example" } }];
-  render(<QueueMenu projectId="proj_example" />);
-  expect(screen.getByRole("button", { name: "Queue: nothing to start, 1 waiting" })).toBeTruthy();
+it("names the next card and counts the others in the button, and keeps its key truncatable", () => {
+  state.queues = [next(entry(1)), entry(2), { ...entry(3), waiting: paused }];
+  render(<WorkWindow projectId="proj_example" />);
+  const button = trigger("Active cards 4 of 4, next EXA-1");
+  expect(button.textContent).toBe("Active4 of 4NextEXA-1+2");
+  expect(within(button).getByText("EXA-1").className).toContain("truncate");
 });
-it("keeps the waiting count truncatable and the ready count separate while exposing the full queue description", () => {
-  state.queues = Array.from({ length: 5 }, (_, i) => ({ ...entry(i + 1), waiting: { reason: "auto_skipped", detail: "the card is paused" } }));
-  const view = render(<QueueMenu projectId="proj_example" />);
-  const waitingButton = screen.getByRole("button", { name: "Queue: nothing to start, 5 waiting" });
-  const waitingCount = within(waitingButton).getByText("5 waiting");
-  expect(waitingCount.parentElement?.className).toContain("truncate");
-  expect(waitingCount.parentElement?.className).toContain("min-w-0");
-  state.queues = [entry(1), entry(2)];
-  view.rerender(<QueueMenu projectId="proj_example" />);
-  const readyButton = screen.getByRole("button", { name: "Queue: next EXA-1 Card 1, 1 more cards" });
-  const readyCount = within(readyButton).getByText("+1");
-  expect(readyCount.className).toContain("shrink-0");
-  expect(readyCount.parentElement).toBe(readyButton);
-});
-it("shows an empty queue without a waiting count", async () => {
+it("shows an empty queue in the button and the window", async () => {
   state.queues = [];
-  render(<QueueMenu projectId="proj_example" />);
-  fireEvent.pointerDown(screen.getByRole("button", { name: "Queue: empty" }), { button: 0, ctrlKey: false });
-  expect(await screen.findByText("Queue is empty")).toBeTruthy();
+  render(<WorkWindow projectId="proj_example" />);
+  await open("Active cards 4 of 4, queue empty");
+  expect(screen.getByText("Queue is empty")).toBeTruthy();
+  expect(screen.queryByRole("region", { name: "Returning" })).toBeNull();
 });
-it("formats the first limit reason", async () => {
-  state.queues = [{ ...entry(2, 2, null), next: true, waiting: { reason: "project_limit", detail: "project active-card limit: 7 of 7 slots in use" } }];
-  render(<QueueMenu projectId="proj_example" />);
-  fireEvent.pointerDown(screen.getByRole("button", { name: /Queue: next EXA-2/ }), { button: 0, ctrlKey: false });
-  expect(await screen.findByText("Next. Waits for a free place: 7 of 7 taken")).toBeTruthy();
+it("lists returning cards above the ready ones with why each is back, and marks the next one there", async () => {
+  state.returning = [next({ taskId: "task9", key: "EXA-9", title: "Card 9", cause: "pause_ended", at: "2026-01-02T03:04:05.000Z" }), { taskId: "task8", key: "EXA-8", title: "Card 8", cause: "background_ended", at: "2026-01-02T03:04:05.000Z", urgent: true }];
+  state.queues = [entry(1), { ...entry(8, 2), waiting: paused }];
+  render(<WorkWindow projectId="proj_example" />);
+  const menu = await open("Active cards 4 of 4, next EXA-9");
+  expect(trigger("Active cards 4 of 4, next EXA-9").textContent).toBe("Active4 of 4NextEXA-9+2");
+  expect(within(menu).getAllByRole("region").map((region) => region.getAttribute("aria-label"))).toEqual(["Active", "Returning", "Ready to start", "Waiting"]);
+  const returning = within(menu).getByRole("region", { name: "Returning" });
+  expect(cards(returning).map((item) => item.textContent)).toEqual(["EXA-9 Card 9", "EXA-8 Card 8"]);
+  expect(within(returning).getByText(/^Pause ended at /)).toBeTruthy();
+  expect(within(returning).getByText(/^Background run ended at /)).toBeTruthy();
+  expect(within(card(returning, "EXA-9").closest<HTMLElement>("[data-row]")!).getByText("Next")).toBeTruthy();
+  // A queued card that is back from a pause is listed once, and can still leave the queue.
+  expect(order(menu, "Waiting")).toEqual([]);
+  fireEvent.click(within(returning).getByRole("button", { name: "Remove EXA-8 from the queue" }));
+  await waitFor(() => expect(state.calls).toEqual([["queueRemove", { taskId: "task8", actor: "owner" }]]));
+});
+it("marks the next card instead of saying that it waits for a free place", async () => {
+  state.queues = [next({ ...entry(2, 2, null), waiting: { reason: "project_limit", detail: "project active-card limit: 7 of 7 slots in use" } })];
+  render(<WorkWindow projectId="proj_example" />);
+  const menu = await open("Active cards 4 of 4, next EXA-2");
+  expect(within(menu).getByText("Next")).toBeTruthy();
+  expect(within(menu).queryByText(/free place:/)).toBeNull();
 });
 it("tags urgent cards, names the next one in the trigger and keeps a capped card among the waiting", async () => {
   const capped = { reason: "project_limit", cap: true, detail: "project started-card cap: 14 of 14 started (2× limit; 5 on date pause not counted)" };
   const full = { reason: "project_limit", detail: "project active-card limit: 7 of 7 slots in use" };
-  state.queues = [{ ...entry(1, 1, null), waiting: capped }, { ...entry(2, 2, null), waiting: { reason: "behind_head", detail: "waiting behind EXA-3" } }, { ...entry(3, 3, null), urgent: true, next: true, waiting: { ...full, detail: `${full.detail} (Urgent — takes the next free place)` } }];
-  render(<QueueMenu projectId="proj_example" />);
-  fireEvent.pointerDown(screen.getByRole("button", { name: "Queue: next EXA-3 Card 3, 2 more cards" }), { button: 0, ctrlKey: false });
-  const menu = await screen.findByRole("menu");
+  state.queues = [{ ...entry(1, 1, null), waiting: capped }, { ...entry(2, 2, null), waiting: { reason: "behind_head", detail: "waiting behind EXA-3" } }, next({ ...entry(3, 3, null), urgent: true, waiting: full })];
+  render(<WorkWindow projectId="proj_example" />);
+  const menu = await open("Active cards 4 of 4, next EXA-3");
   expect(order(menu)).toEqual(["EXA-2", "EXA-3"]);
   expect(order(menu, "Waiting")).toEqual(["EXA-1"]);
   const cap = within(menu).getByText(/^Waits for a card to finish: 14 of 14 started \(2× limit; 5 on date pause not counted\)/);
   expect(cap.parentElement!.parentElement!.className).toMatch(/\btext-warning\b/);
-  expect(within(menu).getByText("Next. Waits for a free place: 7 of 7 taken (Urgent — takes the next free place)")).toBeTruthy();
   expect(within(menu).getAllByText("Urgent")).toHaveLength(1);
 });
 it("sets each status apart under its title, with an icon and a color for a refusal and an owner answer", async () => {
@@ -102,39 +123,37 @@ it("sets each status apart under its title, with an icon and a color for a refus
     { ...entry(2), waiting: { reason: "auto_skipped", detail: "not started automatically: the card waits for an owner decision" } },
     { ...entry(3), waiting: paused },
   ];
-  render(<QueueMenu projectId="proj_example" />);
-  fireEvent.pointerDown(screen.getByRole("button", { name: /Queue:/ }), { button: 0, ctrlKey: false });
-  const menu = await screen.findByRole("menu");
+  render(<WorkWindow projectId="proj_example" />);
+  const menu = await open();
   const status = (text: RegExp) => within(menu).getByText(text).parentElement!.parentElement!;
   for (const [text, icon, tone] of [[/^Start refused/, "bad", "text-destructive"], [/^Waits for your answer/, "ask", "text-warning"], [/^The card is paused/, "wait", "text-muted-foreground"]] as const) {
     expect(status(text).querySelector("svg")!.getAttribute("data-reason-icon")).toBe(icon);
     expect(status(text).className).toContain(tone);
     expect(status(text).className).toContain("text-[11px]");
   }
-  expect(within(menu).getByText("EXA-1 · Card 1").className).toContain("font-medium");
+  expect(card(menu, "EXA-1").getAttribute("title")).toBe("EXA-1 · Card 1");
 });
 it("moves to the adjacent member of its group using that card's underlying rank", async () => {
   state.queues = [entry(1, 1, null), { ...entry(2, 2, null), waiting: { reason: "auto_skipped", detail: "the card is paused" } }, entry(3, 3, null)];
-  render(<QueueMenu projectId="proj_example" />);
-  fireEvent.pointerDown(screen.getByRole("button", { name: /Queue: next/ }), { button: 0, ctrlKey: false });
-  const item = await screen.findByRole("menuitem", { name: /EXA-3/ });
-  fireEvent.keyDown(item, { key: "ArrowUp", altKey: true });
+  render(<WorkWindow projectId="proj_example" />);
+  const menu = await open();
+  fireEvent.keyDown(card(menu, "EXA-3"), { key: "ArrowUp", altKey: true });
   await waitFor(() => expect(state.calls).toContainEqual(["queueMove", { taskId: "task3", position: 1, actor: "owner" }]));
   fireEvent.click(screen.getByRole("button", { name: "Remove EXA-2 from the queue" }));
   await waitFor(() => expect(state.calls).toContainEqual(["queueRemove", { taskId: "task2", actor: "owner" }]));
 });
 const openQueue = async () => {
-  const view = render(<QueueMenu projectId="proj_example" />);
-  fireEvent.pointerDown(screen.getByRole("button", { name: /Queue: next/ }), { button: 0, ctrlKey: false });
-  return { view, menu: await screen.findByRole("menu") };
+  const view = render(<WorkWindow projectId="proj_example" />);
+  fireEvent.click(trigger());
+  return { view, menu: await screen.findByRole("dialog") };
 };
-const order = (menu: HTMLElement, region = "Ready to start") => within(within(menu).getByRole("region", { name: region })).getAllByRole("menuitem").map((item) => item.textContent!.match(/EXA-\d+/)![0]);
+const order = (menu: HTMLElement, region = "Ready to start") => cards(within(menu).getByRole("region", { name: region })).map((item) => item.textContent!.match(/EXA-\d+/)![0]);
 /** Drags a ready row by its handle onto the place of another; jsdom has no layout, so each row is 40px tall in DOM order. */
 async function drag(menu: HTMLElement, from: number, to: number, releaseOver?: Element, past = 0) {
-  const rows = Array.from(menu.querySelectorAll("[data-handle]"), (handle) => handle.parentElement!);
+  const rows = Array.from(menu.querySelectorAll("[data-handle]"), (handle) => handle.closest("[data-row]") as HTMLElement);
   rows.forEach((row, index) => { row.getBoundingClientRect = () => ({ top: index * 40, bottom: index * 40 + 40, height: 40, left: 0, right: 200, width: 200, x: 0, y: index * 40, toJSON: () => ({}) }); });
   const handle = within(menu).getByRole("button", { name: `Reorder EXA-${from}` });
-  const source = rows.indexOf(handle.parentElement!) * 40, target = rows.indexOf(within(menu).getByRole("button", { name: `Reorder EXA-${to}` }).parentElement!) * 40;
+  const source = rows.indexOf(handle.closest("[data-row]") as HTMLElement) * 40, target = rows.indexOf(within(menu).getByRole("button", { name: `Reorder EXA-${to}` }).closest("[data-row]") as HTMLElement) * 40;
   fireEvent.pointerDown(handle, { button: 0, isPrimary: true, clientX: 5, clientY: source + 10 });
   fireEvent.pointerMove(document, { isPrimary: true, clientX: 5, clientY: source + 20 });
   await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
@@ -146,8 +165,8 @@ it("gives a waiting card no icon and no way to reorder it, and says which number
   state.queues = [entry(1), { ...entry(2), waiting: paused }, entry(3), { ...entry(4), waiting: paused }, { ...entry(5), waiting: paused }];
   const { menu } = await openQueue();
   const waiting = within(menu).getByRole("region", { name: "Waiting" });
-  const items = within(waiting).getAllByRole("menuitem");
-  expect(items.map((item) => item.textContent!.match(/Takes place (\d+) when free/)![1])).toEqual(["2", "3", "3"]);
+  const items = cards(waiting);
+  expect(items.map((item) => item.closest("[data-row]")!.textContent!.match(/Takes place (\d+) when free/)![1])).toEqual(["2", "3", "3"]);
   expect(waiting.querySelector("[data-handle], [draggable], svg[data-icon-root]")).toBeNull();
   expect(within(waiting).queryByRole("button", { name: /Reorder/ })).toBeNull();
   expect(within(waiting).queryByText(/keeps its place/)).toBeNull();
@@ -162,20 +181,20 @@ it("gives a waiting card no icon and no way to reorder it, and says which number
 it("drags a ready card by its handle and keeps the dropped order until the server's read shows it", async () => {
   state.queues = [entry(1), { ...entry(2), waiting: paused }, entry(3), entry(4)];
   const { view, menu } = await openQueue();
-  await drag(menu, 1, 4, within(menu).getByRole("menuitem", { name: /EXA-3 · Card 3/ }));
+  await drag(menu, 1, 4, card(menu, "EXA-3"));
   expect(order(menu)).toEqual(["EXA-3", "EXA-4", "EXA-1"]);
   expect(state.calls).toEqual([["queueMove", { taskId: "task1", position: 4, actor: "owner" }]]);
   // The release that ended the drag picked no card.
   expect(state.go).not.toHaveBeenCalled();
   await waitFor(() => expect(state.refresh).toHaveBeenCalledTimes(2));
-  view.rerender(<QueueMenu projectId="proj_example" />);
+  view.rerender(<WorkWindow projectId="proj_example" />);
   expect(order(menu)).toEqual(["EXA-3", "EXA-4", "EXA-1"]);
   state.queues = [{ ...entry(2, 1), waiting: paused }, entry(3, 2), entry(4, 3), entry(1, 4)];
-  view.rerender(<QueueMenu projectId="proj_example" />);
+  view.rerender(<WorkWindow projectId="proj_example" />);
   expect(order(menu)).toEqual(["EXA-3", "EXA-4", "EXA-1"]);
   // The read replaced the dropped order: a later one is shown as it is.
   state.queues = [entry(1), entry(3, 2)];
-  view.rerender(<QueueMenu projectId="proj_example" />);
+  view.rerender(<WorkWindow projectId="proj_example" />);
   expect(order(menu)).toEqual(["EXA-1", "EXA-3"]);
 });
 it("drops a card dragged past the ready group at its end", async () => {
@@ -197,18 +216,17 @@ it("puts the order back with the server's error when it refuses the move", async
   expect((await within(menu).findByRole("alert")).textContent).toBe("Order refused");
   expect(order(menu)).toEqual(["EXA-1", "EXA-2"]);
 });
-it("reaches a handle with keys from the Queue button, moves the card and keeps the focus there", async () => {
+it("reaches a handle with keys from the window's button, moves the card and keeps the focus there", async () => {
   state.queues = [entry(1), { ...entry(2), waiting: paused }, entry(3)];
-  render(<QueueMenu projectId="proj_example" />);
+  render(<WorkWindow projectId="proj_example" />);
   const press = (key: string) => fireEvent.keyDown(document.activeElement!, { key });
-  screen.getByRole("button", { name: /Queue: next/ }).focus();
-  press("Enter");
-  const menu = await screen.findByRole("menu");
-  const item = (key: string) => within(menu).getByRole("menuitem", { name: new RegExp(`${key} ·`) });
+  trigger().focus();
+  // A click from the keyboard carries no pointer detail: the focus goes to the first card.
+  const menu = await open();
   const handle = () => within(menu).getByRole("button", { name: "Reorder EXA-3" });
-  await waitFor(() => expect(document.activeElement).toBe(item("EXA-1")));
+  await waitFor(() => expect(document.activeElement).toBe(card(menu, "EXA-1")));
   press("ArrowDown");
-  await waitFor(() => expect(document.activeElement).toBe(item("EXA-3")));
+  expect(document.activeElement).toBe(card(menu, "EXA-3"));
   press("ArrowLeft");
   expect(document.activeElement).toBe(handle());
   press("ArrowUp");
@@ -216,7 +234,19 @@ it("reaches a handle with keys from the Queue button, moves the card and keeps t
   expect(document.activeElement).toBe(handle());
   await waitFor(() => expect(state.calls).toEqual([["queueMove", { taskId: "task3", position: 1, actor: "owner" }]]));
   press("ArrowRight");
-  expect(document.activeElement).toBe(item("EXA-3"));
+  expect(document.activeElement).toBe(card(menu, "EXA-3"));
+});
+it("opens with the Down key on the button, and leaves the focus on the window after a pointer", async () => {
+  state.queues = [entry(1)];
+  render(<WorkWindow projectId="proj_example" />);
+  fireEvent.keyDown(trigger(), { key: "ArrowDown" });
+  const menu = await screen.findByRole("dialog");
+  await waitFor(() => expect(document.activeElement).toBe(card(menu, "EXA-1")));
+  cleanup();
+  render(<WorkWindow projectId="proj_example" />);
+  fireEvent.click(trigger(), { detail: 1 });
+  const again = await screen.findByRole("dialog");
+  await waitFor(() => expect(document.activeElement).toBe(again));
 });
 it("gives the only ready card no handle", async () => {
   state.queues = [entry(1), { ...entry(2), waiting: paused }];
@@ -224,101 +254,101 @@ it("gives the only ready card no handle", async () => {
   expect(within(menu).queryByRole("button", { name: /Reorder/ })).toBeNull();
 });
 
-it("reads the project's one queue and opens a card, closing the menu", async () => {
-  state.queues = [entry(1)];
-  render(<QueueMenu projectId="proj_example" />);
-  const call = vi.fn(async () => ({ entries: [] }));
+it("reads the project's one queue and opens a card, closing the window", async () => {
+  state.queues = [next(entry(1))];
+  render(<WorkWindow projectId="proj_example" />);
+  const call = vi.fn(async () => ({ entries: [], returning: [] }));
   await state.reads[0][0]({ call });
   expect(call).toHaveBeenCalledWith("projectQueueList", { projectId: "proj_example" });
-  fireEvent.pointerDown(screen.getByRole("button", { name: "Queue: next EXA-1 Card 1" }), { button: 0, ctrlKey: false });
-  fireEvent.click(await screen.findByRole("menuitem", { name: /EXA-1 · Card 1/ }));
+  const menu = await open("Active cards 4 of 4, next EXA-1");
+  fireEvent.click(card(menu, "EXA-1"));
   expect(state.go).toHaveBeenCalledWith({ kind: "task", taskKey: "EXA-1" });
-  await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 });
 it("exposes an initial read error and retries on opening", async () => {
   state.error = "Read failed";
-  const { rerender } = render(<QueueMenu projectId="proj_example" />);
-  fireEvent.pointerDown(screen.getByRole("button", { name: "Queue: unavailable" }), { button: 0, ctrlKey: false });
-  expect((await screen.findByRole("alert")).textContent).toBe("Read failed");
+  state.queues = undefined;
+  const { rerender } = render(<WorkWindow projectId="proj_example" />);
+  await open("Active cards 4 of 4, unavailable");
+  expect(screen.getByRole("alert").textContent).toBe("Read failed");
   expect(state.refresh).toHaveBeenCalledOnce();
   state.error = "";
   state.queues = [entry(1, 1, null)];
-  rerender(<QueueMenu projectId="proj_example" />);
-  expect(await screen.findByRole("menuitem", { name: /EXA-1 · Card 1/ })).toBeTruthy();
+  rerender(<WorkWindow projectId="proj_example" />);
+  expect(card(screen.getByRole("dialog"), "EXA-1")).toBeTruthy();
 });
 it("restores focus after keyboard move and removal", async () => {
   state.queues = [entry(1), entry(2), entry(3)];
-  const view = render(<QueueMenu projectId="proj_example" />);
-  fireEvent.pointerDown(screen.getByRole("button", { name: /Queue: next EXA-1/ }), { button: 0, ctrlKey: false });
-  const menu = await screen.findByRole("menu");
-  const item = (key: string) => within(menu).getByRole("menuitem", { name: new RegExp(key) });
+  const view = render(<WorkWindow projectId="proj_example" />);
+  const menu = await open();
+  const item = (key: string) => card(menu, key);
   item("EXA-3").focus();
   fireEvent.keyDown(item("EXA-3"), { key: "ArrowUp", altKey: true });
   await waitFor(() => expect(state.refresh).toHaveBeenCalledTimes(2));
   state.queues = [entry(1), entry(3, 2), entry(2, 3)];
-  view.rerender(<QueueMenu projectId="proj_example" />);
+  view.rerender(<WorkWindow projectId="proj_example" />);
   expect(document.activeElement).toBe(item("EXA-3"));
   fireEvent.keyDown(item("EXA-3"), { key: "Delete" });
   await waitFor(() => expect(state.calls).toContainEqual(["queueRemove", { taskId: "task3", actor: "owner" }]));
   state.queues = [entry(1), entry(2, 2)];
-  view.rerender(<QueueMenu projectId="proj_example" />);
+  view.rerender(<WorkWindow projectId="proj_example" />);
   expect(document.activeElement).toBe(item("EXA-2"));
   expect(item("EXA-2").getAttribute("aria-keyshortcuts")).toBe("ArrowLeft Alt+ArrowUp Alt+ArrowDown Delete");
 });
 it("does not move focus after a refused keyboard move", async () => {
   state.queues = [entry(1), entry(2), entry(3)];
-  const view = render(<QueueMenu projectId="proj_example" />);
-  fireEvent.pointerDown(screen.getByRole("button", { name: /Queue: next EXA-1/ }), { button: 0, ctrlKey: false });
-  const menu = await screen.findByRole("menu");
-  const item = (key: string) => within(menu).getByRole("menuitem", { name: new RegExp(key) });
+  const view = render(<WorkWindow projectId="proj_example" />);
+  const menu = await open();
+  const item = (key: string) => card(menu, key);
   state.failure = true;
   item("EXA-3").focus();
   fireEvent.keyDown(item("EXA-3"), { key: "ArrowUp", altKey: true });
   expect(await within(menu).findByRole("alert")).toBeTruthy();
   item("EXA-1").focus();
-  // A later refresh (tasks:changed) brings new data while the menu is open.
+  // A later refresh (tasks:changed) brings new data while the window is open.
   state.queues = [entry(1), entry(2), entry(3)];
-  view.rerender(<QueueMenu projectId="proj_example" />);
+  view.rerender(<WorkWindow projectId="proj_example" />);
   expect(document.activeElement).toBe(item("EXA-1"));
 });
 it("restores focus only after the removal completes, not on a refresh while it is pending", async () => {
   state.queues = [entry(1), entry(2), entry(3)];
-  const view = render(<QueueMenu projectId="proj_example" />);
-  fireEvent.pointerDown(screen.getByRole("button", { name: /Queue: next EXA-1/ }), { button: 0, ctrlKey: false });
-  const menu = await screen.findByRole("menu");
-  const item = (key: string) => within(menu).getByRole("menuitem", { name: new RegExp(key) });
+  const view = render(<WorkWindow projectId="proj_example" />);
+  const menu = await open();
+  const item = (key: string) => card(menu, key);
   let release!: () => void;
   state.gate = new Promise((resolve) => { release = resolve; });
   item("EXA-2").focus();
   fireEvent.keyDown(item("EXA-2"), { key: "Delete" });
   // An unrelated refresh lands while the removal is pending.
   state.queues = [entry(1), entry(2), entry(3)];
-  view.rerender(<QueueMenu projectId="proj_example" />);
+  view.rerender(<WorkWindow projectId="proj_example" />);
   expect(document.activeElement).toBe(item("EXA-2"));
   release(); state.gate = null;
   await waitFor(() => expect(state.refresh).toHaveBeenCalledTimes(2));
   // A read that started before the removal resolves after it, still with the removed card.
   state.queues = [entry(1), entry(2), entry(3)];
-  view.rerender(<QueueMenu projectId="proj_example" />);
+  view.rerender(<WorkWindow projectId="proj_example" />);
   expect(document.activeElement).toBe(item("EXA-2"));
   state.queues = [entry(1), entry(3, 2)];
-  view.rerender(<QueueMenu projectId="proj_example" />);
+  view.rerender(<WorkWindow projectId="proj_example" />);
   expect(document.activeElement).toBe(item("EXA-3"));
 });
-it("keeps Radix arrow navigation and Enter selection", async () => {
+it("walks the cards of every section with the arrow keys and opens one", async () => {
   state.queues = [entry(1), entry(2), entry(3)];
-  render(<QueueMenu projectId="proj_example" />);
-  fireEvent.pointerDown(screen.getByRole("button", { name: /Queue: next/ }), { button: 0, ctrlKey: false });
-  const menu = await screen.findByRole("menu");
-  const items = within(menu).getAllByRole("menuitem");
+  render(<WorkWindow projectId="proj_example" />);
+  const menu = await open();
+  const items = cards(menu);
   items[0]!.focus();
   fireEvent.keyDown(items[0]!, { key: "ArrowDown" });
-  await waitFor(() => expect(document.activeElement).toBe(items[1]));
-  items[2]!.focus();
+  expect(document.activeElement).toBe(items[1]);
+  fireEvent.keyDown(items[1]!, { key: "End" });
+  expect(document.activeElement).toBe(items[2]);
+  fireEvent.keyDown(items[2]!, { key: "Home" });
+  expect(document.activeElement).toBe(items[0]);
   fireEvent.keyDown(items[2]!, { key: "ArrowDown", altKey: true });
   expect(state.calls).toHaveLength(0);
   items.forEach((item) => expect(item.getAttribute("aria-keyshortcuts")).toBe("ArrowLeft Alt+ArrowUp Alt+ArrowDown Delete"));
-  fireEvent.keyDown(items[2]!, { key: "Enter" });
+  fireEvent.click(items[2]!);
   expect(state.go).toHaveBeenCalledWith({ kind: "task", taskKey: "EXA-3" });
-  await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 });

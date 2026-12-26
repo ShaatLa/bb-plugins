@@ -72,7 +72,7 @@ export function openToAgents(key: string, value: unknown): boolean {
 export function managerSettingRefusal(key: string): PluginCliError {
   // Triage has no switch in the app, so its refusal names no owner path.
   const ui = key !== TRIAGE_KEY;
-  const ownerWhere = key === "activeCardLimit" || isAutoLimitKey(key) ? "the Active cards menu on the board" : "the project settings";
+  const ownerWhere = key === "activeCardLimit" || isAutoLimitKey(key) ? "the limit in the cards window on the board" : "the project settings";
   return new PluginCliError(`${settingOf(key)!.subject} by the project manager${ui ? " or the owner" : ""}. The manager prepares a one-use authorization with ${AUTHORIZE_SETTING_TOOL} and passes it as --authorization${ui ? `; the owner uses ${ownerWhere}` : ""}.`, { code: "owner_only" });
 }
 

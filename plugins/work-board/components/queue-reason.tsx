@@ -5,13 +5,13 @@ export type ReasonKind = "run" | "wait" | "link" | "ask" | "bad";
 
 const capital = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
 
-export function queueReason(waiting: { reason: string; detail: string; cap?: boolean | undefined }, next: boolean): { kind: ReasonKind; text: string } {
+export function queueReason(waiting: { reason: string; detail: string; cap?: boolean | undefined }): { kind: ReasonKind; text: string } | null {
   const { reason, cap } = waiting;
   const detail = waiting.detail.replace(/^not started automatically: /, "");
-  const prefix = next ? "Next. " : "";
   if (/the card waits for (an owner |a )?decision/.test(detail)) return { kind: "ask", text: "Waits for your answer" };
   if (reason === "project_limit" && cap) return { kind: "wait", text: `Waits for a card to finish: ${detail.replace(/^project started-card cap: /, "")}` };
-  if (reason === "project_limit") return { kind: "wait", text: `${prefix}Waits for a free place: ${detail.replace(/^project active-card limit: /, "").replace(" slots in use", " taken")}` };
+  // Waiting for a free place is what every ready card does; the window marks the one that gets it.
+  if (reason === "project_limit") return null;
 
   if (reason === "auto_reconcile") return { kind: "wait", text: "The last start is not confirmed yet" };
 
@@ -35,7 +35,7 @@ export function queueReason(waiting: { reason: string; detail: string; cap?: boo
     .replace(/machine capacity: (.+?) has room \((\d+) of (\d+) active threads\)/i, "free sessions on $1: $2 of $3 taken")
     .replace(/machine capacity unknown: /i, "free sessions on the machine are unknown: ")
     .replace(/(\d+) of (\d+) active threads/, "$1 of $2 sessions taken");
-  return { kind, text: `${reason === "capacity_full" ? prefix : ""}${capital(text)}` };
+  return { kind, text: capital(text) };
 }
 
 const PATHS: Record<ReasonKind, ReactNode> = {

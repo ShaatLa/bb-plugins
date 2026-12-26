@@ -354,6 +354,53 @@ describe("a returning card takes the free slot before the queue", () => {
   });
 });
 
+describe("the queue window names places in the order they are given", () => {
+  const named = async (f: F) => {
+    const view = await f.call("projectQueueList", { projectId: f.tracker.id });
+    const ids = (cards: { taskId: string }[]) => cards.map((card) => card.taskId);
+    return { returning: ids(view.returning), next: ids([...view.returning, ...view.entries].filter((card: { next?: boolean }) => card.next)) };
+  };
+
+  it("lists returning cards as they take the slots, an urgent one first, then names the queued card", async () => {
+    const f = autoFixture();
+    const a = active(f, "A", LEAD_A), c = active(f, "C", LEAD_C), h = active(f, "H", HOLDER);
+    pause(f, a.id);
+    pause(f, c.id);
+    f.limit(1);
+    await resume(f, a.id);
+    later(MINUTE);
+    f.db.prepare("UPDATE tasks SET priority='urgent' WHERE id=?").run(c.id);
+    await resume(f, c.id);
+    const card = await queued(f);
+    expect(await named(f)).toEqual({ returning: [c.id, a.id], next: [c.id] });
+    done(f, h.id);
+    await f.dispatch();
+    expect([isPaused(f, c.id), isPaused(f, a.id)]).toEqual([false, true]);
+    expect(await named(f)).toEqual({ returning: [a.id], next: [a.id] });
+    done(f, c.id);
+    await f.dispatch();
+    expect(isPaused(f, a.id)).toBe(false);
+    expect(await named(f)).toEqual({ returning: [], next: [card.id] });
+  });
+
+  it("names an urgent queued card ahead of a return, and that card is the one sent", async () => {
+    const f = autoFixture();
+    const a = active(f, "A", LEAD_A), h = active(f, "H", HOLDER);
+    pause(f, a.id);
+    f.limit(1);
+    await resume(f, a.id);
+    await queued(f);
+    f.hosts.set(LEAD_C, { parent: null });
+    const urgent = await queued(f, "Urgent", LEAD_C);
+    f.db.prepare("UPDATE tasks SET priority='urgent' WHERE id=?").run(urgent.id);
+    f.auto(true);
+    expect(await named(f)).toEqual({ returning: [a.id], next: [urgent.id] });
+    done(f, h.id);
+    await f.dispatch();
+    expect([f.sentTo(LEAD_C), f.sentTo(LEAD_B), isPaused(f, a.id)]).toEqual([1, 0, true]);
+  });
+});
+
 describe("cleared signals and owner questions", () => {
   it("returns a card that only waited for the owner at once, at a full limit", () => {
     const f = autoFixture();

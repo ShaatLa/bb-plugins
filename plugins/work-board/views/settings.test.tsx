@@ -89,7 +89,8 @@ it("edits the project-wide limit from the board top bar and omits Active cards f
     settings.lifecycle.unmount();
 
     const board = renderSlot(app.navPanels[0]!, { subPath: project.id }, { rpc, sdk: { threads: { list: async () => [] } } });
-    fireEvent.click(await board.findByRole("button", { name: "Active cards: 0 of 5 active" }));
+    fireEvent.click(await board.findByRole("button", { name: "Active cards 0 of 5, queue empty" }));
+    fireEvent.click(await board.findByRole("button", { name: "Limit: manual" }));
     const boardLimit = await board.findByRole("spinbutton", { name: "Cards" }) as HTMLInputElement;
     expect(boardLimit.value).toBe("5");
     expect(board.queryByRole("button", { name: "Save limit" })).toBeNull();
@@ -99,13 +100,13 @@ it("edits the project-wide limit from the board top bar and omits Active cards f
     expect(await harness.callRpc("getActiveCardLimit", { projectId: project.id })).toMatchObject({ limit: 5, revision: 1 });
     fireEvent.change(boardLimit, { target: { value: "4" } });
     fireEvent.blur(boardLimit);
-    await board.findByRole("button", { name: "Active cards: 0 of 4 active" });
+    await board.findByRole("button", { name: "Active cards 0 of 4, queue empty" });
     expect(await harness.callRpc("getActiveCardLimit", { projectId: project.id })).toMatchObject({ limit: 4, revision: 2 });
     const refreshedLimit = await board.findByRole("spinbutton", { name: "Cards" }) as HTMLInputElement;
     fireEvent.change(refreshedLimit, { target: { value: "" } });
     fireEvent.keyDown(refreshedLimit, { key: "Enter" });
     fireEvent.blur(refreshedLimit);
-    await board.findByRole("button", { name: "Active cards: 0 active" });
+    await board.findByRole("button", { name: "Active cards 0, queue empty" });
     expect(await harness.callRpc("getActiveCardLimit", { projectId: project.id })).toMatchObject({ limit: null, revision: 3 });
     for (const method of ["getTypePreparation", "saveTypePreparation"]) {
       expect(tasksRpcContract).not.toHaveProperty(method);
@@ -114,7 +115,7 @@ it("edits the project-wide limit from the board top bar and omits Active cards f
   } finally { cleanup(); await harness.dispose(); }
 });
 
-it("releases an unknown launch and an unconfirmed turn claim from the board Active cards menu", async () => {
+it("releases an unknown launch and an unconfirmed turn claim from the cards window", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {
     const store = createStore(bb);
@@ -131,17 +132,17 @@ it("releases an unknown launch and an unconfirmed turn claim from the board Acti
 
     const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)]));
     const board = renderSlot(app.navPanels[0]!, { subPath: project.id }, { rpc, sdk: { threads: { list: async () => [] } } });
-    fireEvent.click(await board.findByRole("button", { name: "Active cards: 2 active (1 starting)" }));
+    fireEvent.click(await board.findByRole("button", { name: "Active cards 2, queue empty" }));
     const dialog = await board.findByRole("dialog");
-    expect(within(dialog).getByText(`${unknownCard.key}: a launch has an unknown outcome and keeps its slot.`)).toBeTruthy();
-    expect(within(dialog).getByText(`${turnCard.key}: a turn was let through and keeps its slot until the host shows it.`)).toBeTruthy();
+    expect(await within(dialog).findByText("The launch has an unknown outcome and keeps its slot.")).toBeTruthy();
+    expect(within(dialog).getByText("A turn was let through and keeps its slot until the host shows it.")).toBeTruthy();
 
     fireEvent.click(within(dialog).getByRole("button", { name: `Release ${unknownCard.key}` }));
-    await board.findByRole("button", { name: "Active cards: 1 active" });
+    await board.findByRole("button", { name: "Active cards 1, queue empty" });
     expect(db.prepare("SELECT state FROM active_card_reservations WHERE id=?").get("res_unknown_1")).toEqual({ state: "released" });
 
     fireEvent.click(within(dialog).getByRole("button", { name: `Release ${turnCard.key}` }));
-    await board.findByRole("button", { name: "Active cards: 0 active" });
+    await board.findByRole("button", { name: "Active cards 0, queue empty" });
     expect(db.prepare("SELECT COUNT(*) AS n FROM active_card_turn_claims WHERE task_id=?").get(turnCard.id)).toEqual({ n: 0 });
   } finally { cleanup(); await harness.dispose(); }
 });

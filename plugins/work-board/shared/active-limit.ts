@@ -67,7 +67,7 @@ export const activeLimitMethods = {
     input: z.object({ projectId: ulid, key: z.enum(["activeCardLimitAuto", "activeCardLimitMin", "activeCardLimitMax"]), value: z.union([z.enum(["on", "off"]), activeCardLimitSchema]) }).strict(),
     output: z.object({ status: z.enum(["saved", "refused"]), message: z.string().optional() }).strict(),
   },
-  // The owner's write from the board's Active cards menu. It is checked against the revision it was read at; a stale one writes nothing and answers with the current value.
+  // The owner's write from the board's cards window. It is checked against the revision it was read at; a stale one writes nothing and answers with the current value.
   updateActiveCardLimit: {
     input: z.object({ projectId: ulid, limit: activeCardLimitSchema, expectedRevision: z.number().int().min(0) }).strict(),
     output: z.object({ status: z.enum(["saved", "conflict", "refused"]), limit: activeCardLimitSchema, revision: z.number().int().min(0), message: z.string().optional() }).strict(),
