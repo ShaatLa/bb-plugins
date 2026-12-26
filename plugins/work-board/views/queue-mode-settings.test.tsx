@@ -29,16 +29,11 @@ it("creates, updates and removes report types with independent keyed saves", asy
       rpc: Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)])),
       sdk: { threads: { list: async () => [] } },
     });
-    const mode = await settings.findByRole("combobox", { name: "READY delivery mode" });
-    await waitFor(() => expect(mode).toHaveProperty("disabled", false));
-    fireEvent.click(mode); fireEvent.click(await settings.findByRole("option", { name: "Steer" }));
-    await waitFor(() => expect(settings.rpcCalls).toContainEqual({ method: "config.set", input: { projectId: project.id, key: "reportDeliveryModes.ready", value: "steer" } }));
     const ready = await settings.findByRole("combobox", { name: "READY recipient" });
     await waitFor(() => expect(ready).toHaveProperty("disabled", false));
     expect(settings.queryByText("Recipients")).toBeNull();
     expect(ready.hasAttribute("aria-describedby")).toBe(false);
     fireEvent.click(ready); fireEvent.click(await settings.findByRole("option", { name: "Nobody" }));
-    await waitFor(() => expect(mode).toHaveProperty("disabled", true));
     fireEvent.click(ready); fireEvent.click(await settings.findByRole("option", { name: "Manager" }));
     await waitFor(() => expect(settings.rpcCalls).toContainEqual({ method: "config.set", input: { projectId: project.id, key: "reportTypes.ready", value: "manager" } }));
     fireEvent.click(ready); fireEvent.click(await settings.findByRole("option", { name: "Up" }));
@@ -89,7 +84,6 @@ it("validates type creation and refreshes a failed route save", async () => {
     fireEvent.click(settings.getByRole("button", { name: "Create" }));
     await settings.findByText(/reserved for incidents/);
     expect(settings.rpcCalls).toContainEqual({ method: "listReportTypes", input: { projectId: project.id } });
-    expect(settings.rpcCalls).toContainEqual({ method: "config.get", input: { projectId: project.id, key: "reportDeliveryModes.ready" } });
   } finally { await harness.dispose(); }
 });
 
@@ -168,32 +162,6 @@ it("selects the mode of the reminders for a session working on a not-started car
     expect(await harness.callRpc("config.get", { projectId: project.id, key: "workingNotStartedMode" })).toEqual({ projectId: project.id, values: { workingNotStartedMode: "measure" } });
     expect(await harness.callRpc("config.get", { projectId: other.id, key: "workingNotStartedMode" })).toEqual({ projectId: other.id, values: { workingNotStartedMode: "off" } });
     expect(other.id).not.toBe(project.id);
-  } finally {
-    await harness.dispose();
-  }
-});
-
-it("shows the verdict steering switch off by default and writes the one-key setting both ways", async () => {
-  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
-  try {
-    const store = createStore(bb);
-    registerTasksApi(bb, store);
-    registerAttention(bb);
-    const project = store.tasks.createProject({ name: "Alpha", prefix: "ALP", color: "blue", linkedBbProjectId: "proj_example" });
-    const settings = renderSlot(app.settingsSections[0]!, {}, {
-      rpc: Object.fromEntries(Object.keys(tasksRpcContract).map((method) => [method, (input: unknown) => harness.callRpc(method, input)])),
-      sdk: { threads: { list: async () => [] } },
-    });
-    const steer = await settings.findByRole("switch", { name: "Steer plan reviewer verdicts into the recipient's running turn" });
-    await waitFor(() => expect(steer).toHaveProperty("disabled", false));
-    expect(steer.getAttribute("aria-checked")).toBe("false");
-    fireEvent.click(steer);
-    await waitFor(() => expect(settings.rpcCalls).toContainEqual({ method: "config.set", input: { projectId: project.id, key: "steerReviewerVerdicts", value: "on" } }));
-    await waitFor(() => expect(steer.getAttribute("aria-checked")).toBe("true"));
-    expect(store.tasks.getProject(project.id)?.steerReviewerVerdicts).toBe("on");
-    fireEvent.click(steer);
-    await waitFor(() => expect(settings.rpcCalls).toContainEqual({ method: "config.set", input: { projectId: project.id, key: "steerReviewerVerdicts", value: "off" } }));
-    await waitFor(() => expect(steer.getAttribute("aria-checked")).toBe("false"));
   } finally {
     await harness.dispose();
   }

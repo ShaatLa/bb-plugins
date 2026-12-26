@@ -11,7 +11,6 @@ import { reviewerRefusal } from "./pause";
 import { syncPlanDebt } from "../plan-debt/store";
 import { followPlan } from "./status-follow";
 import { assertPlanning, closePendingReview, PlanError, startReview } from "./store";
-import { criticalHold } from "../triage/store";
 import { ensurePlanIterationHold } from "./iteration-limit";
 import type { OracleSnapshot } from "../structured/oracle";
 
@@ -295,16 +294,6 @@ export function createPlanNoteStore(db: Database, tasks: TasksStore, head: (task
     const text = note?.trim() || undefined;
     assertNoSecrets(text, "plan approval note");
     const shown = text && (text.length > COMMENT_NOTE_CAP ? `${text.slice(0, COMMENT_NOTE_CAP)}…` : text);
-    // A critical card's reviewer approval passes the same version on to the owner; the plan stays unapproved until the owner approves.
-    if (reviewerVersion !== undefined && criticalHold(db, taskId)) {
-      // The owner review keeps the reviewer attempt's submitter, so the owner's decision reaches that session.
-      const submitter = db.prepare<[string], { submitted_by_thread: string | null }>("SELECT submitted_by_thread FROM task_plan_reviews WHERE task_id = ? AND outcome = 'pending'").get(taskId)?.submitted_by_thread ?? null;
-      closePendingReview(db, taskId, "approved", by.threadId!);
-      startReview(db, taskId, plan.version, null, submitter);
-      syncPlanDebt(db, taskId);
-      tasks.createComment({ taskId, kind: "system", authorName: by.name, body: `Plan v${plan.version}: approved by the reviewer ${by.name}; the card is critical, so it waits for the owner's approval${shown ? ` · note: ${shown}` : ""}` });
-      return { plan: head(taskId)!, version: plan.version, taskKey: task.key, note: text ?? null, ownerPending: true };
-    }
     const now = new Date().toISOString();
     db.prepare("UPDATE task_dod SET frozen=1 WHERE task_id=?").run(taskId);
     // Only a version past the reported one answers a plan defect. Runs before the update below moves `approved_version`.
@@ -314,7 +303,7 @@ export function createPlanNoteStore(db: Database, tasks: TasksStore, head: (task
     tasks.createComment({ taskId, kind: "system", authorName: by.name, body: `Plan v${plan.version}: approved by ${by.name}${shown ? ` · note: ${shown}` : ""}` });
     followPlan(db, tasks, taskId, "approved", `plan v${plan.version} approved`);
     syncPlanDebt(db, taskId);
-    return { plan: head(taskId)!, version: plan.version, taskKey: task.key, note: text ?? null, ownerPending: false };
+    return { plan: head(taskId)!, version: plan.version, taskKey: task.key, note: text ?? null };
   });
 
   /** The reviewer's note on a passage: the quote must occur exactly once in the section (or the whole plan); the anchor is the UI's own. */

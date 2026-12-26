@@ -20,7 +20,7 @@ it("exposes Work Board settings with links to tasks and management", () => {
   ]);
 });
 
-const openBadge = (count: number) => ({ count, counts: { open: count }, criteria: ["open" as const] });
+const openBadge = (count: number) => ({ count });
 
 // Renders the navigation badge hook so its count can be asserted like the retired accessory.
 function badgeProbe() {

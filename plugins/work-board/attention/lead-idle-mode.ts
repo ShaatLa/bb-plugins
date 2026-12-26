@@ -1,7 +1,4 @@
-/**
- * The stopped-lead kind's mode row and its stops. It shares `attention_modes` and the occurrence ledger with stale-status
- * notices but never their switch: changing one kind leaves the other's rows, occurrences and attempts alone.
- */
+/** The stopped-lead notices: their mode row and their stops. */
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { bumpRev, closeOccurrence, type OccurrenceRow } from "./ledger";
 import { getModeRow } from "./modes";

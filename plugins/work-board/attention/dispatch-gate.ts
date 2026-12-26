@@ -12,15 +12,12 @@ import { isExpiryBody, noticeLead, supersededExpiry } from "../pause/expiry";
 import { resumeNoticeCurrent } from "../pause/resume-notice";
 import { standaloneEnvelope } from "../notices/envelope";
 import { commitNotice, withdrawCommitNotice } from "../git-sync/commit-watch";
-import { EXECUTOR_MARKER_PREFIX, isCommitNotice, isExecutorReminderText, isResumeNotice, QUEUED_NOTICE_SEPARATOR, serialPerThread, withPluginHeader } from "../steer";
+import { isCommitNotice, isResumeNotice, QUEUED_NOTICE_SEPARATOR, serialPerThread, withPluginHeader } from "../steer";
 import { isClosedStatus } from "../shared/workflow-policy";
 import { boundWaitDecision } from "../shared/wait-reason";
-import { capacityCandidates, checkCapacityCandidates } from "./capacity-wait";
-import { createTasksStore } from "../db/store";
 import { registerRecoveryWait } from "./recovery-wait";
 import { checkLeadAttempt, leadAttemptCurrent } from "./lead-idle";
-import { isLeadIdleText, isLeadReminderText } from "../notices/lead-idle-text";
-import { resolveCardExecutor } from "../notices/card-executor";
+import { isLeadReminderText } from "../notices/lead-idle-text";
 import { inspectQueuedDigest, isQueueDigest, markDigestsAdmitted } from "../queue/idle-reminder";
 import { inspectQueuedStartReminder, isStartReminder } from "../queue/start-queue";
 import { wakeReturns } from "../queue/auto-dispatch";
@@ -36,7 +33,6 @@ const MIXED_BACKOFF_MS = [5_000, 30_000];
 /** How long a stopped-lead host verdict holds: enough for the pass its own recheck brings, no longer. */
 const LEAD_VERDICT_TTL_MS = 2_000;
 
-const MARKER = new RegExp(`${EXECUTOR_MARKER_PREFIX}(\\S+?) -->`, "g");
 
 const rowText = (row: QueuedRow) => row.content.map((part) => (part.type === "text" ? part.text : "")).join("\n");
 const textParts = (content: QueuedRow["content"] | MessageDispatchHookContext["input"]["blocks"]) => content.flatMap((part) => (part.type === "text" ? [part.text] : []));
@@ -59,31 +55,8 @@ const hasPause = (db: Database, taskId: string) => !!db.prepare<[string]>("SELEC
 const expiryFooter = /<!-- work-board-pause-expiry:(\S+?) -->\s*$/;
 const batchFooter = /<!-- work-board-attention:(\S+?) -->\s*$/;
 
-/** The occurrence ids a reminder text names. */
-const occurrenceIds = (text: string) => [...text.matchAll(MARKER)].map((match) => match[1]!);
-
 /**
- * A reminder is valid while at least one occurrence it names is open and its card is neither paused, closed nor archived.
- * Paused is read as the attention scan reads it: an applied pause that has not run out.
- */
-export function reminderCard(db: Database, text: string): { valid: true; taskId: string; key: string } | { valid: false; key: string } {
-  const now = new Date().toISOString();
-  let key = "";
-  for (const id of occurrenceIds(text)) {
-    const row = db.prepare<[string, string], { task_id: string; task_key: string; cleared_at: string | null; status: string | null; archived_at: string | null; workflow_policy: string | null; paused: number }>(
-      `SELECT o.task_id, o.task_key, o.cleared_at, t.status, t.archived_at, p.workflow_policy,
-        EXISTS(SELECT 1 FROM task_pauses x WHERE x.task_id=o.task_id AND x.applied=1 AND x.signal IN ('manual','background') AND ${livePauseSql("x")}) AS paused
-       FROM manager_attention o LEFT JOIN tasks t ON t.id=o.task_id LEFT JOIN projects p ON p.id=t.project_id WHERE o.id=?`).get(now, id);
-    if (!row) continue;
-    key ||= row.task_key;
-    if (row.cleared_at === null && row.status !== null && !row.archived_at && !row.paused
-      && !isClosedStatus({ workflowPolicy: row.workflow_policy === null ? null : JSON.parse(row.workflow_policy) }, row.status)) return { valid: true, taskId: row.task_id, key };
-  }
-  return { valid: false, key };
-}
-
-/**
- * Admission of Work Board's own executor reminders, and the end of card pauses.
+ * Admission of Work Board's own notices and reminders, and the end of card pauses.
  *
  * A reminder that went stale while it waited (its card was paused, closed or archived, or its occurrence cleared) is never
  * delivered: inline it is rejected, queued it is deleted. Only real input that starts a turn ends the pauses of the thread's
@@ -97,7 +70,6 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
   const deleting = new Set<string>();
   type Round = { key: string; ready: boolean; readyAt: number; leads?: Map<string, "current" | "stale" | "unknown"> };
   const rounds = new Map<string, Round>();
-  const store = createTasksStore(db);
   const recoveryWait = registerRecoveryWait(bb);
   // A short project-wide what-if serves a burst of held turns. It is never used to admit a turn.
   const heldProjects = new Map<string, { generation: string; threads: string[]; at: number; until: number; snapshot: TurnHoldSnapshot }>();
@@ -121,19 +93,11 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
     EXISTS(SELECT 1 FROM task_pauses x WHERE x.task_id=o.task_id AND x.applied=1 AND x.signal IN ('manual','background') AND ${livePauseSql("x")}) AS paused
     FROM attention_attempt_items i JOIN manager_attention o ON o.id=i.occurrence_id LEFT JOIN tasks t ON t.id=o.task_id LEFT JOIN projects p ON p.id=t.project_id WHERE i.attempt_id=?`).all(new Date().toISOString(), attempt);
   const staleItem = (row: ReturnType<typeof batchItems>[number]) => row.cleared_at !== null || row.status === null || !!row.archived_at || !!row.paused || isClosedStatus({ workflowPolicy: row.workflow_policy ? JSON.parse(row.workflow_policy) : null }, row.status);
-  const isLeadAttempt = (attempt: string) => !!db.prepare<[string]>("SELECT 1 FROM attention_attempts WHERE attempt_id=? AND kind='lead-idle'").get(attempt);
-  const batchCurrent = (attempt: string) => !db.prepare<[string], { found: number }>("SELECT 1 AS found FROM attention_withdrawals WHERE attempt_id=? AND state='pending' LIMIT 1").get(attempt) && !batchItems(attempt).some(staleItem)
-    && (!isLeadAttempt(attempt) || leadAttemptCurrent(db, attempt));
+  const batchCurrent = (attempt: string) => !batchItems(attempt).some(staleItem) && leadAttemptCurrent(db, attempt);
   async function checkRound(threadId: string, attempts: string[], round: Round) {
     try {
-      const tasks = new Set(attempts.flatMap(attempt => batchItems(attempt)).filter(row => row.signal === "no_active_thread").map(row => row.task_id));
-      const candidates = capacityCandidates(bb).filter(row => {
-        const link = db.prepare<[string], { task_id: string }>("SELECT task_id FROM task_threads WHERE id=?").get(row.id);
-        return !!link && tasks.has(link.task_id);
-      });
-      await checkCapacityCandidates(bb, store, candidates);
       // A stopped-lead notice is judged on host facts again, outside the hook's read budget.
-      round.leads = new Map(await Promise.all(attempts.filter(isLeadAttempt).map(async attempt => [attempt, await checkLeadAttempt(bb, attempt, true)] as const)));
+      round.leads = new Map(await Promise.all(attempts.map(async attempt => [attempt, await checkLeadAttempt(bb, attempt, true)] as const)));
     } catch (error) { bb.log.warn(`Attention freshness check failed: ${errorMessage(error)}`); }
     finally {
       if (rounds.get(threadId) === round) { round.ready = true; round.readyAt = Date.now(); }
@@ -162,7 +126,6 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
     finally { deleting.delete(rowId); }
   }
 
-  const isReminder = (text: string, origin: string | null) => origin === bb.pluginId && isExecutorReminderText(text);
   const expiryOf = (text: string, origin: string | null, parts = 1, known?: Parameters<typeof isExpiryBody>[0]) => {
     if (origin !== bb.pluginId || !standaloneEnvelope(text, bb.pluginId, "expiry", parts)) return undefined;
     const id = expiryFooter.exec(text)?.[1];
@@ -247,7 +210,7 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
         if (current.originPluginId === bb.pluginId && isCommitNotice(rowText(current))) withdrawCommitNotice(db, rowText(current));
         // Only after the removal is confirmed: a reminder of ours taken out of the queue unread was never delivered.
         markWorkingNotStartedWithdrawn(bb, { queuedMessageId: row.id }, "removed from the queue by the pre-turn gate");
-        if (row.state === "unknown") bb.log.info(`Withdrew an unverifiable executor reminder for ${row.key} to release queued input for ${threadId}`);
+        if (row.state === "unknown") bb.log.info(`Withdrew an unverifiable reminder for ${row.key} to release queued input for ${threadId}`);
       } catch (error) {
         bb.log.warn(`stale_reminder_delete_failed card=${row.key} thread=${threadId}: ${errorMessage(error)}`);
       } finally { deleting.delete(row.id); }
@@ -269,14 +232,12 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
       const segments = noticeSegments(text, origin);
       if (segments.length > 1 && !segments.every(segment => !!expiryOf(segment, origin) || (standaloneEnvelope(segment, bb.pluginId, "batch") && !!attemptFor(batchId(segment, origin)!)))) return [];
       return segments.flatMap(segment => standaloneEnvelope(segment, bb.pluginId, "batch")
-        ? [{ id, batch: batchId(segment, origin), standalone: segments.length === 1, lead: isLeadIdleText(segment) }] : []);
+        ? [{ id, batch: batchId(segment, origin), standalone: segments.length === 1 }] : []);
     };
     const batches = ctx.queuedMessages.length
       ? ctx.queuedMessages.flatMap(row => batchSegments(rowText(row), row.originPluginId, row.content.length, row.id)).filter(row => row.batch)
       : batchSegments(ctx.input.text, ctx.originPluginId, 1, "").filter(row => row.batch);
     const found = batches.map(row => ({ ...row, attempt: attemptFor(row.batch!) }));
-    // A stopped-lead notice whose ledger went with its deleted project is taken out of the way below, not waited for.
-    if (found.some(row => !row.attempt && !row.lead)) return { action: "wait", reason: "Work Board cannot check a notice", sendAt: Date.now() + 30_000 };
     const attempts = found.filter(row => row.attempt);
     if (attempts.length) {
       const ids = attempts.map(row => row.attempt!);
@@ -300,37 +261,12 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
     } else {
       rounds.delete(ctx.thread.id);
     }
-    for (const row of attempts) {
-      const attempt = row.attempt!;
-      const lead = isLeadAttempt(attempt);
-      // A queued stopped-lead row is judged with its claimed group below, so one that cannot be checked never holds real input.
-      if (lead && ctx.queuedMessages.length) continue;
-      const verdict = lead ? leadVerdicts?.get(attempt) ?? "unknown" : "current";
-      if (verdict === "unknown" && batchCurrent(attempt)) return { action: "wait", reason: "Work Board cannot check a notice", sendAt: Date.now() + 30_000 };
-      if (verdict === "stale" || !batchCurrent(attempt)) {
-        if (!row.standalone) continue;
-        if (!row.id) return { action: "reject", message: "Work Board withdrew a stale notice" };
-        const pass = (passes.get(row.id) ?? 0) + 1;
-        passes.set(row.id, pass);
-        if (!deleting.has(row.id)) { deleting.add(row.id); void withdraw(ctx.thread.id, row.id, attempt); }
-        return { action: "wait", reason: "removing a stale Work Board notice", sendAt: Date.now() + REMINDER_BACKOFF_MS[Math.min(pass, REMINDER_BACKOFF_MS.length) - 1]! };
-      }
+    // A queued row is judged with its claimed group below, so one that cannot be checked never holds real input.
+    if (!ctx.queuedMessages.length) for (const row of attempts) {
+      const verdict = leadVerdicts?.get(row.attempt!) ?? "unknown";
+      if (verdict === "unknown" && batchCurrent(row.attempt!)) return { action: "wait", reason: "Work Board cannot check a notice", sendAt: Date.now() + 30_000 };
+      if ((verdict === "stale" || !batchCurrent(row.attempt!)) && row.standalone) return { action: "reject", message: "Work Board withdrew a stale notice" };
     }
-    const executors = new Map<string, ReturnType<typeof resolveCardExecutor>>();
-    const reminder = async (text: string) => {
-      const card = reminderCard(db, text);
-      if (!card.valid) return { state: "stale", key: card.key } as const;
-      let pending = executors.get(card.taskId);
-      if (!pending) {
-        pending = resolveCardExecutor(bb, card.taskId);
-        executors.set(card.taskId, pending);
-      }
-      const executor = await pending;
-      if (executor.kind === "unknown" || !executor.current())
-        return { state: "unknown", key: card.key } as const;
-      const state = executor.kind === "executor" && executor.thread.id === ctx.thread.id ? "valid" : "stale";
-      return { state, key: card.key } as const;
-    };
     const classify = async (text: string, originPluginId: string | null): Promise<{
       state: "real" | "stale" | "unknown" | "valid" | "deferred" | "trimmed"; key: string; current?: () => boolean; digestId?: string; workingNotStartedId?: string; expiryId?: string; leadAttempt?: string; leadReminder?: boolean;
     }> => {
@@ -350,14 +286,14 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
       if (expiry) return { state: supersededExpiry(db, expiry) ? "stale" : "valid", key: expiry.task_key, expiryId: expiry.pause_id, current: () => !supersededExpiry(db, expiry) };
       if (originPluginId === bb.pluginId && standaloneEnvelope(text, bb.pluginId, "batch")) {
         const attempt = attemptFor(batchId(text, originPluginId)!);
-        if (attempt && isLeadAttempt(attempt)) {
+        if (attempt) {
           const verdict = leadVerdicts?.get(attempt);
           const notice = { key: "", leadAttempt: attempt, leadReminder: isLeadReminderText(text) };
           if (verdict === "stale" || !batchCurrent(attempt)) return { ...notice, state: "stale" };
           return verdict === "current" ? { ...notice, state: "valid", current: () => batchCurrent(attempt) } : { ...notice, state: "unknown" };
         }
-        if (attempt) return { state: "valid", key: "", current: () => batchCurrent(attempt) };
-        if (isLeadIdleText(text)) return { state: "stale", key: "" };
+        // A notice nothing in the ledger vouches for: its project was deleted, or it is left from a removed kind.
+        return { state: "stale", key: "" };
       }
       if (originPluginId === bb.pluginId && standaloneEnvelope(text, bb.pluginId, "commit")) {
         // A build notice is never real input, so a paused card stays paused; one whose watch or card moved on, or a replaced attempt, is withdrawn.
@@ -369,7 +305,6 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
         const resumed = resumeNoticeCurrent(db, text, ctx.thread.id);
         if (resumed !== undefined) return { state: resumed ? "valid" : "stale", key: "", current: () => resumeNoticeCurrent(db, text, ctx.thread.id) === true };
       }
-      if (isReminder(text, originPluginId)) return reminder(text);
       if (originPluginId === bb.pluginId && isStartReminder(text)) {
         const start = await inspectQueuedStartReminder(bb, text);
         if (start) return start;
@@ -386,7 +321,7 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
     };
     const cannotCheck = { action: "wait", reason: "Work Board cannot check the reminder recipient", sendAt: Date.now() + 30_000 } as const;
     if (ctx.queuedMessages.length === 0) {
-      if (ctx.originPluginId !== bb.pluginId || (!isExecutorReminderText(ctx.input.text) && !isStartReminder(ctx.input.text) && !isQueueDigest(ctx.input.text) && !isWorkingNotStartedReminder(ctx.input.text) && !isCommitNotice(ctx.input.text) && !isResumeNotice(ctx.input.text) && !expiryFooter.test(ctx.input.text) && !batchFooter.test(ctx.input.text)))
+      if (ctx.originPluginId !== bb.pluginId || (!isStartReminder(ctx.input.text) && !isQueueDigest(ctx.input.text) && !isWorkingNotStartedReminder(ctx.input.text) && !isCommitNotice(ctx.input.text) && !isResumeNotice(ctx.input.text) && !expiryFooter.test(ctx.input.text) && !batchFooter.test(ctx.input.text)))
         return admitFresh(ctx, true);
       const { state, key, current, digestId, workingNotStartedId } = await classify(ctx.input.text, ctx.originPluginId);
       if (state === "real") return admitFresh(ctx, true);
@@ -612,7 +547,7 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
       // so an attempt carrying one waits (never delivered unjudged); anything else goes through.
       bb.log.warn(`Dispatch gate failed for ${ctx.thread.id}: ${errorMessage(error)}`);
       const protectedNotice = (text: string, origin: string | null) =>
-        isReminder(text, origin) || !!batchId(text, origin) || (origin === bb.pluginId && (expiryFooter.test(text) || isStartReminder(text) || isQueueDigest(text) || isWorkingNotStartedReminder(text) || isCommitNotice(text) || isResumeNotice(text)));
+        !!batchId(text, origin) || (origin === bb.pluginId && (expiryFooter.test(text) || isStartReminder(text) || isQueueDigest(text) || isWorkingNotStartedReminder(text) || isCommitNotice(text) || isResumeNotice(text)));
       const reminder = ctx.queuedMessages.length
         ? ctx.queuedMessages.some((row) => protectedNotice(rowText(row), row.originPluginId))
         : protectedNotice(ctx.input.text, ctx.originPluginId);

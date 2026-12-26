@@ -11,7 +11,7 @@ import { queueReturnToPlanning } from "../queue/store";
 import { retireLead } from "../session-roles/service";
 import { errorMessage } from "../shared/errors";
 import { taskMarkdownLink } from "../shared/task-link";
-import { isClosedStatus, isCriticalWork, planningStatusOf } from "../shared/workflow-policy";
+import { isClosedStatus, isWorkStatus, planningStatusOf } from "../shared/workflow-policy";
 import { deliverReport } from "../steer";
 import { dispatchOracle, type OracleSnapshot } from "../structured/oracle";
 import { triageEnabled, writeTriage } from "../triage/store";
@@ -35,14 +35,13 @@ export function returnDefect(db: Database, store: TasksApiStore, input: Input, s
     const planning = planningStatusOf(project);
     if (!planning || !triageEnabled(db, project.id) || !autoDispatchEnabled(db, project.id)) throw new Error("planning, triage and automatic queue dispatch are not all on in this project, so no new lead would start");
     // A lead often starts development without moving the card out of the planning status.
-    if (task.status !== planning && !isCriticalWork(project, task.status)) throw new Error(`the card is in the ${task.status} status, which is not a working status; move it to ${planning} or a development status`);
-    const old = db.prepare<[string], { critical: number }>("SELECT critical FROM task_triage WHERE task_id=?").get(task.id);
+    if (task.status !== planning && !isWorkStatus(project, task.status)) throw new Error(`the card is in the ${task.status} status, which is not a working status; move it to ${planning} or a development status`);
     const at = new Date().toISOString();
     const report = store.tasks.createComment({ taskId: task.id, threadId: input.caller, kind: "agent", authorName: "Agent", body: `Plan defect in approved v${input.version}\n\nMissed: ${input.missed}\n\nFailure: ${input.failure}` });
     db.prepare("UPDATE task_plans SET state='changes_requested', updated_at=? WHERE task_id=?").run(at, task.id);
     retireLead(db, task.id, lead);
     removeExemption(db, task.id);
-    writeTriage(db, task.id, { route: "planning", critical: old?.critical === 1, reason: "plan defect", byThreadId: input.caller, at });
+    writeTriage(db, task.id, { route: "planning", reason: "plan defect", byThreadId: input.caller, at });
     db.prepare("UPDATE task_triage SET defect_comment_id=? WHERE task_id=?").run(report.id, task.id);
     store.tasks.updateTask(task.id, { status: planning, statusLog: { by: "Work Board", cause: "plan defect" } });
     queueReturnToPlanning(db, task.id);
@@ -64,7 +63,7 @@ async function tellManager(bb: BbPluginApi, task: { projectId: string; key: stri
     const manager = await liveManager(bb, bb.storage.database(), task.projectId);
     if (manager.state !== "live") return;
     const text = `${taskMarkdownLink(task.key)} returned to planning, first in the queue: plan defect in approved v${input.version}.\n\nMissed: ${input.missed}\n\nFailure: ${input.failure}`;
-    const outcome = await deliverReport(bb, manager.threadId!, text, false, () => true);
+    const outcome = await deliverReport(bb, manager.threadId!, text, () => true);
     if (outcome !== "sent") bb.log.warn(`The manager was not confirmed told about the plan defect of ${task.key}: ${outcome}`);
   } catch (error) { bb.log.warn(`The manager was not told about the plan defect of ${task.key}: ${errorMessage(error)}`); }
 }

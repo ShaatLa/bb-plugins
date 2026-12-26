@@ -13,7 +13,7 @@ export function ManagerChangeDialog({ change, from, onCancel, onConfirm }: {
         <DialogHeader>
           <DialogTitle>{change?.rotation ? "Rotate the manager?" : change?.claimId ? "Restore the previous manager assignment?" : change?.id ? "Replace the manager thread?" : "Remove the manager thread?"}</DialogTitle>
           <DialogDescription>
-            {change?.rotation ? `${from} writes a handover and starts a new session in the same folder. The new session becomes the manager. If anything fails, ${from} stays.` : <>From {from} to {change?.title ?? NO_MANAGER}. Stale-status notices go to the new manager.</>}
+            {change?.rotation ? `${from} writes a handover and starts a new session in the same folder. The new session becomes the manager. If anything fails, ${from} stays.` : <>From {from} to {change?.title ?? NO_MANAGER}. Stopped-lead notices go to the new manager.</>}
           </DialogDescription>
         </DialogHeader>
         <DialogFooter>

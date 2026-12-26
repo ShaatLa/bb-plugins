@@ -9,21 +9,20 @@ import { workerAttachmentSql } from "../activity/qualification";
 import { OPEN_QUESTION_SQL } from "../shared/questions";
 import { NOT_ITERATION_QUESTION } from "./iteration-questions";
 import { WAITING_ON_OWNER, NEWEST_UNANSWERED } from "./waiting-on-owner";
-import { criticalHold, removeTriage } from "../triage/store";
+import { removeTriage } from "../triage/store";
 import { ARRAY_ROLES, isNotStarted, resolveRoles, SINGLE_ROLES } from "../shared/status-roles.js";
 import { roleIsNullable, rolesPointingTo } from "../shared/status-delete.js";
-import { effectiveInProgressStatus, ensurePlanningStatus, getWorkflowPolicy, inPositionZone, inWorkNow, inWorkZone, isClosedStatus, isCriticalWork, planningStatusOf, settlePlanFlags, usableStartTarget, withPlanningStatus, workflowPolicySchema, type WorkflowPolicy } from "../shared/workflow-policy.js";
+import { effectiveInProgressStatus, ensurePlanningStatus, getWorkflowPolicy, inPositionZone, inWorkNow, inWorkZone, isClosedStatus, planningStatusOf, settlePlanFlags, usableStartTarget, withPlanningStatus, workflowPolicySchema, type WorkflowPolicy } from "../shared/workflow-policy.js";
 import { recordPlanDebtEvent, syncPlanDebt, syncProjectPlanDebt } from "../plan-debt/store";
 import { prIdentity, prLinkSchema } from "../shared/git-sync";
 import { createClosureStore } from "../closure/store";
 import { stopCommitWatch } from "../git-sync/commit-stop";
 import { leaveQueue, notifyStartQueueAttachmentChanged, onStatusChange as queueStatusChange } from "../queue/store";
-import { epicTasksInWork, prSettled, projectPolicies, queuedWaiting, staleRows, staleStatusObservations as observeStaleStatus } from "../attention/observe";
-import { closeTaskOccurrences, markTrackerDirty, touchAttention } from "../attention/ledger";
+import { epicTasksInWork, prSettled, projectPolicies, queuedWaiting, staleRows } from "../attention/observe";
+import { closeTaskOccurrences } from "../attention/ledger";
 import { endPauses } from "../pause/store";
-import { assertLinkChangeAllowed } from "../attention/modes";
 import { exemptionViews, planExemptionActive, removeExemption, type PlanExemptionView } from "../plan-exemption/record.js";
-import { sessionRoleInstructionsSchema, archiveSettingSchema, maxPlanIterationsSchema, ownerLanguageSchema, autoArchiveAfterDaysSchema, planExemptionPolicySchema, planningSchema, leadIdleMinutesSchema, maxAgentCommentKbSchema, planningOn } from "../shared/project-settings";
+import { archiveSettingSchema, maxPlanIterationsSchema, ownerLanguageSchema, autoArchiveAfterDaysSchema, planExemptionPolicySchema, planningSchema, leadIdleMinutesSchema, maxAgentCommentKbSchema, planningOn } from "../shared/project-settings";
 import { syncLeadMode } from "../attention/lead-idle-mode";
 import { taskDateFiltersSchema } from "../shared/task-dates.js";
 import {
@@ -117,9 +116,7 @@ interface ProjectRow {
   max_plan_iterations: number | null;
   owner_language: string;
   archive_reviewer_on_approval: string;
-  steer_reviewer_verdicts: string;
   plan_exemption_policy: string;
-  session_role_instructions: string | null;
   planning: string | null;
   plan_flags_initialized: number;
   planning_changed_at: string | null;
@@ -442,9 +439,7 @@ function projectFromRow(row: ProjectRow): Project {
     maxPlanIterations: maxPlanIterationsSchema.parse(row.max_plan_iterations),
     ownerLanguage: ownerLanguageSchema.parse(row.owner_language),
     archiveReviewerOnApproval: archiveSettingSchema.parse(row.archive_reviewer_on_approval),
-    steerReviewerVerdicts: archiveSettingSchema.parse(row.steer_reviewer_verdicts),
     planExemptionPolicy: planExemptionPolicySchema.parse(row.plan_exemption_policy ?? "off"),
-    ...(row.session_role_instructions == null ? {} : { sessionRoleInstructions: row.session_role_instructions }),
     planning: planningSchema.parse(row.planning ?? "off"),
     planFlagsInitialized: row.plan_flags_initialized === 1,
     planningChangedAt: row.planning_changed_at,
@@ -832,7 +827,6 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
   function createProject(input: CreateProjectInput): Project {
     assertNoSecrets(input.name, "project name");
     const id = createUlid();
-    assertLinkChangeAllowed(db, id, null, validateLinkedBbProjectId(input.linkedBbProjectId ?? null));
     const folderId = input.folderId ?? null;
     if (folderId !== null) requireFolder(folderId);
     db.prepare<
@@ -973,15 +967,13 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
       const folderId =
         input.folderId === undefined ? current.folderId : input.folderId;
       if (folderId !== null) requireFolder(folderId);
-      // A tracker bound to manager attention keeps its BB project link; a bound BB project takes no second tracker.
-      if (input.linkedBbProjectId !== undefined) assertLinkChangeAllowed(db, id, current.linkedBbProjectId ?? null, validateLinkedBbProjectId(input.linkedBbProjectId));
       db.prepare<
-        [string, string, string, string | null, string | null, string, string | null, string, string, string, string, string, string, number, string | null, string | null, string]
+        [string, string, string, string | null, string | null, string, string | null, string, string, string, string, string, number, string | null, string | null, string]
       >(
         `
       UPDATE projects
       SET name = ?, prefix = ?, color = ?, folder_id = ?, linked_bb_project_id = ?, statuses = ?, workflow_policy = ?,
-          auto_archive_after_days = ?, archive_threads_on_close = ?, archive_reviewer_on_approval = ?, steer_reviewer_verdicts = ?, strict_planning = ?, planning = ?, plan_flags_initialized = ?, planning_changed_at = ?, planning_previous = ?
+          auto_archive_after_days = ?, archive_threads_on_close = ?, archive_reviewer_on_approval = ?, strict_planning = ?, planning = ?, plan_flags_initialized = ?, planning_changed_at = ?, planning_previous = ?
       WHERE id = ?
     `,
       ).run(
@@ -1003,7 +995,6 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
         autoArchiveAfterDaysSchema.parse(input.autoArchiveAfterDays ?? current.autoArchiveAfterDays ?? "off"),
         archiveSettingSchema.parse(input.archiveThreadsOnClose ?? current.archiveThreadsOnClose ?? "on"),
         archiveSettingSchema.parse(input.archiveReviewerOnApproval ?? current.archiveReviewerOnApproval ?? "on"),
-        archiveSettingSchema.parse(input.steerReviewerVerdicts ?? current.steerReviewerVerdicts ?? "off"),
         archiveSettingSchema.parse(input.planFreeze ?? input.strictPlanning ?? current.strictPlanning ?? "off"),
         nextPlanning,
         settled.initialized ? 1 : 0,
@@ -1019,11 +1010,6 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
         syncLeadMode(db, id);
       }
       if (input.planExemptionPolicy !== undefined) db.prepare<[string, string]>("UPDATE projects SET plan_exemption_policy = ? WHERE id = ?").run(planExemptionPolicySchema.parse(input.planExemptionPolicy), id);
-      if (input.sessionRoleInstructions !== undefined) {
-        const instructions = sessionRoleInstructionsSchema.parse(input.sessionRoleInstructions);
-        assertNoSecrets(instructions ?? undefined, "session role instructions");
-        db.prepare<[string | null, string]>("UPDATE projects SET session_role_instructions = ? WHERE id = ?").run(instructions, id);
-      }
       if (input.ownerLanguage !== undefined) db.prepare<[string, string]>("UPDATE projects SET owner_language = ? WHERE id = ?").run(ownerLanguageSchema.parse(input.ownerLanguage), id);
       if (input.maxPlanIterations !== undefined) db.prepare<[number | null, string]>("UPDATE projects SET max_plan_iterations = ? WHERE id = ?").run(maxPlanIterationsSchema.parse(input.maxPlanIterations), id);
 
@@ -1073,20 +1059,12 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
         if (oldStatusIds.has(task.status) && !freezesDod(current, task.status) && freezesDod(updatedProject, task.status)) freeze.run(task.id);
       }
       syncProjectPlanDebt(db, id);
-      if (movedIds.length) touchAttention(db, movedIds);
       return requireProject(id);
     })(), true);
   }
 
   function deleteProject(id: string): boolean {
-    // Deleting would cascade through the mode, ledger and attempts while notices may still be on their way.
-    if (db.prepare("SELECT 1 FROM attention_modes WHERE tracker_id=? AND kind='stale-status' AND (bound_tracker_id IS NOT NULL OR requested_mode IS NOT NULL OR effective_mode<>'off')").get(id))
-      throw new Error("Turn stale-status notices off in the project settings before deleting this project");
-    return db.transaction(() => {
-      // Not cascaded: a restore of the same id starts its generations over, so stale rows would hide its first switch-off.
-      db.prepare<[string]>("DELETE FROM attention_acks WHERE tracker_id = ?").run(id);
-      return db.prepare<[string]>("DELETE FROM projects WHERE id = ?").run(id).changes > 0;
-    })();
+    return db.prepare<[string]>("DELETE FROM projects WHERE id = ?").run(id).changes > 0;
   }
 
   function getTask(id: string): Task | undefined {
@@ -1232,7 +1210,6 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
         pendingEpicMoves.push({ epicId: epic.id, commentId: lastStatusComment!.id, projectId: project.id });
       })();
     } catch { return; }
-    touchAttention(db, [epic.id]);
     queueMicrotask(flushEpicMoves);
   }
 
@@ -1377,11 +1354,6 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
       if (flags.length) result.set(row.id, flags);
     }
     return result;
-  }
-
-  /** Stale-status flags of a tracker's cards with a validity per signal; `unknown` marks only the genuinely undecidable. */
-  function staleStatusObservations(trackerId: string, taskIds?: readonly string[], nowMs?: number) {
-    return observeStaleStatus(db, taskIds, trackerId, nowMs);
   }
 
   function listTasksPage(filters: ListTasksFilters = {}): ListTasksPage {
@@ -1705,23 +1677,11 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
   }
 
   /**
-   * A critical card waits for the owner wherever planning is on, also where it is optional: until its plan is approved, no
-   * move from any status, work included, takes it into work (`isCriticalWork`).
-   */
-  function criticalRefusal(task: Task, status: string, source: Project, destination: Project): string | null {
-    // An edit or a reorder that keeps the status is no move.
-    if ((source.id === destination.id && status === task.status) || !isCriticalWork(destination, status)) return null;
-    const approved = db.prepare<[string], { state: PlanState }>("SELECT state FROM task_plans WHERE task_id = ?").get(task.id)?.state === "approved";
-    return approved ? null : `${task.key} is critical: it enters ${statusLabel(status, destination.statuses)} only after the owner approves its plan (\`bb work-board plan show ${task.key}\`)`;
-  }
-
-  /**
    * Why a card may not enter the work zone of `destination` as `status`, or null. Only a destination that requires
    * planning refuses, only an entry from outside the zone (zone membership is read under each project's own status
    * order), and never an epic. A card already in the zone is never pushed out.
    */
   function gateRefusal(task: Task, status: string, source: Project, destination: Project): string | null {
-    if (task.type !== "epic" && planningOn(destination) && criticalHold(db, task.id)) return criticalRefusal(task, status, source, destination);
     if (destination.planning !== "required" || task.type === "epic" || inWorkZone(source, task.status) || !inWorkZone(destination, status)) return null;
     const project = destination;
     // An active exemption admits same-project entries to open plan-gated statuses.
@@ -2383,7 +2343,6 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     db.prepare<[string, string, string]>("UPDATE task_pr_links SET payload=? WHERE task_id=? AND identity=?")
       .run(JSON.stringify({ ...link, confirmed: true, role: "delivers", updatedAt: new Date().toISOString() }), taskId, named[0]!.identity);
     if (!link.confirmed) recordPlanDebtEvent(db, taskId, `pr:${prIdentity(link)}`);
-    touchAttention(db, [taskId]);
     insertComment({ taskId, kind: "system", authorName: "Work Board", presetName: null, threadId: null, body: `${link.repository}#${link.number} confirmed as delivering: a merge was recorded on this card` });
   }
 
@@ -3035,70 +2994,17 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     })();
   }
 
-  // Manager-attention hooks. A source write recomputes the ledger of the cards it touched inside its own transaction;
-  // project-wide changes (policy, labels, relinks) only ask for the debounced scan.
-  // `taskArg` marks a write whose first argument is the task id: its effective epic before the write is recomputed too,
-  // because the epic a task leaves loses a task in work.
-  const touching = <A extends unknown[], R>(fn: (...args: A) => R, ids: (result: R, ...args: A) => readonly string[], taskArg = false) => {
-    const run = db.transaction((...args: A): R => {
-      const oldEpic = taskArg ? effectiveEpicOf(args[0] as string) : null;
-      const result = fn(...args);
-      touchAttention(db, [...ids(result, ...args), ...(oldEpic ? [oldEpic] : [])]);
-      return result;
-    });
-    return (...args: A): R => run(...args);
+  // Each of these writes is one transaction.
+  const atomic = <A extends unknown[], R>(fn: (...args: A) => R) => {
+    const run = db.transaction(fn);
+    return (...args: A): R => run(...args) as R;
   };
-  const dirtying = <A extends unknown[], R>(fn: (...args: A) => R, project: (result: R, ...args: A) => string | undefined) =>
-    (...args: A): R => {
-      const result = fn(...args);
-      const trackerId = project(result, ...args);
-      if (trackerId) markTrackerDirty(trackerId);
-      return result;
-    };
-  const createTaskHooked = touching(createTask, (task) => [task.id]);
-  const updateTaskHooked = touching(updateTask, (task) => [task.id], true);
-  const moveTaskToProjectHooked = touching(moveTaskToProject, (result, id) => [id, ...result.moved.map((entry) => entry.task.id)], true);
-  const updatePositionHooked = touching(updatePosition, (task) => [task.id], true);
-  const setTaskArchivedHooked = touching(setTaskArchived, (tasks) => tasks.map((task) => task.id), true);
-  const archiveCompletedTasksHooked = touching(archiveCompletedTasks, (tasks) => tasks.map((task) => task.id));
-  const addTaskLabelHooked = touching(addTaskLabel, (_label, taskId) => [taskId]);
-  const removeTaskLabelHooked = touching(removeTaskLabel, (_removed, taskId) => [taskId]);
-  const createCommentHooked = touching(createComment, (comment) => (comment.evidence ? [comment.taskId] : []));
-  const upsertTaskThreadHooked = touching(upsertTaskThread, (thread) => [thread.taskId]);
-  const updateTaskThreadStatusHooked = touching(updateTaskThreadStatus, (thread) => [thread.taskId]);
-  const setLinkLiveStatusIfHooked = touching(setLinkLiveStatusIf, (thread) => thread ? [thread.taskId] : []);
-  const deleteTaskThreadTransaction = db.transaction((id: string): boolean => {
-    const taskId = getTaskThread(id)?.taskId;
-    const removed = deleteTaskThread(id);
-    if (taskId) touchAttention(db, [taskId]);
-    return removed;
-  });
-  const deleteTaskThreadHooked = (id: string): boolean => deleteTaskThreadTransaction(id);
-  const retireTaskThreadTransaction = db.transaction((id: string, reason: RetiredLead["reason"]): boolean => {
-    const taskId = getTaskThread(id)?.taskId;
-    const removed = retireTaskThread(id, reason);
-    if (taskId) touchAttention(db, [taskId]);
-    return removed;
-  });
-  const retireTaskThreadHooked = (id: string, reason: RetiredLead["reason"]): boolean => retireTaskThreadTransaction(id, reason);
-  const deleteTaskTransaction = db.transaction((id: string): boolean => {
-    // A deleted card has nothing left to observe, so its occurrences close first and the cards it blocked are recomputed after.
-    const blocked = db.prepare<[string], { task_id: string }>("SELECT task_id FROM task_dependencies WHERE blocking_task_id=?").all(id).map((row) => row.task_id);
-    const epic = effectiveEpicOf(id);
+  const deleteCard = atomic((id: string): boolean => {
+    // A deleted card has nothing left to observe, so its occurrences close with it.
     const removed = deleteTask(id);
-    if (removed) { closeTaskOccurrences(db, id, "deleted"); touchAttention(db, epic ? [...blocked, epic] : blocked); }
+    if (removed) closeTaskOccurrences(db, id, "deleted");
     return removed;
   });
-  const deleteTaskHooked = (id: string): boolean => deleteTaskTransaction(id);
-  const updateProjectHooked = dirtying(updateProject, (project) => project.id);
-  const createLabelHooked = dirtying(createLabel, (label) => label.projectId);
-  const updateLabelHooked = dirtying(updateLabel, (label) => label.projectId);
-  const deleteLabelHooked = (id: string): boolean => {
-    const projectId = getLabel(id)?.projectId;
-    const removed = deleteLabel(id);
-    if (removed && projectId) markTrackerDirty(projectId);
-    return removed;
-  };
 
   return {
     setDodMeter: (meter: (taskId: string) => void) => { dodMeter = meter; },
@@ -3111,18 +3017,17 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     createProject,
     getProject,
     listProjects,
-    updateProject: updateProjectHooked,
+    updateProject,
     deleteProject,
-    createTask: createTaskHooked,
+    createTask: atomic(createTask),
     getTask,
     getDescriptionEdit,
     getTaskByKey,
     listTasksPage,
     staleStatusFlags,
-    staleStatusObservations,
     listTasks,
     listSubtasks,
-    updateTask: updateTaskHooked,
+    updateTask: atomic(updateTask),
     closures,
     closureScope,
     onCancellation: (listener: (taskId: string) => void) => { cancellationListener = listener; },
@@ -3132,22 +3037,22 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     planExemptions,
     dodGate,
     archiveFamily,
-    moveTaskToProject: moveTaskToProjectHooked,
-    updatePosition: updatePositionHooked,
-    deleteTask: deleteTaskHooked,
-    setTaskArchived: setTaskArchivedHooked,
-    archiveCompletedTasks: archiveCompletedTasksHooked,
-    createLabel: createLabelHooked,
+    moveTaskToProject: atomic(moveTaskToProject),
+    updatePosition: atomic(updatePosition),
+    deleteTask: deleteCard,
+    setTaskArchived: atomic(setTaskArchived),
+    archiveCompletedTasks: atomic(archiveCompletedTasks),
+    createLabel,
     getLabel,
     listLabels,
-    updateLabel: updateLabelHooked,
-    deleteLabel: deleteLabelHooked,
-    addTaskLabel: addTaskLabelHooked,
-    removeTaskLabel: removeTaskLabelHooked,
+    updateLabel,
+    deleteLabel,
+    addTaskLabel: atomic(addTaskLabel),
+    removeTaskLabel: atomic(removeTaskLabel),
     listTaskLabels,
     listTaskLabelsForProject,
     listLabelsForTask,
-    createComment: createCommentHooked,
+    createComment: atomic(createComment),
     getComment,
     listComments,
     listCommentsForProject,
@@ -3161,7 +3066,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     listAttachmentsForProject,
     updateAttachment,
     deleteAttachment,
-    upsertTaskThread: upsertTaskThreadHooked,
+    upsertTaskThread: atomic(upsertTaskThread),
     onReattachWithSavedRole,
     getTaskThread,
     getTaskThreadByThreadId,
@@ -3172,10 +3077,10 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     listTaskThreadsForProject,
     listTaskThreadsForTasks,
     listTaskActivity,
-    updateTaskThreadStatus: updateTaskThreadStatusHooked,
-    setLinkLiveStatusIf: setLinkLiveStatusIfHooked,
-    deleteTaskThread: deleteTaskThreadHooked,
-    retireTaskThread: retireTaskThreadHooked,
+    updateTaskThreadStatus: atomic(updateTaskThreadStatus),
+    setLinkLiveStatusIf: atomic(setLinkLiveStatusIf),
+    deleteTaskThread: atomic(deleteTaskThread),
+    retireTaskThread: atomic(retireTaskThread),
     listRetiredLeads,
     listRetiredLeadsForProject,
     createPreset,

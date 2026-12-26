@@ -1,10 +1,10 @@
-import { registerGlobalSettings } from "../global-settings";
+import { getGlobalSettings, registerGlobalSettings } from "../global-settings";
 import { afterEach, expect, it } from "vitest";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { createStore, registerTasksApi } from ".";
 import { registerTasksCli } from "../cli";
 import { createStructuredStore } from "../structured/store";
-import { navigationBadgeCounts } from "./badge";
+import { navigationBadgeCount } from "./badge";
 import { captureProject, archiveRecords } from "../archive/storage";
 
 const hosts: ReturnType<typeof createFakePluginHost>[] = [];
@@ -46,7 +46,7 @@ it("filters waiting tasks before pagination, orders questions first and respects
   expect(third.nextCursor).toBeNull();
   const explicit = f.store.tasks.listTasksPage({ ...input, sort: "newest", limit: 10 });
   expect(explicit.tasks.map(t => t.id)).toEqual([owner, older, newer].sort((a,b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id)).map(t => t.id));
-  expect(navigationBadgeCounts(f.bb, ["waiting_on_owner"])).toEqual({ count: 3, counts: { waiting_on_owner: 3 } });
+  expect(navigationBadgeCount(f.bb)).toBe(3);
   const list = await f.harness.runCli(["list", "--waiting-on-owner", "--project", "WAIT", "--limit", "1", "--json"]);
   expect(list.exitCode).toBe(0);
   expect(JSON.parse(list.stdout).tasks[0]).toMatchObject({ id: newer.id, waitingOnOwner: true });
@@ -60,13 +60,11 @@ it("filters waiting tasks before pagination, orders questions first and respects
   expect((await f.harness.runCli(["show", owner.key])).stdout).toContain("Waiting on you: Validate");
   expect(JSON.stringify(await archiveRecords(f.store, captureProject(f.bb, f.store, f.project.id), async () => {}))).not.toContain("waitingOnOwner");
 });
-it.each([false, true])("upgrades badge settings once (saved=%s), preserving later removal", async saved => {
+it.each([false, true])("keeps the waiting-on-you badge on after an upgrade (saved=%s)", async saved => {
   const f = setup();
   if (saved) await f.bb.storage.kv.set("navigation-badge:criteria", ["owner"]);
   await registerGlobalSettings(f.bb, () => {});
-  expect(await f.harness.callRpc("getNavigationBadgeCriteria", null)).toEqual({ criteria: saved ? ["waiting_on_owner"] : ["open", "waiting_on_owner"] });
-  await f.harness.callRpc("setNavigationBadgeCriteria", { criteria: ["waiting_on_owner"] });
-  expect(await f.harness.callRpc("getNavigationBadgeCriteria", null)).toEqual({ criteria: ["waiting_on_owner"] });
+  expect((await getGlobalSettings(f.bb)).badgeWaitingOnOwner).toBe(true);
 });
 it.each(["text", "json"])("warns on question add in %s without preventing creation", async mode => {
   const f = setup();

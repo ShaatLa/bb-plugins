@@ -5,32 +5,29 @@ import { PluginCliError, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import type { TasksApiStore } from "../api";
 import { planGatedStatuses } from "../shared/workflow-policy";
-import { publishProjectsChanged, publishTasksChanged } from "../api";
+import { publishProjectsChanged } from "../api";
 import { gitSyncService } from "../git-sync/service";
 import { createGitSyncStore } from "../git-sync/store";
-import { STALE_GIT_CONFIG, gitSyncConfigSchema, overlapEnabled } from "../shared/git-sync";
+import { STALE_GIT_CONFIG, gitSyncConfigSchema } from "../shared/git-sync";
 import { readOracleSettings, uiOracleEnabled } from "../attention/oracle-settings";
 import { ORACLE_CONFIG_KEYS } from "../shared/oracle";
 import { pauseMode, setPauseMode } from "../pause/store";
 import { notifyQueueChanged, queueMode } from "../queue/store";
-import { AUTO_DISPATCH_KEY, QUEUE_DISPATCH_MODE_KEY, autoDispatchSetting, freedSlotMode, queueDispatchMode, setAutoDispatch, setFreedSlotMode, setQueueDispatchMode } from "../queue/auto-settings";
-import { wakeReturns } from "../queue/auto-dispatch";
+import { AUTO_DISPATCH_KEY, QUEUE_DISPATCH_MODE_KEY, autoDispatchSetting, queueDispatchMode, setAutoDispatch, setQueueDispatchMode } from "../queue/auto-settings";
 import { REMINDER_INTERVAL_KEY, REMINDER_KEYS, REMINDER_REPEAT_KEY, reminderSettings, setReminderInterval, setReminderRepeat } from "../queue/reminder-settings";
 import { startArgsSetting, DEFAULT_START_ARGS } from "../schedule/service";
 import { splitArgs } from "../schedule/when";
-import { kindState } from "../attention/modes";
 import { WNS_MODE_KEY, setWnsMode, wnsMode } from "../working-not-started/settings";
 import { EXECUTOR_HOLDER_ROLES, executorHolderRoles, setExecutorHolderRoles } from "./executor-holder-roles";
 import { refreshIterationQuestionCopy } from "../plans/iteration-question-copy";
 import { dispatchOracle, type OracleSnapshot } from "../structured/oracle";
 import { getAutoLimit, getLimit } from "../active-limit/store";
-import { AUTO_LIMIT_KEYS, FREED_SLOT_MODE_KEY } from "../shared/active-limit";
+import { AUTO_LIMIT_KEYS } from "../shared/active-limit";
 import { SESSION_ROLES_KEY } from "../shared/session-roles";
 import { sessionRoleCatalog } from "../session-roles/catalog";
 import { replaceCatalog } from "../session-roles/service";
-import { REPORT_KEYS, reportEnabled, setReportEnabled, reportRoute, reportTypes, setReportRoute, reportDeliveryMode, setReportDeliveryMode, reportGuidance, setReportGuidance, reportAppearance, setReportAppearance, type ReportSettingKey } from "./report-notifications";
+import { REPORT_KEYS, reportEnabled, setReportEnabled, reportRoute, reportTypes, setReportRoute, reportGuidance, setReportGuidance, reportAppearance, setReportAppearance, type ReportSettingKey } from "./report-notifications";
 import { archiveSettingSchema, maxPlanIterationsSchema, ownerLanguageSchema, autoArchiveAfterDaysSchema, planExemptionPolicySchema, planningSchema, leadIdleMinutesSchema, maxAgentCommentKbSchema } from "../shared/project-settings";
-import { isRetiredProjectConfigKey } from "../shared/retired-config";
 import { DEFAULT_TASK_STATUSES } from "../shared/statuses";
 import { STATUS_FLAG_PREFIX, isManagerSetting, managerSettingRefusal, openToAgents, writeManagerSetting } from "./manager-settings";
 
@@ -43,7 +40,6 @@ const PROJECT_KEYS = {
   maxAgentCommentKb: z.string().regex(/^\d+$/, "Use a whole number of KB").transform(Number).pipe(maxAgentCommentKbSchema),
   archiveThreadsOnClose: archiveSettingSchema,
   archiveReviewerOnApproval: archiveSettingSchema,
-  steerReviewerVerdicts: archiveSettingSchema,
   strictPlanning: archiveSettingSchema,
   planFreeze: archiveSettingSchema,
   maxPlanIterations: maxPlanIterationsSchema,
@@ -54,21 +50,21 @@ const PROJECT_KEYS = {
 type ProjectKey = keyof typeof PROJECT_KEYS;
 const GIT_KEYS = Object.keys(gitSyncConfigSchema.shape) as (keyof z.infer<typeof gitSyncConfigSchema>)[];
 // Keys read from their own stores rather than the project row; the closed ones among them take a manager authorization (manager-settings.ts).
-const ATTENTION_KEYS = ["attentionMode", "manager", "autoPause", "queueMode"];
+const ATTENTION_KEYS = ["manager", "autoPause", "queueMode"];
 // Each Oracle's binding and mode; the project follows the thread.
 const ORACLE_KEYS: string[] = [...Object.values(ORACLE_CONFIG_KEYS.decision), ...Object.values(ORACLE_CONFIG_KEYS.ui)];
 // The builder arguments Start now and automatic dispatch launch Spawn Gate with, `{key}` replaced by the card key.
 const START_ARGS_KEY = "scheduledStartArgs";
 // The project's limit on active cards (null is Off) and the revision a write is checked against.
 const ACTIVE_LIMIT_KEY = "activeCardLimit";
-export const PROJECT_CONFIG_KEYS = [...Object.keys(PROJECT_KEYS), ...Object.keys(REPORT_KEYS), "reportTypes", "reportDeliveryModes", "reportWhen", "reportAction", "reportIcon", "reportColor", "dodEnabled", TRIAGE_KEY, ...ATTENTION_KEYS, QUEUE_DISPATCH_MODE_KEY, AUTO_DISPATCH_KEY, FREED_SLOT_MODE_KEY, "sessionRoleInstructions", START_ARGS_KEY, ...REMINDER_KEYS, WNS_MODE_KEY, EXECUTOR_HOLDER_ROLES, SESSION_ROLES_KEY, `${SESSION_ROLES_KEY}Revision`, ACTIVE_LIMIT_KEY, `${ACTIVE_LIMIT_KEY}Revision`, ...Object.keys(AUTO_LIMIT_KEYS), ...ORACLE_KEYS, ...GIT_KEYS.map((key) => `git.${key}`)];
+export const PROJECT_CONFIG_KEYS = [...Object.keys(PROJECT_KEYS), ...Object.keys(REPORT_KEYS), "reportTypes", "reportWhen", "reportAction", "reportIcon", "reportColor", "dodEnabled", TRIAGE_KEY, ...ATTENTION_KEYS, QUEUE_DISPATCH_MODE_KEY, AUTO_DISPATCH_KEY, START_ARGS_KEY, ...REMINDER_KEYS, WNS_MODE_KEY, EXECUTOR_HOLDER_ROLES, SESSION_ROLES_KEY, `${SESSION_ROLES_KEY}Revision`, ACTIVE_LIMIT_KEY, `${ACTIVE_LIMIT_KEY}Revision`, ...Object.keys(AUTO_LIMIT_KEYS), ...ORACLE_KEYS, ...GIT_KEYS.map((key) => `git.${key}`)];
 
 /** JSON with object keys sorted, so two values compare equal regardless of key order; array order is kept. */
 const structural = (value: unknown) => JSON.stringify(value, (_key, entry: unknown) =>
   entry && typeof entry === "object" && !Array.isArray(entry) ? Object.fromEntries(Object.entries(entry).sort(([a], [b]) => (a < b ? -1 : 1))) : entry);
 
 function requireKey(key: string) {
-  if (!PROJECT_CONFIG_KEYS.includes(key) && !key.startsWith("reportTypes.") && !key.startsWith("reportDeliveryModes.") && !key.startsWith("reportWhen.") && !key.startsWith("reportAction.") && !key.startsWith("reportIcon.") && !key.startsWith("reportColor.") && !key.startsWith(STATUS_FLAG_PREFIX)) throw new Error(`Unknown setting ${key}; known: ${PROJECT_CONFIG_KEYS.join(", ")}`);
+  if (!PROJECT_CONFIG_KEYS.includes(key) && !key.startsWith("reportTypes.") && !key.startsWith("reportWhen.") && !key.startsWith("reportAction.") && !key.startsWith("reportIcon.") && !key.startsWith("reportColor.") && !key.startsWith(STATUS_FLAG_PREFIX)) throw new Error(`Unknown setting ${key}; known: ${PROJECT_CONFIG_KEYS.join(", ")}`);
 }
 
 export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
@@ -84,7 +80,6 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       ...Object.fromEntries((Object.keys(PROJECT_KEYS) as ProjectKey[]).map((key) => [key, project[key]])),
       ...Object.fromEntries(Object.entries(REPORT_KEYS).map(([key, kind]) => [key, reportEnabled(bb.storage.database(), projectId, kind) ? "on" : "off"])),
       reportTypes: reportTypes(bb.storage.database(), projectId),
-      reportDeliveryModes: Object.fromEntries(reportTypes(bb.storage.database(), projectId).map(kind => [kind, reportDeliveryMode(bb.storage.database(), projectId, kind)])),
       reportIcon: Object.fromEntries(reportTypes(bb.storage.database(), projectId).map(kind => [kind, reportAppearance(bb.storage.database(), projectId, kind)?.icon ?? null])),
       reportColor: Object.fromEntries(reportTypes(bb.storage.database(), projectId).map(kind => [kind, reportAppearance(bb.storage.database(), projectId, kind)?.color ?? null])),
       reportWhen: Object.fromEntries(reportTypes(bb.storage.database(), projectId).map(kind => [kind, reportGuidance(bb.storage.database(), projectId, kind, "when")])),
@@ -92,13 +87,10 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       dodEnabled: dodEnabled(bb.storage.database(), projectId) ? "on" : "off",
       [TRIAGE_KEY]: triageEnabled(bb.storage.database(), projectId) ? "on" : "off",
       ...Object.fromEntries(GIT_KEYS.map((key) => [`git.${key}`, git[key] ?? null])),
-      "git.overlapEnabled": overlapEnabled(git),
-      attentionMode: kindState(bb.storage.database(), projectId).effective.mode,
       autoPause: pauseMode(bb.storage.database(), projectId),
       queueMode: queueMode(bb.storage.database(), projectId),
       [QUEUE_DISPATCH_MODE_KEY]: queueDispatchMode(bb.storage.database(), projectId),
       [AUTO_DISPATCH_KEY]: autoDispatchSetting(bb.storage.database(), projectId),
-      [FREED_SLOT_MODE_KEY]: freedSlotMode(bb.storage.database(), projectId),
       [START_ARGS_KEY]: startArgsSetting(bb.storage.database(), projectId),
       [REMINDER_REPEAT_KEY]: reminderSettings(bb.storage.database(), projectId).repeat,
       [REMINDER_INTERVAL_KEY]: reminderSettings(bb.storage.database(), projectId).intervalMinutes,
@@ -121,9 +113,10 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
   };
   return {
     "config.get"({ projectId, key }: { projectId: string; key?: string }) {
-      if (isRetiredProjectConfigKey(key)) {
+      // A script outside this repository still reads the removed `checkReceipt` setting: it gets an empty value.
+      if (key === "checkReceipt") {
         requireProject(projectId);
-        return { projectId, values: { [key!]: null } };
+        return { projectId, values: { checkReceipt: null } };
       }
       if (key !== undefined && Object.hasOwn(REPORT_KEYS, key)) {
         requireProject(projectId);
@@ -134,10 +127,6 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
         const icon = key.startsWith("reportIcon.");
         const appearance = reportAppearance(bb.storage.database(), projectId, key.slice(icon ? 11 : 12));
         return {projectId, values: {[key]: icon ? appearance?.icon ?? null : appearance?.color ?? null}};
-      }
-      if (key?.startsWith("reportDeliveryModes.")) {
-        requireProject(projectId);
-        return { projectId, values: { [key]: reportDeliveryMode(bb.storage.database(), projectId, key.slice(20)) } };
       }
       if (key?.startsWith("reportTypes.")) {
         requireProject(projectId);
@@ -155,7 +144,6 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       if (key === undefined) return { projectId, values: { ...all, ...planningHistory } };
       requireKey(key);
       if (key.startsWith(STATUS_FLAG_PREFIX) && !(key in all)) throw new Error(`Unknown setting ${key}: status \`${key.slice(STATUS_FLAG_PREFIX.length)}\` is not in this project`);
-      if (key === "sessionRoleInstructions") return { projectId, values: { sessionRoleInstructions: project.sessionRoleInstructions ?? null } };
       return { projectId, values: { [key]: all[key] ?? null, ...(key === "planning" ? planningHistory : {}) } };
     },
     async "config.set"({ projectId, key, value, expected, authorization }: { projectId: string; key: string; value?: unknown; expected?: unknown; authorization?: string }, context?: import("@get-bb/plugin-sdk").ExperimentalPluginRpcHandlerContext) {
@@ -187,7 +175,6 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
         if (!openToAgents(key, value)) throw managerSettingRefusal(key);
       }
       if (authorization !== undefined) throw new Error(`authorization applies to ${SESSION_ROLES_KEY}, dodEnabled or a manager-only setting, not ${key}`);
-      if (key === "reportDeliveryMode") throw new Error("reportDeliveryMode was retired; use reportDeliveryModes.<kind>");
       requireKey(key);
       if (key === QUEUE_DISPATCH_MODE_KEY || key === AUTO_DISPATCH_KEY) {
         if (expected !== undefined) throw new Error(`${key} does not accept expected`);
@@ -198,18 +185,6 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
         publishProjectsChanged(bb, projectId);
         // Switching dispatch on or changing mode refreshes dispatch, waiting lines and queued reminders promptly.
         notifyQueueChanged(projectId);
-        return { projectId, key, value: stored };
-      }
-      if (key === FREED_SLOT_MODE_KEY) {
-        if (expected !== undefined) throw new Error(`${key} does not accept expected`);
-        requireProject(projectId);
-        const db = bb.storage.database();
-        const stored = setFreedSlotMode(db, projectId, value);
-        publishProjectsChanged(bb, projectId);
-        // The order of the line and of the queue changes at once, and so do the waiting lines.
-        for (const { task_id } of db.prepare<[string], { task_id: string }>("SELECT task_id FROM task_queue WHERE project_id=?").all(projectId)) publishTasksChanged(bb, task_id, projectId);
-        notifyQueueChanged(projectId);
-        wakeReturns(bb, store, projectId);
         return { projectId, key, value: stored };
       }
       if (expected !== undefined && !key.startsWith("git.") && key !== SESSION_ROLES_KEY) throw new Error(`expected applies to git.* keys only, not ${key}`);
@@ -229,7 +204,7 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
         return { projectId, key, value: "off" };
       }
       requireProject(projectId);
-      if (key === "reportTypes" || key === "reportDeliveryModes" || key === "reportWhen" || key === "reportAction" || key === "reportIcon" || key === "reportColor") throw new Error(`${key} is read-only; set ${key}.<kind>`);
+      if (key === "reportTypes" || key === "reportWhen" || key === "reportAction" || key === "reportIcon" || key === "reportColor") throw new Error(`${key} is read-only; set ${key}.<kind>`);
       if (key.startsWith("reportIcon.") || key.startsWith("reportColor.")) {
         const icon = key.startsWith("reportIcon.");
         const stored = setReportAppearance(bb.storage.database(), projectId, key.slice(icon ? 11 : 12), icon ? "icon" : "color", value);
@@ -242,8 +217,8 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
         publishProjectsChanged(bb, projectId);
         return {projectId, key, value: stored};
       }
-      if (key.startsWith("reportTypes.") || key.startsWith("reportDeliveryModes.")) {
-        const stored = key.startsWith("reportDeliveryModes.") ? setReportDeliveryMode(bb.storage.database(), projectId, key.slice(20), value) : setReportRoute(bb.storage.database(), projectId, key.slice(12), value);
+      if (key.startsWith("reportTypes.")) {
+        const stored = setReportRoute(bb.storage.database(), projectId, key.slice(12), value);
         publishProjectsChanged(bb, projectId);
         return { projectId, key, value: stored };
       }
@@ -282,8 +257,8 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       if (key.startsWith("git.")) {
         const field = key.slice(4);
         const current = createGitSyncStore(bb.storage.database()).config(projectId);
-        // Compared with the value `config.get` returns (an absent overlapEnabled is its effective boolean), structurally.
-        const stored = field === "overlapEnabled" ? overlapEnabled(current) : (current as Record<string, unknown>)[field] ?? null;
+        // Compared with the value `config.get` returns, structurally.
+        const stored = (current as Record<string, unknown>)[field] ?? null;
         if (expected !== undefined && structural(stored) !== structural(expected)) throw new Error(STALE_GIT_CONFIG);
         const next = (candidate: unknown) => gitSyncConfigSchema.safeParse({ ...current, [field]: candidate });
         let parsed = next(value);
@@ -292,7 +267,7 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
         if (!parsed.success) throw new Error(`Invalid value for ${key}: ${parsed.error.issues.map((issue) => issue.message).join("; ")}`);
         // The write is refused inside its transaction when the configuration changed since `current` was read.
         const { config } = await gitSyncService(bb, store).handlers.setGitSyncConfig({ projectId, config: parsed.data, ...(expected !== undefined ? { baseConfig: current } : {}) });
-        return { projectId, key, value: field === "overlapEnabled" ? overlapEnabled(config) : (config as Record<string, unknown>)[field] ?? null };
+        return { projectId, key, value: (config as Record<string, unknown>)[field] ?? null };
       }
       // Most project settings are string enums; "45" parsed as JSON arrives as a number.
       const parsed = PROJECT_KEYS[key as ProjectKey].parse(typeof value === "number" && key !== "leadIdleMinutes" ? String(value) : value);

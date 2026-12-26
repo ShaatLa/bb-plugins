@@ -7,33 +7,12 @@ import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Switch } from "@/components/ui/switch";
 import { ManagerChangeDialog, NO_MANAGER } from "../components/manager-change-dialog.js";
-import { DisclosureSummary } from "../components/disclosure.js";
 import { formatRelativeTime } from "./activity/time.js";
 import { useThreadName, useThreadNames } from "../components/thread-names.js";
 import { isSideChatShapedThread } from "../shared/side-chat.js";
 import { ORACLE_NAMES, type OracleAudience } from "../shared/oracle.js";
 import { useOrderClock, useTasksQuery, useTasksRpc } from "../shell/data.js";
 import { ColumnRow, InfoButton, SelectRow, SettingsCard, SwitchRow, useSaveStatus } from "./settings-card.js";
-
-const SUMMARY = "Work Board watches for tasks that look stuck. Only a PR closed without merging reaches the manager; the other stale states show on the board:";
-const CONDITIONS = [
-  ["In progress", "no working session"],
-  ["In review", "no open pull request, and none merged in the last 2 hours"],
-  ["In testing", "no open or merged pull request"],
-  ["In review or In testing", "Work Board cannot read the pull request from GitHub"],
-  ["Any of these or Bugfix", "a pull request closed without merging"],
-] as const;
-const DETAILS = [
-  "Tasks waiting on an unfinished blocker and ongoing epics are skipped.",
-  "A task is reported after it has been stuck for 10 minutes, then again only if it recovers and gets stuck again.",
-  "Turning notices off and on again starts over.",
-  "With Automatic pause on, these states also remind the card's executor session. A card with a lead gets the stopped-lead reminder instead of the no-working-session one.",
-];
-const STATE_TEXT = {
-  off: "Off: no notices are sent.",
-  live: "On: notices go to the manager thread.",
-  switching: "Switching off: a notice is still being sent.",
-};
 
 type ManagerThread = Awaited<ReturnType<ReturnType<typeof useSdk>["threads"]["list"]>>[number];
 const threadTitle = (thread: ManagerThread) => thread.title || thread.titleFallback || "Untitled thread";
@@ -168,7 +147,6 @@ function ManagerControls({ projectId, save }: { projectId: string; save: ReturnT
       <AutomaticPause projectId={projectId} save={save} value={query.data?.values.autoPause} refresh={query.refresh} />
       <WorkQueueMode projectId={projectId} save={save} value={query.data?.values.queueMode} refresh={query.refresh} />
       <QueueDispatchMode projectId={projectId} value={query.data?.values.queueDispatchMode} refresh={query.refresh} />
-      <SteerVerdicts projectId={projectId} save={save} value={query.data?.values.steerReviewerVerdicts} refresh={query.refresh} />
       <QueueReminders projectId={projectId} save={save} repeat={query.data?.values.queueReminderRepeat} minutes={query.data?.values.queueReminderIntervalMinutes} refresh={query.refresh} />
       <WorkingNotStarted projectId={projectId} save={save} value={query.data?.values.workingNotStartedMode} refresh={query.refresh} />
       {query.error && !query.data ? <p role="alert" className="text-xs text-destructive">{query.error}</p> : null}
@@ -418,16 +396,6 @@ function QueueDispatchMode({ projectId, value, refresh }: { projectId: string; v
   </SelectRow>;
 }
 
-/** Whether a reviewer's verdict reaches its lead during a running turn instead of waiting in the queue. */
-function SteerVerdicts({ projectId, save, value, refresh }: { projectId: string; save: ReturnType<typeof useSaveStatus>; value: unknown; refresh: () => Promise<unknown> }) {
-  const rpc = useTasksRpc();
-  return <label className="flex items-center justify-between gap-3 text-sm">Steer plan reviewer verdicts into the recipient's running turn
-    <Switch aria-label="Steer plan reviewer verdicts into the recipient's running turn" checked={(value ?? "off") === "on"} disabled={value === undefined} onCheckedChange={checked => {
-      void save.track(async () => { await rpc.call("config.set", { projectId, key: "steerReviewerVerdicts", value: checked ? "on" : "off" }); await refresh(); }, undefined, "steerReviewerVerdicts");
-    }} />
-  </label>;
-}
-
 /** Whether the manager is reminded again, and how often, while ready cards wait and no work is going on. */
 function QueueReminders({ projectId, save, repeat, minutes, refresh }: { projectId: string; save: ReturnType<typeof useSaveStatus>; repeat: unknown; minutes: unknown; refresh: () => Promise<unknown> }) {
   const rpc = useTasksRpc();
@@ -453,21 +421,15 @@ export function AttentionSettings({ projectId }: { projectId: string }) {
   const [managerAck, setManagerAck] = useState<{ manager: string | null; at: number }>();
   const saving = useSaveStatus();
   const { status: save, busy, track } = saving;
-  const switchHint = useId();
   // A replacement or removal of a set manager waits here for the owner's confirmation.
   const [confirming, setConfirming] = useState<{ id: string; title: string; claimId?: string } | null>(null);
   const settings = query.data;
   // The controls stay locked until the refreshed settings land, so a second pick sees the manager just set.
   const run = (key: string, action: () => Promise<unknown>) => track(async () => { await action(); await query.refresh(); }, undefined, key);
-  const setMode = (mode: "off" | "live") => run("mode", () => rpc.call("updateAttentionMode", { projectId, mode }));
-  const mode = settings?.state.effective.mode ?? "off";
-  const switching = settings?.state.switchingOff ?? false;
-  const shown = switching ? "switching" : mode;
   const previousManager = settings?.managerPrevious;
   const previousNames = useThreadNames(previousManager ? [previousManager] : []);
   const current = (managerAck && managerAck.at > (settings?.readAt ?? 0) ? managerAck.manager : settings?.manager) ?? "";
   const currentNames = useThreadNames(current ? [current] : []);
-  const unresolved = settings?.unresolvedAttempts.length ?? 0;
   const saveManager = (id: string) => run("manager", async () => {
     const result = await rpc.call("updateAttentionManager", { projectId, manager: id || null });
     setManagerAck({ manager: result.manager, at: stamp() });
@@ -483,24 +445,20 @@ export function AttentionSettings({ projectId }: { projectId: string }) {
     const result = await rpc.call("revertAttentionManagerClaim", { projectId, claimId: id });
     setManagerAck({ manager: result.manager, at: stamp() });
   });
-  const retryOffered = settings?.unresolvedAttempts.some((attempt) => attempt.canRetry) ?? false;
-  // One hint at a time: the link first, then the manager; a second project on the link is the server's refusal on turning on.
-  const onHint = mode !== "off" || switching || !settings ? null
-    : !settings.linkedBbProjectId ? "Link this project to a BB project to turn notices on."
-    : !current ? "Choose a manager thread to turn notices on." : null;
   return (
-    <SettingsCard title="Manager" description="Manager thread, stale-status notices, automatic pause and work queue." save={save}>
+    <SettingsCard title="Manager" description="Manager thread, stopped leads, automatic pause and work queue." save={save}>
       {query.error && !settings ? <p className="text-xs text-destructive" data-testid="attention-load-error">{query.error}</p> : null}
       {settings ? (
         <>
           <div className="flex flex-col gap-3 rounded-lg border border-border px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
             <div className="min-w-0 space-y-1">
               <h4 className="text-sm font-medium">Manager thread</h4>
-              <p className="flex items-center gap-1 text-xs text-muted-foreground">Receives a notice when a linked PR closes without merging.
+              <p className="flex items-center gap-1 text-xs text-muted-foreground">Receives a notice when a stopped lead does not continue.
                 <InfoButton label="the manager thread">
-                  <p>Receives, for this project, a notice when a linked PR was closed without merging, and when a stopped lead did not continue after a reminder. Other stale states show on the board; with Automatic pause on they also reach the card's own session.</p>
+                  <p>Receives, for this project, a notice when a stopped lead did not continue after a reminder. Stuck cards show on the board.</p>
                   <p>You or the project manager, with a one-use authorization, make changes; they are logged.</p>
                 </InfoButton></p>
+              {settings.managerWarning ? <p className="text-xs text-amber-600 dark:text-amber-400" data-testid="attention-manager-warning">{settings.managerWarning}</p> : null}
               {settings.managerChangedAt ? <p className="text-xs text-muted-foreground">
                 Changed <time dateTime={settings.managerChangedAt}>{formatRelativeTime(settings.managerChangedAt, Date.now())}</time>
                 {previousManager ? <> from {previousNames.get(previousManager) ?? previousManager}</> : " from no manager"}.
@@ -524,57 +482,6 @@ export function AttentionSettings({ projectId }: { projectId: string }) {
               if (confirming?.claimId) void revertClaim(confirming.claimId);
               else void saveManager(next);
             }} />
-          {/* The switch sits on the summary row but outside the summary, so it never toggles the disclosure and is not
-              nested in the summary's button. */}
-          <div className="relative">
-          <details className="rounded-md border border-border text-sm">
-            <DisclosureSummary className="py-2.5 pl-3 pr-20">
-              <span className="min-w-0 space-y-0.5">
-                <span className="block"><span className="font-medium">Stale-status notices</span> · <span data-testid="attention-sender">{switching ? "Switching off" : mode === "live" ? "On" : "Off"}</span></span>
-                <span className="block text-xs text-muted-foreground" data-testid="attention-scope">Only a PR closed without merging is sent.</span>
-                {onHint ? <span id={switchHint} className="block text-xs text-muted-foreground" data-testid="attention-hint">{onHint}</span> : null}
-                {settings.managerWarning ? <span className="block text-xs text-amber-600 dark:text-amber-400" data-testid="attention-manager-warning">{settings.managerWarning}</span> : null}
-                {unresolved ? <span className="block text-xs text-amber-600 dark:text-amber-400" data-testid="attention-unknown-count">{unresolved} {unresolved === 1 ? "notice" : "notices"} with an unknown outcome need your decision</span> : null}
-              </span>
-            </DisclosureSummary>
-            <div className="space-y-3 border-t border-border p-3">
-              <p className="text-sm font-medium" data-testid="attention-mode">{STATE_TEXT[shown]}</p>
-              {unresolved ? (
-                <div className="space-y-2" data-testid="attention-unknown">
-                  <h5 className="text-sm font-medium">Notices with an unknown outcome</h5>
-                  <p className="text-xs text-muted-foreground">Work Board could not confirm that these reached the manager thread and never resends them by itself. {retryOffered ? "Send again or accept that they may be lost." : "Accept that they may be lost."}</p>
-                  {settings.unresolvedAttempts.map((attempt) => (
-                    <div key={attempt.attemptId} className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                      <span>{attempt.occurrenceIds.length} task{attempt.occurrenceIds.length === 1 ? "" : "s"} sent {formatRelativeTime(attempt.startedAt, Date.now())} to {attempt.recipientThreadId}</span>
-                      <span className="flex gap-1">
-                        {attempt.canRetry ? <Button size="sm" className="h-7 px-2.5" variant="outline" disabled={busy} onClick={() => void run(attempt.attemptId, () => rpc.call("resolveAttentionAttempt", { attemptId: attempt.attemptId, disposition: "retry" }))}>Send again</Button> : null}
-                        <Button size="sm" className="h-7 px-2.5" variant="outline" disabled={busy} onClick={() => void run(attempt.attemptId, () => rpc.call("resolveAttentionAttempt", { attemptId: attempt.attemptId, disposition: "waived_loss" }))}>Accept the loss</Button>
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              ) : null}
-            </div>
-          </details>
-          <span className="absolute right-14 top-2.5">
-            <InfoButton label="stale-status notices">
-              <div className="space-y-1.5" data-testid="attention-explanation">
-                <p>{SUMMARY}</p>
-                <ul className="space-y-0.5">
-                  {CONDITIONS.map(([status, condition]) => (
-                    <li key={status}><span className="font-medium text-foreground">{status}</span> · {condition}</li>
-                  ))}
-                </ul>
-                <ul className="list-disc space-y-0.5 pl-4">
-                  {DETAILS.map((line) => <li key={line}>{line}</li>)}
-                </ul>
-              </div>
-            </InfoButton>
-          </span>
-          <Switch className="absolute right-3 top-3" aria-label="Stale-status notices" aria-describedby={onHint ? switchHint : undefined}
-            checked={mode === "live" && !switching} disabled={busy || switching || (mode === "off" && onHint !== null)}
-            onCheckedChange={(on) => void setMode(on ? "live" : "off")} />
-          </div>
           <ManagerControls projectId={projectId} save={saving} />
         </>
       ) : null}

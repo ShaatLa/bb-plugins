@@ -1,17 +1,15 @@
 import { useEffect, useId, useRef, useState, type FocusEvent } from "react";
 import type { z } from "zod";
 import { useOrderClock, useTasksQuery, useTasksRpc } from "../shell/data";
-import { STALE_GIT_CONFIG, gitSyncConfigSchema, overlapEnabled, type GitSyncConfig } from "../shared/git-sync";
+import { STALE_GIT_CONFIG, gitSyncConfigSchema, type GitSyncConfig } from "../shared/git-sync";
 import { errorMessage } from "../shared/errors";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Icon } from "@/components/ui/icon";
 import { TagInput } from "../components/tag-input";
 import { DisclosureSummary } from "../components/disclosure";
 import { InfoButton, NOT_SAVED, SettingsCard, SwitchRow, useSaveStatus } from "./settings-card";
 
-type OverlapRule = NonNullable<GitSyncConfig["overlapRules"]>[number];
 /**
  * `base`: the stored configuration as this page last knew it (read, or written by this page, with when). `draft`: the
  * owner's whole intended configuration, every control included.
@@ -26,25 +24,13 @@ const lines = (value: string) =>
     .filter(Boolean);
 const FIELD_NAMES: Record<string, string> = {
   pollMinutes: "Refresh interval", lookbackDays: "Discovery lookback", postMergeDays: "Observe after merge", repositories: "Repositories",
-  requiredChecks: "Required checks", prWaitIgnoredChecks: "Checks outside CI", postMergeWorkflows: "Post-merge workflows", postMergeBranches: "Deployment base branches", overlapRules: "Highlight shared files",
+  requiredChecks: "Required checks", postMergeWorkflows: "Post-merge workflows", postMergeBranches: "Deployment base branches",
 };
 const describe = (error: z.ZodError) => error.issues.map((issue) => `${FIELD_NAMES[String(issue.path[0])] ?? "Settings"}: ${issue.message}`).join("; ");
-// Compared the way the server stores it (trimmed, normalized), with the effective switch.
+// Compared the way the server stores it (trimmed, normalized).
 const canonical = (value: GitSyncConfig) => {
   const parsed = gitSyncConfigSchema.safeParse(value);
-  const normal = parsed.success ? parsed.data : value;
-  return stable({ ...normal, overlapEnabled: overlapEnabled(normal), overlapRules: normal.overlapRules ?? [] });
-};
-/**
- * What the draft stores over `stored`. Rows without a pattern are not rules yet. The shared-file switch: a chosen or
- * stored value is kept; an absent key stays absent while the switch matches what the rules imply (non-empty means on),
- * and is otherwise written explicitly.
- */
-const toStore = (stored: GitSyncConfig, draft: GitSyncConfig): GitSyncConfig => {
-  const rules = (draft.overlapRules ?? []).filter((rule) => rule.pattern.trim());
-  const { overlapEnabled: chosen, ...rest } = draft;
-  const shown = chosen ?? overlapEnabled(stored);
-  return { ...rest, overlapRules: rules, ...(chosen !== undefined || shown !== rules.length > 0 ? { overlapEnabled: shown } : {}) };
+  return stable(parsed.success ? parsed.data : value);
 };
 
 /**
@@ -86,16 +72,12 @@ export function GitSyncSettings({ projectId }: { projectId: string }) {
   const draft = form?.draft ?? gitSyncConfigSchema.parse({});
   const setDraft = (edit: (draft: GitSyncConfig) => Partial<GitSyncConfig>) =>
     setForm((current) => (current ? { ...current, draft: { ...current.draft, ...edit(current.draft) } } : current));
-  // Whether a form holds edits that are not stored: a changed value, or a rule row without its pattern yet.
-  const isDirty = (current: Form) => canonical(toStore(current.base, current.draft)) !== canonical(current.base) || (current.draft.overlapRules ?? []).some((rule) => !rule.pattern.trim());
-  const overlapOn = draft.overlapEnabled ?? (base ? overlapEnabled(base) : false);
-  const intended = base ? toStore(base, draft) : undefined;
+  // Whether a form holds edits that are not stored.
+  const isDirty = (current: Form) => canonical(current.draft) !== canonical(current.base);
+  const intended = base ? draft : undefined;
   const validation = intended ? gitSyncConfigSchema.safeParse(intended) : undefined;
   const invalid = validation && !validation.success ? describe(validation.error) : null;
-  const unsaved = base !== undefined && canonical(intended!) !== canonical(base);
-  // A new rule row is a draft even while its pattern is blank, though a save would drop it: nothing saves until it has one.
-  const blankRule = (draft.overlapRules ?? []).some((rule) => !rule.pattern.trim());
-  const dirty = unsaved || blankRule;
+  const dirty = base !== undefined && canonical(draft) !== canonical(base);
   // A clean, idle form follows reads that started after its base. Decided on the form as it is now, not on the render this effect
   // belongs to: an edit typed after that render, before the effect ran, is a draft, and a read must not replace it.
   useEffect(() => {
@@ -111,8 +93,7 @@ export function GitSyncSettings({ projectId }: { projectId: string }) {
   const save = async (edits: GitSyncConfig | undefined = formRef.current?.draft) => {
     const base = formRef.current?.base;
     if (!edits || lockRef.current || conflict || !base) return;
-    if ((edits.overlapRules ?? []).some((rule) => !rule.pattern.trim())) return;
-    const parsed = gitSyncConfigSchema.safeParse(toStore(base, edits));
+    const parsed = gitSyncConfigSchema.safeParse(edits);
     if (!parsed.success || canonical(parsed.data) === canonical(base)) return;
     const config = parsed.data;
     lock(true);
@@ -181,12 +162,10 @@ export function GitSyncSettings({ projectId }: { projectId: string }) {
   const onEnter = (event: { key: string; nativeEvent: { isComposing: boolean } }) => {
     if (event.key === "Enter" && !event.nativeEvent.isComposing) commit();
   };
-  // Focus is "inside" by the React tree, so the match menus, rendered in a portal outside the section, count as inside:
-  // React focus events bubble from them to the section. A blur becomes a leave only if no focus came back by the next
-  // tick.
+  // A blur becomes a leave only if no focus came back by the next tick.
   const focusInside = useRef(false);
   const leaveCheck = useRef<ReturnType<typeof setTimeout>>(undefined);
-  // A pointer pressed inside the card (a portal menu included): a click that takes no focus, like a button in Safari or
+  // A pointer pressed inside the card: a click that takes no focus, like a button in Safari or
   // the heading, blurs to nowhere. That blur is held, and re-checked once the click settles: Discard has reverted and a
   // switch has saved by then, and focus left on the page commits as leaving would.
   const pointerInside = useRef(false);
@@ -211,8 +190,8 @@ export function GitSyncSettings({ projectId }: { projectId: string }) {
     clearTimeout(leaveCheck.current);
   };
   // Text commits on Enter or when focus leaves the card. Moving inside it commits nothing, so no write disables the card
-  // under the next click: a switch or rule match saves the whole draft (the edited text included), Discard reverts it,
-  // Add rule adds its row, Reload rereads.
+  // under the next click: a switch saves the whole draft (the edited text included), Discard reverts it,
+  // Reload rereads.
   const onCardBlur = () => {
     clearTimeout(leaveCheck.current);
     leaveCheck.current = setTimeout(() => {
@@ -222,7 +201,7 @@ export function GitSyncSettings({ projectId }: { projectId: string }) {
     });
   };
   /** A tag list edit: saves at once, except a name kept on blur, which the card's own blur commits if focus leaves. */
-  const tags = (key: "requiredChecks" | "prWaitIgnoredChecks" | "postMergeWorkflows" | "postMergeBranches") => (values: string[], blur?: FocusEvent<HTMLInputElement>) => {
+  const tags = (key: "requiredChecks" | "postMergeWorkflows" | "postMergeBranches") => (values: string[], blur?: FocusEvent<HTMLInputElement>) => {
     if (!blur) return change(() => ({ [key]: values }));
     // The form is updated at once, so the card's blur that follows this one sees the name kept here.
     setDraft(() => ({ [key]: values }));
@@ -231,18 +210,16 @@ export function GitSyncSettings({ projectId }: { projectId: string }) {
     change((current) => ({ repositories: [...new Set([...current.repositories, ...lines(value)])] }));
     setRepositoryDraft("");
   };
-  const setRules = (edit: (rules: OverlapRule[]) => OverlapRule[]) => setDraft((current) => ({ overlapRules: edit(current.overlapRules ?? []) }));
   const available = query.data?.availableRepositories ?? [];
   const linkedBbProject = query.data?.linkedBbProject ?? false;
   const otherRepositories = draft.repositories.filter(
     (repository) => !available.includes(repository),
   );
-  const overlapRules = draft.overlapRules ?? [];
   return (
     <SettingsCard title="Git and pull requests" description="Track pull requests and CI for this project. Task statuses stay unchanged." save={saveStatus} onFocus={onCardFocus} onBlur={onCardBlur} onPointerDown={onPointerDown}
       status={<p className="text-xs text-muted-foreground" data-testid="git-summary">
         {base
-          ? `${base.enabled ? "Sync on" : "Sync off"} · ${base.repositories.length === 1 ? "1 repository" : `${base.repositories.length} repositories`}${unsaved ? " · unsaved changes" : ""}`
+          ? `${base.enabled ? "Sync on" : "Sync off"} · ${base.repositories.length === 1 ? "1 repository" : `${base.repositories.length} repositories`}${dirty ? " · unsaved changes" : ""}`
           : query.error ? "Unavailable" : "Loading…"}
       </p>}>
       {conflict ? (
@@ -253,8 +230,6 @@ export function GitSyncSettings({ projectId }: { projectId: string }) {
       ) : null}
       {invalid ? (
         <p role="alert" className="text-xs text-destructive" data-testid="git-invalid">Not saved: {invalid}. Correct the value or discard the change.</p>
-      ) : blankRule ? (
-        <p className="text-xs text-amber-600 dark:text-amber-400" data-testid="git-dirty">Enter the new rule's pattern or remove the rule; nothing saves until then.</p>
       ) : null}
       {/* Locked while a write or Reload is in flight: nothing can be committed over it. */}
       <fieldset
@@ -437,22 +412,6 @@ export function GitSyncSettings({ projectId }: { projectId: string }) {
               />
             </div>
             <div className="space-y-1.5">
-              <label htmlFor={`${id}-ignored`} className="font-medium">
-                Checks outside CI
-              </label>
-              <p id={`${id}-ignored-help`} className="flex items-center gap-1 text-muted-foreground">
-                Required checks that a gate posts after CI.
-                <InfoButton label="checks outside CI">Required checks a gate posts after CI. PR wait reports them but does not wait for them.</InfoButton>
-              </p>
-              <TagInput
-                id={`${id}-ignored`}
-                label="Checks outside CI"
-                describedBy={`${id}-ignored-help`}
-                values={draft.prWaitIgnoredChecks}
-                onChange={tags("prWaitIgnoredChecks")}
-              />
-            </div>
-            <div className="space-y-1.5">
               <label htmlFor={`${id}-workflows`} className="font-medium">
                 Post-merge workflows
               </label>
@@ -480,63 +439,6 @@ export function GitSyncSettings({ projectId }: { projectId: string }) {
                 onChange={tags("postMergeBranches")}
               />
             </div>
-            <div className="space-y-1.5">
-              <SwitchRow label="Highlight shared files" checked={overlapOn} disabled={!base}
-                onChange={(on) => change(() => ({ overlapEnabled: on }))}
-                hint="Mark files that PRs of different tasks both touch."
-                details={<>
-                  <p>Mark files that open PRs of different tasks both touch when they match a rule. Turning it off keeps the rules.</p>
-                  <p>A pattern supports *, ** and ?. Changed matches the same path; Added matches new files even with different names. Other shared files are still listed without a highlight.</p>
-                </>} />
-              {overlapOn ? (
-                <ul aria-label="Overlap rules" className="space-y-1.5">
-                  {overlapRules.map((rule, index) => (
-                    <li key={index} className="flex flex-wrap items-center gap-2">
-                      <Input
-                        aria-label={`Rule ${index + 1} pattern`}
-                        placeholder="migrations/**"
-                        className="h-7 min-w-0 flex-1 px-2 font-mono text-xs"
-                        value={rule.pattern}
-                        onChange={(event) => setRules((rules) => rules.map((entry, at) => (at === index ? { ...entry, pattern: event.target.value } : entry)))}
-                onKeyDown={onEnter}
-                      />
-                      {/* A match is written at once on the stored rules, so only on a clean form; a new rule's waits for its pattern to save. */}
-                      <Select
-                        value={rule.match}
-                        disabled={!base}
-                        onValueChange={(match) => change((current) => ({ overlapRules: (current.overlapRules ?? []).map((entry, at) => (at === index ? { ...entry, match: match as OverlapRule["match"] } : entry)) }))}
-                      >
-                        <SelectTrigger aria-label={`Rule ${index + 1} match`} className="h-7 w-28 text-xs"><SelectValue /></SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="changed">Changed</SelectItem>
-                          <SelectItem value="added">Added</SelectItem>
-                        </SelectContent>
-                      </Select>
-                      <Button
-                        size="icon"
-                        variant="ghost"
-                        className="size-6 shrink-0 text-muted-foreground"
-                        aria-label={`Remove rule ${index + 1}`}
-                        onClick={() => change((current) => ({ overlapRules: (current.overlapRules ?? []).filter((_, at) => at !== index) }))}
-                      >
-                        <Icon name="Trash2" className="size-3.5" />
-                      </Button>
-                    </li>
-                  ))}
-                  <li>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      className="h-7 px-2.5"
-                      disabled={overlapRules.length >= 50}
-                      onClick={() => setRules((rules) => [...rules, { pattern: "", match: "changed" }])}
-                    >
-                      Add rule
-                    </Button>
-                  </li>
-                </ul>
-              ) : null}
-            </div>
             <p className="text-muted-foreground">
               Authentication uses GH_TOKEN, GITHUB_TOKEN or gh on the BB server.
             </p>
@@ -549,7 +451,7 @@ export function GitSyncSettings({ projectId }: { projectId: string }) {
             size="sm"
             variant="ghost"
             className="h-7 gap-1.5 px-2.5"
-            disabled={unsaved}
+            disabled={dirty}
             onClick={() => void sync()}
             aria-busy={syncing}
           >

@@ -19,39 +19,17 @@ const MANAGER_PROBLEM: Record<ManagerCause | "unavailable", string> = {
   not_found: "The manager session no longer exists",
   unavailable: "Could not verify the manager session",
 };
-/**
- * The line shown in the settings, and the refusal text of a request to turn notices on: one wording for both. While notices are on
- * the line says they are not being sent; otherwise it says what to do before turning them on.
- */
-export function managerProblemText(lookup: ManagerLookup, mode: "off" | "live" = "off"): string | null {
-  if (lookup.status === "usable") return null;
-  const cause = lookup.status === "unusable" ? lookup.cause : "unavailable";
-  const suffix = mode === "live" ? "; notices are not being sent" : cause === "unavailable" ? "" : cause === "none" ? "; choose one before turning notices on" : "; choose another before turning notices on";
-  return `${MANAGER_PROBLEM[cause]}${suffix}`;
-}
+/** The line shown in the settings about a manager session that cannot receive notices. */
+export const managerProblemText = (lookup: ManagerLookup): string | null =>
+  lookup.status === "usable" ? null : MANAGER_PROBLEM[lookup.status === "unusable" ? lookup.cause : "unavailable"];
 
 const trackerProjectId = z.string().regex(/^[0-7][0-9A-HJKMNP-TV-Z]{25}$/);
 /** Which Oracle a settings call reads or writes; without it, the decision Oracle. */
 const oracleAudience = z.enum(["decision", "ui"]).optional();
 
-export const attentionKindStateSchema = z.object({
-  effective: z.object({ mode: z.enum(["off", "live"]), generation: z.number().int() }).strict(),
-  /** Turned off while a notice is still being sent: no new notice starts, and the switch completes once it settles. */
-  switchingOff: z.boolean(),
-}).strict();
-
-const attemptSchema = z.object({
-  attemptId: z.string(), occurrenceIds: z.array(z.string()), recipientThreadId: z.string(), startedAt: z.string(), error: z.string().nullable(),
-  /** Send again is offered: notices are on and at least one of the attempt's cards can still be sent. */
-  canRetry: z.boolean(),
-}).strict();
-
 const settingsSchema = z.object({
   trackerId: trackerProjectId,
   linkedBbProjectId: z.string().nullable(),
-  state: attentionKindStateSchema,
-  changedAt: z.string().nullable(),
-  previousMode: z.string().nullable(),
   manager: z.string().nullable(),
   managerChangedAt: z.string().nullable(),
   managerPrevious: z.string().nullable(),
@@ -64,7 +42,6 @@ const settingsSchema = z.object({
   ]),
   managerWarning: z.string().nullable(),
   rotation: z.union([z.object({ state: z.literal("active") }).strict(), z.object({ state: z.literal("failed"), reason: z.string(), successor: z.string().nullable() }).strict()]).nullable().optional(),
-  unresolvedAttempts: z.array(attemptSchema),
 }).strict();
 
 /** The owner's settings calls; they join the app's tasks contract, since the settings UI cannot carry a plugin caller. */
@@ -100,11 +77,6 @@ export const attentionUiMethods = {
     input: z.object({ projectId: trackerProjectId }).strict(),
     output: settingsSchema,
   },
-  updateAttentionMode: {
-    // `shadow` is accepted only to be refused with a clear message: older callers may still send it.
-    input: z.object({ projectId: trackerProjectId, mode: z.enum(["off", "live", "shadow"]) }).strict(),
-    output: attentionKindStateSchema,
-  },
   updateAttentionManager: {
     input: z.object({ projectId: trackerProjectId, manager: z.string().regex(/^thr_[A-Za-z0-9_-]+$/).nullable() }).strict(),
     output: z.object({ manager: z.string().nullable() }).strict(),
@@ -116,10 +88,6 @@ export const attentionUiMethods = {
   revertAttentionManagerClaim: {
     input: z.object({ projectId: trackerProjectId, claimId: z.string().uuid() }).strict(),
     output: z.object({ manager: z.string().nullable() }).strict(),
-  },
-  resolveAttentionAttempt: {
-    input: z.object({ attemptId: z.string(), disposition: z.enum(["waived_loss", "retry"]) }).strict(),
-    output: z.object({ ok: z.literal(true) }).strict(),
   },
 };
 export type AttentionSettings = z.infer<typeof settingsSchema>;

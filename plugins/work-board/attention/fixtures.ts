@@ -1,8 +1,6 @@
-import { randomUUID } from "node:crypto";
 import type { MessageDispatchHookContext } from "@get-bb/plugin-sdk";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { createStore, registerTasksApi } from "../api";
-import { invalidateAttentionCache, scanTracker, touchAttention } from "./ledger";
 import { registerAttention } from "./rpc";
 import { attentionService } from "./service";
 
@@ -215,51 +213,15 @@ export function setup(threads = createFakeThreads(), { start = true } = {}) {
   db.prepare("INSERT INTO attention_manager(tracker_id, manager, changed_at, previous) VALUES (?, ?, ?, NULL)").run(tracker.id, MANAGER, new Date().toISOString());
   const call = (method: string, input?: unknown, caller?: { kind: "plugin"; pluginId: string }) =>
     harness.callRpc(method, input, caller ? { experimental_caller: caller } : undefined) as Promise<any>;
-  const setMode = (mode: "off" | "live") => call("updateAttentionMode", { projectId: tracker.id, mode });
   const card = (title: string, status: "in_progress" | "in_review" | "in_testing" | "done" | "todo" = "in_progress", extra: Record<string, unknown> = {}) =>
     store.tasks.createTask({ projectId: tracker.id, title, status, ...extra });
-  let prNumber = 0;
-  /** A card the manager is told about: its linked PR was closed without merging (the only signal that reaches the manager). */
-  const blocker = (title: string, status: "in_progress" | "in_review" | "in_testing" | "done" | "todo" = "in_progress", extra: Record<string, unknown> = {}) => {
-    const task = card(title, status, extra);
-    linkPr(task.id, ++prNumber + 9000, "closed");
-    return task;
-  };
   const occurrences = (all = false) => db.prepare<[string], any>(`SELECT * FROM manager_attention WHERE tracker_id=? ${all ? "" : "AND cleared_at IS NULL"} ORDER BY created_rev`).all(tracker.id);
   const attempts = () => db.prepare<[string], any>("SELECT * FROM attention_attempts WHERE tracker_id=? ORDER BY started_at, rev").all(tracker.id);
-  /** Make every open occurrence past its grace period. */
-  const makeEligible = () => db.prepare("UPDATE manager_attention SET eligible_at='2000-01-01T00:00:00.000Z', first_seen_at='2000-01-01T00:00:00.000Z'").run();
-  /** Backdate every PR read failure episode past its grace, then recompute the tracker. */
-  const ageFailures = () => { db.prepare("UPDATE pr_read_episodes SET started_at='2000-01-01T00:00:00.000Z'").run(); scanTracker(db, tracker.id); };
   const linkPr = (taskId: string, number: number, state: "open" | "merged" | "closed" | "failed" | "missing") => {
     const identity = `owner/repo#${number}`;
     db.prepare("INSERT OR REPLACE INTO task_pr_links(task_id, identity, payload) VALUES (?, ?, ?)").run(taskId, identity, JSON.stringify({ taskId }));
     db.prepare("DELETE FROM git_pr_snapshots WHERE project_id=? AND identity=?").run(tracker.id, identity);
     if (state !== "missing") db.prepare("INSERT INTO git_pr_snapshots(project_id, identity, payload, error) VALUES (?, ?, ?, ?)").run(tracker.id, identity, state === "failed" ? null : JSON.stringify({ state }), state === "failed" ? "refresh failed" : null);
-    touchAttention(db, [taskId]);
   };
-  return { ...host, bb, store, db, tracker, threads, service, call, setMode, card, blocker, occurrences, attempts, makeEligible, ageFailures, linkPr, start: () => registerAttention(bb), dispose: () => harness.dispose() };
-}
-
-/** Turn notices on: effective at once. */
-export async function goLive(f: ReturnType<typeof setup>) {
-  return f.setMode("live");
-}
-
-/** Store a mode row as an older version left it, with every column given; for the startup normalization. */
-export function legacyRow(f: ReturnType<typeof setup>, columns: Record<string, string | number | null>) {
-  f.db.prepare("INSERT OR IGNORE INTO attention_modes(tracker_id, kind) VALUES (?, 'stale-status')").run(f.tracker.id);
-  const keys = Object.keys(columns);
-  f.db.prepare(`UPDATE attention_modes SET ${keys.map((key) => `${key}=?`).join(", ")} WHERE tracker_id=? AND kind='stale-status'`).run(...keys.map((key) => columns[key]), f.tracker.id);
-  invalidateAttentionCache();
-}
-
-/** Record an accepted attempt for an occurrence, as a delivered batch would. */
-export function accept(f: ReturnType<typeof setup>, occurrenceId: string, outcome: "appended" | "queued" | "inline" = "queued", queuedMessageId = "qm_1") {
-  const attempt = randomUUID();
-  const rev = (f.db.prepare("UPDATE attention_rev SET rev = rev + 1 WHERE tracker_id=? RETURNING rev").get(f.tracker.id) as { rev: number }).rev;
-  f.db.prepare("INSERT INTO attention_attempts(attempt_id, tracker_id, kind, generation, batch_id, recipient_thread_id, recipient_source, started_at, transport_started_at, outcome, queued_message_id, accepted_at, rev) VALUES (?, ?, 'stale-status', 1, ?, 'thr_manager', 'manager', ?, ?, ?, ?, ?, ?)")
-    .run(attempt, f.tracker.id, randomUUID(), new Date().toISOString(), new Date().toISOString(), outcome, queuedMessageId, new Date().toISOString(), rev);
-  f.db.prepare("INSERT INTO attention_attempt_items(attempt_id, occurrence_id) VALUES (?, ?)").run(attempt, occurrenceId);
-  return attempt;
+  return { ...host, bb, store, db, tracker, threads, service, call, card, occurrences, attempts, linkPr, start: () => registerAttention(bb), dispose: () => harness.dispose() };
 }

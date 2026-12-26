@@ -1,10 +1,5 @@
 import { z } from "zod";
 
-export const sessionRoleInstructionsSchema = z.string()
-  .refine((value) => new TextEncoder().encode(value).length <= 1000, "Use at most 1,000 UTF-8 bytes")
-  .transform((value) => value.trim() || null)
-  .nullable();
-
 export const autoArchiveAfterDaysSchema = z.enum(["off", "3", "7", "14", "30"]);
 /** Minutes a card's stopped lead may stay idle before the reminder, and again before the manager is told. */
 export const leadIdleMinutesSchema = z.number().int().min(1).max(1440);

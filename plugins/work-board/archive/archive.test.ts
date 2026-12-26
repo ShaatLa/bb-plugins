@@ -3368,16 +3368,14 @@ describe("archive v21: thread-archive settings and links", () => {
 it("never exports manager-attention state, and an import, --overwrite included, changes no mode, ack, ledger, manager or link", async () => {
   const source = await seed();
   const db = source.bb.storage.database();
-  const { requestMode } = await import("../attention/modes");
-  requestMode(db, { trackerId: source.project.id, mode: "live" });
+  db.prepare("INSERT INTO attention_modes(tracker_id, kind, effective_mode, effective_generation) VALUES (?, 'lead-idle', 'live', 1)").run(source.project.id);
   db.prepare("INSERT INTO attention_manager(tracker_id, manager, changed_at, previous) VALUES (?, 'thr_example', ?, NULL)").run(source.project.id, new Date().toISOString());
-  db.prepare("INSERT INTO attention_acks(tracker_id, kind, token, generation, direction, fence_id, ids_hash, result_json) VALUES (?, 'stale-status', 't1', 1, 'to_live', 'f1', 'h', '{}')").run(source.project.id);
   const out = join(await directory(), "snapshot");
   await exportProject(source.bb, source.store, source.project.id, out);
   const archive = await readProjectArchive(source.bb, undefined, out);
   expect(JSON.stringify(archive)).not.toMatch(/attention|manager_attention|thr_example|fence/i);
   source.store.tasks.updateTask(source.task.id, { title: "Changed locally" });
-  const tables = ["attention_modes", "attention_acks", "attention_manager", "attention_rev", "manager_attention", "attention_attempts", "attention_handback"];
+  const tables = ["attention_modes", "attention_manager", "attention_rev", "manager_attention", "attention_attempts"];
   const state = () => JSON.stringify([tables.map((table) => db.prepare(`SELECT * FROM ${table} ORDER BY 1, 2`).all()), source.store.tasks.getProject(source.project.id)?.linkedBbProjectId]);
   const before = state();
   await importProject(source.bb, source.store, out, false).catch(() => undefined);
@@ -3385,31 +3383,6 @@ it("never exports manager-attention state, and an import, --overwrite included, 
   expect(source.store.tasks.getTask(source.task.id)?.title).not.toBe("Changed locally");
   expect(state()).toBe(before);
   expect(source.store.tasks.getProject(source.project.id)?.linkedBbProjectId).toBe("proj_original");
-});
-
-it("C1.1: a restore cannot relink a bound tracker or add a second tracker to a bound BB project", async () => {
-  const source = await seed();
-  const { requestMode } = await import("../attention/modes");
-  const out = join(await directory(), "snapshot");
-  await exportProject(source.bb, source.store, source.project.id, out);
-  const relink = async (link: string) => {
-    const path = join(out, "project.json");
-    const manifest = JSON.parse(await readFile(path, "utf8"));
-    manifest.project.linkedBbProjectId = link;
-    await writeFile(path, jsonText(manifest));
-  };
-  // An overwrite whose snapshot names another BB project must not relink a bound tracker.
-  requestMode(source.bb.storage.database(), { trackerId: source.project.id, mode: "live" });
-  await relink("proj_elsewhere");
-  await expect(importProject(source.bb, source.store, out, true)).rejects.toThrow(/notices are on/);
-  expect(source.store.tasks.getProject(source.project.id)?.linkedBbProjectId).toBe("proj_original");
-  // A new import that carries the link of a bound BB project is a second tracker on it.
-  await relink("proj_original");
-  const target = setup();
-  const bound = target.store.tasks.createProject({ name: "Bound", prefix: "BND", color: "blue", linkedBbProjectId: "proj_original" });
-  requestMode(target.bb.storage.database(), { trackerId: bound.id, mode: "live" });
-  await expect(importProject(target.bb, target.store, out, false)).rejects.toThrow(/sends stale-status notices/);
-  expect(target.store.tasks.getProject(source.project.id)).toBeUndefined();
 });
 
 describe("plan debt and imports", () => {
@@ -4270,26 +4243,29 @@ describe("archive v34: the Overview gate facts", () => {
     }
   });
 
-  it("keeps local role guidance when importing an archive that omits the setting", async () => {
-    const f = await gateSnapshot(false);
-    const target = setup();
-    await importProject(target.bb, target.store, f.out, false);
-    target.store.tasks.updateProject(f.project.id, { sessionRoleInstructions: "Review role assignments before closing." });
-    await importProject(target.bb, target.store, f.out, false);
-    expect(target.store.tasks.getProject(f.project.id)?.sessionRoleInstructions).toBe("Review role assignments before closing.");
-    const out = join(await directory(), "role-instructions");
-    await exportProject(target.bb, target.store, f.project.id, out);
-    const manifest = JSON.parse(await readFile(join(out, "project.json"), "utf8"));
-    expect(manifest.version).toBe(30);
-    expect(manifest.project).not.toHaveProperty("sessionRoleInstructions");
-  });
-
   it("imports an older snapshot with no approval: absent facts never approve", async () => {
     const f = await gateSnapshot(false);
     const target = setup();
     await importProject(target.bb, target.store, f.out, false);
     expect(row(target.bb, f.task.id)).toMatchObject({ recap_gate_approved_revision: null, recap_refresh_required: 0, recap_changes_revision: null });
   });
+});
+
+it("reads an older archive that carries the removed shared-file and pr wait settings, and drops them", async () => {
+  const source = await seed();
+  const git = createGitSyncStore(source.bb.storage.database());
+  git.setConfig(source.project.id, { ...git.config(source.project.id), requiredChecks: ["build"] });
+  const out = join(await directory(), "removed-settings");
+  await exportProject(source.bb, source.store, source.project.id, out);
+  const path = join(out, "project.json");
+  const manifest = JSON.parse(await readFile(path, "utf8"));
+  Object.assign(manifest.gitSync, { overlapEnabled: true, overlapRules: [{ pattern: "docs/**", match: "changed" }], prWaitIgnoredChecks: ["receipt"] });
+  await writeFile(path, jsonText(manifest));
+  const target = setup();
+  await importProject(target.bb, target.store, out, false);
+  const stored = createGitSyncStore(target.bb.storage.database()).config(source.project.id);
+  expect(stored.requiredChecks).toEqual(["build"]);
+  expect(JSON.stringify(stored)).not.toMatch(/overlap|prWaitIgnored/);
 });
 
 it("omits the deployment branch selection from archives and keeps the local value on import", async () => {

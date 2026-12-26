@@ -71,7 +71,7 @@ export function PullRequestSummary({ summary }: { summary?: PrSummary }) {
           ? ` · CI ${summary.pending} pending`
           : ""}
       {summary.stale ? " · stale" : ""}
-      {summary.overlaps?.length ? <span className={summary.overlaps.some(o => o.rule) ? "text-destructive" : "text-muted-foreground"} title={summary.overlaps.map(o => `Overlaps ${o.otherTaskKey} (${o.otherPr.repository}#${o.otherPr.number}): ${o.rule ? `${o.rule.pattern} ${o.rule.match}; ` : ""}${o.files.length} ${o.rule?.match === "added" ? "matched" : "shared"} files`).join("\n")}> · ⚠ {summary.overlaps.length}</span> : null}
+      {summary.overlaps?.length ? <span className="text-muted-foreground" title={summary.overlaps.map(o => `Overlaps ${o.otherTaskKey} (${o.otherPr.repository}#${o.otherPr.number}): ${o.files.length} shared files`).join("\n")}> · ⚠ {summary.overlaps.length}</span> : null}
     </span>
   );
 }

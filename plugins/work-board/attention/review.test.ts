@@ -1,49 +1,24 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createTasksStore } from "../db/store";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { registerTasksCli } from "../cli";
 import { createGitSyncStore } from "../git-sync/store";
 import { prIdentity, prSnapshotSchema } from "../shared/git-sync";
 import { historyLimits, receiptPolling } from "../steer";
 import { attentionMarker } from "./service";
-import { accept, BB_PROJECT, goLive, MANAGER, setup } from "./fixtures";
-import { requestMode } from "./modes";
+import { MANAGER, setup } from "./fixtures";
 
 const fixtures: ReturnType<typeof setup>[] = [];
-const make = async (mode: "off" | "live" = "live") => {
+const make = () => {
   const f = setup();
   fixtures.push(f);
-  if (mode === "live") await goLive(f);
   return f;
 };
-const modes = async (f: ReturnType<typeof setup>) => (await f.call("getAttentionSettings", { projectId: f.tracker.id })).state;
+// Recovery serves every attempt of the shared ledger; the stopped-lead reminders are its writer.
 const unknownAttempt = (f: ReturnType<typeof setup>, id: string, started = new Date().toISOString(), extra = "unknown") =>
-  f.db.prepare("INSERT INTO attention_attempts(attempt_id, tracker_id, kind, generation, batch_id, recipient_thread_id, recipient_source, started_at, transport_started_at, outcome, rev) VALUES (?, ?, 'stale-status', 1, ?, ?, 'manager', ?, ?, ?, 1)")
+  f.db.prepare("INSERT INTO attention_attempts(attempt_id, tracker_id, kind, generation, batch_id, recipient_thread_id, recipient_source, started_at, transport_started_at, outcome, rev) VALUES (?, ?, 'lead-idle', 1, ?, ?, 'parent', ?, ?, ?, 1)")
     .run(id, f.tracker.id, `batch-${id}`, MANAGER, started, started, extra);
+const sendingAttempt = (f: ReturnType<typeof setup>, id: string) => unknownAttempt(f, id, new Date(Date.now() - 3_600_000).toISOString(), "sending");
 beforeEach(() => { receiptPolling.tries = 1; receiptPolling.delayMs = 0; });
 afterEach(async () => { await Promise.all(fixtures.splice(0).map((f) => f.dispose())); });
-
-describe("C1.2 one tracker per BB project", () => {
-  it("refuses to turn notices on while another tracker is linked to the same BB project", async () => {
-    const f = await make("off");
-    f.store.tasks.createProject({ name: "Twin", prefix: "TWN", color: "red", linkedBbProjectId: BB_PROJECT });
-    await expect(f.setMode("live")).rejects.toThrow(/same BB project/);
-    expect((await f.call("getAttentionSettings", { projectId: f.tracker.id })).state.effective.mode).toBe("off");
-  });
-});
-
-describe("C1.3 deleting a tracker", () => {
-  it("is refused, forced deletion included, until notices are off with nothing pending", async () => {
-    const f = await make("live");
-    expect(() => f.store.tasks.deleteProject(f.tracker.id)).toThrow(/Turn stale-status notices off/);
-    await expect(f.call("deleteProject", { projectId: f.tracker.id, force: true })).rejects.toThrow(/Turn stale-status notices off/);
-    unknownAttempt(f, "inflight", undefined, "sending");
-    expect(requestMode(f.db, { trackerId: f.tracker.id, mode: "off" }).switchingOff).toBe(true);
-    expect(() => f.store.tasks.deleteProject(f.tracker.id)).toThrow(/Turn stale-status notices off/);
-    f.db.prepare("UPDATE attention_attempts SET outcome='failed'").run();
-    await f.service.settleSwitchOff(f.tracker.id);
-    expect(f.store.tasks.deleteProject(f.tracker.id)).toBe(true);
-  });
-});
 
 describe("C1.5 a failed refresh is not a known answer", () => {
   const link = (f: ReturnType<typeof setup>, taskId: string, number: number) => {
@@ -54,71 +29,29 @@ describe("C1.5 a failed refresh is not a known answer", () => {
     return { save: (state: "open" | "closed") => git.saveSnapshot(f.tracker.id, saved, snapshot(state)), fail: () => git.fail(f.tracker.id, saved, "outage"), identity: prIdentity(saved) };
   };
 
-  it("does not raise closed_unmerged_pr from a closed payload kept through an outage, nor let an open one hide pr_state_unavailable", async () => {
-    const f = await make();
+  it("marks neither a closed nor an open payload kept through an outage as a known answer", async () => {
+    const f = make();
     const closed = f.card("Formerly closed", "todo");
     const closedPr = link(f, closed.id, 1);
     closedPr.save("closed");
     closedPr.fail();
     f.store.tasks.updateTask(closed.id, { status: "in_review" });
-    f.ageFailures();
-    expect(f.occurrences().filter((o) => o.task_id === closed.id).map((o) => o.signal)).not.toContain("closed_unmerged_pr");
-    expect(f.occurrences().filter((o) => o.task_id === closed.id).map((o) => o.signal)).toContain("pr_state_unavailable");
     const open = f.card("Formerly open", "todo");
     const openPr = link(f, open.id, 2);
     openPr.save("open");
     openPr.fail();
     f.store.tasks.updateTask(open.id, { status: "in_review" });
-    f.ageFailures();
-    expect(f.occurrences().filter((o) => o.task_id === open.id).map((o) => o.signal)).toEqual(["pr_state_unavailable"]);
-    // C2.3: the board's flags use the same known-PR rule as the ledger.
     expect(f.store.tasks.staleStatusFlags([open.id]).get(open.id)).toEqual(["pr_state_unavailable"]);
     expect(f.store.tasks.staleStatusFlags([closed.id]).get(closed.id)).toEqual(["pr_state_unavailable"]);
     // Once the refresh succeeds again the open PR is a known answer.
     openPr.save("open");
-    expect(f.occurrences().filter((o) => o.task_id === open.id)).toHaveLength(0);
     expect(f.store.tasks.staleStatusFlags([open.id]).has(open.id)).toBe(false);
-  });
-});
-
-describe("C1.6 moving a family", () => {
-  it("recomputes every moved card in the move transaction", async () => {
-    const f = await make();
-    const other = f.store.tasks.createProject({ name: "Other", prefix: "OTH", color: "red", linkedBbProjectId: "proj_other" });
-    requestMode(f.db, { trackerId: other.id, mode: "live" });
-    const epic = f.card("Epic", "todo", { type: "epic" });
-    const member = f.card("Member", "in_progress", { epicId: epic.id });
-    // The epic has a task in work, so only the member is tracked.
-    expect(f.occurrences().map((o) => o.task_id).sort()).toEqual([member.id]);
-    const moved = f.store.tasks.moveTaskToProject(epic.id, other.id);
-    expect(moved.moved.map((entry) => entry.task.id)).toContain(member.id);
-    expect(f.occurrences()).toHaveLength(0);
-    expect(f.occurrences(true).find((o) => o.task_id === member.id)).toMatchObject({ retired_reason: "moved" });
-    const onNew = f.db.prepare("SELECT * FROM manager_attention WHERE tracker_id=? AND task_id=? AND cleared_at IS NULL").get(other.id, member.id) as { first_seen_at: string } | undefined;
-    expect(onNew).toBeTruthy();
-  });
-});
-
-describe("C1.7 the eligibility timer", () => {
-  it("counts only occurrences that could actually be claimed", async () => {
-    const f = await make("live");
-    f.blocker("Accepted and still open");
-    accept(f, f.occurrences().find((o) => o.signal === "closed_unmerged_pr").id);
-    f.makeEligible();
-    expect(f.service.nextEligibleDelay()).toBeNull();
-    f.blocker("Waiting for grace");
-    const delay = f.service.nextEligibleDelay();
-    expect(delay).toBeGreaterThan(60_000);
-    expect(delay).toBeLessThanOrEqual(10 * 60_000);
-    // A past-due occurrence that a drain can claim is the drain's work, not a timer's.
-    f.makeEligible();
-    expect(f.service.nextEligibleDelay()).toBeNull();
   });
 });
 
 describe("C1.8 late receipts", () => {
   it("searches more unknown attempts than one pass covers fairly across passes", async () => {
-    const f = await make("live");
+    const f = make();
     const start = Date.now() - 3_600_000;
     for (let index = 1; index <= 22; index++) unknownAttempt(f, `a${String(index).padStart(2, "0")}`, new Date(start + index * 1000).toISOString());
     f.threads.addRow(MANAGER, `x ${attentionMarker("batch-a01")}`);
@@ -128,27 +61,26 @@ describe("C1.8 late receipts", () => {
     expect(f.attempts().filter((a) => a.outcome !== "unknown").map((a) => a.attempt_id).sort()).toEqual(["a01", "a22"]);
   });
 
-  it("still records a receipt that arrives after a waiver and a switch-off", async () => {
-    const f = await make("live");
-    f.blocker("Lost");
-    f.makeEligible();
-    f.threads.sendMode = "throw";
-    await f.service.drain();
-    const attempt = f.attempts()[0];
-    await f.call("resolveAttentionAttempt", { attemptId: attempt.attempt_id, disposition: "waived_loss" });
-    await f.setMode("off");
-    f.threads.addRow(MANAGER, `late ${attentionMarker(attempt.batch_id)}`);
+  it("records a receipt that arrives after the attempt was called unknown", async () => {
+    const f = make();
+    unknownAttempt(f, "lost");
+    f.threads.addRow(MANAGER, `late ${attentionMarker("batch-lost")}`);
     await f.service.reconcileAll();
-    expect(f.attempts()[0]).toMatchObject({ outcome: "queued", disposition: "waived_loss" });
+    expect(f.attempts()[0]).toMatchObject({ outcome: "queued" });
+  });
+
+  it("fails an attempt interrupted before the transport started", async () => {
+    const f = make();
+    unknownAttempt(f, "claimed", undefined, "claimed");
+    await f.service.recover(f.tracker.id);
+    expect(f.attempts()[0]).toMatchObject({ outcome: "failed", error: "Interrupted before sending" });
   });
 });
 
 describe("C1.9 receipt search depth", () => {
   it("finds an accepted event far behind later traffic on a busy thread", async () => {
-    const f = await make("live");
-    f.card("Busy");
-    unknownAttempt(f, "busy", new Date(Date.now() - 3_600_000).toISOString(), "sending");
-    f.db.prepare("INSERT INTO attention_attempt_items(attempt_id, occurrence_id) VALUES ('busy', ?)").run(f.occurrences()[0].id);
+    const f = make();
+    sendingAttempt(f, "busy");
     f.threads.dispatch(`notice ${attentionMarker("batch-busy")}`);
     for (let index = 0; index < 120; index++) f.threads.dispatch(`unrelated ${index}`);
     await f.service.recover(f.tracker.id);
@@ -159,10 +91,8 @@ describe("C1.9 receipt search depth", () => {
 
 describe("C2.2 receipt search across passes", () => {
   it("reaches an acceptance buried under more than one pass of newer requests, without calling the attempt unknown meanwhile", async () => {
-    const f = await make("live");
-    f.card("Very busy");
-    unknownAttempt(f, "deep", new Date(Date.now() - 3_600_000).toISOString(), "sending");
-    f.db.prepare("INSERT INTO attention_attempt_items(attempt_id, occurrence_id) VALUES ('deep', ?)").run(f.occurrences()[0].id);
+    const f = make();
+    sendingAttempt(f, "deep");
     f.threads.dispatch(`notice ${attentionMarker("batch-deep")}`);
     for (let index = 0; index < 2100; index++) f.threads.dispatch(`unrelated ${index}`);
     await f.service.recover(f.tracker.id);
@@ -183,36 +113,27 @@ describe("C3.1 an unreadable history", () => {
   };
 
   it("gives a sending attempt up as unknown after five failed passes over thirty minutes, keeping the cursor for late evidence", async () => {
-    const f = await make("live");
-    f.card("Unreadable");
-    unknownAttempt(f, "mute", new Date(Date.now() - 3_600_000).toISOString(), "sending");
-    f.db.prepare("INSERT INTO attention_attempt_items(attempt_id, occurrence_id) VALUES ('mute', ?)").run(f.occurrences()[0].id);
+    const f = make();
+    sendingAttempt(f, "mute");
     f.threads.eventsFail = true;
-    expect((await f.setMode("off")).switchingOff).toBe(true);
-    // The switch-off's own pass runs in the background.
-    await vi.waitFor(() => expect(cursorOf(f, "mute")?.errors?.count).toBe(1));
+    await f.service.recover(f.tracker.id);
+    expect(cursorOf(f, "mute")?.errors?.count).toBe(1);
     backdate(f, "mute", 31);
     for (let pass = 0; pass < 3; pass++) await f.service.recover(f.tracker.id);
     // Four failed passes are not enough, however long they span.
     expect(f.attempts()[0].outcome).toBe("sending");
     await f.service.recover(f.tracker.id);
     expect(f.attempts()[0]).toMatchObject({ outcome: "unknown", error: expect.stringContaining("History unreadable") });
-    // An unknown outcome does not hold the switch-off; the owner can still resolve it.
-    await f.service.settleSwitchOff(f.tracker.id);
-    expect((await modes(f)).effective.mode).toBe("off");
-    await f.call("resolveAttentionAttempt", { attemptId: "mute", disposition: "waived_loss" });
     // Later evidence still becomes the attempt's receipt.
     f.threads.eventsFail = false;
     f.threads.dispatch(`late ${attentionMarker("batch-mute")}`);
     await f.service.recoverLate(f.tracker.id);
-    expect(f.attempts()[0]).toMatchObject({ outcome: "inline", disposition: "waived_loss" });
+    expect(f.attempts()[0]).toMatchObject({ outcome: "inline" });
   });
 
   it("does not give up while the failed passes span less than thirty minutes", async () => {
-    const f = await make("live");
-    f.card("Briefly unreadable");
-    unknownAttempt(f, "brief", new Date(Date.now() - 3_600_000).toISOString(), "sending");
-    f.db.prepare("INSERT INTO attention_attempt_items(attempt_id, occurrence_id) VALUES ('brief', ?)").run(f.occurrences()[0].id);
+    const f = make();
+    sendingAttempt(f, "brief");
     f.threads.eventsFail = true;
     for (let pass = 0; pass < 7; pass++) await f.service.recover(f.tracker.id);
     expect(cursorOf(f, "brief").errors.count).toBe(7);
@@ -226,10 +147,8 @@ describe("C3.1 an unreadable history", () => {
 
 describe("C3.2 fresh traffic between passes", () => {
   it("still reaches an older acceptance when thousands of new requests arrive before every pass", async () => {
-    const f = await make("live");
-    f.card("Buried and busy");
-    unknownAttempt(f, "buried", new Date(Date.now() - 3_600_000).toISOString(), "sending");
-    f.db.prepare("INSERT INTO attention_attempt_items(attempt_id, occurrence_id) VALUES ('buried', ?)").run(f.occurrences()[0].id);
+    const f = make();
+    sendingAttempt(f, "buried");
     f.threads.dispatch(`notice ${attentionMarker("batch-buried")}`);
     for (let index = 0; index < 4100; index++) f.threads.dispatch(`old ${index}`);
     let passes = 0;
@@ -245,10 +164,8 @@ describe("C3.2 fresh traffic between passes", () => {
 
 describe("C4.1 the end of the acceptance history", () => {
   it("stays sending when the page budget ends on a full page of other acceptances, then goes straight to inline", async () => {
-    const f = await make("live");
-    f.card("Acceptance on the next page");
-    unknownAttempt(f, "edge", new Date(Date.now() - 3_600_000).toISOString(), "sending");
-    f.db.prepare("INSERT INTO attention_attempt_items(attempt_id, occurrence_id) VALUES ('edge', ?)").run(f.occurrences()[0].id);
+    const f = make();
+    sendingAttempt(f, "edge");
     // The request is the oldest of 1861: the pass spends one page on the acceptance watermark and 38 on requests, so exactly
     // one page is left for the acceptance scan, which meets 50 unrelated acceptances before the matching one.
     const request = f.threads.requestOnly(`notice ${attentionMarker("batch-edge")}`);
@@ -265,13 +182,10 @@ describe("C4.1 the end of the acceptance history", () => {
 });
 
 describe("C4.2 a fixed decision window", () => {
-  it("decides unknown for an absent marker although new requests arrive before every pass, then lets the owner resolve it", async () => {
-    const f = await make("live");
-    f.card("Never sent");
-    unknownAttempt(f, "absent", new Date(Date.now() - 3_600_000).toISOString(), "sending");
-    f.db.prepare("INSERT INTO attention_attempt_items(attempt_id, occurrence_id) VALUES ('absent', ?)").run(f.occurrences()[0].id);
+  it("decides unknown for an absent marker although new requests arrive before every pass, and stops there", async () => {
+    const f = make();
+    sendingAttempt(f, "absent");
     for (let index = 0; index < 2100; index++) f.threads.dispatch(`backlog ${index}`);
-    await f.setMode("off");
     let passes = 0;
     while (f.attempts()[0].outcome === "sending" && passes < 8) {
       for (let index = 0; index < 2100; index++) f.threads.dispatch(`fresh ${passes}-${index}`);
@@ -280,16 +194,11 @@ describe("C4.2 a fixed decision window", () => {
     }
     expect(f.attempts()[0]).toMatchObject({ outcome: "unknown", error: expect.stringContaining("No evidence") });
     expect(passes).toBeLessThanOrEqual(4);
-    await f.service.settleSwitchOff(f.tracker.id);
-    expect((await modes(f)).effective.mode).toBe("off");
-    await f.call("resolveAttentionAttempt", { attemptId: "absent", disposition: "waived_loss" });
   });
 
   it("still records a receipt from a request that arrives after the decision", async () => {
-    const f = await make("live");
-    f.card("Late request");
-    unknownAttempt(f, "later", new Date(Date.now() - 3_600_000).toISOString(), "sending");
-    f.db.prepare("INSERT INTO attention_attempt_items(attempt_id, occurrence_id) VALUES ('later', ?)").run(f.occurrences()[0].id);
+    const f = make();
+    sendingAttempt(f, "later");
     f.threads.dispatch("something else");
     await f.service.recover(f.tracker.id);
     expect(f.attempts()[0].outcome).toBe("unknown");
@@ -302,19 +211,13 @@ describe("C4.2 a fixed decision window", () => {
 describe("C5 the acceptance window and the candidate set", () => {
   const limits = { ...historyLimits };
   afterEach(() => { Object.assign(historyLimits, limits); });
-  const attemptFor = (f: Awaited<ReturnType<typeof make>>, id: string) => {
-    unknownAttempt(f, id, new Date(Date.now() - 3_600_000).toISOString(), "sending");
-    f.db.prepare("INSERT INTO attention_attempt_items(attempt_id, occurrence_id) VALUES (?, ?)").run(id, f.occurrences()[0].id);
-  };
 
   it("C5.1: decides an unaccepted marked request under continuing acceptance traffic, then records its late receipt", async () => {
-    const f = await make("live");
-    f.card("Unaccepted under traffic");
-    attemptFor(f, "traffic");
+    const f = make();
+    sendingAttempt(f, "traffic");
     for (let index = 0; index < 100; index++) f.threads.dispatch(`before ${index}`);
     const request = f.threads.requestOnly(`notice ${attentionMarker("batch-traffic")}`);
     for (let index = 0; index < 2100; index++) f.threads.dispatch(`after ${index}`);
-    await f.setMode("off");
     let passes = 1;
     while (f.attempts()[0].outcome === "sending" && passes < 14) {
       for (let index = 0; index < 500; index++) f.threads.dispatch(`more ${passes}-${index}`);
@@ -323,9 +226,6 @@ describe("C5 the acceptance window and the candidate set", () => {
     }
     expect(f.attempts()[0].outcome).toBe("unknown");
     expect(passes).toBeLessThanOrEqual(8);
-    await f.service.settleSwitchOff(f.tracker.id);
-    expect((await modes(f)).effective.mode).toBe("off");
-    await f.call("resolveAttentionAttempt", { attemptId: "traffic", disposition: "waived_loss" });
     // The acceptance arrives after the decision: late evidence, found without delaying anything.
     f.threads.acceptRequest(request);
     for (let pass = 0; pass < 40 && f.attempts()[0].outcome === "unknown"; pass++) await f.service.recoverLate(f.tracker.id);
@@ -335,9 +235,8 @@ describe("C5 the acceptance window and the candidate set", () => {
   it("C5.2: stays sending when the last request page adds a second candidate after the first scan ended, until the second receipt is read", async () => {
     historyLimits.passPages = 4;
     historyLimits.acceptancePages = 2;
-    const f = await make("live");
-    f.card("Two candidates");
-    attemptFor(f, "second");
+    const f = make();
+    sendingAttempt(f, "second");
     const marker = `notice ${attentionMarker("batch-second")}`;
     // Oldest to newest: R2 with its acceptance, 160 filler pairs, R1 (never accepted), 40 filler pairs.
     const older = f.threads.requestOnly(marker);
@@ -371,10 +270,8 @@ describe("C5 property: the recovery state machine under random arrival order", (
     historyLimits.acceptancePages = 2;
     const random = generator(seed);
     const pick = (n: number) => Math.floor(random() * n);
-    const f = await make("live");
-    f.card("Property");
-    unknownAttempt(f, "p", new Date(Date.now() - 3_600_000).toISOString(), "sending");
-    f.db.prepare("INSERT INTO attention_attempt_items(attempt_id, occurrence_id) VALUES ('p', ?)").run(f.occurrences()[0].id);
+    const f = make();
+    sendingAttempt(f, "p");
     const marker = `notice ${attentionMarker("batch-p")}`;
     const lone: string[] = [];
     const noise = (count: number) => {
@@ -433,16 +330,11 @@ describe("C5 property: the recovery state machine under random arrival order", (
 describe("C6 the recovery machine", () => {
   const timeout = historyLimits.readTimeoutMs;
   afterEach(() => { historyLimits.readTimeoutMs = timeout; });
-  const attemptFor = (f: Awaited<ReturnType<typeof make>>, id: string) => {
-    unknownAttempt(f, id, new Date(Date.now() - 3_600_000).toISOString(), "sending");
-    f.db.prepare("INSERT INTO attention_attempt_items(attempt_id, occurrence_id) VALUES (?, ?)").run(id, f.occurrences()[0].id);
-  };
-  const cursor = (f: Awaited<ReturnType<typeof make>>, id: string) => JSON.parse((f.db.prepare("SELECT recovery_cursor FROM attention_attempts WHERE attempt_id=?").get(id) as { recovery_cursor: string }).recovery_cursor);
+  const cursor = (f: ReturnType<typeof make>, id: string) => JSON.parse((f.db.prepare("SELECT recovery_cursor FROM attention_attempts WHERE attempt_id=?").get(id) as { recovery_cursor: string }).recovery_cursor);
 
   it("C6.1: a queue-only outage is a failed read, never an absence, and a stalled queue read times out", async () => {
-    const f = await make("live");
-    f.card("Queued marker");
-    attemptFor(f, "queue");
+    const f = make();
+    sendingAttempt(f, "queue");
     f.threads.addRow(MANAGER, `notice ${attentionMarker("batch-queue")}`);
     f.threads.queueFail = true;
     await f.service.recover(f.tracker.id, false, false);
@@ -453,9 +345,8 @@ describe("C6 the recovery machine", () => {
     await f.service.recover(f.tracker.id, false, false);
     expect(f.attempts()[0]).toMatchObject({ outcome: "queued" });
     // A stalled read ends at its timeout instead of blocking the pass.
-    const g = await make("live");
-    g.card("Stalled queue");
-    attemptFor(g, "stall");
+    const g = make();
+    sendingAttempt(g, "stall");
     historyLimits.readTimeoutMs = 20;
     g.threads.queueHang = true;
     const started = Date.now();
@@ -466,9 +357,8 @@ describe("C6 the recovery machine", () => {
   });
 
   it("C6.2: keeps the pages and candidates already read when a later page fails", async () => {
-    const f = await make("live");
-    f.card("Failing old page");
-    attemptFor(f, "partial");
+    const f = make();
+    sendingAttempt(f, "partial");
     for (let index = 0; index < 120; index++) f.threads.dispatch(`old ${index}`);
     const request = f.threads.requestOnly(`notice ${attentionMarker("batch-partial")}`);
     f.threads.acceptRequest(request);
@@ -486,9 +376,8 @@ describe("C6 the recovery machine", () => {
   });
 
   it("C6.3: recovery of one attempt runs one pass at a time", async () => {
-    const f = await make("live");
-    f.card("Overlapping passes");
-    attemptFor(f, "serial");
+    const f = make();
+    sendingAttempt(f, "serial");
     let release!: () => void;
     f.threads.listGateOnce = new Promise<void>((resolve) => { release = resolve; });
     const first = f.service.recover(f.tracker.id, false, false);
@@ -503,9 +392,8 @@ describe("C6 the recovery machine", () => {
   });
 
   it("C6.3: a failed pass does not overwrite a cursor another process moved, nor decide on its stale error count", async () => {
-    const f = await make("live");
-    f.card("Stale fifth failure");
-    attemptFor(f, "stale");
+    const f = make();
+    sendingAttempt(f, "stale");
     f.threads.eventsFail = true;
     await f.service.recover(f.tracker.id, false, false);
     f.threads.eventsFail = false;
@@ -524,12 +412,11 @@ describe("C6 the recovery machine", () => {
   });
 
   it("C6.4: matches the marker only in delivered text blocks of our own, and still finds the genuine notice", async () => {
-    const f = await make("live");
-    f.card("Look-alikes");
-    attemptFor(f, "meta");
-    attemptFor(f, "foreign");
-    attemptFor(f, "grouped");
-    attemptFor(f, "genuine");
+    const f = make();
+    sendingAttempt(f, "meta");
+    sendingAttempt(f, "foreign");
+    sendingAttempt(f, "grouped");
+    sendingAttempt(f, "genuine");
     // Metadata-only request (params), accepted: no receipt.
     f.threads.acceptRequest(f.threads.requestOnly("an unrelated notice", { extra: { params: { note: attentionMarker("batch-meta") } } }));
     // A request from another plugin carrying the marker in its text: no receipt either.
@@ -545,21 +432,16 @@ describe("C6 the recovery machine", () => {
   });
 });
 
-describe("C7 ranges and the delivery path", () => {
+describe("C7 ranges", () => {
   const limits = { ...historyLimits };
   afterEach(() => { Object.assign(historyLimits, limits); });
-  const attemptFor = (f: Awaited<ReturnType<typeof make>>, id: string) => {
-    unknownAttempt(f, id, new Date(Date.now() - 3_600_000).toISOString(), "sending");
-    f.db.prepare("INSERT INTO attention_attempt_items(attempt_id, occurrence_id) VALUES (?, ?)").run(id, f.occurrences()[0].id);
-  };
-  const cursor = (f: Awaited<ReturnType<typeof make>>, id: string) => JSON.parse((f.db.prepare("SELECT recovery_cursor FROM attention_attempts WHERE attempt_id=?").get(id) as { recovery_cursor: string }).recovery_cursor);
+  const cursor = (f: ReturnType<typeof make>, id: string) => JSON.parse((f.db.prepare("SELECT recovery_cursor FROM attention_attempts WHERE attempt_id=?").get(id) as { recovery_cursor: string }).recovery_cursor);
 
   it("C7.1: a one-shot acceptance-read failure keeps the saved older ranges, so the older accepted candidate is still found", async () => {
     historyLimits.passPages = 4;
     historyLimits.acceptancePages = 2;
-    const f = await make("live");
-    f.card("Two candidates, one hiccup");
-    attemptFor(f, "hiccup");
+    const f = make();
+    sendingAttempt(f, "hiccup");
     const marker = `notice ${attentionMarker("batch-hiccup")}`;
     // Oldest to newest: R2 with its acceptance, 160 filler pairs, R1 (never accepted), 40 filler pairs.
     f.threads.acceptRequest(f.threads.requestOnly(marker));
@@ -584,9 +466,8 @@ describe("C7 ranges and the delivery path", () => {
   it("C7.2: a head range that keeps failing neither blocks readable older ranges nor piles up identical saved ranges", async () => {
     historyLimits.passPages = 3;
     historyLimits.acceptancePages = 2;
-    const f = await make("live");
-    f.card("Failing head");
-    attemptFor(f, "head");
+    const f = make();
+    sendingAttempt(f, "head");
     f.threads.acceptRequest(f.threads.requestOnly(`notice ${attentionMarker("batch-head")}`));
     for (let index = 0; index < 200; index++) f.threads.dispatch(`filler ${index}`);
     await f.service.recover(f.tracker.id, false, false);
@@ -601,41 +482,11 @@ describe("C7 ranges and the delivery path", () => {
     }
     expect(f.attempts()[0]).toMatchObject({ outcome: "inline" });
   });
-
-  it("C7.4: a stalled queue read in the delivery path ends at its timeout, through drain and switch-off", async () => {
-    historyLimits.readTimeoutMs = 30;
-    const f = await make("live");
-    f.blocker("Stalled before any write");
-    f.makeEligible();
-    f.threads.queueHang = true;
-    const started = Date.now();
-    await f.service.drain();
-    expect(Date.now() - started).toBeLessThan(3000);
-    // Nothing was written, so the attempt is a definite failure to retry, and a switch-off is not held by it.
-    expect(f.attempts().map((a) => a.outcome)).toEqual(["failed"]);
-    expect(f.threads.sends).toBe(0);
-    expect(f.threads.updates).toBe(0);
-    f.threads.queueHang = false;
-
-    // A re-read that stalls after an ambiguous update keeps the outcome unknown instead of holding the transport.
-    const g = await make("live");
-    g.blocker("Stalled after an update");
-    g.threads.addRow(MANAGER, "earlier notice");
-    g.makeEligible();
-    g.threads.dropRowOnUpdate = true;
-    g.threads.queueHangOnCall = g.threads.queueCalls + 2;
-    await g.service.drain();
-    expect(g.attempts().map((a) => a.outcome)).toEqual(["unknown"]);
-    expect(g.threads.sends).toBe(0);
-    expect(await g.setMode("off")).toEqual({ effective: { mode: "off", generation: 2 }, switchingOff: false });
-    await g.call("resolveAttentionAttempt", { attemptId: g.attempts()[0].attempt_id, disposition: "waived_loss" });
-  });
 });
 
 describe("C1.10 monotonic receipts", () => {
   it("does not let a stale empty search overwrite an acceptance another process recorded", async () => {
-    const f = await make("live");
-    f.card("Racing recovery");
+    const f = make();
     unknownAttempt(f, "race", new Date().toISOString(), "sending");
     let release!: () => void;
     f.threads.listGateOnce = new Promise<void>((resolve) => { release = resolve; });
@@ -649,52 +500,9 @@ describe("C1.10 monotonic receipts", () => {
   });
 });
 
-describe("C1.11 mode changes through another handle", () => {
-  it("lets a handle that cached all-off see a clear and a restore written right after notices turn on", async () => {
-    const f = await make("off");
-    const handle = new Proxy(f.db, { get: (target, key) => { const value = Reflect.get(target, key); return typeof value === "function" ? value.bind(target) : value; } });
-    const other = createTasksStore(handle);
-    const task = other.createTask({ projectId: f.tracker.id, title: "Flapping", status: "in_progress" });
-    // The cached handle has now answered "all off".
-    other.updateTask(task.id, { title: "Still off" });
-    await goLive(f);
-    const original = f.occurrences()[0];
-    other.updateTask(task.id, { status: "todo" });
-    other.updateTask(task.id, { status: "in_progress" });
-    const recurrence = f.occurrences()[0];
-    expect(recurrence.id).not.toBe(original.id);
-  });
-});
-
-describe("C1.13 task keys", () => {
-  it("follows a prefix rename in the delivered notice", async () => {
-    const f = await make("live");
-    const task = f.blocker("Renamed");
-    f.store.tasks.updateProject(f.tracker.id, { prefix: "REN" });
-    const key = f.store.tasks.getTask(task.id)!.key;
-    expect(key.startsWith("REN-")).toBe(true);
-    f.makeEligible();
-    await f.service.drain();
-    expect(f.threads.rows.map((row) => f.threads.text(row)).join("\n")).toContain(`[${key}]`);
-  });
-});
-
-describe("C1.14 recipient eligibility", () => {
-  it("claims nothing while the manager is stopping and never falls back to its parent", async () => {
-    const f = await make("live");
-    f.card("One");
-    f.makeEligible();
-    f.threads.threads.set(MANAGER, { status: "stopping", parent: "thr_parent" });
-    await f.service.drain();
-    expect(f.attempts()).toHaveLength(0);
-    expect(f.threads.sends).toBe(0);
-    expect(f.occurrences()).toHaveLength(1);
-  });
-});
-
 describe("C1.15 the manager key", () => {
   it("is read as `manager` through the CLI and refused by config set", async () => {
-    const f = await make("off");
+    const f = make();
     registerTasksCli(f.bb, f.store, { name: "Work Board", version: "test" });
     const read = await f.harness.runCli(["config", "get", "manager", "--project", "ATT", "--json"]);
     expect(read.exitCode, read.stderr).toBe(0);

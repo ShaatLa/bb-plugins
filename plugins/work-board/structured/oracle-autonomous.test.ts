@@ -9,7 +9,7 @@ import { registerOracleAnswerTool } from "./oracle-tool";
 import { answerProvenanceBlock } from "../active-limit/resolution/install";
 import { createStructuredStore } from "./store";
 import { registerAttachments, saveAttachmentFromBytes } from "../attachments";
-import { navigationBadgeCounts } from "../api/badge";
+import { navigationBadgeCount } from "../api/badge";
 import { autoCardBlock } from "../queue/auto-eligibility";
 import type { TaskQuestion } from "../shared/contract";
 
@@ -656,7 +656,7 @@ describe("readers", () => {
     expect(await listed(true)).toEqual([]);
     expect(await listed(false)).toEqual([f.task.id]);
     // The badge counts as many cards as the "Waiting on me" filter lists: none while the Oracle holds the question.
-    const badge = () => navigationBadgeCounts(f.bb, ["waiting_on_owner"]).count;
+    const badge = () => navigationBadgeCount(f.bb);
     expect(badge()).toBe((await listed(true)).length);
     // The owner takes it over: the same card reappears on the owner's list.
     await f.call("answerQuestion", { questionId: question.id, revision: 1, selectedOptionIds: [], answerText: null, authorName: "You" }).catch(() => undefined);

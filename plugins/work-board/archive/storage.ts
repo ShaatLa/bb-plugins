@@ -1,4 +1,3 @@
-import { markTrackerDirty } from "../attention/ledger";
 import { rewriteLegacyAttachmentLinks } from "../shared/attachments";
 import { freezesDod, transitionDod } from "../dod/lifecycle";
 import { readDod, dodJournalIds } from "../dod/store";
@@ -6,7 +5,6 @@ import { isCompactDodNote } from "../dod/journal";
 import { journalProofId, replayDodTail } from "./dod-replay";
 import { assertCardOrdinaryBudget } from "./card-size";
 import { endPauses } from "../pause/store";
-import { assertLinkChangeAllowed } from "../attention/modes";
 import { createGitSyncStore } from "../git-sync/store";
 import { prIdentity, prLinkSchema } from "../shared/git-sync";
 import { planDebtService } from "../plan-debt/service";
@@ -100,7 +98,7 @@ export function captureProject(
       .listTasks({ projectId })
       .sort((a, b) => a.id.localeCompare(b.id));
     // Local project preferences stay on this machine and are not part of the snapshot.
-    const { planFreeze: _localFreezeAlias, maxPlanIterations: _localIterations, ownerLanguage: _localOwnerLanguage, steerReviewerVerdicts: _localSteer, planExemptionPolicy: _localPolicy, sessionRoleInstructions: _localRoleInstructions, maxAgentCommentKb: _localCommentLimit, leadIdleNotices = LEAD_IDLE_DEFAULTS.leadIdleNotices, leadIdleMinutes = LEAD_IDLE_DEFAULTS.leadIdleMinutes, ...archiveProject } = project;
+    const { planFreeze: _localFreezeAlias, maxPlanIterations: _localIterations, ownerLanguage: _localOwnerLanguage, planExemptionPolicy: _localPolicy, maxAgentCommentKb: _localCommentLimit, leadIdleNotices = LEAD_IDLE_DEFAULTS.leadIdleNotices, leadIdleMinutes = LEAD_IDLE_DEFAULTS.leadIdleMinutes, ...archiveProject } = project;
     // The stopped-lead settings need v47 and are written only when one differs from its default, so other snapshots keep their version.
     const leadIdle = leadIdleNotices !== LEAD_IDLE_DEFAULTS.leadIdleNotices || leadIdleMinutes !== LEAD_IDLE_DEFAULTS.leadIdleMinutes ? { leadIdleNotices, leadIdleMinutes } : null;
     // A check replaced across cards needs both ends in the archive and the v31 format; every other snapshot stays on v30.
@@ -419,8 +417,6 @@ export function restoreProject(
   const db = bb.storage.database();
   const { manifest, records } = archive;
   const projectId = manifest.project.id;
-  // An import never touches attention state; the cards it changes reach the ledger through the debounced scan.
-  markTrackerDirty(projectId);
   let confirmedLinks = false;
   store.transaction(() => {
     // Staffing history is checked against this store before the first write: a round or attempt id that belongs to another card here refuses the whole import.
@@ -659,8 +655,6 @@ export function restoreProject(
     };
     for (const folder of manifest.folders) plan("folders", dbRow(folder));
     const currentProject = store.tasks.getProject(projectId);
-    // The snapshot carries the BB project link; a restore may not relink a bound tracker or add a second tracker to a bound BB project.
-    assertLinkChangeAllowed(db, projectId, currentProject?.linkedBbProjectId ?? null, manifest.project.linkedBbProjectId ?? null);
     const maxNumber = [
       ...store.tasks.listTasks({ projectId }),
       ...records.map((r) => r.task),

@@ -3,7 +3,6 @@ import { openGateAttemptOf } from "../active-limit/gate-store";
 import { openReservationOf } from "../active-limit/store";
 import { OWNER_QUESTION, UNANSWERED_QUESTION } from "../db/waiting-on-owner";
 import { splitHeld } from "../plans/iteration-limit";
-import { CRITICAL_WAITING } from "../triage/store";
 import { activeStart, cardFacts, latestAutoUnassignedForStay, needsCardEdit, unfinishedPredecessors } from "../schedule/store";
 import { returnedParked } from "./parked-lead";
 import { unsettledQueueDelivery } from "./queue-starts";
@@ -36,7 +35,6 @@ export function unassignedCandidateSkip(db: Database, taskId: string, options: {
   if (unfinishedPredecessors(db, taskId).length) return "the card is blocked by an unfinished predecessor";
   if (db.prepare<[string, string], { one: number }>(`SELECT 1 AS one FROM task_pauses x WHERE x.task_id=? AND x.applied=1 AND x.signal<>'held' AND ${livePauseSql("x")} LIMIT 1`).get(taskId, new Date(nowMs).toISOString())) return "the card is paused";
   if (db.prepare<[string], { one: number }>(`SELECT 1 AS one FROM task_questions q WHERE q.task_id=? AND ${UNANSWERED_QUESTION}`).get(taskId)) return "the card waits for a decision";
-  if (db.prepare<[string], { one: number }>(`SELECT 1 AS one FROM tasks t WHERE t.id=? AND ${CRITICAL_WAITING}`).get(taskId)) return "the card waits for an owner decision";
   // A card returned with a plan defect has no lead; after the owner chose a split at the version limit it waits for the manager's split, not for a new one.
   if (splitHeld(db, taskId)) return "the card waits for the manager's split";
   const refusal = refusedUntilEdit(db, taskId);
@@ -122,7 +120,7 @@ export function autoCardBlock(db: Database, taskId: string, options: { nowMs?: n
   if (failed && Date.parse(failed.updated_at) > nowMs - AUTO_RETRY_MS) return `the last automatic send of this stay failed${failed.error ? ` (${failed.error})` : ""}; it is tried again after a pause`;
   if (stay && db.prepare<[string, string], { one: number }>("SELECT 1 AS one FROM queue_starts WHERE task_id=? AND stay=? AND state='sent'").get(taskId, stay) && !(options.renewable && returnedParked(db, taskId))) return "the card was already started in this stay";
   if (db.prepare<[string, string], { one: number }>(`SELECT 1 AS one FROM task_pauses x WHERE x.task_id=? AND x.applied=1 AND x.signal<>'held' AND ${livePauseSql("x")} LIMIT 1`).get(taskId, new Date(nowMs).toISOString())) return "the card is paused";
-  if (db.prepare<[string], { one: number }>(`SELECT 1 AS one FROM tasks t WHERE t.id=? AND (EXISTS (SELECT 1 FROM task_questions q WHERE q.task_id=t.id AND ${OWNER_QUESTION}) OR ${CRITICAL_WAITING})`).get(taskId)) return "the card waits for an owner decision";
+  if (db.prepare<[string], { one: number }>(`SELECT 1 AS one FROM tasks t WHERE t.id=? AND EXISTS (SELECT 1 FROM task_questions q WHERE q.task_id=t.id AND ${OWNER_QUESTION})`).get(taskId)) return "the card waits for an owner decision";
   // Pending but not the owner's: Oracle holds the open decision, and the start still waits for it.
   if (db.prepare<[string], { one: number }>(`SELECT 1 AS one FROM task_questions q WHERE q.task_id=? AND ${UNANSWERED_QUESTION}`).get(taskId)) return "the card waits for an Oracle decision";
   return null;

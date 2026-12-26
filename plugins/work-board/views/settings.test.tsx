@@ -926,7 +926,7 @@ it("refreshes only the attention getter on a settings signal, whichever tracker 
       rpc: Object.fromEntries(Object.keys(tasksRpcContract).map((method) => [method, (input: unknown) => harness.callRpc(method, input)])),
       sdk: { threads: { list: async () => [] } },
     });
-    await wait(() => settings.getByTestId("attention-sender"));
+    await wait(() => settings.getByRole("heading", { name: "Manager thread" }));
     // The refreshes the signal must cause arrive (awaited, not timed), then a quiet period shows nothing more follows.
     const burst = async (channel: "settings:changed" | "projects:changed", projectId: string | null, expected: string[]) => {
       await tick(300);
@@ -940,7 +940,7 @@ it("refreshes only the attention getter on a settings signal, whichever tracker 
     expect(await burst("settings:changed", store.tasks.listProjects()[0]!.id, ["getAttentionSettings"])).toEqual(["getAttentionSettings"]);
     // A signal naming another tracker still refreshes attention.
     expect(await burst("settings:changed", "tracker_other", ["getAttentionSettings"])).toEqual(["getAttentionSettings"]);
-    expect(await burst("projects:changed", null, ["config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "getAttentionSettings", "getGitSyncConfig", "getOracleSettings", "getOracleSettings", "getSessionRoles", "listProjects", "listReportTypes"])).toEqual(["config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "config.get", "getAttentionSettings", "getGitSyncConfig", "getOracleSettings", "getOracleSettings", "getSessionRoles", "listProjects", "listReportTypes"]);
+    expect(await burst("projects:changed", null, ["config.get", "config.get", "config.get", "config.get", "config.get", "getAttentionSettings", "getGitSyncConfig", "getOracleSettings", "getOracleSettings", "getSessionRoles", "listProjects", "listReportTypes"])).toEqual(["config.get", "config.get", "config.get", "config.get", "config.get", "getAttentionSettings", "getGitSyncConfig", "getOracleSettings", "getOracleSettings", "getSessionRoles", "listProjects", "listReportTypes"]);
   } finally { cleanup(); await harness.dispose(); }
 });
 
@@ -1144,7 +1144,7 @@ it("keeps every visible settings hint to one short line; the explanations sit be
     expect(hints.filter((text) => text.split(" ").length > HINT_WORDS && !APPROVED_HINTS.includes(text))).toEqual([]);
     // Every card's explanation is reachable: the ⓘ buttons exist and carry their subject.
     const infos = settings.getAllByRole("button", { name: /^About / }).map((node) => node.getAttribute("aria-label"));
-    expect(infos.length).toBeGreaterThan(15);
+    expect(infos.length).toBeGreaterThan(13);
     expect(infos).toEqual(expect.arrayContaining(["About Mode", "About Archive completed tasks after"]));
   } finally { cleanup(); await harness.dispose(); }
 });

@@ -82,7 +82,6 @@ interface TaskRowProps {
   prSummary?: PrSummary;
   unansweredQuestions?: number;
   /** One of them is the approval of the card's plan. */
-  planApproval?: boolean;
   task: Task;
   meta: TaskRowMeta | undefined;
   queue?: CardStateQueue;
@@ -103,7 +102,6 @@ interface TaskRowProps {
 export const TaskRow = memo(function TaskRow({
   prSummary,
   unansweredQuestions,
-  planApproval,
   task,
   meta,
   queue,
@@ -125,7 +123,6 @@ export const TaskRow = memo(function TaskRow({
   const isWaitingOnOwner = waitingOnOwner(task, unansweredQuestions ?? 0);
   const cardView = useCardState({
     unanswered: isWaitingOnOwner ? unansweredQuestions : 0,
-    approvals: planApproval ? 1 : 0,
     activity: meta?.activity,
     health: meta?.threadHealth,
     report: meta?.report,

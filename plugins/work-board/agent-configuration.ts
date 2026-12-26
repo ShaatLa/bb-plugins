@@ -42,7 +42,7 @@ const managerTools = [
   compact(AUTHORIZE_SETTING_TOOL, changeSetting, { project: "Tracker prefix or id", key: "As in config set", value: "As in config set", expected: "activeCardLimit: activeCardLimitRevision" }),
   compact(REGISTER_GRANT_TOOL, grant, { key: "Decision card", decisionId: "Owner question", decisionRevision: "Answer revision", optionId: "Chosen option", pairs: "Approved attempts and historical children" }),
   compact(closeTool, close, { key: "", attemptId: "", reservationId: "", childThreadId: "" }),
-  compact(TRIAGE_TOOL, triage, { key: "", route: "", reason: "One line", critical: "planning only" }),
+  compact(TRIAGE_TOOL, triage, { key: "", route: "", reason: "One line" }),
 ];
 const leadTools = [
   compact(CREATE_FROM_SOURCE_TOOL, createParameters, {

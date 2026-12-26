@@ -1,10 +1,8 @@
 import { randomUUID } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { notifyAttentionChanged, touchAttention } from "../attention/ledger";
 import { isClosedStatus } from "../shared/workflow-policy";
 import { createUlid } from "../db/store";
 import { managerOf } from "../queue/store";
-import { transitionExecutors } from "./executor";
 import { MAX_PAUSE_MS } from "../shared/pause";
 import { noteResume, noteReturned, resumeHold, type ReturnVerdict } from "../active-limit/admission";
 import { resumedBody } from "./auto-comments";
@@ -152,7 +150,6 @@ export function endPauses(db: Database, taskId: string, reason: PauseEndReason, 
   }
   if (!db.prepare<[string]>("SELECT 1 FROM task_pauses WHERE task_id=? AND signal IN ('manual','background') LIMIT 1").get(taskId)) endReturnWaits(db, taskId, task, reason, actor, back !== null);
   if (back) recordReturn(db, task.project_id, taskId, back, at);
-  touchAttention(db, [taskId]);
   return rows.length;
 }
 /** A manual pause that names an event: the card holds no slot while it waits. */
@@ -167,7 +164,6 @@ export function startSignalPause(db: Database, taskId: string, signal: "backgrou
     .run(id, taskId, signal, threadId, reason, at, until, applied ? 1 : 0);
   db.prepare<(string | number | null)[]>("INSERT INTO pause_log(project_id,task_id,task_key,at,event,source,signal,thread_id,arm,applied,until,detail,signal_thread_id) VALUES (?,?,?,?,'start','auto',?,?,?,?,?,?,?)")
     .run(task.project_id, taskId, task.key, at, signal, threadId, "auto", applied ? 1 : 0, until, reason, threadId);
-  touchAttention(db, [taskId]);
   return id;
 }
 /** `authorize` runs first inside the write transaction and names who the change is recorded as (the owner without it). */
@@ -181,10 +177,8 @@ export function setPauseMode(db: Database, projectId: string, mode: "off" | "on"
     db.prepare<[string]>("DELETE FROM pause_latches WHERE task_id IN (SELECT id FROM tasks WHERE project_id=?)").run(projectId);
     const at = new Date().toISOString();
     db.prepare<[string, string, string]>("INSERT INTO pause_modes(project_id,mode,changed_at) VALUES (?,?,?) ON CONFLICT(project_id) DO UPDATE SET mode=excluded.mode,changed_at=excluded.changed_at").run(projectId, mode, at);
-    transitionExecutors(db, projectId);
     db.prepare<[string, string, string]>("INSERT INTO pause_log(project_id,at,event,detail) VALUES (?,?,'mode',?)").run(projectId, at, JSON.stringify({ previous, mode, ...(actor === "owner" ? {} : { actor }) }));
   })();
-  notifyAttentionChanged(projectId);
 }
 /** Inside the transaction that ends a manual pause by expiry: the one durable row that says a notice is owed. A second expiry pass changes nothing. */
 export function recordExpiredManualPause(db: Database, pause: PauseRow, expiredAt: string): void {
@@ -324,7 +318,6 @@ export function startManualPause(db: Database, taskId: string, reason: string, d
     // The manager's pause answers a report as its decision does: the report leaves the card, the Current state stays.
     // `actor` is what the caller says and only attributes the pause; the report is dropped on the server's own caller.
     if (verifiedThread && verifiedThread === managerOf(db, task.project_id)) db.prepare<[string]>("UPDATE tasks SET pending_report_id=NULL WHERE id=?").run(taskId);
-    touchAttention(db, [taskId]);
     return row;
   })();
 }

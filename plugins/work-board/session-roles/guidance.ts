@@ -16,7 +16,7 @@ export function createRoleGuidance(limit = 4096, ttl = 86_400_000, now = Date.no
   return (input: {
     projectId: string; taskId: string; key: string; caller: string;
     link?: TaskThread; retired: boolean; hasLead: boolean; manager: boolean;
-    roles: readonly SessionRole[]; instructions?: string | null; availability: RoleAvailability; force?: boolean;
+    roles: readonly SessionRole[]; availability: RoleAvailability; force?: boolean;
   }) => {
     const { link, retired, roles, availability } = input;
     const role = roles.find((entry) => entry.key === link?.role);
@@ -26,7 +26,7 @@ export function createRoleGuidance(limit = 4096, ttl = 86_400_000, now = Date.no
     const state = link?.role && availability !== "live" ? ` · ${availability === "unknown" ? "availability unknown" : "unavailable"}` : "";
     const line = `Your role on ${input.key}: ${name}${state}`;
     const key = JSON.stringify([input.projectId, input.taskId, input.caller]);
-    const fingerprint = JSON.stringify([retired, Boolean(link), link?.role, link?.historicalLead, role?.label, input.instructions, input.hasLead, input.manager, roles.map((entry) => entry.key)]);
+    const fingerprint = JSON.stringify([retired, Boolean(link), link?.role, link?.historicalLead, role?.label, input.hasLead, input.manager, roles.map((entry) => entry.key)]);
     const at = now();
     const previous = reads.get(key);
     const repeat = previous?.fingerprint === fingerprint && at - previous.at < ttl;
@@ -42,7 +42,6 @@ export function createRoleGuidance(limit = 4096, ttl = 86_400_000, now = Date.no
     }
     if (activeLead || input.manager) parts.push(`Review sessions needing a role with bb work-board threads ${input.key}. ${verify}`);
     parts.push(correction);
-    if (input.instructions) parts.push(`Project role guidance:\n${input.instructions}`);
     return parts.join("\n");
   };
 }

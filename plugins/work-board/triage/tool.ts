@@ -22,10 +22,9 @@ export const parameters = z.strictObject({
   key: z.string().min(1).describe("Card key, e.g. ABC-12"),
   route: z.enum(TRIAGE_ROUTES).describe("fast_track: no plan, development at once; planning: a plan first"),
   reason: z.string().describe("Why this route; one line, at most 512 bytes, no secrets"),
-  critical: z.boolean().optional().describe("planning only: the owner approves the plan after the reviewer"),
 });
 
-export type TriageInput = { taskId: string; route: TriageRoute; reason: string; critical: boolean; caller: string };
+export type TriageInput = { taskId: string; route: TriageRoute; reason: string; caller: string };
 
 /** Checks and writes one triage in one transaction; a refusal throws and changes nothing. */
 export function triageCard(db: ReturnType<BbPluginApi["storage"]["database"]>, store: TasksApiStore, input: TriageInput): void {
@@ -44,14 +43,13 @@ export function triageCard(db: ReturnType<BbPluginApi["storage"]["database"]>, s
     if (queued && queued.thread_id !== START_QUEUE) throw new Error(`${task.key} is queued for ${queued.thread_id}`);
 
     if (input.route === "fast_track") {
-      if (input.critical) throw new Error("a critical card takes the planning route: Fast Track has no plan for the owner to approve");
       if (!fastTrackTarget(project)) throw new Error("the project has no usable open development status; set the In progress status in the project settings");
     }
 
     const at = new Date().toISOString();
     let exemption = "";
-    // Recorded before the route checks: a critical card takes no exemption, and this call may lift the mark. A refusal rolls it back.
-    writeTriage(db, task.id, { route: input.route, critical: input.critical, reason: input.reason, byThreadId: input.caller, at });
+    // Recorded before the route checks. A refusal rolls it back.
+    writeTriage(db, task.id, { route: input.route, reason: input.reason, byThreadId: input.caller, at });
     if (input.route === "fast_track") {
       const refusal = setRefusal(db, task, project);
       if (refusal) throw new Error(refusal);
@@ -68,7 +66,7 @@ export function triageCard(db: ReturnType<BbPluginApi["storage"]["database"]>, s
     syncPlanDebt(db, task.id);
     if (!queued) queueAdd(db, { taskId: task.id, start: true, actor: input.caller });
     else notifyQueueChanged(project.id);
-    store.tasks.createComment({ taskId: task.id, kind: "system", authorName: "Work Board", body: `Triage: ${task.key} → ${ROUTE_LABELS[input.route]}${input.critical ? " (critical)" : ""} by @thread:${input.caller}: ${input.reason}${exemption}` });
+    store.tasks.createComment({ taskId: task.id, kind: "system", authorName: "Work Board", body: `Triage: ${task.key} → ${ROUTE_LABELS[input.route]} by @thread:${input.caller}: ${input.reason}${exemption}` });
   });
 }
 
@@ -84,18 +82,18 @@ export function registerTriageTool(bb: BbPluginApi, store: TasksApiStore): void 
       const caller = typeof ctx?.threadId === "string" ? ctx.threadId : "";
       if (!/^thr_/.test(caller)) return refuse("no calling thread context; nothing was changed");
       const parsed = parameters.safeParse(input);
-      if (!parsed.success) return refuse("provide key, route (fast_track or planning), reason and optionally critical; nothing was changed");
-      const { key, route, critical = false } = parsed.data;
+      if (!parsed.success) return refuse("provide key, route (fast_track or planning), and reason; nothing was changed");
+      const { key, route } = parsed.data;
       const task = store.tasks.getTaskByKey(key) ?? store.tasks.getTask(key);
       if (!task) return refuse(`task ${key} not found`);
       try {
-        triageCard(db, store, { taskId: task.id, route, critical, reason: normalizeExemptionReason(parsed.data.reason, "triage"), caller });
+        triageCard(db, store, { taskId: task.id, route, reason: normalizeExemptionReason(parsed.data.reason, "triage"), caller });
       } catch (error) {
         return refuse(`${error instanceof Error ? error.message : String(error)}; nothing was changed`);
       }
       publishTasksChanged(bb, task.id, task.projectId);
       publishCommentsChanged(bb, task.id);
-      return `${task.key} triaged to ${ROUTE_LABELS[route]}${critical ? " (critical)" : ""}; it is in the project queue with no lead and the dispatcher starts it.`;
+      return `${task.key} triaged to ${ROUTE_LABELS[route]}; it is in the project queue with no lead and the dispatcher starts it.`;
     },
   });
 }

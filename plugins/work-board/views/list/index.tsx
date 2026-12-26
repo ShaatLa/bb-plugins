@@ -368,7 +368,6 @@ export function ListView({ projectId, activeOnly = false }: ListViewProps) {
               prSummary={prSummaries.data?.get(task.id)}
               planIterationHold={iterations.data?.get(task.id)}
               unansweredQuestions={questionCounts.data?.get(task.id)}
-              planApproval={questionCounts.details?.get(task.id)?.planApproval}
               project={projectsById.get(task.projectId)}
               showProject={showProject}
               labelsById={labelsById}

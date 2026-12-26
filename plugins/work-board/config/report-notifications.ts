@@ -68,7 +68,7 @@ export function setReportAppearance(db: Database, projectId: string, kind: strin
   return parsed;
 }
 export function listReportTypes(db: Database, projectId: string) {
-  return {projectId, types: reportTypes(db, projectId).map(kind => ({kind, when: reportGuidance(db, projectId, kind, "when"), action: reportGuidance(db, projectId, kind, "action"), recipient: reportRoute(db, projectId, kind)!, deliveryMode: reportDeliveryMode(db, projectId, kind)!, ...reportAppearance(db, projectId, kind)!}))};
+  return {projectId, types: reportTypes(db, projectId).map(kind => ({kind, when: reportGuidance(db, projectId, kind, "when"), action: reportGuidance(db, projectId, kind, "action"), recipient: reportRoute(db, projectId, kind)!, ...reportAppearance(db, projectId, kind)!}))};
 }
 export function setReportRoute(db: Database, projectId: string, kind: string, value: unknown): ReportRoute | null {
   kind = normalizeReportKind(kind);
@@ -76,7 +76,7 @@ export function setReportRoute(db: Database, projectId: string, kind: string, va
   db.transaction(() => {
     if (value !== null && reportRoute(db, projectId, kind) === null && !defaults.includes(kind) && !reportGuidance(db, projectId, kind, "when")) throw new Error(`New report types require sender guidance; set reportWhen.${kind} first`);
     db.prepare("INSERT INTO report_type_routes(project_id,kind,route) VALUES (?,?,?) ON CONFLICT(project_id,kind) DO UPDATE SET route=excluded.route").run(projectId, kind, value ?? "removed");
-    if (value === null) { db.prepare("DELETE FROM report_type_modes WHERE project_id=? AND kind=?").run(projectId, kind); db.prepare("DELETE FROM report_type_guidance WHERE project_id=? AND kind=?").run(projectId, kind); db.prepare("DELETE FROM report_type_appearance WHERE project_id=? AND kind=?").run(projectId, kind); }
+    if (value === null) { db.prepare("DELETE FROM report_type_guidance WHERE project_id=? AND kind=?").run(projectId, kind); db.prepare("DELETE FROM report_type_appearance WHERE project_id=? AND kind=?").run(projectId, kind); }
   })();
   return value;
 }
@@ -93,17 +93,5 @@ export function setReportEnabled(db: Database, projectId: string, key: ReportSet
     const manager = route === "manager" || route === "both";
     setReportRoute(db, projectId, kind, value === "on" ? manager ? "both" : "lead" : manager ? "manager" : "none");
   }
-  return value;
-}
-export function reportDeliveryMode(db: Database, projectId: string, kind: string): "queue" | "steer" | null {
-  kind = normalizeReportKind(kind);
-  if (reportRoute(db, projectId, kind) === null) return null;
-  return db.prepare<[string, string], {mode: "queue" | "steer"}>("SELECT mode FROM report_type_modes WHERE project_id=? AND kind=?").get(projectId, kind)?.mode ?? "queue";
-}
-export function setReportDeliveryMode(db: Database, projectId: string, kind: string, value: unknown): "queue" | "steer" {
-  kind = normalizeReportKind(kind);
-  if (value !== "queue" && value !== "steer") throw new Error("reportDeliveryModes.<kind> must be queue or steer");
-  if (reportRoute(db, projectId, kind) === null) throw new Error(`Unknown or removed report type ${kind}`);
-  db.prepare("INSERT INTO report_type_modes(project_id,kind,mode) VALUES (?,?,?) ON CONFLICT(project_id,kind) DO UPDATE SET mode=excluded.mode").run(projectId, kind, value);
   return value;
 }

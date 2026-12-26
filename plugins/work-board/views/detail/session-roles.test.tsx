@@ -24,7 +24,7 @@ function Sessions(props: Partial<ComponentProps<typeof TaskSessions>>) {
   return <TasksRefreshProvider><TaskSessions task={task} threads={[]} unavailableThreadIds={[]} {...props} /></TasksRefreshProvider>;
 }
 function Settings() {
-  return <TasksRefreshProvider><SessionRolesSettings instructions="" projectId={task.projectId} /></TasksRefreshProvider>;
+  return <TasksRefreshProvider><SessionRolesSettings projectId={task.projectId} /></TasksRefreshProvider>;
 }
 
 it("shows each session's role on the card, marks a removed one, and changes it through the owner route", async () => {
@@ -430,33 +430,6 @@ it("keeps a refusal visible when the reload fails, writes nothing meanwhile, and
   expect(writes(slot)).toHaveLength(1);
 });
 
-it("saves the role guidance on blur, keeps Enter for new lines, and never over a change seen elsewhere", async () => {
-  function Guidance() {
-    const [text, setText] = useState("base");
-    return <TasksRefreshProvider><button onClick={() => setText("changed")}>outside edit</button><SessionRolesSettings instructions={text} projectId={task.projectId} /></TasksRefreshProvider>;
-  }
-  const slot = renderSlot({ component: Guidance }, {}, { rpc: { getSessionRoles: () => catalog, updateProject: () => ({}) } });
-  const area = await slot.findByLabelText("Project role guidance");
-  const saves = () => slot.rpcCalls.filter((call) => call.method === "updateProject");
-  expect(slot.queryByRole("button", { name: "Save role guidance" })).toBeNull();
-  fireEvent.change(area, { target: { value: "base\nmore" } });
-  fireEvent.keyDown(area, { key: "Enter" });
-  expect(saves()).toHaveLength(0);
-  fireEvent.blur(area);
-  await waitFor(() => expect(saves()).toEqual([{ method: "updateProject", input: { projectId: task.projectId, sessionRoleInstructions: "base\nmore" } }]));
-  fireEvent.change(area, { target: { value: "é".repeat(600) } }); // 1,200 bytes
-  expect((await slot.findByRole("alert")).textContent).toContain("1,000");
-  fireEvent.blur(area);
-  await settle();
-  expect(saves()).toHaveLength(1);
-  fireEvent.change(area, { target: { value: "mine" } });
-  fireEvent.click(slot.getByRole("button", { name: "outside edit" }));
-  expect(await slot.findByText(/Guidance changed elsewhere/)).toBeTruthy();
-  fireEvent.blur(area);
-  await settle();
-  expect(saves()).toHaveLength(1);
-});
-
 it("shows what a delayed refusal left unconfirmed, drops the queued edit, reloads the winner and leaves no Failed or Retry", async () => {
   const state = { current: catalog };
   let rejectFirst!: () => void;
@@ -512,54 +485,13 @@ it("drops a row's draft and error when the defaults are restored, when the role 
   expect(field("qa").getAttribute("aria-invalid")).toBeNull();
 });
 
-it("retries a failed guidance save with the current draft behind the same guards, and clears the failure on Reload guidance", async () => {
-  function Guidance() {
-    const [text, setText] = useState("base");
-    return <TasksRefreshProvider><button onClick={() => setText((current) => `${current}!`)}>outside edit</button><SessionRolesSettings instructions={text} projectId={task.projectId} /></TasksRefreshProvider>;
-  }
-  let fail = true;
-  const slot = renderSlot({ component: Guidance }, {}, { rpc: { getSessionRoles: () => catalog, updateProject: () => { if (fail) throw new Error("offline"); return {}; } } });
-  const saves = () => slot.rpcCalls.filter((call) => call.method === "updateProject");
-  const area = await slot.findByLabelText("Project role guidance");
-  fireEvent.change(area, { target: { value: "first" } });
-  fireEvent.blur(area);
-  fireEvent.click(await slot.findByRole("button", { name: "Retry" }));
-  await waitFor(() => expect(saves()).toHaveLength(2)); // the retry still fails
-  fail = false;
-  fireEvent.change(area, { target: { value: "second" } });
-  fireEvent.click(await slot.findByRole("button", { name: "Retry" }));
-  await waitFor(() => expect(saves()).toHaveLength(3));
-  expect(saves()[2]!.input).toMatchObject({ sessionRoleInstructions: "second" });
-  await waitFor(() => expect(slot.queryByRole("button", { name: "Retry" })).toBeNull());
-  // After a seen outside change a failed save's Retry writes nothing and clears the failure.
-  fail = true;
-  fireEvent.change(area, { target: { value: "third" } });
-  fireEvent.blur(area);
-  const retry = await slot.findByRole("button", { name: "Retry" });
-  expect(saves()).toHaveLength(4);
-  fireEvent.click(slot.getByRole("button", { name: "outside edit" }));
-  fireEvent.click(retry);
-  await settle();
-  expect(saves()).toHaveLength(4);
-  expect(slot.queryByRole("button", { name: "Retry" })).toBeNull();
-  // Reload guidance drops a failure that was there when the outside change arrived.
-  fireEvent.click(slot.getByRole("button", { name: "Reload guidance" }));
-  fireEvent.change(area, { target: { value: "fifth" } });
-  fireEvent.blur(area);
-  await slot.findByRole("button", { name: "Retry" });
-  fireEvent.click(slot.getByRole("button", { name: "outside edit" }));
-  fireEvent.click(await slot.findByRole("button", { name: "Reload guidance" }));
-  expect(slot.queryByRole("button", { name: "Retry" })).toBeNull();
-  expect(saves()).toHaveLength(5);
-});
-
 it("keeps a write in flight with the project it was made for when the project changes", async () => {
   let release!: () => void;
   const gate = new Promise<void>((resolve) => { release = resolve; });
   const other = { roles: [{ key: "scout", label: "Scout" }], revision: 7, explicit: true };
   function Switching() {
     const [id, setId] = useState(task.projectId);
-    return <TasksRefreshProvider><button onClick={() => setId("proj_other")}>switch project</button><SessionRolesSettings instructions="" projectId={id} /></TasksRefreshProvider>;
+    return <TasksRefreshProvider><button onClick={() => setId("proj_other")}>switch project</button><SessionRolesSettings projectId={id} /></TasksRefreshProvider>;
   }
   const slot = renderSlot({ component: Switching }, {}, {
     rpc: { getSessionRoles: (input: unknown) => (rpcInput(input).projectId === "proj_other" ? other : catalog), updateSessionRoles: async () => { await gate; return { ...catalog, revision: 3 }; } },

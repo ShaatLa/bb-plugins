@@ -662,11 +662,9 @@ function HiddenReportIcon() {
   return <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" aria-hidden className="size-3.5 shrink-0"><path d="M2 8s2-4 6-4 6 4 6 4-2 4-6 4-6-4-6-4zm1 5L13 3" /></svg>;
 }
 function ReportTypeRow({ projectId, kind, guidance, write, onRemove }: { projectId: string; kind: string; guidance: {when: string | null; action: string | null; icon: import("../shared/statuses").StatusIconName | "hidden" | null; color: import("../shared/statuses").StatusColor | null; effectiveIcon: import("../shared/statuses").StatusIconName; effectiveColor: import("../shared/statuses").StatusColor; visible: boolean}; write: (key: string, value: unknown, refresh?: () => Promise<unknown>, onError?: (error: unknown) => void) => Promise<boolean>; onRemove: () => void }) {
-  const key = `reportTypes.${kind}`, modeKey = `reportDeliveryModes.${kind}`;
+  const key = `reportTypes.${kind}`;
   const query = useTasksQuery(client => client.call("config.get", { projectId, key }), ["projects:changed"], [projectId, key]);
-  const modeQuery = useTasksQuery(client => client.call("config.get", { projectId, key: modeKey }), ["projects:changed"], [projectId, modeKey]);
   const value = query.data?.projectId === projectId ? query.data.values[key] : undefined;
-  const mode = modeQuery.data?.projectId === projectId ? modeQuery.data.values[modeKey] : undefined;
   const label = kind.toUpperCase();
   const [open, setOpen] = useState(false);
   const [failed, setFailed] = useState<Partial<Record<string, boolean>>>({});
@@ -718,7 +716,6 @@ function ReportTypeRow({ projectId, kind, guidance, write, onRemove }: { project
       </div>
       <div className="flex min-w-0 w-full items-center gap-2 pl-[38px] @[34rem]:w-auto @[34rem]:pl-0">
         <div className="min-w-0 flex-1 @[34rem]:w-40 @[34rem]:flex-none"><Select value={typeof value === "string" ? value : "none"} disabled={value == null} onValueChange={next => void write(key, next, query.refresh)}><SelectTrigger aria-label={`${label} recipient`} className="h-8 w-full"><SelectValue /></SelectTrigger><SelectContent>{[["none", "Nobody"], ["lead", "Lead"], ["manager", "Manager"], ["both", "Lead and manager"], ["up", "Up"]].map(([v, text]) => <SelectItem key={v} value={v}>{text}</SelectItem>)}</SelectContent></Select></div>
-        <div className="w-28 shrink-0"><Select value={mode === "steer" ? "steer" : "queue"} disabled={value == null || value === "none" || (mode !== "queue" && mode !== "steer")} onValueChange={next => void write(modeKey, next, modeQuery.refresh)}><SelectTrigger aria-label={`${label} delivery mode`} className="h-8 w-full"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="queue">Queue</SelectItem><SelectItem value="steer">Steer</SelectItem></SelectContent></Select></div>
         <Button type="button" variant="ghost" size="icon" className="size-7 shrink-0 text-muted-foreground" aria-label={`Remove ${label}`} onClick={onRemove}><Icon name="Trash2" className="size-3.5" /></Button>
       </div>
     </div>
@@ -726,7 +723,7 @@ function ReportTypeRow({ projectId, kind, guidance, write, onRemove }: { project
       <GuidanceInput name={`${label} when to send`} title="When to send" note="the sender reads this" field={`reportWhen.${kind}`} value={guidance.when} required write={write} onError={fieldError} />
       <GuidanceInput name={`${label} what to do`} title="What to do" note="the recipient reads this, optional" field={`reportAction.${kind}`} value={guidance.action} write={write} onError={fieldError} />
     </div>
-    {(query.error || modeQuery.error) && <p role="alert" className="text-xs text-destructive">{query.error || modeQuery.error}</p>}
+    {query.error && <p role="alert" className="text-xs text-destructive">{query.error}</p>}
   </div>;
 }
 
@@ -771,7 +768,7 @@ const PROJECT_SECTIONS: { id: string; Section: ComponentType<SectionProps> }[] =
   { id: "git", Section: ({ project }) => <GitSyncSettings projectId={project.id} /> },
   { id: "manager", Section: ({ project }) => <AttentionSettings projectId={project.id} /> },
   { id: "notifications", Section: NotificationsSection },
-  { id: "session-roles", Section: ({ project, onSaved }) => <SessionRolesSettings projectId={project.id} instructions={project.sessionRoleInstructions ?? ""} onSaved={onSaved} /> },
+  { id: "session-roles", Section: ({ project }) => <SessionRolesSettings projectId={project.id} /> },
   { id: "archiving", Section: ArchivingSection },
 ];
 

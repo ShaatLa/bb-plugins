@@ -5,7 +5,7 @@ import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
-import { ACTIVE_CARD_LIMIT_MAX, FREED_SLOT_MODES, FREED_SLOT_MODE_KEY, FREED_SLOT_MODE_NAMES, OVER_LIMIT_ACTOR, SLOT_RULES, type AutoLimitKey, type AutoReason as Reason, type FreedSlotMode, type SlotRule } from "../shared/active-limit.js";
+import { ACTIVE_CARD_LIMIT_MAX, OVER_LIMIT_ACTOR, SLOT_RULES, type AutoLimitKey, type AutoReason as Reason, type SlotRule } from "../shared/active-limit.js";
 import { errorMessage } from "../shared/errors.js";
 import { useTasksQuery, useTasksRpc } from "../shell/data.js";
 import { useTasksNavigation } from "../shell/routes.js";
@@ -47,14 +47,7 @@ function useActiveLimit(projectId: string) {
     });
     return writes.current;
   };
-  const saveSlotMode = async (value: FreedSlotMode): Promise<void> => {
-    setMessage(null);
-    try {
-      await rpc.call("config.set", { projectId, key: FREED_SLOT_MODE_KEY, value });
-      await query.refresh();
-    } catch (error) { setMessage(errorMessage(error)); }
-  };
-  return { query, data, save, saveAuto, saveSlotMode, busy, message, setMessage };
+  return { query, data, save, saveAuto, busy, message, setMessage };
 }
 
 type Data = NonNullable<ReturnType<typeof useActiveLimit>["data"]>;
@@ -114,7 +107,6 @@ function AutoReason({ data }: { data: Data }) {
         <AutoPart label="Subscriptions" value={String(data.limit + slotsCut)} reason={shown?.subscriptions} />
         {slotsCut > 0 || shown?.slots ? <AutoPart label="Slots queue" value={slotsCut ? `−${slotsCut}` : "0"} reason={shown?.slots} /> : null}
       </> : null}
-      <p className="flex justify-between gap-3 border-t border-border pt-1.5 font-semibold"><span>Limit now</span><span>{data.limit ?? "Off"}</span></p>
       {shown ? <p className="text-muted-foreground">Checked at {changeTime(shown.at)}.</p> : null}
     </div>
   );
@@ -126,7 +118,7 @@ function LimitControl({ data, busy, save, saveAuto }: { data: Data; busy: boolea
   return (
     <Tabs value={enabled ? "automatic" : "manual"} activationMode="manual" onValueChange={(mode) => void saveAuto("activeCardLimitAuto", mode === "automatic" ? "on" : "off")}>
       <div className="flex items-center justify-between gap-3">
-        <span className="text-sm">Limit</span>
+        <span className="text-sm">Limit{enabled ? <span data-testid="limit-now" className="ml-1.5 font-semibold tabular-nums">{data.limit ?? "Off"}</span> : null}</span>
         <TabsList aria-label="Limit mode" className="h-8">
           <TabsTrigger value="manual" className="text-xs">Manual</TabsTrigger>
           <TabsTrigger value="automatic" className="text-xs">Automatic</TabsTrigger>
@@ -147,23 +139,6 @@ function LimitControl({ data, busy, save, saveAuto }: { data: Data; busy: boolea
         </div>
         <AutoReason data={data} />
       </TabsContent>
-    </Tabs>
-  );
-}
-
-/** Which card a freed slot goes to first, and what that order is. */
-function FreedSlot({ data, save }: { data: Data; save: (mode: FreedSlotMode) => Promise<void> }) {
-  const { freedSlotMode: mode, startCap: { cap } } = data;
-  const order = mode === "finish_first" ? "Urgent → Last step → Started → New" : "Urgent → Started (oldest first) → New";
-  return (
-    <Tabs value={mode} activationMode="manual" onValueChange={(value) => void save(value as FreedSlotMode)} className="space-y-2 border-t border-border pt-2">
-      <div className="flex items-center justify-between gap-3">
-        <span className="text-sm">Freed slot</span>
-        <TabsList aria-label="Freed slot mode" className="h-8">
-          {FREED_SLOT_MODES.map((value) => <TabsTrigger key={value} value={value} className="text-xs">{FREED_SLOT_MODE_NAMES[value]}</TabsTrigger>)}
-        </TabsList>
-      </div>
-      <p data-testid="freed-slot-hint" className="text-xs text-muted-foreground">Order: {order}.{cap === null ? "" : ` New starts stop at ${cap} started (2× limit; urgent exempt).`}</p>
     </Tabs>
   );
 }
@@ -294,7 +269,7 @@ function StuckLaunches({ projectId, data, onRefresh, onError }: { projectId: str
 
 /** The top bar's section for a project: how many cards hold a slot, who they are, and the limit itself. */
 export function ActiveLimitMenu({ projectId, labelClassName }: { projectId: string; labelClassName?: string }) {
-  const { data, save, saveAuto, saveSlotMode, busy, message, setMessage, query } = useActiveLimit(projectId);
+  const { data, save, saveAuto, busy, message, setMessage, query } = useActiveLimit(projectId);
   const navigation = useTasksNavigation();
   const [open, setOpen] = useState(false);
   if (!data) return null;
@@ -323,7 +298,7 @@ export function ActiveLimitMenu({ projectId, labelClassName }: { projectId: stri
         <Unresolved data={data} />
         <LimitControl data={data} busy={busy} save={save} saveAuto={saveAuto} />
         {data.limit !== null && !data.enablement.allowed ? <p className="text-muted-foreground">Starts through Spawn Gate are held while Spawn Gate does not support slot reservation.</p> : null}
-        <FreedSlot data={data} save={saveSlotMode} />
+        <p data-testid="freed-slot-order" className="border-t border-border pt-2 text-muted-foreground">Freed slot goes to: Urgent → Last step → Started → New.</p>
         <StuckLaunches projectId={projectId} data={data} onRefresh={() => query.refresh()} onError={setMessage} />
         {message ? <p role="alert" className="text-destructive">{message}</p> : null}
       </PopoverContent>

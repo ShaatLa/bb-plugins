@@ -191,12 +191,12 @@ function hold(f: ReturnType<typeof setup>, method: "setGitSyncConfig") {
 }
 const writes = (slot: ReturnType<typeof renderSlot>) => slot.rpcCalls.filter((call) => call.method === "setGitSyncConfig" || call.method === "config.set");
 // An immediate control once the form is clean and verified.
-async function waitForEnabled(git: ReturnType<typeof within>, name: string, role: "switch" | "combobox" = "switch") {
-  await wait(() => expect(git.getByRole(role, { name }).hasAttribute("disabled")).toBe(false));
-  return git.getByRole(role, { name });
+async function waitForEnabled(git: ReturnType<typeof within>, name: string) {
+  await wait(() => expect(git.getByRole("switch", { name }).hasAttribute("disabled")).toBe(false));
+  return git.getByRole("switch", { name });
 }
 
-it("saves switches, repository membership and rule matches at once, and tags, other repositories and rules by themselves", async () => {
+it("saves switches and repository membership at once, and tags and other repositories by themselves", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const f = setup();
   f.harness.sdk.stub("projects.list", async () => [
@@ -216,8 +216,6 @@ it("saves switches, repository membership and rule matches at once, and tags, ot
   fireEvent.click(await waitForEnabled(git, "Periodic synchronization"));
   await wait(() => expect(data.config(f.project.id).enabled).toBe(true));
   advanced(git);
-  fireEvent.click(await waitForEnabled(git, "Highlight shared files"));
-  await wait(() => expect(data.config(f.project.id).overlapEnabled).toBe(true));
   // A manual repository saves as it is added or removed.
   await saved(git);
   fireEvent.click(git.getByText("Other repositories"));
@@ -247,42 +245,11 @@ it("saves switches, repository membership and rule matches at once, and tags, ot
   fireEvent.change(checks, { target: { value: "test" } });
   fireEvent.blur(checks);
   await saved(git);
-  // A rule saves once it has a pattern; an empty row holds every save until it gets one or is removed.
-  fireEvent.click(git.getByRole("button", { name: "Add rule" }));
-  const rule1 = await wait(() => git.getByRole("textbox", { name: "Rule 1 pattern" }));
-  fireEvent.change(rule1, { target: { value: "migrations/**" } });
-  fireEvent.blur(rule1);
-  await saved(git);
-  fireEvent.click(git.getByRole("button", { name: "Add rule" }));
-  const rule2 = await wait(() => git.getByRole("textbox", { name: "Rule 2 pattern" }));
-  fireEvent.change(rule2, { target: { value: "docs/*.json" } });
-  fireEvent.click(git.getByRole("button", { name: "Add rule" }));
-  await wait(() => git.getByRole("button", { name: "Remove rule 3" }));
-  expect(git.getByTestId("git-dirty")).toBeTruthy();
-  const before = writes(slot).length;
-  fireEvent.blur(git.getByRole("textbox", { name: "Rule 2 pattern" }));
-  await tick(1000);
-  expect(writes(slot)).toHaveLength(before);
-  fireEvent.click(await wait(() => git.getByRole("button", { name: "Remove rule 3" })));
-  await saved(git);
-  const rules = [{ pattern: "migrations/**", match: "changed" }, { pattern: "docs/*.json", match: "changed" }];
   expect(data.config(f.project.id)).toMatchObject({
-    enabled: true, overlapEnabled: true, overlapRules: rules,
+    enabled: true,
     repositories: ["example/service", "example/tools"], lookbackDays: 45, requiredChecks: ["build", "test"],
   });
   expect(git.getByRole("button", { name: "Sync now" }).hasAttribute("disabled")).toBe(false);
-  // On the clean form a stored rule's match is written at once.
-  await wait(() => expect(git.getByRole("combobox", { name: "Rule 2 match" }).hasAttribute("disabled")).toBe(false));
-  fireEvent.click(git.getByRole("combobox", { name: "Rule 2 match" }));
-  fireEvent.click(await wait(() => slot.getByRole("option", { name: "Added" })));
-  await wait(() => expect(data.config(f.project.id).overlapRules).toEqual([rules[0], { pattern: "docs/*.json", match: "added" }]));
-  // Off is written at once and keeps the rules; on again shows them.
-  fireEvent.click(await waitForEnabled(git, "Highlight shared files"));
-  await wait(() => expect(data.config(f.project.id).overlapEnabled).toBe(false));
-  await wait(() => expect(git.queryByRole("list", { name: "Overlap rules" })).toBeNull());
-  fireEvent.click(await waitForEnabled(git, "Highlight shared files"));
-  await wait(() => expect((git.getByRole("textbox", { name: "Rule 1 pattern" }) as HTMLInputElement).value).toBe("migrations/**"));
-  expect(((await wait(() => git.getByRole("textbox", { name: "Rule 2 pattern" }))) as HTMLInputElement).value).toBe("docs/*.json");
 });
 
 it("never sends an invalid value, not even with a switch flipped meanwhile, and Discard restores the stored values", async () => {
@@ -345,7 +312,6 @@ it("disables the card's controls while a write is in flight and enables them aft
     git.getByRole("spinbutton", { name: "Discovery lookback (days)" }),
     git.getByRole("switch", { name: "Periodic synchronization" }),
     git.getByRole("textbox", { name: "Required GitHub checks" }),
-    git.getByRole("switch", { name: "Highlight shared files" }),
     git.getByRole("button", { name: "Sync now" }),
   ];
   const interval = git.getByRole("spinbutton", { name: "Interval (minutes)" }) as HTMLInputElement;
@@ -400,24 +366,6 @@ it("discards an edited interval when Discard is clicked next: no write, and the 
   expect(interval.value).toBe("5");
   expect(data.config(f.project.id).pollMinutes).toBe(5);
   expect(git.getByTestId("git-summary").textContent).not.toMatch(/unsaved/);
-});
-
-it("adds a blank rule row when Add rule is clicked after an edit, and writes nothing", async () => {
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-  const f = setup();
-  const data = createGitSyncStore(f.bb.storage.database());
-  data.setConfig(f.project.id, gitSyncConfigSchema.parse({ overlapEnabled: true, overlapRules: [{ pattern: "docs/**", match: "changed" }] }));
-  const slot = renderSlot(app.settingsSections[0]!, {}, { rpc: f.rpc });
-  const git = await openGit(slot);
-  advanced(git);
-  const interval = git.getByRole("spinbutton", { name: "Interval (minutes)" }) as HTMLInputElement;
-  type(interval, "9");
-  clickFrom(interval, git.getByRole("button", { name: "Add rule" }));
-  expect((git.getByRole("textbox", { name: "Rule 2 pattern" }) as HTMLInputElement).value).toBe("");
-  await tick(200);
-  expect(writes(slot)).toHaveLength(0);
-  expect(interval.value).toBe("9");
-  expect(git.getByTestId("git-dirty")).toBeTruthy();
 });
 
 it("saves an edit once focus leaves the card, also from another control it moved to first", async () => {
@@ -491,33 +439,6 @@ it("saves an edit once when a click on the card heading leaves focus on the page
   await tick(200);
   expect(writes(slot)).toHaveLength(1);
   expect(data.config(f.project.id).pollMinutes).toBe(9);
-});
-
-it("keeps focus in the card while the match menu (rendered outside it) is open, and saves both edits when Added is picked", async () => {
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-  const f = setup();
-  const data = createGitSyncStore(f.bb.storage.database());
-  data.setConfig(f.project.id, gitSyncConfigSchema.parse({ overlapEnabled: true, overlapRules: [{ pattern: "docs/**", match: "changed" }] }));
-  const slot = renderSlot(app.settingsSections[0]!, {}, { rpc: f.rpc });
-  const git = await openGit(slot);
-  advanced(git);
-  const pattern = git.getByRole("textbox", { name: "Rule 1 pattern" }) as HTMLInputElement;
-  pattern.focus();
-  type(pattern, "docs/*.md");
-  // Tab to the match selector and open it: its options render in a portal outside the card.
-  const match = git.getByRole("combobox", { name: "Rule 1 match" });
-  match.focus();
-  fireEvent.click(match);
-  const added = await wait(() => slot.getByRole("option", { name: "Added" }));
-  expect(slot.getByRole("region", { name: "Git and pull requests", hidden: true }).contains(added)).toBe(false);
-  added.focus();
-  expect(document.activeElement).toBe(added);
-  await tick(200);
-  expect(writes(slot)).toHaveLength(0);
-  fireEvent.click(added);
-  await saved(git);
-  expect(writes(slot)).toHaveLength(1);
-  expect(data.config(f.project.id).overlapRules).toEqual([{ pattern: "docs/*.md", match: "added" }]);
 });
 
 it("keeps a Discard click in Safari, where the clicked button takes no focus: no write, and the stored value shown", async () => {
@@ -737,25 +658,6 @@ it("keeps a value whose save failed and offers Retry, which writes it", async ()
   expect(interval.value).toBe("9");
 });
 
-it("never lets a deleted duplicate rule come back: the deletion saves the whole rule list at once", async () => {
-  const f = setup();
-  const data = createGitSyncStore(f.bb.storage.database());
-  const docs = { pattern: "docs/**", match: "changed" as const };
-  const src = { pattern: "src/**", match: "changed" as const };
-  data.setConfig(f.project.id, gitSyncConfigSchema.parse({ overlapEnabled: true, overlapRules: [docs, docs, src] }));
-  const slot = renderSlot(app.settingsSections[0]!, {}, { rpc: f.rpc });
-  const git = await openGit(slot);
-  advanced(git);
-  fireEvent.click(git.getByRole("button", { name: "Remove rule 2" }));
-  await waitFor(() => expect(data.config(f.project.id).overlapRules).toEqual([docs, src]));
-  await saved(git);
-  // Clean again: the match is written on the stored rows, and one docs/** rule remains.
-  fireEvent.click(await waitForEnabled(git, "Rule 2 match", "combobox"));
-  fireEvent.click(await slot.findByRole("option", { name: "Added" }));
-  await waitFor(() => expect(data.config(f.project.id).overlapRules).toEqual([docs, { pattern: "src/**", match: "added" }]));
-  await waitFor(() => expect(git.getAllByRole("textbox", { name: /^Rule \d+ pattern$/ }).map((node) => (node as HTMLInputElement).value)).toEqual(["docs/**", "src/**"]));
-});
-
 it("after a write shows a clean form the next read, including another editor's change", async () => {
   const f = setup();
   const data = createGitSyncStore(f.bb.storage.database());
@@ -855,36 +757,15 @@ it("takes the latest read when an edit is undone by hand, before any immediate c
   await waitFor(() => expect(data.config(f.project.id).repositories).toEqual(["example/service", "example/available"]));
 });
 
-it("treats a new blank rule row as a draft: nothing saves until it has a pattern, and Discard removes it", async () => {
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-  const f = setup();
-  const data = createGitSyncStore(f.bb.storage.database());
-  data.setConfig(f.project.id, gitSyncConfigSchema.parse({ overlapEnabled: true, overlapRules: [{ pattern: "docs/**", match: "changed" }] }));
-  const slot = renderSlot(app.settingsSections[0]!, {}, { rpc: f.rpc });
-  const git = await openGit(slot);
-  advanced(git);
-  fireEvent.click(git.getByRole("button", { name: "Add rule" }));
-  expect(git.getByTestId("git-dirty")).toBeTruthy();
-  fireEvent.click(git.getByRole("switch", { name: "Periodic synchronization" }));
-  await tick(300);
-  expect(writes(slot)).toHaveLength(0);
-  fireEvent.click(git.getByRole("button", { name: "Discard" }));
-  expect(git.queryByRole("textbox", { name: "Rule 2 pattern" })).toBeNull();
-  expect(git.getByRole("switch", { name: "Periodic synchronization" }).getAttribute("aria-checked")).toBe("false");
-  expect(data.config(f.project.id).enabled).toBe(false);
-});
-
-it("refuses a repository switch or rule match built on outdated settings, shows Reload, and leaves the other write stored", async () => {
+it("refuses a repository switch built on outdated settings, shows Reload, and leaves the other write stored", async () => {
   const f = setup();
   f.harness.sdk.stub("projects.list", async () => [
     { id: "proj_service", gitRemoteUrl: "https://github.com/example/service.git" },
     { id: "proj_other", gitRemoteUrl: "git@github.com:example/available.git" },
   ]);
   const data = createGitSyncStore(f.bb.storage.database());
-  data.setConfig(f.project.id, gitSyncConfigSchema.parse({ overlapEnabled: true, overlapRules: [{ pattern: "docs/**", match: "changed" }] }));
   const slot = renderSlot(app.settingsSections[0]!, {}, { rpc: f.rpc });
   const git = await openGit(slot);
-  advanced(git);
   // Another page, loaded from the same snapshot, writes first; this page has not read it yet.
   await f.harness.callRpc("config.set", { projectId: f.project.id, key: "git.repositories", value: ["example/service"], expected: [] });
   fireEvent.click(await waitForEnabled(git, "example/available"));
@@ -897,12 +778,6 @@ it("refuses a repository switch or rule match built on outdated settings, shows 
   fireEvent.click(await waitForEnabled(git, "example/available"));
   await waitFor(() => expect(data.config(f.project.id).repositories).toEqual(["example/service", "example/available"]));
   await saved(git);
-  // A rule match written over an outdated rule list is refused the same way.
-  await f.harness.callRpc("config.set", { projectId: f.project.id, key: "git.overlapRules", value: [{ pattern: "src/**", match: "changed" }] });
-  fireEvent.click(await waitForEnabled(git, "Rule 1 match", "combobox"));
-  fireEvent.click(await slot.findByRole("option", { name: "Added" }));
-  await git.findByTestId("git-conflict");
-  expect(data.config(f.project.id).overlapRules).toEqual([{ pattern: "src/**", match: "changed" }]);
   // `expected` is only for git.* keys.
   await expect(f.harness.callRpc("config.set", { projectId: f.project.id, key: "autoArchiveAfterDays", value: "7", expected: "off" })).rejects.toThrow(/git\.\* keys only/);
 });
@@ -935,111 +810,12 @@ it("sends Discard through Reload while a conflict stands, and clears the conflic
   expect(data.config(f.project.id).pollMinutes).toBe(5);
 });
 
-it("keeps the shared-file switch derived from the rules when overlapEnabled is absent", async () => {
-  const f = setup();
-  const data = createGitSyncStore(f.bb.storage.database());
-  const rules = [{ pattern: "migrations/**", match: "changed" as const }];
-  // Saved before the key existed: rules mean on, no rules mean off, and neither shows unsaved changes.
-  data.setConfig(f.project.id, gitSyncConfigSchema.parse({ overlapRules: rules }));
-  expect(data.config(f.project.id).overlapEnabled).toBeUndefined();
-  const withRules = await openGit(renderSlot(app.settingsSections[0]!, {}, { rpc: f.rpc }));
-  advanced(withRules);
-  await waitFor(() => expect(withRules.getByRole("switch", { name: "Highlight shared files" }).getAttribute("aria-checked")).toBe("true"));
-  expect((withRules.getByRole("textbox", { name: "Rule 1 pattern" }) as HTMLInputElement).value).toBe("migrations/**");
-  expect(withRules.getByTestId("git-summary").textContent).not.toMatch(/unsaved/);
-  // An autosave that keeps the rules leaves the key absent.
-  fireEvent.change(withRules.getByRole("textbox", { name: "Rule 1 pattern" }), { target: { value: "migrations/*.sql" } });
-  fireEvent.blur(withRules.getByRole("textbox", { name: "Rule 1 pattern" }));
-  await saved(withRules);
-  expect(data.config(f.project.id)).toMatchObject({ overlapRules: [{ pattern: "migrations/*.sql", match: "changed" }] });
-  expect(data.config(f.project.id).overlapEnabled).toBeUndefined();
-  cleanup();
-  data.setConfig(f.project.id, gitSyncConfigSchema.parse({}));
-  const empty = await openGit(renderSlot(app.settingsSections[0]!, {}, { rpc: f.rpc }));
-  advanced(empty);
-  expect(empty.getByRole("switch", { name: "Highlight shared files" }).getAttribute("aria-checked")).toBe("false");
-  expect(empty.getByTestId("git-summary").textContent).not.toMatch(/unsaved/);
-  // An explicit "off" keeps its rules and shows off; turning it on writes on at once.
-  cleanup();
-  data.setConfig(f.project.id, gitSyncConfigSchema.parse({ overlapRules: rules, overlapEnabled: false }));
-  const off = await openGit(renderSlot(app.settingsSections[0]!, {}, { rpc: f.rpc }));
-  advanced(off);
-  await waitFor(() => expect(off.getByRole("switch", { name: "Highlight shared files" }).getAttribute("aria-checked")).toBe("false"));
-  fireEvent.click(off.getByRole("switch", { name: "Highlight shared files" }));
-  await waitFor(() => expect(data.config(f.project.id).overlapEnabled).toBe(true));
-  await waitFor(() => expect((off.getByRole("textbox", { name: "Rule 1 pattern" }) as HTMLInputElement).value).toBe("migrations/**"));
-});
-
-it("writes the shared-file switch only once the owner touches it and keeps an explicit off winning", async () => {
-  const f = setup();
-  const data = createGitSyncStore(f.bb.storage.database());
-  const rules = [{ pattern: "docs/**", match: "changed" as const }];
-  const effective = async () => (await f.harness.callRpc("config.get", { projectId: f.project.id, key: "git.overlapEnabled" }) as { values: Record<string, unknown> }).values["git.overlapEnabled"];
-  const setRules = () => f.harness.callRpc("config.set", { projectId: f.project.id, key: "git.overlapRules", value: rules });
-  // A legacy project: an unrelated save leaves the key absent, so an older rules-only write still applies.
-  data.setConfig(f.project.id, gitSyncConfigSchema.parse({}));
-  const slot = renderSlot(app.settingsSections[0]!, {}, { rpc: f.rpc });
-  const git = await openGit(slot);
-  fireEvent.change(git.getByRole("spinbutton", { name: "Interval (minutes)" }), { target: { value: "9" } });
-  fireEvent.blur(git.getByRole("spinbutton", { name: "Interval (minutes)" }));
-  await waitFor(() => expect(data.config(f.project.id).pollMinutes).toBe(9));
-  expect(data.config(f.project.id).overlapEnabled).toBeUndefined();
-  await setRules();
-  expect(await effective()).toBe(true);
-  expect(data.config(f.project.id).overlapEnabled).toBeUndefined();
-  cleanup();
-  // The owner turning the switch off writes an explicit false at once that later rules-only writes do not override.
-  const owner = await openGit(renderSlot(app.settingsSections[0]!, {}, { rpc: f.rpc }));
-  advanced(owner);
-  const control = owner.getByRole("switch", { name: "Highlight shared files" });
-  await waitFor(() => expect(control.getAttribute("aria-checked")).toBe("true"));
-  fireEvent.click(control);
-  await waitFor(() => expect(data.config(f.project.id).overlapEnabled).toBe(false));
-  await setRules();
-  expect(await effective()).toBe(false);
-  expect(data.config(f.project.id).overlapRules).toEqual(rules);
-});
-
-it("writes an explicit switch value only when it differs from what the saved rules imply", async () => {
-  const f = setup();
-  const data = createGitSyncStore(f.bb.storage.database());
-  // Legacy with rules: deleting every rule while the switch shows on stores an explicit on.
-  data.setConfig(f.project.id, gitSyncConfigSchema.parse({ overlapRules: [{ pattern: "docs/**", match: "changed" }] }));
-  const git = await openGit(renderSlot(app.settingsSections[0]!, {}, { rpc: f.rpc }));
-  advanced(git);
-  await waitFor(() => expect(git.getByRole("switch", { name: "Highlight shared files" }).getAttribute("aria-checked")).toBe("true"));
-  fireEvent.click(git.getByRole("button", { name: "Remove rule 1" }));
-  await waitFor(() => expect(data.config(f.project.id)).toMatchObject({ overlapEnabled: true, overlapRules: [] }));
-  await saved(git);
-});
-
 it("shows Unavailable in the Git card when the configuration cannot be loaded", async () => {
   const f = setup();
   f.rpc.getGitSyncConfig = async () => { throw new Error("Configuration unavailable"); };
   const slot = renderSlot(app.settingsSections[0]!, {}, { rpc: f.rpc });
   await waitFor(() => expect(slot.getByTestId("git-summary").textContent).toBe("Unavailable"));
   expect(within(slot.getByRole("region", { name: "Git and pull requests" })).getByRole("switch", { name: "Periodic synchronization" }).hasAttribute("disabled")).toBe(true);
-});
-
-it("reconciles the Git form with the stored values after a save, so a trimmed pattern is not unsaved", async () => {
-  const f = setup();
-  const data = createGitSyncStore(f.bb.storage.database());
-  data.setConfig(f.project.id, gitSyncConfigSchema.parse({ overlapEnabled: true, overlapRules: [{ pattern: "docs/**", match: "changed" }] }));
-  const slot = renderSlot(app.settingsSections[0]!, {}, { rpc: f.rpc });
-  const git = await openGit(slot);
-  advanced(git);
-  const pattern = git.getByRole("textbox", { name: "Rule 1 pattern" }) as HTMLInputElement;
-  await waitFor(() => expect(pattern.value).toBe("docs/**"));
-  fireEvent.change(pattern, { target: { value: "docs/** " } });
-  expect(git.getByTestId("git-summary").textContent).toBe("Sync off · 0 repositories");
-  fireEvent.change(pattern, { target: { value: "docs/**  " } });
-  fireEvent.change(git.getByRole("spinbutton", { name: "Interval (minutes)" }), { target: { value: "9" } });
-  fireEvent.blur(git.getByRole("spinbutton", { name: "Interval (minutes)" }));
-  await waitFor(() => expect(data.config(f.project.id).overlapRules).toEqual([{ pattern: "docs/**", match: "changed" }]));
-  await saved(git);
-  await waitFor(() => expect((git.getByRole("textbox", { name: "Rule 1 pattern" }) as HTMLInputElement).value).toBe("docs/**"));
-  expect(git.getByRole("button", { name: "Sync now" }).hasAttribute("disabled")).toBe(false);
-  expect(git.getByTestId("git-summary").textContent).toBe("Sync off · 0 repositories");
 });
 
 it.each(["main", "side"])(

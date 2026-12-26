@@ -57,38 +57,24 @@ const owner = (f: Awaited<ReturnType<typeof setup>>, taskId: string, threadId: s
 };
 
 describe("session roles", () => {
-  it("shows role guidance on human reads, leaves JSON alone, and refreshes it after a project note changes", async () => {
+  it("shows role guidance on human reads, leaves JSON alone, and repeats it on request", async () => {
     const f = await setup();
     try {
       const threadId = "thr_example";
       const show = (key = "EXA-1", ...options: string[]) =>
         f.harness.runCli(["show", key, "--brief", ...options], { threadId });
-      const first = "Check your roles after a start.";
-      await f.call("updateProject", { projectId: f.projectId, sessionRoleInstructions: first });
+      const full = "Check your role with bb work-board preflight EXA-1";
       await f.ok("attach", "EXA-1", "--thread", threadId);
       const machine = (await show("EXA-1", "--json")).stdout;
       expect(machine).not.toContain("Your role on");
-      expect(machine).not.toContain(first);
       vi.stubEnv("BB_THREAD_ID", "thr_other");
-      expect((await show()).stdout).toContain(first);
+      expect((await show()).stdout).toContain(full);
       expect((await show()).stdout).toContain("Your role on EXA-1: No role assigned");
-      expect((await show()).stdout).not.toContain(first);
-      expect((await show("EXA-1", "--role-guidance")).stdout).toContain(first);
+      expect((await show()).stdout).not.toContain(full);
+      expect((await show("EXA-1", "--role-guidance")).stdout).toContain(full);
       expect((await show("EXA-2")).stdout).toContain("Your role on EXA-2: Not attached");
       expect(await f.ok("threads", "EXA-1")).toContain("1 live session needs a role");
       expect(f.roles("EXA-1")).toEqual([{ thread_id: threadId, role: null }]);
-      const second = "Check your roles before closing.";
-      await f.call("updateProject", { projectId: f.projectId, sessionRoleInstructions: second });
-      expect((await show()).stdout).toContain(second);
-      expect(await f.ok("config", "get", "sessionRoleInstructions", "--project", "EXA")).toContain(second);
-      expect((await f.call("config.get", { projectId: f.projectId })).values).not.toHaveProperty("sessionRoleInstructions");
-      expect((await f.cli("config", "set", "sessionRoleInstructions", first, "--project", "EXA")).exitCode).not.toBe(0);
-      await expect(f.call("updateProject", { projectId: f.projectId, sessionRoleInstructions: "я".repeat(501) })).rejects.toThrow();
-      expect((await show("EXA-1", "--role-guidance")).stdout).toContain(second);
-      await expect(f.call("updateProject", { projectId: f.projectId, sessionRoleInstructions: "-----BEGIN PRIVATE KEY-----" })).rejects.toThrow();
-      expect((await show("EXA-1", "--role-guidance")).stdout).toContain(second);
-      await f.call("updateProject", { projectId: f.projectId, sessionRoleInstructions: "   " });
-      expect((await f.call("config.get", { projectId: f.projectId, key: "sessionRoleInstructions" })).values).toEqual({ sessionRoleInstructions: null });
     } finally { vi.unstubAllEnvs(); await f.harness.dispose(); }
   });
 

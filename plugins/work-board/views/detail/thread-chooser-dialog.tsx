@@ -131,7 +131,7 @@ export function ThreadChooserDialog(props: { onClose: () => void } & (
   const matching = threads.filter((thread) => selectable(thread) && thread.id !== managerId && matches(thread));
   const rows = [...(pinned ? [pinned] : []), ...matching, ...(idMatch && !matching.some(({ id }) => id === idMatch.id) && idMatch.id !== pinned?.id ? [idMatch] : [])];
   const text = props.kind === "manager"
-    ? { title: "Choose the manager thread", description: "Stale-status notices go to the manager thread." }
+    ? { title: "Choose the manager thread", description: "Stopped-lead notices go to the manager thread." }
     : props.kind === "queue"
       ? { title: "Add to a work queue", description: "The card waits in this thread's queue behind its current card. Nothing is sent or started." }
       : MODES[mode];

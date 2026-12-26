@@ -1,5 +1,4 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { FREED_SLOT_MODES, FREED_SLOT_MODE_KEY, type FreedSlotMode } from "../shared/active-limit";
 import { queueMode } from "./store";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
@@ -39,17 +38,4 @@ export function setAutoDispatch(db: Database, projectId: string, value: unknown)
   if (typeof value !== "boolean") throw new Error(`${AUTO_DISPATCH_KEY} must be true or false`);
   setQueueDispatchMode(db, projectId, value ? "auto" : "remind");
   return value;
-}
-
-/** Which waiting card a freed slot goes to first (no row: `finish_first`). Local to this installed tracker. */
-export const freedSlotMode = (db: Database, projectId: string): FreedSlotMode =>
-  db.prepare<[string], { mode: string }>("SELECT mode FROM project_slot_order_modes WHERE project_id=?").get(projectId)?.mode === "start_more" ? "start_more" : "finish_first";
-
-export function setFreedSlotMode(db: Database, projectId: string, value: unknown): FreedSlotMode {
-  const mode = FREED_SLOT_MODES.find((entry) => entry === value);
-  if (!mode) throw new Error(`${FREED_SLOT_MODE_KEY} must be ${FREED_SLOT_MODES.join(" or ")}`);
-  db.prepare<[string, string, string]>(
-    "INSERT INTO project_slot_order_modes(project_id, mode, changed_at) VALUES (?,?,?) ON CONFLICT(project_id) DO UPDATE SET mode=excluded.mode, changed_at=excluded.changed_at",
-  ).run(projectId, mode, new Date().toISOString());
-  return mode;
 }

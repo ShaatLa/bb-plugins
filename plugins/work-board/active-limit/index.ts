@@ -3,7 +3,7 @@ import type { TasksApiStore } from "../api";
 import { publishProjectsChanged, publishTasksChanged } from "../api";
 import { refusePluginWrite } from "../config/manager-settings";
 import { sweepStartQueues } from "../queue/start-queue";
-import { autoDispatchEnabled, freedSlotMode } from "../queue/auto-settings";
+import { autoDispatchEnabled } from "../queue/auto-settings";
 import { dispatchProject, sweepReturns } from "../queue/auto-dispatch";
 import { pruneReturns } from "../pause/returners";
 import { PolicyReadError, resolveMode } from "../schedule/policy";
@@ -148,7 +148,6 @@ export function activeLimitHandlers(bb: BbPluginApi, store: TasksApiStore) {
         enablement: allowed,
         gateAttempts: listUnresolvedGateAttempts(db, projectId).map((attempt) => ({ attemptId: attempt.attemptId, reservationId: attempt.reservationId, taskId: attempt.taskId, key: attempt.taskKey, state: attempt.state as "reserved" | "unknown" | "attachment_pending", slot: attempt.slot, threadId: attempt.threadId, pendingReason: attempt.pendingReason, createdAt: attempt.createdAt })),
         auto: autoLimitView(db, projectId),
-        freedSlotMode: freedSlotMode(db, projectId),
         startCap: { started: capped.started.size, cap: capped.cap, datePaused: capped.datePaused },
       };
     },

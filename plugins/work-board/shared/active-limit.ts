@@ -11,11 +11,6 @@ export const OVER_LIMIT_ACTOR = "owner-app route (caller unverified)";
 export const ACTIVE_CARD_LIMIT_MAX = 100;
 export const activeCardLimitSchema = z.number().int().min(1).max(ACTIVE_CARD_LIMIT_MAX).nullable();
 
-/** The order in which a freed slot goes to the cards waiting for one; a project setting, `finish_first` by default. */
-export const FREED_SLOT_MODES = ["finish_first", "start_more"] as const;
-export type FreedSlotMode = (typeof FREED_SLOT_MODES)[number];
-export const FREED_SLOT_MODE_KEY = "freedSlotMode";
-export const FREED_SLOT_MODE_NAMES: Record<FreedSlotMode, string> = { finish_first: "Finish first", start_more: "Start more" };
 /** The rule a card got its slot by; an audit cause starts with it and the menu shows it as a tag. */
 export const SLOT_RULES = ["Urgent", "Last step", "Started", "New"] as const;
 export type SlotRule = (typeof SLOT_RULES)[number];
@@ -63,7 +58,6 @@ export const activeLimitMethods = {
       enablement: z.object({ allowed: z.boolean(), reason: z.string().optional() }).strict(),
       gateAttempts: z.array(unresolvedAttemptSchema),
       auto: autoLimitViewSchema,
-      freedSlotMode: z.enum(FREED_SLOT_MODES),
       /** Started, unfinished cards against their cap (null with the limit off); `datePaused` wait only for a date and are not counted. */
       startCap: z.object({ started: z.number().int().min(0), cap: z.number().int().min(0).nullable(), datePaused: z.number().int().min(0) }).strict(),
     }).strict(),

@@ -2,7 +2,7 @@ import { expect, it } from "vitest";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { createStore } from "../api";
 import { capacityWait, syncCapacityWaits } from "./capacity-wait";
-import { goLive, setup } from "./fixtures";
+import { setup } from "./fixtures";
 
 it("recognizes only queued concurrency-limit waits", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
@@ -15,14 +15,11 @@ it("recognizes only queued concurrency-limit waits", async () => {
   } finally { await harness.dispose(); }
 });
 
-it("clears and reopens the ledger occurrence without recording work", async () => {
+it("clears and brings back the stale mark without recording work", async () => {
   const f = setup();
   try {
-    await goLive(f);
     const task = f.card("Task");
     const link = f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: "thr_worker", title: "Worker", presetName: "Agent", liveStatus: "idle" });
-    const occurrence = f.occurrences().find(o => o.signal === "no_active_thread");
-    expect(occurrence).toBeDefined();
     expect(f.store.tasks.staleStatusFlags([task.id]).get(task.id)).toContain("no_active_thread");
     let waiting = true;
     f.harness.sdk.stub("threads.list", async () => [makeThreadResponse({ id: "thr_worker", status: "idle", queuedWork: waiting ? "waiting" : "none" } as never)] as never);
@@ -31,12 +28,10 @@ it("clears and reopens the ledger occurrence without recording work", async () =
     await syncCapacityWaits(f.bb, f.store.tasks);
     expect(f.store.tasks.getTaskThread(link.id)?.liveStatus).toBe("starting");
     expect(f.store.tasks.staleStatusFlags([task.id]).get(task.id) ?? []).not.toContain("no_active_thread");
-    expect(f.occurrences(true).find(o => o.id === occurrence.id).cleared_at).not.toBeNull();
     expect(f.db.prepare("SELECT last_working_at FROM task_threads WHERE id=?").get(link.id)).toEqual(before);
     waiting = false;
     await syncCapacityWaits(f.bb, f.store.tasks);
     expect(f.store.tasks.staleStatusFlags([task.id]).get(task.id)).toContain("no_active_thread");
-    expect(f.occurrences().some(o => o.signal === "no_active_thread")).toBe(true);
     f.harness.sdk.stub("threads.list", async () => { throw new Error("offline"); });
     await syncCapacityWaits(f.bb, f.store.tasks);
     expect(f.store.tasks.getTaskThread(link.id)?.liveStatus).toBe("idle");

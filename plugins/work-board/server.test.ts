@@ -1,5 +1,5 @@
 import { legacyBoard } from "./db/legacy-schedule-fixture";
-import { navigationBadgeCounts } from "./api/badge";
+import { navigationBadgeCount } from "./api/badge";
 import { attachNamedTaskThread } from "./lifecycle/discovery";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { describe, expect, it, vi } from "vitest";
@@ -35,7 +35,7 @@ describe("Tasks plugin scaffold", () => {
         expect(replacement.harness.registrations.services.map(entry => entry.name)).not.toContain("checks-due");
         expect(replacement.harness.registrations.rpcMethods).not.toContain("getChecksStatus");
         expect(replacement.harness.registrations.agentTools.map(entry => entry.name)).not.toContain("work_board_pr_contributor_add");
-        expect(Object.keys(replacement.harness.registrations.settingsDescriptors ?? {})).toEqual(["startScreen", "openThreadsIn", "badgeOpen", "badgeWaitingOnOwner", "badgeInReview", "badgeFailedThread"]);
+        expect(Object.keys(replacement.harness.registrations.settingsDescriptors ?? {})).toEqual(["startScreen", "openThreadsIn", "badgeWaitingOnOwner"]);
         const projects = await replacement.harness.callRpc("listProjects", {});
         expect(projects).toMatchObject({ projects: expect.arrayContaining([
           expect.objectContaining({ id: legacy.id, autoArchiveAfterDays: "off" }),
@@ -57,7 +57,6 @@ describe("Tasks plugin scaffold", () => {
     try {
       const f = legacyBoard(bb.storage.database());
       const store = createStore(bb);
-      expect(navigationBadgeCounts(bb, ["open"]).count).toBe(3);
       const thread = makeThreadResponse({ id: "thr_discovered", title: "Review EXA-2", projectId: "proj_example", status: "active" });
       attachNamedTaskThread(bb, store, thread);
       expect(store.tasks.listTaskThreads(f.pending).map(link => link.threadId)).toContain(thread.id);

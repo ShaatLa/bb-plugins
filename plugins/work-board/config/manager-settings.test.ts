@@ -70,9 +70,7 @@ const ROWS: { name: string; key: string; value: unknown; other: unknown; after?:
   { name: "strictPlanning off", key: "strictPlanning", value: "off", other: "on", before: (f) => f.rpc("updateProject", { projectId: f.id, strictPlanning: "on" }) },
   { name: "autoPause on", key: "autoPause", value: "on", other: "off" },
   { name: "queueMode", key: "queueMode", value: "off", other: "on" },
-  { name: "attentionMode", key: "attentionMode", value: "live", other: "off", before: async (f) => { f.db.prepare("UPDATE projects SET linked_bb_project_id=? WHERE id=?").run(BB_PROJECT, f.id); } },
   { name: "manager", key: "manager", value: "thr_next", other: "thr_else" },
-  { name: "sessionRoleInstructions", key: "sessionRoleInstructions", value: "Keep the report short", other: "Something else" },
   { name: "oracleMode", key: "oracleMode", value: "autonomous", other: "test" },
   { name: "oracleThread", key: "oracleThread", value: "thr_oracle", other: null },
   { name: "oracleSessionType", key: "oracleSessionType", value: "card", other: "permanent" },
@@ -177,7 +175,6 @@ it("refuses a plugin caller's closed write on every owner route and takes it on 
     ["updateProject", { planning: "required" }, "planning", "required"],
     ["updateProject", { maxPlanIterations: 7 }, "maxPlanIterations", 7],
     ["updateProject", { planExemptionPolicy: "manager" }, "planExemptionPolicy", "manager"],
-    ["updateProject", { sessionRoleInstructions: "Keep the report short" }, "sessionRoleInstructions", "Keep the report short"],
     ["updateProject", { planFreeze: "off" }, "planFreeze", "off"],
     ["updateProject", { strictPlanning: "off" }, "strictPlanning", "off"],
     ["updateActiveCardLimit", { limit: 3, expectedRevision: 0 }, "activeCardLimit", 3],
@@ -186,7 +183,6 @@ it("refuses a plugin caller's closed write on every owner route and takes it on 
     ["updateActiveCardAuto", { key: "activeCardLimitMax", value: 4 }, "activeCardLimitMax", 4],
     ["updatePauseMode", { mode: "on" }, "autoPause", "on"],
     ["updateQueueMode", { mode: "off" }, "queueMode", "off"],
-    ["updateAttentionMode", { mode: "live" }, "attentionMode", "live"],
     ["updateOracleMode", { mode: "autonomous" }, "oracleMode", "autonomous"],
     ["updateOracleBinding", { bbProjectId: BB_PROJECT, threadId: "thr_oracle" }, "oracleThread", "thr_oracle"],
     ["updateOracleCardSetting", { key: "sessionType", value: "card" }, "oracleSessionType", "card"],
@@ -206,8 +202,6 @@ it("refuses a plugin caller's closed write on every owner route and takes it on 
 
   for (const [, , key, value] of writes) {
     const expected = key === "activeCardLimit" ? 0 : undefined;
-    // Linked only here: with a linked bb project the limit writer above would read the Spawn Gate policy.
-    if (key === "attentionMode") f.db.prepare("UPDATE projects SET linked_bb_project_id=? WHERE id=?").run(BB_PROJECT, f.id);
     await f.set(key, value, await f.grant(key, value, expected), expected === undefined ? {} : { expected }, PLUGIN_CALLER);
     expect(await f.get(key), key).toEqual(value);
   }
@@ -273,7 +267,7 @@ it("refuses an expired authorization, a change made meanwhile and a manager who 
 
 it("validates values with one validator and keeps the authorization when the write fails", async () => {
   const f = await fixture();
-  for (const [key, value] of [["maxPlanIterations", 0], ["maxPlanIterations", "5"], ["planning", "always"], ["manager", "example"], ["activeCardLimit", 101], ["statusRequiresApprovedPlan.done", "yes"], ["sessionRoleInstructions", "я".repeat(501)], ["sessionRoleInstructions", "-----BEGIN PRIVATE KEY-----"], ["ownerLanguage", "ru"], ["autoPause", "ab"]] as const) {
+  for (const [key, value] of [["maxPlanIterations", 0], ["maxPlanIterations", "5"], ["planning", "always"], ["manager", "example"], ["activeCardLimit", 101], ["statusRequiresApprovedPlan.done", "yes"], ["ownerLanguage", "ru"], ["autoPause", "ab"]] as const) {
     const refused = await f.tool({ key, value, ...(key === "activeCardLimit" ? { expected: 0 } : {}) });
     expect(refused.ref, key).toBeUndefined();
   }

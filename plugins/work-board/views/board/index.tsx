@@ -159,7 +159,7 @@ interface TaskCardProps {
   onExpandedChange?: (taskId: string, expanded: boolean) => void;
   prSummary?: PrSummary;
   statusLabel?: (status: TaskStatus) => string;
-  questionKinds?: ReadonlyMap<string, { decisions: number; checks: number; planApproval?: boolean }>;
+  questionKinds?: ReadonlyMap<string, { decisions: number; checks: number }>;
   subtasks?: readonly Task[];
   /** The sub-tasks are cards of their own (the board shows a day): they are counted here, not nested. */
   separateSubtasks?: boolean;
@@ -248,9 +248,9 @@ const TaskCard = memo(function TaskCard({
   // The card's own questions are its state; the counter on the right is for its sub-tasks only.
   const childKinds = questionKinds && subtasks.reduce((total, item) => {
     const kinds = questionKinds.get(item.id);
-    return { decisions: total.decisions + (kinds?.decisions ?? 0), checks: total.checks + (kinds?.checks ?? 0), approvals: total.approvals + (kinds?.planApproval ? 1 : 0) };
-  }, { decisions: 0, checks: 0, approvals: 0 });
-  const childCounter = <QuestionCount kinds={childKinds} approvals={childKinds?.approvals} count={childQuestions} title={`${childQuestions} in sub-tasks`} />;
+    return { decisions: total.decisions + (kinds?.decisions ?? 0), checks: total.checks + (kinds?.checks ?? 0) };
+  }, { decisions: 0, checks: 0 });
+  const childCounter = <QuestionCount kinds={childKinds} count={childQuestions} title={`${childQuestions} in sub-tasks`} />;
   const visibleSubtasks = expanded
     ? [...nested]
         .filter(
@@ -271,7 +271,6 @@ const TaskCard = memo(function TaskCard({
   const isWaitingOnOwner = waitingOnOwner(task, questionCounts?.get(task.id) ?? 0);
   const cardView = useCardState({
     unanswered: isWaitingOnOwner ? questionCounts?.get(task.id) : 0,
-    approvals: questionKinds?.get(task.id)?.planApproval ? 1 : 0,
     activity: meta.activity,
     health: meta.threadHealth,
     report: meta.report,
@@ -403,7 +402,7 @@ const TaskCard = memo(function TaskCard({
                   </span>
                   <span className="block break-words">{child.title}</span>
                 </span>
-                <QuestionCount kinds={questionKinds?.get(child.id)} approvals={questionKinds?.get(child.id)?.planApproval ? 1 : 0} count={questionCounts?.get(child.id)} />
+                <QuestionCount kinds={questionKinds?.get(child.id)} count={questionCounts?.get(child.id)} />
               </button>
             </div>
           ))}

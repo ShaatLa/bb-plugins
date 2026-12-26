@@ -5,7 +5,7 @@ import { computeOccupancy, type Occupancy, type WorkFacts } from "../active-limi
 import { getLimit } from "../active-limit/store";
 import { cardStates, lastStepOf } from "../active-limit/started";
 import { autoCardBlock, unassignedCandidateSkip, unassignedHeadHold } from "../queue/auto-eligibility";
-import { autoDispatchEnabled, freedSlotMode } from "../queue/auto-settings";
+import { autoDispatchEnabled } from "../queue/auto-settings";
 import { currentStay, rowOf, START_QUEUE } from "../queue/store";
 import { getStartByLaunchId } from "../schedule/store";
 
@@ -55,7 +55,7 @@ export type ReturnKind = "pending resume" | "expired pause" | "cleared signal";
 /** A card in line for a freed slot: a return, or (`urgent start`) a queued urgent card that automatic dispatch can start. */
 export interface Returner<Kind extends string = ReturnKind | "urgent start"> { taskId: string; key: string; kind: Kind; readyAt: string }
 export interface ReturnQueue {
-  /** Every card that needs a new slot, in the order of the line: urgent, then by the project's mode, then first come first. */
+  /** Every card that needs a new slot, in the order of the line: urgent, then last step, then started, then new, then first come first. */
   waiting: Returner[];
   /** The waiting cards that fit the free slots, in the same order: those slots are theirs before any new automatic start. */
   claimed: Returner[];
@@ -69,7 +69,7 @@ export interface ReturnQueue {
   classOf(taskId: string): number;
 }
 
-/** The classes of the line. "Start more" has no last step of its own: every return is `STARTED`. */
+/** The classes of the line. */
 const URGENT = 0, LAST_STEP = 1, STARTED = 2, NEW = 3;
 
 // --- The urgent place ---
@@ -95,11 +95,11 @@ export function boosted(db: Database, projectId: string, taskId: string, ignoreL
   return !hold || (hold.kind === "launching" && ignoreLaunchId !== undefined && hold.launchId === ignoreLaunchId);
 }
 
-/** The order queued cards are dispatched and named in: urgent first, then in "Finish first" started before new, then the given (rank) order. Stored ranks do not change. */
+/** The order queued cards are dispatched and named in: urgent first, then started before new, then the given (rank) order. Stored ranks do not change. */
 export function dispatchOrder<T>(db: Database, projectId: string, cards: readonly T[], idOf: (card: T) => string): T[] {
   if (cards.length < 2) return [...cards];
-  const states = freedSlotMode(db, projectId) === "finish_first" ? cardStates(db, projectId) : null;
-  const weight = new Map(cards.map((card) => [card, boosted(db, projectId, idOf(card)) ? URGENT : states && !states.get(idOf(card))?.started ? STARTED : LAST_STEP]));
+  const states = cardStates(db, projectId);
+  const weight = new Map(cards.map((card) => [card, boosted(db, projectId, idOf(card)) ? URGENT : states.get(idOf(card))?.started ? STARTED : NEW]));
   return [...cards].sort((a, b) => weight.get(a)! - weight.get(b)!);
 }
 
@@ -158,7 +158,6 @@ export function returnQueue(db: Database, projectId: string, facts?: WorkFacts, 
      WHERE t.project_id=? AND t.archived_at IS NULL AND t.type<>'epic' AND NOT ${isClosedIn("t")} AND x.applied=1 AND x.signal<>'held'`).all(projectId);
   const byTask = new Map<string, PauseSeen[]>();
   for (const row of rows) byTask.set(row.task_id, [...(byTask.get(row.task_id) ?? []), row]);
-  const finishFirst = freedSlotMode(db, projectId) === "finish_first";
   // Read once for the whole line: its cost does not grow with the number of cards in it.
   let cards: Map<string, { priority: string; status: string }> | undefined;
   let lastStep: ((status: string) => boolean) | undefined;
@@ -167,7 +166,7 @@ export function returnQueue(db: Database, projectId: string, facts?: WorkFacts, 
     const card = cards.get(taskId);
     if (card?.priority === "urgent" && boosted(db, projectId, taskId, options.ignoreLaunchId)) return URGENT;
     if (!card || !byTask.has(taskId)) return NEW;
-    lastStep ??= finishFirst ? lastStepOf(db, projectId) : () => false;
+    lastStep ??= lastStepOf(db, projectId);
     return lastStep(card.status) ? LAST_STEP : STARTED;
   };
   const starts = urgentStarts(db, projectId, options.ignoreLaunchId, nowMs);

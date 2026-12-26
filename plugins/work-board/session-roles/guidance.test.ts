@@ -10,7 +10,7 @@ const link: TaskThread = {
 const input = {
   projectId: "01J00000000000000000000003", taskId: link.taskId, key: "EXA-1", caller, link,
   retired: false, hasLead: true, manager: false, roles: [{ key: "lead", label: "Lead" }, { key: "reader", label: "Reader" }],
-  availability: "live" as const, instructions: "Check after each start.",
+  availability: "live" as const,
 };
 
 describe("card role guidance", () => {
@@ -29,20 +29,21 @@ describe("card role guidance", () => {
     expect(read({ ...input, link: { ...link, role: "executor" } })).toContain("executor, removed");
   });
 
+  const full = "Check your role with bb work-board preflight EXA-1";
   it("reprints on changes, explicit reads, expiry and eviction without caching the role line", () => {
     let now = 0;
     const read = createRoleGuidance(1, 100, () => now);
-    expect(read(input)).toContain(input.instructions);
+    expect(read(input)).toContain(full);
     expect(read(input)).toBe("Your role on EXA-1: No role assigned");
     expect(read({ ...input, availability: "unknown" })).toBe("Your role on EXA-1: No role · availability unknown");
     expect(read(input)).toBe("Your role on EXA-1: No role assigned");
-    expect(read({ ...input, force: true })).toContain(input.instructions);
-    expect(read({ ...input, instructions: "Check before closing." })).toContain("before closing");
-    expect(read(input)).toContain(input.instructions);
+    expect(read({ ...input, force: true })).toContain(full);
+    expect(read({ ...input, hasLead: false })).toContain("(lead, reader)");
+    expect(read(input)).toContain(full);
     now = 100;
-    expect(read(input)).toContain(input.instructions);
+    expect(read(input)).toContain(full);
     read({ ...input, taskId: "other" });
-    expect(read(input)).toContain(input.instructions);
+    expect(read(input)).toContain(full);
   });
 
   it("distinguishes roleless unavailable and unknown attachments from live ones", () => {

@@ -373,12 +373,10 @@ describe("a stopped lead", () => {
     ["a closed PR", { state: "closed" }, true],
     ["a merged PR", { state: "merged" }, true],
     ["only a required check that never reported", { checks: [{ ...RUNNING, app: "required" }] }, true],
-    ["only an ignored check", { checks: [{ ...RUNNING, name: "example/ready-check" }] }, true],
     ["a snapshot two hours old", { observedAt: new Date(T0 - 120 * MINUTE).toISOString() }, true],
   ])("judges %s", (_name, pr, eligible) => {
     const f = setup();
     const task = f.card("Example");
-    f.db.prepare("INSERT INTO git_sync_projects(project_id, payload) VALUES (?, ?)").run(f.project.id, JSON.stringify({ prWaitIgnoredChecks: ["example/ready-check"] }));
     linkPr(f, task.id, pr);
     expect(leadCards(f.db, f.project.id, T0).map((card) => card.id)).toEqual(eligible ? [task.id] : []);
   });
@@ -529,13 +527,12 @@ describe("a stopped lead", () => {
     expect(f.queued(LEAD)).toEqual([]);
     await f.at(60);
     expect(f.world.sends).toHaveLength(1);
-    expect(f.db.prepare("SELECT effective_mode FROM attention_modes WHERE tracker_id=? AND kind='stale-status'").get(f.project.id)).toBeUndefined();
     f.store.tasks.updateProject(f.project.id, { leadIdleNotices: "on", leadIdleMinutes: 30 });
     await f.at(89);
     expect(f.world.sends).toHaveLength(1);
     await f.at(91);
     expect(f.sent(LEAD)).toHaveLength(2);
-    // A project with only this kind on can still be deleted and read as having stale-status notices off.
+    // A project with a sent notice can still be deleted.
     expect(f.store.tasks.deleteProject(f.project.id)).toBe(true);
   });
 

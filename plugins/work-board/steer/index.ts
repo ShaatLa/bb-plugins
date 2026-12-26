@@ -53,11 +53,7 @@ export function defaultTaskThreadId(store: TasksStore, taskId: string, excludeCo
 
 export const QUEUED_NOTICE_SEPARATOR = "\n\n---\n\n";
 
-/** An executor reminder carries one of these markers; its queue row is never merged into or extended, so its markers always describe one card. */
-export const EXECUTOR_MARKER_PREFIX = "<!-- work-board-executor:";
-export const executorMarker = (occurrenceId: string) => `${EXECUTOR_MARKER_PREFIX}${occurrenceId} -->`;
-export const isExecutorReminderText = (text: string) => text.includes(EXECUTOR_MARKER_PREFIX);
-/** The marker of a reminder about a card that is worked on while not started; like an executor reminder its queue row is never extended. */
+/** The marker of a reminder about a card that is worked on while not started; its queue row is never merged into or extended, so its markers always describe one card. */
 export const WORKING_NOT_STARTED_MARKER_PREFIX = "<!-- work-board-working-not-started:";
 
 /** The marker of a commit build notice; like the reminders above its queue row is never extended, so it stays apart from real input. */
@@ -92,7 +88,7 @@ async function appendToQueuedNotice(
         !part ||
         part.type !== "text" ||
         isOracleCopy(part.text) ||
-        isExecutorReminderText(part.text) || isLeadIdleText(part.text) ||
+        isLeadIdleText(part.text) ||
         isCommitNotice(part.text) || isResumeNotice(part.text) ||
         part.text.includes(WORKING_NOT_STARTED_MARKER_PREFIX) ||
         part.text.includes("<!-- work-board-pause-expiry:") ||
@@ -150,7 +146,6 @@ function appendOrSend(
     // Built right before each transport call, retries included, so it reflects the state after every await.
     const text = () => (typeof message === "function" ? message() : message);
     // The outcome is the transport's own: once the update or send has started, its success is a delivery.
-    // A steered verdict never joins a queued notice: it would wait behind the running turn it is meant to reach.
     const appended = merge ? await appendToQueuedNotice(bb, threadId, text, wanted) : "none";
     if (appended === "appended") return true;
     if (appended === "skipped" || (wanted && !wanted())) return false;
@@ -183,16 +178,8 @@ export function notifyThreadSeparate(bb: BbPluginApi, threadId: string, text: st
   return appendOrSend(bb, threadId, text, "queue-if-active", wanted, false);
 }
 
-/**
- * Like `notifyThread` for a reviewer verdict a project chose to steer: it joins the thread's running turn, and no queued notice
- * is merged into or extended, so an earlier queued report of the same sender stays as it is. Throws on failure.
- */
-export function steerThread(bb: BbPluginApi, threadId: string, text: string | (() => string), wanted?: () => boolean): Promise<boolean> {
-  return appendOrSend(bb, threadId, text, "steer-if-active", wanted, false);
-}
-
 /** Reports preserve the original payload, but never retry an ambiguous write. */
-export function deliverReport(bb: BbPluginApi, threadId: string, text: string, steer: boolean, wanted: () => boolean): Promise<"sent" | "skipped" | "failed" | "unavailable" | "unknown"> {
+export function deliverReport(bb: BbPluginApi, threadId: string, text: string, wanted: () => boolean): Promise<"sent" | "skipped" | "failed" | "unavailable" | "unknown"> {
   return serialPerThread(threadId, async () => {
     if (!wanted()) return "skipped";
     const available = async () => {
@@ -207,34 +194,32 @@ export function deliverReport(bb: BbPluginApi, threadId: string, text: string, s
     if (!wanted()) return "skipped";
     let appendRejected = false;
     const disabled = () => appendRejected ? "failed" as const : "skipped" as const;
-    if (!steer) {
-      for (let attempt = 0; attempt < 2; attempt++) {
-        let last: Awaited<ReturnType<typeof bb.sdk.threads.queuedMessages.list>>[number] | undefined;
-        try { last = (await bb.sdk.threads.queuedMessages.list({ threadId })).at(-1); }
-        catch { if (!wanted()) return disabled(); continue; }
-        if (!wanted()) return disabled();
-        const part = last?.content.length === 1 ? last.content[0] : undefined;
-        if (!last || !part || part.type !== "text" || isOracleCopy(part.text) || isExecutorReminderText(part.text) || isLeadIdleText(part.text) || isCommitNotice(part.text) || isResumeNotice(part.text) || part.text.includes(WORKING_NOT_STARTED_MARKER_PREFIX) || part.text.includes("<!-- work-board-pause-expiry:") || last.originPluginId !== bb.pluginId || (last.state !== "queued" && last.state !== "waiting") || !last.editable) break;
-        if (!await available()) return wanted() ? "unavailable" : disabled();
-        if (!wanted()) return disabled();
-        try {
-          await bb.sdk.threads.queuedMessages.update({ threadId, queuedMessageId: last.id, expectedUpdatedAt: last.updatedAt, input: [{ ...part, text: part.text + QUEUED_NOTICE_SEPARATOR + text }] });
-          return "sent";
-        } catch (error) {
-          if (isPreconditionRejection(error)) { if (!wanted()) return disabled(); continue; }
-          if (!isDefiniteSendFailure(error)) return "unknown";
-          // Preserve a known rejection even if routing changes before the fallback.
-          appendRejected = true;
-          if (!wanted()) return "failed";
-          continue;
-        }
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let last: Awaited<ReturnType<typeof bb.sdk.threads.queuedMessages.list>>[number] | undefined;
+      try { last = (await bb.sdk.threads.queuedMessages.list({ threadId })).at(-1); }
+      catch { if (!wanted()) return disabled(); continue; }
+      if (!wanted()) return disabled();
+      const part = last?.content.length === 1 ? last.content[0] : undefined;
+      if (!last || !part || part.type !== "text" || isOracleCopy(part.text) || isLeadIdleText(part.text) || isCommitNotice(part.text) || isResumeNotice(part.text) || part.text.includes(WORKING_NOT_STARTED_MARKER_PREFIX) || part.text.includes("<!-- work-board-pause-expiry:") || last.originPluginId !== bb.pluginId || (last.state !== "queued" && last.state !== "waiting") || !last.editable) break;
+      if (!await available()) return wanted() ? "unavailable" : disabled();
+      if (!wanted()) return disabled();
+      try {
+        await bb.sdk.threads.queuedMessages.update({ threadId, queuedMessageId: last.id, expectedUpdatedAt: last.updatedAt, input: [{ ...part, text: part.text + QUEUED_NOTICE_SEPARATOR + text }] });
+        return "sent";
+      } catch (error) {
+        if (isPreconditionRejection(error)) { if (!wanted()) return disabled(); continue; }
+        if (!isDefiniteSendFailure(error)) return "unknown";
+        // Preserve a known rejection even if routing changes before the fallback.
+        appendRejected = true;
+        if (!wanted()) return "failed";
+        continue;
       }
     }
     if (!wanted()) return disabled();
     if (!await available()) return wanted() ? "unavailable" : disabled();
     if (!wanted()) return disabled();
     try {
-      await bb.sdk.threads.send({ threadId, originPluginId: bb.pluginId, input: [{ type: "text", text: withPluginHeader(bb.pluginId, text), mentions: [] }], mode: steer ? "steer-if-active" : "queue-if-active" });
+      await bb.sdk.threads.send({ threadId, originPluginId: bb.pluginId, input: [{ type: "text", text: withPluginHeader(bb.pluginId, text), mentions: [] }], mode: "queue-if-active" });
       return "sent";
     } catch (error) { return isDefiniteSendFailure(error) ? "failed" : "unknown"; }
   });
@@ -567,7 +552,7 @@ async function appendMarked(bb: BbPluginApi, threadId: string, text: string, mar
       return { kind: "done", receipt: { outcome: "failed", error: `Queue unreadable: ${errorMessage(error)}`, ...(onWrite ? { prewrite: true as const } : {}) } };
     }
     const part = last?.content.length === 1 ? last.content[0] : undefined;
-    if (!last || !part || part.type !== "text" || isOracleCopy(part.text) || isExecutorReminderText(part.text) || isLeadIdleText(part.text) || isCommitNotice(part.text) || isResumeNotice(part.text) || part.text.includes("<!-- work-board-pause-expiry:") || last.originPluginId !== bb.pluginId || (last.state !== "queued" && last.state !== "waiting") || !last.editable) return { kind: "none" };
+    if (!last || !part || part.type !== "text" || isOracleCopy(part.text) || isLeadIdleText(part.text) || isCommitNotice(part.text) || isResumeNotice(part.text) || part.text.includes("<!-- work-board-pause-expiry:") || last.originPluginId !== bb.pluginId || (last.state !== "queued" && last.state !== "waiting") || !last.editable) return { kind: "none" };
     if (verify && !(await verify())) return { kind: "done", receipt: SKIPPED };
     if (guard && !guard()) return { kind: "done", receipt: SKIPPED };
     try {

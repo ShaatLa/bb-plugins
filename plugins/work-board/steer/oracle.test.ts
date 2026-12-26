@@ -14,7 +14,7 @@ it.each(["notice", "report", "marked"] as const)("keeps Oracle bytes intact befo
     const body = ORACLE_PREFIX + '{"example":true}';
     const original = threads.addRow("thr_example", body);
     if (kind === "notice") await notifyThread(f.bb, "thr_example", "Notice");
-    else if (kind === "report") await deliverReport(f.bb, "thr_example", "Report", false, () => true);
+    else if (kind === "report") await deliverReport(f.bb, "thr_example", "Report", () => true);
     else await deliverWithReceipt(f.bb, "thr_example", "Marked", "<!-- example -->");
     expect(threads.text(original)).toBe(body);
     expect(threads.rows).toHaveLength(2);
@@ -29,7 +29,7 @@ it.each(["notice", "report", "marked"] as const)("keeps a multi-block Oracle row
     const body = ORACLE_PREFIX + '{"example":1}' + ORACLE_BLOCK_SEPARATOR + '{"example":2}';
     const original = threads.addRow("thr_example", body);
     if (kind === "notice") await notifyThread(f.bb, "thr_example", "Notice");
-    else if (kind === "report") await deliverReport(f.bb, "thr_example", "Report", false, () => true);
+    else if (kind === "report") await deliverReport(f.bb, "thr_example", "Report", () => true);
     else await deliverWithReceipt(f.bb, "thr_example", "Marked", "<!-- example -->");
     expect(threads.text(original)).toBe(body);
     expect(threads.rows).toHaveLength(2);

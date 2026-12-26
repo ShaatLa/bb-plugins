@@ -10,17 +10,6 @@ beforeEach(() => resetAuto());
 afterEach(async () => { restoreAuto(); await Promise.all(fixtures.splice(0).map((f) => f.dispose())); });
 
 describe("the queueDispatchMode setting and queueAutoDispatch compatibility", () => {
-  it("keeps per-type report delivery independent of both queue dispatch keys", async () => {
-    const f = autoFixture();
-    await f.call("config.set", { projectId: f.tracker.id, key: "reportDeliveryModes.ready", value: "steer" });
-    await f.call("config.set", { projectId: f.tracker.id, key: "queueDispatchMode", value: "auto" });
-    expect((await f.call("config.get", { projectId: f.tracker.id })).values).toMatchObject({ queueDispatchMode: "auto", queueAutoDispatch: true, reportDeliveryModes: { ready: "steer" } });
-    await f.call("config.set", { projectId: f.tracker.id, key: "queueAutoDispatch", value: false });
-    await f.call("config.set", { projectId: f.tracker.id, key: "reportDeliveryModes.question", value: "steer" });
-    expect((await f.call("config.get", { projectId: f.tracker.id })).values).toMatchObject({ queueDispatchMode: "remind", queueAutoDispatch: false, reportDeliveryModes: { ready: "steer", question: "steer" } });
-    await expect(f.call("config.set", { projectId: f.tracker.id, key: "reportDeliveryMode", value: "queue" })).rejects.toThrow(/retired.*reportDeliveryModes/);
-  });
-
   it("defaults to remind, reads and writes one key at a time via RPC and CLI, and enforces strict validation", async () => {
     const f = autoFixture();
     const fresh = f.store.tasks.createProject({ name: "Fresh", prefix: "FRS", color: "red" });

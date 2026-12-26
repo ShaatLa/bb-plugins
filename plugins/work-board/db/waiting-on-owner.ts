@@ -10,9 +10,6 @@ export const ORACLE_HELD = `EXISTS (SELECT 1 FROM oracle_routes orr WHERE orr.qu
 /** Owner action: a pending question the owner is the one to answer now. */
 export const OWNER_QUESTION = `${UNANSWERED_QUESTION} AND NOT ${ORACLE_HELD}`;
 import { isClosedIn } from "./status-sql";
-import { CRITICAL_WAITING } from "../triage/store";
-export const NEWEST_UNANSWERED = `(SELECT MAX(at) FROM (
-  SELECT json_extract(q.payload, '$.createdAt') AS at FROM task_questions q WHERE q.task_id = t.id AND ${OWNER_QUESTION}
-  UNION ALL SELECT rp.updated_at AS at FROM task_plans rp WHERE rp.task_id = t.id AND ${CRITICAL_WAITING}))`;
+export const NEWEST_UNANSWERED = `(SELECT MAX(json_extract(q.payload, '$.createdAt')) FROM task_questions q WHERE q.task_id = t.id AND ${OWNER_QUESTION})`;
 export const WAITING_ON_OWNER = `t.archived_at IS NULL
-  AND NOT ${isClosedIn("t")} AND (EXISTS (SELECT 1 FROM task_questions q WHERE q.task_id = t.id AND ${OWNER_QUESTION}) OR ${CRITICAL_WAITING})`;
+  AND NOT ${isClosedIn("t")} AND EXISTS (SELECT 1 FROM task_questions q WHERE q.task_id = t.id AND ${OWNER_QUESTION})`;

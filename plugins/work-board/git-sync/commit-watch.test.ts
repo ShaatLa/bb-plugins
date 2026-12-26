@@ -750,8 +750,8 @@ describe("GitHub reads", () => {
     await expect(broken.client.commitState("owner/repo", SHA, ["build"])).rejects.toThrow("HTTP 422");
   });
 
-  it("fails on a required context that PR wait leaves out, even as the only one", async () => {
-    const f = setup({ requiredChecks: ["gate"], prWaitIgnoredChecks: ["gate"] });
+  it("fails on a failed required commit status, even as the only one", async () => {
+    const f = setup({ requiredChecks: ["gate"] });
     const task = f.card();
     f.commits.watch(task.id, SHA);
     const g = github((path) => path.includes("check-runs") ? { check_runs: [] } : [{ id: 7, context: "gate", state: "failure", target_url: null }]);

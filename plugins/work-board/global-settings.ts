@@ -1,8 +1,7 @@
 import { z } from "zod";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { BADGE_CRITERIA, DEFAULT_BADGE_CRITERIA, type BadgeCriterion } from "./shared/badge";
 import { BOARD_PREFERENCES_KEY, DEFAULT_BOARD_PREFERENCES, boardPreferencesSchema, type BoardPreferences } from "./shared/project-settings";
-import { BADGE_FIELDS, GLOBAL_SETTING_DEFAULTS, GLOBAL_SETTING_LABELS, OPEN_THREADS_IN, OPEN_THREADS_IN_LABELS, START_SCREENS, STALE_GLOBAL_SETTING, type GlobalSettingKey, type GlobalSettingsPatch } from "./shared/global-settings";
+import { GLOBAL_SETTING_DEFAULTS, GLOBAL_SETTING_LABELS, OPEN_THREADS_IN, OPEN_THREADS_IN_LABELS, START_SCREENS, STALE_GLOBAL_SETTING, type GlobalSettingKey, type GlobalSettingsPatch } from "./shared/global-settings";
 
 // Global preferences are native plugin settings, so `bb plugin config work-board set KEY VALUE` changes one field.
 const descriptors = {
@@ -11,9 +10,7 @@ const descriptors = {
   // Read by the app (components/open-thread.ts): "agent-hub" opens Agent Hub and falls back to bb chat when it is not
   // installed.
   openThreadsIn: { type: "select", label: GLOBAL_SETTING_LABELS.openThreadsIn, options: [...OPEN_THREADS_IN], experimental_optionLabels: OPEN_THREADS_IN_LABELS, default: "bb" },
-  ...Object.fromEntries(BADGE_CRITERIA.map((criterion) => [BADGE_FIELDS[criterion], {
-    type: "boolean", label: GLOBAL_SETTING_LABELS[BADGE_FIELDS[criterion]], default: DEFAULT_BADGE_CRITERIA.includes(criterion),
-  }])),
+  badgeWaitingOnOwner: { type: "boolean", label: GLOBAL_SETTING_LABELS.badgeWaitingOnOwner, default: true },
 } as const;
 type Descriptor = { type: string; options?: readonly string[]; experimental_schema?: z.ZodType };
 
@@ -37,15 +34,6 @@ export async function setBoardPreferences(bb: BbPluginApi, preferences: BoardPre
   await handle(bb).experimental_set({ startScreen: preferences.defaultScreen });
   return preferences;
 }
-export async function getBadgeCriteria(bb: BbPluginApi): Promise<BadgeCriterion[]> {
-  const values = await handle(bb).get();
-  return BADGE_CRITERIA.filter((criterion) => values[BADGE_FIELDS[criterion]] ?? DEFAULT_BADGE_CRITERIA.includes(criterion));
-}
-export async function setBadgeCriteria(bb: BbPluginApi, criteria: readonly BadgeCriterion[]) {
-  await handle(bb).experimental_set(Object.fromEntries(BADGE_CRITERIA.map((criterion) => [BADGE_FIELDS[criterion], criteria.includes(criterion)])));
-  return getBadgeCriteria(bb);
-}
-
 // One chain per plugin instance: an `expected` check and its write run with no other RPC write between them.
 const writeChains = new WeakMap<BbPluginApi, Promise<unknown>>();
 function serialized<T>(bb: BbPluginApi, run: () => Promise<T>): Promise<T> {
@@ -102,15 +90,9 @@ export async function registerGlobalSettings(bb: BbPluginApi, onChange: () => vo
     if (Array.isArray(stored)) {
       // Stores from before "waiting on you" existed still get it, as the former reader did.
       const upgraded = await bb.storage.kv.get<boolean>("navigation-badge:waiting-on-owner-upgraded");
-      await setBadgeCriteria(bb, BADGE_CRITERIA.filter((criterion) => stored.includes(criterion) || (!upgraded && criterion === "waiting_on_owner")));
+      await settings.experimental_set({ badgeWaitingOnOwner: !upgraded || stored.includes("waiting_on_owner") });
     }
     await bb.storage.kv.set("global-settings:native", true);
-  }
-  // The "unanswered questions" badge item was removed, and whoever counted only it must keep a badge. bb reads a stored
-  // value only through a declared field, so every profile with nothing on gets "waiting on you", once.
-  if (!(await bb.storage.kv.get("badge:needs-answer-removed"))) {
-    if (!(await getBadgeCriteria(bb)).length) await setBadgeCriteria(bb, ["waiting_on_owner"]);
-    await bb.storage.kv.set("badge:needs-answer-removed", true);
   }
   settings.onChange(onChange);
 }

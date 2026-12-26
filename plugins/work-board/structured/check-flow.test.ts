@@ -8,7 +8,7 @@ import { questionSchema, type TaskQuestion } from "../shared/contract";
 import { createStructuredStore } from "./store";
 import { openDecisionIds } from "../plans/pause";
 import { staleRows } from "../attention/observe";
-import { navigationBadgeCounts } from "../api/badge";
+import { navigationBadgeCount } from "../api/badge";
 
 const harnesses: FakePluginHarness[] = [];
 afterEach(async () => {
@@ -164,7 +164,7 @@ describe("what waits on the owner", () => {
     const waiting = async () => ({
       stale: Boolean(staleRows(db, [task.id])[0]!.waiting_owner),
       filter: store.tasks.listTasks({ waitingOnOwner: true }).some((item) => item.id === task.id),
-      badge: navigationBadgeCounts(bb, ["waiting_on_owner"]).counts,
+      badge: { waiting_on_owner: navigationBadgeCount(bb) },
       counts: (await structured.handlers.questionCounts({ taskIds: [task.id] })).counts[0]!,
     });
     expect(await waiting()).toMatchObject({ stale: true, filter: true, badge: { waiting_on_owner: 1 }, counts: { unanswered: 2, checks: 2, waitingOnOwner: true } });

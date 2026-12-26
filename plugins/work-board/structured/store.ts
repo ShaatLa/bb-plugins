@@ -5,7 +5,6 @@ import { delegatedAnswerThread } from "../shared/thread-ref";
 import { firstWords } from "../shared/first-words";
 import { assertNotPlanApproval, assertQuestionShape, assertReopenKeepsScope, assertStepsAtomic, assertStepsSingleAction, checkGuidance, isQuestionOpen, isWaitingOnOwner, normalizedPrompt, questionSnapshot, supersededRefusal } from "../shared/questions";
 import { OWNER_QUESTION, UNANSWERED_QUESTION, WAITING_ON_OWNER, NEWEST_UNANSWERED } from "../db/waiting-on-owner";
-import { CRITICAL_WAITING } from "../triage/store";
 import { refreshCheckFlow } from "../db/check-flow";
 import { VISIBLE_ITERATION_QUESTION } from "../db/iteration-questions";
 import { checkFlow, verdictOf } from "../shared/check-flow";
@@ -13,7 +12,6 @@ import type { BbPluginApi, ExperimentalPluginRpcHandlerContext, PluginRpcHandler
 import type { TasksApiStore } from "../api";
 import { createUlid } from "../db/store";
 import { getWorkflowPolicy, isClosedStatus } from "../shared/workflow-policy";
-import { touchAttention } from "../attention/ledger";
 import { endPauses } from "../pause/store";
 import { planningOn } from "../shared/project-settings";
 import { defaultTaskThreadId, deliverCommentToLatestAgent, notifyThread } from "../steer";
@@ -255,14 +253,12 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
   ).get(question.taskId, question.answeredBy ?? "", `%\n${answerRevisionLine(question)}`);
   // Called by every question write, inside its transaction, after the question state is saved.
   const syncDecisionLabel = (taskId: string) => {
-    // The held checks come first: the attention ledger and the label below read them.
+    // The held checks come first: the label below reads them.
     refreshCheckFlow(db, taskId);
     // With no open check left, the answers held for the agent are due, whichever write closed the last one.
     outbox.release(taskId);
     const unanswered = db.prepare<[string], { id: string }>(`SELECT q.id FROM task_questions q WHERE q.task_id=? AND ${UNANSWERED_QUESTION} LIMIT 1`).get(taskId);
     if (!unanswered) endPauses(db, taskId, "signal_cleared", "system", { signal: "owner_question" });
-    // An open owner question changes the stale-status observation (no_active_thread), so the ledger is updated in this write.
-    touchAttention(db, [taskId]);
     const task = store.tasks.getTask(taskId)!;
     const name = getWorkflowPolicy(store.tasks.getProject(task.projectId)!).ownerDecisionLabel;
     if (!name) return;
@@ -697,16 +693,15 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
         answerAttachments: commentId ? store.tasks.listAttachmentsForComment(commentId).map(({ id, fileName, mime, sizeBytes }) => ({ id, fileName, mime, sizeBytes })) : [] };
     }) }; },
     questionCounts: ({ taskIds }) => ({
-      counts: taskIds.length ? db.prepare<string[], { taskId: string; unanswered: number; decisions: number; checks: number; waitingOnOwner: number; planApproval: number; newestUnansweredAt: string | null }>(`
+      counts: taskIds.length ? db.prepare<string[], { taskId: string; unanswered: number; decisions: number; checks: number; waitingOnOwner: number; newestUnansweredAt: string | null }>(`
         SELECT t.id AS taskId,
-          (SELECT COUNT(*) FROM task_questions q WHERE q.task_id=t.id AND ${OWNER_QUESTION}) + (CASE WHEN ${CRITICAL_WAITING} THEN 1 ELSE 0 END) AS unanswered,
+          (SELECT COUNT(*) FROM task_questions q WHERE q.task_id=t.id AND ${OWNER_QUESTION}) AS unanswered,
           (SELECT COUNT(*) FROM task_questions q WHERE q.task_id=t.id AND ${OWNER_QUESTION} AND COALESCE(json_extract(q.payload, '$.kind'), 'decision')='decision') AS decisions,
           (SELECT COUNT(*) FROM task_questions q WHERE q.task_id=t.id AND ${OWNER_QUESTION} AND json_extract(q.payload, '$.kind')='check') AS checks,
           (${WAITING_ON_OWNER}) AS waitingOnOwner,
-          (${CRITICAL_WAITING}) AS planApproval,
           ${NEWEST_UNANSWERED} AS newestUnansweredAt
         FROM tasks t WHERE t.id IN (${taskIds.map(() => "?").join(",")})
-      `).all(...taskIds).map(row => ({ ...row, waitingOnOwner: Boolean(row.waitingOnOwner), planApproval: Boolean(row.planApproval) })) : [],
+      `).all(...taskIds).map(row => ({ ...row, waitingOnOwner: Boolean(row.waitingOnOwner) })) : [],
     }),
     async createQuestion(input) {
       requireTask(input.taskId);

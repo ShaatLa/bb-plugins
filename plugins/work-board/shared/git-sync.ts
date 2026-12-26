@@ -36,29 +36,27 @@ const names = z
     (values) => new Set(values).size === values.length,
     "Duplicate names",
   );
-export const overlapRuleSchema = z.object({ pattern: z.string().trim().min(1).max(500), match: z.enum(["added", "changed"]) }).strict();
-export const overlapSchema = z.object({ pr: z.object({ repository: repositorySchema, number: z.number().int().positive() }).strict(), otherTaskKey: z.string(), otherPr: z.object({ repository: repositorySchema, number: z.number().int().positive() }).strict(), rule: overlapRuleSchema.nullable(), files: z.array(z.string()) }).strict();
+export const overlapSchema = z.object({ pr: z.object({ repository: repositorySchema, number: z.number().int().positive() }).strict(), otherTaskKey: z.string(), otherPr: z.object({ repository: repositorySchema, number: z.number().int().positive() }).strict(), files: z.array(z.string()) }).strict();
 export type Overlap = z.infer<typeof overlapSchema>;
 const portableGitSyncConfig = z
   .object({
-    overlapRules: z.array(overlapRuleSchema).max(50).optional(),
-    // Absent means "follow the rules": see `overlapEnabled`.
-    overlapEnabled: z.boolean().optional(),
     enabled: z.boolean().default(false),
     repositories: z.array(repositorySchema).max(30).default([]),
     pollMinutes: z.number().int().min(1).max(60).default(5),
     lookbackDays: z.number().int().min(1).max(365).default(30),
     titleDiscovery: z.boolean().default(true),
     requiredChecks: names.default([]),
-    // Required contexts posted after CI by a project gate; `pr wait` reports them but never waits for them.
-    prWaitIgnoredChecks: names.default([]),
     postMergeWorkflows: names.max(10).default([]),
     postMergeDays: z.number().int().min(1).max(90).default(7),
   })
   .strict();
 const uniqueRepositories = (value: { repositories: string[] }) =>
   new Set(value.repositories).size === value.repositories.length;
-export const archivedGitSyncConfigSchema = portableGitSyncConfig.refine(uniqueRepositories, "Duplicate repositories");
+// Older archives carry settings that were removed since: they are read and dropped.
+export const archivedGitSyncConfigSchema = portableGitSyncConfig
+  .extend({ overlapRules: z.unknown().optional(), overlapEnabled: z.unknown().optional(), prWaitIgnoredChecks: z.unknown().optional() })
+  .refine(uniqueRepositories, "Duplicate repositories")
+  .transform(({ overlapRules: _rules, overlapEnabled: _highlight, prWaitIgnoredChecks: _ignored, ...config }) => config);
 export const gitSyncConfigSchema = portableGitSyncConfig.extend({
   postMergeBranches: names.optional(),
 }).refine(uniqueRepositories, "Duplicate repositories");
@@ -204,9 +202,6 @@ export const prLinkStateSchema = z
   })
   .strict();
 export type GitSyncConfig = z.infer<typeof gitSyncConfigSchema>;
-/** Whether the shared-file rules apply. An absent key follows the rules, so configs saved before the key existed keep their behaviour. */
-export const overlapEnabled = (config: Pick<GitSyncConfig, "overlapEnabled" | "overlapRules">) =>
-  config.overlapEnabled ?? (config.overlapRules?.length ?? 0) > 0;
 export type PrLink = z.infer<typeof prLinkSchema>;
 export type PrSnapshot = z.infer<typeof prSnapshotSchema>;
 export type PrLinkState = z.infer<typeof prLinkStateSchema>;

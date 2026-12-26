@@ -547,10 +547,9 @@ export function planCommands(deps: PlanCliDeps) {
           const task = await resolveTask(domain, input.positionals["key-or-id"]);
           const result = unwrap(await review.approve(task.id, by, input.options.note, input.options.version));
           if (input.options.json) return JSON.stringify({ plan: result.plan, delivered: result.delivered, deliveries: result.deliveries });
-          const pending = "ownerPending" in result && result.ownerPending;
           return [
-            pending ? `${task.key} plan v${input.options.version} passed review; the card is critical, so owner approval is pending` : `${task.key} plan v${input.options.version} approved`,
-            deliveryReport(task.key, input.options.version, pending ? "waits for the owner's approval" : "is approved", result.deliveries),
+            `${task.key} plan v${input.options.version} approved`,
+            deliveryReport(task.key, input.options.version, "is approved", result.deliveries),
           ].join("\n");
         });
       },

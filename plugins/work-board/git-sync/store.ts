@@ -5,7 +5,6 @@ import {
   prLinkSchema,
   prSnapshotSchema,
   prIdentity,
-  overlapEnabled,
   observationStale,
   observationTtl,
   type GitSyncConfig,
@@ -15,7 +14,6 @@ import {
 } from "../shared/git-sync";
 
 import { prepareOverlaps } from "./overlap";
-import { touchAttention } from "../attention/ledger";
 import { recordPlanDebtEvent } from "../plan-debt/store";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
@@ -48,15 +46,9 @@ export function createGitSyncStore(db: Database) {
       // A link that becomes confirmed, from new or unconfirmed, is a plan-debt trigger of the card's open episode.
       const was = before ? prLinkSchema.parse(JSON.parse(before.payload)) : renamedFrom ?? null;
       if (link.confirmed && !link.excluded && !(was?.confirmed && !was.excluded)) recordPlanDebtEvent(db, link.taskId, `pr:${prIdentity(link)}`);
-      touchAttention(db, [link.taskId]);
       return link;
     })();
   };
-  // A snapshot write changes the PR facts of every card linked to that PR, so those cards are recomputed in its transaction.
-  const touchLinked = (projectId: string, identities: readonly string[]) =>
-    touchAttention(db, db.prepare<[string, string], { task_id: string }>(
-      "SELECT l.task_id FROM task_pr_links l CROSS JOIN tasks t ON t.id=l.task_id WHERE t.project_id=? AND l.identity IN (SELECT value FROM json_each(?))",
-    ).all(projectId, JSON.stringify(identities)).map((row) => row.task_id));
   let cached: { projectId: string; token: string; evaluate: (taskId: string) => Overlap[]; results: Map<string, Overlap[]> } | undefined;
   // One project scan per call, not per task: board summaries arrive in batches of hundreds.
   function overlapsForTasks(taskIds: readonly string[]) {
@@ -78,7 +70,7 @@ export function createGitSyncStore(db: Database) {
           if (!snapshot) { snapshot = prSnapshotSchema.parse(JSON.parse(row.snapshot)); snapshots.set(row.snapshot, snapshot); }
           return { ...row, link: prLinkSchema.parse(JSON.parse(row.link)), snapshot };
         }).filter(row => projectConfig.repositories.includes(row.link.repository));
-        cached = { projectId, token, evaluate: prepareOverlaps(entries, overlapEnabled(projectConfig) ? projectConfig.overlapRules ?? [] : []), results: new Map() };
+        cached = { projectId, token, evaluate: prepareOverlaps(entries), results: new Map() };
       }
       for (const taskId of ids) {
         let overlaps = cached.results.get(taskId);
@@ -261,14 +253,6 @@ export function createGitSyncStore(db: Database) {
   return {
     ...store,
     saveSnapshot: (projectId: string, link: Pick<PrLink, "repository" | "number">, snapshot: PrSnapshot) =>
-      db.transaction(() => {
-        store.saveSnapshot(projectId, link, snapshot);
-        touchLinked(projectId, [prIdentity(link), prIdentity(snapshot)]);
-      })(),
-    fail: (projectId: string, link: Pick<PrLink, "repository" | "number">, error: string) =>
-      db.transaction(() => {
-        store.fail(projectId, link, error);
-        touchLinked(projectId, [prIdentity(link)]);
-      })(),
+      db.transaction(() => store.saveSnapshot(projectId, link, snapshot))(),
   };
 }

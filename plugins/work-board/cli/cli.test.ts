@@ -84,13 +84,13 @@ function stdout(result: {
 }
 
 describe("bb work-board CLI", () => {
-  it("keeps retired settings readable through CLI and RPC without restoring writes", async () => {
+  it("keeps config get checkReceipt readable with an empty value, without restoring writes", async () => {
     const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
     try {
       await plugin(bb);
       const store = createStore(bb);
       const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
-      for (const key of ["checkReceipt", "checkReadiness", "doneRequiresReview", "doneFromStatuses"]) {
+      for (const key of ["checkReceipt"]) {
         const args = ["config", "get", key, "--project", "EXA"];
         expect(JSON.parse(stdout(await harness.runCli([...args, "--json"])))).toEqual({ projectId: project.id, values: { [key]: null } });
         expect(stdout(await harness.runCli(args)).trim()).toBe(`${key}=null`);
@@ -435,25 +435,9 @@ describe("bb work-board CLI", () => {
     try {
       expect(stdout(await config("get", "autoArchiveAfterDays"))).toBe("autoArchiveAfterDays=off");
       expect(stdout(await config("set", "autoArchiveAfterDays", "14"))).toBe("autoArchiveAfterDays=14");
-      // Removed settings still read, so older scripts do not fail; they are not listed and cannot be written.
-      for (const key of ["staleIdleMinutes", "statusNotifications", "overview", "requireRecapApproval"]) {
-        expect(stdout(await config("get", key))).toBe(`${key}=null`);
-        expect(JSON.parse(stdout(await config("get", key, "--json"))).values).toEqual({ [key]: null });
-        expect((await config("set", key, "off")).exitCode).toBe(1);
-        expect(JSON.parse(stdout(await config("get", "--json"))).values).not.toHaveProperty(key);
-      }
-      expect(stdout(await config("set", "git.prWaitIgnoredChecks", "example/ready-check, example/other"))).toBe('git.prWaitIgnoredChecks=["example/ready-check","example/other"]');
       expect(stdout(await config("set", "git.pollMinutes", "10"))).toBe("git.pollMinutes=10");
       const all = JSON.parse(stdout(await config("get", "--json"))).values;
-      expect(all).toMatchObject({ autoArchiveAfterDays: "14", "git.pollMinutes": 10, "git.prWaitIgnoredChecks": ["example/ready-check", "example/other"], "git.enabled": false });
-      // The shared-file switch reads as an effective boolean: derived from the rules while the key is absent.
-      expect(stdout(await config("get", "git.overlapEnabled"))).toBe("git.overlapEnabled=false");
-      expect(stdout(await config("set", "git.overlapRules", '[{"pattern":"docs/**","match":"changed"}]'))).toBe('git.overlapRules=[{"pattern":"docs/**","match":"changed"}]');
-      expect(stdout(await config("get", "git.overlapEnabled"))).toBe("git.overlapEnabled=true");
-      expect(JSON.parse(stdout(await harness.runCli(["git-config", "--project", "CFG"]))).config).not.toHaveProperty("overlapEnabled");
-      expect(stdout(await config("set", "git.overlapEnabled", "false"))).toBe("git.overlapEnabled=false");
-      expect(JSON.parse(stdout(await config("get", "--json"))).values).toMatchObject({ "git.overlapEnabled": false, "git.overlapRules": [{ pattern: "docs/**", match: "changed" }] });
-      expect(stdout(await config("set", "git.overlapEnabled", "true"))).toBe("git.overlapEnabled=true");
+      expect(all).toMatchObject({ autoArchiveAfterDays: "14", "git.pollMinutes": 10, "git.enabled": false });
       // Whole-object Git configuration keeps working beside single keys.
       expect(JSON.parse(stdout(await harness.runCli(["git-config", "--project", "CFG"]))).config).toMatchObject({ pollMinutes: 10 });
       for (const args of [["set", "autoArchiveAfterDays", "1"], ["set", "git.pollMinutes", "0"], ["get", "unknown"], ["set", "name", "x"]]) {

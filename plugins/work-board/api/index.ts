@@ -24,7 +24,7 @@ import { isClosedStatus } from "../shared/workflow-policy";
 import { resolveRoles } from "../shared/status-roles";
 import { isClosedIn } from "../db/status-sql";
 import { taskAdvisories } from "../advisories";
-import { getBadgeCriteria, getBoardPreferences, getGlobalSettings, setBadgeCriteria, setBoardPreferences, setGlobalSettings } from "../global-settings";
+import { getBoardPreferences, getGlobalSettings, setBoardPreferences, setGlobalSettings } from "../global-settings";
 import { activityService } from "../activity/index.js";
 import { createDependencyStore } from "../dependencies/store";
 import { createPlanStore, PlanError } from "../plans/store";
@@ -33,7 +33,7 @@ import { createPlanNoteStore } from "../plans/notes";
 import { deliverPlanReview, reviewerProblem, wakeReviewer } from "../plans/delivery";
 import { cardInWork, noticeLeftApproved } from "../plans/notice";
 import { recordScopeChange } from "../plans/scope-record";
-import { iterationHoldInstruction, actorLabel, buildApprovalMessage, buildOwnerPendingMessage, buildFeedbackMessage, buildResultCopyMessage, buildStateChangeMessage, buildReviewRequestMessage, orderNotes, type PlanNoteKind } from "../shared/plan-notes";
+import { iterationHoldInstruction, actorLabel, buildApprovalMessage, buildFeedbackMessage, buildResultCopyMessage, buildStateChangeMessage, buildReviewRequestMessage, orderNotes, type PlanNoteKind } from "../shared/plan-notes";
 import { storageService } from "../storage";
 import { gitSyncService } from "../git-sync/service";
 import { projectConfigHandlers } from "../config";
@@ -70,9 +70,9 @@ import {
   deleteAttachmentById,
   removeAttachmentBlobs,
 } from "../attachments";
-import { assertSessionDeliverable, deliverOrdinaryComment, notifyThread, steerThread, deliverReport } from "../steer";
+import { assertSessionDeliverable, deliverOrdinaryComment, notifyThread, deliverReport } from "../steer";
 import { writeDecision } from "../decision/service";
-import { reportRoute, reportAppearance, reportDeliveryMode, normalizeReportKind, reportTypes, reportGuidance } from "../config/report-notifications";
+import { reportRoute, reportAppearance, normalizeReportKind, reportTypes, reportGuidance } from "../config/report-notifications";
 import { registerPublicApi } from "../public-api";
 import { getTaskCostSpans } from "../costs";
 import { reconcileTaskThreads, reconcileTaskThreadsWithAvailability, threadLiveStatus } from "../lifecycle/thread-links";
@@ -86,8 +86,7 @@ import { dodContext, DodIncomplete } from "../dod/completion";
 import { noteSubjects } from "./note-subjects";
 import { normalizeDodText } from "../dod/text";
 import { consumeGrant } from "../session-roles/grants";
-import { navigationBadgeCounts } from "./badge";
-import { BADGE_CRITERIA, DEFAULT_BADGE_CRITERIA } from "../shared/badge";
+import { navigationBadgeCount } from "./badge";
 import { errorMessage } from "../shared/errors";
 import { SecretDetectedError } from "../shared/secret-guard.js";
 import { createStructuredStore } from "../structured/store";
@@ -798,7 +797,6 @@ export async function reportToParent(
   const kind = input.incident ? null : normalizeReportKind(input.kind);
   const route = kind === null ? "manager" : reportRoute(db, task.projectId, kind);
   if (route === null) throw new Error(`Unknown report type: ${kind}. Available report types: ${reportTypes(db, task.projectId).join(", ") || "none"}`);
-  const mode = input.incident ? "queue" : reportDeliveryMode(db, task.projectId, kind!);
   if (!input.body.trim()) throw new Error("Report body must not be blank");
   assertNoSecrets(input.body, "report body");
   const need = reportNeed(kind ?? "incident", input.need);
@@ -845,13 +843,13 @@ export async function reportToParent(
   const stateUpdated = !relation.helper;
   if (stateUpdated) saveState();
   const log = (role: string, thread: string | null, outcome: string, reason: string) => {
-    const inserted = db.prepare("INSERT INTO report_delivery_log(report_id,created_at,project_id,task_id,task_key,sender,kind,incident,route,target_role,target_thread,mode,outcome,reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)").run(reportId,new Date().toISOString(),task.projectId,task.id,task.key,input.threadId,kind,input.incident ? 1 : 0,route,role,thread,mode,outcome,reason);
+    const inserted = db.prepare("INSERT INTO report_delivery_log(report_id,created_at,project_id,task_id,task_key,sender,kind,incident,route,target_role,target_thread,mode,outcome,reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)").run(reportId,new Date().toISOString(),task.projectId,task.id,task.key,input.threadId,kind,input.incident ? 1 : 0,route,role,thread,"queue",outcome,reason);
     return inserted.lastInsertRowid;
   };
   const receipts: { role: string; threadId: string | null; outcome: string; reason: string }[] = [];
   if (!planned.length) {
     const current = store.tasks.getTask(task.id);
-    const reason = current?.projectId === task.projectId && reportRoute(db, task.projectId, kind!) === route && reportDeliveryMode(db, task.projectId, kind!) === mode ? "policy_none" : "routing_changed";
+    const reason = current?.projectId === task.projectId && reportRoute(db, task.projectId, kind!) === route ? "policy_none" : "routing_changed";
     log("none", null, "suppressed", reason); receipts.push({ role: "none", threadId: null, outcome: "suppressed", reason });
   }
   const seen = new Set<string>();
@@ -859,7 +857,7 @@ export async function reportToParent(
     let outcome = "suppressed", reason = "";
     const wanted = () => {
       const current = store.tasks.getTask(task.id);
-      return !!current && current.projectId === task.projectId && target(role) === thread && (route !== "up" || senderIsLead() === senderLead) && (input.incident || (reportRoute(db, task.projectId, kind!) === route && reportDeliveryMode(db, task.projectId, kind!) === mode));
+      return !!current && current.projectId === task.projectId && target(role) === thread && (route !== "up" || senderIsLead() === senderLead) && (input.incident || reportRoute(db, task.projectId, kind!) === route);
     };
     if (!wanted()) reason = "routing_changed";
     else if (!thread) { outcome = "failed"; reason = "missing_recipient"; }
@@ -869,7 +867,7 @@ export async function reportToParent(
       seen.add(thread);
       const id = log(role, thread, "pending", "pending");
       const action = kind === null ? null : reportGuidance(db, task.projectId, kind, "action");
-      const result = await deliverReport(bb, thread, `**${task.key} · ${label}** from @thread:${input.threadId}\n\n${body}${action ? `\n\nWhat to do: ${action}` : ""}\n\n[Open ${task.key}](/plugins/work-board/work-board/task/${task.key})`, mode === "steer", wanted);
+      const result = await deliverReport(bb, thread, `**${task.key} · ${label}** from @thread:${input.threadId}\n\n${body}${action ? `\n\nWhat to do: ${action}` : ""}\n\n[Open ${task.key}](/plugins/work-board/work-board/task/${task.key})`, wanted);
       outcome = result === "skipped" ? "suppressed" : result === "unavailable" ? "failed" : result;
       reason = result === "skipped" ? "routing_changed" : result === "sent" ? "delivered" : result === "unknown" ? "delivery_unknown" : result === "unavailable" ? "recipient_unavailable" : "send_failed";
       db.prepare("UPDATE report_delivery_log SET outcome=?,reason=? WHERE id=?").run(outcome,reason,id);
@@ -1032,9 +1030,6 @@ export function createPlanReviewFlow(bb: BbPluginApi, store: TasksApiStore) {
     const outcome = runNoteWrite(bb, store, () => ({ taskId, note: write() }));
     return outcome.ok ? { ok: true as const, note: outcome.result.note } : outcome;
   };
-  // Only an agent reviewer's version-bound verdict can be steered, and only in a project that opted in; the owner's decisions queue.
-  const steersPlanVerdict = (taskId: string, reviewerVersion: number | undefined) =>
-    reviewerVersion !== undefined && store.tasks.getProject(store.tasks.getTask(taskId)!.projectId)?.steerReviewerVerdicts === "on";
   return {
     sendFeedback: async (taskId: string, by: PlanAuthor, reviewerVersion?: number) => {
       const before = plans.head(taskId)?.state;
@@ -1053,7 +1048,6 @@ export function createPlanReviewFlow(bb: BbPluginApi, store: TasksApiStore) {
         recipients,
         text,
         copyText: (actor) => buildResultCopyMessage({ taskKey, headline: text().split("\n")[0]!, actor }),
-        steerActor: steersPlanVerdict(taskId, reviewerVersion),
       });
       if (before === "approved")
         await noticeLeftApproved(bb, store.tasks, { taskId, version, state: plan.state, reason: "changes were requested", changedBy: by.threadId, inWork, exclude: [...Object.values(recipients), ...delivery.deliveries.map((entry) => entry.threadId)] });
@@ -1062,19 +1056,16 @@ export function createPlanReviewFlow(bb: BbPluginApi, store: TasksApiStore) {
     approve: async (taskId: string, by: PlanAuthor, text?: string, reviewerVersion?: number) => {
       const outcome = runNoteWrite(bb, store, () => ({ taskId, ...notes.approve(taskId, by, text, reviewerVersion) }), { comments: true });
       if (!outcome.ok) return outcome;
-      const { plan, version, taskKey, note: given, ownerPending } = outcome.result;
-      const message = ownerPending
-        ? buildOwnerPendingMessage({ taskKey, version, by: actorLabel(by), note: given })
-        : buildApprovalMessage({ taskKey, version, by: reviewerVersion === undefined ? "the owner" : actorLabel(by), note: given });
+      const { plan, version, taskKey, note: given } = outcome.result;
+      const message = buildApprovalMessage({ taskKey, version, by: reviewerVersion === undefined ? "the owner" : actorLabel(by), note: given });
       const recipients = plans.resultRecipients(taskId, version);
       const delivery = await deliverPlanReview(bb, {
         taskId,
         recipients,
         text: message,
         copyText: (actor) => buildResultCopyMessage({ taskKey, headline: message.split("\n")[0]!, actor }),
-        steerActor: steersPlanVerdict(taskId, reviewerVersion),
       });
-      return { ok: true as const, plan, ...delivery, notes: 0, ...(ownerPending ? { ownerPending } : {}) };
+      return { ok: true as const, plan, ...delivery, notes: 0 };
     },
     addNote: (input: { taskId: string; by: PlanAuthor; version: number; kind?: PlanNoteKind; body: string; quote?: string; section?: string }) =>
       noteResult(input.taskId, () => notes.createByReviewer(input)),
@@ -1111,7 +1102,6 @@ export function getTaskRoleGuidance(
     hasLead: links.some((item) => item.role === "lead" && !item.historicalLead),
     manager: managerOf(db, project.id) === caller,
     roles: sessionRoleCatalog(db, project.id).roles,
-    instructions: project.sessionRoleInstructions,
     availability,
     force: reprint,
   }) };
@@ -2263,20 +2253,8 @@ export function registerHandlers(
         })),
       };
     },
-    async getNavigationBadgeCriteria() {
-      return { criteria: await getBadgeCriteria(bb) };
-    },
-    async setNavigationBadgeCriteria({ criteria }) {
-      const saved = await setBadgeCriteria(bb, criteria);
-      bb.realtime.publish("badge:changed", {});
-      return { criteria: saved };
-    },
     async navigationBadge() {
-      const criteria = await getBadgeCriteria(bb);
-      return {
-        ...navigationBadgeCounts(bb, criteria),
-        criteria,
-      };
+      return { count: (await getGlobalSettings(bb)).badgeWaitingOnOwner ? navigationBadgeCount(bb) : 0 };
     },
     sidebarOpenTaskCount() {
       return { openTaskCount: store.openTaskCount() };

@@ -11,7 +11,7 @@ const EVENT_DEBOUNCE_MS = 200;
 // A steady event stream must still refresh the badge, so the debounce cannot postpone it past this.
 const EVENT_MAX_WAIT_MS = 1_000;
 
-/** Work Board navigation badge: distinct tasks matching the criteria chosen in Work Board settings. */
+/** Work Board navigation badge: the tasks waiting on the owner, unless switched off in Work Board settings. */
 export function useOpenTasksBadge(): ExperimentalBadge | null {
   const rpc = useTasksRpc();
   const rpcRef = useRef(rpc);
@@ -37,9 +37,9 @@ export function useOpenTasksBadge(): ExperimentalBadge | null {
         while (request.isMounted && request.refreshQueued) {
           request.refreshQueued = false;
           try {
-            const { count, counts, criteria } = await rpcRef.current.call("navigationBadge", null);
+            const { count } = await rpcRef.current.call("navigationBadge", null);
             if (request.isMounted)
-              setBadge(count > 0 ? { count, label: badgeLabel(count, counts, criteria) } : null);
+              setBadge(count > 0 ? { count, label: badgeLabel(count) } : null);
           } catch {}
         }
       } finally {

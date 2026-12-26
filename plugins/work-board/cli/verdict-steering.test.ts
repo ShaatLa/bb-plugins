@@ -11,14 +11,14 @@ afterEach(async () => {
 type Sent = { threadId: string; mode: string; input: Array<{ text: string }> };
 const OWNER = { kind: "person", threadId: null, name: "Owner" };
 
-describe("steering reviewer verdicts to the lead", () => {
+describe("plan verdict delivery", () => {
   describe("plan verdicts", () => {
     const PLAN = "# Plan\n\n## Steps\nAdd the table.\n";
     const AUTHOR = "thr_author";
     const SUBMITTER = "thr_submitter";
     const REVIEWER = "thr_reviewer";
 
-    async function plans(on: boolean | null) {
+    async function plans() {
       const { bb, harness } = createFakePluginHost({
         pluginId: "work-board",
         sdk: { threads: { get: async ({ threadId }: { threadId: string }) => makeThreadResponse({ id: threadId, status: "active" }), send: async () => ({}) } },
@@ -27,7 +27,6 @@ describe("steering reviewer verdicts to the lead", () => {
       await plugin(bb);
       await harness.runCli(["project", "create", "--name", "Example", "--prefix", "EXA"]);
       bb.storage.database().prepare("UPDATE projects SET planning = 'optional'").run();
-      if (on !== null) await harness.runCli(["config", "set", "steerReviewerVerdicts", on ? "on" : "off", "--project", "EXA"]);
       await harness.runCli(["create", "--project", "EXA", "--title", "Planned work"]);
       const run = (args: string[], threadId: string) => harness.runCli(args, { threadId });
       const ok = async (args: string[], threadId: string) => {
@@ -42,25 +41,25 @@ describe("steering reviewer verdicts to the lead", () => {
       return { harness, ok, modesTo, taskId };
     }
 
-    it.each([[true, "steer-if-active"], [false, "queue-if-active"], [null, "queue-if-active"]] as const)("with the project switch %s, an agent reviewer's changes request and approval reach the submitter %s and the copy stays queued", async (on, mode) => {
-      const { ok, modesTo } = await plans(on);
+    it("queues an agent reviewer's changes request and approval to the submitter and the author", async () => {
+      const { ok, modesTo } = await plans();
       await ok(["plan", "note", "EXA-1", "--version", "1", "--body", "Fix it."], REVIEWER);
       await ok(["plan", "feedback", "EXA-1", "--version", "1"], REVIEWER);
-      expect(modesTo(SUBMITTER)).toEqual([mode]);
+      expect(modesTo(SUBMITTER)).toEqual(["queue-if-active"]);
       expect(modesTo(AUTHOR)).toEqual(["queue-if-active"]);
       await ok(["plan", "edit", "EXA-1", "--section", "Steps", "--body", "## Steps\nAdd the users table.\n", "--base-version", "1", "--summary", "Specific"], AUTHOR);
       await ok(["plan", "reply", "EXA-1", "N1", "--body", "Done.", "--addressed"], AUTHOR);
       await ok(["plan", "submit", "EXA-1"], SUBMITTER);
       await ok(["plan", "resolve", "EXA-1", "N1", "--version", "2"], REVIEWER);
       await ok(["plan", "approve", "EXA-1", "--version", "2"], REVIEWER);
-      expect(modesTo(SUBMITTER).at(-1)).toBe(mode);
+      expect(modesTo(SUBMITTER).at(-1)).toBe("queue-if-active");
       expect(modesTo(AUTHOR).at(-1)).toBe("queue-if-active");
       // The reviewer's wake on submit and a resubmission stay queued.
       expect(modesTo(REVIEWER).every((entry) => entry === "queue-if-active")).toBe(true);
     });
 
-    it("keeps the owner's decisions and state changes queued even when the project steers", async () => {
-      const { harness, modesTo, taskId } = await plans(true);
+    it("queues the owner's decisions and state changes", async () => {
+      const { harness, modesTo, taskId } = await plans();
       expect(await harness.callRpc("approvePlan", { taskId, author: OWNER })).toMatchObject({ ok: true });
       expect(await harness.callRpc("setTaskPlanState", { taskId, state: "changes_requested", author: OWNER })).toMatchObject({ ok: true });
       for (const thread of [SUBMITTER, AUTHOR]) expect(modesTo(thread).length).toBeGreaterThan(0);

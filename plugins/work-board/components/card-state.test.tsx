@@ -46,12 +46,6 @@ it("counts one question without a number and reads a pending owner interaction a
   expect(label({ activity: activity("working", { sessions: [{ threadId: "thr_example", title: "Lead", role: "worker", state: "waiting-owner" }] }) })).toBe("Waiting for you");
 });
 
-it("names a plan approval as such in the tooltip", () => {
-  const view = cardState({ unanswered: 3, approvals: 1 }, NOW);
-  expect(view.state?.label).toBe("Waiting for you · 3");
-  expect(view.details).toEqual(["1 plan awaiting your approval", "2 open questions for you"]);
-});
-
 it("reads a failed thread as Error and names it in the tooltip", () => {
   const view = cardState({ health: { failed: [{ threadId: "thr_example", title: "Broken worker", failedAt: "2026-01-01T11:00:00.000Z" }] } }, NOW);
   expect(view.state).toEqual({ kind: "error", label: "Error" });

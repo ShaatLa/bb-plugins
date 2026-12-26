@@ -1,9 +1,8 @@
 import { useEffect, useState } from "react";
 import { useSettings } from "@get-bb/plugin-sdk/app";
 import { useTasksRpc } from "../shell/data.js";
-import { BADGE_CRITERIA, BADGE_CRITERION_LABELS } from "../shared/badge.js";
 import {
-  BADGE_FIELDS, GLOBAL_SETTING_DEFAULTS, OPEN_THREADS_IN, OPEN_THREADS_IN_LABELS, START_SCREENS,
+  GLOBAL_SETTING_DEFAULTS, OPEN_THREADS_IN, OPEN_THREADS_IN_LABELS, START_SCREENS,
   type GlobalSettingKey, type GlobalSettingsPatch,
 } from "../shared/global-settings.js";
 import { SelectRow, SettingsCard, SwitchRow, useSaveStatus } from "./settings-card.js";
@@ -48,13 +47,11 @@ export function GeneralSettings() {
           options={OPEN_THREADS_IN.map((target) => [target, OPEN_THREADS_IN_LABELS[target]] as const)}
           onChange={(openThreadsIn) => void links.track(() => write({ openThreadsIn }), undefined, "openThreadsIn")} hint="Agent Hub falls back to bb chat when it is not installed." />
       </SettingsCard>
-      <SettingsCard title="Navigation badges" save={badges.status}
+      <SettingsCard title="Navigation badge" save={badges.status}
         description="Which tasks the navigation badge counts."
-        details="Tasks matching a switch that is on are counted in the Work Board navigation badge; a task matching several counts once.">
-        {BADGE_CRITERIA.map((criterion) => (
-          <SwitchRow key={criterion} label={BADGE_CRITERION_LABELS[criterion]} checked={value(BADGE_FIELDS[criterion])} disabled={badges.busy || !loaded}
-            onChange={(on) => void badges.track(() => write({ [BADGE_FIELDS[criterion]]: on }), undefined, BADGE_FIELDS[criterion])} />
-        ))}
+        details="With the switch on, the Work Board navigation badge counts the tasks waiting on you.">
+        <SwitchRow label="Tasks waiting on you" checked={value("badgeWaitingOnOwner")} disabled={badges.busy || !loaded}
+          onChange={(on) => void badges.track(() => write({ badgeWaitingOnOwner: on }), undefined, "badgeWaitingOnOwner")} />
       </SettingsCard>
       <StorageSettings />
     </div>

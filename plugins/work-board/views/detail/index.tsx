@@ -274,7 +274,7 @@ function SubTasksSection({
           </span>
           <span className="min-w-0 flex-1 truncate">{subtask.title}</span>
           {subtask.archivedAt ? <span className="text-xs text-muted-foreground">Archived</span> : null}
-          <QuestionCount count={questionCounts.data?.get(subtask.id)} approvals={questionCounts.details?.get(subtask.id)?.planApproval ? 1 : 0} />
+          <QuestionCount count={questionCounts.data?.get(subtask.id)} />
         </button>
       ))}
       {adding && surfaceMode === "owner" && !task.archivedAt ? (

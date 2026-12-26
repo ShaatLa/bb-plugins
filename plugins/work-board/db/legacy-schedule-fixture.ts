@@ -22,7 +22,7 @@ export function legacyBoard(db: Database, ids?: FixtureIds) {
   const now = "2026-01-01T09:00:00.000Z";
   initializeTasksSchema(db);
   const projectId = ids?.projectId ?? createUlid();
-  db.prepare("INSERT INTO projects(id, name, prefix, next_task_number, color, linked_bb_project_id, status_notifications, auto_archive_after_days, stale_idle_minutes, created_at) VALUES (?, 'Example', 'EXA', 7, 'blue', 'proj_example', 'all', 'off', '45', ?)").run(projectId, now);
+  db.prepare("INSERT INTO projects(id, name, prefix, next_task_number, color, linked_bb_project_id, auto_archive_after_days, created_at) VALUES (?, 'Example', 'EXA', 7, 'blue', 'proj_example', 'off', ?)").run(projectId, now);
   const card = (number: number, title: string, status: string) => {
     const id = ids ? [ids.template, ids.pending, ids.completed, ids.parent, ids.once, ids.expired][number - 1]! : createUlid();
     db.prepare("INSERT INTO tasks(id, project_id, number, title, description, status, priority, position, created_at, updated_at) VALUES (?, ?, ?, ?, 'Original body', ?, 'none', ?, ?, ?)").run(id, projectId, number, title, status, number, now, now);

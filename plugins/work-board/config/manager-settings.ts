@@ -6,7 +6,7 @@ import { writeActiveCardLimit } from "../active-limit";
 import { writeAutoLimitSetting } from "../active-limit/auto";
 import { getAutoLimit } from "../active-limit/store";
 import { assignManager } from "../attention/manager-claim";
-import { configuredManager, getModeRow, kindState } from "../attention/modes";
+import { configuredManager } from "../attention/modes";
 import { readOracleSettings, uiOracleEnabled, writeOracleBinding, writeOracleCardSetting, writeOracleMode, writeUiOracleEnabled } from "../attention/oracle-settings";
 import { ORACLE_CARD_SETTINGS, oracleSettingOf, type OracleCardSetting } from "../shared/oracle";
 import { attentionService } from "../attention/service";
@@ -16,7 +16,7 @@ import { notifyQueueChanged, queueMode, setQueueMode } from "../queue/store";
 import { TRIAGE_KEY, setTriageEnabled, triageEnabled } from "../triage/store";
 import { activeCardLimitSchema, isAutoLimitKey } from "../shared/active-limit";
 import { managerProblemText } from "../shared/attention";
-import { archiveSettingSchema, maxPlanIterationsSchema, planExemptionPolicySchema, planningSchema, sessionRoleInstructionsSchema } from "../shared/project-settings";
+import { archiveSettingSchema, maxPlanIterationsSchema, planExemptionPolicySchema, planningSchema } from "../shared/project-settings";
 import { assertNoSecrets } from "../shared/secret-guard";
 import { DEFAULT_TASK_STATUSES, type TaskStatusDefinition } from "../shared/statuses";
 import { isCanceledStatus } from "../shared/status-roles";
@@ -43,9 +43,7 @@ const SETTINGS = {
   [TRIAGE_KEY]: { subject: "triage is turned off", schema: archiveSettingSchema },
   autoPause: { subject: "automatic pause is turned on", schema: archiveSettingSchema },
   queueMode: { subject: "the work queue mode (off, on) is changed", schema: archiveSettingSchema },
-  attentionMode: { subject: "stale-status notices are changed", schema: z.enum(["off", "live"]) },
   manager: { subject: "the manager thread is changed", schema: threadOrNull },
-  sessionRoleInstructions: { subject: "session role instructions are changed", schema: sessionRoleInstructionsSchema },
   oracleMode: { subject: "the Oracle mode is changed", schema: z.enum(["test", "autonomous"]) },
   oracleThread: { subject: "the Oracle thread is changed", schema: threadOrNull },
   oracleSessionType: { subject: "the Oracle session type is changed", schema: ORACLE_CARD_SETTINGS.sessionType },
@@ -114,7 +112,6 @@ export function normalizeManagerSetting(key: string, value: unknown): unknown {
   if (key === "autoPause" && value === "ab") throw new Error("the A/B trial was ended; choose on or off");
   const parsed = setting.schema.safeParse(value);
   if (!parsed.success) throw new Error(`Invalid value for ${key}: ${parsed.error.issues.map((issue) => issue.message).join("; ")}`);
-  if (key === "sessionRoleInstructions") assertNoSecrets((parsed.data as string | null) ?? undefined, "session role instructions");
   return parsed.data;
 }
 
@@ -174,9 +171,7 @@ function priorOf(bb: BbPluginApi, store: TasksApiStore, projectId: string, key: 
     case "triage": return triageEnabled(db, projectId) ? "on" : "off";
     case "autoPause": return pauseMode(db, projectId);
     case "queueMode": return queueMode(db, projectId);
-    case "attentionMode": return { mode: kindState(db, projectId).effective.mode, generation: getModeRow(db, projectId).effective_generation, manager: configuredManager(db, projectId) };
     case "manager": return configuredManager(db, projectId);
-    case "sessionRoleInstructions": return project.sessionRoleInstructions ?? null;
   }
 }
 
@@ -219,8 +214,6 @@ export async function writeManagerSetting(bb: BbPluginApi, store: TasksApiStore,
     setPauseMode(db, projectId, value as "off" | "on", authorize); published();
   } else if (key === "queueMode") {
     setQueueMode(db, projectId, value as "off" | "on", "owner", authorize); published();
-  } else if (key === "attentionMode") {
-    await attentionService(bb).setMode({ trackerId: projectId, mode: value as "off" | "live" }, authorize); published();
   } else if (key === "manager") {
     if (value !== null) {
       const lookup = await attentionService(bb).lookupManager(value as string);

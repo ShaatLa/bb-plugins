@@ -4,9 +4,8 @@
  */
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { isClosedIn } from "../db/status-sql";
-import { freedSlotMode } from "../queue/auto-settings";
 import { queuePhase, zoneOf } from "../queue/store";
-import { FREED_SLOT_MODE_NAMES, STARTED_CAP_FACTOR, type SlotRule } from "../shared/active-limit";
+import { STARTED_CAP_FACTOR, type SlotRule } from "../shared/active-limit";
 import { resolveRoles, ROLE_DEFAULTS } from "../shared/status-roles";
 import type { SlotHolder } from "./occupancy";
 import { getLimit } from "./store";
@@ -77,13 +76,12 @@ export function lastStepOf(db: Database, projectId: string): (status: string) =>
  * returned function then words the cause. `holders` are of the count the grant was judged by; with them an urgent start past the started cap says so.
  */
 export function slotRuling(db: Database, projectId: string, taskId: string, options: { holders?: readonly SlotHolder[] } = {}): (cause: string) => string {
-  const mode = freedSlotMode(db, projectId);
   const card = cardStates(db, projectId, { taskId }).get(taskId);
-  const rule: SlotRule = card?.urgent ? "Urgent" : card && mode === "finish_first" && lastStepOf(db, projectId)(card.status) ? "Last step" : card?.started ? "Started" : "New";
+  const rule: SlotRule = card?.urgent ? "Urgent" : card && lastStepOf(db, projectId)(card.status) ? "Last step" : card?.started ? "Started" : "New";
   let exempt = "";
   if (rule === "Urgent" && options.holders) {
     const { cap, started } = startCap(db, projectId, options.holders);
-    if (cap !== null && started.size >= cap && !started.has(taskId)) exempt = ", exempt from started cap";
+    if (cap !== null && started.size >= cap && !started.has(taskId)) exempt = " (exempt from started cap)";
   }
-  return (cause) => `${rule}: ${cause} (${FREED_SLOT_MODE_NAMES[mode]}${exempt})`;
+  return (cause) => `${rule}: ${cause}${exempt}`;
 }

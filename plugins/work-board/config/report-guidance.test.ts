@@ -17,7 +17,6 @@ it("stages, discovers, validates and removes guidance independently of routes", 
     bb.storage.database().prepare("INSERT INTO report_type_routes(project_id,kind,route) VALUES (?,?,?)").run(projectId, "legacy", "lead");
     expect((await list()).find(t => t.kind === "legacy")?.when).toBeNull();
     await set("reportTypes.legacy", "manager");
-    await set("reportDeliveryModes.legacy", "steer");
     await set("reportWhen.legacy", null);
     await expect(set("reportTypes.custom", "lead")).rejects.toThrow(/reportWhen\.custom/);
     await expect(set("reportWhen.custom", 1)).rejects.toThrow(/string/);

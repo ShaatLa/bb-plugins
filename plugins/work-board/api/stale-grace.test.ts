@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { createStore, registerTasksApi } from ".";
 import { registerTasksCli } from "../cli";
-import { POST_MERGE_REVIEW_GRACE_MS, staleStatusObservations } from "../attention/observe";
+import { POST_MERGE_REVIEW_GRACE_MS } from "../attention/observe";
 import { prIdentity } from "../shared/git-sync";
 
 const HOUR = 60 * 60 * 1000;
@@ -34,7 +34,7 @@ function setup() {
   };
   const card = (status: string) => store.tasks.createTask({ projectId: project.id, title: status, status });
   const flags = (taskId: string, nowMs = NOW) => store.tasks.staleStatusFlags([taskId], undefined, nowMs).get(taskId) ?? [];
-  const observed = (taskId: string, nowMs = NOW) => staleStatusObservations(db, [taskId], undefined, nowMs)[0]!.signals.no_open_pr.present;
+  const observed = (taskId: string, nowMs = NOW) => flags(taskId, nowMs).includes("no_open_pr");
   return { bb, harness, store, project, db, link, card, flags, observed };
 }
 

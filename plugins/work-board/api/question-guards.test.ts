@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { createStore, registerTasksApi } from ".";
-import { navigationBadgeCounts } from "./badge";
+import { navigationBadgeCount } from "./badge";
 import { registerTasksCli } from "../cli";
 import { createStructuredStore } from "../structured/store";
 import { DEFAULT_TASK_STATUSES } from "../shared/statuses.js";
@@ -42,7 +42,7 @@ describe("an agent cannot close a card while an owner question is open", () => {
     const check = await f.ask("check", "Does it work?");
     const answered = await f.ask("decision", "Which color?");
     await f.structured.handlers.answerQuestion({ questionId: answered.id, revision: 1, selectedOptionIds: [answered.options[0]!.id], authorName: "Owner" });
-    expect(navigationBadgeCounts(f.bb, ["waiting_on_owner"]).counts).toEqual({ waiting_on_owner: 1 });
+    expect({ waiting_on_owner: navigationBadgeCount(f.bb) }).toEqual({ waiting_on_owner: 1 });
     await f.harness.callRpc(method, { ...f.agent, status: "canceled" });
     expect(f.status()).toBe("canceled");
     const questions = (await f.structured.handlers.listQuestions({ taskId: f.task.id })).questions;
@@ -51,7 +51,7 @@ describe("an agent cannot close a card while an owner question is open", () => {
       await expect(f.structured.handlers.answerQuestion({ questionId: q.id, revision: 1, selectedOptionIds: [q.options[0]!.id], authorName: "Owner" })).rejects.toThrow(/withdrawn/);
     }
     expect(questions.find(item => item.id === answered.id)).toMatchObject({ answeredBy: "Owner", selectedOptionIds: [answered.options[0]!.id] });
-    expect(navigationBadgeCounts(f.bb, ["waiting_on_owner"]).counts).toEqual({ waiting_on_owner: 0 });
+    expect({ waiting_on_owner: navigationBadgeCount(f.bb) }).toEqual({ waiting_on_owner: 0 });
     expect(await f.structured.handlers.questionCounts({ taskIds: [f.task.id] })).toMatchObject({ counts: [{ unanswered: 0, waitingOnOwner: false }] });
     expect(f.store.tasks.listTasks({ waitingOnOwner: true })).toEqual([]);
     expect(f.store.tasks.listComments(f.task.id).filter(c => c.body.includes("Reason: Card canceled"))).toHaveLength(2);
@@ -111,7 +111,7 @@ describe("an agent cannot close a card while an owner question is open", () => {
   it("clears Waiting on me and its badge after a decision is withdrawn", async () => {
     const f = setup();
     const decision = await f.ask("decision");
-    const badges = () => navigationBadgeCounts(f.bb, ["waiting_on_owner"]).counts;
+    const badges = () => ({ waiting_on_owner: navigationBadgeCount(f.bb) });
     expect(badges()).toEqual({ waiting_on_owner: 1 });
     await f.structured.handlers.withdrawQuestion({ taskId: f.task.id, questionId: decision.id, revision: 1, reason: "Review canceled", authorName: "Agent" });
     expect(badges()).toEqual({ waiting_on_owner: 0 });

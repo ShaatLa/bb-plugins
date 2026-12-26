@@ -1,7 +1,7 @@
 /**
  * Reminds a card's lead that stopped with nothing to wake it, then tells the manager once.
  *
- * It lives on the stale-status attention ledger (occurrences, attempts, receipts, withdrawals and the dispatch gate) under
+ * It lives on the attention ledger (occurrences, attempts, receipts, withdrawals and the dispatch gate) under
  * its own kind and project switch. A "stop" is the cards one lead at one completed turn is told about, as its
  * occurrences; a card that becomes eligible after a notice went out starts another. A turn made only by the reminder, or
  * a compaction, leaves a stop as it is; a wait, another turn, a new lead or a card that stops being eligible ends it.
@@ -61,8 +61,7 @@ export function leadCards(db: Database, trackerId: string, nowMs = Date.now()): 
        -- A running check of a linked open PR wakes the lead when it ends. An old snapshot and a required check that never reported are not one.
        AND NOT EXISTS (SELECT 1 FROM task_pr_links l JOIN git_pr_snapshots s ON s.project_id=t.project_id AND s.identity=l.identity JOIN json_each(s.payload,'$.checks') k
          WHERE l.task_id=t.id AND COALESCE(json_extract(l.payload,'$.excluded'),0)=0 AND json_extract(s.payload,'$.state') IN ('open','draft') AND json_extract(s.payload,'$.observedAt') > ?
-           AND json_extract(k.value,'$.state')='pending' AND json_extract(k.value,'$.app')<>'required'
-           AND json_extract(k.value,'$.name') NOT IN (SELECT i.value FROM git_sync_projects g, json_each(g.payload,'$.prWaitIgnoredChecks') i WHERE g.project_id=t.project_id))
+           AND json_extract(k.value,'$.state')='pending' AND json_extract(k.value,'$.app')<>'required')
      ORDER BY t.number`,
   ).all(trackerId, waitFloor, waitFloor);
   if (!rows.length) return [];
@@ -377,7 +376,7 @@ function createLeadIdle(bb: BbPluginApi) {
   async function sweepTracker(trackerId: string, plugins: PluginWaits): Promise<void> {
     const mode = syncLeadMode(db, trackerId);
     await reconcileManagerQueues(trackerId);
-    // Settles half-made sends and deletes queued rows of withdrawn notices, stale-status on or off.
+    // Settles half-made sends and deletes queued rows of withdrawn notices, reminders on or off.
     await attentionService(bb).recover(trackerId, true);
     if (!mode.live) return;
     const threshold = db.prepare<[string], { minutes: number }>("SELECT lead_idle_minutes AS minutes FROM projects WHERE id=?").get(trackerId)!.minutes * 60_000;

@@ -59,7 +59,7 @@ async function setup(planning: "off" | "optional" | "required" = "required") {
   const id = (key: string) => f.store.tasks.getTaskByKey(key)!.id;
   const rows = (sql: string, ...args: unknown[]) => f.db.prepare(sql).all(...(args as never[])) as Record<string, unknown>[];
   const snapshot = (key: string) => ({
-    record: rows("SELECT route, critical FROM task_triage WHERE task_id=?", id(key)),
+    record: rows("SELECT route FROM task_triage WHERE task_id=?", id(key)),
     exemption: rows("SELECT reason FROM task_plan_exemptions WHERE task_id=?", id(key)),
     queued: rows("SELECT thread_id FROM task_queue WHERE task_id=?", id(key)),
     comments: f.store.tasks.listComments(id(key)).length,
@@ -77,12 +77,12 @@ describe("triage", () => {
     f.db.prepare("UPDATE tasks SET progress_note='Initial state', progress_kind='ready', progress_updated_at='2000-01-01T00:00:00.000Z', progress_updated_by='Lead' WHERE id=?").run(fast.id);
     const before = f.store.tasks.getTask(fast.id)!;
     await f.triaged(fast.key, "fast_track");
-    await f.triaged(planned.key, "planning", { critical: true });
+    await f.triaged(planned.key, "planning");
 
-    expect(f.snapshot(fast.key)).toMatchObject({ record: [{ route: "fast_track", critical: 0 }], exemption: [{ reason: "Small, well understood" }], queued: [{ thread_id: "start" }] });
-    expect(f.snapshot(planned.key)).toMatchObject({ record: [{ route: "planning", critical: 1 }], exemption: [], queued: [{ thread_id: "start" }] });
+    expect(f.snapshot(fast.key)).toMatchObject({ record: [{ route: "fast_track" }], exemption: [{ reason: "Small, well understood" }], queued: [{ thread_id: "start" }] });
+    expect(f.snapshot(planned.key)).toMatchObject({ record: [{ route: "planning" }], exemption: [], queued: [{ thread_id: "start" }] });
     expect(f.comments(fast.key)).toContain(`Triage: ${fast.key} → Fast Track by @thread:${MANAGER}: Small, well understood; plan exemption recorded`);
-    expect(f.comments(planned.key)).toContain(`Triage: ${planned.key} → Planning (critical) by @thread:${MANAGER}: Small, well understood`);
+    expect(f.comments(planned.key)).toContain(`Triage: ${planned.key} → Planning by @thread:${MANAGER}: Small, well understood`);
     const after = f.store.tasks.getTask(fast.id)!;
     expect(before.progressKind).toBe("ready");
     expect([after.progressNote, after.progressKind, after.progressUpdatedAt, after.status]).toEqual([before.progressNote, "ready", before.progressUpdatedAt, "todo"]);
@@ -107,7 +107,6 @@ describe("triage", () => {
     const f = await setup();
     const card = f.card("Example", "todo");
     await f.refused(card.key, "fast_track", /only the manager/, {}, LEAD_A);
-    await f.refused(card.key, "fast_track", /critical card takes the planning route/, { critical: true });
     await f.refused(card.key, "planning", /needs a reason/, { reason: "  " });
 
     await f.setTriage("off");
@@ -176,56 +175,12 @@ describe("triage", () => {
     expect(f.status(card.key)).toBe("in_progress");
   });
 
-  it("keeps a critical card out of work until the owner approves, also with Todo and Planning after In progress", async () => {
-    const f = await setup("optional");
-    const card = f.card("Risky change", "todo");
-    const statuses = f.store.tasks.getProject(f.tracker.id)!.statuses!;
-    const early = statuses.filter((status) => status.id === "todo" || status.id === "planning"), rest = statuses.filter((status) => !early.includes(status));
-    rest.splice(rest.findIndex((status) => status.id === "in_progress") + 1, 0, ...early);
-    f.store.tasks.updateProject(f.tracker.id, { planning: "optional", statuses: rest, workflowPolicy: { ...f.store.tasks.getProject(f.tracker.id)!.workflowPolicy, planningStatus: "planning" } as never });
-    await f.triaged(card.key, "planning", { critical: true });
-    const move = () => f.run(["update", card.key, "--status", "in_progress"]);
-    expect((await move()).stderr).toContain("only after the owner approves");
-    expect(await f.attachLead(card.key)).not.toMatchObject({ ok: false });
-    expect(f.status(card.key)).toBe("planning");
-    expect((await move()).stderr).toContain("only after the owner approves");
-    expect(f.status(card.key)).toBe("planning");
-  });
-
-  it("keeps a critical card out of work from a marked status and into a work column listed before In progress", async () => {
-    const f = await setup("optional");
-    const statuses = f.store.tasks.getProject(f.tracker.id)!.statuses!.map((status) => (status.id === "todo" ? { ...status, requiresApprovedPlan: true } : status));
-    const review = statuses.find((status) => status.id === "in_review")!, rest = statuses.filter((status) => status !== review);
-    rest.splice(rest.findIndex((status) => status.id === "in_progress"), 0, review);
-    f.store.tasks.updateProject(f.tracker.id, { statuses: rest });
-    const card = f.card("Risky change", "todo");
-    await f.triaged(card.key, "planning", { critical: true });
-    const refused = async (to: string) => {
-      const before = f.status(card.key);
-      const result = await f.run(["update", card.key, "--status", to]);
-      expect(result.stderr, to).toContain("only after the owner approves");
-      expect(f.status(card.key)).toBe(before);
-    };
-    for (const to of ["in_progress", "in_review", "done"]) await refused(to);
-    await f.attachLead(card.key);
-    expect(f.status(card.key)).toBe("planning");
-    await f.call("saveTaskPlan", { taskId: card.id, baseVersion: 0, op: "replace", body: PLAN, summary: "First plan", author: { kind: "agent", threadId: LEAD_A, name: "Lead" } });
-    await f.ok(["plan", "submit", card.key, "--reviewer", REVIEWER], LEAD_A);
-    await f.ok(["plan", "approve", card.key, "--version", "1"], REVIEWER);
-    for (const to of ["in_progress", "in_review", "done"]) await refused(to);
-    // A card already in a work column gets no pass either; canceling stays open.
-    f.db.prepare("UPDATE tasks SET status='in_review' WHERE id=?").run(card.id);
-    await refused("in_progress");
-    await f.ok(["update", card.key, "--title", "Renamed"]);
-    await f.ok(["update", card.key, "--status", "canceled"]);
-  });
-
   it("drops the route when the card moves to another tracker, keeping the triage comment", async () => {
     const f = await setup();
     const other = f.store.tasks.createProject({ name: "Other", prefix: "OTH", color: "blue" });
     await f.ok(["config", "set", "triage", "on", "--project", other.prefix]);
     const card = f.card("Moved", "todo");
-    await f.triaged(card.key, "planning", { critical: true });
+    await f.triaged(card.key, "planning");
     await f.call("moveTaskToProject", { taskId: card.id, projectId: other.id });
     expect(f.rows("SELECT * FROM task_triage WHERE task_id=?", card.id)).toEqual([]);
     expect(f.store.tasks.listComments(card.id).some((comment) => comment.body.startsWith("Triage: "))).toBe(true);
@@ -309,77 +264,8 @@ describe("triage routes", () => {
   });
 });
 
-describe("critical card", () => {
-  it("takes no plan exemption, and the manager's re-triage to Fast Track still works", async () => {
-    const f = await setup();
-    const card = f.card("Risky change", "todo");
-    await f.triaged(card.key, "planning", { critical: true });
-    const authorization = await f.harness.callAgentTool(PLAN_EXEMPTION_AUTHORIZE_TOOL, { key: card.key, enabled: true, reason: "small" }, { threadId: MANAGER } as never);
-    expect(authorization).toMatchObject({ isError: true });
-    expect(answer(authorization)).toContain("is critical");
-
-    // A record that is already there does not act either.
-    writeExemption(f.db, card.id, { reason: "small", byThreadId: MANAGER, at: new Date().toISOString() });
-    const project = () => f.store.tasks.getProject(f.tracker.id)!;
-    expect(planExemptionActive(f.db, f.store.tasks.getTask(card.id)!, project())).toBe(false);
-    expect((await f.run(["update", card.key, "--status", "in_progress"])).exitCode).not.toBe(0);
-
-    await f.triaged(card.key, "fast_track");
-    expect(f.snapshot(card.key)).toMatchObject({ record: [{ route: "fast_track", critical: 0 }] });
-    expect(planExemptionActive(f.db, f.store.tasks.getTask(card.id)!, project())).toBe(true);
-  });
-
-  it("frees its idle lead's slot while the plan waits for the owner", async () => {
-    const f = await setup();
-    const card = f.card("Risky change", "todo");
-    await f.triaged(card.key, "planning", { critical: true });
-    await f.attachLead(card.key);
-    await f.call("saveTaskPlan", { taskId: card.id, baseVersion: 0, op: "replace", body: PLAN, summary: "First plan", author: { kind: "agent", threadId: LEAD_A, name: "Lead" } });
-    await f.ok(["plan", "submit", card.key, "--reviewer", REVIEWER], LEAD_A);
-    const holders = () => computeOccupancy(f.db, f.tracker.id).holders.map((holder) => holder.taskId);
-    expect(holders()).toContain(card.id);
-    await f.ok(["plan", "approve", card.key, "--version", "1"], REVIEWER);
-    expect(holders()).not.toContain(card.id);
-  });
-
-  it("waits for the owner after the reviewer approves, also where planning is optional", async () => {
-    const f = await setup("optional");
-    const card = f.card("Risky change", "todo");
-    await f.triaged(card.key, "planning", { critical: true });
-    await f.call("saveTaskPlan", { taskId: card.id, baseVersion: 0, op: "replace", body: PLAN, summary: "First plan", author: { kind: "agent", threadId: LEAD_A, name: "Lead" } });
-    await f.ok(["plan", "submit", card.key, "--reviewer", REVIEWER], LEAD_A);
-    const move = () => f.run(["update", card.key, "--status", "in_progress"]);
-    expect((await move()).exitCode).not.toBe(0);
-
-    const approved = await f.ok(["plan", "approve", card.key, "--version", "1"], REVIEWER);
-    expect(approved).toContain("owner approval is pending");
-    expect(approved).not.toContain("plan v1 approved");
-    const plan = () => f.rows("SELECT state, reviewer_kind, approved_version FROM task_plans WHERE task_id=?", card.id)[0]!;
-    expect(plan()).toEqual({ state: "in_review", reviewer_kind: "owner", approved_version: null });
-    expect(f.rows("SELECT reviewer_kind, outcome FROM task_plan_reviews WHERE task_id=? ORDER BY id", card.id)).toEqual([{ reviewer_kind: "thread", outcome: "approved" }, { reviewer_kind: "owner", outcome: "pending" }]);
-    expect(f.sendBodies(LEAD_A).join("\n")).toContain("owner approval is pending");
-    const counts = async () => ((await f.call("questionCounts", { taskIds: [card.id] })) as { counts: { waitingOnOwner: boolean; unanswered: number; planApproval: boolean }[] }).counts[0]!;
-    expect(await counts()).toMatchObject({ waitingOnOwner: true, unanswered: 1, planApproval: true });
-    expect(autoCardBlock(f.db, card.id)).toBe("the card waits for an owner decision");
-    expect(unassignedCandidateSkip(f.db, card.id)).toBe("the card waits for an owner decision");
-    // With planning off the owner cannot approve, so nothing advertises or holds for it.
-    f.store.tasks.updateProject(f.tracker.id, { planning: "off" });
-    expect(await counts()).toMatchObject({ waitingOnOwner: false, unanswered: 0, planApproval: false });
-    expect(unassignedCandidateSkip(f.db, card.id)).toBeNull();
-    f.store.tasks.updateProject(f.tracker.id, { planning: "optional" });
-    const refused = await move();
-    expect(refused.exitCode).not.toBe(0);
-    expect(refused.stderr + refused.stdout).toContain("only after the owner approves");
-
-    await f.call("approvePlan", { taskId: card.id, author: { kind: "person", threadId: null, name: "Owner" } });
-    expect(plan().state).toBe("approved");
-    expect(f.sendBodies(LEAD_A).join("\n")).toContain("plan v1 approved by the owner");
-    expect(f.sendBodies(REVIEWER).join("\n")).not.toContain("approved by the owner");
-    expect(await counts()).toMatchObject({ waitingOnOwner: false, unanswered: 0, planApproval: false });
-    expect((await move()).exitCode).toBe(0);
-  });
-
-  it("is approved by the reviewer alone when the card is not critical", async () => {
+describe("a planning route card", () => {
+  it("is approved by the reviewer alone", async () => {
     const f = await setup("optional");
     const card = f.card("Ordinary change", "todo");
     await f.triaged(card.key, "planning");

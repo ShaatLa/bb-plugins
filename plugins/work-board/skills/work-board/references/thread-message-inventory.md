@@ -4,7 +4,7 @@ Inventory follows the producers into direct send, queue append, receipt delivery
 
 | Message and trigger | Current recipient | Current control | Impact of turning off the chat delivery |
 |---|---|---|---|
-| Configured report or incident | Card lead and/or project manager | `reportTypes.<kind>` selects recipients (`lead`, `manager`, `both`, `none`, or `up`: lead to manager, anyone else to lead); `reportDeliveryModes.<kind>` selects queue or steer. An incident always queues to the manager. | Per-role outcomes are in `report-log`; helper reports do not replace Current state. |
+| Configured report or incident | Card lead and/or project manager | `reportTypes.<kind>` selects recipients (`lead`, `manager`, `both`, `none`, or `up`: lead to manager, anyone else to lead); reports are queued. An incident always goes to the manager. | Per-role outcomes are in `report-log`; helper reports do not replace Current state. |
 | Explicitly notified card comment | Selected card session; no parent fallback for an archived or stopping recipient | Per-comment notify, no project setting | Comment still exists; nobody is actively asked to read it. |
 | Decision created or newly marked | Current active lead only; no parent or manager fallback | Decision action, no project setting | Decision remains on the card; delivery outcome reports whether the lead was reached. |
 | Owner decision answer, or the answer of the bound Oracle session in autonomous mode | Asking session or existing card-session fallback; existing reachable-parent routing | None | Waiting session can remain paused or proceed unaware. |
@@ -12,7 +12,7 @@ Inventory follows the producers into direct send, queue append, receipt delivery
 | Owner check approve/reject, including outbox/held and final approved check | Asking/card session through check outbox and fallback | None | Acceptance outcome will not wake the responsible session. Keep persisted result and outbox semantics. |
 | Owner withdraws/replaces an already-answered check | Session that could act on the earlier answer | None | A session could act on withdrawn acceptance. |
 | Plan submission/reassignment wake | Assigned reviewer | None | Review can wait indefinitely. |
-| Plan approval / changes requested / owner direct verdict | Waiting submitter/author, reachable parent if archived | `steerReviewerVerdicts` for eligible reviewer verdicts | Author loses the instruction to proceed, revise, or wait at exhaustion. |
+| Plan approval / changes requested / owner direct verdict | Waiting submitter/author, reachable parent if archived | None | Author loses the instruction to proceed, revise, or wait at exhaustion. |
 | Informational copy of a plan verdict | Distinct other plan participant, after role resolution and deduplication | None | Only the duplicate informational wake is removed. |
 | Pending review paused/resumed because the first/last owner decision changed | Bound reviewer; on resume a separate copy to distinct authors/submitters | None | Reviewer can miss the resume; copy recipients lose context only. |
 | Approved plan reopened/changed while work is under way | Current eligible executor, deduped against verdict recipients | None | Running executor may continue against an unapproved plan. |
@@ -28,7 +28,6 @@ Inventory follows the producers into direct send, queue append, receipt delivery
 | Manual pause expires, or the event it waits for happens | Setter/eligible ancestor; manager fallback for owner-set pause; card fallback as applicable | Pause itself may be edited/canceled | Pause still expires, but nobody gets the chat prompt to resume or re-pause. |
 | A resume brings a paused card back, at once or when a slot frees | Card's current lead, when idle and not the one who resumed it; never merged into another queued notice | None | The lead learns of it only from the `Stale status` reminder. |
 | Working session in retry/recovery wait | Its eligible parent | Host `parentNotifications` and recovery eligibility | Parent may start a competing replacement without seeing the booked retry. |
-| Attention warning about missing active session, missing/open-PR state unreadable, closed-unmerged linked PR | Eligible executor where dispatchable; manager escalation for closed-unmerged PR | `attentionMode` controls existing live mode | Advisory/evidence remains but no fix/request reaches the expected person; avoid scoring suppression as an ignored heads-up. |
 | Build result, rerun, no start at 30 minutes or unfinished at 2 hours of a watched commit | Card's active lead when the notice is made, never a later one; a card comment without a live one | `commit watch` / `commit clear` per card | Lead that ended its turn is not woken. The message never ends a pause. |
 | Lead transfer/completed replacement notice | Former live lead | None | Role still changes, former lead may continue work without a prompt to stop. |
 | Failed restoration of a returned session's role | Reachable current lead other than the session, otherwise live project manager | None | Role remains empty until manually corrected; card history remains. |
@@ -37,5 +36,3 @@ Inventory follows the producers into direct send, queue append, receipt delivery
 Boundary: Card comments/system notices, realtime badge changes, CLI replies, and host-generated notices are separate unless a Work Board producer explicitly opens or appends a session turn. Keep them out of a chat-only switch. Queue deletion, turn admission and notification transport batching are mechanisms, not user-facing kinds.
 
 The three report switches are local to this machine and excluded from project archives. Disabled helper reports do not become card comments. Remaining direct-workflow and independent-sender switches are planned follow-up work.
-
-The old `reportDeliveryMode` key is retired: reads return null, writes use `reportDeliveryModes.<kind>`. New and recreated types default to queue.

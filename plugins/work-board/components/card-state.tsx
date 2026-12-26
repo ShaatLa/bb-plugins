@@ -22,10 +22,8 @@ export type CardStateKind = "waiting-owner" | "error" | "report" | "paused" | "w
 export type CardStateQueue = CardQueue & { readyPlace?: number };
 
 export interface CardStateInput {
-  /** Open questions and plan approvals the owner is waited on for; 0 on a closed card. */
+  /** Open questions the owner is waited on for; 0 on a closed card. */
   unanswered?: number;
-  /** How many of them are plan approvals, which are not questions. */
-  approvals?: number;
   activity?: TaskActivity;
   health?: ThreadHealth;
   report?: { kind: string; icon: StatusIconName; color: StatusColor; at?: string };
@@ -58,7 +56,7 @@ function scheduleText(start: CardScheduledStart): string | null {
 export const reportLabel = (kind: string) => kind.charAt(0).toUpperCase() + kind.slice(1).replaceAll("-", " ");
 
 /** The one state a board card or list row shows: the first that applies, in this order; of a report and a pause, the newer. */
-export function cardState({ unanswered = 0, approvals = 0, activity, health, report, pauses, blockedBy, queue, queueMetadata, queueOwner, scheduledStart, advisories, note }: CardStateInput, now: number): CardStateView {
+export function cardState({ unanswered = 0, activity, health, report, pauses, blockedBy, queue, queueMetadata, queueOwner, scheduledStart, advisories, note }: CardStateInput, now: number): CardStateView {
   const sessions = activity?.sessions ?? [];
   const askedInSession = sessions.some((session) => session.state === "waiting-owner");
   const failed = health?.failed ?? [];
@@ -88,8 +86,7 @@ export function cardState({ unanswered = 0, approvals = 0, activity, health, rep
   else if (queued) state = { kind: waits ? "blocked" : "queue", label: queued };
 
   const details = [
-    ...(unanswered > 0 && approvals ? [`${approvals} ${approvals === 1 ? "plan" : "plans"} awaiting your approval`] : []),
-    ...(unanswered > approvals ? [`${unanswered - approvals} open ${unanswered - approvals === 1 ? "question" : "questions"} for you`] : []),
+    ...(unanswered > 0 ? [`${unanswered} open ${unanswered === 1 ? "question" : "questions"} for you`] : []),
     ...failed.map((entry) => `Thread ${entry.title} failed${formatRelativeTime(entry.failedAt) ? ` ${formatRelativeTime(entry.failedAt)}` : ""}`),
     ...(activity?.hasFailure && !failed.length ? ["Linked thread failed"] : []),
     ...(report ? [`Report: ${reportLabel(report.kind)}`] : []),

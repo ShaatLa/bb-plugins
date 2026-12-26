@@ -35,28 +35,6 @@ it("settles interrupted journal entries as unknown at startup without retrying",
   } finally { await harness.dispose(); }
 });
 
-it("preserves each project's active routes and defaults through repeated startup", async () => {
-  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
-  try {
-    const store = createStore(bb), db = bb.storage.database();
-    const steer = store.tasks.createProject({ name: "Steer", prefix: "STR", color: "blue" });
-    const queue = store.tasks.createProject({ name: "Queue", prefix: "QUE", color: "blue" });
-    setReportRoute(db, steer.id, "ready", null);
-    setReportGuidance(db, steer.id, "custom", "when", "Send an update.");
-    setReportRoute(db, steer.id, "custom", "manager");
-    setReportRoute(db, steer.id, "gone", null);
-    const insertMode = db.prepare("INSERT INTO report_type_modes(project_id,kind,mode) VALUES (?, ?, 'steer')");
-    for (const kind of ["blocker", "custom", "question"]) insertMode.run(steer.id, kind);
-    initializeTasksSchema(db); initializeTasksSchema(db);
-    const modes = db.prepare<[string], {kind: string; mode: string}>("SELECT kind,mode FROM report_type_modes WHERE project_id=? ORDER BY kind");
-    expect(modes.all(steer.id)).toEqual([{ kind: "blocker", mode: "steer" }, { kind: "custom", mode: "steer" }, { kind: "question", mode: "steer" }]);
-    expect(modes.all(queue.id)).toEqual([]);
-    setReportRoute(db, steer.id, "question", null);
-    setReportRoute(db, steer.id, "question", "lead");
-    expect(modes.all(steer.id).map(row => row.kind)).toEqual(["blocker", "custom"]);
-  } finally { await harness.dispose(); }
-});
-
 it("upgrades an existing baseline database without a guidance table", async () => {
   const {bb, harness} = createFakePluginHost({pluginId: "work-board"});
   try {

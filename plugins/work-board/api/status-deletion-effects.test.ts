@@ -7,6 +7,7 @@ import { DEFAULT_TASK_STATUSES } from "../shared/statuses";
 import { resolveRoles } from "../shared/status-roles";
 import { getWorkflowPolicy, workflowPolicySchema } from "../shared/workflow-policy";
 import { unfinishedPredecessors } from "../schedule/store";
+import { inPilotScope } from "../attention/observe";
 
 const hosts: ReturnType<typeof createFakePluginHost>[] = [];
 afterEach(async () => { for (const host of hosts.splice(0)) await host.harness.dispose(); });
@@ -53,7 +54,7 @@ describe("effects of a status deletion", () => {
   });
 });
 
-describe("pilot scope and stale-status scope", () => {
+describe("pilot scope", () => {
   const pilot = ["in_progress", "in_review", "in_testing", "bugfix"];
   const all = ["backlog", "todo", "in_progress", "in_review", "in_testing", "bugfix", "done", "canceled"];
 
@@ -62,8 +63,7 @@ describe("pilot scope and stale-status scope", () => {
     f.store.tasks.updateProject(f.project.id, { statuses: [...listed(), { id: "in_testing", name: "In testing" }, { id: "bugfix", name: "Bugfix" }] });
     f.store.tasks.updateProject(f.project.id, { workflowPolicy: workflowPolicySchema.parse({ ...getWorkflowPolicy(f.current()), inProgressStatus: "todo", reviewStatus: null }) });
     const cards = new Map(all.map((status) => [status, f.store.tasks.createTask({ projectId: f.project.id, title: status, status })]));
-    const inScope = (taskId: string) => f.store.tasks.staleStatusObservations(f.project.id, [taskId])[0]!.inScope;
-    for (const [status, card] of cards) expect({ status, scope: inScope(card.id) }).toEqual({ status, scope: pilot.includes(status) });
+    for (const status of cards.keys()) expect({ status, scope: inPilotScope(getWorkflowPolicy(f.current()), status) }).toEqual({ status, scope: pilot.includes(status) });
     setPauseMode(f.db, f.project.id, "on");
     samplePauses(f.bb, Date.now());
     const sampled = f.db.prepare<[], { status: string; in_scope: number }>("SELECT status, in_scope FROM pause_samples").all();

@@ -33,28 +33,13 @@ it("keeps executor holder roles project-local and validates changes to that fiel
   } finally { await harness.dispose(); }
 });
 
-it("compares expected with the effective value config.get returns, so an absent overlapEnabled is its boolean", async () => {
+it("compares expected with the current value, keeping array order", async () => {
   const { harness, project, data, set } = setup();
   try {
-    data.setConfig(project.id, gitSyncConfigSchema.parse({ overlapRules: [{ pattern: "docs/**", match: "changed" }] }));
-    expect(data.config(project.id).overlapEnabled).toBeUndefined();
-    await expect(set("git.overlapEnabled", false, null)).rejects.toThrow(/changed elsewhere/);
-    await expect(set("git.overlapEnabled", false, false)).rejects.toThrow(/changed elsewhere/);
-    expect(data.config(project.id).overlapEnabled).toBeUndefined();
-    expect(await set("git.overlapEnabled", false, true)).toMatchObject({ value: false });
-    expect(data.config(project.id).overlapEnabled).toBe(false);
-  } finally { await harness.dispose(); }
-});
-
-it("compares expected structurally: object key order is ignored, array order is kept", async () => {
-  const { harness, project, data, set } = setup();
-  try {
-    const rules = [{ pattern: "docs/**", match: "changed" as const }, { pattern: "src/**", match: "added" as const }];
-    data.setConfig(project.id, gitSyncConfigSchema.parse({ overlapRules: rules }));
-    await expect(set("git.overlapRules", [rules[0]], [rules[1], rules[0]])).rejects.toThrow(/changed elsewhere/);
-    const reversed = rules.map(({ pattern, match }) => ({ match, pattern }));
-    await set("git.overlapRules", [{ ...rules[0], match: "added" }, rules[1]], reversed);
-    expect(data.config(project.id).overlapRules).toEqual([{ pattern: "docs/**", match: "added" }, rules[1]]);
+    data.setConfig(project.id, gitSyncConfigSchema.parse({ requiredChecks: ["build", "test"] }));
+    await expect(set("git.requiredChecks", ["lint"], ["test", "build"])).rejects.toThrow(/changed elsewhere/);
+    await set("git.requiredChecks", ["lint"], ["build", "test"]);
+    expect(data.config(project.id).requiredChecks).toEqual(["lint"]);
   } finally { await harness.dispose(); }
 });
 

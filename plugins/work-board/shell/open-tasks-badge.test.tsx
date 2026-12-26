@@ -12,7 +12,7 @@ afterEach(() => {
 
 const PROJECT_ID = "01HZZZZZZZZZZZZZZZZZZZZZP1";
 const TASK_ID = "01HZZZZZZZZZZZZZZZZZZZZZT1";
-const badgeCount = (count: number) => ({ count, counts: { open: count }, criteria: ["open"] });
+const badgeCount = (count: number) => ({ count });
 
 function renderBadge() {
   function Probe() {

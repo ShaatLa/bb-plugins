@@ -4,7 +4,6 @@ import { startTurn } from "../attention/fixtures";
 import { returnQueue } from "../pause/returners";
 import { startManualPause } from "../pause/store";
 import { BB_PROJECT, LEAD_A, LEAD_B, MANAGER, autoFixture, resetAuto, restoreAuto, type AutoFixture } from "../queue/auto-fixture";
-import { setFreedSlotMode } from "../queue/auto-settings";
 import { resetReminderMemory } from "../queue/idle-reminder";
 import { executorQueueWaiting, startQueueCards, startQueueWaiting, sweepStartQueues } from "../queue/start-queue";
 import { fixtures } from "../schedule/fixture";
@@ -59,7 +58,7 @@ async function mixed() {
 }
 
 describe("the order of a freed slot", () => {
-  it("Finish first: urgent, then last step, then started, then new, whoever was ready first", async () => {
+  it("gives it to urgent, then last step, then started, then new, whoever was ready first", async () => {
     const { f, holder, started, lastStep, rush, queuedRush, fresh } = await mixed();
     expect(line(f)).toEqual(keys([rush, queuedRush, lastStep, started], f));
     done(f, holder.id);
@@ -67,7 +66,7 @@ describe("the order of a freed slot", () => {
     expect(isPaused(f, rush.id)).toBe(false);
     expect([isPaused(f, started.id), isPaused(f, lastStep.id)]).toEqual([true, true]);
     expect(f.queued().map((row) => row.task_id)).toContain(fresh.id);
-    expect(acquired(f, keys([rush], f)[0]!).map((row) => row.cause)).toEqual([expect.stringMatching(/^Urgent: .*\(Finish first\)$/)]);
+    expect(acquired(f, keys([rush], f)[0]!).map((row) => row.cause)).toEqual([expect.stringMatching(/^Urgent: /)]);
   });
 
   it("starts each grant's audit cause with the rule that gave the slot", async () => {
@@ -82,12 +81,6 @@ describe("the order of a freed slot", () => {
     await f.dispatch();
     const rule = (card: Card) => acquired(f, keys([card], f)[0]!).map((row) => row.cause.split(":")[0]);
     expect([rush, queuedRush, lastStep, started, fresh].map(rule)).toEqual([["Urgent"], ["Urgent"], ["Last step"], ["Started"], ["New"]]);
-  });
-
-  it("Start more: urgent, then the returning cards oldest first", async () => {
-    const { f, started, lastStep, rush, queuedRush } = await mixed();
-    setFreedSlotMode(f.db, f.tracker.id, "start_more");
-    expect(line(f)).toEqual(keys([rush, queuedRush, started, lastStep], f));
   });
 
   it("starts an urgent queued card ahead of a card that was ready to return earlier", async () => {

@@ -36,48 +36,36 @@ it("shows the three General cards with no project, and saves selects and switche
     registerTasksApi(bb, createStore(bb));
     const settings = renderSlot(app.settingsSections[0]!, {}, {
       rpc: Object.fromEntries(Object.keys(tasksRpcContract).map((method) => [method, (input: unknown) => harness.callRpc(method, input)])),
-      settings: { startScreen: "last-project-board", openThreadsIn: "bb", badgeOpen: true, badgeWaitingOnOwner: true, badgeInReview: false },
+      settings: { startScreen: "last-project-board", openThreadsIn: "bb", badgeWaitingOnOwner: true },
     });
     await settings.findByText("Create a project to configure its workflow.");
     // Groups are h2, cards h3; every General card is its own named region.
     expect(settings.getAllByRole("heading", { level: 2 }).map((node) => node.textContent)).toEqual(["General", "Project"]);
     const general = settings.getByRole("region", { name: "General" });
     expect(within(general).getAllByRole("region").map((node) => within(node).getAllByRole("heading", { level: 3 })[0]!.textContent))
-      .toEqual(["Start and links", "Navigation badges", "Storage"]);
-    for (const name of ["Start and links", "Navigation badges", "Storage"]) expect(within(general).getByRole("region", { name })).toBeTruthy();
-    // Four labelled switches without the repeated prefix, read from the native values; what they count is said once.
-    const badgeCard = within(general).getByRole("region", { name: "Navigation badges" });
-    const badges = within(badgeCard).getAllByRole("switch");
-    const badgePatterns = [
-      /open tasks/i,
-      /waiting on you/i,
-      /in review/i,
-      /failed thread/i,
-    ];
-    expect(badges).toHaveLength(badgePatterns.length);
-    const badgeNames = badges.map((node) => node.getAttribute("aria-label") ?? "");
-    badgePatterns.forEach((pattern, index) => {
-      expect(badgeNames[index]).toMatch(pattern);
-    });
-    expect(new Set(badgeNames).size).toBe(badgePatterns.length);
-    expect(badges.map((node) => node.getAttribute("aria-checked"))).toEqual(["true", "true", "false", "false"]);
-    for (const node of badges) expect(node.hasAttribute("aria-describedby")).toBe(false);
-    fireEvent.click(within(badgeCard).getByRole("button", { name: "About Navigation badges" }));
-    expect(within(document.body).getAllByText(/counted in the Work Board navigation badge/)).toHaveLength(1);
+      .toEqual(["Start and links", "Navigation badge", "Storage"]);
+    for (const name of ["Start and links", "Navigation badge", "Storage"]) expect(within(general).getByRole("region", { name })).toBeTruthy();
+    // One labelled switch, read from the native value; what it counts is said once.
+    const badgeCard = within(general).getByRole("region", { name: "Navigation badge" });
+    const badge = within(badgeCard).getByRole("switch", { name: "Tasks waiting on you" });
+    expect(within(badgeCard).getAllByRole("switch")).toHaveLength(1);
+    expect(badge.getAttribute("aria-checked")).toBe("true");
+    expect(badge.hasAttribute("aria-describedby")).toBe(false);
+    fireEvent.click(within(badgeCard).getByRole("button", { name: "About Navigation badge" }));
+    expect(within(document.body).getAllByText(/the Work Board navigation badge counts the tasks waiting on you/)).toHaveLength(1);
     fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
     // The focused switch toggles from the keyboard: Space, then Enter, one write each.
-    const review = settings.getByRole("switch", { name: "Tasks in review" });
     const writes = () => settings.rpcCalls.filter((call) => call.method === "globalSettings.set").map((call) => call.input);
-    review.focus();
-    press(review, " ");
-    await waitFor(() => expect(review.getAttribute("aria-checked")).toBe("true"));
-    expect(writes()).toEqual([{ values: { badgeInReview: true } }]);
+    badge.focus();
+    press(badge, " ");
+    await waitFor(() => expect(badge.getAttribute("aria-checked")).toBe("false"));
+    expect(writes()).toEqual([{ values: { badgeWaitingOnOwner: false } }]);
     await waitFor(() => expect(within(badgeCard).getByTestId("save-status").textContent).toBe("Saved"));
-    await waitFor(() => expect(review.hasAttribute("disabled")).toBe(false));
-    review.focus();
-    press(review, "Enter");
-    await waitFor(() => expect(review.getAttribute("aria-checked")).toBe("false"));
-    expect(writes()).toEqual([{ values: { badgeInReview: true } }, { values: { badgeInReview: false } }]);
+    await waitFor(() => expect(badge.hasAttribute("disabled")).toBe(false));
+    badge.focus();
+    press(badge, "Enter");
+    await waitFor(() => expect(badge.getAttribute("aria-checked")).toBe("true"));
+    expect(writes()).toEqual([{ values: { badgeWaitingOnOwner: false } }, { values: { badgeWaitingOnOwner: true } }]);
     fireEvent.click(settings.getByRole("combobox", { name: "Start screen" }));
     fireEvent.click(await settings.findByRole("option", { name: "All tasks" }));
     await waitFor(() => expect(settings.getByRole("combobox", { name: "Start screen" }).textContent).toContain("All tasks"));
@@ -94,7 +82,7 @@ it("keeps the General write controls disabled until the native values have loade
     // No values: the host is still loading them.
     const settings = renderSlot(app.settingsSections[0]!, {}, { rpc: Object.fromEntries(Object.keys(tasksRpcContract).map((method) => [method, (input: unknown) => harness.callRpc(method, input)])) });
     const general = within(await settings.findByRole("region", { name: "General" }));
-    expect(general.getByRole("switch", { name: "Open tasks" }).hasAttribute("disabled")).toBe(true);
+    expect(general.getByRole("switch", { name: "Tasks waiting on you" }).hasAttribute("disabled")).toBe(true);
     expect(general.getByRole("combobox", { name: "Start screen" }).hasAttribute("disabled")).toBe(true);
     expect(settings.rpcCalls.some((call) => call.method === "globalSettings.set")).toBe(false);
   } finally { cleanup(); await harness.dispose(); }

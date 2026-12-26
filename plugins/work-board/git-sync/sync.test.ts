@@ -244,7 +244,6 @@ it("exports v8 config and links/exclusions, excludes CI snapshots, and restores 
     config: gitSyncConfigSchema.parse({
       repositories: ["example/service"],
       enabled: true,
-      overlapRules: [{ pattern: "migrations/**", match: "added" }],
     }),
   });
   await f.service.handlers.linkPr({
@@ -284,7 +283,7 @@ it("exports v8 config and links/exclusions, excludes CI snapshots, and restores 
     false,
   );
   const data = createGitSyncStore(dest.bb.storage.database());
-  expect(data.config(f.project.id).overlapRules).toEqual([{ pattern: "migrations/**", match: "added" }]);
+  expect(data.config(f.project.id).repositories).toEqual(["example/service"]);
   expect(data.links(f.task.id)).toHaveLength(2);
   expect(
     data.snapshot(f.project.id, data.links(f.task.id)[0]!).snapshot,

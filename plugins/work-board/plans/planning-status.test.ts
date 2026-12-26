@@ -3,9 +3,10 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createStore, registerTasksApi } from "../api";
 import plugin from "../server";
 import { DEFAULT_TASK_STATUSES } from "../shared/statuses";
-import { ensurePlanningStatus, planningStatusOf, startsFromStatus, workflowPolicySchema } from "../shared/workflow-policy";
+import { ensurePlanningStatus, getWorkflowPolicy, planningStatusOf, startsFromStatus, workflowPolicySchema } from "../shared/workflow-policy";
 import { createStructuredStore } from "../structured/store";
 import { createPlanStore } from "./store";
+import { inPilotScope } from "../attention/observe";
 
 const hosts: ReturnType<typeof createFakePluginHost>[] = [];
 afterEach(async () => {
@@ -304,8 +305,6 @@ describe("signals", () => {
 
   it("never lets a card in Planning alone into the pilot set of manager attention", () => {
     const f = setup();
-    const task = f.card("planning");
-    const [observation] = f.store.tasks.staleStatusObservations(f.project.id, [task.id]);
-    expect(observation).toMatchObject({ taskId: task.id, inScope: false });
+    expect(inPilotScope(getWorkflowPolicy(f.current()), "planning")).toBe(false);
   });
 });

@@ -24,7 +24,7 @@ Fetch files with `bb work-board attachment get ID --out PATH`. Follow omission h
 
 ## Triage
 
-In a project with `triage=on`, `preflight` and `show` may print a `Triage:` line. Follow it: Fast Track has no plan, launch the executor directly; Planning needs an approved plan first, and a critical card also needs the owner's approval. The project manager triages an unstarted card with `work_board_triage_card {key, route, reason, critical?}`.
+In a project with `triage=on`, `preflight` and `show` may print a `Triage:` line. Follow it: Fast Track has no plan, launch the executor directly; Planning needs an approved plan first. The project manager triages an unstarted card with `work_board_triage_card {key, route, reason}`.
 
 A reported plan defect puts the card first in the queue for a new lead and tells the manager once. When the builder refuses a card's description (`builder:invalid_scope`, for example no usable `Scope:` line), the manager is told and the owner is not asked: the manager edits the description, the queue skips the card until then and starts it by itself afterwards. `bb work-board pause` run from the manager's thread takes the report off the card; the Current state keeps its text.
 
@@ -63,13 +63,10 @@ In replies to the person, link every mentioned task like [EXA-1](/plugins/work-b
 
 ## Session chat notifications
 
-See the [session chat inventory](references/thread-message-inventory.md) for delivery controls. `reportTypes` configures recipients for each type (`lead`, `manager`, `both`, `none`, or `up`: the active lead reports to the manager, any other sender to the lead); READY, QUESTION and BLOCKER default to the card lead. Ordinary reports use `reportDeliveryModes.<kind>` (queue by default); incidents always queue to the manager. Settings and delivery journal are local, not archived.
+See the [session chat inventory](references/thread-message-inventory.md) for delivery controls. `reportTypes` configures recipients for each type (`lead`, `manager`, `both`, `none`, or `up`: the active lead reports to the manager, any other sender to the lead); READY, QUESTION and BLOCKER default to the card lead. Reports are queued; incidents go to the manager. Settings and delivery journal are local, not archived.
 
 Set a type’s card appearance one field at a time with `reportIcon.TYPE` and `reportColor.TYPE`. The icon accepts a status glyph or `hidden`; the color accepts a status palette color. Set either to `null` for its default. By default, manager, both and up routes are shown. Removing a type clears its appearance.
 
-The old `reportDeliveryMode` key is retired: reads return null, writes use `reportDeliveryModes.<kind>`. Bare config reads include the active-type map; new and recreated types default to queue.
-
 Discover your project's configured report types and guidance with `bb work-board report-types --project PREFIX` (add `--json` for structured output). `show KEY --brief` also lists sender guidance and recipients. Configure one field at a time with `reportWhen.TYPE` and `reportAction.TYPE`; stage sender guidance before adding a custom type.
-
 
 For a missing contract in an approved plan, the current development lead or assigned code reviewer calls `work_board_report_plan_defect {key, version, missed, failure}` with the approved version, omitted contract and observed failure. It returns the card to planning and stops development sessions. End the turn after the call.

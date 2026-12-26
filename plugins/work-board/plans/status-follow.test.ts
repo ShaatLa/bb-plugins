@@ -103,23 +103,17 @@ describe("an approved plan moves a card with a lead to In progress", () => {
     expect(f.episodes(task.id)).toEqual([]);
   });
 
-  it("moves nothing without a lead, on a critical card waiting for the owner or from review", async () => {
+  it("moves nothing without a lead or from review", async () => {
     const f = await setup();
     const leadless = f.card({ lead: false });
     f.save(leadless.id);
     f.approve(leadless.id);
-    const critical = f.card();
-    f.db.prepare("UPDATE projects SET triage_enabled=1 WHERE id=?").run(f.project.id);
-    writeTriage(f.db, critical.id, { route: "planning", critical: true, reason: "risky", byThreadId: MANAGER, at: new Date().toISOString() });
-    f.save(critical.id);
-    f.plans.submit(critical.id, author, reviewer.threadId);
-    expect(f.notes.approve(critical.id, reviewer, undefined, 1)).toMatchObject({ ownerPending: true });
     const reviewed = f.card();
     f.save(reviewed.id);
     f.place(reviewed.id, "in_review");
     f.approve(reviewed.id);
-    expect([leadless, critical, reviewed].map((task) => f.status(task.id))).toEqual(["planning", "planning", "in_review"]);
-    expect([leadless, critical, reviewed].flatMap((task) => f.stayed(task.id))).toEqual([]);
+    expect([leadless, reviewed].map((task) => f.status(task.id))).toEqual(["planning", "in_review"]);
+    expect([leadless, reviewed].flatMap((task) => f.stayed(task.id))).toEqual([]);
   });
 
   it("keeps a card a person parked in Backlog, but not one a person moved into Planning", async () => {

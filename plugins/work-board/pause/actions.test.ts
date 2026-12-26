@@ -1,12 +1,11 @@
 import { expect, it } from "vitest";
-import { goLive, setup } from "../attention/fixtures";
+import { setup } from "../attention/fixtures";
 import { endPauses, startManualPause } from "./store";
 
-it("clears and reopens each occurrence only when its signal changes", async () => {
+it("clears and brings back each stale mark as the card is paused and resumed", async () => {
   const f = setup();
-  await goLive(f);
   const active = f.card("Example");
-  const signals = (id: string) => f.occurrences().filter(o => o.task_id === id).map(o => o.signal);
+  const signals = (id: string) => f.store.tasks.staleStatusFlags([id]).get(id) ?? [];
   expect(signals(active.id)).toContain("no_active_thread");
   const link = f.store.tasks.upsertTaskThread({ taskId: active.id, threadId: "thr_example", title: "Worker", presetName: "Agent", liveStatus: "working" });
   expect(signals(active.id)).not.toContain("no_active_thread");

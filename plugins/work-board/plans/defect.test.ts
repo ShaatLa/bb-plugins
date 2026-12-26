@@ -50,7 +50,7 @@ async function setup(versions = 1) {
   registerPlanDefectTool(f.bb, f.store);
 
   const card = f.card("Big change", "todo");
-  writeTriage(f.db, card.id, { route: "planning", critical: false, reason: "large change", byThreadId: MANAGER, at: new Date(Date.now() - 1000).toISOString() });
+  writeTriage(f.db, card.id, { route: "planning", reason: "large change", byThreadId: MANAGER, at: new Date(Date.now() - 1000).toISOString() });
   await f.addLeadless(card);
   f.auto(true);
   await f.sweep();

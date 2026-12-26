@@ -114,7 +114,8 @@ it.each([
 it("withdraws a stale reminder before consulting recovery", async () => {
   const f = fixture([retry()]);
   try {
-    const body = "Old reminder\n\n<!-- work-board-executor:occ_example -->";
+    // A notice nothing in the ledger vouches for.
+    const body = "- [EXA-1](/plugins/work-board/work-board/task/EXA-1): the lead stopped\n\n<!-- work-board-attention:gone -->";
     const hook = f.register();
     expect(await hook(failed({ input: { text: body } }))).toMatchObject({ action: "reject" });
     expect(f.read).not.toHaveBeenCalled();

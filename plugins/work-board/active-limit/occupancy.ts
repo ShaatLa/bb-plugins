@@ -4,7 +4,6 @@ import { activityService, type BackgroundView, type LinkAttribution, type Occupa
 import { focusRevision, lifecycleRevision } from "../activity/lifecycle-revision";
 import { workerAttachmentSql } from "../activity/qualification";
 import { UNANSWERED_QUESTION } from "../db/waiting-on-owner";
-import { CRITICAL_WAITING } from "../triage/store";
 import { isClosedIn, isDoneIn } from "../db/status-sql";
 import { errorMessage } from "../shared/errors";
 import { ROLE_DEFAULTS } from "../shared/status-roles";
@@ -323,7 +322,7 @@ export function computeOccupancy(db: Database, projectId: string, facts?: WorkFa
   // does not reopen it; a closed PR can be reopened. Related, design, unconfirmed and excluded links are not deliveries.
   if (!sets) {
     const blocked = idSet(db.prepare<[string], { task_id: string }>(`SELECT DISTINCT d.task_id FROM task_dependencies d JOIN tasks t ON t.id=d.task_id JOIN tasks b ON b.id=d.blocking_task_id WHERE t.project_id=? AND NOT ${isDoneIn("b")}`).all(projectId), (row) => row.task_id);
-    const waitingOwner = idSet(db.prepare<[string], { id: string }>(`SELECT t.id FROM tasks t WHERE t.project_id=? AND (EXISTS (SELECT 1 FROM task_questions q WHERE q.task_id=t.id AND ${UNANSWERED_QUESTION}) OR ${CRITICAL_WAITING})`).all(projectId), (row) => row.id);
+    const waitingOwner = idSet(db.prepare<[string], { id: string }>(`SELECT t.id FROM tasks t WHERE t.project_id=? AND EXISTS (SELECT 1 FROM task_questions q WHERE q.task_id=t.id AND ${UNANSWERED_QUESTION})`).all(projectId), (row) => row.id);
     const openPr = idSet(db.prepare<[string], { task_id: string }>(
       `SELECT DISTINCT l.task_id FROM task_pr_links l JOIN tasks t ON t.id=l.task_id LEFT JOIN git_pr_snapshots s ON s.project_id=t.project_id AND s.identity=l.identity
        WHERE t.project_id=? AND json_extract(l.payload,'$.confirmed')=1 AND COALESCE(json_extract(l.payload,'$.excluded'),0)=0 AND json_extract(l.payload,'$.role')='delivers'

@@ -16,13 +16,6 @@ Element.prototype.setPointerCapture ??= () => {};
 const app = await loadPluginApp(() => import("../app"));
 afterEach(() => { cleanup(); window.localStorage.clear(); });
 
-// The delivery controls sit in a disclosure whose summary shows the sender and any warning.
-const openDelivery = (section: HTMLElement) => {
-  const details = section.querySelector("details")!;
-  if (!details.open) fireEvent.click(details.querySelector("summary")!);
-};
-const noticesSwitch = (section: HTMLElement) => within(section).getByRole("switch", { name: "Stale-status notices" });
-
 it("shows the saved Oracle session by its title, not its ID", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   let release!: () => void;
@@ -399,7 +392,7 @@ function threadSummary(overrides: Parameters<typeof makeThreadResponse>[0]) {
   };
 }
 
-it("shows notices off with the hint to choose a manager, saves the manager on pick and lets the owner accept the loss of an unknown notice", async () => {
+it("says what the manager is told, saves the manager on pick and clears it", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {
     const store = createStore(bb);
@@ -423,48 +416,14 @@ it("shows notices off with the hint to choose a manager, saves the manager on pi
     };
     const settings = renderSlot(app.settingsSections[0]!, {}, slotOptions);
     const section = await settings.findByRole("region", { name: "Manager" });
-    await waitFor(() => expect(within(section).getByTestId("attention-sender").textContent).toBe("Off"));
     // The owner app's write RPC cannot tell the owner from a raw client, so the copy must not promise that agents are kept out.
-    expect(section.textContent).toMatch(/closes without merging/i);
-    fireEvent.click(within(section).getByRole("button", { name: "About the manager thread" }));
+    fireEvent.click(await within(section).findByRole("button", { name: "About the manager thread" }));
     expect((await within(document.body).findByText(/the project manager, with a one-use authorization/)).textContent).toMatch(/they are logged/);
     expect(document.body.textContent).not.toMatch(/agents cannot/i);
-    expect(within(document.body).getByText(/closed without merging.*other stale states.*card's own session/i)).toBeTruthy();
-    expect(document.body.textContent).not.toMatch(/repository check/i);
+    expect(section.textContent).not.toMatch(/stale-status|closes without merging/i);
     fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
-    expect(section.querySelector("details")!.open).toBe(false);
-    // The header switch and the reason it cannot be turned on are visible while the disclosure is closed.
-    expect(noticesSwitch(section).getAttribute("aria-checked")).toBe("false");
-    expect(noticesSwitch(section)).toHaveProperty("disabled", true);
-    const hint = within(section).getByTestId("attention-hint");
-    expect(hint.textContent).toMatch(/choose a manager/i);
-    expect(hint.closest("summary")).not.toBeNull();
-    expect(document.getElementById(noticesSwitch(section).getAttribute("aria-describedby")!)).toBe(hint);
-    expect(noticesSwitch(section).closest("summary")).toBeNull();
-    openDelivery(section);
-    expect(within(section).getByTestId("attention-mode").textContent).toMatch(/^Off:.*no notices/i);
-    // The explanation sits behind the info button next to the switch: the conditions, then the edge rules.
-    fireEvent.click(within(section).getByRole("button", { name: "About stale-status notices" }));
-    const explanation = await within(document.body).findByTestId("attention-explanation");
-    const conditionItems = [...explanation.querySelectorAll(":scope > ul:first-of-type > li")].map((item) => item.textContent ?? "");
-    expect(conditionItems).toHaveLength(5);
-    expect(conditionItems[0]).toMatch(/In progress.*no working session/i);
-    expect(conditionItems[1]).toMatch(/In review.*no open pull request.*none merged/i);
-    expect(conditionItems[2]).toMatch(/In testing.*no open or merged pull request/i);
-    expect(conditionItems[3]).toMatch(/In review.*In testing.*cannot read.*pull request/i);
-    expect(conditionItems[4]).toMatch(/Bugfix.*closed without merging/i);
-    expect(explanation.textContent).toMatch(/ongoing epics.*skipped/i);
-    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
-    // The mode has no "Changed … from …" line, and a missing manager is a warning that names the cause.
-    expect(section.textContent).not.toMatch(/Changed[^.]*from (off|live)/);
-    const warning = await within(section).findByTestId("attention-manager-warning");
-    expect(warning.textContent).toMatch(/no manager.*choose/i);
-    // The warning sits in the disclosure summary, so it stays visible while the disclosure is closed.
-    expect(warning.closest("summary")).not.toBeNull();
-    fireEvent.click(section.querySelector("summary")!);
-    expect(section.querySelector("details")!.open).toBe(false);
-    expect(within(section).getByTestId("attention-manager-warning").closest("summary")).not.toBeNull();
-    openDelivery(section);
+    // A missing manager is a warning that names the cause.
+    expect((await within(section).findByTestId("attention-manager-warning")).textContent).toMatch(/no manager chosen/i);
     const picker = within(section).getByRole("button", { name: /^Manager thread:/ });
     expect(picker.textContent).toContain("No manager");
     fireEvent.click(picker);
@@ -479,26 +438,9 @@ it("shows notices off with the hint to choose a manager, saves the manager on pi
     fireEvent.click(match);
     expect(within(section).queryByRole("button", { name: "Save" })).toBeNull();
     await waitFor(() => expect(settings.rpcCalls).toContainEqual({ method: "updateAttentionManager", input: { projectId: project.id, manager: "thr_example" } }));
-    const db = bb.storage.database();
-    const readAttention = () => harness.callRpc("getAttentionSettings", { projectId: project.id }) as Promise<{ manager: string | null; unresolvedAttempts: unknown[] }>;
+    const readAttention = () => harness.callRpc("getAttentionSettings", { projectId: project.id }) as Promise<{ manager: string | null }>;
     expect((await readAttention()).manager).toBe("thr_example");
     await waitFor(() => expect(section.textContent).toContain("from no manager"));
-    db.prepare("INSERT INTO attention_attempts(attempt_id, tracker_id, kind, generation, batch_id, recipient_thread_id, recipient_source, started_at, outcome, rev) VALUES ('a1', ?, 'stale-status', 1, 'b1', 'thr_example', 'manager', ?, 'unknown', 1)").run(project.id, new Date().toISOString());
-    db.prepare("INSERT INTO attention_attempt_items(attempt_id, occurrence_id) VALUES ('a1', 'o1')").run();
-    // With a manager chosen, the switch can be turned on.
-    await waitFor(() => expect(noticesSwitch(section)).toHaveProperty("disabled", false));
-    expect(within(section).queryByTestId("attention-hint")).toBeNull();
-    expect(noticesSwitch(section).hasAttribute("aria-describedby")).toBe(false);
-    // The unknown notice appears after the next read; while notices are off only Accept the loss is offered.
-    await settings.behavior.emitRealtime("settings:changed", { projectId: project.id });
-    const unknown = await within(section).findByTestId("attention-unknown");
-    expect(unknown.textContent).toMatch(/unknown/i);
-    expect(unknown.textContent).toMatch(/never resends.*accept.*lost/i);
-    expect(within(unknown).queryByRole("button", { name: "Send again" })).toBeNull();
-    // An unresolved delivery is announced in the summary too.
-    expect(within(section).getByTestId("attention-unknown-count").closest("summary")).not.toBeNull();
-    fireEvent.click(within(section).getByRole("button", { name: "Accept the loss" }));
-    await waitFor(async () => expect((await readAttention()).unresolvedAttempts).toEqual([]));
     fireEvent.click(picker);
     fireEvent.click(await menu.findByRole("option", { name: "No manager" }));
     fireEvent.click(await menu.findByRole("button", { name: "Remove manager" }));
@@ -539,7 +481,7 @@ it("follows archive, unarchive and delete events of the manager in the open view
       sdk: { threads: { list: async () => [] } },
     });
     const section = await settings.findByRole("region", { name: "Manager" });
-    await within(section).findByTestId("attention-sender");
+    await within(section).findByRole("button", { name: /^Manager thread:/ });
     expect(within(section).queryByTestId("attention-manager-warning")).toBeNull();
     // The host's realtime signals are handed to the mounted view, as the platform does for a subscribed slot.
     let delivered = harness.realtimeSignals.length;
@@ -552,7 +494,7 @@ it("follows archive, unarchive and delete events of the manager in the open view
     thread.archivedAt = 1;
     await event("thread.archived");
     await deliver();
-    await waitFor(() => expect(warning()).toMatch(/archived.*choose/i));
+    await waitFor(() => expect(warning()).toMatch(/archived/i));
     thread.archivedAt = null;
     await event("thread.unarchived");
     await deliver();
@@ -560,79 +502,7 @@ it("follows archive, unarchive and delete events of the manager in the open view
     thread.failing = true;
     await event("thread.deleted");
     await deliver();
-    await waitFor(() => expect(warning()).toMatch(/deleted.*choose/i));
-  } finally { cleanup(); await harness.dispose(); }
-});
-
-it("shows On and Switching off with their copy, offers Send again only when the notice can still be sent, and never mentions the removed modes", async () => {
-  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
-  try {
-    const store = createStore(bb);
-    registerTasksApi(bb, store);
-    const db = bb.storage.database();
-    const project = store.tasks.createProject({ name: "Alpha", prefix: "ALP", color: "blue", linkedBbProjectId: "proj_example" });
-    db.prepare("INSERT INTO attention_manager(tracker_id, manager, changed_at, previous) VALUES (?, 'thr_example', ?, NULL)").run(project.id, new Date().toISOString());
-    db.prepare("INSERT INTO attention_modes (tracker_id, kind, bound_tracker_id, bound_bb_project_id, effective_mode, effective_generation) VALUES (?, 'stale-status', ?, 'proj_example', 'live', 1)").run(project.id, project.id);
-    registerAttention(bb);
-    const settings = renderSlot(app.settingsSections[0]!, {}, {
-      rpc: Object.fromEntries(Object.keys(tasksRpcContract).map((method) => [method, (input: unknown) => harness.callRpc(method, input)])),
-      sdk: { threads: { list: async () => [] } },
-    });
-    const section = await settings.findByRole("region", { name: "Manager" });
-    await waitFor(() => expect(within(section).getByTestId("attention-sender").textContent).toBe("On"));
-    openDelivery(section);
-    expect(within(section).getByTestId("attention-mode").textContent).toMatch(/^On:.*manager/i);
-    expect(noticesSwitch(section).getAttribute("aria-checked")).toBe("true");
-    expect(noticesSwitch(section)).toHaveProperty("disabled", false);
-    // An unknown notice whose card is still stale and past its grace can be sent again.
-    db.prepare("INSERT INTO manager_attention(id, tracker_id, task_id, task_key, kind, signal, first_seen_at, eligible_at, created_rev, rev) VALUES ('o1', ?, 'task_example', 'ALP-1', 'stale-status', 'closed_unmerged_pr', '2000-01-01T00:00:00.000Z', '2000-01-01T00:00:00.000Z', 1, 1)").run(project.id);
-    db.prepare("INSERT INTO attention_attempts(attempt_id, tracker_id, kind, generation, batch_id, recipient_thread_id, recipient_source, started_at, outcome, rev) VALUES ('a1', ?, 'stale-status', 1, 'b1', 'thr_example', 'manager', ?, 'unknown', 2)").run(project.id, new Date().toISOString());
-    db.prepare("INSERT INTO attention_attempt_items(attempt_id, occurrence_id) VALUES ('a1', 'o1')").run();
-    await settings.behavior.emitRealtime("settings:changed", { projectId: project.id });
-    const unknown = await within(section).findByTestId("attention-unknown");
-    expect(unknown.textContent).toMatch(/never resends.*send again.*lost/i);
-    expect(within(unknown).getByRole("button", { name: "Send again" })).toBeTruthy();
-    expect(within(unknown).getByRole("button", { name: "Accept the loss" })).toBeTruthy();
-    // Switching off while a notice is being sent.
-    db.prepare("UPDATE attention_modes SET requested_mode='shadow', requested_generation=2, transition_token='tok_example', transition_direction='to_shadow', transition_state='preparing' WHERE tracker_id=?").run(project.id);
-    await settings.behavior.emitRealtime("settings:changed", { projectId: project.id });
-    await waitFor(() => expect(within(section).getByTestId("attention-sender").textContent).toBe("Switching off"));
-    expect(within(section).getByTestId("attention-mode").textContent).toMatch(/^Switching off:.*still being sent/i);
-    expect(noticesSwitch(section).getAttribute("aria-checked")).toBe("false");
-    expect(noticesSwitch(section)).toHaveProperty("disabled", true);
-    expect(within(section).queryByRole("button", { name: "Send again" })).toBeNull();
-    expect(section.textContent).not.toMatch(/sweep|shadow|go live|parity/i);
-  } finally { cleanup(); await harness.dispose(); }
-});
-
-it("turns notices on and off from the header switch without opening the disclosure", async () => {
-  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
-  try {
-    const store = createStore(bb);
-    registerTasksApi(bb, store);
-    registerAttention(bb);
-    const project = store.tasks.createProject({ name: "Alpha", prefix: "ALP", color: "blue", linkedBbProjectId: "proj_example" });
-    bb.storage.database().prepare("INSERT INTO attention_manager(tracker_id, manager, changed_at, previous) VALUES (?, 'thr_example', ?, NULL)").run(project.id, new Date().toISOString());
-    harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => makeThreadResponse({ id: threadId, projectId: "proj_example", status: "idle" } as never));
-    const settings = renderSlot(app.settingsSections[0]!, {}, {
-      rpc: Object.fromEntries(Object.keys(tasksRpcContract).map((method) => [method, (input: unknown) => harness.callRpc(method, input)])),
-      sdk: { threads: { list: async () => [] } },
-    });
-    const section = await settings.findByRole("region", { name: "Manager" });
-    await waitFor(() => expect(noticesSwitch(section)).toHaveProperty("disabled", false));
-    const details = section.querySelector("details")!;
-    expect(within(section).queryByTestId("attention-hint")).toBeNull();
-    fireEvent.click(noticesSwitch(section));
-    await waitFor(() => expect(within(section).getByTestId("attention-sender").textContent).toBe("On"));
-    expect(noticesSwitch(section).getAttribute("aria-checked")).toBe("true");
-    expect(details.open).toBe(false);
-    expect(within(section).getByTestId("save-status").textContent).toBe("Saved");
-    fireEvent.click(noticesSwitch(section));
-    await waitFor(() => expect(within(section).getByTestId("attention-sender").textContent).toBe("Off"));
-    expect(details.open).toBe(false);
-    expect(settings.rpcCalls.filter((call) => call.method === "updateAttentionMode").map((call) => call.input)).toEqual([
-      { projectId: project.id, mode: "live" }, { projectId: project.id, mode: "off" },
-    ]);
+    await waitFor(() => expect(warning()).toMatch(/deleted/i));
   } finally { cleanup(); await harness.dispose(); }
 });
 

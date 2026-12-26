@@ -12,7 +12,7 @@ import { RECAP_NOTE_KINDS } from "./recap-notes";
 import { PLAN_NOTE_BODY_MAX, PLAN_NOTE_CONTEXT_MAX, PLAN_NOTE_HEADING_MAX, PLAN_NOTE_KINDS, PLAN_NOTE_QUOTE_MAX, PLAN_NOTE_STATES } from "./plan-notes";
 import type { PluginRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { sessionRoleInstructionsSchema, archiveSettingSchema, maxPlanIterationsSchema, ownerLanguageSchema, autoArchiveAfterDaysSchema, planExemptionPolicySchema, planningSchema, boardPreferencesSchema, leadIdleMinutesSchema, maxAgentCommentKbSchema } from "./project-settings";
+import { archiveSettingSchema, maxPlanIterationsSchema, ownerLanguageSchema, autoArchiveAfterDaysSchema, planExemptionPolicySchema, planningSchema, boardPreferencesSchema, leadIdleMinutesSchema, maxAgentCommentKbSchema } from "./project-settings";
 import {
   TASK_SORTS,
   TASKS_PAGE_DEFAULT_LIMIT,
@@ -20,7 +20,6 @@ import {
 } from "./pagination.js";
 
 import { taskStatusSchema, taskStatusesSchema, statusIconSchema, statusColorSchema } from "./statuses.js";
-import { BADGE_CRITERIA } from "./badge.js";
 import { globalSettingsPatchSchema } from "./global-settings";
 import { ORACLE_ROLE, UI_ORACLE_ROLE, roleKeySchema, sessionRoleCatalogSchema, sessionRoleSchema } from "./session-roles";
 import { cardPauseSchema } from "./pause";
@@ -376,11 +375,8 @@ export const projectSchema = z
     ownerLanguage: ownerLanguageSchema.optional(),
     /** v21: archive plan reviewers after approval and reviewers and checkers after 30 minutes idle (default on). */
     archiveReviewerOnApproval: archiveSettingSchema.optional(),
-    /** Steer a reviewer's verdict into its lead's running turn instead of queueing it (absent means off). */
-    steerReviewerVerdicts: archiveSettingSchema.optional(),
     /** Who may record a plan exemption on a card (absent means off); local to this machine, never in a snapshot. */
     planExemptionPolicy: planExemptionPolicySchema.optional(),
-    sessionRoleInstructions: sessionRoleInstructionsSchema.optional(),
     planning: planningSchema.optional(),
     /** False until the "only with an approved plan" flags were set up (by the owner, or by the first switch to required). */
     planFlagsInitialized: z.boolean().optional(),
@@ -725,12 +721,9 @@ const updateProjectInputSchema = z
     ownerLanguage: ownerLanguageSchema.optional(),
     /** v21: archive plan reviewers after approval and reviewers and checkers after 30 minutes idle (default on). */
     archiveReviewerOnApproval: archiveSettingSchema.optional(),
-    /** Steer a reviewer's verdict into its lead's running turn instead of queueing it (absent means off). */
-    steerReviewerVerdicts: archiveSettingSchema.optional(),
     /** Who may record a plan exemption on a card (absent means off); local to this machine, never in a snapshot. */
     dodEnabled: archiveSettingSchema.optional(),
     planExemptionPolicy: planExemptionPolicySchema.optional(),
-    sessionRoleInstructions: sessionRoleInstructionsSchema.optional(),
     planning: planningSchema.optional(),
     color: nonBlankStringSchema.optional(),
     folderId: idSchema.nullable().optional(),
@@ -751,10 +744,8 @@ const updateProjectInputSchema = z
       input.maxPlanIterations !== undefined ||
       input.ownerLanguage !== undefined ||
       input.archiveReviewerOnApproval !== undefined ||
-      input.steerReviewerVerdicts !== undefined ||
       input.dodEnabled !== undefined ||
       input.planExemptionPolicy !== undefined ||
-      input.sessionRoleInstructions !== undefined ||
       input.planning !== undefined ||
       input.name !== undefined ||
       input.color !== undefined ||
@@ -1158,7 +1149,7 @@ export const decisionContextSchema = z.object({
 export const tasksRpcContract = {
   listReportTypes: {
     input: z.object({projectId: z.string()}).strict(),
-    output: z.object({projectId: z.string(), types: z.array(z.object({kind: z.string(), when: z.string().nullable(), action: z.string().nullable(), recipient: z.enum(["lead", "manager", "both", "up", "none"]), deliveryMode: z.enum(["queue", "steer"]), icon: statusIconSchema.or(z.literal("hidden")).nullable(), color: statusColorSchema.nullable(), effectiveIcon: statusIconSchema, effectiveColor: statusColorSchema, visible: z.boolean()}).strict())}).strict(),
+    output: z.object({projectId: z.string(), types: z.array(z.object({kind: z.string(), when: z.string().nullable(), action: z.string().nullable(), recipient: z.enum(["lead", "manager", "both", "up", "none"]), icon: statusIconSchema.or(z.literal("hidden")).nullable(), color: statusColorSchema.nullable(), effectiveIcon: statusIconSchema, effectiveColor: statusColorSchema, visible: z.boolean()}).strict())}).strict(),
   },
   updatePauseMode: {
     input: z.object({ projectId: idSchema, mode: z.enum(["off", "on"], { error: (issue) => (issue.input === "ab" ? "the A/B trial was ended; choose on or off" : undefined) }) }).strict(),
@@ -1472,8 +1463,6 @@ export const tasksRpcContract = {
               decisions: z.number().int().nonnegative().default(0),
               checks: z.number().int().nonnegative().default(0),
               waitingOnOwner: z.boolean().default(false),
-              /** The owner is waited on to approve a critical card's plan; it is counted in `unanswered` and in `waitingOnOwner`. */
-              planApproval: z.boolean().default(false),
               newestUnansweredAt: z.string().nullable().default(null),
             })
             .strict(),
@@ -2055,23 +2044,9 @@ export const tasksRpcContract = {
       })
       .strict(),
   },
-  getNavigationBadgeCriteria: {
-    input: z.null(),
-    output: z.object({ criteria: z.array(z.enum(BADGE_CRITERIA)) }).strict(),
-  },
-  setNavigationBadgeCriteria: {
-    input: z.object({ criteria: z.array(z.enum(BADGE_CRITERIA)).max(BADGE_CRITERIA.length) }).strict(),
-    output: z.object({ criteria: z.array(z.enum(BADGE_CRITERIA)) }).strict(),
-  },
   navigationBadge: {
     input: z.null(),
-    output: z
-      .object({
-        count: z.number().int().nonnegative(),
-        counts: z.partialRecord(z.enum(BADGE_CRITERIA), z.number().int().nonnegative()),
-        criteria: z.array(z.enum(BADGE_CRITERIA)),
-      })
-      .strict(),
+    output: z.object({ count: z.number().int().nonnegative() }).strict(),
   },
   sidebarOpenTaskCount: {
     input: z.null(),

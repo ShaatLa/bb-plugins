@@ -88,7 +88,7 @@ import { createStructuredStore } from "../structured/store";
 import { ORACLE_ANSWER_TOOL, oracleHoldsFor } from "../structured/oracle";
 import { ORACLE_NAMES } from "../shared/oracle";
 import { UI_ORACLE_ROLE } from "../shared/session-roles";
-import { taskMarkdownLink, taskPlanHref } from "../shared/task-link";
+import { taskMarkdownLink } from "../shared/task-link";
 import { ACTIVITY_LABELS } from "../shared/task-activity.js";
 import { threadHealthJson } from "../shared/thread-health";
 import { queueCliCommands } from "../queue/cli";
@@ -1235,12 +1235,11 @@ export function registerTasksCli(
             "  bb work-board config set scheduledStartArgs --project EXA -- --card {key} --role impl",
             "`scheduledStartArgs` holds the Spawn Gate builder arguments of Start now, the queue reminder and automatic dispatch; `{key}` is the card key.",
             "Any key also takes the value as one JSON string: `config set scheduledStartArgs '\"--card {key} --role impl\"' --project EXA`.",
-            "Settings other agents cannot change (activeCardLimit, activeCardLimitAuto, activeCardLimitMin, activeCardLimitMax, planning, maxPlanIterations, planExemptionPolicy, queueMode, attentionMode, manager, sessionRoleInstructions, oracleMode, oracleThread, oracleSessionType, oracleCardProject, oracleTier, oracleReasoning, uiOracleEnabled, uiOracleMode, uiOracleThread, uiOracleSessionType, uiOracleCardProject, uiOracleTier, uiOracleReasoning, statusRequiresApprovedPlan.<status-id>), turning planFreeze, strictPlanning or triage off, and turning autoPause on take the project manager's --authorization from work_board_authorize_project_setting.",
+            "Settings other agents cannot change (activeCardLimit, activeCardLimitAuto, activeCardLimitMin, activeCardLimitMax, planning, maxPlanIterations, planExemptionPolicy, queueMode, manager, oracleMode, oracleThread, oracleSessionType, oracleCardProject, oracleTier, oracleReasoning, uiOracleEnabled, uiOracleMode, uiOracleThread, uiOracleSessionType, uiOracleCardProject, uiOracleTier, uiOracleReasoning, statusRequiresApprovedPlan.<status-id>), turning planFreeze, strictPlanning or triage off, and turning autoPause on take the project manager's --authorization from work_board_authorize_project_setting.",
             "An authorization is bound to the value the setting had when it was prepared: a change made meanwhile refuses the write. An authorization passed for a direction every agent already has (planFreeze on, autoPause off) is checked and used up like any other. activeCardLimit also takes --expected-revision. oracleProject follows oracleThread and uiOracleProject follows uiOracleThread; both are read-only.",
             "`reportTypes.<kind>` sets the recipients of one report type: lead, manager, both, none, or `up` (the card's active lead reports to the manager, any other sender to the lead). `null` removes the type:",
             "  For a new custom type, first set reportWhen.<kind>, then set reportTypes.<kind> to activate it.",
             "  bb work-board config set reportTypes.ready up --project EXA",
-            "`reportDeliveryModes.<kind>` sets queue or steer independently per active type; reportDeliveryMode is retired. Incidents always queue; report-log records the actual mode.",
             "`reportIcon.<kind>` and `reportColor.<kind>` set card appearance; icon accepts hidden, and null restores each default.",
           ].join("\n"),
           positionals: [
@@ -1352,7 +1351,7 @@ export function registerTasksCli(
               const config = gitSyncConfigSchema.parse((await domain.getGitSyncConfig({ projectId: project.id })).config);
               const isLinked = Boolean(ctx.projectId) && project.linkedBbProjectId === ctx.projectId;
               if (config.repositories.some((repository) => repository.toLowerCase() === match[1]!.toLowerCase())) {
-                config.prWaitIgnoredChecks.forEach((name) => ignored.add(name)); owners.push(project.id);
+                owners.push(project.id);
                 if (config.enabled) required.push({ linked: isLinked, names: [...config.requiredChecks].sort() });
               }
               if (isLinked) linked.push(project.id);
@@ -3327,8 +3326,6 @@ export function registerTasksCli(
               const taskPlan = planningOn(project) ? (await domain.getTaskPlan({ taskId: task.id })).plan : null;
               const withPlan = input.options["with-plan"] === true;
               const triage = activeTriage(bb.storage.database(), task.id);
-              // A critical card's plan in owner review waits on the owner.
-              const planWaits = triage?.critical === true && taskPlan?.state === "in_review" && taskPlan.reviewer.kind === "owner";
               // Advisory only: a new approval has a new time, so it no longer matches the edit's.
               const edit = store.tasks.getDescriptionEdit(task.id);
               const descriptionChanged = taskPlan && taskPlan.approvedVersion !== null && edit?.followedApproval && edit.followedApproval === taskPlan.approvedAt && inWorkNow(project, task.status)
@@ -3347,7 +3344,6 @@ export function registerTasksCli(
               const debtNow = openPlanDebt(bb.storage.database(), task.id);
               const planDebt = debtNow && { ...debtNow, pendingLookups: pendingLookupsOf(bb.storage.database(), task.id), notices: unsentNoticesOf(bb.storage.database(), task.id).map(({ trigger, destination, state, attempts, lastError }) => ({ trigger, destination, state, attempts, lastError })) };
               if (input.options.json) {
-                const { sessionRoleInstructions: _localGuidance, ...machineProject } = project;
                 return JSON.stringify({
                   prLinks,
                   overlaps,
@@ -3355,7 +3351,7 @@ export function registerTasksCli(
                   planDebt,
                   pauses,
                   automaticPause: automatic,
-                  task: { ...task, waitingOnOwner: waiting || planWaits },
+                  task: { ...task, waitingOnOwner: waiting },
                   ...(cardMeta.queue ? { queue: cardMeta.queue } : {}),
                   ...(cardMeta.scheduledStart ? { scheduledStart: cardMeta.scheduledStart } : {}),
                   link: taskMarkdownLink(task.key),
@@ -3365,7 +3361,7 @@ export function registerTasksCli(
                   ...(descriptionChanged ? { descriptionChangedAfterApproval: descriptionChanged } : {}),
                   ...(withPlan ? { defectReport: defectReport(bb.storage.database(), task.id) } : {}),
                   plan: taskPlan ? { version: taskPlan.version, state: taskPlan.state, approvedVersion: taskPlan.approvedVersion, approvedAt: taskPlan.approvedAt, scopeChangedAt: taskPlan.scopeChangedAt, firstApprovedVersion: taskPlan.firstApprovedVersion, reviewer: taskPlan.reviewer, review: { paused: taskPlan.paused }, noteCounts: taskPlan.noteCounts, updatedAt: taskPlan.updatedAt, updatedBy: taskPlan.updatedBy.name, ...(withPlan ? { body: taskPlan.requested.body } : {}) } : null,
-                  project: machineProject,
+                  project,
                   labels,
                   subtasks: task.type === "epic" ? [] : subtasks,
                   ...(task.type === "epic" ? { epicTasks: subtasks } : {}),
@@ -3453,7 +3449,6 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
                 ...(brief ? [`Report types:\n${listReportTypes(bb.storage.database(), project.id).types.map(t => `- ${t.kind}: ${t.when ?? "missing guidance"}; recipient: ${t.recipient === "up" ? "up (lead sends to manager, others to lead)" : t.recipient}`).join("\n") || "(none)"}`] : []),
                 `Description\n${task.description || "(none)"}`,
                 ...(planning !== "off" && planAdvisory(taskPlan, planningRequired(project) && task.type !== "epic") ? [`Plan warning\n${planAdvisory(taskPlan, planningRequired(project) && task.type !== "epic")}`] : []),
-                ...(planWaits ? [`Waiting on you: approve the plan: ${taskPlanHref(task.key)}`] : []),
                 ...(withPlan && taskPlan ? [`Plan v${taskPlan.version} (${taskPlan.state})\n${taskPlan.requested.body}`] : []),
                 task.progressNote ? `Current state (updated ${task.progressUpdatedAt} by ${task.progressUpdatedBy})\n${task.progressNote}` : "Current state\n(none)",
                 `${task.type === "epic" ? "Tasks in epic" : "Sub-tasks"}\n${table(
@@ -4077,7 +4072,7 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
           run(input, ctx) { return guard(async () => {
             const project = await requiredProject(domain, ctx, input.options.project);
             const result = listReportTypes(bb.storage.database(), project.id);
-            return input.options.json ? JSON.stringify(result) : result.types.map(t => `${t.kind}: ${t.when ?? "missing guidance"}; recipient: ${t.recipient}; delivery: ${t.deliveryMode}${t.action ? `; what to do: ${t.action}` : ""}`).join("\n") || "No report types";
+            return input.options.json ? JSON.stringify(result) : result.types.map(t => `${t.kind}: ${t.when ?? "missing guidance"}; recipient: ${t.recipient}${t.action ? `; what to do: ${t.action}` : ""}`).join("\n") || "No report types";
           }); },
         }),
         report: cliCommand({

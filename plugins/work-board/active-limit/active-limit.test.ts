@@ -46,7 +46,6 @@ describe("what holds a slot", () => {
   it("ignores a saved unread Overview and frees the slot only for an open owner question", () => {
     const f = fixture();
     const { task } = withLead(f, "Saved");
-    f.db.prepare("UPDATE projects SET overview='on', require_recap_approval='on' WHERE id=?").run(f.tracker.id);
     f.db.prepare("INSERT INTO task_plans(task_id, version, body, state, updated_at, author_kind, author_name, approved_version, recap_body, recap_revision) VALUES (?, 1, 'Plan', 'approved', ?, 'agent', 'Agent', 1, 'Saved text', 1)").run(task.id, new Date().toISOString());
     const waiting = () => f.db.prepare(`SELECT t.id FROM tasks t WHERE t.id=? AND ${WAITING_ON_OWNER}`).get(task.id);
     expect(waiting()).toBeUndefined();

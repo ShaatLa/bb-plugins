@@ -23,7 +23,7 @@ export const workflowPolicySchema = z.object({
   newCardStatus: taskStatusSchema.optional(),
   /** The status the new-task dialog and a new subtask start in; null means the new-card status. */
   readyStatus: taskStatusSchema.nullable().optional(),
-  /** The statuses the stale-status and pause pilot covers. */
+  /** The statuses automatic pause covers. */
   pilotStatuses: z.array(taskStatusSchema).optional(),
   ownerDecisionLabel: z.string().trim().min(1).max(100).nullable().default("owner decision"),
 }).strict();
@@ -143,10 +143,10 @@ export function inWorkZone(project: ZoneProject, status: string): boolean {
 }
 
 /**
- * Work for a critical card, by workflow role alone: every status but the not-started ones, the configured Planning status and
+ * A working status, by workflow role alone: every status but the not-started ones, the configured Planning status and
  * canceled. "Only with an approved plan" flags and column order do not count.
  */
-export function isCriticalWork(project: ZoneProject, status: string): boolean {
+export function isWorkStatus(project: ZoneProject, status: string): boolean {
   const unmarked = { ...project, statuses: project.statuses?.map(({ requiresApprovedPlan: _flag, ...entry }) => entry) };
   return !isNotStarted(project, status) && status !== planningStatusOf(unmarked) && status !== resolveRoles(project).canceled;
 }

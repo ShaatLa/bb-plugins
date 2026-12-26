@@ -4,7 +4,7 @@ import plugin from "../server";
 
 function deferred() { let release!: () => void; const promise = new Promise<void>(resolve => { release = resolve; }); return { promise, release }; }
 
-it.each(["route", "role", "mode", "other-mode"])("suppresses a stale %s after awaiting the queue", async change => {
+it.each(["route", "role"])("suppresses a stale %s after awaiting the queue", async change => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   const entered = deferred(), release = deferred();
   try {
@@ -21,14 +21,13 @@ it.each(["route", "role", "mode", "other-mode"])("suppresses a stale %s after aw
     const pending = run(["report", "EXA-1", "--kind", "ready", "--body", "Done", "--json"]);
     await entered.promise;
     if (change === "route") await run(["config", "set", "reportTypes.ready", "none", "--project", "EXA"]);
-    else if (change === "mode" || change === "other-mode") await run(["config", "set", `reportDeliveryModes.${change === "mode" ? "ready" : "question"}`, "steer", "--project", "EXA"]);
     else db.prepare("UPDATE task_threads SET role=NULL WHERE id='link'").run();
     release.release();
     const result = await pending;
     expect(result.exitCode, result.stderr).toBe(0);
-    const expected = change === "other-mode" ? { outcome: "sent", reason: "delivered" } : { outcome: "suppressed", reason: "routing_changed" };
+    const expected = { outcome: "suppressed", reason: "routing_changed" };
     expect(JSON.parse(result.stdout).receipts).toMatchObject([expected]);
-    expect(harness.sdk.callsTo("threads.send")).toHaveLength(change === "other-mode" ? 1 : 0);
+    expect(harness.sdk.callsTo("threads.send")).toHaveLength(0);
     expect(JSON.parse((await run(["report-log", "EXA-1", "--json"])).stdout).entries).toMatchObject([expected]);
   } finally { release.release(); await harness.dispose(); }
 });

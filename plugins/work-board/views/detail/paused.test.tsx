@@ -76,7 +76,7 @@ it("matches same-reason pauses by deadline and identifies owner and automatic ac
   rerender(<PausedBlock pauses={[pause]} details={[{ ...row, threadId: "owner" }]} />);
   expect(container.textContent).toMatch(/paused by.*owner/i);
   // Only the relevant facts: no explanation of what ends the pause (owner's remark).
-  expect(container.textContent).not.toMatch(/Ends (at|earlier|when)|stale-status notices|Resume ends/);
+  expect(container.textContent).not.toMatch(/Ends (at|earlier|when)|Resume ends/);
 });
 it("offers every extension at any length, with +1 day instead of an eight hour clamp", () => {
   time();

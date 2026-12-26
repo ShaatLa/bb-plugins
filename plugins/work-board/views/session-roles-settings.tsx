@@ -4,7 +4,6 @@ import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 import { DEFAULT_SESSION_ROLES, MAX_SESSION_ROLES, reorderRoles, roleKeySchema, sessionRoleSchema, type SessionRole } from "../shared/session-roles.js";
-import { sessionRoleInstructionsSchema } from "../shared/project-settings";
 import { errorMessage } from "../shared/errors.js";
 import { useTasksQuery, useTasksRpc } from "../shell/data.js";
 import { NOT_SAVED, SettingsCard, useSaveStatus } from "./settings-card.js";
@@ -26,35 +25,14 @@ function changedKeys(base: SessionRole[], now: SessionRole[]) {
  * The project's session roles: the roles a session can hold on a card. Keys are stable and never edited, a label can change, and removing a
  * role retires it for new assignments without touching the sessions that hold it. The owner edits here and every change saves itself; the project's manager uses the CLI or RPC.
  */
-export function SessionRolesSettings(props: { projectId: string; instructions: string; onSaved?: () => void }) {
+export function SessionRolesSettings(props: { projectId: string }) {
   return <RolesSettings key={props.projectId} {...props} />; // a project switch starts from a clean slate: drafts, queued writes, errors
 }
 
-function RolesSettings({ projectId, instructions, onSaved }: { projectId: string; instructions: string; onSaved?: () => void }) {
+function RolesSettings({ projectId }: { projectId: string }) {
   const rpc = useTasksRpc();
   const query = useTasksQuery((client) => client.call("getSessionRoles", { projectId }), ["projects:changed"], [projectId]);
   const saving = useSaveStatus();
-  const [instructionDraft, setInstructionDraft] = useState<{ value: string; base: string } | null>(null);
-  const [instructionSaving, setInstructionSaving] = useState(false);
-  const instructionBusy = useRef(false);
-  const saveRef = useRef<() => Promise<void>>(async () => {});
-  const instructionText = instructionDraft?.value ?? instructions;
-  const instructionError = !sessionRoleInstructionsSchema.safeParse(instructionText).success;
-  const instructionsMoved = instructionDraft != null && instructionDraft.base !== instructions;
-  // The guidance has no revision check of its own, so it keeps its one-field contract: saved on blur, never over a change seen elsewhere.
-  const saveInstructions = async () => {
-    if (instructionBusy.current || !instructionDraft || instructionError || instructionsMoved || instructionText === instructions) return;
-    instructionBusy.current = true;
-    setInstructionSaving(true);
-    try {
-      await saving.track(async () => {
-        await rpc.call("updateProject", { projectId, sessionRoleInstructions: instructionText });
-        setInstructionDraft(null);
-        onSaved?.();
-      }, () => { saving.forget("role instructions"); void saveRef.current(); }, "role instructions"); // a Retry saves the current draft, behind the same guards
-    } finally { instructionBusy.current = false; setInstructionSaving(false); }
-  };
-  saveRef.current = saveInstructions;
   // One write of the whole catalog is in flight at a time. Every action updates `local` at once, so two actions before a render build on each other,
   // and the next write carries the latest `local` with the revision the last answer confirmed. After a refusal nothing is written until a fresh read.
   const [tick, render] = useReducer((count: number) => count + 1, 0);
@@ -226,15 +204,6 @@ function RolesSettings({ projectId, instructions, onSaved }: { projectId: string
         <Button size="sm" variant="outline" className="h-7" disabled={locked || !newKey || !newLabel.trim() || keyError !== null || roles.length >= MAX_SESSION_ROLES}
           onClick={() => { if (s.local.length < MAX_SESSION_ROLES && !s.local.some((role) => role.key === newKey) && apply([...s.local, { key: newKey, label: newLabel.trim() }])) { setNewKey(""); setNewLabel(""); } }}>Add role</Button>
         {keyError ? <span role="alert" className="text-destructive">{keyError}</span> : null}
-      </div>
-      <div className="space-y-2 border-t border-border pt-3">
-        <label className="block text-xs" htmlFor={`role-instructions-${projectId}`}>Project role guidance</label>
-        <p className="text-xs text-muted-foreground">Optional guidance shown with card roles (1,000 UTF-8 bytes).</p>
-        <textarea id={`role-instructions-${projectId}`} rows={3} className="w-full rounded border border-border bg-background px-2 py-1 text-xs"
-          value={instructionText} readOnly={instructionSaving} onBlur={() => void saveInstructions()} onChange={(event) => setInstructionDraft({ value: event.target.value, base: instructionDraft?.base ?? instructions })} />
-        {instructionError ? <p role="alert" className="text-xs text-destructive">Use at most 1,000 UTF-8 bytes.</p> : null}
-        {instructionsMoved ? <p className="text-xs">Guidance changed elsewhere. Reload before saving.</p> : null}
-        {instructionsMoved ? <Button size="sm" variant="outline" onClick={() => { setInstructionDraft(null); saving.forget("role instructions"); }}>Reload guidance</Button> : null}
       </div>
     </SettingsCard>
   );

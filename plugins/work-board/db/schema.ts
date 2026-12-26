@@ -398,6 +398,43 @@ export const MIGRATIONS: readonly Migration[] = [
    DROP TABLE pr_event_settings;
    DROP TABLE pr_deploy_waits;
    UPDATE task_pr_links SET payload=json_remove(payload, '$.ownerThreadId') WHERE json_extract(payload, '$.ownerThreadId') IS NOT NULL;`,
+  // Settings that were off or empty in every project are removed with their data. The attention ledger stays for the stopped-lead reminders;
+  // only its stale-status rows go. The Git sync payload is read by a strict schema, so its removed keys are taken out of it.
+  `DELETE FROM attention_attempts WHERE kind='stale-status';
+   DELETE FROM manager_attention WHERE kind='stale-status';
+   DELETE FROM attention_modes WHERE kind='stale-status';
+   DROP TABLE attention_handback;
+   DROP TABLE attention_acks;
+   DROP TABLE attention_observations;
+   DROP TABLE attention_unknown;
+   DROP TABLE pr_read_episodes;
+   ALTER TABLE manager_attention DROP COLUMN executor_state;
+   ALTER TABLE manager_attention DROP COLUMN executor_at;
+   ALTER TABLE manager_attention DROP COLUMN sweep_baselined_generation;
+   ALTER TABLE attention_attempts DROP COLUMN disposition;
+   ALTER TABLE attention_attempts DROP COLUMN disposition_at;
+   ALTER TABLE attention_modes DROP COLUMN bound_tracker_id;
+   ALTER TABLE attention_modes DROP COLUMN bound_bb_project_id;
+   ALTER TABLE attention_modes DROP COLUMN requested_mode;
+   ALTER TABLE attention_modes DROP COLUMN requested_generation;
+   ALTER TABLE attention_modes DROP COLUMN transition_token;
+   ALTER TABLE attention_modes DROP COLUMN transition_direction;
+   ALTER TABLE attention_modes DROP COLUMN transition_state;
+   ALTER TABLE attention_modes DROP COLUMN ready_at;
+   ALTER TABLE attention_modes DROP COLUMN ready_rev;
+   ALTER TABLE attention_modes DROP COLUMN parity_reviewed;
+   ALTER TABLE attention_modes DROP COLUMN shadow_started_at;
+   ALTER TABLE projects DROP COLUMN steer_reviewer_verdicts;
+   ALTER TABLE projects DROP COLUMN session_role_instructions;
+   ALTER TABLE projects DROP COLUMN stale_idle_minutes;
+   ALTER TABLE projects DROP COLUMN status_notifications;
+   ALTER TABLE projects DROP COLUMN overview;
+   ALTER TABLE projects DROP COLUMN require_recap_approval;
+   ALTER TABLE projects DROP COLUMN notify_manager_on_plan_scope_change;
+   DROP TABLE report_type_modes;
+   DROP TABLE project_slot_order_modes;
+   ALTER TABLE task_triage DROP COLUMN critical;
+   UPDATE git_sync_projects SET payload=json_remove(payload, '$.overlapRules', '$.overlapEnabled', '$.prWaitIgnoredChecks');`,
 ];
 
 /** Initialize a fresh database or open one already upgraded through 0.229.1. */

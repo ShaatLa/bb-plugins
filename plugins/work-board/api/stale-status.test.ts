@@ -140,15 +140,11 @@ it("does not flag a card waiting on an open owner question as having no active t
   const setQuestion = (id: string, payload: Record<string, unknown>) =>
     db.prepare<[string, string, string]>("INSERT INTO task_questions (id, task_id, payload) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET payload = excluded.payload")
       .run(id, card.id, JSON.stringify({ selectedOptionIds: [], answerText: "", ...payload }));
-  const observed = () => store.tasks.staleStatusObservations(project.id, [card.id])[0]!.signals.no_active_thread.present;
   expect(store.tasks.staleStatusFlags().get(card.id)).toEqual(["no_active_thread"]);
-  expect(observed()).toBe(true);
   setQuestion("q1", {});
   expect(store.tasks.staleStatusFlags().has(card.id)).toBe(false);
-  expect(observed()).toBe(false);
   setQuestion("q1", { answerText: "Confirmed" });
   expect(store.tasks.staleStatusFlags().get(card.id)).toEqual(["no_active_thread"]);
-  expect(observed()).toBe(true);
   setQuestion("q2", { withdrawnAt: "2000-01-01T00:00:00.000Z" });
   setQuestion("q3", { supersededBy: "q4" });
   expect(store.tasks.staleStatusFlags().get(card.id)).toEqual(["no_active_thread"]);
@@ -169,13 +165,10 @@ it("does not flag a review card without a PR as having no open PR while an owner
   const setQuestion = (payload: Record<string, unknown>) =>
     db.prepare<[string, string]>("INSERT INTO task_questions (id, task_id, payload) VALUES ('q1', ?, ?) ON CONFLICT(id) DO UPDATE SET payload = excluded.payload")
       .run(card.id, JSON.stringify({ selectedOptionIds: [], answerText: "", ...payload }));
-  const observed = () => store.tasks.staleStatusObservations(project.id, [card.id])[0]!.signals.no_open_pr;
   setQuestion({});
   expect(store.tasks.staleStatusFlags([card.id]).has(card.id)).toBe(false);
-  expect(observed()).toEqual({ present: false, validity: "valid" });
   setQuestion({ answerText: "Confirmed" });
   expect(store.tasks.staleStatusFlags([card.id]).get(card.id)).toEqual(["no_open_pr"]);
-  expect(observed()).toEqual({ present: true, validity: "valid" });
   // An unreadable PR stays reported while the card waits.
   db.prepare("INSERT INTO task_pr_links(task_id,identity,payload) VALUES (?, ?, ?)").run(card.id, "example/one#2", JSON.stringify({ excluded: false }));
   setQuestion({});

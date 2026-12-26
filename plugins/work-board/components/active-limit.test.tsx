@@ -31,14 +31,13 @@ const state = vi.hoisted(() => ({
   holders: null as Holder[] | null,
   unresolved: [] as { taskId: string; key: string; threadId: string; reasonCode: string; reason: string; recovery: string }[],
   gateAttempts: [] as GateAttempt[],
-  mode: "finish_first",
   startCap: { started: 6, cap: 10, datePaused: 0 } as Cap,
 }));
 vi.mock("../shell/data", () => ({
   useTasksQuery: () => ({ data: {
     count: 6, limit: state.limit, overLimit: state.overLimit, pending: state.pending, verified: true,
     revision: 1, unresolved: state.unresolved, gateAttempts: state.gateAttempts, enablement: { allowed: true },
-    auto: state.auto, freedSlotMode: state.mode, startCap: state.startCap,
+    auto: state.auto, startCap: state.startCap,
     holders: state.holders ?? [{ ...defaultHolders()[0]!, origin: state.origin, ...(state.assigned ? { overLimitAssignedAt: state.assigned } : {}) }],
   }, refresh: async () => undefined }),
   useTasksRpc: () => ({ call: state.call }),
@@ -47,7 +46,7 @@ vi.mock("../shell/routes", () => ({ useTasksNavigation: () => ({ go: state.go })
 
 afterEach(() => {
   cleanup();
-  Object.assign(state, { auto: { enabled: false, min: null, max: null, slotsCut: 0, check: null }, limit: 5, overLimit: true, pending: 2, origin: null, assigned: undefined, holders: null, unresolved: [], gateAttempts: [], mode: "finish_first", startCap: { started: 6, cap: 10, datePaused: 0 } });
+  Object.assign(state, { auto: { enabled: false, min: null, max: null, slotsCut: 0, check: null }, limit: 5, overLimit: true, pending: 2, origin: null, assigned: undefined, holders: null, unresolved: [], gateAttempts: [], startCap: { started: 6, cap: 10, datePaused: 0 } });
   vi.unstubAllEnvs();
   state.go.mockClear();
   state.call.mockClear();
@@ -96,18 +95,17 @@ it("shows only the count when the limit is off", () => {
   }
 });
 
-it("shows the started count, the freed-slot mode and the rule that gave each slot", async () => {
-  for (const [mode, started, hint] of [["finish_first", 12, "Order: Urgent → Last step → Started → New."], ["start_more", 14, "Order: Urgent → Started (oldest first) → New."]] as const) {
-    Object.assign(state, { mode, startCap: { started, cap: 14, datePaused: 5 }, origin: { path: "queue start", at: "2026-01-02T03:04:05.000Z", cause: "Last step: slot reserved (Finish first)" } });
+it("shows the started count, the order of freed slots and the rule that gave each slot", async () => {
+  for (const started of [12, 14]) {
+    Object.assign(state, { startCap: { started, cap: 14, datePaused: 5 }, origin: { path: "queue start", at: "2026-01-02T03:04:05.000Z", cause: "Last step: slot reserved" } });
     render(<ActiveLimitMenu projectId="project_example" />);
     fireEvent.click(screen.getByRole("button", { name: /Active cards:/ }));
     const dialog = await screen.findByRole("dialog");
     expect(dialog.textContent).toContain(started < 14 ? "12 of 14 started (2× limit). 5 paused until a date not counted." : "14 of 14 started (2× limit): new starts wait until a card finishes; urgent still starts.");
     expect(within(dialog).getByText("Last step")).toBeTruthy();
-    expect(within(dialog).getByTestId("freed-slot-hint").textContent).toBe(`${hint} New starts stop at 14 started (2× limit; urgent exempt).`);
-    const other = within(dialog).getByRole("tab", { name: mode === "finish_first" ? "Start more" : "Finish first" });
-    fireEvent.mouseDown(other, { button: 0, ctrlKey: false });
-    expect(state.call).toHaveBeenLastCalledWith("config.set", { projectId: "project_example", key: "freedSlotMode", value: mode === "finish_first" ? "start_more" : "finish_first" });
+    expect(within(dialog).getByTestId("freed-slot-order").textContent).toBe("Freed slot goes to: Urgent → Last step → Started → New.");
+    // The number of a limit the owner sets is in the Cards field only.
+    expect(within(dialog).queryByTestId("limit-now")).toBeNull();
     cleanup();
   }
 });
@@ -203,7 +201,8 @@ it("asks for both bounds before anything changes, and saves each bound on blur o
   render(<ActiveLimitMenu projectId="project_example" />);
   const dialog = await openMenu();
   expect(within(dialog).queryByRole("spinbutton", { name: "Cards" })).toBeNull();
-  expect(within(dialog).getByTestId("auto-limit-reason").textContent).toBe("Set both bounds to start.Limit now5");
+  expect(within(dialog).getByTestId("auto-limit-reason").textContent).toBe("Set both bounds to start.");
+  expect(within(dialog).getByTestId("limit-now").textContent).toBe("5");
   const [lower, upper] = [within(dialog).getByRole("spinbutton", { name: "Lower bound" }), within(dialog).getByRole("spinbutton", { name: "Upper bound" })] as HTMLInputElement[];
   expect([lower!.value, upper!.value]).toEqual(["3", ""]);
   fireEvent.change(upper!, { target: { value: "2" } });
@@ -219,7 +218,7 @@ it("shows what each part gives and why it stays in the menu", async () => {
   const now = new Date();
   const [at, next] = [now.toISOString(), now.toISOString()];
   Object.assign(state, { limit: 4, overLimit: false, pending: 0, auto: automatic({ slotsCut: 2, check: check({ text: "The subscriptions run out.", until: next }, { text: "From 7 the limit goes down by 1 every hour.", until: next }, at) }) });
-  const expected = `Subscriptions6The subscriptions run out. Next step not before ${clock(next)}.Slots queue−2From 7 the limit goes down by 1 every hour. Next step not before ${clock(next)}.Limit now4Checked at ${clock(at)}.`;
+  const expected = `Subscriptions6The subscriptions run out. Next step not before ${clock(next)}.Slots queue−2From 7 the limit goes down by 1 every hour. Next step not before ${clock(next)}.Checked at ${clock(at)}.`;
   render(<ActiveLimitMenu projectId="project_example" />);
   expect(screen.getByRole("button", { name: /Active cards:/ }).textContent).toBe("6 of 4 ↓");
   expect(within(await openMenu()).getByTestId("auto-limit-reason").textContent).toBe(expected);
@@ -231,7 +230,7 @@ it("shows a zero for a queue that takes nothing off, and no arrow", async () => 
   render(<ActiveLimitMenu projectId="project_example" />);
   expect(screen.getByRole("button", { name: /Active cards:/ }).textContent).toBe("6 of 6");
   const reason = within(await openMenu()).getByTestId("auto-limit-reason").textContent;
-  expect(reason).toContain("Subscriptions6The subscriptions have room. The Slots queue holds the growth.Slots queue0From 3 the limit does not grow.Limit now6");
+  expect(reason).toContain("Subscriptions6The subscriptions have room. The Slots queue holds the growth.Slots queue0From 3 the limit does not grow.");
   expect(reason).not.toContain("Next step not before");
 });
 
@@ -239,19 +238,19 @@ it("has no queue row without Slots", async () => {
   Object.assign(state, { limit: 6, auto: automatic({ check: check({ text: "The subscriptions' allowance stays: Tokenomos has no forecast (not_fresh)." }, null) }) });
   render(<ActiveLimitMenu projectId="project_example" />);
   const reason = within(await openMenu()).getByTestId("auto-limit-reason").textContent;
-  expect(reason).toContain("Subscriptions6The subscriptions' allowance stays: Tokenomos has no forecast (not_fresh).Limit now6");
+  expect(reason).toContain("Subscriptions6The subscriptions' allowance stays: Tokenomos has no forecast (not_fresh).");
   expect(reason).not.toContain("Slots queue");
 });
 
 it("says it has not been checked after a change, keeping the amounts while something is taken off", async () => {
   Object.assign(state, { limit: 8, overLimit: false, pending: 0, auto: automatic({ slotsCut: 1 }) });
-  const expected = "Not checked yet. The first check is within 10 minutes.Subscriptions9Slots queue−1Limit now8";
+  const expected = "Not checked yet. The first check is within 10 minutes.Subscriptions9Slots queue−1";
   render(<ActiveLimitMenu projectId="project_example" />);
   expect(within(await openMenu()).getByTestId("auto-limit-reason").textContent).toBe(expected);
   cleanup();
   state.auto = automatic();
   render(<ActiveLimitMenu projectId="project_example" />);
-  expect(within(await openMenu()).getByTestId("auto-limit-reason").textContent).toBe("Not checked yet. The first check is within 10 minutes.Limit now8");
+  expect(within(await openMenu()).getByTestId("auto-limit-reason").textContent).toBe("Not checked yet. The first check is within 10 minutes.");
 });
 
 it("shows the time of a check in the viewer's time zone without an admission log", async () => {
