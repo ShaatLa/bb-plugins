@@ -1,3 +1,4 @@
+import { FastTrack } from "../fast-track";
 import type { ReactNode } from "react";
 import { cn } from "@/lib/utils";
 
@@ -5,12 +6,17 @@ import { cn } from "@/lib/utils";
 export const ROW = "group/row relative grid min-h-7 grid-cols-[20px_minmax(0,1fr)_auto] items-center gap-x-2 px-3 py-1 hover:bg-state-hover focus-within:bg-state-hover";
 export const LINE = "col-span-2 col-start-2 flex min-w-0 items-start gap-1.5 text-[11px] leading-4 text-muted-foreground";
 
-export function CardTitle({ cardKey, title, tip, onOpen, ...rest }: { cardKey: string; title?: string | undefined; tip?: string | undefined; onOpen: () => void } & Omit<React.ButtonHTMLAttributes<HTMLButtonElement>, "title">) {
+export function CardTitle({ cardKey, title, tip, onOpen, fastTrack, ...rest }: { cardKey: string; title?: string | undefined; tip?: string | undefined; onOpen: () => void; fastTrack?: boolean | undefined } & Omit<React.ButtonHTMLAttributes<HTMLButtonElement>, "title">) {
   return (
-    <button type="button" data-card {...rest} title={[title ? `${cardKey} · ${title}` : cardKey, tip].filter(Boolean).join("\n")} onClick={onOpen}
-      className="col-start-2 min-w-0 cursor-pointer truncate rounded-sm text-left focus-visible:outline focus-visible:-outline-offset-1 focus-visible:outline-ring">
-      <span className="font-medium">{cardKey}</span>{title ? <>{" "}<span className="text-muted-foreground">{title}</span></> : null}
-    </button>
+    <div className="relative col-start-2 flex min-w-0 items-center gap-1">
+      <button type="button" data-card {...rest} title={[title ? `${cardKey} · ${title}` : cardKey, tip].filter(Boolean).join("\n")} onClick={onOpen}
+        className="absolute inset-0 w-full cursor-pointer rounded-sm text-left focus-visible:outline focus-visible:-outline-offset-1 focus-visible:outline-ring">
+        <span className="sr-only">{cardKey}{title ? ` ${title}` : ""}</span>
+      </button>
+      <span aria-hidden="true" className="pointer-events-none shrink-0 font-medium">{cardKey}</span>
+      {fastTrack ? <FastTrack iconOnly /> : null}
+      {title ? <span aria-hidden="true" className="pointer-events-none min-w-0 truncate text-muted-foreground">{title}</span> : null}
+    </div>
   );
 }
 

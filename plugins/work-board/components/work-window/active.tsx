@@ -113,7 +113,7 @@ export function ActiveSection({ projectId, limit, errors, onOpenCard, onExpand }
             return (
               <li key={holder.taskId} data-row className={ROW}>
                 <span aria-hidden className={cn("col-start-1 size-[7px] justify-self-center rounded-full border-[1.5px]", state === "idle" || unknown ? "border-muted-foreground" : "border-[var(--brand,#2563eb)] bg-[var(--brand,#2563eb)]")} />
-                <CardTitle cardKey={holder.key} title={holder.title} tip={holderTip(holder)} onOpen={() => onOpenCard(holder.key)} />
+                <CardTitle fastTrack={holder.fastTrack} cardKey={holder.key} title={holder.title} tip={holderTip(holder)} onOpen={() => onOpenCard(holder.key)} />
                 <Status>{rule === "Urgent" || rule === "Last step" ? <Tag kind={rule} /> : null}<span>{state}</span></Status>
                 {unknown ? <StuckLine cardKey={holder.key} busy={busy} text="The launch has an unknown outcome and keeps its slot."
                   release={() => void release(() => rpc.call("releaseActiveCardReservation", { projectId, taskId: holder.taskId, reservationId: holder.reservationId! }))} /> : null}

@@ -352,3 +352,25 @@ it("walks the cards of every section with the arrow keys and opens one", async (
   expect(state.go).toHaveBeenCalledWith({ kind: "task", taskKey: "EXA-3" });
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 });
+
+it("shows the fast track mark only for currently exempt queue cards", async () => {
+  state.queues = [{ ...entry(1), fastTrack: true }, { ...entry(2), fastTrack: false }];
+  render(<WorkWindow projectId="proj_example" />);
+  const menu = await open();
+  const ready = within(menu).getByRole("region", { name: "Ready to start" });
+  const first = card(ready, "EXA-1").closest<HTMLElement>("[data-row]")!;
+  const second = card(ready, "EXA-2").closest<HTMLElement>("[data-row]")!;
+  const mark = within(first).getByLabelText("Fast Track");
+  expect(mark.tabIndex).toBe(0);
+  const key = within(first).getByText("EXA-1");
+  const title = within(first).getByText("Card 1");
+  expect(key.nextElementSibling).toBe(mark);
+  expect(mark.nextElementSibling).toBe(title);
+  expect(mark.parentElement?.className).toContain("flex");
+  expect(within(second).queryByLabelText("Fast Track")).toBeNull();
+  fireEvent.keyDown(document, { key: "Tab" });
+  fireEvent.focus(mark);
+  expect((await screen.findByRole("tooltip")).textContent).toContain("Fast Track: goes to development without a separate plan");
+  fireEvent.keyDown(mark, { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("tooltip")).toBeNull());
+});

@@ -1,3 +1,4 @@
+import { FastTrack } from "../../components/fast-track";
 import { useWaitingOnOwner } from "../../shell/task-statuses.js";
 import { CardStateLine, useCardState, type CardStateQueue } from "../../components/card-state";
 import { PullRequestSummary, type PrSummary } from "../../components/pr-summary";
@@ -147,7 +148,7 @@ export const TaskRow = memo(function TaskRow({
         aria-busy={pending || undefined}
         className={cn(
           "relative grid w-full grid-cols-[auto_auto_minmax(0,1fr)] items-center gap-x-2 gap-y-1 border-b border-border-hairline px-3.5 py-1.5 text-left transition-opacity hover:bg-state-hover",
-          "@md:flex @md:h-[34px] @md:py-0",
+          "@[36rem]:flex @[36rem]:h-[34px] @[36rem]:py-0",
           pending && "opacity-70",
           isWaitingOnOwner && "border-l-[3px] border-l-warning",
         )}
@@ -176,10 +177,10 @@ export const TaskRow = memo(function TaskRow({
           onEdit={onEdit}
           open={openMenu === "priority"}
           onOpenChange={(next) => setOpenMenu(next ? "priority" : null)}
-          className="col-start-1 row-start-2 @max-md:self-start"
+          className="col-start-1 row-start-2 @max-[36rem]:self-start"
         />
         <span
-          className="col-start-2 row-start-2 min-w-0 truncate text-xs @max-md:self-start @max-md:leading-5 tabular-nums text-subtle-foreground @max-md:max-w-32 @md:w-[var(--wb-key-w,3.5rem)] @md:shrink-0"
+          className="col-start-2 row-start-2 min-w-0 truncate text-xs @max-[36rem]:self-start @max-[36rem]:leading-5 tabular-nums text-subtle-foreground @max-[36rem]:max-w-32 @[36rem]:w-[var(--wb-key-w,3.5rem)] @[36rem]:shrink-0"
           style={keyChars ? ({ "--wb-key-w": `${keyChars + 1}ch` } as CSSProperties) : undefined}
         >
           {task.key}
@@ -191,12 +192,13 @@ export const TaskRow = memo(function TaskRow({
           onOpenChange={(next) => setOpenMenu(next ? "status" : null)}
           className="col-start-1 row-start-1"
         />
-        <span className="col-start-2 col-span-2 row-start-1 min-w-0 truncate text-sm @md:flex-1">
+        <span className="col-start-2 col-span-2 row-start-1 min-w-0 truncate text-sm @[36rem]:flex-1">
           {task.title}
         </span>
-        <span className="col-start-3 row-start-2 flex min-w-0 items-center gap-1.5 justify-self-end whitespace-nowrap text-xs text-subtle-foreground @max-md:justify-self-stretch @max-md:flex-wrap @max-md:justify-end @md:shrink-0">
+        <span className="col-start-3 row-start-2 flex min-w-0 items-center gap-1.5 justify-self-end whitespace-nowrap text-xs text-subtle-foreground @max-[36rem]:justify-self-stretch @max-[36rem]:flex-wrap @max-[36rem]:justify-end @[36rem]:shrink-0">
           {/* First in the rail, so a narrow row keeps it on the key's line when the rest wraps. */}
-          <CardStateLine view={cardView} onClick={() => onOpen(task.key)} className="relative max-w-full @max-md:h-5 @md:max-w-56" />
+          <CardStateLine view={cardView} onClick={() => onOpen(task.key)} className="relative max-w-full @max-[36rem]:h-5 @[36rem]:max-w-56" />
+          {task.planExemption?.active ? <FastTrack /> : null}
           {task.type === "epic" ? (
             <span className={RAIL_CHIP_CLASS}>
               <Icon name="Zap" className="size-3" />

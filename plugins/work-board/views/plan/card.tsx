@@ -1,3 +1,4 @@
+import { FastTrackIcon } from "../../components/fast-track";
 import { useEffect, useState } from "react";
 import { experimental_copyToClipboard } from "@get-bb/plugin-sdk/app";
 import type { PlanIterationDecision, Task } from "../../shared/contract.js";
@@ -52,10 +53,9 @@ export function PlanCard({ task, iteration }: { task: Task; iteration?: PlanIter
         </div>
       ) : plan === null ? (
         <div className={cn(frame, "flex flex-wrap items-center gap-x-3 gap-y-2 border-dashed border-border")}>
-          <Icon name="FileText" fallback="File" className="size-4 shrink-0 text-muted-foreground" />
+          {task.planExemption?.active ? <FastTrackIcon className="size-4 shrink-0" /> : <Icon name="FileText" fallback="File" className="size-4 shrink-0 text-muted-foreground" />}
           <div className="min-w-0 flex-1">
-            <p className="text-sm text-muted-foreground">No plan yet</p>
-            <p className="text-xs text-muted-foreground">Agents create it with <code>bb work-board plan set</code>.</p>
+            {task.planExemption?.active ? <><p className="text-sm">Fast Track: no separate plan</p><p className="text-xs text-muted-foreground">{task.planExemption.reason}</p></> : <><p className="text-sm text-muted-foreground">No plan yet</p><p className="text-xs text-muted-foreground">Agents create it with <code>bb work-board plan set</code>.</p></>}
           </div>
           {!task.archivedAt ? <Button size="sm" variant="outline" className="h-6 px-2 text-2xs" onClick={() => openPlan(task.key, { edit: true })}>Write plan</Button> : null}
         </div>

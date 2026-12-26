@@ -37,7 +37,7 @@ const autoLimitViewSchema = z.object({
 }).strict();
 
 const holderSchema = z.object({
-  taskId: ulid, key: z.string(), title: z.string(), status: z.string(),
+  taskId: ulid, key: z.string(), title: z.string(), status: z.string(), fastTrack: z.boolean().optional(),
   reasons: z.array(z.enum(["lead", "work", "reservation", "delivery", "open_pr", "turn"])),
   reservation: z.enum(["reserved", "unknown"]).optional(), reservationId: z.string().optional(),
   /** The recorded event that gave the card its slot; null when none explains it ("path unknown"). */

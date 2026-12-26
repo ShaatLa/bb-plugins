@@ -6,6 +6,7 @@ import type { FakePluginHarness } from "@get-bb/plugin-sdk/testing";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { requestPlanEdit, takePlanEditRequest, threadPlanScope } from "./open";
 import { createPlanStore } from "../../plans/store";
+import { writeExemption } from "../../plan-exemption/record";
 import { BODY, setupPlanHost } from "./test-setup";
 
 window.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} };
@@ -25,6 +26,21 @@ function openDetail(openTab: () => boolean) {
 const card = async (slot: ReturnType<typeof openDetail>["slot"]) => within(await slot.findByRole("region", { name: "Plan" }));
 
 describe("Plan card in the task detail", () => {
+  it("shows the exemption reason until the first plan is saved", async () => {
+    const host = setupPlanHost(harnesses);
+    host.store.tasks.updateProject(host.project.id, { planExemptionPolicy: "manager" });
+    writeExemption(host.db, host.task.id, { reason: "Small change", byThreadId: "thr_example", at: new Date().toISOString() });
+    const slot = renderSlot(app.navPanels[0]!, { subPath: "task/EXA-1" }, { rpc: host.rpc, experimental_panel: { openTab: () => true } });
+    const plan = within(await slot.findByRole("region", { name: "Plan" }));
+    await plan.findByText("Fast Track: no separate plan");
+    expect(plan.getByText("Small change")).toBeTruthy();
+    expect(plan.getByRole("button", { name: "Write plan" })).toBeTruthy();
+    await host.save({ baseVersion: 0, body: BODY });
+    await slot.behavior.emitRealtime("tasks:changed", { taskId: host.task.id, projectId: host.project.id });
+    await plan.findByText("v1");
+    expect(plan.queryByText("Fast Track: no separate plan")).toBeNull();
+  });
+
   it("says there is no plan and where agents create one", async () => {
     const { slot } = openDetail(() => true);
     const plan = await card(slot);

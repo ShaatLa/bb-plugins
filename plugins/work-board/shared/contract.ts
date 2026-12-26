@@ -1071,12 +1071,13 @@ const queueKindSchema = z.enum(["executor", "start"]);
 const queueEntrySchema = z.object({ taskId: idSchema, key: z.string(), title: z.string(), status: z.string(), position: z.number().int().positive(), addedBy: z.string(), addedAt: z.string(), waiting: queueWaitingSchema.optional(), route: z.enum(["fast_track", "planning"]).optional() }).strict();
 /** One card of the project's single queue; `threadId` is the lead it is queued for (null: no lead). */
 const projectQueueEntrySchema = queueEntrySchema.extend({
+  fastTrack: z.boolean().optional(),
   threadId: z.string().nullable(),
   /** Priority Urgent. `next` marks the card that takes the next free place. */
   urgent: z.boolean().optional(), next: z.boolean().optional(),
 }).strict();
 /** A paused card that is ready to come back and waits for a place: why it is back and since when. */
-const returningCardSchema = z.object({ taskId: idSchema, key: z.string(), title: z.string(), cause: z.enum(["pause_ended", "resume_requested", "background_ended", "event"]), at: z.string(), urgent: z.boolean().optional(), next: z.boolean().optional() }).strict();
+const returningCardSchema = z.object({ fastTrack: z.boolean().optional(), taskId: idSchema, key: z.string(), title: z.string(), cause: z.enum(["pause_ended", "resume_requested", "background_ended", "event"]), at: z.string(), urgent: z.boolean().optional(), next: z.boolean().optional() }).strict();
 /** A read-only group of the cards queued for one lead (`threadId`), or for none (null); positions are the project-wide ranks. */
 const queueSchema = z.object({ projectId: idSchema, kind: queueKindSchema, threadId: z.string().nullable(), entries: z.array(queueEntrySchema) }).strict();
 const queueResultSchema = z.object({ changeId: z.string(), taskId: idSchema, kind: queueKindSchema, threadId: z.string().nullable(), projectId: idSchema, position: z.number().int().positive() }).strict();

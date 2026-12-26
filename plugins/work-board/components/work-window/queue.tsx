@@ -168,7 +168,7 @@ export function QueueSections({ projectId, queue, startCap, onOpenCard }: { proj
             }}><Icon name="DragDropVertical" aria-hidden className="size-3.5" /></button> : null}
         </span>
       ) : null}
-      <CardTitle cardKey={entry.key} title={entry.title} onOpen={() => onOpenCard(entry.key)} data-queue-card={entry.taskId}
+      <CardTitle fastTrack={entry.fastTrack} cardKey={entry.key} title={entry.title} onOpen={() => onOpenCard(entry.key)} data-queue-card={entry.taskId}
         aria-keyshortcuts={`${handle ? "ArrowLeft " : ""}${isReady ? "Alt+ArrowUp Alt+ArrowDown Delete" : "Delete"}`}
         onKeyDown={(event) => {
           if (handle) step(event, "ArrowLeft", "[data-handle]");
@@ -198,7 +198,7 @@ export function QueueSections({ projectId, queue, startCap, onOpenCard }: { proj
       <Section title="Returning" count={returning.length}>
         {returning.map((card) => (
           <div key={card.taskId} data-row className={ROW}>
-            <CardTitle cardKey={card.key} title={card.title} onOpen={() => onOpenCard(card.key)} />
+            <CardTitle fastTrack={card.fastTrack} cardKey={card.key} title={card.title} onOpen={() => onOpenCard(card.key)} />
             <Status>{card.urgent ? <Tag kind="Urgent" /> : null}{card.next ? <Tag kind="Next" /> : null}{entries.some((entry) => entry.taskId === card.taskId) ? <RemoveButton cardKey={card.key} onClick={() => void remove(card.taskId)} /> : null}</Status>
             <div className={LINE}>{RETURN_TEXT[card.cause]} {changeTime(card.at)}</div>
           </div>

@@ -142,9 +142,11 @@ export function activeLimitHandlers(bb: BbPluginApi, store: TasksApiStore) {
       const assigned = lastOverLimitAssignments(db, projectId, occupancy.holders.map((holder) => holder.taskId));
       // A claim whose 5-minute quiet clock is already running settles on its own and is not offered for manual release.
       const turnClaims = new Map(db.prepare<[string], { task_id: string; dispatch_key: string; claimed_at: string }>("SELECT task_id, dispatch_key, claimed_at FROM active_card_turn_claims WHERE project_id=? AND quiet_since IS NULL").all(projectId).map((row) => [row.task_id, { dispatchKey: row.dispatch_key, claimedAt: row.claimed_at }] as const));
+      const tasks = occupancy.holders.flatMap((holder) => store.tasks.getTask(holder.taskId) ?? []);
+      const exemptions = store.tasks.planExemptions(tasks);
       return {
         limit: occupancy.limit, revision: occupancy.revision, count: occupancy.count, pending: occupancy.pending, overLimit: occupancy.overLimit, verified: occupancy.verified, readAt: occupancy.readAt, unresolved: occupancy.unresolved,
-        holders: occupancy.holders.map((holder) => ({ ...holder, origin: origins.get(holder.taskId) ?? null, ...(assigned.has(holder.taskId) ? { overLimitAssignedAt: assigned.get(holder.taskId)! } : {}), ...(turnClaims.has(holder.taskId) ? { turnClaim: turnClaims.get(holder.taskId)! } : {}), ...(reservations.has(holder.taskId) ? { reservation: reservations.get(holder.taskId)!.state, reservationId: reservations.get(holder.taskId)!.id } : {}) })),
+        holders: occupancy.holders.map((holder) => ({ ...holder, fastTrack: exemptions.get(holder.taskId)?.active === true, origin: origins.get(holder.taskId) ?? null, ...(assigned.has(holder.taskId) ? { overLimitAssignedAt: assigned.get(holder.taskId)! } : {}), ...(turnClaims.has(holder.taskId) ? { turnClaim: turnClaims.get(holder.taskId)! } : {}), ...(reservations.has(holder.taskId) ? { reservation: reservations.get(holder.taskId)!.state, reservationId: reservations.get(holder.taskId)!.id } : {}) })),
         enablement: allowed,
         gateAttempts: listUnresolvedGateAttempts(db, projectId).map((attempt) => ({ attemptId: attempt.attemptId, reservationId: attempt.reservationId, taskId: attempt.taskId, key: attempt.taskKey, state: attempt.state as "reserved" | "unknown" | "attachment_pending", slot: attempt.slot, threadId: attempt.threadId, pendingReason: attempt.pendingReason, createdAt: attempt.createdAt })),
         auto: autoLimitView(db, projectId),

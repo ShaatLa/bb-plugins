@@ -1,3 +1,4 @@
+import { FastTrack } from "../../components/fast-track";
 import { useQueuePlaces } from "../../shell/queue-places";
 import type { CardStateQueue } from "../../components/card-state";
 import { sortTasks } from "../../shared/sort";
@@ -330,6 +331,7 @@ const TaskCard = memo(function TaskCard({
         <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
           <PullRequestSummary summary={prSummary} />
           <PriorityIcon priority={task.priority} />
+          {task.planExemption?.active ? <FastTrack /> : null}
           {labels.map((label) => (
             <span
               key={label.id}

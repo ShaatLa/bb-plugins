@@ -86,7 +86,9 @@ export function queueHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<Plugi
       const takes = new Set(listed.filter(canTakePlace).map((entry) => entry.taskId));
       const next = line.find((card) => card.kind !== "urgent start" || takes.has(card.taskId))?.taskId
         ?? dispatchOrder(db, projectId, listed, (entry) => entry.taskId).find((entry) => takes.has(entry.taskId))?.taskId;
-      const marks = (taskId: string) => ({ ...(urgent.has(taskId) ? { urgent: true as const } : {}), ...(taskId === next ? { next: true as const } : {}) });
+      const taskIds = new Set([...listed.map((entry) => entry.taskId), ...line.map((card) => card.taskId)]);
+      const exemptions = store.tasks.planExemptions([...taskIds].flatMap((id) => store.tasks.getTask(id) ?? []));
+      const marks = (taskId: string) => ({ fastTrack: exemptions.get(taskId)?.active === true, ...(urgent.has(taskId) ? { urgent: true as const } : {}), ...(taskId === next ? { next: true as const } : {}) });
       const returning = line.filter((card): card is Returner<ReturnKind> => card.kind !== "urgent start").map((card) => ({ taskId: card.taskId, key: card.key, title: store.tasks.getTask(card.taskId)!.title, cause: returnCause(db, card), at: card.readyAt, ...marks(card.taskId) }));
       return { entries: listed.map((entry) => ({ ...entry, ...marks(entry.taskId) })), returning };
     },
