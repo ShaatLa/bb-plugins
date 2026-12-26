@@ -1,4 +1,5 @@
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, appendFileSync, copyFileSync, unlinkSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, appendFileSync, copyFileSync, unlinkSync, renameSync, rmSync } from 'node:fs';
+import { stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { zstdCompressSync } from 'node:zlib';
@@ -9,6 +10,8 @@ import { createStore } from '../store/write';
 import { createClaudeSource } from './claude';
 import { createCodexSource } from './codex';
 import type { ThreadInfo, Batch } from './files';
+
+vi.mock('node:fs/promises', async importOriginal => { const actual = await importOriginal<typeof import('node:fs/promises')>(); return { ...actual, stat: vi.fn(actual.stat) }; });
 
 const fixture = (name: string) => readFileSync(join(import.meta.dirname, 'fixtures', name), 'utf8');
 const id = '01a10000-0000-7000-8000-000000000001';
@@ -306,4 +309,47 @@ it('persists explicit Claude write-split provenance and the provider session',as
  writeFileSync(join(project,'session.jsonl'),JSON.stringify(base)+'\n');
  const source=createClaudeSource({db,store,root:dir});apply(await source.flushThread(thread('session')));
  expect(db.prepare('SELECT write_split,provider_thread_id FROM usage_raw').get()).toEqual({write_split:1,provider_thread_id:'session'});
+});
+
+describe('Codex index refresh', () => {
+  const meta = (session: string) => JSON.stringify({ type: 'session_meta', timestamp: '2026-11-12T00:00:00Z', payload: { id: session } }) + '\n';
+  const tree = () => {
+    const sessions = join(dir, 'sessions'), date = join(sessions, '2026', '11', '12'), other = join(sessions, '2026', '11', '13'), archive = join(dir, 'archive');
+    for (const d of [date, other, archive]) mkdirSync(d, { recursive: true });
+    const main = join(date, `rollout-root-${id}.jsonl`), child = join(date, 'rollout-child.jsonl'), foreign = [date, other, archive].map((d, i) => join(d, `rollout-foreign-${i}.jsonl`));
+    writeFileSync(main, fixture('codex-root.jsonl')); writeFileSync(child, fixture('codex-child.jsonl')); foreign.forEach((path, i) => writeFileSync(path, meta(`foreign-${i}`)));
+    const create = () => createCodexSource({ db, store, root: sessions, archivedRoot: archive + '/' });
+    return { date, other, archive, main, child, foreign, create };
+  };
+  const stats = () => vi.mocked(stat).mock.calls.map(c => String(c[0])).filter(path => path.includes('.jsonl'));
+  const t = () => thread(id, { provider: 'codex' });
+  const pair = async (source: ReturnType<typeof createCodexSource>) => { expect(await source.locate(t())).toBe(true); const b = await source.flushThread(t()); apply(b); return b; };
+  const calls = () => db.prepare('SELECT COUNT(*) n FROM usage_raw').get();
+  const indexed = () => (db.prepare('SELECT rollout_path FROM codex_index ORDER BY rollout_path').all() as Array<{ rollout_path: string }>).map(r => r.rollout_path);
+
+  it('touches only the requested session in an unchanged tree and reads appends without a folder change', async () => {
+    const f = tree(), source = f.create(); await pair(source); expect(calls()).toEqual({ n: 2 });
+    vi.mocked(stat).mockClear(); expect((await pair(source)).rows).toHaveLength(0); await pair(source);
+    expect(new Set(stats())).toEqual(new Set([f.main, f.child]));
+    const record = JSON.parse(fixture('codex-root.jsonl').trimEnd().split('\n').at(-1)!); record.payload.response_id += '-new'; record.timestamp = new Date(Date.parse(record.timestamp) + 1000).toISOString();
+    appendFileSync(f.main, JSON.stringify(record) + '\n');
+    expect((await pair(source)).rows.map(r => r.key)).toEqual([`cx:${record.payload.response_id}`]); expect(calls()).toEqual({ n: 3 });
+  });
+  it('updates changed folders for new, archived, compressed and deleted files without counting a call twice', async () => {
+    const f = tree(), source = f.create(); await pair(source);
+    const added = join(f.date, 'rollout-added.jsonl'); writeFileSync(added, meta('added')); await pair(source); expect(indexed()).toContain(added);
+    const archived = join(f.archive, `rollout-root-${id}.jsonl`); renameSync(f.main, archived);
+    expect((await pair(source)).rows).toHaveLength(0); expect(indexed()).toContain(archived); expect(indexed()).not.toContain(f.main);
+    expect(db.prepare('SELECT path FROM file_cursor WHERE path IN (?,?)').all(f.main, archived)).toEqual([{ path: archived }]);
+    writeFileSync(archived + '.zst', zstdCompressSync(Buffer.from(fixture('codex-root.jsonl')))); unlinkSync(archived);
+    expect((await pair(source)).rows).toHaveLength(0); expect(indexed()).toContain(archived + '.zst'); expect(indexed()).not.toContain(archived);
+    unlinkSync(f.child); expect((await pair(source)).rows).toHaveLength(0); expect(indexed()).not.toContain(f.child); expect(calls()).toEqual({ n: 2 });
+    rmSync(f.other, { recursive: true }); await pair(source); expect(indexed()).not.toContain(f.foreign[1]); expect(indexed()).toContain(f.foreign[2]);
+  });
+  it('drops rows of folders that vanished while the plugin was not running', async () => {
+    const f = tree(); await pair(f.create());
+    rmSync(f.other, { recursive: true }); unlinkSync(f.foreign[0]);
+    await pair(f.create());
+    expect(indexed()).toEqual([f.foreign[2], f.main, f.child].sort());
+  });
 });

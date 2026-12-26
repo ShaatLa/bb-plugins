@@ -7,6 +7,7 @@ import { MIGRATIONS } from '../store/schema';
 import { costUsd } from '../pricing/price';
 import { createStore } from '../store/write';
 import { createBbEvents, onRowsApplied } from './bb-events';
+import { createCompactions } from './compactions';
 
 type Event={id:string;seq:number;createdAt:number;scope:{kind:'thread'}|{kind:'turn';turnId:string};type:string;data:unknown};
 let db:Database.Database, events:Event[], seq:number, time:number;
@@ -170,4 +171,41 @@ it('persists TTL with event time/session and records a context-cleared boundary'
  expect(db.prepare('SELECT provider_thread_id FROM bb_candidate').get()).toEqual({provider_thread_id:'s'});
  const e=event('thread/context/cleared',{providerThreadId:'s'},null);await s.flushThread('t',true);
  expect(db.prepare('SELECT * FROM context_cleared').get()).toEqual({thread_id:'t',at:e.createdAt});
+});
+it('reads coverage newest first and stops at the first confirmed turn',async()=>{
+ const s=source(),store=createStore(db);let fetched=0;
+ const prepare=db.prepare.bind(db);let query='';
+ vi.spyOn(db,'prepare').mockImplementation(((sql:string)=>{const statement=prepare(sql);if(/FROM turns t/.test(sql)){query=sql;const iterate=statement.iterate.bind(statement);statement.iterate=((...args:unknown[])=>(function*(){for(const r of iterate(...args)){fetched++;yield r;}})()) as typeof statement.iterate;}return statement;}) as typeof db.prepare);
+ const read=async()=>{fetched=0;return {...await s.coverage('t'),fetched};};
+ expect(await read()).toEqual({uncoveredStreak:0,firstUncoveredStart:null,lastCoveredTurnStart:null,fetched:0});
+ const turn=prepare("INSERT INTO turns(thread_id,turn_id,started_at,completed_at,reported_usage) VALUES ('t',?,?,?,1)");
+ for(let i=1;i<=20;i++)turn.run(`t${String(i).padStart(2,'0')}`,i*200_000,i*200_000+10);
+ expect(await read()).toEqual({uncoveredStreak:20,firstUncoveredStart:200_000,lastCoveredTurnStart:null,fetched:20});
+ store.applyRows([row({key:'last',ts:4_000_005})]);
+ expect(await read()).toEqual({uncoveredStreak:0,firstUncoveredStart:null,lastCoveredTurnStart:4_000_000,fetched:1});
+ for(const id of ['t21','t22','t23'])turn.run(id,4_200_000,4_200_010);
+ expect(await read()).toEqual({uncoveredStreak:3,firstUncoveredStart:4_200_000,lastCoveredTurnStart:4_000_000,fetched:4});
+ store.applyRows([row({key:'late',ts:4_200_005})]);
+ expect(await read()).toEqual({uncoveredStreak:0,firstUncoveredStart:null,lastCoveredTurnStart:4_200_000,fetched:1});
+ const plan=(prepare('EXPLAIN QUERY PLAN '+query).all('claude-file','t') as {detail:string}[]).map(p=>p.detail);
+ expect(plan[0]).toBe('SEARCH t USING INDEX turns_coverage (thread_id=?)');expect(plan.filter(step=>/SCAN|TEMP B-TREE/.test(step))).toEqual([]);
+ vi.mocked(db.prepare).mockRestore();
+});
+it('prepares the per-call statements once per handler and database, and ignores redelivery',()=>{
+ const other=new Database(':memory:');for(const sql of MIGRATIONS)other.exec(sql);
+ const handlers=[db,other].map(target=>{
+  const store=createStore(target),prepared=vi.spyOn(target,'prepare'),effects=createCompactions(target,store,()=>time,false);
+  return {target,effects,prepared};
+ });
+ const rows=Array.from({length:250},(_,i)=>row({key:`k${i}`,ts:5000+i,turnId:`turn${i}`}));
+ for(let i=0;i<rows.length;i+=100){handlers[0].effects.onRowsApplied(rows.slice(i,i+100));handlers[1].effects.onRowsApplied(rows.slice(i,i+10));}
+ handlers[0].effects.onRowsApplied(rows);
+ for(const [i,seen] of [250,30].entries()){
+  const {target,prepared}=handlers[i];
+  const counts=prepared.mock.calls.map(c=>String(c[0])).filter(sql=>/FROM compactions|compaction_seen/.test(sql));
+  expect(counts).toHaveLength(3);expect(new Set(counts).size).toBe(3);prepared.mockRestore();
+  expect(target.prepare('SELECT COUNT(*) n FROM compaction_seen').get()).toEqual({n:seen});
+ }
+ expect(createStore(db).getCursor('main-call:t')).toMatchObject({ts:5249});expect(createStore(other).getCursor('main-call:t')).toMatchObject({ts:5209});
+ other.close();
 });

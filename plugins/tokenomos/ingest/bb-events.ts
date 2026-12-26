@@ -157,8 +157,9 @@ export function createBbEvents(o: {store:Store;db:Database;sdk:PluginBbSdk;log:P
       o.signal?.throwIfAborted();
       const source=(db.prepare("SELECT source FROM thread_source WHERE thread_id=?").get(threadId) as {source:string}|undefined)?.source;
       const fileSource=source==="claude-file"||source==="codex-file" ? source : (db.prepare("SELECT provider_id FROM threads WHERE id=?").get(threadId) as {provider_id:string}|undefined)?.provider_id==="codex"?"codex-file":"claude-file";
+      // Iterated newest first along turns_coverage, so SQLite stops at the first confirmed turn.
       const turns=db.prepare(`SELECT started_at,EXISTS(SELECT 1 FROM usage_raw u WHERE u.thread_id=t.thread_id AND source=? AND conv='' AND ts BETWEEN t.started_at AND t.completed_at+120000) AS covered
-        FROM turns t WHERE thread_id=? AND completed_at>0 AND reported_usage=1 ORDER BY started_at DESC`).all(fileSource,threadId) as Array<{started_at:number;covered:number}>;
+        FROM turns t WHERE thread_id=? AND completed_at>0 AND reported_usage=1 ORDER BY started_at DESC,turn_id`).iterate(fileSource,threadId) as IterableIterator<{started_at:number;covered:number}>;
       let uncoveredStreak=0,firstUncoveredStart:number|null=null,lastCoveredTurnStart:number|null=null;
       for(const t of turns){if(t.covered){lastCoveredTurnStart=t.started_at;break;}uncoveredStreak++;firstUncoveredStart=t.started_at;}
       return {uncoveredStreak,firstUncoveredStart,lastCoveredTurnStart};

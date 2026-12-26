@@ -44,6 +44,21 @@ describe("migrations", () => {
     expect(run).not.toThrow();
   });
 
+  it("indexes an existing database for per-session reads without touching its rows", () => {
+    const old = new Database(":memory:"), added = MIGRATIONS.findIndex((sql) => sql.includes("provider_session_thread"));
+    for (const sql of MIGRATIONS.slice(0, added)) old.exec(sql);
+    old.prepare("INSERT INTO provider_session VALUES ('s2','t'),('s1','t')").run();
+    old.prepare("INSERT INTO bb_candidate(key,ts,thread_id) VALUES ('b',2,'t'),('a',1,'t')").run();
+    old.prepare("INSERT INTO turns(thread_id,turn_id,started_at,completed_at,reported_usage) VALUES ('t','u',1,2,1)").run();
+    const read = () => ["provider_session WHERE thread_id='t' ORDER BY rowid", "bb_candidate WHERE thread_id='t' ORDER BY key", "turns"]
+      .map((from) => old.prepare(`SELECT * FROM ${from}`).all());
+    const before = read();
+    for (const sql of MIGRATIONS.slice(added)) old.exec(sql);
+    expect(read()).toEqual(before);
+    expect(old.pragma("integrity_check")).toEqual([{ integrity_check: "ok" }]);
+    old.close();
+  });
+
   it("has no nullable primary-key or dimension columns", () => {
     for (const t of ["usage_raw", "usage_hourly", "thread_tokens", "bb_counter", "source_interval"]) {
       const cols = db.prepare(`PRAGMA table_info(${t})`).all() as Array<{ notnull: number; name: string }>;

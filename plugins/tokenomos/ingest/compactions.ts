@@ -92,13 +92,21 @@ export function createCompactions(db: Database, store: Store, now: () => number,
       applied(waiting);
     }
   }
+  // Prepared on first use: upsert-only instances never need them.
+  const prepare = () => ({
+    own: db.prepare("SELECT * FROM compactions WHERE thread_id=? AND turn_id=? AND at>=?"),
+    latest: db.prepare("SELECT * FROM compactions WHERE thread_id=? AND at<=? ORDER BY at DESC,seq DESC LIMIT 1"),
+    seen: db.prepare("INSERT OR IGNORE INTO compaction_seen(key,at) VALUES (?,?)"),
+  });
+  let statements: ReturnType<typeof prepare> | undefined;
   const applied = db.transaction((rows: UsageRow[]) => {
+    const { own: ownCompactions, latest, seen } = statements ??= prepare();
     for (const row of [...rows].sort((a,b)=>a.ts-b.ts)) {
       if (row.conv || !row.threadId) continue;
       const previous = store.getCursor<{ ts: number; model: string }>(`main-call:${row.threadId}`);
       // Summary usage precedes the compaction whose overhead it pays for.
-      for (const own of db.prepare("SELECT * FROM compactions WHERE thread_id=? AND turn_id=? AND at>=?").all(row.threadId,row.turnId ?? "",row.ts) as Compaction[]) overhead(own);
-      const c = db.prepare("SELECT * FROM compactions WHERE thread_id=? AND at<=? ORDER BY at DESC,seq DESC LIMIT 1").get(row.threadId,row.ts) as Compaction | undefined;
+      for (const own of ownCompactions.all(row.threadId,row.turnId ?? "",row.ts) as Compaction[]) overhead(own);
+      const c = latest.get(row.threadId,row.ts) as Compaction | undefined;
       if (c && row.ts>=c.at && !c.after_known && !(c as Compaction & {expired:number}).expired) {
         const key = `compaction-waiting:${row.threadId}`;
         const waiting = store.getCursor<UsageRow[]>(key) ?? [];
@@ -106,7 +114,7 @@ export function createCompactions(db: Database, store: Store, now: () => number,
         continue;
       }
       // Calls can be replayed after a cursor retry or a larger transcript snapshot.
-      if (!db.prepare("INSERT OR IGNORE INTO compaction_seen(key,at) VALUES (?,?)").run(row.key,row.ts).changes) continue;
+      if (!seen.run(row.key,row.ts).changes) continue;
       if (c && row.ts>=c.at && c.after_known && c.before_known && c.before_tokens>c.after_tokens) {
         const ttl = store.getCursor<number>(`cache-ttl:${row.threadId}`) ?? (row.provider==="claude-code" ? 3_600_000 : 1_800_000);
         const hit = !!previous && previous.model===row.model && row.ts>=previous.ts && row.ts-previous.ts<=ttl;

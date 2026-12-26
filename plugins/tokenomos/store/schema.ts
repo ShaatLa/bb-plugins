@@ -245,4 +245,8 @@ export const MIGRATIONS: string[] = [
   `DROP TABLE alert_episode`,
   `DROP TABLE alert_wait`,
   `DROP TABLE alert_log`,
+  // One session's import reads only its own rows; coverage walks turns newest first and stops early.
+  `CREATE INDEX provider_session_thread ON provider_session(thread_id)`,
+  `CREATE INDEX bb_candidate_thread_key ON bb_candidate(thread_id, key)`,
+  `CREATE INDEX turns_coverage ON turns(thread_id, started_at DESC, turn_id) WHERE completed_at>0 AND reported_usage=1`,
 ];

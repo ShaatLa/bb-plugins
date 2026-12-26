@@ -2,11 +2,11 @@ import { createReadStream } from 'node:fs';
 import { readdir, stat } from 'node:fs/promises';
 import { createZstdDecompress } from 'node:zlib';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, sep } from 'node:path';
 import type { Database } from 'better-sqlite3';
 import { bandOf, ESTIMATED, type UsageRow } from '../contract';
 import type { Store } from '../store/write';
-import { combine, outsideThread, readFile, exists, cooperation, LIMIT, MAX_JSON_BYTES, parseJsonLine, jsonFields, lineHead, stringField, type Batch, type FileSource, type ThreadInfo } from './files';
+import { combine, outsideThread, readFile, cooperation, LIMIT, MAX_JSON_BYTES, parseJsonLine, jsonFields, lineHead, stringField, type Batch, type FileSource, type ThreadInfo } from './files';
 import { createCompactions, type FileCompaction } from './compactions';
 import { normaliseTier } from './tiers';
 
@@ -39,7 +39,12 @@ function sessionMeta(bytes: Buffer) {
 type Entry = { rollout_path: string; id: string; root_session: string };
 export function createCodexSource(o: { store: Store; db: Database; root?: string; archivedRoot?: string; now?: () => number }): FileSource {
   const root = o.root ?? join(homedir(), '.codex/sessions'), archived = o.archivedRoot ?? join(homedir(), '.codex/archived_sessions');
+  // Folder mtime at its last complete scan; -1 means its rows may be stale.
   const folders = new Map<string, number>();
+  let seeded = false;
+  const archive = dirname(join(archived, '_'));
+  const under = (dir: string) => (o.db.prepare('SELECT rollout_path FROM codex_index WHERE rollout_path >= ? AND rollout_path < ?').all(dir + sep, dir + String.fromCharCode(sep.charCodeAt(0) + 1)) as Array<{ rollout_path: string }>).map(row => row.rollout_path);
+  const forget = (path: string) => o.db.prepare('DELETE FROM codex_index WHERE rollout_path = ?').run(path);
   const listDirs = async (dir: string) => { try { return (await readdir(dir, { withFileTypes: true })).filter(x => x.isDirectory()).map(x => join(dir, x.name)); } catch (e: any) { if (e.code === 'ENOENT') return []; throw e; } };
   const first = async (path: string, signal?: AbortSignal) => {
     const input = createReadStream(path, { signal });
@@ -66,16 +71,25 @@ export function createCodexSource(o: { store: Store; db: Database; root?: string
       return null;
     } finally { input.destroy(); decoder?.destroy(); }
   };
+  // Only changed or vanished folders touch the index; appends to known files are read by the session's own flush.
   const refresh = async (signal?: AbortSignal) => {
-    const dates: string[] = [], pause = cooperation(signal);
+    const dates: string[] = [], live = new Set<string>(), pause = cooperation(signal);
+    // Rows indexed by an earlier process may sit in folders that are gone by now.
+    if (!seeded) {
+      for (const row of o.db.prepare('SELECT rollout_path FROM codex_index').all() as Array<{ rollout_path: string }>) folders.set(dirname(row.rollout_path), -1);
+      seeded = true;
+    }
     for (const y of await listDirs(root)) for (const m of await listDirs(y)) for (const d of await listDirs(m)) { await pause(); dates.push(d); }
-    for (const dir of [...dates, archived]) {
+    for (const dir of [...dates, archive]) {
       await pause(); let mtime: number; try { mtime = (await stat(dir)).mtimeMs; } catch (e: any) { if (e.code === 'ENOENT') continue; throw e; }
+      live.add(dir);
       if (folders.get(dir) === mtime) continue;
-      for (const name of await readdir(dir)) {
-        await pause(); if (!/^rollout-.*\.jsonl(?:\.zst)?$/.test(name)) continue;
-        const path = join(dir, name);
-        if (o.db.prepare('SELECT 1 FROM codex_index WHERE rollout_path = ?').get(path)) continue;
+      folders.set(dir, -1);
+      const indexed = new Set(under(dir));
+      const present = new Set((await readdir(dir)).filter(name => /^rollout-.*\.jsonl(?:\.zst)?$/.test(name)).map(name => join(dir, name)));
+      for (const path of indexed) if (!present.has(path)) forget(path);
+      for (const path of present) {
+        await pause(); if (indexed.has(path)) continue;
         let meta: any; try { meta = await first(path, signal); } catch (e: any) { if (e instanceof SyntaxError || e.code === 'ENOENT') continue; throw e; }
         const p = meta?.payload;
         if (meta?.type !== 'session_meta' || !p?.id) continue;
@@ -83,7 +97,7 @@ export function createCodexSource(o: { store: Store; db: Database; root?: string
       }
       folders.set(dir, mtime);
     }
-    for (const row of o.db.prepare('SELECT rollout_path FROM codex_index').all() as Array<{ rollout_path: string }>) { await pause(); if (!await exists(row.rollout_path)) o.db.prepare('DELETE FROM codex_index WHERE rollout_path = ?').run(row.rollout_path); }
+    for (const dir of folders.keys()) if (!live.has(dir)) { for (const path of under(dir)) { await pause(); forget(path); } folders.delete(dir); }
   };
   const entries = (id: string) => o.db.prepare('SELECT rollout_path,id,root_session FROM codex_index WHERE root_session = ?').all(id) as Entry[];
   // A compaction's token record precedes its turn_context, so the call is stored as 'unknown' and relabelled once the turn's model is known.

@@ -1,9 +1,14 @@
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { zstdCompressSync } from 'node:zlib';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { MIGRATIONS } from '../store/schema';
 import { createStore } from '../store/write';
 import { createExtSource } from './ext';
 import { createBbEvents } from './bb-events';
+import { createCodexSource } from './codex';
 import { createScheduler } from './scheduler';
 import type { UsageRow } from '../contract';
 
@@ -15,7 +20,7 @@ let dispose: (()=>Promise<void>) | undefined;
 beforeEach(()=> {vi.useFakeTimers();vi.setSystemTime(1_000_000);});
 afterEach(async()=> {await dispose?.();dispose=undefined;vi.useRealTimers();});
 type TestEvent = {id:string;seq:number;createdAt:number;type:string;data:unknown;scope:{kind:'thread'}|{kind:'turn';turnId:string}};
-function setup(provider='claude-code', found=true, available=true, realEvents?:TestEvent[], externalRpc?: (id:string, method:string, input:unknown)=>Promise<unknown>, listed?:ReturnType<typeof makeThreadResponse>[], resumeMetadata=false) {
+function setup(provider='claude-code', found=true, available=true, realEvents?:TestEvent[], externalRpc?: (id:string, method:string, input:unknown)=>Promise<unknown>, listed?:ReturnType<typeof makeThreadResponse>[], resumeMetadata=false, codexRoot?:string) {
   const thread = makeThreadResponse({id:'t',projectId:'p',providerId:provider,environmentId:null,createdAt:1});
   const list=vi.fn(async(args?:{archived?:boolean;offset?:number;limit?:number;includeHidden?:boolean;projectId?:string})=>(listed??[]).filter(t=>!!t.archivedAt===!!args?.archived).slice(args?.offset??0,(args?.offset??0)+(args?.limit??100)));
   const {bb,harness} = createFakePluginHost({pluginId:'tokenomos',sdk:{threads:{list,get:async args=>listed?.find(t=>t.id===args.threadId)??thread,events:{list:async a=>(realEvents??[]).filter(e=>e.seq>Number(a.afterSeq)).slice(0,100)}}}});
@@ -27,7 +32,7 @@ function setup(provider='claude-code', found=true, available=true, realEvents?:T
   const ext={pollUsage:vi.fn(async()=>({rows:[] as UsageRow[],available})),pollCompactions:vi.fn(async()=>({matched:0,available:true}))};
   if(resumeMetadata){for(const dto of (listed??[]).slice(0,100))store.noteThread(dto);store.setCursor('backfill-metadata',{archived:false,offset:100,done:false,total:100});}
   let actualEvents:ReturnType<typeof createBbEvents>|undefined;
-  const scheduler=createScheduler({bb,db,store,settings,files:{'claude-file':file,'codex-file':file},sources:sdk=>({bbEvents:realEvents?(actualEvents=createBbEvents({db,store,sdk,log:bb.log})):events,ext:externalRpc?createExtSource({db,store,callRpc:externalRpc}):ext})});
+  const scheduler=createScheduler({bb,db,store,settings,files:{'claude-file':file,'codex-file':codexRoot?createCodexSource({db,store,root:join(codexRoot,'sessions'),archivedRoot:join(codexRoot,'archive')}):file},sources:sdk=>({bbEvents:realEvents?(actualEvents=createBbEvents({db,store,sdk,log:bb.log})):events,ext:externalRpc?createExtSource({db,store,callRpc:externalRpc}):ext})});
   const service = harness.behavior.runService('ingest');
   const emit=()=>harness.behavior.emitThreadEvent('experimental_thread.events',{thread,sequence:1});
   const step=()=>vi.advanceTimersByTimeAsync(5000);
@@ -310,4 +315,63 @@ it('invalidates an active watchlist every five minutes and stops when it becomes
  await vi.advanceTimersByTimeAsync(299999);expect(s.harness.experimental_rpcInvalidations).toHaveLength(before);
  await vi.advanceTimersByTimeAsync(1);expect(s.harness.experimental_rpcInvalidations).toHaveLength(before+1);
  s.scheduler.noteWatchlist(false);await vi.advanceTimersByTimeAsync(300000);expect(s.harness.experimental_rpcInvalidations).toHaveLength(before+1);
+});
+it('counts a Codex session once across append, archive move, compression and deletion',async()=>{
+  const dir=mkdtempSync(join(tmpdir(),'tokenomos-'));
+  try {
+    const date=join(dir,'sessions','2026','11','12'),archive=join(dir,'archive');mkdirSync(date,{recursive:true});mkdirSync(archive);
+    const session='01a10000-0000-7000-8000-000000000001',name=`rollout-root-${session}.jsonl`,path=join(date,name),archived=join(archive,name);
+    const content=readFileSync(join(import.meta.dirname,'fixtures','codex-root.jsonl'),'utf8'),record=JSON.parse(content.trimEnd().split('\n').at(-1)!);
+    writeFileSync(path,content);writeFileSync(join(date,'rollout-child.jsonl'),readFileSync(join(import.meta.dirname,'fixtures','codex-child.jsonl')));
+    const s=setup('codex',true,true,undefined,undefined,undefined,false,dir);
+    s.db.prepare("INSERT INTO provider_session VALUES (?, 't')").run(session);
+    const calls=()=>(s.db.prepare('SELECT COUNT(*) n FROM usage_raw').get() as {n:number}).n;
+    const cursors=()=>(s.db.prepare("SELECT path FROM file_cursor WHERE path LIKE '%rollout-root%'").all() as {path:string}[]).map(r=>r.path);
+    const until=async(check:()=>void)=>{await s.emit();await vi.waitFor(async()=>{await s.step();check();},{timeout:5000,interval:20});};
+    await until(()=>expect(calls()).toBe(2));
+    record.payload.response_id+='-new';record.timestamp=new Date(Date.parse(record.timestamp)+1000).toISOString();
+    appendFileSync(path,JSON.stringify(record)+'\n');await until(()=>expect(calls()).toBe(3));
+    renameSync(path,archived);await until(()=>expect(cursors()).toEqual([archived]));expect(calls()).toBe(3);
+    writeFileSync(archived+'.zst',zstdCompressSync(readFileSync(archived)));unlinkSync(archived);
+    await until(()=>expect(cursors()).toEqual([archived+'.zst']));expect(calls()).toBe(3);
+    unlinkSync(archived+'.zst');await until(()=>expect(s.db.prepare("SELECT 1 FROM codex_index WHERE rollout_path LIKE '%rollout-root%'").get()).toBeUndefined());
+    expect(calls()).toBe(3);expect((s.db.prepare('SELECT SUM(calls) n FROM thread_tokens').get() as {n:number}).n).toBe(3);
+    await dispose?.();dispose=undefined;
+  } finally { rmSync(dir,{recursive:true,force:true}); }
+});
+it('reads one session through its own indexes and resumes candidates after an interruption at 1000 rows',async()=>{
+  const s=setup('other');await vi.advanceTimersByTimeAsync(0);
+  const insert=s.db.prepare("INSERT INTO bb_candidate(key,ts,thread_id,fresh_in,source) VALUES (?,?,?,100,'bb-events')");
+  s.db.transaction(()=>{for(let i=0;i<1500;i++)insert.run(`c${String(i).padStart(4,'0')}`,900_000+i,'t');for(let i=0;i<50;i++)insert.run(`other${i}`,1,`x${i}`);})();
+  for(const session of ['s2','s1'])s.db.prepare("INSERT INTO provider_session VALUES (?, 't')").run(session);
+  let interrupted=false;
+  s.events.onRowsApplied.mockImplementation((...args:unknown[])=>{if(!interrupted&&(args[0] as UsageRow[]).some(r=>r.key==='c1000')){interrupted=true;throw new Error('interrupted');}});
+  const prepare=vi.spyOn(s.db,'prepare');
+  const calls=()=>s.db.prepare('SELECT COUNT(*) n, MAX(key) last FROM usage_raw').get();
+  await s.emit();await s.step();expect(calls()).toEqual({n:1000,last:'c0999'});
+  await s.step();expect(calls()).toEqual({n:1500,last:'c1499'});expect(s.total()).toBe(150_000);
+  const queries=[...new Set(prepare.mock.calls.map(c=>String(c[0])).filter(sql=>/^SELECT .*(FROM provider_session WHERE thread_id|FROM bb_candidate (b )?WHERE thread_id)/.test(sql)))];
+  prepare.mockRestore();
+  const plan=(sql:string)=>(s.db.prepare('EXPLAIN QUERY PLAN '+sql).all(...(sql.includes('key>?')?['t','']:['t'])) as {detail:string}[]).map(p=>p.detail);
+  expect(queries.map(sql=>plan(sql)[0]).sort()).toEqual([
+    'SEARCH b USING INDEX bb_candidate_thread_key (thread_id=? AND key>?)',
+    'SEARCH bb_candidate USING INDEX bb_candidate_thread_key (thread_id=?)',
+    'SEARCH provider_session USING INDEX provider_session_thread (thread_id=?)',
+  ]);
+  expect(queries.flatMap(plan).filter(step=>/SCAN|TEMP B-TREE/.test(step))).toEqual([]);
+  const rowsOf=(part:string)=>s.db.prepare(queries.find(sql=>sql.includes(part))!).all('t');
+  expect(rowsOf('FROM provider_session')).toEqual([{provider_thread_id:'s2'},{provider_thread_id:'s1'}]);
+  expect(rowsOf('MIN(ts)')).toEqual([{first:900_000}]);
+});
+it('degrades on stored turns without file usage and returns to the file when usage arrives late',async()=>{
+  const s=setup();await vi.advanceTimersByTimeAsync(0);
+  const real=createBbEvents({db:s.db,store:s.store,sdk:s.bb.sdk,log:s.bb.log});
+  s.events.coverage.mockImplementation((...args:unknown[])=>real.coverage(args[0] as string));
+  const turn=s.db.prepare("INSERT INTO turns(thread_id,turn_id,started_at,completed_at,reported_usage) VALUES ('t',?,?,?,1)");
+  for(const i of [1,2,3])turn.run(`u${i}`,i*200_000,i*200_000+10);
+  await s.emit();await s.step();expect(s.source()).toMatchObject({source:'claude-file',state:'degraded'});
+  const at=Date.now()+200_000;turn.run('late',at-10,at+10);
+  s.file.flushThread.mockResolvedValueOnce({rows:[row({key:'late',ts:at})],parseErrors:0,commit:vi.fn(),more:undefined});
+  await s.emit();await s.step();expect(s.source()).toMatchObject({source:'claude-file',state:'ok'});
+  expect(await real.coverage('t')).toMatchObject({uncoveredStreak:0,lastCoveredTurnStart:at-10});
 });
