@@ -578,6 +578,36 @@ it("takes its deadline as an absolute time and starts nothing once it has passed
   expect(r.stdout).toContain("future=0"); expect(await exists(join(dir, "o.future"))).toBe(true);
   expect(r.stdout).toContain("slow=124");
 }, 40000);
+/** `bounded` alone, run by sh in its own process group; `$1` is a fresh folder. */
+async function bounded(body: string, step: string, input = "") {
+  const source = execFileSync("sed", ["-n", "/^bounded() {/,/^}/p", join(import.meta.dirname, "slots-run.sh")], { encoding: "utf8" });
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "slots-bounded-"))); dirs.push(dir);
+  const r = await runSh(["-c", `echo $$ > "$1/pgid"; now() { date +%s; }; interval=${step}\n${source}\n${body}`, "sh", dir], { input, timeout: 30000 });
+  return { ...r, pgid: Number(await readFile(join(dir, "pgid"), "utf8")) };
+}
+it("returns when the command ends, not at the next step of its watchdog, and leaves no process", async () => {
+  // Many commands that end at once, some before the watchdog has set its trap: the shell must not report a signalled job on stderr.
+  const r = await bounded(`i=0; while [ $i -lt 20 ]; do bounded $(( $(date +%s) + 60 )) true || exit 9; i=$((i + 1)); done\n` +
+    `bounded $(( $(date +%s) + 60 )) sleep 0.2; echo "rc=$?"`, "20");
+  expect(r.stdout).toBe("rc=0\n"); // one full step would pass the 30 s limit of this fixture
+  expect(r.stderr).toBe("");
+  expect(await esrch(-r.pgid)).toBe("ESRCH");
+}, 40000);
+it("keeps the command's status, stdin and both output streams, and stops a command that ignores TERM", async () => {
+  const r = await bounded(`bounded $(( $(date +%s) + 30 )) sh -c 'cat; echo to-stderr >&2; exit 7'; echo "rc=$?"\n` +
+    `bounded $(( $(date +%s) + 2 )) sh -c 'trap "" TERM; exec sleep 20'; echo "stubborn=$?"`, "0.05", "from-stdin\n");
+  expect(r.stdout).toBe("from-stdin\nrc=7\nstubborn=124\n");
+  expect(r.stderr).toBe("to-stderr\n");
+  expect(await esrch(-r.pgid)).toBe("ESRCH");
+}, 40000);
+it("waits on through a signal the wrapper only notes, and keeps the deadline", async () => {
+  const r = await bounded(`trap 'signalled=1' TERM\n` +
+    `( sleep 0.3; kill -TERM $$ ) & bounded $(( $(date +%s) + 30 )) sh -c 'sleep 1; exit 5'; echo "rc=$?"\n` +
+    `( sleep 0.3; kill -TERM $$ ) & bounded $(( $(date +%s) + 2 )) sleep 20; echo "slow=$?"\n` +
+    `( trap '' TERM; bounded $(( $(date +%s) + 2 )) sleep 20; echo "ignored=$?" )`, "0.05");
+  expect(r.stdout).toBe("rc=5\nslow=124\nignored=124\n");
+  expect(await esrch(-r.pgid)).toBe("ESRCH");
+}, 40000);
 it("works out the return cutoff before it reads the first result file", async () => {
   const w = await world(), clock = join(w.dir, "clock"); await writeFile(clock, "1000000");
   // The run ended at 1000000 on the runner's clock and the wrapper was stopped before it stamped anything: when it asks the machine for its home folder

@@ -112,15 +112,33 @@ random_token() {
 # bounded <deadline> <command...>: run a command (its stdin, stdout and stderr as the caller set them), killing it at that wall-clock time, in seconds
 # since the epoch (status 124). The deadline is absolute and is tested before the command is started: a wrapper that was stopped between the moment its
 # caller worked the deadline out and this call never starts the command late, and never gets more time than the caller meant.
+# The command is waited for with `wait`, so a short one returns as soon as it ends. A watchdog beside it looks at the clock once an $interval and exits
+# 124 when it was the one to stop the command. SIGUSR1 ends it, also where the caller ignores TERM, and it takes its own `sleep` with it. A signal that
+# only the wrapper notes (`interrupt`) ends a `wait` early, so both waits ask again after such a status.
 bounded() {
   b_deadline=$1; shift
   [ "$(now)" -lt "$b_deadline" ] || return 124
   exec 3<&0
   "$@" <&3 & b_pid=$!
   exec 3<&-
-  while kill -0 "$b_pid" 2>/dev/null && [ "$(now)" -lt "$b_deadline" ]; do sleep "$interval"; done
-  if kill -0 "$b_pid" 2>/dev/null; then kill -TERM "$b_pid" 2>/dev/null; sleep "$interval"; kill -KILL "$b_pid" 2>/dev/null; wait "$b_pid" 2>/dev/null; return 124; fi
-  b_rc=0; wait "$b_pid" || b_rc=$?
+  (
+    trap '' INT TERM HUP
+    b_nap=
+    trap '[ -z "$b_nap" ] || kill -KILL "$!" 2>/dev/null; exit 0' USR1
+    while kill -0 "$b_pid" 2>/dev/null && [ "$(now)" -lt "$b_deadline" ]; do b_nap=1; sleep "$interval" & wait "$!"; done
+    kill -0 "$b_pid" 2>/dev/null || exit 0
+    # From here the command ending must not cut short the KILL that follows the TERM.
+    trap '' USR1
+    kill -TERM "$b_pid" 2>/dev/null; sleep "$interval"; kill -KILL "$b_pid" 2>/dev/null; exit 124
+  ) </dev/null >/dev/null 2>&1 & b_watch=$!
+  # The redirections keep out the shell's own report of a job that a signal ended (the watchdog may get SIGUSR1 before it has set its trap).
+  {
+    while :; do signalled=; b_rc=0; wait "$b_pid" || b_rc=$?; [ -n "$signalled" ] && [ "$b_rc" -gt 128 ] || break; done
+    kill -USR1 "$b_watch"
+    while :; do signalled=; b_fired=0; wait "$b_watch" || b_fired=$?; [ -n "$signalled" ] && [ "$b_fired" -gt 128 ] || break; done
+  } 2>/dev/null
+  b_watch=
+  [ "$b_fired" -ne 124 ] || return 124
   # A wrapper that was stopped while the command finished sees it done after its limit: that counts as timed out, never as success.
   [ "$b_rc" -ne 0 ] || [ "$(now)" -lt "$b_deadline" ] || return 124
   return "$b_rc"
@@ -3679,7 +3697,7 @@ fi
 dir=$(mktemp -d "${TMPDIR:-/tmp}/slots-run.XXXXXX") || exit 70
 trap 'cleanup "$?"' EXIT
 interrupt() {
-  interrupted=1
+  interrupted=1 signalled=1
   if [ -n "$acquire_pid" ] && [ -z "$acquire_signalled" ]; then
     acquire_signalled=1
     kill -TERM "$acquire_pid" 2>/dev/null || :
@@ -4192,8 +4210,8 @@ run_grouped_launch() {
     [ -z "${SLOTS_RUN_TEST_TMP_LAUNCHER_CLOSED:-}" ] || : > "$SLOTS_RUN_TEST_TMP_LAUNCHER_CLOSED"
   fi
   (
-    b_pid=
-    trap '[ -z "${b_pid:-}" ] || { kill -KILL "$b_pid" 2>/dev/null; wait "$b_pid" 2>/dev/null; }; exit 130' HUP INT TERM
+    b_pid= b_watch=
+    trap '[ -z "${b_pid:-}" ] || { kill -KILL "$b_pid" 2>/dev/null; wait "$b_pid" 2>/dev/null; }; [ -z "${b_watch:-}" ] || kill -USR1 "$b_watch" 2>/dev/null; exit 130' HUP INT TERM
     n=0
     while [ ! -s "$proof_status" ] && [ "$n" -lt 100 ]; do sleep 0.05; n=$((n + 1)); done
     if [ -s "$proof_status" ]; then
