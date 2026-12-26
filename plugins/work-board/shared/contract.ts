@@ -1946,7 +1946,7 @@ export const tasksRpcContract = {
       staleStatusFlags: z.array(z.string()).default([]),
       queue: cardQueueSchema.optional(),
       scheduledStart: cardScheduledStartSchema.optional(),
-      report: z.object({kind: z.string(), icon: statusIconSchema, color: statusColorSchema}).strict().optional(),
+      report: z.object({kind: z.string(), icon: statusIconSchema, color: statusColorSchema, at: z.string().optional()}).strict().optional(),
     }).strict()) }).strict(),
   },
   /** Work Board app only: the cards with a confirmed status change in `[from, to)` (UTC instants), optionally into one of `statuses`. */

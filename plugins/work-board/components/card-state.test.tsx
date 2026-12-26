@@ -32,6 +32,15 @@ it("shows the first state that applies, one step at a time", () => {
   expect(label({ ...idle, queue: undefined })).toBeNull();
 });
 
+it("shows the newer of a report and a pause", () => {
+  const report = { kind: "blocked", icon: "alert" as const, color: "indianred" as const, at: "2026-01-01T10:00:00.000Z" };
+  const pause = (startedAt: string) => ({ signal: "manual", reason: "Waits for a release", startedAt, until: new Date(NOW + 4 * 3600000 + 1000).toISOString() });
+  const later = cardState({ report, pauses: [pause("2026-01-01T11:00:00.000Z")] }, NOW);
+  expect(later.state?.label).toBe("Paused · 4 h left");
+  expect(later.details).toContain("Report: Blocked");
+  expect(label({ report, pauses: [pause("2026-01-01T09:00:00.000Z")] })).toBe("Blocked");
+});
+
 it("counts one question without a number and reads a pending owner interaction as waiting for you", () => {
   expect(label({ unanswered: 1 })).toBe("Waiting for you");
   expect(label({ activity: activity("working", { sessions: [{ threadId: "thr_example", title: "Lead", role: "worker", state: "waiting-owner" }] }) })).toBe("Waiting for you");

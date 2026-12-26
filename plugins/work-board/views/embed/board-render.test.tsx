@@ -5,6 +5,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { createFakePluginHost, makeThreadResponse, type FakePluginHarness } from "@get-bb/plugin-sdk/testing";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { createStore, registerTasksApi } from "../../api";
+import { registerTasksCli } from "../../cli";
 import { tasksRpcContract } from "../../shared/contract";
 import { createStructuredStore } from "../../structured/store";
 import { rpcInput, taskTab } from "../../test-fixtures.js";
@@ -236,6 +237,25 @@ it.each(["board", "list"] as const)("matches the window when a queued lead is al
     expect(expected.waiting).toBe(false);
     await waitFor(() => expect(slot.container.querySelector(`[data-task-key="${task.key}"] [data-card-state]`)?.textContent).toBe(`#${expected.place} in queue`));
   }
+});
+
+it.each(["board", "list"] as const)("shows the newer of a report and a pause on the %s", async (view) => {
+  const { slot, bb, store, harness, first, published } = await mount({ view });
+  registerTasksCli(bb, store, { name: "Work Board", version: "test" });
+  bb.storage.database().prepare("INSERT INTO report_type_routes(project_id,kind,route) VALUES (?,'blocked','manager')").run(first.projectId);
+  const state = () => slot.container.querySelector(`[data-task-key="${first.key}"] [data-card-state]`)?.textContent;
+  // The two times must differ by at least a millisecond.
+  const later = () => new Promise((resolve) => setTimeout(resolve, 5));
+  // The command exits with 1, as no manager is there to receive it; the report stays on the card.
+  const report = () => published(() => harness.runCli(["report", first.key, "--kind", "blocked", "--body", "Waits for a release"], { threadId: "thr_example" }));
+  await report();
+  await waitFor(() => expect(state()).toBe("Blocked"));
+  await later();
+  await published(() => harness.callRpc("pauseTask", { taskId: first.id, reason: "Waits for a release", durationMs: 4 * 24 * 3600000, actor: "thr_example" }));
+  await waitFor(() => expect(state()).toMatch(/^Paused · \d+ h left$/));
+  await later();
+  await report();
+  await waitFor(() => expect(state()).toBe("Blocked"));
 });
 
 it.each(["board", "list"] as const)("refreshes numbers behind a dependency that becomes Done on the %s", async (view) => {

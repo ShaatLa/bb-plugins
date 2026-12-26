@@ -2138,7 +2138,7 @@ export function registerHandlers(
       ).all(...ids).map((row) => [row.task_id, row.count]));
       const readAt = new Date().toISOString();
       // A pause past its deadline is shown only while its requested resume or recorded event waits for a slot. That deadline, and the one of a pause whose event happened, is left out.
-      const pauses = bb.storage.database().prepare<(string | number)[], { task_id: string; signal: string; reason: string; until: string | null; happened: number }>(`SELECT task_id,signal,reason,CASE WHEN until<=? OR (signal='manual' AND cleared_at IS NOT NULL) THEN NULL ELSE until END AS until,signal='manual' AND cleared_at IS NOT NULL AS happened FROM task_pauses x WHERE task_id IN (${ids.map(() => "?").join(",")}) AND applied=1
+      const pauses = bb.storage.database().prepare<(string | number)[], { task_id: string; signal: string; reason: string; started_at: string; until: string | null; happened: number }>(`SELECT task_id,signal,reason,started_at,CASE WHEN until<=? OR (signal='manual' AND cleared_at IS NOT NULL) THEN NULL ELSE until END AS until,signal='manual' AND cleared_at IS NOT NULL AS happened FROM task_pauses x WHERE task_id IN (${ids.map(() => "?").join(",")}) AND applied=1
         AND (until IS NULL OR until>? OR (signal='manual' AND cleared_at IS NOT NULL) OR (signal IN ('manual','background') AND EXISTS (SELECT 1 FROM task_pause_resume_requests r WHERE r.task_id=x.task_id)))`).all(readAt, ...ids, readAt);
       const pendingResumes = new Set(bb.storage.database().prepare<string[], { task_id: string }>(`SELECT task_id FROM task_pause_resume_requests WHERE task_id IN (${ids.map(() => "?").join(",")})`).all(...ids).map(row => row.task_id));
       const targets = pauseTargets(bb.storage.database(), [...new Set(pauses.filter(pause => pause.signal === "held").map(pause => pause.task_id))], [...new Set(pauses.filter(pause => pause.signal === "owner_question").map(pause => pause.task_id))]);
@@ -2171,7 +2171,7 @@ export function registerHandlers(
           staleStatusFlags: flags.get(taskId) ?? [],
           ...(places.has(taskId) ? { queue: { ...places.get(taskId)!, ...(startWaiting.has(taskId) ? { waiting: startWaiting.get(taskId) } : {}) } } : {}),
           ...(starts.has(taskId) ? { scheduledStart: cardStartOf(starts.get(taskId)!) } : {}),
-          pauses: pauses.filter(pause => pause.task_id === taskId).map(({ signal, reason, until, happened }) => ({ signal, reason, until,
+          pauses: pauses.filter(pause => pause.task_id === taskId).map(({ signal, reason, started_at, until, happened }) => ({ signal, reason, startedAt: started_at, until,
             ...(happened ? { eventHappened: true } : {}),
             ...(pendingResumes.has(taskId) && (signal === "manual" || signal === "background") ? { pendingResume: true } : {}),
             ...(signal === "held" || signal === "owner_question" ? { targets: targets[signal].get(taskId) ?? [] } : {}) })),
@@ -2180,7 +2180,7 @@ export function registerHandlers(
           advisories: advisories.get(taskId) ?? [],
           taskThreads: links.filter((link) => link.liveStatus === "starting" || link.liveStatus === "working"),
           threadHealth: evaluateThreadHealth(task?.status ?? "", links, task ? closedStatuses.get(task.projectId) : undefined),
-          ...(kind && appearance?.visible ? { report: {kind, icon: appearance.effectiveIcon, color: appearance.effectiveColor} } : {}),
+          ...(kind && appearance?.visible ? { report: {kind, icon: appearance.effectiveIcon, color: appearance.effectiveColor, ...(task!.progressUpdatedAt ? { at: task!.progressUpdatedAt } : {})} } : {}),
         };
       }) };
     },

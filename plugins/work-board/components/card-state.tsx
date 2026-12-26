@@ -28,7 +28,7 @@ export interface CardStateInput {
   approvals?: number;
   activity?: TaskActivity;
   health?: ThreadHealth;
-  report?: { kind: string; icon: StatusIconName; color: StatusColor };
+  report?: { kind: string; icon: StatusIconName; color: StatusColor; at?: string };
   pauses?: readonly CardPause[];
   blockedBy?: readonly DependencyTask[];
   queue?: CardStateQueue;
@@ -57,7 +57,7 @@ function scheduleText(start: CardScheduledStart): string | null {
 
 export const reportLabel = (kind: string) => kind.charAt(0).toUpperCase() + kind.slice(1).replaceAll("-", " ");
 
-/** The one state a board card or list row shows: the first that applies, in this order. */
+/** The one state a board card or list row shows: the first that applies, in this order; of a report and a pause, the newer. */
 export function cardState({ unanswered = 0, approvals = 0, activity, health, report, pauses, blockedBy, queue, queueMetadata, queueOwner, scheduledStart, advisories, note }: CardStateInput, now: number): CardStateView {
   const sessions = activity?.sessions ?? [];
   const askedInSession = sessions.some((session) => session.state === "waiting-owner");
@@ -74,10 +74,13 @@ export function cardState({ unanswered = 0, approvals = 0, activity, health, rep
   const waits = blockedBy?.length ? `Waits for ${blockedBy[0]!.key}${blockedBy.length > 1 ? ` +${blockedBy.length - 1}` : ""}` : null;
   const queued = waits ?? (waiting ? queue?.waiting?.detail : null) ?? place ?? (activity?.state === "queued" ? ACTIVITY_LABELS.queued : null);
 
+  // A pause set after the report is the newer word on the card.
+  const outdated = ownPauses.some((pause) => Date.parse(pause.startedAt ?? "") > Date.parse(report?.at ?? ""));
+
   let state: CardStateView["state"] = null;
   if (unanswered > 0 || askedInSession) state = { kind: "waiting-owner", label: `Waiting for you${unanswered > 1 ? ` · ${unanswered}` : ""}` };
   else if (activity?.hasFailure || failed.length) state = { kind: "error", label: ACTIVITY_LABELS.error };
-  else if (report) state = { kind: "report", label: reportLabel(report.kind), report };
+  else if (report && !outdated) state = { kind: "report", label: reportLabel(report.kind), report };
   else if (ownPauses.length) {
     const heading = pauseHeading(ownPauses, now), reason = pauseReasonText(ownPauses[0]!);
     state = { kind: "paused", label: ownPauses.every((pause) => pause.eventHappened) ? "Paused · event happened" : heading === "Paused" && reason ? `${heading} · ${reason}` : heading };

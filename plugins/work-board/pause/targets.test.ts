@@ -87,7 +87,7 @@ it("lists targets on the card meta, none on a manual pause, and reads Paused unt
   db.prepare("DELETE FROM task_dependencies WHERE task_id=?").run(card.id);
   expect((await read()).find((entry) => entry.taskId === card.id)?.activity?.state).toBe("paused");
   const manual = meta.find((entry) => entry.taskId === other.task.id)!;
-  expect(manual.pauses).toEqual([{ signal: "manual", reason: "Waiting for a reply from [the docs](https://example.com/docs)", until: expect.any(String) }]);
+  expect(manual.pauses).toEqual([{ startedAt: expect.any(String), signal: "manual", reason: "Waiting for a reply from [the docs](https://example.com/docs)", until: expect.any(String) }]);
   expect(manual.activity?.state).toBe("paused");
   db.prepare("DELETE FROM task_pauses WHERE task_id=?").run(other.task.id);
   expect((await read()).find((entry) => entry.taskId === other.task.id)?.activity?.state ?? null).toBeNull();

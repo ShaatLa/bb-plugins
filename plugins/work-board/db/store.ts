@@ -2744,13 +2744,13 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
   }
 
   // Status plus the latest task-level update: the task row itself or a non-system comment (evidence lives on comments).
-  function listTaskActivity(taskIds: readonly string[]): Map<string, { projectId: string; status: string; lastActivityAt: string; progressKind: string | null; pendingReportId: string | null }> {
+  function listTaskActivity(taskIds: readonly string[]): Map<string, { projectId: string; status: string; lastActivityAt: string; progressKind: string | null; progressUpdatedAt: string | null; pendingReportId: string | null }> {
     if (!taskIds.length) return new Map();
-    return new Map(db.prepare<string[], { id: string; project_id: string; status: string; at: string; progress_kind: string | null; pending_report_id: string | null }>(
-      `SELECT t.id, t.project_id, t.status, t.progress_kind, t.pending_report_id, MAX(t.updated_at, COALESCE(
+    return new Map(db.prepare<string[], { id: string; project_id: string; status: string; at: string; progress_kind: string | null; progress_updated_at: string | null; pending_report_id: string | null }>(
+      `SELECT t.id, t.project_id, t.status, t.progress_kind, t.progress_updated_at, t.pending_report_id, MAX(t.updated_at, COALESCE(
          (SELECT MAX(c.created_at) FROM comments c WHERE c.task_id = t.id AND c.kind <> 'system'), '')) AS at
        FROM tasks t WHERE t.id IN (${taskIds.map(() => "?").join(",")})`,
-    ).all(...taskIds).map((row) => [row.id, { projectId: row.project_id, status: row.status, lastActivityAt: row.at, progressKind: row.progress_kind, pendingReportId: row.pending_report_id }]));
+    ).all(...taskIds).map((row) => [row.id, { projectId: row.project_id, status: row.status, lastActivityAt: row.at, progressKind: row.progress_kind, progressUpdatedAt: row.progress_updated_at, pendingReportId: row.pending_report_id }]));
   }
 
   /** The threads linked only as a parent fallback (the archived worker's parent), never a session the card chose. */
