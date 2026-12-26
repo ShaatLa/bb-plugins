@@ -13,7 +13,8 @@ import { createMetrics } from "./metrics";
 import { type ProcessSource, type ResolveProcessSource } from "./process-source";
 import { builderEnvironment, createStart, startV2 } from "./start";
 import { workBoardBuilderPath } from "./work-board";
-import { fakeBoard, noDecisions } from "./work-board-fake-bb";
+import { readBuilderAuthority } from "./work-board-builder";
+import { fakeBoard, noDecisions, reportTypes } from "./work-board-fake-bb";
 
 const managerAnswer = (manager: string | null, id = "tracker_example") => {
   const tracker = { id, name: "Example", url: "/example" };
@@ -247,6 +248,7 @@ it("verifies current Lead or manager and rechecks the binding before mint", asyn
   f.harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "work-board", enabled: true, version: "0.170.0" }] }));
   f.harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => makeThreadResponse({ id: threadId, projectId: foreign ? "proj_other" : f.request.projectId, archivedAt: archived ? Date.now() : null, parentThreadId: nested ? "thr_ancestor" : null }));
   f.harness.sdk.stub("plugins.callRpc", async ({ method, input }: { method: string; input: { key?: string } }) => {
+    if (method === "getDecisionContext") return noDecisions;
     if (method === "listProjects") { if (!online) throw new Error("offline"); return { projects: [{ id: "tracker_example", linkedBbProjectId: f.request.projectId }] }; }
     if (method === "listTaskThreads") {
       if (attachmentsUnavailable) throw new Error("attachment read failed");
@@ -425,6 +427,9 @@ fi
         observedAt: 1, resetsAt: 4_000_000_000_000, lengthMs: 604_800_000 }], score: query.providerId === "codex" ? 0.5 : 0.4,
         reasonCode: null, observedAt: Date.now() - 100, validUntil: Date.now() + 10_000 })) };
     }
+    if (method === "getDecisionContext") return noDecisions;
+    if (method === "listReportTypes") return reportTypes;
+    if (method === "listTasks") return { tasks: [] };
     if (method === "listProjects") return { projects: [{ id: "tracker_example", linkedBbProjectId: f.request.projectId }] };
     if (method === "listTaskThreads") {
       if (leadReadFails) throw new Error("unavailable");
@@ -2304,6 +2309,7 @@ async function builderStartFixture(enforceActiveCards = false) {
   const call = vi.fn(async ({ pluginId, method, input }: { pluginId: string; method: string; input: any }) => {
     if (pluginId !== "work-board") throw new Error("not installed");
     const scope = { taskId: "task_a", workBoardProjectId: "tracker_example", bbProjectId: f.request.projectId };
+    if (method === "getDecisionContext") return noDecisions;
     if (method === "listProjects") return { projects: [{ id: "tracker_example", linkedBbProjectId: f.request.projectId }] };
     if (method === "listTaskThreads") return { taskThreads: [{ taskId: "task_a", threadId: f.request.parentThreadId, role: "lead", historicalLead: false }] };
     if (method === "config.get" && input.key === "sessionRoles") return roleCatalog("lead", "impl", "plan-review");
@@ -2396,4 +2402,91 @@ it("authorizes only the live linked manager for a cardless successor and recheck
   expect(await f.start(request, undefined, true, "thr_parent")).toMatchObject({ threadId: "thr_child" });
   expect(f.mint).toHaveBeenCalledWith(expect.objectContaining({ verifiedManagerAdmission: true }));
   expect(rpc.mock.calls.every(([arg]) => ["projectManager.v1"].includes(arg.method))).toBe(true);
+});
+
+it("uses decision RPC once, falls back only for a missing method, and refuses broken responses", async () => {
+  const f = await builderStartFixture();
+  const original = f.call.getMockImplementation()!;
+  f.call.mockClear();
+  expect(await f.launch("impl", true)).toMatchObject({ outcome: "success" });
+  expect(f.call.mock.calls.filter(([arg]) => arg.method === "getDecisionContext")).toHaveLength(1);
+  expect(f.call.mock.calls.filter(([arg]) => arg.method === "listReportTypes")).toHaveLength(0);
+  for (const failure of [new Error("access denied"), { latestDecision: null }]) {
+    f.call.mockImplementation(async request => {
+      if (request.method === "getDecisionContext") {
+        if (failure instanceof Error) throw failure;
+        return failure as any;
+      }
+      return original(request);
+    });
+    expect(await f.launch("impl", true)).toMatchObject({ outcome: "refused", reasonCode: "board_unavailable" });
+  }
+  f.call.mockImplementation(async request => {
+    if (request.method === "getDecisionContext") throw Object.assign(new Error("unknown method"), { status: 404, code: "unknown_method" });
+    return original(request);
+  });
+  expect(await f.launch("impl", true)).toMatchObject({ outcome: "success" });
+});
+
+
+it("refuses an impl launch when the card closes during final authority verification", async () => {
+  for (const dryRun of [true, false]) {
+    const f = await builderStartFixture();
+    const original = f.call.getMockImplementation()!;
+    f.call.mockImplementation(async request => {
+      if (request.method === "getDecisionContext") {
+        f.card.task.status = "done";
+        f.card.project.statuses.push({ id: "done" });
+        await f.set("show", f.card);
+      }
+      return original(request);
+    });
+    expect(await f.launch("impl", dryRun)).toMatchObject({ outcome: "refused", reasonCode: "card_not_open" });
+    expect(f.mint).not.toHaveBeenCalled();
+    expect(f.spawn).not.toHaveBeenCalled();
+  }
+});
+
+
+it("propagates cancellation while reading the decision RPC", async () => {
+  const f = await builderStartFixture();
+  const controller = new AbortController();
+  const original = f.call.getMockImplementation()!;
+  f.call.mockImplementation(async request => {
+    if (request.method === "getDecisionContext") { controller.abort(); throw new Error("cancelled"); }
+    return original(request);
+  });
+  await expect(readBuilderAuthority(f.bb, f.request.projectId, f.request.parentThreadId,
+    ["--card", "EXA-1", "--role", "impl"], { ...process.env, BB_CLI: join(f.root, "bin", "bb") }, controller.signal)).rejects.toMatchObject({ name: "AbortError" });
+});
+
+it("reads decision and report types only during the lead's first authority read", async () => {
+  const f = await builderStartFixture();
+  f.card.project.workflowPolicy = { inProgressStatus: "in_progress" };
+  await f.set("show", f.card);
+  let isLead = true;
+  const original = f.call.getMockImplementation()!;
+  f.call.mockImplementation(async request => {
+    if (request.method === "listTaskThreads" && isLead) return { taskThreads: [] };
+    if (request.method === "projectManager.v1") return managerAnswer(f.request.parentThreadId) as any;
+    if (request.method === "listReportTypes") return reportTypes as any;
+    if (request.method === "listTasks") return { tasks: [] } as any;
+    return original(request);
+  });
+  const env = { ...process.env, BB_CLI: join(f.root, "bin", "bb") };
+  const signal = new AbortController().signal;
+  const names = () => f.call.mock.calls.map(([arg]) => arg.method);
+  for (const role of ["lead", "impl", "docs", "review", "check", "plan-review"]) {
+    isLead = role === "lead";
+    f.call.mockClear();
+    const args = ["--card", "EXA-1", "--role", role];
+    await readBuilderAuthority(f.bb, f.request.projectId, f.request.parentThreadId, args, env, signal);
+    expect(names().filter(name => name === "getDecisionContext")).toHaveLength(1);
+    expect(names().filter(name => name === "listReportTypes")).toHaveLength(isLead ? 1 : 0);
+    expect(names().filter(name => name === "listTasks")).toHaveLength(isLead ? 1 : 0);
+    expect(names()).not.toContain("listPrLinks");
+    f.call.mockClear();
+    await readBuilderAuthority(f.bb, f.request.projectId, f.request.parentThreadId, args, env, signal, false);
+    for (const name of ["getDecisionContext", "listReportTypes", "listTasks", "listPrLinks"]) expect(names()).not.toContain(name);
+  }
 });

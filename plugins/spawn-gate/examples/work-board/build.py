@@ -184,8 +184,8 @@ def recorded(item, earlier, command, missing):
     return f"{text}\nEarlier ones: {earlier}. Read them with `{command}`." if earlier else text
 
 
-def report_commands(key):
-    types = bb("work-board", "report-types", "--project", key.rsplit("-", 1)[0])["types"]
+def report_commands(key, bundle):
+    types = (bundle["reportTypes"] if "reportTypes" in bundle else bb("work-board", "report-types", "--project", key.rsplit("-", 1)[0]))["types"]
     lines = "".join(
         f"\n- {item['kind']} (to {item['recipient']})" + (f": {' '.join(item['when'].split())}" if item.get("when") else "")
         for item in types
@@ -253,7 +253,7 @@ def neighbors(card):
     return "\n".join(lines) or None
 
 
-def role_instructions(card, role, exempt):
+def role_instructions(card, role, exempt, bundle):
     task, plan = card["task"], card.get("plan")
     key, rule = task["key"], ROLE_RULES.get(role, CUSTOM_ROLE_RULE)
     if not plan and exempt:
@@ -269,7 +269,7 @@ def role_instructions(card, role, exempt):
             "Spawn Gate attaches this session as lead. "
             f"{route}; firsthand implementation stays with the executor. "
             "Use Work Board for Current state, evidence, owner decisions and release/install handoff. Follow the project lead rules and Slots limits.\n"
-            f"{report_commands(key)}"
+            f"{report_commands(key, bundle)}"
         )
     if role == "plan-review":
         return (
@@ -335,7 +335,7 @@ def assemble(card, config, request, role, provider, model, reason, scope):
         f"Keep work within `{scope}`.\n"
         "Start from this brief; do not reread the card at start. Read it only when notified of a new comment or answer. Write results to the card."
     )
-    sections = [f"{key} · {role} · {title}", role_instructions(card, role, exempt)]
+    sections = [f"{key} · {role} · {title}", role_instructions(card, role, exempt, request["workBoard"])]
     if rules:
         sections.append(f"## Project rules\n{rules}")
     sections.append(f"{boundary}\n{notification}".rstrip())
@@ -347,7 +347,7 @@ def assemble(card, config, request, role, provider, model, reason, scope):
             for item in open_predecessors
         )
         sections.append(f"## Open predecessors\n{entries}")
-    others = neighbors(card) if role == "lead" else None
+    others = (request["workBoard"]["neighbors"] if "neighbors" in request["workBoard"] else neighbors(card)) if role == "lead" else None
     if others:
         sections.append(f"## Other cards in work\n{others}")
     description = quote(task.get("description") or "")
@@ -362,7 +362,7 @@ def assemble(card, config, request, role, provider, model, reason, scope):
                     if dod is not None else "No Definition of done is configured.")
         sections.append(f"## Definition of done\n{criteria}")
     sections.append(f"## Current state\n{current_state(task)}")
-    context = bb("work-board", "decision", "context", key)
+    context = bundle["decision"] if "decision" in bundle else bb("work-board", "decision", "context", key)
     sections.append("## Latest decision\n" + recorded(
         context["latestDecision"], context["earlierDecisionCount"], context["decisionHistoryCommand"], "No decision is recorded."))
     sections.append("## Latest owner answer\n" + recorded(

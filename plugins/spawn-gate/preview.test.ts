@@ -11,7 +11,7 @@ vi.mock("./rules-core", async original => (await import("./test-source")).rulesC
 import type { PreviewResult } from "./preview";
 import { INSTRUCTIONS_CAP } from "./rules-core";
 import { workBoardBuilderPath } from "./work-board";
-import { fakeBoard } from "./work-board-fake-bb";
+import { fakeBoard, noDecisions, reportTypes } from "./work-board-fake-bb";
 
 const PROJECT = "proj_example";
 const cleanups: (() => Promise<unknown>)[] = [];
@@ -72,6 +72,8 @@ async function setup() {
     const scope = { taskId: "task_a", workBoardProjectId: "tracker_example", bbProjectId: PROJECT };
     if (method === "listProjects") return { projects: [{ id: "tracker_example", linkedBbProjectId: PROJECT }] };
     if (method === "listTasks") return { tasks: [{ key: "EXA-1", title: "Example" }] };
+    if (method === "getDecisionContext") return noDecisions;
+    if (method === "listReportTypes") return reportTypes;
     if (method === "getTaskByKey") return { task: { id: "task_a" } };
     if (method === "listTaskThreads") return { taskThreads: peers.lead ? [{ taskId: "task_a", threadId: peers.lead, role: "lead", historicalLead: false }] : [] };
     if (method === "projectManager.v1") {

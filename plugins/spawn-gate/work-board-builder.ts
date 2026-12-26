@@ -2,6 +2,7 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { roleName } from "./card";
 import { StartRefusal } from "./refusal";
+import { readNeighbors } from "./work-board-neighbors";
 import { cardKey, parentAttachments, readCard, readLinkedProjectManager, readLinkedTracker, readRequiredWorkBoard, readWorkBoard, requireOpenCard, scriptCardSelectors, WorkBoardReadError } from "./work-board";
 
 const scopeLine = /^Scope: plugins\/([a-z0-9][a-z0-9_-]*)\/?$/;
@@ -17,11 +18,12 @@ export async function readBuilderAuthority(
   const unverified = (cause?: unknown) => new StartRefusal("card_parent_role_unverified",
     `${selectors.key}: Cannot verify the card parent's authority. Retry when Work Board is available.${cause instanceof Error ? ` ${cause.message}` : ""}`, true);
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
-  const card = await readWorkBoard(env, ["show", selectors.key, "--with-plan", "--json"], signal)
+  const showArgs = ["show", selectors.key, ...(includeBrief && selectors.role === "review" ? [] : ["--brief"]), ...(includeBrief ? ["--with-plan"] : []), "--json"];
+  const card = await readWorkBoard(env, showArgs, signal)
     .then(output => readCard(output, selectors.key, projectId));
   if (!card.task.id || !card.project.id) throw unverified();
   const trackerId = card.project.id;
-  if (selectors.role === "lead") requireOpenCard(card);
+  if (selectors.role === "lead" || !includeBrief) requireOpenCard(card);
   const lines = (card.task.description ?? "").split("\n").filter(line => line.startsWith("Scope:"));
   const match = lines.length === 1 && scopeLine.exec(lines[0].trimEnd());
   if (!match) throw new StartRefusal("builder:invalid_scope", "Add one card line such as Scope: plugins/example/.");
@@ -55,6 +57,28 @@ export async function readBuilderAuthority(
   }
   const authority = { version: 1, projectId, requestedCard: selectors.key, cardKey: card.task.key, taskId: card.task.id,
     trackerId, role: selectors.role, parentThreadId, plugin, scope: `plugins/${plugin}/`, parentAuthority };
+  const record = z.object({ text: z.string(), author: z.string(), time: z.string() }).nullable();
+  const decisionSchema = z.object({ latestDecision: record, latestOwnerAnswer: record,
+    earlierDecisionCount: z.number().int().nonnegative(), earlierOwnerAnswerCount: z.number().int().nonnegative(),
+    decisionHistoryCommand: z.string(), ownerAnswerHistoryCommand: z.string() });
+  const reportSchema = z.object({ projectId: z.literal(trackerId), types: z.array(z.object({
+    kind: z.string(), recipient: z.string(), when: z.string().nullable(),
+  })) });
+  async function optionalRpc<T>(method: string, input: Record<string, string | string[] | boolean>, schema: z.ZodType<T>): Promise<T | undefined> {
+    try {
+      const deadline = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
+      const value = await bb.sdk.plugins.callRpc({ pluginId: "work-board", method, input, outputSchema: schema, signal: deadline });
+      deadline.throwIfAborted();
+      return schema.parse(value);
+    } catch (error) {
+      signal.throwIfAborted();
+      if (typeof error === "object" && error !== null && "status" in error && error.status === 404 && "code" in error && error.code === "unknown_method") return undefined;
+      throw new WorkBoardReadError();
+    }
+  }
+  let decision: z.infer<typeof decisionSchema> | undefined;
+  let reportTypes: z.infer<typeof reportSchema> | undefined;
+  let neighbors: string | null | undefined;
   let dod: { items: { text: string; checked: boolean }[] } | null | undefined;
   if (includeBrief) {
     const schema = z.object({ dod: z.object({ items: z.array(z.object({ text: z.string(), checked: z.boolean() })) }).nullable() });
@@ -62,6 +86,12 @@ export async function readBuilderAuthority(
       const parsed = schema.parse(JSON.parse(await readRequiredWorkBoard(env, ["dod", "show", card.task.id, "--json"], signal)));
       dod = parsed.dod;
     } catch { signal.throwIfAborted(); throw new WorkBoardReadError(); }
+    decision = await optionalRpc("getDecisionContext", { taskId: card.task.id }, decisionSchema);
+    if (selectors.role === "lead") {
+      reportTypes = await optionalRpc("listReportTypes", { projectId: trackerId }, reportSchema);
+      neighbors = await readNeighbors(bb, card, signal);
+    }
   }
-  return { authority, card, ...(dod !== undefined ? { dod } : {}) };
+  return { authority, card, ...(dod !== undefined ? { dod } : {}), ...(decision !== undefined ? { decision } : {}),
+    ...(reportTypes !== undefined ? { reportTypes } : {}), ...(neighbors !== undefined ? { neighbors } : {}) };
 }

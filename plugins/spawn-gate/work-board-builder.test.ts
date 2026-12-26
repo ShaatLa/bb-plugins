@@ -3,7 +3,10 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it } from "vitest";
-import { fakeBoard, noDecisions } from "./work-board-fake-bb";
+import { fakeBoard, noDecisions, reportTypes } from "./work-board-fake-bb";
+import { readNeighbors } from "./work-board-neighbors";
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { WorkBoardCard } from "./work-board";
 
 const builder = new URL("./examples/work-board/build.py", import.meta.url).pathname;
 const roles = ["lead", "impl", "docs", "review", "check", "plan-review"];
@@ -139,18 +142,27 @@ it("tells the lead which other cards are in work, their leads and open PRs", asy
   });
   const tasks = [own, { id: "task_b", key: "EXA-2", title: "Second  card" }, { id: "task_c", key: "EXA-3", title: "Third" }];
   await f.set("list", { tasks });
-  await f.set("threads-task_b", { taskThreads: [
+  const threads: Record<string, any> = { task_b: { taskThreads: [
     { threadId: "thr_old", role: "lead", historicalLead: true }, { threadId: "thr_impl", role: "impl", historicalLead: false },
     { threadId: "thr_second", role: "lead", historicalLead: false },
-  ] });
-  await f.set("pr-EXA-2", { links: [
-    pr(7, "open", ["plugins/one/a.ts", "plugins/one/lib/b.ts", "plugins/two/c.ts", "README.md"]),
-    pr(5, "merged", ["docs/a.md"]), pr(6, "open", ["docs/b.md"], true),
-  ] });
-  await f.set("threads-task_c", { taskThreads: [] });
-  await f.set("pr-EXA-3", { links: [{ link: { repository: "example/repo", excluded: false }, snapshot: null }] });
-  expect(await section()).toBe(
-    "- EXA-2 Second card · lead thr_second · PR example/repo#7 [., plugins/one, plugins/two]\n- EXA-3 Third · no lead · no open PR");
+  ] }, task_c: { taskThreads: [] } };
+  const links: Record<string, any> = { task_b: { links: [
+    pr(7, "open", ["plugins/one/a.ts", "plugins/one/lib/b.ts", "plugins/two/c.ts", "README.md", "docs/a.md", "src/a.ts"]),
+    pr(8, "draft", ["src/draft.ts"]), pr(5, "merged", ["docs/a.md"]), pr(6, "open", ["docs/b.md"], true),
+  ] }, task_c: { links: [{ link: { repository: "example/repo", excluded: false }, snapshot: null }] } };
+  await f.set("threads-task_b", threads.task_b);
+  await f.set("threads-task_c", threads.task_c);
+  await f.set("pr-EXA-2", links.task_b);
+  await f.set("pr-EXA-3", links.task_c);
+  const api = { sdk: { plugins: { callRpc: async ({ method, input }: { method: string; input: { taskId: string } }) => {
+    if (method === "listTasks") return { tasks };
+    if (method === "listTaskThreads") return threads[input.taskId];
+    if (method === "listPrLinks") return links[input.taskId];
+    throw new Error(`unexpected ${method}`);
+  } } } } as unknown as BbPluginApi;
+  const expected = "- EXA-2 Second card · lead thr_second · PR example/repo#7 [., docs, plugins/one, plugins/two +1 more]; PR example/repo#8 [src]\n- EXA-3 Third · no lead · no open PR";
+  expect(await section()).toBe(expected);
+  expect(await readNeighbors(api, f.card as WorkBoardCard, new AbortController().signal)).toBe(expected);
   expect(await f.calls()).toContain("work-board list --project tracker_example --type task --status in_progress,in_review --json");
   expect(await f.calls()).not.toContain("work-board show");
 
@@ -251,3 +263,53 @@ it("launches a role the config names, with the default rule, and refuses one it 
   f.config.roles = {};
   expect(await f.run("lead")).toMatchObject({ refused: "unknown_role", stderr: expect.stringContaining("No roles are configured") });
 });
+
+
+it("uses bundled reads with the same brief as the CLI fallback", async () => {
+  const f = await fixture();
+  const nine = { ...reportTypes, types: Array.from({ length: 9 }, (_, i) => ({ kind: `kind-${i}`, recipient: ["lead", "manager", "both", "up", "none"][i % 5], when: i % 2 ? null : "Example guidance" })) };
+  await f.set("report-types", nine);
+  for (const context of [noDecisions, { ...noDecisions, latestDecision: { text: "Resolution", author: "manager", time: "today" },
+    latestOwnerAnswer: { text: "Answer", author: "Owner", time: "today" }, earlierDecisionCount: 2, earlierOwnerAnswerCount: 1 }]) {
+    await f.set("decision", context);
+    for (const role of roles) {
+      const fallback = await f.built(role);
+      const bundled = await f.built(role, { bundle: { decision: context, reportTypes: nine, neighbors: null } });
+      expect(Buffer.from(bundled.brief)).toEqual(Buffer.from(fallback.brief));
+    }
+  }
+});
+
+
+it("matches the CLI neighbor section and its read counts for each fixture size", async () => {
+  const f = await fixture();
+  for (let repeat = 0; repeat < 2; repeat++) for (const count of [0, 1, 3, 5, 10, 20]) {
+    const tasks = [{ id: "task_a", key: "EXA-1", title: "Self" }, ...Array.from({ length: count }, (_, i) => ({
+      id: `task_${i}`, key: `EXA-${i + 2}`, title: "Task",
+    }))];
+    await f.set("list", { tasks });
+    for (const task of tasks.slice(1)) {
+      await f.set(`threads-${task.id}`, { taskThreads: [{ threadId: "thr_example", role: "lead", historicalLead: false }] });
+      await f.set(`pr-${task.key}`, { links: [] });
+    }
+    let calls = 0;
+    const api = { sdk: { plugins: { callRpc: async ({ method }: { method: string }) => {
+      calls++;
+      if (method === "listTasks") return { tasks };
+      if (method === "listTaskThreads") return { taskThreads: [{ threadId: "thr_example", role: "lead", historicalLead: false }] };
+      return { links: [] };
+    } } } } as unknown as BbPluginApi;
+    const rpc = await readNeighbors(api, f.card as WorkBoardCard, new AbortController().signal);
+    const before = (await f.calls()).split("\n").filter(Boolean).length;
+    const fallback = (await f.built("lead")).brief;
+    const after = (await f.calls()).split("\n").filter(Boolean).length;
+    const section = /## Other cards in work\n([\s\S]*?)\n\n/.exec(fallback)?.[1] ?? null;
+    expect(rpc).toBe(section);
+    expect(calls).toBe(1 + 2 * count);
+    expect(after - before).toBe(3 + 2 * count); // neighbors plus decision and report types
+    const bundled = await f.built("lead", { bundle: { decision: noDecisions, reportTypes, neighbors: rpc } });
+    const bundledAfter = (await f.calls()).split("\n").filter(Boolean).length;
+    expect(bundledAfter - after).toBe(0);
+    expect(bundled.brief).toBe(fallback);
+  }
+}, 60_000);
