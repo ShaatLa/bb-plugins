@@ -97,12 +97,13 @@ it("shows only the count when the limit is off", () => {
 
 it("shows the started count, the order of freed slots and the rule that gave each slot", async () => {
   for (const started of [12, 14]) {
-    Object.assign(state, { startCap: { started, cap: 14, datePaused: 5 }, origin: { path: "queue start", at: "2026-01-02T03:04:05.000Z", cause: "Last step: slot reserved" } });
+    Object.assign(state, { startCap: { started, cap: 14, datePaused: 5 }, origin: { path: "queue start", at: "2026-01-02T03:04:05.000Z", cause: "Last step: slot reserved [approved abc1234, release def5678]" } });
     render(<ActiveLimitMenu projectId="project_example" />);
     fireEvent.click(screen.getByRole("button", { name: /Active cards:/ }));
     const dialog = await screen.findByRole("dialog");
     expect(dialog.textContent).toContain(started < 14 ? "12 of 14 started (2× limit). 5 paused until a date not counted." : "14 of 14 started (2× limit): new starts wait until a card finishes; urgent still starts.");
     expect(within(dialog).getByText("Last step")).toBeTruthy();
+    expect(within(dialog).getByText(/· approved abc1234, release def5678$/)).toBeTruthy();
     expect(within(dialog).getByTestId("freed-slot-order").textContent).toBe("Freed slot goes to: Urgent → Last step → Started → New.");
     // The number of a limit the owner sets is in the Cards field only.
     expect(within(dialog).queryByTestId("limit-now")).toBeNull();

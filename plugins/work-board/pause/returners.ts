@@ -3,7 +3,8 @@ import { isClosedIn, isDoneIn } from "../db/status-sql";
 import { workerAttachmentSql } from "../activity/qualification";
 import { computeOccupancy, type Occupancy, type WorkFacts } from "../active-limit/occupancy";
 import { getLimit } from "../active-limit/store";
-import { cardStates, lastStepOf } from "../active-limit/started";
+import { lastStepFacts } from "../active-limit/last-step";
+import { cardStates } from "../active-limit/started";
 import { autoCardBlock, unassignedCandidateSkip, unassignedHeadHold } from "../queue/auto-eligibility";
 import { autoDispatchEnabled } from "../queue/auto-settings";
 import { currentStay, rowOf, START_QUEUE } from "../queue/store";
@@ -159,15 +160,15 @@ export function returnQueue(db: Database, projectId: string, facts?: WorkFacts, 
   const byTask = new Map<string, PauseSeen[]>();
   for (const row of rows) byTask.set(row.task_id, [...(byTask.get(row.task_id) ?? []), row]);
   // Read once for the whole line: its cost does not grow with the number of cards in it.
-  let cards: Map<string, { priority: string; status: string }> | undefined;
-  let lastStep: ((status: string) => boolean) | undefined;
+  let cards: Map<string, { priority: string }> | undefined;
+  let lastStep: Map<string, string> | undefined;
   const classOf = (taskId: string) => {
-    cards ??= new Map(db.prepare<[string], { id: string; priority: string; status: string }>("SELECT id, priority, status FROM tasks WHERE project_id=?").all(projectId).map(row => [row.id, row]));
+    cards ??= new Map(db.prepare<[string], { id: string; priority: string }>("SELECT id, priority FROM tasks WHERE project_id=?").all(projectId).map(row => [row.id, row]));
     const card = cards.get(taskId);
     if (card?.priority === "urgent" && boosted(db, projectId, taskId, options.ignoreLaunchId)) return URGENT;
     if (!card || !byTask.has(taskId)) return NEW;
-    lastStep ??= lastStepOf(db, projectId);
-    return lastStep(card.status) ? LAST_STEP : STARTED;
+    lastStep ??= lastStepFacts(db, projectId);
+    return lastStep.has(taskId) ? LAST_STEP : STARTED;
   };
   const starts = urgentStarts(db, projectId, options.ignoreLaunchId, nowMs);
   const nothing: ReturnQueue = { waiting: [], claimed: [], expired, occupied: 0, classOf };

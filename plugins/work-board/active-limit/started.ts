@@ -6,7 +6,8 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { isClosedIn } from "../db/status-sql";
 import { queuePhase, zoneOf } from "../queue/store";
 import { STARTED_CAP_FACTOR, type SlotRule } from "../shared/active-limit";
-import { resolveRoles, ROLE_DEFAULTS } from "../shared/status-roles";
+import { ROLE_DEFAULTS } from "../shared/status-roles";
+import { lastStepFacts } from "./last-step";
 import type { SlotHolder } from "./occupancy";
 import { getLimit } from "./store";
 
@@ -65,23 +66,18 @@ export function startCap(db: Database, projectId: string, holders: readonly Slot
   return { started, cap, datePaused, capped: (taskId) => cap !== null && started.size >= cap && !started.has(taskId) && cards.get(taskId)?.urgent === false };
 }
 
-/** Which statuses are the project's review or testing ones: a card there has its last step left. */
-export function lastStepOf(db: Database, projectId: string): (status: string) => boolean {
-  const roles = resolveRoles(zoneOf(db, projectId));
-  return (status) => status === roles.review || status === roles.testing;
-}
-
 /**
- * The audit cause of a new slot, starting with the rule that gave it. Read it before the grant writes a reservation or an attempt, or a new card reads as started; the
+ * The audit cause of a new slot, starting with the rule that gave it (a last step with the fact behind it). Read it before the grant writes a reservation or an attempt, or a new card reads as started; the
  * returned function then words the cause. `holders` are of the count the grant was judged by; with them an urgent start past the started cap says so.
  */
 export function slotRuling(db: Database, projectId: string, taskId: string, options: { holders?: readonly SlotHolder[] } = {}): (cause: string) => string {
   const card = cardStates(db, projectId, { taskId }).get(taskId);
-  const rule: SlotRule = card?.urgent ? "Urgent" : card && lastStepOf(db, projectId)(card.status) ? "Last step" : card?.started ? "Started" : "New";
+  const fact = card && !card.urgent ? lastStepFacts(db, projectId).get(taskId) : undefined;
+  const rule: SlotRule = card?.urgent ? "Urgent" : fact ? "Last step" : card?.started ? "Started" : "New";
   let exempt = "";
   if (rule === "Urgent" && options.holders) {
     const { cap, started } = startCap(db, projectId, options.holders);
     if (cap !== null && started.size >= cap && !started.has(taskId)) exempt = " (exempt from started cap)";
   }
-  return (cause) => `${rule}: ${cause}${exempt}`;
+  return (cause) => `${rule}: ${cause}${fact ? ` [${fact}]` : ""}${exempt}`;
 }

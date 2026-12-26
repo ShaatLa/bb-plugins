@@ -27,6 +27,12 @@ const active = (f: F, title: string, thread: string, status = "in_progress") => 
 const urgent = (f: F, task: { id: string }) => { f.store.tasks.updateTask(task.id, { priority: "urgent" }); };
 const pause = (f: F, taskId: string) => startManualPause(f.db, taskId, "waits for a release", 120 * MINUTE, MANAGER);
 const isPaused = (f: F, taskId: string) => f.db.prepare("SELECT 1 FROM task_pauses WHERE task_id=?").get(taskId) !== undefined;
+/** The records of a card on its last step: an approving review and a deployment after it. */
+function release(f: F, task: { id: string }) {
+  const record = (evidence: Parameters<F["store"]["tasks"]["createComment"]>[0]["evidence"]) => f.store.tasks.createComment({ taskId: task.id, kind: "agent", authorName: "Agent", body: "Record", evidence });
+  record({ kind: "review", head: "a".repeat(40), verdict: "approve", thread: "thr_reviewer" });
+  record({ kind: "deploy", merge: "b".repeat(40), run: "release 1", env: "production" });
+}
 const done = (f: F, taskId: string) => { f.store.tasks.updateTask(taskId, { status: "done" }); };
 /** Asks to resume, a minute after the last request: the order of requests is the order the cards became ready. */
 async function ready(f: F, task: { id: string }) {
@@ -43,7 +49,8 @@ const acquired = (f: F, key: string) => audit(f).filter((row) => row.taskKey ===
 async function mixed() {
   const f = autoFixture();
   const holder = active(f, "Holder", HOLDER);
-  const started = active(f, "Started", LEAD_A), lastStep = active(f, "Review", LEAD_C, "in_review"), rush = active(f, "Rush", LEAD_D);
+  const started = active(f, "Started", LEAD_A), lastStep = active(f, "Released", LEAD_C), rush = active(f, "Rush", LEAD_D);
+  release(f, lastStep);
   urgent(f, rush);
   for (const card of [started, lastStep, rush]) pause(f, card.id);
   f.limit(1);

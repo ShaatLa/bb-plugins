@@ -174,10 +174,11 @@ function Holders({ data, onOpenCard }: { data: Data; onOpenCard: (key: string) =
     <ul aria-label="Cards holding a slot" className="divide-y divide-border rounded-md border border-border text-xs">
       {data.holders.map((holder) => {
         const rule = ruleOf(holder.origin?.cause);
+        const fact = rule === "Last step" ? /\[(approved [^\]]+)\]$/.exec(holder.origin!.cause)?.[1] : undefined;
         return <li key={holder.taskId}>
           <button type="button" className="flex w-full cursor-pointer flex-wrap items-center justify-between gap-x-2 px-2 py-1 text-left hover:bg-state-hover focus-visible:outline focus-visible:-outline-offset-1 focus-visible:outline-ring" onClick={() => onOpenCard(holder.key)}>
             <span className="min-w-0 flex-1 basis-0"><span className="block truncate"><span className="font-medium">{holder.key}</span> <span className="text-muted-foreground">{holder.title}</span></span>
-              <span className="block text-muted-foreground" title={holder.origin?.cause}>{rule ? <RuleTag rule={rule} /> : null}{holder.origin ? `${holder.origin.path}, ${changeTime(holder.origin.at)}` : "Path unknown"}</span></span>
+              <span className="block text-muted-foreground" title={holder.origin?.cause}>{rule ? <RuleTag rule={rule} /> : null}{holder.origin ? `${holder.origin.path}, ${changeTime(holder.origin.at)}` : "Path unknown"}{fact ? ` · ${fact}` : ""}</span></span>
             <span className="shrink-0 text-muted-foreground">{holder.reasons.map((reason) => REASON_TEXT[reason]).join(", ")}</span>
             {/* History, on a row of its own: a long line beside the reasons would push the card's key and title out of the popover and the drawer. */}
             {holder.overLimitAssignedAt ? <span data-testid="over-limit-assignment" className="basis-full break-words pb-0.5 text-muted-foreground" title="A role was assigned to this card above the limit. This is history; it does not keep the slot.">Latest over-limit assignment by {OVER_LIMIT_ACTOR}: {new Date(holder.overLimitAssignedAt).toLocaleString()}</span> : null}
@@ -298,7 +299,10 @@ export function ActiveLimitMenu({ projectId, labelClassName }: { projectId: stri
         <Unresolved data={data} />
         <LimitControl data={data} busy={busy} save={save} saveAuto={saveAuto} />
         {data.limit !== null && !data.enablement.allowed ? <p className="text-muted-foreground">Starts through Spawn Gate are held while Spawn Gate does not support slot reservation.</p> : null}
-        <p data-testid="freed-slot-order" className="border-t border-border pt-2 text-muted-foreground">Freed slot goes to: Urgent → Last step → Started → New.</p>
+        <div className="border-t border-border pt-2 text-muted-foreground">
+          <p data-testid="freed-slot-order">Freed slot goes to: Urgent → Last step → Started → New.</p>
+          <p>Last step: the card's work is approved and released, with no development since.</p>
+        </div>
         <StuckLaunches projectId={projectId} data={data} onRefresh={() => query.refresh()} onError={setMessage} />
         {message ? <p role="alert" className="text-destructive">{message}</p> : null}
       </PopoverContent>
