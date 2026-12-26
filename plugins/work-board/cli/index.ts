@@ -31,8 +31,6 @@ import { z } from "zod";
 
 import {
   createComment,
-  cardRole,
-  reportToParent,
   childrenCards,
   publishProjectsChanged,
   publishCommentsChanged,
@@ -53,6 +51,7 @@ import {
 } from "../attachments";
 import { delegationRpcContract } from "../delegate/contract";
 import { handlers as delegationHandlers } from "../delegate";
+import { reportAndAttach } from "../api/report-tool";
 import { closedThreadsBlock } from "../closure/format";
 import {
   presetReasoningLevelSchema,
@@ -963,17 +962,6 @@ export function registerTasksCli(
   const structured = createStructuredStore(bb, store);
   const domain = registerHandlers(bb, store, structured);
   const summaries = createSummaries(bb.storage.database(), store.tasks, domain);
-  // A session that took its card by message is never attached by title; its first report or state note attaches it.
-  const attachCardSession = async (taskId: string, threadId: string): Promise<{ attached: boolean; warnings: string[] }> => {
-    try {
-      const role = await cardRole(bb, store, taskId, threadId);
-      if (!role.parentThreadId || role.attached || role.helper) return { attached: false, warnings: [] };
-      await delegationHandlers(bb, store).taskThreadsAttach({ taskId, threadId });
-      return { attached: true, warnings: [] };
-    } catch (error) {
-      return { attached: false, warnings: [`Could not attach ${threadId} to the card: ${errorMessage(error)}; run bb work-board attach KEY`] };
-    }
-  };
   // Told, never assigned: a session attached without a role, on a card with no current lead, learns how to take it.
   const leadRoleHint = (task: { id: string; key: string; projectId: string; status: string }, threadId: string): string | undefined => {
     const links = store.tasks.listTaskThreads(task.id);
@@ -4151,10 +4139,9 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
             const clientHostId = bodyFile !== undefined ? await resolveClientHostId(bb, domain, input.options.machine, ctx) : undefined;
             const body = await readTextOption(bb, ctx, clientHostId, input.options.body, bodyFile);
             if (!body?.trim()) throw new CliError("report body must not be blank");
-            const result = await reportToParent(bb, store, { taskId: task.id, threadId, kind: input.options.kind ?? "incident", incident: input.options.incident, body, need: input.options.need });
-            const attach = await attachCardSession(task.id, threadId);
+            const result = await reportAndAttach(bb, store, { taskId: task.id, threadId, kind: input.options.kind ?? "incident", incident: input.options.incident, body, need: input.options.need });
             const text = result.receipts.map(r => `${r.role}: ${r.outcome} (${r.reason})${r.threadId ? ` @thread:${r.threadId}` : ""}`).join("\n");
-            return { exitCode: result.failed ? 1 : 0, stdout: input.options.json ? JSON.stringify({ ...result, ...attach }) : text, stderr: attach.warnings.join("\n") };
+            return { exitCode: result.failed ? 1 : 0, stdout: input.options.json ? JSON.stringify(result) : text, stderr: result.warnings.join("\n") };
           }); },
         }),
 

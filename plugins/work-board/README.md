@@ -763,7 +763,7 @@ machine; pass `--machine <id-or-name>` to target another enrolled machine.
 | `bb work-board attachment add\|get\|list\|remove`   | Add, fetch, list, or remove attachments. Referenced attachments require `remove --remove-references`.                                      |
 | `bb work-board preset list\|create\|update\|delete` | Manage reusable agent execution presets.                                                                                                   |
 | `bb work-board dispatch <key>`                      | Start and attach a new agent thread with `--preset`, or send the task to an existing thread with `--thread`.                              |
-| `bb work-board report <key>` | Send a configured report type or an incident to its configured recipients. |
+| `bb work-board report <key>` | Send a configured report type or an incident to its configured recipients. Agents can send ready text with the `work_board_report` tool instead. |
 | `bb work-board children <key>`                      | From a parent thread: list its child threads with their tasks.                                                                             |
 | `bb work-board question add\|list\|answer\|update\|delete` | Ask the owner one decision or check on the task; `--step` lists how to check; `--ui` and `--mockup` send it to the [UI Oracle](#ui-oracle). |
 | `bb work-board config get\|set`                     | Read or change one project setting (`--project`).                                                                                           |

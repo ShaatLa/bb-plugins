@@ -7,6 +7,7 @@ import {
   ATTACH_CREATED_CARD_CHILD_TOOL, CLAIM_CREATED_CARD_LEAD_TOOL, CREATE_FROM_SOURCE_TOOL,
   attachParameters, claimParameters, createParameters,
 } from "./created-cards/tools";
+import { REPORT_TOOL } from "./api/report-tool";
 import { AUTHORIZE_SETTING_TOOL } from "./config/manager-settings";
 import { parameters as changeSetting } from "./config/manager-settings-tool";
 import { isOracleSession } from "./db/oracle-routes";
@@ -59,6 +60,7 @@ function selection(profile: Profile) {
   return [
     CARD_SESSION_ROLE_TOOL, PLAN_EXEMPTION_AUTHORIZE_TOOL, "work_board_report_plan_defect",
     "work_board_claim_manager", "work_board_authorize_dod", "work_board_check_dod", "work_board_authorize_decision", "work_board_sync_project", ORACLE_ANSWER_TOOL,
+    REPORT_TOOL,
     ...managerTools.map(tool => full || profile === "manager" ? tool.name : tool),
     ...leadTools.map(tool => full || profile === "lead" ? tool.name : tool),
     ...(full || profile === "worker" ? [REVIEW_TOOL] : []),

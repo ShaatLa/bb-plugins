@@ -41,6 +41,8 @@ For a decision that changes or constrains work, the project manager prepares a o
 
 If blocked, record why and what would unblock you. A child reports blockers to the configured recipients with `report --kind blocker`. When handing off, include the next step and handoff path, keep status accurate and run `bb work-board detach KEY` if responsibility ends. At completion use the project's review status while review remains. Move to Done only when all criteria are met. Completed links stay as history.
 
+Send a report whose text you already have with one call: `work_board_report {"key":"EXA-12","kind":"blocker","need":"Decide the retention period.","body":"Cleanup is blocked: …"}` (`incident: true` instead of `kind` for an incident). It records and delivers like `report`; read `receipts`, and never repeat a recorded report. Where the project's rules require the text in a file, write it and run `bb work-board report KEY --kind TYPE --body-file PATH`.
+
 ## Record a review verdict
 
 Your own: `work_board_review {key, head, verdict, body}` from a session attached to the card other than its lead (current or former), or `bb work-board comment KEY --kind review --head SHA --verdict approve --body-file PATH` without `--thread`.

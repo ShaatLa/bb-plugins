@@ -814,10 +814,16 @@ function fitState(text: string, overflow: string): string {
   return kept + overflow;
 }
 
+export interface ReportReceipt { role: string; threadId: string | null; outcome: string; reason: string }
+
+/** What a report has recorded and attempted so far, for a caller that must answer after a later step throws. */
+export interface ReportProgress { wrote: boolean; stateUpdated: boolean; receipts: ReportReceipt[] }
+
 /** Save a report before independently delivering to the configured roles. */
 export async function reportToParent(
   bb: BbPluginApi, store: TasksApiStore,
   input: { taskId: string; threadId: string; kind: string; incident?: boolean; body: string; need?: string },
+  progress?: ReportProgress,
 ) {
   const db = bb.storage.database();
   const task = store.tasks.getTask(input.taskId);
@@ -866,15 +872,19 @@ export async function reportToParent(
       writtenRevision = db.prepare<[string], { progress_revision: number }>("SELECT progress_revision FROM tasks WHERE id=?").get(task.id)?.progress_revision;
       return store.tasks.getTask(task.id);
     });
-    if (updated) { writtenState = updated; publishTasksChanged(bb, task.id, updated.projectId); }
+    if (!updated) return;
+    writtenState = updated;
+    if (progress) progress.wrote = progress.stateUpdated = true;
+    publishTasksChanged(bb, task.id, updated.projectId);
   };
   const stateUpdated = !relation.helper;
   if (stateUpdated) saveState();
   const log = (role: string, thread: string | null, outcome: string, reason: string) => {
     const inserted = db.prepare("INSERT INTO report_delivery_log(report_id,created_at,project_id,task_id,task_key,sender,kind,incident,route,target_role,target_thread,mode,outcome,reason) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)").run(reportId,new Date().toISOString(),task.projectId,task.id,task.key,input.threadId,kind,input.incident ? 1 : 0,route,role,thread,"queue",outcome,reason);
+    if (progress) progress.wrote = true;
     return inserted.lastInsertRowid;
   };
-  const receipts: { role: string; threadId: string | null; outcome: string; reason: string }[] = [];
+  const receipts: ReportReceipt[] = progress?.receipts ?? [];
   if (!planned.length) {
     const current = store.tasks.getTask(task.id);
     const reason = current?.projectId === task.projectId && reportRoute(db, task.projectId, kind!) === route ? "policy_none" : "routing_changed";
@@ -895,12 +905,15 @@ export async function reportToParent(
       seen.add(thread);
       const id = log(role, thread, "pending", "pending");
       const action = kind === null ? null : reportGuidance(db, task.projectId, kind, "action");
+      // Unknown until the send returns: a throw on the way must not read as "not sent".
+      const receipt: ReportReceipt = { role, threadId: thread, outcome: "unknown", reason: "delivery_unknown" };
+      receipts.push(receipt);
       const result = await deliverReport(bb, thread, `**${task.key} · ${label}** from @thread:${input.threadId}\n\n${body}${action ? `\n\nWhat to do: ${action}` : ""}\n\n[Open ${task.key}](/plugins/work-board/work-board/task/${task.key})`, wanted);
       outcome = result === "skipped" ? "suppressed" : result === "unavailable" ? "failed" : result;
       reason = result === "skipped" ? "routing_changed" : result === "sent" ? "delivered" : result === "unknown" ? "delivery_unknown" : result === "unavailable" ? "recipient_unavailable" : "send_failed";
+      Object.assign(receipt, { outcome, reason });
       db.prepare("UPDATE report_delivery_log SET outcome=?,reason=? WHERE id=?").run(outcome,reason,id);
       if (result === "sent" && stateUpdated && !pointerWritten && Buffer.byteLength(stateText,"utf8") > STATE_LIMIT) { saveState(thread); pointerWritten = true; }
-      receipts.push({ role, threadId: thread, outcome, reason });
       continue;
     }
     log(role, thread, outcome, reason);
