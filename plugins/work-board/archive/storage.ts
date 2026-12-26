@@ -6,7 +6,7 @@ import { journalProofId, replayDodTail } from "./dod-replay";
 import { assertCardOrdinaryBudget } from "./card-size";
 import { endPauses } from "../pause/store";
 import { createGitSyncStore } from "../git-sync/store";
-import { prIdentity, prLinkSchema } from "../shared/git-sync";
+import { archivedGitSyncConfigSchema, prIdentity, prLinkSchema } from "../shared/git-sync";
 import { planDebtService } from "../plan-debt/service";
 import { recordPlanDebtEvent, syncProjectPlanDebt } from "../plan-debt/store";
 import { DEFAULT_TASK_STATUSES, statusLabel } from "../shared/statuses.js";
@@ -159,6 +159,8 @@ export function captureProject(
       taskIds: tasks.map((task) => task.id),
       templates: structured.listTemplates(projectId),
     });
+    // Archive readers require this key although the switch is gone. Added after the parse, which drops it; restore drops it too.
+    Object.assign(manifest.gitSync!, { titleDiscovery: true });
     // Resource invariant: every related table is read once per project (constant statement count),
     // grouped in memory; statements must not scale with task or comment count.
     const db = bb.storage.database();
@@ -704,7 +706,7 @@ export function restoreProject(
     );
     if (manifest.gitSync) {
       const { postMergeBranches } = createGitSyncStore(db).config(projectId);
-      plan("git_sync_projects", { project_id: projectId, payload: JSON.stringify({ ...manifest.gitSync, postMergeBranches }) }, ["project_id"]);
+      plan("git_sync_projects", { project_id: projectId, payload: JSON.stringify({ ...archivedGitSyncConfigSchema.parse(manifest.gitSync), postMergeBranches }) }, ["project_id"]);
     }
     for (const record of records) for (const link of record.pullRequests ?? []) plan("task_pr_links", { task_id: record.task.id, identity: prIdentity(link), payload: JSON.stringify(link) }, ["task_id", "identity"]);
     for (const label of manifest.labels) {

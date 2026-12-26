@@ -54,8 +54,8 @@ it("keeps pinned-base bytes and versions without simple Definition of done", asy
     }
   } finally { await harness.dispose(); await rm(root, { recursive: true, force: true }); vi.useRealTimers(); }
 });
-// Project manifests omit the removed settings; task bytes remain pinned.
+// Project manifests omit the removed settings, except the constant gitSync.titleDiscovery; task bytes remain pinned.
 const BASELINE = {
-  ordinary: { "project.json": "8814c1be962a1080726f2aafefab0559c1e35e58d366d0a4ad321417a10b0769", "tasks/TASK.json": "55dc769c9fa4e85f328874fbe164455c245762b1aab1a649050571a462f613d3" },
-  paged: { "project.json": "291eff4b15334b9742027098a01f554f059085a3026f1437c7ee1eaae39593ae", "task-pages/TASK/1.part": "a5437af44084f6330962305355f7dbe987b7e52628c885fb4701975fc8bcef76", "task-pages/TASK/2.part": "645151f6811faa84c46eef1a9d5db4129e146a8445b2ce60dcc838c27ff8662f", "tasks/TASK.json": "f5e6c9079c302e84ff19d1c7f08265fb74b98f9914403a9886a7c843aaf3974c" },
+  ordinary: { "project.json": "0cee699c1ecf036b3a16a25e98017c60a776abf011b9f47943e568c574c4fde0", "tasks/TASK.json": "55dc769c9fa4e85f328874fbe164455c245762b1aab1a649050571a462f613d3" },
+  paged: { "project.json": "af81235d7924e369615580cdf7c2285b7dd33db49580796bd742a077e7443e17", "task-pages/TASK/1.part": "a5437af44084f6330962305355f7dbe987b7e52628c885fb4701975fc8bcef76", "task-pages/TASK/2.part": "645151f6811faa84c46eef1a9d5db4129e146a8445b2ce60dcc838c27ff8662f", "tasks/TASK.json": "f5e6c9079c302e84ff19d1c7f08265fb74b98f9914403a9886a7c843aaf3974c" },
 };

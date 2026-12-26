@@ -5073,6 +5073,16 @@ it("imports a snapshot that still carries the removed switches as off, and drops
   expect(imported.name).toBe(source.project.name);
 });
 
+it("exports gitSync.titleDiscovery for readers that require it and imports the same archive", async () => {
+  const source = await seed();
+  const out = join(await directory(), "title-discovery");
+  await exportProject(source.bb, source.store, source.project.id, out);
+  expect(JSON.parse(await readFile(join(out, "project.json"), "utf8")).gitSync.titleDiscovery).toBe(true);
+  const target = setup();
+  await importProject(target.bb, target.store, out, false);
+  expect(createGitSyncStore(target.bb.storage.database()).config(source.project.id)).not.toHaveProperty("titleDiscovery");
+});
+
 it("compacts closed plan histories through the CLI and preserves markers on import", async () => {
   const s = await seed();
   const plans = createPlanStore(s.bb.storage.database(), s.store.tasks);

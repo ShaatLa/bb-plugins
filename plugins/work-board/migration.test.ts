@@ -143,7 +143,7 @@ it.each(["tasks-plus", "agent-board"])("migrates %s database and blobs while pre
       createStructuredStore(target.bb, migrated).listQuestions(task.id)[0],
     ).toEqual(answered);
     expect(
-      createGitSyncStore(target.bb.storage.database()).config(project.id),
+      { ...createGitSyncStore(target.bb.storage.database()).config(project.id), titleDiscovery: true },
     ).toEqual(before.manifest.gitSync);
     expect(
       (
