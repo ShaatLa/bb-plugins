@@ -6,7 +6,7 @@ const rendered = (effect: Effect | undefined) => effect?.type === "notify" ? for
 import { describe, expect, it } from "vitest";
 import { DEFAULT_SETTINGS, type AuditEvent, type Context, type Input, type Settings, type Transition } from "../contract.js";
 import { stateSchema } from "../schemas.js";
-import { apply, capacityFor, initialState, inputTransportSummary, logSince, placementSummary, portCandidates, statusSnapshot, validateSettings, voidedRuns } from "./index.js";
+import { apply, capacityFor, initialState, inputTransportSummary, logSince, mineStatus, placementSummary, portCandidates, statusSnapshot, validateSettings, voidedRuns } from "./index.js";
 
 const minute = 60_000;
 function harness(overrides: Partial<Settings> = {}) {
@@ -1754,4 +1754,103 @@ it("reports no heavy drain while another model candidate can take the request", 
   expect(queued).toMatchObject({ threadId: "model" });
   expect(queued).not.toHaveProperty("blocked");
   expect(h.send({ type: "grant", requestId: queued.id }).result).toMatchObject({ ok: true, data: { hostId: "h" } });
+});
+
+describe("mineStatus (status --mine)", () => {
+  const far = { ...structuredClone(DEFAULT_SETTINGS), gated: false, capacities: { heavy: 1, "local-model": 0 } };
+  const one = () => harness({ capacities: { heavy: 1, "local-model": 1, service: 8 }, hosts: { far } });
+  const mine = (h: ReturnType<typeof harness>, threadId: string, state = h.state, options = {}) => mineStatus(state, { now: h.now, settings: h.settings }, threadId, options);
+  /** Position, queue length, held and capacity of every queued item against the full status of the same state. */
+  function matchesStatus(h: ReturnType<typeof harness>, threadId: string) {
+    const pools = statusSnapshot(h.state, { now: h.now, settings: h.settings }).pools;
+    for (const item of mine(h, threadId).items.filter(item => item.state === "queued")) {
+      const pool = pools.find(p => p.hostId === item.hostId && p.pool === item.pool && p.device === item.device)!;
+      expect(item).toMatchObject({ position: pool.queue.findIndex(r => r.id === item.requestId) + 1, of: pool.queue.length, held: pool.leases.length, capacity: pool.capacity });
+    }
+  }
+
+  it("answers for waiting, grant and two machines, with position and capacity as status counts them", () => {
+    const h = one();
+    expect(mine(h, "a")).toEqual({ at: 0, total: 0, items: [] });
+    h.request("holder"); h.open();
+    h.request("a"); h.request("b"); h.now += 5_000; h.request("urgent", "urgent"); h.now += 1_000;
+    expect(mine(h, "a").items).toMatchObject([{ state: "queued", hostId: "h", pool: "heavy", position: 2, of: 3, held: 1, capacity: 1, createdAt: 15_000, waitedMs: 6_000 }]);
+    matchesStatus(h, "a"); matchesStatus(h, "b"); matchesStatus(h, "urgent");
+    h.request("a", "normal", "heavy", "far");
+    const items = mine(h, "a").items;
+    expect(items.map(i => [i.hostId, i.state])).toEqual([["far", "leased"], ["h", "queued"]]);
+    expect(items[0]).toMatchObject({ owner: true, holder: true, expiresAt: h.state.leases.find(l => l.hostId === "far")!.expiresAt });
+    expect(items[0].leaseId).toBe(h.state.leases.find(l => l.hostId === "far")!.id);
+    expect(mine(h, "holder").items).toMatchObject([{ state: "leased", hostId: "h", owner: true, holder: true }]);
+  });
+
+  it("separates owner from holder after a transfer and drops an expired lease after the tick", () => {
+    const h = one(); h.request("parent"); h.open();
+    h.send({ type: "transfer", threadId: "parent", toThreadId: "child", isChild: true });
+    expect(mine(h, "parent").items).toMatchObject([{ owner: true, holder: false }]);
+    expect(mine(h, "child").items).toMatchObject([{ owner: false, holder: true }]);
+    h.now = h.state.leases[0].expiresAt;
+    expect(mine(h, "child").total).toBe(1);
+    h.send({ type: "tick" });
+    expect(mine(h, "child").total).toBe(0);
+    expect(mine(h, "parent").total).toBe(0);
+  });
+
+  it("lists only the caller's own uses, at most ten, with their clock check and mirror wait, and no other thread's data", () => {
+    const h = one(); h.request("other-holder"); h.open();
+    const acquire = () => h.send({ type: "acquire", threadId: "a", hostId: "h", pool: "heavy", job: "secret job", estMs: minute, commandName: "npm" });
+    for (let i = 0; i < 12; i++) acquire();
+    const state = structuredClone(h.state);
+    const request = state.requests.find(r => r.threadId === "a")!;
+    request.uses![0].clock = "pending";
+    request.uses!.push({ id: "use-999", threadId: "other-thread", startedAt: 0, expiresAt: 1 });
+    const view = mine(h, "a", state, { mirrorWaitSince: (useId: string) => useId === request.uses![1].id ? 7 : undefined });
+    expect(view.items[0]).toMatchObject({ useTotal: 12 });
+    expect(view.items[0].uses).toHaveLength(10);
+    expect(view.items[0].uses!.slice(0, 2)).toEqual([{ id: request.uses![0].id, expiresAt: request.uses![0].expiresAt, clock: "pending" },
+      { id: request.uses![1].id, expiresAt: request.uses![1].expiresAt, mirrorWaitSince: 7 }]);
+    expect(JSON.stringify(view)).not.toMatch(/other-|use-999|secret job|npm|tests/);
+  });
+
+  it("gives only stored facts as the reason, and unknown (null) otherwise", () => {
+    const h = one(); h.request("holder"); h.open(); h.request("a");
+    h.send({ type: "acquire", threadId: "checker", hostId: "h", pool: "heavy", job: "clock", estMs: minute, clockCheck: true });
+    const open = structuredClone(h.state);
+    open.hosts.h.gate = { latest: { memFreePct: 50, load1: 1, at: h.now, passed: true }, streak: 2, awayStreak: 2, lastCountedAt: h.now };
+    expect(mine(h, "a", open).items[0].blocked).toBeNull();
+    expect(mine(h, "a").items[0].blocked).toBe("machine check closed");
+    const held = structuredClone(open);
+    held.hosts.h.clockHold = { useId: "use-9", leaseId: "lease-9", threadId: "x", token: "t", state: "unconfirmed", since: 0 };
+    held.hosts.h.diskHold = { since: 0, freeBytes: 1, at: 0, okSamples: 0 };
+    expect(mine(h, "a", held).items[0].blocked).toBe("disk space low / Docker clock check in progress");
+    // The run that can clear an unconfirmed hold is not held by it.
+    expect(mine(h, "checker", held).items[0].blocked).toBe("disk space low");
+    held.hosts.h.clockHold.state = "probing";
+    expect(mine(h, "checker", held).items[0].blocked).toBe("disk space low / Docker clock check in progress");
+  });
+
+  it("names the machine check grant() would deny on: a pinned local model and a targeted remote run without a reading", () => {
+    const h = harness({ primaryHostId: "h", capacities: { heavy: 1, "local-model": 1 }, hosts: { r: { ...structuredClone(DEFAULT_SETTINGS), gated: false, connected: true } } });
+    h.send({ type: "devices", hostId: "h", devices: [{ name: "M1", capacity: 1 }] });
+    h.send({ type: "request", threadId: "pinned", hostId: "h", pool: "local-model", device: "local", job: "model", estMs: minute });
+    h.send({ type: "acquire", threadId: "targeted", hostId: "h", targetHostId: "r", pool: "heavy", job: "run", estMs: minute });
+    const blocked = (threadId: string, state = h.state) => mine(h, threadId, state).items[0].blocked;
+    expect(blocked("pinned")).toBe("machine check closed");
+    expect(blocked("targeted")).toBe("waiting for a fresh machine check");
+    // A registered device has no machine check: it can still take an unpinned request, until it is full.
+    const unpinned = structuredClone(h.state);
+    delete unpinned.requests.find(r => r.threadId === "pinned")!.device;
+    expect(blocked("pinned", unpinned)).toBeNull();
+    unpinned.leases.push({ pool: "local-model", hostId: "h", device: "M1", ownerThreadId: "x", holderThreadId: "x" } as (typeof unpinned.leases)[number]);
+    expect(blocked("pinned", unpinned)).toBe("machine check closed");
+  });
+
+  it("shows ten items, the total and that some are left out", () => {
+    const h = one(); h.request("holder"); h.open(); h.request("a");
+    const state = structuredClone(h.state), [request] = state.requests;
+    for (let i = 0; i < 11; i++) state.requests.push({ ...request, id: `req-${100 + i}`, hostId: `m${i}` });
+    const view = mine(h, "a", state);
+    expect(view).toMatchObject({ total: 12, more: true });
+    expect(view.items).toHaveLength(10);
+  });
 });

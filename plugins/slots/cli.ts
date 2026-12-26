@@ -9,9 +9,10 @@ import type { Invoke } from "./server.js";
 import type { OrphanReport } from "./orphans.js";
 import type { WindowResult } from "./window-check.js";
 import { summarizeCpu, type CpuRecord, type CpuSummary } from "./cpu-series.js";
-import type { CpuView, LocalModelReadiness, PlacementSummary, Result, SettingsFormView, SettingView, ObserverView, RpcMethods, RequestOutcome, UseOutcome, StatusView, GateOutcome, HostSettings, Lease, AuditEvent, ReleaseOutcome, SlotRequest } from "./contract.js";
+import type { CpuView, LocalModelReadiness, PlacementSummary, Result, SettingsFormView, SettingView, ObserverView, RpcMethods, RequestOutcome, UseOutcome, StatusView, GateOutcome, HostSettings, Lease, AuditEvent, ReleaseOutcome, SlotRequest, MineItem, MineStatus } from "./contract.js";
 import { dockerHostLine, LOCAL_OVERRIDE_REASONS, openSlots, overText, presenceText, SETUP_STEPS, isSetupError, WRAPPER_REASONS } from "./contract.js";
 import { plural } from "./lib/plural.js";
+import { duration } from "./lib/duration.js";
 import { parseSince } from "./runtime.js";
 import { MIRROR_KEY, type MirrorRecoverOutput } from "./mirror-recover-schema.js";
 import { gitToplevel, recoverLines, worktreeKeys } from "./mirror-recover-render.js";
@@ -88,6 +89,16 @@ const leaseLine = (lease: Lease) => `${lease.id} ${lease.pool}${lease.device ? `
 export const placementLine = (summary: PlacementSummary, name: (hostId: string) => string, label = "heavy 24h") => summary.total === 0 ? `${label} · no heavy runs` : [label,
   ...Object.entries(summary.hosts).sort((a, b) => b[1] - a[1]).map(([host, n]) => `${name(host)} ${n} (${Math.round(n / summary.total * 100)}%)`),
   `reasons: ${Object.entries(summary.reasons).sort((a, b) => b[1]! - a[1]!).map(([reason, n]) => `${reason} ${n}`).join(", ")}`, `avoidable ${summary.avoidable}`].join(" · ");
+/** e.g. `queued req-1 · heavy · this Mac · 2 of 5 · 4/4 held · waited 3m · reason unknown`. */
+function mineLine(item: MineItem) {
+  const iso = (at: number) => new Date(at).toISOString();
+  const uses = item.uses?.length ? `uses ${item.uses.map(u => `${u.id} (expires ${iso(u.expiresAt)}${u.clock ? `, clock check ${u.clock}` : ""}${u.mirrorWaitSince === undefined ? "" : `, waiting for the mirror since ${iso(u.mirrorWaitSince)}`})`).join(", ")}${item.useTotal! > item.uses.length ? ` · shown ${item.uses.length} of ${item.useTotal}` : ""}` : undefined;
+  const role = item.owner && item.holder ? "owner and holder" : item.owner ? "owner, held by a child" : item.holder ? "holder, not owner" : "a use only";
+  return [`${item.state} ${item.leaseId ? `${item.leaseId} (${item.requestId})` : item.requestId}`, `${item.pool}${item.device ? ` ${item.device}` : ""}`, item.hostName ?? item.hostId,
+    ...(item.state === "queued" ? [`${item.position} of ${item.of}`, `${item.held}/${item.capacity} held`, `waited ${duration(item.waitedMs!)}`, item.blocked ? line(item.blocked) : "reason unknown"]
+      : [role, `expires ${iso(item.expiresAt!)}`]),
+    ...(item.graceUntil === undefined ? [] : [`grace until ${iso(item.graceUntil)}`]), ...(uses ? [uses] : [])].join(" · ");
+}
 function humanOutput(method: string, data: unknown): string {
   switch (method) {
     case "config": return "key" in (data as object) ? `${(data as SettingView).key} = ${(data as SettingView).value}` : Object.entries((data as SettingsFormView).values).map(([key, value]) => `${key} = ${value}`).join("\n");
@@ -123,6 +134,12 @@ function humanOutput(method: string, data: unknown): string {
         ...p.leases.map(l => `  ${leaseLine(l)} · ${line(view.titles[l.holderThreadId] ?? l.holderThreadId)}${(l.uses ?? []).map(u => view.mirrorWaits?.[u.id] === undefined ? "" : ` · ${u.id} waiting for the mirror since ${new Date(view.mirrorWaits[u.id]).toISOString()}`).join("")}`),
         ...p.queue.map(r => `  queued ${r.id}${p.pool === "local-model" && r.device === undefined ? " (any device)" : ""} · ${r.priority} · ${line(view.titles[r.threadId] ?? r.threadId)} · ${line(r.job)}${r.blocked ? ` · ${r.blocked}` : ""}`),
       ]), ...(view.orphans ? orphanLines(view.orphans) : []), ...(view.placementDay ? [placementLine(view.placementDay, host => host === view.localHostId ? "This Mac" : view.leaseHosts?.[host]?.name ?? host)] : []), ...inputStagingLines(view)].join("\n");
+    }
+    case "statusMine": {
+      const view = data as MineStatus;
+      const at = new Date(view.at).toISOString();
+      if (!view.total) return `No requests, leases or uses of yours at ${at}.`;
+      return [`Yours at ${at}${view.more ? ` · shown ${view.items.length} of ${view.total}` : ""}`, ...view.items.map(mineLine)].join("\n");
     }
     case "log": {
       const { events } = data as { events: AuditEvent[] };
@@ -494,7 +511,12 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
       if (!result.ok && (result.error.code === "not-found" || result.error.code === "forbidden")) output.exitCode = 2;
       return output;
     } }), gate: simple("gate", "Take a fresh machine sample; exit 1 on failure"),
-    status: simple("status", "Show pools, queue, gate and effective settings", false),
+    status: cliCommand({ summary: "Show pools, queue, gate and effective settings; `bb slots status --mine` shows only your requests, leases and uses",
+      options: { json, thread: { ...thread, description: "Only with --mine, and only your own thread ID; it may be omitted and does not replace the BB thread context" }, mine: { type: "boolean", description: "Only your thread's requests, leases and uses on every machine: queued or granted, position, held/capacity, stored reason" } },
+      async run(i, c) {
+        if (!i.options.mine) return renderResult("status", await invoke("status", {}), !!i.options.json);
+        return renderResult("statusMine", await invoke("status", { mine: true, ...(i.options.thread ? { threadId: i.options.thread } : {}) }, false, undefined, c.signal, c.threadId), !!i.options.json);
+      } }),
     transfer: cliCommand({ summary: "Transfer a lease to a QA child", options: { json, thread, to: { type: "string", required: true, description: "Child thread ID" }, lease: { type: "string", description: "Lease ID (required if ambiguous)" } },
       async run(i,c) { return renderResult("transfer", await call("transfer", { threadId: i.options.thread, toThreadId: i.options.to, ...(i.options.lease ? { leaseId: i.options.lease } : {}) }, c), !!i.options.json); } }),
     port: simple("port", "Lease an available loopback port for a held lease"),

@@ -142,6 +142,13 @@ that outlive the command are not covered. Process identity checks are approximat
 and PID reuse is not excluded. If the renewal supervisor is stuck during cleanup,
 an in-flight heartbeat may outlive it until that heartbeat returns.
 
+To check your own wait or lease, run `bb slots status --mine` (tool: `slots_status` with `{mine: true}`; `--json` for
+fields), not the full status. Example line: `queued req-7 · heavy · this Mac · 2 of 5 · 4/4 held · waited 3m · reason
+unknown`. It shows only your thread: queued or granted, the machine, the queue position, slots held and open, the stored
+reason, owner or holder, mirror waits. The position is per pool queue and does not promise the grant order; the reason
+covers only that queue's machine, although a portable run may still go elsewhere. A queued run keeps its place: keep its
+waiter running and do not start it again.
+
 On an expiry warning, run `bb slots heartbeat` if still working. Release promptly
 with `bb slots release <lease-or-request>` (example: `bb slots release lease-12`); a
 granted request ID releases its lease. Without an ID, release works only when your

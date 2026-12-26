@@ -11,7 +11,7 @@ import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 import { DISK_RECLAIM_RESULTS, DEFAULT_SETTINGS, LOCAL_OVERRIDE_REASONS, SETUP_STEPS, isSetupError, INPUT_CLEANUP_RETRY_MS, type InputRecord, type InputCleanupResult, type InputPendingCode, type DiskReclaimResult, visiblePlaceEvent, LOCAL_MODEL_MAX, SERVICE_MAX, POOLS, SLOTS_CHANGED, type AuditEvent, type ObserverDelivery, type ObserverEvent, OBSERVER_EVENTS, type Effect, type Settings, type State, type Input, type Result, type RpcMethods, type HostSettings, SETTING_KEYS, type SettingKey, type SettingValues, type SettingsFormView, type SettingView } from "./contract.js";
-import { apply, inputTransportSummary, capacityFor, deviceList, localModelReadiness, initialState, placementSummary, portCandidates, statusSnapshot, validateSettings, settingsFor, observerRecipient, voidedRuns, diskMinBytes, REMOTE_READING_MS } from "./core/index.js";
+import { apply, inputTransportSummary, mineStatus, capacityFor, deviceList, localModelReadiness, initialState, placementSummary, portCandidates, statusSnapshot, validateSettings, settingsFor, observerRecipient, voidedRuns, diskMinBytes, REMOTE_READING_MS } from "./core/index.js";
 import { decidePresence, presenceHostContract, type Presence, type RawPresence } from "./presence.js";
 import { placeKey, DiskStore, metrics, diskFreeBytes, probePort } from "./runtime.js";
 import { inputs, inputRecordSchema, inputRootsSchema, parseObserverEvents, parseObserverEventThreads, formatObserverEventThreads, observerEventThreadsSchema, parseRemoteHosts, parseDockerRemote, dockerRemoteSchema, remoteLoadSchema, parseDeviceHosts, deviceHostsSchema, observerEventsSchema, remoteHostsSchema, machineToolsSchema, parseMachineTools, dropRetiredSettings, rpcContract, stateSchema } from "./schemas.js";
@@ -755,7 +755,38 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
       return { ok: false, error: { code: "unreachable", message: "could not reach that machine; nothing was changed" } };
     } finally { controller.abort(); signal?.removeEventListener("abort", stop); }
   }
+  /** A machine's presence reading while it is still fresh: what both status views count extra away slots from. */
+  const freshPresence = (hostId: string) => {
+    const reading = presence.get(hostId);
+    return reading && runtime.monotonic() - reading.at <= REMOTE_READING_MS ? reading : undefined;
+  };
+  /**
+   * `status --mine`: read only from dispatch to response, outside the queue. No initialization, settings read, transition, probe or SDK call:
+   * it waits for the startup the background services run and reads the state and settings in memory.
+   */
+  async function mineRequest(raw: unknown, caller?: string): Promise<Result<unknown>> {
+    const parsed = inputs.status.safeParse(raw);
+    if (!parsed.success) return invalid(parsed.error.message);
+    const forbidden = (message: string): Result<never> => ({ ok: false, error: { code: "forbidden", message } });
+    if (!caller) return forbidden("status --mine needs a BB thread context: run `bb slots status --mine` inside a thread or call slots_status with mine");
+    if (parsed.data.threadId !== undefined && parsed.data.threadId !== caller) return forbidden(`status --mine shows only your own thread (${caller}); omit threadId`);
+    if (parsed.data.hostId !== undefined) return invalid("hostId does not apply with mine: the view covers all machines");
+    if (!initialized) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const ready = await Promise.race([readiness.then(() => true), new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), 10_000); })]);
+      clearTimeout(timer);
+      if (!ready) return { ok: false, error: { code: "unreachable", message: "Slots is still starting" } };
+    }
+    const now = runtime.now();
+    // A startup that no call has followed yet leaves the settings read before this machine's id was known.
+    return { ok: true, data: mineStatus(state, { now, settings: { ...settings, primaryHostId: localHostId }, hostNames: hostNames() }, caller, {
+      away: hostId => freshPresence(hostId)?.away === true,
+      mirrorWaitSince: useId => { const wait = mirrorWaits.get(useId); return wait && wait.until > now ? wait.since : undefined; },
+      names: { [localHostId]: hostName?.value ?? "this Mac" },
+    }) };
+  }
   const invoke: Invoke = async (method, raw, defaultHost = false, client, signal, caller) => {
+    if (method === "status" && (raw as { mine?: unknown } | null | undefined)?.mine === true) return mineRequest(raw, caller);
     if (method === "cpu") return cpuView(raw);
     if (method === "orphansRefresh" || method === "windowCheck") return refreshRequest(method, raw, signal, caller);
     if (method === "mirrorRecover") return mirrorRecoverRequest(raw, signal);
@@ -908,8 +939,8 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
         snapshot.pools = snapshot.pools.filter(pool => pool.hostId === localHostId || Object.hasOwn(settings.hosts, pool.hostId) || pool.leases.length || pool.queue.length);
         const hostSettings: Record<string, HostSettings> = { [localHostId]: settings, ...settings.hosts };
         for (const pool of snapshot.pools) {
-          const reading = presence.get(pool.hostId);
-          if (pool.pool !== "heavy" || !reading || runtime.monotonic() - reading.at > REMOTE_READING_MS) continue;
+          const reading = freshPresence(pool.hostId);
+          if (pool.pool !== "heavy" || !reading) continue;
           const extra = reading.away && !pool.mode ? Math.max(0, capacityFor(state, pool.hostId, "heavy", settings, undefined, runtime.now(), true) - pool.capacity) : 0;
           pool.presence = { away: reading.away, idleMinutes: reading.idleMinutes, ...(reading.media.length ? { media: reading.media } : {}), extra, reason: reading.reason };
         }
@@ -1058,7 +1089,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     release: "Release one of your leases or cancel one of your queued requests: pass leaseId (a lease or request ID). Without leaseId it works only when you hold exactly one; pass all:true to release every lease and request of your thread.",
     heartbeat: "Extend every lease your thread holds; run it after an expiry warning if you are still working.",
     gate: "Read the machine check (memory free, load) for this host. Read-only.",
-    status: "Read pools, leases, queue and recent events. Read-only.",
+    status: "Read pools, leases, queue and recent events. Read-only. {mine: true} instead returns only your thread's requests, leases and uses on every machine (queued or granted, queue position, held/capacity, stored reason), a small answer: use it to check your own wait.",
     transfer: "Hand one of your leases to a child thread you spawned: toThreadId, and leaseId when you own more than one. The child's release returns it to you.",
     port: "Reserve a dev-server port; needs a lease held by your thread on this Mac (pool service for a long-lived server). Released with your last lease.",
     prioritize: "Manager only: change a queued request's priority (normal, high, urgent). Other agents must not call it; ask the manager.",
@@ -1075,13 +1106,25 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
   };
   const agentMethods = (Object.keys(inputs) as (keyof RpcMethods)[]).filter(method => !["settingsRead", "settingsWrite", "devices", "clockBegin", "clockStep", "clockEnd", "clockConfirm", "localModelReadiness", "input", "runRegister", "runBind", "cpu", "mirrorRecover"].includes(method));
   for (const method of agentMethods) {
+    if (method === "status") {
+      // Its own adapter: a supplied threadId reaches the server unchanged, so asking for another thread is refused instead of overwritten.
+      bb.agents.registerTool({ name: "slots_status", description: TOOL_DESCRIPTIONS.status!,
+        parameters: z.looseObject({ hostId: z.string().optional(), mine: z.boolean().optional() }),
+        async execute(params, ctx) {
+          const { hostId, mine, threadId } = params as { hostId?: string; mine?: boolean; threadId?: unknown };
+          const host = hostId === undefined ? {} : { hostId };
+          return JSON.stringify(await invoke("status", mine ? { ...host, mine, ...(threadId === undefined ? {} : { threadId }) } : host, false, undefined, ctx.signal, ctx.threadId));
+        },
+      });
+      continue;
+    }
     bb.agents.registerTool({ name: `slots_${method}`, description: TOOL_DESCRIPTIONS[method] ?? `Slots ${method}. Returns immediately.`,
       parameters: method === "windowCheck" ? inputs.windowCheck : z.object(Object.fromEntries(Object.entries(inputs[method].shape).filter(([key]) => key !== "threadId" && key !== "mirrorWaitSince").map(([key, schema]) => [key, key === "hostId" ? schema.optional() : schema]))),
       async execute(params, ctx) {
         const p = params as Record<string, unknown>;
         const threadId = ctx.threadId;
         const needsThread = "threadId" in inputs[method].shape;
-        const result = await invoke(method, { ...p, ...(needsThread ? { threadId } : {}) }, "hostId" in inputs[method].shape && !["status", "log", "windowCheck"].includes(method), undefined, ctx.signal, threadId);
+        const result = await invoke(method, { ...p, ...(needsThread ? { threadId } : {}) }, "hostId" in inputs[method].shape && !["log", "windowCheck"].includes(method), undefined, ctx.signal, threadId);
         return JSON.stringify(result);
       },
     });

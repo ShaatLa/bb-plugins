@@ -401,7 +401,22 @@ export interface HeartbeatParams { threadId: string }
 export interface HeartbeatOutcome { leases: Lease[] }
 export interface GateParams { hostId: string; threadId: string }
 export interface GateOutcome { passed: boolean; open: boolean; gate: GateState }
-export interface StatusParams { hostId?: string }
+/** `mine`: only the calling thread's requests, leases and uses (`MineStatus`); `threadId` goes only with it and must be the caller's. */
+export interface StatusParams { hostId?: string; mine?: boolean; threadId?: string }
+export interface MineUse { id: string; expiresAt: number; clock?: "pending" | "done"; mirrorWaitSince?: number }
+export interface MineItem {
+  hostId: string; hostName?: string; pool: PoolName; device?: string; state: "queued" | "leased";
+  requestId: string; leaseId?: string;
+  /** Only the caller's own uses, at most 10; `useTotal` counts all of them. */
+  uses?: MineUse[]; useTotal?: number;
+  /** Queued: place and length of its pool queue on its machine (not a grant order), slots held and open now, and the stored facts that block it (null: unknown). */
+  createdAt?: number; waitedMs?: number; position?: number; of?: number; held?: number; capacity?: number; blocked?: string | null;
+  /** Leased: whether the caller owns the lease and whether it holds it now (they differ after a transfer). */
+  owner?: boolean; holder?: boolean; expiresAt?: number;
+  graceUntil?: number;
+}
+/** `bb slots status --mine`: one snapshot of the caller's work on every machine; at most 10 items, `more` when `total` is above that. */
+export interface MineStatus { at: number; total: number; more?: true; items: MineItem[] }
 export interface TransferParams { threadId: string; leaseId?: string; toThreadId: string }
 export interface PortParams { hostId: string; threadId: string; probe?: boolean }
 export interface PrioritizeParams { requestId: string; priority: Priority }

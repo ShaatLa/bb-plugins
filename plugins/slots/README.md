@@ -89,6 +89,7 @@ bb slots observer [--self | --thread <id> | --clear] [--events warn,expire,revok
 bb slots observer route <event> <thread|none> [--json]
 bb slots release [lease-or-request] [--all]
 bb slots status
+bb slots status --mine [--json]                            # only your thread's requests, leases and uses, see "Your own wait"
 bb slots transfer --to <child-thread> [--lease <id>]
 bb slots port
 bb slots prioritize <request> --priority high
@@ -102,6 +103,24 @@ bb slots mirror recover --host host_example (--key <key> | --worktree [<path>]) 
 bb slots mirror recover --host host_example --dry-run   # list the old unreturned markers on that machine and which block runs
 bb slots clock release --host <host-id> --reason "VM checked by hand"
 ```
+
+**Your own wait.** `bb slots status --mine` (or the `slots_status` tool with `{mine: true}`) answers "am I queued or
+granted, where, and what holds me" from one snapshot without the full status:
+
+```
+Yours at 2026-12-01T12:00:00.000Z
+queued req-7 · heavy · this Mac · 2 of 5 · 4/4 held · waited 3m · reason unknown
+leased lease-3 (req-4) · heavy · Build box · owner and holder · expires 2026-12-01T12:30:00.000Z
+```
+
+It lists the calling thread's requests, leases and uses on every machine: the request, lease and own use IDs, whether the
+thread owns the lease and holds it now (they differ after a transfer), a use's mirror wait, and for a queued request its
+place in that pool's queue, the slots held and open (extra away slots included) and the stored reason. The position does
+not promise the grant order, and the reason covers only the queue's machine, also for a run that may go to another one;
+`reason unknown` (`blocked: null` in JSON) means nothing stored explains the wait, not that the run can start. An empty
+answer means only that there were no records at that time. At most 10 items are listed (`shown 10 of N`; `total` and
+`more` in JSON). It needs a BB thread context, shows no other thread (another `--thread` or `threadId` is refused) and no
+job text, and changes nothing. Right after a Slots start it waits up to 10 s, then answers `Slots is still starting`.
 
 Request returns immediately unless `--wait` is present. Waiting polls every 3s,
 keeps the queued request on timeout (exit 75); disconnect withdraws it. Rerun the same command to keep its position. `acquire` timeouts likewise keep the queue position for one use TTL; rerun the same command. Default timeout

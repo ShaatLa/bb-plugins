@@ -6,7 +6,7 @@ import {
   type AuditEvent, type AuditType, type Context, type Effect, type EngineOutput, type NotificationMessage,
   type HostState, type DeviceInfo, type ObserverEvent, type ObserverVia, type GateState, type HostSettings, type PoolName, type Input, type Lease, type LogParams,
   type Priority, type Result, type Settings, type SlotsError, type State, type PlaceReason, type PlacementSummary, type Use, type ClockRecord, CLOCK_RESULTS, STEP_STATES,
-  type StatusSnapshot, type Transition, type DenyReason, type ProbeOutcome, type LocalModelReadiness,
+  type StatusSnapshot, type MineItem, type MineStatus, type Transition, type DenyReason, type ProbeOutcome, type LocalModelReadiness,
 } from "../contract.js";
 
 const SERVICE_OFF = "The service pool is off (serviceCapacity 0); ask the manager to turn it on";
@@ -167,6 +167,12 @@ export function poolGateOpen(gate: GateState, settings: HostSettings, pool: Pool
   if (settings.gated === false) return !gate.latest || now - gate.latest.at > REMOTE_READING_MS || passes(gate, settings, away);
   if (pool === "local-model") return gate.latest !== null && gate.latest.memFreePct >= settings.memFreeMinPct;
   return passes(gate, settings, away) && (manual || gateOpen(gate, settings, away));
+}
+/** The machine check of grant() for one candidate, from stored readings only: why it holds the request, or null. A registered device has none. */
+function machineCheck(gate: GateState, settings: Settings, request: { pool: PoolName; targetOriginHostId?: string }, hostId: string, device: string | undefined, manual: boolean, now: number, away: boolean): "stale" | "closed" | null {
+  if (request.targetOriginHostId && hostId !== settings.primaryHostId && (!gate.latest || now - gate.latest.at > REMOTE_READING_MS)) return "stale";
+  // This Mac's readings say nothing about another device.
+  return device === undefined && !poolGateOpen(gate, settingsFor(settings, hostId), request.pool, manual, now, away) ? "closed" : null;
 }
 /** A finished local-model lease stays with its thread this long, so the next turn re-acquires without a gate wait. */
 export const LOCAL_MODEL_GRACE_MS = 90_000;
@@ -333,6 +339,69 @@ function dockerHeld(host?: HostState) {
 }
 /** Free disk below the threshold: no new heavy work on the machine until readings recover. */
 const diskHeld = (host?: HostState) => host?.diskHold !== undefined;
+/** The machine's Docker clock check keeps a run waiting; only a remote clock-check run may take an unconfirmed hold, to clear it. */
+const clockHeld = (host: HostState | undefined, request: { clockCheck?: boolean; targetOriginHostId?: string }, hostId: string) => {
+  const hold = host?.clockHold;
+  // A caller targeting its own host skips the remote probe and cannot clear an unconfirmed hold.
+  return !!hold && !(hold.state === "unconfirmed" && !!request.clockCheck && request.targetOriginHostId !== hostId);
+};
+
+/** The stored facts that keep a queued request waiting on its queue's machine; no dry-run grant, so null is "unknown", not "can start". */
+function storedWaits(state: State, ctx: Context, request: State["requests"][number], away: boolean): string | null {
+  const facts = specificWaits(state, ctx, request);
+  const { hostId } = request, host = state.hosts[hostId];
+  if (request.pool === "heavy") {
+    if (dockerHeld(host)) facts.push("Docker health hold");
+    if (diskHeld(host)) facts.push("disk space low");
+    if (blockedDevice(state, hostId, ctx.settings)) facts.push("local model queued on this machine");
+    if (clockHeld(host, request, hostId)) facts.push("Docker clock check in progress");
+  }
+  // This Mac's check holds a model request only when no registered device has a free slot for it.
+  const devices = request.pool === "local-model" ? modelCandidates(state, request) : [undefined];
+  if (devices.includes(undefined) && devices.every(device => device === undefined || !freeModelSlot(state, hostId, device, ctx.settings))) {
+    const check = machineCheck(host?.gate ?? emptyGate(), ctx.settings, request, hostId, undefined, false, ctx.now, away);
+    if (check) facts.push(check === "stale" ? "waiting for a fresh machine check" : "machine check closed");
+  }
+  return facts.join(" / ") || null;
+}
+
+const MINE_LIMIT = 10;
+/** What `status --mine` adds from the server's memory: a fresh away reading, mirror waits and names missing from `ctx.hostNames`. */
+export interface MineOptions { away?: (hostId: string) => boolean; mirrorWaitSince?: (useId: string) => number | undefined; names?: Record<string, string> }
+/**
+ * One thread's requests, leases and uses on every machine, from one state. Reads only `requests` and `leases` (plus the queue's machine facts),
+ * and carries no job text, command name or other thread's id. A queue position is the place in that pool's queue, not a promise of grant order.
+ */
+export function mineStatus(state: State, ctx: Context, threadId: string, options: MineOptions = {}): MineStatus {
+  const uses = (list: Use[] | undefined): Pick<MineItem, "uses" | "useTotal"> => {
+    const own = (list ?? []).filter(use => use.threadId === threadId);
+    return own.length ? { useTotal: own.length, uses: own.slice(0, MINE_LIMIT).map(use => {
+      const since = options.mirrorWaitSince?.(use.id);
+      return { id: use.id, expiresAt: use.expiresAt, ...(use.clock ? { clock: use.clock } : {}), ...(since === undefined ? {} : { mirrorWaitSince: since }) };
+    }) } : {};
+  };
+  const place = (item: { hostId: string; pool: PoolName; device?: string }) => {
+    const hostName = options.names?.[item.hostId] ?? ctx.hostNames?.[item.hostId];
+    return { hostId: item.hostId, ...(hostName ? { hostName } : {}), pool: item.pool, ...(group(item) === undefined ? {} : { device: group(item) }) };
+  };
+  const mine = (ids: (string | undefined)[], list: Use[] | undefined) => ids.includes(threadId) || !!list?.some(use => use.threadId === threadId);
+  const leased = state.leases.filter(l => mine([l.ownerThreadId, l.holderThreadId], l.uses)).map((l): MineItem => ({
+    ...place(l), state: "leased", requestId: l.requestId, leaseId: l.id, owner: l.ownerThreadId === threadId, holder: l.holderThreadId === threadId,
+    expiresAt: l.expiresAt, ...(l.graceUntil == null ? {} : { graceUntil: l.graceUntil }), ...uses(l.uses),
+  }));
+  const queue = sorted(state);
+  const queued = queue.filter(r => mine([r.threadId], r.uses)).map((r): MineItem => {
+    const ahead = queue.filter(x => same(x, r.hostId, r.pool, group(r)));
+    const away = options.away?.(r.hostId) ?? false;
+    return { ...place(r), state: "queued", requestId: r.id, createdAt: r.createdAt, waitedMs: Math.max(0, ctx.now - r.createdAt),
+      position: ahead.findIndex(x => x.id === r.id) + 1, of: ahead.length,
+      held: state.leases.filter(l => same(l, r.hostId, r.pool, group(r))).length,
+      capacity: capacityFor(state, r.hostId, r.pool, ctx.settings, group(r), ctx.now, away),
+      ...(r.graceUntil == null ? {} : { graceUntil: r.graceUntil }), blocked: storedWaits(state, ctx, r, away), ...uses(r.uses) };
+  });
+  const items = [...leased, ...queued];
+  return { at: ctx.now, total: items.length, ...(items.length > MINE_LIMIT ? { more: true as const } : {}), items: items.slice(0, MINE_LIMIT) };
+}
 
 /** Pure transaction: failed operations return the original state and no effects. */
 export function apply(original: State, input: Input, ctx: Context): Transition {
@@ -501,20 +570,11 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
       if (pool === "local-model" && machine && heavyDrain(state, machine, ctx.settings)) { deny("heavy_drain", "capacity", "Waiting for heavy jobs to finish"); continue; }
       if (pool === "heavy" && dockerHeld(state.hosts[hostId])) { deny("capacity", "capacity", "Docker health hold"); continue; }
       if (pool === "heavy" && diskHeld(state.hosts[hostId])) { deny("capacity", "capacity", "Disk space low on host"); continue; }
-      const hold = pool === "heavy" ? state.hosts[hostId]?.clockHold : undefined;
-      // A caller targeting its own host skips the remote probe and cannot clear an unconfirmed hold.
-      const checksRemoteClock = request.clockCheck && request.targetOriginHostId !== hostId;
-      if (hold && !(hold.state === "unconfirmed" && checksRemoteClock)) { deny("capacity", "capacity", "Docker clock check in progress"); continue; }
+      if (pool === "heavy" && clockHeld(state.hosts[hostId], request, hostId)) { deny("capacity", "capacity", "Docker clock check in progress"); continue; }
       const gate = host(hostId).gate;
-      if (request.targetOriginHostId && hostId !== ctx.settings.primaryHostId &&
-        (!gate.latest || ctx.now - gate.latest.at > REMOTE_READING_MS)) {
-        deny("gate_closed", "gate-closed", "Selected host is waiting for a fresh machine check");
-        continue;
-      }
-      // This Mac's readings say nothing about another device, so a registered device has no machine check.
-      if (device === undefined && !poolGateOpen(gate, settingsFor(ctx.settings, hostId), pool, manual, ctx.now, freshAway(hostId))) {
-        deny("gate_closed", "gate-closed", "Host gate is closed", gate.latest ?? undefined); continue;
-      }
+      const check = machineCheck(gate, ctx.settings, request, hostId, device, manual, ctx.now, freshAway(hostId));
+      if (check === "stale") { deny("gate_closed", "gate-closed", "Selected host is waiting for a fresh machine check"); continue; }
+      if (check === "closed") { deny("gate_closed", "gate-closed", "Host gate is closed", gate.latest ?? undefined); continue; }
       const capacity = capacityFor(state, hostId, pool, ctx.settings, device, ctx.now);
       const leases = state.leases.filter(l => same(l, hostId, pool, device));
       index = 0;

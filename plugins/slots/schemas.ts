@@ -109,7 +109,7 @@ export const inputs = {
   heartbeatUse: z.object({ ...thread, useId: id, mirrorWaitSince: time.optional() }).strict(),
   release: z.object({ ...thread, leaseId: id.optional(), all: z.boolean().optional() }).strict(),
   heartbeat: z.object(thread).strict(), gate: z.object({ ...thread, ...host }).strict(),
-  status: z.object({ hostId: id.optional() }).strict(),
+  status: z.object({ hostId: id.optional(), mine: z.boolean().optional(), threadId: id.optional() }).strict().refine(p => p.mine || p.threadId === undefined, "threadId goes only with mine"),
   transfer: z.object({ ...thread, toThreadId: id, leaseId: id.optional() }).strict(),
   port: z.object({ ...thread, ...host, probe: z.boolean().optional() }).strict(),
   prioritize: z.object({ requestId: id, priority }).strict(),
