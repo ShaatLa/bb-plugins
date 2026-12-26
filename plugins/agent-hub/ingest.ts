@@ -74,6 +74,28 @@ function failureDisplay(error: TurnError | null, provider: boolean) {
  const reason = cap(error.detail && error.detail !== error.message ? (generic ? error.detail : `${error.message}\n${error.detail}`) : error.message, 4000);
  return { title, reason };
 }
+// What a turn request says, and whether these are the owner's own words.
+export function turnRequest(d: any) {
+ const text = (Array.isArray(d.input) ? d.input : []).filter((x:any) => x.type === 'text' && typeof x.text === 'string').map((x:any) => x.text).join('\n').trim();
+ const attachments = (Array.isArray(d.input) ? d.input : []).filter((x:any) => (x.type === 'localImage' || x.type === 'localFile') && typeof x.path === 'string').map((x:any) => ({type:x.type,path:x.path,...(x.name ? {name:x.name} : {}),...(x.mimeType ? {mimeType:x.mimeType} : {}),...(x.sizeBytes != null ? {sizeBytes:x.sizeBytes} : {}),...(x.hostId ? {hostId:x.hostId} : {}),...(x.sourceProjectId ? {sourceProjectId:x.sourceProjectId} : {})}));
+ const mention = d.input?.find((x:any) => x.type === 'text')?.mentions?.[0];
+ const command = mention?.resource?.kind === 'command' && (mention.start === 0 || mention.range?.start === 0) && (mention.end === text.length || mention.range?.end === text.length);
+ const tag = SCRIPT_TAG.exec(text)?.[1] ?? null;
+ // Messages other plugins send are noise; the owner's own words sent through Agent Hub (Reply, pool, quote popup) still count.
+ // bb records a script's `bb thread tell` into its own thread as the user's; such scripts start the text with a [tag].
+ const own = !tag && d.initiator === 'user' && d.senderThreadId == null && (d.originPluginId == null || ['agent-hub','answers'].includes(d.originPluginId)) && (text.length > 0 || attachments.length > 0) && !command;
+ return { text, attachments, tag, own };
+}
+// A message that opens with a quote of the agent's question answers it (Agent Hub's Reply sends it so).
+export const openingQuote = (text: string) => /^(?:>.*(?:\n|$))+/.exec(text)?.[0].split('\n').map(line => line.replace(/^> ?/,'')).join('\n').trim();
+// Whether the quote is part of a question the agent had asked by the time it was sent.
+export function answersStored(db: Database.Database, threadId: string, quote: string, sentAt = Number.MAX_SAFE_INTEGER) {
+ return !!db.prepare("SELECT 1 FROM items WHERE thread_id=? AND kind='for_me' AND instr(question,?)>0 AND created_at<=?").get(threadId,quote,sentAt);
+}
+export function answersQuestion(db: Database.Database, threadId: string, text: string) {
+ const quote = openingQuote(text);
+ return !!quote && answersStored(db,threadId,quote);
+}
 export function applyEvents(db: Database.Database, threadId: string, events: Event[], projectId: string | null = null, now = 0, trackQuestions = true, live = false, channelCommands: string[] = projectSchema.parse({}).channelCommands): boolean {
  // Writes that only move bookkeeping (pending candidate text, turn links, the cursor) are not worth a UI refetch.
  const total = () => (db.prepare('SELECT total_changes() AS n').get() as {n:number}).n, start = total();
@@ -103,17 +125,9 @@ export function applyEvents(db: Database.Database, threadId: string, events: Eve
     const original = db.prepare(`SELECT id FROM items WHERE thread_id=? AND request_id=? UNION SELECT item_id AS id FROM request_aliases WHERE thread_id=? AND alias_request_id=? LIMIT 1`).get(threadId,d.retryOfRequestId,threadId,d.retryOfRequestId) as {id:string}|undefined;
     if (original) { hidden += db.prepare('UPDATE items SET attempt_request_id=? WHERE id=?').run(d.requestId,original.id).changes; db.prepare('INSERT OR IGNORE INTO request_aliases VALUES (?,?,?)').run(threadId,d.requestId,original.id); cursor=e.seq; continue; }
    }
-   const text = (Array.isArray(d.input) ? d.input : []).filter((x:any) => x.type === 'text' && typeof x.text === 'string').map((x:any) => x.text).join('\n').trim();
-   const attachments = (Array.isArray(d.input) ? d.input : []).filter((x:any) => (x.type === 'localImage' || x.type === 'localFile') && typeof x.path === 'string').map((x:any) => ({type:x.type,path:x.path,...(x.name ? {name:x.name} : {}),...(x.mimeType ? {mimeType:x.mimeType} : {}),...(x.sizeBytes != null ? {sizeBytes:x.sizeBytes} : {}),...(x.hostId ? {hostId:x.hostId} : {}),...(x.sourceProjectId ? {sourceProjectId:x.sourceProjectId} : {})}));
-   const mention = d.input?.find((x:any) => x.type === 'text')?.mentions?.[0];
-   const command = mention?.resource?.kind === 'command' && (mention.start === 0 || mention.range?.start === 0) && (mention.end === text.length || mention.range?.end === text.length);
-   // Messages other plugins send are noise; the owner's own words sent through Agent Hub (Reply, pool, quote popup) still count.
-   // bb records a script's `bb thread tell` into its own thread as the user's; such scripts start the text with a [tag].
-   const tag = SCRIPT_TAG.exec(text)?.[1] ?? null;
-   if (!tag && d.initiator === 'user' && d.senderThreadId == null && (d.originPluginId == null || ['agent-hub','answers'].includes(d.originPluginId)) && (text || attachments.length > 0) && !command) {
-    // A message that opens with a quote of the agent's question answers it (Agent Hub's Reply sends it so).
-    const quote = /^(?:>.*(?:\n|$))+/.exec(text)?.[0].split('\n').map(line => line.replace(/^> ?/,'')).join('\n').trim();
-    const answersAsk = !!quote && !!db.prepare("SELECT 1 FROM items WHERE thread_id=? AND kind='for_me' AND instr(question,?)>0").get(threadId,quote);
+   const { text, attachments, tag, own } = turnRequest(d);
+   if (own) {
+    const answersAsk = answersQuestion(db,threadId,text);
     db.prepare(`INSERT OR IGNORE INTO items(id,kind,thread_id,project_id,status,question,attachments,question_seq,request_id,attempt_request_id,spawned,answers_ask,created_at,updated_at) VALUES (?,'mine',?,?,'waiting',?,?,?,?,?,?,?,?,?)`).run('ans_'+createHash('sha256').update(threadId+'|'+e.seq).digest('hex'),threadId,projectId,cap(text,4000),JSON.stringify(attachments),e.seq,d.requestId ?? null,d.requestId ?? null,Number(d.source === 'spawn'),Number(answersAsk),e.createdAt ?? now,now);
    } else if (d.requestId) {
     // Remember what else can start a turn, so its final message can reach the owner as an update.

@@ -6,7 +6,7 @@ The row below the composer shows the thread's current directory and Git branch.
 
 Open Full transcript from the conversation toolbar or an expanded work step. It embeds bb’s ThreadChat for the selected thread; Back to Agent Hub restores the mounted feed and its scroll position. Transcript sends inherit the thread’s permission mode.
 
-The thread table of contents button beside search lists your messages in order. Search results and ?msg= links open an anchored Agent Hub window directly; scrolling loads earlier or newer windows as needed, and Scroll to latest returns to current history. Anchors missing from Agent Hub’s stored history offer the full transcript.
+The thread table of contents button beside search lists the messages sent to the chat, newest first. **All** shows every one, including messages from other sessions, plugins and scripts; **Mine** keeps only your own; **Mine, excl. answers** also leaves out your answers to agents’ questions. The choice is remembered for all chats on that device. Search results and ?msg= links open an anchored Agent Hub window directly; scrolling loads earlier or newer windows as needed, and Scroll to latest returns to current history. Anchors missing from Agent Hub’s stored history offer the full transcript.
 
 As in bb’s chat, messages the agent writes in a row, with no tool step or reasoning between them, are one reply: all of them stay below the work log, together in the answer; a message followed by a tool step folds into the log. Expand a work-log step to load its command, output, exit code, tool arguments or file diff. Other payloads link to the full transcript. The current agent plan appears once below the conversation as a compact checklist when bb exposes todos.
 

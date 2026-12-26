@@ -10,7 +10,7 @@ import { registerRecovery } from './recovery';
 import { landsInChat, visibleQueueText } from './queue-message';
 import { NOTICE_THREAD, rpcContract, inputs, itemSchema, ITEMS_TAG, COUNTS_TAG, RECIPIENTS_TAG, RECIPIENTS_THROTTLE_MS, POOLS_TAG, QUEUE_TAG, QUEUE_OUTCOME_MS, type QueueOutcome, CONTEXT_TAG, inlinePreviewSchema, tokenomosThreads, tokenomosSum, noticeCallbackOutput, noticeActionsSchema, type NoticeAction, type Item, type ListInput, type Counts, type Attachment, type SendOptions, type FormQuestion, YOUR_CALL, defaultAnswer } from './contract';
 import { migrations } from './schema';
-import { cap, ATTENTION_SQL, ACTIVE_THREAD_SQL, OWNER_ITEM_SQL, failRequest } from './ingest';
+import { cap, ATTENTION_SQL, ACTIVE_THREAD_SQL, OWNER_ITEM_SQL, failRequest, turnRequest, answersStored, openingQuote, chatQuestion } from './ingest';
 // The text of the chat-question warning Agent Hub sent until it stopped warning agents ([answers] before the rename).
 const LEGACY_CHAT_QUESTION_WARNING = /^\[(?:agent-hub|answers)\] Your last reply asks the owner a question in chat\./;
 import { createDriver, notFound } from './driver';
@@ -151,6 +151,20 @@ function start(bb: BbPluginApi, migrationError: string | null) {
   const commit = (sql: string, ...params: (string | number | null)[]) => {
     db.prepare(sql).run(...params); invalidate(); return {ok:true as const};
   };
+  // What history said about a reply. The events before it never change, so it is searched once while the server runs.
+  const foundInHistory = new Map<string,boolean>();
+  // Whether the chat was opened as a sub-session. bb records every change of parent in the chat itself, and the first one
+  // names the parent it was born with; a chat without one still has that parent, or none.
+  async function bornUnderParent(threadId: string) {
+    let afterSeq: string | undefined;
+    for (;;) {
+      const events = await bb.sdk.threads.events.list({threadId,types:['system/operation'],order:'asc',limit:'100',...(afterSeq ? {afterSeq} : {})});
+      const move = events.map(e=>e.data as {operation?:string;metadata?:{previousParentThreadId?:string|null}}).find(d=>d.operation==='ownership_change');
+      if (move) return !!move.metadata?.previousParentThreadId;
+      if (events.length<100) return !!db.prepare('SELECT 1 FROM sub_threads WHERE thread_id=?').get(threadId);
+      afterSeq=String(events.at(-1)!.seq);
+    }
+  }
   function expireOwed(threadId: string) {
     const now = Date.now();
     if (db.prepare("UPDATE items SET dismissed_at=?,wait_children=NULL,updated_at=? WHERE thread_id=? AND kind='mine' AND status='deferred' AND dismissed_at IS NULL AND coalesce(moved_at,created_at)<=?").run(now,now,threadId,now-OWED_EXPIRY_MS).changes) invalidate();
@@ -715,6 +729,48 @@ function start(bb: BbPluginApi, migrationError: string | null) {
       });
     },
     markRead: markReadFromUi,
+    // The owner's messages in a chat. A sub-session's opening message is its parent's brief, not the owner's words.
+    async ownMessages(raw: z.infer<typeof inputs.ownMessages>) {
+      const {threadId}=inputs.ownMessages.parse(raw);
+      const stored=db.prepare("SELECT question_seq,question,answers_ask,spawned,created_at FROM items WHERE thread_id=? AND kind='mine' AND question_seq IS NOT NULL ORDER BY question_seq").all(threadId) as Row[];
+      const first=stored[0]?.question_seq as number | undefined;
+      // The first import of a chat covers its newest events only, so what is older than the first stored message is read from bb.
+      const older: Row[]=[];
+      for await (const events of driver.older(threadId,first,'client/turn/requested')) {
+        for (const e of events) {
+          const d=e.data as any, request=turnRequest(d);
+          if (request.own) older.unshift({question_seq:e.seq,question:request.text,answers_ask:0,spawned:Number(d.source==='spawn'),created_at:e.createdAt} as Row);
+        }
+      }
+      let rows=[...older,...stored];
+      // A reply opens with a quote of what it answers. A question asked in chat before the first import has no stored row,
+      // so a quote that no stored question settles is looked for in the agent's messages from before the stored ones.
+      let quoting: {row:Row;quote:string;key:string}[]=[];
+      for (const row of rows) {
+        const quote=openingQuote(row.question as string);
+        if (!quote) continue;
+        const key=`${threadId}:${row.question_seq}:${quote}`;
+        if (answersStored(db,threadId,quote,row.created_at as number)) row.answers_ask=1;
+        if (row.answers_ask) continue;
+        if (foundInHistory.has(key)) row.answers_ask=Number(foundInHistory.get(key));
+        else quoting.push({row,quote,key});
+      }
+      if (quoting.length) {
+        const searched=quoting, before=Math.min(first ?? Infinity,Math.max(...quoting.map(q=>q.row.question_seq as number)));
+        for await (const events of driver.older(threadId,before,'item/completed')) {
+          for (const e of events) {
+            const item=(e.data as any).item;
+            const question=item?.type==='agentMessage' && !item.parentToolCallId && typeof item.text==='string' ? chatQuestion(item.text) : null;
+            if (question) for (const q of quoting) if (e.seq<(q.row.question_seq as number) && question.includes(q.quote)) q.row.answers_ask=1;
+          }
+          quoting=quoting.filter(q=>!q.row.answers_ask);
+          if (!quoting.length) break;
+        }
+        for (const q of searched) foundInHistory.set(q.key,!!q.row.answers_ask);
+      }
+      if (rows.some(r=>r.spawned) && await bornUnderParent(threadId)) rows=rows.filter(r=>!r.spawned);
+      return {messages:rows.map(r=>({seq:r.question_seq as number,answer:!!r.answers_ask}))};
+    },
     owed(raw: z.infer<typeof inputs.owed>) {
       const {threadId}=inputs.owed.parse(raw);
       return driver.withThread(threadId,() => {

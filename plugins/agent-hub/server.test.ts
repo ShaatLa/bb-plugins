@@ -4,6 +4,7 @@ import plugin, { INSTRUCTIONS, buildReplyMessage } from './server';
 import { ITEMS_TAG, COUNTS_TAG, POOLS_TAG, QUEUE_TAG, RECIPIENTS_TAG, RECIPIENTS_THROTTLE_MS, inputs, rpcContract } from './contract';
 import { createDriver } from './driver';
 import { migrations } from './schema';
+import { applyEvents } from './ingest';
 import Database from 'better-sqlite3';
 const cleanup: (()=>Promise<void>)[]=[];
 afterEach(async()=>{for (const dispose of cleanup.splice(0)) await dispose(); vi.useRealTimers();});
@@ -1370,6 +1371,70 @@ it('reads today, week and model cost from Tokenomos and reports it unavailable w
   expect(await harness.behavior.callRpc('threadCostDetails',{threadId:'thr_a',today:100,week:50})).toEqual({available:false,today:null,week:null,models:[]});
 });
 
+it('lists only the owner’s own messages in a chat and marks the answers to questions', async () => {
+ const {db,harness}=setup(); seed(db,'ans_ask','for_me');
+ const turn=(seq:number,text:string,data:object={})=>({seq,type:'client/turn/requested',data:{initiator:'user',senderThreadId:null,originPluginId:null,requestId:`r${seq}`,input:[{type:'text',text}],...data}});
+ applyEvents(db,'t',[
+  turn(2,'Own request'), turn(3,'From a session',{senderThreadId:'thr_other'}), turn(4,'From a plugin',{originPluginId:'work-board'}), turn(5,'[sweep] From a script'),
+  turn(6,'/compact',{input:[{type:'text',text:'/compact',mentions:[{start:0,end:8,resource:{kind:'command'}}]}]}), turn(7,'> Question\n\nYes'),
+ ]);
+ applyEvents(db,'sub',[turn(1,'Parent brief',{source:'spawn'}), turn(9,'Owner in a sub-session')],null,0,false);
+ expect(await harness.behavior.callRpc('ownMessages',{threadId:'t'})).toEqual({messages:[{seq:2,answer:false},{seq:7,answer:true}]});
+ expect(await harness.behavior.callRpc('ownMessages',{threadId:'sub'})).toEqual({messages:[{seq:9,answer:false}]});
+});
+it('keeps a parent’s brief out of the owner’s messages, however the chat has moved since', async () => {
+ const {db,harness}=setup();
+ const moves:Record<string,object[]>={};
+ harness.sdk.stub('threads.events.list',(async({threadId,types}:{threadId:string;types:string[]})=>types.includes('system/operation') ? moves[threadId] ?? [] : []) as any);
+ const move=(previousParentThreadId:string|null,nextParentThreadId:string|null)=>({seq:5,type:'system/operation',data:{operation:'ownership_change',metadata:{previousParentThreadId,nextParentThreadId}}});
+ const opening=(threadId:string)=>applyEvents(db,threadId,[1,9].map(seq=>({seq,type:'client/turn/requested',data:{initiator:'user',senderThreadId:null,originPluginId:null,requestId:`${threadId}${seq}`,source:seq===1 ? 'spawn' : 'tell',input:[{type:'text',text:'Message'}]}})));
+ const seqs=async(threadId:string)=>((await harness.behavior.callRpc('ownMessages',{threadId})) as {messages:{seq:number}[]}).messages.map(m=>m.seq);
+ // Stored as before this release: the chat moved to the top level, so nothing in the database says it was a sub-session.
+ for (const id of ['promoted','started','adopted','attached']) opening(id);
+ moves.promoted=[move('thr_parent',null)];
+ moves.adopted=[move(null,'thr_parent')];
+ db.prepare('INSERT INTO sub_threads VALUES (?),(?)').run('adopted','attached');
+ expect(await seqs('promoted')).toEqual([9]);
+ expect(await seqs('started')).toEqual([1,9]);
+ // The owner started it and put it under a parent later: the opening message is still theirs.
+ expect(await seqs('adopted')).toEqual([1,9]);
+ expect(await seqs('attached')).toEqual([9]);
+});
+it('finds the owner’s older messages and tells answers from quotes, whether the question is stored or only in history', async () => {
+ const {db,harness}=setup(); seed(db,'ans_card','for_me');
+ db.prepare("INSERT INTO items(id,kind,thread_id,status,question,question_seq,chat_asked,created_at,updated_at) VALUES ('ans_chat','for_me','t','open','All green. Merge it now?',140,1,1,1)").run();
+ const turn=(seq:number,text:string,data:object={})=>({seq,createdAt:seq,type:'client/turn/requested',data:{initiator:'user',senderThreadId:null,originPluginId:null,requestId:`r${seq}`,input:[{type:'text',text}],...data}});
+ const said=(seq:number,item:object)=>({seq,type:'item/completed',data:{item}});
+ const replies=['Should I ship the release today?','A line nobody asked','Merge it now?',
+  // The whole question with its context, as Agent Hub’s Reply quotes it.
+  'The checks pass. Should I ship the release today?','All green. Merge it now?',
+  // Asked only after these replies were sent.
+  'Ready for the next one?'];
+ // Each quote is replied once before the first stored message and once among the stored ones. The history takes more than
+ // one page of requests, and more than one page of items after the question that only history holds.
+ const history:Record<string,{seq:number}[]>={
+  'client/turn/requested':[turn(1,'Old request'), turn(2,'> Question\n\nOld answer'), turn(3,'From a plugin',{originPluginId:'work-board'}),
+   ...Array.from({length:120},(_,i)=>turn(4+i,'From a session',{senderThreadId:'thr_other'})),
+   ...replies.map((quote,i)=>turn(300+i,`> ${quote}\n\nReply`))],
+  'item/completed':[said(130,{type:'agentMessage',text:'The checks pass. Should I ship the release today?'}),
+   ...Array.from({length:120},(_,i)=>said(131+i,{type:'commandExecution'}))],
+ };
+ let searches=0;
+ harness.sdk.stub('threads.events.list',(async({types,beforeSeq,limit}:{types:string[];beforeSeq?:string;limit:string})=>{
+  if (types[0]==='item/completed') searches++;
+  return types.length===1 ? (history[types[0]!] ?? []).filter(e=>e.seq<Number(beforeSeq)).reverse().slice(0,Number(limit)) : [];
+ }) as any);
+ applyEvents(db,'t',[turn(1500,'Stored request'), ...replies.map((quote,i)=>turn(1501+i,`> ${quote}\n\nReply`))]);
+ db.prepare("INSERT INTO items(id,kind,thread_id,status,question,created_at,updated_at) VALUES ('ans_later','for_me','t','open','Ready for the next one?',9000,9000)").run();
+ const flag=(seq:number)=>(db.prepare("SELECT answers_ask FROM items WHERE kind='mine' AND question_seq=?").get(seq) as {answers_ask:number}).answers_ask;
+ expect([flag(1501),flag(1503)]).toEqual([0,1]);
+ const answers=[[1,false],[2,true],[300,true],[301,false],[302,true],[303,true],[304,true],[305,false],
+  [1500,false],[1501,true],[1502,false],[1503,true],[1504,true],[1505,true],[1506,false]].map(([seq,answer])=>({seq,answer}));
+ expect(await harness.behavior.callRpc('ownMessages',{threadId:'t'})).toEqual({messages:answers});
+ const read=searches;
+ expect(await harness.behavior.callRpc('ownMessages',{threadId:'t'})).toEqual({messages:answers});
+ expect(searches).toBe(read);
+});
 describe('owed answers', () => {
  const day=24*60*60*1000, now=10*day;
  function owedSeed(db:Database.Database,id:string,at=now-1000) {

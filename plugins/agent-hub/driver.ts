@@ -56,7 +56,7 @@ export function createDriver(bb: BbPluginApi, db: Database.Database, invalidate:
     const retry = retries.get(id); if (retry?.timer) clearTimeout(retry.timer); retries.delete(id);
     if (hadItems) invalidate();
   }
-  async function page(id: string, cursor: number | undefined, order: 'asc' | 'desc', initial: number, types: typeof RELEVANT | typeof CATCH_UP = RELEVANT) {
+  async function page(id: string, cursor: number | undefined, order: 'asc' | 'desc', initial: number, types: typeof RELEVANT | typeof CATCH_UP | readonly ['client/turn/requested' | 'item/completed'] = RELEVANT) {
     let size = initial;
     for (;;) {
       try {
@@ -176,8 +176,17 @@ export function createDriver(bb: BbPluginApi, db: Database.Database, invalidate:
       if (threads.length<200) break;
     }
   }
+  // Events of one type older than `before`, a page at a time, newest first: what the first import of a long chat left out.
+  async function* older(id: string, before: number | undefined, type: 'client/turn/requested' | 'item/completed') {
+    for (;;) {
+      const result = await page(id,before,'desc',100,[type]);
+      yield result.events;
+      if (result.events.length < result.size) return;
+      before = Math.min(...result.events.map(e=>e.seq));
+    }
+  }
   return {
-    schedule, reconcile,
+    schedule, reconcile, older,
     withThread: <T>(id: string, mutate: () => T | Promise<T>) => locked(id,async () => {
       if (id === NOTICE_THREAD) throw new Error('thread not found');
       await attempt(id);

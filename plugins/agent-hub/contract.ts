@@ -80,6 +80,7 @@ const sendChatInput = z.object({
 }).strict();
 export const inputs = {
  sendChat:sendChatInput,
+ ownMessages:z.object({threadId}).strict(),
  owed:z.object({threadId}).strict(), settleOwed:z.object({id:idSchema,action:z.enum(['answered','dismissed'])}).strict(),
  undoRead:z.object({batch:z.string().min(1)}).strict(),
  keepWaiting:z.object({id:idSchema}).strict(), setInterim:z.object({id:idSchema,value:z.boolean()}).strict(),
@@ -105,6 +106,7 @@ export const rpcContract=defineRpcContract({
  'config.set':{input:configSet,output:z.unknown()},
  getPreferences:{tags:()=>[PREFERENCES_TAG],input:z.object({}).strict(),output:preferencesSchema},
  updatePreferences:{input:preferencesPatch,output:preferencesSchema},
+ ownMessages:{input:inputs.ownMessages,output:z.object({messages:z.array(z.object({seq:time,answer:z.boolean()}))})},
  owed:{tags:()=>[ITEMS_TAG],input:inputs.owed,output:z.object({items:z.array(z.object({id:idSchema,question:z.string(),createdAt:time,interim:z.boolean()}))})},
  settleOwed:{input:inputs.settleOwed,output:ok},
  undoRead:{input:inputs.undoRead,output:z.object({ok:z.literal(true),count:time})},
