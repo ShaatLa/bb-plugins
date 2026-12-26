@@ -48,7 +48,8 @@ const BACKLOG: string = ROLE_DEFAULTS.newCardStatus;
 /**
  * Why a card holds one of the project's slots:
  * - `lead`: an available current lead, even idle in Planning, In Review or In Testing (not in Backlog, where an idle lead is parked work);
- * - `work`: a qualifying session executing and positively on this card's work in its current accepted turn (a matching claim, the accepted request's dispatch marker, or the child's own spawn input), or a lead's slot kept through a background auto-pause (see `backgroundRetained`);
+ * - `work`: a qualifying session executing and positively on this card's work in its current accepted turn (a matching claim, the accepted request's dispatch marker, or the child's own spawn input), a lead's slot kept through a background auto-pause (see `backgroundRetained`),
+ *   or the current lead's running turn on a card paused for an open question;
  * - `reservation`: an admitted launch whose session does not exist yet;
  * - `delivery`: a start in flight or unconfirmed (queue start, scheduled or manual start);
  * - `open_pr`: a paused card whose lead's delivery PR is still open (or its state is unknown);
@@ -65,6 +66,8 @@ export interface UnresolvedDiagnostic { taskId: string; key: string; threadId: s
 export interface CardWork {
   /** A qualifying session that is executing and is positively on this card's work in its current accepted turn. An attachment, an old `live_status` or a single link is never enough. */
   working: boolean; interaction: boolean; inactive: ReadonlySet<string>; complete: boolean;
+  /** Sessions in a turn that is not waiting on an interaction and is not clearly another card's: it need not be positively this card's (a child's report carries no card). */
+  running?: ReadonlySet<string>;
   pendingDelivery?: boolean;
   evidenceUnverified?: boolean;
   /** The applied automatic background pauses (by row) whose episode keeps this card's slot: an attributed typed row is active, or its handoff window after the end is open. */
@@ -192,6 +195,7 @@ export async function readWorkFacts(bb: BbPluginApi, store: TasksApiStore, proje
       if (!complete) verified = false;
       facts.set(taskId, {
         working: activity.sessions.some((session) => session.role === "worker" && session.state === "working" && attributions.get(`${taskId}:${session.threadId}`) === "attributed"),
+        running: new Set(activity.sessions.filter((session) => session.role === "worker" && session.state === "working" && attributions.get(`${taskId}:${session.threadId}`) !== "elsewhere").map((session) => session.threadId)),
         pendingDelivery: links.some(link => link.taskId === taskId && attributions.get(`${taskId}:${link.threadId}`) === "pending-confirmed"),
         interaction: activity.sessions.some((session) => session.role === "worker" && session.state === "waiting-owner" && attributions.get(`${taskId}:${session.threadId}`) === "attributed"),
         inactive: new Set((activity.diagnostics?.inactiveSessions ?? []).map((session) => session.threadId)),
@@ -250,7 +254,7 @@ export function backgroundEvidence(db: Database, projectId: string, now: string)
 /**
  * The project's slot holders from Work Board's own records plus the host facts read before (never inside a transaction). Synchronous, so a start can
  * read it and reserve in the same local transaction. Not counted: closed or archived cards, epics, manager-only
- * or inherited parent attachments, historical leads, and a card that only waits on the owner.
+ * or inherited parent attachments, historical leads, and a card that only waits on the owner while its lead is in no turn.
  */
 export function computeOccupancy(db: Database, projectId: string, facts?: WorkFacts, verified = true, nowMs = Date.now(), options: OccupancyOptions = {}): Occupancy {
   const now = new Date(nowMs).toISOString();
@@ -300,6 +304,7 @@ export function computeOccupancy(db: Database, projectId: string, facts?: WorkFa
   // A manual pause that names an event holds its card out of the count for as long as the row is there, also past its deadline: the card takes a slot by being admitted back.
   const eventWait = idSet(pauseRows.filter((row) => row.event), (row) => row.task_id);
   const paused = idSet(pauseRows.filter((row) => row.event || row.until === null || row.until > now), (row) => row.task_id);
+  const manualPaused = idSet(pauseRows.filter((row) => row.signal === "manual"), (row) => row.task_id);
   // A background auto-pause the card's own session runs keeps the slot its lead would otherwise lose to that pause. The evidence is the pause row itself: applied, automatic, not past its deadline,
   // on a current nonterminal lead or worker link of the same card (never a manager, an inherited reference, a retired lead or a detached or finished link). A background row that is not evidence
   // (a manager's, say) gives no hold of its own and does not take one away. The card keeps the slot only when no other kind of pause is on it: a manual or owner-question pause keeps its ordinary
@@ -356,6 +361,7 @@ export function computeOccupancy(db: Database, projectId: string, facts?: WorkFa
     const evidenceFailed = seen?.evidenceUnverified === true || (facts !== undefined && !seen && (localWork.get(card.id)?.length ?? 0) > 0) || (facts !== undefined && !valid && hinted);
     const maybe = (facts !== undefined || options.hintsUnresolved === true) && (seen === undefined ? hinted : seen.unresolved === true || (!valid && hinted));
     const lead = leads.get(card.id);
+    const leadTurn = Boolean(valid && lead && seen?.running?.has(lead));
     const isPaused = (paused.has(card.id) || Boolean(options.paused?.has(card.id))) && !options.resumed?.has(card.id);
     const evaluate = (isPaused: boolean) => {
       const reasons: SlotReason[] = [];
@@ -367,14 +373,16 @@ export function computeOccupancy(db: Database, projectId: string, facts?: WorkFa
       if (claimed.has(card.id) && (!isPaused || pending.has(card.id))) reasons.push("turn");
       if (isPaused) { if (openPr.has(card.id) && !eventWait.has(card.id)) reasons.push("open_pr"); }
       else if (lead && card.status !== BACKLOG && (!valid || !seen?.inactive.has(lead))) reasons.push("lead");
-      // Owner input as the only thing outstanding releases an idle lead. The interaction signal counts only when the host read was complete.
+      // Owner input as the only thing outstanding releases an idle lead. A lead in a turn keeps the slot: it may be working on a part the question does not block. The interaction signal counts only when the host read was complete.
       const ownerWait = waitingOwner.has(card.id) || Boolean(valid && seen?.complete && seen.interaction && !seen.working);
       // An open delivery is outstanding work beside the owner's input: it keeps the slot.
-      const ownerReleases = ownerWait && !blocked.has(card.id) && !openPr.has(card.id) && !reasons.some((reason) => reason === "reservation" || reason === "delivery" || reason === "work" || reason === "turn");
+      const ownerReleases = ownerWait && !leadTurn && !blocked.has(card.id) && !openPr.has(card.id) && !reasons.some((reason) => reason === "reservation" || reason === "delivery" || reason === "work" || reason === "turn");
       if (ownerReleases) {
         const index = reasons.indexOf("lead");
         if (index >= 0) reasons.splice(index, 1);
       }
+      // The question's own pause does not take the slot from a lead in a turn. A manual pause keeps its effect.
+      if (isPaused && leadTurn && waitingOwner.has(card.id) && !manualPaused.has(card.id) && card.status !== BACKLOG && !reasons.includes("work")) reasons.push("work");
       // The pause alone took the lead's slot: it stays, once, under the existing `work` reason. The hypothetical resumed view drops it (the pauses it would end no longer hold the slot),
       // and a lead that the ordinary rules would not count (unavailable, or released while only the owner is awaited) gives nothing.
       // An origin the host confirms inactive (archived, deleted or gone: valid facts only) is an obsolete episode, not work; another live origin may still keep the hold. Without valid facts the local row stands.

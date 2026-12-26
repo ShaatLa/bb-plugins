@@ -1227,7 +1227,12 @@ export function registerHandlers(
         if (result.ended && !overdue && !messaged) void notifyResumedLead(bb, { taskId, actor, host });
         if (result.ended || result.pending) { publishTasksChanged(bb, taskId, task.projectId); publishCommentsChanged(bb, taskId); }
         if (result.ended) void drainPauseExpiryNotices(bb);
-        return result;
+        const asked = db.prepare<[string]>("SELECT 1 FROM task_pauses WHERE task_id=? AND signal='owner_question' AND applied=1").get(taskId)
+          ? pauseTargets(db, [], [taskId]).owner_question.get(taskId) : undefined;
+        if (!asked) return result;
+        const questions = asked.flatMap(target => target.kind === "question" ? [{ questionId: target.questionId, label: target.label }] : []);
+        const names = questions.map(question => `${question.label} (question ${question.questionId})`).join(", ");
+        return { ...result, waiting: { questions, message: `${task.key} waits for an answer to ${names}; that pause ends when ${questions.length > 1 ? "every question is" : "the question is"} answered or withdrawn, not by resume.` } };
       }
     },
     listPauses: ({ taskId }) => {
