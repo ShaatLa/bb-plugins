@@ -186,7 +186,7 @@ export function SlackSettings({
                   disabled={busy}
                   onClick={() => edit({ add: false, channel: l.channel, project: l.project })}
                 >
-                  <Icon name="slack/unlink" className="size-4" />
+                  <Icon name="Trash2" className="size-4" />
                 </Button>
               </span>
             </div>
@@ -329,6 +329,20 @@ function Settings() {
 }
 
 export default definePluginApp((app) => {
+  // BB renders these inputs outside the plugin slot. Mask only its saved-state placeholder.
+  app.contentScripts.register({
+    id: "saved-token-dots",
+    mount() {
+      const style = document.createElement("style");
+      style.textContent = `
+        [data-testid="plugin-detail-slack"] input[type="password"][placeholder="[set]"]::placeholder {
+          -webkit-text-security: disc;
+        }
+      `;
+      document.head.append(style);
+      return () => style.remove();
+    },
+  });
   app.experimental_icons.register({ name: "slack/mark", component: SlackMark });
   app.slots.settingsSection({ id: "links", component: Settings });
 });

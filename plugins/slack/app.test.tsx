@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { readFileSync } from "node:fs";
 import { cleanup, fireEvent, waitFor } from "@testing-library/react";
-import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
+import { loadPluginApp, mountPluginContentScripts, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { afterEach, expect, it, vi } from "vitest";
 import { rpcContract, type Page } from "./server";
 
@@ -9,7 +9,36 @@ Element.prototype.scrollIntoView ??= () => {};
 const app = await loadPluginApp(() => import("./app"));
 afterEach(cleanup);
 
-it("uses the registered workspace mark and bundled channel and unlink icons", async () => {
+it("masks only saved Slack password placeholders and removes the rule on unload", async () => {
+  const { lifecycle } = await mountPluginContentScripts(app, { pluginId: "slack" });
+  const style = Array.from(document.head.querySelectorAll("style")).find((s) =>
+    s.textContent.includes("plugin-detail-slack"),
+  );
+  try {
+    // jsdom drops this Chromium property from the parsed declaration.
+    expect(style?.textContent).toContain("-webkit-text-security: disc");
+    const rule = style!.sheet!.cssRules[0] as CSSStyleRule;
+    expect(rule.selectorText).toMatch(/::placeholder$/);
+    const host = document.createElement("div");
+    host.innerHTML = `
+      <div data-testid="plugin-detail-slack">
+        <input type="password" placeholder="[set]">
+        <input type="password" placeholder="[not set]">
+        <input type="text" placeholder="[set]">
+      </div>
+      <div data-testid="plugin-detail-other"><input type="password" placeholder="[set]"></div>
+    `;
+    const selector = rule.selectorText.replace(/::placeholder$/, "");
+    const matches = host.querySelectorAll(selector);
+    expect(matches).toHaveLength(1);
+    expect(matches[0]).toBe(host.querySelector("input"));
+  } finally {
+    await lifecycle.dispose();
+  }
+  expect(style!.isConnected).toBe(false);
+});
+
+it("uses the workspace mark, channel icons and the host trash icon for unlinking", async () => {
   const { branding } = JSON.parse(readFileSync("package.json", "utf8")).bb;
   const data: Page = {
     connected: true,
@@ -30,12 +59,12 @@ it("uses the registered workspace mark and bundled channel and unlink icons", as
     { experimental_rpcContract: rpcContract, rpc: { status: () => data, "config.set": save } },
   );
   const button = await screen.findByRole("button", { name: "Unlink requests" });
-  expect(button.querySelector('[data-icon="slack/unlink"]')).toBeTruthy();
+  expect(button.querySelector('[data-icon="Trash2"]')).toBeTruthy();
   expect(screen.getByText("requests").parentElement?.querySelector('[data-icon="Lock"]')).toBeTruthy();
   expect(screen.getByText("feedback").parentElement?.querySelector('[data-icon="slack/channel"]')).toBeTruthy();
   expect(document.querySelector('[data-icon="slack/mark"]')).toBeTruthy();
   expect(app.icons.some(({ name }) => name === "slack/mark")).toBe(true);
-  for (const path of [branding.icon, branding.experimental_icons.channel, branding.experimental_icons.unlink]) {
+  for (const path of [branding.icon, branding.experimental_icons.channel]) {
     expect(readFileSync(path, "utf8")).toContain("<svg");
   }
   fireEvent.click(button);

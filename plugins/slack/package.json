@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-slack",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "type": "module",
   "keywords": [
     "bb-plugin"
@@ -15,8 +15,7 @@
     "branding": {
       "icon": "./assets/icon.svg",
       "experimental_icons": {
-        "channel": "./assets/channel.svg",
-        "unlink": "./assets/unlink.svg"
+        "channel": "./assets/channel.svg"
       }
     },
     "server": "./server.ts",
