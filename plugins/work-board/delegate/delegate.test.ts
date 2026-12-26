@@ -632,7 +632,7 @@ describe("delegation seed prompt", () => {
 
       ## Session role
 
-      After your start is confirmed, check your recorded role with bb work-board preflight TASK-1. For project role guidance use bb work-board show TASK-1 --brief --role-guidance; use show --brief if you need the description.
+      After your start is confirmed, run bb work-board preflight TASK-1 --with-dependencies once: it reports your recorded role, plan state, waits and dependency links. After an attach or a role change, check again with preflight TASK-1. For project role guidance use bb work-board show TASK-1 --brief --role-guidance; use show --brief if you need the description.
 
       ## Attachments
 

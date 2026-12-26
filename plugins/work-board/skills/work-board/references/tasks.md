@@ -4,11 +4,15 @@ Create a card at the end of the project queue without a lead with `bb work-board
 
 ## Work a task
 
-1. Before starting, run `bb work-board dependency list ABC-12 --json` first.
-   Only Done satisfies a predecessor. Report blockers, including canceled or reopened predecessors.
+1. Before starting, run `bb work-board preflight ABC-12 --with-dependencies` once.
+   It lists every dependency link and your stored [role](threads.md#session-roles),
+   plan state and waits. Only Done satisfies a predecessor. Report blockers,
+   including canceled or reopened predecessors.
 
-   Always check your [role](threads.md#session-roles) after a confirmed start with
-   `bb work-board preflight ABC-12` if your brief contains the description; use `bb work-board show ABC-12 --brief --role-guidance` for project role guidance, or `bb work-board show ABC-12 --brief` if you need the description.
+   Run `bb work-board preflight ABC-12` again after an attach or a role change. Use
+   `bb work-board show ABC-12 --brief --role-guidance` for project role guidance, or `bb work-board show ABC-12 --brief` if you need the description.
+   Read decisions (`decision context ABC-12 --json`), the plan (`plan show ABC-12`),
+   history and attachments with their own commands.
    Read the brief before any comments.
 
    For other reads, reuse the same card's answer while it is current.
@@ -193,7 +197,8 @@ line; each renders its own card.
 
 These commands read recorded evidence. They do not discover sessions, refresh GitHub or grant permission to start.
 
-- After the dependency check, `bb work-board preflight EXA-1 --json` reports status, plan state, active exemption, owner wait, pauses and unmet predecessors. It samples up to ten predecessors, unmet first. Use `dependency list` for all links.
+- `bb work-board preflight EXA-1 --with-dependencies --json` is the start check: status, stored role, plan state, active exemption, triage route, owner wait, pauses, the next step, and `dependencies` with every `blockedBy`, `blocks` and `related` link, as `dependency list` returns them. A failed dependency read fails the command.
+- `bb work-board preflight EXA-1 --json` refreshes the same summary without the link lists. It samples up to ten predecessors, unmet first.
 - A missing caller is unknown. A stored assignment (`session.state`, `session.role`) does not establish liveness. `session.inCatalog` concerns new assignments. A lead or planner can retain duties after the role leaves the catalog. A former lead is historical. Each action checks permissions.
 - `bb work-board attention --project EXA --limit 50 --json` scans non-archived cards in manual order, including epics and subtasks. It returns `scanned`, `items` and `nextCursor`. Each item carries the key, status, owner waits, stale flags, unknown evidence, the unmet count and up to ten unmet keys. Check `unknown` even when there are no stale flags. An unread PR can coexist with a known open one.
 - `--limit` counts cards scanned before filtering (1–100, default 50). Continue with the same project and `--cursor` until `nextCursor` is null, even if `items` is empty. Each page reflects its own read time. Restart without a cursor if the list changed. Use `show KEY --brief` for missing card details. Drop `--json` for compact text.

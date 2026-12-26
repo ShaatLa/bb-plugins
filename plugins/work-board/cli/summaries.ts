@@ -35,14 +35,16 @@ export function createSummaries(db: Database, tasks: Tasks, domain: Domain) {
   const dependencies = createDependencyStore(db, tasks);
   const plans = createPlanStore(db, tasks);
 
-  async function preflight(taskId: string, caller?: string | null) {
+  // One builder for `preflight` and its combined form: the link set is read once and both answer from it.
+  async function summarize(taskId: string, caller: string | null | undefined, combined: boolean) {
     const task = tasks.getTask(taskId);
     const project = task && tasks.getProject(task.projectId);
     if (!task || !project) throw new Error("Task or project unavailable. Recheck the task key.");
     const { key, status } = task;
     const session = storedRole(db, tasks, taskId, project.id, caller);
     const done = resolveRoles(project).done;
-    const { blockedBy } = dependencies.list(taskId);
+    const links = dependencies.list(taskId);
+    const { blockedBy } = links;
     const unmet = blockedBy.filter(t => t.status !== done);
     const sample = [...unmet, ...blockedBy.filter(t => t.status === done)].slice(0, SAMPLE)
       .map(t => ({ key: t.key, status: t.status, satisfied: t.status === done }));
@@ -66,13 +68,17 @@ export function createSummaries(db: Database, tasks: Tasks, domain: Domain) {
     if (owner?.waitingOnOwner) reasons.push("owner");
     if (needsPlan) reasons.push("plan");
     const drilldown = `bb work-board dependency list ${key} --json`;
+    // The combined answer already holds the links and the role, so it never sends the reader back for them.
+    const read = combined
+      ? `Read project role guidance with bb work-board show ${key} --brief --role-guidance, or the description with show ${key} --brief`
+      : `Verify your role with bb work-board preflight ${key}; use show ${key} --brief --role-guidance for project guidance or show ${key} --brief for the description`;
     const next = task.archivedAt || isClosed(project, status) ? "No start for an archived or closed card."
       : unknown.length ? "Verify missing information before proceeding."
-      : unmet.length ? `Wait for predecessors. Check with ${drilldown}`
+      : unmet.length ? combined ? "Wait for the waiting predecessors and report them as blockers." : `Wait for predecessors. Check with ${drilldown}`
       : pauses.length || owner?.waitingOnOwner ? `Review waits with bb work-board show ${key} --brief`
       : needsPlan ? `Check planning requirements with bb work-board plan show ${key}`
-      : `Verify your role with bb work-board preflight ${key}; use show ${key} --brief --role-guidance for project guidance or show ${key} --brief for the description`;
-    return {
+      : read;
+    const summary = {
       key, status, session,
       ...(triage ? { triage: triageLine(triage, exempt) } : {}),
       planning: { mode: project.planning ?? "off", state: head?.state ?? null, version: head?.version ?? null, exempt },
@@ -80,6 +86,17 @@ export function createSummaries(db: Database, tasks: Tasks, domain: Domain) {
       pauses: [...new Set(pauses.map(p => p.signal))].slice(0, SAMPLE),
       waitingOnOwner: owner?.waitingOnOwner ?? null, reasons, unknown, next,
     };
+    return { summary, links };
+  }
+
+  async function preflight(taskId: string, caller?: string | null) {
+    return (await summarize(taskId, caller, false)).summary;
+  }
+
+  /** `work_board_context`: the full `dependency list` result and the preflight summary computed from it. */
+  async function context(taskId: string, caller?: string | null) {
+    const { summary: { predecessors: { done, total, unmet }, ...summary }, links } = await summarize(taskId, caller, true);
+    return { ...summary, predecessors: { done, total, unmet }, dependencies: links };
   }
 
   async function attention(projectId: string, limit: number, cursor?: string) {
@@ -118,12 +135,16 @@ export function createSummaries(db: Database, tasks: Tasks, domain: Domain) {
     });
     return { scanned: ids.length, items, nextCursor: page.nextCursor };
   }
-  return { preflight, attention };
+  return { preflight, context, attention };
 }
 
 type Reads = ReturnType<typeof createSummaries>;
 
-export function preflightText(row: Awaited<ReturnType<Reads["preflight"]>>) {
+type Preflight = Awaited<ReturnType<Reads["preflight"]>>;
+type Context = Awaited<ReturnType<Reads["context"]>>;
+type Fields = (readonly [string, unknown])[];
+
+function summaryText(row: Preflight | Context, links: Fields) {
   const { session, planning, predecessors: deps } = row;
   return detail([
     ["Task", `${row.key} (${row.status})`],
@@ -131,11 +152,31 @@ export function preflightText(row: Awaited<ReturnType<Reads["preflight"]>>) {
     ...(row.triage ? [["Triage", row.triage] as const] : []),
     ["Plan", [planning.mode, planning.state && `v${planning.version} ${planning.state}`, planning.exempt && "exempt"].filter(Boolean).join(" ")],
     ["Predecessors", `${deps.unmet}/${deps.total} unmet, Done=${deps.done ?? "unset"}`],
-    ...deps.sample.map(t => ["", `${t.key} (${t.status}) ${t.satisfied ? "satisfied" : "waiting"}`] as const),
-    ...(deps.total > deps.sample.length ? [["All", deps.drilldown] as const] : []),
+    ...links,
     ["Reasons", [...row.reasons, ...row.pauses].join(", ") || "-"],
     ["Unknown", row.unknown.join(", ") || "-"],
     ["Next", row.next],
+  ]);
+}
+
+const predecessorLine = (t: { key: string; status: string }, satisfied: boolean) =>
+  ["", `${t.key} (${t.status}) ${satisfied ? "satisfied" : "waiting"}`] as const;
+
+export function preflightText(row: Preflight) {
+  const deps = row.predecessors;
+  return summaryText(row, [
+    ...deps.sample.map(t => predecessorLine(t, t.satisfied)),
+    ...(deps.total > deps.sample.length ? [["All", deps.drilldown] as const] : []),
+  ]);
+}
+
+export function contextText(row: Context) {
+  const { blockedBy, blocks, related } = row.dependencies;
+  const linked = (tasks: typeof blocks) => tasks.map(t => `${t.key} (${t.status})`).join(", ") || "none";
+  return summaryText(row, [
+    ...blockedBy.map(t => predecessorLine(t, t.status === row.predecessors.done)),
+    ["Blocks", linked(blocks)],
+    ["Related", linked(related)],
   ]);
 }
 

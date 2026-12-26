@@ -7,11 +7,16 @@ description: "Work on or manage records in Work Board, including task keys such 
 
 ## Before starting
 
-Run `bb work-board dependency list KEY --json` first. Only Done clears a dependency. Report blockers, including canceled or reopened predecessors.
+Run `bb work-board preflight KEY --with-dependencies` once (`--json` for scripts). It checks stored facts only: every `blockedBy`, `blocks` and `related` link, card status, your role and attachment, plan state, version and exemption, triage route, owner wait, pauses and the next step. `Unknown` lists what it could not establish. If the command fails, do not treat the card as ready. Only Done clears a dependency. Report blockers, including canceled or reopened predecessors.
 
-After start and before comments, run `bb work-board preflight KEY` to verify your role if your brief contains the description. Use `bb work-board show KEY --brief --role-guidance` for project role guidance; use `bb work-board show KEY --brief` if you need the description.
+It includes no card texts. Read what you need separately:
 
-Otherwise reuse current answers for this card. To refresh status, stored role, plan state or wait flags, use `bb work-board preflight KEY` alone. For the description, Current state, questions or start guidance, go straight to `show KEY --brief`.
+- Description, Current state, questions: `bb work-board show KEY --brief`; project role guidance: `show KEY --brief --role-guidance`.
+- Decisions: `bb work-board decision context KEY --json`.
+- Plan: `bb work-board plan show KEY`.
+- History and attachments: see below.
+
+After an attach or a role change, and to refresh status, plan state or wait flags, use `bb work-board preflight KEY` alone. To recheck only the links, use `bb work-board dependency list KEY --json`. Otherwise reuse current answers for this card.
 
 Scan owner waits, stale status and unmet dependencies with `bb work-board attention --project PREFIX`. Follow cursors across empty pages.
 

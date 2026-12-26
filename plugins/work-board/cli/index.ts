@@ -77,7 +77,7 @@ import {
   TASKS_PAGE_DEFAULT_LIMIT,
   TASKS_PAGE_MAX_LIMIT,
 } from "../shared/pagination";
-import { attentionText, createSummaries, preflightText } from "./summaries";
+import { attentionText, contextText, createSummaries, preflightText } from "./summaries";
 import { activeTriage, triageLine } from "../triage/store";
 import { bytes, commitWatchText, detail, oneLine, table } from "./format";
 import { allocatePrefix } from "./prefix";
@@ -1040,11 +1040,18 @@ export function registerTasksCli(
         "Tasks are addressed by key (ABC-12) or ULID. --project takes a tracker project prefix or id, never a bb project id (proj_...).",
       commands: {
         preflight: cliCommand({
-          summary: "Read stored role, planning and waits before work. Advisory only. Still run dependency list first.",
+          summary: "Read stored role, planning and waits before work; --with-dependencies adds every dependency link. Advisory only.",
           positionals: [KEY_POSITIONAL],
-          options: { json: JSON_OPTION },
+          options: {
+            "with-dependencies": { type: "boolean", description: "Start check in one call: the full dependency list result and the summary computed from it" },
+            json: JSON_OPTION,
+          },
           run: (input, ctx) => guard(async () => {
             const task = await resolveTask(domain, input.positionals["key-or-id"]);
+            if (input.options["with-dependencies"]) {
+              const context = await summaries.context(task.id, ctx.threadId);
+              return input.options.json ? JSON.stringify(context) : contextText(context);
+            }
             const result = await summaries.preflight(task.id, ctx.threadId);
             return input.options.json ? JSON.stringify(result) : preflightText(result);
           }),

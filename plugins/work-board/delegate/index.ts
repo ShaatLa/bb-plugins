@@ -178,7 +178,7 @@ export function buildSeedPrompt(input: SeedPromptInput): string {
       input.task.type === "epic" ? "Tasks in epic" : "Sub-tasks",
       formatSubtasks(input.subtasks),
     ),
-    markdownSection("Session role", `After your start is confirmed, check your recorded role with bb work-board preflight ${input.task.key}. For project role guidance use bb work-board show ${input.task.key} --brief --role-guidance; use show --brief if you need the description.`),
+    markdownSection("Session role", `After your start is confirmed, run bb work-board preflight ${input.task.key} --with-dependencies once: it reports your recorded role, plan state, waits and dependency links. After an attach or a role change, check again with preflight ${input.task.key}. For project role guidance use bb work-board show ${input.task.key} --brief --role-guidance; use show --brief if you need the description.`),
     markdownSection("Attachments", formatAttachments(input.attachments)),
     markdownSection("Recent comments", formatComments(input.recentComments)),
     ...(input.blockedBy?.length ? [markdownSection("Dependency warning", `This task is blocked by unfinished predecessors:\n${input.blockedBy.map(task => `- ${task.key} · ${task.title} (${task.status})`).join("\n")}\nOnly Done satisfies a dependency. Work and status changes are allowed, but respect this ordering and report any blocker. Recheck with bb work-board dependency list ${input.task.key}.`)] : []),

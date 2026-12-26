@@ -51,7 +51,7 @@ Use `list --stale-status` to filter diagnostic warnings before pagination; `list
 
 ## Session roles
 
-After a confirmed start, use `bb work-board preflight KEY` to see your role if your brief already contains the description. Use `bb work-board show KEY --brief --role-guidance` for project role guidance, or `bb work-board show KEY --brief` if you need the description. In `bb work-board threads KEY`, only verified live roleless attachments count as needing a role. Unavailable and unknown sessions are labeled separately.
+After a confirmed start, `bb work-board preflight KEY --with-dependencies` shows your role with the dependency links; after an attach or a role change use `preflight KEY`. Use `bb work-board show KEY --brief --role-guidance` for project role guidance, or `bb work-board show KEY --brief` if you need the description. In `bb work-board threads KEY`, only verified live roleless attachments count as needing a role. Unavailable and unknown sessions are labeled separately.
 
 A session attached to a card can hold one role on it (project roles: `bb work-board config get sessionRoles --project PREFIX`; seeded `lead`, `planner`, `critic`, `designer`, `executor`, `reader`, `qa`, `scout`). `bb work-board show KEY --json` carries `role` (a key or `null`) on each attached session, and `bb work-board threads KEY --role lead --json` returns the sessions holding exactly that role (the lead of a card). The role is an attachment fact: it does not say the session is running, and a removed key stays on the attachments that hold it until it is corrected.
 
