@@ -73,7 +73,8 @@ export function createTierStart(bb: BbPluginApi, policy: (id: string) => { enabl
     const spawning = activity?.spawning(projectId);
     const child = await bb.sdk.threads.spawn({ projectId, title: input.title, prompt: input.brief, environment, providerId: winner.providerId, model: winner.model,
       ...(input.reasoningLevel ? { reasoningLevel: input.reasoningLevel as "low" | "medium" | "high" | "xhigh" } : {}), ...(input.permissionMode ? { permissionMode: input.permissionMode } : {}),
-      executionInputSources: { providerId: "explicit", model: "explicit", ...(input.reasoningLevel ? { reasoningLevel: "explicit" } : {}), ...(input.permissionMode ? { permissionMode: "explicit" } : {}) } });
+      executionInputSources: { providerId: "explicit", model: "explicit", ...(input.reasoningLevel ? { reasoningLevel: "explicit" } : {}), ...(input.permissionMode ? { permissionMode: "explicit" } : {}) } })
+      .catch((error: unknown) => { spawning?.threw(); throw error; });
     spawning?.confirmed();
     return { outcome: "success" as const, threadId: child.id, hostId, ...winner };
   };

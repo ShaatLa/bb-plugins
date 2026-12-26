@@ -66,9 +66,13 @@ surface as `unused_admission` while enforcement is on; an external spawn's first
 dispatch can surface as `external_dispatch`. Both read `unknown` and are never
 confirmed.
 
-History starts at each plugin activation; a spawn that threw keeps its project
-`unknown`. The command takes no lock and grants nothing. `--help` lists every
-`reason`.
+History starts at each plugin activation. The command takes no lock and grants
+nothing. `--help` lists every `reason`.
+
+A spawn that threw keeps its project `unknown` (`open_spawn`) until it is
+cleared. First check that no session was created in the project after
+`oldestOpenSpawnAt`, or that the created one is already running; then run
+`bb agent-spawn-gate activity clear --project proj_example`.
 
 ## Model tiers
 

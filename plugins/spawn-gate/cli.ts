@@ -14,9 +14,10 @@ function oneSelection(flag: string, values?: string[]) {
   return values?.[0];
 }
 
-export function registerGateCli(bb: BbPluginApi, { start, activity, report, configGet, configSet, readInstructions, checkSource, getSource }: {
+export function registerGateCli(bb: BbPluginApi, { start, activity, clearOpenSpawns, report, configGet, configSet, readInstructions, checkSource, getSource }: {
   start: ReturnType<typeof createStart>;
   activity: (projectId: string, windowMs: number) => Promise<ReturnType<LaunchActivity["read"]>>;
+  clearOpenSpawns: (projectId: string, callerThreadId: string | undefined) => Promise<{ projectId: string; cleared: number; spawnedAt: string[] }>;
   report: Awaited<ReturnType<typeof createMetrics>>["report"];
   configGet: (input: unknown) => Promise<unknown>;
   configSet: (input: unknown) => Promise<unknown>;
@@ -25,7 +26,10 @@ export function registerGateCli(bb: BbPluginApi, { start, activity, report, conf
   getSource: RulesSource["get"];
 }) {
   const usage = "bb agent-spawn-gate start [--project <id>] [--parent-thread <id>] [--machine <id-or-name>] [--requires-heavy-lease] [--dry-run] -- <builder args...>";
-  const activityUsage = "bb agent-spawn-gate activity [--project <id>] [--since 5m] [--json]";
+  const activityUsage = [
+    "bb agent-spawn-gate activity [--project <id>] [--since 5m] [--json]",
+    "bb agent-spawn-gate activity clear [--project <id>]",
+  ].join("\n");
   const sessionsUsage = "bb agent-spawn-gate sessions [--project <id>] --card <key> --role <role>";
   const reportUsage = "bb agent-spawn-gate report [--project <id>] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--events] [--json]";
   const instructionsUsage = "bb agent-spawn-gate instructions [--project <id>] [--json]";
@@ -47,8 +51,10 @@ export function registerGateCli(bb: BbPluginApi, { start, activity, report, conf
       activityUsage,
       "Print one JSON object: is a session start queued, running or recently confirmed in the project. --since takes <n>s, <n>m or <n>h and defaults to 5m. Omitted project uses the current one.",
       "state is busy (a start is queued or running, or Spawn Gate's own threads.spawn returned a thread inside the window), unknown or idle. reason names the first cause.",
-      "unknown: history_incomplete (the plugin was activated inside the window), external_dispatch (the gate let a first dispatch proceed, which confirms no session), open_spawn (a spawn threw or has not returned its thread; after a throw it stays open for good), unused_admission (gate enabled and a minted admission is unexpired and unused), observation_failed (activity could not be recorded or read).",
+      "unknown: history_incomplete (the plugin was activated inside the window), external_dispatch (the gate let a first dispatch proceed, which confirms no session), open_spawn (a spawn threw or has not returned its thread; oldestOpenSpawnAt gives the oldest one, and activity clear removes those that no longer run), unused_admission (gate enabled and a minted admission is unexpired and unused), observation_failed (activity could not be recorded or read).",
       "Limits: history starts at each plugin activation. mint alone and a separate external spawn are never confirmed. With the gate off, a spawn outside Spawn Gate's start paths is seen only at its first dispatch. idle describes the moment of the request: it locks, grants and installs nothing.",
+      "activity clear removes the project's open spawns that have thrown or were cut off by a plugin reload, keeps those still running in this activation and prints the number removed and their times.",
+      "Check before clearing: no session was created in the project after oldestOpenSpawnAt, or the created one is already running.",
       "Example: bb agent-spawn-gate activity --project proj_example --since 5m --json",
     ].join("\n"),
     sessions: [sessionsUsage, "List Work Board sessions attached with the exact role. For lead, return the current assignment."].join("\n"),
@@ -71,7 +77,7 @@ export function registerGateCli(bb: BbPluginApi, { start, activity, report, conf
   bb.cli.register({ name: "agent-spawn-gate", summary: "Start children with admission, configure projects, and report gate activity", rendersHelp: true,
     commands: [
       { name: "start", summary: "Refresh the builder, validate its JSON, mint and start", usage },
-      { name: "activity", summary: "Show whether a session start is in progress or recently confirmed", usage: activityUsage },
+      { name: "activity", summary: "Show whether a session start is in progress or recently confirmed, or clear failed spawns", usage: activityUsage },
       { name: "sessions", summary: "Find Work Board card sessions by attachment role", usage: sessionsUsage },
       { name: "report", summary: "Report gate activity over an inclusive UTC date window", usage: reportUsage },
       { name: "instructions", summary: "Read the current launch instructions", usage: instructionsUsage },
@@ -88,6 +94,14 @@ export function registerGateCli(bb: BbPluginApi, { start, activity, report, conf
           const stdout = command && Object.hasOwn(help, command)
             ? help[command as keyof typeof help] : [usage, activityUsage, sessionsUsage, reportUsage, instructionsUsage, checkUsage, sourceUsage, configUsage].join("\n");
           return { exitCode: 0, stdout };
+        }
+        if (argv[0] === "activity" && argv[1] === "clear") {
+          const { values } = parseArgs({ args: argv.slice(2), options: {
+            project: { type: "string", multiple: true }, json: { type: "boolean" },
+          } });
+          const projectId = oneSelection("--project", values.project) ?? ctx.projectId;
+          if (!projectId) throw new Error("Supply --project when no bb project context is available");
+          return { exitCode: 0, stdout: JSON.stringify(await clearOpenSpawns(projectId, ctx.threadId)) };
         }
         if (argv[0] === "activity") {
           const { values } = parseArgs({ args: argv.slice(1), options: {

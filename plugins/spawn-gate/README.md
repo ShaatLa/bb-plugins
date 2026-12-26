@@ -404,11 +404,11 @@ confirmed in a project, without reading report history. `--since` takes `<n>s`,
 - `unknown`: do not treat the project as idle. `history_incomplete`: the plugin
   was activated inside the window. `external_dispatch`: the gate let a first
   dispatch proceed, which the host can still refuse. `open_spawn`: a spawn threw
-  or has not returned its thread. Only that call returning its thread closes it,
-  also after a plugin reload, so after a throw the project stays `unknown` for
-  good. `unused_admission`: the gate is enabled
-  and a minted admission is unexpired and unused. `observation_failed`: activity
-  could not be recorded or read.
+  or has not returned its thread; `oldestOpenSpawnAt` gives the time of the
+  oldest one. It closes when that call returns its thread, also after a plugin
+  reload, or when someone clears it (below). `unused_admission`: the gate is
+  enabled and a minted admission is unexpired and unused. `observation_failed`:
+  activity could not be recorded or read.
 - `idle` (`no_activity`): a complete window with none of the above.
 
 Observation limits: history starts at each plugin activation. `mint` alone
@@ -417,6 +417,18 @@ gate off, a spawn outside Spawn Gate's start paths is seen only at its first
 dispatch. Dry runs, previews, provider selection and refusals before the spawn
 are not starts. `idle` describes the moment of the request: the command locks,
 grants and installs nothing.
+
+A thrown spawn stays open until someone clears it:
+
+```sh
+bb agent-spawn-gate activity clear --project proj_example
+```
+
+Check first that no session was created in the project after
+`oldestOpenSpawnAt`, or that the created one is already running. The command
+removes the project's open spawns that threw or were cut off by a reload, keeps
+those still running in this activation, prints the number removed and their
+times, and logs the calling thread.
 
 ## Activity report
 

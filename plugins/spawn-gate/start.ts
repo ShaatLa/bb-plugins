@@ -706,14 +706,16 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         signal.throwIfAborted();
       }
       let threadId: string;
+      let spawning: ReturnType<LaunchActivity["spawning"]> | undefined;
       try {
         reason = "spawn_error";
-        const spawning = activity?.spawning(request.projectId);
+        spawning = activity?.spawning(request.projectId);
         const thread = await bb.sdk.threads.spawn({ ...build.spawn, projectId: request.projectId, prompt: admission.prompt,
           environment: build.spawn.environment ?? { type: "project-default" }, senderThreadId: request.parentThreadId });
         threadId = thread.id;
         spawning?.confirmed();
       } catch (error) {
+        spawning?.threw();
         if (attemptId && ledger) {
           ledger.markUnknown(attemptId);
           if (reservationId && wireAttemptId) await activeCards.settle({ attemptId: wireAttemptId, reservationId, outcome: "unknown" }, AbortSignal.timeout(10_000)).catch(() => undefined);

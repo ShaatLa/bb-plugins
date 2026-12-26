@@ -477,7 +477,13 @@ Use the configured workflow. Changing gate settings to get a child started chang
     await requireProject(projectId);
     return activity.read(projectId, windowMs, policy(projectId).enabled);
   };
-  registerGateCli(bb, { start, activity: readActivity, report: metrics.report, configGet, configSet, readInstructions, checkSource: ownRules.report, getSource: ownRules.get });
+  const clearOpenSpawns = async (projectId: string, callerThreadId: string | undefined) => {
+    await requireProject(projectId);
+    const spawnedAt = activity.clear(projectId);
+    bb.log.info(`Project ${projectId}: ${spawnedAt.length} open spawn(s) cleared by ${callerThreadId ?? "a caller outside a thread"}`);
+    return { projectId, cleared: spawnedAt.length, spawnedAt };
+  };
+  registerGateCli(bb, { start, activity: readActivity, clearOpenSpawns, report: metrics.report, configGet, configSet, readInstructions, checkSource: ownRules.report, getSource: ownRules.get });
   const briefPreview = createPreview(bb, start, policy, spawnInstructions, ownRules, rolePart);
   bb.rpc.register(rpcContract, {
     async "settings.read"() {

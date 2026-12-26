@@ -286,6 +286,73 @@ it("never reads idle when activity cannot be saved or read, and leaves launches 
   expect(await f.activity(OTHER)).toMatchObject({ state: "unknown", reason: "observation_failed" });
 });
 
+const openSince = (f: Awaited<ReturnType<typeof setup>>) =>
+  new Date((f.db().prepare("SELECT min(at) AS at FROM gate_open_spawns").get() as { at: number }).at).toISOString();
+const clear = async (f: Awaited<ReturnType<typeof setup>>, projectId = PROJECT) => {
+  const result = await f.harness.behavior.runCli(["activity", "clear", "--project", projectId], { threadId: "thr_operator" });
+  expect(result).toMatchObject({ exitCode: 0 });
+  return JSON.parse(result.stdout!);
+};
+
+it("clears a thrown spawn of one project, after which a quiet window reads idle", async () => {
+  const f = await setup();
+  await f.rpc("config.set", { projectId: OTHER, key: "modelTiers.top", value: "codex/model-a" });
+  settle();
+  f.state.hold = true;
+  const cli = expect(f.start()).rejects.toThrow("socket closed");
+  await f.called(1);
+  const thrownAt = openSince(f);
+  f.held[0]!.reject(new Error("socket closed"));
+  await cli;
+  const tier = f.rpc("tiers.start.v1", { projectId: OTHER, tierProjectId: OTHER, tier: "top", title: "Example", brief: "Example task" });
+  const elsewhere = expect(tier).rejects.toThrow("socket closed");
+  await f.called(2);
+  f.held[1]!.reject(new Error("socket closed"));
+  await elsewhere;
+  settle();
+  expect(await f.activity(OTHER)).toMatchObject({ state: "unknown", reason: "open_spawn" });
+  expect(await f.activity()).toMatchObject({ state: "unknown", reason: "open_spawn", oldestOpenSpawnAt: thrownAt });
+
+  expect(await clear(f)).toEqual({ projectId: PROJECT, cleared: 1, spawnedAt: [thrownAt] });
+  expect(f.harness.logEntries.filter(entry => entry.message.includes("open spawn"))).toMatchObject([
+    { level: "info", message: `Project ${PROJECT}: 1 open spawn(s) cleared by thr_operator` }]);
+  const quiet = await f.activity();
+  expect(quiet).toMatchObject({ state: "idle", reason: "no_activity" });
+  expect(quiet).not.toHaveProperty("oldestOpenSpawnAt");
+  expect(await f.activity(OTHER)).toMatchObject({ state: "unknown", reason: "open_spawn" });
+  expect(await clear(f)).toEqual({ projectId: PROJECT, cleared: 0, spawnedAt: [] });
+});
+
+it("keeps a running spawn and clears one cut off by a reload", async () => {
+  const f = await setup();
+  settle();
+  f.state.hold = true;
+  const cutOff = f.start().then(() => "started", () => "failed");
+  await f.called(1);
+  const cutOffAt = openSince(f);
+  await f.reload();
+  settle();
+  const running = f.start();
+  await f.called(2);
+  expect(await clear(f)).toEqual({ projectId: PROJECT, cleared: 1, spawnedAt: [cutOffAt] });
+  expect(f.db().prepare("SELECT count(*) AS n FROM gate_open_spawns").get()).toEqual({ n: 1 });
+  expect(await f.activity()).toMatchObject({ state: "busy", reason: "active" });
+  f.held[1]!.resolve();
+  await running;
+  // A cleared spawn that returns after all is still confirmed.
+  settle();
+  f.held[0]!.resolve();
+  expect(await cutOff).toBe("started");
+  expect(await f.activity()).toMatchObject({ state: "busy", reason: "recent_start" });
+});
+
+it("refuses to clear an unknown project", async () => {
+  const f = await setup();
+  expect(await f.harness.behavior.runCli(["activity", "clear", "--project", "proj_missing"]))
+    .toMatchObject({ exitCode: 1, stderr: expect.stringContaining("Unknown project") });
+  expect(await f.harness.behavior.runCli(["activity", "clear", "--help"])).toMatchObject({ exitCode: 0, stdout: expect.stringContaining("Check before clearing") });
+});
+
 it("refuses an unknown project and a bad window", async () => {
   const f = await setup();
   for (const [args, message] of [
