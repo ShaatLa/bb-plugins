@@ -20,7 +20,7 @@ After an attach or a role change, and to refresh status, plan state or wait flag
 
 Scan owner waits, stale status and unmet dependencies with `bb work-board attention --project PREFIX`. Follow cursors across empty pages.
 
-Fetch files with `bb work-board attachment get ID --out PATH`. Follow omission hints. Prefer text. For history use `bb work-board comment list KEY --preview --limit 20`, then `bb work-board comment show ID`.
+Fetch files with `bb work-board attachment get ID --out PATH`. Follow omission hints. Prefer text. For history use `bb work-board comment list KEY --preview --limit 20`, then `bb work-board comment show ID`; for several known IDs (a report's evidence), one `bb work-board comment batch KEY --id ID1 --id ID2`.
 
 - The responsible worker runs `bb work-board attach KEY` unless already delegated. Follow the start hint and project workflow. Check status IDs in `bb work-board project show PREFIX --json`. A tracker prefix or ID differs from a bb project ID.
 - Read [plans](references/plans.md) before planning or reviewing. When planning is required, enter planning first and wait for approval before implementation. Use `plan submit` with a reviewer. Select the owner only at their request. Use the plan review flow for approvals.

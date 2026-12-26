@@ -44,8 +44,14 @@ Create a card at the end of the project queue without a lead with `bb work-board
    ```sh
    bb work-board comment list ABC-12 --preview --limit 20
    bb work-board comment show <comment-id>
+   bb work-board comment batch ABC-12 --id <comment-id> --id <comment-id>
    bb work-board comment list ABC-12 --after <latestCommentId> --cursor <nextCursor>
    ```
+   Use a preview page to find comments, `comment batch` when you already know
+   several IDs of one card (such as the evidence IDs in a report) and
+   `comment show` for one full record. `batch` returns what `show` returns for
+   each ID, in order; a missing or another card's ID is only marked unavailable.
+   It takes at most 20 IDs.
    Preview shows IDs, time, kind, author, UTF-8 size and 200 collapsed characters;
    `comment show` returns the full comment and attachments. List hides system
    comments by default and reports `hiddenSystem`; include them with repeatable

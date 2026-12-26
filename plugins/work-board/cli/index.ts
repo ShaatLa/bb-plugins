@@ -42,6 +42,8 @@ import {
   getTaskRoleGuidance,
   registerHandlers,
   createPlanReviewFlow,
+  workBoardComments,
+  COMMENT_BATCH_MAX,
   type TasksApiStore,
 } from "../api";
 import {
@@ -62,6 +64,7 @@ import {
   EVIDENCE_KINDS,
   evidenceSchema,
   type Attachment,
+  type DisplayComment,
   type Folder,
   type Label,
   type Project,
@@ -732,6 +735,10 @@ function resolveInvokingThreadId(
     });
   }
   return threadId;
+}
+
+function commentText(comment: DisplayComment, attachments: readonly { id: string; fileName: string; sizeBytes: number }[]): string {
+  return `${detail([["ID", comment.id], ["Task", comment.taskId], ["Time", comment.createdAt], ["Kind", comment.kind], ["Author", comment.authorName], ["Preset", comment.presetName ?? "-"], ["Notified", comment.notifiedCount], ["Thread", comment.threadId ?? "-"], ["Thread title", comment.threadTitle ?? "-"], ["Provider", comment.provider?.name ?? "-"]])}\n\n${comment.body}\n\n${comment.evidence ? `Evidence\n${JSON.stringify(comment.evidence, null, 2)}\n\n` : ""}Attachments\n${table(["ID", "NAME", "SIZE"], attachments.map(a => [a.id, a.fileName, bytes(a.sizeBytes)]), "(none)")}`;
 }
 
 function groupCommand(
@@ -3811,7 +3818,30 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
               const comment = comments.find(comment => comment.id === id)!;
               const { attachments } = await domain.listAttachments({ commentId: id });
               if (input.options.json) return JSON.stringify({ comment, attachments });
-              return `${detail([["ID", comment.id], ["Task", comment.taskId], ["Time", comment.createdAt], ["Kind", comment.kind], ["Author", comment.authorName], ["Preset", comment.presetName ?? "-"], ["Notified", comment.notifiedCount], ["Thread", comment.threadId ?? "-"], ["Thread title", comment.threadTitle ?? "-"], ["Provider", comment.provider?.name ?? "-"]])}\n\n${comment.body}\n\n${comment.evidence ? `Evidence\n${JSON.stringify(comment.evidence, null, 2)}\n\n` : ""}Attachments\n${table(["ID", "NAME", "SIZE"], attachments.map(a => [a.id, a.fileName, bytes(a.sizeBytes)]), "(none)")}`;
+              return commentText(comment, attachments);
+            });
+          },
+        }),
+
+        "comment batch": cliCommand({
+          summary: "Read several full comments of one task by ID",
+          description: `Returns one result per --id in the requested order, with what comment show returns for each. An ID that is missing or belongs to another task is reported as unavailable. At most ${COMMENT_BATCH_MAX} --id values per call, repeats included.`,
+          positionals: [KEY_POSITIONAL],
+          options: {
+            id: { type: "string", repeatable: true, placeholder: "comment-id", description: `Comment ID; repeat for each, at most ${COMMENT_BATCH_MAX}` },
+            json: JSON_OPTION,
+          },
+          run(input) {
+            return guard(async () => {
+              const ids = input.options.id.map(id => id.trim().toUpperCase());
+              if (!ids.length) throw new CliError("missing --id", { code: "missing_required" });
+              if (ids.length > COMMENT_BATCH_MAX) throw new CliError(`at most ${COMMENT_BATCH_MAX} --id values per call, got ${ids.length}`, { code: "invalid_value" });
+              const task = await resolveTask(domain, input.positionals["key-or-id"]);
+              const batch = await workBoardComments(bb, store, task.id, ids);
+              if (input.options.json) return JSON.stringify(batch);
+              return batch.results.map(result => result.available
+                ? commentText(result.comment, result.attachments)
+                : `ID  ${result.id}\nUnavailable: no such comment on ${task.key}`).join("\n\n---\n\n");
             });
           },
         }),

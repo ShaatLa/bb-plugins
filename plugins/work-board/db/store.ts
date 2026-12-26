@@ -2420,6 +2420,19 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
       }));
   }
 
+  /**
+   * The card's comments among `ids`, read by primary key. The unary plus keeps SQLite off the card's index, which would
+   * walk the whole history.
+   */
+  function listCommentsByIds(taskId: string, ids: readonly string[]): Comment[] {
+    return db
+      .prepare<[string, string], CommentRow>(
+        "SELECT * FROM comments WHERE id IN (SELECT value FROM json_each(?)) AND +task_id = ?",
+      )
+      .all(JSON.stringify(ids), taskId)
+      .map(commentFromRow);
+  }
+
   function listCommentsForProject(projectId: string): Comment[] {
     return db
       .prepare<[string], CommentRow>(
@@ -2533,6 +2546,15 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
       `,
       )
       .all(commentId)
+      .map(attachmentFromRow);
+  }
+
+  function listAttachmentsForCommentIds(commentIds: readonly string[]): Attachment[] {
+    return db
+      .prepare<[string], AttachmentRow>(
+        "SELECT * FROM attachments WHERE comment_id IN (SELECT value FROM json_each(?)) ORDER BY created_at, id",
+      )
+      .all(JSON.stringify(commentIds))
       .map(attachmentFromRow);
   }
 
@@ -3057,6 +3079,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     getComment,
     listComments,
     listEvidence,
+    listCommentsByIds,
     listCommentsForProject,
     getLatestAgentComment,
     updateComment,
@@ -3064,6 +3087,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     getAttachment,
     listAttachmentsForTask,
     listAttachmentsForComment,
+    listAttachmentsForCommentIds,
     listAttachmentsForTaskComments,
     listAttachmentsForProject,
     updateAttachment,

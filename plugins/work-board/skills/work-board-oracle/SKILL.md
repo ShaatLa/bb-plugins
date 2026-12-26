@@ -27,7 +27,7 @@ Your project instructions say how to judge. This skill only says where to read.
 | Current plan | `bb work-board plan show KEY` |
 | Plan history | `bb work-board plan log KEY`, then `bb work-board plan show KEY --version N` |
 | Notes on the plan | `bb work-board plan notes KEY --all` |
-| Comments | `bb work-board comment list KEY --preview --limit 20`, then `bb work-board comment show ID` |
+| Comments | `bb work-board comment list KEY --preview --limit 20`, then `bb work-board comment show ID`, or `bb work-board comment batch KEY --id ID1 --id ID2` for several |
 | Earlier answers | `bb work-board question list KEY --json` |
 | Decisions | `bb work-board decision context KEY --json`, `bb work-board decision list KEY --json` |
 | Attachments | `bb work-board attachment list KEY`, then `bb work-board attachment get ID --out PATH` |

@@ -197,6 +197,98 @@ describe("bb work-board CLI", () => {
     await harness.dispose();
   });
 
+  it("reads several comments of one card in one call, matching comment show", async () => {
+    const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+    try {
+      await plugin(bb);
+      const store = createStore(bb);
+      const project = store.tasks.createProject({ name: "Batch", prefix: "BAT", color: "blue" });
+      const task = store.tasks.createTask({ projectId: project.id, title: "Batch" });
+      const other = store.tasks.createTask({ projectId: project.id, title: "Other" });
+      const comment = (taskId: string, body: string) => store.tasks.createComment({ taskId, body, kind: "agent", authorName: "Agent", threadId: "thr_example" });
+      const first = comment(task.id, "first body");
+      comment(task.id, "not requested");
+      const last = store.tasks.createComment({ taskId: task.id, body: "last body", kind: "agent", authorName: "Agent", evidence: { kind: "review", head: "a".repeat(40), verdict: "approve", thread: "thr_example" } });
+      const foreign = comment(other.id, "foreign secret body");
+      const attach = (commentId: string, fileName: string) => store.tasks.createAttachment({ commentId, fileName, mime: "text/plain", sizeBytes: 4, blobPath: fileName, isImage: false });
+      attach(last.id, "a.txt");
+      attach(last.id, "b.txt");
+      attach(foreign.id, "foreign.txt");
+      bb.storage.database().prepare("UPDATE comments SET decision=1 WHERE id=?").run(last.id);
+      bb.storage.database().prepare("INSERT INTO decision_deliveries (comment_id, attempt, payload) VALUES (?, ?, ?)")
+        .run(last.id, "one", JSON.stringify({ outcome: "sent", targetThreadId: "thr_example", reason: null }));
+      const absent = "0".repeat(26);
+      const ids = [last.id, foreign.id, first.id, absent, last.id.toLowerCase()];
+      const batch = async (values: string[], ...rest: string[]) => harness.runCli(["comment", "batch", task.key, ...values.flatMap(id => ["--id", id]), ...rest]);
+
+      const raw = stdout(await batch(ids, "--json"));
+      const { results } = JSON.parse(raw);
+      expect(results.map((result: { id: string; available: boolean }) => [result.id, result.available])).toEqual([
+        [last.id, true], [foreign.id, false], [first.id, true], [absent, false], [last.id, true],
+      ]);
+      expect(results[1]).toEqual({ id: foreign.id, available: false });
+      expect(results[3]).toEqual({ id: absent, available: false });
+      expect(raw).not.toContain("foreign");
+      for (const index of [0, 2, 4]) {
+        const { id, available, ...entry } = results[index];
+        expect(entry).toEqual(JSON.parse(stdout(await harness.runCli(["comment", "show", id, "--json"]))));
+      }
+      expect(results[0]).toMatchObject({ comment: { evidence: { kind: "review" }, decisionDelivery: { outcome: "sent" } }, attachments: [{ fileName: "a.txt" }, { fileName: "b.txt" }] });
+
+      const text = stdout(await batch([first.id, foreign.id]));
+      expect(text).toBe(`${stdout(await harness.runCli(["comment", "show", first.id]))}\n\n---\n\nID  ${foreign.id}\nUnavailable: no such comment on ${task.key}`);
+
+      expect(JSON.parse(stdout(await batch(Array(20).fill(first.id), "--json"))).results).toHaveLength(20);
+      const over = await batch(Array(21).fill(first.id));
+      expect(over.exitCode).toBe(1);
+      expect(over.stderr).toContain("at most 20 --id values per call, got 21");
+      expect((await batch([])).stderr).toContain("missing --id");
+      expect(stdout(await harness.runCli(["comment", "batch", "--help"]))).toContain("At most 20 --id values");
+    } finally {
+      await harness.dispose();
+    }
+  });
+
+  it("reads only the requested comments, with the same queries for any history length", async () => {
+    const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+    try {
+      const db = bb.storage.database();
+      const prepare = db.prepare.bind(db);
+      const queries: { sql: string; rows: unknown[] }[] = [];
+      vi.spyOn(db, "prepare").mockImplementation(((sql: string) => {
+        const statement = prepare(sql);
+        for (const method of ["get", "all"] as const) {
+          const read = statement[method].bind(statement);
+          statement[method] = ((...args: never[]) => {
+            const result = read(...args);
+            queries.push({ sql, rows: Array.isArray(result) ? result : result === undefined ? [] : [result] });
+            return result;
+          }) as never;
+        }
+        return statement;
+      }) as typeof db.prepare);
+      await plugin(bb);
+      const store = createStore(bb);
+      const project = store.tasks.createProject({ name: "Batch", prefix: "BAT", color: "blue" });
+      const counts: number[] = [];
+      for (const size of [10, 500]) {
+        const task = store.tasks.createTask({ projectId: project.id, title: `History ${size}` });
+        const ids = Array.from({ length: size }, () => store.tasks.createComment({ taskId: task.id, body: "x".repeat(2048), kind: "user", authorName: "Owner" }).id);
+        queries.length = 0;
+        stdout(await harness.runCli(["comment", "batch", task.key, "--id", ids[1]!, "--id", ids[7]!, "--id", ids[1]!, "--json"]));
+        expect(queries.flatMap(query => query.rows).filter(row => typeof (row as { body?: unknown }).body === "string").map(row => (row as { id: string }).id).sort()).toEqual([ids[1], ids[7]].sort());
+        // The command's own reads; the plugin's background sweeps run their queries whenever their timers fire.
+        counts.push(queries.filter(query => /\b(comments|attachments|decision_deliveries)\b/.test(query.sql)).length);
+        const read = queries.find(query => query.sql.startsWith("SELECT * FROM comments WHERE id IN"))!;
+        const planned = prepare(`EXPLAIN QUERY PLAN ${read.sql}`).all("[]", task.id) as { detail: string }[];
+        expect(planned.map(step => step.detail).join("\n")).toContain("sqlite_autoindex_comments_1 (id=?)");
+      }
+      expect(counts).toEqual([3, 3]);
+    } finally {
+      await harness.dispose();
+    }
+  });
+
   it("prints the new question ID before warnings and distinguishes a refusal", async () => {
     const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
     try {

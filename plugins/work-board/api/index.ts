@@ -630,6 +630,33 @@ async function resolveCommentThreads(
   return { byThread, complete: threadsComplete && providersComplete };
 }
 
+async function displayComments<T extends StoredComment>(bb: BbPluginApi, comments: readonly T[]) {
+  const { byThread } = await resolveCommentThreads(bb, agentThreadIds(comments));
+  return comments.map((comment) => {
+    const meta = comment.kind === "agent" && comment.threadId !== null ? byThread.get(comment.threadId) : undefined;
+    return { ...comment, threadTitle: meta?.threadTitle ?? null, provider: meta?.provider ?? null, ...(meta ? { threadAvailable: meta.threadAvailable } : {}) };
+  });
+}
+
+export const COMMENT_BATCH_MAX = 20;
+
+/**
+ * Several comments of one card in one read, in the requested order. Each found entry carries what `comment show`
+ * returns; a missing ID and another card's ID give the same unavailable entry.
+ */
+export async function workBoardComments(bb: BbPluginApi, store: TasksApiStore, taskId: string, ids: readonly string[]) {
+  const found = store.tasks.listCommentsByIds(taskId, [...new Set(ids)]);
+  const foundIds = found.map((comment) => comment.id);
+  const attachments = store.tasks.listAttachmentsForCommentIds(foundIds).map(attachmentMetadata);
+  const deliveries = new Map(bb.storage.database()
+    .prepare<[string], { comment_id: string; payload: string }>("SELECT comment_id,payload FROM decision_deliveries WHERE comment_id IN (SELECT value FROM json_each(?))")
+    .all(JSON.stringify(found.filter((comment) => comment.decision).map((comment) => comment.id)))
+    .map((row) => [row.comment_id, JSON.parse(row.payload)]));
+  const comments = await displayComments(bb, found.map((comment) => ({ ...comment, ...(deliveries.has(comment.id) ? { decisionDelivery: deliveries.get(comment.id) } : {}) })));
+  const entries = new Map(comments.map((comment) => [comment.id, { id: comment.id, available: true as const, comment, attachments: attachments.filter((attachment) => attachment.commentId === comment.id) }]));
+  return { results: ids.map((id) => entries.get(id) ?? { id, available: false as const }) };
+}
+
 function commentsRevisionPart(bb: BbPluginApi, taskId: string): string {
   const row = bb.storage
     .database()
@@ -1988,17 +2015,7 @@ export function registerHandlers(
       if (input.resolveMetadata === false) {
         return { comments: comments.map((comment) => ({ ...addDelivery(comment), threadTitle: null, provider: null })), ...revision };
       }
-      const { byThread } = await resolveCommentThreads(bb, agentThreadIds(comments));
-      return {
-        comments: comments.map((comment) => {
-          const meta =
-            comment.kind === "agent" && comment.threadId !== null
-              ? byThread.get(comment.threadId)
-              : undefined;
-          return { ...addDelivery(comment), threadTitle: meta?.threadTitle ?? null, provider: meta?.provider ?? null, ...(meta ? { threadAvailable: meta.threadAvailable } : {}) };
-        }),
-        ...revision,
-      };
+      return { comments: await displayComments(bb, comments.map(addDelivery)), ...revision };
     },
     commentsRevision(input) {
       return { revision: `${commentsRevisionPart(bb, input.taskId)}|${attachmentsRevisionPart(bb, input.taskId)}` };
