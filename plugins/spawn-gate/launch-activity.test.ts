@@ -176,10 +176,13 @@ it.each([false, true])("keeps a spawn held across a reload unknown with the gate
   expect(await f.activity()).toMatchObject({ state: "unknown", reason: "open_spawn", active: 0, lastConfirmedStartAt: null });
   settle(3 * DAY);
   expect(await f.activity()).toMatchObject({ state: "unknown", reason: "open_spawn" });
-  // The disposed activation's database is closed: its late return cannot close the spawn, and the start still succeeds.
+  // The disposed activation's database is closed; its late return is still saved.
   f.held[0]!.resolve();
   expect(await start).toBe("started");
-  expect(await f.activity()).toMatchObject({ state: "unknown", reason: "open_spawn" });
+  expect(await f.activity()).toMatchObject({ state: "busy", reason: "recent_start", lastConfirmedStartAt: new Date().toISOString() });
+  expect(f.db().prepare("SELECT count(*) AS n FROM gate_open_spawns").get()).toEqual({ n: 0 });
+  settle();
+  expect(await f.activity()).toMatchObject({ state: "idle", reason: "no_activity" });
 });
 
 it("confirms a late return in the same activation", async () => {
@@ -224,8 +227,10 @@ it("does not take a child written by the dispatch hook as the end of a card spaw
   await f.reload();
   settle();
   expect(await f.activity()).toMatchObject({ state: "unknown", reason: "open_spawn", lastConfirmedStartAt: null });
-  f.held[0]!.resolve();
+  // A throw after the reload proves nothing either.
+  f.held[0]!.reject(new Error("socket closed"));
   await start;
+  expect(await f.activity()).toMatchObject({ state: "unknown", reason: "open_spawn", lastConfirmedStartAt: null });
 });
 
 it("never confirms a mint, an external spawn, a dispatch, a selection, a dry run or a refusal", async () => {

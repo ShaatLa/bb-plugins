@@ -403,10 +403,10 @@ confirmed in a project, without reading report history. `--since` takes `<n>s`,
   `threads.spawn` returns the thread.
 - `unknown`: do not treat the project as idle. `history_incomplete`: the plugin
   was activated inside the window. `external_dispatch`: the gate let a first
-  dispatch proceed, which the host can still refuse. `open_spawn`: a spawn threw,
-  never returned or was still running when the plugin reloaded. Only that call
-  returning its thread, before any reload, closes it, so such a project can stay
-  `unknown` for good. `unused_admission`: the gate is enabled
+  dispatch proceed, which the host can still refuse. `open_spawn`: a spawn threw
+  or has not returned its thread. Only that call returning its thread closes it,
+  also after a plugin reload, so after a throw the project stays `unknown` for
+  good. `unused_admission`: the gate is enabled
   and a minted admission is unexpired and unused. `observation_failed`: activity
   could not be recorded or read.
 - `idle` (`no_activity`): a complete window with none of the above.

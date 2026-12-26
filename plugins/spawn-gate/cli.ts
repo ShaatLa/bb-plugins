@@ -47,7 +47,7 @@ export function registerGateCli(bb: BbPluginApi, { start, activity, report, conf
       activityUsage,
       "Print one JSON object: is a session start queued, running or recently confirmed in the project. --since takes <n>s, <n>m or <n>h and defaults to 5m. Omitted project uses the current one.",
       "state is busy (a start is queued or running, or Spawn Gate's own threads.spawn returned a thread inside the window), unknown or idle. reason names the first cause.",
-      "unknown: history_incomplete (the plugin was activated inside the window), external_dispatch (the gate let a first dispatch proceed, which confirms no session), open_spawn (a spawn threw, never returned or was running at a reload; it can stay open for good), unused_admission (gate enabled and a minted admission is unexpired and unused), observation_failed (activity could not be recorded or read).",
+      "unknown: history_incomplete (the plugin was activated inside the window), external_dispatch (the gate let a first dispatch proceed, which confirms no session), open_spawn (a spawn threw or has not returned its thread; after a throw it stays open for good), unused_admission (gate enabled and a minted admission is unexpired and unused), observation_failed (activity could not be recorded or read).",
       "Limits: history starts at each plugin activation. mint alone and a separate external spawn are never confirmed. With the gate off, a spawn outside Spawn Gate's start paths is seen only at its first dispatch. idle describes the moment of the request: it locks, grants and installs nothing.",
       "Example: bb agent-spawn-gate activity --project proj_example --since 5m --json",
     ].join("\n"),

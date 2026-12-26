@@ -18,15 +18,22 @@ export function createLaunchActivity(bb: BbPluginApi, db: ReturnType<BbPluginApi
   const readOpen = db.prepare<[string]>("SELECT 1 FROM gate_open_spawns WHERE project = ? LIMIT 1");
   const readAdmission = db.prepare<[string, number]>("SELECT 1 FROM tokens WHERE project = ? AND expires > ? LIMIT 1");
   const open = db.prepare("INSERT INTO gate_open_spawns VALUES (?, ?, ?)");
-  const close = db.prepare("DELETE FROM gate_open_spawns WHERE project = ? AND id = ?");
-  const setConfirmed = db.prepare(`INSERT INTO gate_activity (project, confirmed_at) VALUES (?, ?)
-    ON CONFLICT (project) DO UPDATE SET confirmed_at = excluded.confirmed_at`);
   const setDispatched = db.prepare(`INSERT INTO gate_activity (project, dispatched_at) VALUES (?, ?)
     ON CONFLICT (project) DO UPDATE SET dispatched_at = excluded.dispatched_at`);
-  const confirm = db.transaction((project: string, id: string) => {
-    close.run(project, id);
-    setConfirmed.run(project, Date.now());
-  });
+  const confirmOn = (connection: typeof db, project: string, id: string) => connection.transaction(() => {
+    connection.prepare("DELETE FROM gate_open_spawns WHERE project = ? AND id = ?").run(project, id);
+    connection.prepare(`INSERT INTO gate_activity (project, confirmed_at) VALUES (?, ?)
+      ON CONFLICT (project) DO UPDATE SET confirmed_at = excluded.confirmed_at`).run(project, Date.now());
+  })();
+  // A reload closes this activation's database while a spawn can still be running. Its late return is saved
+  // in the same file through the host's own driver.
+  const confirm = (project: string, id: string) => {
+    if (db.open) return confirmOn(db, project, id);
+    const Database = db.constructor as new (path: string, options: { fileMustExist: boolean }) => typeof db;
+    const late = new Database(db.name, { fileMustExist: true });
+    try { confirmOn(late, project, id); }
+    finally { late.close(); }
+  };
   const projects = new Map<string, Flights>();
   const failedAt = new Map<string, number>();
   const flights = (project: string) => {

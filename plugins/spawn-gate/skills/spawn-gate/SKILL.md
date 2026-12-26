@@ -55,12 +55,20 @@ bb agent-spawn-gate activity --project proj_example --since 5m --json
 ```
 
 Read this, not `report`, to learn whether a session start is in progress or was
-recently confirmed. Only `state: "idle"` means a complete, quiet window.
-`busy` is a queued or running start, or a confirmed one inside the window.
-`unknown` means the outcome or the history is unclear; never treat it as idle.
-History starts at each plugin activation; `mint` and external spawns are never
-confirmed; a spawn that threw keeps its project `unknown`. The command takes no
-lock and grants nothing. `--help` lists every `reason`.
+recently confirmed. `busy` is a queued or running start, or a confirmed one
+inside the window. `unknown` means the outcome or the history is unclear; never
+treat it as idle. `idle` means the gate saw nothing in a complete window.
+
+With enforcement off, a spawn outside Spawn Gate's start paths (CLI `start`,
+RPC `start`, `start.v2`, `tiers.start.v1`) is invisible until its first
+dispatch, so `idle` can be read while such a launch is in progress. A `mint` can
+surface as `unused_admission` while enforcement is on; an external spawn's first
+dispatch can surface as `external_dispatch`. Both read `unknown` and are never
+confirmed.
+
+History starts at each plugin activation; a spawn that threw keeps its project
+`unknown`. The command takes no lock and grants nothing. `--help` lists every
+`reason`.
 
 ## Model tiers
 
