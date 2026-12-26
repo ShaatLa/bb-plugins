@@ -32,14 +32,14 @@ async function fixture() {
     const link = tasks.listTaskThreads(taskId).find(t => t.threadId === worker)!;
     await harness.callRpc("updateTaskThreadRole", { taskId, threadId: worker, role, expected: { role: link.role, historicalLead: !!link.historicalLead } });
   };
-  const catalog = async (thread = worker, project = projectId) => {
+  const catalog = async (thread = worker, project = projectId, review = thread !== "thr_manager") => {
     const ctx = makePluginAgentConfigurationContext();
     ctx.thread.id = thread;
     ctx.project.id = project;
     const { skills, tools } = await harness.resolveAgentConfiguration(ctx);
     expect(skills).toEqual(["work-board"]);
     const registered = harness.registrations.agentTools;
-    expect(tools.map(t => t.name).sort()).toEqual(registered.map(t => t.name).sort());
+    expect(tools.map(t => t.name).sort()).toEqual(registered.map(t => t.name).filter(name => review || name !== "work_board_review").sort());
     // Drop documentation strings only. Keep the create tool's actual description field.
     const constraints = (schema: unknown) => JSON.parse(JSON.stringify(schema, (key, v) =>
       key === "description" && typeof v === "string" ? undefined : v));
@@ -82,7 +82,7 @@ it("retains the complete skill and catalog across assignments, including a provi
     expect(await create(compact, "missing")).toMatchObject({ isError: true });
     expect(await create(compact, "first", ["Check the result"])).toContain("Created EXA-3");
     expect(await create(initial, "second", ["Check the result"])).toContain("Created EXA-4");
-    const lead = await catalog();
+    const lead = await catalog(worker, projectId, false);
     expect(schema(lead, CREATE_FROM_SOURCE_TOOL)).toEqual(schema(initial, CREATE_FROM_SOURCE_TOOL));
     expect(schema(lead, CREATE_FROM_SOURCE_TOOL)).not.toEqual(schema(compact, CREATE_FROM_SOURCE_TOOL));
     await cli("attach", "EXA-2", "--thread", worker);
@@ -101,8 +101,18 @@ it("uses full guidance for retired roles and compact guidance for active planner
     writeCatalog(db, trackerId, DEFAULT_SESSION_ROLES.filter(r => r.key !== "executor"), 0);
     expect(await catalog()).toEqual(full);
     await role("planner");
-    const planner = await catalog();
+    const planner = await catalog(worker, projectId, false);
     expect(planner).not.toEqual(full);
+  } finally { await harness.dispose(); }
+});
+
+it.each([["critic", true], ["review", true], ["executor", true], ["lead", false], ["planner", false]] as const)("lists the review tool for a %s session: %s", async (name, listed) => {
+  const { harness, cli, role, catalog, db, trackerId } = await fixture();
+  try {
+    writeCatalog(db, trackerId, [...DEFAULT_SESSION_ROLES, { key: "review", label: "Review" }], 0);
+    await cli("attach", "EXA-1", "--thread", worker);
+    await role(name);
+    expect((await catalog(worker, projectId, listed)).some(t => t.name === "work_board_review")).toBe(listed);
   } finally { await harness.dispose(); }
 });
 

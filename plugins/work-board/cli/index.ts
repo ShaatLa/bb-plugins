@@ -3921,7 +3921,7 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
             verdict: { type: "string", description: "Review or QA verdict" },
             thread: {
               type: "string",
-              description: "bb thread id for review or QA",
+              description: "bb thread id for review or QA; a review defaults to the calling session",
             },
             lens: { type: "string", description: "Review lens" },
             target: {
@@ -4033,6 +4033,12 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
                 evidenceFields.ownerQuote = input.options["owner-quote"];
               if (!input.options.kind && Object.keys(evidenceFields).length > 0)
                 throw new CliError("Evidence fields require --kind");
+              // Only the calling session: the server's BB_THREAD_ID may name another one.
+              if (input.options.kind === "review" && evidenceFields.thread === undefined) {
+                if (!ctx.threadId)
+                  throw new CliError("No calling session is known; pass --thread thr_… to name the reviewer");
+                evidenceFields.thread = ctx.threadId;
+              }
               const evidence = input.options.kind
                 ? evidenceSchema.parse({
                     kind: input.options.kind,

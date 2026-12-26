@@ -662,6 +662,8 @@ function attachmentsRevisionPart(bb: BbPluginApi, taskId: string): string {
 
 interface CreateCommentInput {
   onDelivery?: (delivery: Awaited<ReturnType<typeof deliverOrdinaryComment>>) => void;
+  /** Called once the comment is stored, before anything that can still throw. */
+  onCommit?: (comment: StoredComment) => void;
   evidence?: Evidence;
   recordedByThread?: string | null;
   taskId: string;
@@ -704,6 +706,7 @@ export async function createComment(
       ...(input.evidence ? { evidence: { ...input.evidence, recordedByThread: input.recordedByThread ?? input.threadId } } : {}),
     }),
   );
+  input.onCommit?.(comment);
 
   publishCommentsChanged(bb, input.taskId);
   if (!input.notify) return comment;

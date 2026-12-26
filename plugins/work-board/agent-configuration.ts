@@ -11,6 +11,7 @@ import { AUTHORIZE_SETTING_TOOL } from "./config/manager-settings";
 import { parameters as changeSetting } from "./config/manager-settings-tool";
 import { isOracleSession } from "./db/oracle-routes";
 import { PLAN_EXEMPTION_AUTHORIZE_TOOL } from "./plan-exemption/service";
+import { REVIEW_TOOL } from "./review/tool";
 import { ORACLE_ANSWER_TOOL } from "./structured/oracle";
 import { isActiveRole, sessionRoleCatalog } from "./session-roles/catalog";
 import { CARD_SESSION_ROLE_TOOL } from "./session-roles/card-tool";
@@ -53,12 +54,14 @@ const leadTools = [
 function selection(profile: Profile) {
   // A session can gain authority before its provider rebuilds this catalog.
   // Always advertise all actions. Only the live handlers decide permissions.
+  // The review tool is the exception: only the full and worker profiles list it. Its handler checks the reviewer role.
   const full = profile === "full";
   return [
     CARD_SESSION_ROLE_TOOL, PLAN_EXEMPTION_AUTHORIZE_TOOL, "work_board_report_plan_defect",
     "work_board_claim_manager", "work_board_authorize_dod", "work_board_authorize_decision", "work_board_sync_project", ORACLE_ANSWER_TOOL,
     ...managerTools.map(tool => full || profile === "manager" ? tool.name : tool),
     ...leadTools.map(tool => full || profile === "lead" ? tool.name : tool),
+    ...(full || profile === "worker" ? [REVIEW_TOOL] : []),
   ];
 }
 

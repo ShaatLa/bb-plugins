@@ -36,6 +36,11 @@ For a decision that changes or constrains work, the project manager prepares a o
 
 If blocked, record why and what would unblock you. A child reports blockers to the configured recipients with `report --kind blocker`. When handing off, include the next step and handoff path, keep status accurate and run `bb work-board detach KEY` if responsibility ends. At completion use the project's review status while review remains. Move to Done only when all criteria are met. Completed links stay as history.
 
+## Record a review verdict
+
+Your own, as the card's `review` or `critic` session: `work_board_review {key, head, verdict, body}`, or `bb work-board comment KEY --kind review --head SHA --verdict approve --body-file PATH` without `--thread`.
+For another reviewer use the CLI with `--thread thr_…`.
+
 ## Ask the owner on the task
 
 Stay attached and explain the need in Current state. Read [questions](references/questions.md) first. Use this flow for task decisions and checks instead of chat. Use `bb work-board question add KEY --kind decision` for a choice or `--kind check` for validation. Ask one thing in one or two short sentences. Put each action in its own `--step`. Use at most one link to the product or design server. Use links for acceptance, put evidence in comments, and never send screenshots or image pairs for approval.
