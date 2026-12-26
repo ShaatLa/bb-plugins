@@ -1,10 +1,15 @@
 // @vitest-environment jsdom
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Editor } from "@tiptap/core";
 import { toast } from "sonner";
 import { POINTER_COARSE_QUERY } from "@/components/ui/hooks/use-pointer-coarse";
-import { createEditorExtensions } from "./extensions.js";
+import {
+  createEditorExtensions,
+  type MentionSuggestionHandle,
+} from "./extensions.js";
 import { TasksEditor } from "./tasks-editor.js";
 
 afterEach(cleanup);
@@ -768,5 +773,44 @@ describe("TasksEditor deferChange", () => {
     await screen.findByText("b");
     expect(first).toHaveBeenCalledWith(expect.stringContaining("x"));
     expect(second).not.toHaveBeenCalled();
+  });
+});
+
+// Kept apart from the test so that no variable of the test holds the editor.
+function openAndCloseEditor() {
+  const mentionHandle: MentionSuggestionHandle = {
+    getItems: async () => [],
+    onChange: () => {},
+    onExit: () => {},
+    onKeyDown: () => false,
+  };
+  const onTaskKeys = () => {};
+  const placeholder = () => "Write";
+  const editor = new Editor({
+    extensions: createEditorExtensions({
+      mentionHandle,
+      onTaskKeys,
+      placeholder,
+    }),
+    content: "See TSK-1",
+  });
+  editor.destroy();
+  return Object.entries({ editor, mentionHandle, onTaskKeys, placeholder }).map(
+    ([name, value]) => [name, new WeakRef<object>(value)] as const,
+  );
+}
+
+describe("editor memory", () => {
+  // The extension templates live as long as the plugin code, so anything they reference stays in the window.
+  it("keeps no reference to a closed editor or its handlers", async () => {
+    setFlagsFromString("--expose-gc");
+    const collectGarbage = runInNewContext("gc") as () => void;
+    const refs = openAndCloseEditor();
+    // Short timers of tiptap and ProseMirror hold a destroyed editor until they fire.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    collectGarbage();
+    expect(
+      refs.filter(([, ref]) => ref.deref()).map(([name]) => name),
+    ).toEqual([]);
   });
 });

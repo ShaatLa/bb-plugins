@@ -363,6 +363,17 @@ const MentionSuggestion = Extension.create<{
   },
 });
 
+// `configure` leaves the new instance in the shared template's `child`, which tiptap never reads. Options bound to one
+// editor would then keep it, and the card around it, in memory until the window reloads.
+function configureForEditor<Options, Storage>(
+  template: Extension<Options, Storage>,
+  options: Partial<Options>,
+): Extension<Options, Storage> {
+  const configured = template.configure(options);
+  template.child = null;
+  return configured;
+}
+
 export function createEditorExtensions(options?: {
   placeholder?: () => string;
   mentionHandle?: MentionSuggestionHandle;
@@ -383,11 +394,11 @@ export function createEditorExtensions(options?: {
     TaskMention,
     ThreadMention,
     TrailingParagraph,
-    ...(options?.onTaskKeys ? [TaskKeyLinks.configure({ onKeys: options.onTaskKeys })] : []),
-    MentionSuggestion.configure({
+    ...(options?.onTaskKeys ? [configureForEditor(TaskKeyLinks, { onKeys: options.onTaskKeys })] : []),
+    configureForEditor(MentionSuggestion, {
       handle: options?.mentionHandle ?? null,
     }),
-    Placeholder.configure({
+    configureForEditor(Placeholder, {
       placeholder: () => options?.placeholder?.() ?? "",
     }),
     Markdown.configure({
