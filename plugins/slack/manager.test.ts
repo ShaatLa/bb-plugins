@@ -1,6 +1,8 @@
-import { expect, it } from "vitest";
+import { expect, it, vi, onTestFinished } from "vitest";
+import { Board } from "./board";
 import { fixture, identity, message } from "./fixture";
-import type { Job } from "./store";
+import { registerManager } from "./manager";
+import { Store, type Job } from "./store";
 
 it("keeps context private, accepts an explicit answer once and promotes a later request once", async () => {
   const f = fixture();
@@ -31,6 +33,9 @@ it("keeps context private, accepts an explicit answer once and promotes a later 
   for (const ts of ["12.001", "13.001"])
     f.store.ingest(f.link, { ...message("Заведите задачу на экспорт", ts), thread_ts: job.root }, identity.bot);
   await f.drain();
+  expect(f.store.all("SELECT * FROM cards")).toHaveLength(0);
+  await f.selectTask();
+  await f.drain();
   expect(f.store.all("SELECT * FROM cards")).toHaveLength(1);
   expect(f.rpc.mock.calls.filter(([r]) => r.method === "createTask")).toHaveLength(1);
 });
@@ -47,7 +52,7 @@ it.each(["before fetch", "before delivery"])(
     f.state.manager = "thr_new";
     await f.tool(job.id, undefined, "thr_manager");
     await f.drain();
-    expect(f.store.job(job.id)?.state).toBe("failed");
+    expect(f.store.job(job.id)?.state).toBe(stage === "before fetch" ? "rerouted" : "failed");
     expect(JSON.stringify(f.call.mock.calls)).not.toContain("old answer");
     f.store.ingest(f.link, { ...message("А в PDF можно?", "12.0"), thread_ts: job.root }, identity.bot);
     await f.drain();
@@ -61,7 +66,7 @@ it.each(["completed", "archived", "deleted", "failed", "cancelled", "timeout", "
   async (outcome) => {
     const f = fixture();
     if (outcome === "missing") f.state.manager = "";
-    const job = await f.question();
+    const job = await f.question("<@UBOT> Где скачать отчёт?");
     if (outcome === "timeout") {
       f.store.run("UPDATE jobs SET deadline=0");
       await f.dispatch();
@@ -82,13 +87,19 @@ it.each(["completed", "archived", "deleted", "failed", "cancelled", "timeout", "
         error: "internal",
       } as never);
     }
-    expect(f.store.job(job.id)?.state).toBe("failed");
+    expect(f.store.job(job.id)?.state).toBe(outcome === "cancelled" ? "cancelled" : "failed");
     f.store.fail(job.id);
     await f.tool(job.id, "too late");
     f.store.ingest(f.link, { ...message("Создайте задачу на экспорт", "15.0"), thread_ts: job.root }, identity.bot);
+    f.state.manager = "thr_manager";
+    await f.selectTask();
     await f.drain();
     expect(f.store.card(f.link.id, job.root)).toBeDefined();
-    expect(f.call.mock.calls.filter(([, a]) => String(a?.text).includes("не может ответить"))).toHaveLength(1);
+    const notice =
+      outcome === "cancelled"
+        ? "Не успел ответить до отмены запроса. Если вопрос ещё актуален, задай его снова."
+        : "Сейчас не могу ответить. Попробуй ещё раз чуть позже.";
+    expect(f.call.mock.calls.filter(([, a]) => a?.text === notice)).toHaveLength(1);
   },
 );
 
@@ -114,7 +125,9 @@ it("advertises a plain object tool and enforces action-specific fields", async (
   });
   const { id } = await f.question();
   const ctx = { threadId: f.state.manager, projectId: "proj_example" };
-  expect(await f.harness.callAgentTool("slack_answer", { action: "fetch", id, text: "invalid" }, ctx)).toContain("Omit");
+  expect(await f.harness.callAgentTool("slack_answer", { action: "fetch", id, text: "invalid" }, ctx)).toContain(
+    "Omit",
+  );
   await f.tool(id);
   expect(await f.harness.callAgentTool("slack_answer", { action: "answer", id }, ctx)).toContain("requires");
   expect(f.store.job(id)?.state).toBe("read");
@@ -131,4 +144,137 @@ it("closes a pending reply if its manager disappears before delivery", async () 
   await f.drain();
   expect(f.store.job(id)?.state).toBe("failed");
   expect(JSON.stringify(f.call.mock.calls)).not.toContain("old answer");
+});
+
+it("batches only at first fetch, isolates threads and leaves overflow for another turn", async () => {
+  const f = fixture();
+  const first = await f.question("first topic");
+  for (let i = 0; i < 8; i++) f.store.ingest(f.link, message("item " + i, "12.0000" + i), identity.bot);
+  await f.drain();
+  const batch = JSON.parse(String(await f.tool(first.id))).untrustedMessages;
+  expect(batch).toHaveLength(8);
+  expect(batch[1].discussion).toBe("");
+  expect(batch[1].thread).not.toBe(first.root);
+  await f.decide(batch[1].id, "skip");
+  expect(JSON.parse(String(await f.tool(first.id))).untrustedMessages).toHaveLength(7);
+  for (const item of batch) await f.decide(item.id, "skip");
+  await f.harness.emitThreadEvent("experimental_thread.settled", {
+    outcome: "completed",
+    thread: f.thread(),
+    lastAssistantText: "private",
+  });
+  await f.drain();
+  expect(f.call).not.toHaveBeenCalled();
+  await f.dispatch();
+  expect(f.send).toHaveBeenCalledTimes(2);
+  const next = f.store.one<Job>("SELECT * FROM jobs WHERE state='sent'")!;
+  expect(await f.tool(next.id)).toContain("item 7");
+  expect(f.store.all("SELECT * FROM jobs WHERE state='skipped'")).toHaveLength(8);
+});
+
+it("resumes a busy manager's queue after restart and gives the delivered batch its own deadline", async () => {
+  const f = fixture();
+  const entry = { id: "receipt", threadId: f.state.manager, originPluginId: "slack", content: [] };
+  f.harness.sdk.stub("threads.send", async () => ({ ok: true, delivery: "queued", queuedMessage: entry }) as never);
+  const job = await f.question();
+  expect(job.entry).toBe("receipt");
+  f.store.ingest(f.link, { ...message("second", "12.0"), thread_ts: job.root }, identity.bot);
+  await f.drain();
+  f.store.run("UPDATE jobs SET deadline=0");
+  let reopened!: Store, dispatch!: () => Promise<void>;
+  const { harness } = await f.harness.lifecycle.reload((bb) => {
+    reopened = new Store(bb);
+    dispatch = registerManager(bb, reopened, new Board(bb), () => {});
+  });
+  onTestFinished(() => harness.lifecycle.dispose());
+  harness.sdk.stub("threads.queuedMessages.list", async () => [entry] as never);
+  harness.sdk.stub("plugins.callRpc", f.rpc);
+  harness.sdk.stub("threads.get", async () => f.thread());
+  await dispatch();
+  expect(reopened.job(job.id)?.state).toBe("queued");
+  await harness.emitThreadEvent("message.dispatched", { entry } as never);
+  expect(reopened.job(job.id)?.state).toBe("sent");
+  expect(reopened.job(job.id)?.deadline).toBeGreaterThan(Date.now() + 590000);
+  const batch = JSON.parse(
+    String(
+      await harness.callAgentTool(
+        "slack_answer",
+        { action: "fetch", id: job.id },
+        { threadId: f.state.manager, projectId: "proj_example" },
+      ),
+    ),
+  ).untrustedMessages;
+  expect(batch).toHaveLength(2);
+  expect(batch[1].discussion).toContain("Где скачать");
+  expect(f.call).not.toHaveBeenCalled();
+});
+
+it("revokes a stale queue receipt on manager rotation and ignores late cancellation", async () => {
+  const f = fixture();
+  const remove = vi.fn(async () => ({}) as never);
+  f.harness.sdk.stub("threads.queuedMessages.delete", remove);
+  const job = await f.question();
+  f.store.run("UPDATE jobs SET state='queued',started=0,entry='old'");
+  f.state.manager = "thr_new";
+  await f.dispatch();
+  expect(remove).toHaveBeenCalledWith({ threadId: "thr_manager", queuedMessageId: "old" });
+  await f.harness.emitThreadEvent("experimental_thread.settled", {
+    outcome: "cancelled",
+    thread: f.thread("thr_manager"),
+    entry: { id: "old", originPluginId: "slack" } as never,
+  });
+  const next = f.store.one<Job>("SELECT * FROM jobs WHERE state='sent'")!;
+  expect(next.manager).toBe("thr_new");
+  expect(await f.tool(next.id)).toContain("Где скачать");
+  expect(await f.tool(job.id, "late", "thr_manager")).toContain("closed");
+  expect(f.call).not.toHaveBeenCalled();
+});
+
+it("reroutes only undecided items of a partially handled batch and preserves their source", async () => {
+  const f = fixture(),
+    first = await f.question("first");
+  for (const i of [1, 2]) f.store.ingest(f.link, message("other " + i, "12.0" + i), identity.bot);
+  await f.drain();
+  const batch = JSON.parse(String(await f.tool(first.id))).untrustedMessages;
+  await f.decide(batch[1].id, "skip");
+  f.state.manager = "thr_new";
+  await f.dispatch();
+  const next = f.store.one<Job>("SELECT * FROM jobs WHERE state='sent'")!;
+  const items = JSON.parse(String(await f.tool(next.id))).untrustedMessages;
+  expect(items.map((item: { text: string }) => item.text).sort()).toEqual(["first", "other 2"]);
+  expect(f.store.job(batch[1].id)?.state).toBe("skipped");
+  expect(f.store.job(first.id)).toMatchObject({ state: "rerouted", started: 1 });
+  await f.tool(items[0].id, "public");
+  await f.drain();
+  expect(f.call).toHaveBeenCalledWith("chat.postMessage", expect.objectContaining({ thread_ts: items[0].thread }));
+});
+
+it("keeps work on temporary lookup and send failure, and stays quiet on unrelated chat timeouts", async () => {
+  const f = fixture();
+  vi.spyOn(f.intake.board, "manager").mockRejectedValueOnce(new Error("offline"));
+  const job = await f.question("chat");
+  expect(job.state).toBe("waiting");
+  f.send.mockRejectedValueOnce(new Error("timeout"));
+  await f.dispatch();
+  expect(f.store.job(job.id)).toMatchObject({ state: "waiting", manager: null });
+  await f.dispatch();
+  expect(f.store.job(job.id)?.state).toBe("sent");
+  f.store.run("UPDATE jobs SET deadline=0");
+  await f.dispatch();
+  await f.drain();
+  expect(f.store.job(job.id)?.state).toBe("failed");
+  expect(f.call).not.toHaveBeenCalled();
+});
+
+it("does not claim a sent answer when delivery cannot verify the manager yet", async () => {
+  const f = fixture(),
+    job = await f.question();
+  await f.tool(job.id);
+  await f.tool(job.id, "public");
+  vi.spyOn(f.intake.board, "manager").mockRejectedValueOnce(new Error("offline"));
+  await f.drain();
+  expect(f.call).not.toHaveBeenCalled();
+  expect(f.store.job(job.id)?.state).toBe("posting");
+  await f.drain();
+  expect(f.call).toHaveBeenCalledOnce();
 });

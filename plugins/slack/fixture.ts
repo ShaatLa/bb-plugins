@@ -2,6 +2,7 @@ import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/tes
 import { onTestFinished, vi } from "vitest";
 import { Board } from "./board";
 import { Intake } from "./intake";
+import { interact } from "./actions";
 import { registerManager } from "./manager";
 import { Slack } from "./slack";
 import { Store, type Job } from "./store";
@@ -14,7 +15,13 @@ export const project = {
   linkedBbProjectId: "proj_example",
   workflowPolicy: { doneStatus: "delivered" },
 };
-export const message = (text: string, ts = "11.000001") => ({ type: "message", text, user: "UONE", ts, channel: "CONE" });
+export const message = (text: string, ts = "11.000001") => ({
+  type: "message",
+  text,
+  user: "UONE",
+  ts,
+  channel: "CONE",
+});
 export function fixture() {
   const { bb, harness } = createFakePluginHost({ pluginId: "slack" });
   onTestFinished(() => harness.lifecycle.dispose());
@@ -24,14 +31,17 @@ export function fixture() {
   const api = new Slack("", "", new AbortController().signal);
   const call = vi
     .spyOn(api, "call")
-    .mockImplementation(async (m) => (m === "chat.getPermalink" ? { permalink: "https://example.com/p1" } : { ok: true }));
+    .mockImplementation(async (m) =>
+      m === "chat.getPermalink" ? { permalink: "https://example.com/p1" } : { ok: true },
+    );
   const board = new Board(bb);
   const task = { projectId: project.id, id: "card", key: "EXA-1", status: "incoming" };
   const state = { manager: "thr_manager", dod: "off", task, failCreate: false };
   const thread = (id = state.manager) => makeThreadResponse({ id, projectId: project.linkedBbProjectId });
   const rpc = vi.fn(async ({ method, input }: { method: string; input: any }) => {
     if (method === "listProjects") return { projects: [project] };
-    if (method === "config.get") return { projectId: project.id, values: { manager: state.manager, dodEnabled: state.dod } };
+    if (method === "config.get")
+      return { projectId: project.id, values: { manager: state.manager, dodEnabled: state.dod } };
     if (method === "getTask") return { task };
     if (method === "createTask") {
       if (state.failCreate) throw new Error("timeout");
@@ -48,8 +58,8 @@ export function fixture() {
   const intake = new Intake(store, board, api, identity);
   const error = vi.fn();
   const drain = () => intake.drain(error);
-  const question = async () => {
-    store.ingest(link, message("Где скачать отчёт?"), identity.bot);
+  const question = async (text = "Где скачать отчёт?") => {
+    store.ingest(link, message(text), identity.bot);
     await drain();
     await dispatch();
     return store.all<Job>("SELECT * FROM jobs")[0];
@@ -59,6 +69,36 @@ export function fixture() {
       threadId,
       projectId: project.linkedBbProjectId,
     });
+  const decide = (id: string, action: "offer" | "skip") =>
+    harness.callAgentTool(
+      "slack_answer",
+      { action, id },
+      { threadId: state.manager, projectId: project.linkedBbProjectId },
+    );
+  const selectTask = async () => {
+    await drain();
+    await dispatch();
+    const job = store.one<Job>("SELECT * FROM jobs WHERE state='sent'")!;
+    await tool(job.id);
+    await decide(job.id, "offer");
+    await drain();
+    interact(
+      api,
+      store,
+      identity.team,
+      {
+        type: "block_actions",
+        team: { id: identity.team },
+        user: { id: "UONE" },
+        channel: { id: link.channel },
+        message: { thread_ts: job.root },
+        trigger_id: "example",
+        actions: [{ action_id: "task", value: job.id }],
+      },
+      error,
+    );
+    return job;
+  };
   return {
     store,
     link,
@@ -77,5 +117,7 @@ export function fixture() {
     drain,
     question,
     tool,
+    decide,
+    selectTask,
   };
 }
