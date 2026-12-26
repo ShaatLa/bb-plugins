@@ -42,7 +42,7 @@ export function windowFor(events: Event[], id: string) {
 
 export async function capture(bb: BbPluginApi, store: Store, threadId: string) {
   const pending = store.all<Job>(
-    "SELECT * FROM jobs WHERE manager=? AND start IS NULL ORDER BY rowid DESC LIMIT 50",
+    "SELECT * FROM jobs WHERE manager=? AND leader IS NULL AND started=1 AND start IS NULL ORDER BY rowid DESC LIMIT 50",
     threadId,
   );
   if (!pending.length) return;
@@ -69,7 +69,7 @@ const resultSchema = z.object({
 });
 
 export async function costs(bb: BbPluginApi, store: Store, project?: string) {
-  const jobs = store.all<Job>("SELECT * FROM jobs ORDER BY manager,start");
+  const jobs = store.all<Job>("SELECT * FROM jobs WHERE leader IS NULL AND started=1 ORDER BY manager,start");
   const mixed = new Set<string>();
   let last: Job | undefined;
   for (const job of jobs) {
@@ -83,16 +83,21 @@ export async function costs(bb: BbPluginApi, store: Store, project?: string) {
     last = job;
   }
   const rows = jobs.filter((j) => !project || j.project === project);
-  let answered = 0,
-    failed = 0,
-    measured = 0,
+  const items = store
+    .all<Job>("SELECT * FROM jobs WHERE state!='rerouted'")
+    .filter((j) => !project || j.project === project);
+  const count = (state: Job["state"]) => items.filter((item) => item.state === state).length;
+  const answered = count("answered"),
+    skipped = count("skipped"),
+    offered = count("offered"),
+    cancelled = count("cancelled");
+  const failed = count("failed") + cancelled;
+  let measured = 0,
     usd = 0,
     tokens = 0,
     combined = 0;
   let available = true;
   for (const job of rows) {
-    if (job.state === "answered") answered++;
-    if (job.state === "failed") failed++;
     if (mixed.has(job.id)) {
       combined++;
       continue;
@@ -119,10 +124,15 @@ export async function costs(bb: BbPluginApi, store: Store, project?: string) {
     }
   }
   return {
-    questions: rows.length,
+    questions: items.length,
+    messages: items.length,
+    turns: rows.length,
     answered,
+    offered,
+    skipped,
+    cancelled,
     failed,
-    pending: rows.length - answered - failed,
+    pending: items.length - answered - offered - skipped - failed,
     measured,
     mixed: combined,
     unknown: rows.length - measured - combined,

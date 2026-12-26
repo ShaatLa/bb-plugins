@@ -1,27 +1,25 @@
 import { expect, it } from "vitest";
 import { fixture, identity, message } from "./fixture";
-import { intent } from "./routing";
 import { receive } from "./socket";
 import { interact } from "./actions";
 import { recover } from "./slack";
 import type { Row } from "./store";
 
-it.each([
-  ["Подскажите, где скачать отчёт?", "question"],
-  ["А в Excel можно?", "question"],
-  ["Тогда заведите, пожалуйста, задачу на выгрузку отчётов в XLSX.", "task"],
-  ["Исправьте, пожалуйста, экспорт отчёта.", "task"],
-  ["Илья, ты уже отправил отчёт?", "ignore"],
-  ["Было бы здорово получать эти отчёты в Excel…", "clarify"],
-  ["Нашла, спасибо!", "ignore"],
-  ["<@UOTHER> did you get it?", "ignore"],
-  ["Thanks!", "ignore"],
-  ["Could you fix this?", "task"],
-  ["Can I export?", "question"],
-  ["Please open an issue for this", "task"],
-  ["Don't create a task", "ignore"],
-  ["Does this work?", "question"],
-])("routes %s", (text, want) => expect(intent(text, true, "UBOT")).toBe(want));
+it("sends all human text to the manager without assigning meaning in the plugin", async () => {
+  const f = fixture();
+  const texts = ["Спасибо!", "Где отчёт?", "Проверь выгрузку", "Sam, please review this", "👍", "Can you help"];
+  texts.forEach((text, i) => f.store.ingest(f.link, message(text, "11.00" + i), identity.bot));
+  for (const text of ["token=example", "password: secret", "xapp-123456789012345"])
+    f.store.ingest(f.link, message(text, "12.0001"), identity.bot);
+  await f.drain();
+  await f.dispatch();
+  expect(f.send).toHaveBeenCalledOnce();
+  const first = f.store.one<Row>("SELECT * FROM inbox ORDER BY ts")!;
+  const payload = JSON.parse(String(await f.tool(first.id)));
+  expect(payload.untrustedMessages.map((i: Row) => i.text)).toEqual(texts);
+  expect(f.call).not.toHaveBeenCalled();
+  expect(f.store.all("SELECT * FROM cards")).toHaveLength(0);
+});
 
 it("acks duplicates, ignores unrelated sources, preserves a stable create key and retries delivery independently", async () => {
   const f = fixture(),
@@ -44,6 +42,8 @@ it("acks duplicates, ignores unrelated sources, preserves a stable create key an
   expect(f.store.all("SELECT * FROM inbox")).toHaveLength(0);
   expect(JSON.parse(post()!).envelope_id).toBe("env");
   post();
+  await f.selectTask();
+  f.call.mockClear();
   f.state.failCreate = true;
   await f.drain();
   f.state.failCreate = false;
@@ -86,6 +86,7 @@ it("discovers an old thread on a later page, retries an interrupted gap, and ded
   expect(f.call.mock.calls[2][1]).not.toHaveProperty("oldest");
   expect(f.store.all("SELECT * FROM inbox")).toHaveLength(1);
   f.store.ingest(f.link, reply, identity.bot);
+  await f.selectTask();
   await f.drain();
   expect(f.store.card(f.link.id, old.ts)).toBeDefined();
   expect(f.store.current(f.link.id)?.covered).toBe(12);
@@ -97,7 +98,12 @@ it("requires the author, channel, thread and pending result before creating once
   const m = message("Было бы хорошо добавить PDF");
   f.store.ingest(f.link, m, identity.bot);
   await f.drain();
+  await f.dispatch();
   const row = f.store.all<Row>("SELECT * FROM inbox")[0];
+  await f.tool(row.id);
+  await f.decide(row.id, "offer");
+  await f.drain();
+  expect(f.store.card(f.link.id, m.ts)).toBeUndefined();
   const base = { team: { id: identity.team }, user: { id: "UONE" } };
   const act = (body: object) => interact(f.api, f.store, identity.team, body, f.error);
   const button = {
@@ -111,7 +117,8 @@ it("requires the author, channel, thread and pending result before creating once
   act({ ...button, user: { id: "UOTHER" } });
   act({ ...button, channel: { id: "COTHER" } });
   act({ ...button, message: { thread_ts: "0.000001" } });
-  expect(f.store.row(row.id)?.state).toBe("choice");
+  act({ ...button, actions: [{ action_id: "question", value: row.id }] });
+  expect(f.store.row(row.id)?.state).toBe("offer");
   act(button);
   await f.drain();
   expect(f.store.row(row.id)?.state).toBe("result");
@@ -134,6 +141,7 @@ it("requires the author, channel, thread and pending result before creating once
 it("never delivers a job after changing its target", async () => {
   const f = fixture();
   f.store.ingest(f.link, message("Fix this"), identity.bot);
+  await f.selectTask();
   f.call.mockImplementationOnce(async () => {
     f.store.bind(identity.team, "CONE", "other");
     return { permalink: "https://example.com" };
@@ -145,6 +153,7 @@ it("never delivers a job after changing its target", async () => {
 it("resolves the default completion role and respects disabled and missing roles", async () => {
   const f = fixture();
   f.store.ingest(f.link, message("Fix the export"), identity.bot);
+  await f.selectTask();
   await f.drain();
   f.task.status = "done";
   const base = { id: f.task.projectId, prefix: "EXA", name: "Example", linkedBbProjectId: null };
@@ -156,4 +165,34 @@ it("resolves the default completion role and respects disabled and missing roles
   f.intake.board.projects = async () => [base];
   await f.intake.complete();
   expect(f.store.all("SELECT * FROM outbox")).toHaveLength(1);
+});
+
+it("creates at most one task when authors accept two offers in the same discussion", async () => {
+  const f = fixture();
+  const first = await f.question("Improve the report");
+  const second = { ...message("Include totals", "12.001"), user: "UTWO", thread_ts: first.root };
+  f.store.ingest(f.link, second, identity.bot);
+  await f.drain();
+  const { untrustedMessages: items } = JSON.parse(String(await f.tool(first.id)));
+  for (const { id } of items) await f.decide(id, "offer");
+  await f.drain();
+  expect(f.store.all("SELECT * FROM cards")).toHaveLength(0);
+  expect(f.call).toHaveBeenCalledTimes(2);
+  for (const { id, author } of items) {
+    const click = {
+      type: "block_actions",
+      team: { id: identity.team },
+      channel: { id: f.link.channel },
+      message: { thread_ts: first.root },
+      trigger_id: "example",
+      actions: [{ action_id: "task", value: id }],
+    };
+    interact(f.api, f.store, identity.team, { ...click, user: { id: "UOTHER" } }, f.error);
+    expect(f.store.row(id)?.state).toBe("offer");
+    interact(f.api, f.store, identity.team, { ...click, user: { id: author } }, f.error);
+    interact(f.api, f.store, identity.team, { ...click, user: { id: author } }, f.error);
+  }
+  await f.drain();
+  expect(f.rpc.mock.calls.filter(([r]) => r.method === "createTask")).toHaveLength(1);
+  expect(f.store.all("SELECT * FROM cards")).toHaveLength(1);
 });

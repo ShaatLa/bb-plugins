@@ -1,6 +1,6 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { randomUUID } from "node:crypto";
-import { credential, humanMessage, type Intent } from "./routing";
+import { credential, humanMessage } from "./routing";
 
 export type Link = { id: string; team: string; channel: string; project: string; since: number; covered: number };
 export type Row = {
@@ -10,7 +10,7 @@ export type Row = {
   ts: string;
   user: string;
   text: string;
-  state: Intent | "new" | "choice" | "result" | "done";
+  state: "new" | "choice" | "offer" | "question" | "task" | "ignore" | "result" | "done";
   result: string | null;
 };
 export type Job = {
@@ -19,7 +19,22 @@ export type Job = {
   project: string;
   root: string;
   manager: string | null;
-  state: "waiting" | "queued" | "sent" | "read" | "posting" | "answered" | "failed";
+  state:
+    | "waiting"
+    | "queued"
+    | "sent"
+    | "read"
+    | "posting"
+    | "answered"
+    | "offered"
+    | "skipped"
+    | "failed"
+    | "cancelled"
+    | "rerouted";
+  source: string | null;
+  leader: string | null;
+  notify: number;
+  started: number;
   deadline: number;
   entry: string | null;
   start: number | null;
@@ -32,7 +47,7 @@ type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
 export class Store {
   readonly db: Database;
-  constructor(bb: BbPluginApi) {
+  constructor(private readonly bb: BbPluginApi) {
     this.db = bb.storage.database();
     bb.storage.migrate(this.db, [
       `
@@ -46,6 +61,15 @@ export class Store {
       CREATE INDEX questions ON jobs(manager,state);
       CREATE TABLE outbox(id TEXT PRIMARY KEY,link TEXT,root TEXT,kind TEXT,body TEXT,job TEXT,
         UNIQUE(link,root,kind));
+    `,
+      `
+      ALTER TABLE jobs ADD COLUMN source TEXT;
+      ALTER TABLE jobs ADD COLUMN leader TEXT;
+      ALTER TABLE jobs ADD COLUMN notify INTEGER NOT NULL DEFAULT 1;
+      ALTER TABLE jobs ADD COLUMN started INTEGER NOT NULL DEFAULT 0;
+      UPDATE jobs SET started=1 WHERE state IN ('sent','read','posting','answered') OR start IS NOT NULL;
+      CREATE INDEX batch ON jobs(leader);
+      CREATE INDEX pending ON jobs(state,link);
     `,
     ]);
   }
@@ -75,7 +99,10 @@ export class Store {
       if (old) {
         this.run("DELETE FROM links WHERE id=?", old.id);
         for (const table of ["inbox", "cards", "outbox"]) this.run("DELETE FROM " + table + " WHERE link=?", old.id);
-        this.run("UPDATE jobs SET state='failed' WHERE link=? AND state NOT IN ('answered','failed')", old.id);
+        this.run(
+          "UPDATE jobs SET state='failed' WHERE link=? AND state IN ('waiting','queued','sent','read','posting')",
+          old.id,
+        );
       }
       if (project) this.run("INSERT INTO links VALUES (?,?,?,?,?,?)", randomUUID(), team, channel, project, now, now);
     })();
@@ -96,9 +123,9 @@ export class Store {
   row(id: string) {
     return this.one<Row>("SELECT * FROM inbox WHERE id=?", id);
   }
-  context(row: Row) {
+  context(row: Row, precedingOnly = false) {
     const rows = this.all<Row>(
-      "SELECT * FROM inbox WHERE link=? AND root=? AND ts<=? ORDER BY ts DESC LIMIT 8",
+      `SELECT * FROM inbox WHERE link=? AND root=? AND ts${precedingOnly ? "<" : "<="}? ORDER BY ts DESC LIMIT 8`,
       row.link,
       row.root,
       row.ts,
@@ -136,12 +163,45 @@ export class Store {
       job ?? null,
     );
   }
-  fail(id: string) {
+  // Keep the old id for cost attribution. A stale tool call cannot claim the new attempt.
+  reroute(job: Job) {
+    this.db.transaction(() => {
+      if (!this.run("UPDATE jobs SET state='rerouted' WHERE id=? AND state IN ('queued','sent','read')", job.id))
+        return;
+      this.run(
+        "INSERT INTO jobs(id,source,link,root,project,notify,state,deadline) VALUES(?,?,?,?,?,?,'waiting',0)",
+        randomUUID(),
+        job.source ?? job.id,
+        job.link,
+        job.root,
+        job.project,
+        job.notify,
+      );
+    })();
+  }
+  fail(id: string, cancelled = false) {
     this.db.transaction(() => {
       const job = this.job(id);
-      if (!job || !this.run("UPDATE jobs SET state='failed' WHERE id=? AND state NOT IN ('failed','answered')", id)) return;
+      const state = cancelled ? "cancelled" : "failed";
+      if (
+        !job ||
+        !this.run(
+          "UPDATE jobs SET state=? WHERE id=? AND state IN ('waiting','queued','sent','read','posting')",
+          state,
+          id,
+        )
+      )
+        return;
       this.run("DELETE FROM outbox WHERE job=?", id);
-      this.post(job, "failed-" + id, "Сейчас менеджер проекта не может ответить. Задача не создана.");
+      this.bb.log.warn("Slack message " + id + " " + state + " during " + job.state);
+      if (job.notify || job.state === "posting")
+        this.post(
+          job,
+          "failed-" + id,
+          cancelled
+            ? "Не успел ответить до отмены запроса. Если вопрос ещё актуален, задай его снова."
+            : "Сейчас не могу ответить. Попробуй ещё раз чуть позже.",
+        );
     })();
   }
 }

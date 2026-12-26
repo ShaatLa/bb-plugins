@@ -216,7 +216,7 @@ export default function plugin(bb: BbPluginApi) {
           async run({ options }) {
             const projectId = options.project ? await resolve(options.project) : undefined;
             const rows = store.all<{ manager: string }>(
-              "SELECT DISTINCT manager FROM jobs WHERE manager IS NOT NULL AND start IS NULL",
+              "SELECT DISTINCT manager FROM jobs WHERE manager IS NOT NULL AND leader IS NULL AND started=1 AND start IS NULL",
             );
             for (const { manager } of rows) await capture(bb, store, manager).catch(() => {});
             const r = await costs(bb, store, projectId);
@@ -225,8 +225,9 @@ export default function plugin(bb: BbPluginApi) {
               stdout: options.json
                 ? JSON.stringify(r)
                 : [
-                    `Questions ${r.questions} · answered ${r.answered} · failed ${r.failed} · pending ${r.pending}`,
-                    `Measured ${r.measured}/${r.questions} · mixed ${r.mixed} · unknown ${r.unknown}`,
+                    `Messages ${r.messages} · answered ${r.answered} · offered ${r.offered} · skipped ${r.skipped} · pending ${r.pending}`,
+                    `Failed ${r.failed} (including ${r.cancelled} cancelled)`,
+                    `Manager turns measured ${r.measured}/${r.turns} · mixed ${r.mixed} · unknown ${r.unknown}`,
                     r.usd === null
                       ? "No attributable usage"
                       : `Measured windows: $${r.usd.toFixed(4)} API equivalent · ${r.tokens} tokens`,

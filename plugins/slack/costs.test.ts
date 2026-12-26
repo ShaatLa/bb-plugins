@@ -22,7 +22,9 @@ it("excludes queue time, detects grouped work and ignores incomplete turns", () 
   });
   expect(windowFor([grouped, ...events.slice(1)], "id")?.mixed).toBe(true);
   expect(windowFor(events.slice(0, 3), "id")).toBeUndefined();
-  expect(windowFor([...events, make("turn/input/accepted", 108, { clientRequestId: "other" })], "id")?.mixed).toBe(true);
+  expect(windowFor([...events, make("turn/input/accepted", 108, { clientRequestId: "other" })], "id")?.mixed).toBe(
+    true,
+  );
 });
 
 const usage = (estimated = false) => ({
@@ -33,7 +35,7 @@ function setup() {
   const f = fixture();
   const add = (id: string, thread: string, start: number, end: number) =>
     f.store.run(
-      "INSERT INTO jobs(id,project,manager,state,start,end) VALUES(?,?,?,'answered',?,?)",
+      "INSERT INTO jobs(id,project,manager,state,start,end,started) VALUES(?,?,?,'answered',?,?,1)",
       id,
       project.id,
       thread,
@@ -59,7 +61,9 @@ it("queries two clean windows separately and counts only one with usage", async 
   });
   expect(f.rpc).toHaveBeenCalledTimes(2);
   expect(f.rpc).toHaveBeenCalledWith(
-    expect.objectContaining({ input: { includeDescendants: false, spans: [{ threadId: "first", from: 120, to: 130 }] } }),
+    expect.objectContaining({
+      input: { includeDescendants: false, spans: [{ threadId: "first", from: 120, to: 130 }] },
+    }),
   );
 });
 it("never charges the same estimated hour twice", async () => {
@@ -92,4 +96,55 @@ it("captures a settled question within the host's 100-event limit", async () => 
   f.harness.sdk.stub("threads.events.list", read);
   await capture(f.bb, f.store, job.manager!);
   expect(read).toHaveBeenCalledWith(expect.objectContaining({ limit: "100" }));
+});
+
+it("charges a silent turn and a mixed-outcome batch once each, excluding pre-dispatch cancellation", async () => {
+  const f = setup();
+  f.store.run("UPDATE jobs SET state='skipped' WHERE id='a'");
+  f.store.run("INSERT INTO jobs(id,project,state,manager,leader) VALUES('f',?,'offered','first','b')", project.id);
+  f.store.run("INSERT INTO jobs(id,project,state,manager) VALUES('c',?,'cancelled','first')", project.id);
+  expect(await costs(f.bb, f.store)).toMatchObject({
+    messages: 4,
+    turns: 2,
+    answered: 1,
+    skipped: 1,
+    offered: 1,
+    failed: 1,
+    cancelled: 1,
+    measured: 2,
+    coverage: 1,
+    usd: 0.02,
+    tokens: 20,
+  });
+  expect(f.rpc).toHaveBeenCalledTimes(2);
+});
+
+it("keeps a leader visible for capture behind more than 50 unmarked followers", async () => {
+  const f = fixture(),
+    job = await f.question();
+  for (let i = 0; i < 55; i++)
+    f.store.run(
+      "INSERT INTO jobs(id,manager,state,leader) VALUES(?,?,'skipped',?)",
+      "follow-" + i,
+      job.manager,
+      job.id,
+    );
+  const event = (type: string, createdAt: number, data: unknown = {}) => ({
+    type,
+    createdAt,
+    data,
+    scope: { kind: "turn", turnId: "turn" },
+  });
+  f.harness.sdk.stub(
+    "threads.events.list",
+    async () =>
+      [
+        event("client/turn/requested", 1, { requestId: "req", input: [{ text: marker(job.id) }] }),
+        event("turn/started", 2),
+        event("turn/input/accepted", 3, { clientRequestId: "req" }),
+        event("turn/completed", 4),
+      ] as never,
+  );
+  await capture(f.bb, f.store, job.manager!);
+  expect(f.store.job(job.id)).toMatchObject({ start: 2, end: 4 });
 });

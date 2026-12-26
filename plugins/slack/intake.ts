@@ -1,5 +1,4 @@
-import { intent } from "./routing";
-import { ask } from "./actions";
+import { askResult } from "./actions";
 import type { Board } from "./board";
 import { SlackError, type Slack, type Identity } from "./slack";
 import type { Card, Delivery, Link, Row, Store } from "./store";
@@ -16,32 +15,29 @@ export class Intake {
   }
   async handle(link: Link, row: Row) {
     const s = this.store;
-    const job = s.one("SELECT 1 FROM jobs WHERE link=? AND root=?", row.link, row.root);
-    const action = row.state === "new" ? intent(row.text, !!job && row.root !== row.ts, this.identity.bot) : row.state;
     const finish = () => s.run("UPDATE inbox SET state='done' WHERE id=?", row.id);
-    if (action === "ignore") return finish();
-    if (action === "clarify") return ask(s, row, "choice");
-    if (action === "question") {
+    if (row.state === "new" || row.state === "question") {
       s.db.transaction(() => {
         s.run(
-          "INSERT OR IGNORE INTO jobs(id,link,root,project,state,deadline) VALUES(?,?,?,?,'waiting',?)",
+          "INSERT OR IGNORE INTO jobs(id,link,root,project,state,deadline,notify) VALUES(?,?,?,?,'waiting',0,?)",
           row.id,
           row.link,
           row.root,
           link.project,
-          Date.now() + 10 * 60000,
+          +(row.state === "question" || row.text.includes("<@" + this.identity.bot + ">")),
         );
         finish();
       })();
       return;
     }
+    if (row.state !== "task") return finish();
     const existing = s.card(row.link, row.root);
     if (existing) return finish();
     const requires = await this.board.requiresResult(link.project);
     if (!this.valid(link)) return;
     if (requires && !row.result) {
       if (s.one("SELECT 1 FROM inbox WHERE link=? AND root=? AND state='result'", row.link, row.root)) return finish();
-      return ask(s, row, "result");
+      return askResult(s, row);
     }
     const url = await this.api.permalink(link, row.root);
     if (!this.valid(link)) return;
@@ -61,7 +57,8 @@ export class Intake {
     if (d.job) {
       const job = s.job(d.job);
       if (job?.state !== "posting") return;
-      const manager = await this.board.manager(link.project).catch(() => null);
+      const manager = await this.board.manager(link.project);
+      if (!this.valid(link) || s.job(d.job)?.state !== "posting") return;
       if (!manager || manager.id !== job.manager) return s.fail(d.job);
     }
     if (!this.valid(link)) return;
@@ -77,7 +74,15 @@ export class Intake {
     }
     s.db.transaction(() => {
       s.run("DELETE FROM outbox WHERE id=?", d.id);
-      if (d.job) s.run("UPDATE jobs SET state='answered' WHERE id=? AND state='posting'", d.job);
+      if (d.job) {
+        const offer = d.kind.startsWith("offer-");
+        if (offer)
+          s.run(
+            "UPDATE inbox SET state='offer' WHERE id=(SELECT coalesce(source,id) FROM jobs WHERE id=?) AND state='done'",
+            d.job,
+          );
+        s.run("UPDATE jobs SET state=? WHERE id=? AND state='posting'", offer ? "offered" : "answered", d.job);
+      }
     })();
   }
   async complete() {

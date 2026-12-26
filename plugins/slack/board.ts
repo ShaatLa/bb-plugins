@@ -44,8 +44,17 @@ export class Board {
     if (!project?.linkedBbProjectId) return null;
     const threadId = await this.setting(projectId, "manager");
     if (typeof threadId !== "string" || !threadId) return null;
-    const thread = await this.bb.sdk.threads.get({ threadId });
-    if (thread.id !== threadId || thread.archivedAt || thread.deletedAt || thread.projectId !== project.linkedBbProjectId)
+    const thread = await this.bb.sdk.threads.get({ threadId }).catch((error) => {
+      if (error?.code === "thread_not_found" || error?.message === "thread_not_found") return null;
+      throw error;
+    });
+    if (!thread) return null;
+    if (
+      thread.id !== threadId ||
+      thread.archivedAt ||
+      thread.deletedAt ||
+      thread.projectId !== project.linkedBbProjectId
+    )
       return null;
     return thread;
   }
