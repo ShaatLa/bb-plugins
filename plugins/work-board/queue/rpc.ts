@@ -1,8 +1,7 @@
-import type { BbPluginApi, ExperimentalPluginRpcHandlerContext, PluginRpcHandlers } from "@get-bb/plugin-sdk";
+import type { BbPluginApi, PluginRpcHandlers } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
-import { publishProjectsChanged, publishTasksChanged } from "../api";
+import { publishTasksChanged } from "../api";
 import type { tasksRpcContract } from "../shared/contract";
-import { refusePluginWrite } from "../config/manager-settings";
 import { idleReport } from "./idle-reminder";
 import { workingNotStartedReport } from "../working-not-started/service";
 import { executorQueueWaiting, startQueueWaiting } from "./start-queue";
@@ -15,9 +14,9 @@ import { leadReachability, leadState } from "./auto-dispatch";
 import { readWorkFacts } from "../active-limit/occupancy";
 import { inspectStartEligibility } from "./start-eligibility";
 import { PARKED_WAIT_TEXT, cardWait, parkedLead, readLeadRest } from "./parked-lead";
-import { listProjectQueue, listQueue, queueAdd, queueMove, queueRemove, setQueueMode, type ProjectQueue, type QueueResult } from "./store";
+import { listProjectQueue, listQueue, queueAdd, queueMove, queueRemove, type ProjectQueue, type QueueResult } from "./store";
 
-type Names = "queueList" | "projectQueueList" | "queueAdd" | "queueMove" | "queueRemove" | "updateQueueMode" | "queueIdleReport" | "workingNotStartedReport";
+type Names = "queueList" | "projectQueueList" | "queueAdd" | "queueMove" | "queueRemove" | "queueIdleReport" | "workingNotStartedReport";
 
 function returnCause(db: ReturnType<BbPluginApi["storage"]["database"]>, card: Returner<ReturnKind>) {
   if (card.kind === "expired pause") return "pause_ended" as const;
@@ -126,13 +125,6 @@ export function queueHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<Plugi
     workingNotStartedReport({ projectId, days }) {
       if (!store.tasks.getProject(projectId)) throw new Error("Project not found");
       return workingNotStartedReport(db, projectId, days ?? 14);
-    },
-    updateQueueMode({ projectId, mode }, context?: ExperimentalPluginRpcHandlerContext) {
-      if (!store.tasks.getProject(projectId)) throw new Error("Project not found");
-      refusePluginWrite(context, { queueMode: mode });
-      setQueueMode(db, projectId, mode);
-      publishProjectsChanged(bb, projectId);
-      return { mode };
     },
   };
 }

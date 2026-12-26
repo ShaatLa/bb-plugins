@@ -100,6 +100,7 @@ it.each([
   ["ABC-12 ABC-10 XABC-1 ABC-1_suffix", []],
 ] as const)("limits a shared worker's environment PR to matching cards: %s", async (text, matches) => {
   const f = setup();
+  f.client.discover.mockResolvedValue([]); // No PR title in the repository names a card.
   f.harness.sdk.stub("threads.list", async ({ threadIds }: { threadIds?: readonly string[] }) =>
     (threadIds ?? []).map((id) => makeThreadResponse({ id, environmentId: "env_shared" })));
   f.harness.sdk.stub("plugins.callRpc", async () => ({
@@ -113,7 +114,7 @@ it.each([
       title: "Shared worker", presetName: "Default", liveStatus: "working" });
   f.client.referenceText.mockResolvedValue(text);
   await f.service.handlers.setGitSyncConfig({ projectId: f.project.id,
-    config: gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false }) });
+    config: gitSyncConfigSchema.parse({ repositories: ["example/service"] }) });
   await f.service.syncProject(f.project.id);
   const data = createGitSyncStore(f.bb.storage.database());
   for (const index of [0, 1]) {
@@ -216,7 +217,6 @@ it("keeps same-number PRs from different repositories separate and preserves las
     projectId: f.project.id,
     config: gitSyncConfigSchema.parse({
       repositories: ["example/service", "example/infra"],
-      titleDiscovery: false,
     }),
   });
   for (const repository of ["example/service", "example/infra"])
@@ -680,7 +680,6 @@ it("reconciles a repository rename while preserving explicit delivery role and i
     projectId: f.project.id,
     config: gitSyncConfigSchema.parse({
       repositories: ["example/service"],
-      titleDiscovery: false,
     }),
   });
   await f.service.handlers.linkPr({
@@ -798,7 +797,6 @@ it("retains terminal merge history without polling old merged PRs, while explici
     projectId: f.project.id,
     config: gitSyncConfigSchema.parse({
       repositories: ["example/service"],
-      titleDiscovery: false,
     }),
   });
   await f.service.handlers.linkPr({
@@ -818,7 +816,7 @@ it("retains terminal merge history without polling old merged PRs, while explici
   expect(f.client.snapshot).toHaveBeenCalledTimes(1);
   await f.service.handlers.setGitSyncConfig({
     projectId: f.project.id,
-    config: gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false, enabled: true }),
+    config: gitSyncConfigSchema.parse({ repositories: ["example/service"], enabled: true }),
   });
   await f.service.handlers.syncGit({ projectId: f.project.id });
   expect(f.client.snapshot).toHaveBeenCalledTimes(2);
@@ -864,7 +862,8 @@ it("offers only the linked BB project's repository to a linked project", async (
 
 it("refreshes only PR subscribers after polling and leaves unrelated task indexes alone", async () => {
   const f = setup();
-  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false }) });
+  f.client.discover.mockResolvedValue([]); // No PR title in the repository names a card.
+  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"] }) });
   await f.service.handlers.linkPr({ taskId: f.task.id, url: "https://github.com/example/service/pull/42", role: "delivers", part: null });
   const before = f.harness.realtimeSignals.length;
   await f.service.syncProject(f.project.id);
@@ -876,7 +875,7 @@ it("refreshes only PR subscribers after polling and leaves unrelated task indexe
 
 it("reads project links once and does not publish an observedAt-only refresh", async () => {
   const f = setup();
-  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false }) });
+  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"] }) });
   await f.service.handlers.linkPr({ taskId: f.task.id, url: "https://github.com/example/service/pull/42", role: "related", part: null });
   const db = f.bb.storage.database();
   const prepare = vi.spyOn(db, "prepare");
@@ -896,7 +895,7 @@ it("backs off failed PRs, advances to later PRs, and lets force retry immediatel
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(new Date("2026-11-11T12:00:00.000Z"));
   const f = setup();
-  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false }) });
+  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"] }) });
   for (const number of [42, 43]) await f.service.handlers.linkPr({ taskId: f.task.id, url: `https://github.com/example/service/pull/${number}`, role: "related", part: null });
   f.client.snapshot.mockImplementation(async (repository, number) => {
     if (number === 42) throw new Error("unavailable");
@@ -921,7 +920,7 @@ it("backs off failed PRs, advances to later PRs, and lets force retry immediatel
 it("resumes with untouched PRs after a snapshot deadline", async () => {
   vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
   const f = setup();
-  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false }) });
+  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"] }) });
   for (const number of [42, 43, 44]) await f.service.handlers.linkPr({ taskId: f.task.id, url: `https://github.com/example/service/pull/${number}`, role: "related", part: null });
   let hang = true;
   f.client.snapshot.mockImplementation(async (repository, number) => {
@@ -944,7 +943,7 @@ it("refreshes dependency advice when a predecessor PR changes without moving eit
   const { createDependencyStore } = await import("../dependencies/store");
   const dependencies = createDependencyStore(f.bb.storage.database(), f.store.tasks);
   dependencies.add(dependent.id, f.task.id);
-  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false }) });
+  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"] }) });
   await f.service.handlers.linkPr({ taskId: f.task.id, url: "https://github.com/example/service/pull/42", role: "delivers", part: null });
   const before = f.harness.realtimeSignals.length;
   await f.service.syncProject(f.project.id);
@@ -1032,7 +1031,7 @@ it("reads a requested PR in the foreground to its last enrichment while the back
   const service = gitSyncService(host.bb, store);
   const project = store.tasks.createProject({ name: "Example", prefix: "ABC", color: "blue" });
   const task = store.tasks.createTask({ projectId: project.id, title: "Work" });
-  service.handlers.setGitSyncConfig({ projectId: project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], enabled: true, titleDiscovery: false }) });
+  service.handlers.setGitSyncConfig({ projectId: project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], enabled: true }) });
   const url = "https://github.com/example/service/pull/42";
   service.remember(task.id, url, "manual", { role: "related", part: null });
   let queueEntry: string | null = "MQ1";
@@ -1069,7 +1068,7 @@ it("reads a requested PR in the foreground to its last enrichment while the back
 it("advances only confirmed delivering open PRs from early statuses", async () => {
   const f = setup();
   const url = "https://github.com/example/service/pull/42";
-  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false }) });
+  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"] }) });
   for (const task of f.tasks.slice(0, 8)) f.store.tasks.updateTask(task.id, { status: "todo" });
   for (const task of f.tasks.slice(0, 8)) await f.service.handlers.linkPr({ taskId: task.id, url, role: "delivers", part: null });
   await f.service.handlers.linkPr({ taskId: f.tasks[1]!.id, url, role: "related", part: null });
@@ -1099,7 +1098,7 @@ it("skips a card whose plan is not approved in a required project while the sync
     f.store.tasks.updateTask(task.id, { status: "todo" });
   }
   plans.setState(f.tasks[1]!.id, "approved", { kind: "person", threadId: null, name: "Owner" });
-  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false }) });
+  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"] }) });
   for (const task of f.tasks.slice(0, 2)) await f.service.handlers.linkPr({ taskId: task.id, url, role: "delivers", part: null });
   const result = await f.service.syncProject(f.project.id);
   expect(result.errors).toEqual([]);
@@ -1111,7 +1110,7 @@ it("uses custom workflow status IDs and does not reverse a closed PR", async () 
   const statuses = [...f.project.statuses!, { id: "ready_custom", name: "Ready custom" }, { id: "review_custom", name: "Review custom" }];
   f.store.tasks.updateProject(f.project.id, { statuses, workflowPolicy: { bugfixStatus: null, doneStatus: "done", inProgressStatus: null, reviewStatus: "review_custom", testingStatus: null, planningStatus: null, earlyStatuses: ["ready_custom"], ownerDecisionLabel: null } });
   f.store.tasks.updateTask(f.task.id, { status: "ready_custom" });
-  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false }) });
+  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"] }) });
   await f.service.handlers.linkPr({ taskId: f.task.id, url: "https://github.com/example/service/pull/42", role: "delivers", part: null });
   f.client.snapshot.mockResolvedValueOnce({ ...snapshot(), state: "draft" });
   await f.service.syncProject(f.project.id);
@@ -1155,7 +1154,7 @@ it("loads unique attached threads in batches of at most 200", async () => {
   f.store.tasks.upsertTaskThread({ taskId: f.tasks[1]!.id, threadId: "thr_0", title: "Worker", presetName: "Default", liveStatus: "working" });
   const sizes: number[] = [];
   f.harness.sdk.stub("threads.list", async ({ threadIds }: { threadIds?: readonly string[] }) => { sizes.push(threadIds!.length); return []; });
-  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false }) });
+  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"] }) });
   await f.service.syncProject(f.project.id);
   expect(sizes).toEqual([200, 1]);
 });
@@ -1173,7 +1172,7 @@ it("aborts an in-flight thread batch and does not start another after the sync d
       signal = input.signal;
       return new Promise<never[]>(resolve => { release = resolve; });
     });
-    await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false }) });
+    await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"] }) });
     const result = f.service.syncProject(f.project.id);
     await vi.waitFor(() => expect(signal).toBeDefined());
     await vi.advanceTimersByTimeAsync(4 * 60_000);
@@ -1197,7 +1196,7 @@ it("backs off a successful merged PR to six hours and reads a pending one on eve
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(new Date("2026-11-11T12:00:00.000Z"));
   const f = setup();
-  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false, postMergeWorkflows: ["Deploy"] }) });
+  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], postMergeWorkflows: ["Deploy"] }) });
   await linkAll(f, [42, 43]);
   f.client.snapshot.mockImplementation(async (_repository, number) => merged(number, "2026-11-10T12:00:00.000Z", deploy(number === 42 ? "passed" : "pending")));
   await f.service.syncProject(f.project.id);
@@ -1224,7 +1223,7 @@ it("skips a merged PR on an excluded base until the settled due time", async () 
   vi.setSystemTime(new Date("2026-11-11T12:00:00.000Z"));
   const f = setup();
   const config = gitSyncConfigSchema.parse({
-    repositories: ["example/service"], titleDiscovery: false,
+    repositories: ["example/service"],
     postMergeWorkflows: ["Deploy"], postMergeBranches: ["trunk"],
   });
   await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config });
@@ -1254,7 +1253,7 @@ it("uses positive discovery to recheck a reopened old PR before its daily backst
   const start = Date.parse("2026-11-11T12:00:00.000Z");
   vi.setSystemTime(start);
   const f = setup();
-  const config = gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: true, lookbackDays: 14 });
+  const config = gitSyncConfigSchema.parse({ repositories: ["example/service"], lookbackDays: 14 });
   await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config });
   await linkAll(f, [42]);
   f.client.snapshot.mockImplementation(async (repository, number) => ({
@@ -1280,7 +1279,7 @@ it("retains hourly refresh for a failed deployment and observes a later success"
   vi.setSystemTime(start);
   const f = setup();
   await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({
-    repositories: ["example/service"], titleDiscovery: false, postMergeWorkflows: ["Deploy"],
+    repositories: ["example/service"], postMergeWorkflows: ["Deploy"],
   }) });
   await linkAll(f, [42]);
   f.client.snapshot.mockImplementation(async (_repository, number) => merged(number, "2026-11-10T12:00:00.000Z", deploy("failed")));
@@ -1301,7 +1300,7 @@ it("gives a settled merged PR a final in-window read before polling stops at its
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(new Date("2026-11-11T11:40:00.000Z"));
   const f = setup();
-  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false, postMergeWorkflows: ["Deploy"] }) });
+  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], postMergeWorkflows: ["Deploy"] }) });
   await linkAll(f, [42]);
   // Merged seven days before 12:30, so polling stops then.
   f.client.snapshot.mockImplementation(async (_repository, number) => merged(number, "2026-11-04T12:30:00.000Z", deploy("failed")));
@@ -1329,7 +1328,7 @@ it("keeps a continuously due open group ahead of a due merged PR, which is read 
   const start = Date.parse("2026-11-11T12:00:00.000Z");
   vi.setSystemTime(start);
   const f = setup();
-  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false, postMergeWorkflows: ["Deploy"] }) });
+  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], postMergeWorkflows: ["Deploy"] }) });
   const open = [42, 43, 44, 45, 46, 47];
   await linkAll(f, [...open, 50, 60]);
   let slow = false;
@@ -1365,7 +1364,7 @@ it("reads a due open PR before overdue merged PRs that fill a scheduled pass", a
   const start = Date.parse("2026-11-11T12:00:00.000Z");
   vi.setSystemTime(start);
   const f = setup();
-  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false, postMergeWorkflows: ["Deploy"] }) });
+  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], postMergeWorkflows: ["Deploy"] }) });
   await linkAll(f, [42, 50, 51, 52, 53, 54, 55]);
   let slow = false;
   f.client.snapshot.mockImplementation(async (repository, number) => {
@@ -1391,7 +1390,7 @@ it("keeps a known merged PR whose refresh failed in the merged class of a schedu
   const start = Date.parse("2026-11-11T12:00:00.000Z");
   vi.setSystemTime(start);
   const f = setup();
-  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false, postMergeWorkflows: ["Deploy"] }) });
+  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], postMergeWorkflows: ["Deploy"] }) });
   await linkAll(f, [42, 50]);
   let failing = false;
   f.client.snapshot.mockImplementation(async (repository, number) => {
@@ -1415,7 +1414,7 @@ it("orders a forced pass by last attempt with open PRs first, so history does no
   const start = Date.parse("2026-11-11T12:00:00.000Z");
   vi.setSystemTime(start);
   const f = setup();
-  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false }) });
+  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"] }) });
   let slow = false;
   f.client.snapshot.mockImplementation(async (repository, number) => {
     if (slow) vi.setSystemTime(Date.now() + 70_000);
@@ -1449,9 +1448,9 @@ it("stops starting PRs at the budget, publishes what it committed and reports a 
   vi.setSystemTime(new Date("2026-11-11T12:00:00.000Z"));
   const f = setup();
   // Linked while disabled: a manual link of an unread PR starts its own pass in an enabled project.
-  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false }) });
+  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"] }) });
   await linkAll(f, [42, 43, 44, 45, 46]);
-  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false, enabled: true }) });
+  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], enabled: true }) });
   f.client.snapshot.mockImplementation(async (repository, number) => {
     vi.setSystemTime(Date.now() + 70_000);
     return snapshot(repository, number);
@@ -1469,8 +1468,8 @@ it("counts each failed PR snapshot, finishes later projects and only then fails 
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(new Date("2026-11-11T12:00:00.000Z"));
   const f = setup();
-  const config = gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false, enabled: true });
-  const disabled = gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false });
+  const config = gitSyncConfigSchema.parse({ repositories: ["example/service"], enabled: true });
+  const disabled = gitSyncConfigSchema.parse({ repositories: ["example/service"] });
   // Linked while disabled: a manual link of an unread PR starts its own pass in an enabled project.
   await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: disabled });
   await linkAll(f, [42, 43, 44, 45, 46, 47]);
@@ -1495,9 +1494,9 @@ it("counts each failed PR snapshot, finishes later projects and only then fails 
 
 it("tolerates optional lookup and permission failures next to a successful snapshot", async () => {
   const f = setup();
-  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false }) });
+  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"] }) });
   await linkAll(f, [42, 43]);
-  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false, enabled: true }) });
+  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], enabled: true }) });
   f.harness.sdk.stub("threads.list", async ({ threadIds }: { threadIds?: readonly string[] }) =>
     (threadIds ?? []).map((id) => makeThreadResponse({ id, environmentId: "env_one" })));
   f.harness.sdk.stub("plugins.callRpc", async () => ({ env_one: { outcome: "available", pullRequest: {
@@ -1515,7 +1514,8 @@ it("tolerates optional lookup and permission failures next to a successful snaps
 it("publishes committed snapshots from the deadline itself and ignores a late fetch", async () => {
   vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
   const f = setup();
-  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false }) });
+  f.client.discover.mockResolvedValue([]); // No PR title in the repository names a card.
+  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"] }) });
   await linkAll(f, [42, 43]);
   let release!: (value: ReturnType<typeof snapshot>) => void;
   f.client.snapshot.mockImplementation(async (repository, number) =>
@@ -1539,7 +1539,8 @@ it("signals a stale-to-current refresh even when the PR facts are unchanged", as
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(new Date("2026-11-11T12:00:00.000Z"));
   const f = setup();
-  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false }) });
+  f.client.discover.mockResolvedValue([]); // No PR title in the repository names a card.
+  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"] }) });
   await linkAll(f, [42]);
   await f.service.syncProject(f.project.id);
   vi.setSystemTime(new Date("2026-11-11T12:10:00.000Z"));
@@ -1554,7 +1555,7 @@ it("shows terminal and settled observations as current, and errors and unobserve
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(new Date("2026-11-11T12:00:00.000Z"));
   const f = setup();
-  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false }) });
+  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"] }) });
   await linkAll(f, [42, 43, 44]);
   await linkAll(f, [45], f.tasks[1]!.id);
   f.client.snapshot.mockImplementation(async (repository, number) =>
@@ -1575,7 +1576,7 @@ it("shows terminal and settled observations as current, and errors and unobserve
 
 it("does not re-remember evidence links a project already has", async () => {
   const f = setup();
-  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false }) });
+  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"] }) });
   for (const task of f.tasks.slice(0, 3))
     f.store.tasks.createComment({ taskId: task.id, kind: "agent", authorName: "Reviewer", body: "Approved",
       evidence: { kind: "review", pr: 42, head: a, verdict: "approve", thread: "thr_example", recordedByThread: "thr_example" } });
@@ -1598,7 +1599,7 @@ it("keeps open PRs ahead of terminal PRs that come due together", async () => {
   const start = Date.parse("2026-11-11T12:00:00.000Z");
   vi.setSystemTime(start);
   const f = setup();
-  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false }) });
+  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"] }) });
   await linkAll(f, [42, 43, 44, 50]);
   let slow = false;
   f.client.snapshot.mockImplementation(async (repository, number) => {
@@ -1623,7 +1624,7 @@ it("signals a dependent when a forced read renews expired merged-delivery eviden
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(new Date("2026-11-11T12:00:00.000Z"));
   const f = setup();
-  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false, enabled: true }) });
+  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], enabled: true }) });
   const dependent = f.tasks[1]!;
   createDependencyStore(f.bb.storage.database(), f.store.tasks).add(dependent.id, f.task.id);
   await f.service.handlers.linkPr({ taskId: f.task.id, url: "https://github.com/example/service/pull/42", role: "delivers", part: null });
@@ -1647,7 +1648,8 @@ it("judges the previous observation's freshness when the read commits, not when 
   const start = Date.parse("2026-11-11T12:00:00.000Z");
   vi.setSystemTime(start);
   const f = setup();
-  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false }) });
+  f.client.discover.mockResolvedValue([]); // No PR title in the repository names a card.
+  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"] }) });
   await linkAll(f, [42]);
   await f.service.syncProject(f.project.id);
   // Queued at 4:59, fresh; the read takes 2 s, so it commits after the 5 min limit.
@@ -1666,7 +1668,7 @@ it("promotes terminal history in bounded time under repeated saturated forced pa
   const start = Date.parse("2026-11-11T12:00:00.000Z");
   vi.setSystemTime(start);
   const f = setup();
-  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false }) });
+  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"] }) });
   await linkAll(f, [60]);
   let slow = false;
   f.client.snapshot.mockImplementation(async (repository, number) => {
@@ -1697,7 +1699,8 @@ it("keeps an old closed PR on its daily backstop, without the settled spread", a
   const start = Date.parse("2026-11-11T12:00:00.000Z");
   vi.setSystemTime(start);
   const f = setup();
-  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false }) });
+  f.client.discover.mockResolvedValue([]); // No PR title in the repository names a card.
+  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"] }) });
   await linkAll(f, [42]);
   f.client.snapshot.mockImplementation(async (repository, number) => ({ ...snapshot(repository, number), state: "closed" as const, updatedAt: "2026-09-01T00:00:00.000Z" }));
   await f.service.syncProject(f.project.id);
@@ -1715,7 +1718,7 @@ it("starts the forced wait when the queue is built, so a pass cut by the hard de
   const start = Date.parse("2026-11-11T12:00:00.000Z");
   vi.setSystemTime(start - 10 * 60_000);
   const f = setup();
-  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false }) });
+  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"] }) });
   await linkAll(f, [60]);
   f.client.snapshot.mockImplementation(async (repository, number) => number === 60 ? merged(number, "2026-11-01T12:00:00.000Z") : snapshot(repository, number));
   await f.service.syncProject(f.project.id, true);
@@ -1753,7 +1756,7 @@ it("drops the forced wait of a PR that leaves eligibility, so re-linking it star
   const start = Date.parse("2026-11-11T12:00:00.000Z");
   vi.setSystemTime(start);
   const f = setup();
-  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false }) });
+  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"] }) });
   await linkAll(f, [60]);
   let slow = false;
   f.client.snapshot.mockImplementation(async (repository, number) => {
@@ -1787,7 +1790,7 @@ describe("automatic In Review follows a reviewable PR", () => {
   async function reviewFixture(status = "todo") {
     const f = setup();
     f.store.tasks.updateProject(f.project.id, { statuses: [...f.project.statuses!, { id: "bugfix", name: "Bugfix" }, { id: "in_testing", name: "In Testing" }] });
-    await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false }) });
+    await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"] }) });
     f.store.tasks.updateTask(f.task.id, { status, statusLog: { by: "test" } });
     await f.service.handlers.linkPr({ taskId: f.task.id, url, role: "delivers", part: null });
     const poll = async (state: "open" | "draft" | "closed" | "merged", n: number) => {
@@ -1947,7 +1950,7 @@ it("refreshes only the card's existing links and lets Done see the newly merged 
   const f = setup(2);
   const db = f.bb.storage.database();
   const data = createGitSyncStore(db);
-  const config = gitSyncConfigSchema.parse({ repositories: ["example/service", "example/other"], titleDiscovery: false });
+  const config = gitSyncConfigSchema.parse({ repositories: ["example/service", "example/other"] });
   data.setConfig(f.project.id, config);
   await linkAll(f, [42, 43, 44, 45, 46]);
   await linkAll(f, [77], f.tasks[1]!.id);
@@ -1988,7 +1991,7 @@ it("refreshes only the card's existing links and lets Done see the newly merged 
 it("waits for the scheduled observation before a card obtains a fresh snapshot of the same PR", async () => {
   const f = setup(2);
   const data = createGitSyncStore(f.bb.storage.database());
-  const config = gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false });
+  const config = gitSyncConfigSchema.parse({ repositories: ["example/service"] });
   data.setConfig(f.project.id, config);
   await linkAll(f, [42]);
   data.setConfig(f.project.id, { ...config, enabled: true });
@@ -2017,9 +2020,10 @@ it("shares manual sync admission across the verified manager tool and client RPC
   const start = new Date("2026-11-11T12:00:00Z");
   vi.setSystemTime(start);
   const f = setup();
+  f.client.discover.mockResolvedValue([]); // No PR title in the repository names a card.
   const db = f.bb.storage.database();
   const data = createGitSyncStore(db);
-  const config = gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false, enabled: true });
+  const config = gitSyncConfigSchema.parse({ repositories: ["example/service"], enabled: true });
   data.setConfig(f.project.id, config);
   const second = f.store.tasks.createProject({ prefix: "OTH", name: "Other", color: "blue" });
   data.setConfig(second.id, config);
@@ -2053,7 +2057,7 @@ it("shares manual sync admission across the verified manager tool and client RPC
 it("stops a card refresh on a rate limit and keeps earlier successful observations", async () => {
   const f = setup();
   const data = createGitSyncStore(f.bb.storage.database());
-  const config = gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false });
+  const config = gitSyncConfigSchema.parse({ repositories: ["example/service"] });
   data.setConfig(f.project.id, config);
   await linkAll(f, [42, 43, 44]);
   data.setConfig(f.project.id, { ...config, enabled: true });
@@ -2074,7 +2078,7 @@ it("stops a card refresh on a rate limit and keeps earlier successful observatio
 it("reads other due PRs while a targeted identity is in flight, then retries it if expedited", async () => {
   const f = setup(2);
   const data = createGitSyncStore(f.bb.storage.database());
-  const config = gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false });
+  const config = gitSyncConfigSchema.parse({ repositories: ["example/service"] });
   data.setConfig(f.project.id, config);
   await linkAll(f, [42]);
   f.service.remember(f.tasks[1]!.id, snapshot("example/service", 43).url, "environment");
@@ -2102,7 +2106,7 @@ it("reads other due PRs while a targeted identity is in flight, then retries it 
 it("reports ineligible links without spending a card's cooldown", async () => {
   const f = setup();
   const data = createGitSyncStore(f.bb.storage.database());
-  const config = gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false });
+  const config = gitSyncConfigSchema.parse({ repositories: ["example/service"] });
   data.setConfig(f.project.id, config);
   await linkAll(f, [42]);
   const link = data.links(f.task.id)[0]!;
@@ -2117,7 +2121,7 @@ it("reports ineligible links without spending a card's cooldown", async () => {
 it("saves nothing for a link excluded while GitHub was answering", async () => {
   const f = setup();
   const data = createGitSyncStore(f.bb.storage.database());
-  const config = gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false });
+  const config = gitSyncConfigSchema.parse({ repositories: ["example/service"] });
   data.setConfig(f.project.id, config);
   await linkAll(f, [42]);
   const link = data.links(f.task.id)[0]!;
@@ -2167,7 +2171,7 @@ it("lets only the current manager read up to 50 manual sync starts for the selec
 /** A card with an open delivering PR, stored as open, back in progress after the first sighting moved it to review. */
 async function delivering() {
   const f = setup();
-  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ enabled: true, repositories: ["example/service"], titleDiscovery: false }) });
+  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ enabled: true, repositories: ["example/service"] }) });
   await f.service.handlers.linkPr({ taskId: f.task.id, url: "https://github.com/example/service/pull/42", role: "delivers", part: null });
   await f.service.syncProject(f.project.id);
   f.store.tasks.updateTask(f.task.id, { status: "in_progress" });

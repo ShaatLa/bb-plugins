@@ -138,9 +138,9 @@ describe("episodes", () => {
     f.require();
     f.noPlanningStatus();
     expect(f.episodes(task.id)).toEqual([]);
-    f.plans.save({ taskId: task.id, op: "replace", baseVersion: 1, body: "# Plan v2\n", summary: "Edit", author });
+    f.plans.save({ taskId: task.id, op: "replace", editKind: "scope", baseVersion: 1, body: "# Plan v2\n", summary: "Edit", author });
     f.plans.setState(task.id, "approved", owner);
-    f.plans.save({ taskId: task.id, op: "replace", baseVersion: 2, body: "# Plan v3\n", summary: "Edit", author });
+    f.plans.save({ taskId: task.id, op: "replace", editKind: "scope", baseVersion: 2, body: "# Plan v3\n", summary: "Edit", author });
     expect(f.episodes(task.id).map((episode) => episode.ended_at !== null)).toEqual([true, false]);
   });
 
@@ -321,7 +321,7 @@ describe("the 24 h reminder", () => {
     await f.service.scan();
     f.plans.save({ taskId: task.id, op: "replace", baseVersion: 0, body: "# Plan\n", summary: "Plan", author });
     f.plans.setState(task.id, "approved", owner);
-    f.plans.save({ taskId: task.id, op: "replace", baseVersion: 1, body: "# Plan v2\n", summary: "Edit", author });
+    f.plans.save({ taskId: task.id, op: "replace", editKind: "scope", baseVersion: 1, body: "# Plan v2\n", summary: "Edit", author });
     f.age(25);
     await f.service.scan();
     expect(f.reminders("thr_worker")).toHaveLength(2);
@@ -550,7 +550,7 @@ describe("reminder delivery", () => {
     // The first destination is slow: meanwhile the episode closes and a new one opens.
     f.plans.save({ taskId: task.id, op: "replace", baseVersion: 0, body: "# Plan\n", summary: "Plan", author });
     f.plans.setState(task.id, "approved", owner);
-    f.plans.save({ taskId: task.id, op: "replace", baseVersion: 1, body: "# Plan v2\n", summary: "Edit", author });
+    f.plans.save({ taskId: task.id, op: "replace", editKind: "scope", baseVersion: 1, body: "# Plan v2\n", summary: "Edit", author });
     f.threads.sendGate = undefined;
     release();
     await scanning;

@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, expect, it } from "vitest";
 import { fixtures } from "../schedule/fixture";
 import { setTriageEnabled } from "../triage/store";
-import { setQueueMode } from "./store";
 import { startQueueWaiting } from "./start-queue";
 import { autoFixture, resetAuto, restoreAuto } from "./auto-fixture";
 
@@ -41,10 +40,6 @@ it("rolls back the card, number, links and queue on errors, and explains triage"
   const missing = await create(["--blocked-by", predecessor.key, "--blocked-by", "ATT-99999"]);
   expect(missing.exitCode).not.toBe(0);
   expect(snapshot()).toEqual(before);
-  setQueueMode(f.db, f.tracker.id, "off");
-  expect((await create(["--blocked-by", predecessor.key])).stderr).toMatch(/queue is off/);
-  expect(snapshot()).toEqual(before);
-  setQueueMode(f.db, f.tracker.id, "on");
   setTriageEnabled(f.db, f.tracker.id, true);
   expect((await create([])).stderr).toMatch(/triage.*manager/i);
   expect(snapshot()).toEqual(before);

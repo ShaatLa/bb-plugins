@@ -5,7 +5,6 @@ import type { TriageRoute } from "../triage/store";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
-export type QueueMode = "off" | "on";
 export type QueuePhase = "closed" | "pre" | "work";
 
 export interface QueueEntry {
@@ -54,24 +53,6 @@ export function onQueueShifted(listener: (projectId: string, taskIds: readonly s
 }
 const notifyQueueShifted = (projectId: string, taskIds: readonly string[]) => { setTimeout(() => { for (const listener of shiftListeners) listener(projectId, taskIds); }, 0); };
 export const notifyQueueChanged = (projectId: string) => { setTimeout(() => { for (const listener of queueListeners) listener(projectId); }, 0); };
-
-/** `on` unless the owner turned it off; a project with no row (or a stored `trial` from before it was removed) is on. */
-export function queueMode(db: Database, projectId: string): QueueMode {
-  return db.prepare<[string], { mode: string }>("SELECT mode FROM queue_modes WHERE project_id=?").get(projectId)?.mode === "off" ? "off" : "on";
-}
-
-/** The owner's mode change, logged with its time. */
-export function setQueueMode(db: Database, projectId: string, mode: QueueMode, actor = "owner", authorize?: () => string): void {
-  db.transaction(() => {
-    const by = authorize?.() ?? actor;
-    const previous = queueMode(db, projectId);
-    if (previous === mode) return;
-    const at = nowIso();
-    db.prepare<[string, string, string]>("INSERT INTO queue_modes(project_id, mode, changed_at) VALUES (?,?,?) ON CONFLICT(project_id) DO UPDATE SET mode=excluded.mode, changed_at=excluded.changed_at").run(projectId, mode, at);
-    db.prepare<[string, string, string, string, string]>("INSERT INTO task_queue_log(change_id, at, project_id, action, actor, cause) VALUES (?,?,?,'mode',?,?)")
-      .run(randomUUID(), at, projectId, by, `${previous}->${mode}`);
-  })();
-}
 
 export function zoneOf(db: Database, projectId: string): Zone {
   const row = db.prepare<[string], { statuses: string | null; workflow_policy: string | null }>("SELECT statuses, workflow_policy FROM projects WHERE id=?").get(projectId);
@@ -151,10 +132,6 @@ export function assertMayEdit(db: Database, projectId: string, threadId: string,
   if (manager && actor === manager) return;
   if (threadId === START_QUEUE) throw new Error(`Only the project's manager${manager ? ` ${manager}` : ""} or the owner can change a card that has no lead`);
   throw new Error(`Only the lead ${threadId}${manager ? `, the project's manager ${manager}` : ""} or the owner can change this card`);
-}
-
-function assertQueueOn(db: Database, projectId: string): void {
-  if (queueMode(db, projectId) === "off") throw new Error("the queue is off in this project");
 }
 
 interface Change { changeId: string; at: string; projectId: string; actor: string }
@@ -245,7 +222,6 @@ function add(db: Database, input: { taskId: string; threadId?: string | undefine
     if (task.archived_at) throw new Error(`${task.key} is archived`);
     if (queuePhase(zone, task.status) === "closed") throw new Error(`${task.key} is already closed`);
     if (!internal) assertMayEdit(db, task.project_id, owner, input.actor);
-    assertQueueOn(db, task.project_id);
     const existing = rowOf(db, task.id);
     if (existing) throw new Error(`${task.key} is already queued #${existing.position} ${existing.thread_id === START_QUEUE ? "with" : "for"} ${ownerName(existing.thread_id)}; move or remove it first`);
     const rows = projectRows(db, task.project_id);

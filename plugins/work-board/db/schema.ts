@@ -435,6 +435,8 @@ export const MIGRATIONS: readonly Migration[] = [
    DROP TABLE project_slot_order_modes;
    ALTER TABLE task_triage DROP COLUMN critical;
    UPDATE git_sync_projects SET payload=json_remove(payload, '$.overlapRules', '$.overlapEnabled', '$.prWaitIgnoredChecks');`,
+  // Title discovery is always on. The other switches removed with it keep their columns and tables, which nothing reads any more.
+  "UPDATE git_sync_projects SET payload=json_remove(payload, '$.titleDiscovery');",
 ];
 
 /** Initialize a fresh database or open one already upgraded through 0.229.1. */

@@ -162,12 +162,6 @@ describe("one queue per project", () => {
     await expect(f.call("queueMove", { taskId: a2.id, position: 2, actor: "owner" })).rejects.toThrow(/behind another card of the same lead/);
   });
 
-  it("works with the queue off, as before", async () => {
-    const f = fixture();
-    const a = f.card("A", "todo");
-    f.db.prepare("INSERT INTO queue_modes(project_id, mode, changed_at) VALUES (?, 'off', ?)").run(f.tracker.id, new Date().toISOString());
-    await expect(addLead(f, a, LEAD_A)).rejects.toThrow(/the queue is off/);
-  });
 });
 
 describe("the public queue commands", () => {

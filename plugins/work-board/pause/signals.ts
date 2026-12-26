@@ -1,6 +1,6 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { inPilotScope, projectPolicies, staleRows } from "../attention/observe";
-import { endPauses, expireDuePauses, pauseMode, startSignalPause, type PauseRow } from "./store";
+import { endPauses, expireDuePauses, startSignalPause, type PauseRow } from "./store";
 import { sweepReturns } from "../queue/auto-dispatch";
 import { returnProjects } from "./returners";
 import { ORACLE_HELD, UNANSWERED_QUESTION } from "../db/waiting-on-owner";
@@ -29,9 +29,8 @@ export async function sweepPauseSignals(bb: BbPluginApi, store?: TasksApiStore):
   // After the commit, and without holding up the signal sweep below.
   void drainPauseExpiryNotices(bb);
   if (store && returnProjects(db).length) await sweepReturns(bb, store);
-  const modes = new Map(db.prepare<[], { project_id: string; mode: string }>("SELECT project_id,mode FROM pause_modes WHERE mode<>'off'").all().map(row => [row.project_id, row.mode]));
   const policies = projectPolicies(db);
-  const cards = staleRows(db).filter(row => modes.has(row.project_id) && !row.archived && policies.has(row.project_id) && inPilotScope(policies.get(row.project_id)!, row.status));
+  const cards = staleRows(db).filter(row => !row.archived && policies.has(row.project_id) && inPilotScope(policies.get(row.project_id)!, row.status));
   const ids = cards.map(card => card.id);
   const links = ids.length ? db.prepare<[string], { task_id: string; thread_id: string }>("SELECT task_id,thread_id FROM task_threads WHERE task_id IN (SELECT value FROM json_each(?)) AND live_status NOT IN ('completed','failed')").all(JSON.stringify(ids)) : [];
   const threadIds = [...new Set(links.map(link => link.thread_id))];
@@ -64,7 +63,6 @@ export async function sweepPauseSignals(bb: BbPluginApi, store?: TasksApiStore):
     for (const original of cards) {
       const card = currentCards.get(original.id);
       if (!card || card.archived || card.project_id !== original.project_id || !policies.has(card.project_id) || !inPilotScope(policies.get(card.project_id)!, card.status)) continue;
-      if (pauseMode(db, card.project_id) === "off") continue;
       const applied = true;
       for (const [signal, present] of [["held", card.held], ["owner_question", card.waiting_owner]] as const) {
         const existing = db.prepare<[string, string], PauseRow>("SELECT * FROM task_pauses WHERE task_id=? AND signal=?").get(card.id, signal);

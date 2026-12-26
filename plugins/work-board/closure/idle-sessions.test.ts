@@ -174,13 +174,6 @@ describe("closing a card archives its idle sessions", () => {
     expect(left(task)).toEqual(["Not archived after EXA-1 was closed:\n- @thread:thr_lead — has live child threads"]);
   });
 
-  it("writes no comment when archiving is off", async () => {
-    const { f, session, left } = await setup({ projectSettings: { archiveThreadsOnClose: "off" } });
-    const task = f.card();
-    session(task, "thr_lead");
-    await f.close(task);
-    expect(left(task)).toEqual([]);
-  });
 });
 
 describe("sessions a close keeps", () => {

@@ -201,7 +201,7 @@ describe("a narrowed lookback", () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(NOW);
     const f = setup(1);
-    await f.configure({ titleDiscovery: false });
+    await f.configure({});
     for (let number = 101; number <= 106; number++) f.seed(number, "manual");
     f.client.snapshot.mockImplementation(async (repository: string, number: number) => {
       vi.setSystemTime(Date.now() + 70_000);
@@ -250,7 +250,7 @@ describe("a narrowed lookback", () => {
 describe("parallel snapshot reads", () => {
   it("keeps at most four reads in flight, one per PR, and isolates a failed read", async () => {
     const f = setup(4);
-    await f.configure({ titleDiscovery: false });
+    await f.configure({});
     const numbers = Array.from({ length: 12 }, (_, index) => 101 + index);
     for (const number of numbers) f.seed(number, "manual");
     let flying = 0, peak = 0;
@@ -273,7 +273,7 @@ describe("parallel snapshot reads", () => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     vi.setSystemTime(NOW);
     const f = setup(2);
-    await f.configure({ titleDiscovery: false });
+    await f.configure({});
     for (const number of [101, 102, 103]) f.seed(number, "manual");
     const key = (number: number) => prIdentity({ repository: "example/service", number });
     const attempt = (number: number) => f.data.attempts(f.project.id).get(key(number))?.lastAttemptAt ?? null;
@@ -316,7 +316,7 @@ describe("parallel snapshot reads", () => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     vi.setSystemTime(NOW);
     const f = setup(1);
-    await f.configure({ titleDiscovery: false });
+    await f.configure({});
     const numbers = [101, 102, 103, 104, 105, 106];
     for (const number of numbers) f.seed(number, "manual");
     // A worker whose environment PR names a card makes the pass read PR text before its snapshots.
@@ -350,7 +350,7 @@ describe("parallel snapshot reads", () => {
 
   it("keeps the whole unread cohort on a quota pause and charges no attempt for reads that never committed", async () => {
     const f = setup(4);
-    await f.configure({ titleDiscovery: false });
+    await f.configure({});
     const numbers = Array.from({ length: 12 }, (_, index) => 101 + index);
     for (const number of numbers) f.seed(number, "manual");
     f.client.snapshot.mockImplementation(async (repository: string, number: number) => {

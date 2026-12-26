@@ -335,49 +335,48 @@ export function createGitSyncService(
       // Repositories whose scan reached the end of both listings: only these can show that a PR is outside the window.
       const inventory = new Map<string, Set<string>>();
       const listed = new Map<string, { updatedAt: string; state: "open" | "closed" }>();
-      if (config.titleDiscovery)
-        for (const repository of config.repositories) {
-          try {
-            const key = `${repository}:${config.lookbackDays}`;
-            let scan = discovery.get(key), mine = false;
-            if (!scan || Date.now() - scan.at > 30_000) {
-              mine = true;
-              scan = {
-                at: Date.now(),
-                promise: client.discover(repository, config.lookbackDays),
-              };
-              const created = scan;
-              scan.promise.then(() => {
-                if (current()) discovery.set(key, created);
-              }, () => {});
-            }
-            const pulls = await scan.promise;
-            if (!current()) return finish(["Configuration changed; retry sync"]);
-            for (const pr of pulls) {
-              listed.set(prIdentity({ repository, number: pr.number }), { updatedAt: pr.updated_at, state: pr.state });
-              for (const taskId of referencedTaskIds(pr.title))
-                discovered(taskId, pr.html_url, "title");
-            }
-            // Only a scan this pass started cost requests here; a shared one was paid for by the pass that began it.
-            if (mine) listingRequests += pulls.requests ?? 0;
-            if (pulls.complete === true) inventory.set(repository, new Set(pulls.map((pr) => prIdentity({ repository, number: pr.number }))));
-            else if (pulls.complete === false) {
-              // What was found is kept; the part not scanned is reported, and proves nothing about absence.
-              if (pulls.error !== undefined) discovery.delete(key);
-              if (pulls.error instanceof GithubDeferred) paused ??= pulls.error;
-              else {
-                tolerated++;
-                errors.push(pulls.error === undefined ? `${repository}: Discovery stopped at its page bound; older PRs in the window were not scanned` : report(repository, pulls.error));
-              }
-            }
-          } catch (error) {
-            if (!current()) return finish();
-            discovery.delete(`${repository}:${config.lookbackDays}`);
-            if (error instanceof GithubDeferred) { paused ??= error; continue; }
-            tolerated++;
-            errors.push(report(repository, error));
+      for (const repository of config.repositories) {
+        try {
+          const key = `${repository}:${config.lookbackDays}`;
+          let scan = discovery.get(key), mine = false;
+          if (!scan || Date.now() - scan.at > 30_000) {
+            mine = true;
+            scan = {
+              at: Date.now(),
+              promise: client.discover(repository, config.lookbackDays),
+            };
+            const created = scan;
+            scan.promise.then(() => {
+              if (current()) discovery.set(key, created);
+            }, () => {});
           }
+          const pulls = await scan.promise;
+          if (!current()) return finish(["Configuration changed; retry sync"]);
+          for (const pr of pulls) {
+            listed.set(prIdentity({ repository, number: pr.number }), { updatedAt: pr.updated_at, state: pr.state });
+            for (const taskId of referencedTaskIds(pr.title))
+              discovered(taskId, pr.html_url, "title");
+          }
+          // Only a scan this pass started cost requests here; a shared one was paid for by the pass that began it.
+          if (mine) listingRequests += pulls.requests ?? 0;
+          if (pulls.complete === true) inventory.set(repository, new Set(pulls.map((pr) => prIdentity({ repository, number: pr.number }))));
+          else if (pulls.complete === false) {
+            // What was found is kept; the part not scanned is reported, and proves nothing about absence.
+            if (pulls.error !== undefined) discovery.delete(key);
+            if (pulls.error instanceof GithubDeferred) paused ??= pulls.error;
+            else {
+              tolerated++;
+              errors.push(pulls.error === undefined ? `${repository}: Discovery stopped at its page bound; older PRs in the window were not scanned` : report(repository, pulls.error));
+            }
+          }
+        } catch (error) {
+          if (!current()) return finish();
+          discovery.delete(`${repository}:${config.lookbackDays}`);
+          if (error instanceof GithubDeferred) { paused ??= error; continue; }
+          tolerated++;
+          errors.push(report(repository, error));
         }
+      }
       if (!current()) return finish();
       const environmentTasks = new Map<string, Set<string>>();
       if (config.repositories.length === 1) {

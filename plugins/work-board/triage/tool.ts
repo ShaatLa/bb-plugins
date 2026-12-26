@@ -33,7 +33,7 @@ export function triageCard(db: ReturnType<BbPluginApi["storage"]["database"]>, s
     const project = task && store.tasks.getProject(task.projectId);
     if (!task || !project) throw new Error("the card or its project is gone");
     if (!triageEnabled(db, project.id)) throw new Error(`triage is off in project ${project.prefix}; turn it on with bb work-board config set triage on --project ${project.prefix}`);
-    if (!autoDispatchEnabled(db, project.id)) throw new Error("automatic dispatch is not active: it needs queueMode on and queueDispatchMode auto");
+    if (!autoDispatchEnabled(db, project.id)) throw new Error("automatic dispatch is not active: it needs queueDispatchMode auto");
     if (managerOf(db, project.id) !== input.caller) throw new Error("only the manager of the project may triage a card");
     if (task.archivedAt || isClosedStatus(project, task.status)) throw new Error(`${task.key} is closed or archived`);
     if (task.type === "epic") throw new Error(`${task.key} is an epic; epics are not triaged`);

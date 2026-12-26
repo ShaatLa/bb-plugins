@@ -43,14 +43,28 @@ it("compares expected with the current value, keeping array order", async () => 
   } finally { await harness.dispose(); }
 });
 
-it("lets an agent turn strictPlanning on and refuses turning it off without an authorization", async () => {
-  const { harness, set, store, project } = setup();
+it("answers on for planFreeze and strictPlanning, by key and in the full list, and refuses to write them", async () => {
+  const { harness, set, project } = setup();
   try {
-    expect(await set("strictPlanning", "on")).toMatchObject({ value: "on" });
-    expect(store.tasks.getProject(project.id)?.strictPlanning).toBe("on");
-    await expect(set("strictPlanning", "off")).rejects.toThrow("strict planning is turned off by the project manager or the owner");
-    await expect(set("strictPlanning", "maybe")).rejects.toThrow();
-    expect(store.tasks.getProject(project.id)?.strictPlanning).toBe("on");
+    const get = async (key?: string) => (await harness.callRpc("config.get", { projectId: project.id, ...(key ? { key } : {}) }) as { values: Record<string, unknown> }).values;
+    for (const key of ["planFreeze", "strictPlanning"]) {
+      expect(await get(key)).toEqual({ [key]: "on" });
+      for (const value of ["off", "on"]) await expect(set(key, value)).rejects.toThrow(`${key} is always on`);
+    }
+    expect(await get()).toMatchObject({ planFreeze: "on", strictPlanning: "on" });
+  } finally { await harness.dispose(); }
+});
+
+it("no longer knows the removed switches", async () => {
+  const { harness, set, project } = setup();
+  try {
+    const removed = ["queueMode", "autoPause", "leadIdleNotices", "archiveThreadsOnClose", "git.titleDiscovery", "notifyBlockerReports", "notifyQuestionReports", "notifyReadyReports"];
+    const all = (await harness.callRpc("config.get", { projectId: project.id }) as { values: Record<string, unknown> }).values;
+    for (const key of removed) {
+      expect(all).not.toHaveProperty([key]);
+      await expect(set(key, "off"), key).rejects.toThrow(`Unknown setting ${key}`);
+      await expect(harness.callRpc("config.get", { projectId: project.id, key }), key).rejects.toThrow(`Unknown setting ${key}`);
+    }
   } finally { await harness.dispose(); }
 });
 

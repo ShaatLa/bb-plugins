@@ -1,5 +1,4 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { queueMode } from "./store";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
@@ -20,9 +19,8 @@ export const queueDispatchMode = (db: Database, projectId: string): QueueDispatc
 
 export const autoDispatchSetting = (db: Database, projectId: string): boolean => queueDispatchMode(db, projectId) === "auto";
 
-/** Whether automatic dispatch is active now: the dispatch mode is `auto` and the queue itself is `on`. */
-export const autoDispatchEnabled = (db: Database, projectId: string): boolean =>
-  queueDispatchMode(db, projectId) === "auto" && queueMode(db, projectId) === "on";
+/** Whether automatic dispatch is active now. */
+export const autoDispatchEnabled = (db: Database, projectId: string): boolean => queueDispatchMode(db, projectId) === "auto";
 
 /** Writes `queueDispatchMode` after validating against the supported values (`remind` or `auto`). */
 export function setQueueDispatchMode(db: Database, projectId: string, value: unknown): QueueDispatchMode {

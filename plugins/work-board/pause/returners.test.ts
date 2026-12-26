@@ -16,7 +16,7 @@ import { fixtures } from "../schedule/fixture";
 import { returnPass } from "./return-pass";
 import { returnQueue, unreadClears } from "./returners";
 import { sweepPauseSignals } from "./signals";
-import { endPauses, setPauseMode, startManualPause, startSignalPause } from "./store";
+import { endPauses, startManualPause, startSignalPause } from "./store";
 
 const MINUTE = 60_000, HOUR = 60 * MINUTE;
 const HOLDER = "thr_holder", LEAD_C = "thr_lead_c";
@@ -404,7 +404,6 @@ describe("the queue window names places in the order they are given", () => {
 describe("cleared signals and owner questions", () => {
   it("returns a card that only waited for the owner at once, at a full limit", () => {
     const f = autoFixture();
-    setPauseMode(f.db, f.tracker.id, "on");
     const a = active(f, "A", LEAD_A);
     active(f, "H", HOLDER);
     f.limit(1);
@@ -432,7 +431,6 @@ describe("cleared signals and owner questions", () => {
     const f = autoFixture();
     const a = active(f, "A", LEAD_A), h = active(f, "H", HOLDER);
     f.limit(1);
-    setPauseMode(f.db, f.tracker.id, "on");
     startSignalPause(f.db, a.id, "background", LEAD_A, "background work", true);
     expect(endPauses(f.db, a.id, "signal_cleared", LEAD_A, { signal: "background", threadId: LEAD_A })).toBe(0);
     backgroundWork(f, 0);
@@ -459,7 +457,6 @@ describe("a cleared background signal is read again before its card returns", ()
     const f = autoFixture();
     const a = active(f, "A", LEAD_A), h = active(f, "H", HOLDER);
     f.limit(1);
-    setPauseMode(f.db, f.tracker.id, "on");
     startSignalPause(f.db, a.id, "background", LEAD_A, "background work", true);
     expect(endPauses(f.db, a.id, "signal_cleared", LEAD_A, { signal: "background", threadId: LEAD_A })).toBe(0);
     backgroundWork(f, 0);
@@ -757,7 +754,6 @@ describe("the queue names a returned card only while that return holds its slot"
 /** Card A waits on background work with limit 1; its slot is free until a test takes it. */
 function backgroundPaused() {
   const f = autoFixture();
-  setPauseMode(f.db, f.tracker.id, "on");
   const a = active(f, "A", LEAD_A);
   f.limit(1);
   startSignalPause(f.db, a.id, "background", LEAD_A, "background work", true);
@@ -939,7 +935,6 @@ describe("a clear that cannot be read keeps its place before a new start", () =>
 /** A has a manual pause over its background one, B became ready between A's deadline and A's clear, and H holds the only slot. */
 function mixed() {
   const f = autoFixture();
-  setPauseMode(f.db, f.tracker.id, "on");
   const a = active(f, "A", LEAD_A), b = active(f, "B", LEAD_C), h = active(f, "H", HOLDER);
   pause(f, a.id, MINUTE);
   pause(f, b.id, 2 * MINUTE);

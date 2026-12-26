@@ -1,7 +1,7 @@
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { expect, it } from "vitest";
 import { createStore, registerTasksApi } from "../api";
-import { setPauseMode, startManualPause } from "./store";
+import { startManualPause } from "./store";
 import { sweepPauseSignals } from "./signals";
 import { pauseTargets } from "./targets";
 
@@ -25,7 +25,6 @@ it("names only the predecessors that still hold the card, and keeps the stored r
   const { bb, harness, store, project, card, db, blocker } = await setup();
   const first = blocker("First");
   const second = blocker("Second");
-  setPauseMode(db, project.id, "on");
   await sweepPauseSignals(bb);
   const reason = async () => ((await harness.callRpc("listPauses", { taskId: card.id })) as { pauses: { signal: string; reason: string }[] }).pauses.find((p) => p.signal === "held")!.reason;
   const stored = await reason();
@@ -43,7 +42,6 @@ it("names the open questions: checks by number, decisions by prompt, never a hel
   const decision = await ask("decision", "Which of the two example approaches should the card take, given the long prompt?");
   const first = await ask("check", "First?");
   await ask("check", "Second?");
-  setPauseMode(db, project.id, "on");
   await sweepPauseSignals(bb);
   expect(((await harness.callRpc("listPauses", { taskId: card.id })) as { pauses: { reason: string }[] }).pauses[0]?.reason).toBeTruthy();
   const targets = () => pauseTargets(db, [], [card.id]).owner_question.get(card.id);
@@ -73,7 +71,6 @@ it("lists targets on the card meta, none on a manual pause, and reads Paused unt
   blocker("First");
   const other = await harness.callRpc("createTask", { projectId: project.id, title: "Other", status: "in_progress" }) as { ok: true; task: { id: string } };
   startManualPause(db, other.task.id, "Waiting for a reply from [the docs](https://example.com/docs)", 60_000, "owner");
-  setPauseMode(db, project.id, "on");
   await sweepPauseSignals(bb);
   const read = async () => ((await harness.callRpc("listTaskCardMeta", { taskIds: [card.id, other.task.id] })) as { metadata: { taskId: string; pauses?: unknown[]; activity?: { state: string | null } }[] }).metadata;
   const meta = await read();

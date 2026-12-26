@@ -173,7 +173,7 @@ describe("lifecycle SQL scope", () => {
           expect(f.harness.realtimeSignals.length - signalsBefore).toBe(
             count * signalsPerMapping,
           );
-          if (statementsPerMapping > 0) {
+          if (signalsPerMapping > 0) {
             expect(f.harness.realtimeSignals.slice(signalsBefore)).toEqual(
               expect.arrayContaining(
                 f.tasks.slice(0, count).flatMap((task) => [
@@ -206,15 +206,16 @@ describe("lifecycle SQL scope", () => {
             f.store.tasks.getTaskThread(f.mappings[count]!.id)?.liveStatus,
           ).toBe("working");
         };
-        await transition("active", "working", 0, 0);
+        // Every link of a starting turn is stamped as worked.
+        await transition("active", "working", 1, 0, 0);
         // +1 per mapping: the read that releases links of closed cards.
         await transition("idle", "idle", 4, 0);
         // +1 statement per mapping: the duplicate-comment lookup; comments:changed only when written
         await transition("error", "failed", 7, 1, 2);
         await transition("error", "failed", 0, 1);
-        await transition("active", "working", 4, 1);
+        await transition("active", "working", 5, 1);
         await transition("deleted", "completed", 7, 2, 2);
-        await transition("active", "completed", 0, 2);
+        await transition("active", "completed", 1, 2, 0);
         await transition("deleted", "completed", 0, 2);
       } finally {
         await f.dispose();
@@ -255,8 +256,6 @@ describe("lifecycle SQL scope", () => {
     const f = fixture(1, 1);
     try {
       await registerLifecycle(f.bb, f.store);
-      // The counts are the lifecycle's own: an archive decision running beside them would add to them.
-      f.store.tasks.updateProject(f.tasks[0]!.projectId, { archiveThreadsOnClose: "off" });
       for (const status of [
         "todo",
         "in_progress",
@@ -265,6 +264,8 @@ describe("lifecycle SQL scope", () => {
         "canceled",
       ] as const) {
         f.store.tasks.updateTask(f.tasks[0]!.id, { status });
+        // The counts are the lifecycle's own: the archive decision of a close settles first.
+        await new Promise((resolve) => setTimeout(resolve, 20));
         f.queries.length = 0;
         // Each idle is its own turn: a second idle of the same turn is a duplicate and does nothing. No SQL, no await.
         void f.store.closures.turnStarted({ id: "thr_worker_0", parentThreadId: null, environmentId: null }, []);
@@ -272,9 +273,9 @@ describe("lifecycle SQL scope", () => {
           thread: makeThreadResponse({ id: "thr_worker_0", status: "idle" }),
           lastAssistantText: null,
         });
-        // Closing evaluates the card's threads once (3 reads); a card with a closure also looks for turn-bound rows on idle,
+        // A card with a closure also looks for turn-bound rows on idle,
         // takes the turn's comparison (a read and a generation bump) and looks for owed notices.
-        expect(f.queries).toHaveLength({ todo: 5, done: 8, canceled: 5 }[status as string] ?? 1);
+        expect(f.queries).toHaveLength({ todo: 5, done: 5, canceled: 5 }[status as string] ?? 1);
         expect(f.store.tasks.getTaskThread(f.mappings[0]!.id)?.liveStatus).toBe(
           "idle",
         );

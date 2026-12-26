@@ -98,7 +98,7 @@ async function changeAnswer(slot: ReturnType<typeof renderSlot>) {
 
 it("moves an answered iteration decision into Earlier and opens it from the Plan status to change the answer", async () => {
   const { task, project, rpc, store } = setup();
-  store.tasks.updateProject(project.id, { planning: "optional", planFreeze: "on", maxPlanIterations: 1 });
+  store.tasks.updateProject(project.id, { planning: "optional", maxPlanIterations: 1 });
   const author = { kind: "agent", name: "Planner", threadId: "thr_example" };
   const write = (baseVersion: number) => rpc.saveTaskPlan!({
     taskId: task.id, op: "replace", baseVersion, author, summary: "Plan", body: `Plan ${baseVersion}`, editKind: "defect",
@@ -168,7 +168,7 @@ it("shows Oracle's wait and lets the owner take over an unchanged Oracle answer 
 });
 
 function limited(f: ReturnType<typeof setup>) {
-  f.store.tasks.updateProject(f.project.id, { planning: "optional", planFreeze: "on", maxPlanIterations: 1 });
+  f.store.tasks.updateProject(f.project.id, { planning: "optional", maxPlanIterations: 1 });
   const author = { kind: "agent", name: "Planner", threadId: "thr_example" };
   const write = (baseVersion: number) => f.rpc.saveTaskPlan!({ taskId: f.task.id, op: "replace", baseVersion, author, summary: "Plan", body: `Plan ${baseVersion}`, editKind: "defect" });
   return async () => {
@@ -1189,7 +1189,7 @@ it("names the card at the other end of a check replaced across cards, on both ca
 it.each([["Cut", 2, null], ["Cancel", 3, null], ["Cut after grant", 2, 0], ["Cancel after split", 3, 1]] as const)(
   "shows %s as read-only Earlier history", async (_label, terminalIndex, earlierIndex) => {
     const { task, project, rpc, store } = setup();
-    store.tasks.updateProject(project.id, { planning: "optional", planFreeze: "on", maxPlanIterations: 1 });
+    store.tasks.updateProject(project.id, { planning: "optional", maxPlanIterations: 1 });
     const author = { kind: "agent", name: "Planner", threadId: "thr_example" };
     await rpc.saveTaskPlan!({ taskId: task.id, op: "replace", baseVersion: 0, author, summary: "Plan", body: "Plan one" });
     await rpc.saveTaskPlan!({ taskId: task.id, op: "replace", baseVersion: 1, author, summary: "Plan", body: "Plan two" });

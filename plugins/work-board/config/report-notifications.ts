@@ -3,9 +3,6 @@ import { statusIconSchema, statusColorSchema, reportDefaultIcon, type StatusIcon
 import { assertNoSecrets } from "../shared/secret-guard";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
-export const REPORT_KEYS = { notifyReadyReports: "ready", notifyQuestionReports: "question", notifyBlockerReports: "blocker" } as const;
-export type ReportSettingKey = keyof typeof REPORT_KEYS;
-export type ActionReportKind = (typeof REPORT_KEYS)[ReportSettingKey];
 export type ReportRoute = "none" | "lead" | "manager" | "both" | "up";
 const defaults = ["ready", "question", "blocker"];
 const guidanceDefaults: Record<string, {when: string; action: string}> = {
@@ -78,20 +75,5 @@ export function setReportRoute(db: Database, projectId: string, kind: string, va
     db.prepare("INSERT INTO report_type_routes(project_id,kind,route) VALUES (?,?,?) ON CONFLICT(project_id,kind) DO UPDATE SET route=excluded.route").run(projectId, kind, value ?? "removed");
     if (value === null) { db.prepare("DELETE FROM report_type_guidance WHERE project_id=? AND kind=?").run(projectId, kind); db.prepare("DELETE FROM report_type_appearance WHERE project_id=? AND kind=?").run(projectId, kind); }
   })();
-  return value;
-}
-export function reportEnabled(db: Database, projectId: string, kind: ActionReportKind): boolean {
-  const route = reportRoute(db, projectId, kind); return route === "lead" || route === "both" || route === "up";
-}
-export function setReportEnabled(db: Database, projectId: string, key: ReportSettingKey, value: unknown): "on" | "off" {
-  if (value !== "on" && value !== "off") throw new Error(`${key} must be on or off`);
-  const kind = REPORT_KEYS[key], route = reportRoute(db, projectId, kind);
-  if (route === null) return "off";
-  // `up` already delivers; a switch left on keeps it, and a switch turned off silences it.
-  if (route === "up") { if (value === "off") setReportRoute(db, projectId, kind, "none"); return value; }
-  {
-    const manager = route === "manager" || route === "both";
-    setReportRoute(db, projectId, kind, value === "on" ? manager ? "both" : "lead" : manager ? "manager" : "none");
-  }
   return value;
 }

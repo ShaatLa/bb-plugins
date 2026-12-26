@@ -37,7 +37,7 @@ describe("the queueDispatchMode setting and queueAutoDispatch compatibility", ()
     expect(queueDispatchMode(f.db, f.tracker.id)).toBe("remind");
   });
 
-  it("keeps bidirectional compatibility with queueAutoDispatch across RPC, CLI, full reads and queueMode", async () => {
+  it("keeps bidirectional compatibility with queueAutoDispatch across RPC, CLI and full reads", async () => {
     const f = autoFixture();
     const fresh = f.store.tasks.createProject({ name: "Fresh", prefix: "FRS", color: "red" });
     expect(await f.call("config.get", { projectId: f.tracker.id, key: "queueAutoDispatch" })).toEqual({ projectId: f.tracker.id, values: { queueAutoDispatch: false } });
@@ -46,9 +46,7 @@ describe("the queueDispatchMode setting and queueAutoDispatch compatibility", ()
     expect(await f.call("config.get", { projectId: f.tracker.id, key: "queueDispatchMode" })).toEqual({ projectId: f.tracker.id, values: { queueDispatchMode: "auto" } });
     expect(autoDispatchSetting(f.db, fresh.id)).toBe(false);
 
-    // Canonical mode write updates legacy alias, regardless of queueMode.
-    await f.call("updateQueueMode", { projectId: f.tracker.id, mode: "off" });
-    expect(autoDispatchEnabled(f.db, f.tracker.id)).toBe(false);
+    // Canonical mode write updates legacy alias.
     expect(await f.call("config.get", { projectId: f.tracker.id, key: "queueAutoDispatch" })).toEqual({ projectId: f.tracker.id, values: { queueAutoDispatch: true } });
     await f.call("config.set", { projectId: f.tracker.id, key: "queueDispatchMode", value: "remind" });
     expect(await f.call("config.get", { projectId: f.tracker.id, key: "queueAutoDispatch" })).toEqual({ projectId: f.tracker.id, values: { queueAutoDispatch: false } });
@@ -100,14 +98,11 @@ describe("the queueDispatchMode setting and queueAutoDispatch compatibility", ()
     expect(JSON.stringify(captured.manifest)).not.toMatch(/queueDispatchMode|queueAutoDispatch/);
   });
 
-  it("needs the queue on as well, and remind mode leaves the manual queue, its commands and Start as they are", async () => {
+  it("remind mode leaves the manual queue, its commands and Start as they are", async () => {
     const f = autoFixture();
     f.auto(true);
     expect(autoDispatchEnabled(f.db, f.tracker.id)).toBe(true);
-    await f.call("updateQueueMode", { projectId: f.tracker.id, mode: "off" });
-    expect(autoDispatchEnabled(f.db, f.tracker.id)).toBe(false);
     expect(autoDispatchSetting(f.db, f.tracker.id)).toBe(true);
-    await f.call("updateQueueMode", { projectId: f.tracker.id, mode: "on" });
     f.auto(false);
     const a = f.card("A", "todo");
     await f.addLead(a, "thr_lead_a");

@@ -78,7 +78,7 @@ describe("code review findings", () => {
   });
 
   it("C1.6: a reopen while the parent is being looked up sends the parent nothing", async () => {
-    const f = await setup({ projectSettings: { archiveThreadsOnClose: "off" } });
+    const f = await setup();
     const task = f.card();
     f.world.threads.set("thr_a", { parentThreadId: "thr_parent" });
     f.link(task, "thr_a", { liveStatus: "working" });
@@ -87,8 +87,9 @@ describe("code review findings", () => {
     f.edit("thr_a");
     const hold = gate();
     f.world.getGate = hold.promise;
+    const reads = f.harness.sdk.callsTo("threads.get").length;
     const idle = f.emit("thread.idle", "thr_a");
-    await vi.waitFor(() => expect(f.harness.sdk.callsTo("threads.get").length).toBeGreaterThan(0));
+    await vi.waitFor(() => expect(f.harness.sdk.callsTo("threads.get").length).toBeGreaterThan(reads));
     f.store.tasks.updateTask(task.id, { status: "in_progress" });
     hold.open();
     await idle;

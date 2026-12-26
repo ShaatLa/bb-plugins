@@ -23,7 +23,7 @@ export function registerProjectSettingAuthorizeTool(bb: BbPluginApi, store: Task
   const db = bb.storage.database();
   bb.agents.registerTool({
     name: AUTHORIZE_SETTING_TOOL,
-    description: "Manager only: prepare a one-use authorization (valid 5 minutes) to change one setting of a project you manage that other agents cannot change, such as activeCardLimit, planning, queueMode, manager or statusRequiresApprovedPlan.<status-id>. Pass the returned reference as --authorization to bb work-board config set.",
+    description: "Manager only: prepare a one-use authorization (valid 5 minutes) to change one setting of a project you manage that other agents cannot change, such as activeCardLimit, planning, maxPlanIterations, manager or statusRequiresApprovedPlan.<status-id>. Pass the returned reference as --authorization to bb work-board config set.",
     parameters,
     async execute(input, ctx) {
       try {

@@ -362,15 +362,8 @@ export const projectSchema = z
     workflowPolicy: workflowPolicySchema.optional(),
     statuses: taskStatusesSchema.optional(),
     autoArchiveAfterDays: autoArchiveAfterDaysSchema.optional(),
-    /** Remind a card's lead that stopped with nothing to wake it, then the manager (default on). */
-    leadIdleNotices: archiveSettingSchema.optional(),
     leadIdleMinutes: leadIdleMinutesSchema.optional(),
     maxAgentCommentKb: maxAgentCommentKbSchema.optional(),
-    /** v21: archive the sessions linked to a card when it closes (default on). */
-    archiveThreadsOnClose: archiveSettingSchema.optional(),
-    /** v28: the spec-confirmation gate and the approved-plan freeze (default off). */
-    strictPlanning: archiveSettingSchema.optional(),
-    planFreeze: archiveSettingSchema.optional(),
     maxPlanIterations: maxPlanIterationsSchema.optional(),
     ownerLanguage: ownerLanguageSchema.optional(),
     /** v21: archive plan reviewers after approval and reviewers and checkers after 30 minutes idle (default on). */
@@ -709,14 +702,8 @@ const updateProjectInputSchema = z
     // Who the deletion moves are written as; the owner's app sends "You".
     authorName: nonBlankStringSchema.optional(),
     autoArchiveAfterDays: autoArchiveAfterDaysSchema.optional(),
-    /** Remind a card's lead that stopped with nothing to wake it, then the manager (default on). */
-    leadIdleNotices: archiveSettingSchema.optional(),
     leadIdleMinutes: leadIdleMinutesSchema.optional(),
     maxAgentCommentKb: maxAgentCommentKbSchema.optional(),
-    archiveThreadsOnClose: archiveSettingSchema.optional(),
-    /** v28: the spec-confirmation gate and the approved-plan freeze (default off). */
-    strictPlanning: archiveSettingSchema.optional(),
-    planFreeze: archiveSettingSchema.optional(),
     maxPlanIterations: maxPlanIterationsSchema.optional(),
     ownerLanguage: ownerLanguageSchema.optional(),
     /** v21: archive plan reviewers after approval and reviewers and checkers after 30 minutes idle (default on). */
@@ -735,12 +722,8 @@ const updateProjectInputSchema = z
       input.workflowPolicy !== undefined ||
       input.statuses !== undefined ||
       input.autoArchiveAfterDays !== undefined ||
-      input.leadIdleNotices !== undefined ||
       input.leadIdleMinutes !== undefined ||
       input.maxAgentCommentKb !== undefined ||
-      input.archiveThreadsOnClose !== undefined ||
-      input.strictPlanning !== undefined ||
-      input.planFreeze !== undefined ||
       input.maxPlanIterations !== undefined ||
       input.ownerLanguage !== undefined ||
       input.archiveReviewerOnApproval !== undefined ||
@@ -752,9 +735,7 @@ const updateProjectInputSchema = z
       input.folderId !== undefined ||
       input.linkedBbProjectId !== undefined,
     { message: "at least one project field must be updated" },
-  )
-  .refine((input) => input.strictPlanning === undefined || input.planFreeze === undefined,
-    { message: "Update strictPlanning or planFreeze, not both" });
+  );
 
 const updateLabelInputSchema = z
   .object({
@@ -1153,10 +1134,6 @@ export const tasksRpcContract = {
     input: z.object({projectId: z.string()}).strict(),
     output: z.object({projectId: z.string(), types: z.array(z.object({kind: z.string(), when: z.string().nullable(), action: z.string().nullable(), recipient: z.enum(["lead", "manager", "both", "up", "none"]), icon: statusIconSchema.or(z.literal("hidden")).nullable(), color: statusColorSchema.nullable(), effectiveIcon: statusIconSchema, effectiveColor: statusColorSchema, visible: z.boolean()}).strict())}).strict(),
   },
-  updatePauseMode: {
-    input: z.object({ projectId: idSchema, mode: z.enum(["off", "on"], { error: (issue) => (issue.input === "ab" ? "the A/B trial was ended; choose on or off" : undefined) }) }).strict(),
-    output: z.object({ mode: z.enum(["off", "on"]) }).strict(),
-  },
   // The project's one ordered queue of cards: each card names the lead it is queued for, or none. `queueList` is its read-only projection by lead.
   projectQueueList: {
     input: z.object({ projectId: idSchema }).strict(),
@@ -1207,10 +1184,6 @@ export const tasksRpcContract = {
       }).strict()),
       recent: z.array(z.object({ createdAt: z.string(), cause: z.string(), kind: z.enum(["executor", "parent"]), key: z.string(), status: z.string(), recipient: z.string().nullable(), state: z.string(), confirmedAt: z.string().nullable(), admittedAt: z.string().nullable(), withdrawnAt: z.string().nullable(), followed: z.enum(["status", "detached"]).nullable(), withdrawnBecause: z.string().nullable() }).strict()),
     }).strict(),
-  },
-  updateQueueMode: {
-    input: z.object({ projectId: idSchema, mode: z.enum(["off", "on"], { error: (issue) => (issue.input === "trial" ? "trial was removed; use on or off" : undefined) }) }).strict(),
-    output: z.object({ mode: z.enum(["off", "on"]) }).strict(),
   },
   // Scheduled card starts were removed: these four refuse whatever they are sent, with what to use instead.
   scheduleStart: { input: z.looseObject({}), output: z.never() },

@@ -419,7 +419,6 @@ it("freezes an existing field when a v27 import derives a new approval", async (
   const manifestPath = join(legacy, "project.json");
   const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
   manifest.version = 27;
-  delete manifest.project.strictPlanning;
   await writeFile(manifestPath, jsonText(manifest));
   const path = join(legacy, "tasks", `${task.id}.json`);
   const record = JSON.parse(await readFile(path, "utf8"));
@@ -1648,7 +1647,6 @@ describe("project archives", () => {
     const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
     delete manifest.project.doneRequiresReview;
     delete manifest.project.doneFromStatuses;
-    delete manifest.project.strictPlanning;
     delete manifest.project.specLabels;
     delete manifest.project.checkReadiness;
     manifest.version = 1;
@@ -1688,7 +1686,6 @@ describe("project archives", () => {
     const manifest = JSON.parse(await readFile(path, "utf8"));
     delete manifest.project.doneRequiresReview;
     delete manifest.project.doneFromStatuses;
-    delete manifest.project.strictPlanning;
     delete manifest.project.specLabels;
     delete manifest.project.checkReadiness;
     manifest.version = 2;
@@ -1725,7 +1722,6 @@ describe("project archives", () => {
     expect(manifest.version).toBe(30);
     delete manifest.project.doneRequiresReview;
     delete manifest.project.doneFromStatuses;
-    delete manifest.project.strictPlanning;
     delete manifest.project.specLabels;
     delete manifest.project.checkReadiness;
     await writeFile(path, jsonText({ ...manifest, version: 22 }));
@@ -1819,7 +1815,6 @@ describe("project archives", () => {
     expect(manifest.version).toBe(30);
     delete manifest.project.doneRequiresReview;
     delete manifest.project.doneFromStatuses;
-    delete manifest.project.strictPlanning;
     delete manifest.project.specLabels;
     delete manifest.project.checkReadiness;
     manifest.version = 21;
@@ -2368,7 +2363,6 @@ it("exports v17 typed questions and imports v16 owner tasks as plain tasks", asy
   expect(createStructuredStore(target.bb, target.store).listQuestions(source.task.id)).toEqual(structured.listQuestions(source.task.id));
   delete manifest.project.doneRequiresReview;
   delete manifest.project.doneFromStatuses;
-  delete manifest.project.strictPlanning;
   delete manifest.project.specLabels;
   delete manifest.project.checkReadiness;
   manifest.version = 16;
@@ -2427,7 +2421,6 @@ it("exports plans (v18+) with every version, refuses a differing local plan with
   // v17 archives have no plan key: they import and leave the local plan alone.
   delete manifest.project.doneRequiresReview;
   delete manifest.project.doneFromStatuses;
-  delete manifest.project.strictPlanning;
   delete manifest.project.specLabels;
   delete manifest.project.checkReadiness;
   manifest.version = 17;
@@ -2496,7 +2489,6 @@ it("exports v19 plan notes with their replies, refuses differing local notes wit
   const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
   delete manifest.project.doneRequiresReview;
   delete manifest.project.doneFromStatuses;
-  delete manifest.project.strictPlanning;
   delete manifest.project.specLabels;
   delete manifest.project.checkReadiness;
   manifest.version = 18;
@@ -2562,7 +2554,6 @@ it("round-trips configurable project statuses, their order and custom task stage
   // Earlier exporters could already write status metadata under v8.
   delete manifest.project.doneRequiresReview;
   delete manifest.project.doneFromStatuses;
-  delete manifest.project.strictPlanning;
   delete manifest.project.specLabels;
   delete manifest.project.checkReadiness;
   manifest.version = 8;
@@ -2709,7 +2700,6 @@ it("round-trips v16 current state and imports v15 without it", async () => {
   expect(target.store.tasks.getTask(source.task.id)).toEqual(source.store.tasks.getTask(source.task.id));
   delete manifest.project.doneRequiresReview;
   delete manifest.project.doneFromStatuses;
-  delete manifest.project.strictPlanning;
   delete manifest.project.specLabels;
   delete manifest.project.checkReadiness;
   manifest.version = 15;
@@ -2770,7 +2760,6 @@ describe("archive v20: reviewers, review history and planning", () => {
   const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
   delete manifest.project.doneRequiresReview;
   delete manifest.project.doneFromStatuses;
-  delete manifest.project.strictPlanning;
   delete manifest.project.specLabels;
   delete manifest.project.checkReadiness;
   manifest.version = 19;
@@ -2892,11 +2881,9 @@ describe("archive v20: reviewers, review history and planning", () => {
       await editProject(out, (manifest) => {
         delete manifest.project.doneRequiresReview;
         delete manifest.project.doneFromStatuses;
-        delete manifest.project.strictPlanning;
         delete manifest.project.specLabels;
         delete manifest.project.checkReadiness;
         manifest.version = 20;
-        delete manifest.project.archiveThreadsOnClose;
         delete manifest.project.archiveReviewerOnApproval;
       });
       const recordPath = join(out, "tasks", `${source.task.id}.json`);
@@ -3237,7 +3224,6 @@ describe("archive v20: reviewers, review history and planning", () => {
     const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
     delete manifest.project.doneRequiresReview;
     delete manifest.project.doneFromStatuses;
-    delete manifest.project.strictPlanning;
     delete manifest.project.specLabels;
     delete manifest.project.checkReadiness;
     manifest.version = 18;
@@ -3297,25 +3283,24 @@ describe("archive v21: thread-archive settings and links", () => {
     const manifest = JSON.parse(await readFile(path, "utf8"));
     delete manifest.project.doneRequiresReview;
     delete manifest.project.doneFromStatuses;
-    delete manifest.project.strictPlanning;
     delete manifest.project.specLabels;
     delete manifest.project.checkReadiness;
     manifest.version = 20;
-    delete manifest.project.archiveThreadsOnClose;
     delete manifest.project.archiveReviewerOnApproval;
     await writeFile(path, jsonText(manifest));
   };
 
-  it("round-trips both settings into a new project", async () => {
+  it("round-trips the reviewer setting into a new project", async () => {
     const source = await seed();
-    source.store.tasks.updateProject(source.project.id, { archiveThreadsOnClose: "off", archiveReviewerOnApproval: "off" });
+    source.store.tasks.updateProject(source.project.id, { archiveReviewerOnApproval: "off" });
     const out = await exportOf(source, "v21-settings");
     const manifest = JSON.parse(await readFile(join(out, "project.json"), "utf8"));
     expect(manifest.version).toBe(30);
-    expect(manifest.project).toMatchObject({ archiveThreadsOnClose: "off", archiveReviewerOnApproval: "off" });
+    expect(manifest.project).toMatchObject({ archiveReviewerOnApproval: "off" });
+    expect(manifest.project).not.toHaveProperty("archiveThreadsOnClose");
     const target = setup();
     await importProject(target.bb, target.store, out, false);
-    expect(target.store.tasks.getProject(source.project.id)).toMatchObject({ archiveThreadsOnClose: "off", archiveReviewerOnApproval: "off" });
+    expect(target.store.tasks.getProject(source.project.id)).toMatchObject({ archiveReviewerOnApproval: "off" });
   });
 
   it("gives a v20 snapshot's new project the defaults and never changes an existing project's own settings", async () => {
@@ -3324,15 +3309,15 @@ describe("archive v21: thread-archive settings and links", () => {
     await asV20(out);
     const fresh = setup();
     await importProject(fresh.bb, fresh.store, out, false);
-    expect(fresh.store.tasks.getProject(source.project.id)).toMatchObject({ archiveThreadsOnClose: "on", archiveReviewerOnApproval: "on" });
-    fresh.store.tasks.updateProject(source.project.id, { archiveThreadsOnClose: "off", archiveReviewerOnApproval: "off" });
+    expect(fresh.store.tasks.getProject(source.project.id)).toMatchObject({ archiveReviewerOnApproval: "on" });
+    fresh.store.tasks.updateProject(source.project.id, { archiveReviewerOnApproval: "off" });
     await importProject(fresh.bb, fresh.store, out, false);
     await importProject(fresh.bb, fresh.store, out, true);
-    expect(fresh.store.tasks.getProject(source.project.id)).toMatchObject({ archiveThreadsOnClose: "off", archiveReviewerOnApproval: "off" });
+    expect(fresh.store.tasks.getProject(source.project.id)).toMatchObject({ archiveReviewerOnApproval: "off" });
     // A v21 snapshot with other values does not overwrite them either.
     const v21 = await exportOf(source, "v21-other");
     await importProject(fresh.bb, fresh.store, v21, true);
-    expect(fresh.store.tasks.getProject(source.project.id)).toMatchObject({ archiveThreadsOnClose: "off", archiveReviewerOnApproval: "off" });
+    expect(fresh.store.tasks.getProject(source.project.id)).toMatchObject({ archiveReviewerOnApproval: "off" });
   });
 
   it("imports a closed card's links as never archivable and replays no close action", async () => {
@@ -3652,7 +3637,6 @@ describe("archive v30: the Overview field of the plan", () => {
     const db = source.bb.storage.database();
     const plans = createPlanStore(db, source.store.tasks);
     const notes = createPlanNoteStore(db, source.store.tasks, plans.head);
-    source.store.tasks.updateProject(source.project.id, { strictPlanning: "on" });
     plans.save({ taskId: source.task.id, op: "replace", baseVersion: 0, body, summary: "Plan", author: agent });
     plans.submit(source.task.id, agent, "thr_reviewer_a");
     notes.approve(source.task.id, reviewer, undefined, 1);
@@ -3701,7 +3685,7 @@ describe("archive v30: the Overview field of the plan", () => {
     const manifest = JSON.parse(await readFile(join(out, "project.json"), "utf8"));
     // A held acknowledged text is what makes the snapshot v35.
     expect(manifest.version).toBe(35);
-    expect(manifest.project).toMatchObject({ strictPlanning: "on" });
+    expect(manifest.project).not.toHaveProperty("strictPlanning");
     const plan = JSON.parse(await readFile(join(out, "tasks", `${source.task.id}.json`), "utf8")).plan;
     expect(plan).toMatchObject({ recapBaselineBody: SECTION, recapBody: "You get two tables.", recapRevision: 2, recapUpdatedBy: agent.name, recapAckRevision: 1, recapAckBy: "Owner", recapAckAt: expect.any(String), recapFirstAckAt: expect.any(String), scopeChangedAt: expect.any(String) });
     for (const field of V29) expect(plan).not.toHaveProperty(field);
@@ -3815,7 +3799,6 @@ describe("archive v30: the Overview field of the plan", () => {
     await importProject(target.bb, target.store, out, false);
     const head = createPlanStore(target.bb.storage.database(), target.store.tasks).capture(source.task.id)!;
     expect(head).toMatchObject({ approvedVersion: 1, scopeChangedAt: approvedAt, recapBody: null, recapRevision: 0, recapAckRevision: null });
-    expect(target.store.tasks.getProject(source.project.id)).toMatchObject({ strictPlanning: "on" });
   });
 
   it("refuses a field of a newer version, and a v29 or v30 plan that lacks its fields or carries the other version's", async () => {
@@ -3848,7 +3831,6 @@ describe("archive v30: the Overview field of the plan", () => {
     const out = await exportOf(source, "v27-in");
     await edit(out, (manifest, records) => {
       manifest.version = 27;
-      delete manifest.project.strictPlanning;
       for (const record of records) {
         for (const question of record.questions) { delete question.spec; for (const entry of question.history) delete entry.spec; }
         if (!record.plan) continue;
@@ -3857,7 +3839,6 @@ describe("archive v30: the Overview field of the plan", () => {
     });
     const target = setup();
     await importProject(target.bb, target.store, out, false);
-    expect(target.store.tasks.getProject(source.project.id)?.strictPlanning).toBe("off");
     expect(createPlanStore(target.bb.storage.database(), target.store.tasks).capture(source.task.id)).toMatchObject({ approvedVersion: 1, scopeChangedAt: null, recapBody: null, recapRevision: 0 });
   });
 
@@ -3865,7 +3846,6 @@ describe("archive v30: the Overview field of the plan", () => {
     const source = await seed();
     const db = source.bb.storage.database();
     const plans = createPlanStore(db, source.store.tasks);
-    source.store.tasks.updateProject(source.project.id, { strictPlanning: "on" });
     plans.save({ taskId: source.task.id, op: "replace", baseVersion: 0, body: BODY, summary: "Plan", author: agent });
     const [first, second, id] = [createUlid(), createUlid(), createUlid()];
     const now = new Date().toISOString();
@@ -4178,7 +4158,7 @@ describe("archive v34: the Overview gate facts", () => {
   /** A project with a plan approved by the critic, Recap r1, and the owner's Approve of it recorded with the gate on. */
   async function gateSnapshot(facts: boolean) {
     const source = await seed();
-    source.store.tasks.updateProject(source.project.id, { planning: "required", strictPlanning: "on" });
+    source.store.tasks.updateProject(source.project.id, { planning: "required" });
     const plans = createPlanStore(source.bb.storage.database(), source.store.tasks);
     plans.save({ taskId: source.task.id, op: "replace", baseVersion: 0, body: "# Plan\n\n## Steps\nDo it.\n", summary: "Plan", author: agentAuthor });
     plans.setState(source.task.id, "approved", ownerAuthor);
@@ -4287,7 +4267,6 @@ describe("Overview notes in an archive", () => {
   const author = { kind: "agent" as const, threadId: "thr_plan", name: "agent (thr_plan)" };
   async function withNotes() {
     const source = await seed();
-    source.store.tasks.updateProject(source.project.id, { strictPlanning: "on" });
     const db = source.bb.storage.database();
     const plans = createPlanStore(db, source.store.tasks);
     plans.save({ taskId: source.task.id, op: "replace", baseVersion: 0, body: "# Plan\n\nSteps.", summary: "First", author } as Parameters<typeof plans.save>[0]);
@@ -5045,37 +5024,53 @@ it("imports a paged v45 archive whose inline card carries a Context Pack history
   expect(JSON.parse(await readFile(join(again, "tasks", `${source.task.id}.json`), "utf8"))).not.toHaveProperty("contextPacks");
 });
 
-it("carries the stopped-lead settings as v47 only when one differs from its default", async () => {
+it("carries the stopped-lead minutes as v47 only when they differ from the default", async () => {
   const source = await seed();
   const read = async (out: string) => JSON.parse(await readFile(join(out, "project.json"), "utf8"));
   const plain = join(await directory(), "defaults");
   await exportProject(source.bb, source.store, source.project.id, plain);
   const before = await read(plain);
   expect(before.version).toBe(30);
-  expect(before.project).not.toHaveProperty("leadIdleNotices");
   expect(before.project).not.toHaveProperty("leadIdleMinutes");
   const older = setup();
   await importProject(older.bb, older.store, plain, false);
-  expect(older.store.tasks.getProject(source.project.id)).toMatchObject({ leadIdleNotices: "on", leadIdleMinutes: 10 });
+  expect(older.store.tasks.getProject(source.project.id)).toMatchObject({ leadIdleMinutes: 10 });
 
-  source.store.tasks.updateProject(source.project.id, { leadIdleNotices: "off", leadIdleMinutes: 25 });
+  source.store.tasks.updateProject(source.project.id, { leadIdleMinutes: 25 });
   const out = join(await directory(), "changed");
   await exportProject(source.bb, source.store, source.project.id, out);
   const manifest = await read(out);
   expect(manifest.version).toBe(47);
-  expect(manifest.project).toMatchObject({ leadIdleNotices: "off", leadIdleMinutes: 25 });
+  expect(manifest.project).toMatchObject({ leadIdleMinutes: 25 });
   const target = setup();
   await importProject(target.bb, target.store, out, false);
-  expect(target.store.tasks.getProject(source.project.id)).toMatchObject({ leadIdleNotices: "off", leadIdleMinutes: 25 });
+  expect(target.store.tasks.getProject(source.project.id)).toMatchObject({ leadIdleMinutes: 25 });
 
   await writeFile(join(out, "project.json"), jsonText({ ...manifest, version: 46 }));
-  await expect(importProject(setup().bb, setup().store, out, false)).rejects.toThrow("Stopped-lead reminder settings require archive v47");
+  await expect(importProject(setup().bb, setup().store, out, false)).rejects.toThrow("require archive v47");
 
   // A snapshot without the settings leaves a changed tracker alone on a plain import and restores the defaults on overwrite.
   await importProject(target.bb, target.store, plain, false);
-  expect(target.store.tasks.getProject(source.project.id)).toMatchObject({ leadIdleNotices: "off", leadIdleMinutes: 25 });
+  expect(target.store.tasks.getProject(source.project.id)).toMatchObject({ leadIdleMinutes: 25 });
   await importProject(target.bb, target.store, plain, true);
-  expect(target.store.tasks.getProject(source.project.id)).toMatchObject({ leadIdleNotices: "on", leadIdleMinutes: 10 });
+  expect(target.store.tasks.getProject(source.project.id)).toMatchObject({ leadIdleMinutes: 10 });
+});
+
+it("imports a snapshot that still carries the removed switches as off, and drops them", async () => {
+  const source = await seed();
+  const out = join(await directory(), "removed-switches");
+  await exportProject(source.bb, source.store, source.project.id, out);
+  const path = join(out, "project.json");
+  const manifest = JSON.parse(await readFile(path, "utf8"));
+  Object.assign(manifest.project, { strictPlanning: "off", leadIdleNotices: "off", archiveThreadsOnClose: "off" });
+  manifest.version = 47;
+  if (manifest.gitSync) manifest.gitSync.titleDiscovery = false;
+  await writeFile(path, jsonText(manifest));
+  const target = setup();
+  await importProject(target.bb, target.store, out, false);
+  const imported = target.store.tasks.getProject(source.project.id)!;
+  for (const key of ["strictPlanning", "leadIdleNotices", "archiveThreadsOnClose"]) expect(imported).not.toHaveProperty(key);
+  expect(imported.name).toBe(source.project.name);
 });
 
 it("compacts closed plan histories through the CLI and preserves markers on import", async () => {

@@ -43,7 +43,7 @@ async function run(table: Record<string, unknown>, sink: (typeof SINKS)[number],
   const service = gitSyncService(host.bb, store, { discover: async () => [], referenceText: async () => "", snapshot: async () => { throw new Error("not used"); } } as never);
   registerTasksApi(host.bb, store);
   const project = store.tasks.createProject({ name: "One", prefix: "ONE", color: "blue" });
-  await service.handlers.setGitSyncConfig({ projectId: project.id, config: gitSyncConfigSchema.parse({ repositories: [REPO], titleDiscovery: false }) });
+  await service.handlers.setGitSyncConfig({ projectId: project.id, config: gitSyncConfigSchema.parse({ repositories: [REPO] }) });
   registerTasksCli(host.bb, store, { status: "ok" } as never);
   const calls: string[] = [];
   process.env.GH_TOKEN = "token-example";

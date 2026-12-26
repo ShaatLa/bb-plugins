@@ -133,7 +133,7 @@ describe("C2.4: the close result is the state after the evaluation, including an
 
 describe("C2.5: a notice is dropped inside the delivery when the card was reopened", () => {
   it("sends nothing when the card is reopened while the queue read is blocked", async () => {
-    const f = await setup({ projectSettings: { archiveThreadsOnClose: "off" } });
+    const f = await setup();
     const task = f.card();
     f.world.threads.set("thr_a", { parentThreadId: "thr_parent" });
     f.link(task, "thr_a", { liveStatus: "working" });

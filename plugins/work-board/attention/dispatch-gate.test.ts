@@ -4,7 +4,7 @@ import { boundWaitDecision } from "../shared/wait-reason";
 import { hostAccepts } from "./host-wait-contract";
 import { makeMessageDispatchHookContext, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { registerLifecycle } from "../lifecycle";
-import { endPauses, recordExpiredManualPause, setPauseMode, startManualPause } from "../pause/store";
+import { endPauses, recordExpiredManualPause, startManualPause } from "../pause/store";
 import { drainPauseExpiryNotices, noticeText } from "../pause/expiry";
 import { deliverReport, deliverWithReceipt, notifyThread } from "../steer";
 import { setup, startTurn } from "./fixtures";

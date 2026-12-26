@@ -517,21 +517,16 @@ describe("a stopped lead", () => {
     expect(f.sent(MANAGER)).toHaveLength(1);
   });
 
-  it("has its own switch and threshold, independent of PR notices and Automatic pause", async () => {
+  it("has its own threshold, and reminds where the removed switch was stored as off", async () => {
     const f = setup();
+    f.db.prepare("UPDATE projects SET lead_idle_notices='off' WHERE id=?").run(f.project.id);
+    f.store.tasks.updateProject(f.project.id, { leadIdleMinutes: 30 });
     f.card("Example");
     await f.observe();
-    await f.at(11);
-    f.store.tasks.updateProject(f.project.id, { leadIdleNotices: "off" });
-    await f.at(12);
-    expect(f.queued(LEAD)).toEqual([]);
-    await f.at(60);
-    expect(f.world.sends).toHaveLength(1);
-    f.store.tasks.updateProject(f.project.id, { leadIdleNotices: "on", leadIdleMinutes: 30 });
-    await f.at(89);
-    expect(f.world.sends).toHaveLength(1);
-    await f.at(91);
-    expect(f.sent(LEAD)).toHaveLength(2);
+    await f.at(29);
+    expect(f.world.sends).toHaveLength(0);
+    await f.at(31);
+    expect(f.sent(LEAD)).toHaveLength(1);
     // A project with a sent notice can still be deleted.
     expect(f.store.tasks.deleteProject(f.project.id)).toBe(true);
   });

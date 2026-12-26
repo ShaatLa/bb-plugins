@@ -118,7 +118,7 @@ describe("status gate in a project that requires planning", () => {
     withPlan(task.id, "approved");
     // The plan loses approval with a new version: the card is not pushed out and keeps moving.
     store.tasks.updateTask(task.id, { title: "Edited while unapproved" });
-    expect(await call("saveTaskPlan", { taskId: task.id, summary: "More", author, op: "replace", baseVersion: 1, body: `${PLAN}More.\n` })).toMatchObject({ ok: true, plan: { state: "draft" } });
+    expect(await call("saveTaskPlan", { taskId: task.id, summary: "More", author, op: "replace", editKind: "scope", baseVersion: 1, body: `${PLAN}More.\n` })).toMatchObject({ ok: true, plan: { state: "draft" } });
     expect(status(task.id)).toBe("in_progress");
     expect(await call("updateTask", { taskId: task.id, status: "in_review", authorName: "You" })).toMatchObject({ ok: true });
     expect(await call("updateTask", { taskId: task.id, status: "done", authorName: "You" })).toMatchObject({ ok: true });
@@ -347,7 +347,7 @@ describe("automatic moves", () => {
     const f = setup("required", { onSend: () => lose() });
     const task = f.card("Approved", { status: "planning" });
     f.withPlan(task.id, "approved");
-    lose = () => void f.plans.save({ taskId: task.id, op: "replace", baseVersion: 1, body: `${PLAN}Changed.\n`, summary: "Edit", author });
+    lose = () => void f.plans.save({ taskId: task.id, op: "replace", editKind: "scope", baseVersion: 1, body: `${PLAN}Changed.\n`, summary: "Edit", author });
     await f.call("delegateToThread", { taskId: task.id, threadId: "thr_existing" });
     expect(f.status(task.id)).toBe("planning");
     const texts = f.sent().map((entry) => entry[0].input[0]!.text);
@@ -371,7 +371,7 @@ describe("automatic moves", () => {
     const { card, withPlan, call, status, sent, plans, store } = setup("required", { onSend: () => lose() });
     const task = card("Approved");
     withPlan(task.id, "approved");
-    lose = () => void plans.save({ taskId: task.id, op: "replace", baseVersion: 1, body: `${PLAN}Changed.\n`, summary: "Edit", author });
+    lose = () => void plans.save({ taskId: task.id, op: "replace", editKind: "scope", baseVersion: 1, body: `${PLAN}Changed.\n`, summary: "Edit", author });
     await call("delegateToThread", { taskId: task.id, threadId: "thr_existing" });
     expect(status(task.id)).toBe("todo");
     expect(store.tasks.listTaskThreads(task.id)).toHaveLength(1);
@@ -385,7 +385,7 @@ describe("automatic moves", () => {
     const spawned = setup("required", { onSpawn: () => loseAgain() });
     const other = spawned.card("Approved");
     spawned.withPlan(other.id, "approved");
-    loseAgain = () => void spawned.plans.save({ taskId: other.id, op: "replace", baseVersion: 1, body: `${PLAN}Changed.\n`, summary: "Edit", author });
+    loseAgain = () => void spawned.plans.save({ taskId: other.id, op: "replace", editKind: "scope", baseVersion: 1, body: `${PLAN}Changed.\n`, summary: "Edit", author });
     await spawned.call("delegate", { taskId: other.id, presetId: spawned.preset.id });
     expect(spawned.status(other.id)).toBe("todo");
     expect(spawned.sent().map((entry) => entry[0].threadId)).toEqual(["thr_spawned"]);
@@ -434,7 +434,7 @@ describe("notice to executors", () => {
     executors(f, task.id);
     f.withPlan(task.id, "approved");
     // A new version: the saving thread is left out, the completed thread is not active.
-    await f.call("saveTaskPlan", { taskId: task.id, summary: "More", author, op: "replace", baseVersion: 1, body: `${PLAN}More.\n` });
+    await f.call("saveTaskPlan", { taskId: task.id, summary: "More", author, op: "replace", editKind: "scope", baseVersion: 1, body: `${PLAN}More.\n` });
     expect(f.sent().map((entry) => entry[0].threadId)).toEqual(["thr_executor"]);
     expect(f.sent()[0]![0].input[0]!.text).toContain("EXA-1 · plan v2 is draft (a new version was saved); it is no longer approved");
     // Owner feedback: the decision-message recipients (the version's author) get no extra notice.
@@ -447,7 +447,7 @@ describe("notice to executors", () => {
     const after = f.sent().slice(before).map((entry) => [entry[0].threadId, entry[0].input[0]!.text.includes("changes were requested")]);
     expect(after).toEqual([["thr_author", false], ["thr_executor", true]]);
     // setTaskPlanState out of approved.
-    f.plans.save({ taskId: task.id, op: "replace", baseVersion: 2, body: `${PLAN}Three.\n`, summary: "x", author });
+    f.plans.save({ taskId: task.id, op: "replace", editKind: "scope", baseVersion: 2, body: `${PLAN}Three.\n`, summary: "x", author });
     f.plans.setState(task.id, "approved", owner);
     f.store.tasks.updateTask(task.id, { status: "in_progress" });
     const sentBefore = f.sent().length;
@@ -462,7 +462,7 @@ describe("notice to executors", () => {
     f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: "thr_parent", presetName: "Parent thread", title: "Parent", liveStatus: "idle", linkOrigin: "parent" });
     f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: "thr_gone", presetName: "Default", title: "Gone", liveStatus: "working" });
     f.withPlan(task.id, "approved");
-    await f.call("saveTaskPlan", { taskId: task.id, summary: "More", author, op: "replace", baseVersion: 1, body: `${PLAN}More.\n` });
+    await f.call("saveTaskPlan", { taskId: task.id, summary: "More", author, op: "replace", editKind: "scope", baseVersion: 1, body: `${PLAN}More.\n` });
     expect(f.sent()).toEqual([]);
   });
 
@@ -485,18 +485,18 @@ describe("notice to executors", () => {
     const todo = f.card("Todo");
     executors(f, todo.id);
     f.withPlan(todo.id, "approved");
-    await f.call("saveTaskPlan", { taskId: todo.id, summary: "More", author: { ...author, threadId: "thr_other", name: "agent (thr_other)" }, op: "replace", baseVersion: 1, body: `${PLAN}More.\n` });
+    await f.call("saveTaskPlan", { taskId: todo.id, summary: "More", author: { ...author, threadId: "thr_other", name: "agent (thr_other)" }, op: "replace", editKind: "scope", baseVersion: 1, body: `${PLAN}More.\n` });
     expect(f.sent()).toEqual([]);
     const working = f.card("Working", { status: "in_progress" });
     executors(f, working.id);
     f.withPlan(working.id, "draft");
-    await f.call("saveTaskPlan", { taskId: working.id, summary: "More", author, op: "replace", baseVersion: 1, body: `${PLAN}More.\n` });
+    await f.call("saveTaskPlan", { taskId: working.id, summary: "More", author, op: "replace", editKind: "scope", baseVersion: 1, body: `${PLAN}More.\n` });
     expect(f.sent()).toEqual([]);
     f.plans.setState(working.id, "approved", owner);
     f.harness.sdk.stub("threads.send", async () => {
       throw new Error("thread is gone");
     });
-    expect(await f.call("saveTaskPlan", { taskId: working.id, summary: "Again", author, op: "replace", baseVersion: 2, body: `${PLAN}Again.\n` })).toMatchObject({ ok: true, plan: { version: 3, state: "draft" } });
+    expect(await f.call("saveTaskPlan", { taskId: working.id, summary: "Again", author, op: "replace", editKind: "scope", baseVersion: 2, body: `${PLAN}Again.\n` })).toMatchObject({ ok: true, plan: { version: 3, state: "draft" } });
   });
 });
 

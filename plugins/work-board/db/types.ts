@@ -35,12 +35,8 @@ export interface Folder {
 export interface Project {
   workflowPolicy?: import("../shared/workflow-policy.js").WorkflowPolicy;
   autoArchiveAfterDays?: ProjectContract["autoArchiveAfterDays"];
-  leadIdleNotices?: ProjectContract["leadIdleNotices"];
   leadIdleMinutes?: ProjectContract["leadIdleMinutes"];
   maxAgentCommentKb?: ProjectContract["maxAgentCommentKb"];
-  archiveThreadsOnClose?: ProjectContract["archiveThreadsOnClose"];
-  strictPlanning?: ProjectContract["strictPlanning"];
-  planFreeze?: ProjectContract["planFreeze"];
   maxPlanIterations?: ProjectContract["maxPlanIterations"];
   ownerLanguage?: ProjectContract["ownerLanguage"];
   archiveReviewerOnApproval?: ProjectContract["archiveReviewerOnApproval"];
@@ -195,12 +191,8 @@ export interface CreateProjectInput {
 export interface UpdateProjectInput {
   workflowPolicy?: import("../shared/workflow-policy.js").WorkflowPolicy;
   autoArchiveAfterDays?: ProjectContract["autoArchiveAfterDays"];
-  leadIdleNotices?: ProjectContract["leadIdleNotices"];
   leadIdleMinutes?: ProjectContract["leadIdleMinutes"];
   maxAgentCommentKb?: ProjectContract["maxAgentCommentKb"];
-  archiveThreadsOnClose?: ProjectContract["archiveThreadsOnClose"];
-  strictPlanning?: ProjectContract["strictPlanning"];
-  planFreeze?: ProjectContract["planFreeze"];
   maxPlanIterations?: ProjectContract["maxPlanIterations"];
   ownerLanguage?: ProjectContract["ownerLanguage"];
   archiveReviewerOnApproval?: ProjectContract["archiveReviewerOnApproval"];

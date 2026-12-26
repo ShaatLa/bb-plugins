@@ -2,7 +2,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { createStore, registerTasksApi } from ".";
 import { samplePauses } from "../pause/sample";
-import { setPauseMode } from "../pause/store";
 import { DEFAULT_TASK_STATUSES } from "../shared/statuses";
 import { resolveRoles } from "../shared/status-roles";
 import { getWorkflowPolicy, workflowPolicySchema } from "../shared/workflow-policy";
@@ -64,7 +63,6 @@ describe("pilot scope", () => {
     f.store.tasks.updateProject(f.project.id, { workflowPolicy: workflowPolicySchema.parse({ ...getWorkflowPolicy(f.current()), inProgressStatus: "todo", reviewStatus: null }) });
     const cards = new Map(all.map((status) => [status, f.store.tasks.createTask({ projectId: f.project.id, title: status, status })]));
     for (const status of cards.keys()) expect({ status, scope: inPilotScope(getWorkflowPolicy(f.current()), status) }).toEqual({ status, scope: pilot.includes(status) });
-    setPauseMode(f.db, f.project.id, "on");
     samplePauses(f.bb, Date.now());
     const sampled = f.db.prepare<[], { status: string; in_scope: number }>("SELECT status, in_scope FROM pause_samples").all();
     // pause samples cover pilot statuses and the planning status only; each sampled pilot card is in scope

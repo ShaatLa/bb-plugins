@@ -9,7 +9,7 @@ import { registerDispatchGate } from "../attention/dispatch-gate";
 import { MANAGER } from "../attention/fixtures";
 import { MAX_PAUSE_MS } from "../shared/pause";
 import { sweepPauseSignals } from "../pause/signals";
-import { setPauseMode, startManualPause, startSignalPause } from "../pause/store";
+import { startManualPause, startSignalPause } from "../pause/store";
 import { fixture as baseFixture, fixtures } from "../schedule/fixture";
 import { admit, inspectAdmission, reserveSlot, turnStartCheck, OccupancyProofRefusal, ProjectLimitRefusal } from "./admission";
 import { computeOccupancy, readWorkFacts, type CardWork, type WorkFacts } from "./occupancy";
@@ -53,7 +53,6 @@ function setup() {
     return listed;
   });
   registerDispatchGate(f.bb, f.store);
-  setPauseMode(f.db, f.tracker.id, "on");
   const hook = f.harness.registrations.hooks["message.dispatch"]!;
   /** The host starts the turn of one agent's row: it records the input, under its envelope, as a turn request. */
   const begin = async (threadId: string, [row]: Row[]) => {
@@ -1320,17 +1319,6 @@ describe("a command that outlives its turn keeps the slot and hands it over when
     s.host.afterList = () => { s.host.afterList = undefined; end(s); };
     await sweep(s);
     expect(pauses(s.f, s.a.task.id)).toEqual([]);
-  });
-
-  it("does not report ended work when switching automatic pause off leaves a running command's card waiting", async () => {
-    const s = await full();
-    backgroundOn(s, "thr_exec_a", s.a.task.id);
-    // No episode is admitted by the store-less sweep, so ending the pause needs a new slot.
-    await sweepPauseSignals(s.f.bb);
-    setPauseMode(s.f.db, s.f.tracker.id, "off");
-    expect(s.running.get("thr_exec_a")).toBe(1);
-    expect(pauses(s.f, s.a.task.id)).toHaveLength(1);
-    expect(waits(s).map((row) => row.detail)).toEqual(["background pause cleared; waiting for a slot"]);
   });
 
   it.each<[string, (s: S) => void, "another card's"?]>([

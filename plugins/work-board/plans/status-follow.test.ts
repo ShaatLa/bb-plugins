@@ -48,7 +48,7 @@ async function setup(planning: "optional" | "required" = "optional") {
   };
   const save = (taskId: string, extra: Record<string, unknown> = {}) => {
     const version = plans.head(taskId)?.version ?? 0;
-    return plans.save({ taskId, op: "replace", baseVersion: version, body: `# Plan\n\nStep ${version + 1}.\n`, summary: "Plan", author, ...extra } as never);
+    return plans.save({ taskId, op: "replace", baseVersion: version, body: `# Plan\n\nStep ${version + 1}.\n`, summary: "Plan", author, editKind: "scope", ...extra } as never);
   };
   const approve = (taskId: string) => plans.setState(taskId, "approved", owner);
   const status = (taskId: string) => store.tasks.getTask(taskId)!.status;
@@ -185,7 +185,6 @@ describe("an approved plan that changes or loses approval returns the card to Pl
 
   it.each(Object.keys(changes) as (keyof typeof changes)[])("on %s, from In progress and from In review, keeping the lead and sessions", async (change) => {
     const f = await setup();
-    f.store.tasks.updateProject(f.project.id, { planFreeze: "on" });
     for (const from of ["in_progress", "in_review"]) {
       const task = f.working(from, { title: from });
       f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: "thr_executor", presetName: "Agent", title: "Executor", liveStatus: "working", linkOrigin: "manual" });
@@ -200,7 +199,7 @@ describe("an approved plan that changes or loses approval returns the card to Pl
   it("answers a plan save with where the card went, and moves nothing for a later unapproved version", async () => {
     const f = await setup();
     const task = f.working();
-    const save = (baseVersion: number) => f.call("saveTaskPlan", { taskId: task.id, op: "replace", baseVersion, body: `# Plan\n\nSave ${baseVersion}.\n`, summary: "Edit", author });
+    const save = (baseVersion: number) => f.call("saveTaskPlan", { taskId: task.id, op: "replace", baseVersion, body: `# Plan\n\nSave ${baseVersion}.\n`, summary: "Edit", author, editKind: "scope" });
     expect(await save(1)).toMatchObject({ ok: true, movedTo: { status: "planning", label: "Planning" } });
     f.place(task.id, "in_progress", BY_HAND);
     expect(await save(2)).toMatchObject({ ok: true, movedTo: null });
@@ -212,7 +211,7 @@ describe("an approved plan that changes or loses approval returns the card to Pl
     const task = f.working();
     // The delegated session is the card's executor, so it gets the notice and the lead does not.
     f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: "thr_executor", presetName: "Agent", title: "Executor", liveStatus: "working", linkOrigin: "delegate_existing" });
-    await f.call("saveTaskPlan", { taskId: task.id, op: "replace", baseVersion: 1, body: "# Plan\n\nMore.\n", summary: "Edit", author });
+    await f.call("saveTaskPlan", { taskId: task.id, op: "replace", baseVersion: 1, body: "# Plan\n\nMore.\n", summary: "Edit", author, editKind: "scope" });
     expect(f.status(task.id)).toBe("planning");
     const sent = (f.harness.sdk.callsTo("threads.send") as [{ threadId: string; input: { text: string }[] }][]).filter(([args]) => args.threadId === "thr_executor");
     expect(sent.map(([args]) => args.input[0]!.text).join("\n")).toContain("it is no longer approved");

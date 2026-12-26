@@ -107,7 +107,6 @@ export const REASON = {
   parentLink: "parent of a linked session",
   children: "has live child threads",
   waiting: "waiting for its child sessions",
-  off: "archiving off",
   gone: "already archived or deleted",
   newTurn: "new turn after close",
   restart: "restarted before the turn ended",
@@ -141,21 +140,20 @@ export function createClosureStore(db: Database) {
   }
 
   /**
-   * Opens a closure inside the status transaction: one row per link of the card. Where the project archives, every
-   * session is a candidate, whoever started it, except a parent fallback that was given no role; kept with the reason
-   * otherwise.
+   * Opens a closure inside the status transaction: one row per link of the card. Every session is a candidate, whoever
+   * started it, except a parent fallback that was given no role; that one is kept with the reason.
    */
-  function open(taskId: string, closerThreadId: string | null, archiveOn: boolean): string {
+  function open(taskId: string, closerThreadId: string | null): string {
     const id = randomUUID();
     db.prepare("INSERT INTO task_closures (id, task_id, closed_at, closed_by_thread) VALUES (?, ?, ?, ?)").run(id, taskId, new Date().toISOString(), closerThreadId);
     const links = db.prepare<[string], { id: string; thread_id: string; live_status: string; created_for_task: number; link_origin: string | null; role: string | null }>(
       "SELECT id, thread_id, live_status, created_for_task, link_origin, role FROM task_threads WHERE task_id = ?",
     ).all(taskId);
     for (const link of links) {
-      const reason = !archiveOn ? REASON.off : link.link_origin === "parent" && link.role === null ? REASON.parentLink : null;
+      const reason = link.link_origin === "parent" && link.role === null ? REASON.parentLink : null;
       insertRow(id, link.thread_id, { id: link.id, liveStatus: link.live_status, origin: link.link_origin, created: link.created_for_task === 1 }, reason ? "kept" : "candidate", reason);
     }
-    // In autonomous mode the card's own Oracle ends here, whatever the project's archiving says; in test mode it stays bound.
+    // In autonomous mode the card's own Oracle ends here; in test mode it stays bound.
     const oracles = db.prepare<[string], { thread_id: string }>(
       "SELECT o.thread_id FROM oracle_sessions o JOIN oracle_settings s ON s.tracker_id = o.tracker_id WHERE o.task_id = ? AND CASE o.audience WHEN 'ui' THEN s.ui_mode ELSE s.mode END = 'autonomous'",
     ).all(taskId);
@@ -198,13 +196,13 @@ export function createClosureStore(db: Database) {
    * Board spawned the session. An authoritative spawn
    * link upgrades a row title discovery already wrote as kept, instead of adding a second one.
    */
-  function addLate(taskId: string, link: { id: string; threadId: string; liveStatus: string; spawned: boolean; origin: string | null }, archiveOn: boolean): string | null {
+  function addLate(taskId: string, link: { id: string; threadId: string; liveStatus: string; spawned: boolean; origin: string | null }): string | null {
     const closureId = currentId(taskId);
     if (!closureId) return null;
-    const candidate = link.spawned && archiveOn;
+    const candidate = link.spawned;
     const existing = row(closureId, link.threadId);
     const snapshot = { id: link.id, liveStatus: link.liveStatus, origin: link.origin, created: link.spawned };
-    if (!existing) insertRow(closureId, link.threadId, snapshot, candidate ? "candidate" : "kept", candidate ? null : archiveOn ? REASON.afterClose : REASON.off);
+    if (!existing) insertRow(closureId, link.threadId, snapshot, candidate ? "candidate" : "kept", candidate ? null : REASON.afterClose);
     else if (existing.action === "kept" && candidate)
       db.prepare("UPDATE closure_threads SET action = 'candidate', reason = NULL, link_id = ?, live_status = ?, link_origin = ?, link_created = 1 WHERE closure_id = ? AND thread_id = ?").run(link.id, link.liveStatus, link.origin, closureId, link.threadId);
     return closureId;

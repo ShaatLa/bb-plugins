@@ -11,8 +11,7 @@ import { readOracleSettings, uiOracleEnabled, writeOracleBinding, writeOracleCar
 import { ORACLE_CARD_SETTINGS, oracleSettingOf, type OracleCardSetting } from "../shared/oracle";
 import { attentionService } from "../attention/service";
 import { consumeManagerGrant, currentManagerGrantAuthority } from "../manager-grants/grants";
-import { pauseMode, setPauseMode } from "../pause/store";
-import { notifyQueueChanged, queueMode, setQueueMode } from "../queue/store";
+import { notifyQueueChanged } from "../queue/store";
 import { TRIAGE_KEY, setTriageEnabled, triageEnabled } from "../triage/store";
 import { activeCardLimitSchema, isAutoLimitKey } from "../shared/active-limit";
 import { managerProblemText } from "../shared/attention";
@@ -38,11 +37,7 @@ const SETTINGS = {
   planning: { subject: "planning is changed", schema: planningSchema },
   maxPlanIterations: { subject: "the plan iteration limit is changed", schema: maxPlanIterationsSchema },
   planExemptionPolicy: { subject: "the plan exemption policy is changed", schema: planExemptionPolicySchema },
-  planFreeze: { subject: "plan freeze is turned off", schema: archiveSettingSchema },
-  strictPlanning: { subject: "strict planning is turned off", schema: archiveSettingSchema },
   [TRIAGE_KEY]: { subject: "triage is turned off", schema: archiveSettingSchema },
-  autoPause: { subject: "automatic pause is turned on", schema: archiveSettingSchema },
-  queueMode: { subject: "the work queue mode (off, on) is changed", schema: archiveSettingSchema },
   manager: { subject: "the manager thread is changed", schema: threadOrNull },
   oracleMode: { subject: "the Oracle mode is changed", schema: z.enum(["test", "autonomous"]) },
   oracleThread: { subject: "the Oracle thread is changed", schema: threadOrNull },
@@ -63,10 +58,9 @@ const STATUS_FLAG = { subject: "which statuses need an approved plan is changed"
 const settingOf = (key: string) => key.startsWith(STATUS_FLAG_PREFIX) ? STATUS_FLAG : Object.hasOwn(SETTINGS, key) ? SETTINGS[key as keyof typeof SETTINGS] : undefined;
 export const isManagerSetting = (key: string) => settingOf(key) !== undefined;
 
-/** The directions every agent keeps: turning a plan gate on, and automatic pause off. */
+/** The direction every agent keeps: turning triage on. */
 export function openToAgents(key: string, value: unknown): boolean {
-  if (key === "planFreeze" || key === "strictPlanning" || key === TRIAGE_KEY) return value !== "off";
-  return key === "autoPause" && value === "off";
+  return key === TRIAGE_KEY && value !== "off";
 }
 
 export function managerSettingRefusal(key: string): PluginCliError {
@@ -109,7 +103,6 @@ export function assertPlanFlagsKept(before: { statuses?: TaskStatusDefinition[] 
 export function normalizeManagerSetting(key: string, value: unknown): unknown {
   const setting = settingOf(key);
   if (!setting) throw new Error(`${key} is not a setting that takes a manager authorization`);
-  if (key === "autoPause" && value === "ab") throw new Error("the A/B trial was ended; choose on or off");
   const parsed = setting.schema.safeParse(value);
   if (!parsed.success) throw new Error(`Invalid value for ${key}: ${parsed.error.issues.map((issue) => issue.message).join("; ")}`);
   return parsed.data;
@@ -166,11 +159,7 @@ function priorOf(bb: BbPluginApi, store: TasksApiStore, projectId: string, key: 
     case "planning": return project.planning ?? "off";
     case "maxPlanIterations": return project.maxPlanIterations ?? null;
     case "planExemptionPolicy": return project.planExemptionPolicy ?? "off";
-    case "planFreeze": return project.planFreeze ?? "off";
-    case "strictPlanning": return { planFreeze: project.planFreeze ?? "off" };
     case "triage": return triageEnabled(db, projectId) ? "on" : "off";
-    case "autoPause": return pauseMode(db, projectId);
-    case "queueMode": return queueMode(db, projectId);
     case "manager": return configuredManager(db, projectId);
   }
 }
@@ -210,10 +199,6 @@ export async function writeManagerSetting(bb: BbPluginApi, store: TasksApiStore,
     await writeAutoLimitSetting(bb, store, { projectId, key, value }, authorize);
   } else if (key === TRIAGE_KEY) {
     setTriageEnabled(db, projectId, value === "on", authorize); published(); notifyQueueChanged(projectId);
-  } else if (key === "autoPause") {
-    setPauseMode(db, projectId, value as "off" | "on", authorize); published();
-  } else if (key === "queueMode") {
-    setQueueMode(db, projectId, value as "off" | "on", "owner", authorize); published();
   } else if (key === "manager") {
     if (value !== null) {
       const lookup = await attentionService(bb).lookupManager(value as string);

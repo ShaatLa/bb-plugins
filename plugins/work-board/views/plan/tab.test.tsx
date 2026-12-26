@@ -215,7 +215,8 @@ describe("Plan tab", () => {
   });
 
   it("follows a new version while on the current one, and only announces it while viewing an older one", async () => {
-    const { slot, save, task, project } = await open({ versions: ["# One\n", "# Two\n"] });
+    const { slot, save, task, project, store } = await open({ versions: ["# One\n", "# Two\n"] });
+    store.tasks.updateProject(project.id, { maxPlanIterations: null });
     await waitFor(() => expect(rendered(slot)).toEqual(["Two"]));
     await save({ baseVersion: 2, body: "# Three\n" });
     await slot.behavior.emitRealtime("tasks:changed", { taskId: task.id, projectId: project.id });

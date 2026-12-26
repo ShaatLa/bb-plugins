@@ -3,7 +3,6 @@ import { expect, it } from "vitest";
 import { createStore, registerTasksApi } from "../api";
 import { registerDispatchGate } from "../attention/dispatch-gate";
 import { pauseReason } from "./reason";
-import { setPauseMode } from "./store";
 import { sweepPauseSignals } from "./signals";
 
 it("pauses an idle background run and resumes when it ends", async () => {
@@ -14,7 +13,6 @@ it("pauses an idle background run and resumes when it ends", async () => {
   const task = store.tasks.createTask({ projectId: project.id, title: "Example", status: "in_progress" });
   store.tasks.upsertTaskThread({ taskId: task.id, threadId: "thr_example", title: "Worker", presetName: "Agent", liveStatus: "idle" });
   const db = bb.storage.database();
-  setPauseMode(db, project.id, "on");
   let count = 1;
   harness.sdk.stub("threads.list", async () => [{ ...makeThreadResponse({ id: "thr_example", status: "idle" }), activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: count, activePlanModeCount: 0, activeWorkflowCount: 0 } }]);
   await sweepPauseSignals(bb);
@@ -37,7 +35,6 @@ it("keeps a resumed background run latched until its counts clear", async () => 
   const task = store.tasks.createTask({ projectId: project.id, title: "Example", status: "in_progress" });
   store.tasks.upsertTaskThread({ taskId: task.id, threadId: "thr_example", title: "Worker", presetName: "Agent", liveStatus: "idle" });
   const db = bb.storage.database();
-  setPauseMode(db, project.id, "on");
   let count = 1;
   harness.sdk.stub("threads.list", async () => [{ ...makeThreadResponse({ id: "thr_example", status: "idle" }), activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: count, activePlanModeCount: 0, activeWorkflowCount: 0 } }]);
   await sweepPauseSignals(bb);
@@ -50,14 +47,10 @@ it("keeps a resumed background run latched until its counts clear", async () => 
   count = 1;
   await sweepPauseSignals(bb);
   expect((await harness.callRpc("listPauses", { taskId: task.id }) as { pauses: unknown[] }).pauses).toHaveLength(1);
-  setPauseMode(db, project.id, "off");
-  expect(db.prepare("SELECT count(*) AS n FROM pause_latches").get()).toEqual({ n: 0 });
-  const ends = (await harness.callRpc("listPauseLog", { taskId: task.id, limit: 10 }) as { entries: Record<string, unknown>[] }).entries.filter((entry) => entry.event === "end");
-  expect(ends[0]).toMatchObject({ end_reason: "mode_change" });
   await harness.dispose();
 });
 
-it("reads a stored ab as on, applies the signal pause and preserves state on a failed read", async () => {
+it("ignores a stored off mode, applies the signal pause and preserves state on a failed read", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   const store = createStore(bb);
   registerTasksApi(bb, store);
@@ -65,7 +58,7 @@ it("reads a stored ab as on, applies the signal pause and preserves state on a f
   const task = store.tasks.createTask({ projectId: project.id, title: "Example", status: "in_progress" });
   store.tasks.upsertTaskThread({ taskId: task.id, threadId: "thr_example", title: "Worker", presetName: "Agent", liveStatus: "idle" });
   const db = bb.storage.database();
-  db.prepare("INSERT INTO pause_modes(project_id,mode,changed_at) VALUES (?, 'ab', ?)").run(project.id, new Date().toISOString());
+  db.prepare("INSERT INTO pause_modes(project_id,mode,changed_at) VALUES (?, 'off', ?)").run(project.id, new Date().toISOString());
   harness.sdk.stub("threads.list", async () => [{ ...makeThreadResponse({ id: "thr_example", status: "idle" }), activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: 1, activePlanModeCount: 0, activeWorkflowCount: 0 } } as never]);
   await sweepPauseSignals(bb);
   expect((await harness.callRpc("listPauses", { taskId: task.id }) as { pauses: { signal: string }[] }).pauses).toMatchObject([{ signal: "background" }]);
@@ -75,7 +68,7 @@ it("reads a stored ab as on, applies the signal pause and preserves state on a f
   await harness.dispose();
 });
 
-it("holds a turn-start latch until a real idle event and a mode change clears it", async () => {
+it("holds a turn-start latch until a real idle event", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   const { registerLifecycle } = await import("../lifecycle");
   const store = createStore(bb);
@@ -84,7 +77,6 @@ it("holds a turn-start latch until a real idle event and a mode change clears it
   const task = store.tasks.createTask({ projectId: project.id, title: "Example", status: "in_progress" });
   const link = store.tasks.upsertTaskThread({ taskId: task.id, threadId: "thr_example", title: "Worker", presetName: "Agent", liveStatus: "idle" });
   const db = bb.storage.database();
-  setPauseMode(db, project.id, "on");
   harness.sdk.stub("threads.list", async () => [{ ...makeThreadResponse({ id: "thr_example", status: "idle" }), activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: 1, activePlanModeCount: 0, activeWorkflowCount: 0 } }]);
   await sweepPauseSignals(bb);
   registerDispatchGate(bb);
@@ -103,28 +95,6 @@ it("holds a turn-start latch until a real idle event and a mode change clears it
   await harness.emitThreadEvent("thread.idle", { thread: makeThreadResponse({ id: "thr_example", status: "idle" }), lastAssistantText: null });
   await sweepPauseSignals(bb);
   expect((await harness.callRpc("listPauses", { taskId: task.id }) as { pauses: unknown[] }).pauses).toHaveLength(1);
-  setPauseMode(db, project.id, "off");
-  expect(db.prepare("SELECT count(*) AS n FROM pause_latches").get()).toEqual({ n: 0 });
-  await harness.dispose();
-});
-
-it("does not recreate a pause after the mode changes during an SDK read", async () => {
-  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
-  const store = createStore(bb);
-  registerTasksApi(bb, store);
-  const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
-  const task = store.tasks.createTask({ projectId: project.id, title: "Example", status: "in_progress" });
-  store.tasks.upsertTaskThread({ taskId: task.id, threadId: "thr_example", title: "Worker", presetName: "Agent", liveStatus: "idle" });
-  const db = bb.storage.database();
-  setPauseMode(db, project.id, "on");
-  let release!: () => void;
-  const gate = new Promise<void>(resolve => { release = resolve; });
-  harness.sdk.stub("threads.list", async () => { await gate; return [{ ...makeThreadResponse({ id: "thr_example", status: "idle" }), activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: 1, activePlanModeCount: 0, activeWorkflowCount: 0 } }]; });
-  const sweep = sweepPauseSignals(bb);
-  setPauseMode(db, project.id, "off");
-  release();
-  await sweep;
-  expect((await harness.callRpc("listPauses", { taskId: task.id }) as { pauses: unknown[] }).pauses).toHaveLength(0);
   await harness.dispose();
 });
 
@@ -136,7 +106,6 @@ it("keeps independent background episodes for two threads", async () => {
   const task = store.tasks.createTask({ projectId: project.id, title: "Example", status: "in_progress" });
   for (const id of ["thr_a", "thr_b"]) store.tasks.upsertTaskThread({ taskId: task.id, threadId: id, title: "Worker", presetName: "Agent", liveStatus: "idle" });
   const db = bb.storage.database();
-  setPauseMode(db, project.id, "on");
   let first = 1;
   harness.sdk.stub("threads.list", async () => ["thr_a", "thr_b"].map(id => ({ ...makeThreadResponse({ id, status: "idle" }), activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: id === "thr_a" ? first : 1, activePlanModeCount: 0, activeWorkflowCount: 0 } })));
   await sweepPauseSignals(bb);
@@ -159,7 +128,6 @@ it("records and clears predecessor and owner-question waits", async () => {
   const db = bb.storage.database();
   db.prepare("INSERT INTO task_dependencies(task_id,blocking_task_id) VALUES (?,?)").run(task.id, blocker.id);
   await harness.callRpc("createQuestion", { taskId: task.id, kind: "check", prompt: "Ready?" });
-  setPauseMode(db, project.id, "on");
   await sweepPauseSignals(bb);
   expect((await harness.callRpc("listPauses", { taskId: task.id }) as { pauses: { signal: string }[] }).pauses.map((p) => p.signal).sort()).toEqual(["held", "owner_question"]);
   store.tasks.updateTask(blocker.id, { status: "done" });
@@ -180,7 +148,6 @@ it("ignores a held check when it records owner-question waits", async () => {
   const ask = async (prompt: string) => ((await harness.callRpc("createQuestion", { taskId: task.id, kind: "check", prompt })) as { question: { id: string; options: { id: string }[] } }).question;
   const first = await ask("First?");
   await ask("Second?");
-  setPauseMode(db, project.id, "on");
   await sweepPauseSignals(bb);
   expect((await harness.callRpc("listPauses", { taskId: task.id }) as { pauses: { signal: string }[] }).pauses.map((p) => p.signal)).toEqual(["owner_question"]);
   // The first check fails: the second is held, and nobody waits on the owner any more.
@@ -200,7 +167,7 @@ it("ends the owner-question pause in the last answer transaction", async () => {
   const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
   const task = store.tasks.createTask({ projectId: project.id, title: "Example", status: "in_progress" });
   const { question } = await harness.callRpc("createQuestion", { taskId: task.id, kind: "check", prompt: "Ready?" }) as { question: { id: string } };
-  const db = bb.storage.database(); setPauseMode(db, project.id, "on"); await sweepPauseSignals(bb);
+  const db = bb.storage.database(); await sweepPauseSignals(bb);
   expect((await harness.callRpc("listPauses", { taskId: task.id }) as { pauses: { signal: string }[] }).pauses.map((p) => p.signal)).toEqual(["owner_question"]);
   await harness.callRpc("answerQuestion", { questionId: question.id, revision: 1, selectedOptionIds: [], answerText: "Yes", authorName: "Owner" });
   expect((await harness.callRpc("listPauses", { taskId: task.id }) as { pauses: unknown[] }).pauses).toHaveLength(0);
@@ -215,7 +182,6 @@ it("reads its own question pause as an Oracle wait or an owner wait", async () =
   registerTasksApi(bb, store);
   const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
   const db = bb.storage.database();
-  setPauseMode(db, project.id, "on");
   harness.sdk.stub("threads.list", async () => []);
   const [oracle, owner] = ["oracle", "owner"].map((holder) => {
     const task = store.tasks.createTask({ projectId: project.id, title: holder, status: "in_progress" });

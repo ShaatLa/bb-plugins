@@ -44,7 +44,7 @@ function setup() {
   registerTasksCli(bb, store, { name: "Work Board", version: "test" });
   const db = bb.storage.database();
   const project = store.tasks.createProject({ prefix: "EXA", name: "Example", color: "blue" });
-  store.tasks.updateProject(project.id, { planning: "optional", planFreeze: "on" });
+  store.tasks.updateProject(project.id, { planning: "optional" });
   const task = store.tasks.createTask({ projectId: project.id, title: "Work" });
   const call = (method: string, input: unknown) => harness.callRpc(method, input) as Promise<any>;
   const write = (baseVersion: number, body: string, by: PlanAuthor = author("thr_planner")) =>
@@ -441,7 +441,7 @@ it("cancels unwritten rows when the card moves to another project, clears with t
   // The delivery rows and the saver stay local: the export holds neither.
   expect(JSON.stringify(captureProject(f.bb, f.store, f.project.id))).not.toMatch(/plan_iteration|blocked_saver|saver_thread|saverThread/i);
   const target = f.store.tasks.createProject({ prefix: "DST", name: "Destination", color: "blue" });
-  f.store.tasks.updateProject(target.id, { planning: "optional", planFreeze: "on" });
+  f.store.tasks.updateProject(target.id, { planning: "optional" });
   await f.call("moveTaskToProject", { taskId: f.task.id, projectId: target.id });
   f.world.failSend.clear();
   f.db.prepare("UPDATE plan_iteration_deliveries SET next_at=NULL").run();

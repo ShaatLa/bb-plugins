@@ -6,7 +6,7 @@ import { errorMessage } from "../shared/errors";
 import { drainPauseExpiryNotices } from "./expiry";
 import { notifyResumedLead } from "./resume-notice";
 import { assessCleared, clearConfirmed, hasReturns } from "./returners";
-import { endPauses, pauseMode, recordExpiredManualPause, type PauseEnd, type PauseHost, type PauseRow } from "./store";
+import { endPauses, recordExpiredManualPause, type PauseEnd, type PauseHost, type PauseRow } from "./store";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 /** How many times one pass reads a session that fails to answer or changes under its own read. */
@@ -20,10 +20,10 @@ async function verifyClearedSignals(bb: BbPluginApi, db: Database, projectId: st
   const rows = db.prepare<[string], PauseRow & { cleared_at: string }>("SELECT x.* FROM task_pauses x JOIN tasks t ON t.id=x.task_id WHERE t.project_id=? AND x.cleared_at IS NOT NULL").all(projectId);
   for (const row of rows) {
     const linked = db.prepare<[string, string]>("SELECT 1 FROM task_threads WHERE task_id=? AND thread_id=? AND live_status NOT IN ('completed','failed')").get(row.task_id, row.thread_id);
-    // Only background work can start again on its own; without the link or the pause mode there is no signal left.
+    // Only background work can start again on its own; without the link there is no signal left.
     // An awaited event seen for the first time: an open card shows the return as waiting.
     if (row.signal === "manual" && !clearConfirmed(db, row.id)) publishTasksChanged(bb, row.task_id, projectId);
-    if (row.signal !== "background" || pauseMode(db, projectId) === "off" || !linked) { assessCleared(db, row.id, row.cleared_at, true, () => true); continue; }
+    if (row.signal !== "background" || !linked) { assessCleared(db, row.id, row.cleared_at, true, () => true); continue; }
     const unchangedFrom = (revision: number) => () => lifecycleRevision(bb, row.thread_id) === revision;
     let settled = false;
     let failure: unknown;

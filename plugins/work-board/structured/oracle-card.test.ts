@@ -16,8 +16,8 @@ afterEach(async () => { await Promise.all(disposers.splice(0).map((dispose) => d
 
 type StartInput = { projectId: string; tierProjectId: string; tier: string; title: string; brief: string; reasoningLevel: string; permissionMode: string };
 
-async function setup(options: { mode?: "test" | "autonomous"; project?: string | null; archive?: "off" } = {}) {
-  const f = await closureFixture(options.archive ? { projectSettings: { archiveThreadsOnClose: options.archive } } : {});
+async function setup(options: { mode?: "test" | "autonomous"; project?: string | null } = {}) {
+  const f = await closureFixture();
   disposers.push(() => f.harness.dispose());
   const db = f.bb.storage.database();
   const starts: StartInput[] = [];
@@ -152,7 +152,7 @@ describe("one Oracle session per card", () => {
 
 describe("the per-card Oracle's listing, cost and time", () => {
   it("lists, prices and reports the session with the role oracle, while the card is open and after it closes", async () => {
-    const f = await setup({ archive: "off" });
+    const f = await setup();
     const slots = async () => ((await f.harness.callRpc("getActiveCardLimit", { projectId: f.project.id })) as { count: number }).count;
     const card = f.card();
     const before = await slots();
@@ -304,7 +304,7 @@ describe("the per-card Oracle's modes and archive", () => {
   });
 
   it.each(["done", "canceled"])("answers on the card and archives an idle session when the card becomes %s", async (status) => {
-    const f = await setup({ archive: "off" });
+    const f = await setup();
     const card = f.card();
     const question = await f.ask(card);
     await f.delivered(question.id);
@@ -318,7 +318,7 @@ describe("the per-card Oracle's modes and archive", () => {
   });
 
   it("archives a busy session at its idle, also after the card was reopened and got a new one", async () => {
-    const f = await setup({ archive: "off" });
+    const f = await setup();
     const card = f.card();
     await f.delivered((await f.ask(card)).id);
     f.world.threads.set("thr_oracle_1", { projectId: ORACLE_PROJECT, status: "active", runtime: { displayStatus: "active" } });
@@ -430,7 +430,7 @@ describe("the per-card Oracle's modes and archive", () => {
   });
 
   it("keeps a pinned session and says why on the card", async () => {
-    const f = await setup({ archive: "off" });
+    const f = await setup();
     const card = f.card();
     await f.delivered((await f.ask(card)).id);
     f.world.threads.set("thr_oracle_1", { projectId: ORACLE_PROJECT, status: "idle", pinnedAt: 1 });

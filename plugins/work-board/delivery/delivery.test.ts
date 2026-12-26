@@ -194,7 +194,7 @@ describe("delivery history", () => {
     const task = f.card();
     const save = (baseVersion: number, time: string) => {
       at(time);
-      plans.save({ taskId: task.id, op: "replace", baseVersion, body: `# Plan ${baseVersion}\n`, summary: "Plan", author });
+      plans.save({ taskId: task.id, op: "replace", baseVersion, body: `# Plan ${baseVersion}\n`, summary: "Plan", author, editKind: "scope" });
     };
     save(0, t(11, 10));
     at(t(11, 11));

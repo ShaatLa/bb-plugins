@@ -36,7 +36,7 @@ async function setup() {
 describe("bb work-board plan: reviewer commands", () => {
   it("opens the iteration decision as soon as the last version receives feedback", async () => {
     const { bb, ok, run, sentTo, harness } = await setup();
-    bb.storage.database().prepare("UPDATE projects SET strict_planning='on', max_plan_iterations=1").run();
+    bb.storage.database().prepare("UPDATE projects SET max_plan_iterations=1").run();
     await ok(["plan", "submit", "EXA-1", "--reviewer", REVIEWER], AUTHOR);
     await ok(["plan", "note", "EXA-1", "--version", "1", "--body", "Clarify the steps."], REVIEWER);
     await ok(["plan", "feedback", "EXA-1", "--version", "1"], REVIEWER);
@@ -66,7 +66,7 @@ describe("bb work-board plan: reviewer commands", () => {
   });
   it.each(["stale feedback", "approval", "feedback below limit"] as const)("opens no question on %s", async (scenario) => {
     const { bb, ok, run } = await setup();
-    bb.storage.database().prepare("UPDATE projects SET strict_planning='on', max_plan_iterations=?").run(scenario === "feedback below limit" ? 2 : 1);
+    bb.storage.database().prepare("UPDATE projects SET max_plan_iterations=?").run(scenario === "feedback below limit" ? 2 : 1);
     await ok(["plan", "submit", "EXA-1", "--reviewer", REVIEWER], AUTHOR);
     if (scenario === "approval") {
       await ok(["plan", "approve", "EXA-1", "--version", "1"], REVIEWER);

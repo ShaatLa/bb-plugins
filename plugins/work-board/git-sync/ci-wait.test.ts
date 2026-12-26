@@ -266,7 +266,7 @@ describe("configured required checks by base branch", () => {
       registerTasksApi(host.bb, store);
       for (const [prefix, names] of [["ONE", ["lint"]], ["TWO", ["docs"]]] as const) {
         const project = store.tasks.createProject({ name: prefix, prefix, color: "blue", linkedBbProjectId: `proj_${prefix}` });
-        await service.handlers.setGitSyncConfig({ projectId: project.id, config: gitSyncConfigSchema.parse({ enabled: true, repositories: ["o/r"], titleDiscovery: false, requiredChecks: [...names] }) });
+        await service.handlers.setGitSyncConfig({ projectId: project.id, config: gitSyncConfigSchema.parse({ enabled: true, repositories: ["o/r"], requiredChecks: [...names] }) });
       }
       registerTasksCli(host.bb, store, { status: "ok" } as never);
       process.env.GH_TOKEN = "token-example";

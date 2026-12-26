@@ -142,7 +142,7 @@ export function ListView({ projectId, activeOnly = false }: ListViewProps) {
     subtasks: filters.unansweredOnly || filters.transitionDay !== undefined,
   });
   const questionCounts = useQuestionCounts(tasksQuery.data ?? []);
-  const iterations = usePlanIterationHolds((projects.data ?? []).filter(project => (projectId === null || projectId === project.id) && project.planning !== "off" && project.planFreeze === "on" && project.maxPlanIterations != null).map(project => project.id).sort());
+  const iterations = usePlanIterationHolds((projects.data ?? []).filter(project => (projectId === null || projectId === project.id) && project.planning !== "off" && project.maxPlanIterations != null).map(project => project.id).sort());
   const prSummaries = usePrSummaries(tasksQuery.data ?? []);
   const refusal = useDodRefusal(() => { void tasksQuery.refresh(); }, push, "owner");
   useEffect(() => { refusal.cancel(); }, [projectId]);

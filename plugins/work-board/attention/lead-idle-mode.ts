@@ -59,24 +59,20 @@ export function closeStop(db: Database, stop: Pick<LeadStop, "id" | "tracker_id"
 }
 
 /**
- * Bring the kind's mode row in line with the project's switch. Turning it on, or seeing the project for the first time
- * after an install, records the moment observation starts, so leads that stopped long ago get a fresh grace period.
+ * Bring the kind's mode row to `live`. Seeing the project for the first time after an install, or one whose reminders were once off, records the
+ * moment observation starts, so leads that stopped long ago get a fresh grace period.
  */
 export function syncLeadMode(db: Database, trackerId: string): { live: boolean; since: number } {
   return db.transaction(() => {
-    const project = db.prepare<[string], { notices: string }>("SELECT lead_idle_notices AS notices FROM projects WHERE id=?").get(trackerId);
-    if (!project) return { live: false, since: 0 };
+    if (!db.prepare<[string]>("SELECT 1 FROM projects WHERE id=?").get(trackerId)) return { live: false, since: 0 };
     const row = getModeRow(db, trackerId, LEAD_IDLE_KIND);
-    const want = project.notices === "on" ? "live" : "off";
-    const have = row.effective_mode === "live" ? "live" : "off";
     let changedAt = row.changed_at;
-    if (want !== have) {
+    if (row.effective_mode !== "live") {
       db.prepare<[string, string]>("INSERT OR IGNORE INTO attention_modes(tracker_id, kind) VALUES (?, ?)").run(trackerId, LEAD_IDLE_KIND);
-      for (const stop of openStops(db, trackerId)) closeStop(db, stop, "mode off");
       changedAt = new Date().toISOString();
-      db.prepare<[string, number, string, string, string, string]>("UPDATE attention_modes SET effective_mode=?, effective_generation=?, changed_at=?, previous_mode=? WHERE tracker_id=? AND kind=?")
-        .run(want, row.effective_generation + 1, changedAt, row.effective_mode, trackerId, LEAD_IDLE_KIND);
+      db.prepare<[number, string, string, string, string]>("UPDATE attention_modes SET effective_mode='live', effective_generation=?, changed_at=?, previous_mode=? WHERE tracker_id=? AND kind=?")
+        .run(row.effective_generation + 1, changedAt, row.effective_mode, trackerId, LEAD_IDLE_KIND);
     }
-    return { live: want === "live", since: changedAt ? Date.parse(changedAt) : Date.now() };
+    return { live: true, since: changedAt ? Date.parse(changedAt) : Date.now() };
   })();
 }

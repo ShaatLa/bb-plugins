@@ -118,17 +118,6 @@ describe("the dispatcher with leads", () => {
     expect(f.queued()).toEqual([{ task_id: a.id, thread_id: LEAD_A }]);
   });
 
-  it("needs the queue itself on: queueMode off keeps the switch from sending anything", async () => {
-    const f = autoFixture();
-    f.limit(2);
-    const a = f.card("A", "todo");
-    await f.addLead(a, LEAD_A);
-    f.auto(true);
-    await f.call("updateQueueMode", { projectId: f.tracker.id, mode: "off" });
-    await f.sweep();
-    expect(f.sentTo(LEAD_A)).toBe(0);
-  });
-
   it("takes the lowest-ranked eligible card and leaves a busy lead's card at the same rank and stay while the next card starts", async () => {
     const f = autoFixture();
     f.limit(1);

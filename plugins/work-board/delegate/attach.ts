@@ -31,5 +31,5 @@ export function snapshotLateLink(tasks: TasksStore, taskId: string, link: TaskTh
   const task = tasks.getTask(taskId);
   const project = task && tasks.getProject(task.projectId);
   if (!task || !project || !isClosedStatus(project, task.status)) return null;
-  return tasks.closures.addLate(taskId, { id: link.id, threadId: link.threadId, liveStatus: link.liveStatus, spawned, origin }, project.archiveThreadsOnClose !== "off");
+  return tasks.closures.addLate(taskId, { id: link.id, threadId: link.threadId, liveStatus: link.liveStatus, spawned, origin });
 }

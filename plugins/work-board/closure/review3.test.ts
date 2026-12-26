@@ -86,7 +86,7 @@ describe("C3.3: a late candidate whose checks are still running is pending, not 
 
 describe("C3.4: the transport outcome is recorded as it happened", () => {
   it("records a notice appended to an editable queued message as sent even if the card reopened during the update", async () => {
-    const f = await setup({ projectSettings: { archiveThreadsOnClose: "off" } });
+    const f = await setup();
     f.store.tasks.updateProject(f.project.id, { statuses: [...DEFAULT_TASK_STATUSES, { id: "shipped", name: "Shipped" }], workflowPolicy: { doneStatus: "shipped" } as never });
     const task = f.card();
     f.link(task, "thr_a", { liveStatus: "working" });

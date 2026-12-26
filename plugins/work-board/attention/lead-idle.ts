@@ -44,13 +44,13 @@ export interface LeadCard {
   statusName: string;
 }
 
-/** The cards whose lead could be reminded, judged from the database alone: switch, status, lead link and card waits. */
+/** The cards whose lead could be reminded, judged from the database alone: status, lead link and card waits. */
 export function leadCards(db: Database, trackerId: string, nowMs = Date.now()): LeadCard[] {
   const waitFloor = new Date(nowMs - COMMIT_WATCH.deadlineMs).toISOString();
   const rows = db.prepare<[string, string, string], { id: string; key: string; lead: string; status: string; type: string; statuses: string | null }>(
     `SELECT t.id, t.type, t.status, p.statuses, p.prefix || '-' || t.number AS key, x.thread_id AS lead
      FROM tasks t JOIN projects p ON p.id=t.project_id JOIN task_threads x ON x.task_id=t.id AND x.role='lead' AND x.historical_lead=0
-     WHERE t.project_id=? AND p.lead_idle_notices='on' AND t.archived_at IS NULL AND t.status<>'${BACKLOG_STATUS}' AND NOT ${isClosedIn("t")}
+     WHERE t.project_id=? AND t.archived_at IS NULL AND t.status<>'${BACKLOG_STATUS}' AND NOT ${isClosedIn("t")}
        AND (t.pending_report_id IS NULL OR COALESCE(t.progress_kind,'') NOT IN (${WAITING_REPORTS.map((kind) => `'${kind}'`).join(", ")}))
        AND NOT EXISTS (SELECT 1 FROM task_questions q WHERE q.task_id=t.id AND ${UNANSWERED_QUESTION})
        AND NOT EXISTS (SELECT 1 FROM task_dependencies d JOIN tasks b ON b.id=d.blocking_task_id WHERE d.task_id=t.id AND NOT ${isDoneIn("b")})
@@ -376,7 +376,7 @@ function createLeadIdle(bb: BbPluginApi) {
   async function sweepTracker(trackerId: string, plugins: PluginWaits): Promise<void> {
     const mode = syncLeadMode(db, trackerId);
     await reconcileManagerQueues(trackerId);
-    // Settles half-made sends and deletes queued rows of withdrawn notices, reminders on or off.
+    // Settles half-made sends and deletes queued rows of withdrawn notices.
     await attentionService(bb).recover(trackerId, true);
     if (!mode.live) return;
     const threshold = db.prepare<[string], { minutes: number }>("SELECT lead_idle_minutes AS minutes FROM projects WHERE id=?").get(trackerId)!.minutes * 60_000;
@@ -395,7 +395,7 @@ function createLeadIdle(bb: BbPluginApi) {
   function sweep(): Promise<void> {
     sweeping ??= (async () => {
       const trackers = db.prepare<[], { id: string }>(
-        `SELECT p.id FROM projects p WHERE p.lead_idle_notices='on' AND EXISTS(SELECT 1 FROM tasks t JOIN task_threads x ON x.task_id=t.id WHERE t.project_id=p.id AND x.role='lead' AND x.historical_lead=0)
+        `SELECT p.id FROM projects p WHERE EXISTS(SELECT 1 FROM tasks t JOIN task_threads x ON x.task_id=t.id WHERE t.project_id=p.id AND x.role='lead' AND x.historical_lead=0)
          UNION SELECT tracker_id FROM attention_modes WHERE kind='lead-idle' AND effective_mode='live'
          UNION SELECT a.tracker_id FROM attention_attempts a JOIN attention_withdrawals w ON w.attempt_id=a.attempt_id WHERE a.kind='lead-idle' AND w.state='pending'`,
       ).all();

@@ -66,7 +66,7 @@ export function autoFixture() {
     if (!host || host.missing) throw rpcError("thread_not_found", "no such thread");
     return makeThreadResponse({ id: threadId, projectId: host.project ?? BB_PROJECT, parentThreadId: host.parent === undefined ? MANAGER : host.parent, ...statusOf(host), ...(host.archived ? { archivedAt: 1 } : {}), ...(host.deleted ? { deletedAt: 1 } : {}) } as never);
   });
-  f.harness.sdk.stub("threads.list", async ({ threadIds }: { threadIds?: string[] }) => (threadIds ?? []).map((id) => makeThreadResponse({ id, parentThreadId: hosts.get(id)?.parent, ...statusOf(hosts.get(id)) } as never)));
+  f.harness.sdk.stub("threads.list", async ({ threadIds }: { threadIds?: string[] }) => (threadIds ?? []).map((id) => ({ ...makeThreadResponse({ id, parentThreadId: hosts.get(id)?.parent, ...statusOf(hosts.get(id)) } as never), activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: 0, activePlanModeCount: 0, activeWorkflowCount: 0 } })) as never);
   f.harness.sdk.stub("threads.update", async ({ threadId, parentThreadId }: { threadId: string; parentThreadId?: string | null }) => {
     hosts.set(threadId, { ...hosts.get(threadId), parent: parentThreadId });
     return makeThreadResponse({ id: threadId, parentThreadId } as never);

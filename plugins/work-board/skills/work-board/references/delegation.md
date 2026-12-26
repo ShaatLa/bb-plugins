@@ -55,7 +55,7 @@ bb work-board start EXA-1 --agent codex/gpt-5 --reasoning high   # a project wit
 
 ## Automatic start from the queue (opt-in, per project)
 
-`queueDispatchMode` is `remind` by default or `auto`: use `bb work-board config get queueDispatchMode --project P` and `config set queueDispatchMode auto --project P`. The compatibility alias `queueAutoDispatch` maps true to `auto` and false to `remind`. Automatic dispatch also requires `queueMode=on`.
+`queueDispatchMode` is `remind` by default or `auto`: use `bb work-board config get queueDispatchMode --project P` and `config set queueDispatchMode auto --project P`. The compatibility alias `queueAutoDispatch` maps true to `auto` and false to `remind`.
 
 A freed slot of the active-card limit goes to Urgent cards first, then last step, then started cards, then new ones. Last step is read from the card's records, not its status: the newest review record approves, its PRs and declared parts are merged, a release is recorded after the approval (a deployment record or a passed watched commit), and no session joined between them. No new card starts while 2 × the limit in force are started (`project started-card cap` in the queue line); Urgent and manual starts are exempt. Priority Urgent is that exception, so set it only for a card that must start next.
 

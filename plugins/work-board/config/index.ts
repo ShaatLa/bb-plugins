@@ -11,8 +11,7 @@ import { createGitSyncStore } from "../git-sync/store";
 import { STALE_GIT_CONFIG, gitSyncConfigSchema } from "../shared/git-sync";
 import { readOracleSettings, uiOracleEnabled } from "../attention/oracle-settings";
 import { ORACLE_CONFIG_KEYS } from "../shared/oracle";
-import { pauseMode, setPauseMode } from "../pause/store";
-import { notifyQueueChanged, queueMode } from "../queue/store";
+import { notifyQueueChanged } from "../queue/store";
 import { AUTO_DISPATCH_KEY, QUEUE_DISPATCH_MODE_KEY, autoDispatchSetting, queueDispatchMode, setAutoDispatch, setQueueDispatchMode } from "../queue/auto-settings";
 import { REMINDER_INTERVAL_KEY, REMINDER_KEYS, REMINDER_REPEAT_KEY, reminderSettings, setReminderInterval, setReminderRepeat } from "../queue/reminder-settings";
 import { startArgsSetting, DEFAULT_START_ARGS } from "../schedule/service";
@@ -26,7 +25,7 @@ import { AUTO_LIMIT_KEYS } from "../shared/active-limit";
 import { SESSION_ROLES_KEY } from "../shared/session-roles";
 import { sessionRoleCatalog } from "../session-roles/catalog";
 import { replaceCatalog } from "../session-roles/service";
-import { REPORT_KEYS, reportEnabled, setReportEnabled, reportRoute, reportTypes, setReportRoute, reportGuidance, setReportGuidance, reportAppearance, setReportAppearance, type ReportSettingKey } from "./report-notifications";
+import { reportRoute, reportTypes, setReportRoute, reportGuidance, setReportGuidance, reportAppearance, setReportAppearance } from "./report-notifications";
 import { archiveSettingSchema, maxPlanIterationsSchema, ownerLanguageSchema, autoArchiveAfterDaysSchema, planExemptionPolicySchema, planningSchema, leadIdleMinutesSchema, maxAgentCommentKbSchema } from "../shared/project-settings";
 import { DEFAULT_TASK_STATUSES } from "../shared/statuses";
 import { STATUS_FLAG_PREFIX, isManagerSetting, managerSettingRefusal, openToAgents, writeManagerSetting } from "./manager-settings";
@@ -34,14 +33,10 @@ import { STATUS_FLAG_PREFIX, isManagerSetting, managerSettingRefusal, openToAgen
 // Per-project settings addressable one key at a time; Git settings carry a "git." prefix.
 const PROJECT_KEYS = {
   autoArchiveAfterDays: autoArchiveAfterDaysSchema,
-  leadIdleNotices: archiveSettingSchema,
   leadIdleMinutes: z.coerce.number().pipe(leadIdleMinutesSchema),
   // Not coerced: true or a blank value is a mistake, not 1 or 0.
   maxAgentCommentKb: z.string().regex(/^\d+$/, "Use a whole number of KB").transform(Number).pipe(maxAgentCommentKbSchema),
-  archiveThreadsOnClose: archiveSettingSchema,
   archiveReviewerOnApproval: archiveSettingSchema,
-  strictPlanning: archiveSettingSchema,
-  planFreeze: archiveSettingSchema,
   maxPlanIterations: maxPlanIterationsSchema,
   ownerLanguage: ownerLanguageSchema,
   planning: planningSchema,
@@ -50,14 +45,16 @@ const PROJECT_KEYS = {
 type ProjectKey = keyof typeof PROJECT_KEYS;
 const GIT_KEYS = Object.keys(gitSyncConfigSchema.shape) as (keyof z.infer<typeof gitSyncConfigSchema>)[];
 // Keys read from their own stores rather than the project row; the closed ones among them take a manager authorization (manager-settings.ts).
-const ATTENTION_KEYS = ["manager", "autoPause", "queueMode"];
+const ATTENTION_KEYS = ["manager"];
+// Plan freeze can no longer be turned off; scripts outside this repository still read both names, so they stay readable.
+const ALWAYS_ON_KEYS = ["planFreeze", "strictPlanning"];
 // Each Oracle's binding and mode; the project follows the thread.
 const ORACLE_KEYS: string[] = [...Object.values(ORACLE_CONFIG_KEYS.decision), ...Object.values(ORACLE_CONFIG_KEYS.ui)];
 // The builder arguments Start now and automatic dispatch launch Spawn Gate with, `{key}` replaced by the card key.
 const START_ARGS_KEY = "scheduledStartArgs";
 // The project's limit on active cards (null is Off) and the revision a write is checked against.
 const ACTIVE_LIMIT_KEY = "activeCardLimit";
-export const PROJECT_CONFIG_KEYS = [...Object.keys(PROJECT_KEYS), ...Object.keys(REPORT_KEYS), "reportTypes", "reportWhen", "reportAction", "reportIcon", "reportColor", "dodEnabled", TRIAGE_KEY, ...ATTENTION_KEYS, QUEUE_DISPATCH_MODE_KEY, AUTO_DISPATCH_KEY, START_ARGS_KEY, ...REMINDER_KEYS, WNS_MODE_KEY, EXECUTOR_HOLDER_ROLES, SESSION_ROLES_KEY, `${SESSION_ROLES_KEY}Revision`, ACTIVE_LIMIT_KEY, `${ACTIVE_LIMIT_KEY}Revision`, ...Object.keys(AUTO_LIMIT_KEYS), ...ORACLE_KEYS, ...GIT_KEYS.map((key) => `git.${key}`)];
+export const PROJECT_CONFIG_KEYS = [...Object.keys(PROJECT_KEYS), ...ALWAYS_ON_KEYS, "reportTypes", "reportWhen", "reportAction", "reportIcon", "reportColor", "dodEnabled", TRIAGE_KEY, ...ATTENTION_KEYS, QUEUE_DISPATCH_MODE_KEY, AUTO_DISPATCH_KEY, START_ARGS_KEY, ...REMINDER_KEYS, WNS_MODE_KEY, EXECUTOR_HOLDER_ROLES, SESSION_ROLES_KEY, `${SESSION_ROLES_KEY}Revision`, ACTIVE_LIMIT_KEY, `${ACTIVE_LIMIT_KEY}Revision`, ...Object.keys(AUTO_LIMIT_KEYS), ...ORACLE_KEYS, ...GIT_KEYS.map((key) => `git.${key}`)];
 
 /** JSON with object keys sorted, so two values compare equal regardless of key order; array order is kept. */
 const structural = (value: unknown) => JSON.stringify(value, (_key, entry: unknown) =>
@@ -78,7 +75,7 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
     const git = createGitSyncStore(bb.storage.database()).config(projectId);
     return {
       ...Object.fromEntries((Object.keys(PROJECT_KEYS) as ProjectKey[]).map((key) => [key, project[key]])),
-      ...Object.fromEntries(Object.entries(REPORT_KEYS).map(([key, kind]) => [key, reportEnabled(bb.storage.database(), projectId, kind) ? "on" : "off"])),
+      ...Object.fromEntries(ALWAYS_ON_KEYS.map((key) => [key, "on"])),
       reportTypes: reportTypes(bb.storage.database(), projectId),
       reportIcon: Object.fromEntries(reportTypes(bb.storage.database(), projectId).map(kind => [kind, reportAppearance(bb.storage.database(), projectId, kind)?.icon ?? null])),
       reportColor: Object.fromEntries(reportTypes(bb.storage.database(), projectId).map(kind => [kind, reportAppearance(bb.storage.database(), projectId, kind)?.color ?? null])),
@@ -87,8 +84,6 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       dodEnabled: dodEnabled(bb.storage.database(), projectId) ? "on" : "off",
       [TRIAGE_KEY]: triageEnabled(bb.storage.database(), projectId) ? "on" : "off",
       ...Object.fromEntries(GIT_KEYS.map((key) => [`git.${key}`, git[key] ?? null])),
-      autoPause: pauseMode(bb.storage.database(), projectId),
-      queueMode: queueMode(bb.storage.database(), projectId),
       [QUEUE_DISPATCH_MODE_KEY]: queueDispatchMode(bb.storage.database(), projectId),
       [AUTO_DISPATCH_KEY]: autoDispatchSetting(bb.storage.database(), projectId),
       [START_ARGS_KEY]: startArgsSetting(bb.storage.database(), projectId),
@@ -117,10 +112,6 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       if (key === "checkReceipt") {
         requireProject(projectId);
         return { projectId, values: { checkReceipt: null } };
-      }
-      if (key !== undefined && Object.hasOwn(REPORT_KEYS, key)) {
-        requireProject(projectId);
-        return { projectId, values: { [key]: reportEnabled(bb.storage.database(), projectId, REPORT_KEYS[key as ReportSettingKey]) ? "on" : "off" } };
       }
       if (key?.startsWith("reportIcon.") || key?.startsWith("reportColor.")) {
         requireProject(projectId);
@@ -168,8 +159,8 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       }
       if (key === "oracleProject") throw new Error("oracleProject is read-only; it follows oracleThread");
       if (key === "uiOracleProject") throw new Error("uiOracleProject is read-only; it follows uiOracleThread");
+      if (ALWAYS_ON_KEYS.includes(key)) throw new Error(`${key} is always on; it cannot be changed`);
       if (isManagerSetting(key)) {
-        if (key === "autoPause" && value === "ab") throw new Error("the A/B trial was ended; choose on or off");
         // The authorization is the authority here, whoever carries it: only the manager's own tool call can prepare one.
         if (authorization !== undefined) return { projectId, key, value: await writeManagerSetting(bb, store, { projectId, key, value, expected, authorization }) };
         if (!openToAgents(key, value)) throw managerSettingRefusal(key);
@@ -197,12 +188,6 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
         notifyQueueChanged(projectId);
         return { projectId, key, value: stored };
       }
-      if (key === "autoPause" && value === "off") {
-        requireProject(projectId);
-        setPauseMode(bb.storage.database(), projectId, "off");
-        publishProjectsChanged(bb, projectId);
-        return { projectId, key, value: "off" };
-      }
       requireProject(projectId);
       if (key === "reportTypes" || key === "reportWhen" || key === "reportAction" || key === "reportIcon" || key === "reportColor") throw new Error(`${key} is read-only; set ${key}.<kind>`);
       if (key.startsWith("reportIcon.") || key.startsWith("reportColor.")) {
@@ -219,11 +204,6 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       }
       if (key.startsWith("reportTypes.")) {
         const stored = setReportRoute(bb.storage.database(), projectId, key.slice(12), value);
-        publishProjectsChanged(bb, projectId);
-        return { projectId, key, value: stored };
-      }
-      if (key in REPORT_KEYS) {
-        const stored = setReportEnabled(bb.storage.database(), projectId, key as ReportSettingKey, value);
         publishProjectsChanged(bb, projectId);
         return { projectId, key, value: stored };
       }
@@ -271,7 +251,6 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       }
       // Most project settings are string enums; "45" parsed as JSON arrives as a number.
       const parsed = PROJECT_KEYS[key as ProjectKey].parse(typeof value === "number" && key !== "leadIdleMinutes" ? String(value) : value);
-      const before = key === "strictPlanning" ? requireProject(projectId).strictPlanning : undefined;
       const oracleSnapshots: OracleSnapshot[] = [];
       const { project, questions } = store.transaction(() => {
         const previous = key === "ownerLanguage" ? requireProject(projectId).ownerLanguage : undefined;
@@ -281,7 +260,6 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
         return { project, questions };
       });
       oracleSnapshots.forEach(snapshot => dispatchOracle(bb, snapshot));
-      if (key === "strictPlanning" && project.strictPlanning !== before) bb.log.info(`strict planning for ${project.prefix}: ${before ?? "off"} → ${project.strictPlanning}`);
       publishProjectsChanged(bb, projectId);
       for (const taskId of questions) bb.realtime.publish("tasks:changed", { taskId, projectId });
       return { projectId, key, value: project[key as ProjectKey] };

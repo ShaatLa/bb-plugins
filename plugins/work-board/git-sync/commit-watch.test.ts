@@ -47,7 +47,7 @@ function setup(config: Record<string, unknown> = {}) {
   const commits = createCommitWatchService(f.bb, f.store.tasks);
   const configure = (value: Record<string, unknown> = {}) => service.handlers.setGitSyncConfig({
     projectId: f.tracker.id,
-    config: { enabled: true, repositories: ["owner/repo"], titleDiscovery: false, ...config, ...value } as never,
+    config: { enabled: true, repositories: ["owner/repo"], ...config, ...value } as never,
   });
   configure();
   const lead = (taskId: string, threadId = LEAD, status = "idle") => {

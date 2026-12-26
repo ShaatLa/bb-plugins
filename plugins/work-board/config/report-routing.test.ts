@@ -23,13 +23,10 @@ it("stores independent routes, preserves manager bits, and records self suppress
     expect((await run(["report", "EXA-1", "--kind", "incident", "--body", "Update"])).exitCode).toBe(1);
     await set("reportWhen.info", "Send an update.");
     expect((await set("reportTypes.INFO", "both")).exitCode).toBe(0);
-    expect((await set("notifyReadyReports", "off")).exitCode).toBe(0);
     expect((await set("reportTypes.ready", "manager")).exitCode).toBe(0);
-    expect((await set("notifyReadyReports", "on")).exitCode).toBe(0);
     const get = await run(["config", "get", "reportTypes.ready", "--project", "EXA", "--json"]);
-    expect(JSON.parse(get.stdout).values["reportTypes.ready"]).toBe("both");
+    expect(JSON.parse(get.stdout).values["reportTypes.ready"]).toBe("manager");
     expect((await set("reportTypes.ready", "null")).exitCode).toBe(0);
-    expect((await set("notifyReadyReports", "on")).exitCode).toBe(0);
     expect(JSON.parse((await run(["config", "get", "reportTypes.ready", "--project", "EXA", "--json"])).stdout).values["reportTypes.ready"]).toBeNull();
     expect((await set("reportTypes.info", "lead")).exitCode).toBe(0);
     expect((await run(["update", "EXA-1", "--progress", "Handoff: /notes/example.md"])).exitCode).toBe(0);

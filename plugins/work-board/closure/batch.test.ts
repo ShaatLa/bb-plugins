@@ -9,7 +9,7 @@ afterEach(async () => {
 const HOUR = 60 * 60 * 1000;
 
 async function setup() {
-  const f = await closureFixture({ projectSettings: { archiveThreadsOnClose: "off" } });
+  const f = await closureFixture();
   fixtures.push(f);
   f.world.threads.set("thr_a", { parentThreadId: "thr_parent" });
   const info = vi.spyOn(f.bb.log, "info");

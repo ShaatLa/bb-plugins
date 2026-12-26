@@ -27,7 +27,7 @@ Before starting a task, read its dependencies with \`bb work-board dependency li
 
 When you need the owner, ask on the task, not in chat, with \`bb work-board question add KEY --kind decision|check\`.
 
-In a project with strict planning, declare each change to an approved plan with \`--kind defect|scope\`.
+Declare each change to an approved plan with \`--kind defect|scope\`.
 
 After start, use \`bb work-board preflight KEY\` to check your role when your brief already contains the description. Use \`bb work-board show KEY --brief --role-guidance\` if you need project role guidance; use \`bb work-board show KEY --brief\` if you need the description.
 

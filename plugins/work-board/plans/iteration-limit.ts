@@ -48,7 +48,7 @@ function spent(db: Database, taskId: string, projectId: string, ceiling: number,
 function budget(db: Database, tasks: TasksStore, task: Task, plan: Plan) {
   const project = tasks.getProject(task.projectId);
   const ceiling = project?.maxPlanIterations;
-  if (!project || project.planning === "off" || project.planFreeze !== "on" || ceiling == null ||
+  if (!project || project.planning === "off" || ceiling == null ||
       task.archivedAt || isClosedStatus(project, task.status)) return null;
   return { language: project.ownerLanguage ?? ("en" as const), ceiling, ...spent(db, task.id, task.projectId, ceiling, plan.version), canCancel: resolveRoles(project).canceled !== null };
 }
@@ -57,7 +57,7 @@ function budget(db: Database, tasks: TasksStore, task: Task, plan: Plan) {
 export function splitHeld(db: Database, taskId: string): boolean {
   const card = db.prepare<[string], { project_id: string; ceiling: number; version: number }>(
     `SELECT t.project_id, p.max_plan_iterations AS ceiling, v.version FROM tasks t JOIN projects p ON p.id=t.project_id JOIN task_plans v ON v.task_id=t.id
-     WHERE t.id=? AND p.planning<>'off' AND p.strict_planning='on' AND p.max_plan_iterations IS NOT NULL`,
+     WHERE t.id=? AND p.planning<>'off' AND p.max_plan_iterations IS NOT NULL`,
   ).get(taskId);
   if (!card) return false;
   const { hold, used, limit } = spent(db, taskId, card.project_id, card.ceiling, card.version);

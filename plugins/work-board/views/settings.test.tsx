@@ -616,7 +616,7 @@ it("lets the owner pick each planning mode for the selected project, and the cho
   } finally { cleanup(); await harness.dispose(); }
 });
 
-it("lets the owner turn Plan freeze on and off", async () => {
+it("shows the plan iteration limit with planning on, and no Plan freeze switch", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {
     const store = createStore(bb);
@@ -625,12 +625,8 @@ it("lets the owner turn Plan freeze on and off", async () => {
     registerTasksApi(bb, store);
     const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)]));
     const settings = renderSlot(app.settingsSections[0]!, {}, { rpc });
-    const strict = () => within(settings.getByRole("region", { name: "Planning" })).getByRole("switch", { name: "Plan freeze" });
     await settings.findByRole("combobox", { name: "Mode" });
-    expect(strict().getAttribute("aria-checked")).toBe("false");
-    fireEvent.click(strict());
-    await waitFor(() => expect(store.tasks.getProject(alpha.id)?.strictPlanning).toBe("on"));
-    await waitFor(() => expect(strict().getAttribute("aria-checked")).toBe("true"));
+    expect(settings.queryByRole("switch", { name: "Plan freeze" })).toBeNull();
     const planning = within(settings.getByRole("region", { name: "Planning" }));
     fireEvent.click(planning.getByRole("combobox", { name: "Owner card text language" }));
     fireEvent.click(await settings.findByRole("option", { name: "Русский" }));
@@ -651,8 +647,6 @@ it("lets the owner turn Plan freeze on and off", async () => {
     fireEvent.blur(planning.getByRole("spinbutton", { name: "Max plan iterations" }));
     await waitFor(() => expect(store.tasks.getProject(alpha.id)?.maxPlanIterations).toBeNull());
     expect(planning.getByPlaceholderText("No limit")).toHaveProperty("value", "");
-    fireEvent.click(strict());
-    await waitFor(() => expect(store.tasks.getProject(alpha.id)?.strictPlanning).toBe("off"));
   } finally { cleanup(); await harness.dispose(); }
 });
 
@@ -681,7 +675,7 @@ it("lets the owner choose who may record a plan exemption, only while planning i
   } finally { cleanup(); await harness.dispose(); }
 });
 
-it("lets the owner switch the two thread-archive settings, each in its own section", async () => {
+it("lets the owner switch the reviewer archive setting, with no switch for closed tasks' threads", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {
     const store = createStore(bb);
@@ -690,16 +684,12 @@ it("lets the owner switch the two thread-archive settings, each in its own secti
     registerTasksApi(bb, store);
     const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)]));
     const settings = renderSlot(app.settingsSections[0]!, {}, { rpc });
-    const archiveThreads = () => within(settings.getByRole("region", { name: "Archiving" })).getByRole("switch", { name: "Archive threads of closed tasks" });
     const archiveReviewer = () => within(settings.getByRole("region", { name: "Planning" })).getByRole("switch", { name: "Archive finished review and check sessions" });
     await settings.findByRole("combobox", { name: "Mode" });
-    expect(archiveThreads().getAttribute("aria-checked")).toBe("true");
+    expect(settings.queryByRole("switch", { name: "Archive threads of closed tasks" })).toBeNull();
     expect(archiveReviewer().getAttribute("aria-checked")).toBe("true");
-    fireEvent.click(archiveThreads());
-    await waitFor(() => expect(store.tasks.getProject(alpha.id)?.archiveThreadsOnClose).toBe("off"));
     fireEvent.click(archiveReviewer());
     await waitFor(() => expect(store.tasks.getProject(alpha.id)?.archiveReviewerOnApproval).toBe("off"));
-    expect(store.tasks.getProject(alpha.id)?.archiveThreadsOnClose).toBe("off");
     fireEvent.click(archiveReviewer());
     await waitFor(() => expect(store.tasks.getProject(alpha.id)?.archiveReviewerOnApproval).toBe("on"));
   } finally { cleanup(); await harness.dispose(); }
@@ -1145,8 +1135,10 @@ it("keeps every visible settings hint to one short line; the explanations sit be
     expect(hints.filter((text) => text.split(" ").length > HINT_WORDS && !APPROVED_HINTS.includes(text))).toEqual([]);
     // Every card's explanation is reachable: the ⓘ buttons exist and carry their subject.
     const infos = settings.getAllByRole("button", { name: /^About / }).map((node) => node.getAttribute("aria-label"));
-    expect(infos.length).toBeGreaterThan(13);
-    expect(infos).toEqual(expect.arrayContaining(["About Mode", "About Archive completed tasks after"]));
+    expect(infos.length).toBeGreaterThan(12);
+    expect(infos).toEqual(expect.arrayContaining(["About Mode", "About Archive completed tasks after", "About required checks"]));
+    // The Git form is on screen, and it has no switch for finding task links.
+    expect(settings.queryByRole("switch", { name: "Discover task links" })).toBeNull();
   } finally { cleanup(); await harness.dispose(); }
 });
 

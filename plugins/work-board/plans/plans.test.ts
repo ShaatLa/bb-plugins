@@ -19,11 +19,12 @@ function setup() {
   registerTasksApi(host.bb, store);
   const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
   // Plans only work in a project whose planning is on; the setting is the owner's, so the store sets it directly.
-  store.tasks.updateProject(project.id, { planning: "optional" });
+  // These cases save many versions and change approved plans, so the plan limit is off and each change declares its kind.
+  store.tasks.updateProject(project.id, { planning: "optional", maxPlanIterations: null });
   const task = store.tasks.createTask({ projectId: project.id, title: "Planned work" });
   const plans = createPlanStore(host.bb.storage.database(), store.tasks);
   const save = (input: Record<string, unknown>) =>
-    plans.save({ taskId: task.id, summary: "Edit", author: agent, ...input } as Parameters<typeof plans.save>[0]);
+    plans.save({ taskId: task.id, summary: "Edit", author: agent, editKind: "scope", ...input } as Parameters<typeof plans.save>[0]);
   const systemComments = () => store.tasks.listComments(task.id).filter((comment) => comment.kind === "system" && !comment.body.startsWith("Status changed to")).map((comment) => comment.body);
   return { host, store, plans, project, task, save, systemComments };
 }
@@ -309,7 +310,7 @@ describe("task plan store", () => {
       "Plan v3 by agent (thr_example): Address review · full rewrite · +1 −1 lines · state changes_requested → draft",
       "Plan v3 submitted for review by the owner",
       "Plan v3 approved by Owner",
-      "Plan v4 by agent (thr_example): After approval · full rewrite · +1 −1 lines · state approved → draft",
+      "Plan v4 by agent (thr_example): After approval · full rewrite · scope change of approved v3 · +1 −1 lines · state approved → draft",
     ]);
   });
 

@@ -74,7 +74,7 @@ function isCompactedAgentBody(id: string, body: string): boolean {
   return Number.isSafeInteger(originalBytes) && originalBytes > 4096 && prefixBytes >= 1021 && prefixBytes <= 1024;
 }
 
-const LEAD_IDLE_DEFAULTS = { leadIdleNotices: "on", leadIdleMinutes: 10 } as const;
+const LEAD_IDLE_DEFAULTS = { leadIdleMinutes: 10 } as const;
 
 export function captureProject(
   bb: BbPluginApi,
@@ -98,9 +98,9 @@ export function captureProject(
       .listTasks({ projectId })
       .sort((a, b) => a.id.localeCompare(b.id));
     // Local project preferences stay on this machine and are not part of the snapshot.
-    const { planFreeze: _localFreezeAlias, maxPlanIterations: _localIterations, ownerLanguage: _localOwnerLanguage, planExemptionPolicy: _localPolicy, maxAgentCommentKb: _localCommentLimit, leadIdleNotices = LEAD_IDLE_DEFAULTS.leadIdleNotices, leadIdleMinutes = LEAD_IDLE_DEFAULTS.leadIdleMinutes, ...archiveProject } = project;
-    // The stopped-lead settings need v47 and are written only when one differs from its default, so other snapshots keep their version.
-    const leadIdle = leadIdleNotices !== LEAD_IDLE_DEFAULTS.leadIdleNotices || leadIdleMinutes !== LEAD_IDLE_DEFAULTS.leadIdleMinutes ? { leadIdleNotices, leadIdleMinutes } : null;
+    const { maxPlanIterations: _localIterations, ownerLanguage: _localOwnerLanguage, planExemptionPolicy: _localPolicy, maxAgentCommentKb: _localCommentLimit, leadIdleMinutes = LEAD_IDLE_DEFAULTS.leadIdleMinutes, ...archiveProject } = project;
+    // The stopped-lead minutes need v47 and are written only when they differ from the default, so other snapshots keep their version.
+    const leadIdle = leadIdleMinutes !== LEAD_IDLE_DEFAULTS.leadIdleMinutes ? { leadIdleMinutes } : null;
     // A check replaced across cards needs both ends in the archive and the v31 format; every other snapshot stays on v30.
     const questionsByTask = structured.listQuestionsForProject(projectId, { archive: true });
     const owner = new Map([...questionsByTask].flatMap(([taskId, list]) => list.map((question) => [question.id, taskId] as const)));
@@ -663,10 +663,10 @@ export function restoreProject(
       throw new Error("Task number exceeds the supported range");
     // Planning is the owner's setting: an import never changes an existing project's. A project the import creates takes
     // the snapshot's value; a snapshot from before v20 has none, so it is inferred from its plans.
-    const { strictPlanning, specLabels: _legacySpecLabels, planning: snapshotPlanning, planningChangedAt, planningPrevious, planFlagsInitialized, archiveThreadsOnClose, archiveReviewerOnApproval, ...manifestProject } = manifest.project;
-    // The two thread-archive switches are the project owner's too: an existing project keeps its own, a project the
-    // import creates takes a v21 snapshot's value, and an older snapshot has none, so the defaults (on) apply.
-    const snapshotArchiveSettings = manifest.version >= 21 ? { ...(archiveThreadsOnClose === undefined ? {} : { archiveThreadsOnClose }), ...(archiveReviewerOnApproval === undefined ? {} : { archiveReviewerOnApproval }) } : {};
+    const { specLabels: _legacySpecLabels, planning: snapshotPlanning, planningChangedAt, planningPrevious, planFlagsInitialized, archiveReviewerOnApproval, ...manifestProject } = manifest.project;
+    // The reviewer-archive switch is the project owner's too: an existing project keeps its own, a project the
+    // import creates takes a v21 snapshot's value, and an older snapshot has none, so the default (on) applies.
+    const snapshotArchiveSettings = manifest.version >= 21 ? { ...(archiveReviewerOnApproval === undefined ? {} : { archiveReviewerOnApproval }) } : {};
     // The flags and their marker are the owner's too. They are merged by status id before the lists are compared: an
     // existing project keeps the local flag of every status it has (a new id gets the default), a project the import
     // creates takes the snapshot's flags, and the canceled status is never marked. A flag-only difference is never a conflict or a write.
@@ -679,7 +679,7 @@ export function restoreProject(
       // A plain import of one leaves an existing tracker's settings alone.
       ...(!currentProject || overwrite ? LEAD_IDLE_DEFAULTS : {}),
       ...manifestProject,
-      ...(currentProject ? {} : { ...snapshotArchiveSettings, strictPlanning: strictPlanning ?? "off", planning: snapshotPlanning ?? (records.some((record) => record.plan) ? "optional" : "off"), ...(planningChangedAt === undefined ? {} : { planningChangedAt, planningPrevious }), planFlagsInitialized: planFlagsInitialized ?? false }),
+      ...(currentProject ? {} : { ...snapshotArchiveSettings, planning: snapshotPlanning ?? (records.some((record) => record.plan) ? "optional" : "off"), ...(planningChangedAt === undefined ? {} : { planningChangedAt, planningPrevious }), planFlagsInitialized: planFlagsInitialized ?? false }),
       statuses: settledStatuses,
       nextTaskNumber: Math.max(
         manifest.project.nextTaskNumber,

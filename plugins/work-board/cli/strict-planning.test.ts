@@ -44,16 +44,14 @@ async function setup(options: { send?: (input: { threadId: string }) => Promise<
     return result.stdout;
   };
   const sentTo = (threadId: string) => (harness.sdk.callsTo("threads.send") as Array<[{ threadId: string; input: Array<{ text: string }> }]>).filter((entry) => entry[0].threadId === threadId).map((entry) => entry[0].input[0]!.text);
-  const strictOn = () => ok(["config", "set", "strictPlanning", "on", "--project", "EXA"]);
   type Head = { version: number; state: string; approvedVersion: number | null; approvedAt: string | null; scopeChangedAt: string | null; firstApprovedVersion: number | null };
   const plan = async () => JSON.parse(await ok(["plan", "show", "EXA-1", "--json"])).plan as Head;
   const comments = () => store.tasks.listComments(taskId).map((comment) => comment.body);
   const setPlan = (body = PLAN, base = 0, extra: string[] = []) => run(["plan", "set", "EXA-1", "--body", body, "--base-version", String(base), "--summary", "Plan", ...extra], AUTHOR);
   const editSection = (section: string, text: string, base: number, kind?: string, thread = AUTHOR) =>
     run(["plan", "edit", "EXA-1", "--section", section, "--body", text, "--base-version", String(base), "--summary", `Edit ${section}`, ...(kind ? ["--kind", kind] : [])], thread);
-  /** A strict project with a plan approved by a reviewer thread at v1. */
+  /** A plan approved by a reviewer thread at v1. */
   const approved = async () => {
-    await strictOn();
     await ok(["plan", "set", "EXA-1", "--body", PLAN, "--base-version", "0", "--summary", "Initial"], AUTHOR);
     await ok(["plan", "submit", "EXA-1", "--reviewer", REVIEWER], AUTHOR);
     await ok(["plan", "approve", "EXA-1", "--version", "1"], REVIEWER);
@@ -73,21 +71,19 @@ async function setup(options: { send?: (input: { threadId: string }) => Promise<
     db.prepare("INSERT INTO task_questions (id, task_id, payload) VALUES (?, ?, ?)").run(id, taskId, JSON.stringify(payload));
     return { id, first, second, revision: payload.revision };
   };
-  return { bb, db, harness, taskId, projectId, run, ok, sentTo, strictOn, plan, comments, setPlan, editSection, approved, legacySpec };
+  return { bb, db, harness, taskId, projectId, run, ok, sentTo, plan, comments, setPlan, editSection, approved, legacySpec };
 }
 
-describe("strictPlanning setting", () => {
-  it("lets an agent turn it on, keeps it off by default and leaves turning it off to the project manager or the owner", async () => {
-    const { run, ok, harness, projectId } = await setup();
-    expect(JSON.parse(await ok(["config", "get", "strictPlanning", "--project", "EXA", "--json"])).values).toEqual({ strictPlanning: "off" });
-    expect(await ok(["project", "show", "EXA"])).toContain("Strict planning");
-    expect(await ok(["config", "set", "strictPlanning", "on", "--project", "EXA"], AUTHOR)).toBe("strictPlanning=on");
-    const refused = await run(["config", "set", "strictPlanning", "off", "--project", "EXA", "--json"], AUTHOR);
-    expect(refused.exitCode).toBe(1);
-    expect(refused.stderr).toContain("strict planning is turned off by the project manager or the owner");
-    expect(JSON.parse(refused.stdout).error.code).toBe("owner_only");
-    await harness.callRpc("updateProject", { projectId, strictPlanning: "off" });
-    expect(JSON.parse(await ok(["config", "get", "strictPlanning", "--project", "EXA", "--json"])).values).toEqual({ strictPlanning: "off" });
+describe("plan freeze setting", () => {
+  it("is always on under both names", async () => {
+    const { run, ok } = await setup();
+    for (const key of ["planFreeze", "strictPlanning"]) {
+      expect(JSON.parse(await ok(["config", "get", key, "--project", "EXA", "--json"])).values).toEqual({ [key]: "on" });
+      const refused = await run(["config", "set", key, "off", "--project", "EXA"], AUTHOR);
+      expect(refused.exitCode).toBe(1);
+      expect(refused.stderr).toContain(`${key} is always on`);
+    }
+    expect(await ok(["project", "show", "EXA"])).not.toContain("Strict planning");
     // The retired settings and flags are gone.
     expect((await run(["config", "get", "specLabels", "--project", "EXA"])).exitCode).toBe(1);
     expect((await run(["question", "add", "EXA-1", "--spec", "--prompt", "Understanding."], AUTHOR)).exitCode).toBe(1);
@@ -96,8 +92,7 @@ describe("strictPlanning setting", () => {
 
 describe("submitting a strict plan", () => {
   it("is accepted before the first approval and after a scope edit, and keeps the open-decision refusal first", async () => {
-    const { run, ok, strictOn, setPlan, plan } = await setup();
-    await strictOn();
+    const { run, ok, setPlan, plan } = await setup();
     await setPlan();
     expect((await run(["plan", "submit", "EXA-1", "--reviewer", REVIEWER], AUTHOR)).exitCode).toBe(0);
     await ok(["plan", "approve", "EXA-1", "--version", "1"], REVIEWER);
@@ -107,7 +102,6 @@ describe("submitting a strict plan", () => {
     expect((await run(["plan", "submit", "EXA-1"], AUTHOR)).exitCode).toBe(0);
     // An open owner decision still refuses first.
     const other = await setup();
-    await other.strictOn();
     await other.setPlan();
     expect((await other.run(["question", "add", "EXA-1", "--prompt", "Which table?", "--option", "A", "--option", "B"], AUTHOR)).exitCode).toBe(0);
     expect((await other.run(["plan", "submit", "EXA-1", "--reviewer", REVIEWER], AUTHOR)).stderr).toContain("open owner decision");
@@ -117,10 +111,12 @@ describe("submitting a strict plan", () => {
 
 describe("approved plan freeze", () => {
   it("has no approved version before the first approval", async () => {
-    const { run, strictOn, setPlan, plan } = await setup();
-    await strictOn();
+    const { run, setPlan, plan } = await setup();
     await setPlan();
     expect(await plan()).toMatchObject({ approvedVersion: null, approvedAt: null, firstApprovedVersion: null, scopeChangedAt: null });
+    // --kind on a plan that is not frozen yet is ignored.
+    expect((await setPlan("# Other\n", 1, ["--kind", "scope"])).exitCode).toBe(0);
+    expect(await plan()).toMatchObject({ version: 2, approvedVersion: null, scopeChangedAt: null });
     const none = await run(["plan", "show", "EXA-1", "--approved"]);
     expect(none.exitCode).toBe(1);
     expect(none.stderr).toContain("EXA-1 has no approved plan version");
@@ -132,7 +128,6 @@ describe("approved plan freeze", () => {
     await owner.ok(["plan", "submit", "EXA-1", "--reviewer", "owner"], AUTHOR);
     expect(await owner.harness.callRpc("approvePlan", { taskId: owner.taskId, author: OWNER })).toMatchObject({ ok: true });
     expect(await owner.plan()).toMatchObject({ version: 1, approvedVersion: 1, firstApprovedVersion: 1 });
-    await owner.strictOn();
     await owner.ok(["plan", "set", "EXA-1", "--body", `${PLAN}\nFixed.\n`, "--base-version", "1", "--summary", "Fix", "--kind", "defect"], AUTHOR);
     expect(await owner.plan()).toMatchObject({ version: 2, state: "draft", approvedVersion: 1, firstApprovedVersion: 1 });
 
@@ -143,7 +138,7 @@ describe("approved plan freeze", () => {
   });
 
   it("refuses an agent's plain set, edit and restore on an approved plan, and never refuses the owner", async () => {
-    const { ok, run, approved, plan, harness, taskId, setPlan, projectId } = await setup();
+    const { ok, run, approved, plan, harness, taskId } = await setup();
     await approved();
     expect(await plan()).toMatchObject({ version: 1, state: "approved", approvedVersion: 1, firstApprovedVersion: 1, scopeChangedAt: null });
     const frozen = "EXA-1 plan is frozen since the approval of v1. Declare the change: --kind defect (a fix inside the approved scope; it goes back to review as the diff from v1) or --kind scope (a new or changed part; it gets a full review).";
@@ -164,14 +159,9 @@ describe("approved plan freeze", () => {
       expect(JSON.parse(refused.stdout).error.code).toBe("plan_frozen");
     } finally { vi.unstubAllEnvs(); }
     expect((await plan()).version).toBe(1);
-    // --kind on a plan that is not frozen is ignored: turn the project off, the same write is accepted.
-    await harness.callRpc("updateProject", { projectId, strictPlanning: "off" });
-    expect((await setPlan("# Other\n", 1, ["--kind", "scope"])).exitCode).toBe(0);
-    expect((await plan()).version).toBe(2);
-    await harness.callRpc("updateProject", { projectId, strictPlanning: "on" });
     // A person author is never refused.
-    expect(await harness.callRpc("saveTaskPlan", { taskId, op: "replace", baseVersion: 2, summary: "Owner edit", body: "# Owner\n", author: OWNER })).toMatchObject({ ok: true });
-    expect(await ok(["plan", "show", "EXA-1", "--approved"])).toContain("Plan v3");
+    expect(await harness.callRpc("saveTaskPlan", { taskId, op: "replace", baseVersion: 1, summary: "Owner edit", body: "# Owner\n", author: OWNER })).toMatchObject({ ok: true });
+    expect(await ok(["plan", "show", "EXA-1", "--approved"])).toContain("Plan v2");
   });
 
   it("saves a defect fix, returns it to the reviewer as the diff from the approved version and moves approvedVersion on re-approval", async () => {
@@ -202,17 +192,6 @@ describe("approved plan freeze", () => {
     expect(JSON.parse(await ok(["plan", "show", "EXA-1", "--approved", "--json"])).requested.version).toBe(3);
   });
 
-  it("changes nothing for a project with strict planning off", async () => {
-    const { ok, run, plan } = await setup();
-    await ok(["plan", "set", "EXA-1", "--body", PLAN, "--base-version", "0", "--summary", "Initial"], AUTHOR);
-    await ok(["plan", "submit", "EXA-1", "--reviewer", REVIEWER], AUTHOR);
-    await ok(["plan", "approve", "EXA-1", "--version", "1"], REVIEWER);
-    expect(await plan()).toMatchObject({ approvedVersion: 1 });
-    expect((await run(["plan", "set", "EXA-1", "--body", "# Free\n", "--base-version", "1", "--summary", "Free edit"], AUTHOR)).exitCode).toBe(0);
-    const saved = await ok(["plan", "set", "EXA-1", "--body", "# Free again\n", "--base-version", "2", "--summary", "Again", "--kind", "scope"], AUTHOR);
-    expect(saved).not.toContain("Scope change");
-    expect((await plan()).scopeChangedAt).toBeNull();
-  });
 });
 
 describe("scope change on an approved plan", () => {
@@ -311,8 +290,7 @@ describe("batch edit of an approved plan", () => {
 
 describe("stored understanding questions of release 0.126.0", () => {
   it("still refuses an agent's answer, through the context thread and through BB_THREAD_ID", async () => {
-    const { strictOn, setPlan, legacySpec, run, harness, taskId } = await setup();
-    await strictOn();
+    const { setPlan, legacySpec, run, harness, taskId } = await setup();
     await setPlan();
     const open = legacySpec(null);
     const answer = (thread?: string) => run(["question", "answer", "EXA-1", "--question", open.id, "--answer", open.first, "--revision", String(open.revision)], thread);

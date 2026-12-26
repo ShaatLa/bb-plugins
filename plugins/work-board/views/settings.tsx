@@ -421,9 +421,7 @@ function StatusFailures({ project }: { project: Project }) {
 type SectionProps = { project: Project; onSaved: () => void; surfaceMode?: "owner" | "readonly" | "session" };
 type ProjectChanges = {
   autoArchiveAfterDays?: z.infer<typeof autoArchiveAfterDaysSchema>;
-  archiveThreadsOnClose?: z.infer<typeof archiveSettingSchema>;
   archiveReviewerOnApproval?: z.infer<typeof archiveSettingSchema>;
-  planFreeze?: Project["planFreeze"];
   maxPlanIterations?: Project["maxPlanIterations"];
   ownerLanguage?: Project["ownerLanguage"];
   planning?: z.infer<typeof planningSchema>;
@@ -545,16 +543,9 @@ function PlanningBlock({ project, updater }: { project: Project; updater: Projec
         onChange={(ownerLanguage) => void update({ ownerLanguage })}
         hint="Language for Work Board’s generated questions and decisions on cards." />
       {planning !== "off" ? (
-        <>
-          <SwitchRow label="Plan freeze" checked={project.planFreeze === "on"} disabled={busy}
-            onChange={(on) => void update({ planFreeze: on ? "on" : "off" })}
-            hint="Agents label edits to approved plans." />
-          {project.planFreeze === "on" ? (
-            <LimitInputRow key={`${project.id}:${project.maxPlanIterations}`} label="Max plan iterations"
-              hint="Saved versions count from the first version." placeholder="No limit" max={100}
-              value={project.maxPlanIterations ?? null} busy={busy} save={(maxPlanIterations) => update({ maxPlanIterations })} />
-          ) : null}
-        </>
+        <LimitInputRow key={`${project.id}:${project.maxPlanIterations}`} label="Max plan iterations"
+          hint="Saved versions count from the first version." placeholder="No limit" max={100}
+          value={project.maxPlanIterations ?? null} busy={busy} save={(maxPlanIterations) => update({ maxPlanIterations })} />
       ) : null}
       {planning === "required" ? (
         <SelectRow label="Plan exemption" value={project.planExemptionPolicy ?? "off"} disabled={busy} onChange={(value) => void update({ planExemptionPolicy: value })}
@@ -578,16 +569,12 @@ function PlanningBlock({ project, updater }: { project: Project; updater: Projec
 function ArchivingSection({ project, onSaved }: SectionProps) {
   const { busy, status, update } = useProjectUpdate(project, onSaved);
   return (
-    <SettingsCard title="Archiving" description="When completed tasks and the threads of closed tasks are archived." save={status}>
+    <SettingsCard title="Archiving" description="When completed tasks are archived." save={status}>
       <SelectRow label="Archive completed tasks after" value={project.autoArchiveAfterDays ?? "off"} disabled={busy}
         onChange={(value) => void update({ autoArchiveAfterDays: value })}
         options={[["off", "Off"], ["3", "3 days"], ["7", "7 days"], ["14", "14 days"], ["30", "30 days"]]}
         hint="Checked hourly; any task activity restarts the interval."
         details="Checks hourly for this project. Task, comment, attachment or question activity restarts the interval. Unfinished children, unanswered questions and working agents prevent archival." />
-      <SwitchRow label="Archive threads of closed tasks" checked={(project.archiveThreadsOnClose ?? "on") === "on"} disabled={busy}
-        onChange={(on) => void update({ archiveThreadsOnClose: on ? "on" : "off" })}
-        hint="Archives the eligible idle sessions linked to closed tasks."
-        details="When a task goes to Done or Canceled, each eligible session linked to it is archived once it is idle, whoever started it. Some are kept, such as one linked to another open task or one with a live child thread that is not linked; the task's activity says why." />
     </SettingsCard>
   );
 }

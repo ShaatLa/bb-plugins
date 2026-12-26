@@ -9,7 +9,7 @@ import { activeLeadOf, sessionAvailable, setPlanExemption } from "../plan-exempt
 import { refreshIterationQuestionCopy } from "../plans/iteration-question-copy";
 import { dispatchOracle, type OracleSnapshot } from "../structured/oracle";
 import { planIterationDecision, projectIterationHolds } from "../plans/iteration-limit";
-import { pauseMode, resumePauses, setPauseMode, startManualPause, type PauseRow } from "../pause/store";
+import { resumePauses, startManualPause, type PauseRow } from "../pause/store";
 import { drainPauseExpiryNotices } from "../pause/expiry";
 import { notifyResumedLead } from "../pause/resume-notice";
 import { pauseTargets } from "../pause/targets";
@@ -1175,13 +1175,6 @@ export function registerHandlers(
     return { changed };
   }
   return {
-    updatePauseMode: ({ projectId, mode }, context?: import("@get-bb/plugin-sdk").ExperimentalPluginRpcHandlerContext) => {
-      if (!store.tasks.getProject(projectId)) throw new Error("Project not found");
-      refusePluginWrite(context, { autoPause: mode });
-      setPauseMode(bb.storage.database(), projectId, mode);
-      publishProjectsChanged(bb, projectId);
-      return { mode };
-    },
     pauseTask: async ({ taskId, reason, durationMs, actor, untilMerged, untilDone, keepEvent }, trustedCliThread) => {
       assertNoSecrets(reason, "pause reason");
       // Read before the pause is written, so a PR already merged holds no slot and a late answer cannot undo the pause.
@@ -1241,7 +1234,6 @@ export function registerHandlers(
       const db = bb.storage.database();
       const task = store.tasks.getTask(taskId);
       if (!task) throw new Error("Task not found");
-      const automatic = pauseMode(db, task.projectId) === "off" ? "off in this project" : "on for this card";
       const now = new Date().toISOString();
       // A recorded event waits for a slot, also past the deadline: the row is still the card's pause, without the old deadline.
       const pauses = db.prepare<[string, string], PauseRow>("SELECT * FROM task_pauses WHERE task_id=? AND applied=1 AND (until IS NULL OR until>? OR (signal='manual' AND cleared_at IS NOT NULL)) ORDER BY started_at").all(taskId, now).map(row => {
@@ -1249,7 +1241,7 @@ export function registerHandlers(
         return { id: row.id, source: row.source, signal: row.signal, threadId: row.thread_id, reason: row.reason, startedAt: row.started_at, until: happened ? null : row.until, ...(happened ? { eventHappened: true } : {}) };
       });
       const pendingResume = !!db.prepare<[string]>("SELECT 1 FROM task_pause_resume_requests WHERE task_id=?").get(taskId);
-      return { pauses, automatic, pendingResume };
+      return { pauses, automatic: "on for this card" as const, pendingResume };
     },
     listPauseLog: ({ taskId, projectId, since, cursor, limit }) => {
       const db = bb.storage.database();
@@ -1349,7 +1341,7 @@ export function registerHandlers(
         decidedVersion: plans.lastDecidedVersion(taskId, thread),
         blockingNotes: planNotes.blockingCount(taskId),
         // A change of a frozen plan goes back as the diff from its approved version (a full review after a scope change).
-        approvedVersion: store.tasks.getProject(task!.projectId)?.strictPlanning === "on" ? result.plan.approvedVersion : null,
+        approvedVersion: result.plan.approvedVersion,
         scopeChanged: result.plan.scopeChangedAt !== null,
       });
       const wake = await wakeReviewer(bb, { taskId, taskKey: task!.key, threadId: thread, text });

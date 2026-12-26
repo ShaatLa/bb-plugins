@@ -66,10 +66,6 @@ const ROWS: { name: string; key: string; value: unknown; other: unknown; after?:
   { name: "planning", key: "planning", value: "required", other: "optional" },
   { name: "maxPlanIterations", key: "maxPlanIterations", value: 7, other: 8 },
   { name: "planExemptionPolicy", key: "planExemptionPolicy", value: "manager", other: "lead_or_manager" },
-  { name: "planFreeze off", key: "planFreeze", value: "off", other: "on", before: (f) => f.rpc("updateProject", { projectId: f.id, planFreeze: "on" }) },
-  { name: "strictPlanning off", key: "strictPlanning", value: "off", other: "on", before: (f) => f.rpc("updateProject", { projectId: f.id, strictPlanning: "on" }) },
-  { name: "autoPause on", key: "autoPause", value: "on", other: "off" },
-  { name: "queueMode", key: "queueMode", value: "off", other: "on" },
   { name: "manager", key: "manager", value: "thr_next", other: "thr_else" },
   { name: "oracleMode", key: "oracleMode", value: "autonomous", other: "test" },
   { name: "oracleThread", key: "oracleThread", value: "thr_oracle", other: null },
@@ -166,7 +162,6 @@ it("changes one status flag and keeps the other statuses", async () => {
 
 it("refuses a plugin caller's closed write on every owner route and takes it on config.set with an authorization", async () => {
   const f = await fixture();
-  await f.rpc("updateProject", { projectId: f.id, planFreeze: "on" });
   const statuses = f.tasks.getProject(f.id)!.statuses ?? DEFAULT_TASK_STATUSES;
   const flagged = statuses.map((status) => status.id === "in_review" ? { ...status, requiresApprovedPlan: true } : status);
   // [owner route, its input, the same change as a config key and value], in an order one manager can apply.
@@ -175,14 +170,10 @@ it("refuses a plugin caller's closed write on every owner route and takes it on 
     ["updateProject", { planning: "required" }, "planning", "required"],
     ["updateProject", { maxPlanIterations: 7 }, "maxPlanIterations", 7],
     ["updateProject", { planExemptionPolicy: "manager" }, "planExemptionPolicy", "manager"],
-    ["updateProject", { planFreeze: "off" }, "planFreeze", "off"],
-    ["updateProject", { strictPlanning: "off" }, "strictPlanning", "off"],
     ["updateActiveCardLimit", { limit: 3, expectedRevision: 0 }, "activeCardLimit", 3],
     ["updateActiveCardAuto", { key: "activeCardLimitAuto", value: "on" }, "activeCardLimitAuto", "on"],
     ["updateActiveCardAuto", { key: "activeCardLimitMin", value: 2 }, "activeCardLimitMin", 2],
     ["updateActiveCardAuto", { key: "activeCardLimitMax", value: 4 }, "activeCardLimitMax", 4],
-    ["updatePauseMode", { mode: "on" }, "autoPause", "on"],
-    ["updateQueueMode", { mode: "off" }, "queueMode", "off"],
     ["updateOracleMode", { mode: "autonomous" }, "oracleMode", "autonomous"],
     ["updateOracleBinding", { bbProjectId: BB_PROJECT, threadId: "thr_oracle" }, "oracleThread", "thr_oracle"],
     ["updateOracleCardSetting", { key: "sessionType", value: "card" }, "oracleSessionType", "card"],
@@ -213,13 +204,11 @@ it("leaves a plugin caller the other project fields and open directions, and the
   await f.rpc("updateProject", { projectId: f.id, planning: "required" }, { experimental_caller: { kind: "client" } });
   const stored = f.tasks.getProject(f.id)!.statuses!;
   const unflagged = stored.map(({ requiresApprovedPlan: _flag, ...status }) => status);
-  await plugin("updateProject", { name: "Renamed", planFreeze: "on" });
-  await plugin("updateProject", { strictPlanning: "on" });
+  await plugin("updateProject", { name: "Renamed" });
   // A list that repeats the stored flags, or names none, changes none.
   await plugin("updateProject", { statuses: stored });
   await plugin("updateProject", { statuses: [...unflagged, { id: "parked", name: "Parked" }] });
-  await plugin("updatePauseMode", { mode: "off" });
-  expect(f.tasks.getProject(f.id)).toMatchObject({ name: "Renamed", planFreeze: "on" });
+  expect(f.tasks.getProject(f.id)).toMatchObject({ name: "Renamed" });
   // The new status takes its default; the stored ones keep their flags.
   expect(f.tasks.getProject(f.id)!.statuses!.filter((status) => status.id !== "parked")).toEqual(stored);
   for (const added of [true, false])
@@ -227,9 +216,8 @@ it("leaves a plugin caller the other project fields and open directions, and the
   await expect(plugin("updateProject", { statuses: stored.map((status) => status.id === "in_review" ? { ...status, requiresApprovedPlan: false } : status) })).rejects.toThrow(CLOSED);
 });
 
-it.each([["planFreeze", "on"], ["strictPlanning", "on"], ["autoPause", "off"]] as const)("checks and uses up an authorization passed for %s %s, which needs none", async (key, value) => {
+it.each([["triage", "on"]] as const)("checks and uses up an authorization passed for %s %s, which needs none", async (key, value) => {
   const f = await fixture();
-  if (key === "autoPause") await f.set(key, "on", await f.grant(key, "on"));
   const initial = await f.get(key);
   await expect(f.set(key, value, "wbsr_forged")).rejects.toThrow(/unknown/);
   await expect(f.set(key, value, await f.grant("planning", "required"))).rejects.toThrow(/different change/);
@@ -253,10 +241,6 @@ it("refuses an expired authorization, a change made meanwhile and a manager who 
   await expect(f.set("planning", "optional", stale)).rejects.toThrow(/current value changed/);
   expect(await f.get("planning")).toBe("required");
 
-  const flags = await f.grant("strictPlanning", "off");
-  await f.rpc("updateProject", { projectId: f.id, planFreeze: "on" });
-  await expect(f.set("strictPlanning", "off", flags)).rejects.toThrow(/current value changed/);
-
   const returned = await f.grant("planning", "optional");
   await f.rpc("updateAttentionManager", { projectId: f.id, manager: AGENT });
   await expect(f.set("planning", "optional", returned)).rejects.toThrow(/stale/);
@@ -267,7 +251,7 @@ it("refuses an expired authorization, a change made meanwhile and a manager who 
 
 it("validates values with one validator and keeps the authorization when the write fails", async () => {
   const f = await fixture();
-  for (const [key, value] of [["maxPlanIterations", 0], ["maxPlanIterations", "5"], ["planning", "always"], ["manager", "example"], ["activeCardLimit", 101], ["statusRequiresApprovedPlan.done", "yes"], ["ownerLanguage", "ru"], ["autoPause", "ab"]] as const) {
+  for (const [key, value] of [["maxPlanIterations", 0], ["maxPlanIterations", "5"], ["planning", "always"], ["manager", "example"], ["activeCardLimit", 101], ["statusRequiresApprovedPlan.done", "yes"], ["ownerLanguage", "ru"]] as const) {
     const refused = await f.tool({ key, value, ...(key === "activeCardLimit" ? { expected: 0 } : {}) });
     expect(refused.ref, key).toBeUndefined();
   }
@@ -275,7 +259,6 @@ it("validates values with one validator and keeps the authorization when the wri
   expect((await f.tool({ key: "activeCardLimit", value: 2, expected: 4 })).text).toMatch(/at revision 0, not 4.*config get activeCardLimitRevision/);
   expect((await f.tool({ key: "planning", value: "required", expected: 0 })).text).toMatch(/does not accept expected/);
   expect(f.grants()).toBe(0);
-  await expect(f.set("autoPause", "ab")).rejects.toThrow(/trial was ended/);
   await expect(f.set("maxPlanIterations", "many", "wbsr_forged")).rejects.toThrow(/Invalid value/);
   await expect(f.set("planning", "required", "wbsr_forged", { expected: 1 })).rejects.toThrow(/does not accept expected/);
   await expect(f.set("ownerLanguage", "ru", "wbsr_forged")).rejects.toThrow(/manager-only setting/);
@@ -328,17 +311,10 @@ it("keeps the limit's revision check and records the manager in the audit", asyn
   expect(listAudit(f.db, f.id, 1)[0]).toMatchObject({ actor: MANAGER, path: "manager setting", outcome: "limit_changed", cause: "limit 5 → 2" });
 });
 
-it("keeps what every agent could already do, and strictPlanning still sets plan freeze", async () => {
+it("keeps planning closed to the CLI project update, and takes no authorization for a removed setting", async () => {
   const f = await fixture();
-  await f.set("planFreeze", "on", undefined, {}, PLUGIN_CALLER);
-  expect(await f.get("planFreeze")).toBe("on");
-  await f.set("strictPlanning", "off", await f.grant("strictPlanning", "off"));
-  expect(await f.get("planFreeze")).toBe("off");
-  await f.set("strictPlanning", "on");
-  expect(await f.get("planFreeze")).toBe("on");
-  await f.set("autoPause", "on", await f.grant("autoPause", "on"));
-  await f.set("autoPause", "off");
-  expect(await f.get("autoPause")).toBe("off");
+  for (const key of ["planFreeze", "strictPlanning", "autoPause", "queueMode"])
+    expect((await f.tool({ key, value: "off" })).text, key).toMatch(/not a setting that takes a manager authorization/);
   const planning = await f.cli(["project", "update", "EXA", "--planning", "required", "--json"], MANAGER);
   expect(JSON.parse(planning.stdout).error).toMatchObject({ code: "owner_only", message: expect.stringMatching(CLOSED) });
   expect(await f.get("planning")).toBe("off");

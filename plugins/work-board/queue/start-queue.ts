@@ -413,7 +413,7 @@ export async function startCommand(bb: BbPluginApi, projectId: string, key: stri
 function reminderIsStale(db: Database, row: ReminderRow): boolean {
   // A project that repeats its reminders is told by one digest: a per-stay reminder not yet read by the manager is withdrawn.
   if (repeatOn(db, row.project_id)) return true;
-  // When automatic dispatch is active (`auto` + queue on), both lead and start-queue reminders are obsolete.
+  // When automatic dispatch is active (`auto`), both lead and start-queue reminders are obsolete.
   if (autoDispatchEnabled(db, row.project_id)) return true;
   const card = row.task_id, executor = detailOf(row).executor;
   if (executor) {

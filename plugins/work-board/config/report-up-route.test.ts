@@ -142,19 +142,6 @@ it.each(["sender", "recipient"])("suppresses a stale route when the %s authority
   } finally { release.release(); await harness.dispose(); }
 });
 
-it("keeps up when a retired switch stays on and silences it when the switch goes off", async () => {
-  const { harness, run, config } = await setup();
-  try {
-    const route = async () => JSON.parse((await run(["config", "get", "reportTypes.ready", "--project", "EXA", "--json"])).stdout).values["reportTypes.ready"];
-    await config("reportTypes.ready", "up");
-    expect(JSON.parse((await run(["config", "get", "notifyReadyReports", "--project", "EXA", "--json"])).stdout).values.notifyReadyReports).toBe("on");
-    await config("notifyReadyReports", "on");
-    expect(await route()).toBe("up");
-    await config("notifyReadyReports", "off");
-    expect(await route()).toBe("none");
-  } finally { await harness.dispose(); }
-});
-
 it("preserves stored report routes across startup", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {

@@ -119,11 +119,10 @@ export function createClosureService(bb: BbPluginApi, tasks: TasksStore, closeNo
 
   /** The disqualifiers that do not depend on the turn: known at the close, and again just before the archive. */
   function eligibility(entry: ClosureThread): string | null {
-    // A card's own Oracle is archived whatever the project's archiving says, and even once the card is open again: its binding ended at the close.
+    // A card's own Oracle is archived even once the card is open again: its binding ended at the close.
     if (!isOracleRow(entry)) {
       const card = closedCard(entry.closureId, entry.taskId);
       if (!card) return "card reopened";
-      if (card.project.archiveThreadsOnClose === "off") return REASON.off;
       if (!closures.linkUnchanged(entry)) return "link changed";
     }
     return otherWork(entry.threadId, entry.taskId);
@@ -339,11 +338,9 @@ export function createClosureService(bb: BbPluginApi, tasks: TasksStore, closeNo
 
   /** One comment naming each session the close did not archive, and why. */
   function reportLeft(rows: readonly ClosureThread[]): void {
-    let left = rows.filter((entry) => entry.action !== "archived" && entry.reason !== REASON.gone && entry.reason !== REASON.off);
+    const left = rows.filter((entry) => entry.action !== "archived" && entry.reason !== REASON.gone);
     const card = left[0] && closedCard(left[0].closureId, left[0].taskId);
     if (!card) return;
-    // With the project's archiving off only a card's own Oracle was meant to be archived.
-    if (card.project.archiveThreadsOnClose === "off") left = left.filter(isOracleRow);
     if (!left.length) return;
     const why = (entry: ClosureThread) =>
       entry.action === "kept" ? entry.reason : entry.action === "on_idle" ? entry.reason ?? "working: archived when its turn ends" : PENDING;

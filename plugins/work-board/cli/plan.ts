@@ -39,7 +39,7 @@ export function planCommands(deps: PlanCliDeps) {
   const writeOptions = {
     "base-version": { type: "integer" as const, min: 0, max: MAX_VERSION, required: true as const, placeholder: "N", description: "Plan version you edited from (0 for the first version); `plan show` prints it" },
     summary: { type: "string" as const, required: true as const, description: "What changed, up to 300 characters" },
-    kind: { type: "enum" as const, values: PLAN_EDIT_KINDS, description: `Required after approval when Plan freeze is on: defect is a fix within the approved scope (review the diff), scope is a new or changed part (review the whole plan). ${PLAN_MECHANICAL_HINT} Ignored when Plan freeze is off.` },
+    kind: { type: "enum" as const, values: PLAN_EDIT_KINDS, description: `Required after approval: defect is a fix within the approved scope (review the diff), scope is a new or changed part (review the whole plan). ${PLAN_MECHANICAL_HINT}` },
     json: deps.jsonOption,
   };
   // A call from a bb thread is an agent's even when the context carries no thread id but the environment does, like the other commands.

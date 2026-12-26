@@ -42,7 +42,7 @@ async function setup(versions = 1) {
     started.push({ role, threadId });
     return { outcome: "success", result: { dryRun: false, threadId } };
   };
-  f.store.tasks.updateProject(f.tracker.id, { planning: "optional", planFreeze: "on", maxPlanIterations: 3 });
+  f.store.tasks.updateProject(f.tracker.id, { planning: "optional", maxPlanIterations: 3 });
   writeCatalog(f.db, f.tracker.id, DEFAULT_SESSION_ROLES.filter((role) => !["scout", "planner", "critic"].includes(role.key)), 0);
   expect(sessionRoleCatalog(f.db, f.tracker.id).roles.map((role) => role.key)).not.toContain("planner");
   setTriageEnabled(f.db, f.tracker.id, true);

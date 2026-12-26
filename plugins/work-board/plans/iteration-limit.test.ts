@@ -29,7 +29,7 @@ function setup() {
   registerTasksCli(bb, store, { name: "Work Board", version: "test" });
   const db = bb.storage.database();
   const project = store.tasks.createProject({ prefix: "EXA", name: "Example", color: "blue" });
-  store.tasks.updateProject(project.id, { planning: "optional", planFreeze: "on" });
+  store.tasks.updateProject(project.id, { planning: "optional" });
   const task = store.tasks.createTask({ projectId: project.id, title: "Work" });
   const call = (method: string, input: unknown) => harness.callRpc(method, input) as Promise<any>;
   const write = (baseVersion: number, body: string, author = agent) =>
@@ -330,7 +330,7 @@ it.each(["close", "archive", "move", "disable limit"] as const)("keeps past deci
   if (action === "archive") await f.call("archiveTask", { taskId, archived: true });
   if (action === "move") {
     const target = f.store.tasks.createProject({ prefix: "DST", name: "Destination", color: "blue" });
-    f.store.tasks.updateProject(target.id, { planning: "optional", planFreeze: "on" });
+    f.store.tasks.updateProject(target.id, { planning: "optional" });
     await f.call("moveTaskToProject", { taskId, projectId: target.id });
   }
   if (action === "disable limit") await f.call("updateProject", { projectId: f.project.id, maxPlanIterations: null });
@@ -573,9 +573,7 @@ it.each([false, true])("clears the swept owner pause on Cut before another sweep
   if (missing) await f.call("updateProject", { projectId: f.project.id, workflowPolicy: { planningStatus: null } });
   await f.call("updateTask", { taskId: f.task.id, status: "in_progress" });
   await f.write(0, "One"); await f.write(1, "Two"); await f.write(2, "Three"); await f.write(3, "Held");
-  const { setPauseMode } = await import("../pause/store");
   const { sweepPauseSignals } = await import("../pause/signals");
-  setPauseMode(f.db, f.project.id, "on");
   await sweepPauseSignals(f.bb);
   expect((await f.call("listPauses", { taskId: f.task.id })).pauses).toEqual(expect.arrayContaining([expect.objectContaining({ signal: "owner_question" })]));
   expect(f.db.prepare<[string], { applied: number }>("SELECT applied FROM task_pauses WHERE task_id=? AND signal='owner_question'").get(f.task.id)?.applied).toBe(1);
@@ -593,9 +591,8 @@ it("retains the owner pause on Cut while another question is unanswered", async 
   await f.write(0, "One"); await f.write(1, "Two"); await f.write(2, "Three"); await f.write(3, "Held");
   const q = (await f.questions())[0]!;
   await f.call("createQuestion", { taskId: f.task.id, kind: "decision", prompt: "Choose a color?", mode: "single", options: [{ label: "Blue" }, { label: "Red" }] });
-  const { setPauseMode } = await import("../pause/store");
   const { sweepPauseSignals } = await import("../pause/signals");
-  setPauseMode(f.db, f.project.id, "on"); await sweepPauseSignals(f.bb);
+  await sweepPauseSignals(f.bb);
   await f.call("answerQuestion", { questionId: q.id, revision: q.revision, selectedOptionIds: [q.options[2]!.id] });
   expect((await f.call("listPauses", { taskId: f.task.id })).pauses).toEqual(expect.arrayContaining([expect.objectContaining({ signal: "owner_question" })]));
 });
@@ -607,10 +604,9 @@ it("ends the Cut pause on the owner's answer even when the project's slots are f
   f.store.tasks.upsertTaskThread({ taskId: f.task.id, threadId: "thr_paused", presetName: "Attached", title: "Lead", liveStatus: "idle", linkOrigin: "manual" });
   f.db.prepare("UPDATE task_threads SET role='lead' WHERE task_id=?").run(f.task.id);
   await f.write(0, "One"); await f.write(1, "Two"); await f.write(2, "Three"); await f.write(3, "Held");
-  const { setPauseMode } = await import("../pause/store");
   const { sweepPauseSignals } = await import("../pause/signals");
   f.harness.sdk.stub("threads.list", async ({ threadIds }: { threadIds?: string[] }) => (threadIds ?? []).map(id => ({ ...makeThreadResponse({ id, status: "idle" }), activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: 0, activePlanModeCount: 0, activeWorkflowCount: 0 } })));
-  setPauseMode(f.db, f.project.id, "on"); await sweepPauseSignals(f.bb);
+  await sweepPauseSignals(f.bb);
   expect((await f.call("listPauses", { taskId: f.task.id })).pauses).toEqual(expect.arrayContaining([expect.objectContaining({ signal: "owner_question" })]));
   const holder = f.store.tasks.createTask({ projectId: f.project.id, title: "Holder", status: "in_progress" });
   f.store.tasks.upsertTaskThread({ taskId: holder.id, threadId: "thr_holder", presetName: "Attached", title: "Lead", liveStatus: "idle", linkOrigin: "manual" });

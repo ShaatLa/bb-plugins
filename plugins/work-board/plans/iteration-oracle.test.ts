@@ -27,7 +27,7 @@ async function limited() {
   registerTasksCli(bb, store, { name: "Work Board", version: "test" });
   const db = bb.storage.database();
   const project = store.tasks.createProject({ prefix: "EXA", name: "Example", color: "blue", linkedBbProjectId: PROJECT });
-  store.tasks.updateProject(project.id, { planning: "optional", planFreeze: "on" });
+  store.tasks.updateProject(project.id, { planning: "optional" });
   const task = store.tasks.createTask({ projectId: project.id, title: "Work" });
   db.prepare("INSERT INTO oracle_settings(tracker_id, bb_project_id, thread_id, mode) VALUES (?, ?, ?, 'autonomous')").run(project.id, PROJECT, ORACLE);
   registerOracleAnswerTool(bb, store);

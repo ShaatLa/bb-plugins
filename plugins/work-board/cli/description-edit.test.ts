@@ -145,7 +145,7 @@ describe("description edited after plan approval", () => {
     await move("todo");
     expect((await advisory()).line).toBeUndefined();
     await move("in_progress");
-    await ok(["plan", "set", "EXA-1", "--body", "# Plan\n\nDo more.\n", "--base-version", "1", "--summary", "More"], AGENT);
+    await ok(["plan", "set", "EXA-1", "--body", "# Plan\n\nDo more.\n", "--base-version", "1", "--summary", "More", "--kind", "scope"], AGENT);
     expect((await advisory()).line).toContain("v1");
   });
 
@@ -170,7 +170,7 @@ describe("description edited after plan approval", () => {
     await move("in_progress");
     await edit("Second");
     const edited = stored();
-    await ok(["plan", "set", "EXA-1", "--body", "# Plan\n\nDo more.\n", "--base-version", "1", "--summary", "More"], AGENT);
+    await ok(["plan", "set", "EXA-1", "--body", "# Plan\n\nDo more.\n", "--base-version", "1", "--summary", "More", "--kind", "scope"], AGENT);
     later(1);
     await call("approvePlan", { taskId, author: owner });
     expect((await advisory()).line).toBeUndefined();

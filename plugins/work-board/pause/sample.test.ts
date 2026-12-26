@@ -2,7 +2,7 @@ import { expect, it } from "vitest";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { createStore } from "../api";
 import { samplePauses } from "./sample";
-import { setPauseMode, startManualPause } from "./store";
+import { startManualPause } from "./store";
 import { staleRows } from "../attention/observe";
 
 it("records short turns and ignores pause bookkeeping as work", async () => {
@@ -12,7 +12,6 @@ it("records short turns and ignores pause bookkeeping as work", async () => {
   const task = store.tasks.createTask({ projectId: project.id, title: "Example", status: "in_progress" });
   const link = store.tasks.upsertTaskThread({ taskId: task.id, threadId: "thr_example", title: "Worker", presetName: "Agent", liveStatus: "idle" });
   const db = bb.storage.database();
-  setPauseMode(db, project.id, "on");
   const now = Date.now();
   samplePauses(bb, now - 600_000);
   startManualPause(db, task.id, "Waiting", 60_000, "thr_example");
@@ -36,7 +35,6 @@ it("excludes Planning and ongoing epics from the samples", async () => {
   const label = store.tasks.createLabel({ projectId: project.id, name: "ongoing", color: "blue" });
   store.tasks.addTaskLabel(epic.id, label.id);
   const db = bb.storage.database();
-  setPauseMode(db, project.id, "on");
   const end = Date.now(), start = end - 2 * 3600_000, work = start - 8 * 3600_000;
   db.prepare("UPDATE pause_log SET at=? WHERE project_id=? AND event='mode'").run(new Date(work).toISOString(), project.id);
   for (let at = work; at < end; at += 600_000) samplePauses(bb, at);
@@ -57,7 +55,6 @@ it("samples the same pause, dependency, question and ongoing-epic facts as atten
   const db = bb.storage.database();
   db.prepare("INSERT INTO task_dependencies(task_id,blocking_task_id) VALUES (?,?)").run(task.id, blocker.id);
   db.prepare("INSERT INTO task_questions(id,task_id,payload) VALUES (?,?,?)").run("q-example", task.id, '{"selectedOptionIds":[]}');
-  setPauseMode(db, project.id, "on");
   startManualPause(db, task.id, "Waiting", 60_000, "thr_example");
   const now = Date.now();
   const observed = new Map(staleRows(db, undefined, project.id, now).map(row => [row.id, row]));

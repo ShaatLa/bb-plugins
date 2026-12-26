@@ -7,8 +7,8 @@ const fixtures: ClosureFixture[] = [];
 afterEach(async () => {
   await Promise.all(fixtures.splice(0).map((f) => f.harness.dispose()));
 });
-/** A card closed while thr_a (child of thr_parent) works on it, with archiving off so the thread is only kept. */
-async function closedWhileWorking(options: Parameters<typeof closureFixture>[0] = { projectSettings: { archiveThreadsOnClose: "off" } }) {
+/** A card closed while thr_a (child of thr_parent) works on it, so the thread waits for its turn to end. */
+async function closedWhileWorking(options: Parameters<typeof closureFixture>[0] = {}) {
   const f = await closureFixture(options);
   fixtures.push(f);
   f.world.threads.set("thr_a", { parentThreadId: "thr_parent" });
@@ -64,7 +64,7 @@ describe("closed-card notice after a turn that changed files", () => {
   });
 
   it("reads Git once per event for several closed cards and sends one batched notice per recipient", async () => {
-    const f = await closureFixture({ projectSettings: { archiveThreadsOnClose: "off" } });
+    const f = await closureFixture();
     fixtures.push(f);
     for (const title of ["First", "Second"]) {
       const task = f.card(title);
@@ -109,6 +109,8 @@ describe("closed-card notice after a turn that changed files", () => {
 
   it("delivers recorded work on the next pass after a crash before the first claim", async () => {
     const { f, id } = await closedWhileWorking();
+    // A first turn keeps the row: work is recorded only on a kept one.
+    await f.turn("thr_a");
     f.store.tasks.closures.recordWork([f.row(id, "thr_a")!]);
     f.store.tasks.closures.recoverOnStartup();
     await f.turn("thr_a");

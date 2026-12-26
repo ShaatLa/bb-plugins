@@ -14,7 +14,7 @@ const snapshot = (repository: string, number: number) => prSnapshotSchema.parse(
   headSha: sha, mergeSha: null, mergedAt: null, baseBranch: "trunk", updatedAt: "2026-10-25T12:00:00.000Z", observedAt: new Date().toISOString(),
   checks: [], requirementsKnown: false, ci: "no_checks", mergeState: "CLEAN", mergeable: true, review: null, unresolvedThreads: null, coverage: [],
 });
-const config = (extra: Record<string, unknown> = {}) => gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false, ...extra });
+const config = (extra: Record<string, unknown> = {}) => gitSyncConfigSchema.parse({ repositories: ["example/service"], ...extra });
 const url = (number: number) => `https://github.com/example/service/pull/${number}`;
 const settle = () => new Promise((resolve) => setTimeout(resolve, 30));
 
@@ -92,9 +92,11 @@ it("drops a request whose link was unlinked, or whose project was disabled, with
   await first;
   await settle();
   expect(f.reads(42)).toBe(0);
+  const before = f.reads(41);
   const again = f.gate(41);
   const second = f.service.syncProject(f.project.id, true);
-  await vi.waitFor(() => expect(f.reads(41)).toBe(2));
+  // The forced pass is inside its own read, so the link below comes after it chose what to read.
+  await vi.waitFor(() => expect(f.reads(41)).toBe(before + 1));
   await f.link(43);
   await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: config() });
   again();

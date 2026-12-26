@@ -46,7 +46,8 @@ function setup(threads: Record<string, Partial<Thread>> = {}) {
   const plans = createPlanStore(db, store.tasks);
   const flow = createPlanReviewFlow(host.bb, store);
   const call = <T = Record<string, any>>(method: string, input: Record<string, unknown>) => host.harness.callRpc(method as never, input as never) as Promise<T & { ok?: boolean; error?: { code: string; message: string } }>;
-  const save = (body: string, baseVersion: number, by: PlanAuthor = author) => call("saveTaskPlan", { taskId: task.id, summary: "Edit", author: by, op: "replace", baseVersion, body });
+  // `editKind` is what an agent declares to change a plan that was approved.
+  const save = (body: string, baseVersion: number, by: PlanAuthor = author, editKind?: "defect" | "scope") => call("saveTaskPlan", { taskId: task.id, summary: "Edit", author: by, op: "replace", baseVersion, body, ...(editKind ? { editKind } : {}) });
   const submit = (reviewer?: string, by: PlanAuthor = author) => call("submitTaskPlan", { taskId: task.id, author: by, ...(reviewer ? { reviewer } : {}) });
   const sent = () => host.harness.sdk.callsTo("threads.send") as SentCall[];
   const sentTo = (threadId: string) => sent().filter((entry) => entry[0].threadId === threadId).map((entry) => entry[0].input[0]!.text);
@@ -60,7 +61,7 @@ function setup(threads: Record<string, Partial<Thread>> = {}) {
 describe("submit", () => {
   it("sends the committed iteration-limit decision created by reviewer feedback to Oracle", async () => {
     const f = setup({ thr_oracle: { projectId: "proj_example" } });
-    f.store.tasks.updateProject(f.project.id, { planning: "optional", planFreeze: "on", maxPlanIterations: 1 });
+    f.store.tasks.updateProject(f.project.id, { planning: "optional", maxPlanIterations: 1 });
     f.db.prepare("INSERT INTO oracle_settings(tracker_id, bb_project_id, thread_id) VALUES (?, ?, ?)").run(f.project.id, "proj_example", "thr_oracle");
     await f.save(BODY, 0);
     await f.submit("thr_reviewer_a");
@@ -399,7 +400,9 @@ describe("owner override", () => {
 
 describe("messages", () => {
   it("name the actor, and the feedback message holds a runnable resubmit command for the assigned reviewer", async () => {
-    const { save, submit, flow, call, task, note, sentTo } = setup();
+    const { save, submit, flow, call, task, note, sentTo, store, project } = setup();
+    // Three versions are reviewed here, so the plan limit must not be what the last feedback reports.
+    store.tasks.updateProject(project.id, { maxPlanIterations: 5 });
     await save(BODY, 0);
     await submit("thr_reviewer_a");
     await note(reviewerA, 1, { quote: "Roll it out slowly." });
@@ -416,7 +419,7 @@ describe("messages", () => {
     expect(sentTo("thr_author").at(-1)).toContain("EXA-1 · plan v2 approved by agent (thr_reviewer_a)");
     expect(sentTo("thr_author").at(-1)).toContain("Note from agent (thr_reviewer_a): Good.");
     // The owner's override reads "the owner", and an owner feedback names the assigned reviewer in the command.
-    await save(`${BODY}Third.\n`, 2);
+    await save(`${BODY}Third.\n`, 2, author, "scope");
     await submit("thr_reviewer_b");
     await call("createPlanNote", { taskId: task.id, kind: "general", body: "Owner says no." });
     await call("sendPlanFeedback", { taskId: task.id, author: owner });
@@ -750,7 +753,7 @@ describe("fixes found in the second review", () => {
     expect(await flow.approve(task.id, reviewerA, undefined, 2)).toMatchObject({ ok: true, plan: { state: "approved", version: 2 } });
     expect(await notes()).toEqual([expect.objectContaining({ number: 1, state: "resolved", reply: "Fixed." })]);
     // A draft that never went out still cannot be resolved.
-    await save(`${BODY}Three.\n`, 2);
+    await save(`${BODY}Three.\n`, 2, author, "scope");
     await submit("thr_reviewer_a");
     await note(reviewerA, 3, { body: "Never sent." });
     expect(await flow.setState(task.id, reviewerA, 3, [2], "resolved")).toMatchObject({ ok: false, error: { message: expect.stringContaining("is a draft") } });

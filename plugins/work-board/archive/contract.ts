@@ -92,8 +92,8 @@ export const archiveProjectSchema = z
       z.literal(47),
       z.literal(48),
     ]),
-    // `specLabels` was a v28 field; it is read and ignored.
-    project: projectSchema.omit({ planFreeze: true, maxPlanIterations: true, ownerLanguage: true, planExemptionPolicy: true, maxAgentCommentKb: true }).extend({ specLabels: z.array(z.string()).optional(), checkReceipt: z.unknown().optional(), checkReadiness: z.unknown().optional(), doneRequiresReview: z.unknown().optional(), doneFromStatuses: z.unknown().optional(), staleIdleMinutes: z.unknown().optional(), statusNotifications: z.unknown().optional() }).transform(({ checkReceipt: _receipt, checkReadiness: _readiness, doneRequiresReview: _review, doneFromStatuses: _statuses, staleIdleMinutes: _idle, statusNotifications: _notifications, ...project }) => project),
+    // `specLabels` and the removed settings below are read and ignored.
+    project: projectSchema.omit({ maxPlanIterations: true, ownerLanguage: true, planExemptionPolicy: true, maxAgentCommentKb: true }).extend({ specLabels: z.array(z.string()).optional(), checkReceipt: z.unknown().optional(), checkReadiness: z.unknown().optional(), doneRequiresReview: z.unknown().optional(), doneFromStatuses: z.unknown().optional(), staleIdleMinutes: z.unknown().optional(), statusNotifications: z.unknown().optional(), strictPlanning: z.unknown().optional(), leadIdleNotices: z.unknown().optional(), archiveThreadsOnClose: z.unknown().optional() }).transform(({ checkReceipt: _receipt, checkReadiness: _readiness, doneRequiresReview: _review, doneFromStatuses: _statuses, staleIdleMinutes: _idle, statusNotifications: _notifications, strictPlanning: _strict, leadIdleNotices: _notices, archiveThreadsOnClose: _archiveThreads, ...project }) => project),
     gitSync: archivedGitSyncConfigSchema.optional(),
     folders: z.array(folderSchema),
     labels: z.array(labelSchema),
@@ -336,10 +336,10 @@ export function validateArchive(archive: ProjectArchive): void {
   const taskIds = new Set(manifest.taskIds);
   const incoming = new Map(manifest.taskIds.map(id => [id, 0]));
   const successors = new Map<string, string[]>();
-  if (manifest.version < 28 && (manifest.project.strictPlanning !== undefined || manifest.project.specLabels !== undefined))
+  if (manifest.version < 28 && manifest.project.specLabels !== undefined)
     throw new Error("Strict planning requires archive v28");
   if (manifest.version < 32 && manifest.sessionRoles !== undefined) throw new Error("Session roles require archive v32");
-  if (manifest.version < 47 && (manifest.project.leadIdleNotices !== undefined || manifest.project.leadIdleMinutes !== undefined))
+  if (manifest.version < 47 && manifest.project.leadIdleMinutes !== undefined)
     throw new Error("Stopped-lead reminder settings require archive v47");
   if (manifest.sessionRoles !== undefined) normalizeCatalog(manifest.sessionRoles);
   unique(records.flatMap(record => record.definitionOfDone?.items.map(item => item.id) ?? []), "Definition of done item ID");

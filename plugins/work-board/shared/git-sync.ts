@@ -44,7 +44,6 @@ const portableGitSyncConfig = z
     repositories: z.array(repositorySchema).max(30).default([]),
     pollMinutes: z.number().int().min(1).max(60).default(5),
     lookbackDays: z.number().int().min(1).max(365).default(30),
-    titleDiscovery: z.boolean().default(true),
     requiredChecks: names.default([]),
     postMergeWorkflows: names.max(10).default([]),
     postMergeDays: z.number().int().min(1).max(90).default(7),
@@ -54,9 +53,9 @@ const uniqueRepositories = (value: { repositories: string[] }) =>
   new Set(value.repositories).size === value.repositories.length;
 // Older archives carry settings that were removed since: they are read and dropped.
 export const archivedGitSyncConfigSchema = portableGitSyncConfig
-  .extend({ overlapRules: z.unknown().optional(), overlapEnabled: z.unknown().optional(), prWaitIgnoredChecks: z.unknown().optional() })
+  .extend({ overlapRules: z.unknown().optional(), overlapEnabled: z.unknown().optional(), prWaitIgnoredChecks: z.unknown().optional(), titleDiscovery: z.unknown().optional() })
   .refine(uniqueRepositories, "Duplicate repositories")
-  .transform(({ overlapRules: _rules, overlapEnabled: _highlight, prWaitIgnoredChecks: _ignored, ...config }) => config);
+  .transform(({ overlapRules: _rules, overlapEnabled: _highlight, prWaitIgnoredChecks: _ignored, titleDiscovery: _discovery, ...config }) => config);
 export const gitSyncConfigSchema = portableGitSyncConfig.extend({
   postMergeBranches: names.optional(),
 }).refine(uniqueRepositories, "Duplicate repositories");

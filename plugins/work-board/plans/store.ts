@@ -307,10 +307,9 @@ export function createPlanStore(db: Database, tasks: TasksStore) {
     const task = requireEditable(input.taskId);
     const current = planRow(input.taskId);
     const by = input.author;
-    // A plan approved in a project with strict planning is frozen for agents, which declare each change as a defect fix or a scope change.
+    // An approved plan is frozen for agents, which declare each change as a defect fix or a scope change.
     const approvedFrom = current?.approved_version ?? null;
-    const projectSettings = tasks.getProject(task.projectId);
-    const frozen = approvedFrom !== null && by.kind === "agent" && projectSettings?.planFreeze === "on";
+    const frozen = approvedFrom !== null && by.kind === "agent";
     if (frozen && !input.editKind)
       throw new PlanError("plan_frozen", `${task.key} plan is frozen since the approval of v${approvedFrom}. Declare the change: --kind defect (a fix inside the approved scope; it goes back to review as the diff from v${approvedFrom}) or --kind scope (a new or changed part; it gets a full review). ${PLAN_MECHANICAL_HINT}`);
     // A scope change is saved: the next review is a full one.

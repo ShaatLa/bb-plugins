@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createStore, registerTasksApi } from "../api";
 import { registerTasksCli } from "../cli";
 import { drainQueueNotices, recoverQueueNotices, retireQueueNotices } from "./notices";
-import { dropThreadQueues, listQueue, queueAdd, queueMove, queueRemove, queueMode, setQueueMode } from "./store";
+import { dropThreadQueues, listQueue, queueAdd, queueMove, queueRemove } from "./store";
 
 const hosts: ReturnType<typeof createFakePluginHost>[] = [];
 afterEach(async () => {
@@ -34,7 +34,6 @@ function setup(options: { sendFails?: () => boolean; archived?: string[] } = {})
   registerTasksCli(host.bb, store, { name: "Work Board", version: "test" });
   const db = host.bb.storage.database();
   const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
-  setQueueMode(db, project.id, "on");
   const card = (status = "todo", projectId = project.id) => store.tasks.createTask({ projectId, title: `Card ${Math.random().toString(36).slice(2, 6)}`, status });
   const positions = (threadId = EXEC, projectId = project.id) => listQueue(db, { threadId, projectId }).flatMap((queue) => queue.entries.map((entry) => ({ key: entry.key, position: entry.position })));
   const manager = (id: string | null, projectId = project.id) => db.prepare("INSERT INTO attention_manager(tracker_id, manager, changed_at, previous) VALUES (?,?,?,NULL) ON CONFLICT(tracker_id) DO UPDATE SET manager=excluded.manager").run(projectId, id, new Date().toISOString());
@@ -68,7 +67,6 @@ describe("queue store", () => {
   it("keeps a thread's queues in two projects independent and bounds the manager to its own project", () => {
     const f = setup();
     const other = f.store.tasks.createProject({ name: "Other", prefix: "OTH", color: "red" });
-    setQueueMode(f.db, other.id, "on");
     const a = f.card(), b = f.card("todo", other.id), a2 = f.card();
     add(f, a); add(f, a2); add(f, b);
     expect(f.positions().map((row) => row.key)).toEqual(["EXA-1", "EXA-2"]);
@@ -138,21 +136,11 @@ describe("queue store", () => {
     expect(flags().get(b.id)).toContain("no_active_thread");
   });
 
-  it("lets every thread queue in a project with no mode row, a stored trial or on, and refuses only when off", async () => {
+  it("lets every thread queue, whatever a stored mode row says", () => {
     const f = setup();
-    f.db.prepare("DELETE FROM queue_modes").run();
+    f.db.prepare("INSERT INTO queue_modes(project_id, mode, changed_at) VALUES (?,'off',?)").run(f.project.id, new Date().toISOString());
     const threads = Array.from({ length: 12 }, (_, i) => `thr_t${i}`);
     for (const thread of threads) expect(() => add(f, f.card(), { threadId: thread, actor: "owner" })).not.toThrow();
-    // A row stored before the trial was removed reads as on.
-    f.db.prepare("INSERT INTO queue_modes(project_id, mode, changed_at) VALUES (?,'trial',?)").run(f.project.id, new Date().toISOString());
-    expect(queueMode(f.db, f.project.id)).toBe("on");
-    expect((await f.call("config.get", { projectId: f.project.id, key: "queueMode" })).values.queueMode).toBe("on");
-    for (const thread of threads) expect(() => add(f, f.card(), { threadId: thread, actor: "owner" })).not.toThrow();
-    await f.call("updateQueueMode", { projectId: f.project.id, mode: "off" });
-    expect(() => add(f, f.card(), { actor: "owner" })).toThrow(/queue is off in this project/);
-    await f.call("updateQueueMode", { projectId: f.project.id, mode: "on" });
-    expect(f.db.prepare<[], { cause: string }>("SELECT cause FROM task_queue_log WHERE action='mode' ORDER BY id").all().map((row) => row.cause)).toEqual(["on->off", "off->on"]);
-    await expect(f.call("updateQueueMode", { projectId: f.project.id, mode: "trial" })).rejects.toMatchObject({ issues: [{ message: "trial was removed; use on or off" }] });
   });
 
   it("has no trial tables and no queue report left", async () => {
@@ -252,9 +240,4 @@ describe("queue calls and CLI", () => {
     delete process.env.BB_THREAD_ID;
   });
 
-  it("never lets an agent change the owner-only queueMode setting", async () => {
-    const f = setup();
-    expect((await f.call("config.get", { projectId: f.project.id, key: "queueMode" })).values.queueMode).toBe("on");
-    await expect(f.call("config.set", { projectId: f.project.id, key: "queueMode", value: "off" })).rejects.toThrow(/owner/);
-  });
 });

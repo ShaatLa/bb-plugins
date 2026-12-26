@@ -86,17 +86,18 @@ describe("the closing command tells the agent what happened to the threads", () 
     expect(reopened.closedThreads).toBeUndefined();
   });
 
-  it("reads and changes both settings one key at a time", async () => {
+  it("reads and changes the reviewer setting, and no longer knows the removed archiving switch", async () => {
     const f = await setup();
     const get = async (key: string) => JSON.parse((await f.harness.runCli(["config", "get", key, "--project", "EXA", "--json"])).stdout).values;
-    expect(await get("archiveThreadsOnClose")).toEqual({ archiveThreadsOnClose: "on" });
     expect(await get("archiveReviewerOnApproval")).toEqual({ archiveReviewerOnApproval: "on" });
-    expect(await f.harness.runCli(["config", "set", "archiveThreadsOnClose", "off", "--project", "EXA"])).toMatchObject({ exitCode: 0 });
     expect(await f.harness.runCli(["config", "set", "archiveReviewerOnApproval", "off", "--project", "EXA"])).toMatchObject({ exitCode: 0 });
-    expect(await get("archiveThreadsOnClose")).toEqual({ archiveThreadsOnClose: "off" });
     expect(await get("archiveReviewerOnApproval")).toEqual({ archiveReviewerOnApproval: "off" });
-    expect((await f.harness.runCli(["config", "set", "archiveThreadsOnClose", "maybe", "--project", "EXA"])).exitCode).not.toBe(0);
-    expect(f.store.tasks.getProject(f.project.id)).toMatchObject({ archiveThreadsOnClose: "off", archiveReviewerOnApproval: "off" });
+    for (const args of [["get", "archiveThreadsOnClose"], ["set", "archiveThreadsOnClose", "off"]]) {
+      const refused = await f.harness.runCli(["config", ...args, "--project", "EXA"]);
+      expect(refused.exitCode).not.toBe(0);
+      expect(refused.stderr).toContain("Unknown setting archiveThreadsOnClose");
+    }
+    expect((await f.harness.runCli(["config", "get", "--project", "EXA", "--json"])).stdout).not.toContain("archiveThreadsOnClose");
   });
 });
 

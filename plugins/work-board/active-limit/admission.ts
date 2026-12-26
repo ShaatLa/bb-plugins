@@ -317,7 +317,7 @@ export function recordRoleException(db: Database, exception: RoleException, inpu
  * over, so declining to end the pause at a full limit never fails or interrupts that write; a card that thread already works on holds its slot and is not held. A turn that already began is held
  * earlier, by `turnStartCheck`, before it starts, and what gets through is recorded by `noteReturned`.
  */
-const RESUME_REASONS = new Set(["resume", "expired", "signal_cleared", "mode_change", "takeover"]);
+const RESUME_REASONS = new Set(["resume", "expired", "signal_cleared", "takeover"]);
 
 /** What a return pass decided for a card in line: `resumeHold`'s answer for it, and what brought it there. */
 export interface ReturnVerdict { hold: ReturnType<typeof resumeHold>; back: ReturnKind }

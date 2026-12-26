@@ -20,7 +20,7 @@ Inventory follows the producers into direct send, queue append, receipt delivery
 | Plan-debt reminder on decision answer, PR link and 24 hours | Current eligible executor | Plan debt policy controls eligibility, not chat independently | Advisory and owner-check fence remain; executor does not get the reminder. |
 | First work brief dispatched to an existing session, including starts that reuse that path | Explicit target session | The start/delegation action selects the target | Suppression would drop the work itself. Initial prompt in a newly launched session is also a start, not a notification. |
 | Automatic status move skipped on delegation / plan advisory at dispatch | Newly dispatched session | Underlying DoD/planning rules only | Start and resulting card status remain, but the session may miss the required next step. |
-| Queued card advances after the same lead's prior card leaves work | Bound executor session | `queueMode` controls queue behavior, no dedicated delivery switch | Queue still advances; executor loses the next-card hint. |
+| Queued card advances after the same lead's prior card leaves work | Bound executor session | No switch | Queue still advances; executor loses the next-card hint. |
 | A lead's current card or the first card with no lead that is ready (or capacity-unknown) | Project manager, with existing card fallback as applicable | `queueReminderRepeat` chooses legacy first reminder vs digest path, no general off for first reminder | Manager may miss the only prompt to start; queue state remains. |
 | Idle-queue digest for heads and changes, including repeats | Project manager | `queueReminderRepeat`, `queueReminderIntervalMinutes` | No repeated chat reminder; retain eligibility, diagnostics and monotonic scheduler behavior. |
 | Working but not started reminder | Eligible executor or its parent, depending on observed case | `workingNotStartedMode` | Status stays as recorded; nobody is prompted to update it. |
@@ -35,4 +35,4 @@ Inventory follows the producers into direct send, queue append, receipt delivery
 
 Boundary: Card comments/system notices, realtime badge changes, CLI replies, and host-generated notices are separate unless a Work Board producer explicitly opens or appends a session turn. Keep them out of a chat-only switch. Queue deletion, turn admission and notification transport batching are mechanisms, not user-facing kinds.
 
-The three report switches are local to this machine and excluded from project archives. Disabled helper reports do not become card comments. Remaining direct-workflow and independent-sender switches are planned follow-up work.
+Report routes are local to this machine and excluded from project archives. Remaining direct-workflow and independent-sender switches are planned follow-up work.

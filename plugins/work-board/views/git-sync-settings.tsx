@@ -349,10 +349,6 @@ export function GitSyncSettings({ projectId }: { projectId: string }) {
             </div>
           </details>
         </div>
-        <div className="rounded-md border border-border px-3 py-3">
-          <SwitchRow label="Discover task links" checked={draft.titleDiscovery} disabled={!base}
-            onChange={(titleDiscovery) => change(() => ({ titleDiscovery }))} hint="Suggest links when a task key appears in a PR title." />
-        </div>
         <details className="rounded-md border border-border">
           <DisclosureSummary className="px-3 py-2.5 font-medium">Advanced settings</DisclosureSummary>
           <div className="space-y-3 border-t border-border-hairline p-3">

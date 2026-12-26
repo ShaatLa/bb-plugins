@@ -10,7 +10,7 @@ import { livePauseSql } from "./live";
 export function samplePauses(bb: BbPluginApi, nowMs = Date.now()): void {
   const db = bb.storage.database();
   const now = new Date(nowMs).toISOString();
-  const projects = db.prepare<[], { project_id: string; mode: string }>("SELECT project_id,mode FROM pause_modes WHERE mode IN ('ab','on')").all(); // a stored `ab` is read as on
+  const projects = db.prepare<[], { project_id: string }>("SELECT id AS project_id FROM projects").all();
   db.transaction(() => {
     const policies = projectPolicies(db);
     for (const project of projects) {

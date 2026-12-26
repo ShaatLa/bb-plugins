@@ -37,7 +37,7 @@ const merged = () => snapshot({ state: "merged", mergedAt: new Date().toISOStrin
 
 /** Git sync on for the tracker, with a GitHub that answers `answer.pr`. */
 function gitSync(f: F) {
-  createGitSyncStore(f.db).setConfig(f.tracker.id, gitSyncConfigSchema.parse({ enabled: true, repositories: [REPOSITORY], titleDiscovery: false }));
+  createGitSyncStore(f.db).setConfig(f.tracker.id, gitSyncConfigSchema.parse({ enabled: true, repositories: [REPOSITORY] }));
   const answer = { pr: snapshot() };
   const client = { discover: vi.fn(async () => []), referenceText: vi.fn(async () => ""), snapshot: vi.fn(async () => answer.pr) };
   const service = createGitSyncService(f.bb, f.store, client as never);

@@ -1,22 +1,20 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { fixture, fixtures } from "../schedule/fixture";
-import { pauseMode, setPauseMode } from "./store";
 
 afterEach(async () => { await Promise.all(fixtures.splice(0).map((f) => f.dispose())); });
 
-describe("automatic pause is On or Off", () => {
-  it("reads a stored ab as on, and refuses ab on every write path", async () => {
+describe("automatic pause is always on", () => {
+  it("has no project switch: the setting is unknown, and a stored off mode changes nothing", async () => {
     const f = fixture();
-    f.db.prepare("INSERT INTO pause_modes(project_id,mode,changed_at) VALUES (?, 'ab', ?)").run(f.tracker.id, new Date().toISOString());
-    expect(pauseMode(f.db, f.tracker.id)).toBe("on");
-    const got = JSON.parse((await f.run(["config", "get", "autoPause", "--project", f.tracker.prefix, "--json"])).stdout);
-    expect(JSON.stringify(got)).toContain('"on"');
-    await expect(f.call("updatePauseMode", { projectId: f.tracker.id, mode: "ab" })).rejects.toMatchObject({ issues: [{ message: "the A/B trial was ended; choose on or off" }] });
-    const set = await f.run(["config", "set", "autoPause", "ab", "--project", f.tracker.prefix]);
-    expect(set.exitCode).not.toBe(0);
-    expect(set.stderr + set.stdout).toMatch(/the A\/B trial was ended; choose on or off/);
-    expect(await f.call("updatePauseMode", { projectId: f.tracker.id, mode: "on" })).toEqual({ mode: "on" });
-    expect(await f.call("updatePauseMode", { projectId: f.tracker.id, mode: "off" })).toEqual({ mode: "off" });
+    const card = f.card("A", "in_progress");
+    f.db.prepare("INSERT INTO pause_modes(project_id,mode,changed_at) VALUES (?, 'off', ?)").run(f.tracker.id, new Date().toISOString());
+    for (const args of [["get", "autoPause"], ["set", "autoPause", "off"]]) {
+      const refused = await f.run(["config", ...args, "--project", f.tracker.prefix]);
+      expect(refused.exitCode).not.toBe(0);
+      expect(refused.stderr + refused.stdout).toContain("Unknown setting autoPause");
+    }
+    await expect(f.call("updatePauseMode", { projectId: f.tracker.id, mode: "off" })).rejects.toThrow();
+    expect(JSON.parse((await f.run(["show", card.key, "--json"])).stdout).automaticPause).toBe("on for this card");
   });
 
   it("has no trial report command or RPC, and the card shows no arm", async () => {
@@ -24,7 +22,6 @@ describe("automatic pause is On or Off", () => {
     const card = f.card("A", "in_progress");
     expect((await f.run(["pause", "report", "--project", f.tracker.prefix])).exitCode).not.toBe(0);
     await expect(f.call("pauseReport", { projectId: f.tracker.id })).rejects.toThrow();
-    setPauseMode(f.db, f.tracker.id, "on");
     const shown = JSON.parse((await f.run(["show", card.key, "--json"])).stdout);
     expect(shown.automaticPause).toBe("on for this card");
     expect(JSON.stringify(shown)).not.toMatch(/control arm|"arm"/);

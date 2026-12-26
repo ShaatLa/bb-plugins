@@ -23,7 +23,6 @@ import { closeTaskOccurrences } from "../attention/ledger";
 import { endPauses } from "../pause/store";
 import { exemptionViews, planExemptionActive, removeExemption, type PlanExemptionView } from "../plan-exemption/record.js";
 import { archiveSettingSchema, maxPlanIterationsSchema, ownerLanguageSchema, autoArchiveAfterDaysSchema, planExemptionPolicySchema, planningSchema, leadIdleMinutesSchema, maxAgentCommentKbSchema, planningOn } from "../shared/project-settings";
-import { syncLeadMode } from "../attention/lead-idle-mode";
 import { taskDateFiltersSchema } from "../shared/task-dates.js";
 import {
   DEFAULT_TASK_STATUSES,
@@ -108,11 +107,8 @@ interface FolderRow {
 interface ProjectRow {
   workflow_policy: string | null;
   auto_archive_after_days: string | null;
-  lead_idle_notices: string;
   lead_idle_minutes: number;
   max_agent_comment_kb: number;
-  archive_threads_on_close: string;
-  strict_planning: string;
   max_plan_iterations: number | null;
   owner_language: string;
   archive_reviewer_on_approval: string;
@@ -430,12 +426,8 @@ function projectFromRow(row: ProjectRow): Project {
   return {
     ...(row.workflow_policy == null ? {} : { workflowPolicy: workflowPolicySchema.parse(JSON.parse(row.workflow_policy)) }),
     autoArchiveAfterDays: autoArchiveAfterDaysSchema.parse(row.auto_archive_after_days ?? "off"),
-    leadIdleNotices: archiveSettingSchema.parse(row.lead_idle_notices),
     leadIdleMinutes: leadIdleMinutesSchema.parse(row.lead_idle_minutes),
     maxAgentCommentKb: maxAgentCommentKbSchema.parse(row.max_agent_comment_kb),
-    archiveThreadsOnClose: archiveSettingSchema.parse(row.archive_threads_on_close),
-    strictPlanning: archiveSettingSchema.parse(row.strict_planning),
-    planFreeze: archiveSettingSchema.parse(row.strict_planning),
     maxPlanIterations: maxPlanIterationsSchema.parse(row.max_plan_iterations),
     ownerLanguage: ownerLanguageSchema.parse(row.owner_language),
     archiveReviewerOnApproval: archiveSettingSchema.parse(row.archive_reviewer_on_approval),
@@ -668,7 +660,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     // Closing ends Oracle's authority over the card's questions in the same write; the saved answer and its provenance stay.
     if (!was && now) db.prepare("UPDATE oracle_routes SET state='released', reason='card_closed', updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE task_id=? AND state<>'released'").run(task.id);
     if (!was && now) { db.prepare("UPDATE tasks SET pending_report_id=NULL WHERE id=?").run(task.id); stopCommitWatch(db, task.id, "closed"); }
-    if (!was && now) pendingClosures.push(closures.open(task.id, closerThreadId ?? null, project.archiveThreadsOnClose !== "off"));
+    if (!was && now) pendingClosures.push(closures.open(task.id, closerThreadId ?? null));
     else if (was && !now) closures.reopen(task.id);
   }
 
@@ -968,12 +960,12 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
         input.folderId === undefined ? current.folderId : input.folderId;
       if (folderId !== null) requireFolder(folderId);
       db.prepare<
-        [string, string, string, string | null, string | null, string, string | null, string, string, string, string, string, number, string | null, string | null, string]
+        [string, string, string, string | null, string | null, string, string | null, string, string, string, number, string | null, string | null, string]
       >(
         `
       UPDATE projects
       SET name = ?, prefix = ?, color = ?, folder_id = ?, linked_bb_project_id = ?, statuses = ?, workflow_policy = ?,
-          auto_archive_after_days = ?, archive_threads_on_close = ?, archive_reviewer_on_approval = ?, strict_planning = ?, planning = ?, plan_flags_initialized = ?, planning_changed_at = ?, planning_previous = ?
+          auto_archive_after_days = ?, archive_reviewer_on_approval = ?, planning = ?, plan_flags_initialized = ?, planning_changed_at = ?, planning_previous = ?
       WHERE id = ?
     `,
       ).run(
@@ -993,9 +985,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
         JSON.stringify(statuses),
         policy ? JSON.stringify(policy) : null,
         autoArchiveAfterDaysSchema.parse(input.autoArchiveAfterDays ?? current.autoArchiveAfterDays ?? "off"),
-        archiveSettingSchema.parse(input.archiveThreadsOnClose ?? current.archiveThreadsOnClose ?? "on"),
         archiveSettingSchema.parse(input.archiveReviewerOnApproval ?? current.archiveReviewerOnApproval ?? "on"),
-        archiveSettingSchema.parse(input.planFreeze ?? input.strictPlanning ?? current.strictPlanning ?? "off"),
         nextPlanning,
         settled.initialized ? 1 : 0,
         planningChanged ? nowIso() : (current.planningChangedAt ?? null),
@@ -1005,10 +995,6 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
       if (input.dodEnabled !== undefined) db.prepare("UPDATE projects SET dod_enabled=? WHERE id=?").run(archiveSettingSchema.parse(input.dodEnabled) === "on" ? 1 : 0, id);
       if (input.leadIdleMinutes !== undefined) db.prepare<[number, string]>("UPDATE projects SET lead_idle_minutes = ? WHERE id = ?").run(leadIdleMinutesSchema.parse(input.leadIdleMinutes), id);
       if (input.maxAgentCommentKb !== undefined) db.prepare<[number, string]>("UPDATE projects SET max_agent_comment_kb = ? WHERE id = ?").run(maxAgentCommentKbSchema.parse(input.maxAgentCommentKb), id);
-      if (input.leadIdleNotices !== undefined) {
-        db.prepare<[string, string]>("UPDATE projects SET lead_idle_notices = ? WHERE id = ?").run(archiveSettingSchema.parse(input.leadIdleNotices), id);
-        syncLeadMode(db, id);
-      }
       if (input.planExemptionPolicy !== undefined) db.prepare<[string, string]>("UPDATE projects SET plan_exemption_policy = ? WHERE id = ?").run(planExemptionPolicySchema.parse(input.planExemptionPolicy), id);
       if (input.ownerLanguage !== undefined) db.prepare<[string, string]>("UPDATE projects SET owner_language = ? WHERE id = ?").run(ownerLanguageSchema.parse(input.ownerLanguage), id);
       if (input.maxPlanIterations !== undefined) db.prepare<[number | null, string]>("UPDATE projects SET max_plan_iterations = ? WHERE id = ?").run(maxPlanIterationsSchema.parse(input.maxPlanIterations), id);
@@ -2612,12 +2598,11 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
   }
 
   function listLifecycleTaskThreads(threadId: string) {
-    return db.prepare<[string], TaskThreadRow & { has_latch: number; sampling: number }>(`
+    return db.prepare<[string], TaskThreadRow & { has_latch: number }>(`
       SELECT task_threads.*,
-        EXISTS(SELECT 1 FROM pause_latches l WHERE l.task_id=task_threads.task_id AND l.thread_id=task_threads.thread_id AND l.release_on='idle') AS has_latch,
-        EXISTS(SELECT 1 FROM tasks t JOIN pause_modes m ON m.project_id=t.project_id WHERE t.id=task_threads.task_id AND m.mode IN ('ab','on')) AS sampling
+        EXISTS(SELECT 1 FROM pause_latches l WHERE l.task_id=task_threads.task_id AND l.thread_id=task_threads.thread_id AND l.release_on='idle') AS has_latch
       FROM task_threads WHERE thread_id = ? ORDER BY task_id, id
-    `).all(threadId).map(row => ({ ...taskThreadFromRow(row), hasLatch: !!row.has_latch, sampling: !!row.sampling }));
+    `).all(threadId).map(row => ({ ...taskThreadFromRow(row), hasLatch: !!row.has_latch }));
   }
 
   function requireTaskThread(id: string): TaskThread {

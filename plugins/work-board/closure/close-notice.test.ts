@@ -18,7 +18,7 @@ const person = { kind: "person" as const, name: "You", threadId: null };
 
 /** A card at its plan version limit with an attached lead, a manager, and a fake thread history that records what is sent. */
 async function setup(options: { spawned?: boolean; leadStatus?: "idle" | "working" } = {}) {
-  const f = await closureFixture({ projectSettings: { planning: "optional", planFreeze: "on" } });
+  const f = await closureFixture({ projectSettings: { planning: "optional" } });
   fixtures.push(f);
   const events: Array<{ seq: number; threadId: string; type: string; data: unknown; createdAt: string }> = [];
   let seq = 0;

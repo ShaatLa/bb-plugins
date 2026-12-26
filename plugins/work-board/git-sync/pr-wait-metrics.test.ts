@@ -220,7 +220,7 @@ describe("bb work-board pr wait accounting", () => {
     registerTasksApi(host.bb, store);
     for (const entry of projects) {
       const project = store.tasks.createProject({ name: entry.prefix, prefix: entry.prefix, color: "blue", ...(entry.linked ? { linkedBbProjectId: entry.linked } : {}) });
-      await service.handlers.setGitSyncConfig({ projectId: project.id, config: gitSyncConfigSchema.parse({ repositories: entry.repositories, titleDiscovery: false }) });
+      await service.handlers.setGitSyncConfig({ projectId: project.id, config: gitSyncConfigSchema.parse({ repositories: entry.repositories }) });
     }
     registerTasksCli(host.bb, store, { status: "ok" } as never);
     const ids = new Map(store.tasks.listProjects().map((project: { prefix: string; id: string }) => [project.prefix, project.id]));
@@ -345,7 +345,7 @@ describe("what the emitted lines can contain", () => {
       const service = gitSyncService(host.bb, store, { discover: async () => [], referenceText: async () => "", snapshot: async () => { throw new Error("not used"); } } as never);
       registerTasksApi(host.bb, store);
       const project = store.tasks.createProject({ name: "One", prefix: "ONE", color: "blue", linkedBbProjectId: "proj_sentinel" });
-      await service.handlers.setGitSyncConfig({ projectId: project.id, config: gitSyncConfigSchema.parse({ repositories: [S.repo], titleDiscovery: false }) });
+      await service.handlers.setGitSyncConfig({ projectId: project.id, config: gitSyncConfigSchema.parse({ repositories: [S.repo] }) });
       registerTasksCli(host.bb, store, { status: "ok" } as never);
       process.env.GH_TOKEN = S.token;
       const table = sentinelRoutes();

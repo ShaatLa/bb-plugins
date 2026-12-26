@@ -12,7 +12,7 @@ import { useThreadName, useThreadNames } from "../components/thread-names.js";
 import { isSideChatShapedThread } from "../shared/side-chat.js";
 import { ORACLE_NAMES, type OracleAudience } from "../shared/oracle.js";
 import { useOrderClock, useTasksQuery, useTasksRpc } from "../shell/data.js";
-import { ColumnRow, InfoButton, SelectRow, SettingsCard, SwitchRow, useSaveStatus } from "./settings-card.js";
+import { ColumnRow, InfoButton, SelectRow, SettingsCard, useSaveStatus } from "./settings-card.js";
 
 type ManagerThread = Awaited<ReturnType<ReturnType<typeof useSdk>["threads"]["list"]>>[number];
 const threadTitle = (thread: ManagerThread) => thread.title || thread.titleFallback || "Untitled thread";
@@ -136,16 +136,14 @@ function ThreadPicker({ projectId, allProjects = false, value, disabled, onChang
   );
 }
 
-/** Automatic pause and the work queue: two per-project settings read together through `config.get`. */
+/** The per-project reminder and queue settings, read together through `config.get`. */
 function ManagerControls({ projectId, save }: { projectId: string; save: ReturnType<typeof useSaveStatus> }) {
   const stamp = useOrderClock();
   const query = useTasksQuery((client) => { const readAt = stamp(); return client.call("config.get", { projectId }).then((data) => ({ ...data, readAt })); }, ["projects:changed"], [projectId]);
   return (
     <div className="space-y-3">
       <Oracles projectId={projectId} />
-      <StoppedLeads projectId={projectId} save={save} value={query.data?.values.leadIdleNotices} minutes={query.data?.values.leadIdleMinutes} refresh={query.refresh} />
-      <AutomaticPause projectId={projectId} save={save} value={query.data?.values.autoPause} refresh={query.refresh} />
-      <WorkQueueMode projectId={projectId} save={save} value={query.data?.values.queueMode} refresh={query.refresh} />
+      <StoppedLeads projectId={projectId} save={save} minutes={query.data?.values.leadIdleMinutes} refresh={query.refresh} />
       <QueueDispatchMode projectId={projectId} value={query.data?.values.queueDispatchMode} refresh={query.refresh} />
       <QueueReminders projectId={projectId} save={save} repeat={query.data?.values.queueReminderRepeat} minutes={query.data?.values.queueReminderIntervalMinutes} refresh={query.refresh} />
       <WorkingNotStarted projectId={projectId} save={save} value={query.data?.values.workingNotStartedMode} refresh={query.refresh} />
@@ -331,53 +329,33 @@ function WorkingNotStarted({ projectId, save, value, refresh }: { projectId: str
     onChange={next => { void save.track(async () => { await rpc.call("config.set", { projectId, key: "workingNotStartedMode", value: next }); await refresh(); }, undefined, "workingNotStartedMode"); }} />;
 }
 
-function AutomaticPause({ projectId, save, value, refresh }: { projectId: string; save: ReturnType<typeof useSaveStatus>; value: unknown; refresh: () => Promise<unknown> }) {
+/** How long a card's lead stays stopped before it is reminded, saved on leaving the field. */
+function StoppedLeads({ projectId, save, minutes, refresh }: { projectId: string; save: ReturnType<typeof useSaveStatus>; minutes: unknown; refresh: () => Promise<unknown> }) {
   const rpc = useTasksRpc();
-  const checked = value === "on" || value === "ab"; // a stored A/B trial reads as On
-  return <label className="flex items-center justify-between gap-3 text-sm">Automatic pause
-    <Switch aria-label="Automatic pause" checked={checked} disabled={value === undefined} onCheckedChange={checked => {
-      const mode = checked ? "on" : "off";
-      void save.track(async () => { await rpc.call("updatePauseMode", { projectId, mode }); await refresh(); }, undefined, "autoPause");
-    }} />
-  </label>;
-}
-
-function WorkQueueMode({ projectId, save, value, refresh }: { projectId: string; save: ReturnType<typeof useSaveStatus>; value: unknown; refresh: () => Promise<unknown> }) {
-  const rpc = useTasksRpc();
-  return <label className="flex items-center justify-between gap-3 text-sm">Work queue
-    <Switch aria-label="Work queue" checked={(value ?? "on") === "on"} disabled={value === undefined} onCheckedChange={checked => {
-      const mode = checked ? "on" : "off";
-      void save.track(async () => { await rpc.call("updateQueueMode", { projectId, mode }); await refresh(); }, undefined, "queueMode");
-    }} />
-  </label>;
-}
-
-/** The stopped-lead reminder's own switch and grace, saved on change and on leaving the field. */
-function StoppedLeads({ projectId, save, value, minutes, refresh }: { projectId: string; save: ReturnType<typeof useSaveStatus>; value: unknown; minutes: unknown; refresh: () => Promise<unknown> }) {
-  const rpc = useTasksRpc();
-  const errorId = useId();
+  const id = useId();
+  const errorId = `${id}-error`;
   const [draft, setDraft] = useState<string>();
   const stored = typeof minutes === "number" ? String(minutes) : "";
   const shown = draft ?? stored;
   const valid = /^\d+$/.test(shown) && Number(shown) >= 1 && Number(shown) <= 1440;
-  const write = (key: "leadIdleNotices" | "leadIdleMinutes", next: string | number) => save.track(async () => { await rpc.call("config.set", { projectId, key, value: next }); await refresh(); }, undefined, key);
   const commit = () => {
     if (draft === undefined || !valid) return;
     if (draft === stored) return setDraft(undefined);
-    void write("leadIdleMinutes", Number(draft)).then((saved) => { if (saved) setDraft((current) => current === draft ? undefined : current); });
+    void save.track(async () => { await rpc.call("config.set", { projectId, key: "leadIdleMinutes", value: Number(draft) }); await refresh(); }, undefined, "leadIdleMinutes")
+      .then((saved) => { if (saved) setDraft((current) => current === draft ? undefined : current); });
   };
-  return <SwitchRow label="Remind stopped leads" checked={(value ?? "on") === "on"} disabled={value === undefined}
-    onChange={checked => void write("leadIdleNotices", checked ? "on" : "off")}
-    hint="Reminds a stopped card's lead, then tells the manager."
-    details="Applies to every open card outside Backlog. A working child session, a queued message, background work, a Slots run, an owner question, an unfinished predecessor, a pause, a plan in your review or a blocked or ready report all count as something to wait for.">
-    {(value ?? "on") === "on" ? <div className="space-y-1">
-      <label className="flex flex-wrap items-center justify-between gap-2 text-sm">Minutes stopped before the reminder, and again before the manager
-        <Input type="number" min={1} max={1440} aria-label="Stopped-lead minutes" aria-invalid={draft !== undefined && !valid} aria-describedby={draft !== undefined && !valid ? errorId : undefined}
-          className="h-8 w-20 px-2" value={shown} disabled={minutes === undefined} onChange={event => setDraft(event.target.value)} onBlur={commit} onKeyDown={event => { if (event.key === "Enter") commit(); }} />
-      </label>
-      {draft !== undefined && !valid ? <p id={errorId} role="alert" className="text-xs text-destructive">Not saved: enter a whole number from 1 to 1440.</p> : null}
-    </div> : null}
-  </SwitchRow>;
+  return <div className="space-y-1">
+    <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+      <span className="flex min-w-0 items-center gap-1">
+        <label htmlFor={id} className="min-w-0">Minutes stopped before the reminder, and again before the manager</label>
+        <InfoButton label="stopped-lead reminders">Applies to every open card outside Backlog. A working child session, a queued message, background work, a Slots run, an owner question, an unfinished predecessor, a pause, a plan in your review or a blocked or ready report all count as something to wait for.</InfoButton>
+      </span>
+      <Input id={id} type="number" min={1} max={1440} aria-label="Stopped-lead minutes" aria-invalid={draft !== undefined && !valid} aria-describedby={draft !== undefined && !valid ? `${id}-hint ${errorId}` : `${id}-hint`}
+        className="h-8 w-20 px-2" value={shown} disabled={minutes === undefined} onChange={event => setDraft(event.target.value)} onBlur={commit} onKeyDown={event => { if (event.key === "Enter") commit(); }} />
+    </div>
+    <p id={`${id}-hint`} className="text-xs text-muted-foreground">Reminds a stopped card's lead, then tells the manager.</p>
+    {draft !== undefined && !valid ? <p id={errorId} role="alert" className="text-xs text-destructive">Not saved: enter a whole number from 1 to 1440.</p> : null}
+  </div>;
 }
 
 const QUEUE_DISPATCH_MODES = [["remind", "Remind the manager"], ["auto", "Start automatically"]] as const;
@@ -446,7 +424,7 @@ export function AttentionSettings({ projectId }: { projectId: string }) {
     setManagerAck({ manager: result.manager, at: stamp() });
   });
   return (
-    <SettingsCard title="Manager" description="Manager thread, stopped leads, automatic pause and work queue." save={save}>
+    <SettingsCard title="Manager" description="Manager thread, stopped leads and work queue." save={save}>
       {query.error && !settings ? <p className="text-xs text-destructive" data-testid="attention-load-error">{query.error}</p> : null}
       {settings ? (
         <>

@@ -670,7 +670,7 @@ it("offers restoration for the current self-appointment and applies it only afte
   } finally { await harness.dispose(); }
 });
 
-it("saves the stopped-lead switch and its minutes on their own", async () => {
+it("saves the stopped-lead minutes, with no switch", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {
     const store = createStore(bb);
@@ -680,10 +680,8 @@ it("saves the stopped-lead switch and its minutes on their own", async () => {
     const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map((method) => [method, (input: unknown) => harness.callRpc(method, input)]));
     const settings = renderSlot(app.settingsSections[0]!, {}, { rpc, sdk: { threads: { list: async () => [] } } });
     const section = await settings.findByRole("region", { name: "Manager" });
-    const toggle = await within(section).findByRole("switch", { name: "Remind stopped leads" });
-    await waitFor(() => expect(toggle).toHaveProperty("disabled", false));
-    expect(toggle.getAttribute("aria-checked")).toBe("true");
-    const minutes = within(section).getByRole("spinbutton", { name: "Stopped-lead minutes" });
+    const minutes = await within(section).findByRole("spinbutton", { name: "Stopped-lead minutes" });
+    expect(within(section).queryByRole("switch", { name: "Remind stopped leads" })).toBeNull();
     await waitFor(() => expect(minutes).toHaveProperty("value", "10"));
     fireEvent.change(minutes, { target: { value: "0" } });
     fireEvent.blur(minutes);
@@ -692,8 +690,5 @@ it("saves the stopped-lead switch and its minutes on their own", async () => {
     fireEvent.change(minutes, { target: { value: "25" } });
     fireEvent.keyDown(minutes, { key: "Enter" });
     await waitFor(() => expect(store.tasks.getProject(project.id)!.leadIdleMinutes).toBe(25));
-    fireEvent.click(toggle);
-    await waitFor(() => expect(store.tasks.getProject(project.id)!.leadIdleNotices).toBe("off"));
-    await waitFor(() => expect(within(section).queryByRole("spinbutton", { name: "Stopped-lead minutes" })).toBeNull());
   } finally { await harness.dispose(); }
 });

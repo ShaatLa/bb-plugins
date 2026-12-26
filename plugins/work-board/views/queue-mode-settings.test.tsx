@@ -87,26 +87,19 @@ it("validates type creation and refreshes a failed route save", async () => {
   } finally { await harness.dispose(); }
 });
 
-it("shows the work queue mode next to the automatic pause control and switches it through the RPC", async () => {
+it("has no switch for the queue, automatic pause or stopped-lead reminders", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {
     const store = createStore(bb);
     registerTasksApi(bb, store);
     registerAttention(bb);
-    const project = store.tasks.createProject({ name: "Alpha", prefix: "ALP", color: "blue", linkedBbProjectId: "proj_example" });
+    store.tasks.createProject({ name: "Alpha", prefix: "ALP", color: "blue", linkedBbProjectId: "proj_example" });
     const settings = renderSlot(app.settingsSections[0]!, {}, {
       rpc: Object.fromEntries(Object.keys(tasksRpcContract).map((method) => [method, (input: unknown) => harness.callRpc(method, input)])),
       sdk: { threads: { list: async () => [] } },
     });
-    const queue = await settings.findByRole("switch", { name: "Work queue" });
-    const pause = settings.getByRole("switch", { name: "Automatic pause" });
-    await waitFor(() => expect(queue).toHaveProperty("disabled", false));
-    expect(queue.getAttribute("aria-checked")).toBe("true");
-    expect(pause.compareDocumentPosition(queue) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    fireEvent.click(queue);
-    await waitFor(() => expect(settings.rpcCalls).toContainEqual({ method: "updateQueueMode", input: { projectId: project.id, mode: "off" } }));
-    await waitFor(() => expect(queue.getAttribute("aria-checked")).toBe("false"));
-    expect(await harness.callRpc("config.get", { projectId: project.id, key: "queueMode" })).toEqual({ projectId: project.id, values: { queueMode: "off" } });
+    await waitFor(() => expect(settings.getByRole("combobox", { name: "Queue dispatch mode" })).toHaveProperty("disabled", false));
+    for (const name of ["Work queue", "Automatic pause", "Remind stopped leads"]) expect(settings.queryByRole("switch", { name })).toBeNull();
   } finally {
     await harness.dispose();
   }
@@ -198,11 +191,10 @@ it("shows Queue dispatch mode as Remind the manager by default, saves only that 
     await waitFor(() => expect(control.textContent).toContain("Start automatically"));
     expect(settings.queryByText(/Failed: save unavailable/)).toBeNull();
     // The write is that one key of that one project: nothing else was written.
-    expect(settings.rpcCalls.filter((call) => ["config.set", "updateProject", "updateQueueMode"].includes(call.method) && (call.input as { key?: string }).key !== "queueDispatchMode")).toEqual([]);
+    expect(settings.rpcCalls.filter((call) => ["config.set", "updateProject"].includes(call.method) && (call.input as { key?: string }).key !== "queueDispatchMode")).toEqual([]);
     expect(await harness.callRpc("config.get", { projectId: project.id, key: "queueDispatchMode" })).toEqual({ projectId: project.id, values: { queueDispatchMode: "auto" } });
     expect(await harness.callRpc("config.get", { projectId: project.id, key: "queueAutoDispatch" })).toEqual({ projectId: project.id, values: { queueAutoDispatch: true } });
     expect(await harness.callRpc("config.get", { projectId: other.id, key: "queueDispatchMode" })).toEqual({ projectId: other.id, values: { queueDispatchMode: "remind" } });
-    expect(await harness.callRpc("config.get", { projectId: project.id, key: "queueMode" })).toEqual({ projectId: project.id, values: { queueMode: "on" } });
   } finally {
     await harness.dispose();
   }

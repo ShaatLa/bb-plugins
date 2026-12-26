@@ -26,7 +26,7 @@ function setup(threads: Record<string, Partial<Thread>> = { thr_plan: {} }) {
   store.tasks.updateProject(project.id, { planning: "optional" });
   const task = store.tasks.createTask({ projectId: project.id, title: "Planned work" });
   const call = <T = Record<string, any>>(method: string, input: Record<string, unknown>) => host.harness.callRpc(method as never, input as never) as Promise<T & { ok?: boolean; error?: { code: string; message: string } }>;
-  const save = (input: Record<string, unknown>) => call("saveTaskPlan", { taskId: task.id, summary: "Edit", author: agent, op: "replace", ...input });
+  const save = (input: Record<string, unknown>) => call("saveTaskPlan", { taskId: task.id, summary: "Edit", author: agent, op: "replace", editKind: "scope", ...input });
   const note = async (input: Record<string, unknown>) => (await call<{ note: PlanNote }>("createPlanNote", { taskId: task.id, ...input })).note;
   const comment = (text: string, extra: Record<string, unknown> = {}) => note({ kind: "comment", exact: text, prefix: "", suffix: "", headingPath: "Steps", body: "Please change.", ...extra });
   const states = async () => ((await call<{ notes: PlanNote[] }>("listPlanNotes", { taskId: task.id })).notes).map((entry) => `${entry.number}:${entry.state}`);

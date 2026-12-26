@@ -146,7 +146,7 @@ describe("executor notices do not depend on the gate", () => {
     f.plans.setState(task.id, "approved", owner);
     return task;
   }
-  const invalidate = (f: ReturnType<typeof setup>, taskId: string) => f.harness.callRpc("saveTaskPlan", { taskId, summary: "More", author, op: "replace", baseVersion: 1, body: "# Plan\n\nMore.\n" } as never);
+  const invalidate = (f: ReturnType<typeof setup>, taskId: string) => f.harness.callRpc("saveTaskPlan", { taskId, summary: "More", author, op: "replace", editKind: "scope", baseVersion: 1, body: "# Plan\n\nMore.\n" } as never);
 
   it("notifies an executor in an optional project that never entered required (position rule), while every move stays free", async () => {
     const f = setup("optional");

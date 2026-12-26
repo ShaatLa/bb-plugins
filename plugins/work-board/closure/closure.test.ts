@@ -117,7 +117,6 @@ describe("pre-archive re-check keeps the thread on any doubt", () => {
       expect(f.world.archived).toEqual([]);
     };
     await during((f, task) => { f.store.tasks.updateTask(task.id, { status: "in_progress" }); }, "card reopened");
-    await during((f) => { f.store.tasks.updateProject(f.project.id, { archiveThreadsOnClose: "off" }); }, "archiving off");
     await during((f) => { f.link(f.card("Second"), "thr_a", { spawned: false }); }, "linked to EXA-2");
   });
 });
@@ -156,7 +155,7 @@ describe("snapshot", () => {
     await f.store.closures.onClosed(closure);
     // Title discovery wrote a kept row; the authoritative spawn link upgrades it.
     const found = f.link(task, "thr_found", { spawned: false, origin: "discovery", presetName: "Auto attached", liveStatus: "working" });
-    f.store.tasks.closures.addLate(task.id, { id: found.id, threadId: "thr_found", liveStatus: "working", spawned: false, origin: "discovery" }, true);
+    f.store.tasks.closures.addLate(task.id, { id: found.id, threadId: "thr_found", liveStatus: "working", spawned: false, origin: "discovery" });
     expect(f.row(closure, "thr_found")).toMatchObject({ action: "kept", reason: "attached after the close" });
     const preset = f.store.tasks.createPreset({ name: "Spawn", providerId: "claude-code", modelId: "m", reasoningLevel: "high", serviceTier: null, permissionMode: "full", environmentKind: "project-default", baseBranch: null, machineId: null, instructions: "", builtin: false });
     f.harness.sdk.stub("threads.spawn", async () => ({ id: "thr_found" }));
