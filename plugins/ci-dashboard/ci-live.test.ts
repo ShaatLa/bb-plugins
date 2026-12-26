@@ -39,17 +39,44 @@ describe("live runner pools", () => {
     expect(drained.open).toContainEqual(expect.objectContaining({ id: signal.id, open: false }));
   });
 
-  it("fetches both live run queues, marks pagination, and requests latest jobs", async () => {
+  const poll = async (lists: Record<"queued" | "in_progress", Array<{ id: number; run_attempt?: number }>>, more: (path: string) => boolean = () => false) => {
     const paths: string[] = [];
     const request = async (path: string) => {
       paths.push(path);
-      if (path.includes("/actions/runs?")) return { body: { workflow_runs: [{ id: 7, run_attempt: 2 }] }, hasNext: path.includes("queued") };
-      return { body: { jobs: [{ id: 70 }] }, hasNext: false };
+      const run = path.match(/runs\/(\d+)\/jobs/)?.[1];
+      return { body: run ? { jobs: [{ id: Number(run) * 10 }] } : { workflow_runs: lists[path.includes("status=queued") ? "queued" : "in_progress"] }, hasNext: more(path) };
     };
-    const normalize = (raw: any, ctx: any) => ({ ...base("pool", ctx.run.id, "queued"), jobId: raw.id, attempt: ctx.attempt });
-    const result = await fetchLiveJobs(request as any, "acme/widgets", normalize);
-    expect(result).toMatchObject({ truncated: true, jobs: [{ jobId: 70, attempt: 2 }, { jobId: 70, attempt: 2 }] });
-    expect(paths).toContain("/repos/acme/widgets/actions/runs/7/jobs?filter=latest&per_page=100");
+    const normalize = (raw: any, ctx: any) => ({ ...base("pool", ctx.run.id, "in_progress"), jobId: raw.id, attempt: ctx.attempt });
+    return { paths, ...await fetchLiveJobs(request as any, "acme/widgets", normalize) };
+  };
+  const rows = (...ids: number[]) => ids.map((id) => ({ id, run_attempt: 1 }));
+
+  it("requests the jobs of a run listed as queued and in progress once, after both listings", async () => {
+    const result = await poll({ queued: rows(1, 2, 3, 4, 5), in_progress: rows(4, 5, 6, 7, 8) });
+    expect(result.paths).toHaveLength(10);
+    expect(new Set(result.paths).size).toBe(10);
+    expect(result.paths.slice(0, 2)).toEqual(["queued", "in_progress"].map((status) => `/repos/acme/widgets/actions/runs?status=${status}&per_page=100`));
+    expect(result.paths).toContain("/repos/acme/widgets/actions/runs/4/jobs?filter=latest&per_page=100");
+    expect(result.runIds).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(result.runs).toHaveLength(8);
+    expect(poolQueueStates(result.jobs, [], Date.parse("2026-11-05T10:02:00Z"))[0].inProgress).toBe(8);
+    expect(result).toMatchObject({ truncated: false, runsTruncated: false });
+  });
+
+  it("keeps every run of disjoint listings and the newer attempt of a run in both", async () => {
+    expect((await poll({ queued: rows(1), in_progress: rows(2) })).jobs.map((j) => j.runId)).toEqual([1, 2]);
+    const older = { id: 7, run_attempt: 1 }, newer = { id: 7, run_attempt: 2 };
+    for (const lists of [{ queued: [older], in_progress: [newer] }, { queued: [newer], in_progress: [older] }]) {
+      const result = await poll(lists);
+      expect(result.jobs.map((j) => j.attempt)).toEqual([2]);
+      expect(result.runs).toEqual([newer]);
+    }
+  });
+
+  it("marks a truncated run listing apart from a truncated job listing", async () => {
+    const lists = { queued: rows(7), in_progress: rows(7) };
+    expect(await poll(lists, (path) => path.includes("status=queued"))).toMatchObject({ truncated: true, runsTruncated: true });
+    expect(await poll(lists, (path) => path.includes("/jobs?"))).toMatchObject({ truncated: true, runsTruncated: false });
   });
 });
 

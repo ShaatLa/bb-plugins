@@ -5,21 +5,23 @@ import type { NotedRun } from "./build-times";
 
 /** `truncated`: some rows are missing from this poll; `runsTruncated`: some of the runs themselves are, not only jobs of a listed run. */
 export async function fetchLiveJobs(request: GitHubRequest, repository: string, normalize: (raw: unknown, ctx: { run: any; attempt: number }) => JobRecord): Promise<{ jobs: JobRecord[]; runIds: number[]; runs: NotedRun[]; truncated: boolean; runsTruncated: boolean }> {
-  const jobs: JobRecord[] = [], runIds: number[] = [], runs: NotedRun[] = []; let truncated = false, runsTruncated = false;
+  const jobs: JobRecord[] = [], listed = new Map<number, any>(); let truncated = false, runsTruncated = false;
   for (const status of ["queued", "in_progress"]) {
     const page = await request(`/repos/${repository}/actions/runs?status=${status}&per_page=100`);
     const body = page.body as { workflow_runs?: any[] };
     runsTruncated ||= page.hasNext;
-    for (const run of body.workflow_runs ?? []) {
-      runIds.push(run.id);
-      runs.push(run);
-      const result = await request(`/repos/${repository}/actions/runs/${run.id}/jobs?filter=latest&per_page=100`);
-      truncated ||= result.hasNext;
-      const rows = (result.body as { jobs?: unknown[] }).jobs ?? [];
-      jobs.push(...rows.map((job) => normalize(job, { run, attempt: run.run_attempt ?? 1 })));
-    }
+    // A run that changes status between the listings is in both: keep one row, the newest attempt of it.
+    for (const run of body.workflow_runs ?? []) if ((run.run_attempt ?? 1) >= (listed.get(run.id)?.run_attempt ?? 1)) listed.set(run.id, run);
   }
-  return { jobs, runIds, runs, truncated: truncated || runsTruncated, runsTruncated };
+  // Jobs are read after both listings, so a run that moved on is counted by its current state.
+  const runs: NotedRun[] = [...listed.values()];
+  for (const run of listed.values()) {
+    const result = await request(`/repos/${repository}/actions/runs/${run.id}/jobs?filter=latest&per_page=100`);
+    truncated ||= result.hasNext;
+    const rows = (result.body as { jobs?: unknown[] }).jobs ?? [];
+    jobs.push(...rows.map((job) => normalize(job, { run, attempt: run.run_attempt ?? 1 })));
+  }
+  return { jobs, runIds: [...listed.keys()], runs, truncated: truncated || runsTruncated, runsTruncated };
 }
 
 /**
