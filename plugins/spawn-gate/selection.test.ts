@@ -40,6 +40,11 @@ describe("provider advice", () => {
     expect(await fixture([ready(first.providerId)]).select([first, local])).toMatchObject({ candidate: first });
     expect(await fixture([]).select([local])).toMatchObject({ state: "held", reasonCode: "capacity_unavailable" });
   });
+  it("starts an unanswered local model only with a free Slots device", async () => {
+    const silent = { ...local, available: false, unanswered: true };
+    expect(await fixture([], { local: true }).select([silent])).toMatchObject({ candidate: silent });
+    expect(await fixture([]).select([silent])).toMatchObject({ state: "held" });
+  });
   it("prefers confirmed non-author, then confirmed author, then places author last", async () => {
     const author = first.providerId;
     expect(await fixture([ready(first.providerId), ready(second.providerId)]).select([first, second], author)).toMatchObject({ candidate: second });

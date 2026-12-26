@@ -84,11 +84,17 @@ export async function placeOnMachine(sdk: Sdk, host: Host, project: Project, spa
   }
 }
 
-export async function requireProviderReady(sdk: Sdk, { id: hostId, name }: Host, providerId: string | undefined, signal: AbortSignal) {
+export async function requireProviderReady(sdk: Sdk, { id: hostId, name }: Host, providerId: string | undefined, signal: AbortSignal,
+  silenceAllowed = false) {
   if (!providerId) {
     throw new StartRefusal("invalid_placement", `Set spawn.providerId in the builder so Spawn Gate can verify provider readiness on "${name}".`);
   }
-  const { providers } = await sdk.system.providerStates({ hostId, signal }).catch(() => ({ providers: [] }));
+  // For an automatic choice, no answer in time is not a refusal.
+  const deadline = silenceAllowed ? AbortSignal.any([signal, AbortSignal.timeout(8_000)]) : signal;
+  const answer = await sdk.system.providerStates({ hostId, signal: deadline })
+    .catch(() => silenceAllowed && deadline.aborted ? null : { providers: [] });
+  if (!answer) return;
+  const { providers } = answer;
   const state = providers.find(provider => provider.providerId === providerId);
   if (state?.status !== "ready") {
     throw new StartRefusal("provider_not_ready", `Provider "${providerId}" is not ready on "${name}" (${state?.status ?? "unavailable"}). Install or sign in to the provider on that machine, or configure pooled credentials if supported.`);

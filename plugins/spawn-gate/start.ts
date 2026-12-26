@@ -504,9 +504,11 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         let selectionNote = "";
         if (rules.method !== "card" && (pacePolicy.eligible.length > 1 || !!reviewAuthor || selected === localProvider) && !pacePolicy.pinned) {
           const deadline = AbortSignal.any([signal, AbortSignal.timeout(8_000)]);
+          // A call cut off by the deadline is no answer; any earlier failure is one.
+          const noAnswer = () => deadline.aborted ? "unanswered" as const : null;
           const [primaryHost, providerStates] = await Promise.all([
             Promise.resolve().then(() => bb.sdk.system.config()).then(config => config.primaryHostId).catch(() => undefined),
-            hostId ? Promise.resolve().then(() => bb.sdk.system.providerStates({ hostId, signal: deadline })).catch(() => null) : null,
+            hostId ? Promise.resolve().then(() => bb.sdk.system.providerStates({ hostId, signal: deadline })).catch(noAnswer) : null,
           ]);
           const placement = target?.type === "reuse" ? { environmentId: target.environmentId }
             : { projectId: request.projectId, hostId: hostId ?? undefined };
@@ -515,24 +517,41 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
             const sameProvider = providerId === selected;
             const requestedModel = sameProvider ? build.spawn.model ?? entry.model : entry.model;
             const effort = sameProvider ? build.spawn.reasoningLevel ?? entry.reasoningLevel : entry.reasoningLevel;
-            const states = providerStates?.providers.filter(provider => provider.providerId === providerId);
-            const models = hostId && states?.length === 1 && states[0].status === "ready"
-              ? await Promise.resolve().then(() => bb.sdk.providers.models({ ...placement, providerId, preferCached: false, signal: deadline })).catch(() => null)
+            const states = providerStates === "unanswered" ? undefined : providerStates?.providers.filter(provider => provider.providerId === providerId);
+            const answer = providerStates === "unanswered" ? providerStates : hostId && states?.length === 1 && states[0].status === "ready"
+              ? await Promise.resolve().then(() => bb.sdk.providers.models({ ...placement, providerId, preferCached: false, signal: deadline })).catch(noAnswer)
               : null;
+            // bb also reports its own model-list timeout inside a normal response.
+            const silent = answer === "unanswered" || answer?.modelLoadError?.code === "timeout";
+            const models = answer === "unanswered" ? null : answer;
             const matching = models && !models.modelLoadError
               ? models.models.filter(item => requestedModel ? item.id === requestedModel : item.isDefault) : [];
             const model = matching.length === 1 ? matching[0] : undefined;
             const modelId = model?.id ?? requestedModel;
             const isLocal = providerId === localProvider;
             const device = isLocal && modelId ? localModelIdentity(modelId)?.device : undefined;
-            return { providerId, modelId: modelId ?? "", effort, hostId: hostId ?? undefined,
+            const available = !!model && (!effort || (model.reasoningDiscovery === "known" &&
+              model.supportedReasoningEfforts.some(item => item.reasoningEffort === effort)));
+            const local = device && primaryHost && primaryHost === hostId ? { hostId: primaryHost, device } : undefined;
+            const refusal = available ? isLocal && !local ? "its local-model host or device could not be verified" : undefined
+              : silent ? "did not answer the availability check in time"
+              : !hostId ? "the launch host is unknown"
+              : !providerStates ? "the provider status check failed"
+              : states?.length !== 1 ? "the provider is not listed on the host"
+              : states[0].status !== "ready" ? `the provider status is ${states[0].status}`
+              : !models || models.modelLoadError ? "the model list failed to load"
+              : !model ? requestedModel ? `model ${requestedModel} is not listed` : "no single default model is listed"
+              : `reasoning level ${effort} is not confirmed for model ${model.id}`;
+            return { providerId, modelId: modelId ?? "", effort, hostId: hostId ?? undefined, refusal,
+              unanswered: silent,
               familyKey: modelId ? cloudFamily(providerId, modelId)?.familyKey : undefined,
-              local: device && primaryHost && primaryHost === hostId ? { hostId: primaryHost, device } : undefined,
-              available: !!model && (!effort || (model.reasoningDiscovery === "known" &&
-                model.supportedReasoningEfforts.some(item => item.reasoningEffort === effort))),
+              local,
+              available,
             };
           }));
-          const defaultFirst = [...candidates].sort((a, b) => Number(b.providerId === selected) - Number(a.providerId === selected));
+          // The builder's default goes first only if it answered: unanswered candidates keep the role's order.
+          const first = (item: typeof candidates[number]) => Number(item.providerId === selected && !item.unanswered);
+          const defaultFirst = [...candidates].sort((a, b) => first(b) - first(a));
           const decision = await selectCandidate(bb, defaultFirst, signal, Date.now, Math.random, reviewAuthor);
           const base = { projectId: request.projectId, parentThreadId: request.parentThreadId,
             card: cardScope?.cardKey ?? null, sourceCommit, attemptId: request.workBoardLaunchId ?? null,
@@ -543,23 +562,28 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
             const holdCode = candidates.some(candidate => candidate.providerId !== localProvider) ? "provider_not_ready" : "capacity_unavailable";
             reason = holdCode;
             recordSelection({ ...base, state: "held", reasonCode: holdCode, selected: null });
-            throw new StartRefusal(holdCode, "No eligible provider or local-model slot is ready. Retry the same start later.", true);
+            const causes = candidates.map(candidate => `${candidate.providerId}: ${(candidate.unanswered && candidate.local ? undefined : candidate.refusal) ?? "no free local-model device in Slots"}`).join("; ");
+            throw new StartRefusal(holdCode, `No eligible provider or local-model slot is ready (${causes}). Retry the same start later.`, true);
           }
           selectionNote = `\n\n## Provider selection\n\nProvider selection: host ${decision.diagnostics.hostId ?? "unverified"}; returned order ${decision.diagnostics.returnedOrder.join(", ") || "none"}; eligible order ${decision.diagnostics.eligibleOrder.join(", ") || "none"}; advice ${decision.diagnostics.discarded ?? "usable"}.`;
           const winner = decision.candidate;
-          selectionNote += `\nSelected tuple: ${winner.providerId} / ${winner.modelId} / ${winner.effort ?? "default"}.`;
+          const tuple = `${winner.providerId} / ${winner.modelId || "provider default"} / ${winner.effort ?? "default"}`;
+          selectionNote += `\nSelected tuple: ${tuple}.`;
+          if (winner.unanswered) selectionNote += "\nNo provider confirmed readiness in time; the selected provider did not answer the check.";
           const authorFallback = winner.providerId === reviewAuthor;
-          if (authorFallback) selectionNote += `\nReview author provider selected: other providers lack confirmed readiness. Tuple: ${winner.providerId} / ${winner.modelId} / ${winner.effort ?? "default"}.`;
+          if (authorFallback) selectionNote += `\nReview author provider selected: other providers lack confirmed readiness. Tuple: ${tuple}.`;
           recordSelection({ ...base, state: "selected", reasonCode: authorFallback ? "author_fallback" : decision.reasonCode,
             ...(authorFallback ? { selectionReason: "other providers lack confirmed readiness" } : {}),
             selected: { providerId: winner.providerId, modelId: winner.modelId,
               hostId: winner.hostId ?? null, device: winner.local?.device ?? null, reasoningLevel: winner.effort ?? null } });
           if (winner.providerId !== selected) delete build.spawn.serviceTier;
           selected = build.spawn.providerId = winner.providerId;
-          build.spawn.model = winner.modelId;
+          // An unanswered choice without a named model starts on the provider's default.
+          if (winner.modelId) build.spawn.model = winner.modelId;
+          else delete build.spawn.model;
           if (winner.effort === undefined) delete build.spawn.reasoningLevel;
           else build.spawn.reasoningLevel = winner.effort;
-          pacePolicy = { ...pacePolicy, eligible: [{ providerId: selected, model: winner.modelId,
+          pacePolicy = { ...pacePolicy, eligible: [{ providerId: selected, model: winner.modelId || undefined,
             reasoningLevel: winner.effort }] };
         }
         if (pacePolicy.pinned && !pacePolicy.reason?.trim()) {
@@ -581,7 +605,8 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
       }
       if (host) {
         reason = "host_error";
-        await requireProviderReady(bb.sdk, host, build.spawn.providerId, signal);
+        const automatic = rules.method !== "card" && !!build.providerPolicy && !build.providerPolicy.pinned;
+        await requireProviderReady(bb.sdk, host, build.spawn.providerId, signal, automatic);
       }
       signal.throwIfAborted();
       const common = { projectId: request.projectId, parentThreadId: request.parentThreadId, sourceBranch, sourceCommit,

@@ -109,3 +109,12 @@ it("suggests only scalar tiers in Script and Card refusal messages", () => {
   expect(() => resolveTier(tiers, "missing")).toThrow('Use one of: sol.');
   expect(() => applyTiers({ providerId: "codex", model: "top-old" }, [], tiers)).toThrow('Name a tier instead of a model ID: sol (model-a).');
 });
+
+it("tries a model whose list timed out after the confirmed ones", async () => {
+  const f = fixture();
+  const timedOut = { models: [], modelLoadError: { code: "timeout" as const, detail: null, providerId: "codex" } };
+  f.harness.sdk.stub("providers.models", async () => timedOut);
+  expect(await f.start()).toMatchObject({ outcome: "success", providerId: "codex", model: "model-a" });
+  f.harness.sdk.stub("providers.models", async ({ providerId }) => providerId === "codex" ? timedOut : { models: [{ id: "model-b" }] });
+  expect(await f.start()).toMatchObject({ outcome: "success", providerId: "claude-code" });
+});

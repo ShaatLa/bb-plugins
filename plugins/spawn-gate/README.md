@@ -369,6 +369,17 @@ original eligible order. The decision and host appear in the launch brief and
 dry-run output. Tokenomos advice reserves nothing; Account Pooler chooses the
 account. Model and family quota windows are not checked by Spawn Gate.
 
+The host and model checks share an eight-second deadline. A provider that does
+not answer in time, including a model list that bb reports as timed out, is not
+refused: when no eligible choice is confirmed, the first unanswered one in the
+original eligible order starts, without quota advice and with the review author
+last. Without a named model it starts on the provider's default. A provider that
+answered "not ready" or did not list the model is never selected. A local model
+still needs a free Slots device, which keeps its priority. An unpinned start on
+a chosen machine also passes a repeated readiness check that gets no answer. A
+refusal names the reason for each provider. `tiers.start.v1` tries a model whose
+list timed out after the confirmed ones.
+
 Explicit pins require a nonblank reason. `orderedFallback` and legacy Card
 `quotaLimits` are accepted as ignored compatibility inputs. Previously stored
 `paceThreshold` values have no effect. Historical pace reports remain readable.

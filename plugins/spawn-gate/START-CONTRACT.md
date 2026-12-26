@@ -24,7 +24,7 @@ Builder execution:
 - On every start, fetch `branch` from the configured builder `remote` at depth 1. A blank `remote` uses the project's Git remote. A blank `branch` uses the selected remote's default branch. Run the repository-relative `script` in a clean plugin-owned checkout at that commit. Fetch, authentication and checkout failures abort. `sourceBranch` and `sourceCommit` identify the fetched builder branch and commit.
 - The configured script is repository-relative, must stay within that checkout, and runs with cwd at the checkout root. .py scripts use python3; other scripts must be executable with an appropriate shebang.
 - stdin: one JSON object {version:1,projectId,parentThreadId}. The plugin resolves the server-installed bb CLI, adds its directory to builder PATH, sets BB_CLI to its absolute path, and resolves/logs the actual python3 executable for .py builders. It also sets BB_PROJECT_ID and BB_THREAD_ID to these resolved IDs for builder bb read commands. No caller cwd is required.
-- Servers supporting review author fallback set `BB_SPAWN_GATE_REVIEW_AUTHOR_FALLBACK=1`. Only then may a Script builder emit `reviewAuthorFallback` in `providerPolicy`, naming the last eligible provider. Other confirmed-ready providers take priority; an author with unknown readiness is not selected. A pin to the author requires a nonempty reason and retains normal pin quota semantics. Selection events and briefs record the choice and reason. Without the capability, builders must retain the previous policy format.
+- Servers supporting review author fallback set `BB_SPAWN_GATE_REVIEW_AUTHOR_FALLBACK=1`. Only then may a Script builder emit `reviewAuthorFallback` in `providerPolicy`, naming the last eligible provider. Other confirmed-ready providers take priority and the author is placed last: it is selected only when no other eligible provider can be, including when it alone did not answer the readiness check in time. A pin to the author requires a nonempty reason and retains normal pin quota semantics. Selection events and briefs record the choice and reason. Without the capability, builders must retain the previous policy format.
 - Servers set `BB_SPAWN_GATE_ORDERED_FALLBACK=1` as a legacy pin-capability signal for external builders. It does not configure automatic selection; `orderedFallback` is accepted but ignored.
 - stdout: exactly one JSON object, UTF-8. The combined stdout/stderr limit is 1 MiB. All logs go to stderr. Exit nonzero, invalid JSON, unsupported version, unknown fields or invalid spawn values abort before mint/spawn.
 - On nonzero exit, write a JSON object with `reasonCode` and optional `retryable` on the first stderr line, e.g. `{"reasonCode":"missing_required_sections"}`. Codes match `^[a-z][a-z0-9_]{0,39}$`. Use a fixed code per refusal reason and write human-readable details on following lines. For report compatibility, Spawn Gate checks the last nonempty line if the first has no valid code. The report counts valid codes as `builder:<reasonCode>` and uncoded failures as `builder_error`. The caller still receives the failure diagnostic.
@@ -84,6 +84,12 @@ Optional builder output field for role-aware provider admission:
   three-second deadline. It follows the returned order, appends unlisted
   eligible providers, and falls back to the original order when advice is
   unavailable, invalid, timed out or expired. Advice is not a reservation.
+- Provider and model checks have an eight-second deadline. No answer in time,
+  or a model list with `modelLoadError.code: "timeout"`, is not a refusal: with
+  no confirmed candidate, the first unanswered one is selected in the original
+  order (review author last). Quota advice does not reorder them. Without a
+  model ID, `spawn.model` is omitted. A local candidate still needs an
+  identified, free Slots device and keeps its local priority.
 - A verified free local Slots device has priority when review policy allows.
   Review authors are considered only after other confirmed-ready providers.
 - Set `pinned: true` and a nonblank `reason` for an explicit provider pin.
@@ -145,7 +151,7 @@ only the ordered tier. For a separate worker project, use the originating
 tracker's linked project as `tierProjectId`. Both projects must exist. The
 RPC refuses destinations with enforcement enabled and when it cannot verify
 placement. The rules source independently supplies root files and skills.
-The destination allowlist applies when present. The first ready, available model wins; only fresh exact-host quota
+The destination allowlist applies when present. The first ready, available model wins (one whose model list timed out is tried after these); only fresh exact-host quota
 exhaustion skips a ready model. Unknown quota does not reorder candidates.
 No weaker model is substituted. A successful response is
 `{"outcome":"success","threadId":"thr_example","hostId":"host_example","providerId":"codex","model":"model-example-a"}`.
@@ -487,7 +493,7 @@ regardless of the hint value.
 | Script-mode Work Board selectors are ambiguous, the card is missing or it belongs to another tracker | `invalid_arguments`, `card_not_found`, `wrong_project` | false |
 | Script-mode Work Board card lookup is unavailable | `board_unavailable` | true |
 | Card-mode argument, template, card, role, environment, brief file or quota refusal (see Card mode) | listed in Card mode | `board_unavailable` and `plan_unavailable` true, others false |
-| Explicit machine provider state is not ready, including an unavailable providerStates RPC fallback | provider_not_ready | true |
+| Explicit machine provider state is not ready, including an unavailable providerStates RPC fallback (an unpinned Script start with `providerPolicy` passes a check that gets no answer in eight seconds) | provider_not_ready | true |
 | Heavy Slots RPC fails, fails schema validation or returns legacy localHostId only for a different host | slots_status_unavailable | true |
 | Valid leaseHosts map has no heavy pool for selected host | heavy_slots_unsupported | false |
 | SDK input validation before entry | untagged definite SDK refusal | false |

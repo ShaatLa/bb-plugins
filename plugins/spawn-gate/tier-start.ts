@@ -45,19 +45,23 @@ export function createTierStart(bb: BbPluginApi, policy: (id: string) => { enabl
     const states = await Promise.resolve().then(() => bb.sdk.system.providerStates({ hostId, signal })).catch(() => null);
     const skipped: z.infer<typeof skip>[] = [];
     const ready: typeof candidates = [];
+    const unanswered: typeof candidates = [];
     for (const candidate of candidates) {
       const { providerId, model } = candidate;
       if (hasAllowlist(rules.modelTiers) && modelRefusal(rules.modelTiers, providerId, model)) { skipped.push({ ...candidate, reason: "destination allowlist" }); continue; }
       if (states?.providers.filter(p => p.providerId === providerId && p.status === "ready").length !== 1) { skipped.push({ ...candidate, reason: "provider not ready" }); continue; }
       const catalog = await Promise.resolve().then(() => bb.sdk.providers.models({ projectId, hostId, providerId, preferCached: false, signal })).catch(() => null);
+      if (catalog?.modelLoadError?.code === "timeout") { unanswered.push(candidate); continue; }
       const matches = catalog && !catalog.modelLoadError ? catalog.models.filter(item => item.id === model) : [];
       if (matches.length !== 1 || (input.reasoningLevel && (matches[0].reasoningDiscovery !== "known" || !matches[0].supportedReasoningEfforts.some(e => e.reasoningEffort === input.reasoningLevel)))) { skipped.push({ ...candidate, reason: "model or reasoning level unavailable" }); continue; }
       ready.push(candidate);
     }
+    // A model list that timed out is not a refusal; confirmed models still come first.
+    const usable = [...ready, ...unanswered];
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(3000)]);
-    const quota = ready.length ? await Promise.resolve().then(() => bb.sdk.plugins.callRpc({ pluginId: "tokenomos", method: "limits.room.v2", input: { hostId, candidates: ready.map(({ providerId, model }) => ({ providerId, modelId: model })) }, outputSchema: z.unknown(), signal: deadline })).catch(() => null) : null;
+    const quota = usable.length ? await Promise.resolve().then(() => bb.sdk.plugins.callRpc({ pluginId: "tokenomos", method: "limits.room.v2", input: { hostId, candidates: usable.map(({ providerId, model }) => ({ providerId, modelId: model })) }, outputSchema: z.unknown(), signal: deadline })).catch(() => null) : null;
     const result = z.object({ version: z.literal(2), hostId: z.string(), results: z.array(z.object({ providerId: z.string(), modelId: z.string(), familyKey: z.string().optional(), state: z.string(), route: z.string(), observedAt: z.number().optional(), validUntil: z.number().optional() })) }).safeParse(quota);
-    const winner = ready.find(candidate => {
+    const winner = usable.find(candidate => {
       const rows = result.success && result.data.hostId === hostId ? result.data.results.filter(row => row.providerId === candidate.providerId && row.modelId === candidate.model && row.familyKey === undefined) : [];
       const row = rows.length === 1 ? rows[0] : undefined;
       if (row?.state === "exhausted" && ["direct", "pooled"].includes(row.route) && row.observedAt !== undefined && row.observedAt <= Date.now() && row.validUntil !== undefined && row.validUntil > Date.now()) { skipped.push({ ...candidate, reason: "quota exhausted" }); return false; }

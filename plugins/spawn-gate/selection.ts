@@ -10,6 +10,8 @@ export interface SelectionCandidate {
   route?: "direct" | "pooled";
   local?: { hostId: string; device: string };
   available?: boolean;
+  /** The availability check did not answer in time: neither confirmed nor refused. */
+  unanswered?: boolean;
 }
 
 const readiness = z.object({ ok: z.literal(true), data: z.object({ state: z.literal("ready"), reasonCode: z.null() }).strict() });
@@ -69,7 +71,7 @@ export async function selectCandidate<T extends SelectionCandidate>(
     }
     return pending;
   };
-  let [advice, ready] = await Promise.all([fetchAdvice(), Promise.all(candidates.map(c => c.local && c.available !== false ? localReady(c.local) : false))]);
+  let [advice, ready] = await Promise.all([fetchAdvice(), Promise.all(candidates.map(c => c.local && (c.available !== false || c.unanswered) ? localReady(c.local) : false))]);
   signal.throwIfAborted();
   const evidenceAt = now();
   if (advice?.providers.some(row => row.state !== "unknown" && row.validUntil <= evidenceAt)) {
@@ -83,8 +85,12 @@ export async function selectCandidate<T extends SelectionCandidate>(
       scoreState: row?.state === "ready" ? "known" as const : "unknown" as const,
       observedAt: row && row.state !== "unknown" ? row.observedAt : null };
   });
-  const eligible = candidates.map((_, i) => i).filter(i => candidates[i].available !== false &&
+  const indexes = candidates.map((_, i) => i);
+  const confirmed = indexes.filter(i => candidates[i].available !== false &&
     (candidates[i].providerId !== localProvider && !candidates[i].local || ready[i]));
+  // A slow answer is not a refusal. A local model still needs a free Slots device.
+  const eligible = confirmed.length ? confirmed
+    : indexes.filter(i => candidates[i].unanswered && (candidates[i].providerId !== localProvider && !candidates[i].local || ready[i]));
   const orderedCloud = eligible.filter(i => !ready[i]).sort((a, b) => {
     const order = advice?.providers.map(row => row.providerId) ?? [];
     const rank = (id: string) => { const index = order.indexOf(id); return index < 0 ? order.length : index; };

@@ -967,6 +967,98 @@ it("returns retryable readiness refusals for cloud and local-only choices", asyn
   expect((await f.report({ events: true })).selectionEvents?.[0]).toMatchObject({ state: "held", reasonCode: "capacity_unavailable" });
 });
 
+it("does not treat an unanswered availability check as a provider refusal", async () => {
+  const f = await machineFixture();
+  f.harness.sdk.stub("threads.get", async () => makeThreadResponse({ projectId: f.request.projectId, environmentId: "env_parent" }));
+  f.harness.sdk.stub("environments.get", async () => ({ hostId: f.host.id }));
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  let expiry = new AbortController();
+  const spy = vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => ms === 8_000 ? (expiry = new AbortController()).signal : timeout(ms));
+  cleanups.push(async () => spy.mockRestore());
+  const silent = async (): Promise<never> => { expiry.abort(); throw new Error("aborted"); };
+  const ready = async () => ({ providers: [{ providerId: "codex", status: "ready" }, { providerId: "claude-code", status: "ready" }] });
+  const listed = (id: string) => ({ models: [{ id }] });
+  await f.write("Cloud.", undefined, { eligible: [{ providerId: "codex", model: "model-a" }, { providerId: "claude-code", model: "model-b" }] }, undefined, { model: "model-a" });
+  const selects = async (providerId: string, unconfirmed: boolean) => {
+    const result = await f.v2({ dryRun: true });
+    expect(result).toMatchObject({ outcome: "success", result: { build: { spawn: { providerId } } } });
+    expect(JSON.stringify(result).includes("did not answer the check")).toBe(unconfirmed);
+  };
+
+  f.harness.sdk.stub("system.providerStates", silent);
+  await selects("codex", true);
+  f.harness.sdk.stub("system.providerStates", ready);
+  f.harness.sdk.stub("providers.models", silent);
+  await selects("codex", true);
+
+  // An answered "no" stays a "no", and a confirmed provider beats a silent one.
+  f.harness.sdk.stub("providers.models", async ({ providerId }) => providerId === "codex" ? listed("other") : silent());
+  await selects("claude-code", true);
+  f.harness.sdk.stub("providers.models", async ({ providerId }) => providerId === "codex" ? silent() : listed("model-b"));
+  await selects("claude-code", false);
+  f.harness.sdk.stub("system.providerStates", async () => ({ providers: [{ providerId: "codex", status: "unavailable" }, { providerId: "claude-code", status: "ready" }] }));
+  f.harness.sdk.stub("providers.models", silent);
+  await selects("claude-code", true);
+  f.harness.sdk.stub("providers.models", async () => listed("other"));
+  expect(await f.v2({ dryRun: true })).toMatchObject({ outcome: "refused", reasonCode: "provider_not_ready",
+    message: expect.stringContaining("(codex: the provider status is unavailable; claude-code: model model-b is not listed)") });
+
+  // bb's own model-list timeout is no answer either.
+  f.harness.sdk.stub("system.providerStates", ready);
+  f.harness.sdk.stub("providers.models", async ({ providerId }) => ({ models: [], modelLoadError: { code: "timeout", detail: null, providerId } }));
+  await selects("codex", true);
+
+  // Quota advice orders confirmed candidates only.
+  f.harness.sdk.stub("plugins.callRpc", async () => {
+    const row = { providerId: "claude-code", route: "direct", state: "ready", score: 1, observedAt: Date.now() - 10, validUntil: Date.now() + 10_000 };
+    return { version: 1, hostId: f.host.id, now: Date.now(), preferred: row, providers: [row] };
+  });
+  f.harness.sdk.stub("system.providerStates", ready);
+  f.harness.sdk.stub("providers.models", async ({ providerId }) => listed(providerId === "codex" ? "model-a" : "model-b"));
+  await selects("claude-code", false);
+  f.harness.sdk.stub("system.providerStates", silent);
+  await selects("codex", true);
+
+  // Unanswered candidates keep the role's order, even with the builder's default second.
+  await f.write("Default second.", undefined, { eligible: [{ providerId: "claude-code", model: "model-b" }, { providerId: "codex", model: "model-a" }] }, undefined, { model: "model-a" });
+  await selects("claude-code", true);
+  f.harness.sdk.stub("system.providerStates", ready);
+  f.harness.sdk.stub("providers.models", silent);
+  await selects("claude-code", true);
+
+  const local = { providerId: "local-models", model: "local/example/model:Q4" };
+  await f.write("Local.", undefined, { eligible: [local] }, undefined, local);
+  f.harness.sdk.stub("system.config", async () => ({ primaryHostId: "host_other" }));
+  f.harness.sdk.stub("system.providerStates", async () => ({ providers: [{ providerId: "local-models", status: "ready" }] }));
+  f.harness.sdk.stub("providers.models", async () => listed(local.model));
+  expect(await f.v2({ dryRun: true })).toMatchObject({ outcome: "refused", reasonCode: "capacity_unavailable",
+    message: expect.stringContaining("(local-models: its local-model host or device could not be verified)") });
+}, 20_000);
+
+it("starts for real on a silent check: provider default and chosen machine", async () => {
+  const f = await machineFixture();
+  f.harness.sdk.stub("threads.get", async () => makeThreadResponse({ projectId: f.request.projectId, environmentId: "env_parent" }));
+  f.harness.sdk.stub("environments.get", async () => ({ hostId: f.host.id }));
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  let expiry = new AbortController();
+  const spy = vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => ms === 8_000 ? (expiry = new AbortController()).signal : timeout(ms));
+  cleanups.push(async () => spy.mockRestore());
+  f.harness.sdk.stub("system.providerStates", async (): Promise<never> => { expiry.abort(); throw new Error("aborted"); });
+  const eligible = [{ providerId: "codex" }, { providerId: "claude-code" }];
+  await f.write("Defaults.", undefined, { eligible });
+  for (const machine of [undefined, f.host.id]) {
+    expect(await f.v2(machine ? { machine } : {})).toMatchObject({ outcome: "success", result: { threadId: "thr_child" } });
+    const spawned = f.spawn.mock.calls.at(-1)![0];
+    expect(spawned).toMatchObject({ providerId: "codex" });
+    expect(spawned).not.toHaveProperty("model");
+  }
+  await f.write("One choice.", undefined, { eligible: [eligible[0]] });
+  expect(await f.v2({ machine: f.host.id })).toMatchObject({ outcome: "success" });
+  await f.write("Pin.", undefined, { eligible, pinned: true, reason: "Required." });
+  expect(await f.v2({ machine: f.host.id })).toMatchObject({ outcome: "refused", reasonCode: "provider_not_ready" });
+  expect(f.spawn).toHaveBeenCalledTimes(3);
+});
+
 it("keeps old builder compatibility and checks review author pins", () => {
   const script = `import importlib.util, os
 spec = importlib.util.spec_from_file_location('builder', 'examples/work-board/build.py')
