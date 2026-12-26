@@ -11,13 +11,13 @@ import { WorkWindow } from "./work-window/index.js";
  */
 const LAYOUT = {
   page: {
-    grid: "@[800px]:grid-cols-[minmax(calc(44px+var(--inset,0px)),max-content)_auto_minmax(0px,1fr)_minmax(var(--manager,0px),max-content)_auto]",
+    grid: "@[800px]:grid-cols-[minmax(44px,max-content)_auto_minmax(0px,1fr)_minmax(var(--manager,0px),max-content)_auto]",
     work: "@[800px]:col-start-2 @[800px]:col-end-3 @[800px]:row-start-1 @[800px]:ml-2",
     right: "@[800px]:col-start-4",
     controls: "@[800px]:col-start-5",
   },
   panel: {
-    grid: "@[700px]:grid-cols-[minmax(calc(44px+var(--inset,0px)),max-content)_auto_minmax(0px,1fr)_minmax(var(--manager,0px),max-content)_auto]",
+    grid: "@[700px]:grid-cols-[minmax(44px,max-content)_auto_minmax(0px,1fr)_minmax(var(--manager,0px),max-content)_auto]",
     work: "@[700px]:col-start-2 @[700px]:col-end-3 @[700px]:row-start-1 @[700px]:ml-2",
     right: "@[700px]:col-start-4",
     controls: "@[700px]:col-start-5",
@@ -46,14 +46,12 @@ export function TopBar({
   const layout = LAYOUT[surface];
   return (
     <header className={cn("@container flex min-h-11 shrink-0 items-center text-sm", className)}>
-      {/* The page on a phone keeps the left of the first line free for bb's sidebar button (`--inset`). */}
       <div className={cn(
-        "grid min-w-0 flex-1 grid-cols-[minmax(calc(44px+var(--inset,0px)),max-content)_minmax(0px,1fr)_minmax(var(--manager,0px),max-content)_auto] items-center gap-y-2 px-2 py-[7px] @[480px]:px-3.5",
-        surface === "page" && "max-md:[--inset:40px] max-md:pointer-coarse:[--inset:48px] max-md:@[480px]:[--inset:34px] max-md:pointer-coarse:@[480px]:[--inset:42px]",
+        "grid min-w-0 flex-1 grid-cols-[minmax(44px,max-content)_minmax(0px,1fr)_minmax(var(--manager,0px),max-content)_auto] items-center gap-y-2 px-2 py-[7px] @[480px]:px-3.5",
         projectId && "[--manager:86px] @[480px]:[--manager:88px]",
         layout.grid,
       )}>
-        <div className="col-start-1 row-start-1 -ml-1.5 flex min-w-0 items-center overflow-hidden pl-[calc(var(--inset,0px)+0.375rem)]">{name}</div>
+        <div className="col-start-1 row-start-1 -ml-1.5 flex min-w-0 items-center overflow-hidden pl-1.5">{name}</div>
         {projectId ? <div className={cn("col-start-1 col-end-[-1] row-start-2 flex", layout.work)}><WorkWindow key={projectId} projectId={projectId} /></div> : null}
         <div className={cn("col-start-3 row-start-1 ml-1.5 flex min-w-0 items-center justify-end gap-2 @[480px]:ml-2", layout.right)}>
           {projectId ? <><LockChips projectId={projectId} /><ManagerQuickSet projectId={projectId} /></> : null}
