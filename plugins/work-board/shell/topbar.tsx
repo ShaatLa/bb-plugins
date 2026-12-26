@@ -311,9 +311,9 @@ export function TasksTopbar({
   })();
 
   return (
-    <header className={cn("@container flex min-h-11 shrink-0 items-center gap-2.5 border-b border-border-hairline bg-background px-3.5 text-sm max-md:pointer-coarse:min-h-12 max-md:pl-12 max-md:pointer-coarse:pl-14", route.kind === "project" && "@[0px]:flex-wrap @[0px]:justify-end @[0px]:py-1.5 @[768px]:flex-nowrap @[768px]:justify-start @[768px]:py-0")}>
+    <header className={cn("@container flex min-h-11 shrink-0 items-center gap-2.5 border-b border-border-hairline bg-background px-3.5 text-sm max-md:pointer-coarse:min-h-12 max-md:pl-12 max-md:pointer-coarse:pl-14", route.kind === "project" && "@[0px]:flex-wrap @[0px]:justify-end @[0px]:py-1.5 @[768px]:flex-nowrap @[768px]:justify-start")}>
       {/* Room on the left so hover backgrounds pulled out with negative margins are not clipped. */}
-      <div className={cn("-ml-2 flex min-w-0 flex-1 items-center overflow-hidden pl-2", route.kind === "project" && "@[0px]:basis-full @[768px]:basis-0")}>
+      <div className={cn("-ml-2 flex min-w-0 flex-1 items-center overflow-hidden pl-2", route.kind === "project" && "flex-wrap gap-y-1 @[0px]:basis-full @[768px]:basis-0")}>
         {breadcrumb}
         {route.kind === "project" && project ? <><ManagerQuickSet projectId={project.id} className="ml-10 mr-2 @[0px]:ml-3 @[480px]:ml-10" /><WorkWindow key={project.id} projectId={project.id} /></> : null}
       </div>

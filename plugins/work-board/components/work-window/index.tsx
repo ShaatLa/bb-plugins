@@ -54,14 +54,15 @@ export function WorkWindow({ projectId }: { projectId: string }) {
 
   return (
     <Popover open={open} onOpenChange={change}>
-      <span className="-my-0.5 ml-2 flex min-w-0 shrink items-center py-0.5">
+      <span className="-my-0.5 ml-2 flex max-w-full shrink-0 items-center py-0.5">
         <PopoverTrigger asChild>
           <Button ref={triggerRef} type="button" size="sm" variant="outline"
             aria-label={`Active cards ${count}, ${next ? `next ${next.key}` : tail.toLowerCase()}`}
             onClick={(event) => { byKeyboard.current = event.detail === 0; }}
             onKeyDown={(event) => { if (event.key === "ArrowDown") { event.preventDefault(); byKeyboard.current = true; change(true); } }}
             className={cn("h-6 min-w-0 max-w-full gap-1.5 overflow-hidden whitespace-nowrap rounded-md px-2 text-xs font-normal shadow-none", data?.overLimit && "border-warning")}>
-            <span className="text-muted-foreground">Active</span>
+            {/* A narrow header keeps the numbers and the next key; the accessible name still says it. */}
+            <span className="hidden text-muted-foreground @sm:inline">Active</span>
             <span data-state={data?.overLimit ? "warning" : undefined} className={cn("font-medium tabular-nums", data?.overLimit && "text-warning")}>{count}{arrow}</span>
             <span aria-hidden className="h-3.5 w-px shrink-0 bg-border" />
             {next ? <>
