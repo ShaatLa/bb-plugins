@@ -335,7 +335,8 @@ export default async function plugin(bb: BbPluginApi) {
     if (allowed) for (const name of Object.keys(stored)) if (!allowed.includes(name)) delete stored[name];
     for (const item of data.repositories) {
       const index = repositories.findIndex((entry) => entry.repository === item.repository);
-      if (onlyMissing && index >= 0 && usable(repositories[index])) continue;
+      // A view derived from stored data never replaces one read at the same time or later.
+      if (onlyMissing && index >= 0 && usable(repositories[index]) && Date.parse(repositories[index].updatedAt) >= Date.parse(item.updatedAt)) continue;
       if (index >= 0) repositories[index] = item; else repositories.push(item);
       if (histories[item.repository]) stored[item.repository] = histories[item.repository];
       else delete stored[item.repository];
@@ -586,9 +587,10 @@ export default async function plugin(bb: BbPluginApi) {
           return { ...current(loaded), projectName };
         } catch (error) {
           if (!(error instanceof QuotaDeferred)) throw error;
-          old ??= (await snapshotRead(input, false))?.repositories.find((item) => item.repository === repo);
-          if (!old) outcome.placeholders.add(repo);
-          let loaded = old ?? placeholderMetrics(repo, range);
+          // `old` may be the row read above for a failed live read: the stored view can be newer than it.
+          const saved = (await snapshotRead(input, false))?.repositories.find((item) => item.repository === repo) ?? old;
+          if (!saved) outcome.placeholders.add(repo);
+          let loaded = saved ?? placeholderMetrics(repo, range);
           if (loaded.deployments.value != null) {
             const staleAsOf = loaded.quality?.staleSources.find((item) => item.source === "deployments")?.asOf;
             const previousTime = /As of (\d{4}-\d{2}-\d{2} \d{2}:\d{2}) UTC/.exec(loaded.deployments.detail);
@@ -597,16 +599,16 @@ export default async function plugin(bb: BbPluginApi) {
           }
           loaded = current(loaded);
           // A PR-only update must not replace the historical records or move their publication time.
-          if (old && version === generation && !controller.signal.aborted) {
+          if (saved && version === generation && !controller.signal.aborted) {
             const row = database.prepare("SELECT data FROM dashboard_snapshots WHERE selection = ? AND configuration = ?").get(selectionKey(input), config) as { data: string } | undefined;
             if (row) {
               try {
                 const snapshot = parseStoredDashboard(row.data);
                 const index = snapshot.repositories.findIndex((item) => item.repository === repo);
                 if (index >= 0) {
-                  const saved = snapshot.repositories[index]!;
-                  if (JSON.stringify(saved.pullRequests) !== JSON.stringify(loaded.pullRequests) || JSON.stringify(saved.reviewQueue) !== JSON.stringify(loaded.reviewQueue) || saved.deployments.detail !== loaded.deployments.detail || JSON.stringify(saved.quality) !== JSON.stringify(loaded.quality)) {
-                    snapshot.repositories[index] = { ...saved, pullRequests: loaded.pullRequests, reviewQueue: loaded.reviewQueue, deployments: loaded.deployments, ...(loaded.quality ? { quality: loaded.quality } : {}) };
+                  const entry = snapshot.repositories[index]!;
+                  if (JSON.stringify(entry.pullRequests) !== JSON.stringify(loaded.pullRequests) || JSON.stringify(entry.reviewQueue) !== JSON.stringify(loaded.reviewQueue) || entry.deployments.detail !== loaded.deployments.detail || JSON.stringify(entry.quality) !== JSON.stringify(loaded.quality)) {
+                    snapshot.repositories[index] = { ...entry, pullRequests: loaded.pullRequests, reviewQueue: loaded.reviewQueue, deployments: loaded.deployments, ...(loaded.quality ? { quality: loaded.quality } : {}) };
                     database.prepare("UPDATE dashboard_snapshots SET data = ? WHERE selection = ? AND configuration = ? AND data = ?").run(JSON.stringify(snapshot), selectionKey(input), config, row.data);
                   }
                 }
@@ -745,7 +747,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (storedRow && canWrite() && classified() !== before) database.transaction(() => {
         if (database.prepare("UPDATE repository_history SET data = ? WHERE repository = ? AND configuration = ? AND data = ?").run(compress(JSON.stringify(source)), repository, config, storedRow.data).changes) buildTimes.note(repository, source.records.runs);
       })();
-      const end = selectionEnd({ ...asOf, until: range.until }), confirmed = runsBeyond(source.records, asOf.until, end);
+      const end = selectionEnd({ ...asOf, until: range.until }), confirmed = runsBeyond(source.records, asOf.until, end) && !boundedView(input, config, repository, source.metrics.updatedAt, asOf.until);
       if (confirmed) metrics = await recomputeCi(repository, metrics, source.records, end, values);
       metrics = current(metrics);
       onComplete(metrics, rangeRecords(source.records, confirmed ? { ...asOf, until: new Date(end).toISOString() } : asOf), false);
@@ -1463,7 +1465,26 @@ export default async function plugin(bb: BbPluginApi) {
     const samples = rt.analysis.samples.filter((sample) => { const at = Date.parse(sample.completedAt); return at >= from && at <= to; });
     return { ...view, ...summarizeAnalysis({ classified, reruns, massCancels: detectMassCancel(classified), losses: runnerLosses(classified), repository: view.repository, queueOnly: rt.analysis.queueOnly, samples }), coverage };
   }
-  /** The stored snapshot for a selection, rebuilt from the shared history when its own row is missing; `touch` false leaves refreshed_at of an existing row alone. */
+  /**
+   * Whether the stored view of a selection holds a repository at the verified coverage: it is older than the history, or already ends
+   * there. No stored view, or one showing confirmed runs of this history, is not held there.
+   */
+  function boundedView(input: RangeInput, config: string, repository: string, historyUpdatedAt: string, coverageEnd: string) {
+    const row = database.prepare("SELECT data FROM dashboard_snapshots WHERE selection = ? AND configuration = ?").get(selectionKey(input), config) as { data: string } | undefined;
+    try {
+      const shown = row && parseStoredDashboard(row.data).repositories.find((item) => item.repository === repository);
+      return !!shown && (Date.parse(shown.updatedAt) < Date.parse(historyUpdatedAt) || Date.parse(shown.ciRange?.until ?? shown.range.until) <= Date.parse(coverageEnd));
+    } catch { return false; }
+  }
+  const historyClockSchema = z.object({ metrics: z.object({ updatedAt: z.iso.datetime() }), coverage: rangeSchema });
+  /** Whether a stored shared history was read after a snapshot entry and covers the selection. Only its two clocks are validated here. */
+  function newerHistory(data: string | Uint8Array, input: RangeInput, entry: Metrics) {
+    try {
+      const { metrics, coverage } = historyClockSchema.parse(JSON.parse(decompress(data)));
+      return Date.parse(metrics.updatedAt) > Date.parse(entry.updatedAt) && Date.parse(resolveRange(input, new Date(coverage.until)).since) >= Date.parse(coverage.since);
+    } catch { return false; }
+  }
+  /** The stored snapshot for a selection, rebuilt from the shared history when its own row is missing or older than a history that covers it; `touch` false leaves refreshed_at of an existing row alone. */
   async function snapshotRead(input: RangeInput, touch: boolean): Promise<DashboardData | null> {
     resolveRange(input);
     const version = generation, values = await settings.get();
@@ -1474,9 +1495,11 @@ export default async function plugin(bb: BbPluginApi) {
     let exact: DashboardData | null = null;
     try { if (row) exact = parseStoredDashboard(row.data); } catch { /* Invalid snapshot. */ }
     const seed = exact?.repositories.filter((repo) => usable(repo) && (!authoritative || names.includes(repo.repository))) ?? [];
-    if (exact && names.every((name) => seed.some((repo) => repo.repository === name)) && seed.length === exact.repositories.length) return touchSnapshot(exact, selection, config, touch);
-    const missing = names.filter((name) => !seed.some((repo) => repo.repository === name));
-    const common = (database.prepare("SELECT repository, data FROM repository_history WHERE configuration = ?").all(config) as { repository: string; data: string | Uint8Array }[]).filter((entry) => missing.includes(entry.repository));
+    const stored = database.prepare("SELECT repository, data FROM repository_history WHERE configuration = ?").all(config) as { repository: string; data: string | Uint8Array }[];
+    const outdated = new Set(seed.filter((repo) => stored.some((entry) => entry.repository === repo.repository && newerHistory(entry.data, input, repo))).map((repo) => repo.repository));
+    if (exact && !outdated.size && names.every((name) => seed.some((repo) => repo.repository === name)) && seed.length === exact.repositories.length) return touchSnapshot(exact, selection, config, touch);
+    const missing = names.filter((name) => outdated.has(name) || !seed.some((repo) => repo.repository === name));
+    const common = stored.filter((entry) => missing.includes(entry.repository));
     const shared = common.flatMap((entry) => { try { return [historySchema.parse(JSON.parse(decompress(entry.data)))]; } catch { return []; } });
     type Candidate = { selection: string; data: string; history: string | Uint8Array };
     const parseCandidates = (rows: Candidate[]) => rows.flatMap((candidate) => {
@@ -1494,7 +1517,8 @@ export default async function plugin(bb: BbPluginApi) {
     const rebuilt: DashboardData["repositories"] = [], histories: Record<string, HistoricalRecords> = {};
     let base = exact;
     for (const name of missing) {
-      for (const candidate of candidates()) {
+      // An outdated entry gives way to the shared history only, never to another stored snapshot.
+      for (const candidate of outdated.has(name) ? primary : candidates()) {
         const { source } = candidate;
         const repo = source.repositories.find((item) => item.repository === name);
         if (!repo || candidate.invalid) continue;
@@ -1508,9 +1532,18 @@ export default async function plugin(bb: BbPluginApi) {
         try { range = resolveRange(input, new Date(repo.range.until)); } catch { continue; }
         if (Date.parse(range.since) < Date.parse(repo.range.since) || Date.parse(range.until) > Date.parse(repo.range.until)) continue;
         let metrics = await loadMetrics(name, undefined, controller.signal, range, { metrics: repo, records: records[name] }, undefined, { localOnly: true, draftRules: draftRules(values), carriedSources: candidate.selection === "" ? carriedBy.get(name) : carriedOf(repo) });
-        const end = selectionEnd({ ...range, until: resolveRange(input).until }), confirmed = runsBeyond(records[name], range.until, end);
+        const previous = exact?.repositories.find((item) => item.repository === name);
+        // A view that replaces an older stored one ends at the verified coverage; a first view keeps the runs confirmed since.
+        const replaces = !!previous && Date.parse(previous.updatedAt) < Date.parse(metrics.updatedAt);
+        const end = selectionEnd({ ...range, until: resolveRange(input).until }), confirmed = !replaces && runsBeyond(records[name], range.until, end);
         if (confirmed) metrics = await recomputeCi(name, metrics, records[name], end, values);
-        rebuilt.push({ ...metrics, projectName: repo.projectName, publishedAt: exact?.repositories.find((item) => item.repository === name)?.publishedAt ?? null });
+        if (outdated.has(name)) {
+          // The history holds no created-PR count: the one read for the very same interval stays. The page collects at once while a mark
+          // is pending, so a view that replaces a stored one keeps only the marks that one had.
+          const same = previous!.range.since === metrics.range.since && previous!.range.until === metrics.range.until;
+          metrics = { ...metrics, ...(same ? { pullRequestsCreated: previous!.pullRequestsCreated } : {}), pending: metrics.pending?.filter((item) => previous!.pending?.includes(item)) };
+        }
+        rebuilt.push({ ...metrics, projectName: repo.projectName, publishedAt: previous?.publishedAt ?? null });
         histories[name] = rangeRecords(records[name], confirmed ? { ...range, until: new Date(end).toISOString() } : range);
         base ??= source;
         break;

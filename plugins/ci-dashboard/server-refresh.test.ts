@@ -1490,3 +1490,174 @@ test("reserve snapshots and their histories are read only when the shared histor
     await expected(1, asked, asked);
   } finally { await harness.lifecycle.dispose(); }
 });
+
+// Shared by the two tests below: what a period must show is counted from the stored history itself.
+type Db = ReturnType<ReturnType<typeof createFakePluginHost>["bb"]["storage"]["database"]>;
+const historyOf = (database: Db, repository = "acme/widgets") => unpack((database.prepare("SELECT data FROM repository_history WHERE repository = ?").get(repository) as { data: Buffer }).data) as
+  { coverage: { since: string; until: string }; metrics: { updatedAt: string }; records: { runs: { id: number; created_at: string }[] } };
+const runsSince = (history: ReturnType<typeof historyOf>, since: string) => history.records.runs.filter((run) => Date.parse(run.created_at) >= Date.parse(since) && Date.parse(run.created_at) <= Date.parse(history.coverage.until)).length;
+const agentRows = async (harness: ReturnType<typeof createFakePluginHost>["harness"], days: number) =>
+  ciReportSchema.parse(await harness.behavior.callRpc("ci", { selection: { days } })).repositories as { repository: string; updatedAt: string; range: { since: string; until: string }; ciOutcomes: Record<string, number> | null }[];
+
+test("a period is served from the shared history when it covers it and is newer than the stored snapshot, without requests", async () => {
+  world({ perDay: 5 });
+  const { bb, harness } = host();
+  try {
+    await plugin(bb);
+    for (const days of [30, 14, 7, 3, 1]) await harness.behavior.callRpc("metrics", { days });
+    const custom = { start: "2026-10-10", end: "2026-10-12" };
+    const counted = (await harness.behavior.callRpc("metrics", custom) as Dashboard).repositories[0]!;
+    expect(counted.pullRequestsCreated.value).toBe(5);
+    // Four days later only the week is read again: the other periods keep their rows of the first day.
+    vi.setSystemTime(T0 + 4 * DAY);
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    const database = bb.storage.database(), history = historyOf(database);
+    // A run the live pass confirmed past the coverage is in the history too.
+    const late = new Date(Date.parse(history.coverage.until) + 30_000).toISOString();
+    history.records.runs.push({ ...history.records.runs.at(-1)!, id: 999_999, created_at: late });
+    database.prepare("UPDATE repository_history SET data = ?").run(compress(JSON.stringify(history)));
+    fetchMock.mockClear();
+    for (const days of [1, 3, 14, 30]) {
+      const page = (await harness.behavior.callRpc("snapshot", { days }) as Dashboard).repositories[0]!;
+      expect(page.range.until).toBe(history.coverage.until);
+      expect(page.updatedAt).toBe(history.metrics.updatedAt);
+      expect(page.ciOutcomes).toEqual({ success: runsSince(history, page.range.since) });
+      // The confirmed run past the coverage waits for the next verified read: the end and the count stay together.
+      expect(page.ciRange).toBeUndefined();
+      expect(page.pending ?? []).toEqual([]);
+      expect(await agentRows(harness, days)).toMatchObject([{ range: page.range, ciOutcomes: page.ciOutcomes, updatedAt: page.updatedAt }]);
+    }
+    // The history holds no created-PR count: the one read for these very dates stays.
+    const reopened = (await harness.behavior.callRpc("snapshot", custom) as Dashboard).repositories[0]!;
+    expect(reopened.updatedAt).toBe(history.metrics.updatedAt);
+    expect(reopened.pullRequestsCreated).toEqual(counted.pullRequestsCreated);
+    expect(reopened.pending ?? []).toEqual([]);
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    // A refresh the budget holds back returns the same view, also when the live pull request read fails.
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    database.prepare("UPDATE dashboard_snapshots SET data = ? WHERE selection LIKE '%calendar-day%'").run(JSON.stringify({ authSource: "gh", discoveryError: null,
+      repositories: [{ ...(await harness.behavior.callRpc("snapshot", { days: 1 }) as Dashboard).repositories[0]!, updatedAt: new Date(T0).toISOString(), ciOutcomes: { success: 1 } }] }));
+    vi.setSystemTime(T0 + 4 * DAY + HOUR / 2);
+    consume(bb, 550);
+    const inner = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation(async (input, options) => new URL(input).pathname === "/search/issues" ? new Response(null, { status: 500 }) : inner(input, options));
+    const held = (await harness.behavior.callRpc("metrics", { days: 1 }) as Dashboard).repositories[0]!;
+    expect(held).toMatchObject({ updatedAt: history.metrics.updatedAt, range: { until: history.coverage.until }, refresh: { state: "waiting" } });
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("the stored snapshot stays, with its age, where the shared history is missing, damaged or does not cover the period", async () => {
+  world({ perDay: 5 });
+  const { bb, harness } = host({ repository: "acme/widgets,acme/other,acme/third" });
+  try {
+    await plugin(bb);
+    await harness.behavior.callRpc("metrics", { days: 14 });
+    const database = bb.storage.database();
+    const stored = (await harness.behavior.callRpc("snapshot", { days: 14 }) as Dashboard).repositories;
+    const row = database.prepare("SELECT data FROM dashboard_snapshots").get() as { data: string };
+    const restore = () => database.prepare("UPDATE dashboard_snapshots SET data = ? WHERE selection = ?").run(row.data, JSON.stringify({ days: 14 }));
+    // Every history starts over, so the later load of one week covers a week only.
+    database.prepare("DELETE FROM repository_history").run();
+    database.prepare("DELETE FROM dashboard_snapshots").run();
+    database.prepare("DELETE FROM ci_history_cells").run();
+    vi.setSystemTime(T0 + 3 * DAY);
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    database.prepare("INSERT INTO dashboard_snapshots (selection, configuration, data, refreshed_at) SELECT ?, configuration, data, refreshed_at FROM dashboard_snapshots").run(JSON.stringify({ days: 14 }));
+    restore();
+    const short = (await harness.behavior.callRpc("snapshot", { days: 14 }) as Dashboard).repositories;
+    expect(short.map((repo) => [repo.updatedAt, repo.ciOutcomes])).toEqual(stored.map((repo) => [repo.updatedAt, repo.ciOutcomes]));
+    expect(await agentRows(harness, 14)).toMatchObject(stored.map((repo) => ({ repository: repo.repository, updatedAt: repo.updatedAt, stale: true })));
+
+    // One history now covers two weeks, one is damaged and one is gone: each repository is judged alone.
+    await harness.behavior.callRpc("metrics", { days: 30 });
+    restore();
+    database.prepare("UPDATE repository_history SET data = ? WHERE repository = 'acme/other'").run(Buffer.from("damaged"));
+    database.prepare("DELETE FROM repository_history WHERE repository = 'acme/third'").run();
+    const mixed = (await harness.behavior.callRpc("snapshot", { days: 14 }) as Dashboard).repositories;
+    expect(mixed.map((repo) => repo.repository)).toEqual(stored.map((repo) => repo.repository));
+    expect(mixed[0]!.updatedAt).toBe(historyOf(database).metrics.updatedAt);
+    expect(mixed.slice(1).map((repo) => [repo.updatedAt, repo.ciOutcomes])).toEqual(stored.slice(1).map((repo) => [repo.updatedAt, repo.ciOutcomes]));
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+/** Writes into the stored history a run the live pass confirmed past its coverage, and returns its creation time. */
+const confirmPastCoverage = (database: Db, repository = "acme/widgets") => {
+  const history = historyOf(database, repository), late = new Date(Date.parse(history.coverage.until) + 30_000).toISOString();
+  history.records.runs.push({ ...history.records.runs.at(-1)!, id: 999_999, created_at: late });
+  database.prepare("UPDATE repository_history SET data = ? WHERE repository = ?").run(compress(JSON.stringify(history)), repository);
+  return late;
+};
+
+test("a replaced view stays at the verified coverage when the regular refresh fills it in for another repository's sake", async () => {
+  world({ perDay: 5 });
+  const { bb, harness } = host({ repository: "acme/widgets,acme/other" });
+  try {
+    await plugin(bb);
+    await harness.behavior.callRpc("metrics", { days: 14 });
+    vi.setSystemTime(T0 + 3 * DAY);
+    await harness.behavior.callRpc("metrics", { days: 30 });
+    const database = bb.storage.database();
+    // The other repository's history does not cover two weeks: its stored view stays old and the page asks for a refresh.
+    const short = historyOf(database, "acme/other");
+    short.coverage.since = new Date(T0).toISOString();
+    database.prepare("UPDATE repository_history SET data = ? WHERE repository = 'acme/other'").run(compress(JSON.stringify(short)));
+    confirmPastCoverage(database);
+    const history = historyOf(database), bounded = (since: string) => ({ success: runsSince(history, since) });
+    const check = async (read: "snapshot" | "metrics") => {
+      const repo = (await harness.behavior.callRpc(read, { days: 14 }) as Dashboard).repositories[0]!;
+      expect([repo.range.until, repo.ciRange, repo.ciOutcomes]).toEqual([history.coverage.until, undefined, bounded(repo.range.since)]);
+      expect((await agentRows(harness, 14))[0]).toMatchObject({ range: repo.range, ciOutcomes: repo.ciOutcomes });
+    };
+    await check("snapshot");
+    await check("metrics");
+    await check("metrics");
+    await check("snapshot");
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("a period with no stored view keeps the confirmed runs past the coverage, built from the history or a stored snapshot", async () => {
+  world({ perDay: 5 });
+  const { bb, harness } = host();
+  try {
+    await plugin(bb);
+    await harness.behavior.callRpc("metrics", { days: 30 });
+    const database = bb.storage.database();
+    const late = confirmPastCoverage(database), history = historyOf(database);
+    const kept = async (read: "snapshot" | "metrics", days: number, end = late, past = 1) => {
+      const repo = (await harness.behavior.callRpc(read, { days }) as Dashboard).repositories[0]!;
+      expect([repo.ciRange?.until, repo.ciOutcomes]).toEqual([end, { success: runsSince(history, repo.range.since) + past }]);
+    };
+    await kept("snapshot", 3);
+    await kept("metrics", 3);
+    await kept("metrics", 14);
+    // Without the shared history the period comes from a stored snapshot's records, here with a run past that snapshot's own end.
+    vi.setSystemTime(T0 + 60_000);
+    const later = new Date(T0 + 30_000).toISOString(), runs = [...history.records.runs, { ...history.records.runs.at(-1)!, id: 999_998, created_at: later }];
+    database.prepare("UPDATE dashboard_snapshots SET history = ? WHERE selection = ?").run(compress(JSON.stringify({ "acme/widgets": { ...history.records, runs } })), JSON.stringify({ days: 30 }));
+    database.prepare("DELETE FROM repository_history").run();
+    await kept("snapshot", 7, later, 2);
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("a current stored view that already counted a run past the coverage keeps it when the regular refresh fills it in", async () => {
+  world({ perDay: 5 });
+  const { bb, harness } = host();
+  try {
+    await plugin(bb);
+    await harness.behavior.callRpc("metrics", { days: 14 });
+    const database = bb.storage.database(), late = confirmPastCoverage(database), history = historyOf(database);
+    // The view of the same load ends past the verified coverage and counts that run within its own range.
+    const stored = JSON.parse((database.prepare("SELECT data FROM dashboard_snapshots").get() as { data: string }).data) as Dashboard;
+    const view = stored.repositories[0]!;
+    expect([view.updatedAt, view.ciRange]).toEqual([history.metrics.updatedAt, undefined]);
+    expect(Date.parse(view.range.until)).toBeGreaterThan(Date.parse(late));
+    view.ciOutcomes!.success! += 1;
+    database.prepare("UPDATE dashboard_snapshots SET data = ?").run(JSON.stringify(stored));
+    for (const read of ["metrics", "snapshot"] as const) {
+      const repo = (await harness.behavior.callRpc(read, { days: 14 }) as Dashboard).repositories[0]!;
+      expect(repo.ciOutcomes).toEqual({ success: runsSince(history, repo.range.since) + 1 });
+      expect((await agentRows(harness, 14))[0]).toMatchObject({ ciOutcomes: repo.ciOutcomes });
+    }
+  } finally { await harness.lifecycle.dispose(); }
+});

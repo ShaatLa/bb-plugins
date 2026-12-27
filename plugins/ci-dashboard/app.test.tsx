@@ -10,6 +10,8 @@ import { timingDate } from "./ci-timing-format";
 
 Element.prototype.scrollIntoView ??= () => {};
 import { minimumDate, resolveRange } from "./date-range";
+import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import serverPlugin from "./server";
 import { inProgressIndex, niceTicks } from "./history-chart";
 import { loadPluginApp, renderSlot as renderSdkSlot } from "@get-bb/plugin-sdk/testing/app";
 
@@ -297,6 +299,82 @@ test("today shows six four-hour bars, clips current details and disables future 
     await act(async () => {});
     expect(interval).toHaveBeenLastCalledWith({ repository: repo.repository, since: range.since, until: "2026-10-20T03:59:59.999Z" });
   } finally { slot.lifecycle.unmount(); restore(); }
+});
+
+test("a period opened or reopened shows the newer shared history, asking GitHub nothing", async () => {
+  vi.resetModules();
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const T0 = Date.parse("2026-10-20T12:00:00Z"), minute = 60_000;
+  const run = (id: number, at: number, conclusion: string) => ({ id, created_at: new Date(at).toISOString(), conclusion });
+  const runs = [1, 2, 3, 4, 5].map((id) => run(id, T0 - 3 * 86_400_000, "success"));
+  const fetched: string[] = [];
+  vi.stubGlobal("fetch", async (input: string) => {
+    const url = new URL(input);
+    fetched.push(url.pathname);
+    if (url.pathname.endsWith("/actions/runs")) {
+      const [since, until] = url.searchParams.get("created")!.split("..").map(Date.parse) as [number, number];
+      const found = runs.filter((item) => Date.parse(item.created_at) >= since && Date.parse(item.created_at) <= until);
+      return Response.json({ total_count: found.length, workflow_runs: found });
+    }
+    if (url.pathname === "/graphql") return Response.json({ data: { repository: { defaultBranchRef: { name: "main", target: { oid: "head", history: { totalCount: 0, nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } } } } } });
+    if (url.pathname === "/search/issues") return Response.json({ total_count: 0, incomplete_results: false, items: [] });
+    return Response.json([]);
+  });
+  const { bb, harness } = createFakePluginHost({ pluginId: "ci-dashboard", settings: { repository: "acme/widgets", token: "private-token", importBbRepositories: false } });
+  let slot: ReturnType<typeof renderSlot> | undefined;
+  try {
+    vi.setSystemTime(T0);
+    await serverPlugin(bb);
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    // A wider collection two minutes later leaves the stored week behind the shared history.
+    runs.push(run(6, T0 + minute / 2, "failure"), run(7, T0 + minute / 2, "failure"), run(8, T0 + minute / 2, "failure"), run(9, T0 + minute / 2, "failure"), run(10, T0 + minute / 2, "failure"));
+    vi.setSystemTime(T0 + 2 * minute);
+    await harness.behavior.callRpc("metrics", { days: 30 });
+    fetched.length = 0;
+    vi.setSystemTime(T0 + 3 * minute);
+    const isolated = await loadPluginApp(() => import("./app"));
+    const call = (method: string) => (input: unknown) => harness.behavior.callRpc(method, input ?? null);
+    const metrics = vi.fn(call("metrics"));
+    slot = renderSlot(isolated.navPanels[0], { subPath: "" }, { rpc: { snapshot: call("snapshot"), metrics, githubUsage: call("githubUsage") }, settings: { repository: "acme/widgets", refreshSeconds: 300 } });
+    await slot.findByText("50.0%");
+    expect(metrics).not.toHaveBeenCalled();
+    expect(fetched).toEqual([]);
+
+    // The week is now held by the page. A two-week collection writes a later history; coming back shows it.
+    runs.push(...[11, 12, 13, 14, 15, 16, 17, 18, 19, 20].map((id) => run(id, T0 + 3 * minute, "failure")));
+    vi.setSystemTime(T0 + 5 * minute);
+    await harness.behavior.callRpc("metrics", { days: 90 });
+    pickRange(slot, "1d");
+    await waitFor(() => expect(slot!.queryByText("50.0%")).toBeNull());
+    pickRange(slot, "1w");
+    await slot.findByText("25.0%");
+    expect(metrics.mock.calls.filter(([input]) => (input as { days: number }).days === 7)).toEqual([]);
+  } finally {
+    slot?.lifecycle.unmount();
+    await harness.lifecycle.dispose();
+    vi.unstubAllGlobals();
+  }
+});
+
+test("reopening a period keeps the held data over a placeholder for a repository with nothing stored", async () => {
+  vi.resetModules();
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date(repo.updatedAt));
+  const isolated = await loadPluginApp(() => import("./app"));
+  const placeholder = { ...repo, updatedAt: "2026-10-20T12:00:01Z", ci: { ...metric, value: null, detail: "No data yet" }, ciOutcomes: null, refresh: { state: "catching-up", reason: null, until: null, windows: null } };
+  const metrics = vi.fn(async () => data);
+  const snapshot = vi.fn().mockResolvedValueOnce(null).mockResolvedValueOnce(data).mockResolvedValue({ ...data, repositories: [placeholder] });
+  const slot = renderSlot(isolated.navPanels[0], { subPath: "" }, { rpc: { snapshot, metrics }, settings: {} });
+  try {
+    await act(async () => {});
+    pickRange(slot, "1m");
+    await act(async () => {});
+    pickRange(slot, "1w");
+    await act(async () => {});
+    expect(snapshot).toHaveBeenCalledTimes(3);
+    expect(slot.getByText("12.0%")).toBeTruthy();
+    expect(metrics).toHaveBeenCalledTimes(1);
+  } finally { slot.lifecycle.unmount(); }
 });
 
 test("a fresh snapshot from yesterday refreshes after UTC midnight", async () => {
@@ -863,7 +941,7 @@ test("an older persisted snapshot cannot restore a removed CI limit error over f
   } finally { reopened.lifecycle.unmount(); }
 });
 
-test("switching back to a loaded range renders immediately without a snapshot RPC", async () => {
+test("switching back to a loaded range renders immediately and asks the local snapshot once more", async () => {
   vi.resetModules();
   const isolated = await loadPluginApp(() => import("./app"));
   const month = { ...data, repositories: [{ ...repo, range: resolveRange({ days: 30 }), ci: { ...metric, value: 75 } }] };
@@ -883,7 +961,7 @@ test("switching back to a loaded range renders immediately without a snapshot RP
     expect(slot.getByRole("region", { name: "Repository activity in the last 30 days" })).toBeTruthy();
     expect(slot.getByText("75.0%")).toBeTruthy();
     await act(async () => {});
-    expect(snapshot).toHaveBeenCalledTimes(2);
+    expect(snapshot).toHaveBeenCalledTimes(4);
   } finally { slot.lifecycle.unmount(); }
 });
 
@@ -941,7 +1019,7 @@ test("fresh range snapshots skip GitHub collection until expiry while Refresh fo
     pickRange(slot, "1w");
     expect(slot.getByText("12.0%")).toBeTruthy();
     await act(async () => {});
-    expect(snapshot).toHaveBeenCalledTimes(2);
+    expect(snapshot).toHaveBeenCalledTimes(3);
     expect(metrics).toHaveBeenCalledTimes(1);
     fireEvent.click(slot.getByRole("button", { name: "Refresh" }));
     await act(async () => {});
@@ -970,7 +1048,7 @@ test("a fresh page reads the GitHub usage once per open, and again after a colle
   for (let visit = 0; visit < 2; visit++) (await open()).lifecycle.unmount();
   const slot = await open();
   try {
-    expect([githubUsage.mock.calls.length, snapshot.mock.calls.length, metrics.mock.calls.length]).toEqual([3, 1, 0]);
+    expect([githubUsage.mock.calls.length, snapshot.mock.calls.length, metrics.mock.calls.length]).toEqual([3, 3, 0]);
     await act(async () => { await vi.advanceTimersByTimeAsync(300_000); });
     expect(metrics).toHaveBeenCalledTimes(1);
     expect(slot.getByText(/GitHub requests in the last hour 2/)).toBeTruthy();

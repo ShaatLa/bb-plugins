@@ -190,10 +190,17 @@ export function Dashboard() {
           lastSnapshot = cached;
           setData(cached);
         }
-        // Persisted snapshots seed a view; polling must not rewind fresh in-memory data.
-        if (!cached) {
-          const snapshot = await rpc.call("snapshot", range).catch(() => null);
-          if (snapshot && generation === cacheGeneration && !snapshots.has(key)) {
+        // Persisted snapshots seed a view; polling must not rewind fresh in-memory data. A period opened again asks the local store
+        // once more: a collection of another period may have written a newer shared history.
+        if (!cached || !scheduled) {
+          const stored = await rpc.call("snapshot", range).catch(() => null);
+          if (stored && generation === cacheGeneration) {
+            const held = snapshots.get(key)?.result.repositories;
+            const snapshot = { ...stored, repositories: stored.repositories.map((repo) => {
+              const kept = held?.find((item) => item.repository === repo.repository);
+              // A placeholder for a repository with nothing stored carries the current time: it never replaces held data.
+              return kept && (repo.refresh?.state === "catching-up" || Date.parse(kept.updatedAt) >= Date.parse(repo.updatedAt)) ? kept : repo;
+            }) };
             repositoryOrder = snapshot.repositories.map((repo) => repo.repository);
             for (const repo of snapshot.repositories) projectNames.set(repo.repository, repo.projectName ?? null);
             const entry = { configuration, selection, result: snapshot };
