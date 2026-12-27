@@ -3,7 +3,7 @@ import { queuePullRequest, summarizeTimings, type LossTally, type MassCancel, ty
 
 const HOUR = 3_600_000;
 const FAILED_FINAL = new Set(["failure", "timed_out"]);
-const HIDDEN_FAILURES = new Set<FailureClass>(["refused", "consequence", "superseded", "manual_cancel"]);
+export const HIDDEN_FAILURES = new Set<FailureClass>(["refused", "consequence", "superseded", "manual_cancel"]);
 const CLASSES: FailureClass[] = ["runner_loss", "timeout", "transient", "flake", "real", "refused", "consequence", "superseded", "manual_cancel", "collateral_cancel", "unknown"];
 
 const runUrl = (repository: string, runId: number) => `https://github.com/${repository}/actions/runs/${runId}`;

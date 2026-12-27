@@ -20,7 +20,7 @@ import { githubRepository, repositoriesSettingSchema, splitRepositories, uniqueR
 import { cardDetailsInput, cardDetailsOutput, loadCardDetails } from "./card-details";
 import { createGitHubCache } from "./github-cache";
 import { capOpenSignals, cleanupCache, compress, decompress, deepDays, deepIdleMs, jobMaxBytes, purgeDeadResponses, shallowFloor, storageStats } from "./cache-cleanup";
-import { ciOutputSchema, ciQuerySchema, ciReportSchema, ciReport, ciSliceReport, type CiQuery } from "./agent-ci";
+import { ciOutputSchema, ciQuerySchema, ciReportSchema, ciReport, ciFailureGroupsReport, ciSliceReport, type CiQuery } from "./agent-ci";
 import { inspect, relatedRefs, type InspectInput } from "./ci-inspect";
 import { classifyJobs, detectMassCancel, laneTimings, queueOnlyJobs, runnerLosses, summarizeReruns, timingSamples, type MassCancel, type TimingSample } from "./ci-classify";
 import { createArtifactFetcher, createBackfill, createJobStore, createLogFetcher, jobMigrations, normalizeJob, type FlakeConfig } from "./ci-jobs";
@@ -32,6 +32,7 @@ import { buildSignals, shouldPush, sortSignals, summarizeAnalysis } from "./ci-s
 import { compactSignalsRow, handledSchema, investigateInputSchema, investigateOutputSchema, navigationBadgeOutputSchema, problemActionInputSchema, problemActionOutputSchema, repositorySignalsSchema, signalsInputSchema, signalsOutputSchema, SIGNALS_CHANGED, type Handled, type SignalsChanged, type SignalsOutput } from "./ci-signals-contract";
 import { buildProblems, problemContext, seedPrompt, withoutBenignAlerts } from "./ci-problems";
 import { alertStreak, summarizeCi, type CiInsights, type Run } from "./ci-insights";
+import { parseRef } from "./ci-refs";
 import { slowTimingEvidence, slowTimingNotice, deploymentMode, acceptEvents, attachPrHeads, confirmRemovals, deployRunOutcome, defaultRedEvents, deploymentEvents, dispatch, emptyGlobal, emptyRepoState, enabledEvents, globalStateSchema, isThreadId, massCancelEvent, observerThreadsSchema, OBSERVER_TYPE_LABELS, OBSERVER_TYPES, parseObserverThreads, queueRemovalEvents, REJECTED, repoStateSchema, runnerLossEvents, stallEvent, subscriptionNotice, fit, syncGlobal, type ObserverEvent, type ObserverGlobal, type Rendered } from "./ci-observer";
 
 const dashboardSchema = z.object({
@@ -630,11 +631,12 @@ export default async function plugin(bb: BbPluginApi) {
     const sources = metrics.quality?.staleSources ?? [];
     return sources.length ? Object.fromEntries(sources.map((item) => [item.source, Date.parse(item.asOf)])) : undefined;
   }
-  function readHistory(repository: string, config: string): RepositoryHistory | undefined {
+  /** `readOnly` leaves the stored rows alone: no last-used mark and no recovered history written. */
+  function readHistory(repository: string, config: string, { readOnly = false } = {}): RepositoryHistory | undefined {
     const row = database.prepare("SELECT data FROM repository_history WHERE repository = ? AND configuration = ?").get(repository, config) as { data: string | Uint8Array } | undefined;
     if (row) { try {
       const result = historySchema.parse(JSON.parse(decompress(row.data)));
-      database.prepare("UPDATE repository_history SET last_used_at = ? WHERE repository = ? AND configuration = ?").run(Date.now(), repository, config);
+      if (!readOnly) database.prepare("UPDATE repository_history SET last_used_at = ? WHERE repository = ? AND configuration = ?").run(Date.now(), repository, config);
       return result;
     } catch { /* Fall back to validated snapshots. */ } }
     const snapshots = database.prepare("SELECT data, history FROM dashboard_snapshots WHERE configuration = ? AND history IS NOT NULL ORDER BY refreshed_at DESC LIMIT 8").all(config) as { data: string; history: string | Uint8Array }[];
@@ -650,7 +652,7 @@ export default async function plugin(bb: BbPluginApi) {
         }
       } catch { /* Ignore incomplete legacy history. */ }
     }
-    if (best && !controller.signal.aborted) database.prepare("INSERT INTO repository_history (repository, configuration, data, last_used_at) VALUES (?, ?, ?, ?) ON CONFLICT(repository, configuration) DO NOTHING").run(repository, config, compress(JSON.stringify(best)), Date.now());
+    if (best && !readOnly && !controller.signal.aborted) database.prepare("INSERT INTO repository_history (repository, configuration, data, last_used_at) VALUES (?, ?, ?, ?) ON CONFLICT(repository, configuration) DO NOTHING").run(repository, config, compress(JSON.stringify(best)), Date.now());
     return best;
   }
   /** Sets the wait of a repository from a budget pause: the time the next unit of work fits the rolling hour (read from the actual send times), and never less than one refresh interval. A unit larger than the budget can ever hold is a configuration fault: it is checked again after an hour, not retried. */
@@ -876,7 +878,7 @@ export default async function plugin(bb: BbPluginApi) {
     /** Failed runs of the history read with `alerts`: a rerun of one is looked up. */
     failed?: Run[];
     backfill?: { key: string; enqueued: string; run: ReturnType<typeof createBackfill>; observed?: true; status: { processed: number; remaining: number; pausedUntil: number | null; failed: number } };
-    analysis?: { key: string; at: number; classified: ClassifiedJob[]; reruns: RerunSummary[]; massCancels: MassCancel[]; queueOnly: Set<number>; samples: TimingSample[]; laneTimings: ReturnType<typeof laneTimings>; summary: ReturnType<typeof summarizeAnalysis> };
+    analysis?: { key: string; at: number; since: string; classified: ClassifiedJob[]; reruns: RerunSummary[]; massCancels: MassCancel[]; queueOnly: Set<number>; samples: TimingSample[]; laneTimings: ReturnType<typeof laneTimings>; summary: ReturnType<typeof summarizeAnalysis> };
     incidents?: Incidents; persisted?: string; resultIds?: string; tracker: ReturnType<typeof createIncidentTracker>; view?: View; signature?: string;
   };
   const runtimes = new Map<string, Runtime>();
@@ -939,6 +941,20 @@ export default async function plugin(bb: BbPluginApi) {
   }
   function timingStatus(row?: TimingRow) {
     return { metric: row?.metric ?? "median" as const, minutes: row?.minutes ?? null, count: row?.count ?? 0, value: row?.value ?? null, since: row?.since ?? null, notified: row?.notified_at != null };
+  }
+  /** The comparison of the weekly notice, Investigate and a slow_ci: read: the last 20 successful runs now and a week ago, and the jobs of those attempts only. */
+  function compareTiming(repo: string, runs: Run[], row: TimingRow, now: number) {
+    if (row.value === null || row.minutes === null) return undefined;
+    const current = timingWindow(runs, row.workflow_id, row.event), old = timingWindow(runs, row.workflow_id, row.event, now - 7 * 86_400_000);
+    const jobs = jobStore.listAttemptJobs(repo, [...current, ...old].map((run) => ({ runId: run.id, attempt: run.run_attempt ?? 1 })));
+    return { metric: row.metric, value: row.value, minutes: row.minutes, previous: old.length === 20 ? timingValue(old, row.metric) : null, currentCount: current.length, previousCount: old.length, evidence: timingEvidence(current, old, jobs) };
+  }
+  /** The "Timing comparison" lines of a slow_ci: problem; undefined for any other id. */
+  function timingLines(repo: string, id: string, runs: Run[] | undefined): string[] | undefined {
+    const row = id.startsWith("slow_ci:") ? timingRows(repo).find((item) => item.episode === id) : undefined;
+    if (!row) return undefined;
+    const compared = runs && compareTiming(repo, runs, row, Date.now());
+    return compared ? slowTimingEvidence(compared) : ["Timing comparison unavailable (stored history is missing)."];
   }
   async function loadIncidents(repo: string, rt: Runtime) {
     rt.incidents ??= await bb.storage.kv.get<Incidents>(`incidents:${repo}`);
@@ -1064,11 +1080,8 @@ export default async function plugin(bb: BbPluginApi) {
       const history = readHistory(repo, configuration(values));
       if (history) for (const row of due) {
         if (!row.episode || row.minutes === null || row.value === null) continue;
-        const current = timingWindow(history.records.runs, row.workflow_id, row.event), old = timingWindow(history.records.runs, row.workflow_id, row.event, now - 7 * 86_400_000);
-        const jobs = jobStore.listJobs({ repository: repo, since: "0000", until: "9999" });
-        const evidence = timingEvidence(current, old, jobs), previous = old.length === 20 ? timingValue(old, row.metric) : null;
-        const text = slowTimingNotice({ repository: repo, workflow: row.workflow_name ?? `workflow ${row.workflow_id}`, event: row.event,
-          id: row.episode, metric: row.metric, value: row.value, minutes: row.minutes, previous, currentCount: current.length, previousCount: old.length, evidence });
+        const compared = compareTiming(repo, history.records.runs, row, now)!;
+        const text = slowTimingNotice({ repository: repo, workflow: row.workflow_name ?? `workflow ${row.workflow_id}`, event: row.event, id: row.episode, ...compared });
         database.prepare("UPDATE ci_timing_limits SET notified_at = ? WHERE repository = ? AND workflow_id = ? AND event = ? AND episode = ?").run(now, row.repository, row.workflow_id, row.event, row.episode);
         for (const id of recipients) await notify(id, text);
         bb.realtime.publish(SIGNALS_CHANGED, await changed(values, repo));
@@ -1286,12 +1299,12 @@ export default async function plugin(bb: BbPluginApi) {
     let recompute = !rt.analysis || rt.analysis.key !== analysisKey || now - rt.analysis.at >= 300_000 || dirty;
     const analyze = () => {
       try {
-        const jobs = jobStore.listJobs({ repository: repo, since: new Date(now - days * 86_400_000).toISOString(), until: nowIso });
+        const since = new Date(now - days * 86_400_000).toISOString(), jobs = jobStore.listJobs({ repository: repo, since, until: nowIso });
         const classified = classifyJobs(jobs, { aggregatorJobs, policyJobs, refusalSteps, flakeRules: flake.rules, flakeHash: flake.hash }), reruns = summarizeReruns(jobs), massCancels = detectMassCancel(classified);
         attachPrHeads(jobs, classified);
         for (const group of massCancels) for (const c of group.jobs) c.job.massLoss = true;
         const queueOnly = queueOnlyJobs(jobs, classified), samples = timingSamples(jobs);
-        rt.analysis = { key: analysisKey, at: now, classified, reruns, massCancels, queueOnly, samples, laneTimings: laneTimings(jobs, now), summary: summarizeAnalysis({ classified, reruns, massCancels, losses: runnerLosses(classified), repository: repo, queueOnly, samples }) };
+        rt.analysis = { key: analysisKey, at: now, since, classified, reruns, massCancels, queueOnly, samples, laneTimings: laneTimings(jobs, now), summary: summarizeAnalysis({ classified, reruns, massCancels, losses: runnerLosses(classified), repository: repo, queueOnly, samples }) };
       } catch (error) { fail("analysis", error); }
     };
     if (recompute) analyze();
@@ -1508,6 +1521,27 @@ export default async function plugin(bb: BbPluginApi) {
     clean();
     return touchSnapshot({ ...result, repositories: result.repositories.filter(usable) }, selection, config, touch);
   }
+  /** One repository of the signals RPC. `preloaded` is a history the caller has already read, so it is not loaded twice. */
+  async function signalsRow(repo: string, values: Values, input: z.infer<typeof signalsInputSchema>, preloaded?: { history: RepositoryHistory | undefined }) {
+    const rt = runtimeFor(repo), incidents = await loadIncidents(repo, rt);
+    const view = rangedView(rt, await readView(repo, rt, values.jobHistoryDays), input);
+    const { observed: _observed, ...unobservedBackfill } = view.backfill;
+    let history = preloaded?.history;
+    const storedHistory = preloaded || input?.compact ? undefined : database.prepare("SELECT data FROM repository_history WHERE repository = ? AND configuration = ?").get(repo, configuration(values)) as { data: string | Uint8Array } | undefined;
+    try { if (storedHistory) history = historySchema.parse(JSON.parse(decompress(storedHistory.data))); } catch { /* Invalid history is unavailable. */ }
+    const historyAgeSeconds = history ? Math.floor((Date.now() - history.checkedAt) / 1000) : null;
+    const historyState = !history ? "none" as const : historyAgeSeconds! >= values.refreshSeconds || (history.metrics.quality?.staleWindows ?? 0) > 0 ? "stale" as const : "fresh" as const;
+    const row = { ...view, backfill: { ...unobservedBackfill, ...(rt.backfill?.observed ? { observed: true as const, remaining: rt.backfill.status.remaining } : {}) }, ...(!input?.compact ? { historyAgeSeconds, historyState } : {}), signals: sortSignals([...(incidents?.open ?? []), ...(incidents?.recent ?? [])]),
+      problems: await problemsOf(repo, rt), projectId: projectIds.get(repo.toLowerCase()) ?? null };
+    // Only the UI asks for compact rows; agent views and inspect keep the full ones.
+    return input?.compact ? compactSignalsRow(row, Date.now()) as typeof row : row;
+  }
+  async function signalsRepositories(values: Values, repository: string | undefined) {
+    const names = await repositoryNames(values);
+    const wanted = repository ? names.filter((name) => name.toLowerCase() === repository.toLowerCase()) : names;
+    if (repository && !wanted.length) throw new Error("Repository is not configured in CI Dashboard or could not be discovered. Pass a configured owner/repo such as acme/app, or add it in plugin settings and retry.");
+    return wanted;
+  }
   const handlers: PluginRpcHandlers<typeof rpcContract> = {
     async "config.get"({ repository, workflowId, event, key }) {
       const repo = await configuredRepository(repository, await settings.get());
@@ -1537,23 +1571,8 @@ export default async function plugin(bb: BbPluginApi) {
     },
     async signals(input) {
       const values = await settings.get();
-      const names = await repositoryNames(values);
-      const wanted = input?.repository ? names.filter((name) => name.toLowerCase() === input.repository!.toLowerCase()) : names;
-      if (input?.repository && !wanted.length) throw new Error("Repository is not configured in CI Dashboard or could not be discovered. Pass a configured owner/repo such as acme/app, or add it in plugin settings and retry.");
-      return { actors: actorNames(values), repositories: await Promise.all(wanted.map(async (repo) => {
-        const rt = runtimeFor(repo), incidents = await loadIncidents(repo, rt);
-        const view = rangedView(rt, await readView(repo, rt, values.jobHistoryDays), input);
-        const { observed: _observed, ...unobservedBackfill } = view.backfill;
-        const storedHistory = input?.compact ? undefined : database.prepare("SELECT data FROM repository_history WHERE repository = ? AND configuration = ?").get(repo, configuration(values)) as { data: string | Uint8Array } | undefined;
-        let history: RepositoryHistory | undefined;
-        try { if (storedHistory) history = historySchema.parse(JSON.parse(decompress(storedHistory.data))); } catch { /* Invalid history is unavailable. */ }
-        const historyAgeSeconds = history ? Math.floor((Date.now() - history.checkedAt) / 1000) : null;
-        const historyState = !history ? "none" as const : historyAgeSeconds! >= values.refreshSeconds || (history.metrics.quality?.staleWindows ?? 0) > 0 ? "stale" as const : "fresh" as const;
-        const row = { ...view, backfill: { ...unobservedBackfill, ...(rt.backfill?.observed ? { observed: true as const, remaining: rt.backfill.status.remaining } : {}) }, ...(!input?.compact ? { historyAgeSeconds, historyState } : {}), signals: sortSignals([...(incidents?.open ?? []), ...(incidents?.recent ?? [])]),
-          problems: await problemsOf(repo, rt), projectId: projectIds.get(repo.toLowerCase()) ?? null };
-        // Only the UI asks for compact rows; agent views and inspect keep the full ones.
-        return input?.compact ? compactSignalsRow(row, Date.now()) as typeof row : row;
-      })) };
+      const wanted = await signalsRepositories(values, input?.repository);
+      return { actors: actorNames(values), repositories: await Promise.all(wanted.map((repo) => signalsRow(repo, values, input))) };
     },
     async navigationBadge() { return badgeCounts(await settings.get()); },
     async problemAction({ repository, id, action }) {
@@ -1574,19 +1593,11 @@ export default async function plugin(bb: BbPluginApi) {
       if (!problem) throw new Error("This problem is no longer open. Re-read ci_dashboard_metrics view=problems and use a current problems[].id.");
       // Built from what is already in memory: investigating makes no GitHub requests.
       const backfill = rt.backfill?.status, stored = readHistory(repo, configuration(values));
-      const timing = id.startsWith("slow_ci:") ? timingRows(repo).find((row) => row.episode === id) : undefined;
-      let timingComparison: string[] | undefined = timing ? ["Timing comparison unavailable (stored history is missing)."] : undefined;
-      if (timing && stored && timing.value !== null && timing.minutes !== null) {
-        const current = timingWindow(stored.records.runs, timing.workflow_id, timing.event);
-        const old = timingWindow(stored.records.runs, timing.workflow_id, timing.event, Date.now() - 7 * 86_400_000);
-        const jobs = jobStore.listJobs({ repository: repo, since: "0000", until: "9999" });
-        timingComparison = slowTimingEvidence({ metric: timing.metric, value: timing.value, minutes: timing.minutes, previous: old.length === 20 ? timingValue(old, timing.metric) : null, currentCount: current.length, previousCount: old.length, evidence: timingEvidence(current, old, jobs) });
-      }
       const prompt = seedPrompt(repo, problem, problemContext(problem, {
         repository: repo, classified: rt.analysis?.classified ?? [], reruns: rt.analysis?.reruns ?? [], massCancels: rt.analysis?.massCancels ?? [], pools: rt.pools, alerts: rt.alerts ?? [],
         defaultBranch: rt.defaultBranch, backfill: backfill && { remaining: backfill.remaining, failed: backfill.failed, pausedUntil: backfill.pausedUntil ? new Date(backfill.pausedUntil).toISOString() : null },
         coverage: rt.view?.backfill.coveredSince ?? null, analysisAt: rt.analysis?.at ?? null, polledAt: rt.polledAt, now: Date.now(),
-        runs: stored?.records.runs, deployments: stored?.records.deployments, liveJobs: rt.liveJobs, windowDays: values.jobHistoryDays, notes: values.investigateNotes, actors: actorNames(values), timingEvidence: timingComparison,
+        runs: stored?.records.runs, deployments: stored?.records.deployments, liveJobs: rt.liveJobs, windowDays: values.jobHistoryDays, notes: values.investigateNotes, actors: actorNames(values), timingEvidence: timingLines(repo, id, stored?.records.runs),
         refs: relatedRefs(problem, { classified: rt.analysis?.classified ?? [], massCancels: rt.analysis?.massCancels ?? [], pools: rt.pools, alerts: rt.alerts ?? [], runs: stored?.records.runs }, 8),
       }), bb.pluginId);
       let target = threadId;
@@ -1669,11 +1680,15 @@ export default async function plugin(bb: BbPluginApi) {
     } }),
   } }));
   /** ref=...: one small inspection from memory and the local store (no GitHub requests). */
-  async function inspectRef(ref: string, repository: string | undefined) {
+  async function inspectRef(ref: string, repository: string | undefined, offset?: number) {
     const values = await settings.get(), names = await repositoryNames(values);
     if (!repository && names.length !== 1) throw new Error(names.length ? `Several repositories are configured; pass repository (${names.join(", ")}).` : "No repository is configured in CI Dashboard. Set repository to an owner/repo such as acme/app in plugin settings, or enable importBbRepositories for linked BB projects.");
     const repo = repository ? await configuredRepository(repository, values) : names[0]!, rt = runtimeFor(repo);
-    const row = (await handlers.signals({ repository: repo })).repositories[0]!, stored = readHistory(repo, configuration(values));
+    // A detailed commit read (`offset` set) and a slow_ci: read load the history once, without writing, and use it for everything.
+    const slow = ref.trim().startsWith("slow_ci:");
+    const preloaded = offset !== undefined || slow ? { history: readHistory(repo, configuration(values), { readOnly: true }) } : undefined;
+    const row = preloaded ? await signalsRow(repo, values, { repository: repo }, preloaded) : (await handlers.signals({ repository: repo })).repositories[0]!;
+    const stored = preloaded ? preloaded.history : readHistory(repo, configuration(values));
     const observer = repoStateSchema.safeParse(await bb.storage.kv.get(`observer:${repo}`)), artifacts = flakeSettings(values.flakeSignatures, values.flakeArtifacts).artifacts;
     const backfill = rt.backfill?.status;
     return inspect(ref, {
@@ -1686,14 +1701,32 @@ export default async function plugin(bb: BbPluginApi) {
       queueStatus: (key) => !observer.success ? "pending" : observer.data.sent[REJECTED + key] !== undefined ? "rejected" : observer.data.sent[key] !== undefined ? "confirmed" : "pending",
       cachedTests: (run) => rt.backfill?.run.cachedFailedTests(repo, run, artifacts) ?? null,
       cachedMessages: (run) => rt.backfill?.run.cachedFailureMessages(repo, run, artifacts) ?? null,
+      ...(slow ? { timingEvidence: timingLines(repo, ref.trim(), stored?.records.runs) } : {}),
+      ...(offset === undefined ? {} : { coverage: row.backfill.coveredSince, detail: { offset, historyState: row.historyState, historyAgeSeconds: row.historyAgeSeconds,
+        backfill: row.backfill.observed ? { remaining: row.backfill.remaining, failed: row.backfill.failed } : null } }),
     } satisfies InspectInput);
   }
   async function readCi(input: CiQuery) {
     requireReady();
-    if (input.ref) return inspectRef(input.ref, input.repository);
+    if (input.detail && !(input.ref && parseRef(input.ref).kind === "sha")) throw new Error('detail applies only to a sha: ref, for example {"ref":"sha:0123456","detail":"failures"}.');
+    if (input.offset !== undefined && !input.detail) throw new Error('offset applies only together with detail="failures" on a sha: ref.');
+    if (input.ref) return inspectRef(input.ref, input.repository, input.detail ? input.offset ?? 0 : undefined);
     const signalsInput = input.repository ? { repository: input.repository } : null;
     // Lane timings are for agents only: read from the analysis on request instead of riding in every stored and UI view.
     if (input.view === "lanes") { const signals = await handlers.signals(signalsInput); return ciSliceReport({ ...signals, repositories: signals.repositories.map((row) => ({ ...row, laneTimings: runtimeFor(row.repository).analysis?.laneTimings })) }, "lanes", input.event); }
+    if (input.view === "failureGroups") {
+      const values = await settings.get(), config = configuration(values), wanted = await signalsRepositories(values, input.repository);
+      return ciFailureGroupsReport({ repositories: await Promise.all(wanted.map(async (repo) => {
+        const history = readHistory(repo, config, { readOnly: true });
+        const row = await signalsRow(repo, values, { repository: repo }, { history });
+        const rt = runtimeFor(repo), analysis = rt.analysis;
+        if (!analysis) return row;
+        // Job rows carry no workflow id: it comes from the run records.
+        const runs = [...history?.records.runs ?? [], ...rt.completed.values()];
+        const workflowIds = new Map(runs.flatMap((run) => run.workflow_id === undefined ? [] : [[run.id, run.workflow_id] as const]));
+        return { ...row, analysis: { classified: analysis.classified, since: analysis.since, until: new Date(analysis.at).toISOString(), workflowIds } };
+      })) });
+    }
     if (input.view !== "summary") return ciSliceReport(await handlers.signals(signalsInput), input.view, input.event);
     resolveRange(input.selection);
     // Stored data only: with nothing stored, metrics() below also starts the collection.
@@ -1715,7 +1748,7 @@ export default async function plugin(bb: BbPluginApi) {
   }
   bb.rpc.register(ciRpcContract, { ci: readCi }, {
     experimental_discoverable: true,
-    experimental_description: "Read-only CI Dashboard summaries: pass rates, outcomes, workflow health, estimated elapsed timings and job-level signals (runner pool stalls, runner losses, reruns, flakes). Pass view=stall|losses|failures|reruns|signals for one job-level slice only (also view=problems|lanes), or ref=<job:ID|run:ID|queue:RUN:ATTEMPT|pool:NAME|pr:N|sha:SHA|problem id> for one drill-down. Cached by default; timestamps and staleness are explicit.",
+    experimental_description: "Read-only CI Dashboard summaries: pass rates, outcomes, workflow health, estimated elapsed timings and job-level signals (runner pool stalls, runner losses, reruns, flakes). Pass view=stall|losses|failures|reruns|signals for one job-level slice only (also view=problems|lanes|failureGroups; a sha: ref takes detail=failures), or ref=<job:ID|run:ID|queue:RUN:ATTEMPT|pool:NAME|pr:N|sha:SHA|problem id> for one drill-down. Cached by default; timestamps and staleness are explicit.",
   });
   bb.rpc.register(defineRpcContract({ "buildTimes.v1": { input: buildTimesInputSchema, output: buildTimesOutputSchema } }), { "buildTimes.v1": async ({ repository, refs }) => {
     requireReady();
@@ -1727,7 +1760,7 @@ export default async function plugin(bb: BbPluginApi) {
   });
   bb.agents.registerTool({
     name: "ci_dashboard_metrics",
-    description: "Read-only CI data for CI Dashboard repositories (pass rate, failures, timings in ms, job-level signals); never writes to GitHub. view=problems lists open problems with ids for ci_dashboard_manage. Rows carry refs: pass ref=<ref> for one small inspection and follow its related refs instead of asking for big dumps. Check stale, pending, updatedAt and errors (refresh:true collects fresh run-level data), and backfill.remaining and backfill.coveredSince before concluding something did not happen. Details: ci-dashboard skill.",
+    description: "Read-only CI data for CI Dashboard repositories (pass rate, failures, timings in ms, job-level signals); never writes to GitHub. view=problems lists open problems with ids for ci_dashboard_manage. Rows carry refs: pass ref=<ref> for one small inspection and follow its related refs instead of asking for big dumps (view=failureGroups: repeated failures by step; ref=sha:… detail=failures: failed steps and attempts of a commit). Check stale, pending, updatedAt and errors (refresh:true collects fresh run-level data), and backfill.remaining and backfill.coveredSince before concluding something did not happen. Details: ci-dashboard skill.",
     parameters: ciQuerySchema,
     presentation: { label: { pending: "Reading CI Dashboard", completed: "Read CI Dashboard" } },
     async execute(input, { signal }) {

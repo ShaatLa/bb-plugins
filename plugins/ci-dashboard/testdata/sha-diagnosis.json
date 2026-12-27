@@ -1,0 +1,598 @@
+{
+  "purpose": "Synthetic inputs for an isolated test. Adapt these partial records to existing test helpers. No real API requests.",
+  "repository": "acme/widgets",
+  "now": "2026-01-15T12:00:00Z",
+  "historyState": "stale",
+  "backfill": {
+    "observed": true,
+    "remaining": 8
+  },
+  "runs": [
+    {
+      "id": 101,
+      "head_sha": "00000001aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "name": "Checks",
+      "event": "push",
+      "conclusion": "failure",
+      "run_attempt": 1
+    },
+    {
+      "id": 201,
+      "head_sha": "00000001aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "name": "Publish",
+      "event": "push",
+      "conclusion": "success",
+      "run_attempt": 1
+    },
+    {
+      "id": 102,
+      "head_sha": "00000002aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "name": "Checks",
+      "event": "push",
+      "conclusion": "failure",
+      "run_attempt": 1
+    },
+    {
+      "id": 202,
+      "head_sha": "00000002aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "name": "Publish",
+      "event": "push",
+      "conclusion": "success",
+      "run_attempt": 1
+    },
+    {
+      "id": 103,
+      "head_sha": "00000003aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "name": "Checks",
+      "event": "push",
+      "conclusion": "failure",
+      "run_attempt": 1
+    },
+    {
+      "id": 203,
+      "head_sha": "00000003aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "name": "Publish",
+      "event": "push",
+      "conclusion": "success",
+      "run_attempt": 1
+    },
+    {
+      "id": 104,
+      "head_sha": "00000004aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "name": "Checks",
+      "event": "push",
+      "conclusion": "failure",
+      "run_attempt": 1
+    },
+    {
+      "id": 105,
+      "head_sha": "00000005aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "name": "Checks",
+      "event": "push",
+      "conclusion": "failure",
+      "run_attempt": 1
+    },
+    {
+      "id": 205,
+      "head_sha": "00000005aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "name": "Publish",
+      "event": "push",
+      "conclusion": "success",
+      "run_attempt": 1
+    },
+    {
+      "id": 106,
+      "head_sha": "00000006aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "name": "Checks",
+      "event": "push",
+      "conclusion": "failure",
+      "run_attempt": 1
+    },
+    {
+      "id": 206,
+      "head_sha": "00000006aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "name": "Publish",
+      "event": "push",
+      "conclusion": "success",
+      "run_attempt": 1
+    },
+    {
+      "id": 107,
+      "head_sha": "00000007aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "name": "Build",
+      "event": "push",
+      "conclusion": "failure",
+      "run_attempt": 1
+    },
+    {
+      "id": 207,
+      "head_sha": "00000007aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "name": "Publish",
+      "event": "push",
+      "conclusion": "success",
+      "run_attempt": 1
+    },
+    {
+      "id": 108,
+      "head_sha": "00000008aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "name": "Build",
+      "event": "push",
+      "conclusion": "failure",
+      "run_attempt": 1
+    },
+    {
+      "id": 109,
+      "head_sha": "00000009aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "name": "Build",
+      "event": "push",
+      "conclusion": "failure",
+      "run_attempt": 2
+    },
+    {
+      "id": 209,
+      "head_sha": "00000009aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "name": "Publish",
+      "event": "push",
+      "conclusion": "success",
+      "run_attempt": 1
+    },
+    {
+      "id": 110,
+      "head_sha": "0000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "name": "Checks",
+      "event": "push",
+      "conclusion": "failure",
+      "run_attempt": 1
+    },
+    {
+      "id": 210,
+      "head_sha": "0000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "name": "Publish",
+      "event": "push",
+      "conclusion": "success",
+      "run_attempt": 1
+    },
+    {
+      "id": 111,
+      "head_sha": "0000000baaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "name": "Build",
+      "event": "push",
+      "conclusion": "failure",
+      "run_attempt": 1
+    },
+    {
+      "id": 211,
+      "head_sha": "0000000baaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "name": "Publish",
+      "event": "push",
+      "conclusion": "success",
+      "run_attempt": 1
+    },
+    {
+      "id": 112,
+      "head_sha": "0000000caaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "name": "Verify",
+      "event": "push",
+      "conclusion": "failure",
+      "run_attempt": 1
+    },
+    {
+      "id": 212,
+      "head_sha": "0000000caaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "name": "Publish",
+      "event": "push",
+      "conclusion": "success",
+      "run_attempt": 1
+    }
+  ],
+  "jobs": [
+    {
+      "jobId": 1001,
+      "runId": 101,
+      "attempt": 1,
+      "headSha": "00000001aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "workflowName": "Checks",
+      "jobName": "unit",
+      "event": "push",
+      "classification": "real",
+      "reason": "Failed test step",
+      "failedSteps": [
+        "Run tests"
+      ],
+      "completedAt": "2026-01-14T21:58:00Z"
+    },
+    {
+      "jobId": 1002,
+      "runId": 102,
+      "attempt": 1,
+      "headSha": "00000002aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "workflowName": "Checks",
+      "jobName": "unit",
+      "event": "push",
+      "classification": "real",
+      "reason": "Failed test step",
+      "failedSteps": [
+        "Run tests"
+      ],
+      "completedAt": "2026-01-14T22:58:00Z"
+    },
+    {
+      "jobId": 1003,
+      "runId": 103,
+      "attempt": 1,
+      "headSha": "00000003aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "workflowName": "Checks",
+      "jobName": "unit",
+      "event": "push",
+      "classification": "real",
+      "reason": "Failed test step",
+      "failedSteps": [
+        "Run tests"
+      ],
+      "completedAt": "2026-01-14T23:58:00Z"
+    },
+    {
+      "jobId": 1004,
+      "runId": 104,
+      "attempt": 1,
+      "headSha": "00000004aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "workflowName": "Checks",
+      "jobName": "unit",
+      "event": "push",
+      "classification": "real",
+      "reason": "Failed test step",
+      "failedSteps": [
+        "Run tests"
+      ],
+      "completedAt": "2026-01-15T00:58:00Z"
+    },
+    {
+      "jobId": 1005,
+      "runId": 105,
+      "attempt": 1,
+      "headSha": "00000005aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "workflowName": "Checks",
+      "jobName": "unit",
+      "event": "push",
+      "classification": "real",
+      "reason": "Failed test step",
+      "failedSteps": [
+        "Run tests"
+      ],
+      "completedAt": "2026-01-15T01:58:00Z"
+    },
+    {
+      "jobId": 1006,
+      "runId": 106,
+      "attempt": 1,
+      "headSha": "00000006aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "workflowName": "Checks",
+      "jobName": "unit",
+      "event": "push",
+      "classification": "real",
+      "reason": "Failed test step",
+      "failedSteps": [
+        "Run tests"
+      ],
+      "completedAt": "2026-01-15T02:58:00Z"
+    },
+    {
+      "jobId": 1007,
+      "runId": 107,
+      "attempt": 1,
+      "headSha": "00000007aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "workflowName": "Build",
+      "jobName": "compile",
+      "event": "push",
+      "classification": "real",
+      "reason": "Failed test step",
+      "failedSteps": [
+        "Build"
+      ],
+      "completedAt": "2026-01-15T03:58:00Z"
+    },
+    {
+      "jobId": 1008,
+      "runId": 108,
+      "attempt": 1,
+      "headSha": "00000008aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "workflowName": "Build",
+      "jobName": "compile",
+      "event": "push",
+      "classification": "real",
+      "reason": "Failed test step",
+      "failedSteps": [
+        "Build"
+      ],
+      "completedAt": "2026-01-15T04:58:00Z"
+    },
+    {
+      "jobId": 1009,
+      "runId": 109,
+      "attempt": 1,
+      "headSha": "00000009aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "workflowName": "Build",
+      "jobName": "compile",
+      "event": "push",
+      "classification": "real",
+      "reason": "Failed test step",
+      "failedSteps": [
+        "Build"
+      ],
+      "completedAt": "2026-01-15T05:58:00Z"
+    },
+    {
+      "jobId": 1010,
+      "runId": 109,
+      "attempt": 2,
+      "headSha": "00000009aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "workflowName": "Build",
+      "jobName": "compile",
+      "event": "push",
+      "classification": "real",
+      "reason": "Failed test step",
+      "failedSteps": [
+        "Build"
+      ],
+      "completedAt": "2026-01-15T05:59:00Z"
+    },
+    {
+      "jobId": 1011,
+      "runId": 110,
+      "attempt": 1,
+      "headSha": "0000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "workflowName": "Checks",
+      "jobName": "unit",
+      "event": "push",
+      "classification": "real",
+      "reason": "Failed test step",
+      "failedSteps": [
+        "Collect reports"
+      ],
+      "completedAt": "2026-01-15T06:58:00Z"
+    },
+    {
+      "jobId": 1012,
+      "runId": 111,
+      "attempt": 1,
+      "headSha": "0000000baaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "workflowName": "Build",
+      "jobName": "lint",
+      "event": "push",
+      "classification": "real",
+      "reason": "Failed test step",
+      "failedSteps": [
+        "Build"
+      ],
+      "completedAt": "2026-01-15T07:58:00Z"
+    },
+    {
+      "jobId": 1013,
+      "runId": 112,
+      "attempt": 1,
+      "headSha": "0000000caaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "workflowName": "Verify",
+      "jobName": "unit",
+      "event": "push",
+      "classification": "real",
+      "reason": "Failed test step",
+      "failedSteps": [
+        "Run tests"
+      ],
+      "completedAt": "2026-01-15T08:58:00Z"
+    }
+  ],
+  "expectedPerCommit": [
+    {
+      "request": {
+        "repository": "acme/widgets",
+        "ref": "sha:00000001aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "detail": "failures"
+      },
+      "runs": [
+        101,
+        201
+      ],
+      "failures": [
+        {
+          "job": "job:1001",
+          "run": "run:101:1"
+        }
+      ]
+    },
+    {
+      "request": {
+        "repository": "acme/widgets",
+        "ref": "sha:00000002aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "detail": "failures"
+      },
+      "runs": [
+        102,
+        202
+      ],
+      "failures": [
+        {
+          "job": "job:1002",
+          "run": "run:102:1"
+        }
+      ]
+    },
+    {
+      "request": {
+        "repository": "acme/widgets",
+        "ref": "sha:00000003aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "detail": "failures"
+      },
+      "runs": [
+        103,
+        203
+      ],
+      "failures": [
+        {
+          "job": "job:1003",
+          "run": "run:103:1"
+        }
+      ]
+    },
+    {
+      "request": {
+        "repository": "acme/widgets",
+        "ref": "sha:00000004aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "detail": "failures"
+      },
+      "runs": [
+        104
+      ],
+      "failures": [
+        {
+          "job": "job:1004",
+          "run": "run:104:1"
+        }
+      ]
+    },
+    {
+      "request": {
+        "repository": "acme/widgets",
+        "ref": "sha:00000005aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "detail": "failures"
+      },
+      "runs": [
+        105,
+        205
+      ],
+      "failures": [
+        {
+          "job": "job:1005",
+          "run": "run:105:1"
+        }
+      ]
+    },
+    {
+      "request": {
+        "repository": "acme/widgets",
+        "ref": "sha:00000006aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "detail": "failures"
+      },
+      "runs": [
+        106,
+        206
+      ],
+      "failures": [
+        {
+          "job": "job:1006",
+          "run": "run:106:1"
+        }
+      ]
+    },
+    {
+      "request": {
+        "repository": "acme/widgets",
+        "ref": "sha:00000007aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "detail": "failures"
+      },
+      "runs": [
+        107,
+        207
+      ],
+      "failures": [
+        {
+          "job": "job:1007",
+          "run": "run:107:1"
+        }
+      ]
+    },
+    {
+      "request": {
+        "repository": "acme/widgets",
+        "ref": "sha:00000008aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "detail": "failures"
+      },
+      "runs": [
+        108
+      ],
+      "failures": [
+        {
+          "job": "job:1008",
+          "run": "run:108:1"
+        }
+      ]
+    },
+    {
+      "request": {
+        "repository": "acme/widgets",
+        "ref": "sha:00000009aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "detail": "failures"
+      },
+      "runs": [
+        109,
+        209
+      ],
+      "failures": [
+        {
+          "job": "job:1009",
+          "run": "run:109:1"
+        },
+        {
+          "job": "job:1010",
+          "run": "run:109:2"
+        }
+      ]
+    },
+    {
+      "request": {
+        "repository": "acme/widgets",
+        "ref": "sha:0000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "detail": "failures"
+      },
+      "runs": [
+        110,
+        210
+      ],
+      "failures": [
+        {
+          "job": "job:1011",
+          "run": "run:110:1"
+        }
+      ]
+    },
+    {
+      "request": {
+        "repository": "acme/widgets",
+        "ref": "sha:0000000baaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "detail": "failures"
+      },
+      "runs": [
+        111,
+        211
+      ],
+      "failures": [
+        {
+          "job": "job:1012",
+          "run": "run:111:1"
+        }
+      ]
+    },
+    {
+      "request": {
+        "repository": "acme/widgets",
+        "ref": "sha:0000000caaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "detail": "failures"
+      },
+      "runs": [
+        112,
+        212
+      ],
+      "failures": [
+        {
+          "job": "job:1013",
+          "run": "run:112:1"
+        }
+      ]
+    }
+  ],
+  "extraCases": [
+    "sha:0000000 matches several commits. Keep the ambiguity error.",
+    "For run 109 add a successful third attempt. Keep the earlier failed attempts separate from its latest success.",
+    "Check absent jobs with incomplete coverage and a commit with only green runs."
+  ]
+}

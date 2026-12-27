@@ -24,6 +24,8 @@ export type InspectInput = Omit<ProblemContextInput, "compact" | "refs" | "notes
   cachedTests: (run: { id: number; attempt: number }) => string[] | null;
   /** First failure message per failed test name of an attempt (sanitized; cache only). */
   cachedMessages?: (run: { id: number; attempt: number }) => Record<string, string> | null;
+  /** sha: refs only: list every run and non-success job from `offset`, with what the data behind them covers. */
+  detail?: { offset: number; historyState: string | undefined; historyAgeSeconds: number | null | undefined; backfill: { remaining: number; failed: number } | null };
 };
 
 const FIRST = Number.MAX_SAFE_INTEGER;
@@ -43,6 +45,8 @@ const testFacts = (input: InspectInput, run: { id: number; attempt: number }, re
 const isOwn = (c: ClassifiedJob) => !["collateral_cancel", "superseded", "manual_cancel"].includes(c.class);
 const minutes = (ms: number) => `${Math.round(ms / 60_000)} min`;
 const seconds = (ms: number) => `${Math.round(ms / 1000)}s`;
+const classFields = (found: ClassifiedJob | undefined) => found ? { class: found.class, reason: found.reason } : {};
+const stepNames = (job: JobRecord) => job.failedSteps.slice(0, 5).map((step) => clip(step, 80));
 const jobRow = ({ job, class: cls, flakeLabel }: ClassifiedJob) => ({ ref: jobRef(job.jobId), name: clip(job.jobName, 80), class: cls, ...(flakeLabel ? { label: clip(flakeLabel, 60) } : {}) });
 const rows = <T>(list: T[], max = ROWS) => ({ rows: list.slice(0, max), ...(list.length > max ? { more: list.length - max } : {}) });
 const counts = (classes: string[]) => Object.fromEntries([...new Set(classes)].map((cls) => [cls, classes.filter((item) => item === cls).length]));
@@ -58,6 +62,13 @@ function runTable(input: InspectInput) {
     else table.set(job.runId, { id: job.runId, workflow: job.workflowName, event: job.event, branch: job.headBranch, sha: job.headSha, prs: job.pullRequests, conclusion: null, at: Date.parse(job.createdAt) || 0, attempt: job.attempt });
   }
   return table;
+}
+/** The result of one attempt: the stored run result counts only for the attempt it was stored for. The jobs of other attempts can prove a failure but not a success: a failed job carried over from an earlier attempt is not among them. */
+function attemptConclusion(runId: number, attempt: number, input: InspectInput): string {
+  const stored = input.runs?.find((item) => item.id === runId);
+  const jobs = input.reruns.find((item) => item.runId === runId)?.outcomes[attempt - 1];
+  const own = (stored && (stored.run_attempt ?? 1) === attempt ? stored.conclusion : null) ?? (jobs === "success" ? null : jobs);
+  return own ?? ((input.liveJobs ?? []).some((job) => job.runId === runId && job.attempt === attempt && job.status !== "completed") ? "running" : "unknown");
 }
 const runPr = (run: RunRow) => run.event === "merge_group" ? queuePullRequest(run.branch) : null;
 const runLine = (run: RunRow, reruns: InspectInput["reruns"]) => ({ ref: runRef(run.id), workflow: clip(run.workflow, 60), event: run.event, conclusion: run.conclusion ?? reruns.find((item) => item.runId === run.id)?.finalConclusion ?? "unknown" });
@@ -90,7 +101,7 @@ function inspectProblem(id: string, input: InspectInput): Inspection {
   const like = problem ?? (signal ? asProblem(signal) : undefined);
   if (!like) throw new Error(`"${id.slice(0, 80)}" is not an open problem or a recent signal (it may have resolved). List them with ci_dashboard_metrics view=problems or view=signals.`);
   const refs = relatedRefs(like, input);
-  const sections = fitSections(problemContext(like, { ...input, refs: undefined, compact: { maxLines: 5 } }), SECTION_BUDGET, 200);
+  const sections = fitSections(problemContext(like, { ...input, refs: undefined, compact: { maxLines: 5 } }), SECTION_BUDGET, id.startsWith("slow_ci:") ? 600 : 200);
   const handled = problem?.handled ?? null, open = problem !== undefined || signal?.open === true;
   return {
     ref: id, kind: "problem", summary: `${like.title} (${like.severity}${open ? "" : ", resolved"}${handled ? `, ${handled.state}` : ""})`,
@@ -105,8 +116,7 @@ function inspectRun(ref: string, runId: number, attempt: number | undefined, inp
   if (!run) throw new Error(`Run ${runId} is not known to CI Dashboard (no stored history, jobs or live data).`);
   const latest = Math.max(run.attempt, rerun?.attempts ?? 1), shown = attempt ?? latest;
   const failed = input.classified.filter((c) => c.job.runId === runId && c.job.attempt === shown).sort((a, b) => timeOf(b.job) - timeOf(a.job));
-  const live = (input.liveJobs ?? []).filter((job) => job.runId === runId && job.status !== "completed");
-  const conclusion = run.conclusion ?? rerun?.finalConclusion ?? (live.length ? "running" : "unknown"), pr = runPr(run);
+  const conclusion = attemptConclusion(runId, shown, input), pr = runPr(run);
   const jobs = rows(failed.map(jobRow), LIST);
   const related: { ref: string; at: number }[] = [{ ref: shaRef(run.sha), at: FIRST - 1 }];
   if (run.event === "merge_group" && failed.length) related.push({ ref: queueRef(runId, shown), at: FIRST });
@@ -135,9 +145,9 @@ function inspectJob(ref: string, jobId: number, input: InspectInput): Inspection
   return {
     ref, kind: "job", summary: `${job.jobName} · ${found ? `${found.class} (${found.reason})` : `${job.status}${job.conclusion ? ` / ${job.conclusion}` : ""}, not classified`} · run ${job.runId} attempt ${job.attempt}`,
     facts: { name: job.jobName, workflow: job.workflowName, event: job.event, branch: job.headBranch, sha: sha7(job.headSha), pullRequests: job.pullRequests, ...(pr === null ? {} : { queuePullRequest: pr }),
-      status: job.status, conclusion: job.conclusion, ...(found ? { class: found.class, reason: found.reason } : {}), ...(found?.flakeLabel ? { label: clip(found.flakeLabel, 60) } : {}),
+      status: job.status, conclusion: job.conclusion, ...classFields(found), ...(found?.flakeLabel ? { label: clip(found.flakeLabel, 60) } : {}),
       ...(job.inheritedFrom ? { inheritedFrom: job.inheritedFrom } : {}),
-      failedSteps: job.failedSteps.slice(0, 5).map((step) => clip(step, 80)), runner: job.runnerName, pool: job.pool, startedAt: job.startedAt, completedAt: job.completedAt, ...(duration === null ? {} : { duration: seconds(duration) }),
+      failedSteps: stepNames(job), runner: job.runnerName, pool: job.pool, startedAt: job.startedAt, completedAt: job.completedAt, ...(duration === null ? {} : { duration: seconds(duration) }),
       ...testFacts(input, { id: job.runId, attempt: job.attempt }, found?.class === "real"),
       url: `https://github.com/${input.repository}/actions/runs/${job.runId}/job/${job.jobId}` },
     related: cap(related),
@@ -199,6 +209,7 @@ function inspectSha(ref: string, prefix: string, input: InspectInput): Inspectio
   if (!shas.length) throw new Error(`No stored run or job has a head commit starting with ${prefix}.`);
   if (shas.length > 1) throw new Error(`Ref sha:${prefix} is ambiguous: ${shas.slice(0, 5).map((sha) => sha.slice(0, 12)).join(", ")}${shas.length > 5 ? ", …" : ""}. Use a longer prefix.`);
   const sha = shas[0]!, runs = [...table.values()].filter((run) => run.sha === sha).sort((a, b) => b.id - a.id), jobs = input.classified.filter((c) => c.job.headSha === sha);
+  if (input.detail) return inspectShaDetail(ref, sha, runs, jobs, input, input.detail);
   const losses = jobs.filter((c) => c.class === "runner_loss").length, list = rows(runs.map((run) => runLine(run, input.reruns)));
   const related: { ref: string; at: number }[] = jobs.map((c) => ({ ref: jobRef(c.job.jobId), at: timeOf(c.job) }));
   for (const run of runs) { for (const number of run.prs) related.push({ ref: prRef(number), at: FIRST }); const pr = runPr(run); if (pr !== null) related.push({ ref: prRef(pr), at: FIRST }); }
@@ -208,6 +219,38 @@ function inspectSha(ref: string, prefix: string, input: InspectInput): Inspectio
     facts: { sha: sha.slice(0, 12), runs: list.rows, ...(list.more ? { moreRuns: list.more } : {}), nonSuccessJobs: jobs.length, byClass: counts(jobs.map((c) => c.class)), runnerLosses: losses },
     related: cap(related),
   };
+}
+
+const FAILED_RUN = new Set(["failure", "timed_out", "startup_failure"]);
+const DETAIL_BUDGET = 6000;
+/** Every run of a commit with its latest result, then every non-success job with the attempt it failed in: one stable sequence, paged by size. */
+function inspectShaDetail(ref: string, sha: string, runs: RunRow[], jobs: ClassifiedJob[], input: InspectInput, detail: NonNullable<InspectInput["detail"]>): Inspection {
+  const runItems = runs.map((run) => {
+    const conclusion = attemptConclusion(run.id, run.attempt, input);
+    const failed = FAILED_RUN.has(conclusion), unstored = failed && !jobs.some((c) => c.job.runId === run.id && c.job.attempt === run.attempt);
+    return { failed, row: { ref: runRef(run.id), workflow: clip(run.workflow, 60), event: run.event, attempt: run.attempt, conclusion, ...(unstored ? { jobs: "none stored" } : {}) } };
+  }).sort((a, b) => Number(b.failed) - Number(a.failed)).map((item) => item.row);
+  const jobItems = [...jobs].sort((a, b) => timeOf(b.job) - timeOf(a.job) || b.job.jobId - a.job.jobId)
+    .map((c) => ({ ref: jobRef(c.job.jobId), run: runRef(c.job.runId, c.job.attempt), name: clip(c.job.jobName, 80), ...classFields(c), failedSteps: stepNames(c.job) }));
+  const related: { ref: string; at: number }[] = [];
+  for (const run of runs) { for (const number of run.prs) related.push({ ref: prRef(number), at: FIRST }); const pr = runPr(run); if (pr !== null) related.push({ ref: prRef(pr), at: FIRST }); }
+  for (const problem of input.problems) if (problem.where.headSha === sha) related.push({ ref: problem.id, at: FIRST });
+  const total = runItems.length + jobItems.length, from = Math.min(detail.offset, total);
+  const page = (to: number): Inspection => {
+    const shownRuns = runItems.slice(from, to), shownJobs = jobItems.slice(Math.max(0, from - runItems.length), Math.max(0, to - runItems.length));
+    const moreRuns = Math.max(0, runItems.length - to), moreFailures = jobItems.length - Math.max(0, to - runItems.length);
+    return {
+      ref, kind: "sha", summary: `Commit ${sha7(sha)}: ${runItems.length} run(s), ${jobItems.length} non-success job(s)${input.analysisAt === null ? " · jobs are not classified yet" : ""}`,
+      facts: { sha: sha.slice(0, 12), ...(from ? { offset: from } : {}), runs: shownRuns, ...(moreRuns ? { moreRuns } : {}), failures: shownJobs, ...(moreFailures ? { moreFailures } : {}),
+        data: { analysisAt: input.analysisAt === null ? null : new Date(input.analysisAt).toISOString(), polledAt: input.polledAt, coveredSince: input.coverage, backfill: detail.backfill ?? "unknown",
+          historyState: detail.historyState ?? "none", ...(detail.historyAgeSeconds === null || detail.historyAgeSeconds === undefined ? {} : { historyAgeSeconds: detail.historyAgeSeconds }) } },
+      related: cap(related), ...(to < total ? { next: [`ci_dashboard_metrics repository=${input.repository} ref=sha:${sha} detail=failures offset=${to}`] } : {}),
+    };
+  };
+  // At least one item per page, so following `next` always ends.
+  let to = Math.min(total, from + 1);
+  while (to < total && Buffer.byteLength(JSON.stringify(page(to + 1))) <= DETAIL_BUDGET) to++;
+  return page(to);
 }
 
 /** Resolves one ref from the data already in memory and the local store; unknown refs throw an error that lists the accepted forms. */

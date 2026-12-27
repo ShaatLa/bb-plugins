@@ -408,10 +408,12 @@ export function subscriptionNotice(repositories: string[], enabled: Record<Obser
 
 type SlowTimingEvidence = { metric: TimingMetric; value: number; minutes: number; previous: number | null; currentCount: number; previousCount: number; evidence: ReturnType<typeof import("./ci-timing-limit").timingEvidence> };
 /** Shared local comparison for observer notices and investigation prompts. */
+// The three increases and both coverage counts share one line that a ref read cuts at 600 characters: only an over-long name loses its middle, so a matrix suffix stays.
+const jobLabel = (name: string) => name.length > 120 ? `${name.slice(0, 59)}…${name.slice(-60)}` : name;
 export function slowTimingEvidence(input: SlowTimingEvidence) {
   const { metric, value, minutes, previous, currentCount, previousCount, evidence } = input;
   const fmt = (ms: number | null) => ms === null ? "unavailable" : `${(ms / 60_000).toFixed(1)} min`;
-  const growth = evidence.growth.length ? evidence.growth.map((item) => `${item.name}: ${fmt(item.before)} → ${fmt(item.after)}`).join("; ") : "unavailable (no comparable job growth)";
+  const growth = evidence.growth.length ? evidence.growth.map((item) => `${jobLabel(item.name)}: ${fmt(item.before)} → ${fmt(item.after)}`).join("; ") : "unavailable (no comparable job growth)";
   return [`${timingMetricLabel(metric)}: ${fmt(value)}; limit ${minutes} min; one week ago: ${fmt(previous)}${previousCount < 20 ? " (insufficient history)" : ""}.`,
     `Largest job increases: ${growth}. Job coverage: ${evidence.currentCoverage}/${currentCount} current runs, ${evidence.previousCoverage}/${previousCount} previous runs${evidence.currentCoverage < currentCount || evidence.previousCoverage < previousCount ? " (partial)" : ""}.`,
     `Median runner wait: ${fmt(evidence.currentWait)} current; ${fmt(evidence.previousWait)} previous.`];
