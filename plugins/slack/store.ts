@@ -16,7 +16,10 @@ export type Row = {
   alert: number;
   result: string | null;
   reply: string | null;
+  talk: string | null;
 };
+/** What a separate session and the project manager said about one message. None of it is posted. */
+export type Talk = { asks: { question: string; answer?: string }[]; reason?: string };
 export type Job = {
   id: string;
   link: string;
@@ -59,6 +62,8 @@ export type Delivery = {
   job: string | null;
   tried: number;
 };
+// A continuation line is indented, so that no text can start a line of its own in a thread.
+const indent = (text: string) => text.replace(/\r\n|[\n\r\u2028\u2029]/g, "\n  ");
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
 export class Store {
@@ -108,6 +113,7 @@ export class Store {
       ALTER TABLE inbox ADD COLUMN alert INTEGER NOT NULL DEFAULT 0;
       ALTER TABLE outbox ADD COLUMN tried INTEGER NOT NULL DEFAULT 0;
     `,
+      "ALTER TABLE inbox ADD COLUMN talk TEXT",
     ]);
   }
   run(sql: string, ...args: unknown[]) {
@@ -221,6 +227,47 @@ export class Store {
       .map((r) => r.user + ": " + r.text)
       .join("\n")
       .slice(-8000);
+  }
+  /**
+   * A discussion as an answerer reads it for one message: what people wrote and the bot's delivered answers.
+   * Without `split`, `discussion` is what people wrote before the message with every answer to that. With it,
+   * `discussion` is what appeared in the thread before the message and `later` what appeared after it.
+   */
+  discussion(row: Row, split: boolean) {
+    // `at` is when a line appeared in Slack, `asked` the time of the message it is or answers. Both in ms.
+    const lines = this.all<{ author: string; text: string; at: number; asked: number }>(
+      `SELECT user AS author,text,ts*1000 AS at,ts*1000 AS asked FROM inbox WHERE link=? AND root=?
+       UNION ALL
+       SELECT 'bot (this integration)',i.reply,j.posted,i.ts*1000 FROM jobs j
+       JOIN inbox i ON i.id=coalesce(j.source,j.id)
+       WHERE j.link=? AND j.root=? AND j.state='answered' AND i.reply IS NOT NULL
+       ORDER BY at`,
+      row.link,
+      row.root,
+      row.link,
+      row.root,
+    );
+    const at = Number(row.ts) * 1000;
+    const shown = (include: (line: (typeof lines)[number]) => boolean) => {
+      const text = lines
+        .filter(include)
+        .slice(-8)
+        .map((line) => line.author + ": " + indent(line.text))
+        .join("\n");
+      // A cut must not leave the rest of a line looking like the start of one.
+      return text.length > 8000 ? "…" + text.slice(-7999) : text;
+    };
+    return {
+      discussion: shown((line) => (split ? line.at : line.asked) < at),
+      later: split ? shown((line) => line.at > at) : "",
+    };
+  }
+  talk(id: string): Talk {
+    const talk = this.row(id)?.talk;
+    return talk ? (JSON.parse(talk) as Talk) : { asks: [] };
+  }
+  setTalk(id: string, talk: Talk) {
+    this.run("UPDATE inbox SET talk=? WHERE id=?", JSON.stringify(talk), id);
   }
   card(link: string, root: string) {
     return this.one<Card>("SELECT * FROM cards WHERE link=? AND root=?", link, root);
