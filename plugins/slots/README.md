@@ -949,7 +949,7 @@ Manual refresh waits up to 20 seconds for the machine's probe lock and reports `
 
 
 
-The refresh uses a current proof when available, otherwise a cached proof or recorded groups. Unconfirmed group members are counted separately. Unregistered processes, processes without a recorded group, and deleted registrations are not visible; the Slots operator can inspect the evidence.
+One request to a machine covers up to eight registrations (one process table and one read of the proof files); when the machine cannot answer it whole, for example over the row limit, the same registrations are asked one at a time. The refresh uses a current proof when available, otherwise a cached proof or recorded groups. Unconfirmed group members are counted separately. Unregistered processes, processes without a recorded group, and deleted registrations are not visible; the Slots operator can inspect the evidence.
 
 `slots-run` asks Slots for a one-time registration id for its use (`bb slots run register --use <id>`). A run on another
 machine names that machine (`--host`), and Slots accepts it only if it is the machine of the use's lease and a host Slots

@@ -128,6 +128,17 @@ describe("process table", () => {
   });
 });
 
+describe("several runs in one request", () => {
+  it("caps the working directories per run asked about, not per request", async () => {
+    const rows: R[] = Array.from({ length: 70 }, (_, i): R => [100 + i, i ? 100 : 50, 100, L(10)]);
+    const lsof = rows.map(r => `p${r[0]}\nfcwd\nn/work`).join("\n");
+    const h = await host([...base.filter(r => r[2] !== 100), ...rows], [{}], "darwin", lsof);
+    const known = async (regIds: string[]) => (await snapshot(h.deps, ask({ regIds }))).rows.filter(r => r.cwd).length;
+    expect(await known([REG])).toBe(64);
+    expect(await known([REG, OTHER])).toBe(70);
+  });
+});
+
 describe("read only", () => {
   it("leaves every file of the proof directory in place, even an old one, and ignores it", async () => {
     const h = await host(base, [{}, { regId: OTHER, createdAt: NOW - 9 * 86_400_000 }]);

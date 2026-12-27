@@ -81,6 +81,12 @@ export interface ManagerDeps {
 const ALPHABET = "abcdefghijklmnopqrstuvwxyz0123456789";
 const token = (n: number) => Array.from({ length: n }, () => ALPHABET[randomInt(36)]).join("");
 const PROBE_DEADLINE_MS = 8000, CONCURRENCY = 3;
+/** The host contract's limits for one snapshot request. */
+const ASK_REG_IDS = 8, ASK_PEERS = 56, ASK_PGIDS = 64;
+/** How long before the probe cutoff a refresh prepares its publish-timeout answer; only from then on is it rebuilt after every check. */
+const FALLBACK_LEAD_MS = 1000;
+const askedPgids = (entry: RunEntry) => entry.groups.map(g => g.pgid).slice(0, ASK_PGIDS);
+const chunks = <T>(list: T[], size: number) => Array.from({ length: Math.ceil(list.length / size) }, (_, i) => list.slice(i * size, (i + 1) * size));
 
 function within<T>(run: (signal: AbortSignal) => Promise<T>, ms: number, parent?: AbortSignal): Promise<T> {
   const controller = new AbortController();
@@ -223,30 +229,34 @@ export function createOrphanManager(deps: ManagerDeps) {
     refreshFallbacks.get(e.hostId)?.(); await audit(e, "bind", "bound"); await save(); return { bound: true };
   }
 
-  /** Moves one registration along the accounting: an ended use starts its first check one minute later; an ETA reached while it runs is a probe-only signal. */
-  function advance(e: RunEntry, now: number, state: State) {
-    if (e.phase !== "issued" && e.phase !== "bound") return;
+  /** Moves one registration along the accounting: an ended use starts its first check one minute later; an ETA reached while it runs is a probe-only signal. Says whether the entry changed. */
+  function advance(e: RunEntry, now: number, state: State): boolean {
+    if (e.phase !== "issued" && e.phase !== "bound") return false;
     if (e.endedAt !== undefined) {
       // The use ended while its lease was still held: the lease's own end is the later one, and the minute counts from it.
-      if (e.leaseHeld && !useActive(e, state)) {
-        e.leaseHeld = false; e.quietUntil = now + 60_000; e.nextCheckAt = Math.max(e.nextCheckAt ?? 0, e.quietUntil); e.reason = "lease-ended";
-      }
-      return;
+      if (!e.leaseHeld || useActive(e, state)) return false;
+      e.leaseHeld = false; e.quietUntil = now + 60_000; e.nextCheckAt = Math.max(e.nextCheckAt ?? 0, e.quietUntil); e.reason = "lease-ended";
+      return true;
     }
     if (useLive(e, state)) {
+      let changed = false;
       const use = state.leases.flatMap(l => l.uses ?? []).find(u => u.id === e.useId);
-      if (use) e.useExpiresAt = use.expiresAt;
-      if (!e.etaChecked && e.etaAt !== undefined && now >= e.etaAt) { e.etaChecked = true; e.nextCheckAt = e.etaAt + 60_000; e.reason = "eta"; }
-    } else {
-      e.endedAt = now; e.endReason = e.useExpiresAt !== undefined && now >= e.useExpiresAt ? "expiry" : "release";
-      e.leaseHeld = useActive(e, state);
-      e.nextCheckAt = now + 60_000; e.quietUntil = now + 60_000; e.reason = "ended";
+      if (use && e.useExpiresAt !== use.expiresAt) { e.useExpiresAt = use.expiresAt; changed = true; }
+      if (!e.etaChecked && e.etaAt !== undefined && now >= e.etaAt) { e.etaChecked = true; e.nextCheckAt = e.etaAt + 60_000; e.reason = "eta"; changed = true; }
+      return changed;
     }
+    e.endedAt = now; e.endReason = e.useExpiresAt !== undefined && now >= e.useExpiresAt ? "expiry" : "release";
+    e.leaseHeld = useActive(e, state);
+    e.nextCheckAt = now + 60_000; e.quietUntil = now + 60_000; e.reason = "ended";
+    return true;
   }
   async function sync() {
     if (!enabled()) return;
     const now = deps.now(), state = deps.state();
-    for (const e of registry.entries) advance(e, now, state);
+    let changed = false;
+    for (const e of registry.entries) if (advance(e, now, state)) changed = true;
+    // An unchanged registry costs no serialization and no copy. Every other writer saves what it changed itself.
+    if (!changed) return;
     for (const update of refreshFallbacks.values()) update();
     await save();
   }
@@ -471,7 +481,7 @@ export function createOrphanManager(deps: ManagerDeps) {
           const goodStamp = { at: stamp.t1, probeMs: stamp.probeMs, clock: stamp.clock };
           savedStamp = goodStamp;
           refreshOrder = stamp.order;
-          good = true; updateFallback();
+          good = true; prepareLate();
         } catch (error) {
           const code = (error as { code?: string }).code;
           reason = code === "unknown_method" ? "old-host" : code === "timeout" ? "probe-timeout" : error instanceof Error ? error.message : "probe-failed";
@@ -479,52 +489,80 @@ export function createOrphanManager(deps: ManagerDeps) {
         }
         if (monotonic() >= probeDeadline) return;
         const attempted = new Set<string>();
+        const fail = (regId: string, error: unknown) => {
+          if (!open) return;
+          unchecked.add(regId); uncheckedReasons[regId] = (error as { code?: string }).code === "timeout" ? "probe-timeout" : error instanceof Error ? error.message : "probe-failed";
+          prepareLate();
+        };
+        /** One row against the snapshot its request returned; `peers` are the live registrations as they were when it was sent. */
+        const judge = async (entry: RunEntry, snap: ProcSnapshot, peers: RunEntry[]) => {
+          try {
+            const proofState = snap.proofStates?.find(p => p.regId === entry.regId)?.state;
+            if (!proofState) throw new Error("proof-state-missing");
+            const current = proofState === "ok" ? snap.proofs.find(p => p.regId === entry.regId) : undefined;
+            let evaluation = current ? evaluate({ ...entry, proof: current }, snap, peers).evaluation : undefined;
+            const currentInvalid = evaluation?.kind === "unknown" && ["proof-mismatch", "leader-outside-window"].includes(evaluation.reason);
+            const proofRejected = currentInvalid && evaluation?.kind === "unknown" ? evaluation.reason : undefined;
+            const useCached = (!current || currentInvalid) && !!entry.proof;
+            if (!evaluation || currentInvalid) evaluation = evaluate(entry, { ...snap, proofs: snap.proofs.filter(proof => proof.regId !== entry.regId) }, peers).evaluation;
+            const cachedProofUsed = useCached && evaluation.kind !== "unknown";
+            const evidenceReason = cachedProofUsed ? "cached-proof" : undefined;
+            let confirmedGroupsOnly: number | undefined, unconfirmedGroupsOnly: number | undefined;
+            if (entry.groups.length && evaluation.kind === "unknown" && (!entry.proof || ["proof-mismatch", "leader-outside-window"].includes(evaluation.reason))) {
+              confirmedGroupsOnly = 0; unconfirmedGroupsOnly = 0;
+              const groups = entry.groups.flatMap(g => {
+                const members = snap.rows.filter(r => r.pgid === g.pgid);
+                const confirmed = members.filter(r => (r.pid === g.pgid && g.leaderStart === r.start) || g.members.some(m => m.pid === r.pid && m.start === r.start));
+                const unconfirmed = members.filter(r => !confirmed.includes(r));
+                confirmedGroupsOnly! += confirmed.length;
+                unconfirmedGroupsOnly! += unconfirmed.length;
+                return members.length ? [{ pgid: g.pgid, origin: g.origin, members, ...(unconfirmed.length ? { conflict: "unconfirmed-member" } : {}) }] : [];
+              });
+              evaluation = groups.length ? { kind: "present", groups, launcherGone: true } : { kind: "gone" };
+            }
+            const active = useActive(entry, deps.state());
+            let status: ThreadStatus = "unknown";
+            if (evaluation.kind === "present" && !active) { checkBudget(); const thread = await within(() => deps.lookup(entry.threadId), Math.min(10_000, probeDeadline - monotonic()), controller.signal); checkBudget(); status = !thread ? "unknown" : thread.deletedAt ? "deleted" : thread.archivedAt ? "archived" : "live"; }
+            checkBudget();
+            const plan = decide(entry, evaluation, { threadStatus: status, useActive: active, now: deps.now() });
+            checkBudget();
+            observations.set(entry.regId, { regId: entry.regId, proofState, ...(proofRejected ? { proofRejected } : {}), threadId: entry.threadId, useId: entry.useId, leaseId: entry.leaseId, entry, at: deps.now(), state: evaluation.kind, ...(evaluation.kind === "unknown" ? { reason: evaluation.reason } : evidenceReason ? { reason: evidenceReason, evidence: "cached-proof" as const } : {}), groups: evaluation.kind === "present" ? evaluation.groups.filter(g => !g.conflict).length : 0, members: evaluation.kind === "present" ? confirmedGroupsOnly ?? evaluation.groups.filter(g => !g.conflict).reduce((n, g) => n + g.members.length, 0) : 0, groupViews: evaluation.kind === "present" ? evaluation.groups : [], unconfirmed: evaluation.kind === "present" ? unconfirmedGroupsOnly ?? evaluation.groups.filter(g => g.conflict === "unconfirmed-member").reduce((n, g) => n + g.members.length, 0) : 0, verdict: plan.verdict, verdictReason: plan.reason, launcherGone: evaluation.kind === "present" && evaluation.launcherGone });
+              prepareLate();
+          } catch (error) { fail(entry.regId, error); }
+        };
+        /** One host request for up to eight registrations: one process table and one read of the proofs for all of them. */
+        const checkRows = async (rows: RunEntry[]): Promise<void> => {
+          const entries: RunEntry[] = [];
+          for (const original of rows) {
+            const current = registry.entries.find(e => e.regId === original.regId);
+            attempted.add(original.regId);
+            if (!current || !relevant(current, hostId)) { unchecked.add(original.regId); uncheckedReasons[original.regId] = "registration-changed"; continue; }
+            entries.push(structuredClone(current));
+          }
+          if (!entries.length) return;
+          let peers: RunEntry[], snap: ProcSnapshot;
+          try {
+            // Only live peers can contest a group, so finished runs are never copied here.
+            peers = structuredClone(registry.entries.filter(e => e.hostId === hostId && (e.phase === "issued" || e.phase === "bound")));
+            const regIds = entries.map(e => e.regId), pgids = [...new Set(entries.flatMap(askedPgids))];
+            if (pgids.length > ASK_PGIDS) throw new Error("too-many-groups");
+            ({ snap } = await probe({ regIds, peerRegIds: peers.filter(e => !e.proof && !regIds.includes(e.regId)).slice(0, ASK_PEERS).map(e => e.regId), pgids, launcherPids: entries.flatMap(e => e.proof ? [e.proof.launcherPid] : []) }));
+          } catch (error) {
+            // A shared request that the host cannot answer whole (too many rows or groups) is asked again one run at a time.
+            if (entries.length > 1 && (error as { code?: string }).code !== "timeout") {
+              for (const group of chunks(entries, CONCURRENCY)) await Promise.all(group.map(entry => checkRows([entry])));
+            } else for (const entry of entries) fail(entry.regId, error);
+            return;
+          }
+          for (const group of chunks(entries, CONCURRENCY)) await Promise.all(group.map(entry => judge(entry, snap, peers)));
+        };
         for (let pass = 0; pass < 3 && open && !controller.signal.aborted && monotonic() < probeDeadline; pass++) {
           collect();
           const list = remaining().filter(e => !attempted.has(e.regId)).sort((a, b) => b.issuedAt - a.issuedAt);
           if (!list.length) break;
-          for (let i = 0; i < list.length && open && !controller.signal.aborted && monotonic() < probeDeadline; i += CONCURRENCY) {
-            await Promise.all(list.slice(i, i + CONCURRENCY).map(async original => {
-              const current = registry.entries.find(e => e.regId === original.regId);
-              attempted.add(original.regId);
-              if (!current || !relevant(current, hostId)) { unchecked.add(original.regId); uncheckedReasons[original.regId] = "registration-changed"; return; }
-              const entry = structuredClone(current);
-              try {
-                const peers = structuredClone(registry.entries.filter(e => e.hostId === hostId && e.regId !== entry.regId));
-                const { snap } = await probe({ regIds: [entry.regId], peerRegIds: peers.filter(e => !e.proof && (e.phase === "issued" || e.phase === "bound")).slice(0, 56).map(e => e.regId), pgids: entry.groups.map(g => g.pgid).slice(0, 64), launcherPids: entry.proof ? [entry.proof.launcherPid] : [] });
-                const proofState = snap.proofStates?.find(p => p.regId === entry.regId)?.state;
-                if (!proofState) throw new Error("proof-state-missing");
-                const current = proofState === "ok" ? snap.proofs.find(p => p.regId === entry.regId) : undefined;
-                let evaluation = current ? evaluate({ ...entry, proof: current }, snap, peers).evaluation : undefined;
-                const currentInvalid = evaluation?.kind === "unknown" && ["proof-mismatch", "leader-outside-window"].includes(evaluation.reason);
-                const proofRejected = currentInvalid && evaluation?.kind === "unknown" ? evaluation.reason : undefined;
-                const useCached = (!current || currentInvalid) && !!entry.proof;
-                if (!evaluation || currentInvalid) evaluation = evaluate(entry, { ...snap, proofs: snap.proofs.filter(proof => proof.regId !== entry.regId) }, peers).evaluation;
-                const cachedProofUsed = useCached && evaluation.kind !== "unknown";
-                const evidenceReason = cachedProofUsed ? "cached-proof" : undefined;
-                let confirmedGroupsOnly: number | undefined, unconfirmedGroupsOnly: number | undefined;
-                if (entry.groups.length && evaluation.kind === "unknown" && (!entry.proof || ["proof-mismatch", "leader-outside-window"].includes(evaluation.reason))) {
-                  confirmedGroupsOnly = 0; unconfirmedGroupsOnly = 0;
-                  const groups = entry.groups.flatMap(g => {
-                    const members = snap.rows.filter(r => r.pgid === g.pgid);
-                    const confirmed = members.filter(r => (r.pid === g.pgid && g.leaderStart === r.start) || g.members.some(m => m.pid === r.pid && m.start === r.start));
-                    const unconfirmed = members.filter(r => !confirmed.includes(r));
-                    confirmedGroupsOnly! += confirmed.length;
-                    unconfirmedGroupsOnly! += unconfirmed.length;
-                    return members.length ? [{ pgid: g.pgid, origin: g.origin, members, ...(unconfirmed.length ? { conflict: "unconfirmed-member" } : {}) }] : [];
-                  });
-                  evaluation = groups.length ? { kind: "present", groups, launcherGone: true } : { kind: "gone" };
-                }
-                const active = useActive(entry, deps.state());
-                let status: ThreadStatus = "unknown";
-                if (evaluation.kind === "present" && !active) { checkBudget(); const thread = await within(() => deps.lookup(entry.threadId), Math.min(10_000, probeDeadline - monotonic()), controller.signal); checkBudget(); status = !thread ? "unknown" : thread.deletedAt ? "deleted" : thread.archivedAt ? "archived" : "live"; }
-                checkBudget();
-                const plan = decide(entry, evaluation, { threadStatus: status, useActive: active, now: deps.now() });
-                checkBudget();
-                observations.set(entry.regId, { regId: entry.regId, proofState, ...(proofRejected ? { proofRejected } : {}), threadId: entry.threadId, useId: entry.useId, leaseId: entry.leaseId, entry, at: deps.now(), state: evaluation.kind, ...(evaluation.kind === "unknown" ? { reason: evaluation.reason } : evidenceReason ? { reason: evidenceReason, evidence: "cached-proof" as const } : {}), groups: evaluation.kind === "present" ? evaluation.groups.filter(g => !g.conflict).length : 0, members: evaluation.kind === "present" ? confirmedGroupsOnly ?? evaluation.groups.filter(g => !g.conflict).reduce((n, g) => n + g.members.length, 0) : 0, groupViews: evaluation.kind === "present" ? evaluation.groups : [], unconfirmed: evaluation.kind === "present" ? unconfirmedGroupsOnly ?? evaluation.groups.filter(g => g.conflict === "unconfirmed-member").reduce((n, g) => n + g.members.length, 0) : 0, verdict: plan.verdict, verdictReason: plan.reason, launcherGone: evaluation.kind === "present" && evaluation.launcherGone });
-                updateFallback();
-              } catch (error) { if (open) { unchecked.add(entry.regId); uncheckedReasons[entry.regId] = (error as { code?: string }).code === "timeout" ? "probe-timeout" : error instanceof Error ? error.message : "probe-failed"; updateFallback(); } }
-            }));
+          const requests = chunks(list, ASK_REG_IDS);
+          for (let i = 0; i < requests.length && open && !controller.signal.aborted && monotonic() < probeDeadline; i += CONCURRENCY) {
+            await Promise.all(requests.slice(i, i + CONCURRENCY).map(checkRows));
           }
         }
       };
@@ -562,8 +600,10 @@ export function createOrphanManager(deps: ManagerDeps) {
       let timerPublish: ReturnType<typeof setTimeout> | undefined;
       // Keep the prepared answer current as serial writers change the registry before the probe cutoff.
       const updateFallback = () => { if (outcome === "pending" && !controller.signal.aborted && monotonic() < probeDeadline) timeoutResult = prepareTimeout(); };
+      // Preparing it copies the whole history, so checks alone do not: it is built once they are done, or shortly before the cutoff.
+      const prepareLate = () => { if (monotonic() >= probeDeadline - FALLBACK_LEAD_MS) updateFallback(); };
       refreshFallbacks.set(hostId, updateFallback);
-      const timerPrepare = setTimeout(updateFallback, Math.max(0, probeDeadline - monotonic()));
+      const timerPrepare = setTimeout(updateFallback, Math.max(0, probeDeadline - FALLBACK_LEAD_MS - monotonic()));
       await Promise.race([work(), aborted, new Promise<void>(resolve => { timer = setTimeout(resolve, Math.max(0, probeDeadline - monotonic())); })]);
       clearTimeout(timer); open = false;
       updateFallback();

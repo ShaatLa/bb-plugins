@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { orphanLines } from "./cli.js";
 import { decideWindow } from "./window-check.js";
 import type { AuditEvent, State } from "./contract.js";
+import { snapshot, type HostDeps } from "./orphans-host.js";
 import { createOrphanManager, ProbeLock, type HostApi, type ManagerDeps } from "./orphan-manager.js";
 import { BACKOFF_MS, GRACE_MS, PROOF_MISSING_MAX, RUN_MAX, RUN_TTL_MS, nextDelay, type OrphanMode, type ProcRow, type Proof } from "./orphans.js";
 
@@ -36,7 +37,7 @@ function fakeHost() {
 type Status = "live" | "archived" | "deleted" | "missing" | "error";
 async function harness(options: { mode?: OrphanMode; hosts?: string[]; probeLock?: ProbeLock; accounting?: ManagerDeps["accounting"] } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "slots-orphans-")); dirs.push(dir);
-  const t = { now: T0, mode: options.mode ?? "report" as OrphanMode, lookupHold: undefined as Promise<void> | undefined, auditHold: undefined as Promise<void> | undefined, auditHook: undefined as ((event: AuditEvent) => Promise<void>) | undefined, cwdHook: undefined as (() => Promise<{ storage?: string; env?: string }>) | undefined, warnHook: undefined as (() => void) | undefined, mono: undefined as number | undefined };
+  const t = { now: T0, mode: options.mode ?? "report" as OrphanMode, lookupHold: undefined as Promise<void> | undefined, auditHold: undefined as Promise<void> | undefined, auditHook: undefined as ((event: AuditEvent) => Promise<void>) | undefined, cwdHook: undefined as (() => Promise<{ storage?: string; env?: string }>) | undefined, warnHook: undefined as (() => void) | undefined, mono: undefined as number | undefined, published: 0 };
   const status = new Map<string, Status>([["thr_a", "live"], ["thr_b", "live"]]);
   const hosts = new Map<string, ReturnType<typeof fakeHost>>();
   for (const id of options.hosts ?? ["host_a"]) { const h = fakeHost(); h.now = () => t.now; hosts.set(id, h); }
@@ -49,7 +50,7 @@ async function harness(options: { mode?: OrphanMode; hosts?: string[]; probeLock
     lookup: async id => { lookupCalls.push(id); if (t.lookupHold) await t.lookupHold; const s = status.get(id) ?? "missing"; if (s === "error") throw new Error("lookup failed"); return s === "missing" ? null : s === "archived" ? { archivedAt: 1 } : s === "deleted" ? { deletedAt: 1 } : {}; },
     host: { snapshot: (id, input, s) => hosts.get(id)!.api.snapshot(id, input, s) },
     cwdRoots: async () => t.cwdHook ? t.cwdHook() : {},
-    audit: async e => { events.push(e); if (t.auditHook) await t.auditHook(e); if (t.auditHold) await t.auditHold; }, notify: async (threadId, text) => { notices.push({ threadId, text }); }, publish: () => {}, warn: () => { t.warnHook?.(); },
+    audit: async e => { events.push(e); if (t.auditHook) await t.auditHook(e); if (t.auditHold) await t.auditHold; }, notify: async (threadId, text) => { notices.push({ threadId, text }); }, publish: () => { t.published++; }, warn: () => { t.warnHook?.(); },
   });
   const manager = createOrphanManager(deps());
   await manager.load();
@@ -1558,4 +1559,191 @@ describe("on-demand orphan observations", () => {
     expect(result.observations.get(run.regId)).toMatchObject({ state: "gone" });
   });
 
+});
+
+describe("unchanged registry", () => {
+  const saved = async (dir: string) => JSON.parse(await readFile(join(dir, "runs.json"), "utf8")).entries as { regId: string }[];
+  /** Counts serializations of the registry or of any of its entries, wherever they happen. */
+  async function serializations(work: () => Promise<void>) {
+    let count = 0; const original = JSON.stringify;
+    JSON.stringify = ((value: any, ...rest: any[]) => { if (value?.regId || value?.entries) count++; return original(value, ...rest); }) as typeof JSON.stringify;
+    try { await work(); } finally { JSON.stringify = original; }
+    return count;
+  }
+  it("is neither serialized, written nor published by idle cycles, also after a restart", async () => {
+    const h = await harness(); const active = await h.start(), done = await h.start({ pgid: 200, launcher: 60 });
+    await h.end(done); done.host.rows = []; await h.advance(MIN);
+    expect(done.entry().phase).toBe("clean");
+    for (const manager of [h.manager, await h.reload()]) {
+      const published = h.t.published, file = join(h.dir, "runs.json"), written = (await stat(file)).mtimeMs;
+      expect(await serializations(async () => { for (let i = 0; i < 20; i++) await manager.sync(); })).toBe(0);
+      expect(h.t.published).toBe(published); expect((await stat(file)).mtimeMs).toBe(written);
+    }
+    expect(active.entry().phase).toBe("issued");
+  });
+  it("saves a renewal, the ETA, the end of the use and the release of its lease with the same check times", async () => {
+    const h = await harness(); const run = await h.start();
+    const stored = async () => (await saved(h.dir)).find(e => e.regId === run.regId);
+    const renewed = run.lease.uses[0].expiresAt + 30 * MIN; run.lease.uses[0].expiresAt = renewed; await h.manager.sync();
+    expect(await stored()).toMatchObject({ useExpiresAt: renewed, nextCheckAt: null });
+    h.t.now += 10 * MIN; await h.manager.sync();
+    expect(await stored()).toMatchObject({ etaChecked: true, nextCheckAt: T0 + 11 * MIN, reason: "eta" });
+    run.lease.uses = []; await h.manager.sync();
+    expect(await stored()).toMatchObject({ endedAt: h.t.now, leaseHeld: true, nextCheckAt: h.t.now + MIN, reason: "ended" });
+    h.t.now += 5000; await h.end(run);
+    expect(await stored()).toMatchObject({ leaseHeld: false, quietUntil: h.t.now + MIN, nextCheckAt: h.t.now + MIN, reason: "lease-ended" });
+    const before = await stored(), next = await h.reload(); await next.sync();
+    expect(next.find(run.regId)).toEqual(before);
+  });
+  it("keeps what a cycle changes while a check of the same run is in flight", async () => {
+    const h = await harness(); const run = await h.start(); h.t.now += 11 * MIN; await h.manager.sync(); h.t.now += MIN;
+    const held = gate(); run.host.hold = held.wait;
+    const checking = h.manager.runDue(); await settle(() => run.host.snapshots === 1);
+    await h.end(run); const next = run.entry().nextCheckAt;
+    held.open(); await checking;
+    expect((await saved(h.dir))[0]).toMatchObject({ reason: "ended", nextCheckAt: next });
+  });
+});
+
+/** Answers with the real host code over the fake machine's process table and proof files, counting `ps` and proof reads. */
+function realHost(host: ReturnType<typeof fakeHost>) {
+  const counts = { ps: 0, reads: 0 }, broken = new Set<string>();
+  const readProof = async (path: string) => {
+    counts.reads++; const regId = basename(path, ".json");
+    if (host.unreadable.has(regId)) throw Object.assign(new Error("denied"), { code: "EACCES" });
+    if (broken.has(regId)) return "{";
+    const proof = host.proofs.find(p => p.regId === regId);
+    if (!proof) throw Object.assign(new Error("missing"), { code: "ENOENT" });
+    return JSON.stringify(proof);
+  };
+  const deps: HostDeps = {
+    exec: async () => { counts.ps++; return host.rows.map(r => `${r.pid} ${r.ppid} ${r.pgid} ${r.sess} ${r.start}`).join("\n"); },
+    now: () => host.now(), uid: 501, selfPid: 9000, platform: "aix", proofDir: "/runs", fs: { readFile: readProof as unknown as typeof readFile },
+  };
+  const ask: HostApi["snapshot"] = async (_id, input) => { host.requests.push(input); return snapshot(deps, input); };
+  host.api.snapshot = ask;
+  return { counts, broken, ask };
+}
+async function fleet(count: number) {
+  const h = await harness({ accounting: () => ({ rev: 0, leases: [] }) }); const runs = [];
+  for (let n = 0; n < count; n++) runs.push(await h.start({ pgid: 100 + n * 10, launcher: 2000 + n }));
+  const host = h.hosts.get("host_a")!;
+  const refresh = () => h.manager.refresh("host_a", performance.now(), async publish => publish());
+  return { h, runs, host, refresh };
+}
+const verdicts = (result: Awaited<ReturnType<ReturnType<typeof createOrphanManager>["refresh"]>>) => {
+  const window = decideWindow({ hostId: "host_a", result }), sorted = <T extends object>(rows: T[]) => [...rows].sort((a, b) => String((a as { regId?: string }).regId).localeCompare(String((b as { regId?: string }).regId)));
+  return { observations: sorted([...result.observations.values()]), unchecked: [...result.unchecked].sort(), window: { clean: window.clean, refusal: window.refusal, blockers: sorted(window.blockers), unchecked: sorted(window.unchecked), notes: sorted(window.notes) } };
+};
+
+describe("manual refresh requests", () => {
+  it("asks sixteen registrations in two requests and reads each proof file once per request", async () => {
+    const { runs, host, refresh } = await fleet(16); host.proofs = [];
+    const { counts } = realHost(host);
+    const result = await refresh();
+    expect(host.requests.map(r => r.regIds.length)).toEqual([0, 8, 8]);
+    expect(counts).toEqual({ ps: 3, reads: 32 });
+    for (const run of runs) expect(result.observations.get(run.regId)).toMatchObject({ useId: run.useId, proofState: "missing", reason: "no-proof" });
+    await refresh();
+    expect(counts).toEqual({ ps: 6, reads: 64 });
+  });
+  it("judges every run in a shared request exactly as a request of its own would", async () => {
+    const { h, runs, host, refresh } = await fleet(16); const real = realHost(host);
+    for (const run of runs) await h.end(run);
+    h.status.set("thr_a", "archived"); h.t.now += MIN;
+    host.rows.find(r => r.pid === 100)!.start = at(T0 + 40_000);
+    const taken = runs[2]!.entry(); taken.groups = [{ pgid: 110, origin: "observed", leaderStart: host.rows.find(r => r.pid === 110)!.start, startedAt: T0 + 1000, members: [] }];
+    host.proofs = host.proofs.filter(p => p.regId !== runs[3]!.regId);
+    host.unreadable.add(runs[4]!.regId); real.broken.add(runs[5]!.regId);
+    host.rows = host.rows.filter(r => r.pgid !== 160);
+    const shared = verdicts(await refresh());
+    expect(host.requests.map(r => r.regIds.length)).toEqual([0, 8, 8]);
+    host.api.snapshot = async (id, input, signal) => { if (input.regIds.length > 1) throw new Error("response-too-large"); return real.ask(id, input, signal); };
+    expect(verdicts(await refresh())).toEqual(shared);
+    const of = (n: number) => shared.observations.find(o => o.regId === runs[n]!.regId);
+    expect(of(0)).toMatchObject({ verdictReason: "pid-reuse" });
+    expect(of(1)).toMatchObject({ verdictReason: "shared-group" });
+    expect(of(2)!.groupViews).toEqual(expect.arrayContaining([expect.objectContaining({ pgid: 110, conflict: "shared-group" })]));
+    expect(of(3)).toMatchObject({ reason: "no-proof" });
+    expect(of(4)).toMatchObject({ reason: "proof-unreadable" });
+    expect(of(5)).toMatchObject({ reason: "proof-invalid" });
+    expect(of(6)).toMatchObject({ state: "gone" });
+    expect(of(7)).toMatchObject({ state: "present", verdict: "wait-launcher", members: 2 });
+    expect(shared.window.clean).toBe(false);
+  });
+  it("asks one run at a time when the shared answer is over the row limit", async () => {
+    const { runs, host, refresh } = await fleet(2); realHost(host);
+    for (const [n, run] of runs.entries()) for (let i = 0; i < 1600; i++) host.rows.push(row(10_000 * (n + 1) + i, 100 + n * 10, 100 + n * 10, T0 + 2000));
+    const result = await refresh();
+    expect(host.requests.map(r => r.regIds.length)).toEqual([0, 2, 1, 1]);
+    for (const run of runs) expect(result.observations.get(run.regId)).toMatchObject({ state: "present", members: 1602 });
+    expect(result.lastRefresh.status).toBe("complete");
+  });
+  it("does not send a shared request over the group limit, which would drop groups", async () => {
+    const { runs, host, refresh } = await fleet(8);
+    for (const [n, run] of runs.entries()) run.entry().groups = Array.from({ length: 9 }, (_, i) => ({ pgid: 5000 + n * 10 + i, origin: "observed" as const, leaderStart: null, startedAt: T0, members: [] }));
+    const result = await refresh();
+    expect(host.requests.map(r => r.regIds.length)).toEqual([0, 1, 1, 1, 1, 1, 1, 1, 1]);
+    expect(host.requests.slice(1).every(r => r.pgids.length === 9)).toBe(true);
+    expect(result.observations.size).toBe(8);
+  });
+  it.each([["incomplete", "incomplete-snapshot", 4], ["timeout", "probe-timeout", 1]] as const)("leaves every row unchecked after an %s answer", async (kind, reason, asked) => {
+    const { runs, host, refresh } = await fleet(3); const original = host.api.snapshot; let requests = 0;
+    host.api.snapshot = async (id, input, signal) => {
+      if (!input.regIds.length) return original(id, input, signal);
+      requests++;
+      if (kind === "timeout") throw Object.assign(new Error("deadline"), { code: "timeout" });
+      return { ...await original(id, input, signal), complete: false };
+    };
+    const result = await refresh();
+    expect(requests).toBe(asked);
+    expect(result.observations.size).toBe(0);
+    expect(result.uncheckedReasons).toEqual(Object.fromEntries(runs.map(run => [run.regId, reason])));
+    expect(decideWindow({ hostId: "host_a", result }).clean).toBe(false);
+  });
+  it("publishes nothing when the caller cancels during a shared request", async () => {
+    const { h, host } = await fleet(3); const original = host.api.snapshot, held = gate(), caller = new AbortController(); let asked = 0;
+    host.api.snapshot = async (id, input, signal) => { if (input.regIds.length) { asked++; await held.wait; } return original(id, input, signal); };
+    const result = h.manager.refresh("host_a", performance.now(), async publish => publish(), caller.signal).catch(error => String(error));
+    await settle(() => asked === 1); caller.abort();
+    expect(await result).toContain("canceled"); held.open(); await new Promise(resolve => setTimeout(resolve, 0));
+    expect(asked).toBe(1);
+    expect(h.manager.report(["host_a"]).hosts.host_a.lastRefresh).toBeUndefined();
+  });
+  it("copies the history as often for sixteen checks as for four, and no finished run with the neighbors", async () => {
+    const copies = async (count: number) => {
+      const { h, runs, refresh } = await fleet(count);
+      const finished = await h.start({ pgid: 900, launcher: 3000 }); finished.entry().phase = "clean";
+      const original = globalThis.structuredClone; let full = 0, clean = 0;
+      const spy = vi.spyOn(globalThis, "structuredClone").mockImplementation(((value: unknown) => {
+        if (Array.isArray(value) && value[0]?.phase) { if (value.length === count + 1) full++; clean += value.filter(e => e.phase === "clean").length; }
+        return original(value);
+      }) as typeof structuredClone);
+      try { expect((await refresh()).observations.size).toBe(runs.length); } finally { spy.mockRestore(); }
+      return { full, clean };
+    };
+    const four = await copies(4);
+    expect(four).toEqual({ full: 3, clean: 3 });
+    expect(await copies(16)).toEqual(four);
+  });
+  it.each([["long before", 100], ["just before", 24_500]] as const)("keeps the rows checked %s the cutoff in the publish timeout when the rest hangs", async (_when, checkedAt) => {
+    const { h, host } = await fleet(9); h.t.mono = 0;
+    const original = host.api.snapshot, first = gate(), hung = gate(), published = gate(); let asked = 0, now = 0;
+    host.api.snapshot = async (id, input, signal) => { if (input.regIds.length === 8) await first.wait; else if (input.regIds.length) { asked++; await hung.wait; } return original(id, input, signal); };
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    /** Moves the monotonic clock and, unless the timers are running late, the timers with it. */
+    const to = async (at: number, timers = at) => { h.t.mono = at; await vi.advanceTimersByTimeAsync(timers - now); now = timers; };
+    try {
+      const refreshing = h.manager.refresh("host_a", 0, async publish => { await published.wait; publish(); });
+      await to(0); expect(asked).toBe(1);
+      // A row checked long before the cutoff reaches the answer through the timer; one checked just before it, on its own.
+      h.t.mono = checkedAt; first.open(); await vi.advanceTimersByTimeAsync(0);
+      if (checkedAt < 24_000) { await to(8000); await to(24_000); }
+      await to(25_000); await to(28_000);
+      const result = await refreshing;
+      expect(result).toMatchObject({ good: false, reason: "publish-timeout" });
+      expect(result.observations.size).toBe(8); expect(result.unchecked).toHaveLength(1);
+      expect(result.preparedReport?.registered).toBe(9);
+    } finally { published.open(); hung.open(); vi.useRealTimers(); }
+  });
 });

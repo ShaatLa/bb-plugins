@@ -89,7 +89,8 @@ export async function snapshot(d: HostDeps, input: { regIds: string[]; peerRegId
   let cwdKnown = false;
   if (ok) {
     const groups = new Set<number>([...wanted.map(p => p.pgid), ...input.pgids, ...survivors.map(s => s.pgid)]);
-    const target = rows.filter(r => groups.has(r.pgid)).slice(0, CWD_CAP);
+    // The cap is per run asked about: a request for several runs shows as much of each as one request for one.
+    const target = rows.filter(r => groups.has(r.pgid)).slice(0, CWD_CAP * Math.max(1, input.regIds.length));
     try {
       if (target.length && d.platform === "darwin") {
         const map = parseLsofCwd(await d.exec("lsof", ["-n", "-P", "-b", "-w", "-a", "-d", "cwd", "-Fpn", "-p", target.map(r => r.pid).join(",")]));
