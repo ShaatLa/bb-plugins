@@ -19,7 +19,7 @@ import { runGh, type Gh } from "./roles-pr";
 import { createPreview, previewContract } from "./preview";
 import { createProcessSourceResolver, isProcessPath, type ProcessSource } from "./process-source";
 import { invalidRemote, isBuilderRemote } from "./remote";
-import { textConfigSchemas } from "./config-fields";
+import { ghAccountPattern, textConfigSchemas } from "./config-fields";
 import { branchChecks, DEFAULT_SKILLS_DIR, INSTRUCTIONS_CAP, roleStatus, sourceOf, type BranchCheck, type ProjectConfig } from "./rules-core";
 import { createRulesSource, sourceContract, type RolePartResult, type RulesEnv } from "./rules-source";
 import { roleCatalogResponse } from "./session-roles";
@@ -55,7 +55,7 @@ const projectValues = z.object({
   sourceEnabled: z.boolean(), sourceClonePath: z.union([unset, sourceFields.clonePath]), sourceBranch: z.union([unset, sourceFields.branch]),
   sourceRootFile: z.union([unset, sourceFields.rootFile]), sourceSkillsDir: z.union([unset, sourceFields.skillsDir]), sourceAllowSync: z.boolean(),
   rolesEnabled: z.boolean(), roleFiles: roleFilesSchema,
-  roleWrites: z.boolean(), rolePushAccount: z.string().regex(/^[A-Za-z0-9-]{0,39}$/, "Use a gh account name, or leave it empty"),
+  roleWrites: z.boolean(), rolePushAccount: z.string().regex(ghAccountPattern, "Use a gh account name, or leave it empty"),
 }).strict();
 type ProjectValues = z.infer<typeof projectValues>;
 const writableProjectValues = projectValues.omit({ catalogManagerThreadId: true }).partial().strict();

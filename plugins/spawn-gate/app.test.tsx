@@ -509,9 +509,9 @@ it("offers the write switches only where they can enable editing and saves the p
   await act(async () => { fireEvent.change(account, { target: { value: "not an account" } }); });
   await act(async () => { fireEvent.blur(account); });
   expect(page.getByText("Push account must be a gh account name").getAttribute("role")).toBe("alert");
-  await act(async () => { fireEvent.change(account, { target: { value: "example" } }); });
+  await act(async () => { fireEvent.change(account, { target: { value: "example-user_corp" } }); });
   await act(async () => { fireEvent.blur(account); });
-  expect(set).toHaveBeenLastCalledWith({ projectId: "proj_sample", key: "rolePushAccount", value: "example" });
+  expect(set).toHaveBeenLastCalledWith({ projectId: "proj_sample", key: "rolePushAccount", value: "example-user_corp" });
 });
 
 it("shows the roles read-only with the reason", async () => {

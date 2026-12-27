@@ -406,10 +406,10 @@ it("signs in with the Push account's token and clears other credential helpers",
   const bin = join(f.root, "bin"), log = join(f.root, "git.log");
   await mkdir(bin);
   const realGit = execFileSync("/bin/sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
-  await writeFile(join(bin, "gh"), "#!/bin/sh\n[ \"$*\" = 'auth token --user example' ] && echo token_example\n", { mode: 0o755 });
+  await writeFile(join(bin, "gh"), "#!/bin/sh\n[ \"$*\" = 'auth token --user example-user_corp' ] && echo token_example\n", { mode: 0o755 });
   await writeFile(join(bin, "git"), `#!/bin/sh\nprintf '%s\\n' "TOKEN=$SPAWN_GATE_GH_TOKEN" "$@" END >> '${log}'\nexec '${realGit}' "$@"\n`, { mode: 0o755 });
   vi.stubEnv("PATH", `${bin}${delimiter}${process.env.PATH}`);
-  await f.rpc("config.set", { key: "rolePushAccount", value: "example" });
+  await f.rpc("config.set", { key: "rolePushAccount", value: "example-user_corp" });
   await f.save("review", "Signed in.\n");
 
   const calls = (await readFile(log, "utf8")).split("END\n").map(call => call.split("\n").filter(Boolean));
@@ -439,6 +439,22 @@ it("signs in with the Push account's token and clears other credential helpers",
   await f.rpc("config.set", { key: "rolePushAccount", value: "missing" });
   await expect(f.save("review", "Never.\n")).rejects.toThrow("gh has no token for the account missing");
   await expect(f.rpc("config.set", { key: "rolePushAccount", value: "no spaces" })).rejects.toThrow();
+});
+
+it("accepts a Push account login with an underscore over RPC and the CLI, and refuses other characters", async () => {
+  const f = await setup();
+  const login = "example-user_corp";
+  const cli = (value: string) => f.harness.behavior.runCli(["config", "set", "rolePushAccount", value, "--project", PROJECT]);
+  expect(await f.rpc("config.set", { key: "rolePushAccount", value: login })).toEqual({ rolePushAccount: login });
+  expect(JSON.parse((await cli(login)).stdout!)).toEqual({ rolePushAccount: login });
+  expect(await f.rpc("settings.write", { values: { rolePushAccount: login } })).toMatchObject({ rolePushAccount: login });
+  for (const value of ["no spaces", "example.user", "example@corp", "example/corp", "a".repeat(40)]) {
+    await expect(f.rpc("config.set", { key: "rolePushAccount", value })).rejects.toThrow("rpc input validation failed");
+    await expect(f.rpc("settings.write", { values: { rolePushAccount: value } })).rejects.toThrow("rpc input validation failed");
+    expect((await cli(value)).exitCode).toBe(1);
+  }
+  expect(await f.rpc("config.get", { key: "rolePushAccount" })).toEqual({ rolePushAccount: login });
+  expect(await f.rpc("config.set", { key: "rolePushAccount", value: "" })).toEqual({ rolePushAccount: "" });
 });
 
 it("stores the role settings from the CLI with their types", async () => {
