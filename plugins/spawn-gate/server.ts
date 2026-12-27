@@ -15,6 +15,7 @@ import { createLaunchActivity } from "./launch-activity";
 import { createMetrics, reportContract } from "./metrics";
 import { createRetention } from "./retention";
 import { createRoles, rolesContract } from "./roles";
+import { runGh, type Gh } from "./roles-pr";
 import { createPreview, previewContract } from "./preview";
 import { createProcessSourceResolver, isProcessPath, type ProcessSource } from "./process-source";
 import { invalidRemote, isBuilderRemote } from "./remote";
@@ -100,7 +101,7 @@ export const rpcContract = defineRpcContract({
   },
 });
 
-export default async function plugin(bb: BbPluginApi, env: RulesEnv = {}) {
+export default async function plugin(bb: BbPluginApi, env: RulesEnv & { gh?: Gh } = {}) {
   let config = await bb.storage.kv.get<Record<string, string | number | boolean>>("project-settings-v1") ?? {};
   // Writes validate the map, so only a hand-edited store can fail to parse; the rule is then off for that project.
   const storedTiers = (raw: unknown): ModelTiers => { try { return modelTiers.parse(JSON.parse(String(raw ?? "{}"))); } catch { return {}; } };
@@ -406,6 +407,8 @@ Use the configured workflow. Changing gate settings to get a child started chang
     policy, source: projectId => sourceConfig(projectId), requireProject, rolePart,
     setRoleFiles: (projectId, update) => writeProject(projectId, ({ roleFiles }) => ({ roleFiles: update(roleFiles) })),
     room: (projectId, role, file, identity) => roleRoom(projectId, roleSlot(projectId, role, file).header, identity),
+    sync: projectId => ownRules.get({ projectId, sync: true }),
+    gh: env.gh ?? runGh,
   });
   const start = createStart(bb, mint, policy, revoke, metrics, enrollment.resolve, undefined, ledger, activity);
   await ownRules.load();

@@ -135,8 +135,10 @@ function SourceSwitch({ label, description, checked, save }: { label: string; de
 }
 
 /** The settings of the own source. Each one saves alone, apart from the launch form. */
-export function RulesSourceSettings({ projectId, values, gateEnabled, bundledBuilder, onSaved }: {
-  projectId: string; values: SourceValues; gateEnabled?: boolean; bundledBuilder?: boolean; onSaved: (projectId: string, values: SourceValues) => void;
+export function RulesSourceSettings({ projectId, values, gateEnabled, roleEditing, onSaved }: {
+  projectId: string; values: SourceValues; gateEnabled?: boolean;
+  /** The launch method lets the Roles list edit: Card, or Script with the bundled builder. */
+  roleEditing?: boolean; onSaved: (projectId: string, values: SourceValues) => void;
 }) {
   const rpc = useRpc<typeof rpcContract>();
   const save = (key: keyof SourceValues) => async (value: string | boolean) => {
@@ -146,7 +148,7 @@ export function RulesSourceSettings({ projectId, values, gateEnabled, bundledBui
   };
   const showGateWarning = Boolean(values.rolesEnabled) && gateEnabled === false;
   // Offered only where turning it on would let the Roles list be edited, or to turn it off again.
-  const showRoleWrites = Boolean(values.roleWrites) || Boolean(values.rolesEnabled && bundledBuilder);
+  const showRoleWrites = Boolean(values.roleWrites) || Boolean(values.rolesEnabled && roleEditing);
 
   return <div className="space-y-5 border-t border-border pt-4">
     <h3 className="text-sm font-semibold">Rules source</h3>
@@ -167,8 +169,8 @@ export function RulesSourceSettings({ projectId, values, gateEnabled, bundledBui
     {showGateWarning && <p role="alert" className="break-words text-xs text-destructive">Spawn Gate is off for this project, so role files are not added.</p>}
     {showRoleWrites && <>
       <SourceSwitch label="Role writes" checked={values.roleWrites ?? false} save={save("roleWrites")}
-        description="On: the Roles list can add, edit and delete roles. Each save is a commit pushed to the rules branch." />
-      {values.roleWrites && <SourceText label="Push account" description="gh account used to fetch and push the rules folder. Empty: Git’s own credentials."
+        description="On: the Roles list can edit the text of roles that have a file (Script mode can also add and delete roles). Each save is pushed to the rules branch; if the branch accepts only pull requests, it opens one that merges by itself after the checks." />
+      {values.roleWrites && <SourceText label="Push account" description="gh account used to fetch, push and open pull requests. Empty: Git’s own credentials and the default gh login."
         field="account" value={values.rolePushAccount ?? ""} save={save("rolePushAccount")} />}
     </>}
   </div>;

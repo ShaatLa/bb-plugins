@@ -59,13 +59,16 @@ export async function historyOf(repo: Repo, file: string) {
   });
 }
 
+/** True when the folder's HEAD already holds `commit`. */
+export const hasCommit = async (repo: Repo, commit: string) => (await run(repo, ["merge-base", "--is-ancestor", commit, "HEAD"])).code === 0;
+
 /** True when something is at `file` in the working tree, a broken link included. */
 export function onDisk(repo: Repo, file: string) {
   try { lstatSync(resolve(repo.clone, file)); return true; } catch { return false; }
 }
 
 /** Refuses a path that a link, on it or above it, would take somewhere else. */
-function requireInside(repo: Repo, file: string) {
+export function requireInside(repo: Repo, file: string) {
   let at = resolve(repo.clone, file);
   while (at !== dirname(at)) {
     try { lstatSync(at); break; } catch { at = dirname(at); }

@@ -206,7 +206,7 @@ function GateProjectView({ showActivity = false }: { showActivity?: boolean }) {
     <p role="alert" className="text-xs text-destructive empty:hidden">{saveError}</p>
     {showActivity ? <>
       <ProjectRules answer={current?.answer} error={current?.error} gateEnabled={project.values.enabled} onRefresh={refreshRules} />
-      <RolesSection key={`roles-${selected}`} projectId={selected} list={currentRoles?.list} error={currentRoles?.error} onChanged={refreshRules} />
+      <RolesSection key={`roles-${selected}`} projectId={selected} list={currentRoles?.list} error={currentRoles?.error} onChanged={refreshRules} onPoll={refreshRoles} />
       <GateActivity key={selected} projectId={selected} days={days} onDaysChange={setDays} />
       {/* The form depends on how the project launches, so a changed method or script starts it afresh. */}
       <BriefPreview key={JSON.stringify([selected, project.values.method, project.values.script])} projectId={selected} method={project.values.method}
@@ -220,7 +220,7 @@ function GateProjectView({ showActivity = false }: { showActivity?: boolean }) {
         </Button>
         <div className="@container/settings rounded-md border border-border p-4 mt-2">
           <ProjectForm key={selected} project={project} supplier={supplier} onSave={save}>
-            <RulesSourceSettings key={selected} projectId={selected} values={project.values} bundledBuilder={currentRoles?.list?.bundledBuilder} gateEnabled={project.values.enabled} onSaved={sourceSaved} />
+            <RulesSourceSettings key={selected} projectId={selected} values={project.values} roleEditing={currentRoles?.list?.bundledBuilder || currentRoles?.list?.cardMode} gateEnabled={project.values.enabled} onSaved={sourceSaved} />
           </ProjectForm>
         </div>
       </details>

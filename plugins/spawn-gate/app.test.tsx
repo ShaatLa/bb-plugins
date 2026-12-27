@@ -590,3 +590,46 @@ it("saves a role from an earlier text, adds one, and names the sessions that ref
   expect(page.getByRole("dialog").textContent).toContain("EXA-1 · EXA-1 review · thr_example");
   expect(page.queryByRole("button", { name: "Delete role" })).toBeNull();
 });
+
+it("edits role files through pull requests: the state, the pending text, and a re-read while it is checked", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const pr = { number: 12, url: "https://example.test/pull/12", state: "failed", autoMerge: true, check: "rules-check", checkUrl: "https://example.test/run", detail: ["docs/index.md:3 No such heading."] };
+  let state = "failed";
+  const list = vi.fn(() => roleList({ cardMode: true, pullRequests: true, branch: "main", pullRequestError: null, roles: [
+    listedRole("review", "Reviewer", { source: "file", file: "roles/reviewer.md", length: 99, pr: { ...pr, state } }),
+    listedRole("qa", "QA", { pr: null }),
+  ] }));
+  const save = vi.fn(() => ({}));
+  const page = sourcePage({}, { "source.detail": () => ({ supplier: "none", detail: null }), "roles.list": list, "roles.save": save,
+    "roles.read": () => ({ text: "Current.", hash: "h1", room: 30_400, pending: { number: 12, text: "Pending text." } }),
+    "roles.history": () => ({ versions: [{ commit: "a".repeat(40), date: "2026-01-01T00:00:00Z", subject: "Start the rules" }], keepNewest: true }) });
+
+  expect((await page.findByRole("group", { name: "Reviewer" })).textContent).toContain("PR #12 · check failed");
+  const note = page.getByText("main", { selector: "code" }).parentElement!;
+  expect(note.textContent).toBe("Card launch: this page edits the text of roles that have a file. main accepts only pull requests: Save opens one.");
+  expect(page.queryByText("Models")).toBeNull();
+  expect(page.queryByRole("button", { name: "Add role" })).toBeNull();
+  expect(page.queryByRole("button", { name: "Delete Reviewer" })).toBeNull();
+  expect(page.getByRole("button", { name: "View QA" })).toBeTruthy();
+
+  await open(page.getByRole("button", { name: "Edit Reviewer" }));
+  const dialog = page.getByRole("dialog");
+  for (const text of ["Check failed: rules-check", "docs/index.md:3 No such heading.", "Open pull request #12", "Open check",
+    "13 characters of 30,400 · current text 8", "To drop this edit, choose Current text and save.", "Save opens a pull request that merges after the checks."]) {
+    expect(dialog.textContent).toContain(text);
+  }
+  expect((page.getByLabelText("Text") as HTMLTextAreaElement).value).toBe("Pending text.");
+  expect(page.getByRole("combobox", { name: "History" }).textContent).toBe("Pending edit (PR #12)");
+  state = "checking";
+  await open(page.getByRole("button", { name: "Save" }));
+  expect(save).toHaveBeenCalledWith({ projectId: "proj_sample", role: "review", text: "Pending text.", expected: "h1" });
+  expect(page.getByRole("group", { name: "Reviewer" }).textContent).toContain("PR #12 · checking");
+  const reads = list.mock.calls.length;
+  await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+  expect(list.mock.calls.length).toBe(reads + 1);
+  state = "merged";
+  await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+  await act(async () => { await vi.advanceTimersByTimeAsync(20_000); });
+  expect(list.mock.calls.length).toBe(reads + 2);
+  vi.useRealTimers();
+});

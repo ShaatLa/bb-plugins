@@ -71,8 +71,8 @@ The source is turned on per project (`sourceEnabled`, off by default):
 | `sourceAllowSync` | Let a launch fast-forward a clean clone that is behind; default `false` |
 | `rolesEnabled` | Add configured role files to card session instructions when the gate is on; default `false` |
 | `roleFiles` | Map from Work Board role key to clone-relative file path (`roleFiles.<role>` sets one entry, `""` removes it) |
-| `roleWrites` | Let the page's **Roles** list add, edit and delete roles; default `false` |
-| `rolePushAccount` | `gh` account that fetches and pushes the clone for those writes; empty uses Git's own credentials. With an account, a GitHub SSH `origin` is reached over HTTPS for these calls |
+| `roleWrites` | Let the page's **Roles** list edit role texts, and in Script mode add and delete roles; default `false` |
+| `rolePushAccount` | `gh` account that fetches and pushes the clone for those writes and opens pull requests; empty uses Git's own credentials and the default `gh` login. With an account, a GitHub SSH `origin` is reached over HTTPS for these calls |
 
 Set them on the Spawn Gate page under **Project settings**, or one at a time with
 `bb agent-spawn-gate config set <key> <value> --project <id>`. Turning the source
@@ -128,9 +128,11 @@ file.
 
 Every project sees the list. It can be edited only when `roleWrites` and
 `rolesEnabled` are on, the clone path and branch are set, and the project
-launches with the bundled Work Board builder in Script mode; otherwise the page
-says which of these is missing. A read-only page shows the local file, tracked
-or not.
+launches in Card mode or with the bundled Work Board builder in Script mode;
+otherwise the page says which of these is missing. A read-only page shows the
+local file, tracked or not. Card mode edits and restores only the text of roles
+that have a `roleFiles` entry: it cannot add or delete a role, or give one its
+first file.
 
 - **Save** writes the role's file, commits it alone and pushes it to the branch.
   A role without a file gets `roles/<key>.md`, and its `roleRules` text moves
@@ -145,11 +147,50 @@ or not.
   session on an open card holds the role, and the sessions are named. The page
   cannot restore a deleted role.
 
-A write first fast-forwards a clean clone to the remote branch, and is refused
-when the clone has uncommitted or unpushed changes. When one of the places cannot
+Where the branch takes direct pushes, a write first fast-forwards a clean clone
+to the remote branch, and is refused when the clone has uncommitted or unpushed
+changes. When one of the places cannot
 be written, the others are put back, and a commit that could not be pushed is
 removed. A crash between two writes is not repaired. Other plugins can read the
-roles (`roles.list`, `roles.read`, `roles.history`) but not change them.
+roles (`roles.list`, `roles.read`, `roles.history`) but not change them. A
+session that runs `bb plugin rpc call` is not told apart from the page, so
+`roleWrites`, off by default, is what keeps role texts from being written.
+
+#### Branches that accept only pull requests
+
+When `origin` is on GitHub and a ruleset or classic branch protection requires a
+pull request or a status check on the branch, **Save** opens a pull request with
+the one role file and turns on auto-merge. The rules folder is not written. The
+pull request holds the text and its state, which the page shows: checking,
+failed (with the check's reason), not merged because the file changed, out of
+date, waiting, merged or closed. Another save updates the same pull request;
+saving the current text again closes it and deletes its branch. After the merge
+the page, or the next launch, fast-forwards the folder. Roles cannot be added or
+deleted there, and a role without a file stays read-only.
+
+To enable it:
+
+- Project settings: **Role files** and **Role writes** on, **Folder** and
+  **Branch** set, `roleFiles.<role>` for each role to edit, and **Own rules
+  source** and **Update from the server** on. **Push account** is optional.
+- Repository: on GitHub, **Allow auto-merge** on, and a required check on the
+  branch.
+- The bb server: `gh` installed and logged in with write access.
+
+Limits:
+
+- The rules are read with `gh` and remembered for a minute. Without a Push
+  account a branch whose rules cannot be read counts as taking direct pushes;
+  with one the page is read-only and says why. Classic protection is visible
+  only to an account with admin rights. An account that may bypass the rules
+  still opens a pull request.
+- The commits are not signed, so a branch that requires signed commits does not
+  merge them.
+- The merge commit takes the account's own GitHub merge email. A repository that
+  restricts author emails to noreply addresses needs **Keep my email addresses
+  private** on for that account.
+- A change of other lines of the same file that lands while the check runs is
+  combined with the edit by GitHub, unless the branch must be up to date.
 
 ## Settings RPC
 
