@@ -3,6 +3,7 @@ import type { registerHandlers, TasksApiStore } from "../api";
 import { staleRows } from "../attention/observe";
 import { TasksPageCursorError } from "../db";
 import { createDependencyStore } from "../dependencies/store";
+import { storedPauses } from "../pause/store";
 import { planExemptionActive } from "../plan-exemption/record";
 import { createPlanStore } from "../plans/store";
 import { managerOf } from "../queue/store";
@@ -13,9 +14,10 @@ import { isClosed, resolveRoles } from "../shared/status-roles";
 import { detail, oneLine } from "./format";
 
 const SAMPLE = 10;
-type Domain = Pick<ReturnType<typeof registerHandlers>, "questionCounts" | "listPauses">;
+type Domain = Pick<ReturnType<typeof registerHandlers>, "questionCounts">;
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 type Tasks = TasksApiStore["tasks"];
+type Card = NonNullable<ReturnType<Tasks["getTask"]>>;
 
 function storedRole(db: Database, tasks: Tasks, taskId: string, projectId: string, caller?: string | null) {
   if (!caller) return { state: "unknown", role: null, inCatalog: null, manager: null };
@@ -36,14 +38,14 @@ export function createSummaries(db: Database, tasks: Tasks, domain: Domain) {
   const plans = createPlanStore(db, tasks);
 
   // One builder for `preflight` and its combined form: the link set is read once and both answer from it.
-  async function summarize(taskId: string, caller: string | null | undefined, combined: boolean) {
-    const task = tasks.getTask(taskId);
-    const project = task && tasks.getProject(task.projectId);
-    if (!task || !project) throw new Error("Task or project unavailable. Recheck the task key.");
-    const { key, status } = task;
+  // It takes the card the caller resolved and reads it no further: its row carries the description and the progress note.
+  async function summarize(task: Card, caller: string | null | undefined, combined: boolean) {
+    const project = tasks.getProject(task.projectId);
+    if (!project) throw new Error("Task or project unavailable. Recheck the task key.");
+    const { id: taskId, key, status } = task;
     const session = storedRole(db, tasks, taskId, project.id, caller);
     const done = resolveRoles(project).done;
-    const links = dependencies.list(taskId);
+    const links = dependencies.links(taskId);
     const { blockedBy } = links;
     const unmet = blockedBy.filter(t => t.status !== done);
     const sample = [...unmet, ...blockedBy.filter(t => t.status === done)].slice(0, SAMPLE)
@@ -52,9 +54,8 @@ export function createSummaries(db: Database, tasks: Tasks, domain: Domain) {
     const exempt = planExemptionActive(db, task, project);
     const triage = activeTriage(db, taskId);
     const needsPlan = task.type !== "epic" && planningRequired(project) && !exempt && head?.state !== "approved";
-    const [{ counts }, { pauses }] = await Promise.all([
-      domain.questionCounts({ taskIds: [taskId] }), domain.listPauses({ taskId }),
-    ]);
+    const pauses = storedPauses(db, taskId);
+    const { counts } = await domain.questionCounts({ taskIds: [taskId] });
     const owner = counts.find(c => c.taskId === taskId);
     const unknown: string[] = [];
     if (!owner) unknown.push("owner");
@@ -89,13 +90,13 @@ export function createSummaries(db: Database, tasks: Tasks, domain: Domain) {
     return { summary, links };
   }
 
-  async function preflight(taskId: string, caller?: string | null) {
-    return (await summarize(taskId, caller, false)).summary;
+  async function preflight(task: Card, caller?: string | null) {
+    return (await summarize(task, caller, false)).summary;
   }
 
   /** `work_board_context`: the full `dependency list` result and the preflight summary computed from it. */
-  async function context(taskId: string, caller?: string | null) {
-    const { summary: { predecessors: { done, total, unmet }, ...summary }, links } = await summarize(taskId, caller, true);
+  async function context(task: Card, caller?: string | null) {
+    const { summary: { predecessors: { done, total, unmet }, ...summary }, links } = await summarize(task, caller, true);
     return { ...summary, predecessors: { done, total, unmet }, dependencies: links };
   }
 

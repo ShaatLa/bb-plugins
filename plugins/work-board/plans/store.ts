@@ -174,7 +174,12 @@ const author = (row: AuthorColumns): PlanAuthor => ({ kind: row.author_kind, thr
 /** The acknowledged Recap text, only while its exact non-empty text is held for the stored acknowledged revision; otherwise there is no baseline. */
 const heldBaseline = (row: Pick<PlanRow, "recap_ack_revision" | "recap_ack_body">): string | null =>
   row.recap_ack_revision !== null && row.recap_ack_body?.trim() ? row.recap_ack_body : null;
-const headOf = (row: PlanRow): TaskPlanHead => ({
+/** What `headOf` reads. A read that shows no plan text takes these columns, never the body or the Recap texts. */
+const HEAD_COLUMNS = "task_id, format, version, state, updated_at, author_kind, author_thread, author_name, reviewer_kind, reviewer_thread, review_version, approved_version, approved_at, scope_changed_at, first_approved_version";
+type HeadRow = Pick<PlanRow, "task_id" | "format" | "version" | "state" | "updated_at" | "author_kind" | "author_thread" | "author_name" | "reviewer_kind" | "reviewer_thread" | "review_version" | "approved_version" | "approved_at" | "scope_changed_at" | "first_approved_version">;
+/** What `versionOf` reads: a version without its body. */
+const VERSION_COLUMNS = "version, base_version, op, target, summary, author_kind, author_thread, author_name, added, removed, created_at";
+const headOf = (row: HeadRow): TaskPlanHead => ({
   taskId: row.task_id,
   format: row.format,
   version: row.version,
@@ -198,7 +203,7 @@ const reviewOf = (row: ReviewRow): PlanReview => ({
   decidedAt: row.decided_at,
   decidedBy: row.decided_by,
 });
-const versionOf = (row: VersionRow): PlanVersion => ({
+const versionOf = (row: Omit<VersionRow, "task_id" | "body">): PlanVersion => ({
   version: row.version,
   baseVersion: row.base_version,
   op: row.op,
@@ -271,6 +276,7 @@ export function createPlanStore(db: Database, tasks: TasksStore) {
     return task;
   }
   const planRow = (taskId: string) => db.prepare<[string], PlanRow>("SELECT * FROM task_plans WHERE task_id = ?").get(taskId);
+  const headRow = (taskId: string) => db.prepare<[string], HeadRow>(`SELECT ${HEAD_COLUMNS} FROM task_plans WHERE task_id = ?`).get(taskId);
   const versionRow = (taskId: string, version: number) =>
     db.prepare<[string, number], VersionRow>("SELECT * FROM task_plan_versions WHERE task_id = ? AND version = ?").get(taskId, version);
 
@@ -280,13 +286,13 @@ export function createPlanStore(db: Database, tasks: TasksStore) {
 
   /** The plan head, or null when the task has no plan. */
   function head(taskId: string): TaskPlanHead | null {
-    const row = planRow(taskId);
+    const row = headRow(taskId);
     return row ? headOf(row) : null;
   }
 
   function get(taskId: string, version?: number) {
     requireTask(taskId);
-    const row = planRow(taskId);
+    const row = headRow(taskId);
     if (!row) return null;
     const requested = version === undefined || version === row.version ? undefined : versionRow(taskId, version);
     if (version !== undefined && version !== row.version && !requested)
@@ -298,7 +304,7 @@ export function createPlanStore(db: Database, tasks: TasksStore) {
   function listVersions(taskId: string) {
     requireTask(taskId);
     const rows = db
-      .prepare<[string], VersionRow>("SELECT * FROM task_plan_versions WHERE task_id = ? ORDER BY version")
+      .prepare<[string], Omit<VersionRow, "task_id" | "body">>(`SELECT ${VERSION_COLUMNS} FROM task_plan_versions WHERE task_id = ? ORDER BY version`)
       .all(taskId);
     return { plan: head(taskId), versions: rows.map(versionOf) };
   }

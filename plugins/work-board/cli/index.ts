@@ -1042,10 +1042,10 @@ export function registerTasksCli(
           run: (input, ctx) => guard(async () => {
             const task = await resolveTask(domain, input.positionals["key-or-id"]);
             if (input.options["with-dependencies"]) {
-              const context = await summaries.context(task.id, ctx.threadId);
+              const context = await summaries.context(task, ctx.threadId);
               return input.options.json ? JSON.stringify(context) : contextText(context);
             }
-            const result = await summaries.preflight(task.id, ctx.threadId);
+            const result = await summaries.preflight(task, ctx.threadId);
             return input.options.json ? JSON.stringify(result) : preflightText(result);
           }),
         }),

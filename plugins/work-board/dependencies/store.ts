@@ -28,6 +28,10 @@ export function createDependencyStore(db: Database, tasks: TasksStore) {
   const pair = (a: string, b: string): [string, string] => (a < b ? [a, b] : [b, a]);
   function list(taskId: string) {
     requireTask(taskId);
+    return links(taskId);
+  }
+  /** `list` for a caller that has already read the card: no existence check, so no second read of its row. */
+  function links(taskId: string) {
     const rows = db.prepare<[string, string, string, string], DependencyTask & { direction: string }>(`
       SELECT t.id, t.project_id AS projectId, p.prefix || '-' || t.number AS key, t.title, t.status,
         CASE WHEN d.task_id = ? THEN 'blockedBy' ELSE 'blocks' END AS direction
@@ -107,5 +111,5 @@ export function createDependencyStore(db: Database, tasks: TasksStore) {
     return db.prepare<[string, string]>("DELETE FROM task_relations WHERE task_id=? AND related_task_id=?")
       .run(...pair(taskId, relatedTaskId)).changes > 0;
   }
-  return { list, blockers, add, remove, related, relate, unrelate };
+  return { list, links, blockers, add, remove, related, relate, unrelate };
 }

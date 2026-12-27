@@ -242,6 +242,15 @@ function inheritedCoverage(db: Database, taskId: string, nowMs: number): string 
   return new Date(last.coverage!).toISOString();
 }
 /** What a new manual pause waits for, at most one of the two; `keep` takes over the event of the pause it replaces (Extend). */
+/** The card's pauses as a read shows them. The caller has already checked that the card exists. */
+export function storedPauses(db: Database, taskId: string) {
+  const now = new Date().toISOString();
+  // A recorded event waits for a slot, also past the deadline: the row is still the card's pause, without the old deadline.
+  return db.prepare<[string, string], PauseRow>("SELECT * FROM task_pauses WHERE task_id=? AND applied=1 AND (until IS NULL OR until>? OR (signal='manual' AND cleared_at IS NOT NULL)) ORDER BY started_at").all(taskId, now).map(row => {
+    const happened = row.signal === "manual" && !!row.cleared_at;
+    return { id: row.id, source: row.source, signal: row.signal, threadId: row.thread_id, reason: row.reason, startedAt: row.started_at, until: happened ? null : row.until, ...(happened ? { eventHappened: true } : {}) };
+  });
+}
 export interface PauseWait { untilMerged?: string; untilDone?: string; keep?: boolean }
 type EventColumns = Pick<PauseRow, "wait_pr" | "wait_task_id" | "cleared_at">;
 /** The event of a new pause, checked against what is stored now, and the line its reason gets. */

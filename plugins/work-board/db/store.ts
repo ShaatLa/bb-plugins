@@ -938,6 +938,13 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
         db.prepare("UPDATE projects SET dod_enabled=? WHERE id=?").run(archiveSettingSchema.parse(input.dodEnabled) === "on" ? 1 : 0, id);
         return current;
       }
+      // A rename changes no status, role or planning fact, so no card has to be checked or rewritten.
+      // `authorName` only signs the cards a status deletion moves.
+      if (input.name !== undefined && Object.entries(input).every(([key, value]) => value === undefined || key === "name" || key === "authorName")) {
+        assertNoSecrets(input.name, "project name");
+        db.prepare("UPDATE projects SET name=? WHERE id=?").run(requireNonEmpty(input.name, "Project name"), id);
+        return requireProject(id);
+      }
       const requested = taskStatusesSchema.parse(
         input.statuses ?? current.statuses ?? DEFAULT_TASK_STATUSES,
       );

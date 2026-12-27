@@ -182,8 +182,8 @@ it("retains a missing owner observation and never assumes caller identity", asyn
   const f = fixture();
   const task = f.card();
   const domain = registerHandlers(f.bb, f.store);
-  const reads = createSummaries(f.db, f.tasks, { listPauses: domain.listPauses, questionCounts: () => ({ counts: [] }) });
-  expect(await reads.preflight(task.id)).toMatchObject({ unknown: ["owner", "caller"], waitingOnOwner: null });
+  const reads = createSummaries(f.db, f.tasks, { questionCounts: () => ({ counts: [] }) });
+  expect(await reads.preflight(task)).toMatchObject({ unknown: ["owner", "caller"], waitingOnOwner: null });
   expect(await reads.attention(f.project.id, 1)).toMatchObject({ items: [{ key: task.key, unknown: ["owner"] }] });
 });
 
@@ -280,7 +280,7 @@ it("reports no readiness for unmet, unknown or unreadable dependencies", async (
   f.tasks.updateTask(canceled!.id, { status: "shipped" });
   f.tasks.updateTask(reopened!.id, { status: "shipped" });
   expect(await f.combined()).toMatchObject({ predecessors: { unmet: 0 }, reasons: [], unknown: [], next: expect.stringMatching(/^Read/) });
-  expect(await reads.context(f.target.id)).toMatchObject({ unknown: ["caller"], next: expect.stringMatching(/^Verify missing/) });
+  expect(await reads.context(f.tasks.getTask(f.target.id)!)).toMatchObject({ unknown: ["caller"], next: expect.stringMatching(/^Verify missing/) });
   f.db.prepare("UPDATE task_threads SET role='retired'").run();
   expect((await f.combined()).session).toMatchObject({ role: "retired", inCatalog: false });
   f.db.prepare("UPDATE projects SET workflow_policy=? WHERE id=?").run(JSON.stringify({ doneStatus: null }), f.project.id);
