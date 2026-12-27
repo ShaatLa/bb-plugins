@@ -197,6 +197,15 @@ function rowsInView(node: HTMLElement) {
   }
   return { view: box.top, first, shown };
 }
+// The first child reaching below the line, looking through a wrapper with no box of its own (display: contents).
+function reaching(element: Element | null | undefined, line: number): HTMLElement | undefined {
+  for (const child of Array.from(element?.children ?? []) as HTMLElement[]) {
+    const rect = child.getBoundingClientRect();
+    if (rect.bottom > line) return child;
+    const inner = !rect.width && !rect.height ? reaching(child, line) : undefined;
+    if (inner) return inner;
+  }
+}
 // The row to save the reader's place by: the last frame's while it still crosses the view's top, else looked for again (a
 // resize or reflow can bring another row there before the next frame).
 function placeRow(node: HTMLElement, held: HTMLElement | null) {
@@ -772,6 +781,8 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
   const receive = useRef((threadId: string, index: number, data: ListResult) => setLoaded(old => receivePage(old, threadId, index, data))).current;
   // fresh: just opened, start at the top; prepend: Load earlier grew the top, keep the reader's place.
   const position = useRef({ height: 0, top: 0, bottom: false, fresh: true, prepend: false, shown: 0 });
+  // Set by the resize effect below: the chat's width as it last saw it, and putting the reader's card back (false: no card).
+  const chatWidth = useRef<number | null>(null), keepPlace = useRef<() => boolean>(() => false);
   // First unread message when the conversation opened; it keeps its divider after the thread is marked read.
   const mark = useRef<string | null>(null);
   // Hold the restored place on open or the selected message when it expands.
@@ -1242,7 +1253,8 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
       setQueueNotice('Already sent — your edit was not applied.');
     } finally { await releaseEditHold(); } });
   }
-  useEffect(() => { if (!jump || !pages.length) return; const node = scroll.current, card = node?.querySelector<HTMLElement>(`[data-history-ids~="${jump}"]`); if (card && node) { release(); const header = node.querySelector<HTMLElement>('[data-conversation-header]')?.offsetHeight ?? 0; node.scrollTop += card.getBoundingClientRect().top - node.getBoundingClientRect().top - (jumpOffset.current ?? header); jumpOffset.current = null; setFlash(jump); setTimeout(() => setFlash(current => current === jump ? null : current), 1500); setJump(null); setOlder(false); } else { setOlder(true); setJump(null); } }, [jump, pages]);
+  // Short of the end the card is held where the jump put it, while rows slide in and pictures load above it.
+  useEffect(() => { if (!jump || !pages.length) return; const node = scroll.current, card = node?.querySelector<HTMLElement>(`[data-history-ids~="${jump}"]`); if (card && node) { release(); const header = node.querySelector<HTMLElement>('[data-conversation-header]')?.offsetHeight ?? 0; node.scrollTop += card.getBoundingClientRect().top - node.getBoundingClientRect().top - (jumpOffset.current ?? header); jumpOffset.current = null; if (!atEnd(node)) { pin.current = { target: card, selector: rowOf(jump), offset: card.getBoundingClientRect().top - node.getBoundingClientRect().top, until: Date.now() + 3000 }; settle.current = setTimeout(release, 3000); } setFlash(jump); setTimeout(() => setFlash(current => current === jump ? null : current), 1500); setJump(null); setOlder(false); } else { setOlder(true); setJump(null); } }, [jump, pages]);
   useLayoutEffect(() => {
     const node = scroll.current; if (!node || !pages.length) return;
     const old = position.current, shownPages = Math.min(pages.length, depth);
@@ -1257,7 +1269,8 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
       pin.current = !keep ? { target: null, until: Date.now() + 3000 } : anchor ? { target: anchor, selector: rowOf(keep!.anchor!), offset: keep!.offset ?? 0, until: Date.now() + 3000 } : null;
       clearTimeout(settle.current); settle.current = setTimeout(release, pin.current ? 3000 : 0);
     // Older pages render above, so one more shown page (Load earlier, or the reach back over quiet updates) grew the top: keep the place.
-    } else if (old.prepend || shownPages > old.shown) node.scrollTop = old.top + node.scrollHeight - old.height;
+    // The reader's card says how much grew; the total height, kept from the last scroll, would also count growth below it.
+    } else if (old.prepend || shownPages > old.shown) { if (!keepPlace.current()) node.scrollTop = old.top + node.scrollHeight - old.height; }
     else if (old.bottom && !stay.current && !pin.current?.target) node.scrollTop = followTo(node.scrollTop, node.scrollHeight, node.clientHeight);
     position.current = { height: node.scrollHeight, top: node.scrollTop, bottom: node.scrollHeight - node.scrollTop - node.clientHeight < AT_BOTTOM, fresh: false, prepend: false, shown: shownPages };
   }, [pages, depth]);
@@ -1339,16 +1352,42 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
     // The distance from the bottom is kept from the last scroll; by the time the observer runs the browser may already
     // have clamped scrollTop, so it cannot be derived then.
     let height = node.clientHeight, width = node.clientWidth, gap = node.scrollHeight - node.scrollTop - height, content = node.scrollHeight;
+    chatWidth.current = width;
     // A narrower or wider chat rewraps every card; the card at the top of the view (and its offset), noted on each scroll,
     // is put back where it was so the reader keeps their place (the browser's own scroll anchoring is off here).
     // Kept by its first id too: a card re-rendered under the same id (an answer split from its question) is found again.
-    // el is the first visible block of that card (its row when it has none): an image above the reading line growing inside the
-    // card's first block moves the blocks under it, not the card's top. rowOffset serves the row found again by id.
-    let anchor: { el: HTMLElement; id: string; itemId?: string; offset: number; rowOffset: number } | null = null;
-    const remember = () => { const { view, first: top, shown } = rowsInView(node), row = top?.row, items = Array.from(row?.querySelectorAll<HTMLElement>('[data-item-id]') ?? []), itemEl = items.find(item => item.getBoundingClientRect().bottom > view + 1) ?? items[0], grouped = !!row?.querySelector('[data-update-group]'), el = row && (Array.from((grouped ? itemEl : row.firstElementChild)?.children ?? []) as HTMLElement[]).find(block => block.getBoundingClientRect().bottom > view + 1) || (grouped ? itemEl : row) || row; const topOf = (element: HTMLElement) => (element === row ? top!.top : element.getBoundingClientRect().top) - view; anchor = row && el ? { el, id: row.dataset.historyIds!.split(' ')[0]!, itemId: itemEl?.dataset.itemId, offset: topOf(el), rowOffset: topOf(itemEl ?? row) } : null; topRow.current = row ?? null; recordVisible(node, shown); };
+    // el is the first visible block of that card (its row when it has none), or in a block with a picture or embed what is at the
+    // view's top: one above it growing moves what is under it, not the block's or card's top. rowOffset serves the row found again by id.
+    // top: the scroll offset the card was noted at. owed: what a correction could not scroll because the chat was too short.
+    let anchor: { el: HTMLElement; id: string; itemId?: string; offset: number; rowOffset: number; top: number; owed: number } | null = null;
+    // Content that changed height since the last note is put right first, or the new note would adopt the shifted card.
+    const remember = () => { if (gap > AT_BOTTOM && !pin.current) keep(); const { view, first: top, shown } = rowsInView(node), row = top?.row; topRow.current = row ?? null; recordVisible(node, shown); if (owing()) return; const items = Array.from(row?.querySelectorAll<HTMLElement>('[data-item-id]') ?? []), itemEl = items.find(item => item.getBoundingClientRect().bottom > view + 1) ?? items[0], grouped = !!row?.querySelector('[data-update-group]'); let el = row && (reaching(grouped ? itemEl : row.firstElementChild, view + 1) || (grouped ? itemEl : row) || row);
+      // A picture or embed above the reading line inside the block loads and moves what is under it: note what is at the line.
+      while (el && el !== row && el.getBoundingClientRect().top < view && el.querySelector('img,iframe')) { const inner = reaching(el, view + 1); if (!inner) break; el = inner; }
+      const topOf = (element: HTMLElement) => (element === row ? top!.top : element.getBoundingClientRect().top) - view; anchor = row && el ? { el, id: row.dataset.historyIds!.split(' ')[0]!, itemId: itemEl?.dataset.itemId, offset: topOf(el), rowOffset: topOf(itemEl ?? row), top: node.scrollTop, owed: 0 } : null; };
     const anchored = () => { if (!anchor) return null; if (anchor.itemId) { const byItem = node.querySelector<HTMLElement>(`[aria-label=History] [data-item-id="${CSS.escape(anchor.itemId)}"]`); if (byItem?.closest('[data-update-group]')) { if (!anchor.el.isConnected || !byItem.contains(anchor.el)) anchor = { ...anchor, el: byItem, offset: anchor.rowOffset }; return anchor.el.isConnected ? anchor.el : byItem; } } const el = live(node, anchor.el, rowOf(anchor.id)); if (el && el !== anchor.el) anchor = { ...anchor, el, offset: anchor.rowOffset }; return el; };
+    // The browser moved the offset since the note only because the chat got too short for it: not the reader's scroll.
+    const clamped = () => anchor!.top > node.scrollHeight - node.clientHeight && node.scrollTop >= node.scrollHeight - node.clientHeight - 1;
+    // While a correction is owed and nobody has scrolled or taken over the place, the note stands and the chat's end, where
+    // the reader is only for want of room, is not followed.
+    const owing = () => !pin.current && !!anchored() && Math.abs(anchor!.owed) > 1 && (node.scrollTop === anchor!.top || clamped());
+    // Adds what changed above the noted card to the scroll offset, so a scroll since the note stays. An offset the browser
+    // clamped to a now shorter chat is not a scroll: the card goes back to where it was. What the chat is too short to
+    // scroll now is owed to a later layout, until the reader scrolls.
+    const keep = () => {
+      const el = anchored(); if (!el) return false;
+      const now = node.scrollTop, cut = clamped();
+      if (!cut && now !== anchor!.top) anchor!.owed = 0;
+      const drift = el.getBoundingClientRect().top - node.getBoundingClientRect().top - anchor!.offset;
+      const delta = (cut ? drift : drift + now - anchor!.top) + anchor!.owed, write = Math.abs(delta) > 1; // a write ends a smooth scroll, so not for rounding
+      if (write) node.scrollTop = now + delta;
+      if (write || anchor!.owed) { const scrolled = node.scrollTop - now; anchor!.owed = delta - scrolled; anchor!.offset += drift - scrolled; anchor!.rowOffset += drift - scrolled; anchor!.top = node.scrollTop; }
+      return true;
+    };
+    keepPlace.current = () => !!node.clientHeight && !pin.current && keep();
     let anchorFrame = 0;
-    const track = () => { if (!node.clientHeight || Date.now() - resizedAt.current < 500) return; if (node.clientHeight === height) { gap = node.scrollHeight - node.scrollTop - node.clientHeight; position.current = { ...position.current, height: node.scrollHeight, top: node.scrollTop, bottom: gap < AT_BOTTOM }; } content = node.scrollHeight; if (!anchorFrame) anchorFrame = requestAnimationFrame(() => { anchorFrame = 0; remember(); }); };
+    // A width change the observer has not seen yet: the browser may have clamped the offset, which says nothing about the reader.
+    const track = () => { if (!node.clientHeight || node.clientWidth !== width || Date.now() - resizedAt.current < 500) return; if (node.clientHeight === height) { if (!owing()) gap = node.scrollHeight - node.scrollTop - node.clientHeight; position.current = { ...position.current, height: node.scrollHeight, top: node.scrollTop, bottom: gap < AT_BOTTOM }; } content = node.scrollHeight; if (!anchorFrame) anchorFrame = requestAnimationFrame(() => { anchorFrame = 0; remember(); }); };
     // The conversation also grows at its end after a send (the bubble, the robot, the actions render a moment later):
     // a reader who was at the bottom stays there.
     // Every frame of a resize (a sidebar opening, the window dragged) rewraps the whole conversation, which made the UI lag.
@@ -1360,9 +1399,8 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
       settle = undefined; remember(); for (const card of cards()) card.style.contentVisibility = card.style.containIntrinsicSize = '';
       resizedAt.current = Date.now(); // cards laid out again settle a moment later (embeds report their height); keep the anchor that long
       if (pin.current) return;
-      const el = gap > AT_BOTTOM ? anchored() : null;
-      if (el) node.scrollTop += el.getBoundingClientRect().top - node.getBoundingClientRect().top - anchor!.offset;
-      else if (gap <= AT_BOTTOM && !stay.current) node.scrollTop = node.scrollHeight - node.clientHeight;
+      if (gap > AT_BOTTOM) keep();
+      else if (!stay.current) node.scrollTop = node.scrollHeight - node.clientHeight;
     };
     // Hidden (display: none while bb shows another page) every size reads 0 and the browser may drop the scroll offset, so
     // nothing is noted then; on return the reader's card, or the bottom, is put back.
@@ -1370,23 +1408,22 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
     const observer = new ResizeObserver(() => {
       const next = node.clientHeight;
       if (!next && !node.clientWidth) { hidden = true; return; }
-      if (hidden) { hidden = false; if (!pin.current && node.clientWidth === width) { const el = gap > AT_BOTTOM ? anchored() : null; if (el) node.scrollTop += el.getBoundingClientRect().top - node.getBoundingClientRect().top - anchor!.offset; else if (gap <= AT_BOTTOM && !stay.current) node.scrollTop = node.scrollHeight - next; height = next; content = node.scrollHeight; return; } }
+      if (hidden) { hidden = false; if (!pin.current && node.clientWidth === width) { const el = gap > AT_BOTTOM ? anchored() : null; if (el) { node.scrollTop += el.getBoundingClientRect().top - node.getBoundingClientRect().top - anchor!.offset; anchor!.top = node.scrollTop; } else if (gap <= AT_BOTTOM && !stay.current) node.scrollTop = node.scrollHeight - next; height = next; content = node.scrollHeight; return; } }
       if (node.clientWidth !== width) {
-        width = node.clientWidth; resizedAt.current = Date.now();
+        width = chatWidth.current = node.clientWidth; resizedAt.current = Date.now();
         if (!settle) { const measured = cards().map(card => { const style = getComputedStyle(card); return { card, height: card.offsetHeight - parseFloat(style.borderTopWidth) - parseFloat(style.borderBottomWidth) - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom) }; }); for (const { card, height } of measured) { card.style.containIntrinsicSize = `auto ${height}px`; card.style.contentVisibility = 'auto'; } }
         clearTimeout(settle); settle = setTimeout(settled, 500);
       }
       // A reader scrolled up keeps the card at the top of the view where it was, whatever changed height above it (a robot
       // gone, a work log folded, an update joining its group, a rewrap); growth below it moves nothing.
       if (!pin.current) {
-        const el = gap > AT_BOTTOM ? anchored() : null;
-        if (el) node.scrollTop += el.getBoundingClientRect().top - node.getBoundingClientRect().top - anchor!.offset;
-        else if (gap <= AT_BOTTOM && !stay.current) node.scrollTop = followTo(node.scrollTop, node.scrollHeight, next);
+        if (gap > AT_BOTTOM) keep();
+        else if (!stay.current) node.scrollTop = followTo(node.scrollTop, node.scrollHeight, next);
       }
-      height = next; content = node.scrollHeight; if (Date.now() - resizedAt.current >= 500) gap = node.scrollHeight - node.scrollTop - next;
+      height = next; content = node.scrollHeight; if (Date.now() - resizedAt.current >= 500 && !owing()) gap = node.scrollHeight - node.scrollTop - next;
     });
     observer.observe(node); if (node.firstElementChild) observer.observe(node.firstElementChild); node.addEventListener('scroll', track, { passive: true }); remember();
-    return () => { cancelAnimationFrame(anchorFrame); observer.disconnect(); node.removeEventListener('scroll', track); if (settle) { clearTimeout(settle); for (const card of cards()) card.style.contentVisibility = card.style.containIntrinsicSize = ''; } };
+    return () => { chatWidth.current = null; keepPlace.current = () => false; cancelAnimationFrame(anchorFrame); observer.disconnect(); node.removeEventListener('scroll', track); if (settle) { clearTimeout(settle); for (const card of cards()) card.style.contentVisibility = card.style.containIntrinsicSize = ''; } };
   }, [selected]);
   // Flip the popup above the selection when it would be clipped by the bottom of the scroll area.
   useLayoutEffect(() => {
@@ -1602,7 +1639,7 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
   const replyWholeMessage = useCallback((target: ReplyTarget) => { if (target.threadId !== selected) return; recall.current = null; patchCompose(target.threadId, draft => ({ ...draft, replyTarget: target, historyInput: undefined })); requestAnimationFrame(() => document.querySelector<HTMLElement>('[role="textbox"][aria-label="Send message"]')?.focus()); }, [selected]);
   return <ReplyMessageContext.Provider value={replyWholeMessage}><FullTranscriptContext.Provider value={openTranscript}><EditSentContext.Provider value={editSentValue}><SentEditorContext.Provider value={sentEditor}><RefreshContext.Provider value={sharedRefresh}><AnsweringContext.Provider value={answering}><WorkBoardContext.Provider value={workBoard ?? null}><ComposerThread.Provider value={selected ?? null}><div ref={grid} className="relative grid h-full grid-cols-[minmax(0,1fr)]">
     {bbChat && selected ? <div className="flex min-h-0 min-w-0 flex-col">{mobileHeader}<ThreadChat key={selected} threadId={selected} variant="full" className="min-h-0 flex-1" /></div> :
-    <div className={`relative flex min-h-0 min-w-0 flex-col ${!selected ? 'max-[639px]:hidden' : ''}`}><div ref={scroll} onClickCapture={preserveMessageTop} inert={transcript || undefined} aria-hidden={transcript || undefined} style={transcript ? {visibility:'hidden'} : undefined} className="relative min-h-0 flex-1 overflow-auto [overflow-anchor:none]" onMouseUp={capture} onKeyUp={event => { if (event.key !== 'Escape' && event.key !== 'Tab') capture(event); }} onKeyDown={event => { if (event.key === 'Tab' && selectionBar && !event.shiftKey) { event.preventDefault(); popup.current?.querySelector<HTMLElement>('button')?.focus(); } }} onScroll={event => { const node = event.currentTarget; if (!node.clientHeight || latestFrame.current || Date.now() - resizedAt.current < 500) return; latestFrame.current = requestAnimationFrame(() => { latestFrame.current = 0; checkLatest(); position.current = { ...position.current, height: node.scrollHeight, top: node.scrollTop, bottom: node.scrollHeight - node.scrollTop - node.clientHeight < AT_BOTTOM }; if (selected && !position.current.fresh) { scrollPending.current = { threadId: selected, top: node.scrollTop, depth, ...(atEnd(node) ? { bottom: true as const } : {}) }; if (!scrollTimer.current) scrollTimer.current = setTimeout(() => { const pending = scrollPending.current; if (pending && pending.threadId === selected) { const place = placeRow(node, topRow.current); if (place) Object.assign(pending, { anchor: place.row.dataset.historyIds!.split(' ')[0], offset: place.offset }); } saveScroll(); }, 200); } }); }}>
+    <div className={`relative flex min-h-0 min-w-0 flex-col ${!selected ? 'max-[639px]:hidden' : ''}`}><div ref={scroll} onClickCapture={preserveMessageTop} inert={transcript || undefined} aria-hidden={transcript || undefined} style={transcript ? {visibility:'hidden'} : undefined} className="relative min-h-0 flex-1 overflow-auto [overflow-anchor:none]" onMouseUp={capture} onKeyUp={event => { if (event.key !== 'Escape' && event.key !== 'Tab') capture(event); }} onKeyDown={event => { if (event.key === 'Tab' && selectionBar && !event.shiftKey) { event.preventDefault(); popup.current?.querySelector<HTMLElement>('button')?.focus(); } }} onScroll={event => { const node = event.currentTarget; if (!node.clientHeight || latestFrame.current || Date.now() - resizedAt.current < 500 || (chatWidth.current !== null && node.clientWidth !== chatWidth.current)) return; latestFrame.current = requestAnimationFrame(() => { latestFrame.current = 0; checkLatest(); position.current = { ...position.current, height: node.scrollHeight, top: node.scrollTop, bottom: node.scrollHeight - node.scrollTop - node.clientHeight < AT_BOTTOM }; if (selected && !position.current.fresh) { scrollPending.current = { threadId: selected, top: node.scrollTop, depth, ...(atEnd(node) ? { bottom: true as const } : {}) }; if (!scrollTimer.current) scrollTimer.current = setTimeout(() => { const pending = scrollPending.current; if (pending && pending.threadId === selected) { const place = placeRow(node, topRow.current); if (place) Object.assign(pending, { anchor: place.row.dataset.historyIds!.split(' ')[0], offset: place.offset }); } saveScroll(); }, 200); } }); }}>
       {!selected && <EmptyState icon="MessageQuestion" title="Pick a conversation">Answers are grouped by thread. Open one to read it from the start and reply with quotes.</EmptyState>}
       {/* A column at least as tall as the view, so a short chat still keeps the composer at the bottom, as bb's chat does; clip (not hidden, which would break sticky) cuts bb's hidden voice textarea that hangs 7px below the composer and made short chats scroll. */}
       {selected && <div data-chat-column className="flex min-h-full flex-col overflow-clip" style={{ '--scrollbar': `${scrollbar}px`, '--answers-header-height': `${headerHeight}px` } as CSSProperties}>{mobileHeader}{older && <p role="status" className="px-4 text-xs">Message is outside stored Agent Hub history — <button type="button" className="underline" onClick={openTranscript}>Full transcript</button></p>}<HistoryPage key={selected} threadId={selected} index={0} unread={current?.unread} {...{ depth, receive }} />{pages.at(-1)?.nextCursor && <EarlierLoader loading={windowLoading || pages.length < depth} enabled={settled} onLoad={() => { if (activeWindow) { void loadWindow(false); return; } position.current.prepend = true; setDepth(d => Math.max(d, pages.length + 1)); }} />}<ActivityContext.Provider value={activity}><WaitContext.Provider value={wait}><ActivityLabelContext.Provider value={activityLabel}><History launchBrief={launchBrief} key={selected} threadId={selected} groups={historyGroups} autoOpenKeys={autoOpenKeys} flash={flash} markId={mark.current} settled={settled && !transcript} onJump={jumpTo} /></ActivityLabelContext.Provider></WaitContext.Provider></ActivityContext.Provider>{activeWindow?.page.newerCursor && <EarlierLoader loading={windowLoading} label="Load newer" enabled={settled} onLoad={() => void loadWindow(true)} />}{optimistic.some(b => b.threadId === selected && !joined.includes(b)) && <ul inert aria-label="Sending" className="pl-4 pr-[max(0px,calc(1rem-var(--scrollbar,0px)))] [&>li]:border-t [&>li]:border-border-seam">{optimistic.filter(b => b.threadId === selected && !joined.includes(b)).map(b => <ItemCard key={b.id} item={sendingItem(b, recipients?.recipients.find(r => r.threadId === b.threadId))} chat markable={false} replyToOwn={false} />)}</ul>}

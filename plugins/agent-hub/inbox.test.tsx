@@ -217,6 +217,111 @@ it.each([
     expect(tops.get(view)).toBe(expected);
   } finally { spies.forEach(spy => spy.mockRestore()); vi.unstubAllGlobals(); }
 });
+// The chat as the scroll code sees it: the reader's card at cardY in the content, shown at cardY - scrollTop in a view at 0.
+const spies: { mockRestore(): void }[] = [];
+const restorePage = () => { spies.splice(0).forEach(spy => spy.mockRestore()); vi.unstubAllGlobals(); };
+async function scrolledUp(older?: () => Promise<object>, preceded = false) {
+  const observers: (() => void)[] = [], page = { width:400, viewport:500, height:2000, cardY:1100, top:0 };
+  // ans_two starts at cardY; with `preceded`, ans_one fills everything above it, so it rewraps with the chat.
+  vi.stubGlobal('ResizeObserver', class { constructor(private callback: () => void) { observers.push(() => this.callback()); } observe() {} disconnect() {} });
+  spies.push(
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockImplementation(() => page.viewport),
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockImplementation(() => page.width),
+    vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockImplementation(() => page.height),
+    vi.spyOn(HTMLElement.prototype, 'scrollTop', 'get').mockImplementation(function (this: HTMLElement) { return this.classList.contains('overflow-auto') ? page.top : 0; }),
+    vi.spyOn(HTMLElement.prototype, 'scrollTop', 'set').mockImplementation(function (this: HTMLElement, value: number) { if (this.classList.contains('overflow-auto')) page.top = Math.max(0, Math.min(value, page.height - page.viewport)); }),
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) { const id = this.dataset.historyIds, card = id === 'ans_two', top = card ? page.cardY - page.top : id === 'ans_one' && preceded ? -page.top : 0; return { top, bottom: card ? top + 500 : id === 'ans_one' && preceded ? page.cardY - page.top : 0, left:0, right:0, width:0, height:0 } as DOMRect; }),
+  );
+  const two = { ...base, id:'ans_two', question:'Second', answer:'Answer two', readAt:1, createdAt:2, answeredAt:2 };
+  const { slot, recipients } = setup({ list: (input: any) => input.cursor ? older!() : input.query ? { items:[two], nextCursor:null } : { items: preceded ? [{ ...base, readAt:1, createdAt:1, answeredAt:1 }, two] : [two], nextCursor: older ? '1|ans_two' : null } });
+  fireEvent.click(await recipients.findByRole('option')); await slot.findByText('Answer two');
+  const view = document.querySelector('[aria-label=History]')!.closest('.overflow-auto') as HTMLElement;
+  if (preceded) expect(Array.from(view.querySelectorAll<HTMLElement>('[data-history-ids]'), row => row.dataset.historyIds)).toEqual(['ans_one', 'ans_two']);
+  const scroll = async (top: number) => { page.top = top; fireEvent.scroll(view); await act(() => new Promise<void>(done => requestAnimationFrame(() => done()))); };
+  fireEvent.wheel(view); await scroll(1000); // the reader takes over, the card 100px under the view's top
+  return { slot, view, page, scroll, resize: () => act(() => observers.forEach(run => run())) };
+}
+it('keeps the reader\'s place when the chat widens and the browser clamps the scroll before the resize is seen', async () => {
+  try {
+    const { page, scroll, resize } = await scrolledUp();
+    page.width = 700; page.height = 1200; page.cardY = 700; await scroll(700); // rewrapped; 700 is the new end
+    resize();
+    expect(page.top).toBe(600);
+    await new Promise(done => setTimeout(done, 250));
+    expect(JSON.parse(localStorage.getItem('bb-plugin-answers:page:scroll') ?? '{}').thr_one?.bottom).toBeUndefined();
+  } finally { restorePage(); }
+});
+it.each([['in the same drag', 0], ['after the resize settles', 1100]])('goes back to the reader\'s offset once a later layout allows it, %s', async (_name, wait) => {
+  try {
+    const { page, scroll, resize } = await scrolledUp();
+    page.width = 520; page.height = 1200; page.cardY = 850; await scroll(700); // too short to put the card back
+    resize(); expect(page.top).toBe(700);
+    if (wait) { await act(() => new Promise<void>(done => setTimeout(done, wait))); page.height = 1300; }
+    else { page.width = 700; page.height = 1150; page.cardY = 700; await scroll(650); }
+    resize();
+    expect(page.cardY - page.top).toBe(100);
+  } finally { restorePage(); }
+});
+// The wider chat rewraps the card above shorter and ends before the reader's card can be put back, so it shows the card above.
+it.each([
+  ['restores it at the old width', 'width', 1150],
+  ['completes it as the chat grows below in two steps', 'growth', 900],
+  ['drops it once the reader scrolls', 'scroll', 650],
+])('keeps the noted card through a clamped resize that settles and %s', async (_name, then, expected) => {
+  try {
+    const { page, scroll, resize } = await scrolledUp(undefined, true);
+    const wait = () => act(() => new Promise<void>(done => setTimeout(done, 1100)));
+    await scroll(1150); // the card above ends 50px over the view's top
+    page.width = 520; page.height = 1200; page.cardY = 850; await scroll(700);
+    resize(); await wait();
+    if (then === 'growth') { page.height = 1300; resize(); await scroll(800); page.height = 1500; resize(); }
+    else { if (then === 'scroll') await scroll(650); page.width = 400; page.height = 2000; page.cardY = 1100; resize(); }
+    expect(page.top).toBe(expected);
+  } finally { restorePage(); }
+});
+it('corrects once for what changed while the chat was hidden', async () => {
+  try {
+    const { page, resize } = await scrolledUp();
+    page.viewport = page.width = page.top = 0; resize();
+    page.viewport = 500; page.width = 400; page.cardY += 160; page.height += 160; resize();
+    expect(page.top).toBe(1160);
+    resize(); expect(page.top).toBe(1160);
+  } finally { restorePage(); }
+});
+it.each([['up before the next frame notes the place', true, 760], ['up before the resize is seen', false, 760], ['down by as much as the picture grew', false, 1160]])('adds only what grew above when a picture loaded and the reader scrolled %s', async (_name, byScroll, top) => {
+  try {
+    const { page, scroll, resize } = await scrolledUp();
+    page.cardY += 160; page.height += 160;
+    if (byScroll) await scroll(top); else { page.top = top; resize(); }
+    expect(page.top).toBe(top + 160);
+    resize(); expect(page.top).toBe(top + 160);
+  } finally { restorePage(); }
+});
+it('keeps the place on an older page by the card, not by a height that also grew below it', async () => {
+  try {
+    let land!: (value: object) => void;
+    const { slot, page } = await scrolledUp(() => new Promise(done => { land = done; }));
+    fireEvent.click(slot.getByRole('button', { name:'Load earlier' }));
+    await waitFor(() => expect(land).toBeTypeOf('function'));
+    page.cardY += 400; page.height += 590; // 400 of older rows above, 190 of a picture below
+    await act(async () => { land({ items:[{ ...base, readAt:1 }], nextCursor:null }); });
+    await waitFor(() => expect(document.querySelector('[data-history-ids="ans_one"]')).toBeTruthy());
+    expect(page.top).toBe(1400);
+  } finally { restorePage(); }
+});
+it('holds the card a jump landed on while content loads above it, until the reader acts', async () => {
+  try {
+    const { slot, view, page, scroll, resize } = await scrolledUp();
+    page.top = 300;
+    fireEvent.click(slot.getByRole('button', { name:'Search conversation' })); change(slot.getByRole('textbox', { name:'Search conversation' }), { target:{ value:'Second' } });
+    fireEvent.click(await slot.findByRole('option', { name:/Answer two/ }));
+    await waitFor(() => expect(page.top).toBe(1100));
+    await scroll(1100); // the browser reports the jump's own write
+    page.cardY += 160; resize(); expect(page.top).toBe(1260);
+    await scroll(1260);
+    fireEvent.wheel(view); await scroll(1000); resize(); expect(page.top).toBe(1000);
+  } finally { restorePage(); }
+});
 it('groups consecutive questions with a shared answer', async () => {
   const other = { ...base, id:'ans_two', question:'Question two', questionSeq:3, answer:'Shared answer', turnId:'turn_one', answerSeq:4 };
   const first = { ...base, answer:'Shared answer', turnId:'turn_one', answerSeq:4 };
