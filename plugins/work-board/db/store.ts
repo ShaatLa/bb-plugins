@@ -1070,15 +1070,39 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
      WHERE a.prefix = ? AND a.number = ?`,
   );
 
-  function getTaskByKey(key: string): Task | undefined {
+  function parseTaskKey(key: string): [prefix: string, number: number] | undefined {
     const match = /^([A-Za-z][A-Za-z0-9]{0,9})-(\d+)$/.exec(key.trim());
-    if (!match) return undefined;
-    const [, prefix, number] = match;
-    if (prefix === undefined || number === undefined) return undefined;
-    const row =
-      getTaskByKeyRow.get(prefix, Number(number)) ??
-      getTaskByAliasRow.get(prefix, Number(number));
+    return match ? [match[1]!, Number(match[2])] : undefined;
+  }
+
+  function getTaskByKey(key: string): Task | undefined {
+    const parsed = parseTaskKey(key);
+    if (!parsed) return undefined;
+    const row = getTaskByKeyRow.get(...parsed) ?? getTaskByAliasRow.get(...parsed);
     return row ? taskFromRow(row) : undefined;
+  }
+
+  /** `getTaskByKey` for a batch of keys, without the card texts: one query for the cards, one for their projects' status names. Keys that name no card are absent. */
+  function resolveTaskKeys(keys: readonly string[]): Map<string, { currentKey: string; title: string; status: string; statusName: string; archived: boolean }> {
+    const wanted = keys.flatMap((key) => {
+      const parsed = parseTaskKey(key);
+      return parsed ? [[key, ...parsed]] : [];
+    });
+    const columns = "k.key, t.project_id, p.prefix || '-' || t.number AS current_key, t.title, t.status, t.archived_at";
+    // CROSS JOIN keeps the keys as the outer loop, so each one is an index lookup. A current key (former 0) wins over a former one.
+    const rows = db.prepare<[string], { key: string; project_id: string; current_key: string; title: string; status: string; archived_at: string | null; former: number }>(`
+      WITH k(key, prefix, number) AS (SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, '$[2]') FROM json_each(?))
+      SELECT ${columns}, 0 AS former FROM k CROSS JOIN projects p ON p.prefix = k.prefix COLLATE NOCASE CROSS JOIN tasks t ON t.project_id = p.id AND t.number = k.number
+      UNION ALL
+      SELECT ${columns}, 1 AS former FROM k CROSS JOIN task_key_aliases a ON a.prefix = k.prefix AND a.number = k.number CROSS JOIN tasks t ON t.id = a.task_id JOIN projects p ON p.id = t.project_id
+      ORDER BY former`).all(JSON.stringify(wanted));
+    const found = new Map<string, { currentKey: string; title: string; status: string; statusName: string; archived: boolean }>();
+    if (!rows.length) return found;
+    const statuses = new Map(db.prepare<[string], ProjectRow>("SELECT * FROM projects WHERE id IN (SELECT value FROM json_each(?))")
+      .all(JSON.stringify([...new Set(rows.map((row) => row.project_id))])).map((row) => [row.id, projectFromRow(row).statuses]));
+    for (const row of rows) if (!found.has(row.key)) found.set(row.key, { currentKey: row.current_key, title: row.title, status: row.status,
+      statusName: statuses.get(row.project_id)?.find((status) => status.id === row.status)?.name ?? row.status, archived: row.archived_at !== null });
+    return found;
   }
 
   function requireTask(id: string): Task {
@@ -1551,6 +1575,11 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     const filteredWhere =
       clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
 
+    // The empty texts are selected under the same names; search still reads the stored description.
+    const taskColumns = filters.omitBodies
+      ? `t.id, t.archived_at, t.project_id, t.number, t.title, '' AS description, NULL AS progress_note, t.progress_kind, t.progress_updated_at,
+                t.progress_updated_by, t.status, t.priority, t.due_date, t.parent_task_id, t.type, t.epic_id, t.position, t.created_at, t.updated_at`
+      : "t.*";
     const readPage = db.transaction((): ListTasksPage => {
       const revision = db
         .prepare<
@@ -1573,7 +1602,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
           `
             WITH filtered_tasks AS (
               SELECT
-                t.*,
+                ${taskColumns},
                 ${waitingOrder ? `CASE WHEN ${NEWEST_UNANSWERED} IS NOT NULL THEN '1' || ${NEWEST_UNANSWERED} ELSE '0' || t.updated_at END` : `COALESCE(${dateColumn}, '')`} AS cursor_date,
                 p.prefix AS project_prefix,
                 CASE t.priority
@@ -3150,6 +3179,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     getTask,
     getDescriptionEdit,
     getTaskByKey,
+    resolveTaskKeys,
     listTasksPage,
     staleStatusFlags,
     listTasks,

@@ -271,7 +271,7 @@ export function activityService(bb: BbPluginApi, store: TasksApiStore) {
       // A queue sample taken before this row existed must not be used to delete it.
       reads.queues.delete(threadId);
     },
-    async metadata(taskIds: readonly string[], discoveryComplete = true, prefetchedLinks?: ReturnType<typeof store.tasks.listTaskThreadsForTasks>, samples?: OccupancySample[]): Promise<Map<string, TaskActivity>> {
+    async metadata(taskIds: readonly string[], discoveryComplete = true, prefetchedLinks?: ReturnType<typeof store.tasks.listTaskThreadsForTasks>, samples?: OccupancySample[], readTasks?: () => ReturnType<typeof store.tasks.listTaskActivity>): Promise<Map<string, TaskActivity>> {
       const ids = [...new Set(taskIds)];
       if (!ids.length) return new Map();
       const placeholders = ids.map(() => "?").join(",");
@@ -427,7 +427,14 @@ export function activityService(bb: BbPluginApi, store: TasksApiStore) {
       const attachmentsPerThread = new Map(capacityThreads.length ? db.prepare<string[], { thread_id: string; links: number }>(
         `SELECT thread_id, count(*) AS links FROM task_threads WHERE thread_id IN (${capacityThreads.map(() => "?").join(",")}) GROUP BY thread_id`,
       ).all(...capacityThreads).map(row => [row.thread_id, row.links]) : []);
-      const taskData = store.tasks.listTaskActivity(ids);
+      // Read after the host reads, so a status changed meanwhile counts. A caller that needs the same rows passes its reader.
+      const taskData = readTasks?.() ?? store.tasks.listTaskActivity(ids);
+      // One read per project of the batch, kept only for this call.
+      const projects = new Map<string, ReturnType<typeof store.tasks.getProject>>();
+      const projectOf = (projectId: string) => {
+        if (!projects.has(projectId)) projects.set(projectId, store.tasks.getProject(projectId));
+        return projects.get(projectId);
+      };
       // The pauses that make a card Paused: applied, not run out, not a wait on a predecessor, and only on a card with no
       // open predecessor (the Blocked marker's rule): Blocked is its own state. The first reason explains the Paused state.
       const pauseReasons = new Map<string, string>();
@@ -478,7 +485,7 @@ export function activityService(bb: BbPluginApi, store: TasksApiStore) {
         }
         const task = taskData.get(id);
         const status = task?.status;
-        return [id, evaluateTaskActivity({ sessions, hasWorked: history.has(id), terminal: status !== undefined && isClosed(store.tasks.getProject(task!.projectId) ?? {}, status), paused: pauseReasons.has(id), pauseReason: pauseReasons.get(id), inactiveSessions, tasksInWork: tasksInWork.get(id), complete: discoveryComplete && taskLinks.every((link) => snapshots.get(link.threadId)?.complete && !snapshots.get(link.threadId)?.dispatchUnavailable) })];
+        return [id, evaluateTaskActivity({ sessions, hasWorked: history.has(id), terminal: status !== undefined && isClosed(projectOf(task!.projectId) ?? {}, status), paused: pauseReasons.has(id), pauseReason: pauseReasons.get(id), inactiveSessions, tasksInWork: tasksInWork.get(id), complete: discoveryComplete && taskLinks.every((link) => snapshots.get(link.threadId)?.complete && !snapshots.get(link.threadId)?.dispatchUnavailable) })];
       }));
     },
   };

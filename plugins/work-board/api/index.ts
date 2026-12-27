@@ -1662,15 +1662,12 @@ export function registerHandlers(
       return { task: task ? apiTask(store, task) : null };
     },
     resolveTaskKeys(input) {
-      // One getTaskByKey per distinct key: it applies the current-key and alias rules exactly, and the call itself is the batch (max 500 keys).
-      const tasks = [];
-      for (const key of new Set(input.keys)) {
-        const task = store.tasks.getTaskByKey(key);
-        if (!task) continue;
-        const statusName = store.tasks.getProject(task.projectId)?.statuses?.find((status) => status.id === task.status)?.name;
-        tasks.push({ key, currentKey: task.key, title: task.title, status: task.status, statusName: statusName ?? task.status, archived: task.archivedAt !== null });
-      }
-      return { tasks };
+      const keys = [...new Set(input.keys)];
+      const found = store.tasks.resolveTaskKeys(keys);
+      return { tasks: keys.flatMap((key) => {
+        const task = found.get(key);
+        return task ? [{ key, ...task }] : [];
+      }) };
     },
     async updateTask(input, context?: import("@get-bb/plugin-sdk").ExperimentalPluginRpcHandlerContext) {
       try {
@@ -1884,11 +1881,11 @@ export function registerHandlers(
         limit: input.limit,
         cursor: input.cursor,
         allowStaleCursor: input.allowStaleCursor,
+        omitBodies: input.omitBodies,
       });
       const flags = store.tasks.staleStatusFlags(page.tasks.map((task) => task.id), undefined, nowMs);
-      const tasks = apiTasks(store, page.tasks);
       return {
-        tasks: input.omitBodies ? tasks.map((task) => ({ ...task, description: "", progressNote: null })) : tasks,
+        tasks: apiTasks(store, page.tasks),
         staleStatusFlags: page.tasks.map((task) => ({ taskId: task.id, flags: flags.get(task.id) ?? [] })),
         nextCursor: page.nextCursor,
       };
@@ -2162,8 +2159,10 @@ export function registerHandlers(
         threads.set(thread.taskId, entries);
       }
       const flags = skipStaleStatusFlags ? new Map<string, string[]>() : store.tasks.staleStatusFlags(ids);
-      const activity = store.tasks.listTaskActivity(ids);
-      const scopedActivity = await activityService(bb, store).metadata(ids, discoveryComplete, allLinks);
+      let taskRows: ReturnType<typeof store.tasks.listTaskActivity> | undefined;
+      const readTasks = () => taskRows ??= store.tasks.listTaskActivity(ids);
+      const scopedActivity = await activityService(bb, store).metadata(ids, discoveryComplete, allLinks, undefined, readTasks);
+      const activity = readTasks();
       const blockedBy = dependencies.blockers(ids);
       const places = queuePlaces(bb.storage.database(), ids);
       const startWaiting = places.size ? await queueWaitingFor(bb, [...places.keys()], store) : new Map();
@@ -2171,12 +2170,18 @@ export function registerHandlers(
       const advisories = taskAdvisories(bb, activity, blockedBy, scopedActivity, threads);
       const projects = store.tasks.listProjects();
       const closedStatuses = new Map(projects.map((project) => [project.id, resolveRoles(project).closed]));
+      const appearances = new Map<string, ReturnType<typeof reportAppearance>>();
+      const appearanceOf = (projectId: string, kind: string) => {
+        const key = `${projectId} ${kind}`;
+        if (!appearances.has(key)) appearances.set(key, reportAppearance(bb.storage.database(), projectId, kind));
+        return appearances.get(key);
+      };
       return { metadata: ids.map((taskId) => {
         const links = threads.get(taskId) ?? [];
         const task = activity.get(taskId);
         // A card shows an open, pending report when its current project appearance permits it.
         const kind = task?.pendingReportId && !closedStatuses.get(task.projectId)?.includes(task.status) ? task.progressKind : null;
-        const appearance = kind ? reportAppearance(bb.storage.database(), task!.projectId, kind) : null;
+        const appearance = kind ? appearanceOf(task!.projectId, kind) : null;
         return {
           taskId,
           attachmentCount: counts.get(taskId) ?? 0,

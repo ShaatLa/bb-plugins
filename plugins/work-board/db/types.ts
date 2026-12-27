@@ -264,6 +264,8 @@ export interface MoveTaskToProjectResult {
 export interface ListTasksFilters extends TaskDateFilters {
   progressKind?: string;
   allowStaleCursor?: boolean;
+  /** Leaves `description` and `progressNote` in SQLite and returns them empty. */
+  omitBodies?: boolean;
   archive?: "active" | "archived" | "all";
   projectId?: string;
   statuses?: readonly TaskStatus[];
