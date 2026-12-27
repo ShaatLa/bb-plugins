@@ -791,71 +791,31 @@ async function hide(folder: string) {
 }
 async function hiddenWorld() {
   const long = Array.from({ length: 20 }, (_, i) => `line ${i}\n`).join("");
-  const w = await world({ "vault/secret.dat": "first secret", "vault/shared.dat": "tracked", "moved.txt": long, "prior.dat": "older prior secret", "draft.dat": "older draft secret", "copy.txt": "tracked secret" });
+  const w = await world({ "vault/secret.dat": "tracked secret", "moved.txt": long });
   const git = (...args: string[]) => execFileSync("git", ["-c", "user.email=test@example.test", "-c", "user.name=Example", ...args], { cwd: w.repo, encoding: "utf8" });
-  git("add", "vault/secret.dat", "vault/shared.dat", "moved.txt", "prior.dat", "draft.dat", "copy.txt");
+  git("add", "vault/secret.dat", "moved.txt");
   git("commit", "-qm", "Add vault");
-  // Files under other names before an exact rename into the hidden folder: one committed, one only staged.
-  const older = git("rev-parse", "HEAD:prior.dat", "HEAD:draft.dat").trim().split("\n");
-  await writeFile(join(w.repo, "prior.dat"), "prior secret");
-  await writeFile(join(w.repo, "draft.dat"), "draft secret");
-  git("commit", "-qam", "Change drafts");
-  git("mv", "prior.dat", "vault/current.dat");
-  git("commit", "-qm", "Move prior");
-  // The old name is used again for something else: what it held before the rename stays hidden.
-  await writeFile(join(w.repo, "prior.dat"), "unrelated");
-  git("add", "prior.dat");
-  git("commit", "-qm", "Reuse prior");
-  const branch = git("branch", "--show-current").trim();
-  // A version of the hidden file from a side branch, and one that only a merge wrote.
-  git("checkout", "-qb", "side");
-  await writeFile(join(w.repo, "vault", "secret.dat"), "secret of the side branch");
-  git("commit", "-qam", "Change on a side branch");
-  git("checkout", "-q", branch);
-  git("merge", "-q", "--no-ff", "--no-commit", "side");
-  await writeFile(join(w.repo, "vault", "secret.dat"), "secret of the merge");
-  git("commit", "-qam", "Merge");
-  await writeFile(join(w.repo, "vault", "secret.dat"), "tracked secret");
-  git("commit", "-qam", "Change secret");
-  // And one that only origin/main holds, outside the history of HEAD.
-  git("checkout", "-qb", "remote");
-  await writeFile(join(w.repo, "vault", "secret.dat"), "secret of origin/main");
-  git("commit", "-qam", "Change on main");
-  git("update-ref", "refs/remotes/origin/main", "HEAD");
-  git("checkout", "-q", branch);
-  git("mv", "draft.dat", "vault/draft.dat");
-  // A staged hidden file similar to a staged deletion: git would report a rename, and finding one reads both contents.
+  // A staged hidden file similar to a staged deletion: git status reports a rename.
   await writeFile(join(w.repo, "vault", "staged.dat"), long + "staged secret\n");
   git("add", "vault/staged.dat");
   git("rm", "-q", "moved.txt");
   await writeFile(join(w.repo, "vault", "new.dat"), "untracked secret");
   await mkdir(join(w.repo, "only"));
   await writeFile(join(w.repo, "only", "new.dat"), "untracked secret");
-  // A readable file that held the hidden content and was changed since, which git status is told not to see.
-  git("update-index", "--assume-unchanged", "copy.txt");
-  await writeFile(join(w.repo, "copy.txt"), "changed here");
-  const ids = (...names: string[]) => names.map(name => git("rev-parse", name).trim());
-  const secrets = ids("HEAD:vault/secret.dat", "HEAD~1:vault/secret.dat", "HEAD~2:vault/secret.dat", "origin/main:vault/secret.dat", ":vault/staged.dat", "HEAD:vault/current.dat", ":vault/draft.dat").concat(older);
-  return { ...w, git, secrets, shared: ids("HEAD:vault/shared.dat")[0]!, head: ids("HEAD")[0]! };
+  return { ...w, git, head: git("rev-parse", "HEAD").trim() };
 }
-/** A command that prints the ID of every object the Git mirror it runs in holds. */
-const listObjects = "git cat-file --batch-check='%(objectname)' --batch-all-objects";
 // The last name holds what `echo` would take for a line break and for the end of its output.
-const hiddenFiles = ["vault/secret.dat", "vault/current.dat", "vault/draft.dat", "vault/staged.dat", "vault/new.dat", "only/new.dat", "vault/a\\n\\c.dat"];
+const hiddenFiles = ["vault/secret.dat", "vault/staged.dat", "vault/new.dat", "only/new.dat", "vault/a\\n\\c.dat"];
 
-it.each(["a fresh mirror", "a mirror that held them"])("runs on %s when files cannot be read here, leaves them and their Git objects out and names them", async state => {
+it.each(["a fresh mirror", "a mirror that held them"])("runs on %s when files cannot be read here, leaves them out and names them", async state => {
   const w = await hiddenWorld();
   const run = (command: string) => runSh(w.args(command, ["--git"]), { cwd: w.repo, env: w.env(), encoding: "utf8" });
   if (state !== "a fresh mirror") {
-    // A run that can read the files copies them and their objects.
-    const readable = await run(`cat vault/secret.dat only/new.dat; echo; ${listObjects}`);
+    // A run that can read the files copies them.
+    const readable = await run("cat vault/secret.dat only/new.dat");
     expect(readable.status, readable.stderr + readable.stdout).toBe(0);
-    const [printed, ...copied] = readable.stdout.trim().split("\n");
-    expect(printed).toBe("tracked secretuntracked secret");
+    expect(readable.stdout.trim()).toBe("tracked secretuntracked secret");
     expect(readable.stderr).not.toContain("cannot read");
-    expect(copied).toEqual(expect.arrayContaining(w.secrets));
-    // The mirror's Git metadata goes with the run that brought it, so no object stays there for a later one.
-    expect(await exists(join(w.mirror + "-git", ".git"))).toBe(false);
     // Another file left at a hidden path would pass git status there: the cleanup before the check removes it.
     await writeFile(join(w.mirror + "-git", "vault", "secret.dat"), "left behind");
   }
@@ -863,60 +823,20 @@ it.each(["a fresh mirror", "a mirror that held them"])("runs on %s when files ca
   await writeFile(join(w.repo, "vault", "a\\n\\c.dat"), "untracked secret");
   await hide(join(w.repo, "vault"));
   await hide(join(w.repo, "only"));
-  // A source status that looks for renames would read staged hidden content: here, any status without that switched off fails.
-  const git = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
-  await fakeExe(join(w.bin, "git"), `#!/bin/sh\nif [ "$HOME" != "$FAKE_HOME" ]; then case " $* " in *status.renames=false*) ;; *" status --porcelain "*) exit 1 ;; esac; fi\nexec "${git}" "$@"\n`);
-  const result = await run(`test "$(cat copy.txt)" = "changed here" && test "$(cat pkg/a.txt)" = tracked || exit 4; for f in ${hiddenFiles.map(f => `'${f}'`).join(" ")}; do test ! -e "$f" || exit 3; done; git status --porcelain; git rev-parse HEAD; ${listObjects}; mkdir -p vault; echo remote > vault/secret.dat`);
+  const result = await run(`test "$(cat pkg/a.txt)" = tracked || exit 4; for f in ${hiddenFiles.map(f => `'${f}'`).join(" ")}; do test ! -e "$f" || exit 3; done; git status --porcelain; git rev-parse HEAD; mkdir -p vault; echo remote > vault/secret.dat`);
   expect(result.status, result.stderr + result.stdout).toBe(0);
   expect(result.stderr).toContain("running on host_example");
   expect(result.stderr).not.toContain("retrying locally");
-  // git status there is what it is here without renames: the staged files, no line for the untracked ones. The commit IDs are the same.
-  const lines = result.stdout.trim().split("\n");
-  const objects = lines.slice(5);
-  expect(lines.slice(0, 5)).toEqual(["D  draft.dat", "D  moved.txt", "A  vault/draft.dat", "A  vault/staged.dat", w.head]);
-  // No object of a hidden file reached it, committed or only staged, also not one a readable file has: that file is copied from disk.
-  for (const secret of [...w.secrets, w.shared]) expect(objects).not.toContain(secret);
-  expect(objects).toContain(w.head);
+  // git status there is what it is here: the staged files, no line for the untracked ones. The commit IDs are the same.
+  expect(result.stdout.trim().split("\n")).toEqual(["R  moved.txt -> vault/staged.dat", w.head]);
   const named = result.stderr.split("\n").filter(line => line.startsWith("slots-run: not copied to "));
   expect(named).toHaveLength(1);
-  for (const path of [...hiddenFiles, "vault/shared.dat"]) expect(named[0]).toContain(path);
+  for (const path of hiddenFiles) expect(named[0]).toContain(path);
   expect(named[0]).not.toContain("pkg/a.txt");
   // What the command wrote at a hidden path does not replace the file here.
   await chmod(join(w.repo, "vault"), 0o700);
   expect(await w.read("vault/secret.dat")).toBe("tracked secret");
 }, 60000);
-
-it("leaves out the objects of a removed file that is still unreadable, with no other file hidden", async () => {
-  const w = await world({ "vault/removed.dat": "removed secret" });
-  const git = (...args: string[]) => execFileSync("git", ["-c", "user.email=test@example.test", "-c", "user.name=Example", ...args], { cwd: w.repo, encoding: "utf8" });
-  git("add", "vault/removed.dat");
-  git("commit", "-qm", "Add vault");
-  const removed = git("rev-parse", "HEAD:vault/removed.dat").trim();
-  git("rm", "-q", "vault/removed.dat");
-  await mkdir(join(w.repo, "vault"), { recursive: true });
-  await hide(join(w.repo, "vault"));
-  const result = await runSh(w.args(`git status --porcelain; ${listObjects}`, ["--git"]), { cwd: w.repo, env: w.env(), encoding: "utf8" });
-  expect(result.status, result.stderr + result.stdout).toBe(0);
-  expect(result.stderr).toContain("running on host_example");
-  expect(result.stderr).toMatch(/slots-run: not copied to [^\n]*: vault\/removed\.dat\n/);
-  const [status, ...objects] = result.stdout.trim().split("\n");
-  expect(status).toBe("D  vault/removed.dat");
-  expect(objects).not.toContain(removed);
-}, 30000);
-
-it("refuses a denied path of the history that holds a newline, instead of splitting it", async () => {
-  const w = await world({ "vault/two\nlines.dat": "removed secret" });
-  const git = (...args: string[]) => execFileSync("git", ["-c", "user.email=test@example.test", "-c", "user.name=Example", ...args], { cwd: w.repo, encoding: "utf8" });
-  git("add", "vault");
-  git("commit", "-qm", "Add vault");
-  git("rm", "-rq", "vault");
-  await mkdir(join(w.repo, "vault"), { recursive: true });
-  await hide(join(w.repo, "vault"));
-  const result = await runSh(targetArgs(w, "echo never", "host_example", ["--git"]), { cwd: w.repo, env: w.env({ TARGET_GRANT: targetGrant() }), encoding: "utf8" });
-  expect(result.status, result.stderr + result.stdout).toBe(69);
-  expect(result.stderr).toContain("slots-run: paths with newlines are unsupported");
-  expect(result.stdout).not.toContain("never");
-}, 30000);
 
 it("keeps the conflict of an unreadable file with an unresolved merge", async () => {
   const w = await world({ "vault/secret.dat": "base secret" });
@@ -930,16 +850,36 @@ it("keeps the conflict of an unreadable file with an unresolved merge", async ()
   git("checkout", "-q", branch);
   await commit("our secret");
   expect(() => git("merge", "-q", "side")).toThrow();
-  const stages = git("ls-files", "--stage", "vault/secret.dat").trim().split("\n").map(line => line.split(" ")[1]!);
-  expect(stages).toHaveLength(3);
   await hide(join(w.repo, "vault"));
-  const result = await runSh(w.args(`git status --porcelain; ${listObjects}`, ["--git"]), { cwd: w.repo, env: w.env(), encoding: "utf8" });
+  const result = await runSh(w.args("git status --porcelain; test ! -e vault/secret.dat", ["--git"]), { cwd: w.repo, env: w.env(), encoding: "utf8" });
   expect(result.status, result.stderr + result.stdout).toBe(0);
   expect(result.stderr).toContain("running on host_example");
   expect(result.stderr).not.toContain("retrying locally");
-  const [conflict, ...objects] = result.stdout.trim().split("\n");
-  expect(conflict).toBe("UU vault/secret.dat");
-  for (const stage of stages) expect(objects).not.toContain(stage);
+  expect(result.stdout).toBe("UU vault/secret.dat\n");
+}, 30000);
+
+it("lists a staged rename in the copy as the source's diff.renames says, with an unreadable file", async () => {
+  const w = await world({ "vault/secret.dat": "tracked secret", "before.txt": "moved" });
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.email=test@example.test", "-c", "user.name=Example", ...args], { cwd: w.repo, encoding: "utf8" });
+  git("add", "vault/secret.dat", "before.txt");
+  git("commit", "-qm", "Add files");
+  git("config", "diff.renames", "false");
+  git("mv", "before.txt", "after.txt");
+  await hide(join(w.repo, "vault"));
+  const result = await runSh(w.args("git status --porcelain", ["--git"]), { cwd: w.repo, env: w.env(), encoding: "utf8" });
+  expect(result.status, result.stderr + result.stdout).toBe(0);
+  expect(result.stderr).toContain("running on host_example");
+  expect(result.stderr).not.toContain("retrying locally");
+  expect(result.stdout).toBe("A  after.txt\nD  before.txt\n");
+}, 30000);
+
+it("refuses an unreadable name that holds a newline without --git, instead of splitting it", async () => {
+  const w = await world({ "vault/two\nlines.dat": "secret" });
+  await hide(join(w.repo, "vault"));
+  const result = await runSh(targetArgs(w, "echo never", "host_example"), { cwd: w.repo, env: w.env({ TARGET_GRANT: targetGrant() }), encoding: "utf8" });
+  expect(result.status, result.stderr + result.stdout).toBe(69);
+  expect(result.stderr).toContain("slots-run: paths with newlines are unsupported");
+  expect(result.stdout).not.toContain("never");
 }, 30000);
 
 it("names unreadable files of a run without --git too", async () => {
@@ -962,10 +902,10 @@ it("still stops a mirror that differs beyond the unreadable files, with a code a
   expect(doneLines(await w.log())[0]).toBe("slots done use-11 --outcome setup-failed --setup-step git-verify --setup-error git-status");
 }, 30000);
 
-it("still stops a mirror that misses another object than those of the unreadable files", async () => {
+it("still stops a mirror with an incomplete history, also with unreadable files", async () => {
   const w = await hiddenWorld();
   await hide(join(w.repo, "vault"));
-  await shim(w, "git", 'case " $* " in *" --missing=print "*) echo "?0000000000000000000000000000000000000001" ;; esac');
+  await shim(w, "git", 'case " $* " in *" rev-list --quiet --objects --missing=error "*) exit 1 ;; esac');
   const result = await runSh(targetArgs(w, "echo never", "host_example", ["--git"]), { cwd: w.repo, env: w.env({ TARGET_GRANT: targetGrant() }), encoding: "utf8" });
   expect(result.status, result.stderr + result.stdout).toBe(69);
   expect(result.stdout).toContain("Git snapshot history is incomplete");

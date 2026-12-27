@@ -1861,11 +1861,7 @@ if [ -n "$gitmode" ]; then
   else
     [ ! -e "$m/.git/shallow" ] || fail "Git snapshot is unexpectedly shallow"
   fi
-  if [ -s "$m/.git/slots-excluded" ]; then
-    # Only the objects of the files the source could not read may be missing.
-    git -C "$m" rev-list --objects --missing=print HEAD ${expected_main:+"$expected_main"} >"$m/.git/slots-objects" || fail "Git snapshot history is incomplete"
-    ! sed -n "s/^?//p" "$m/.git/slots-objects" | grep -qvxFf "$m/.git/slots-excluded" || fail "Git snapshot history is incomplete"
-  elif [ -n "$expected_main" ]; then
+  if [ -n "$expected_main" ]; then
     git -C "$m" rev-list --quiet --objects --missing=error HEAD "$expected_main" || fail "Git snapshot history is incomplete"
   else
     git -C "$m" rev-list --quiet --objects --missing=error HEAD || fail "Git snapshot history is incomplete"
@@ -1875,7 +1871,7 @@ if [ -n "$gitmode" ]; then
     "$perl" -e "$pl" statusdiff "$m/.git/slots-status" "$m/.git/slots-actual"
     fail "Git status differs from the local snapshot"
   fi
-  rm -f "$m/.git/slots-head" "$m/.git/slots-main" "$m/.git/slots-shallow" "$m/.git/slots-actual" "$m/.git/slots-status" "$m/.git/slots-excluded" "$m/.git/slots-objects"
+  rm -f "$m/.git/slots-head" "$m/.git/slots-main" "$m/.git/slots-shallow" "$m/.git/slots-actual" "$m/.git/slots-status"
 fi
 # The input copy lives outside the mirror, under its own use. Its flock (fd 8) is held by this shell and by the command, which inherits it,
 # so a cleaner that cannot take the lock never deletes a copy something may still read. The server removes the copy after the use ends.
@@ -2936,7 +2932,7 @@ git_snapshot() (
     read -r head parents <"$snapshot/slots-head" &&
     printf '%s\n' "$head" >"$snapshot/HEAD" &&
     printf '%s\n' "$main" >"$snapshot/slots-main" &&
-    source_status >"$dir/status1" &&
+    git --no-optional-locks status --porcelain -z >"$dir/status1" &&
     cp "$index" "$snapshot/index" &&
     GIT_INDEX_FILE="$snapshot/index" git -c core.fsmonitor=false update-index --no-fsmonitor --no-untracked-cache --no-split-index || exit 1
 
@@ -2974,59 +2970,17 @@ git_snapshot() (
     echo "slots-run: Git snapshots require a full index and a checkout without submodules" >&2
     exit 1
   fi
-  # The Git objects of a hidden file stay here too: every version in the history of the tips and in the index, under its path and the names it
-  # had before an exact rename, also when a readable file has the same content (that file is still copied from disk). Paths and object IDs are
-  # enough; no content is read.
-  : >"$dir/excluded"
-  if [ -s "$dir/hidden" ]; then
-    git log --no-show-signature --format= --raw -z --no-abbrev -M100% --root --diff-merges=separate "$@" -- >"$dir/history" &&
-      GIT_INDEX_FILE="$snapshot/index" git diff-index --cached --raw -z --no-abbrev -M100% "$head" -- >>"$dir/history" &&
-      perl -e '
-        open my $h, "<", $ARGV[0] or die "$ARGV[0]: $!\n";
-        chomp(my @hidden = <$h>);
-        my (%at, %before);
-        local $/ = "\0";
-        open my $l, "<", $ARGV[1] or die "$ARGV[1]: $!\n";
-        while (defined(my $change = <$l>)) {
-          next unless $change =~ /\A\n*:\d+ \d+ ([0-9a-f]+) ([0-9a-f]+) ([A-Z])\d*\0\z/;
-          my ($from, $to, $kind) = ($1, $2, $3);
-          chomp(my $old = <$l>);
-          my $new = $old;
-          if ($kind eq "R") { chomp($new = <$l>); $before{$new}{$old} = 1 }
-          $at{$old}{$from} = $at{$new}{$to} = 1;
-        }
-        open my $i, "<", $ARGV[2] or die "$ARGV[2]: $!\n";
-        while (defined(my $entry = <$i>)) {
-          chomp $entry;
-          my ($id, $path) = $entry =~ /\A\d+ ([0-9a-f]+) \d\t(.*)\z/s or die "unexpected index entry\n";
-          $at{$path}{$id} = 1;
-        }
-        my %seen = map { ($_, 1) } @hidden;
-        for (my $n = 0; $n < @hidden; $n++) { push @hidden, grep { !$seen{$_}++ } keys %{$before{$hidden[$n]} || {}} }
-        my %gone = map { %{$at{$_} || {}} } @hidden;
-        print "$_\n" for sort grep { !/\A0+\z/ } keys %gone;
-      ' "$dir/hidden" "$dir/history" "$dir/index-entries" >"$dir/excluded" || exit 1
-  fi
-  if [ -s "$dir/excluded" ]; then
-    cp "$dir/excluded" "$snapshot/slots-excluded" &&
-      git rev-list --objects --missing=error --stdin <"$dir/revisions" >"$dir/objects" &&
-      awk 'FILENAME == ARGV[1] { excluded[$0] = 1; next } !($1 in excluded)' "$dir/excluded" "$dir/objects" >"$dir/packed" &&
-      git pack-objects "$snapshot/objects/pack/pack" <"$dir/packed" >/dev/null
-  else
-    git pack-objects --revs --missing=error "$snapshot/objects/pack/pack" <"$dir/revisions" >/dev/null
-  fi || {
+  if ! git pack-objects --revs --missing=error "$snapshot/objects/pack/pack" <"$dir/revisions" >/dev/null; then
     echo "slots-run: could not pack Git history and index objects" >&2
     exit 1
-  }
+  fi
   if [ -n "$main" ]; then
     git -c core.logAllRefUpdates=false --git-dir="$snapshot" update-ref refs/remotes/origin/main "$main" || exit 1
   fi
 
-  for option in core.fileMode core.symlinks core.ignoreCase core.precomposeUnicode core.autocrlf core.eol status.renames status.showUntrackedFiles; do
+  for option in core.fileMode core.symlinks core.ignoreCase core.precomposeUnicode core.autocrlf core.eol diff.renames status.renames status.showUntrackedFiles; do
     if value=$(git config --get "$option"); then git --git-dir="$snapshot" config "$option" "$value" || exit 1; fi
   done
-  # As source_status lists here: the other machine does not have the objects left out.
-  if [ -s "$dir/hidden" ]; then git --git-dir="$snapshot" config status.renames false || exit 1; fi
   perl -e '
     my @lists;
     for (@ARGV[0, 1]) { open my $f, "<", $_ or die "$_: $!\n"; chomp(my @l = <$f>); push @lists, \@l }
@@ -3052,23 +3006,7 @@ git_snapshot() (
   done >"$snapshot/info/exclude"
 )
 
-# git status of the source. With a file this session cannot read ($dir/hidden), renames are not looked for: finding one reads the contents.
-source_status() (
-  cd "$root" || exit 1
-  [ ! -s "$dir/hidden" ] || set -- -c status.renames=false
-  GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1 git "$@" --no-optional-locks status --porcelain -z
-)
-
-# history_paths: every path added anywhere in the history the snapshot carries, so that one removed since is asked about too. Names only.
-history_paths() (
-  cd "$root" || exit 1
-  export GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1
-  set -- HEAD
-  ! git rev-parse --verify --quiet refs/remotes/origin/main >/dev/null || set -- "$@" refs/remotes/origin/main
-  git log --no-show-signature --format= --name-only -z --no-renames --diff-filter=A --root --diff-merges=combined "$@" --
-)
-
-# unreadable_paths <NUL list>...: the listed paths, one per line, that this session cannot even look at: a read rule of an agent sandbox answers
+# unreadable_paths <NUL list>: the listed paths, one per line, that this session cannot even look at: a read rule of an agent sandbox answers
 # EPERM (a folder without search permission EACCES). git status passes over such a tracked file in silence, and no copy of the folder can hold it.
 unreadable_paths() (
   cd "$root" || exit 1
@@ -3078,7 +3016,7 @@ unreadable_paths() (
     next if $seen{$_}++ || lstat($_) || !($!{EPERM} || $!{EACCES});
     die "slots-run: paths with newlines are unsupported\n" if /\n/;
     print "$_\n";
-  ' "$@"
+  ' "$1"
 )
 
 git_worktree_list() (
@@ -3506,13 +3444,13 @@ remote_prepare() {
   [ -z "$gitmode" ] || key=$key-git
   return_state_open
   capture_scratch() {
-    rm -rf "$dir/files" "$dir/files0" "$dir/worktree-files" "$dir/raw1" "$dir/raw2" "$dir/status0" "$dir/status1" "$dir/status2" "$dir/paths" "$dir/hidden" "$dir/hidden-tracked" "$dir/history" "$dir/history-paths" "$dir/index-entries" "$dir/excluded" "$dir/objects" "$dir/packed" "$dir/ignored" "$dir/revisions" "$dir/reachable" "$dir/tree-objects" "$dir/index-objects" "$dir/base.json" "$dir/include-stage" "$dir/include-files" "$dir/include-files0" "$dir/upload.tar" "$dir/upload.gz" "$dir"/upload.part.* "$dir/.git"
+    rm -rf "$dir/files" "$dir/files0" "$dir/worktree-files" "$dir/raw1" "$dir/raw2" "$dir/status0" "$dir/status1" "$dir/status2" "$dir/paths" "$dir/hidden" "$dir/hidden-tracked" "$dir/index-entries" "$dir/ignored" "$dir/revisions" "$dir/reachable" "$dir/tree-objects" "$dir/index-objects" "$dir/base.json" "$dir/include-stage" "$dir/include-files" "$dir/include-files0" "$dir/upload.tar" "$dir/upload.gz" "$dir"/upload.part.* "$dir/.git"
   }
   capture_attempt=0
   while :; do
   capture_attempt=$((capture_attempt + 1))
   if [ -n "$gitmode" ]; then
-    if ! git_worktree_list || ! cp "$dir/paths" "$dir/raw1" || ! history_paths >"$dir/history-paths" || ! unreadable_paths "$dir/paths" "$dir/history-paths" >"$dir/hidden" || ! source_status >"$dir/status0" || ! git_snapshot; then
+    if ! (cd "$root" && GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1 git --no-optional-locks status --porcelain -z) >"$dir/status0" || ! git_worktree_list || ! cp "$dir/paths" "$dir/raw1" || ! unreadable_paths "$dir/paths" >"$dir/hidden" || ! git_snapshot; then
       echo "slots-run: could not capture a standalone Git snapshot" >&2; setup_step=git-snapshot; retry=1; return 69
     fi
   else
@@ -3570,7 +3508,7 @@ remote_prepare() {
         COPYFILE_DISABLE=1 tar -rf "$dir/upload.tar" --no-recursion -C "$dir/include-stage" --null -T "$dir/include-files0";
       }; } &&
       COPYFILE_DISABLE=1 tar -rf "$dir/upload.tar" -C "$dir" .git; } || archive_ok=
-    source_status >"$dir/status2" || { setup_step=git-snapshot; retry=1; return 69; }
+    (cd "$root" && GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1 git --no-optional-locks status --porcelain -z) >"$dir/status2" || { setup_step=git-snapshot; retry=1; return 69; }
     (cd "$root" && git ls-files -z -co --deduplicate --exclude-standard) >"$dir/raw2" || { setup_step=git-snapshot; retry=1; return 69; }
     if ! cmp -s "$dir/status0" "$dir/status1" || ! cmp -s "$dir/status0" "$dir/status2" || ! cmp -s "$dir/raw1" "$dir/raw2"; then
       if [ "$capture_attempt" -ge 3 ]; then

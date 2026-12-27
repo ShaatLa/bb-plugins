@@ -460,26 +460,11 @@ with `EPERM` or `EACCES`, and `git status` passes over a hidden tracked file.
 They are not copied, with or without `--git`, and one line on stderr names them:
 `slots-run: not copied to <machine>, this session cannot read: <paths>`. A test
 that needs one fails there as it would here. In a `--git` copy `git status` shows
-what it shows here, except that renames are listed as a deletion and an
-addition. A session that can read the files copies them.
+what it shows here. A session that can read the files copies them.
 
-The snapshot of a `--git` run also leaves out the Git objects of a hidden
-file: every version in the history of `HEAD` and `origin/main` and in the index,
-under its path and the names it had before an exact rename, also when a readable
-file has the same content (that file is still copied from disk). Commit IDs stay
-the same. A command there that needs such an object, for example `git show`,
-`git log -p`, a diff over a commit that changed the file, `git clone` or
-`git worktree add` of the mirror, fails; so can `git diff` of a changed readable
-file that shares such an object. Contents are not compared, so a rename with edits
-does not carry the earlier name. A mirror keeps no objects from an earlier run:
-its Git metadata is deleted when the run ends, and again before the next one
-unpacks.
-
-Every `--git` run lists the paths of that history, without reading any content, so
-a file removed since that the session still cannot look at is covered and named
-too. A removed file is recognized only while looking at its path still fails. A
-macOS sandbox rule, as a Claude session has, answers "no such file" for a removed
-file, so there its versions are sent.
+The Git history of a `--git` copy is sent as usual, so it holds the committed
+and staged versions of such a file. The wrapper does not write them into the
+folder of the copy.
 
 **Links in the shipped tree.** Before anything is sent, the wrapper reads the archive it just wrote (the one
 it hashes and uploads, `--include` entries too) and refuses a symlink whose target the other machine cannot
