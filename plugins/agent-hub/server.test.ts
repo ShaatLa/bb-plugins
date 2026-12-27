@@ -1442,6 +1442,15 @@ it('finds the owner’s older messages and tells answers from quotes, whether th
  expect(await harness.behavior.callRpc('ownMessages',{threadId:'t'})).toEqual({messages:answers});
  expect(searches).toBe(read);
 });
+it('looks up no question for a message already known to answer one', async () => {
+ const {db,harness}=setup();
+ const add=db.prepare("INSERT INTO items(id,kind,thread_id,status,question,question_seq,answers_ask,created_at,updated_at) VALUES (?,'mine','t','answered','> Question\n\nYes',?,1,2,2)");
+ for (let seq=1; seq<=20; seq++) add.run(`ans_${seq}`,seq);
+ const prepare=vi.spyOn(db,'prepare');
+ const out=await harness.behavior.callRpc('ownMessages',{threadId:'t'}) as {messages:{answer:boolean}[]};
+ expect(out.messages.filter(m=>m.answer)).toHaveLength(20);
+ expect(prepare.mock.calls.filter(([sql])=>sql.includes('instr(question'))).toHaveLength(0);
+});
 describe('owed answers', () => {
  const day=24*60*60*1000, now=10*day;
  function owedSeed(db:Database.Database,id:string,at=now-1000) {

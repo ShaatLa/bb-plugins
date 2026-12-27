@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import {afterEach,expect,it,vi} from 'vitest';
-import {cleanup,fireEvent} from '@testing-library/react';
+import {act,cleanup,fireEvent,waitFor} from '@testing-library/react';
 import {renderSlot} from '@get-bb/plugin-sdk/testing/app';
 import {ConversationOutline} from './conversation-outline';
 afterEach(() => { cleanup(); localStorage.clear(); });
@@ -68,17 +68,28 @@ it('closes on Escape with focus still on the button, and keeps the list inside t
 });
 it('filters to the owner’s messages, with or without their answers, and remembers the choice for every chat', async () => {
   const conversationOutline=vi.fn(async()=>({items:[[2,'Own request'],[4,'[bb message from thread:thr_sender] Review done'],[6,'> Ship it? yes'],[8,'/compact']].map(([seq,preview])=>({id:`thr_example:user-seed:${seq}`,role:'user',preview})),maxSeq:8}));
-  const own=vi.fn(()=>({messages:[{seq:2,answer:false},{seq:6,answer:true}]})), options={rpc:{ownMessages:own},sdk:{threads:{conversationOutline}}} as any;
+  let resolve!:(value:{messages:{seq:number;answer:boolean}[]})=>void;
+  const pending=new Promise<{messages:{seq:number;answer:boolean}[]}>(done=>{resolve=done;}), own=vi.fn(()=>pending), options={rpc:{ownMessages:own},sdk:{threads:{conversationOutline}}} as any;
   const slot=renderSlot({component:ConversationOutline},{threadId:'thr_example',onJump:()=>{}},options);
   const toggle=()=>fireEvent.click(slot.getByRole('button',{name:'Thread table of contents'}));
   const rows=()=>Array.from(slot.getByRole('dialog').querySelectorAll('button[title]')).map(b=>b.textContent);
   const press=(name:string)=>fireEvent.click(slot.getByRole('button',{name}));
   const pressed=()=>Array.from(slot.getByRole('group',{name:'Filter messages'}).querySelectorAll('[aria-pressed=true]')).map(b=>b.textContent);
   toggle(); await slot.findByRole('button',{name:'Own request'});
-  expect(own).toHaveBeenCalledWith({threadId:'thr_example'});
+  expect(own).not.toHaveBeenCalled();
   expect(pressed()).toEqual(['All']); expect(rows()).toHaveLength(4);
-  press('Mine'); expect(rows()).toEqual(['Ship it? yes','Own request']);
+  const loading=()=>slot.queryByRole('status')?.textContent;
+  expect(loading()).toBeUndefined();
+  // Until the owner's messages arrive, either Mine filter says so and claims no empty result.
+  for (const name of ['Mine, excl. answers','Mine']) { press(name); expect([loading(),rows(),slot.queryByText('No messages match this filter.')]).toEqual(['Loading messages…',[],null]); }
+  expect(own).toHaveBeenCalledWith({threadId:'thr_example'});
+  await act(async()=>{ resolve({messages:[{seq:2,answer:false},{seq:6,answer:true}]}); });
+  expect(loading()).toBeUndefined(); expect(rows()).toEqual(['Ship it? yes','Own request']);
   press('Mine, excl. answers'); expect(rows()).toEqual(['Own request']);
+  press('All'); expect(rows()).toHaveLength(4);
+  press('Mine'); expect(rows()).toEqual(['Ship it? yes','Own request']);
+  expect([conversationOutline.mock.calls.length,own.mock.calls.length]).toEqual([1,1]);
+  press('Mine, excl. answers');
   cleanup();
   const other=renderSlot({component:ConversationOutline},{threadId:'thr_other',onJump:()=>{}},{rpc:{ownMessages:()=>({messages:[]})},sdk:{threads:{conversationOutline}}} as any);
   fireEvent.click(other.getByRole('button',{name:'Thread table of contents'}));
@@ -93,6 +104,30 @@ it('shows All when the owner’s messages cannot be read, and the error only und
   expect(slot.queryByRole('alert')).toBeNull();
   fireEvent.click(slot.getByRole('button',{name:'Mine'}));
   expect((await slot.findByRole('alert')).textContent).toContain('store unavailable');
+  expect(slot.queryByRole('status')).toBeNull();
   expect(slot.queryByRole('button',{name:'Own request'})).toBeNull();
   expect(slot.queryByText('No messages match this filter.')).toBeNull();
+});
+it('asks for the owner’s messages only under a Mine filter, once per open', async () => {
+  const conversationOutline=vi.fn(async()=>({items:[{id:'thr_example:user-seed:2',role:'user',preview:'Own request'}],maxSeq:2})), own=vi.fn(()=>({messages:[{seq:2,answer:false}]}));
+  const slot=renderSlot({component:ConversationOutline},{threadId:'thr_example',onJump:()=>{}},{rpc:{ownMessages:own},sdk:{threads:{conversationOutline}}} as any);
+  const toggle=()=>fireEvent.click(slot.getByRole('button',{name:'Thread table of contents'}));
+  for (let i=0;i<5;i++) { toggle(); await slot.findByRole('button',{name:'Own request'}); toggle(); }
+  expect([conversationOutline.mock.calls.length,own.mock.calls.length]).toEqual([5,0]);
+  // A saved Mine filter asks for both at once, again on each open.
+  localStorage.setItem('answers:outline-filter','mine');
+  for (let i=1;i<=2;i++) { toggle(); await slot.findByRole('button',{name:'Own request'}); expect(own).toHaveBeenCalledTimes(i); toggle(); }
+});
+it('drops a late answer for the chat shown before', async () => {
+  localStorage.setItem('answers:outline-filter','mine');
+  const conversationOutline=vi.fn(async({threadId}:{threadId:string})=>({items:[{id:`${threadId}:user-seed:2`,role:'user',preview:`Request in ${threadId}`}],maxSeq:2}));
+  const late:((value:{messages:{seq:number;answer:boolean}[]})=>void)[]=[], own=vi.fn(()=>new Promise(resolve=>late.push(resolve)));
+  const slot=renderSlot({component:ConversationOutline},{threadId:'thr_one',onJump:()=>{}},{rpc:{ownMessages:own},sdk:{threads:{conversationOutline}}} as any);
+  fireEvent.click(slot.getByRole('button',{name:'Thread table of contents'}));
+  slot.rerender(<ConversationOutline threadId="thr_two" onJump={()=>{}} />);
+  await waitFor(()=>expect(own).toHaveBeenCalledTimes(2));
+  await act(async()=>{ late[1]!({messages:[{seq:2,answer:false}]}); });
+  await slot.findByRole('button',{name:'Request in thr_two'});
+  await act(async()=>{ late[0]!({messages:[]}); });
+  expect(slot.getByRole('button',{name:'Request in thr_two'})).toBeTruthy();
 });

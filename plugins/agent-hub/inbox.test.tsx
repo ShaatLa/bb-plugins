@@ -563,6 +563,39 @@ it('splits a late answer from its question when an update arrived in between', a
   await waitFor(() => expect(question.hasAttribute('data-flash')).toBe(true));
   expect(within(answer as HTMLElement).getByRole('button', { name:'More' })).toBeTruthy(); expect(within(question as HTMLElement).queryByRole('button', { name:'More' })).toBeNull();
 });
+it('splits a late answer only when a message falls strictly between, whatever order the marks come in', () => {
+  const mine = (id: string, createdAt: number, answeredAt: number) => ({ ...base, id, createdAt, answeredAt });
+  const parts = (...items: Item[]) => conversation(items.map(item => [item]), false).entries.flatMap(({ group, part }) => part === 'question' ? [group[0]!.id] : []);
+  // Marks on the question's or the answer's own instant do not come between them.
+  expect(parts(mine('ans_a', 1, 4), mine('ans_b', 1, 1), mine('ans_c', 4, 4))).toEqual([]);
+  // ans_a's late answer puts the largest mark first; the others are still found between their own question and answer.
+  expect(parts(mine('ans_a', 1, 100), mine('ans_b', 2, 8), mine('ans_c', 5, 5), mine('ans_d', 20, 30))).toEqual(['ans_a', 'ans_b']);
+});
+it('reads each history row box at most once in a scroll frame and keeps the place by the top row', async () => {
+  const items = Array.from({ length:20 }, (_, i) => ({ ...base, id:`ans_${i}`, question:`Question ${i}`, createdAt:1000 + 2 * i, answeredAt:1001 + 2 * i })).reverse();
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
+  let reads = 0, scrolled = 1400;
+  for (const [name, value] of [['clientHeight', 500], ['clientWidth', 400], ['scrollHeight', 2000]] as const) vi.spyOn(HTMLElement.prototype, name, 'get').mockReturnValue(value);
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+    const row = this.closest<HTMLElement>('[data-history-ids]'); if (row === this) reads++;
+    const top = row ? Number(row.dataset.historyIds!.split('_')[1]) * 100 - scrolled : 0;
+    return { top, bottom:top + (row ? 100 : 500), left:0, right:400, width:400, height:row ? 100 : 500 } as DOMRect;
+  });
+  try {
+    const { slot, recipients } = setup({ list: () => ({ items, nextCursor:null }) }); fireEvent.click(await recipients.findByRole('option'));
+    await waitFor(() => expect(slot.container.querySelectorAll('[aria-label=History] [data-history-ids]')).toHaveLength(20));
+    const view = slot.container.querySelector('[aria-label=History]')!.closest('.overflow-auto') as HTMLElement;
+    const frame = () => act(async () => { await new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))); });
+    await frame(); fireEvent.wheel(view); await frame();
+    scrolled = 1410; view.scrollTop = 1410; reads = 0; fireEvent.scroll(view); await frame();
+    expect(reads).toBeLessThanOrEqual(22);
+    const saved = () => JSON.parse(localStorage.getItem('bb-plugin-answers:page:scroll')!).thr_one;
+    await waitFor(() => expect(saved()).toMatchObject({ anchor:'ans_14', offset:-10 }));
+    // A reflow before the place is saved brings another row to the top, with no scroll frame to note it.
+    fireEvent.scroll(view); await frame(); scrolled = 1630;
+    await waitFor(() => expect(saved()).toMatchObject({ anchor:'ans_16', offset:-30 }));
+  } finally { vi.unstubAllGlobals(); }
+});
 it('keeps an immediately answered question paired', async () => {
   const quick = { ...late, interim:null, answeredAt:asked + minute };
   const { slot, recipients } = setup({ list: () => ({ items:[between, quick], nextCursor:null }) }); fireEvent.click(await recipients.findByRole('option'));

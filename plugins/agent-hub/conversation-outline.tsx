@@ -20,13 +20,22 @@ export function ConversationOutline({ threadId, onJump }: { threadId: string; on
   const [items, setItems] = useState<Awaited<ReturnType<typeof sdk.threads.conversationOutline>>['items'] | null>(null), [own, setOwn] = useState<Map<number, boolean> | string | null>(null);
   useEffect(() => {
     if (!open) return;
-    let live = true; setError(''); setItems(null); setOwn(null);
+    let live = true; setError(''); setItems(null);
     void sdk.threads.conversationOutline({threadId,role:'user'}).then(result => { if (live) setItems(result.items); }).catch(e => { if (live) setError(String(e)); });
-    void rpc.call('ownMessages',{threadId}).then(result => { if (live) setOwn(new Map(result.messages.map(m => [m.seq, m.answer]))); }).catch(e => { if (live) setOwn(String(e)); });
     const close = (event: Event) => { if (!root.current?.contains(event.target as Node)) setOpen(false); };
     document.addEventListener('pointerdown', close);
     return () => { live = false; document.removeEventListener('pointerdown', close); };
-  }, [sdk, rpc, threadId, open]);
+  }, [sdk, threadId, open]);
+  // The owner's messages are read only once a Mine filter shows, then serve both until the outline closes or the chat changes.
+  const asked = useRef(''); if (!open) asked.current = ''; else if (filter !== 'all') asked.current = threadId;
+  const needsOwn = open && asked.current === threadId;
+  useEffect(() => {
+    setOwn(null);
+    if (!needsOwn) return;
+    let live = true;
+    void rpc.call('ownMessages',{threadId}).then(result => { if (live) setOwn(new Map(result.messages.map(m => [m.seq, m.answer]))); }).catch(e => { if (live) setOwn(String(e)); });
+    return () => { live = false; };
+  }, [rpc, threadId, needsOwn]);
   // Fixed under the button (above it when there is more room there), right-aligned to it, always inside the viewport; recomputed on resize and rotation.
   const [place, setPlace] = useState<{ top?: number; bottom?: number; left: number; width: number; maxHeight: number } | null>(null);
   useEffect(() => {
@@ -44,6 +53,6 @@ export function ConversationOutline({ threadId, onJump }: { threadId: string; on
     <div role="group" aria-label="Filter messages" className="mx-1 mb-1.5 flex shrink-0 gap-0.5 rounded-[7px] bg-muted p-0.5">{FILTERS.map(([id, label]) => <button type="button" key={id} aria-pressed={filter === id} className="answers-hit h-6 flex-auto whitespace-nowrap rounded-[5px] px-2 text-xs text-muted-foreground hover:text-foreground aria-pressed:bg-background aria-pressed:text-foreground aria-pressed:shadow-sm [&:is(.dark_*)]:aria-pressed:bg-state-active" onClick={() => pick(id)}>{label}</button>)}</div>
     {failure && <p role="alert">{failure}</p>}
     {/* Keyed by the filter, so another filter starts at the top. An entry is one line until the pointer or keyboard focus opens it in full: the native title tooltip does not show in the panel. */}
-    <div key={filter} className="min-h-0 overflow-auto">{loaded && !shown.length && <p className="px-2 py-1.5 text-xs text-muted-foreground">No messages match this filter.</p>}{shown.map(item => { const seq = seqOf(item.id), text = line(item.preview) || 'Attachments'; return <button type="button" key={item.id} title={text} className="block w-full truncate rounded px-2 py-1.5 text-left text-xs hover:bg-state-hover hover:whitespace-normal hover:break-words focus-visible:whitespace-normal focus-visible:break-words" onClick={() => { if (Number.isSafeInteger(seq)) onJump(seq); setOpen(false); }}>{text}</button>; })}</div>
+    <div key={filter} className="min-h-0 overflow-auto">{!loaded && !failure && filter !== 'all' && <p role="status" className="px-2 py-1.5 text-xs text-muted-foreground">Loading messages…</p>}{loaded && !shown.length && <p className="px-2 py-1.5 text-xs text-muted-foreground">No messages match this filter.</p>}{shown.map(item => { const seq = seqOf(item.id), text = line(item.preview) || 'Attachments'; return <button type="button" key={item.id} title={text} className="block w-full truncate rounded px-2 py-1.5 text-left text-xs hover:bg-state-hover hover:whitespace-normal hover:break-words focus-visible:whitespace-normal focus-visible:break-words" onClick={() => { if (Number.isSafeInteger(seq)) onJump(seq); setOpen(false); }}>{text}</button>; })}</div>
   </div>}</div>;
 }

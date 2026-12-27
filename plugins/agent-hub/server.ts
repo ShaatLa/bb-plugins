@@ -771,11 +771,11 @@ function start(bb: BbPluginApi, migrationError: string | null) {
       // so a quote that no stored question settles is looked for in the agent's messages from before the stored ones.
       let quoting: {row:Row;quote:string;key:string}[]=[];
       for (const row of rows) {
-        const quote=openingQuote(row.question as string);
+        // Already known to answer a question, from the time it was stored: nothing to look for.
+        const quote=row.answers_ask ? undefined : openingQuote(row.question as string);
         if (!quote) continue;
         const key=`${threadId}:${row.question_seq}:${quote}`;
-        if (answersStored(db,threadId,quote,row.created_at as number)) row.answers_ask=1;
-        if (row.answers_ask) continue;
+        if (answersStored(db,threadId,quote,row.created_at as number)) { row.answers_ask=1; continue; }
         if (foundInHistory.has(key)) row.answers_ask=Number(foundInHistory.get(key));
         else quoting.push({row,quote,key});
       }

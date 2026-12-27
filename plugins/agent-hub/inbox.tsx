@@ -106,16 +106,18 @@ export function conversation(groups: Item[][], more: boolean, carried: Item[][] 
     if (match) { pairs.set(group, match); taken.add(match); }
   }
   const forMeOf = new Set(pairs.values());
+  // Sorted once for the whole history, so each answer finds the first mark after its question by binary search.
   const marks = groups.filter(group => rank(group) === 0 && !forMeOf.has(group)).flatMap(([item]) =>
     item.kind === 'mine' ? [item.createdAt, activityAt(item)] : [activityAt(item)],
-  );
+  ).sort((a, b) => a - b);
+  const markBetween = (after: number, before: number) => { let low = 0, high = marks.length; while (low < high) { const mid = (low + high) >> 1; if (marks[mid]! > after) high = mid; else low = mid + 1; } return marks[low]! < before; };
   const placed: [number, Entry][] = [], orphans: Item[][] = [];
   const ask = (group: Item[]) => { if (more && group[0].createdAt < floor) orphans.push(group); else placed.push([group[0].createdAt, { group, part: 'question' }]); };
   carried.forEach(ask);
   for (const group of groups) {
     if (forMeOf.has(group)) continue;
     const asked = group[0].createdAt, at = activityAt(group.at(-1)!);
-    const split = group[0].kind === 'mine' && group.at(-1)!.answer !== null && marks.some(mark => mark > asked && mark < at);
+    const split = group[0].kind === 'mine' && group.at(-1)!.answer !== null && markBetween(asked, at);
     const question = pairs.get(group);
     if (question) placed.push([split ? asked : at, { group: question }]);
     if (split) { ask(group); placed.push([at, { group, part: 'answer' }]); }
@@ -181,6 +183,28 @@ const AT_BOTTOM = 2;
 // The row a pin or an anchor means: the element itself while it is in the page, else the one now carrying the same id (a rebuilt row's old node has no box).
 const live = (node: HTMLElement, el: HTMLElement | null, selector: string) => el?.isConnected ? el : node.querySelector<HTMLElement>(selector);
 const rowOf = (id: string) => `[aria-label=History] [data-history-ids~="${CSS.escape(id)}"]`;
+const HISTORY_ROWS = '[aria-label=History] [data-history-ids]';
+// The history rows on screen, reading each row's box once. A row sliding in can sit below the view ahead of one still in
+// it, so every row is looked at. first: the row the reader's place is kept by (the first ending below the view's top).
+function rowsInView(node: HTMLElement) {
+  const box = node.getBoundingClientRect(), shown: HTMLElement[] = [];
+  let first: { row: HTMLElement; top: number } | undefined;
+  for (const row of Array.from(node.querySelectorAll<HTMLElement>(HISTORY_ROWS))) {
+    const rect = row.getBoundingClientRect();
+    if (rect.bottom <= box.top + 1) continue;
+    first ??= { row, top: rect.top };
+    if (rect.top < box.bottom - 1) shown.push(row);
+  }
+  return { view: box.top, first, shown };
+}
+// The row to save the reader's place by: the last frame's while it still crosses the view's top, else looked for again (a
+// resize or reflow can bring another row there before the next frame).
+function placeRow(node: HTMLElement, held: HTMLElement | null) {
+  const view = node.getBoundingClientRect().top;
+  let row = held?.isConnected ? held : undefined, box = row?.getBoundingClientRect();
+  if (!box || box.top > view + 1 || box.bottom <= view + 1) row = Array.from(node.querySelectorAll<HTMLElement>(HISTORY_ROWS)).find(el => (box = el.getBoundingClientRect()).bottom > view + 1);
+  return row && { row, offset: box!.top - view };
+}
 export const atEnd = (node: HTMLElement) => node.scrollHeight - node.scrollTop - node.clientHeight <= AT_BOTTOM;
 // A reader at the bottom follows new content to its end, a long reply too (its start scrolls away above, as the owner chose).
 export const followTo = (top: number, height: number, client: number) => Math.max(top, height - client);
@@ -1238,11 +1262,11 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
     position.current = { height: node.scrollHeight, top: node.scrollTop, bottom: node.scrollHeight - node.scrollTop - node.clientHeight < AT_BOTTOM, fresh: false, prepend: false, shown: shownPages };
   }, [pages, depth]);
   const visibleOpenIds = useRef(new Set<string>());
-  const recordVisible = (node: HTMLElement, rows = Array.from(node.querySelectorAll<HTMLElement>('[aria-label=History] [data-history-ids]'))) => {
-    const box = node.getBoundingClientRect(), next = new Set<string>();
+  // The top row of the last scroll frame, so saving the place does not walk the history again.
+  const topRow = useRef<HTMLElement | null>(null);
+  const recordVisible = (node: HTMLElement, rows = rowsInView(node).shown) => {
+    const next = new Set<string>();
     for (const row of rows) {
-      const rect = row.getBoundingClientRect();
-      if (rect.bottom <= box.top + 1 || rect.top >= box.bottom - 1) continue;
       if (row.querySelector('[data-update-group] button[aria-expanded="false"]')) continue;
       for (const id of (row.dataset.historyIds ?? '').split(' ')) if (id) next.add(id);
     }
@@ -1321,7 +1345,7 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
     // el is the first visible block of that card (its row when it has none): an image above the reading line growing inside the
     // card's first block moves the blocks under it, not the card's top. rowOffset serves the row found again by id.
     let anchor: { el: HTMLElement; id: string; itemId?: string; offset: number; rowOffset: number } | null = null;
-    const remember = () => { const view = node.getBoundingClientRect().top, rows = Array.from(node.querySelectorAll<HTMLElement>('[aria-label=History] [data-history-ids]')), row = rows.find(row => row.getBoundingClientRect().bottom > view + 1), items = Array.from(row?.querySelectorAll<HTMLElement>('[data-item-id]') ?? []), itemEl = items.find(item => item.getBoundingClientRect().bottom > view + 1) ?? items[0], grouped = !!row?.querySelector('[data-update-group]'), el = row && (Array.from((grouped ? itemEl : row.firstElementChild)?.children ?? []) as HTMLElement[]).find(block => block.getBoundingClientRect().bottom > view + 1) || (grouped ? itemEl : row) || row; anchor = row && el ? { el, id: row.dataset.historyIds!.split(' ')[0]!, itemId: itemEl?.dataset.itemId, offset: el.getBoundingClientRect().top - view, rowOffset: (itemEl ?? row).getBoundingClientRect().top - view } : null; recordVisible(node, rows); };
+    const remember = () => { const { view, first: top, shown } = rowsInView(node), row = top?.row, items = Array.from(row?.querySelectorAll<HTMLElement>('[data-item-id]') ?? []), itemEl = items.find(item => item.getBoundingClientRect().bottom > view + 1) ?? items[0], grouped = !!row?.querySelector('[data-update-group]'), el = row && (Array.from((grouped ? itemEl : row.firstElementChild)?.children ?? []) as HTMLElement[]).find(block => block.getBoundingClientRect().bottom > view + 1) || (grouped ? itemEl : row) || row; const topOf = (element: HTMLElement) => (element === row ? top!.top : element.getBoundingClientRect().top) - view; anchor = row && el ? { el, id: row.dataset.historyIds!.split(' ')[0]!, itemId: itemEl?.dataset.itemId, offset: topOf(el), rowOffset: topOf(itemEl ?? row) } : null; topRow.current = row ?? null; recordVisible(node, shown); };
     const anchored = () => { if (!anchor) return null; if (anchor.itemId) { const byItem = node.querySelector<HTMLElement>(`[aria-label=History] [data-item-id="${CSS.escape(anchor.itemId)}"]`); if (byItem?.closest('[data-update-group]')) { if (!anchor.el.isConnected || !byItem.contains(anchor.el)) anchor = { ...anchor, el: byItem, offset: anchor.rowOffset }; return anchor.el.isConnected ? anchor.el : byItem; } } const el = live(node, anchor.el, rowOf(anchor.id)); if (el && el !== anchor.el) anchor = { ...anchor, el, offset: anchor.rowOffset }; return el; };
     let anchorFrame = 0;
     const track = () => { if (!node.clientHeight || Date.now() - resizedAt.current < 500) return; if (node.clientHeight === height) { gap = node.scrollHeight - node.scrollTop - node.clientHeight; position.current = { ...position.current, height: node.scrollHeight, top: node.scrollTop, bottom: gap < AT_BOTTOM }; } content = node.scrollHeight; if (!anchorFrame) anchorFrame = requestAnimationFrame(() => { anchorFrame = 0; remember(); }); };
@@ -1578,7 +1602,7 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
   const replyWholeMessage = useCallback((target: ReplyTarget) => { if (target.threadId !== selected) return; recall.current = null; patchCompose(target.threadId, draft => ({ ...draft, replyTarget: target, historyInput: undefined })); requestAnimationFrame(() => document.querySelector<HTMLElement>('[role="textbox"][aria-label="Send message"]')?.focus()); }, [selected]);
   return <ReplyMessageContext.Provider value={replyWholeMessage}><FullTranscriptContext.Provider value={openTranscript}><EditSentContext.Provider value={editSentValue}><SentEditorContext.Provider value={sentEditor}><RefreshContext.Provider value={sharedRefresh}><AnsweringContext.Provider value={answering}><WorkBoardContext.Provider value={workBoard ?? null}><ComposerThread.Provider value={selected ?? null}><div ref={grid} className="relative grid h-full grid-cols-[minmax(0,1fr)]">
     {bbChat && selected ? <div className="flex min-h-0 min-w-0 flex-col">{mobileHeader}<ThreadChat key={selected} threadId={selected} variant="full" className="min-h-0 flex-1" /></div> :
-    <div className={`relative flex min-h-0 min-w-0 flex-col ${!selected ? 'max-[639px]:hidden' : ''}`}><div ref={scroll} onClickCapture={preserveMessageTop} inert={transcript || undefined} aria-hidden={transcript || undefined} style={transcript ? {visibility:'hidden'} : undefined} className="relative min-h-0 flex-1 overflow-auto [overflow-anchor:none]" onMouseUp={capture} onKeyUp={event => { if (event.key !== 'Escape' && event.key !== 'Tab') capture(event); }} onKeyDown={event => { if (event.key === 'Tab' && selectionBar && !event.shiftKey) { event.preventDefault(); popup.current?.querySelector<HTMLElement>('button')?.focus(); } }} onScroll={event => { const node = event.currentTarget; if (!node.clientHeight || latestFrame.current || Date.now() - resizedAt.current < 500) return; latestFrame.current = requestAnimationFrame(() => { latestFrame.current = 0; checkLatest(); position.current = { ...position.current, height: node.scrollHeight, top: node.scrollTop, bottom: node.scrollHeight - node.scrollTop - node.clientHeight < AT_BOTTOM }; if (selected && !position.current.fresh) { scrollPending.current = { threadId: selected, top: node.scrollTop, depth, ...(atEnd(node) ? { bottom: true as const } : {}) }; if (!scrollTimer.current) scrollTimer.current = setTimeout(() => { const pending = scrollPending.current; if (pending && pending.threadId === selected) { const view = node.getBoundingClientRect().top, first = Array.from(node.querySelectorAll<HTMLElement>('[aria-label=History] [data-history-ids]')).find(el => el.getBoundingClientRect().bottom > view + 1); if (first) Object.assign(pending, { anchor: first.dataset.historyIds!.split(' ')[0], offset: first.getBoundingClientRect().top - view }); } saveScroll(); }, 200); } }); }}>
+    <div className={`relative flex min-h-0 min-w-0 flex-col ${!selected ? 'max-[639px]:hidden' : ''}`}><div ref={scroll} onClickCapture={preserveMessageTop} inert={transcript || undefined} aria-hidden={transcript || undefined} style={transcript ? {visibility:'hidden'} : undefined} className="relative min-h-0 flex-1 overflow-auto [overflow-anchor:none]" onMouseUp={capture} onKeyUp={event => { if (event.key !== 'Escape' && event.key !== 'Tab') capture(event); }} onKeyDown={event => { if (event.key === 'Tab' && selectionBar && !event.shiftKey) { event.preventDefault(); popup.current?.querySelector<HTMLElement>('button')?.focus(); } }} onScroll={event => { const node = event.currentTarget; if (!node.clientHeight || latestFrame.current || Date.now() - resizedAt.current < 500) return; latestFrame.current = requestAnimationFrame(() => { latestFrame.current = 0; checkLatest(); position.current = { ...position.current, height: node.scrollHeight, top: node.scrollTop, bottom: node.scrollHeight - node.scrollTop - node.clientHeight < AT_BOTTOM }; if (selected && !position.current.fresh) { scrollPending.current = { threadId: selected, top: node.scrollTop, depth, ...(atEnd(node) ? { bottom: true as const } : {}) }; if (!scrollTimer.current) scrollTimer.current = setTimeout(() => { const pending = scrollPending.current; if (pending && pending.threadId === selected) { const place = placeRow(node, topRow.current); if (place) Object.assign(pending, { anchor: place.row.dataset.historyIds!.split(' ')[0], offset: place.offset }); } saveScroll(); }, 200); } }); }}>
       {!selected && <EmptyState icon="MessageQuestion" title="Pick a conversation">Answers are grouped by thread. Open one to read it from the start and reply with quotes.</EmptyState>}
       {/* A column at least as tall as the view, so a short chat still keeps the composer at the bottom, as bb's chat does; clip (not hidden, which would break sticky) cuts bb's hidden voice textarea that hangs 7px below the composer and made short chats scroll. */}
       {selected && <div data-chat-column className="flex min-h-full flex-col overflow-clip" style={{ '--scrollbar': `${scrollbar}px`, '--answers-header-height': `${headerHeight}px` } as CSSProperties}>{mobileHeader}{older && <p role="status" className="px-4 text-xs">Message is outside stored Agent Hub history — <button type="button" className="underline" onClick={openTranscript}>Full transcript</button></p>}<HistoryPage key={selected} threadId={selected} index={0} unread={current?.unread} {...{ depth, receive }} />{pages.at(-1)?.nextCursor && <EarlierLoader loading={windowLoading || pages.length < depth} enabled={settled} onLoad={() => { if (activeWindow) { void loadWindow(false); return; } position.current.prepend = true; setDepth(d => Math.max(d, pages.length + 1)); }} />}<ActivityContext.Provider value={activity}><WaitContext.Provider value={wait}><ActivityLabelContext.Provider value={activityLabel}><History launchBrief={launchBrief} key={selected} threadId={selected} groups={historyGroups} autoOpenKeys={autoOpenKeys} flash={flash} markId={mark.current} settled={settled && !transcript} onJump={jumpTo} /></ActivityLabelContext.Provider></WaitContext.Provider></ActivityContext.Provider>{activeWindow?.page.newerCursor && <EarlierLoader loading={windowLoading} label="Load newer" enabled={settled} onLoad={() => void loadWindow(true)} />}{optimistic.some(b => b.threadId === selected && !joined.includes(b)) && <ul inert aria-label="Sending" className="pl-4 pr-[max(0px,calc(1rem-var(--scrollbar,0px)))] [&>li]:border-t [&>li]:border-border-seam">{optimistic.filter(b => b.threadId === selected && !joined.includes(b)).map(b => <ItemCard key={b.id} item={sendingItem(b, recipients?.recipients.find(r => r.threadId === b.threadId))} chat markable={false} replyToOwn={false} />)}</ul>}
