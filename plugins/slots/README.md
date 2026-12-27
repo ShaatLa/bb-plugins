@@ -359,7 +359,7 @@ stderr text:
 | Field | Optional failure detail |
 | --- | --- |
 | `setupStep` | Preparation phase from the table above. |
-| `setupError` | `http-400` through `http-599`, or `transfer-timeout`, `upload-incomplete`, `upload-part-missing`, `upload-stale`, `budget-ended`, `unpack-failed`, `dependency-install`, `mirror-locked`, `mirror-unreturned`, `archive-failed`, or `write-failed`. Unknown errors have no code. |
+| `setupError` | `http-400` through `http-599`, or `transfer-timeout`, `upload-incomplete`, `upload-part-missing`, `upload-stale`, `budget-ended`, `unpack-failed`, `dependency-install`, `mirror-locked`, `mirror-unreturned`, `archive-failed`, or `write-failed`. A `git-verify` failure names the check that differed: `git-head`, `git-main`, `git-shallow`, `git-history` or `git-status`. Unknown errors have no code. |
 
 The field is absent when the phase is unknown: events recorded before it
 existed, a marker in the old form, a cancelled wrapper, an unexplained loss of
@@ -453,6 +453,33 @@ the returned files. When a `--git` command runs locally, the wrapper writes
 `slots-run: placement=local` to stderr and preserves the command's exit status.
 Git attributes stored outside the worktree and local filters such as Git LFS
 can change status and cause a local retry.
+
+**Files this session cannot read.** An agent sandbox may hide files of the
+worktree from a session, for example `*.pem` files: looking at such a path fails
+with `EPERM` or `EACCES`, and `git status` passes over a hidden tracked file.
+They are not copied, with or without `--git`, and one line on stderr names them:
+`slots-run: not copied to <machine>, this session cannot read: <paths>`. A test
+that needs one fails there as it would here. In a `--git` copy `git status` shows
+what it shows here, except that renames are listed as a deletion and an
+addition. A session that can read the files copies them.
+
+The snapshot of a `--git` run also leaves out the Git objects of a hidden
+file: every version in the history of `HEAD` and `origin/main` and in the index,
+under its path and the names it had before an exact rename, also when a readable
+file has the same content (that file is still copied from disk). Commit IDs stay
+the same. A command there that needs such an object, for example `git show`,
+`git log -p`, a diff over a commit that changed the file, `git clone` or
+`git worktree add` of the mirror, fails; so can `git diff` of a changed readable
+file that shares such an object. Contents are not compared, so a rename with edits
+does not carry the earlier name. A mirror keeps no objects from an earlier run:
+its Git metadata is deleted when the run ends, and again before the next one
+unpacks.
+
+Every `--git` run lists the paths of that history, without reading any content, so
+a file removed since that the session still cannot look at is covered and named
+too. A removed file is recognized only while looking at its path still fails. A
+macOS sandbox rule, as a Claude session has, answers "no such file" for a removed
+file, so there its versions are sent.
 
 **Links in the shipped tree.** Before anything is sent, the wrapper reads the archive it just wrote (the one
 it hashes and uploads, `--include` entries too) and refuses a symlink whose target the other machine cannot

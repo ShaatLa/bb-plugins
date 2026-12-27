@@ -1177,7 +1177,7 @@ it("records the failed setup step on place-end through the CLI and RPC and rejec
   expect((await done(first, "--outcome", "setup-failed", "--setup-step", "archive")).exitCode).toBe(0);
   expect((await ends()).filter(e => e.useId === first)).toHaveLength(1);
   expect((await ends()).find(e => e.useId === first)).toMatchObject({ setupStep: "upload", setupError: "http-413" });
-  for (const code of ["transfer-timeout", "upload-incomplete", "upload-part-missing", "upload-stale", "budget-ended", "unpack-failed", "dependency-install", "mirror-locked", "mirror-unreturned", "archive-failed", "write-failed", "http-400", "http-599"]) {
+  for (const code of ["transfer-timeout", "upload-incomplete", "upload-part-missing", "upload-stale", "budget-ended", "unpack-failed", "dependency-install", "mirror-locked", "mirror-unreturned", "archive-failed", "write-failed", "git-head", "git-main", "git-shallow", "git-history", "git-status", "http-400", "http-599"]) {
     const id = await use("code");
     expect(await h.invoke("done", { threadId: "a", useId: id }, false, { outcome: "setup-failed", setupError: code })).toMatchObject({ ok: true });
     expect((await ends()).find(e => e.useId === id)).toMatchObject({ setupError: code });

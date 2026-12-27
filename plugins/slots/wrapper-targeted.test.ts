@@ -217,7 +217,8 @@ it.each([
   expect(log.match(/slots done use-11/g)).toHaveLength(1);
   // Only a phase this wrapper or its runner names is recorded; a path, docker or old-format failure stays unknown.
   const step = { snapshot: "git-snapshot", include: "include-stage", manifest: "include-stage", archive: "archive", compression: "archive", encoding: "archive", upload: "upload", "setup marker": "git-verify" }[failure as string];
-  const error = failure === "compression" || failure === "archive" ? " --setup-error archive-failed" : "";
+  const code = { compression: "archive-failed", archive: "archive-failed", "setup marker": "git-status" }[failure as string];
+  const error = code ? ` --setup-error ${code}` : "";
   expect(log).toContain(step ? `slots done use-11 --outcome setup-failed --setup-step ${step}${error}\n` : "slots done use-11 --outcome ");
   if (!step) expect(log).not.toContain("--setup-step");
 });

@@ -163,7 +163,7 @@ it.each([
   expect(result.status, result.stderr + result.stdout).toBe(7);
   expect(result.stderr).toContain("retrying locally");
   const log = await w.log();
-  const error = ({ "a lock that never frees": "mirror-locked", "unpacking": "unpack-failed", "installing dependencies": "dependency-install" } as Record<string, string>)[_label];
+  const error = ({ "a lock that never frees": "mirror-locked", "unpacking": "unpack-failed", "installing dependencies": "dependency-install", "verifying Git": "git-head" } as Record<string, string>)[_label];
   expect(doneLines(log)).toEqual([`slots done use-1 --outcome setup-failed --setup-step ${step}${error ? ` --setup-error ${error}` : ""}`, "slots done use-1 --outcome exit:7"]);
   expect(log).toContain("--place local --why setup-failed --retry-of use-1");
 }, 90000); // a lock that never frees makes the runner try its takeover on each of its 600 waits before it gives up
