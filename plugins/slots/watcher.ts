@@ -24,7 +24,12 @@ export function createWatcher(options: WatcherOptions) {
   const environments = new Map<string, { at: number; path: string | null; hostId: string }>();
   const resetKeys = new Set<string>(), history: WatchRunStats[] = [];
   const within = (rootPath: string, candidatePath: string) => experimental_isHostPathWithin({ rootPath, candidatePath });
-  const match = (cwd: string) => groups.find(g => within(g.key, cwd));
+  // The deepest folder depends only on the set of folders: one search per cwd in a run, redone when a refresh changes the set.
+  const matches = new Map<string, string | undefined>();
+  const match = (cwd: string) => {
+    if (!matches.has(cwd)) matches.set(cwd, groups.find(g => within(g.key, cwd))?.key);
+    return matches.get(cwd);
+  };
   function bounded<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
     return new Promise((resolve, reject) => {
       const abort = () => reject(signal.reason);
@@ -90,6 +95,8 @@ export function createWatcher(options: WatcherOptions) {
     for (const key of new Set([...groups.map(g => g.key), ...next.map(g => g.key)])) {
       if (JSON.stringify(groups.find(g => g.key === key)) !== JSON.stringify(next.find(g => g.key === key))) resetKeys.add(key);
     }
+    const known = new Set(groups.map(g => g.key));
+    if (next.length !== known.size || next.some(g => !known.has(g.key))) matches.clear();
     groups = next; refreshedAt = now(); dirty = false;
     for (const [id, env] of environments) if (now() - env.at >= 300000) environments.delete(id);
   }
@@ -128,9 +135,9 @@ export function createWatcher(options: WatcherOptions) {
       usage = { ...usage, startAt: sample.startAt, endAt: sample.endAt, valid: sample.valid, unknownCores: sample.unknownCores };
       if (dirty || now() - refreshedAt >= 120000) await refresh(active.signal);
       if (sample.perPid.some(p => !match(p.cwd)) && now() - refreshedAt >= 60000 && now() - unmatchedAt >= 60000) { unmatchedAt = now(); await refresh(active.signal); }
-      for (const change of sample.cwdChanged) for (const cwd of [change.from, change.to]) { const g = match(cwd); if (g) resetKeys.add(g.key); }
+      for (const change of sample.cwdChanged) for (const cwd of [change.from, change.to]) { const key = match(cwd); if (key) resetKeys.add(key); }
       const subjects = groups.map(g => ({ ...g, threadIds: [...g.threadIds], cores: 0 }));
-      for (const p of sample.perPid) { const g = match(p.cwd); if (g) subjects.find(s => s.key === g.key)!.cores += p.cores; }
+      for (const p of sample.perPid) { const key = match(p.cwd); if (key) subjects.find(s => s.key === key)!.cores += p.cores; }
       usage.subjects = subjects; usage.resetKeys = [...resetKeys];
       const effects = await options.preview(usage), verified = new Set<string>();
       for (const effect of effects) if (effect.type === "notify" && effect.watch && !verified.has(effect.watch.holderThreadId ? `${effect.watch.subject.key}\0${effect.watch.holderThreadId}` : effect.watch.subject.key)) {
@@ -160,6 +167,7 @@ export function createWatcher(options: WatcherOptions) {
       usage = { ...usage, endAt: Math.max(usage.endAt, now()), valid: false, subjects: groups.map(g => ({ ...g, cores: 0 })) };
       if (options.enabled()) await options.commit(usage, new Set(), active.signal).catch(options.warn);
     } finally {
+      matches.clear();
       lastEndAt = usage.endAt;
       const delta = process.cpuUsage(cpu);
       history.push({ at: now(), durationMs: now() - begin, cpuMs: (delta.user + delta.system) / 1000, ...stats });

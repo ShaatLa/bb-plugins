@@ -18,24 +18,26 @@ export function updateWatch(host: HostState, leases: Lease[], input: Extract<Inp
   const heavy = leases.filter(l => l.hostId === input.hostId && l.pool === "heavy");
   const resets = new Set(input.resetKeys);
   const changedFamilies = new Set<string>();
+  const present = new Map(input.subjects.map(s => [s.key, s]));
   for (const [key, previous] of Object.entries(w.subjects)) {
-    const current = input.subjects.find(s => s.key === key);
+    const current = present.get(key);
     if (!current || JSON.stringify([...previous.threadIds].sort()) !== JSON.stringify([...current.threadIds].sort()) || JSON.stringify([...(previous.ancestorThreadIds ?? [])].sort()) !== JSON.stringify([...(current.ancestorThreadIds ?? [])].sort())) {
       for (const id of [...previous.threadIds, ...(previous.ancestorThreadIds ?? [])]) changedFamilies.add(id);
     }
   }
   for (const [key, s] of Object.entries(w.subjects)) {
-    if (!accepted || resets.has(key) || !input.subjects.some(g => g.key === key)) { s.intervals = []; s.episode = false; }
+    if (!accepted || resets.has(key) || !present.has(key)) { s.intervals = []; s.episode = false; }
     // Absence resets idle and episode tracking; only an unexpired alert cooldown needs retention.
-    if (!input.subjects.some(g => g.key === key) && (s.lastAlertAt === null || input.endAt - s.lastAlertAt >= 1800000)) delete w.subjects[key];
+    if (!present.has(key) && (s.lastAlertAt === null || input.endAt - s.lastAlertAt >= 1800000)) delete w.subjects[key];
   }
   for (const subject of input.subjects) {
-    const s = w.subjects[subject.key] ??= { threadIds: [], intervals: [], episode: false, lastAlertAt: null, seenAt: input.endAt };
+    const key = subject.key;
+    const s = w.subjects[key] ??= { threadIds: [], intervals: [], episode: false, lastAlertAt: null, seenAt: input.endAt };
     const membershipChanged = JSON.stringify([...s.threadIds].sort()) !== JSON.stringify([...subject.threadIds].sort()) || JSON.stringify([...(s.ancestorThreadIds ?? [])].sort()) !== JSON.stringify([...(subject.ancestorThreadIds ?? [])].sort());
-    if (membershipChanged) resets.add(subject.key);
+    if (membershipChanged) resets.add(key);
     s.seenAt = input.endAt; s.threadIds = [...subject.threadIds]; s.ancestorThreadIds = [...(subject.ancestorThreadIds ?? [])];
-    if (membershipChanged || resets.has(subject.key)) { s.intervals = []; s.episode = false; }
-    const usable = accepted && !membershipChanged && !resets.has(subject.key);
+    if (membershipChanged || resets.has(key)) { s.intervals = []; s.episode = false; }
+    const usable = accepted && !membershipChanged && !resets.has(key);
     const covered = [...subject.threadIds, ...(subject.ancestorThreadIds ?? [])].some(id => heavy.some(l => l.holderThreadId === id) || (w.heavyEndAt[id] ?? -1) > input.startAt);
     if (covered) { s.intervals = []; s.episode = false; }
     else if (usable) {

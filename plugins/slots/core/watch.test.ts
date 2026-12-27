@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
 import { apply, initialState } from "./index.js";
+import { updateWatch } from "./watch.js";
 import { DEFAULT_SETTINGS, type Input, type Lease } from "../contract.js";
 import { stateSchema } from "../schemas.js";
 function setup() {
@@ -145,4 +146,60 @@ it("a service lease neither covers load nor gets idle notices", () => {
   let r; for(let t=150000;t<1500000;t+=120000) r=h.usage(t,t+120000,0);
   expect(notices(r!,'idle-lease')).toHaveLength(0);
   expect(h.state.leases[0].idle).toBeUndefined();
+});
+it("reads each group key a constant number of times on an unchanged set", () => {
+  const reads = (count: number) => {
+    const h = setup(); let total = 0;
+    const subjects = Array.from({ length: count }, (_, i) => ({ threadIds: ["t" + i], cores: 0, get key() { total++; return "/repo/" + i; } }));
+    const host = structuredClone(h.state.hosts.h);
+    const usage = (startAt: number, endAt: number) => updateWatch(host, [], { type: "usage", hostId: "h", startAt, endAt, valid: true, unknownCores: 0, subjects }, { settings: h.settings, now: endAt });
+    usage(0, 30000); total = 0; usage(30000, 60000);
+    return total;
+  };
+  expect([reads(50), reads(100), reads(200)]).toEqual([100, 200, 400]);
+});
+it("keeps interval history, episodes, cooldowns and idle notices while groups appear, leave and change", () => {
+  const h = setup(); h.lease("h");
+  type Group = [key: string, threadIds: string[], cores: number, ancestors?: string[]];
+  const a: Group = ["/a", ["a"], 4], b: Group = ["/b", ["b"], 4], idle: Group = ["/h", ["h"], 0];
+  let at = 0;
+  const step = (groups: Group[], extra: { valid?: boolean; resetKeys?: string[] } = {}) => {
+    const { effects } = h.usage(at, at += 40000, 0, { subjects: groups.map(([key, threadIds, cores, ancestorThreadIds]) => ({ key, threadIds, cores, ancestorThreadIds })), ...extra });
+    const history = Object.entries(h.state.hosts.h.watch!.subjects).sort(([x], [y]) => x.localeCompare(y))
+      .map(([key, s]) => `${key}:[${s.intervals.map(i => `${i.startAt / 1000}-${i.endAt / 1000}@${i.cores}`).join(" ")}]${s.episode ? " high" : ""}${s.lastAlertAt === null ? "" : " alert@" + s.lastAlertAt / 1000}`);
+    const sent = effects.flatMap(e => e.type === "notify" ? [`${e.reason}>${e.threadId}`] : []);
+    const since = h.state.leases[0].idle?.since;
+    return [...history, `idle=${since == null ? "-" : since / 1000}`, ...sent].join("; ");
+  };
+  expect([
+    ...Array.from({ length: 5 }, () => step([a, b, idle])),
+    step([a, idle]),
+    ...Array.from({ length: 3 }, () => step([a, b, idle])),
+    step([a, b, idle], { valid: false }),
+    ...Array.from({ length: 2 }, () => step([a, b, idle])),
+    step([["/a", ["a", "a2"], 4], b, idle]),
+    step([["/a", ["a", "a2"], 4], b, ["/h", ["h"], 0, ["p"]]]),
+    step([["/a", ["a", "a2"], 4], b, ["/h", ["h"], 0, ["p"]]], { resetKeys: ["/b"] }),
+    ...Array.from({ length: 16 }, () => step([["/h", ["h"], 0, ["p"]]])),
+  ]).toEqual([
+    "/a:[]; /b:[]; /h:[]; idle=-",
+    "/a:[40-80@4]; /b:[40-80@4]; /h:[]; idle=40",
+    "/a:[40-80@4 80-120@4]; /b:[40-80@4 80-120@4]; /h:[]; idle=40",
+    "/a:[40-80@4 80-120@4 120-160@4] high alert@160; /b:[40-80@4 80-120@4 120-160@4] high alert@160; /h:[]; idle=40; unleased-load>a; unleased-load>observer; unleased-load>b; unleased-load>observer",
+    "/a:[80-120@4 120-160@4 160-200@4] high alert@160; /b:[80-120@4 120-160@4 160-200@4] high alert@160; /h:[]; idle=40",
+    "/a:[120-160@4 160-200@4 200-240@4] high alert@160; /b:[] alert@160; /h:[]; idle=40",
+    "/a:[160-200@4 200-240@4 240-280@4] high alert@160; /b:[240-280@4] alert@160; /h:[]; idle=40",
+    "/a:[200-240@4 240-280@4 280-320@4] high alert@160; /b:[240-280@4 280-320@4] alert@160; /h:[]; idle=40",
+    "/a:[240-280@4 280-320@4 320-360@4] high alert@160; /b:[240-280@4 280-320@4 320-360@4] high alert@160; /h:[]; idle=40",
+    "/a:[] alert@160; /b:[] alert@160; /h:[]; idle=-",
+    "/a:[400-440@4] alert@160; /b:[400-440@4] alert@160; /h:[]; idle=400",
+    "/a:[400-440@4 440-480@4] alert@160; /b:[400-440@4 440-480@4] alert@160; /h:[]; idle=400",
+    "/a:[] alert@160; /b:[400-440@4 440-480@4 480-520@4] high alert@160; /h:[]; idle=400",
+    "/a:[520-560@4] alert@160; /b:[440-480@4 480-520@4 520-560@4] high alert@160; /h:[]; idle=-",
+    "/a:[520-560@4 560-600@4] alert@160; /b:[] alert@160; /h:[]; idle=560",
+    ...Array(13).fill("/a:[] alert@160; /b:[] alert@160; /h:[]; idle=560"),
+    "/a:[] alert@160; /b:[] alert@160; /h:[]; idle=560; idle-lease>observer",
+    "/a:[] alert@160; /b:[] alert@160; /h:[]; idle=560",
+    "/a:[] alert@160; /b:[] alert@160; /h:[]; idle=560",
+  ]);
 });

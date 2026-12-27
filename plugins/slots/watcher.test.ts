@@ -1,7 +1,13 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { createWatcher } from "./watcher.js";
-import type { Effect, Input } from "./contract.js";
+import { apply, initialState } from "./core/index.js";
+import { DEFAULT_SETTINGS, type Effect, type Input } from "./contract.js";
+const pathChecks = vi.hoisted(() => ({ count: 0 }));
+vi.mock("@get-bb/plugin-sdk", async importOriginal => {
+  const sdk = await importOriginal<typeof import("@get-bb/plugin-sdk")>();
+  return { ...sdk, experimental_isHostPathWithin: (args: { rootPath: string; candidatePath: string }) => { pathChecks.count++; return sdk.experimental_isHostPathWithin(args); } };
+});
 const disposals: (() => Promise<unknown>)[] = [];
 afterEach(async()=>{ vi.useRealTimers(); for (const dispose of disposals.splice(0)) await dispose(); });
 function setup(dataDir?: string) {
@@ -146,4 +152,57 @@ it('attributes local thread storage and verifies it before alerts', async()=>{
   h.preview.mockResolvedValue([{type:'notify',reason:'unleased-load',threadId:'observer',title:'load',lines:[],watch:{hostId:'local',subject}}]);
   h.advance(); await h.watcher.run(); expect(h.commit.mock.calls[1][1].has(subject.key)).toBe(true);
   h.threads.set('child',makeThreadResponse({id:'child',environmentId:'b',archivedAt:1})); h.advance(); await h.watcher.run(); expect(h.commit.mock.calls[2][1].has(subject.key)).toBe(false);
+});
+
+it.each([30, 300])('searches 200 folders once per unknown cwd and run, with %s processes', async processes => {
+  const h=setup(); h.threads.clear();
+  for(let i=0;i<200;i++) { h.threads.set('t'+i,makeThreadResponse({id:'t'+i,environmentId:'t'+i})); h.paths['t'+i]='/tree/'+i; }
+  h.sample.mockImplementation(async()=>({startAt:0,endAt:30000,valid:true,unknownCores:0,cwdChanged:[],stats:{psMs:0,lsofMs:0,lsofCalls:0,cacheSize:0},perPid:Array.from({length:processes},(_,i)=>({cwd:'/outside/'+(i%3),cores:0.01}))}));
+  const checks: number[] = [];
+  // The third run refreshes in its middle because of the unknown folders; the list stays the same.
+  for(const step of [0,30000,30000]) { h.advance(step); pathChecks.count=0; await h.watcher.run(); checks.push(pathChecks.count); }
+  expect(h.list).toHaveBeenCalledTimes(6);
+  expect(checks).toEqual([600,600,600]);
+});
+it('keeps load sums and alerts across nested, neighbor and session folders, cwd changes and a refresh inside a run', async()=>{
+  const h=setup('/data'); h.threads.clear();
+  const add=(id: string, path: string) => { h.threads.set(id,makeThreadResponse({id,environmentId:id})); h.paths[id]=path; };
+  add('a','/repo'); add('nested','/repo/sub'); add('near','/repo-old');
+  const settings={...structuredClone(DEFAULT_SETTINGS),observerThreadId:'observer'};
+  let state=initialState(), now=0, sent: string[]=[], confirmed: string[]=[];
+  const run=(usage: Extract<Input,{type:'usage'}>)=>apply(state,usage,{now:usage.endAt,settings});
+  h.preview.mockImplementation(async usage=>run(usage).effects);
+  h.commit.mockImplementation(async (usage,verified)=>{ const result=run(usage); state=result.state; confirmed=[...verified].sort().map(k=>`verified ${k}`); sent=result.effects.flatMap(e=>e.type==='notify'?[`${e.reason}>${e.threadId}`]:[]); });
+  let processes: [string, number][] = [['/repo/x',4],['/repo/sub/y',5],['/repo-old/z',1],['/repo-older/q',9],['/data/thread-storage/nested/wt',6],['/data/thread-storage-old',9]];
+  let cwdChanged: {from:string;to:string}[] = [];
+  h.sample.mockImplementation(async()=>({startAt:now-30000,endAt:now,valid:true,unknownCores:0,cwdChanged,stats:{psMs:0,lsofMs:0,lsofCalls:0,cacheSize:0},perPid:processes.map(([cwd,cores])=>({cwd,cores}))}));
+  const step=async()=>{
+    now=h.advance(); await h.watcher.run();
+    const usage=h.commit.mock.lastCall![0];
+    const loads=usage.subjects.filter(s=>s.cores).map(s=>`${s.key}=${s.cores}`).sort();
+    return [...loads, `reset ${[...usage.resetKeys!].filter(k=>!k.startsWith('/data/')).sort().join(',') || '-'}`, ...sent, ...confirmed].join('; ');
+  };
+  const trace: string[] = [];
+  for(let i=0;i<5;i++) trace.push(await step());
+  cwdChanged=[{from:'/repo/x',to:'/repo/sub/y'},{from:'/repo-older/q',to:'/outside'}];
+  trace.push(await step());
+  cwdChanged=[];
+  // The next run finds /repo/new/x under /repo and /repo-old, then refreshes for /added before it sums.
+  add('deep','/repo/new'); add('added','/added'); h.threads.delete('near');
+  processes=[['/repo/new/x',4],['/repo-old/z',8],['/added/y',2],['/repo/x',1]];
+  const listed=h.list.mock.calls.length;
+  trace.push(await step());
+  expect(h.list.mock.calls.length).toBe(listed+1);
+  trace.push(await step());
+  expect(h.warn).not.toHaveBeenCalled();
+  expect(trace).toEqual([
+    '/data/thread-storage/nested=6; /repo-old=1; /repo/sub=5; /repo=4; reset /repo,/repo-old,/repo/sub',
+    '/data/thread-storage/nested=6; /repo-old=1; /repo/sub=5; /repo=4; reset -',
+    '/data/thread-storage/nested=6; /repo-old=1; /repo/sub=5; /repo=4; reset -',
+    '/data/thread-storage/nested=6; /repo-old=1; /repo/sub=5; /repo=4; reset -',
+    '/data/thread-storage/nested=6; /repo-old=1; /repo/sub=5; /repo=4; reset -; unleased-load>nested; unleased-load>observer; unleased-load>nested; unleased-load>observer; unleased-load>a; unleased-load>observer; verified /data/thread-storage/nested; verified /repo; verified /repo/sub',
+    '/data/thread-storage/nested=6; /repo-old=1; /repo/sub=5; /repo=4; reset /repo,/repo/sub',
+    '/added=2; /repo/new=4; /repo=1; reset /added,/repo-old,/repo/new',
+    '/added=2; /repo/new=4; /repo=1; reset -',
+  ]);
 });
