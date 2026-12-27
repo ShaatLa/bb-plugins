@@ -173,7 +173,6 @@ export async function readWorkFacts(bb: BbPluginApi, store: TasksApiStore, proje
     if (evidence.length) {
       const views = await activityService(bb, store).background(evidence.map((row) => row.thread_id)).catch(() => new Map<string, BackgroundView>());
       for (const row of evidence) {
-        const linkId = db.prepare<[string, string], { id: string }>("SELECT id FROM task_threads WHERE task_id=? AND thread_id=?").get(row.task_id, row.thread_id)?.id;
         let view = views.get(row.thread_id);
         // A view the host's lifecycle or the explicit focus has moved past since it began is not current evidence.
         if (view && (lifecycleRevision(bb, row.thread_id) !== view.revision || focusRevision(bb, row.thread_id) !== view.focusRevision)) view = undefined;
@@ -181,7 +180,7 @@ export async function readWorkFacts(bb: BbPluginApi, store: TasksApiStore, proje
           failedEvidence.add(row.task_id);
           diagnose(row.task_id, row.thread_id, "background_unreadable", "Background evidence unavailable", "background-recheck");
         }
-        const reading = observeEpisode(db, { pauseId: row.id, projectId, taskId: row.task_id, threadId: row.thread_id, link: JSON.stringify(linkId ? currentLink(db, linkId) : null), view });
+        const reading = observeEpisode(db, { pauseId: row.id, projectId, taskId: row.task_id, threadId: row.thread_id, link: linkSignature(db, row.task_id, row.thread_id), view });
         if (reading.held && reading.token) heldEpisodes.set(row.task_id, (heldEpisodes.get(row.task_id) ?? new Map<string, string>()).set(row.id, reading.token));
         if (reading.conservative) conservativeEpisodes.set(row.task_id, (conservativeEpisodes.get(row.task_id) ?? new Set<string>()).add(row.id));
         if (reading.unresolved) { unresolvedTasks.add(row.task_id); diagnose(row.task_id, row.thread_id, "background_unreadable", "Background evidence unavailable", "background-recheck"); }
@@ -226,11 +225,12 @@ export function factsCover(db: Database, projectId: string, facts: WorkFacts): b
      WHERE t.project_id=? AND t.archived_at IS NULL AND t.type<>'epic' AND NOT ${isClosedIn("t")}`).all(projectId).every((row) => facts.has(row.id));
 }
 
-/** The exact signature of one link row, as the background episodes record it: an episode is valid only while its origin link is unchanged. */
-export const linkSignature = (db: Database, taskId: string, threadId: string): string => {
-  const id = db.prepare<[string, string], { id: string }>("SELECT id FROM task_threads WHERE task_id=? AND thread_id=?").get(taskId, threadId)?.id;
-  return JSON.stringify(id ? currentLink(db, id) : null);
-};
+/**
+ * The identity of the link a background episode was admitted under: the episode is valid only while the same attachment stands with the same role and origin and is not finished. The live status
+ * and its write time are not part of it: they change with every turn, also with the one the host starts when the command ends.
+ */
+export const linkSignature = (db: Database, taskId: string, threadId: string): string => JSON.stringify(db.prepare<[string, string], Record<string, unknown>>(
+  "SELECT id, role, historical_lead, link_origin, live_status IN ('completed','failed') AS finished FROM task_threads WHERE task_id=? AND thread_id=?").get(taskId, threadId) ?? null);
 
 /**
  * What-if inputs: `paused` counts a card as paused, `resumed` counts it as not paused (its pauses are about to end), `working` counts it as doing card work

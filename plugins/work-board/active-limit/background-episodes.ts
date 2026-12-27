@@ -15,7 +15,7 @@ interface Episode {
   taskId: string;
   /** The session that runs the command (the origin of the report that follows its end). */
   threadId: string;
-  /** The exact link row the episode was admitted under: any change to it (a role, a status, a detach) ends the episode. */
+  /** The link the episode was admitted under (`linkSignature`): a new role, a detach or a finished link ends the episode; a turn of the session does not. */
   link: string;
   /** `kind:id:origin turn` of the typed rows that qualified for this card, with the source item each one was listed under. After the end they remain only as the identity of the episode. */
   rows: string[];

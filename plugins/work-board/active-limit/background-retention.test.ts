@@ -1294,6 +1294,49 @@ describe("a command that outlives its turn keeps the slot and hands it over when
     await handedOver(s);
   });
 
+  /** The host wakes the session when its command ends: the link's live status and write time change before anything counts or sweeps. */
+  const wake = (s: S, status: "working" | "idle" = "working") =>
+    s.f.store.tasks.updateTaskThreadStatus(s.f.store.tasks.listTaskThreads(s.a.task.id).find((link) => link.threadId === "thr_exec_a")!.id, status);
+
+  it.each(["counted", "not counted"] as const)("keeps the slot when the end of the command wakes its session (the woken state %s before the sweep)", async (seen) => {
+    const s = await full();
+    markerless(s);
+    await sweep(s);
+    await readWorkFacts(s.f.bb, s.f.store, s.f.tracker.id);
+    end(s);
+    wake(s);
+    if (seen === "counted") {
+      const { facts, verified } = await readWorkFacts(s.f.bb, s.f.store, s.f.tracker.id);
+      expect(occupancy(s.f, facts, verified).holders.find((holder) => holder.taskId === s.a.task.id)?.reasons).toEqual(["work"]);
+    }
+    await sweep(s);
+    await handedOver(s);
+  });
+
+  it("hands over to the report of a session whose turn state changed after the pause ended", async () => {
+    const s = await full();
+    backgroundOn(s, "thr_exec_a", s.a.task.id);
+    await sweep(s);
+    end(s);
+    await sweep(s);
+    wake(s, "idle");
+    expect(await send(s.hook, s.a.threadId, [report("thr_exec_a")])).toEqual({ action: "proceed" });
+    expect(claims(s.f)).toEqual([{ task_id: s.a.task.id, thread_id: s.a.threadId }]);
+  });
+
+  it.each(["completed", "failed"] as const)("drops the handoff once the link of the command's session is %s", async (status) => {
+    const s = await full();
+    backgroundOn(s, "thr_exec_a", s.a.task.id);
+    await sweep(s);
+    end(s);
+    await sweep(s);
+    expect(handoffTaskIds(s.f.db)).toEqual([s.a.task.id]);
+    s.f.db.prepare("UPDATE task_threads SET live_status=? WHERE task_id=? AND thread_id='thr_exec_a'").run(status, s.a.task.id);
+    expect(await send(s.hook, s.a.threadId, [report("thr_exec_a")])).toEqual({ action: "proceed" });
+    expect(claims(s.f)).toEqual([]);
+    expect(handoffTaskIds(s.f.db)).toEqual([]);
+  });
+
   it("hands over when the command ends right after the pause was written, with no count in between", async () => {
     const s = await full();
     backgroundOn(s, "thr_exec_a", s.a.task.id);
