@@ -1425,3 +1425,68 @@ test("a successful repository commit parses the stored snapshot once", async () 
     } finally { parse.mockRestore(); }
   } finally { await harness.lifecycle.dispose(); }
 });
+
+test("short agent answers leave the stored history unread; view=signals and a ref read it once", async () => {
+  world({ perDay: 5 });
+  const { bb, harness } = host();
+  try {
+    await plugin(bb);
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    const database = bb.storage.database(), prepare = vi.spyOn(database, "prepare");
+    const read = async (input: object) => {
+      prepare.mockClear();
+      const answer = await harness.behavior.callRpc("ci", input) as { repositories: Record<string, unknown>[]; kind?: string };
+      return { answer, reads: prepare.mock.calls.filter(([sql]) => /SELECT data FROM repository_history/.test(sql)).length };
+    };
+    for (const view of ["problems", "lanes", "summary", "stall", "losses", "failures", "reruns"]) expect([view, (await read({ view })).reads]).toEqual([view, 0]);
+    const run = unpack((database.prepare("SELECT data FROM repository_history").get() as { data: Buffer }).data).records.runs[0].id as number;
+    expect(await read({ ref: `run:${run}` })).toMatchObject({ answer: { kind: "run" }, reads: 1 });
+    const signals = async () => { const { answer, reads } = await read({ view: "signals" }); return { reads, ...answer.repositories[0] }; };
+    expect(await signals()).toMatchObject({ reads: 1, historyAgeSeconds: 0, historyState: "fresh" });
+    vi.setSystemTime(T0 + HOUR);
+    expect(await signals()).toMatchObject({ historyAgeSeconds: 3600, historyState: "stale" });
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    expect(await signals()).toMatchObject({ historyAgeSeconds: 0 });
+    // A damaged record has no age for signals, and a ref still recovers the runs from the saved snapshot.
+    database.prepare("UPDATE repository_history SET data = '{'").run();
+    expect(await signals()).toMatchObject({ historyAgeSeconds: null, historyState: "none" });
+    expect((await read({ ref: `run:${run}` })).answer.kind).toBe("run");
+    await harness.behavior.setSettings({ repository: "acme/other" });
+    expect(await signals()).toMatchObject({ repository: "acme/other", historyAgeSeconds: null, historyState: "none" });
+  } finally { await harness.lifecycle.dispose(); }
+});
+
+test("reserve snapshots and their histories are read only when the shared history does not serve every repository", async () => {
+  world({ perDay: 5 });
+  const { bb, harness } = host({ repository: "acme/widgets, acme/gadgets" });
+  try {
+    await plugin(bb);
+    await harness.behavior.callRpc("metrics", { days: 7 });
+    const database = bb.storage.database(), prepare = vi.spyOn(database, "prepare");
+    const rows = database.prepare("SELECT repository, data FROM repository_history ORDER BY repository").all() as { repository: string; data: Buffer }[];
+    expect(rows).toHaveLength(2);
+    const narrow = async () => {
+      database.prepare("DELETE FROM dashboard_snapshots WHERE selection LIKE '%half-day%'").run();
+      prepare.mockClear(); fetchMock.mockClear();
+      const answer = await harness.behavior.callRpc("snapshot", { days: 3 }) as Dashboard;
+      expect(fetchMock).not.toHaveBeenCalled();
+      return { repositories: answer.repositories.map((repo) => [repo.repository, repo.range.since, repo.range.until, repo.ciOutcomes]),
+        reserveReads: prepare.mock.calls.filter(([sql]) => /SELECT selection, data, history FROM dashboard_snapshots/.test(sql)).length };
+    };
+    // The shared history ends a settle lag before the collection; a saved snapshot ends when it was asked. Outcomes are the same.
+    const settled = "2026-10-20T11:59:00.000Z", asked = "2026-10-20T12:00:00.000Z";
+    const expected = async (reserveReads: number, ...untils: string[]) => {
+      const answer = await narrow();
+      expect(answer.reserveReads).toBe(reserveReads);
+      expect(answer.repositories.map(([name, , until, outcomes]) => [name, until, outcomes])).toEqual([["acme/widgets", untils[0], { success: 15 }], ["acme/gadgets", untils[1], { success: 15 }]]);
+    };
+    await expected(0, settled, settled);
+    // One shared record damaged, then missing, then none at all: the saved snapshot serves what is not covered.
+    database.prepare("UPDATE repository_history SET data = '{' WHERE repository = 'acme/gadgets'").run();
+    await expected(1, settled, asked);
+    database.prepare("DELETE FROM repository_history WHERE repository = 'acme/gadgets'").run();
+    await expected(1, settled, asked);
+    database.prepare("DELETE FROM repository_history").run();
+    await expected(1, asked, asked);
+  } finally { await harness.lifecycle.dispose(); }
+});

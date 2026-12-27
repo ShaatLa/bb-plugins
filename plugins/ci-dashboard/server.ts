@@ -1194,7 +1194,7 @@ export default async function plugin(bb: BbPluginApi) {
         repository: repo, runId: run.id, attempt, workflowName: run.name ?? "", event: run.event ?? "", headBranch: run.head_branch ?? null, headSha: run.head_sha ?? "",
         pullRequests: (run.pull_requests ?? []).map((pr: number | { number: number }) => typeof pr === "number" ? pr : pr.number),
       }));
-      const starts = jobStore.listJobs({ repository: repo, since: new Date(now - 3 * 3_600_000).toISOString(), until: nowIso }).flatMap((job) => job.startedAt ? [{ pool: job.pool, startedAt: job.startedAt }] : []);
+      const starts = jobStore.recentStarts({ repository: repo, since: new Date(now - 3 * 3_600_000).toISOString(), until: nowIso });
       rt.pools = poolQueueStates(state.jobs, starts, now); rt.liveJobs = state.jobs;
       // Before polledAt: what the answer calls checked includes these attempts.
       buildTimes.note(repo, state.runs);
@@ -1475,20 +1475,26 @@ export default async function plugin(bb: BbPluginApi) {
     try { if (row) exact = parseStoredDashboard(row.data); } catch { /* Invalid snapshot. */ }
     const seed = exact?.repositories.filter((repo) => usable(repo) && (!authoritative || names.includes(repo.repository))) ?? [];
     if (exact && names.every((name) => seed.some((repo) => repo.repository === name)) && seed.length === exact.repositories.length) return touchSnapshot(exact, selection, config, touch);
-    const candidates = database.prepare("SELECT selection, data, history FROM dashboard_snapshots WHERE configuration = ? AND history IS NOT NULL ORDER BY refreshed_at DESC LIMIT 8").all(config) as { selection: string; data: string; history: string | Uint8Array }[];
     const missing = names.filter((name) => !seed.some((repo) => repo.repository === name));
     const common = (database.prepare("SELECT repository, data FROM repository_history WHERE configuration = ?").all(config) as { repository: string; data: string | Uint8Array }[]).filter((entry) => missing.includes(entry.repository));
     const shared = common.flatMap((entry) => { try { return [historySchema.parse(JSON.parse(decompress(entry.data)))]; } catch { return []; } });
-    if (shared.length) candidates.unshift({ selection: "", data: JSON.stringify({ repositories: shared.map((entry) => ({ ...entry.metrics, range: entry.coverage, projectName: entry.projectName ?? null })), authSource: shared[0].authSource ?? "anonymous", discoveryError: null }), history: JSON.stringify(Object.fromEntries(shared.map((entry) => [entry.metrics.repository, entry.records]))) });
-    const carriedBy = new Map(shared.map((entry) => [entry.metrics.repository, entry.carried]));
-    const parsedCandidates = candidates.flatMap((candidate) => {
+    type Candidate = { selection: string; data: string; history: string | Uint8Array };
+    const parseCandidates = (rows: Candidate[]) => rows.flatMap((candidate) => {
       try { return [{ ...candidate, source: parseStoredDashboard(candidate.data), records: undefined as ReturnType<typeof parseStoredHistories> | undefined, invalid: false }]; }
       catch { return []; }
     });
+    const primary = parseCandidates(shared.length ? [{ selection: "", data: JSON.stringify({ repositories: shared.map((entry) => ({ ...entry.metrics, range: entry.coverage, projectName: entry.projectName ?? null })), authSource: shared[0].authSource ?? "anonymous", discoveryError: null }), history: JSON.stringify(Object.fromEntries(shared.map((entry) => [entry.metrics.repository, entry.records]))) }] : []);
+    const carriedBy = new Map(shared.map((entry) => [entry.metrics.repository, entry.carried]));
+    // The shared history comes first. The reserve snapshots and their histories are loaded once, when it does not serve a repository.
+    let reserve: typeof primary | undefined;
+    function* candidates() {
+      yield* primary;
+      yield* reserve ??= parseCandidates(database.prepare("SELECT selection, data, history FROM dashboard_snapshots WHERE configuration = ? AND history IS NOT NULL ORDER BY refreshed_at DESC LIMIT 8").all(config) as Candidate[]);
+    }
     const rebuilt: DashboardData["repositories"] = [], histories: Record<string, HistoricalRecords> = {};
     let base = exact;
     for (const name of missing) {
-      for (const candidate of parsedCandidates) {
+      for (const candidate of candidates()) {
         const { source } = candidate;
         const repo = source.repositories.find((item) => item.repository === name);
         if (!repo || candidate.invalid) continue;
@@ -1521,17 +1527,21 @@ export default async function plugin(bb: BbPluginApi) {
     clean();
     return touchSnapshot({ ...result, repositories: result.repositories.filter(usable) }, selection, config, touch);
   }
-  /** One repository of the signals RPC. `preloaded` is a history the caller has already read, so it is not loaded twice. */
-  async function signalsRow(repo: string, values: Values, input: z.infer<typeof signalsInputSchema>, preloaded?: { history: RepositoryHistory | undefined }) {
+  /**
+   * One repository of the signals RPC. `preloaded` is a history the caller has already read, so it is not loaded twice; false means the caller does not use
+   * the history age: nothing is read and the row has no historyAgeSeconds and historyState.
+   */
+  async function signalsRow(repo: string, values: Values, input: z.infer<typeof signalsInputSchema>, preloaded?: { history: RepositoryHistory | undefined } | false) {
     const rt = runtimeFor(repo), incidents = await loadIncidents(repo, rt);
     const view = rangedView(rt, await readView(repo, rt, values.jobHistoryDays), input);
     const { observed: _observed, ...unobservedBackfill } = view.backfill;
-    let history = preloaded?.history;
-    const storedHistory = preloaded || input?.compact ? undefined : database.prepare("SELECT data FROM repository_history WHERE repository = ? AND configuration = ?").get(repo, configuration(values)) as { data: string | Uint8Array } | undefined;
+    const aged = preloaded !== false && !input?.compact;
+    let history = preloaded ? preloaded.history : undefined;
+    const storedHistory = preloaded || !aged ? undefined : database.prepare("SELECT data FROM repository_history WHERE repository = ? AND configuration = ?").get(repo, configuration(values)) as { data: string | Uint8Array } | undefined;
     try { if (storedHistory) history = historySchema.parse(JSON.parse(decompress(storedHistory.data))); } catch { /* Invalid history is unavailable. */ }
     const historyAgeSeconds = history ? Math.floor((Date.now() - history.checkedAt) / 1000) : null;
     const historyState = !history ? "none" as const : historyAgeSeconds! >= values.refreshSeconds || (history.metrics.quality?.staleWindows ?? 0) > 0 ? "stale" as const : "fresh" as const;
-    const row = { ...view, backfill: { ...unobservedBackfill, ...(rt.backfill?.observed ? { observed: true as const, remaining: rt.backfill.status.remaining } : {}) }, ...(!input?.compact ? { historyAgeSeconds, historyState } : {}), signals: sortSignals([...(incidents?.open ?? []), ...(incidents?.recent ?? [])]),
+    const row = { ...view, backfill: { ...unobservedBackfill, ...(rt.backfill?.observed ? { observed: true as const, remaining: rt.backfill.status.remaining } : {}) }, ...(aged ? { historyAgeSeconds, historyState } : {}), signals: sortSignals([...(incidents?.open ?? []), ...(incidents?.recent ?? [])]),
       problems: await problemsOf(repo, rt), projectId: projectIds.get(repo.toLowerCase()) ?? null };
     // Only the UI asks for compact rows; agent views and inspect keep the full ones.
     return input?.compact ? compactSignalsRow(row, Date.now()) as typeof row : row;
@@ -1541,6 +1551,11 @@ export default async function plugin(bb: BbPluginApi) {
     const wanted = repository ? names.filter((name) => name.toLowerCase() === repository.toLowerCase()) : names;
     if (repository && !wanted.length) throw new Error("Repository is not configured in CI Dashboard or could not be discovered. Pass a configured owner/repo such as acme/app, or add it in plugin settings and retry.");
     return wanted;
+  }
+  async function signalsReport(input: z.infer<typeof signalsInputSchema>, preloaded?: false): Promise<SignalsOutput> {
+    const values = await settings.get();
+    const wanted = await signalsRepositories(values, input?.repository);
+    return { actors: actorNames(values), repositories: await Promise.all(wanted.map((repo) => signalsRow(repo, values, input, preloaded))) };
   }
   const handlers: PluginRpcHandlers<typeof rpcContract> = {
     async "config.get"({ repository, workflowId, event, key }) {
@@ -1569,11 +1584,7 @@ export default async function plugin(bb: BbPluginApi) {
       const sample = history ? timingWindow(history.records.runs, workflowId, event) : [];
       return { ...timingStatus(), count: sample.length, value: timingValue(sample, "median") };
     },
-    async signals(input) {
-      const values = await settings.get();
-      const wanted = await signalsRepositories(values, input?.repository);
-      return { actors: actorNames(values), repositories: await Promise.all(wanted.map((repo) => signalsRow(repo, values, input))) };
-    },
+    signals: (input) => signalsReport(input),
     async navigationBadge() { return badgeCounts(await settings.get()); },
     async problemAction({ repository, id, action }) {
       const values = await settings.get();
@@ -1687,7 +1698,8 @@ export default async function plugin(bb: BbPluginApi) {
     // A detailed commit read (`offset` set) and a slow_ci: read load the history once, without writing, and use it for everything.
     const slow = ref.trim().startsWith("slow_ci:");
     const preloaded = offset !== undefined || slow ? { history: readHistory(repo, configuration(values), { readOnly: true }) } : undefined;
-    const row = preloaded ? await signalsRow(repo, values, { repository: repo }, preloaded) : (await handlers.signals({ repository: repo })).repositories[0]!;
+    // Only the detailed commit read shows the history age, and it has preloaded the history.
+    const row = await signalsRow(repo, values, { repository: repo }, preloaded ?? false);
     const stored = preloaded ? preloaded.history : readHistory(repo, configuration(values));
     const observer = repoStateSchema.safeParse(await bb.storage.kv.get(`observer:${repo}`)), artifacts = flakeSettings(values.flakeSignatures, values.flakeArtifacts).artifacts;
     const backfill = rt.backfill?.status;
@@ -1713,7 +1725,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (input.ref) return inspectRef(input.ref, input.repository, input.detail ? input.offset ?? 0 : undefined);
     const signalsInput = input.repository ? { repository: input.repository } : null;
     // Lane timings are for agents only: read from the analysis on request instead of riding in every stored and UI view.
-    if (input.view === "lanes") { const signals = await handlers.signals(signalsInput); return ciSliceReport({ ...signals, repositories: signals.repositories.map((row) => ({ ...row, laneTimings: runtimeFor(row.repository).analysis?.laneTimings })) }, "lanes", input.event); }
+    if (input.view === "lanes") { const signals = await signalsReport(signalsInput, false); return ciSliceReport({ ...signals, repositories: signals.repositories.map((row) => ({ ...row, laneTimings: runtimeFor(row.repository).analysis?.laneTimings })) }, "lanes", input.event); }
     if (input.view === "failureGroups") {
       const values = await settings.get(), config = configuration(values), wanted = await signalsRepositories(values, input.repository);
       return ciFailureGroupsReport({ repositories: await Promise.all(wanted.map(async (repo) => {
@@ -1727,7 +1739,8 @@ export default async function plugin(bb: BbPluginApi) {
         return { ...row, analysis: { classified: analysis.classified, since: analysis.since, until: new Date(analysis.at).toISOString(), workflowIds } };
       })) });
     }
-    if (input.view !== "summary") return ciSliceReport(await handlers.signals(signalsInput), input.view, input.event);
+    // Of the slices only view=signals carries the history age.
+    if (input.view !== "summary") return ciSliceReport(await signalsReport(signalsInput, input.view === "signals" ? undefined : false), input.view, input.event);
     resolveRange(input.selection);
     // Stored data only: with nothing stored, metrics() below also starts the collection.
     const stored = input.refresh ? null : await snapshotRead(input.selection, true);
@@ -1743,7 +1756,7 @@ export default async function plugin(bb: BbPluginApi) {
     const { refreshSeconds } = await settings.get();
     // Signals must never break the run-level summary.
     let signals: SignalsOutput = { repositories: [], actors: actorNames({} as Values) };
-    try { signals = await handlers.signals(signalsInput); } catch (error) { logOnce(`CI signals unavailable for summary: ${describe(error)}`); }
+    try { signals = await signalsReport(signalsInput, false); } catch (error) { logOnce(`CI signals unavailable for summary: ${describe(error)}`); }
     return ciReport(data, input, refreshSeconds, snapshot !== null, signals, await handlers.githubUsage(null));
   }
   bb.rpc.register(ciRpcContract, { ci: readCi }, {

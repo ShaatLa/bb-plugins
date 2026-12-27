@@ -58,6 +58,8 @@ export function createJobStore(database: ReturnType<BbPluginApi["storage"]["data
   // Skipped jobs are no longer stored (nothing reads them); drop the ones earlier versions kept.
   database.prepare("DELETE FROM ci_jobs WHERE conclusion = 'skipped'").run();
   const times = createBuildTimes(database);
+  // A stored start read as poolQueueStates reads a record's: SQLite's date functions refuse some forms Date.parse takes and round fractions.
+  database.function("start_ms", { deterministic: true }, (value: unknown) => { const at = Date.parse(String(value)); return Number.isNaN(at) ? null : at; });
   const attemptJobs = (repository: string, runId: number, attempt: number) => (database.prepare(`SELECT ${columns} FROM ci_jobs WHERE repository = ? AND run_id = ? AND attempt = ?`).all(repository, runId, attempt) as Columns[]).map(toRecord);
   /**
    * Totals from the stored rows of an attempt, unless the size cap took some. An attempt's created_at is that of its oldest job, skipped ones included,
@@ -113,6 +115,15 @@ export function createJobStore(database: ReturnType<BbPluginApi["storage"]["data
     /** The jobs of the named run attempts only. */
     listAttemptJobs(repository: string, attempts: { runId: number; attempt: number }[]): JobRecord[] { return [...new Map(attempts.map((item) => [`${item.runId}:${item.attempt}`, item])).values()].flatMap(({ runId, attempt }) => attemptJobs(repository, runId, attempt)); },
     listJobs({ repository, since, until }: { repository: string; since: string; until: string }): JobRecord[] { return (database.prepare(`SELECT ${columns} FROM ci_jobs WHERE repository = ? AND created_at >= ? AND created_at <= ? ORDER BY created_at`).all(repository, since, until) as Columns[]).map(toRecord); },
+    /**
+     * The latest start per pool among the jobs created in [since, until], one row per pool, without reading the job records.
+     * Pools come in the order of their oldest started job. Times are compared as start_ms reads them.
+     */
+    recentStarts({ repository, since, until }: { repository: string; since: string; until: string }): { pool: string; startedAt: string }[] {
+      const rows = database.prepare("SELECT pool, max(start_ms(json_extract(data, '$.startedAt'))) AS latest FROM ci_jobs WHERE repository = ? AND created_at >= ? AND created_at <= ? AND pool IS NOT NULL AND json_extract(data, '$.startedAt') <> '' GROUP BY pool HAVING latest IS NOT NULL ORDER BY min(created_at), pool")
+        .all(repository, since, until) as { pool: string; latest: number }[];
+      return rows.map(({ pool, latest }) => ({ pool, startedAt: new Date(latest).toISOString() }));
+    },
     // Attempts follow their jobs by the run's age; rows from before created_at existed fall back to fetched_at.
     prune(olderThanIso: string) { database.prepare("DELETE FROM ci_attempts WHERE coalesce(created_at, strftime('%Y-%m-%dT%H:%M:%fZ', fetched_at / 1000, 'unixepoch')) < ?").run(olderThanIso); database.prepare("DELETE FROM ci_jobs WHERE created_at < ?").run(olderThanIso); },
     /** Repositories that are no longer configured lose their job rows at once. */

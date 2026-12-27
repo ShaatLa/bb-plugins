@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { expect, test, vi } from "vitest";
 import { createArtifactFetcher, createLogFetcher } from "./ci-jobs";
@@ -182,5 +183,28 @@ test("slotsFreeAt waits for a GitHub throttle and for the reserve as well", asyn
     const quota = f.quota(), signal = new AbortController().signal;
     await expect(quota.request("/repos/acme/widgets", "token", "background", signal, async () => new Response(null, { status: 429, headers: { "retry-after": "600", "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "4000", "x-ratelimit-reset": String((start + hour) / 1000) } }))).resolves.toBeInstanceOf(Response);
     expect(quota.slotsFreeAt(4, "background", "token")).toBe(start + 600_000);
+  } finally { await f.harness.lifecycle.dispose(); }
+});
+
+test("admission reads counts and single send times, however many sends the hour holds", async () => {
+  const f = fixture();
+  try {
+    const insert = f.db.prepare("INSERT INTO github_sends (sent, credential, traffic) VALUES (?, ?, 'background')"), credential = createHash("sha256").update("token").digest("hex");
+    for (let index = 0; index < 600; index++) insert.run(start - 600_000 + index * 1000, credential);
+    let rows = 0;
+    const counted = { prepare(sql: string) {
+      const statement = f.db.prepare(sql);
+      return { run: (...args: unknown[]) => statement.run(...args),
+        get: (...args: unknown[]) => { const row = statement.get(...args); if (row) rows++; return row; },
+        all: (...args: unknown[]) => { const list = statement.all(...args); rows += list.length; return list; } };
+    } };
+    const quota = createGitHubQuota(counted as never, () => start);
+    // 550 background sends fit, so the pause lifts when the 51st oldest leaves the hour.
+    await expect(quota.request("/repos/example/repo", "token", "background", new AbortController().signal, async () => f.headers(1))).rejects
+      .toMatchObject({ pause: { reason: "live-headroom", until: start - 600_000 + 50_000 + hour } });
+    expect(rows).toBeLessThan(5);
+    rows = 0;
+    expect(quota.usage()).toMatchObject({ requestsLastHour: 600, backgroundCap: 550 });
+    expect(rows).toBeLessThan(10);
   } finally { await f.harness.lifecycle.dispose(); }
 });

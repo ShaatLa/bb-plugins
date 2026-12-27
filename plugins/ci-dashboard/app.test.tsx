@@ -952,6 +952,43 @@ test("fresh range snapshots skip GitHub collection until expiry while Refresh fo
 });
 
 
+test("a fresh page reads the GitHub usage once per open, and again after a collection", async () => {
+  vi.resetModules();
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date("2026-10-20T12:00:00Z"));
+  const isolated = await loadPluginApp(() => import("./app"));
+  const fresh = { ...data, repositories: [{ ...repo, updatedAt: new Date().toISOString(), range: resolveRange({ days: 7 }) }] };
+  const usage = (requestsLastHour: number) => ({ requestsLastHour, lowestCoreRemaining: null, backgroundPause: null, reserveUntil: null });
+  let sent = 1, answerEarly: ((value: ReturnType<typeof usage>) => void) | undefined, failing = false;
+  const githubUsage = vi.fn(async (): Promise<ReturnType<typeof usage>> => { if (failing) throw new Error("usage unavailable"); return usage(sent); });
+  const metrics = vi.fn(async () => { sent += 1; return fresh; }), snapshot = vi.fn(async () => fresh);
+  const open = async () => {
+    const slot = renderSlot(isolated.navPanels[0], { subPath: "" }, { rpc: { snapshot, metrics, githubUsage }, settings: { refreshSeconds: 300 } });
+    await act(async () => {});
+    return slot;
+  };
+  for (let visit = 0; visit < 2; visit++) (await open()).lifecycle.unmount();
+  const slot = await open();
+  try {
+    expect([githubUsage.mock.calls.length, snapshot.mock.calls.length, metrics.mock.calls.length]).toEqual([3, 1, 0]);
+    await act(async () => { await vi.advanceTimersByTimeAsync(300_000); });
+    expect(metrics).toHaveBeenCalledTimes(1);
+    expect(slot.getByText(/GitHub requests in the last hour 2/)).toBeTruthy();
+    // The read made before a collection answers last: it does not replace the newer one.
+    githubUsage.mockImplementationOnce(() => new Promise((resolve) => { answerEarly = resolve; }));
+    fireEvent.click(slot.getByRole("button", { name: "Refresh" }));
+    await act(async () => {});
+    expect(slot.getByText(/GitHub requests in the last hour 3/)).toBeTruthy();
+    await act(async () => { answerEarly!(usage(99)); });
+    expect(slot.getByText(/GitHub requests in the last hour 3/)).toBeTruthy();
+    failing = true;
+    fireEvent.click(slot.getByRole("button", { name: "Refresh" }));
+    await act(async () => {});
+    expect(metrics).toHaveBeenCalledTimes(3);
+    expect(slot.getByText("12.0%")).toBeTruthy();
+  } finally { slot.lifecycle.unmount(); }
+});
+
 test("draft settings start collapsed, keep native inputs and clean up on navigation and unload", async () => {
   const host = document.createElement("div");
   function fields() {

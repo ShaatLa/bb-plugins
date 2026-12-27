@@ -179,7 +179,9 @@ export function Dashboard() {
       } catch { /* The metrics view is still usable if usage is unavailable. */ }
     }
     void readUsage();
-    async function load(force = false) {
+    async function load(force = false, scheduled = false) {
+      // The first load already has a usage read: it is read again only after a collection, or on a later tick.
+      let rereadUsage = scheduled;
       setBusy(true);
       let nextRefresh = seconds * 1000;
       try {
@@ -213,6 +215,7 @@ export function Dashboard() {
             return;
           }
         }
+        rereadUsage = true;
         const result = await rpc.call("metrics", force ? { selection: range, force: true } : range);
         if (generation === cacheGeneration) {
           repositoryOrder = result.repositories.map((repo) => repo.repository);
@@ -230,8 +233,8 @@ export function Dashboard() {
       } finally {
         if (!disposed) {
           setBusy(false);
-          void readUsage();
-          timer = setTimeout(load, nextRefresh);
+          if (rereadUsage) void readUsage();
+          timer = setTimeout(() => load(false, true), nextRefresh);
         }
       }
     }

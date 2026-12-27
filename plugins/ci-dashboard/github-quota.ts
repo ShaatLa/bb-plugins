@@ -28,7 +28,10 @@ function headerNumber(headers: Headers, name: string) {
 export function createGitHubQuota(db: ReturnType<BbPluginApi["storage"]["database"]>, now = Date.now) {
   const send = db.prepare("INSERT INTO github_sends (sent, credential, traffic) VALUES (?, ?, ?)");
   const prune = db.prepare("DELETE FROM github_sends WHERE sent <= ? AND (observed IS NULL OR observed <= ?)");
-  const recent = db.prepare("SELECT sent, credential, traffic FROM github_sends WHERE sent > ? AND traffic <> 'foreground' ORDER BY sent");
+  // Admission needs the rolling hour only as counts and single send times: the sends themselves stay in the database.
+  const groups = db.prepare("SELECT credential, traffic, COUNT(*) AS count FROM github_sends WHERE sent > ? AND traffic <> 'foreground' GROUP BY credential, traffic");
+  const nthSend = db.prepare("SELECT sent FROM github_sends WHERE sent > ? AND traffic <> 'foreground' ORDER BY sent LIMIT 1 OFFSET ?");
+  const nthBackground = db.prepare("SELECT sent FROM github_sends WHERE sent > ? AND traffic = 'background' ORDER BY sent LIMIT 1 OFFSET ?");
   const latest = db.prepare("SELECT credential FROM github_sends ORDER BY id DESC LIMIT 1");
   const totals = db.prepare("SELECT (SELECT COUNT(*) FROM github_sends WHERE sent > ?) AS requests, MIN(remaining) AS lowest FROM github_sends WHERE observed > ?");
   const kinds = db.prepare("SELECT traffic, COUNT(*) AS count FROM github_sends WHERE sent > ? GROUP BY traffic");
@@ -48,19 +51,26 @@ export function createGitHubQuota(db: ReturnType<BbPluginApi["storage"]["databas
     return quota && quota.reset > at && quota.remaining - (inflight.get(key) ?? 0) <= share(quota.limit) ? quota.reset : null;
   }
 
+  /** The non-foreground sends of the rolling hour, and the shared cap the lowest limit among their credentials and `key` allows. */
+  function hourOf(key: string, at: number) {
+    const rows = groups.all(at - hour) as { credential: string; traffic: Traffic; count: number }[];
+    let sends = 0, background = 0;
+    for (const row of rows) { sends += row.count; if (row.traffic === "background") background += row.count; }
+    return { sends, background, cap: share(Math.min(...Array.from(new Set([key, ...rows.map((row) => row.credential)]), limitFor))) };
+  }
+  /** When the send at `index` (oldest first) of the rolling hour was made; undefined past the last one. */
+  const sentAt = (statement: typeof nthSend, at: number, index: number) => (statement.get(at - hour, index) as { sent: number } | undefined)?.sent;
+
   function pause(key: string, traffic: Traffic, at: number): Pause | null {
     if (traffic === "foreground") return null;
     const reserve = reserveUntil(key, at);
-    const rows = recent.all(at - hour) as { sent: number; credential: string; traffic: Traffic }[];
-    const limit = Math.min(...Array.from(new Set([key, ...rows.map((row) => row.credential)]), limitFor));
-    const cap = share(limit);
-    const other = rows.filter((row) => row.traffic === "background");
+    const { sends, background, cap } = hourOf(key, at);
     const pauses: Pause[] = [];
     if (reserve) pauses.push({ reason: "reserve", until: reserve });
     // The limit may shrink while this window still contains sends admitted under the old limit.
-    if (rows.length >= cap) pauses.push({ reason: "hourly-cap", until: (rows[Math.max(0, rows.length - cap)]?.sent ?? at) + hour });
+    if (sends >= cap) pauses.push({ reason: "hourly-cap", until: (sentAt(nthSend, at, Math.max(0, sends - cap)) ?? at) + hour });
     const nonLiveCap = backgroundShare(cap);
-    if (traffic === "background" && other.length >= nonLiveCap) pauses.push({ reason: "live-headroom", until: (other[Math.max(0, other.length - nonLiveCap)]?.sent ?? at) + hour });
+    if (traffic === "background" && background >= nonLiveCap) pauses.push({ reason: "live-headroom", until: (sentAt(nthBackground, at, Math.max(0, background - nonLiveCap)) ?? at) + hour });
     return pauses.reduce<Pause | null>((latest, item) => !latest || item.until > latest.until ? item : latest, null);
   }
 
@@ -146,24 +156,22 @@ export function createGitHubQuota(db: ReturnType<BbPluginApi["storage"]["databas
   function slotsFreeAt(n: number, traffic: Exclude<Traffic, "foreground"> = "background", token?: string): number {
     const at = now();
     const key = token !== undefined ? credentialKey(token) : (latest.get() as { credential: string } | undefined)?.credential ?? credentialKey(token);
-    const rows = recent.all(at - hour) as { sent: number; credential: string; traffic: Traffic }[];
-    const cap = share(Math.min(...Array.from(new Set([key, ...rows.map((row) => row.credential)]), limitFor)));
+    const { sends, background, cap } = hourOf(key, at);
     // R rows must shrink to capacity - n so that the n-th send still sees fewer than the capacity; row i leaves the window at sent + hour.
-    const room = (list: { sent: number }[], capacity: number) => {
+    const room = (count: number, statement: typeof nthSend, capacity: number) => {
       if (capacity - n < 0) return Infinity;
-      const excess = list.length - (capacity - n);
-      return excess <= 0 ? at : list[excess - 1]!.sent + hour;
+      const excess = count - (capacity - n);
+      return excess <= 0 ? at : sentAt(statement, at, excess - 1)! + hour;
     };
-    const waits = [at, reserveUntil(key, at) ?? at, Math.max(throttles.get(key) ?? 0, throttles.get(`${key}:core`) ?? 0), room(rows, cap)];
-    if (traffic === "background") waits.push(room(rows.filter((row) => row.traffic === "background"), backgroundShare(cap)));
+    const waits = [at, reserveUntil(key, at) ?? at, Math.max(throttles.get(key) ?? 0, throttles.get(`${key}:core`) ?? 0), room(sends, nthSend, cap)];
+    if (traffic === "background") waits.push(room(background, nthBackground, backgroundShare(cap)));
     return Math.max(...waits);
   }
   /** The largest unit (in sends) background traffic can ever admit, so a unit above it can never be scheduled. */
   function backgroundCapacity(token?: string): number {
     const at = now();
     const key = token !== undefined ? credentialKey(token) : (latest.get() as { credential: string } | undefined)?.credential ?? credentialKey(token);
-    const rows = recent.all(at - hour) as { credential: string }[];
-    return backgroundShare(share(Math.min(...Array.from(new Set([key, ...rows.map((row) => row.credential)]), limitFor))));
+    return backgroundShare(hourOf(key, at).cap);
   }
   return { request, usage, slotsFreeAt, backgroundCapacity };
 }

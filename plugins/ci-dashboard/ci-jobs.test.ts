@@ -8,7 +8,7 @@ import { queueRemovalEvents } from "./ci-observer";
 import { createArtifactFetcher, createBackfill, createLogFetcher, createJobStore, fetchAttemptJobs, jobMigrations, logExcerpt } from "./ci-jobs";
 import { buildTimeMigrations, createBuildTimes } from "./build-times";
 import type { GitHubRequest } from "./metrics";
-import { finishedRuns } from "./ci-live";
+import { finishedRuns, poolQueueStates } from "./ci-live";
 import { at, failed, fakeGithub, job, LOSS, REPO, runContext, syntheticRun, zip, SHA } from "./test-support";
 
 function setup() {
@@ -472,4 +472,50 @@ test("a rerun stored before its predecessor gets its totals as soon as the prede
   store.prune("2030");
   expect(store.listJobs({ repository: REPO, since: "2020", until: "2030" })).toEqual([]);
   expect(buildTimes(db)).toEqual(before);
+});
+
+test("recentStarts gives one latest start per pool, the same pool states as reading the job records", () => {
+  const db = createFakePluginHost().bb.storage.database();
+  for (const sql of [...jobMigrations, ...buildTimeMigrations]) db.prepare(sql).run();
+  const store = createJobStore(db);
+  const row = (jobId: number, pool: string | null, createdAt: string, startedAt: string | null) => job({ jobId, pool, labels: pool === null ? [] : [pool], createdAt, startedAt });
+  store.saveAttempt(REPO, 1, 1, [
+    row(1, "linux", "2026-10-20T09:00:00Z", "2026-10-20T09:00:05Z"),
+    row(2, "linux", "2026-10-20T10:00:00Z", "2026-10-20T12:30:00+02:00"), // 10:30Z: an offset is not compared as text
+    row(3, "linux", "2026-10-20T10:01:00Z", "2026-10-20T10:20:00.250Z"),
+    row(4, "mac", "2026-10-20T11:59:59Z", "2026-10-20T11:59:59.500Z"),
+    row(5, "never-started", "2026-10-20T11:00:00Z", null),
+    row(6, null, "2026-10-20T11:00:00Z", "2026-10-20T11:00:05Z"),
+    row(7, "before", "2026-10-20T08:59:59Z", "2026-10-20T11:59:00Z"),
+    row(8, "after", "2026-10-20T12:00:01Z", "2026-10-20T12:00:02Z"),
+    // Forms Date.parse takes that SQLite's date functions round up or refuse.
+    row(10, "fraction", "2026-10-20T10:02:00Z", "2026-10-20T10:20:00.2509Z"),
+    row(11, "compact-offset", "2026-10-20T10:03:00Z", "2026-10-20T10:20:00+0200"),
+  ], true);
+  // A row of the earlier format holds the whole record in `data`.
+  const legacy = row(9, "windows", "2026-10-20T09:30:00Z", "2026-10-20T09:31:00Z");
+  db.prepare("INSERT INTO ci_jobs VALUES (?, 2, 1, 9, ?, ?, ?, ?, ?)").run(REPO, legacy.createdAt, legacy.pool, legacy.conclusion, legacy.headSha, JSON.stringify({ ...legacy, runId: 2 }));
+  const window = { repository: REPO, since: "2026-10-20T09:00:00.000Z", until: "2026-10-20T12:00:00.000Z" };
+  // What the query hands to JS: one number per pool, never the stored starts or a list of them.
+  const prepare = db.prepare.bind(db), returned: unknown[] = [];
+  const spy = vi.spyOn(db, "prepare").mockImplementation((sql: string) => {
+    const statement = prepare(sql), all = statement.all.bind(statement);
+    statement.all = (...args: unknown[]) => { const rows = all(...args); returned.push(...rows); return rows; };
+    return statement;
+  });
+  const starts = store.recentStarts(window);
+  spy.mockRestore();
+  expect(returned).toEqual(starts.map(({ pool, startedAt }) => ({ pool, latest: Date.parse(startedAt) })));
+  expect(starts).toEqual([
+    { pool: "linux", startedAt: "2026-10-20T10:30:00.000Z" },
+    { pool: "windows", startedAt: "2026-10-20T09:31:00.000Z" },
+    { pool: "fraction", startedAt: "2026-10-20T10:20:00.250Z" },
+    { pool: "compact-offset", startedAt: "2026-10-20T08:20:00.000Z" },
+    { pool: "mac", startedAt: "2026-10-20T11:59:59.500Z" },
+  ]);
+  const records = store.listJobs(window).flatMap((item) => item.startedAt ? [{ pool: item.pool, startedAt: item.startedAt }] : []);
+  const live = [row(20, "linux", "2026-10-20T11:00:00Z", null), row(21, "mac", "2026-10-20T11:59:00Z", "2026-10-20T12:00:30Z")];
+  live[0]!.status = "queued"; live[1]!.status = "in_progress";
+  const now = Date.parse("2026-10-20T12:01:00Z");
+  for (const jobs of [[], live]) expect(poolQueueStates(jobs, starts, now)).toEqual(poolQueueStates(jobs, records, now));
 });
