@@ -186,8 +186,19 @@ export function registerManager(bb: BbPluginApi, store: Store, board: Board, wak
         q.originPluginId === bb.pluginId &&
         (q.id === job.entry || q.content.some((part) => part.type === "text" && part.text.startsWith(marker(job.id)))),
     );
-    if (row) store.run("UPDATE jobs SET entry=?,deadline=? WHERE id=?", row.id, Date.now() + receiptGrace, job.id);
-    else if (job.entry) unavailable(job.id, true);
+    // BB can dequeue before message.dispatched. Give a missing receipt the full
+    // response window. Only the matching cancellation event proves cancellation.
+    const now = Date.now();
+    const missingSince = row ? null : job.missingSince ?? now;
+    if (missingSince === null || now - missingSince < responseTime) {
+      store.run(
+        "UPDATE jobs SET entry=?,missingSince=?,deadline=? WHERE id=?",
+        row?.id ?? job.entry,
+        missingSince,
+        now + receiptGrace,
+        job.id,
+      );
+    } else if (job.entry) unavailable(job.id);
     else store.reroute(job);
   }
 
