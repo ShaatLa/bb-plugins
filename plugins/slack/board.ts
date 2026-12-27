@@ -8,16 +8,32 @@ const projectSchema = z.object({
   name: z.string(),
   linkedBbProjectId: z.string().nullable(),
   statuses: z.array(z.object({ id: z.string() })).optional(),
-  workflowPolicy: z.object({ doneStatus: z.string().nullable().optional() }).optional(),
+  workflowPolicy: z
+    .object({
+      doneStatus: z.string().nullish(),
+      inProgressStatus: z.string().nullish(),
+      canceledStatus: z.string().nullish(),
+      closedStatuses: z.array(z.string()).optional(),
+      notStartedStatuses: z.array(z.string()).optional(),
+    })
+    .optional(),
 });
 export type Project = z.infer<typeof projectSchema>;
 const card = z.object({ id: z.string(), key: z.string(), projectId: z.string(), status: z.string() });
 const detail = card.extend({ title: z.string() });
-export const doneStatus = (project: Project) => {
-  // Work Board omits the default role, while explicit null disables it.
-  const { doneStatus: done = "done" } = project.workflowPolicy ?? {};
-  return done;
-};
+// Work Board's workflow roles. Only the progress role falls back on explicit null.
+export function taskState({ workflowPolicy: policy = {}, statuses }: Project, status: string) {
+  const {
+    doneStatus = "done",
+    canceledStatus = "canceled",
+    closedStatuses = ["done", "canceled"],
+    notStartedStatuses = ["backlog", "todo"],
+  } = policy;
+  if ((statuses?.length && !statuses.some((s) => s.id === status)) || status === canceledStatus) return;
+  if (status === doneStatus) return "done";
+  if (closedStatuses.includes(status) || notStartedStatuses.includes(status)) return;
+  if (status === (policy.inProgressStatus ?? "in_progress")) return "working";
+}
 
 export class Board {
   constructor(readonly bb: BbPluginApi) {}
@@ -66,6 +82,24 @@ export class Board {
   }
   async get(taskId: string) {
     return (await this.rpc("getTask", { taskId }, z.object({ task: detail.nullable() }))).task;
+  }
+  // Reopened cards need checking too. Read rows without descriptions in Work Board's batches of 500.
+  async rows(ids: string[]) {
+    const tasks = new Map<string, z.infer<typeof card>>();
+    for (let i = 0; i < ids.length; i += 500) {
+      const taskIds = ids.slice(i, i + 500);
+      try {
+        const page = await this.rpc("listTaskRows", { taskIds }, z.object({ tasks: z.array(card) }));
+        for (const task of page.tasks) tasks.set(task.id, task);
+      } catch (e) {
+        if (!(e && typeof e === "object" && "code" in e && e.code === "unknown_method")) throw e;
+        for (const id of taskIds) {
+          const task = await this.get(id);
+          if (task) tasks.set(id, task);
+        }
+      }
+    }
+    return tasks;
   }
   async create(link: Link, row: Row, context: string, permalink: string) {
     const result = await this.rpc(

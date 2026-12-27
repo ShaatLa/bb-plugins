@@ -43,6 +43,7 @@ export function fixture() {
     if (method === "config.get")
       return { projectId: project.id, values: { manager: state.manager, dodEnabled: state.dod } };
     if (method === "getTask") return { task };
+    if (method === "listTaskRows") return { tasks: input.taskIds.includes(task.id) ? [task] : [] };
     if (method === "createTask") {
       if (state.failCreate) throw new Error("timeout");
       return { ok: true, task };

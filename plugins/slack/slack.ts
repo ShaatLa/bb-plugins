@@ -23,6 +23,7 @@ const root = z.object({
 });
 
 export class Slack {
+  reactionRetryAt = 0;
   constructor(
     private botToken: string,
     private appToken: string,
@@ -53,6 +54,11 @@ export class Slack {
       });
       if (res.status === 429) {
         const seconds = Number(res.headers.get("retry-after")) || 10;
+        // A task can change or be unlinked during the wait. Recompute the mark on a later pass.
+        if (method.startsWith("reactions.")) {
+          this.reactionRetryAt = Date.now() + Math.max(1, seconds) * 1000;
+          throw new SlackError("ratelimited");
+        }
         await sleep(Math.max(1, seconds) * 1000, undefined, { signal: this.signal });
         continue;
       }
@@ -68,6 +74,14 @@ export class Slack {
       .object({ team_id: z.string(), team: z.string(), user_id: z.string(), bot_id: z.string() })
       .parse(await this.call("auth.test"));
     return { team: data.team_id, workspace: data.team, bot: data.user_id, botId: data.bot_id };
+  }
+  async reaction(channel: string, timestamp: string, name: string, add: boolean) {
+    try {
+      await this.call(add ? "reactions.add" : "reactions.remove", { channel, timestamp, name });
+    } catch (e) {
+      if (!(e instanceof SlackError)) throw e;
+      if (add ? e.code !== "already_reacted" : !["no_reaction", "invalid_name"].includes(e.code)) throw e;
+    }
   }
   async *pages(method: string, input: Record<string, unknown>) {
     let cursor = "";

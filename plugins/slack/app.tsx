@@ -292,7 +292,9 @@ export function SlackSettings({ page, refresh, save, loadingRoles = [] }: {
             Enable Socket Mode and Interactivity. Create an app-level token with <code>connections:write</code>.
           </li>
           <li>
-            Give the bot <code>chat:write</code>. For public channels grant <code>channels:read</code> and{" "}
+            Give the bot <code>chat:write</code>, <code>reactions:write</code> for task reactions and{" "}
+            <code>users:read</code> for author names. Reinstall the app after adding scopes.
+            For public channels grant <code>channels:read</code> and{" "}
             <code>channels:history</code> and subscribe to <code>message.channels</code>.
           </li>
           <li>
